@@ -216,6 +216,7 @@ mod shown;
 mod in_turn;
 mod unread;
 mod few_groups;
+mod places; // (a row's group by where its keys' values lie)
 mod sets_once; // (a ROLLUP's few groups found once, by all its keys)
 mod range_join; // (a join by a comparison: the rows a row meets are looked up, not compared one by one)
 mod packed_sort; // (a sort whose keys are packed into one number a row)
@@ -223,6 +224,7 @@ mod window_frames; // (an aggregate over a frame of the rows around each, for `w
 mod windows_whole; // (a window whose functions read whole groups, answered many groups at a time)
 mod first_values; // (`first_value` and `last_value` of each group by packed keys: `arg_max`)
 mod windows_by_batch; // (a window over rows sorted by group, answered a batch at a time: DataFusion's stays for the rest)
+mod best_rows; // (each group's best few rows held before the sort of a `row_number() … <= 3`: beside `first_rows`)
 mod first_rows; // (each group's first row held before the sort of a `row_number() … = 1`)
 mod nans;
 mod one_report;

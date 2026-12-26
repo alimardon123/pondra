@@ -17,6 +17,8 @@ use datafusion::logical_expr::function::{AccumulatorArgs, AggregateFunctionSimpl
 use datafusion::logical_expr::utils::AggregateOrderSensitivity;
 use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, ReversedUDAF, GroupsAccumulator, SetMonotonicity, Signature, WindowFunctionDefinition};
 use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
+use std::any::Any;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Aggregates left as they are: those that take rows back in every form, and are asked for by their type or by a frame's own step.
@@ -254,52 +256,131 @@ pub(crate) struct Frame<S: Tally> {
 
 impl<S: Tally> Frame<S> {
     pub(crate) fn new(of: S::Of) -> Self { Frame { of, first: vec![], later: vec![], sums: S::default() } }
+
+    fn put(&mut self, row: Option<S::Row>) {
+        self.later.push(row);
+        if let Some(row) = row {
+            self.sums.put(row);
+        }
+    }
+
+    /// The least row leaves.
+    fn leave(&mut self) -> Result<()> {
+        if self.first.is_empty() {
+            self.sums = S::default();
+            let mut after = S::default();
+            self.first.extend(self.later.drain(..).rev().map(|row| {
+                if let Some(row) = row {
+                    after.put(row);
+                }
+                after
+            }));
+        }
+        if self.first.pop().is_none() {
+            return internal_err!("a row leaves a frame that holds none");
+        }
+        Ok(())
+    }
+
+    fn answer(&self) -> Option<f64> {
+        let Some(first) = self.first.last() else { return self.sums.answer(self.of) };
+        let mut all = *first;
+        all.merge(&self.sums);
+        all.answer(self.of)
+    }
+
+    fn held(&self) -> usize { self.first.capacity() * size_of::<S>() + self.later.capacity() * size_of::<Option<S::Row>>() }
 }
 
 impl<S: Tally> Accumulator for Frame<S> {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        for row in S::rows(values) {
-            self.later.push(row);
-            if let Some(row) = row {
-                self.sums.put(row);
-            }
-        }
+        S::rows(values).for_each(|row| self.put(row));
         Ok(())
     }
 
-    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        for _ in 0..rows_of(values) {
-            if self.first.is_empty() {
-                self.sums = S::default();
-                let mut after = S::default();
-                self.first.extend(self.later.drain(..).rev().map(|row| {
-                    if let Some(row) = row {
-                        after.put(row);
-                    }
-                    after
-                }));
-            }
-            if self.first.pop().is_none() {
-                return internal_err!("a row leaves a frame that holds none");
-            }
-        }
-        Ok(())
-    }
+    fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> { (0..rows_of(values)).try_for_each(|_| self.leave()) }
 
-    fn evaluate(&mut self) -> Result<ScalarValue> {
-        let mut all = self.first.last().copied().unwrap_or_default();
-        all.merge(&self.sums);
-        Ok(ScalarValue::Float64(all.answer(self.of)))
-    }
+    fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::Float64(self.answer())) }
 
     fn supports_retract_batch(&self) -> bool { true }
 
-    fn size(&self) -> usize {
-        size_of::<Self>() + self.first.capacity() * size_of::<S>() + self.later.capacity() * size_of::<Option<S::Row>>()
-    }
+    fn size(&self) -> usize { size_of::<Self>() + self.held() }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> { internal_err!("a moving frame has no state to merge") }
     fn merge_batch(&mut self, _: &[ArrayRef]) -> Result<()> { internal_err!("a moving frame merges no states") }
+}
+
+/// A frame that reads its rows itself: a step that has them a batch at a time (`window_frames`) then asks for each row's answer
+/// alone, where an `Accumulator` is handed a slice of each column for every row that comes or leaves.
+pub(crate) trait ByRow: Send {
+    /// Takes in a batch's rows, which no frame has yet.
+    fn take(&mut self, args: &[ArrayRef]) -> Result<()>;
+    /// Lets go of the frame's rows, and of the `gone` after them, which none had: a group starts there.
+    fn restart(&mut self, gone: usize);
+    /// The answer once `more` rows have come into the frame, and then its first `less` have left.
+    fn moved(&mut self, more: usize, less: usize) -> Result<Option<f64>>;
+    /// The bytes held.
+    fn held(&self) -> usize;
+}
+
+struct Rows<S: Tally> {
+    frame: Frame<S>,
+    next: VecDeque<Option<S::Row>>,
+}
+
+impl<S: Tally> ByRow for Rows<S> {
+    fn take(&mut self, args: &[ArrayRef]) -> Result<()> {
+        self.next.extend(S::rows(args));
+        Ok(())
+    }
+
+    fn restart(&mut self, gone: usize) {
+        self.next.drain(..gone);
+        self.frame.first.clear();
+        self.frame.later.clear();
+        self.frame.sums = S::default();
+    }
+
+    fn moved(&mut self, more: usize, less: usize) -> Result<Option<f64>> {
+        self.next.drain(..more).for_each(|row| self.frame.put(row));
+        (0..less).try_for_each(|_| self.frame.leave())?;
+        Ok(self.frame.answer())
+    }
+
+    fn held(&self) -> usize { self.frame.held() + self.next.capacity() * size_of::<Option<S::Row>>() }
+}
+
+/// Over a frame whose first row stays: nothing leaves, so nothing is kept.
+struct Runs<S: Tally> {
+    of: S::Of,
+    sums: S,
+    next: VecDeque<Option<S::Row>>,
+}
+
+impl<S: Tally> ByRow for Runs<S> {
+    fn take(&mut self, args: &[ArrayRef]) -> Result<()> {
+        self.next.extend(S::rows(args));
+        Ok(())
+    }
+
+    fn restart(&mut self, gone: usize) {
+        self.next.drain(..gone);
+        self.sums = S::default();
+    }
+
+    fn moved(&mut self, more: usize, _: usize) -> Result<Option<f64>> {
+        self.next.drain(..more).flatten().for_each(|row| self.sums.put(row));
+        Ok(self.sums.answer(self.of))
+    }
+
+    fn held(&self) -> usize { self.next.capacity() * size_of::<Option<S::Row>>() }
+}
+
+/// `all`, a new accumulator over a moving frame, as one that reads its rows itself, where it is a `Frame<S>`. With `stays`, the
+/// frame's first row never moves.
+pub(crate) fn by_row<S: Tally>(all: Box<dyn Any>, stays: bool) -> Result<Box<dyn ByRow>, Box<dyn Any>> {
+    let frame = *all.downcast::<Frame<S>>()?;
+    Ok(if stays { Box::new(Runs { of: frame.of, sums: S::default(), next: VecDeque::new() }) } else { Box::new(Rows { frame, next: VecDeque::new() }) })
 }
 
 fn rows_of(columns: &[ArrayRef]) -> usize { columns.first().map_or(0, |c| c.len()) }

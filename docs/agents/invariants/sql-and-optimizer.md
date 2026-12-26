@@ -327,7 +327,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    peer by a row that is none, and a RANGE's last row by a key past it: a row's answer waits for them (`Run::pop_ready`). An
    aggregate's accumulator is the one DataFusion's window makes, given the same rows; a count, a sum or an average of whole
    numbers or DECIMALs is the difference of two running totals, finished by the aggregate itself from a partial state
-   (`window_frames::exact`), so a type joins those only where no rounding is in its sum. It names and shows itself as
+   (`window_frames::exact`), so a type joins those only where no rounding is in its sum. The sums of DOUBLEs a moving frame keeps
+   (`slides::Frame`: sum, avg, variances, corr and its kin) read their rows themselves, a batch at a time (`slides::ByRow`), by the
+   same steps. It names and shows itself as
    DataFusion's window, so what knows a window by its type and runs after it asks `windows_by_batch::functions` too
    (`held::key_columns`). A row held is counted once: by its batch while that waits, and then by the function that still reads it
    (`window_frames::Kept`), and what is held past two batches takes part in the pool (`held::Room`); every sort below merges on the
@@ -380,8 +382,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    group whatever happens: out of memory, it sorts what it holds with the rest of its input, which spills, and takes each
    group's first. Its groups are a GROUP BY's and its order the row format's, which sorts merge by; a key that says something else
    each time it is asked (`random()`) has no first row and is left alone. The rule runs before the one that places sorts and
-   exchanges, which puts a sort over the step where an order is asked for. `cargo test --lib first_rows::`,
-   tests/forms/first_rows.slt
+   exchanges, which puts a sort over the step where an order is asked for. A filter that keeps a group's best few (`<= 3`, a
+   `rank()`'s or `dense_rank()`'s, a page's with no PARTITION BY) gets the first step alone, under the window (`best_rows.rs`):
+   it only lets go of rows that others of its partition already put past the last number asked for, those that tie with the
+   last kept for the two ranks, so the window's answer hangs on nothing it does. A window that also computes a function that
+   reads other rows (`lead`, `count`) is left alone. `cargo test --lib first_rows:: best_rows::`, tests/forms/first_rows.slt,
+   best_rows.slt
 572. **Lists in an order come from rows sorted once** (`ordered_aggs::ListsInOrder`). An aggregation whose `array_agg`s and
    `string_agg`s say an order is one step: under a GROUP BY over its groups' rows sorted by group and then by the first list's
    order, with none over the partitions' sorted rows merged. A list that says another order holds its rows and sorts them when
@@ -389,11 +395,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    DataFusion's two steps. An item of such a list, `(array_agg(x ORDER BY y))[n]`, is its first or last row, or under a GROUP BY
    the list's item (`OverLists`): DataFusion's `nth_value` can take rows in one order alone, and two of them were refused.
    `cargo test --lib ordered_aggs::`, tests/forms/kept_order.slt, tests/forms/lists_in_order.slt
-579. **A ROLLUP's rows are looked up once while its groups are few** (`sets_once.rs`). A partial aggregate of grouping sets, one of
-   which is of all the keys, finds its groups by all of them in `few_groups`' table, and puts each group up once for each set, with
-   its states: rows as the partial aggregate's own, which the final one merges. (No second table of each set's groups: a
-   `PartialReduce` of grouping sets loses the set's column when it spills.) The rows left once there are too many groups go to
-   DataFusion's, which looks each row up by every set, and so does a partition of no rows (the grand total has a row there).
+579. **A ROLLUP's rows are looked up once, and its coarser sets among the finer one's groups** (`sets_once.rs`). A partial aggregate
+   of grouping sets, one of which is of all the keys, finds its groups by all of them as a plain GROUP BY does, and each other
+   set's among the groups of the set with the fewest keys more, from their states. What goes up are a partial aggregate's rows,
+   which the final one merges. So nothing spills here: a set whose memory is refused sends up the groups it has and begins
+   again (a `PartialReduce` of grouping sets loses the set's column when it spills), and one whose first rows are mostly groups
+   of their own sends the rest on as they come. A partition of no rows is DataFusion's (the grand total has a row there).
    DISTINCT and ordered aggregates, those that go by their rows' order (`kept_order::exec_in_turn`), and those whose state is a
    list, stay with DataFusion's.
    `cargo test --lib sets_once::`, `tests/forms/grouping_sets.slt`
@@ -434,3 +441,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    literal, a widening cast, a sum or product of DECIMALs with room for every value (`safe`), and a sum's type is one whose sums
    can't pass their own (`exact`): a division, or a BIGINT's sum, would fail for a row its condition leaves out.
    `cargo test --lib pivoted::`, `tests/forms/pivots.slt`
+636. **A place is no more than a remembered answer of the table's** (`places.rs`). Where every key of a grouping is a whole number and
+   the values lie close together, a row's group is read at its keys' places in their columns' ranges, put together, NULL the first of
+   each. A place met for the first time is asked of `few_groups`' table, which alone holds the keys and numbers the groups; a value
+   outside a range moves the ranges, and every place is empty again. So the groups, their order and what goes up are the table's, and
+   where the values lie too far apart (past 65,536 places, or eight a row) the table goes on as if there had been none.
+   `cargo test --lib places::`, `few_groups::`

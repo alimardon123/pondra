@@ -2237,6 +2237,12 @@ impl PhysicalOptimizerRule for EarlyProbes {
     }
 }
 
+/// How many rows the planner expects of `p`, where it can tell.
+pub(crate) fn expected(p: &dyn ExecutionPlan) -> Option<usize> {
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+    StatisticsContext::new().compute(p, &StatisticsArgs::new()).ok()?.num_rows.get_value().copied()
+}
+
 /// Whether a plan gives its first row only once it has read all its input: it groups, sorts or
 /// windows somewhere.
 fn waits(plan: &Arc<dyn ExecutionPlan>) -> bool {

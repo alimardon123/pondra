@@ -202,6 +202,7 @@ measure_query engine
 measure_views engine
 finish engine
 few_groups engine
+places engine
 sets_once engine
 nans engine
 fresh engine
@@ -292,6 +293,7 @@ numbers_in_turn engine
 numbers_in_order engine
 oom engine
 checked engine
+best_rows engine
 first_rows engine
 keys_once engine
 packed_sort engine

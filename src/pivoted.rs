@@ -11,8 +11,9 @@
 //! and a BIGINT's sum, which can pass 64 bits, stay where they were. So does a condition of a float (two zeros of one group),
 //! or one that draws anew. A float's sum is rounded once, not in two steps (`eager`).
 //!
-//! It pays where the conditions' values are few and the groups far fewer than the rows (`pays`), and where one sum stands for
-//! many: three CASEs a branch or more.
+//! It pays where one sum stands for three CASEs or more, and the CASEs a row is no longer asked are more work than finding its
+//! group by the conditions' columns too (`pays`).
+use crate::few_groups::{by_place, MOST};
 use crate::fvar::is_whole;
 use crate::optimize::weighed;
 use datafusion::arrow::datatypes::DataType;
@@ -29,7 +30,7 @@ use std::sync::Arc;
 const FIRST: &str = "__pivot_";
 const SECOND: &str = "__pivot_by_";
 /// The rows there are for each group of the first grouping, at the least, and in all.
-const ROWS_A_GROUP: u64 = 4;
+const ROWS_A_GROUP: u64 = 16;
 const ROWS: u64 = 100_000;
 
 #[derive(Debug, Default)]
@@ -147,7 +148,7 @@ fn pivoted(a: &Aggregate, always: bool) -> Result<Option<LogicalPlan>> {
         by.extend(columns.into_iter().filter(|c| !by.contains(c)).cloned().collect::<Vec<_>>());
     }
     let floats = by.iter().any(|c| schema.field_from_column(c).map_or(true, |f| f.data_type().is_floating() || f.data_type().is_nested()));
-    if by.is_empty() || floats || !(always || pays(a, &by)) {
+    if by.is_empty() || floats {
         return Ok(None);
     }
 
@@ -190,13 +191,14 @@ fn pivoted(a: &Aggregate, always: bool) -> Result<Option<LogicalPlan>> {
             _ => max(turned),
         });
     }
-    if !always && firsts.len() * 3 > cases {
+    let more: Vec<Expr> = by.into_iter().map(Expr::Column).filter(|c| !a.group_expr.contains(c)).collect();
+    let keys: Vec<Expr> = a.group_expr.iter().cloned().chain(more).collect();
+    if !always && (firsts.len() * 3 > cases || !pays(a, &keys, (cases - firsts.len()) as u64)) {
         return Ok(None);
     }
 
     let named = |es: Vec<Expr>, name: &str| es.into_iter().enumerate().map(|(n, e)| e.alias(format!("{name}{n}"))).collect::<Vec<_>>();
-    let more = by.into_iter().map(Expr::Column).filter(|c| !a.group_expr.contains(c));
-    let first = Aggregate::try_new(a.input.clone(), a.group_expr.iter().cloned().chain(more).collect(), named(firsts, FIRST))?;
+    let first = Aggregate::try_new(a.input.clone(), keys, named(firsts, FIRST))?;
     let column = |schema: &DFSchema, i: usize| Expr::Column(Column::from(schema.qualified_field(i)));
     let groups = a.group_expr.len();
     let keys = (0..groups).map(|i| column(&first.schema, i)).collect();
@@ -214,12 +216,16 @@ fn pivoted(a: &Aggregate, always: bool) -> Result<Option<LogicalPlan>> {
     Ok(Some(LogicalPlan::Projection(Projection::try_new_with_schema(out, Arc::new(LogicalPlan::Aggregate(second)), a.schema.clone())?)))
 }
 
-/// Whether the groups by `a`'s keys and `by` are far fewer than its rows, by the tables' counts.
-fn pays(a: &Aggregate, by: &[Column]) -> bool {
+/// Whether finding the rows' groups by all of `keys` is less work than the `saved` CASEs, by the tables' counts. A CASE and its
+/// sum take 15 to 22 ns a row. Where the keys are whole numbers of few groups, their places give the group in a few (`Places`);
+/// otherwise a hash and a probe of several keys take about what five CASEs do, and more as the groups outgrow the cache:
+/// 2.9 million of TPC-DS's sales by item and store, 216,000 groups, took 81 ms for the 45 of three CASEs by item.
+fn pays(a: &Aggregate, keys: &[Expr], saved: u64) -> bool {
     let Some(input) = weighed(&a.input) else { return false };
-    let more = by.iter().map(|c| Expr::Column(c.clone())).filter(|c| !a.group_expr.contains(c)).collect::<Vec<_>>();
-    let values = a.group_expr.iter().chain(&more).map(|k| input.of(k)).try_fold(ROWS_A_GROUP, |all, n| Some(all.saturating_mul(n?.max(1))));
-    input.rows >= ROWS && values.is_some_and(|n| n <= input.rows)
+    let Some(groups) = keys.iter().try_fold(1u64, |all, k| Some(all.saturating_mul(input.of(k)?.max(1)))) else { return false };
+    let near = groups <= MOST as u64 && keys.iter().all(|k| k.get_type(a.input.schema()).is_ok_and(|t| by_place(&t)));
+    let worth = if near { 2 } else { 5 + groups / 65_536 };
+    input.rows >= ROWS.max(groups.saturating_mul(ROWS_A_GROUP)) && saved >= worth
 }
 
 #[cfg(test)]

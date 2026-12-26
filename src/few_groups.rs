@@ -38,9 +38,9 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, InputOrderMode, PhysicalExpr, PlanProperties, ReplaceChildrenOptions,
     SendableRecordBatchStream,
 };
+use crate::places::Places;
 use crate::shown::{Runs, ShownExec};
 use futures::{Stream, StreamExt, TryStreamExt};
-use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 /// Groups a partial aggregate keeps in its own table before it hands the rest of its input on: past them the table
@@ -83,7 +83,25 @@ impl Kind {
             Kind::View => u32::MAX as u128,
         }
     }
+
+    /// Whether its values are whole numbers of 64 bits or fewer.
+    fn whole(&self) -> bool { matches!(self, Kind::Fixed(1..=8)) }
+
+    /// The word of one row of a column of whole numbers.
+    fn word(self, column: &ArrayData, row: usize) -> u128 {
+        let (buffer, at) = (&column.buffers()[0], column.offset() + row);
+        match self {
+            _ if column.is_null(row) => self.null(),
+            Kind::Fixed(1) => buffer.as_slice()[at] as u128,
+            Kind::Fixed(2) => buffer.typed_data::<u16>()[at] as u128,
+            Kind::Fixed(4) => buffer.typed_data::<u32>()[at] as u128,
+            _ => buffer.typed_data::<u64>()[at] as u128,
+        }
+    }
 }
+
+/// Whether a key of this type is a whole number, by whose place its rows' group may be found (`Places`).
+pub(crate) fn by_place(key: &DataType) -> bool { Kind::of(key).is_some_and(|k| k.whole()) }
 
 /// The groups' keys, a word a key column each, and an open-addressed table of their numbers.
 struct Table {
@@ -233,7 +251,7 @@ struct Acc {
 }
 
 /// An aggregate's accumulator of all groups, as DataFusion makes it (its `create_group_accumulator`).
-fn accumulator(a: &Arc<AggregateFunctionExpr>) -> Result<Box<dyn GroupsAccumulator>> {
+pub(crate) fn accumulator(a: &Arc<AggregateFunctionExpr>) -> Result<Box<dyn GroupsAccumulator>> {
     if a.groups_accumulator_supported() {
         return a.create_groups_accumulator();
     }
@@ -246,6 +264,7 @@ struct Run {
     shown: Arc<dyn ExecutionPlan>,
     kinds: Vec<Kind>,
     table: Table,
+    places: Option<Places>, // (before the table, while every key is a whole number near the others)
     accs: Vec<Acc>,
     /// Each key column's words where they are worked out (`Src::Words`).
     worked: Vec<Vec<u128>>,
@@ -256,7 +275,7 @@ struct Run {
 
 impl Run {
     fn size(&self) -> usize {
-        self.table.size() + self.accs.iter().map(|a| a.groups.size()).sum::<usize>()
+        self.table.size() + self.places.as_ref().map_or(0, Places::size) + self.accs.iter().map(|a| a.groups.size()).sum::<usize>()
     }
 
     /// One batch's rows into their groups and the accumulators; false, with nothing taken, where a key has a string
@@ -265,11 +284,39 @@ impl Run {
         let rows = batch.num_rows();
         let Some(agg) = self.shown.downcast_ref::<AggregateExec>() else { return internal_err!("few groups of no aggregate") };
         let Some(keys) = evaluate_group_by(agg.group_expr(), batch)?.into_iter().next() else { return internal_err!("a partial aggregate with no grouping set") };
+        if !self.placed(&keys) && !self.assigned(&keys, rows) {
+            return Ok(false);
+        }
+        let total = self.table.len();
+        for acc in &mut self.accs {
+            let args = acc.args.iter().map(|e| e.evaluate(batch).and_then(|v| v.into_array(rows))).collect::<Result<Vec<_>>>()?;
+            let filter = acc.filter.as_ref().map(|e| e.evaluate(batch).and_then(|v| v.into_array(rows))).transpose()?;
+            acc.groups.update_batch(&args, &self.groups, filter.as_ref().map(|f| f.as_boolean()), total)?;
+        }
+        Ok(true)
+    }
+
+    /// The rows' groups by their keys' places; false where the keys aren't whole numbers that lie close together (`Places`).
+    fn placed(&mut self, keys: &[ArrayRef]) -> bool {
+        let Some(places) = &mut self.places else { return false };
+        let data: Vec<ArrayData> = keys.iter().map(|c| c.to_data()).collect();
+        let (table, kinds) = (&mut self.table, &self.kinds);
+        let found = |row: usize| table.find(&data.iter().zip(kinds).map(|(d, kind)| kind.word(d, row)).collect::<Vec<_>>());
+        let placed = places.groups(keys, found, &mut self.groups);
+        if !placed {
+            self.places = None;
+        }
+        placed
+    }
+
+    /// The rows' groups by the table, each row's key hashed; false, with nothing taken, where a key has a string longer than 12
+    /// bytes.
+    fn assigned(&mut self, keys: &[ArrayRef], rows: usize) -> bool {
         let mut plain = Vec::with_capacity(keys.len());
         for (j, c) in keys.iter().enumerate() {
             match self.work(j, c) {
                 Some(p) => plain.push(p),
-                None => return Ok(false),
+                None => return false,
             }
         }
         let data: Vec<ArrayData> = keys.iter().map(|c| c.to_data()).collect();
@@ -289,13 +336,7 @@ impl Run {
             })
             .collect();
         self.table.assign(&srcs, rows, &mut self.groups);
-        let total = self.table.len();
-        for acc in &mut self.accs {
-            let args = acc.args.iter().map(|e| e.evaluate(batch).and_then(|v| v.into_array(rows))).collect::<Result<Vec<_>>>()?;
-            let filter = acc.filter.as_ref().map(|e| e.evaluate(batch).and_then(|v| v.into_array(rows))).transpose()?;
-            acc.groups.update_batch(&args, &self.groups, filter.as_ref().map(|f| f.as_boolean()), total)?;
-        }
-        Ok(true)
+        true
     }
 
     /// Whether key column `j`'s values are its words as they stand (it has no NULLs); otherwise its words worked out
@@ -348,9 +389,15 @@ impl Run {
         Ok((0..n).step_by(size).map(|o| batch.slice(o, size.min(n - o))).collect())
     }
 
-    fn begun(mut self, schema: &SchemaRef, size: usize, rest: Option<SendableRecordBatchStream>) -> Result<Begun> {
+    /// What goes up: the groups, and then `rest`, what the aggregate made of the rows left.
+    fn out(mut self, schema: &SchemaRef, size: usize, rest: Option<SendableRecordBatchStream>) -> Result<impl Stream<Item = Result<RecordBatch>>> {
         let groups = self.emit(schema, size)?;
-        Ok(Begun { groups, rest, memory: self.memory, baseline: self.baseline })
+        let Run { memory, baseline, .. } = self;
+        let up = move |batch: RecordBatch| {
+            let _held = &memory; // (till the last of them is read)
+            Ok(batch.record_output(&baseline))
+        };
+        Ok(futures::stream::iter(groups.into_iter().map(up)).chain(futures::stream::iter(rest).flatten()))
     }
 }
 
@@ -389,6 +436,12 @@ impl Rest {
         let properties = PlanProperties::new(same, datafusion::physical_plan::Partitioning::UnknownPartitioning(1), EmissionType::Incremental, Boundedness::Bounded);
         Arc::new(Rest { rows: Mutex::new(Some(rows)), properties: Arc::new(properties) })
     }
+}
+
+/// `plan` over `rows` as its input.
+pub(crate) fn over_rows(plan: &Arc<dyn ExecutionPlan>, rows: SendableRecordBatchStream) -> Result<Arc<dyn ExecutionPlan>> {
+    let rest = Arc::new(Rest { rows: Mutex::new(Some(rows)), properties: plan.children()[0].properties().clone() });
+    plan.clone().replace_children(vec![rest], ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep))
 }
 
 impl std::fmt::Debug for Rest {
@@ -445,10 +498,7 @@ pub(crate) struct Few {
 impl Few {
     /// `plan` (a partial `AggregateExec` the module's doc names) with groups found here while there are `most` or
     /// fewer; None for any other plan, or one by a number alone, whose groups DataFusion's finds as fast.
-    fn of(plan: &Arc<dyn ExecutionPlan>, most: usize) -> Result<Option<Few>> { Ok(Few::over(plan, most)?.filter(|f| f.kinds.len() > 1 || f.kinds == [Kind::View])) }
-
-    /// The same, by a number alone too (`sets_once`).
-    pub(crate) fn over(plan: &Arc<dyn ExecutionPlan>, most: usize) -> Result<Option<Few>> {
+    pub(crate) fn of(plan: &Arc<dyn ExecutionPlan>, most: usize) -> Result<Option<Few>> {
         let Some(a) = plan.downcast_ref::<AggregateExec>() else { return Ok(None) };
         let g = a.group_expr();
         if *a.mode() != AggregateMode::Partial
@@ -463,7 +513,8 @@ impl Few {
         }
         let schema = g.group_schema(&a.input_schema())?;
         let Some(kinds) = schema.fields().iter().map(|f| Kind::of(f.data_type())).collect::<Option<Vec<_>>>() else { return Ok(None) };
-        Ok(Some(Few { kinds, most, metrics: ExecutionPlanMetricsSet::new(), handed: Default::default() }))
+        let few = kinds.len() > 1 || kinds == [Kind::View];
+        Ok(few.then(|| Few { kinds, most, metrics: ExecutionPlanMetricsSet::new(), handed: Default::default() }))
     }
 
     fn run(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: &Arc<TaskContext>) -> Result<Run> {
@@ -480,6 +531,7 @@ impl Few {
             shown: shown.clone(),
             kinds: self.kinds.clone(),
             table: Table::new(),
+            places: self.kinds.iter().all(Kind::whole).then(|| Places::new(self.kinds.len())),
             accs,
             worked: self.kinds.iter().map(|_| vec![]).collect(),
             groups: vec![],
@@ -489,41 +541,18 @@ impl Few {
     }
 }
 
-/// What a partition comes to: the groups found here, as the aggregate puts them out, with the memory they take, and the rows left
-/// once there were too many.
-pub(crate) struct Begun {
-    pub(crate) groups: Vec<RecordBatch>,
-    pub(crate) rest: Option<SendableRecordBatchStream>,
-    memory: MemoryReservation,
-    baseline: BaselineMetrics,
-}
+impl Runs for Few {
+    fn again(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> { Ok(Few::of(plan, self.most)?.map(|f| Arc::new(f) as _)) }
 
-impl Begun {
-    /// What goes up: what `each` makes of the groups, a batch of them at a time, and then `rest`, what the aggregate made of the
-    /// rows left.
-    pub(crate) fn out(self, each: impl Fn(RecordBatch) -> Result<Vec<RecordBatch>> + Send + 'static, rest: Option<SendableRecordBatchStream>) -> impl Stream<Item = Result<RecordBatch>> {
-        let Begun { groups, memory, baseline, .. } = self;
-        let up = move |batch| {
-            let _held = &memory; // (till the last of them is read)
-            match each(batch) {
-                Ok(all) => all.into_iter().map(|b| Ok(b.record_output(&baseline))).collect(),
-                Err(e) => vec![Err(e)],
-            }
-        };
-        futures::stream::iter(groups).flat_map(move |batch| futures::stream::iter(up(batch))).chain(futures::stream::iter(rest).flatten())
-    }
-}
-
-impl Few {
-    pub(crate) fn begin(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: &Arc<TaskContext>) -> Result<impl Future<Output = Result<Begun>> + Send + 'static> {
+    fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let mut input = shown.children()[0].execute(partition, ctx.clone())?;
-        let mut run = self.run(shown, partition, ctx)?;
-        let (schema, most, size) = (shown.schema(), self.most, ctx.session_config().batch_size());
+        let mut run = self.run(shown, partition, &ctx)?;
+        let (plan, schema, most, size) = (shown.clone(), shown.schema(), self.most, ctx.session_config().batch_size());
         let handed = MetricBuilder::new(&self.metrics).counter("handed_on", partition);
         let groups = MetricBuilder::new(&self.metrics).counter("groups", partition);
-        let elapsed = run.baseline.elapsed_compute().clone();
-        Ok(async move {
-            let mut seen = 0;
+        let (elapsed, all_handed) = (run.baseline.elapsed_compute().clone(), self.handed.clone());
+        let out = futures::stream::once(async move {
+            let (mut seen, mut rest) = (0, None);
             while let Some(batch) = input.next().await {
                 let batch = batch?;
                 let timer = elapsed.timer();
@@ -535,39 +564,17 @@ impl Few {
                 let over = !took || many || run.memory.try_resize(run.size()).is_err();
                 timer.done();
                 if over {
-                    groups.add(run.table.len());
                     handed.add(1);
                     let left = if took { None } else { Some(Ok(batch)) };
-                    let rows: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(input.schema(), futures::stream::iter(left).chain(input)));
-                    return run.begun(&schema, size, Some(rows));
+                    let rows = Box::pin(RecordBatchStreamAdapter::new(input.schema(), futures::stream::iter(left).chain(input)));
+                    let on = over_rows(&plan, rows)?;
+                    all_handed.lock().unwrap().push(on.clone());
+                    rest = Some(on.execute(partition, ctx)?);
+                    break;
                 }
             }
             groups.add(run.table.len());
-            run.begun(&schema, size, None)
-        })
-    }
-
-    /// Runs `plan` over `rows` as its input, for one of its partitions; what it did shows with what this did.
-    pub(crate) fn hand(&self, plan: &Arc<dyn ExecutionPlan>) -> impl FnOnce(SendableRecordBatchStream, usize, Arc<TaskContext>) -> Result<SendableRecordBatchStream> + Send + 'static {
-        let (plan, handed) = (plan.clone(), self.handed.clone());
-        move |rows, partition, ctx| {
-            let rest = Arc::new(Rest { rows: Mutex::new(Some(rows)), properties: plan.children()[0].properties().clone() });
-            let over = plan.replace_children(vec![rest], ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep))?;
-            handed.lock().unwrap().push(over.clone());
-            over.execute(partition, ctx)
-        }
-    }
-}
-
-impl Runs for Few {
-    fn again(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> { Ok(Few::of(plan, self.most)?.map(|f| Arc::new(f) as _)) }
-
-    fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        let (begun, on) = (self.begin(shown, partition, &ctx)?, self.hand(shown));
-        let out = futures::stream::once(async move {
-            let mut begun = begun.await?;
-            let rest = begun.rest.take().map(|rows| on(rows, partition, ctx)).transpose()?;
-            Ok::<_, datafusion::error::DataFusionError>(begun.out(|groups| Ok(vec![groups]), rest))
+            run.out(&schema, size, rest)
         })
         .try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(shown.schema(), out)))
