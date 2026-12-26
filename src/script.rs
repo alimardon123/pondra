@@ -766,7 +766,7 @@ impl<'a> Runner<'a> {
 
     /// The installed extensions' clauses read into Pondra's SQL in one statement of the script (`clauses::read`): None when no
     /// clause changed it.
-    async fn clauses(&self, s: &str) -> Result<Option<String>> { crate::clauses::read(&self.app.lake, s).await }
+    async fn clauses(&self, s: &str) -> Result<Option<String>> { crate::statement::read_text(self.app, &self.who, s).await }
 
     /// `$r.col` → `$r__col`, for the loops' rows in force.
     fn dotted(&self, s: &str) -> String {

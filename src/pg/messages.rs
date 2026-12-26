@@ -603,7 +603,7 @@ impl Backend {
             return None;
         }
         // (an installed extension's clause makes SQL of it, or refuses it in its own words: as it runs, once what is before it ran)
-        if !matches!(crate::statement::clauses_read(&self.app, q).await, Ok(None)) {
+        if !matches!(crate::statement::clauses_read(&self.app, q, Some(&self.who())).await, Ok(None)) {
             return None;
         }
         let refused = crate::parsed::pondra(q).err()?;

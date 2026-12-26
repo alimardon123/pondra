@@ -373,7 +373,10 @@ word is something else, such as a column. The clause then works wherever a state
 join, an `INSERT … SELECT`, a view or a task, over every connection. A view keeps the SQL the clause
 wrote, so it still answers after `UNINSTALL`.
 
+A procedure's body can use a clause too; a SQL function's or macro's can't.
+
 The function sees only the text: no network, files, secrets or queries, and its settings' defaults.
+A column with the clause's name is safe in quotes: `"sessionize"`.
 `INSTALL` refuses a word that SQL, Pondra, a function or another extension already uses. The words are
 in `pondra.statements`.
 

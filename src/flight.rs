@@ -581,9 +581,13 @@ fn unlike(piece: &RecordBatch, schema: &Schema) -> Option<String> {
 pub(crate) async fn write(app: &App, who: crate::statement::Who, sql: &str, params: Given, trace: Option<String>) -> Result<i64, Status> {
     no_sql_transaction(sql)?;
     let w = Worded::of(&who.scope);
-    // (asked of what an installed extension's clause makes of it: `WITH … INSERT … SESSIONIZE …` is a write once read)
-    let read = statement::clauses_read(app, sql).await.map_err(w.err())?;
-    if !statement::writes(read.as_deref().unwrap_or(sql)) {
+    // (asked of what an installed extension's clause makes of it in Pondra's SQL: `WITH … INSERT … SESSIONIZE …` is a write once
+    // read. A text that can't be read goes on to its run, which refuses it as any statement is refused)
+    let read = match statement::as_pondra(sql, &who.scope) {
+        Ok(pondra) => statement::clauses_read(app, &pondra, who.by.as_ref()).await,
+        Err(e) => Err(e),
+    };
+    if !read.map_or(true, |read| statement::writes(read.as_deref().unwrap_or(sql))) {
         return Err(refused("22023", "not a write statement"));
     }
     let req = crate::statement::Request { sql: sql.to_string(), params, ..Default::default() };

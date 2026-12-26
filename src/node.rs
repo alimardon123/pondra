@@ -11526,6 +11526,176 @@ mod tests {
         .await
     }
 
+    /// A reads-only door's script with a clause that makes it a write is refused as 25006 before anything runs, and writes nothing (point 1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reads_only_door_refuses_a_script_whose_clause_makes_a_write_and_writes_nothing() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            clicks_and_out(&app, &node).await;
+            sessions_on(&app).await;
+            let write = "WITH c AS (SELECT user, ts FROM clicks) INSERT INTO out SELECT 'w', user, max(session_id) FROM c SESSIONIZE BY user GAP '30 minutes' GROUP BY user";
+            // (a Write-role principal at a door that only reads: its scope asks what the text makes of it, as a door's does)
+            let reader = crate::auth::Principal::of(crate::auth::Role::Write).reading();
+            let who = crate::routines::Who::signed(reader.clone(), reader.role, false);
+            let req = crate::routines::Request { sql: format!("SELECT 1; {write}"), ..Default::default() };
+            let e = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await.err().expect("a reads-only door writes nothing");
+            assert_eq!(crate::codes::of(&e), "25006", "{e:#}");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM out WHERE tag = 'w'").await.unwrap(), "0", "the refused script wrote nothing");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A 2 MB INSERT whose column is named as a clause is no clause: the part gives its text back, so nothing is checked against the 1 MB
+    /// an answer may be, and it lands. A statement that uses the clause and is over 1 MB is read too (its answer is no more than twice its text).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_big_text_with_a_clause_s_word_as_a_column_lands_and_a_big_clause_statement_is_read() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            clicks_and_out(&app, &node).await;
+            sessions_on(&app).await;
+            run_sql(&app, &node, "CREATE TABLE ev (u VARCHAR, sessionize VARCHAR)").await.unwrap();
+            let big = "x".repeat(2 << 20);
+            run_sql(&app, &node, &format!("INSERT INTO ev (u, sessionize) VALUES ('a', '{big}')")).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT length(sessionize) FROM ev").await.unwrap(), (2 << 20).to_string(), "the 2 MB text landed");
+            let padded = format!("SELECT count(*) FROM clicks SESSIONIZE BY user GAP '30 minutes' WHERE length('{}') > 0", "y".repeat(1 << 20 | 1 << 19));
+            assert_eq!(run_sql(&app, &node, &padded).await.unwrap(), "4", "a statement over 1 MB that uses the clause is read");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// `statement_timeout` in a session bounds a clause's part: BABBLE LOOP never answers, and the statement is cancelled (57014) in
+    /// about the timeout, not never. A session's SET is what the statement's time is (`users::quota`), so it is the one that bounds it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clause_that_never_answers_is_cancelled_by_the_session_s_statement_timeout() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            clicks_and_out(&app, &node).await;
+            sessions_on(&app).await;
+            let in_session = |sql: &'static str| {
+                let mut h = http::HeaderMap::new();
+                h.insert("x-pondra-session", "clause-loop-1".parse().unwrap());
+                crate::statement::sql(app.clone(), Default::default(), crate::auth::Role::Admin, node.clone(), h, bytes::Bytes::from_static(sql.as_bytes()))
+            };
+            in_session("SET statement_timeout = '200ms'").await.reply.map_err(|e| format!("{e:#}")).unwrap();
+            let started = std::time::Instant::now();
+            let e = in_session("SELECT user FROM clicks BABBLE LOOP").await.reply.err().expect("a clause that never answers is cancelled");
+            assert_eq!(crate::codes::of(&e), "57014", "{e:#}");
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "cancelled in about the timeout: {:?}", started.elapsed());
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A key lookup whose table's alias is a clause's word (`FROM kt babble WHERE id = 1`, the table keyed): the lookup is no place where
+    /// the clause is passed over. The part is asked, its unchanged answer is kept (one more than before), and the row answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_lookup_with_a_clause_s_word_as_its_alias_asks_the_part_and_answers_the_row() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            sessions_on(&app).await;
+            run_sql(&app, &node, "CREATE TABLE kt (id BIGINT PRIMARY KEY, v VARCHAR)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO kt VALUES (1, 'one')").await.unwrap();
+            let kept = || app.lake.state::<crate::clauses::Answers>().unwrap().kept();
+            let before = kept();
+            assert_eq!(run_sql(&app, &node, "SELECT v FROM kt babble WHERE id = 1").await.unwrap(), "one");
+            assert_eq!(kept(), before + 1, "the part was asked once");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A Flight SQL transaction whose clause fails (point 5): a good write, then one whose clause is BABBLE FAIL (38000, the part's words),
+    /// and the transaction is failed, so its COMMIT rolls back and writes nothing. Each write runs in the transaction's session, as
+    /// `flight::write` does under the Flight handler.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flight_transaction_whose_clause_fails_is_failed_and_its_commit_writes_nothing() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            clicks_and_out(&app, &node).await;
+            sessions_on(&app).await;
+            let who = crate::statement::Who::signed(node.clone(), node.role, false);
+            let session = crate::statement::Session::of(&app, who.name(), "fl-clause-1");
+            session.open().unwrap();
+            session.begin(&app).await.unwrap();
+            let good = crate::flight::write(&app, who.clone(), "INSERT INTO out VALUES ('good', 'x', 1)", Default::default(), None);
+            crate::statement::in_session(Some(session.clone()), good).await.map_err(|s| format!("{s:?}")).unwrap();
+            let bad = "INSERT INTO out SELECT 'bad', user, 1 FROM clicks BABBLE FAIL";
+            let refused = crate::flight::write(&app, who.clone(), bad, Default::default(), None);
+            let e = crate::statement::in_session(Some(session.clone()), refused).await.err().expect("a refused clause");
+            assert!(e.message().contains("no thanks"), "the part's words: {}", e.message());
+            let commit = crate::statement::in_session(Some(session.clone()), crate::statement::end_transaction(&app, "COMMIT")).await.unwrap();
+            assert_eq!(commit, "ROLLBACK", "a failed transaction's COMMIT rolls back");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM out").await.unwrap(), "0", "the good write rolled back with it");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A SQL function's body in quotes takes no clause (ADR-142 §5): CREATE refuses it (42601), where a procedure's body keeps the clause
+    /// and reads it as it runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_function_s_quoted_body_takes_no_clause_and_is_refused_as_it_is_created() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            clicks_and_out(&app, &node).await;
+            sessions_on(&app).await;
+            let body = "SELECT count(*) FROM clicks SESSIONIZE BY user GAP '30 minutes'";
+            let e = run_sql(&app, &node, &format!("CREATE FUNCTION fsess() RETURNS BIGINT LANGUAGE sql AS $$ {body} $$")).await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "42601", "{e:#}");
+            assert!(format!("{e:#}").contains("takes no clause"), "named as the body's: {e:#}");
+            run_sql(&app, &node, &format!("CREATE PROCEDURE psess() AS $$ {body} $$")).await.unwrap();
+            run_sql(&app, &node, "CREATE FUNCTION named() RETURNS TEXT LANGUAGE sql AS $$ SELECT 'sessionize' AS \"sessionize\" $$").await.unwrap(); // (in quotes it is no clause)
+            marks.abort();
+        }
+        .await
+    }
+
+    /// `wrote` says a statement wrote when a clause makes it one (point 6): a clause's WITH … INSERT is a write, a read is not, and a
+    /// script is one when any of its statements is. This is what `SET ack = 'durable'` waits on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clause_s_insert_is_a_write_for_durable_acks_and_a_read_is_not() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            clicks_and_out(&app, &node).await;
+            sessions_on(&app).await;
+            let write = "WITH c AS (SELECT user, ts FROM clicks) INSERT INTO out SELECT 'w', user, max(session_id) FROM c SESSIONIZE BY user GAP '30 minutes' GROUP BY user";
+            assert!(crate::statement::wrote(&app, write).await, "a clause's write");
+            assert!(!crate::statement::wrote(&app, "SELECT user FROM clicks SESSIONIZE BY user GAP '30 minutes'").await, "a clause's read");
+            assert!(crate::statement::wrote(&app, &format!("SELECT 1; {write}")).await, "a script with the write");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// INSTALL and CREATE clash in either order (point 8): a function named as an installed clause is refused 42723, a procedure is not a
+    /// function, and a lake's SQL function takes a clause's word out of INSTALL's reach (42710).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_refuses_a_function_named_as_an_installed_clause_and_a_procedure_is_no_clash() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            sessions_on(&app).await;
+            let e = run_sql(&app, &node, "CREATE FUNCTION sessionize(x BIGINT) RETURNS BIGINT RETURN x * 2").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "42723", "{e:#}");
+            run_sql(&app, &node, "CREATE PROCEDURE sessionize() AS BEGIN SELECT 1; END").await.unwrap();
+            run_sql(&app, &node, "CREATE FUNCTION twice(x BIGINT) RETURNS BIGINT RETURN x * 2").await.unwrap();
+            let c = vec![crate::extension::ClauseAdded { word: "TWICE".into(), about: String::new() }];
+            let e = crate::extension::clash(&app.lake, "mine", &[], &[], &[], &[], &c).await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "42710", "a lake's SQL function: {e:#}");
+            marks.abort();
+        }
+        .await
+    }
+
     /// An error in a script's statement that a clause changed points at no wrong place: no caret, or one on the name in the script's
     /// own text (the clause's text is not the script's, so a place in it is never taken for one).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -26146,6 +26316,23 @@ mod tests {
     /// its name, and one refused by an item or a key keeps nothing. `RETURNING *` beside a FROM, both tables' columns in
     /// Postgres, is refused, never answered with one's (Postgres 16's answers).
     #[cfg(unix)]
+    /// Point 3 at the Postgres door: a connection's `statement_timeout` bounds a clause's part, so BABBLE LOOP (which never answers) is
+    /// cancelled as 57014 in about the timeout, not never.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clause_that_never_answers_is_cancelled_at_the_postgres_door_by_the_connection_s_timeout() {
+        let (app, marks) = lake_app().await;
+        sessions_on(&app).await;
+        let door = door(&app);
+        let (mut c, _) = Client::open(&door, &[("user", "ann")]).await;
+        assert_eq!(c.ask("SET statement_timeout = '200ms'").await.last().map(String::as_str), Some("Z I"));
+        let started = std::time::Instant::now();
+        let told = c.ask("SELECT user FROM clicks BABBLE LOOP").await;
+        assert!(told.iter().any(|m| m.starts_with("E 57014")), "cancelled: {told:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "cancelled in about the timeout: {:?}", started.elapsed());
+        marks.abort();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_temporary_tables_write_answers_its_returning() {
         let (app, marks) = lake_app().await;

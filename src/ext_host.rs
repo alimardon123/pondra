@@ -160,11 +160,11 @@ async fn part(lake: &Lake, name: &str, r: &Installed) -> Result<Arc<crate::wasm:
 /// network, files or secrets granted, so a request, a file or a secret is out of its reach (a query of its own is refused: no
 /// statement asks it), and its settings are the declared defaults, never a session's `SET`. So a statement means the same on
 /// every node, in every session and at every door.
-pub async fn clause(lake: &Lake, name: &str, r: &Installed, word: &str, text: &str, at: Vec<u32>) -> Result<String> {
+pub async fn clause(lake: &Lake, name: &str, r: &Installed, word: &str, text: &str, at: Vec<u32>, secs: f64) -> Result<String> {
     let pure = Installed { network: vec![], secrets: vec![], files: vec![], ..r.clone() };
     let part = part(lake, name, &pure).await?;
     let (word, text) = (word.to_string(), text.to_string());
-    tokio::task::spawn_blocking(move || part.clause(&word, &text, &at, crate::wasm::Limits::now())).await?
+    tokio::task::spawn_blocking(move || part.clause(&word, &text, &at, crate::wasm::Limits { secs, ..crate::wasm::Limits::now() })).await?
 }
 
 /// The functions of the lake's installed extensions a statement `calls` (the query and the views it reads: `mentioned.rs`), in
@@ -375,7 +375,7 @@ mod call {
                     use futures::TryStreamExt;
                     // (a clause of an installed extension is read here, into the text it wrote: a write it made is refused as one
                     // asked as sent is, so the same checks hold of the text that runs)
-                    let sql = crate::clauses::read(&app.lake, &sql).await?.unwrap_or(sql);
+                    let sql = crate::clauses::read(&app.lake, &sql, who.by.as_ref()).await?.unwrap_or(sql);
                     if crate::statement::is_write(&sql) || crate::statement::changes_session(&sql) {
                         return Err(coded("25006", "a statement's query reads: what it changes goes in its {\"sql\": …} answer, run as its caller"));
                     }
@@ -921,7 +921,7 @@ pub(crate) async fn answered(app: &crate::app::App, name: &str, r: &Installed, w
             // (a statement is prepared as a client's is, with its `current_*` and search path: `current_user` is the caller, as
             // in any statement; `deeper` runs the text as it is given, and an extension's wasn't prepared, so it failed to plan)
             // (the statement's clauses read into Pondra's SQL first: `clauses::read`, the text it wrote)
-            let read = crate::clauses::read(&app.lake, s).await?;
+            let read = crate::clauses::read(&app.lake, s, who.by.as_ref()).await?;
             let sent = crate::routines::prepare(&app.lake, read.as_deref().unwrap_or(s), &Default::default(), &Default::default(), &who.scope).await?;
             last = Box::pin(crate::routines::deeper(app, &sent, who, key)).await?;
         }
@@ -1030,7 +1030,7 @@ const HOST: crate::extension::Host = crate::extension::Host {
     keep: |lake, name, from, version, grants, bytes, by| Box::pin(keep(lake, name, from, version, grants, bytes, by)),
     functions: |lake, ctx, calls| Box::pin(functions(lake, ctx, calls)),
     job: |app, extension, job, who, id| Box::pin(asked::job(app, extension, job, who, id)),
-    clause: |lake, name, r, word, text, at| Box::pin(clause(lake, name, r, word, text, at)),
+    clause: |lake, name, r, word, text, at, secs| Box::pin(clause(lake, name, r, word, text, at, secs)),
 };
 
 #[cfg(test)]
@@ -1570,7 +1570,7 @@ mod clause_tests {
     async fn a_text_with_no_word_or_only_in_strings_is_read_to_none_without_a_part() {
         let lake = with_sessions().await.unwrap();
         for sql in ["SELECT 1 FROM t", "SELECT 'sessionize' FROM t", "SELECT 1 -- sessionize by user", "SELECT \"sessionize\" FROM t", "SELECT 1; SELECT 2 FROM t SESSIONIZE BY u GAP '1 minute'", "CREATE FUNCTION f() AS $$ SELECT 1 FROM t SESSIONIZE BY u GAP '1 minute' $$"] {
-            assert_eq!(read(&lake, sql).await.unwrap(), None, "{sql}");
+            assert_eq!(read(&lake, sql, None).await.unwrap(), None, "{sql}");
         }
     }
 
@@ -1596,6 +1596,32 @@ mod clause_tests {
         let lake = with_sessions().await.unwrap();
         let e = clash(&lake, "mine", &[], &[], &[], &[], &c("SESSIONIZE")).await.err().unwrap();
         assert_eq!((crate::codes::of(&e), format!("{e:#}")), ("42710", "mine's clause SESSIONIZE: the extension sessions has a clause or statement SESSIONIZE already".to_string()));
+    }
+
+    /// A function as an extension describes it, by its name alone (the rest of its record is its defaults).
+    fn function(name: &str) -> crate::extension::Described {
+        serde_json::from_value(serde_json::json!({"name": name, "arguments": [], "returns": "Int64"})).unwrap()
+    }
+
+    /// A clause's word and a function, a statement's first word, in both orders (INSTALL refuses each against the other, 42723 or 42710;
+    /// a window function's name is a function's too). A procedure named as a clause is no clash: it is another kind of object.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clause_and_a_function_or_a_statement_clash_in_either_order() {
+        const WORDS: &[u8] = include_bytes!("../tests/fixtures/extensions/words-0.1.wasm");
+        let c = |w: &str| vec![ClauseAdded { word: w.into(), about: String::new() }];
+        let code = |e: anyhow::Error| crate::codes::of(&e).to_string();
+        // a clause against a window function, and against an installed extension's function: refused (42710)
+        let lake = lake().await.unwrap();
+        assert_eq!(code(clash(&lake, "mine", &[], &[], &[], &[], &c("LAG")).await.unwrap_err()), "42710", "a window function's name");
+        let r = keep(&lake, "words", "/data/words-0.1.wasm", None, Grants::default(), WORDS.to_vec(), "").await.unwrap();
+        install(&lake, "words", r).await.unwrap();
+        assert_eq!(code(clash(&lake, "mine", &[], &[], &[], &[], &c("SHOUT")).await.unwrap_err()), "42710", "another extension's function");
+        // the other order: a function or a statement that comes later may not take the installed clause's word (42723, 42710)
+        let lake = with_sessions().await.unwrap();
+        assert_eq!(code(clash(&lake, "mine", &[function("sessionize")], &[], &[], &[], &[]).await.unwrap_err()), "42723", "a function named as a clause");
+        let st = |w: &[&str]| vec![crate::extension::StatementAdded { words: w.iter().map(|x| x.to_string()).collect(), about: String::new() }];
+        assert_eq!(code(clash(&lake, "mine", &[], &[], &st(&["SESSIONIZE", "BY"]), &[], &[]).await.unwrap_err()), "42710", "a statement that begins with the clause's word");
+        assert!(clash(&lake, "mine", &[], &[], &[], &[], &c("TWICE")).await.is_ok(), "a word no one has");
     }
 
     /// The fixture is unsigned: a node loads its part only when its admin allows that (as `node.rs`'s chores test does).
@@ -1624,7 +1650,7 @@ mod clause_tests {
             (format!("CREATE VIEW v AS SELECT user FROM t {WORD}"), format!("CREATE VIEW v AS SELECT user FROM {s}")),
         ];
         for (sql, want) in cases {
-            assert_eq!(read(&lake, &sql).await.unwrap(), Some(want), "{sql}");
+            assert_eq!(read(&lake, &sql, None).await.unwrap(), Some(want), "{sql}");
         }
     }
 
@@ -1637,7 +1663,7 @@ mod clause_tests {
             sql = format!("SELECT * FROM ({sql}) AS d");
             want = format!("SELECT * FROM ({want}) AS d");
         }
-        assert_eq!(read(&lake, &sql).await.unwrap(), Some(want));
+        assert_eq!(read(&lake, &sql, None).await.unwrap(), Some(want));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1646,10 +1672,10 @@ mod clause_tests {
         let lake = with_sessions().await.unwrap();
         // (a column named so is asked: the part gives its text back, kept by text, so the reads after the first are no call)
         for _ in 0..3 {
-            assert_eq!(read(&lake, "SELECT sessionize FROM t").await.unwrap(), None);
+            assert_eq!(read(&lake, "SELECT sessionize FROM t", None).await.unwrap(), None);
         }
         assert_eq!(lake.state::<crate::clauses::Answers>().unwrap().kept(), 1, "one answer for the text read three times");
-        assert_eq!(read(&lake, "SELECT 'sessionize by user' FROM t -- sessionize").await.unwrap(), None, "in a string and a comment");
+        assert_eq!(read(&lake, "SELECT 'sessionize by user' FROM t -- sessionize", None).await.unwrap(), None, "in a string and a comment");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1657,12 +1683,12 @@ mod clause_tests {
         allow_unsigned();
         let lake = lake().await.unwrap();
         let sql = format!("SELECT user FROM t {WORD}");
-        assert_eq!(read(&lake, &sql).await.unwrap(), None, "no clause is installed yet");
+        assert_eq!(read(&lake, &sql, None).await.unwrap(), None, "no clause is installed yet");
         let r = keep(&lake, "sessions", "/data/sessions-0.1.wasm", None, Grants::default(), SESSIONS.to_vec(), "").await.unwrap();
         install(&lake, "sessions", r).await.unwrap();
-        assert_eq!(read(&lake, &sql).await.unwrap(), Some(format!("SELECT user FROM {}", sessioned("user", 30))));
+        assert_eq!(read(&lake, &sql, None).await.unwrap(), Some(format!("SELECT user FROM {}", sessioned("user", 30))));
         crate::extension::uninstall(&lake, "sessions", false, false).await.unwrap();
-        assert_eq!(read(&lake, &sql).await.unwrap(), None, "UNINSTALLed: the word is plain SQL again");
+        assert_eq!(read(&lake, &sql, None).await.unwrap(), None, "UNINSTALLed: the word is plain SQL again");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1670,7 +1696,7 @@ mod clause_tests {
         allow_unsigned();
         let lake = with_sessions().await.unwrap();
         let sql = format!("CREATE FUNCTION f() AS $$ SELECT user FROM t {WORD} $$");
-        assert_eq!(read(&lake, &sql).await.unwrap(), None, "a body in $$ is one string: its word is no place");
+        assert_eq!(read(&lake, &sql, None).await.unwrap(), None, "a body in $$ is one string: its word is no place");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1679,7 +1705,7 @@ mod clause_tests {
         let lake = with_sessions().await.unwrap();
         let refused = |sql: &str| {
             let (lake, sql) = (lake.clone(), sql.to_string());
-            async move { read(&lake, &sql).await.unwrap_err() }
+            async move { read(&lake, &sql, None).await.unwrap_err() }
         };
         let e = refused("SELECT user FROM t BABBLE GROW").await;
         assert_eq!(crate::codes::of(&e), "38000");
@@ -1701,7 +1727,7 @@ mod clause_tests {
     async fn a_gap_left_out_is_the_declared_default_of_the_part_s_setting() {
         allow_unsigned();
         let lake = with_sessions().await.unwrap();
-        assert_eq!(read(&lake, "SELECT user FROM t SESSIONIZE BY user").await.unwrap(), Some(format!("SELECT user FROM {}", sessioned("user", 30))));
-        assert_eq!(read(&lake, "SELECT user FROM t SESSIONIZE BY user GAP '5 minutes'").await.unwrap(), Some(format!("SELECT user FROM {}", sessioned("user", 5))), "a GAP the statement names wins");
+        assert_eq!(read(&lake, "SELECT user FROM t SESSIONIZE BY user", None).await.unwrap(), Some(format!("SELECT user FROM {}", sessioned("user", 30))));
+        assert_eq!(read(&lake, "SELECT user FROM t SESSIONIZE BY user GAP '5 minutes'", None).await.unwrap(), Some(format!("SELECT user FROM {}", sessioned("user", 5))), "a GAP the statement names wins");
     }
 }

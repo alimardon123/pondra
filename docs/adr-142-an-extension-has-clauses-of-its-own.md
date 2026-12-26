@@ -17,17 +17,22 @@ review of 21 December: an extension claims a word, and rewrites the statement th
    to the leader is the SQL it wrote. So no later step knows of clauses, and a leader that may load no extension still writes what a node with one was asked.
 3. **It is read on the session's language's answer**, so a clause is Pondra's SQL only: in a Spark session its text is refused as before, never half read.
 4. **One statement at its turn.** A script that installs an extension uses its clause in the next statement.
-5. **What is kept is what it wrote.** A view, or a task whose statement isn't in quotes, answers on after UNINSTALL. A body in quotes is kept as written and read as it runs.
+5. **What is kept is what it wrote.** A view, or a task whose statement isn't in quotes, answers on after UNINSTALL. A procedure's body in quotes is kept as written, and each
+   of its statements is read as it runs. A SQL function's or macro's body in quotes takes no clause: it is refused as it is created (42601), and a column of the word's name goes in quotes there.
 6. **The same text means the same everywhere.** The part is asked with nothing granted (no network, secrets, files or queries), and its settings are
    their declared defaults, so a clause can't answer one session one thing and another something else. Its answers can then be kept, by the part's hash, the word and the text.
-7. **An answer is checked.** One statement, no longer than a statement may be (54000), that comes back as it is when read again (eight rounds at most), and
-   no other kind of statement: a query can't come back as a write, a SET or a COMMIT (38000). A door that asked "does this read?" of the text sent stays right.
-8. **INSTALL refuses a word that means something** (42710): SQL's keywords, Pondra's own, other databases' that are refused by name, a function's name, another extension's. A word a later
-   Pondra takes is Pondra's, and `pondra.statements` lists the extension's clause as shadowed.
+7. **An answer is checked.** One statement, no longer than 1 MB or twice the text sent (54000), that comes back as it is when read again (eight rounds at most), and
+   no other kind of statement: a query can't come back as a write, a SET or a COMMIT (38000). A door that only reads asks again of what
+   the clause wrote (25006), so one that couldn't tell from the text sent (`WITH … INSERT … SESSIONIZE`) lets nothing through.
+8. **INSTALL refuses a word that means something** (42710): SQL's keywords, Pondra's own, other databases' that are refused by name, a function's name, another extension's; and
+   a function or statement that comes later may not take an installed clause's word. A word a later Pondra takes is Pondra's, and `pondra.statements` lists the extension's clause as shadowed.
 
 ## Consequences
 
 - A lake whose extensions have no clause pays one look at a kept list. With one, a statement is searched for the word, and only a statement that has it is tokenized and asked about.
+- All of a statement's clauses share one call's time (`PONDRA_EXTENSION_SECS`), or its asker's `statement_timeout` where that is less.
+- A node that may not load the extension (`PONDRA_ALLOW_UNSIGNED_EXTENSIONS`) refuses a statement with the word anywhere outside quotes (0A000), a column of that name too: it can't
+  tell the two apart, and an answer with the clause passed over would be a wrong one. Quoted, `"sessionize"` is always the column.
 - An error in a statement that a clause rewrote names what is wrong without a place in the text, since the text isn't the caller's.
 - Two extensions' clauses may stand in one statement: they are read in turn, until none changes it.
 - `EXPLAIN` shows the plan of the SQL a clause wrote.

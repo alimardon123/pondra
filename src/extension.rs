@@ -104,6 +104,11 @@ pub struct Installed {
     pub clauses: Vec<ClauseAdded>,
 }
 
+impl Installed {
+    /// Has it the clause `word`, in any case?
+    pub fn has_clause(&self, word: &str) -> bool { self.clauses.iter().any(|c| c.word.eq_ignore_ascii_case(word)) }
+}
+
 /// One of an extension's settings: its name (a lower-case word, set under the extension's: `h3.resolution`), the type its
 /// values take (`SETTING_TYPES`), what it is where its session didn't set it (none: no value), and one line on it.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
@@ -530,9 +535,9 @@ pub struct Host {
     /// An installed extension's job (P3), run as its role: asked for its SQL, which is carried out as the role, under the run's
     /// id (`runs::attempt`). Its answer is the job's; `{}` means nothing to do.
     pub job: for<'a> fn(&'a crate::app::App, &'a str, &'a str, &'a crate::routines::Who, Option<String>) -> futures::future::BoxFuture<'a, Result<crate::answer::Answer>>,
-    /// An installed extension's clause (P1), answered as a pure function of the statement's text (`ext_host::clause`): the
+    /// An installed extension's clause (P1), answered in so many seconds as a pure function of the statement's text (`ext_host::clause`): the
     /// part's answer, its text as `clauses::read` checked it.
-    pub clause: for<'a> fn(&'a Lake, &'a str, &'a Installed, &'a str, &'a str, Vec<u32>) -> futures::future::BoxFuture<'a, Result<String>>,
+    pub clause: for<'a> fn(&'a Lake, &'a str, &'a Installed, &'a str, &'a str, Vec<u32>, f64) -> futures::future::BoxFuture<'a, Result<String>>,
 }
 
 /// The registry's extension host: one, or none.
@@ -663,6 +668,9 @@ pub(crate) async fn clash(lake: &Lake, name: &str, functions: &[Described], kind
         if let Some((other, _)) = others.iter().find(|(o, r)| o != name && r.functions.iter().any(|g| g.name == n)) {
             return Err(coded("42723", format!("{name}'s function {n}: the extension {other} has a function {n} already")));
         }
+        if let Some((other, _)) = others.iter().find(|(o, r)| o != name && r.has_clause(n)) {
+            return Err(coded("42723", format!("{name}'s function {n}: the extension {other} has a clause {} already", n.to_uppercase())));
+        }
     }
     let others = || others.iter().filter(|(o, _)| o != name);
     for k in kinds {
@@ -684,6 +692,9 @@ pub(crate) async fn clash(lake: &Lake, name: &str, functions: &[Described], kind
         if let Some((other, _)) = others().find(|(_, r)| r.statements.iter().any(|o| begins(&o.words, &s.words))) {
             return Err(coded("42710", format!("{name}'s statement {}: the extension {other} has a statement that begins so", s.words.join(" "))));
         }
+        if let Some((other, _)) = others().find(|(_, r)| s.words.first().is_some_and(|w| r.has_clause(w))) {
+            return Err(coded("42710", format!("{name}'s statement {}: the extension {other} has a clause {} already", s.words.join(" "), s.words[0])));
+        }
     }
     // (a clause's word is none of SQL's or Pondra's (`clauses::reserved`), nor a statement's leading word, a function's name, nor
     // another installed extension's clause or statement: a clause is found in any statement, so two can't both claim one)
@@ -693,10 +704,12 @@ pub(crate) async fn clash(lake: &Lake, name: &str, functions: &[Described], kind
             return Err(coded("42710", format!("{name}'s clause {w}: {why}")));
         }
         let lower = w.to_ascii_lowercase();
-        if state.scalar_functions().contains_key(lower.as_str()) || state.table_functions().contains_key(lower.as_str()) || state.aggregate_functions().contains_key(lower.as_str()) {
+        let l = lower.as_str();
+        let built_in = state.scalar_functions().contains_key(l) || state.table_functions().contains_key(l) || state.aggregate_functions().contains_key(l) || state.window_functions().contains_key(l);
+        if built_in || routines.iter().any(|(r, x)| x.kind != crate::expander::Kind::Procedure && crate::text::split(r).1 == l) || others().any(|(_, r)| r.functions.iter().any(|f| f.name == l)) {
             return Err(coded("42710", format!("{name}'s clause {w}: a function {lower} is there already")));
         }
-        if let Some((other, _)) = others().find(|(_, r)| r.clauses.iter().any(|o| o.word == w) || r.statements.iter().any(|s| s.words.first().is_some_and(|f| f == w))) {
+        if let Some((other, _)) = others().find(|(_, r)| r.has_clause(w) || r.statements.iter().any(|s| s.words.first().is_some_and(|f| f == w))) {
             return Err(coded("42710", format!("{name}'s clause {w}: the extension {other} has a clause or statement {w} already")));
         }
     }

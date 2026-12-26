@@ -64,18 +64,19 @@ impl crate::lake_state::LakeState for Answers {
 }
 
 /// `sql` with the installed extensions' clauses read into Pondra's SQL: None when nothing changed (no clause, or none in the
-/// text). A text of several statements, or a block, is None: the script runner reads each statement at its turn.
-pub(crate) async fn read(lake: &Lake, sql: &str) -> Result<Option<String>> {
+/// text). `by`: who sent it, whose quota the parts' time is taken from. A text of several statements, or a block, is None: the script runner reads each statement at its turn.
+pub(crate) async fn read(lake: &Lake, sql: &str, by: Option<&crate::auth::Principal>) -> Result<Option<String>> {
     let installed = crate::extension::read(lake).await?;
     if !installed.clauses.iter().any(|(w, _)| hit(sql, w)) || crate::script::is(sql) || several(sql) {
         return Ok(None);
     }
+    let mut time = Time { of: lake, by, ends: None };
     let mut now = std::borrow::Cow::Borrowed(sql);
     for _ in 0..ROUNDS {
         let mut moved = false;
         for (word, i) in &installed.clauses {
             let (ext, record) = &installed.all[*i];
-            if let Some(next) = ask(lake, ext, record, word, &now).await?.filter(|next| *next != *now) {
+            if let Some(next) = ask(lake, ext, record, word, &now, &mut time).await?.filter(|next| *next != *now) {
                 (now, moved) = (next.into(), true);
             }
         }
@@ -87,8 +88,32 @@ pub(crate) async fn read(lake: &Lake, sql: &str) -> Result<Option<String>> {
     Err(coded("38000", format!("{of} still changed the statement after {ROUNDS} rounds: a clause's answer read again must come back as it is")))
 }
 
+/// The time one statement's clauses have, all their rounds together: a call's (`PONDRA_EXTENSION_SECS`), or less where its asker's
+/// statements have less (`users::quota`). It begins with the first call, so a statement whose answers are kept looks up no quota.
+struct Time<'a> {
+    of: &'a Lake,
+    by: Option<&'a crate::auth::Principal>,
+    ends: Option<crate::clock::Instant>,
+}
+
+impl Time<'_> {
+    /// `call`, given the seconds left, once its asker has a turn (`MAX_QUERIES`; one inside a statement that has its turn needs none).
+    async fn call(&mut self, call: impl AsyncFnOnce(f64) -> Result<String>) -> Result<String> {
+        let quota = crate::users::quota(self.of, self.by);
+        let _turn = match crate::audit::inside() {
+            true => None,
+            false => quota.turn().await.map_err(|why| coded("53000", why))?,
+        };
+        let whole = crate::env::secs("PONDRA_EXTENSION_SECS");
+        let ends = *self.ends.get_or_insert_with(|| crate::clock::Instant::now() + quota.timeout.map_or(whole, |t| t.min(whole)));
+        let left = ends.saturating_duration_since(crate::clock::Instant::now());
+        anyhow::ensure!(!left.is_zero(), coded("57014", "the statement's clauses took all the time it has"));
+        call(left.as_secs_f64()).await
+    }
+}
+
 /// What the part of `ext` answers for its `word` in `text`, checked (`fit`): None when the word is at no place in it.
-async fn ask(lake: &Lake, ext: &str, r: &Installed, word: &str, text: &str) -> Result<Option<String>> {
+async fn ask(lake: &Lake, ext: &str, r: &Installed, word: &str, text: &str, time: &mut Time<'_>) -> Result<Option<String>> {
     if !hit(text, word) {
         return Ok(None);
     }
@@ -102,8 +127,10 @@ async fn ask(lake: &Lake, ext: &str, r: &Installed, word: &str, text: &str) -> R
         return Ok(Some(answer));
     }
     let host = Hosts::get().ok_or_else(|| coded("0A000", crate::extension::no_host()))?;
-    let answer = (host.clause)(lake, ext, r, word, text, at).await?;
-    fit(ext, word, text, &answer)?;
+    let answer = time.call(async |secs| (host.clause)(lake, ext, r, word, text, at, secs).await).await?;
+    if answer != text {
+        fit(ext, word, text, &answer)?;
+    }
     if let Some(kept) = kept.filter(|_| answer.len() <= KEPT_TEXT) {
         let mut kept = kept.locked();
         if kept.len() >= KEPT {
@@ -126,7 +153,7 @@ fn hit(sql: &str, word: &str) -> bool {
 
 /// Where `word` is in `sql` as an unquoted word: its byte offsets, outside strings, comments and quoted names (the tokens'
 /// places). A text the tokenizer refuses has none.
-fn places(sql: &str, word: &str) -> Vec<u32> {
+pub(crate) fn places(sql: &str, word: &str) -> Vec<u32> {
     let Some(t) = crate::text::tokens(sql) else { return vec![] };
     t.toks.iter().enumerate().filter_map(|(i, tok)| match tok {
         Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word) => Some(t.start[i] as u32),
@@ -141,12 +168,13 @@ fn several(sql: &str) -> bool {
     solid.iter().enumerate().any(|(i, tok)| matches!(tok, Token::SemiColon) && i + 1 < solid.len())
 }
 
-/// What an answer may be: one statement, no longer than `parsed::LONGEST`, and none of what a statement of the text sent
+/// What an answer may be: one statement, no longer than `parsed::LONGEST` or twice the text sent, and none of what a statement of the text sent
 /// wasn't (a transaction's word, a SET, a variable's change, a cursor, a block, a CALL), nor a write from a read.
 fn fit(ext: &str, word: &str, sent: &str, answer: &str) -> Result<()> {
     let who = format!("{ext}'s {word}");
-    if answer.len() > crate::parsed::LONGEST {
-        return Err(coded("54000", format!("{who} answered a statement longer than {} bytes", crate::parsed::LONGEST)));
+    let most = crate::parsed::LONGEST.max(2 * sent.len());
+    if answer.len() > most {
+        return Err(coded("54000", format!("{who} answered a statement longer than {most} bytes")));
     }
     if answer.trim().is_empty() || several(answer) {
         return Err(coded("38000", format!("{who} answered other than one statement")));
@@ -162,7 +190,7 @@ fn fit(ext: &str, word: &str, sent: &str, answer: &str) -> Result<()> {
     if let Some((what, _)) = kinds.iter().find(|(_, is)| is(answer) && !is(sent)) {
         return Err(coded("38000", format!("{who} answered {what}, which the text it was given wasn't")));
     }
-    let reads = ["SELECT", "VALUES", "FROM"].iter().any(|k| sent.trim_start().get(..k.len()).is_some_and(|s| s.eq_ignore_ascii_case(k)));
+    let reads = crate::statement::begins_a_query(sent);
     if reads && crate::statement::is_write(answer) {
         return Err(coded("38000", format!("{who} answered a write to a statement that reads")));
     }
@@ -224,5 +252,32 @@ mod tests {
         assert!(format!("{e:#}").contains("e's W"), "the extension and its word are named: {e:#}");
         assert!(fit("e", "W", "SELECT 1 FROM t", "SELECT 2 FROM t").is_ok());
         assert!(fit("e", "W", "BEGIN", "BEGIN").is_ok(), "a text that was a transaction's may answer one");
+    }
+
+    /// A write answered to a text that reads is 38000, whatever the text's shape: a WITH, brackets, a comment, TABLE, a bare FROM or EXPLAIN
+    /// (`statement::begins_a_query`). A WITH that says a write may answer one.
+    #[test]
+    fn a_write_answered_to_a_text_that_reads_is_refused_whatever_its_shape() {
+        let write = "INSERT INTO out SELECT 1 FROM t";
+        for sent in ["WITH a AS (SELECT 1 FROM t) SELECT * FROM a", "(SELECT 1 FROM t)", "/* c */ SELECT 1 FROM t", "TABLE t", "FROM t", "EXPLAIN SELECT 1 FROM t"] {
+            let e = fit("e", "W", sent, write).unwrap_err();
+            assert_eq!(crate::codes::of(&e), "38000", "{sent}: {e:#}");
+        }
+        assert!(fit("e", "W", "WITH a AS (SELECT 1 FROM t) INSERT INTO out SELECT * FROM a", write).is_ok(), "a text that writes may answer one");
+    }
+
+    /// What `begins_a_query` says of a text's first words, past comments and brackets; a text of ten thousand brackets is taken as a loop,
+    /// so it does not overflow the stack.
+    #[test]
+    fn begins_a_query_reads_past_comments_and_brackets_and_a_deep_text_is_no_stack() {
+        use crate::statement::begins_a_query;
+        for sql in ["WITH a AS (SELECT 1) SELECT 1", "(SELECT 1)", "/* c */ SELECT 1", "  -- x\nVALUES (1)", "TABLE t", "FROM t", "EXPLAIN SELECT 1"] {
+            assert!(begins_a_query(sql), "{sql}");
+        }
+        for sql in ["WITH a AS (SELECT 1) INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (1)", "", "(", "BEGIN"] {
+            assert!(!begins_a_query(sql), "{sql:?}");
+        }
+        assert!(begins_a_query(&format!("{}SELECT 1", "(".repeat(10_000))));
+        assert!(!begins_a_query(&"(".repeat(10_000)));
     }
 }

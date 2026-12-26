@@ -12,7 +12,7 @@ fn sessions() -> Extension {
 }
 
 /// The tests' clause (`src/clauses.rs`): the word after BABBLE says what it answers. GROW adds to the text at each call, so no
-/// round ever ends; TWICE answers two statements; WRITE answers an INSERT; FAIL refuses; LONG answers past `parsed::LONGEST`. Any other word leaves the text as it is.
+/// round ever ends; LOOP never answers, so only the call's time ends it; TWICE answers two statements; WRITE answers an INSERT; FAIL refuses; LONG answers past `parsed::LONGEST`. Any other word leaves the text as it is.
 fn babble(text: &str, at: &[usize]) -> Result<String, String> {
     let p = *at.first().ok_or("BABBLE has no place")?;
     let verb = ident(text[p + "BABBLE".len()..].trim_start()).map_or("", |(v, _)| v);
@@ -21,6 +21,8 @@ fn babble(text: &str, at: &[usize]) -> Result<String, String> {
         "TWICE" => Ok("SELECT 1; SELECT 2".into()),
         "WRITE" => Ok("INSERT INTO t VALUES (1)".into()),
         "FAIL" => Err("no thanks".into()),
+        // (a loop the optimizer can't drop: the host's clock is what stops it)
+        "LOOP" => loop { std::hint::black_box(0u8); },
         "LONG" => Ok(format!("SELECT '{}'", "x".repeat(1 << 20))),
         _ => Ok(text.to_string()),
     }
