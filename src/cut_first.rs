@@ -1,13 +1,15 @@
-//! The rows of a LIMIT and an OFFSET are cut before another order sorts them. DataFusion places a sort as far down as an order is
+//! Rows that come in an order, and the steps over them that nobody asks for one. DataFusion places a sort as far down as an order is
 //! kept (`EnsureRequirements`), and a limit keeps its input's: so the sort of `SELECT * FROM (SELECT * FROM t ORDER BY a OFFSET
 //! 6) q ORDER BY b` went below the OFFSET, which then left out the first six by `b`; and `LIMIT 3 OFFSET 6` lost rows, as the
 //! sort was given the three for a count of its own (55.1, 12-26). A window's or a merge's order went down the same way.
 //!
 //! The rule also takes a sort away whose order doesn't show over it, `SELECT a FROM t ORDER BY b OFFSET 6`: any six rows were
-//! left out then. (So does a step over one that doesn't show it, below the limit: `over_sort` leaves it neither.)
+//! left out then. And where a step over a sort works something out, it deals the rows out to every core and gathers them as they
+//! come: `SELECT upper(name) FROM (SELECT * FROM t ORDER BY a) q` gave rows in any order once they were more than one batch.
 //!
 //! So what a limit cuts by an order that doesn't show is planned by itself, and so is a limit below a step that asks for an
-//! order: the rule sees each as one step with nothing below.
+//! order: the rule sees each as one step with nothing below. The steps over a sort, up to the limit or to the answer, take its
+//! rows as they come (`over`).
 
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
@@ -19,11 +21,14 @@ use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::statistics::StatisticsContext;
-use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PhysicalExpr, PlanProperties, Statistics, StatisticsArgs};
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties, Statistics, StatisticsArgs};
 use std::sync::Arc;
 
 /// `plan` as `rule`, which places the sorts, makes it: each limit below an order asked for by itself, and then what is over it.
 pub(crate) fn placed(rule: &dyn PhysicalOptimizerRule, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+    if !said(&plan) && through(&plan, said) {
+        return over(rule, plan, said, config);
+    }
     let apart = held(rule, plan, config, false)?;
     let placed = rule.optimize(apart.data, config)?;
     if !apart.transformed {
@@ -44,8 +49,8 @@ fn held(rule: &dyn PhysicalOptimizerRule, plan: Arc<dyn ExecutionPlan>, config: 
             return Ok(Transformed::yes(Arc::new(CutExec(placed(rule, plan, config)?))));
         }
         let rows = plan.children()[0].clone();
-        if rows.output_ordering().is_none() && sorted(&rows) {
-            let rows = Arc::new(CutExec(over_sort(rule, rows, config)?));
+        if !sort(&rows) && through(&rows, sort) {
+            let rows = Arc::new(CutExec(over(rule, rows, sort, config)?));
             return replace_children_if_necessary(plan, vec![rows]).map(Transformed::yes);
         }
     }
@@ -64,19 +69,25 @@ fn held(rule: &dyn PhysicalOptimizerRule, plan: Arc<dyn ExecutionPlan>, config: 
     }
 }
 
-/// Whether a sort's rows come through to `plan` in its order, by steps that take one input and ask for no order.
-fn sorted(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    let through = || matches!((&plan.children()[..], &plan.maintains_input_order()[..], &plan.required_input_ordering()[..]), ([c], [true], [None]) if sorted(c));
-    plan.is::<SortExec>() || through()
+fn sort(plan: &Arc<dyn ExecutionPlan>) -> bool { plan.is::<SortExec>() }
+
+/// Whether `plan` holds the order of the whole statement (`OutputRequirements` puts one over its sort).
+fn said(plan: &Arc<dyn ExecutionPlan>) -> bool { plan.is::<OutputRequirementExec>() && plan.required_input_ordering()[0].is_some() }
+
+/// Whether the rows of the step that `ends` come through to `plan` in their order, by steps that take one input and ask for no
+/// order.
+fn through(plan: &Arc<dyn ExecutionPlan>, ends: fn(&Arc<dyn ExecutionPlan>) -> bool) -> bool {
+    let kept = || matches!((&plan.children()[..], &plan.maintains_input_order()[..], &plan.required_input_ordering()[..]), ([c], [true], [None]) if through(c, ends));
+    ends(plan) || kept()
 }
 
-/// `plan`, which a sort's rows come through to (`sorted`), over that sort placed by itself. The steps between take its one
-/// partition as it comes: nobody asks for an order there, so the rule would deal the rows out and gather them in any.
-fn over_sort(rule: &dyn PhysicalOptimizerRule, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-    if plan.is::<SortExec>() {
+/// `plan` over the step that `ends` (`through`) placed by itself. The steps between take its one partition as it comes: nobody
+/// asks for an order there, so the rule would deal the rows out and gather them in any.
+fn over(rule: &dyn PhysicalOptimizerRule, plan: Arc<dyn ExecutionPlan>, ends: fn(&Arc<dyn ExecutionPlan>) -> bool, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+    if ends(&plan) {
         return placed(rule, plan, config);
     }
-    let below = over_sort(rule, plan.children()[0].clone(), config)?;
+    let below = over(rule, plan.children()[0].clone(), ends, config)?;
     replace_children_if_necessary(plan, vec![below])
 }
 
@@ -109,6 +120,26 @@ mod tests {
         let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
         let row = |b: &datafusion::arrow::record_batch::RecordBatch, r| b.columns().iter().map(|c| array_value_to_string(c, r).unwrap()).collect::<Vec<_>>().join(",");
         batches.iter().flat_map(|b| (0..b.num_rows()).map(|r| row(b, r))).collect()
+    }
+
+    /// A statement's order holds under what is worked out over it, in batches of two rows dealt out to four cores.
+    #[tokio::test]
+    async fn an_order_holds_under_what_is_worked_out_over_it() {
+        const N: &str = "SELECT i AS a, 100 - i AS b, i % 3 AS c FROM generate_series(1, 99) AS s(i)";
+        let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(4).with_batch_size(2), Arc::new(RuntimeEnv::default()));
+        let by = |key: &dyn Fn(i64) -> (i64, i64)| {
+            let mut all: Vec<i64> = (1..100).collect();
+            all.sort_by_key(|a| key(*a));
+            all.into_iter().map(|a| (a * 2).to_string()).collect::<Vec<_>>()
+        };
+        for (sql, want) in [
+            (format!("SELECT a * 2 AS x FROM (SELECT * FROM ({N}) n ORDER BY b) q"), by(&|a| (-a, 0))),
+            (format!("SELECT x + x AS x FROM (SELECT a + 0 AS x FROM (SELECT a, b, c FROM ({N}) n ORDER BY c, b) p) q"), by(&|a| (a % 3, -a))),
+            (format!("SELECT a * 2 AS x FROM (SELECT * FROM ({N}) n ORDER BY b) q OFFSET 90"), by(&|a| (-a, 0))[90..].to_vec()),
+            (format!("SELECT a * 2 AS x FROM (SELECT a FROM (SELECT * FROM ({N}) n ORDER BY c, b LIMIT 50) p) q"), by(&|a| (a % 3, -a))[..50].to_vec()),
+        ] {
+            assert_eq!(rows(&ctx, &sql).await, want, "{sql}");
+        }
     }
 
     /// Each order over a cut one, on one core and on four; DataFusion's own session gives other rows for each: the day it gives

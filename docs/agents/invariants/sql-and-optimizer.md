@@ -312,7 +312,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    other rows: `SELECT * FROM (SELECT * FROM t ORDER BY a OFFSET 6) q ORDER BY b` left out the first six by `b`. `Placed`
    (522) places the sorts of a limit below an order that is asked for by itself, and hands the rule one step with nothing
    below it. A step of ours that leaves rows out by the order they come in asks for that order (`required_input_ordering`),
-   or is held so too. `cargo test --lib cut_first::`, tests/forms/cut_first.slt
+   or is held so too. Nor does the rule see the steps over a sort that the answer or a limit takes the rows of: `SELECT
+   upper(name) FROM (SELECT * FROM t ORDER BY a) q` dealt them out to every core, and gave them as they came. A test of an
+   order needs more rows than one batch, or batches of two. `cargo test --lib cut_first::`, tests/forms/cut_first.slt
 486. **A subquery's ORDER BY holds for what reads its rows in turn** (`kept_order.rs`). DataFusion's planner drops it
    (`enable_subquery_sort_elimination`, off in `optimize::config`), and nothing below asks for an order nobody said. `kept`
    reads each statement's and each view's plan as it is made (`engine::planned_in`): the statement's own answer through
