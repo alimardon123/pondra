@@ -23447,7 +23447,7 @@ mod tests {
         .await
     }
 
-    /// A COMMIT whose transaction holds the lock of each row it writes lands beside the appends on their way to its table (ADR-179,
+    /// A COMMIT whose transaction holds the lock of each row it writes lands beside the appends on their way to its table (ADR-183,
     /// invariant 657): it waits for none of them, and no change of either is lost. One that took no locks waits for them (`locks::close`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_commit_that_holds_its_rows_locks_waits_for_no_append() {
@@ -23509,7 +23509,7 @@ mod tests {
         .await
     }
 
-    /// An INSERT of more rows than locks are taken for, beside a COMMIT that closes no table (ADR-179) and inserts one of its keys: one
+    /// An INSERT of more rows than locks are taken for, beside a COMMIT that closes no table (ADR-183) and inserts one of its keys: one
     /// of the two is refused, whichever comes second, and the other's row stays.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_commit_and_an_insert_past_the_locks_never_both_take_a_key() {

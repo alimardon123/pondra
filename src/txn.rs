@@ -7014,7 +7014,7 @@ pub async fn commit_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate:
 /// Most rows of a COMMIT whose locks are looked for one by one (`holds_its_rows`): many more take long to write, which a gate adds little to.
 const FEW: usize = 1_000;
 
-/// Does the transaction hold the lock of every row it writes, on this leader, now (ADR-179)? Not where it took none (REPEATABLE READ, a
+/// Does the transaction hold the lock of every row it writes, on this leader, now (ADR-183)? Not where it took none (REPEATABLE READ, a
 /// COPY's rows, more than `locks::LOCK_MAX`), its lease ran out, or another leader granted them. Its rows are unpacked for it on the way.
 async fn holds_its_rows(lake: &Lake, c: &mut Commit) -> bool {
     if !c.loads.is_empty() || !c.load_rows.is_empty() {

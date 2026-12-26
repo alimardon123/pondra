@@ -1,4 +1,4 @@
-# ADR-179: a COMMIT that holds its rows' locks closes no table
+# ADR-183: a COMMIT that holds its rows' locks closes no table
 
 **Date:** 2026-12-26 · **Status:** accepted, built · **Goes on from:** ADR-067 §7, ADR-178
 
