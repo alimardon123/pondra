@@ -169,3 +169,31 @@ SELECT * FROM "duplicate key"
 
 statement ok
 DROP SCHEMA qp CASCADE
+
+# a column whose name holds `pg_` is none of the catalog's: a materialized view follows it
+statement ok
+CREATE TABLE cv_films (id INT, pg_rating TEXT, _pg_change_type TEXT)
+
+statement ok
+INSERT INTO cv_films VALUES (1, 'PG-13', 'insert'), (2, 'G', 'insert')
+
+statement ok
+CREATE MATERIALIZED VIEW cv_rated AS SELECT pg_rating, count(*) AS n FROM cv_films WHERE _pg_change_type <> 'delete' GROUP BY pg_rating
+
+statement ok
+CREATE MATERIALIZED VIEW cv_lower AS SELECT id, pg_catalog.lower(pg_rating) AS l, pg_typeof(id)::text AS t FROM cv_films
+
+query TI
+SELECT * FROM cv_rated ORDER BY 1
+----
+G 1
+PG-13 1
+
+query ITT
+SELECT * FROM cv_lower ORDER BY 1
+----
+1 pg-13 integer
+2 g integer
+
+statement error 0A000
+CREATE MATERIALIZED VIEW cv_none AS SELECT id, pg_get_userbyid(10) AS u FROM cv_films

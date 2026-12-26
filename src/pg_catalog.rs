@@ -198,11 +198,17 @@ pub(crate) fn of_write(sql: &str) -> bool {
     (wanted(sql) && (speaks() || names_catalog(sql) || holds(&["pg_information_schema"])) && within(sql)) || holds(&["pondra_reg", "pondra_oid("])
 }
 
-/// Does `sql` hold a word of the catalog's (`wanted`) that is one, in its code: no string, nor a part of another name (`jpg_url`),
-/// nor `pg_typeof`, which every session has?
+/// Does `sql` read the catalog in its code (`wanted`'s words, in no string)? Of the names that hold `pg_`, only a table of
+/// the catalog's, what `pg_catalog.` stands before, and a call do: a column `pg_rating`, `jpg_url` or `_pg_change_type`
+/// doesn't, nor `pg_typeof`, which every session has.
 fn within(sql: &str) -> bool {
-    static PART: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"[a-z0-9_]*[a-z0-9]pg_|\bpg_typeof\b").expect("a regex"));
-    wanted(sql) && wanted(&PART.replace_all(&code(sql), "_"))
+    static NAMES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"(pg_catalog"?\s*\.\s*"?)?\b(\w*pg_\w*)("?\s*\()?"#).expect("a regex"));
+    let kept = |c: &regex::Captures| {
+        let (name, called) = (&c[2], c.get(3).is_some());
+        let reads = name.starts_with("pg_") && (c.get(1).is_some() || called || name.ends_with("information_schema") || CATALOG.iter().any(|(n, _)| *n == name));
+        if reads && name != "pg_typeof" { c[0].to_string() } else { "_".into() }
+    };
+    wanted(sql) && wanted(&NAMES.replace_all(&code(sql), kept))
 }
 
 /// Does a stored text read Postgres's catalog? What it answers is then its reader's: the tables they may see (`path::reads_current`).
@@ -4428,10 +4434,11 @@ mod tests {
     #[tokio::test]
     async fn a_writes_query_reads_the_catalog_by_its_names() {
         speaking_as("ann", true, async {
-            for sql in ["SELECT id, jpg_url FROM photos", "SELECT mpg_city + epg_id AS jpg_ FROM cars", "SELECT * FROM t WHERE s = 'pg_class'", "SELECT 'current_setting'"] {
+            for sql in ["SELECT id, jpg_url FROM photos", "SELECT mpg_city + epg_id AS jpg_ FROM cars", "SELECT * FROM t WHERE s = 'pg_class'", "SELECT 'current_setting'",
+                "SELECT pg_rating, _pg_change_type FROM films", "SELECT pg_typeof(id), pg_catalog.pg_typeof(id), pg_catalog.lower(t) FROM films"] {
                 assert!(!of_write(sql), "{sql}");
             }
-            for sql in ["SELECT jpg_url, relname FROM photos, pg_class", "SELECT oid FROM pg_catalog.pg_class", "SELECT current_setting('timezone')", "SELECT pondra_regclass('t')", "SELECT 't'::regclass",
+            for sql in ["SELECT jpg_url, relname FROM photos, pg_class", "SELECT oid FROM pg_catalog.pg_class", "SELECT oid FROM \"pg_catalog\".\"pg_class\"", "SELECT pg_get_userbyid (10)", "SELECT 1 FROM pg_catalog.pg_none", "SELECT current_setting('timezone')", "SELECT pondra_regclass('t')", "SELECT 't'::regclass",
                 "SELECT CAST('t' AS regclass)", "SELECT table_name FROM information_schema.tables"] {
                 assert!(of_write(sql), "{sql}");
             }
