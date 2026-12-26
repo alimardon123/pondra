@@ -21,7 +21,13 @@ type Plan = (Arc<dyn ExecutionPlan>, Arc<TaskContext>, usize); // (and about the
 /// What a lake keeps for its flushes (invariant 301): each query's plans over a flush's new rows, kept to run again
 /// (`keep`), by `Key`. A cache on the lake's line (`cache`): at most 512 keys
 /// and `MOST` bytes, the least recently used going first, and the memory watch takes it back as it takes the others.
-pub struct Plans(Mutex<ByteLru<Key, Vec<Plan>>>);
+pub struct Plans(Kept);
+
+/// Plans kept to run again, by `Key`.
+pub(crate) type Kept = Mutex<ByteLru<Key, Vec<Plan>>>;
+
+/// None kept yet, and at most 512 keys and `MOST` bytes ever.
+pub(crate) fn kept() -> Kept { Mutex::new(ByteLru::new(MOST).with_count(512)) }
 
 /// A kept plan's key: its kind, query, partitions and the functions' fingerprint, and its rows' fields, compared field by
 /// field (`query::Form`: a printed field's metadata comes in an order of its own each time).
@@ -35,7 +41,7 @@ impl crate::lake_state::LakeState for Plans {
     const NAME: &'static str = "fresh";
     const ABOUT: &'static str = "the plans of its views' and feeds' queries over a flush's new rows, kept to run again";
     fn make() -> Self {
-        Plans(Mutex::new(ByteLru::new(MOST).with_count(512)))
+        Plans(kept())
     }
     fn cache(self: Arc<Self>) -> Option<Arc<dyn Charged>> {
         Some(self)
@@ -52,19 +58,24 @@ impl Charged for Plans {
 /// plan first (a row-by-row view carries its ids through it; `kind` names what it does). Another
 /// table it reads, or a function that may answer otherwise next time (`now()`), plans it afresh.
 pub async fn run(lake: &Lake, source: &str, s: SchemaRef, rows: &[RecordBatch], sql: &str, kind: &str, prepare: impl FnOnce(LogicalPlan) -> Result<LogicalPlan>) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    run_in(&lake.state::<Plans>()?.0, lake, source, (s, rows), sql, kind, prepare).await
+}
+
+/// `run`, its plan kept in `plans`.
+pub(crate) async fn run_in(plans: &Kept, lake: &Lake, source: &str, (s, rows): (SchemaRef, &[RecordBatch]), sql: &str, kind: &str, prepare: impl FnOnce(LogicalPlan) -> Result<LogicalPlan>) -> Result<(SchemaRef, Vec<RecordBatch>)> {
     // (the rows are converted only in the columns the plan reads: a value that can't be read in a column nobody reads goes
     // unseen. The rows passed their table's rules before (`rules::fit`), so a query that does read it refuses it, as the table would)
     let parts = if rows.iter().map(|b| b.num_rows()).sum::<usize>() < 1 << 17 { 1 } else { lake.partitions() }; // (a flush's rows: one; a view's filling: every core)
     let functions = lake.cat.scan_raw("f/", "f0").await?; // (a function replaced is planned again)
-    let (plans, key) = (lake.state::<Plans>()?, (format!("{kind}\0{sql}\0{parts}\0{:x}", fingerprint(&functions)), s.fields().clone()));
+    let key = (format!("{kind}\0{sql}\0{parts}\0{:x}", fingerprint(&functions)), s.fields().clone());
     // (a kept plan is taken out while it runs, so two runs at once never share its operators' state, a window's held
     // rows among it: a run that finds none plans afresh. Taken out here, not cloned: the lock is not held while it runs)
-    let taken = plans.0.lock().unwrap().get_mut(&key).and_then(Vec::pop);
+    let taken = plans.lock().unwrap().get_mut(&key).and_then(Vec::pop);
     if let Some((plan, task, bytes)) = taken {
         let renewed = renew(&plan, rows)?;
         let schema = renewed.schema();
         let out = datafusion::physical_plan::collect(renewed, task.clone()).await?;
-        keep(&plans, key, (plan, task, bytes)); // (the plan taken out, not the copy that ran: that one holds these rows; a run that failed keeps none)
+        keep(plans, key, (plan, task, bytes)); // (the plan taken out, not the copy that ran: that one holds these rows; a run that failed keeps none)
         return Ok((schema, out));
     }
     // (planned as the node's own work: a view's, a task's or a feed's rows, which read what its definition reads, whoever
@@ -93,7 +104,7 @@ pub async fn run(lake: &Lake, source: &str, s: SchemaRef, rows: &[RecordBatch], 
         // (kept only now that its run succeeded: the copy kept shares the windows' state with `physical`, which ran)
         let (plan, task) = (renew(&physical, &[])?, kept_task(&task)); // (holding none of these rows, nor its lake)
         let bytes = bytes_of(&plan, &task);
-        keep(&plans, key, (plan, task, bytes));
+        keep(plans, key, (plan, task, bytes));
     }
     Ok((physical.schema(), out))
 }
@@ -101,9 +112,9 @@ pub async fn run(lake: &Lake, source: &str, s: SchemaRef, rows: &[RecordBatch], 
 /// Keeps a plan for the next run of its key, at most 8 a key (writes packed side by side each find one, and plan
 /// nothing), charged what its plans hold. (A plan taken out to run leaves its key's charge as it was until it is kept
 /// again: a moment's count too high, never too low.)
-fn keep(plans: &Plans, key: Key, kept: Plan) {
+fn keep(plans: &Kept, key: Key, kept: Plan) {
     let gone = {
-        let mut plans = plans.0.lock().unwrap();
+        let mut plans = plans.lock().unwrap();
         let mut of_key = plans.pop(&key).unwrap_or_default();
         if of_key.len() < 8 {
             of_key.push(kept);
