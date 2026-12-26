@@ -1,19 +1,27 @@
-//! A row's group found by its keys' places: where every key is a whole number (a date too) and their values lie close together,
-//! `(store, week)`'s say, each value less its column's least is a place in that column, and the columns' places put together are
-//! one place in an array of groups. No hash, no probe and no key compared: a few steps a row, each of them over a column at a
-//! time. `few_groups` took 26 ns a row to find the groups of TPC-DS's `ss_quantity, ss_store_sk`, and takes 3 so.
+//! A row's group found by its keys' places. Where every key is a whole number (a date, or a boolean) or a short text (by its number
+//! among the column's texts: `Codes`) and their values lie close together, `(store, week)`'s say, each value less its column's
+//! least is a place in that column, and the columns' places put together are one place in an array of groups. No hash, no probe
+//! and no key compared: a few steps a row, each of them over a column at a time. `few_groups` took 26 ns a row to find the groups
+//! of TPC-DS's `ss_quantity, ss_store_sk`, and takes 3 so.
 //!
 //! It stands before the table that holds the groups, and only remembers what that said: a place met for the first time is asked
 //! of the table (`found`), and so is every one again after a value outside the ranges has moved them. The ranges are those of
-//! the values met, with room to grow; where they are more than `MOST` places in all, or far more than the rows there are, it
-//! says so once and is done, and the table is asked row by row as before.
-use datafusion::arrow::array::{Array, ArrayData, ArrayRef};
+//! the values met, with room to grow; where they are more places than it was given, or far more than the rows there are, it says
+//! so once and is done, and the table is asked row by row as before.
+use crate::few_groups::views;
+use datafusion::arrow::array::{Array, ArrayData, ArrayRef, Int32Array};
 use datafusion::arrow::buffer::NullBuffer;
+use datafusion::arrow::compute::cast;
+use datafusion::arrow::datatypes::DataType;
+use std::cell::LazyCell;
 
 /// The places there may be: at 4 bytes each they stay in a core's own cache.
-const MOST: u64 = 1 << 16;
+const MOST: u64 = 1 << 18;
 /// And how many for each row of the batch that asks for them.
-const A_ROW: u64 = 8;
+const A_ROW: u64 = 32;
+/// How many there may be whatever the groups, and for each group worth keeping.
+const FEW: u64 = 1 << 15;
+const A_GROUP: u64 = 4;
 
 const EMPTY: u32 = u32::MAX;
 
@@ -27,8 +35,10 @@ struct Range {
 
 pub(crate) struct Places {
     ranges: Vec<Range>,
+    codes: Vec<Codes>, // (a column's, where it is one of texts)
     groups: Vec<u32>,
     places: Vec<u32>, // (one batch's)
+    most: LazyCell<usize, Box<dyn FnOnce() -> usize + Send>>,
 }
 
 /// A whole number's bits as they stand in an array.
@@ -68,15 +78,33 @@ macro_rules! over {
 }
 
 impl Places {
-    /// For `keys` columns of whole numbers.
-    pub(crate) fn new(keys: usize) -> Places { Places { ranges: vec![Range::default(); keys], groups: vec![], places: vec![] } }
+    /// For `keys` columns of whole numbers, booleans or short texts, where `most` groups are worth keeping, which is asked once it matters.
+    pub(crate) fn new(keys: usize, most: impl FnOnce() -> usize + Send + 'static) -> Places {
+        let codes = (0..keys).map(|_| Codes::default()).collect();
+        Places { ranges: vec![Range::default(); keys], codes, groups: vec![], places: vec![], most: LazyCell::new(Box::new(most)) }
+    }
 
-    pub(crate) fn size(&self) -> usize { (self.groups.capacity() + self.places.capacity()) * 4 }
+    /// The groups worth keeping.
+    pub(crate) fn most(&self) -> usize { *self.most }
+
+    /// How many groups there can be while the ranges are as they are.
+    pub(crate) fn len(&self) -> usize { self.groups.len() }
+
+    pub(crate) fn size(&self) -> usize { (self.groups.capacity() + self.places.capacity()) * 4 + self.codes.iter().map(Codes::size).sum::<usize>() }
 
     /// Each row's group into `out`; `found` says the group of a row whose place has none yet. False, with nothing asked, where the
     /// values lie too far apart, now and from then on.
     pub(crate) fn groups(&mut self, keys: &[ArrayRef], mut found: impl FnMut(usize) -> u32, out: &mut Vec<usize>) -> bool {
-        let keys: Vec<(ArrayData, Option<NullBuffer>)> = keys.iter().map(|k| (k.to_data(), k.logical_nulls().filter(|n| n.null_count() > 0))).collect();
+        let whole = |(key, codes): (&ArrayRef, &mut Codes)| {
+            let nulls = key.logical_nulls().filter(|n| n.null_count() > 0);
+            let key = match key.data_type() {
+                DataType::Utf8View | DataType::BinaryView => Int32Array::from(codes.of(views(key), nulls.as_ref(), MOST as usize)?).to_data(),
+                DataType::Boolean => cast(key, &DataType::Int8).ok()?.to_data(),
+                _ => key.to_data(),
+            };
+            Some((key, nulls))
+        };
+        let Some(keys) = keys.iter().zip(&mut self.codes).map(whole).collect::<Option<Vec<_>>>() else { return false };
         if !self.place(&keys) && !(self.widen(&keys) && self.place(&keys)) {
             return false;
         }
@@ -126,9 +154,10 @@ impl Places {
         // (with room above each column's values, where there is some: weeks come in order)
         let all = |of: &[Range]| of.iter().try_fold(1u64, |all, r| all.checked_mul(r.values + 1)).unwrap_or(u64::MAX);
         let roomy: Vec<Range> = ranges.iter().map(|r| Range { values: r.values.next_power_of_two().min((i64::MAX as i128 - r.least as i128 + 1).min(MOST as i128) as u64), ..*r }).collect();
-        let mut ranges = if all(&roomy) <= most { roomy } else { ranges };
+        let worth = |places: u64| places <= most && (places <= FEW || places <= A_GROUP * *self.most as u64);
+        let mut ranges = if worth(all(&roomy)) { roomy } else { ranges };
         let places = all(&ranges);
-        if places > most {
+        if !worth(places) {
             return false;
         }
         let mut step = 1u32;
@@ -173,6 +202,74 @@ fn ends<T: Whole>(values: &[T], nulls: Option<&NullBuffer>) -> Option<(i64, i64)
     (least <= greatest).then_some((least, greatest))
 }
 
+/// A column's short texts, numbered as they first come, so that they are whole numbers close together too. A text of 12 bytes or
+/// fewer is its view, one 128-bit number (`few_groups`).
+#[derive(Default)]
+struct Codes {
+    texts: Vec<u128>,
+    slots: Vec<u32>, // (open addressing, twice the texts or more)
+}
+
+impl Codes {
+    fn size(&self) -> usize { self.texts.capacity() * 16 + self.slots.capacity() * 4 }
+
+    /// Each view's number, NULL's any; `None` where one is a longer text's, or there are more than `most`.
+    fn of(&mut self, views: &[u128], nulls: Option<&NullBuffer>, most: usize) -> Option<Vec<i32>> {
+        if self.slots.is_empty() {
+            self.slots = vec![EMPTY; 64];
+        }
+        let mut longest = 0;
+        let mut code = |view: u128| {
+            longest = longest.max(view as u32);
+            self.code(view) as i32
+        };
+        // (a NULL's view may be anything: it counts as the empty text's)
+        let codes = match nulls {
+            None => views.iter().map(|&v| code(v)).collect(),
+            Some(nulls) => views.iter().zip(nulls).map(|(&v, there)| code(if there { v } else { 0 })).collect(),
+        };
+        (longest <= 12 && self.texts.len() <= most).then_some(codes)
+    }
+
+    #[inline(always)]
+    fn code(&mut self, view: u128) -> u32 {
+        let mut at = Self::slot(view, self.slots.len());
+        loop {
+            match self.slots[at] {
+                EMPTY => return self.met(at, view),
+                code if self.texts[code as usize] == view => return code,
+                _ => at = (at + 1) & (self.slots.len() - 1),
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn slot(view: u128, slots: usize) -> usize {
+        let mixed = (view as u64 ^ ((view >> 64) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        (mixed >> (64 - slots.trailing_zeros())) as usize
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn met(&mut self, at: usize, view: u128) -> u32 {
+        let code = self.texts.len() as u32;
+        self.texts.push(view);
+        self.slots[at] = code;
+        if self.texts.len() * 2 > self.slots.len() {
+            let more = self.slots.len() * 4;
+            self.slots = vec![EMPTY; more];
+            for (code, &text) in self.texts.iter().enumerate() {
+                let mut at = Self::slot(text, more);
+                while self.slots[at] != EMPTY {
+                    at = (at + 1) & (more - 1);
+                }
+                self.slots[at] = code as u32;
+            }
+        }
+        code
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,7 +282,7 @@ mod tests {
     /// values lie too far apart it is done.
     #[test]
     fn a_place_is_its_keys_group() {
-        let mut places = Places::new(3);
+        let mut places = Places::new(3, || 1 << 14);
         let mut groups: HashMap<(Option<i64>, Option<i32>, Option<u8>), u32> = HashMap::new();
         let mut asked = 0;
         for (n, (from, shift)) in [(5270i64, 0), (5274, -3), (5200, 5), (5270, 0), (5300, 0)].into_iter().enumerate() {
@@ -212,21 +309,43 @@ mod tests {
         assert!(!places.groups(&far, |_| unreachable!(), &mut vec![]));
     }
 
+    /// Every text of 12 bytes or fewer has a number of its own, the same each time it comes, whatever lies under a NULL; a
+    /// longer one, or more than the most, has none.
+    #[test]
+    fn a_short_text_has_a_number() {
+        let text = |n: usize| ["", "a", "aa", "a\0", "twelve bytes"].get(n).map_or_else(|| format!("t{n}"), |t| t.to_string());
+        let mut codes = Codes::default();
+        let mut numbers: HashMap<String, i32> = HashMap::new();
+        for batch in 0..4 {
+            let texts: Vec<Option<String>> = (0..3_000).map(|n| (n % 17 != batch).then(|| text(n * 7 % (400 * (batch + 1))))).collect();
+            let column = StringViewArray::from_iter(texts.iter().map(|t| t.as_deref()));
+            let got = codes.of(column.views(), column.nulls(), 2_000).unwrap();
+            for (t, n) in texts.into_iter().zip(got).filter_map(|(t, n)| Some((t?, n))) {
+                assert_eq!(*numbers.entry(t.clone()).or_insert(n), n, "{t}");
+            }
+        }
+        assert_eq!(numbers.values().collect::<std::collections::HashSet<_>>().len(), numbers.len());
+        assert!(numbers.len() > 1_500 && codes.size() > numbers.len() * 20);
+        let long = StringViewArray::from(vec![Some("a"), Some("thirteen byte"), None]);
+        assert!(codes.of(long.views(), long.nulls(), 2_000).is_none());
+        assert!(Codes::default().of(long.slice(0, 1).views(), None, 0).is_none());
+    }
+
     #[test]
     fn the_ends_of_a_type_have_places() {
         let mut out = vec![];
         for values in [vec![i64::MAX, i64::MAX - 3, i64::MAX], vec![i64::MIN, i64::MIN + 1]] {
             let mut next = 0;
-            let mut places = Places::new(1);
+            let mut places = Places::new(1, || 1 << 14);
             let keys: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(values.clone()))];
             assert!(places.groups(&keys, |_| { next += 1; next - 1 }, &mut out));
             assert_eq!(out.len(), values.len());
             assert_ne!(out[0], out[1]);
         }
-        let mut places = Places::new(1);
+        let mut places = Places::new(1, || 1 << 14);
         let both: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![i64::MIN, i64::MAX]))];
         assert!(!places.groups(&both, |_| unreachable!(), &mut out));
-        let mut places = Places::new(1);
+        let mut places = Places::new(1, || 1 << 14);
         let none: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![None::<i64>; 10]))];
         assert!(places.groups(&none, |_| 0, &mut out) && out == [0; 10]);
     }

@@ -21,6 +21,7 @@
 use datafusion::arrow::array::{Array, ArrayData, ArrayRef, AsArray, BinaryViewArray, BooleanArray, RecordBatch};
 use datafusion::arrow::buffer::{BooleanBuffer, MutableBuffer, NullBuffer};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
+use datafusion::arrow::util::bit_util::get_bit;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{internal_err, Result};
@@ -31,6 +32,7 @@ use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::GroupsAccumulatorAdapter;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::aggregates::{aggregate_expressions, evaluate_group_by, AggregateExec, AggregateMode};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, RecordOutput};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -46,6 +48,9 @@ use std::sync::{Arc, Mutex};
 /// Groups a partial aggregate keeps in its own table before it hands the rest of its input on: past them the table
 /// no longer stays in cache, and DataFusion's finds a group as fast.
 pub const MOST: usize = 1 << 13;
+/// Where the rows' groups are found by their keys' places (`Places`), without the table, as many more are kept as there are times
+/// this many rows for.
+const ROWS_A_GROUP: usize = 16;
 
 /// How a key column's values become words.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -84,15 +89,20 @@ impl Kind {
         }
     }
 
-    /// The word of one row of a column of whole numbers.
+    /// Whether its values may lie close together (`Places`).
+    fn near(&self) -> bool { *self != Kind::Fixed(16) }
+
+    /// The word of one row of a column.
     fn word(self, column: &ArrayData, row: usize) -> u128 {
         let (buffer, at) = (&column.buffers()[0], column.offset() + row);
         match self {
             _ if column.is_null(row) => self.null(),
+            Kind::Bool => get_bit(buffer, at) as u128,
             Kind::Fixed(1) => buffer.as_slice()[at] as u128,
             Kind::Fixed(2) => buffer.typed_data::<u16>()[at] as u128,
             Kind::Fixed(4) => buffer.typed_data::<u32>()[at] as u128,
-            _ => buffer.typed_data::<u64>()[at] as u128,
+            Kind::Fixed(8) => buffer.typed_data::<u64>()[at] as u128,
+            Kind::Fixed(_) | Kind::View => buffer.typed_data::<u128>()[at],
         }
     }
 }
@@ -230,7 +240,7 @@ impl Src<'_> {
 
 /// A view column's views: its strings of 12 bytes or fewer are their own words (their bytes past their length are
 /// zeros, as Arrow writes them; were they not, one string would be two groups here, which the final aggregate merges).
-fn views(c: &ArrayRef) -> &[u128] {
+pub(crate) fn views(c: &ArrayRef) -> &[u128] {
     match c.data_type() {
         DataType::Utf8View => c.as_string_view().views(),
         _ => c.as_binary_view().views(),
@@ -258,7 +268,7 @@ struct Run {
     shown: Arc<dyn ExecutionPlan>,
     kinds: Vec<Kind>,
     table: Table,
-    places: Option<Places>, // (before the table, while every key is a whole number near the others)
+    places: Option<Places>, // (before the table, while the keys lie close together)
     accs: Vec<Acc>,
     /// Each key column's words where they are worked out (`Src::Words`).
     worked: Vec<Vec<u128>>,
@@ -290,7 +300,7 @@ impl Run {
         Ok(true)
     }
 
-    /// The rows' groups by their keys' places; false where the keys aren't whole numbers that lie close together (`Places`).
+    /// The rows' groups by their keys' places; false where the keys don't lie close together (`Places`).
     fn placed(&mut self, keys: &[ArrayRef]) -> bool {
         let Some(places) = &mut self.places else { return false };
         let data: Vec<ArrayData> = keys.iter().map(|c| c.to_data()).collect();
@@ -521,11 +531,14 @@ impl Few {
             .zip(a.filter_expr())
             .map(|((e, args), filter)| Ok(Acc { args, filter: filter.clone(), groups: accumulator(e)? }))
             .collect::<Result<Vec<_>>>()?;
+        let (input, most) = (a.input().clone(), self.most);
+        let rows = move || StatisticsContext::new().compute(input.as_ref(), &StatisticsArgs::new().with_partition(Some(partition))).ok()?.num_rows.get_value().copied();
+        let near = self.kinds.iter().all(Kind::near).then(|| Places::new(self.kinds.len(), move || (rows().unwrap_or(0) / ROWS_A_GROUP).max(most)));
         Ok(Run {
             shown: shown.clone(),
             kinds: self.kinds.clone(),
             table: Table::new(),
-            places: self.kinds.iter().all(|k| matches!(k, Kind::Fixed(1..=8))).then(|| Places::new(self.kinds.len())),
+            places: near,
             accs,
             worked: self.kinds.iter().map(|_| vec![]).collect(),
             groups: vec![],
@@ -554,7 +567,8 @@ impl Runs for Few {
                 seen += batch.num_rows();
                 // (past `most` groups, or a sign there will be: once half as many rows have come, more than half of them
                 // began a group of their own, so TPC-DS q01's customers by store go on after a batch, not after two)
-                let many = run.table.len() > most || seen >= most / 2 && run.table.len() * 2 > seen;
+                let past = |most: usize| run.table.len() > most || seen >= most / 2 && run.table.len() * 2 > seen;
+                let many = past(most) && run.places.as_ref().is_none_or(|p| p.len() > p.most() && past(p.most()));
                 let over = !took || many || run.memory.try_resize(run.size()).is_err();
                 timer.done();
                 if over {
@@ -732,7 +746,6 @@ mod tests {
     /// finding).
     #[tokio::test]
     async fn its_statistics_are_the_aggregates() {
-        use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
         let ctx = session(Some(MOST));
         let plan = ctx.sql("SELECT s, n, count(*) FROM t WHERE a < 1500 GROUP BY s, n").await.unwrap().create_physical_plan().await.unwrap();
         let mut found: Option<(Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>)> = None;
@@ -776,6 +789,24 @@ mod tests {
                 assert_eq!(text, plain.0, "{sql}");
                 assert_eq!(rows, plain.1, "{sql} (most {most})");
             }
+        }
+    }
+
+    /// Past the groups the table keeps (10 here), keys that lie close together keep theirs while there are 16 rows a group: 18 or 22
+    /// groups of each partition's 500 rows, and not 54; a DECIMAL's go on.
+    #[tokio::test]
+    async fn near_keys_keep_as_many_groups_as_the_rows_are_worth() {
+        for (sql, on) in [("SELECT n, d, count(*) FROM t GROUP BY 1, 2", false), ("SELECT s, n, count(*) FROM t GROUP BY 1, 2", false), ("SELECT n, m, count(*) FROM t GROUP BY 1, 2", true), ("SELECT n, a % 9 k, count(*) FROM t GROUP BY 1, 2", true)] {
+            let ctx = session(Some(10));
+            let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+            datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx()).await.unwrap();
+            let mut handed = 0;
+            plan.apply(|p| {
+                handed += p.metrics().and_then(|m| m.sum_by_name("handed_on")).map_or(0, |v| v.as_usize());
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            assert_eq!(handed > 0, on, "{sql}: {}", displayable(plan.as_ref()).indent(true));
         }
     }
 
