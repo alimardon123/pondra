@@ -44,6 +44,31 @@ pub fn mark(o: &mut ConfigOptions) {
     o.extensions.insert(frugal);
 }
 
+tokio::task_local! {
+    /// What is run here is a try of `query::frugally`'s: whether its first, and whether its plan rests on its tables' counts (`rest`).
+    static TRY: (bool, std::cell::Cell<bool>);
+}
+
+/// `work`, a try of `query::frugally`'s: its `first` is followed by another where its plan is refused.
+pub(crate) fn trying<F: std::future::Future>(first: bool, work: F) -> impl std::future::Future<Output = F::Output> { TRY.scope((first, false.into()), work) }
+
+/// Whether what is planned here is such a try, and its first; None where nothing runs it again.
+pub(crate) fn tried() -> Option<bool> { TRY.try_with(|(first, _)| *first).ok() }
+
+/// Whether the statement planned here is run again, another way, where its plan is refused its memory or a number in it passes its
+/// type: a quicker plan that may be refused may be tried. False wherever nothing says so.
+pub(crate) fn runs_again() -> bool { tried() == Some(true) }
+
+/// Notes that this try's plan rests on its tables' counts: it is right wherever it answers, and may fail where they are far from the
+/// truth (`undecided::safe_early`).
+pub(crate) fn rest() {
+    let _ = TRY.try_with(|(_, rests)| rests.set(true));
+}
+
+/// Whether this try's plan rests on its tables' counts: then its statement is run again where it fails for a number past its type,
+/// and none of its answer is handed out before it has all of it.
+pub(crate) fn rests() -> bool { TRY.try_with(|(_, rests)| rests.get()).unwrap_or(false) }
+
 /// Whether a session's options are frugal's.
 pub fn is_on(o: &ConfigOptions) -> bool {
     o.extensions.get::<Frugal>().is_some_and(|f| f.on)

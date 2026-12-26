@@ -209,6 +209,7 @@ mod whole_rows; // (a FROM item's name as its row, where the planner refuses it:
 mod unnest_rows; // (a volatile item beside an unnest drawn for each row it makes, as Postgres draws it: `optimize::analyzer_rules_with`)
 #[cfg(feature = "lake")] mod numbers_in_turn;
 #[cfg(feature = "lake")] mod numbers_in_order;
+#[cfg(feature = "lake")] mod slices;
 mod set_all;
 mod checked;
 mod decimal_sums;
@@ -221,6 +222,7 @@ mod in_turn;
 mod unread;
 mod few_groups;
 mod places; // (a row's group by where its keys' values lie)
+mod texts; // (a key column's texts as words of 128 bits)
 mod sets_once; // (a ROLLUP's few groups found once, by all its keys)
 mod range_join; // (a join by a comparison: the rows a row meets are looked up, not compared one by one)
 mod packed_sort; // (a sort whose keys are packed into one number a row)
@@ -247,6 +249,7 @@ mod keys_below;
 mod kept_keys;
 mod keys_first;
 mod best_pages;
+#[cfg(feature = "lake")] mod word_lists; // (a scan of files asks their word lists what its filter asks: ADR-138)
 mod same_names;
 mod another_value;
 mod apart;

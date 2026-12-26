@@ -296,7 +296,7 @@ impl Kept {
             None => None,
         };
         let less = taken.as_ref().map(|b| format!(" LEFT ANTI JOIN __pondra_own AS o ON {}", b.schema().fields().iter().map(|f| format!("o.{0} = t.{0}", quoted(f.name()))).collect::<Vec<_>>().join(" AND "))).unwrap_or_default();
-        let sql = format!("SELECT {} FROM {} AS t JOIN __pondra_keys AS n ON {}{near}{less} LIMIT 1", self.shows(), crate::text::sql_name(&self.child), self.same());
+        let sql = format!("SELECT {} FROM {} AS t JOIN __pondra_keys AS n ON {}{near}{less} LIMIT 1", self.shows(), crate::write::sql_name(&self.child), self.same());
         let ctx = crate::constraints::every_row(lake, &sql, at).await?;
         ctx.register_batch("__pondra_keys", keys.clone())?;
         if let Some(b) = taken {
@@ -864,7 +864,7 @@ pub(crate) fn there(name: &str, now: Option<&TableMeta>, then: &Arc<TableMeta>, 
         }
         None => (String::new(), vec![]),
     };
-    Ok(Some((format!("SELECT {} FROM {} AS t{anti}", sel.join(", "), crate::text::sql_name(name)), batches)))
+    Ok(Some((format!("SELECT {} FROM {} AS t{anti}", sel.join(", "), crate::write::sql_name(name)), batches)))
 }
 
 /// One side of a key once the commit is in: the rows it leaves (`there`), then those it puts there (`own`'s new ones), as one SELECT of
