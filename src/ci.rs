@@ -551,10 +551,12 @@ fn base_of(toml: &Toml, env: &str) -> Option<String> {
 }
 
 /// Makes `user` for stage `env` (dev's branches' or test's) and gives back its token (`Made::On`, None when it keeps one).
-/// Where its base is on this server, the user may clone it (CLONE on the base, T9). A stage that is there already was cloned
-/// before, and a clone copies its base's users as they were then: its user is made on its own database, where its CI signs
-/// in, and the base's is not needed while it is there. A protected stage gets APPLY there (E6). A server that doesn't attach
-/// that base, or attaches it from where it no longer is, gets no user: it is named in `run.waiting` for step 4.
+/// The user is made on its base's server, where it may clone (CLONE on the base, T9), and that token is the one CI signs in
+/// with: `apply` asks the base for the clone every time, and a database made from it copies its users, token included. A
+/// stage that is there was cloned before, so it holds the users its base had then: a token made now is not in it, and
+/// until an admin drops it, CI's sign-in there is refused. That is said, and nothing is made on the stage's database except
+/// APPLY for a protected one that knows the user (E6). A server that doesn't attach that base, or attaches it from where it
+/// no longer is, gets no user: it is named in `run.waiting` for step 4.
 async fn ci_on(at: &Where, toml: &Toml, env: &str, user: &str, run: &mut Run) -> Result<Made> {
     let base = base_of(toml, env);
     let n = match &base {
@@ -575,23 +577,25 @@ async fn ci_on(at: &Where, toml: &Toml, env: &str, user: &str, run: &mut Run) ->
             return Ok(Made::Waiting);
         }
     }
-    let db = database_of(toml, env);
-    if env != BRANCH && location(&n, &db).await?.is_some() {
-        let on = node(at, toml, env).await?;
-        if run.rotate && env == "test" {
-            say(&format!("• {db} keeps the token it was made with: an admin runs DROP DATABASE {db}, and CI's next run makes it again with the new one\n"));
-        }
-        let token = ci_user(&on, user, run.rotate).await?;
-        if toml.env.get(env).is_some_and(|e| e.protected) {
-            on.sql(&format!("GRANT APPLY ON DATABASE {db} TO {user}")).await?;
-        }
-        return Ok(Made::On(token));
-    }
     let token = ci_user(&n, user, run.rotate).await?;
     if let Some(b) = &base {
         n.sql(&format!("GRANT CLONE ON DATABASE {} TO {user}", database_of(toml, b))).await?;
     }
-    // (a protected stage that isn't there yet gets APPLY from nothing: the first apply makes it, and its maker owns it)
+    let db = database_of(toml, env);
+    if env != BRANCH && location(&n, &db).await?.is_some() {
+        let on = node(at, toml, env).await?;
+        let knows = on.sql(&format!("SELECT name FROM pondra.users WHERE name = '{user}'")).await?.as_array().is_some_and(|r| !r.is_empty());
+        if run.rotate && env == "test" {
+            say(&format!("• {db} keeps the token it was made with: an admin runs DROP DATABASE {db}, and CI's next run makes it again with the new one\n"));
+        }
+        match knows {
+            true if toml.env.get(env).is_some_and(|e| e.protected) => {
+                on.sql(&format!("GRANT APPLY ON DATABASE {db} TO {user}")).await?;
+            }
+            true => {}
+            false => say(&format!("• {db} was cloned before {user} existed: an admin runs DROP DATABASE {db}, and CI's next run makes it again\n")),
+        }
+    }
     Ok(Made::On(token))
 }
 
