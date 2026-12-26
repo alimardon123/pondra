@@ -77,12 +77,51 @@ pub(crate) fn misses(from: &DataType, to: &DataType) -> bool {
 /// nearest to a decimal (`nearest`).
 pub(crate) fn told(c: &ArrayRef, to: &DataType) -> Result<ArrayRef> { if to.is_decimal() { decimals(c, to) } else { nearest(c, to) } }
 
-/// The DOUBLE nearest to `digits` at scale `s`: one division where both are exact, else as the text is read.
+/// The DOUBLE nearest to `digits` at scale `s`: one division where both are exact, two where they tell it (`quotient`), else as the text
+/// is read.
 fn double(digits: i128, s: i8) -> f64 {
-    match usize::try_from(s).ok().and_then(|s| TENS.get(s)) {
+    let at = usize::try_from(s).ok();
+    match at.and_then(|s| TENS.get(s)) {
         Some(ten) if digits.unsigned_abs() <= 1 << f64::MANTISSA_DIGITS => digits as f64 / ten,
-        _ => read(digits, s),
+        _ => at.and_then(|s| WHOLE_TENS.get(s)).and_then(|ten| quotient(digits, *ten)).unwrap_or_else(|| read(digits, s)),
     }
+}
+
+/// Ten to each scale a decimal has, as a float and what that is off by, itself a float.
+const WHOLE_TENS: [(f64, f64); 39] = {
+    let mut tens = [(1.0, 0.0); 39];
+    let (mut ten, mut s) = (1i128, 0);
+    while s < 39 {
+        let near = ten as f64;
+        tens[s] = (near, (ten - near as i128) as f64);
+        s += 1;
+        if s < 39 {
+            ten *= 10;
+        }
+    }
+    tens
+};
+
+/// The float nearest to `digits` over `ten` (of `WHOLE_TENS`), by the division of floats and by what that leaves: long division, with
+/// a float for a digit. None where the two floats beside it are as near as this can tell, as a whole number of 17 digits may lie.
+fn quotient(digits: i128, ten: (f64, f64)) -> Option<f64> {
+    // (what 53 digits of a float leave of the `digits`)
+    let high = digits as f64;
+    let low = (digits - high as i128) as f64;
+    let over = high / ten.0;
+    // (`over * ten.0` and what that is off by, exactly: each in halves of 26 digits, whose products are exact: Dekker, 1971)
+    let halves = |x: f64| {
+        let up = x * 134_217_729.0;
+        let first = up - (up - x);
+        (first, x - first)
+    };
+    let (product, (a, b), (c, d)) = (over * ten.0, halves(over), halves(ten.0));
+    let off = ((a * c - product) + a * d + b * c) + b * d;
+    let more = ((high - product) - off + low - over * ten.1) / ten.0;
+    // (every step after the first division is off by less than 2^-100 of `over`)
+    let doubt = over.abs() * f64::from_bits((1023 - 90) << 52);
+    let (least, most) = (over + (more - doubt), over + (more + doubt));
+    (least == most).then_some(least)
 }
 
 /// The float nearest to `digits` at scale `s`, by its text.
@@ -354,6 +393,29 @@ mod tests {
                     assert_eq!(first <= given && given < after, rounds_to == answer, "{given} of {from} to {answer} of {to}: {first} up to {after}");
                 }
             }
+        }
+    }
+
+    /// Two divisions give the float that the decimal's text is read as, whatever its digits and scale, but for the few they leave to it;
+    /// halfway between two floats they always do.
+    #[test]
+    fn a_long_decimal_is_divided_to_the_float_its_text_is() {
+        let (mut seed, mut left) = (7u64, 0);
+        for i in 0..400_000usize {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let digits = (i128::from(seed) * 1_000_003 * i128::from(seed >> 33) + i128::from(seed >> 40)) % 10i128.pow(17 + (i % 22) as u32);
+            let s = (i / 22 % 39) as i8;
+            match quotient(digits, WHOLE_TENS[s as usize]) {
+                Some(x) => assert_eq!(x.to_bits(), read::<f64>(digits, s).to_bits(), "{digits}e-{s}"),
+                None => left += 1,
+            }
+            assert_eq!(double(-digits, s).to_bits(), read::<f64>(-digits, s).to_bits(), "-{digits}e-{s}");
+        }
+        assert!(left < 1_000, "{left} of 400,000 left to their text");
+        for halfway in [(1i128 << 53) + 1, (1 << 60) + (1 << 7), 5 * ((1 << 54) + 2)] {
+            let s = i8::from(halfway % 5 == 0);
+            assert_eq!(quotient(halfway, WHOLE_TENS[s as usize]), None, "{halfway}e-{s}");
+            assert_eq!(double(halfway, s), read::<f64>(halfway, s));
         }
     }
 
