@@ -569,9 +569,9 @@ pub fn local_in(lake: &str, name: &str) -> Option<String> {
     }
 }
 
-/// A call's arguments as written: those by position, then those by name (`day => …`, or `day := …`),
-/// each name once. Every procedure and table function of Pondra's own reads its arguments through
-/// this, so `=>` means one thing everywhere.
+/// A call's arguments as written: those by position, then those by name (`day => …`, `day := …`, or DuckDB's `day = …`: no
+/// such call takes a comparison), each name once. Every procedure and table function of Pondra's own reads its arguments
+/// through this, so `=>` means one thing everywhere.
 pub struct Args<'a> {
     pub given: Vec<&'a Expr>,
     pub named: Vec<(String, &'a Expr)>,
@@ -581,18 +581,25 @@ pub struct Args<'a> {
 pub fn args<'a>(what: &str, args: &'a [FunctionArg]) -> Result<Args<'a>> {
     let mut out = Args { given: vec![], named: vec![] };
     for a in args {
-        match a {
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => {
-                ensure!(out.named.is_empty(), "{what}: arguments by position come before those by name");
-                out.given.push(e);
-            }
-            FunctionArg::Named { name, arg: FunctionArgExpr::Expr(e), .. } | FunctionArg::ExprNamed { name: Expr::Identifier(name), arg: FunctionArgExpr::Expr(e), .. } => {
-                let n = ident(name);
-                ensure!(!out.named.iter().any(|(m, _)| *m == n), "{what}: {n} given twice");
-                out.named.push((n, e));
-            }
+        let (name, e) = match a {
+            FunctionArg::Named { name, arg: FunctionArgExpr::Expr(e), .. } | FunctionArg::ExprNamed { name: Expr::Identifier(name), arg: FunctionArgExpr::Expr(e), .. } => (Some(name), e),
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => match e {
+                Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } => match &**left {
+                    Expr::Identifier(name) => (Some(name), &**right),
+                    _ => (None, e),
+                },
+                _ => (None, e),
+            },
             _ => bail!("{what}: an argument is an expression, or name => expression"),
-        }
+        };
+        let Some(name) = name else {
+            ensure!(out.named.is_empty(), "{what}: arguments by position come before those by name");
+            out.given.push(e);
+            continue;
+        };
+        let n = ident(name);
+        ensure!(!out.named.iter().any(|(m, _)| *m == n), "{what}: {n} given twice");
+        out.named.push((n, e));
     }
     Ok(out)
 }

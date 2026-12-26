@@ -1743,9 +1743,14 @@ impl OptimizerRule for GroupOnlyJoined {
 fn filtered_leaf(p: &Arc<LogicalPlan>, col: &Column) -> Option<LogicalPlan> {
     match p.as_ref() {
         LogicalPlan::Join(j) if j.join_type == JoinType::Inner => [&j.left, &j.right].into_iter().find(|s| s.schema().has_column(col)).and_then(|s| filtered_leaf(s, col)),
-        LogicalPlan::Filter(f) if matches!(f.input.as_ref(), LogicalPlan::TableScan(_)) => Some(p.as_ref().clone()),
+        LogicalPlan::Filter(f) if matches!(f.input.as_ref(), LogicalPlan::TableScan(t) if !recursive(t)) => Some(p.as_ref().clone()),
         _ => None,
     }
+}
+
+/// Is `t` a recursive query's read of its own rows, which it may have one of.
+fn recursive(t: &datafusion::logical_expr::TableScan) -> bool {
+    datafusion::datasource::source_as_provider(&t.source).is_ok_and(|p| p.is::<datafusion::catalog::cte_worktable::CteWorkTable>())
 }
 
 /// `p` (through aliases, projections and HAVING filters, down to a grouping by `col`) with the

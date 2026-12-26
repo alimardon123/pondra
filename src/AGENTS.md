@@ -30,7 +30,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           statement a row of `pondra.history`, slow ones with plans and traces, ADR-048; requests.rs its bucket requests,
           invariant 484); round 34
           friendly.rs (DuckDB's spellings, rewritten where SQL comes in: invariant 225), objects.rs
-          (one registry of every kind of object: ADR-049, invariant 227), find.rs (`pondra.parts` and
+          (one registry of every kind of object: ADR-049, invariant 227), scopes.rs (the walk of a statement's scopes, a query at a time: `Scopes`, by which using.rs reads joins by names), find.rs (`pondra.parts` and
           `pondra.find`: every part of every object, and one search of objects, parts and concepts;
           ADR-065, invariant 345), measures.rs (measures in views: `sum(x) AS MEASURE m`, `MEASURE(m)` at
           the query's own grain; ADR-065 §3, invariants 346–347) and facts.rs (a view's PRIMARY KEY, UNIQUE

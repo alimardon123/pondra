@@ -1,0 +1,299 @@
+# Tables named by commas and joined in the WHERE by their keys, as an older application's SQL has them (TPC-C's new order asks
+# for a customer and the warehouse so): in any order, with a value said of either side of the equality, beside JOINs, and those only
+# a plan answers. Each answer is Postgres 16's.
+
+# 1. The tables
+statement ok
+CREATE TABLE cj_region (id INT PRIMARY KEY, name TEXT)
+
+statement ok
+CREATE TABLE cj_customer (id INT PRIMARY KEY, name TEXT, region INT)
+
+statement ok
+CREATE TABLE cj_order (id INT PRIMARY KEY, total NUMERIC(10,2), customer INT, note TEXT, region INT)
+
+statement ok
+CREATE TABLE cj_house (id INT PRIMARY KEY, tax NUMERIC(4,4))
+
+statement ok
+CREATE TABLE cj_district (house INT, id INT, tax NUMERIC(4,4), PRIMARY KEY (house, id))
+
+statement ok
+CREATE TABLE cj_buyer (house INT, district INT, id INT, name VARCHAR(16), credit NUMERIC(12,2), PRIMARY KEY (house, district, id))
+
+statement ok
+INSERT INTO cj_region VALUES (1, 'north'), (2, 'south')
+
+statement ok
+INSERT INTO cj_customer VALUES (1, 'ann', 1), (2, 'bo', 2), (3, NULL, 9)
+
+statement ok
+INSERT INTO cj_order VALUES (1, 10.00, 1, 'a', 1), (2, 5.50, 1, 'b', 2), (3, 7.00, NULL, 'c', 1), (4, 8.50, 99, 'd', 1), (5, 1.25, 2, NULL, 1), (6, 9.00, 3, 'f', NULL)
+
+statement ok
+INSERT INTO cj_house VALUES (1, 0.1), (2, 0.05)
+
+statement ok
+INSERT INTO cj_district VALUES (1, 1, 0.01), (1, 2, 0.02), (2, 2, 0.03)
+
+statement ok
+INSERT INTO cj_buyer VALUES (1, 1, 7, 'BARBAR', 50000), (1, 2, 7, 'OUGHT', 40000.5), (2, 2, 7, 'ABLE', 30000)
+
+# 2. Read
+query IT
+SELECT o.id, c.name FROM cj_order o, cj_customer c WHERE o.id = 1 AND c.id = o.customer
+----
+1 ann
+
+query IT
+SELECT o.id, c.name FROM cj_order o, cj_customer c WHERE o.id = 5 AND c.id = o.customer
+----
+5 bo
+
+query IT
+SELECT o.id, c.name FROM cj_customer c, cj_order o WHERE c.id = o.customer AND o.id = 2
+----
+2 ann
+
+query IT
+SELECT o.id, c.name FROM cj_customer c, cj_order o WHERE c.id = o.customer AND o.id = 3
+----
+
+query IT
+SELECT o.id, c.name FROM cj_customer c, cj_order o WHERE c.id = o.customer AND o.id = 4
+----
+
+query ITIRIT
+SELECT * FROM cj_customer c, cj_order o WHERE c.id = o.customer AND o.id = 1
+----
+1 ann 1 1 10 1 a 1
+
+query ITIRIT
+SELECT o.*, c.* FROM cj_customer c, cj_order o WHERE c.id = o.customer AND o.id = 1
+----
+1 10 1 a 1 1 ann 1
+
+query ITT
+SELECT o.id, c.name, r.name FROM cj_region r, cj_customer c, cj_order o WHERE (r.id = c.region AND c.id = o.customer) AND o.id = 1
+----
+1 ann north
+
+query ITT
+SELECT o.id, c.name, r.name FROM cj_region r, cj_customer c, cj_order o WHERE r.id = c.region AND c.id = o.customer AND o.customer = 1 ORDER BY o.id DESC
+----
+2 ann north
+1 ann north
+
+query IT
+SELECT o.id, c.name FROM cj_order o, cj_customer c WHERE c.id = o.customer AND c.id = 1 ORDER BY o.id
+----
+1 ann
+2 ann
+
+query IT
+SELECT o.id, c.name FROM cj_order o, cj_customer c WHERE c.id = o.customer AND c.id = 1 ORDER BY o.id LIMIT 1 OFFSET 1
+----
+2 ann
+
+query IT
+SELECT o.id, c.name FROM cj_order o, cj_customer c WHERE c.id = o.customer AND c.id > 1 AND o.id = 5
+----
+5 bo
+
+query IT
+SELECT o.id, c.name FROM cj_order o, cj_customer c WHERE c.id = o.customer AND c.id > 2 AND o.id = 5
+----
+
+query IT
+SELECT o.id, c.name FROM cj_order o JOIN cj_customer c ON c.id = o.customer WHERE o.id = 1 AND c.id = 1
+----
+1 ann
+
+query IT
+SELECT o.id, c.name FROM cj_order o JOIN cj_customer c ON c.id = o.customer WHERE o.id = 1 AND c.id = 2
+----
+
+query IT
+SELECT o.id, c.name FROM cj_order o LEFT JOIN cj_customer c ON c.id = o.customer WHERE o.id = 4 AND c.id = 99
+----
+
+query IT
+SELECT o.id, c.name FROM cj_order o LEFT JOIN cj_customer c ON c.id = o.customer WHERE o.id = 4 AND c.id IS NULL
+----
+4 NULL
+
+query IT
+SELECT o.id, c.name FROM cj_order o JOIN cj_customer c ON c.id = o.customer WHERE o.id = 4 AND c.id IS NULL
+----
+
+query ITT
+SELECT o.id, c.name, r.name FROM cj_order o LEFT JOIN cj_customer c ON c.id = o.customer, cj_region r WHERE r.id = c.region AND o.id = 1
+----
+1 ann north
+
+query ITT
+SELECT o.id, c.name, r.name FROM cj_order o LEFT JOIN cj_customer c ON c.id = o.customer, cj_region r WHERE r.id = c.region AND o.id = 4
+----
+
+query IT
+SELECT o.id, c.name FROM cj_order o, cj_customer c WHERE c.id = o.customer AND c.name = 'ann' AND o.id = 1
+----
+1 ann
+
+query IT
+SELECT o.id, c.name FROM cj_order o, cj_customer c WHERE c.id = o.customer AND c.name = 'bo' AND o.id = 1
+----
+
+query IT
+SELECT o.id, c.name FROM cj_order o, cj_customer c WHERE c.id = o.customer AND (o.id = 1 OR c.id = 2) ORDER BY 1
+----
+1 ann
+5 bo
+
+query IT
+SELECT o.id, c.name FROM cj_order o, cj_customer c WHERE o.id = 1 ORDER BY c.id
+----
+1 ann
+1 bo
+1 NULL
+
+query IT
+SELECT o.id, c.name FROM cj_order o, cj_customer c WHERE c.id = o.customer AND c.id = o.region AND o.id = 1
+----
+1 ann
+
+query IRTR
+SELECT d.id, d.tax, c.name, c.credit FROM cj_buyer c, cj_district d WHERE d.house = 1 AND d.id = 2 AND c.house = d.house AND c.district = d.id AND c.id = 7
+----
+2 0.02 OUGHT 40000.5
+
+query RTR
+SELECT h.tax, c.name, c.credit FROM cj_buyer c, cj_house h WHERE h.id = 1 AND c.house = h.id AND c.district = 2 AND c.id = 7
+----
+0.1 OUGHT 40000.5
+
+query RTR
+SELECT h.tax, c.name, c.credit FROM cj_buyer c, cj_house h WHERE h.id = 2 AND c.house = h.id AND c.district = 2 AND c.id = 7
+----
+0.05 ABLE 30000
+
+query RTR
+SELECT h.tax, c.name, c.credit FROM cj_house h, cj_buyer c WHERE h.id = 1 AND c.house = h.id AND c.district = 1 AND c.id = 7
+----
+0.1 BARBAR 50000
+
+query RRTR
+SELECT h.tax, d.tax, c.name, c.credit FROM cj_house h, cj_district d, cj_buyer c WHERE c.house = 1 AND c.district = 2 AND c.id = 7 AND h.id = c.house AND d.house = c.house AND d.id = c.district
+----
+0.1 0.02 OUGHT 40000.5
+
+# 3. In a transaction that changed them, and once it is over
+statement ok
+BEGIN
+
+statement ok
+UPDATE cj_order SET customer = 2 WHERE id = 1
+
+statement ok
+DELETE FROM cj_customer WHERE id = 1
+
+statement ok
+UPDATE cj_house SET tax = 0.2 WHERE id = 1
+
+statement ok
+UPDATE cj_buyer SET credit = 1 WHERE house = 1 AND district = 2 AND id = 7
+
+query IT
+SELECT o.id, c.name FROM cj_order o, cj_customer c WHERE o.id = 5 AND c.id = o.customer
+----
+5 bo
+
+query IT
+SELECT o.id, c.name FROM cj_customer c, cj_order o WHERE c.id = o.customer AND o.id = 2
+----
+
+query ITIRIT
+SELECT * FROM cj_customer c, cj_order o WHERE c.id = o.customer AND o.id = 1
+----
+2 bo 2 1 10 2 a 1
+
+query ITIRIT
+SELECT o.*, c.* FROM cj_customer c, cj_order o WHERE c.id = o.customer AND o.id = 1
+----
+1 10 2 a 1 2 bo 2
+
+query IT
+SELECT o.id, c.name FROM cj_order o, cj_customer c WHERE c.id = o.customer AND c.id = 1 ORDER BY o.id
+----
+
+query IT
+SELECT o.id, c.name FROM cj_order o, cj_customer c WHERE c.id = o.customer AND c.id = 1 ORDER BY o.id LIMIT 1 OFFSET 1
+----
+
+query RTR
+SELECT h.tax, c.name, c.credit FROM cj_buyer c, cj_house h WHERE h.id = 1 AND c.house = h.id AND c.district = 2 AND c.id = 7
+----
+0.2 OUGHT 1
+
+query RTR
+SELECT h.tax, c.name, c.credit FROM cj_house h, cj_buyer c WHERE h.id = 1 AND c.house = h.id AND c.district = 1 AND c.id = 7
+----
+0.2 BARBAR 50000
+
+statement ok
+COMMIT
+
+query IT
+SELECT o.id, c.name FROM cj_order o, cj_customer c WHERE o.id = 5 AND c.id = o.customer
+----
+5 bo
+
+query IT
+SELECT o.id, c.name FROM cj_customer c, cj_order o WHERE c.id = o.customer AND o.id = 2
+----
+
+query ITIRIT
+SELECT * FROM cj_customer c, cj_order o WHERE c.id = o.customer AND o.id = 1
+----
+2 bo 2 1 10 2 a 1
+
+query ITIRIT
+SELECT o.*, c.* FROM cj_customer c, cj_order o WHERE c.id = o.customer AND o.id = 1
+----
+1 10 2 a 1 2 bo 2
+
+query IT
+SELECT o.id, c.name FROM cj_order o, cj_customer c WHERE c.id = o.customer AND c.id = 1 ORDER BY o.id
+----
+
+query IT
+SELECT o.id, c.name FROM cj_order o, cj_customer c WHERE c.id = o.customer AND c.id = 1 ORDER BY o.id LIMIT 1 OFFSET 1
+----
+
+query RTR
+SELECT h.tax, c.name, c.credit FROM cj_buyer c, cj_house h WHERE h.id = 1 AND c.house = h.id AND c.district = 2 AND c.id = 7
+----
+0.2 OUGHT 1
+
+query RTR
+SELECT h.tax, c.name, c.credit FROM cj_house h, cj_buyer c WHERE h.id = 1 AND c.house = h.id AND c.district = 1 AND c.id = 7
+----
+0.2 BARBAR 50000
+
+statement ok
+DROP TABLE cj_region
+
+statement ok
+DROP TABLE cj_customer
+
+statement ok
+DROP TABLE cj_order
+
+statement ok
+DROP TABLE cj_house
+
+statement ok
+DROP TABLE cj_district
+
+statement ok
+DROP TABLE cj_buyer
