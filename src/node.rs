@@ -8121,7 +8121,7 @@ mod tests {
                     run("INSERT INTO up VALUES (7)").await;
                 }
                 steps(&["ALTER TABLE down ADD CONSTRAINT k FOREIGN KEY (up) REFERENCES up"]).await;
-                let ran = in_session(&app, "txn-1", "CREATE VIEW w AS SELECT 1 AS one").await;
+                let ran = in_session(&app, "txn-1", "CREATE SEQUENCE w").await;
                 assert_eq!(ran.as_ref().err().map(|e| crate::codes::of(e)), (!held).then_some("0A000"), "{own:?}: {ran:?}");
                 steps(&["ROLLBACK"]).await;
                 assert_eq!(run("SELECT count(*) FROM pg_constraint WHERE conname = 'k'").await, if held { "1" } else { "0" }, "{own:?}");
@@ -8131,7 +8131,7 @@ mod tests {
             run("INSERT INTO u VALUES (1)").await;
             steps(&["BEGIN", "ALTER TABLE t ADD COLUMN g INT DEFAULT 1", "SAVEPOINT s", "ALTER TABLE u ADD COLUMN g INT DEFAULT 1"]).await;
             run("INSERT INTO u VALUES (2)").await;
-            for (sql, code) in [("CREATE VIEW v AS SELECT 1 AS one", "40001"), ("ROLLBACK TO s", "3B001")] {
+            for (sql, code) in [("CREATE SEQUENCE v", "40001"), ("ROLLBACK TO s", "3B001")] {
                 let e = in_session(&app, "txn-1", sql).await.expect_err("a row came into u");
                 assert_eq!(crate::codes::of(&e), code, "{sql}: {e:#}");
             }
