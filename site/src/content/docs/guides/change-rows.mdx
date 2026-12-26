@@ -832,7 +832,7 @@ commits, a row it changed may be handed out, and one of the two `COMMIT`s is ref
 
 `SAVEPOINT name` marks a point in the transaction. `ROLLBACK TO SAVEPOINT name` undoes the writes made
 after it and keeps the transaction open, and `RELEASE SAVEPOINT name` forgets the mark and keeps the
-writes. A `ROLLBACK TO` clears a failed transaction, so the statements after it run.
+writes. The rows locked since the savepoint are free again for others. A `ROLLBACK TO` clears a failed transaction, so the statements after it run.
 
 ```python
 with db.transaction():

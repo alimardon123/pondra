@@ -1462,6 +1462,29 @@ mod tests {
         }
     }
 
+    /// ROLLBACK TO a savepoint (ADR-184): the locks taken since go to who waits for them, and those from before it stay, asked for again
+    /// since or not. A row only waited for keeps none.
+    #[test]
+    fn what_was_taken_since_a_savepoint_is_let_go_of() {
+        let (mut t, now) = (lease_table(), Instant::now());
+        assert!(granted(t.ask("a", "before", now)));
+        t.in_part("a", 1);
+        assert!(granted(t.ask("a", "before", now)) && granted(t.ask("a", "one", now)));
+        t.in_part("a", 2);
+        assert!(granted(t.ask("a", "two", now)));
+        let (mut b, _) = waiting(t.ask("b", "two", now)).expect("held");
+        t.back_to("a", 2, now);
+        assert!(b.try_recv().is_ok() && waiting(t.ask("c", "one", now)).is_some(), "the second's went to who waited, the first's stays");
+        // (one it waited for and was given has its part too)
+        let (mut a, _) = waiting(t.ask("a", "two", now)).expect("b's");
+        t.release("b", now);
+        assert!(a.try_recv().is_ok());
+        t.back_to("a", 1, now);
+        assert!(granted(t.ask("d", "one", now)) && granted(t.ask("d", "two", now)) && waiting(t.ask("d", "before", now)).is_some());
+        t.release("a", now);
+        assert!(t.parts.is_empty() && !t.held.contains_key("a"));
+    }
+
     /// `SKIP LOCKED`'s asking (ADR-166): the first keys no one else holds, in the order asked, and never a place in a queue.
     #[test]
     fn the_first_free_rows_are_taken_and_no_one_waits() {
@@ -1519,7 +1542,8 @@ mod tests {
             assert_eq!(serde_json::from_str::<Taken>(said).unwrap(), taken);
             assert_eq!(serde_json::to_string(&taken).unwrap(), said);
         }
-        assert!(!serde_json::to_string(&Req::take("a", &["q".into()], None, None)).unwrap().contains("want"));
+        let asked = serde_json::to_string(&Req::take("a", &["q".into()], None, None)).unwrap();
+        assert!(["want", "part", "back_to"].iter().all(|new| !asked.contains(new)), "{asked}");
     }
 
     #[test]

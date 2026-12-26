@@ -23224,6 +23224,75 @@ mod tests {
         .await
     }
 
+    /// A transaction locks what Postgres's does (ADR-184): ROLLBACK TO a savepoint lets go of the rows locked since, a refused INSERT's
+    /// among them, and of none from before; a DO NOTHING keeps no lock on a row that is there, and waits for one that is being deleted.
+    #[tokio::test]
+    async fn a_transaction_keeps_no_lock_it_has_no_use_for() {
+        async {
+            let (app, marks) = lake_app().await;
+            let app = &app;
+            let ask = |session: &'static str, sql: String| async move { in_session_rows(app, session, &sql).await.unwrap_or_else(|e| crate::codes::of(&e).to_string()) };
+            let run = |session: &'static str, sql: &str| ask(session, sql.to_string());
+            // (the rows another session can lock now)
+            let free = || async {
+                let mut free = vec![];
+                for id in 1..=5 {
+                    if ask("b", format!("SELECT id FROM t WHERE id = {id} FOR UPDATE NOWAIT")).await == id.to_string() {
+                        free.push(id);
+                    }
+                }
+                free
+            };
+            for made in ["id BIGINT PRIMARY KEY, v BIGINT", "id BIGINT PRIMARY KEY, v BIGINT, u BIGINT UNIQUE"] {
+                run("a", &format!("CREATE TABLE t ({made})")).await;
+                run("a", "INSERT INTO t (id, v) SELECT i, 0 FROM generate_series(1, 5) g(i)").await;
+                for (sql, left) in [
+                    ("BEGIN", vec![1, 2, 3, 4, 5]),
+                    ("UPDATE t SET v = 1 WHERE id = 1", vec![2, 3, 4, 5]),
+                    ("SAVEPOINT p", vec![2, 3, 4, 5]),
+                    ("UPDATE t SET v = v + 1 WHERE id IN (1, 2)", vec![3, 4, 5]),
+                    ("SAVEPOINT q", vec![3, 4, 5]),
+                    ("SELECT id FROM t WHERE id = 3 FOR UPDATE", vec![4, 5]),
+                    ("ROLLBACK TO q", vec![3, 4, 5]),
+                    ("DELETE FROM t WHERE id = 4", vec![3, 5]),
+                    ("RELEASE q", vec![3, 5]),
+                    ("ROLLBACK TO p", vec![2, 3, 4, 5]),
+                    ("INSERT INTO t (id, v) VALUES (5, 9)", vec![2, 3, 4]), // (23505)
+                    ("ROLLBACK TO p", vec![2, 3, 4, 5]),
+                    ("INSERT INTO t (id, v) VALUES (5, 9) ON CONFLICT DO NOTHING", vec![2, 3, 4, 5]),
+                    ("INSERT INTO t (id, v) VALUES (5, 9) ON CONFLICT (id) DO NOTHING", vec![2, 3, 4, 5]),
+                    ("UPDATE t SET v = v + 1 WHERE id = 2", vec![3, 4, 5]),
+                    ("COMMIT", vec![1, 2, 3, 4, 5]),
+                ] {
+                    run("a", sql).await;
+                    assert_eq!(free().await, left, "{made}: after {sql}");
+                }
+                assert_eq!(run("a", "SELECT id, v FROM t ORDER BY id").await, "1 1\n2 1\n3 0\n4 0\n5 0", "{made}");
+                run("a", "DROP TABLE t").await;
+            }
+            // (a row that is being deleted is waited for, and the new one goes in where it went)
+            for (end, rows) in [("COMMIT", "1 9"), ("ROLLBACK", "1 0")] {
+                run("a", "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)").await;
+                for sql in ["INSERT INTO t VALUES (1, 0)", "BEGIN", "DELETE FROM t WHERE id = 1"] {
+                    run("a", sql).await;
+                }
+                let began = crate::clock::Instant::now();
+                let ends = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    run("a", end).await
+                };
+                run("b", "BEGIN").await;
+                tokio::join!(run("b", "INSERT INTO t VALUES (1, 9) ON CONFLICT DO NOTHING"), ends);
+                assert!(began.elapsed().as_millis() >= 80, "{end}: it waited");
+                run("b", "COMMIT").await;
+                assert_eq!(run("a", "SELECT * FROM t").await, rows, "{end}");
+                run("a", "DROP TABLE t").await;
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// A job sent again while its first send waits for a row is done once, whichever of the two goes in, by its leader or as a
     /// transaction of its own (ADR-173).
     #[tokio::test]

@@ -62,7 +62,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    autocommitted** (`txn.rs`, ADR-067 §8–10): a DDL statement commits on its own with a notice that
    ROLLBACK won't undo it (refused on a table the transaction wrote, and under REPEATABLE READ); a
    savepoint keeps the transaction's kept writes and reads (`Mark`), and the row locks taken after
-   it stay to the end; after `PONDRA_TXN_IDLE_SECS` (600) without a statement (or the session's shorter
+   it go back with them (660); after `PONDRA_TXN_IDLE_SECS` (600) without a statement (or the session's shorter
    `idle_in_transaction_session_timeout`, by SET or startup option) the kept writes and the locks go, and every statement but BEGIN, COMMIT and ROLLBACK is refused 25P03 (a COMMIT too,
    saying nothing was committed). `harness.py begin`, `waits`.
 508. **Statements sent as one to the Postgres door are written together or not at all, and one sent alone opens no
@@ -138,3 +138,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    beside it: they were changed under their own rows' locks and say so (`Part::locked`), so the log sends no `COMMIT` back for them. The
    leader believes that only of an owner it has as appending to the table now (`locks::appends`), not of one that an earlier leader let
    in. `cargo test --lib a_commit_that_holds_its_rows_locks`.
+660. **A lock is let go of before its transaction ends only where no kept row was changed under it** (`locks::Table::back_to`, ADR-184).
+   Each is of the part of its transaction that first took it (`Txn::part`, a savepoint begins one), and `ROLLBACK TO` lets go of
+   those of the parts it undoes, whose writes are gone. One taken before the savepoint stays, asked for again since or not. A `DO
+   NOTHING` waits for who holds the row it finds and keeps no lock on it (`txn::looked_past`). A request to let go of a part is one an
+   older leader reads as asking for nothing, never as a release of all. `cargo test --lib a_transaction_keeps_no_lock_it_has_no_use_for`.
