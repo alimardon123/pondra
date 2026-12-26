@@ -791,18 +791,18 @@ mod tests {
             assert!(text.len() > 3 * MB);
             let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
             std::io::Write::write_all(&mut gz, text.as_bytes()).unwrap();
-            [("x.csv.gz", gz.finish().unwrap()), ("x.csv.zst", zstd::encode_all(text.as_bytes(), 1).unwrap())]
+            [("x.csv.gz", "gzip", gz.finish().unwrap()), ("x.csv.zst", "zstd", zstd::encode_all(text.as_bytes(), 1).unwrap())]
         };
         let good = rows_of(None);
         let want: Vec<String> = good.iter().map(|r| r.replace("\"\"", "?").replace('"', "").replace('?', "\"")).collect();
-        for (name, bytes) in packed(&good) {
-            let (names, types, read) = frame_in(&SessionContext::new(), "csv", &[(name, bytes)], &[]).await.unwrap();
+        for (name, by, bytes) in packed(&good) {
+            let (names, types, read) = frame_in(&SessionContext::new(), "csv", &[(name, bytes)], &[("compression", by)]).await.unwrap();
             assert_eq!((names.as_str(), types.as_str()), ("id text", "Int64 Utf8"), "{name}");
             assert!(rows(read.clone()).await.unwrap() == want.join(" "), "{name}");
             assert_eq!(rows(read.limit(0, Some(2)).unwrap()).await.unwrap(), want[..2].join(" "), "{name}");
         }
-        for (name, bytes) in packed(&rows_of(Some(40_000))) {
-            let read = frame_in(&SessionContext::new(), "csv", &[(name, bytes)], &[]).await.unwrap().2;
+        for (name, by, bytes) in packed(&rows_of(Some(40_000))) {
+            let read = frame_in(&SessionContext::new(), "csv", &[(name, bytes)], &[("compression", by)]).await.unwrap().2;
             let refused = rows(read).await.unwrap_err().to_string();
             // (the header's line, the 40,000 rows before it, and its own)
             assert!(refused.contains("incorrect number of fields for line 40002, expected 2 got") && refused.contains(name), "{refused}");

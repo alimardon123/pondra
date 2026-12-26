@@ -346,12 +346,10 @@ pub fn whole_rows(bytes: Pieces, ends: Ends, least: usize) -> Pieces {
                             s.out.extend_from_slice(&chunk);
                         }
                     }
-                    if s.out.len() < s.least {
-                        continue;
-                    }
                     match &mut s.ends {
-                        Ends::Object(rows) => rows.ended(s.out.len()),
-                        Ends::At(_) => std::mem::take(&mut s.ended),
+                        Ends::Object(rows) if s.out.len() >= s.least => rows.ended(s.out.len()),
+                        Ends::At(_) if s.ended >= s.least => std::mem::take(&mut s.ended),
+                        _ => 0,
                     }
                 }
                 None => {
