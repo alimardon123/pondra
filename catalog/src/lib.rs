@@ -82,7 +82,7 @@ mod built_in {
         requires: &[],
         register: |r| {
             let b = r.section_mut::<pondra_base::buckets::Buckets>();
-            b.reader = Some(|s| std::sync::Arc::new(crate::bridge::Bridge(s)) as std::sync::Arc<dyn object_store_df::ObjectStore>);
+            b.reader = Some(|s| std::sync::Arc::new(crate::bridge::Bridge::lakes(s)) as std::sync::Arc<dyn object_store_df::ObjectStore>);
             b.folder = Some(pondra_platform::folders::folder); // (a machine's folders, as `hosted.rs` installs them)
             b.spill = Some(pondra_platform::folders::spill);
             b.file_url = Some(pondra_platform::folders::file_url);
