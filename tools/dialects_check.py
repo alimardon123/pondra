@@ -199,7 +199,7 @@ CASES = [
     ("spark", "SELECT substring_index(email, '@', -1) AS domain, instr(name, 'o') AS pos, months_between(current_date(), signed_up) AS months FROM customers", ("42883", "MONTHS_BETWEEN is Spark's")),
     # spark: tables and rows
     ("spark", "CREATE TABLE IF NOT EXISTS t_case_301 (id INT, customer_id INT, amount DECIMAL(10,2), day DATE) USING DELTA PARTITIONED BY (day) COMMENT 'daily orders' TBLPROPERTIES ('delta.autoOptimize.optimizeWrite' = 'true')", ("0A000", "USING DELTA")),
-    ("spark", "CREATE TABLE t_case_302 (id INT, status STRING) CLUSTERED BY (id) INTO 4 BUCKETS STORED AS PARQUET", ("0A000", "CREATE TABLE … LOCATION / STORED AS")),
+    ("spark", "CREATE TABLE t_case_302 (id INT, status STRING) CLUSTERED BY (id) INTO 4 BUCKETS STORED AS PARQUET", ("0A000", "write PARTITION BY (bucket(n, column))")),
     ("spark", "CREATE TABLE t_case_303 USING PARQUET AS SELECT customer_id, sum(amount) AS total FROM orders GROUP BY customer_id", ("0A000", "USING PARQUET")),
     ("spark", "CREATE OR REPLACE TEMPORARY VIEW paid_orders AS SELECT * FROM orders WHERE status = 'paid'"),
     ("spark", "INSERT INTO t_case_302 VALUES (1, 'new'), (2, 'paid')"),
@@ -233,7 +233,7 @@ CASES = [
     ("mysql", "SELECT CONCAT_WS(' ', name, CONCAT('<', email, '>')) AS contact, SUBSTRING_INDEX(email, '@', -1) AS domain, LPAD(id, 6, '0') AS code FROM customers"),
     ("mysql", "SELECT name FROM customers WHERE REGEXP_LIKE(name, '^[A-Z]') AND CHAR_LENGTH(name) > 5"),
     # mysql: tables and rows
-    ("mysql", "CREATE TABLE IF NOT EXISTS t_case_401 (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, order_id INT NOT NULL, note VARCHAR(255) DEFAULT NULL, flag TINYINT(1) DEFAULT 0, created_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, KEY idx_order (order_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='test'", ("0A000", "a table's options go in WITH")),
+    ("mysql", "CREATE TABLE IF NOT EXISTS t_case_401 (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, order_id INT NOT NULL, note VARCHAR(255) DEFAULT NULL, flag TINYINT(1) DEFAULT 0, created_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, KEY idx_order (order_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='test'", ("0A000", "set it in the UPDATE")),
     ("mysql", "CREATE TABLE t_case_402 (id INT PRIMARY KEY, customer_id INT, CONSTRAINT fk_cust FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE CASCADE) ENGINE=InnoDB"),
     ("mysql", "CREATE TEMPORARY TABLE t_case_403 AS SELECT customer_id, COUNT(*) AS n FROM orders GROUP BY customer_id"),
     ("mysql", "INSERT INTO t_case_401 (order_id, note) VALUES (1, 'gift'), (2, NULL)"),

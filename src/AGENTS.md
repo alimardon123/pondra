@@ -30,7 +30,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           statement a row of `pondra.history`, slow ones with plans and traces, ADR-048; requests.rs its bucket requests,
           invariant 484); round 34
           friendly.rs (DuckDB's spellings, rewritten where SQL comes in: invariant 225), objects.rs
-          (one registry of every kind of object: ADR-049, invariant 227), find.rs (`pondra.parts` and
+          (one registry of every kind of object: ADR-049, invariant 227), scopes.rs (the walk of a statement's scopes, a query at a time: `Scopes`, by which using.rs reads joins by names), find.rs (`pondra.parts` and
           `pondra.find`: every part of every object, and one search of objects, parts and concepts;
           ADR-065, invariant 345), measures.rs (measures in views: `sum(x) AS MEASURE m`, `MEASURE(m)` at
           the query's own grain; ADR-065 §3, invariants 346–347) and facts.rs (a view's PRIMARY KEY, UNIQUE
@@ -71,7 +71,9 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           first_values.rs (`first_value` and `last_value` of each group by keys packed into one number, which `arg_max` is: invariant 581);
           packed_sort.rs (a sort whose keys are packed into one number a row: invariant 573);
           collations.rs (COLLATE: taken where it names the order text has, else a notice or a refusal by name);
+           range_join.rs (a join by a comparison, whose rows are looked up and not compared one by one);
           headings.rs (an answer's columns with no name, and those of a table made of a query, are headed as they were written);
+          folded.rs (a table function's name, and those a star leaves out, replaces or renames, in lower case where they have no quotes);
           star_names.rs (an item named as a column a `*` beside it gives: named apart once the planner refuses it);
           beside_rows.rs (an item beside an `unnest` that is named as a column: the query is said in two);
           windows_by_batch.rs (row_number, ranks, lag, lead, first_value and aggregates over frames of sorted rows, answered a batch at a time: invariant 574);
@@ -129,7 +131,7 @@ src/sim/  (redesign step 3) a whole cluster in one test, on paused time, its fau
 
 - `docs/agents/invariants/queries-and-spmd.md` (44): planning and running a query on every node, slices, shuffles and buckets, key ranges, hot columns, answers and the result cache (`spmd.rs`, `spmd/`, `query.rs`, `hot.rs`, `answer.rs`, `guard.rs`, `serve.rs`, `skew.rs`)
 - `docs/agents/invariants/sql-where-it-comes-in.md` (15): what is rewritten before planning: macros, statements split, DuckDB's and Spark's spellings, the search path, variables, scripts (`routines.rs`, `friendly.rs`, `sparksql/`, `path.rs`, `vars.rs`, `script.rs`)
-- `docs/agents/invariants/sql-and-optimizer.md` (31): optimizer rules, joins, as-of joins, row patterns, numbers and their rounding, what runs learned (`optimize.rs`, `learned.rs`, `asof.rs`, `fsum.rs`, `literals.rs`, `matcher/`, `in_turn.rs`)
+- `docs/agents/invariants/sql-and-optimizer.md` (32): optimizer rules, joins, as-of joins, row patterns, numbers and their rounding, what runs learned (`optimize.rs`, `learned.rs`, `asof.rs`, `fsum.rs`, `literals.rs`, `matcher/`, `in_turn.rs`)
 - `docs/agents/invariants/views.md` (27): views, windows and watermarks, stream joins, flows, feeds, views run again by key or whole, measures and facts (`views.rs`, `rerun.rs`, `fresh.rs`, `finish.rs`, `measures.rs`, `facts.rs`, `feeds.rs`)
 - `docs/agents/invariants/writes-and-ddl.md` (38): writes, changes, DDL, the registry of kinds, sequences, indexes, constraints, COPY (`write.rs`, `ddl.rs`, `change.rs`, `objects.rs`, `seq.rs`, `index.rs`, `constraints.rs`, `copy.rs`, `defaults.rs`)
 - `docs/agents/invariants/sessions-and-transactions.md` (11): a session's settings and temporary tables, transactions, row locks and advisory locks (`txn.rs`, `locks.rs`, `advisory.rs`, `set.rs`, `temp.rs`)

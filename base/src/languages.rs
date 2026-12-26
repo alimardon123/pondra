@@ -154,12 +154,15 @@ fn a_string(a: &FunctionArg) -> Option<&String> {
     }
 }
 
+/// A language's function called wrongly: the statement's mistake (42601), as SQL's own are.
+fn wrong(why: String) -> anyhow::Error { crate::codes::coded("42601", why) }
+
 /// Text in language `l`, given to its function `f`, as Pondra's statements: in the session's settings where some are given.
 fn read(l: &Language, f: &str, text: &str, settings: &[Option<&str>]) -> Result<Vec<Statement>> {
     match (settings, l.settled) {
         ([], _) => (l.parse)(text),
         (settings, Some(settled)) => settled(text, settings),
-        (_, None) => anyhow::bail!("{f} takes one string: {} reads no session settings", l.name),
+        (_, None) => Err(wrong(format!("{f} takes one string: {} reads no session settings", l.name))),
     }
 }
 
@@ -167,7 +170,7 @@ fn read(l: &Language, f: &str, text: &str, settings: &[Option<&str>]) -> Result<
 /// `SELECT` and turned as the language turns a query's, an alias dropped (its caller names the column). Anything more than
 /// one expression (a FROM, a second item) is refused, so the text can't reach past the expression it stands for.
 fn expression(l: &Language, f: &str, text: &str, settings: &[Option<&str>]) -> Result<Expr> {
-    let one = || anyhow::anyhow!("{f} takes one expression: {f}('a / 2')");
+    let one = || wrong(format!("{f} takes one expression: {f}('a / 2')"));
     let mut stmts = read(l, f, &format!("SELECT {text}"), settings)?;
     let (1, Statement::Query(q)) = (stmts.len(), stmts.remove(0)) else { return Err(one()) };
     let SetExpr::Select(s) = q.body.as_ref() else { return Err(one()) };
@@ -187,12 +190,12 @@ impl Found {
         let TableFactor::Table { name, args: Some(args), .. } = t else { return None };
         let f = crate::text::object(name);
         let l = self.languages.of_function(&f)?;
-        let Some((text, settings)) = the_text(&args.args) else { return Some(Err(anyhow::anyhow!("{f} takes the query as a string: {f}('SELECT …')"))) };
+        let Some((text, settings)) = the_text(&args.args) else { return Some(Err(wrong(format!("{f} takes the query as a string: {f}('SELECT …')")))) };
         Some(read(l, &f, text, &settings).and_then(|mut stmts| {
-            anyhow::ensure!(stmts.len() == 1, "{f} takes one query, not {}", stmts.len());
+            anyhow::ensure!(stmts.len() == 1, wrong(format!("{f} takes one query, not {}", stmts.len())));
             match stmts.remove(0) {
                 Statement::Query(q) => Ok(*q),
-                _ => anyhow::bail!("{f} takes a query (SELECT, WITH, VALUES): other statements are Pondra's SQL"),
+                _ => Err(wrong(format!("{f} takes a query (SELECT, WITH, VALUES): other statements are Pondra's SQL"))),
             }
         }))
     }
@@ -246,7 +249,7 @@ impl VisitorMut for Found {
             ast::FunctionArguments::List(list) if list.duplicate_treatment.is_none() && list.clauses.is_empty() && call.over.is_none() && call.filter.is_none() => the_text(&list.args),
             _ => None,
         };
-        let Some((text, settings)) = text else { return ControlFlow::Break(anyhow::anyhow!("{f} takes the expression as a string: {f}('a / 2')")) };
+        let Some((text, settings)) = text else { return ControlFlow::Break(wrong(format!("{f} takes the expression as a string: {f}('a / 2')"))) };
         match expression(l, &f, text, &settings) {
             Ok(x) => {
                 *e = Expr::Nested(Box::new(x));
