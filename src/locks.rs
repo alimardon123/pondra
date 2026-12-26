@@ -83,7 +83,7 @@ pub struct Table {
     closed: HashMap<String, BTreeSet<u64>>, // table → the writers closing it (`close`), numbered as they came: no new appender enters
     at_gate: HashMap<String, Vec<AtGate>>,  // table → who waits to append to it while it is closed
     outside: HashSet<String>,               // the owners a closed table keeps out (`enter`): none has read the rows it holds yet
-    left: Arc<Notify>,                      // (told as an appender leaves: a closer looks again)
+    left: Arc<Notify>, // (told as an appender leaves, or a closer opens: who waits to close looks again)
     tokens: u64,
     swept: Instant,
 }
@@ -312,7 +312,11 @@ impl Table {
                 self.flying.entry(table.to_string()).or_default().insert(w.owner);
             }
         }
+        self.left.notify_waiters();
     }
+
+    /// Does closer `n` come after another that has `table` closed still? Its appenders wait for that one, and so does it.
+    fn after(&self, table: &str, n: u64) -> bool { self.closed.get(table).and_then(|closers| closers.first()).is_some_and(|first| *first < n) }
 
     fn is_ended(&self, owner: &str, now: Instant) -> bool {
         self.ended.get(owner).is_some_and(|until| *until > now)
@@ -1225,30 +1229,33 @@ pub fn release_all(at: &crate::temp::Sessions) {
 }
 
 /// A statement's row locks as one owner (ADR-067 §7). Dropped before its append is sent (the statement failed, or was
-/// cancelled), they go at once. Once the append is on its way they go with its answer (`finish`), or with the lease if no
+/// cancelled), they go at once. Once the append is on its way (`append`) they go with its answer (`finish`), or with the lease if no
 /// answer comes back: releasing before the append lands would let the next writer work from a snapshot without it.
 /// An answer is any reply of the leader or the sequencer, a refusal included; a request that fails in transit, or a
 /// reply that is lost, is no answer (`lost`), and then the locks are kept until the lease ends (nothing renews them after
 /// `finish`), since the append may still commit.
+#[derive(Default)]
 pub struct Hold {
     place: Option<Place>,
-    sent: bool,
     lost: bool,
 }
 
 impl Hold {
-    pub fn new(place: Place) -> Hold {
-        Hold { place: Some(place), sent: false, lost: false }
-    }
+    pub fn new(place: Place) -> Hold { Hold { place: Some(place), lost: false } }
 
-    /// The append is on its way: from here the locks are `finish`'s, or the lease's.
-    pub fn sending(&mut self) {
-        self.sent = true;
-    }
-
-    /// The append's answer never came back: its locks wait for their lease (see `Hold`).
-    pub fn lost(&mut self) {
-        self.lost = true;
+    /// Sends the statement's append and waits for its answer. It is heard though the statement is dropped meanwhile, as when its
+    /// client goes away (`Tasks::to_its_end`), and the locks go with it all the same: to the end of their lease every writer of
+    /// the rows would wait for them, and every one that closes the table (`close`) be refused.
+    pub async fn append(&mut self, node: &NodeState, append: impl Future<Output = Result<crate::log::Ack>> + Send + 'static) -> Result<crate::log::Ack> {
+        let mut hold = std::mem::take(self);
+        let (hold, said) = node.tasks.to_its_end(crate::landing::carried(async move {
+            hold.lost = true; // (until it is answered)
+            let said = append.await;
+            hold.lost = said.as_ref().is_err_and(crate::log::unanswered);
+            (hold, said)
+        })).await;
+        *self = hold;
+        said
     }
 
     /// The statement is over: its append was answered (or refused), or it made none. Its locks go if it took any, unless
@@ -1265,7 +1272,7 @@ impl Hold {
 impl Drop for Hold {
     fn drop(&mut self) {
         if let Some(place) = self.place.take() {
-            if !self.sent {
+            if !self.lost {
                 release_place(place);
             }
         }
@@ -1297,7 +1304,8 @@ static NO_GATE: LazyLock<bool> = LazyLock::new(|| crate::env::is_set("PONDRA_TES
 /// the gate until the commit is made: dropping it opens the tables again, first to the appenders that came before the next closer, which
 /// waits for them in its turn, so neither COMMITs nor autocommitted writes keep the others out. An appender whose lease lapses (60 s) no longer
 /// holds the gate. The wait is `GATE_WAIT` at most: the closer holds the lake's lock meanwhile, and an append whose answer
-/// was lost keeps its table busy to its lease, so past that the writer is refused (40001) and the lake goes on.
+/// was lost keeps its table busy to its lease, so past that the writer is refused (40001) and the lake goes on. It counts once no
+/// writer that closed them before is left, whose flush may take as long as the store does.
 pub async fn close(lake: &Lake, tables: &[String]) -> Result<Gate> {
     let t = table(lake)?;
     if *NO_GATE {
@@ -1305,7 +1313,7 @@ pub async fn close(lake: &Lake, tables: &[String]) -> Result<Gate> {
     }
     let n = t.lock().unwrap().close(tables);
     let gate = Gate { t: t.clone(), tables: tables.to_vec(), n }; // (opened when dropped, however the wait below ends)
-    let until = Instant::now() + GATE_WAIT;
+    let mut until = Instant::now() + GATE_WAIT;
     let leaves = t.lock().unwrap().left.clone();
     loop {
         let mut left = std::pin::pin!(leaves.notified());
@@ -1313,6 +1321,9 @@ pub async fn close(lake: &Lake, tables: &[String]) -> Result<Gate> {
         let busy = {
             let table = t.lock().unwrap();
             let now = Instant::now();
+            if tables.iter().any(|name| table.after(name, n)) {
+                until = now + GATE_WAIT;
+            }
             tables.iter().find(|name| table.busy(name, n, now)).cloned()
         };
         let Some(busy) = busy else { return Ok(gate) };
@@ -1326,6 +1337,27 @@ pub async fn close(lake: &Lake, tables: &[String]) -> Result<Gate> {
 /// How long a writer under the lake's lock waits for the autocommitted appends in flight to its tables (`close`). They take
 /// milliseconds; only an append whose answer was lost keeps a table busy longer, to its lease.
 const GATE_WAIT: Duration = Duration::from_secs(5);
+
+/// Waits until no appender waits for `tables` to open, before a COMMIT takes its turn of the lake's lock to close them: in its turn it
+/// would wait for them with every other table's COMMITs behind it, for as long as the flush they wait for takes. No longer than
+/// `GATE_WAIT`: `close` waits for who is left.
+pub async fn let_by(lake: &Lake, tables: &[String]) -> Result<()> {
+    let t = table(lake)?;
+    let leaves = t.lock().unwrap().left.clone();
+    let until = Instant::now() + GATE_WAIT;
+    loop {
+        let mut left = std::pin::pin!(leaves.notified());
+        left.as_mut().enable(); // (as in `close`)
+        let waits = {
+            let table = t.lock().unwrap();
+            tables.iter().any(|name| table.at_gate.get(name).is_some_and(|w| w.iter().any(|w| !w.let_in.is_closed())))
+        };
+        if !waits || Instant::now() >= until {
+            return Ok(());
+        }
+        let _ = tokio::time::timeout(TICK, left).await; // (one that gives up tells no one)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1780,6 +1812,48 @@ mod tests {
         assert!(start.elapsed() < TICK * 4, "20 rounds of four waits: {:?}", start.elapsed());
     }
 
+    /// A COMMIT whose flush takes long keeps its gate as long. The next one isn't refused for it, nor an appender between the two;
+    /// and the next one waits before it takes its turn of the lake's lock, as another table's COMMITs would wait behind it.
+    #[tokio::test]
+    async fn a_closer_behind_a_long_flush_is_not_refused() {
+        let lake = Lake::open(&format!("memory://test-locks-{}", uuid::Uuid::new_v4()), true, false, NodeState::unhosted()).await.expect("a lake");
+        let x = ["x".to_string()];
+        tokio::time::pause();
+        let ends = |f: std::pin::Pin<Box<dyn Future<Output = Result<()>>>>| tokio::time::timeout(Duration::from_millis(1), f);
+        assert!(ends(Box::pin(let_by(&lake, &x))).await.is_ok(), "nobody waits");
+        let first = close(&lake, &x).await.expect("the gate");
+        assert!(ends(Box::pin(let_by(&lake, &x))).await.is_ok(), "nor behind a closer alone: their flushes are shared");
+        let waiting = tokio::spawn({
+            let lake = lake.clone();
+            async move { take(&crate::node_state::NodeState::unhosted(), &lake, "A", &[], None, Some("x")).await }
+        });
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let second = tokio::spawn({
+            let lake = lake.clone();
+            async move {
+                let_by(&lake, &["x".to_string()]).await?;
+                close(&lake, &["x".to_string()]).await
+            }
+        });
+        let third = tokio::spawn({
+            let lake = lake.clone();
+            async move { close(&lake, &["x".to_string()]).await }
+        });
+        tokio::time::sleep(GATE_WAIT * 3).await;
+        assert!(!waiting.is_finished() && !second.is_finished() && !third.is_finished());
+        drop(first);
+        waiting.await.expect("the task").expect("it is let in");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        release(&lake, "A");
+        assert!(third.await.expect("the task").is_ok(), "it waited for the first's flush, then for A, and not for long");
+        assert!(second.await.expect("the task").is_ok());
+        // (an append that never ends is waited for as long as before)
+        take(&NodeState::unhosted(), &lake, "B", &[], None, Some("x")).await.expect("B appends");
+        let from = Instant::now();
+        let refused = close(&lake, &x).await.err().expect("B is in flight");
+        assert!(crate::codes::of(&refused) == "40001" && from.elapsed() >= GATE_WAIT && from.elapsed() < GATE_WAIT * 2);
+    }
+
     #[tokio::test]
     async fn a_waiter_renews_the_keys_it_holds_while_it_waits() {
         let t = Arc::new(Mutex::new(Table::new(Duration::from_millis(300))));
@@ -1815,17 +1889,40 @@ mod tests {
         release(&lake, "B");
     }
 
+    /// Its answer lets them go, though the statement is dropped before it comes (its client went away): else each writer of its rows
+    /// and each COMMIT to its table waited for the lease's end.
     #[tokio::test]
     async fn a_sent_append_keeps_its_locks_until_its_answer() {
         let lake = Lake::open(&format!("memory://test-locks-{}", uuid::Uuid::new_v4()), true, false, NodeState::unhosted()).await.expect("a lake");
-        take(&crate::node_state::NodeState::unhosted(), &lake, "A", &["k".to_string()], None, None).await.expect("A takes k");
-        let mut hold = Hold::new((Arc::downgrade(&lake), None, "A".to_string()));
-        hold.sending();
-        let refused = take(&crate::node_state::NodeState::unhosted(), &lake, "B", &["k".to_string()], Some(Duration::ZERO), None).await.expect_err("B is refused: A's append may still land");
-        assert_eq!(crate::codes::of(&refused), "55P03");
-        hold.finish(true); // (the append is answered)
-        take(&crate::node_state::NodeState::unhosted(), &lake, "B", &["k".to_string()], Some(Duration::ZERO), None).await.expect("B takes k once A's answer came");
-        release(&lake, "B");
+        let node = NodeState::unhosted();
+        for left in [false, true] {
+            take(&node, &lake, "A", &["k".to_string()], None, Some("x")).await.expect("A takes k, appending to x");
+            let mut hold = Hold::new((Arc::downgrade(&lake), None, "A".to_string()));
+            let (answer, answered) = oneshot::channel();
+            let mut append = Box::pin(async {
+                let said = hold.append(&node, async { Ok(answered.await?) }).await;
+                hold.finish(true);
+                said
+            });
+            assert!(futures::poll!(&mut append).is_pending());
+            let mut append = Some(append);
+            if left {
+                append = None;
+            }
+            tokio::task::yield_now().await;
+            let refused = take(&node, &lake, "B", &["k".to_string()], Some(Duration::ZERO), None).await.expect_err("B is refused: A's append may still land");
+            assert_eq!(crate::codes::of(&refused), "55P03");
+            answer.send(crate::log::Ack::default()).expect("it is waited for");
+            match append {
+                Some(append) => drop(append.await.expect("its answer")),
+                None => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+            take(&node, &lake, "B", &["k".to_string()], Some(Duration::ZERO), None).await.expect("B takes k once A's answer came");
+            let closes = tokio::time::timeout(TICK, close(&lake, &["x".to_string()])).await;
+            drop(closes.expect("nothing appends to x").expect("the gate"));
+            release(&lake, "B");
+            table(&lake).expect("its table").lock().unwrap().ended.clear(); // (A and B once more)
+        }
     }
 
     #[tokio::test]
@@ -1833,8 +1930,8 @@ mod tests {
         let lake = Lake::open(&format!("memory://test-locks-{}", uuid::Uuid::new_v4()), true, false, NodeState::unhosted()).await.expect("a lake");
         take(&crate::node_state::NodeState::unhosted(), &lake, "A", &["k".to_string()], None, Some("x")).await.expect("A takes k, appending to x");
         let mut hold = Hold::new((Arc::downgrade(&lake), None, "A".to_string()));
-        hold.sending();
-        hold.lost(); // (the request failed in transit: the leader may still commit it)
+        let lost = hold.append(&NodeState::unhosted(), async { Err(crate::log::Refusal { why: "the request failed in transit: the leader may still commit it".into(), lost: true }.into()) }).await;
+        assert!(lost.is_err_and(|e| crate::log::unanswered(&e)));
         hold.finish(true);
         let refused = take(&crate::node_state::NodeState::unhosted(), &lake, "B", &["k".to_string()], Some(Duration::ZERO), None).await.expect_err("B is refused: A's append may still land");
         assert_eq!(crate::codes::of(&refused), "55P03");

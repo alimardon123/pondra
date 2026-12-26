@@ -698,6 +698,9 @@ impl Writer {
     /// The table's entry, for a door that reads its wire against it (Kafka's and JSON's rows without a key).
     pub fn meta(&self) -> &Arc<TableMeta> { &self.meta }
 
+    /// Its table's name.
+    pub fn table(&self) -> &str { &self.table }
+
     /// The table's rules: its columns under SQL's names (ADR-022), for a door's decoding.
     pub fn rules(&self) -> &Arc<crate::rules::Table> { &self.rules }
 
