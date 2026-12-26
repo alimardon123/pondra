@@ -16,7 +16,7 @@ Generated from `pondra.kinds` (`src/objects.rs`): don't edit it here; `python3 t
 
 **identity provider**: the company's sign-in (Okta, Entra ID, Google, Keycloak), whose tokens sign people in at every door. Other products call it single sign-on, SSO, OpenID Connect, OIDC, security integration.
 
-**index**: a named set of a table's columns: each file written while it exists carries what it builds (a Bloom filter for a column).
+**index**: a named set of a table's columns: each file written while it exists carries what it builds (a Bloom filter for a column, its words for `LIKE`).
 
 **macro**: a named SQL expression or query, expanded where it is written. Other products call it SQL macro.
 
