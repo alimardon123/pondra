@@ -2283,7 +2283,6 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(at + 2, Arc::new(SharedBuilds)); // (after both: a HAVING's few groups and an as-of join are theirs)
     rules.insert(at + 3, Arc::new(RecursiveBuilds)); // (before the exchanges: EnforceDistribution adds the coalesce a CollectLeft build needs)
     let end = rules.iter().position(|r| r.name() == "SanityCheckPlan").unwrap_or(rules.len());
-    rules.insert(end, looked(Arc::new(crate::from_last::FromLast))); // (after all that look at a filter or a scan: it stands between one and its top-N)
     rules.insert(end, looked(Arc::new(crate::in_turn::Turns))); // (last: the filters are where they will run)
     rules.insert(end, looked(Arc::new(crate::unread::Sifts))); // (just before: those right above a scan held narrow run as one step with it)
     rules.insert(end, Arc::new(crate::or_ranges::RangesOnce)); // (before both: a range's comparisons are plain conditions)
@@ -2326,6 +2325,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.push(looked(Arc::new(crate::kept_keys::KeysInScan::default()))); // (last: nothing after it moves a join or a scan)
     rules.push(looked(Arc::new(crate::keys_first::KeysFirst::default()))); // (as it, and for scans of files: the filters are in them)
     rules.push(looked(Arc::new(crate::best_pages::BestPages))); // (after it: a scan it reads another way is left as it is)
+    rules.push(looked(Arc::new(crate::from_last::FromLast))); // (after it, whose top-N looks for its scan through the steps between them: this one stands there, under the others)
     rules.push(looked(Arc::new(crate::reuse::Onces))); // (last of all: a WITH query held for its uses is no other rule's to change)
     rules
 }
