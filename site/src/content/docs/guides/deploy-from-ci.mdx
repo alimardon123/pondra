@@ -127,6 +127,31 @@ files name. `pondra ci init` prints them, and names a view that reads a schema o
 A merge applies `main` to test, so test always holds the project as it was merged. Test is kept between applies,
 with whatever QA adds to it. `pondra apply test --fresh` makes it again from its `clone`.
 
+## Test before production
+
+A project can say that production takes only what test passed. Name the stages in `pondra.toml`, in order:
+
+```toml
+[project]
+name = "sales"
+release = ["test", "prod"]           # each stage takes only what the one before it passed
+```
+
+`pondra apply prod` is then refused until `pondra apply test` has applied the same files and its tests passed:
+
+```text other
+✗ refused    prod takes what passed test, and these files (git 1a2b3c4) didn't: pondra apply test
+```
+
+- **The files are compared, not the commit**, so a merge that changes nothing in the project passes. The files are
+  `pondra.toml`, `objects/`, `migrations/`, `seeds/` and `tests/`.
+- **A failed test, or `--no-test`, doesn't count**, and the refusal says which it was.
+- **Each stage is an `[env.NAME]`** of the file, and all of them are on one server.
+- **A change of `release` takes effect from the next apply**, and the plan says so. The path can't be dropped and
+  passed in one step.
+- **In an emergency**, `pondra apply prod --emergency "prod is down"` goes past it. Only whoever runs the nodes may,
+  and the reason is kept.
+
 ## Protect production
 
 On a protected database, a project's objects change only by an apply. The objects are what the project's last

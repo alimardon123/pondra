@@ -568,6 +568,7 @@ values = { min_order = 0 }
 | Key | Meaning |
 |---|---|
 | `[project] pondra` | the Pondra versions the project needs, as `">=0.91, <1.0"`. Every command checks it |
+| `[project] release` | the stages in order, as `["test", "prod"]`: each [takes only what the one before it passed](/pondra/guides/deploy-from-ci/#test-before-production) |
 | `[env.NAME]` | a database that a command can name |
 | `[branch]` | what every branch takes: any Git branch whose name the file doesn't declare. It has `clone`, `server`, `values` and `secrets`, and no `url`, `lake`, `database` or `protected` |
 | `[env.local]` | this machine's own lake, in the project's `lake/`. It works with no entry |

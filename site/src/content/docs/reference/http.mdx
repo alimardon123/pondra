@@ -456,7 +456,7 @@ curl -s localhost:8080/plan -H 'content-type: application/json' -d '{
 
 | Answer of | Fields |
 |---|---|
-| `/plan` | `plan` with its `id`, `asked` (the hash of everything it was made from), `after`, `steps`, `refused` and `tests`, then `project` and `ok` |
+| `/plan` | `plan` with its `id`, `asked` (the hash of everything it was made from), `after`, `steps`, `refused`, `tests` and `notes` (when a release path changes after this apply), then `project` and `ok` |
 | `/apply` | `apply`, `status`, `steps`, `tests` and `ok` |
 | `/test` | `tests` and `ok` |
 | `/status` | `status` with `after`, `lines` and `refused`, then `project` and `ok` |
