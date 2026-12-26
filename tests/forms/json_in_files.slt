@@ -1,0 +1,143 @@
+# JSON in files: a column that holds one value in every row of a file (a DEFAULT, a table of one row) is JSON to the
+# functions that make JSON, as it is before its rows are in one. It was written as a string: `"{}"`. (Postgres 16's answers.)
+statement ok
+CREATE TABLE jf_users (id INT, name TEXT, meta JSONB DEFAULT '{}', doc JSON DEFAULT '{"k":2.50}')
+
+statement ok
+INSERT INTO jf_users (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')
+
+statement ok
+CREATE TABLE jf_keyed (id INT PRIMARY KEY, meta JSONB DEFAULT '{}')
+
+statement ok
+INSERT INTO jf_keyed (id) VALUES (1), (2), (3)
+
+statement ok
+CREATE TABLE jf_one (id INT, status TEXT, o JSONB, j JSON, n JSONB)
+
+statement ok
+INSERT INTO jf_one VALUES (1, 'new', '{"a": [1, 2]}', '{"b":  1.50}', NULL)
+
+statement ok
+CHECKPOINT
+
+query T
+SELECT json_build_object('id', id, 'meta', meta)::text AS v FROM jf_users ORDER BY id
+----
+{"id" : 1, "meta" : {}}
+{"id" : 2, "meta" : {}}
+{"id" : 3, "meta" : {}}
+
+query T
+SELECT jsonb_build_object('id', id, 'meta', meta, 'doc', doc)::text AS v FROM jf_users ORDER BY id
+----
+{"id": 1, "doc": {"k": 2.50}, "meta": {}}
+{"id": 2, "doc": {"k": 2.50}, "meta": {}}
+{"id": 3, "doc": {"k": 2.50}, "meta": {}}
+
+query T
+SELECT row_to_json(jf_users)::text AS v FROM jf_users ORDER BY id
+----
+{"id":1,"name":"a","meta":{},"doc":{"k":2.50}}
+{"id":2,"name":"b","meta":{},"doc":{"k":2.50}}
+{"id":3,"name":"c","meta":{},"doc":{"k":2.50}}
+
+query TTT
+SELECT to_json(meta)::text AS m, to_json(doc)::text AS d, to_jsonb(doc)::text AS b FROM jf_users ORDER BY id
+----
+{} {"k":2.50} {"k": 2.50}
+{} {"k":2.50} {"k": 2.50}
+{} {"k":2.50} {"k": 2.50}
+
+query T
+SELECT json_build_array(meta, doc, name)::text AS v FROM jf_users ORDER BY id
+----
+[{}, {"k":2.50}, "a"]
+[{}, {"k":2.50}, "b"]
+[{}, {"k":2.50}, "c"]
+
+query T
+SELECT (to_jsonb(u) - 'id')::text AS v FROM jf_users u ORDER BY id
+----
+{"doc": {"k": 2.50}, "meta": {}, "name": "a"}
+{"doc": {"k": 2.50}, "meta": {}, "name": "b"}
+{"doc": {"k": 2.50}, "meta": {}, "name": "c"}
+
+query T
+SELECT json_agg(json_build_object('m', meta) ORDER BY id)::text AS v FROM jf_users
+----
+[{"m" : {}}, {"m" : {}}, {"m" : {}}]
+
+query T
+SELECT to_json(doc -> 'k')::text AS v FROM jf_users ORDER BY id
+----
+2.50
+2.50
+2.50
+
+query T
+SELECT to_json(CASE WHEN id = 2 THEN meta END)::text AS v FROM jf_users ORDER BY id
+----
+NULL
+{}
+NULL
+
+query I
+SELECT count(*) AS n FROM jf_users WHERE to_json(meta)::text = '{}'
+----
+3
+
+query I
+SELECT id FROM jf_users WHERE json_build_array(meta, doc)::text = '[{}, {"k":2.50}]' ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM jf_users ORDER BY to_json(doc)::text, id DESC LIMIT 2
+----
+3
+2
+
+query T
+SELECT json_build_object('id', id, 'meta', meta)::text AS v FROM jf_keyed ORDER BY id
+----
+{"id" : 1, "meta" : {}}
+{"id" : 2, "meta" : {}}
+{"id" : 3, "meta" : {}}
+
+query I
+SELECT count(*) AS n FROM jf_keyed WHERE to_json(meta)::text = '{}'
+----
+3
+
+query TTTT
+SELECT to_json(o)::text AS o, to_json(j)::text AS j, to_json(status)::text AS s, to_json(n)::text AS n FROM jf_one
+----
+{"a": [1, 2]} {"b":  1.50} "new" NULL
+
+query T
+SELECT row_to_json(jf_one)::text AS v FROM jf_one
+----
+{"id":1,"status":"new","o":{"a": [1, 2]},"j":{"b":  1.50},"n":null}
+
+query T
+SELECT to_jsonb(q)::text AS v FROM (SELECT o, j, status FROM jf_one) q
+----
+{"j": {"b": 1.50}, "o": {"a": [1, 2]}, "status": "new"}
+
+query T
+SELECT json_build_object('o', o -> 'a', 's', to_json(status), 'n', n, 'x', nullif(o, '{}'))::text AS v FROM jf_one
+----
+{"o" : [1, 2], "s" : "new", "n" : null, "x" : {"a": [1, 2]}}
+
+query T
+SELECT jsonb_set(o, '{a}', to_jsonb(j))::text AS v FROM jf_one
+----
+{"a": {"b": 1.50}}
+
+query T
+SELECT to_json(o || jsonb_build_object('s', status))::text AS v FROM jf_one
+----
+{"a": [1, 2], "s": "new"}
