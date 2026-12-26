@@ -184,16 +184,36 @@ struct Functions {
 }
 
 /// A statement whose plan may be kept: what `asked` made of it.
-pub(crate) struct Asked<'a> {
+struct Asked<'a> {
     home: Arc<KeptPlans>,
     form: Form,
     /// Its values: a driver's, or those its text says (`text_form`).
     params: Cow<'a, Params>,
 }
 
+/// The plan of `query`, optimised, with the state to run it in: that of a statement like it, with its own values and its tables as
+/// they are now, or its own, from its parse (`tree`), which is kept then where it is due. `cap`: the rows it may have (`query::capped`).
+pub(crate) async fn planned(lake: &Lake, ctx: &SessionContext, query: &str, tree: Option<&crate::context::Parsed>, params: &Params, cap: Option<u64>) -> Result<(SessionState, LogicalPlan)> {
+    let form = cap.is_none().then(|| asked(lake, ctx, query, params)).flatten();
+    if let Some(f) = &form {
+        if let Some(kept) = f.plan(ctx).await {
+            return Ok(kept);
+        }
+    }
+    let df = crate::engine::sql_from(ctx, query, tree, params).await?;
+    crate::query::mark("parsed to logical plan");
+    let (state, logical) = df.into_parts(); // (its columns noted as it was planned: `engine::sql_from`)
+    let logical = crate::query::capped(logical, cap)?; // (one row more than it may have: it was cut, `answer::cut`)
+    let logical = state.optimize(&logical).map_err(|e| crate::query::said(&state, e))?; // (as `create_physical_plan`, the plan it optimized kept: what its filters were about, `learned.rs`)
+    if let Some(f) = &form {
+        Box::pin(f.keep(ctx, tree, &logical)).await;
+    }
+    Ok((state, logical))
+}
+
 /// `query` with `params`, if its plan is one to keep: a door's query planned by no setting of its session's own but its time
 /// zone, on its first try.
-pub(crate) fn asked<'a>(lake: &Lake, ctx: &SessionContext, query: &str, params: &'a Params) -> Option<Asked<'a>> {
+fn asked<'a>(lake: &Lake, ctx: &SessionContext, query: &str, params: &'a Params) -> Option<Asked<'a>> {
     let fits = query.len() <= LONGEST.0 && params.len() <= LONGEST.1 && params.iter().all(|(_, v)| !v.is_null());
     if !fits || crate::learned::on() || crate::set::any() || crate::query::retrying(ctx) || crate::explain::asked(query) {
         return None;
@@ -210,7 +230,7 @@ pub(crate) fn asked<'a>(lake: &Lake, ctx: &SessionContext, query: &str, params: 
 
 impl Asked<'_> {
     /// The statement's plan from the one kept for its form, with the state to run it in; None where none is, or none fits.
-    pub(crate) async fn plan(&self, ctx: &SessionContext) -> Option<(SessionState, LogicalPlan)> {
+    async fn plan(&self, ctx: &SessionContext) -> Option<(SessionState, LogicalPlan)> {
         let kept = self.home.kept.lock().unwrap().get(&self.form).cloned()?;
         let state = crate::engine::statement_state(ctx);
         for k in kept.iter() {
@@ -232,7 +252,7 @@ impl Asked<'_> {
 
     /// Keeps a plan for the form, now that its statement was planned as any other (to `optimised`), where it was asked often
     /// enough: at its second run, and after each try once it ran twice as often again, till a plan of it is used.
-    pub(crate) async fn keep(&self, ctx: &SessionContext, tree: Option<&crate::context::Parsed>, optimised: &LogicalPlan) {
+    async fn keep(&self, ctx: &SessionContext, tree: Option<&crate::context::Parsed>, optimised: &LogicalPlan) {
         if !self.due() {
             return;
         }

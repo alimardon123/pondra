@@ -6326,9 +6326,10 @@ fn with_keys(q: &Query, tables: &[Locking]) -> Query {
 /// empty answer keeps them: `without_keys`).
 async fn run_at(lake: &Lake, text: &str, at: u64, scope: &crate::rights::Scope) -> Result<(Schema, Vec<RecordBatch>)> {
     let ctx = crate::query::session_for(lake, text, "", Some(at), scope).await?;
-    let df = crate::engine::sql(&ctx, &crate::asof::as_of(text)?).await?;
-    let rows = crate::engine::collect(df).await?; // (never empty: an answer with no rows keeps its columns as they run)
-    Ok((rows[0].schema().as_ref().clone(), rows))
+    let (state, logical) = crate::kept_plans::planned(lake, &ctx, &crate::asof::as_of(text)?, None, &[], None).await?;
+    let plan = state.query_planner().create_physical_plan(&logical, &state).await?;
+    let rows = crate::query::collect(plan.clone(), state.task_ctx()).await?;
+    Ok((plan.schema().as_ref().clone(), crate::engine::kept(rows, &plan)))
 }
 
 /// Each row's key of one table, as text: its columns `at`. None: a temporary `_row_id`, the transaction's own row, or no row of the
