@@ -2,8 +2,8 @@
 //! `WHERE id = 7 AND city IN ('a', 'b')` is `WHERE id = $1 AND city IN ($2, $3)` with three values, and has the plan kept for
 //! that, whatever values the next one says.
 //!
-//! Only a value a comparison is made with is taken out: after `=`, `<`, LIKE and the like, in an IN's list, a BETWEEN's two.
-//! Everything else (a LIMIT, a place in GROUP BY, a type's length, a typed text, `DATE '…'`) stays as written, so it is part of
+//! Only a value a comparison is made with is taken out: after `=`, `<`, LIKE and the like, in an IN's list, a BETWEEN's two, and
+//! in a `lower(…)` or an `upper(…)` there, as an ORM compares without letter case. Everything else (a LIMIT, a place in GROUP BY, a type's length, a typed text, `DATE '…'`) stays as written, so it is part of
 //! the form. That is all a text can tell; what a value may stand for in a plan is `typed`'s to say, as for a driver's.
 use super::LONGEST;
 use crate::text::{tokens, Solid};
@@ -17,8 +17,9 @@ pub(super) fn apart(sql: &str) -> Option<(String, Vec<(String, ScalarValue)>)> {
     let tokens = tokens(sql)?;
     let solid = tokens.solid();
     let (mut text, mut values, mut done) = (String::with_capacity(sql.len()), vec![], 0);
-    // (each open bracket: is it an IN's list, and does a BETWEEN in it wait for its AND?)
+    // (each open bracket: is it an IN's list, or a function's that is compared with, and does a BETWEEN in it wait for its AND?)
     let mut open = vec![(false, false)];
+    let mut after = false; // (does the token before stand where a value compared with would?)
     let word = |t: Option<&Solid>, k: Keyword| matches!(t.map(|t| t.token), Some(Token::Word(w)) if w.keyword == k && w.quote_style.is_none());
     for (i, t) in solid.iter().enumerate() {
         let before = i.checked_sub(1).map(|i| &solid[i]);
@@ -28,9 +29,10 @@ pub(super) fn apart(sql: &str) -> Option<(String, Vec<(String, ScalarValue)>)> {
             Some(Token::LParen | Token::Comma) => *listed,
             _ => word(before, Keyword::LIKE) || word(before, Keyword::ILIKE) || word(before, Keyword::BETWEEN) || word(before, Keyword::AND) && std::mem::take(between),
         };
+        let cased = std::mem::replace(&mut after, compared) && matches!(before.map(|b| b.token), Some(Token::Word(w)) if w.quote_style.is_none() && ["lower", "upper"].iter().any(|f| w.value.eq_ignore_ascii_case(f)));
         match t.token {
             Token::Placeholder(_) => return None,
-            Token::LParen => open.push((word(before, Keyword::IN), false)),
+            Token::LParen => open.push((cased || word(before, Keyword::IN), false)),
             Token::RParen => _ = open.pop(),
             Token::Word(w) if w.keyword == Keyword::BETWEEN && w.quote_style.is_none() => *between = true,
             _ => (),
@@ -81,6 +83,7 @@ mod tests {
             ("SELECT 5, 'x' FROM t WHERE a<>'it''s' AND b >= 0.50 ORDER BY 1 LIMIT 20 OFFSET 40", "SELECT 5, 'x' FROM t WHERE a<>$1 AND b >= $2 ORDER BY 1 LIMIT 20 OFFSET 40 <- it's:Utf8, 0.50:Decimal128(2, 2)"),
             ("SELECT a FROM t WHERE a IN (1, 2, f(3, 4), 5) AND (b, c) IN ((1, 2))", "SELECT a FROM t WHERE a IN ($1, $2, f(3, 4), $3) AND (b, c) IN ((1, 2)) <- 1:Int64, 2:Int64, 5:Int64"),
             ("SELECT a FROM t WHERE a BETWEEN 1 AND 9 AND 3 < b AND \"in\" LIKE '%x' ESCAPE '!'", "SELECT a FROM t WHERE a BETWEEN $1 AND $2 AND 3 < b AND \"in\" LIKE $3 ESCAPE '!' <- 1:Int64, 9:Int64, %x:Utf8"),
+            ("SELECT a FROM t WHERE UPPER(a) LIKE UPPER('%x') AND lower('Y') = a AND b = \"lower\"('z') AND c > abs(3)", "SELECT a FROM t WHERE UPPER(a) LIKE UPPER($1) AND lower('Y') = a AND b = \"lower\"('z') AND c > abs(3) <- %x:Utf8"),
             ("SELECT a FROM t WHERE a BETWEEN (1 + 2) AND 9 AND true", "SELECT a FROM t WHERE a BETWEEN (1 + 2) AND $1 AND true <- 9:Int64"),
             ("SELECT a FROM t WHERE d >= '2026-01-02'::date /* = 5 */ AND e = 'k' -- = 6", "SELECT a FROM t WHERE d >= $1::date /* = 5 */ AND e = $2 -- = 6 <- 2026-01-02:Utf8, k:Utf8"),
         ] {

@@ -18,9 +18,11 @@ The lookups that skip the plan altogether take one shape of statement each. This
 5. **What that comparison can't tell is what another value would have decided.** So a value may change under a kept plan only where it stands beside a column, in a comparison that takes it by its type alone. Any other value is written in the plan, which is then taken for that value alone: a LIMIT's and an OFFSET's, one in the
    select list, one worked out (`$1 + 1`), a text beside bytes, a DECIMAL or a moment, which is read by what it says, and one over the groups of a subquery that reads the row outside it (`HAVING count(*) >= $1`): such a subquery becomes a join by what its condition says of no rows at all, which each value may
    tell otherwise. An application sends the same LIMIT each time, so its pages have a plan.
-6. **Not kept** are the forms where two bounds stand on one column (which of them counts is the values' to say), and those that call a function that isn't immutable, which is folded as the statement is planned.
-7. **When.** At a form's second run, and after each try that kept nothing, once it has run twice as often again. A form may have eight plans (a table read from its log, its files or both; the first pages of a list); the least taken makes room for another.
-8. **Bounded:** 512 forms and 32 MB a lake, on the ledger with the other caches, and given back when memory is short.
+6. **Values written in the text count too** (psycopg2, Django's own quoting, most tools that write SQL). Where a statement has no parameters, each literal it compares with (after `=`, `<`, `LIKE`, in an `IN`'s list, a `BETWEEN`'s two, in a `lower(…)` or `upper(…)` there) is taken out of the text by its tokens and becomes a parameter. All other text is the form's: a LIMIT, `DATE '…'`, a place in GROUP BY.
+7. **An `IN` list stays a list.** The optimizer turns a list of parameters into `OR`s, where a list of values stays one, so the kept plan has it a list again. A list of floats is left, since `-0.0` and `0.0` meet in an `=` and not in a list, and its form is planned each time.
+8. **Not kept** are the forms where two bounds stand on one column (which of them counts is the values' to say), and those that call a function that isn't immutable, which is folded as the statement is planned.
+9. **When.** At a form's second run, and after each try that kept nothing, once it has run twice as often again. A form may have eight plans (a table read from its log, its files or both; the first pages of a list); the least taken makes room for another.
+10. **Bounded:** 512 forms and 32 MB a lake, on the ledger with the other caches, and given back when memory is short.
 
 ## Consequences
 
@@ -39,7 +41,7 @@ The lookups that skip the plan altogether take one shape of statement each. This
   The other sixteen pages are as before (0.97 to 1.03 on repeats): they are answered by a lookup, or their form is not kept.
 - Of 3,359 reads of tables in our own records, 92% would keep a plan.
 - A statement with a plan of its form costs nothing to look up but a hash; one without costs a count. The first run of a form is as it was, and the second takes one more optimizer pass.
-- Not kept yet: a statement whose values are written in its text (psycopg2, Django), and an `IN` list of four values or more. Each is a next step, as is keeping the physical plan above its leaves (0.65 ms more).
+- Not kept yet: a form with `= ANY($1)`, whose array counts by its length, and the physical plan above its leaves (0.65 ms more). Each is a next step.
 
 ## What was weighed
 

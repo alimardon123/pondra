@@ -137,12 +137,14 @@ fn constant(e: Expr, state: &SessionState) -> Result<ScalarValue> {
 
 fn given<'a>(p: &Placeholder, params: &'a Params) -> Option<&'a ScalarValue> { params.iter().find(|(name, _)| p.id.strip_prefix('$') == Some(name.as_str())).map(|(_, v)| v) }
 
-/// `v` as a `t`, where a `t` says it whole.
+/// `v` as a `t`, as a statement's own value becomes one (`casts::into`: the DOUBLE nearest to a decimal), where a `t` says it whole.
 fn as_whole(v: &ScalarValue, t: &DataType) -> Option<ScalarValue> {
     if v.data_type() == *t {
         return Some(v.clone());
     }
-    v.cast_to(t).ok().filter(|c| c.cast_to(&v.data_type()).is_ok_and(|back| back == *v))
+    let own = v.to_array().ok()?;
+    let new = crate::casts::into(&own, t).ok()?;
+    crate::casts::into(&new, own.data_type()).is_ok_and(|back| back == own).then(|| ScalarValue::try_from_array(&new, 0).ok())?
 }
 
 /// Does `e` read a parameter and otherwise only constants, so one value stands for it as a statement runs?
@@ -417,6 +419,10 @@ fn listed(e: Expr) -> datafusion::common::Result<Transformed<Expr>> {
         }
         let Some(parts) = split_binary(&e, Operator::Or).into_iter().map(one).collect::<Option<Vec<_>>>() else { return Ok(Transformed::no(e)) };
         let x = parts[0].0;
+        let float = |v: &Expr| v.get_type(&DFSchema::empty()).is_ok_and(|t| t.is_floating());
+        if parts.iter().any(|(_, v)| float(v)) {
+            return Ok(Transformed::no(e)); // (a list of them tells 0.0 from -0.0: `zeros_in` has gone by)
+        }
         let most = if matches!(x, Expr::Column(_)) { 3 } else { 1 }; // (the most that are planned as comparisons: `ShortenInListSimplifier`)
         if parts.len() <= most || !parts.iter().all(|(y, _)| *y == x) {
             return Ok(Transformed::no(e));
@@ -449,14 +455,22 @@ fn operand(v: &Expr, beside: &Expr, schema: &DFSchema, listed: bool, params: &Pa
             })
         }
         Expr::Cast(c) if matches!(*c.expr, Expr::Placeholder(_)) => {
-            let to = c.field.data_type();
-            taken_as(to.clone(), &beside.to_field(schema).ok()?.1, listed).filter(|t| t == to)?;
+            let (to, column) = (c.field.data_type(), beside.to_field(schema).ok()?.1);
+            if to.is_string() {
+                return (column.data_type() == to && plain(&c.field) && plain(&column)).then(as_sent)?;
+            }
+            // (a text may say a float past its type's range, which only a constant is refused for: `casts::past_float`)
+            let read = to.is_floating() && matches!(&*c.expr, Expr::Placeholder(p) if own(p).is_some_and(|t| t.is_string()));
+            taken_as(to.clone(), &column, listed).filter(|t| t == to && !read)?;
             as_sent()
         }
         Expr::ScalarFunction(_) if of_parameters(v) => as_sent(),
         _ => None,
     }
 }
+
+/// Is `column` of the type it is held in, not one that reads a text by rules of its own (a uuid, an enum, a CHAR)?
+fn plain(column: &Field) -> bool { column.metadata().get(crate::type_names::MARK).is_none_or(|m| m.starts_with("varchar")) }
 
 /// The type a value of type `own` is compared as beside `column`; None where what the value says may count, not its type alone: a
 /// text is read by its escapes beside bytes, by its digits beside a DECIMAL (`quoted::finer`), in the session's zone beside an
@@ -465,11 +479,10 @@ fn operand(v: &Expr, beside: &Expr, schema: &DFSchema, listed: bool, params: &Pa
 fn taken_as(own: DataType, column: &Field, listed: bool) -> Option<DataType> {
     let number = |t: &DataType| t.is_integer() || t.is_decimal() || *t == DataType::Float64 && !listed;
     let t = column.data_type();
-    let plain = column.metadata().get(crate::type_names::MARK).is_none_or(|m| m.starts_with("varchar"));
     let zoned = matches!(t, DataType::Timestamp(_, Some(_))) && crate::set::clock().is_some();
     let text = t.is_string() || matches!(t, DataType::Date32 | DataType::Timestamp(..));
     match own {
-        _ if !plain || zoned => None,
+        _ if !plain(column) || zoned => None,
         DataType::Utf8 => text.then_some(own),
         DataType::Boolean | DataType::Date32 | DataType::Timestamp(..) => (own == *t).then_some(own),
         own => (number(&own) && number(t)).then(|| t.clone()),

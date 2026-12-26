@@ -9789,7 +9789,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_statement_sent_again_takes_the_plan_kept_for_its_form() {
         async {
-            use datafusion::scalar::ScalarValue::{Int32, Int64, Utf8};
+            use datafusion::scalar::ScalarValue::{Decimal128, Int32, Int64, Utf8};
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let run = |sql: &str| {
@@ -9819,9 +9819,12 @@ mod tests {
             run("INSERT INTO raw VALUES (1, 'abc'), (2, 'ab')").await;
             run("CREATE TABLE days (id INT, d DATE, ts TIMESTAMP, tz TIMESTAMPTZ)").await;
             run("INSERT INTO days SELECT i, DATE '2026-01-01' + i, TIMESTAMP '2026-01-01' + i * INTERVAL '7 hours', TIMESTAMPTZ '2026-01-01 00:00Z' + i * INTERVAL '7 hours' FROM generate_series(1, 30) g(i)").await;
+            run("CREATE TABLE reals (id INT, f DOUBLE PRECISION)").await;
+            run("INSERT INTO reals VALUES (1, 0), (2, CAST('-0.0' AS DOUBLE PRECISION)), (3, 1), (4, 2.5), (5, CAST('1e-23' AS DOUBLE PRECISION))").await;
             run("CREATE VIEW low AS SELECT * FROM c WHERE id < 5").await;
             run("CREATE VIEW first_city AS SELECT * FROM c WHERE city = 'c1'").await;
             let (int, big, text) = (|v| Int32(Some(v)), |v| Int64(Some(v)), |v: &str| Utf8(Some(v.into())));
+            let dec = |v, places: i8| Decimal128(Some(v), places.max(2) as u8, places);
             // (each statement, its runs' values, and whether a plan is kept for it)
             let asked = |kept: bool| match kept {
                 true => vec![
@@ -9840,6 +9843,9 @@ mod tests {
                     ("SELECT id FROM days WHERE ts >= $1 ORDER BY id DESC LIMIT 3", vec![vec![text("2026-01-03 04:00:00")], vec![text("2026-1-3 4:00")], vec![text("2026-01-01T07:00:00.0000009")], vec![text("2300-01-01")]]),
                     ("SELECT id FROM days WHERE tz < $1::timestamptz ORDER BY id", vec![vec![text("2026-01-03 04:00:00+02")], vec![text("2026-01-02 04:00")], vec![text("2026-01-01T07:00:00.000001Z")]]),
                     ("SELECT name FROM c WHERE upper(name) LIKE upper($1) ORDER BY id", vec![vec![text("%n1%")], vec![text("N2%")], vec![text("%4")]]),
+                    ("SELECT id FROM c WHERE name = $1::text OR city = $2::varchar ORDER BY id", vec![vec![text("n1"), text("c2")], vec![text("n7"), text("c3")], vec![text("x"), text("")]]),
+                    // (the DOUBLE nearest to it, which a cast by powers of ten misses, and both zeros)
+                    ("SELECT id FROM reals WHERE f = $1 ORDER BY id", vec![vec![dec(1, 23)], vec![dec(25, 1)], vec![dec(0, 1)]]),
                 ],
                 // (what another value would have decided, of two bounds on a column, a view's among them, or whose answer moves)
                 false => vec![
@@ -9848,6 +9854,7 @@ mod tests {
                     ("SELECT name FROM low WHERE id < $1 ORDER BY id", vec![vec![int(3)], vec![int(3)], vec![int(100)], vec![int(3)]]),
                     ("SELECT name FROM first_city WHERE city = $1 ORDER BY id", vec![vec![text("c2")], vec![text("c2")], vec![text("c1")], vec![text("c2")]]),
                     ("SELECT id FROM plain WHERE id > $1 AND now() IS NOT NULL ORDER BY id", vec![vec![big(47)], vec![big(48)], vec![big(49)]]),
+                    ("SELECT id FROM reals WHERE f = $1 OR f = $2 OR f = $3 OR f = $4 ORDER BY id", vec![vec![big(0), big(1), big(2), big(3)], vec![big(5), big(0), big(6), big(7)], vec![big(5), big(1), big(6), big(7)]]),
                 ],
             };
             // (values that are the plan's own: it is kept for each apart)
@@ -9858,6 +9865,7 @@ mod tests {
                 // (what a subquery gives for a row that has none of its rows, by a value over its groups)
                 ("SELECT name FROM c WHERE (SELECT count(*) FROM o WHERE o.customer = c.id AND o.id > 190 HAVING count(*) >= $1) < 2 ORDER BY id", vec![vec![big(1)], vec![big(0)], vec![big(2)]]),
                 // (a text read by what it says)
+                ("SELECT id FROM reals WHERE f = $1::float8 ORDER BY id", vec![vec![text("1")], vec![text("-0")], vec![text("1e-23")]]),
                 ("SELECT id FROM raw WHERE b = $1 ORDER BY id", vec![vec![text("abc")], vec![text("\\x6162")]]),
                 ("SELECT id FROM o WHERE total IN ($1) ORDER BY id", vec![vec![text("1")], vec![text("1.005")], vec![text("2.00")]]),
                 // (values worked out)
@@ -9918,6 +9926,11 @@ mod tests {
                 let before = plans.taken();
                 assert_eq!(ask(either.into(), values.to_vec()).await.lines().count() - 4, rows);
                 assert_eq!(plans.taken() - before, (rows == 7) as u64);
+            }
+            // (nor a text that says a number past a DOUBLE's, which is refused)
+            let past = crate::routines::expand_front(&app.lake, "SELECT id FROM reals WHERE f = $1::float8 -- in the log", &node.scope).await.unwrap();
+            for says in ["1e400", "1e-400"] {
+                assert!(app.query_front(&past, &vec![("1".to_string(), text(says))], Some("0"), &node.scope).await.is_err(), "{says}");
             }
             // (nor a NULL)
             let one = "SELECT name FROM c WHERE id = $1 AND name <> $2";
