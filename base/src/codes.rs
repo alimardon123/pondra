@@ -668,7 +668,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("unsupported date_trunc granularity") => "22023", // invalid_parameter_value (a unit date_trunc doesn't know; before the words a unit's own quoted text may carry)
         _ if has("invalid escape character in similar to") => "22025", // invalid_escape_sequence (`SIMILAR TO … ESCAPE` with more than one character)
         _ if has("invalid regex") || has("invalid regular expression") || has("did not compile") => "2201B", // invalid_regular_expression (a pattern the regex engine can't read: `~`, SIMILAR TO, regexp_*)
-        _ if has("overflow") || has("out of range") || has("is out of bounds for sequence") => "22003",                                 // numeric_value_out_of_range
+        _ if has("overflow") || has("out of range") || has("is out of bounds for sequence") => "22003", // numeric_value_out_of_range
         _ if has("can't cast value") || has("too large to store in a decimal") || int_overflow_text(&t) => "22003", // (Arrow's words for a number that doesn't fit: a value cast to a narrower integer, a decimal's precision, digits that overflow an integer)
         _ if has("csv error") => "22P04", // bad_copy_file_format (a file read as CSV is malformed: Arrow's words, e.g. a line with more fields than the schema has)
         _ if nan_into_decimal(&t) => "0A000", // feature_not_supported (NaN into a decimal: the planner's own cast, as `casts::into` refuses it)

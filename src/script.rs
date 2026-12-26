@@ -280,7 +280,8 @@ impl<'a> Reader<'a> {
         Ok(())
     }
     /// The text from here to a word of `stop` (or a `;`, or the end) outside parentheses and
-    /// `CASE … END`; the stop not taken.
+    /// `CASE … END`; the stop not taken, nor a comment before it (`IF $n > 0 -- many`: a `--` would take the parenthesis
+    /// that is put after a condition).
     fn until(&mut self, stop: &[&str]) -> String {
         let (from, mut depth, mut cases) = (self.at(), 0, 0);
         while let Some(x) = self.t.get(self.i) {
@@ -299,7 +300,8 @@ impl<'a> Reader<'a> {
             }
             self.i += 1;
         }
-        self.text[from..self.at()].trim().to_string()
+        let end = self.t[..self.i.min(self.t.len())].last().map_or(from, |x| x.end.max(from));
+        self.text[from..end].to_string()
     }
     /// The text to the next `;` (taken) or the end.
     fn rest(&mut self) -> String {
@@ -1296,19 +1298,20 @@ enum Say {
 
 /// `a, b, c` at the top level (not inside parentheses or strings).
 fn commas(s: &str) -> Vec<String> {
-    let (t, mut out, mut from, mut depth) = (tokens(s), vec![], 0, 0);
+    let (t, mut out, mut from, mut to, mut depth) = (tokens(s), vec![], 0, 0, 0);
     for x in &t {
         match x.k {
             K::Open => depth += 1,
             K::Close => depth -= 1,
             K::Comma if depth == 0 => {
-                out.push(s[from..x.at].trim().to_string());
+                out.push(s[from..to].trim().to_string()); // (`to`: a comment before the comma isn't in it)
                 from = x.end;
             }
             _ => {}
         }
+        to = x.end;
     }
-    out.push(s[from..].trim().to_string());
+    out.push(s[from..to.max(from)].trim().to_string());
     out.retain(|x| !x.is_empty());
     out
 }
@@ -1628,5 +1631,10 @@ END;
         assert_eq!(binds("FOR r IN (SELECT 1) DO $n = $n + 1; END FOR; CALL p() INTO $a, $b"), ["error", "sqlstate", "r", "n", "a", "b"]);
         assert_eq!(format("a % b %% c %", &[Some("1".into()), None]), "a 1 b % c NULL");
         assert_eq!(commas("'x %', f(a, b), $c"), ["'x %'", "f(a, b)", "$c"]);
+        // (a comment after an expression isn't in it; one inside is)
+        assert_eq!(commas("'x' -- a, b\n, $c /* d */"), ["'x'", "$c"]);
+        let text = "$a > 1 -- many\n and $b /* all */ then";
+        assert_eq!(Reader::new(text).until(&["then"]), "$a > 1 -- many\n and $b");
+        assert_eq!(Reader::new("/* none */").until(&[]), "");
     }
 }

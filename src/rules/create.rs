@@ -830,7 +830,12 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
         return Err(crate::codes::coded("22023", format!("CREATE TABLE … WITH ({k} = …): tables take {}", OPTIONS.join(", ")))); // (invalid_parameter_value, as Postgres refuses an option it doesn't know)
     }
     let mut d = Declared { key, key_name, identity, not_null, defaults, checks, expect, options: opts, merge: BTreeMap::new(), constraints: vec![] };
-    d.merge = d.list("merge").unwrap_or_default().iter().filter_map(|m| m.rsplit_once(':')).map(|(c, f)| (crate::text::unquoted(c), f.into())).collect(); // (the last `:`: a column's name may hold one, a function's never)
+    // (the last `:`: a column's name may hold one, a function's never; one with none is refused: the table would replace its
+    // rows where its writer meant them combined)
+    d.merge = d.list("merge").unwrap_or_default().iter().map(|m| match m.rsplit_once(':') {
+        Some((c, f)) => Ok((crate::text::unquoted(c), f.into())),
+        None => Err(crate::codes::coded("22023", format!("CREATE TABLE … WITH (merge = '{m}'): name each column and how its values combine (sum, count, min or max), as merge = 'amount:sum, n:count'"))),
+    }).collect::<Result<_>>()?;
     // (the key is named after the checks, those that keep or leave out a row among them, and the rest after both, as Postgres
     // does: one it names itself goes past the names taken)
     let mut names: HashMap<String, bool> = d.checks.iter().map(|(n, _)| n).chain(d.expect.iter().map(|e| &e.name)).map(|n| (n.clone(), false)).collect();
@@ -1520,6 +1525,7 @@ mod tests {
             ("CREATE TABLE t (a int) WITH (fillfactor=5)", "value 5 out of bounds for option \"fillfactor\": valid values are between \"10\" and \"100\""),
             ("CREATE TABLE t (a int) WITH (fillfactor='full')", "invalid value for integer option \"fillfactor\": full"),
             ("CREATE TABLE t (a int) WITH (autovacuum_enabled='maybe')", "invalid value for boolean option \"autovacuum_enabled\": maybe"),
+            ("CREATE TABLE t (a int PRIMARY KEY, n int) WITH (merge='sum')", "CREATE TABLE … WITH (merge = 'sum'): name each column and how its values combine (sum, count, min or max), as merge = 'amount:sum, n:count'"),
             ("CREATE TABLE t (a int) WITH (fill_factor=90)", "CREATE TABLE … WITH (fill_factor = …): tables take publish, cluster_by, partition_by, ttl, order_by, merge, retention, file_format, table_format, metadata_file"),
         ] {
             let Err(e) = declared(&create(sql)) else { panic!("taken: {sql}") };

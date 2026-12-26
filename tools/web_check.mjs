@@ -1424,6 +1424,8 @@ const CASES = [
   ['ATTACH of a bucket', 'POST', '/sql', "ATTACH 'az://nowhere/lake' AS far", 501, '0A000', undefined],
   ['BACKUP to a bucket', 'POST', '/sql', "BACKUP DATABASE TO 's3://nowhere/x'", 501, '0A000', undefined],
   ['RESTORE from a bucket', 'POST', '/sql', "RESTORE DATABASE back FROM 's3://nowhere/x'", 501, '0A000', undefined],
+  ['a path on the machine', 'POST', '/sql', "SELECT * FROM '/tmp/x.csv'", 501, '0A000', undefined],
+  ['CREATE DATABASE', 'POST', '/sql', 'CREATE DATABASE other', 501, '0A000', undefined],
   ['unknown route', 'GET', '/nowhere', undefined, 404, '0A000', undefined],
 ];
 

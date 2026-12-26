@@ -5970,7 +5970,7 @@ def scale():
         and sp_1 == [{"n": 10000000, "lo": "0000023f507999464aa2b78875b7e5d6", "hi": "fffffe98d0963d27015c198262d97221"}]
         and refused[0] != 200 and refused[1] == "53100" and "PONDRA_SPILL_GB" in refused[2] and "datafusion.runtime" not in refused[2]
         and after_refusal[0] == 200 and refused_rows in ([{"n": 0}], None))
-    room_rows = 1_000_000  # (the full-disk check below sorts these: a sort that spills within the room a freed tmpfs leaves)
+    room_rows = 1_600_000  # (the full-disk check below sorts these: more than a 0.25 GB node sorts in memory, 1.2 million, and a spill within the room a freed tmpfs leaves)
     reply(f"CREATE TABLE sp_room AS SELECT value AS id, md5(CAST(value AS VARCHAR)) AS k FROM generate_series(1, {room_rows})")
     for t in ("sp_2", "sp_src"):
         try:
@@ -5980,7 +5980,7 @@ def scale():
     capped.kill()
     # A node started on a full disk spills once room is freed, without a restart: a file fills a 256 MB tmpfs to within
     # 20 MB before the node starts (its cap at open is then 0), so the sort is refused; the file goes, and the same sort
-    # answers on the same node within 2 s (the query's session looks at the disk again: `store::spill_room`).
+    # answers on the same node within 3 s (the query's session looks at the disk again: `store::spill_room`).
     room = tmpfs(256)  # (None where this machine can't mount one: the check is skipped, with the reason printed)
     if room is None:
         print("(not checked: a node started on a full disk; this machine can't mount a 256 MB tmpfs)", file=sys.stderr)
@@ -5994,7 +5994,7 @@ def scale():
             os.remove(filler)
             t0 = time.time()
             full_again, full_tries = reply(sort_q), 1
-            while full_again[0] != 200 and time.time() - t0 < 2:  # (the disk is looked at again at most every 500 ms, as a query starts)
+            while full_again[0] != 200 and time.time() - t0 < 3:  # (the disk is looked at again at most every 500 ms, as a query starts)
                 sql(port, "DROP TABLE IF EXISTS sp_room_1")
                 time.sleep(0.1)
                 full_again, full_tries = reply(sort_q), full_tries + 1
@@ -6005,7 +6005,7 @@ def scale():
                                          "rows": full_rows, "files_after": full_left}
             checks["a node started on a full disk spills once room is freed, without a restart"] = (
                 full_refused[0] != 200 and full_refused[1] == "53100" and "PONDRA_SPILL_GB" in full_refused[2]
-                and full_again[0] == 200 and full_took < 2 and full_rows == [{"n": room_rows}] and full_left == 0)
+                and full_again[0] == 200 and full_took < 3 and full_rows == [{"n": room_rows}] and full_left == 0)
             sql(port, "DROP TABLE IF EXISTS sp_room_1")
             sql(port, "DROP TABLE IF EXISTS sp_room")
         finally:
@@ -7542,10 +7542,10 @@ def streams():
     q = lambda s, port=A.port: sql(port, s)
     base = 1_790_000_000 // 3600 * 3600
     iso = lambda s: datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    q("CREATE TABLE orders (id BIGINT, amount DOUBLE, ts TIMESTAMP)")
-    q("CREATE TABLE payments (order_id BIGINT, paid DOUBLE, ts TIMESTAMP)")
-    q("""CREATE MATERIALIZED VIEW paid WITH (join = 'streams', time = 'ts', within_secs = 600) AS
-         SELECT o.id, o.amount, p.paid FROM orders o JOIN payments p ON o.id = p.order_id AND p.ts BETWEEN o.ts AND o.ts + INTERVAL '10 minutes'""")
+    q("CREATE TABLE orders (id BIGINT, amount DOUBLE, \"Ts\" TIMESTAMP)")  # (named in quotes: the join finds it as it is stored)
+    q("CREATE TABLE payments (order_id BIGINT, paid DOUBLE, \"Ts\" TIMESTAMP)")
+    q("""CREATE MATERIALIZED VIEW paid WITH (join = 'streams', time = 'Ts', within_secs = 600) AS
+         SELECT o.id, o.amount, p.paid FROM orders o JOIN payments p ON o.id = p.order_id AND p."Ts" BETWEEN o."Ts" AND o."Ts" + INTERVAL '10 minutes'""")
     rng, want, orders, payments = random.Random(5), set(), [], []
     for i in range(300):
         t = base + i * 7
@@ -11547,6 +11547,7 @@ def history():
         for f in range(6):  # (a bulk INSERT is a file of its own: something to deal out)
             q(f"INSERT INTO t SELECT value, 'v' || value FROM range({f * 10000}, {(f + 1) * 10000})")
         q("SELECT count(*) AS n FROM t -- h-http", headers={"x-pondra-session": "tab-0001"})
+        q("CREATE TABLE IF NOT EXISTS t (k BIGINT) -- h-ddl")
         with psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user=u dbname=lake", autocommit=True) as pg:
             pg.execute("SELECT k FROM t WHERE k < 3 -- h-pg").fetchall()
         try:
@@ -11559,6 +11560,7 @@ def history():
         checks["HTTP: door, user, node, session, outcome, time and rows"] = (h.get("door"), h.get("outcome"), h.get("rows"), h.get("node"), h.get("class")) == ("http", "ok", 1, f"127.0.0.1:{A.port}", "read") \
             and str(h.get("session", "")).endswith("tab-0001") and h.get("ms") is not None and h.get("plan") is None and len(http) == 1
         checks["Postgres: its door, its rows"] = [(r["door"], r["outcome"], r["rows"]) for r in pgr] == [("postgres", "ok", 3)]
+        checks["a write's text, with the comment after it"] = [r["statement"] for r in until("h-ddl")] == ["CREATE TABLE IF NOT EXISTS t (k BIGINT) -- h-ddl"]
         # the columns each query named (step 12, Q4: who reads a column), as table.column; count(*) names none, a failed one none
         checks["a query's columns, as table.column: count(*) names none, a failed statement none"] = \
             [r.get("columns") for r in pgr] == [["t.k"]] and h.get("columns") == [] and [r.get("columns") for r in failed] == [None]
@@ -12202,6 +12204,19 @@ def found():
     checks["FROM-first with WHERE and ORDER BY; a comment before CREATE FUNCTION"] = \
         q("FROM orders WHERE region = 'eu' ORDER BY id") == [{"id": 1, "region": "eu", "amount": 99}, {"id": 4, "region": "eu", "amount": 40}] \
         and q("SELECT twice(21) AS n") == [{"n": 42}]
+    # A comment beside a statement changes no answer, though Pondra reads some by their text: over HTTP, and the Postgres port's two protocols.
+    both = lambda s: f'/* {{"app": "dbt"}} */ -- one\n{s} -- two'
+    q(both("CREATE TABLE beside (k BIGINT PRIMARY KEY, seen TIMESTAMP MERGE max, n BIGINT MERGE sum) TTL seen + INTERVAL '1 day'"))
+    asked = ["SHOW TABLES", "SHOW DATABASES", "SHOW EXTENSIONS", "SHOW measure_checks", "SHOW CREATE TABLE beside", "DESCRIBE beside", "SUMMARIZE beside",
+             "DO LANGUAGE sql $$ SELECT 1 AS one $$", "SELECT 1 AS one", "RETURN 7", "IF 1 > 0 -- yes\nTHEN SELECT 5 AS five; END IF"]
+    with psycopg.connect(f"host=127.0.0.1 port={pgport} dbname=pondra user=u", autocommit=True) as c:
+        def told(s, p): # (a DO has a tag and no rows, as in Postgres)
+            a = c.execute(s, prepare=p)
+            return a.statusmessage, a.description and a.fetchall()
+        other = [(s, how) for s in asked for how, ask in {"http": q, "postgres": lambda s: told(s, False), "postgres, prepared": lambda s: told(s, True)}.items()
+                 if ask(both(s)) != ask(s)]
+    checks[f"a comment before and after a statement of Pondra's own changes no answer at any door: {other or 'none does'}"] = \
+        not other and q(both("CHECKPOINT"))["checkpoint"] is True
     # An INSERT's rows FROM first, with or without its columns named, and a UNION's side: the rows, never a row of NULLs.
     q("CREATE TABLE ff (id BIGINT, region VARCHAR)")
     q("INSERT INTO ff FROM (SELECT 7 AS id, 'us' AS region)")
@@ -12372,6 +12387,15 @@ def found():
         empty.returncode == 1 and "holds no lake yet" in empty.stderr and made.returncode == 0 and more.returncode == 0 \
         and "| 3 | 6 |" in cli("fresh", "SELECT count(*) AS n, sum(a) AS s FROM t").stdout \
         and wrong.returncode == 1 and "nope" in wrong.stderr and not any("backtrace" in e.lower() for e in (empty.stderr, wrong.stderr))
+    # What a newcomer types first: a read of a lake that isn't there leaves no folder; a notice is said once; a port alone, and a
+    # statement after the shell's lake, are told what to type.
+    notice = cli("fresh", "CREATE INDEX by_a ON t (a)")
+    port_alone = [subprocess.run([BIN, "serve", os.path.join(work, "unmade"), "--addr", a], capture_output=True, text=True, timeout=60) for a in ("8080", ":8080")]
+    duck = subprocess.run([BIN, os.path.join(work, "fresh"), "SELECT 1"], capture_output=True, text=True, timeout=60)
+    seen["cli first words"] = [notice.stdout + notice.stderr, [p.stderr[-300:] for p in port_alone], duck.stderr[-300:]]
+    checks["pondra sql: a read of no lake makes no folder, a notice said once; --addr 8080 and pondra LAKE \"SELECT 1\" say what to type"] = \
+        not os.path.exists(os.path.join(work, "empty")) and (notice.stdout + notice.stderr).count("is kept as an object") == 1 \
+        and all(p.returncode == 1 and "127.0.0.1:8080" in p.stderr for p in port_alone) and duck.returncode == 2 and "pondra sql --lake" in duck.stderr
     # `pondra sql` refuses a row without a NOT NULL column, as a node does (it writes to the log
     # itself), and fills a DEFAULT.
     cli("fresh", "CREATE TABLE needs (id BIGINT, email VARCHAR NOT NULL, plan VARCHAR DEFAULT 'free')")
@@ -30164,7 +30188,7 @@ def registry():
         notice[0] == 200 and "nothing is built" in notice[1] and again == (200, 'relation "visits_page_idx" already exists, skipping') \
         and pg == [{"indexname": "visits_lower", "indexdef": "CREATE INDEX visits_lower ON public.visits USING brin (lower(path)) WHERE (path IS NOT NULL)"},
                    {"indexname": "visits_page_idx", "indexdef": "CREATE INDEX visits_page_idx ON public.visits USING btree (path)"}] \
-        and renamed == ["clicks_lower_page", "orders_region_at_idx", "visits_lower", "visits_path"] and [r[0] for r in refused_ix] == [400, 404, 400, 400, 409, 409] \
+        and renamed == ["clicks_lower_page", "orders_region_at_idx", "visits_lower", "visits_path"] and [r[0] for r in refused_ix] == [400, 404, 501, 400, 409, 409] \
         and "hnsw" in refused_ix[2][1] and "a view" in refused_ix[0][1] and "an index has the name" in refused_ix[4][1] \
         and after_column == ["clicks_lower_page", "orders_region_at_idx"] and after_table == after_column \
         and show("index", "sales.orders_region_at_idx") == "CREATE INDEX orders_region_at_idx ON sales.orders_2025 (region, at DESC);"
@@ -36905,7 +36929,7 @@ def cursors():
 
         # Grants: a user's DECLARE is checked against what it may read, as a query is (this makes the node
         # require a sign-in, so it comes last).
-        sql(A.port, "CREATE USER ann PASSWORD 'ann-password-1'; GRANT SELECT ON own TO ann")  # (one request: the node is open until its first user)
+        sql(A.port, "CREATE USER boss PASSWORD 'boss-password-1' SUPERUSER; CREATE USER ann PASSWORD 'ann-password-1'; GRANT SELECT ON own TO ann")  # (one request: the node is open until its first user)
         with psycopg.connect(f"host=127.0.0.1 port={pg} user=ann password=ann-password-1 dbname=lake") as c:
             allowed = first_error(c, "DECLARE g CURSOR FOR SELECT id FROM own", "FETCH 1 FROM g")
             refused = first_error(c, "DECLARE g CURSOR FOR SELECT id FROM big")

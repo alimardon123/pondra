@@ -5697,8 +5697,8 @@ pub fn overlaid(ctx: &datafusion::prelude::SessionContext, table: &str, key: &[S
         // (the kept rows' keys, `ByKey`: as `key_texts` writes them)
         if !keys.is_empty() {
             let one = |k: &String| match schema.field_with_name(k).is_ok_and(|f| crate::engine::bytes(f.data_type())) {
-                true => datafusion::functions::expr_fn::encode(col(k), lit("hex")), // (as `key_columns` writes a bytea)
-                false => cast(col(k), DataType::Utf8),
+                true => datafusion::functions::expr_fn::encode(ident(k), lit("hex")), // (as `key_columns` writes a bytea)
+                false => cast(ident(k), DataType::Utf8),
             };
             let text = match key {
                 [k] => one(k),

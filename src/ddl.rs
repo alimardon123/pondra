@@ -852,7 +852,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
             Ok(j!({"schema": name}))
         }
         Ddl::DropSchema { name, if_exists, cascade } => {
-            ensure!(name != PUBLIC, crate::codes::coded("0A000", "the public schema stays: drop its tables one by one"));
+            ensure!(name != PUBLIC, crate::codes::coded("0A000", "the public schema stays: drop what is in it"));
             if !has_schema(lake, &name).await? {
                 ensure!(if_exists, "no schema {name}");
                 return Ok(j!({"schema": name, "dropped": false}));
