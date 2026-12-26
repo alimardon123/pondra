@@ -9,7 +9,7 @@ its last commit under `[patch.crates-io]`.
 - The first commit holds the crates as published on crates.io, each under its own licence (its `LICENSE` and `NOTICE` files).
 - The commits after it hold our changes: the same code once in a program, not once for each crate that uses it, a parsed
   statement whose text reads back as the same statement, two loops that take less time, hash tables of half the size, a planner that does not work out again what it
-  has, and a CSV reader that splits records many bytes at a time. No query's answer changes, but for a JSON number that is not
+  has, a CSV reader that splits records many bytes at a time, and a JSON reader that takes a whole row in one pass. No query's answer changes, but for a JSON number that is not
   whole where whole numbers are read: refused, and not cut. Each file changed says so in its header.
 
 Why, and how a new version is made: `docs/adr-099-datafusion-with-our-changes.md`, `docs/adr-102-the-parser-with-our-changes.md` and

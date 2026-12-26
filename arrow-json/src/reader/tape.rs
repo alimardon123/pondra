@@ -14,12 +14,15 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-160.
 
 use crate::reader::serializer::TapeSerializer;
 use arrow_schema::ArrowError;
 use memchr::memchr2;
 use serde_core::Serialize;
 use std::fmt::Write;
+
+mod plain;
 
 /// We decode JSON to a flattened tape representation,
 /// allowing for efficient traversal of the JSON data
@@ -315,6 +318,9 @@ pub struct TapeDecoder {
 
     /// A stack of [`DecoderState`]
     stack: Vec<DecoderState>,
+
+    /// The keys met in this batch, for the rows read by [`plain`]
+    keys: plain::Keys,
 }
 
 impl TapeDecoder {
@@ -335,7 +341,38 @@ impl TapeDecoder {
             cur_row: 0,
             bytes: Vec::with_capacity(num_fields * 2 * 8),
             stack: Vec::with_capacity(10),
+            keys: Default::default(),
         }
+    }
+
+    /// Only these keys of a row are read: what the others hold may be left out of the tape
+    pub fn with_keys(mut self, keys: Vec<String>) -> Self {
+        self.keys.read(keys);
+        self
+    }
+
+    /// Reads the row that starts at `at` whole, if it is all there and plain: where it ends
+    fn plain_row(&mut self, buf: &[u8], at: usize) -> Option<usize> {
+        if !matches!(buf[at], b'{' | b'[') {
+            return None;
+        }
+        let (elements, bytes, offsets) = (self.elements.len(), self.bytes.len(), self.offsets.len());
+        let end = plain::Row {
+            buf,
+            elements: &mut self.elements,
+            bytes: &mut self.bytes,
+            offsets: &mut self.offsets,
+            keys: &mut self.keys,
+            next: 0,
+        }
+        .value::<true>(at, 0);
+        if end.is_none() {
+            self.elements.truncate(elements);
+            self.bytes.truncate(bytes);
+            self.offsets.truncate(offsets);
+            self.keys.forget(offsets - 1);
+        }
+        end
     }
 
     pub fn decode(&mut self, buf: &[u8]) -> Result<usize, ArrowError> {
@@ -352,6 +389,10 @@ impl TapeDecoder {
 
                     // Start of row
                     self.cur_row += 1;
+                    if let Some(end) = self.plain_row(buf, iter.pos) {
+                        iter.pos = end;
+                        continue;
+                    }
                     self.stack.push(DecoderState::Value);
                     self.stack.last_mut().unwrap()
                 }
@@ -615,6 +656,7 @@ impl TapeDecoder {
         self.elements.push(TapeElement::Null);
         self.offsets.clear();
         self.offsets.push(0);
+        self.keys.clear();
     }
 }
 
@@ -768,7 +810,10 @@ mod tests {
         {"a": ["", "foo", ["bar", "c"]], "b": {"1": []}, "c": {"2": [1, 2, 3]} }
         "#;
         let mut decoder = TapeDecoder::new(16, 2);
-        decoder.decode(a.as_bytes()).unwrap();
+        // (a byte at a time: a whole row is read by `plain`, which puts each key on the tape once)
+        for b in a.as_bytes().chunks(1) {
+            decoder.decode(b).unwrap();
+        }
         assert!(!decoder.has_partial_row());
         assert_eq!(decoder.num_buffered_rows(), 7);
 

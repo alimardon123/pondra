@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-160.
 
 //! JSON reader
 //!
@@ -342,11 +343,16 @@ impl ReaderBuilder {
         let decoder = ctx.make_decoder(data_type.as_ref(), nullable)?;
 
         let num_fields = self.schema.flattened_fields().len();
+        let mut tape_decoder = TapeDecoder::new(self.batch_size, num_fields);
+        if !self.is_field && !self.strict_mode && self.struct_mode == StructMode::ObjectOnly {
+            // A key that no column has is left out of the batch
+            tape_decoder = tape_decoder.with_keys(self.schema.fields.iter().map(|f| f.name().clone()).collect());
+        }
 
         Ok(Decoder {
             decoder,
             is_field: self.is_field,
-            tape_decoder: TapeDecoder::new(self.batch_size, num_fields),
+            tape_decoder,
             batch_size: self.batch_size,
             schema: self.schema,
         })
@@ -1576,8 +1582,8 @@ mod tests {
 
     fn test_time<T: ArrowTemporalType>() {
         let buf = r#"
-        {"a": 1, "b": "09:26:56.123 AM", "c": 38.30}
-        {"a": 2, "b": "23:59:59", "c": 123.456}
+        {"a": 1, "b": "09:26:56.123 AM", "c": 38}
+        {"a": 2, "b": "23:59:59", "c": 123}
 
         {"b": 1337, "b": "6:00 pm", "c": "09:26:56.123"}
         {"b": 40, "c": "13:42:29.190855"}

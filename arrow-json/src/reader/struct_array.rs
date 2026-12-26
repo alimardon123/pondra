@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-160.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -126,6 +127,8 @@ impl ArrayDecoder for StructArrayDecoder {
         let field_count = fields.len();
         self.field_tape_positions.resize(field_count, row_count)?;
         let mut nulls = self.is_nullable.then(|| NullBufferBuilder::new(pos.len()));
+        // Of each place of a key in its object, the string last met there and the field it names: rows have their keys in one order
+        let mut met: Vec<(u32, Option<usize>)> = vec![];
 
         {
             // We avoid having the match on self.struct_mode inside the hot loop for performance
@@ -151,24 +154,37 @@ impl ArrayDecoder for StructArrayDecoder {
                         };
 
                         let mut cur_idx = *p + 1;
+                        let mut nth = 0;
                         while cur_idx < end_idx {
                             // Read field name
-                            let field_name = match tape.get(cur_idx) {
-                                TapeElement::String(s) => tape.get_string(s),
-                                _ => return Err(tape.error(cur_idx, "field name")),
+                            let TapeElement::String(name) = tape.get(cur_idx) else {
+                                return Err(tape.error(cur_idx, "field name"));
                             };
 
                             // Update child pos if match found
-                            let field_idx = match &self.field_name_to_index {
-                                Some(map) => map.get(field_name).copied(),
-                                None => fields.iter().position(|x| x.name() == field_name),
+                            let field_idx = match met.get(nth) {
+                                Some((met, field_idx)) if *met == name => *field_idx,
+                                _ => {
+                                    let field_name = tape.get_string(name);
+                                    let field_idx = match &self.field_name_to_index {
+                                        Some(map) => map.get(field_name).copied(),
+                                        None => fields.iter().position(|x| x.name() == field_name),
+                                    };
+                                    match met.get_mut(nth) {
+                                        Some(met) => *met = (name, field_idx),
+                                        None => met.push((name, field_idx)),
+                                    }
+                                    field_idx
+                                }
                             };
+                            nth += 1;
                             match field_idx {
                                 Some(field_idx) => {
                                     self.field_tape_positions.set(field_idx, row, cur_idx + 1);
                                 }
                                 None => {
                                     if self.strict_mode {
+                                        let field_name = tape.get_string(name);
                                         return Err(ArrowError::JsonError(format!(
                                             "column '{field_name}' missing from schema",
                                         )));
