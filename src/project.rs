@@ -189,6 +189,9 @@ pub enum Ci {
         /// Who approves prod's job in GitHub: a team, `org/team` (default: you).
         #[arg(long)]
         approvers: Option<String>,
+        /// Make new tokens for CI's users (and GitHub's secrets with them): a user with a token keeps it otherwise.
+        #[arg(long)]
+        rotate: bool,
     },
 }
 
@@ -894,9 +897,9 @@ async fn run(cmd: Command) -> Result<(String, bool)> {
         Command::Test { target, at } => tests(&at.with(target)).await,
         Command::Export { dir, at } => export(dir.as_deref().unwrap_or("."), &at).await.map(|s| (s, true)),
         Command::Diff { target, at, against } => diff(&at.with(target), against).await,
-        Command::Ci { cmd: Ci::Init { project, force, host, approvers } } => {
+        Command::Ci { cmd: Ci::Init { project, force, host, approvers, rotate } } => {
             let at = Where { env: None, project, url: None, lake: None, token: None, owner: None };
-            let opts = crate::ci::Opts { force, host, approvers };
+            let opts = crate::ci::Opts { force, host, approvers, rotate };
             crate::ci::init(&at, &opts).await.map(|()| (String::new(), true)) // (its lines are printed as each step is done)
         }
     }
