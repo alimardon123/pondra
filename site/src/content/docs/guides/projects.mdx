@@ -418,7 +418,7 @@ whose objects change as dev's own, and prod keeps its protection.
 
 A protected database can also wait for an approval. Its owner turns it on once:
 
-```sql
+```sql norun
 ALTER DATABASE prod SET (approval = true);
 ```
 
@@ -426,10 +426,15 @@ From then on an apply on prod doesn't run at once. It makes the plan, keeps it, 
 its steps, and nothing changes. The plan is kept with its files, under the id it has now. Someone who holds APPROVE
 on prod accepts it, and the apply runs:
 
-```sql
-GRANT APPROVE ON DATABASE prod TO leads;      -- by an admin; APPROVE reads no rows
+```sql norun
+-- An admin says who approves; APPROVE reads no rows
+GRANT APPROVE ON DATABASE prod TO leads;
+
+-- Someone of leads accepts the plan
 CALL approve('3f9c2a7b1e4d8c05', note => 'checked the orders change');
-CALL apply(plan => '3f9c2a7b1e4d8c05');       -- the caller also needs APPLY
+
+-- It runs as it was kept, for whoever has APPLY
+CALL apply(plan => '3f9c2a7b1e4d8c05');
 ```
 
 The same is `POST /approve {"plan": id, "note": "…"}` and then `POST /apply {"plan": id}`. The plan that runs is

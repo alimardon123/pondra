@@ -93,7 +93,7 @@ pub enum Command {
         #[command(flatten)]
         at: Where,
     },
-    /// Accepts a plan that waits for an approval (ADR-135): someone with APPROVE on the database, or whoever runs the nodes.
+    /// Accept a plan that waits for an approval: someone with APPROVE on the database, or whoever runs the nodes.
     /// Then `pondra apply` runs it, as it was made. With no ID, the plans that wait and what each would do.
     Approve {
         /// The plan's id, as `pondra apply` printed it.
@@ -105,7 +105,7 @@ pub enum Command {
         at: Where,
     },
     /// Make the project true in an environment: its plan, each step, then its tests (pondra apply test). On a database
-    /// that waits for an approval it prints the plan and exits 3: `pondra approve ID`, then this again (ADR-135).
+    /// that waits for an approval it prints the plan and exits 3: `pondra approve ID`, then this again.
     Apply {
         /// The environment or branch (default: the git branch's).
         #[arg(value_name = "ENV", conflicts_with = "env")]

@@ -843,6 +843,10 @@ done = db.apply("sales", env="dev", test=True)
 print(done["ok"], done.get("tests"))
 ```
 
+On a database that [waits for an approval](/pondra/guides/projects/#approval-before-an-apply), `apply` gives
+`{"waiting": id, "ok": False, "steps": …}` and changes nothing. `db.approve(id, note=None)` accepts that plan, for
+someone who holds APPROVE, and `db.apply(plan=id)` then runs it as it was made.
+
 ## Close
 
 `db.close()` ends the connection's session, so its temporary tables and views go, and so do the

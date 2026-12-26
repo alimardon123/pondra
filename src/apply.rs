@@ -1293,7 +1293,7 @@ async fn guard(app: &App, ask: &Ask, who: &Who) -> Result<()> {
 /// machine that applies (`pondra apply prod` there), and this one has none to give.
 async fn kept_ask(app: &App, id: &str, ask: Ask) -> Result<Ask> {
     let k: Kept = app.lake.cat.get(&kept_key(id)).await?.ok_or_else(|| crate::codes::coded("42704", format!("no plan {id} waits for an approval here: plan again")))?;
-    ensure!(k.secrets.is_empty(), crate::codes::coded("0A000", format!("plan {id} uses secrets: they come from the machine that applies (pondra apply {} there)", k.env.as_deref().unwrap_or("prod"))));
+    ensure!(k.secrets.is_empty(), crate::codes::coded("0A000", format!("plan {id} uses secrets: they come from the machine that applies, so run pondra apply {} there", k.env.as_deref().unwrap_or("prod"))));
     let files: BTreeMap<String, String> = serde_json::from_slice(&app.lake.object(&plan_file(id)).await?)?;
     Ok(Ask { files, env: k.env, commit: k.commit, prune: k.prune, test: k.test, plan: ask.plan, kind: k.kind, tag: k.tag, run: k.run, change: k.change, reason: k.reason, ..Default::default() })
 }
