@@ -46,18 +46,22 @@ trait ParseJsonNumber: Sized {
 fn whole(s: &[u8]) -> Option<i128> {
     let s = std::str::from_utf8(s).ok()?;
     let (number, exponent) = match s.find(['e', 'E']) {
-        Some(at) => (&s[..at], s[at + 1..].parse::<i32>().ok()?),
-        None => (s, 0),
+        Some(at) => (&s[..at], Some(&s[at + 1..])),
+        None => (s, None),
     };
     let (units, part) = number.split_once('.').unwrap_or((number, ""));
     let part = part.trim_end_matches('0');
     let mut v: i128 = format!("{units}{part}").parse().ok()?;
+    if v == 0 {
+        return Some(0); // (whatever its exponent)
+    }
+    let exponent = exponent.map_or(Some(0), |e| e.parse::<i32>().ok())?;
     let mut tens = <i64 as From<i32>>::from(exponent) - part.len() as i64;
-    while v != 0 && tens > 0 {
+    while tens > 0 {
         v = v.checked_mul(10)?;
         tens -= 1;
     }
-    while v != 0 && tens < 0 {
+    while tens < 0 {
         if v % 10 != 0 {
             return None;
         }
@@ -200,6 +204,8 @@ mod tests {
             ("1.25E+2", 125),
             ("7500e-2", 75),
             ("0e-999999999", 0),
+            ("0e99999999999", 0),
+            ("-0.0e-99999999999", 0),
             ("-0.0", 0),
             ("1e18", 1_000_000_000_000_000_000),
             ("9007199254740993.0", 9_007_199_254_740_993),

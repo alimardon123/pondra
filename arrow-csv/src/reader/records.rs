@@ -145,10 +145,13 @@ impl RecordDecoder {
                 );
                 // (the records as they came, the marks between their fields too: a span says where each field is)
                 self.data.truncate(self.data_len);
-                self.data
-                    .extend_from_slice(&input[input_offset..input_offset + bytes]);
-                plain::undouble(&mut self.doubled, &mut self.data, &mut self.spans);
-                self.data_len += bytes;
+                if records > 0 {
+                    // (blank lines alone are not kept)
+                    self.data
+                        .extend_from_slice(&input[input_offset..input_offset + bytes]);
+                    plain::undouble(&mut self.doubled, &mut self.data, &mut self.spans);
+                    self.data_len += bytes;
+                }
                 input_offset += bytes;
                 read += records;
                 self.num_rows += records;
@@ -300,7 +303,7 @@ impl RecordDecoder {
         })?;
         // `delimiter` writes fields with nothing between them, so half a character at the end of one and half at the
         // start of the next are text together, though neither is
-        if std::mem::take(&mut self.joined) {
+        if self.joined {
             let cut = |x: &Span| !data.is_char_boundary(x.start as usize);
             if let Some(idx) = self.spans.iter().position(cut) {
                 return Err(invalid(idx - 1));
@@ -313,6 +316,7 @@ impl RecordDecoder {
         self.data_len = 0;
         self.record_start = 0;
         self.num_rows = 0;
+        self.joined = false;
         self.flushed = true;
 
         Ok(StringRecords {
@@ -507,12 +511,30 @@ mod tests {
         ] {
             let mut decoder = RecordDecoder::new(Reader::new(), plain, 2, false);
             assert_eq!(decoder.decode(data, 2).unwrap(), (2, data.len()));
-            let err = decoder.flush().unwrap_err().to_string();
-            assert_eq!(
-                err,
-                "Csv error: Encountered invalid UTF-8 data for line 2 and field 1"
-            );
+            // (asked again, it says so again)
+            for _ in 0..2 {
+                let err = decoder.flush().unwrap_err().to_string();
+                assert_eq!(
+                    err,
+                    "Csv error: Encountered invalid UTF-8 data for line 2 and field 1"
+                );
+            }
         }
+    }
+
+    /// Blank lines, however many, are read past and not held until the batch is whole
+    #[test]
+    fn test_blank_lines_are_not_held() {
+        let mut decoder = RecordDecoder::new(Reader::new(), Some(Plain::new(b',', b'"')), 1, false);
+        assert_eq!(decoder.decode(b"x\n", 2).unwrap(), (1, 2));
+        let blank = vec![b'\n'; 1 << 16];
+        for _ in 0..8 {
+            assert_eq!(decoder.decode(&blank, 1).unwrap(), (0, blank.len()));
+        }
+        assert!(decoder.data.len() < blank.len());
+        assert_eq!(decoder.decode(b"y\n", 1).unwrap(), (1, 2));
+        let read = decoder.flush().unwrap();
+        assert_eq!((read.get(0).get(0), read.get(1).get(0)), ("x", "y"));
     }
 
     /// Made-up files, whole and cut in pieces: the same fields, or the same refusal, as `csv_core` alone reads

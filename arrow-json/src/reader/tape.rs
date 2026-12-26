@@ -614,7 +614,7 @@ impl TapeDecoder {
             )));
         }
 
-        if self.offsets.len() >= u32::MAX as usize {
+        if self.elements.len() >= u32::MAX as usize {
             return Err(ArrowError::JsonError(format!(
                 "Encountered more than {} JSON elements, consider using a smaller batch size",
                 u32::MAX
