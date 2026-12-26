@@ -323,6 +323,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add_at_open::<crate::hot::Hot>(); // (caches every query reads: made as the lake opens, and charged in this order, `Lake::caches`)
             states.add_at_open::<crate::serve::Groups>();
             states.add_at_open::<crate::query::TailsCell>();
+            states.add::<crate::old_rows::Kept>();
             states.add::<crate::seq::Blocks>();
             states.add::<crate::seq::Takers>();
             states.add::<crate::pages::Pages>();

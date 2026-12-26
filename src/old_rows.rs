@@ -7,13 +7,59 @@ use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, BooleanBu
 use datafusion::arrow::datatypes::{DataType, Int64Type};
 use datafusion::common::{exec_err, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
-use std::sync::Arc;
-
+use crate::ledger::{ByteLru, Charged};
+use std::sync::{Arc, Mutex};
 
 /// Old rows by (`_row_id`, `_version`): sorted, and which ids can be among them.
+#[derive(Default)]
 pub(crate) struct OldRows {
-    rows: Vec<(i64, i64)>,
+    pub(crate) rows: Vec<(i64, i64)>,
     may: Vec<u64>, // (32 bits or more a row, each id's set: a row whose bit isn't is none of them)
+}
+
+/// What a list was made from. `{t}$deleted` only grows, its files are never written again, and the first `rows` of its log past
+/// them stay the same rows: a list of the same is the same.
+#[derive(PartialEq)]
+pub(crate) struct Of {
+    pub table: crate::store::Itself, // (`{t}$deleted`'s own: the name may be another table's by now)
+    pub changes: std::ops::Range<u64>, // (after the table's last purge, and up to the commit its files are read to)
+    pub files: Vec<String>,
+    pub rows: usize,
+}
+
+/// The newest list each changed table's reads made, by the table's name: made anew for every read, it cost a table of a
+/// thousand rows longer than its own rows did. Charged to the lake, as its tails are (`query::TailsCell`).
+pub struct Kept(Mutex<ByteLru<String, (Of, Arc<OldRows>)>>);
+
+impl Kept {
+    /// Table `name`'s list, where it was made from `of`.
+    pub(crate) fn get(&self, name: &str, of: &Of) -> Option<Arc<OldRows>> { self.0.lock().unwrap().get(name).filter(|(kept, _)| kept == of).map(|(_, old)| old.clone()) }
+
+    /// Keeps `old`, made from `of`, as table `name`'s.
+    pub(crate) fn put(&self, name: &str, of: Of, old: &Arc<OldRows>) {
+        let bytes = old.rows.len() * size_of::<(i64, i64)>() + old.may.len() * size_of::<u64>() + of.files.iter().map(|f| f.len() + size_of::<String>()).sum::<usize>() + name.len() + size_of::<(Of, OldRows)>();
+        let gone = self.0.lock().unwrap().put(name.to_string(), (of, old.clone()), bytes);
+        drop(gone); // (past the lock)
+    }
+
+    /// Table `name`'s list, whatever it was made from.
+    #[cfg(test)]
+    pub(crate) fn newest(&self, name: &str) -> Option<Arc<OldRows>> { self.0.lock().unwrap().peek(name).map(|(_, old)| old.clone()) }
+}
+
+impl crate::lake_state::LakeState for Kept {
+    const NAME: &'static str = "old_rows";
+    const ABOUT: &'static str = "its changed tables' old rows, as reads leave them out: by table";
+
+    fn make() -> Self { Kept(Mutex::new(ByteLru::new(64 << 20))) }
+
+    fn cache(self: Arc<Self>) -> Option<Arc<dyn Charged>> { Some(self) }
+}
+
+impl Charged for Kept {
+    fn held(&self) -> usize { self.0.held() }
+    fn give_back(&self, bytes: usize) -> usize { self.0.give_back(bytes) }
+    fn gives_back(&self) -> bool { true }
 }
 
 impl OldRows {
@@ -89,10 +135,10 @@ fn place(id: i64, words: usize) -> (usize, u64) {
 
 /// The condition that leaves `old` out of a table's rows. `of` names the list in the plan: the table, and the commits
 /// whose old rows it holds.
-pub(crate) fn stands(old: OldRows, of: String) -> Expr {
+pub(crate) fn stands(old: Arc<OldRows>, of: String) -> Expr {
     use datafusion::prelude::{col, lit};
     let types = vec![DataType::Int64, DataType::Int64, DataType::Utf8];
-    let f = ScalarUDF::from(Stands { old: Arc::new(old), signature: Signature::exact(types, Volatility::Immutable) });
+    let f = ScalarUDF::from(Stands { old, signature: Signature::exact(types, Volatility::Immutable) });
     f.call(vec![col(crate::text::ROW_ID), col(crate::text::VERSION), lit(of)])
 }
 

@@ -25,6 +25,10 @@ table the same way. A join also hid what is above it from the scan: no dynamic f
 4. **An estimate counts the filter as keeping every row** (`optimize::STANDS`): a purge runs before a tenth of a table is
    old. DataFusion's guess for a function is a fifth.
 5. **A purge finds the old rows' places in a file with the same list.** It searched the list for each row of the file.
+6. **A list serves every read that finds the same old rows** (`old_rows::Kept`). `{t}$deleted` only grows, so the table, its last
+   purge, the files of `{t}$deleted` and the number of its rows in the log past them say which rows those are. The newest list of
+   each table is kept, 64 MB of them, and given back when the node needs memory. What came since a tier is read from the log as it
+   lies, without a plan: for a table of a thousand rows, planning that read took longer than its own rows did.
 
 ## What it gives
 

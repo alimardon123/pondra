@@ -1778,6 +1778,40 @@ mod tests {
         }
     }
 
+    /// A changed table's old rows are listed once for the reads that find the same ones (invariant 658): the list is another's after a
+    /// further change, a purge, or another table made under the name, and a read of an earlier moment never takes a later one's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_changed_tables_old_rows_are_listed_once_for_the_reads_that_find_the_same() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        let run = |sql: &str| { let (app, node, sql) = (&app, &node, sql.to_string()); async move { run_sql(app, node, &sql).await.unwrap() } };
+        let read = |of: String| { let run = &run; async move { serde_json::from_str::<serde_json::Value>(&run(&format!("SELECT count(*) AS rows, sum(n) AS n FROM {of}")).await).unwrap()[0].clone() } };
+        let is = |rows: i64, n: i64| serde_json::json!({"rows": rows, "n": n});
+        let list = || app.lake.state::<crate::old_rows::Kept>().unwrap().newest(&crate::sys::deleted("t"));
+        for sql in ["CREATE TABLE t (id BIGINT, n BIGINT)", "CREATE TABLE other (id BIGINT)", "INSERT INTO t SELECT i, 0 FROM generate_series(1, 100) g(i)", "UPDATE t SET n = 1 WHERE id = 1"] {
+            run(sql).await;
+        }
+        let first = app.lake.visible();
+        assert_eq!(read("t".into()).await, is(100, 1));
+        let one = list().expect("its old row is listed");
+        run("INSERT INTO other VALUES (1)").await;
+        assert_eq!(read("t".into()).await, is(100, 1));
+        assert!(Arc::ptr_eq(&one, &list().unwrap()), "nothing of it changed: the same list");
+        run("UPDATE t SET n = 2 WHERE id <= 2").await;
+        assert_eq!(read("t".into()).await, is(100, 4));
+        assert!(!Arc::ptr_eq(&one, &list().unwrap()), "two rows more are old");
+        assert_eq!(read(format!("t AT (VERSION => {first})")).await, is(100, 1), "as of a moment before the second change");
+        assert_eq!(read("t".into()).await, is(100, 4), "and now again");
+        run("CHECKPOINT").await;
+        assert_eq!(read("t".into()).await, is(100, 4), "its files written anew");
+        run("DELETE FROM t WHERE id = 3").await;
+        assert_eq!(read("t".into()).await, is(99, 4));
+        for sql in ["DROP TABLE t", "CREATE TABLE t (id BIGINT, n BIGINT)", "INSERT INTO t SELECT i, 1 FROM generate_series(1, 10) g(i)", "DELETE FROM t WHERE id = 10"] {
+            run(sql).await;
+        }
+        assert_eq!(read("t".into()).await, is(9, 9), "another table by its name");
+    }
+
     /// A statement of several DDLs, sent again with its job, is done once, whether what it dropped is still gone or was made
     /// again. `DROP TABLE a, b` is one commit (`txn::kept_whole`), under the job's one mark. `DROP VIEW v, w` can't be kept until a
     /// commit, so each of its DDLs leaves its own mark, and neither answers the other; so do an ALTER's actions where one of them

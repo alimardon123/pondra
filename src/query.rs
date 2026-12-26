@@ -814,47 +814,69 @@ async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta
     // read every old row while the table's own were read to `visible`: a reader whose view is behind
     // its catalog's entries lost a changed row, `harness.py attached`)
     let dead = dead(lake, ctx, name, meta, at, deleted, scope).await?;
-    if dead.is_empty() {
+    if dead.rows.is_empty() {
         return raw(lake, ctx, name, meta, upto, true, scope).await;
     }
     let of = format!("{name} {}..{}", meta.purged(), at.unwrap_or_default());
-    let (touched, clean): (Vec<DataFile>, Vec<DataFile>) = meta.files.iter().cloned().partition(|f| crate::sys::holds(&dead, f));
+    let (touched, clean): (Vec<DataFile>, Vec<DataFile>) = meta.files.iter().cloned().partition(|f| crate::sys::holds(&dead.rows, f));
     let meta = with_sys(meta);
     let clean = match clean.is_empty() {
         true => None, // (not a read of no rows: a union with one knows nothing of its columns)
         false => Some(raw(lake, ctx, name, &{ let mut entry = meta.clone(); entry.files = clean; entry }, Some(meta.tiered), true, scope).await?), // (the log goes with the touched files)
     };
     let touched = raw(lake, ctx, name, &{ let mut entry = meta; entry.files = touched; entry }, upto, true, scope).await?;
-    let live = touched.filter(crate::old_rows::stands(crate::old_rows::OldRows::of(dead), of))?;
+    let live = touched.filter(crate::old_rows::stands(dead, of))?;
     Ok(match clean {
         Some(clean) => clean.union(live)?,
         None => live,
     })
 }
 
-/// A changed table's old rows (`_row_id`, `_version`), sorted, from the changes after its last
-/// purge up to commit `at` (`{t}$deleted`'s files may be newer than the query's snapshot).
-async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, at: Option<u64>, deleted: &TableMeta, scope: &crate::rights::Scope) -> Result<Vec<(i64, i64)>> {
+/// A changed table's old rows (`_row_id`, `_version`) from the changes after its last purge up to commit `at` (`{t}$deleted`'s
+/// files may be newer than the query's snapshot): the list its last read made, where nothing has come since (`old_rows::Kept`).
+async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, at: Option<u64>, deleted: &TableMeta, scope: &crate::rights::Scope) -> Result<Arc<crate::old_rows::OldRows>> {
     use crate::sys::with_sys;
     use crate::text::{ROW_ID, VERSION};
     use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::datatypes::Int64Type;
     if deleted.columns().next().is_none() {
-        return Ok(vec![]); // (an empty one: none kept)
+        return Ok(Default::default()); // (an empty one: none kept)
     }
-    let within = col(VERSION).gt(lit(meta.purged() as i64)).and(col(VERSION).lt_eq(lit(at.unwrap_or(u64::MAX >> 1) as i64)));
+    let (after, at, table) = (meta.purged(), at.unwrap_or(u64::MAX >> 1), crate::sys::deleted(name));
+    let within = col(VERSION).gt(lit(after as i64)).and(col(VERSION).lt_eq(lit(at as i64)));
     let dmeta = with_sys(deleted);
     let files = crate::manifest::pruned(lake, &dmeta, None, &[within.clone()], &dmeta.schema()?).await?;
     let dmeta = { let mut entry = dmeta; entry.files = files; entry.sealed = None; entry };
-    let mut out = vec![];
-    for b in raw(lake, ctx, &crate::sys::deleted(name), &dmeta, at, true, scope).await?.filter(within)?.select(vec![col(ROW_ID), col("_old_version")])?.collect().await? {
-        let (ids, versions) = (b.column(0).as_primitive::<datafusion::arrow::datatypes::Int64Type>(), b.column(1).as_primitive::<datafusion::arrow::datatypes::Int64Type>());
-        match ids.null_count() + versions.null_count() {
-            0 => out.extend(ids.values().iter().copied().zip(versions.values().iter().copied())),
-            _ => out.extend(ids.iter().zip(versions.iter()).filter_map(|(i, v)| Some((i?, v?)))),
+    let (form, keyed, sys) = log_form(&dmeta)?;
+    let log = tail_bounded(lake, &table, &dmeta, Some(at), keyed, sys, &form, None, true).await?.map(|(rows, ..)| rows).unwrap_or_default();
+    let of = crate::old_rows::Of {
+        table: deleted.itself(&table),
+        changes: after..at.min(dmeta.tiered),
+        files: dmeta.files.iter().map(|f| f.path.clone()).collect(),
+        rows: log.iter().map(|b| b.num_rows()).sum(),
+    };
+    let kept = lake.state::<crate::old_rows::Kept>()?;
+    if let Some(old) = kept.get(&table, &of) {
+        return Ok(old);
+    }
+    let mut runs = log; // (as they lie: a plan of a few rows took longer than reading them)
+    if !dmeta.files.is_empty() {
+        runs.extend(raw(lake, ctx, &table, &dmeta, Some(dmeta.tiered), true, scope).await?.filter(within)?.select_columns(&[ROW_ID, "_old_version", VERSION])?.collect().await?);
+    }
+    let mut out = Vec::with_capacity(runs.iter().map(|b| b.num_rows()).sum());
+    for b in &runs {
+        let column = |c: &str| anyhow::Ok(b.column_by_name(c).with_context(|| format!("{table} has no {c}"))?.as_primitive::<Int64Type>());
+        let (ids, versions, since) = (column(ROW_ID)?, column("_old_version")?, column(VERSION)?);
+        let ours = |v: i64| v > after as i64 && v <= at as i64;
+        match ids.null_count() + versions.null_count() == 0 && since.values().iter().all(|v| ours(*v)) {
+            true => out.extend(ids.values().iter().copied().zip(versions.values().iter().copied())),
+            false => out.extend(ids.iter().zip(versions).zip(since).filter_map(|((i, v), s)| Some((i?, v?)).filter(|_| s.is_some_and(ours)))),
         }
     }
     out.sort(); // (runs in order already, one a change: `sort` joins them)
-    Ok(out)
+    let old = Arc::new(crate::old_rows::OldRows::of(out));
+    kept.put(&table, of, &old);
+    Ok(old)
 }
 
 /// A table's rows as separate reads: the log tail up to `upto` (if any rows), and the files.
