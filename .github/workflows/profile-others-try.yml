@@ -15,7 +15,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: macos-x64, os: macos-15-intel, target: x86_64-apple-darwin, exe: "" }
           - { platform: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc, exe: .exe }
     defaults:
       run:
@@ -41,7 +40,7 @@ jobs:
           github-token: ${{ github.token }}
           path: main
       - run: |
-          ls -lR main; mkdir fat; for f in main/*; do case $f in *.tar.gz) tar xzf $f -C fat ;; *.zip) unzip -q $f -d fat ;; esac; done; find fat -type f | xargs ls -l; ls -l *.profdata*
+          ls -lR main; mkdir fat; for f in main/*; do case $f in *.tar.gz) tar xzf $f -C fat ;; *.zip) python -m zipfile -e $f fat ;; esac; done; find fat -type f | xargs ls -l; ls -l *.profdata*
       - name: Build
         env:
           CARGO_PROFILE_DIST_LTO: thin
