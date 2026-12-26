@@ -123,6 +123,9 @@ time while it takes writes. What follows is what you may have to change.
 - **A materialized view that joins `changes(t)`, or a table at a moment that moves (`AT (OFFSET => …)`), runs again as those
   change.** One made before keeps the rows it had until you make it again with `CREATE OR REPLACE`, and so does one whose
   key or filter reads `_updated_at` or `_version`.
+- **A materialized view that keeps `max` or `min` of a `jsonb`, or whose `GROUP BY` names a column that another item is
+  called by** (`SELECT upper(t) AS t, count(*) … GROUP BY t`), answers as its query does once it is made again with `CREATE
+  OR REPLACE`. One made before goes on comparing the `jsonb` as text, and groups by the item in place of the column.
 - **A `jsonb` is compared, sorted and grouped by its value**, as in Postgres: `{"n": 10}`'s `n` is over 9, and `2.0` and
   `2` are one group and one key. A `jsonb` in a `PRIMARY KEY` or a `UNIQUE` column is stored with its numbers' last zeros
   cut (`{"a": 1.0}` as `{"a": 1}`). A table whose `jsonb` primary key 0.33 wrote with such zeros finds those rows by their
