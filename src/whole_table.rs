@@ -130,7 +130,12 @@ fn is_query(tokens: &[Solid], i: usize) -> bool {
             after_set(Some(w)) || matches!(w, K::IN | K::EXISTS | K::ANY | K::SOME | K::ALL | K::DISTINCT | K::FROM | K::JOIN | K::LATERAL | K::AS | K::MATERIALIZED | K::ARRAY | K::COPY
                 | K::NOT | K::SELECT | K::WHERE | K::AND | K::OR | K::ON | K::USING | K::WHEN | K::THEN | K::ELSE | K::EXPLAIN)
         }),
-        (_, Some(K::AS)) => !(0..last).rev().take_while(|&j| !matches!(tokens[j].token, Token::SemiColon)).any(|j| matches!(word(j), Some(K::MACRO | K::FUNCTION))),
+        // (what a statement makes, `CREATE TABLE a AS TABLE t`, `PREPARE q AS TABLE t`: `SELECT 1 AS table ORDER BY 1` names a column)
+        (_, Some(K::AS)) => {
+            let told = |w: &K| matches!(w, K::CREATE | K::PREPARE | K::SELECT | K::FROM | K::UPDATE | K::DELETE | K::MERGE | K::INTO | K::MACRO | K::FUNCTION);
+            let before = (0..last).rev().take_while(|&j| !matches!(tokens[j].token, Token::SemiColon));
+            matches!(before.filter_map(word).find(told), Some(K::CREATE | K::PREPARE))
+        }
         (_, Some(w @ (K::EXPLAIN | K::ANALYZE | K::VERBOSE | K::FOR))) => opens(tokens, last, w),
         (_, Some(K::ALL | K::DISTINCT)) => after_set(before(last, 1)),
         (_, Some(K::NAME)) if before(last, 1) == Some(K::BY) => true,
@@ -159,6 +164,10 @@ mod tests {
             ("(TABLE t) INTERSECT (TABLE u)", "(SELECT * FROM t) INTERSECT (SELECT * FROM u)"),
             ("SELECT * FROM (TABLE t) x WHERE a IN (TABLE u) AND NOT EXISTS (TABLE v)", "SELECT * FROM (SELECT * FROM t) x WHERE a IN (SELECT * FROM u) AND NOT EXISTS (SELECT * FROM v)"),
             ("CREATE TABLE a AS TABLE b", "CREATE TABLE a AS SELECT * FROM b"),
+            ("PREPARE q (INT) AS TABLE b", "PREPARE q (INT) AS SELECT * FROM b"),
+            ("SELECT 1 AS table ORDER BY 1", "SELECT 1 AS table ORDER BY 1"),
+            ("CREATE TABLE a AS SELECT 1 AS table LIMIT 1", "CREATE TABLE a AS SELECT 1 AS table LIMIT 1"),
+            ("UPDATE t AS table SET a = 1", "UPDATE t AS table SET a = 1"),
             ("INSERT INTO a.b TABLE c", "INSERT INTO a.b SELECT * FROM c"),
             ("INSERT INTO b (x) TABLE c; TABLE b", "INSERT INTO b (x) SELECT * FROM c; SELECT * FROM b"),
             ("INSERT INTO b BY NAME TABLE c", "INSERT INTO b BY NAME SELECT * FROM c"),

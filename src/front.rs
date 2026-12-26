@@ -44,6 +44,8 @@ pub trait Host: Send + Sync {
     /// The checks a statement's measures and joins are under (`MEASURE_CHECKS`: the session's and the asker's role's
     /// strictest, `set::measure_checks`); `agent_checks` reads it before it tells anything.
     fn measure_checks(&self) -> crate::users::Checks;
+    /// Is the text a stored one, a view's query? The columns inside it keep the names it was made with (`headings::within`).
+    fn stored(&self) -> bool { false }
     /// The key facts of these tables and views, by the name each is given (as `columns` names them): a table's
     /// constraints, or a stored view's facts. A name with neither is left out.
     fn key_facts(&self, tables: BTreeSet<String>) -> impl Future<Output = Result<HashMap<String, Vec<crate::table_record::Constraint>>>> + Send;
@@ -164,6 +166,7 @@ pub trait Front: Send + Sync {
     fn columns(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<String>>>>;
     fn measure_views<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<Arc<HashMap<String, Arc<Definition>>>>>;
     fn measure_checks(&self) -> crate::users::Checks;
+    fn stored(&self) -> bool;
     fn key_facts(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<crate::table_record::Constraint>>>>;
     fn relation<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Relation<dyn Front>>>;
     fn enum_labels<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>>;
@@ -182,6 +185,7 @@ impl<H: Host + 'static> Front for H {
     fn columns(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<String>>>> { Box::pin(Host::columns(self, tables)) }
     fn measure_views<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<Arc<HashMap<String, Arc<Definition>>>>> { Box::pin(Host::measure_views(self, sql)) }
     fn measure_checks(&self) -> crate::users::Checks { Host::measure_checks(self) }
+    fn stored(&self) -> bool { Host::stored(self) }
     fn key_facts(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<crate::table_record::Constraint>>>> { Box::pin(Host::key_facts(self, tables)) }
     fn relation<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Relation<dyn Front>>> {
         Box::pin(async move {
@@ -208,6 +212,7 @@ impl<'x> Host for dyn Front + 'x {
     fn columns(&self, tables: BTreeSet<String>) -> impl Future<Output = Result<HashMap<String, Vec<String>>>> + Send { Front::columns(self, tables) }
     fn measure_views(&self, sql: &str) -> impl Future<Output = Result<Arc<HashMap<String, Arc<Definition>>>>> + Send { async move { Front::measure_views(self, sql).await } }
     fn measure_checks(&self) -> crate::users::Checks { Front::measure_checks(self) }
+    fn stored(&self) -> bool { Front::stored(self) }
     fn key_facts(&self, tables: BTreeSet<String>) -> impl Future<Output = Result<HashMap<String, Vec<crate::table_record::Constraint>>>> + Send { Front::key_facts(self, tables) }
     fn relation(&self, name: &str) -> impl Future<Output = Option<Relation<Self>>> + Send {
         async move {
@@ -447,7 +452,7 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     let headings = crate::headings::Headings::of(&stmts); // (before a pass writes an item otherwise)
     let keyed = crate::dotted_keys::wanted(sql) && crate::dotted_keys::read(&mut stmts); // (a key read by a dot as it is written)
     let text = keyed.then(|| crate::text::text(&stmts));
-    let folded = crate::folded::read(text.as_deref().unwrap_or(sql), &mut stmts) || keyed; // (a name without quotes in lower case, before a pass compares it)
+    let folded = crate::folded::read(text.as_deref().unwrap_or(sql), &mut stmts, host.stored()) || keyed; // (a name without quotes in lower case, before a pass compares it)
     // (a tree only the fallback dialect read, or the FROM-first reading: printed, as nothing after the front reads the text)
     let read_apart = crate::parsed::refuses(sql);
     // (a table read at a moment that only the fallback's hook `at` read, `t AT /*…*/ (VERSION => 3)`: expanded, as written)
