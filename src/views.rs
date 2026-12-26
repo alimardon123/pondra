@@ -1299,9 +1299,7 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
     let sql_types = {
         let names: Vec<String> = columns.iter().map(|(c, _)| c.clone()).collect();
         let query = if finish.is_none() { written } else { sql };
-        let mut held = crate::write::query_types(lake, query, &names, scope).await;
-        held.extend(crate::column_types::held_in(crate::query::run_schema(&ctx, &plan)?.fields())); // (an INET column's: its mark)
-        held
+        crate::write::query_types(lake, query, &names, crate::query::run_schema(&ctx, &plan)?.fields(), scope).await
     };
     let mut meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types: sql_types.clone(), ..Default::default() }); entry.key = key; entry.merge = merge; entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry.history = history; entry.finish = finish.clone(); entry.null_sums = null_sums(&not_null_read(lake, &plan).await?); entry };
     meta.publish = meta.publish.iter().filter(|f| crate::outside::refused(&meta, f).is_none()).cloned().collect(); // (said by `ddl`: `outside::left_out`)
@@ -1373,8 +1371,7 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
         }
         let columns: Vec<(String, String)> = shown.iter().filter(|(c, _)| c != "_deleted").cloned().collect(); // (finished, if it is)
         let shown_names: Vec<String> = shown.iter().map(|(c, _)| c.clone()).collect();
-        let mut sql_types = crate::write::query_types(lake, written, &shown_names, scope).await;
-        sql_types.extend(crate::column_types::held_in(crate::query::run_schema(&ctx, &plan)?.fields()));
+        let sql_types = crate::write::query_types(lake, written, &shown_names, crate::query::run_schema(&ctx, &plan)?.fields(), scope).await;
         puts.push((table_key(&o.into), json(&{ let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry })));
         if lake.cat.get::<TableMeta>(&table_key(EXPECTED)).await?.is_none() && !puts.iter().any(|(k, _)| *k == table_key(EXPECTED)) {
             puts.push((table_key(EXPECTED), json(&expected_table(lake))));
@@ -1748,8 +1745,7 @@ async fn create_sessions(lake: &Lake, name: &str, sql: &str, source: String, src
     ensure!(s.keys.iter().all(|k| out.field_with_unqualified_name(k).is_ok()), coded("42P17", "a session view SELECTs its GROUP BY columns, as they are named"));
     let columns: Vec<(String, String)> = out.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect();
     let names: Vec<String> = columns.iter().map(|(c, _)| c.clone()).collect();
-    let mut sql_types = crate::write::query_types(lake, &with, &names, scope).await;
-    sql_types.extend(crate::column_types::held_in(out.fields()));
+    let sql_types = crate::write::query_types(lake, &with, &names, out.fields(), scope).await;
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry };
     let id = new_id(lake, &uuid::Uuid::new_v4().to_string()).await?;
     let view = View { object_id: Default::default(), source, sql: sql.into(), emit: None, sessions: Some(s), ids: false, join: None, fill: None, expect: vec![], once: None, written: None, rerun: None, matches: None, from, authored: None, looks_up: vec![], defined: None, id, how: vec![] };
@@ -3916,8 +3912,7 @@ async fn create_join(lake: &Lake, name: &str, sql: &str, source: String, mut j: 
     j.tables = tables;
     let now = lake.visible();
     let names: Vec<String> = columns.iter().map(|(c, _)| c.clone()).collect();
-    let mut sql_types = crate::write::query_types(lake, sql, &names, scope).await;
-    sql_types.extend(crate::column_types::held_in(planned.fields()));
+    let sql_types = crate::write::query_types(lake, sql, &names, planned.fields(), scope).await;
     let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, ..Default::default() }); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(now, crate::log::now_ms()); entry };
     let id = new_id(lake, &uuid::Uuid::new_v4().to_string()).await?;
     let view = View { object_id: Default::default(), source, sql: sql.into(), emit: None, sessions: None, ids: false, join: Some(j), fill: None, expect: vec![], once: None, written, rerun: None, matches: None, from, authored: None, looks_up: vec![], defined: None, id, how: vec![] };
