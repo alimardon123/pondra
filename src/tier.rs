@@ -1579,7 +1579,8 @@ async fn more(lake: &Lake, table: &str, meta: Option<&TableMeta>, file: Option<E
         Some(file) => file,
         None => {
             let hot = crate::hot::of(lake).keeping(lake, meta.map_or(table, |m| m.folder(table)), &b.schema());
-            Encoding::new(meta, &b, keys, hot)?
+            let indexed = crate::index::built(lake, table).await?;
+            Encoding::new(meta, &b, keys, hot, &indexed)?
         }
     };
     let mut file = blocking(move || file.write(std::slice::from_ref(&b), false).map(|_| file)).await?;
@@ -2435,7 +2436,8 @@ pub async fn write_file(lake: &Lake, table: &str, batches: &[RecordBatch], keys:
     let Some(first) = batches.iter().find(|b| b.num_rows() > 0) else { return Ok(None) };
     let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?;
     let hot = crate::hot::of(lake).keeping(lake, meta.as_ref().map_or(table, |m| m.folder(table)), &first.schema());
-    let mut file = Encoding::new(meta.as_ref(), first, keys, hot)?;
+    let indexed = crate::index::built(lake, table).await?;
+    let mut file = Encoding::new(meta.as_ref(), first, keys, hot, &indexed)?;
     let batches = batches.to_vec();
     let file = blocking(move || {
         batches.iter().try_for_each(|b| file.write(std::slice::from_ref(b), false))?;
@@ -2508,13 +2510,14 @@ impl Noted {
 
 impl Encoding {
     /// A file of rows like `first`'s (it isn't written yet), and what it keeps of them for the cache (`hot::Hot::keeping`).
-    fn new(meta: Option<&TableMeta>, first: &RecordBatch, keys: &[String], hot: Option<crate::hot::Keeping>) -> Result<Self> {
+    /// (`indexed`: what the table's indexes ask of its files, `index::built`, read as the file begins.)
+    fn new(meta: Option<&TableMeta>, first: &RecordBatch, keys: &[String], hot: Option<crate::hot::Keeping>, indexed: &crate::file_formats::Indexed) -> Result<Self> {
         let ids = field_ids(meta, &storable(&first.slice(0, 0))?.schema());
         let seen = crate::manifest::Seen::new(first.schema());
         let sketches = meta.is_none_or(|m| m.key.is_empty()).then(|| crate::sketch::Sketches::new(&first.schema()));
         let schema = first.schema();
         let format = meta.map_or(Ok(crate::file_formats::default()), |m| crate::file_formats::table(&m.file_format))?;
-        Ok(Encoding { w: format.writer(ids.clone(), keys)?, format, ids, rows: 0, sys: schema.index_of(crate::text::ROW_ID).is_ok(), noted: Noted { seen, sketches, hot }, sending: None, apart: false })
+        Ok(Encoding { w: format.writer(ids.clone(), keys, indexed)?, format, ids, rows: 0, sys: schema.index_of(crate::text::ROW_ID).is_ok(), noted: Noted { seen, sketches, hot }, sending: None, apart: false })
     }
 
     /// `rows` written in order, on the memory of the node's own work (`own_work`). With `apart` (a stream of fewer streams
@@ -2698,6 +2701,9 @@ async fn write_until(
     // (the next batch is worked out while the last one is encoded: a stream of one partition, `range()` or a VALUES, ran its
     // query and its encoding one after the other on one core. The same batches go to the same files, in the same order.)
     let mut writing = None;
+    // (what the indexes ask, read once a call, when a file is first begun: an index made while this runs may miss it, as
+    // it may any file already written)
+    let mut indexed = None;
     loop {
         let most = if apart && asked { HANDFUL } else { 0 };
         let left = if in_file >= cut.0 { cut.0 } else { cut.0 - in_file };
@@ -2738,7 +2744,10 @@ async fn write_until(
             None => {
                 // (a file's hot columns are the table's held ones when it is opened)
                 let hot = crate::hot::of(lake).keeping(lake, meta.map_or(table, |m| m.folder(table)), &next[0].schema());
-                Encoding::new(meta, &next[0], keys, hot)?
+                if indexed.is_none() {
+                    indexed = Some(crate::index::built(lake, table).await?);
+                }
+                Encoding::new(meta, &next[0], keys, hot, indexed.as_ref().expect("read above"))?
             }
         };
         in_file += next.iter().map(RecordBatch::num_rows).sum::<usize>();
@@ -3113,9 +3122,9 @@ mod tests {
             RecordBatch::try_new(schema.clone(), columns).unwrap()
         };
         let batches: Vec<RecordBatch> = [0, 300_000, 600_000].into_iter().map(batch).collect();
-        let mut file = Encoding::new(None, &batches[0], &["i".to_string()], None).unwrap();
+        let mut file = Encoding::new(None, &batches[0], &["i".to_string()], None, &Default::default()).unwrap();
         batches.iter().try_for_each(|b| file.write(std::slice::from_ref(b), false)).unwrap();
-        let typed = Encoding::new(None, &batches[0], &["i".to_string()], None).unwrap();
+        let typed = Encoding::new(None, &batches[0], &["i".to_string()], None, &Default::default()).unwrap();
         let (_, typed) = batches.iter().try_fold(typed, |mut t, b| t.write(std::slice::from_ref(b), false).map(|_| t)).and_then(|t| t.finish(true)).unwrap();
         let (buf, entry) = file.finish(false).unwrap();
         let groups = SerializedFileReader::new(bytes::Bytes::from(buf)).unwrap().metadata().num_row_groups();

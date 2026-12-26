@@ -17007,6 +17007,70 @@ mod tests {
         .await
     }
 
+    /// The columns whose Bloom filter a file of `path` carries, read from its footer (first row group: all are alike).
+    async fn blooms_in(lake: &crate::store::Lake, path: &str) -> Vec<String> {
+        let bytes = lake.object(path).await.unwrap();
+        let meta = datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap().metadata().clone();
+        meta.row_group(0).columns().iter().filter(|c| c.bloom_filter_offset().is_some()).map(|c| c.column_path().string()).collect()
+    }
+
+    /// An index puts a Bloom filter in each file written while it exists, for each plain column of text, whole numbers or
+    /// decimals it names (`index::built`), and no other: a file written after DROP INDEX has none; a renamed column and a
+    /// renamed table keep theirs; an index made in a transaction counts. A value in a file's range that no row has skips its
+    /// row group by the filter (EXPLAIN ANALYZE counts it).
+    #[tokio::test]
+    async fn an_indexed_columns_files_have_a_filter() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let lake = app.lake.clone();
+            lake.cat.keep_records().await.unwrap(); // (the index records a file's filter is read from: kept, as a leader keeps them)
+            let node = crate::auth::Principal::node();
+            // (the next file of `table`: written by one INSERT and tiered, its path among the files it had not)
+            let written = |table: &'static str, sql: &'static str| {
+                let (app, lake, node) = (app.clone(), lake.clone(), node.clone());
+                async move {
+                    let before: Vec<String> = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(table)).await.unwrap().map(|m| m.files.iter().map(|f| f.path.clone()).collect()).unwrap_or_default();
+                    run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    app.tier_all(0).await.unwrap();
+                    let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(table)).await.unwrap().unwrap();
+                    meta.files.iter().map(|f| f.path.clone()).filter(|p| !before.contains(p)).collect::<Vec<String>>()
+                }
+            };
+            let fill = "INSERT INTO t SELECT value, 'v' || value, value, DATE '2026-01-01' FROM range(1, 1001)";
+            for sql in ["CREATE TABLE t (id BIGINT, c TEXT, n BIGINT, d DATE)", "CREATE INDEX ix_c ON t (c)", "CREATE INDEX ix_n ON t (n)", "CREATE INDEX ix_d ON t (d)"] {
+                run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let first = written("t", fill).await;
+            assert!(!first.is_empty(), "the INSERT wrote a file");
+            for p in &first {
+                assert_eq!(blooms_in(&lake, p).await, ["c", "n"], "the indexed text and whole-number columns; a date's range serves it");
+            }
+            // (DROP INDEX: the next file has none)
+            run_sql(&app, &node, "DROP INDEX ix_c, ix_n").await.unwrap();
+            for p in written("t", fill).await {
+                assert!(blooms_in(&lake, &p).await.is_empty(), "no index, no filter");
+            }
+            // (a renamed column and a renamed table keep their index's filter)
+            run_sql(&app, &node, "CREATE INDEX ix_c ON t (c)").await.unwrap();
+            run_sql(&app, &node, "ALTER TABLE t RENAME COLUMN c TO c2").await.unwrap();
+            run_sql(&app, &node, "ALTER TABLE t RENAME TO t2").await.unwrap();
+            let renamed = written("t2", "INSERT INTO t2 SELECT value, 'v' || value, value, DATE '2026-01-01' FROM range(1, 1001)").await;
+            for p in &renamed {
+                assert_eq!(blooms_in(&lake, p).await, ["c"], "the index followed both renames: c is still c's stored name");
+            }
+            // (an index made in a transaction counts for the files written after its COMMIT)
+            run_sql(&app, &node, "BEGIN; CREATE INDEX ix_n2 ON t2 (n); COMMIT").await.unwrap();
+            let after = written("t2", "INSERT INTO t2 SELECT value, 'v' || value, value, DATE '2026-01-01' FROM range(1, 1001)").await;
+            for p in &after {
+                assert_eq!(blooms_in(&lake, p).await, ["c", "n"], "the transaction's index");
+            }
+            // (a value in the files' range that no row has: its row groups are skipped by the filter)
+            let plan = run_sql(&app, &node, "EXPLAIN ANALYZE SELECT count(*) FROM t2 WHERE c2 = 'v5a'").await.unwrap(); // (c2 is c, by its SQL name)
+            assert!(plan.contains("row_groups_pruned_bloom_filter=") && !plan.contains("row_groups_pruned_bloom_filter=0"), "{plan}");
+        }
+        .await
+    }
+
     /// A table's files are planned from their catalog entries (step 5 piece 14b): no footer is read to plan a query over
     /// them, and an aggregate their exact ranges answer reads no file at all. Here the files are gone from the store
     /// after tiering: a plan of a filter still comes, and `min` and `max` of an integer column still answer. (A file

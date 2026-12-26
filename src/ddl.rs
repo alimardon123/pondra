@@ -3438,6 +3438,17 @@ pub(crate) async fn reader_keys(lake: &Lake, name: &str) -> Result<std::collecti
     reader_keys_in(lake, name, lake.cat.records_kept()).await
 }
 
+/// The index objects (their `ix/` keys) on table `table`, from the `dep/` records of its indexes alone: `reader_keys` derives
+/// every reader's records on a node that doesn't keep them, which a file begun on every write does not want. A missing
+/// record only means no filter (`index::built`), never a wrong answer.
+pub(crate) async fn indexes_on(lake: &Lake, table: &str) -> Result<Vec<String>> {
+    let folder = format!("{DEPENDS}{}/", folder_part(table));
+    let mut out: Vec<String> = records_under(lake, &[format!("{folder}ix/")], true).await?.into_iter().filter_map(|(k, _)| k.strip_prefix(&folder).map(str::to_string)).collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 /// The tables whose links name `name` (the `t/` keys of `reader_keys`).
 pub(crate) async fn linked(lake: &Lake, name: &str) -> Result<Vec<String>> {
     Ok(reader_keys(lake, name).await?.iter().filter_map(|k| k.strip_prefix("t/")).map(str::to_string).collect())
