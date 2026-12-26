@@ -603,7 +603,7 @@ pub fn first(ctx: &SessionContext, lake: &Arc<dyn CatalogProvider>) -> Result<()
 }
 
 /// The schema that a table's name alone is in, in a statement planned in `state`: `pg_temp` for one of the session's own (`first`).
-pub fn schema_of(state: &datafusion::execution::SessionState, name: &str) -> &'static str {
+pub fn schema_naming(state: &datafusion::execution::SessionState, name: &str) -> &'static str {
     let at = &state.config_options().catalog;
     let own = at.default_schema == TEMP_FIRST && state.catalog_list().catalog(&at.default_catalog).and_then(|c| c.schema(TEMP)).is_some_and(|s| s.table_exist(name));
     if own { TEMP } else { crate::text::PUBLIC }
