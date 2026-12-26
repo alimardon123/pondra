@@ -1039,3 +1039,59 @@ query TT
 SELECT refresh, definition FROM pondra.flows WHERE name = 'last_seen'
 ----
 by key SELECT DISTINCT ON (who) who, at AS moment, what FROM seen ORDER BY who, moment DESC
+
+# The first rows of a JSONB key kept from the change: `1.0` and `1` are one key, however each is written
+statement ok
+CREATE TABLE jt (id BIGINT, j JSONB)
+
+statement ok
+INSERT INTO jt VALUES (1,'1.0')
+
+statement ok
+CREATE MATERIALIZED VIEW jt_one AS SELECT id, j FROM (SELECT id, j, row_number() OVER (PARTITION BY j ORDER BY id DESC) AS r FROM jt) WHERE r <= 1
+
+statement ok
+CREATE MATERIALIZED VIEW jt_last AS SELECT DISTINCT ON (j) j, id FROM jt ORDER BY j, id DESC
+
+statement ok
+CREATE MATERIALIZED VIEW jt_two AS SELECT id, j, r FROM (SELECT id, j, rank() OVER (PARTITION BY j ORDER BY id DESC) AS r FROM jt) WHERE r <= 2
+
+statement ok
+CREATE MATERIALIZED VIEW jt_so_far AS SELECT id, j, count(*) OVER (PARTITION BY j ORDER BY id) AS c FROM jt
+
+statement ok
+INSERT INTO jt VALUES (2,'1')
+
+statement ok
+REFRESH MATERIALIZED VIEW jt_one
+
+statement ok
+REFRESH MATERIALIZED VIEW jt_last
+
+statement ok
+REFRESH MATERIALIZED VIEW jt_two
+
+statement ok
+REFRESH MATERIALIZED VIEW jt_so_far
+
+query IT
+SELECT * FROM jt_one ORDER BY id
+----
+2 1
+
+query TI
+SELECT * FROM jt_last ORDER BY id
+----
+1 2
+
+query ITI
+SELECT * FROM jt_two ORDER BY id
+----
+1 1.0 2
+2 1 1
+
+query ITI
+SELECT * FROM jt_so_far ORDER BY id
+----
+1 1.0 1
+2 1 2
