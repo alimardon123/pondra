@@ -339,7 +339,7 @@ mod tests {
     #[test]
     fn a_key_with_no_column_is_named_or_left_out() {
         let inner = DataType::Struct(vec![Field::new("a", DataType::Int32, true)].into());
-        let s = table_of(&[("i", DataType::Int32), ("s", inner)]);
+        let s = table_of(&[("i", DataType::Int64), ("s", inner)]);
         // (the integer column is first read as doubles, then as text: the key is named by either read)
         for (row, key) in [(r#"{"i": 1, "typo": 5}"#, "typo"), (r#"{"i": 9007199254740993, "it's": null}"#, "it's"), (r#"{"s": {"a": 1, "b": 2}}"#, "b")] {
             let body = lines(&[r#"{"i": 1}"#, row]);

@@ -27016,7 +27016,9 @@ def extensions():
         checks["a node without PONDRA_ALLOW_UNSIGNED_EXTENSIONS runs no extension another node installed (0A000)"] = "0A000" in e and "PONDRA_ALLOW_UNSIGNED_EXTENSIONS" in e
         # (a clause is read on the node asked, before its write goes to the leader: a leader that may load no extension still writes it)
         q(f"SET ack = 'durable'; INSTALL sessions FROM '{fixtures}/sessions-0.1.wasm'")  # (in the bucket: every node is killed next)
-        for n in nodes:
+        # (the leader last: killed first, on a busy machine another node leads before it is killed too, and as that one never starts
+        # again the next two wait for its term to end, longer than a statement is held: 503, CI 12-26)
+        for n in reversed(nodes):
             n.kill()
         nodes[0] = Node(lake, A.port, env={k: v for k, v in env.items() if k != "PONDRA_ALLOW_UNSIGNED_EXTENSIONS"}, admin_token="a", read_token="rtok").start()
         nodes[1] = Node(lake, A.port + 1, env=env, admin_token="a", read_token="rtok").start()
