@@ -97,6 +97,9 @@ pub fn unread(s: &Statement) -> Result<()> {
             }
         }
         Statement::CreateTable(c) => made(c),
+        Statement::CreateSchema { schema_name, clone: Some(from), .. } => {
+            Err(no(format!("CREATE SCHEMA {schema_name} CLONE {from}: a schema isn't cloned by itself; write CREATE DATABASE dev CLONE prod WITH (schemas = ({from})), or a CREATE TABLE … CLONE for each table")))
+        }
         Statement::Merge(ast::Merge { merge_token: _, optimizer_hints: _, into: _, table: _, source: _, on: _, clauses: _, output: o }) => output("MERGE", o),
         _ => Ok(()),
     }
@@ -107,8 +110,8 @@ pub fn unread(s: &Statement) -> Result<()> {
 fn made(c: &ast::CreateTable) -> Result<()> {
     let ast::CreateTable {
         // (read: the columns and their constraints, the options, the query, and those that `write::parse` refuses itself)
-        or_replace: _, temporary: _, external: _, global: _, if_not_exists: _, name, columns, constraints: _, hive_formats: _, table_options: _, file_format: _, location: _, query: _,
-        like: _, clone: _, version: _, on_commit: _, partition_by: _, cluster_by: _,
+        or_replace, temporary, external: _, global, if_not_exists: _, name, columns, constraints: _, hive_formats: _, table_options: _, file_format: _, location: _, query: _,
+        like: _, clone, version, on_commit: _, partition_by: _, cluster_by: _,
         // (what a table here is anyway)
         transient: _, strict: _, without_rowid: _,
         // (read by a dialect that no door parses with)
@@ -118,7 +121,13 @@ fn made(c: &ast::CreateTable) -> Result<()> {
         hive_distribution, on_cluster, primary_key, order_by, clustered_by, inherits, partition_of, for_values, diststyle, distkey, sortkey, backup,
     } = c;
     let whole = "one table holds all the rows, and PARTITION BY (column) or CLUSTER BY (column) puts those of a value together";
-    ensure!(inherits.is_none(), no(format!("CREATE TABLE {name} … INHERITS: no table inherits another's columns or rows; write the columns, or CREATE TABLE {name} (LIKE parent)")));
+    if let Some(from) = clone {
+        // (`CREATE TABLE [IF NOT EXISTS] c [SHALLOW] CLONE t` is read ahead of this tree (`core_statements::clone_table`): what comes here says a word more,
+        // and the table made of it had neither columns nor rows, in place of the one that OR REPLACE names. TRANSIENT alone changes nothing)
+        let (replace, temp) = (if *or_replace { " OR REPLACE" } else { "" }, if *temporary { " TEMP" } else { "" });
+        ensure!(!or_replace && !temporary && global.is_none() && version.is_none() && columns.is_empty(), no(format!("CREATE TABLE {name} CLONE {from} takes no other word but TRANSIENT and IF NOT EXISTS: write CREATE{replace}{temp} TABLE {name} AS SELECT * FROM {from}, or DROP TABLE {name} first")));
+    }
+    ensure!(inherits.is_none(), no(format!("CREATE TABLE {name} … INHERITS: no table inherits another's columns or rows; write the columns, or CREATE TABLE {name} LIKE parent")));
     ensure!(partition_of.is_none() && for_values.is_none(), no(format!("CREATE TABLE {name} PARTITION OF …: a partition isn't a table of its own here; {whole}")));
     ensure!(primary_key.is_none(), no(format!("CREATE TABLE {name} (…) PRIMARY KEY … is ClickHouse's: write the key among the columns, (…, PRIMARY KEY (column))")));
     ensure!(order_by.is_none(), no(format!("CREATE TABLE {name} (…) ORDER BY … is ClickHouse's: write CLUSTER BY (column)")));
@@ -208,6 +217,15 @@ fn values(value: Expr, n: usize) -> Result<Vec<Expr>> {
     }
 }
 
+/// What a SET's query is called where it is read whole, its columns named for the places they go to: as many as those
+/// (`short_lists::named`), or a value would be left out unsaid.
+pub(crate) const WHOLE: &str = "__pondra_row";
+
+/// The 42601 for a SET's query that gives another number of columns than the SET names.
+pub(crate) fn width_refused(names: usize, given: usize) -> datafusion::error::DataFusionError {
+    crate::codes::refused("42601", format!("SET ({names} columns) = (SELECT {given} …): number of columns does not match number of values"))
+}
+
 /// Column `i` of the `n` that query `q` gives, as a query of it alone. A plain SELECT gives its `i`th item, so that a query of
 /// the row being changed (`WHERE u.id = t.id`) stays one; any other is read whole, and its `i`th column picked. Cut to some
 /// rows (LIMIT), it is put in the order of all its columns last, so that every column is of the same row. Its column is named
@@ -228,7 +246,7 @@ fn column(q: &ast::Query, i: usize, n: usize) -> Result<ast::Query> {
         }).collect();
         let grouped = matches!(&s.group_by, ast::GroupByExpr::Expressions(g, m) if m.is_empty() && !g.iter().any(place));
         if let (Some(items), true) = (items, grouped && s.distinct.is_none() && s.top.is_none() && s.exclude.is_none()) {
-            ensure!(items.len() == n, crate::codes::coded("42601", format!("SET ({n} columns) = (SELECT {} …): number of columns does not match number of values", items.len())));
+            ensure!(items.len() == n, width_refused(n, items.len()));
             s.projection = vec![ast::SelectItem::ExprWithAlias { expr: items[i].clone(), alias: ast::Ident::new(ONE_OF) }];
             if cut {
                 let last = items.into_iter().filter(|e| !place(e)).map(|expr| ast::OrderByExpr { expr, options: ast::OrderByOptions::default(), with_fill: None });
@@ -249,7 +267,7 @@ fn column(q: &ast::Query, i: usize, n: usize) -> Result<ast::Query> {
         q.order_by = parsed(&format!("SELECT 1 ORDER BY {order}"))?.order_by;
     }
     let names = (0..n).map(|c| format!("c{c}")).collect::<Vec<_>>().join(", ");
-    parsed(&format!("SELECT c{i} AS {ONE_OF} FROM ({}) AS __row({names})", print(&q)))
+    parsed(&format!("SELECT c{i} AS {ONE_OF} FROM ({}) AS {WHOLE}({names})", print(&q)))
 }
 
 fn parsed(sql: &str) -> Result<ast::Query> {
@@ -287,7 +305,12 @@ mod tests {
             ("INSERT INTO t PARTITION (id = 7) VALUES (9)", "INSERT … PARTITION"),
             ("INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET t.v = 1", "by its name alone"),
             ("MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE RETURNING t.id", "MERGE … RETURNING"),
-            ("CREATE TABLE t (a INT) INHERITS (p)", "CREATE TABLE t (LIKE parent)"),
+            ("CREATE TABLE t (a INT) INHERITS (p)", "CREATE TABLE t LIKE parent"),
+            ("CREATE OR REPLACE TABLE t CLONE p", "write CREATE OR REPLACE TABLE t AS SELECT * FROM p, or DROP TABLE t first"),
+            ("CREATE TEMP TABLE t CLONE s.p", "write CREATE TEMP TABLE t AS SELECT * FROM s.p"),
+            ("CREATE OR REPLACE TRANSIENT TABLE t CLONE p", "takes no other word but TRANSIENT and IF NOT EXISTS"),
+            ("CREATE LOCAL TABLE t CLONE p", "takes no other word but TRANSIENT and IF NOT EXISTS"),
+            ("CREATE SCHEMA s CLONE p", "WITH (schemas = (p))"),
             ("CREATE TABLE t PARTITION OF p FOR VALUES FROM (1) TO (9)", "a partition isn't a table of its own here"),
             ("CREATE TABLE t PARTITION OF p DEFAULT", "a partition isn't a table of its own here"),
             ("CREATE TABLE t ON CLUSTER c (a INT)", "a table is every node's"),
@@ -325,14 +348,14 @@ mod tests {
             ("UPDATE t SET (v, w) = ROW(1, w + 1)", "UPDATE t SET v = 1, w = w + 1"),
             ("UPDATE t SET (v) = (1)", "UPDATE t SET v = 1"),
             ("UPDATE t SET (v, w) = (SELECT u.v, max(u.w) FROM u WHERE u.id = t.id)", "UPDATE t SET v = (SELECT u.v AS __one_of FROM u WHERE u.id = t.id), w = (SELECT max(u.w) AS __one_of FROM u WHERE u.id = t.id)"),
-            ("UPDATE t SET (v, w) = (SELECT * FROM u)", "UPDATE t SET v = (SELECT c0 AS __one_of FROM (SELECT * FROM u) AS __row (c0, c1)), w = (SELECT c1 AS __one_of FROM (SELECT * FROM u) AS __row (c0, c1))"),
+            ("UPDATE t SET (v, w) = (SELECT * FROM u)", "UPDATE t SET v = (SELECT c0 AS __one_of FROM (SELECT * FROM u) AS __pondra_row (c0, c1)), w = (SELECT c1 AS __one_of FROM (SELECT * FROM u) AS __pondra_row (c0, c1))"),
             (
                 "UPDATE t SET (v, w) = (SELECT u.a, u.b FROM u WHERE u.id = t.id ORDER BY u.z DESC LIMIT 1)",
                 "UPDATE t SET v = (SELECT u.a AS __one_of FROM u WHERE u.id = t.id ORDER BY u.z DESC, u.a, u.b LIMIT 1), w = (SELECT u.b AS __one_of FROM u WHERE u.id = t.id ORDER BY u.z DESC, u.a, u.b LIMIT 1)",
             ),
             (
                 "UPDATE t SET (v, w) = (SELECT a, b AS z FROM u ORDER BY 2 DESC LIMIT 1)",
-                "UPDATE t SET v = (SELECT c0 AS __one_of FROM (SELECT a, b AS z FROM u ORDER BY 2 DESC, 1, 2 LIMIT 1) AS __row (c0, c1)), w = (SELECT c1 AS __one_of FROM (SELECT a, b AS z FROM u ORDER BY 2 DESC, 1, 2 LIMIT 1) AS __row (c0, c1))",
+                "UPDATE t SET v = (SELECT c0 AS __one_of FROM (SELECT a, b AS z FROM u ORDER BY 2 DESC, 1, 2 LIMIT 1) AS __pondra_row (c0, c1)), w = (SELECT c1 AS __one_of FROM (SELECT a, b AS z FROM u ORDER BY 2 DESC, 1, 2 LIMIT 1) AS __pondra_row (c0, c1))",
             ),
             ("INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (id) DO UPDATE SET (v, w) = (excluded.v, 0)", "INSERT INTO t VALUES (1, 2, 3) ON CONFLICT (id) DO UPDATE SET v = excluded.v, w = 0"),
             ("MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET (v, w) = (u.v, u.w)", "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET v = u.v, w = u.w"),

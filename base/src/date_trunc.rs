@@ -33,7 +33,7 @@ pub fn over(inner: Arc<ScalarUDF>) -> ScalarUDF {
 
 /// A part a moment or an interval is cut to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Part {
+pub(crate) enum Part {
     /// One that is as long every time, in nanoseconds: a microsecond to an hour.
     Even(i64),
     Day,
@@ -107,7 +107,7 @@ impl Part {
 
 /// The year and the month (from 1) of a day counted from 1970-01-01, in the Gregorian calendar before it was there too, a year
 /// before 1 being 0 or less (Howard Hinnant's `civil_from_days`: years from a March 1st, in eras of 400).
-fn year_and_month(day: i64) -> (i64, i64) {
+pub(crate) fn year_and_month(day: i64) -> (i64, i64) {
     let from = day + 719_468;
     let (era, of_era) = (from.div_euclid(146_097), from.rem_euclid(146_097));
     let year = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
@@ -118,7 +118,7 @@ fn year_and_month(day: i64) -> (i64, i64) {
 }
 
 /// The day, counted from 1970-01-01, that a month begins with (his `days_from_civil`).
-fn first_of(year: i64, month: i64) -> i64 {
+pub(crate) fn first_of(year: i64, month: i64) -> i64 {
     let year = year - i64::from(month <= 2);
     let (era, of_era) = (year.div_euclid(400), year.rem_euclid(400));
     let of_year = (153 * ((month + 9) % 12) + 2) / 5;
@@ -127,7 +127,7 @@ fn first_of(year: i64, month: i64) -> i64 {
 
 /// `at` cut to `part` by `zone`'s local time. A local time the zone skips is the one 3 hours before it, 3 hours later, and of
 /// one it has twice it is the one at `at`'s offset, as in DataFusion's.
-fn cut_in_zone(part: Part, at: i64, each: i64, zone: Tz) -> Option<i64> {
+pub(crate) fn cut_in_zone(part: Part, at: i64, each: i64, zone: Tz) -> Option<i64> {
     use chrono::{DateTime, LocalResult, Offset, TimeDelta, TimeZone};
     let here = zone.from_utc_datetime(&DateTime::from_timestamp(at.div_euclid(each), 0)?.naive_utc());
     let cut = DateTime::from_timestamp(part.cut(here.naive_local().and_utc().timestamp(), 1), 0)?.naive_utc();
@@ -140,7 +140,7 @@ fn cut_in_zone(part: Part, at: i64, each: i64, zone: Tz) -> Option<i64> {
 }
 
 /// Whether a time zone's name says UTC, whose days are as long every time.
-fn is_utc(zone: &str) -> bool { matches!(zone, "UTC" | "utc" | "Z" | "+00:00" | "+00" | "Etc/UTC") }
+pub(crate) fn is_utc(zone: &str) -> bool { matches!(zone, "UTC" | "utc" | "Z" | "+00:00" | "+00" | "Etc/UTC") }
 
 /// `x`, a moment's column or an interval's, cut to `part`: a moment by the local time of `zone`, else of its own zone.
 fn cut(part: Part, x: &ArrayRef, zone: Option<&str>) -> Result<ArrayRef> {

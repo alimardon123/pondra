@@ -174,8 +174,8 @@ pub(crate) fn apart(lake: &Lake, to: &str) -> Result<()> {
     let mut lakes = vec![lake.arc()];
     lakes.extend(lake.attached.read().unwrap().iter().map(|(_, l)| l.clone()));
     for l in lakes.iter().filter(|l| !(l.url == to && frozen(l))) {
-        ensure!(to != l.url && !to.starts_with(&format!("{}/", l.url)), "{to} is inside the database at {}: put it in a place of its own", l.url);
-        ensure!(!l.url.starts_with(&format!("{to}/")), "{to} holds the database at {}: put it in a place of its own", l.url);
+        ensure!(to != l.url && !to.starts_with(&format!("{}/", l.url)), crate::codes::coded("22023", format!("{to} is inside the database at {}: put it in a place of its own", l.url)));
+        ensure!(!l.url.starts_with(&format!("{to}/")), crate::codes::coded("22023", format!("{to} holds the database at {}: put it in a place of its own", l.url)));
     }
     Ok(())
 }
@@ -194,19 +194,19 @@ async fn backup_body(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, dat
         Some(n) if n == crate::ddl::lake_name(lake) => lake.arc(),
         Some(n) => {
             let other = lake.attached.read().unwrap().iter().find(|(a, _)| *a == n).map(|(_, l)| l.clone());
-            let other = other.with_context(|| format!("no database {n} here: a backup is of this database or one attached to it"))?;
+            let other = other.ok_or_else(|| crate::codes::coded("3D000", format!("no database {n} here: a backup is of this database or one attached to it")))?;
             crate::users::across(lake, &other, &n, scope).await?; // (another database's own sign-in: invariant 240)
             other
         }
     };
-    ensure!(source.node.reaches.of(&source.url).is_none(), "{} is on another server: back it up from there", source.url);
-    ensure!(retention_days.is_none_or(|d| d > 0), "retention_days is at least 1");
+    ensure!(source.node.reaches.of(&source.url).is_none(), crate::codes::coded("0A000", format!("{} is on another server: run its backup there", source.url)));
+    ensure!(retention_days.is_none_or(|d| d > 0), crate::codes::coded("22023", "retention_days is at least 1"));
     let to = crate::ddl::full(to)?;
     crate::ext::owners_only(&to, format!("BACKUP … TO {to}: a path on the server's own disk, which only the node's owner backs up into (the `pondra` shell, `pondra sql`, `connect()` of a lake): back up to a bucket (s3://, gs://, az://)"))?;
     apart(lake, &to)?;
     crate::ext::reach_place(lake, &to, scope).await?; // (another bucket or provider: the secret whose SCOPE covers it)
     let fresh = empty(&to, Some(&lake.node.reaches)).await?; // (nothing there yet: this run makes the lake)
-    ensure!(fresh || crate::ddl::has_catalog(&to, Some(&lake.node.reaches)).await?, "{to} holds other things: back up into a new place (or an empty folder)");
+    ensure!(fresh || crate::ddl::has_catalog(&to, Some(&lake.node.reaches)).await?, crate::codes::coded("55000", format!("{to} holds other things: back up into a new place (or an empty folder)")));
     let pin = format!("{to}#backup");
     let take = Take { source: source.url.clone(), pin: pin.clone(), retention_days, restore: false, at: None, fresh };
     // (this lake pinned here, under its lock where this node leads it: its leader may be this process alone, a `pondra sql`
@@ -252,7 +252,7 @@ pub(crate) async fn take_here(to: &str, t: Take, node: &std::sync::Arc<crate::no
     let store = crate::store::counted(crate::store::open_store(to, Some(&node.reaches))?.1, &node.metrics); // (its requests the node's: `Counted`)
     // (a term none holds, or that another one-off writer holds: waited for; a node serving the backup refuses)
     let term = crate::terms::claim_one_off(&store, |t| {
-        ensure!(t.addr.is_empty(), "{to} is served by a node, which can't read a lake in this process's memory: back up somewhere else, or stop that node");
+        ensure!(t.addr.is_empty(), crate::codes::coded("0A000", format!("{to} is served by a node, which can't read a lake in this process's memory: back up somewhere else, or stop that node")));
         Ok(())
     }, node.at(to))
     .await?;
@@ -298,9 +298,9 @@ async fn take_led(lake: &Lake, t: Take, term: u64) -> Result<Value> {
 pub async fn restore(from: &str, to: &str, at: Option<u64>, node: &std::sync::Arc<crate::node_state::NodeState>) -> Result<Value> {
     let (from, to) = (crate::ddl::full(from)?, crate::ddl::full(to)?);
     let reaches = Some(&node.reaches); // (a place another bucket's secret covers: `ext::reach_place`)
-    ensure!(crate::ddl::has_catalog(&from, reaches).await?, "{from} holds no lake");
-    ensure!(!crate::ddl::has_catalog(&to, reaches).await?, "a lake is at {to} already: restore into a new place");
-    ensure!(empty(&to, reaches).await?, "{to} holds other things: restore into a new place (or an empty folder)");
+    ensure!(crate::ddl::has_catalog(&from, reaches).await?, crate::codes::coded("3D000", format!("{from} holds no lake")));
+    ensure!(!crate::ddl::has_catalog(&to, reaches).await?, crate::codes::coded("42P04", format!("a lake is at {to} already: restore into a new place")));
+    ensure!(empty(&to, reaches).await?, crate::codes::coded("55000", format!("{to} holds other things: restore into a new place (or an empty folder)")));
     let take = Take { source: from, pin: String::new(), retention_days: None, restore: true, at, fresh: true }; // (checked empty above)
     let out = Box::pin(crate::write::send(&to, Request::Ddl(Ddl::Backup(take), None, None), node)).await;
     match out {
@@ -376,16 +376,14 @@ pub async fn take(lake: &Lake, t: Take) -> Result<Value> {
     let running = Path::from(format!("{RUNS}/running"));
     let resuming = target.head(&running).await.is_ok();
     match &kept {
-        Some(b) => ensure!(b.source == t.source, "{} is a backup of {}: back {} up somewhere else", lake.url, b.source, t.source),
+        Some(b) => ensure!(b.source == t.source, crate::codes::coded("55000", format!("{} is a backup of {}: back {} up somewhere else", lake.url, b.source, t.source))),
         // (a lake made for this backup holds only what every lake makes of its own, and what a first
         // run stopped half way copied; a lake with anything of its own would lose it. A lake someone
         // made before this run (`pondra serve`, say) holds its own keys and no data, which looks the
         // same: so it is taken only when the place was empty when asked, or a first run left its mark)
         None => ensure!(
-            (t.fresh || resuming) && mine.keys().all(|k| own(k)) && (resuming || target.list(Some(&Path::from("files"))).next().await.is_none()),
-            "a lake that isn't a backup is at {}: back up into a new place",
-            lake.url
-        ),
+            (t.fresh || resuming) && mine.keys().all(|k| own(k)) && (resuming || target.list(Some(&Path::from("files"))).next().await.is_none()), crate::codes::coded("55000", format!("a lake that isn't a backup is at {}: back up into a new place",
+            lake.url))),
     }
     let source = Lake::open(&t.source, false, false, lake.node.clone()).await.with_context(|| format!("opening {}", t.source))?;
     let snap = crate::branch::snapshot(&source, &crate::branch::pin_key(&t.pin), 0).await?;
@@ -455,9 +453,9 @@ pub async fn take(lake: &Lake, t: Take) -> Result<Value> {
 /// RESUME), and it publishes to Delta and Iceberg anew.
 async fn restore_into(lake: &Lake, t: &Take) -> Result<Value> {
     let backup = Lake::open(&t.source, false, false, lake.node.clone()).await.with_context(|| format!("opening {}", t.source))?;
-    let b: Backup = backup.cat.get(KEY).await?.with_context(|| format!("{} is not a backup (BACKUP DATABASE … TO makes one)", t.source))?;
-    let run = b.runs.iter().rev().find(|r| t.at.is_none_or(|at| r.ms <= at)).with_context(|| {
-        format!("{} has no run then: its first kept is {}", t.source, b.runs.first().map(|r| when(r.ms)).unwrap_or_default())
+    let b: Backup = backup.cat.get(KEY).await?.ok_or_else(|| crate::codes::coded("42809", format!("{} is not a backup (BACKUP DATABASE … TO makes one)", t.source)))?;
+    let run = b.runs.iter().rev().find(|r| t.at.is_none_or(|at| r.ms <= at)).ok_or_else(|| {
+        crate::codes::coded("22023", format!("{} has no run then: its first kept is {}", t.source, b.runs.first().map(|r| when(r.ms)).unwrap_or_default()))
     })?;
     let object = backup.store.get(&Path::from(run.catalog.as_str())).await.with_context(|| format!("{} of {}", run.catalog, t.source))?;
     let packed: BTreeMap<String, String> = serde_json::from_slice(&zstd::decode_all(&object.bytes().await?[..])?)?;
