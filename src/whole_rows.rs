@@ -472,8 +472,8 @@ mod tests {
         ("WITH x AS (SELECT a FROM a) SELECT count(*) FROM x", &["3"]),
         ("SELECT count(x.*) FROM a, LATERAL (SELECT a.k + 1 AS q) x", &["3"]),
         // (a schema's table by its last name and by its whole one, beside another of its last name)
-        ("SELECT a.k, count(b.*), count(sales.b.*), count(*) FROM a LEFT JOIN sales.b ON a.k = b.k GROUP BY a.k", &["1|0|0|1", "2|1|1|1", "3|0|0|1"]),
-        ("SELECT count(b.*), count(sales.b.*), count(DISTINCT sales.b.*) FROM a LEFT JOIN b ON a.k = b.k LEFT JOIN sales.b ON a.k = sales.b.k", &["2|1|1"]),
+        ("SELECT a.k, count(b.*) AS one, count(sales.b.*) AS two, count(*) FROM a LEFT JOIN sales.b ON a.k = b.k GROUP BY a.k", &["1|0|0|1", "2|1|1|1", "3|0|0|1"]),
+        ("SELECT count(b.*) AS one, count(sales.b.*) AS two, count(DISTINCT sales.b.*) FROM a LEFT JOIN b ON a.k = b.k LEFT JOIN sales.b ON a.k = sales.b.k", &["2|1|1"]),
         ("SELECT count(b), count(b.*) FROM sales.b FULL JOIN a ON a.k = b.k", &["1|1"]),
     ];
 
