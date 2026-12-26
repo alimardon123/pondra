@@ -1870,6 +1870,109 @@ async fn copy_into_from_two_members_and_through_a_kill_loads_each_file_once() {
     }
 }
 
+/// Small files that read alike are loaded in one commit (ADR-159), on the leader and on a follower, with the rows, the records and the
+/// answers of one load a file. A file that reads otherwise starts the next commit; one with a value its column refuses is named, those before
+/// it are in, and it loads once it is mended.
+#[tokio::test(start_paused = true)]
+async fn small_files_are_loaded_in_one_commit_as_one_by_one() {
+    let dir = std::env::temp_dir().join(format!("pondra-together-{}", uuid::Uuid::new_v4().simple()));
+    let c = Cluster::new(1, 2);
+    c.owned();
+    c.start(0).await.unwrap();
+    c.start(1).await.unwrap();
+    let ask = async |m: usize, sql: &str| c.sql(m, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+    let one = async |sql: &str| rows(&ask(0, sql).await).first().cloned().unwrap_or_default();
+    let write = |rel: &str, text: &str| {
+        let to = dir.join(rel);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(to, text).unwrap();
+    };
+    let columns = "(id BIGINT DEFAULT -1, day DATE, at TIMESTAMP, name VARCHAR, amount DECIMAL(10, 2), ok BOOLEAN, seen TIMESTAMPTZ DEFAULT now())";
+    for i in 0..12 {
+        let row = |k: i64| (i * 10 + k, format!("2024-01-{:02}", 1 + k), format!("2024-01-05 10:00:{:02}", i), format!("0{i}"), format!("{k}.5"), k % 2 == 0);
+        let csv = |sep: &str| (0..i % 4).map(row).map(|(id, d, at, n, a, ok)| [id.to_string(), d, at, n, a, ok.to_string()].join(sep) + "\n").collect::<String>();
+        write(&format!("csv/f{i:02}.csv"), &format!("id,day,at,name,amount,ok\n{}", csv(",")));
+        write(&format!("bare/f{i:02}.csv"), &csv("|"));
+        write(&format!("days/day=2024-02-{:02}/f.csv", 1 + i % 5), "id,name\n1,a\n2,b\n");
+        write(&format!("lines/f{i:02}.csv"), &format!("name,id\nb,{i}\n{}", if i % 4 == 2 { "\"c\nd\",1\n" } else { "" }));
+        // (every fourth without the key that has a DEFAULT; the fifth's times name their zone)
+        let json = (0..3).map(row).map(|(id, d, at, n, a, ok)| {
+            let id = if i % 4 == 3 { String::new() } else { format!("\"id\": {id}, ") };
+            format!("{{{id}\"day\": \"{d}\", \"at\": \"{at}{}\", \"name\": \"{n}\", \"amount\": {a}, \"ok\": {ok}}}\n", if i == 4 { "+02" } else { "" })
+        });
+        write(&format!("json/f{i:02}.json"), &json.collect::<String>());
+        std::fs::create_dir_all(dir.join("parquet")).unwrap();
+        ask(0, &format!("COPY (SELECT CAST({i} AS {}) AS id, 'n{i}' AS name, DATE '2024-03-01' AS day) TO '{}/parquet/f{i:02}.parquet'", if i > 7 { "INT" } else { "BIGINT" }, dir.display())).await;
+    }
+    for (folder, from, options, commits) in [
+        ("csv", "*.csv", "(FORMAT csv, HEADER true)", Some(1)),
+        ("bare", "*.csv", "(FORMAT csv, HEADER false, DELIM '|')", None),
+        ("days", "**/*.csv", "(FORMAT csv, HEADER true)", Some(1)),
+        ("lines", "*.csv", "(FORMAT csv)", Some(1)),
+        ("json", "*.json", "", Some(6)),
+        ("parquet", "*.parquet", "", Some(2)),
+    ] {
+        for m in 0..2 {
+            let t = format!("{folder}{m}");
+            ask(0, &format!("CREATE TABLE {t} {columns}")).await;
+            ask(0, &format!("CREATE TABLE {t}_apart {columns}")).await;
+            c.until("the table is seen", Duration::from_secs(10), || async { count(&c, m, &format!("{t}_apart")).await == Some(0) }).await.unwrap();
+            let loaded = ask(m, &format!("COPY INTO {t} FROM '{}/{folder}/{from}' {options}", dir.display())).await;
+            let answers = loaded["loaded"].as_array().unwrap().clone();
+            let mut apart = vec![];
+            for f in &answers {
+                let one = ask(m, &format!("COPY INTO {t}_apart FROM '{}' {options}", f["file"].as_str().unwrap())).await;
+                apart.extend(one["loaded"].as_array().unwrap().clone());
+            }
+            assert_eq!(answers, apart, "{t}: each file's answer, in the listing's order");
+            assert_eq!(answers.len(), if folder == "days" { 5 } else { 12 }, "{t}");
+            let shown = "id, day, at, name, amount, ok";
+            let differ = one(&format!("SELECT count(*) AS n FROM ((SELECT {shown} FROM {t} EXCEPT ALL SELECT {shown} FROM {t}_apart) UNION ALL (SELECT {shown} FROM {t}_apart EXCEPT ALL SELECT {shown} FROM {t}))")).await;
+            assert_eq!(differ, serde_json::json!({"n": 0}), "{t}: the rows of one load a file");
+            let seen = one(&format!("SELECT count(*) AS n, count(DISTINCT _version) AS v, count(DISTINCT _row_id) AS ids FROM {t}")).await;
+            assert_eq!(seen["n"], loaded["rows"], "{t}: its rows, counted");
+            assert_eq!(seen["ids"], loaded["rows"], "{t}: an id each");
+            match commits {
+                Some(v) => assert_eq!(seen["v"], v, "{t}: its commits"),
+                None => assert!(seen["v"].as_i64().unwrap() < 6, "{t}: few commits, {seen}"),
+            }
+            let records = async |t: &str| rows(&ask(0, &format!("SELECT file, version, rows FROM pondra.loads WHERE name = '{t}' ORDER BY file")).await).to_vec();
+            assert_eq!(records(&t).await, records(&format!("{t}_apart")).await, "{t}: a record for each file");
+            let again = ask(m, &format!("COPY INTO {t} FROM '{}/{folder}/{from}' {options}", dir.display())).await;
+            assert!(again["rows"] == 0 && (again["notice"].is_string() || folder == "bare"), "{t}: each once: {again}"); // (a file of no columns is named each time)
+        }
+    }
+    // (a value refused: the file and its line, as one load a file says it; the files before it are in, and those after it aren't)
+    write("csv/g0.csv", "id,day,at,name,amount,ok\n500,2024-01-01,2024-01-01 00:00:00,a,1,true\n");
+    write("csv/g1.csv", "id,day,at,name,amount,ok\n501,2024-01-01,2024-01-01 00:00:00,a,1,true\nx,2024-01-01,2024-01-01 00:00:00,a,1,true\n");
+    write("csv/g2.csv", "id,day,at,name,amount,ok\n502,2024-01-01,2024-01-01 00:00:00,a,1,true\n");
+    let copy = format!("COPY INTO csv0 FROM '{}/csv/*.csv' (FORMAT csv, HEADER true)", dir.display());
+    let refused = format!("{:#}", c.sql(0, &copy).await.expect_err("a text for a number"));
+    assert!(refused.contains("g1.csv") && refused.contains("line 3"), "{refused}");
+    assert_eq!(one("SELECT min(id) AS a, max(id) AS b FROM csv0 WHERE id >= 500").await, serde_json::json!({"a": 500, "b": 500}));
+    write("csv/g1.csv", "id,day,at,name,amount,ok\n501,2024-01-01,2024-01-01 00:00:00,a,1,true\n");
+    assert_eq!(ask(0, &copy).await["rows"], 2);
+    assert_eq!(one("SELECT count(*) AS n, sum(id) AS s FROM csv0 WHERE id >= 500").await, serde_json::json!({"n": 3, "s": 1503}));
+    // (what a table asks of each load is asked of each file's: a value for an identity that is always made, a parent among the rows of the
+    // files before it, and a view's word of which load a row it left out came with)
+    write("two/a.csv", "id,boss\n2,1\n");
+    write("two/b.csv", "id,boss\n1,\n");
+    for (t, made, code) in [
+        ("always", "(id BIGINT GENERATED ALWAYS AS IDENTITY, boss BIGINT)", "428C9"),
+        ("staff", "(id BIGINT, boss BIGINT, PRIMARY KEY (id) NOT ENFORCED, FOREIGN KEY (boss) REFERENCES staff (id) NOT ENFORCED ON VIOLATION FAIL)", "23503"),
+    ] {
+        ask(0, &format!("CREATE TABLE {t} {made}")).await;
+        let e = c.sql(0, &format!("COPY INTO {t} FROM '{}/two/*.csv'", dir.display())).await.expect_err(t);
+        assert_eq!(crate::codes::of(&e), code, "{t}: {e:#}");
+        assert_eq!(one(&format!("SELECT count(*) AS n FROM {t}")).await, serde_json::json!({"n": 0}), "{t}");
+    }
+    ask(0, "CREATE TABLE seen (id BIGINT, boss BIGINT)").await;
+    ask(0, "CREATE MATERIALIZED VIEW big (CONSTRAINT big CHECK (id > 5) ON VIOLATION DROP ROW) AS SELECT id, boss FROM seen").await;
+    assert_eq!(ask(0, &format!("COPY INTO seen FROM '{}/two/*.csv'", dir.display())).await["rows"], 2);
+    assert_eq!(one("SELECT count(DISTINCT run) AS n FROM pondra.rejects").await, serde_json::json!({"n": 2}), "a run for each file's row left out");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// What member `m` answers `sql` with in session `session`: its JSON, or its status, SQLSTATE and words.
 async fn in_session(c: &Cluster, m: usize, session: &str, sql: &str) -> serde_json::Value {
     match c.ask_with(m, "POST", "/sql", &[("x-pondra-session".to_string(), session.to_string())], sql.as_bytes().to_vec()).await {

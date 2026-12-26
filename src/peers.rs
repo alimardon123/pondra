@@ -90,7 +90,7 @@ fn routes(app: &App) -> Router<App> {
         .route_layer(stoppable.clone())
         .route("/cluster/stop/{name}", post(move |Path(name): Path<String>| async move { Json(stop(&posted, &name)) }))
         .route_layer(middleware::from_fn_with_state(app.clone(), to_leader))
-        .merge(Router::new().route("/cluster/files", post(files)).route("/cluster/commit", post(commit)).route_layer(stoppable))
+        .merge(Router::new().route("/cluster/files", post(files)).route("/cluster/files/together", post(files)).route("/cluster/commit", post(commit)).route_layer(stoppable))
         .route_layer(middleware::from_fn_with_state(app.clone(), its_term));
     Router::new()
         .merge(leader_only)
@@ -533,7 +533,8 @@ fn writers_own(who: &Option<axum::Extension<crate::auth::Principal>>) -> Option<
     who.as_ref().filter(|w| w.role < crate::auth::Role::Admin).map(|w| w.author())
 }
 
-/// Record an INSERT's files (from another node, or a `pondra sql` somewhere else).
+/// Record an INSERT's files (from another node, or a `pondra sql` somewhere else), or several COPY INTO files' (`/cluster/files/together`,
+/// `write::Request::http`).
 async fn files(State(app): State<App>, who: Option<axum::Extension<crate::auth::Principal>>, Wire(mut f): Wire<crate::write::Files>) -> Result<Json<Value>, E> {
     let meta = app.lake.cat.meta(&table_key(f.table())).await?;
     crate::auth::files_from_writer(who.as_deref(), f.table(), meta.as_ref().map(|m| m.folder(f.table())), &f.paths())?; // (a write token's: into its table's folder)

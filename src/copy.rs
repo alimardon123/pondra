@@ -574,12 +574,17 @@ pub struct Entry {
 /// is written after the commit that records its rows, follows the rows' folder through renames,
 /// swaps and drops, and goes with its job mark after the retention window, when a file older than
 /// that isn't loaded again unless FORCE. `harness.py loads`.
+///
+/// Small files that read alike are loaded together (ADR-159, `Loading::together`): read by one plan with a part for each, and recorded in one
+/// commit with each file's mark and record.
 pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap<String, String>, by: &crate::auth::Principal) -> Result<serde_json::Value> {
     let lake = &app.lake;
     if let Some(k) = options.keys().find(|k| !LOAD_KNOWN.contains(&k.as_str())) {
         bail!(crate::codes::coded("22023", format!("COPY INTO has no option {k}: {} (the reader's options, as read_csv takes them)", LOAD_KNOWN.join(", "))));
     }
     let force = options.get("force").is_some_and(|v| !v.eq_ignore_ascii_case("false"));
+    // (a temporary table stands over the lake's of its name, and what is recorded of a file is the lake's table's)
+    ensure!(!crate::temp::tabled(table), crate::codes::coded("0A000", format!("COPY INTO {table}: {table} is a temporary table, and COPY INTO keeps which files a table of the lake has: INSERT INTO {table} SELECT * FROM '…'")));
     let (other, name) = crate::ddl::resolve(lake, table).await?;
     ensure!(other.is_none(), crate::codes::coded("0A000", format!("COPY INTO {table}: a table of an attached lake is loaded by that lake's own node")));
     let Some(meta) = lake.cat.get::<TableMeta>(&table_key(&name)).await? else {
@@ -595,64 +600,29 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
         expire(app, &known).await?; // (the leader keeps the records as far as the retention: the next statement finds them gone)
     }
     let run = force.then(|| uuid::Uuid::new_v4().to_string());
-    let cols = meta.sql_order(); // (SQL's order: a headerless CSV's columns fill them first to last)
-    let table_types: BTreeMap<String, String> = meta.logical_columns().into_iter().collect();
-    let (now, mut loaded) = (now_ms(), vec![]);
-    for p in pieces {
+    let now = now_ms();
+    let left: Vec<Piece> = pieces.into_iter().filter(|p| {
         let done = known.get(&ld_key(&folder, &p.url)).is_some_and(|e| e.version == p.version);
-        let old = p.modified.saturating_add(retention_ms()) < now;
-        if !force && (done || old) {
-            continue;
-        }
-        let (given, mut names) = columns_of(lake, &p.query, positional, &cols, table, &p.url, &by.scope).await?;
-        // A CSV's columns and a JSON file's keys are read as the table's types, so the file is read again with them (none
-        // for a CSV when all_varchar reads every column as text already). A JSON key the sample didn't show is named too.
-        let types = match &p.reader {
-            Some((format, reader)) if format == "csv" && !reader.get("all_varchar").is_some_and(|v| v != "false") => typed_columns(&given, &names, &table_types, crate::set::clock().is_some()),
-            Some((format, _)) if format == "json" => json_columns(&given, &mut names, &cols, &meta, &table_types),
-            _ => vec![],
-        };
-        if names.is_empty() {
-            // (a file with no rows: an empty one, or of blank lines, reads no columns; nothing is written or recorded for it. A JSON
-            // file whose first rows are all `{}` has rows, though none names a column yet: it goes on with the table's)
-            loaded.push(serde_json::json!({"file": shown_file(lake, &p.url), "version": p.version, "rows": 0}));
-            continue;
-        }
-        let decimals: Vec<usize> = given.iter().enumerate().filter(|(_, (c, _))| types.iter().any(|(n, t)| n == c && t.starts_with("DECIMAL"))).map(|(i, _)| i).collect();
-        let query = match &p.reader {
-            Some((format, reader)) if !types.is_empty() => crate::routines::expand(lake, &reader_query(format, &p.url, reader, &types), &by.scope).await?,
-            _ => p.query,
-        };
-        // (the columns whose texts INSERT's cast reads, each with its table column's type)
-        let texts: Vec<(usize, DataType)> = given.iter().zip(&names).enumerate().filter_map(|(i, ((c, inferred), name))| {
-            let text = types.iter().find(|(n, _)| n == c).map_or(inferred.is_string(), |(_, t)| t == "VARCHAR");
-            let to = crate::answer::dtype(table_types.get(name)?).ok()?;
-            (text && !to.is_string()).then_some((i, to))
-        }).collect();
-        let load = Load { folder: folder.clone(), file: p.url.clone(), version: p.version.clone(), run: run.clone() };
-        // (a headerless CSV's columns fill the table's by this node's order, which the leader checks: a node that hadn't seen a
-        // move yet would fill the old one, as an INSERT without a column list would, `log::placed_for`: 11-07 audit M1)
-        let placed = positional.then(|| (name.clone(), meta.placed()));
-        let insert = crate::write::on_node_as(app, Stmt::InsertInto(table.to_string(), names, query.clone()), Some(job_of(&load)), owner(), by);
-        let out = match crate::log::placed_as(placed, insert).await {
-            Ok(out) => out,
-            Err(e) => {
-                let dialect = match &p.shaped {
-                    Some(spec) if crate::codes::of(&e).starts_with("22") => shown_dialect(lake, spec, &by.scope).await, // (a value refused)
-                    _ => p.dialect,
-                };
-                return Err(match refused_text(&e, &texts) {
-                    Some(cell) => {
-                        let place = place_of(lake, &p.url, dialect, Some(cell), &by.scope).await;
-                        crate::codes::coded(crate::codes::of(&e), format!("{} ({place})", crate::codes::words(&e)))
-                    }
-                    None => refused_at(lake, &query, &p.url, dialect, &decimals, e, &by.scope).await,
-                });
+        force || !(done || p.modified.saturating_add(retention_ms()) < now)
+    }).collect();
+    let into = Loading { app, table, cols: meta.sql_order(), table_types: meta.logical_columns().into_iter().collect(), name, meta, folder, positional, run, by };
+    let (mut left, mut loaded, mut joined) = (&left[..], vec![], into.plain().await?);
+    while !left.is_empty() {
+        if let Some(alike) = if joined { into.alike(left).await } else { None } {
+            let (next, rest) = left.split_at(alike.entry.files.len());
+            match into.together(next, alike).await {
+                Ok(answers) => {
+                    loaded.extend(answers);
+                    left = rest;
+                    continue;
+                }
+                // (they may be in: looked for again, each would pass for one loaded before this statement)
+                Err(e) if matches!(crate::codes::of(&e), "40003" | "08006" | "57014") => return Err(e),
+                Err(_) => joined = false, // (one by one from here, which says which file it was)
             }
-        };
-        if let Some(rows) = out["rows"].as_u64() {
-            loaded.push(serde_json::json!({"file": shown_file(lake, &p.url), "version": p.version, "rows": rows}));
         }
+        loaded.extend(into.alone(&left[0]).await?);
+        left = &left[1..];
     }
     let rows: u64 = loaded.iter().map(|l| l["rows"].as_u64().unwrap_or(0)).sum();
     let mut out = serde_json::json!({"rows": rows, "loaded": loaded});
@@ -662,10 +632,210 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
     Ok(out)
 }
 
+/// The most files loaded in one commit (`Loading::together`), the most bytes in one of them, and in all: past them a commit, a plan and a Parquet
+/// file are a small part of a load.
+const FILES: usize = 1_000;
+const FILE_BYTES: u64 = 8 << 20;
+const ALL_BYTES: u64 = 64 << 20;
+
+/// The table a COPY INTO loads its files into, and how.
+struct Loading<'a> {
+    app: &'a App,
+    /// As the statement names it, and as the lake does.
+    table: &'a str,
+    name: String,
+    meta: TableMeta,
+    folder: String,
+    cols: Vec<String>, // (SQL's order: a headerless CSV's columns fill them first to last)
+    table_types: BTreeMap<String, String>,
+    positional: bool,
+    run: Option<String>,
+    by: &'a crate::auth::Principal,
+}
+
+/// How a file is read for its table: its columns with the types its sample gives them, the table's columns they fill, and the types its
+/// reader is told to read some of them as (`reader_query`'s `types`).
+struct Reading {
+    given: Vec<(String, DataType)>,
+    names: Vec<String>,
+    types: Vec<(String, String)>,
+}
+
+impl Reading {
+    /// Its columns, each with the type it is read as (`typed_columns`, `json_columns`: a text, or its table column's).
+    fn read(&self, table_types: &BTreeMap<String, String>) -> Option<Vec<(&str, DataType)>> {
+        self.given.iter().zip(&self.names).map(|((c, inferred), name)| Some((c.as_str(), match self.types.iter().find(|(n, _)| n == c) {
+            None => inferred.clone(),
+            Some((_, t)) if t == "VARCHAR" => DataType::Utf8,
+            Some(_) => crate::answer::dtype(table_types.get(name)?).ok()?,
+        }))).collect()
+    }
+}
+
+impl Loading<'_> {
+    fn job(&self, p: &Piece) -> String { job_of(&Load { folder: self.folder.clone(), file: p.url.clone(), version: p.version.clone(), run: self.run.clone() }) }
+
+    /// (a headerless CSV's columns fill the table's by this node's order, which the leader checks: a node that hadn't seen a
+    /// move yet would fill the old one, as an INSERT without a column list would, `log::placed_for`: 11-07 audit M1)
+    fn placed(&self) -> Option<(String, u64)> { self.positional.then(|| (self.name.clone(), self.meta.placed())) }
+
+    fn answer(&self, p: &Piece, rows: u64) -> serde_json::Value { serde_json::json!({"file": shown_file(&self.app.lake, &p.url), "version": p.version, "rows": rows}) }
+
+    /// How `p`, whose reader gives `given`, is read. A CSV's columns and a JSON file's keys are read as the table's types, so the file is
+    /// read again with them (none for a CSV when all_varchar reads every column as text already). A JSON key the sample didn't show is
+    /// named too. `beside` other files (`together`): each of a CSV's columns is told its type, whatever its own sample gave it, and a time
+    /// is read as text, so files with the same header are read the same way.
+    fn reading(&self, p: &Piece, given: Vec<(String, DataType)>, beside: bool) -> Result<Reading> {
+        let mut names = columns_of(&self.app.lake, &given, self.positional, &self.cols, self.table, &p.url)?;
+        let types = match &p.reader {
+            Some((format, reader)) if format == "csv" && !reader.get("all_varchar").is_some_and(|v| v != "false") => {
+                let sampled = |t: &DataType| if beside { DataType::Null } else { t.clone() };
+                typed_columns(&given.iter().map(|(c, t)| (c.clone(), sampled(t))).collect::<Vec<_>>(), &names, &self.table_types, crate::set::clock().is_some())
+            }
+            Some((format, _)) if format == "json" => json_columns(&given, &mut names, &self.cols, &self.meta, &self.table_types),
+            _ => vec![],
+        };
+        Ok(Reading { names, types, given })
+    }
+
+    /// `p`'s rows as one bulk INSERT, and its answer: None when it was loaded meanwhile.
+    async fn alone(&self, p: &Piece) -> Result<Option<serde_json::Value>> {
+        let (app, lake, table, scope) = (self.app, &self.app.lake, self.table, &self.by.scope);
+        let df = crate::engine::sql(&crate::query::session_for(lake, &p.query, "", None, scope).await?, &p.query).await?;
+        let Reading { names, types, given } = self.reading(p, df.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect(), false)?;
+        if names.is_empty() {
+            // (a file with no rows: an empty one, or of blank lines, reads no columns; nothing is written or recorded for it. A JSON
+            // file whose first rows are all `{}` has rows, though none names a column yet: it goes on with the table's)
+            return Ok(Some(self.answer(p, 0)));
+        }
+        let decimals: Vec<usize> = given.iter().enumerate().filter(|(_, (c, _))| types.iter().any(|(n, t)| n == c && t.starts_with("DECIMAL"))).map(|(i, _)| i).collect();
+        let query = match &p.reader {
+            Some((format, reader)) if !types.is_empty() => crate::routines::expand(lake, &reader_query(format, &[&p.url], reader, &types), scope).await?,
+            _ => p.query.clone(),
+        };
+        // (the columns whose texts INSERT's cast reads, each with its table column's type)
+        let texts: Vec<(usize, DataType)> = given.iter().zip(&names).enumerate().filter_map(|(i, ((c, inferred), name))| {
+            let text = types.iter().find(|(n, _)| n == c).map_or(inferred.is_string(), |(_, t)| t == "VARCHAR");
+            let to = crate::answer::dtype(self.table_types.get(name)?).ok()?;
+            (text && !to.is_string()).then_some((i, to))
+        }).collect();
+        let insert = crate::write::on_node_as(app, Stmt::InsertInto(table.to_string(), names, query.clone()), Some(self.job(p)), owner(), self.by);
+        let out = match crate::log::placed_as(self.placed(), insert).await {
+            Ok(out) => out,
+            Err(e) => {
+                let dialect = match &p.shaped {
+                    Some(spec) if crate::codes::of(&e).starts_with("22") => shown_dialect(lake, spec, scope).await, // (a value refused)
+                    _ => p.dialect.clone(),
+                };
+                return Err(match refused_text(&e, &texts) {
+                    Some(cell) => {
+                        let place = place_of(lake, &p.url, dialect, Some(cell), scope).await;
+                        crate::codes::coded(crate::codes::of(&e), format!("{} ({place})", crate::codes::words(&e)))
+                    }
+                    None => refused_at(lake, &query, &p.url, dialect, &decimals, e, scope).await,
+                });
+            }
+        };
+        Ok(out["rows"].as_u64().map(|rows| self.answer(p, rows)))
+    }
+
+    /// Those of `files`, from the first on, that `together` can load at once: small ones, two or more, that read alike.
+    async fn alike(&self, files: &[Piece]) -> Option<Alike> {
+        let mut bytes = 0;
+        let small = files.iter().take(FILES).take_while(|p| {
+            bytes += p.bytes;
+            p.reader.is_some() && p.bytes <= FILE_BYTES && bytes <= ALL_BYTES
+        }).count();
+        if small < 2 {
+            return None;
+        }
+        // (the second is looked at before more are begun: files that differ one from the next are each read once)
+        let two: Vec<futures::future::BoxFuture<'_, Result<Alike>>> = files[..2].iter().map(|p| self.shown(p)).collect();
+        let more: Vec<futures::future::BoxFuture<'_, Result<Alike>>> = files[2..small].iter().map(|p| self.shown(p)).collect(); // (none begun yet)
+        let mut shown = futures::stream::iter(two).buffered(2).chain(futures::stream::iter(more).buffered(16));
+        let mut all = shown.next().await?.ok().filter(|a| !a.read.names.is_empty() && a.entry.files.len() == 1)?;
+        let as_read = all.read.read(&self.table_types)?;
+        while let Some(Ok(next)) = shown.next().await {
+            let (Some(how), Some(ext)) = (&mut all.entry.ext, &next.entry.ext) else { break };
+            // (`newlines_in_values`, which some files' bytes show and others' don't, says a file isn't to be cut: a part reads each whole)
+            let shape = |s: &crate::ext_names::Spec| s.options.iter().filter(|(k, _)| *k != "newlines_in_values").map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
+            let same = next.read.names == all.read.names && next.read.read(&self.table_types).as_ref() == Some(&as_read) && shape(ext) == shape(how);
+            if !same || next.entry.files.len() != 1 {
+                break;
+            }
+            how.urls.extend(ext.urls.iter().cloned());
+            all.entry.files.extend(next.entry.files);
+        }
+        Some(all).filter(|a| a.entry.files.len() > 1)
+    }
+
+    /// Is the table one that `together` loads into: `plain`, no filter on the rows its writer may insert, and no view over it that names
+    /// the load a row it left out came with?
+    async fn plain(&self) -> Result<bool> {
+        let (lake, name) = (&self.app.lake, &self.name);
+        if !plain(&self.meta, name) || !self.app.members.keeps_records() || self.by.scope.rows(&crate::rights::Privilege::Insert, name).is_some() {
+            return Ok(false);
+        }
+        for v in crate::views::inline(lake).await?.by_source.get(name).into_iter().flatten() {
+            if lake.cat.get::<crate::views::View>(&crate::views::view_key(v)).await?.is_none_or(|v| !v.expect.is_empty()) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `p`, by its listing and its sample (`ext::meta`).
+    fn shown<'p>(&'p self, p: &'p Piece) -> futures::future::BoxFuture<'p, Result<Alike>> {
+        Box::pin(async move {
+            let entry = crate::ext::meta(&self.app.lake, &files_of(&p.query)?, &self.by.scope).await?.context("no files")?;
+            let given = entry.to_columns().into_iter().map(|(c, t)| Ok((c, crate::answer::dtype(&t)?))).collect::<Result<_>>()?;
+            Ok(Alike { read: self.reading(p, given, true)?, entry })
+        })
+    }
+
+    /// `files`, those `alike` found, as one INSERT in one commit (ADR-159, `write::load_together`): each one's answer, in order.
+    async fn together(&self, files: &[Piece], alike: Alike) -> Result<Vec<serde_json::Value>> {
+        let (lake, scope) = (&self.app.lake, &self.by.scope);
+        let (format, reader) = files[0].reader.as_ref().context("no reader")?;
+        let urls: Vec<&str> = files.iter().map(|p| p.url.as_str()).collect();
+        // (their listing is each one's, so their store isn't asked again)
+        crate::ext::keep(&files_of(&crate::routines::expand(lake, &reader_query(format, &urls, reader, &[]), scope).await?)?, &alike.entry);
+        let query = crate::routines::expand(lake, &reader_query(format, &urls, reader, &alike.read.types), scope).await?;
+        let loads: Vec<(String, String)> = files.iter().map(|p| (p.url.clone(), self.job(p))).collect();
+        let each = crate::log::placed_as(self.placed(), crate::write::load_together(self.app, self.table, &self.name, alike.read.names, query, &loads, self.by)).await?;
+        ensure!(each.len() == files.len(), "a file's rows not counted");
+        Ok(files.iter().zip(each).map(|(p, rows)| self.answer(p, rows)).collect())
+    }
+}
+
+/// Is `m`, the table `name`, one whose rows a bulk INSERT writes as files and does no more with: not another engine's, none whose rows go
+/// through its leader, and no check that says which load a row it left out came with, or that a row meets by one of the same load?
+pub(crate) fn plain(m: &TableMeta, name: &str) -> bool {
+    use crate::table_record::OnViolation::Fail;
+    let own = |c: &crate::table_record::Constraint| c.references.as_ref().is_some_and(|(parent, _)| parent == name);
+    m.kept_by().is_none() && !m.enforced() && !m.looked_up && !m.taken_back && m.expect.is_empty() && m.links().all(|c| c.on == Some(Fail) && !own(c))
+}
+
+/// Files a load reads as one table of files (`Loading::alike`): how each of them is read, and all their listings as one, with the options
+/// the first one's bytes show (`file_shape::settled`), which are each one's.
+struct Alike {
+    read: Reading,
+    entry: TableMeta,
+}
+
+/// The one table of files `query` reads.
+fn files_of(query: &str) -> Result<String> {
+    match &crate::ext_names::names(query)[..] {
+        [files] => Ok(files.clone()),
+        _ => bail!("not one read of files"),
+    }
+}
+
 /// One file a load reads: its URL, its version (its e-tag, else size and time), when it last
 /// changed (ms), the query that reads it, expanded, and for a path its reader (format and options), to read it again.
 struct Piece {
     url: String,
+    bytes: u64,
     version: String,
     modified: u64,
     query: String,
@@ -720,7 +890,7 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
     let mut pieces = vec![];
     for (url, o) in listed {
         let query = match (&query_of, from) {
-            (Some((format, reader)), _) => reader_query(format, &url, reader, &[]),
+            (Some((format, reader)), _) => reader_query(format, &[&url], reader, &[]),
             (None, Source::Query(q)) => {
                 let lit = format!("'{}'", spec.urls[0].replace('\'', "''"));
                 ensure!(q.matches(&lit).count() == 1, crate::codes::coded("0A000", format!("COPY INTO (SELECT …): the file reference {lit} must appear once, as written")));
@@ -731,7 +901,7 @@ async fn plan(lake: &Lake, from: &Source, options: &BTreeMap<String, String>, sc
         let query = crate::routines::expand(lake, &query, scope).await?;
         let version = o.e_tag.clone().unwrap_or_else(|| format!("{}-{}", o.size, o.last_modified.timestamp_millis()));
         let shaped = (query_of.is_none() && dialect.is_some()).then(|| crate::ext_names::Spec { urls: vec![url.clone()], ..spec.clone() });
-        pieces.push(Piece { url, version, modified: o.last_modified.timestamp_millis().max(0) as u64, query, reader: query_of.clone(), dialect, shaped });
+        pieces.push(Piece { url, bytes: o.size, version, modified: o.last_modified.timestamp_millis().max(0) as u64, query, reader: query_of.clone(), dialect, shaped });
     }
     Ok((shown, positional, pieces))
 }
@@ -743,9 +913,9 @@ async fn shown_dialect(lake: &Lake, spec: &crate::ext_names::Spec, scope: &crate
     dialect_of(&m.ext?.options)
 }
 
-/// `SELECT * FROM read_csv('file', header => true)`: one file, read as a table's reader reads it, with the columns `types`
-/// names (their file names and types) read as those types.
-fn reader_query(format: &str, file: &str, reader: &BTreeMap<String, String>, types: &[(String, String)]) -> String {
+/// `SELECT * FROM read_csv('file', header => true)`: one file, or several (`['a', 'b']`), read as a table's reader reads them, with the
+/// columns `types` names (their file names and types) read as those types.
+fn reader_query(format: &str, files: &[&str], reader: &BTreeMap<String, String>, types: &[(String, String)]) -> String {
     let args: String = reader.iter().map(|(k, v)| {
         let v = if v == "true" || v == "false" || v.parse::<f64>().is_ok() { v.clone() } else { format!("'{}'", v.replace('\'', "''")) };
         format!(", {k} => {v}")
@@ -754,7 +924,9 @@ fn reader_query(format: &str, file: &str, reader: &BTreeMap<String, String>, typ
         true => String::new(),
         false => format!(", types => {{{}}}", types.iter().map(|(c, t)| format!("'{}': '{t}'", c.replace('\'', "''"))).collect::<Vec<_>>().join(", ")),
     };
-    format!("SELECT * FROM read_{format}('{}'{args}{types})", crate::ext_names::as_url(file).replace('\'', "''"))
+    let files: Vec<String> = files.iter().map(|f| format!("'{}'", crate::ext_names::as_url(f).replace('\'', "''"))).collect();
+    let files = if let [one] = &files[..] { one.clone() } else { format!("[{}]", files.join(", ")) };
+    format!("SELECT * FROM read_{format}({files}{args}{types})")
 }
 
 /// The type a CSV column is read as, when it isn't the one its file's sample gave: the table's, so that each value is read as
@@ -1165,21 +1337,17 @@ impl Cells {
     }
 }
 
-/// The columns a file's query gives, each with its inferred type, and the table's names they load into: by name, or by
-/// position for a headerless CSV. Refused by name: a column the table lacks, with both ways out.
-async fn columns_of(lake: &Lake, query: &str, positional: bool, cols: &[String], table: &str, url: &str, scope: &crate::rights::Scope) -> Result<(Vec<(String, DataType)>, Vec<String>)> {
-    let df = crate::engine::sql(&crate::query::session_for(lake, query, "", None, scope).await?, query).await?;
-    let given: Vec<(String, DataType)> = df.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
+/// The table's names the columns a file gives (`given`) load into: by name, or by position for a headerless CSV. Refused by name: a
+/// column the table lacks, with both ways out.
+fn columns_of(lake: &Lake, given: &[(String, DataType)], positional: bool, cols: &[String], table: &str, url: &str) -> Result<Vec<String>> {
     if positional {
         ensure!(given.len() <= cols.len(), crate::codes::coded("42804", format!("{} has {} columns, {table} has {}", shown_file(lake, url), given.len(), cols.len())));
-        let names = cols[..given.len()].to_vec();
-        return Ok((given, names));
+        return Ok(cols[..given.len()].to_vec());
     }
     if let Some((c, _)) = given.iter().find(|(c, _)| !cols.contains(c)) {
         bail!("{table} has no column {c} (in {}): COPY INTO {table} FROM (SELECT … FROM '…') to choose the columns, or ALTER TABLE {table} ADD COLUMN {c} …", shown_file(lake, url));
     }
-    let names: Vec<String> = given.iter().map(|(c, _)| c.clone()).collect();
-    Ok((given, names))
+    Ok(given.iter().map(|(c, _)| c.clone()).collect())
 }
 
 /// COPY's records in the catalog (`records`).
@@ -1352,8 +1520,8 @@ mod tests {
     #[test]
     fn the_types_go_to_the_reader_as_a_struct() {
         let reader = BTreeMap::from([("header".to_string(), "true".to_string())]);
-        assert_eq!(reader_query("csv", "/x/a.csv", &reader, &[]), "SELECT * FROM read_csv('/x/a.csv', header => true)");
-        assert_eq!(reader_query("csv", "/x/a.csv", &reader, &[("zip".to_string(), "VARCHAR".to_string())]), "SELECT * FROM read_csv('/x/a.csv', header => true, types => {'zip': 'VARCHAR'})");
+        assert_eq!(reader_query("csv", &["/x/a.csv"], &reader, &[]), "SELECT * FROM read_csv('/x/a.csv', header => true)");
+        assert_eq!(reader_query("csv", &["/x/a.csv"], &reader, &[("zip".to_string(), "VARCHAR".to_string())]), "SELECT * FROM read_csv('/x/a.csv', header => true, types => {'zip': 'VARCHAR'})");
     }
 
     /// The line a cell starts on, as the bytes arrive in pieces of `size` bytes.

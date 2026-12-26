@@ -848,7 +848,7 @@ pub(crate) fn gathered(lake: &Lake, table: &str, shares: Vec<Result<crate::write
         }
     };
     let columns = wrote.first().map(|w| w.columns.clone()).unwrap_or_default();
-    Ok(crate::write::Written { columns, files: wrote.into_iter().flat_map(|w| w.files).collect(), checked, of: of.into_iter().next() })
+    Ok(crate::write::Written { columns, files: wrote.into_iter().flat_map(|w| w.files).collect(), checked, of: of.into_iter().next(), loads: vec![] })
 }
 
 tokio::task_local! {
@@ -4486,7 +4486,7 @@ mod tests {
         };
         let columns = |t: &str| vec![("i".to_string(), t.to_string())];
         let failed = ["t/a.parquet", "t/b.parquet"];
-        let wrote = |columns: Vec<(String, String)>, files: Vec<DataFile>| crate::write::Written { columns, files, checked: Default::default(), of: None };
+        let wrote = |columns: Vec<(String, String)>, files: Vec<DataFile>| crate::write::Written { columns, files, checked: Default::default(), of: None, loads: vec![] };
         let shares = vec![Ok(wrote(columns("Int64"), vec![put(failed[0]).await])), Err(anyhow::anyhow!("a node stopped")), Ok(wrote(columns("Int64"), vec![put(failed[1]).await]))];
         assert!(gathered(&lake, "t", shares).is_err_and(|e| e.to_string() == "a node stopped"), "the failed share's error");
         assert!(settled(&failed, 0).await, "the other shares' files are deleted: {} left", there(&failed).await);

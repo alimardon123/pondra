@@ -1746,8 +1746,9 @@ impl Pruned {
         }
     }
 
-    /// Any other table's rows, planned as a query of their own: the statement's still, by what its scans found held (`seen`).
-    async fn planned(&self, meta: &TableMeta, range: Option<Expr>, projection: &[usize], upto: Option<u64>, scope: &crate::rights::Scope, seen: Option<Arc<crate::hot::Seen>>) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+    /// Any other table's rows, planned as a query of their own: the statement's still (`asked`, its session's), by what its scans found
+    /// held (`hot::Seen`), and with a part for each of its files where it wants them apart (`file_parts::Apart`).
+    async fn planned(&self, meta: &TableMeta, range: Option<Expr>, projection: &[usize], upto: Option<u64>, scope: &crate::rights::Scope, asked: &datafusion::prelude::SessionConfig) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         let e = |e: anyhow::Error| datafusion::error::DataFusionError::External(e.into());
         let ctx = self.lake.session();
         // (a share of its files by range: given to the reader of its files, `scan::Ranges`)
@@ -1756,8 +1757,11 @@ impl Pruned {
             ctx.state_ref().write().config_mut().set_extension(r.clone());
         }
         ctx.state_ref().write().config_mut().set_extension(self.sized().1); // (`known_in`)
-        if let Some(seen) = seen {
+        if let Some(seen) = asked.get_extension::<crate::hot::Seen>() {
             ctx.state_ref().write().config_mut().set_extension(seen);
+        }
+        if let Some(files) = asked.get_extension::<crate::file_parts::Apart>() {
+            crate::file_parts::apart(&ctx, *files);
         }
         if meta.changed {
             // (the query this scan is part of may still swap the anti-join's sides: DataFusion
@@ -1829,7 +1833,7 @@ impl TableProvider for Pruned {
             }
             false => {
                 let meta = { let mut entry = (*self.meta).clone(); entry.files = files; entry.sealed = None; entry.changed = changed; entry };
-                self.planned(&meta, range, projection.unwrap_or(&all), upto, &self.scope, state.config().get_extension::<crate::hot::Seen>()).await?
+                self.planned(&meta, range, projection.unwrap_or(&all), upto, &self.scope, state.config()).await?
             }
         };
         let Some((rows, _)) = self.share else { return Ok(plan) };
