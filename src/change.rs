@@ -816,7 +816,7 @@ fn run_locked<'a>(lake: &'a Lake, seq: &'a Sequencer, sql: &'a str, parsed: Opti
 
 /// `run_locked`'s body, as its box polls it: the change, worked out once more where a door's rows came into its table meanwhile.
 async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>) -> Result<Value> {
-    let tables = match run_once(lake, seq, sql, parsed, job, scope, by).await {
+    let tables = match run_once(lake, seq, sql, parsed, job, scope, by, false).await {
         Err(e) => [e.downcast::<Overtaken>()?.0],
         done => return done,
     };
@@ -825,7 +825,7 @@ async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option
     // appends to it as this waits for them would wait for this)
     let _gate = crate::locks::close(lake, &tables).await?;
     let _paused = seq.pause(&tables).await?;
-    run_once(lake, seq, sql, None, job, scope, by).await.map_err(|e| match e.downcast::<Overtaken>() {
+    run_once(lake, seq, sql, None, job, scope, by, true).await.map_err(|e| match e.downcast::<Overtaken>() {
         Ok(again) => crate::codes::coded("40001", again.to_string()),
         Err(e) => e,
     })
@@ -842,8 +842,10 @@ impl std::fmt::Display for Overtaken {
 
 impl std::error::Error for Overtaken {}
 
-/// `run_locked`'s change, worked out and written once. `Overtaken`: neither.
-async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>) -> Result<Value> {
+/// `run_locked`'s change, worked out and written once. `Overtaken`: neither. `closed`: whoever calls it holds its table's gate, which
+/// isn't closed again (a second closer waits for the appenders that came before it, and they for the first).
+#[allow(clippy::too_many_arguments)]
+async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>, closed: bool) -> Result<Value> {
     // (`write::parse` reads the text alone, no lake: a parse made before the lock is the one made under it)
     let stmt = match parsed {
         Some(stmt) => stmt,
@@ -874,7 +876,10 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     let append = meta.key.is_empty();
     ensure!(meta.ids || !append, crate::codes::coded("0A000", format!("{table} was made before Pondra 0.19, and its rows have no row ids, which UPDATE, DELETE and MERGE need: copy it once (CREATE TABLE t2 AS SELECT * FROM {table}) and change the copy")));
     // (ADR-067 §7: autocommitted appends to this table land before this change reads it, or after it: never between)
-    let _gate = crate::locks::close(lake, std::slice::from_ref(&table)).await?;
+    let _gate = match closed {
+        true => None,
+        false => Some(crate::locks::close(lake, std::slice::from_ref(&table)).await?),
+    };
     let upto = lake.visible(); // (one snapshot for every query below: the lock keeps its files)
     // (one key's row, or a few keys': no planning, ADR-036 §6)
     let point = match crate::txn::point_change(lake, &table, &stored, &stmt, scope) {
