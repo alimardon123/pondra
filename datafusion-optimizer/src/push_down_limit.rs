@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! [`PushDownLimit`] pushes `LIMIT` earlier in the query plan
 
@@ -82,7 +83,9 @@ impl OptimizerRule for PushDownLimit {
             });
 
             // recursively reapply the rule on the new plan
-            return self.rewrite(plan, config);
+            let mut one = self.rewrite(plan, config)?;
+            one.transformed = true;
+            return Ok(one);
         }
 
         // no fetch to push, so return the original plan
@@ -90,7 +93,7 @@ impl OptimizerRule for PushDownLimit {
             return Ok(Transformed::no(LogicalPlan::Limit(limit)));
         };
 
-        match Arc::unwrap_or_clone(limit.input) {
+        match Arc::unwrap_or_clone(std::mem::take(&mut limit.input)) {
             LogicalPlan::TableScan(mut scan) => {
                 let rows_needed = if fetch != 0 { fetch + skip } else { 0 };
                 let new_fetch = scan
@@ -98,7 +101,7 @@ impl OptimizerRule for PushDownLimit {
                     .map(|x| min(x, rows_needed))
                     .or(Some(rows_needed));
                 if new_fetch == scan.fetch {
-                    original_limit(skip, fetch, LogicalPlan::TableScan(scan))
+                    original_limit(limit, LogicalPlan::TableScan(scan))
                 } else {
                     // push limit into the table scan itself
                     scan.fetch = scan
@@ -118,10 +121,13 @@ impl OptimizerRule for PushDownLimit {
                 transformed_limit(skip, fetch, LogicalPlan::Union(union))
             }
 
-            LogicalPlan::Join(join) => Ok(push_down_join(join, fetch + skip)
-                .update_data(|join| {
-                    make_limit(skip, fetch, Arc::new(LogicalPlan::Join(join)))
-                })),
+            LogicalPlan::Join(join) => {
+                let join = push_down_join(join, fetch + skip);
+                match join.transformed {
+                    true => transformed_limit(skip, fetch, LogicalPlan::Join(join.data)),
+                    false => original_limit(limit, LogicalPlan::Join(join.data)),
+                }
+            }
 
             LogicalPlan::Sort(mut sort) => {
                 let new_fetch = {
@@ -130,12 +136,17 @@ impl OptimizerRule for PushDownLimit {
                 };
                 if new_fetch == sort.fetch {
                     if skip > 0 {
-                        original_limit(skip, fetch, LogicalPlan::Sort(sort))
+                        original_limit(limit, LogicalPlan::Sort(sort))
                     } else {
                         Ok(Transformed::yes(LogicalPlan::Sort(sort)))
                     }
                 } else {
                     sort.fetch = new_fetch;
+                    if skip == 0 {
+                        // The sort stops by itself: the limit goes now, not in a pass of
+                        // every rule made for it
+                        return Ok(Transformed::yes(LogicalPlan::Sort(sort)));
+                    }
                     limit.input = Arc::new(LogicalPlan::Sort(sort));
                     Ok(Transformed::yes(LogicalPlan::Limit(limit)))
                 }
@@ -177,7 +188,7 @@ impl OptimizerRule for PushDownLimit {
 
                 transformed_limit(skip, fetch, new_extension)
             }
-            input => original_limit(skip, fetch, input),
+            input => original_limit(limit, input),
         }
     }
 
@@ -219,13 +230,13 @@ fn make_arc_limit(
     Arc::new(make_limit(skip, fetch, input))
 }
 
-/// Returns the original limit (non transformed)
+/// Returns the original limit over its input again (non transformed)
 fn original_limit(
-    skip: usize,
-    fetch: usize,
+    mut limit: Limit,
     input: LogicalPlan,
 ) -> Result<Transformed<LogicalPlan>> {
-    Ok(Transformed::no(make_limit(skip, fetch, Arc::new(input))))
+    limit.input = Arc::new(input);
+    Ok(Transformed::no(LogicalPlan::Limit(limit)))
 }
 
 /// Returns the a transformed limit
@@ -634,13 +645,12 @@ mod test {
             .limit(0, Some(10))?
             .build()?;
 
-        // Should push down limit to sort
+        // The limit goes into the sort, and nothing is left of it above
         assert_optimized_plan_equal!(
             plan,
             @r"
-        Limit: skip=0, fetch=10
-          Sort: test.a ASC NULLS LAST, fetch=10
-            TableScan: test
+        Sort: test.a ASC NULLS LAST, fetch=10
+          TableScan: test
         "
         )
     }
