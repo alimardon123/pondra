@@ -5,7 +5,7 @@
 //!
 //! It costs no query anything to speak of: the values worked out for tables are at most one for each `PAID` rows met, and one for
 //! two rows that were looked up, never more than `MOST` in a table, and none for what takes less than a look-up does (`+`, `abs`),
-//! which the first batches' clock tells. A value that no row has may be refused (`10 / (k - 5)` at 5): then each row's is worked out, as before.
+//! which the first batches' clock tells; and a column whose values lie far apart is asked ever more seldom (`MISSED`). A value that no row has may be refused (`10 / (k - 5)` at 5): then each row's is worked out, as before.
 use crate::checked::{Fast, Negated};
 use datafusion::arrow::array::{Array, ArrayRef, ArrowPrimitiveType, AsArray, PrimitiveArray, UInt32Array};
 use datafusion::arrow::compute::{max, min, take};
@@ -19,6 +19,7 @@ use datafusion::logical_expr::{ColumnarValue, Volatility};
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr, Literal, NotExpr, TryCastExpr};
 use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::physical_plan::PhysicalExpr;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// The most values a table holds: past this a look-up leaves the processor's own caches.
@@ -27,7 +28,8 @@ const MOST: i64 = 1 << 16;
 const PAID: usize = 32;
 /// A batch of fewer rows is worked out row by row.
 const FEW: usize = 512;
-/// The batches not looked up, one after another, after which only one in as many is asked: a column whose values lie far apart.
+/// The batches not looked up, one after another, that are all asked: after them the sixteenth, the thirty-second, and so on. (Some
+/// at once, since each core has its own.)
 const MISSED: u32 = 8;
 /// The batches looked up whose quickest says whether it is worth it (one may have waited for the processor).
 const JUDGED: u32 = 4;
@@ -65,6 +67,8 @@ struct PerValue {
     /// The column, and `e` over that column alone.
     column: usize,
     over: Arc<dyn PhysicalExpr>,
+    /// No table: a look-up takes longer than working a row out, or a value no row has is refused.
+    off: AtomicBool,
     met: Mutex<Met>,
 }
 
@@ -75,15 +79,13 @@ struct Met {
     rows: usize,
     found: usize,
     made: usize,
-    /// The batches not looked up since the last that was.
+    /// The batches since the last that was looked up.
     missed: u32,
     /// The nanoseconds a row took worked out row by row; None before the first batch.
     each: Option<f64>,
     /// How many batches were looked up, and the least nanoseconds a row took of it.
     looks: u32,
     look: f64,
-    /// No table: a look-up takes longer than working a row out, or a value no row has is refused.
-    off: bool,
     table: Option<Arc<Table>>,
 }
 
@@ -171,21 +173,22 @@ impl PerValue {
                 None => Transformed::no(x),
             })
         });
-        Some(PerValue { e: Arc::clone(e), column: column.index(), over: over.ok()?.data, met: Mutex::default() })
+        Some(PerValue { e: Arc::clone(e), column: column.index(), over: over.ok()?.data, off: AtomicBool::new(false), met: Mutex::default() })
+    }
+
+    /// Notes a batch of `rows`, and says whether it is one to ask of (`looked_up`), or whose work the clock is to take.
+    fn asked(&self, rows: usize) -> bool {
+        self.met.lock().is_ok_and(|mut met| {
+            met.rows += rows;
+            met.missed += 1;
+            met.missed <= MISSED || met.missed.is_power_of_two()
+        })
     }
 
     /// The answers for the rows of `batch`, looked up; None where they are to be worked out row by row.
     fn looked_up(&self, batch: &RecordBatch) -> Option<ArrayRef> {
         let a = batch.column(self.column);
-        let mut met = self.met.lock().ok()?;
-        met.rows += a.len();
-        let each = met.each.filter(|_| !met.off)?;
-        met.missed += 1;
-        if met.missed > MISSED && met.missed % MISSED != 0 {
-            return None;
-        }
-        // (the other cores' batches don't wait for this one's)
-        drop(met);
+        let each = self.met.lock().ok()?.each?; // (the other cores' batches don't wait for this one's)
         let start = crate::clock::now();
         let (least, greatest) = bounds(a)?;
         let (table, judged) = {
@@ -200,7 +203,7 @@ impl PerValue {
                     let (first, last) = both.into_iter().chain([(least, greatest)]).find(|b| met.made + many(b) <= paid)?;
                     met.made += many(&(first, last));
                     let Some(answers) = self.answers(a.data_type(), first, last) else {
-                        met.off = true;
+                        self.off.store(true, Relaxed);
                         return None;
                     };
                     met.table.insert(Arc::new(Table { first, answers })).clone()
@@ -216,7 +219,9 @@ impl PerValue {
             let mut met = self.met.lock().ok()?;
             met.look = if met.looks == 0 { took } else { met.look.min(took) };
             met.looks += 1;
-            met.off |= met.looks == JUDGED && met.look > each;
+            if met.looks == JUDGED && met.look > each {
+                self.off.store(true, Relaxed);
+            }
         }
         Some(found)
     }
@@ -246,7 +251,7 @@ impl PhysicalExpr for PerValue {
     fn nullable(&self, schema: &Schema) -> Result<bool> { self.e.nullable(schema) }
     fn return_field(&self, schema: &Schema) -> Result<FieldRef> { self.e.return_field(schema) }
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
-        if batch.num_rows() < FEW {
+        if batch.num_rows() < FEW || self.off.load(Relaxed) || !self.asked(batch.num_rows()) {
             return self.e.evaluate(batch);
         }
         if let Some(found) = self.looked_up(batch) {
