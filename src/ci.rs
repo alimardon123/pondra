@@ -158,7 +158,11 @@ pub async fn init(at: &Where, opts: &Opts) -> Result<()> {
     if prod_approves(&toml) {
         say(&format!("✓ prod's plan is approved in Pondra (GRANT APPROVE ON DATABASE {} TO …), so GitHub asks nobody\n", database_of(&toml, "prod")));
     }
-    let mut run = Run { rotate: opts.rotate, tokens: Tokens::default(), waiting: vec![], before: vec![], said: vec![] };
+    let mut run = Run { rotate: opts.rotate, tokens: Tokens::default(), waiting: vec![], before: vec![], said: vec![], granted: vec![] };
+    run.granted = match pr_schemas(at, &toml, dir).await {
+        Ok(g) => g,
+        Err(e) => return Err(e.context("the schemas a pull request may clone weren't worked out (nothing is changed)")),
+    };
     if let Err(e) = ci_users(at, &toml, &mut run).await {
         // (the tokens made before the failure are printed, not lost: a token made is never dropped without being shown)
         shown(&run.tokens, &toml, matches!(host, Host::GitHub(_)));
@@ -361,6 +365,71 @@ struct Run {
     waiting: Vec<Waiting>,
     before: Vec<String>,
     said: Vec<String>,
+    granted: Vec<String>, // (the schemas a pull request's clone may take: `pr_schemas`)
+}
+
+/// The schemas CI may clone for a pull request (C), sorted: those the project's SQL names that the base has, and `public` always
+/// (every author of a pull request may read them). Named but not granted: a schema the base lacks, which a pull request that
+/// uses it fails on. A view or materialized view in a granted schema that reads one outside the set is named too: it fails in a
+/// pull request, and naming the grant is how to allow it (its rows would be the other schema's).
+async fn pr_schemas(at: &Where, toml: &Toml, dir: &Path) -> Result<Vec<String>> {
+    let base = base_of(toml, BRANCH).unwrap_or_else(|| "prod".into());
+    let home = node(at, toml, &base).await?;
+    let there: Vec<String> = home.sql("SHOW SCHEMAS").await?.as_array().map(|r| r.iter().filter_map(|x| x["name"].as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let files: Vec<(String, String)> = crate::project::files(dir)?.into_iter().filter(|(p, _)| p.ends_with(".sql")).collect();
+    let named = crate::apply::named_in(&files)?;
+    let user = ci_user_of(toml, "pr")?;
+    let mut granted: std::collections::BTreeSet<String> = named.iter().filter(|n| there.contains(n)).cloned().collect();
+    granted.insert(crate::text::PUBLIC.to_string());
+    let not_made: Vec<&String> = named.iter().filter(|n| !there.contains(n) && n.as_str() != crate::text::PUBLIC).collect();
+    if !not_made.is_empty() {
+        say(&format!("• {} named by the project, but {base} has no such schema: not granted to {user}, so a pull request that uses {} fails (make it in {base}, then ci init again)\n", list(&not_made.iter().map(|s| s.to_string()).collect::<Vec<_>>()), if not_made.len() == 1 { "it" } else { "them" }));
+    }
+    // (a view of the base's, in a schema granted, that reads one outside the set: the base's own, not a file's, since a project's
+    // files name every schema they read, so `granted` holds it already)
+    for o in home.get("/objects").await?["objects"].as_array().cloned().unwrap_or_default() {
+        let (kind, schema, name, sql) = (o["kind"].as_str().unwrap_or_default(), o["schema"].as_str().unwrap_or_default(), o["name"].as_str().unwrap_or_default(), o["sql"].as_str().unwrap_or_default());
+        if !(kind == "view" || kind == "materialized view") || !granted.contains(schema) {
+            continue;
+        }
+        let reads: Vec<String> = crate::apply::named_in(&[(name.to_string(), sql.to_string())])?.into_iter().filter(|s| !granted.contains(s) && there.contains(s)).collect();
+        for s in reads {
+            say(&format!("• {schema}.{name} reads {s}, which CI may not clone: it fails in pull requests. To allow it: GRANT CLONE ON SCHEMA {s} TO {user} (run on {base})\n"));
+        }
+    }
+    Ok(granted.into_iter().collect())
+}
+
+/// A list of names as prose: `a`, `a and b`, `a, b and c`.
+fn list(names: &[String]) -> String {
+    match names.len() {
+        0 => String::new(),
+        1 => names[0].clone(),
+        n => format!("{} and {}", names[..n - 1].join(", "), names[n - 1]),
+    }
+}
+
+/// CI's clone of the base's schemas for `user` (C) on `node`, the base's server: each granted schema's CLONE, the new ones first,
+/// then the REVOKEs of what it held and may not any more: a schema that is gone too (REVOKE takes one that is gone, and a
+/// schema made again under that name would otherwise be readable), and CLONE ON DATABASE, which a pull request may not hold
+/// here. A branch made before keeps what it had (said).
+async fn grant_clones(node: &Node, db: &str, user: &str, granted: &[String]) -> Result<()> {
+    let held = node.sql(&format!("SELECT on_kind, on_name FROM pondra.grants WHERE grantee = '{user}' AND privilege = 'CLONE'")).await?;
+    let rows = held.as_array().cloned().unwrap_or_default();
+    let whole = rows.iter().any(|r| r["on_kind"] == "database");
+    let held_schemas: Vec<String> = rows.iter().filter(|r| r["on_kind"] == "schema").filter_map(|r| r["on_name"].as_str().map(str::to_string)).collect();
+    for s in granted.iter().filter(|s| !held_schemas.contains(s)) {
+        node.sql(&format!("GRANT CLONE ON SCHEMA {} TO {user}", crate::objects::ident(s))).await?;
+    }
+    for s in held_schemas.iter().filter(|s| !granted.contains(s)) {
+        node.sql(&format!("REVOKE CLONE ON SCHEMA {} FROM {user}", crate::objects::ident(s))).await?;
+    }
+    if whole {
+        node.sql(&format!("REVOKE CLONE ON DATABASE {db} FROM {user}")).await?;
+        say(&format!("• open pull requests' databases keep all of {db} until they are made again\n"));
+    }
+    say(&format!("✓ {user} may clone {} (public always, all of it): every author of a pull request may read them\n", list(granted)));
+    Ok(())
 }
 
 /// What a stage's user came to on its server: the token made (None: kept), or the server doesn't attach its base yet.
@@ -425,7 +494,7 @@ async fn ci_users(at: &Where, toml: &Toml, run: &mut Run) -> Result<()> {
     }
     say(&format!("✓ users: {}\n", run.said.join(", ")));
     for w in &run.waiting {
-        link(at, toml, w).await?;
+        link(at, toml, w, &run.granted).await?;
     }
     // (the old names: a database of theirs is theirs until someone drops it, and the names still sign in)
     let mut old = std::mem::take(&mut run.before);
@@ -492,7 +561,15 @@ async fn ci_on(at: &Where, toml: &Toml, env: &str, user: &str, run: &mut Run) ->
     }
     let token = ci_user(&n, user, run.rotate).await?;
     if let Some(b) = &base {
-        n.sql(&format!("GRANT CLONE ON DATABASE {} TO {user}", database_of(toml, b))).await?;
+        let across = server_of(toml, env).is_some_and(|s| server_of(toml, b).as_deref() != Some(s.as_str()));
+        match env == BRANCH && !across {
+            // (a pull request's clone takes the schemas its project names, not all of the base: `grant_clones`)
+            true => grant_clones(&n, &database_of(toml, b), user, &run.granted).await?,
+            // (on the branches' server, across from the base: CLONE ON DATABASE there means all the link may, `link`)
+            false => {
+                n.sql(&format!("GRANT CLONE ON DATABASE {} TO {user}", database_of(toml, b))).await?;
+            }
+        }
     }
     let db = database_of(toml, env);
     if env != BRANCH && location(&n, &db).await?.is_some() {
@@ -560,12 +637,16 @@ fn link_user(server: &str) -> String {
 /// Step 4: for a server that doesn't attach its base as it is yet, the statements that attach it, with a token of
 /// that server's own link user (CLONE on the base) that lets its branches clone it. The token is printed here, and only
 /// here. prod_read carries an S3-compatible store's ENDPOINT and URL_STYLE (MinIO, Ceph), to fill in or leave out (T10).
-async fn link(at: &Where, toml: &Toml, w: &Waiting) -> Result<()> {
+async fn link(at: &Where, toml: &Toml, w: &Waiting, granted: &[String]) -> Result<()> {
     let home = node(at, toml, &w.base).await?;
     let db = database_of(toml, &w.base);
     let user = link_user(&w.server);
     let token = ci_user(&home, &user, true).await?.context("a link's token is always made")?;
-    home.sql(&format!("GRANT CLONE ON DATABASE {db} TO {user}")).await?;
+    // (the link's schemas are added to, never revoked: other projects on this server use the same link. Not CLONE ON DATABASE:
+    // the branches' server's pull requests may clone only what this link may, `grant_clones`)
+    for s in granted {
+        home.sql(&format!("GRANT CLONE ON SCHEMA {} TO {user}", crate::objects::ident(s))).await?;
+    }
     let location = location(&home, &db).await?.with_context(|| format!("{db}'s location on {}", home.base))?;
     let base = &home.base; // (the base's own address: its database's URL on its server)
     let (read, linked) = (format!("{db}_read"), format!("{db}_link"));

@@ -759,9 +759,11 @@ def project_check(bin, work, port, checks):
     checks["pondra ci init: prod is protected in pondra.toml, under [env.prod]"] = \
         tomllib.loads(open(os.path.join(proj, "pondra.toml")).read()).get("env", {}).get("prod", {}).get("protected") is True
     granted = [(g, p.upper(), k, n) for g, p, k, n in rows("prod", "SELECT grantee, privilege, on_kind, on_name FROM pondra.grants")]
-    checks["pondra ci init: ci_pr_sales, ci_test_sales and ci_prod_sales made on prod, with CLONE, CLONE and APPLY on prod (pondra.grants)"] = \
-        ("ci_pr_sales", "CLONE", "database", "prod") in granted and ("ci_test_sales", "CLONE", "database", "prod") in granted \
-        and ("ci_prod_sales", "APPLY", "database", "prod") in granted
+    # (ci_pr_sales may clone the schemas the project names, on prod, where its branches are made: CLONE ON SCHEMA, not the database, C)
+    checks["pondra ci init: ci_pr_sales, ci_test_sales and ci_prod_sales made on prod: CLONE on the schemas the project names for ci_pr_sales (not the database), CLONE on the database for test's, and APPLY for prod's (pondra.grants)"] = \
+        ("ci_pr_sales", "CLONE", "schema", "sales") in granted and ("ci_pr_sales", "CLONE", "schema", "public") in granted \
+        and ("ci_pr_sales", "CLONE", "database", "prod") not in granted \
+        and ("ci_test_sales", "CLONE", "database", "prod") in granted and ("ci_prod_sales", "APPLY", "database", "prod") in granted
     dev_tok = given("secret", "set", "PONDRA_DEV_TOKEN_SALES")
     # (where a pull request could read it, a repository secret, before 12-03: the checks below run with it then, to fail)
     test_tok = given("secret", "set", "PONDRA_TEST_TOKEN", "--env", "sales-test") or given("secret", "set", "PONDRA_TEST_TOKEN")
@@ -1044,6 +1046,106 @@ def project_check(bin, work, port, checks):
     return checks
 
 
+def limited_ci_check(bin, work, port, checks):
+    """A pull request's database is limited to the schemas its project names (`ci init`'s grants, `apply::schemas_named`):
+    CI's user is granted CLONE on those and public; a schema a clone lacks refuses an apply that names it, by name; a schema
+    the files stop naming is taken back (REVOKE); a view of the base in a granted schema that reads one outside the set is
+    named by ci init; and the export a pull request's token gets (`export_here`) shows the granted schemas' objects only."""
+    root = os.path.join(work, "limited")
+    lakes, proj = os.path.join(root, "lakes"), os.path.join(root, "sales")
+    os.makedirs(lakes)
+    subprocess.run([bin, "sql", "--dir", os.path.join(lakes, "prod"), "CREATE SCHEMA scratch"], check=True, capture_output=True)
+    log = open(os.path.join(root, "server.log"), "w")
+    server = subprocess.Popen([bin, "serve", "--lakes", lakes, "--addr", f"127.0.0.1:{port}", "--pg", f"127.0.0.1:{port + 1}"], stdout=log, stderr=log)
+    base = f"http://127.0.0.1:{port}"
+    env = {**os.environ, "PONDRA_HOME": os.path.join(root, "home"), "GIT_CONFIG_GLOBAL": os.devnull}
+    env.pop("PONDRA_ENV", None)
+    signed = {}
+
+    def call(method, path, body=None):
+        data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
+        req = urllib.request.Request(base + path, data=data, method=method, headers={"content-type": "application/json", **signed})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                text = r.read()
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(e.read().decode())
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def q(db, sql):
+        return call("POST", f"/db/{db}/sql", {"sql": sql})
+
+    def rows(db, sql):
+        return [tuple(r.values()) for r in q(db, sql)]
+
+    def pondra(*args, ok=True, cwd=proj):
+        r = subprocess.run([bin, *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=300)
+        if ok is not None and (r.returncode == 0) != ok:
+            raise RuntimeError(f"pondra {' '.join(args)}: exit {r.returncode}\n{r.stdout}{r.stderr}")
+        return r.stdout + r.stderr
+
+    try:
+        deadline = time.time() + 30
+        while True:
+            try:
+                call("GET", "/databases")
+                break
+            except Exception:
+                if time.time() > deadline:
+                    raise
+                time.sleep(0.3)
+        q("prod", "CREATE USER root SUPERUSER")
+        root_token = q("prod", "CREATE TOKEN cli FOR USER root")["token"]
+        signed["Authorization"] = f"Bearer {root_token}"
+        for sql in ["CREATE SCHEMA sales", "CREATE TABLE sales.orders (id BIGINT, amount DOUBLE)", "INSERT INTO sales.orders VALUES (1, 1.5)",
+                    "CREATE SCHEMA hr", "CREATE TABLE hr.pay (id BIGINT, note VARCHAR)", "INSERT INTO hr.pay VALUES (1, 'HRMARK')"]:
+            q("prod", sql)
+        os.makedirs(proj)
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=proj, env=env, check=True)
+        pondra("init")
+        put(proj, "pondra.toml", f'[project]\nname = "sales"\nserver = "{base}"\n\n[env.prod]\nvalues = {{ big = 100 }}\n\n[env.tlim]\nclone = "prod"\n')
+        pondra("login", "--token", root_token)
+        put(proj, "objects/sales/orders.sql", "CREATE TABLE sales.orders (id BIGINT, amount DOUBLE);\n")
+        put(proj, "objects/hr/pay.sql", "CREATE TABLE hr.pay (id BIGINT, note VARCHAR);\n")
+
+        def pr_grants():
+            return sorted(r[0] for r in rows("prod", "SELECT on_name FROM pondra.grants WHERE grantee = 'ci_pr_sales' AND privilege = 'CLONE' AND on_kind = 'schema'"))
+
+        def whole_database():
+            return rows("prod", "SELECT count(*) FROM pondra.grants WHERE grantee = 'ci_pr_sales' AND privilege = 'CLONE' AND on_kind = 'database'") != [(0,)]
+
+        out = pondra("ci", "init", "--host", "none")
+        checks["ci init: ci_pr_sales may clone the schemas the files name that prod has, and public (granted as CLONE ON SCHEMA): %s" % pr_grants()] = \
+            pr_grants() == ["hr", "public", "sales"] and "ci_pr_sales may clone" in out and not whole_database()
+
+        q("prod", "CREATE DATABASE tlim CLONE prod WITH (schemas = (sales))")
+        refused = pondra("apply", "tlim", ok=False)
+        checks["a branch cloned without hr refuses an apply whose files name hr, by name, and says what to run: %s" % refused[-160:]] = \
+            "cloned without hr" in refused and "pondra ci init" in refused
+
+        os.remove(os.path.join(proj, "objects/hr/pay.sql"))
+        q("prod", "CREATE VIEW sales.reads_hr AS SELECT id FROM hr.pay")
+        out2 = pondra("ci", "init", "--host", "none")
+        checks["ci init again, after the files stop naming hr: hr taken back (REVOKE), and a view of prod's in sales that reads hr is named, not widened: %s" % pr_grants()] = \
+            pr_grants() == ["public", "sales"] and "sales.reads_hr reads hr" in out2 and "GRANT CLONE ON SCHEMA hr TO ci_pr_sales" in out2
+
+        probe = q("prod", "CREATE TOKEN probe FOR USER ci_pr_sales")["token"]
+        req = urllib.request.Request(f"{base}/db/prod/export", headers={"Authorization": f"Bearer {probe}"})
+        try:
+            export = json.load(urllib.request.urlopen(req, timeout=120))
+        except urllib.error.HTTPError as e:
+            export = {"status": e.code, "body": e.read().decode()[:300]}
+        checks["a pull request's token reads an export of the granted schemas only: no hr object, no grant: %s" % sorted(export.keys())[:8]] = \
+            isinstance(export, dict) and "pondra.toml" in export and not any(k.startswith("objects/hr") for k in export) \
+            and "objects/access.sql" not in export and any("sales" in k for k in export)
+    finally:
+        server.terminate()
+        server.wait(timeout=30)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--new", default=os.path.join(HERE, "..", "target", "release", "pondra"), help="this build's binary")
@@ -1057,6 +1159,10 @@ def main():
         project_check(os.path.abspath(a.new), work, a.port, checks)
     except Exception as e:
         checks.update({"ran to the end": False, "error": str(e)})
+    try:
+        limited_ci_check(os.path.abspath(a.new), work, a.port + 10, checks)
+    except Exception as e:
+        checks.update({"limited ci ran to the end": False, "limited ci error": str(e)[:1000]})
     finally:
         # (by the binary's own name: a copy under another name escapes `pgrep -x pondra`)
         for p in subprocess.run(["pgrep", "-x", os.path.basename(a.new)[:15]], capture_output=True, text=True).stdout.split():

@@ -343,7 +343,7 @@ impl Node {
 
     async fn post(&self, rel: &str, body: Value) -> Result<Value> { self.send(self.http.post(format!("{}{rel}", self.base)).json(&body)).await }
 
-    async fn get(&self, rel: &str) -> Result<Value> { self.send(self.http.get(format!("{}{rel}", self.base))).await }
+    pub(crate) async fn get(&self, rel: &str) -> Result<Value> { self.send(self.http.get(format!("{}{rel}", self.base))).await }
 
     pub(crate) async fn sql(&self, sql: &str) -> Result<Value> { self.post("/sql", json!({"sql": sql})).await }
 }
@@ -767,7 +767,7 @@ fn keep_login(base: &str, token: String) -> Result<()> {
 
 /// The files an apply reads: pondra.toml, objects/**/*.sql, migrations/*.sql, seeds/*.sql, tests/*.sql, and the YAML and
 /// Python files under objects/ (listed by name, not read: apply refuses them, `apply::later_object`).
-fn files(dir: &Path) -> Result<BTreeMap<String, String>> {
+pub(crate) fn files(dir: &Path) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     let toml = dir.join("pondra.toml");
     ensure!(toml.exists(), "{} holds no pondra.toml: pondra init starts a project, pondra export writes one from a database", dir.display());
