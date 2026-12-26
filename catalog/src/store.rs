@@ -995,6 +995,11 @@ pub struct TableMeta {
     /// which every row written must not make false (`defaults.rs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<(String, String)>,
+    /// The CHECKs said NOT VALID whose rows no VALIDATE CONSTRAINT has looked at (name, the id it was added with): kept in `checks`
+    /// all the same, so every row written meets them, but never looked at again once proved (`constraints.rs`, `check_unproven`).
+    /// A node from before that writes the entry again drops the marks, which only says `convalidated` true.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unproven: Vec<(String, String)>,
     /// A table's checks that don't fail a write (step 9, Q1; M19): `EXPECT (…)` (kept, counted) and `CHECK (…) ON
     /// VIOLATION DROP ROW` (left out, kept in `pondra$rejects`). Its CHECKs that must hold stay in `checks`, as Postgres's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1152,6 +1157,16 @@ impl TableMeta {
     /// `USING iceberg`, whose files and versions only its format's metadata lists. None: Pondra's own. What reads a table's
     /// files or follows its log asks this first, and refuses or goes to the format's entry (`table_formats`).
     pub fn kept_by(&self) -> Option<&str> { self.ext.as_ref().map(|s| s.format.as_str()) }
+
+    /// The id of CHECK `name` while its rows are not yet looked at (`unproven`): None for a proved one, or one that was never NOT
+    /// VALID. Everything that asks whether a CHECK is unproven asks this, so the marks are read one way.
+    pub fn check_unproven(&self, name: &str) -> Option<&str> {
+        // (a mark whose CHECK is gone, a DROP COLUMN's, answers none: the check it marked is not there to be unproven)
+        if !self.checks.iter().any(|(n, _)| n == name) {
+            return None;
+        }
+        self.unproven.iter().find(|(n, _)| n == name).map(|(_, id)| id.as_str())
+    }
 
     /// Why a table `kept_by` another format isn't read, written or followed as Pondra's own: `what` says what isn't done.
     /// One place for the words (0A000), every refusal of such a table.

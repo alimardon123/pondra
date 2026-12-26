@@ -1,0 +1,160 @@
+# ALTER TABLE … ADD CHECK … NOT VALID: kept over a row that breaks it, without a look at the rows; each row written from then on meets it;
+# VALIDATE CONSTRAINT looks at the rows, is refused while one breaks it (the constraint stays NOT VALID), and else marks it valid.
+# Every answer is Postgres 16's (the same statements run there).
+statement ok
+CREATE TABLE cnv_p (id INT, a INT, b INT)
+
+statement ok
+INSERT INTO cnv_p VALUES (1, -1, 10), (2, 5, 20)
+
+statement ok
+ALTER TABLE cnv_p ADD CONSTRAINT cnv_pos CHECK (a > 0) NOT VALID
+
+# (unnamed: named as Postgres names it, cnv_p_b_check)
+statement ok
+ALTER TABLE cnv_p ADD CHECK (b > 0) NOT VALID
+
+query TBT
+SELECT conname, convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'cnv_p'::regclass ORDER BY conname
+----
+cnv_p_b_check false CHECK ((b > 0)) NOT VALID
+cnv_pos false CHECK ((a > 0)) NOT VALID
+
+# a new row that breaks it is refused, and so is an UPDATE of the old breaking row in its other column
+statement error 23514
+INSERT INTO cnv_p VALUES (3, -5, 1)
+
+statement error 23514
+UPDATE cnv_p SET b = 11 WHERE id = 1
+
+# VALIDATE looks at the rows: row 1 breaks it, so it is refused and stays NOT VALID
+statement error 23514
+ALTER TABLE cnv_p VALIDATE CONSTRAINT cnv_pos
+
+query TB
+SELECT conname, convalidated FROM pg_constraint WHERE conrelid = 'cnv_p'::regclass AND conname = 'cnv_pos'
+----
+cnv_pos false
+
+# mended, the UPDATE is taken; VALIDATE is taken once, and again there is nothing left to prove
+statement ok
+UPDATE cnv_p SET a = 1 WHERE id = 1
+
+statement ok
+ALTER TABLE cnv_p VALIDATE CONSTRAINT cnv_pos
+
+statement ok
+ALTER TABLE cnv_p VALIDATE CONSTRAINT cnv_pos
+
+query TBT
+SELECT conname, convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'cnv_p'::regclass ORDER BY conname
+----
+cnv_p_b_check false CHECK ((b > 0)) NOT VALID
+cnv_pos true CHECK ((a > 0))
+
+query T
+SELECT pg_get_constraintdef(oid, true) FROM pg_constraint WHERE conname = 'cnv_p_b_check'
+----
+CHECK (b > 0) NOT VALID
+
+# the same with a PRIMARY KEY on the table
+statement ok
+CREATE TABLE cnv_k (id INT PRIMARY KEY, a INT)
+
+statement ok
+INSERT INTO cnv_k VALUES (1, -1), (2, 5)
+
+statement ok
+ALTER TABLE cnv_k ADD CONSTRAINT cnv_ka CHECK (a > 0) NOT VALID
+
+statement ok
+ALTER TABLE cnv_k ADD CHECK (a < 100) NOT VALID
+
+query TBT
+SELECT conname, convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'cnv_k'::regclass ORDER BY conname
+----
+cnv_k_a_check false CHECK ((a < 100)) NOT VALID
+cnv_k_pkey true PRIMARY KEY (id)
+cnv_ka false CHECK ((a > 0)) NOT VALID
+
+statement error 23514
+INSERT INTO cnv_k VALUES (3, -5)
+
+statement error 23514
+ALTER TABLE cnv_k VALIDATE CONSTRAINT cnv_ka
+
+statement ok
+UPDATE cnv_k SET a = 1 WHERE id = 1
+
+statement ok
+ALTER TABLE cnv_k VALIDATE CONSTRAINT cnv_ka
+
+query TB
+SELECT conname, convalidated FROM pg_constraint WHERE conrelid = 'cnv_k'::regclass ORDER BY conname
+----
+cnv_k_a_check false
+cnv_k_pkey true
+cnv_ka true
+
+# RENAME CONSTRAINT, then VALIDATE under the new name: refused while the row breaks it, taken once mended
+statement ok
+CREATE TABLE cnv_r (id INT, a INT)
+
+statement ok
+INSERT INTO cnv_r VALUES (1, -1)
+
+statement ok
+ALTER TABLE cnv_r ADD CONSTRAINT r1 CHECK (a > 0) NOT VALID
+
+statement ok
+ALTER TABLE cnv_r RENAME CONSTRAINT r1 TO r2
+
+statement error 23514
+ALTER TABLE cnv_r VALIDATE CONSTRAINT r2
+
+statement ok
+UPDATE cnv_r SET a = 2
+
+statement ok
+ALTER TABLE cnv_r VALIDATE CONSTRAINT r2
+
+query TBT
+SELECT conname, convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'cnv_r'::regclass ORDER BY conname
+----
+r2 true CHECK ((a > 0))
+
+# DROP CONSTRAINT, then ADD the same name without NOT VALID: refused over the breaking row
+statement ok
+CREATE TABLE cnv_d (id INT, a INT)
+
+statement ok
+INSERT INTO cnv_d VALUES (1, -1)
+
+statement ok
+ALTER TABLE cnv_d ADD CONSTRAINT d1 CHECK (a > 0) NOT VALID
+
+statement ok
+ALTER TABLE cnv_d DROP CONSTRAINT d1
+
+statement error 23514
+ALTER TABLE cnv_d ADD CONSTRAINT d1 CHECK (a > 0)
+
+# a condition naming a column the table doesn't have is refused, and nothing is kept
+statement error 42703
+ALTER TABLE cnv_p ADD CONSTRAINT cnv_bad CHECK (zz > 0) NOT VALID
+
+query T
+SELECT conname FROM pg_constraint WHERE conname = 'cnv_bad'
+----
+
+statement ok
+DROP TABLE cnv_p
+
+statement ok
+DROP TABLE cnv_k
+
+statement ok
+DROP TABLE cnv_r
+
+statement ok
+DROP TABLE cnv_d

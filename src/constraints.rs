@@ -367,6 +367,10 @@ async fn kept(lake: &Lake, table: &str, stored: &TableMeta, columns: &[String], 
 pub enum Change {
     Add(Constraint, bool),      // SQL's column names; true: nothing if one of its name is there (`CREATE UNIQUE INDEX IF NOT EXISTS`)
     AddCheck(String, String),   // name, condition
+    /// `ADD CHECK … NOT VALID`: kept, and every row written from then on meets it, but no row is looked at until `VALIDATE` (`apply`,
+    /// `TableMeta::unproven`). Its own variant so that a leader from before refuses it by name, rather than looking at the rows as an
+    /// `AddCheck` would. An empty name: named as an `AddRule` is (`named_check`).
+    AddUnproven(String, String),
     Drop { name: String, if_exists: bool },
     /// A check named or not (an empty name: named here, among the table's, `rules::check_name`): a plain CHECK given no
     /// name, or one that keeps (EXPECT) or leaves out (ON VIOLATION DROP ROW) a row, which `rules::create::listed` reads.
@@ -388,9 +392,12 @@ pub enum Change {
 pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Change>> {
     let table = table.rsplit('.').next().unwrap_or(table);
     Some(match op {
-        ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::Check(k), .. } => Ok(match &k.name {
-            Some(n) => Change::AddCheck(crate::text::ident(n), crate::text::print(&k.expr)),
-            None => Change::AddRule(crate::rules::Expect { name: String::new(), check: crate::text::print(&k.expr), on: crate::rules::OnViolation::Fail, id: String::new() }), // (named by its leader, past the names taken)
+        // (NOT VALID: kept unproven, its rows looked at by VALIDATE alone, as a FOREIGN KEY's is: `AddUnproven`)
+        ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::Check(k), not_valid } => Ok(match (&k.name, *not_valid) {
+            (Some(n), false) => Change::AddCheck(crate::text::ident(n), crate::text::print(&k.expr)),
+            (Some(n), true) => Change::AddUnproven(crate::text::ident(n), crate::text::print(&k.expr)),
+            (None, true) => Change::AddUnproven(String::new(), crate::text::print(&k.expr)), // (named by its leader, as the next arm)
+            (None, false) => Change::AddRule(crate::rules::Expect { name: String::new(), check: crate::text::print(&k.expr), on: crate::rules::OnViolation::Fail, id: String::new() }), // (named by its leader, past the names taken)
         }),
         // (a FOREIGN KEY added here is a link, Keep unless `write::parse` gives its ON VIOLATION)
         // (NOT VALID: a FOREIGN KEY Pondra enforces is kept unproven, its rows not yet looked at: `apply` keeps it so, and VALIDATE proves it)
@@ -742,9 +749,23 @@ pub(crate) async fn proved_first(lake: &Lake, mut d: crate::ddl::Ddl) -> Result<
         if let Some(c) = m.constraints.iter().find(|c| c.name == *name && c.is_held_link() && c.held.unproven) {
             proves(lake, &at, &m, c).await?;
             *met = Some(c.id.clone());
+        } else if let Some(id) = m.check_unproven(name.as_str()).map(str::to_string) {
+            checks_hold(lake, &at, &m, name.as_str()).await?;
+            *met = Some(id);
         }
     }
     Ok(d)
+}
+
+/// Refused (23514) if a row of `table` (its entry `m`) breaks its NOT VALID CHECK `name`: the look VALIDATE CONSTRAINT makes, before the
+/// lake's lock (`proved_first`) and under it (`apply`) alike. A NULL passes, as Postgres's CHECK does (`asked`).
+async fn checks_hold(lake: &Lake, table: &str, m: &TableMeta, name: &str) -> Result<()> {
+    settled(lake).await?; // (the flushes sequenced before now are in, as `proves` waits for them)
+    let cond = m.checks.iter().find(|(n, _)| n == name).map(|(_, c)| c.clone()).ok_or_else(|| anyhow::anyhow!("no check {name} on {table}"))?;
+    match broken(lake, table, &crate::write::sql_name(table), &Rule::Check(name.to_string(), cond), lake.visible(), &[]).await? {
+        None => Ok(()),
+        Some(refused) => Err(refused),
+    }
 }
 
 /// Under the lake's lock: `table`'s FOREIGN KEY `name`, whose rows were all looked at, says so (`Held::unproven`).
@@ -845,6 +866,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 _ => return added_rule(lake, table, m, e).await,
             }
         }
+        other @ Change::AddUnproven(..) => named_check(table, &m, other),
         other => other,
     };
     // (a NOT ENFORCED FOREIGN KEY made enforced is the Add that takes its place, as a new key is made: the entry before it is
@@ -949,6 +971,9 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
         Change::AddCheck(name, cond) => {
             return added_check(lake, table, m, name, cond).await;
         }
+        Change::AddUnproven(name, cond) => {
+            return added_unproven(lake, table, m, name, cond).await;
+        }
         Change::Rename { name, to } => {
             let short = table.rsplit('.').next().unwrap_or(table);
             if !taken(table, &m, &name) {
@@ -959,8 +984,12 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             // one name, and this is how they are told apart)
             if is_key(table, &m, &name) {
                 m.key_name = to.clone();
-            } else if let Some(n) = m.constraints.iter_mut().map(|c| &mut c.name).chain(m.checks.iter_mut().map(|(n, _)| n)).chain(m.expect.iter_mut().map(|e| &mut e.name)).find(|n| **n == name) {
-                *n = to.clone();
+            } else {
+                m.unproven.retain(|(n, _)| *n != to); // (a stale mark under the new name goes first)
+                m.unproven.iter_mut().filter(|(n, _)| *n == name).for_each(|(n, _)| *n = to.clone()); // (an unproven CHECK keeps its id)
+                if let Some(n) = m.constraints.iter_mut().map(|c| &mut c.name).chain(m.checks.iter_mut().map(|(n, _)| n)).chain(m.expect.iter_mut().map(|e| &mut e.name)).find(|n| **n == name) {
+                    *n = to.clone();
+                }
             }
             serde_json::json!({"table": table, "constraint": name, "renamed": to})
         }
@@ -984,6 +1013,15 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 Some(c) if c.kind == Kind::ForeignKey => return Err(crate::codes::coded("42809", "cannot validate NOT ENFORCED constraint")),
                 Some(_) => return Err(not_fk()),
                 None if is_key(table, &m, &name) => return Err(not_fk()),
+                // (a NOT VALID CHECK's rows are looked at here, unless `proved_first` met this id before the lock: then each row since has met it)
+                None if m.check_unproven(&name).is_some() => {
+                    if met.as_deref() != m.check_unproven(&name) {
+                        checks_hold(lake, table, &m, &name).await?;
+                    }
+                    m.unproven.retain(|(n, _)| *n != name);
+                    lake.cat.commit(vec![(key, crate::store::json(&m))], &[]).await?;
+                    return Ok(serde_json::json!({"table": table, "constraint": name}));
+                }
                 // (a CHECK or a rule: each row was checked as it came, so there is nothing to prove)
                 None => serde_json::json!({"table": table, "constraint": name}),
             }
@@ -1060,6 +1098,25 @@ async fn added_check(lake: &Lake, table: &str, mut m: TableMeta, name: String, c
     }
 }
 
+/// A CHECK said NOT VALID (`name`, `cond`) added to `table` (its entry `m`): kept in one commit, so each write from it on meets it, and
+/// no row is looked at now (a row that breaks it doesn't refuse it: VALIDATE CONSTRAINT looks, `checks_hold`). Its condition is planned
+/// first, so one that doesn't plan is refused with nothing kept. Not `kept_while`: no look is made that a write could beat.
+async fn added_unproven(lake: &Lake, table: &str, mut m: TableMeta, name: String, cond: String) -> Result<serde_json::Value> {
+    planned_check(lake, table, &Rule::Check(name.clone(), cond.clone())).await?;
+    unproven_added(table, &mut m, &name, &cond, uuid::Uuid::new_v4().to_string())?;
+    lake.cat.commit(vec![(crate::store::table_key(table), crate::store::json(&m))], &[]).await?;
+    Ok(serde_json::json!({"table": table, "constraint": name}))
+}
+
+/// A NOT VALID CHECK (`name`, `cond`, given the id `id`) put on `m` in memory: `ruled` (a name taken, or a condition that names no column,
+/// is refused) and its mark (`TableMeta::unproven`). The one place a mark is made: the leader's `added_unproven` and a transaction's ALTER
+/// (`txn`'s `made_body`).
+pub(crate) fn unproven_added(table: &str, m: &mut TableMeta, name: &str, cond: &str, id: String) -> Result<()> {
+    ruled(table, m, &Rule::Check(name.to_string(), cond.to_string()))?;
+    m.unproven.push((name.to_string(), id));
+    Ok(())
+}
+
 /// Takes the constraint or check `name` off a table's entry (`unruled`).
 fn unnamed(name: &str) -> impl Fn(&mut TableMeta) + Send + Sync + 'static {
     let name = name.to_string();
@@ -1097,8 +1154,34 @@ pub(crate) async fn held_rule(lake: &Lake, table: &str, entries: (&TableMeta, &T
 
 /// `sql` planned in the lake first (a condition that doesn't plan is refused with nothing kept), then `kept_while` with `look`.
 async fn planned_kept<T>(lake: &Lake, table: &str, entries: (&TableMeta, &TableMeta), off: impl Fn(&mut TableMeta) + Send + Sync + 'static, sql: &str, look: impl std::future::Future<Output = Result<T>>, holds: impl Fn(&T) -> bool) -> Result<T> {
-    crate::engine::sql(&every_row(lake, sql, lake.visible()).await?, sql).await?;
+    planned(lake, sql).await?;
     kept_while(lake, table, entries, off, vec![], look, holds).await
+}
+
+/// `sql` planned against the lake's every row: a condition that doesn't plan is refused, and nothing is kept.
+async fn planned(lake: &Lake, sql: &str) -> Result<()> {
+    crate::engine::sql(&every_row(lake, sql, lake.visible()).await?, sql).await?;
+    Ok(())
+}
+
+/// A NOT VALID CHECK's condition planned in the lake (`planned`), and no row looked at: what a transaction's ALTER … NOT VALID does
+/// before it keeps the CHECK (`txn::rule_added`).
+pub(crate) async fn planned_check(lake: &Lake, table: &str, rule: &Rule) -> Result<()> {
+    planned(lake, &asked(&crate::write::sql_name(table), rule)).await
+}
+
+/// `change`, a CHECK an ALTER gave no name (an `AddRule` that fails a write, or a NOT VALID `AddUnproven`), with the name `rule_name` gives
+/// it on `table`'s entry `m`; any other change as it is. The one place a nameless CHECK is named: `named_here` (on the node that runs the
+/// ALTER), `apply` (the leader) and a transaction's ALTER (`txn::rule_added`) all call it.
+pub(crate) fn named_check(table: &str, m: &TableMeta, change: Change) -> Change {
+    match change {
+        Change::AddRule(e) if e.on == crate::rules::OnViolation::Fail && e.name.is_empty() => Change::AddCheck(rule_name(table, m, &e), e.check),
+        Change::AddUnproven(name, check) if name.is_empty() => {
+            let e = crate::rules::Expect { name, check: check.clone(), on: crate::rules::OnViolation::Fail, id: String::new() };
+            Change::AddUnproven(rule_name(table, m, &e), check)
+        }
+        other => other,
+    }
 }
 
 /// A rule every row of a table must keep, in SQL's names: a column that is NOT NULL, a CHECK (its name and condition), or a UNIQUE.
@@ -1157,6 +1240,7 @@ pub(crate) fn ruled(table: &str, m: &mut TableMeta, rule: &Rule) -> Result<()> {
             m.set_not_null(&stored, true);
         }
         Rule::Check(name, cond) => {
+            m.unproven.retain(|(n, _)| n != name); // (a mark of this name goes first: the CHECK made here is proved, its rows looked at)
             if let Some(e) = crate::rules::not_a_row_rule(cond, "check constraint") {
                 return Err(e.context(format!("CONSTRAINT {name}")));
             }
@@ -1178,6 +1262,7 @@ pub(crate) fn unruled(m: &mut TableMeta, name: &str) -> Option<Vec<String>> {
     let before = m.constraints.len() + m.checks.len() + m.expect.len();
     m.constraints.retain(|c| c.name != name);
     m.checks.retain(|(c, _)| *c != name);
+    m.unproven.retain(|(c, _)| *c != name); // (a CHECK not yet proved goes with its mark)
     let had = m.expect.clone();
     m.expect.retain(|e| e.name != name); // (its counts stay under its id: added again, it counts from 0)
     (m.constraints.len() + m.checks.len() + m.expect.len() != before).then(|| crate::rules::whole::gone(&had, &m.expect))
@@ -1190,7 +1275,8 @@ pub(crate) fn unruled(m: &mut TableMeta, name: &str) -> Option<Vec<String>> {
 pub(crate) fn rules_new(m: &TableMeta, now: &TableMeta) -> Vec<Rule> {
     let nulls = m.live().filter(|(s, _, _)| m.col(s).is_some_and(|c| c.not_null) && !now.col(s).is_some_and(|c| c.not_null)).map(|(_, n, _)| Rule::NotNull(n.to_string()));
     let stored = |t: &TableMeta, e: &str| crate::rules::alter::check_by_stored(e, t.live().map(|(s, n, _)| (n, s)));
-    let checks = m.checks.iter().filter(|(n, e)| !now.checks.iter().any(|(on, oe)| on == n && stored(now, oe) == stored(m, e))).map(|(n, e)| Rule::Check(n.clone(), e.clone()));
+    // (a NOT VALID CHECK is no rule whose rows are looked at here: VALIDATE looks at them. One `now` has unproven is not there already)
+    let checks = m.checks.iter().filter(|(n, _)| m.check_unproven(n).is_none()).filter(|(n, e)| !now.checks.iter().any(|(on, oe)| on == n && stored(now, oe) == stored(m, e) && now.check_unproven(n).is_none())).map(|(n, e)| Rule::Check(n.clone(), e.clone()));
     let uniques = m.constraints.iter().filter(|c| c.is_checked_unique() && !now.constraints.iter().any(|o| o.is_checked_unique() && o.name == c.name && o.columns == c.columns)).map(|c| {
         let columns = c.columns.iter().map(|s| m.name_of(s).to_string()).collect();
         Rule::Key(Constraint { columns, ..c.clone() })
@@ -1274,15 +1360,17 @@ pub async fn named_here(lake: &Lake, d: &mut crate::ddl::Ddl) -> Result<()> {
         links_format(lake, true).await?;
     }
     let crate::ddl::Ddl::Constraint { table, change } = d else { return Ok(()) };
-    let Change::AddRule(e) = &*change else { return Ok(()) };
-    if e.on != crate::rules::OnViolation::Fail || !e.name.is_empty() {
+    let nameless = match &*change {
+        Change::AddRule(e) => e.on == crate::rules::OnViolation::Fail && e.name.is_empty(),
+        Change::AddUnproven(name, _) => name.is_empty(),
+        _ => false,
+    };
+    if !nameless {
         return Ok(());
     }
-    let check = e.check.clone();
     let (None, name) = crate::ddl::resolve(lake, table).await? else { return Ok(()) };
     let Some(m) = lake.cat.get::<TableMeta>(&crate::store::table_key(&name)).await? else { return Ok(()) };
-    let named = rule_name(&name, &m, e);
-    *change = Change::AddCheck(named, check);
+    *change = named_check(&name, &m, change.clone());
     Ok(())
 }
 
