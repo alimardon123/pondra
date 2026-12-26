@@ -622,7 +622,7 @@ impl Node {
         }
         // A follower's reads wait until it holds what its leader had, and it says so before its first door opens: a connection that
         // waited at the door while the node before this one retired is answered the moment it does. Said after the doors, one read
-        // in a failover was answered from this node's own view, a second older than what the node before it had shown (CI, 12-26).
+        // in a failover was answered from this node's own view, older than what the node before it had shown (CI, 12-26).
         if !leader && streamed && lives {
             cluster::catch_up(lake.clone(), store.clone(), cluster.leader().clone(), lives); // (a view that replays the WAL has it)
         }
