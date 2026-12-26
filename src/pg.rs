@@ -1784,10 +1784,6 @@ fn session_command(sql: &str) -> Option<Response> {
         return None; // (no word upper-cased, L3)
     }
     let (name, column) = show_column(sql)?;
-    // (a SHOW the registry refuses, 1.1's SHOW PIPELINES, is the front's to refuse: `refusals.rs`)
-    if crate::routines::show(sql).is_some() || shows_create(sql) || crate::refusals::refusal_in(crate::registry::get(), sql).is_some() {
-        return None;
-    }
     // (a setting a session may set, as SHOW says it everywhere: `set::now`; but the language, which a session here
     // reads as Pondra's SQL until it sets its own, whatever the node's: `set::own_language`)
     let now = match name.as_str() {
@@ -1821,7 +1817,10 @@ fn show_column(sql: &str) -> Option<(String, String)> {
         "time zone" => "timezone".to_string(),
         _ => name.replace(' ', "_"),
     };
-    crate::set::known(&column).then_some((name, column))
+    // (not one the front answers: `SHOW PROCEDURES` is a list, though a setting has that name; nor one the registry refuses,
+    // 1.1's SHOW PIPELINES, `refusals.rs`)
+    let elsewhere = || crate::routines::show(sql).is_some() || shows_create(sql) || crate::refusals::refusal_in(crate::registry::get(), sql).is_some();
+    (crate::set::known(&column) && !elsewhere()).then_some((name, column))
 }
 
 /// Result rows, each column as the Postgres type closest to its Arrow type (`Backend::columns`) — encoded a batch at a
@@ -2848,7 +2847,7 @@ enum Columns {
     /// The same, but the statement answers others since (a table altered, another search path), so its runs are refused
     /// (`Backend::answered`) until a Describe of a portal finds those afresh.
     Changed(Arc<Schema>),
-    /// Described each time: a cursor's FETCH (its cursor may be declared again) or a SHOW.
+    /// Described each time: a cursor's FETCH (its cursor may be declared again), an EXECUTE (its statement prepared again) or a SHOW.
     Each,
 }
 
@@ -3460,7 +3459,7 @@ impl Backend {
             PortalExecutionState::Suspended(rows) => {
                 // (a write that no transaction holds, the client's or its pipeline's, is in: a cancel request is too late for it)
                 let sql = &portal.statement.statement.sql;
-                let writes = || crate::statement::writes_rows(sql) || is_with(sql) && crate::with_writes::of(sql).is_some();
+                let writes = || crate::statement::writes_rows(sql) || is_with(sql) && crate::with_writes::writes(sql);
                 if self.failing().is_none() && !self.block.as_ref().is_some_and(|b| b.open()) && writes() {
                     crate::landing::reads_on();
                 }
@@ -3791,6 +3790,11 @@ impl Backend {
         use crate::statement::Described;
         if writes_alone(written) {
             return Ok((vec![], Columns::None));
+        }
+        // (an EXECUTE's columns are those of the statement it runs, and its name may be another's by the next Describe)
+        if let Some(run) = crate::set::executed(written) {
+            let (columns, _) = Box::pin(self.describe(&run, &run, &Default::default(), format, false)).await?;
+            return Ok((columns, Columns::Each));
         }
         let client = written;
         let explained = self.explained(sql, values)?;

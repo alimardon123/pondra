@@ -23395,11 +23395,31 @@ def waits():
     c1.execute("COMMIT")
     checks["SELECT … FOR UPDATE NOWAIT: a row another transaction holds is refused at once (55P03)"] = nowait == "55P03" and nowait_secs < 1
 
-    c2.execute("BEGIN")
-    skip_in = code(c2, "SELECT balance FROM accounts WHERE id = 19 FOR UPDATE SKIP LOCKED")
-    c2.execute("ROLLBACK")
-    skip_out = code(c2, "SELECT balance FROM accounts WHERE id = 19 FOR UPDATE SKIP LOCKED")
-    checks["SKIP LOCKED is refused by name (0A000), in a transaction and outside one"] = skip_in == "0A000" and skip_out == "0A000"
+    # SKIP LOCKED (ADR-166, invariant 646): the leader and a follower pass over a row held on the leader, and of six workers on
+    # the two nodes each job goes to one, by the statement a job queue sends.
+    c1.execute("BEGIN"); c1.execute("SELECT balance FROM accounts WHERE id = 18 FOR UPDATE")
+    skips = "SELECT id FROM accounts WHERE id IN (18, 19) ORDER BY id FOR UPDATE SKIP LOCKED"
+    passed_over = [c.execute(skips).fetchall() for c in (c2, pg(pgb))]
+    c1.execute("ROLLBACK")
+    checks["SELECT … FOR UPDATE SKIP LOCKED passes over a row another transaction holds, on the leader and through a follower"] = passed_over == [[(19,)]] * 2
+    q("CREATE TABLE queued (id BIGINT PRIMARY KEY, state TEXT DEFAULT 'new', tries INT DEFAULT 0)")
+    q("INSERT INTO queued (id) SELECT value FROM range(1, 121)")
+    took = []
+
+    def works(port):
+        c = pg(port)
+        while got := c.execute("WITH next AS MATERIALIZED (SELECT id FROM queued WHERE state = %s ORDER BY id LIMIT 4 FOR UPDATE SKIP LOCKED) "
+                               "UPDATE queued AS j SET state = 'on', tries = j.tries + 1 FROM next WHERE j.id = next.id RETURNING j.id", ("new",)).fetchall():
+            took.extend(r[0] for r in got)
+    crew = [threading.Thread(target=works, args=(port,)) for port in (pga, pgb) * 3]
+    for th in crew:
+        th.start()
+    for th in crew:
+        th.join()
+    left = q("SELECT state, tries, count(*) AS n FROM queued GROUP BY state, tries")
+    info["jobs taken"], info["jobs left"] = len(took), left
+    checks["a queue's workers on both nodes take each of 120 jobs once (WITH … FOR UPDATE SKIP LOCKED, then UPDATE … RETURNING)"] = \
+        sorted(took) == list(range(1, 121)) and left == [{"state": "on", "tries": 1, "n": 120}]
 
     # Shared advisory locks and LISTEN/NOTIFY are Postgres's, not built here yet: a migration tool sends them first, so each is refused
     # by name (0A000, with the feature's words in the message), in a transaction of its own and outside one.
@@ -23444,7 +23464,7 @@ def waits():
     checks["FOR NO KEY UPDATE and FOR KEY SHARE take the same lock here (exclusive, unlike Postgres's shared key lock): a NOWAIT of either is 55P03"] = no_key == "55P03" and key_share == "55P03"
 
     refused_shapes = []
-    for stmt in ("SELECT a.balance FROM accounts a JOIN prices p ON true WHERE a.id = 24 FOR UPDATE",
+    for stmt in ("SELECT a.balance FROM accounts a JOIN prices p ON true WHERE a.id = 24 GROUP BY a.balance FOR UPDATE",
                  "SELECT count(*) FROM accounts WHERE id = 24 GROUP BY id FOR UPDATE",
                  "SELECT DISTINCT balance FROM accounts WHERE id = 24 FOR UPDATE"):
         c2.execute("BEGIN")
@@ -23455,7 +23475,7 @@ def waits():
     sub_shape = code(c2, "SELECT balance FROM accounts WHERE id IN (SELECT id FROM accounts WHERE id = 24) FOR UPDATE")
     c2.execute("ROLLBACK")
     info["refused_shapes"] = refused_shapes + [sub_shape]
-    checks["SELECT … FOR UPDATE over a join, GROUP BY or DISTINCT is refused by name (0A000); a WHERE subquery runs"] = refused_shapes == ["0A000"] * 3 and sub_shape == "ok"
+    checks["SELECT … FOR UPDATE over a GROUP BY or DISTINCT is refused by name (0A000); a WHERE subquery runs"] = refused_shapes == ["0A000"] * 3 and sub_shape == "ok"
 
     orm = psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake")  # (not autocommit: psycopg opens each transaction)
     before25 = bal(25)
@@ -37229,6 +37249,28 @@ def prepared():
                     r.returncode == 0 and "processed: 20/20" in r.stdout and "failed transactions: 0" in r.stdout and "error" not in r.stderr.lower())
         else:
             info["pgbench"] = "not installed: not run"
+
+        # An EXECUTE is described as the statement it runs, whichever its name stands for now, and SHOW PROCEDURES by its list's
+        # columns, though a setting has the name (12-26: no rows, and rows of another width than described).
+        with psycopg.connect(url, autocommit=True) as c:
+            def asked(q, **how):
+                try:
+                    cur = c.execute(q, **how)
+                    return [d.name for d in cur.description or []], cur.fetchall() if cur.description else None, cur.statusmessage
+                except psycopg.Error as e:
+                    return f"{e.sqlstate} {e}"
+            c.execute("PREPARE by_id (int) AS SELECT id, v FROM t WHERE id = $1")
+            ways = {q: [asked(q), asked(q, prepare=True), asked(q, binary=True)] for q in ("EXECUTE by_id(2)", "SHOW PROCEDURES")}
+            c.execute("DEALLOCATE by_id")
+            c.execute("PREPARE by_id (int) AS SELECT count(*) AS n FROM t WHERE id = $1")
+            ways["EXECUTE by_id(2), prepared again"] = [asked("EXECUTE by_id(2)", prepare=p) for p in (False, True)]
+            c.execute("PREPARE writes (int) AS INSERT INTO kv (id, n) VALUES ($1, 0)")
+            ways["EXECUTE of a write"] = [asked(f"EXECUTE writes({900001 + p})", prepare=p) for p in (False, True)]
+            info["EXECUTE and SHOW PROCEDURES, whole, prepared and binary"] = ways
+            checks["an EXECUTE answers its statement's rows however it is sent, and SHOW PROCEDURES its list"] = (
+                all(w[0] == other for w in ways.values() for other in w[1:])
+                and ways["EXECUTE by_id(2)"][0] == (["id", "v"], [(2, "c")], "SELECT 1") and ways["SHOW PROCEDURES"][0][0] == ["name", "language", "arguments"]
+                and ways["EXECUTE by_id(2), prepared again"][0][:2] == (["n"], [(1,)]) and ways["EXECUTE of a write"][0] == ([], None, "INSERT 0 1"))
 
         # A CALL or a script answers its body's last rows, which only its run knows: prepared, its Describe says it answers
         # none, and its Execute keeps to that (a DataRow after NoData is refused by libpq: "server sent data without prior

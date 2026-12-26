@@ -124,6 +124,7 @@ mod duck_dates;
 mod duck_structs;
 mod duck_math;
 mod date_bins;
+mod days;
 mod quantiles;
 mod modes; // (mode(x): each value counted once for its group, in one table of all the groups')
 mod duck_aggs;
@@ -211,11 +212,13 @@ mod whole_table; // (`TABLE t`, a query of all a table's rows: `SELECT * FROM t`
 mod unnest_rows; // (a volatile item beside an unnest drawn for each row it makes, as Postgres draws it: `optimize::analyzer_rules_with`)
 #[cfg(feature = "lake")] mod numbers_in_turn;
 #[cfg(feature = "lake")] mod numbers_in_order;
+#[cfg(feature = "lake")] mod slices;
 mod set_all;
 mod checked;
 mod decimal_sums;
 mod bound; // (a statement's parameters put into its plan)
 mod undecided; // (an AND's and an OR's parts, each worked out on the rows the others leave)
+mod whole_calls; // (a call with a lambda, its variables numbered past any column and its lambda out of the rules' sight)
 mod optimize;
 mod or_ranges;
 mod shown;
@@ -235,6 +238,8 @@ mod first_rows; // (each group's first row held before the sort of a `row_number
 mod nans;
 mod one_report;
 mod true_orders;
+mod cut_first; // (a LIMIT's and an OFFSET's rows are cut before another order sorts them: where `true_orders` has the sorts placed)
+mod merge_joins; // (a sort-merge join's condition reads the columns it names: a query run again when memory ran out has them)
 mod struct_nulls;
 mod zeros_in;
 mod sql_order;

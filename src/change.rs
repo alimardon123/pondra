@@ -80,7 +80,7 @@ impl Merge {
             Write::of_values(&self.target, &into, &values, from, &[&[self.alias.as_str()], also].concat())
         };
         if let Some(u) = &self.upsert {
-            let rows = crate::text::mentions(&u.query, "from").then(|| Write { target: self.target.clone(), query: u.query.clone(), into: u.columns.clone(), excluded: None });
+            let rows = crate::text::mentions(&u.query, "from").then(|| Write { target: self.target.clone(), query: u.query.clone(), into: u.columns.clone(), excluded: None, makes: false });
             // (rows of VALUES come from no column: one says their types, and the statement is known by it, however many it has)
             let one = match (&rows, crate::rules::rows::values_of(&u.parsed).and_then(|v| v.rows.first())) {
                 (None, Some(row)) => format!("VALUES ({})", row.iter().map(crate::text::print).collect::<Vec<_>>().join(", ")),
@@ -813,7 +813,7 @@ fn run_locked<'a>(lake: &'a Lake, seq: &'a Sequencer, sql: &'a str, parsed: Opti
 
 /// `run_locked`'s body, as its box polls it: the change, worked out once more where a door's rows came into its table meanwhile.
 async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>) -> Result<Value> {
-    let tables = match run_once(lake, seq, sql, parsed, job, scope, by).await {
+    let tables = match run_once(lake, seq, sql, parsed, job, scope, by, false).await {
         Err(e) => [e.downcast::<Overtaken>()?.0],
         done => return done,
     };
@@ -822,7 +822,7 @@ async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option
     // appends to it as this waits for them would wait for this)
     let _gate = crate::locks::close(lake, &tables).await?;
     let _paused = seq.pause(&tables).await?;
-    run_once(lake, seq, sql, None, job, scope, by).await.map_err(|e| match e.downcast::<Overtaken>() {
+    run_once(lake, seq, sql, None, job, scope, by, true).await.map_err(|e| match e.downcast::<Overtaken>() {
         Ok(again) => crate::codes::coded("40001", again.to_string()),
         Err(e) => e,
     })
@@ -839,8 +839,10 @@ impl std::fmt::Display for Overtaken {
 
 impl std::error::Error for Overtaken {}
 
-/// `run_locked`'s change, worked out and written once. `Overtaken`: neither.
-async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>) -> Result<Value> {
+/// `run_locked`'s change, worked out and written once. `Overtaken`: neither. `closed`: whoever calls it holds its table's gate, which
+/// isn't closed again (a second closer waits for the appenders that came before it, and they for the first).
+#[allow(clippy::too_many_arguments)]
+async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>, closed: bool) -> Result<Value> {
     // (`write::parse` reads the text alone, no lake: a parse made before the lock is the one made under it)
     let stmt = match parsed {
         Some(stmt) => stmt,
@@ -871,7 +873,10 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     let append = meta.key.is_empty();
     ensure!(meta.ids || !append, crate::codes::coded("0A000", format!("{table} was made before Pondra 0.19, and its rows have no row ids, which UPDATE, DELETE and MERGE need: copy it once (CREATE TABLE t2 AS SELECT * FROM {table}) and change the copy")));
     // (ADR-067 §7: autocommitted appends to this table land before this change reads it, or after it: never between)
-    let _gate = crate::locks::close(lake, std::slice::from_ref(&table)).await?;
+    let _gate = match closed {
+        true => None,
+        false => Some(crate::locks::close(lake, std::slice::from_ref(&table)).await?),
+    };
     let upto = lake.visible(); // (one snapshot for every query below: the lock keeps its files)
     // (one key's row, or a few keys': no planning, ADR-036 §6)
     let point = match crate::txn::point_change(lake, &table, &stored, &stmt, scope) {
@@ -1959,7 +1964,20 @@ fn mark_deleted(b: &RecordBatch) -> Result<RecordBatch> {
 /// (its last, or by `order`, its greatest order_by, the last among ties), its delete markers none; and the found rows those
 /// replace. A key whose found row is newer by `order` (an event that came late) is in neither: the table keeps that row.
 pub(crate) fn kept_and_replaced(meta: &TableMeta, batch: &RecordBatch, old: Option<&RecordBatch>) -> Result<(RecordBatch, Option<RecordBatch>)> {
-    use datafusion::arrow::array::{make_comparator, Array, AsArray};
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::compute::filter_record_batch;
+    let old = old.filter(|o| o.num_rows() > 0);
+    let (mut keep, back) = newest(meta, batch, old)?;
+    if let Some(marks) = batch.column_by_name("_deleted").and_then(|c| c.as_boolean_opt()) {
+        keep.iter_mut().enumerate().for_each(|(i, k)| *k &= !(marks.is_valid(i) && marks.value(i)));
+    }
+    Ok((filter_record_batch(batch, &BooleanArray::from(keep))?, old.map(|o| filter_record_batch(o, &BooleanArray::from(back))).transpose()?))
+}
+
+/// Which rows of `batch` a keyed table keeps, one of each key, its delete markers too, and which of `old` (one of each key) they
+/// replace: `kept_and_replaced`'s, and what a transaction keeps of its own (`txn::keep`).
+pub(crate) fn newest(meta: &TableMeta, batch: &RecordBatch, old: Option<&RecordBatch>) -> Result<(Vec<bool>, Vec<bool>)> {
+    use datafusion::arrow::array::make_comparator;
     use datafusion::arrow::compute::SortOptions;
     use std::cmp::Ordering;
     let key = meta.sql_key();
@@ -1979,25 +1997,17 @@ pub(crate) fn kept_and_replaced(meta: &TableMeta, batch: &RecordBatch, old: Opti
     }
     let mut keep = vec![false; batch.num_rows()];
     last.values().for_each(|&i| keep[i] = true);
-    let back = match old.filter(|o| o.num_rows() > 0) {
-        Some(o) => {
-            let mut back = vec![true; o.num_rows()];
-            if let Some(ord) = &order {
-                let cmp = make_comparator(column(o, ord)?.as_ref(), column(batch, ord)?.as_ref(), SortOptions::default())?;
-                for (r, t) in crate::txn::key_texts(o, &key)?.iter().enumerate() {
-                    if let Some(&i) = last.get(t.as_str()).filter(|&&i| cmp(r, i) == Ordering::Greater) {
-                        (back[r], keep[i]) = (false, false); // (the found row is newer: the table keeps it, and the views theirs)
-                    }
-                }
+    let mut back = vec![true; old.map_or(0, RecordBatch::num_rows)];
+    if let (Some(o), Some(ord)) = (old, &order) {
+        let given = column(batch, ord)?;
+        let cmp = make_comparator(&datafusion::arrow::compute::cast(&column(o, ord)?, given.data_type())?, &given, SortOptions::default())?;
+        for (r, t) in crate::txn::key_texts(o, &key)?.iter().enumerate() {
+            if let Some(&i) = last.get(t.as_str()).filter(|&&i| cmp(r, i) == Ordering::Greater) {
+                (back[r], keep[i]) = (false, false); // (the found row is newer: the table keeps it, and the views theirs)
             }
-            Some(datafusion::arrow::compute::filter_record_batch(o, &BooleanArray::from(back))?)
         }
-        None => None,
-    };
-    if let Some(marks) = batch.column_by_name("_deleted").and_then(|c| c.as_boolean_opt()) {
-        keep.iter_mut().enumerate().for_each(|(i, k)| *k &= !(marks.is_valid(i) && marks.value(i)));
     }
-    Ok((datafusion::arrow::compute::filter_record_batch(batch, &BooleanArray::from(keep))?, back))
+    Ok((keep, back))
 }
 
 fn without(b: &RecordBatch, name: &str) -> Result<RecordBatch> {

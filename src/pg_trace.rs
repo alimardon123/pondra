@@ -550,7 +550,8 @@ impl<'a> Trace<'a> {
         Trace { known, ctes: Default::default(), params: Default::default(), jsonb_params: Default::default(), json_params: Default::default(), typeof_: Default::default(), strings: Default::default(), jsonb_strings: Default::default(), placeholders: Default::default(), wraps: Default::default(), rows: Default::default(), aggregates: Default::default(), concats: Default::default(), refused: Default::default() }
     }
 
-    /// The columns `stmt` answers: a query's, or a write's RETURNING.
+    /// The columns `stmt` answers: a query's, or a write's RETURNING. The statement under an EXPLAIN, a PREPARE or a cursor's
+    /// DECLARE, a COPY's query and a MERGE are read as well, whose columns nobody asks.
     pub(crate) fn statement(&self, stmt: &Statement) -> Option<Cols> {
         match stmt {
             Statement::Query(q) => self.query(q),
@@ -597,37 +598,49 @@ impl<'a> Trace<'a> {
                 self.merge(m);
                 None
             }
-            // (and a statement that holds another)
-            Statement::Explain { statement, .. } | Statement::Prepare { statement, .. } => self.statement(statement),
-            Statement::Declare { stmts } => stmts.iter().find_map(|d| self.query(d.for_query.as_deref()?)),
-            Statement::Copy { source: ast::CopySource::Query(q), .. } => self.query(q),
+            Statement::Explain { statement, .. } | Statement::Prepare { statement, .. } => {
+                self.statement(statement);
+                None
+            }
+            Statement::Declare { stmts } => {
+                stmts.iter().filter_map(|d| d.for_query.as_deref()).for_each(|q| drop(self.query(q)));
+                None
+            }
+            Statement::Copy { source: ast::CopySource::Query(q), .. } => {
+                self.query(q);
+                None
+            }
             _ => None,
         }
     }
 
-    /// A MERGE: its source, what it finds its rows by, and what each clause writes.
+    /// A MERGE's conditions and values, over its target and its source: an INSERT's of a clause over the source alone.
     fn merge(&self, m: &ast::Merge) {
         let mut rels = vec![];
         self.factor(&m.table, false, &mut rels);
-        let own = rels.len();
         self.factor(&m.source, false, &mut rels);
         self.walk(&m.on, &rels);
-        for clause in &m.clauses {
-            clause.predicate.iter().for_each(|e| self.walk(e, &rels));
-            match &clause.action {
-                ast::MergeAction::Insert(ast::MergeInsertExpr { columns, kind: ast::MergeInsertKind::Values(v), .. }) => {
-                    if let [into] = &rels[..own] {
-                        let types = kept_as(into, columns);
+        for c in &m.clauses {
+            c.predicate.iter().for_each(|e| self.walk(e, &rels));
+            match &c.action {
+                ast::MergeAction::Insert(i) => {
+                    if let ast::MergeInsertKind::Values(v) = &i.kind {
+                        let types = kept_as(&rels[0], &i.columns);
                         v.rows.iter().for_each(|row| self.written(&mut row.iter(), &types));
+                        v.rows.iter().flat_map(|row| row.iter()).for_each(|e| self.walk(e, &rels[1..]));
                     }
-                    v.rows.iter().flat_map(|row| row.iter()).for_each(|e| self.walk(e, &rels));
                 }
-                ast::MergeAction::Update(u) => u.assignments.iter().for_each(|a| {
-                    self.assigned(a, &rels[..own], |e| self.uuid(e));
-                    self.walk(&a.value, &rels);
-                }),
-                _ => {}
+                ast::MergeAction::Update(u) => {
+                    for a in &u.assignments {
+                        self.assigned(a, &rels[..1], |e| self.uuid(e));
+                        self.walk(&a.value, &rels);
+                    }
+                }
+                ast::MergeAction::Delete { .. } => {}
             }
+        }
+        if let Some(ast::OutputClause::Output { select_items, .. } | ast::OutputClause::Returning { select_items, .. }) = &m.output {
+            self.walk_items(select_items, &rels);
         }
     }
 

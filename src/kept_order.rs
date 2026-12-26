@@ -308,11 +308,16 @@ impl Keeps {
     fn carried(&mut self, plan: LogicalPlan, stays: bool) -> Result<Option<(LogicalPlan, Vec<SortExpr>)>> {
         use LogicalPlan as P;
         Ok(match plan {
-            P::Sort(s) if stays || s.fetch.is_some() || numbers(&s.input) => {
-                let keys = s.expr.clone();
-                Some((P::Sort(s), keys))
+            P::Sort(s) => {
+                let s = crate::lifted::keyed(s, &mut || self.fresh())?; // (a key's subquery reads the row it is worked out for)
+                match stays || s.fetch.is_some() || numbers(&s.input) {
+                    true => {
+                        let keys = s.expr.clone();
+                        Some((P::Sort(s), keys))
+                    }
+                    false => Some((Arc::unwrap_or_clone(s.input), s.expr)),
+                }
             }
-            P::Sort(s) => Some((Arc::unwrap_or_clone(s.input), s.expr)),
             P::Limit(l) => self.carried(Arc::unwrap_or_clone(l.input), true)?.map(|(rows, keys)| (P::Limit(Limit { input: Arc::new(rows), ..l }), keys)),
             P::Filter(f) => match self.carried(Arc::unwrap_or_clone(f.input), stays)? {
                 Some((rows, keys)) => Some((P::Filter(Filter::try_new(f.predicate, Arc::new(rows))?), keys)),
