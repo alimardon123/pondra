@@ -1,0 +1,41 @@
+# What a session may turn on of DataFusion's planner answers as without it. Rows numbered in no order, as a subquery's LIMIT and row_number() OVER (PARTITION BY k) number them, where a session turns
+# enable_window_topn on: its heaps keep the least of an order, and panicked where there is none.
+
+statement ok
+CREATE TABLE no_t (id INT, k INT)
+
+statement ok
+INSERT INTO no_t VALUES (1, 1), (2, 1), (3, 2)
+
+statement ok
+SET datafusion.optimizer.enable_window_topn = true
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT b.id FROM no_t b WHERE b.id < a.id LIMIT 1) one) FROM no_t a ORDER BY id
+----
+1 0
+2 1
+3 1
+
+query II
+SELECT id, (SELECT b.id * 0 FROM no_t b WHERE b.id < a.id LIMIT 1) FROM no_t a ORDER BY id
+----
+1 NULL
+2 0
+3 0
+
+query II
+SELECT k, count(*) FROM (SELECT k, row_number() OVER (PARTITION BY k) AS n FROM no_t) q WHERE n <= 1 GROUP BY k ORDER BY k
+----
+1 1
+2 1
+
+statement ok
+RESET datafusion.optimizer.enable_window_topn
+
+# (DataFusion's other way to join by one comparison lost the rows of an outer join that meet none)
+statement error 0A000
+SET datafusion.optimizer.enable_piecewise_merge_join = true
+
+statement ok
+SET datafusion.optimizer.enable_piecewise_merge_join = false
