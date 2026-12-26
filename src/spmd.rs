@@ -2960,7 +2960,7 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
             hashed(whole).then(|| add(exchanges, Exchange { plan: whole.clone(), own: true, whole: false }))?;
             join(&line, Keyed, Keyed, true)
         }),
-        "HashJoinExec" | "CrossJoinExec" | "NestedLoopJoinExec" => join(&line, kids[0], kids[1], false).or_else(|| collected(p, &line, &kids, exchanges)),
+        "HashJoinExec" | "CrossJoinExec" | "NestedLoopJoinExec" | "RangeJoinExec" => join(&line, kids[0], kids[1], false).or_else(|| collected(p, &line, &kids, exchanges)),
         "AsOfJoinExec" => asof(p, &line, &kids, exchanges),
         // (INTERSECT ALL and EXCEPT ALL by counting, `set_all.rs`: each node counts and takes only its own keys' copies, so
         // both sides shuffled by every column; a whole side beside a split one would be counted on every node)
@@ -3017,11 +3017,11 @@ const BY_ROWS_OPS: &[&str] = &[
     "DataSourceExec", "EmptyExec", "PlaceholderRowExec", "ProjectionExec", "FilterExec", "CoalesceBatchesExec",
     "CooperativeExec", "CoalescePartitionsExec", "SortPreservingMergeExec", "RepartitionExec", "UnionExec", "InterleaveExec",
     "UnnestExec", "SortExec", "ReuseExec", "HeldInExec", "HeldOutExec", "LeanExec", "HashJoinExec", "CrossJoinExec",
-    "NestedLoopJoinExec",
+    "NestedLoopJoinExec", "RangeJoinExec",
 ];
 
 /// The aggregates `by_rows` lets through with or without DISTINCT: `count`, `min`, `max` (names as the plan carries them).
-const BY_ROWS_ANY: &[&str] = &["count", "min", "max"];
+const BY_ROWS_ANY: &[&str] = &["count", "min", "max", crate::one_set::NAME]; // (the last: several distinct counts of one column)
 
 /// The aggregates `by_rows` lets through without DISTINCT: `sum` (`fsum.rs`'s, whose DOUBLE sums are order-free), `avg` (its
 /// name is a literal in `avg.rs`), the boolean and bit ones, and the variances and deviations `fvar.rs` registers, under the
@@ -5095,6 +5095,8 @@ mod tests {
         let known = DataFile { split_offsets: vec![4, 34 * mb, 68 * mb, 102 * mb], ..lineitem(0) };
         let ranges: Vec<(u64, u64)> = cut(known, 3, 10 * mb, true).iter().map(|s| s.range.expect("a range")).collect();
         assert_eq!(ranges, [(0, 34 * mb), (34 * mb, 68 * mb), (68 * mb, 102 * mb), (102 * mb, 123 * mb)], "at the starts it lists");
+        let small = DataFile { bytes: 700 << 10, rows: 1_900_000, split_offsets: (0..16).map(|g| 4 + g * (40 << 10)).collect(), ..Default::default() };
+        assert!(cut(small, 3, mb, true).iter().all(|s| s.range.is_none()), "a small file whole, though it lists them: its member's cores share it (`morsels`)");
     }
 
     #[test]

@@ -1,0 +1,144 @@
+//! The walk of a statement's scopes, a query at a time: a WITH's queries first, then the body: a select's FROM, its items from
+//! the left (each join's sides), then all that reads it; a set operation's terms; a subquery as a query of its own. What the
+//! items show, and what reads them, is the walk's user's: the methods without a body. `using::Rewrite` is one.
+use datafusion::sql::sqlparser::ast::{self, Cte, JoinOperator, OrderBy, OrderByExpr, OrderByKind, Query, Select, SetExpr, TableAlias, TableFactor, TableWithJoins};
+
+/// A column of a relation: its name ("" for an expression, which has none here), and its type's (`type_names`; "" where it
+/// isn't known here).
+pub(crate) type Col = (String, String);
+
+/// What is in scope at the walk's place.
+pub(crate) struct State<S> {
+    /// The CTEs in scope, innermost last.
+    pub(crate) ctes: Vec<(String, Option<Vec<Col>>)>,
+    /// What each select around this place shows, innermost last: a subquery reads the FROMs around it too.
+    pub(crate) scopes: Vec<Vec<S>>,
+}
+
+/// A walk of a statement's scopes, a query at a time (`state` is what it keeps).
+pub(crate) trait Scopes: crate::friendly::Names + Sized {
+    /// What one item of a FROM shows.
+    type Shown: Clone;
+    fn state(&mut self) -> &mut State<Self::Shown>;
+    /// A relation whose columns aren't known.
+    fn untold(&self) -> Self::Shown;
+    /// A select, and its query's ORDER BY: its FROM first, then all that reads it. Its columns, where they are known.
+    fn select(&mut self, s: &mut Select, order: &mut [OrderByExpr]) -> Option<Vec<Col>>;
+    /// Every factor but a query's and a nested join: its arguments read the items `before` it.
+    fn table(&mut self, f: &mut TableFactor, before: &[Self::Shown]) -> Vec<Self::Shown>;
+    /// A subquery's rows, under its alias.
+    fn derived(&mut self, alias: Option<&TableAlias>, cols: Option<Vec<Col>>) -> Self::Shown;
+    /// A nested join's items, under its alias.
+    fn nested(&mut self, alias: &TableAlias, shown: Vec<Self::Shown>) -> Self::Shown;
+    /// What two sides show once joined.
+    fn join(&mut self, left: Vec<Self::Shown>, right: Vec<Self::Shown>, op: &mut JoinOperator) -> Vec<Self::Shown>;
+    /// Pushes a CTE, under its name and its columns.
+    fn cte(&mut self, alias: &TableAlias, cols: Option<Vec<Col>>);
+    /// Notes that the walk wrote something.
+    fn changed(&mut self);
+    /// Runs `walk`, one query's: what its user keeps for a query, it puts back here.
+    fn within<T>(&mut self, walk: impl FnOnce(&mut Self) -> T) -> T { walk(self) }
+    /// Sees each item of a FROM before it is walked.
+    fn enter(&mut self, _: &mut TableFactor) {}
+
+    /// Every name in `node`, as the walk's user reads it (`Names`), which walks a subquery as a query of its own (`query`).
+    fn reads<N: ast::VisitMut>(&mut self, node: &mut N) {
+        if crate::friendly::read_names(node, self) {
+            self.changed();
+        }
+    }
+
+    /// Walks a query, and gives its columns.
+    fn query(&mut self, q: &mut Query) -> Option<Vec<Col>> { self.query_of(q, None) }
+
+    /// `query`; `itself`: the name a recursive CTE's own query reads it by.
+    fn query_of(&mut self, q: &mut Query, itself: Option<&TableAlias>) -> Option<Vec<Col>> {
+        self.within(|s| {
+            let outside = s.state().ctes.len();
+            if let Some(with) = &mut q.with {
+                for Cte { alias, query, .. } in &mut with.cte_tables {
+                    let cols = s.query_of(query, with.recursive.then_some(&*alias));
+                    s.cte(alias, cols);
+                }
+            }
+            let order: &mut [OrderByExpr] = match &mut q.order_by {
+                Some(OrderBy { kind: OrderByKind::Expressions(terms), .. }) => terms.as_mut_slice(),
+                _ => &mut [],
+            };
+            let cols = s.body(&mut q.body, order, itself);
+            if let Some(limit) = &mut q.limit_clause {
+                s.reads(limit);
+            }
+            s.state().ctes.truncate(outside);
+            cols
+        })
+    }
+
+    fn body(&mut self, body: &mut SetExpr, order: &mut [OrderByExpr], itself: Option<&TableAlias>) -> Option<Vec<Col>> {
+        if let SetExpr::Select(s) = body {
+            return self.select(s, order);
+        }
+        // (the ORDER BY of a UNION, or of a query in parentheses, reads the answer's own columns)
+        let untold = self.untold();
+        self.state().scopes.push(vec![untold]);
+        order.iter_mut().for_each(|o| self.reads(o));
+        self.state().scopes.pop();
+        match body {
+            SetExpr::Query(q) => self.query_of(q, itself),
+            SetExpr::SetOperation { left, right, .. } => {
+                let cols = self.body(left, &mut [], None);
+                if let Some(alias) = itself {
+                    self.cte(alias, cols.clone()); // (the terms after its first read it, by that one's columns)
+                }
+                self.body(right, &mut [], None);
+                cols
+            }
+            SetExpr::Values(v) => {
+                self.reads(v);
+                Some((1..=v.rows.first().map_or(0, |row| row.len())).map(|i| (format!("column{i}"), String::new())).collect())
+            }
+            SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s) | SetExpr::Merge(s) => {
+                self.reads(s);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// What one item of a FROM shows, its joins made from the left; `before` is what the items before it show, which a
+    /// LATERAL reads.
+    fn joined(&mut self, t: &mut TableWithJoins, before: &[Self::Shown]) -> Vec<Self::Shown> {
+        let mut left = self.factor(&mut t.relation, before);
+        for j in &mut t.joins {
+            let right = self.factor(&mut j.relation, &[before, &left[..]].concat());
+            left = self.join(left, right, &mut j.join_operator);
+        }
+        left
+    }
+
+    /// What one item of a FROM shows: a subquery's rows and a nested join's, and each other factor by `table`. `before` is what
+    /// the items before it show, which a LATERAL reads.
+    fn factor(&mut self, f: &mut TableFactor, before: &[Self::Shown]) -> Vec<Self::Shown> {
+        self.enter(f);
+        match f {
+            TableFactor::Derived { lateral, subquery, alias, .. } => {
+                if *lateral {
+                    self.state().scopes.push(before.to_vec());
+                }
+                let cols = Scopes::query(self, subquery);
+                if *lateral {
+                    self.state().scopes.pop();
+                }
+                vec![self.derived(alias.as_ref(), cols)]
+            }
+            TableFactor::NestedJoin { table_with_joins, alias } => {
+                let shown = self.joined(table_with_joins, before);
+                match alias {
+                    None => shown,
+                    Some(alias) => vec![self.nested(alias, shown)],
+                }
+            }
+            other => self.table(other, before),
+        }
+    }
+}

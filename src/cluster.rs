@@ -828,8 +828,9 @@ fn inboxed(t: Term, may_lead: bool, node: Arc<crate::node_state::NodeState>) -> 
 /// one that keeps its mark but doesn't answer is still opening the lake (replaying its catalog's
 /// WAL took one 11.5 minutes on R2 on 10-25), and this node's own catalog lacks what it took over,
 /// so reads answered from it went back 26 minutes (reviews/soak-day-4205277.md). A leader that never
-/// answers loses its term to its followers (`follow`), and this node starts again.
-pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
+/// answers loses its term to its followers (`follow`), and this node starts again. A node that `lives` says on its stderr that
+/// its leader refuses it; a guest's one statement says so itself.
+pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term, lives: bool) {
     lake.caught.send_replace(false);
     let node = lake.node.clone();
     node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
@@ -840,7 +841,7 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
             async move {
                 let r = crate::calls::call(&node, &leader, Call::get(&path).timeout(Duration::from_secs(2))).await.map_err(|_| None)?;
                 if let status @ (401 | 403) = r.status {
-                    refused(&lake, &leader, status, r.text().await.unwrap_or_default());
+                    refused(&lake, &leader, status, r.text().await.unwrap_or_default(), lives);
                     return Err(Some(status));
                 }
                 lake.heard_from_leader(); // (it answers us now)
@@ -917,9 +918,9 @@ pub fn catch_up(lake: Arc<Lake>, store: Store, leader: Term) {
 /// (`Lake::caught_up`), and once it has refused for a statement's wait, at once. Kept from its first refusal on, and said
 /// on this node's stderr once it has stood that long. A `pondra sql` on a cluster whose nodes were started with a token,
 /// run without it, waited, and every statement failed 57P03 (11-30, Google Cloud).
-fn refused(lake: &Lake, leader: &str, status: u16, words: String) {
+fn refused(lake: &Lake, leader: &str, status: u16, words: String, lives: bool) {
     let why = format!("the leader at {leader} refused this node ({status}: {}): a node calls its leader with the token its cluster's nodes were started with (PONDRA_ADMIN_TOKEN or --admin-token), or with the nodes' key, which it reads with the lake's master key (PONDRA_SECRET_KEY, the one its nodes have); without the token, or with a wrong token or master key, it can't catch up", words.trim());
-    lake.refused_by_leader(why);
+    lake.refused_by_leader(why, lives);
 }
 
 /// Follower or read-only node: follow the leader's commit stream (see `store.rs`). If it breaks,

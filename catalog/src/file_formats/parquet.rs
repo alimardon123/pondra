@@ -169,6 +169,25 @@ impl BlockIndex for Footer {
 
     fn pages_loaded(&self) -> bool { self.1.get().is_some() }
 
+    fn share_of(&self, by: &[&str], rows: usize) -> Option<f64> {
+        let meta = self.1.get()?.metadata();
+        let (places, n) = (meta.offset_index()?, meta.file_metadata().num_rows() as f64);
+        let (mut some, mut all) = (0.0, 0.0);
+        for (i, c) in meta.file_metadata().schema_descr().columns().iter().enumerate() {
+            let name = c.path().parts()[0].as_str();
+            if crate::text::NAMES.contains(&name) {
+                continue; // (a system column's runs of one value cost next to nothing)
+            }
+            // (a value costs what about eight bytes do, however few it is packed in)
+            let cost = 8.0 * n + meta.row_groups().iter().map(|g| g.column(i).uncompressed_size()).sum::<i64>() as f64;
+            let pages: usize = places.iter().map(|g| g.get(i).map_or(0, |p| p.page_locations().len())).sum();
+            // (of `pages` pages, those that `rows` rows drawn evenly fall in)
+            some += cost * if by.contains(&name) { 1.0 } else { 1.0 - (-(rows as f64) / pages.max(1) as f64).exp() };
+            all += cost;
+        }
+        (all > 0.0).then(|| some / all)
+    }
+
     fn bytes(&self) -> usize { self.2.load(std::sync::atomic::Ordering::Relaxed) }
 }
 
@@ -452,10 +471,11 @@ impl TableWriter for Writer {
     }
 }
 
-/// A footer's statistics (`manifest::from_footer`, `manifest::sizes`).
+/// A footer's statistics (`manifest::from_footer`, `manifest::sizes`, `manifest::split_offsets`).
 impl FileStats for ParquetMetaData {
     fn range(&self, schema: &Schema, name: &str) -> Option<(ScalarValue, ScalarValue)> { crate::manifest::from_footer(self, schema, name) }
     fn sizes(&self) -> BTreeMap<String, u64> { crate::manifest::sizes(self) }
+    fn split_offsets(&self) -> Vec<u64> { crate::manifest::split_offsets(self) }
 }
 
 /// A row group at most, as the writer counts it (`writer`).
@@ -466,6 +486,12 @@ pub const ROW_GROUP_BYTES: usize = 64 << 20;
 /// each, P1's 26-column spans decoded about 5 MB for one row, 17.5 ms P50; at 64 KB, 8.3 ms, with the bench's scans,
 /// the write cost and the files' size within 1% (16 KB: 7.1 ms, files 4.5% bigger).
 const KEYED_PAGE: usize = 64 << 10;
+
+/// Any other table's data pages at most, counted the same way. A read of a few rows (a top-N's other columns, the rows a view's
+/// run touches) unpacks the pages they are in. A quarter of Parquet's 1 MB: a thousand rows anywhere in ten million of 130
+/// bytes take half the time, and scans as long as they did (TPC-H and TPC-DS from files level, files 1.4% bigger); at 64 KB
+/// scans took 6-10% longer, files 5% bigger.
+const PAGE: usize = 256 << 10;
 
 /// Parquet writer. Keyed tables are written for lookups as well as scans — sorted by key (see
 /// `latest_sql`), with a bloom filter per key column, and in small row groups and pages (`KEYED_PAGE`), so reading
@@ -480,7 +506,7 @@ const KEYED_PAGE: usize = 64 << 10;
 ///
 /// `first` is what the file begins with, which its columns of numbers are encoded by (`packs`).
 pub fn writer(schema: SchemaRef, keys: &[String], first: &[RecordBatch]) -> Result<ArrowWriter<Vec<u8>>> {
-    let mut props = WriterProperties::builder().set_compression(codec()).set_max_row_group_bytes(Some(ROW_GROUP_BYTES));
+    let mut props = WriterProperties::builder().set_compression(codec()).set_max_row_group_bytes(Some(ROW_GROUP_BYTES)).set_data_page_size_limit(PAGE);
     if !keys.is_empty() {
         props = props.set_max_row_group_row_count(Some(256 << 10)).set_data_page_size_limit(KEYED_PAGE).set_dictionary_page_size_limit(KEYED_PAGE);
     }
@@ -564,6 +590,16 @@ fn packs(values: &[i64], width: usize) -> bool {
     step < bits(apart.len().saturating_sub(1) as u64) || many && step < width
 }
 
+/// Are the numbers of a column that another writer wrote plain better bit-packed (`packs`)? By the first of `plain`, a page's
+/// numbers as Parquet holds them, each INT32 or INT64 (`physical`).
+pub fn packs_page(plain: &[u8], physical: Physical) -> bool {
+    match physical {
+        Physical::INT32 => packs(&plain.chunks_exact(4).take(LOOKED).map(|v| i32::from_le_bytes(v.try_into().unwrap()).into()).collect::<Vec<_>>(), 32),
+        Physical::INT64 => packs(&plain.chunks_exact(8).take(LOOKED).map(|v| i64::from_le_bytes(v.try_into().unwrap())).collect::<Vec<_>>(), 64),
+        _ => false,
+    }
+}
+
 /// Writer options with the Parquet file's own types only: no Arrow schema in its footer, which would
 /// have other engines' Arrow read strings as views (`string_view`), which PyArrow can't yet take
 /// rows of — PyIceberg applying a position delete, say.
@@ -590,6 +626,29 @@ pub fn codec() -> Compression {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A small file's entry lists where its row groups start (`manifest::split_offsets`), and stays short: some of very many, 32 at the
+    /// most, the first among them. A file of one has nothing to list.
+    #[test]
+    fn a_small_files_entry_lists_its_row_groups_and_stays_short() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(0..10)) as ArrayRef)]).unwrap();
+        let of = |groups: usize| {
+            let mut w = writer(batch.schema(), &[], &[]).unwrap();
+            for _ in 0..groups {
+                w.write(&batch).unwrap();
+                w.flush().unwrap();
+            }
+            let md = w.finish().unwrap();
+            (crate::manifest::split_offsets(&md), md.row_groups().iter().map(|g| g.column(0).byte_range().0).collect::<Vec<_>>())
+        };
+        assert_eq!(of(1).0, Vec::<u64>::new());
+        let (listed, all) = of(5);
+        assert_eq!(listed, all);
+        let (listed, all) = of(1000);
+        assert_eq!(listed, all.iter().step_by(32).copied().collect::<Vec<_>>());
+        assert_eq!(listed.len(), 32);
+    }
 
     /// A file whose bytes are taken out as it is written (`written`, a streamed put) is the same file, byte for byte, as one
     /// put whole: the bytes taken, then `finish`'s. Nothing comes out until a row group is written (keyed: 256k rows).

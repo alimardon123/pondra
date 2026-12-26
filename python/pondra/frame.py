@@ -15,6 +15,7 @@ import datetime as _dt
 import decimal
 import enum
 import html
+import importlib
 import ipaddress
 import itertools
 import math
@@ -676,6 +677,14 @@ def _shown_value(v, field):
     return v
 
 
+def _installed(package, what):
+    """A package the client hands rows to and doesn't need itself, or what to install for `what`."""
+    try:
+        return importlib.import_module(package)
+    except ImportError:
+        raise ImportError(f"{what} needs {package}: pip install {package} (rows() works without it)") from None
+
+
 def _shown(table):
     """A table as its values are read (`rows()`, `to_pandas()`, a cursor's rows): an address (INET), at any depth (in a
     list, a struct or a map too), is its text, as every other answer gives it. A table asked for as Arrow keeps its type,
@@ -953,18 +962,17 @@ class Frame:
     # results
     def collect(self):
         """Run it: a pyarrow Table."""
-        from .client import _pyarrow
-        _pyarrow("collect()")
+        _installed("pyarrow", "collect()")
         return self._con._frame_rows(self)
 
     to_arrow = collect
 
     def to_pandas(self):
+        _installed("pandas", "to_pandas()")
         return _shown(self.collect()).to_pandas()
 
     def to_polars(self):
-        import polars as pl
-        return pl.from_arrow(_shown(self.collect()))
+        return _installed("polars", "to_polars()").from_arrow(_shown(self.collect()))
 
     def rows(self):
         """Its rows, as dicts (with no pyarrow here, as the node's JSON gives them)."""
@@ -1028,10 +1036,12 @@ class Frame:
         return self._con.table(name)
 
     def write_table(self, name, mode="create"):
-        """Its rows into a table: `create` (CREATE TABLE … AS), `append` (INSERT), `overwrite` (a new table in its place, in
-        one commit: CREATE OR REPLACE TABLE … AS, so a query that fails leaves the old table as it was)."""
+        """Its rows into a table: `create` (CREATE TABLE … AS), `append` (INSERT: each column into the table's of its
+        name, whatever order the frame has them in, a column left out taking its default), `overwrite` (a new table in
+        its place, in one commit: CREATE OR REPLACE TABLE … AS, so a query that fails leaves the old table as it was)."""
         t = _table_name(name)
-        body = {"create": f"CREATE TABLE {t} AS {self.sql}", "append": f"INSERT INTO {t} {self.sql}",
+        into = f"{t} ({', '.join(map(_quote, self.columns))})" if mode == "append" else t
+        body = {"create": f"CREATE TABLE {t} AS {self.sql}", "append": f"INSERT INTO {into} {self.sql}",
                 "overwrite": f"CREATE OR REPLACE TABLE {t} AS {self.sql}"}[mode]
         return self._con._run(body, self._params, self._sent)
 

@@ -113,7 +113,7 @@ pub(crate) fn may_fail(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
         },
         None => match e.downcast_ref::<CastExpr>() {
             Some(c) => !c.expr().data_type(schema).is_ok_and(|from| answers(&from, c.cast_type())),
-            None => !(e.is::<Column>() || e.is::<Literal>() || e.is::<IsNullExpr>() || e.is::<IsNotNullExpr>() || e.is::<ScalarSubqueryExpr>() || e.is::<NotExpr>() || e.is::<InListExpr>() || e.is::<LikeExpr>() || e.is::<CaseExpr>() || e.is::<TryCastExpr>()),
+            None => !(e.is::<Column>() || e.is::<Literal>() || e.is::<IsNullExpr>() || e.is::<IsNotNullExpr>() || e.is::<ScalarSubqueryExpr>() || crate::one_row::or_null_of(e) || e.is::<NotExpr>() || e.is::<InListExpr>() || e.is::<LikeExpr>() || e.is::<CaseExpr>() || e.is::<TryCastExpr>()),
         },
     };
     any_value(e, &mut |e| itself(e))
@@ -264,11 +264,14 @@ mod tests {
         Ok(e.evaluate(batch)?.into_array(batch.num_rows())?.as_boolean().iter().collect())
     }
 
-    /// `x > (SELECT max(y) FROM t)` beside a part that may fail stays as it is: a scan skips files by it.
+    /// `x > (SELECT max(y) FROM t)` beside a part that may fail stays as it is: a scan skips files by it. Nor does one fail that a
+    /// function says may be NULL (`one_row`).
     #[test]
     fn a_subquerys_value_doesnt_fail() -> Result<()> {
         let schema = rows().schema();
         let value = Arc::new(ScalarSubqueryExpr::new(DataType::Int64, true, SubqueryIndex::new(0), ScalarSubqueryResults::new(1))) as Arc<dyn PhysicalExpr>;
+        let null = datafusion::physical_expr::ScalarFunctionExpr::try_new(crate::one_row::or_null(), vec![Arc::clone(&value)], &schema, Default::default())?;
+        assert!(!may_fail(&op(col("d", &schema)?, Operator::Eq, Arc::new(null)), &schema));
         let more = op(col("d", &schema)?, Operator::Gt, value);
         assert!(!may_fail(&more, &schema));
         let number = op(cast(col("s", &schema)?, &schema, DataType::Int64)?, Operator::Gt, lit(10_i64));

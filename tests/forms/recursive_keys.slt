@@ -1,0 +1,243 @@
+# A tree in a table with a PRIMARY KEY, walked by WITH RECURSIVE under a WHERE of the walk's own columns. The rows of the log are read
+# grouped by the key, for the keys the walk has alone, which read the walk's rows a second time: refused, "Multiple recursive
+# references". Each answer is Postgres 16's, with the rows in the log, in files, and in both.
+statement ok
+CREATE TABLE rk_t (id INT PRIMARY KEY, up INT, v INT)
+
+statement ok
+INSERT INTO rk_t VALUES (1, NULL, 1), (2, 1, 2), (3, 2, 3), (4, 2, 4), (5, 9, 5)
+
+# 1. In the log
+query II
+WITH RECURSIVE r AS (SELECT id, up, 0 AS n FROM rk_t UNION ALL SELECT c.id, c.up, r.n + 1 FROM r JOIN rk_t c ON c.id = r.up WHERE r.n < 2) SELECT id, n FROM r ORDER BY 1, 2
+----
+1 0
+1 1
+1 2
+1 2
+2 0
+2 1
+2 1
+3 0
+4 0
+5 0
+
+query II
+WITH RECURSIVE r AS (SELECT id, up, 0 AS n FROM rk_t UNION ALL SELECT c.id, c.up, r.n + 1 FROM rk_t c JOIN r ON r.up = c.id WHERE r.n < 2) SELECT id, n FROM r ORDER BY 1, 2
+----
+1 0
+1 1
+1 2
+1 2
+2 0
+2 1
+2 1
+3 0
+4 0
+5 0
+
+query II
+WITH RECURSIVE r AS (SELECT id, up, 0 AS n FROM rk_t UNION ALL SELECT c.id, c.up, r.n + 1 FROM r, rk_t c WHERE c.id = r.up AND r.n < 2) SELECT id, n FROM r ORDER BY 1, 2
+----
+1 0
+1 1
+1 2
+1 2
+2 0
+2 1
+2 1
+3 0
+4 0
+5 0
+
+query II
+WITH RECURSIVE r AS (SELECT id, up, 0 AS n FROM rk_t WHERE id = 1 UNION ALL SELECT c.id, c.up, r.n + 1 FROM r JOIN rk_t c ON c.up = r.id WHERE r.n < 5) SELECT id, n FROM r ORDER BY 1
+----
+1 0
+2 1
+3 2
+4 2
+
+query I
+WITH RECURSIVE r AS (SELECT id, up, 0 AS n FROM rk_t UNION SELECT c.id, c.up, r.n + 1 FROM r JOIN rk_t c ON c.id = r.up WHERE r.n < 3 AND r.id > 1) SELECT DISTINCT id FROM r ORDER BY 1
+----
+1
+2
+3
+4
+5
+
+query III
+WITH RECURSIVE r AS (SELECT id, up, v AS s FROM rk_t UNION ALL SELECT r.id, c.up, r.s + c.v FROM r JOIN rk_t c ON c.id = r.up WHERE r.up IS NOT NULL) SELECT id, max(s), count(*) FROM r GROUP BY id ORDER BY id
+----
+1 1 1
+2 3 2
+3 6 3
+4 7 3
+5 5 1
+
+# 2. In files
+statement ok
+CHECKPOINT
+
+query II
+WITH RECURSIVE r AS (SELECT id, up, 0 AS n FROM rk_t UNION ALL SELECT c.id, c.up, r.n + 1 FROM r JOIN rk_t c ON c.id = r.up WHERE r.n < 2) SELECT id, n FROM r ORDER BY 1, 2
+----
+1 0
+1 1
+1 2
+1 2
+2 0
+2 1
+2 1
+3 0
+4 0
+5 0
+
+query II
+WITH RECURSIVE r AS (SELECT id, up, 0 AS n FROM rk_t UNION ALL SELECT c.id, c.up, r.n + 1 FROM rk_t c JOIN r ON r.up = c.id WHERE r.n < 2) SELECT id, n FROM r ORDER BY 1, 2
+----
+1 0
+1 1
+1 2
+1 2
+2 0
+2 1
+2 1
+3 0
+4 0
+5 0
+
+query II
+WITH RECURSIVE r AS (SELECT id, up, 0 AS n FROM rk_t UNION ALL SELECT c.id, c.up, r.n + 1 FROM r, rk_t c WHERE c.id = r.up AND r.n < 2) SELECT id, n FROM r ORDER BY 1, 2
+----
+1 0
+1 1
+1 2
+1 2
+2 0
+2 1
+2 1
+3 0
+4 0
+5 0
+
+query II
+WITH RECURSIVE r AS (SELECT id, up, 0 AS n FROM rk_t WHERE id = 1 UNION ALL SELECT c.id, c.up, r.n + 1 FROM r JOIN rk_t c ON c.up = r.id WHERE r.n < 5) SELECT id, n FROM r ORDER BY 1
+----
+1 0
+2 1
+3 2
+4 2
+
+query I
+WITH RECURSIVE r AS (SELECT id, up, 0 AS n FROM rk_t UNION SELECT c.id, c.up, r.n + 1 FROM r JOIN rk_t c ON c.id = r.up WHERE r.n < 3 AND r.id > 1) SELECT DISTINCT id FROM r ORDER BY 1
+----
+1
+2
+3
+4
+5
+
+query III
+WITH RECURSIVE r AS (SELECT id, up, v AS s FROM rk_t UNION ALL SELECT r.id, c.up, r.s + c.v FROM r JOIN rk_t c ON c.id = r.up WHERE r.up IS NOT NULL) SELECT id, max(s), count(*) FROM r GROUP BY id ORDER BY id
+----
+1 1 1
+2 3 2
+3 6 3
+4 7 3
+5 5 1
+
+# 3. In both
+statement ok
+UPDATE rk_t SET up = 1 WHERE id = 5
+
+statement ok
+INSERT INTO rk_t VALUES (6, 5, 6)
+
+query II
+WITH RECURSIVE r AS (SELECT id, up, 0 AS n FROM rk_t UNION ALL SELECT c.id, c.up, r.n + 1 FROM r JOIN rk_t c ON c.id = r.up WHERE r.n < 2) SELECT id, n FROM r ORDER BY 1, 2
+----
+1 0
+1 1
+1 1
+1 2
+1 2
+1 2
+2 0
+2 1
+2 1
+3 0
+4 0
+5 0
+5 1
+6 0
+
+query II
+WITH RECURSIVE r AS (SELECT id, up, 0 AS n FROM rk_t UNION ALL SELECT c.id, c.up, r.n + 1 FROM rk_t c JOIN r ON r.up = c.id WHERE r.n < 2) SELECT id, n FROM r ORDER BY 1, 2
+----
+1 0
+1 1
+1 1
+1 2
+1 2
+1 2
+2 0
+2 1
+2 1
+3 0
+4 0
+5 0
+5 1
+6 0
+
+query II
+WITH RECURSIVE r AS (SELECT id, up, 0 AS n FROM rk_t UNION ALL SELECT c.id, c.up, r.n + 1 FROM r, rk_t c WHERE c.id = r.up AND r.n < 2) SELECT id, n FROM r ORDER BY 1, 2
+----
+1 0
+1 1
+1 1
+1 2
+1 2
+1 2
+2 0
+2 1
+2 1
+3 0
+4 0
+5 0
+5 1
+6 0
+
+query II
+WITH RECURSIVE r AS (SELECT id, up, 0 AS n FROM rk_t WHERE id = 1 UNION ALL SELECT c.id, c.up, r.n + 1 FROM r JOIN rk_t c ON c.up = r.id WHERE r.n < 5) SELECT id, n FROM r ORDER BY 1
+----
+1 0
+2 1
+3 2
+4 2
+5 1
+6 2
+
+query I
+WITH RECURSIVE r AS (SELECT id, up, 0 AS n FROM rk_t UNION SELECT c.id, c.up, r.n + 1 FROM r JOIN rk_t c ON c.id = r.up WHERE r.n < 3 AND r.id > 1) SELECT DISTINCT id FROM r ORDER BY 1
+----
+1
+2
+3
+4
+5
+6
+
+query III
+WITH RECURSIVE r AS (SELECT id, up, v AS s FROM rk_t UNION ALL SELECT r.id, c.up, r.s + c.v FROM r JOIN rk_t c ON c.id = r.up WHERE r.up IS NOT NULL) SELECT id, max(s), count(*) FROM r GROUP BY id ORDER BY id
+----
+1 1 1
+2 3 2
+3 6 3
+4 7 3
+5 6 2
+6 12 3
+
+statement ok
+DROP TABLE rk_t

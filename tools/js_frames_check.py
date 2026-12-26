@@ -213,6 +213,8 @@ def misc_check(report, tmp):
         ("write_append", [{"id": 7, "name": "bo", "score": 0.25, "ok": False, "at": "2026-09-02T00:00:00"}, {"id": 9, "name": "cy", "score": 1.0, "ok": True}],
          "writeTable append: one more row"),
         ("write_frame", [r for r in everything if r["v"] > 2], "writeTable of a frame (readParquet, filtered): its rows"),
+        ("write_by_name", [{"id": 1, "qty": 100, "note": "none"}], "writeTable append of a frame: each column in the table's of its name"),
+        ("write_overwrite_fails", [{"why": "refused", "kept": 3}], "writeTable overwrite of a frame that fails: the old table as it was"),
     ]
     for key, want, text in rows_back:
         got_rows = got.get(key)
@@ -483,6 +485,29 @@ def static_check(report):
                      else f"js/{name}: static node: import {bad[0]!r}")
 
 
+def printed_check(report):
+    """A connection, or a frame that holds one, printed or made JSON shows nothing that signs in (a log would keep it)."""
+    index = "file://" + os.path.realpath(os.path.join(HERE, "..", "js", "index.js"))
+    script = f"""
+import {{ inspect }} from "node:util";
+import {{ Pondra }} from {json.dumps(index)};
+const db = new Pondra("http://127.0.0.1:1", {{ token: "KEPT-token" }}), user = new Pondra("http://127.0.0.1:1", {{ user: "ann", password: "KEPT-word" }});
+db.owner = "KEPT-owner";
+const kept = ["KEPT", user.basic.slice(6), db.session, user.session];
+const frame = db.table("t"), shown = [];
+for (const [name, it] of Object.entries({{ db, user, frame, at: db.at({{ version: 1 }}), group: frame.groupBy("a") }})) {{
+  for (const [how, text] of [["console.log", inspect(it)], ["its fields", inspect(it, {{ depth: 9, customInspect: false }})], ["JSON", JSON.stringify(it)]]) {{
+    if (kept.some((k) => text.includes(k))) shown.push(`${{name}}: ${{how}}`);
+  }}
+}}
+console.log(JSON.stringify({{ shown, frame: inspect(frame), signs: db.token }}));"""
+    done = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, timeout=60)
+    said = json.loads(done.stdout) if done.returncode == 0 else {"shown": [done.stderr.strip()[-300:]]}
+    want = {"shown": [], "frame": "<pondra Frame\nSELECT * FROM t\n>", "signs": "KEPT-token"}
+    report.check(said == want, "a connection or a frame, printed or made JSON, shows no token, password, key or session" if said == want
+                 else f"printed: {said!r}")
+
+
 def builtins_check(report, tmp):
     """`from pondra import *` leaves Python's sum, len, max, min and all alone; pondra.sum is still the frame's."""
     snippet = (
@@ -518,6 +543,7 @@ def main():
         lambda: misc_check(report, tmp),
         lambda: client_check(A.port, report, tmp),
         lambda: starting_check(report, tmp),
+        lambda: printed_check(report),
         lambda: another_check(A.port + 2, report, tmp),
         lambda: start_check(A.port + 4, report, tmp),
         lambda: static_check(report),

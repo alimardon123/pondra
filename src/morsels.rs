@@ -7,9 +7,14 @@
 //! DuckDB's and Velox's threads take row groups. At SF10 on 4 cores (11-09, main 43359c6, interleaved runs): TPC-DS
 //! 83.0 s to 80.0 s, q72 1.02 to 0.55 s, q22 4.10 to 2.58 s, q99 0.37 to 0.15 s (each half idle before); TPC-H, whose
 //! dates are spread through its files, as it was.
+//!
+//! And DataFusion cuts no scan of under 1 MB of files: one core reads it. Numbers packed (ADR-097, ADR-129) make a table of millions
+//! of rows as small as that, so a scan of many rows is cut whatever its bytes, where its files' entries say they have row groups to
+//! share (`SmallFiles`).
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::Result;
+use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -24,6 +29,10 @@ const PER_PARTITION: usize = 4;
 /// The least a morsel holds, in file bytes: a small file isn't worth the opens.
 const LEAST: u64 = 16 << 20;
 
+/// The least rows of a scan that is cut however few bytes it reads (`SmallFiles`): two row groups of 65,000 rows read as fast by two
+/// cores as by one, and from there on faster (12-25, 4 cores: 250,000 rows filtered 6.8 to 5.7 ms, 500,000 grouped 14.3 to 12.6).
+const MANY: usize = 1 << 17;
+
 /// The rule (`optimize::physical_rules`, after the exchanges and DataFusion's own ranges are in place).
 #[derive(Debug)]
 pub struct Morsels;
@@ -31,7 +40,7 @@ pub struct Morsels;
 /// It changes a scan of files and nothing else (a hot scan is none).
 impl crate::optimize::PhysicalLooks for Morsels {
     fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool {
-        crate::optimize::any_exec(plan, &mut |p| p.downcast_ref::<DataSourceExec>().is_some_and(|s| s.data_source().downcast_ref::<FileScanConfig>().is_some()))
+        crate::optimize::any_exec(plan, &mut |p| files(p).is_some())
     }
 }
 
@@ -42,10 +51,9 @@ impl PhysicalOptimizerRule for Morsels {
             return Ok(plan);
         }
         crate::optimize::execs_up(plan, &mut |p| {
-            let Some(scan) = p.downcast_ref::<DataSourceExec>() else { return Ok(Transformed::no(p)) };
-            let Some(files) = scan.data_source().downcast_ref::<FileScanConfig>() else { return Ok(Transformed::no(p)) };
+            let Some(files) = files(&p) else { return Ok(Transformed::no(p)) };
             Ok(match finer(files) {
-                Some(groups) => Transformed::yes(DataSourceExec::from_data_source(FileScanConfigBuilder::from(files.clone()).with_file_groups(groups).build()) as Arc<dyn ExecutionPlan>),
+                Some(groups) => Transformed::yes(scan(files, groups)),
                 None => Transformed::no(p),
             })
         })
@@ -55,6 +63,101 @@ impl PhysicalOptimizerRule for Morsels {
     fn name(&self) -> &str { "Morsels" }
 
     fn schema_check(&self) -> bool { true }
+}
+
+/// The files `p` scans, if it is a scan of files.
+fn files(p: &Arc<dyn ExecutionPlan>) -> Option<&FileScanConfig> {
+    p.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref()
+}
+
+/// The scan `files` with `groups` for its own.
+fn scan(files: &FileScanConfig, groups: Vec<FileGroup>) -> Arc<dyn ExecutionPlan> {
+    DataSourceExec::from_data_source(FileScanConfigBuilder::from(files.clone()).with_file_groups(groups).build())
+}
+
+/// The rule for scans of few bytes and many rows (`shared`), which cuts them as DataFusion cuts a bigger one, right before it places
+/// its exchanges, so they and the sorts are placed the same. (A scan that is the whole plan it leaves alone, as DataFusion does: its
+/// rows come in the file's order.)
+#[derive(Debug)]
+pub struct SmallFiles;
+
+impl crate::optimize::PhysicalLooks for SmallFiles {
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> bool {
+        crate::optimize::any_exec(plan, &mut |p| files(p).is_some_and(|f| shared(f, config).is_some()))
+    }
+}
+
+impl PhysicalOptimizerRule for SmallFiles {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        let cut = |p: &Arc<dyn ExecutionPlan>| files(p).and_then(|f| Some(scan(f, shared(f, config)?)));
+        crate::optimize::execs_up(plan, &mut |p| {
+            let cuts: Vec<_> = p.children().into_iter().map(cut).collect();
+            if cuts.iter().all(Option::is_none) {
+                return Ok(Transformed::no(p));
+            }
+            let children = cuts.into_iter().zip(p.children()).map(|(cut, was)| cut.unwrap_or_else(|| was.clone())).collect();
+            Ok(Transformed::yes(datafusion::physical_plan::replace_children_if_necessary(p, children)?))
+        })
+        .data()
+    }
+
+    fn name(&self) -> &str { "SmallFiles" }
+
+    fn schema_check(&self) -> bool { true }
+}
+
+/// A scan of too few bytes for DataFusion to cut (`repartition_file_min_size`), its files' row groups dealt out to the cores by their
+/// rows, each core's side by side. (Not cut evenly by bytes: of so small a file the footer is a good part.) `None` where it is of too
+/// few rows (`MANY`), or has a partition for each core or row group already, or its order or partitioning is asked for.
+/// (A file read with a selection of its own, a table's with deleted rows, is dealt too: the selection is of the whole file, and each
+/// range reads its own row groups' part of it, as where DataFusion cuts a bigger one.)
+fn shared(files: &FileScanConfig, config: &ConfigOptions) -> Option<Vec<FileGroup>> {
+    let all = || files.file_groups.iter().flat_map(FileGroup::iter);
+    if !config.optimizer.repartition_file_scans || files.preserve_order || files.output_partitioning.is_some() || !files.output_ordering.is_empty() {
+        return None;
+    }
+    if all().map(|f| f.effective_size()).sum::<u64>() >= config.optimizer.repartition_file_min_size as u64 {
+        return None;
+    }
+    let rows_of = |f: &PartitionedFile| f.statistics.as_ref().and_then(|s| s.num_rows.get_value().copied()).unwrap_or(0);
+    let rows: usize = all().map(rows_of).sum();
+    if rows.min(files.limit.unwrap_or(rows)) < MANY {
+        return None;
+    }
+    // (each row group's rows and bytes; a file whose entry doesn't list them, or that is read in part, is one piece)
+    let mut pieces = vec![];
+    for f in all() {
+        match f.extension::<crate::scan::RangesOfRows>().map(|r| r.0.as_slice()) {
+            Some(starts) if starts.len() > 1 && f.range.is_none() => {
+                let ends = starts[1..].iter().copied().chain([f.object_meta.size]);
+                pieces.extend(starts.iter().zip(ends).map(|(from, to)| f.clone().with_range(*from as i64, to as i64)).map(|piece| (piece, rows_of(f) / starts.len())));
+            }
+            _ => pieces.push((f.clone(), rows_of(f))),
+        }
+    }
+    let parts = pieces.len().min(config.execution.target_partitions);
+    let (each, mut before, mut dealt) = (rows.div_ceil(parts.max(1)), 0, vec![vec![]; parts]);
+    for (piece, n) in pieces {
+        dealt[((before + n / 2) / each).min(parts - 1)].push(piece);
+        before += n;
+    }
+    let dealt: Vec<_> = dealt.into_iter().filter(|d| !d.is_empty()).map(|d| FileGroup::new(joined(d))).collect();
+    (dealt.len() > files.file_groups.len()).then_some(dealt)
+}
+
+/// Neighbouring ranges of one file as one: each range read opens the file.
+fn joined(pieces: Vec<PartitionedFile>) -> Vec<PartitionedFile> {
+    let mut out: Vec<PartitionedFile> = vec![];
+    for piece in pieces {
+        if let (Some(last), Some(range)) = (out.last_mut(), &piece.range) {
+            if let Some(before) = last.range.as_mut().filter(|before| before.end == range.start && last.object_meta.location == piece.object_meta.location) {
+                before.end = range.end;
+                continue;
+            }
+        }
+        out.push(piece);
+    }
+    out
 }
 
 /// The scan's ranges cut finer, as many groups as it had (its partitions), each a run of neighbouring morsels (the
@@ -87,7 +190,6 @@ mod tests {
     use super::*;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::datasource::physical_plan::FileSource;
-    use datafusion::datasource::listing::PartitionedFile;
     use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
     use datafusion::datasource::physical_plan::{ArrowSource, CsvSource, ParquetSource};
     use datafusion::execution::object_store::ObjectStoreUrl;
@@ -153,8 +255,8 @@ mod tests {
         selected.extensions.insert(1u8);
         let beside = |f: PartitionedFile| finer(&scan(vec![vec![f], vec![PartitionedFile::new("b.parquet", 1 << 30)]]));
         assert!(beside(selected.clone()).is_none(), "a file read with its own selection");
-        assert!(beside(selected.with_extension(crate::scan::RangesOfRows)).is_none(), "and marked");
-        assert!(beside(PartitionedFile::new("a.parquet", 1 << 30).with_extension(crate::scan::RangesOfRows)).is_some(), "a table's file, marked and nothing else");
+        assert!(beside(selected.with_extension(crate::scan::RangesOfRows::default())).is_none(), "and marked");
+        assert!(beside(PartitionedFile::new("a.parquet", 1 << 30).with_extension(crate::scan::RangesOfRows::default())).is_some(), "a table's file, marked and nothing else");
     }
 
     /// Three big files, each a group: what a scan of a compressed CSV or JSON folder looks like on 3 cores.
@@ -168,5 +270,98 @@ mod tests {
         assert!(finer(&scan_of(Arc::new(CsvSource::new(schema())), FileCompressionType::GZIP, three())).is_none(), "a gzipped CSV");
         assert!(finer(&scan_of(Arc::new(ArrowSource::new_file_source(schema())), FileCompressionType::UNCOMPRESSED, three())).is_some(), "an Arrow file is cut");
         assert!(finer(&scan_of(Arc::new(ArrowSource::new_stream_file_source(schema())), FileCompressionType::UNCOMPRESSED, three())).is_none(), "an Arrow stream");
+    }
+
+    /// A plan over a scan of one file of `rows` rows, `groups` row groups of 30 KB each (0: its entry doesn't say) and a footer to fill
+    /// `bytes`, and the row groups each partition reads by the rule, or `None` where it leaves the scan as it is.
+    fn read_by(bytes: u64, rows: usize, groups: u64, change: impl Fn(&mut FileScanConfig)) -> Option<Vec<usize>> {
+        use crate::optimize::PhysicalLooks;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        let starts: Vec<u64> = (0..groups).map(|g| 4 + g * (30 << 10)).collect();
+        let stats = datafusion::common::Statistics { num_rows: datafusion::common::stats::Precision::Exact(rows), ..datafusion::common::Statistics::new_unknown(&schema()) };
+        let file = PartitionedFile::new("a.parquet", bytes).with_statistics(Arc::new(stats)).with_extension(crate::scan::RangesOfRows(starts.clone()));
+        let mut config = scan(vec![vec![file]]);
+        change(&mut config);
+        let mut options = ConfigOptions::default();
+        options.execution.target_partitions = 4;
+        let alone = DataSourceExec::from_data_source(config) as Arc<dyn ExecutionPlan>;
+        assert_eq!(files(&SmallFiles.optimize(alone.clone(), &options).unwrap()).unwrap().file_groups.len(), 1, "a scan that is the whole plan keeps its order");
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(alone));
+        if !SmallFiles.looks(&plan, &options) {
+            return None;
+        }
+        let plan = SmallFiles.optimize(plan, &options).unwrap();
+        let groups = &files(plan.children()[0]).unwrap().file_groups;
+        assert!(groups.iter().all(|g| g.len() == 1), "one range each: neighbours are joined");
+        // (a range reads the row groups that start in it)
+        let read: Vec<usize> = ranges(groups).iter().map(|(_, from, to)| starts.iter().filter(|&&s| (*from..*to).contains(&(s as i64))).count()).collect();
+        assert_eq!(read.iter().sum::<usize>(), starts.len(), "each row group once");
+        Some(read)
+    }
+
+    #[test]
+    fn a_small_file_of_many_rows_is_shared_by_its_row_groups() {
+        let small = 700 << 10;
+        let as_is = |_: &mut FileScanConfig| {};
+        assert_eq!(read_by(small, 2_000_000, 16, as_is), Some(vec![4; 4]), "as many each, though the last quarter of its bytes is its footer");
+        assert_eq!(read_by(small, 2_000_000, 5, as_is), Some(vec![1, 1, 2, 1]));
+        assert_eq!(read_by(small, 2_000_000, 2, as_is), Some(vec![1, 1]), "two row groups");
+        assert_eq!(read_by(small, 2_000_000, 1, as_is), None, "one row group");
+        assert_eq!(read_by(small, 2_000_000, 0, as_is), None, "a file that may be one row group");
+        assert_eq!(read_by(small, 100_000, 16, as_is), None, "few rows");
+        assert_eq!(read_by(1 << 20, 2_000_000, 16, as_is), None, "DataFusion's to cut");
+        assert_eq!(read_by(small, 2_000_000, 16, |f| f.limit = Some(10)), None, "ten rows are read");
+        assert_eq!(read_by(small, 2_000_000, 16, |f| f.preserve_order = true), None, "a scan that keeps its order");
+    }
+
+    /// A small file a third of whose rows are deleted, read by four cores and by one: the same rows, none of the deleted, each with its
+    /// place in the file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_small_file_with_deleted_rows_answers_the_same_shared() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
+        use datafusion::common::{stats::Precision, Statistics};
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        const ROWS: i64 = 200_000;
+        let of = |from: i64| RecordBatch::try_from_iter([("i", Arc::new(Int64Array::from_iter_values(from..from + ROWS / 8)) as ArrayRef)]).unwrap();
+        let mut w = crate::file_formats::parquet::writer(of(0).schema(), &[], &[of(0)])?;
+        for from in (0..ROWS).step_by(ROWS as usize / 8) {
+            w.write(&of(from))?;
+            w.flush()?;
+        }
+        let footer = w.finish()?;
+        let bytes = std::mem::take(w.inner_mut());
+        let path = std::env::temp_dir().join(format!("pondra-shared-{}.parquet", uuid::Uuid::new_v4()));
+        std::fs::write(&path, &bytes)?;
+        let file = crate::scan::File {
+            key: path.to_str().unwrap().trim_start_matches('/').to_string(), size: bytes.len() as u64, rows: ROWS as u64, partition: vec![],
+            deleted: Some(Arc::new((0..ROWS as u64).step_by(3).collect())), range: None, only: None, bytes: None,
+            stats: Arc::new(Statistics { num_rows: Precision::Inexact(ROWS as usize), ..Statistics::new_unknown(&of(0).schema()) }),
+            modified: None, format: &crate::file_formats::parquet::PARQUET, groups: crate::manifest::split_offsets(&footer),
+        };
+        assert_eq!(file.groups.len(), 8);
+        let table = Arc::new(crate::scan::Files { store: ObjectStoreUrl::local_filesystem(), file_schema: of(0).schema(), partition: vec![], files: vec![file], adapter: None, row: Some(crate::file_formats::place("place")) });
+        let answers = async |cores: usize, sql: &str| {
+            let state = datafusion::execution::SessionStateBuilder::new().with_config(SessionConfig::new().with_target_partitions(cores)).with_default_features();
+            let ctx = SessionContext::new_with_state(state.with_physical_optimizer_rules(crate::optimize::physical_rules()).build());
+            ctx.register_table("t", table.clone())?;
+            let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+            let shared = format!("{cores} groups");
+            let shown = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+            anyhow::ensure!(cores == 1 || shown.contains(&shared), "{shown}");
+            Ok(datafusion::arrow::util::pretty::pretty_format_batches(&datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?)?.to_string())
+        };
+        let kept = || (0..ROWS).filter(|i| i % 3 != 0);
+        for (sql, has) in [
+            ("SELECT count(*), sum(i), sum(place) FROM t WHERE place = i", format!("| {} | {1} | {1} |", kept().count(), kept().sum::<i64>())),
+            ("SELECT count(i), min(i), max(i) FROM t WHERE i % 7 = 3", format!("| {} | 10 | {} |", kept().filter(|i| i % 7 == 3).count(), kept().filter(|i| i % 7 == 3).max().unwrap())),
+            ("SELECT place, i FROM t WHERE i % 25000 = 1 ORDER BY i", "| 25001 | 25001 |".to_string()),
+        ] {
+            let four = answers(4, sql).await?;
+            assert_eq!(four, answers(1, sql).await?, "{sql}");
+            let packed = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(packed(&four).contains(&has), "{sql}: {four}, not {has}");
+        }
+        std::fs::remove_file(&path)?;
+        Ok(())
     }
 }

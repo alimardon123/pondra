@@ -550,6 +550,12 @@ export class Frame {
 
   // what it is
 
+  /** What `console.log` shows of it in Node and Bun: its statement, as Python's repr. */
+  [Symbol.for("nodejs.util.inspect.custom")]() {
+    const known = ![this._query, ...this._ctes.values()].some(isPromise);
+    return `<pondra Frame\n${known ? this._known() : "(a step of it waits on the node for its columns: await frame.sql() gives its SQL)"}\n>`;
+  }
+
   /** The one SQL statement this frame is: each step a CTE. */
   async sql() {
     const query = await this._query;
@@ -564,8 +570,11 @@ export class Frame {
     if ([this._query, ...this._ctes.values()].some(isPromise)) {
       throw new Error(`${what} takes a frame whose SQL is known now, and this one's waits on the node (a step that reads its columns): await frame.sql() first and write the IN with sqlExpr`);
     }
-    return stepped(this._query, [...this._ctes].map(([name, q]) => `${name} AS (${q})`));
+    return this._known();
   }
+
+  /** The statement, where every part of it is text already. */
+  _known() { return stepped(this._query, [...this._ctes].map(([name, q]) => `${name} AS (${q})`)); }
 
   /** Is this a statement rather than a query (`EXPLAIN …`, `SHOW …`)? It runs as it is. */
   _statement() {
@@ -922,14 +931,17 @@ export class Frame {
     return this._con.sql(`${head} ${text}`, this._params);
   }
 
-  /** Its rows into a table: `create` (CREATE TABLE … AS), `append` (INSERT) or `overwrite` (a new
-   * table in its place), as Python's `write_table`. */
+  /** Its rows into a table: `create` (CREATE TABLE … AS), `append` (INSERT: each column into the
+   * table's of its name, whatever order the frame has them in, a column left out taking its default) or `overwrite`
+   * (a new table in its place, in one commit, so a query that fails leaves the old table as it was), as Python's
+   * `write_table`. */
   async writeTable(name, { mode = "create" } = {}) {
     const text = await this.sql();
+    const into = mode === "append" ? `${name} (${(await this.columns()).map(quote).join(", ")})` : name;
     const bodies = new Map([
       ["create", `CREATE TABLE ${name} AS ${text}`],
-      ["append", `INSERT INTO ${name} ${text}`],
-      ["overwrite", `DROP TABLE IF EXISTS ${name}; CREATE TABLE ${name} AS ${text}`],
+      ["append", `INSERT INTO ${into} ${text}`],
+      ["overwrite", `CREATE OR REPLACE TABLE ${name} AS ${text}`],
     ]);
     if (!bodies.has(mode)) throw new Error(`mode ${mode}: create, append or overwrite`);
     return this._con.sql(bodies.get(mode), this._params);

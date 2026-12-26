@@ -950,6 +950,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         ast::TableFactor::Table { name, .. } => Some(object(name)),
         _ => None,
     };
+    let sql = &*crate::text::uncommented(sql);
     let head = head(sql);
     // A query is a write only as `SELECT … INTO t` (below): one statement that can't say INTO is none, unparsed (a SELECT
     // goes past here on every door).
@@ -2865,9 +2866,7 @@ async fn drop_orphans(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &A
     use datafusion::prelude::ident;
     let ctx = lake.session();
     let orphan_df = ctx.read_batch(orphans)?;
-    let left: Vec<&str> = c_stored.iter().map(String::as_str).collect();
-    let right: Vec<String> = (0..c_stored.len()).map(|i| format!("__o{i}")).collect();
-    let right: Vec<&str> = right.iter().map(String::as_str).collect();
+    let on = crate::engine::alike(c_stored.iter().enumerate().map(|(i, c)| (c.clone(), format!("__o{i}"))));
     let own: Vec<_> = live.iter().map(|(s, _, _)| ident(*s)).collect();
     let mut left_out = vec![];
     let mut i = 0;
@@ -2879,13 +2878,13 @@ async fn drop_orphans(lake: &Lake, table: &str, meta: &Arc<TableMeta>, rules: &A
         }
         let schema = crate::answer::schema(&cols)?;
         let df = crate::query::files_once(lake, &ctx, &[&f], meta, &schema).await?;
-        let gone = df.clone().join(orphan_df.clone(), JoinType::LeftSemi, &left, &right, None)?.select(own.clone())?.collect().await?;
+        let gone = df.clone().join_on(orphan_df.clone(), JoinType::LeftSemi, on.clone())?.select(own.clone())?.collect().await?;
         if gone.iter().all(|b| b.num_rows() == 0) {
             i += 1;
             continue;
         }
         left_out.extend(gone);
-        let kept = df.join(orphan_df.clone(), JoinType::LeftAnti, &left, &right, None)?.execute_stream().await?;
+        let kept = df.join_on(orphan_df.clone(), JoinType::LeftAnti, on.clone())?.execute_stream().await?;
         // (the rewritten file keeps what the writer doesn't set and the file had: its spec, and its place in the table's order)
         let written = crate::tier::write_streams_as(lake, table, Some(meta.as_ref()), [kept], 4_000_000, crate::tier::file_keys(&meta), meta.partition.as_deref()).await?;
         let replaced: Vec<DataFile> = written.into_iter().map(|nf| DataFile { spec: f.spec, ord: f.ord, whole: f.whole, until: f.until, ..nf }).collect();
@@ -4447,10 +4446,17 @@ async fn leave_mark(app: &crate::app::App, lake: &Arc<Lake>, there: bool, table:
     Ok(())
 }
 
+/// The error of a statement that couldn't be read, `why`: the code its words tell, and a syntax error where they tell none, never an
+/// internal one.
+fn misread(why: String) -> anyhow::Error {
+    let e = anyhow::Error::msg(why);
+    if crate::codes::of(&e) == "XX000" { crate::codes::coded("42601", format!("{e}")) } else { e }
+}
+
 /// `run_listed`'s statement itself, whether it was sent before or not.
 async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     if let Stmt::Invalid(why) = stmt {
-        bail!(why);
+        return Err(misread(why));
     }
     if let Stmt::Refused(code, why) = stmt {
         return Err(crate::codes::coded(code, why));
@@ -4518,6 +4524,7 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
     };
     crate::constraints::may_reference_in(lake, &stmt, &by.scope).await?; // (a FOREIGN KEY's maker reads all of its parent: 12-08 audit M1)
     if let Stmt::Ddl(ddls) = stmt {
+        crate::users::may_lock(app, &ddls, by).await?;
         return Box::pin(ddl_listed(app, ddls, &job, named, files, by)).await;
     }
     if inbox {
@@ -6379,12 +6386,12 @@ mod tests {
         assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
     }
 
-    /// `t (id, boss)` with one FOREIGN KEY `up` on `boss` to itself, checked as `on` says.
+    /// `t (id, "Boss")` with one FOREIGN KEY `up` on `"Boss"` to itself, checked as `on` says.
     async fn self_linked(lake: &Lake, on: crate::table_record::OnViolation) -> Result<()> {
         let key = table_key("t");
         let mut m = lake.cat.get::<TableMeta>(&key).await?.context("no t")?;
         let references = Some(("t".to_string(), vec!["id".to_string()]));
-        m.constraints = vec![crate::table_record::Constraint { name: "up".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["boss".into()], references, full: false, index: false, enforced: false, on: Some(on), id: "up1".into(), held: Default::default() }];
+        m.constraints = vec![crate::table_record::Constraint { name: "up".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["Boss".into()], references, full: false, index: false, enforced: false, on: Some(on), id: "up1".into(), held: Default::default() }];
         lake.cat.commit(vec![(key, json(&m))], &[]).await?;
         Ok(())
     }
@@ -6394,11 +6401,11 @@ mod tests {
     async fn two_shares(lake: &Lake, orphan: bool) -> Result<Written> {
         let ctx = lake.session();
         let children = match orphan {
-            true => "SELECT CAST(2 AS BIGINT) AS id, CAST(1 AS BIGINT) AS boss UNION ALL SELECT CAST(3 AS BIGINT), CAST(9 AS BIGINT)",
-            false => "SELECT CAST(2 AS BIGINT) AS id, CAST(1 AS BIGINT) AS boss",
+            true => "SELECT CAST(2 AS BIGINT) AS id, CAST(1 AS BIGINT) AS \"Boss\" UNION ALL SELECT CAST(3 AS BIGINT), CAST(9 AS BIGINT)",
+            false => "SELECT CAST(2 AS BIGINT) AS id, CAST(1 AS BIGINT) AS \"Boss\"",
         };
         let first = write_rows(lake, &ctx, "t", ctx.sql(children).await?, None).await?;
-        let second = write_rows(lake, &ctx, "t", ctx.sql("SELECT CAST(1 AS BIGINT) AS id, CAST(NULL AS BIGINT) AS boss").await?, None).await?;
+        let second = write_rows(lake, &ctx, "t", ctx.sql("SELECT CAST(1 AS BIGINT) AS id, CAST(NULL AS BIGINT) AS \"Boss\"").await?, None).await?;
         crate::spmd::gathered(lake, "t", vec![Ok(first), Ok(second)])
     }
 
@@ -6408,7 +6415,7 @@ mod tests {
     async fn a_bulk_writes_self_reference_is_settled_over_its_shares() {
         use crate::table_record::OnViolation;
         let lake = Lake::open(&format!("memory://settled-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
-        create_table(&lake, "t", r#"{"columns": [["id", "Int64"], ["boss", "Int64"]]}"#).await.unwrap();
+        create_table(&lake, "t", r#"{"columns": [["id", "Int64"], ["Boss", "Int64"]]}"#).await.unwrap();
         let rows = |w: &Written| w.files.iter().map(|f| f.rows).sum::<u64>();
 
         self_linked(&lake, OnViolation::Fail).await.unwrap();
@@ -6420,7 +6427,7 @@ mod tests {
         let mut w = two_shares(&lake, true).await.unwrap();
         let e = settled(&lake, "t", &mut w).await.err().expect("refused");
         assert_eq!(crate::codes::of(&e), "23503", "{e:#}");
-        assert!(format!("{e:#}").contains("Key (boss)=(9) is not present in table \"t\""), "{e:#}");
+        assert!(format!("{e:#}").contains("Key (Boss)=(9) is not present in table \"t\""), "{e:#}");
         assert!(w.files.is_empty(), "the write's files are let go");
 
         self_linked(&lake, OnViolation::Keep).await.unwrap();
@@ -6464,14 +6471,14 @@ mod tests {
     async fn an_enforced_self_reference_says_as_of_when_it_read_its_parent() {
         use crate::table_record::OnViolation;
         let lake = Lake::open(&format!("memory://enforced-self-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
-        create_table(&lake, "t", r#"{"columns": [["id", "Int64"], ["boss", "Int64"]]}"#).await.unwrap();
+        create_table(&lake, "t", r#"{"columns": [["id", "Int64"], ["Boss", "Int64"]]}"#).await.unwrap();
         self_linked(&lake, OnViolation::Fail).await.unwrap();
         let key = table_key("t");
         let mut m = lake.cat.get::<TableMeta>(&key).await.unwrap().unwrap();
         m.constraints[0].enforced = true;
         lake.cat.commit(vec![(key, json(&m))], &[]).await.unwrap();
         let seq = Sequencer::start(lake.clone(), None).await.unwrap();
-        let parent = write_files(&lake, &lake.session(), "t", "SELECT CAST(9 AS BIGINT) AS id, CAST(NULL AS BIGINT) AS boss", "parent-9", None).await.unwrap().expect("files");
+        let parent = write_files(&lake, &lake.session(), "t", "SELECT CAST(9 AS BIGINT) AS id, CAST(NULL AS BIGINT) AS \"Boss\"", "parent-9", None).await.unwrap().expect("files");
         record(&lake, parent, &seq).await.unwrap();
         let mut w = two_shares(&lake, true).await.unwrap();
         settled(&lake, "t", &mut w).await.unwrap();
@@ -6604,7 +6611,7 @@ mod tests {
             // (a file's rows deleted by place, and a scan of each row's place, refused: through the table's own scan)
             let f = &meta.files[1];
             let path = std::path::Path::new(lake.full(&f.path).trim_start_matches("file://")).to_path_buf();
-            let file = |deleted: Option<Vec<u64>>| crate::scan::File { key: path.to_str().unwrap().trim_start_matches('/').to_string(), size: f.bytes, rows: f.rows, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, bytes: None, stats: Arc::new(datafusion::common::Statistics::new_unknown(&schema)), modified: None, format: &VORTEX };
+            let file = |deleted: Option<Vec<u64>>| crate::scan::File { key: path.to_str().unwrap().trim_start_matches('/').to_string(), size: f.bytes, rows: f.rows, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, bytes: None, stats: Arc::new(datafusion::common::Statistics::new_unknown(&schema)), modified: None, format: &VORTEX, groups: vec![] };
             let files = |row, deleted| crate::scan::Files { store: datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(), file_schema: schema.clone(), partition: vec![], files: vec![file(deleted)], adapter: None, row };
             assert_eq!(count(ctx.read_table(Arc::new(files(None, Some(vec![0, 7, 999]))))?).await?, 997, "its rows but the three deleted");
             let placed = ctx.read_table(Arc::new(files(Some(crate::file_formats::place("__row")), None)))?.collect().await.err().expect("refused").to_string();

@@ -104,6 +104,10 @@ pub trait BlockIndex: Send + Sync {
     fn load_pages<'a>(&'a self, _file: &'a Stored) -> BoxFuture<'a, Result<()>> { Box::pin(async { Ok(()) }) }
     /// Whether `load_pages` has nothing left to load (a lookup then needs no place to read from).
     fn pages_loaded(&self) -> bool { true }
+    /// The work of a read of `rows` rows lying anywhere that finds them by its columns `by` first, as a share of the work of
+    /// unpacking the file whole: those columns, and of the others the pages such rows are in. None: its index doesn't say.
+    /// Needs the index `load_pages` loaded.
+    fn share_of(&self, _by: &[&str], _rows: usize) -> Option<f64> { None }
     /// The bytes its index holds in memory (`serve::Groups` charges them).
     fn bytes(&self) -> usize { 0 }
     /// Block `b`'s rows at `places` (`(from, rows)`, in order, none overlapping; fewer past its end), every column, in one batch: where
@@ -202,12 +206,14 @@ pub struct Finished {
     pub stats: Box<dyn FileStats + Send>,
 }
 
-/// What a file's format kept of its columns, as it wrote them: what the manifest's entry takes (`manifest::Seen`, `DataFile::sizes`).
+/// What a file's format kept of its columns, as it wrote them: what the manifest's entry takes (`manifest::Seen`, `DataFile::sizes`, `DataFile::split_offsets`).
 pub trait FileStats {
     /// Column `name`'s min and max, when the format kept them exactly for every block that holds a value.
     fn range(&self, schema: &Schema, name: &str) -> Option<(ScalarValue, ScalarValue)>;
     /// Each column of no fixed width, its bytes before compression.
     fn sizes(&self) -> BTreeMap<String, u64>;
+    /// Where its row groups start, if a scan is to share it by them (`DataFile::split_offsets`).
+    fn split_offsets(&self) -> Vec<u64> { Vec::new() }
 }
 
 /// The registry's file formats section.
@@ -387,7 +393,7 @@ mod tests {
             std::fs::write(&path, w.finish().unwrap().bytes).unwrap();
             let key = path.to_str().unwrap().trim_start_matches('/').to_string();
             let stats = Arc::new(datafusion::common::Statistics::new_unknown(&schema));
-            crate::scan::File { key, size: std::fs::metadata(&path).unwrap().len(), rows: 10, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, bytes: None, stats, modified: None, format }
+            crate::scan::File { key, size: std::fs::metadata(&path).unwrap().len(), rows: 10, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, bytes: None, stats, modified: None, format, groups: vec![] }
         };
         let files_of = |files| crate::scan::Files { store: datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(), file_schema: schema.clone(), partition: vec![], files, adapter: None, row: None };
         let ctx = datafusion::prelude::SessionContext::new();

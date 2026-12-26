@@ -2,7 +2,7 @@
 //! and ODBC's metadata calls, BI tools. Built from the lake's own catalog for each query that
 //! reads it — tables, views, materialized views, their columns with Postgres's types, keys,
 //! defaults, functions — with the functions those queries call, and their SQL rewritten where
-//! it says things only Postgres says (`OPERATOR(pg_catalog.~)`, `::regclass`, `COLLATE`).
+//! it says things only Postgres says (`OPERATOR(pg_catalog.~)`, `::regclass`).
 //!
 //! Every object keeps its oid from one query to the next (a hash of its name), so a client that
 //! looks a table up and then asks about its columns by oid gets the same table.
@@ -238,7 +238,7 @@ pub fn wanted(sql: &str) -> bool {
     static WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync::LazyLock::new(|| {
         aho_corasick::AhoCorasick::builder()
             .ascii_case_insensitive(true)
-            .build(BEFORE_A_BRACKET.into_iter().chain(["pg_", "information_schema", "::reg", "current_user", "session_user", "current_role", "current_schemas", "collate", "obj_description", "col_description", "current_setting", "set_config",
+            .build(BEFORE_A_BRACKET.into_iter().chain(["pg_", "information_schema", "::reg", "current_user", "session_user", "current_role", "current_schemas", "obj_description", "col_description", "current_setting", "set_config",
                 // (`REGS`: as a cast writes one, by name, and as `rewrite` leaves it, which the run asks again)
                 "as regclass", "as regtype", "as regnamespace", "as regrole", "as regproc", "to_regclass", "to_regtype", "to_regnamespace", "to_regrole", "to_regproc", "pondra_reg", "pondra_oid"]))
             .expect("the catalog's words")
@@ -3261,8 +3261,8 @@ fn parsed(sql: &str) -> Option<Vec<ast::Statement>> {
 }
 
 /// `sql` with what only Postgres says said so DataFusion takes it: catalog tables by their
-/// schema, `OPERATOR(pg_catalog.~)` as `~`, `::regclass` and its kin as functions, `COLLATE`
-/// dropped, `current_user` as the user. Unchanged if it doesn't parse (`parsed`).
+/// schema, `OPERATOR(pg_catalog.~)` as `~`, `::regclass` and its kin as functions,
+/// `current_user` as the user. Unchanged if it doesn't parse (`parsed`).
 pub fn rewrite(sql: &str, user: &str, schema: &str) -> String {
     let Some(mut stmts) = parsed(&plain_any(sql)) else { return sql.to_string() };
     let mut r = Rewriter { user: if user.is_empty() { "pondra" } else { user }, schema, aliases: Aliases::default(), tableoids: crate::text::contains_ci(sql, "tableoid") };
@@ -4059,7 +4059,6 @@ impl VisitorMut for Rewriter<'_> {
             }
         }
         let replaced = match e {
-            ast::Expr::Collate { expr, .. } => Some((**expr).clone()),
             // `conrelid::regclass IN ('a', 'b')`: each string the relation it names.
             ast::Expr::InList { expr: x, list, .. } if reg(x).is_some() => {
                 if let Some(kind) = reg(x) {
@@ -4772,7 +4771,7 @@ mod tests {
 
     #[test]
     fn the_catalogs_words_are_found_whatever_their_case() {
-        for sql in ["SELECT * FROM PG_CLASS", "select Current_User", "SELECT x::RegClass", "SELECT 1 FROM Information_Schema.tables", "SELECT a COLLATE \"C\""] {
+        for sql in ["SELECT * FROM PG_CLASS", "select Current_User", "SELECT x::RegClass", "SELECT 1 FROM Information_Schema.tables"] {
             assert!(wanted(sql), "{sql}");
         }
         assert!(!wanted("SELECT abalance FROM pgbench_accounts WHERE aid = 7"));

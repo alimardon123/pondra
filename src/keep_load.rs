@@ -6,7 +6,7 @@
 use crate::adopt::fits_as_written;
 use crate::answer;
 use crate::expander;
-use crate::keep_parquet::{self, Cut, Kept, Limits, Sys};
+use crate::keep_parquet::{self, Cut, Kept, Limits, Packing, Sys};
 use crate::log::Reserved;
 use crate::manifest::Seen;
 use crate::sketch::Sketches;
@@ -23,12 +23,15 @@ use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::common::ScalarValue;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::parquet::arrow::arrow_reader::statistics::StatisticsConverter;
-use datafusion::parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+use datafusion::parquet::arrow::ProjectionMask;
+use datafusion::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use datafusion::parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use futures::{StreamExt, TryStreamExt};
 use object_store_df::path::Path;
 use object_store_df::{ObjectMeta, ObjectStore, ObjectStoreExt as _};
+use std::ops::Range;
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 /// Where a kept load's file is listed and read: for whoever asks, each file theirs to read (`ext::Asking`, the engine's).
 pub trait Source: Sync {
@@ -95,12 +98,13 @@ async fn attempt(source: &impl Source, target: &Lake, table: &str, sql: &str, jo
     let share = usize::try_from(total / at_once as u64).unwrap_or(usize::MAX).clamp(SHARE_FLOOR, tier::FILE_BYTES);
     let limits = Limits { file: tier::FILE_BYTES, group: crate::file_formats::parquet::ROW_GROUP_BYTES };
     let shared = Limits { file: share, ..limits };
+    let packing = Packing::of(target);
     let mut jobs = vec![];
     for f in &listed.files {
         let (store, location) = source.store(&f.path).await?;
         let object = ObjectMeta { location: location.clone(), last_modified: Default::default(), size: f.bytes, e_tag: None, version: None };
         let md = DFParquetMetadata::new(store.as_ref(), &object).with_page_index_policy(Some(PageIndexPolicy::Optional)).fetch_metadata().await.with_context(|| format!("{}: its Parquet footer", f.path))?;
-        let cuts = match keep_parquet::plan(&md, &schema, &shared).or_else(|_| keep_parquet::plan(&md, &schema, &limits)) {
+        let cuts = match keep_parquet::plan(&md, &schema, &shared, packing).or_else(|_| keep_parquet::plan(&md, &schema, &limits, packing)) {
             Ok(cuts) => cuts,
             Err(why) => return Ok(Err(why)),
         };
@@ -117,9 +121,10 @@ async fn attempt(source: &impl Source, target: &Lake, table: &str, sql: &str, jo
         next += j.cut.groups.clone().map(|g| j.md.row_group(g).num_rows() as u64).sum::<u64>();
         Sys { first, version: stamp.version as i64, at_us: (stamp.ms * 1000) as i64 }
     }).collect();
-    // Then each cut is copied, `at_once` at a time, in order.
+    // Then each cut is copied, `at_once` at a time, in order; fewer cuts than that share the cores left over (`copy_one`).
     let folder = meta.folder(table).to_string();
-    let files = futures::stream::iter(jobs.into_iter().zip(sys)).map(|(cut, sys)| copy_one(target, &folder, schema.clone(), cut, sys)).buffered(at_once).try_collect::<Vec<DataFile>>().await?;
+    let cores = (jobs.len() < at_once.min(crate::env::cores())).then(|| Semaphore::new(at_once));
+    let files = futures::stream::iter(jobs.into_iter().zip(sys)).map(|(cut, sys)| copy_one(target, &folder, schema.clone(), cut, sys, cores.as_ref())).buffered(at_once).try_collect::<Vec<DataFile>>().await?;
     let columns = meta.live().map(|(s, _, t)| Ok((s.to_string(), answer::dtype(t)?.to_string()))).collect::<Result<Vec<_>>>()?;
     Ok(Ok(Files::of(table, job, began, Written { columns, files, checked: crate::write::Checked::against(meta), of: Some(meta.itself(table)) })))
 }
@@ -161,20 +166,36 @@ struct Job {
     cut: Cut,
 }
 
-/// One cut read by range (never the whole file), copied, read back, and put as one of the table's files in `folder`.
-async fn copy_one(target: &Lake, folder: &str, schema: Arc<Schema>, job: Job, sys: Sys) -> Result<DataFile> {
+/// `work` on a thread of its own, once one of `cores` is free: what a load's few cuts share.
+async fn on_a_core<T: Send + 'static>(cores: &Semaphore, work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    let _core = cores.acquire().await?;
+    tier::blocking(work).await
+}
+
+/// One cut read by range (never the whole file), copied, read back, and put as one of the table's files in `folder`. With `cores`,
+/// its chunks are packed and its row groups read back each on any of them; else all on one thread, each chunk packed as it is written.
+async fn copy_one(target: &Lake, folder: &str, schema: Arc<Schema>, job: Job, sys: Sys, cores: Option<&Semaphore>) -> Result<DataFile> {
     let Job { store, location, md, cut } = job;
     // (its piece and the file kept of it, reserved while they are held, so the pool counts them as it admits other work:
     // 11-03 audit M11)
     let held = MemoryConsumer::new("a Parquet load's copy").register(&target.rt.memory_pool);
     held.grow(2 * (cut.bytes.end - cut.bytes.start) as usize);
     let piece = store.get_range(&location, cut.bytes.clone()).await?;
-    let typed = crate::format::typed(target).await?;
-    let (bytes, file) = tier::blocking(move || {
-        let kept = keep_parquet::copy(&md, &schema, &cut, piece, Some(sys))?;
-        entry(kept, typed)
-    })
-    .await?;
+    let (typed, packing) = (crate::format::typed(target).await?, Packing::of(target));
+    let packed = match cores {
+        None => None,
+        Some(cores) => {
+            held.grow((cut.bytes.end - cut.bytes.start) as usize); // (the chunks packed ahead, until they are written)
+            let reader = cut.reader(piece.clone());
+            let packs = cut.chunks(&md).into_iter().map(|at| {
+                let (md, reader) = (md.clone(), reader.clone());
+                on_a_core(cores, move || keep_parquet::pack(&md, at, &reader, packing))
+            });
+            Some(futures::future::try_join_all(packs).await?)
+        }
+    };
+    let kept = tier::blocking(move || keep_parquet::copy(&md, &schema, &cut, piece, Some(sys), packing, packed)).await?;
+    let (bytes, file) = entry(kept, typed, cores).await?;
     let path = format!("data/{folder}/{}.parquet", uuid::Uuid::new_v4());
     target.put(&path, bytes).await?;
     Ok(DataFile { path, ..file })
@@ -185,28 +206,33 @@ async fn copy_one(target: &Lake, folder: &str, schema: Arc<Schema>, job: Job, sy
 /// columns and the system columns, `Sketches` the first 32). Read back whole, decoded but not encoded, with no schema
 /// hint, so strings are Utf8 as a written file's are: every value is decoded (a string that isn't UTF-8 is refused), and
 /// what its footer and page index say of its rows is checked against them (`Claims`), since a reader skips rows by
-/// them. Any of that failing is an error, and the load is written as today.
-fn entry(kept: Kept, typed: bool) -> Result<(Bytes, DataFile)> {
-    let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
-    let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(kept.bytes.clone(), options)?;
-    let mut claims = Claims::new(builder.metadata(), builder.schema())?;
-    let reader = builder.with_batch_size(8192).build()?;
-    let schema = reader.schema();
+/// them. Any of that failing is an error, and the load is written as today. With `cores`, each row group is read on any of
+/// them: most of a small load's time is this, and a file of one or two cuts kept one or two cores busy.
+async fn entry(kept: Kept, typed: bool, cores: Option<&Semaphore>) -> Result<(Bytes, DataFile)> {
+    let bytes = kept.bytes.clone();
+    let md = tier::blocking(move || Ok(ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional))?)).await?;
+    let (schema, groups) = (md.schema().clone(), md.metadata().num_row_groups());
+    let read = |of: Range<usize>| {
+        let (bytes, md) = (kept.bytes.clone(), md.clone());
+        move || read_back(bytes, md, of)
+    };
+    let reads = match cores {
+        Some(cores) => futures::future::try_join_all((0..groups).map(|g| on_a_core(cores, read(g..g + 1)))).await?,
+        None => vec![tier::blocking(read(0..groups)).await?],
+    };
     let (mut seen, mut sketches, mut rows) = (Seen::new(schema.clone()), Sketches::new(&schema), 0u64);
-    for batch in reader {
-        let batch = batch?;
-        claims.add(&batch)?;
-        seen.add(&batch)?;
-        sketches.add(&batch);
-        rows += batch.num_rows() as u64;
+    for (s, k, n) in reads {
+        seen.merge(s)?;
+        sketches.merge(k);
+        rows += n;
     }
-    claims.done()?;
     ensure!(rows == kept.rows, "the copy reads {rows} rows, its footer says {}", kept.rows);
     let (stats, bounds) = crate::bounds::kept(&seen.ranges(&kept.footer), typed);
     let file = DataFile {
         rows,
         bytes: kept.bytes.len() as u64,
         sizes: crate::manifest::sizes(&kept.footer),
+        split_offsets: crate::manifest::split_offsets(&kept.footer),
         stats,
         bounds,
         nulls: Some(seen.nulls()),
@@ -217,13 +243,33 @@ fn entry(kept: Kept, typed: bool) -> Result<(Bytes, DataFile)> {
     Ok((kept.bytes, file))
 }
 
+/// Row groups `groups` of a kept file read back (`entry`): what their rows show, and how many they are. The system columns, the
+/// file's last, are the copy's own, of no NULL and no sketch, their ranges its footer's: they aren't read.
+fn read_back(bytes: Bytes, md: ArrowReaderMetadata, groups: Range<usize>) -> Result<(Seen, Sketches, u64)> {
+    let mut claims = Claims::new(md.metadata(), md.schema(), groups.clone())?;
+    let source = md.schema().fields().len() - if md.schema().index_of(ROW_ID).is_ok() { NAMES.len() } else { 0 };
+    let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, md);
+    let read = ProjectionMask::roots(builder.parquet_schema(), 0..source);
+    let reader = builder.with_projection(read).with_row_groups(groups.collect()).with_batch_size(8192).build()?;
+    let schema = reader.schema();
+    let (mut seen, mut sketches, mut rows) = (Seen::new(schema.clone()), Sketches::new(&schema), 0u64);
+    for batch in reader {
+        let batch = batch?;
+        claims.add(&batch)?;
+        seen.add(&batch)?;
+        sketches.add(&batch);
+        rows += batch.num_rows() as u64;
+    }
+    claims.done()?;
+    Ok((seen, sketches, rows))
+}
 
 /// Whether what a kept file's footer and page index say of its rows holds: each row group's and each page's least and
 /// greatest value bound its rows (NaN aside, as Parquet's writer leaves it out), and its NULL count is theirs. The
 /// source's writer made those claims (its pages are copied as they are), and a reader skips rows by them: a file whose
 /// `id` chunk said max 10 but held 500 answered `WHERE id = 500` with nothing (11-03 audit M6). A claim that doesn't
-/// hold is an error, and the load is written as today, with claims of our own (`kept`). Fed every row in order (`add`),
-/// then `done`. Each value is held to its page's bounds once, and each page's bounds to its row group's (a page or a file
+/// hold is an error, and the load is written as today, with claims of our own (`kept`). Fed every row of its row groups in order
+/// (`add`), then `done`. Each value is held to its page's bounds once, and each page's bounds to its row group's (a page or a file
 /// that says none is held to its row group's).
 struct Claims {
     columns: Vec<Runs>,
@@ -253,10 +299,12 @@ struct Claim {
 }
 
 impl Claims {
-    fn new(md: &ParquetMetaData, schema: &Schema) -> Result<Self> {
+    /// Of row groups `of`, whose first row is row 0 here.
+    fn new(md: &ParquetMetaData, schema: &Schema, of: Range<usize>) -> Result<Self> {
         use std::cmp::Ordering::{Greater, Less};
         let parquet = md.file_metadata().schema_descr();
-        let ends: Vec<u64> = md.row_groups().iter().scan(0u64, |end, g| {
+        let row_groups = &md.row_groups()[of.clone()];
+        let ends: Vec<u64> = row_groups.iter().scan(0u64, |end, g| {
             *end += g.num_rows() as u64;
             Some(*end)
         }).collect();
@@ -271,11 +319,11 @@ impl Claims {
             // (a column of no leaf of its own, a list or a struct, has no claims a reader goes by)
             let s = StatisticsConverter::try_new(f.name(), schema, parquet)?;
             let Some(leaf) = s.parquet_column_index() else { continue };
-            let (lo, hi, nulls) = (s.row_group_mins(md.row_groups().iter())?, s.row_group_maxes(md.row_groups().iter())?, s.row_group_null_counts(md.row_groups().iter())?);
+            let (lo, hi, nulls) = (s.row_group_mins(row_groups.iter())?, s.row_group_maxes(row_groups.iter())?, s.row_group_null_counts(row_groups.iter())?);
             let groups: Vec<Claim> = (0..ends.len()).map(|g| Claim { end: ends[g], lo: at(&lo, g), hi: at(&hi, g), nulls: counted(&nulls, g) }).collect();
             let mut fine = vec![];
             for (g, group) in groups.iter().enumerate() {
-                let first = if g == 0 { 0 } else { ends[g - 1] };
+                let (first, g) = (if g == 0 { 0 } else { ends[g - 1] }, of.start + g);
                 let pages = match (md.column_index(), md.offset_index()) {
                     (Some(index), Some(offsets)) => {
                         let (lo, hi, nulls) = (s.data_page_mins(index, offsets, [&g])?, s.data_page_maxes(index, offsets, [&g])?, s.data_page_null_counts(index, offsets, [&g])?);
@@ -539,9 +587,9 @@ mod tests {
     }
 
     /// The entry a written file of these rows gets, and the same entry read back from the bytes of a copy of it:
-    /// ranges, NULLs and sketches equal, rows and bytes as the file's.
-    #[test]
-    fn a_kept_files_entry_is_a_written_files() {
+    /// ranges, NULLs, sketches and row groups' starts equal, rows and bytes as the file's.
+    #[tokio::test]
+    async fn a_kept_files_entry_is_a_written_files() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("i", DataType::Int64, true),
             Field::new("s", DataType::Utf8, false),
@@ -554,7 +602,7 @@ mod tests {
                 let columns: Vec<ArrayRef> = vec![
                     Arc::new(Int64Array::from_iter(n.iter().map(|&v| (v != 5).then_some(v)))),
                     Arc::new(StringArray::from_iter_values(n.iter().map(|v| format!("s{}", v % 97)))),
-                    Arc::new(Float64Array::from_iter_values(n.iter().map(|&v| v as f64 * 0.5))),
+                    Arc::new(Float64Array::from_iter_values(n.iter().map(|&v| if v == 1500 { f64::NAN } else { v as f64 * 0.5 }))),
                     Arc::new(Date32Array::from_iter_values(n.iter().map(|&v| (v % 20_000) as i32))),
                 ];
                 RecordBatch::try_new(schema.clone(), columns).unwrap()
@@ -566,19 +614,25 @@ mod tests {
             seen.add(b).unwrap();
             sketches.add(b);
             w.write(b).unwrap();
+            w.flush().unwrap(); // (a row group each)
         }
         let footer = w.finish().unwrap();
         let want = (seen.ranges(&footer), seen.nulls(), sketches.done());
         let bytes = Bytes::from(std::mem::take(w.inner_mut()));
-        let (_, typed) = entry(Kept { bytes: bytes.clone(), footer: footer.clone(), rows: 3000 }, true).unwrap();
-        assert_eq!((&typed.stats, &typed.bounds), (&Default::default(), &crate::bounds::kept(&want.0, true).1), "typed ranges, in a lake of format 8");
-        let (_, got) = entry(Kept { bytes: bytes.clone(), footer, rows: 3000 }, false).unwrap();
-        assert_eq!(got.rows, 3000);
-        assert_eq!(got.bytes, bytes.len() as u64);
-        assert!(!got.sys, "a file of no system columns");
-        assert_eq!((got.stats, got.bounds), crate::bounds::kept(&want.0, false), "ranges");
-        assert_eq!(got.nulls, Some(want.1), "NULLs");
-        assert_eq!(got.sketch, want.2, "sketches");
+        let kept = || Kept { bytes: bytes.clone(), footer: footer.clone(), rows: 3000 };
+        for cores in [None, Some(Semaphore::new(1)), Some(Semaphore::new(8))] {
+            let on = format!("on {:?} cores", cores.as_ref().map(Semaphore::available_permits));
+            let (_, typed) = entry(kept(), true, cores.as_ref()).await.unwrap();
+            assert_eq!((&typed.stats, &typed.bounds), (&Default::default(), &crate::bounds::kept(&want.0, true).1), "typed ranges, in a lake of format 8");
+            let (_, got) = entry(kept(), false, cores.as_ref()).await.unwrap();
+            assert_eq!(got.rows, 3000);
+            assert_eq!(got.bytes, bytes.len() as u64);
+            assert!(!got.sys, "a file of no system columns");
+            assert_eq!((got.stats, got.bounds), crate::bounds::kept(&want.0, false), "ranges {on}");
+            assert_eq!(got.nulls.as_ref(), Some(&want.1), "NULLs {on}");
+            assert_eq!(got.sketch, want.2, "sketches {on}");
+            assert_eq!(got.split_offsets, (0..3).map(|g| footer.row_group(g).column(0).byte_range().0).collect::<Vec<_>>(), "where its row groups start");
+        }
     }
 
     /// Two row groups of 1,000 rows, pages of 100: `i` (every tenth one NULL from the fourth), `f` (a NaN at row 7) and
@@ -611,7 +665,7 @@ mod tests {
         assert!(md.offset_index().unwrap()[0][0].page_locations().len() >= 10, "pages of 100 rows");
         // (fed in pieces that end inside a page and inside a row group)
         let check = |rows: RecordBatch| -> Result<()> {
-            let mut c = Claims::new(&md, &schema)?;
+            let mut c = Claims::new(&md, &schema, 0..md.num_row_groups())?;
             for (at, n) in [(0, 450), (450, 1100), (1550, 450)] {
                 c.add(&rows.slice(at, n))?;
             }
@@ -635,21 +689,21 @@ mod tests {
         let chunks = Bytes::from(w.into_inner().unwrap());
         let md = ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Skip).parse_and_finish(&chunks).unwrap();
         assert!(md.column_index().is_none() && md.offset_index().is_none(), "no page index");
-        let mut c = Claims::new(&md, &schema).unwrap();
+        let mut c = Claims::new(&md, &schema, 0..md.num_row_groups()).unwrap();
         c.add(&of(&schema, honest(2000))).unwrap();
         c.done().unwrap();
-        let mut c = Claims::new(&md, &schema).unwrap();
+        let mut c = Claims::new(&md, &schema, 0..md.num_row_groups()).unwrap();
         let mut rows = honest(2000);
         rows.0[250] = Some(900);
         c.add(&of(&schema, rows)).expect("in its row group's range");
         let mut rows = honest(2000);
         rows.0[1010] = Some(5000);
-        assert!(Claims::new(&md, &schema).unwrap().add(&of(&schema, rows)).unwrap_err().to_string().starts_with("i: its footer says"), "past its row group's max");
+        assert!(Claims::new(&md, &schema, 0..md.num_row_groups()).unwrap().add(&of(&schema, rows)).unwrap_err().to_string().starts_with("i: its footer says"), "past its row group's max");
         // (rows past what the footer claims, or short of it)
-        let mut c = Claims::new(&md, &schema).unwrap();
+        let mut c = Claims::new(&md, &schema, 0..md.num_row_groups()).unwrap();
         c.add(&of(&schema, honest(2000))).unwrap();
         assert!(c.add(&of(&schema, honest(1))).is_err());
-        let mut c = Claims::new(&md, &schema).unwrap();
+        let mut c = Claims::new(&md, &schema, 0..md.num_row_groups()).unwrap();
         c.add(&of(&schema, honest(1999))).unwrap();
         assert!(c.done().is_err());
     }

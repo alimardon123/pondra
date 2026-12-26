@@ -90,7 +90,7 @@ Turning a format off deletes its metadata, so nobody reads a stale copy.
 | `cluster/left/` | the number of the last file in `catalog/wal/` as this term's leader left it, as text; empty when its catalog didn't close whole, and from releases before (which read only that it is there) | Pondra: followers take over at once; a `pondra sql` write goes on from that file without opening the store (ADR-094) | written once, as a leader stops |
 | `inbox/` | JSON requests (a flush as its binary body), JSON answers | the leader | each request deleted once answered; answers deleted by the writer (unclaimed ones after an hour) |
 | `log/` | Arrow IPC stream + ZSTD, one per large flush (rows of any tables); a batch of 1,024 rows or more has its numbers packed as distances (ADR-108, format 38) | Pondra | immutable; deleted once tiered and older than `--retain-secs`, or `--changelog-secs` if longer (the change feed) |
-| `data/<table>/*.parquet` | Parquet, ZSTD level 1 (`PONDRA_CODEC=lz4\|snappy\|none`) | anyone | immutable; replaced files deleted after `--retain-secs` |
+| `data/<table>/*.parquet` | Parquet, ZSTD level 1 (`PONDRA_CODEC=lz4\|snappy\|none`); a loaded file's Snappy chunks stay Snappy in a lake in memory or a page | anyone | immutable; replaced files deleted after `--retain-secs` |
 | `files/` | whatever was put there (notebooks, SQL and Python files, data files, images, PDFs, models) | anyone | the one part that changes in place: a file is replaced only by its version (`If-Match`), never blind, so it is never cached (ADR-034) |
 | `data/<table>/_manifests/` | zstd JSON: manifests (a list of `DataFile`s) and manifest lists (each manifest's path, files, rows, bytes, column ranges) | Pondra | immutable; a replaced list and merged manifests go to the table's garbage, deleted after `--retain-secs` |
 | `data/<table>/_delta_log/` | Delta Lake protocol 1/2: JSON commits, Parquet checkpoints; each commit's `commitInfo` carries `pondra`: the version of ours it published (`c`), the Delta table id, the table's `made`, its schema's hash, its protocol, whether it has deletion vectors (the next commit is worked out from it and the table's record) | Delta readers | append-only; `_last_checkpoint` rewritten; last 100 versions kept |
@@ -289,8 +289,8 @@ connectors (register the table's location or metadata file). Spark 4 and Trino a
 (`tools/upgrade_check.py`); Trino reads through the node's Iceberg REST catalog, not the Delta
 folders, since its Delta reader doesn't take deletion vectors kept inline. Every engine named here
 reads ZSTD, the default codec; Trino and Athena don't read LZ4_RAW (`PONDRA_CODEC=lz4`). Keys, prices
-and times are often bit-packed (Parquet's `DELTA_BINARY_PACKED`, ADR-097): with Spark, use Iceberg 1.10 or newer; an older
-one refuses such a column until `read.parquet.vectorization.enabled` is false.
+and times are often bit-packed (Parquet's `DELTA_BINARY_PACKED`, ADR-097, and in a file loaded whole too, ADR-129): with Spark, use
+Iceberg 1.10 or newer; an older one refuses such a column until `read.parquet.vectorization.enabled` is false.
 
 Rules for outside readers:
 
