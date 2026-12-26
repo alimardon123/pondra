@@ -119,12 +119,11 @@ fn safe_by(e: &Expr, schema: &DFSchema, most: &dyn Fn(&str) -> Option<f64>) -> b
 /// only a first try goes by them (`frugal::rest`).
 pub(crate) fn safe_early<'a>(e: &Expr, schema: &DFSchema, counts: &dyn Fn() -> Option<&'a Size>, adds: bool) -> Option<bool> {
     let safe = safe(e, schema);
-    let most = |name: &str| counts()?.bound(name).map(|(least, greatest)| 2.0 * least.abs().max(greatest.abs()) + 1.0); // (as much again for rows to come)
-    match crate::frugal::tried() {
-        None => safe.then_some(false), // (a member's step, or a change's rows)
-        Some(_) if safe && (!adds || sums(e, schema)) => Some(false),
-        Some(first) => (first && (safe || safe_by(e, schema, &most))).then_some(true),
+    if safe && (!adds || sums(e, schema)) {
+        return Some(false);
     }
+    let most = |name: &str| counts()?.bound(name).map(|(least, greatest)| 2.0 * least.abs().max(greatest.abs()) + 1.0); // (as much again for rows to come)
+    (crate::frugal::runs_again() && (safe || safe_by(e, schema, &most))).then_some(true)
 }
 
 /// Whether no sum of 2^32 values of `e`, or of fewer, is past its type, by the types alone. A whole number's is kept in 128 bits

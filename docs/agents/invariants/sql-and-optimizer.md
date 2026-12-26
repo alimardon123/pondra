@@ -239,7 +239,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    round, and answered -9223372036854750810 (12-26). No argument may fail on a row the joins drop (650). A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
    inside an aggregate, any other aggregate, a filtered dimension, and one text column alone (TPC-DS q05 was 8% slower)
    leave the plan as it was. Where the rest's groups are found by their keys' places (`few_groups::near`: whole numbers,
-   8,192 groups or fewer, 16 rows each) it is grouped first by any number of keys, whatever the dimensions give the
+   8,192 groups or fewer, 16 rows each on each core) it is grouped first by any number of keys, whatever the dimensions give the
    grouping, and they may be filtered, as long as the joins keep half of its rows: TPC-DS q99 at SF5 57 -> 41 ms, q70
    93 -> 49. It looks through a projection of columns as they are (the join order puts one over the joins it reorders)
    and runs just after the join order. At SF10 in process against main: TPC-DS q22 3.46 -> 0.42 s,
@@ -469,7 +469,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    counts give each column. A row in the log may lie outside those. The arithmetic is checked as everywhere, so such a row fits all the
    same or is refused (22003); and a first try that rests on counts and is refused is planned again by the types alone, and answers, or
    fails, as it is written. Only a first try goes by counts (`frugal::trying`, which `frugally` alone says): nothing runs a member's step,
-   a change's rows or a kept plan again, and members must plan alike. None of such an answer is handed to its door before all of it is
-   there (`collect_or_send`), and one the memory can't hold whole is run again too. A page's staged INSERT goes by the types alone: what
+   a change's rows or a kept plan again, and members must plan alike. Such an answer is handed to its door in pieces only where its first row
+   waits for every grouping put early to end (`eager::settled`: not a UNION ALL's other half), and a refusal for memory or a spill's room
+   has it run again too. A second try for memory puts no grouping early. A page's staged INSERT goes by the types alone: what
    it has staged can't be taken back.
    `cargo test --lib a_number_past_its_type_early_has_the_statement_run_as_written`, `safe_early_by_counts_only_in_a_first_try`

@@ -43,7 +43,7 @@
 //! Its answers are the ones the query had, column for column (`Projection` with the aggregate's own schema).
 use crate::optimize::weighed;
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::tree_node::Transformed;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema, ExprSchema, NullEquality, Result, ScalarValue};
 use datafusion::functions::core::expr_fn::coalesce;
 use datafusion::functions_aggregate::expr_fn::{count, sum};
@@ -51,6 +51,9 @@ use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{cast, lit, Aggregate, AggregateUDF, Expr, ExprSchemable, Filter, Join, JoinConstraint, JoinType, LogicalPlan, Projection};
 use datafusion::optimizer::{optimizer::ApplyOrder, OptimizerConfig, OptimizerRule};
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+use datafusion::physical_plan::joins::HashJoinExec;
+use datafusion::physical_plan::{ExecutionPlan, InputOrderMode};
 use std::sync::Arc;
 
 /// The names of the first grouping's aggregates, and of the second's.
@@ -73,9 +76,12 @@ impl OptimizerRule for Eager {
         Some(ApplyOrder::TopDown)
     }
 
-    fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+    fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         let LogicalPlan::Aggregate(a) = &plan else { return Ok(Transformed::no(plan)) };
-        match eager(a, self.always)? {
+        if crate::frugal::is_on(&config.options()) {
+            return Ok(Transformed::no(plan)); // (the memory was refused: the first grouping's groups may be what took it, and the query's own are few)
+        }
+        match eager(a, self.always, config.options().execution.target_partitions)? {
             Some(eager) => Ok(Transformed::yes(eager)),
             None => Ok(Transformed::no(plan)),
         }
@@ -124,17 +130,17 @@ fn part(e: &Expr, schema: &DFSchema) -> Result<Option<Part>> {
     })
 }
 
-/// `a` grouped first below its dimensions' joins, or None when it can't be (the module's doc).
-fn eager(a: &Aggregate, always: bool) -> Result<Option<LogicalPlan>> {
-    Ok(match first(a, Some(always))? {
+/// `a` grouped first below its dimensions' joins, on `parts` cores, or None when it can't be (the module's doc).
+fn eager(a: &Aggregate, always: bool, parts: usize) -> Result<Option<LogicalPlan>> {
+    Ok(match first(a, Some((always, parts)))? {
         Some(eager) => Some(eager),
         None => first(a, None)?,
     })
 }
 
 /// `a` grouped first by the few places of its dimensions' keys, whatever the dimensions give the grouping (`near`: whether whatever
-/// the counts say), or by one key of theirs, for their texts.
-fn first(a: &Aggregate, near: Option<bool>) -> Result<Option<LogicalPlan>> {
+/// the counts say, and on how many cores), or by one key of theirs, for their texts.
+fn first(a: &Aggregate, near: Option<(bool, usize)>) -> Result<Option<LogicalPlan>> {
     // (through a projection of its columns as they are: the join order puts one over the joins it reorders, to keep
     // their columns' order, and the joins made here give every column the aggregate reads)
     let input = match a.input.as_ref() {
@@ -220,7 +226,7 @@ fn first(a: &Aggregate, near: Option<bool>) -> Result<Option<LogicalPlan>> {
     if let Some(f) = conjunction(filters) {
         first = LogicalPlan::Filter(Filter::try_new(f, Arc::new(first))?);
     }
-    if near.is_some_and(|always| !pays(a, &first, &by, always)) {
+    if near.is_some_and(|near| !pays(a, &first, &by, near)) {
         return Ok(None);
     }
     // (a row a dimension's join drops has its arguments worked out now, and added up: `10 / qty` may fail on one)
@@ -265,14 +271,29 @@ fn first(a: &Aggregate, near: Option<bool>) -> Result<Option<LogicalPlan>> {
     Ok(Some(LogicalPlan::Projection(Projection::try_new_with_schema(out, Arc::new(second), a.schema.clone())?)))
 }
 
+/// Whether the first row of `plan` comes only once each grouping put early in it has had all of its input: then nothing that rests on
+/// the tables' counts can fail after that row. A grouping gives its rows at its end, a hash join after its build side's.
+pub(crate) fn settled(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let grouped = |a: &AggregateExec| *a.mode() != AggregateMode::Partial && *a.input_order_mode() == InputOrderMode::Linear;
+    let early = |p: &Arc<dyn ExecutionPlan>| Ok(p.schema().fields().iter().any(|f| f.name().starts_with(FIRST)));
+    if plan.downcast_ref::<AggregateExec>().is_some_and(grouped) || !plan.exists(early).unwrap_or(true) {
+        return true;
+    }
+    match plan.children()[..] {
+        [one] => settled(one),
+        [_, probe] if plan.is::<HashJoinExec>() => settled(probe),
+        _ => false,
+    }
+}
+
 /// Whether `rest` is grouped by its columns `by` by their places (`few_groups`), and the dimensions' joins keep about all of its
 /// rows: then grouping it takes less of each row than one of those joins does.
-fn pays(a: &Aggregate, rest: &LogicalPlan, by: &[Column], always: bool) -> bool {
+fn pays(a: &Aggregate, rest: &LogicalPlan, by: &[Column], (always, parts): (bool, usize)) -> bool {
     let keys: Vec<Expr> = by.iter().cloned().map(Expr::Column).collect();
     if always {
         return crate::few_groups::by_places(rest, &keys);
     }
-    let Some(rows) = crate::few_groups::near(rest, &keys) else { return false };
+    let Some(rows) = crate::few_groups::near(rest, &keys, parts) else { return false };
     weighed(&a.input).is_some_and(|all| all.rows.saturating_mul(2) >= rows)
 }
 
@@ -341,7 +362,6 @@ mod tests {
     use datafusion::datasource::TableType;
     use datafusion::execution::runtime_env::RuntimeEnv;
     use datafusion::execution::SessionStateBuilder;
-    use datafusion::physical_plan::ExecutionPlan;
     use datafusion::prelude::{SessionConfig, SessionContext};
 
     async fn session(eager: bool) -> Result<SessionContext> { session_of(eager.then(Eager::default)).await }
@@ -441,7 +461,7 @@ mod tests {
         })?;
         let aggregate = aggregate.expect("an aggregate");
         assert!(matches!(aggregate.input.as_ref(), LogicalPlan::Projection(_)), "{}", plan.display_indent());
-        let grouped = eager(&aggregate, false)?.expect("grouped first");
+        let grouped = eager(&aggregate, false, 4)?.expect("grouped first");
         let rewritten = plan.clone().transform_up(|p| match p {
             LogicalPlan::Aggregate(_) => Ok(Transformed::yes(grouped.clone())),
             p => Ok(Transformed::no(p)),
@@ -627,6 +647,21 @@ mod tests {
         assert!(!plan.contains("__eager_0"), "nothing would run it again: {plan}");
         assert_eq!(asked("(5001, 5002, 4)").await, (written.clone(), vec![(true, true)]));
         assert_eq!(asked("(9223372036854775807, -5, 4), (NULL, 5000, 4)").await, (written, vec![(true, true), (false, false)]), "a row the join drops");
+        // (its answer goes out in pieces wherever its first row waits for the groupings put early)
+        let ctx = shipments("(5001, 5002, 4)").await?;
+        for (sql, waits) in [
+            (late.to_string(), true),
+            (format!("SELECT sent.*, s FROM ({late}) AS q, places, sent WHERE q.name = places.name AND place = id"), true),
+            (format!("SELECT name, s FROM ({late}) AS q UNION ALL SELECT name, id FROM places"), false),
+        ] {
+            let plan = crate::frugal::trying(true, async {
+                let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+                assert!(crate::frugal::rests(), "{sql}");
+                datafusion::common::Result::Ok(plan)
+            });
+            let plan = plan.await?;
+            assert_eq!(settled(&plan), waits, "{}", datafusion::physical_plan::displayable(plan.as_ref()).indent(false));
+        }
         let (refused, tries) = asked("(9223372036854775807, -5, 3)").await;
         assert!(refused.starts_with("22003") && tries.len() == 2, "{refused}");
         Ok(())
@@ -649,7 +684,7 @@ mod tests {
             let tried = async |first| crate::frugal::trying(first, async { ask() }).await;
             (ask(), tried(true).await, tried(false).await)
         };
-        // (in no try, a first and a second: whether it rests on the counts, or None)
+        // (in no try, a first and a second: whether it rests on the counts, or None: a member's step and a change's rows aren't run again)
         let (types, counts, never) = ((Some(false), Some(false), Some(false)), (None, Some(true), None), (None, None, None));
         for (e, adds, want) in [
             ("i * 2", false, types),
@@ -662,7 +697,7 @@ mod tests {
             ("a / b", false, never),
             ("CAST(a AS INT)", false, never),
             ("a", true, types), // (its first sums are kept in 128 bits)
-            ("CASE WHEN b > 1 THEN d ELSE 0 END", true, (Some(false), Some(true), None)), // (none of its values passes 38 digits, a sum may)
+            ("CASE WHEN b > 1 THEN d ELSE 0 END", true, counts), // (none of its values passes 38 digits, a sum may)
         ] {
             assert_eq!(said(e, adds).await, want, "{e}, summed: {adds}");
         }

@@ -2148,8 +2148,8 @@ pub async fn collect(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Re
 /// `collect`, for the query a door sends (`App::run_query`): once `arm`ed, its answer goes to the door in pieces
 /// past `stream_bytes()` (`send_rest`), and no batches come back here (`handed` says how many rows went).
 pub async fn collect_or_send(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Result<Vec<RecordBatch>> {
-    // (a plan that rests on its tables' counts may yet fail, and be run again: none of its answer goes before all of it is there)
-    let takes = PIECES.try_with(|p| p.armed.lock().unwrap_or_else(|e| e.into_inner()).clone()).ok().flatten().filter(|_| !crate::frugal::rests());
+    // (a plan that rests on its tables' counts may yet fail, and be run again: none of its answer goes before what may fail has ended)
+    let takes = PIECES.try_with(|p| p.armed.lock().unwrap_or_else(|e| e.into_inner()).clone()).ok().flatten().filter(|_| !crate::frugal::rests() || crate::eager::settled(&plan));
     crate::spawns::light(light(&plan), gather(plan, task, takes)).await
 }
 
@@ -3571,9 +3571,8 @@ pub fn frugal(ctx: &SessionContext) {
 pub fn retrying() -> bool { crate::frugal::tried() == Some(false) }
 
 /// Run `work` on `ctx` within memory (`within_memory`), and once more, with no plan resting on its tables' counts, where one that did
-/// was refused for a number past its type (`undecided::safe_early`), or for an answer past the memory, which such a plan holds whole
-/// (`collect_or_send`). An answer half sent is never run again: its client has the first
-/// rows. The paths that run a query for someone go through it: a door's query (`app::App::run_query`),
+/// was refused for a number past its type (`undecided::safe_early`), or for memory or a spill's room, which its first groupings or an
+/// answer held whole (`collect_or_send`) may have taken. An answer half sent is never run again: its client has the first rows. The paths that run a query for someone go through it: a door's query (`app::App::run_query`),
 /// `CREATE TABLE … AS` and `INSERT … SELECT` (`write::write_files`) and a node's share of one (`spmd::insert_share`),
 /// and `COPY … TO` a file or a Delta or Iceberg table (`copy::copy_to`). Not a Kafka topic (records sent are sent),
 /// and not the shares of a spread query or COPY: when one fails, the coordinator runs it again from its own node.
@@ -3588,7 +3587,7 @@ pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crat
         }
     };
     match within_memory(node, ctx, true, &noted).await {
-        Err(e) if rests.load(std::sync::atomic::Ordering::Relaxed) && matches!(crate::codes::of(&e), "22003" | "53200") && handed().is_none() => within_memory(node, ctx, false, &work).await,
+        Err(e) if rests.load(std::sync::atomic::Ordering::Relaxed) && matches!(crate::codes::of(&e), "22003" | "53200" | "53100") && handed().is_none() => within_memory(node, ctx, false, &work).await,
         r => r,
     }
 }

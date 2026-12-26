@@ -114,13 +114,15 @@ pub(crate) fn by_places(plan: &LogicalPlan, keys: &[Expr]) -> bool {
 }
 
 /// How many rows `plan` gives, by the tables' counts, where they are many and their few groups by `keys` are found by their places.
-pub(crate) fn near(plan: &LogicalPlan, keys: &[Expr]) -> Option<u64> {
+/// Each of `parts` cores makes the groups of its own rows, so each needs the rows: TPC-DS q62's 144,000 rows of 3,000 groups were
+/// quicker joined first (22 ms, 23 grouped first), its 720,000 of 4,800 grouped first (50 ms, 43).
+pub(crate) fn near(plan: &LogicalPlan, keys: &[Expr], parts: usize) -> Option<u64> {
     if !by_places(plan, keys) {
         return None;
     }
     let all = crate::optimize::weighed(plan)?;
     let groups = all.groups(keys)?;
-    (groups <= MOST as u64 && all.rows >= MANY.max(groups * ROWS_A_GROUP as u64)).then_some(all.rows)
+    (groups <= MOST as u64 && all.rows >= MANY.max(groups * (ROWS_A_GROUP * parts) as u64)).then_some(all.rows)
 }
 
 /// The rows that are worth a plan of their own, at least.
