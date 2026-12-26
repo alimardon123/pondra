@@ -5332,10 +5332,10 @@ fn replaces(s: &Select) -> bool {
 
 /// Whether a `*` has a RENAME or a pattern, which DataFusion passes by.
 fn renames(s: &Select) -> bool {
-    s.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o) if written_out(o)))
+    s.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o) if names_written(o)))
 }
 
-fn written_out(o: &WildcardAdditionalOptions) -> bool { o.opt_rename.is_some() || o.opt_ilike.is_some() }
+fn names_written(o: &WildcardAdditionalOptions) -> bool { o.opt_rename.is_some() || o.opt_ilike.is_some() }
 
 /// `* RENAME (a AS b)`, `t.* ILIKE 'a%'`: the columns the star gives, in their order, the renamed ones under their new
 /// names (and EXCLUDE, EXCEPT, REPLACE with it, as they are).
@@ -5347,8 +5347,8 @@ fn rename(s: &mut Select, cols: &[Column]) -> Result<()> {
     let mut out = Vec::new();
     for item in std::mem::take(&mut s.projection) {
         let (o, of) = match &item {
-            SelectItem::Wildcard(o) if written_out(o) => (o, None),
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) if written_out(o) => (o, n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone())),
+            SelectItem::Wildcard(o) if names_written(o) => (o, None),
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) if names_written(o) => (o, n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone())),
             _ => {
                 out.push(item);
                 continue;
