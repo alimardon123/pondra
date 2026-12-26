@@ -30,9 +30,26 @@ A filter on a moment's day, `WHERE created_at::date = '2026-04-09'`, did all of 
 ## What it gives
 
 A million rows in one query, 4 cores, no server, best of nine, in ms, the session in New York for a TIMESTAMPTZ, DuckDB 2.0 beside it. The query with
-no function in it takes @@BASE@@ (DuckDB: @@BASEDUCK@@).
+no function in it takes 4.2 (DuckDB: 1.7).
 
-@@TABLE@@
+| | before | now | DuckDB 2.0 |
+|---|---|---|---|
+| `date_trunc('month', d)`, a DATE | 12 | 6.1 | 5.3 |
+| `date_trunc('month', t)` | 12 | 5.3 | 5.1 |
+| `date_trunc('day', t)`, a TIMESTAMPTZ | 35 | 8.6 | 46 |
+| `date_trunc('month', t)`, a TIMESTAMPTZ | 43 | 7.8 | 46 |
+| `extract(hour FROM t)`, a TIMESTAMPTZ | 15 | 8.2 | 20 |
+| `t::date` | 10 | 3.9 | 1.4 |
+| `t::date`, a TIMESTAMPTZ | 19 | 4.9 | 22 |
+| `t::timestamp`, a TIMESTAMPTZ | 16 | 6.0 | 27 |
+| `t AT TIME ZONE 'Asia/Tokyo'` | 15 | 6.3 | 23 |
+| `to_char(t, …)`, a TIMESTAMPTZ | 32 | 22 | 47 |
+| `t + INTERVAL '1 day'`, a TIMESTAMPTZ | 40 | 8.8 | 43 |
+| `t + INTERVAL '1 month'` | 39 | 19 | 7.4 |
+| `sqrt(amount / 7.0)`, a decimal of 38 digits made a DOUBLE | 98 | 36 | 3.3 |
+
+Five million moments in order, a year of them, in a session with a zone: the rows of seven days (`t::date BETWEEN …`) take 4.0 ms, 10.6 before
+(DuckDB: 11.1), and one day's 6.2, 6.9 before (4.7).
 
 ## Rejected
 
