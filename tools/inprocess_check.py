@@ -19,7 +19,7 @@ c. "connect() while a node is open here: the same lake another connection to it 
    the other still answering), another lake and another memory lake a node each beside this process, a URL a
    connection; local() and open() warn that they go at 1.0"
 d. "a misspelt setting is refused naming the nearest; a session's settings (`settings=`) are SET as it opens, and one SET
-   refuses refuses the open by name; a bucket that refuses the keys refuses it at once"
+   refuses refuses the open by name"
 e. "a setting changed on a later open is refused naming it"
 f. "50 opens and closes leave no threads or open files, and each close takes under 100 ms" (Linux)
 g. "a fork's child: its parent's connection refused by name, connect() there a node beside it; the parent still
@@ -35,6 +35,8 @@ m. "a Node program that ends without close() closes its node (the cleanup hook):
 n. "Bun: connect() answers SQL" (Bun, when it is installed)
 o. "the library defines its ABI, and needs only glibc and libgcc by version: nothing of a host binds to it" (Linux, nm)
 p. "a node in a library prints nothing while all goes well, every statement slow (slow_ms=1)" (Linux and macOS)
+r. "a public bucket is read with no keys here, any other refuses at once, and keys set later are used; a lake whose bucket refuses the
+   keys refuses connect() at once" (a bucket's stand-in on this machine)
 
 --bench also prints, not asserted: the time to the first answer and the idle memory, against
 a node beside the process (what pondra.local() was) and DuckDB, and 10 M rows into pandas. Only the standard library is needed; the checks
@@ -271,30 +273,73 @@ def child_second():
         shutil.rmtree(scratch, ignore_errors=True)
 
 
-def refused_keys():
-    """What connect() says of a lake in a bucket that refuses its keys, and the seconds it took: a bucket's stand-in, here."""
+def bucket(asked):
+    """A bucket's stand-in on this machine: `s3://open` answers anybody, `s3://shut` whoever signs with the key `good`. `asked` keeps
+    each request's bucket and whether it was signed. The machine's own service, asked for a role, has none."""
     import http.server, threading
+    rows = b"id\n1\n2\n3\n"
 
-    class Refuses(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            said = b"<Error><Code>InvalidAccessKeyId</Code><Message>The key you provided does not exist.</Message></Error>"
-            self.send_response(403)
-            self.send_header("content-length", str(len(said)))
+    class Bucket(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def answer(self, code, body, **headers):
+            self.send_response(code)
+            for k, v in {"content-length": len(body), **headers}.items():
+                self.send_header(k.replace("_", "-"), str(v))
             self.end_headers()
-            self.wfile.write(said)
+            if self.command != "HEAD":
+                self.wfile.write(body)
 
-        do_PUT = do_POST = do_DELETE = do_GET
+        def do_GET(self):
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            at, signed = self.path.strip("/").split("/")[0].split("?")[0], self.headers.get("authorization") or ""
+            asked.append((at, bool(signed)))
+            if at == "latest":
+                return self.answer(404, b"")
+            if at == "shut" and "Credential=good/" not in signed:
+                return self.answer(403, b"<Error><Code>InvalidAccessKeyId</Code><Message>The key you provided does not exist.</Message></Error>")
+            if "list-type" in self.path:
+                return self.answer(200, b'<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>')
+            head, of = dict(etag='"1"', last_modified="Sat, 26 Dec 2026 00:00:00 GMT"), re.match(r"bytes=(\d+)-(\d*)", self.headers.get("range") or "")
+            if of:
+                first, last = int(of[1]), min(int(of[2] or len(rows)), len(rows) - 1)
+                return self.answer(206, rows[first:last + 1], content_range=f"bytes {first}-{last}/{len(rows)}", **head)
+            self.answer(200, rows, **head)
+
+        do_HEAD = do_PUT = do_POST = do_DELETE = do_GET
 
         def log_message(self, *_): pass
 
-    bucket = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Refuses)
-    threading.Thread(target=bucket.serve_forever, daemon=True).start()
-    os.environ.update(AWS_ENDPOINT_URL=f"http://127.0.0.1:{bucket.server_port}", AWS_ALLOW_HTTP="true", AWS_REGION="us-east-1", AWS_ACCESS_KEY_ID="none", AWS_SECRET_ACCESS_KEY="none")
-    t0 = time.monotonic()
-    try:
-        return refusal("s3://nowhere/lake"), time.monotonic() - t0
-    finally:
-        bucket.shutdown()
+    served = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Bucket)
+    threading.Thread(target=served.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{served.server_port}"
+
+
+def child_buckets():
+    import pondra
+    asked = []
+    for k in [k for k in os.environ if k.startswith("AWS_")]:
+        del os.environ[k]
+    at = bucket(asked)
+    os.environ.update(AWS_ENDPOINT_URL=at, AWS_METADATA_ENDPOINT=at, AWS_ALLOW_HTTP="true")
+
+    def told(f):  # (what it gives or how it is refused, in how many seconds, and what the buckets were asked)
+        del asked[:]
+        t0 = time.monotonic()
+        try:
+            said = f()
+        except RuntimeError as e:
+            said = str(e)
+        return said, time.monotonic() - t0, sorted({a for a in asked if a[0] != "latest"})
+
+    db = pondra.connect()
+    total = lambda name: lambda: db.sql(f"SELECT sum(id) AS s FROM 's3://{name}/a.csv'").rows()[0]["s"]
+    found = {"open": told(total("open")), "shut": told(total("shut"))}
+    os.environ.update(AWS_ACCESS_KEY_ID="good", AWS_SECRET_ACCESS_KEY="s")
+    found["keys"] = told(total("shut"))
+    db.close()
+    os.environ["AWS_ACCESS_KEY_ID"] = "bad"
+    return {**found, "lake": told(lambda: refusal("s3://shut/lake"))}
 
 
 def child_misspelt():
@@ -308,7 +353,7 @@ def child_misspelt():
         db = pondra.connect(lake, settings={"default_file_format": "PARQUET", "application_name": "check's"})
         shown = [list(db.sql(f"SHOW {n}").rows()[0].values())[0] for n in ("default_file_format", "application_name")]
         db.close()
-        return {"message": message, "refused": refused, "address": address, "shown": shown, "keys": refused_keys()}
+        return {"message": message, "refused": refused, "address": address, "shown": shown}
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
@@ -504,7 +549,7 @@ def child_bench_pandas_duckdb():
 
 
 CHILDREN = {
-    "sql": child_sql, "reopen": child_reopen, "second": child_second, "misspelt": child_misspelt,
+    "sql": child_sql, "reopen": child_reopen, "second": child_second, "misspelt": child_misspelt, "buckets": child_buckets,
     "changed": child_changed, "cycles": child_cycles, "fork": child_fork, "calls": child_calls,
     "tls": child_tls, "quiet": child_quiet,
     "bench_open": child_bench_open, "bench_local": child_bench_local, "bench_duckdb": child_bench_duckdb,
@@ -573,9 +618,19 @@ def judge_misspelt(f):
     said, made = f["address"]
     yield said is not None and "restarted" not in said and "http://localhost:8080" in said and "localhost:8080" not in made, f"a server's address with no http:// is no new lake: {said or 'opened'}, {made} there"
     yield f["shown"] == ["parquet", "check's"], f"settings= SETs the session's, as it opens: SHOW gives {f['shown']}"
-    said, secs = f["keys"]
-    once = (said or "").count("InvalidAccessKeyId") == 1 and "s3://nowhere/lake" in said
-    yield once and secs < 5, f"a bucket that refuses the keys is said once, at once: after {secs:.1f} s, {said or 'opened'}"
+
+
+def judge_buckets(f):
+    """Each is told in under 5 s: the bucket's stand-in answers at once, and the machine's service says it has no role."""
+    said, secs, asked = f["open"]
+    yield said == 6 and secs < 5 and asked == [["open", False]], f"with no keys here, a public bucket is read unsigned: {said} in {secs:.1f} s, asked {asked}"
+    said, secs, asked = f["shut"]
+    yield "InvalidAccessKeyId" in str(said) and secs < 5 and asked == [["shut", False]], f"and any other refuses at once: {said} in {secs:.1f} s"
+    said, secs, asked = f["keys"]
+    yield said == 6 and asked == [["shut", True]], f"keys set after that are used by the same connection: {said}, asked {asked}"
+    said, secs, _ = f["lake"]
+    once = (said or "").count("InvalidAccessKeyId") == 1 and "s3://shut/lake" in said
+    yield once and secs < 5, f"a lake whose bucket refuses the keys is said once, at once: {said or 'opened'} in {secs:.1f} s"
 
 
 def judge_changed(f):
@@ -717,6 +772,7 @@ CHECKS = [  # (child, label, judge)
     ("reopen", "a lake opened, written, closed and opened again in this process: its rows, and a materialized view kept on the change after the open", judge_reopen),
     ("second", "connect() while a node is open here: the same lake another connection, another lake (or memory) a node beside; local() and open() warn", judge_second),
     ("misspelt", "a misspelt setting is refused naming the nearest; settings= SETs the session's, one SET refuses refused", judge_misspelt),
+    ("buckets", "a public bucket is read with no keys here, any other refuses at once, and keys set later are used", judge_buckets),
     ("changed", "a setting changed on a later open is refused naming it", judge_changed),
     ("cycles", "50 opens and closes leave no threads or open files", judge_cycles),
     ("quiet", "a node in a library prints nothing while all goes well, every statement slow (slow_ms=1)", judge_quiet),

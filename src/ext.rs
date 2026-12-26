@@ -705,13 +705,22 @@ pub(crate) async fn register(lake: &Lake, url: &str, scope: &crate::rights::Scop
     }
     let secrets = list(lake).await?;
     let secret = covering(&secrets, url, scope);
-    let made_with = secret.as_ref().map_or("the node's own".to_string(), |(n, s)| format!("{n}:{}", s.sealed));
+    if secret.is_none() {
+        crate::own_keys::look(&root, None).await;
+    }
+    let made_with = match &secret {
+        Some((n, s)) => format!("{n}:{}", s.sealed),
+        None => crate::own_keys::made_with(scheme(url)),
+    };
     let stores = lake.state::<Stores>()?;
     if stores.with(&root).as_ref() == Some(&made_with) {
         return Ok(());
     }
     let params = secret.as_ref().map(|(n, s)| open(n, s)).transpose()?;
     let to = if secret.as_ref().is_some_and(|(_, s)| s.temporary && !s.trusted) { For::Public } else { For::Files };
+    if params.is_some() {
+        crate::own_keys::look(&root, params.as_ref()).await;
+    }
     let store = build(&url::Url::parse(&root)?, params.as_ref(), to)?;
     lake.rt.register_object_store(&url::Url::parse(&root)?, Arc::new(crate::cache::CachedStore::files(store))); // (a file's ranges kept by its version)
     stores.made(root, made_with);
@@ -928,6 +937,7 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
         false => crate::net::process().unfollowed(policy, headers),
     };
     let chain = p.is_none_or(lends_node);
+    let nobody = chain && crate::own_keys::none(url.scheme());
     let bucket = url.host_str().context("no bucket in the URL")?.to_string();
     let s3 = |endpoint: Option<String>| -> Result<Arc<dyn object_store::ObjectStore>> {
         let mut b = if chain { has_keys(url.as_str())?; AmazonS3Builder::from_env() } else { AmazonS3Builder::new().with_region(get("region").unwrap_or_else(|| "us-east-1".into())) };
@@ -943,7 +953,7 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
         if !lake {
             b = b.with_http_connector(connector(Default::default()));
         }
-        if let Some(r) = get("region") {
+        if let Some(r) = get("region").or_else(|| crate::own_keys::region(&bucket)) {
             b = b.with_region(r);
         }
         // (a customer's KMS key: each object written is encrypted with it, SSE-KMS. A secret's own, or for the lake's
@@ -951,7 +961,7 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
         b = crate::store::with_kms(b, kms_key(get("kms_key_id"), lake && chain, crate::store::sse_kms_from_env));
         match (get("key_id"), get("secret")) {
             (Some(k), Some(s)) => b = b.with_access_key_id(k).with_secret_access_key(s),
-            _ if !chain => b = b.with_skip_signature(true), // (a secret without keys: a public bucket)
+            _ if !chain || nobody => b = b.with_skip_signature(true), // (a secret without keys, or a machine with none: a public bucket)
             _ => {}
         }
         if let Some(t) = get("session_token") {
@@ -970,7 +980,7 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
             let mut b = if chain { has_keys(url.as_str())?; GoogleCloudStorageBuilder::from_env() } else { GoogleCloudStorageBuilder::new() }.with_bucket_name(&bucket);
             match get("service_account_key") {
                 Some(k) => b = b.with_service_account_key(k),
-                None if !chain => b = b.with_skip_signature(true), // (a secret without a key: a public bucket)
+                None if !chain || nobody => b = b.with_skip_signature(true), // (as S3's)
                 None => {}
             }
             if let Some(e) = get("endpoint") {
@@ -995,7 +1005,7 @@ fn build_following(url: &url::Url, p: Option<&BTreeMap<String, String>>, to: For
             // would otherwise sign with the machine's managed identity, which only PROVIDER credential_chain lends)
             let signed = key.is_some() || get("sas_token").is_some() || ["tenant_id", "client_id", "client_secret"].iter().all(|k| get(k).is_some())
                 || get("use_emulator").is_some_and(|v| v.eq_ignore_ascii_case("true"));
-            if !chain && !signed {
+            if (!chain || nobody) && !signed {
                 b = b.with_skip_signature(true);
             }
             for (key, found) in [(K::AccountName, get("account_name").or(conn.get("accountname").cloned())), (K::AccessKey, key),
@@ -1225,7 +1235,9 @@ fn reach_by(reaches: &crate::reaches::Reaches, hit: Option<(String, Secret)>, se
 
 /// The same, with this lake's secrets, for its node.
 pub async fn reach(lake: &Lake, dir: &str, read_only: bool, endpoint: Option<&str>, scope: &crate::rights::Scope) -> Result<()> {
-    reach_with(&lake.node.reaches, &list(lake).await?, dir, read_only, endpoint, scope)
+    reach_with(&lake.node.reaches, &list(lake).await?, dir, read_only, endpoint, scope)?;
+    crate::own_keys::look_at(dir, &lake.node.reaches).await;
+    Ok(())
 }
 
 /// A place this lake copies itself to or from (a backup's, a restore's: ADR-070), reached with the
@@ -1238,6 +1250,7 @@ pub async fn reach_place(lake: &Lake, dir: &str, scope: &crate::rights::Scope) -
     if let Some(hit) = hit {
         reach_by(&lake.node.reaches, Some(hit), &secrets, dir, false, None, scope)?;
     }
+    crate::own_keys::look_at(dir, &lake.node.reaches).await;
     Ok(())
 }
 

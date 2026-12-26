@@ -1,0 +1,29 @@
+# ADR-170: a bucket is read with the keys the machine has, and as anybody where it has none
+
+**Date:** 2026-12-26 · **Status:** accepted, built
+
+## Context
+
+A bucket named in a statement with no secret is read with the machine's own keys: its environment's, or the role its cloud lends it. A laptop has neither.
+There `SELECT * FROM 's3://a-public-bucket/file.parquet'` waited for minutes, then failed: the store asked the address where a cloud's machine finds its
+role, again and again. DuckDB reads the file. The way out, a secret with no keys, is in the guide, but nothing told a newcomer so.
+
+Two more first mistakes ended the same way. A bucket outside `us-east-1` failed with a redirect until `AWS_REGION` was set. And `pondra.connect("s3://…")`
+with a key mistyped tried its start six times over 15 seconds before it raised, where `pondra serve` and `pondra sql` say it at once.
+
+## Decision
+
+1. **Whether the machine has keys is found out before a bucket's store is made** (`own_keys.rs`): its environment names some, or its own service gives a
+   role's within a second, asked twice at most. A machine with neither reads buckets unsigned. A public one answers, any other refuses at once.
+2. **Both answers stay true.** The environment is read at each statement, so a notebook that sets its keys after a refusal needs no new connection. The
+   machine's service is asked once; where it gave no role, again beside the reads when that is over a minute old, so a role that comes late is used.
+3. **A bucket whose region nobody said is asked for it** (one request, kept): by no secret, no environment and no endpoint.
+4. **The first start of a node that fails is said at once in every form**, with no retry. A node that has served goes on being started again.
+
+Who may read a bucket with no secret is as it was: the program that started the node (a shell, a script's `connect()`). Nothing is signed that wasn't, and a secret's keys go where they went.
+
+## Rejected
+
+- **Unsigned first, then signed.** Two requests for each file of a private bucket, and a refusal may be a listing cut short.
+- **The CLI's profile files** (`~/.aws/credentials`). A program that finds keys nobody gave it surprises; `CREATE SECRET` and the environment say them.
+- **Trying again for a while at the first start.** What passes by itself, a slow or busy bucket, is retried by each request already.

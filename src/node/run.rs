@@ -445,6 +445,7 @@ impl Node {
         if guest == Some(Guest::Reads) && store::place(&dir)? == store::Place::Folder && !std::path::Path::new(&dir).exists() {
             return Err(store::no_lake(&dir));
         }
+        crate::own_keys::look_at(&dir, &here.reaches).await; // (before its bucket's store is made)
         let store = store::counted(store::open_store(&dir, Some(&here.reaches))?.1, &here.metrics); // (its terms, marks and members' requests the node's: `Counted`)
         let tr = |what: &str| here.trace(what); // (timed from this start: `NodeState::trace`)
         let addr = advertise.unwrap_or_else(|| listen.clone()); // (how others reach it: its cluster name)
@@ -954,6 +955,7 @@ pub(crate) fn request(method: &str, path: &str, headers: &[(String, String)], bo
 pub(crate) async fn attach(home: &store::Lake, spec: &str, me: &str, follow: bool) -> anyhow::Result<()> {
     let (name, dir) = spec.split_once('=').ok_or_else(|| anyhow::anyhow!("--attach takes name=dir"))?;
     ddl::database_name(name)?; // (the names the catalog attached keep working; a new `--attach _x=` is refused)
+    crate::own_keys::look_at(dir, &home.node.reaches).await;
     let leader = crate::terms::latest(&crate::store::open_store(dir, Some(&home.node.reaches))?.1).await?.map(|t| t.addr).filter(|a| !a.is_empty());
     let live = match (&leader, follow) {
         (Some(a), true) => crate::calls::call(&home.node, a, crate::calls::Call::get("/cluster/leader").timeout(Duration::from_secs(2))).await.is_ok(),
