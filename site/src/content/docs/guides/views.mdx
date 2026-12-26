@@ -221,29 +221,30 @@ each auction's winning bid from `auctions JOIN bids ON auctions.id = bids.auctio
 ```sql
 -- Each user's latest click
 CREATE MATERIALIZED VIEW last_click AS
-  SELECT user, page, amount
-  FROM (
-    SELECT *, row_number() OVER (PARTITION BY user ORDER BY ts DESC) AS n
-    FROM clicks
-  )
-  WHERE n = 1;
+  SELECT DISTINCT ON (user) user, ts, page, amount
+  FROM clicks
+  ORDER BY user, ts DESC;
 
 -- One row per user
 SELECT * FROM last_click ORDER BY user;
 ```
 
 ```text
-user  page      amount
-ann   checkout  5
-bob   home      2
+user  ts                   page      amount
+ann   2026-09-29 10:02:00  checkout  5
+bob   2026-09-29 10:00:40  home      2
 ```
 
-Each key's first rows (`row_number()`, `rank()` or `dense_rank()` kept under `<= n`, as `last_click`
-is) and a top N of all rows (`ORDER BY … LIMIT n`, below) are kept from the change while rows are
+For more than one row of each, number them in a subquery and keep the first few: `SELECT * FROM
+(SELECT *, row_number() OVER (PARTITION BY user ORDER BY ts DESC) AS n FROM clicks) WHERE n <= 3`.
+
+Each key's first rows (`DISTINCT ON`, or `row_number()`, `rank()` or `dense_rank()` kept under
+`<= n`) and a top N of all rows (`ORDER BY … LIMIT n`, below) are kept from the change while rows are
 only added: a run reads the added rows and the view's own rows of their keys, never the table, as a
-row goes in only ahead of its key's n-th. That holds through a join too, such as the three dearest
-orders of each region, while rows are added to one of its tables at a time. An `UPDATE` or `DELETE` of
-the table works its keys out again from it, or a top N whole. `pondra.flows` says so in its `reason`.
+row goes in only ahead of its key's n-th. Select the columns they are split and ordered by, as a run
+finds each row's place by them. That holds through a join too, such as the three dearest orders of each
+region, while rows are added to one of its tables at a time. An `UPDATE` or `DELETE` of the table works
+its keys out again from it, or a top N whole. `pondra.flows` says so in its `reason`.
 
 A running total, a row's number, the value before it or the average of the last ten rows is kept from
 the change too, while rows come in the window's order: a new row goes on from its key's last row in the

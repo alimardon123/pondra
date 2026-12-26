@@ -16549,6 +16549,10 @@ mod tests {
                 ("twice", top("sales s JOIN goods g ON g.id = s.product JOIN sales o ON o.id = s.id + 1 AND o.price > s.price", "g.kind"), "goods"),
                 ("those", top("(SELECT * FROM sales WHERE product IN (SELECT id FROM goods WHERE kind <> 'kind 1')) s", "s.product::VARCHAR"), ""),
                 ("five", "SELECT s.id, g.kind, s.price FROM sales s JOIN goods g ON g.id = s.product ORDER BY s.price DESC, s.id LIMIT 5".to_string(), "sales goods"),
+                // (a DISTINCT ON is such a window: over one table, through a join and a CTE, and one whose order the view doesn't show)
+                ("best", "SELECT DISTINCT ON (product) product, id, price AS p FROM sales ORDER BY product, p DESC, 2".to_string(), "sales"),
+                ("best_of", "WITH b AS (SELECT DISTINCT ON (g.kind) g.kind, s.id, s.price FROM sales s JOIN goods g ON g.id = s.product ORDER BY g.kind, s.price DESC, s.id) SELECT id, kind, price FROM b".to_string(), "sales goods"),
+                ("best_unshown", "SELECT DISTINCT ON (product) product, id FROM sales ORDER BY product, price DESC, id".to_string(), ""),
                 ("ranked", "SELECT id, kind, price, nth FROM (SELECT s.id, g.kind, s.price, rank() OVER (PARTITION BY g.kind ORDER BY s.price DESC) AS nth FROM sales s JOIN goods g ON g.id = s.product) WHERE nth <= 2".to_string(), "sales goods"),
             ];
             let mut of = std::collections::BTreeMap::new();
@@ -16560,7 +16564,7 @@ mod tests {
                 of.insert(*name, (r.id, v.id.clone().unwrap_or_else(|| name.to_string())));
             }
             let sale = |n: &str, from: &str| format!("INSERT INTO sales SELECT {n}, {n} * 7 % 40, 900 + {n} % 200 FROM range({from})");
-            // (what is written, and the one table whose rows were only added to)
+            // (what is written, and the tables whose rows were only added to: a view is kept from those of the one it reads)
             let steps = [
                 ("the first runs", String::new(), ""),
                 ("sales", sale("(value + 4000)", "30"), "sales"),
@@ -16569,11 +16573,11 @@ mod tests {
                 ("the same row twice", "INSERT INTO sales VALUES (9001, 3, 1500), (9001, 3, 1500)".into(), "sales"),
                 ("a fold of the log", "CHECKPOINT".into(), ""),
                 ("sales after it", sale("(value + 6000)", "20"), "sales"),
-                ("both at once", "INSERT INTO goods VALUES (39, 'kind 2'); INSERT INTO sales VALUES (9002, 39, 1600), (9003, 1, 1601)".into(), "none"),
+                ("both at once", "INSERT INTO goods VALUES (39, 'kind 2'); INSERT INTO sales VALUES (9002, 39, 1600), (9003, 1, 1601)".into(), "goods sales"),
                 ("stock", "INSERT INTO stock VALUES (25, 100), (3, 50)".into(), "stock"),
                 ("sales once more", sale("(value + 7000)", "20"), "sales"),
-                ("a sale changed", "UPDATE sales SET price = 1 WHERE id = 9003".into(), "none"),
-                ("a product gone", "DELETE FROM goods WHERE id = 3".into(), "none"),
+                ("a sale changed", "UPDATE sales SET price = 1 WHERE id = 9003".into(), ""),
+                ("a product gone", "DELETE FROM goods WHERE id = 3".into(), ""),
                 ("another in its place", "INSERT INTO goods VALUES (3, 'kind 4')".into(), "goods"),
                 ("more than a step's", sale("(value + 10000)", "2500"), "sales"),
             ];
@@ -16584,24 +16588,26 @@ mod tests {
                 for one in sql.split("; ").filter(|s| !s.is_empty()) {
                     run(one).await;
                 }
-                let at = if sql.is_empty() || sql == "CHECKPOINT" { 0 } else { app.lake.visible() };
+                let written: Vec<&str> = ["sales", "goods", "stock"].into_iter().filter(|t| sql.contains(t)).collect();
+                let at = app.lake.visible();
                 for (name, sql, kept) in &views {
                     let want = run(&format!("SELECT * FROM ({sql}) ORDER BY ALL")).await;
                     let (id, job) = &of[name];
-                    let reads = |t: &str| sql.contains(t);
+                    let moved = written.iter().any(|t| sql.contains(t));
                     let mut got = String::new();
                     for _ in 0..400 {
                         app.run_tasks().await.unwrap();
                         got = run(&format!("SELECT * FROM {name} ORDER BY ALL")).await;
                         let done = app.lake.cat.get::<u64>(&crate::store::producer_key(&crate::rerun::producer(job))).await.unwrap();
-                        if got == want && (done.is_some_and(|d| d >= at) || !["none", ""].contains(added) && !reads(added)) {
+                        if got == want && (!moved || done.is_some_and(|d| d >= at)) {
                             break;
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                     }
                     assert_eq!(got, want, "{name} after {step}");
                     let ran = crate::rerun::FROM_CHANGE.lock().unwrap().contains(id);
-                    assert_eq!(ran, !added.is_empty() && kept.split(' ').any(|t| t == *added), "{name} after {step}: kept from what came?");
+                    let read: Vec<&str> = added.split(' ').filter(|t| !t.is_empty() && sql.contains(t)).collect();
+                    assert_eq!(ran, matches!(&read[..], [t] if kept.split(' ').any(|k| k == *t)), "{name} after {step}: kept from what came?");
                 }
             }
         }

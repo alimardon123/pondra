@@ -967,3 +967,75 @@ query T
 SELECT refresh FROM pondra.flows WHERE name = 'measured'
 ----
 incremental
+
+# a view of DISTINCT ON keeps each key's first row from the rows that came, as the window it means does, and says its query as written
+
+statement ok
+CREATE TABLE seen (who TEXT, at INT, what TEXT)
+
+statement ok
+INSERT INTO seen VALUES ('ann', 1, 'a'), ('ann', 5, 'b'), ('bob', 3, 'c'), (NULL, 2, 'd'), (NULL, 4, 'e')
+
+statement ok
+CREATE MATERIALIZED VIEW last_seen AS SELECT DISTINCT ON (who) who, at AS moment, what FROM seen ORDER BY who, moment DESC
+
+statement ok
+CREATE MATERIALIZED VIEW first_seen AS WITH f AS (SELECT DISTINCT ON (1) who, at, what FROM seen ORDER BY 1, 2) SELECT * FROM f
+
+statement ok
+INSERT INTO seen VALUES ('ann', 4, 'f'), ('bob', 6, 'g'), ('cat', 1, 'h'), (NULL, 1, 'i')
+
+statement ok
+REFRESH MATERIALIZED VIEW last_seen
+
+statement ok
+REFRESH MATERIALIZED VIEW first_seen
+
+query TIT
+SELECT who, moment, what FROM last_seen ORDER BY who NULLS LAST
+----
+ann 5 b
+bob 6 g
+cat 1 h
+NULL 4 e
+
+query TIT
+SELECT who, at, what FROM first_seen ORDER BY who NULLS LAST
+----
+ann 1 a
+bob 3 c
+cat 1 h
+NULL 1 i
+
+statement ok
+DELETE FROM seen WHERE who = 'bob' AND at = 6
+
+statement ok
+UPDATE seen SET at = 9 WHERE who = 'ann' AND at = 1
+
+statement ok
+REFRESH MATERIALIZED VIEW last_seen
+
+statement ok
+REFRESH MATERIALIZED VIEW first_seen
+
+query TIT
+SELECT who, moment, what FROM last_seen ORDER BY who NULLS LAST
+----
+ann 9 a
+bob 3 c
+cat 1 h
+NULL 4 e
+
+query TIT
+SELECT who, at, what FROM first_seen ORDER BY who NULLS LAST
+----
+ann 4 f
+bob 3 c
+cat 1 h
+NULL 1 i
+
+query TT
+SELECT refresh, definition FROM pondra.flows WHERE name = 'last_seen'
+----
+by key SELECT DISTINCT ON (who) who, at AS moment, what FROM seen ORDER BY who, moment DESC

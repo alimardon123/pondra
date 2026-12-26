@@ -753,6 +753,34 @@ pub(crate) async fn written_in(lake: &Lake, sql: &str, scope: &crate::rights::Sc
 
 /// `written_in`, with the plain views written in, by their names in the catalog (each once, in order).
 async fn writing_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<(String, Vec<String>)> {
+    let (text, read) = reads_in(lake, sql, scope).await?;
+    Ok((first_said(lake, &text, scope).await.unwrap_or(text), read))
+}
+
+/// `sql` with the DISTINCT ON it is, or reads through columns alone, said as the window it means (`top::placed`): None without one, or where the
+/// planner doesn't read both alike (`top::same_first`), and the view then keeps it as it is.
+async fn first_said(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Option<String> {
+    if !crate::text::contains_ci(sql, "distinct") {
+        return None;
+    }
+    let mut q = crate::expander::parse_query(sql).ok()?;
+    let on = crate::top::distinct_on(&mut q)?;
+    let (was, new) = (crate::text::print(on), crate::top::placed(on)?);
+    let ctx = session_for(lake, &was, "", None, scope).await.ok()?;
+    let plan = |sql: String| {
+        let ctx = ctx.clone();
+        async move { Some(crate::engine::sql(&ctx, &crate::sys::planned(&sql).ok()?).await.ok()?.into_unoptimized_plan()) }
+    };
+    let (was, now) = (plan(was).await?, plan(crate::text::print(&new)).await?);
+    if !crate::top::same_first(&was, &now) {
+        return None;
+    }
+    *on = new;
+    Some(crate::text::print(&q))
+}
+
+/// `writing_in`'s first half: the CTEs and the plain views as subqueries.
+async fn reads_in(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Result<(String, Vec<String>)> {
     use datafusion::sql::sqlparser::ast::{Query, Statement, TableAlias, TableFactor, VisitorMut};
     use std::collections::HashMap;
     use std::ops::ControlFlow;
