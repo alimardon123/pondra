@@ -346,6 +346,7 @@
   "HEAD /v1/namespaces/{ns}/tables/{table}",
   "POST /append/{name}",
   "POST /apply",
+  "POST /approve",
   "POST /capture",
   "POST /databases",
   "POST /databases/{name}/undrop",
