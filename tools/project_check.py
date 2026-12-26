@@ -897,8 +897,8 @@ def project_check(bin, work, port, checks):
     tokens = {u: q("prod", f"CREATE TOKEN approval_{u} FOR USER {u}")["token"] for u in ["reviewer", "releaser"]}
     write("objects/sales/waits.sql", "CREATE VIEW sales.waits AS SELECT count(*) AS n FROM sales.orders;\n")
     subprocess.run(["git", "add", "-A"], cwd=proj, env=env, check=True)
-    subprocess.run(["git", "commit", "-qm", "a view that waits for an approval"], cwd=proj, env=env, check=True)
-    first = subprocess.run([bin, "apply", "prod"], cwd=proj, env=env, capture_output=True, text=True, timeout=300)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a view that waits for an approval"], cwd=proj, env=env, check=True)
+    first = subprocess.run([bin, "apply", "prod", "--token", tokens["releaser"]], cwd=proj, env=env, capture_output=True, text=True, timeout=300)
     found = re.search(r"waiting for approval: plan (\w+)", first.stdout)
     pid = found.group(1) if found else ""
     checks["pondra apply prod on an approval database: exit 3, the plan's steps printed, the approval named, nothing made"] = \
@@ -928,15 +928,15 @@ def project_check(bin, work, port, checks):
     checks["a spent plan can't be applied again"] = refused("prod", f"CALL apply(plan => '{pid}')") != ""
     write("objects/sales/waits2.sql", "CREATE VIEW sales.waits2 AS SELECT 1 AS one;\n")
     subprocess.run(["git", "add", "-A"], cwd=proj, env=env, check=True)
-    subprocess.run(["git", "commit", "-qm", "another view that waits"], cwd=proj, env=env, check=True)
-    second = subprocess.run([bin, "apply", "prod"], cwd=proj, env=env, capture_output=True, text=True, timeout=300)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "another view that waits"], cwd=proj, env=env, check=True)
+    second = subprocess.run([bin, "apply", "prod", "--token", tokens["releaser"]], cwd=proj, env=env, capture_output=True, text=True, timeout=300)
     again = re.search(r"waiting for approval: plan (\w+)", second.stdout)
     checks["a new change needs a new approval: exit 3 with a new plan id"] = second.returncode == 3 and again is not None and again.group(1) != pid
     write("objects/sales/waits3.sql", "CREATE VIEW sales.waits3 AS SELECT 2 AS two;\n")
     subprocess.run(["git", "add", "-A"], cwd=proj, env=env, check=True)
-    subprocess.run(["git", "commit", "-qm", "a change after the wait"], cwd=proj, env=env, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a change after the wait"], cwd=proj, env=env, check=True)
     write("objects/sales/dirty.sql", "CREATE VIEW sales.dirty AS SELECT 3 AS three;\n")
-    dirty = subprocess.run([bin, "apply", "prod"], cwd=proj, env=env, capture_output=True, text=True, timeout=300)
+    dirty = subprocess.run([bin, "apply", "prod", "--token", tokens["releaser"]], cwd=proj, env=env, capture_output=True, text=True, timeout=300)
     checks["a dirty tree on a protected database is refused: commit first"] = dirty.returncode != 0 and "commit first" in dirty.stdout + dirty.stderr
     os.remove(os.path.join(proj, "objects", "sales", "dirty.sql"))
 
