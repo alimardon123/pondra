@@ -5,7 +5,7 @@
 //! decimals or binary gets a Parquet Bloom filter, so `c = …` skips row groups (`built`, read as a
 //! file begins). A text column under gin or gist with trigram operators (`gin_trgm_ops`, or none) gets word lists instead:
 //! each file lists the words of its rows, stretch by stretch, so that a `LIKE '%…%'` on the column can skip the rows that
-//! hold none of them (ADR-137; the read side comes next). A column whose ranges already serve (dates, times, floats,
+//! hold none of them (ADR-138: `word_lists.rs` asks them). A column whose ranges already serve (dates, times, floats,
 //! booleans), an expression, JSON and the other methods build nothing, and the notice says so by name. A schema copied from
 //! Postgres, an ORM's migrations or dbt's indexes run as they are. Vector and text indexes
 //! (`USING hnsw | ivfflat | bm25`) are refused by name until ADR-051's phase 2.

@@ -1,4 +1,4 @@
-//! The word lists of a text column (ADR-137, decisions 4 to 6): for each stretch of rows, the words its text holds, so
+//! The word lists of a text column (ADR-138): for each stretch of rows, the words its text holds, so
 //! that a `LIKE '%…%'` can tell which rows may hold what it asks and the scan reads only those. Pure: no file and no
 //! format here. `Lists` builds a list as a column is written, `Segment` reads one back, `Needle` is what a pattern asks.
 //!

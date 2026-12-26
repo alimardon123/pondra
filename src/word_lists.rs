@@ -247,7 +247,7 @@ fn config(scan: &Arc<dyn ExecutionPlan>) -> Option<&FileScanConfig> { scan.downc
 
 /// The rows of `file` that `ask` leaves, as its lists say, and the format that reads them (`TableFileFormat::words`). None: the file is
 /// read as it is. The common words are asked first, one short read: where they alone leave most rows, the lists aren't read.
-async fn lists(ask: &Arc<Ask>, scan: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskContext>, file: &PartitionedFile) -> Option<Kept> {
+async fn lists(ask: &Arc<Ask>, scan: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskContext>, file: &PartitionedFile, read: &Count) -> Option<Kept> {
     let exec = scan.downcast_ref::<DataSourceExec>()?;
     let store = ctx.runtime_env().object_store(&config(scan)?.object_store_url).ok()?;
     let mut listed: Vec<(&str, &'static dyn TableFileFormat, Listed)> = vec![];
@@ -269,6 +269,7 @@ async fn lists(ask: &Arc<Ask>, scan: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskCont
         let mut found: Vec<Vec<Range<usize>>> = ask.words.iter().map(|_| vec![0..rows]).collect();
         for (column, _, l) in &listed {
             let places = if common { &l.common } else { &l.segments };
+            read.add(places.iter().map(|p| (p.end - p.start) as usize).sum());
             let bytes = store.get_ranges(&file.object_meta.location, places).await.ok()?;
             for (i, ranges) in held(ask, column, bytes, rows).await? {
                 found[i] = ranges;
@@ -330,6 +331,7 @@ struct Parts {
     scan: Arc<dyn ExecutionPlan>,
     shared: Arc<Shared>,
     files: Count,
+    read: Count, // (the lists' bytes)
     skipped: Count,
 }
 
@@ -345,7 +347,7 @@ impl Parts {
         let file = file.clone();
         let work = move || {
             async move {
-                let kept = lists(&parts.ask, &parts.scan, &ctx, &file).await;
+                let kept = lists(&parts.ask, &parts.scan, &ctx, &file, &parts.read).await;
                 if let Some(k) = &kept {
                     let kept_rows = covered(&k.ranges);
                     parts.shared.asked.fetch_add(1, Ordering::Relaxed);
@@ -447,6 +449,7 @@ impl FileSource for Asking {
             scan: self.scan.clone(),
             shared: self.shared.clone(),
             files: MetricBuilder::new(metrics).counter("word_lists_files", partition),
+            read: MetricBuilder::new(metrics).counter("word_lists_bytes", partition),
             skipped: MetricBuilder::new(metrics).counter("word_lists_rows_skipped", partition),
         }))))
     }

@@ -31,7 +31,7 @@ pub mod parquet;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Indexed { pub blooms: Vec<String>, pub words: Vec<String> }
 #[cfg(feature = "lake")]
-pub mod words; // (a text column's word lists, ADR-137: built and read by their own module; zstd comes with `lake`)
+pub mod words; // (a text column's word lists, ADR-138: built and read by their own module; zstd comes with `lake`)
 #[cfg(feature = "vortex")]
 pub mod vortex; // (built with the `vortex` feature only)
 

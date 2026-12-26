@@ -16382,7 +16382,7 @@ mod tests {
         .await
     }
 
-    /// A scan asks its files' word lists what its filter asks (ADR-137, `word_lists.rs`): each filter answers as the same filter
+    /// A scan asks its files' word lists what its filter asks (ADR-138, `word_lists.rs`): each filter answers as the same filter
     /// over `concat(c, '')`, where no list can be asked, and a rare needle in one stretch of one file skips rows (the metric).
     /// Each file is written by one INSERT, so a row order is the rows' own.
     #[tokio::test]
@@ -16443,9 +16443,37 @@ mod tests {
         .await
     }
 
-    /// The sum of a metric's values in an EXPLAIN ANALYZE (each partition's line of it, e.g. `word_lists_rows_skipped=`): 0 when the plan has none.
+    /// A word most rows have is told by the file's common words, a short read: the whole lists, which a rare word's search reads, are not (invariant 602).
+    #[tokio::test]
+    async fn a_common_word_reads_no_whole_list() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE cw (id BIGINT, c TEXT)").await.unwrap();
+            run_sql(&app, &node, "CREATE INDEX ix_cw ON cw USING gin (c gin_trgm_ops)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO cw SELECT value, 'lorem ' || md5(value::TEXT) FROM range(1, 100001)").await.unwrap();
+            app.tier_all(0).await.unwrap();
+            let mut read = vec![];
+            for (word, some) in [("lorem", false), ("8f14e45fceea167a5a36dedd4bea2543", true)] {
+                cold(&app).await;
+                let told = analyzed(&app, &node, 1, &format!("SELECT count(*) FROM cw WHERE c LIKE '%{word}%'")).await;
+                assert_eq!(metric(&told, "word_lists_rows_skipped=") > 0, some, "{word}: {told}");
+                read.push(metric(&told, "word_lists_bytes="));
+            }
+            assert!(read[0] > 0 && read[0] < 1000 && read[1] > 100_000, "the common words' bytes, and the lists': {read:?}");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// The sum of a metric's values in an EXPLAIN ANALYZE (each partition's line of it, e.g. `word_lists_rows_skipped=`, `1.05 K` read as 1050): 0 when the plan has none.
     fn metric(plan: &str, name: &str) -> u64 {
-        plan.split(name).skip(1).filter_map(|r| r.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok()).sum()
+        let value = |r: &str| {
+            let n: f64 = r.split(|c: char| !c.is_ascii_digit() && c != '.').next()?.parse().ok()?;
+            let unit = r.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.').trim_start().chars().next();
+            Some(n * match unit { Some('K') => 1e3, Some('M') => 1e6, _ => 1.0 })
+        };
+        plan.split(name).skip(1).filter_map(value).sum::<f64>() as u64
     }
 
     /// `sql`'s EXPLAIN ANALYZE, planned over `partitions` partitions (as `best_pages`' test plans a big table's scans) for `who`.

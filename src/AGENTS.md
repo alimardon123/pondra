@@ -65,7 +65,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           nested_rows.rs (a nested loop join reads the side it holds once, into memory or to disk);
           keys_once.rs (the side of a semi join that only says which keys are there hands each on about once: invariant 594);
           best_pages.rs (a top N over files runs first over the best pages of the best file: invariant 610);
-          word_lists.rs (a scan of files reads only the rows whose word lists may hold what its filter asks: ADR-137);
+          word_lists.rs (a scan of files reads only the rows whose word lists may hold what its filter asks: ADR-138);
           reuse.rs (a subplan that appears more than once alike runs once: invariant 477);
           eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478);
           undrop.rs (a dropped definition kept, and UNDROP for each kind: invariant 479);

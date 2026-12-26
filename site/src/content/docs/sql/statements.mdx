@@ -930,11 +930,15 @@ ORDER BY id;
 An index is an object like a table's others: listed in `pondra.objects` and `pg_indexes`, shown by
 `SHOW CREATE INDEX`, described by `COMMENT ON INDEX`. Each data file written while it exists carries
 what it builds, and a notice says what that is: a Bloom filter for a plain column of text, whole numbers
-or decimals, so `c = …` skips row groups; a column whose ranges already serve (dates, times, floats,
-booleans), an expression, JSON and the other methods build nothing, and the notice names the reason.
+or decimals, so `c = …` skips row groups; and for a text column under `USING gin (c gin_trgm_ops)`, as
+Postgres's `pg_trgm` has it, the words of each stretch of rows, so `c LIKE '%word%'`, `ILIKE`, `contains`,
+`ends_with` and a regular expression that is plain text read only the rows that may match. A column whose ranges
+already serve (dates, times, floats, booleans), an expression, JSON and the other methods build nothing,
+and the notice names the reason.
 Files written before an index, or with none, are read as they were. A filter takes about two
 bytes a distinct value, so index ids and names that lie anywhere in the table, not a column its
-rows are ordered by. So a schema copied from Postgres, an ORM's migrations or dbt's indexes run as they are. An index is in its table's schema, shares
+rows are ordered by. Word lists serve words that few rows have (an id, an address, an error's name); a word
+most rows have is read as before. So a schema copied from Postgres, an ORM's migrations or dbt's indexes run as they are. An index is in its table's schema, shares
 names with tables, views and sequences, follows a renamed table or column, and goes with its table
 or a column it names. Left without a name it is called `{table}_{columns}_idx`. Vector and text
 indexes (`USING hnsw`, `ivfflat`, `bm25`) are refused by name. `CREATE UNIQUE INDEX [IF NOT EXISTS]
@@ -946,6 +950,9 @@ INDEX name` drops it; on an expression, with `WHERE` or `INCLUDE`, it is refused
 -- An index on the title
 CREATE INDEX ON tickets (title);
 
+-- The words of the body, for LIKE '%word%'
+CREATE INDEX ON tickets USING gin (body gin_trgm_ops);
+
 -- The indexes the database has
 SELECT name, definition
 FROM pondra.objects
@@ -956,6 +963,7 @@ WHERE kind = 'index';
        name       |                    definition
 ------------------+---------------------------------------------------
  tickets_title_idx | CREATE INDEX tickets_title_idx ON tickets (title)
+ tickets_body_idx  | CREATE INDEX tickets_body_idx ON tickets USING gin (body gin_trgm_ops)
 ```
 
 ## Rows
@@ -2055,7 +2063,7 @@ Every statement this build takes, with what it does and the extension that adds 
 | `CREATE EXTERNAL TABLE` | a stored view of files (DataFusion's words) | core |
 | `CREATE FUNCTION` | a function: SQL, or Python (LANGUAGE python) | core |
 | `CREATE IDENTITY PROVIDER` | an identity provider whose tokens sign users in (ADR-062) | sso |
-| `CREATE INDEX` | an index, kept as it is written; each file written from then on carries what it builds (a Bloom filter for a column) | core |
+| `CREATE INDEX` | an index, kept as it is written; each file written from then on carries what it builds (a Bloom filter for a column, its words for `LIKE`) | core |
 | `CREATE OR ALTER …` | a table made or altered to the columns given, a view made anew | core |
 | `CREATE OR REPLACE EXTERNAL TABLE` | a stored view of files, in place of one of its name | core |
 | `CREATE OR REPLACE FUNCTION` | a function, in place of one of its name | core |
