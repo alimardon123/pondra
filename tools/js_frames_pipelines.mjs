@@ -271,7 +271,8 @@ async function client(url, tlsUrl, dir) {
     await db.sql("CREATE TABLE js_procs (a INT)");
     await db.createProcedure("add_row", { params: { n: "INT" }, language: "sql", body: "INSERT INTO js_procs VALUES ($n)" });
     await db.call("add_row", 5);
-    return (await db.sql("SELECT a FROM js_procs")).map((r) => Number(r.a));
+    await db.call("add_row", { n: 6 }); // (by name, as Python's call(n=6))
+    return (await db.sql("SELECT a FROM js_procs ORDER BY a")).map((r) => Number(r.a));
   });
 
   await check("bigIntegers", async () => {
@@ -396,7 +397,7 @@ async function starting(dir) {
 // db.start(name, n): a procedure started without waiting; its run's id comes back.
 async function start(url, name, n) {
   const db = link(url);
-  const id = await db.start(name, Number(n));
+  const id = await db.start(name, { n: Number(n) });
   console.log(JSON.stringify({ id: id ?? null }));
   await db.close();
 }

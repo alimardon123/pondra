@@ -24,7 +24,7 @@
 
   frames_check.py [--only name,…] [--port 8830]      (pondra.spark vs PySpark: spark_check.py)
 """
-import argparse, datetime as dt, io, json, math, os, random, shutil, subprocess, sys, tempfile, time
+import argparse, contextlib, datetime as dt, io, json, math, os, random, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
@@ -443,6 +443,17 @@ def writes(con):
     spark.table("w").where(F.col("id") > 5000).write.mode("append").saveAsTable("w")
     checks["saveAsTable append"] = w.filter(col("id") > 5000).select(pondra.len()).item() == 2
     shown, none = spark.sql("SHOW TABLES"), spark.sql("SHOW TABLES").where("name = 'no such'")
+    con.sql("CREATE PROCEDURE keep_id(n INT) LANGUAGE sql AS $$ INSERT INTO w_kept VALUES ($n) $$")
+    con.sql("CREATE TABLE w_kept (n INT)")
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        con.sql("PIVOT (SELECT 'a' AS k, 1 AS y, 2 AS v) ON y USING sum(v) GROUP BY k").show()
+        con.sql("SELECT pondra.start('keep_id', 7)").show()
+    until = time.time() + 20
+    while not (kept := con.table("w_kept").rows()) and time.time() < until:
+        time.sleep(0.1)
+    checks["show() of an answer that isn't a frame's: a PIVOT, and a pondra.start, which starts its run once"] = \
+        said.getvalue().startswith("+---+---+\n| k | 1 |\n+---+---+\n| a | 2 |\n+---+---+\n") and kept == [{"n": 7}]
     checks["spark.sql of a SHOW and a DESCRIBE: its rows, and further steps on them"] = \
         shown.where("name = 'w'").count() == 1 and shown.columns == none.columns == ["name"] and none.collect() == [] \
         and [r["column_name"] for r in spark.sql("DESCRIBE w").select("column_name").collect()] == ["id", "user", "qty"]

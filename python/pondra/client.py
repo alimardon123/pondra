@@ -124,6 +124,16 @@ class Result:
     def rows(self):
         return self._rows if self._rows is not None else _shown(self.to_arrow()).to_pylist()
 
+    def show(self, n=20):
+        """Its first `n` rows, as a text table (as a frame's `show`)."""
+        rows = self.rows()
+        names = list(rows[0]) if rows else self.to_arrow().column_names if self._rows is None else []
+        lines = [names] + [["" if r[c] is None else str(r[c]) for c in names] for r in rows[:n]]
+        widths = [max(len(line[i]) for line in lines) for i in range(len(names))]
+        rule = "+" + "".join("-" * (w + 2) + "+" for w in widths)
+        drawn = ["|" + "".join(f" {v.ljust(w)} |" for v, w in zip(line, widths)) for line in lines]
+        print("\n".join([rule, drawn[0], rule, *drawn[1:], *([rule] if rows else [])]) if names else "(no rows)")
+
     def __repr__(self):
         return repr(self._rows) if self._rows is not None else repr(self.to_arrow())
 
@@ -1368,9 +1378,10 @@ def _code(sql):
 
 
 def _is_query(sql):
-    """One statement that returns rows (so it can wait): SELECT, WITH, VALUES, SHOW, DESCRIBE…"""
+    """One statement that returns rows (so it can wait): SELECT, WITH, VALUES, SHOW, DESCRIBE… A `pondra.start('p')` runs
+    now: it starts something, once, and the node reads it only as a statement of its own."""
     text = _code(sql)
-    return ";" not in text and re.match(r"(?i)\(*\s*(select|with|values|from|table|show|describe|desc|explain)\b", text) is not None
+    return ";" not in text and not re.search(r"(?i)\bpondra\s*\.\s*start\s*\(", text) and re.match(r"(?i)\(*\s*(select|with|values|from|table|show|describe|desc|explain)\b", text) is not None
 
 
 class At:

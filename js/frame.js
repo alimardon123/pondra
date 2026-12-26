@@ -14,7 +14,7 @@
 // when each step is built, in frame.py's order, so the SQL text is the one frame.py writes.
 
 const isPromise = (x) => x instanceof Promise;
-const isPlain = (x) => x !== null && typeof x === "object" && Object.getPrototypeOf(x) === Object.prototype;
+export const isPlain = (x) => x !== null && typeof x === "object" && Object.getPrototypeOf(x) === Object.prototype;
 const handled = (p) => { p.catch(() => {}); return p; }; // (a promise nobody waits for is no unhandled error)
 const then = (p, fn) => handled(p.then(fn));
 const WORD = /^[A-Za-z_][A-Za-z0-9_]*$/;

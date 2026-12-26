@@ -15,7 +15,7 @@
 //   const top = db.table("events").filter(col("amount").gt(100)).groupBy("user").agg(col("amount").sum());
 //   for (const row of await top) …                       // a frame: a query, run when awaited (frame.js)
 import { NO_BODY, plainBody } from "./body.js";
-import { Frame, cellCondition, fromJson, literal, quote, requestJson, scan, tableName } from "./frame.js";
+import { Frame, cellCondition, fromJson, isPlain, literal, quote, requestJson, scan, tableName } from "./frame.js";
 import { Statements } from "./statements.js";
 
 export { Expr, Frame, Merge, all, coalesce, col, concat, concatStr, count, first, fn, last, len, lit, max, mean, median, min, nUnique, sqlExpr, sum, when } from "./frame.js";
@@ -56,6 +56,16 @@ const isQuery = (sql) => { const c = code(sql); return !c.includes(";") && /^\(*
 const isChange = (sql) => { const c = code(sql); return !c.includes(";") && /^\s*(insert|update|delete|merge)\b/i.test(c); };
 
 const varName = (n) => { if (!/^[A-Za-z_]\w*$/.test(n)) throw new Error(`${n}: not a variable's name (letters, digits and _, not first a digit)`); return n; };
+
+/** A call's arguments, `[how it is named, value]` each, and as the parameters `$p0`, `$p1`…: a last plain object is
+ * arguments by name (a struct is given by its parameter's name). */
+function given(args) {
+  const last = args[args.length - 1];
+  const named = isPlain(last) ? Object.entries(last).map(([k, v]) => [`${varName(k)} => `, v]) : [];
+  const by = [...args.slice(0, isPlain(last) ? -1 : undefined).map((a) => ["", a]), ...named];
+  return [by, Object.fromEntries(by.map(([, a], i) => [`p${i}`, a]))];
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Basic auth's base64 of a text's UTF-8 bytes: btoa reads one byte a character, and Buffer is Node's.
@@ -527,9 +537,11 @@ export class Pondra extends Statements {
     return this.sql(sql);
   }
 
-  /** A stored procedure (`CREATE PROCEDURE`), called, as Python's `con.call`: `await db.call("load_day", "2026-09-27")`. */
+  /** A stored procedure (`CREATE PROCEDURE`), called, as Python's `con.call`: `await db.call("load_day", "2026-09-27")`.
+   * A last plain object is arguments by name: `await db.call("load_day", { day: "2026-09-27" })`. */
   async call(name, ...args) {
-    return this.sql(`CALL ${name}(${args.map((_, i) => `$p${i}`).join(", ")})`, Object.fromEntries(args.map((a, i) => [`p${i}`, a])));
+    const [by, params] = given(args);
+    return this.sql(`CALL ${name}(${by.map(([k], i) => `${k}$p${i}`).join(", ")})`, params);
   }
 
   /** A stored procedure started on the node, not waited for (SQL's `pondra.start`): its run's id,
@@ -537,8 +549,8 @@ export class Pondra extends Statements {
   async start(name, ...args) {
     // Written as Python's call(wait=False) writes it: the name and the arguments as literals, and the
     // column named (`AS run`), so the node reads the call as a start and answers its run's id.
-    const given = args.map((a) => `, ${literal(a)}`).join("");
-    const [row] = await this.sql(`SELECT pondra.start(${literal(name)}${given}) AS run`);
+    const written = given(args)[0].map(([k, a]) => `, ${k}${literal(a)}`).join("");
+    const [row] = await this.sql(`SELECT pondra.start(${literal(name)}${written}) AS run`);
     return row.run;
   }
 

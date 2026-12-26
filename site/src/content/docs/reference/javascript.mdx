@@ -363,8 +363,8 @@ the check failed
 
 | Method | Returns |
 |---|---|
-| `await db.call(name, ...args)` | `CALL name(…)`: its rows or outcome. What the procedure printed is in `db.notices`, and goes to `onNotice` |
-| `await db.start(name, ...args)` | starts the procedure on the node without waiting, and answers the run's id. Its row in `pondra.runs` says how it went |
+| `await db.call(name, ...args)` | `CALL name(…)`: its rows or outcome. A last plain object is arguments by name: `await db.call("report", { day: "2026-09-27" })`. What the procedure printed is in `db.notices`, and goes to `onNotice` |
+| `await db.start(name, ...args)` | starts the procedure on the node without waiting (its arguments as `call` takes them), and answers the run's id. Its row in `pondra.runs` says how it went |
 | `await db.callProcedure(name, ...args)` | the name `call` had up to 0.22: the same method |
 | `await db.task(name, sql, { schedule, after, when, retries, retryDelay, timeout, onFailure })` | [`CREATE TASK`](/pondra/sql/statements/#functions-procedures-and-tasks): `sql` run on a `schedule`, or `after` other tasks |
 | `await db.executeTask(name, values)` | `EXECUTE TASK`: its graph runs now, with these values for its tasks' `$name`s; answers with the run's id |
@@ -373,7 +373,8 @@ the check failed
 | `await db.createProcedure(name, { params, language, body, file, entry, packages, timeout, replace })` | `CREATE PROCEDURE`, with the options of `createFunction`. A SQL body names its parameters with `$` (`$n`), as a `CALL` binds them |
 | `await db.routines()` | this lake's functions and procedures, as an object keyed by name: each one's kind, parameters, language and body |
 
-The arguments are passed by position. A function is called from SQL.
+The arguments go by position, or by name in a last plain object. A struct goes by its parameter's name, inside that object.
+A function is called from SQL.
 
 ```js
 import { connect } from "pondra";

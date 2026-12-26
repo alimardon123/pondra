@@ -621,6 +621,7 @@ for rows in db.live("SELECT count(*) AS n FROM orders"):
 | `result.rows()` | the rows, as a list of dicts |
 | `result.to_arrow()`, `result.collect()` | a pyarrow Table |
 | `result.to_pandas()`, `result.to_polars()` | a pandas or Polars DataFrame |
+| `result.show(n=20)` | prints its first `n` rows as a text table, as a frame's `show` does |
 
 Without pyarrow installed, rows come as the node's JSON, with dates and times as text. A `Result`
 has `rows()`, and so does a frame, which also has `item()` and `show()`. Tables (`collect()`,
