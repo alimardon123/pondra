@@ -193,6 +193,11 @@ impl ExecutionPlan for ShownExec {
         Ok(ShownExec::over(shown, runs))
     }
 
+    /// (The table a recursive query's rows are in, given to the step that reads them.)
+    fn with_new_state(&self, state: Arc<dyn Any + Send + Sync>) -> Option<Arc<dyn ExecutionPlan>> {
+        self.again(self.shown.with_new_state(state)?).ok()
+    }
+
     fn execute(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         self.runs.execute(&self.shown, partition, context)
     }

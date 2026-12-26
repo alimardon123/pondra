@@ -1076,6 +1076,21 @@ mod tests {
     /// sweep would read every table inside a statement's count). The returned mark is aborted by the caller.
     async fn lake_app() -> (crate::app::App, tokio::task::JoinHandle<()>) { lake_app_on(super::native(true)).await } // (a guest's node: `node::start_app` starts no loops)
 
+    /// Lets go of the columns `app`'s lake holds in memory, once those that a last query's reads started to load are in: the next read is of
+    /// the files.
+    async fn cold(app: &crate::app::App) {
+        let hot = crate::hot::of(&app.lake);
+        for _ in 0..2000 {
+            if hot.usage().2 == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(hot.usage().2, 0, "the last query's loads are done");
+        hot.trim(usize::MAX);
+        assert_eq!(hot.usage().0, 0, "no column is held");
+    }
+
     /// `lake_app`, on `node`.
     async fn lake_app_on(node: std::sync::Arc<crate::node_state::NodeState>) -> (crate::app::App, tokio::task::JoinHandle<()>) { lake_app_as(node, 0).await }
 
@@ -3244,6 +3259,10 @@ mod tests {
                 "SELECT count(*) FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
                 "SELECT c.name AS cname, count(*) AS n FROM orders o JOIN customers c ON c.id = o.customer WHERE o.customer = 1 GROUP BY c.name",
                 "SELECT o.id AS name, c.name FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id = 1",
+                // (a first table of which nothing is read: its rows count all the same)
+                "SELECT c.name AS cname FROM orders o, customers c WHERE o.id = 1 AND c.id = 1",
+                "SELECT c.name AS cname FROM orders o, customers c WHERE o.item = 1 AND c.id = 1",
+                "SELECT count(*) AS n FROM orders o, customers c WHERE o.item = 1 AND c.id = 1",
                 "SELECT o.id, c.name AS cname FROM orders o LEFT JOIN customers c ON c.id = o.customer WHERE o.id = 1 AND c.id = 1",
                 "SELECT c.id, r.name AS rname FROM customers c, regions r WHERE r.id = c.region AND c.id = 1 AND r.id = 1",
                 "SELECT o.id, c.name AS cname FROM orders o, customers c WHERE c.id = o.customer AND c.name = 'ann' AND o.id = 1",
@@ -16141,6 +16160,74 @@ mod tests {
         .await
     }
 
+    /// A join's few keys are looked up in the files of its other side before that side's other columns are unpacked
+    /// (`keys_first`), and its answer is that of the same join by a key no scan is told (`k + 0`): of each kind of join, a text
+    /// key, two keys, one of another width, NULLs and rows twice in the few, a table's log beside its files, a row deleted, a
+    /// condition that may fail on a row. With many keys, a key that has many of the rows, or no column but the key to unpack, the scan is
+    /// read as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_joins_few_keys_are_looked_up_in_the_files_first() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let rows = |from: usize, to: usize| format!("SELECT value * 7919 % 200003 AS k, 'v' || (value * 7919 % 200003) AS v, CASE WHEN value % 2 = 0 THEN value::VARCHAR ELSE 'none' END AS u, md5(value::VARCHAR) || md5((value + 1)::VARCHAR) AS w FROM range({from}, {to})");
+            for sql in [
+                "CREATE TABLE wide (k BIGINT, v VARCHAR, u VARCHAR, w VARCHAR)".to_string(),
+                "CREATE TABLE keyed (k BIGINT PRIMARY KEY, v VARCHAR, u VARCHAR, w VARCHAR)".to_string(),
+                format!("INSERT INTO wide {}", rows(0, 200003)),
+                format!("INSERT INTO keyed {}", rows(0, 200003)),
+                "INSERT INTO wide VALUES (NULL, NULL, NULL, 'of no key')".to_string(),
+                "CREATE TABLE few (k INT, v VARCHAR, n BIGINT)".to_string(),
+                "INSERT INTO few VALUES (7919, 'v7919', 1), (7919, 'v7919', 2), (15838, 'v15838', 3), (300000, 'v300000', 4), (NULL, NULL, 5), (39595, 'v3', 6)".to_string(),
+                "CREATE TABLE many AS SELECT value AS k FROM range(0, 200000, 1000)".to_string(),
+                "CREATE TABLE uneven AS SELECT * REPLACE (CASE WHEN random() < 0.4 THEN 1 ELSE k END AS k) FROM wide".to_string(),
+                "CREATE TABLE much AS SELECT 1 AS k, 7 AS n".to_string(),
+                "CHECKPOINT".to_string(),
+                "DELETE FROM wide WHERE k = 15838 AND w LIKE '%a%'".to_string(),
+                "INSERT INTO wide VALUES (7919, 'v7919', '7', 'in the log')".to_string(),
+                "INSERT INTO keyed VALUES (7919, 'v7919', '7', 'in the log') ON CONFLICT (k) DO UPDATE SET w = excluded.w".to_string(),
+            ] {
+                run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            for (sql, first) in [
+                ("SELECT w.w, m.n FROM much m JOIN uneven w ON w.k = m.k", false),
+                ("SELECT w.w, f.n FROM few f JOIN uneven w ON w.k = f.k", true),
+                ("SELECT w.w FROM few f JOIN {t} w ON w.k = f.k WHERE w.u <> 'x' AND w.v <> 'x' AND w.w <> 'x'", true),
+                ("SELECT w.w FROM few f JOIN {t} w ON w.w = f.v WHERE w.k > 0 AND w.u <> 'x' AND w.v <> 'x'", false),
+                ("SELECT w.*, f.n FROM few f JOIN {t} w ON w.k = f.k", true),
+                ("SELECT w.*, f.n FROM few f LEFT JOIN {t} w ON w.k = f.k", true),
+                ("SELECT * FROM {t} w WHERE w.k IN (SELECT k FROM few)", true),
+                ("SELECT w.w, f.n FROM few f JOIN {t} w ON w.k = f.k AND w.v = f.v", true),
+                ("SELECT w.w, w.u, f.n FROM few f JOIN {t} w ON w.k = f.k WHERE w.w > '3'", true),
+                ("SELECT w.w, count(*) AS n FROM few f JOIN {t} w ON w.k = f.k GROUP BY w.w", true),
+                ("SELECT w.w, f.n FROM few f JOIN {t} w ON w.k = f.k WHERE 1000 / (w.k + 1) >= 0", false),
+                ("SELECT w.w, f.n FROM few f JOIN {t} w ON w.k = f.k WHERE w.u <> 'none' AND CAST(w.u AS BIGINT) > 10", false),
+                ("SELECT w.w, g.n FROM few f JOIN (SELECT * FROM {t} WHERE u <> 'none') w ON w.k = f.k JOIN few g ON CAST(w.u AS BIGINT) = g.k", true),
+                ("SELECT max(w.w) AS w, max(w.u) AS u FROM few f JOIN {t} w ON w.k = f.k", true),
+                ("SELECT w.w, w.u FROM few f JOIN {t} w ON w.k = f.k ORDER BY w.w LIMIT 2", true),
+                ("SELECT w.w FROM many m JOIN {t} w ON w.k = m.k", false),
+                ("SELECT w.k, f.n FROM few f JOIN {t} w ON w.k = f.k", false),
+                ("SELECT w.*, f.n FROM few f RIGHT JOIN {t} w ON w.k = f.k WHERE w.k < 9000", false),
+            ] {
+                for table in ["wide", "keyed"] {
+                    let sql = sql.replace("{t}", table);
+                    cold(&app).await;
+                    let told = tokio::time::timeout(std::time::Duration::from_secs(30), run_sql(&app, &node, &format!("EXPLAIN ANALYZE {sql}"))).await.unwrap_or_else(|_| panic!("hangs: {sql}")).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    let left_out = told.match_indices("pushdown_rows_pruned=").any(|(i, m)| !told[i + m.len()..].starts_with('0'));
+                    assert_eq!(left_out, first, "{sql}: {told}");
+                    let sorted = async |sql: &str| { let mut lines: Vec<String> = run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")).lines().map(String::from).collect(); lines.sort(); lines };
+                    assert_eq!(sorted(&sql).await, sorted(&sql.replace("w.k = ", "w.k + 0 = ").replace("w.k IN", "w.k + 0 IN")).await, "{sql}");
+                }
+            }
+            // (a recursive query's own rows as the few: the step that counts them is given the table they are in)
+            cold(&app).await;
+            let steps = |key: &str| format!("WITH RECURSIVE walk(n) AS (SELECT 20000::BIGINT UNION SELECT w.k + 1 + 0 * length(w.v) FROM walk JOIN wide w ON {key} = walk.n WHERE walk.n < 20020) SELECT count(*), max(n) FROM walk");
+            let walked = run_sql(&app, &node, &steps("w.k")).await.unwrap_or_else(|e| panic!("{e:#}"));
+            assert!(walked.contains("21") && walked.contains("20020") && walked == run_sql(&app, &node, &steps("w.k + 0")).await.unwrap(), "{walked}");
+        }
+        .await
+    }
+
     /// SmithDB review K1: a top-N of a table's newest rows reads its files newest first through the filter and projection
     /// between (`hot::TopFirst`), so the first file sets its bound and the rest are pruned as they open, by the ranges and
     /// the no-NULLs their entries keep: `DESC` puts NULLs first, so its bound is `at IS NULL OR at > b`. Before, going down
@@ -16170,18 +16257,7 @@ mod tests {
             };
             // (a lake held in memory loads a file's columns on its first read, `hot`: once the last query's loads are done,
             // they are let go of, so the next reads the table's files from the store, the path this is about)
-            let cold = || async {
-                let hot = crate::hot::of(&app.lake);
-                for _ in 0..2000 {
-                    if hot.usage().2 == 0 {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-                assert_eq!(hot.usage().2, 0, "the last query's loads are done");
-                hot.trim(usize::MAX);
-                assert_eq!(hot.usage().0, 0, "no column is held");
-            };
+            let cold = || cold(&app);
             let read = regex::Regex::new(r"files_ranges_pruned_statistics=(\d+) total → (\d+) matched").unwrap();
             for (order, top) in [("DESC", [59999, 59998, 59997]), ("ASC", [0, 1, 2])] {
                 let sql = format!("SELECT at FROM t WHERE v >= 0 ORDER BY at {order} LIMIT 3");
@@ -16202,6 +16278,78 @@ mod tests {
                 let took: Vec<usize> = took.captures_iter(&told).map(|c| c[1].parse().unwrap_or(usize::MAX)).collect(); // (`8.19 K` is no number)
                 assert!(!took.is_empty() && took.iter().all(|n| *n < 100), "{order}: {told}");
             }
+        }
+        .await
+    }
+
+    /// A top N reads the best pages of its first file before the rest (`best_pages`), and answers what it did: each query beside the
+    /// same by `x + 0`, which no page says the best of. Over a table whose key rises with its rows, one sorted by its primary key and
+    /// one of many columns, which are read late (`late_rows`); with rows deleted from the file and newer ones in the log.
+    #[tokio::test]
+    async fn a_top_n_reads_the_best_pages_of_a_file_first() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let rows = "SELECT value AS id, value / 3 AS was, CASE WHEN value % 40000 < 5 THEN NULL ELSE value END AS some, 't' || lpad(value::VARCHAR, 7, '0') AS name, value * 7919 % 200003 AS mixed, (value / 8.0)::DOUBLE AS d FROM range(200003)";
+            for sql in [
+                format!("CREATE TABLE logs AS {rows}"),
+                format!("CREATE TABLE wide AS SELECT *, {} FROM ({rows})", (0..12).map(|i| format!("id + {i} AS c{i}")).collect::<Vec<_>>().join(", ")),
+                "CREATE TABLE keyed (id BIGINT PRIMARY KEY, was BIGINT, some BIGINT, name VARCHAR, mixed BIGINT, d DOUBLE)".to_string(),
+                format!("INSERT INTO keyed {rows}"),
+                "CHECKPOINT".to_string(),
+            ] {
+                run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            for table in ["logs", "wide", "keyed"] {
+                // (a column under another's old name: the file's column `was` is `at` now, and it has no `was`)
+                for sql in ["DELETE FROM {t} WHERE id IN (200002, 200001, 199000, 3)", "ALTER TABLE {t} RENAME COLUMN was TO at", "ALTER TABLE {t} ADD COLUMN was BIGINT", "UPDATE {t} SET at = 66600, was = 7 WHERE id = 11"] {
+                    let sql = sql.replace("{t}", table);
+                    run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                }
+            }
+            let read = regex::Regex::new(r"DataSourceExec: file_groups.*?output_rows=([0-9.]+)( K)?").unwrap();
+            for (at, key, few) in [
+                ("", "at DESC", true),
+                ("", "at", true),
+                ("", "at DESC, mixed", true),
+                ("", "some DESC NULLS LAST", true),
+                ("", "some NULLS LAST", true),
+                ("", "name DESC", true),
+                ("", "mixed", false),
+                ("", "mixed DESC", false),
+                ("", "d DESC", false),
+                ("", "was NULLS LAST", false),
+                ("", "some DESC NULLS FIRST", false),
+                ("WHERE mixed % 2 = 0", "at DESC", true),
+                ("WHERE at < 30000 AND mixed > 5", "at DESC", true),
+                ("WHERE mixed < 40", "at DESC", false), // (the best pages have fewer such rows than are kept)
+            ] {
+                for table in ["logs", "wide", "keyed"] {
+                    for page in ["LIMIT 10", "LIMIT 7 OFFSET 1000"] {
+                        let sql = format!("SELECT * FROM {table} {at} ORDER BY {key}, id {page}");
+                        let (first, how) = key.split_once(' ').map_or((key, ""), |(first, how)| (first, how));
+                        let other = if first == "name" { "name || ''".to_string() } else { format!("{first} + 0") };
+                        let plain = format!("SELECT * FROM {table} {at} ORDER BY {other} {how}, id {page}");
+                        cold(&app).await;
+                        let told = run_sql(&app, &node, &format!("EXPLAIN ANALYZE {sql}")).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                        let most = read.captures_iter(&told).map(|c| c[1].parse::<f64>().unwrap() * if c.get(2).is_some() { 1e3 } else { 1.0 }).fold(0.0, f64::max);
+                        assert_eq!(most < 60_000.0, few, "{sql}: {most} rows read: {told}");
+                        cold(&app).await;
+                        let answer = run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                        cold(&app).await;
+                        assert_eq!(answer, run_sql(&app, &node, &plain).await.unwrap_or_else(|e| panic!("{plain}: {e:#}")), "{sql}");
+                    }
+                }
+            }
+            // (a file listed twice is read twice, both times for what its best pages leave)
+            let at = std::env::temp_dir().join(format!("pondra-best-pages-{}.parquet", std::process::id()));
+            let at = at.to_str().unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT id, mixed FROM logs) TO '{at}'"))).await.unwrap();
+            let sql = format!("SELECT id FROM read_parquet(['{at}', '{at}']) ORDER BY id DESC LIMIT 4");
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &sql)).await.unwrap(), "200000\n200000\n199999\n199999");
+            let told = crate::ext::scope(true, run_sql(&app, &node, &format!("EXPLAIN ANALYZE {sql}"))).await.unwrap();
+            std::fs::remove_file(at).ok();
+            assert!(read.captures_iter(&told).all(|c| c[1].parse::<f64>().unwrap() * if c.get(2).is_some() { 1e3 } else { 1.0 } < 60_000.0), "{told}");
         }
         .await
     }
