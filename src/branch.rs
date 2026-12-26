@@ -254,14 +254,15 @@ fn classed(p: &str) -> Option<Share> {
         // (a comment or a fact (`cm`, `ab`) is its object's: `object_taken`)
         "ns/" | "t/" | "q/" | "v/" | "sq/" | "ix/" | "ty/" | "r/" | "j/" | "k/" | "cm/" | "ab/" => BySchema,
         // (what a pull request needs to run the migrations it has run: `dm`, `df`; the producers' and views' marks, and the
-        // database's settings and the lake's format: none holds a row, a file or code)
-        "dm/" | "df/" | "p/" | "g/" | "w/" | "tg/" | "format" | "binding" | "defaults" | "c" | "n" | "b" => Whole,
+        // database's settings, installed extensions (their functions are the database's, no schema's) and the lake's format: none
+        // holds a row or a project's code)
+        "dm/" | "df/" | "p/" | "g/" | "w/" | "tg/" | "xt/" | "format" | "binding" | "defaults" | "c" | "n" | "b" => Whole,
         // (a user's record: its roles and their grants on what came, no sign-in; a project's applies: its objects and shapes of
         // the schemas taken; the loads of the tables taken, `ld`)
         "u/" | "dp/" | "ld/" => Filtered,
         // (the logs (`s/`, `d/`): their rows are every schema's, so the rows not yet in files are folded instead; sign-ins, keys,
         // secrets, shares, attachments, pins, plans waiting, locks, dropped definitions, workspace-bound records, feeds, replicas)
-        "s/" | "d/" | "jt/" | "pn/" | "pa/" | "dl" | "bs" | "a/" | "cn/" | "o/" | "xo/" | "xt/" | "ex/" | "e/" | "sh/" | "sr/" | "ip/"
+        "s/" | "d/" | "jt/" | "pn/" | "pa/" | "dl" | "bs" | "a/" | "cn/" | "o/" | "xo/" | "ex/" | "e/" | "sh/" | "sr/" | "ip/"
         | "zb/" | "x/" | "i/" | "f/" | "wu/" | "fd/" | "dt/" | "dk/" | "rf/" | "fu/" | "dep/" | "z/auth" | "z/protect" | "z/signed"
         | "z/identity" | "bk" | "quiet" | "m" | "mt" => Out,
         _ => return None,
@@ -901,6 +902,11 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
                 if let Some(f) = meta.kept_by() {
                     return Err(TableMeta::kept_elsewhere(name, f, "a branch of its database comes in a later piece")); // (a branch reads no table's files another format keeps)
                 }
+                // (a limited clone's rows not yet in files, folded into the branch's own as REFRESH folds them: `refresh_body`)
+                let tail = match limit && m.data && meta.tiered < end {
+                    true => Some(crate::tier::fold_into(&base, lake, name, &meta, meta.tiered, end, scope).await?),
+                    false => None,
+                };
                 match m.data {
                     true => listed(&mut meta, &id),
                     false => {
@@ -916,9 +922,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
                 }
                 // (what the base deletes, publishes and shares is the base's: never the branch's)
                 (meta.garbage, meta.garbage_deletes, meta.replaced, meta.shares, meta.publish) = Default::default();
-                if limit && m.data && meta.tiered < end {
-                    // (the rows not yet in files, folded into the branch's own files as REFRESH folds them: `refresh_body`)
-                    let tail = crate::tier::fold_into(&base, lake, name, &meta, meta.tiered, end, scope).await?;
+                if let Some(tail) = tail {
                     meta.files.extend(tail);
                     meta.tiered = end;
                 }
@@ -989,11 +993,10 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     ensure!(!segments.iter().any(|(n, needed, _, _)| *needed && *n <= from), "log segment {from} of {} went as its log was copied: make the branch again", base.url);
     puts.extend(segments.into_iter().filter(|(n, _, _, _)| *n > from).map(|(_, _, k, v)| (k, v)));
     // The workspace's files (their current versions): a project's code, as the base has it. One deleted since is left out.
-    // (a clone limited to schemas takes no file: the project's code and the extensions' are the base's, and not a branch's to read)
-    if !limit {
-        let files = workspace(&base).await?.into_iter().map(|p| (p, 0, false));
-        copy_all(files.chain(crate::extension::files(&snap).into_iter().map(|p| (p, 0, true))).collect()).await?; // (and each installed extension's file, as its record names it)
-    }
+    // A clone limited to schemas takes none of them: they are every project's.
+    let files = if limit { vec![] } else { workspace(&base).await? };
+    let files = files.into_iter().map(|p| (p, 0, false));
+    copy_all(files.chain(crate::extension::files(&snap).into_iter().map(|p| (p, 0, true))).collect()).await?; // (and each installed extension's file, as its record names it)
     let n = next.max(lake.cat.get::<u64>("n").await?.unwrap_or(0));
     puts.push(("n".into(), json(&n)));
     puts.push(("b".into(), json(&block.max(lake.cat.get::<u64>("b").await?.unwrap_or(0)))));

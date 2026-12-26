@@ -476,6 +476,7 @@ def signed_in_check(bin, work, port, root):
     prod.q("CREATE SCHEMA sales")
     prod.q("CREATE TABLE sales.orders (id BIGINT, amount DOUBLE)")
     prod.q("INSERT INTO sales.orders VALUES (1, 1.5), (2, 3.0), (3, 4.5)")
+    prod.q("CREATE MATERIALIZED VIEW sales.by_note AS SELECT note, count(*) AS n FROM sales.orders GROUP BY note")
     prod.q("CREATE SCHEMA hr")
     prod.q("CREATE TABLE hr.pay (id BIGINT, amount DOUBLE)")
     prod.q("INSERT INTO hr.pay VALUES (1, 100.0)")
@@ -1208,6 +1209,12 @@ def limited_clone_check(bin, work, port, root):
     checks["control: the branch's folder holds sales' marker (the same search finds what is there)"] = bool(marked(dev_dir, "SALESMARK-1"))
     checks["…its untiered rows of the taken table come along: %s" % rows(dev, "SELECT id, note FROM sales.orders ORDER BY id")] = \
         rows(dev, "SELECT id FROM sales.orders ORDER BY id") == [(1,), (2,)]
+    dropped = refused(dev, "DROP TABLE sales.orders")
+    dev.q("INSERT INTO sales.orders VALUES (3, 1.0, 'SALESMARK-3')")
+    end = time.time() + 30
+    while (seen := rows(dev, "SELECT count(*) FROM sales.by_note") == [(3,)]) is False and time.time() < end:
+        time.sleep(0.3)
+    checks["…a materialized view of it goes on in the branch, and the table it reads can't be dropped from under it: %s" % dropped[:120]] = seen and "by_note" in dropped
     refusal = refused(dev, "SELECT * FROM hr.pay")
     checks["…and a read of a schema it didn't take fails"] = bool(refusal) and "hr" in refusal
     leaked = marked(dev_dir, "HRMARK")
