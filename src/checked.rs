@@ -30,7 +30,7 @@ use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, NegativeExpr};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_expr::window::{PlainAggregateWindowExpr, StandardWindowExpr};
-use datafusion::physical_expr::{create_physical_expr, LexOrdering, PhysicalSortExpr};
+use datafusion::physical_expr::{create_physical_expr, LexOrdering, PhysicalSortExpr, ScalarFunctionExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::{AggregateExec, PhysicalGroupBy};
 use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
@@ -81,17 +81,21 @@ pub(crate) fn physical(session: &dyn datafusion::catalog::Session, e: Expr, sche
 /// DataFusion's negation wraps round to itself), over `schema`'s rows. Where DataFusion proved `e` never NULL and can't
 /// prove the checked one (a CASE's proof sees through a `NegativeExpr` only: `CASE WHEN x IS NOT NULL THEN -x ELSE 0
 /// END`), the checked one is `Proven`. And each AND's and OR's parts are worked out on the rows the others leave, where one may
-/// fail (`undecided::in_turn`; `keeps`: only the rows `e` is true on count).
+/// fail (`undecided::in_turn`; `keeps`: only the rows `e` is true on count). A function that makes JSON is told here which of
+/// its arguments are JSON (`pg_json_make::told`), before a file's reader can put a constant in a column's place.
 fn checked(e: &Arc<dyn PhysicalExpr>, schema: &Schema, keeps: bool) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
-    let t = arithmetic_checked(e)?.transform_data(|e| crate::undecided::in_turn(e, schema, keeps))?;
+    let t = arithmetic_checked(e, schema)?.transform_data(|e| crate::undecided::in_turn(e, schema, keeps))?;
     if t.transformed && !e.nullable(schema)? && t.data.nullable(schema)? {
         return Ok(Transformed::yes(Arc::new(Proven(t.data))));
     }
     Ok(t)
 }
 
-fn arithmetic_checked(e: &Arc<dyn PhysicalExpr>) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
+fn arithmetic_checked(e: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     crate::optimize::values_up(Arc::clone(e), &mut |x| {
+        if let Some(f) = x.downcast_ref::<ScalarFunctionExpr>() {
+            return Ok(crate::pg_json_make::told(f, schema)?.map_or_else(|| Transformed::no(Arc::clone(&x)), Transformed::yes));
+        }
         if let Some(b) = x.downcast_ref::<BinaryExpr>().filter(|b| matches!(b.op(), Operator::Plus | Operator::Minus | Operator::Multiply)) {
             let b = BinaryExpr::new(Arc::clone(b.left()), *b.op(), Arc::clone(b.right())).with_fail_on_overflow(true);
             return Ok(Transformed::yes(Arc::new(Fast(b)) as Arc<dyn PhysicalExpr>));
@@ -822,14 +826,36 @@ impl ScalarUDFImpl for Overflowed {
 /// it refuses), and so is its `sum(DISTINCT …)`. A DECIMAL of fewer digits would need 10^10 rows to pass its digits, so it stays
 /// DataFusion's, as does a DOUBLE's and an interval's, and an Arrow Decimal32 or Decimal64 (which no table holds).
 pub fn sum(name: &'static str, words: &'static str, sum: AggregateUDF) -> AggregateUDF {
-    AggregateUDF::new_from_impl(CheckedSum { name, words, sum })
+    AggregateUDF::new_from_impl(CheckedSum { name, words, sum, half: None })
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CheckedSum {
     name: &'static str,
     words: &'static str,
     sum: AggregateUDF,
+    half: Option<Half>,
+}
+
+/// One of the two sums that one is split into (`in_two`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Half {
+    /// Of BIGINTs or UBIGINTs, or of other such sums: its answer is what a partial sum's state is (`WIDE`), and never refused.
+    First,
+    /// Of those: a BIGINT or a UBIGINT, refused past its range as the one sum is.
+    Second(DataType),
+}
+
+/// `sum`, the query's own over values of this type, as two functions, one over the other's answers: a grouping put below the query's
+/// (`eager.rs`) adds up rows that a join above it may drop, so a BIGINT's sum there is no refusal yet, however big. A DECIMAL's are
+/// `sum` both times. None for another's sum.
+pub(crate) fn in_two(sum: &Arc<AggregateUDF>, of: &DataType) -> Option<[Arc<AggregateUDF>; 2]> {
+    let checked = sum.inner().downcast_ref::<CheckedSum>().filter(|s| s.half.is_none())?;
+    let half = |half| Arc::new(AggregateUDF::new_from_impl(CheckedSum { half: Some(half), ..checked.clone() }));
+    Some(match of {
+        DataType::Int64 | DataType::UInt64 => [half(Half::First), half(Half::Second(of.clone()))],
+        _ => [sum.clone(), sum.clone()],
+    })
 }
 
 /// Which sum an answer's type asks for: a BIGINT's or a UBIGINT's (each integer is summed as one), a DECIMAL(38, s)'s
@@ -841,6 +867,17 @@ enum Which {
     Decimals,
     Distinct,
     Other,
+}
+
+impl CheckedSum {
+    fn which(&self, args: &AccumulatorArgs) -> Which {
+        match self.half {
+            Some(_) => Which::Integers,
+            None => which(args),
+        }
+    }
+
+    fn answer(&self, args: &AccumulatorArgs) -> Answer { Answer { words: self.words, unsigned: args.return_field.data_type() == &DataType::UInt64, wide: self.half == Some(Half::First) } }
 }
 
 fn which(args: &AccumulatorArgs) -> Which {
@@ -868,31 +905,38 @@ impl AggregateUDFImpl for CheckedSum {
         self.sum.inner().signature()
     }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        self.sum.inner().coerce_types(types)
+        match self.half {
+            Some(_) => Ok(types.to_vec()), // (made of values coerced already)
+            None => self.sum.inner().coerce_types(types),
+        }
     }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
-        self.sum.inner().return_type(types)
+        match &self.half {
+            Some(Half::First) => Ok(WIDE),
+            Some(Half::Second(whole)) => Ok(whole.clone()),
+            None => self.sum.inner().return_type(types),
+        }
     }
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
-        match !args.is_distinct && matches!(args.return_type(), DataType::Int64 | DataType::UInt64) {
+        match self.half.is_some() || !args.is_distinct && matches!(args.return_type(), DataType::Int64 | DataType::UInt64) {
             true => Ok(vec![Field::new(format_state_name(args.name, "sum"), WIDE, true).into()]), // (NULL where there is none)
             false => self.sum.inner().state_fields(args),
         }
     }
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        match which(&args) {
-            Which::Integers => Ok(Box::new(Total { words: self.words, unsigned: args.return_field.data_type() == &DataType::UInt64, ..Default::default() })),
+        match self.which(&args) {
+            Which::Integers => Ok(Box::new(Total { answer: self.answer(&args), ..Default::default() })),
             Which::Decimals => Ok(Box::new(decimal_sums::Total::new(scale_of(args.return_field.data_type())))),
             Which::Distinct => Ok(Box::new(Distinct::new(self.words, args.return_field.data_type().clone()))),
             Which::Other => self.sum.inner().accumulator(args),
         }
     }
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
-        self.sum.inner().groups_accumulator_supported(args)
+        self.half.is_some() || self.sum.inner().groups_accumulator_supported(args)
     }
     fn create_groups_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn GroupsAccumulator>> {
-        match which(&args) {
-            Which::Integers => Ok(Box::new(Sums { words: self.words, unsigned: args.return_field.data_type() == &DataType::UInt64, ..Default::default() })),
+        match self.which(&args) {
+            Which::Integers => Ok(Box::new(Sums { answer: self.answer(&args), ..Default::default() })),
             Which::Decimals => {
                 let scale = scale_of(args.return_field.data_type());
                 Ok(Box::new(decimal_sums::Groups::new(self.sum.inner().create_groups_accumulator(args)?, scale)))
@@ -901,8 +945,8 @@ impl AggregateUDFImpl for CheckedSum {
         }
     }
     fn create_sliding_accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        match which(&args) {
-            Which::Integers => Ok(Box::new(Total { words: self.words, unsigned: args.return_field.data_type() == &DataType::UInt64, ..Default::default() })),
+        match self.which(&args) {
+            Which::Integers => Ok(Box::new(Total { answer: self.answer(&args), ..Default::default() })),
             Which::Decimals => Ok(Box::new(decimal_sums::Total::new(scale_of(args.return_field.data_type())))),
             Which::Distinct => Ok(Box::new(Distinct::new(self.words, args.return_field.data_type().clone()))),
             Which::Other => self.sum.inner().create_sliding_accumulator(args),
@@ -919,10 +963,13 @@ impl AggregateUDFImpl for CheckedSum {
     }
     // (`sum(x + 1)` as `sum(x) + count(x)`, and a sum read from a file's statistics, as DataFusion's: ClickBench's 90 sums)
     fn simplify_expr_op_literal(&self, agg: &AggregateFunction, arg: &Expr, op: Operator, lit: &Expr, arg_is_left: bool) -> Result<Option<Expr>> {
-        self.sum.inner().simplify_expr_op_literal(agg, arg, op, lit, arg_is_left)
+        match self.half {
+            Some(_) => Ok(None),
+            None => self.sum.inner().simplify_expr_op_literal(agg, arg, op, lit, arg_is_left),
+        }
     }
     fn value_from_stats(&self, args: &StatisticsArgs) -> Option<ScalarValue> {
-        self.sum.inner().value_from_stats(args)
+        self.half.is_none().then(|| self.sum.inner().value_from_stats(args)).flatten()
     }
     fn documentation(&self) -> Option<&Documentation> {
         self.sum.inner().documentation()
@@ -939,18 +986,33 @@ pub(crate) fn over(words: &'static str) -> datafusion::error::DataFusionError {
     crate::codes::for_datafusion(crate::codes::coded("22003", words))
 }
 
-/// `over` for a sum of `unsigned` (a UBIGINT's, in `UBIGINT_WORDS`) or else of `words`.
-fn over_for(unsigned: bool, words: &'static str) -> datafusion::error::DataFusionError {
-    over(if unsigned { UBIGINT_WORDS } else { words })
+/// What a sum answers with: a UBIGINT (`unsigned`) or a BIGINT, past whose range it refuses (22003), or `wide`, a partial sum's state.
+#[derive(Clone, Copy, Debug, Default)]
+struct Answer {
+    words: &'static str,
+    unsigned: bool,
+    wide: bool,
 }
 
-/// A sum as its column's scalar, a UBIGINT's or a BIGINT's (NULL for none): past the type's range it refuses (22003).
-fn sum_scalar(unsigned: bool, words: &'static str, sum: Option<i128>) -> Result<ScalarValue> {
-    match (unsigned, sum) {
-        (true, None) => Ok(ScalarValue::UInt64(None)),
-        (true, Some(x)) => Ok(ScalarValue::UInt64(Some(u64::try_from(x).map_err(|_| over_for(true, words))?))),
-        (false, None) => Ok(ScalarValue::Int64(None)),
-        (false, Some(x)) => Ok(ScalarValue::Int64(Some(i64::try_from(x).map_err(|_| over_for(false, words))?))),
+impl Answer {
+    fn past(&self) -> datafusion::error::DataFusionError { over(if self.unsigned { UBIGINT_WORDS } else { self.words }) }
+
+    /// One sum's (NULL for none).
+    fn scalar(&self, sum: Option<i128>) -> Result<ScalarValue> {
+        Ok(match self {
+            Answer { wide: true, .. } => ScalarValue::Decimal128(sum, 38, 0),
+            Answer { unsigned: true, .. } => ScalarValue::UInt64(sum.map(u64::try_from).transpose().map_err(|_| self.past())?),
+            _ => ScalarValue::Int64(sum.map(i64::try_from).transpose().map_err(|_| self.past())?),
+        })
+    }
+
+    /// Each group's.
+    fn array(&self, sums: impl Iterator<Item = i128>, nulls: Option<NullBuffer>) -> Result<ArrayRef> {
+        Ok(match self {
+            Answer { wide: true, .. } => Arc::new(Decimal128Array::new(sums.collect(), nulls).with_precision_and_scale(38, 0)?),
+            Answer { unsigned: true, .. } => Arc::new(UInt64Array::new(sums.map(u64::try_from).collect::<std::result::Result<Vec<u64>, _>>().map_err(|_| self.past())?.into(), nulls)),
+            _ => Arc::new(Int64Array::new(sums.map(i64::try_from).collect::<std::result::Result<Vec<i64>, _>>().map_err(|_| self.past())?.into(), nulls)),
+        })
     }
 }
 
@@ -981,8 +1043,7 @@ where
 /// as a sum of none is).
 #[derive(Debug, Default)]
 struct Total {
-    words: &'static str,
-    unsigned: bool,
+    answer: Answer,
     sum: i128,
     count: u64,
 }
@@ -1027,10 +1088,7 @@ impl Accumulator for Total {
         Ok(vec![ScalarValue::Decimal128((self.count > 0).then_some(self.sum), 38, 0)])
     }
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        match self.count {
-            0 => sum_scalar(self.unsigned, self.words, None),
-            _ => sum_scalar(self.unsigned, self.words, Some(self.sum)),
-        }
+        self.answer.scalar((self.count > 0).then_some(self.sum))
     }
     fn size(&self) -> usize {
         size_of::<Self>()
@@ -1057,8 +1115,8 @@ impl Distinct {
         if let DataType::Decimal128(38, scale) = self.typ {
             return Ok(ScalarValue::Decimal128(sum.map(decimal_sums::answer).transpose()?, 38, scale));
         }
-        let unsigned = self.typ == DataType::UInt64;
-        sum_scalar(unsigned, self.words, sum.map(|s| s.to_i128().ok_or_else(|| over_for(unsigned, self.words))).transpose()?)
+        let answer = Answer { words: self.words, unsigned: self.typ == DataType::UInt64, wide: false };
+        answer.scalar(sum.map(|s| s.to_i128().ok_or_else(|| answer.past())).transpose()?)
     }
 }
 
@@ -1124,8 +1182,7 @@ impl Accumulator for Distinct {
 /// `SeenValues::All`).
 #[derive(Debug, Default)]
 struct Sums {
-    words: &'static str,
-    unsigned: bool,
+    answer: Answer,
     sums: Vec<i64>,
     carry: Vec<i64>,
     seen: Vec<bool>,
@@ -1150,6 +1207,13 @@ impl Sums {
         if self.gaps {
             self.seen[g] = true;
         }
+    }
+    /// The first groups' sums, as `answer` gives them, taken out.
+    fn take(&mut self, groups: EmitTo, answer: Answer) -> Result<ArrayRef> {
+        let sums = groups.take_needed(&mut self.sums);
+        let carry = groups.take_needed(&mut self.carry);
+        let nulls = self.gaps.then(|| NullBuffer::from(groups.take_needed(&mut self.seen)));
+        answer.array(sums.iter().zip(&carry).map(|(&lo, &c)| exact(lo, c)), nulls)
     }
     /// Adds a 128-bit `x` to group `g`, split into its low 64 bits and the rest.
     fn put_wide(&mut self, g: usize, x: i128) {
@@ -1228,35 +1292,15 @@ impl GroupsAccumulator for Sums {
     }
     /// Each row its own group's state (a partial aggregate that stops grouping): its BIGINT (UBIGINT), NULL where the filter drops it.
     fn convert_to_state(&self, values: &[ArrayRef], filter: Option<&BooleanArray>) -> Result<Vec<ArrayRef>> {
-        let wide: Decimal128Array = match self.unsigned {
-            true => each(values[0].as_primitive::<UInt64Type>(), filter).collect(),
-            false => each(values[0].as_primitive::<Int64Type>(), filter).collect(),
+        let wide: Decimal128Array = match values[0].data_type() {
+            DataType::Decimal128(..) => each(values[0].as_primitive::<Decimal128Type>(), filter).collect(),
+            DataType::UInt64 => each(values[0].as_primitive::<UInt64Type>(), filter).collect(),
+            _ => each(values[0].as_primitive::<Int64Type>(), filter).collect(),
         };
         Ok(vec![Arc::new(wide.with_precision_and_scale(38, 0)?)])
     }
-    fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
-        let sums = emit_to.take_needed(&mut self.sums);
-        let carry = emit_to.take_needed(&mut self.carry);
-        let nulls = self.gaps.then(|| NullBuffer::from(emit_to.take_needed(&mut self.seen)));
-        let wide = sums.iter().zip(&carry).map(|(&lo, &c)| exact(lo, c));
-        match self.unsigned {
-            true => {
-                let sums = wide.map(u64::try_from).collect::<std::result::Result<Vec<u64>, _>>().map_err(|_| over_for(true, self.words))?;
-                Ok(Arc::new(UInt64Array::new(sums.into(), nulls)))
-            }
-            false => {
-                let sums = wide.map(i64::try_from).collect::<std::result::Result<Vec<i64>, _>>().map_err(|_| over_for(false, self.words))?;
-                Ok(Arc::new(Int64Array::new(sums.into(), nulls)))
-            }
-        }
-    }
-    fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
-        let sums = emit_to.take_needed(&mut self.sums);
-        let carry = emit_to.take_needed(&mut self.carry);
-        let nulls = self.gaps.then(|| NullBuffer::from(emit_to.take_needed(&mut self.seen)));
-        let wide: Vec<i128> = sums.iter().zip(&carry).map(|(&lo, &c)| exact(lo, c)).collect();
-        Ok(vec![Arc::new(Decimal128Array::new(wide.into(), nulls).with_precision_and_scale(38, 0)?)])
-    }
+    fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> { self.take(emit_to, self.answer) }
+    fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> { Ok(vec![self.take(emit_to, Answer { wide: true, ..self.answer })?]) }
     fn size(&self) -> usize {
         (self.sums.capacity() + self.carry.capacity()) * size_of::<i64>() + self.seen.capacity()
     }
@@ -1564,15 +1608,15 @@ pub(crate) mod tests {
     /// bits do and answers its MAX.
     #[test]
     fn a_groups_sum_carries_past_bigint_and_back() {
-        use super::Sums;
+        use super::{Answer, Sums};
         use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, UInt64Array};
         use datafusion::arrow::datatypes::{Int64Type, UInt64Type};
         use datafusion::logical_expr::{EmitTo, GroupsAccumulator};
         let m = i64::MAX;
-        let mut partial = Sums { words: "sum", ..Default::default() };
+        let mut partial = Sums::default();
         let xs: ArrayRef = Arc::new(Int64Array::from(vec![m, m, -m, -m, 5, -m, -m, m, m, 2, m, 1]));
         partial.update_batch(&[xs], &[0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2], None, 3).unwrap();
-        let mut last = Sums { words: "sum", ..Default::default() };
+        let mut last = Sums::default();
         last.merge_batch(&partial.state(EmitTo::All).unwrap(), &[0, 1, 2], 3).unwrap();
         let first = last.evaluate(EmitTo::First(2)).unwrap();
         assert_eq!(first.as_primitive::<Int64Type>().values().to_vec(), vec![5, 2]);
@@ -1580,16 +1624,16 @@ pub(crate) mod tests {
         assert_eq!(crate::codes::of(&anyhow::Error::from(e)), "22003");
 
         let u = m as u64;
-        let mut partial = Sums { words: "sum", unsigned: true, ..Default::default() };
+        let mut partial = Sums { answer: Answer { unsigned: true, ..Default::default() }, ..Default::default() };
         let xs: ArrayRef = Arc::new(UInt64Array::from(vec![u, u, 1]));
         partial.update_batch(&[xs], &[0, 0, 0], None, 1).unwrap();
-        let mut last = Sums { words: "sum", unsigned: true, ..Default::default() };
+        let mut last = Sums { answer: Answer { unsigned: true, ..Default::default() }, ..Default::default() };
         last.merge_batch(&partial.state(EmitTo::All).unwrap(), &[0], 1).unwrap();
         assert_eq!(last.evaluate(EmitTo::All).unwrap().as_primitive::<UInt64Type>().values().to_vec(), vec![u64::MAX]);
 
         // (a batch with no NULL keeps no `seen`; the first with a NULL or a filtered row starts it, every group so far
         // with a value: a group whose only row is NULL, or filtered, answers NULL, in `evaluate` and in `state`)
-        let mut s = Sums { words: "sum", ..Default::default() };
+        let mut s = Sums::default();
         s.update_batch(&[Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef], &[0, 1], None, 2).unwrap();
         s.update_batch(&[Arc::new(Int64Array::from(vec![Some(3), None])) as ArrayRef], &[0, 2], None, 3).unwrap();
         let keep = datafusion::arrow::array::BooleanArray::from(vec![true, false]);
@@ -1602,7 +1646,7 @@ pub(crate) mod tests {
         assert_eq!((rest.len(), rest.is_null(0), rest.is_null(1)), (2, true, true), "a group with only a NULL, and one with only a filtered row");
 
         // (a BIGINT with a NULL adds its other rows in i64 with the carry, as the common case does: past MAX and back)
-        let mut s = Sums { words: "sum", ..Default::default() };
+        let mut s = Sums::default();
         let xs: ArrayRef = Arc::new(Int64Array::from(vec![Some(m), None, Some(m), Some(-m), Some(m)]));
         s.update_batch(&[xs], &[0, 0, 0, 0, 1], None, 2).unwrap();
         assert_eq!(s.evaluate(EmitTo::All).unwrap().as_primitive::<Int64Type>().values().to_vec(), vec![m, m]);
@@ -1610,11 +1654,11 @@ pub(crate) mod tests {
         // (a slice of a column, its bitmap starting inside a byte: rows None, 1, None, 2, 3; then with a filter whose NULL
         // keeps no row, so group 0 has none left)
         let column = Int64Array::from(vec![Some(100), None, Some(1), None, Some(2), Some(3)]);
-        let mut s = Sums { words: "sum", ..Default::default() };
+        let mut s = Sums::default();
         s.update_batch(&[Arc::new(column.slice(1, 5)) as ArrayRef], &[0, 0, 1, 1, 0], None, 2).unwrap();
         assert_eq!(s.evaluate(EmitTo::All).unwrap().as_primitive::<Int64Type>().values().to_vec(), vec![4, 2]);
         let keep = datafusion::arrow::array::BooleanArray::from(vec![Some(true), None, Some(true), Some(true), Some(false)]);
-        let mut s = Sums { words: "sum", ..Default::default() };
+        let mut s = Sums::default();
         s.update_batch(&[Arc::new(column.slice(1, 5)) as ArrayRef], &[0, 0, 1, 1, 0], Some(&keep), 2).unwrap();
         let sums = s.evaluate(EmitTo::All).unwrap();
         let sums = sums.as_primitive::<Int64Type>();
