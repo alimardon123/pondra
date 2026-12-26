@@ -46,9 +46,9 @@ SELECT ("past"."s").* FROM past WHERE (s).x = 5
 5 6
 
 query ITTT
-SELECT (p).* FROM past p WHERE a = 2
+SELECT a, s::text, l::text, j::text FROM (SELECT (p).* FROM past p WHERE a = 2) q
 ----
-2 {'x': 7, 'Y': 8} [{'q': 10, 'r': ten}] {'n': 3}
+2 {'x': 7, 'Y': 8} [{'q': 10, 'r': ten}] {"n": 3}
 
 query IT
 SELECT (l[1]).* FROM past ORDER BY a
@@ -174,7 +174,7 @@ SELECT wide.* LIKE 'a%' FROM wide
 1 2
 
 query TTI
-SELECT w.* NOT LIKE 'a%', w.a + 1 AS n FROM wide w
+SELECT c, s::text, n FROM (SELECT w.* NOT LIKE 'a%', w.a + 1 AS n FROM wide w) q
 ----
 x {'x': 5, 'xy': 6} 2
 
