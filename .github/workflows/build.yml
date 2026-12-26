@@ -247,11 +247,11 @@ jobs:
             check) echo "The release profile's program is built beside it too (\`release-size\`), held to the release line (and kept, on a train)." >> "$GITHUB_STEP_SUMMARY" ;;
             keep) echo "The release profile's program is measured too (\`release-size\`): this commit's train kept none, and the release line follows main." >> "$GITHUB_STEP_SUMMARY" ;;
           esac
-          # (linux-x64's are built from a profile of the same code at work, ADR-110: a release's, and a change's to how that
-          # is made, which tries it all)
+          # (built from a profile of the same code at work, ADR-110: a release's, and a change's to how that is made, which
+          # tries it all)
           profiled=$release
           if [ "$tuning" = true ]; then profiled=true; fi
-          if [ "$profiled" = true ]; then echo "linux-x64 is built from a profile of itself at work (\`profile\`, about 45 minutes, before it)." >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ "$profiled" = true ]; then echo "Linux and macOS are built from a profile of the program at work (\`profile\`, about 45 minutes, before them)." >> "$GITHUB_STEP_SUMMARY"; fi
           echo "profiled=$profiled" >> "$GITHUB_OUTPUT"
           # (a release's packages, a version commit's or a run started by hand, link with fat LTO, his pick 11-14: TPC-DS at
           # SF10 2.4% faster, TPC-H even, the library 6% smaller, but 38 minutes to build against thin's 24, so every other
@@ -501,12 +501,13 @@ jobs:
           path: first-hour-page.json
           if-no-files-found: ignore
 
-  # What linux-x64 is built from, for a release (ADR-110): the program built to count what runs, put to work by our own
-  # benches (tools/pgo/train.py), and its counts. A release whose profile fails is built without one, and says so.
+  # What Linux's and macOS's programs are built from, for a release (ADR-110, ADR-133): the program built to count what runs, put
+  # to work by our own benches (tools/pgo/train.py), and its counts, by each platform's names (tools/pgo/names.py). A
+  # release whose profile fails is built without one, and says so.
   profile:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.profiled == 'true' }}
-    name: linux-x64 profile
+    name: profile
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     continue-on-error: ${{ needs.plan.outputs.event != 'pull_request' }}
@@ -515,7 +516,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           toolchain: stable
-          targets: x86_64-unknown-linux-gnu
+          targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, x86_64-apple-darwin, aarch64-apple-darwin
           components: llvm-tools # (llvm-profdata, which merges the counts)
       - uses: actions/setup-python@v6
         with:
@@ -526,11 +527,12 @@ jobs:
         run: tools/pgo/build.sh count cargo build --profile dist --target x86_64-unknown-linux-gnu --workspace --bin pondra
       - run: pip install -q -r tools/requirements.txt tpchgen-cli==4.0.0
       - name: Put it to work
-        run: python tools/pgo/train.py target/x86_64-unknown-linux-gnu/dist/pondra pondra.profdata
+        run: python tools/pgo/train.py target/x86_64-unknown-linux-gnu/dist/pondra x86_64-unknown-linux-gnu.profdata
+      - run: python tools/pgo/names.py x86_64-unknown-linux-gnu.profdata aarch64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin
       - uses: actions/upload-artifact@v6
         with:
-          name: linux-x64-profile
-          path: pondra.profdata* # (and the functions a start runs, beside it: tools/startup_layout.rs)
+          name: profile
+          path: "*.profdata*" # (and the functions a start runs, beside linux-x64's: tools/startup_layout.rs)
           retention-days: 30
 
   # linux-x64 first, on its own: the suite and the tests after the build need its packages alone,
@@ -547,6 +549,7 @@ jobs:
       run:
         shell: bash
     env:
+      PROFILED: ${{ needs.plan.outputs.profiled }}
       BIN: ${{ needs.plan.outputs.profile == 'release' && 'target/release/pondra' || format('target/{0}/dist/pondra{1}', matrix.target, matrix.exe) }}
     steps: &build # (every platform's, `build` below too)
       - uses: actions/checkout@v5
@@ -580,10 +583,10 @@ jobs:
         with:
           node-version: 22
       - uses: actions/download-artifact@v7 # (what the program is tuned by, ADR-110)
-        if: needs.plan.outputs.profiled == 'true' && matrix.platform == 'linux-x64'
+        if: env.PROFILED == 'true'
         continue-on-error: true # (none: built without it, below)
         with:
-          name: linux-x64-profile
+          name: profile
       - name: Build # (the program, the library and its launcher, into one folder: the packages carry the two, the archive the program)
         # (a dist build links the library first and the programs after it: each links the whole engine with LTO,
         # and the two at once lost linux-arm64's runner, 16 GB, on every main build from #131 on)
@@ -592,22 +595,17 @@ jobs:
           # kernel with bigger pages: arm64 kernels use 4, 16 or 64 KB (a Raspberry Pi 5, some RHEL),
           # so arm64's is built for 64 KB pages, which runs on all three)
           AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE: "16"
-          # (only builds that ship pay for the startup layout, about 45 s more a link: tools/startup_layout.rs.
-          # linux-x64's alone so far: zig's lld has linked it with the script, and arm64's hasn't been tried)
-          PONDRA_STARTUP_LAYOUT: ${{ (needs.plan.outputs.event != 'pull_request' || needs.plan.outputs.profiled == 'true') && matrix.platform == 'linux-x64' && '1' || '' }}
-          CARGO_PROFILE_DIST_LTO: ${{ needs.plan.outputs.lto }} # (fat for a release's packages, else thin: the plan's `lto`)
+          # (only builds that ship pay for the startup layout, about 45 s more a link: tools/startup_layout.rs)
+          PONDRA_STARTUP_LAYOUT: ${{ (needs.plan.outputs.event != 'pull_request' || needs.plan.outputs.profiled == 'true') && startsWith(matrix.platform, 'linux') && '1' || '' }}
+          # (fat for a release's linux-x64 and Windows, else thin: the plan's `lto`. The others' releases are thin too: with the
+          # profile a thin program is 5 to 8% faster than the fat one it replaced, in two thirds of the time to build or less,
+          # ADR-133; and on arm64 the library's fat link takes 31 GB, on a machine of 16)
+          CARGO_PROFILE_DIST_LTO: ${{ contains(fromJSON('["linux-x64", "windows-x64"]'), matrix.platform) && needs.plan.outputs.lto || 'thin' }}
           # (the release build's root crate with rustc's parallel front end, through the crate cache's wrapper: 15.8 -> 13.9
           # min on 4 cores and the same program byte for byte, 12-19, tools/rustc_cache.sh. Not the dist builds, which ship:
           # they don't go through the wrapper)
           PONDRA_RUSTC_FLAGS: ${{ needs.plan.outputs.profile == 'release' && '-Zthreads=4' || '' }}
         run: |
-          # (the library's fat link takes 31 GB on arm64, and GitHub's machine has 16, and 3 of swap: the link took it all, and the
-          # machine went with it, both times 0.90.0 was built. So it gets more swap, and this step a limit that leaves the
-          # machine its own: past both, the link alone is killed, and `dist` below goes on with thin)
-          if [ "${{ matrix.platform }}" = linux-arm64 ] && [ "$CARGO_PROFILE_DIST_LTO" = fat ]; then
-            sudo sh -c 'fallocate -l 24G /swap.link; chmod 600 /swap.link; mkswap /swap.link; swapon /swap.link
-              mkdir /sys/fs/cgroup/link; echo 14G > /sys/fs/cgroup/link/memory.max; echo $1 > /sys/fs/cgroup/link/cgroup.procs' - $$
-          fi
           # (a release ships rather than fails: one whose build from the profile fails is built without it, and one that fat LTO
           # doesn't fit, by memory or time, with thin from then on; the run says so)
           dist() {
@@ -624,8 +622,8 @@ jobs:
             "$@"
           }
           profiled=
-          if [ "${{ matrix.platform }}" = linux-x64 ] && [ "${{ needs.plan.outputs.profiled }}" = true ]; then
-            if [ -f pondra.profdata ]; then profiled="tools/pgo/build.sh use pondra.profdata"; else echo "::warning::no profile: linux-x64's packages are built without one"; fi
+          if [ "$PROFILED" = true ]; then
+            if [ -f ${{ matrix.target }}.profdata ]; then profiled="tools/pgo/build.sh use ${{ matrix.target }}.profdata"; else echo "::warning::no profile: ${{ matrix.platform }}'s packages are built without one"; fi
           fi
           if [ "${{ needs.plan.outputs.profile }}" = release ]; then
             # (without setup-python's PKG_CONFIG_PATH, as the host job that saves this cache builds: aws-lc-sys's build
@@ -647,6 +645,11 @@ jobs:
         uses: ./.github/actions/crate-cache/save
         with:
           key: ${{ steps.crates.outputs.key }}
+      # (the profile told: a program it matched is a seventh smaller. One it didn't, its names from another compiler or flag,
+      # would ship as if built without it: a release says so, a change to the profile fails)
+      - name: The profile matched the program # (tools/size-budget.txt, a line a platform)
+        if: env.PROFILED == 'true' && needs.profile.result == 'success'
+        run: python tools/size_check.py --bin "$BIN" --platform ${{ matrix.platform }}-profiled || { echo "::warning::the profile matched little of ${{ matrix.platform }}'s program"; [ "${{ needs.plan.outputs.event }}" != pull_request ]; }
       - run: python tools/smoke.py "$BIN" # (on this OS: the shell, SQL, and memory read without /proc)
       # Signed before it is packaged, so every package holds the signed binary: with the certificates' secrets
       # (ADR-041 §8), a step that says so and does nothing until they are set (signed binaries come after 1.0)
@@ -687,7 +690,7 @@ jobs:
   # linux-x64's packages, tried as a user gets them, and its program held to its size and its start: beside the suites, which
   # need the build alone. (As steps of linux-x64's job they took 100 of its 776 s, and everything after it waited, 12-24.)
   tried:
-    needs: [plan, profile, linux]
+    needs: [plan, linux]
     if: ${{ !cancelled() && needs.linux.result == 'success' }}
     name: linux-x64's packages, tried
     runs-on: ubuntu-24.04
@@ -724,11 +727,6 @@ jobs:
         # profile's own budget, so a pull request that adds bytes fails itself, not main after it)
         run: |
           python tools/size_check.py --bin bin/pondra --platform linux-x64${{ needs.plan.outputs.profile == 'release' && '-release --main main-size.json --out size.txt' || '' }}
-          # (and the profile told: a program it matched is a seventh smaller. One it didn't, its names from another compiler
-          # or flag, would ship as if built without it: a release says so, a change to the profile fails)
-          if [ "${{ needs.plan.outputs.profiled }}" = true ] && [ "${{ needs.profile.result }}" = success ]; then
-            python tools/size_check.py --bin bin/pondra --platform linux-x64-profiled || { echo "::warning::the profile matched little of the program"; [ "${{ needs.plan.outputs.event }}" != pull_request ]; }
-          fi
       - uses: actions/upload-artifact@v6 # (this build's size, for the runs after it once main is here: a car's, never a pull request's)
         if: ${{ !cancelled() && needs.plan.outputs.profile == 'release' && github.event_name != 'pull_request' }}
         with:
@@ -759,18 +757,19 @@ jobs:
 
   # The other platforms (`plan` says which when), with the same steps.
   build:
-    needs: plan
+    needs: [plan, profile]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run == '' && needs.plan.outputs.wait != 'true' && needs.plan.outputs.full == 'true' }}
     name: ${{ matrix.platform }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.others) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ needs.plan.outputs.lto == 'fat' && 330 || 180 }}
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash # (Git Bash on Windows)
     env:
+      PROFILED: ${{ needs.plan.outputs.profiled == 'true' && matrix.platform != 'windows-x64' }} # (Windows' is no faster for it: ADR-133)
       BIN: target/${{ matrix.target }}/dist/pondra${{ matrix.exe }}
     steps: *build
 
