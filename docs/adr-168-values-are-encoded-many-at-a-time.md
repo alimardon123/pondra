@@ -24,7 +24,7 @@ byte, but for point 5.
 4. **A dictionary's places are packed eight at a time**, and a run is counted at once.
 5. **Decimals of more than 18 digits go from Arrow's numbers to the page**, with no memory of their own on the way, and they get a dictionary as every
    other type does. The writer gave them none under version 1 of its settings. Every reader of Parquet takes one. So long decimals are the one kind whose
-   files differ: 6% smaller over the random files below.
+   files differ: 6% smaller over the random files below, and up to 4% bigger where nearly every value is another.
 
 ## What it gives
 
@@ -43,7 +43,13 @@ A million values of one column, encoded and compressed on one core, in ms:
 | numbers with NULLs, packed | 12.8 | 10.2 |
 | floating point, booleans | 22.7, 4.5 | 22.0, 4.4 |
 
-A million rows of six columns, `CREATE TABLE … AS SELECT * FROM` another table, 4 cores: CTAS
+`CREATE TABLE … AS SELECT * FROM` a table of a million rows (an id, a number of 1,000 kinds, a price, a text of 50,000 kinds, a time), 4 cores, medians, orders
+swapped: 123 to 96 ms, and 337 to 258 ms of processor time. Its file is 1.5% bigger (8.04 to 8.16 MB): the price has 100,000 values, too many for a dictionary to pay.
+
+## Tried, gives nothing
+
+Reading the dictionary's slots for 32 values before comparing the first, so that their cache misses are waited for together: the same time for many
+values, a fifth more for few.
 
 ## How it is checked
 
