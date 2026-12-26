@@ -579,22 +579,27 @@ pub fn local_in(lake: &str, name: &str) -> Option<String> {
     }
 }
 
-/// A call's arguments as written: those by position, then those by name (`day => …`, `day := …`, or DuckDB's `day = …`: no
-/// such call takes a comparison), each name once. Every procedure and table function of Pondra's own reads its arguments
-/// through this, so `=>` means one thing everywhere.
+/// A call's arguments as written: those by position, then those by name (`day => …`, `day := …`), each name once.
 pub struct Args<'a> {
     pub given: Vec<&'a Expr>,
     pub named: Vec<(String, &'a Expr)>,
 }
 
-/// `what` names the call in errors (`run`, `read_csv`, …).
-pub fn args<'a>(what: &str, args: &'a [FunctionArg]) -> Result<Args<'a>> {
+/// The arguments of a call of a user's function, macro or procedure, whose `f(a = 1)` compares, as in Postgres and DuckDB.
+/// `what` names the call in errors.
+pub fn args<'a>(what: &str, args: &'a [FunctionArg]) -> Result<Args<'a>> { args_by(what, args, false) }
+
+/// Those of a procedure or a table function of Pondra's own (`run`, `read_csv`, …), which take DuckDB's `header = true` as a
+/// name too: none of them takes a comparison.
+pub fn own_args<'a>(what: &str, args: &'a [FunctionArg]) -> Result<Args<'a>> { args_by(what, args, true) }
+
+fn args_by<'a>(what: &str, args: &'a [FunctionArg], equals: bool) -> Result<Args<'a>> {
     let mut out = Args { given: vec![], named: vec![] };
     for a in args {
         let (name, e) = match a {
             FunctionArg::Named { name, arg: FunctionArgExpr::Expr(e), .. } | FunctionArg::ExprNamed { name: Expr::Identifier(name), arg: FunctionArgExpr::Expr(e), .. } => (Some(name), e),
             FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => match e {
-                Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } => match &**left {
+                Expr::BinaryOp { left, op: ast::BinaryOperator::Eq, right } if equals => match &**left {
                     Expr::Identifier(name) => (Some(name), &**right),
                     _ => (None, e),
                 },
@@ -1308,7 +1313,8 @@ pub fn folded(sql: &str) -> Option<String> {
             Token::LParen | Token::LBrace | Token::LBracket => open.push((i, std::mem::take(&mut path))),
             Token::RParen | Token::RBrace | Token::RBracket => path = open.pop().is_some_and(|(from, path)| path && at(from) == Some(&Token::LBracket)),
             Token::Colon => path = !key && !slice(&solid, &open),
-            Token::Period => {}
+            // (a part of what a bracket closes, `(p::json).Customer`, `({Key: 1}).Key`: a struct's own keys and JSON's are as written)
+            Token::Period => path |= matches!(i.checked_sub(1).and_then(at), Some(Token::RParen | Token::RBracket | Token::RBrace)),
             Token::Word(w) => {
                 let first = |(from, _): &(usize, bool)| at(*from) == Some(&Token::LBrace) && (i == from + 1 || at(i - 1) == Some(&Token::Comma));
                 key = at(i + 1) == Some(&Token::Colon) && open.last().is_some_and(first);
@@ -1523,6 +1529,7 @@ mod tests {
             ("SELECT Id, \"Id\", 'Id' /* Id */ FROM T AS Año", "select id, \"Id\", 'Id' /* Id */ from t as año"),
             ("SELECT {Key: Val, 'K': Val}, struct_pack(Key := Val), Doc:Customer.Name[Id], Val::INT, $Day", "select {Key: val, 'K': val}, struct_pack(Key := val), doc:Customer.Name[id], val::int, $Day"),
             ("SELECT {A: Doc:X, B: Y}, Doc:Items[N].Name AS N, L[1:N], L[A:B], [Doc:X]", "select {A: doc:X, B: y}, doc:Items[n].Name as n, l[1:n], l[a:b], [doc:X]"),
+            ("SELECT (P::JSON).Customer.Id[N], ({Key: X}).Key, {Key: X}.Key, L[I].Name, (T).Id, F(X).Y AS Z", "select (p::json).Customer.Id[n], ({Key: x}).Key, {Key: x}.Key, l[i].Name, (t).Id, f(x).Y as z"),
             ("SELECT DATE, CAST(Date AS DATE), TIME '1:00' FROM (SELECT A AS DATE) T", "select date, cast(date as date), time '1:00' from (select a as date) t"),
             ("SELECT E'A\\n', X'FF', 0xFF, 1E5, Id", "select E'A\\n', X'FF', 0xFF, 1E5, id"),
         ] {
