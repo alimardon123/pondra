@@ -642,7 +642,7 @@ impl Optimizer {
 
                 let starting_schema = Arc::clone(new_plan.schema());
                 #[cfg(debug_assertions)]
-                let before = LogicalPlanSignature::new(&new_plan);
+                let before = new_plan.display_indent().to_string();
 
                 let result = match rule.apply_order() {
                     // optimizer handles recursion
@@ -716,10 +716,12 @@ impl Optimizer {
                             has_subqueries = plan_has_subqueries(&new_plan);
                             log_plan(rule.name(), &new_plan);
                         } else {
-                            // `settled` rests on this
+                            // `settled` rests on this (a schema worked out again over the
+                            // same steps may tell more of them, and changes none)
                             #[cfg(debug_assertions)]
-                            assert!(
-                                before == LogicalPlanSignature::new(&new_plan),
+                            assert_eq!(
+                                before,
+                                new_plan.display_indent().to_string(),
                                 "'{}' changed the plan and said that it had not",
                                 rule.name()
                             );
