@@ -380,7 +380,7 @@ A user granted APPLY can apply to the database without being an admin, so a CI a
 token. APPLY is granted on the database alone, not on a schema or a table:
 
 ```sql norun
-GRANT APPLY ON DATABASE prod TO ci_prod;
+GRANT APPLY ON DATABASE prod TO ci_prod_sales;
 ```
 
 The project says which environment is protected, and the first apply to it protects the database once
@@ -459,9 +459,11 @@ it on keeps its format.
 
 ## Continuous integration
 
-`pondra ci init` sets up CI for the project in one command. It writes `.github/workflows/pondra.yml`,
-in which each pull request's database is made fresh from prod, applied, tested and compared; a merge
-applies `main` to test; and prod is applied once someone approves the `prod` environment:
+`pondra ci init` sets up CI for the project in one command. It writes `.github/workflows/pondra-sales.yml`
+(for a project named `sales`) at the root of the Git repository, in which each pull request's database is
+made fresh from prod, applied, tested and compared; a merge applies `main` to test; and prod is applied once
+someone approves the `sales-prod` environment. In a folder of a repository the file runs that folder's jobs
+only, for changes in it, so two projects in one repository each have their own file:
 
 ```yaml
 - run: pondra apply pr-${{ github.event.number }} --fresh
@@ -469,19 +471,31 @@ applies `main` to test; and prod is applied once someone approves the `prod` env
 ```
 
 It also protects prod in pondra.toml, makes the users CI signs in as with fresh tokens, and stores
-them in GitHub through `gh`. Without `gh` it prints them once. Running it again rotates the tokens.
+them in GitHub through `gh`. Without `gh` it prints them once. A user that has its token keeps it when you
+run it again, so the tokens already in GitHub keep working; `pondra ci init --rotate` makes new ones.
 
-- `ci` may clone the database your branches start from (`[branch] clone`, prod when none is named), for
-  the pull requests' databases. Its token is the repository's one secret.
-- `ci_test` may clone test's `clone`, and makes test, which it then owns. If you protect test too
+The users are named for the project (`sales` here), so two projects on one server never share one:
+
+- `ci_pr_sales` may clone the database your branches start from (`[branch] clone`, prod when none is named),
+  for the pull requests' databases. Its token is the repository's secret `PONDRA_DEV_TOKEN_SALES`.
+- `ci_test_sales` may clone test's `clone`, and makes test, which it then owns. If you protect test too
   (`protected = true`), it gets APPLY on test.
-- `ci_prod` may only apply to prod.
+- `ci_prod_sales` may only apply to prod.
 
 A pull request's job runs the workflow file from the pull request's own branch, with the repository's
-secrets. So test's and prod's tokens are secrets of GitHub environments named `test` and `prod`, which
-take jobs from `main` only. Prod's environment also waits for an approval: yours, or a team's with
+secrets. So test's and prod's tokens are secrets of GitHub environments named `sales-test` and `sales-prod`,
+which take jobs from `main` only. Prod's environment also waits for an approval: yours, or a team's with
 `--approvers org/team`. Once more than one person can push, whoever started the job can't approve it.
-A pull request can then reach only `ci`'s token, and with it neither test nor prod.
+A pull request can then reach only `ci_pr_sales`'s token, and with it neither test nor prod.
+
+With `approval = true` under `[env.prod]`, prod's plans wait for an approval in Pondra instead
+(`GRANT APPROVE ON DATABASE prod TO …`): prod's job then stops with a notice, `pondra approve --env prod`
+approves the plan, and the job runs again. GitHub asks nobody, so the environment has no reviewers.
+
+If you ran `ci init` before this version, the users `ci`, `ci_test` and `ci_prod` are still there, and until
+you drop them every pull request can still clone prod. `ci init` names the ones it finds. Drop each once
+(`DROP USER ci`), and delete the old repository secret (`gh secret delete PONDRA_DEV_TOKEN`). Databases they
+made stay theirs: drop each once, and CI makes it again.
 
 ```bash norun
 pondra ci init
