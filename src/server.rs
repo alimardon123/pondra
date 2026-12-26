@@ -500,7 +500,7 @@ async fn create_table(State(app): State<App>, Path(name): Path<String>, headers:
     Ok(Json(crate::writer::define_table(&app, &name, &body, cluster_call(&app, &headers)).await?))
 }
 
-/// Body: NDJSON rows, or an Arrow IPC stream (content-type application/vnd.apache.arrow.stream); or none, with the rows beside it, from
+/// Body: NDJSON rows or a JSON list of them, or an Arrow IPC stream (content-type application/vnd.apache.arrow.stream); or none, with the rows beside it, from
 /// the program this node is in (`answer::Handed`).
 async fn append(State(app): State<App>, Path(name): Path<String>, Query(p): Query<AppendParams>, who: Option<axum::Extension<crate::auth::Principal>>, handed: Option<axum::Extension<std::sync::Arc<crate::answer::Handed>>>, headers: HeaderMap, body: Body) -> Result<Json<Ack>, E> {
     let sent = match handed.as_ref().and_then(|h| h.tables.first()) {

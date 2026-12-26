@@ -756,14 +756,14 @@ def appends(con):
            "f": math.inf, "l": [dt.date(2024, 1, 2), None], "s": {"x": decimal.Decimal("2.50"), "y": -math.inf}}
     want = {**row, "u": str(row["u"]), "a": "::1"}
     con.sql(f"CREATE TABLE appended ({types})")
-    con.append("appended", [row, {"f": math.nan}, {"d": None, "f": np.float64(0.5)}])
+    con.append("appended", [row, {"f": math.nan}, {"d": None, "f": np.float64(0.5)}, {"f": np.float32("nan")}])
     del want["i"]
     rows = con.sql("SELECT * EXCLUDE (i), i = INTERVAL '1 day 5 microseconds' AS i FROM appended").rows()
     first = next(r for r in rows if r["d"])
     checks = {f"appended and read back: {k}": first[k] == v for k, v in {**want, "i": True}.items()}
-    checks["NaN and a NumPy number too"] = sorted(str(r["f"]) for r in rows if not r["d"]) == ["0.5", "nan"]
+    checks["NaN and a NumPy number too"] = sorted(str(r["f"]) for r in rows if not r["d"]) == ["0.5", "nan", "nan"]
     con.append("appended", con.sql("SELECT * EXCLUDE (i) FROM appended").rows())
-    checks["a table's rows() go in as they came"] = con.sql("SELECT count(*) AS n, count(DISTINCT z) AS z, count(DISTINCT f) AS f FROM appended").rows() == [{"n": 6, "z": 1, "f": 3}]
+    checks["a table's rows() go in as they came"] = con.sql("SELECT count(*) AS n, count(DISTINCT z) AS z, count(DISTINCT f) AS f FROM appended").rows() == [{"n": 8, "z": 1, "f": 3}]
     try:
         con.append("appended", [{"d": object()}])
         checks["a value no row can hold is refused by its type"] = False

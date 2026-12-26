@@ -234,7 +234,7 @@ curl -s -X POST 'http://localhost:8080/sql?format=table' \
 | `POST /insert/{table}` | write | run a query and write its rows as files, in bulk |
 
 `POST /append/{table}?producer=NAME&seq=N[&prev=M]`: the body is newline-delimited JSON, one row
-per line, or an Arrow IPC stream with `Content-Type: application/vnd.apache.arrow.stream`. A
+per line, a JSON list of rows (`[{…}, {…}]`), or an Arrow IPC stream with `Content-Type: application/vnd.apache.arrow.stream`. A
 column left out takes its `DEFAULT`, or null, and a key the table has no column for is left out of the row with no error,
 so a misspelt name loses its values: write each name as the table has it. `producer` names the writer and `seq` counts its
 appends, from 1 (`seq=0` is refused), so a retry with the same `producer` and `seq` is recognised

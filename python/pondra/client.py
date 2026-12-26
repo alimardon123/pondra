@@ -1520,7 +1520,7 @@ def _json_value(v):
     hexadecimal, an interval in microseconds, a set as a list, and a numpy scalar, an Enum or pandas' NA as `_plain` has them."""
     plain = _plain(v)
     if type(plain) is not type(v):
-        return plain
+        return _json_numbers(plain)
     if isinstance(v, (datetime.date, datetime.time)):
         return v.isoformat()
     if isinstance(v, (bytes, bytearray, memoryview)):
@@ -1547,12 +1547,14 @@ def _encode(data, inproc=False):
     """Rows as `/append` reads them, with their content type: a list of dicts as JSON, tables as an Arrow stream, or (`inproc`: the
     node is in this process) as they lie in memory."""
     if isinstance(data, (list, tuple)):
-        text = json.JSONEncoder(default=_json_value, allow_nan=False).encode
+        text = json.JSONEncoder(default=_json_value, allow_nan=False, check_circular=False).encode
+        # (one list is half the work of a text a row; a node of another version, over HTTP, may take no list: before 0.91.0)
+        written = text if inproc else lambda rows: "\n".join(map(text, rows))
         try:
-            rows = [text(r) for r in data]
-        except ValueError:
-            rows = [text(_json_numbers(r)) for r in data]
-        return "\n".join(rows).encode(), "application/x-ndjson"
+            body = written(data)
+        except ValueError:  # (NaN or an infinity among them: looked for only then)
+            body = written(_json_numbers(data))
+        return body.encode(), "application/json" if inproc else "application/x-ndjson"
     import pyarrow as pa
     data = _arrow(data)
     if inproc:

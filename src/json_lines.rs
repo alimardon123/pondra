@@ -63,9 +63,9 @@ impl Rows {
     /// The end of the file: no object or list may be left open.
     pub fn finish(&self) -> Result<(), String> {
         match self.mode {
-            _ if self.depth > 0 => Err("the file ends inside an object: its { or [ is never closed".to_string()),
-            Mode::List(_) => Err("the file ends inside its list: the ] that closes it is missing".to_string()),
-            Mode::Start { bom: 1 | 2 } => Err("the file starts with part of a byte-order mark".to_string()),
+            _ if self.depth > 0 => Err("the JSON ends inside an object: its { or [ is never closed".to_string()),
+            Mode::List(_) => Err("the JSON ends inside its list: the ] that closes it is missing".to_string()),
+            Mode::Start { bom: 1 | 2 } => Err("the JSON starts with part of a byte-order mark".to_string()),
             _ => Ok(()),
         }
     }
@@ -167,7 +167,7 @@ impl Rows {
             return Ok(());
         }
         if bom == 1 || bom == 2 {
-            return Err("the file starts with part of a byte-order mark".to_string());
+            return Err("the JSON starts with part of a byte-order mark".to_string());
         }
         self.mode = Mode::Start { bom: BOM.len() }; // (past the mark: no later one is skipped)
         if is_space(b) {
@@ -224,6 +224,17 @@ fn skip_start(head: &[u8]) -> &[u8] {
     let head = head.strip_prefix(&BOM[..]).unwrap_or(head);
     let at = head.iter().position(|&b| !is_space(b)).unwrap_or(head.len());
     &head[at..]
+}
+
+/// Rows sent whole: a list of them (`[{…}, {…}]`), as `JSON.stringify` writes one, with each on a line of its own; any other text as it came.
+pub fn listed(text: Bytes) -> Result<Bytes, String> {
+    if skip_start(&text).first() != Some(&b'[') {
+        return Ok(text);
+    }
+    let (mut rows, mut out) = (Rows::new(), Vec::with_capacity(text.len()));
+    rows.push(&text, &mut out)?;
+    rows.finish()?;
+    Ok(out.into())
 }
 
 /// A file's pieces through `Rows`: the same bytes, each object a line of its own, or the refusal at the first text it can't take.
@@ -344,6 +355,18 @@ mod tests {
     }
 
     /// An empty list, and no text at all, have no rows and no refusal.
+    #[test]
+    fn rows_sent_whole_may_be_a_list() {
+        let read = |text: &'static str| listed(Bytes::from_static(text.as_bytes())).map(|b| String::from_utf8_lossy(&b).into_owned());
+        assert_eq!(read(" [{\"a\": [1]}, {\"a\": \"]\"}]\n").unwrap(), "{\"a\": [1]}\n{\"a\": \"]\"}\n");
+        assert_eq!(read("[]").unwrap(), "");
+        for text in ["", "{\"a\": 1}\n{\"a\": 2}", "{\"a\": 1} {\"a\": 2}"] {
+            assert_eq!(read(text).unwrap(), text, "as it came");
+        }
+        assert!(read("[{\"a\": 1}, 2]").unwrap_err().starts_with("a list holds objects"));
+        assert!(read("[{\"a\": 1}").unwrap_err().starts_with("the JSON ends inside its list"));
+    }
+
     #[test]
     fn an_empty_list_and_no_text_at_all_have_no_rows() {
         reads("[]", "");

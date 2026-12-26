@@ -58,7 +58,7 @@ pub use crate::sent::Unpacked;
 pub enum Sent {
     /// An Arrow IPC stream's schema and batches, or why it isn't one.
     Arrow(Result<(datafusion::arrow::datatypes::SchemaRef, Vec<datafusion::arrow::record_batch::RecordBatch>)>),
-    /// NDJSON's text.
+    /// NDJSON's text, or a list of rows' (`json_lines::listed`).
     Json(bytes::Bytes),
 }
 
@@ -744,7 +744,7 @@ impl Writer {
     }
 
     /// What a door was sent (`/append`'s body) as the table's rows: an Arrow stream's columns by name, cast to the table's types
-    /// (pandas, Polars and Arrow differ in string types), or NDJSON (integers round as SQL writes them: invariant 293); and the
+    /// (pandas, Polars and Arrow differ in string types), or NDJSON or a JSON list (integers round as SQL writes them: invariant 293); and the
     /// columns it leaves out, which take their DEFAULT, or are null (as in JSON), e.g. `_deleted`, or one added since: an Arrow
     /// batch's by its columns (`left_out`), a JSON row's key by row. Rows that can't be read as the table's are the sender's:
     /// 22P02, never the node's 500. What `put_sent` takes.
@@ -762,6 +762,7 @@ impl Writer {
                 (crate::machine::own_work(bytes, || crate::rules::fit::joined(&given, batches, schema, bytes)).map_err(refused)?, crate::rules::left_out(&self.rules, &names))
             }
             Sent::Json(text) => {
+                let text = crate::json_lines::listed(text).map_err(|e| refused(anyhow::anyhow!(e)))?;
                 let batch = crate::json_rows::from_json(&text, schema).map_err(refused)?;
                 let left_out = match self.rules.fills() {
                     true => crate::rules::LeftOut::PerRow(crate::rules::absent_keys(&self.meta, &text)?), // (a JSON row without the key)
