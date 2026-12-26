@@ -16,9 +16,32 @@ This table holds one stock's price for 20 days. The pattern is a row (`strt`), t
 the price falls (`down+`), then one or more days it rises (`up+`).
 
 ```sql
+-- Prices of one stock, one row a day
 CREATE TABLE ticker (symbol TEXT, day INT, price INT);
-INSERT INTO ticker VALUES ('ACME',1,12),('ACME',2,17),('ACME',3,19),('ACME',4,21),('ACME',5,25),('ACME',6,12),('ACME',7,15),('ACME',8,20),('ACME',9,24),('ACME',10,25),('ACME',11,19),('ACME',12,15),('ACME',13,25),('ACME',14,25),('ACME',15,14),('ACME',16,12),('ACME',17,14),('ACME',18,24),('ACME',19,23),('ACME',20,22);
 
+INSERT INTO ticker VALUES
+  ('ACME', 1, 12),
+  ('ACME', 2, 17),
+  ('ACME', 3, 19),
+  ('ACME', 4, 21),
+  ('ACME', 5, 25),
+  ('ACME', 6, 12),
+  ('ACME', 7, 15),
+  ('ACME', 8, 20),
+  ('ACME', 9, 24),
+  ('ACME', 10, 25),
+  ('ACME', 11, 19),
+  ('ACME', 12, 15),
+  ('ACME', 13, 25),
+  ('ACME', 14, 25),
+  ('ACME', 15, 14),
+  ('ACME', 16, 12),
+  ('ACME', 17, 14),
+  ('ACME', 18, 24),
+  ('ACME', 19, 23),
+  ('ACME', 20, 22);
+
+-- Dips in the price, each followed by a rise
 SELECT symbol, start_day, bottom_day, end_day
 FROM ticker MATCH_RECOGNIZE (
   PARTITION BY symbol
@@ -77,6 +100,7 @@ A measure is an expression over the rows of a match. Name it with `AS`.
 - `CLASSIFIER()` is the variable of the match's last row, and `MATCH_NUMBER()` is the match's number, from 1.
 
 ```sql
+-- The average price of each dip, and its rows
 SELECT symbol, start_day, avg_down, n
 FROM ticker MATCH_RECOGNIZE (
   PARTITION BY symbol
@@ -113,6 +137,7 @@ answer: one line per run.
 whole match.
 
 ```sql
+-- Every row of each match, with its labels
 SELECT symbol, day, m, c, d, fl
 FROM ticker MATCH_RECOGNIZE (
   PARTITION BY symbol
@@ -162,9 +187,17 @@ MATCH` shows it as a row. In `ALL ROWS PER MATCH`, the empty-match option decide
   every measure NULL.
 
 ```sql
+-- Days with a flag, one row each
 CREATE TABLE flags (day INT, flag BOOLEAN);
-INSERT INTO flags VALUES (1, FALSE), (2, TRUE), (3, TRUE), (4, FALSE), (5, TRUE);
 
+INSERT INTO flags VALUES
+  (1, FALSE),
+  (2, TRUE),
+  (3, TRUE),
+  (4, FALSE),
+  (5, TRUE);
+
+-- Runs of flagged days, with every row
 SELECT day, mn, s, e, n, flag
 FROM flags MATCH_RECOGNIZE (
   ORDER BY day
@@ -231,6 +264,7 @@ An exclusion, `{- … -}`, can hold any pattern. In the ALL ROWS example below, 
 the answer, not out of the match.
 
 ```sql
+-- The dips again, with the down rows left out
 SELECT symbol, day, m, c, d, fl
 FROM ticker MATCH_RECOGNIZE (
   PARTITION BY symbol
@@ -262,13 +296,36 @@ With a date, the interval counts days: `WITHIN INTERVAL '2' DAY`. A row past the
 and the search goes on with the others: a shorter repetition, or a later start, is tried in the standard's order.
 
 ```sql
+-- The same prices, an hour apart
 CREATE TABLE ticker_ts (symbol TEXT, day INT, ts TIMESTAMP, price INT);
-INSERT INTO ticker_ts VALUES ('ACME',1,TIMESTAMP '2026-03-02 01:00:00',12),('ACME',2,TIMESTAMP '2026-03-02 02:00:00',17),('ACME',3,TIMESTAMP '2026-03-02 03:00:00',19),('ACME',4,TIMESTAMP '2026-03-02 04:00:00',21),('ACME',5,TIMESTAMP '2026-03-02 05:00:00',25),('ACME',6,TIMESTAMP '2026-03-02 06:00:00',12),('ACME',7,TIMESTAMP '2026-03-02 07:00:00',15),('ACME',8,TIMESTAMP '2026-03-02 08:00:00',20),('ACME',9,TIMESTAMP '2026-03-02 09:00:00',24),('ACME',10,TIMESTAMP '2026-03-02 10:00:00',25),('ACME',11,TIMESTAMP '2026-03-02 11:00:00',19),('ACME',12,TIMESTAMP '2026-03-02 12:00:00',15),('ACME',13,TIMESTAMP '2026-03-02 13:00:00',25),('ACME',14,TIMESTAMP '2026-03-02 14:00:00',25),('ACME',15,TIMESTAMP '2026-03-02 15:00:00',14),('ACME',16,TIMESTAMP '2026-03-02 16:00:00',12),('ACME',17,TIMESTAMP '2026-03-02 17:00:00',14),('ACME',18,TIMESTAMP '2026-03-02 18:00:00',24),('ACME',19,TIMESTAMP '2026-03-02 19:00:00',23),('ACME',20,TIMESTAMP '2026-03-02 20:00:00',22);
+
+INSERT INTO ticker_ts VALUES
+  ('ACME', 1, TIMESTAMP '2026-03-02 01:00:00', 12),
+  ('ACME', 2, TIMESTAMP '2026-03-02 02:00:00', 17),
+  ('ACME', 3, TIMESTAMP '2026-03-02 03:00:00', 19),
+  ('ACME', 4, TIMESTAMP '2026-03-02 04:00:00', 21),
+  ('ACME', 5, TIMESTAMP '2026-03-02 05:00:00', 25),
+  ('ACME', 6, TIMESTAMP '2026-03-02 06:00:00', 12),
+  ('ACME', 7, TIMESTAMP '2026-03-02 07:00:00', 15),
+  ('ACME', 8, TIMESTAMP '2026-03-02 08:00:00', 20),
+  ('ACME', 9, TIMESTAMP '2026-03-02 09:00:00', 24),
+  ('ACME', 10, TIMESTAMP '2026-03-02 10:00:00', 25),
+  ('ACME', 11, TIMESTAMP '2026-03-02 11:00:00', 19),
+  ('ACME', 12, TIMESTAMP '2026-03-02 12:00:00', 15),
+  ('ACME', 13, TIMESTAMP '2026-03-02 13:00:00', 25),
+  ('ACME', 14, TIMESTAMP '2026-03-02 14:00:00', 25),
+  ('ACME', 15, TIMESTAMP '2026-03-02 15:00:00', 14),
+  ('ACME', 16, TIMESTAMP '2026-03-02 16:00:00', 12),
+  ('ACME', 17, TIMESTAMP '2026-03-02 17:00:00', 14),
+  ('ACME', 18, TIMESTAMP '2026-03-02 18:00:00', 24),
+  ('ACME', 19, TIMESTAMP '2026-03-02 19:00:00', 23),
+  ('ACME', 20, TIMESTAMP '2026-03-02 20:00:00', 22);
 ```
 
 Day `d` is at `d:00` on 2 March 2026, so an hour here is a day. The same ticker, with a four-hour limit:
 
 ```sql
+-- The dips, all within four hours
 SELECT symbol, start_day, bottom_day, end_day
 FROM ticker_ts MATCH_RECOGNIZE (
   PARTITION BY symbol
@@ -333,9 +390,19 @@ A symbol with no rows yet is where a NULL comes from. `a.price` is then NULL, so
 This query keeps a run of days whose spending stays at 30 or less. Day 3 starts a new run, since 22 and 11 is 33:
 
 ```sql
+-- Spend per day, and a run of days that adds up to 30 or less
 CREATE TABLE spend (day INT, amount INT);
-INSERT INTO spend VALUES (1,10),(2,12),(3,11),(4,15),(5,14),(6,13),(7,20);
 
+INSERT INTO spend VALUES
+  (1, 10),
+  (2, 12),
+  (3, 11),
+  (4, 15),
+  (5, 14),
+  (6, 13),
+  (7, 20);
+
+-- The runs, with their spend
 SELECT first_day, last_day, spent
 FROM spend MATCH_RECOGNIZE (
   ORDER BY day
@@ -389,14 +456,21 @@ With `EMIT FINAL`, the view writes each match once, when nothing that comes late
 added, so what reads it, a view or a client, takes each match once, as Flink's CEP gives them:
 
 ```sql
+-- The dips as a view, with ten seconds of lateness
 CREATE MATERIALIZED VIEW dips WITH (lateness = '10 seconds', idle = '1 minute') AS
-  SELECT * FROM ticker_ts MATCH_RECOGNIZE (
-    PARTITION BY symbol ORDER BY ts
-    MEASURES strt.day AS start_day, LAST(down.day) AS bottom_day, LAST(up.day) AS end_day
-    ONE ROW PER MATCH
-    PATTERN (strt down+ up+) WITHIN INTERVAL '4' HOUR
-    DEFINE down AS down.price < PREV(down.price), up AS up.price > PREV(up.price)
-  ) EMIT FINAL;
+SELECT *
+FROM ticker_ts MATCH_RECOGNIZE (
+  PARTITION BY symbol ORDER BY ts
+  MEASURES
+    strt.day AS start_day,
+    LAST(down.day) AS bottom_day,
+    LAST(up.day) AS end_day
+  ONE ROW PER MATCH
+  PATTERN (strt down+ up+) WITHIN INTERVAL '4' HOUR
+  DEFINE
+    down AS down.price < PREV(down.price),
+    up AS up.price > PREV(up.price)
+) EMIT FINAL;
 ```
 
 - **What a run reads.** The rows up to the watermark: the `ORDER BY` column's newest time less `lateness`, as for the other

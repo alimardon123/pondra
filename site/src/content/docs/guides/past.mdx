@@ -17,13 +17,26 @@ now. Every row also carries the commit that wrote it, in `_version`, so you can 
 from the rows themselves.
 
 ```python
-import pondra, time
+import pondra
+import time
+
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
+
+# A table of prices, with two rows
 db.sql("CREATE TABLE prices (item VARCHAR, price DOUBLE)")
 db.sql("INSERT INTO prices VALUES ('tea', 3.5), ('cake', 4.0)")
-v = db.sql("SELECT max(_version) AS v FROM prices").rows()[0]["v"]   # the commit that wrote these rows
+
+# The commit that wrote these rows
+v = db.sql("SELECT max(_version) AS v FROM prices").rows()[0]["v"]
+
+# Change the price of the tea
 db.sql("UPDATE prices SET price = 3.8 WHERE item = 'tea'")
-print(db.sql(f"SELECT item, price FROM prices AT (VERSION => {v}) ORDER BY item").rows())
+
+# Read the prices as they were at that commit
+print(
+    db.sql(f"SELECT item, price FROM prices AT (VERSION => {v}) ORDER BY item").rows()
+)
 ```
 
 ```text
@@ -48,10 +61,15 @@ To read a table as it was a moment ago, that moment has to be in the past. This 
 seconds, changes a row, and reads the table as it was one second before now:
 
 ```python
+# Add a pie, wait two seconds, then change its price
 db.sql("INSERT INTO prices VALUES ('pie', 9.0)")
 time.sleep(2)
 db.sql("UPDATE prices SET price = 9.5 WHERE item = 'pie'")
-print(db.sql("SELECT item, price FROM prices AT (OFFSET => -1) WHERE item = 'pie'").rows())
+
+# Read the pie as it was one commit ago
+print(
+    db.sql("SELECT item, price FROM prices AT (OFFSET => -1) WHERE item = 'pie'").rows()
+)
 ```
 
 ```text
@@ -60,8 +78,10 @@ print(db.sql("SELECT item, price FROM prices AT (OFFSET => -1) WHERE item = 'pie
 
 A join can put the two moments side by side. Each row here is in the table now and as it was a second ago:
 
-<Ways sql={`SELECT n.item, n.price AS now, w.price AS a_second_ago
-FROM prices n JOIN prices AT (OFFSET => -1) w ON n.item = w.item
+<Ways ours sql={`SELECT n.item, n.price AS now, w.price AS a_second_ago
+FROM prices n
+JOIN prices AT (OFFSET => -1) w
+  ON n.item = w.item
 ORDER BY n.item;`} />
 
 ```text
@@ -78,8 +98,13 @@ A view is read as it was the same way: its query as it is now, with every table 
 that one moment, so a view over several tables reads them all as of the same commit:
 
 ```python
+# A view of the cheap items
 db.sql("CREATE VIEW cheap AS SELECT item, price FROM prices WHERE price < 5")
-print(db.sql(f"SELECT item, price FROM cheap AT (VERSION => {v}) ORDER BY item").rows())
+
+# The view as it was at that commit
+print(
+    db.sql(f"SELECT item, price FROM cheap AT (VERSION => {v}) ORDER BY item").rows()
+)
 ```
 
 ```text
@@ -89,8 +114,22 @@ print(db.sql(f"SELECT item, price FROM cheap AT (VERSION => {v}) ORDER BY item")
 A subquery and a CTE are read as they were the same way, with `AT (…)` after them:
 
 ```python
-print(db.sql(f"SELECT count(*) AS n FROM (SELECT item FROM prices WHERE price < 5) AT (VERSION => {v}) AS q").rows())
-print(db.sql(f"WITH c AS (SELECT item FROM prices WHERE price < 5) SELECT count(*) AS n FROM c AT (VERSION => {v})").rows())
+# A subquery, read as of that commit
+print(
+    db.sql(f"""
+    SELECT count(*) AS n
+    FROM (SELECT item FROM prices WHERE price < 5) AT (VERSION => {v}) AS q
+    """).rows()
+)
+
+# A CTE, read as of that commit
+print(
+    db.sql(f"""
+    WITH c AS (SELECT item FROM prices WHERE price < 5)
+    SELECT count(*) AS n
+    FROM c AT (VERSION => {v})
+    """).rows()
+)
 ```
 
 ```text
@@ -111,9 +150,16 @@ under the new one, beside the tables as they are. A table made after that moment
 can be written into it, and `DETACH` lets it go:
 
 ```python
+# The name of this lake
 here = db.sql("SELECT current_database() AS d").rows()[0]["d"]
+
+# Attach the lake as it was at that commit, under another name
 db.sql(f"ATTACH {here} AS before_tea AT (VERSION => {v})")
+
+# Read the old prices
 print(db.sql("SELECT item, price FROM before_tea.prices ORDER BY item").rows())
+
+# Detach it again
 db.sql("DETACH before_tea")
 ```
 
@@ -125,10 +171,17 @@ A keyed table is read as it was too. Its merges keep each key's newest row in it
 versions they replace in history files of its own, which `AT` and `RESTORE` read:
 
 ```python
+# A keyed table, with one row
 db.sql("CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR)")
 db.sql("INSERT INTO users VALUES (1, 'Ann')")
+
+# The commit that wrote the row
 v = db.sql("SELECT max(_version) AS v FROM users").rows()[0]["v"]
+
+# Change the name in the row
 db.sql("UPDATE users SET name = 'Annie' WHERE id = 1")
+
+# Read the row as it was at that commit
 print(db.sql(f"SELECT id, name FROM users AT (VERSION => {v})").rows())
 ```
 
@@ -154,14 +207,27 @@ print(db.at(version=v).sql("SELECT item, price FROM prices ORDER BY item").rows(
 
 ```js
 import { connect } from "pondra";
+
+// Connect to the node on this machine
 const db = connect("http://localhost:8080");
-const [{ v }] = await db.sql("SELECT min(_version) AS v FROM prices");  // (the commit that first wrote prices)
-console.log(await db.at({ version: v }).sql("SELECT item, price FROM prices ORDER BY item"));
+
+// The commit that first wrote the prices
+const [{ v }] = await db.sql("SELECT min(_version) AS v FROM prices");
+
+// Read the prices as they were at that commit
+console.log(
+  await db.at({ version: v }).sql("SELECT item, price FROM prices ORDER BY item")
+);
 ```
 
 ```sh
-v=$(pondra sql --lake lake --format csv "SELECT min(_version) AS v FROM prices" | tail -1)
-pondra sql --lake lake --at "$v" "SELECT item, price FROM prices ORDER BY item"
+# The first commit that wrote the prices
+v=$(pondra sql --lake lake --format csv \
+  "SELECT min(_version) AS v FROM prices" | tail -1)
+
+# Read the prices as they were at that commit
+pondra sql --lake lake --at "$v" \
+  "SELECT item, price FROM prices ORDER BY item"
 ```
 
 ## Put back what a change did
@@ -172,10 +238,17 @@ added since goes. A row deleted since comes back as a new row. A `RESTORE` is a 
 another `RESTORE` undoes it.
 
 ```python
+# The commit before the changes
 v = db.sql("SELECT max(_version) AS v FROM prices").rows()[0]["v"]
+
+# Delete the cake, and change the tea
 db.sql("DELETE FROM prices WHERE item = 'cake'")
 db.sql("UPDATE prices SET price = 1.0 WHERE item = 'tea'")
+
+# Restore the table to that commit
 db.sql(f"RESTORE TABLE prices TO VERSION AS OF {v}")
+
+# The prices after the restore
 print(db.sql("SELECT item, price FROM prices ORDER BY item").rows())
 ```
 
@@ -189,10 +262,18 @@ print(db.sql("SELECT item, price FROM prices ORDER BY item").rows())
 as it was. `pondra.dropped` lists what can still come back.
 
 ```sql
+-- A table with one note
 CREATE TABLE notes (id BIGINT, body VARCHAR);
+
 INSERT INTO notes VALUES (1, 'keep me');
+
+-- Drop it, and the lake keeps it for UNDROP
 DROP TABLE notes;
-SELECT name, rows_in_files FROM pondra.dropped WHERE name = 'notes';
+
+-- What the lake still keeps of it
+SELECT name, rows_in_files
+FROM pondra.dropped
+WHERE name = 'notes';
 ```
 
 ```text
@@ -203,7 +284,7 @@ SELECT name, rows_in_files FROM pondra.dropped WHERE name = 'notes';
 +-------+---------------+
 ```
 
-<Ways sql={`UNDROP TABLE notes;`} />
+<Ways ours sql={`UNDROP TABLE notes;`} />
 
 ```sql
 SELECT body FROM notes;
@@ -235,8 +316,14 @@ on the two change apart. Neither one's merges, expiry or `DROP` deletes a file t
 <Ways sql={`CREATE TABLE prices_test CLONE prices;`} />
 
 ```sql
+-- Change the tea in the copy only
 UPDATE prices_test SET price = 0 WHERE item = 'tea';
-SELECT p.item, p.price AS real_price, t.price AS test_price FROM prices p JOIN prices_test t USING (item) ORDER BY p.item;
+
+-- The real and the test prices, side by side
+SELECT p.item, p.price AS real_price, t.price AS test_price
+FROM prices p
+JOIN prices_test t USING (item)
+ORDER BY p.item;
 ```
 
 ```text

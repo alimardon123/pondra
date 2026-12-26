@@ -19,9 +19,27 @@ each `NOT ENFORCED`. Nothing checks a fact. Tools read them to learn how the row
 Two tables: customers have a key, and orders point at them.
 
 ```sql
-CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR, region VARCHAR);
-INSERT INTO customers VALUES (1, 'ann', 'north'), (2, 'bob', 'north'), (3, 'cy', 'south');
-CREATE TABLE orders (id BIGINT, customer_id BIGINT, ordered_at TIMESTAMP, amount DOUBLE, status VARCHAR);
+-- Customers, with the region each one is in
+CREATE TABLE customers (
+  id     BIGINT PRIMARY KEY,
+  name   VARCHAR,
+  region VARCHAR
+);
+
+INSERT INTO customers VALUES
+  (1, 'ann', 'north'),
+  (2, 'bob', 'north'),
+  (3, 'cy', 'south');
+
+-- Orders, with when each was placed and how much it was
+CREATE TABLE orders (
+  id          BIGINT,
+  customer_id BIGINT,
+  ordered_at  TIMESTAMP,
+  amount      DOUBLE,
+  status      VARCHAR
+);
+
 INSERT INTO orders VALUES
   (1, 1, TIMESTAMP '2026-01-05 09:00:00', 10.0, 'paid'),
   (2, 1, TIMESTAMP '2026-01-05 15:00:00', 20.0, 'paid'),
@@ -34,6 +52,7 @@ Now the view. The plain columns are its dimensions: the things a query groups by
 columns are its measures, each named once.
 
 ```sql
+-- Three measures over the orders, void ones left out
 CREATE VIEW sales AS
 SELECT o.ordered_at::date AS day, c.region, o.status,
        sum(o.amount)                 AS MEASURE revenue,
@@ -53,7 +72,12 @@ FROM paid`): each is read where it is named. A measure reads the same in a subqu
 Name the measure with `MEASURE(name)` beside the columns you want to see. The query groups by those
 columns, so it needs no `GROUP BY`. By region:
 
-<Ways sql={`SELECT region, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers, MEASURE(per_customer) AS per_customer FROM sales ORDER BY region`} />
+<Ways sql={`SELECT region,
+  MEASURE(revenue) AS revenue,
+  MEASURE(customers) AS customers,
+  MEASURE(per_customer) AS per_customer
+FROM sales
+ORDER BY region`} />
 
 ```text
 [{"region":"north","revenue":60.0,"customers":2,"per_customer":30.0},{"region":"south","revenue":40.0,"customers":1,"per_customer":40.0}]
@@ -61,7 +85,11 @@ columns, so it needs no `GROUP BY`. By region:
 
 By day:
 
-<Ways sql={`SELECT day, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers FROM sales ORDER BY day`} />
+<Ways sql={`SELECT day,
+  MEASURE(revenue) AS revenue,
+  MEASURE(customers) AS customers
+FROM sales
+ORDER BY day`} />
 
 ```text
 [{"day":"2026-01-05","revenue":30.0,"customers":1},{"day":"2026-01-06","revenue":70.0,"customers":2}]
@@ -69,7 +97,10 @@ By day:
 
 Over every row, with no other column:
 
-<Ways sql={`SELECT MEASURE(revenue) AS revenue, MEASURE(customers) AS customers, MEASURE(per_customer) AS per_customer FROM sales`} />
+<Ways sql={`SELECT MEASURE(revenue) AS revenue,
+  MEASURE(customers) AS customers,
+  MEASURE(per_customer) AS per_customer
+FROM sales`} />
 
 ```text
 [{"revenue":100.0,"customers":3,"per_customer":33.333333333333336}]
@@ -104,7 +135,12 @@ A `SELECT` with `AS MEASURE` runs on its own too. It answers at its own grain: g
 columns, each measure worked out per group, which is what a view with measures shows read as it is. Its
 own `ORDER BY` and `LIMIT` then order and cut those rows.
 
-<Ways sql={`SELECT c.region, sum(o.amount) AS MEASURE revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id WHERE o.status <> 'void' ORDER BY revenue DESC LIMIT 1`} />
+<Ways ours sql={`SELECT c.region, sum(o.amount) AS MEASURE revenue
+FROM orders o
+LEFT JOIN customers c ON o.customer_id = c.id
+WHERE o.status <> 'void'
+ORDER BY revenue DESC
+LIMIT 1`} />
 
 ```text
 [{"region":"north","revenue":60.0}]
@@ -113,7 +149,19 @@ own `ORDER BY` and `LIMIT` then order and cut those rows.
 A `WITH` part holding measures is a view with measures for that one query, so a slicing can be tried
 before anything is kept. Its readers ask for its measures at their own grain, as they would a view's:
 
-<Ways sql={`WITH s AS (SELECT o.ordered_at::date AS day, c.region, sum(o.amount) AS MEASURE revenue, count(DISTINCT o.customer_id) AS MEASURE customers FROM orders o LEFT JOIN customers c ON o.customer_id = c.id WHERE o.status <> 'void') SELECT region, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers FROM s ORDER BY region`} />
+<Ways ours sql={`WITH s AS (
+  SELECT o.ordered_at::date AS day, c.region,
+    sum(o.amount) AS MEASURE revenue,
+    count(DISTINCT o.customer_id) AS MEASURE customers
+  FROM orders o
+  LEFT JOIN customers c ON o.customer_id = c.id
+  WHERE o.status <> 'void'
+)
+SELECT region,
+  MEASURE(revenue) AS revenue,
+  MEASURE(customers) AS customers
+FROM s
+ORDER BY region`} />
 
 ```text
 [{"region":"north","revenue":60.0,"customers":2},{"region":"south","revenue":40.0,"customers":1}]
@@ -124,9 +172,12 @@ connection's. Both are made as a view with measures is: no `ORDER BY` of their o
 and the same refusals below.
 
 ```sql norun
+-- A temporary view of the orders' revenue
 CREATE TEMP VIEW by_status AS
-SELECT o.ordered_at::date AS day, o.status, sum(o.amount) AS MEASURE revenue
-FROM orders o;
+  SELECT o.ordered_at::date AS day, o.status, sum(o.amount) AS MEASURE revenue
+  FROM orders o;
+
+-- Its revenue by status
 SELECT status, MEASURE(revenue) FROM by_status;
 ```
 
@@ -149,7 +200,12 @@ use, so a share of the total or a grand total sits in the same row as the number
 
 Each region's share of all revenue:
 
-<Ways sql={`SELECT region, MEASURE(revenue) AS revenue, MEASURE(revenue) / MEASURE(revenue) AT (ALL region) AS share FROM sales GROUP BY region ORDER BY region`} />
+<Ways ours sql={`SELECT region,
+  MEASURE(revenue) AS revenue,
+  MEASURE(revenue) / MEASURE(revenue) AT (ALL region) AS share
+FROM sales
+GROUP BY region
+ORDER BY region`} />
 
 ```text
 [{"region":"north","revenue":60.0,"share":0.6},{"region":"south","revenue":40.0,"share":0.4}]
@@ -158,7 +214,12 @@ Each region's share of all revenue:
 `ALL` with a dimension keeps the rest of the group. Each region's day beside its region's total over
 every day:
 
-<Ways sql={`SELECT region, day, MEASURE(revenue) AS revenue, MEASURE(revenue) AT (ALL day) AS region_total FROM sales GROUP BY region, day ORDER BY region, day`} />
+<Ways ours sql={`SELECT region, day,
+  MEASURE(revenue) AS revenue,
+  MEASURE(revenue) AT (ALL day) AS region_total
+FROM sales
+GROUP BY region, day
+ORDER BY region, day`} />
 
 ```text
 [{"region":"north","day":"2026-01-05","revenue":30.0,"region_total":60.0},{"region":"north","day":"2026-01-06","revenue":30.0,"region_total":60.0},{"region":"south","day":"2026-01-06","revenue":40.0,"region_total":40.0}]
@@ -167,7 +228,14 @@ every day:
 `ALL` also takes away the query's `WHERE`, and `VISIBLE` puts it back. Paid revenue by day, beside all
 revenue and all paid revenue:
 
-<Ways sql={`SELECT day, MEASURE(revenue) AS paid, MEASURE(revenue) AT (ALL) AS total, MEASURE(revenue) AT (ALL VISIBLE) AS paid_total FROM sales WHERE status = 'paid' GROUP BY day ORDER BY day`} />
+<Ways ours sql={`SELECT day,
+  MEASURE(revenue) AS paid,
+  MEASURE(revenue) AT (ALL) AS total,
+  MEASURE(revenue) AT (ALL VISIBLE) AS paid_total
+FROM sales
+WHERE status = 'paid'
+GROUP BY day
+ORDER BY day`} />
 
 ```text
 [{"day":"2026-01-05","paid":30.0,"total":100.0,"paid_total":60.0},{"day":"2026-01-06","paid":30.0,"total":100.0,"paid_total":60.0}]
@@ -177,6 +245,7 @@ A view can keep a measure at another context, as a measure of its own. Then ever
 agent asking for `share` gets the same share:
 
 ```sql
+-- Revenue, and each region's share of it
 CREATE VIEW sales_share AS
 SELECT o.ordered_at::date AS day, c.region,
        sum(o.amount)                      AS MEASURE revenue,
@@ -188,7 +257,11 @@ WHERE o.status <> 'void';
 North's share of each day's revenue. The `WHERE` picks the north, and `ALL region` in the measure takes
 that away for the total it divides by:
 
-<Ways sql={`SELECT day, MEASURE(share) AS share FROM sales_share WHERE region = 'north' GROUP BY day ORDER BY day`} />
+<Ways sql={`SELECT day, MEASURE(share) AS share
+FROM sales_share
+WHERE region = 'north'
+GROUP BY day
+ORDER BY day`} />
 
 ```text
 [{"day":"2026-01-05","share":1.0},{"day":"2026-01-06","share":0.42857142857142855}]
@@ -197,7 +270,13 @@ that away for the total it divides by:
 `SET` moves the context along a dimension, and `WHERE` gives it a condition of its own. `CURRENT day` is the
 group's day. Revenue by day, beside the day before and the running total:
 
-<Ways sql={`SELECT day, MEASURE(revenue) AS revenue, MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS day_before, MEASURE(revenue) AT (WHERE day <= CURRENT day) AS running FROM sales GROUP BY day ORDER BY day`} />
+<Ways ours sql={`SELECT day,
+  MEASURE(revenue) AS revenue,
+  MEASURE(revenue) AT (SET day = CURRENT day - INTERVAL '1 day') AS day_before,
+  MEASURE(revenue) AT (WHERE day <= CURRENT day) AS running
+FROM sales
+GROUP BY day
+ORDER BY day`} />
 
 ```text
 [{"day":"2026-01-05","revenue":30.0,"day_before":null,"running":30.0},{"day":"2026-01-06","revenue":70.0,"day_before":30.0,"running":100.0}]
@@ -220,13 +299,29 @@ A running total by day has one row for each day that has rows. Name the view's t
 rolling total takes its days from a calendar instead, so a day with no rows is still a row:
 
 ```sql
+-- Page views, with a count measure on a view
 CREATE TABLE page_views (seen_at TIMESTAMP, page VARCHAR);
-INSERT INTO page_views VALUES ('2026-03-01 10:00', 'home'), ('2026-03-01 11:00', 'home'), ('2026-03-03 09:00', 'docs');
-CREATE VIEW traffic AS SELECT seen_at::date AS day, page, count(*) AS MEASURE views FROM page_views;
+
+INSERT INTO page_views VALUES
+  ('2026-03-01 10:00', 'home'),
+  ('2026-03-01 11:00', 'home'),
+  ('2026-03-03 09:00', 'docs');
+
+-- The views measure, by day
+CREATE VIEW traffic AS
+  SELECT seen_at::date AS day, page, count(*) AS MEASURE views
+  FROM page_views;
+
+-- Name day as the view's time
 ALTER VIEW traffic SET (time = 'day');
 ```
 
-<Ways sql={`SELECT day, MEASURE(views) AS views, MEASURE(views) AT (WHERE day <= CURRENT day) AS so_far FROM traffic GROUP BY day ORDER BY day`} />
+<Ways ours sql={`SELECT day,
+  MEASURE(views) AS views,
+  MEASURE(views) AT (WHERE day <= CURRENT day) AS so_far
+FROM traffic
+GROUP BY day
+ORDER BY day`} />
 
 ```text
 [{"day":"2026-03-01","views":2,"so_far":2},{"day":"2026-03-02","views":null,"so_far":2},{"day":"2026-03-03","views":1,"so_far":3}]
@@ -264,7 +359,14 @@ changes it:
 `m AT (WHERE day <= CURRENT day)` grouped by region is every region's running total, and
 `m AT (WHERE region = CURRENT region AND day <= CURRENT day)` is each region's.
 
-<Ways sql={`SELECT day, MEASURE(views) AS views, ytd(views) AS this_year, rolling(views, '2 days') AS two_days, previous(views, 'day') AS day_before FROM traffic GROUP BY day ORDER BY day`} />
+<Ways sql={`SELECT day,
+  MEASURE(views) AS views,
+  ytd(views) AS this_year,
+  rolling(views, '2 days') AS two_days,
+  previous(views, 'day') AS day_before
+FROM traffic
+GROUP BY day
+ORDER BY day`} />
 
 ```text
 [{"day":"2026-03-01","views":2,"this_year":2,"two_days":2,"day_before":null},{"day":"2026-03-02","views":null,"this_year":2,"two_days":2,"day_before":2},{"day":"2026-03-03","views":1,"this_year":3,"two_days":1,"day_before":null}]
@@ -285,14 +387,34 @@ doesn't: a week's balance is the balance on its last day. Say how such a measure
 column with `over_time`, after the measure's name or by `ALTER VIEW … ALTER COLUMN … SET (over_time = …)`:
 
 ```sql
-CREATE TABLE balances (day DATE, account VARCHAR, region VARCHAR, amount DOUBLE);
-INSERT INTO balances VALUES ('2026-03-01', 'a1', 'north', 100), ('2026-03-01', 'a2', 'north', 50),
-  ('2026-03-02', 'a1', 'north', 120), ('2026-03-02', 'a3', 'south', 20), ('2026-03-03', 'a3', 'south', 30);
-CREATE VIEW accounts AS SELECT day, region, account, sum(amount) AS MEASURE balance WITH (over_time = 'last') FROM balances;
+-- Balances per day, account and region
+CREATE TABLE balances (
+  day     DATE,
+  account VARCHAR,
+  region  VARCHAR,
+  amount  DOUBLE
+);
+
+INSERT INTO balances VALUES
+  ('2026-03-01', 'a1', 'north', 100),
+  ('2026-03-01', 'a2', 'north', 50),
+  ('2026-03-02', 'a1', 'north', 120),
+  ('2026-03-02', 'a3', 'south', 20),
+  ('2026-03-03', 'a3', 'south', 30);
+
+-- A balance measure, with over_time set to last
+CREATE VIEW accounts AS
+  SELECT day, region, account, sum(amount) AS MEASURE balance WITH (over_time = 'last')
+  FROM balances;
+
+-- Name day as the view's time
 ALTER VIEW accounts SET (time = 'day');
 ```
 
-<Ways sql={`SELECT region, balance FROM accounts GROUP BY region ORDER BY region`} />
+<Ways sql={`SELECT region, balance
+FROM accounts
+GROUP BY region
+ORDER BY region`} />
 
 ```text
 [{"region":"north","balance":120.0},{"region":"south","balance":30.0}]
@@ -320,9 +442,17 @@ A measure can be a step that other measures build on, with no meaning of its own
 `private = true` after its name, or with `ALTER VIEW … ALTER COLUMN … SET (private = true)`:
 
 ```sql
+-- Revenue, spend and margin, with revenue kept private
 CREATE TABLE sold (region VARCHAR, amount DOUBLE, cost DOUBLE);
-INSERT INTO sold VALUES ('north', 100, 60), ('north', 50, 20), ('south', 30, 10);
-CREATE VIEW margins AS SELECT region,
+
+INSERT INTO sold VALUES
+  ('north', 100, 60),
+  ('north', 50, 20),
+  ('south', 30, 10);
+
+-- A view with three measures
+CREATE VIEW margins AS
+SELECT region,
   sum(amount) AS MEASURE revenue WITH (private = true),
   sum(cost) AS MEASURE spend,
   revenue - spend AS MEASURE margin
@@ -350,16 +480,37 @@ answers, so no row is counted twice. This is called drilling across.
 Two dimensions are the same one when both link to one key. Say so with a `FOREIGN KEY` fact on each view:
 
 ```sql
+-- Regions, keyed by code
 CREATE TABLE regions (code VARCHAR PRIMARY KEY, name VARCHAR);
-INSERT INTO regions VALUES ('north', 'North'), ('south', 'South'), ('east', 'East');
+
+INSERT INTO regions VALUES
+  ('north', 'North'),
+  ('south', 'South'),
+  ('east', 'East');
+
+-- Support tickets, with their region
 CREATE TABLE tickets (id BIGINT, region VARCHAR);
-INSERT INTO tickets VALUES (1, 'north'), (2, 'north'), (3, 'east');
-CREATE VIEW support AS SELECT region, count(*) AS MEASURE tickets FROM tickets;
+
+INSERT INTO tickets VALUES
+  (1, 'north'),
+  (2, 'north'),
+  (3, 'east');
+
+-- A view of the tickets, counted by region
+CREATE VIEW support AS
+  SELECT region, count(*) AS MEASURE tickets
+  FROM tickets;
+
+-- Both views point at the regions table
 ALTER VIEW sales ADD FOREIGN KEY (region) REFERENCES regions (code) NOT ENFORCED;
 ALTER VIEW support ADD FOREIGN KEY (region) REFERENCES regions (code) NOT ENFORCED;
 ```
 
-<Ways sql={`SELECT region, revenue, tickets FROM sales FULL JOIN support USING (region) GROUP BY region ORDER BY region`} />
+<Ways sql={`SELECT region, revenue, tickets
+FROM sales
+FULL JOIN support USING (region)
+GROUP BY region
+ORDER BY region`} />
 
 ```text
 [{"region":"east","tickets":1},{"region":"north","revenue":60.0,"tickets":2},{"region":"south","revenue":40.0}]
@@ -395,15 +546,30 @@ join check read the same facts, so they always agree. The matrix lists only the 
 want them, the columns to break them down by, a condition, an order and a limit:
 
 ```sql
-SELECT * FROM pondra.measures('sales', ['revenue', 'customers'], by => ['region'],
-  where => 'status = ''paid''', order => ['revenue DESC'], limit => 2);
+-- The same as the query below, made by a function
+SELECT *
+FROM pondra.measures(
+  'sales',
+  ['revenue', 'customers'],
+  by => ['region'],
+  where => 'status = ''paid''',
+  order => ['revenue DESC'],
+  limit => 2
+);
 ```
 
 That call becomes this query, which Pondra runs as it would run the one you write yourself:
 
 ```sql
-SELECT region, MEASURE(revenue) AS revenue, MEASURE(customers) AS customers
-FROM sales WHERE status = 'paid' GROUP BY region ORDER BY revenue DESC LIMIT 2;
+-- The same, written as a query
+SELECT region,
+  MEASURE(revenue) AS revenue,
+  MEASURE(customers) AS customers
+FROM sales
+WHERE status = 'paid'
+GROUP BY region
+ORDER BY revenue DESC
+LIMIT 2;
 ```
 
 ```text
@@ -420,7 +586,11 @@ agent can read how a number was asked. The shell's [`pondra measures`](/pondra/r
 A view can keep the call. This one answers with the revenue of each region every time it is read:
 
 ```sql
-CREATE VIEW top_regions AS SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region']);
+-- A view made by the function
+CREATE VIEW top_regions AS
+SELECT * FROM pondra.measures('sales', ['revenue'], by => ['region']);
+
+-- Its rows, by region
 SELECT * FROM top_regions ORDER BY region;
 ```
 
@@ -431,7 +601,10 @@ its view, as `sales.revenue`. Then filter the rows with `WHERE`, on the view's c
 the number is broken down by. With no `WHERE`, they are the rows behind the total.
 
 ```sql
-SELECT * FROM pondra.rows_behind(sales.revenue) WHERE region = 'north' AND day = DATE '2026-01-05';
+-- The rows behind one region's revenue on one day
+SELECT *
+FROM pondra.rows_behind(sales.revenue)
+WHERE region = 'north' AND day = DATE '2026-01-05';
 ```
 
 Each row carries:
@@ -457,7 +630,10 @@ The values above are only an example. Aggregating the rows with the measure's ow
 Many numbers at once work the same way. This gives the rows behind the revenue of two regions, and their sum:
 
 ```sql
-SELECT sum(amount) AS s, count(*) AS n FROM pondra.rows_behind(sales.revenue) WHERE region IN ('north', 'south');
+-- The total and the count of those rows
+SELECT sum(amount) AS s, count(*) AS n
+FROM pondra.rows_behind(sales.revenue)
+WHERE region IN ('north', 'south');
 ```
 
 The name works as a column's does: the measure is its last part, and the parts before it are the view's name as
@@ -486,8 +662,14 @@ A result you already have can be asked the same way in Python. Each measure in i
 
 ```python
 import pondra
+
+# Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
+
+# Revenue by region, as a frame
 by_region = db.sql("SELECT region, MEASURE(revenue) AS revenue FROM sales")
+
+# The rows behind the north region's revenue
 north = by_region.rows_behind(region="north")
 ```
 
@@ -501,11 +683,17 @@ then point at its column: each column holding an aggregate is a measure, named b
 columns are its dimensions, named by their alias or by the last part of the column (`c.region` is `region`).
 
 ```sql
+-- Revenue by region, in a CTE, then the rows behind the north
 WITH q AS (
-  SELECT c.region, sum(o.amount) AS revenue FROM orders o LEFT JOIN customers c ON o.customer_id = c.id
-  WHERE o.status <> 'void' GROUP BY c.region
+  SELECT c.region, sum(o.amount) AS revenue
+  FROM orders o
+  LEFT JOIN customers c ON o.customer_id = c.id
+  WHERE o.status <> 'void'
+  GROUP BY c.region
 )
-SELECT * FROM pondra.rows_behind(q.revenue) WHERE region = 'north';
+SELECT *
+FROM pondra.rows_behind(q.revenue)
+WHERE region = 'north';
 ```
 
 `pondra.rows_behind(q.*)` gives the rows behind every aggregate of the query, together, and `_measure` names
@@ -514,8 +702,15 @@ them all (`total, orders_n`). A `WITH` query is read before a view of the same n
 A `WITH` query over a view with measures gives that view's measure, under the query's own `WHERE`:
 
 ```sql
-WITH q AS (SELECT region, MEASURE(revenue) AS r FROM sales WHERE status = 'paid')
-SELECT * FROM pondra.rows_behind(q.r) WHERE region = 'north';
+-- Paid revenue in a CTE, then the rows behind the north
+WITH q AS (
+  SELECT region, MEASURE(revenue) AS r
+  FROM sales
+  WHERE status = 'paid'
+)
+SELECT *
+FROM pondra.rows_behind(q.r)
+WHERE region = 'north';
 ```
 
 Such a query is refused by name, with a message that says what it holds: a `WITH` of its own, a `UNION`, `INTERSECT` or
@@ -527,7 +722,11 @@ A measure at another context gives the rows of the cell its context makes, since
 The query's `WHERE` is the cell, and `_measure` says which context each row is for. A share gives the cell's own
 rows and, beside them, the rows of the total it divides by:
 
-<Ways sql={`SELECT _measure, count(*) AS n, sum(amount) AS amount FROM pondra.rows_behind(sales_share.share) WHERE region = 'north' GROUP BY _measure ORDER BY _measure`} />
+<Ways sql={`SELECT _measure, count(*) AS n, sum(amount) AS amount
+FROM pondra.rows_behind(sales_share.share)
+WHERE region = 'north'
+GROUP BY _measure
+ORDER BY _measure`} />
 
 ```text
 [{"_measure":"revenue","n":3,"amount":60.0},{"_measure":"revenue AT (ALL region)","n":4,"amount":100.0}]
@@ -546,10 +745,20 @@ what agents should know say what it means. Set them on any column of a view, a m
 a measure included, with `SET (…)`, and take one off with `RESET (…)`:
 
 ```sql
-ALTER VIEW sales ALTER COLUMN revenue SET (label = 'Net revenue', synonyms = ['sales', 'turnover'],
-  format = 'currency', unit = 'USD', instructions = 'Paid and open orders; void ones never count.');
+-- Give revenue a label, synonyms, a format and instructions
+ALTER VIEW sales ALTER COLUMN revenue SET (
+  label = 'Net revenue',
+  synonyms = ['sales', 'turnover'],
+  format = 'currency',
+  unit = 'USD',
+  instructions = 'Paid and open orders; void ones never count.'
+);
+
+-- Give region synonyms, then take them away again
 ALTER VIEW sales ALTER COLUMN region SET (synonyms = ['area', 'territory']);
 ALTER VIEW sales ALTER COLUMN region RESET (synonyms);
+
+-- The definition of the view, as it is now
 SHOW CREATE VIEW sales;
 ```
 
@@ -557,17 +766,24 @@ A view's outputs, and a materialized view's, can say it where the view is made, 
 output's name, a measure's included:
 
 ```sql
+-- Synonyms and a comment on a column, and labels on a measure
 CREATE VIEW regional_sales AS
-SELECT c.region AS region WITH (synonyms = ['area', 'territory'], comment = 'where the customer is'),
-       sum(o.amount) AS MEASURE revenue WITH (label = 'Revenue', format = 'currency', unit = 'USD')
-FROM orders o LEFT JOIN customers c ON o.customer_id = c.id;
+SELECT
+  c.region AS region
+    WITH (synonyms = ['area', 'territory'], comment = 'where the customer is'),
+  sum(o.amount) AS MEASURE revenue
+    WITH (label = 'Revenue', format = 'currency', unit = 'USD')
+FROM orders o
+LEFT JOIN customers c ON o.customer_id = c.id;
 ```
 
 ```sql
+-- A daily total, with labels and a currency format
 CREATE MATERIALIZED VIEW daily AS
 SELECT date_trunc('day', ordered_at) AS day WITH (label = 'Day'),
-       sum(amount) AS total WITH (label = 'Total', format = 'currency', unit = 'USD')
-FROM orders GROUP BY 1;
+  sum(amount) AS total WITH (label = 'Total', format = 'currency', unit = 'USD')
+FROM orders
+GROUP BY 1;
 ```
 
 It is kept as the `ALTER COLUMN` form keeps it, so the view's query is plain SQL. Only the outputs of a view's
@@ -584,12 +800,34 @@ a label, synonyms and instructions, and for a table or a view its `hierarchy`, i
 coarsest down, which dashboards and agents break a number down along. Each level is a column of its own:
 
 ```sql
-ALTER VIEW sales SET (label = 'Sales', instructions = 'One row per order; void orders never count.');
-ALTER TABLE customers SET (synonyms = ['accounts', 'clients'], hierarchy = 'region > name');
-ALTER TABLE orders SET (label = 'Orders', comment = 'One row per order, as the shop sent it');
+-- Labels and instructions for the view
+ALTER VIEW sales SET (
+  label = 'Sales',
+  instructions = 'One row per order; void orders never count.'
+);
+
+-- Synonyms and a hierarchy for the customers
+ALTER TABLE customers SET (
+  synonyms = ['accounts', 'clients'],
+  hierarchy = 'region > name'
+);
+
+-- A label and a comment for the orders
+ALTER TABLE orders SET (
+  label = 'Orders',
+  comment = 'One row per order, as the shop sent it'
+);
+
+-- Drop the label again
 ALTER TABLE orders RESET (label);
+
+-- A schema, with its own instructions
 CREATE SCHEMA crm;
-ALTER SCHEMA crm SET (instructions = 'The fiscal year starts on 1 April. A customer is a paying account.');
+
+-- The schema's instructions
+ALTER SCHEMA crm SET (
+  instructions = 'The fiscal year starts on 1 April. A customer is a paying account.'
+);
 ```
 
 In a cluster being upgraded, a table's, a view's or a schema's own meaning waits until every node runs a release
@@ -625,9 +863,18 @@ of those tables say under `schemas`. `find` matches a label and synonyms, so an 
 and `pondra.objects` have a column for each key:
 
 ```sql
-SELECT name, label, synonyms, unit FROM pondra.parts WHERE object = 'sales' AND name = 'revenue';
+-- The labels and synonyms of revenue
+SELECT name, label, synonyms, unit
+FROM pondra.parts
+WHERE object = 'sales' AND name = 'revenue';
+
+-- Everything that matches the word turnover
 SELECT kind, name, matched FROM pondra.find('turnover', kind => 'measure');
-SELECT kind, name, label, instructions FROM pondra.objects WHERE label IS NOT NULL OR instructions IS NOT NULL;
+
+-- Everything with a label or with instructions
+SELECT kind, name, label, instructions
+FROM pondra.objects
+WHERE label IS NOT NULL OR instructions IS NOT NULL;
 ```
 
 ## Tag it
@@ -637,10 +884,13 @@ A tag marks a table, a view, a materialized view, a schema or a column of one as
 once something carries it.
 
 ```sql
+-- Tags on a column, a view and a schema, then one tag goes
 ALTER TABLE customers ALTER COLUMN name SET TAG pii;
 ALTER VIEW sales SET TAG certified, domain = 'sales';
 ALTER SCHEMA crm SET TAG owner = 'growth';
 ALTER VIEW sales UNSET TAG domain;
+
+-- The view's definition, with its tags
 SHOW CREATE VIEW sales;
 ```
 
@@ -654,7 +904,10 @@ so is a tag given twice in one statement or a value that isn't a quoted string.
 `list_tables` gives each table's, view's, column's and schema's under `tags`, beside what it means:
 
 ```sql
-SELECT kind, object, column_name, tag, value FROM pondra.tags ORDER BY object, column_name, tag;
+-- Every tag, by object and column
+SELECT kind, object, column_name, tag, value
+FROM pondra.tags
+ORDER BY object, column_name, tag;
 ```
 
 A column's tags follow its values. A view's column, or a table's column filled from a tagged one, takes its tags.
@@ -669,11 +922,24 @@ rest. The query names its numbers with `MEASURE(…)`, so a question never write
 itself:
 
 ```sql
+-- A question on the view, answered by a query
 ALTER VIEW sales ADD QUESTION top_regions 'Which regions sell most?' AS
-  SELECT region, MEASURE(revenue) AS revenue FROM sales ORDER BY revenue DESC LIMIT 5;
+  SELECT region, MEASURE(revenue) AS revenue
+  FROM sales
+  ORDER BY revenue DESC
+  LIMIT 5;
+
+-- A question on the schema
 ALTER SCHEMA crm ADD QUESTION IF NOT EXISTS revenue_total 'What is our revenue?' AS
-  SELECT MEASURE(revenue) AS revenue FROM sales;
-SELECT object, name, comment AS question, definition FROM pondra.parts WHERE kind = 'question';
+  SELECT MEASURE(revenue) AS revenue
+  FROM sales;
+
+-- The questions there are
+SELECT object, name, comment AS question, definition
+FROM pondra.parts
+WHERE kind = 'question';
+
+-- Remove the schema's question
 ALTER SCHEMA crm DROP QUESTION IF EXISTS revenue_total;
 ```
 
@@ -732,8 +998,16 @@ A view can say its keys as facts, the way a table does. Nothing checks them, bec
 of its own to check.
 
 ```sql
-CREATE VIEW customer_list (PRIMARY KEY (id) NOT ENFORCED) AS SELECT id, name, region FROM customers;
-ALTER VIEW customer_list ADD CONSTRAINT customer_list_name_key UNIQUE (name) NOT ENFORCED;
+-- A view with a primary key, not enforced
+CREATE VIEW customer_list (PRIMARY KEY (id) NOT ENFORCED) AS
+  SELECT id, name, region
+  FROM customers;
+
+-- A unique key on name, not enforced either
+ALTER VIEW customer_list
+  ADD CONSTRAINT customer_list_name_key UNIQUE (name) NOT ENFORCED;
+
+-- The view's definition, with its keys
 SHOW CREATE VIEW customer_list;
 ```
 
@@ -781,7 +1055,10 @@ session may make itself stricter and never looser, and a role that `WRITES TO BR
 it says otherwise. `SHOW measure_checks` gives the session's:
 
 ```sql
+-- Make the measure checks errors
 SET measure_checks = 'error';
+
+-- Read the setting back
 SHOW measure_checks;
 ```
 
@@ -792,11 +1069,32 @@ SHOW measure_checks;
 GitLab and most Markdown viewers draw.
 
 ```sql
+-- A schema for the shop
 CREATE SCHEMA shop;
-CREATE TABLE shop.customers (id BIGINT, email VARCHAR, PRIMARY KEY (id) NOT ENFORCED, UNIQUE (email) NOT ENFORCED);
-CREATE TABLE shop.orders (id BIGINT, customer_id BIGINT, amount DOUBLE, PRIMARY KEY (id) NOT ENFORCED,
-  FOREIGN KEY (customer_id) REFERENCES shop.customers (id) NOT ENFORCED);
-CREATE VIEW shop.sales AS SELECT customer_id, sum(amount) AS MEASURE revenue FROM shop.orders;
+
+-- Customers, with a key and a unique email
+CREATE TABLE shop.customers (
+  id    BIGINT,
+  email VARCHAR,
+  PRIMARY KEY (id) NOT ENFORCED,
+  UNIQUE (email) NOT ENFORCED
+);
+
+-- Orders, and the customer each one is for
+CREATE TABLE shop.orders (
+  id          BIGINT,
+  customer_id BIGINT,
+  amount      DOUBLE,
+  PRIMARY KEY (id) NOT ENFORCED,
+  FOREIGN KEY (customer_id) REFERENCES shop.customers (id) NOT ENFORCED
+);
+
+-- A view with a revenue measure
+CREATE VIEW shop.sales AS
+  SELECT customer_id, sum(amount) AS MEASURE revenue
+  FROM shop.orders;
+
+-- The schema as a Mermaid diagram
 SHOW CREATE SCHEMA shop WITH (format = 'mermaid');
 ```
 
@@ -962,7 +1260,9 @@ that make it here: one row for each thing it holds, with its `kind`, its `item`,
 `dropped`), the `reason`, and the `statement`. Nothing runs: read the rows, then run the statements.
 
 ```sql
-SELECT outcome, item, coalesce(statement, reason) AS what FROM pondra.from_ossie($$
+-- Read an OSSIE file as measures and questions
+SELECT outcome, item, coalesce(statement, reason) AS what
+FROM pondra.from_ossie($$
 version: 0.3.0.dev0
 name: web
 datasets:
