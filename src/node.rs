@@ -15255,23 +15255,39 @@ mod tests {
                 async move {
                     let req = crate::routines::Request { sql: sql.clone(), ..Default::default() };
                     let who = crate::routines::Who::signed(node.clone(), node.role, false);
-                    let answer = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some(format), rows }).await.unwrap_or_else(|e| panic!("{format}: {sql}: {e:#}"));
-                    let parts: Vec<bytes::Bytes> = answer.expect("an answer whole").encoded().try_collect().await.unwrap();
-                    parts.concat()
+                    let answer = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some(format), rows }).await;
+                    let whole = async { anyhow::Ok(answer?.expect("an answer whole").encoded().try_collect::<Vec<bytes::Bytes>>().await?.concat()) };
+                    whole.await.map_err(|e| format!("{e:#}")) // (CSV has no form for a list, and says so either way)
                 }
             };
+            let text = |a: &Result<Vec<u8>, String>| a.as_ref().map(|b| String::from_utf8_lossy(b).into_owned()).map_err(|e| e.clone());
             for stage in ["in the log", "in files"] {
                 for sql in ["SELECT * FROM every WHERE id = 1", "SELECT * FROM every WHERE id = 2", "SELECT j, must AS m, id, n AS \"N\" FROM every WHERE id = 1", "SELECT * FROM every WHERE id = 3",
-                            "SELECT id, t, u FROM every WHERE id IN (1, 2)"] {
+                            "SELECT id, t, u FROM every WHERE id IN (1, 2)", "SELECT id, must, flag, small, r, d, n, t, day, at, zoned, clock, u, b, i, a, j, jb FROM every WHERE id = 1"] {
                     let scope = &node.scope;
                     assert!(crate::statement::lookup(&app.lake, sql, &Default::default(), scope).await.unwrap().is_some(), "{sql}: a lookup");
                     for (format, rows) in [("json", None), ("arrow", None), ("typed", None), ("typed", Some(50)), ("csv", None), ("tsv", None), ("ndjson", None), ("table", None), ("agent", None), ("parquet", None)] {
                         let (got, want) = (asked(sql.into(), format, rows).await, asked(format!("{sql} AND true"), format, rows).await);
-                        if format == "arrow" {
-                            let schema = |b: &[u8]| datafusion::arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(b.to_vec()), None).unwrap().schema();
-                            assert_eq!(schema(&got), schema(&want), "{stage}: {sql}: the columns");
+                        if let ("parquet", Ok(got), Ok(want)) = (format, &got, &want) {
+                            // (a file's own types and its rows: beside them it notes how a text lay in memory)
+                            let read = |b: &[u8]| {
+                                use datafusion::parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+                                let b = ParquetRecordBatchReaderBuilder::try_new_with_options(bytes::Bytes::from(b.to_vec()), ArrowReaderOptions::new().with_skip_arrow_metadata(true)).unwrap();
+                                (b.parquet_schema().root_schema().clone(), b.build().unwrap().map(|b| b.unwrap()).collect::<Vec<_>>())
+                            };
+                            assert_eq!(read(got), read(want), "{stage}: {sql}");
+                            continue;
                         }
-                        assert!(got == want, "{stage}: {format}: {sql}:\n{}\nplanned:\n{}", String::from_utf8_lossy(&got), String::from_utf8_lossy(&want));
+                        if let ("arrow", Ok(got), Ok(want)) = (format, &got, &want) {
+                            // (its rows and its columns' types and marks: a column with no NULL may say so in two ways)
+                            let read = |b: &[u8]| {
+                                let r = datafusion::arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(b.to_vec()), None).unwrap();
+                                (r.schema(), datafusion::arrow::compute::concat_batches(&r.schema(), &r.map(|b| b.unwrap()).collect::<Vec<_>>()).unwrap())
+                            };
+                            assert_eq!(read(got), read(want), "{stage}: {sql}");
+                            continue;
+                        }
+                        assert!(got == want, "{stage}: {format}: {sql}:\n{:?}\nplanned:\n{:?}", text(&got), text(&want));
                     }
                 }
                 crate::write::on_node(&app, crate::write::parse("CHECKPOINT").unwrap(), None, &node).await.unwrap();
