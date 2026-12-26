@@ -95,6 +95,63 @@ impl VisitorMut for Places {
     }
 }
 
+/// Did the planner refuse a statement (`said`) for a key that a GROUP BY names twice? It counts the keys as written and the columns
+/// they make, and holds what the first tell against the second wherever another step reads the query: a FROM's subquery, a DISTINCT.
+pub fn names_twice(said: &str) -> bool { said.contains("Invalid functional dependency") }
+
+/// Each key that a GROUP BY of `stmt` names again left out: `GROUP BY a, t.a`, `SELECT a, a AS b … GROUP BY 1, 2`. Whether any was.
+/// (A name that an item gives may be a column's too, which only the plan tells: it is another key here.)
+pub fn once(stmt: &mut Statement) -> bool {
+    struct Once(bool);
+    impl VisitorMut for Once {
+        type Break = ();
+        fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<()> {
+            let GroupByExpr::Expressions(by, _) = &mut s.group_by else { return ControlFlow::Continue(()) };
+            if by.len() < 2 || by.iter().any(sets) {
+                return ControlFlow::Continue(());
+            }
+            let table = match s.from.as_slice() {
+                [one] if one.joins.is_empty() => crate::whole_rows::item_name(&one.relation),
+                _ => None,
+            };
+            let meant = |key: &Expr| -> String {
+                let item = place(key).and_then(|at| s.projection.get(..at)).filter(|items| !items.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..))));
+                let mut e = match item.and_then(|items| items.last()) {
+                    Some(SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) => e,
+                    _ => key,
+                };
+                while let Expr::Nested(of) = e {
+                    e = of;
+                }
+                match e {
+                    Expr::Identifier(name) => text::quoted(&text::ident(name)),
+                    Expr::CompoundIdentifier(names) => {
+                        let names: Vec<String> = names.iter().map(text::ident).collect();
+                        match names.as_slice() {
+                            [t, name] if table.as_ref() == Some(t) => text::quoted(name),
+                            _ => names.iter().map(|n| text::quoted(n)).collect::<Vec<_>>().join("."),
+                        }
+                    }
+                    e => text::print(e),
+                }
+            };
+            let keys: Vec<String> = by.iter().map(meant).collect();
+            let mut at = 0..;
+            by.retain(|_| {
+                let i = at.next().unwrap_or_default();
+                !keys[..i].contains(&keys[i])
+            });
+            self.0 |= by.len() < keys.len();
+            ControlFlow::Continue(())
+        }
+    }
+    let mut once = Once(false);
+    if let Some(stmt) = crate::untyped::tree(stmt) {
+        let _ = crate::walk::visit_mut(stmt, &mut once);
+    }
+    once.0
+}
+
 /// A ROLLUP or CUBE with a key of several columns, `ROLLUP ((a, b), c)`, which the planner refuses, as the sets it stands for.
 /// (One of twelve keys at most, Postgres's own limit for a CUBE; a longer one stays, and is refused.)
 fn listed(by: &mut Expr) {
@@ -267,6 +324,27 @@ mod tests {
                 Ok(by) => assert_eq!(made.unwrap().split_once(" GROUP").map(|(_, by)| format!("GROUP{by}")).as_deref(), Some(by), "{sql}"),
                 Err(why) => assert!(made.unwrap_err().to_string().contains(why), "{sql}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_key_named_twice_is_named_once() {
+        for (sql, want) in [
+            ("SELECT a FROM t GROUP BY a, a", Some("BY a")),
+            ("SELECT a, a AS b, c FROM t GROUP BY 1, 2, 3", Some("BY 1, 3")),
+            ("SELECT a, b FROM t GROUP BY b, (a), 1, \"a\"", Some("BY b, (a)")),
+            ("SELECT 1 FROM t AS q GROUP BY q.a, a, upper(b), upper(b)", Some("BY q.a, upper(b)")),
+            ("SELECT DISTINCT * FROM (SELECT a FROM t GROUP BY a, 1) AS q", Some("BY a) AS q")),
+            // (columns of two tables, a field of a column `s`, a name that an item gives and one behind a `*`: each may be another's)
+            ("SELECT 1 FROM t, u GROUP BY t.a, a", None),
+            ("SELECT 1 FROM t GROUP BY s.a, a", None),
+            ("SELECT a AS x, a AS y FROM t GROUP BY x, y", None),
+            ("SELECT *, a FROM t GROUP BY a, 2", None),
+            ("SELECT a, b FROM t GROUP BY a, ROLLUP (a, a)", None),
+        ] {
+            let mut stmt = DFParser::parse_sql(sql).unwrap().pop_front().unwrap();
+            let by = super::once(&mut stmt).then(|| stmt.to_string()).map(|s| s[s.find("BY").unwrap()..].to_string());
+            assert_eq!(by.as_deref(), want, "{sql}");
         }
     }
 

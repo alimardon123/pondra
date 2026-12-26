@@ -2218,10 +2218,10 @@ fn apart(s: &mut Select, name: fn(&SelectItem) -> Option<(String, &Expr)>) {
 
 /// Each item of a SELECT list that is no column, after the first such, named by its own text (in quotes, `_1`, `_2`… where the
 /// list has that name already): two calls of one function (`trim(both 'x' from s)` beside `btrim(s, 'x')`) plan to one name,
-/// which the planner refuses. Only a statement the planner refused is changed (`named_apart`).
-fn texts_apart(s: &mut Select) {
+/// which the planner refuses. Only a statement the planner refused is changed (`named_apart`). `every`: the first too.
+fn texts_apart(s: &mut Select, every: bool) {
     let mut taken: HashSet<String> = s.projection.iter().filter_map(|i| item_name(i).map(|(n, _)| n)).collect();
-    let mut first = true;
+    let mut first = !every;
     for item in s.projection.iter_mut() {
         if item_name(item).is_some() {
             continue;
@@ -2238,6 +2238,21 @@ fn texts_apart(s: &mut Select) {
     }
 }
 
+/// Every item that is no column of the later SELECTs of a set operation named (`texts_apart`). The planner gives one with no name
+/// the name of the first SELECT's column in its place, which may be one the later list has already: `SELECT 1 AS a, 2 AS b UNION
+/// ALL SELECT 5, a FROM t`. The names of a later SELECT are never seen.
+fn later_named(body: &mut SetExpr, later: bool) {
+    match body {
+        SetExpr::SetOperation { left, right, .. } => {
+            later_named(left, later);
+            later_named(right, true);
+        }
+        SetExpr::Select(s) if later => texts_apart(s, true),
+        SetExpr::Query(q) => later_named(&mut q.body, later),
+        _ => {}
+    }
+}
+
 /// Did the planner refuse a statement (`said`) that `distinct_aliases` may have it take: one whose list names a column twice, a
 /// name given with no AS among them (`SELECT 1 a, 2 a`), which `alias_twice` doesn't look for? Every statement would pay for it.
 pub(crate) fn alike(said: &str) -> bool { said.contains("require unique expression names") || said.contains("which would be ambiguous") }
@@ -2250,7 +2265,11 @@ pub(crate) fn named_apart(stmt: &mut Statement) -> Result<bool> {
         type Break = ();
         fn post_visit_select(&mut self, s: &mut Select) -> ControlFlow<()> {
             apart(s, item_name);
-            texts_apart(s);
+            texts_apart(s, false);
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+            later_named(&mut q.body, false);
             ControlFlow::Continue(())
         }
     }
@@ -6797,6 +6816,8 @@ mod tests {
             named_apart(&mut stmt).map(|any| any.then(|| stmt.to_string())).map_err(|e| crate::codes::of(&e).to_string())
         };
         assert_eq!(apart("SELECT * FROM (SELECT 1 a, 2 a) s").unwrap().unwrap(), "SELECT * FROM (SELECT 1 AS a, 2 AS \"a_1\") s");
+        assert_eq!(apart("SELECT 1 AS a, 2 AS b UNION ALL SELECT 5, a FROM t").unwrap().unwrap(), "SELECT 1 AS a, 2 AS b UNION ALL SELECT 5 AS \"5\", a FROM t");
+        assert_eq!(apart("SELECT 1 AS \"1\", 2 AS y UNION (SELECT 1, 1 AS \"1\")").unwrap().unwrap(), "SELECT 1 AS \"1\", 2 AS y UNION (SELECT 1 AS \"1_1\", 1 AS \"1\")");
         assert_eq!((apart("SELECT 1 a, 2 b").unwrap(), apart("SELECT 1 a, 2 a ORDER BY a").unwrap_err().as_str()), (None, "42702"));
     }
 

@@ -1,0 +1,118 @@
+# A key that a GROUP BY names twice, and items of one name in the later SELECTs of a set operation, with Postgres 16's answers.
+statement ok
+CREATE TABLE nt_r (a INT, b INT, t TEXT)
+
+statement ok
+INSERT INTO nt_r VALUES (1, 1, 'x'), (1, 2, 'y'), (2, 1, 'x'), (3, 3, NULL)
+
+# A key named twice, inside another query, a DISTINCT, a view.
+query II
+SELECT a, count(*) FROM (SELECT a FROM nt_r GROUP BY a, a) q GROUP BY a ORDER BY 1
+----
+1 1
+2 1
+3 1
+
+query III
+SELECT DISTINCT * FROM (SELECT a, a AS b, count(*) AS n FROM nt_r GROUP BY 1, 2) q ORDER BY 1
+----
+1 1 2
+2 2 1
+3 3 1
+
+query R
+SELECT sum(n) FROM (SELECT a, count(*) AS n FROM nt_r GROUP BY nt_r.a, 1) q
+----
+4
+
+query IIT
+SELECT * FROM nt_r WHERE a IN (SELECT a FROM nt_r GROUP BY a, 1 HAVING count(*) > 1) ORDER BY 1, 2
+----
+1 1 x
+1 2 y
+
+query II
+SELECT q.n, r.b FROM (SELECT upper(t) AS u, upper(t) AS v, count(*) AS n FROM nt_r GROUP BY 1, 2) q JOIN nt_r r ON upper(r.t) = q.u ORDER BY 1, 2
+----
+1 2
+2 1
+2 1
+
+query II
+WITH w AS (SELECT a, b, a AS c FROM nt_r GROUP BY 1, 2, 3) SELECT count(*), sum(c) FROM w
+----
+4 7
+
+statement ok
+CREATE VIEW nt_v AS SELECT a, a AS again, sum(b) AS s FROM nt_r GROUP BY 1, 2
+
+query III
+SELECT * FROM nt_v ORDER BY 1
+----
+1 1 3
+2 2 1
+3 3 3
+
+# The later SELECTs of a set operation, whose names nobody sees.
+query II
+SELECT 1 AS a, 2 AS b UNION ALL SELECT 5, a FROM nt_r ORDER BY 1, 2
+----
+1 2
+5 1
+5 1
+5 2
+5 3
+
+query II
+SELECT 5 AS a, 2 AS b EXCEPT SELECT 5, nt_r.a FROM nt_r
+----
+
+query II
+SELECT 5 AS a, 2 AS b INTERSECT SELECT 5, a FROM nt_r
+----
+5 2
+
+query II
+SELECT 1 AS a, 2 AS b UNION ALL SELECT 5, 1 AS a UNION ALL (SELECT 7, a FROM nt_r ORDER BY a DESC LIMIT 1) ORDER BY 1, 2
+----
+1 2
+5 1
+7 3
+
+query TI
+SELECT t AS a, b FROM nt_r UNION SELECT 'z', count(*) AS a FROM nt_r ORDER BY 2, 1
+----
+x 1
+y 2
+NULL 3
+z 4
+
+query I
+SELECT count(*) FROM (SELECT 1, 1 UNION ALL SELECT 1, 1) q
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT 1, 1 EXCEPT ALL SELECT 1, 1) q
+----
+0
+
+query II
+SELECT 1 AS "1", 2 AS y UNION ALL SELECT 1, 1 ORDER BY 1, 2
+----
+1 1
+1 2
+
+query I
+SELECT sum(n) FROM (SELECT 0 AS a, 0 AS n UNION ALL SELECT max(b), a FROM nt_r GROUP BY a) q
+----
+6
+
+statement ok
+INSERT INTO nt_r (a, b) SELECT 10 AS b, 20 AS a UNION ALL SELECT 30, b FROM nt_r WHERE a = 3
+
+query II
+SELECT a, b FROM nt_r WHERE a > 5 ORDER BY 1
+----
+10 20
+30 3

@@ -939,6 +939,14 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
             }
             planned
         }
+        // (a key that a GROUP BY names twice, inside another query: named once)
+        Err(refused) if crate::whole_groups::names_twice(&refused.to_string()) => {
+            let mut stmt = whole(read().0)??;
+            match crate::whole_groups::once(&mut stmt) {
+                true => Box::pin(state.statement_to_plan(stmt)).await,
+                false => Err(crate::codes::refused("0A000", "GROUP BY names one key twice: name it once")),
+            }
+        }
         // (a column beside a GROUP BY that a table's key tells: planned once more with each table's key told)
         Err(refused) if crate::true_keys::ungrouped(&refused.to_string()) => {
             let mut told = state.clone();
