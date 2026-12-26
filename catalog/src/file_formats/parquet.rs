@@ -372,7 +372,8 @@ fn chosen(files: FileScanConfig, file: PartitionedFile, only: RowSelection) -> F
 async fn paged(ctx: &TaskContext, files: &FileScanConfig, file: &PartitionedFile) -> datafusion::error::Result<Arc<ParquetMetaData>> {
     let store = ctx.runtime_env().object_store(&files.object_store_url)?;
     let cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
-    DFParquetMetadata::new(store.as_ref(), &file.object_meta).with_file_metadata_cache(Some(cache)).with_page_index_policy(Some(PageIndexPolicy::Optional)).fetch_metadata().await
+    let hint = ctx.session_config().options().execution.parquet.metadata_size_hint; // (one read, as a scan's own)
+    DFParquetMetadata::new(store.as_ref(), &file.object_meta).with_metadata_size_hint(hint).with_file_metadata_cache(Some(cache)).with_page_index_policy(Some(PageIndexPolicy::Optional)).fetch_metadata().await
 }
 
 /// The projection of `columns` (names) in a file's footer `meta`: their leaves, in the file's order of columns.
@@ -930,7 +931,7 @@ impl TableWriter for Writer {
 
 /// Where column `column`'s word lists are in a file of `bytes` bytes, whose footer is `md`, as `end_lists` wrote it
 /// (`words::Segment::of` reads one). None when the file has no lists for it, or its key can't be understood (not JSON, another
-/// version, a range empty, past the file, overflowing, or overlapping or before the one before it): such a file is read whole,
+/// version, a range empty, past the file, overflowing, or overlapping or before the one before it, or the common words not together): such a file is read whole,
 /// never an error.
 pub fn word_lists(md: &ParquetMetaData, column: &str, bytes: u64) -> Option<Listed> {
     let kv = md.file_metadata().key_value_metadata()?.iter().find(|kv| kv.key == WORDS)?;
@@ -947,7 +948,7 @@ pub fn word_lists(md: &ParquetMetaData, column: &str, bytes: u64) -> Option<List
         }
         Some(out)
     };
-    Some(Listed { rows: md.file_metadata().num_rows().max(0) as usize, segments: ranges(&placed.segments)?, common: ranges(&placed.common)? })
+    Some(Listed { rows: md.file_metadata().num_rows().max(0) as usize, segments: ranges(&placed.segments)?, common: ranges(&placed.common).filter(|c| c.windows(2).all(|c| c[0].end == c[1].start))? })
 }
 
 /// A footer's statistics (`manifest::from_footer`, `manifest::sizes`, `manifest::split_offsets`).
@@ -1874,6 +1875,7 @@ mod tests {
             r#"{"v":1,"columns":{"s":{"segments":[[4,1000000]],"common":[[20,3]]}}}"#,
             r#"{"v":1,"columns":{"s":{"segments":[],"common":[[20,3]]}}}"#,
             r#"{"v":1,"columns":{"s":{"segments":[[4,10]],"common":[]}}}"#,
+            r#"{"v":1,"columns":{"s":{"segments":[[4,10],[14,10]],"common":[[24,3],[28,3]]}}}"#,
             r#"{"v":1,"columns":{"s":{"segments":[[4,10]],"common":[[4,1000000]]}}}"#,
             r#"{"v":1,"columns":{"s":[[4,10]]}}"#,
         ] {

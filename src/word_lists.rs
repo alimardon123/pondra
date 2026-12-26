@@ -30,7 +30,7 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Operator;
-use datafusion::object_store::ObjectStore;
+use datafusion::object_store::{path::Path, ObjectStore};
 use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, LikeExpr, Literal};
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
@@ -246,7 +246,7 @@ impl Shared {
 fn config(scan: &Arc<dyn ExecutionPlan>) -> Option<&FileScanConfig> { scan.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref() }
 
 /// The rows of `file` that `ask` leaves, as its lists say, and the format that reads them (`TableFileFormat::words`). None: the file is
-/// read as it is. The common words are asked first, one short read: where they alone leave most rows, the lists aren't read.
+/// read as it is. The common words are asked first, one short read, then two of the lists: where either leaves most rows, the others aren't read.
 async fn lists(ask: &Arc<Ask>, scan: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskContext>, file: &PartitionedFile, read: &Count) -> Option<Kept> {
     let exec = scan.downcast_ref::<DataSourceExec>()?;
     let store = ctx.runtime_env().object_store(&config(scan)?.object_store_url).ok()?;
@@ -263,51 +263,101 @@ async fn lists(ask: &Arc<Ask>, scan: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskCont
         }
     }
     let (format, rows) = listed.first().map(|(_, format, l)| (*format, l.rows))?;
-    let every = || Some(Kept { format, rows, ranges: vec![0..rows] });
-    for common in [true, false] {
-        // (every row, for a word of a column the file has no lists of)
-        let mut found: Vec<Vec<Range<usize>>> = ask.words.iter().map(|_| vec![0..rows]).collect();
-        for (column, _, l) in &listed {
-            let places = if common { &l.common } else { &l.segments };
-            read.add(places.iter().map(|p| (p.end - p.start) as usize).sum());
-            let bytes = store.get_ranges(&file.object_meta.location, places).await.ok()?;
-            for (i, ranges) in held(ask, column, bytes, rows).await? {
-                found[i] = ranges;
-            }
-        }
-        let ranges = ask.how.rows(rows, &|i| found[i].clone());
-        if most(covered(&ranges), rows) {
-            return every();
-        }
-        if !common {
-            return Some(Kept { format, rows, ranges });
+    let whole = Some(Kept { format, rows, ranges: vec![0..rows] });
+    let mut columns: Vec<Lists> = listed.iter().map(|(name, _, l)| Lists::of(ask, name, l.clone())).collect();
+    // (every row, for a word of a column the file has no lists of)
+    let mut found: Vec<Vec<Range<usize>>> = ask.words.iter().map(|_| vec![0..rows]).collect();
+    let left = |found: &[Vec<Range<usize>>]| ask.how.rows(rows, &|i| found[i].clone());
+    for c in &columns {
+        c.common(ask, store.as_ref(), &file.object_meta.location, read).await?.into_iter().for_each(|(i, ranges)| found[i] = ranges);
+    }
+    if most(covered(&left(&found)), rows) {
+        return whole;
+    }
+    // (then two of each column's lists, its first and its last: a text that most rows of both have, each in a word of its own, isn't worth the others)
+    for c in &mut columns {
+        c.ask(ask, store.as_ref(), &file.object_meta.location, &[0, c.listed.segments.len() - 1], read).await?;
+        for (n, i) in c.words.iter().enumerate() {
+            let (kept, of) = c.said.iter().flatten().fold((0, 0), |(kept, of), s| (kept + covered(&s.words[n]), of + s.rows));
+            found[*i] = if most(kept, of) { vec![0..rows] } else { vec![] };
         }
     }
-    None
+    if most(covered(&left(&found)), rows) {
+        return whole;
+    }
+    for c in &mut columns {
+        c.ask(ask, store.as_ref(), &file.object_meta.location, &(0..c.listed.segments.len()).collect::<Vec<_>>(), read).await?;
+        together(&c.words, c.said.iter().flatten(), rows)?.into_iter().for_each(|(i, ranges)| found[i] = ranges);
+    }
+    let ranges = left(&found);
+    if most(covered(&ranges), rows) { whole } else { Some(Kept { format, rows, ranges }) }
+}
+
+/// What a segment says: its rows, and those that each word asked of its column may be in.
+struct Said {
+    rows: usize,
+    words: Vec<Vec<Range<usize>>>,
+}
+
+/// A column's lists in a file as they are asked: which of the ask's words are its (by their places), and what each segment said, once read.
+struct Lists {
+    words: Vec<usize>,
+    listed: Listed,
+    said: Vec<Option<Said>>,
 }
 
 /// Segments of a file decoded at once: one of a big file's holds tens of MB.
 const DECODED: usize = 4;
 
-/// The rows that each of `ask`'s words of `column` (by its place) may be in, as `segments` say, of a file of `rows` rows. None: one is
-/// damaged, or they don't say of every row, so they say nothing.
-async fn held(ask: &Arc<Ask>, column: &str, segments: Vec<bytes::Bytes>, rows: usize) -> Option<Vec<(usize, Vec<Range<usize>>)>> {
-    let words: Vec<usize> = (0..ask.words.len()).filter(|i| ask.words[*i].column == column).collect();
-    let read = segments.into_iter().map(|b| {
-        let (ask, words) = (ask.clone(), words.clone());
-        tokio::task::spawn_blocking(move || {
-            let segment = Segment::of(&b)?;
-            anyhow::Ok((segment.rows(), words.iter().map(|i| segment.may(&ask.words[*i].needle)).collect::<Vec<_>>()))
-        })
-    });
-    let mut read = futures::stream::iter(read).buffered(DECODED);
-    let (mut out, mut at): (Vec<_>, _) = (words.iter().map(|i| (*i, vec![])).collect(), 0);
-    while let Some(segment) = read.next().await {
-        let (n, found) = segment.ok()?.ok()?;
-        for ((_, all), ranges) in out.iter_mut().zip(found) {
-            all.extend(ranges.into_iter().map(|r| r.start + at..r.end + at));
+impl Lists {
+    fn of(ask: &Ask, name: &str, listed: Listed) -> Lists {
+        let words = (0..ask.words.len()).filter(|i| ask.words[*i].column == name).collect();
+        Lists { words, said: listed.segments.iter().map(|_| None).collect(), listed }
+    }
+
+    /// What the file's common words say of each word: some of the rows it is in, maybe not all. (They lie one after another: one short read.)
+    async fn common(&self, ask: &Ask, store: &dyn ObjectStore, path: &Path, read: &Count) -> Option<Vec<(usize, Vec<Range<usize>>)>> {
+        let places = &self.listed.common;
+        let from = places.first()?.start;
+        let bytes = store.get_ranges(path, &[from..places.last()?.end]).await.ok()?.pop()?;
+        read.add(bytes.len());
+        let said: Vec<Said> = places.iter().map(|p| said(ask, &self.words, &bytes[(p.start - from) as usize..(p.end - from) as usize])).collect::<Option<_>>()?;
+        together(&self.words, said.iter(), self.listed.rows)
+    }
+
+    /// Reads the segments `at` that aren't read yet. None: one is damaged, or can't be read.
+    async fn ask(&mut self, ask: &Arc<Ask>, store: &dyn ObjectStore, path: &Path, at: &[usize], read: &Count) -> Option<()> {
+        let mut at: Vec<usize> = at.iter().copied().filter(|i| self.said[*i].is_none()).collect();
+        at.dedup(); // (a file's one segment is its first and its last)
+        let places: Vec<Range<u64>> = at.iter().map(|i| self.listed.segments[*i].clone()).collect();
+        let bytes = store.get_ranges(path, &places).await.ok()?;
+        read.add(bytes.iter().map(|b| b.len()).sum());
+        let decoded = bytes.into_iter().map(|b| {
+            let (ask, words) = (ask.clone(), self.words.clone());
+            tokio::task::spawn_blocking(move || said(&ask, &words, &b))
+        });
+        let mut decoded = futures::stream::iter(decoded).buffered(DECODED);
+        for i in at {
+            self.said[i] = Some(decoded.next().await?.ok()??);
         }
-        at += n;
+        Some(())
+    }
+}
+
+/// What the segment `bytes` says of `ask`'s words `words`. None: it is damaged.
+fn said(ask: &Ask, words: &[usize], bytes: &[u8]) -> Option<Said> {
+    let segment = Segment::of(bytes).ok()?;
+    Some(Said { rows: segment.rows(), words: words.iter().map(|i| segment.may(&ask.words[*i].needle)).collect() })
+}
+
+/// The rows of the file that each of `words` may be in, as all its segments say. None: they don't say of every row (`rows`), so they say nothing.
+fn together<'a>(words: &[usize], said: impl Iterator<Item = &'a Said>, rows: usize) -> Option<Vec<(usize, Vec<Range<usize>>)>> {
+    let (mut out, mut at): (Vec<_>, _) = (words.iter().map(|i| (*i, vec![])).collect(), 0);
+    for s in said {
+        for ((_, all), ranges) in out.iter_mut().zip(&s.words) {
+            all.extend(ranges.iter().map(|r| r.start + at..r.end + at));
+        }
+        at += s.rows;
     }
     (at == rows).then(|| out.into_iter().map(|(i, ranges)| (i, either(&ranges, &[]))).collect())
 }

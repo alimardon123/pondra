@@ -16454,7 +16454,7 @@ mod tests {
             run_sql(&app, &node, "INSERT INTO cw SELECT value, 'lorem ' || md5(value::TEXT) FROM range(1, 100001)").await.unwrap();
             app.tier_all(0).await.unwrap();
             let mut read = vec![];
-            for (word, some) in [("lorem", false), ("8f14e45fceea167a5a36dedd4bea2543", true)] {
+            for (word, some) in [("lorem", false), ("8f14e45fceea167a5a36dedd4bea2543", true)] { // (md5 of 7)
                 cold(&app).await;
                 let told = analyzed(&app, &node, 1, &format!("SELECT count(*) FROM cw WHERE c LIKE '%{word}%'")).await;
                 assert_eq!(metric(&told, "word_lists_rows_skipped=") > 0, some, "{word}: {told}");
