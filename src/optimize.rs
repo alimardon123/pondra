@@ -4711,10 +4711,10 @@ mod tests {
             }
             assert!(answers[0].lines().count() > 20 && answers.iter().all(|a| *a == answers[0]), "{answers:?}");
         }
-        for mark in [crate::frugal::mark, crate::frugal::mark_once] {
-            let mut state = ctx.state();
-            mark(state.config_mut().options_mut());
-            assert!(!plan_text(&datafusion::prelude::SessionContext::new_with_state(state), &by("few", "rank")).await.contains("PartitionedTopKExec"));
+        let frugal = datafusion::prelude::SessionContext::new_with_state(ctx.state());
+        crate::query::frugal(&frugal);
+        for ctx in [frugal, crate::query::once(datafusion::prelude::SessionContext::new_with_state(ctx.state()))] {
+            assert!(!plan_text(&ctx, &by("few", "rank")).await.contains("PartitionedTopKExec"));
         }
     }
 

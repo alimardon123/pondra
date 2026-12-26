@@ -3572,6 +3572,13 @@ pub fn frugal(ctx: &SessionContext) {
     crate::frugal::mark(o);
 }
 
+/// A session whose statement doesn't go through [`frugally`]: a change's rows, a COPY's to a topic. Nothing runs it again when it is
+/// refused memory, so each of its steps is one that spills (`frugal::runs_again`).
+pub fn once(ctx: SessionContext) -> SessionContext {
+    crate::frugal::mark_once(ctx.state_ref().write().config_mut().options_mut());
+    ctx
+}
+
 /// Whether `ctx` is a frugal retry's session (`frugally` made it), for a caller that must know it is the second try.
 pub fn retrying(ctx: &SessionContext) -> bool {
     let state = ctx.state_ref();
