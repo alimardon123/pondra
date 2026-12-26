@@ -25,6 +25,8 @@ worked out over the rows) answers it, in every door, format and transaction, and
 3. **The answer's columns keep their names.** A column by its own name; one renamed in the step by an alias; anything else is headed by its text, so where
    that text would change, the statement is planned.
 4. **It is looked at once a form.** A text that differs only in its values takes the lookup worked out for the first.
+5. **It asks rights for the whole table.** Which of the columns that a step names need them is the plan's to say. The one SELECT
+   has lost those columns, so a reader of only some of the table's columns or rows gets the plan, which refuses or answers.
 
 ## What it gives
 

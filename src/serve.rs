@@ -267,6 +267,7 @@ pub struct Asked {
     pub key: Vec<Vec<Said>>,
     rest: Vec<(String, Asks)>,
     made: bool, // (it casts a value or works one out, `CAST('5' AS INT)`, `-5`: each text's own to look at, `slots`)
+    steps: bool, // (its statement was written in steps, which may name columns it doesn't return: `readable`)
 }
 
 /// What a condition asks of a column: to hold no value (`false`: to hold one), any of these, or one that compares so with this.
@@ -321,7 +322,7 @@ impl Asked {
             Asks::Any(said) => Asks::Any(each(c, said)?),
             Asks::Than(op, _) => Asks::Than(*op, each(c, a.said())?.pop()?),
         }))).collect::<Option<_>>()?;
-        Some(Asked { key, rest, made: self.made })
+        Some(Asked { key, rest, made: self.made, steps: self.steps })
     }
 
     /// Which literal of `lits` holds each of its values (`said`; a boolean is a word of the text, no literal), when each is
@@ -595,8 +596,9 @@ impl Point {
         self.names.iter().chain(key).chain(self.asked.rest.iter().map(|(c, _)| c)).chain(self.order.iter().map(|o| &o.col)).map(String::as_str)
     }
 
-    /// Whether `scope` may read its key and every column it names.
-    fn readable(&self, scope: &crate::rights::Scope) -> bool { scope.reads(&self.table, self.meta.key.iter().map(String::as_str).chain(self.named())) }
+    /// Whether `scope` may read its key and every column it names, or, where steps were put together into it, all of its table: a plan
+    /// of the steps says which of the columns that they name need them.
+    fn readable(&self, scope: &crate::rights::Scope) -> bool { if self.asked.steps { scope.reads_all(&self.table) } else { scope.reads(&self.table, self.meta.key.iter().map(String::as_str).chain(self.named())) } }
 
     /// Is it a point by another column than a key (`point_of`): a condition that names no key, or not all of them, which
     /// `serve::by_column` answers and no key lookup does.
@@ -908,14 +910,21 @@ impl crate::lake_state::LakeState for TailKeys {
 /// `sql` as a statement answered without a plan, if it is one: a point (`point_read`), a join by key (`joined`), or one worked out over the
 /// rows of either (`worked`). Nothing but these parts: the statement must print back as exactly them.
 pub(crate) async fn plan_of(lake: &Lake, sql: &str) -> Result<Option<Plan>> {
-    use datafusion::sql::sqlparser::ast::*;
     if !reads(sql) || !sql.to_lowercase().contains(" where ") {
         return Ok(None); // (most statements: no parse)
     }
     let Ok(mut stmts) = crate::parsed::generic(sql) else { return Ok(None) }; // (the statement's looks parsed it already: `parsed.rs`)
     let (Some(stmt), true) = (stmts.pop(), stmts.is_empty()) else { return Ok(None) };
-    let stmt = steps::merged(&stmt).unwrap_or(stmt);
-    let Statement::Query(q) = &stmt else { return Ok(None) };
+    match steps::merged(&stmt) {
+        Some(one) => Ok(plan_of_one(lake, &one).await?.map(|p| p.with(Asked { steps: true, ..p.first().asked.clone() }))),
+        None => plan_of_one(lake, &stmt).await,
+    }
+}
+
+/// `plan_of` of a statement with no steps.
+async fn plan_of_one(lake: &Lake, stmt: &datafusion::sql::sqlparser::ast::Statement) -> Result<Option<Plan>> {
+    use datafusion::sql::sqlparser::ast::*;
+    let Statement::Query(q) = stmt else { return Ok(None) };
     let SetExpr::Select(s) = q.body.as_ref() else { return Ok(None) };
     let ([from, more @ ..], Some(filter)) = (s.from.as_slice(), &s.selection) else { return Ok(None) };
     if !from.joins.iter().all(|j| joined::taken(j).is_some()) || more.iter().any(|t| !t.joins.is_empty()) {
@@ -954,7 +963,7 @@ pub(crate) async fn plan_of(lake: &Lake, sql: &str) -> Result<Option<Plan>> {
         }
     }
     for way in &ways {
-        if let Some(w) = worked::Worked::of(way, &stmt)? {
+        if let Some(w) = worked::Worked::of(way, stmt)? {
             return Ok(Some(Plan::Worked(Arc::new(w))));
         }
     }
@@ -1281,7 +1290,7 @@ fn point_asked(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlp
     let (mut key, mut rest, made) = conditions(meta, from, filter)?;
     if meta.key.iter().all(|k| key.contains_key(k)) {
         let key = meta.key.iter().map(|k| key.remove(k)).collect::<Option<_>>()?;
-        return Some(Asked { key, rest, made });
+        return Some(Asked { key, rest, made, steps: false });
     }
     for k in &meta.key {
         if let Some(values) = key.remove(k) {
@@ -1291,7 +1300,7 @@ fn point_asked(meta: &TableMeta, from: &[String], filter: &datafusion::sql::sqlp
             rest.push((k.clone(), Asks::Any(values)));
         }
     }
-    rest.iter().any(|(_, a)| matches!(a, Asks::Any(_))).then(|| Asked { key: vec![], rest, made })
+    rest.iter().any(|(_, a)| matches!(a, Asks::Any(_))).then(|| Asked { key: vec![], rest, made, steps: false })
 }
 
 /// What `filter` asks of the relation called `from` (`column`): `<key> = <value> [AND …]`, a key column once, in the spellings
@@ -2304,7 +2313,7 @@ mod tests {
         assert!(full - empty <= 100_000 * 24 * 3, "not wildly more: {full}");
 
         let meta = { let mut entry = TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Utf8".into())]); entry.key = vec!["b".into()]; Arc::new(entry) };
-        let p = |b: &str| Point::new("t".into(), meta.clone(), vec!["a".into(), "b".into()], vec!["a".into(), "b".into()], Asked { key: vec![vec![Said::Is(b.into())]], rest: vec![], made: false }, vec![]).unwrap();
+        let p = |b: &str| Point::new("t".into(), meta.clone(), vec!["a".into(), "b".into()], vec!["a".into(), "b".into()], Asked { key: vec![vec![Said::Is(b.into())]], rest: vec![], made: false, steps: false }, vec![]).unwrap();
         assert_eq!(p(&"x".repeat(1000)).bytes() - p("").bytes(), 1000, "its key's text");
         assert!(p("").bytes() < 1024, "its table's columns aren't its own");
     }

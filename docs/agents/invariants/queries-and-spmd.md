@@ -399,5 +399,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 644. **A lookup in steps is the one SELECT it is** (`serve::steps`, ADR-165): a WITH's steps and a query in FROM go into the statement that reads
    them only where each is columns of rows that meet a condition, read once, and nothing else is in its text. The names outside are the
    step's, not its table's: `WITH a AS (SELECT id AS v, v AS id FROM kv) SELECT v FROM a` is the id. The answer's columns are headed as before,
-   and what isn't sure is planned. `steps_are_written_into_one_select`, `a_lookup_in_steps_answers_as_its_plan_does`,
+   and what isn't sure is planned, for a reader of only some of the table's columns or rows too (`Asked::steps`).
+   `steps_are_written_into_one_select`, `a_lookup_in_steps_answers_as_its_plan_does`,
    `tests/forms/lookups_in_steps.slt`.

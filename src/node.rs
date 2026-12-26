@@ -3062,6 +3062,23 @@ mod tests {
                     assert_eq!(said_as(format, &app, "steps", sql).await.0, said_as(format, &app, "steps", &planned).await.0, "{sql}");
                 }
             }
+            // (one who may read some columns: which of a step's columns are asked rights for is the plan's to say, so a plan it is)
+            for sql in ["CREATE USER bob PASSWORD 'bob-password-1'", "GRANT SELECT (id, v) ON kv TO bob"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let bob = crate::users::principal(&app.lake, "bob").await.unwrap();
+            for (sql, with_no_plan) in [
+                ("SELECT v FROM kv WHERE id = 1", true),
+                ("SELECT v FROM (SELECT * FROM kv WHERE id = 1) q", false),
+                ("SELECT v FROM (SELECT v, g FROM kv WHERE id = 1) q", false),
+                ("SELECT count(*) AS n FROM kv WHERE v = 'one'", true),
+                ("SELECT count(*) AS n FROM (SELECT v, g FROM kv WHERE v = 'one') q", false),
+            ] {
+                assert_eq!(crate::serve::found(&app.lake, sql, &bob.scope).await.unwrap().is_some(), with_no_plan, "{sql}");
+                assert!(crate::serve::found(&app.lake, sql, &node.scope).await.unwrap().is_some(), "{sql}");
+            }
+            let refused = run_sql(&app, &bob, "SELECT g FROM (SELECT v, g FROM kv WHERE id = 1) q").await.unwrap_err();
+            assert_eq!(crate::codes::of(&refused), "42501", "{refused:#}");
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
         }

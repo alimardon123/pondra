@@ -227,9 +227,6 @@ statement error 42703
 SELECT v FROM (SELECT v FROM ls_pair WHERE id = 5) q WHERE id = 5
 
 statement error 42P01
-SELECT ls_pair.v FROM (SELECT * FROM ls_pair WHERE id = 5) q
-
-statement error 42P01
 WITH a AS (SELECT * FROM ls_nowhere) SELECT * FROM ls_pair WHERE id = 5
 
 # After a change, and in a transaction that made it

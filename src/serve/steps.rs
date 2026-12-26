@@ -185,7 +185,7 @@ impl Columns {
     fn names(&self, n: &ObjectName) -> bool { matches!(n.0.as_slice(), [p] if p.as_ident().map(ident) == self.called && self.called.is_some()) }
 
     /// Puts the column of what the step reads in the place of each of the step's that `of` names. None: it names something else, or holds a query.
-    fn put<V: VisitMut>(&self, of: &mut V) -> Option<()> { of.visit(&mut Put(self)).is_continue().then_some(()) }
+    fn put<V: VisitMut>(&self, of: &mut V) -> Option<()> { crate::walk::visit_mut(of, &mut Put(self)).is_continue().then_some(()) }
 
     fn column(&self, c: &Ident) -> Option<Expr> {
         let name = ident(c);
