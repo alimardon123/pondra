@@ -1,3 +1,6 @@
 # Text files are checked out with \n on every OS, Windows too (its Git turns them to \r\n by
 # default): the packages made on each platform are the same, and shell scripts run in Git Bash.
 * text=auto eol=lf
+# Two branches that each add a line to one of these tables of ADRs keep both.
+docs/README.md merge=union
+site/src/content/docs/concepts/design-notes.mdx merge=union

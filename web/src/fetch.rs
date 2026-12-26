@@ -335,7 +335,7 @@ fn generic(text: String) -> Error {
     Error::Generic { store: "web", source: text.into() }
 }
 
-/// A request that failed: the words the core's codes read (`codes.rs` maps "error sending request" to 58030).
+/// A request that failed: the words the core reads (`codes.rs` maps "error sending request", `store_says.rs` tells it).
 fn transport(url: &Url, e: &str) -> Error {
     generic(format!("error sending request for url ({url}): {e}"))
 }
