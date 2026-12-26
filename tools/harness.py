@@ -23399,21 +23399,21 @@ def waits():
     passed_over = [c.execute(skips).fetchall() for c in (c2, pg(pgb))]
     c1.execute("ROLLBACK")
     checks["SELECT … FOR UPDATE SKIP LOCKED passes over a row another transaction holds, on the leader and through a follower"] = passed_over == [[(19,)]] * 2
-    q("CREATE TABLE jobs (id BIGINT PRIMARY KEY, state TEXT DEFAULT 'new', tries INT DEFAULT 0)")
-    q("INSERT INTO jobs (id) SELECT value FROM range(1, 121)")
+    q("CREATE TABLE queued (id BIGINT PRIMARY KEY, state TEXT DEFAULT 'new', tries INT DEFAULT 0)")
+    q("INSERT INTO queued (id) SELECT value FROM range(1, 121)")
     took = []
 
     def works(port):
         c = pg(port)
-        while got := c.execute("WITH next AS MATERIALIZED (SELECT id FROM jobs WHERE state = %s ORDER BY id LIMIT 4 FOR UPDATE SKIP LOCKED) "
-                               "UPDATE jobs AS j SET state = 'on', tries = j.tries + 1 FROM next WHERE j.id = next.id RETURNING j.id", ("new",)).fetchall():
+        while got := c.execute("WITH next AS MATERIALIZED (SELECT id FROM queued WHERE state = %s ORDER BY id LIMIT 4 FOR UPDATE SKIP LOCKED) "
+                               "UPDATE queued AS j SET state = 'on', tries = j.tries + 1 FROM next WHERE j.id = next.id RETURNING j.id", ("new",)).fetchall():
             took.extend(r[0] for r in got)
     crew = [threading.Thread(target=works, args=(port,)) for port in (pga, pgb) * 3]
     for th in crew:
         th.start()
     for th in crew:
         th.join()
-    left = q("SELECT state, tries, count(*) AS n FROM jobs GROUP BY state, tries")
+    left = q("SELECT state, tries, count(*) AS n FROM queued GROUP BY state, tries")
     info["jobs taken"], info["jobs left"] = len(took), left
     checks["a queue's workers on both nodes take each of 120 jobs once (WITH … FOR UPDATE SKIP LOCKED, then UPDATE … RETURNING)"] = \
         sorted(took) == list(range(1, 121)) and left == [{"state": "on", "tries": 1, "n": 120}]
