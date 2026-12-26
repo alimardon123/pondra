@@ -253,6 +253,8 @@ def child_second():
         b.sql(f"ATTACH '{os.path.join(scratch, 'attached')}' AS attached")  # (and one a statement makes)
         memory = pondra.connect(attach=f"shop={os.path.join(scratch, 'other')}")  # (a second lake in memory: beside it too)
         memory_one = memory.sql("SELECT id AS one FROM shop.o").rows()[0]["one"]  # (and it reads the lake it was opened with)
+        other.sql("INSERT INTO o VALUES (2)")
+        memory_then = wait_until(lambda: memory.sql("SELECT count(*) AS n FROM shop.o").rows()[0]["n"] == 2)  # (and what that lake's node commits after)
         beside = [getattr(other, "process", None) is not None, getattr(memory, "process", None) is not None]
         # (a setting is never dropped unsaid: for a node beside, or for a lake that is open with others)
         refused = [refusal(os.path.join(scratch, "misspelt"), memory_gbb=2), refusal(lake, memory_gb=2)]
@@ -267,7 +269,7 @@ def child_second():
             pondra.local(os.path.join(scratch, "third")).close()
         warned = sorted(str(w.message).split(" goes")[0].split()[-1] for w in caught if issubclass(w.category, DeprecationWarning))
         url = pondra.connect("http://127.0.0.1:9")  # (a URL: a connection, nothing started)
-        return {"open_to_others": open_to_others(scratch), "shared": shared, "apart": apart, "left": left, "other_rows": other_rows, "memory_one": memory_one,
+        return {"open_to_others": open_to_others(scratch), "shared": shared, "apart": apart, "left": left, "other_rows": other_rows, "memory_one": memory_one, "memory_then": memory_then,
                 "beside": beside, "again_here": again_here, "warned": warned, "refused": refused, "url": [url.url, getattr(url, "_handle", None)]}
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -594,6 +596,7 @@ def judge_quiet(f):
 def judge_second(f):
     yield f["shared"] and f["apart"], f"the same lake connected twice: one node ({f['shared']}), each connection's session its own ({f['apart']})"
     yield f["left"] == 2, f"one of them closed, the other still answers: {f['left']} rows (2)"
+    yield f["memory_then"] is not None, f"a lake attached as a node starts shows what its own node commits after: {'within ' + format(f['memory_then'], '.1f') + ' s' if f['memory_then'] is not None else 'never'}"
     yield f["beside"] == [True, True] and f["other_rows"] == 1 and f["memory_one"] == 1, \
         f"another lake and another memory lake while it is open: a node beside this process each {f['beside']}, answering"
     yield f["again_here"] == 2, f"its last connection closed, the lake connected again opens here: {f['again_here']} rows (2)"
@@ -625,7 +628,7 @@ def judge_buckets(f):
     said, secs, asked = f["open"]
     yield said == 6 and secs < 5 and asked == [["open", False]], f"with no keys here, a public bucket is read unsigned: {said} in {secs:.1f} s, asked {asked}"
     said, secs, asked = f["shut"]
-    plain = "answered 403 Forbidden (InvalidAccessKeyId): The key you provided does not exist." in str(said) and "<" not in str(said)
+    plain = "answered 403 Forbidden" in str(said) and "<" not in str(said)  # (what a HEAD answers has no words)
     yield plain and secs < 5 and asked == [["shut", False]], f"and any other refuses at once, in words: {said} in {secs:.1f} s"
     said, secs, asked = f["keys"]
     yield said == 6 and asked == [["shut", True]], f"keys set after that are used by the same connection: {said}, asked {asked}"
