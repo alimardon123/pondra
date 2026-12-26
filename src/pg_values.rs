@@ -63,7 +63,11 @@ fn integer(t: &Type, raw: &[u8], binary: bool) -> anyhow::Result<i64> {
         return Ok(n); // (nearly every one: no text is made of it)
     }
     let text = utf8(raw)?;
-    let digits = text.trim().trim_start_matches(['+', '-']);
+    let read = crate::radix::written(&text, false); // (`0x1F`, `1_000`)
+    if let Some(n) = read.trim().parse().ok().filter(within) {
+        return Ok(n);
+    }
+    let digits = read.trim().trim_start_matches(['+', '-']);
     Err(match !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
         true => crate::codes::coded("22003", format!("value \"{text}\" is out of range for type {name}")),
         false => crate::codes::coded("22P02", format!("invalid input syntax for type {name}: \"{text}\"")),
@@ -360,7 +364,7 @@ enum Read {
 fn read(t: &Type, text: &str) -> anyhow::Result<Read> {
     let bad = |what: &str, code: &'static str| crate::codes::coded(code, format!("invalid input syntax for type {what}: \"{text}\""));
     Ok(match *t {
-        Type::NUMERIC => Read::Sql(sql_number(text).ok_or_else(|| bad("numeric", "22P02"))?),
+        Type::NUMERIC => Read::Sql(sql_number(crate::radix::written(text, true).trim()).ok_or_else(|| bad("numeric", "22P02"))?),
         Type::UNKNOWN => sql_number(text).map_or_else(|| Read::Text(text.to_string()), Read::Sql), // (a number bare, anything else a text)
         Type::BYTEA => Read::Sql(pg_bytea::sql(&pg_bytea::parse(text).map_err(|e| crate::codes::coded(e.code, e.message))?)),
         Type::DATE => Read::Sql(format!("DATE '{}'", date_of(text).ok_or_else(|| bad("date", "22007"))?.format("%Y-%m-%d"))),
@@ -780,6 +784,7 @@ mod tests {
         assert_eq!(lit(Type::NUMERIC, ".5"), "0.5");
         assert_eq!(lit(Type::NUMERIC, "000.50"), "0.50");
         assert_eq!(lit(Type::NUMERIC, "1; DROP TABLE t"), "ERR 22P02: invalid input syntax for type numeric: \"1; DROP TABLE t\"");
+        assert_eq!((lit(Type::NUMERIC, " 1.010 "), lit(Type::NUMERIC, "1_000.5_5"), lit(Type::NUMERIC, "0x1F")), ("1.010".into(), "1000.55".into(), "31".into())); // (as a quoted one is read)
         assert!(lit(Type::NUMERIC, "NaN").starts_with("ERR 22P02"));
         assert!(lit(Type::NUMERIC, "Infinity").starts_with("ERR 22P02"));
         assert!(lit(Type::NUMERIC, "1.2.3").starts_with("ERR 22P02"));
@@ -1003,6 +1008,7 @@ mod tests {
     fn an_integer_or_a_boolean_is_its_own_and_refused_in_postgres_words() {
         assert_eq!((lit(Type::INT2, "-7"), lit(Type::INT4, " 7 "), lit(Type::INT8, "+7"), lit(Type::OID, "4294967295")), ("-7".into(), "7".into(), "7".into(), "4294967295".into()));
         assert_eq!(lit(Type::INT2, "32768"), "ERR 22003: value \"32768\" is out of range for type smallint");
+        assert_eq!((lit(Type::INT4, "0x1F"), lit(Type::INT8, " -0b10 "), lit(Type::INT2, "1_000")), ("31".into(), "-2".into(), "1000".into())); // (as a quoted one is read)
         assert_eq!(lit(Type::INT4, "-2147483649"), "ERR 22003: value \"-2147483649\" is out of range for type integer");
         assert_eq!(lit(Type::INT8, "9223372036854775808"), "ERR 22003: value \"9223372036854775808\" is out of range for type bigint");
         assert_eq!(lit(Type::INT4, "1.5"), "ERR 22P02: invalid input syntax for type integer: \"1.5\"");

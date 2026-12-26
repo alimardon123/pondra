@@ -135,6 +135,7 @@ python3 tools/files_s3_check.py                # files in a real bucket (R2): a 
 python3 tools/slt_check.py --slt <datafusion>/datafusion/sqllogictest/test_files [--nodes 3]   # DataFusion's sqllogictest: pass rate, failures grouped (D1)
 python3 tools/frames_check.py                  # pondra.frame == Polars (26 pipelines); one question asked 10 ways; a sort kept through steps
 python3 tools/js_frames_check.py --bin target/release/pondra   # JavaScript's frames == Python's (the same SQL text and rows), its reads and writes, and the client's calls next to Python's
+python3 tools/statements_check.py               # each statement's method: Python's text == JavaScript's, a node takes it, and none is without a method or a reason
 ~/venv-spark/bin/python tools/spark_check.py   # pondra.spark == PySpark 4.0.1 (55 pipelines, files and UDFs among them: values and column names)
 python3 tools/bench/tpch_frames.py --data ~/tpch/sf1-bench   # TPC-H: SQL == frames == PySpark code, 22 of 22
 python3 tools/bench/nexmark.py [--events 4000000] [--alone] # Nexmark's 20 queries: Pondra (== DuckDB) and Flink 2.3 (venv-flink)

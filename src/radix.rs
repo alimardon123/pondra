@@ -57,7 +57,7 @@ fn grouped_decimal(text: &str) -> bool {
 /// A text as the decimal number it writes, for a cast to read. To an integer (`for_decimal` false): `0x1F` and ` -0x10 ` as `31`
 /// and `-16`, `1_000` as `1000`. To a DECIMAL also a decimal's digits with underscores between them (`1_000.5_5` as `1000.55`), and
 /// an exponent (`2.5e-3` as `0.0025`). Any other text is as it is (the cast reads it, or refuses it).
-fn written(s: &str, for_decimal: bool) -> Cow<'_, str> {
+pub(crate) fn written(s: &str, for_decimal: bool) -> Cow<'_, str> {
     if !needs(s, for_decimal) {
         return Cow::Borrowed(s);
     }

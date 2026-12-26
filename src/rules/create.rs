@@ -951,7 +951,7 @@ impl<'a> Words<'a> {
     /// Token `i` as a name: unquoted in lower case, quoted as written.
     pub(crate) fn name(&self, i: usize) -> Option<String> {
         match self.token(i) {
-            Some(datafusion::sql::sqlparser::tokenizer::Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_lowercase()),
+            Some(datafusion::sql::sqlparser::tokenizer::Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_ascii_lowercase()),
             Some(datafusion::sql::sqlparser::tokenizer::Token::Word(w)) => Some(w.value.clone()),
             _ => None,
         }
