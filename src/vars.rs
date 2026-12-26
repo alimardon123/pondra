@@ -247,7 +247,7 @@ pub async fn apply(app: &App, c: Change, scope: &crate::rights::Scope) -> Result
             return Ok(Answer::done(j!({"variable": name, "reset": true})));
         }
         Change::Set { name, value } => {
-            ensure!(!value.is_empty(), "${name} = what? (`${name} = current_date - 1`)");
+            ensure!(!value.is_empty(), crate::codes::coded("42601", format!("${name} = what? (`${name} = current_date - 1`)")));
             let declared = vars(|m| m.get(&name).and_then(|v| v.declared.clone()))?;
             let v = evaluate(app, &value, declared.as_deref().map(Cast::Sql), scope).await.with_context(|| match &declared {
                 Some(t) => format!("${name} is {t}"),
@@ -259,11 +259,11 @@ pub async fn apply(app: &App, c: Change, scope: &crate::rights::Scope) -> Result
         Change::Declare { name, ty, default, parameter } => {
             if let Some(t) = &ty {
                 let known = crate::routines::data_type(t).is_ok_and(|t| !matches!(t, datafusion::sql::sqlparser::ast::DataType::Custom(..)));
-                ensure!(known, "DECLARE ${name} {t}: not a type (DATE, VARCHAR, BIGINT, DECIMAL(10, 2), …)");
+                ensure!(known, crate::codes::coded("42704", format!("DECLARE ${name} {t}: not a type (DATE, VARCHAR, BIGINT, DECIMAL(10, 2), …)")));
             }
-            ensure!(default.as_deref() != Some(""), "DECLARE ${name} = what? (`DECLARE ${name} DATE = current_date - 1`)");
+            ensure!(default.as_deref() != Some(""), crate::codes::coded("42601", format!("DECLARE ${name} = what? (`DECLARE ${name} DATE = current_date - 1`)")));
             let given = take(&name);
-            ensure!(parameter || given.is_none(), "a value was given for ${name}, which this script declares as its own variable: `DECLARE PARAMETER ${name} …` takes one");
+            ensure!(parameter || given.is_none(), crate::codes::coded("42601", format!("a value was given for ${name}, which this script declares as its own variable: `DECLARE PARAMETER ${name} …` takes one")));
             let v = match (given, &default) {
                 (Some(given), _) => {
                     let arrow = match (&ty, &default) {
@@ -278,7 +278,7 @@ pub async fn apply(app: &App, c: Change, scope: &crate::rights::Scope) -> Result
                 (None, None) => match (vars(|m| m.get(&name).cloned())?, &ty) {
                     (Some(v), None) => v,
                     (Some(v), Some(t)) => evaluate(app, &v.sql, Some(Cast::Sql(t)), scope).await.with_context(|| format!("${name}"))?,
-                    (None, _) => bail!("no value for ${name}: DECLARE PARAMETER ${name} has no default, so it must be given (CALL run('…', {name} => …), pondra run … --{name} …, or the bar above the file)"),
+                    (None, _) => bail!(crate::codes::coded("42P02", format!("no value for ${name}: DECLARE PARAMETER ${name} has no default, so it must be given (CALL run('…', {name} => …), pondra run … --{name} …, or the bar above the file)"))),
                 },
             };
             (name, Var { declared: ty, ..v })
@@ -304,7 +304,7 @@ async fn evaluate(app: &App, expr: &str, cast: Option<Cast<'_>>, scope: &crate::
     let sql = crate::routines::prepare(&app.lake, &format!("SELECT {e} AS v"), &HashMap::new(), &HashMap::new(), scope).await?;
     let rows = answer(app, &sql, scope).await?;
     let row = datafusion::arrow::compute::concat_batches(&rows[0].schema(), &rows)?;
-    ensure!(row.num_rows() == 1, "a variable holds one value: {expr} gave {} rows", row.num_rows());
+    ensure!(row.num_rows() == 1, crate::codes::coded("21000", format!("a variable holds one value: {expr} gave {} rows", row.num_rows())));
     var_of(&row)
 }
 

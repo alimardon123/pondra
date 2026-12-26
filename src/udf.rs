@@ -95,7 +95,7 @@ pub async fn define(lake: &Lake, name: &str, body: &[u8]) -> Result<serde_json::
     if !crate::text::plain(name) {
         return Err(crate::codes::coded("42602", format!("{name}: a function's name is lower-case letters, digits and _")));
     }
-    let udf: Udf = serde_json::from_slice(body).map_err(|e| anyhow::anyhow!("{e}: {{\"flight\": \"http://host:port\", \"args\": [\"Binary\"], \"returns\": \"Utf8\"}}"))?;
+    let udf: Udf = crate::codes::body(body, r#"{"flight": "http://host:port", "args": ["Binary"], "returns": "Utf8"}"#)?;
     for t in udf.args.iter().chain([&udf.returns]) {
         crate::answer::dtype(t)?;
     }

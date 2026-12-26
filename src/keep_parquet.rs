@@ -1,20 +1,22 @@
 //! A Parquet file kept as it was written (designs/l2-load-keeps-parquet.md, K1): its row groups' column chunks are
 //! copied, undecoded, into files of ours, which take our footer. A chunk in another codec than ours has each page
-//! recompressed in ours (`squeeze`): its values, levels, encodings and dictionary stay as the source wrote them, and the
-//! kept file is in the one codec the lake's files are: every engine reading the table reads it (Trino can't read an
-//! LZ4_RAW chunk), and it reads as a written file does (a Snappy chunk decoded slower than an LZ4 one: TPC-H from files ran
-//! 22% slower, when LZ4 was ours). On a page and in memory a Snappy chunk stays as it is (`Packing`). `plan` cuts a file's row
+//! recompressed in ours (`squeeze`): its values, levels and dictionary stay as the source wrote them, and its encodings too, but
+//! that plain numbers are bit-packed where a written file's would be (`packed`, ADR-129). The kept file is in the one codec the
+//! lake's files are: every engine reading the table reads it (Trino can't read an LZ4_RAW chunk), and it reads as a written file
+//! does (a Snappy chunk decoded slower than an LZ4 one: TPC-H from files ran 22% slower, when LZ4 was ours). On a page and in
+//! memory a Snappy chunk stays as it is (`Packing`). `plan` cuts a file's row
 //! groups into kept files, or says why the file isn't kept (in words; the file is then written as today, and no error
 //! reaches the user). `copy` writes one cut as one file. `keep` does both for a whole file in memory, for the tests.
 
 use crate::adopt::same;
+use crate::file_formats::parquet;
 use crate::text::{CREATED, NAMES, ROW_ID, UPDATED};
 use anyhow::{ensure, Context, Result};
 use bytes::{Buf, Bytes};
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::parquet::arrow::parquet_to_arrow_schema;
-use datafusion::parquet::basic::{ColumnOrder, Compression, Encoding, LogicalType, Repetition, SortOrder, TimeUnit, Type as Physical};
-use datafusion::parquet::data_type::Int64Type;
+use datafusion::parquet::basic::{ColumnOrder, Compression, Encoding, EncodingMask, LogicalType, Repetition, SortOrder, TimeUnit, Type as Physical};
+use datafusion::parquet::data_type::{DataType as Number, Int32Type, Int64Type};
 use datafusion::parquet::schema::types::ColumnPath;
 use datafusion::parquet::column::page::{CompressedPage, Page, PageReader, PageWriter};
 use datafusion::parquet::column::writer::ColumnCloseResult;
@@ -28,7 +30,7 @@ use datafusion::parquet::file::serialized_reader::SerializedPageReader;
 use datafusion::parquet::file::statistics::Statistics;
 use datafusion::parquet::file::page_index::offset_index::{OffsetIndexMetaData, PageLocation};
 use datafusion::parquet::file::writer::{SerializedFileWriter, SerializedPageWriter, TrackedWrite};
-use datafusion::parquet::schema::types::{ColumnDescPtr, SchemaDescriptor, Type as Node, TypePtr};
+use datafusion::parquet::schema::types::{ColumnDescPtr, ColumnDescriptor, SchemaDescriptor, Type as Node, TypePtr};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -370,10 +372,72 @@ pub(crate) struct Moved {
     data_page: i64,
     dictionary_page: Option<i64>,
     offset_index: Option<OffsetIndexMetaData>,
+    /// Its pages' encodings, where some were changed.
+    encodings: Option<EncodingMask>,
 }
 
-/// One chunk's pages, decompressed and compressed again in the codec of `packing` (`squeezes`), each written as it was otherwise:
-/// its values, levels, encoding, NULL and row counts and statistics as the source has them. The chunk's bytes from
+/// A page of plain numbers with them bit-packed (DELTA_BINARY_PACKED), where a column that begins with them is better held so: a
+/// written file's rule (`packs_page`), asked of a chunk's first such page and kept for the others in `packs`. Any other page as it is.
+/// The levels before the numbers say which rows are NULL, and stay.
+fn packed(page: Page, column: &ColumnDescriptor, packs: &mut Option<bool>) -> Result<Page> {
+    let (buf, levels) = match &page {
+        Page::DataPage { buf, encoding: Encoding::PLAIN, def_level_encoding: Encoding::RLE, .. } if column.max_rep_level() == 0 => {
+            let length = || Some(4 + u32::from_le_bytes(buf.get(..4)?.try_into().ok()?) as usize);
+            (buf, if column.max_def_level() == 0 { Some(0) } else { length() })
+        }
+        Page::DataPageV2 { buf, encoding: Encoding::PLAIN, def_levels_byte_len, rep_levels_byte_len, .. } => (buf, Some((def_levels_byte_len + rep_levels_byte_len) as usize)),
+        _ => return Ok(page),
+    };
+    let Some((levels, plain)) = levels.and_then(|n| buf.split_at_checked(n)).filter(|(_, plain)| !plain.is_empty()) else { return Ok(page) };
+    let numbers = column.physical_type();
+    if !*packs.get_or_insert_with(|| parquet::packs_page(plain, numbers)) {
+        return Ok(page);
+    }
+    let new = match numbers {
+        Physical::INT32 => bits::<Int32Type>(plain.chunks_exact(4).map(|v| i32::from_le_bytes(v.try_into().unwrap())).collect())?,
+        _ => bits::<Int64Type>(plain.chunks_exact(8).map(|v| i64::from_le_bytes(v.try_into().unwrap())).collect())?,
+    };
+    if new.len() >= plain.len() {
+        return Ok(page);
+    }
+    let new = Bytes::from([levels, &new].concat());
+    Ok(match page {
+        Page::DataPage { num_values, def_level_encoding, rep_level_encoding, statistics, .. } => {
+            Page::DataPage { buf: new, num_values, encoding: Encoding::DELTA_BINARY_PACKED, def_level_encoding, rep_level_encoding, statistics }
+        }
+        Page::DataPageV2 { num_values, num_nulls, num_rows, def_levels_byte_len, rep_levels_byte_len, is_compressed, statistics, .. } => {
+            Page::DataPageV2 { buf: new, num_values, encoding: Encoding::DELTA_BINARY_PACKED, num_nulls, num_rows, def_levels_byte_len, rep_levels_byte_len, is_compressed, statistics }
+        }
+        page => page,
+    })
+}
+
+/// `numbers` as a page holds them bit-packed. (Parquet keeps its encoder to itself: a file of one column and one page is written, and the
+/// page read back.)
+fn bits<T: Number>(numbers: Vec<T::T>) -> Result<Bytes> {
+    let column = Node::primitive_type_builder("numbers", T::get_physical_type()).with_repetition(Repetition::REQUIRED).build()?;
+    let root = Node::group_type_builder("page").with_fields(vec![Arc::new(column)]).build()?;
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_encoding(Encoding::DELTA_BINARY_PACKED)
+        .set_statistics_enabled(EnabledStatistics::None)
+        .set_write_batch_size(numbers.len())
+        .set_data_page_size_limit(usize::MAX)
+        .set_data_page_row_count_limit(usize::MAX);
+    let mut file = SerializedFileWriter::new(Vec::with_capacity(numbers.len() * 4), Arc::new(root), Arc::new(props.build()))?;
+    let mut group = file.next_row_group()?;
+    let mut column = group.next_column()?.context("a file's one column")?;
+    column.typed::<T>().write_batch(&numbers, None, None)?;
+    column.close()?;
+    let group = group.close()?;
+    let mut pages = SerializedPageReader::new(Arc::new(Bytes::from(file.into_inner()?)), group.column(0), numbers.len(), None)?;
+    let page = pages.get_next_page()?.context("a column's one page")?;
+    ensure!(page.num_values() as usize == numbers.len(), "a page of {} numbers, not {}", page.num_values(), numbers.len());
+    Ok(page.buffer().clone())
+}
+
+/// One chunk's pages, decompressed and compressed again in the codec of `packing` (`squeezes`), each written as it was otherwise
+/// (plain numbers aside: `packed`): its values, levels, encoding, NULL and row counts and statistics as the source has them. The chunk's bytes from
 /// offset 0, and where its pages are in them; with `indexed`, an offset index of its pages at the new offsets, each
 /// starting at the rows the pages before it hold (its leaf has no repetition: a level a row), not where the source's
 /// says.
@@ -398,10 +462,12 @@ fn squeeze(md: &ParquetMetaData, g: usize, i: usize, src: &ColumnChunkMetaData, 
     };
     let mut pages = SerializedPageReader::new(reader, src, md.row_group(g).num_rows() as usize, None)?;
     let mut sink = TrackedWrite::new(Vec::with_capacity(packing.size(src) as usize + (64 << 10)));
-    let (mut specs, mut levels) = (Vec::new(), Vec::new());
+    let (mut specs, mut levels, mut packs, mut encodings) = (Vec::new(), Vec::new(), None, Vec::new());
     {
         let mut w = SerializedPageWriter::new(&mut sink);
         while let Some(page) = pages.get_next_page()? {
+            let page = packed(page, md.file_metadata().schema_descr().column(i).as_ref(), &mut packs)?;
+            encodings.push(page.encoding());
             let whole = page.buffer().len();
             if !matches!(page, Page::DictionaryPage { .. }) {
                 levels.push(page.num_values() as i64);
@@ -451,6 +517,8 @@ fn squeeze(md: &ParquetMetaData, g: usize, i: usize, src: &ColumnChunkMetaData, 
         data_page: first.offset as i64,
         dictionary_page: specs.first().filter(|(d, _)| *d).map(|(_, s)| s.offset as i64),
         offset_index,
+        // (and the levels', which the source's say)
+        encodings: (packs == Some(true)).then(|| EncodingMask::new_from_encodings(src.encodings().filter(|e| *e == Encoding::RLE).chain(encodings).collect::<Vec<_>>().iter())),
     };
     Ok((bytes, moved))
 }
@@ -522,7 +590,8 @@ fn column_close(md: &ParquetMetaData, g: usize, i: usize, src: &ColumnChunkMetaD
         Some(s) => (nulls_only(s), None),
         None => (None, None),
     };
-    let mut b = ColumnChunkMetaData::builder(ours).set_encodings_mask(*src.encodings_mask()).set_num_values(src.num_values());
+    let changed = moved.as_ref().and_then(|m| m.encodings);
+    let mut b = ColumnChunkMetaData::builder(ours).set_encodings_mask(changed.unwrap_or(*src.encodings_mask())).set_num_values(src.num_values());
     let (offset_index, total) = match moved {
         Some(m) => {
             b = b.set_compression(m.codec).set_total_compressed_size(m.compressed).set_total_uncompressed_size(m.uncompressed).set_data_page_offset(m.data_page).set_dictionary_page_offset(m.dictionary_page);
@@ -540,7 +609,9 @@ fn column_close(md: &ParquetMetaData, g: usize, i: usize, src: &ColumnChunkMetaD
     if let Some(s) = stats {
         b = b.set_statistics(s);
     }
-    if let Some(p) = src.page_encoding_stats() {
+    if changed.is_some() {
+        // (the source counts its pages by the encodings it gave them)
+    } else if let Some(p) = src.page_encoding_stats() {
         b = b.set_page_encoding_stats(p.clone());
     } else if let Some(m) = src.page_encoding_stats_mask() {
         b = b.set_page_encoding_stats_mask(*m);
@@ -716,6 +787,64 @@ mod tests {
                 let (a, b) = (source.row_group(g).column(c).statistics().unwrap(), kept[0].footer.row_group(g).column(c).statistics().unwrap());
                 assert_eq!((a.min_bytes_opt(), a.max_bytes_opt(), a.null_count_opt()), (b.min_bytes_opt(), b.max_bytes_opt(), b.null_count_opt()), "row group {g} column {c}");
             }
+        }
+    }
+
+    /// Another writer's plain numbers come out bit-packed where a written file's would be: keys in order, prices, times and wide
+    /// numbers, with NULLs and without, in both kinds of pages, alone or after a dictionary that was given up. A few values drawn again
+    /// and again, hashes and doubles stay as they are. The rows are the same, read whole or a stretch here and there by the page index,
+    /// and a chunk that stays has the encodings its source had.
+    #[test]
+    fn another_writers_plain_numbers_are_packed() {
+        use datafusion::arrow::array::{Int32Array, TimestampMicrosecondArray};
+        use datafusion::parquet::arrow::arrow_reader::{ArrowReaderOptions, RowSelection, RowSelector};
+        const ROWS: i64 = 50_000;
+        let hash = |v: i64| { let h = (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15); (h ^ h >> 31).wrapping_mul(0xBF58_476D_1CE4_E5B9) as i64 };
+        let drawn = |v: i64, of: u64| ((hash(v) as u64 >> 20) % of) as i64;
+        let long = |f: &dyn Fn(i64) -> Option<i64>| Arc::new(Int64Array::from_iter((0..ROWS).map(f))) as ArrayRef;
+        let columns: Vec<(&str, bool, ArrayRef)> = vec![
+            ("key", true, long(&|v| Some(v * 4 - 77))),
+            ("some", true, long(&|v| (v % 5 != 0).then_some(v))),
+            ("price", true, Arc::new(Decimal128Array::from_iter((0..ROWS).map(|v| (v % 9 != 0).then_some(drawn(v, 10_000_000) as i128 - 900))).with_precision_and_scale(15, 2).unwrap())),
+            ("at", true, Arc::new(TimestampMicrosecondArray::from_iter_values((0..ROWS).map(|v| 1_700_000_000_000_000 + v * 1000 + drawn(v, 5000))))),
+            ("wide", true, Arc::new(Int32Array::from_iter_values((0..ROWS).map(|v| drawn(v, 5_000_000) as i32 - 9)))),
+            ("few", false, long(&|v| Some(drawn(v, 20)))),
+            ("none", false, long(&|_| None)),
+            ("hash", false, long(&|v| Some(hash(v)))),
+            ("real", false, Arc::new(Float64Array::from_iter_values((0..ROWS).map(|v| v as f64)))),
+        ];
+        let batch = RecordBatch::try_from_iter_with_nullable(columns.iter().map(|(name, _, a)| (*name, a.clone(), a.null_count() > 0))).unwrap();
+        for (version, dictionary) in [(WriterVersion::PARQUET_1_0, false), (WriterVersion::PARQUET_1_0, true), (WriterVersion::PARQUET_2_0, false)] {
+            let props = WriterProperties::builder().set_compression(Compression::SNAPPY).set_writer_version(version).set_encoding(Encoding::PLAIN)
+                .set_dictionary_enabled(dictionary).set_dictionary_page_size_limit(20_000).set_data_page_row_count_limit(7000).set_write_batch_size(500)
+                .set_max_row_group_row_count(Some(30_000)).build();
+            let mut w = ArrowWriter::try_new(vec![], batch.schema(), Some(props)).unwrap();
+            w.write(&batch).unwrap();
+            let file = Bytes::from(w.into_inner().unwrap());
+            let (source, kept) = (footer_of(&file), keep(file.clone(), &batch.schema(), &BIG).unwrap().unwrap().remove(0));
+            assert_same_rows(&kept.bytes, &file);
+            let ours = footer_of(&kept.bytes);
+            for (i, (name, packs, _)) in columns.iter().enumerate() {
+                for g in 0..2 {
+                    let (was, now) = (source.row_group(g).column(i), ours.row_group(g).column(i));
+                    let encodings = |c: &ColumnChunkMetaData| c.encodings().collect::<Vec<_>>();
+                    assert_eq!(encodings(now).contains(&Encoding::DELTA_BINARY_PACKED), *packs, "{name}, {version:?}, dictionary {dictionary}: {:?}", encodings(now));
+                    assert!(*packs || encodings(was) == encodings(now), "{name}: {:?}, not {:?}", encodings(now), encodings(was));
+                    assert!(!packs || now.uncompressed_size() < was.uncompressed_size() * 9 / 10, "{name}: {} bytes of {}", now.uncompressed_size(), was.uncompressed_size());
+                    let rows = |md: &ParquetMetaData| md.offset_index().unwrap()[g][i].page_locations.iter().map(|p| p.first_row_index).collect::<Vec<_>>();
+                    assert_eq!(rows(&ours), rows(&source), "{name}'s pages");
+                }
+            }
+            let stretches = |file: &Bytes| {
+                let some = RowSelection::from(vec![RowSelector::skip(9_100), RowSelector::select(50), RowSelector::skip(12_000), RowSelector::select(9_000), RowSelector::skip(15_000), RowSelector::select(4_850)]);
+                let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required).with_skip_arrow_metadata(true);
+                let reader = ParquetRecordBatchReaderBuilder::try_new_with_options(file.clone(), options).unwrap().with_row_selection(some).build().unwrap();
+                let schema = reader.schema();
+                concat_batches(&schema, &reader.map(|b| b.unwrap()).collect::<Vec<_>>()).unwrap()
+            };
+            let (now, was) = (stretches(&kept.bytes), stretches(&file));
+            assert_eq!(now.num_rows(), 13_900);
+            assert_eq!(now.columns(), was.columns());
         }
     }
 
