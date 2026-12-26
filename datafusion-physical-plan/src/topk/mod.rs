@@ -15,7 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-161.
 //! TopK: Combination of Sort / LIMIT
+
+mod kept;
 
 use arrow::{
     array::{Array, AsArray},
@@ -40,7 +43,7 @@ use crate::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
 use arrow::array::{ArrayRef, RecordBatch, UInt32Array};
 use arrow::datatypes::SchemaRef;
 use datafusion_common::{
-    HashMap, Result, ScalarValue, internal_datafusion_err, internal_err,
+    HashMap, Result, ScalarValue, internal_err,
 };
 use datafusion_execution::{
     memory_pool::{MemoryConsumer, MemoryReservation},
@@ -51,6 +54,7 @@ use datafusion_physical_expr::{
     expressions::{BinaryExpr, DynamicFilterPhysicalExpr, is_not_null, is_null, lit},
 };
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
+use kept::{Kept, Worst};
 use parking_lot::RwLock;
 
 /// TopK
@@ -109,7 +113,7 @@ use parking_lot::RwLock;
 ///
 /// # Structure
 ///
-/// This operator tracks the top K items using a `TopKHeap`.
+/// This operator tracks the top K items using a `Kept`.
 pub struct TopK {
     /// schema of the output (and the input)
     schema: SchemaRef,
@@ -125,8 +129,8 @@ pub struct TopK {
     row_converter: RowConverter,
     /// scratch space for converting rows
     scratch_rows: Rows,
-    /// stores the top k values and their sort key values, in order
-    heap: TopKHeap,
+    /// stores the top k values and their sort key values
+    kept: Kept,
     /// row converter, for common keys between the sort keys and the input ordering
     common_sort_prefix_converter: Option<RowConverter>,
     /// Common sort prefix between the input and the sort expressions to allow early exit optimization
@@ -198,36 +202,11 @@ impl TopKThreshold {
     }
 }
 
-#[derive(Clone, Copy)]
-struct TopKHeapBoundaryRow<'a> {
-    row: &'a TopKRow,
-}
-
-impl<'a> TopKHeapBoundaryRow<'a> {
-    fn new(row: &'a TopKRow) -> Self {
-        Self { row }
-    }
-
-    fn full_sort_key_row(&self) -> &[u8] {
-        self.row.row()
-    }
-
+impl Worst<'_> {
     fn is_more_selective_than(&self, current: Option<&TopKThreshold>) -> bool {
         current
-            .map(|current| self.full_sort_key_row() < current.full_sort_key_row())
+            .map(|current| self.key < current.full_sort_key_row())
             .unwrap_or(true)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct TopKHeapBoundary<'a> {
-    row: &'a TopKRow,
-    batch: &'a RecordBatch,
-}
-
-impl<'a> TopKHeapBoundary<'a> {
-    fn new(row: &'a TopKRow, batch: &'a RecordBatch) -> Self {
-        Self { row, batch }
     }
 
     fn threshold_values(
@@ -238,7 +217,7 @@ impl<'a> TopKHeapBoundary<'a> {
         for sort_expr in sort_exprs {
             let value = sort_expr
                 .expr
-                .evaluate(&self.batch.slice(self.row.index, 1))?;
+                .evaluate(&self.batch.slice(self.index, 1))?;
 
             let scalar = match value {
                 ColumnarValue::Scalar(scalar) => scalar,
@@ -256,7 +235,7 @@ impl<'a> TopKHeapBoundary<'a> {
     }
 
     fn threshold(&self, common_prefix_row: Option<Vec<u8>>) -> TopKThreshold {
-        TopKThreshold::new(self.row.row().to_vec(), common_prefix_row)
+        TopKThreshold::new(self.key.to_vec(), common_prefix_row)
     }
 }
 
@@ -361,10 +340,14 @@ impl TopK {
             .register(&runtime.memory_pool);
 
         let sort_fields = build_sort_fields(&expr, &schema)?;
+        let types = expr
+            .iter()
+            .map(|e| e.expr.data_type(&schema))
+            .collect::<Result<Vec<_>>>()?;
 
-        // TODO there is potential to add special cases for single column sort fields
-        // to improve performance
         let row_converter = RowConverter::new(sort_fields)?;
+        // (rows that come in the order of the first keys may let it stop: it has to know the worst row then)
+        let kept = Kept::new(k, &types, &row_converter, !common_sort_prefix.is_empty());
         let scratch_rows =
             row_converter.empty_rows(batch_size, ESTIMATED_BYTES_PER_ROW * batch_size);
 
@@ -383,7 +366,7 @@ impl TopK {
             expr,
             row_converter,
             scratch_rows,
-            heap: TopKHeap::new(k),
+            kept,
             common_sort_prefix_converter: common_prefix_row_converter,
             common_sort_prefix: Arc::from(common_sort_prefix),
             finished: false,
@@ -449,22 +432,18 @@ impl TopK {
         rows.clear();
         self.row_converter.append(rows, &sort_keys)?;
 
-        let mut batch_entry = self.heap.register_batch(batch.clone());
-
         let replacements = match selected_rows {
-            Some(filter) => {
-                self.find_new_topk_items(filter.values().set_indices(), &mut batch_entry)
-            }
-            None => self.find_new_topk_items(0..sort_keys[0].len(), &mut batch_entry),
+            Some(filter) => self.kept.add(
+                &batch,
+                filter.values().set_indices(),
+                rows,
+                &self.row_converter,
+            )?,
+            None => self.kept.add(&batch, 0..num_rows, rows, &self.row_converter)?,
         };
 
         if replacements > 0 {
             self.metrics.row_replacements.add(replacements);
-
-            self.heap.insert_batch_entry(batch_entry);
-
-            // conserve memory
-            self.heap.maybe_compact()?;
 
             // update memory reservation
             self.reservation.try_resize(self.size())?;
@@ -485,50 +464,6 @@ impl TopK {
         Ok(())
     }
 
-    fn find_new_topk_items(
-        &mut self,
-        items: impl Iterator<Item = usize>,
-        batch_entry: &mut RecordBatchEntry,
-    ) -> usize {
-        let mut replacements = 0;
-        let rows = &mut self.scratch_rows;
-        for (index, row) in items.zip(rows.iter()) {
-            match self.heap.max() {
-                // heap has k items, and the new row is greater than the
-                // current max in the heap ==> it is not a new topk
-                Some(max_row) if row.as_ref() >= max_row.row() => {}
-                // don't yet have k items or new item is lower than the currently k low values
-                None | Some(_) => {
-                    self.heap.add(batch_entry, row, index);
-                    replacements += 1;
-                }
-            }
-        }
-        replacements
-    }
-
-    fn current_heap_boundary_row(&self) -> Option<TopKHeapBoundaryRow<'_>> {
-        self.heap.max().map(TopKHeapBoundaryRow::new)
-    }
-
-    fn current_heap_boundary(&self) -> Result<Option<TopKHeapBoundary<'_>>> {
-        let Some(row) = self.heap.max() else {
-            return Ok(None);
-        };
-
-        self.heap_boundary(row).map(Some)
-    }
-
-    fn heap_boundary<'a>(&'a self, row: &'a TopKRow) -> Result<TopKHeapBoundary<'a>> {
-        let batch_entry = self
-            .heap
-            .store
-            .get(row.batch_id)
-            .ok_or_else(|| internal_datafusion_err!("Invalid batch ID in TopKRow"))?;
-
-        Ok(TopKHeapBoundary::new(row, &batch_entry.batch))
-    }
-
     /// Update the filter representation of our TopK heap.
     /// For example, given the sort expression `ORDER BY a DESC, b ASC LIMIT 3`,
     /// and the current heap values `[(1, 5), (1, 4), (2, 3)]`,
@@ -541,7 +476,7 @@ impl TopK {
     /// ```
     fn update_filter(&mut self) -> Result<()> {
         // If the heap doesn't have k elements yet, we can't create thresholds
-        let Some(boundary_row) = self.current_heap_boundary_row() else {
+        let Some(boundary) = self.kept.worst() else {
             return Ok(());
         };
 
@@ -549,15 +484,13 @@ impl TopK {
         // currently set in the filter with a read only lock
         let needs_update = {
             let filter = self.filter.read();
-            boundary_row.is_more_selective_than(filter.shared_threshold.as_ref())
+            boundary.is_more_selective_than(filter.shared_threshold.as_ref())
         };
 
         // exit early if the current values are better
         if !needs_update {
             return Ok(());
         }
-
-        let boundary = self.heap_boundary(boundary_row.row)?;
 
         // Extract scalar values BEFORE acquiring lock to reduce critical section
         let thresholds = boundary.threshold_values(&self.expr)?;
@@ -724,7 +657,7 @@ impl TopK {
         }
 
         // Early exit only from the local heap once it has a full boundary row.
-        let Some(boundary) = self.current_heap_boundary()? else {
+        let Some(boundary) = self.kept.worst() else {
             return Ok(());
         };
 
@@ -738,7 +671,7 @@ impl TopK {
     fn batch_prefix_exceeds_heap_boundary(
         &self,
         batch_common_prefix: &[u8],
-        boundary: TopKHeapBoundary<'_>,
+        boundary: Worst<'_>,
     ) -> Result<bool> {
         let Some(heap_common_prefix_row) =
             self.encode_topk_common_prefix_row(boundary)?
@@ -751,7 +684,7 @@ impl TopK {
 
     fn encode_topk_common_prefix_row(
         &self,
-        boundary: TopKHeapBoundary<'_>,
+        boundary: Worst<'_>,
     ) -> Result<Option<Vec<u8>>> {
         let Some(prefix_converter) = &self.common_sort_prefix_converter else {
             return Ok(None);
@@ -761,7 +694,7 @@ impl TopK {
         self.append_common_prefix_row(
             prefix_converter,
             boundary.batch,
-            boundary.row.index,
+            boundary.index,
             &mut scratch,
         )?;
         Ok(Some(scratch.row(0).as_ref().to_vec()))
@@ -790,39 +723,33 @@ impl TopK {
         let Self {
             schema,
             metrics,
-            reservation: _,
+            reservation,
             batch_size,
-            expr: _,
-            row_converter: _,
-            scratch_rows: _,
-            mut heap,
-            common_sort_prefix_converter: _,
-            common_sort_prefix: _,
-            finished: _,
+            kept,
             filter,
+            ..
         } = self;
-        let _timer = metrics.baseline.elapsed_compute().timer(); // time updated on drop
+        let elapsed = metrics.baseline.elapsed_compute().clone();
+        let _timer = elapsed.timer(); // time updated on drop
 
         // Mark this local TopK as emitted. For shared filters, the final
         // local emitter marks the dynamic filter complete.
         filter.read().mark_topk_emitted();
 
-        // break into record batches as needed
-        let mut batches = vec![];
-        if let Some(mut batch) = heap.emit()? {
-            (&batch).record_output(&metrics.baseline);
-
-            loop {
-                if batch.num_rows() <= batch_size {
-                    batches.push(Ok(batch));
-                    break;
-                } else {
-                    batches.push(Ok(batch.slice(0, batch_size)));
-                    let remaining_length = batch.num_rows() - batch_size;
-                    batch = batch.slice(batch_size, remaining_length);
+        // (the rows it holds are its memory until the last of them is copied out)
+        let mut batches = kept.into_batches(batch_size);
+        let mut held = Some(reservation);
+        let batches = std::iter::from_fn(move || {
+            let _timer = metrics.baseline.elapsed_compute().timer();
+            let batch = batches.next();
+            match &batch {
+                Some(Ok(batch)) => {
+                    batch.record_output(&metrics.baseline);
                 }
+                _ => drop(held.take()),
             }
-        };
+            batch
+        });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             schema,
             futures::stream::iter(batches),
@@ -834,7 +761,7 @@ impl TopK {
         size_of::<Self>()
             + self.row_converter.size()
             + self.scratch_rows.size()
-            + self.heap.size()
+            + self.kept.size()
     }
 }
 
@@ -2103,7 +2030,7 @@ mod tests {
             .insert_batch(make_ab_rows_batch(schema, case.lagging_partition_rows)?)?;
 
         assert!(
-            lagging_partition.heap.inner.is_empty(),
+            lagging_partition.kept.counts() == (0, 0),
             "{}: lagging partition's local heap should remain empty",
             case.name
         );
@@ -2320,7 +2247,7 @@ mod tests {
         // After the first batch, store has 1 batch — compaction should
         // not trigger (guard: store.len() <= 1).
         assert_eq!(
-            topk.heap.store.len(),
+            topk.kept.counts().1,
             1,
             "should have 1 batch before second insert"
         );
@@ -2347,7 +2274,7 @@ mod tests {
         // i.e. 100_002 <= 10, which is false, so compaction fires and
         // collapses the two stored batches back into one.
         assert_eq!(
-            topk.heap.store.len(),
+            topk.kept.counts().1,
             1,
             "store should be compacted to 1 batch"
         );
@@ -2427,11 +2354,11 @@ mod tests {
         // Guard `total_rows <= num_rows * 2` should hold (10 <= 20),
         // so compaction is skipped and BOTH batches remain in the store.
         assert_eq!(
-            topk.heap.store.len(),
+            topk.kept.counts().1,
             2,
             "store must keep 2 batches when savings would be marginal"
         );
-        assert_eq!(topk.heap.inner.len(), 10, "heap should hold all 10 rows");
+        assert_eq!(topk.kept.counts().0, 10, "heap should hold all 10 rows");
 
         // Output is still correct (5 falses then 5 trues ascending).
         let results: Vec<_> = topk.emit()?.try_collect().await?;
