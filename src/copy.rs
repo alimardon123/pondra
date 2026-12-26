@@ -672,12 +672,12 @@ impl Reading {
         }))).collect()
     }
 
-    /// The column of the CSV file `p` whose value `e` refuses, if the file's reader read it straight as the time or the boolean its sample gave.
-    fn straight(&self, p: &Piece, e: &anyhow::Error) -> Option<String> {
+    /// The column of the CSV file `p` whose value `e` refuses, if it was the file's reader that refused it, not INSERT's cast of its text.
+    fn unread(&self, p: &Piece, e: &anyhow::Error) -> Option<String> {
         let column = &crate::codes::find::<Unread>(e)?.column;
         let (_, inferred) = self.given.iter().find(|(c, _)| c == column).filter(|_| p.reader.as_ref().is_some_and(|(format, _)| format == "csv"))?;
-        let read = matches!(inferred, DataType::Timestamp(..) | DataType::Boolean) && !self.types.iter().any(|(c, _)| c == column);
-        read.then(|| column.clone())
+        let text = self.types.iter().find(|(c, _)| c == column).map_or(inferred.is_string(), |(_, t)| t == "VARCHAR");
+        (!text).then(|| column.clone())
     }
 }
 
@@ -720,10 +720,13 @@ impl Loading<'_> {
         loop {
             match self.inserted(p, &read).await {
                 Ok(out) => return Ok(out["rows"].as_u64().map(|rows| self.answer(p, rows))),
-                // (a time or a boolean past the sample, written as only INSERT's cast reads it, `10:00 PM` or `t`: its column is read as
+                // (a value past the sample, written as only INSERT's cast reads it, `10:00 PM`, `t` or `0x1F`: its column is read as
                 // text, as it is where the sample has such a value)
-                Err(e) => match read.straight(p, &e) {
-                    Some(column) => read.types.push((column, "VARCHAR".to_string())),
+                Err(e) => match read.unread(p, &e) {
+                    Some(column) => {
+                        read.types.retain(|(c, _)| *c != column);
+                        read.types.push((column, "VARCHAR".to_string()));
+                    }
                     None => return Err(self.refused(p, &read, e).await),
                 },
             }

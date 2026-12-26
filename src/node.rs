@@ -2685,7 +2685,7 @@ mod tests {
         .await;
     }
 
-    /// COPY INTO reads a time or a boolean past the rows a CSV's types are guessed from as it reads one among them: a zone is dropped where
+    /// COPY INTO reads a time, a boolean or a number past the rows a CSV's types are guessed from as it reads one among them: a zone is dropped where
     /// the column has none, and a way only INSERT's cast reads is read by it. One that no cast reads is refused at its own line.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_value_late_in_a_file_is_loaded_as_an_early_one() {
@@ -2694,20 +2694,20 @@ mod tests {
             let node = crate::auth::Principal::node();
             let outside = std::env::temp_dir().join(format!("pondra-late-{}", uuid::Uuid::new_v4().simple()));
             std::fs::create_dir_all(&outside).unwrap();
-            let as_guessed = "2024-03-01 10:00:00,2024-03-01T10:00:00Z,true\n".repeat(1_200);
-            let odd = ["2024-03-01 10:00:00+02,2024-03-01 10:00:00+02,t\n", "2024-03-01 10:00:00 PM,2024-03-01 10:00,no\n"];
+            let as_guessed = "2024-03-01 10:00:00,2024-03-01T10:00:00Z,true,7,1.25\n".repeat(1_200);
+            let odd = ["2024-03-01 10:00:00+02,2024-03-01 10:00:00+02,t,0x1F,1_000.5\n", "2024-03-01 10:00:00 PM,2024-03-01 10:00,no,1_000,1.256\n"];
             let mut kept = vec![];
             for (name, rows) in [("early", odd.concat() + &as_guessed), ("late", as_guessed.clone() + &odd.concat())] {
                 let at = outside.join(format!("{name}.csv")).display().to_string();
-                std::fs::write(&at, format!("ts,tz,b\n{rows}")).unwrap();
-                run_sql(&app, &node, &format!("CREATE TABLE {name} (ts TIMESTAMP, tz TIMESTAMPTZ, b BOOLEAN)")).await.unwrap();
+                std::fs::write(&at, format!("ts,tz,b,n,d\n{rows}")).unwrap();
+                run_sql(&app, &node, &format!("CREATE TABLE {name} (ts TIMESTAMP, tz TIMESTAMPTZ, b BOOLEAN, n INT, d DECIMAL(9,2))")).await.unwrap();
                 crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO {name} FROM '{at}'"))).await.unwrap_or_else(|e| panic!("{name}: {e:#}"));
-                kept.push(run_sql(&app, &node, &format!("SELECT ts::VARCHAR AS ts, tz::VARCHAR AS tz, b, count(*) AS n FROM {name} GROUP BY ALL ORDER BY ALL")).await.unwrap());
+                kept.push(run_sql(&app, &node, &format!("SELECT ts::VARCHAR AS ts, tz::VARCHAR AS tz, b, n, d, count(*) AS rows FROM {name} GROUP BY ALL ORDER BY ALL")).await.unwrap());
             }
             assert_eq!(kept[0], kept[1]);
-            assert_eq!(kept[1], "2024-03-01 10:00:00 2024-03-01 08:00:00+00 true 1\n2024-03-01 10:00:00 2024-03-01 10:00:00+00 true 1200\n2024-03-01 22:00:00 2024-03-01 10:00:00+00 false 1");
+            assert_eq!(kept[1], "2024-03-01 10:00:00 2024-03-01 08:00:00+00 true 31 1000.50 1\n2024-03-01 10:00:00 2024-03-01 10:00:00+00 true 7 1.25 1200\n2024-03-01 22:00:00 2024-03-01 10:00:00+00 false 1000 1.26 1");
             let at = outside.join("wrong.csv").display().to_string();
-            std::fs::write(&at, format!("ts,tz,b\n{as_guessed}2024-03-01 10:00:00,2024-03-01T10:00:00Z,maybe\n")).unwrap();
+            std::fs::write(&at, format!("ts,tz,b,n,d\n{as_guessed}2024-03-01 10:00:00,2024-03-01T10:00:00Z,maybe,7,1\n")).unwrap();
             let refused = crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO late FROM '{at}'"))).await.expect_err("no boolean");
             assert!(format!("{refused:#}").contains("\"maybe\"") && format!("{refused:#}").contains("line 1202"), "{refused:#}");
             std::fs::remove_dir_all(&outside).ok();
