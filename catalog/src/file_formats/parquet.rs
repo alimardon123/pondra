@@ -1251,7 +1251,7 @@ mod tests {
 
     /// The file `write_apart` makes of `batches` on `threads` threads, with some of its bytes taken out by `written` first.
     fn apart_file(batches: &[RecordBatch], keys: &[String], threads: usize) -> Result<Vec<u8>> {
-        let mut w = PARQUET.writer(batches[0].schema(), keys)?;
+        let mut w = PARQUET.writer(batches[0].schema(), keys, &Indexed::default())?;
         w.write_apart(batches, threads)?;
         w.end_apart(threads)?;
         let mut out = w.written(1);
