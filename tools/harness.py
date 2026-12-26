@@ -4023,7 +4023,7 @@ def lacked(port, q):
     db = pondra.connect(f"http://127.0.0.1:{port}")
     q("CREATE TABLE lacks (id BIGINT, amount BIGINT, s STRUCT<a BIGINT>)")
     typo, deep, good = {"id": 2, "amuont": 5}, {"id": 3, "s": {"a": 1, "b": 2}}, {"id": 1, "amount": 5, "s": {"a": 1}}
-    forms = {"JSON": lambda rows: rows, "Arrow": pa.Table.from_pylist}
+    forms = {"JSON": lambda rows: rows, "Arrow": pondra.client._arrow}  # (every row's keys: pyarrow's own `from_pylist` reads the first's)
     said = {(form, name): _raises_text(lambda: db.append("lacks", of([good, {**good, **row}])))
             for form, of in forms.items() for name, row in (("amuont", typo), ("b", deep))}
     checks = {f"{form}: {name} is refused": f'column or field "{name}" of relation "lacks" does not exist' in str(e) and "ignore_unknown=true" in str(e) or e
@@ -4032,6 +4032,8 @@ def lacked(port, q):
     for of in forms.values():
         db.append("lacks", of([typo, deep]), ignore_unknown=True)
     checks["ignore_unknown leaves the name out"] = q("SELECT id, amount, s FROM lacks ORDER BY id") == [{"id": 2}, {"id": 2}, {"id": 3, "s": {"a": 1}}, {"id": 3, "s": {"a": 1}}]
+    db.write_table("uneven", [{"a": 1}, {"a": 2, "b": 3}])
+    checks["rows of dicts make every column any of them names"] = q("SELECT a, b FROM uneven ORDER BY a") == [{"a": 1}, {"a": 2, "b": 3}]
     return checks
 
 
@@ -7637,8 +7639,8 @@ def streams():
 def columns():
     """The rest of ALTER TABLE (ADR-022): RENAME COLUMN, DROP COLUMN, a dropped name added again,
     ALTER COLUMN … TYPE (widening), while rows stream into two nodes and tiering runs; a writer
-    still using a renamed column's old name has it left out, never taken for the column now stored
-    under it. Against a model: every node, a query spread over three nodes, a bulk INSERT, UPDATE,
+    still using a renamed column's old name is refused, or has it left out with `ignore_unknown` (ADR-177), and is
+    never taken for the column now stored under it. Against a model: every node, a query spread over three nodes, a bulk INSERT, UPDATE,
     a keyed table and its lookups, Delta and Iceberg readers; the table renamed and back. Refused:
     key and partition columns, columns a view reads, narrowing."""
     lake = new_lake()
@@ -7648,7 +7650,7 @@ def columns():
     q("CREATE TABLE events (id BIGINT, user VARCHAR, amount INT, note VARCHAR)")
     model, now = {}, {"total": "amount", "note": "note", "big": False}  # (the names writers use now)
     pause, paused, stop, seq = threading.Event(), threading.Event(), threading.Event(), [0]
-    def send(port, names=None, n=50):
+    def send(port, names=None, n=50, how=""):
         names = names or now
         seq[0] += 1
         rows = []
@@ -7661,7 +7663,7 @@ def columns():
             rows.append(json.dumps(r) + "\n")
             # (an old name is left out: its column reads null)
             model[i] = {"total": v if names["total"] == now["total"] else None, "note": r.get(now["note"]) if names["note"] == now["note"] and now["note"] else None}
-        call(port, "POST", f"/append/events?producer=p&seq={seq[0]}", "".join(rows).encode())
+        call(port, "POST", f"/append/events?producer=p&seq={seq[0]}{how}", "".join(rows).encode())
     def produce():
         k = 0
         while not stop.is_set():
@@ -7677,7 +7679,8 @@ def columns():
     time.sleep(1.5)
     alter("ALTER TABLE events RENAME COLUMN amount TO total", ["id", "user", "total", "note"])
     now["total"] = "total"
-    send(ports[0], {"total": "amount", "note": "note", "big": False})  # (a writer from before the rename)
+    old_name = _raises_text(lambda: call(ports[0], "POST", "/append/events", b'{"id": 0, "amount": 1}\n'))  # (a writer from before the rename)
+    send(ports[0], {"total": "amount", "note": "note", "big": False}, how="&ignore_unknown=true")
     pause.clear(); time.sleep(1.2)
     alter("ALTER TABLE events DROP COLUMN note", ["id", "user", "total"])
     now["note"] = None
@@ -7709,6 +7712,7 @@ def columns():
     q("CREATE TABLE clicks (user VARCHAR, ts TIMESTAMP) WITH (partition_by = 'day(ts)')")
     q("CREATE MATERIALIZED VIEW per_user AS SELECT user, count(*) AS n FROM clicks GROUP BY user")
     refused = {
+        "a renamed column's old name": 'column "amount" of relation "events" does not exist' in old_name,
         "a key column": _raises(lambda: q("ALTER TABLE users DROP COLUMN id")),
         "narrowing to a text too short": _raises(lambda: q("ALTER TABLE events ALTER COLUMN total TYPE VARCHAR(1)")),
         "a column a view reads": _raises(lambda: q("ALTER TABLE clicks RENAME COLUMN user TO who")),

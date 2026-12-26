@@ -12,7 +12,8 @@ so do COPY and COPY INTO of a CSV file. The docs warned of it, which is not a cu
 
 1. **A name the table has no column for is refused at the row doors**: `/append` on a node and in a page, and Flight's
    `DoPut` (ADBC's ingest too). It is `42703`, in INSERT's own words, and nothing of the batch is written. A STRUCT's field
-   that its column hasn't is refused too, however deep, as its value was lost the same way.
+   that its column hasn't is refused too, however deep, as its value was lost the same way. So is the old name of a renamed
+   column, which ADR-022 left out: a writer from before the rename learns of it from its first batch.
 2. **`ignore_unknown=true` keeps the old way** for a feed with more in its rows than the table keeps: a parameter of
    `/append`, `ignore_unknown=True` of Python's `append`, `{ ignoreUnknown: true }` of JavaScript's. The refusal names it.
    `DoPut` has no such option: an Arrow sender selects the columns it sends.
@@ -23,6 +24,11 @@ so do COPY and COPY INTO of a CSV file. The docs warned of it, which is not a cu
    the same reason, as their docs say.
 
 A user with grants is told the name they sent and not the table's columns, which they may not all read.
+
+Python lost values in one more place, found with this: a list of dicts became a table of the first dict's keys alone (so
+does pyarrow's `from_pylist`), and a key that only later rows have was dropped. It is a table of every row's keys now, as
+JavaScript's was: `write_table`, `from_arrow`, PySpark's `createDataFrame`, a Python function's rows, and an answer's
+`to_arrow()` where pyarrow reads it from JSON.
 
 ## What it costs
 

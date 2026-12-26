@@ -26,7 +26,8 @@ pub fn from_json_known(body: &[u8], schema: &SchemaRef) -> Result<RecordBatch> {
 /// The key a `from_json_known` met no column or field for, when that is what `e` says (arrow's strict reader's words).
 pub fn unknown_key(e: &anyhow::Error) -> Option<&str> {
     match e.downcast_ref::<ArrowError>()? {
-        ArrowError::JsonError(said) => said.strip_prefix("column '")?.strip_suffix("' missing from schema"),
+        // (a STRUCT's key after where it is: "whilst decoding field 's': column 'b' missing from schema")
+        ArrowError::JsonError(said) => Some(said.strip_suffix("' missing from schema")?.rsplit_once("column '")?.1),
         _ => None,
     }
 }

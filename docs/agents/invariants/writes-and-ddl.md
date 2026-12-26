@@ -40,8 +40,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 74. **A column keeps the name it was first written under** (`TableMeta::columns`); SQL's names are
    `names` and `dropped` over it (`TableMeta::logical`). Everything users write goes in by SQL's
    names and into the log by stored names (`log::pack` → `to_stored`), and a name SQL no longer
-   knows is left out — never taken for the column now stored under it (`harness.py columns`: the
-   writer from before the rename). Reads alias stored to SQL names in one place
+   knows is refused or left out (invariant 654) — never taken for the column now stored under it
+   (`harness.py columns`: the writer from before the rename). Reads alias stored to SQL names in one place
    (`query::named`, also on every node of a spread query); key ranges and file statistics stay
    in stored names (`ranges::named`).
 75. **A column's type changes in its entry alone only where it widens** (`ddl::widens`), or where its rows already read as the new
