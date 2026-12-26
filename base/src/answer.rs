@@ -740,8 +740,8 @@ impl Shown {
 
 /// `b` as a text answer writes it (`Shown`): each column of a type whose storage isn't text as its text, but for one a JSON
 /// answer (`json`) writes as JSON itself, a struct marked as one (FILE's object); each address and interval inside a list,
-/// a struct or a map as its text (`interval_math::spans_as_text`); a list, a struct or a map in a CSV, which has no such value,
-/// as a cast to text writes it; and so the days of a column that holds one past the calendar Arrow's writers know (`far`).
+/// a struct or a map as its text (`interval_math::spans_as_text`); a list, a struct or a map where the answer has no such value
+/// (a CSV, a text table, a spreadsheet), as a cast to text writes it; and so the days of a column that holds one past the calendar Arrow's writers know (`far`).
 /// A batch with none, nearly every one, is as it was.
 pub fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, RecordBatch>> {
     use crate::interval_math::{holds_spans, spans_as_text};
