@@ -79,7 +79,7 @@ SELECT count(*), min(id) FROM rx WHERE m LIKE '%gate-7%'
 ----
 4 0
 
-statement error does not exist
+statement error 42P01 does not exist
 REINDEX TABLE rx_gone
 
 statement ok

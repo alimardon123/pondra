@@ -1072,7 +1072,11 @@ impl App {
                 self.between_rounds(table, &mut turn).await?;
             }
         }
-        Ok(j!({"reindexed": table, "rewritten": rewritten}))
+        let said = match rewritten {
+            0 => format!("nothing to do: {table}'s files have what its indexes build"),
+            n => format!("{n} of {table}'s files written again with what its indexes build"),
+        };
+        Ok(j!({"reindexed": table, "rewritten": rewritten, "notice": said}))
     }
 
     /// What a REINDEX leaves room for between two rounds: a tier step each ten seconds for a table with changes (`due` leaves
