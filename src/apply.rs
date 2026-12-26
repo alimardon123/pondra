@@ -1339,10 +1339,15 @@ async fn plan_again(lake: &Lake, p: &Project, shown: &Plan, branch: bool, scope:
     Ok(again)
 }
 
-/// Every test: its query's rows (none is a pass), as the caller.
+/// Every test: its query's rows (none is a pass), as the caller. One that does more than read is refused, not run: it runs on the
+/// database itself, where what it wrote would stay.
 async fn tests(app: &App, p: &Project, who: Who) -> Result<Vec<Value>> {
     let mut out = vec![];
     for (file, sql) in &p.tests {
+        if !crate::routines::split(sql).iter().all(|one| crate::set::is(one) || crate::statement::reads_only(one)) {
+            out.push(j!({"test": file, "ok": false, "error": "a test only reads: it runs on this database, where what it wrote would stay. Write the rows it needs in the query itself (VALUES), or test a branch"}));
+            continue;
+        }
         let got = script(app, sql, &p.values, who.clone(), None);
         out.push(match got.await {
             Ok(w) if w.is_rows() => {

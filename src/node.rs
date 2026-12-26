@@ -27551,6 +27551,28 @@ mod tests {
         .unwrap();
     }
 
+    /// A project's test file runs on the database itself, so one that writes is refused before it runs, whatever it ends with.
+    #[tokio::test]
+    async fn a_projects_test_that_writes_is_refused_not_run() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        run_sql(&app, &node, "CREATE TABLE t (id INT)").await.unwrap();
+        let tests = [
+            ("a", "INSERT INTO t VALUES (1)"),
+            ("b", "INSERT INTO t VALUES (2); SELECT 1 WHERE false"),
+            ("c", "WITH x AS (INSERT INTO t VALUES (3) RETURNING id) SELECT * FROM x WHERE false"),
+            ("d", "-- no such row\nSELECT * FROM t WHERE id < 0;\n"),
+            ("e", "SET TIME ZONE 'UTC'; SELECT * FROM t WHERE id < 0"),
+        ];
+        let mut files: std::collections::BTreeMap<String, String> = tests.iter().map(|(f, sql)| (format!("tests/{f}.sql"), sql.to_string())).collect();
+        files.insert("pondra.toml".into(), "[project]\nname = \"sales\"\n".into());
+        let ask = crate::apply::Ask { files, ..Default::default() };
+        let said = crate::apply::ask(&app, crate::apply::Verb::Test, ask, crate::routines::Who::signed(node.clone(), node.role, false)).await.unwrap();
+        let ok: Vec<bool> = said["tests"].as_array().unwrap().iter().map(|t| t["ok"] == true).collect();
+        assert_eq!(ok, [false, false, false, true, true], "{said}");
+        assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM t").await.unwrap(), "0", "{said}");
+    }
+
     /// An apply that prunes takes a filtered grant away once: one an earlier try took already, before it failed at a later step,
     /// is said to be gone, with the grant of another filter that stands; the apply goes on and ends as done.
     #[tokio::test]
