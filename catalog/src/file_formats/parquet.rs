@@ -1,6 +1,6 @@
 //! Parquet's entry: the format every table's files are in today, and the default.
 
-use super::{BlockIndex, Blocks, Columns, FileStats, Finished, OpenFile, Rows, Stored, TableFileFormat, TableWriter, Take};
+use super::{BlockIndex, Blocks, Columns, FileStats, Finished, Indexed, OpenFile, Page, Pages, Rows, Stored, TableFileFormat, TableWriter, Take};
 use anyhow::Context;
 use datafusion::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use datafusion::parquet::arrow::async_reader::{AsyncFileReader, ParquetRecordBatchStreamBuilder};
@@ -9,7 +9,7 @@ use datafusion::parquet::file::statistics::Statistics;
 use futures::TryStreamExt;
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::datasource::physical_plan::parquet::{ParquetAccessPlan, ParquetRowSelection};
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource};
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
 use datafusion::parquet::file::metadata::PageIndexPolicy;
@@ -21,7 +21,8 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::functions::core::getfield::GetFieldFunc;
-use datafusion::physical_expr::expressions::{Column, IsNotNullExpr, IsNullExpr};
+use datafusion::physical_expr::expressions::{CastExpr, Column, IsNotNullExpr, IsNullExpr};
+use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{split_conjunction, PhysicalExpr, ScalarFunctionExpr};
 use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, Result};
@@ -39,6 +40,11 @@ use datafusion::parquet::file::page_index::offset_index::PageLocation;
 use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::parquet::schema::types::ColumnPath;
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
+use datafusion::arrow::datatypes::DataType;
+use datafusion::parquet::arrow::arrow_reader::statistics::StatisticsConverter;
+use datafusion::parquet::arrow::parquet_to_arrow_schema;
+use datafusion::physical_expr_adapter::{DefaultPhysicalExprAdapterFactory, PhysicalExprAdapterFactory};
 
 #[derive(Debug)]
 pub struct Parquet;
@@ -50,7 +56,7 @@ impl TableFileFormat for Parquet {
     fn name(&self) -> &'static str { "parquet" }
     fn ending(&self) -> &'static str { "parquet" }
     fn about(&self) -> &'static str { "the default: columnar files, which other engines read too, that a table's data is written in unless it names another format" }
-    fn writer(&self, schema: SchemaRef, keys: &[String]) -> Result<Box<dyn TableWriter>> { Ok(Box::new(Writer { schema, keys: keys.to_vec(), first: vec![], waits: (0, 0), w: None })) }
+    fn writer(&self, schema: SchemaRef, keys: &[String], indexed: &Indexed) -> Result<Box<dyn TableWriter>> { Ok(Box::new(Writer { schema, keys: keys.to_vec(), blooms: indexed.blooms.clone(), first: vec![], waits: (0, 0), w: None })) }
     fn reader(&self, state: &dyn Session) -> Arc<dyn FileFormat> { Arc::new(ParquetFormat::default().with_options(state.default_table_options().parquet)) }
     /// (Parquet's row selection: the pages and row groups no selected row is in are skipped unread)
     fn select(&self, file: PartitionedFile, rows: &Rows) -> Option<PartitionedFile> {
@@ -64,6 +70,23 @@ impl TableFileFormat for Parquet {
         }
         let parquet = parquet.clone().with_pushdown_filters(true).with_reorder_filters(true);
         Some(DataSourceExec::from_data_source(FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(parquet)).build()))
+    }
+    fn worth<'a>(&self, scan: &'a DataSourceExec, ctx: &'a Arc<TaskContext>, keys: u64, kept: f64, most: f64) -> BoxFuture<'a, bool> {
+        async move { worth(scan, ctx, keys, kept, most).await.unwrap_or(false) }.boxed()
+    }
+    fn pages<'a>(&self, scan: &'a DataSourceExec, ctx: &'a Arc<TaskContext>, file: &'a PartitionedFile, column: &'a str) -> BoxFuture<'a, Option<Pages>> {
+        async move { pages_of(scan, ctx, file, column).await }.boxed()
+    }
+    /// (A file's rows read by a selection of its pages: the rows its deletes leave are kept out too, as `select` keeps them.)
+    fn only(&self, file: PartitionedFile, ranges: &[Range<usize>], rows: usize) -> Option<PartitionedFile> {
+        if file.extensions.contains::<ParquetAccessPlan>() {
+            return None;
+        }
+        let mut selection = RowSelection::from_consecutive_ranges(ranges.iter().cloned(), rows);
+        if let Some(have) = file.extensions.get::<ParquetRowSelection>() {
+            selection = have.selection().intersection(&selection);
+        }
+        Some(file.with_extension(ParquetRowSelection::new(selection)))
     }
     /// (DataFusion's reader takes a condition that reads a list when it asks something of a list or whether anything is NULL
     /// (`asks`), going by the table's schema. A file answers part of a condition first: with no column `extra`, `tags[1] > 5
@@ -173,24 +196,158 @@ impl BlockIndex for Footer {
 
     fn share_of(&self, by: &[&str], rows: usize) -> Option<f64> {
         let meta = self.1.get()?.metadata();
-        let (places, n) = (meta.offset_index()?, meta.file_metadata().num_rows() as f64);
-        let (mut some, mut all) = (0.0, 0.0);
-        for (i, c) in meta.file_metadata().schema_descr().columns().iter().enumerate() {
-            let name = c.path().parts()[0].as_str();
-            if crate::text::NAMES.contains(&name) {
-                continue; // (a system column's runs of one value cost next to nothing)
-            }
-            // (a value costs what about eight bytes do, however few it is packed in)
-            let cost = 8.0 * n + meta.row_groups().iter().map(|g| g.column(i).uncompressed_size()).sum::<i64>() as f64;
-            let pages: usize = places.iter().map(|g| g.get(i).map_or(0, |p| p.page_locations().len())).sum();
-            // (of `pages` pages, those that `rows` rows drawn evenly fall in)
-            some += cost * if by.contains(&name) { 1.0 } else { 1.0 - (-(rows as f64) / pages.max(1) as f64).exp() };
-            all += cost;
-        }
-        (all > 0.0).then(|| some / all)
+        work_left(meta, by, None, rows as f64 / meta.file_metadata().num_rows().max(1) as f64)
     }
 
     fn bytes(&self) -> usize { self.2.load(std::sync::atomic::Ordering::Relaxed) }
+}
+
+/// The work of unpacking a file's columns `read` (None: all) that is left where its rows are found by the columns `by` first and the
+/// share `kept` of them is kept, lying anywhere: `by` whole, and of the others the pages those rows fall in. None: it has no page index.
+fn work_left(meta: &ParquetMetaData, by: &[&str], read: Option<&[&str]>, kept: f64) -> Option<f64> {
+    let (places, n) = (meta.offset_index()?, meta.file_metadata().num_rows() as f64);
+    let (mut some, mut all) = (0.0, 0.0);
+    for (i, c) in meta.file_metadata().schema_descr().columns().iter().enumerate() {
+        let name = c.path().parts()[0].as_str();
+        if crate::text::NAMES.contains(&name) || !(by.contains(&name) || read.is_none_or(|r| r.contains(&name))) {
+            continue; // (a system column's runs of one value cost next to nothing)
+        }
+        // (a value costs what about eight bytes do, however few it is packed in)
+        let cost = 8.0 * n + meta.row_groups().iter().map(|g| g.column(i).uncompressed_size()).sum::<i64>() as f64;
+        let pages: usize = places.iter().map(|g| g.get(i).map_or(0, |p| p.page_locations().len())).sum();
+        // (of `pages` pages, those that so many rows drawn evenly fall in)
+        some += cost * if by.contains(&name) { 1.0 } else { 1.0 - (-(kept * n) / pages.max(1) as f64).exp() };
+        all += cost;
+    }
+    (all > 0.0).then(|| some / all)
+}
+
+/// `Parquet::pages`: the pages of `column` (a table's column) in the row groups that `file`'s range reads, as the file's own
+/// column says them. None where the file lacks the column, has NULLs it doesn't count or bounds it can't give, or has no page
+/// index (a page's bounds are then taken for what they aren't).
+async fn pages_of(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &PartitionedFile, column: &str) -> Option<Pages> {
+    if file.extensions.contains::<ParquetAccessPlan>() {
+        return None;
+    }
+    let (files, parquet) = scan.downcast_to_file_source::<ParquetSource>()?;
+    let meta = paged(ctx, files, file).await.ok()?;
+    let range = file.range.as_ref().map_or((0, u64::MAX), |r| (r.start.max(0) as u64, r.end.max(0) as u64));
+    let groups = groups_within(&meta, &[range]);
+    let descr = meta.file_metadata().schema_descr();
+    let file_schema = parquet_to_arrow_schema(descr, meta.file_metadata().key_value_metadata()).ok()?;
+    let table = parquet.table_schema().table_schema();
+    let name = file_column(files, table, &file_schema, column)?;
+    let (key, theirs) = (table.field_with_name(column).ok()?, file_schema.field_with_name(&name).ok()?);
+    if !same_type(theirs.data_type(), key.data_type()) {
+        return None;
+    }
+    let (ci, oi) = (meta.column_index()?, meta.offset_index()?);
+    let converter = StatisticsConverter::try_new(&name, &file_schema, descr).ok()?;
+    let (mins, maxes, nulls) = (converter.data_page_mins(ci, oi, &groups).ok()?, converter.data_page_maxes(ci, oi, &groups).ok()?, converter.data_page_null_counts(ci, oi, &groups).ok()?);
+    let (leaf, mut base, mut spans) = (leaf(&meta, &name)?, 0, vec![]);
+    for (i, group) in meta.row_groups().iter().enumerate() {
+        let rows = usize::try_from(group.num_rows()).ok()?;
+        if groups.contains(&i) {
+            spans.extend(page_rows(oi.get(i)?.get(leaf)?.page_locations(), rows)?.into_iter().map(|(from, n)| (base + from, n)));
+        }
+        base += rows;
+    }
+    if nulls.null_count() > 0 || [mins.len(), maxes.len(), nulls.len()].iter().any(|&n| n != spans.len()) {
+        return None; // (a NULL count not known is 0 to nothing: NULLS FIRST would lose its rows)
+    }
+    let mut pages = Vec::with_capacity(spans.len());
+    for (i, &(from, n)) in spans.iter().enumerate() {
+        let (min, max) = (ScalarValue::try_from_array(mins.as_ref(), i).ok()?, ScalarValue::try_from_array(maxes.as_ref(), i).ok()?);
+        let nulls = nulls.value(i) as usize;
+        if nulls > n || (nulls < n && (min.is_null() || max.is_null())) {
+            return None; // (a page of values with no bounds: it can't be ordered)
+        }
+        pages.push(Page { rows: from..from + n, min, max, nulls });
+    }
+    Some(Pages { rows: meta.file_metadata().num_rows().max(0) as usize, blocks: groups.len(), pages })
+}
+
+/// The name of the file's column that the table's column `column` is, as the scan's adapter reads it (a lake's files name a renamed
+/// column their own way, by field id). None for one it lacks. (Its cast is of any two fields that differ, by their ids alone too:
+/// `same_type` says whether the values do.)
+fn file_column(files: &FileScanConfig, table: &SchemaRef, file: &Schema, column: &str) -> Option<String> {
+    let index = table.index_of(column).ok()?;
+    let default: Arc<dyn PhysicalExprAdapterFactory> = Arc::new(DefaultPhysicalExprAdapterFactory);
+    let adapter = files.expr_adapter_factory.clone().unwrap_or(default);
+    let found = adapter.create(table.clone(), Arc::new(file.clone())).ok()?.rewrite(Arc::new(Column::new(column, index))).ok()?;
+    let read = found.downcast_ref::<CastExpr>().map_or(&found, |c| c.expr());
+    Some(read.downcast_ref::<Column>()?.name().to_string())
+}
+
+/// Whether a column of the file of type `file` holds what the table's `key` type compares as (the three string types are one).
+fn same_type(file: &DataType, key: &DataType) -> bool {
+    let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    file == key || (text(file) && text(key))
+}
+
+/// The rows of a file a filter is tried on. (A page or a few of its columns: a millisecond.)
+const TRIED: usize = 1 << 15;
+
+/// `Parquet::worth`. None: the file has no page index, or can't be read (the read itself says what is wrong).
+async fn worth(scan: &DataSourceExec, ctx: &Arc<TaskContext>, keys: u64, kept: f64, most: f64) -> Option<bool> {
+    let (files, parquet) = scan.downcast_to_file_source::<ParquetSource>()?;
+    let largest = files.file_groups.iter().flat_map(|g| g.iter()).max_by_key(|f| f.object_meta.size)?;
+    let schema = parquet.table_schema().table_schema();
+    let names = |at: Vec<usize>| at.into_iter().map(|i| schema.field(i).name().as_str()).collect::<Vec<_>>();
+    let read = names(parquet.projection().map_or_else(|| (0..schema.fields().len()).collect(), |p| p.column_indices()));
+    let meta = paged(ctx, files, largest).await.ok()?;
+    // Its conditions are worked out one after another, those of the smallest columns first (`build_row_filter`): the columns of
+    // each that comes before the keys' are unpacked whole, as theirs are. (One that comes after, as the bound of a top N or a `max` over the
+    // join may, is asked of the rows the keys left.)
+    let filter = parquet.filter()?;
+    let conditions = split_conjunction(&filter).into_iter().map(|c| {
+        let columns = names(collect_columns(c).iter().map(|c| c.index()).collect());
+        let leaves = meta.file_metadata().schema_descr().columns().iter().enumerate().filter(|(_, l)| columns.contains(&l.path().parts()[0].as_str())).map(|(i, _)| i);
+        (leaves.flat_map(|i| meta.row_groups().iter().map(move |g| g.column(i).compressed_size())).sum::<i64>(), columns, c.expression_id() == Some(keys))
+    });
+    let conditions: Vec<_> = conditions.collect();
+    let keys = conditions.iter().find(|(.., told)| *told)?.0;
+    let by: Vec<&str> = conditions.into_iter().filter(|(size, ..)| *size <= keys).flat_map(|(_, columns, _)| columns).collect();
+    let left = |kept| Some(work_left(&meta, &by, Some(&read), kept)? <= most);
+    if !left(kept)? {
+        return Some(false);
+    }
+    let rows = meta.file_metadata().num_rows() as usize;
+    let share = keeps(files, parquet, ctx, largest.clone(), rows).await.ok()?;
+    left(kept.max(share))
+}
+
+/// The share of the rows that `parquet`'s filter keeps of `TRIED` in the middle of `file`, one of `files`, of `rows` rows. (A filter by few keys
+/// may still keep many: one product may have a third of the sales.)
+async fn keeps(files: &FileScanConfig, parquet: &ParquetSource, ctx: &Arc<TaskContext>, file: PartitionedFile, rows: usize) -> datafusion::error::Result<f64> {
+    let (from, n) = (rows.saturating_sub(TRIED) / 2, rows.min(TRIED));
+    // (a source of its own, for `parquet`'s clones count into its metrics)
+    let mut source = ParquetSource::new(parquet.table_schema().clone()).with_table_parquet_options(parquet.table_parquet_options().clone());
+    if let Some(p) = parquet.filter() {
+        source = source.with_predicate(p);
+    }
+    let only = RowSelection::from_consecutive_ranges(std::iter::once(from..from + n), rows);
+    let found = chosen(files.clone(), file, only).with_source(Arc::new(source)).with_projection_indices(Some(vec![]))?.build();
+    let mut found = DataSourceExec::from_data_source(found).execute(0, ctx.clone())?;
+    let mut kept = 0;
+    while let Some(b) = found.try_next().await? {
+        kept += b.num_rows();
+    }
+    Ok(kept as f64 / n.max(1) as f64)
+}
+
+/// `files` with the rows `only` of `file` alone.
+fn chosen(files: FileScanConfig, file: PartitionedFile, only: RowSelection) -> FileScanConfigBuilder {
+    let mut file = file.with_extension(ParquetRowSelection::new(only));
+    file.range = None;
+    FileScanConfigBuilder::from(files).with_file_groups(vec![FileGroup::new(vec![file])])
+}
+
+/// A scan's file `file`'s footer with its page index, in the cache once read (scans read it from there).
+async fn paged(ctx: &TaskContext, files: &FileScanConfig, file: &PartitionedFile) -> datafusion::error::Result<Arc<ParquetMetaData>> {
+    let store = ctx.runtime_env().object_store(&files.object_store_url)?;
+    let cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
+    DFParquetMetadata::new(store.as_ref(), &file.object_meta).with_file_metadata_cache(Some(cache)).with_page_index_policy(Some(PageIndexPolicy::Optional)).fetch_metadata().await
 }
 
 /// The projection of `columns` (names) in a file's footer `meta`: their leaves, in the file's order of columns.
@@ -377,14 +534,9 @@ impl Take for Parquet {
 
     fn at(&self, ctx: Arc<TaskContext>, files: FileScanConfig, file: PartitionedFile, rows: Vec<usize>) -> BoxFuture<'static, datafusion::error::Result<Arc<dyn ExecutionPlan>>> {
         async move {
-            let store = ctx.runtime_env().object_store(&files.object_store_url)?;
-            let cache = ctx.runtime_env().cache_manager.get_file_metadata_cache();
-            // (with its page index, so only the rows' pages are read: in the cache once read)
-            let meta = DFParquetMetadata::new(store.as_ref(), &file.object_meta).with_file_metadata_cache(Some(cache)).with_page_index_policy(Some(PageIndexPolicy::Optional)).fetch_metadata().await?;
+            let meta = paged(&ctx, &files, &file).await?; // (so only the rows' pages are read)
             let selection = RowSelection::from_consecutive_ranges(rows.iter().map(|r| *r..*r + 1), meta.file_metadata().num_rows() as usize);
-            let mut file = file.with_extension(ParquetRowSelection::new(selection));
-            file.range = None;
-            Ok(DataSourceExec::from_data_source(FileScanConfigBuilder::from(files).with_file_groups(vec![FileGroup::new(vec![file])]).build()) as Arc<dyn ExecutionPlan>)
+            Ok(DataSourceExec::from_data_source(chosen(files, file, selection).build()) as Arc<dyn ExecutionPlan>)
         }
         .boxed()
     }
@@ -424,6 +576,7 @@ fn kept(gone: &[u64], rows: u64) -> RowSelection {
 struct Writer {
     schema: SchemaRef,
     keys: Vec<String>,
+    blooms: Vec<String>, // (the index's columns: a Bloom filter each, `indexed_writer`)
     first: Vec<RecordBatch>,
     waits: (usize, usize), // their rows and bytes
     w: Option<File>,
@@ -541,7 +694,7 @@ impl Writer {
     /// Begins the file with the rows that waited.
     fn begin(&mut self) -> Result<()> {
         let first = std::mem::take(&mut self.first);
-        let (w, factory) = writer(self.schema.clone(), &self.keys, &first)?.into_serialized_writer()?;
+        let (w, factory) = indexed_writer(self.schema.clone(), &self.keys, &first, &self.blooms)?.into_serialized_writer()?;
         let mut parts = vec![0; self.schema.fields().len()];
         for leaf in 0..w.schema_descr().num_columns() {
             parts[w.schema_descr().get_column_root_idx(leaf)] += 1;
@@ -633,7 +786,12 @@ const PAGE: usize = 256 << 10;
 /// size, and faster). A narrower table's million rows stay one group (TPC-H's lineitem: 34 MB).
 ///
 /// `first` is what the file begins with, which its columns of numbers are encoded by (`packs`).
-pub fn writer(schema: SchemaRef, keys: &[String], first: &[RecordBatch]) -> Result<ArrowWriter<Vec<u8>>> {
+pub fn writer(schema: SchemaRef, keys: &[String], first: &[RecordBatch]) -> Result<ArrowWriter<Vec<u8>>> { indexed_writer(schema, keys, first, &[]) }
+
+/// `writer`, and a Bloom filter (at `BLOOM_FPP`) for each of `blooms` that the schema holds at its top level with a type
+/// `blooms_for` allows, and that no key has (a key's filter is above). One left out, a name not in the schema or a type it
+/// can't take, is left out without an error: the writer decides from its own schema. With none, the same bytes as `writer`.
+pub fn indexed_writer(schema: SchemaRef, keys: &[String], first: &[RecordBatch], blooms: &[String]) -> Result<ArrowWriter<Vec<u8>>> {
     let mut props = WriterProperties::builder().set_compression(codec()).set_max_row_group_bytes(Some(ROW_GROUP_BYTES)).set_data_page_size_limit(PAGE);
     if !keys.is_empty() {
         props = props.set_max_row_group_row_count(Some(256 << 10)).set_data_page_size_limit(KEYED_PAGE).set_dictionary_page_size_limit(KEYED_PAGE);
@@ -643,6 +801,11 @@ pub fn writer(schema: SchemaRef, keys: &[String], first: &[RecordBatch]) -> Resu
     }
     if let [k] = keys {
         props = props.set_column_dictionary_enabled(k.as_str().into(), false);
+    }
+    for b in blooms.iter().filter(|b| !keys.contains(*b)) {
+        if schema.field_with_name(b).is_ok_and(|f| blooms_for(f.data_type())) {
+            props = props.set_column_bloom_filter_enabled(b.as_str().into(), true).set_column_bloom_filter_fpp(b.as_str().into(), BLOOM_FPP);
+        }
     }
     for path in packed(&schema, first)? {
         props = props.set_column_dictionary_enabled(path.clone(), false).set_column_encoding(path, Encoding::DELTA_BINARY_PACKED);
@@ -661,6 +824,18 @@ pub fn writer(schema: SchemaRef, keys: &[String], first: &[RecordBatch]) -> Resu
         props = props.set_column_dictionary_enabled(path.clone(), false).set_column_encoding(path, encoding);
     }
     Ok(ArrowWriter::try_new_with_options(vec![], schema, plain(props.build()))?)
+}
+
+/// The false-positive rate of an index's Bloom filter: one lookup in a hundred of an absent value reads a row group it needn't.
+pub const BLOOM_FPP: f64 = 0.01;
+
+/// The types an index's Bloom filter is written for: text, binary, whole numbers of 32 and 64 bits and decimals. Not dates,
+/// times, floats or booleans: a range already skips a file or a row group by a date or a time, and the others hold so few
+/// values, or `=` on them is so rare, that a filter wouldn't skip more than the range does. Not 8 or 16 bits either (few
+/// values), nor nested types.
+pub fn blooms_for(t: &datafusion::arrow::datatypes::DataType) -> bool {
+    use datafusion::arrow::datatypes::DataType::*;
+    matches!(t, Utf8 | LargeUtf8 | Utf8View | Binary | LargeBinary | BinaryView | FixedSizeBinary(_) | Decimal128(..) | Int32 | Int64 | UInt32 | UInt64)
 }
 
 /// The encoding of a file's `_version` column, by the first version it holds (`first`, none: PLAIN). Commits are a few
@@ -802,7 +977,7 @@ mod tests {
         use datafusion::arrow::datatypes::{DataType, Field};
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let keys = ["id".to_string()];
-        let (mut whole, mut taken) = (PARQUET.writer(schema.clone(), &keys).unwrap(), PARQUET.writer(schema.clone(), &keys).unwrap());
+        let (mut whole, mut taken) = (PARQUET.writer(schema.clone(), &keys, &Indexed::default()).unwrap(), PARQUET.writer(schema.clone(), &keys, &Indexed::default()).unwrap());
         let (mut out, mut early) = (vec![], 0);
         for k in 0..60i64 {
             let b = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(k * 10_000..(k + 1) * 10_000)) as ArrayRef]).unwrap();
@@ -817,6 +992,47 @@ mod tests {
         let (whole, rest) = (whole.finish().unwrap().bytes, taken.finish().unwrap().bytes);
         out.extend(rest);
         assert_eq!(out, whole);
+    }
+
+    /// An index adds a Bloom filter to the columns it names and nothing else. A file with no index is the bytes `writer` wrote
+    /// before indexes: its length and FNV-1a pinned (1000 rows of a whole number and a text, from the writer before this
+    /// change; no index changes nothing), and with `blooms: ["s"]` only s's column chunks carry a filter, which still reads back.
+    #[test]
+    fn an_index_adds_a_bloom_filter_and_nothing_else() -> anyhow::Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        const PINNED: (usize, u64) = (2827, 2791288708465987708);
+        let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ u64::from(*x)).wrapping_mul(0x0100_0000_01b3));
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true), Field::new("s", DataType::Utf8, true)]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![
+            Arc::new(Int64Array::from_iter_values(0..1000)) as ArrayRef,
+            Arc::new(StringArray::from_iter_values((0..1000).map(|k| format!("s{}", k * 7)))),
+        ])?;
+        let write = |blooms: &[&str]| -> anyhow::Result<Vec<u8>> {
+            let indexed = Indexed { blooms: blooms.iter().map(|b| b.to_string()).collect(), words: vec![] };
+            let mut w = PARQUET.writer(schema.clone(), &[], &indexed)?;
+            w.write(&batch)?;
+            Ok(w.finish()?.bytes)
+        };
+        let before = {
+            let mut w = writer(schema.clone(), &[], std::slice::from_ref(&batch))?;
+            w.write(&batch)?;
+            w.finish()?;
+            w.inner().clone()
+        };
+        let plain = write(&[])?;
+        assert_eq!(plain, before, "no index: the bytes the writer wrote before indexes");
+        assert_eq!((plain.len(), fnv(&plain)), PINNED, "the pinned length and checksum, as printed");
+        let with = write(&["s", "no_such_column", "i_not_text"])?;
+        let meta = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(with.clone()))?.metadata().clone();
+        assert_eq!(meta.file_metadata().num_rows(), 1000);
+        for rg in meta.row_groups() {
+            assert!(rg.column(0).bloom_filter_offset().is_none(), "i has none: no index names it as a Bloom column");
+            assert!(rg.column(1).bloom_filter_offset().is_some(), "s has its filter");
+        }
+        assert_ne!(with, plain);
+        Ok(())
     }
 
     /// A file's rows by their places, as Parquet's row selection: those its deletes leave in its range, or those at places.
@@ -895,7 +1111,7 @@ mod tests {
         let whole = RecordBatch::try_from_iter_with_nullable(columns.iter().map(|(name, _, a)| (*name, a.clone(), true)))?;
         for rows in [N as usize, 3, 0] {
             let of = whole.slice(0, rows);
-            let mut w = PARQUET.writer(of.schema(), &[])?;
+            let mut w = PARQUET.writer(of.schema(), &[], &Indexed::default())?;
             for from in (0..rows).step_by(100) {
                 w.write(&of.slice(from, 100.min(rows - from)))?;
             }
@@ -1149,7 +1365,7 @@ mod tests {
 
     /// The file `write_apart` makes of `batches` on `threads` threads, with some of its bytes taken out by `written` first.
     fn apart_file(batches: &[RecordBatch], keys: &[String], threads: usize) -> Result<Vec<u8>> {
-        let mut w = PARQUET.writer(batches[0].schema(), keys)?;
+        let mut w = PARQUET.writer(batches[0].schema(), keys, &Indexed::default())?;
         w.write_apart(batches, threads)?;
         w.end_apart(threads)?;
         let mut out = w.written(1);

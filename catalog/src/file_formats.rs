@@ -21,8 +21,14 @@ use std::sync::Arc;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 pub mod parquet;
+
+/// What a table's indexes ask of its files (`index::built`), by stored column names: `blooms` are the columns a
+/// file carries a Bloom filter for, `words` the columns it lists the words of (a later piece writes those).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Indexed { pub blooms: Vec<String>, pub words: Vec<String> }
 #[cfg(feature = "vortex")]
 pub mod vortex; // (built with the `vortex` feature only)
 
@@ -36,7 +42,7 @@ pub trait TableFileFormat: Sync + std::fmt::Debug {
     fn about(&self) -> &'static str;
     /// A file of rows of `schema`, written as they come. `keys`: the columns a row is looked up by (a format that can
     /// make a lookup cheap, such as Parquet's bloom filters and small row groups, does so for them).
-    fn writer(&self, schema: SchemaRef, keys: &[String]) -> Result<Box<dyn TableWriter>>;
+    fn writer(&self, schema: SchemaRef, keys: &[String], indexed: &Indexed) -> Result<Box<dyn TableWriter>>;
     /// What a scan reads files of this format with: DataFusion's format, with the session's options.
     fn reader(&self, state: &dyn Session) -> Arc<dyn FileFormat>;
     /// `file`, to be read for only these of its rows. None: the format can't read rows by their places (a table whose
@@ -48,6 +54,16 @@ pub trait TableFileFormat: Sync + std::fmt::Debug {
     /// `scan`, if it is this format's, filtering its rows as it decodes them (a filter's columns first, the others only
     /// for the rows it keeps), when it doesn't already: what a wide scan is read with (`optimize::late`). None: as it is.
     fn filtering(&self, _scan: &DataSourceExec) -> Option<Arc<dyn ExecutionPlan>> { None }
+    /// Is at most `most` of the work left of reading `scan`, one that `filtering` gave, where the condition `keys` of its filter (its
+    /// `expression_id`: the keys a join tells it) keeps the share `kept` of its rows, lying anywhere? As the pages of its largest file tell,
+    /// and a look at some of its rows. false: its format doesn't say.
+    fn worth<'a>(&self, _scan: &'a DataSourceExec, _ctx: &'a Arc<TaskContext>, _keys: u64, _kept: f64, _most: f64) -> BoxFuture<'a, bool> { Box::pin(async { false }) }
+    /// The pages of `column` (a table's column) in `file`, as the file's own column says them: the rows a scan of `file` reads by its
+    /// range, each page's least and greatest value and its NULLs (`best_pages.rs`). None: the format says none, or not for this file.
+    fn pages<'a>(&self, _scan: &'a DataSourceExec, _ctx: &'a Arc<TaskContext>, _file: &'a PartitionedFile, _column: &'a str) -> BoxFuture<'a, Option<Pages>> { Box::pin(async { None }) }
+    /// `file`, read for only these rows of it (`ranges`: sorted by their start, together `rows`, the file's own, all of its rows
+    /// at most once). A selection it has already is intersected. None: the format can't read it so (`pages` says the same).
+    fn only(&self, _file: PartitionedFile, _ranges: &[Range<usize>], _rows: usize) -> Option<PartitionedFile> { None }
     /// Is `filter`, over a scan's rows, one that `filtering` applies in every file, or leaves whole to the plan?
     fn applies(&self, _filter: &Arc<dyn PhysicalExpr>, _schema: &Schema) -> bool { true }
     /// Its files read a block at a time by their own index, if it can (`Blocks`): what a key lookup reads. None: a lookup
@@ -157,6 +173,25 @@ pub trait Take: Sync + std::fmt::Debug {
 /// Every file format this build has.
 pub fn all() -> impl Iterator<Item = &'static dyn TableFileFormat> {
     crate::registry::get().find::<FileFormats>().into_iter().flat_map(|f| f.0.iter().copied())
+}
+
+/// A run of a file's rows that one column's bounds cover: the rows (counted from the file's first row), the least and greatest
+/// value among them (typed NULLs where all are NULL) and how many are NULL.
+#[derive(Debug, Clone)]
+pub struct Page {
+    pub rows: Range<usize>,
+    pub min: ScalarValue,
+    pub max: ScalarValue,
+    pub nulls: usize,
+}
+
+/// A file's pages of one column (`TableFileFormat::pages`): the file's rows in all, the blocks a scan reads of it, and the pages of
+/// those blocks' rows, in the file's order.
+#[derive(Debug, Clone)]
+pub struct Pages {
+    pub rows: usize,
+    pub blocks: usize,
+    pub pages: Vec<Page>,
 }
 
 /// The rows of a file a scan reads, by their places in it: those its deletes leave, in its range; or those at `only`.
@@ -378,7 +413,7 @@ mod tests {
         fn name(&self) -> &'static str { "renamed" }
         fn ending(&self) -> &'static str { "renamed" }
         fn about(&self) -> &'static str { "renamed" }
-        fn writer(&self, schema: SchemaRef, keys: &[String]) -> Result<Box<dyn TableWriter>> { parquet::PARQUET.writer(schema, keys) }
+        fn writer(&self, schema: SchemaRef, keys: &[String], indexed: &Indexed) -> Result<Box<dyn TableWriter>> { parquet::PARQUET.writer(schema, keys, indexed) }
         fn reader(&self, state: &dyn Session) -> Arc<dyn FileFormat> { parquet::PARQUET.reader(state) }
         fn select(&self, _: PartitionedFile, _: &Rows) -> Option<PartitionedFile> { None }
     }
@@ -391,7 +426,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true)]));
         let file = |from: i64, format: &'static dyn TableFileFormat, deleted: Option<Vec<u64>>| {
-            let mut w = format.writer(schema.clone(), &[]).unwrap();
+            let mut w = format.writer(schema.clone(), &[], &Indexed::default()).unwrap();
             w.write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(from..from + 10))]).unwrap()).unwrap();
             let path = dir.join(format!("{from}.{}", format.ending()));
             std::fs::write(&path, w.finish().unwrap().bytes).unwrap();
@@ -428,7 +463,7 @@ mod tests {
         let (f, schema) = (default(), Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true)])));
         let mut paths = vec![];
         for from in [0i64, 10] {
-            let mut w = f.writer(schema.clone(), &[]).unwrap();
+            let mut w = f.writer(schema.clone(), &[], &Indexed::default()).unwrap();
             w.write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(from..from + 10))]).unwrap()).unwrap();
             let path = dir.join(format!("{from}.{}", f.ending()));
             std::fs::write(&path, w.finish().unwrap().bytes).unwrap();

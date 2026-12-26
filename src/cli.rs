@@ -725,7 +725,7 @@ async fn run() -> anyhow::Result<()> {
         Cmd::Token { dir, user, name } => {
             let here = node::native(false); // (a command of its own, not a guest: as `pondra lead`)
             let Ok(lake) = store::Lake::open(&dir, false, false, here.clone()).await else { anyhow::bail!("no lake at {dir} (pondra token takes a lake's folder, or its s3:// prefix)") };
-            let no_user = lake.cat.scan_raw("u/", "u0").await?.is_empty();
+            let no_user = !users::has_users(&lake).await?;
             drop(lake); // (what follows opens it as it needs: through the inbox, or leading for a moment)
             if user == "pondra" && no_user {
                 // (a lake with no user yet, as a follower on the network finds it: its first user, as a leader makes it)

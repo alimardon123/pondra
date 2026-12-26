@@ -188,6 +188,9 @@ file_shape engine
 file_numbers engine
 json_lines engine
 extension engine
+ext_requires engine
+clauses engine # (P1: an installed extension's clauses, read by the statement's doors)
+ext_jobs engine # (P3: an installed extension's jobs, its tasks and role, made and taken with its record)
 built_in_already engine
 table_formats engine
 outside engine
@@ -240,6 +243,8 @@ stamp_text engine
 json_rows engine
 keys_below engine
 kept_keys engine
+keys_first engine
+best_pages engine
 same_names engine
 kept engine
 kept_order engine
