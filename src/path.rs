@@ -338,7 +338,7 @@ impl<'a> Whole<'a> {
     /// its temporary tables before public's, as no stored one does.
     pub(crate) fn said(&self, sql: &str, own: bool) -> String {
         let Some((mut stmts, _)) = parse_text(sql) else { return sql.to_string() };
-        let mut walk = Walk { whole: Some(self.visible), view: true, ..Walk::new(&self.path, &self.skip, Some(&self.world), self.scope) };
+        let mut walk = Walk { whole: Some(self.visible), keeping: Keeping(vec![Keeps::All]), ..Walk::new(&self.path, &self.skip, Some(&self.world), self.scope) };
         if !own {
             walk.no_session();
         }
@@ -391,7 +391,7 @@ pub fn currents(lake: &Lake, sql: &str, scope: &Scope) -> String {
 /// has none, comes back as it came.
 fn currents_of(path: &Path, sql: &str, scope: &Scope) -> String {
     let Some((mut stmts, _)) = parse_text(sql) else { return sql.to_string() };
-    let mut walk = Currents { path, scope, changed: false, kept: false };
+    let mut walk = Currents { path, scope, changed: false, keeping: Keeping::default() };
     for s in stmts.iter_mut() {
         let _ = crate::walk::visit_mut(s, &mut walk);
     }
@@ -402,12 +402,12 @@ fn currents_of(path: &Path, sql: &str, scope: &Scope) -> String {
 }
 
 /// Writes a reader's `current_*` into a stored view's text (`currents_of`); nothing else changes. A statement that
-/// stores a body for its readers or callers (a view, a function, a macro) keeps its own, as `door` keeps them.
+/// stores a body for its readers or callers (a view, a function, a macro, a procedure) keeps its own, as `door` keeps them.
 struct Currents<'a> {
     path: &'a Path,
     scope: &'a Scope,
     changed: bool,
-    kept: bool,
+    keeping: Keeping,
 }
 
 /// Which of the words of `CURRENT` a statement stores as words, for whoever reads, calls or writes later (`keeps`).
@@ -419,7 +419,7 @@ pub(crate) enum Keeps {
     /// Who asks (`WHO`), in a table's DEFAULTs and CHECKs, which refuse them by name (`rules::who_asks`): the maker's name
     /// written in would be given to every user's rows.
     Who,
-    /// All: a view's query (not a materialized or a temporary one's, whose rows are its maker's), a function's or a macro's body.
+    /// All: a view's query (not a materialized or a temporary one's, whose rows are its maker's), a function's, a macro's or a procedure's body.
     All,
 }
 
@@ -429,7 +429,7 @@ pub(crate) fn keeps(s: &Statement) -> Keeps {
     use ast::{AlterColumnOperation, AlterTableOperation};
     match s {
         Statement::CreateView(v) if !v.materialized && !v.temporary => Keeps::All,
-        Statement::AlterView { .. } | Statement::CreateFunction(_) | Statement::CreateMacro { .. } => Keeps::All,
+        Statement::AlterView { .. } | Statement::CreateFunction(_) | Statement::CreateMacro { .. } | Statement::CreateProcedure { .. } => Keeps::All,
         Statement::CreateTable(c) if c.query.is_none() && !c.temporary => Keeps::Who,
         // (`ALTER COLUMN c TYPE t USING e` works its value out now)
         Statement::AlterTable(a) if a.operations.iter().any(|o| !matches!(o, AlterTableOperation::AlterColumn { op: AlterColumnOperation::SetDataType { .. }, .. })) => Keeps::Who,
@@ -437,28 +437,40 @@ pub(crate) fn keeps(s: &Statement) -> Keeps {
     }
 }
 
+/// What the statement a walk is in keeps: its own, or all, in the body of one that keeps all (a procedure's statements).
+#[derive(Default)]
+pub(crate) struct Keeping(Vec<Keeps>);
+
+impl Keeping {
+    pub(crate) fn enter(&mut self, s: &Statement) { self.0.push(if self.now() == Keeps::All { Keeps::All } else { keeps(s) }); }
+
+    pub(crate) fn leave(&mut self) { self.0.pop(); }
+
+    pub(crate) fn now(&self) -> Keeps { self.0.last().copied().unwrap_or_default() }
+}
+
 impl VisitorMut for Currents<'_> {
     type Break = ();
 
     fn pre_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<()> {
-        self.kept = keeps(s) != Keeps::None;
+        self.keeping.enter(s);
         ControlFlow::Continue(())
     }
 
     fn post_visit_statement(&mut self, _: &mut Statement) -> ControlFlow<()> {
-        self.kept = false;
+        self.keeping.leave();
         ControlFlow::Continue(())
     }
 
     fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
-        if !self.kept {
+        if self.keeping.now() == Keeps::None {
             named_currents(s, true);
         }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-        if self.kept {
+        if self.keeping.now() != Keeps::None {
             return ControlFlow::Continue(());
         }
         if let Some(w) = current_word(e, true) {
@@ -861,8 +873,7 @@ struct Walk<'a> {
     temp_routines: Vec<String>, // the session's temporary functions
     wanted: Vec<(Fam, Vec<String>)>, // (each name met, in its parts)
     changed: bool,
-    view: bool,               // inside a stored view's query: its current_* stay, worked out as each reader reads it (`currents`)
-    who: bool,                // is who asks written in here? Not at the Postgres port, whose rewrite says it, nor in what keeps it (`Keeps::Who`)
+    keeping: Keeping,         // (which current_* stay words here: a stored view's all do, worked out as each reader reads it, `currents`)
     whole: Option<&'a Visible>, // this lake's public is written too where it is hidden, which a name is otherwise without (`Whole`)
 }
 
@@ -888,8 +899,11 @@ impl<'a> Walk<'a> {
         let (tables, views) = crate::temp::listed();
         let sent = crate::query::SENT.try_with(|t| t.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()).unwrap_or_default();
         let temp = tables.into_iter().map(|(n, _)| n).chain(views.into_iter().map(|(n, _)| n)).chain(sent).collect();
-        Walk { path, skip, scope, world, ctes: vec![], temp, temp_routines: crate::temp::routine_names(), wanted: vec![], changed: false, view: false, who: !scope.on_postgres(), whole: None }
+        Walk { path, skip, scope, world, ctes: vec![], temp, temp_routines: crate::temp::routine_names(), wanted: vec![], changed: false, keeping: Keeping::default(), whole: None }
     }
+
+    /// Is who asks written in here? Not at the Postgres port, whose rewrite says it, nor in what keeps it.
+    fn says_who(&self) -> bool { !self.scope.on_postgres() && self.keeping.now() != Keeps::Who }
 
     /// For what a session didn't write, which reads nothing of the session's own.
     fn no_session(&mut self) {
@@ -998,7 +1012,7 @@ impl<'a> Walk<'a> {
     /// `current_database()`, `current_catalog()` and `current_schema()` (or the bare words): the
     /// session's names, as text. A stored view's stay (a reader's session has its own).
     fn current(&mut self, e: &mut Expr, word: &str) {
-        if self.world.is_none() || self.view {
+        if self.world.is_none() || self.keeping.now() == Keeps::All {
             return;
         }
         *e = current_value(self.path, word, self.scope);
@@ -1049,8 +1063,8 @@ impl VisitorMut for Walk<'_> {
     }
 
     fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
-        if self.world.is_some() && !self.view {
-            named_currents(s, self.who);
+        if self.world.is_some() && self.keeping.now() != Keeps::All {
+            named_currents(s, self.says_who());
         }
         ControlFlow::Continue(())
     }
@@ -1075,7 +1089,7 @@ impl VisitorMut for Walk<'_> {
     }
 
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-        if let Some(w) = current_word(e, self.who) {
+        if let Some(w) = current_word(e, self.says_who()) {
             self.current(e, &w);
             return ControlFlow::Continue(());
         }
@@ -1091,7 +1105,7 @@ impl VisitorMut for Walk<'_> {
     }
 
     fn pre_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<()> {
-        self.who = !self.scope.on_postgres() && keeps(s) != Keeps::Who;
+        self.keeping.enter(s);
         match s {
             Statement::Insert(i) => {
                 if let TableObject::TableName(n) = &mut i.table {
@@ -1124,9 +1138,6 @@ impl VisitorMut for Walk<'_> {
                     self.name(&mut n, match what { crate::view_clauses::Named::Task => Fam::Task, crate::view_clauses::Named::Table => Fam::Relation }, false);
                     crate::text::object(&n)
                 });
-                if !v.materialized && !v.temporary {
-                    self.view = true; // (a materialized view computes its rows now; a temporary one is the session's)
-                }
             }
             // (the index's own name isn't placed by the path: an index is made in its table's schema, `index::made`)
             Statement::CreateIndex(i) => {
@@ -1167,7 +1178,6 @@ impl VisitorMut for Walk<'_> {
             }
             Statement::AlterView { name, .. } => {
                 self.name(name, Fam::Relation, false);
-                self.view = true; // (ALTER VIEW v AS query: a stored view's query, as CREATE VIEW's is)
             }
             Statement::AlterIndex { name, .. } => {
                 self.name(name, Fam::Relation, false);
@@ -1214,11 +1224,9 @@ impl VisitorMut for Walk<'_> {
             }
             Statement::CreateFunction(f) => {
                 self.name(&mut f.name, Fam::Routine, true);
-                self.view = true; // (a function's body is its caller's: its current_schema() is read where it is called)
             }
             Statement::CreateMacro { name, .. } => {
                 self.name(name, Fam::Routine, true);
-                self.view = true; // (a macro's body is written into its caller's SQL: its current_schema() is the caller's)
             }
             Statement::Call(f) => {
                 self.name(&mut f.name, Fam::Routine, false);
@@ -1236,12 +1244,8 @@ impl VisitorMut for Walk<'_> {
         ControlFlow::Continue(())
     }
 
-    /// A stored view's (or a function's or a macro's) statement ends here: what follows is the session's again.
-    fn post_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<()> {
-        if matches!(s, Statement::CreateView(_) | Statement::AlterView { .. } | Statement::CreateFunction(_) | Statement::CreateMacro { .. }) {
-            self.view = false;
-        }
-        self.who = !self.scope.on_postgres();
+    fn post_visit_statement(&mut self, _: &mut Statement) -> ControlFlow<()> {
+        self.keeping.leave();
         ControlFlow::Continue(())
     }
 }
@@ -1696,7 +1700,8 @@ mod tests {
     fn what_is_stored_keeps_who_asks() {
         let (crm, none) = (parse("lake", "crm"), world(&[], &[]));
         for sql in ["CREATE TABLE t (id INT, who TEXT DEFAULT current_user)", "CREATE TABLE t (id INT, who TEXT, CHECK (who = session_user))", "ALTER TABLE t ADD COLUMN who TEXT DEFAULT current_role",
-            "ALTER TABLE t ALTER COLUMN who SET DEFAULT current_user", "ALTER TABLE t ADD CONSTRAINT c CHECK (who = current_user)", "CREATE MACRO me() AS current_user", "CREATE FUNCTION me() RETURNS TEXT RETURN current_user"] {
+            "ALTER TABLE t ALTER COLUMN who SET DEFAULT current_user", "ALTER TABLE t ADD CONSTRAINT c CHECK (who = current_user)", "CREATE MACRO me() AS current_user", "CREATE FUNCTION me() RETURNS TEXT RETURN current_user",
+            "CREATE PROCEDURE note AS BEGIN INSERT INTO log VALUES (current_user); DELETE FROM log WHERE who <> current_user; END"] {
             let kept = rewrite(&crm, &none, sql);
             assert!(!kept.contains("'pondra'") && WHO.iter().any(|w| kept.contains(w)), "{kept}");
         }
