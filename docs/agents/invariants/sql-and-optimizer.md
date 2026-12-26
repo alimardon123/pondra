@@ -240,8 +240,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    inside an aggregate, any other aggregate, a filtered dimension, and one text column alone (TPC-DS q05 was 8% slower)
    leave the plan as it was. Where the rest's groups are found by their keys' places (`few_groups::near`: whole numbers,
    8,192 groups or fewer, 16 rows each) it is grouped first by any number of keys, whatever the dimensions give the
-   grouping, and they may be filtered, as long as the joins keep half of its rows: TPC-DS q99 at SF5 57 -> 41 ms, q70
-   93 -> 49. It looks through a projection of columns as they are (the join order puts one over the joins it reorders)
+   grouping, and they may be filtered, as long as the joins keep half of its rows and half a
+   million rows' joins are saved (q77's 300,000 were 7% slower): TPC-DS q99 at SF5 57 -> 41 ms, q70 93 -> 49. It looks through a projection of columns as they are (the join order puts one over the joins it reorders)
    and runs just after the join order. At SF10 in process against main: TPC-DS q22 3.46 -> 0.42 s,
    q86 0.079 -> 0.070, q23 1.89 -> 1.80; every other TPC-H and TPC-DS plan as it was; the same answers.
    `cargo test --lib eager::`
