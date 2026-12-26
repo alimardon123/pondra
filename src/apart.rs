@@ -42,7 +42,7 @@
 //! from the subquery: each row was compared with itself, and every one was the highest (12-22). The subquery's column is
 //! given a name of its own first, which nothing else in a plan has. The rule also let an expression's name go with the
 //! comparison in it, and the step over a select list, a GROUP BY or a FILTER then found no such column: it keeps it.
-use crate::optimize::{any_expr, any_in, any_step, expr_up, exprs_mapped, plans_down, plans_told, plans_up};
+use crate::optimize::{any_expr, any_in, any_step, expr_up, exprs_mapped, plans_down, plans_typed, plans_up};
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, JoinType, NullEquality, Result};
 use datafusion::logical_expr::expr::Alias;
@@ -222,7 +222,7 @@ impl OptimizerRule for Leaves {
             })?;
             match before {
                 // (a union whose sides can't be put in one order: the plan as it was, as above)
-                Some(before) if out.transformed => Ok(plans_told(out.data, &mut in_one_order).map_or_else(|_| Transformed::no(before), |p| Transformed::yes(p.data))),
+                Some(before) if out.transformed => Ok(plans_typed(out.data, &mut in_one_order).map_or_else(|_| Transformed::no(before), |p| Transformed::yes(p.data))),
                 _ => Ok(out),
             }
         })
@@ -230,19 +230,17 @@ impl OptimizerRule for Leaves {
 }
 
 impl Leaves {
-    /// A select list with what the rule takes out of it moved down, its columns in the order they had.
+    /// A select list with what the rule takes out of it moved down, its columns the ones it had, in their order; an error where
+    /// the rule makes others of them.
     fn moved(&self, p: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
-        let was = p.schema().clone();
-        let out = self.further(p, config)?;
+        let out = self.further(p.clone(), config)?;
         if !out.transformed {
             return Ok(out);
         }
-        let out = if names(out.data.schema()).eq(names(&was)) { out.data } else { in_order(out.data, &was)? };
-        let bare = matches!(out, LogicalPlan::Union(_)) && was.iter().any(|(table, _)| table.is_some());
-        if bare || any_step(&out, &mut nameless) {
-            return datafusion::common::internal_err!("a union's columns have no table's name"); // (`rewrite` leaves the list as it was)
+        match as_it_was(out.data, &p) {
+            Some(out) => Ok(Transformed::yes(out)),
+            None => datafusion::common::internal_err!("the rule gave a column another value"),
         }
-        Ok(Transformed::yes(out))
     }
 
     /// `moved`, its columns as the rule leaves them.
@@ -257,7 +255,9 @@ impl Leaves {
         if !out.transformed {
             return Ok(out);
         }
-        let (deep, dropped, tell) = (more(depths(&out.data), depths(&p)), more(told(&p), told(&out.data)), telling(list));
+        let (now, was) = (depths(&out.data), depths(&p));
+        let deep = now.into_iter().any(|(name, d)| d > was.get(&name).copied().unwrap_or(0));
+        let (dropped, tell) = (as_it_was(out.data.clone(), &p).is_none(), telling(list));
         if dropped && tell.contains(&true) {
             return self.hiding(list, &tell, config);
         }
@@ -325,28 +325,13 @@ fn telling(list: &Projection) -> Vec<bool> {
 /// Whether `p` is a select list with an item that is `telling`.
 fn tells(p: &LogicalPlan) -> bool { matches!(p, LogicalPlan::Projection(list) if telling(list).contains(&true)) }
 
-/// How many select lists of `plan` tell each name (`telling`), and of which column, where it is one: with `SELECT b.id FROM a JOIN b` of
-/// `(SELECT b.id …) q` dropped, `q` names its two `id`s apart by a list of its own, whose `id` is `a`'s.
-fn told(plan: &LogicalPlan) -> HashMap<(String, Option<Column>), usize> {
-    let mut found = HashMap::new();
-    any_step(plan, &mut |p| {
-        if let LogicalPlan::Projection(list) = p {
-            for ((e, f), _) in list.expr.iter().zip(list.schema.fields()).zip(telling(list)).filter(|(_, tells)| *tells) {
-                let of = match e.clone().unalias() {
-                    Expr::Column(c) => Some(c),
-                    _ => None,
-                };
-                *found.entry((f.name().clone(), of)).or_default() += 1;
-            }
-        }
-        false
-    });
-    found
-}
-
-/// Whether `now` counts more of anything than `was` does.
-fn more<K: std::hash::Hash + Eq>(now: HashMap<K, usize>, was: HashMap<K, usize>) -> bool {
-    now.into_iter().any(|(of, n)| n > was.get(&of).copied().unwrap_or(0))
+/// What the rule made of `p`, giving `p`'s columns in their order; None where one has another value by now (`same_values`), or is asked
+/// of a union by a table's name (`nameless`).
+fn as_it_was(out: LogicalPlan, p: &LogicalPlan) -> Option<LogicalPlan> {
+    let was = p.schema();
+    let out = if names(out.schema()).eq(names(was)) { out } else { in_order(out, was).ok()? };
+    let bare = matches!(out, LogicalPlan::Union(_)) && was.iter().any(|(table, _)| table.is_some());
+    (!bare && !any_step(&out, &mut nameless) && crate::same_values::same_values(p, &out)).then_some(out)
 }
 
 /// Whether `p` asks a union for a column by a table's name, which a union gives none of: one given more columns by the rule takes its
@@ -393,7 +378,9 @@ fn named_apart(p: &LogicalPlan) -> bool {
 /// The names of a step's columns, in their order.
 fn names(s: &DFSchema) -> impl Iterator<Item = &str> + Clone { s.fields().iter().map(|f| f.name().as_str()) }
 
-/// A union whose sides give the same columns in several orders gives them in its first side's, which is its own.
+/// A union whose sides give the same columns in several orders gives them in its first side's, which is its own. And its column may be
+/// NULL where any side's may: one the rule gave more columns has its first side's word on that (`coalesce(q.j, '{}')` over a union
+/// whose first side has no NULL was then planned as `q.j`, 12-26).
 fn in_one_order(p: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     let LogicalPlan::Union(mut u) = p else { return Ok(Transformed::no(p)) };
     let mut moved = false;
@@ -404,6 +391,12 @@ fn in_one_order(p: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         }
         let ordered = in_order(u.inputs[i].as_ref().clone(), first)?;
         u.inputs[i] = Arc::new(ordered);
+        moved = true;
+    }
+    let null = |i: usize| u.inputs.iter().any(|side| side.schema().field(i).is_nullable());
+    if u.schema.fields().iter().enumerate().any(|(i, f)| !f.is_nullable() && null(i)) {
+        let columns = u.schema.iter().enumerate().map(|(i, (of, f))| (of.cloned(), Arc::new(f.as_ref().clone().with_nullable(f.is_nullable() || null(i)))));
+        u.schema = Arc::new(DFSchema::new_with_metadata(columns.collect(), u.schema.metadata().clone())?);
         moved = true;
     }
     Ok(Transformed::new_transformed(LogicalPlan::Union(u), moved))

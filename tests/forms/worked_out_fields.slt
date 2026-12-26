@@ -439,3 +439,60 @@ query TTI
 SELECT a.j -> 'o' ->> 'p', b.j -> 'o' ->> 'p', count(*) FROM wo_a a JOIN wo_b b ON a.k = b.k GROUP BY 1, 2
 ----
 NULL NULL 1
+
+# a list between that works a path's column out again, in one side of a union and over it
+statement ok
+CREATE TABLE wo_d (id INT, x INT, j JSON)
+
+statement ok
+CREATE TABLE wo_e (id INT, s STRUCT(a INT, b INT), j JSON)
+
+statement ok
+INSERT INTO wo_d VALUES (6, NULL, NULL), (4, 2, '{"n": 3}')
+
+statement ok
+INSERT INTO wo_e VALUES (9, NULL, '{"n": 3}')
+
+query IT
+SELECT p.s.a, p.j ->> 'n' FROM (SELECT id, s AS s, CASE WHEN id > 2 THEN j END AS j FROM (SELECT id, {'a': id} AS s, coalesce(j, '{"n": 0}') AS j FROM (SELECT id, s, coalesce(j, '{"n": 1}') AS j FROM wo_e UNION ALL SELECT id, {'a': x, 'b': id}, j FROM wo_d) u) q) p ORDER BY 1
+----
+4 3
+6 0
+9 3
+
+# one path twice in a list
+query TTTT
+SELECT p.j ->> 'n', p.j ->> 'n', max(p.j ->> 'n') OVER (), max(p.j ->> 'n') OVER () FROM wo_d p WHERE p.id = 4
+----
+3 3 3 3
+
+# a union whose first side has no NULL, given a field more: its column is still NULL where the second side's is
+statement ok
+CREATE TABLE wo_f (k INT, s STRUCT(x INT, y TEXT))
+
+statement ok
+INSERT INTO wo_f VALUES (NULL, {'x': 1, 'y': 'a'}), (2, {'x': 2, 'y': 'b'})
+
+query ITI
+SELECT q.s.x, (q.s).y, coalesce(q.k, 7) FROM (SELECT 1 AS k, s FROM wo_f UNION ALL SELECT k, s FROM wo_f) q WHERE q.s IS NOT NULL ORDER BY 1, 3
+----
+1 a 1
+1 a 7
+2 b 1
+2 b 2
+
+query IIT
+SELECT q.s.x, coalesce(q.k, 7), q.k IS NULL FROM (SELECT 1 AS k, s FROM wo_f UNION ALL SELECT k, s FROM wo_f) q WHERE q.s IS DISTINCT FROM {'x': 0, 'y': 'a'} ORDER BY q.s, 2
+----
+1 1 false
+1 7 true
+2 1 false
+2 2 false
+
+query III
+SELECT x, s.x, coalesce(k, 7) FROM (SELECT q.s.x AS x, q.s, q.k FROM (SELECT 1 AS k, s FROM wo_f UNION ALL SELECT k, s FROM wo_f) q LIMIT 10) z ORDER BY 1, 3
+----
+1 1 1
+1 1 7
+2 2 1
+2 2 2

@@ -242,6 +242,7 @@ json_rows engine
 keys_below engine
 kept_keys engine
 same_names engine
+same_values engine
 kept engine
 kept_order engine
 refusals engine
