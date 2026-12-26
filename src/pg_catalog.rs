@@ -957,7 +957,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
         if hidden.get(&r.oid).is_some_and(|gone| i.names_hidden(meta.as_deref(), |c| gone.iter().any(|g| g == c))) {
             continue; // (its definition would name a column its reader may not read, 11-09 audit M2)
         }
-        let name = crate::text::split(&k[3..]).1.to_string();
+        let name = crate::text::split(&k).1.to_string();
         let at: Vec<i16> = i.keys.iter().map(|key| {
             let column = key.expr.strip_prefix('"').and_then(|e| e.strip_suffix('"')).filter(|c| !c.contains('"'));
             let named = column.map(|c| meta.as_ref().map_or(c, |m| m.name_of(c)));
@@ -970,7 +970,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
         }
         let def = crate::index::create_sql(&crate::objects::ident(&name), &table, &i, meta.as_deref());
         let (keys, options) = (crate::index::keys_sql(&i, meta.as_deref()), i.keys.iter().map(|key| key_option(&key.rest)).collect());
-        indexes.push(PgIndex { oid: oid("ix", &k[3..]), schema: r.schema.clone(), name, table: r.oid, table_name: r.name.clone(), types: types_at(r, &at), at, keys, options, def, unique: false });
+        indexes.push(PgIndex { oid: oid("ix", &k), schema: r.schema.clone(), name, table: r.oid, table_name: r.name.clone(), types: types_at(r, &at), at, keys, options, def, unique: false });
     }
     // An enforced UNIQUE is an index too, as Postgres makes one for it (`\d` lists it).
     for r in &rels {

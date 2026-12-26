@@ -330,8 +330,8 @@ fn indexes<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Re
                     continue;
                 }
                 let lake_part = if name == here { String::new() } else { format!("{}.", ident(&name)) };
-                let def = crate::index::create_sql(&ident(crate::text::split(&k[3..]).1), &format!("{lake_part}{}", name_sql(&i.table)), &i, meta.as_deref());
-                all.push(Object::new("index", &name, &k[3..], Some(def)));
+                let def = crate::index::create_sql(&ident(crate::text::split(&k).1), &format!("{lake_part}{}", name_sql(&i.table)), &i, meta.as_deref());
+                all.push(Object::new("index", &name, &k, Some(def)));
             }
         }
         Ok(all)

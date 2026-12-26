@@ -1406,7 +1406,7 @@ pub(crate) fn indexes_in(lake: &Lake, all: &mut Vec<(String, crate::index::Index
                 i.table = r.to.clone();
             }
         }
-        all.extend(t.kept.indexes.iter().map(|k| (crate::index::key(&k.name), k.index.clone())));
+        all.extend(t.kept.indexes.iter().map(|k| (k.name.clone(), k.index.clone())));
     });
 }
 

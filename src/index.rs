@@ -27,9 +27,9 @@ use std::sync::Arc;
 
 pub fn key(name: &str) -> String { format!("ix/{name}") }
 
-/// The lake's indexes by their keys, as this statement's transaction has them (`txn::indexes_in`): what a list of them reads.
+/// The lake's indexes by their names, as this statement's transaction has them (`txn::indexes_in`): what a list of them reads.
 pub(crate) async fn every(lake: &Lake) -> Result<Vec<(String, Index)>> {
-    let mut all = lake.cat.scan::<Index>("ix/", "ix0").await?;
+    let mut all = crate::records::Of::<Index>::new("ix/").all(&lake.cat).await?;
     crate::txn::indexes_in(lake, &mut all);
     Ok(all)
 }
