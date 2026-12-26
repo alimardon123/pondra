@@ -27,6 +27,8 @@ const builtin = (name) => import(/* webpackIgnore: true */ /* @vite-ignore */ `n
 
 /** The same at once. Undefined in a browser, and in a Node before 20.16. */
 const builtinNow = (name) => globalThis.process?.getBuiltinModule?.(`node:${name}`);
+// In a program (Node, Bun, Deno), not a web page: a lake is in this process, and files are this machine's.
+const inProgram = Boolean(globalThis.process?.versions?.node);
 
 /** A random id. A page that isn't served over https has no `crypto.randomUUID`, but random bytes it has. */
 const randomUUID = () => crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -803,8 +805,8 @@ let turn = Promise.resolve();
 /** Opens `lake` for `db` (connect()'s): another connection to the node held here, a node in this process,
  * or one beside it. */
 async function opening(db, lake, { python, port }, settings) {
-  if (!files && port !== undefined) throw new Error("connect(…, { port }): a web page listens on no port");
-  if (files && !lake.includes("://") && lake !== ":memory:") {
+  if (!inProgram && port !== undefined) throw new Error("connect(…, { port }): a web page listens on no port");
+  if (inProgram && !lake.includes("://") && lake !== ":memory:") {
     const { resolve } = await builtin("path");
     lake = resolve(lake); // (its node makes the folder, its user's alone)
   }
@@ -812,10 +814,10 @@ async function opening(db, lake, { python, port }, settings) {
   // (a setting as text, String(true) being "true"; a list, `attach: ["sales=/data/sales"]`, as it is)
   const given = Object.fromEntries(Object.entries(settings).filter(([, v]) => v != null).map(([k, v]) => [k, Array.isArray(v) ? v.map(String) : String(v)]));
   if (!(held && lake !== ":memory:" && held.lake === lake)) {
-    if (!files && held) throw new Error(`this page has ${held.lake} open, and holds one lake at a time: close its connections first`);
-    const addon = held || !files ? null : await nativeModule().catch(() => null); // (no library: a node beside this process)
+    if (!inProgram && held) throw new Error(`this page has ${held.lake} open, and holds one lake at a time: close its connections first`);
+    const addon = held || !inProgram ? null : await nativeModule().catch(() => null); // (no library: a node beside this process)
     // (a worker thread's connect() finds the library holding another thread's node: it says so, by name)
-    const opened = !files ? await (await import("./page.js")).inPage(lake, given) : addon && (await here(addon, lake, { python, port }, given).catch((e) => (/open in this process already/.test(e.message) ? null : Promise.reject(e))));
+    const opened = !inProgram ? await (await import("./page.js")).inPage(lake, given) : addon && (await here(addon, lake, { python, port }, given).catch((e) => (/open in this process already/.test(e.message) ? null : Promise.reject(e))));
     if (!opened) {
       const { attach = [], ...env } = given;
       return beside(db, lake, { python, port, flags: [attach].flat().flatMap((a) => ["--attach", a]), env: settingsEnv(env) });
