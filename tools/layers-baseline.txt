@@ -19,6 +19,7 @@ kafka -> tls  3
 kafka_client -> crypto  7
 kafka_client -> wasm32  2
 kv -> wasm32  5
+lanes -> unsafe  5
 lib -> unsafe  1
 lib -> wasm32  1
 machine -> wasm32  2
