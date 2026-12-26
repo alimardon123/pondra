@@ -441,9 +441,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    literal, a widening cast, a sum or product of DECIMALs with room for every value (`safe`), and a sum's type is one whose sums
    can't pass their own (`exact`): a division, or a BIGINT's sum, would fail for a row its condition leaves out.
    `cargo test --lib pivoted::`, `tests/forms/pivots.slt`
-636. **A place is no more than a remembered answer of the table's** (`places.rs`). Where every key of a grouping is a whole number and
-   the values lie close together, a row's group is read at its keys' places in their columns' ranges, put together, NULL the first of
-   each. A place met for the first time is asked of `few_groups`' table, which alone holds the keys and numbers the groups; a value
-   outside a range moves the ranges, and every place is empty again. So the groups, their order and what goes up are the table's, and
-   where the values lie too far apart (past 65,536 places, or eight a row) the table goes on as if there had been none.
+636. **A place is no more than a remembered answer of the table's** (`places.rs`). Where every key of a grouping is a whole number, a
+   boolean or a text of 12 bytes or fewer (by its number among the column's texts) and the values lie close together, a row's group
+   is read at its keys' places in their columns' ranges, put together, NULL the first of each. A place met for the first time is
+   asked of `few_groups`' table, which alone holds the keys and numbers the groups; a value outside a range moves the ranges, and
+   every place is empty again. So the groups, their order and what goes up are the table's, and where the values lie too far apart
+   (past 262,144 places, four for each group the rows are worth, or 32 a row) the table goes on as if there had been none.
    `cargo test --lib places::`, `few_groups::`
