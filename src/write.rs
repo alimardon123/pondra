@@ -3062,7 +3062,7 @@ async fn write_rows_as_body(lake: &Lake, ctx: &SessionContext, table: &str, meta
     use datafusion::arrow::datatypes::DataType;
     use datafusion::prelude::{cast as cast_to, Expr};
     let given = df.schema().columns(); // (the table's first columns, by position: the others are left out)
-    let scope = crate::rights::Scope::of_session(ctx.state().config()); // (whom the DEFAULTs' `nextval`s move for: the session's, `session_for`)
+    let scope = crate::rights::Scope::of_session(ctx.state_ref().read().config()); // (whom the DEFAULTs' `nextval`s move for: the session's, `session_for`)
     // (the query's start: a left-out column's `DEFAULT now()` is the `now()` its SELECT gives)
     let at = df.clone().into_parts().0.execution_props().query_execution_start_time;
     let (columns, df, rules) = match &meta {
@@ -4237,7 +4237,7 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
                     *text = told;
                 }
             }
-            Ddl::Constraint { table, change: Rule::AddCheck(_, check) | Rule::AddRule(crate::rules::Expect { check, .. }) }
+            Ddl::Constraint { table, change: Rule::AddCheck(_, check) | Rule::AddUnproven(_, check) | Rule::AddRule(crate::rules::Expect { check, .. }) }
             | Ddl::Index(crate::index::Change::Create { table, predicate: Some(check), .. })
             | Ddl::Users(Right::Grant { on: On::Table(table), rows: Some(check), .. } | Right::Revoke { on: On::Table(table), rows: Some(check), .. }) => {
                 let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue };

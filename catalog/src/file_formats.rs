@@ -239,10 +239,10 @@ pub struct Rows<'a> {
 /// Files of `format` at `paths` (full URLs), as one read, as DataFusion's own `read_parquet` reads Parquet ones: `schema`
 /// theirs, or none to take it from the first.
 pub async fn read(ctx: &datafusion::prelude::SessionContext, format: &dyn TableFileFormat, paths: Vec<String>, schema: Option<SchemaRef>) -> Result<datafusion::prelude::DataFrame> {
-    use datafusion::datasource::listing::{ListingTable, ListingTableConfig, ListingTableUrl};
+    use datafusion::datasource::listing::{ListingTable, ListingTableConfig};
     anyhow::ensure!(!paths.is_empty(), "no files to read");
     let state = ctx.state();
-    let urls = paths.iter().map(ListingTableUrl::parse).collect::<datafusion::error::Result<Vec<_>>>()?;
+    let urls = paths.iter().map(|p| crate::scan::listed(p)).collect::<datafusion::error::Result<Vec<_>>>()?;
     let config = ListingTableConfig::new_with_multi_paths(urls).with_listing_options(listing(format, &state));
     let config = match schema {
         Some(s) => config.with_schema(s),

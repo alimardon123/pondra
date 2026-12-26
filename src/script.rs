@@ -397,7 +397,7 @@ fn parse(text: &str) -> Result<Steps> {
 
 static OPENER: LazyLock<regex::Regex> = LazyLock::new(|| {
     let words = KINDS.iter().map(|(w, _)| *w).collect::<Vec<_>>().join("|");
-    regex::Regex::new(&format!(r"(?is)^(?:[a-z_]\w*\s*:\s*)?(?:{words}|\$\w+\s*=\s*async)\b")).expect("a regex")
+    regex::Regex::new(&format!(r"(?is)^(?:[^\W\d]\w*\s*:\s*)?(?:{words}|\$\w+\s*=\s*async)\b")).expect("a regex")
 });
 
 /// Is `sql` a statement only a script has (a block, a branch, a loop, `PRINT`, `RAISE`, …), or one

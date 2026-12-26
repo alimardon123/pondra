@@ -651,7 +651,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("order by column out of bounds") => "42P10", // invalid_column_reference (`ORDER BY 5` past the select list's columns, as Postgres has it)
         _ if has("the window ") && has(" is not defined") => "42704", // undefined_object (`OVER w` with no WINDOW clause)
         _ if has("ambiguous reference to unqualified field") => "42702",                        // ambiguous_column (DataFusion's words: `age` that both sides of a join have)
-        _ if has("no field named") || has("column") && has("not found") || has("no column ") || has("column \"") && has("\" of relation \"") && has("does not exist") => "42703", // undefined_column
+        _ if has("no field named") || has("not found in struct") || has("column") && has("not found") || has("no column ") || has("column \"") && has("\" of relation \"") && has("does not exist") => "42703", // undefined_column
         _ if has("constraint \"") && has("\" of relation \"") && has("does not exist") => "42704", // undefined_object (Postgres's code for a constraint that isn't there)
         _ if has("invalid function") || has("function") && (has("not found") || has("does not exist")) || has("no function ") => "42883", // undefined_function
         _ if has("table '") && has("not found") || has("no table ") || has("no table or view") || has("no view ") || has("relation") && has("does not exist") || has("invalid qualifier") => "42P01", // undefined_table
@@ -1022,6 +1022,7 @@ mod tests {
         let of = |s: &str| super::of(&anyhow::anyhow!("{s}"));
         assert_eq!(of("Error during planning: table 'datafusion.public.nope' not found"), "42P01");
         assert_eq!(of("Schema error: No field named nope. Valid fields are t.a."), "42703");
+        assert_eq!(of("Error during planning: Field nope not found in struct"), "42703"); // (`s.nope`)
         assert_eq!(of("Schema error: Ambiguous reference to unqualified field age"), "42702");
         assert_eq!(of("column \"t.name\" must appear in the GROUP BY clause or be used in an aggregate function"), "42803");
         assert_eq!(of("Error during planning: The window w is not defined!"), "42704");

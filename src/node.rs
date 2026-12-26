@@ -12885,7 +12885,7 @@ mod tests {
                 Box::pin(async move {
                     let ctx = crate::query::session_for(&lake, "", "", None, &scope).await.unwrap();
                     let kept = match lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap() {
-                        Some(meta) => Some(crate::query::named(&ctx, crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()),
+                        Some(meta) => Some(crate::query::named(crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()),
                         None => None,
                     };
                     if let Some(k) = &kept {
@@ -12958,7 +12958,7 @@ mod tests {
                 Box::pin(async move {
                     let ctx = crate::query::session_for(&lake, "", "", None, &scope).await.unwrap();
                     let kept = match lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap() {
-                        Some(meta) => Some(crate::query::named(&ctx, crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()),
+                        Some(meta) => Some(crate::query::named(crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()),
                         None => None,
                     };
                     ctx.register_table("anomalies", Box::pin(crate::anomalies::table(&lake, kept, &scope)).await.unwrap()).unwrap();
@@ -13019,7 +13019,7 @@ mod tests {
                 Box::pin(async move {
                     let ctx = crate::query::session_for(&lake, "", "", None, &scope).await.unwrap();
                     let kept = match lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap() {
-                        Some(meta) => Some(crate::query::named(&ctx, crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()),
+                        Some(meta) => Some(crate::query::named(crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()),
                         None => None,
                     };
                     if let Some(k) = &kept {
@@ -13160,7 +13160,7 @@ mod tests {
                     let node = crate::auth::Principal::node().scope;
                     let ctx = crate::query::session_for(&lake, "", "", None, &node).await.unwrap();
                     let meta = lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap().unwrap();
-                    ctx.register_table("kept", crate::query::named(&ctx, crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &node).await.unwrap(), &meta, false).unwrap()).unwrap();
+                    ctx.register_table("kept", crate::query::named(crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &node).await.unwrap(), &meta, false).unwrap()).unwrap();
                     ctx.sql("SELECT * FROM kept WHERE fact IS NOT NULL").await.unwrap().count().await.unwrap()
                 }
             };
@@ -16885,6 +16885,15 @@ mod tests {
                 let told = datafusion::arrow::util::pretty::pretty_format_batches(&run(format!("EXPLAIN ANALYZE {sql}")).await).unwrap().to_string();
                 let opened = read.captures(&told).map(|c| (c[1].parse::<usize>().unwrap(), c[2].parse::<usize>().unwrap()));
                 assert!(opened.is_some_and(|(all, read)| all == 6 && read <= 2), "{order}: the first file sets the bound, the others are pruned as they open: {told}");
+            }
+            // The top-N takes a few rows of its newest batch, handed up from its last (`from_last`), from files or from memory: not
+            // each of 8,192 in the last one's place.
+            let took = regex::Regex::new(r"row_replacements=([0-9.]+( K)?)").unwrap();
+            for order in ["DESC", "ASC", "DESC"] {
+                let told = run(format!("EXPLAIN ANALYZE SELECT at, v FROM t WHERE v >= 0 ORDER BY at {order} LIMIT 3")).await;
+                let told = datafusion::arrow::util::pretty::pretty_format_batches(&told).unwrap().to_string();
+                let took: Vec<usize> = took.captures_iter(&told).map(|c| c[1].parse().unwrap_or(usize::MAX)).collect(); // (`8.19 K` is no number)
+                assert!(!took.is_empty() && took.iter().all(|n| *n < 100), "{order}: {told}");
             }
         }
         .await
@@ -22705,6 +22714,45 @@ mod tests {
         crate::memory_lake::forget_memory(&app.lake.url);
     }
 
+    /// `ADD CHECK … NOT VALID` in a transaction (`txn::rule_added`): kept over a row that breaks it, without a look at the rows; COMMIT
+    /// keeps it unproven (`convalidated` false), and a breaking row written after it is refused; ROLLBACK leaves nothing; VALIDATE in a
+    /// transaction runs at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_not_valid_is_kept_validated_and_dropped_in_a_transaction() {
+        fn whole(told: &[String]) {
+            assert!(!told.iter().any(|m| m.starts_with("E ")), "{told:?}");
+        }
+        fn code(told: &[String]) -> Option<String> {
+            told.iter().find_map(|m| m.strip_prefix("E ")).and_then(|m| m.split(' ').next()).map(str::to_string)
+        }
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut c, _) = Client::open(&door, &[("user", "ann")]).await;
+        // (row 1 breaks the CHECK the transaction adds)
+        whole(&c.ask("CREATE TABLE nvt (id BIGINT PRIMARY KEY, a BIGINT); INSERT INTO nvt VALUES (1, -1), (2, 5)").await);
+        whole(&c.ask("BEGIN").await);
+        whole(&c.ask("ALTER TABLE nvt ADD CONSTRAINT nvt_pos CHECK (a > 0) NOT VALID").await);
+        whole(&c.ask("COMMIT").await);
+        assert_eq!(c.value("SELECT convalidated FROM pg_constraint WHERE conname = 'nvt_pos'").await, "f", "kept, not proved");
+        assert_eq!(code(&c.ask("INSERT INTO nvt VALUES (3, -5)").await), Some("23514".to_string()), "a breaking row written after it is refused");
+        // (a ROLLBACK keeps nothing of the CHECK)
+        whole(&c.ask("BEGIN").await);
+        whole(&c.ask("ALTER TABLE nvt ADD CONSTRAINT nvt_r CHECK (a > 0) NOT VALID").await);
+        whole(&c.ask("ROLLBACK").await);
+        assert_eq!(c.value("SELECT count(*) FROM pg_constraint WHERE conname = 'nvt_r'").await, "0", "rolled back");
+        // (VALIDATE in a transaction runs at once: row 1 breaks it, so it is refused)
+        whole(&c.ask("BEGIN").await);
+        assert_eq!(code(&c.ask("ALTER TABLE nvt VALIDATE CONSTRAINT nvt_pos").await), Some("23514".to_string()), "row 1 breaks it");
+        whole(&c.ask("ROLLBACK").await);
+        whole(&c.ask("UPDATE nvt SET a = 1 WHERE id = 1").await);
+        whole(&c.ask("BEGIN").await);
+        whole(&c.ask("ALTER TABLE nvt VALIDATE CONSTRAINT nvt_pos").await);
+        whole(&c.ask("COMMIT").await);
+        assert_eq!(c.value("SELECT convalidated FROM pg_constraint WHERE conname = 'nvt_pos'").await, "t", "proved once mended");
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
     /// A table whose rows its leader checks (an enforced UNIQUE): a row a node checked before a link was added (rule ids
     /// `Some(vec![])`) is refused 40001 by the leader's checked append and never lands; a row checked against the table's rules
     /// now commits.
@@ -25117,7 +25165,7 @@ mod tests {
             let kept = {
                 let ctx = crate::query::session_for(&app.lake, "", "", None, &node.scope).await.unwrap();
                 let meta = app.lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap().unwrap();
-                crate::query::named(&ctx, crate::query::table_view(&app.lake, &ctx, crate::monitors::TABLE, &meta, false, None, &node.scope).await.unwrap(), &meta, false).unwrap()
+                crate::query::named(crate::query::table_view(&app.lake, &ctx, crate::monitors::TABLE, &meta, false, None, &node.scope).await.unwrap(), &meta, false).unwrap()
             };
             let (with_kept, _) = crate::health::keys(&app.lake, &state, Some(kept), &node.scope, Some(&wanted)).await.unwrap();
             let details: Vec<String> = with_kept.column_by_name("detail").unwrap().as_string::<i32>().iter().flatten().map(str::to_string).collect();
@@ -25154,7 +25202,7 @@ mod tests {
                 async move {
                     let ctx = crate::query::session_for(&lake, "", "", None, &scope).await.unwrap();
                     let meta = lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap().unwrap();
-                    ctx.register_table("kept", crate::query::named(&ctx, crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()).unwrap();
+                    ctx.register_table("kept", crate::query::named(crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()).unwrap();
                     let mut out = vec![];
                     let batches: Vec<RecordBatch> = ctx.sql("SELECT table_name, count(*) AS n FROM kept WHERE fact IS NOT NULL GROUP BY table_name ORDER BY table_name").await.unwrap().collect().await.unwrap();
                     for b in batches {

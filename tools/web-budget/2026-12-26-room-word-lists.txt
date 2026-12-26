@@ -1,5 +1,0 @@
-+110_000
-
-Word lists for LIKE (#2200, ADR-138): the page writes and reads the same files, so it has their writer and their reader. Measured on CI
-at bf2a37e3: its wasm 68,334,837 bytes, 113 KB over main's 68,221,586 at 22c3e73d and inside the wasm line's 256 KB, and its brotli
-12,114,883, 22 KB over the ceiling of 12,092,572. The owner's standing yes of 12-07 for a feature that fits the wasm line.
