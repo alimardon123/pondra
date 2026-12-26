@@ -1,68 +1,288 @@
-# A filter that DataFusion moves down a plan finds each of its columns by NAME in the node below (`same_names.rs`).
-# Where a join's output holds two columns of one name (`a.c` and `b.c`), a filter on the second read the first, and a
-# semi join sent a filter on its key to the other side's column of that name, which needn't be the paired key. Each
-# answer below is DuckDB 2.0's (12-20); Pondra's main answered 0, refused and 0.
+# Two schemas' tables of one name in a statement, with no alias: a column is of the table its name says (12-26: `staging.orders.id` was
+# read as `orders.id` where an `orders` was nearer, with no word; a DELETE took every row). Every answer here is Postgres 16's.
+statement ok
+CREATE SCHEMA staging
 
 statement ok
-CREATE TABLE a (k INT, c BIGINT, v INT)
+CREATE SCHEMA old
 
 statement ok
-INSERT INTO a SELECT i % 50, 5000 + i, i FROM generate_series(1, 2000) g(i)
+CREATE TABLE a (id INT, v INT)
 
 statement ok
-CREATE TABLE b (k INT, c BIGINT, w INT)
+CREATE TABLE orders (id INT PRIMARY KEY, w INT)
 
 statement ok
-INSERT INTO b SELECT i, i * 10, i % 7 FROM generate_series(1, 100) g(i)
+CREATE TABLE staging.orders (id INT, w INT)
 
-# the semi join's filter on `f` (from `b.c`) comes down through the probe side's join of `a` and `b`, which holds `c` twice
-query I
-SELECT count(*) n FROM ((SELECT a.v AS e, CASE WHEN b.c < 1000 THEN 1 ELSE 2 END AS f FROM a LEFT JOIN b ON a.k = b.k WHERE a.v < 40)
-  INTERSECT (SELECT a.v AS e, CASE WHEN b.c < 1000 THEN 1 ELSE 2 END AS f FROM a LEFT JOIN b ON a.k = b.k
-             WHERE a.c > 5001 OR b.w = 3 OR (a.v < 10 AND a.k > 3 AND b.w < 2 AND a.c < 5050))) x
+statement ok
+CREATE TABLE old.orders (id INT, w INT)
+
+statement ok
+INSERT INTO a VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+INSERT INTO orders VALUES (1, 5), (2, 6), (9, 7)
+
+statement ok
+INSERT INTO staging.orders VALUES (2, 77), (3, 88)
+
+statement ok
+INSERT INTO old.orders VALUES (9, 0)
+
+query III
+SELECT a.id, public.orders.w, staging.orders.w FROM a LEFT JOIN orders ON a.id = public.orders.id LEFT JOIN staging.orders ON a.id = staging.orders.id ORDER BY 1
 ----
-38
+1 5 NULL
+2 6 77
+3 NULL 88
 
-# the same with `a.c` a DATE: the filter on `b.c < 1000` that read `a.c` was refused (a DATE is no number)
-statement ok
-CREATE TABLE ad (k INT, c DATE, v INT)
-
-statement ok
-INSERT INTO ad SELECT i % 50, DATE '2026-01-01' + i % 300, i FROM generate_series(1, 2000) g(i)
-
-statement ok
-CREATE TABLE bd (k INT, c BIGINT, w INT)
-
-statement ok
-INSERT INTO bd SELECT i % 70, i, i % 7 FROM generate_series(1, 2000) g(i)
-
-query I
-SELECT count(*) n FROM ((SELECT a.v AS e, CASE WHEN b.c < 1000 THEN 1 ELSE 2 END AS f FROM ad a LEFT JOIN bd b ON a.k = b.k WHERE a.v < 40)
-  INTERSECT (SELECT a.v AS e, CASE WHEN b.c < 1000 THEN 1 ELSE 2 END AS f FROM ad a LEFT JOIN bd b ON a.k = b.k
-             WHERE a.c > DATE '2026-01-03' OR b.w = 3 OR (a.v < 10 AND a.k > 3 AND b.w < 2 AND a.c < DATE '2026-02-20'))) x
+query III
+SELECT a.id, public.orders.w, staging.orders.w FROM a JOIN orders ON a.id = orders.id JOIN staging.orders ON a.id = staging.orders.id
 ----
-74
-
-# a semi join's key filter goes to its other side only at the key it is paired with: `q`'s `k` is the INTERSECT's `v`
-statement ok
-CREATE TABLE p (k INT, v INT)
-
-statement ok
-INSERT INTO p SELECT i, i + 1000 FROM generate_series(1, 2000) g(i)
-
-statement ok
-CREATE TABLE q (k INT, v INT)
-
-statement ok
-INSERT INTO q SELECT i + 1000, i FROM generate_series(1, 2000) g(i)
-
-statement ok
-CREATE TABLE s (k INT)
-
-statement ok
-INSERT INTO s SELECT i FROM generate_series(1, 10) g(i)
+2 6 77
 
 query I
-SELECT count(*) n FROM s JOIN (SELECT k, v FROM p INTERSECT SELECT v, k FROM q) x ON s.k = x.k
+SELECT staging.orders.id FROM staging.orders WHERE NOT EXISTS (SELECT 1 FROM orders WHERE orders.id = staging.orders.id) ORDER BY 1
 ----
-10
+3
+
+query I
+SELECT staging.orders.id FROM staging.orders LEFT JOIN orders ON public.orders.id = staging.orders.id WHERE public.orders.id IS NULL
+----
+3
+
+query I
+SELECT (SELECT max(orders.w) FROM orders WHERE staging.orders.id = orders.id) AS m FROM staging.orders ORDER BY staging.orders.id
+----
+6
+NULL
+
+query I
+SELECT staging.orders.id + public.orders.id AS s FROM staging.orders, orders ORDER BY s DESC, public.orders.id
+----
+12
+11
+5
+4
+4
+3
+
+query II
+SELECT public.orders.w, max(staging.orders.w) FROM orders JOIN staging.orders ON public.orders.id < staging.orders.id GROUP BY public.orders.w HAVING max(staging.orders.w) > 0 ORDER BY 1
+----
+5 88
+6 88
+
+query II
+SELECT staging.orders.* FROM orders, staging.orders WHERE public.orders.id = 9 ORDER BY 1
+----
+2 77
+3 88
+
+query II
+SELECT staging.orders.id, x.w FROM staging.orders, LATERAL (SELECT public.orders.w FROM orders WHERE public.orders.id = staging.orders.id) x
+----
+2 6
+
+query I
+SELECT count(*) FROM orders JOIN staging.orders USING (id)
+----
+1
+
+query III
+SELECT public.orders.w, staging.orders.w, old.orders.w FROM orders FULL JOIN staging.orders ON staging.orders.id = public.orders.id FULL JOIN old.orders ON old.orders.id = public.orders.id ORDER BY 1, 2
+----
+5 NULL NULL
+6 77 NULL
+7 NULL 0
+NULL 88 NULL
+
+query I
+WITH orders AS (SELECT id * 10 AS id FROM staging.orders) SELECT orders.id FROM orders WHERE EXISTS (SELECT 1 FROM staging.orders WHERE staging.orders.id * 10 = 20 AND orders.id > 0) ORDER BY 1
+----
+20
+30
+
+query I
+SELECT count(*) FROM staging.orders WHERE EXISTS (SELECT 1 FROM a AS orders WHERE orders.id = staging.orders.id AND orders.v < 30)
+----
+1
+
+# a subquery with no name has no name of its tables'
+query IIII
+SELECT * FROM (SELECT * FROM staging.orders), orders ORDER BY 1, 3
+----
+2 77 1 5
+2 77 2 6
+2 77 9 7
+3 88 1 5
+3 88 2 6
+3 88 9 7
+
+query IIII
+SELECT * FROM (SELECT * FROM orders), orders ORDER BY 1, 3
+----
+1 5 1 5
+1 5 2 6
+1 5 9 7
+2 6 1 5
+2 6 2 6
+2 6 9 7
+9 7 1 5
+9 7 2 6
+9 7 9 7
+
+query II
+SELECT orders.w, id FROM (SELECT id + 1 AS i FROM orders) JOIN orders ON i = id ORDER BY 1
+----
+6 2
+
+query II
+SELECT * FROM (SELECT orders.id AS a FROM orders) CROSS JOIN (SELECT orders.w AS b FROM orders WHERE w > 5) ORDER BY 1, 2
+----
+1 6
+1 7
+2 6
+2 7
+9 6
+9 7
+
+query I
+SELECT count(*) FROM (SELECT * FROM a JOIN orders USING (id)), (SELECT * FROM staging.orders), orders
+----
+12
+
+# a name of two is refused, as is one of none
+statement error 42712
+SELECT * FROM orders, public.orders
+
+statement error 42P09
+SELECT orders.id FROM orders, staging.orders
+
+statement error 42P09
+SELECT orders.* FROM staging.orders, old.orders
+
+statement error 42P09
+SELECT a.id FROM a JOIN orders ON a.id = orders.id JOIN staging.orders ON a.id = orders.id
+
+statement error 42P09
+UPDATE orders SET w = 0 FROM staging.orders WHERE orders.id = staging.orders.id
+
+statement error 42P09
+DELETE FROM orders USING staging.orders WHERE orders.id = staging.orders.id
+
+# (Postgres's code is 42P01: with us any column of a table that isn't there is 42703)
+statement error 42703
+SELECT staging.orders.id FROM orders
+
+# writes
+query II
+UPDATE orders SET w = staging.orders.w FROM staging.orders WHERE public.orders.id = staging.orders.id RETURNING public.orders.id, public.orders.w
+----
+2 77
+
+query II
+SELECT * FROM orders ORDER BY id
+----
+1 5
+2 77
+9 7
+
+statement ok
+UPDATE staging.orders SET w = 0 WHERE NOT EXISTS (SELECT 1 FROM orders WHERE orders.id = staging.orders.id)
+
+query II
+SELECT * FROM staging.orders ORDER BY id
+----
+2 77
+3 0
+
+statement ok
+INSERT INTO orders SELECT staging.orders.id, staging.orders.w FROM staging.orders WHERE NOT EXISTS (SELECT 1 FROM orders WHERE orders.id = staging.orders.id)
+
+query II
+SELECT * FROM orders ORDER BY id
+----
+1 5
+2 77
+3 0
+9 7
+
+statement ok
+DELETE FROM orders USING staging.orders WHERE public.orders.id = staging.orders.id AND staging.orders.w = 0
+
+query II
+SELECT * FROM orders ORDER BY id
+----
+1 5
+2 77
+9 7
+
+statement ok
+DELETE FROM staging.orders WHERE EXISTS (SELECT 1 FROM orders WHERE orders.id = staging.orders.id)
+
+query II
+SELECT * FROM staging.orders ORDER BY id
+----
+3 0
+
+statement ok
+INSERT INTO orders VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET w = orders.w + excluded.w + (SELECT count(*) FROM staging.orders WHERE staging.orders.id > orders.id)
+
+query II
+SELECT * FROM orders ORDER BY id
+----
+1 6
+2 77
+9 7
+
+statement ok
+MERGE INTO a USING (SELECT staging.orders.id AS i, public.orders.w FROM staging.orders JOIN orders ON public.orders.id = staging.orders.id + 6) AS m ON a.id = m.i WHEN MATCHED AND EXISTS (SELECT 1 FROM old.orders WHERE old.orders.id = m.i + 6) THEN UPDATE SET v = m.w
+
+query II
+SELECT * FROM a ORDER BY id
+----
+1 10
+2 20
+3 7
+
+statement ok
+CREATE TABLE made AS SELECT staging.orders.id AS s, public.orders.id AS p FROM staging.orders, orders WHERE staging.orders.id < public.orders.id
+
+query II
+SELECT * FROM made ORDER BY s, p
+----
+3 9
+
+# what is kept: a view, a materialized view, a function
+statement ok
+CREATE VIEW missing AS SELECT staging.orders.id FROM staging.orders WHERE NOT EXISTS (SELECT 1 FROM orders WHERE orders.id = staging.orders.id)
+
+statement ok
+CREATE MATERIALIZED VIEW both_of AS SELECT staging.orders.id AS s, public.orders.id AS p FROM staging.orders, orders
+
+statement ok
+CREATE FUNCTION missed() RETURNS BIGINT LANGUAGE sql AS $$ SELECT count(*) FROM staging.orders WHERE NOT EXISTS (SELECT 1 FROM orders WHERE orders.id = staging.orders.id) $$
+
+query I
+SELECT * FROM missing ORDER BY id
+----
+3
+
+query II
+SELECT * FROM both_of ORDER BY s, p
+----
+3 1
+3 2
+3 9
+
+query I
+SELECT missed()
+----
+1
+
+query I
+SELECT count(*) FROM orders WHERE EXISTS (SELECT 1 FROM missing WHERE missing.id < orders.id)
+----
+1

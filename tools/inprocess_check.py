@@ -250,15 +250,15 @@ def child_second():
         other.sql("INSERT INTO o VALUES (1)")
         other_rows = other.sql("SELECT count(*) AS n FROM o").rows()[0]["n"]
         b.sql(f"ATTACH '{os.path.join(scratch, 'attached')}' AS attached")  # (and one a statement makes)
-        memory = pondra.connect()  # (a second lake in memory: beside it too)
-        memory_one = memory.sql("SELECT 1 AS one").rows()[0]["one"]
+        memory = pondra.connect(attach=f"shop={os.path.join(scratch, 'other')}")  # (a second lake in memory: beside it too)
+        memory_one = memory.sql("SELECT id AS one FROM shop.o").rows()[0]["one"]  # (and it reads the lake it was opened with)
         beside = [getattr(other, "process", None) is not None, getattr(memory, "process", None) is not None]
         # (a setting is never dropped unsaid: for a node beside, or for a lake that is open with others)
         refused = [refusal(os.path.join(scratch, "misspelt"), memory_gbb=2), refusal(lake, memory_gb=2)]
         for db in (memory, other, b):
             db.close()
-        again = pondra.connect(lake)  # (the node let go with its last connection: this one opens it again, here)
-        again_here = getattr(again, "process", None) is None and again.sql("SELECT count(*) AS n FROM s").rows()[0]["n"]
+        again = pondra.connect(lake, attach=[f"shop={os.path.join(scratch, 'other')}"])  # (the node let go with its last connection: this one opens it again, here)
+        again_here = getattr(again, "process", None) is None and again.sql("SELECT count(*) AS n FROM s, shop.o").rows()[0]["n"]
         again.close()
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
