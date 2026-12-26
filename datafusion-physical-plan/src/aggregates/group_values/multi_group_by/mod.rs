@@ -24,15 +24,15 @@ mod fixed_size_binary;
 pub mod primitive;
 pub mod row_backed;
 
-use std::mem::{self, size_of};
+use std::mem;
 
-use crate::aggregates::group_values::GroupValues;
 use crate::aggregates::group_values::multi_group_by::{
     boolean::BooleanGroupValueBuilder, bytes::ByteGroupValueBuilder,
     bytes_view::ByteViewGroupValueBuilder,
     fixed_size_binary::FixedSizeBinaryGroupValueBuilder,
     primitive::PrimitiveGroupValueBuilder, row_backed::RowsGroupColumn,
 };
+use crate::aggregates::group_values::{GroupValues, hash_half, spread};
 use arrow::array::{Array, ArrayRef, BooleanBufferBuilder};
 use arrow::compute::cast;
 use arrow::datatypes::{
@@ -48,15 +48,15 @@ use arrow::datatypes::{
 };
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
-use datafusion_common::{Result, internal_datafusion_err, not_impl_err};
-use datafusion_execution::memory_pool::proxy::{HashTableAllocExt, VecAllocExt};
+use datafusion_common::{Result, internal_datafusion_err, not_impl_err, resources_err};
+use datafusion_execution::memory_pool::proxy::VecAllocExt;
 use datafusion_expr::EmitTo;
 use datafusion_physical_expr::binary_map::OutputType;
 
-use hashbrown::hash_table::HashTable;
+use hashbrown::hash_table::{Entry, HashTable};
 
-const NON_INLINED_FLAG: u64 = 0x8000000000000000;
-const VALUE_MASK: u64 = 0x7FFFFFFFFFFFFFFF;
+const NON_INLINED_FLAG: u32 = 0x80000000;
+const VALUE_MASK: u32 = 0x7FFFFFFF;
 
 /// Trait for storing a single column of group values in [`GroupValuesColumn`]
 ///
@@ -137,14 +137,14 @@ pub fn nulls_equal_to(lhs_null: bool, rhs_null: bool) -> Option<bool> {
 /// value of view is the actually the index pointing to `group indices`,
 /// and we call it `non-inlined view`.
 ///
-/// The view(a u64) format is like:
+/// The view(a u32) format is like:
 ///   +---------------------+---------------------------------------------+
-///   | inlined flag(1bit)  | group index / index to group indices(63bit) |
+///   | inlined flag(1bit)  | group index / index to group indices(31bit) |
 ///   +---------------------+---------------------------------------------+
 ///
 /// `inlined flag`: 1 represents `non-inlined`, and 0 represents `inlined`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct GroupIndexView(u64);
+struct GroupIndexView(u32);
 
 impl GroupIndexView {
     #[inline]
@@ -153,19 +153,20 @@ impl GroupIndexView {
     }
 
     #[inline]
-    pub fn new_inlined(group_index: u64) -> Self {
-        Self(group_index)
+    pub fn new_inlined(group_index: usize) -> Self {
+        debug_assert!(group_index <= VALUE_MASK as usize);
+        Self(group_index as u32)
     }
 
     #[inline]
-    pub fn new_non_inlined(list_offset: u64) -> Self {
-        let non_inlined_value = list_offset | NON_INLINED_FLAG;
+    pub fn new_non_inlined(list_offset: usize) -> Self {
+        let non_inlined_value = list_offset as u32 | NON_INLINED_FLAG;
         Self(non_inlined_value)
     }
 
     #[inline]
-    pub fn value(&self) -> u64 {
-        self.0 & VALUE_MASK
+    pub fn value(&self) -> usize {
+        (self.0 & VALUE_MASK) as usize
     }
 }
 
@@ -181,17 +182,14 @@ pub struct GroupValuesColumn<const STREAMING: bool> {
     /// It is a `hashtable` based on `hashbrown`.
     ///
     /// Key and value in the `hashtable`:
-    ///   - The `key` is `hash value(u64)` of the `group value`
+    ///   - The `key` is the [`hash_half`] of the `hash value(u64)` of the `group value`
     ///   - The `value` is the `group values` with the same `hash value`
     ///
     /// We don't really store the actual `group values` in `hashtable`,
     /// instead we store the `group indices` pointing to values in `GroupValues`.
     /// And we use [`GroupIndexView`] to represent such `group indices` in table.
     ///
-    map: HashTable<(u64, GroupIndexView)>,
-
-    /// The size of `map` in bytes
-    map_size: usize,
+    map: HashTable<(u32, GroupIndexView)>,
 
     /// The lists for group indices with the same hash value
     ///
@@ -286,7 +284,6 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
             group_index_lists: Vec::new(),
             emit_group_index_list_buffer: Vec::new(),
             vectorized_operation_buffers: VectorizedOperationBuffers::default(),
-            map_size: 0,
             group_values,
             hashes_buffer: Default::default(),
             random_state: crate::aggregates::AGGREGATION_HASH_SEED,
@@ -367,47 +364,47 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
         batch_hashes.resize(n_rows, 0);
         create_hashes(cols, &self.random_state, batch_hashes)?;
 
-        for (row, &target_hash) in batch_hashes.iter().enumerate() {
-            let entry = self
-                .map
-                .find_mut(target_hash, |(exist_hash, group_idx_view)| {
-                    // It is ensured to be inlined in `scalarized_intern`
-                    debug_assert!(!group_idx_view.is_non_inlined());
+        for (row, &hash) in batch_hashes.iter().enumerate() {
+            let target_hash = hash_half(hash);
+            let hash = spread(target_hash);
+            let entry = self.map.find_mut(hash, |(exist_hash, group_idx_view)| {
+                // It is ensured to be inlined in `scalarized_intern`
+                debug_assert!(!group_idx_view.is_non_inlined());
 
-                    // Somewhat surprisingly, this closure can be called even if the
-                    // hash doesn't match, so check the hash first with an integer
-                    // comparison first avoid the more expensive comparison with
-                    // group value. https://github.com/apache/datafusion/pull/11718
-                    if target_hash != *exist_hash {
+                // Somewhat surprisingly, this closure can be called even if the
+                // hash doesn't match, so check the hash first with an integer
+                // comparison first avoid the more expensive comparison with
+                // group value. https://github.com/apache/datafusion/pull/11718
+                if target_hash != *exist_hash {
+                    return false;
+                }
+
+                fn check_row_equal(
+                    array_row: &dyn GroupColumn,
+                    lhs_row: usize,
+                    array: &ArrayRef,
+                    rhs_row: usize,
+                ) -> bool {
+                    array_row.equal_to(lhs_row, array, rhs_row)
+                }
+
+                for (i, group_val) in self.group_values.iter().enumerate() {
+                    if !check_row_equal(
+                        group_val.as_ref(),
+                        group_idx_view.value(),
+                        &cols[i],
+                        row,
+                    ) {
                         return false;
                     }
+                }
 
-                    fn check_row_equal(
-                        array_row: &dyn GroupColumn,
-                        lhs_row: usize,
-                        array: &ArrayRef,
-                        rhs_row: usize,
-                    ) -> bool {
-                        array_row.equal_to(lhs_row, array, rhs_row)
-                    }
-
-                    for (i, group_val) in self.group_values.iter().enumerate() {
-                        if !check_row_equal(
-                            group_val.as_ref(),
-                            group_idx_view.value() as usize,
-                            &cols[i],
-                            row,
-                        ) {
-                            return false;
-                        }
-                    }
-
-                    true
-                });
+                true
+            });
 
             let group_idx = match entry {
                 // Existing group_index for this group value
-                Some((_hash, group_idx_view)) => group_idx_view.value() as usize,
+                Some((_hash, group_idx_view)) => group_idx_view.value(),
                 //  1.2 Need to create new entry for the group
                 None => {
                     // Add new entry to aggr_state and save newly created index
@@ -427,10 +424,10 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
                     }
 
                     // for hasher function, use precomputed hash value
-                    self.map.insert_accounted(
-                        (target_hash, GroupIndexView::new_inlined(group_idx as u64)),
-                        |(hash, _group_index)| *hash,
-                        &mut self.map_size,
+                    self.map.insert_unique(
+                        hash,
+                        (target_hash, GroupIndexView::new_inlined(group_idx)),
+                        |(half, _group_index)| spread(*half),
                     );
                     group_idx
                 }
@@ -532,36 +529,36 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
             .equal_to_group_indices
             .clear();
 
-        for (row, &target_hash) in batch_hashes.iter().enumerate() {
-            let entry = self
-                .map
-                .find(target_hash, |(exist_hash, _)| target_hash == *exist_hash);
+        for (row, &hash) in batch_hashes.iter().enumerate() {
+            let target_hash = hash_half(hash);
+            let entry = self.map.entry(
+                spread(target_hash),
+                |(exist_hash, _)| target_hash == *exist_hash,
+                |(half, _)| spread(*half),
+            );
 
-            let Some((_, group_index_view)) = entry else {
-                // 1. Bucket not found case
-                // Build `new inlined group index view`
-                let current_group_idx = self.group_values[0].len()
-                    + self.vectorized_operation_buffers.append_row_indices.len();
-                let group_index_view =
-                    GroupIndexView::new_inlined(current_group_idx as u64);
+            let group_index_view = match entry {
+                Entry::Occupied(entry) => entry.get().1,
+                Entry::Vacant(entry) => {
+                    // 1. Bucket not found case
+                    // Build `new inlined group index view`
+                    let current_group_idx = self.group_values[0].len()
+                        + self.vectorized_operation_buffers.append_row_indices.len();
+                    let group_index_view = GroupIndexView::new_inlined(current_group_idx);
 
-                // Insert the `group index view` and its hash into `map`
-                // for hasher function, use precomputed hash value
-                self.map.insert_accounted(
-                    (target_hash, group_index_view),
-                    |(hash, _)| *hash,
-                    &mut self.map_size,
-                );
+                    // Insert the `group index view` and its hash into `map`
+                    entry.insert((target_hash, group_index_view));
 
-                // Add row index to `vectorized_append_row_indices`
-                self.vectorized_operation_buffers
-                    .append_row_indices
-                    .push(row);
+                    // Add row index to `vectorized_append_row_indices`
+                    self.vectorized_operation_buffers
+                        .append_row_indices
+                        .push(row);
 
-                // Set group index to row in `groups`
-                groups[row] = current_group_idx;
+                    // Set group index to row in `groups`
+                    groups[row] = current_group_idx;
 
-                continue;
+                    continue;
+                }
             };
 
             // 2. bucket found
@@ -570,7 +567,7 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
                 // Non-inlined case, the value of view is offset in `group_index_lists`.
                 // We use it to get `group_index_list`, and add related `rows` and `group_indices`
                 // into `vectorized_equal_to_row_indices` and `vectorized_equal_to_group_indices`.
-                let list_offset = group_index_view.value() as usize;
+                let list_offset = group_index_view.value();
                 let group_index_list = &self.group_index_lists[list_offset];
 
                 self.vectorized_operation_buffers
@@ -580,7 +577,7 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
                     .equal_to_row_indices
                     .extend(std::iter::repeat_n(row, group_index_list.len()));
             } else {
-                let group_index = group_index_view.value() as usize;
+                let group_index = group_index_view.value();
                 self.vectorized_operation_buffers
                     .equal_to_row_indices
                     .push(row);
@@ -762,8 +759,8 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
         let mut map = mem::take(&mut self.map);
 
         for &row in &self.vectorized_operation_buffers.remaining_row_indices {
-            let target_hash = batch_hashes[row];
-            let entry = map.find_mut(target_hash, |(exist_hash, _)| {
+            let target_hash = hash_half(batch_hashes[row]);
+            let entry = map.find_mut(spread(target_hash), |(exist_hash, _)| {
                 // Somewhat surprisingly, this closure can be called even if the
                 // hash doesn't match, so check the hash first with an integer
                 // comparison first avoid the more expensive comparison with
@@ -802,7 +799,7 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
             if group_index_view.is_non_inlined() {
                 // Non-inlined case, get `group_index_list` from `group_index_lists`,
                 // then add the new `group` with the same hash values into it.
-                let list_offset = group_index_view.value() as usize;
+                let list_offset = group_index_view.value();
                 let group_index_list = &mut self.group_index_lists[list_offset];
                 group_index_list.push(group_idx);
             } else {
@@ -812,13 +809,12 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
                 // Create new `group_index_list` including
                 // `exist group index` + `new group index`.
                 // Add new `group_index_list` into ``group_index_lists`.
-                let exist_group_index = group_index_view.value() as usize;
+                let exist_group_index = group_index_view.value();
                 let new_group_index_list = vec![exist_group_index, group_idx];
                 self.group_index_lists.push(new_group_index_list);
 
                 // Update the `group_index_view` to non-inlined
-                let new_group_index_view =
-                    GroupIndexView::new_non_inlined(list_offset as u64);
+                let new_group_index_view = GroupIndexView::new_non_inlined(list_offset);
                 *group_index_view = new_group_index_view;
             }
 
@@ -847,7 +843,7 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
         }
 
         if group_index_view.is_non_inlined() {
-            let list_offset = group_index_view.value() as usize;
+            let list_offset = group_index_view.value();
             let group_index_list = &self.group_index_lists[list_offset];
 
             for &group_idx in group_index_list {
@@ -868,7 +864,7 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
             // All groups unmatched, return false result
             false
         } else {
-            let group_idx = group_index_view.value() as usize;
+            let group_idx = group_index_view.value();
             for (i, group_val) in self.group_values.iter().enumerate() {
                 if !check_row_equal(group_val.as_ref(), group_idx, &cols[i], row) {
                     return false;
@@ -883,18 +879,19 @@ impl<const STREAMING: bool> GroupValuesColumn<STREAMING> {
     /// Return group indices of the hash, also if its `group_index_view` is non-inlined
     #[cfg(test)]
     fn get_indices_by_hash(&self, hash: u64) -> Option<(Vec<usize>, GroupIndexView)> {
-        let entry = self.map.find(hash, |(exist_hash, _)| hash == *exist_hash);
+        let hash = hash_half(hash);
+        let entry = (self.map).find(spread(hash), |(exist_hash, _)| hash == *exist_hash);
 
         match entry {
             Some((_, group_index_view)) => {
                 if group_index_view.is_non_inlined() {
-                    let list_offset = group_index_view.value() as usize;
+                    let list_offset = group_index_view.value();
                     Some((
                         self.group_index_lists[list_offset].clone(),
                         *group_index_view,
                     ))
                 } else {
-                    let group_index = group_index_view.value() as usize;
+                    let group_index = group_index_view.value();
                     Some((vec![group_index], *group_index_view))
                 }
             }
@@ -1150,6 +1147,9 @@ fn make_group_column(field: &Field) -> Result<Box<dyn GroupColumn>> {
 
 impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
     fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
+        if self.len() + cols[0].len() > VALUE_MASK as usize {
+            return resources_err!("a GROUP BY of over {VALUE_MASK} groups in one part");
+        }
         // `try_new` and the reset points in `emit` / `clear_shrink` keep
         // `self.group_values` populated with one builder per schema field,
         // so no lazy initialization is needed here.
@@ -1162,7 +1162,9 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
 
     fn size(&self) -> usize {
         let group_values_size: usize = self.group_values.iter().map(|v| v.size()).sum();
-        group_values_size + self.map_size + self.hashes_buffer.allocated_size()
+        group_values_size
+            + self.map.allocation_size()
+            + self.hashes_buffer.allocated_size()
     }
 
     fn is_empty(&self) -> bool {
@@ -1211,7 +1213,7 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
 
                         // list_offset is incrementally
                         self.emit_group_index_list_buffer.clear();
-                        let list_offset = group_idx_view.value() as usize;
+                        let list_offset = group_idx_view.value();
                         for group_index in self.group_index_lists[list_offset].iter() {
                             if let Some(remaining) = group_index.checked_sub(n) {
                                 self.emit_group_index_list_buffer.push(remaining);
@@ -1227,8 +1229,7 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
                         } else if self.emit_group_index_list_buffer.len() == 1 {
                             let group_index =
                                 self.emit_group_index_list_buffer.first().unwrap();
-                            *group_idx_view =
-                                GroupIndexView::new_inlined(*group_index as u64);
+                            *group_idx_view = GroupIndexView::new_inlined(*group_index);
                             true
                         } else {
                             let group_index_list =
@@ -1236,9 +1237,8 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
                             group_index_list.clear();
                             group_index_list
                                 .extend(self.emit_group_index_list_buffer.iter());
-                            *group_idx_view = GroupIndexView::new_non_inlined(
-                                next_new_list_offset as u64,
-                            );
+                            *group_idx_view =
+                                GroupIndexView::new_non_inlined(next_new_list_offset);
                             next_new_list_offset += 1;
                             true
                         }
@@ -1247,11 +1247,11 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
                         debug_assert!(!group_idx_view.is_non_inlined());
 
                         // Inlined case, we just decrement group index by n)
-                        let group_index = group_idx_view.value() as usize;
+                        let group_index = group_idx_view.value();
                         match group_index.checked_sub(n) {
                             // Group index was >= n, shift value down
                             Some(sub) => {
-                                *group_idx_view = GroupIndexView::new_inlined(sub as u64);
+                                *group_idx_view = GroupIndexView::new_inlined(sub);
                                 true
                             }
                             // Group index was < n, so remove from table
@@ -1294,7 +1294,6 @@ impl<const STREAMING: bool> GroupValues for GroupValuesColumn<STREAMING> {
             .expect("schema previously validated in try_new");
         self.map.clear();
         self.map.shrink_to(num_rows, |_| 0); // hasher does not matter since the map is cleared
-        self.map_size = self.map.capacity() * size_of::<(u64, usize)>();
         self.hashes_buffer.clear();
         self.hashes_buffer.shrink_to(num_rows);
 
@@ -1337,11 +1336,10 @@ mod tests {
     };
     use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use arrow::{compute::concat_batches, util::pretty::pretty_format_batches};
-    use datafusion_common::utils::proxy::HashTableAllocExt;
     use datafusion_expr::EmitTo;
 
     use crate::aggregates::group_values::{
-        GroupValues, multi_group_by::GroupValuesColumn,
+        GroupValues, hash_half, multi_group_by::GroupValuesColumn, spread,
     };
 
     use super::{
@@ -2509,13 +2507,13 @@ mod tests {
     fn insert_inline_group_index_view(
         group_values: &mut GroupValuesColumn<false>,
         hash_key: u64,
-        group_index: u64,
+        group_index: usize,
     ) {
         let group_index_view = GroupIndexView::new_inlined(group_index);
-        group_values.map.insert_accounted(
-            (hash_key, group_index_view),
-            |(hash, _)| *hash,
-            &mut group_values.map_size,
+        group_values.map.insert_unique(
+            spread(hash_half(hash_key)),
+            (hash_half(hash_key), group_index_view),
+            |(half, _)| spread(*half),
         );
     }
 
@@ -2525,12 +2523,12 @@ mod tests {
         group_indices: Vec<usize>,
     ) {
         let list_offset = group_values.group_index_lists.len();
-        let group_index_view = GroupIndexView::new_non_inlined(list_offset as u64);
+        let group_index_view = GroupIndexView::new_non_inlined(list_offset);
         group_values.group_index_lists.push(group_indices);
-        group_values.map.insert_accounted(
-            (hash_key, group_index_view),
-            |(hash, _)| *hash,
-            &mut group_values.map_size,
+        group_values.map.insert_unique(
+            spread(hash_half(hash_key)),
+            (hash_half(hash_key), group_index_view),
+            |(half, _)| spread(*half),
         );
     }
 }
