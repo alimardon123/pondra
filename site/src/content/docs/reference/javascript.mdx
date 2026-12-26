@@ -240,7 +240,11 @@ await db.commentOn("table", "shop.visits", "One row a page seen");
 
 // A role that reads only some of its rows
 await db.createRole("partners", { if_not_exists: true });
-await db.grant("select", { on: "shop.visits", to: "partners", where: "country = 'PT'" });
+await db.grant("select", {
+  on: "shop.visits",
+  to: "partners",
+  where: "country = 'PT'",
+});
 
 console.log((await db.describeTable("shop.visits")).map((c) => c.column_name));
 ```
