@@ -4207,15 +4207,33 @@ pub struct Draft {
     of: usize, // (the catalog it is of, by its address: a statement reads other lakes' too)
     over: Records, // what it was begun on: records to be read as they aren't in the catalog yet, and no writes of its own
     beneath: Option<Arc<Draft>>, // what else is to be read under it: an EXPLAIN's in a transaction with DDL
-    made: Mutex<Records>,
-    asked: Mutex<BTreeSet<String>>, // the tables' entries its reads named, there or not
-    leaned: AtomicBool, // did a read of its find, or miss, a record for `over`?
+    made: Arc<Mutex<Records>>,
+    asked: Arc<Mutex<BTreeSet<String>>>, // the tables' entries its reads named, there or not
+    leaned: Arc<AtomicBool>, // did a read of its find, or miss, a record for `over`?
+    rows: Option<Arc<Draft>>, // it, as what reads the tables' rows reads through it (`of_rows`)
 }
 
 impl Draft {
     /// A draft of `cat` begun on `over`, laid over what `beneath` has: its asker's own (`Catalog::draft`), or none.
     pub fn new(cat: &Catalog, over: Records, beneath: Option<Arc<Draft>>) -> Arc<Draft> {
-        Arc::new(Draft { of: cat.at(), over, beneath, made: Default::default(), asked: Default::default(), leaned: Default::default() })
+        Arc::new(Draft { of: cat.at(), over, beneath, made: Default::default(), asked: Default::default(), leaned: Default::default(), rows: None })
+    }
+
+    /// A draft in a session's transaction (`new`), whose own tables are read by name from it (`txn::own_in`), over the entries the lake has
+    /// for them now: a read of their rows finds those, not `over`'s.
+    pub fn of_session(cat: &Catalog, over: Records, beneath: Option<Arc<Draft>>) -> Arc<Draft> {
+        let but_tables = over.iter().filter(|(k, _)| !k.starts_with("t/")).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let rows = Draft::new(cat, but_tables, beneath.clone());
+        let (made, asked, leaned) = (rows.made.clone(), rows.asked.clone(), rows.leaned.clone());
+        Arc::new(Draft { of: cat.at(), over, beneath, made, asked, leaned, rows: Some(rows) })
+    }
+
+    /// `f`, which reads tables' rows, run in the draft for that where it is to run in a session's (`of_session`). None: it runs as it is.
+    pub fn of_rows<F: Future>(f: F) -> std::result::Result<impl Future<Output = F::Output>, F> {
+        match DRAFT.try_with(|(d, writes)| d.rows.clone().map(|rows| (rows, *writes))).ok().flatten() {
+            Some(rows) => Ok(DRAFT.scope(rows, f)),
+            None => Err(f),
+        }
     }
 
     /// Runs `f`, whose catalog writes go in this draft, and whose reads find them.
@@ -6424,8 +6442,8 @@ impl Catalog {
     }
 
     /// Are the catalog hooks' records whole and durable here (`keep_records`), so a reader may take them for the entries
-    /// they index?
-    pub fn records_kept(&self) -> bool { self.whole.load(Relaxed) }
+    /// they index? Not who reads a draft: they index none of its entries (a commit's hooks make them).
+    pub fn records_kept(&self) -> bool { self.whole.load(Relaxed) && self.draft().is_none() }
 }
 
 

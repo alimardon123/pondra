@@ -24972,6 +24972,7 @@ mod tests {
             ];
             for (ddl, look, was, is) in cases.iter().copied() {
                 let (app, marks) = lake_app().await;
+                app.lake.cat.keep_records().await.unwrap(); // (as a server does)
                 let run = |sql: &'static str| Box::pin(in_session(&app, "t", sql));
                 let said = |session: &'static str| Box::pin(in_session_rows(&app, session, look));
                 for sql in THERE {
@@ -25000,6 +25001,7 @@ mod tests {
                     assert_eq!(said(session).await.ok().as_deref().map(|s| s.replace("NULL", "")), is.map(str::to_string), "{ddl}: committed, to {session}");
                 }
                 let (outside, alone) = lake_app().await;
+                outside.lake.cat.keep_records().await.unwrap();
                 for sql in THERE.iter().copied().chain([ddl]) {
                     in_session(&outside, "t", sql).await.unwrap();
                 }
@@ -25021,6 +25023,7 @@ mod tests {
     async fn a_migration_that_fails_halfway_can_be_run_again() {
         async {
             let (app, marks) = lake_app().await;
+                app.lake.cat.keep_records().await.unwrap(); // (as a server does)
             let run = |sql: &'static str| Box::pin(in_session(&app, "t", sql));
             for sql in ["CREATE TABLE old (id BIGINT PRIMARY KEY, a TEXT, b TEXT)", "INSERT INTO old VALUES (1, 'x', 'y')", "CREATE VIEW olds AS SELECT id, a, b FROM old", "COMMENT ON VIEW olds IS 'all of them'"] {
                 run(sql).await.unwrap();
@@ -25087,6 +25090,9 @@ mod tests {
                 (&["CREATE TABLE m__tmp AS SELECT id + 1 AS id FROM a", "ALTER VIEW m RENAME TO m__old", "ALTER TABLE m__tmp RENAME TO m", "DROP VIEW m__old CASCADE"][..], &[("SELECT id FROM m", "2"), ("SELECT count(*) FROM information_schema.views WHERE table_name LIKE 'm%'", "0")][..]),
                 (&["CREATE VIEW b__tmp AS SELECT id + 5 AS id FROM a", "ALTER TABLE b RENAME TO b__old", "ALTER VIEW b__tmp RENAME TO b"], &[("SELECT id FROM b", "6"), ("SELECT id FROM b__old", "9")]),
                 (&["DROP VIEW m", "DROP TABLE a", "CREATE TABLE a (id TEXT)", "INSERT INTO a VALUES ('new')", "CREATE VIEW m AS SELECT id FROM a"], &[("SELECT id FROM m", "new")]),
+                (&["ALTER TABLE a ADD COLUMN d INT NOT NULL DEFAULT 5", "CREATE VIEW v AS SELECT id, d FROM a"], &[("SELECT d FROM v", "5")]),
+                (&["ALTER TABLE a RENAME TO z", "CREATE VIEW v AS SELECT id + 3 AS id FROM z", "INSERT INTO z VALUES (2)"], &[("SELECT sum(id) FROM v", "9")]),
+                (&["CREATE VIEW n AS SELECT id FROM m", "DROP VIEW m CASCADE"], &[("SELECT count(*) FROM information_schema.tables WHERE table_name IN ('n', 'm')", "0")]),
                 (&["DROP TABLE a CASCADE"], &[("SELECT count(*) FROM information_schema.tables WHERE table_name IN ('a', 'm')", "0")]),
                 (&["CREATE OR REPLACE VIEW m AS SELECT 3 AS id", "DROP TABLE a"], &[("SELECT id FROM m", "3")]),
                 (&["CREATE TABLE c (id BIGINT, x BIGINT)", "CREATE VIEW v AS SELECT id FROM c", "ALTER TABLE c DROP COLUMN x", "ALTER TABLE c RENAME TO d", "INSERT INTO d VALUES (4)"], &[("SELECT id FROM v", "4"), ("SELECT * FROM d", "4")]),
@@ -25096,6 +25102,7 @@ mod tests {
                 (&["CREATE VIEW v AS SELECT id FROM a", "DROP VIEW v", "CREATE VIEW v AS SELECT id + 2 AS id FROM a"], &[("SELECT id FROM v", "3")]),
             ] {
                 let (app, marks) = lake_app().await;
+                app.lake.cat.keep_records().await.unwrap(); // (as a server does)
                 let run = |sql: &'static str| Box::pin(in_session(&app, "t", sql));
                 for sql in ["CREATE TABLE a (id BIGINT)", "INSERT INTO a VALUES (1)", "CREATE TABLE b (id BIGINT)", "INSERT INTO b VALUES (9)", "CREATE VIEW m AS SELECT id FROM a", "BEGIN"].iter().chain(steps) {
                     run(sql).await.unwrap_or_else(|e| panic!("{steps:?}: {e:#}"));
@@ -25129,6 +25136,7 @@ mod tests {
                 ("ALTER VIEW w RENAME TO w2", "DROP VIEW w", "w"),
             ] {
                 let (app, marks) = lake_app().await;
+                app.lake.cat.keep_records().await.unwrap(); // (as a server does)
                 for sql in ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)", "CREATE VIEW w AS SELECT id FROM b", "CREATE TYPE mood AS ENUM ('sad')", "CREATE FUNCTION g(n) AS n + 1", "BEGIN", "INSERT INTO b VALUES (1)", own] {
                     in_session(&app, "t", sql).await.unwrap_or_else(|e| panic!("{own}: {e:#}"));
                 }

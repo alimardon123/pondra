@@ -394,9 +394,9 @@ pub(crate) async fn built(lake: &Lake, table: &str) -> Result<Indexed> {
 }
 
 /// The indexes on table `table`: by the records that name them (`ddl::indexes_on`), or, in a lake a guest leads (`pondra
-/// sql`), which keeps no records, from every index.
+/// sql`), which keeps no records, and for who reads a draft, whose indexes none names, from every index.
 async fn on(lake: &Lake, table: &str) -> Result<Vec<Index>> {
-    if lake.node.life.one_off() && !lake.cat.records_kept() {
+    if !lake.cat.records_kept() && (lake.node.life.one_off() || lake.cat.draft().is_some()) {
         return Ok(crate::records::Of::<Index>::new("ix/").all(&lake.cat).await?.into_iter().map(|(_, i)| i).filter(|i| i.table == table).collect());
     }
     let mut out = vec![];

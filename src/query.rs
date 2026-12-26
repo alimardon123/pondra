@@ -3017,7 +3017,11 @@ pub(crate) fn with_reads<T>(reads: Option<Arc<std::sync::Mutex<Reads>>>, work: i
 #[allow(clippy::too_many_arguments)]
 fn session_reading<'a>(lake: &'a Lake, sql: &'a str, parse: Option<&'a std::sync::OnceLock<crate::context::Parsed>>, except: &'a str, upto: Option<u64>, held: Option<u64>, scan: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<SessionContext>> {
     let read = move || session_reading_body(lake, sql, parse, except, upto, held, scan, scope);
-    Box::pin(async move { if held.is_some() { read().await } else { again(read).await } })
+    let read = async move { if held.is_some() { read().await } else { again(read).await } };
+    match crate::store::Draft::of_rows(read) {
+        Ok(drafted) => Box::pin(drafted),
+        Err(read) => Box::pin(read),
+    }
 }
 
 /// `read`, planned anew, thrice at most in all, where a table of it was replaced, dropped or renamed as it was planned (40001, `stands`):

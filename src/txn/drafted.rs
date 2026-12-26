@@ -137,7 +137,7 @@ pub(super) async fn keep(app: &crate::app::App, ds: &[Ddl], by: &crate::auth::Pr
     let (had, mut under) = with_own(|t| (t.kept.drafted.clone(), tables(&t.kept)))?.context(NO_SESSION)?;
     under.extend(had.iter().flat_map(|h| h.after.1.clone()));
     // (begun on what must be there before it, if it reads it: the tables' DDL, and what is carried out after that)
-    let draft = Draft::new(&lake.cat, under.clone(), lake.cat.draft());
+    let draft = Draft::of_session(&lake.cat, under.clone(), lake.cat.draft());
     let (mut asked, mut out) = (vec![], j!({}));
     for d in ds {
         let mut d = d.clone();
