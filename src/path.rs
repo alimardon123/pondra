@@ -350,7 +350,7 @@ impl<'a> Whole<'a> {
     /// its temporary tables before public's, as no stored one does.
     pub(crate) fn said(&self, sql: &str, own: bool) -> String {
         let Some((mut stmts, _)) = parse_text(sql) else { return sql.to_string() };
-        let mut walk = Walk { whole: Some(self.visible), view: true, ..Walk::new(&self.path, &self.skip, Some(&self.world), self.scope) };
+        let mut walk = Walk { whole: Some(self.visible), keeping: Keeping(vec![Keeps::All]), ..Walk::new(&self.path, &self.skip, Some(&self.world), self.scope) };
         if !own {
             walk.no_session();
         }
@@ -387,9 +387,10 @@ pub(crate) fn names(sql: &str) -> BTreeSet<(Fam, String)> {
     walk.wanted.into_iter().map(|(fam, parts)| (fam, parts.join("."))).collect()
 }
 
-/// Stored SQL (a view's query) with its `current_*` as the reader's session has them: its path, else
-/// this lake's public. Its names stay as they were made, so a view made under `USE crm` reads `crm.t`
-/// whoever reads it. Text with no `current_*` is returned at once, unparsed.
+/// Stored SQL (a view's query), or a statement the bodies of its macros are written into, with its `current_*` as the
+/// reader's session has them: its path, else this lake's public, and who reads (`pg_catalog::speaker`: at the Postgres port
+/// too, whose own rewrite said it in the statement's words, not in a stored text's). Its names stay as they were made, so a
+/// view made under `USE crm` reads `crm.t` whoever reads it. Text with no `current_*` is returned at once, unparsed.
 pub fn currents(lake: &Lake, sql: &str, scope: &Scope) -> String {
     if !mentions_current(sql) {
         return sql.to_string();
@@ -402,7 +403,7 @@ pub fn currents(lake: &Lake, sql: &str, scope: &Scope) -> String {
 /// has none, comes back as it came.
 fn currents_of(path: &Path, sql: &str, scope: &Scope) -> String {
     let Some((mut stmts, _)) = parse_text(sql) else { return sql.to_string() };
-    let mut walk = Currents { path, scope, changed: false, kept: false };
+    let mut walk = Currents { path, scope, changed: false, keeping: Keeping::default() };
     for s in stmts.iter_mut() {
         let _ = crate::walk::visit_mut(s, &mut walk);
     }
@@ -413,46 +414,78 @@ fn currents_of(path: &Path, sql: &str, scope: &Scope) -> String {
 }
 
 /// Writes a reader's `current_*` into a stored view's text (`currents_of`); nothing else changes. A statement that
-/// stores a body for its readers or callers (a view, a function, a macro) keeps its own, as `door` keeps them.
+/// stores a body for its readers or callers (a view, a function, a macro, a procedure) keeps its own, as `door` keeps them.
 struct Currents<'a> {
     path: &'a Path,
     scope: &'a Scope,
     changed: bool,
-    kept: bool,
+    keeping: Keeping,
 }
 
-/// Does `s` store a body whose `current_*` are its readers' or callers' (a view, not a materialized or temporary one; a
-/// function; a macro)?
-fn keeps_currents(s: &Statement) -> bool {
-    matches!(s, Statement::CreateView(v) if !v.materialized && !v.temporary)
-        || matches!(s, Statement::AlterView { .. } | Statement::CreateFunction(_) | Statement::CreateMacro { .. })
+/// Which of the words of `CURRENT` a statement stores as words, for whoever reads, calls or writes later (`keeps`).
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum Keeps {
+    /// None: they are of now, and are written in as this session has them.
+    #[default]
+    None,
+    /// Who asks (`WHO`), in a table's DEFAULTs and CHECKs, which refuse them by name (`rules::who_asks`): the maker's name
+    /// written in would be given to every user's rows.
+    Who,
+    /// All: a view's query (not a materialized or a temporary one's, whose rows are its maker's), a function's, a macro's or a procedure's body.
+    All,
+}
+
+/// Which `current_*` of `s` stay words in what it stores: the one place that says so for every door (`door`, `currents`,
+/// `pg_catalog::rewrite`).
+pub(crate) fn keeps(s: &Statement) -> Keeps {
+    use ast::{AlterColumnOperation, AlterTableOperation};
+    match s {
+        Statement::CreateView(v) if !v.materialized && !v.temporary => Keeps::All,
+        Statement::AlterView { .. } | Statement::CreateFunction(_) | Statement::CreateMacro { .. } | Statement::CreateProcedure { .. } => Keeps::All,
+        Statement::CreateTable(c) if c.query.is_none() && !c.temporary => Keeps::Who,
+        // (`ALTER COLUMN c TYPE t USING e` works its value out now)
+        Statement::AlterTable(a) if a.operations.iter().any(|o| !matches!(o, AlterTableOperation::AlterColumn { op: AlterColumnOperation::SetDataType { .. }, .. })) => Keeps::Who,
+        _ => Keeps::None,
+    }
+}
+
+/// What the statement a walk is in keeps: its own, or all, in the body of one that keeps all (a procedure's statements).
+#[derive(Default)]
+pub(crate) struct Keeping(Vec<Keeps>);
+
+impl Keeping {
+    pub(crate) fn enter(&mut self, s: &Statement) { self.0.push(if self.now() == Keeps::All { Keeps::All } else { keeps(s) }); }
+
+    pub(crate) fn leave(&mut self) { self.0.pop(); }
+
+    pub(crate) fn now(&self) -> Keeps { self.0.last().copied().unwrap_or_default() }
 }
 
 impl VisitorMut for Currents<'_> {
     type Break = ();
 
     fn pre_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<()> {
-        self.kept = keeps_currents(s);
+        self.keeping.enter(s);
         ControlFlow::Continue(())
     }
 
     fn post_visit_statement(&mut self, _: &mut Statement) -> ControlFlow<()> {
-        self.kept = false;
+        self.keeping.leave();
         ControlFlow::Continue(())
     }
 
     fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
-        if !self.kept {
-            named_currents(s, self.scope);
+        if self.keeping.now() == Keeps::None {
+            named_currents(s, true);
         }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-        if self.kept {
+        if self.keeping.now() != Keeps::None {
             return ControlFlow::Continue(());
         }
-        if let Some(w) = current_word(e, self.scope) {
+        if let Some(w) = current_word(e, true) {
             *e = current_value(self.path, &w, self.scope);
             self.changed = true;
         }
@@ -461,42 +494,74 @@ impl VisitorMut for Currents<'_> {
 }
 
 /// Does `sql` read a stored view whose text names `current_*`, or a view that does (read by one that
-/// reads it)? Such a query answers each session its own way, so it runs where its session is and is
-/// never kept. Any error says yes: the caller then neither spreads the query nor keeps its answer.
-pub async fn reads_current(lake: &Lake, sql: &str) -> bool {
-    stored_current(lake, sql).await.unwrap_or(true)
+/// reads it), or calls a macro or a function that does? Such a query answers each session its own way, so it runs where its
+/// session is and is never kept. Who asks (`WHO`) is each reader's own always; the place's words are, only while the session
+/// has a path. Any error says yes: the caller then neither spreads the query nor keeps its answer.
+pub async fn reads_current(lake: &Lake, sql: &str, scope: &Scope) -> bool { stored_current(lake, sql, scope).await.unwrap_or(true) }
+
+/// Is `name` a stored view that reads `current_*` (or reads one that does) as this session alone would (`reads_current`)? Its
+/// leader would read it as no session's, so a change sends its rows as this session reads them (`change::for_leader`). An
+/// error says no: the leader reads it then.
+pub async fn session_view(lake: &Lake, name: &str, scope: &Scope) -> bool { stored_current(lake, name, scope).await.unwrap_or(false) }
+
+/// Which words of `CURRENT` a lake's stored views, macros and functions say at all, as of the catalog's version they were read
+/// at: the place's, and who's. Most lakes' say none, and every statement asks.
+#[derive(Default)]
+pub struct Said(crate::lake_state::ByVersion<(bool, bool)>);
+
+impl crate::lake_state::LakeState for Said {
+    const NAME: &'static str = "currents_said";
+    const ABOUT: &'static str = "whether its stored views and functions say current_user or another current_* word, as of the catalog's version they were read at";
+    fn make() -> Self { Said::default() }
 }
 
-/// Is `name` a stored view that reads `current_*` (or reads one that does), while this session's path isn't this lake's
-/// public? Its leader would read it as no session's, so a change sends its rows as this session reads them
-/// (`change::for_leader`). An error says no: the leader reads it then.
-pub async fn session_view(lake: &Lake, name: &str, scope: &Scope) -> bool {
-    current(lake, scope).is_some() && stored_current(lake, name).await.unwrap_or(false)
+/// The texts `lake` stores that a query reads by name: its views' queries, and its macros' and functions' bodies.
+async fn stored_texts(lake: &Lake) -> Result<Vec<(String, String)>> {
+    let mut out = vec![];
+    for (k, raw) in crate::query::stored(lake).await?.iter() { // (as `query::stored_views` reads them)
+        out.push((k[2..].to_string(), serde_json::from_slice::<ddl::StoredView>(raw)?.sql));
+    }
+    out.extend(crate::routines::listed(lake).await?.iter().filter(|(_, r)| !r.python()).map(|(name, r)| (name.clone(), r.body.clone())));
+    Ok(out)
 }
 
-/// `reads_current`, with its errors: the stored views `sql` names, and the views those name, read as
-/// they were made (not expanded). Each view is looked at once.
-async fn stored_current(lake: &Lake, sql: &str) -> Result<bool> {
-    let stored = crate::query::stored(lake).await?; // (as `query::stored_views` reads them)
-    let (mut text, mut seen) = (sql.to_string(), HashSet::<String>::new());
+/// `reads_current`, with its errors: the stored views and the macros `sql` names, and those they name, read as
+/// they were made (not expanded), an attached lake's too. Each is looked at once.
+async fn stored_current(lake: &Lake, sql: &str, scope: &Scope) -> Result<bool> {
+    let words = if current(lake, scope).is_some() { &CURRENT[..] } else { WHO };
+    let others: Vec<(String, Arc<Lake>)> = lake.attached.read().unwrap().iter().map(|(n, l)| (n.clone(), l.clone())).collect();
+    let lakes = || std::iter::once((None, lake)).chain(others.iter().map(|(n, l)| (Some(n.as_str()), &**l)));
+    let mut says = false;
+    for (_, l) in lakes() {
+        let (place, who) = l.state::<Said>()?.0.get(l.cat.version(), || async {
+            // (the records as they are kept: none is read as JSON after each commit for a word that most lakes never say)
+            let (views, routines) = (crate::query::stored(l).await?, crate::routines::listed(l).await?);
+            let any = |words: &[&str]| {
+                views.values().any(|raw| std::str::from_utf8(raw).map_or(true, |t| crate::text::contains_any_ci(t, words))) || routines.values().any(|r| !r.python() && crate::text::contains_any_ci(&r.body, words))
+            };
+            Ok((any(&CURRENT[..3]), any(WHO)))
+        }).await?;
+        says |= who || place && words.len() > WHO.len();
+    }
+    if !says {
+        return Ok(false);
+    }
+    let mut texts: Vec<(Option<&str>, String, String)> = vec![]; // (the database each is in, none: this one; its name; its text)
+    for (db, l) in lakes() {
+        texts.extend(stored_texts(l).await?.into_iter().map(|(name, text)| (db, name, text)));
+    }
+    let mut read = sql.to_string();
     loop {
-        let mut found = false;
-        for (k, raw) in stored.iter() {
-            let name = &k[2..];
-            if seen.contains(name) || !crate::text::mentions(&text, name) {
-                continue;
-            }
-            let v: ddl::StoredView = serde_json::from_slice(raw)?;
-            if mentions_current(&v.sql) {
-                return Ok(true);
-            }
-            text.push_str(&format!(" {}", v.sql));
-            seen.insert(name.to_string());
-            found = true;
+        let named = |t: &(Option<&str>, String, String)| t.0.is_none_or(|db| crate::text::mentions(&read, db)) && crate::text::mentions(&read, &t.1);
+        let (found, rest): (Vec<_>, Vec<_>) = texts.into_iter().partition(named);
+        if found.iter().any(|(_, _, text)| crate::text::contains_any_ci(text, words)) {
+            return Ok(true);
         }
-        if !found {
+        if found.is_empty() {
             return Ok(false);
         }
+        found.iter().for_each(|(_, _, text)| read.push_str(&format!(" {text}")));
+        texts = rest;
     }
 }
 
@@ -552,7 +617,10 @@ fn mentions_current(sql: &str) -> bool {
 
 /// The words a session answers its own way: its schema, its database, and who it is (Postgres's `current_user`,
 /// `session_user` and `current_role`; a bare `user` stays a column's name, as DuckDB reads it).
-const CURRENT: [&str; 6] = ["current_schema", "current_database", "current_catalog", "current_user", "session_user", "current_role"]; // (the place's, then who's)
+const CURRENT: [&str; 6] = ["current_schema", "current_database", "current_catalog", "current_user", "session_user", "current_role"]; // (the place's, then who's: `WHO`)
+
+/// `CURRENT`'s words that say who asks.
+pub(crate) const WHO: &[&str] = &["current_user", "session_user", "current_role"];
 
 /// The database a name is: this lake, or an attached one (or the error that names it).
 async fn db_lake(lake: &Lake, name: &str) -> Result<Arc<Lake>> {
@@ -839,7 +907,7 @@ struct Walk<'a> {
     temp_routines: Vec<String>, // the session's temporary functions
     wanted: Vec<(Fam, Vec<String>)>, // (each name met, in its parts)
     changed: bool,
-    view: bool,               // inside a stored view's query: its current_* stay, worked out as each reader reads it (`currents`)
+    keeping: Keeping,         // (which current_* stay words here: a stored view's all do, worked out as each reader reads it, `currents`)
     whole: Option<&'a Visible>, // this lake's public is written too where it is hidden, which a name is otherwise without (`Whole`)
 }
 
@@ -865,8 +933,11 @@ impl<'a> Walk<'a> {
         let (tables, views) = crate::temp::listed();
         let sent = crate::query::SENT.try_with(|t| t.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()).unwrap_or_default();
         let temp = tables.into_iter().map(|(n, _)| n).chain(views.into_iter().map(|(n, _)| n)).chain(sent).collect();
-        Walk { path, skip, scope, world, ctes: vec![], temp, temp_routines: crate::temp::routine_names(), wanted: vec![], changed: false, view: false, whole: None }
+        Walk { path, skip, scope, world, ctes: vec![], temp, temp_routines: crate::temp::routine_names(), wanted: vec![], changed: false, keeping: Keeping::default(), whole: None }
     }
+
+    /// Is who asks written in here? Not at the Postgres port, whose rewrite says it, nor in what keeps it.
+    fn says_who(&self) -> bool { !self.scope.on_postgres() && self.keeping.now() != Keeps::Who }
 
     /// For what a session didn't write, which reads nothing of the session's own.
     fn no_session(&mut self) {
@@ -975,7 +1046,7 @@ impl<'a> Walk<'a> {
     /// `current_database()`, `current_catalog()` and `current_schema()` (or the bare words): the
     /// session's names, as text. A stored view's stay (a reader's session has its own).
     fn current(&mut self, e: &mut Expr, word: &str) {
-        if self.world.is_none() || self.view {
+        if self.world.is_none() || self.keeping.now() == Keeps::All {
             return;
         }
         *e = current_value(self.path, word, self.scope);
@@ -1050,8 +1121,8 @@ impl VisitorMut for Walk<'_> {
     }
 
     fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
-        if self.world.is_some() && !self.view {
-            named_currents(s, self.scope);
+        if self.world.is_some() && self.keeping.now() != Keeps::All {
+            named_currents(s, self.says_who());
         }
         ControlFlow::Continue(())
     }
@@ -1087,7 +1158,7 @@ impl VisitorMut for Walk<'_> {
     }
 
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-        if let Some(w) = current_word(e, self.scope) {
+        if let Some(w) = current_word(e, self.says_who()) {
             self.current(e, &w);
             return ControlFlow::Continue(());
         }
@@ -1103,6 +1174,7 @@ impl VisitorMut for Walk<'_> {
     }
 
     fn pre_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<()> {
+        self.keeping.enter(s);
         match s {
             Statement::Insert(i) => {
                 if let TableObject::TableName(n) = &mut i.table {
@@ -1135,9 +1207,6 @@ impl VisitorMut for Walk<'_> {
                     self.name(&mut n, match what { crate::view_clauses::Named::Task => Fam::Task, crate::view_clauses::Named::Table => Fam::Relation }, false);
                     crate::text::object(&n)
                 });
-                if !v.materialized && !v.temporary {
-                    self.view = true; // (a materialized view computes its rows now; a temporary one is the session's)
-                }
             }
             // (the index's own name isn't placed by the path: an index is made in its table's schema, `index::made`)
             Statement::CreateIndex(i) => {
@@ -1178,7 +1247,6 @@ impl VisitorMut for Walk<'_> {
             }
             Statement::AlterView { name, .. } => {
                 self.name(name, Fam::Relation, false);
-                self.view = true; // (ALTER VIEW v AS query: a stored view's query, as CREATE VIEW's is)
             }
             Statement::AlterIndex { name, .. } => {
                 self.name(name, Fam::Relation, false);
@@ -1225,12 +1293,10 @@ impl VisitorMut for Walk<'_> {
             }
             Statement::CreateFunction(f) => {
                 self.name(&mut f.name, Fam::Routine, true);
-                self.view = true; // (a function's body is its caller's: its current_schema() is read where it is called)
                 self.body(f);
             }
             Statement::CreateMacro { name, .. } => {
                 self.name(name, Fam::Routine, true);
-                self.view = true; // (a macro's body is written into its caller's SQL: its current_schema() is the caller's)
             }
             Statement::Call(f) => {
                 self.name(&mut f.name, Fam::Routine, false);
@@ -1248,11 +1314,8 @@ impl VisitorMut for Walk<'_> {
         ControlFlow::Continue(())
     }
 
-    /// A stored view's (or a function's or a macro's) statement ends here: what follows is the session's again.
-    fn post_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<()> {
-        if matches!(s, Statement::CreateView(_) | Statement::AlterView { .. } | Statement::CreateFunction(_) | Statement::CreateMacro { .. }) {
-            self.view = false;
-        }
+    fn post_visit_statement(&mut self, _: &mut Statement) -> ControlFlow<()> {
+        self.keeping.leave();
         ControlFlow::Continue(())
     }
 }
@@ -1288,23 +1351,26 @@ fn name_text(e: &mut Expr) -> Option<&mut String> {
 }
 
 /// The `current_*` word an expression is (`CURRENT`), called with no arguments or written bare (unquoted). None for
-/// anything else, and for who is asking on the Postgres port, which says its sign-in's name there (`pg_catalog::rewrite`,
-/// as Postgres does, even on a node nobody signs in to).
-fn current_word(e: &Expr, scope: &Scope) -> Option<String> {
+/// anything else, and for who asks (`WHO`) unless `who`: a statement's own words on the Postgres port, which says its sign-in's
+/// name there (`pg_catalog::rewrite`, as Postgres does, even on a node nobody signs in to).
+fn current_word(e: &Expr, who: bool) -> Option<String> {
     let word = match e {
         Expr::Function(f) => one_part(&f.name),
         Expr::Identifier(i) if i.quote_style.is_none() => Some(i.value.to_lowercase()),
         _ => None,
     }?;
-    (CURRENT[..3].contains(&word.as_str()) || CURRENT.contains(&word.as_str()) && !scope.on_postgres()).then_some(word)
+    (CURRENT[..3].contains(&word.as_str()) || who && WHO.contains(&word.as_str())).then_some(word)
 }
 
+/// The word of who asks (`WHO`) that `e` is, for what keeps a table's expressions, which can't say one (`rules::who_asks`).
+pub(crate) fn who_word(e: &Expr) -> Option<String> { current_word(e, true).filter(|w| WHO.contains(&w.as_str())) }
+
 /// What a `current_*` word is in `path`: the schema for `current_schema`, who is asking for `current_user` and its
-/// kind (the scope's asker, `Scope::user`: 12-21 audit M4), else the database, as text.
+/// kind (the scope's asker, 12-21 audit M4, by the name it speaks under: `pg_catalog::speaker`), else the database, as text.
 fn current_value(path: &Path, word: &str, scope: &Scope) -> Expr {
     let value = match word {
         "current_schema" => path.schema().to_string(),
-        "current_user" | "session_user" | "current_role" => scope.user(),
+        w if WHO.contains(&w) => crate::pg_catalog::speaker(scope),
         _ => path.database().to_string(),
     };
     Expr::Value(Value::SingleQuotedString(value).into())
@@ -1312,10 +1378,10 @@ fn current_value(path: &Path, word: &str, scope: &Scope) -> Expr {
 
 /// A select's `current_*` written as a column on its own keeps its word as its name (`SELECT current_user` is a
 /// column `current_user`, as in Postgres), once it is a value.
-fn named_currents(s: &mut ast::Select, scope: &Scope) {
+fn named_currents(s: &mut ast::Select, who: bool) {
     for item in s.projection.iter_mut() {
         if let ast::SelectItem::UnnamedExpr(e) = item {
-            if let Some(w) = current_word(e, scope) {
+            if let Some(w) = current_word(e, who) {
                 *item = ast::SelectItem::ExprWithAlias { expr: e.clone(), alias: ast::Ident::new(w) };
             }
         }
@@ -1720,6 +1786,26 @@ mod tests {
         let port = crate::auth::Principal { door: "postgres", ..crate::auth::Principal::of(crate::auth::Role::Admin) }.asking().scope;
         let kept = rewrite_as(&crm, &none, "SELECT current_user, current_schema()", &port);
         assert_eq!(kept, "SELECT current_user, 'crm' AS current_schema", "the port says its sign-in's name (pg_catalog::rewrite)");
+        // (but in a stored text, or a macro's body once it is written in, which that rewrite never sees)
+        assert_eq!(currents_of(&crm, "SELECT a FROM t WHERE owner = current_user", &port), "SELECT a FROM t WHERE owner = 'admin'");
+    }
+
+    /// What a statement stores for others keeps the words of who asks, and what it works out now has them written in.
+    #[test]
+    fn what_is_stored_keeps_who_asks() {
+        let (crm, none) = (parse("lake", "crm"), world(&[], &[]));
+        for sql in ["CREATE TABLE t (id INT, who TEXT DEFAULT current_user)", "CREATE TABLE t (id INT, who TEXT, CHECK (who = session_user))", "ALTER TABLE t ADD COLUMN who TEXT DEFAULT current_role",
+            "ALTER TABLE t ALTER COLUMN who SET DEFAULT current_user", "ALTER TABLE t ADD CONSTRAINT c CHECK (who = current_user)", "CREATE MACRO me() AS current_user", "CREATE FUNCTION me() RETURNS TEXT RETURN current_user",
+            "CREATE PROCEDURE note AS BEGIN INSERT INTO log VALUES (current_user); DELETE FROM log WHERE who <> current_user; END"] {
+            let kept = rewrite(&crm, &none, sql);
+            assert!(!kept.contains("'pondra'") && WHO.iter().any(|w| kept.contains(w)), "{kept}");
+        }
+        for sql in ["CREATE TABLE t AS SELECT current_user AS who", "CREATE TEMP TABLE t (who TEXT DEFAULT current_user)", "ALTER TABLE t ALTER COLUMN who TYPE TEXT USING coalesce(who, current_user)",
+            "CREATE MATERIALIZED VIEW m AS SELECT a FROM t WHERE owner = current_user", "INSERT INTO t VALUES (current_user)", "CREATE TABLE t (who TEXT DEFAULT current_user); SELECT current_user"] {
+            assert!(rewrite(&crm, &none, sql).contains("'pondra'"), "{sql}");
+        }
+        // (the place's words are written into a table's DEFAULT, as they were)
+        assert!(rewrite(&crm, &none, "CREATE TABLE t (s TEXT DEFAULT current_schema())").contains("DEFAULT 'crm'"));
     }
 
     #[test]
