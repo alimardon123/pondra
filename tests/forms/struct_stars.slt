@@ -153,8 +153,12 @@ SELECT (a).* FROM past
 statement error 42703
 SELECT (nope).* FROM past
 
-statement error 42703
-SELECT (s)."y" FROM past
+# (a field is found by its exact name, else in any letters)
+query I
+SELECT (s)."y" FROM past ORDER BY a
+----
+6
+8
 
 # a star's pattern, of a table and of a STRUCT
 statement ok
