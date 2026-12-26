@@ -1116,7 +1116,9 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
         let waiting = done["steps"].as_array().cloned().unwrap_or_default();
         let mut out = format!("{head}{line}{env}: waiting for approval{git}\n");
         out.push_str(&if waiting.is_empty() { "  nothing to change\n".to_string() } else { steps_text(&waiting) });
-        out.push_str(&format!("waiting for approval: plan {id}. Someone with APPROVE runs: pondra approve {id} --env {env}, then run this again\n"));
+        // (the node's message says why it waits, and when the approved plan before it failed: `applies::spent`)
+        let said = done["message"].as_str().map_or_else(|| format!("waiting for approval: plan {id}"), String::from);
+        out.push_str(&format!("{said}. Someone with APPROVE runs: pondra approve {id} --env {env}, then run this again\n"));
         return Err(Waiting(out).into());
     }
     let ran = done["steps"].as_array().cloned().unwrap_or_default();
