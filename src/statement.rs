@@ -725,28 +725,26 @@ pub(crate) async fn unplanned(lake: &crate::store::Lake, sql: &str, params: &cra
         if plan.tables().iter().any(|t| scope.filtered(t)) || (plan.first().unsure() && crate::set::any()) {
             return Ok(None);
         }
-        match (plan, at) {
-            (Plan::Point(p), _) => return by_column(lake, &p, params, false).await,
-            (Plan::Worked(w), _) => return worked(lake, &w, params).await,
-            (Plan::Joined(j), Some(at)) => match joined(lake, &j, params, at).await? {
-                Tried::Changed => {}
-                Tried::Answer(rows) => return Ok(rows),
+        // (a statement worked out over the rows found is, in a session in the lake's own settings: `serve::worked`)
+        let (rows, over) = match &plan {
+            Plan::Worked(_) if crate::set::any() || crate::set::clock().is_some() => return Ok(None),
+            Plan::Worked(w) => (&w.rows, Some(w)),
+            plan => (plan, None),
+        };
+        let found = match (rows, at) {
+            (Plan::Point(p), _) => by_column(lake, p, params, over.is_some()).await?,
+            (Plan::Joined(j), Some(at)) => match joined(lake, j, params, at, over.is_some()).await? {
+                Tried::Changed => continue,
+                Tried::Answer(rows) => rows,
             },
-            _ => return Ok(None),
-        }
+            _ => None,
+        };
+        return match (found, over) {
+            (Some(rows), Some(w)) => w.over(lake, rows).await,
+            (found, _) => Ok(found),
+        };
     }
     Ok(None)
-}
-
-/// A statement worked out over the rows of a point by another column (`serve::worked`), in a session in the lake's own settings.
-async fn worked(lake: &crate::store::Lake, w: &crate::serve::worked::Worked, params: &crate::engine::Params) -> Result<Option<RecordBatch>> {
-    if crate::set::any() || crate::set::clock().is_some() {
-        return Ok(None);
-    }
-    match by_column(lake, &w.rows, params, true).await? {
-        Some(rows) => w.over(lake, rows).await,
-        None => Ok(None),
-    }
 }
 
 /// A point by another column than a key (`serve::by_column`): its rows as of the commit a plan would read them at. `few`: only where it
@@ -781,7 +779,8 @@ enum Tried { Answer(Option<RecordBatch>), Changed }
 /// A row with its parents' columns (`serve::joined`). Its tables are looked up one after another, each as it is by then, so the
 /// answer counts only where none of them changed since `at`, the catalog's version before the plan was taken: they are then all as of
 /// one commit (invariant 584). In a transaction that may be a later one than its snapshot, which READ COMMITTED takes anew for each statement.
-async fn joined(lake: &crate::store::Lake, j: &crate::serve::joined::Joined, params: &crate::engine::Params, at: u64) -> Result<Tried> {
+/// `few`: only where it pays to look for the first table's rows first (`Joined::pays`).
+async fn joined(lake: &crate::store::Lake, j: &crate::serve::joined::Joined, params: &crate::engine::Params, at: u64, few: bool) -> Result<Tried> {
     for t in j.tables() {
         if read_point(lake, t).await?.is_none() {
             return Ok(Tried::Answer(None));
@@ -792,7 +791,11 @@ async fn joined(lake: &crate::store::Lake, j: &crate::serve::joined::Joined, par
     if crate::txn::snapshot().is_some_and(|s| upto < s) {
         return Ok(Tried::Answer(None));
     }
-    let Some(rows) = j.rows(lake, &asked_values(params), upto).await? else { return Ok(Tried::Answer(None)) };
+    let values = asked_values(params);
+    if few && !j.pays(&values) {
+        return Ok(Tried::Answer(None));
+    }
+    let Some(rows) = j.rows(lake, &values, upto).await? else { return Ok(Tried::Answer(None)) };
     if !lake.cat.still(&seen) {
         return Ok(Tried::Changed);
     }
