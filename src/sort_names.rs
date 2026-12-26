@@ -174,19 +174,10 @@ fn place(s: &Select, key: &Expr) -> Option<usize> {
 
 /// The name an item with no AS has where it is a subquery, or a cast of one: its column's, as the planner names it and as
 /// Postgres does (`SELECT (SELECT g.name FROM g WHERE g.id = t.g) FROM t ORDER BY t.name`).
-fn named_within(e: &Expr) -> Option<String> {
+pub(crate) fn named_within(e: &Expr) -> Option<String> {
     match bare_key(e) {
         Expr::Cast { expr, .. } => named_within(expr),
-        Expr::Subquery(q) => match q.body.as_ref() {
-            SetExpr::Select(s) => match s.projection.first()? {
-                SelectItem::ExprWithAlias { alias, .. } => Some(ident(alias)),
-                SelectItem::UnnamedExpr(Expr::Identifier(i)) => Some(ident(i)),
-                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(p)) => p.last().map(ident),
-                SelectItem::UnnamedExpr(e) => named_within(e),
-                _ => None,
-            },
-            _ => None,
-        },
+        Expr::Subquery(q) => crate::friendly::item_name(crate::friendly::naming_select(q)?.projection.first()?).map(|(name, _)| name),
         _ => None,
     }
 }

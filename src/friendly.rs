@@ -2116,23 +2116,15 @@ impl VisitorMut for Friendly {
 
 fn or_break(r: Result<()>) -> ControlFlow<anyhow::Error> { r.map_or_else(ControlFlow::Break, ControlFlow::Continue) }
 
-/// Two items of a SELECT list named alike where one of them is named with AS (`SELECT 1 AS a, 2 AS a`, `SELECT x, 1 AS x`):
+/// Two items of a SELECT list named alike where one of them is no bare column (`SELECT 1 AS a, 2 AS a`, `SELECT x, 1 AS x`):
 /// Postgres and Spark answer both columns, where DataFusion refuses the list. The later one gets a name of its own, the
 /// next free `a_1`, `a_2`…, as DataFusion names a second bare `x` itself. The Postgres port still sends Postgres's names,
 /// read from the statement as written (`pg_names`); a reference to the name is refused (`names_twice`), as Postgres's is.
 pub(crate) fn distinct_aliases(s: &mut Select) {
-    let names: Vec<Option<(String, bool)>> = s
-        .projection
-        .iter()
-        .map(|i| match i {
-            SelectItem::ExprWithAlias { alias, .. } => Some((ident(alias), true)),
-            SelectItem::UnnamedExpr(Expr::Identifier(id)) => Some((ident(id), false)),
-            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(ids)) => ids.last().map(|id| (ident(id), false)),
-            _ => None,
-        })
-        .collect();
+    let bare = |i: &SelectItem| matches!(i, SelectItem::UnnamedExpr(Expr::Identifier(_) | Expr::CompoundIdentifier(_)));
+    let names: Vec<Option<(String, bool)>> = s.projection.iter().map(|i| item_name(i).map(|(name, _)| (name, !bare(i)))).collect();
     let mut taken: HashSet<String> = names.iter().flatten().map(|(n, _)| n.clone()).collect();
-    let mut seen: HashMap<String, bool> = HashMap::new(); // (each name so far: whether one of its items has an AS)
+    let mut seen: HashMap<String, bool> = HashMap::new(); // (each name so far: whether one of its items is no bare column)
     for (item, name) in s.projection.iter_mut().zip(names) {
         let Some((name, aliased)) = name else { continue };
         let Some(before) = seen.get_mut(&name) else {
@@ -2222,19 +2214,21 @@ pub(crate) fn made_twice(q: &Query) -> Result<()> { twice_seen(q, &[]).first().m
 
 fn given_twice(name: &str) -> anyhow::Error { crate::codes::coded("42701", format!("column \"{name}\" specified more than once")).into() }
 
-/// A SELECT item's output name, as `distinct_aliases` reads it: its AS, or a bare column's name (the last part); a quoted
-/// name as written, any other in lower case. None for any other item (`*`, an expression, which the planner names).
-fn item_name(i: &SelectItem) -> Option<(String, &Expr)> {
+/// A SELECT item's output name, as `distinct_aliases` reads it: its AS, a bare column's name (the last part), or a subquery's
+/// column's (`sort_names::named_within`); a quoted name as written, any other in lower case. None for any other item (`*`, an
+/// expression, which the planner names).
+pub(crate) fn item_name(i: &SelectItem) -> Option<(String, &Expr)> {
     match i {
         SelectItem::ExprWithAlias { alias, expr } => Some((ident(alias), expr)),
         SelectItem::UnnamedExpr(e @ Expr::Identifier(id)) => Some((ident(id), e)),
         SelectItem::UnnamedExpr(e @ Expr::CompoundIdentifier(ids)) => ids.last().map(|id| (ident(id), e)),
+        SelectItem::UnnamedExpr(e) => crate::sort_names::named_within(e).map(|name| (name, e)),
         _ => None,
     }
 }
 
 /// The SELECT a query's columns are named by: its own, or a set operation's leftmost.
-fn naming_select(q: &Query) -> Option<&Select> {
+pub(crate) fn naming_select(q: &Query) -> Option<&Select> {
     let mut body = q.body.as_ref();
     loop {
         match body {
