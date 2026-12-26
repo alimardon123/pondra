@@ -3296,8 +3296,10 @@ impl OptimizerRule for JoinOrder {
             return Ok(Transformed::no(plan)); // (two inputs: the build side is chosen by size when it runs)
         }
         let Some(mut sizes) = leaves.iter().map(size).collect::<Option<Vec<Size>>>() else { return Ok(Transformed::no(plan)) };
+        // (only what is known of the keys' columns is ever asked for, and every join weighed copies it: with every column's,
+        // that was a tenth of the planning of TPC-DS and half of q64's)
         let named: std::collections::HashSet<&str> = keys.iter().flat_map(|(l, r)| [l, r]).flat_map(|e| e.column_refs()).map(|c| c.name.as_str()).collect();
-        sizes.iter_mut().for_each(|s| s.distinct.retain(|c, _| named.contains(c.as_str()))); // (only keys' bounds are ever asked for)
+        sizes.iter_mut().for_each(|s| s.only(&named));
         let asked: Vec<usize> = (0..leaves.len()).collect();
         // The greedy order from every input in turn, the cheapest taken: starting from the smallest
         // alone began TPC-DS q72 at its 5 warehouses, then all of the inventory (81 s; DuckDB's
@@ -3319,7 +3321,7 @@ impl OptimizerRule for JoinOrder {
             }
         }
         // Both costed the same way.
-        let (Some((_, was)), Some((now, order))) = (as_written(&plan, equality)?, best) else { return Ok(Transformed::no(plan)) };
+        let (Some((_, was)), Some((now, order))) = (as_written(&plan, equality, &mut sizes.iter()), best) else { return Ok(Transformed::no(plan)) };
         if crate::env::is_set("PONDRA_DEBUG_JOIN_ORDER") {
             let named: Vec<String> = leaves.iter().zip(&sizes).map(|(l, s)| format!("{} ({} rows{})", l.display(), s.rows, if s.learned { ", learned" } else { "" })).collect();
             eprintln!("join order: as written {was} rows moved, {now} in the order {order:?} of {named:?}");
@@ -3500,6 +3502,14 @@ impl Size {
         Size { rows, distinct, bounds: spans.clone(), spans, learned: false, keys }
     }
 
+    /// Leaves what is known of these columns alone.
+    fn only(&mut self, columns: &std::collections::HashSet<&str>) {
+        self.distinct.retain(|c, _| columns.contains(c.as_str()));
+        self.spans.retain(|c, _| columns.contains(c.as_str()));
+        self.keys.retain(|c, _| columns.contains(c.as_str()));
+        self.bounds.retain(|c, _| columns.contains(c.as_str()));
+    }
+
     /// The values `e` may hold when it is a key of its table (`keys`).
     fn key(&self, e: &Expr) -> Option<u64> {
         match e {
@@ -3559,10 +3569,11 @@ fn joined(a: &Size, b: &Size, on: &[(&Expr, &Expr)], rows: u64) -> Size {
         (met_a, met_b) = (met_a.min(db / da), met_b.min(da / db));
     }
     let left = |s: &Size, met: f64| rows.min((s.rows as f64 * met).ceil() as u64);
-    let mut distinct = a.cut(left(a, met_a)).distinct;
-    for (c, n) in b.cut(left(b, met_b)).distinct {
-        let n = distinct.get(&c).map_or(n, |had| n.min(*had)); // (the same name twice: take the smaller — the join looks no cheaper than it is)
-        distinct.insert(c, n);
+    let (left_a, left_b) = (left(a, met_a), left(b, met_b));
+    let mut distinct: std::collections::HashMap<String, u64> = a.distinct.iter().map(|(c, &n)| (c.clone(), n.min(left_a))).collect();
+    for (c, &n) in &b.distinct {
+        let n = n.min(left_b);
+        distinct.entry(c.clone()).and_modify(|had| *had = n.min(*had)).or_insert(n); // (the same name twice: take the smaller — the join looks no cheaper than it is)
     }
     // (a key's values are still among its table's, and a column's within its table's bounds)
     Size { rows, distinct, spans: Default::default(), learned: false, keys: merged(&a.keys, &b.keys), bounds: merged(&a.bounds, &b.bounds) }
@@ -3674,20 +3685,21 @@ fn cheapest(sizes: &[Size], keys: &[(Expr, Expr)], sides: &[Option<(u64, u64)>],
 }
 
 /// What the tree as the query wrote it costs, and how big its result is — the shape it has, which
-/// may be deeper than left-deep. The order this rule picks has to beat this to be worth it.
-fn as_written(plan: &LogicalPlan, equality: NullEquality) -> Result<Option<(Size, u64)>> {
-    let LogicalPlan::Join(j) = plan else { return Ok(size(plan).map(|s| (s, 0))) };
-    if !flat(j, equality) {
-        return Ok(size(plan).map(|s| (s, 0)));
-    }
-    let (Some((l, cl)), Some((r, cr))) = (as_written(&j.left, equality)?, as_written(&j.right, equality)?) else { return Ok(None) };
+/// may be deeper than left-deep. The order this rule picks has to beat this to be worth it. (`sizes`:
+/// its inputs', in the order `flatten` finds them.)
+fn as_written(plan: &LogicalPlan, equality: NullEquality, sizes: &mut std::slice::Iter<Size>) -> Option<(Size, u64)> {
+    let j = match plan {
+        LogicalPlan::Join(j) if flat(j, equality) => j,
+        _ => return sizes.next().map(|s| (s.clone(), 0)),
+    };
+    let ((l, cl), (r, cr)) = (as_written(&j.left, equality, sizes)?, as_written(&j.right, equality, sizes)?);
     let (on, _) = equalities(j);
     if on.is_empty() {
-        return Ok(None);
+        return None;
     }
     let on: Vec<(&Expr, &Expr)> = on.iter().map(|(a, b)| (a, b)).collect();
     let rows = join_rows(&l, &r, &on);
-    Ok(Some((joined(&l, &r, &on, rows), cl.saturating_add(cr).saturating_add(rows))))
+    Some((joined(&l, &r, &on, rows), cl.saturating_add(cr).saturating_add(rows)))
 }
 
 /// What joining them left-deep in this order costs: the rows every step leaves, added up.
