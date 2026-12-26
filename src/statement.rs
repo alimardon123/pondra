@@ -177,6 +177,14 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
     if let Some(answer) = point_first(app, &req, &who, takes, how.placed).await? {
         return Ok(Ran::Plain(Some(answer)));
     }
+    // (in a transaction with the values sent apart: read by its text as it was sent, whatever they are, not once for each)
+    let valued = !req.params.is_empty() && req.tables.is_empty() && req.views.is_empty(); // (with no rows or frames of its own)
+    if valued && may_point_in_txn(app, &req.sql, &how, takes, &who.scope) {
+        let sent = req.sql.trim().trim_end_matches(';').trim_end();
+        if let Some(answer) = Box::pin(point_in_txn(app, sent, &req.params, &how, &who, takes)).await? {
+            return Ok(Ran::Plain(answer));
+        }
+    }
     // (bound typed, a query runs here only, since the other members are sent its text: so only where it would run here
     // anyway, `spread` "0" or a lake of one node; and where `point_first` looked its key up already, its names placed by
     // the session's search path or no path to place them by)
@@ -194,7 +202,7 @@ async fn ran_body(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<
     // it calls reads them through its connection. A bind that fails or leaves the text as it was, and a statement
     // `one_statement` leaves to the script runner (several, a script's: its `single_statement`, one split), go there as
     // sent, which says the error)
-    if !req.params.is_empty() && req.tables.is_empty() && req.views.is_empty() {
+    if valued {
         // (a write's written in where each `$n` stands, with no parse or print, `routines::bind_numbered`; else by the tree)
         let by_place = || writes_rows(&req.sql).then(|| routines::bind_numbered(&req.sql, &req.params)).flatten();
         let by_text = match by_place() {
@@ -307,7 +315,7 @@ async fn one_statement(app: &App, sql: &str, params: &crate::engine::Params, sen
     }
     // (S1: a key lookup in a transaction, ahead of the front; its words tested first, so no other statement makes its future)
     if may_point_in_txn(app, &sent, how, takes, &who.scope) {
-        if let Some(answer) = point_in_txn(app, &sent, how, who, takes).await? {
+        if let Some(answer) = point_in_txn(app, &sent, &HashMap::new(), how, who, takes).await? {
             return Ok(Some(Ran::Plain(answer)));
         }
     }
@@ -713,12 +721,13 @@ pub(crate) async fn unplanned(lake: &crate::store::Lake, sql: &str, params: &cra
     }
     for _ in 0..2 {
         let at = lake.cat.version(); // (before the plan: a table changed since its entry was read is seen, `joined`)
-        let Some(plan) = crate::serve::plan(lake, sql, scope).await? else { return Ok(None) };
+        let Some(plan) = crate::serve::found(lake, sql, scope).await? else { return Ok(None) };
         if plan.tables().iter().any(|t| scope.filtered(t)) || (plan.first().unsure() && crate::set::any()) {
             return Ok(None);
         }
         match (plan, at) {
-            (Plan::Point(p), _) => return by_column(lake, &p, params).await,
+            (Plan::Point(p), _) => return by_column(lake, &p, params, false).await,
+            (Plan::Worked(w), _) => return worked(lake, &w, params).await,
             (Plan::Joined(j), Some(at)) => match joined(lake, &j, params, at).await? {
                 Tried::Changed => {}
                 Tried::Answer(rows) => return Ok(rows),
@@ -729,13 +738,28 @@ pub(crate) async fn unplanned(lake: &crate::store::Lake, sql: &str, params: &cra
     Ok(None)
 }
 
-/// A point by another column than a key (`serve::by_column`): its rows as of the commit a plan would read them at.
-async fn by_column(lake: &crate::store::Lake, p: &crate::serve::Point, params: &crate::engine::Params) -> Result<Option<RecordBatch>> {
+/// A statement worked out over the rows of a point by another column (`serve::worked`), in a session in the lake's own settings.
+async fn worked(lake: &crate::store::Lake, w: &crate::serve::worked::Worked, params: &crate::engine::Params) -> Result<Option<RecordBatch>> {
+    if crate::set::any() || crate::set::clock().is_some() {
+        return Ok(None);
+    }
+    match by_column(lake, &w.rows, params, true).await? {
+        Some(rows) => w.over(lake, rows).await,
+        None => Ok(None),
+    }
+}
+
+/// A point by another column than a key (`serve::by_column`): its rows as of the commit a plan would read them at. `few`: only where it
+/// pays to look for them first (`Point::pays`).
+async fn by_column(lake: &crate::store::Lake, p: &crate::serve::Point, params: &crate::engine::Params, few: bool) -> Result<Option<RecordBatch>> {
     if !p.by_column() {
         return Ok(None);
     }
     let values = asked_values(params);
     let (Some(checks), Some(cut)) = (p.checks(&values), p.cut(&values)) else { return Ok(None) };
+    if few && !p.pays(&checks) {
+        return Ok(None);
+    }
     let (upto, rows) = match read_point(lake, &p.table).await? {
         Some(upto) => (upto, crate::serve::by_column::rows(lake, p, &checks, cut, upto, None).await?),
         None => match crate::txn::met_here(lake, p, &checks, cut).await? {
@@ -851,19 +875,19 @@ fn pointed(app: &App, takes: Takes<'_>, row: RecordBatch, why: &'static str) -> 
 }
 
 /// Might `sent` be a key lookup in a transaction (`point_in_txn`)? Its words only, before any future is made: a SELECT
-/// (`serve::point` reads no other; `lookup` gates a transaction for any text), no `$name` (the front binds it), a door that
-/// takes a point, a transaction open, its names placed or no path to place them by.
+/// (`serve::point` reads no other; `lookup` gates a transaction for any text), a door that takes a point, a transaction open,
+/// its names placed or no path to place them by.
 fn may_point_in_txn(app: &App, sent: &str, how: &How<'_>, takes: Takes<'_>, scope: &crate::rights::Scope) -> bool {
     let text = sent.trim_start();
-    text.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")) && !text.contains('$') && takes.takes_point() && crate::txn::open() && (how.placed || crate::path::current(&app.lake, scope).is_none())
+    text.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select")) && takes.takes_point() && crate::txn::open() && (how.placed || crate::path::current(&app.lake, scope).is_none())
 }
 
 /// A key lookup in a transaction (phase 0, ADR-036 §6), as `point_first` is one outside: ahead of the front, the classes
 /// and a plan, its row as the transaction has it (`lookup`: its own write, else its snapshot's), taken as the transaction
 /// takes a statement (`routines::guarded`: gated, busy, audited as sent, a failure fails it). Its row changed since the
-/// snapshot: planned as the plain path plans it. None: no key lookup (`one_statement` goes on).
-async fn point_in_txn(app: &App, sent: &str, how: &How<'_>, who: &Who, takes: Takes<'_>) -> Result<Option<Option<crate::answer::Answer>>> {
-    let Some(l) = lookup(&app.lake, sent, &HashMap::new(), &who.scope).await? else { return Ok(None) };
+/// snapshot: planned as the plain path plans it, `params` written in. None: no key lookup (`one_statement` goes on).
+async fn point_in_txn(app: &App, sent: &str, params: &HashMap<String, serde_json::Value>, how: &How<'_>, who: &Who, takes: Takes<'_>) -> Result<Option<Option<crate::answer::Answer>>> {
+    let Some(l) = lookup(&app.lake, sent, params, &who.scope).await? else { return Ok(None) };
     crate::query::mark("a key lookup");
     // (the row and its fallback in one guard: HTTP has no audit around this, so two would log twice. Boxed where made, as
     // each of the guard's layers holds the future it takes: inline, it made `one_statement`'s future 14 KB, not 7)
@@ -872,6 +896,7 @@ async fn point_in_txn(app: &App, sent: &str, how: &How<'_>, who: &Who, takes: Ta
             Some(row) => Ok(Some(pointed(app, takes, row, "a key lookup")?)),
             // (its row changed since the snapshot: planned as the plain path plans it; boxed, as rare and large)
             None => Box::pin(async {
+                let sent = &routines::bind_given(sent, params)?;
                 let one = front_of(app, sent, false, &who.scope).await?.unwrap_or_else(|| crate::front::Expanded::of_text(sent.to_string()));
                 query(app, &one, how, who.files, &who.scope, takes).await
             }).await,
@@ -883,7 +908,7 @@ async fn point_in_txn(app: &App, sent: &str, how: &How<'_>, who: &Who, takes: Ta
 /// Phase 0 (ADR-036 §6): `sql` as a key lookup, answered with no planning, the same at every door and for every caller
 /// (`point_first`, `point_in_txn`, `query`, `routines::one`): recognized here, read by `Lookup::rows`. In a transaction,
 /// the row as it has it (`txn::lookup_rows`; a failed one's statements are SQL's, which refuses them); outside one, the lake's
-/// newest, its key's parameters from `params` (`Point::sought`). Of what `scope` may read (`serve::point`). None: SQL
+/// newest. Its key's parameters are `params` (`Point::sought`). Of what `scope` may read (`serve::point`). None: SQL
 /// answers it. `sql`'s names are as the session's search path places them: a caller that hasn't placed them asks only
 /// with no path set (`point_first`).
 pub(crate) async fn lookup(lake: &crate::store::Lake, sql: &str, params: &HashMap<String, serde_json::Value>, scope: &crate::rights::Scope) -> Result<Option<Lookup>> {
@@ -895,7 +920,7 @@ pub(crate) async fn lookup(lake: &crate::store::Lake, sql: &str, params: &HashMa
         if crate::txn::gate(lake, sql).is_err() {
             return Ok(None);
         }
-        return Ok(crate::txn::lookup_key(lake, sql, scope).await?.map(|(point, keys, checks)| Lookup { point, by: By::Txn(keys, checks) }).filter(|l| l.uncut(scope) && !l.planned_sooner(lake)));
+        return Ok(crate::txn::lookup_key(lake, sql, params, scope).await?.map(|(point, keys, checks)| Lookup { point, by: By::Txn(keys, checks) }).filter(|l| l.uncut(scope) && !l.planned_sooner(lake)));
     }
     let Some(point) = crate::serve::point(lake, sql, scope).await? else { return Ok(None) };
     if point.unsure() && crate::set::any() {
@@ -955,7 +980,7 @@ pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &cra
     let scope = &who.scope;
     crate::rights::may_via(who, crate::rights::Action::SelectAll, crate::rights::Object::Table(name), crate::rights::Via::Sql)?; // (a user's: the whole row. One row, an answer MAX_ROWS never cuts: asked as SQL, `rights::uncut`)
     let meta = lake.table_meta(name).await?;
-    anyhow::ensure!(!meta.key.is_empty(), "{name} has no key: use /sql");
+    anyhow::ensure!(!meta.key.is_empty(), crate::codes::coded("42809", format!("{name} has no key: use /sql")));
     let parts: Vec<String> = key.split(',').map(str::to_string).collect();
     if parts.len() != meta.key.len() {
         // (invalid_parameter_value: a key of too few parts once read every row with the parts it had)
@@ -970,7 +995,9 @@ pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &cra
         let shown = crate::answer::schema_of(meta.columns().filter(|(c, _)| *c != "_deleted"))?; // (as `SELECT *` shows it)
         let row = crate::serve::lookup(lake, name, &meta, &parts).await?.map(|r| crate::query::conform(&r, &shown)).transpose()?; // (by name: a row from before an ADD COLUMN lacks it)
         let row = row.map(|r| meta.to_logical(&r).and_then(in_order)).transpose()?;
-        return Ok(row.into_iter().collect());
+        if row.is_some() || !crate::serve::spelled_otherwise(&meta, &parts) {
+            return Ok(row.into_iter().collect());
+        }
     }
     let on = meta.key.iter().zip(crate::serve::typed(&meta, &parts)?).map(|(c, v)| Expr::Column(datafusion::common::Column::from_name(c)).eq(lit(v))).reduce(Expr::and).expect("(a key has a column)");
     let ctx = lake.session_with(1);
@@ -1727,7 +1754,7 @@ pub fn is_tool(name: &str) -> bool { tool_set(name).is_some() }
 pub async fn ask_tool(app: &App, scope: &crate::rights::Scope, name: &str, args: &serde_json::Value) -> Result<Asked> {
     match tool_set(name) {
         Some(set) => (set.asks)(app, scope, name, args).await,
-        None => anyhow::bail!("no tool {name}"),
+        None => anyhow::bail!(crate::codes::coded("42883", format!("no tool {name}"))),
     }
 }
 
@@ -1941,9 +1968,9 @@ async fn sql_as(app: App, p: SqlParams, role: crate::auth::Role, by: crate::auth
 /// lake rather than rows sent with it, which would never change.
 pub(crate) async fn one_read(app: &App, mut req: Request, scope: &crate::rights::Scope) -> Result<String> {
     in_its_language(spoken(scope), &mut req)?; // (the session's, as `run`)
-    anyhow::ensure!(req.tables.is_empty(), "a live query reads the lake: rows sent with it would never change");
+    anyhow::ensure!(req.tables.is_empty(), crate::codes::coded("0A000", "a live query reads the lake: rows sent with it would never change"));
     let sql = routines::prepare(&app.lake, &req.sql, &req.params, &req.views, scope).await?;
-    anyhow::ensure!(routines::split(&sql).len() == 1 && crate::write::parse(&sql).is_none(), "a live query is one query");
+    anyhow::ensure!(routines::split(&sql).len() == 1 && crate::write::parse(&sql).is_none(), crate::codes::coded("0A000", "a live query is one query: send one SELECT"));
     Ok(sql)
 }
 
