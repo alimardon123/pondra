@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-166.
 
 use crate::basic::Encoding;
 use crate::bloom_filter::Sbbf;
@@ -29,7 +30,8 @@ use crate::geospatial::accumulator::{GeoStatsAccumulator, try_new_geo_stats_accu
 use crate::geospatial::statistics::GeospatialStatistics;
 use crate::schema::types::ColumnDescPtr;
 use crate::util::bit_util::num_required_bits;
-use crate::util::interner::{Interner, Storage};
+use crate::util::interner::Storage;
+use crate::util::seen::{Seen, Words, first_bytes, same, whole};
 use arrow_array::types::ByteArrayType;
 use arrow_array::{
     Array, ArrayAccessor, BinaryArray, BinaryViewArray, DictionaryArray, FixedSizeBinaryArray,
@@ -338,7 +340,9 @@ impl Storage for ByteArrayStorage {
 /// A dictionary encoder for byte array data
 #[derive(Debug, Default)]
 struct DictEncoder {
-    interner: Interner<ByteArrayStorage>,
+    storage: ByteArrayStorage,
+    seen: Seen<[u64; 2]>,
+    words: Words,
     indices: Vec<u64>,
     variable_length_bytes: i64,
 }
@@ -351,22 +355,45 @@ impl DictEncoder {
         T::Item: AsRef<[u8]>,
     {
         self.indices.reserve(indices.len());
-
-        for idx in indices {
-            let value = values.value(idx);
-            let interned = self.interner.intern(value.as_ref());
-            self.indices.push(interned);
-            self.variable_length_bytes += value.as_ref().len() as i64;
+        let views = match values.data_type() {
+            DataType::Utf8View => values.as_any().downcast_ref::<StringViewArray>().map(|v| v.views()),
+            DataType::BinaryView => values.as_any().downcast_ref::<BinaryViewArray>().map(|v| v.views()),
+            _ => None,
+        };
+        match views {
+            Some(views) => indices.for_each(|i| self.put(self.words.of_view(views[i], || values.value(i)), || values.value(i))),
+            None => indices.for_each(|i| self.put(self.words.of(values.value(i).as_ref()), || values.value(i))),
         }
     }
 
+    #[inline]
+    fn put<V: AsRef<[u8]>>(&mut self, word: [u64; 2], value: impl Fn() -> V) {
+        let found = self.seen.find(word, |place| whole(word) || same(self.storage.get(place as u64), value().as_ref()));
+        let place = found.unwrap_or_else(|slot| {
+            let place = self.storage.push(value().as_ref()) as u32;
+            self.seen.add(slot, word, place);
+            place
+        });
+        self.indices.push(place as u64);
+        self.variable_length_bytes += word[0] as u32 as i64;
+    }
+
+    /// The least and the greatest value of the page under way: of its places in the dictionary, each looked at once.
+    fn range(&self) -> Option<(ByteArray, ByteArray)> {
+        let mut used = vec![false; self.storage.values.len()];
+        self.indices.iter().for_each(|i| used[*i as usize] = true);
+        let of = |place: usize| self.storage.get(place as u64);
+        let (min, max) = least_and_most(used.iter().enumerate().filter(|(_, used)| **used).map(|(place, _)| of(place)))?;
+        Some((min.to_vec().into(), max.to_vec().into()))
+    }
+
     fn bit_width(&self) -> u8 {
-        let length = self.interner.storage().values.len();
+        let length = self.storage.values.len();
         num_required_bits(length.saturating_sub(1) as u64)
     }
 
     fn estimated_memory_size(&self) -> usize {
-        self.interner.estimated_memory_size() + self.indices.capacity() * std::mem::size_of::<u64>()
+        self.storage.estimated_memory_size() + self.seen.bytes() + self.indices.capacity() * std::mem::size_of::<u64>()
     }
 
     fn estimated_data_page_size(&self) -> usize {
@@ -375,15 +402,13 @@ impl DictEncoder {
     }
 
     fn estimated_dict_page_size(&self) -> usize {
-        self.interner.storage().page.len()
+        self.storage.page.len()
     }
 
     fn flush_dict_page(self) -> DictionaryPage {
-        let storage = self.interner.into_inner();
-
         DictionaryPage {
-            buf: storage.page.into(),
-            num_values: storage.values.len(),
+            num_values: self.storage.values.len(),
+            buf: self.storage.page.into(),
             is_sorted: false,
         }
     }
@@ -399,10 +424,7 @@ impl DictEncoder {
         buffer.push(self.bit_width());
 
         let mut encoder = RleEncoder::new_from_buf(self.bit_width(), buffer);
-        for index in &self.indices {
-            encoder.put(*index)
-        }
-
+        encoder.put_all(&self.indices);
         self.indices.clear();
 
         // Capture value of variable_length_bytes and reset for next page
@@ -635,7 +657,11 @@ impl ColumnValueEncoder for ByteArrayEncoder {
         let max_value = self.max_value.take();
 
         match &mut self.dict_encoder {
-            Some(encoder) => Ok(encoder.flush_data_page(min_value, max_value)),
+            Some(encoder) => {
+                let wanted = self.statistics_enabled != EnabledStatistics::None && self.geo_stats_accumulator.is_none();
+                let (min, max) = wanted.then(|| encoder.range()).flatten().unzip();
+                Ok(encoder.flush_data_page(min, max))
+            }
             _ => self.fallback.flush_data_page(min_value, max_value),
         }
     }
@@ -657,6 +683,8 @@ where
     if encoder.statistics_enabled != EnabledStatistics::None {
         if let Some(accumulator) = encoder.geo_stats_accumulator.as_mut() {
             update_geo_stats_accumulator(accumulator.as_mut(), values, indices.clone());
+        } else if encoder.dict_encoder.is_some() {
+            // (`DictEncoder::range` tells them, from the page's places)
         } else if let Some((min, max)) = compute_min_max(values, indices.clone()) {
             if encoder.min_value.as_ref().is_none_or(|m| m > &min) {
                 encoder.min_value = Some(min);
@@ -783,25 +811,31 @@ fn count_within_budget_offsets<T: ByteArrayType>(
 /// Computes the min and max for the provided array and indices
 ///
 /// This is a free function so it can be used with `downcast_op!`
-fn compute_min_max<T>(
-    array: T,
-    mut valid: impl Iterator<Item = usize>,
-) -> Option<(ByteArray, ByteArray)>
+fn compute_min_max<T>(array: T, valid: impl Iterator<Item = usize>) -> Option<(ByteArray, ByteArray)>
 where
     T: ArrayAccessor,
     T::Item: Copy + Ord + AsRef<[u8]>,
 {
-    let first_idx = valid.next()?;
-
-    let first_val = array.value(first_idx);
-    let mut min = first_val;
-    let mut max = first_val;
-    for idx in valid {
-        let val = array.value(idx);
-        min = min.min(val);
-        max = max.max(val);
-    }
+    let (min, max) = least_and_most(valid.map(|idx| array.value(idx)))?;
     Some((min.as_ref().to_vec().into(), max.as_ref().to_vec().into()))
+}
+
+/// The least and the greatest of `values`: the first bytes of nearly every one tell that it is neither.
+fn least_and_most<V: Copy + Ord + AsRef<[u8]>>(mut values: impl Iterator<Item = V>) -> Option<(V, V)> {
+    let first = values.next()?;
+    let (mut min, mut max) = (first, first);
+    let mut least = first_bytes(first.as_ref());
+    let mut most = least;
+    for v in values {
+        let bytes = first_bytes(v.as_ref());
+        if bytes <= least && v < min {
+            (min, least) = (v, bytes);
+        }
+        if bytes >= most && v > max {
+            (max, most) = (v, bytes);
+        }
+    }
+    Some((min, max))
 }
 
 /// Updates geospatial statistics for the provided array and indices

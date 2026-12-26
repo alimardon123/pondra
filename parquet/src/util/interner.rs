@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-166.
 
 use crate::data_type::AsBytes;
 use hashbrown::HashTable;
@@ -85,9 +86,8 @@ impl<S: Storage> Interner<S> {
         &self.storage
     }
 
-    /// Unwraps the inner storage
-    #[cfg(feature = "arrow")]
-    pub fn into_inner(self) -> S {
-        self.storage
+    /// The storage, for one that finds its values by a table of its own (`util::seen`).
+    pub fn storage_mut(&mut self) -> &mut S {
+        &mut self.storage
     }
 }

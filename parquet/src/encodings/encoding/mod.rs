@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-166.
 
 //! Contains all supported encoders for Parquet.
 
@@ -375,62 +376,40 @@ impl<T: DataType> DeltaBitPackEncoder<T> {
             return Ok(());
         }
 
-        let mut min_delta = i64::MAX;
-        for i in 0..self.values_in_block {
-            min_delta = cmp::min(min_delta, self.deltas[i]);
-        }
+        // (what is past the last block's values is packed as the least of them: zeros)
+        let in_block = std::mem::take(&mut self.values_in_block);
+        let min_delta = self.deltas[..in_block].iter().fold(i64::MAX, |a, b| a.min(*b));
+        let full = in_block.next_multiple_of(self.mini_block_size);
+        self.deltas[in_block..full].fill(min_delta);
 
         // Write min delta
         self.bit_writer.put_zigzag_vlq_int(min_delta);
 
         // Slice to store bit width for each mini block
         let offset = self.bit_writer.skip(self.num_mini_blocks);
-
-        for i in 0..self.num_mini_blocks {
-            // Find how many values we need to encode - either block size or whatever
-            // values left
-            let n = cmp::min(self.mini_block_size, self.values_in_block);
-            if n == 0 {
-                // Decoders should be agnostic to the padding value, we therefore use 0xFF
-                // when running tests. However, not all implementations may handle this correctly
-                // so pad with 0 when not running tests
-                let pad_value = cfg!(test).then(|| 0xFF).unwrap_or(0);
-                for j in i..self.num_mini_blocks {
-                    self.bit_writer.write_at(offset + j, pad_value);
-                }
-                break;
-            }
-
-            // Compute the max delta in current mini block
-            let mut max_delta = i64::MIN;
-            for j in 0..n {
-                max_delta = cmp::max(max_delta, self.deltas[i * self.mini_block_size + j]);
-            }
-
-            // Compute bit width to store (max_delta - min_delta)
-            let bit_width = num_required_bits(self.subtract_u64(max_delta, min_delta)) as usize;
-            self.bit_writer.write_at(offset + i, bit_width as u8);
-
-            // Encode values in current mini block using min_delta and bit_width
-            for j in 0..n {
-                let packed_value =
-                    self.subtract_u64(self.deltas[i * self.mini_block_size + j], min_delta);
-                self.bit_writer.put_value(packed_value, bit_width);
-            }
-
-            // Pad the last block (n < mini_block_size)
-            for _ in n..self.mini_block_size {
-                self.bit_writer.put_value(0, bit_width);
-            }
-
-            self.values_in_block -= n;
+        // Decoders should be agnostic to the padding value, we therefore use 0xFF
+        // when running tests. However, not all implementations may handle this correctly
+        // so pad with 0 when not running tests
+        let pad_value = cfg!(test).then(|| 0xFF).unwrap_or(0);
+        for unused in full / self.mini_block_size..self.num_mini_blocks {
+            self.bit_writer.write_at(offset + unused, pad_value);
         }
 
-        assert_eq!(
-            self.values_in_block, 0,
-            "Expected 0 values in block, found {}",
-            self.values_in_block
-        );
+        let mut packed = [0u64; 64];
+        let packed = &mut packed[..self.mini_block_size];
+        for (i, deltas) in self.deltas[..full].chunks_exact(self.mini_block_size).enumerate() {
+            let max_delta = deltas.iter().fold(i64::MIN, |a, b| a.max(*b));
+
+            // Compute bit width to store (max_delta - min_delta)
+            let bit_width = num_required_bits(subtract_u64::<T>(max_delta, min_delta)) as usize;
+            self.bit_writer.write_at(offset + i, bit_width as u8);
+            if bit_width > 0 {
+                for (p, d) in packed.iter_mut().zip(deltas) {
+                    *p = subtract_u64::<T>(*d, min_delta);
+                }
+                self.bit_writer.put_packed(packed, bit_width);
+            }
+        }
         Ok(())
     }
 }
@@ -456,11 +435,16 @@ impl<T: DataType> Encoder<T> for DeltaBitPackEncoder<T> {
 
         // Write block
         while idx < values.len() {
-            let value = self.as_i64(values, idx);
-            self.deltas[self.values_in_block] = self.subtract(value, self.current_value);
-            self.current_value = value;
-            idx += 1;
-            self.values_in_block += 1;
+            let n = cmp::min(self.block_size - self.values_in_block, values.len() - idx);
+            let mut before = self.current_value;
+            for (delta, value) in self.deltas[self.values_in_block..].iter_mut().zip(&values[idx..idx + n]) {
+                let value = value.as_i64().expect(DELTA_BIT_PACK_TYPE_ERROR);
+                *delta = subtract::<T>(value, before);
+                before = value;
+            }
+            self.current_value = before;
+            idx += n;
+            self.values_in_block += n;
             if self.values_in_block == self.block_size {
                 self.flush_block_values()?;
             }
@@ -516,10 +500,6 @@ trait DeltaBitPackEncoderConversion<T: DataType> {
     fn assert_supported_type();
 
     fn as_i64(&self, values: &[T::T], index: usize) -> i64;
-
-    fn subtract(&self, left: i64, right: i64) -> i64;
-
-    fn subtract_u64(&self, left: i64, right: i64) -> u64;
 }
 
 const DELTA_BIT_PACK_TYPE_ERROR: &str =
@@ -535,25 +515,25 @@ impl<T: DataType> DeltaBitPackEncoderConversion<T> for DeltaBitPackEncoder<T> {
     fn as_i64(&self, values: &[T::T], index: usize) -> i64 {
         values[index].as_i64().expect(DELTA_BIT_PACK_TYPE_ERROR)
     }
+}
 
-    #[inline]
-    fn subtract(&self, left: i64, right: i64) -> i64 {
-        // It is okay for values to overflow, wrapping_sub wrapping around at the boundary
-        match T::get_physical_type() {
-            Type::INT32 => (left as i32).wrapping_sub(right as i32) as i64,
-            Type::INT64 => left.wrapping_sub(right),
-            _ => panic!("{}", DELTA_BIT_PACK_TYPE_ERROR),
-        }
+#[inline]
+fn subtract<T: DataType>(left: i64, right: i64) -> i64 {
+    // It is okay for values to overflow, wrapping_sub wrapping around at the boundary
+    match T::T::PHYSICAL_TYPE {
+        Type::INT32 => (left as i32).wrapping_sub(right as i32) as i64,
+        Type::INT64 => left.wrapping_sub(right),
+        _ => panic!("{}", DELTA_BIT_PACK_TYPE_ERROR),
     }
+}
 
-    #[inline]
-    fn subtract_u64(&self, left: i64, right: i64) -> u64 {
-        match T::get_physical_type() {
-            // Conversion of i32 -> u32 -> u64 is to avoid non-zero left most bytes in int repr
-            Type::INT32 => (left as i32).wrapping_sub(right as i32) as u32 as u64,
-            Type::INT64 => left.wrapping_sub(right) as u64,
-            _ => panic!("{}", DELTA_BIT_PACK_TYPE_ERROR),
-        }
+#[inline]
+fn subtract_u64<T: DataType>(left: i64, right: i64) -> u64 {
+    match T::T::PHYSICAL_TYPE {
+        // Conversion of i32 -> u32 -> u64 is to avoid non-zero left most bytes in int repr
+        Type::INT32 => (left as i32).wrapping_sub(right as i32) as u32 as u64,
+        Type::INT64 => left.wrapping_sub(right) as u64,
+        _ => panic!("{}", DELTA_BIT_PACK_TYPE_ERROR),
     }
 }
 

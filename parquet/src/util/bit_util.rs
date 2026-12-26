@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-166.
 
 use std::{cmp, mem::size_of};
 
@@ -486,6 +487,47 @@ impl BitWriter {
                 .checked_shr((num_bits - self.bit_offset) as u32)
                 .unwrap_or(0);
         }
+    }
+
+    /// Writes the lowest `num_bits` of each of `values`, which have no other bits set and take whole bytes together, from the
+    /// next byte boundary on, as [`BitWriter::put_value`] of each would. They are written over.
+    ///
+    /// Neighbours are joined two by two as long as two fit in a word, a loop that the compiler makes vectors of.
+    #[inline]
+    pub fn put_packed(&mut self, values: &mut [u64], num_bits: usize) {
+        let (mut n, mut width) = (values.len(), num_bits);
+        debug_assert!(n * width % 8 == 0 && width <= 64);
+        if width == 0 {
+            return;
+        }
+        while width <= 32 && n % 2 == 0 {
+            n /= 2;
+            for i in 0..n {
+                values[i] = values[2 * i] | values[2 * i + 1] << width;
+            }
+            width *= 2;
+        }
+        self.flush();
+        let end = self.buffer.len() + n * width / 8;
+        self.buffer.reserve(n * width / 8 + 8);
+        if width == 64 {
+            for word in &values[..n] {
+                self.buffer.extend_from_slice(&word.to_le_bytes());
+            }
+            return;
+        }
+        let (mut word, mut used) = (0u64, 0);
+        for v in &values[..n] {
+            word |= v << used;
+            used += width;
+            if used >= 64 {
+                self.buffer.extend_from_slice(&word.to_le_bytes());
+                used -= 64;
+                word = if used == 0 { 0 } else { v >> (width - used) };
+            }
+        }
+        self.buffer.extend_from_slice(&word.to_le_bytes());
+        self.buffer.truncate(end);
     }
 
     /// Writes the first `num_bytes` little-endian bytes of `val` to the
@@ -966,6 +1008,25 @@ mod tests {
     use crate::util::test_common::rand_gen::random_numbers;
     use rand::distr::{Distribution, StandardUniform};
     use std::fmt::Debug;
+
+    #[test]
+    fn packed_values_are_the_bits_that_one_at_a_time_writes() {
+        for num_bits in 0..=64usize {
+            for n in [8usize, 16, 24, 32, 64] {
+                let values: Vec<u64> = (1..=n as u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15).checked_shr(64 - num_bits as u32).unwrap_or(0)).collect();
+                let (mut one, mut many) = (BitWriter::new(16), BitWriter::new(16));
+                for w in [&mut one, &mut many] {
+                    w.put_value(5, 3);
+                    w.flush();
+                }
+                values.iter().for_each(|v| one.put_value(*v, num_bits));
+                many.put_packed(&mut values.clone(), num_bits);
+                one.put_value(3, 2);
+                many.put_value(3, 2);
+                assert_eq!(one.consume(), many.consume(), "{n} of {num_bits} bits");
+            }
+        }
+    }
 
     #[test]
     fn test_compress() {

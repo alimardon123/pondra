@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-166.
 
 //! Rle/Bit-Packing Hybrid Encoding
 //! The grammar for this encoding looks like the following (copied verbatim
@@ -184,6 +185,36 @@ impl RleEncoder {
         }
     }
 
+    /// Encodes `values` as [`Self::put`] of each in turn does.
+    pub fn put_all(&mut self, mut values: &[u64]) {
+        while let Some((group, rest)) = values.split_first_chunk::<BIT_PACK_GROUP_SIZE>() {
+            if self.repeat_count >= BIT_PACK_GROUP_SIZE {
+                // (a run: as far as it goes)
+                let run = values.iter().take_while(|v| **v == self.current_value).count();
+                if run > 0 {
+                    self.repeat_count += run;
+                    values = &values[run..];
+                    continue;
+                }
+                self.flush_rle_run();
+            }
+            if self.num_buffered_values > 0 || self.repeat_count > 0 || group.iter().all(|v| *v == group[0]) {
+                self.put(group[0]);
+                values = &values[1..];
+                continue;
+            }
+            // (a group on its own, no run: its bits as they are)
+            self.buffered_values = *group;
+            self.num_buffered_values = BIT_PACK_GROUP_SIZE;
+            self.current_value = group[BIT_PACK_GROUP_SIZE - 1];
+            self.flush_buffered_values();
+            values = rest;
+        }
+        for v in values {
+            self.put(*v);
+        }
+    }
+
     #[inline]
     #[allow(unused)]
     pub fn buffer(&self) -> &[u8] {
@@ -283,8 +314,9 @@ impl RleEncoder {
         }
 
         // Write all buffered values as bit-packed literals
-        for v in &self.buffered_values[..self.num_buffered_values] {
-            self.bit_writer.put_value(*v, self.bit_width as usize);
+        match self.num_buffered_values {
+            BIT_PACK_GROUP_SIZE => self.bit_writer.put_packed(&mut self.buffered_values, self.bit_width as usize), // (whole bytes)
+            n => self.buffered_values[..n].iter().for_each(|v| self.bit_writer.put_value(*v, self.bit_width as usize)),
         }
         self.num_buffered_values = 0;
         if end_current_run {
@@ -646,6 +678,33 @@ mod tests {
     use rand::{self, Rng, SeedableRng, distr::StandardUniform, rng};
 
     const MAX_WIDTH: usize = 32;
+
+    #[test]
+    fn values_put_together_are_the_bytes_of_each_put_in_turn() {
+        let mut next = 7u64;
+        let mut random = move |n: u64| {
+            next = next.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (next >> 33) % n
+        };
+        for round in 0..2000 {
+            let width = 1 + random(17) as u8;
+            let mut values = vec![];
+            while values.len() < round {
+                let v = random(1 << width);
+                let run = if random(3) == 0 { random(40) as usize } else { 1 };
+                values.extend(std::iter::repeat_n(v, run));
+            }
+            let (mut one, mut many) = (RleEncoder::new(width, 64), RleEncoder::new(width, 64));
+            values.iter().for_each(|v| one.put(*v));
+            let mut rest = &values[..];
+            while !rest.is_empty() {
+                let (now, later) = rest.split_at(1 + random(rest.len() as u64) as usize);
+                many.put_all(now);
+                rest = later;
+            }
+            assert_eq!(one.consume(), many.consume(), "{width} bits: {values:?}");
+        }
+    }
 
     #[test]
     fn test_rle_decode_int32() {

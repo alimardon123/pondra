@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-166.
 
 //! Data types that connect Parquet physical types with their Rust-specific
 //! representations.
@@ -751,6 +752,16 @@ pub(crate) mod private {
                 .map(|x| x as u64)
         }
 
+        /// The bits of a number of up to 64, which are all there is to know of it.
+        fn word(&self) -> Option<u64> {
+            None
+        }
+
+        /// The least and the greatest of `values` by `<`, NaNs left out. None of none, and for a type whose order isn't `<`.
+        fn least_and_most(_values: &[Self]) -> Option<(Self, Self)> {
+            None
+        }
+
         /// Return the value as an Any to allow for downcasts without transmutation
         fn as_any(&self) -> &dyn std::any::Any;
 
@@ -820,9 +831,20 @@ pub(crate) mod private {
     }
 
     macro_rules! impl_from_raw {
-        ($ty: ty, $physical_ty: expr, $self: ident => $as_i64: block) => {
+        ($ty: ty, $physical_ty: expr, $self: ident => $as_i64: block, $word: expr, $most: expr, $least: expr) => {
             impl ParquetValueType for $ty {
                 const PHYSICAL_TYPE: Type = $physical_ty;
+
+                #[inline]
+                fn word(&$self) -> Option<u64> {
+                    Some($word)
+                }
+
+                #[inline]
+                fn least_and_most(values: &[Self]) -> Option<(Self, Self)> {
+                    let (min, max) = values.iter().fold(($most, $least), |(min, max), v| (if *v < min { *v } else { min }, if *v > max { *v } else { max }));
+                    (min <= max).then_some((min, max)) // (no value, or NaNs alone)
+                }
 
                 #[inline]
                 fn encode<W: std::io::Write>(values: &[Self], writer: &mut W, _: &mut BitWriter) -> Result<()> {
@@ -905,10 +927,10 @@ pub(crate) mod private {
         }
     }
 
-    impl_from_raw!(i32, Type::INT32, self => { Ok(*self as i64) });
-    impl_from_raw!(i64, Type::INT64, self => { Ok(*self) });
-    impl_from_raw!(f32, Type::FLOAT, self => { Err(general_err!("Type cannot be converted to i64")) });
-    impl_from_raw!(f64, Type::DOUBLE, self => { Err(general_err!("Type cannot be converted to i64")) });
+    impl_from_raw!(i32, Type::INT32, self => { Ok(*self as i64) }, *self as u32 as u64, i32::MAX, i32::MIN);
+    impl_from_raw!(i64, Type::INT64, self => { Ok(*self) }, *self as u64, i64::MAX, i64::MIN);
+    impl_from_raw!(f32, Type::FLOAT, self => { Err(general_err!("Type cannot be converted to i64")) }, self.to_bits() as u64, f32::INFINITY, f32::NEG_INFINITY);
+    impl_from_raw!(f64, Type::DOUBLE, self => { Err(general_err!("Type cannot be converted to i64")) }, self.to_bits(), f64::INFINITY, f64::NEG_INFINITY);
 
     impl ParquetValueType for super::Int96 {
         const PHYSICAL_TYPE: Type = Type::INT96;

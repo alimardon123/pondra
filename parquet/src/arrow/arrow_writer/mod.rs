@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-166.
 
 //! Contains writer which writes arrow data into parquet data.
 
@@ -36,6 +37,7 @@ use super::schema::{add_encoded_arrow_schema_to_metadata, decimal_length_from_pr
 
 use crate::arrow::ArrowSchemaConverter;
 use crate::arrow::arrow_writer::byte_array::ByteArrayEncoder;
+use crate::arrow::arrow_writer::decimal::DecimalEncoder;
 use crate::basic::PageType;
 use crate::column::page::{CompressedPage, PageWriteSpec, PageWriter};
 use crate::column::page_encryption::PageEncryptor;
@@ -55,6 +57,7 @@ use crate::schema::types::{ColumnDescPtr, SchemaDescPtr, SchemaDescriptor};
 use levels::{ArrayLevels, calculate_array_levels};
 
 mod byte_array;
+mod decimal;
 mod levels;
 
 #[doc(inline)]
@@ -1100,6 +1103,7 @@ impl std::fmt::Debug for ArrowColumnWriter {
 
 enum ArrowColumnWriterImpl {
     ByteArray(GenericColumnWriter<'static, ByteArrayEncoder>),
+    Decimal(GenericColumnWriter<'static, DecimalEncoder>),
     Column(ColumnWriter<'static>),
 }
 
@@ -1132,6 +1136,7 @@ impl ArrowColumnWriter {
                 match &mut self.writer {
                     ArrowColumnWriterImpl::Column(c) => c.add_data_page()?,
                     ArrowColumnWriterImpl::ByteArray(c) => c.add_data_page()?,
+                    ArrowColumnWriterImpl::Decimal(c) => c.add_data_page()?,
                 }
             }
         }
@@ -1154,6 +1159,9 @@ impl ArrowColumnWriter {
             ArrowColumnWriterImpl::ByteArray(c) => {
                 write_primitive(c, levels.array().as_ref(), levels)?;
             }
+            ArrowColumnWriterImpl::Decimal(c) => {
+                write_primitive(c, levels.array().as_ref(), levels)?;
+            }
         }
         Ok(())
     }
@@ -1162,6 +1170,7 @@ impl ArrowColumnWriter {
     pub fn close(self) -> Result<ArrowColumnChunk> {
         let close = match self.writer {
             ArrowColumnWriterImpl::ByteArray(c) => c.close()?,
+            ArrowColumnWriterImpl::Decimal(c) => c.close()?,
             ArrowColumnWriterImpl::Column(c) => c.close()?,
         };
         let chunk = Arc::try_unwrap(self.chunk).ok().unwrap();
@@ -1182,6 +1191,7 @@ impl ArrowColumnWriter {
     pub fn memory_size(&self) -> usize {
         match &self.writer {
             ArrowColumnWriterImpl::ByteArray(c) => c.memory_size(),
+            ArrowColumnWriterImpl::Decimal(c) => c.memory_size(),
             ArrowColumnWriterImpl::Column(c) => c.memory_size(),
         }
     }
@@ -1196,6 +1206,7 @@ impl ArrowColumnWriter {
     pub fn get_estimated_total_bytes(&self) -> usize {
         match &self.writer {
             ArrowColumnWriterImpl::ByteArray(c) => c.get_estimated_total_bytes() as _,
+            ArrowColumnWriterImpl::Decimal(c) => c.get_estimated_total_bytes() as _,
             ArrowColumnWriterImpl::Column(c) => c.get_estimated_total_bytes() as _,
         }
     }
@@ -1470,7 +1481,23 @@ impl ArrowColumnWriterFactory {
             })
         };
 
+        // Instantiate writers for decimals of more than 18 digits
+        let decimal = |desc: &ColumnDescPtr| -> Result<ArrowColumnWriter> {
+            let page_writer = self.create_page_writer(desc, out.len())?;
+            let chunk = page_writer.buffer.clone();
+            let writer = GenericColumnWriter::new(desc.clone(), props.clone(), page_writer);
+            Ok(ArrowColumnWriter {
+                chunk,
+                writer: ArrowColumnWriterImpl::Decimal(writer),
+            })
+        };
+
         match data_type {
+            ArrowDataType::Decimal128(_, _)
+                if leaves.as_slice().first().is_some_and(|desc| DecimalEncoder::takes(desc, props)) =>
+            {
+                out.push(decimal(leaves.next().unwrap())?)
+            }
             _ if data_type.is_primitive() => out.push(col(leaves.next().unwrap())?),
             ArrowDataType::FixedSizeBinary(_) | ArrowDataType::Boolean | ArrowDataType::Null => {
                 out.push(col(leaves.next().unwrap())?)

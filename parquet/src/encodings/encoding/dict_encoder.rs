@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-166.
 
 // ----------------------------------------------------------------------
 // Dictionary encoding
@@ -29,6 +30,7 @@ use crate::errors::Result;
 use crate::schema::types::ColumnDescPtr;
 use crate::util::bit_util::num_required_bits;
 use crate::util::interner::{Interner, Storage};
+use crate::util::seen::Seen;
 
 #[derive(Debug)]
 struct KeyStorage<T: DataType> {
@@ -86,6 +88,9 @@ impl<T: DataType> Storage for KeyStorage<T> {
 pub struct DictEncoder<T: DataType> {
     interner: Interner<KeyStorage<T>>,
 
+    /// Where each value is, of a type whose values are numbers (`ParquetValueType::word`): the interner's own table isn't used then.
+    seen: Option<Seen<u64>>,
+
     /// The buffered indices
     indices: Vec<u64>,
 }
@@ -101,6 +106,7 @@ impl<T: DataType> DictEncoder<T> {
 
         Self {
             interner: Interner::new(storage),
+            seen: T::T::default().word().map(|_| Seen::default()),
             indices: vec![],
         }
     }
@@ -138,9 +144,7 @@ impl<T: DataType> DictEncoder<T> {
 
         // Write bit width in the first byte
         let mut encoder = RleEncoder::new_from_buf(self.bit_width(), buffer);
-        for index in &self.indices {
-            encoder.put(*index)
-        }
+        encoder.put_all(&self.indices);
         self.indices.clear();
         Ok(encoder.consume().into())
     }
@@ -158,6 +162,19 @@ impl<T: DataType> DictEncoder<T> {
 impl<T: DataType> Encoder<T> for DictEncoder<T> {
     fn put(&mut self, values: &[T::T]) -> Result<()> {
         self.indices.reserve(values.len());
+        if let Some(seen) = &mut self.seen {
+            let storage = self.interner.storage_mut();
+            for v in values {
+                let word = v.word().expect("a number");
+                let place = seen.find(word, |_| true).unwrap_or_else(|slot| {
+                    let place = storage.push(v) as u32;
+                    seen.add(slot, word, place);
+                    place
+                });
+                self.indices.push(place as u64);
+            }
+            return Ok(());
+        }
         for i in values {
             self.put_one(i)
         }
@@ -188,7 +205,9 @@ impl<T: DataType> Encoder<T> for DictEncoder<T> {
     ///
     /// For this encoder, the indices are unencoded bytes (refer to [`Self::write_indices`]).
     fn estimated_memory_size(&self) -> usize {
-        self.interner.estimated_memory_size() + self.indices.capacity() * std::mem::size_of::<u64>()
+        self.interner.estimated_memory_size()
+            + self.seen.as_ref().map_or(0, Seen::bytes)
+            + self.indices.capacity() * std::mem::size_of::<u64>()
     }
 }
 

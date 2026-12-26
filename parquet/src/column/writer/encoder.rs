@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-166.
 
 use bytes::Bytes;
 use half::f16;
@@ -202,6 +203,11 @@ pub struct ColumnValueEncoderImpl<T: DataType> {
 
 impl<T: DataType> ColumnValueEncoderImpl<T> {
     fn min_max(&self, values: &[T::T], value_indices: Option<&[usize]>) -> Option<(T::T, T::T)> {
+        if let (None, false) = (value_indices, unsigned(&self.descr)) {
+            if let Some((min, max)) = T::T::least_and_most(values) {
+                return Some((replace_zero(&min, &self.descr, -0.0), replace_zero(&max, &self.descr, 0.0)));
+            }
+        }
         match value_indices {
             Some(indices) => get_min_max(&self.descr, indices.iter().map(|x| &values[*x])),
             None => get_min_max(&self.descr, values.iter()),
@@ -300,6 +306,13 @@ impl<T: DataType> ColumnValueEncoder for ColumnValueEncoderImpl<T> {
 
     fn write_gather(&mut self, values: &Self::Values, indices: &[usize]) -> Result<()> {
         self.num_values += indices.len();
+        // (a column with no NULLs: its values as they lie)
+        let first = indices.first().copied().unwrap_or(0);
+        if indices.iter().enumerate().fold(true, |all, (i, idx)| all & (*idx == first + i)) {
+            if let Some(run) = values.get(first..first + indices.len()) {
+                return self.write_slice(run);
+            }
+        }
         let slice: Vec<_> = indices.iter().map(|idx| values[*idx].clone()).collect();
         self.write_slice(&slice)
     }
@@ -420,6 +433,12 @@ impl<T: DataType> ColumnValueEncoder for ColumnValueEncoderImpl<T> {
     fn flush_geospatial_statistics(&mut self) -> Option<Box<GeospatialStatistics>> {
         self.geo_stats_accumulator.as_mut().map(|a| a.finish())?
     }
+}
+
+/// Is the column's order of its whole numbers that of unsigned ones?
+fn unsigned(descr: &ColumnDescriptor) -> bool {
+    matches!(descr.logical_type_ref(), Some(LogicalType::Integer(t)) if !t.is_signed)
+        || matches!(descr.converted_type(), ConvertedType::UINT_8 | ConvertedType::UINT_16 | ConvertedType::UINT_32 | ConvertedType::UINT_64)
 }
 
 fn get_min_max<'a, T, I>(descr: &ColumnDescriptor, mut iter: I) -> Option<(T, T)>
