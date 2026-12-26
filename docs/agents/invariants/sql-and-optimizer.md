@@ -307,7 +307,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    them say it once more before the check, since a rule that makes such a step anew takes it back. A plan that misses a
    sort gets it at the check (`Met`), where it was refused. An operator of ours that puts out NULLs or repeats rows says
    so in its own properties. `cargo test --lib true_orders::`, tests/forms/true_orders.slt
-652. **The rows of a LIMIT and an OFFSET are cut by their own order, and then sorted by another** (`cut_first.rs`).
+654. **The rows of a LIMIT and an OFFSET are cut by their own order, and then sorted by another** (`cut_first.rs`).
    `EnsureRequirements` hands a sort down through every step that keeps its input's order, a limit too, which then cuts
    other rows: `SELECT * FROM (SELECT * FROM t ORDER BY a OFFSET 6) q ORDER BY b` left out the first six by `b`. `Placed`
    (522) places the sorts of a limit below an order that is asked for by itself, and hands the rule one step with nothing

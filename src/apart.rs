@@ -25,7 +25,7 @@
 //! On its way down it goes through a subquery's select list, where the column is a value worked out: the path of
 //! `coalesce(q.doc, '{"k": "none"}')`. That one it took on below what the subquery reads too: under a LEFT JOIN, whose row
 //! without a match then gave NULL for `none`; under a filter, `10 / x` for the rows it leaves out (12-26). Such a value stays
-//! at that select list (`stays`, `short`), and only a field, key or path of a column goes further. Nor does one go into a
+//! at that select list (`stays`), and only a field, key or path of a column goes further. Nor does one go into a
 //! WITH query named twice, whose rows both read: each found the other's columns there. And what the rule makes of a select
 //! list may give its columns in another order, where a join over it reads them by place: a view joined by a path of its
 //! document lost the column beside it (`No field named v.id`). They are given in the order they had.
