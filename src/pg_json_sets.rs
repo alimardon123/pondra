@@ -12,9 +12,9 @@ use crate::pg_json_make::{as_text, fail, is_null_at, text_at};
 use crate::text::names_kept;
 use datafusion::arrow::array::{ArrayRef, ListArray, StringArray, StructArray};
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
+use datafusion::arrow::datatypes::{DataType, Field, Fields};
 use datafusion::execution::FunctionRegistry;
-use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{self, Expr, FunctionArg, LimitClause, Query, Select, SetExpr, Statement, TableAlias, TableAliasColumnDef, TableFactor};
 use datafusion::sql::sqlparser::dialect::GenericDialect;
@@ -74,24 +74,35 @@ pub fn register(ctx: &SessionContext) {
     for set in SETS.iter().filter(|set| set.how != How::Items) {
         ctx.register_udf(set.udf());
     }
-    // The library's scalar json_object_keys is DuckDB's json_keys, and Postgres's json_object_keys is the set-returning
+    // The library's scalar json_object_keys goes into json_keys, and Postgres's json_object_keys is the set-returning
     // one above. DataFusion's deregister also drops a function's aliases, so the scalar is renamed rather than aliased.
     if let Ok(keys) = ctx.state().udf("json_object_keys") {
         ctx.deregister_udf("json_object_keys");
-        ctx.register_udf(ScalarUDF::new_from_impl(JsonKeys(keys.as_ref().clone())));
+        let ours = function("json_keys", Signature::variadic_any(Volatility::Immutable), texts_type, crate::duck_json::keys);
+        ctx.register_udf(ScalarUDF::new_from_impl(JsonKeys(keys.as_ref().clone(), ours)));
     }
 }
 
-/// The library's `json_object_keys`, under the name `json_keys` (DuckDB's name for it, with the same arguments).
+/// DuckDB's `json_keys(doc)` and `json_keys(doc, path)` (`duck_json::keys`); with more arguments the library's
+/// `json_object_keys` of the value those keys reach, one after another.
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct JsonKeys(ScalarUDF);
+struct JsonKeys(ScalarUDF, ScalarUDF);
 
 impl ScalarUDFImpl for JsonKeys {
     fn name(&self) -> &str { "json_keys" }
     fn signature(&self) -> &Signature { self.0.signature() }
-    fn return_type(&self, arg_types: &[DataType]) -> datafusion::error::Result<DataType> { self.0.return_type(arg_types) }
-    fn return_field_from_args(&self, args: ReturnFieldArgs) -> datafusion::error::Result<FieldRef> { self.0.return_field_from_args(args) }
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::error::Result<ColumnarValue> { self.0.invoke_with_args(args) }
+    fn return_type(&self, arg_types: &[DataType]) -> datafusion::error::Result<DataType> {
+        match arg_types.len() {
+            1 | 2 => Ok(crate::duck_json::each_path(arg_types, texts_type(arg_types))),
+            _ => self.0.return_type(arg_types),
+        }
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::error::Result<ColumnarValue> {
+        match args.args.len() {
+            1 | 2 => self.1.invoke_with_args(args),
+            _ => self.0.invoke_with_args(args),
+        }
+    }
 }
 
 impl Set {
@@ -194,7 +205,7 @@ fn pair_fields() -> Fields { Fields::from(vec![Field::new("key", DataType::Utf8,
 fn pairs_type(_: &[DataType]) -> DataType { DataType::new_list(DataType::Struct(pair_fields()), true) }
 
 /// The text rows of each document as a list per document (None: a NULL document, which has no list).
-fn texts_array(rows: &[Option<Vec<Option<String>>>]) -> anyhow::Result<ArrayRef> {
+pub(crate) fn texts_array(rows: &[Option<Vec<Option<String>>>]) -> anyhow::Result<ArrayRef> {
     let lengths: Vec<Option<usize>> = rows.iter().map(|r| r.as_ref().map(Vec::len)).collect();
     let values = StringArray::from_iter(rows.iter().flatten().flatten().cloned());
     list_of(Field::new_list_field(DataType::Utf8, true), Arc::new(values), &lengths)
@@ -213,7 +224,7 @@ fn pairs_array(rows: &[Option<Vec<(String, Option<String>)>>]) -> anyhow::Result
 }
 
 /// A list per row, `lengths[i]` items of `values` for row `i` (None: a NULL row, which takes none).
-fn list_of(item: Field, values: ArrayRef, lengths: &[Option<usize>]) -> anyhow::Result<ArrayRef> {
+pub(crate) fn list_of(item: Field, values: ArrayRef, lengths: &[Option<usize>]) -> anyhow::Result<ArrayRef> {
     let mut offsets = vec![0i32];
     for len in lengths {
         offsets.push(offsets.last().copied().unwrap_or(0) + len.unwrap_or(0) as i32);

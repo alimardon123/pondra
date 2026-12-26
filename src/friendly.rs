@@ -4385,17 +4385,22 @@ pub(crate) enum PathStep {
     Key(String),
     /// An array's element by position, from the end when negative (`[-1]`, `[#-1]`).
     Index(i64),
-    /// A pointer's digit part as written: an object's member, or an array's element when the digits spell an index.
+    /// A pointer's part that may name a place, as written: an object's member, or an array's element when its digits spell
+    /// an index (`-` is the place past the end).
     Digits(String),
+    /// `[#]`, the place past an array's end: nothing is there to read, and `json_set` and `json_insert` add there.
+    End,
 }
 
 /// A JSON path as its steps. `duck` reads DuckDB's grammar, which json_extract and json_extract_string take: `$.a.b[0]`,
-/// `$.1` (a key), `$[-1]` and `$[#-1]` (from the end), `$."a b"`, `$['a']`, a pointer `/a/0` (`~0` and `~1` escapes, a digit
-/// part as `Digits`), `''` (the document itself) and a bare text (one key). Without it, the grammar of `json_path`: a pointer's
-/// digits are indexes, and a bare text is one key. A wildcard (`*`) answers a list, so it is refused in both.
+/// `$.1` (a key), `$[-1]` and `$[#-1]` (from the end), `$[#]` (past the end), `$."a b"`, `$['a']`, a pointer `/a/0` (`~0` and
+/// `~1` escapes, a part that may name a place as `Digits`), `''` (the document itself) and a bare text (one key). Without it,
+/// the grammar of `json_path`: a pointer's digits are indexes, and a bare text is one key. A name after a dot goes on to the
+/// next dot or bracket (`$.a-b`, `$.@id`). A wildcard (`*`, `..`) answers a list, so it is refused in both.
 pub(crate) fn json_steps(path: &str, duck: bool) -> Result<Vec<PathStep>> {
-    if duck && (path == "*" || path.starts_with("$.*") || path.starts_with("$[*]")) {
-        return Err(crate::codes::coded("0A000", format!("{path}: a wildcard (*) path answers a list, which Pondra doesn't read: name each key or index")));
+    let wildcard = || crate::codes::coded("0A000", format!("{path}: a wildcard (* or ..) path answers a list, which Pondra doesn't read: name each key or index"));
+    if duck && path == "*" {
+        return Err(wildcard());
     }
     if duck && path.is_empty() {
         return Ok(vec![]);
@@ -4406,7 +4411,7 @@ pub(crate) fn json_steps(path: &str, duck: bool) -> Result<Vec<PathStep>> {
             .map(|k| {
                 let key = k.replace("~1", "/").replace("~0", "~");
                 match (duck, k.parse::<u64>()) {
-                    (true, _) if !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()) => PathStep::Digits(k.to_string()),
+                    (true, _) if k == "-" || (!k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) => PathStep::Digits(k.to_string()),
                     (true, _) => PathStep::Key(key),
                     (false, Ok(n)) => PathStep::Digits(n.to_string()),
                     (false, Err(_)) => PathStep::Key(key),
@@ -4416,10 +4421,13 @@ pub(crate) fn json_steps(path: &str, duck: bool) -> Result<Vec<PathStep>> {
     }
     let Some(mut p) = path.strip_prefix('$') else { return Ok(vec![PathStep::Key(path.to_string())]) };
     // (groups: 1 a name after a dot, 2 a number after a dot, 3 a double-quoted key after a dot, 4 an index, 5 `#-n`,
-    // 6 and 7 a quoted key in brackets)
-    static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:\.([^\W\d]\w*)|\.(\d+)|\."((?:[^"\\]|\\.)*)"|\[(-?\d+)\]|\[#(-\d+)\]|\['((?:[^'\\]|\\.)*)'\]|\["((?:[^"\\]|\\.)*)"\])"#).expect("a regex"));
+    // 6 and 7 a quoted key in brackets, 8 `#`)
+    static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:\.([^."'\[*\d][^.\[]*)|\.(\d[^.\[]*)|\."((?:[^"\\]|\\.)*)"|\[(-?\d+)\]|\[#(-\d+)\]|\['((?:[^'\\]|\\.)*)'\]|\["((?:[^"\\]|\\.)*)"\]|\[(#)\])"#).expect("a regex"));
     let mut steps = Vec::new();
     while !p.is_empty() {
+        if duck && [".*", "[*", ".."].iter().any(|w| p.starts_with(w)) {
+            return Err(wildcard());
+        }
         let m = PART.captures(p).ok_or_else(|| crate::codes::coded("22023", format!("a JSON path the json functions take: $.a.b[0] (not {path})")))?;
         let group = |i: usize| m.get(i).map(|g| g.as_str());
         let key = group(1).or(group(3)).or(group(6)).or(group(7)).or(group(2).filter(|_| duck));
@@ -4430,6 +4438,7 @@ pub(crate) fn json_steps(path: &str, duck: bool) -> Result<Vec<PathStep>> {
             (None, Some(n), _) if duck => PathStep::Index(n.parse::<i64>().with_context(|| format!("a JSON path's index is too large: {path}"))?),
             (None, Some(n), _) => PathStep::Digits(n.to_string()),
             (None, None, Some(n)) => PathStep::Index(n.parse::<i64>().with_context(|| format!("a JSON path's index is too large: {path}"))?),
+            (None, None, None) if duck && group(8).is_some() => PathStep::End,
             (None, None, None) => bail!(crate::codes::coded("22023", format!("a JSON path the json functions take: $.a.b[0] (not {path})"))),
         });
         p = &p[m.get(0).expect("a match").end()..];
@@ -4445,6 +4454,7 @@ fn json_keys(steps: &[PathStep]) -> Vec<String> {
             PathStep::Key(k) => quote(k),
             PathStep::Index(n) => n.to_string(),
             PathStep::Digits(d) => d.clone(),
+            PathStep::End => i64::MAX.to_string(), // (no array has an element there)
         })
         .collect()
 }
@@ -4469,8 +4479,11 @@ fn whole_number(e: &Expr) -> bool {
 /// reads as an index). A list is `make_array` of such reads, where the document is a column or a literal. `duck` reads
 /// DuckDB's grammar (`json_steps`); without it a path is a literal, as `json_path` takes it.
 fn json_call(name: &str, doc: &Expr, path: &Expr, duck: bool) -> Result<String> {
-    let as_json = name == "json_extract";
-    let (fast, run) = if as_json { ("json_get_json", "pondra_json_at") } else { ("json_as_text", "pondra_json_at_text") };
+    let (fast, run) = match name {
+        "json_extract" => (Some("json_get_json"), "pondra_json_at"),
+        "json_value" => (None, "pondra_json_value"), // (a scalar's text: NULL where the path reaches an object or an array)
+        _ => (Some("json_as_text"), "pondra_json_at_text"),
+    };
     if matches!(doc, Expr::Value(ValueWithSpan { value: Value::Null, .. })) {
         return Ok("CAST(NULL AS TEXT)".into()); // (a bare NULL has no type of its own, which the reads want)
     }
@@ -4481,19 +4494,17 @@ fn json_call(name: &str, doc: &Expr, path: &Expr, duck: bool) -> Result<String> 
             let steps = json_steps(p, duck)?;
             let at_run_time = steps.iter().any(|s| match s {
                 PathStep::Key(k) => k.parse::<isize>().is_ok(),
-                PathStep::Digits(_) => true,
+                PathStep::Digits(_) | PathStep::End => true,
                 PathStep::Index(_) => false,
             });
-            if duck && (at_run_time || steps.is_empty()) {
-                return Ok(at(path));
-            }
+            let Some(fast) = fast.filter(|_| !(duck && (at_run_time || steps.is_empty()))) else { return Ok(at(path)) };
             let keys = json_keys(&steps);
             Ok(match keys.is_empty() {
                 true => Printed(doc).to_string(),
                 false => format!("{fast}({}, {})", Printed(doc), keys.join(", ")),
             })
         }
-        _ if duck && whole_number(path) => Ok(format!("{fast}({}, {})", Printed(doc), Printed(path))),
+        _ if duck && whole_number(path) => Ok(format!("{}({}, {})", fast.unwrap_or(run), Printed(doc), Printed(path))),
         Expr::Array(Array { elem, .. }) if duck && matches!(doc, Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_)) => {
             let calls = elem
                 .iter()
@@ -7171,7 +7182,7 @@ mod tests {
     /// Without it (`json_path`, Spark's), a dot digit and a negative index are refused and a pointer's digits are indexes.
     #[test]
     fn duckdb_paths_are_read_as_duckdb_reads_them() {
-        use PathStep::{Digits, Index, Key};
+        use PathStep::{Digits, End, Index, Key};
         assert_eq!(json_steps("$[-1]", true).unwrap(), [Index(-1)]);
         assert_eq!(json_steps("$[#-2]", true).unwrap(), [Index(-2)]);
         assert_eq!(json_steps("$.1", true).unwrap(), [Key("1".into())]);
@@ -7182,7 +7193,15 @@ mod tests {
         assert_eq!(json_steps("a", true).unwrap(), [Key("a".into())]);
         assert!(json_steps("", true).unwrap().is_empty());
         assert_eq!(crate::codes::of(&json_steps("*", true).unwrap_err()), "0A000");
-        assert!(json_steps("$.*", true).is_err() && json_steps("$[*]", true).is_err());
+        for wild in ["$.*", "$[*]", "$.a[*].b", "$..a"] {
+            assert_eq!(crate::codes::of(&json_steps(wild, true).unwrap_err()), "0A000", "{wild}");
+        }
+        // (a name after a dot goes on to the next dot or bracket; `[#]` and a pointer's `-` are the place past an array's end)
+        assert_eq!(json_steps("$.a-b.@id[0]", true).unwrap(), [Key("a-b".into()), Key("@id".into()), Index(0)]);
+        assert_eq!(json_path("$.a-b c").unwrap(), ["'a-b c'"]);
+        assert_eq!(json_steps("$.a[#]", true).unwrap(), [Key("a".into()), End]);
+        assert_eq!(json_steps("/a/-", true).unwrap(), [Key("a".into()), Digits("-".into())]);
+        assert!(json_steps("$[#]", false).is_err() && json_steps("$.a[", true).is_err() && json_steps("$.'a'", true).is_err());
         assert!(json_steps("$.1", false).is_err() && json_steps("$[-1]", false).is_err() && json_steps("$[#-1]", false).is_err());
         assert_eq!(json_path("/1").unwrap(), ["1"]);
         assert_eq!(json_path("/a/+1").unwrap(), ["'a'", "1"]);
@@ -7201,6 +7220,9 @@ mod tests {
         assert_eq!(call("json_extract(j, 1)").unwrap(), "json_get_json(j, 1)");
         assert_eq!(call("json_extract(j, -1)").unwrap(), "json_get_json(j, -1)");
         assert_eq!(call("json_extract_string(j, '$.a')").unwrap(), "json_as_text(j, 'a')");
+        // (a scalar's text is read by its own function, which leaves out an object and an array)
+        assert_eq!(call("json_value(j, '$.a')").unwrap(), "pondra_json_value(j, '$.a')");
+        assert_eq!(call("json_value(j, 0)").unwrap(), "pondra_json_value(j, 0)");
         // (a digit part, a key that spells an integer, the document itself and an expression are read at run time)
         assert_eq!(call("json_extract(j, '/1')").unwrap(), "pondra_json_at(j, '/1')");
         assert_eq!(call("json_extract(j, '$.1')").unwrap(), "pondra_json_at(j, '$.1')");
