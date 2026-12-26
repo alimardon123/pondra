@@ -191,3 +191,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    with its comparison against the parser. A field is a `Span` of the record's data, cut at ASCII marks, and the data stays UTF-8
    when doubled quotes are taken out, since a field is read unchecked. The crate's tests `test_plain_records_are_what_csv_core_reads`,
    `a_plain_date_is_what_the_parser_reads` and those beside it (run as `docs/agents/raise-datafusion.md` says).
+635. **A short way through JSON gives what the long one gives** (ADR-160, the changed `arrow-json`): `reader/tape/plain.rs` reads a
+   row that is whole and right, or puts back all it wrote and leaves the row to the tape's states, which word every refusal. A
+   key's number on the tape stands for one text in a batch, so whoever remembers a key by it (`struct_array.rs`, `met`) forgets
+   it with the tape. Values are left out only where a key without a column is (`with_keys`: not strict, objects only), and a text
+   left out is still refused when it is no UTF-8. The crate's `rows_are_read_as_the_states_read_them` and those beside it.

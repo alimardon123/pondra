@@ -63,6 +63,5 @@ field quoted 130 → 95, a doubled quote in each record 64 → 52.
 
 ## Not covered
 
-A decimal column is read from its text by `file_numbers`, exactly, and a JSON file by Arrow's JSON reader, which is as it was but for one mend: it cut
-a number that isn't whole where whole numbers are read (`7.5` was 7), and refuses it now. A load's rows are packed as
-Parquet, which is most of its CPU now.
+A decimal column is read from its text by `file_numbers`, exactly. A JSON file is ADR-160's; both readers refuse a number that isn't whole where whole
+numbers are read (the JSON reader cut it: `7.5` was 7). A load's rows are packed as Parquet, which is most of its CPU now.

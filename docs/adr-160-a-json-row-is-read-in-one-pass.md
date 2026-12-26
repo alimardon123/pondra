@@ -1,0 +1,43 @@
+# ADR-160: a JSON row is read in one pass
+
+**Date:** 2026-12-26 · **Status:** accepted, built · **Builds on:** ADR-158 (a CSV's records, the same way), ADR-099 (crates taken with our changes)
+
+## Context
+
+Arrow's JSON reader goes over its text with a stack of states, so that a row may end in the next buffer: each comma, colon and quote is a turn of one
+loop, and each key is written out, checked and looked up again in every row, also the keys of columns that no query asked for. Of the 836 ms that one core
+took for 216 MB, 636 were left when no column at all was read. Everything that takes JSON rows goes through it: a file in a query, COPY INTO, `/append`.
+
+## Decision
+
+1. **A row that lies whole in the buffer is read by one function that calls itself for what is nested** (`arrow-json`, `reader/tape/plain.rs`), and
+   the bytes of a string or a number are looked at sixteen at a time.
+2. **A key is looked for where the row before had it**, by one comparison of its first sixteen bytes, and is on the tape once a batch. So the
+   columns are looked up by the key's number there, and not by its text in every row.
+3. **The value of a key that no column has is passed over**, where such keys are left out anyway: a query that reads one column of seven.
+4. **What isn't that goes to the states, from the row's first byte**: a row that the buffer cuts, one that isn't JSON, one of more than 64 objects
+   inside each other. They word every refusal, as before.
+5. **The same answers, by test.** The crate reads 3,000 made-up files (keys in and out of order, missing, twice, escaped, longer than sixteen bytes; bytes
+   broken at random) in one pass and a byte at a time, which only the states can read, and compares.
+
+## What it gives
+
+One core, a file of 3,000,000 rows and 216 MB (an integer, a date, a text, an amount, a small integer), the reader alone, in ms:
+
+| | As published | Now |
+|---|---|---|
+| Every column | 835 | 438 |
+| One column | 655 | 208 |
+| None (a count) | 636 | 173 |
+
+TABLE
+
+## Rejected
+
+- **Marks found over the whole file first, then the rows** (simdjson's two passes). A row's structure is a tenth of what is left; most of it is the values
+  themselves, and the second pass would need the states' answers for every broken row again.
+- **A JSON reader of our own**, for ADR-158's reason: all that is around the one function would be there twice.
+
+## Not covered
+
+A number is still read twice, once for its end and once for its value. A file that is one long list is cut into rows before (`json_lines`).
