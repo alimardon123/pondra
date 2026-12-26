@@ -471,10 +471,11 @@ impl TableWriter for Writer {
     }
 }
 
-/// A footer's statistics (`manifest::from_footer`, `manifest::sizes`).
+/// A footer's statistics (`manifest::from_footer`, `manifest::sizes`, `manifest::split_offsets`).
 impl FileStats for ParquetMetaData {
     fn range(&self, schema: &Schema, name: &str) -> Option<(ScalarValue, ScalarValue)> { crate::manifest::from_footer(self, schema, name) }
     fn sizes(&self) -> BTreeMap<String, u64> { crate::manifest::sizes(self) }
+    fn split_offsets(&self) -> Vec<u64> { crate::manifest::split_offsets(self) }
 }
 
 /// A row group at most, as the writer counts it (`writer`).
@@ -589,6 +590,16 @@ fn packs(values: &[i64], width: usize) -> bool {
     step < bits(apart.len().saturating_sub(1) as u64) || many && step < width
 }
 
+/// Are the numbers of a column that another writer wrote plain better bit-packed (`packs`)? By the first of `plain`, a page's
+/// numbers as Parquet holds them, each INT32 or INT64 (`physical`).
+pub fn packs_page(plain: &[u8], physical: Physical) -> bool {
+    match physical {
+        Physical::INT32 => packs(&plain.chunks_exact(4).take(LOOKED).map(|v| i32::from_le_bytes(v.try_into().unwrap()).into()).collect::<Vec<_>>(), 32),
+        Physical::INT64 => packs(&plain.chunks_exact(8).take(LOOKED).map(|v| i64::from_le_bytes(v.try_into().unwrap())).collect::<Vec<_>>(), 64),
+        _ => false,
+    }
+}
+
 /// Writer options with the Parquet file's own types only: no Arrow schema in its footer, which would
 /// have other engines' Arrow read strings as views (`string_view`), which PyArrow can't yet take
 /// rows of — PyIceberg applying a position delete, say.
@@ -615,6 +626,29 @@ pub fn codec() -> Compression {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A small file's entry lists where its row groups start (`manifest::split_offsets`), and stays short: some of very many, 32 at the
+    /// most, the first among them. A file of one has nothing to list.
+    #[test]
+    fn a_small_files_entry_lists_its_row_groups_and_stays_short() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from_iter_values(0..10)) as ArrayRef)]).unwrap();
+        let of = |groups: usize| {
+            let mut w = writer(batch.schema(), &[], &[]).unwrap();
+            for _ in 0..groups {
+                w.write(&batch).unwrap();
+                w.flush().unwrap();
+            }
+            let md = w.finish().unwrap();
+            (crate::manifest::split_offsets(&md), md.row_groups().iter().map(|g| g.column(0).byte_range().0).collect::<Vec<_>>())
+        };
+        assert_eq!(of(1).0, Vec::<u64>::new());
+        let (listed, all) = of(5);
+        assert_eq!(listed, all);
+        let (listed, all) = of(1000);
+        assert_eq!(listed, all.iter().step_by(32).copied().collect::<Vec<_>>());
+        assert_eq!(listed.len(), 32);
+    }
 
     /// A file whose bytes are taken out as it is written (`written`, a streamed put) is the same file, byte for byte, as one
     /// put whole: the bytes taken, then `finish`'s. Nothing comes out until a row group is written (keyed: 256k rows).

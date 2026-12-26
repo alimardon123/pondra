@@ -72,7 +72,7 @@ static CHOSEN: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
 /// The Python to run workers with, looked for the first time it is needed.
 async fn exe() -> Result<String> {
-    let given = EXE.get().and_then(|e| e.python.as_deref()).context("it was started without --python (start it with --python <python>, or --python auto)")?;
+    let given = EXE.get().and_then(|e| e.python.as_deref()).ok_or_else(|| crate::codes::coded("0A000", "it was started without --python (start it with --python <python>, or --python auto)"))?;
     if let Some(p) = CHOSEN.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone() {
         return Ok(p);
     }
@@ -88,7 +88,7 @@ async fn exe() -> Result<String> {
     let good = found.iter().find(|p| p["ok"] == true).and_then(|p| p["path"].as_str()).map(str::to_string);
     let Some(good) = good else {
         let tried: Vec<String> = found.iter().map(|p| format!("{} ({})", p["path"].as_str().unwrap_or("?"), p["error"].as_str().unwrap_or("no pondra or pyarrow"))).collect();
-        bail!("no Python with the pondra package and pyarrow was found (tried: {}). Install them into one: <python> -m pip install pondra pyarrow; or start with --python <python>, or choose one in the console", if tried.is_empty() { "none found".into() } else { tried.join("; ") });
+        bail!(crate::codes::coded("0A000", format!("no Python with the pondra package and pyarrow was found (tried: {}). Install them into one: <python> -m pip install pondra pyarrow; or start with --python <python>, or choose one in the console", if tried.is_empty() { "none found".into() } else { tried.join("; ") })));
     };
     *CHOSEN.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(good.clone());
     Ok(good)
@@ -171,11 +171,11 @@ pub fn current() -> Value {
 /// Use `path` from now on (the console's Choose Python): it must work (pondra and pyarrow import);
 /// kept on this machine for the next start; workers and sessions start again on it.
 pub async fn choose(path: &str) -> Result<Value> {
-    ensure!(runs(), "this node was started without --python");
+    ensure!(runs(), crate::codes::coded("0A000", "this node was started without --python: start it with that flag to choose one"));
     let path = path.trim().trim_matches('"');
-    ensure!(std::path::Path::new(path).is_file(), "{path}: no such Python");
+    ensure!(std::path::Path::new(path).is_file(), crate::codes::coded("58P01", format!("{path}: no such Python")));
     let probe = probe(vec![path.to_string()]).await.pop().context("no answer")?;
-    ensure!(probe["ok"] == true, "{path} can't run Pondra's Python: {}", probe["error"].as_str().unwrap_or("it lacks the pondra package or pyarrow (<python> -m pip install pondra pyarrow)"));
+    ensure!(probe["ok"] == true, crate::codes::coded("55000", format!("{path} can't run Pondra's Python: {}", probe["error"].as_str().unwrap_or("it lacks the pondra package or pyarrow (<python> -m pip install pondra pyarrow)"))));
     *CHOSEN.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path.to_string());
     if let Some(f) = kept_choice() {
         let _ = f.parent().map(std::fs::create_dir_all);
