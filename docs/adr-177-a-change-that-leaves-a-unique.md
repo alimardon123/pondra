@@ -37,7 +37,8 @@ a keyed table's by their key, did not, and now do for a table with a `UNIQUE`.
 
 What may give a value asks whether the table has it. For up to 32 new values the node now looks in the columns it holds in memory
 (`constraints::kept_at_hand`, over the look of ADR-118), where it planned a join before: 8 of the 10 ms of
-an `INSERT`. Many values, a renamed column, a table whose rows run out, and columns not in memory yet are still a query's.
+an `INSERT`. A transaction's statement asks the same way (`held_at_hand`); one of many statements reads the table's values once, from its
+64th on. Many values, a renamed column, a table whose rows run out, and columns not in memory yet are still a query's.
 
 ## Measured
 

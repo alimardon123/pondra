@@ -4943,6 +4943,10 @@ struct Unique {
 /// As many rows' values are read in the time one look for a value takes (some milliseconds: a query is planned for it).
 const LOOK: u64 = 25_000;
 
+/// How many of a transaction's statements look for their values in memory (`constraints::held_at_hand`: some 0.1 ms) before it reads the
+/// table's.
+const AT_HAND: u64 = 64;
+
 /// The most rows whose values a transaction keeps (`Unique::read`), some 16 MB of them: a look each is what a larger table costs.
 const VALUES: u64 = 1_000_000;
 
@@ -5012,11 +5016,17 @@ impl Unique {
         Ok(())
     }
 
-    /// The first of `rows` whose value (`texts`: as `own` writes them) a row of `table` holds, as the transaction has the table on this
-    /// node's newest commit. A small table's values are read at the first ask, a larger one's once as many looks were made as reading
-    /// them costs, and then only the commits since are.
-    async fn held(&mut self, lake: &Lake, table: &str, stored: &TableMeta, rows: &RecordBatch, texts: &[String]) -> Result<Option<usize>> {
+    /// The first value of `rows` (`texts`: as `own` writes them) that a row of `table` holds, as the transaction has the table on this
+    /// node's newest commit. The first statements look for theirs in the columns the node holds in memory. Where it can't, a small table's
+    /// values are read at the first ask, and a larger one's once as many looks were made as reading them costs; then only the commits
+    /// since are.
+    async fn held(&mut self, lake: &Lake, table: &str, stored: &TableMeta, rows: &RecordBatch, texts: &[String]) -> Result<Option<String>> {
         self.asked += 1;
+        if self.read.is_none() && self.asked < AT_HAND {
+            if let Some(held) = crate::constraints::held_at_hand(lake, table, stored, &self.own.key, rows).await? {
+                return Ok(held);
+            }
+        }
         let room = (self.asked * LOOK).min(VALUES);
         // (at each doubling: how many rows the log holds isn't known before they are read)
         if self.read.is_none() && self.asked.is_power_of_two() && crate::host::rows_of(stored) <= room {
@@ -5035,7 +5045,7 @@ impl Unique {
             }
         }
         let held = crate::constraints::held_of(lake, table, rows, &self.own.key, lake.visible(), true).await?;
-        Ok(held.iter().position(|h| h == Some(true)))
+        Ok(held.iter().position(|h| h == Some(true)).map(|i| crate::rules::keys::shown(rows.columns(), i)))
     }
 
     /// `table`'s values by hash (`read`), when it has no more than `room` rows. Those the transaction took away are among them: a
@@ -5092,7 +5102,7 @@ async fn unique_values(lake: &Lake, name: &str, stored: &TableMeta, stmt: Option
                 let texts: Vec<String> = texts.into_iter().zip(&kept).filter(|(_, k)| k.is_none()).map(|(t, _)| t).collect();
                 match fresh.num_rows() {
                     0 => None,
-                    _ => u.held(lake, name, stored, &fresh, &texts).await?.map(|i| crate::rules::keys::shown(fresh.columns(), i)),
+                    _ => u.held(lake, name, stored, &fresh, &texts).await?,
                 }
             }
         };
