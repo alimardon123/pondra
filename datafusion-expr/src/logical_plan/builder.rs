@@ -1299,10 +1299,10 @@ impl LogicalPlanBuilder {
         aggr_expr: impl IntoIterator<Item = impl Into<Expr>>,
     ) -> Result<Self> {
         // (a key given twice, `GROUP BY k, k` or `k, t.k`, is one key: the schema has it once, and what counted the
-        // keys by the list named columns that aren't there)
+        // keys by the list named columns that aren't there. Sets given twice multiply: `ROLLUP(a), ROLLUP(a)` is four)
         let mut group_expr = normalize_cols(group_expr, &self.plan)?;
         let mut seen = std::collections::HashSet::new();
-        group_expr.retain(|e| seen.insert(e.clone()));
+        group_expr.retain(|e| matches!(e, Expr::GroupingSet(_)) || seen.insert(e.clone()));
         let aggr_expr = normalize_cols(aggr_expr, &self.plan)?;
 
         let group_expr = if self.options.add_implicit_group_by_exprs {
