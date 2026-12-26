@@ -6,7 +6,7 @@
 use crate::log_rows::{bounds_of, Lazy, LogRows, Ranges};
 use crate::store::*;
 use anyhow::{bail, Context, Result};
-use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray, UInt64Array};
+use datafusion::arrow::array::{ArrayRef, StringArray, UInt64Array};
 use datafusion::logical_expr::Expr;
 use datafusion::arrow::compute::BatchCoalescer;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
