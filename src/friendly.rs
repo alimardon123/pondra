@@ -3072,6 +3072,15 @@ fn read_literal(e: &mut Expr, t: &DataType) -> Result<Option<String>> {
     }
 }
 
+/// What an array type is one of, at any depth.
+fn item_of(t: &mut DataType) -> Option<&mut DataType> {
+    let DataType::Array(ArrayElemTypeDef::AngleBracket(item) | ArrayElemTypeDef::SquareBracket(item, _) | ArrayElemTypeDef::Parenthesis(item)) = t else { return None };
+    match item.as_ref() {
+        DataType::Array(_) => item_of(item),
+        _ => Some(item),
+    }
+}
+
 /// NUMERIC or DECIMAL, with or without its precision and scale.
 fn numeric(t: &DataType) -> bool { matches!(t, DataType::Numeric(_) | DataType::Decimal(_) | DataType::Dec(_)) }
 
@@ -3081,6 +3090,9 @@ fn typed_literal(e: &mut Expr) -> Result<Option<String>> {
     match e {
         Expr::Cast { kind, data_type, expr: inner, .. } => {
             spell(data_type)?;
+            if let Some(item @ DataType::Timestamp(None, _)) = item_of(data_type) {
+                spell(item)?; // (`'{9999-12-31}'::timestamp[]`: its items are microseconds, as a TIMESTAMP is)
+            }
             let lenient = matches!(kind, CastKind::TryCast | CastKind::SafeCast) && matches!(data_type, DataType::Interval { .. } | DataType::Bytea);
             match inner.as_mut() {
                 // (`1E-7::numeric`: the number itself, as its plain digits)

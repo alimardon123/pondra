@@ -335,6 +335,7 @@ returning engine
 nested_rows engine
 reuse engine
 named_once engine
+stays engine
 routines engine
 rules engine
 rules_of_change engine
