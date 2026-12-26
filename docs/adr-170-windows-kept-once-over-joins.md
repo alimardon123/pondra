@@ -27,7 +27,11 @@ later INSERT into the joined table fail.
    (`42P17`), with the two ways to write it; and so is a time that a subquery renames or works out, which the watermark isn't of
    (`by_its_time` follows the bucket's column through the plan to the table).
 4. **An UPDATE or DELETE of a joined table is taken; one of the first table is still refused** (`2BP01`): it could take back what is kept.
-5. **An `EMIT FINAL` window over a view that joins is refused** (`0A000`), with the form that works: the join in its own query. Sessions and
+5. **A window is cut, then kept.** One small commit says up to which time the groups are over (`cut:` its mark), and they are read as of that
+   commit and kept in the next. A write sequenced before the cut is in them; one packed before it and sequenced after goes back to be packed
+   again, as one packed before a joined table changed does, and is counted late. Read and kept in one step, a write that came between the two
+   was in neither the window nor the late rows: 3 to 6 of a thousand writes beside a busy joined table.
+6. **An `EMIT FINAL` window over a view that joins is refused** (`0A000`), with the form that works: the join in its own query. Sessions and
    patterns have no such form, so they are taken, and `CREATE` says that writes to the joined table are refused from then on.
 
 ## Not taken
@@ -38,5 +42,6 @@ later INSERT into the joined table fail.
 
 ## What it costs
 
-A write to a joined table does what it does for a live view: work on the groups it touches, in its commit. A view that joins nothing does
+A write to a joined table does what it does for a live view: work on the groups it touches, in its commit. A window that is over takes two
+commits, not one: it is kept one commit later, and nothing waits for it. A view that joins nothing does
 nothing more. A view made before this keeps looking the joined table up as rows arrive, until it is made again.

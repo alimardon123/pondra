@@ -454,9 +454,22 @@ fn marks(p: &Planned, us: &[i64]) -> Result<Vec<ScalarValue>> {
     (0..b.len()).map(|i| Ok(ScalarValue::try_from_array(&b, i)?)).collect()
 }
 
+/// Up to which watermark (µs) `view`'s groups are cut: a row for one of them that comes from then on is late, though the group
+/// is kept a commit later (`emit`). 0: none is. A view last kept by a node from before says it by its emission's mark.
+async fn cut(lake: &Lake, view: &str, v: &View) -> Result<u64> {
+    for kind in ["cut", "emit"] {
+        if let Some(at) = lake.cat.get(&producer_key(&format!("{kind}:{}", crate::views::job_id(view, v)))).await? {
+            return Ok(at);
+        }
+    }
+    Ok(0)
+}
+
 /// Leader: the groups of `view` (`{into}$open`) the watermark is now past, appended to `into`
 /// with the watermark as the producer's seq (`prev`: the last one), so each is kept once. A
 /// round whose watermark moved within the same bucket commits nothing.
+/// They are cut first, in a commit of its own, and read as of it: every write before it is in them, and one sequenced after it is
+/// packed after it too (`Owes::marked`), so its rows are counted late. Read and then kept, a write between was in neither.
 pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &Once) -> Result<crate::runs::Did> {
     use crate::runs::Did;
     if v.fill.is_some() && lake.cat.get::<u64>(&producer_key(&format!("fill:{}", crate::views::job_id(view, v)))).await?.is_none() {
@@ -473,11 +486,23 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
     if hi.is_null() || (done > 0 && lo == hi) {
         return Ok(Did::Nothing);
     }
-    let (ctx, meta) = opened(lake, view, None).await?;
+    let src = |producer: String, prev: u64| crate::log::Src { producer, seq: wm as u64, prev: Some(prev), door: false, for_table: None, by: None, keys: None };
+    let cutter = format!("cut:{}", crate::views::job_id(view, v));
+    let last: u64 = lake.cat.get(&producer_key(&cutter)).await?.unwrap_or(0);
+    let mut upto = None; // (cut by a run that ended before it kept them: as they are now)
+    if last < wm as u64 {
+        let ack = crate::views::append(lake, log, &o.into, src(cutter, last), vec![]).await?;
+        if Did::of(&ack, 0) == Did::Nothing {
+            return Ok(Did::Nothing);
+        }
+        crate::views::seen(lake, ack.seg).await?;
+        upto = Some(ack.seg);
+    }
+    let (ctx, meta) = opened(lake, view, upto).await?;
     if let Some(h) = &o.hop {
         let rows = crate::engine::sql(&ctx, &windows(&meta, o, h, (done > 0).then_some(&lo), &hi)?).await?.collect().await?;
         let n = rows.iter().map(RecordBatch::num_rows).sum::<usize>() as u64;
-        let ack = crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None, by: None, keys: None }, rows).await?;
+        let ack = crate::views::append(lake, log, &o.into, src(producer, done), rows).await?;
         return Ok(Did::of(&ack, n));
     }
     use datafusion::prelude::{ident, lit};
@@ -488,7 +513,7 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
     }
     let rows = rows.sort(vec![g.sort(true, true)])?.collect().await?;
     let n = rows.iter().map(RecordBatch::num_rows).sum::<usize>() as u64;
-    let ack = crate::views::append(lake, log, &o.into, crate::log::Src { producer, seq: wm as u64, prev: Some(done), door: false, for_table: None, by: None, keys: None }, rows).await?;
+    let ack = crate::views::append(lake, log, &o.into, src(producer, done), rows).await?;
     Ok(Did::of(&ack, n))
 }
 
@@ -527,7 +552,7 @@ fn windows(meta: &TableMeta, o: &Once, h: &crate::views::Hop, lo: Option<&Scalar
 /// view. Only a row older than that watermark can be one, so most flushes cost a min().
 pub async fn late(lake: &Lake, view: &str, v: &View, o: &Once, rows: &[RecordBatch]) -> Result<Option<RecordBatch>> {
     use datafusion::arrow::array::BooleanArray;
-    let done: u64 = lake.cat.get(&producer_key(&format!("emit:{}", crate::views::job_id(view, v)))).await?.unwrap_or(0);
+    let done = cut(lake, view, v).await?;
     if done == 0 {
         return Ok(None);
     }
@@ -560,7 +585,7 @@ pub async fn late(lake: &Lake, view: &str, v: &View, o: &Once, rows: &[RecordBat
 /// The groups kept already that a write to a table `v` joins changes: each counted late once, as the write's rows are of no time the view
 /// goes by. `now`: rows of `{v}$open` it adds, or, with `touched` (their keys), the rows those groups have now in place of what they had.
 pub async fn late_groups(lake: &Lake, view: &str, v: &View, o: &Once, now: &RecordBatch, touched: Option<&RecordBatch>) -> Result<Option<RecordBatch>> {
-    let done: u64 = lake.cat.get(&producer_key(&format!("emit:{}", crate::views::job_id(view, v)))).await?.unwrap_or(0);
+    let done = cut(lake, view, v).await?;
     if done == 0 {
         return Ok(None);
     }

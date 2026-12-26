@@ -17531,6 +17531,50 @@ mod tests {
                 assert_eq!(cut.contains(&format!("{}/{name}", app.lake.url)), at_groups, "{name}");
             }
         }
+
+    /// A window kept once is cut in a commit of its own, then read as of it: a write packed before that commit and sequenced after goes back
+    /// to be packed again and counts late, one to a joined table and one of the first table's own rows alike, and one sequenced before it is
+    /// in the window. (Read and then kept, a write between the two was in neither: 12-26, 3 to 6 of a thousand beside a busy joined table.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_beside_a_windows_cut_is_in_it_or_late() {
+        use crate::log::{Append, Outcome, Src};
+        use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let (lake, seq) = (app.lake.clone(), app.seq.clone().unwrap());
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE p (id BIGINT, paid BIGINT, ts TIMESTAMP)").await;
+            run("CREATE TABLE o (id BIGINT, region VARCHAR)").await;
+            run("CREATE MATERIALIZED VIEW w AS SELECT date_bin(INTERVAL '1 minute', p.ts) AS m, o.region, sum(p.paid) AS s FROM p JOIN o ON o.id = p.id GROUP BY 1, 2 EMIT FINAL").await;
+            run("INSERT INTO o VALUES (1, 'a')").await;
+            run("INSERT INTO p VALUES (1, 10, '2026-01-01 00:00:10'), (2, 20, '2026-01-01 00:00:20'), (3, 30, '2026-01-01 00:00:30')").await;
+            let batch = |cols: Vec<(&str, ArrayRef)>| RecordBatch::try_from_iter_with_nullable(cols.into_iter().map(|(n, c)| (n, c, true))).unwrap();
+            let src = |n: &str| Src { producer: n.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None };
+            let append = |table: &str, batch: RecordBatch| Append { table: table.into(), src: src(&format!("beside-{table}")), batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
+            let order = append("o", batch(vec![("id", Arc::new(Int64Array::from(vec![2]))), ("region", Arc::new(StringArray::from(vec!["b"])))]));
+            let at = 1_767_225_640_000_000i64; // (2026-01-01 00:00:40)
+            let paid = append("p", batch(vec![("id", Arc::new(Int64Array::from(vec![1]))), ("paid", Arc::new(Int64Array::from(vec![5]))), ("ts", Arc::new(TimestampMicrosecondArray::from(vec![at])))]));
+            let packs = async |a: &Append| crate::views::LOCKED.scope(true, crate::log::pack(&lake, std::slice::from_ref(a))).await.unwrap();
+            let early = [packs(&order).await, packs(&paid).await];
+            assert!(early.iter().all(|f| f.parts.iter().any(|p| p.table == "w$open" && p.rows > 0)), "their groups' rows are packed with them");
+            run("INSERT INTO o VALUES (3, 'c')").await; // (in the window: before its cut)
+            run("INSERT INTO p VALUES (1, 1, '2026-01-01 00:05:00')").await; // (the first minute is over)
+            // (the joined table's first: both were packed before the two writes above too, so each is packed again beside the cut alone)
+            let early = [early, [packs(&order).await, packs(&paid).await]];
+            let kept = "2026-01-01 00:00:00 a 10\n2026-01-01 00:00:00 c 30";
+            emit_until(&app, &node, "SELECT * FROM w ORDER BY ALL", kept).await;
+            for f in early.into_iter().flatten() {
+                assert!(matches!(seq.submit(f).await.unwrap(), Outcome::Retry(r) if r.is_empty()), "packed before the cut: packed again");
+            }
+            let late = "SELECT late_rows FROM pondra.flows WHERE name = 'w'";
+            for (a, n) in [(&order, "1"), (&paid, "2")] {
+                assert!(matches!(seq.submit(packs(a).await).await.unwrap(), Outcome::Acks(_)));
+                assert_eq!(run(late).await, n, "late, once each");
+            }
+            assert_eq!(run("SELECT * FROM w ORDER BY ALL").await, kept);
+            marks.abort();
+        }
         .await
     }
 

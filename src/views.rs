@@ -355,7 +355,7 @@ pub fn code_for_caller<T>(scope: &crate::rights::Scope, text: impl FnOnce() -> T
 /// The producers a view's rows are written under by its id (`job_id`; what goes when it is dropped or detached): its filling's
 /// counts and rejects too (`fill_one`), or a view made again under the name would have them refused as the earlier one's, sent again.
 pub fn producers(job: &str) -> Vec<String> {
-    let mut p: Vec<String> = ["emit", "join", "fill"].iter().map(|p| format!("{p}:{job}")).collect();
+    let mut p: Vec<String> = ["emit", "cut", "join", "fill"].iter().map(|p| format!("{p}:{job}")).collect();
     p.extend(["expect", "rejects"].map(|kept| format!("fill:{job}:{kept}")));
     p.extend([crate::rerun::producer(job), format!("{}:deleted", crate::rerun::producer(job)), crate::rerun::tick_mark(job), crate::rerun::exact_mark(job)]);
     p.extend(Matches::producers(job));
@@ -2488,6 +2488,13 @@ pub(crate) async fn append(lake: &Lake, log: &crate::log::Log, table: &str, src:
     Ok(log.append(table.to_string(), src, rows).await?)
 }
 
+/// Waits until this node's reads include commit `at`, which its leader has answered for.
+pub(crate) async fn seen(lake: &Lake, at: u64) -> Result<()> {
+    let mut hwm = lake.hwm.subscribe();
+    tokio::time::timeout(std::time::Duration::from_secs(5), hwm.wait_for(|h| *h >= at)).await.context("this node is behind the leader")??;
+    Ok(())
+}
+
 /// About the most rows one step of a session view's run cuts into sessions. A run far behind (after a load, or a node's start) goes in
 /// steps, so its memory is bounded at any backlog, as a match view's is.
 const SESSION_ROWS: u64 = 4_000_000;
@@ -2512,7 +2519,6 @@ pub(crate) async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: 
     let (with, (_, node)) = (sessionized(&v.sql)?, own_work(lake));
     let read = columns_read(lake, &v.source, s, &extended(&src, &s.time)?, &with, &node).await?;
     let columns = read.fields()[..read.fields().len() - 2].iter().map(|f| format!("e.{}", crate::text::quoted(f.name()))).collect::<Vec<_>>().join(", "); // (the source's own)
-    let mut seen = lake.hwm.subscribe();
     let (mut n, mut points, began) = (0, vec![], crate::clock::Instant::now());
     loop {
         let whole = format!("SELECT {t} FROM {source}");
@@ -2554,7 +2560,7 @@ pub(crate) async fn sessions(lake: &Lake, log: &crate::log::Log, view: &str, v: 
             return Ok((n, Some(reach)));
         }
         // (the next step reads the sessions this one emitted: a member sees them once its leader's commit is here)
-        tokio::time::timeout(std::time::Duration::from_secs(5), seen.wait_for(|h| *h >= ack.seg)).await.context("this node is behind the leader")??;
+        seen(lake, ack.seg).await?;
         (from, done) = (Some(reach), upto as u64);
     }
 }
@@ -3172,6 +3178,7 @@ pub struct Inline {
     pub tables: std::collections::HashSet<String>,                  // the views' tables (and `$deleted`s)
     pub unbounded: Vec<(String, View)>,                             // views whose filling doesn't end yet
     pub joins: std::collections::HashMap<String, (String, Vec<String>)>, // a GROUP BY view's table -> its source, the tables it joins and their `$deleted`s (M18b)
+    pub cuts: std::collections::HashMap<String, String>, // the open groups of a view that keeps each once -> the table that keeps them (`once::emit`)
 }
 
 /// Is a view still being filled from its source's rows (`fill`, no `fill:{id}` mark yet)? A fill reads its source by name
@@ -3251,6 +3258,9 @@ pub async fn inline(lake: &Lake) -> Result<std::sync::Arc<Inline>> {
         if !v.looks_up.is_empty() {
             i.joins.insert(t.clone(), (v.source.clone(), v.looks_up.iter().flat_map(|j| [j.clone(), crate::sys::deleted(j)]).collect()));
         }
+        if let Some(o) = &v.once {
+            i.cuts.insert(t.clone(), o.into.clone());
+        }
         if v.fill.as_ref().is_some_and(|f| f.upto.is_none()) {
             i.unbounded.push((t, v)); // (one this sequencer bounded already gets the same end again: `bound`)
         }
@@ -3286,7 +3296,7 @@ fn bound(lake: &Lake, inline: &Inline, next: u64) -> Vec<(String, Change<'static
         let mut cache = k.inline.lock().unwrap();
         if cache.as_ref().is_some_and(|c| std::ptr::eq(c.as_ref(), inline)) {
             // (unless a view was made or dropped meanwhile: then the next commit reads them all again)
-            let bounded = Inline { by_source: inline.by_source.clone(), tables: inline.tables.clone(), unbounded: vec![], joins: inline.joins.clone() };
+            let bounded = Inline { by_source: inline.by_source.clone(), tables: inline.tables.clone(), unbounded: vec![], joins: inline.joins.clone(), cuts: inline.cuts.clone() };
             *cache = Some(std::sync::Arc::new(bounded));
         }
     }
@@ -3332,6 +3342,7 @@ impl crate::log::Owes for Inline {
     fn joins(&self, table: &str) -> Option<(&str, &[String])> {
         self.joins.get(table).map(|(s, j)| (s.as_str(), j.as_slice()))
     }
+    fn marked(&self, table: &str) -> Option<&str> { self.cuts.get(table).map(String::as_str) }
 }
 
 /// A write under the lake's lock (`LOCKED`) to a table GROUP BY views join (`pending`'s, M18b): it works their groups out

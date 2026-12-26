@@ -4799,20 +4799,22 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
             let ctx = session_for(lake, &sql, "", Some(at), scope).await?;
             // (few of its groups: each table is read at their rows where the view's shape says which, before it is joined. The join of
             // every row, cut to them once made, costs what the view's whole query does)
-            let few = match drawn.as_ref().filter(|_| carried.is_empty()).and_then(|p| Some((cuts(p).ok()?, groups_of(p, keys, &touched)?))) {
-                Some((mut c, t)) if (t.keys as u64).saturating_mul(FEW_GROUPS) <= rows_held(lake, &[target.to_string()], at).await?[0] => {
-                    let read: Vec<String> = std::iter::once(&v.source).chain(&v.looks_up).cloned().collect();
-                    c.rows = rows_held(lake, &names_in(&c, &read)?, at).await?;
-                    Some((c, t))
+            // (a shape it can't cut after all is worked out whole: never the write's to fail for)
+            let few = Box::pin(async {
+                let Some((mut c, t)) = drawn.as_ref().filter(|_| carried.is_empty()).and_then(|p| Some((cuts(p).ok()?, groups_of(p, keys, &touched)?))) else { return Ok(None) };
+                if (t.keys as u64).saturating_mul(FEW_GROUPS) > rows_held(lake, &[target.to_string()], at).await?[0] {
+                    return Ok(None);
                 }
-                _ => None,
-            };
-            let plan = match few {
-                Some((c, t)) => {
+                let read: Vec<String> = std::iter::once(&v.source).chain(&v.looks_up).cloned().collect();
+                c.rows = rows_held(lake, &names_in(&c, &read)?, at).await?;
+                restrict(now.logical_plan(), &t, Some(&c)).map(Some)
+            });
+            let plan = match few.await.unwrap_or_else(|_: anyhow::Error| None) {
+                Some(plan) => {
                     #[cfg(test)]
                     AT_GROUPS.lock().unwrap().insert(format!("{}/{target}", lake.url));
                     kept_as_written(&ctx);
-                    restrict(&now.into_unoptimized_plan(), &t, Some(&c))?
+                    plan
                 }
                 None => {
                     let t = MemTable::try_new(touched[0].schema(), vec![touched.clone()])?;
