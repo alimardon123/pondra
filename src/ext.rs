@@ -19,9 +19,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use crate::rules::rows::GIVEN;
 use crate::ext_names::{attached_table, is, names, spec, Attached, Spec};
 use crate::ext_names::{is_blob, scheme};
+use crate::rules::rows::GIVEN;
 use crate::text::quoted;
 use crate::ext_names::{file_format, listed};
 

@@ -632,6 +632,8 @@ def external():
     empty = q("SELECT count(*) AS n FROM ev")
     q("INSERT INTO ev VALUES (1, 'one'), (2, 'two')")
     q("INSERT INTO ev (name) VALUES ('three')")
+    checks["an INSERT into a view of a folder that gives more or fewer values than the columns it names is refused (42601), and writes nothing"] = \
+        [refused(sql)[1] for sql in ("INSERT INTO ev VALUES (5, 'five', 6)", "INSERT INTO ev (id) SELECT 5, 'five'", "INSERT INTO ev SELECT 5")] == ["42601"] * 3
     cli = subprocess.run([BIN, "sql", "--dir", lake, "INSERT INTO ev VALUES (4, 'four')"], capture_output=True, text=True, cwd=here, env=node.env)
     files = sorted(os.listdir(os.path.join(here, "ev")))
     checks["a view of a folder: empty before its files; INSERT writes a new file there, from a node and from pondra sql"] = empty == [{"n": 0}] and len(files) == 3 \

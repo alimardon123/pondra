@@ -827,6 +827,9 @@ ORDER BY u.name;
   JOIN` so the reader sees it.
 - `NATURAL JOIN` joins on every column the two tables share. A column added later with a name that matches
   changes the answer, so write `USING` for the key you mean.
+- Two tables of one name in two schemas, as `FROM orders JOIN staging.orders`, are two tables: say the schema of each
+  column (`public.orders.id = staging.orders.id`), or give each table an alias. `orders.id` alone is refused then
+  (`table reference "orders" is ambiguous`, 42P09), as Postgres refuses it.
 - A join gives its rows in no set order. Add an `ORDER BY` to any join whose rows you show.
 - `ASOF JOIN` keeps only the rows that have an earlier match, and `ASOF LEFT JOIN` keeps the rest with NULLs.
   The `MATCH_CONDITION` form and the `ON a.k = b.k AND a.ts >= b.ts` form give the same answer.

@@ -1,0 +1,152 @@
+# Each group's best few rows (`best_rows.rs`): what a `row_number() … <= 3`, a `rank()` and a page of an answer read.
+statement ok
+CREATE TABLE br (id INT PRIMARY KEY, g INT, v INT, d NUMERIC(8,2), s TEXT)
+
+statement ok
+INSERT INTO br SELECT i, NULLIF(i % 7, 3), NULLIF((i * 7919) % 101, 5), ((i * 31) % 500) / 4.0, 'the text of row ' || i FROM generate_series(1, 2000) t(i)
+
+query IIII
+SELECT g, id, v, rn FROM (SELECT *, row_number() OVER (PARTITION BY g ORDER BY v DESC NULLS LAST, id) AS rn FROM br) q WHERE rn <= 3 ORDER BY g, rn
+----
+0 133 100 1
+0 840 100 2
+0 1547 100 3
+1 638 100 1
+1 1345 100 2
+1 64 99 3
+2 436 100 1
+2 1143 100 2
+2 1850 100 3
+4 32 100 1
+4 739 100 2
+4 1446 100 3
+5 537 100 1
+5 1244 100 2
+5 1951 100 3
+6 335 100 1
+6 1042 100 2
+6 1749 100 3
+NULL 234 100 1
+NULL 941 100 2
+NULL 1648 100 3
+
+query IIT
+SELECT g, id, s FROM (SELECT *, row_number() OVER (PARTITION BY g ORDER BY v, id) AS rn FROM br) q WHERE rn = 2 ORDER BY g
+----
+0 1414 the text of row 1414
+1 1212 the text of row 1212
+2 1010 the text of row 1010
+4 1313 the text of row 1313
+5 1111 the text of row 1111
+6 909 the text of row 909
+NULL 808 the text of row 808
+
+query IIII
+SELECT count(*), sum(id), min(v), max(v) FROM (SELECT *, rank() OVER (PARTITION BY g ORDER BY v DESC NULLS LAST) AS r FROM br) q WHERE r <= 3
+----
+23 22143 99 100
+
+query III
+SELECT g, count(*), sum(id) FROM (SELECT *, dense_rank() OVER (PARTITION BY g ORDER BY v) AS r FROM br) q WHERE r < 3 GROUP BY g ORDER BY g
+----
+0 5 5964
+1 6 6873
+2 6 5661
+4 5 5459
+5 6 6267
+6 6 5055
+NULL 5 4481
+
+query IIT
+SELECT id, v, s FROM (SELECT *, row_number() OVER (ORDER BY v DESC NULLS LAST, id) AS rn FROM br) q WHERE rn BETWEEN 11 AND 14 ORDER BY rn
+----
+1042 100 the text of row 1042
+1143 100 the text of row 1143
+1244 100 the text of row 1244
+1345 100 the text of row 1345
+
+query II
+SELECT rn, id FROM (SELECT id, row_number() OVER (ORDER BY d DESC, id) AS rn FROM br) q WHERE rn IN (1, 5) ORDER BY rn
+----
+1 129
+5 258
+
+query IIIII
+SELECT g, id, a, b, c FROM (SELECT g, id, row_number() OVER w AS a, rank() OVER w AS b, dense_rank() OVER w AS c FROM br WINDOW w AS (PARTITION BY g ORDER BY v DESC NULLS LAST, id)) q WHERE a <= 2 AND b <= 3 ORDER BY g, a
+----
+0 133 1 1 1
+0 840 2 2 2
+1 638 1 1 1
+1 1345 2 2 2
+2 436 1 1 1
+2 1143 2 2 2
+4 32 1 1 1
+4 739 2 2 2
+5 537 1 1 1
+5 1244 2 2 2
+6 335 1 1 1
+6 1042 2 2 2
+NULL 234 1 1 1
+NULL 941 2 2 2
+
+query III
+SELECT g, id, n FROM (SELECT g, id, row_number() OVER w AS a, count(*) OVER (PARTITION BY g) AS n FROM br WINDOW w AS (PARTITION BY g ORDER BY id)) q WHERE a <= 1 ORDER BY g
+----
+0 7 285
+1 1 286
+2 2 286
+4 4 286
+5 5 286
+6 6 285
+NULL 3 286
+
+query III
+SELECT g, id, next FROM (SELECT g, id, row_number() OVER w AS a, lead(id) OVER w AS next FROM br WINDOW w AS (PARTITION BY g ORDER BY id)) q WHERE a <= 1 ORDER BY g
+----
+0 7 14
+1 1 8
+2 2 9
+4 4 11
+5 5 12
+6 6 13
+NULL 3 10
+
+query II
+SELECT g, id FROM (SELECT g, id, rank() OVER (PARTITION BY g ORDER BY total DESC) AS r FROM (SELECT g, id % 9 AS id, sum(v) AS total FROM br GROUP BY g, id % 9) t) q WHERE r <= 2 ORDER BY g, id
+----
+0 6
+0 8
+1 2
+1 4
+2 0
+2 5
+4 1
+4 4
+5 2
+5 7
+6 5
+6 7
+NULL 1
+NULL 8
+
+query I
+SELECT count(*) FROM (SELECT row_number() OVER (PARTITION BY g ORDER BY id) AS rn FROM br) q WHERE rn <= 0
+----
+0
+
+statement ok
+DELETE FROM br WHERE id IN (SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY g ORDER BY id DESC) AS rn FROM br) q WHERE rn <= 100)
+
+query III
+SELECT g, count(*), max(id) FROM br GROUP BY g ORDER BY g
+----
+0 185 1295
+1 186 1296
+2 186 1297
+4 186 1299
+5 186 1300
+6 185 1294
+NULL 186 1298
+
+statement ok
+DROP TABLE br

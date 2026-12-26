@@ -201,7 +201,7 @@ fn at_args(t: &ast::TableFactor) -> Result<Option<(&ast::Expr, String, String)>>
     if crate::text::object(name) != "pondra_at" {
         return Ok(None);
     }
-    let a = crate::text::args("AT", &args.args).map_err(|_| anyhow!("{SHAPE}"))?;
+    let a = crate::text::own_args("AT", &args.args).map_err(|_| anyhow!("{SHAPE}"))?;
     ensure!(a.given.len() == 1 && a.named.len() == 1 && ["version", "timestamp", "offset"].contains(&a.named[0].0.as_str()), "{SHAPE}");
     Ok(Some((a.given[0], a.named[0].0.clone(), crate::text::print(a.named[0].1))))
 }

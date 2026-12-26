@@ -1,0 +1,111 @@
+# A comparison given to a function of one's own is a comparison, also where its left side has the parameter's name; an argument by name is `=>` or `:=`. Postgres's answers, and DuckDB's of a macro.
+statement ok
+CREATE FUNCTION an_yn(ok BOOLEAN) RETURNS TEXT AS $$ SELECT CASE WHEN ok THEN 'yes' ELSE 'no' END $$
+
+statement ok
+CREATE TABLE an (id INT, ok BOOLEAN, status TEXT CHECK (an_yn(status = 'lost') = 'no'))
+
+statement ok
+INSERT INTO an VALUES (1, true, 'paid'), (2, false, 'open'), (3, NULL, NULL)
+
+query ITTTT
+SELECT id, an_yn(ok = false), an_yn(status = 'paid'), an_yn(ok := false), an_yn(ok => status = 'paid') FROM an ORDER BY id
+----
+1 no yes no yes
+2 yes no no no
+3 no no no no
+
+statement error 42703
+SELECT an_yn(ok = false)
+
+statement error 42883
+SELECT an_yn(good := false)
+
+statement error 23514
+INSERT INTO an VALUES (4, true, 'lost')
+
+statement ok
+CREATE MACRO an_m(ok, other := 1) AS CASE WHEN ok THEN 'yes' ELSE 'no' END || other
+
+statement error 42703
+SELECT id, an_m(ok = false), an_m(status = 'paid', other = 2) FROM an ORDER BY id
+
+query IT
+SELECT id, an_m(status = 'paid', other := 2) FROM an ORDER BY id
+----
+1 yes2
+2 no2
+3 no2
+
+statement ok
+CREATE VIEW an_v AS SELECT id, an_yn(status = 'paid') AS paid FROM an
+
+query IT
+SELECT * FROM an_v ORDER BY id
+----
+1 yes
+2 no
+3 no
+
+statement ok
+CREATE TASK an_t SCHEDULE '1 hour' AS UPDATE an SET ok = an_yn(status = 'paid') = 'yes'
+
+statement ok
+CREATE PROCEDURE an_p(ok BOOLEAN) LANGUAGE sql AS $$ INSERT INTO an VALUES (5, $ok, 'new') $$
+
+statement ok
+CALL an_p(1 = 1)
+
+statement error 42703
+CALL an_p(ok = false)
+
+statement ok
+CALL an_p(ok => false)
+
+query IT
+SELECT id, ok FROM an WHERE id = 5 ORDER BY ok
+----
+5 false
+5 true
+
+statement ok
+CREATE FUNCTION an_table(least INT) RETURNS TABLE (n INT) AS $$ SELECT id FROM an WHERE id >= least $$
+
+query I
+SELECT * FROM an_table(least => 5) ORDER BY 1
+----
+5
+5
+
+statement error 42703
+SELECT * FROM an_table(least = 5) ORDER BY 1
+
+# Pondra's own readers take DuckDB's `header = true`.
+put an.csv
+1,2
+3,4
+
+query II
+SELECT * FROM read_csv('an.csv', header = false) ORDER BY 1
+----
+1 2
+3 4
+
+# A table function's query gives as many columns as its TABLE names (Postgres's 42P13).
+statement ok
+CREATE FUNCTION an_many() RETURNS TABLE (n INT) AS $$ SELECT 1, 2 $$
+
+statement error 42P13
+SELECT * FROM an_many()
+
+statement ok
+CREATE FUNCTION an_few() RETURNS TABLE (n INT, m INT) AS $$ SELECT 1 $$
+
+statement error 42P13
+SELECT * FROM an_few()
+
+statement ok
+CREATE FUNCTION an_all() RETURNS TABLE (n INT) AS $$ SELECT * FROM an $$
+
+statement error 42P13
+SELECT * FROM an_all()
