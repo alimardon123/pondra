@@ -1597,15 +1597,20 @@ pub(crate) fn rows_json(rows: &[datafusion::arrow::array::RecordBatch], n: usize
 /// Pondra's own procedures for a project kept in the workspace (`routines::OwnProcedures`; `capture` is one only to refuse it by name).
 pub const PROCEDURES: crate::routines::OwnProcedure = crate::routines::OwnProcedure {
     names: crate::routines::PROJECT_NAMES,
-    reserved: "plan, apply, status and capture are Pondra's own procedures (CALL apply('files/sales', env => 'prod'))",
+    reserved: "plan, apply, status, capture and approve are Pondra's own procedures (CALL apply('files/sales', env => 'prod'))",
     call: |app, name, args, who, _, _| Box::pin(call(app, name, args, who)),
     start: None,
 };
 
 /// `CALL plan('files/sales', env => 'prod')`, `CALL apply('files/sales', env => 'prod', test => true,
-/// prune => false)`: the plan's lines, or the apply's steps, as rows.
+/// prune => false)`: the plan's lines, or the apply's steps, as rows. `CALL apply(plan => 'id')` applies a plan kept waiting or
+/// approved, and `CALL approve('id', note => '…')` approves one (E3).
 pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast::FunctionArg], who: Who) -> Result<Answer> {
-    let verb = match name.to_ascii_lowercase().rsplit('.').next().unwrap_or_default() {
+    let word = name.to_ascii_lowercase().rsplit('.').next().unwrap_or_default().to_string();
+    if word == "approve" {
+        return call_approve(app, args, who).await;
+    }
+    let verb = match word.as_str() {
         "apply" => Verb::Apply,
         "status" => Verb::Status,
         "capture" => bail!(crate::codes::coded("0A000", "capture writes the project's files: run pondra capture where they are (or POST /capture)")),
@@ -1613,6 +1618,12 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
     };
     let applying = verb == Verb::Apply;
     let a = crate::text::args(name, args)?;
+    if let Some((_, plan)) = a.named.iter().find(|(n, _)| n == "plan") {
+        ensure!(applying && a.given.is_empty() && a.named.len() == 1, crate::codes::coded("22023", format!("{name}(plan => 'id'): a plan kept waiting or approved, named alone (a folder's apply takes env, test, prune and commit)")));
+        let id = text_of(app, plan, &who).await?;
+        let out = ask(app, verb, Ask { plan: Some(id), ..Default::default() }, who).await?;
+        return answer(verb, &out);
+    }
     ensure!(!a.given.is_empty(), crate::codes::coded("22023", format!("{name}: the project's folder in the workspace ('files/sales')")));
     if a.given.len() > 1 || a.named.iter().any(|(n, _)| !["env", "test", "prune", "commit"].contains(&n.as_str())) {
         bail!(crate::codes::coded("22023", format!("{name}('files/sales', env => 'prod'{}): the project's folder in the workspace, then env (and test, prune) by name", if applying { ", test => true" } else { "" })));
@@ -1643,22 +1654,87 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
     ensure!(files.contains_key("pondra.toml"), crate::codes::coded("22023", format!("{folder} holds no pondra.toml: a project's folder (pondra export, or pondra init)")));
     let a = Ask { files, env: v["env"].as_str().map(String::from), commit: v["commit"].as_str().map(String::from), test: v["test"] == true, prune: v["prune"] == true, ..Default::default() };
     let out = ask(app, verb, a, who).await?;
+    answer(verb, &out)
+}
+
+/// What an expression of a CALL is, as text (`plan => 'id'`, `'id'`): evaluated here, as the caller.
+async fn text_of(app: &App, e: &datafusion::sql::sqlparser::ast::Expr, who: &Who) -> Result<String> {
+    let rows = app.query(&format!("SELECT CAST(({}) AS VARCHAR) AS v", crate::text::print(e)), None, &who.scope).await?;
+    Ok(rows_json(&rows, 1)?.into_iter().next().and_then(|v| v["v"].as_str().map(String::from)).unwrap_or_default())
+}
+
+/// The rows a CALL answers: the plan's lines, or the apply's steps. An apply's rows say whether it `applied` or is `waiting`, and
+/// which plan they are (`plan`), so a waiting answer and an applied one read alike.
+fn answer(verb: Verb, out: &Value) -> Result<Answer> {
     // (what a refusal is, as a row: the refused lines of a plan or a status)
     let refusals = |k: &str| out[k]["refused"].as_array().into_iter().flatten().map(|r| j!({"mark": "!", "change": "refuse", "state": "refused", "kind": "refused", "name": "", "what": r})).collect::<Vec<Value>>();
-    let steps: Vec<Value> = match verb {
+    let mut steps: Vec<Value> = match verb {
         Verb::Apply => out["steps"].as_array().cloned().unwrap_or_default(),
         Verb::Status => out["status"]["lines"].as_array().into_iter().flatten().cloned().chain(refusals("status")).collect(),
         _ => out["plan"]["steps"].as_array().into_iter().flatten().cloned().chain(refusals("plan")).collect(),
     };
+    let state = if out.get("waiting").is_some() { "waiting" } else { "applied" };
+    let plan = out["waiting"].as_str().or(out["plan"].as_str()).unwrap_or_default().to_string();
+    if verb == Verb::Apply {
+        for s in steps.iter_mut() {
+            s["state"] = j!(state);
+            s["plan"] = j!(plan);
+        }
+    }
     use datafusion::arrow::array::{ArrayRef, StringArray};
     use std::sync::Arc;
     let col = |k: &str| Arc::new(steps.iter().map(|s| s[k].as_str().map(String::from)).collect::<StringArray>()) as ArrayRef;
     let cols: &[&str] = match verb {
         Verb::Status => &["state", "mark", "kind", "name", "what", "who", "at"],
+        Verb::Apply => &["mark", "change", "kind", "name", "what", "state", "plan"],
         _ => &["mark", "change", "kind", "name", "what"],
     };
     let batch = datafusion::arrow::array::RecordBatch::try_from_iter(cols.iter().map(|c| (*c, col(c))))?;
     Ok(Answer::rows(vec![batch]))
+}
+
+/// The body of `POST /approve`: the plan's id, and a note for the record.
+#[derive(Deserialize)]
+pub struct ApproveBody {
+    pub plan: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `CALL approve('id', note => '…')`: an approver accepts a plan that waits (E3, A5). Its row: the plan, and whether it was
+/// approved now (`approved`) or was approved already (`unchanged`).
+async fn call_approve(app: &App, args: &[datafusion::sql::sqlparser::ast::FunctionArg], who: Who) -> Result<Answer> {
+    let a = crate::text::args("approve", args)?;
+    ensure!(a.given.len() == 1 && a.named.iter().all(|(n, _)| n == "note"), crate::codes::coded("22023", "approve('<plan>', note => '…'): the plan's id, as an apply that waits names it"));
+    let id = text_of(app, a.given[0], &who).await?;
+    let note = match a.named.iter().find(|(n, _)| n == "note") {
+        Some((_, e)) => Some(text_of(app, e, &who).await?),
+        None => None,
+    };
+    let out = approve(app, &id, note, who).await?;
+    use datafusion::arrow::array::{ArrayRef, StringArray};
+    use std::sync::Arc;
+    let state = if out["unchanged"] == true { "unchanged" } else { "approved" };
+    let cols = [("plan", id), ("state", state.to_string()), ("by", out["by"].as_str().unwrap_or_default().to_string())];
+    let batch = datafusion::arrow::array::RecordBatch::try_from_iter(cols.into_iter().map(|(c, v)| (c, Arc::new(StringArray::from(vec![v])) as ArrayRef)))?;
+    Ok(Answer::rows(vec![batch]))
+}
+
+/// Approves a plan kept waiting (E3, A5), for `CALL approve` and `POST /approve`. The approver needs APPROVE on this database
+/// (`GRANT APPROVE ON DATABASE prod TO leads`), or runs the nodes, or the lake is open: a superuser without it is refused, as
+/// `authorize` refuses one on a protected database. The leader decides (`applies::keep`); the line it leaves is class `role`.
+pub async fn approve(app: &App, id: &str, note: Option<String>, who: Who) -> Result<Value> {
+    let db = crate::ddl::lake_name(&app.lake);
+    ensure!(who.scope.approves() || who.scope.operator() || app.open().await, crate::codes::coded("42501", format!("permission denied: approving a plan needs APPROVE (GRANT APPROVE ON DATABASE {db} TO …)")));
+    let by = crate::auth::Principal { role: crate::auth::Role::Admin, scope: held(), ..who.asker() }.asking();
+    let body = crate::ddl::Ddl::Apply { claim: false, after: 0, record: json(&j!({"approve": {"id": id, "note": note}})) };
+    let out = crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![body]), None, false, &by).await;
+    let (outcome, message) = match &out {
+        Ok(_) => ("ok", None),
+        Err(e) => ("failed", Some(format!("{e:#}"))),
+    };
+    crate::audit::approved(app, &by, id, outcome, message);
+    out
 }
 
 #[cfg(test)]

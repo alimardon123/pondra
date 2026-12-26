@@ -44,8 +44,8 @@ pub enum Action {
 /// built after 1.0): a secret's REVEAL beside its USAGE (USAGE lends it to a connection, REVEAL shows its value: C22), and
 /// a role's RUN AS (a pipeline or job works as that role: C26). From the team workflow design
 /// (designs/team-workflow-design.md, approved 12-07, built after the redesign): a database's APPROVE apart from its APPLY
-/// (who approves a plan isn't who applies it: W1), and PLAN, a user who may only plan against it (X8). Each comes as a
-/// variant here, so no kind may take their words as its own (`RESERVED`).
+/// (who approves a plan isn't who applies it: W1: APPROVE is `Approve` here, E3), and PLAN, a user who may only plan against it
+/// (X8). Each comes as a variant here, or as a word no kind may take (`RESERVED`).
 #[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub enum Privilege {
     Select,
@@ -55,6 +55,7 @@ pub enum Privilege {
     Usage,
     Clone,
     Apply,
+    Approve,
     Of(std::sync::Arc<str>), // (an extension kind's own, in lower case)
 }
 
@@ -62,8 +63,8 @@ impl Privilege {
     /// A table's privileges: what `ALL` gives on one, and those a filter on rows may hold.
     pub const TABLE: [Privilege; 4] = [Privilege::Select, Privilege::Insert, Privilege::Update, Privilege::Delete];
 
-    /// The words kept for the core's privileges to come (APPROVE and PLAN on a database, REVEAL on a secret, RUN AS on a
-    /// role): no kind's own.
+    /// The words kept for the core's privileges (APPROVE is `Approve` now; PLAN on a database, REVEAL on a secret, RUN AS on a
+    /// role come): no kind's own.
     pub const RESERVED: [&'static str; 5] = ["approve", "plan", "reveal", "run", "run as"];
 
     /// The privilege a word names, in any case: a core one, else an extension kind's own.
@@ -76,6 +77,7 @@ impl Privilege {
             "usage" => Privilege::Usage,
             "clone" => Privilege::Clone,
             "apply" => Privilege::Apply,
+            "approve" => Privilege::Approve,
             other => Privilege::Of(other.into()),
         }
     }
@@ -90,6 +92,7 @@ impl Privilege {
             Privilege::Usage => "usage",
             Privilege::Clone => "clone",
             Privilege::Apply => "apply",
+            Privilege::Approve => "approve",
             Privilege::Of(w) => w,
         }
     }
@@ -817,6 +820,9 @@ impl Scope {
     /// Is it a user granted APPLY on this database (`apply::applier`)? A whole scope applies by its role instead: false.
     pub fn applies(&self) -> bool { self.access.as_ref().is_some_and(|a| a.applies()) }
 
+    /// Is it a user granted APPROVE on this database (E3: `apply::approve`)? A whole scope approves by its role instead: false.
+    pub fn approves(&self) -> bool { self.access.as_ref().is_some_and(|a| a.approves()) }
+
     /// Is it shown routines' code, tasks' statements and views' queries (S27): a token, a superuser, an open node,
     /// and a user who could hold them anyway (APPLY deploys them, CLONE ON DATABASE copies them into a branch it
     /// owns)? A user granted some tables is shown their names and parameters only.
@@ -1011,7 +1017,7 @@ mod tests {
     /// no core privilege names is an extension kind's own.
     #[test]
     fn a_privilege_is_kept_as_its_word() {
-        for p in [Privilege::Select, Privilege::Insert, Privilege::Update, Privilege::Delete, Privilege::Usage, Privilege::Clone, Privilege::Apply] {
+        for p in [Privilege::Select, Privilege::Insert, Privilege::Update, Privilege::Delete, Privilege::Usage, Privilege::Clone, Privilege::Apply, Privilege::Approve] {
             assert_eq!(Privilege::of(p.word()), p);
             assert_eq!(Privilege::of(&p.to_string()), p, "in any case");
             assert_eq!(serde_json::to_string(&p).unwrap(), format!("\"{}\"", p.word()));

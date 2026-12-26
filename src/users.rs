@@ -186,7 +186,7 @@ pub struct Grant {
 
 impl Grant {
     /// CLONE and APPLY are the database's own (`ON DATABASE`, ADR-058), not every table's.
-    pub fn of_database(&self) -> bool { matches!(self.privilege, Privilege::Clone | Privilege::Apply) }
+    pub fn of_database(&self) -> bool { matches!(self.privilege, Privilege::Clone | Privilege::Apply | Privilege::Approve) }
 
     /// The columns `gone` leave this grant's list (SELECT on some columns; a grant of the whole table has none, so not
     /// this). False when no column is left: the grant goes.
@@ -710,7 +710,8 @@ fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Change> {
     ensure!(privileges.iter().all(|p| (*p == Privilege::Usage) == usage), "{}", if usage { "a secret's privilege is USAGE" } else { "USAGE is a secret's" });
     ensure!(!privileges.contains(&Privilege::Clone) || database.is_some() || matches!(on, On::Schema(_)), "CLONE is a database's or a schema's: GRANT CLONE ON DATABASE prod | SCHEMA sales TO r");
     ensure!(!privileges.contains(&Privilege::Apply) || database.is_some(), "APPLY is a database's: GRANT APPLY ON DATABASE prod TO ci");
-    ensure!(database.is_none() || privileges.iter().all(|p| matches!(p, Privilege::Clone | Privilege::Apply)), "ON DATABASE is for CLONE and APPLY alone: a database's tables are ON ALL TABLES");
+    ensure!(!privileges.contains(&Privilege::Approve) || database.is_some(), "APPROVE is a database's: GRANT APPROVE ON DATABASE prod TO leads");
+    ensure!(database.is_none() || privileges.iter().all(|p| matches!(p, Privilege::Clone | Privilege::Apply | Privilege::Approve)), "ON DATABASE is for CLONE, APPLY and APPROVE alone: a database's tables are ON ALL TABLES");
     w.expect(to)?;
     role_word(w);
     let who = w.names()?.iter().map(|n| plain(n)).collect::<Result<Vec<_>>>()?;
@@ -1790,6 +1791,8 @@ impl Access {
     pub fn clones_of(&self, db: &str) -> bool { self.grants.iter().any(|g| g.privilege == Privilege::Clone && g.on == On::Database(db.to_string())) }
     /// Whether this user may apply to this database (GRANT APPLY ON DATABASE, ADR-058): `apply::ask`.
     pub fn applies(&self) -> bool { self.grants.iter().any(|g| g.privilege == Privilege::Apply && g.on == On::Lake) }
+    /// Whether this user may approve a plan of this database (GRANT APPROVE ON DATABASE, E3): `apply::approve`.
+    pub fn approves(&self) -> bool { self.grants.iter().any(|g| g.privilege == Privilege::Approve && g.on == On::Lake) }
     fn writes(&self) -> bool { self.grants.iter().any(|g| matches!(g.privilege, Privilege::Insert | Privilege::Update | Privilege::Delete)) }
 }
 
@@ -2347,6 +2350,27 @@ mod tests {
             lake.cat.close().await?;
             let _ = std::fs::remove_dir_all(&dir);
         }
+        Ok(())
+    }
+
+    /// APPROVE is a database's right, as APPLY is (E3, r): granted ON DATABASE only, and a user who holds it alone approves a
+    /// plan and reads no table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approve_is_a_database_right_that_reads_no_rows() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-approve-{}", uuid::Uuid::new_v4()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        crate::write::create_table(&lake, "t", r#"{"columns": [["a", "Int64"]]}"#).await?;
+        apply(&lake, Change::Create { name: "ann".into(), login: true, if_not_exists: false, verifier: None, superuser: false, limits: Limits::default() }).await?;
+        // (the words are checked where a GRANT is written: a table's APPROVE is no statement)
+        assert!(!matches!(crate::write::parse("GRANT APPROVE ON TABLE t TO ann"), Some(crate::write::Stmt::Ddl(_))), "APPROVE is a database's: ON DATABASE, not a table's");
+        assert!(matches!(crate::write::parse("GRANT APPROVE ON DATABASE prod TO leads"), Some(crate::write::Stmt::Ddl(_))), "and ON DATABASE is a grant");
+        let here = crate::ddl::lake_name(&lake);
+        apply(&lake, Change::Grant { privileges: vec!["approve".into()], on: On::Lake, columns: vec![], to: vec!["ann".into()], database: Some(here), rows: None }).await?;
+        let ann = principal(&lake, "ann").await?;
+        assert!(ann.scope.approves(), "the grant is APPROVE on the database");
+        assert!(ann.scope.holds(&crate::rights::Privilege::Select, "t", false).is_none(), "APPROVE alone reads no rows");
+        lake.cat.close().await?;
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 

@@ -726,6 +726,11 @@ pub fn shared(app: &App, recipient: &str, from: Option<std::net::SocketAddr>, wh
 }
 
 /// A line, as `by` did it (none: the node).
+/// The line an approval writes (E3, A5): class `role`, the plan's id and who approved it (`apply::approve`), whichever door asked.
+pub(crate) fn approved(app: &App, by: &Principal, plan: &str, outcome: &'static str, message: Option<String>) {
+    log(app, Some(by), "role", format!("APPROVE PLAN {plan}"), outcome, message, None);
+}
+
 fn log(app: &App, by: Option<&Principal>, class: &'static str, statement: String, outcome: &'static str, message: Option<String>, ms: Option<i64>) {
     let user = by.map_or(String::new(), |p| p.name.clone());
     let (door, from) = by.map_or(("node", None), |p| (p.door, p.from.map(|a| a.to_string())));

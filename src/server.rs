@@ -46,6 +46,7 @@ pub fn router(app: App) -> Router {
         .route("/whoami", get(whoami))
         .route("/plan", post(apply))
         .route("/apply", post(apply))
+        .route("/approve", post(approve))
         .route("/test", post(apply))
         .route("/status", post(apply))
         .route("/capture", post(apply))
@@ -656,6 +657,12 @@ async fn secret(State(app): State<App>, who: Option<axum::Extension<crate::auth:
     let who = signed_of(who);
     let credential = crate::auth::Credential::of_headers(&headers);
     Ok(Json(j!(crate::auth::lent_secret(&app.lake, credential.token(), &name, &who.scope).await?)))
+}
+
+/// `POST /approve {"plan": id, "note": …}`: an approver accepts a plan that waits for one (`apply::approve`, E3).
+async fn approve(State(app): State<App>, role: axum::Extension<crate::auth::Role>, who: axum::Extension<crate::auth::Principal>, headers: axum::http::HeaderMap, Json(body): Json<crate::apply::ApproveBody>) -> Result<Json<Value>, E> {
+    let who = crate::statement::Who::signed(who.0, role.0, crate::statement::owner(&app.lake, &app.auth, &headers));
+    Ok(Json(crate::apply::approve(&app, &body.plan, body.note, who).await?))
 }
 
 /// `POST /plan`, `/apply`, `/test`, `/status`, `/capture`: a project's files planned here, applied, its tests run,
