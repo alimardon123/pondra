@@ -5,9 +5,10 @@
 //! SELECT's expression (`placed`). And two in an aggregate's call: `every`, Postgres's name for `bool_and`, and a number in
 //! its own ORDER BY, which is a constant there and no position (`string_agg(name, ',' ORDER BY 1)` was in the order of the
 //! table's first column). And a cast to `VARCHAR(n)` or `CHAR(n)`, which cuts its text to `n` characters, and one to a
-//! `TIMESTAMP(p)` or a `TIME(p)`, which rounds its moment to `p` digits past the second.
+//! `TIMESTAMP(p)` or a `TIME(p)`, which rounds its moment to `p` digits past the second. And a DISTINCT ON by an item's place
+//! (`distinct_by_places`).
 use anyhow::Result;
-use datafusion::sql::sqlparser::ast::{DataType, Distinct, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident, ObjectName, OrderBy, OrderByKind, Query, SelectItem, SetExpr, Statement, TimezoneInfo, TypedString, UnaryOperator, Value, ValueWithSpan, Visitor, VisitorMut};
+use datafusion::sql::sqlparser::ast::{DataType, Distinct, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident, ObjectName, OrderBy, OrderByExpr, OrderByKind, Query, Select, SelectItem, SetExpr, Statement, TimezoneInfo, TypedString, UnaryOperator, Value, ValueWithSpan, Visitor, VisitorMut};
 use regex::Regex;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
@@ -17,7 +18,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
     crate::passes::Pass {
         name: "meant.forms",
         order: 32,
-        words: vec!["array", "row", "group", "order", "every", "varchar", "nvarchar", "char", "character", "timestamp", "timestamptz", "timestamp_s", "timestamp_ms", "time", "generate_series"],
+        words: vec!["array", "row", "group", "order", "distinct", "every", "varchar", "nvarchar", "char", "character", "timestamp", "timestamptz", "timestamp_s", "timestamp_ms", "time", "generate_series"],
         // (a row compared, with a row or a query on the other side, and one that `IS NULL`)
         marks: vec![&[")", "="], &[")", "<"], &[")", ">"], &[")", "!"], &[")", "is"], &[")", "in"], &[")", "not"], &[")", "between"]],
         literals: false,
@@ -54,7 +55,14 @@ fn wants(sql: &str) -> bool {
     // (`(a, b) IS NULL`: a test after a parenthesis, and a parenthesis that no call opens)
     static NULL: crate::text::Look = crate::text::Look::new(&["null"], || Regex::new(r"(?i)\)\s*is\s+(?:not\s+)?null\b").expect("a regex"));
     static OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)(?:^|(?-i:[^\w"\s])|\b(?:select|distinct|where|and|or|not|on|when|having|then|else|by))\s*\("#).expect("a regex"));
-    FORMS.is_match(sql) || (NULL.is_match(sql) && OPEN.is_match(sql))
+    on_a_place(sql) || FORMS.is_match(sql) || (NULL.is_match(sql) && OPEN.is_match(sql))
+}
+
+/// Whether `sql` may hold a DISTINCT ON by an item's place, `DISTINCT ON (1) a, b`: this module's look, and `friendly`'s, whose
+/// pass writes a star before the place out.
+pub(crate) fn on_a_place(sql: &str) -> bool {
+    static ON: crate::text::Look = crate::text::Look::new(&["distinct"], || crate::text::look(r"(?i)\bdistinct\s+on\s*\((?:(?s-i:.)*,)?\s*-?\s*\d+\s*[,)]"));
+    ON.is_match(sql)
 }
 
 pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "meant.rewrite", order: 55, looks: &["meant.forms"], run: tree } }
@@ -72,7 +80,8 @@ fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statemen
 /// `ORDER BY 2` where a grouped SELECT's second item is an expression with no name (`upper(city)` of `GROUP BY city`,
 /// `round(avg(x), 2)`): DataFusion looks for it among the groups and refuses, so the item is named as it is written, and the key
 /// reads that name. An item that is a column, an aggregate alone, named or a group itself is found, and is left as it is. A
-/// DISTINCT ON's keys are held to its ORDER BY's as they are written, so there the expression is written in the place of both.
+/// DISTINCT ON's keys are held to its ORDER BY's as they are written, so there the expression is written in the place of both
+/// (`distinct_by_places`, `ordered_as_written`).
 struct Placed(bool);
 
 impl VisitorMut for Placed {
@@ -108,17 +117,17 @@ impl VisitorMut for Placed {
         ControlFlow::Continue(())
     }
 
+    fn post_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
+        distinct_by_places(s).map_or_else(ControlFlow::Break, |changed| {
+            self.0 |= changed;
+            ControlFlow::Continue(())
+        })
+    }
+
     fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<anyhow::Error> {
         let (SetExpr::Select(s), Some(OrderBy { kind: OrderByKind::Expressions(keys), .. })) = (&mut *q.body, &mut q.order_by) else { return ControlFlow::Continue(()) };
-        if let Some(Distinct::On(on)) = &mut s.distinct {
-            // (an ORDER BY's position of a column or of a named item is found; written out, its name might be another item's)
-            let found = |i: &SelectItem| matches!(i, SelectItem::ExprWithAlias { .. } | SelectItem::UnnamedExpr(Expr::Identifier(_) | Expr::CompoundIdentifier(_)));
-            for (k, order) in on.iter_mut().map(|k| (k, false)).chain(keys.iter_mut().map(|k| (&mut k.expr, true))) {
-                let Some(item) = place(k).and_then(|at| item(&s.projection, at)).filter(|i| !(order && found(i))) else { continue };
-                let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = item else { continue };
-                *k = e.clone();
-                self.0 = true;
-            }
+        if let Some(Distinct::On(_)) = &s.distinct {
+            self.0 |= ordered_as_written(&s.projection, keys);
             return ControlFlow::Continue(());
         }
         // (a signed whole number is a position too, and none is one a select list has: Postgres refuses it, where DataFusion took it as a constant)
@@ -235,12 +244,57 @@ fn rounded_so(e: &Expr, to: &DataType) -> bool {
     typed(to) && crate::text::object(&f.name) == ROUNDED && last(&places.to_string())
 }
 
-/// The item at `at`, where each before it is one column: no `*`, no DuckDB's COLUMNS(…).
-fn item(items: &[SelectItem], at: usize) -> Option<&SelectItem> {
-    let one = |i: &SelectItem| match i {
+/// Each key of a DISTINCT ON that is an item's place, as the item's expression. DataFusion read it as the number, the same for
+/// every row, and gave one of them all: `SELECT DISTINCT ON (1) city, day FROM t`. A place behind a star is left, until
+/// `friendly` has written the star out; one that no list has is refused, as Postgres refuses it.
+pub(crate) fn distinct_by_places(s: &mut Select) -> Result<bool> {
+    let Some(Distinct::On(on)) = &mut s.distinct else { return Ok(false) };
+    let mut changed = false;
+    for k in on {
+        let at = place(k);
+        let none = match &*k {
+            Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) if n == "0" => Some(n.clone()),
+            _ => negative(k).map(|n| format!("-{n}")).or_else(|| at.filter(|at| *at >= s.projection.len() && s.projection.iter().all(one)).map(|at| (at + 1).to_string())),
+        };
+        if let Some(n) = none {
+            anyhow::bail!(crate::codes::coded("42P10", format!("DISTINCT ON position {n} is not in select list")));
+        }
+        if let Some(SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = at.and_then(|at| item(&s.projection, at)) {
+            // (an item that is a number itself, in parentheses: no place)
+            *k = if place(e).is_some() { Expr::Nested(Box::new(e.clone())) } else { e.clone() };
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// Whether a DISTINCT ON has a key by a place behind a star (`distinct_by_places` left it).
+pub(crate) fn behind_a_star(s: &Select) -> bool { matches!(&s.distinct, Some(Distinct::On(on)) if on.iter().any(|k| place(k).is_some())) }
+
+/// The same for `keys`, the ORDER BY of a DISTINCT ON over `items`: a place of a column or of a named item is found (written out,
+/// its name might be another item's), and any other is its item's expression.
+pub(crate) fn ordered_as_written(items: &[SelectItem], keys: &mut [OrderByExpr]) -> bool {
+    let mut changed = false;
+    for k in keys {
+        let Some(SelectItem::UnnamedExpr(e)) = place(&k.expr).and_then(|at| item(items, at)) else { continue };
+        if !matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            k.expr = e.clone();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Whether an item is one column: no `*`, no DuckDB's COLUMNS(…).
+fn one(i: &SelectItem) -> bool {
+    match i {
         SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => !holds(e, &|f| crate::text::object(&f.name) == "columns"),
         _ => false,
-    };
+    }
+}
+
+/// The item at `at`, where each before it is one column.
+fn item(items: &[SelectItem], at: usize) -> Option<&SelectItem> {
     items.get(..=at).filter(|items| items.iter().all(one))?.last()
 }
 
@@ -347,6 +401,8 @@ mod tests {
             "SELECT string_agg(s, ',' ORDER BY 1) FROM t",
             "SELECT array_agg(s ORDER BY s, 2 DESC NULLS LAST, lower(u)) FROM t",
             "SELECT generate_series(1, 3) AS g",
+            "SELECT DISTINCT ON (1) a, b FROM t",
+            "SELECT distinct on(f(a, 3), 2) * FROM t",
         ] {
             assert!(wants(sql), "{sql}");
         }
