@@ -671,6 +671,14 @@ impl Reading {
             Some(_) => crate::answer::dtype(table_types.get(name)?).ok()?,
         }))).collect()
     }
+
+    /// The column of the CSV file `p` whose value `e` refuses, if the file's reader read it straight as the time or the boolean its sample gave.
+    fn straight(&self, p: &Piece, e: &anyhow::Error) -> Option<String> {
+        let column = &crate::codes::find::<Unread>(e)?.column;
+        let (_, inferred) = self.given.iter().find(|(c, _)| c == column).filter(|_| p.reader.as_ref().is_some_and(|(format, _)| format == "csv"))?;
+        let read = matches!(inferred, DataType::Timestamp(..) | DataType::Boolean) && !self.types.iter().any(|(c, _)| c == column);
+        read.then(|| column.clone())
+    }
 }
 
 impl Loading<'_> {
@@ -701,42 +709,57 @@ impl Loading<'_> {
 
     /// `p`'s rows as one bulk INSERT, and its answer: None when it was loaded meanwhile.
     async fn alone(&self, p: &Piece) -> Result<Option<serde_json::Value>> {
-        let (app, lake, table, scope) = (self.app, &self.app.lake, self.table, &self.by.scope);
-        let df = crate::engine::sql(&crate::query::session_for(lake, &p.query, "", None, scope).await?, &p.query).await?;
-        let Reading { names, types, given } = self.reading(p, df.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect(), false)?;
-        if names.is_empty() {
+        let df = crate::engine::sql(&crate::query::session_for(&self.app.lake, &p.query, "", None, &self.by.scope).await?, &p.query).await?;
+        let given = df.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
+        let mut read = self.reading(p, given, false)?;
+        if read.names.is_empty() {
             // (a file with no rows: an empty one, or of blank lines, reads no columns; nothing is written or recorded for it. A JSON
             // file whose first rows are all `{}` has rows, though none names a column yet: it goes on with the table's)
             return Ok(Some(self.answer(p, 0)));
         }
+        loop {
+            match self.inserted(p, &read).await {
+                Ok(out) => return Ok(out["rows"].as_u64().map(|rows| self.answer(p, rows))),
+                // (a time or a boolean past the sample, written as only INSERT's cast reads it, `10:00 PM` or `t`: its column is read as
+                // text, as it is where the sample has such a value)
+                Err(e) => match read.straight(p, &e) {
+                    Some(column) => read.types.push((column, "VARCHAR".to_string())),
+                    None => return Err(self.refused(p, &read, e).await),
+                },
+            }
+        }
+    }
+
+    /// What the bulk INSERT of `p`'s rows says, read as `read` has them.
+    async fn inserted(&self, p: &Piece, read: &Reading) -> Result<serde_json::Value> {
         let query = match &p.reader {
-            Some((format, reader)) if !types.is_empty() => crate::routines::expand(lake, &reader_query(format, &[&p.url], reader, &types), scope).await?,
+            Some((format, reader)) if !read.types.is_empty() => crate::routines::expand(&self.app.lake, &reader_query(format, &[&p.url], reader, &read.types), &self.by.scope).await?,
             _ => p.query.clone(),
         };
+        let insert = crate::write::on_node_as(self.app, Stmt::InsertInto(self.table.to_string(), read.names.clone(), query), Some(self.job(p)), owner(), self.by);
+        crate::log::placed_as(self.placed(), insert).await
+    }
+
+    /// The INSERT's error `e`, with where the value it refuses stands in `p`.
+    async fn refused(&self, p: &Piece, read: &Reading, e: anyhow::Error) -> anyhow::Error {
+        let (lake, scope) = (&self.app.lake, &self.by.scope);
         // (the columns whose texts INSERT's cast reads, each with its table column's type)
-        let texts: Vec<(usize, DataType)> = given.iter().zip(&names).enumerate().filter_map(|(i, ((c, inferred), name))| {
-            let text = types.iter().find(|(n, _)| n == c).map_or(inferred.is_string(), |(_, t)| t == "VARCHAR");
+        let texts: Vec<(usize, DataType)> = read.given.iter().zip(&read.names).enumerate().filter_map(|(i, ((c, inferred), name))| {
+            let text = read.types.iter().find(|(n, _)| n == c).map_or(inferred.is_string(), |(_, t)| t == "VARCHAR");
             let to = crate::answer::dtype(self.table_types.get(name)?).ok()?;
             (text && !to.is_string()).then_some((i, to))
         }).collect();
-        let insert = crate::write::on_node_as(app, Stmt::InsertInto(table.to_string(), names, query.clone()), Some(self.job(p)), owner(), self.by);
-        let out = match crate::log::placed_as(self.placed(), insert).await {
-            Ok(out) => out,
-            Err(e) => {
-                let dialect = match &p.shaped {
-                    Some(spec) if crate::codes::of(&e).starts_with("22") => shown_dialect(lake, spec, scope).await, // (a value refused)
-                    _ => p.dialect.clone(),
-                };
-                return Err(match refused_text(&e, &texts) {
-                    Some(cell) => {
-                        let place = place_of(lake, &p.url, dialect, Some(cell), scope).await;
-                        crate::codes::coded(crate::codes::of(&e), format!("{} ({place})", crate::codes::words(&e)))
-                    }
-                    None => refused_at(lake, &p.url, dialect, &given, e, scope).await,
-                });
-            }
+        let dialect = match &p.shaped {
+            Some(spec) if crate::codes::of(&e).starts_with("22") => shown_dialect(lake, spec, scope).await, // (a value refused)
+            _ => p.dialect.clone(),
         };
-        Ok(out["rows"].as_u64().map(|rows| self.answer(p, rows)))
+        match refused_text(&e, &texts) {
+            Some(cell) => {
+                let place = place_of(lake, &p.url, dialect, Some(cell), scope).await;
+                crate::codes::coded(crate::codes::of(&e), format!("{} ({place})", crate::codes::words(&e)))
+            }
+            None => refused_at(lake, &p.url, dialect, &read.given, e, scope).await,
+        }
     }
 
     /// Those of `files`, from the first on, that `together` can load at once: small ones, two or more, that read alike.
