@@ -90,6 +90,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           or_ranges.rs (an OR of ranges of one column that meet as one range: invariant 438);
           proven.rs (what the files' least and greatest values prove isn't read: a condition every row meets, a count or a max: invariant 637);
           in_turn.rs (a filter's conditions in turn, each on the rows the ones before it kept: invariant 480);
+          per_value.rs (what reads one DATE or whole number alone, worked out once for each value);
           zeros_in.rs (a float IN list's zero, a CASE's and NULLIF's, answer as `=` does: invariant 448); round 35 served.rs (a lake's store over HTTP:
           pondra://host:port, ADR-072 §8, invariant 299); replace.rs (CREATE OR REPLACE TABLE: a staged table filled, then put
           in the old one's place in one commit: invariant 425); round 36 statement.rs (one statement's

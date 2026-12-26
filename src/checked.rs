@@ -81,9 +81,10 @@ pub(crate) fn physical(session: &dyn datafusion::catalog::Session, e: Expr, sche
 /// DataFusion's negation wraps round to itself), over `schema`'s rows. Where DataFusion proved `e` never NULL and can't
 /// prove the checked one (a CASE's proof sees through a `NegativeExpr` only: `CASE WHEN x IS NOT NULL THEN -x ELSE 0
 /// END`), the checked one is `Proven`. And each AND's and OR's parts are worked out on the rows the others leave, where one may
-/// fail (`undecided::in_turn`; `keeps`: only the rows `e` is true on count).
+/// fail (`undecided::in_turn`; `keeps`: only the rows `e` is true on count). What reads one DATE or whole number alone is worked
+/// out once for each of its values (`per_value`).
 fn checked(e: &Arc<dyn PhysicalExpr>, schema: &Schema, keeps: bool) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
-    let t = arithmetic_checked(e)?.transform_data(|e| crate::undecided::in_turn(e, schema, keeps))?;
+    let t = arithmetic_checked(e)?.transform_data(|e| crate::per_value::once(e, schema))?.transform_data(|e| crate::undecided::in_turn(e, schema, keeps))?;
     if t.transformed && !e.nullable(schema)? && t.data.nullable(schema)? {
         return Ok(Transformed::yes(Arc::new(Proven(t.data))));
     }
@@ -107,7 +108,7 @@ fn arithmetic_checked(e: &Arc<dyn PhysicalExpr>) -> Result<Transformed<Arc<dyn P
 /// (22003, arrow's checked kernel says which), and every other value is negated as fast as before. A constant's
 /// negation is checked already. Its bounds, statistics and ordering are the `NegativeExpr`'s.
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct Negated(NegativeExpr);
+pub(crate) struct Negated(NegativeExpr);
 
 impl std::fmt::Display for Negated {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -230,7 +231,7 @@ impl PhysicalExpr for Proven {
 /// a wrapping one's time (a `Result` a value). Only where one overflowed (or a value under a NULL did) do they decide.
 /// Its bounds, statistics and orderings are the `BinaryExpr`'s, which other rules read.
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct Fast(BinaryExpr);
+pub(crate) struct Fast(BinaryExpr);
 
 impl std::fmt::Display for Fast {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
