@@ -28,7 +28,22 @@ A quarter of all the CPU of TPC-H read from the files of such tables was ZSTD un
 
 ## What it gives
 
-NUMBERS
+Four cores, SF1, files DuckDB wrote (Snappy), each program in turns with the one before it, the same answers.
+
+| | before | with it |
+|---|---:|---:|
+| TPC-H's 22 queries from the lake's files, nothing held in memory | 2,323 ms | 1,700 ms |
+| the same, the geometric mean of the ratios (from 0.48, q17, to 1.02, q16) | 1 | 0.721 |
+| TPC-DS's 99 queries, the same way | 8,901 ms | 8,619 ms |
+| the same, the geometric mean | 1 | 0.955 |
+| one order by its key, `SELECT *` | 18.9 ms | 14.4 ms |
+| 50 rows here and there, one column | 75 ms | 30 ms |
+| `lineitem` loaded into a folder | 1,042 ms, 3.70 CPU-s | 909 ms, 3.19 CPU-s |
+| `orders`, `partsupp`, `customer`, `part` | 350, 279, 111, 79 ms | 306, 257, 103, 75 ms |
+| the most memory `lineitem`'s load takes | 554 MB | 546 MB |
+| TPC-H's files | 235 MB | 225 MB |
+
+The load is quicker because ZSTD is handed a third of the bytes. DuckDB and PyArrow read the files and find the source's rows.
 
 ## What was weighed
 
