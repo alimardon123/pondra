@@ -432,7 +432,8 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     let bare = match crate::brackets::wanted(crate::text::shape(sql).as_str()) {
         true => crate::brackets::off(&mut stmts),
         false if crate::passes::checked() => {
-            anyhow::ensure!(!crate::brackets::off(&mut stmts.clone()), "brackets: a text whose shape has no name in brackets was written without them: {sql}");
+            // (the fallback dialect's hooks put brackets of their own round the parts of a list comprehension)
+            anyhow::ensure!(crate::parsed::generic(sql).is_err() || !crate::brackets::off(&mut stmts.clone()), "brackets: a text whose shape has no name in brackets was written without them: {sql}");
             false
         }
         false => false,
@@ -442,7 +443,7 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     let text = keyed.then(|| crate::text::text(&stmts));
     let folded = crate::folded::read(text.as_deref().unwrap_or(sql), &mut stmts) || keyed; // (a name without quotes in lower case, before a pass compares it)
     // (a tree only the fallback dialect read, or the FROM-first reading: printed, as nothing after the front reads the text)
-    let read_apart = crate::parsed::refuses(sql);
+    let read_apart = crate::parsed::refuses(sql) || crate::dialect::tests_null(crate::text::shape(sql).as_str());
     // (a table read at a moment that only the fallback's hook `at` read, `t AT /*…*/ (VERSION => 3)`: expanded, as written)
     let expands = expands || (read_apart && crate::past_names::read_at(&stmts));
     // (a view's `sum(x) AS MEASURE revenue`, which the fallback dialect reads as an alias, ADR-065 §3: `measures::passes`)

@@ -157,6 +157,20 @@ pub const NAMES: &[&str] = &[
     "num_nonnulls",
 ];
 
+/// The units of an interval: as `INTERVAL (n) UNIT` names each, DuckDB's function of a number of them, and one of them as an
+/// INTERVAL's text (`to_quarters` is one of `duck_dates`).
+const UNITS: [(&str, &str, &str); 13] = [
+    ("year", "to_years", "1 year"), ("quarter", "", "3 months"), ("month", "to_months", "1 month"), ("week", "to_weeks", "1 week"), ("day", "to_days", "1 day"),
+    ("hour", "to_hours", "1 hour"), ("minute", "to_minutes", "1 minute"), ("second", "to_seconds", "1 second"), ("millisecond", "to_milliseconds", "1 millisecond"),
+    ("microsecond", "to_microseconds", "1 microsecond"), ("decade", "to_decades", "10 years"), ("century", "to_centuries", "100 years"), ("millennium", "to_millennia", "1000 years"),
+];
+
+/// One `unit` as an INTERVAL's text, and whether an `INTERVAL (n) UNIT` takes whole ones alone, as DuckDB's does: all but a
+/// second and a millisecond.
+pub(crate) fn one_of(unit: &str) -> Option<(&'static str, bool)> {
+    UNITS.iter().find(|(name, ..)| *name == unit).map(|(name, _, one)| (*one, !matches!(*name, "second" | "millisecond")))
+}
+
 /// The items of an array written in the call, each as its text: of an `ARRAY[2, 3]`, or of a `'{2,3}'` whose items are whole
 /// numbers, cast or not. None for anything else.
 fn items_written(e: &Expr) -> Option<Vec<String>> {
@@ -414,7 +428,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             };
             let origin = match a.get(2) {
                 None => origin.to_string(),
-                Some(Expr::Interval(_)) => format!("({origin} + {})", t[2]),
+                Some(o) if crate::friendly::an_interval(o) => format!("({origin} + {})", t[2]),
                 Some(o) if texts(o) => return Ok(None),
                 Some(o) if months => format!("date_trunc('month', {})", crate::text::print(*o)),
                 Some(o) => crate::text::print(*o),
@@ -563,22 +577,9 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("yearweek", 1) => format!("CAST(date_part('isoyear', {0}) * 100 + date_part('week', {0}) AS BIGINT)", t[0]),
         // (a number of units as an interval; a fraction is taken where Pondra's intervals take one, which DuckDB's years, months, weeks and days refuse;
         // the number read as a DOUBLE, as interval_mul reads it, so a NULL is a NULL interval; past what an interval holds is refused, 22008)
-        ("to_years" | "to_months" | "to_weeks" | "to_days" | "to_hours" | "to_minutes" | "to_seconds" | "to_milliseconds" | "to_microseconds" | "to_decades" | "to_centuries" | "to_millennia", 1) => {
-            let unit = match name {
-                "to_years" => "1 year",
-                "to_months" => "1 month",
-                "to_weeks" => "1 week",
-                "to_days" => "1 day",
-                "to_hours" => "1 hour",
-                "to_minutes" => "1 minute",
-                "to_seconds" => "1 second",
-                "to_milliseconds" => "1 millisecond",
-                "to_microseconds" => "1 microsecond",
-                "to_decades" => "10 years",
-                "to_centuries" => "100 years",
-                _ => "1000 years",
-            };
-            format!("(CAST({} AS DOUBLE) * INTERVAL '{unit}')", t[0])
+        (name, 1) if UNITS.iter().any(|(_, f, _)| *f == name) => {
+            let one = UNITS.iter().find(|(_, f, _)| *f == name).map_or("", |(.., one)| one);
+            format!("(CAST({} AS DOUBLE) * INTERVAL '{one}')", t[0])
         }
         ("geomean" | "geometric_mean", 1) => format!("exp(avg(ln({})))", t[0]),
         // (DuckDB's lists sort their NULLs last by default; a third argument of list_sort is left as written)

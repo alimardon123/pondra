@@ -73,7 +73,7 @@ const CALLS: &[&str] = &[
     "list_avg", "list_product", "unnest", "fsum", "sumkahan", "kahan_sum", "favg", "struct_insert", "struct_update",
     "transform", "len", "alias", "try", "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last",
     "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow", "overlaps", "count_if", "countif",
-    "make_interval", "regr_avgx", "regr_avgy", "any_value", "printf",
+    "make_interval", "regr_avgx", "regr_avgy", "any_value", "printf", "string_agg",
 ];
 
 /// The functions that give quantiles of their first argument's values, in an order of its own (`within_group`).
@@ -366,7 +366,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        crate::text::look(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_"]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\*[^*]*\breplace\s*\(|\b(?:any|all|some)\s*\(|\bdistinct\s+from\s+'|'\s+is\s+(?:not\s+)?distinct\b|@@\w|\blocaltime(?:stamp)?\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w")]\s*\.\s*\*"#)
+        crate::text::look(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\b(?:isnull|notnull)\b|\)\s*\.\s*[a-z_"]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\*[^*]*\breplace\s*\(|\b(?:any|all|some)\s*\(|\bdistinct\s+from\s+'|'\s+is\s+(?:not\s+)?distinct\b|@@\w|\blocaltime(?:stamp)?\b|\binterval\s*(?:\(|-|[a-z_"$]|\d*\.\d|\d+\s+(?:quarter|millen))|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w")]\s*\.\s*\*"#)
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -3123,6 +3123,13 @@ fn literal(t: &DataType, s: &str) -> Result<Read> {
             static ZONE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(.*\d:\d{2}(?::\d{2}(?:\.\d+)?)?)([+-])(\d)$").expect("a regex"));
             ZONE.captures(s).map_or(Read::Same, |c| Read::Text(format!("{}{}0{}:00", &c[1], &c[2], &c[3])))
         }
+        // (`'1.5'::INTERVAL DAY`, `CAST('1-5' AS INTERVAL YEAR TO MONTH)`: as the INTERVAL written so, `interval_of`)
+        DataType::Interval { fields: Some(units), precision } => {
+            let units = units.to_string().to_lowercase();
+            let (first, least) = units.split_once(" to ").unwrap_or((&units, &units));
+            let text = crate::interval_text::counted(s, least, first == "minute" && least == "second", precision.map(|d| d as u32));
+            Read::Whole(format!("INTERVAL '{}'", text.map_err(|e| crate::codes::coded(crate::interval_text::code(&e), e))?))
+        }
         DataType::Interval { fields: None, .. } => Read::Text(crate::interval_text::canonical(s).map_err(|e| crate::codes::coded(crate::interval_text::code(&e), e))?),
         DataType::Bytea => Read::Whole(crate::pg_bytea::parse(s).map(|b| crate::pg_bytea::sql(&b)).map_err(|e| crate::codes::coded(e.code, e.message))?),
         _ if numeric(t) => plain_decimal(s)?.map_or(Read::Same, Read::Text),
@@ -3201,6 +3208,60 @@ fn typed_literal(e: &mut Expr) -> Result<Option<String>> {
         // (`INTERVAL '…'` with no field after it: its text as Postgres reads it, `interval_text`)
         Expr::Interval(Interval { value, leading_field: None, leading_precision: None, last_field: None, fractional_seconds_precision: None }) => read_literal(value, &DataType::Interval { fields: None, precision: None }),
         _ => Ok(None),
+    }
+}
+
+/// An `INTERVAL` that DataFusion doesn't read, or reads otherwise than Postgres and DuckDB do: a text or a number that its unit
+/// cuts (`INTERVAL '1.5' DAY` is 1 day), one of several units (`INTERVAL '1-5' YEAR TO MONTH`) or of a unit that is
+/// DuckDB's alone, as the text of that interval (`interval_text::counted`); and a number of units that is worked out, DuckDB's
+/// `INTERVAL (n * 5) MINUTE` and BigQuery's `INTERVAL n DAY`. None: as it is written.
+fn interval_of(i: &Interval) -> Result<Option<Expr>> {
+    fn written(e: &Expr) -> Option<String> {
+        match e {
+            Expr::Nested(e) => written(e),
+            Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => Some(s.clone()),
+            Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) if !n.contains(['e', 'E']) => Some(n.to_string()),
+            Expr::UnaryOp { op: UnaryOperator::Minus, expr } => written(expr).filter(|n| n.starts_with(|c: char| c.is_ascii_digit() || c == '.')).map(|n| format!("-{n}")),
+            _ => None,
+        }
+    }
+    let unit = |f: &DateTimeField| f.to_string().to_lowercase().trim_end_matches('s').to_string();
+    let Some(first) = &i.leading_field else {
+        // (`INTERVAL (n || ' days')`: a text that is worked out; one written out has its place in `typed_literal`)
+        return Ok(match (written(&i.value), &*i.value) {
+            (None, Expr::Nested(e)) => Some(Expr::Nested(Box::new(templated("CAST($_1 AS INTERVAL)", &[(**e).clone()])))),
+            _ => None,
+        });
+    };
+    let first = unit(first);
+    let least = i.last_field.as_ref().map_or_else(|| first.clone(), unit);
+    // (`SECOND(2)`: the digits of a second, which the standard's `SECOND(4, 2)` says second)
+    let digits = i.fractional_seconds_precision.or(i.leading_precision);
+    match written(&i.value) {
+        Some(n) => {
+            let whole = n.strip_prefix('-').unwrap_or(&n).bytes().all(|b| b.is_ascii_digit());
+            if whole && i.last_field.is_none() && digits.is_none() && !matches!(least.as_str(), "quarter" | "millennium" | "millenium") && matches!(*i.value, Expr::Value(_)) {
+                return Ok(None); // (`INTERVAL '3' DAY`)
+            }
+            let least = if least == "millenium" { "millennium" } else { &least };
+            let text = crate::interval_text::counted(&n, least, first == "minute" && least == "second", digits.map(|d| d as u32)).map_err(|e| crate::codes::coded(crate::interval_text::code(&e), e))?;
+            Ok(Some(Expr::Interval(Interval { value: Box::new(Expr::value(Value::SingleQuotedString(text))), leading_field: None, leading_precision: None, last_field: None, fractional_seconds_precision: None })))
+        }
+        None => {
+            let Some((one, whole)) = crate::dialect_fns::one_of(&least).filter(|_| i.last_field.is_none() && digits.is_none()) else { return Ok(None) };
+            let form = if whole { format!("(trunc(CAST($_1 AS DOUBLE)) * INTERVAL '{one}')") } else { format!("(CAST($_1 AS DOUBLE) * INTERVAL '{one}')") };
+            Ok(Some(templated(&form, &[(*i.value).clone()])))
+        }
+    }
+}
+
+/// Whether an argument is an INTERVAL as it is written: a literal, a cast to one, or a number of units (`interval_of`).
+pub(crate) fn an_interval(e: &Expr) -> bool {
+    match e {
+        Expr::Interval(_) | Expr::Cast { data_type: DataType::Interval { .. }, .. } => true,
+        Expr::Nested(e) => an_interval(e),
+        Expr::BinaryOp { op: BinaryOperator::Multiply, right, .. } => matches!(&**right, Expr::Interval(_)),
+        _ => false,
     }
 }
 
@@ -3642,9 +3703,9 @@ fn within_group(f: &mut Function) -> Result<()> {
 }
 
 /// MySQL's and DuckDB's `group_concat(x [ORDER BY …] [SEPARATOR ', '])`, and DuckDB's `group_concat(x, sep)` and
-/// `listagg(x[, sep])`: `string_agg(x, ', ' [ORDER BY …])`, its separator `,` when none is given.
+/// `listagg(x[, sep])`: `string_agg(x, ', ' [ORDER BY …])`, its separator `,` when none is given, `string_agg(x)`'s too.
 fn group_concat(f: &mut Function) {
-    if !matches!(function_name(f).as_str(), "group_concat" | "listagg") {
+    if !matches!(function_name(f).as_str(), "group_concat" | "listagg" | "string_agg") {
         return;
     }
     let FunctionArguments::List(l) = &mut f.args else { return };
@@ -3847,7 +3908,7 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             format!("({}) + {n} * INTERVAL '1 {one}'", t[2])
         }
         ("date_subtract", 2) => format!("({}) - ({})", t[0], t[1]), // (Postgres's: of an interval alone)
-        ("date_add" | "date_sub", 2) if matches!(a[1], Expr::Interval(_) | Expr::Cast { data_type: DataType::Interval { .. }, .. }) => format!("({}) {} {}", t[0], if name == "date_add" { "+" } else { "-" }, t[1]),
+        ("date_add" | "date_sub", 2) if an_interval(a[1]) => format!("({}) {} {}", t[0], if name == "date_add" { "+" } else { "-" }, t[1]),
         ("date_add" | "date_sub", 2) if !matches!(a[1], Expr::Cast { .. }) => format!("{name}({}, CAST({} AS INT))", t[0], t[1]),
         _ => return Ok(None),
     }))
@@ -4012,6 +4073,12 @@ fn expression(e: &mut Expr) -> Result<()> {
     if let Expr::UnaryOp { op: UnaryOperator::BitwiseNot, expr } = e {
         *e = templated("pondra_bit_not($_1)", &[(**expr).clone()]);
         return Ok(());
+    }
+    if let Expr::Interval(i) = e {
+        if let Some(read) = interval_of(i)? {
+            *e = read;
+            return Ok(());
+        }
     }
     // (DataFusion's planner puts the sign in the text, so `-INTERVAL '1 day 2 hours'` lost it past the first field: in
     // parentheses it is negated whole, as every database has it)
@@ -6611,6 +6678,7 @@ mod tests {
         assert_eq!(call("DATEADD(week, 2, ts)").unwrap(), "((ts) + CAST(2 AS BIGINT) * 7 * INTERVAL '1 day')");
         assert_eq!(call("date_add(d, INTERVAL 7 DAY)").unwrap(), "((d) + INTERVAL 7 DAY)");
         assert_eq!(call("date_sub(d, INTERVAL '1 month')").unwrap(), "((d) - INTERVAL '1 month')");
+        assert_eq!(call("date_add(d, INTERVAL (n) DAY)").unwrap(), "((d) + (trunc(CAST((n) AS DOUBLE)) * INTERVAL '1 day'))");
         assert_eq!(call("date_add(d, '1 day'::interval)").unwrap(), "((d) + '1 day'::INTERVAL)");
         assert_eq!(call("date_subtract(d, i)").unwrap(), "((d) - (i))");
         // (Spark's own: its days as an INT, once; the part may be a column)
@@ -6642,6 +6710,8 @@ mod tests {
         };
         assert_eq!(call("GROUP_CONCAT(status ORDER BY id SEPARATOR ', ')").unwrap(), "string_agg(status, ', ' ORDER BY id)");
         assert_eq!(call("group_concat(status)").unwrap(), "string_agg(status, ',')");
+        assert_eq!(call("string_agg(DISTINCT status ORDER BY status)").unwrap(), "string_agg(DISTINCT status, ',' ORDER BY status)");
+        assert_eq!(call("string_agg(status, ';')").unwrap(), "string_agg(status, ';')");
         assert_eq!(call("ARRAY_AGG(x ORDER BY y DESC LIMIT 2)").unwrap(), "array_slice(ARRAY_AGG(x ORDER BY y DESC), 1, 2)");
         assert_eq!(call("CAST(x AS INT64)").unwrap(), "CAST(x AS BIGINT)");
         assert_eq!(call("CAST(x AS FLOAT(53))").unwrap(), "CAST(x AS DOUBLE)");
@@ -7175,6 +7245,29 @@ mod tests {
         assert_eq!(json_path("/a/1").unwrap(), ["'a'", "1"]);
         assert_eq!(json_path("$").unwrap(), Vec::<String>::new());
         assert!(json_path("$.a[*]").is_err());
+    }
+
+    /// An INTERVAL's text is cut at its unit, as Postgres and DuckDB cut it, and a number of units may be worked out.
+    #[test]
+    fn an_interval_is_read_in_its_unit() {
+        for (sql, read) in [
+            ("INTERVAL '3' DAY", "INTERVAL '3' DAY"),
+            ("INTERVAL 3 DAYS", "INTERVAL 3 DAYS"),
+            ("INTERVAL '1.5' DAY", "INTERVAL '1 days'"),
+            ("INTERVAL 1.5 HOUR", "INTERVAL '3600000000000 nanoseconds'"),
+            ("INTERVAL -2 DAY", "INTERVAL '-2 days'"),
+            ("INTERVAL 2 QUARTER", "INTERVAL '6 months'"),
+            ("INTERVAL '1-5' YEAR TO MONTH", "INTERVAL '17 months'"),
+            ("INTERVAL '04:05' MINUTE TO SECOND", "INTERVAL '245000000000 nanoseconds'"),
+            ("INTERVAL '1.23456' SECOND(2)", "INTERVAL '1230000000 nanoseconds'"),
+            ("INTERVAL (n * 5) MINUTE", "(trunc(CAST((n * 5) AS DOUBLE)) * INTERVAL '1 minute')"),
+            ("INTERVAL n SECOND", "(CAST(n AS DOUBLE) * INTERVAL '1 second')"),
+            ("INTERVAL (n || ' days')", "(CAST(n || ' days' AS INTERVAL))"),
+            ("'1.5'::INTERVAL DAY", "INTERVAL '1 days'"),
+        ] {
+            assert_eq!(call(sql).unwrap(), read, "{sql}");
+        }
+        assert_eq!(crate::codes::of(&call("INTERVAL 'x' DAY").unwrap_err()), "22007");
     }
 
     /// DuckDB's grammar (`json_extract`): a negative or `#-` index counts from the end, a digit after a dot is a key, a

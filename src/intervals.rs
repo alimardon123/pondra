@@ -61,7 +61,7 @@ fn time_of_day(mut e: RawBinaryExpr, schema: &DFSchema) -> RawBinaryExpr {
     let day = |x: &Expr| is(x, |t| matches!(t, DataType::Date32 | DataType::Date64));
     let moment = |x: &Expr| is(x, |t| matches!(t, DataType::Date32 | DataType::Date64 | DataType::Timestamp(..)));
     let time = |x: &Expr| is(x, |t| matches!(t, DataType::Time32(_) | DataType::Time64(_)));
-    let since = |x: Expr| [DataType::Time64(TimeUnit::Microsecond), DataType::Int64, DataType::Duration(TimeUnit::Microsecond)].into_iter().fold(x, cast);
+    let since = |x: Expr| ELAPSED.call(vec![cast(x, DataType::Time64(TimeUnit::Microsecond))]); // (to the microsecond, as both databases keep a TIME)
     let midnight = |x: Expr| if day(&x) { cast(x, DataType::Timestamp(TimeUnit::Microsecond, None)) } else { x };
     match e.op {
         BinaryOperator::Plus | BinaryOperator::Minus if moment(&e.left) && time(&e.right) => (e.left, e.right) = (midnight(e.left), since(e.right)),
@@ -100,7 +100,8 @@ fn whole_days(x: &Expr, schema: &DFSchema) -> bool {
         Expr::Negative(x) => days(x),
         Expr::BinaryExpr(b) => matches!(b.op, Operator::Plus | Operator::Minus) && days(&b.left) && days(&b.right),
         Expr::ScalarFunction(f) if f.func == *SCALE => match &f.args[..] {
-            [i, Expr::Cast(n)] => days(i) && n.expr.get_type(schema).is_ok_and(|t| t.is_integer()),
+            // (`INTERVAL (n) DAY`: `trunc` of the number)
+            [i, Expr::Cast(n)] => days(i) && (n.expr.get_type(schema).is_ok_and(|t| t.is_integer()) || matches!(&*n.expr, Expr::ScalarFunction(f) if f.func.name() == "trunc")),
             _ => false,
         },
         _ => false,
@@ -112,7 +113,7 @@ fn whole_days(x: &Expr, schema: &DFSchema) -> bool {
 static SCALE: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(crate::interval_math::factor_udf("interval_mul", false)));
 static DIVIDE: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(crate::interval_math::factor_udf("interval_div", true)));
 
-/// `pondra_elapsed(duration)`: `of_duration`.
+/// `pondra_elapsed(duration or time)`: `of_duration`.
 static ELAPSED: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(crate::interval_math::elapsed()));
 
 #[cfg(test)]

@@ -1,0 +1,76 @@
+# x ISNULL and x NOTNULL are x IS NULL and x IS NOT NULL, as in Postgres
+statement ok
+CREATE TABLE isn (i INT, s TEXT)
+
+statement ok
+INSERT INTO isn VALUES (1, 'a'), (2, NULL), (3, 'c')
+
+query ITTTT
+SELECT i, s ISNULL, s NOTNULL AS has, NOT s ISNULL, i = 1 ISNULL FROM isn ORDER BY i
+----
+1 false true true false
+2 true false false false
+3 false true true false
+
+query I
+SELECT i FROM isn WHERE s NOTNULL AND i > 1
+----
+3
+
+query I
+SELECT i FROM isn WHERE s isnull OR i = 1 ORDER BY i
+----
+1
+2
+
+query IT
+SELECT count(*) FILTER (WHERE s NOTNULL), CASE WHEN max(s) NOTNULL THEN 'some' END FROM isn
+----
+2 some
+
+query TI
+SELECT s AS isnull, i AS notnull FROM isn ORDER BY 2
+----
+a 1
+NULL 2
+c 3
+
+statement ok
+DROP TABLE isn
+
+# string_agg(x) joins with a comma, as DuckDB's
+statement ok
+CREATE TABLE sag AS SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (3, NULL), (4, 'a')) t(i, s)
+
+query TTTT
+SELECT string_agg(s ORDER BY i), string_agg(DISTINCT s ORDER BY s), string_agg(s ORDER BY i DESC) FILTER (WHERE i > 1), listagg(s ORDER BY i) FROM sag
+----
+a,b,a a,b a,b a,b,a
+
+query IT
+SELECT i, string_agg(s) OVER (ORDER BY i) FROM sag ORDER BY i
+----
+1 a
+2 a,b
+3 a,b
+4 a,b,a
+
+statement ok
+DROP TABLE sag
+
+# one field said two ways
+statement ok
+CREATE TABLE fld AS SELECT 1 AS id, {'x': 1, 'y': 'n'} AS st
+
+query TTT
+SELECT st.y, st['y'], struct_extract(st, 'y') FROM fld
+----
+n n n
+
+query TTT
+SELECT st['y'], st.y, fld.st.y FROM fld
+----
+n n n
+
+statement ok
+DROP TABLE fld

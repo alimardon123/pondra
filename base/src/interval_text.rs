@@ -40,6 +40,15 @@ struct Acc {
 }
 
 impl Acc {
+    /// The interval of these fields, where each is in its range.
+    fn interval(&self) -> Result<IntervalMonthDayNano, Fail> {
+        Ok(IntervalMonthDayNano::new(
+            i32::try_from(self.months).map_err(|_| Fail::Range)?,
+            i32::try_from(self.days).map_err(|_| Fail::Range)?,
+            i64::try_from(self.nanos).map_err(|_| Fail::Range)?,
+        ))
+    }
+
     /// Negates every field, as `ago` does.
     fn negate(&mut self) -> Result<(), Fail> {
         self.months = self.months.checked_neg().ok_or(Fail::Range)?;
@@ -53,7 +62,8 @@ impl Acc {
 enum Tok {
     Word(String),
     Num { neg: bool, int: u128, frac: String },
-    Time { neg: bool, nanos: u128 },
+    /// `short`: hours and minutes alone, `04:05`.
+    Time { neg: bool, nanos: u128, short: bool },
     YearMonth { neg: bool, months: u128 },
 }
 
@@ -72,10 +82,15 @@ enum Unit {
 
 /// Reads `text` as an interval, or says why it cannot be read, in Postgres's words.
 pub fn parse(text: &str) -> Result<IntervalMonthDayNano, String> {
-    read(text).map_err(|fail| match fail {
+    read_as(text, Unit::Clock(SECOND), false).map_err(|fail| said(fail, text))
+}
+
+/// Why `text` was refused, in Postgres's words.
+fn said(fail: Fail, text: &str) -> String {
+    match fail {
         Fail::Syntax => format!("invalid input syntax for type interval: \"{text}\""),
         Fail::Range => format!("interval field value out of range: \"{text}\""),
-    })
+    }
 }
 
 /// The SQLSTATE of `parse`'s refusal: 22015 for a field past its range, 22007 for a text that is no interval.
@@ -93,8 +108,59 @@ pub fn canonical(text: &str) -> Result<String, String> {
     if [IntervalUnit::Month, IntervalUnit::Second].into_iter().all(|unit| arrow(text, IntervalParseConfig::new(unit)).is_ok_and(|a| a == i)) {
         return Ok(text.to_string());
     }
+    Ok(plain(i))
+}
+
+/// An interval in the words that both of Arrow's readers take.
+fn plain(i: IntervalMonthDayNano) -> String {
     let parts: Vec<String> = [(i64::from(i.months), "months"), (i64::from(i.days), "days"), (i.nanoseconds, "nanoseconds")].iter().filter(|(v, _)| *v != 0).map(|(v, u)| format!("{v} {u}")).collect();
-    Ok(if parts.is_empty() { "0 seconds".to_string() } else { parts.join(" ") })
+    if parts.is_empty() { "0 seconds".to_string() } else { parts.join(" ") }
+}
+
+/// The text of an `INTERVAL '…' DAY` or an `INTERVAL '…' HOUR TO MINUTE` read as Postgres reads it: `least`, the last unit
+/// named, is that of a number that has none, and what is smaller than it is cut (`'1.5' DAY` is 1 day, `'1 day 5 hours' DAY`
+/// too); `digits`: how many a second keeps. `clock`: whether `'04:05'` is minutes and seconds (MINUTE TO SECOND). DuckDB's other
+/// units take a number alone: whole weeks, quarters, decades, centuries, millennia and microseconds, or milliseconds. Written
+/// as Arrow reads it, as `canonical` writes it.
+pub fn counted(text: &str, least: &str, clock: bool, digits: Option<u32>) -> Result<String, String> {
+    in_units(text, least, clock, digits).map(plain).map_err(|fail| said(fail, text))
+}
+
+fn in_units(text: &str, least: &str, clock: bool, digits: Option<u32>) -> Result<IntervalMonthDayNano, Fail> {
+    let (unit, step) = match least {
+        "year" => (Unit::Months(12), 0),
+        "month" => (Unit::Month, 0),
+        "day" => (Unit::Day, 0),
+        "hour" => (Unit::Clock(HOUR), HOUR as i64),
+        "minute" => (Unit::Clock(MINUTE), MINUTE as i64),
+        "second" => (Unit::Clock(SECOND), 10i64.pow(9 - digits.unwrap_or(9).min(9))),
+        _ => return alone(text, least),
+    };
+    let mut i = read_as(text, unit, clock)?;
+    if least == "second" {
+        i.nanoseconds = i.nanoseconds.checked_add(i.nanoseconds.signum() * (step / 2)).ok_or(Fail::Range)?; // (its digits: the nearest, a half away from zero)
+    }
+    i.nanoseconds = if step == 0 { 0 } else { i.nanoseconds - i.nanoseconds % step };
+    if matches!(least, "year" | "month") {
+        i.days = 0;
+    }
+    if least == "year" {
+        i.months -= i.months % 12;
+    }
+    Ok(i)
+}
+
+/// `text`, a number alone, of one of DuckDB's units.
+fn alone(text: &str, unit: &str) -> Result<IntervalMonthDayNano, Fail> {
+    let [Tok::Num { neg, int, frac }] = &tokens(text)?[..] else { return Err(Fail::Syntax) };
+    let (unit, frac) = match unit {
+        "quarter" => (Unit::Months(3), ""),
+        "millisecond" => (Unit::Clock(MILLI), frac.as_str()),
+        _ => (unit_of(unit).ok_or(Fail::Syntax)?, ""),
+    };
+    let mut acc = Acc::default();
+    apply(&mut acc, unit, *neg, *int, frac)?;
+    acc.interval()
 }
 
 /// Row `i` of an array of intervals, in any of Arrow's units, or of times between instants (`interval_math::apart`). None: another type's.
@@ -229,7 +295,9 @@ pub fn styled(i: IntervalMonthDayNano, style: Style) -> String {
     out
 }
 
-fn read(text: &str) -> Result<IntervalMonthDayNano, Fail> {
+/// `text` as an interval: a number at its end with no unit counts in `bare`, and with `clock` a time of two parts is minutes
+/// and seconds.
+fn read_as(text: &str, bare: Unit, clock: bool) -> Result<IntervalMonthDayNano, Fail> {
     let mut s = text.trim();
     if let Some(rest) = s.strip_prefix('@') {
         s = rest.trim_start();
@@ -237,13 +305,9 @@ fn read(text: &str) -> Result<IntervalMonthDayNano, Fail> {
     let mut acc = Acc::default();
     match s.strip_prefix('P') {
         Some(body) => iso(body, &mut acc)?,
-        None => generic(s, &mut acc)?,
+        None => generic(s, &mut acc, bare, clock)?,
     }
-    Ok(IntervalMonthDayNano::new(
-        i32::try_from(acc.months).map_err(|_| Fail::Range)?,
-        i32::try_from(acc.days).map_err(|_| Fail::Range)?,
-        i64::try_from(acc.nanos).map_err(|_| Fail::Range)?,
-    ))
+    acc.interval()
 }
 
 /// Reads an ISO 8601 text, given without its `P`: the `yyyy-mm-ddThh:mm:ss` form, or designators.
@@ -356,8 +420,8 @@ fn iso_designator(d: u8, in_time: bool) -> Option<(Unit, i8)> {
     }
 }
 
-/// Reads the words, numbers, times and year-months of a plain text, such as `1 day -01:00:00 ago`.
-fn generic(s: &str, acc: &mut Acc) -> Result<(), Fail> {
+/// Reads the words, numbers, times and year-months of a plain text, such as `1 day -01:00:00 ago` (`bare`, `clock`: `read_as`'s).
+fn generic(s: &str, acc: &mut Acc, bare: Unit, clock: bool) -> Result<(), Fail> {
     let toks = tokens(s)?;
     let mut values = 0;
     let mut i = 0;
@@ -366,7 +430,7 @@ fn generic(s: &str, acc: &mut Acc) -> Result<(), Fail> {
         match tok {
             Tok::Word(w) if w == "ago" && i + 1 == toks.len() && values > 0 => acc.negate()?,
             Tok::Word(_) => return Err(Fail::Syntax),
-            Tok::Time { neg, nanos } => add(&mut acc.nanos, *nanos, *neg)?,
+            Tok::Time { neg, nanos, short } => add(&mut acc.nanos, if clock && *short { *nanos / 60 } else { *nanos }, *neg)?,
             Tok::YearMonth { neg, months } => add(&mut acc.months, *months, *neg)?,
             Tok::Num { neg, int, frac } => {
                 // A number takes the unit after it, is days before a time, and is seconds at the end.
@@ -376,7 +440,9 @@ fn generic(s: &str, acc: &mut Acc) -> Result<(), Fail> {
                         unit_of(w).ok_or(Fail::Syntax)?
                     }
                     Some(Tok::Time { .. }) => Unit::Day,
-                    None => Unit::Clock(SECOND),
+                    // (`'3 4' DAY TO HOUR`: days before a bare number of hours)
+                    Some(Tok::Num { .. }) if i + 2 == toks.len() && matches!(bare, Unit::Clock(HOUR)) => Unit::Day,
+                    None => bare,
                     Some(_) => return Err(Fail::Syntax),
                 };
                 apply(acc, unit, *neg, *int, frac)?;
@@ -425,7 +491,7 @@ fn classify(chunk: &str) -> Result<Tok, Fail> {
     }
     let (neg, rest) = strip_sign(chunk);
     if rest.contains(':') {
-        Ok(Tok::Time { neg, nanos: clock_nanos(rest)? })
+        Ok(Tok::Time { neg, nanos: clock_nanos(rest)?, short: rest.matches(':').count() == 1 })
     } else if rest.contains('-') {
         year_month(neg, rest)
     } else {
@@ -609,6 +675,41 @@ fn digits_only(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Postgres 16's answers, and DuckDB 2.0's for the units that Postgres hasn't.
+    #[test]
+    fn a_text_is_read_in_its_unit_and_cut_there() {
+        for (text, least, clock, digits, answer) in [
+            ("1.5", "year", false, None, "1 year"),
+            ("1.5", "month", false, None, "1 mon"),
+            ("1.5", "day", false, None, "1 day"),
+            ("-1.5", "hour", false, None, "-01:00:00"),
+            ("1.5", "minute", false, None, "00:01:00"),
+            ("1.5", "second", false, None, "00:00:01.5"),
+            ("1 day 5 hours 30 minutes", "day", false, None, "1 day"),
+            ("1 day 5 hours 30 minutes 10 seconds", "minute", false, None, "1 day 05:30:00"),
+            ("1 year 5 months 3 days", "month", false, None, "1 year 5 mons"),
+            ("1 year 5 months 3 days", "year", false, None, "1 year"),
+            ("1-5", "month", false, None, "1 year 5 mons"),
+            ("26 hours", "day", false, None, "00:00:00"),
+            ("3 04:05", "minute", false, None, "3 days 04:05:00"),
+            ("04:05", "second", true, None, "00:04:05"),
+            ("04:05", "second", false, None, "04:05:00"),
+            ("3 4", "hour", false, None, "3 days 04:00:00"),
+            ("1.23456", "second", false, Some(2), "00:00:01.23"),
+            ("-1.235", "second", false, Some(2), "-00:00:01.24"),
+            ("1.5", "quarter", false, None, "3 mons"),
+            ("1.5", "week", false, None, "7 days"),
+            ("-1.5", "decade", false, None, "-10 years"),
+            ("1.5", "millisecond", false, None, "00:00:00.0015"),
+            ("1.5", "microsecond", false, None, "00:00:00.000001"),
+        ] {
+            assert_eq!(write(parse(&counted(text, least, clock, digits).unwrap()).unwrap()), answer, "{text} {least}");
+        }
+        assert_eq!(counted("3 4", "day", false, None).unwrap_err(), "invalid input syntax for type interval: \"3 4\"");
+        assert_eq!(code(&counted("99999999999", "year", false, None).unwrap_err()), "22015");
+        assert!(counted("1 day", "week", false, None).is_err());
+    }
 
     /// Postgres 16's text of each (checked 12-06), and nanoseconds past its microseconds.
     #[test]
