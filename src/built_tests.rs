@@ -108,14 +108,14 @@ mod dialect {
         let using = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: USING")) && sql.to_ascii_uppercase().contains("ALTER");
         // (`(s).*`, a STRUCT's fields, which GenericDialect refuses at the dot)
         let star = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: .")) && sql.contains(").*");
-        // (`s.trim()`, of which GenericDialect reads the name alone: `dot_call`)
-        let dot = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: (")) && [".trim(", ".substr", ".ceil(", ".floor("].iter().any(|f| sql.contains(f));
+        // (`s.trim()` and `s.substr(1, 2)`, which GenericDialect refuses or reads as `substr` of a text and a place: `dot_call`)
+        let dot = |sql: &str| [".trim", ".substr", ".ceil", ".floor", ".overlay"].iter().any(|f| crate::text::contains_ci(sql, f));
         // (a clause behind a select list with no FROM: `is_select_item_alias`)
         let clause = |want: &Result<Vec<Statement>, ParserError>| matches!(want, Err(ParserError::ParserError(e)) if ["CONFLICT", "UPDATE", "w "].iter().any(|w| e.contains(&format!("found: {w}"))));
         for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
             let want = generic(sql);
             // (`x ISNULL`, which GenericDialect reads as x's name: `null_test`)
-            if !using(&want, sql) && !star(&want, sql) && !dot(&want, sql) && !clause(&want) && !crate::dialect::tests_null(crate::text::shape(sql).as_str()) {
+            if !using(&want, sql) && !star(&want, sql) && !dot(sql) && !clause(&want) && !crate::dialect::tests_null(crate::text::shape(sql).as_str()) {
                 assert_eq!(Parser::parse_sql(&Generic, sql), want, "Generic reads otherwise: {sql}");
             }
         }

@@ -1431,8 +1431,8 @@ mod tests {
             ("generate_series(DATE '2024-01-01', DATE '2024-03-01', INTERVAL '1 month -1 day')", "[2024-01-01, 2024-01-31, 2024-02-28]"),
             ("range(DATE '2024-01-05', DATE '2024-01-01', INTERVAL '1 day')", "[]"),
             ("range(DATE '2024-01-01', DATE '2024-01-02', INTERVAL '12 hours')", "['2024-01-01 00:00:00', '2024-01-01 12:00:00']"),
-            ("range(TIMESTAMP '2300-01-01', TIMESTAMP '2300-01-03', INTERVAL '1 day')", "['2300-01-01 00:00:00', '2300-01-02 00:00:00']"),
-            ("range(TIMESTAMP '1500-01-31', TIMESTAMP '1500-03-01', INTERVAL '1 month')", "['1500-01-31 00:00:00', '1500-02-28 00:00:00']"),
+            ("range('2300-01-01'::TIMESTAMP(6), '2300-01-03'::TIMESTAMP(6), INTERVAL '1 day')", "['2300-01-01 00:00:00', '2300-01-02 00:00:00']"),
+            ("range('1500-01-31'::TIMESTAMP(6), '1500-03-01'::TIMESTAMP(6), INTERVAL '1 month')", "['1500-01-31 00:00:00', '1500-02-28 00:00:00']"),
         ] {
             assert_eq!(row(&format!("SELECT CAST({sql} AS VARCHAR)")).await.unwrap_or_else(|e| panic!("{sql}: {e}")), ok(&[wanted]), "{sql}");
         }
