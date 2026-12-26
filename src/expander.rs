@@ -603,7 +603,7 @@ fn select_names(body: &mut ast::SetExpr, sorted: &[String]) -> bool {
             // (each `*`, and each `t.*` by its `t`, with the columns its EXCLUDE takes out of it: it hasn't those)
             let stars: Vec<(Option<String>, Vec<String>)> = s.projection.iter().filter_map(|i| match i {
                 Wildcard(o) => Some((None, crate::pg_trace::excluded(o))),
-                QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(n), o) => Some((Some(n.0.last()?.as_ident().map(plain)?), crate::pg_trace::excluded(o))),
+                QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(n), o) => Some((Some(n.0.last()?.as_ident().map(crate::text::ident)?), crate::pg_trace::excluded(o))),
                 _ => None,
             }).collect();
             let starred = |q: &Option<String>, n: &String| stars.iter().any(|(of, without)| (of.is_none() || of == q) && !without.contains(n));

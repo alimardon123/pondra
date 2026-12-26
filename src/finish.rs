@@ -108,7 +108,7 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
             None => {
                 let column = match g {
                     ast::Expr::Identifier(i) => crate::text::ident(i),
-                    ast::Expr::CompoundIdentifier(p) => p.last().map(name).unwrap_or_default(),
+                    ast::Expr::CompoundIdentifier(p) => p.last().map(crate::text::ident).unwrap_or_default(),
                     _ => format!("__key_{}", hidden.len() + 1),
                 };
                 hidden.push((g.clone(), column));
