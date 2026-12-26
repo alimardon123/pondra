@@ -24,7 +24,14 @@ change after it is opened again.
 Make a table with a few rows in it. A view can start from rows that are already there.
 
 ```sql
-CREATE TABLE clicks (user VARCHAR, page VARCHAR, ts TIMESTAMP, amount BIGINT);
+-- Clicks: who visited which page, and the amount
+CREATE TABLE clicks (
+  user   VARCHAR,
+  page   VARCHAR,
+  ts     TIMESTAMP,
+  amount BIGINT
+);
+
 INSERT INTO clicks VALUES
   ('ann', 'home', '2026-09-29 10:00:05', 1),
   ('bob', 'home', '2026-09-29 10:00:40', 2),
@@ -34,22 +41,49 @@ INSERT INTO clicks VALUES
 <Tabs syncKey="lang">
   <TabItem label="SQL">
     ```sql
+    -- Count and total each user's clicks, kept up to date
     CREATE MATERIALIZED VIEW spend AS
-      SELECT user, count(*) AS n, sum(amount) AS total FROM clicks GROUP BY user;
+      SELECT user, count(*) AS n, sum(amount) AS total
+      FROM clicks
+      GROUP BY user;
     ```
   </TabItem>
   <TabItem label="Python">
     ```python
     import pondra
+
+    # Connect to the node on this machine
     db = pondra.connect("http://localhost:8080")
-    db.view("spend", "SELECT user, count(*) AS n, sum(amount) AS total FROM clicks GROUP BY user", materialized=True)
+
+    # The same view, made from Python
+    db.view(
+        "spend",
+        """
+        SELECT user, count(*) AS n, sum(amount) AS total
+        FROM clicks
+        GROUP BY user
+        """,
+        materialized=True,
+    )
     ```
   </TabItem>
   <TabItem label="JavaScript">
     ```js
     import { connect } from "pondra";
+
+    // Connect to the node on this machine
     const db = connect("http://localhost:8080");
-    await db.view("spend", "SELECT user, count(*) AS n, sum(amount) AS total FROM clicks GROUP BY user", { materialized: true });
+
+    // The same view, made from JavaScript
+    await db.view(
+      "spend",
+      `
+      SELECT user, count(*) AS n, sum(amount) AS total
+      FROM clicks
+      GROUP BY user
+      `,
+      { materialized: true }
+    );
     ```
   </TabItem>
 </Tabs>
@@ -57,7 +91,10 @@ INSERT INTO clicks VALUES
 Now write more rows. The view already has them when the write is acknowledged:
 
 ```sql
+-- Ann clicks once more
 INSERT INTO clicks VALUES ('ann', 'checkout', '2026-09-29 10:02:00', 5);
+
+-- The view has the new click already
 SELECT * FROM spend ORDER BY user;
 ```
 
@@ -83,9 +120,14 @@ keeps), and each read works the answers out from them, so they are as current as
 answer to the last digit as the query would:
 
 ```sql
+-- Users with more than one click: count, mean and spread
 CREATE MATERIALIZED VIEW habits AS
   SELECT user, count(*) AS n, avg(amount) AS mean, stddev_pop(amount) AS spread
-  FROM clicks GROUP BY user HAVING count(*) > 1;
+  FROM clicks
+  GROUP BY user
+  HAVING count(*) > 1;
+
+-- The view's rows
 SELECT * FROM habits;
 ```
 
@@ -124,9 +166,13 @@ touched are worked out again from the table, and only those. Nothing is held in 
 write costs a read of its own groups' rows, not of the table.
 
 ```sql
+-- Per page: distinct users, and the typical amount
 CREATE MATERIALIZED VIEW reach AS
   SELECT page, count(DISTINCT user) AS users, median(amount) AS typical
-  FROM clicks GROUP BY page;
+  FROM clicks
+  GROUP BY page;
+
+-- The view, by page
 SELECT * FROM reach ORDER BY page;
 ```
 
@@ -166,10 +212,16 @@ each user, the top three of each page. So are windows over tables joined on that
 each auction's winning bid from `auctions JOIN bids ON auctions.id = bids.auction`.
 
 ```sql
+-- Each user's latest click
 CREATE MATERIALIZED VIEW last_click AS
-  SELECT user, page, amount FROM (
-    SELECT *, row_number() OVER (PARTITION BY user ORDER BY ts DESC) AS n FROM clicks
-  ) WHERE n = 1;
+  SELECT user, page, amount
+  FROM (
+    SELECT *, row_number() OVER (PARTITION BY user ORDER BY ts DESC) AS n
+    FROM clicks
+  )
+  WHERE n = 1;
+
+-- One row per user
 SELECT * FROM last_click ORDER BY user;
 ```
 
@@ -219,8 +271,14 @@ takes the lead.
 the older form, is refused naming `SCHEDULE`; a view made with it keeps it.
 
 ```sql
+-- The two biggest clicks
 CREATE MATERIALIZED VIEW biggest AS
-  SELECT user, page, amount FROM clicks ORDER BY amount DESC LIMIT 2;
+  SELECT user, page, amount
+  FROM clicks
+  ORDER BY amount DESC
+  LIMIT 2;
+
+-- The view, biggest first
 SELECT * FROM biggest ORDER BY amount DESC;
 ```
 
@@ -262,8 +320,11 @@ rule, by key, first rows or run whole, and what each changed row costs it), `cha
 (each of its checks). `pondra.flows` keeps the `node` lines of each view as its `how`.
 
 ```sql
+-- The plan of a view, before it is made
 EXPLAIN CREATE MATERIALIZED VIEW top_pages AS
-  SELECT page, max(amount) AS most FROM clicks GROUP BY page;
+  SELECT page, max(amount) AS most
+  FROM clicks
+  GROUP BY page;
 ```
 
 ```text
@@ -286,8 +347,11 @@ does, as a statement that makes something can't be taken back.
 A [frame](/pondra/guides/dataframes/) becomes a view the same way:
 
 ```python
+# A view of the clicks per page, built from a frame
 by_page = db.table("clicks").group_by("page").agg(pondra.len().alias("views"))
 by_page.to_view("views_by_page", materialized=True)
+
+# Read the view
 db.sql("SELECT * FROM views_by_page ORDER BY page").rows()
 ```
 
@@ -297,9 +361,19 @@ A keyed table with `SEQUENCE BY` keeps, for each key, the row with the latest ev
 row to arrive. This is Flink's deduplication by event time.
 
 ```sql
-CREATE TABLE latest (k BIGINT PRIMARY KEY, ts BIGINT, v VARCHAR) SEQUENCE BY ts;
+-- Keyed by k, and ordered by ts
+CREATE TABLE latest (
+  k  BIGINT PRIMARY KEY,
+  ts BIGINT,
+  v  VARCHAR
+) SEQUENCE BY ts;
+
 INSERT INTO latest VALUES (1, 100, 'new');
+
+-- The same key again, with an older ts
 INSERT OR REPLACE INTO latest VALUES (1, 50, 'old');
+
+-- The row with the newest ts
 SELECT * FROM latest;
 ```
 
@@ -316,13 +390,21 @@ read the target too, which is how a task keeps state. Make the target in SQL, ke
 the task with HTTP:
 
 ```sql
-CREATE TABLE totals (user VARCHAR PRIMARY KEY, total BIGINT, n BIGINT);
+-- Running totals per user, keyed by user
+CREATE TABLE totals (
+  user  VARCHAR PRIMARY KEY,
+  total BIGINT,
+  n     BIGINT
+);
 ```
 
 ```bash
+# A task that keeps the running totals, from each change
 curl -s -X POST localhost:8080/tasks/running_totals -d '{
   "source": "clicks", "target": "totals", "key": ["user"],
-  "sql": "SELECT c.user, coalesce(max(t.total), 0) + sum(c.amount) AS total, coalesce(max(t.n), 0) + count(*) AS n FROM clicks c LEFT JOIN totals t ON c.user = t.user GROUP BY c.user"
+  "sql": "SELECT c.user, coalesce(max(t.total), 0) + sum(c.amount) AS total,'\
+' coalesce(max(t.n), 0) + count(*) AS n FROM clicks c LEFT JOIN totals t'\
+' ON c.user = t.user GROUP BY c.user"
 }'
 ```
 
@@ -339,6 +421,7 @@ while a task follows it.
 Stop a task with `DROP TASK`. It runs no more rows once the drop commits:
 
 ```sql
+-- Stop the task
 DROP TASK running_totals;
 ```
 
@@ -355,26 +438,53 @@ deletes. `changes` adds every `UPDATE` and `DELETE`, each row with its `_change_
   <TabItem label="Python">
     ```python
     import threading
+
+    # A feed of the clicks, and a click that arrives later
     feed = db.watch("clicks")
-    threading.Timer(0.3, lambda: db.append("clicks", [{"user": "cy", "page": "home", "ts": "2026-09-29T10:03:00", "amount": 4}])).start()
+    threading.Timer(
+        0.3,
+        lambda: db.append(
+            "clicks",
+            [{"user": "cy", "page": "home", "ts": "2026-09-29T10:03:00", "amount": 4}],
+        ),
+    ).start()
+
+    # The first row the feed sends
     print(next(feed))
     ```
   </TabItem>
   <TabItem label="JavaScript">
     ```js
     import { connect } from "pondra";
+
+    // Connect to the node on this machine
     const db = connect("http://localhost:8080");
+
+    // A feed of the clicks, and a click that arrives later
     const feed = db.watch("clicks");
-    setTimeout(() => db.append("clicks", [{ user: "dee", page: "home", ts: "2026-09-29T10:04:00", amount: 1 }]), 300);
+    setTimeout(
+      () =>
+        db.append("clicks", [
+          { user: "dee", page: "home", ts: "2026-09-29T10:04:00", amount: 1 },
+        ]),
+      300
+    );
+
+    // The first row the feed sends
     console.log((await feed.next()).value);
     await feed.return();
     ```
   </TabItem>
   <TabItem label="CLI">
     ```bash norun
-    curl -N "localhost:8080/watch/clicks"                 # new rows, as they commit (NDJSON)
-    curl -N "localhost:8080/watch/clicks?changes=true"    # every change
-    curl -N "localhost:8080/watch/clicks?after=1234"      # replay from a position first
+    # New rows, as they commit (NDJSON)
+    curl -N "localhost:8080/watch/clicks"
+
+    # Every change
+    curl -N "localhost:8080/watch/clicks?changes=true"
+
+    # Replay from a position first
+    curl -N "localhost:8080/watch/clicks?after=1234"
     ```
   </TabItem>
 </Tabs>
@@ -391,21 +501,39 @@ Nothing runs on the node once the client goes away.
 <Tabs syncKey="lang">
   <TabItem label="Python">
     ```python
+    # A live query: its answer now
     live = db.live("SELECT count(*) AS n FROM clicks")
-    print(next(live))                       # the answer now
-    db.append("clicks", [{"user": "eve", "page": "cart", "ts": "2026-09-29T10:05:00", "amount": 2}])
-    print(next(live))                       # and again after the commit
+    print(next(live))
+
+    # A new click, then the answer again
+    db.append(
+        "clicks",
+        [{"user": "eve", "page": "cart", "ts": "2026-09-29T10:05:00", "amount": 2}],
+    )
+    print(next(live))
+
+    # Stop the live query
     live.close()
     ```
   </TabItem>
   <TabItem label="JavaScript">
     ```js
     import { connect } from "pondra";
+
+    // Connect to the node on this machine
     const db = connect("http://localhost:8080");
+
+    // A live query: its answer now
     const live = db.live("SELECT count(*) AS n FROM clicks");
     console.log((await live.next()).value);
-    await db.append("clicks", [{ user: "fay", page: "cart", ts: "2026-09-29T10:06:00", amount: 2 }]);
+
+    // A new click, then the answer again
+    await db.append("clicks", [
+      { user: "fay", page: "cart", ts: "2026-09-29T10:06:00", amount: 2 },
+    ]);
     console.log((await live.next()).value);
+
+    // Stop the live query
     await live.return();
     ```
   </TabItem>

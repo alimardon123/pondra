@@ -112,7 +112,7 @@ h1#_top { letter-spacing: -0.04em; font-weight: 600; line-height: 1.08; text-wra
 .site-title { gap: 0.55rem; }
 .site-title img { height: 1.75rem; width: auto; }
 
-/* The site's tabs, in the header. */
+/* The four sections, in the header. */
 .site-tabs { display: flex; gap: 0.25rem; align-items: center; }
 .site-tabs a {
   color: var(--sl-color-gray-3);
@@ -127,17 +127,17 @@ h1#_top { letter-spacing: -0.04em; font-weight: 600; line-height: 1.08; text-wra
 .site-tabs a[aria-current='page'] { color: var(--sl-color-accent-high); background: var(--sl-color-accent-low); }
 .sidebar-tabs .site-tabs { padding-bottom: 0.75rem; margin-bottom: 0.5rem; border-bottom: 1px solid var(--site-line); }
 
-/* The menu: a group is a row you open, its pages hang from a thin line. */
-.sidebar-content { padding-top: 0.75rem; }
-.sidebar-content summary { padding: 0.5rem 0.65rem; border-radius: 0.625rem; }
+/* The menu: a group is a row you open, its pages hang from a thin line under its icon. */
+.sidebar-content { padding-top: 0.75rem; gap: 0.15rem; }
+.sidebar-content summary { display: flex; align-items: center; gap: 0.65rem; padding: 0.5rem 0.65rem; border-radius: 0.625rem; font-size: 0.95rem; font-weight: 500; color: var(--sl-color-white); cursor: pointer; list-style: none; }
+.sidebar-content summary::-webkit-details-marker { display: none; }
 .sidebar-content summary:hover { background: color-mix(in srgb, var(--sl-color-accent) 7%, transparent); }
-.sidebar-content .group-label .large { font-size: 0.95rem; font-weight: 500; color: var(--sl-color-white); }
-.sidebar-content .caret { color: var(--sl-color-gray-3); font-size: 1rem !important; }
-.sidebar-content .top-level > li + li { margin-top: 0.15rem; }
-.sidebar-content ul ul { margin-block: 0.15rem 0.6rem; }
-.sidebar-content ul ul li { margin-inline-start: 1rem; }
-.sidebar-content a { padding: 0.4rem 0.65rem; border-radius: 0.5rem; font-size: 0.9rem; color: var(--sl-color-gray-3); }
-.sidebar-content a.large { font-weight: 500; font-size: 0.95rem; color: var(--sl-color-white); }
+.sidebar-content .group-icon { width: 1.2rem; height: 1.2rem; flex: none; color: var(--sl-color-accent); }
+.sidebar-content .caret { width: 0.8rem; height: 0.8rem; margin-inline-start: auto; color: var(--sl-color-gray-3); transition: transform 0.2s var(--site-ease); }
+.sidebar-content [open] > summary .caret { transform: rotate(90deg); }
+.sidebar-content ul { list-style: none; margin: 0.15rem 0 0.6rem 1.2rem; padding: 0 0 0 0.6rem; border-inline-start: 1px solid var(--site-line); }
+.sidebar-content li { margin: 0; padding: 0; border: 0; }
+.sidebar-content a { display: block; padding: 0.4rem 0.65rem; border-radius: 0.5rem; font-size: 0.9rem; color: var(--sl-color-gray-3); }
 .sidebar-content a:hover { color: var(--sl-color-white); }
 .sidebar-content a[aria-current='page'],
 .sidebar-content a[aria-current='page']:is(:hover, :focus) {
@@ -176,6 +176,13 @@ starlight-tabs .tab > [role='tab'][aria-selected='true'] { background: var(--sl-
 starlight-tabs > [role='tabpanel'] { margin-top: 0.75rem; }
 starlight-tabs > [role='tabpanel'] > .expressive-code:first-child { margin-top: 0; }
 
+/* What `db` and `spark` are (components/Connect.astro): a line until it is opened. */
+.connect { margin-block: 1.4rem; border: 0; padding: 0.7rem 1.1rem; background: var(--site-frame); border-radius: 0.875rem; }
+.connect summary { cursor: pointer; font-size: 0.95rem; color: var(--sl-color-gray-2); }
+.connect summary:hover { color: var(--sl-color-white); }
+.connect[open] { padding-bottom: 1.1rem; }
+.connect .expressive-code { margin-bottom: 0; }
+
 /* What is on this page, and the pages before and after. */
 .right-sidebar-panel h2 { font-size: 0.9rem; font-weight: 500; }
 .right-sidebar-panel li a { border-radius: 0; border-inline-start: 2px solid var(--site-line); padding-block: 0.3rem; font-size: 0.875rem; }
@@ -202,44 +209,9 @@ starlight-tabs > [role='tabpanel'] > .expressive-code:first-child { margin-top: 
 .sl-markdown-content :is(th, td) { border-bottom-color: var(--site-line); }
 .sl-markdown-content th { font-weight: 500; color: var(--sl-color-gray-3); }
 
-/* The home page. */
+/* The not-found page; the start page has a sheet of its own (home.css). */
 .hero { padding-block: 3rem 2rem; }
 .hero .tagline { color: var(--sl-color-gray-2); max-width: 36rem; }
-.hero-html { justify-content: center; }
-.terminal {
-  width: 100%;
-  max-width: 36rem;
-  margin: 0;
-  border: 1px solid var(--sl-color-gray-5);
-  border-radius: 0.75rem;
-  background: var(--sl-color-gray-7, var(--sl-color-black));
-  box-shadow: 0 18px 48px rgb(0 0 0 / 0.12);
-  font: 0.8rem/1.6 var(--sl-font-mono);
-  text-align: start;
-  overflow: hidden;
-}
-.terminal .bar { display: flex; gap: 0.4rem; padding: 0.7rem 0.9rem; border-bottom: 1px solid var(--sl-color-gray-5); }
-.terminal .bar i { width: 0.65rem; height: 0.65rem; border-radius: 50%; background: var(--sl-color-gray-5); }
-.terminal pre { margin: 0; padding: 0.9rem 1.1rem 1.1rem; background: none; border: 0; white-space: pre; overflow-x: auto; color: var(--sl-color-gray-1); }
-.terminal .p { color: var(--sl-color-accent-high); }
-.terminal .c { color: var(--sl-color-gray-3); }
-.terminal .k { color: var(--sl-color-accent-high); font-weight: 600; }
-.areas { display: grid; gap: 0.75rem; grid-template-columns: 1fr; margin-top: 1rem; }
-@media (min-width: 40rem) { .areas { grid-template-columns: repeat(2, 1fr); } }
-@media (min-width: 64rem) { .areas { grid-template-columns: repeat(3, 1fr); } }
-.areas a {
-  display: block;
-  padding: 1rem 1.1rem;
-  border: 1px solid var(--sl-color-gray-5);
-  border-radius: 0.75rem;
-  text-decoration: none;
-  color: var(--sl-color-gray-2);
-  font-size: var(--sl-text-sm);
-  line-height: 1.5;
-  transition: border-color 0.15s, transform 0.15s;
-}
-.areas a:hover { border-color: var(--sl-color-accent); transform: translateY(-1px); }
-.areas a strong { display: block; color: var(--sl-color-white); font-size: var(--sl-text-base); margin-bottom: 0.25rem; }
 
 /* The feature map's index (components/FeatureIndex.astro): every group and feature at a glance. */
 .feature-index { display: grid; gap: 1.25rem 1.5rem; grid-template-columns: 1fr; margin: 1.5rem 0 2.5rem; }
