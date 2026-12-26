@@ -343,10 +343,10 @@ def child_buckets():
     done = threading.Event()
 
     def changes():  # (a thread that goes on adding variables: each may move the list of them all, which the library's threads read)
-        for i in itertools.count():
+        for i in itertools.count():  # (a name of its own each: one that is there already moves nothing)
             if done.is_set():
                 return
-            os.environ[f"PLACE_{i % 5000}"] = "x" * (i % 60)
+            os.environ[f"PLACE_{i}"] = "x" * (i % 60)
             if i % 20 == 0:
                 time.sleep(0)  # (the other threads' turn)
 
@@ -357,6 +357,8 @@ def child_buckets():
     finally:
         done.set()
         beside.join()
+        for name in [name for name in os.environ if name.startswith("PLACE_")]:  # (a program started below takes only so many)
+            del os.environ[name]
     db.close()
     del os.environ["AWS_ACCESS_KEY_ID"]
     if RUNTIMES["node"]:
