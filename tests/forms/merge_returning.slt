@@ -1,0 +1,157 @@
+# MERGE … RETURNING, with merge_action() and the source's columns, the same for UPDATE … FROM and DELETE … USING, and a MERGE in a WITH
+# a MERGE's rows, each as what was done with it (Postgres 17's merge_action(), DuckDB's merge_action)
+statement ok
+CREATE TABLE stock (id INT PRIMARY KEY, item TEXT, n INT DEFAULT 0)
+
+statement ok
+CREATE TABLE came (id INT, item TEXT, n INT, note TEXT)
+
+statement ok
+INSERT INTO stock VALUES (1, 'tea', 5), (2, 'milk', 2), (3, 'salt', 9)
+
+statement ok
+INSERT INTO came VALUES (1, 'tea', 3, 'up'), (2, 'milk', -2, 'out'), (4, 'rice', 7, 'new')
+
+query TIIT rowsort
+MERGE INTO stock AS t USING came AS s ON t.id = s.id WHEN MATCHED AND t.n + s.n <= 0 THEN DELETE WHEN MATCHED THEN UPDATE SET n = t.n + s.n WHEN NOT MATCHED THEN INSERT (id, item, n) VALUES (s.id, s.item, s.n) RETURNING merge_action(), t.id, t.n, s.note
+----
+DELETE 2 2 out
+INSERT 4 7 new
+UPDATE 1 8 up
+
+query ITI
+SELECT * FROM stock ORDER BY id
+----
+1 tea 8
+3 salt 9
+4 rice 7
+
+# `*` is the source's columns and then the target's, as in Postgres
+query ITITI rowsort
+MERGE INTO stock t USING (VALUES (1, 'x'), (9, 'y')) AS s(k, v) ON t.id = s.k WHEN MATCHED THEN UPDATE SET item = s.v WHEN NOT MATCHED THEN INSERT (id, item) VALUES (s.k, s.v) RETURNING *
+----
+1 x 1 x 8
+9 y 9 y 0
+
+query ITTITI rowsort
+MERGE INTO stock t USING (VALUES (1, 'xx')) AS s(k, v) ON t.id = s.k WHEN MATCHED THEN UPDATE SET item = s.v RETURNING s.*, merge_action, t.*
+----
+1 xx UPDATE 1 xx 8
+
+# a name both tables have is ambiguous, one that only one has is that one's
+statement error 42702
+MERGE INTO stock t USING came s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = s.n RETURNING id
+
+query TTT rowsort
+MERGE INTO stock t USING came s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = s.n RETURNING note, upper(s.note) || t.n AS both, coalesce(t.item, s.item)
+----
+new NEW7 rice
+up UP3 xx
+
+statement error 42703
+MERGE INTO stock t USING came s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = s.n RETURNING s.nope
+
+# a row that no source row matches has none beside it
+query TIIIT rowsort
+MERGE INTO stock t USING came s ON t.id = s.id WHEN NOT MATCHED BY SOURCE AND t.id > 5 THEN DELETE WHEN NOT MATCHED BY SOURCE THEN UPDATE SET n = 0 WHEN MATCHED THEN UPDATE SET n = 1 WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s.id, 100) RETURNING merge_action(), t.id, t.n, s.id, s.note
+----
+DELETE 9 0 NULL NULL
+INSERT 2 100 2 out
+UPDATE 1 1 1 up
+UPDATE 3 0 NULL NULL
+UPDATE 4 1 4 new
+
+# nothing done answers no rows, and an item that fails refuses the MERGE whole
+query T rowsort
+MERGE INTO stock t USING came s ON t.id = s.id WHEN MATCHED THEN DO NOTHING RETURNING t.id
+----
+
+statement error 22P02
+MERGE INTO stock t USING came s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = 5 RETURNING CAST(s.note AS INT)
+
+query ITI
+SELECT * FROM stock ORDER BY id
+----
+1 xx 1
+2 NULL 100
+3 salt 0
+4 rice 1
+
+# a table with no key, and many rows inserted from their own source rows
+statement ok
+CREATE TABLE heap (a INT, b TEXT)
+
+query TTI
+WITH m AS (MERGE INTO heap h USING (SELECT i, 'r' || i AS r FROM range(20000) AS g(i)) s ON h.a = s.i WHEN NOT MATCHED AND s.i % 2 = 0 THEN INSERT VALUES (s.i, 'even') WHEN NOT MATCHED AND s.i % 3 = 0 THEN INSERT VALUES (s.i, 'three') RETURNING h.a = s.i AS same, s.r = 'r' || h.a AS theirs) SELECT same, theirs, count(*) FROM m GROUP BY same, theirs
+----
+true true 13333
+
+query TTI
+WITH m AS (MERGE INTO heap h USING (SELECT i, 'r' || i AS r FROM range(30000) AS g(i)) s ON h.a = s.i WHEN MATCHED AND s.i % 4 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET b = s.r WHEN NOT MATCHED THEN INSERT VALUES (s.i, s.r) RETURNING merge_action() AS done, h.a = s.i AND (h.b = s.r OR merge_action() = 'DELETE') AS same) SELECT done, same, count(*) FROM m GROUP BY done, same ORDER BY done
+----
+DELETE true 5000
+INSERT true 16667
+UPDATE true 8333
+
+query IT
+SELECT count(*), min(b = 'r' || a) FROM heap
+----
+25000 true
+
+# a check that leaves a row out: its own columns are answered, and its source's refused
+statement ok
+CREATE TABLE picky (a INT, CHECK (a > 0) ON VIOLATION DROP ROW)
+
+statement error 0A000
+MERGE INTO picky p USING (VALUES (1), (-1), (2)) AS s(x) ON p.a = s.x WHEN NOT MATCHED THEN INSERT VALUES (s.x) RETURNING s.x
+
+query I rowsort
+MERGE INTO picky p USING (VALUES (1), (-1), (2)) AS s(x) ON p.a = s.x WHEN NOT MATCHED THEN INSERT VALUES (s.x) RETURNING p.a
+----
+1
+2
+
+# an UPDATE … FROM and a DELETE … USING answer the other tables' columns too, their own first
+statement ok
+CREATE TABLE w (id INT PRIMARY KEY, v INT)
+
+statement ok
+CREATE TABLE x (id INT, w INT)
+
+statement ok
+INSERT INTO w VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+INSERT INTO x VALUES (1, 5), (3, 6), (3, 7), (8, 8)
+
+query IIII rowsort
+UPDATE w SET v = w.v + x.w FROM x WHERE w.id = x.id AND x.w < 7 RETURNING *
+----
+1 15 1 5
+3 36 3 6
+
+query TII rowsort
+UPDATE w AS o SET v = 0 FROM x JOIN (VALUES (5, 'five')) AS n(k, word) ON n.k = x.w WHERE o.id = x.id RETURNING word, o.v, x.id
+----
+five 0 1
+
+query IIII rowsort
+UPDATE w SET v = 1 FROM x WHERE w.id = x.id AND x.w < 7 RETURNING w.*, x.w + v AS both, (SELECT max(x.w) FROM x) AS most
+----
+1 1 6 8
+3 1 7 8
+
+query IIII rowsort
+DELETE FROM w USING x WHERE w.id = x.id AND x.w = 5 RETURNING *
+----
+1 1 1 5
+
+query IIT rowsort
+DELETE FROM w USING x WHERE w.id = x.id RETURNING w.id, v, x.id = w.id AS same
+----
+3 1 true
+
+query II
+SELECT * FROM w
+----
+2 20
