@@ -106,9 +106,11 @@ mod dialect {
         let corpus = crate::passes::tests::corpus();
         // (an ALTER with a USING, which GenericDialect refuses at that word: `an_alters_using_is_kept_as_it_is`)
         let using = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: USING")) && sql.to_ascii_uppercase().contains("ALTER");
+        // (`(s).*`, a STRUCT's fields, which GenericDialect refuses at the dot)
+        let star = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: .")) && sql.contains(").*");
         for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
             let want = generic(sql);
-            if !using(&want, sql) {
+            if !using(&want, sql) && !star(&want, sql) {
                 assert_eq!(Parser::parse_sql(&Generic, sql), want, "Generic reads otherwise: {sql}");
             }
         }

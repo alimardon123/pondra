@@ -352,7 +352,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:{calls})\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\*[^*]*\breplace\s*\(|\b(?:any|all|some)\s*\(|\bdistinct\s+from\s+'|'\s+is\s+(?:not\s+)?distinct\b|@@\w|\blocaltime(?:stamp)?\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#, calls = [CALLS, crate::dialect_fns::NAMES].concat().join("|"))).expect("a regex")
+        Regex::new(&format!(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:{calls})\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_"]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\*[^*]*\breplace\s*\(|\b(?:any|all|some)\s*\(|\bdistinct\s+from\s+'|'\s+is\s+(?:not\s+)?distinct\b|@@\w|\blocaltime(?:stamp)?\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w")]\s*\.\s*\*"#, calls = [CALLS, crate::dialect_fns::NAMES].concat().join("|"))).expect("a regex")
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -1819,6 +1819,8 @@ struct Friendly {
     froms: Vec<Vec<(String, bool)>>,
     /// The enclosing FROM items' columns that a select's later alias must lose to (parallel to `selects`).
     outer: Vec<Vec<Column>>,
+    /// The fields of each `(e).*` in a select's list, in the list's order (parallel to `selects`).
+    starred: Vec<Vec<Vec<Column>>>,
     /// Whether what is visited is a MATCH_RECOGNIZE's (`NAVIGATIONS`).
     matching: bool,
 }
@@ -1959,7 +1961,7 @@ impl VisitorMut for Friendly {
             SelectItem::UnnamedExpr(e) => Some(e.to_string()),
             _ => None,
         }).collect());
-        let needed = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty() || positional(s);
+        let needed = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty() || value_stars(s).next().is_some() || positional(s);
         let wanted = needed || replaces(s) || s.projection.iter().any(|i| unnested(i).is_some());
         let from = s.from.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
         // (each table or subquery of the FROM, a join's too, and whether it is LATERAL: what a select inside one can read, `scope_items`)
@@ -1986,6 +1988,12 @@ impl VisitorMut for Friendly {
             }
             false => Vec::new(),
         };
+        let of = if from.is_empty() { from.clone() } else { format!(" FROM {from}") };
+        let starred = value_stars(s).map(|(e, _)| {
+            let probe = self.asks.over(format!("SELECT * FROM (SELECT {} AS s{of}) AS q LIMIT 0", crate::text::print(e)));
+            self.asks.ask(|| Ask::Columns(probe)).unwrap_or_default()
+        }).collect();
+        self.starred.push(starred);
         self.selects.push(cols);
         self.froms.push(items);
         self.outer.push(outer);
@@ -1995,6 +2003,7 @@ impl VisitorMut for Friendly {
     fn post_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
         let (cols, names) = (self.selects.pop().flatten(), self.names.pop().unwrap_or_default());
         let outer = self.outer.pop().unwrap_or_default();
+        let starred = self.starred.pop().unwrap_or_default();
         self.froms.pop();
         if self.asks.collecting() {
             return ControlFlow::Continue(());
@@ -2008,6 +2017,7 @@ impl VisitorMut for Friendly {
             }
         }
         or_break((|| {
+            value_fields(s, starred, cols.as_deref().unwrap_or_default())?;
             if let Some(cols) = cols {
                 let scope: Vec<Column> = cols.iter().chain(&outer).cloned().collect(); // (what a later alias may not hide: the FROM's, and the outer's)
                 lateral(s, &scope);
@@ -4794,22 +4804,72 @@ fn reference(c: &Column, cols: &[Column]) -> String {
     }
 }
 
-/// The names of a select's `x.*` items where `x` is no table of its FROM: DuckDB's STRUCT column's fields (`s.*`).
-fn struct_stars(s: &Select) -> Vec<String> {
+/// The names a select's FROM gives its tables, in lower case.
+fn tables_named(s: &Select) -> Vec<String> {
     let alias = |a: &Option<TableAlias>| a.as_ref().map(|a| a.name.value.to_lowercase());
     let named = |t: &TableFactor| match t {
         TableFactor::Table { name, alias: a, .. } => alias(a).or_else(|| name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.to_lowercase())),
         TableFactor::Derived { alias: a, .. } | TableFactor::TableFunction { alias: a, .. } | TableFactor::Function { alias: a, .. } | TableFactor::UNNEST { alias: a, .. } | TableFactor::NestedJoin { alias: a, .. } => alias(a),
         _ => None,
     };
-    let tables: Vec<String> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).filter_map(named).collect();
+    s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).filter_map(named).collect()
+}
+
+/// The names of a select's `x.*` items where `x` is no table of its FROM: DuckDB's STRUCT column's fields (`s.*`).
+fn struct_stars(s: &Select) -> Vec<String> {
+    let tables = tables_named(s);
     s.projection.iter().filter_map(|i| match i {
         SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) if n.0.len() == 1 => n.0[0].as_ident().map(|i| i.value.clone()),
         _ => None,
     }).filter(|n| !tables.contains(&n.to_lowercase())).collect()
 }
 
-/// Each `s.*` of `struct_stars` as its STRUCT's fields, `s['a'] AS a, s['b'] AS b`; one that names no STRUCT column is
+/// A select's items `(e).*`, Postgres's fields of a STRUCT that any expression gives.
+fn value_stars(s: &Select) -> impl Iterator<Item = &Expr> {
+    s.projection.iter().filter_map(|i| match i {
+        SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::Expr(e), _) => Some(e),
+        _ => None,
+    })
+}
+
+/// Each `(e).*` of `value_stars` as `(e)['a'] AS a, (e)['b'] AS b`, `of` its value's one column; `(t).*` of a table, where no
+/// column has its name, is `t.*`. An `e` that is no STRUCT is refused, 42809 as in Postgres.
+fn value_fields(s: &mut Select, of: Vec<Vec<Column>>, cols: &[Column]) -> Result<()> {
+    if of.is_empty() {
+        return Ok(());
+    }
+    let (tables, mut of) = (tables_named(s), of.into_iter());
+    let mut out = Vec::with_capacity(s.projection.len());
+    for item in std::mem::take(&mut s.projection) {
+        let SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::Expr(e), o) = item else {
+            out.push(item);
+            continue;
+        };
+        let given = of.next().unwrap_or_default();
+        let named = |i: &Ident| tables.contains(&i.value.to_lowercase()) && !cols.iter().any(|c| c.name.eq_ignore_ascii_case(&i.value));
+        match (crate::sort_names::bare_key(&e), given.as_slice()) {
+            (Expr::Identifier(i), _) if named(i) => out.push(SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(ObjectName::from(vec![i.clone()])), o)),
+            (_, [c]) if !c.fields.is_empty() => out.extend(fields_of(e, &c.fields, &o)?),
+            (_, [c]) => bail!(crate::codes::coded("42809", format!("{e}.*: type {} is not composite: .* gives the fields of a STRUCT", c.sql_type))),
+            _ => bail!(crate::codes::coded("0A000", format!("{e}.* isn't read here: name the fields, {e}.a"))),
+        }
+    }
+    s.projection = out;
+    Ok(())
+}
+
+/// The fields of the STRUCT `of`, each under its name, with what the star says of them (`star`).
+fn fields_of(of: Expr, fields: &[String], o: &WildcardAdditionalOptions) -> Result<Vec<SelectItem>> {
+    options_known(o, &fields.iter().map(|f| f.as_str()).collect::<Vec<_>>())?;
+    // (`(t.s)['a']`: without its parentheses `t.s['a']` reads back as a field of `t`)
+    let root = if matches!(of, Expr::CompoundIdentifier(_)) { Expr::Nested(Box::new(of)) } else { of };
+    star(o, fields.iter().map(|f| {
+        let field = AccessExpr::Subscript(Subscript::Index { index: Expr::value(Value::SingleQuotedString(f.clone())) });
+        (f.clone(), Expr::CompoundFieldAccess { root: Box::new(root.clone()), access_chain: vec![field] })
+    }))
+}
+
+/// Each `s.*` of `struct_stars` as its STRUCT's fields, `s['a'] AS a, s['b'] AS b` (`fields_of`); one that names no STRUCT column is
 /// left as written (DataFusion then says there's no table of that name). DuckDB's `unnest(s)` of a STRUCT the same way
 /// (DataFusion named its columns `t.s.a`), the item's own alias left out as DuckDB leaves it: `s` a column of the FROM,
 /// or a literal (`unnest({'a': 1})`); an `unnest` of anything else is left as written.
@@ -4828,25 +4888,21 @@ fn star_fields(s: &mut Select, cols: &[Column]) -> Result<()> {
     };
     let mut out = Vec::with_capacity(s.projection.len());
     for item in std::mem::take(&mut s.projection) {
-        let fields: Option<(Expr, Vec<String>)> = match &item {
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) if n.0.len() == 1 => {
+        let whole = WildcardAdditionalOptions::default();
+        let given: Option<(Expr, Vec<String>, &WildcardAdditionalOptions)> = match &item {
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) if n.0.len() == 1 => {
                 let star = n.0[0].as_ident().map(|i| i.value.clone()).unwrap_or_default();
                 let c = stars.contains(&star).then(|| cols.iter().find(|c| c.name.eq_ignore_ascii_case(&star) && !c.fields.is_empty())).flatten();
-                c.map(|c| expr(&name(&c.name)).map(|e| (e, c.fields.clone()))).transpose()?
+                c.map(|c| expr(&name(&c.name)).map(|e| (e, c.fields.clone(), o))).transpose()?
             }
             i => match unnested(i) {
-                Some(Expr::Dictionary(d)) => Some((Expr::Nested(Box::new(Expr::Dictionary(d.clone()))), d.iter().map(|f| f.key.value.clone()).collect())),
-                Some(e) => column(e).map(|c| (e.clone(), c.fields.clone())),
+                Some(Expr::Dictionary(d)) => Some((Expr::Nested(Box::new(Expr::Dictionary(d.clone()))), d.iter().map(|f| f.key.value.clone()).collect(), &whole)),
+                Some(e) => column(e).map(|c| (e.clone(), c.fields.clone(), &whole)),
                 None => None,
             },
         };
-        match fields {
-            Some((of, fields)) => {
-                for f in fields {
-                    let field = AccessExpr::Subscript(Subscript::Index { index: Expr::value(Value::SingleQuotedString(f.clone())) });
-                    out.push(SelectItem::ExprWithAlias { expr: Expr::CompoundFieldAccess { root: Box::new(of.clone()), access_chain: vec![field] }, alias: Ident::with_quote('"', f) });
-                }
-            }
+        match given {
+            Some((of, fields, o)) => out.extend(fields_of(of, &fields, o)?),
             None => out.push(item),
         }
     }
@@ -5043,29 +5099,33 @@ fn unknown_options(s: &Select, cols: &[Column]) -> Result<()> {
             _ => continue,
         };
         let reach: Vec<&Column> = cols.iter().filter(|c| table.as_ref().is_none_or(|t| c.table.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(t)))).collect();
-        let mut written: Vec<String> = Vec::new();
-        match &o.opt_exclude {
-            Some(ExcludeSelectItem::Single(n)) => written.extend(of_name(n)),
-            Some(ExcludeSelectItem::Multiple(ns)) => written.extend(ns.iter().filter_map(of_name)),
-            None => {}
-        }
-        if let Some(e) = &o.opt_except {
-            written.extend(std::iter::once(&e.first_element).chain(&e.additional_elements).map(|i| i.value.clone()));
-        }
-        written.extend(o.opt_replace.iter().flat_map(|r| r.items.iter().map(|i| i.column_name.value.clone())));
-        match &o.opt_rename {
-            Some(RenameSelectItem::Single(r)) => written.push(r.ident.value.clone()),
-            Some(RenameSelectItem::Multiple(rs)) => written.extend(rs.iter().map(|r| r.ident.value.clone())),
-            None => {}
-        }
-        for n in &written {
-            if !reach.iter().any(|c| c.name.eq_ignore_ascii_case(n)) {
-                let valid: Vec<&str> = reach.iter().map(|c| c.name.as_str()).collect();
-                bail!(crate::codes::coded("42703", format!("No field named {n}. Valid fields are {}.", valid.join(", "))));
-            }
-        }
+        options_known(o, &reach.iter().map(|c| c.name.as_str()).collect::<Vec<_>>())?;
     }
     Ok(())
+}
+
+/// A star's EXCLUDE, EXCEPT, REPLACE and RENAME each name one of `held`, or are refused as DataFusion refuses an EXCLUDE's.
+fn options_known(o: &WildcardAdditionalOptions, held: &[&str]) -> Result<()> {
+    let of_name = |n: &ObjectName| n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone());
+    let mut written: Vec<String> = Vec::new();
+    match &o.opt_exclude {
+        Some(ExcludeSelectItem::Single(n)) => written.extend(of_name(n)),
+        Some(ExcludeSelectItem::Multiple(ns)) => written.extend(ns.iter().filter_map(of_name)),
+        None => {}
+    }
+    if let Some(e) = &o.opt_except {
+        written.extend(std::iter::once(&e.first_element).chain(&e.additional_elements).map(|i| i.value.clone()));
+    }
+    written.extend(o.opt_replace.iter().flat_map(|r| r.items.iter().map(|i| i.column_name.value.clone())));
+    match &o.opt_rename {
+        Some(RenameSelectItem::Single(r)) => written.push(r.ident.value.clone()),
+        Some(RenameSelectItem::Multiple(rs)) => written.extend(rs.iter().map(|r| r.ident.value.clone())),
+        None => {}
+    }
+    match written.iter().find(|n| !held.iter().any(|h| h.eq_ignore_ascii_case(n))) {
+        Some(n) => bail!(crate::codes::coded("42703", format!("No field named {n}. Valid fields are {}.", held.join(", ")))),
+        None => Ok(()),
+    }
 }
 
 /// Whether a `*` has a REPLACE, which DataFusion passes by where it names no column (an EXCLUDE's name it refuses itself).
@@ -6907,7 +6967,28 @@ mod tests {
         assert_eq!(read("SELECT id, unnest(s) AS q, unnest(l), unnest(z) FROM u"), r#"SELECT id, s['a'] AS "a", s['b'] AS "b", unnest(l), unnest(z) FROM u"#);
         assert!(wanted("SELECT id, unnest(s) AS q FROM u") && wanted("SELECT unnest({'a': 1})")); // (the front's look reads an unnest)
         let s = read("SELECT unnest(u.s), unnest({'x': 1}) FROM u");
-        assert!(s.contains(r#"u.s['a'] AS "a", u.s['b'] AS "b", "#) && s.contains(r#"['x'] AS "x""#) && !s.contains("unnest"), "{s}");
+        assert!(s.contains(r#"(u.s)['a'] AS "a", (u.s)['b'] AS "b", "#) && s.contains(r#"['x'] AS "x""#) && !s.contains("unnest"), "{s}");
+    }
+
+    /// What a STRUCT's star leaves out, replaces and renames, and `(e).*`, the fields of what any expression gives.
+    #[test]
+    fn a_structs_star_is_its_fields() {
+        let col = |n: &str, fields: &[&str]| Column { table: Some("u".into()), name: n.into(), numeric: false, sql_type: "INTEGER".into(), nullable: true, fields: fields.iter().map(|f| f.to_string()).collect() };
+        let cols = [col("s", &["a", "b"]), col("n", &[])];
+        let read = |sql: &str, of: &[Column]| -> Result<String> {
+            let Statement::Query(mut q) = Parser::parse_sql(&crate::dialect::Generic, sql).expect("parses").remove(0) else { panic!() };
+            let SetExpr::Select(s) = q.body.as_mut() else { panic!() };
+            value_fields(s, of.iter().map(|c| vec![c.clone()]).collect(), &cols)?;
+            star_fields(s, &cols)?;
+            Ok(q.to_string())
+        };
+        assert_eq!(read("SELECT s.* EXCLUDE (a) FROM u", &[]).unwrap(), r#"SELECT s['b'] AS "b" FROM u"#);
+        assert_eq!(read("SELECT s.* REPLACE (n AS a) FROM u", &[]).unwrap(), r#"SELECT n AS "a", s['b'] AS "b" FROM u"#);
+        assert_eq!(read("SELECT s.* RENAME (a AS z) FROM u", &[]).unwrap(), r#"SELECT s['a'] AS z, s['b'] AS "b" FROM u"#);
+        assert_eq!(crate::codes::of(&read("SELECT s.* EXCLUDE (nope) FROM u", &[]).unwrap_err()), "42703");
+        assert_eq!(read("SELECT n, (l[1]).* EXCLUDE (b), (u).* FROM u", &[col("s", &["a", "b"]), col("s", &["s", "n"])]).unwrap(), r#"SELECT n, (l[1])['a'] AS "a", u.* FROM u"#);
+        assert_eq!(crate::codes::of(&read("SELECT (n).* FROM u", &[col("s", &[])]).unwrap_err()), "42809");
+        assert!(wanted("SELECT (s).* FROM u") && wanted("SELECT (s).\"a\" FROM u"));
     }
 
     /// `lambdas` as a caller with no parse handed down calls it: from its text.
