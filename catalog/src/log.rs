@@ -383,7 +383,7 @@ impl Flush {
     }
 
     /// The rows it puts in the log.
-    pub fn rows(&self) -> u64 { self.parts.iter().map(|p| p.rows).sum() }
+    fn rows(&self) -> u64 { self.parts.iter().map(|p| p.rows).sum() }
 
     /// Asks nothing of a commit: no rows, files, numbers, blocks or sequence (`Sequencer::hold`). Alone in its batch, it
     /// writes no commit: it is answered once the commit before it is (`commit`).

@@ -1593,8 +1593,8 @@ async fn tail_hits(lake: &Lake, table: &str, meta: &TableMeta, keys: &[ArrayRef]
     for (n, (seg, by_batch)) in by_seg {
         let rows = lake.segment_rows(n, &seg, table).await?;
         for (b, found) in by_batch {
-            let batch = rows.get(b).context("a segment's batch is missing")?;
-            let against = Against::new(batch, &names, keys)?;
+            let batch = with_ids(&rows, b, n)?;
+            let against = Against::new(&batch, &names, keys)?;
             for (j, i) in found {
                 match against.equal(i, j) {
                     true => out[j] = Some(Hit::Log { rows: batch.clone(), i, n, b, ms: seg.ts_ms }),
@@ -1609,20 +1609,31 @@ async fn tail_hits(lake: &Lake, table: &str, meta: &TableMeta, keys: &[ArrayRef]
             if !seg.parts.contains_key(table) {
                 continue;
             }
-            for (b, batch) in lake.segment_rows(n, &seg, table).await?.iter().enumerate().rev() {
+            let rows = lake.segment_rows(n, &seg, table).await?;
+            for (b, batch) in rows.iter().enumerate().rev() {
                 let js: Vec<usize> = collided.iter().copied().filter(|&j| out[j].is_none()).collect();
                 if js.is_empty() {
                     return Ok(());
                 }
                 for (&j, found) in js.iter().zip(last_matches(batch, 0, &names, keys, &js)?) {
                     if let Some(i) = found {
-                        out[j] = Some(Hit::Log { rows: batch.clone(), i, n, b, ms: seg.ts_ms });
+                        out[j] = Some(Hit::Log { rows: with_ids(&rows, b, n)?, i, n, b, ms: seg.ts_ms });
                     }
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Batch `b` of segment `n`'s `rows`, its rows' ids as a read of the table gives them (`row_stamps::identified`): what another
+/// database's INSERT sent carries none, and an UPDATE by key then took its row for a new one, and counted it twice.
+fn with_ids(rows: &[RecordBatch], b: usize, n: u64) -> Result<RecordBatch> {
+    let batch = rows.get(b).context("a segment's batch is missing")?;
+    match batch.column_by_name(crate::text::ROW_ID) {
+        Some(_) => Ok(batch.clone()),
+        None => crate::row_stamps::identified(batch, n, rows[..b].iter().map(|b| b.num_rows() as u64).sum()),
+    }
 }
 
 /// `lookup`, with the row's `_version` (the commit that wrote it) and `_created_at` (µs): what a

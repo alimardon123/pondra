@@ -7433,9 +7433,24 @@ mod tests {
             here.lake.attach("far", far).unwrap();
             run("INSERT INTO far.t (v) VALUES (31)").await.unwrap_or_else(|e| panic!("{e:#}"));
             assert_eq!(run("SELECT id > 515 FROM far.t WHERE v = 31").await.unwrap(), "true");
-            let two = crate::routines::Request { sql: "INSERT INTO far.t (v) VALUES (32), (33)".into(), ..Default::default() };
-            let who = crate::routines::Who::signed(Principal::node(), crate::auth::Role::Admin, false);
-            assert_eq!(Box::pin(crate::statement::run_count(&here, two, crate::statement::How::NONE, who)).await.unwrap(), 2, "the rows its door counts");
+            // (what its door counts: the rows of the table itself; and an UPDATE by key finds the rows sent there by their ids, which
+            // they keep)
+            let ids = "SELECT string_agg(_row_id::text, ' ' ORDER BY k) FROM far.keyed WHERE k > 100";
+            let mut before = None;
+            for (sql, n) in [
+                ("INSERT INTO far.t (v) VALUES (32), (33)", 2),
+                ("INSERT INTO far.keyed (k, v) VALUES (101, 1), (102, 2), (103, 3)", 3),
+                ("UPDATE far.keyed SET v = 9 WHERE k = 103", 1),
+                ("UPDATE far.keyed SET v = 9 WHERE k IN (101, 102, 103)", 3),
+            ] {
+                let who = crate::routines::Who::signed(Principal::node(), crate::auth::Role::Admin, false);
+                let asked = crate::routines::Request { sql: sql.into(), ..Default::default() };
+                assert_eq!(Box::pin(crate::statement::run_count(&here, asked, crate::statement::How::NONE, who)).await.unwrap(), n, "{sql}");
+                if sql.contains("keyed") {
+                    let now = run(ids).await.unwrap();
+                    assert_eq!(*before.get_or_insert_with(|| now.clone()), now, "{sql}");
+                }
+            }
             assert_eq!(run("SELECT count(*) - count(DISTINCT id) FROM shop.t").await.unwrap(), "0", "no number twice");
 
             // A row its CHECK refuses is told by the grants that name that table here, never by those on this lake's `t`

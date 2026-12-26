@@ -4589,7 +4589,7 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
             Some(r) => request_mark(&other, r, &job).await,
             None => None,
         };
-        let out = deliver(&other.url, req, &job, false, &lake.node).await.map_err(there);
+        let out = inserted(&other.url, req, &table, &job, false, &lake.node).await.map_err(there);
         if out.is_ok() {
             seen_mark(&other, mark).await;
         }
@@ -5451,7 +5451,7 @@ async fn through_bucket_one(lake: &Arc<Lake>, stmt: Stmt, statement_job: &str, f
     };
     let mark = request_mark(&target, &req, statement_job).await;
     // (the process's job, not the statement's: a run started over again keeps it, and gives each statement its part again)
-    let mut out = deliver(&target.url, Some(req), job(), true, &lake.node).await?;
+    let mut out = inserted(&target.url, Some(req), &table, job(), true, &lake.node).await?;
     crate::seq::told(&mut out, named.as_deref().and_then(|n| n.split('.').next()));
     seen_mark(&target, mark).await;
     Ok(out)
@@ -5562,18 +5562,21 @@ pub async fn through_bucket(dir: &str, req: Request, node: &Arc<NodeState>) -> R
 /// bucket alone: its leader didn't answer it (`by_inbox`), or would refuse it (`through_bucket`). `req` None is
 /// nothing to record (`lead_only`): the lake is led for the moment, and its inbox answered.
 fn deliver<'a>(dir: &'a str, req: Option<Request>, job: &'a str, one_off: bool, node: &'a Arc<NodeState>) -> futures::future::BoxFuture<'a, Result<Value>> {
-    // (a flush's ack counts no rows: they are those that were sent)
+    delivered(dir, req, job, one_off, node, summary)
+}
+
+/// `deliver`, an INSERT's answer telling the rows it put into `table`, those its flush holds for it: its leader's says only that
+/// they are in, and the flush has rows for the views that follow the table too.
+async fn inserted(dir: &str, req: Option<Request>, table: &str, job: &str, one_off: bool, node: &Arc<NodeState>) -> Result<Value> {
     let rows = match &req {
-        Some(Request::Flush(body)) => decode_flush(body.clone()).map(|f| f.rows()).ok(),
+        Some(Request::Flush(body)) => Some(decode_flush(body.clone())?.parts.iter().filter(|p| p.table == table).map(|p| p.rows).sum::<u64>()),
         _ => None,
     };
-    Box::pin(async move {
-        let mut out = delivered(dir, req, job, one_off, node, summary).await?;
-        if let Some(rows) = rows.filter(|_| out["committed"] == true) {
-            out["rows"] = rows.into();
-        }
-        Ok(out)
-    })
+    let mut out = deliver(dir, req, job, one_off, node).await?;
+    if let Some(rows) = rows.filter(|_| out["committed"] == true) {
+        out["rows"] = rows.into();
+    }
+    Ok(out)
 }
 
 /// `deliver`, its caller hearing of the leader's answer (and whether it is a flush's) what `said` makes of it.
