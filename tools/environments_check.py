@@ -6,7 +6,8 @@ retention; `pondra.diff` tells their rows apart; `ALTER DATABASE dev REFRESH [t]
 a branch; `DROP DATABASE … PURGE` lets go (a plain DROP keeps it to be undropped, pins and all). A base that signs in on its own (a user, no token shared with the
 branch): its branch's REFRESH and unpin go by the branch's own key, and a clone's REFRESH stays within
 the schemas it took (`signed_in_check`). Who makes a branch and who may drop it: `owners_check` (a user
-with CLONE branches a database and owns the branch; only its owner, or an admin, drops it).
+with CLONE branches a database and owns the branch; only its owner, or an admin, drops it). What a branch
+holds back of what its maker may not read in the base: `withheld_check` (ADR-162).
 
   environments_check.py [--new target/release/pondra] [--work DIR] [--port 9780] [--s3]
   environments_check.py --across [--new target/release/pondra] [--work DIR] [--port 9780]
@@ -29,7 +30,7 @@ import argparse, base64, glob, http.client, http.server, json, os, re, shutil, s
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from upgrade_check import Node, Failed, NODES, OWNER, stop_all, gone  # (a node started and stopped as a scheduler would)
+from upgrade_check import Node, Failed, NODES, OWNER, TOKEN, stop_all, gone  # (a node started and stopped as a scheduler would)
 
 
 def keys(lake):
@@ -44,6 +45,27 @@ def keys(lake):
 
 def parquet(lake):
     return [k for k in keys(lake) if "/data/" in k and k.endswith(".parquet")]
+
+
+def marked(folder, mark):
+    """The files under `folder` that hold `mark`: as bytes, and inside each zstd frame of them (the catalog's segments and the
+    parquet files are zstd-compressed, so a plain search finds none of them)."""
+    import zstandard
+    magic, found = b"\x28\xb5\x2f\xfd", []
+    for k in keys(folder):
+        if not os.path.isfile(k):
+            continue
+        data = open(k, "rb").read()
+        texts, i = [data], data.find(magic)
+        while i >= 0:
+            try:
+                texts.append(zstandard.ZstdDecompressor().stream_reader(data[i:]).read(64 << 20))
+            except zstandard.ZstdError:
+                pass
+            i = data.find(magic, i + 1)
+        if any(mark.encode() in t for t in texts):
+            found.append(k)
+    return found
 
 
 def raw(port, method, path, body, headers):
@@ -624,15 +646,24 @@ def across_check(bin, work, port):
         dev.q("CREATE USER dana PASSWORD 'dana-password-1'")
         dev.q("GRANT CLONE ON DATABASE prod TO dana")
         dana = {"Authorization": "Basic " + base64.b64encode(b"dana:dana-password-1").decode()}
-        made_dana = raw(port + 1, "POST", "/sql", "CREATE DATABASE dana CLONE prod", dana)[0]
+        made_dana, told = raw(port + 1, "POST", "/sql", "CREATE DATABASE dana CLONE prod", dana)
         owner_dana = rows(dev, "SELECT owner FROM pondra.databases WHERE name = 'dana'")
+        # (prod decides: dev_server, whose token pins it there, holds CLONE and no SELECT yet)
+        bare = rows(dev, "SELECT count(*) FROM dana.sales.orders") + rows(dev, "SELECT count(*) FROM dana.sales.k") + rows(dev, "SELECT count(*) FROM dana.sales.totals")
+        kept_back = refused(dev, "ALTER DATABASE dana REFRESH sales.orders")
+        checks["a base on another server goes by the rights of the user its pin is asked with: with CLONE and no SELECT the tables come without rows, the notice and REFRESH naming dev_server"] = \
+            bare == [(0,), (0,), (0,)] and "dev_server may not read" in told and "sales.orders" in told and "dev_server may not read sales.orders whole" in kept_back or [bare, told[:500], kept_back[:300]]
+        prod.q("GRANT SELECT ON SCHEMA sales TO dev_server")
+        dev.q("ALTER DATABASE dana REFRESH")
+        checks["…granted SELECT since, a REFRESH brings them whole"] = rows(dev, "SELECT id, amount FROM dana.sales.orders ORDER BY id") == before
         dropped_dana = raw(port + 1, "POST", "/sql", "DROP DATABASE dana PURGE", dana)[0]  # (PURGE: its pin on prod goes too, as the counts below expect)
         checks["a user of dev granted CLONE ON DATABASE prod (attached) branches it on dev, and owns it"] = \
             made_dana == 200 and owner_dana == [("dana",)] and dropped_dana == 200
         dev.q("CREATE DATABASE ali CLONE prod")
         cloned_at = time.time()
         checks["CREATE DATABASE ali CLONE prod on dev keeps its folder in acme-dev and copies no file of prod's"] = \
-            len(keys(ali_lake)) > 0 and not keys("s3://acme-prod/ali") and parquet(ali_lake) == []
+            len(keys(ali_lake)) > 0 and not keys("s3://acme-prod/ali") and not {os.path.basename(f) for f in parquet(ali_lake)} & {os.path.basename(f) for f in files_before} \
+            and len(parquet(ali_lake)) <= 3 or parquet(ali_lake)  # (dev_server may not read hr: the rows not yet in files are folded into ali's own, the log never copied)
         ali_bases = bases(ali_lake)
         checks["ali's key to its pin in prod is kept sealed by dev's master key: no pb_ in its objects, and its catalog shows it sealed"] = \
             not any(re.search(rb"pb_[\w-]{43}", o) for o in objects(ali_lake)) and '"sealed"' in ali_bases and "pb_" not in ali_bases  # (a key, not three bytes a packed object has by chance)
@@ -981,7 +1012,7 @@ def layout_b_check(bin, work, port):
         dev_tok = gh_given(gh_log, "secret", "set", "PONDRA_DEV_TOKEN_SALES")
         checks["pondra ci init again: dev's server attaches prod, so ci_pr_sales is made there, and its token is PONDRA_DEV_TOKEN_SALES in gh"] = \
             f"ci_pr_sales on {dev_url}" in again and bool(dev_tok) and dev_tok.startswith("pt_")
-        granted = [(g, p.upper(), k, n) for g, p, k, n in rows(dev, "SELECT grantee, privilege, on_kind, on_name FROM pondra.grants")]
+        granted = [(g, p.upper(), k, n) for g, p, k, n in rows(dev, "SELECT grantee, privilege, on_kind, coalesce(on_name, '') AS on_name FROM pondra.grants")]
         checks["ci_pr_sales holds CLONE on prod on dev's server, where prod is attached (pondra.grants)"] = ("ci_pr_sales", "CLONE", "database", "prod") in granted
 
         # A pull request adds a view. Its branch is made on dev from prod with ci's token: prod's rows, and no file of
@@ -1062,6 +1093,7 @@ def owners_check(bin, work, port, root):
         oprod.q("GRANT CLONE ON DATABASE oprod TO ali")
         oprod.q("GRANT CLONE ON DATABASE oprod TO bob")
         oprod.q("GRANT CLONE ON SCHEMA sales TO cleo")
+        oprod.q("GRANT SELECT ON SCHEMA sales TO cleo")
         oprod.q("GRANT SELECT ON ALL TABLES TO sam")
 
         made = as_(oprod, "ali", "CREATE DATABASE ali_b CLONE oprod")[0]
@@ -1177,32 +1209,13 @@ def limited_clone_check(bin, work, port, root):
     prod.q("INSERT INTO hr.big SELECT x, 'HRMARK-big-' || CAST(x AS VARCHAR) FROM generate_series(1, 200000) AS s(x)")
     prod.q("CREATE USER ann PASSWORD 'ann-password-1'")
     prod.q("GRANT CLONE ON SCHEMA sales TO ann")
+    prod.q("GRANT SELECT ON SCHEMA sales TO ann")
     prod.q("CREATE USER bob PASSWORD 'bob-password-1'")
     prod.q("GRANT SELECT ON hr.pay TO bob")
     prod.q("CREATE ROLE analyst")
     prod.q("GRANT SELECT ON sales.orders TO analyst")
     prod.q("GRANT SELECT ON hr.pay TO analyst")
     prod.q("INSERT INTO sales.orders VALUES (2, 3.0, 'SALESMARK-2')")  # (untiered: in the log, not in files)
-
-    def marked(folder, mark):
-        """The files under `folder` that hold `mark`: as bytes, and inside each zstd frame of them (the catalog's segments and the
-        parquet files are zstd-compressed, so a plain search finds none of them)."""
-        import zstandard
-        magic, found = b"\x28\xb5\x2f\xfd", []
-        for k in keys(folder):
-            if not os.path.isfile(k):
-                continue
-            data = open(k, "rb").read()
-            texts, i = [data], data.find(magic)
-            while i >= 0:
-                try:
-                    texts.append(zstandard.ZstdDecompressor().stream_reader(data[i:]).read(64 << 20))
-                except zstandard.ZstdError:
-                    pass
-                i = data.find(magic, i + 1)
-            if any(mark.encode() in t for t in texts):
-                found.append(k)
-        return found
 
     checks["control: prod's folder holds the small and the big hr markers (the search reads through the compression)"] = \
         bool(marked(prod_dir, "HRMARK-big-777")) and bool(marked(prod_dir, "HRMARK-small"))
@@ -1234,6 +1247,115 @@ def limited_clone_check(bin, work, port, root):
     return checks
 
 
+def withheld_check(bin, work, port, root):
+    """A clone keeps its base's protections (ADR-162, invariant 640): whoever holds CLONE owns the branch, and a table they may
+    not read whole in the base (a column grant, a filter on rows, no grant) is there with no rows, nor are its rows in the
+    branch's folder: not those in files, those still in the log, the old versions of a changed one, a view's worked out from
+    them, nor a dropped table's. REFRESH goes by the maker's rights as they are then."""
+    prod_dir = root + "/wprod"
+    prod = Node(bin, prod_dir, port + 50, work, env={"PONDRA_PURGE_ROWS": "100000"}).start()
+    users = ["ann", "bob", "cat", "dan", "eve"]
+    basic = {u: {"Authorization": "Basic " + base64.b64encode(f"{u}:{u}-password-1".encode()).decode()} for u in users}
+    checks = {}
+
+    def rows(n, sql):
+        return [tuple(r.values()) for r in n.q(sql)]
+
+    def as_(n, user, sql):
+        """What a user's statement answers: (status, text)."""
+        return raw(n.port, "POST", "/sql", sql, basic[user])
+
+    def counts(db):
+        """How many rows each table and view of a branch has."""
+        return {t: rows(prod, f"SELECT count(*) FROM {db}.{t}")[0][0] for t in ["sales.orders", "sales.lines", "hr.pay", "hr.people", "hr.by_note", "hr.totals"]}
+
+    try:
+        for sql in ["CREATE SCHEMA sales", "CREATE SCHEMA hr",
+                    "CREATE TABLE sales.orders (id BIGINT, note VARCHAR)", "INSERT INTO sales.orders VALUES (1, 'SALESMARK-1'), (2, 'SALESMARK-2')",
+                    "CREATE TABLE hr.people (id BIGINT PRIMARY KEY, note VARCHAR)", "INSERT INTO hr.people VALUES (1, 'PAYMARK-person')",
+                    "CREATE TABLE sales.lines (id BIGINT, who BIGINT CONSTRAINT by_whom REFERENCES hr.people)", "INSERT INTO sales.lines VALUES (1, 1)",
+                    "CREATE TABLE hr.pay (id BIGINT, dept VARCHAR, note VARCHAR)", "INSERT INTO hr.pay VALUES (1, 'eng', 'PAYMARK-filed'), (2, 'ops', 'PAYMARK-old')",
+                    "CREATE MATERIALIZED VIEW hr.by_note AS SELECT note, count(*) AS n FROM hr.pay GROUP BY note",
+                    "CREATE MATERIALIZED VIEW hr.totals AS SELECT dept, count(*) AS n FROM hr.pay GROUP BY dept",
+                    "CREATE TABLE hr.gone (id BIGINT, note VARCHAR)"]:
+            prod.q(sql)
+        prod.post("/tier")
+        for sql in ["UPDATE hr.pay SET note = 'PAYMARK-new' WHERE id = 2", "INSERT INTO hr.pay VALUES (3, 'eng', 'PAYMARK-logged')",
+                    "INSERT INTO hr.pay SELECT x, 'ops', 'PAYMARK-big-' || CAST(x AS VARCHAR) FROM generate_series(4, 20000) AS s(x)",
+                    "INSERT INTO hr.gone VALUES (1, 'PAYMARK-dropped')", "DROP TABLE hr.gone", "INSERT INTO sales.orders VALUES (3, 'SALESMARK-logged')", "CREATE ROLE analyst"]:
+            prod.q(sql)
+        for u in users:
+            prod.q(f"CREATE USER {u} PASSWORD '{u}-password-1'")
+            prod.q(f"GRANT CLONE ON DATABASE wprod TO {u}")
+        for sql in ["GRANT SELECT ON sales.orders TO ann", "GRANT SELECT ON sales.lines TO ann", "GRANT SELECT (id) ON hr.pay TO ann", "GRANT SELECT ON hr.totals TO ann",
+                    "GRANT SELECT ON sales.orders TO bob", "GRANT SELECT ON hr.pay TO bob WHERE dept = 'eng'", "GRANT SELECT ON ALL TABLES TO cat",
+                    "GRANT SELECT ON SCHEMA sales TO analyst", "GRANT analyst TO eve"]:
+            prod.q(sql)
+        end = time.time() + 60  # (the views have taken in every row)
+        while rows(prod, "SELECT sum(n) FROM hr.by_note") != [(20000,)] or rows(prod, "SELECT sum(n) FROM hr.totals") != [(20000,)]:
+            if time.time() > end:
+                raise Failed("hr's views didn't take in every row")
+            time.sleep(0.3)
+        all_of = counts("wprod")
+        checks["control: prod's folder holds every kind of hidden row (in files, in the log, an old version, a view's, a dropped table's)"] = \
+            all(marked(prod_dir, "PAYMARK-" + m) for m in ["person", "filed", "old", "new", "logged", "big-777", "dropped"])
+
+        made = {u: as_(prod, u, f"CREATE DATABASE {u}_b CLONE wprod") for u in users}
+        checks["each user with CLONE makes a branch: %s" % {u: m[0] for u, m in made.items()}] = all(m[0] == 200 for m in made.values())
+        none = {t: 0 for t in all_of}
+        want = {"ann": {**none, "sales.orders": 3, "sales.lines": 1, "hr.totals": 2},  # (a column grant is not whole; a view by its own grant)
+                "bob": {**none, "sales.orders": 3},  # (nor is one with a filter on its rows)
+                "cat": all_of, "dan": none,
+                "eve": {**none, "sales.orders": 3, "sales.lines": 1}}  # (through a role)
+        for u in users:
+            got = counts(u + "_b")
+            checks[f"{u}'s branch has the rows of what {u} reads whole in prod, and no other: {got}"] = got == want[u]
+        folder = lambda u: rows(prod, f"SELECT location FROM pondra.databases WHERE name = '{u}_b'")[0][0]
+        for u in ["ann", "bob", "dan", "eve"]:
+            leaked = marked(folder(u), "PAYMARK")
+            checks[f"no hidden row is in {u}'s branch's folder, in its catalog, its log or its files: {leaked}"] = leaked == []
+        checks["control: the same search finds ann's logged order in her branch's folder, and hr's rows in cat's (its own are copied or listed)"] = \
+            bool(marked(folder("ann"), "SALESMARK-logged")) and bool(marked(folder("cat"), "PAYMARK-logged"))
+        told = made["ann"][1]
+        checks["the notice names the tables without rows, whose rights they lack and the grant; cat's has none: %s" % told[:700]] = \
+            "without rows, as ann may not read them whole in wprod: hr.by_note, hr.pay, hr.people (GRANT SELECT ON" in told and "TO ann)" in told and "CREATE OR REPLACE fills hr.by_note" in told and "by_whom is NOT ENFORCED" in told \
+            and "without rows" not in made["cat"][1]
+
+        prod.q("INSERT INTO sales.orders VALUES (4, 'SALESMARK-4')")
+        prod.q("INSERT INTO hr.pay VALUES (30001, 'eng', 'PAYMARK-later')")
+        ann = Node(bin, folder("ann"), port + 51, work).start()  # (the branch's own node: its REFRESH goes by its key)
+        try:
+            wrote = [as_(ann, "ann", s) for s in ["INSERT INTO sales.lines VALUES (2, 77)", "INSERT INTO hr.pay VALUES (7, 'eng', 'mine')"]]
+            checks["ann owns the branch: she writes its tables, one whose key names a table without rows too"] = [w[0] for w in wrote] == [200, 200] or wrote
+            time.sleep(2)
+            checks["…and a view that came without rows doesn't fill itself with the base's: %s" % rows(ann, "SELECT note, n FROM hr.by_note")] = rows(ann, "SELECT count(*) FROM hr.by_note WHERE note LIKE 'PAY%'") == [(0,)]
+            status, text = as_(ann, "ann", "ALTER DATABASE ann_b REFRESH hr.pay")
+            checks["REFRESH of a table ann may not read whole is refused by name: %s" % text[:200]] = status != 200 and "ann may not read hr.pay whole in wprod" in text
+            by_view = as_(ann, "ann", "ALTER DATABASE ann_b REFRESH hr.by_note")
+            checks["…and so is one of a view she may not read"] = by_view[0] != 200 and "ann may not read hr.by_note whole" in by_view[1] or by_view
+        finally:
+            ann.stop()
+        by_admin = raw(port + 50, "POST", "/sql", "ALTER DATABASE ann_b REFRESH hr.pay", {"Authorization": f"Bearer {TOKEN}"})
+        checks["…asked from the base by an admin too: the branch is ann's, and goes by her rights"] = by_admin[0] != 200 and "may not read hr.pay whole" in by_admin[1] or by_admin
+        prod.q("INSERT INTO ann_b.sales.orders VALUES (99, 'mine')")
+        status, text = raw(port + 50, "POST", "/sql", "ALTER DATABASE ann_b REFRESH", {"Authorization": f"Bearer {TOKEN}"})
+        checks["a plain REFRESH brings what she may read, leaves the rest as it is and names it: %s" % text[:400]] = \
+            status == 200 and "not refreshed, as ann may not read them whole" in text and "hr.pay" in text \
+            and rows(prod, "SELECT id FROM ann_b.sales.orders ORDER BY id") == [(1,), (2,), (3,), (4,)] and rows(prod, "SELECT note FROM ann_b.hr.pay") == [("mine",)]
+        checks["…and no hidden row came with it"] = marked(folder("ann"), "PAYMARK") == []
+
+        prod.q("GRANT SELECT ON hr.pay TO ann")
+        status, text = raw(port + 50, "POST", "/sql", "ALTER DATABASE ann_b REFRESH hr.pay", {"Authorization": f"Bearer {TOKEN}"})
+        got = counts("ann_b")
+        checks["granted SELECT on hr.pay since, REFRESH brings it whole; the view of it she still may not read comes without rows: %s %s" % (got, text[:300])] = \
+            status == 200 and got["hr.pay"] == 20001 and got["hr.by_note"] == 0 and got["hr.totals"] == 2 and "hr.by_note" in text
+        prod.q("CREATE DATABASE whole_b CLONE wprod")
+        checks["an admin's branch has every row, as before"] = counts("whole_b") == counts("wprod")
+        return checks
+    finally:
+        prod.stop()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--new", default=os.path.join(HERE, "..", "target", "release", "pondra"), help="this build's binary")
@@ -1249,7 +1371,7 @@ def main():
     parts = [lambda: across_check(new, work, a.port)] if a.across else [
         lambda: environments_check(new, work, a.port, root), lambda: signed_in_check(new, work, a.port, root),
         lambda: protect_check(new, work, a.port, root), lambda: layout_b_check(new, work, a.port), lambda: owners_check(new, work, a.port, root),
-        lambda: sealed_later_check(new, work, a.port, root), lambda: limited_clone_check(new, work, a.port, root)]
+        lambda: sealed_later_check(new, work, a.port, root), lambda: limited_clone_check(new, work, a.port, root), lambda: withheld_check(new, work, a.port, root)]
     checks = {}
     try:
         for i, part in enumerate(parts):

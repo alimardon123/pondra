@@ -758,9 +758,10 @@ def project_check(bin, work, port, checks):
         and "pondra apply prod" in runs(jobs["prod"])
     checks["pondra ci init: prod is protected in pondra.toml, under [env.prod]"] = \
         tomllib.loads(open(os.path.join(proj, "pondra.toml")).read()).get("env", {}).get("prod", {}).get("protected") is True
-    granted = [(g, p.upper(), k, n) for g, p, k, n in rows("prod", "SELECT grantee, privilege, on_kind, on_name FROM pondra.grants")]
+    granted = [(g, p.upper(), k, n) for g, p, k, n in rows("prod", "SELECT grantee, privilege, on_kind, coalesce(on_name, '') AS on_name FROM pondra.grants")]
     # (ci_pr_sales may clone the schemas the project names, on prod, where its branches are made: CLONE ON SCHEMA, not the database, C)
-    checks["pondra ci init: ci_pr_sales, ci_test_sales and ci_prod_sales made on prod: CLONE on the schemas the project names for ci_pr_sales (not the database), CLONE on the database for test's, and APPLY for prod's (pondra.grants)"] = \
+    checks["pondra ci init: ci_pr_sales, ci_test_sales and ci_prod_sales made on prod: CLONE on the schemas the project names for ci_pr_sales (not the database), CLONE on the database for test's, each with SELECT on the same (a clone's rows go by it, ADR-162), and APPLY for prod's (pondra.grants)"] = \
+        ("ci_pr_sales", "SELECT", "schema", "sales") in granted and ("ci_pr_sales", "SELECT", "schema", "public") in granted and ("ci_test_sales", "SELECT", "lake", "") in [(g, p, k, n or "") for g, p, k, n in granted] and \
         ("ci_pr_sales", "CLONE", "schema", "sales") in granted and ("ci_pr_sales", "CLONE", "schema", "public") in granted \
         and ("ci_pr_sales", "CLONE", "database", "prod") not in granted \
         and ("ci_test_sales", "CLONE", "database", "prod") in granted and ("ci_prod_sales", "APPLY", "database", "prod") in granted
@@ -902,8 +903,8 @@ def project_check(bin, work, port, checks):
     toml_now = open(os.path.join(proj, "pondra.toml")).read()
     write("pondra.toml", toml_now.replace('[env.test]\nclone = "prod"\n', '[env.test]\nclone = "prod"\nprotected = true\n'))
     ci_run()
-    on_test = [(g, p.upper(), k, n) for g, p, k, n in rows("test", "SELECT grantee, privilege, on_kind, on_name FROM pondra.grants")]
-    on_prod = [(g, p.upper(), k, n) for g, p, k, n in rows("prod", "SELECT grantee, privilege, on_kind, on_name FROM pondra.grants")]
+    on_test = [(g, p.upper(), k, n) for g, p, k, n in rows("test", "SELECT grantee, privilege, on_kind, coalesce(on_name, '') AS on_name FROM pondra.grants")]
+    on_prod = [(g, p.upper(), k, n) for g, p, k, n in rows("prod", "SELECT grantee, privilege, on_kind, coalesce(on_name, '') AS on_name FROM pondra.grants")]
     checks["pondra ci init, test protected: ci_test_sales given APPLY on test (test's own grants), as ci_prod_sales on prod"] = \
         ("ci_test_sales", "APPLY", "database", "test") in on_test and ("ci_prod_sales", "APPLY", "database", "prod") in on_prod
     write("pondra.toml", toml_now)
@@ -1235,12 +1236,15 @@ def limited_ci_check(bin, work, port, checks):
         def pr_grants():
             return sorted(r[0] for r in rows("prod", "SELECT on_name FROM pondra.grants WHERE grantee = 'ci_pr_sales' AND privilege = 'CLONE' AND on_kind = 'schema'"))
 
+        def pr_reads():
+            return sorted(r[0] for r in rows("prod", "SELECT on_name FROM pondra.grants WHERE grantee = 'ci_pr_sales' AND privilege = 'SELECT' AND on_kind = 'schema'"))
+
         def whole_database():
             return rows("prod", "SELECT count(*) FROM pondra.grants WHERE grantee = 'ci_pr_sales' AND privilege = 'CLONE' AND on_kind = 'database'") != [(0,)]
 
         out = pondra("ci", "init", "--host", "none")
         checks["ci init: ci_pr_sales may clone the schemas the files name that prod has, and public (granted as CLONE ON SCHEMA): %s" % pr_grants()] = \
-            pr_grants() == ["hr", "public", "sales"] and "ci_pr_sales may clone" in out and not whole_database()
+            pr_grants() == pr_reads() == ["hr", "public", "sales"] and "ci_pr_sales may clone" in out and not whole_database()
 
         q("prod", "CREATE DATABASE tlim CLONE prod WITH (schemas = (sales))")
         refused = pondra("apply", "tlim", ok=False)
@@ -1251,7 +1255,7 @@ def limited_ci_check(bin, work, port, checks):
         q("prod", "CREATE VIEW sales.reads_hr AS SELECT id FROM hr.pay")
         out2 = pondra("ci", "init", "--host", "none")
         checks["ci init again, after the files stop naming hr: hr taken back (REVOKE), and a view of prod's in sales that reads hr is named, not widened: %s" % pr_grants()] = \
-            pr_grants() == ["public", "sales"] and "sales.reads_hr reads hr" in out2 and "GRANT CLONE ON SCHEMA hr TO ci_pr_sales" in out2
+            pr_grants() == pr_reads() == ["public", "sales"] and "sales.reads_hr reads hr" in out2 and "GRANT CLONE ON SCHEMA hr TO ci_pr_sales" in out2
 
         probe = q("prod", "CREATE TOKEN probe FOR USER ci_pr_sales")["token"]
         req = urllib.request.Request(f"{base}/db/prod/export", headers={"Authorization": f"Bearer {probe}"})
