@@ -31,6 +31,7 @@ use crate::answer::Answer;
 use crate::routines::Who;
 use crate::app::App;
 use crate::branch::{Identity, IDENTITY}; // (what a database is: `branch` keeps it, as a clone makes it)
+use crate::envs::{Toml, BRANCH};
 use crate::applies::{bind, last_finished, records, split_key, Record, Shape, LOCK}; // (an apply's record, as the lake keeps it)
 use crate::store::{json, Lake, TableMeta};
 use anyhow::{bail, ensure, Context, Result};
@@ -108,43 +109,8 @@ pub struct Ask {
     pub reason: Option<String>, // why, in the caller's words: an emergency's (E10)
 }
 
-#[derive(Deserialize, Default)]
-struct Toml {
-    #[serde(default)]
-    project: Section,
-    #[serde(default)]
-    env: BTreeMap<String, Env>,
-}
-
-#[derive(Deserialize, Default)]
-struct Section {
-    #[serde(default)]
-    name: String,
-}
-
-#[derive(Deserialize, Default)]
-struct Env {
-    #[serde(default)]
-    values: BTreeMap<String, toml::Value>,
-    #[serde(default)]
-    attach: BTreeMap<String, Attach>,
-    #[serde(default)]
-    protected: bool, // (its database is protected once an apply has made it true: `protect.rs`)
-}
-
-#[derive(Deserialize, Clone)]
-struct Attach {
-    url: String,
-    #[serde(default, rename = "type")]
-    kind: Option<String>,
-    #[serde(default)]
-    read_only: bool, // ATTACH's READ_ONLY
-    #[serde(default)]
-    endpoint: Option<String>, // ATTACH's ENDPOINT (TYPE iceberg's)
-}
-
 /// The ATTACH that makes an environment's attachment: its url, then the options it sets (as ATTACH takes them).
-fn attach_sql(name: &str, a: &Attach) -> String {
+fn attach_sql(name: &str, a: &crate::envs::Attach) -> String {
     let mut opts: Vec<String> = vec![];
     if let Some(t) = &a.kind {
         opts.push(format!("TYPE {t}"));
@@ -276,18 +242,23 @@ pub(crate) fn project(ask: &Ask) -> Result<Project> {
     if let Some((path, what)) = ask.files.keys().find_map(|p| Some((p, later_object(p)?))) {
         return Err(crate::codes::coded("0A000", format!("{path}: {what}; until then a project's objects are .sql files")));
     }
-    let toml: Toml = match ask.files.get("pondra.toml") {
-        Some(t) => toml::from_str(t).context("pondra.toml")?,
+    let toml = match ask.files.get("pondra.toml") {
+        Some(t) => crate::envs::read(t)?,
         None => Toml::default(),
     };
     ensure!(!toml.project.name.is_empty(), "pondra.toml says the project's name: [project] name = \"sales\" (pondra init writes one)");
     ensure!(toml.project.name.chars().all(|c| c.is_alphanumeric() || "_-".contains(c)), "a project's name is letters, digits, _ and -");
-    if let Some(e) = ask.env.as_ref().filter(|e| !toml.env.contains_key(*e)) {
+    // (a branch's values are `[branch]`'s: the CLI sends the name `branch` for every branch, and only where [branch] is)
+    let declared = |e: &str| toml.env.contains_key(e) || (e == BRANCH && toml.branch.is_some());
+    if let Some(e) = ask.env.as_ref().filter(|e| !declared(e)) {
         // (the CLI sends only a declared name: `project::section`)
-        let list = if toml.env.is_empty() { "none".to_string() } else { toml.env.keys().cloned().collect::<Vec<_>>().join(", ") };
+        let mut names: Vec<String> = toml.env.keys().cloned().collect();
+        names.extend(toml.branch.as_ref().map(|_| BRANCH.to_string()));
+        let list = if names.is_empty() { "none".to_string() } else { names.join(", ") };
         return Err(crate::codes::coded("22023", format!("env '{e}' isn't in pondra.toml, which declares {list}: name one of them, or add [env.{e}]")));
     }
-    let env = match &ask.env {
+    let env = match ask.env.as_deref() {
+        Some(BRANCH) => toml.branch.as_ref(),
         Some(e) => toml.env.get(e),
         None => None,
     };
@@ -1125,7 +1096,7 @@ pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
         authorize(app, who.clone(), applier).await?;
     }
     // (checked, not bound: the apply that binds it is `keep`'s, under the lock)
-    bind(&crate::ddl::lake_name(&app.lake), app.lake.cat.get::<Identity>(IDENTITY).await?.as_ref(), ask.env.as_deref(), "", 0)?;
+    bind(&crate::ddl::lake_name(&app.lake), app.lake.cat.get::<Identity>(IDENTITY).await?.as_ref(), ask.env.as_deref(), None, "", 0)?; // (the project is recorded by `keep`, not checked here)
     if verb == Verb::Status {
         return crate::status::status(app, &ask, who).await;
     }
@@ -1457,6 +1428,7 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envs::Attach;
     use crate::applies::{keep, record_key};
 
     /// The token lent to a Python procedure that a migration calls signs in whoever applies (`Who::lend`), here a user
