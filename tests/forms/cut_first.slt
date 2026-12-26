@@ -176,6 +176,7 @@ SELECT DISTINCT c FROM (SELECT c FROM cut_h ORDER BY a OFFSET 8) q
 
 statement ok
 DROP TABLE cut_h
+
 # (two select lists over the sort, neither of which shows what it sorts by)
 statement ok
 CREATE TABLE cut_l (id INT PRIMARY KEY, x NUMERIC(6, 2), name TEXT)
