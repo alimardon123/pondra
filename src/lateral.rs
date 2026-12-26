@@ -308,14 +308,15 @@ fn after_an_item(sql: &str) -> bool {
 /// t.n * 10 AS v) r`), which Postgres refuses unless it is written LATERAL, is one. Only a name that no select it is inside
 /// (`enclosing`) has and the subquery doesn't make: Postgres reads such a name as the enclosing select's (a subquery that
 /// isn't LATERAL doesn't see its FROM's other items), and so does Pondra. A subquery with no FROM reads an earlier item's
-/// column by its bare name too (`(SELECT n * 10 AS v)`), in a select inside no other, where nothing else could have it.
-/// Whether any was.
+/// column by its bare name too (`(SELECT n * 10 AS v)`), in a select inside no other, where nothing else could have it. Not
+/// the side a RIGHT or a FULL JOIN keeps every row of, which reads no other item in any database: a name there is a unit
+/// (`date_diff(a, b, DAY)`) or a field. Whether any was.
 fn implicit(s: &mut ast::Select, enclosing: &[Vec<String>]) -> bool {
     let mut earlier: Vec<String> = vec![];
     let mut changed = false;
     for t in &mut s.from {
-        for f in std::iter::once(&mut t.relation).chain(t.joins.iter_mut().map(|j| &mut j.relation)) {
-            if let ast::TableFactor::Derived { lateral: lateral @ false, subquery, .. } = f {
+        for (f, kept) in std::iter::once((&mut t.relation, false)).chain(t.joins.iter_mut().map(|j| (&mut j.relation, keeps(&j.join_operator)))) {
+            if let (ast::TableFactor::Derived { lateral: lateral @ false, subquery, .. }, false) = (&mut *f, kept) {
                 let reads = |q: &String| earlier.contains(q) && !enclosing.iter().flatten().any(|n| n == q);
                 if !earlier.is_empty() && (free_names(subquery).iter().any(reads) || (enclosing.is_empty() && bare(subquery))) {
                     *lateral = true;
@@ -326,6 +327,12 @@ fn implicit(s: &mut ast::Select, enclosing: &[Vec<String>]) -> bool {
         }
     }
     changed
+}
+
+/// Whether a join keeps every row of its right side.
+fn keeps(j: &ast::JoinOperator) -> bool {
+    use ast::JoinOperator as J;
+    matches!(j, J::Right(_) | J::RightOuter(_) | J::RightSemi(_) | J::RightAnti(_) | J::FullOuter(_))
 }
 
 /// The names a FROM item gives its columns: its alias, else its table's name; a join in parentheses, each of its items'.
@@ -676,6 +683,8 @@ mod tests {
             "SELECT * FROM t, (SELECT 1 AS v) r",
             "SELECT * FROM t, (SELECT o.n FROM o) r",
             "SELECT * FROM (SELECT t.n AS v) r, t",
+            "SELECT * FROM t FULL JOIN (SELECT n AS v) r ON true",
+            "SELECT * FROM t RIGHT JOIN (SELECT t.n AS v) r ON true",
             // (a name the enclosing select has is its, as Postgres reads it; a bare name inside another select may be its too)
             "SELECT (SELECT r.v FROM u, (SELECT t.n AS v) r) FROM t",
             "SELECT (SELECT r.v FROM u, (SELECT n AS v) r) FROM t",

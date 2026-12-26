@@ -183,3 +183,15 @@ SELECT ll.id, (SELECT count(*) FROM generate_series(1, ll.n) AS k WHERE ll.xs IS
 2 1 a
 3 1 -
 4 1 NULL
+
+# A subquery on the side a FULL or a RIGHT JOIN keeps is no lateral one, though a word in it is no column of its own
+query I
+SELECT n FROM (VALUES (1), (2)) v(k) FULL JOIN (SELECT date_diff(DAY, DATE '2024-01-01', DATE '2024-01-03') AS n) q ON v.k = n ORDER BY v.k
+----
+NULL
+2
+
+query I
+SELECT n FROM (VALUES (1), (2)) v(k) RIGHT JOIN (SELECT ({a: 5}).a AS n) q ON v.k = n
+----
+5
