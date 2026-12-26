@@ -307,7 +307,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    them say it once more before the check, since a rule that makes such a step anew takes it back. A plan that misses a
    sort gets it at the check (`Met`), where it was refused. An operator of ours that puts out NULLs or repeats rows says
    so in its own properties. `cargo test --lib true_orders::`, tests/forms/true_orders.slt
-654. **The rows of a LIMIT and an OFFSET are cut by their own order, and then sorted by another** (`cut_first.rs`).
+655. **The rows of a LIMIT and an OFFSET are cut by their own order, and then sorted by another** (`cut_first.rs`).
    `EnsureRequirements` hands a sort down through every step that keeps its input's order, a limit too, which then cuts
    other rows: `SELECT * FROM (SELECT * FROM t ORDER BY a OFFSET 6) q ORDER BY b` left out the first six by `b`. `Placed`
    (522) places the sorts of a limit below an order that is asked for by itself, and hands the rule one step with nothing
@@ -315,6 +315,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    or is held so too. Nor does the rule see the steps over a sort that the answer or a limit takes the rows of: `SELECT
    upper(name) FROM (SELECT * FROM t ORDER BY a) q` dealt them out to every core, and gave them as they came. A test of an
    order needs more rows than one batch, or batches of two. `cargo test --lib cut_first::`, tests/forms/cut_first.slt
+656. **A merge join's condition reads the columns it names** (`merge_joins.rs`). A query run again because memory ran out
+   (`query::frugal`) joins by sort-merge joins, which nothing else plans, so what is wrong in one is a wrong answer only under
+   load: DataFusion's moved a projection below such a join and left its condition reading the old places (a sum of 830 for 3,240
+   under 16 MB), read a turned join's columns side for side, and passed over a condition that names no column. No rule goes
+   through one that asks a condition (`around`), and `Conditions` puts each as the join reads it. A new way to run a query again
+   passes every record that way too: `PONDRA_SQL_OPTIONS=datafusion.optimizer.prefer_hash_join=false` and `tools/forms_check.py`.
+   `cargo test --lib merge_joins::`, tests/forms/merge_joins.slt
 486. **A subquery's ORDER BY holds for what reads its rows in turn** (`kept_order.rs`). DataFusion's planner drops it
    (`enable_subquery_sort_elimination`, off in `optimize::config`), and nothing below asks for an order nobody said. `kept`
    reads each statement's and each view's plan as it is made (`engine::planned_in`): the statement's own answer through

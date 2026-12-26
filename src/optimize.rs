@@ -2278,7 +2278,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(sides + 1, looked(Arc::new(crate::keys_once::KeysOnce { sent: false }))); // (after: it says what a side asked for its keys alone comes to)
     let at = sides + 3;
     rules.insert(at, Arc::new(crate::frugal::SpillingJoins)); // (a frugal retry's joins of one partition: right after JoinSelection, before the rules that read its hash joins)
-    let at = at + 1;
+    rules.insert(at + 1, Arc::new(crate::merge_joins::Conditions)); // (right after: its merge joins too, whose sides may have turned)
+    let at = at + 2;
     rules.insert(at, Arc::new(HavingBuilds));
     rules.insert(at + 1, Arc::new(crate::asof::Rule)); // (before the rules that add exchanges: it asks for its own)
     rules.insert(at + 2, Arc::new(SharedBuilds)); // (after both: a HAVING's few groups and an as-of join are theirs)
@@ -2335,7 +2336,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
 /// filter's input were its output, so its columns point at others: `SELECT a.c || b.c, a.d FROM a
 /// LEFT JOIN b ON a.k = b.k WHERE b.e IS DISTINCT FROM 3` failed when it ran a second time (found
 /// by `tools/random_sql.py`), and columns of one name and type would have been taken for each
-/// other unnoticed. A projection left where it was costs next to nothing.
+/// other unnoticed. A projection left where it was costs next to nothing. And not through a merge join that asks a
+/// condition, for the same reason (`merge_joins::around`).
 #[derive(Debug)]
 struct GuardedPushdown(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
 
@@ -2344,7 +2346,7 @@ impl PhysicalOptimizerRule for GuardedPushdown {
         let over = |p: &Arc<dyn ExecutionPlan>| p.downcast_ref::<ProjectionExec>().and_then(|p| p.input().downcast_ref::<FilterExec>()).is_some_and(|f| f.projection().is_some());
         match any_exec(&plan, &mut |p| over(p)) {
             true => Ok(plan),
-            false => self.0.optimize(plan, config),
+            false => crate::merge_joins::around(self.0.as_ref(), plan, config),
         }
     }
 

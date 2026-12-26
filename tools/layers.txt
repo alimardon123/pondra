@@ -287,6 +287,7 @@ short_lists engine
 true_keys engine
 true_orders engine
 cut_first engine
+merge_joins engine
 whole_groups engine
 whole_windows engine
 whole_rows engine
