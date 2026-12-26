@@ -3713,9 +3713,73 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
     }))
 }
 
-/// `x op ANY(list)` and `x op ALL(list)` over a list as `pondra_any(x, list, op)` and `pondra_all(x, list, op)` (`any_of`), and `x
-/// LIKE ANY (…)`, whose patterns are a list too: an array, or written one after another as Snowflake's. None over a
-/// subquery's rows, which DataFusion plans, and for an operator it refuses by name.
+/// The items of a list written out in a statement, as an IN's: `ARRAY['a', 'b']`, `[1, 2]`, and what drivers send for an array,
+/// `'{1,2}'::int4[]`. None for one with a NULL in it, with nothing or with very many, and one of a type that reads its items by
+/// more than what they say (`'{…}'::uuid[]`).
+fn written_out(list: &Expr) -> Option<Vec<Expr>> {
+    let whole = |e: &Expr| {
+        let e = match e { Expr::UnaryOp { op: UnaryOperator::Minus, expr } => expr, e => e };
+        matches!(e, Expr::Value(v) if matches!(&v.value, Value::Number(n, _) if n.bytes().all(|b| b.is_ascii_digit())))
+    };
+    let text = |e: &Expr| matches!(e, Expr::Value(v) if matches!(v.value, Value::SingleQuotedString(_)));
+    let said = |s: &str| crate::casts::list_literal(s).ok()?.into_iter().collect::<Option<Vec<_>>>();
+    let quoted = |s: String| Expr::value(Value::SingleQuotedString(s));
+    let items = match list {
+        Expr::Nested(inner) => written_out(inner)?,
+        Expr::Array(a) if a.elem.iter().all(whole) || a.elem.iter().all(text) => a.elem.clone(),
+        Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => said(s)?.into_iter().map(quoted).collect(),
+        Expr::Cast { expr, data_type: DataType::Array(ArrayElemTypeDef::SquareBracket(of, None)), format: None, .. } => {
+            let texts = literal_texts(expr).or_else(|| said(string_of(expr)?))?;
+            let most = match **of {
+                DataType::Int2(None) | DataType::SmallInt(None) => i16::MAX as i64,
+                DataType::Int4(None) | DataType::Int(None) | DataType::Integer(None) => i32::MAX as i64,
+                DataType::Int8(None) | DataType::BigInt(None) => i64::MAX,
+                DataType::Text | DataType::Varchar(None) => 0, // (texts)
+                _ => return None,
+            };
+            let item = |s: String| match (most, s.parse::<i64>()) {
+                (0, _) => Some(Expr::Cast { kind: CastKind::DoubleColon, expr: Box::new(quoted(s)), data_type: DataType::Text, array: false, format: None }),
+                (most, Ok(n)) if (-most..=most).contains(&n) => Some(match n < 0 {
+                    true => Expr::UnaryOp { op: UnaryOperator::Minus, expr: Box::new(number(-n)) },
+                    false => number(n),
+                }),
+                _ => None,
+            };
+            texts.into_iter().map(item).collect::<Option<_>>()?
+        }
+        _ => return None,
+    };
+    (1..=200).contains(&items.len()).then_some(items)
+}
+
+/// `x = ANY(list)` and `x <> ALL(list)` over a list written out (`written_out`) as the IN and the NOT IN they are, which is planned
+/// and looked up by its key as one. None for any other expression.
+fn as_an_in(e: &Expr) -> Option<Expr> {
+    let (left, list, negated) = match e {
+        Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, .. } => (left, right, false),
+        Expr::AllOp { left, compare_op: BinaryOperator::NotEq, right } => (left, right, true),
+        _ => return None,
+    };
+    Some(Expr::InList { expr: left.clone(), list: written_out(list)?, negated })
+}
+
+/// Every such list in `s` as its IN (`as_an_in`): whether there was one. Ahead of what reads an IN's strings as the column they are
+/// compared with does (`pg_trace::rewrite`): `id = ANY('{A0EE…}')` finds `a0ee…`.
+pub(crate) fn lists_as_ins(s: &mut Statement) -> bool {
+    let mut any = false;
+    let _ = crate::walk::visit_expressions_mut(s, |e| {
+        if let Some(it) = as_an_in(e) {
+            *e = it;
+            any = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    any
+}
+
+/// `x op ANY(list)` and `x op ALL(list)` over a list as `pondra_any(x, list, op)` and `pondra_all(x, list, op)` (`any_of`), or as an
+/// IN (`as_an_in`), and `x LIKE ANY (…)`, whose patterns are a list too: an array, or written one after another as Snowflake's. None
+/// over a subquery's rows, which DataFusion plans, and for an operator it refuses by name.
 fn over_a_list(e: &Expr) -> Option<Expr> {
     use datafusion::sql::sqlparser::ast::Array;
     let rows = |list: &Expr| {
@@ -3726,9 +3790,13 @@ fn over_a_list(e: &Expr) -> Option<Expr> {
         matches!(list, Expr::Subquery(_))
     };
     let call = |name: &str, x: &Expr, list: Expr, op: &str| templated(&format!("{name}($_1, $_2, '{op}')"), &[x.clone(), list]);
+    if let Some(it) = as_an_in(e) {
+        return Some(it);
+    }
     match e {
         Expr::AnyOp { left, compare_op, right, .. } | Expr::AllOp { left, compare_op, right } if !rows(right) => {
             use BinaryOperator as B;
+            let any = matches!(e, Expr::AnyOp { .. });
             let op = match compare_op {
                 B::Eq => "=",
                 B::NotEq => "<>",
@@ -3738,7 +3806,7 @@ fn over_a_list(e: &Expr) -> Option<Expr> {
                 B::GtEq => ">=",
                 _ => return None,
             };
-            Some(call(if matches!(e, Expr::AnyOp { .. }) { "pondra_any" } else { "pondra_all" }, left, (**right).clone(), op))
+            Some(call(if any { "pondra_any" } else { "pondra_all" }, left, (**right).clone(), op))
         }
         Expr::Like { any, negated, expr, pattern, escape_char: None } | Expr::ILike { any, negated, expr, pattern, escape_char: None } if !rows(pattern) => {
             // (the parser knows LIKE ANY; `ALL (…)` and `SOME (…)` it reads as calls)
@@ -6063,6 +6131,33 @@ mod tests {
         // (DuckDB's `* EXCLUDE ties` leaves a column out, as generic reads it; a named first argument is refused)
         assert!(crate::parsed::read("SELECT * EXCLUDE ties FROM t").is_ok());
         assert!(crate::parsed::read("SELECT f(a => x) OVER (ORDER BY v ROWS UNBOUNDED PRECEDING EXCLUDE TIES) FROM t").is_err());
+    }
+
+    /// `= ANY` and `<> ALL` over a list written out are the IN and the NOT IN of its items, each of its list's type; over any other
+    /// list, and by any other operator, they are asked of the list.
+    #[test]
+    fn a_list_written_out_is_an_ins() {
+        let read = |sql: &str| {
+            let mut e = crate::parsed::expression(sql).unwrap();
+            super::calls_written(&mut e);
+            crate::text::print(&e)
+        };
+        for (sql, is) in [
+            ("a = ANY('{1,-2}'::int2[])", "a IN (1, -2)"),
+            ("a+1=ANY (CAST('{7}' AS bigint[]))", "a + 1 IN (7)"),
+            ("a <> ALL (ARRAY['x', 'it''s'])", "a NOT IN ('x', 'it''s')"),
+            ("NOT a = SOME (([1, 2])) IS NULL", "NOT a IN (1, 2) IS NULL"),
+            ("a = ANY('{1,\"b, c\"}')", "a IN ('1', 'b, c')"),
+            ("a = ANY('{1,b}'::text[])", "a IN ('1'::TEXT, 'b'::TEXT)"),
+            ("a = ANY(CAST(make_array('1', '-2') AS INT4[]))", "a IN (1, -2)"),
+            ("a = ANY(ARRAY['1', 'b']::varchar[])", "a IN ('1'::TEXT, 'b'::TEXT)"),
+        ] {
+            assert_eq!(read(sql), is, "{sql}");
+        }
+        for sql in ["a = ANY('{}'::int[])", "a = ANY('{1,NULL}'::int[])", "a = ANY(CAST(make_array('1', NULL) AS INT[]))", "a = ANY('{70000}'::int2[])", "a = ANY('{x}'::uuid[])", "a = ANY(ARRAY[1, 1.5])", "a = ANY(ARRAY[[1, 2]])", "a = ANY(b)", "a = ANY(ARRAY[1] || b)", "a > ANY('{1}')", "a <> ANY('{1}')", "a = ALL('{1}')"] {
+            assert!(read(sql).starts_with(if sql.contains("ALL") { "pondra_all(" } else { "pondra_any(" }), "{sql}: {}", read(sql));
+        }
+        assert!(read(&format!("a = ANY('{{{}}}')", vec!["1"; 201].join(","))).starts_with("pondra_any("));
     }
 
     /// DuckDB 1.2's prefix alias, in a SELECT list and a FROM: the AS form; a Snowflake path, a cast, a named argument,
