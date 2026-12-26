@@ -8,3 +8,10 @@ INSTALL nope
 
 statement error 42704
 UNINSTALL nope
+
+# UNINSTALL takes CASCADE (P2): a name that isn't installed is refused as it is without it, and IF EXISTS takes nothing.
+statement error 42704
+UNINSTALL nope CASCADE
+
+statement ok
+UNINSTALL IF EXISTS nope CASCADE

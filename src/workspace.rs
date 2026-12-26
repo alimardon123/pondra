@@ -272,7 +272,7 @@ fn cells_py(text: &str) -> Vec<(bool, String)> {
 /// (`name: type` alone is required), its type as SQL's (`date` DATE, `int` BIGINT, …, else what
 /// its default is), what the comment after it or the lines just above it say.
 fn python_parameters(cell: &str) -> Vec<crate::vars::Param> {
-    static ONE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^([A-Za-z_]\w*)\s*(?::\s*([^=]+?)\s*)?(?:=([^=].*?|))?\s*$").expect("a regex"));
+    static ONE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^([^\W\d]\w*)\s*(?::\s*([^=]+?)\s*)?(?:=([^=].*?|))?\s*$").expect("a regex"));
     let (mut out, mut said): (Vec<crate::vars::Param>, Vec<String>) = (vec![], vec![]);
     for line in cell.lines() {
         let (code, comment) = split_comment(line);

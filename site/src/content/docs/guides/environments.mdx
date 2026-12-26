@@ -211,7 +211,7 @@ pondra branch -d orders-by-channel
   there is no branch, so name the environment: `pondra apply test`, `pondra apply prod`. Applying a
   project to a branch is in [Projects](/pondra/guides/projects/#apply-it).
 - **A database is made when a command first needs it.** A branch, and test, start as a clone of prod
-  (`[env.dev] clone` or `[env.test] clone` in [pondra.toml](/pondra/guides/projects/#pondratoml) names
+  (`[branch] clone` or `[env.test] clone` in [pondra.toml](/pondra/guides/projects/#pondratoml) names
   another); prod starts empty on its server. Test is then kept, with whatever QA adds to it; `--fresh`
   makes a clone again from where it came from. The console's `git_checkout` of a branch makes the
   branch's database the same way ([Git folders](/pondra/guides/git/#branches)).
@@ -245,7 +245,7 @@ server = "https://test.acme.com"
 clone = "prod"
 
 # Every branch's database is made here, with prod attached as prod
-[env.dev]
+[branch]
 server = "https://dev.acme.com"
 ```
 

@@ -253,7 +253,10 @@ pub async fn capture(app: &App, ask: &apply::Ask, who: Who) -> Result<serde_json
         // (as an apply's statements run: an APPLY holder below admin records them as an admin, under its own name)
         let by = &apply::admin_for(&who, applier).unwrap_or_else(|| who.asker());
         for file in &migrations {
-            let entry = j!({"migration": apply::migration_key(&v.p.name, file)});
+            // (recorded after the others, so `captured`: the order rule doesn't count it, `migrations_due`)
+            let text = work.get(&format!("migrations/{file}")).with_context(|| format!("migrations/{file} was written"))?;
+            let print = apply::fingerprint(text, &HashMap::new(), &BTreeMap::new());
+            let entry = j!({"migration": applies::migration_key(&v.p.name, file), "print": print, "captured": true});
             crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Apply { claim: false, after: 0, record: json(&entry) }]), None, false, by).await?;
         }
     }

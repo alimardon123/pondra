@@ -62,7 +62,7 @@ pub async fn register(lake: &Lake, ctx: &SessionContext, calls: &crate::engine::
     let all = crate::routines::listed(lake).await?;
     let answers = lake.state::<Answered>()?; // (made at the lake's first session, so its line shows it from then on)
     let workers = crate::python::at(lake)?; // (its lake's Python workers)
-    let shows = crate::rights::Scope::of_session(ctx.state().config()).shows_code(); // (the statement's scope, set by `scope.onto` before this runs: query.rs)
+    let shows = crate::rights::Scope::of_session(ctx.state_ref().read().config()).shows_code(); // (the statement's scope, set by `scope.onto` before this runs: query.rs)
     for (name, r) in all.iter().filter(|(name, r)| is_python_fn(r) && calls.wants(ctx, name)) {
         let mut args = vec![];
         for p in &r.params {

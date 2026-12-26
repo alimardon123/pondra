@@ -1,0 +1,5 @@
++690000
+The page answers `/append`, `/lookup`, `/watch` and `/live` as a node does (ADR-153): an append's rows read from Arrow and
+from JSON, a key's row, a table's new rows as lines, and a query's answers as lines each time they change. 0.94 MB over main's
+module on CI on 12-26, in 2,230 small functions; the room of every change covers the rest. The code around a request is
+built once for all of the page's routes since (`page.rs`'s `worked`), which this line doesn't count.
