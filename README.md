@@ -10,8 +10,8 @@ its last commit under `[patch.crates-io]`.
   `datafusion-datasource` came later, each in a commit of its own.
 - The commits after it hold our changes: the same code once in a program, not once for each crate that uses it, a parsed
   statement whose text reads back as the same statement, two loops that take less time, hash tables of half the size, a planner that does not work out again what it
-  has, a CSV reader that splits records many bytes at a time, a JSON reader that takes a whole row in one pass, a Parquet writer that encodes many values at a time, a timestamp moved by an interval in whole numbers, and a file's write that fails with its store's own reason. No query's answer changes, but for a JSON number that is not
-  whole where whole numbers are read: refused, and not cut. Each file changed says so in its header.
+  has, a CSV reader that splits records many bytes at a time, a JSON reader that takes a whole row in one pass, both of which put a time into a column of times in no zone as it is written, a Parquet writer that encodes many values at a time, a timestamp moved by an interval in whole numbers, and a file's write that fails with its store's own reason. No query's answer changes, but for such a
+  time that names its zone, and for a JSON number that is not whole where whole numbers are read: refused, and not cut. Each file changed says so in its header.
 
 Why, and how a new version is made: `docs/adr-099-datafusion-with-our-changes.md`, `docs/adr-102-the-parser-with-our-changes.md` and
 `docs/agents/raise-datafusion.md` on `main`.

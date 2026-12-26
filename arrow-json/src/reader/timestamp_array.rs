@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use arrow_array::ArrayRef;
 use arrow_array::builder::PrimitiveBuilder;
+use arrow_array::temporal_conversions::without_zone;
 use arrow_array::types::ArrowTimestampType;
 use arrow_cast::parse::string_to_datetime;
 use arrow_schema::{ArrowError, DataType, TimeUnit};
@@ -64,12 +65,26 @@ where
                 }
                 TapeElement::String(idx) => {
                     let s = tape.get_string(idx);
-                    let date = string_to_datetime(&self.timezone, s).map_err(|e| {
-                        ArrowError::JsonError(format!(
-                            "failed to parse \"{s}\" as {}: {}",
-                            self.data_type, e
-                        ))
-                    });
+                    // (Changed for Pondra: a column of times in no zone takes a time as it is written, whatever zone it names)
+                    let read = |s: &str| string_to_datetime(&self.timezone, s);
+                    let local = match self.data_type {
+                        DataType::Timestamp(_, None) => without_zone(s),
+                        _ => s,
+                    };
+                    let date = read(s)
+                        .and_then(|date| {
+                            if local.len() < s.len() {
+                                read(local)
+                            } else {
+                                Ok(date)
+                            }
+                        })
+                        .map_err(|e| {
+                            ArrowError::JsonError(format!(
+                                "failed to parse \"{s}\" as {}: {}",
+                                self.data_type, e
+                            ))
+                        });
 
                     date.and_then(|date| match P::UNIT {
                         TimeUnit::Second => Ok(date.timestamp()),

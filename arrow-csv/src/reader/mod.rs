@@ -171,6 +171,7 @@ mod values;
 use arrow_array::builder::{NullBufferBuilder, NullBuilder, PrimitiveBuilder};
 use arrow_array::types::*;
 use arrow_array::*;
+use arrow_array::temporal_conversions::without_zone;
 use arrow_cast::parse::{Parser, parse_decimal, string_to_datetime};
 use arrow_schema::*;
 use chrono::{TimeZone, Utc};
@@ -1187,7 +1188,12 @@ fn build_timestamp_array_impl<T: ArrowTimestampType, Tz: TimeZone>(
             if let Some(time) = values::time(s.as_bytes(), T::UNIT, utc) {
                 return Ok(Some(time));
             }
+            // (Changed for Pondra: a column of times in no zone takes a time as it is written, whatever zone it names)
             let date = string_to_datetime(timezone, s)
+                .and_then(|date| match without_zone(s) {
+                    local if utc && local.len() < s.len() => string_to_datetime(timezone, local),
+                    _ => Ok(date),
+                })
                 .and_then(|date| match T::UNIT {
                     TimeUnit::Second => Ok(date.timestamp()),
                     TimeUnit::Millisecond => Ok(date.timestamp_millis()),
@@ -2252,7 +2258,7 @@ mod tests {
 
     #[test]
     fn test_parse_timestamp() {
-        test_parse_timestamp_impl::<TimestampNanosecondType>(None, &[0, 0, -7_200_000_000_000]);
+        test_parse_timestamp_impl::<TimestampNanosecondType>(None, &[0, 0, 0]);
         test_parse_timestamp_impl::<TimestampNanosecondType>(
             Some("+00:00".into()),
             &[0, 0, -7_200_000_000_000],

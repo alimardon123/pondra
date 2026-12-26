@@ -1584,7 +1584,7 @@ mod tests {
                 854702816123000000 / unit_in_nanos,
                 1599572549190855000 / unit_in_nanos,
                 854702816123000000 / unit_in_nanos,
-                854738816123000000 / unit_in_nanos
+                854720816123000000 / unit_in_nanos
             ]
         );
 
@@ -2882,7 +2882,7 @@ mod tests {
         assert_eq!(batch.num_rows(), 2);
         assert_eq!(batch.num_columns(), 1);
         let values = batch.column(0).as_primitive::<TimestampSecondType>();
-        assert_eq!(values.values(), &[1681319393, -7200]);
+        assert_eq!(values.values(), &[1681319393, 0]);
     }
 
     #[test]
@@ -3445,7 +3445,7 @@ mod tests {
                 .as_primitive::<TimestampSecondType>()
                 .iter()
                 .eq([
-                    Some(-7200),
+                    Some(0),
                     None,
                     None,
                     None,
