@@ -268,8 +268,11 @@ pub(crate) fn files_hash(files: &BTreeMap<String, String>) -> String {
 
 /// Whether `project` reads the file at `path` (the rule `files_hash` takes its files by).
 fn reads(path: &str) -> bool {
-    path == "pondra.toml" || (path.starts_with("objects/") && path.ends_with(".sql")) || ["migrations/", "seeds/", "tests/"].iter().any(|dir| path.strip_prefix(dir).is_some_and(|f| f.ends_with(".sql") && !f.contains('/')))
+    path == "pondra.toml" || (path.starts_with("objects/") && path.ends_with(".sql")) || ["migrations/", "seeds/", "tests/"].iter().any(|dir| directly(dir, path).is_some())
 }
+
+/// The name of the .sql file at `path` in `dir`, when it is directly in it: a migration, a seed or a test.
+fn directly<'a>(dir: &str, path: &'a str) -> Option<&'a str> { path.strip_prefix(dir).filter(|f| f.ends_with(".sql") && !f.contains('/')) }
 
 pub(crate) fn project(ask: &Ask) -> Result<Project> {
     let asked = asked(ask)?;
@@ -319,7 +322,7 @@ pub(crate) fn project(ask: &Ask) -> Result<Project> {
             objects.push(d);
         }
     }
-    let of = |dir: &str| ask.files.iter().filter(|(p, _)| p.starts_with(dir) && p.ends_with(".sql") && !p[dir.len()..].contains('/')).map(|(p, t)| (p[dir.len()..].to_string(), t.clone())).collect::<Vec<_>>();
+    let of = |dir: &str| ask.files.iter().filter_map(|(p, t)| Some((directly(dir, p)?.to_string(), t.clone()))).collect::<Vec<_>>();
     let protect = env.is_some_and(|e| e.protected);
     let approval = env.is_some_and(|e| e.approval);
     let mut migrations = of("migrations/");
@@ -1470,17 +1473,19 @@ async fn released(app: &App, ask: &Ask, p: &Project) -> Result<Option<Passed>> {
     let not_here = || crate::codes::coded("55000", format!("{before} isn't a stage of this project here"));
     let db = p.databases.get(before).cloned().unwrap_or_else(|| before.clone());
     let there = match crate::ddl::database(&app.lake, &db).await? {
-        Some(there) => there,
+        Some(there) => {
+            there.refresh().await?; // (an attached database follows a moment after its catalog changes)
+            there
+        }
         None => {
-            // (a database made on this server after this node started is not attached yet: it is the folder beside this one)
-            let dir = crate::ddl::beside(&app.lake.url, &db);
-            if !dir.contains("://") && !std::path::Path::new(&dir).is_dir() {
+            // (one made after this node started may not be attached yet: it is read from the folder beside this one, and let go)
+            let (dir, reaches) = (crate::ddl::beside(&app.lake.url, &db), Some(&app.lake.node.reaches));
+            if !crate::ddl::has_catalog(&dir, reaches).await? || crate::undrop::lake_kept(&dir, reaches).await?.is_some() {
                 return Err(not_here());
             }
-            crate::ddl::attach(&app.lake, &db, &dir, false, false).await?
+            Lake::open(&dir, false, false, app.lake.node.clone()).await?
         }
     };
-    there.refresh().await?; // (an attached lake follows a moment after its catalog changes)
     if there.cat.get::<Identity>(IDENTITY).await?.and_then(|i| i.env).as_deref() != Some(before.as_str()) {
         return Err(not_here());
     }
