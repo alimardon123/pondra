@@ -2004,7 +2004,9 @@ pub(crate) async fn shared_json(app: &App, sql: &str, scope: &crate::rights::Sco
 /// is set lower, so it goes in pieces? (Written whole it would only wait for its last byte before its first: a 6 MB answer
 /// over Flight took 17% longer.)
 pub(crate) fn big(batches: &[RecordBatch]) -> bool {
-    crate::query::answer_bytes(batches) > crate::app::Results::BIGGEST.min(crate::query::stream_bytes())
+    let most = crate::app::Results::BIGGEST.min(crate::query::stream_bytes());
+    // (a few rows cut from a large block hold on to all of it, and are few still: a key lookup's one row)
+    crate::query::answer_bytes(batches) > most && batches.iter().map(crate::answer::size).sum::<usize>() > most
 }
 
 #[cfg(test)]
