@@ -407,6 +407,21 @@ def project_check(bin, work, port, checks):
     last = q("prod", "SELECT status, tests FROM pondra.applies ORDER BY id DESC LIMIT 1")[0]
     checks["a failed test: the apply exits 1, its row says tests failed, and which"] = "1 of 3 failed" in failed and "at_most_ten.sql" in failed and last["status"] == "tests_failed"
     os.remove(os.path.join(proj, "tests/at_most_ten.sql"))
+    # A test that writes, first or after a query, or by an EXECUTE, is refused before its first statement runs; one that reads by several passes.
+    before = rows("prod", "SELECT count(*), sum(total) FROM sales.orders")
+    write("tests/writes.sql", "INSERT INTO sales.orders (id, total) VALUES (900, 5.0); SELECT 1 WHERE false;\n")
+    write("tests/writes_after.sql", "SELECT 1 WHERE false; DELETE FROM sales.orders;\n")
+    write("tests/writes_prepared.sql", "PREPARE gone AS DELETE FROM sales.orders; EXECUTE gone;\n")
+    write("tests/reads_twice.sql", "SET extra_float_digits = 1; SELECT * FROM sales.orders WHERE total < 0;\n")
+    wrote = {how: pondra(how, "prod", ok=False) for how in ("test", "apply")}
+    refused = {how: [l for l in out.splitlines() if "a test only reads" in l or "prepared statement that changes" in l] for how, out in wrote.items()}
+    for f in ("writes", "writes_after", "writes_prepared", "reads_twice"):
+        os.remove(os.path.join(proj, "tests", f + ".sql"))
+    checks["a test that writes is refused before it runs, in pondra test and in an apply, and no row changes; one that reads passes"] = \
+        all(len(l) == 3 and all(any(f + ".sql" in x for x in l) for f in ("writes", "writes_after", "writes_prepared")) for l in refused.values()) \
+        and all("reads_twice.sql:" not in out for out in wrote.values()) and rows("prod", "SELECT count(*), sum(total) FROM sales.orders") == before
+    if not checks["a test that writes is refused before it runs, in pondra test and in an apply, and no row changes; one that reads passes"]:
+        checks["(wrote)"] = [refused, {how: out[-900:] for how, out in wrote.items()}, before]
     # pondra init's test: a view that runs its whole query again as its table changes (ORDER BY … LIMIT) fails it, naming
     # the view and why; a scheduled one that runs whole at each tick is left out; pruned, the tests pass again.
     write("objects/sales/top.sql", "CREATE MATERIALIZED VIEW sales.top3 AS SELECT id, total FROM sales.orders ORDER BY total DESC LIMIT 3;\n"
