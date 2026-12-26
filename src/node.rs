@@ -9807,6 +9807,39 @@ mod tests {
         Ok(texts(crate::statement::whole(ran).await?.rows).join("\n"))
     }
 
+    /// A kept plan that rests on its tables' counts (`frugal::rests`: products summed before the joins) says so where it is taken: a row
+    /// the counts don't know of, whose product passes its type, has the statement run again as it is written, and it answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_kept_plan_that_rests_on_counts_is_run_again_where_it_fails() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            for sql in [
+                "CREATE TABLE sent (ship BIGINT, sold BIGINT, place BIGINT)", "INSERT INTO sent SELECT 5000 + v % 90, 5000 + v % 7, v % 4 FROM generate_series(1, 600000) g(v)",
+                "CREATE TABLE places (id BIGINT, name TEXT)", "INSERT INTO places SELECT v, 'place ' || v % 3 FROM generate_series(0, 3) g(v)",
+            ] {
+                run(sql.into()).await;
+            }
+            app.checkpoint().await.unwrap(); // (its files' counts are what the plan rests on)
+            let plans = app.lake.state::<crate::kept_plans::KeptPlans>().unwrap();
+            let sums = |from: i64| run(format!("SELECT name, sum(ship * sold) AS s, count(ship - sold) AS n FROM sent, places WHERE place = id AND sold >= {from} GROUP BY name ORDER BY name"));
+            let all = sums(1).await;
+            for from in 2..5 {
+                assert_eq!(sums(from).await, all, "from {from}");
+            }
+            assert_eq!((plans.taken(), plans.resting()), (2, 2), "its third and fourth runs take the plan its second one kept");
+            run("INSERT INTO sent VALUES (9223372036854775807, 5000, 4)".into()).await; // (of no place: the join leaves it out)
+            assert_eq!(sums(5).await, all, "a row past the counts");
+            assert_eq!(plans.resting(), 3);
+            marks.abort();
+        }
+        .await
+    }
+
     /// A statement sent again with other values takes the plan kept for its form (`kept_plans`) and answers as one planned for its
     /// own values does: over rows in the log, in files and in both, with a LIMIT of its own, a value its column's type can't
     /// hold, and once its table is another one of the name. One where a value says more than what is compared is planned each time.

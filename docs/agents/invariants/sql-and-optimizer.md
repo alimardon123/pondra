@@ -509,5 +509,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    only where, with its own values back in, it reads as the plan those values gave; and only for forms where no other value
    could have decided more than what is compared: each value stands beside a column in a comparison that takes it by its type,
    no two bounds on one column, none over the groups of a subquery that reads the row outside it. It is taken only where its
-   tables, their keys and constraints, and its functions are those it was made from. No rows, files or grants are in it.
-   `cargo test --lib a_statement_sent_again_takes_the_plan_kept`
+   tables, their keys and constraints, and its functions are those it was made from; one that rests on its tables' counts (650) says
+   so where it is taken, and never by what nothing runs again. No rows, files or grants are in it.
+   `cargo test --lib a_statement_sent_again_takes_the_plan_kept`, `a_kept_plan_that_rests_on_counts_is_run_again_where_it_fails`

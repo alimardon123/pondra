@@ -51,6 +51,8 @@ pub struct KeptPlans {
     /// The statements given a kept plan so far.
     #[cfg(test)]
     taken: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    resting: std::sync::atomic::AtomicU64,
 }
 
 /// The most the plans kept hold, a lake's, and how many forms have one.
@@ -64,7 +66,7 @@ impl crate::lake_state::LakeState for KeptPlans {
     const NAME: &'static str = "kept_plans";
     const ABOUT: &'static str = "the plans of statements sent again with other values";
     fn make() -> Self {
-        KeptPlans { kept: Mutex::new(ByteLru::new(MOST.0).with_count(MOST.1)), asked: Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(4096).unwrap())), #[cfg(test)] taken: Default::default() }
+        KeptPlans { kept: Mutex::new(ByteLru::new(MOST.0).with_count(MOST.1)), asked: Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(4096).unwrap())), #[cfg(test)] taken: Default::default(), #[cfg(test)] resting: Default::default() }
     }
     fn cache(self: Arc<Self>) -> Option<Arc<dyn Charged>> { Some(self) }
 }
@@ -73,6 +75,10 @@ impl KeptPlans {
     /// How many statements were given a kept plan.
     #[cfg(test)]
     pub(crate) fn taken(&self) -> u64 { self.taken.load(Relaxed) }
+
+    /// How many of those rest on their tables' counts.
+    #[cfg(test)]
+    pub(crate) fn resting(&self) -> u64 { self.resting.load(Relaxed) }
 }
 
 impl Charged for KeptPlans {
@@ -102,6 +108,8 @@ struct Kept {
     tables: Vec<Table>,
     /// Do its tables' sizes say how it is joined?
     joined: bool,
+    /// Does it rest on its tables' counts (`frugal::rests`)? Then a try takes it that is run again where it fails, and says that it rests on them.
+    rests: bool,
     functions: Functions,
     /// The columns the statement names, for its history (`history::named_columns`).
     columns: crate::history::Columns,
@@ -195,7 +203,7 @@ pub(crate) struct Asked<'a> {
 /// zone, on its first try.
 pub(crate) fn asked<'a>(lake: &Lake, ctx: &SessionContext, query: &str, params: &'a Params) -> Option<Asked<'a>> {
     let fits = query.len() <= LONGEST.0 && params.len() <= LONGEST.1 && params.iter().all(|(_, v)| !v.is_null());
-    if !fits || crate::learned::on() || crate::set::any() || crate::query::retrying(ctx) || crate::explain::asked(query) {
+    if !fits || crate::learned::on() || crate::set::any() || crate::query::retrying() || crate::explain::asked(query) {
         return None;
     }
     let (text, params) = match params.is_empty().then(|| text_form::apart(query)).flatten() {
@@ -213,10 +221,15 @@ impl Asked<'_> {
     pub(crate) async fn plan(&self, ctx: &SessionContext) -> Option<(SessionState, LogicalPlan)> {
         let kept = self.home.kept.lock().unwrap().get(&self.form).cloned()?;
         let state = crate::engine::statement_state(ctx);
-        for k in kept.iter() {
+        for k in kept.iter().filter(|k| !k.rests || crate::frugal::runs_again()) {
             match k.filled(ctx, &state, &self.params).await {
                 Ok(plan) => {
                     crate::history::named(&k.columns);
+                    if k.rests {
+                        crate::frugal::rest();
+                        #[cfg(test)]
+                        self.home.resting.fetch_add(1, Relaxed);
+                    }
                     #[cfg(test)]
                     self.home.taken.fetch_add(1, Relaxed);
                     if k.used.fetch_add(1, Relaxed) == 0 {
@@ -308,7 +321,7 @@ async fn kept(ctx: &SessionContext, text: &str, tree: Option<&crate::context::Pa
     let plan = state.optimize(&crate::linked::paged(ctx, free)?)?;
     let plan = crate::optimize::plans_down(plan, &mut |p| exprs_mapped(p, &mut listed))?.data;
     let Some((plan, values)) = Hollowed::of(plan, &sources)? else { return Ok(Err("rows of no table it names")) };
-    let k = Kept { plan, values, fixed, tables, joined: scans > 1, functions, columns, used: AtomicU32::new(0) };
+    let k = Kept { plan, values, fixed, tables, joined: scans > 1, rests: crate::frugal::rests(), functions, columns, used: AtomicU32::new(0) };
     // (with its own values and tables back in it, the plan they gave: else a value said more than the placeholder)
     let again = match k.filled(ctx, &state, params).await {
         Ok(plan) => plan,
