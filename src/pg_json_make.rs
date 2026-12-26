@@ -1278,6 +1278,7 @@ mod tests {
     #[test]
     fn a_planned_call_knows_its_json_when_a_value_takes_the_columns_place() -> Result<()> {
         use datafusion::arrow::{datatypes::Schema, record_batch::RecordBatch};
+        use datafusion::execution::FunctionRegistry;
         let ctx = SessionContext::new();
         register(&ctx);
         let schema = Schema::new(vec![Field::new("t", DataType::Utf8, true), field_marked("doc", DataType::Utf8, "jsonb")]);
