@@ -74,9 +74,8 @@ pub async fn run(app: &App, req: Request, how: How<'_>, who: Who, takes: Takes<'
 /// (12-02 audit H4: the Postgres door answered its writes, COMMIT and COPY without it, so two nodes lost could lose one.)
 async fn acked(app: &App, sql: &str, job: Option<&str>) -> Result<()> {
     if crate::set::durable() {
-        // (a clause may make a write of a text that reads as one sent: `WITH … INSERT … SESSIONIZE …` is asked of the text it reads)
-        let read = crate::clauses::read(&app.lake, sql).await?;
-        if writes(read.as_deref().unwrap_or(sql)) {
+        // (`WITH … INSERT … SESSIONIZE …` is a write once its clause is read. It ran: a part that can't be asked again now fails nothing, and is waited for)
+        if clauses_read(app, sql).await.map_or(true, |read| writes(read.as_deref().unwrap_or(sql))) {
             durably(app, job).await?;
         }
     }
@@ -171,6 +170,10 @@ enum Ran {
 fn ran<'a>(app: &'a App, req: Request, how: How<'a>, who: Who, takes: Takes<'a>, as_sent: bool) -> futures::future::BoxFuture<'a, Result<Ran>> {
     Box::pin(ran_body(app, req, how, who, takes, as_sent))
 }
+
+/// `sql`, one statement, with the installed extensions' clauses read into Pondra's SQL (`clauses::read`), for a door that classes a
+/// text before it runs it: None when nothing changed.
+pub(crate) async fn clauses_read(app: &App, sql: &str) -> Result<Option<String>> { crate::clauses::read(&app.lake, sql).await }
 
 /// The installed extensions' clauses read into Pondra's SQL (`clauses::read`, P1) in the request's text, and in each of its frames
 /// (`views`). True when nothing changed the text: the caller's own. A text a clause changed is checked against a reads-only door
@@ -727,7 +730,17 @@ pub(crate) fn plain_statement(one: &str) -> bool {
 /// nothing (`txn::may_lock`: a lock is the leader's to give), or an export (`COPY … TO`)? Then its process opens a guest
 /// that reads (`node::Guest::Reads`), and claims nothing; anything else may write. The sim's guest asks the same (`sim::cluster::Cluster::guest`).
 pub(crate) fn reads_only(sql: &str) -> bool {
-    single_statement(sql).is_some_and(|one| plain_statement(&one) && !crate::txn::may_lock(&one)) || matches!(crate::write::parse(sql), Some(crate::write::Stmt::CopyTo(..)))
+    single_statement(sql).is_some_and(|one| plain_statement(&one) && !crate::txn::may_lock(&one) && !unread_write(&one)) || matches!(crate::write::parse(sql), Some(crate::write::Stmt::CopyTo(..)))
+}
+
+/// May `one` be a write that only an installed extension's clause makes readable (`clauses.rs`)? Asked with no lake open yet, so by
+/// its words: a text the parser refuses that begins as no query does, or a WITH that says a write. (One that is only a mistake
+/// opens a guest that writes, and is refused there.)
+fn unread_write(one: &str) -> bool {
+    let head = crate::text::head(one);
+    let query = ["select", "values", "from", "table", "show", "describe", "explain", "summarize", ""].contains(&head.as_str());
+    let writes = || ["insert", "update", "delete", "merge"].iter().any(|w| crate::text::mentions(one, w));
+    !query && crate::parsed::refuses(one) && (head != "with" || writes())
 }
 
 /// What a program's guest is for, by the text it is given (`pondra sql`'s, and the sim's guest).
@@ -2414,5 +2427,23 @@ mod tests {
         for sql in ["WITH m AS (DELETE FROM t RETURNING *) SELECT * FROM m", "SELECT updated FROM t", "insertion", ""] {
             assert!(!super::writes_rows(sql), "{sql}");
         }
+    }
+
+    /// A statement with a clause that only an installed extension reads is classed by its words before it is read (no lake is open
+    /// here): `WITH … INSERT … SESSIONIZE` and `CREATE VIEW … SESSIONIZE` don't read and may write (`Guest::Writes`), a SELECT with
+    /// the clause reads, and the statements the other tests name keep their classes.
+    #[test]
+    fn a_clause_s_statement_is_classed_by_its_words_before_it_is_read() {
+        use crate::lifecycle::Guest;
+        for sql in ["WITH s AS (SELECT user, ts FROM t) INSERT INTO out SELECT user FROM s SESSIONIZE BY user GAP '30 minutes'", "CREATE VIEW v AS SELECT user FROM t SESSIONIZE BY user GAP '30 minutes'"] {
+            assert!(!super::reads_only(sql), "{sql}: taken for a read before it is read: `acked` and the doors ask of the text read");
+            assert_eq!(super::guest_for(sql), Guest::Writes, "{sql}");
+            assert!(super::leads_first(sql), "a write that may land leads first: {sql}");
+        }
+        let read = "SELECT user FROM t SESSIONIZE BY user GAP '30 minutes'";
+        assert!(super::reads_only(read) && !super::is_write(read), "{read}");
+        assert_eq!(super::guest_for(read), Guest::Reads);
+        assert_eq!(super::guest_for("INSERT INTO t VALUES (1)"), Guest::WritesOnce, "a write of rows, as before");
+        assert_eq!(super::guest_for("SELECT 1"), Guest::Reads, "a plain query, as before");
     }
 }

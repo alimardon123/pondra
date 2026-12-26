@@ -311,6 +311,33 @@ should work out what to do from the lake, and answer the same SQL while nothing 
 in the SQL rather than a time the job worked out, which differs at each try and lands twice.
 Upgrade every node before you install an extension with jobs. `UNINSTALL` removes the tasks and the role.
 
+## Clauses
+
+An extension can add a word to SQL itself. It says the word, and turns a statement that has it into
+plain SQL:
+
+```rust
+Extension::new("sessions", "0.1")
+    .clause("SESSIONIZE", "a table's rows in sessions, with a session_id", sessionize)
+```
+
+```sql norun
+INSTALL sessions FROM '/path/sessions-0.1.wasm';
+SELECT user, max(session_id) AS visits
+FROM clicks SESSIONIZE BY user GAP '30 minutes'
+GROUP BY user;
+```
+
+`sessionize(text, at)` gets the whole statement and the byte offsets of its word, outside strings,
+comments and quoted names. It answers the statement in Pondra's SQL, or the text as it came where the
+word is something else, such as a column. The clause then works wherever a statement does: in a CTE, a
+join, an `INSERT … SELECT`, a view or a task, over every connection. A view keeps the SQL the clause
+wrote, so it still answers after `UNINSTALL`.
+
+The function sees only the text: no network, files, secrets or queries, and its settings' defaults.
+`INSTALL` refuses a word that SQL, Pondra, a function or another extension already uses. The words are
+in `pondra.statements`.
+
 ## Building on another extension
 
 An extension that uses another's functions or objects names it, with a range of its versions:

@@ -2,10 +2,11 @@
 //! with a `session_id`, one more each time a row's `ts` comes more than `n` minutes after the row before it within `col`. Where
 //! the word isn't followed by BY it is a column named so, and the text is left as it is. `BABBLE` is the tests' clause (see
 //! `babble`). Built to tests/fixtures/extensions/sessions-0.1.wasm by tools/extension_fixture.sh.
-use pondra_extension::Extension;
+use pondra_extension::{setting, Extension};
 
 fn sessions() -> Extension {
     Extension::new("sessions", "0.1")
+        .setting("gap", "int", Some("30"), "the gap in minutes SESSIONIZE takes when a statement leaves GAP out")
         .clause("SESSIONIZE", "a table's rows in sessions, with a session_id", sessionize)
         .clause("BABBLE", "a clause that answers what its word after it says (tests: GROW, TWICE, WRITE, FAIL)", babble)
 }
@@ -40,10 +41,16 @@ fn sessionize(text: &str, at: &[usize]) -> Result<String, String> {
 fn one(text: &str, p: usize) -> Result<Option<String>, String> {
     let Some(rest) = keyword(text[p + "SESSIONIZE".len()..].trim_start(), "BY") else { return Ok(None) };
     let (col, rest) = ident(rest.trim_start()).ok_or("SESSIONIZE BY wants a column")?;
-    let rest = keyword(rest.trim_start(), "GAP").ok_or("SESSIONIZE BY col wants GAP 'n minutes'")?;
-    let quoted = rest.trim_start().strip_prefix('\'').and_then(|r| r.split_once('\'')).ok_or("GAP wants a quoted 'n minutes'")?;
-    let minutes: u32 = quoted.0.strip_suffix(" minutes").and_then(|n| n.trim().parse().ok()).ok_or("GAP wants 'n minutes'")?;
-    let tail = quoted.1;
+    // (without GAP the gap is the setting `gap`, whose declared default is 30: a session's SET of it never reaches a clause, which
+    // is asked with the declared defaults only, so the text a statement means is the same in every session)
+    let (minutes, tail) = match keyword(rest.trim_start(), "GAP") {
+        Some(rest) => {
+            let quoted = rest.trim_start().strip_prefix('\'').and_then(|r| r.split_once('\'')).ok_or("GAP wants a quoted 'n minutes'")?;
+            let minutes: u32 = quoted.0.strip_suffix(" minutes").and_then(|n| n.trim().parse().ok()).ok_or("GAP wants 'n minutes'")?;
+            (minutes, quoted.1)
+        }
+        None => (setting("gap").and_then(|n| n.parse().ok()).ok_or("the setting gap is not a number of minutes")?, rest),
+    };
     let head = text[..p].trim_end();
     let start = head.char_indices().rev().find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_' || *c == '.')).map_or(0, |(i, c)| i + c.len_utf8());
     let table = &head[start..];

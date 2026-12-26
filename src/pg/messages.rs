@@ -602,8 +602,8 @@ impl Backend {
         if crate::text::control(q).is_some() || crate::set::is(q) || !crate::parsed::refuses(q) {
             return None;
         }
-        // (a clause reads the text into Pondra's SQL: where its reading changes it, the text is no syntax error, and the run reads it)
-        if matches!(self.in_language(self.language(), q).await, Ok(read) if read != q) {
+        // (an installed extension's clause makes SQL of it, or refuses it in its own words: as it runs, once what is before it ran)
+        if !matches!(crate::statement::clauses_read(&self.app, q).await, Ok(None)) {
             return None;
         }
         let refused = crate::parsed::pondra(q).err()?;

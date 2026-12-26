@@ -11343,6 +11343,283 @@ mod tests {
         .await
     }
 
+    /// The `clicks` of `a_clause_is_read_into_sql_on_every_run` (ann at 10:00, 10:10 and 12:00, bob at 09:00), and `out`, what the
+    /// clause tests below write into: a tag, a user and a session.
+    async fn clicks_and_out(app: &crate::app::App, node: &crate::auth::Principal) {
+        run_sql(app, node, "CREATE TABLE clicks (user VARCHAR, ts TIMESTAMP)").await.unwrap();
+        run_sql(app, node, "INSERT INTO clicks VALUES ('ann', TIMESTAMP '2026-01-01 10:00'), ('ann', TIMESTAMP '2026-01-01 10:10'), ('ann', TIMESTAMP '2026-01-01 12:00'), ('bob', TIMESTAMP '2026-01-01 09:00')").await.unwrap();
+        run_sql(app, node, "CREATE TABLE out (tag VARCHAR, who VARCHAR, s BIGINT)").await.unwrap();
+    }
+
+    /// The sessions of `clicks` by user, as `ann 2` and `bob 1`: what each clause test below should write.
+    const PER_USER: &str = "SELECT user, max(session_id) AS s FROM clicks SESSIONIZE BY user GAP '30 minutes' GROUP BY user ORDER BY user";
+
+    /// The `out` rows of one tag, by user: what the clause tests check each place against.
+    fn by_user(tag: &str) -> String { format!("SELECT who, s FROM out WHERE tag = '{tag}' ORDER BY who") }
+
+    /// A clause (P1) is read at each place a script runs a statement: a procedure's `$$` body, a task's quoted body (EXECUTE TASK
+    /// runs it), a task's unquoted `AS INSERT …` (kept without the word), EXECUTE IMMEDIATE's text, FOR's query, IF's condition and
+    /// CALL … INTO. Each writes the sessions of `clicks` under its own tag, and the rows read back as the SQL it should be.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clause_is_read_where_a_script_runs_a_statement() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            clicks_and_out(&app, &node).await;
+            sessions_on(&app).await;
+            run_sql(&app, &node, "CREATE PROCEDURE sp() AS $$ INSERT INTO out SELECT 'body', user, max(session_id) FROM clicks SESSIONIZE BY user GAP '30 minutes' GROUP BY user $$").await.unwrap();
+            run_sql(&app, &node, "CALL sp()").await.unwrap();
+            assert_eq!(run_sql(&app, &node, &by_user("body")).await.unwrap(), "ann 2\nbob 1", "a procedure's $$ body");
+            // (a task's body is one statement or a block: a block runs statement by statement, each read at its turn when EXECUTE TASK runs it)
+            run_sql(&app, &node, "CREATE TASK t_block SCHEDULE '1 day' AS BEGIN INSERT INTO out SELECT 'block', user, max(session_id) FROM clicks SESSIONIZE BY user GAP '30 minutes' GROUP BY user; END").await.unwrap();
+            assert_eq!(run_task(&app, &node, "t_block").await.0, "ok");
+            assert_eq!(run_sql(&app, &node, &by_user("block")).await.unwrap(), "ann 2\nbob 1", "a task's block, run by EXECUTE TASK");
+            run_sql(&app, &node, "CREATE TASK t_plain SCHEDULE '1 day' AS INSERT INTO out SELECT 'plain', user, max(session_id) FROM clicks SESSIONIZE BY user GAP '30 minutes' GROUP BY user").await.unwrap();
+            let kept = run_sql(&app, &node, "SELECT statement FROM pondra.tasks WHERE name = 't_plain'").await.unwrap();
+            assert!(!kept.contains("SESSIONIZE") && kept.contains("session_id"), "kept as the SQL the clause wrote, not the word: {kept}");
+            assert_eq!(run_task(&app, &node, "t_plain").await.0, "ok");
+            assert_eq!(run_sql(&app, &node, &by_user("plain")).await.unwrap(), "ann 2\nbob 1", "a task's unquoted AS INSERT");
+            run_sql(&app, &node, "SELECT 0; EXECUTE IMMEDIATE 'INSERT INTO out SELECT ''immediate'', user, max(session_id) FROM clicks SESSIONIZE BY user GAP ''30 minutes'' GROUP BY user'").await.unwrap();
+            assert_eq!(run_sql(&app, &node, &by_user("immediate")).await.unwrap(), "ann 2\nbob 1", "EXECUTE IMMEDIATE's text");
+            run_sql(&app, &node, "FOR r IN (SELECT user, max(session_id) AS s FROM clicks SESSIONIZE BY user GAP '30 minutes' GROUP BY user) DO INSERT INTO out VALUES ('for', $r.user, $r.s); END FOR").await.unwrap();
+            assert_eq!(run_sql(&app, &node, &by_user("for")).await.unwrap(), "ann 2\nbob 1", "FOR's query");
+            run_sql(&app, &node, "IF (SELECT count(*) FROM clicks SESSIONIZE BY user GAP '30 minutes') = 4 THEN INSERT INTO out VALUES ('if', 'all', 4); END IF").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT s FROM out WHERE tag = 'if'").await.unwrap(), "4", "IF's condition: four rows in sessions");
+            run_sql(&app, &node, "CREATE PROCEDURE most() AS SELECT max(session_id) AS s FROM clicks SESSIONIZE BY user GAP '30 minutes'").await.unwrap();
+            run_sql(&app, &node, "CALL most() INTO $m; INSERT INTO out VALUES ('into', 'all', $m)").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT s FROM out WHERE tag = 'into'").await.unwrap(), "2", "CALL … INTO reads the procedure's clause");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A view made in a script with a clause and a comment keeps the SQL the clause wrote: SHOW CREATE has the comment and no word,
+    /// and the view answers after UNINSTALL. A frame a request brings (`req.views`) has its clause read too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_made_in_a_script_keeps_what_its_clause_wrote_and_a_frame_is_read() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            clicks_and_out(&app, &node).await;
+            sessions_on(&app).await;
+            run_sql(&app, &node, "SELECT 1; CREATE VIEW sessioned_out AS SELECT user, session_id -- one row per click\nFROM clicks SESSIONIZE BY user GAP '30 minutes'").await.unwrap();
+            let shown = run_sql(&app, &node, "SHOW CREATE VIEW sessioned_out").await.unwrap();
+            assert!(shown.contains("session_id") && !shown.contains("SESSIONIZE"), "the SQL the clause wrote: {shown}");
+            assert!(shown.contains("one row per click"), "its comment is kept: {shown}");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM sessioned_out").await.unwrap(), "4");
+            let req = crate::routines::Request {
+                sql: "SELECT user, max(session_id) AS s FROM frame GROUP BY user ORDER BY user".into(),
+                views: std::collections::HashMap::from([("frame".to_string(), "SELECT * FROM clicks SESSIONIZE BY user GAP '30 minutes'".to_string())]),
+                ..Default::default()
+            };
+            let who = crate::routines::Who::signed(node.clone(), node.role, false);
+            let ran = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await.unwrap();
+            assert_eq!(texts(crate::statement::whole(ran).await.unwrap().rows).join("\n"), "ann 2\nbob 1", "a frame's clause is read");
+            crate::extension::uninstall(&app.lake, "sessions", false, false).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM sessioned_out").await.unwrap(), "4", "the view answers after UNINSTALL");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A script that INSTALLs an extension and then uses its clause in a later statement: the clause is read at that statement's
+    /// turn, so the INSTALL before it is already in force. Before the INSTALL the same words are SQL's (42601).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_script_that_installs_an_extension_then_uses_its_clause() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            clicks_and_out(&app, &node).await;
+            crate::env::give([("PONDRA_ALLOW_UNSIGNED_EXTENSIONS", "true")]).unwrap(); // (the fixture is unsigned: as `sessions_on`)
+            assert_eq!(crate::codes::of(&run_sql(&app, &node, PER_USER).await.unwrap_err()), "42601", "no INSTALL yet: the word is SQL's");
+            let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/extensions/sessions-0.1.wasm");
+            let script = format!("INSTALL sessions FROM '{fixture}'; {PER_USER}");
+            // (INSTALL … FROM a file on the server's disk is the node owner's: `ext::scope`, as the shell's node asks it)
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &script)).await.unwrap(), "ann 2\nbob 1", "installed, then read at its own turn");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// An extension's answer (`{"sql": […]}`) whose statement has its clause lands as the SQL it means: `answered` reads the clause
+    /// before it prepares the statement, as `a_jobs_statements_land_once_a_tick` asks it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_extension_s_answer_with_a_clause_lands_as_the_sql_it_means() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            clicks_and_out(&app, &node).await;
+            let r = sessions_on(&app).await;
+            let who = crate::routines::Who::signed(node.clone(), node.role, false);
+            let answer = serde_json::json!({"sql": ["INSERT INTO out SELECT 'answer', user, max(session_id) FROM clicks SESSIONIZE BY user GAP '30 minutes' GROUP BY user"]});
+            crate::ext_host::answered(&app, "sessions", &r, "job tally", "EXTENSION JOB sessions.tally", answer, &who, Some("task:tally:1".into()), true).await.unwrap();
+            assert_eq!(run_sql(&app, &node, &by_user("answer")).await.unwrap(), "ann 2\nbob 1", "the answer's statement, with its clause read");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// `statement::describe` gives a run's columns with a clause in it: a SELECT its columns, an INSERT and a `WITH … INSERT …
+    /// SESSIONIZE` a count (`Described::Count`), and describing writes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn describe_gives_the_columns_of_a_run_with_a_clause() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            clicks_and_out(&app, &node).await;
+            sessions_on(&app).await;
+            let scope = crate::routines::Who::signed(node.clone(), node.role, false).scope;
+            match crate::statement::describe(&app, PER_USER, None, &scope).await.unwrap() {
+                crate::statement::Described::Rows(schema) => assert_eq!(schema.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["user", "s"], "a SELECT's columns"),
+                _ => panic!("a SELECT describes its columns"),
+            }
+            let insert = "INSERT INTO out SELECT 'd', user, max(session_id) FROM clicks SESSIONIZE BY user GAP '30 minutes' GROUP BY user";
+            assert!(matches!(crate::statement::describe(&app, insert, None, &scope).await.unwrap(), crate::statement::Described::Count), "an INSERT answers its count");
+            // (a WITH that writes is described as its run of the same SQL is: the clause changes nothing in what it answers)
+            let with = "WITH c AS (SELECT user, ts FROM clicks) INSERT INTO out SELECT 'w', user, max(session_id) FROM c SESSIONIZE BY user GAP '30 minutes' GROUP BY user";
+            let plain = "WITH c AS (SELECT user, session_id FROM (SELECT *, sum(new_session) OVER (PARTITION BY user ORDER BY ts) AS session_id FROM (SELECT *, CASE WHEN lag(ts) OVER (PARTITION BY user ORDER BY ts) IS NULL OR ts - lag(ts) OVER (PARTITION BY user ORDER BY ts) > INTERVAL '30 minutes' THEN 1 ELSE 0 END AS new_session FROM clicks) AS sized) AS clicks) INSERT INTO out SELECT 'w', user, max(session_id) FROM c GROUP BY user";
+            let shape = |d: crate::statement::Described| match d {
+                crate::statement::Described::Rows(_) => "rows",
+                crate::statement::Described::Count => "count",
+                _ => "other",
+            };
+            assert_eq!(shape(crate::statement::describe(&app, with, None, &scope).await.unwrap()), shape(crate::statement::describe(&app, plain, None, &scope).await.unwrap()), "a clause changes nothing in what the WITH answers");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM out").await.unwrap(), "0", "describing writes nothing");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A session's transaction and a clause: a refused clause fails the transaction as an error does (38000 in the part's words, then
+    /// 25P02 until ROLLBACK). A reads-only door refuses the write that only its clause makes (25006), and the same write under
+    /// `SET ack = 'durable'` is written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_clause_fails_the_transaction_and_a_reads_only_door_refuses_a_write_it_makes() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            clicks_and_out(&app, &node).await;
+            sessions_on(&app).await;
+            let in_session = |sql: &'static str| {
+                let mut h = http::HeaderMap::new();
+                h.insert("x-pondra-session", "clause-txn-1".parse().unwrap());
+                crate::statement::sql(app.clone(), Default::default(), crate::auth::Role::Admin, node.clone(), h, bytes::Bytes::from_static(sql.as_bytes()))
+            };
+            in_session("BEGIN").await.reply.map_err(|e| format!("{e:#}")).unwrap();
+            let refused = in_session("SELECT user FROM clicks BABBLE FAIL").await.reply.err().expect("a refused clause");
+            assert_eq!(crate::codes::of(&refused), "38000", "{refused:#}");
+            assert!(format!("{refused:#}").contains("no thanks"), "the part's words: {refused:#}");
+            let after = in_session("SELECT 1 AS one").await.reply.err().expect("the transaction is failed");
+            assert_eq!(crate::codes::of(&after), "25P02", "{after:#}");
+            in_session("ROLLBACK").await.reply.map_err(|e| format!("{e:#}")).unwrap();
+            let write = "WITH c AS (SELECT user, ts FROM clicks) INSERT INTO out SELECT 'w', user, max(session_id) FROM c SESSIONIZE BY user GAP '30 minutes' GROUP BY user";
+            let reader = node.clone().reading();
+            let who = crate::routines::Who::signed(reader.clone(), reader.role, false);
+            let req = crate::routines::Request { sql: write.into(), ..Default::default() };
+            let e = crate::statement::run(&app, req, crate::statement::How::NONE, who, crate::answer::Takes::Rows).await.err().expect("a reads-only door writes nothing");
+            assert_eq!(crate::codes::of(&e), "25006", "{e:#}");
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM out WHERE tag = 'w'").await.unwrap(), "0", "the refused write wrote nothing");
+            run_sql(&app, &node, &format!("SET ack = 'durable'; {write}")).await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM out WHERE tag = 'w'").await.unwrap(), "2", "under SET ack = 'durable' it is written");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// An error in a script's statement that a clause changed points at no wrong place: no caret, or one on the name in the script's
+    /// own text (the clause's text is not the script's, so a place in it is never taken for one).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_error_in_a_clause_s_statement_points_at_no_wrong_place() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            clicks_and_out(&app, &node).await;
+            sessions_on(&app).await;
+            let script = "SELECT 1;\nSELECT user, nosuch FROM clicks SESSIONIZE BY user GAP '30 minutes' GROUP BY user";
+            let e = run_sql(&app, &node, script).await.unwrap_err();
+            assert!(format!("{e:#}").contains("nosuch"), "{e:#}");
+            if let Some(p) = crate::codes::at(&e) {
+                let from: String = script.chars().skip(p - 1).collect();
+                assert!(from.starts_with("nosuch"), "the place {p} is no place of nosuch: {from:?}");
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A session's SET of the part's own setting reaches no clause (P1): a clause is asked with the declared defaults only, so SESSIONIZE
+    /// BY user with no GAP is the default 30 minutes in every session. The SET does take, and would change the answer were it read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_s_set_of_the_part_s_setting_reaches_no_clause() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            clicks_and_out(&app, &node).await;
+            sessions_on(&app).await;
+            assert_eq!(run_sql(&app, &node, "SET sessions.gap = '5'; SHOW sessions.gap").await.unwrap(), "5", "the SET takes");
+            assert_eq!(run_sql(&app, &node, "SET sessions.gap = '5'; SELECT user, max(session_id) AS s FROM clicks SESSIONIZE BY user GROUP BY user ORDER BY user").await.unwrap(), "ann 2\nbob 1", "no GAP: the declared 30 minutes");
+            assert_eq!(run_sql(&app, &node, "SET sessions.gap = '5'; SELECT user, max(session_id) AS s FROM clicks SESSIONIZE BY user GAP '5 minutes' GROUP BY user ORDER BY user").await.unwrap(), "ann 3\nbob 1", "a GAP the statement names is what it says");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// The Postgres door reads a clause in each of its statements (P1): a simple Query of two statements answers both, a Query whose
+    /// INSERT runs before a clause refuses (38000) is refused as it runs, and the INSERT is undone with the Query, and the extended
+    /// protocol's Parse, Describe and Execute with a `$1` beside the clause answers its row.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_postgres_door_reads_a_clause_in_simple_and_extended_queries() {
+        let (app, marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        clicks_and_out(&app, &node).await;
+        sessions_on(&app).await;
+        let door = door(&app);
+        let (mut c, _) = Client::open(&door, &[("user", "ann")]).await;
+        let told = c.ask(&format!("SELECT 1; {PER_USER}")).await;
+        assert!(told.contains(&"D 1".to_string()) && told.contains(&"D ann|2".to_string()) && told.contains(&"D bob|1".to_string()), "a simple Query of two statements: {told:?}");
+        assert_eq!(told.last().map(String::as_str), Some("Z I"), "{told:?}");
+        let told = c.ask("INSERT INTO clicks VALUES ('cy', TIMESTAMP '2026-01-02 10:00'); SELECT user FROM clicks BABBLE FAIL").await;
+        let wrote = told.iter().position(|m| m == "C INSERT 0 1");
+        let refused = told.iter().position(|m| m.starts_with("E 38000 ") && m.contains("no thanks"));
+        assert!(matches!((wrote, refused), (Some(w), Some(r)) if w < r), "refused as it runs, after the INSERT before it ran: {told:?}");
+        assert_eq!(c.value("SELECT count(*) FROM clicks WHERE user = 'cy'").await, "0", "the Query's INSERT is undone with it");
+        let parse = [&[0u8][..], b"SELECT user, max(session_id) AS s FROM clicks SESSIONIZE BY user GAP '30 minutes' WHERE user = $1 GROUP BY user", &[0, 0, 0]].concat();
+        // (Bind: no portal or statement name, no parameter formats, one value of three bytes, `ann`, and no result formats)
+        let bind = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 3, b'a', b'n', b'n', 0, 0];
+        let told = c.together(&[(b'P', parse), (b'D', vec![b'S', 0]), (b'B', bind), (b'E', vec![0, 0, 0, 0, 0])]).await;
+        assert!(told.contains(&"D ann|2".to_string()) && told.contains(&"C SELECT 1".to_string()), "Parse, Describe, Execute with $1 beside the clause: {told:?}");
+        marks.abort();
+    }
+
+    /// Flight reads a clause three ways (P1): a query (`query`), a write sent as an update (`write`, of `WITH … INSERT … SESSIONIZE`,
+    /// which is no write until its clause is read), and a prepared query, whose handle carries the text the clause is read in.
+    #[cfg(feature = "doors")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flight_reads_a_clause_as_a_query_an_update_and_a_prepared_query() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            clicks_and_out(&app, &node).await;
+            let who = || crate::statement::Who::signed(node.clone(), node.role, false);
+            // (a query's answer goes out in Flight's format, so it is asked whether it is answered, not for its rows: the update's rows
+            // are read below, and the prepared query's run is the same `query`)
+            let e = crate::flight::query(&app, PER_USER, Default::default(), who(), None).await.err().expect("no extension yet: the word is SQL's");
+            assert_eq!(crate::codes::of(&e), "42601");
+            sessions_on(&app).await;
+            crate::flight::query(&app, PER_USER, Default::default(), who(), None).await.map_err(|e| format!("{e:#}")).unwrap();
+            let write = "WITH c AS (SELECT user, ts FROM clicks) INSERT INTO out SELECT 'flight', user, max(session_id) FROM c SESSIONIZE BY user GAP '30 minutes' GROUP BY user";
+            let n = crate::flight::write(&app, who(), write, Default::default(), None).await.map_err(|s| format!("{s:?}")).unwrap();
+            assert_eq!(n, 2, "an update: two rows written");
+            assert_eq!(run_sql(&app, &node, &by_user("flight")).await.unwrap(), "ann 2\nbob 1", "the update's rows");
+            let handle = crate::flight::Prepared { sql: PER_USER.into(), txn: None, params: Default::default(), rows: vec![] }.handle().map_err(|s| format!("{s:?}")).unwrap();
+            let p = crate::flight::Prepared::query(&handle).map_err(|s| format!("{s:?}")).unwrap();
+            crate::flight::query(&app, &p.sql, p.params, who(), None).await.map_err(|e| format!("{e:#}")).unwrap();
+            marks.abort();
+        }
+        .await
+    }
+
     /// A job runs as its extension's role, not as the node: without a grant its run fails (42501, with the GRANT hint), and with
     /// the grants it writes one row, whose author is the role (`current_user`). `idle` ends ok having done nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

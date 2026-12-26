@@ -121,6 +121,9 @@ comes at 1.3, as ADR-075 has it). It names the parts here so that a 1.x adds the
 - **A job is a task of the extension's own** (`describe()`'s `jobs`, the export `job`, ADR-141), run on its schedule as a role
   named as the extension, which may do what an admin grants it. Within one tick each statement it answers lands once, by its
   text, however often the job is asked.
+- **A clause is the SQL it is rewritten to** (`describe()`'s `clauses`, the export `clause`, ADR-142): the part gets a whole statement and the
+  byte offsets of its word, and answers one statement of the same kind, or the same text. It is asked with nothing granted
+  and its settings' defaults, may be asked again with its own answer, and may not be asked at all for a text it answered before.
 - **What an extension requires is there while it is** (`describe()`'s `requires`, ADR-140): `INSTALL` refuses it until each
   one is installed at a version that fits its range, and no `INSTALL` or `UNINSTALL` of another leaves it without them;
   `UNINSTALL name CASCADE` takes the extensions that require `name` and the objects of all their kinds, in one commit.

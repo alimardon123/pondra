@@ -1244,13 +1244,15 @@ impl Backend {
     async fn in_language(&self, language: Option<&str>, sql: &str) -> PgWireResult<String> {
         let read = language.map_or(Ok(None), |l| crate::statement::in_language(l, sql)).map_err(self.err())?;
         let read = read.unwrap_or_else(|| sql.to_string());
-        let clauses = crate::temp::SESSION.scope(self.named(), crate::clauses::read(&self.app.lake, &read)).await;
-        let clauses = match clauses {
-            Ok(clauses) => clauses,
-            // (a refusal of a clause is the statement's: audited, and it fails the transaction, as `statement::read_text` does)
-            Err(e) => crate::routines::guarded(&self.app, Some(&self.who()), self.scope().shows_code(), &read, async move { Err::<Option<String>, _>(e) }).await.map_err(self.err())?,
-        };
-        Ok(clauses.unwrap_or(read))
+        match crate::statement::clauses_read(&self.app, &read).await {
+            Ok(clauses) => Ok(clauses.unwrap_or(read)),
+            // (the statement's refusal: audited, and it fails the transaction, as `statement::read_text` has it)
+            Err(e) => {
+                let who = self.who();
+                let refused = crate::routines::guarded(&self.app, Some(&who), self.scope().shows_code(), &read, async move { Err(e) });
+                crate::temp::SESSION.scope(self.named(), refused).await.map_err(self.err())
+            }
+        }
     }
 
     fn err(&self) -> impl Fn(anyhow::Error) -> PgWireError + Send + Sync + 'static {

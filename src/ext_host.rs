@@ -1694,4 +1694,14 @@ mod clause_tests {
         assert_eq!(crate::codes::of(&e), "38000");
         assert!(format!("{e:#}").contains("no thanks"), "the part's words: {e:#}");
     }
+
+    /// A statement that leaves GAP out takes the part's setting `gap` at its declared default (30 minutes): the clause is asked with
+    /// the declared defaults only, so the same text means the same in every session (a session's SET reaches none of it: node.rs).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gap_left_out_is_the_declared_default_of_the_part_s_setting() {
+        allow_unsigned();
+        let lake = with_sessions().await.unwrap();
+        assert_eq!(read(&lake, "SELECT user FROM t SESSIONIZE BY user").await.unwrap(), Some(format!("SELECT user FROM {}", sessioned("user", 30))));
+        assert_eq!(read(&lake, "SELECT user FROM t SESSIONIZE BY user GAP '5 minutes'").await.unwrap(), Some(format!("SELECT user FROM {}", sessioned("user", 5))), "a GAP the statement names wins");
+    }
 }

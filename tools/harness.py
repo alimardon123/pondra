@@ -26875,6 +26875,26 @@ def extensions():
         left = lambda i: q("SELECT name FROM pondra.tasks WHERE name LIKE 'chores%' UNION ALL SELECT name FROM pondra.users WHERE name = 'chores'", i)
         checks["no one else writes a task that runs an extension's job (42501) or drops its task (2BP01); UNINSTALL takes the task and the role on every node"] = \
             "42501" in mine and "2BP01" in dropped and all(until(lambda i=i: left(i), [], 15) == [] for i in range(3))
+        # (P1, invariants 608 and 609: `sessions` has the clause SESSIONIZE, read on the node asked into the SQL it means, and what a
+        # view keeps is that SQL)
+        q("CREATE TABLE clicks (who TEXT, ts TIMESTAMP)")
+        q("INSERT INTO clicks VALUES ('ann', TIMESTAMP '2026-01-01 10:00:00'), ('ann', TIMESTAMP '2026-01-01 10:10:00'), ('ann', TIMESTAMP '2026-01-01 12:00:00'), ('bob', TIMESTAMP '2026-01-01 10:00:00')")
+        visits = "SELECT who, max(session_id) AS n FROM clicks SESSIONIZE BY who GAP '30 minutes' GROUP BY who ORDER BY who"
+        wanted = [{"who": "ann", "n": 2}, {"who": "bob", "n": 1}]
+        before = refused(visits, 1)
+        at_once = q(f"INSTALL sessions FROM '{fixtures}/sessions-0.1.wasm'; {visits}", 1)
+        checks["a clause of an extension's own is no SQL before INSTALL (42601), is read by the next statement of the script that installs it, and by every node"] = \
+            "42601" in before and at_once == wanted and all(until(lambda i=i: q(visits, i), wanted, 15) == wanted for i in range(3))
+        q(f"CREATE VIEW visits AS {visits}", 2)
+        q("CREATE TABLE seen (who TEXT, n BIGINT)")
+        q(f"INSERT INTO seen {visits}", 2)
+        listed = q("SELECT statement FROM pondra.statements WHERE extension = 'sessions' ORDER BY 1", 1)
+        spread = until(lambda: json.loads(call(A.port + 1, "POST", "/sql?spread=1", visits, admin)), wanted, 15)
+        checks["a clause spread over three nodes and one in an INSERT asked of a follower answer the SQL they mean, and pondra.statements lists it"] = \
+            spread == wanted and q("SELECT who, n FROM seen ORDER BY who") == wanted and {"statement": "… SESSIONIZE …"} in listed
+        q("UNINSTALL sessions", 2)
+        checks["a view made with a clause keeps the SQL it meant, so it answers after UNINSTALL, on every node"] = \
+            until(lambda: "42601" in refused(visits, 1), True, 15) and all(until(lambda i=i: q("SELECT * FROM visits ORDER BY who", i), wanted, 15) == wanted for i in range(3))
         q("DROP WIDGET w1", 2)
         q("UNINSTALL widgets")
         gone = lambda: [r["statement"] for r in q("SELECT statement FROM pondra.statements WHERE extension = 'widgets'", 1)]
@@ -26954,6 +26974,15 @@ def extensions():
         checks["a node without PONDRA_ALLOW_UNSIGNED_EXTENSIONS refuses INSTALL by the variable's name"] = "PONDRA_ALLOW_UNSIGNED_EXTENSIONS" in refused(f"INSTALL words FROM '{fixture}'", 2)
         e = refused("SELECT word_count('a b') AS n", 2)
         checks["a node without PONDRA_ALLOW_UNSIGNED_EXTENSIONS runs no extension another node installed (0A000)"] = "0A000" in e and "PONDRA_ALLOW_UNSIGNED_EXTENSIONS" in e
+        # (a clause is read on the node asked, before its write goes to the leader: a leader that may load no extension still writes it)
+        q(f"INSTALL sessions FROM '{fixtures}/sessions-0.1.wasm'")
+        for n in nodes:
+            n.kill()
+        nodes[0] = Node(lake, A.port, env={k: v for k, v in env.items() if k != "PONDRA_ALLOW_UNSIGNED_EXTENSIONS"}, admin_token="a", read_token="rtok").start()
+        nodes[1] = Node(lake, A.port + 1, env=env, admin_token="a", read_token="rtok").start()
+        q(f"INSERT INTO seen {visits}", 1)
+        checks["a write with a clause, asked of a node that has the part, lands where the leader may load none"] = \
+            "0A000" in refused(visits) and q("SELECT who, n, count(*) AS c FROM seen GROUP BY who, n ORDER BY who") == [{**w, "c": 2} for w in wanted]
     finally:
         for n in nodes:
             n.kill()

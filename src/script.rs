@@ -825,12 +825,13 @@ impl<'a> Runner<'a> {
     /// `at`: where it starts in the script's text.
     async fn plain(&mut self, s: &str, at: usize, path: &str) -> Result<()> {
         // (the clauses are read first, so what a view or a procedure keeps as its text is the text its clauses made: `authored`)
-        let written = self.clauses(s).await?.unwrap_or_else(|| s.to_string());
-        crate::authored::sent(&written, self.plain_as_sent(&written, at, path)).await
+        let read = self.clauses(s).await?.unwrap_or_else(|| s.to_string());
+        crate::authored::sent(&read, self.plain_as_sent(s, &read, at, path)).await
     }
 
-    async fn plain_as_sent(&mut self, written: &str, at: usize, path: &str) -> Result<()> {
-        let s = self.ready(written).await?;
+    /// `read`: the statement `written` with its clauses read, which runs.
+    async fn plain_as_sent(&mut self, written: &str, read: &str, at: usize, path: &str) -> Result<()> {
+        let s = self.ready(read).await?;
         let job = self.job.as_ref().map(|j| if path.is_empty() { j.clone() } else { format!("{j}:{path}") });
         let ready = crate::codes::Places::of(&s, written);
         let (s, sent) = match crate::vars::change(&s) {
