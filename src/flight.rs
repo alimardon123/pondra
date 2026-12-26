@@ -672,7 +672,10 @@ fn numbered(sql: &str) -> Option<String> {
             Token::Placeholder(p) if p == "?" && wanted && depth == 0 => {
                 marks += 1;
                 out.push_str(&sql[from..t.start]);
-                out.push_str(&format!("${marks}"));
+                // (`LIMIT?` and `a=?AND b` are as good as with spaces; `LIMIT$1` and `$1AND` are other words)
+                let word = |c: char| c.is_alphanumeric() || c == '_';
+                let (left, right) = (if out.ends_with(word) { " " } else { "" }, if sql[t.end..].starts_with(word) { " " } else { "" });
+                out.push_str(&format!("{left}${marks}{right}"));
                 (from, wanted) = (t.end, false);
                 before = t.token;
                 continue;
@@ -683,8 +686,10 @@ fn numbered(sql: &str) -> Option<String> {
             // (a word a value comes after; any other, and one after a `.`, is a name)
             Token::Word(w) if w.quote_style.is_none() && *before != Token::Period => match w.keyword {
                 K::SELECT | K::DISTINCT | K::ALL | K::WHERE | K::HAVING | K::QUALIFY | K::ON | K::AND | K::OR | K::NOT | K::CASE | K::WHEN | K::THEN | K::ELSE => true,
-                K::LIKE | K::ILIKE | K::TO | K::ESCAPE | K::BETWEEN | K::IN | K::FROM | K::FOR | K::OF | K::BY | K::LIMIT | K::OFFSET | K::RETURNING | K::DEFAULT => true,
+                K::LIKE | K::ILIKE | K::RLIKE | K::REGEXP | K::SIMILAR | K::TO | K::ESCAPE | K::BETWEEN | K::SYMMETRIC | K::ASYMMETRIC | K::IN | K::DIV | K::XOR => true,
+                K::FROM | K::FOR | K::OF | K::BOTH | K::LEADING | K::TRAILING | K::PLACING | K::BY | K::LIMIT | K::OFFSET | K::RETURNING | K::DEFAULT => true,
                 K::FIRST | K::NEXT => matches!(before, Token::Word(w) if w.keyword == K::FETCH),
+                K::ZONE => matches!(before, Token::Word(w) if w.keyword == K::TIME),
                 _ => false,
             },
             Token::Placeholder(p) if p == "?" => true, // (the operator)
@@ -1517,6 +1522,8 @@ mod tests {
             ("SELECT ?::int + ?, CAST(? AS date), [?], {'a': ?}, f(x => ?)", "SELECT $1::int + $2, CAST($3 AS date), [$4], {'a': $5}, f(x => $6)"),
             ("UPDATE t SET a = ?, b = CASE WHEN ? THEN ? ELSE ? END WHERE id IN (?, ?)", "UPDATE t SET a = $1, b = CASE WHEN $2 THEN $3 ELSE $4 END WHERE id IN ($5, $6)"),
             ("SELECT * FROM t WHERE a BETWEEN ? AND ? FETCH FIRST ? ROWS ONLY", "SELECT * FROM t WHERE a BETWEEN $1 AND $2 FETCH FIRST $3 ROWS ONLY"),
+            ("SELECT ts AT TIME ZONE ? FROM t WHERE a BETWEEN SYMMETRIC ? AND ?", "SELECT ts AT TIME ZONE $1 FROM t WHERE a BETWEEN SYMMETRIC $2 AND $3"),
+            ("SELECT * FROM t WHERE a=?AND b=? LIMIT?", "SELECT * FROM t WHERE a=$1 AND b=$2 LIMIT $3"),
             ("SELECT * FROM t WHERE data ? ? AND t.by ? 'k' AND data->'a' ? ? -- ?", "SELECT * FROM t WHERE data ? $1 AND t.by ? 'k' AND data->'a' ? $2 -- ?"),
             ("SELECT * FROM t WHERE (data) ?| ? AND data::jsonb ?& ? AND s = '?' AND \"?\" = ?", "SELECT * FROM t WHERE (data) ?| $1 AND data::jsonb ?& $2 AND s = '?' AND \"?\" = $3"),
             ("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (a b? (c+? | d)?) DEFINE b AS b.x > ?)", "SELECT * FROM t MATCH_RECOGNIZE (PATTERN (a b? (c+? | d)?) DEFINE b AS b.x > $1)"),
