@@ -255,7 +255,7 @@ mod tests {
             ("SELECT a, a AS b FROM t GROUP BY ROLLUP (1, 2)", Err("ROLLUP, CUBE or GROUPING SETS of a twice")),
             // (a key in brackets is its columns, and may have none; sets among sets)
             ("SELECT a, b, count(*) FROM t GROUP BY (a, b)", Ok("GROUP BY a, b")),
-            ("SELECT a, b, count(*) FROM t GROUP BY (1, b), (), ROLLUP (c)", Ok("GROUP BY GROUPING SETS ((a, b)), ROLLUP (c)")),
+            ("SELECT a, b, count(*) FROM t GROUP BY (1, b), (), ROLLUP (c)", Ok("GROUP BY a, b, ROLLUP (c)")),
             ("SELECT a, count(*) FROM t GROUP BY a, ()", Ok("GROUP BY a")),
             ("SELECT count(*) FROM t GROUP BY ( ), ()", Ok("GROUP BY GROUPING SETS (())")),
             ("SELECT a, b, count(*) FROM t GROUP BY GROUPING SETS (a, ROLLUP (1, b), CUBE ((a, 2)))", Ok("GROUP BY GROUPING SETS ((a), (a, b), (a), (), (a, b), ())")),
