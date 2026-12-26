@@ -13,7 +13,7 @@
   topic applied again has nothing to change; a pipeline in YAML or Python under objects/ is refused by name (1.1);
 - `pondra export` of prod, applied into an empty database, exports the same;
 - `pondra login` with no URL: the project's server;
-- `pondra apply test`: a clone made once and kept; `--fresh` makes it again; a name nobody declared is a branch of prod;
+- `pondra apply test`: a clone made once and kept; `--fresh` makes it again; a branch of prod takes [branch]; a name nobody declared, with no branch of it, is refused (`apply prdo`), and a misspelt key is refused by name;
 - `pondra apply fresh_prod`: a database nobody made is made on its server, and applied;
 - `pondra branch NAME`, `pondra branch` (the list), `pondra branch -d NAME`, `pondra diff`: a branch's view and rows;
 - `pondra status` and `pondra capture`: a table renamed outside an apply (a column too), a view made and one changed
@@ -55,14 +55,14 @@ def clients_checks(base, work, checks):
     sys.path.insert(0, os.path.join(HERE, "..", "python"))
     import pondra
     folder = os.path.join(work, "clients")
-    put(folder, "pondra.toml", '[project]\nname = "clients"\n\n[secrets]\nclients_key = "env:CLIENTS_KEY"\n')
+    put(folder, "pondra.toml", '[project]\nname = "clients"\n\n[env.prod.secrets]\nclients_key = "env:CLIENTS_KEY"\n')
     put(folder, "objects/clients.sql", "CREATE SCHEMA clients;\nCREATE TABLE clients.made (id BIGINT);\n")
     put(folder, "seeds/001-made.sql", "INSERT INTO clients.made VALUES (1), (2);\n")
     put(folder, "objects/.hidden/skipped.sql", "this is not SQL\n")  # (a dot name: not read)
-    os.environ["CLIENTS_KEY"] = "k"  # (a secret named in [secrets]: sent, never kept)
+    os.environ["CLIENTS_KEY"] = "k"  # (a secret in prod's own [env.prod.secrets]: sent with prod's apply, never kept)
     db = pondra.connect(f"{base}/db/prod")
-    planned = db.plan(folder)
-    applied = db.apply(folder)
+    planned = db.plan(folder, "prod")
+    applied = db.apply(folder, "prod")
     n = db.sql("SELECT count(*) AS n FROM clients.made").rows()[0]["n"]
     checks["Python: plan of a folder lists its steps and refuses nothing, apply makes them and loads the seed"] = \
         any(s["name"] == "clients.made" for s in planned["plan"]["steps"]) and not planned["plan"]["refused"] and applied["ok"] is True and n == 2
@@ -74,9 +74,9 @@ def clients_checks(base, work, checks):
     put(folder, "objects/view.sql", "CREATE VIEW clients.two AS SELECT count(*) AS n FROM clients.made;\n")
     script = (f"import {{ connect }} from {json.dumps(pathlib.Path(HERE, '..', 'js', 'index.js').resolve().as_uri())};\n"
               f"const db = connect({json.dumps(base + '/db/prod')});\n"
-              f"const before = await db.plan({json.dumps(folder)});\n"
-              f"const applied = await db.apply({json.dumps(folder)});\n"
-              f"const again = await db.plan({json.dumps(folder)});\n"
+              f"const before = await db.plan({json.dumps(folder)}, {{ env: 'prod' }});\n"
+              f"const applied = await db.apply({json.dumps(folder)}, {{ env: 'prod' }});\n"
+              f"const again = await db.plan({json.dumps(folder)}, {{ env: 'prod' }});\n"
               f"console.log(JSON.stringify({{ before: before.plan, applied, again: again.plan }}));\n")
     done = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, timeout=120)
     said = json.loads(done.stdout.strip().splitlines()[-1]) if done.returncode == 0 else None
@@ -195,7 +195,7 @@ def project_check(bin, work, port, checks):
     kept_test = os.path.join(proj, "tests", "views_kept_from_the_change.sql")
     checks["pondra init: tests/views_kept_from_the_change.sql, the test of views run whole, named in its answer"] = os.path.isfile(kept_test) \
         and "FROM pondra.flows WHERE refresh = 'full' AND moves IS NULL" in open(kept_test).read() and "views_kept_from_the_change.sql" in inited
-    base_toml = f'[project]\nname = "sales"\nserver = "{base}"\n\n[env.prod]\nvalues = {{ big = 100 }}\n\n[env.dev]\nvalues = {{ big = 50 }}\n'
+    base_toml = f'[project]\nname = "sales"\nserver = "{base}"\n\n[env.prod]\nvalues = {{ big = 100 }}\n\n[branch]\nvalues = {{ big = 50 }}\n'
     write("pondra.toml", base_toml)
     write("objects/schemas.sql", "CREATE SCHEMA sales;\n")
     write("objects/sales/orders.sql", "-- every order\nCREATE TABLE sales.orders (\n  id BIGINT,\n  amount DOUBLE\n);\n")
@@ -444,9 +444,21 @@ def project_check(bin, work, port, checks):
     checks["pondra branch prod: refused, it's an environment"] = "is an environment" in pondra("branch", "prod", ok=False)
 
     # A name nobody declared is a branch of prod, and says so; its database is dropped again.
-    prdo = pondra("apply", "prdo")
-    checks["pondra apply prdo (a name nobody declared): a branch of prod, saying so"] = "prdo: made from prod" in prdo and rows("prdo", "SELECT sum(n) FROM sales.rollup") == [(20,)]
-    pondra("branch", "-d", "prdo")
+    # A name nobody declared, with no Git branch of that name, is no branch: it is refused, naming prod, and makes no database
+    prdo = pondra("apply", "prdo", ok=False)
+    checks["pondra apply prdo (a name nobody declared, no Git branch): refused, naming prod, and no database prdo made"] = \
+        "did you mean prod?" in prdo and "pondra branch prdo" in prdo and "prdo" not in db_names()
+    # A misspelt key is refused by name, by `pondra plan` and by the node's POST /plan (the same reader answers both)
+    write("pondra.toml", base_toml.replace("[env.prod]\n", "[env.prod]\nprotcted = true\n"))
+    typo_plan = pondra("plan", "prod", ok=False)
+    try:
+        call("POST", "/db/prod/plan", {"files": {"pondra.toml": base_toml.replace("[env.prod]\n", "[env.prod]\nprotcted = true\n")}, "env": "prod"})
+        posted = ""
+    except RuntimeError as e:
+        posted = str(e)
+    checks["protcted = true is refused by name: pondra plan, and POST /plan, both say did you mean protected?"] = \
+        "did you mean protected?" in typo_plan and "did you mean protected?" in posted
+    write("pondra.toml", base_toml)
 
     # A clone environment: made once from prod and kept; --fresh makes it again.
     write("pondra.toml", base_toml + '\n[env.test]\nclone = "prod"\nvalues = { big = 100 }\n')
@@ -483,7 +495,7 @@ def project_check(bin, work, port, checks):
         and git_now() == "orders-by-channel" and rows("orders_by_channel", "SELECT sum(n) FROM sales.rollup") == [(20,)]
     write("objects/sales/channels.sql", "CREATE VIEW sales.by_channel AS SELECT channel, count(*) AS n FROM sales.orders GROUP BY channel;\n")
     applied = pondra("apply")
-    checks["…applied with no ENV: its view made, its values [env.dev]'s"] = "orders_by_channel: apply" in applied and rows("orders_by_channel", "SELECT count(*) FROM sales.big") == [(15,)]
+    checks["…applied with no ENV: its view made, its values [branch]'s"] = "orders_by_channel: apply" in applied and rows("orders_by_channel", "SELECT count(*) FROM sales.big") == [(15,)]
     checks["…its task suspended"] = rows("orders_by_channel", "SELECT state FROM pondra.tasks WHERE name = 'sales.nightly'") == [("suspended",)]
     q("orders_by_channel", "INSERT INTO sales.orders VALUES (100, 5.0, 'web')")
     q("orders_by_channel", "DELETE FROM sales.orders WHERE id = 1")
