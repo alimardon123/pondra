@@ -868,6 +868,13 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
         false => migrations_due(&p.migrations, &ran_before, base_until),
     };
     refused.extend(unrun);
+    // (a clone limited to some schemas: a file that names one it didn't take is refused by name, for every door)
+    if let Some(b) = lake.cat.get::<crate::branch::Bases>(crate::branch::BASES).await?.filter(|b| !b.left_out.is_empty()) {
+        let named = schemas_named(&texts(p), &b.left_out)?;
+        if !named.is_empty() {
+            refused.push(format!("this database was cloned without {}, which these files use: pondra ci init (by an admin) lets CI clone it, then run this job again", named.join(", ")));
+        }
+    }
     let pending: Vec<&Due> = due.iter().filter(|d| d.was.is_none()).collect(); // (a rename is recorded, not run: not pending)
     let print = |sql: &str| fingerprint(sql, &HashMap::new(), &BTreeMap::new());
     let mut together: Vec<&Declared> = vec![]; // (views that change while others keep rows made from them, and all that follow them)
