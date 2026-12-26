@@ -28,6 +28,7 @@ use datafusion::common::{internal_err, Column, DFSchemaRef, Result, Statistics};
 use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
+use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{Expr, Extension, LogicalPlan, Projection, UserDefinedLogicalNode, UserDefinedLogicalNodeCore};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_optimizer::PhysicalOptimizerContext;
@@ -235,6 +236,8 @@ pub(crate) fn marked(plan: LogicalPlan) -> Result<LogicalPlan> {
 
 /// A filter that comes down to a `Once` names no column, and would go into the copy one use reads: so `push_down_filter` leaves
 /// a filter (or a chain of them) right over a `Once` where it is. Every other use keeps the rows its filter gives.
+///
+/// Nor does a condition that names no column go below totals which have a row where there are none under them (`over_totals`).
 #[derive(Debug)]
 pub(crate) struct Filters(pub(crate) Arc<dyn OptimizerRule + Send + Sync>);
 
@@ -249,7 +252,7 @@ impl OptimizerRule for Filters {
         self.0.apply_order()
     }
     fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
-        if over_once(&plan) {
+        if over_once(&plan) || over_totals(&plan) {
             return Ok(Transformed::no(plan));
         }
         self.0.rewrite(plan, config)
@@ -262,6 +265,18 @@ fn over_once(plan: &LogicalPlan) -> bool {
         LogicalPlan::Filter(f) => is_once(&f.input) || over_once(&f.input),
         _ => false,
     }
+}
+
+/// Whether `plan` is a filter, or a chain of them, with a condition that names no column over totals of all the rows (no GROUP BY,
+/// or a grouping set). DataFusion takes such a condition for one of the grouping's columns alone and puts it below them, where
+/// they count no rows and still answer: `SELECT * FROM (SELECT count(*) AS n, 2 AS b FROM t) q WHERE b > 2` gave the row (0, 2).
+fn over_totals(plan: &LogicalPlan) -> bool {
+    let (mut under, mut bare) = (plan, false);
+    while let LogicalPlan::Filter(f) = under {
+        bare |= split_conjunction(&f.predicate).iter().any(|e| e.column_refs().is_empty());
+        under = &f.input;
+    }
+    bare && matches!(under, LogicalPlan::Aggregate(a) if a.group_expr.is_empty() || a.group_expr.iter().any(|g| matches!(g, Expr::GroupingSet(_))))
 }
 
 /// DataFusion's `optimize_projections`, which cuts each step to the columns the one step over it reads, and so takes all of a
