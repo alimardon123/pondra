@@ -350,7 +350,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
         return Err(crate::codes::coded("0A000", "PREPARE TRANSACTION, which keeps a transaction for a COMMIT PREPARED, isn't built here: write COMMIT in the session that began it"));
     }
     let mut parsed = crate::parsed::read(sql)?; // (as the front reads it, its hooks' forms too: `PREPARE p AS SELECT * FROM ONLY t` names no table `only`)
-    ensure!(parsed.len() == 1, "one statement at a time");
+    ensure!(parsed.len() == 1, crate::codes::coded("42601", "one statement at a time"));
     Ok(match parsed.remove(0) {
         Statement::Set(Set::SingleAssignment { scope, variable, values, .. }) => {
             let (n, value) = (crate::text::object(&variable), values.iter().map(text).collect::<Result<Vec<_>>>()?.join(", "));
@@ -416,7 +416,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
                         false => (crate::text::sql(&statement), sql.to_string()),
                         true => {
                             let body = crate::routines::expand(lake, &crate::text::sql(&statement), scope).await?;
-                            let Some(answered) = crate::parsed::once(&body)?.pop() else { bail!("PREPARE {name}: its statement reads as none") };
+                            let Some(answered) = crate::parsed::once(&body)?.pop() else { bail!(crate::codes::coded("42601", format!("PREPARE {name}: its statement reads as none"))) };
                             let checked = crate::text::sql(&Statement::Prepare { name: name.clone(), data_types: data_types.clone(), statement: Box::new(answered) });
                             (body, checked)
                         }
@@ -438,7 +438,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
             let run = filled(&name, &kept, parameters, false)?;
             Done::Run(run)
         }
-        Statement::Execute { .. } => bail!("EXECUTE statement requires a name (EXECUTE name, or EXECUTE name(1, 'a') with its values)"),
+        Statement::Execute { .. } => bail!(crate::codes::coded("42601", "EXECUTE statement requires a name (EXECUTE name, or EXECUTE name(1, 'a') with its values)")),
         Statement::Deallocate { name, .. } => {
             let all = name.quote_style.is_none() && name.value.eq_ignore_ascii_case("all"); // (`"all"` is a name)
             let name = crate::text::ident(&name);
@@ -456,7 +456,7 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
             let tables = lock(lake, &l, scope).await?;
             if tables.is_empty() { Done::Said(Kind::new("LOCK TABLE")) } else { Done::Lock { tables, nowait: l.nowait } }
         }
-        _ => bail!("not a setting or a prepared statement (SET name = value or SHOW name for a setting, PREPARE name AS … for a statement)"),
+        _ => bail!(crate::codes::coded("42704", "not a setting or a prepared statement (SET name = value or SHOW name for a setting, PREPARE name AS … for a statement)")),
     })
 }
 
@@ -597,7 +597,7 @@ pub fn config(n: &str, value: Option<String>, local: bool) -> Result<bool> {
 /// `at.end` (each lock lets go of itself when its session's entry is dropped). The statements the protocol
 /// prepared (a Parse's) are pgwire's, and the Postgres port drops them after DISCARD ALL and DEALLOCATE (`pg::forgets`).
 fn discard(session: &str, what: ast::DiscardObject) -> Result<()> {
-    let Some(at) = crate::temp::here().map(|n| n.at) else { bail!("no session here") };
+    let Some(at) = crate::temp::here().map(|n| n.at) else { bail!(crate::codes::coded("55000", "no session here")) };
     match what {
         ast::DiscardObject::ALL if crate::txn::held(&at, session) => {
             bail!(crate::codes::coded("25001", "DISCARD ALL cannot run inside a transaction block (COMMIT or ROLLBACK first)"))
@@ -670,13 +670,13 @@ fn text(e: &Expr) -> Result<String> {
             Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => s.clone(),
             Value::Number(n, _) => n.to_string(),
             Value::Boolean(b) => b.to_string(),
-            v => bail!("SET takes a string, a number or a word, not {v}"),
+            v => bail!(crate::codes::coded("22023", format!("SET takes a string, a number or a word, not {v}"))),
         },
         Expr::Identifier(i) => i.value.clone(),
         Expr::CompoundIdentifier(parts) => parts.iter().map(|i| i.value.as_str()).collect::<Vec<_>>().join("."), // (SET search_path TO dev.sales)
         Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr } => format!("-{}", text(expr)?),
         Expr::UnaryOp { op: ast::UnaryOperator::Plus, expr } => format!("+{}", text(expr)?),
-        e => bail!("SET takes a string, a number or a word, not {e}"),
+        e => bail!(crate::codes::coded("22023", format!("SET takes a string, a number or a word, not {e}"))),
     })
 }
 
@@ -1500,7 +1500,7 @@ pub fn explains(sql: &str, parsed: impl FnOnce(&str) -> Option<String>) -> Resul
 /// The statement `EXECUTE name(values)` runs: that of `kept`, its PREPARE, each `$1`, `$2`… the value given it (`open`: but
 /// a NULL).
 fn filled(name: &str, kept: &str, values: Vec<Expr>, open: bool) -> Result<String> {
-    let Some(Statement::Prepare { data_types, statement, .. }) = crate::parsed::once(kept)?.pop() else { bail!("{name}: not a prepared statement (PREPARE {name} AS … makes one)") };
+    let Some(Statement::Prepare { data_types, statement, .. }) = crate::parsed::once(kept)?.pop() else { bail!(crate::codes::coded("26000", format!("{name}: not a prepared statement (PREPARE {name} AS … makes one)"))) };
     let mut statement = *statement;
     let mut args = Arguments { values, types: data_types, open, wrong: None };
     let _ = crate::walk::visit_mut(&mut statement, &mut args);
