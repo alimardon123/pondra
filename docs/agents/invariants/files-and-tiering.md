@@ -207,6 +207,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    rows are sorted instead, so no file's order is trusted, only used; where the pool has no room for a batch of each file, too. The row
    held between two batches is a copy of its own (a slice would hold all the text read so far). Both files are put once both are whole.
    `cargo test --lib by_key::`, `a_merge_of_sorted_files`
+593. **A page a load packs holds the source's page** (`keep_parquet::packed`, ADR-129). Only the plain numbers of an INT32 or INT64 column
+   are written again (`DELTA_BINARY_PACKED`): as many of them, in their order, behind the page's own levels, with its row count and
+   statistics, so the page index finds the same rows. The chunk's entry in the footer names the encodings its pages have, and gives
+   up the source's count of its pages by encoding. A page stays plain where a written file's would (`packs_page`) or where packing
+   doesn't make it smaller. `cargo test --lib another_writers_plain_numbers_are_packed`
 527. **The orphan sweep leaves what someone may still read, though no table lists it** (`tier::collect_orphans`). A pin keeps
    what was let go from its moment to an hour past when its holder last listed the files (`branch::Pin::newest`): a branch
    that only renews its pin still reads the files it listed then, while its base merges them. A share's links keep what they
