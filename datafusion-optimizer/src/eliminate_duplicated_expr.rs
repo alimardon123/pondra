@@ -14,13 +14,14 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! [`EliminateDuplicatedExpr`] Removes redundant expressions
 
 use crate::optimizer::ApplyOrder;
 use crate::{OptimizerConfig, OptimizerRule};
 use datafusion_common::tree_node::Transformed;
-use datafusion_common::{Result, get_required_sort_exprs_indices, internal_err};
+use datafusion_common::{HashSet, Result, get_required_sort_exprs_indices, internal_err};
 use datafusion_expr::logical_plan::LogicalPlan;
 use datafusion_expr::{Aggregate, Expr, Sort, SortExpr};
 use std::hash::{Hash, Hasher};
@@ -114,6 +115,9 @@ impl OptimizerRule for EliminateDuplicatedExpr {
             }
             LogicalPlan::Aggregate(agg) => {
                 let len = agg.group_expr.len();
+                if agg.group_expr.iter().collect::<HashSet<_>>().len() == len {
+                    return Ok(Transformed::no(LogicalPlan::Aggregate(agg)));
+                }
 
                 let unique_exprs: Vec<Expr> = agg
                     .group_expr
@@ -122,14 +126,8 @@ impl OptimizerRule for EliminateDuplicatedExpr {
                     .into_iter()
                     .collect();
 
-                let transformed = if len != unique_exprs.len() {
-                    Transformed::yes
-                } else {
-                    Transformed::no
-                };
-
                 Aggregate::try_new(agg.input, unique_exprs, agg.aggr_expr)
-                    .map(|f| transformed(LogicalPlan::Aggregate(f)))
+                    .map(|f| Transformed::yes(LogicalPlan::Aggregate(f)))
             }
             _ => Ok(Transformed::no(plan)),
         }

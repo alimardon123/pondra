@@ -14,10 +14,12 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! This module provides a builder for creating LogicalPlans
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::iter::once;
@@ -38,9 +40,9 @@ use crate::logical_plan::{
 };
 use crate::select_expr::SelectExpr;
 use crate::utils::{
-    can_hash, columnize_expr, compare_sort_expr, expand_qualified_wildcard,
+    can_hash, columnize_by, compare_sort_expr, expand_qualified_wildcard,
     expand_wildcard, expr_to_columns, find_valid_equijoin_key_pair,
-    group_window_expr_by_sort_keys,
+    group_window_expr_by_sort_keys, output_columns,
 };
 use crate::{
     DmlStatement, ExplainOption, Expr, ExprSchemable, Operator, RecursiveQuery,
@@ -1961,6 +1963,8 @@ fn project_with_validation(
 ) -> Result<LogicalPlan> {
     let mut projected_expr = vec![];
     let mut has_wildcard = false;
+    let known = OnceCell::new();
+    let columns = || known.get_or_init(|| output_columns(&plan));
     for (e, validate) in expr {
         let e = e.into();
         match e {
@@ -1979,7 +1983,7 @@ fn project_with_validation(
                 for e in expanded {
                     if validate {
                         projected_expr
-                            .push(columnize_expr(normalize_col(e, &plan)?, &plan)?)
+                            .push(columnize_by(normalize_col(e, &plan)?, columns())?)
                     } else {
                         projected_expr.push(e)
                     }
@@ -2001,7 +2005,7 @@ fn project_with_validation(
                 for e in expanded {
                     if validate {
                         projected_expr
-                            .push(columnize_expr(normalize_col(e, &plan)?, &plan)?)
+                            .push(columnize_by(normalize_col(e, &plan)?, columns())?)
                     } else {
                         projected_expr.push(e)
                     }
@@ -2009,13 +2013,16 @@ fn project_with_validation(
             }
             SelectExpr::Expression(e) => {
                 if validate {
-                    projected_expr.push(columnize_expr(normalize_col(e, &plan)?, &plan)?)
+                    projected_expr
+                        .push(columnize_by(normalize_col(e, &plan)?, columns())?)
                 } else {
                     projected_expr.push(e)
                 }
             }
         }
     }
+
+    drop(known);
 
     if has_wildcard && projected_expr.is_empty() && !plan.schema().fields().is_empty() {
         return plan_err!(
