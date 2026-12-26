@@ -91,6 +91,16 @@ impl Seen {
         Ok(())
     }
 
+    /// With what `other` saw of the file's other rows.
+    pub fn merge(&mut self, other: Seen) -> Result<()> {
+        self.nulls.iter_mut().zip(other.nulls).for_each(|(held, n)| *held |= n);
+        for ((_, lo, hi), (_, mut l, mut h)) in self.floats.iter_mut().zip(other.floats) {
+            lo.update_batch(&[l.evaluate()?.to_array()?])?;
+            hi.update_batch(&[h.evaluate()?.to_array()?])?;
+        }
+        Ok(())
+    }
+
     /// The columns (of the first 32, as `stats`) that hold a NULL.
     pub fn nulls(&self) -> Vec<String> { self.nulls.iter().enumerate().filter(|(_, held)| **held).map(|(i, _)| self.schema.field(i).name().clone()).collect() }
 

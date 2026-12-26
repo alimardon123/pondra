@@ -117,6 +117,8 @@ function ofIt(at, t) {
     { label: 'Materialized view of it…', icon: 'matview', run: () => tab(`-- kept up to date as ${t.t} changes\nCREATE MATERIALIZED VIEW ${sch}${ident(t.t + '_by_' + (c[0]?.n || 'all'))} AS\nSELECT ${first}, count(*) AS n\nFROM ${t.q}\nGROUP BY ${first};`) },
     { label: 'Copy of it…', icon: 'table', run: () => tab(`CREATE TABLE ${sch}${ident(t.t + '_copy')} AS\nSELECT * FROM ${t.q};`) }]) };
 }
+/** What a danger() says of a table's past: `back` while the past is kept (this lake's), else that nothing brings it back. */
+const kept = (t, back) => t.c === home() ? ` ${back} while its past is kept (7 days, unless it says otherwise).` : " This can't be undone.";
 export function tableMenu(at, t) {
   const kind = t.o.kind, table = kind === 'table', word = { view: 'VIEW', files: 'VIEW', 'materialized view': 'MATERIALIZED VIEW' }[kind] || 'TABLE';
   menu(at, [{ label: table ? 'Open, to edit its rows' : 'Open', icon: 'table', keys: 'Double-click', run: () => H.openFile('table:' + t.q) },
@@ -134,8 +136,8 @@ export function tableMenu(at, t) {
     access({ kind: 'table', name: t.s === 'public' ? t.t : `${t.s}.${t.t}`, label: t.q }, t.c === home()),
     (table || kind === 'materialized view') && t.c === home() ? { label: 'Share with another company…', icon: 'user', run: () => import('./share.js').then(m => m.share(t)) } : null,
     { label: 'Refresh', icon: 'refresh', run: () => H.refresh() }, ...copyName([t.c, t.s, t.t], t.q), { label: 'Copy the column names', run: () => copyText(cols(t).map(c => ident(c.n)).join(', '), 'Copied the column names') }, { label: 'Copy as Python', run: () => copyText(`db.table(${pys(t.q)})`, 'Copied') }, '-',
-    table ? { label: 'Truncate…', run: () => danger(`Delete every row of ${t.q}? This can't be undone.`, `TRUNCATE TABLE ${t.q}`, `Emptied ${t.q}`) } : null,
-    { label: 'Drop…', icon: 'trash', run: () => danger(`Drop ${t.q}?${kind === 'files' ? ' (its files stay)' : ' This can\'t be undone.'}`, `DROP ${word} ${t.q}`, `Dropped ${t.q}`) }, ...more(kind === 'files' ? 'view' : kind.replace(' ', '_'), t)]);
+    table ? { label: 'Truncate…', run: () => danger(`Delete every row of ${t.q}?${kept(t, `RESTORE TABLE ${t.q} TO TIMESTAMP AS OF '…' puts them back`)}`, `TRUNCATE TABLE ${t.q}`, `Emptied ${t.q}`) } : null,
+    { label: 'Drop…', icon: 'trash', run: () => danger(`Drop ${t.q}?${kind === 'files' ? ' (its files stay)' : kept(t, `UNDROP ${word} ${t.q} brings it back`)}`, `DROP ${word} ${t.q}`, `Dropped ${t.q}`) }, ...more(kind === 'files' ? 'view' : kind.replace(' ', '_'), t)]);
 }
 const addColumn = t => ({ label: 'Add a column…', icon: 'plus', run: async () => { const c = await name('Add a column', `A column of ${t.q}: its name and type`, 'note VARCHAR'); if (c) exec(`ALTER TABLE ${t.q} ADD COLUMN ${c}`, `Added ${c.split(/\s/)[0]} to ${t.q}`); } });
 /** "Copy the name": the whole name (database, schema, table), and the name as SQL here says it when shorter. */
@@ -185,7 +187,7 @@ export function lakeMenu(at, lake, current) {
     current ? { label: 'Checkpoint', run: () => exec('CHECKPOINT', 'Checkpointed: what was in the log is in the tables\' files') } : null,
     { label: 'Refresh', icon: 'refresh', run: () => H.refresh() }, ...copyName([lake], ident(lake)),
     !current ? { label: 'Detach…', icon: 'trash', run: () => danger(`Detach ${lake}? Its data stays where it is.`, `DETACH ${ident(lake)}`, `Detached ${lake}`) } : null,
-    MODE === 'lakes' && current ? { label: 'Drop the database…', icon: 'trash', run: () => danger(`Drop the database ${lake}, its folder and every table in it? This can't be undone.`, `DROP DATABASE ${ident(lake)}`, `Dropped ${lake}`) } : null, ...more('lake', lake)]);
+    MODE === 'lakes' && current ? { label: 'Drop the database…', icon: 'trash', run: () => danger(`Drop the database ${lake}, its folder and every table in it? UNDROP DATABASE ${ident(lake)} brings it back for 7 days.`, `DROP DATABASE ${ident(lake)}`, `Dropped ${lake}`) } : null, ...more('lake', lake)]);
 }
 
 /** The database pill's menu (a SQL file's toolbar): a server's databases to run in, or one by name;

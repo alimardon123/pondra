@@ -523,9 +523,7 @@ async fn append(State(app): State<App>, Path(name): Path<String>, Query(p): Quer
 
 async fn append_rows(app: &App, name: &str, p: AppendParams, sent: Sent, who: &crate::auth::Principal) -> Result<Json<Ack>, E> {
     app.log()?; // (a read-only node refuses before anything is read)
-    if !p.producer.is_empty() && p.seq == 0 {
-        return Err(E(anyhow::anyhow!(crate::writer::SEQ_FROM_1))); // (0 is "nothing yet": its batch would be taken for a retry)
-    }
+    crate::writer::first_seq(&p.producer, p.seq).map_err(E)?;
     let name = &crate::writer::place(&app.lake, name, &who.scope).await?; // (an agent's `t` is its branch's: step 6 piece 6d-2)
     let writer = crate::writer::Writer::open_load(app, who.clone(), name).await?; // (the caller's rights first: `writer::may`)
     let (batch, left_out) = writer.read_sent(sent)?; // (as the table's rows, or the sender's 22P02: `Writer::read_sent`)
