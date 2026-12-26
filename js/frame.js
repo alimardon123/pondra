@@ -931,14 +931,17 @@ export class Frame {
     return this._con.sql(`${head} ${text}`, this._params);
   }
 
-  /** Its rows into a table: `create` (CREATE TABLE … AS), `append` (INSERT) or `overwrite` (a new
-   * table in its place), as Python's `write_table`. */
+  /** Its rows into a table: `create` (CREATE TABLE … AS), `append` (INSERT: each column into the
+   * table's of its name, whatever order the frame has them in, a column left out taking its default) or `overwrite`
+   * (a new table in its place, in one commit, so a query that fails leaves the old table as it was), as Python's
+   * `write_table`. */
   async writeTable(name, { mode = "create" } = {}) {
     const text = await this.sql();
+    const into = mode === "append" ? `${name} (${(await this.columns()).map(quote).join(", ")})` : name;
     const bodies = new Map([
       ["create", `CREATE TABLE ${name} AS ${text}`],
-      ["append", `INSERT INTO ${name} ${text}`],
-      ["overwrite", `DROP TABLE IF EXISTS ${name}; CREATE TABLE ${name} AS ${text}`],
+      ["append", `INSERT INTO ${into} ${text}`],
+      ["overwrite", `CREATE OR REPLACE TABLE ${name} AS ${text}`],
     ]);
     if (!bodies.has(mode)) throw new Error(`mode ${mode}: create, append or overwrite`);
     return this._con.sql(bodies.get(mode), this._params);

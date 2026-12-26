@@ -16,3 +16,40 @@ query II
 SELECT a, b FROM w
 ----
 1 NULL
+
+# a query's columns are counted where a * gives them, as where they are written out: one too many is no value left out
+statement ok
+CREATE TABLE w3 (x INT, y INT, z INT)
+
+statement ok
+INSERT INTO w3 VALUES (7, 8, 9)
+
+statement error 42601
+INSERT INTO w (a, b) SELECT * FROM w3
+
+statement error 42601
+INSERT INTO w (a, b) SELECT 6, w3.* FROM w3
+
+statement error 42601
+INSERT INTO w (a, b) WITH q AS (SELECT * FROM w3) SELECT * FROM q UNION ALL SELECT * FROM q
+
+statement error 42601
+INSERT INTO w (a, b) SELECT * FROM (SELECT 1) AS q
+
+statement error 42601
+UPDATE w SET (a, b) = (SELECT * FROM w3)
+
+statement error 42601
+UPDATE w SET (a, b) = (SELECT * FROM (SELECT 1) AS q)
+
+statement ok
+INSERT INTO w (b, a) SELECT * FROM (SELECT x, z FROM w3) AS q
+
+statement ok
+UPDATE w SET (a, b) = (SELECT * FROM (SELECT x, y FROM w3) AS q) WHERE a = 1
+
+query II
+SELECT a, b FROM w ORDER BY a
+----
+7 8
+9 7
