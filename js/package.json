@@ -1,15 +1,17 @@
 {
   "name": "pondra",
   "version": "0.90.0",
-  "description": "Pondra, a Streamhouse in one binary: the binary for your platform, and a JavaScript client (SQL, exactly-once appends, change feeds)",
+  "description": "Pondra, a Streamhouse in one binary: the binary for your platform, a JavaScript client for Node and web pages, and the engine for a browser (SQL, exactly-once appends, change feeds)",
   "type": "module",
   "main": "index.js",
   "bin": { "pondra": "bin/pondra.js" },
-  "files": ["index.js", "frame.js", "bin/pondra.js", "README.md", "LICENSE-APACHE", "LICENSE-MIT"],
+  "files": ["index.js", "frame.js", "page.js", "pondra_web.js", "pondra_web_bg.wasm.gz", "bin/pondra.js", "README.md", "LICENSE-APACHE", "LICENSE-MIT"],
   "engines": { "node": ">=18" },
   "license": "MIT OR Apache-2.0",
   "homepage": "https://alimardon123.github.io/pondra/",
   "keywords": ["lakehouse", "streaming", "sql", "iceberg", "delta", "kafka", "datafusion", "database"],
   "repository": { "type": "git", "url": "git+https://github.com/alimardon123/pondra.git" },
+  "peerDependencies": { "apache-arrow": ">=14" },
+  "peerDependenciesMeta": { "apache-arrow": { "optional": true } },
   "optionalDependencies": {}
 }

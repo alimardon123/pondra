@@ -1,7 +1,7 @@
 // Pondra from JavaScript: SQL, exactly-once appends, key lookups and change feeds, over a node's
-// HTTP API. No dependencies (Node 18+, or any runtime with fetch: the client runs in browsers, Deno
-// and Bun too; a lake connected here needs Node, Bun or Deno (its node loads the library with
-// `process.dlopen`), and its modules load when it is connected).
+// HTTP API. No dependencies (Node 18+, Deno, Bun, or a web page). A lake connected here has its node in this
+// process: the library, loaded with `process.dlopen`, or in a page the WebAssembly module (page.js), each when it
+// is first connected.
 //
 //   import { connect } from "pondra";
 //   const db = connect();                           // a lake in memory, in this process; or
@@ -18,13 +18,16 @@ import { Frame, cellCondition, fromJson, literal, quote, requestJson, scan } fro
 
 export { Expr, Frame, Merge, all, coalesce, col, concat, concatStr, count, first, fn, last, len, lit, max, mean, median, min, nUnique, sqlExpr, sum, when } from "./frame.js";
 
+// One of Node's own modules. Its name isn't written in the import(), so a bundler making a page's code doesn't look for it.
+const builtin = (name) => import(/* webpackIgnore: true */ /* @vite-ignore */ `node:${name}`);
+
 // A random id: Web Crypto's where it exists (browsers, Deno, Bun, Node 19 and later). Node 18 has it only
 // behind a flag, so there it is node:crypto's, loaded once.
-const randomUUID = globalThis.crypto?.randomUUID ? () => globalThis.crypto.randomUUID() : (await import("node:crypto")).randomUUID;
+const randomUUID = globalThis.crypto?.randomUUID ? () => globalThis.crypto.randomUUID() : (await builtin("crypto")).randomUUID;
 
 // `pondra login` keeps a token per server in `$PONDRA_HOME/login.json` (else `~/.pondra/login.json`). Node, Bun and
 // Deno can read it; a browser has no such file, so there these modules are not loaded.
-const files = globalThis.process?.versions?.node ? await Promise.all([import("node:fs"), import("node:os"), import("node:path")]) : null;
+const files = globalThis.process?.versions?.node ? await Promise.all([builtin("fs"), builtin("os"), builtin("path")]) : null;
 
 /** The token `pondra login` kept for the server `url` is on: the longest saved server that `url` equals or starts
  * with and then `/` (as the command line picks it). Undefined when there is no such file, or none for `url`. */
@@ -63,9 +66,9 @@ const trusted = new Set();
  * global fetch trusts a node whose certificate it signed. Node 22.19 and 24.5 (and later) have the calls
  * for it; older Nodes are told the two ways round it. */
 async function trustCa(file) {
-  const { readFileSync } = await import("node:fs");
+  const { readFileSync } = await builtin("fs");
   const pem = readFileSync(file, "utf8");
-  const tls = await import("node:tls");
+  const tls = await builtin("tls");
   if (!tls.setDefaultCACertificates || !tls.getCACertificates) throw new Error("{ ca } needs Node 22.19 or later; or start Node with NODE_EXTRA_CA_CERTS=<file>, or pass { fetch } with your own agent");
   if (trusted.has(pem)) return;
   tls.setDefaultCACertificates([...tls.getCACertificates("default"), pem]);
@@ -74,13 +77,13 @@ async function trustCa(file) {
 
 /** A file on this machine as text, or null when there's none (or no file system, as in a browser). */
 async function localFile(file) {
-  const fs = await import("node:fs").catch(() => null);
+  const fs = await builtin("fs").catch(() => null);
   return fs?.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
 }
 
 /** A routine's code: its text, or the text of its `file`, read here (Node only). */
 async function bodyOf(body, file) {
-  if (file !== undefined) return (await import("node:fs/promises")).readFile(file, "utf8");
+  if (file !== undefined) return (await builtin("fs/promises")).readFile(file, "utf8");
   if (typeof body !== "string") throw new Error("a function or procedure takes body (its code as text) or file (a path to it)");
   return body;
 }
@@ -132,7 +135,7 @@ function secretsOf(toml) {
 /** The commit an apply is of, as `pondra apply` says it: git's short id, `-dirty` when files changed since. null where
  * the folder isn't in git (or git isn't installed). */
 async function commitOf(folder) {
-  const { execFileSync } = await import("node:child_process");
+  const { execFileSync } = await builtin("child_process");
   const git = (...args) => {
     try {
       return execFileSync("git", ["-C", folder, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() || null;
@@ -748,7 +751,9 @@ export class Pondra {
  * - a folder, or a bucket's URL (s3://, gs://, az://): that lake;
  * - "http://…" or "https://…" (or an array of them: any of a cluster's nodes): a node running somewhere, and
  *   `options` are the connection's (`token`, `user`, `password`, `ca`, `fetch`, `retrySecs`, `onNotice`).
- * A lake's node runs in this process, through the library (Node, Bun, Deno): its SQL may read files on this
+ * In a web page a lake is in memory too (`connect()`), or kept in this browser by a name (`connect("shop")`): there on
+ * the next visit, and one tab's at a time. Its options are settings by name; a page holds one lake at a time.
+ * Elsewhere a lake's node runs in this process, through the library (Node, Bun, Deno): its SQL may read files on this
  * machine, Python's functions and procedures run with a Python here that has the `pondra` package (`python:
  * false`: none), it listens on 127.0.0.1 at `port` (any free one if none: the console's, and other programs'),
  * and the other options are its settings by name (`memory_gb: 2` is PONDRA_MEMORY_GB). A process
@@ -776,22 +781,24 @@ let turn = Promise.resolve();
 /** Opens `lake` for `db` (connect()'s): another connection to the node held here, a node in this process,
  * or one beside it. */
 async function opening(db, lake, { python, port }, settings) {
-  if (!lake.includes("://") && lake !== ":memory:") {
-    const { resolve } = await import("node:path");
+  if (!files && port !== undefined) throw new Error("connect(…, { port }): a web page listens on no port");
+  if (files && !lake.includes("://") && lake !== ":memory:") {
+    const { resolve } = await builtin("path");
     lake = resolve(lake); // (its node makes the folder, its user's alone)
   }
   db.lake = lake; // (where the lake is: a folder, a bucket's URL, or ":memory:")
   // (a setting as text, String(true) being "true"; a list, `attach: ["sales=/data/sales"]`, as it is)
   const given = Object.fromEntries(Object.entries(settings).filter(([, v]) => v != null).map(([k, v]) => [k, Array.isArray(v) ? v.map(String) : String(v)]));
   if (!(held && lake !== ":memory:" && held.lake === lake)) {
-    const addon = held ? null : await nativeModule().catch(() => null); // (no library: a node beside this process)
+    if (!files && held) throw new Error(`this page has ${held.lake} open, and holds one lake at a time: close its connections first`);
+    const addon = held || !files ? null : await nativeModule().catch(() => null); // (no library: a node beside this process)
     // (a worker thread's connect() finds the library holding another thread's node: it says so, by name)
-    const node = addon && (await here(addon, lake, { python, port }, given).catch((e) => (/open in this process already/.test(e.message) ? null : Promise.reject(e))));
-    if (!node) {
+    const opened = !files ? await (await import("./page.js")).inPage(lake, given) : addon && (await here(addon, lake, { python, port }, given).catch((e) => (/open in this process already/.test(e.message) ? null : Promise.reject(e))));
+    if (!opened) {
       const { attach = [], ...env } = given;
       return beside(db, lake, { python, port, flags: [attach].flat().flatMap((a) => ["--attach", a]), env: settingsEnv(env) });
     }
-    held = node;
+    held = opened;
   } else {
     const others = Object.entries({ ...given, ...(port && { port }) }).filter(([k, v]) => String(held.settings[k]) !== String(v)).map(([k]) => k);
     if (others.length) throw new Error(`${lake} is open in this process, with the settings of its first connect(): leave out ${others.join(", ")}, or close its connections first`);
@@ -841,10 +848,10 @@ const settingsEnv = (given) => ({ ...Object.fromEntries(Object.entries(given).ma
  * to wait for the node to start (120). Its standard error goes to `pondra-<port>.log` in the temp folder: a node
  * that doesn't start says where. */
 async function beside(db, dir, { port, flags = [], timeout = 120, python = true, env = {} } = {}) {
-  const { spawn } = await import("node:child_process");
-  const fs = await import("node:fs");
-  const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
+  const { spawn } = await builtin("child_process");
+  const fs = await builtin("fs");
+  const { tmpdir } = await builtin("os");
+  const { join } = await builtin("path");
   const exe = await binary();
   port ??= await freePort();
   const log = join(tmpdir(), `pondra-${port}.log`);
@@ -994,7 +1001,7 @@ function closer(addon, handle) {
  * Node's module resolver only when it is asked. */
 export async function binary() {
   if (process.env.PONDRA_BIN) return process.env.PONDRA_BIN;
-  const { createRequire } = await import("node:module");
+  const { createRequire } = await builtin("module");
   const os = { linux: "linux", darwin: "macos", win32: "windows" }[process.platform];
   const exe = process.platform === "win32" ? "pondra.exe" : "pondra";
   return createRequire(import.meta.url).resolve(`pondra-${os}-${process.arch}/${exe}`);
@@ -1003,9 +1010,9 @@ export async function binary() {
 /** The library's file: $PONDRA_LIBRARY, else the one beside the launcher in this platform's npm package. */
 async function library() {
   if (process.env.PONDRA_LIBRARY) return process.env.PONDRA_LIBRARY;
-  const { existsSync } = await import("node:fs");
-  const { createRequire } = await import("node:module");
-  const { dirname, join } = await import("node:path");
+  const { existsSync } = await builtin("fs");
+  const { createRequire } = await builtin("module");
+  const { dirname, join } = await builtin("path");
   const os = { linux: "linux", darwin: "macos", win32: "windows" }[process.platform];
   const pkg = `pondra-${os}-${process.arch}`;
   const file = { linux: "libpondra_lib.so", darwin: "libpondra_lib.dylib", win32: "pondra_lib.dll" }[process.platform];
@@ -1041,7 +1048,7 @@ async function loadNative() {
 
 /** A port nothing listens on here, for a node connect() starts. */
 async function freePort() {
-  const { createServer } = await import("node:net");
+  const { createServer } = await builtin("net");
   return new Promise((resolve, reject) => {
     const s = createServer().once("error", reject).listen(0, "127.0.0.1", () => {
       const { port } = s.address();

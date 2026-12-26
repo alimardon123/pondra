@@ -5,14 +5,43 @@ description: Run SQL inside a web page with no server, on files people drop, tab
 
 import { Aside } from '@astrojs/starlight/components';
 
-A page is Pondra's engine built for WebAssembly. It runs in a browser tab, or in Node, on one thread, with no
-server. It takes the requests a node takes and gives the answers a node gives: `POST /sql`, files under
-`/files/`, and `GET /objects`. SQL means the same on a page as on a node. What a page can't do, it refuses by name
-with the node's SQLSTATE.
+Pondra's engine also runs inside a web page, compiled to WebAssembly, with no server. You use it from JavaScript, with
+the same code as in Node:
 
-## Get the module
+```bash norun
+npm install pondra
+```
 
-The module is two files, `pondra_web.js` and `pondra_web_bg.wasm`. Each release carries them in
+```js norun
+import { connect, col } from "pondra";
+
+const db = connect(); // a lake in this page's memory
+await db.sql("CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(10))");
+await db.sql("INSERT INTO t VALUES (1, 'tea'), (2, 'cake')");
+console.log(await db.sql("SELECT * FROM t ORDER BY id").rows());
+console.log(await db.table("t").filter(col("id").gt(1)).rows());
+```
+
+`connect("shop")` keeps the lake in this browser under that name, so a reload finds it again. SQL means the same as on a
+node, and so do [JavaScript's methods](/pondra/reference/javascript/). Not in a page yet: `append`, `lookup`, `watch`,
+`live` and `writeTable` of an array of rows. Use `INSERT` there.
+
+- **The engine downloads once**, about 19 MB, on the first `connect()`.
+- **With Vite or webpack** there is nothing to set up. With esbuild, copy `node_modules/pondra/pondra_web_bg.wasm.gz`
+  beside the bundle.
+- **With no build step**, import it from npm's public mirror:
+  `import { connect } from "https://cdn.jsdelivr.net/npm/pondra/index.js"`.
+- **A page holds one lake at a time.** Close it with `await db.close()` before you open another.
+- **For a lake in a bucket**, connect to its node: `connect("https://pondra.example.com")`.
+
+The rest of this page is about `Page`, the engine's own interface that `connect()` uses. You need it to join a node's
+lake, to give the engine files, or to run it without the JavaScript client. A page takes the requests a node takes and
+gives the answers a node gives: `POST /sql`, files under `/files/`, and `GET /objects`. What it can't do, it refuses by
+name with the node's SQLSTATE.
+
+## The engine alone
+
+The engine is two files, `pondra_web.js` and `pondra_web_bg.wasm`. Each release carries them in
 `pondra-web.tar.gz`:
 
 ```bash norun
