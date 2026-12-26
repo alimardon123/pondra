@@ -28,7 +28,7 @@ enum Cloud {
 impl Cloud {
     fn of(scheme: &str) -> Option<Cloud> {
         match scheme {
-            "s3" => Some(Cloud::Amazon),
+            "s3" | "r2" => Some(Cloud::Amazon), // (R2 is asked as S3 is, with the same environment's keys)
             "gs" | "gcs" => Some(Cloud::Google),
             "az" | "azure" | "abfs" | "abfss" => Some(Cloud::Azure),
             _ => None,
@@ -88,7 +88,7 @@ pub(crate) async fn look(url: &str, params: Option<&BTreeMap<String, String>>) {
         let env = AmazonS3Builder::from_env();
         [Aws::Region, Aws::Endpoint].iter().any(|k| env.get_config_value(k).is_some())
     };
-    let Some(name) = url.host_str().filter(|_| cloud == Cloud::Amazon && !said) else { return };
+    let Some(name) = url.host_str().filter(|_| url.scheme() == "s3" && !said) else { return };
     if found(|f| f.regions.contains_key(name)) {
         return;
     }
