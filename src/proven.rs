@@ -11,7 +11,8 @@
 //!
 //! Only what is exact is believed: `Precision::Exact` of a column whose values order as the comparison kernels order them
 //! (`or_ranges::ordered`: no floats, whose NaN is in no file's least and greatest). A filter over a UNION, a table's files
-//! beside its rows not yet in one, is told apart by its inputs: each keeps the conditions its own rows need.
+//! beside its rows not yet in one, is told apart by its inputs: each keeps the conditions its own rows need. A table held in
+//! memory says the same of its rows (`hot::HotSource`), so a query is as short the tenth time as the first.
 
 use crate::or_ranges::{compare, ordered};
 use datafusion::common::config::ConfigOptions;
@@ -195,9 +196,17 @@ impl Files<'_> {
                 _ => UnionExec::try_new(left).map(Some),
             };
         }
-        let scan = plan.downcast_ref::<DataSourceExec>().and_then(|d| d.data_source().downcast_ref::<FileScanConfig>());
-        match scan {
-            Some(scan) => self.of_scan(plan, scan, columns, conditions),
+        let Some(source) = plan.downcast_ref::<DataSourceExec>().map(|d| d.data_source()) else { return same() };
+        if let Some(files) = source.downcast_ref::<FileScanConfig>() {
+            return self.of_scan(plan, files, columns, conditions);
+        }
+        // (rows held in memory: all of them or none)
+        let of: Vec<usize> = (0..plan.schema().fields().len()).collect();
+        match source.fetch().is_none().then(|| known(plan)).transpose()?.and_then(|s| self.of_file(&s, &of, columns, conditions)) {
+            Some(answers) => {
+                self.told.push(answers);
+                Ok(None)
+            }
             None => same(),
         }
     }

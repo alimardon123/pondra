@@ -113,6 +113,7 @@ struct Column {
     arrays: Vec<ArrayRef>,
     from: Vec<crate::narrow::Base>, // (what each batch's values are from)
     ranges: Option<crate::scan::Bounds>,
+    ends: Option<(ScalarValue, ScalarValue)>, // (the least and the greatest of all its values, where they are known: `ranges`', a text's its file's entry's)
     sizes: Sizes,
 }
 
@@ -123,7 +124,16 @@ impl Column {
         let (arrays, from) = crate::narrow::narrow(arrays, ranges.as_ref());
         let arrays = whole(arrays);
         let sizes = Sizes::of(&arrays, of);
-        Column { of: of.clone(), arrays, from, ranges, sizes }
+        let ends = ranges.as_ref().and_then(ends);
+        Column { of: of.clone(), arrays, from, ranges, ends, sizes }
+    }
+
+    /// It, the column `field` of every row of `file`, with the ends the file's entry gives where its batches keep none: a text's.
+    fn told(mut self, file: &DataFile, field: &FieldRef) -> Column {
+        if self.ends.is_none() && self.of.is_string() {
+            self.ends = crate::bounds::Ranged::range(file, field.name(), &self.of);
+        }
+        self
     }
 
     /// Its `i`-th batch, as it is held.
@@ -275,27 +285,33 @@ impl Piece {
     }
 }
 
-/// Each measured column's least and greatest value over `columns`' batches, from their own ranges: a column that is NULL
-/// throughout has none, and a batch of NULLs adds nothing.
+/// The least and the greatest value of a column whose batches' are `ranges`: none where it is NULL throughout, and a batch of NULLs
+/// adds nothing.
+fn ends(ranges: &crate::scan::Bounds) -> Option<(ScalarValue, ScalarValue)> {
+    let mut all = None;
+    for k in 0..ranges[0].len() {
+        let one = (ScalarValue::try_from_array(&ranges[0], k).ok()?, ScalarValue::try_from_array(&ranges[1], k).ok()?);
+        if !one.0.is_null() && !one.1.is_null() {
+            widen(&mut all, &one);
+        }
+    }
+    all
+}
+
+/// `all` widened to hold the values from the first of `one` to its second.
+fn widen(all: &mut Option<(ScalarValue, ScalarValue)>, one: &(ScalarValue, ScalarValue)) {
+    let Some((lo, hi)) = all else { return *all = Some(one.clone()) };
+    if one.0 < *lo {
+        *lo = one.0.clone();
+    }
+    if one.1 > *hi {
+        *hi = one.1.clone();
+    }
+}
+
+/// Each measured column's least and greatest value (`Column::ends`), by name.
 fn ends_of(fields: &[FieldRef], columns: &[Column]) -> HashMap<String, (ScalarValue, ScalarValue)> {
-    fields
-        .iter()
-        .zip(columns)
-        .filter(|(f, _)| measured(f.data_type()))
-        .filter_map(|(f, c)| {
-            let r = c.ranges.as_ref()?;
-            let (mut lo, mut hi) = (None::<ScalarValue>, None::<ScalarValue>);
-            for k in 0..r[0].len() {
-                let (least, most) = (ScalarValue::try_from_array(&r[0], k).ok()?, ScalarValue::try_from_array(&r[1], k).ok()?);
-                if least.is_null() || most.is_null() {
-                    continue;
-                }
-                lo = Some(match lo { Some(x) if x <= least => x, _ => least });
-                hi = Some(match hi { Some(x) if x >= most => x, _ => most });
-            }
-            Some((f.name().clone(), (lo?, hi?)))
-        })
-        .collect()
+    fields.iter().zip(columns).filter(|(f, _)| measured(f.data_type())).filter_map(|(f, c)| Some((f.name().clone(), c.ends.clone()?))).collect()
 }
 
 /// The planner's ranges of a table's files (`known`) widened by its log pieces (`Piece`): a column's range is the union of
@@ -305,16 +321,14 @@ pub fn widened(known: &Arc<HashMap<String, Known>>, log: &[Piece], files: bool) 
     if log.is_empty() {
         return known.clone();
     }
-    let union = |a: (ScalarValue, ScalarValue), b: &(ScalarValue, ScalarValue)| (if a.0 <= b.0 { a.0 } else { b.0.clone() }, if a.1 >= b.1 { a.1 } else { b.1.clone() });
     let names: std::collections::BTreeSet<&String> = known.keys().chain(log.iter().flat_map(|p| p.ends.keys())).collect();
     let out = names
         .into_iter()
         .map(|name| {
-            let pieces = log.iter().filter_map(|p| p.ends.get(name));
-            let range = match files {
-                true => known.get(name).and_then(|k| k.range.clone()).and_then(|r| pieces.fold(Some(r), |acc, e| Some(union(acc?, e)))),
-                false => pieces.fold(None, |acc: Option<(ScalarValue, ScalarValue)>, e| Some(acc.map_or_else(|| e.clone(), |a| union(a, e)))),
-            };
+            let mut range = known.get(name).filter(|_| files).and_then(|k| k.range.clone());
+            if range.is_some() || !files {
+                log.iter().filter_map(|p| p.ends.get(name)).for_each(|e| widen(&mut range, e));
+            }
             (name.clone(), Known { range, distinct: known.get(name).and_then(|k| k.distinct) })
         })
         .collect();
@@ -490,6 +504,7 @@ impl Hot {
         };
         let hot = self.clone();
         let node = lake.node.clone();
+        let whole = cut.is_none() && plain_file(&file, deletes);
         node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
             let _ = gate.await; // (the scan's query is over: its plan was dropped)
             let _slot = hot.slot.acquire().await;
@@ -531,6 +546,7 @@ impl Hot {
             if s.rows.get(&key).is_some_and(|r| **r != rows) {
                 return; // (batches cut differently: can't be combined)
             }
+            let columns = columns.into_iter().zip(&fields).map(|(c, f)| if whole { c.told(&file, f) } else { c }).collect::<Vec<_>>();
             let bytes: usize = columns.iter().map(Column::bytes).sum();
             if !s.room(bytes, if waited { 0 } else { bytes }, room) {
                 s.needs(key.clone(), bytes); // (the next scan waits for this much room before it decodes the file again)
@@ -1382,7 +1398,7 @@ struct HotSource {
     /// Each partition's statistics and then all of them, as the memory source works them out, kept
     /// once worked out: it adds up every column of every batch, and planning asks again at every
     /// step (a third of planning TPC-H q8 from memory). They don't change with the fetch or the
-    /// predicate, only with the batches and the columns.
+    /// predicate, only with the batches and the columns (a rule that answers from them asks for no fetch).
     stats: Arc<[std::sync::OnceLock<Arc<Statistics>>]>,
     /// What the planner knows of each column (`Known`), by name.
     known: Arc<HashMap<String, Known>>,
@@ -1502,6 +1518,21 @@ impl HotSource {
             }
             return Some(files[file as usize].batch(&projection, batch as usize));
         })
+    }
+
+    /// The least and the greatest value of the scan's column `c` in all it holds: none where one file's aren't known. (A file's in
+    /// which it is NULL throughout, or with no rows, add nothing.)
+    fn ends(&self, c: usize) -> Option<(ScalarValue, ScalarValue)> {
+        let mut all = None;
+        for f in self.files.iter() {
+            let column = &f.columns[c];
+            match &column.ends {
+                Some(one) => widen(&mut all, one),
+                None if column.sizes.nulls.iter().sum::<usize>() == f.rows.iter().sum::<usize>() => {}
+                None => return None,
+            }
+        }
+        all
     }
 
     /// The scan's columns the source reads: its projection, or all of them.
@@ -1710,10 +1741,13 @@ impl DataSource for HotSource {
             Some(i) => statistics_of(&self.files, self.parts[i].iter().copied(), &projection),
             None => statistics_of(&self.files, self.parts.iter().flatten().copied(), &projection),
         };
-        let names: Vec<&str> = projection.iter().map(|&i| self.schema.field(i).name().as_str()).collect();
-        for (c, name) in s.column_statistics.iter_mut().zip(names) {
-            let Some(k) = self.known.get(name) else { continue };
-            if let Some((lo, hi)) = &k.range {
+        for (c, i) in s.column_statistics.iter_mut().zip(projection) {
+            let own = partition.is_none().then(|| self.ends(i)).flatten();
+            if let Some((lo, hi)) = &own {
+                (c.min_value, c.max_value) = (Precision::Exact(lo.clone()), Precision::Exact(hi.clone()));
+            }
+            let Some(k) = self.known.get(self.schema.field(i).name()) else { continue };
+            if let Some((lo, hi)) = k.range.as_ref().filter(|_| own.is_none()) {
                 (c.min_value, c.max_value) = (Precision::Inexact(lo.clone()), Precision::Inexact(hi.clone()));
             }
             if let Some(&rows) = s.num_rows.get_value() {
@@ -2476,6 +2510,41 @@ pub(crate) mod tests {
             assert_eq!(s.column_statistics[0].null_count, Precision::Exact(nulls), "{partition:?}");
             assert_eq!(s.num_rows, Precision::Exact(list.len() * 500), "{partition:?}");
         }
+    }
+
+    /// What it says are a column's ends are exact, so an aggregate is answered from them and a condition they prove isn't checked
+    /// (`proven`): NULLs, batches of them and files of them add nothing. A text's come from its file's entry; floats have none.
+    #[test]
+    fn a_source_says_the_ends_of_all_it_holds() {
+        use datafusion::arrow::array::Float64Array;
+        let ints = |v: Vec<Option<i64>>| Arc::new(Int64Array::from(v)) as ArrayRef;
+        let nothing = vec![ints(vec![None, None])];
+        let held = |least: Vec<ArrayRef>, name: Option<&str>| {
+            let texts: ArrayRef = Arc::new(StringViewArray::from_iter_values(["x", "y"]));
+            let floats: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 2.0]));
+            let n = least.len();
+            let mut texts = Column::new(&DataType::Utf8View, vec![texts; n]);
+            texts.ends = name.map(|n| (ScalarValue::from(n), ScalarValue::from("y")));
+            Held { columns: vec![Arc::new(Column::new(&DataType::Int64, least)), Arc::new(texts), Arc::new(Column::new(&DataType::Float64, vec![floats; n]))], rows: Arc::new(vec![2; n]), ranges: Default::default() }
+        };
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true), Field::new("s", DataType::Utf8View, true), Field::new("d", DataType::Float64, true)]));
+        let guess = |i: i64| Known { range: Some((i.into(), i.into())), distinct: None };
+        let known = Arc::new(HashMap::from([("i".to_string(), guess(-100))]));
+        let of = |files: Vec<Held>| HotSource::new(schema.clone(), files, 2, known.clone(), Default::default());
+        let ends = |s: &HotSource, partition, c: usize| {
+            let c = s.partition_statistics(partition).unwrap().column_statistics[c].clone();
+            (c.min_value, c.max_value)
+        };
+        let some = held(vec![ints(vec![Some(5), None]), nothing[0].clone(), ints(vec![Some(-3), Some(4)])], Some("a"));
+        let source = of(vec![some.clone(), held(nothing.clone(), Some("b")), held(vec![ints(vec![Some(9), Some(0)])], Some("x"))]);
+        assert_eq!(ends(&source, None, 0), (Precision::Exact((-3i64).into()), Precision::Exact(9i64.into())));
+        assert_eq!(ends(&source, None, 1), (Precision::Exact("a".into()), Precision::Exact("y".into())));
+        assert_eq!(ends(&source, None, 2), (Precision::Absent, Precision::Absent), "a NaN is in no end of a float's");
+        let table = (Precision::Inexact((-100i64).into()), Precision::Inexact((-100i64).into())); // (what the planner knows of the whole table)
+        assert_eq!(ends(&source, Some(0), 0), table, "one partition's are an estimate");
+        assert_eq!(ends(&of(vec![held(nothing, None)]), None, 0), table, "NULL throughout: no ends");
+        let one = of(vec![some.clone(), held(vec![ints(vec![Some(9), Some(0)])], None)]);
+        assert_eq!(ends(&one, None, 1), (Precision::Absent, Precision::Absent), "a file whose texts' ends aren't known");
     }
 
     #[test]
