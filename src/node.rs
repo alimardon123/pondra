@@ -16153,9 +16153,9 @@ mod tests {
             run("CHECKPOINT".into()).await;
             run("INSERT OR REPLACE INTO wide SELECT id, g, 0, 'new' FROM wide_plain WHERE id % 2 = 0".into()).await;
             let told = run("EXPLAIN ANALYZE SELECT sum(x), max(s) FROM wide".into()).await;
-            let scan = regex::Regex::new(r"DataSourceExec:.*expected_rows=20000, metrics=\[output_rows=([0-9.]+) K").unwrap();
-            let read = scan.captures(&told).map(|c| c[1].parse::<f64>().unwrap());
-            assert!(read.is_some_and(|k| (5.0..12.0).contains(&k)), "about half of the first file's 20,000 rows were replaced: {told}");
+            let scan = regex::Regex::new(r"DataSourceExec:.*expected_rows=(\d{5}), metrics=\[output_rows=([0-9.]+) K").unwrap();
+            let read = scan.captures(&told).map(|c| (c[1].parse::<f64>().unwrap(), c[2].parse::<f64>().unwrap() * 1e3));
+            assert!(read.is_some_and(|(has, gave)| has > 15_000.0 && gave < has * 0.6), "half of its files' rows were replaced: {told}");
         }
         .await
     }

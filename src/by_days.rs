@@ -1,27 +1,26 @@
 //! A filter on a moment's date is asked of the moment itself: `ts::DATE = '2026-04-09'` is `ts >= '2026-04-09' AND ts < '2026-04-10'`,
-//! as `date_trunc('day', ts) = …` is (`pondra_base::date_trunc::asked_of`). Files, pages and batches are passed over by a range of a column,
-//! by its least and greatest values, and DataFusion asks a cast of every row: a day of a 20 M-row table read the whole of it, and was
-//! counted as one row, whatever joined it. BETWEEN and `>=` of dates are the usual filter of a report, and an IN list of dates a
-//! picked week: days in a row are one range, and a list of more than three ranges stays a list.
+//! as `date_trunc('day', ts) = …` is (`pondra_base::date_trunc::asked_of`). DataFusion turned each row into a date before it compared any, held
+//! columns were made wide for it, and a day was counted as one row, whatever joined it. BETWEEN and `>=` of dates are the usual filter of a
+//! report, and an IN list of dates a picked week: days in a row are one range, and a list of more than three ranges stays a list.
 //!
 //! A TIMESTAMPTZ's date is the one its zone's clock shows, and the range goes from midnight to midnight there; where that clock
 //! shows a midnight twice, or never, the cast stays.
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::{DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::{BinaryExpr, InList};
 use datafusion::logical_expr::preimage::PreimageResult;
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{lit, Expr, LogicalPlan, Operator};
-use datafusion::arrow::datatypes::DataType;
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use std::sync::Arc;
 
 /// The most ranges an IN list of dates is asked as: a row is compared with each, where a list is one look.
 const RANGES: usize = 3;
 
-/// Asks a comparison of a moment's date with constants of the moment (the module's doc). It runs after the simplifier, which folds the
-/// constants, turns a BETWEEN into two comparisons, and puts the constant on the right.
+/// Asks a comparison of a moment's date with constants of the moment (the module's doc). It runs after the simplifier, which folds
+/// the constants and turns a BETWEEN into two comparisons.
 #[derive(Debug)]
 pub struct ByDays;
 
@@ -35,15 +34,25 @@ impl OptimizerRule for ByDays {
     }
 }
 
-/// The moment whose date `e` compares, or looks up in a list.
+/// The moment whose date `e` compares with a constant, or looks up in a list of them.
 fn dated(e: &Expr) -> Option<&Expr> {
     let of = match e {
-        Expr::BinaryExpr(BinaryExpr { left, right, .. }) if day(right).is_some() => left,
+        Expr::BinaryExpr(_) => compared(e)?.0,
         Expr::InList(InList { expr, list, .. }) if list.iter().all(|d| day(d).is_some()) => expr,
         _ => return None,
     };
-    match of.as_ref() {
+    match of {
         Expr::Cast(c) if *c.field.data_type() == DataType::Date32 => Some(&c.expr),
+        _ => None,
+    }
+}
+
+/// What `e` compares with a day, and how: `DATE '2026-04-09' > x` as `x < DATE '2026-04-09'`.
+fn compared(e: &Expr) -> Option<(&Expr, Operator, i32)> {
+    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = e else { return None };
+    match (day(left), day(right)) {
+        (None, Some(of)) => Some((left, *op, of)),
+        (Some(of), None) => Some((right, op.swap()?, of)),
         _ => None,
     }
 }
@@ -71,8 +80,8 @@ fn asked(e: &Expr, schema: &DFSchema) -> Option<Expr> {
     let within = |(x, from, to): (Expr, Expr, Expr)| x.clone().gt_eq(from).and(x.lt(to));
     let without = |(x, from, to): (Expr, Expr, Expr)| x.clone().lt(from).or(x.gt_eq(to));
     match e {
-        Expr::BinaryExpr(BinaryExpr { op, right, .. }) => {
-            let of = day(right)?;
+        Expr::BinaryExpr(_) => {
+            let (_, op, of) = compared(e)?;
             let (x, from, to) = range(of, of)?;
             Some(match op {
                 Operator::Eq => within((x, from, to)),

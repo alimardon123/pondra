@@ -407,3 +407,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    becomes of it (`best_pages::way`: no aggregate, no limit, no join whose other side is big). The sort lets go of a row that ties with its bound, and
    the first run's last row is that tie: its rows go past the second's sort, into the one that takes both.
    `a_top_n_reads_the_best_pages_of_a_file_first`.
+612. **A join that leaves rows out by key gives exactly DataFusion's rows, whoever leaves them out** (`left_out`, ADR-146): a scan leaves out only once it has all the keys, and only the keys whose
+   build rows the join's condition is true of for that input of the union; a NULL key stays; and where the plan runs anew the scan stops leaving out before the join starts again (`LeftOut::off`), or a row would be
+   lost whose key is no longer among the keys. The rule runs before `best_pages`, whose second run shares the keys of the first.
+   `a_join_that_leaves_rows_out_gives_the_joins_own_rows`, `a_keyed_table_leaves_out_the_rows_replaced_since`.
