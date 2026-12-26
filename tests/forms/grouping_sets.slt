@@ -103,5 +103,22 @@ SELECT count(*) FROM (SELECT a FROM sales GROUP BY (a, a)) q
 ----
 6
 
+# Sets given twice multiply: two ROLLUPs of a key are four sets.
+query II
+SELECT a, count(*) FROM (VALUES (1, 1), (1, 2), (2, 1)) t(a, b) GROUP BY ROLLUP(a), ROLLUP(a) ORDER BY ALL
+----
+1 2
+1 2
+1 2
+2 1
+2 1
+2 1
+NULL 3
+
+query I
+SELECT count(*) FROM (SELECT a, b FROM (VALUES (1, 1), (1, 2), (2, 1)) t(a, b) GROUP BY GROUPING SETS ((a), (b)), GROUPING SETS ((a), (b))) q
+----
+10
+
 statement ok
 DROP TABLE sales
