@@ -226,7 +226,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    tables outside the set that the old one can have shown, however many views are between, so no answer goes back; from that look to the
    commit the writes wait of every such table that an old view kept in each write's commit reads, itself or through others of the
    set, or looks up (`sources_held`). One behind: let go, wait, again; at the fifth try those writes wait from before the new ones'
-   runs, 5 s at most (`HELD_MOST`), and one still behind is refused (55006) with the old ones as they were. The commit (`swap_all`)
+   runs, 3 s at most (`HELD_MOST`), and one still behind is refused (55006) with the old ones as they were. The commit (`swap_all`)
    writes every entry with the names and the query its statement gave (`unstaged`), never a staged one, and leaves the views in the
    shares that hand them out: no commit after it is part of the swap, so an error past it is logged, not the apply's. A set with one
    view that can't be made beside (`fits_beside`: fed by a topic, published, EMIT FINAL or a stream join as it is or will be, turned

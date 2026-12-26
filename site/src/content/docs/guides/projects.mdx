@@ -224,7 +224,7 @@ A database keeps the environment its first apply names (`env`, or `branch` for a
   says how many. Where one of them can't be made beside the old one (it is fed by a topic, published for other
   engines, or keeps its rows by `EMIT`), the plan says that they are dropped first, or the apply does where the
   plan couldn't tell: if the server stops in the middle of that, apply again. Where rows never stop coming to a
-  table they read, writes to it may wait for up to five seconds before the swap.
+  table they read, writes to it may wait for up to three seconds before the swap.
 - **Drift shows.** An object an apply made and someone changed by hand is listed, and the apply puts it
   back.
 - **One apply at a time**, from the plan it showed. Each statement runs under its own part of the

@@ -5483,7 +5483,12 @@ async fn swapped_together(lake: &Lake, lock: &crate::lake_lock::LakeLock, views:
             }
             return Ok(true);
         }
-        Err(crate::codes::coded("55006", format!("the views {} are as they were: the new ones have yet to read all that those have, as rows come faster than they are worked out: run it again when fewer come", names.join(", "))))
+        let mut sources = std::collections::BTreeSet::new();
+        for (here, _) in &pairs {
+            sources.extend(read_outside(lake, here, &pairs.iter().map(|(here, _)| *here).collect::<Vec<_>>()).await?);
+        }
+        let sources = sources.into_iter().collect::<Vec<_>>().join(", ");
+        Err(crate::codes::coded("55006", format!("the views {} are as they were: the new ones have yet to read all that those have, as rows come to {sources} faster than they are worked out: run it again when fewer come", names.join(", "))))
     };
     // (on the heap: each step's future holds the ones under it)
     let made: Result<bool> = Box::pin(made).await;
@@ -5498,7 +5503,7 @@ async fn swapped_together(lake: &Lake, lock: &crate::lake_lock::LakeLock, views:
 }
 
 /// The longest that writes wait for a set's new views to catch up (`swapped_together`).
-const HELD_MOST: std::time::Duration = std::time::Duration::from_secs(5);
+const HELD_MOST: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Which of `names` are there, and as what: each one's lasting id.
 async fn there(lake: &Lake, names: &[String]) -> Result<Vec<Option<String>>> {
