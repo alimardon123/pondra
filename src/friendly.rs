@@ -3714,8 +3714,8 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
 }
 
 /// The items of a list written out in a statement, as an IN's: `ARRAY['a', 'b']`, `[1, 2]`, and what drivers send for an array,
-/// `'{1,2}'::int4[]`, or the `CAST(make_array('1', '2') AS INT4[])` it is by then (`pg_text::array_literals`). None for one with a
-/// NULL in it, with nothing or with very many, and one of a type that reads its items by more than what they say (`'{…}'::uuid[]`).
+/// `'{1,2}'::int4[]`. None for one with a NULL in it, with nothing or with very many, and one of a type that reads its items by
+/// more than what they say (`'{…}'::uuid[]`).
 fn written_out(list: &Expr) -> Option<Vec<Expr>> {
     let whole = |e: &Expr| {
         let e = match e { Expr::UnaryOp { op: UnaryOperator::Minus, expr } => expr, e => e };
@@ -3752,10 +3752,34 @@ fn written_out(list: &Expr) -> Option<Vec<Expr>> {
     (1..=200).contains(&items.len()).then_some(items)
 }
 
-/// `x = ANY(list)` and `x <> ALL(list)` over a list written out as the IN and the NOT IN they are, which is planned, looked up by its
-/// key and kept (`kept_plans`) as one; `x op ANY(list)` and `x op ALL(list)` over any other list as `pondra_any(x, list, op)` and
-/// `pondra_all(x, list, op)` (`any_of`); and `x LIKE ANY (…)`, whose patterns are a list too: an array, or written one after another as Snowflake's. None over a
-/// subquery's rows, which DataFusion plans, and for an operator it refuses by name.
+/// `x = ANY(list)` and `x <> ALL(list)` over a list written out (`written_out`) as the IN and the NOT IN they are, which is planned
+/// and looked up by its key as one. None for any other expression.
+fn as_an_in(e: &Expr) -> Option<Expr> {
+    let (left, list, negated) = match e {
+        Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, .. } => (left, right, false),
+        Expr::AllOp { left, compare_op: BinaryOperator::NotEq, right } => (left, right, true),
+        _ => return None,
+    };
+    Some(Expr::InList { expr: left.clone(), list: written_out(list)?, negated })
+}
+
+/// Every such list in `s` as its IN (`as_an_in`): whether there was one. Ahead of what reads an IN's strings as the column they are
+/// compared with does (`pg_trace::rewrite`): `id = ANY('{A0EE…}')` finds `a0ee…`.
+pub(crate) fn lists_as_ins(s: &mut Statement) -> bool {
+    let mut any = false;
+    let _ = crate::walk::visit_expressions_mut(s, |e| {
+        if let Some(it) = as_an_in(e) {
+            *e = it;
+            any = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    any
+}
+
+/// `x op ANY(list)` and `x op ALL(list)` over a list as `pondra_any(x, list, op)` and `pondra_all(x, list, op)` (`any_of`), or as an
+/// IN (`as_an_in`), and `x LIKE ANY (…)`, whose patterns are a list too: an array, or written one after another as Snowflake's. None
+/// over a subquery's rows, which DataFusion plans, and for an operator it refuses by name.
 fn over_a_list(e: &Expr) -> Option<Expr> {
     use datafusion::sql::sqlparser::ast::Array;
     let rows = |list: &Expr| {
@@ -3766,15 +3790,13 @@ fn over_a_list(e: &Expr) -> Option<Expr> {
         matches!(list, Expr::Subquery(_))
     };
     let call = |name: &str, x: &Expr, list: Expr, op: &str| templated(&format!("{name}($_1, $_2, '{op}')"), &[x.clone(), list]);
+    if let Some(it) = as_an_in(e) {
+        return Some(it);
+    }
     match e {
         Expr::AnyOp { left, compare_op, right, .. } | Expr::AllOp { left, compare_op, right } if !rows(right) => {
             use BinaryOperator as B;
             let any = matches!(e, Expr::AnyOp { .. });
-            if any && *compare_op == B::Eq || !any && *compare_op == B::NotEq {
-                if let Some(list) = written_out(right) {
-                    return Some(Expr::InList { expr: left.clone(), list, negated: !any });
-                }
-            }
             let op = match compare_op {
                 B::Eq => "=",
                 B::NotEq => "<>",
