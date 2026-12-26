@@ -16294,6 +16294,63 @@ mod tests {
         .await
     }
 
+    /// A scan asks its files' word lists what its filter asks (ADR-137, `word_lists.rs`): each filter answers as the same filter
+    /// over `concat(c, '')`, where no list can be asked, and a rare needle in one stretch of one file skips rows (the metric).
+    /// Each file is written by one INSERT, so a row order is the rows' own.
+    #[tokio::test]
+    async fn a_scan_asks_the_word_lists_what_its_filter_asks() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let lake = app.lake.clone();
+            lake.cat.keep_records().await.unwrap();
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (id BIGINT, c TEXT)").await.unwrap();
+            run_sql(&app, &node, "CREATE INDEX ix_c ON t USING gin (c gin_trgm_ops)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO t SELECT value, CASE WHEN value <= 300 THEN 'needle rarewordxyz ' || value ELSE 'lorem ipsum dolor ' || value END FROM range(1, 20001)").await.unwrap();
+            for k in 1..4 {
+                run_sql(&app, &node, &format!("INSERT INTO t SELECT value, 'lorem ipsum dolor ' || value FROM range({}, {})", k * 20000 + 1, (k + 1) * 20000 + 1)).await.unwrap();
+            }
+            // (first, before any scan: a file a second scan returns to is held in memory and read from there, not from its lists.
+            // A rare needle in one stretch of the first file: the rows the lists leave out are not read)
+            let plan = run_sql(&app, &node, "EXPLAIN ANALYZE SELECT count(*) FROM t WHERE c LIKE '%rarewordxyz%'").await.unwrap();
+            assert!(plan.contains("word_lists_rows_skipped="), "{plan}");
+            let skipped: u64 = plan.split("word_lists_rows_skipped=").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse().ok()).unwrap_or(0);
+            assert!(skipped > 0, "a needle in one stretch skips rows: {plan}");
+            // (a needle nearly every row has reads its files whole)
+            let common = run_sql(&app, &node, "EXPLAIN ANALYZE SELECT count(*) FROM t WHERE c LIKE '%lorem%'").await.unwrap();
+            assert!(common.contains("word_lists_rows_skipped=0") || !common.contains("word_lists_rows_skipped="), "{common}");
+            // (the files carry their lists, and the answers agree with the reference form for each filter)
+            let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+            assert!(meta.files.iter().all(|f| f.words == ["c"]), "each file lists c's words");
+            let filters = [
+                "c LIKE '%rarewordxyz%'",
+                "c ILIKE '%RAREWORDXYZ%'",
+                "contains(c, 'rarewordxyz')",
+                "starts_with(c, 'needle')",
+                "ends_with(c, '250')",
+                "regexp_like(c, 'rarewordxyz')",
+                "c ~ 'rarewordxyz'",
+                "c LIKE '%needle%' AND id < 1000",
+                "c LIKE '%needle%' OR c LIKE '%ipsum dolor 399%'",
+                "NOT c LIKE '%rarewordxyz%'",
+            ];
+            for filter in filters {
+                let asked = run_sql(&app, &node, &format!("SELECT count(*), sum(id) FROM t WHERE {filter}")).await.unwrap_or_else(|e| panic!("{filter}: {e:#}"));
+                let reference = run_sql(&app, &node, &format!("SELECT count(*), sum(id) FROM t WHERE {}", filter.replace("c LIKE", "concat(c, '') LIKE").replace("c ILIKE", "concat(c, '') ILIKE").replace("contains(c,", "contains(concat(c, ''),").replace("starts_with(c,", "starts_with(concat(c, ''),").replace("ends_with(c,", "ends_with(concat(c, ''),").replace("regexp_like(c,", "regexp_like(concat(c, ''),").replace("c ~", "concat(c, '') ~"))).await.unwrap();
+                assert_eq!(asked, reference, "{filter}");
+            }
+            // (a top N over the same filter: the right rows, and the rows it skips)
+            let top = "SELECT id FROM t WHERE c LIKE '%rarewordxyz%' ORDER BY id DESC LIMIT 5";
+            assert_eq!(run_sql(&app, &node, top).await.unwrap(), run_sql(&app, &node, &top.replace("c LIKE", "concat(c, '') LIKE")).await.unwrap());
+            // (a table with no index has no lists to ask: the scan has no such metric)
+            run_sql(&app, &node, "CREATE TABLE u (id BIGINT, c TEXT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO u SELECT value, 'lorem ' || value FROM range(1, 1001)").await.unwrap();
+            let none = run_sql(&app, &node, "EXPLAIN ANALYZE SELECT count(*) FROM u WHERE c LIKE '%rare%'").await.unwrap();
+            assert!(!none.contains("word_lists_"), "{none}");
+        }
+        .await
+    }
+
     /// A table's files are planned from their catalog entries (step 5 piece 14b): no footer is read to plan a query over
     /// them, and an aggregate their exact ranges answer reads no file at all. Here the files are gone from the store
     /// after tiering: a plan of a filter still comes, and `min` and `max` of an integer column still answer. (A file

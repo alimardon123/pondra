@@ -80,7 +80,7 @@ impl TableFileFormat for Parquet {
         async move { pages_of(scan, ctx, file, column).await }.boxed()
     }
     fn words<'a>(&self, scan: &'a DataSourceExec, ctx: &'a Arc<TaskContext>, file: &'a PartitionedFile, column: &'a str) -> BoxFuture<'a, Option<Listed>> {
-        async move { words_of(scan, ctx, file, column).await }.boxed()
+        async move { words_in_file(scan, ctx, file, column).await }.boxed()
     }
     /// (A file's rows read by a selection of its pages: the rows its deletes leave are kept out too, as `select` keeps them.)
     fn only(&self, file: PartitionedFile, ranges: &[Range<usize>], rows: usize) -> Option<PartitionedFile> {
@@ -274,7 +274,7 @@ async fn pages_of(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &Partitio
 
 /// `Parquet::words`: `column`'s word lists in `file`'s footer (`word_lists`), where the column is text in the file and in the table. A file
 /// read by part of its bytes, or by the places of its rows, has none: it is read as it is.
-async fn words_of(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &PartitionedFile, column: &str) -> Option<Listed> {
+async fn words_in_file(scan: &DataSourceExec, ctx: &Arc<TaskContext>, file: &PartitionedFile, column: &str) -> Option<Listed> {
     if file.range.is_some() || file.extensions.contains::<ParquetAccessPlan>() {
         return None;
     }

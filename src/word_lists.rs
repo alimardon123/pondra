@@ -19,7 +19,10 @@ use crate::file_formats::{Listed, TableFileFormat};
 use crate::nested_rows::ForAll;
 use crate::optimize::{any_exec, PhysicalLooks};
 use crate::scan::RangesOfRows;
-use crate::shown::{each, Runs, ShownExec};
+use crate::shown::{Runs, ShownExec};
+use datafusion::common::tree_node::{Transformed, TransformedResult};
+use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::pruning::PrunableStatistics;
@@ -251,6 +254,10 @@ struct Kept {
     ranges: Vec<Range<usize>>,
 }
 
+impl Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "WordListsRun") }
+}
+
 /// The state of one run of a scan: each file's answer once (by path), and how many files were asked, and their rows and kept rows.
 #[derive(Default)]
 struct Shared {
@@ -309,7 +316,7 @@ async fn lists(ask: &Ask, scan: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskContext>,
         need.clear();
         keep(ask, &cols, rows, &mut need)
     };
-    let ranges = ranges.into_iter().filter(|r| !r.is_empty() && r.end <= rows).collect();
+    let ranges: Vec<Range<usize>> = ranges.into_iter().filter(|r| !r.is_empty() && r.end <= rows).collect();
     Some(Kept { format, rows, ranges: either(&[], &ranges) })
 }
 
@@ -328,7 +335,7 @@ async fn load(store: &Arc<dyn ObjectStore>, file: &PartitionedFile, rows: usize,
     }
     let places: Vec<Range<u64>> = asks.iter().map(|(_, r)| r.clone()).collect();
     let bytes = store.get_ranges(&file.object_meta.location, &places).await.ok()?;
-    let decoded = tokio::task::spawn_blocking(move || -> Result<Vec<(String, Segment)>> {
+    let decoded = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(String, Segment)>> {
         asks.into_iter().zip(bytes).map(|((name, _), b)| Ok((name, Segment::of(&b)?))).collect()
     })
     .await
@@ -346,7 +353,7 @@ fn pruned(predicate: &Option<Arc<dyn PhysicalExpr>>, schema: &SchemaRef, file: &
     if stats.column_statistics.len() != schema.fields().len() {
         return false;
     }
-    let Some(may) = PruningPredicateBuilder::new().with_file_schema(schema.clone()).build(predicate) else { return false };
+    let Some(may) = PruningPredicateBuilder::new().with_file_schema(schema.clone()).build(Arc::clone(predicate)) else { return false };
     may.prune(&PrunableStatistics::new(vec![stats.clone()], schema.clone())).ok().is_some_and(|m| m.first() == Some(&false))
 }
 
@@ -446,12 +453,15 @@ impl MorselPlanner for Planner {
 }
 
 /// The source of a scan's files: its own (`inner`) for everything, with `Morsels` in place of its morselizer.
-#[derive(Debug)]
 struct Asking {
     inner: Arc<dyn FileSource>,
     ask: Arc<Ask>,
     scan: Arc<dyn ExecutionPlan>,
     shared: Arc<Shared>,
+}
+
+impl Debug for Asking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "WordLists") }
 }
 
 impl Asking {
@@ -499,14 +509,19 @@ pub struct Asked {
 }
 
 impl Asked {
-    /// `scan` run asked, if it is a scan of files whose filter asks what the lists of one of its files carry.
-    fn of(scan: &Arc<dyn ExecutionPlan>) -> Option<Asked> {
+    /// `scan` run asked, if it is a scan of files whose filter asks what the lists of one of its files carry: `above`, the predicate
+    /// of the filter over it (`FilterExec`: it stays there), else the scan's own filter.
+    fn of(scan: &Arc<dyn ExecutionPlan>, above: Option<&Arc<dyn PhysicalExpr>>) -> Option<Asked> {
         let files = config(scan)?;
         if files.limit.is_some() {
             return None;
         }
         let source = files.file_source();
-        let ask = Arc::new(ask(&source.filter()?, source.table_schema().table_schema())?);
+        let filter = match above {
+            Some(predicate) => predicate.clone(),
+            None => source.filter()?,
+        };
+        let ask = Arc::new(ask(&filter, source.table_schema().table_schema())?);
         let columns = ask.columns();
         let listed = files.file_groups.iter().flat_map(|g| g.iter()).any(|f| f.extension::<RangesOfRows>().is_some_and(|r| r.words.iter().any(|w| columns.contains(w))));
         listed.then(|| Asked { scan: scan.clone(), ask, shared: Arc::default(), once: OnceLock::new() })
@@ -521,7 +536,7 @@ impl Asked {
 }
 
 impl Runs for Asked {
-    fn again(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> { Ok(Asked::of(plan).map(|a| Arc::new(a) as Arc<dyn Runs>)) }
+    fn again(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> { Ok(Asked::of(plan, None).map(|a| Arc::new(a) as Arc<dyn Runs>)) }
 
     /// A fresh run asks again: the answers of the last run are its own.
     fn reset(&self, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Runs>>> { self.again(plan) }
@@ -543,7 +558,7 @@ impl Runs for Asked {
 
 /// `scan`, as it runs when its files' lists may be asked: shown as itself, asked where its filter and files allow (`Asked`).
 pub fn over(scan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    match Asked::of(scan) {
+    match Asked::of(scan, None) {
         Some(asked) => ShownExec::over(scan.clone(), Some(Arc::new(asked))),
         None => scan.clone(),
     }
@@ -570,7 +585,24 @@ impl PhysicalOptimizerRule for WordLists {
         if !self.step && crate::optimize::spread(&plan) {
             return Ok(plan);
         }
-        each(plan, &|p| Ok(if p.is::<DataSourceExec>() { Asked::of(p).map(|a| Arc::new(a) as Arc<dyn Runs>) } else { None }))
+        crate::optimize::execs_down(plan, &mut |p| {
+            // (a filter over a scan: its predicate is what the scan asks, and the filter stays where it is)
+            if let Some(filter) = p.downcast_ref::<FilterExec>() {
+                let child = p.children()[0].clone();
+                if child.is::<DataSourceExec>() && ShownExec::as_is(&child) {
+                    if let Some(asked) = Asked::of(&child, Some(filter.predicate())) {
+                        let child = ShownExec::over(child, Some(Arc::new(asked)));
+                        return Ok(Transformed::yes(replace_children_if_necessary(p.clone(), vec![child])?));
+                    }
+                }
+            }
+            let asked = if p.is::<DataSourceExec>() && ShownExec::as_is(&p) { Asked::of(&p, None) } else { None };
+            Ok(match asked {
+                Some(asked) => Transformed::yes(ShownExec::over(p, Some(Arc::new(asked)))),
+                None => Transformed::no(p),
+            })
+        })
+        .data()
     }
 
     fn name(&self) -> &str { "word_lists" }
