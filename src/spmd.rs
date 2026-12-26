@@ -4203,7 +4203,7 @@ fn named(stmts: &[datafusion::sql::sqlparser::ast::Statement]) -> Vec<String> {
         tables: Vec<String>,
         ctes: std::collections::HashSet<String>,
     }
-    fn name(i: &Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() } } // (as SQL resolves it)
+    fn name(i: &Ident) -> String { crate::text::ident(i) } // (as SQL resolves it)
     impl Visitor for Names {
         type Break = ();
         fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
