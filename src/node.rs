@@ -16157,6 +16157,36 @@ mod tests {
         .await
     }
 
+    /// A view of a join takes a write to either table whatever it works out of a row's STRUCT or JSON: `coalesce((a.s).x, 7)` reads the field
+    /// twice once it is planned, and the write to the other table was refused (`No field named a._row_id`, 12-26).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_joined_view_of_worked_out_fields_takes_every_write() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE a (id INT, s STRUCT(x INT, y TEXT), j JSONB)").await;
+            run("CREATE TABLE m (k INT, s STRUCT(x INT, y TEXT), j JSONB)").await;
+            run("INSERT INTO a VALUES (5, {'x': 1, 'y': 'a'}, '{\"n\": 1}'), (6, {'x': NULL, 'y': 'b'}, '{\"o\": {\"n\": 4}}'), (7, NULL, NULL)").await;
+            let views = ["coalesce((a.s).x, 7)", "coalesce((q.s).x, 7)", "coalesce(a.j ->> 'n', 'none')", "coalesce((q.j -> 'o' ->> 'n')::INT, (a.s).x)", "(a.s).x + (a.s).x", "nullif((q.s).y, 'b')"];
+            for (i, e) in views.iter().enumerate() {
+                for (j, join) in ["LEFT JOIN", "JOIN", "FULL JOIN"].into_iter().enumerate() {
+                    run(&format!("CREATE MATERIALIZED VIEW v{i}{j} AS SELECT a.id, {e} AS c, q.k FROM a {join} m q ON a.id = q.k")).await;
+                }
+            }
+            for write in ["INSERT INTO m VALUES (5, {'x': 4, 'y': 'b'}, '{\"o\": {\"n\": 9}}'), (2, NULL, NULL)", "INSERT INTO a VALUES (2, {'x': 8, 'y': 'c'}, '{\"n\": 3}')", "UPDATE m SET k = 6 WHERE k = 5", "DELETE FROM a WHERE id = 6"] {
+                run(write).await;
+                for (i, e) in views.iter().enumerate() {
+                    for (j, join) in ["LEFT JOIN", "JOIN", "FULL JOIN"].into_iter().enumerate() {
+                        let query = format!("SELECT a.id, {e} AS c, q.k FROM a {join} m q ON a.id = q.k ORDER BY ALL");
+                        emit_until(&app, &node, &format!("SELECT * FROM v{i}{j} ORDER BY ALL"), &run(&query).await).await;
+                    }
+                }
+            }
+        }
+        .await
+    }
+
     /// Found by making every query of the forms' records a view (12-26): one whose HAVING, answers or ORDER BY ask a subquery was kept from
     /// each change, and no read could finish it; and a sum, an average or a variance that met a NaN or an infinity stayed one when that row was
     /// changed or deleted, in the view and in one that follows it. One that met a value beside which the others round away lost them with it.

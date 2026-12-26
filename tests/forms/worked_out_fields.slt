@@ -417,3 +417,25 @@ query I
 SELECT q.id FROM (SELECT b.id, a.k, a.j FROM wo_a a LEFT JOIN wo_b b ON a.k = b.k) q WHERE q.j ->> 'k' = 'a1'
 ----
 10
+
+# two tables' paths of one text are two keys of a GROUP BY, and two aggregates
+query TTI
+SELECT a.j ->> 'k', b.j ->> 'k', count(*) FROM wo_a a LEFT JOIN wo_b b ON a.k = b.k GROUP BY 1, 2 ORDER BY 1
+----
+a1 b1 1
+a2 NULL 1
+
+query TTI
+SELECT a.j ->> 'k', max(b.j ->> 'k'), count(DISTINCT a.j -> 'k') FROM wo_a a JOIN wo_b b ON a.k = b.k GROUP BY a.j ->> 'k'
+----
+a1 b1 1
+
+query TTII
+SELECT max(a.j ->> 'k'), max(b.j ->> 'k'), count(DISTINCT a.j ->> 'k'), count(DISTINCT b.j ->> 'k') FROM wo_a a CROSS JOIN wo_b b
+----
+a2 b3 2 2
+
+query TTI
+SELECT a.j -> 'o' ->> 'p', b.j -> 'o' ->> 'p', count(*) FROM wo_a a JOIN wo_b b ON a.k = b.k GROUP BY 1, 2
+----
+NULL NULL 1

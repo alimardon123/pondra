@@ -234,10 +234,15 @@ impl Leaves {
     fn moved(&self, p: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         let was = p.schema().clone();
         let out = self.further(p, config)?;
-        if !out.transformed || names(out.data.schema()).eq(names(&was)) {
+        if !out.transformed {
             return Ok(out);
         }
-        Ok(Transformed::yes(in_order(out.data, &was)?))
+        let out = if names(out.data.schema()).eq(names(&was)) { out.data } else { in_order(out.data, &was)? };
+        let bare = matches!(out, LogicalPlan::Union(_)) && was.iter().any(|(table, _)| table.is_some());
+        if bare || any_step(&out, &mut nameless) {
+            return datafusion::common::internal_err!("a union's columns have no table's name"); // (`rewrite` leaves the list as it was)
+        }
+        Ok(Transformed::yes(out))
     }
 
     /// `moved`, its columns as the rule leaves them.
@@ -276,10 +281,10 @@ impl Leaves {
         let out = self.further(LogicalPlan::Projection(Projection::try_new(hidden, list.input.clone())?), config)?;
         Ok(match out.data {
             LogicalPlan::Projection(rest) if out.transformed && rest.expr.len() == list.expr.len() => {
-                let named = rest.expr.into_iter().zip(hides).zip(&list.expr).zip(list.schema.iter()).map(|(((e, hides), was), (q, f))| match (hides, was) {
-                    (true, Expr::Alias(a)) => Expr::Alias(Alias { expr: Box::new(e.unalias()), ..a.clone() }),
-                    (true, Expr::Column(_)) => e.unalias(),
-                    (true, _) => e.unalias().alias_qualified(q.cloned(), f.name()),
+                let named = rest.expr.into_iter().zip(hides).zip(&list.expr).zip(list.schema.iter()).map(|(((e, hides), was), (q, f))| match (hides, was, e.clone().unalias()) {
+                    (true, Expr::Alias(a), e) => Expr::Alias(Alias { expr: Box::new(e), ..a.clone() }),
+                    (true, _, Expr::Column(c)) if c.relation.as_ref() == q && c.name == *f.name() => Expr::Column(c),
+                    (true, _, e) => e.alias_qualified(q.cloned(), f.name()),
                     _ => e,
                 }).collect();
                 Transformed::yes(LogicalPlan::Projection(Projection::try_new(named, rest.input)?))
@@ -342,6 +347,14 @@ fn told(plan: &LogicalPlan) -> HashMap<(String, Option<Column>), usize> {
 /// Whether `now` counts more of anything than `was` does.
 fn more<K: std::hash::Hash + Eq>(now: HashMap<K, usize>, was: HashMap<K, usize>) -> bool {
     now.into_iter().any(|(of, n)| n > was.get(&of).copied().unwrap_or(0))
+}
+
+/// Whether `p` asks a union for a column by a table's name, which a union gives none of: one given more columns by the rule takes its
+/// first side's names, and names them all anew, without a table, as soon as one of them is dropped again.
+/// (`rules_of_change::delta` names a union's columns by table in a list over it; a statement's SQL can't.)
+fn nameless(p: &LogicalPlan) -> bool {
+    let inputs = p.inputs();
+    matches!(&inputs[..], [LogicalPlan::Union(_)]) && p.expressions().iter().any(|e| e.column_refs().into_iter().any(|c| c.relation.is_some()))
 }
 
 /// A select list or a name: the rows of what it reads, each as it came.
