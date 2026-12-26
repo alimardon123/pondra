@@ -57,6 +57,25 @@ const isChange = (sql) => { const c = code(sql); return !c.includes(";") && /^\s
 
 const varName = (n) => { if (!/^[A-Za-z_]\w*$/.test(n)) throw new Error(`${n}: not a variable's name (letters, digits and _, not first a digit)`); return n; };
 
+/** An open answer's lines as they come, the node's empty keep-alives left out; leaving the loop ends the answer. (Read by a
+ * reader: Safari's streams can't be looped over.) */
+async function* linesOf(body) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let rest = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      const lines = (rest + decoder.decode(value, { stream: true })).split("\n");
+      rest = lines.pop();
+      yield* lines.filter((line) => line.trim());
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 /** A call's arguments, `[how it is named, value]` each, and as the parameters `$p0`, `$p1`…: a last plain object is
  * arguments by name (a struct is given by its parameter's name). */
 function given(args) {
@@ -122,24 +141,31 @@ async function projectFiles(folder) {
   return out;
 }
 
-/** pondra.toml's `[secrets]`: each name's value, from the environment variable its `"env:VARIABLE"` names. Read here
- * and sent with the files, never kept. A value that isn't `env:…`, or a variable that isn't set, is an error. */
-function secretsOf(toml) {
+/** The `secrets` of the environment `env` is sent as: its own `[env.NAME.secrets]`, or `[branch.secrets]` for a branch
+ * (a name pondra.toml declares no environment for; prod is never one). Each name's value is read from the environment
+ * variable its `"env:VARIABLE"` names; sent with the files, never kept. A value that isn't `env:…`, or a variable that
+ * isn't set, is an error. No environment, no secrets. */
+function secretsOf(toml, env) {
+  if (!env) return {};
+  const lines = toml.split("\n").map((line) => line.replace(/#.*$/, "").trim());
+  const header = (text) => text.replace(/^\[+|\]+$/g, "").replace(/[\s"']/g, "");
+  const declared = new Set(lines.map((t) => t.startsWith("[") && header(t).match(/^env\.([^.]+)/)?.[1]));
+  const own = declared.has(env) ? `env.${env}` : env !== "prod" ? "branch" : null;
   const table = {};
-  let inside = false;
-  for (const line of toml.split("\n")) {
-    const text = line.replace(/#.*$/, "").trim();
-    if (text.startsWith("[")) inside = text.replace(/^\[+|\]+$/g, "").trim() === "secrets";
-    const pair = inside && text.match(/^([\w-]+)\s*=\s*"([^"]*)"$/);
-    if (pair) table[pair[1]] = pair[2];
+  let section = "";
+  // (as TOML writes a table: under its own header, or in its section as `secrets = { a = "…" }` or `secrets.a = "…"`)
+  for (const text of lines) {
+    if (text.startsWith("[")) section = header(text);
+    const pairs = section === `${own}.secrets` ? text : section === own ? text.match(/^secrets\s*(?:=\s*\{(.*)\}|\.\s*(.*))$/)?.slice(1).find(Boolean) : "";
+    for (const [, name, value] of (pairs ?? "").matchAll(/([\w-]+)"?\s*=\s*"([^"]*)"/g)) table[name] = value;
   }
-  const env = globalThis.process.env;
+  const vars = globalThis.process.env;
   const out = {};
   for (const [name, source] of Object.entries(table)) {
-    if (!source.startsWith("env:")) throw new Error(`[secrets] ${name} = "env:VARIABLE": its value comes from this machine's environment`);
+    if (!source.startsWith("env:")) throw new Error(`secrets: ${name} = "env:VARIABLE": its value comes from this machine's environment`);
     const variable = source.slice("env:".length);
-    if (env[variable] === undefined) throw new Error(`secret ${name}: set ${variable}`);
-    out[name] = env[variable];
+    if (vars[variable] === undefined) throw new Error(`secret ${name}: set ${variable}`);
+    out[name] = vars[variable];
   }
   return out;
 }
@@ -162,7 +188,7 @@ async function commitOf(folder) {
 /** The body a plan or an apply takes (`apply::Ask`): the folder's files, its environment, git's commit and its secrets. */
 async function askOf(folder, env, prune) {
   const read = await projectFiles(folder);
-  return { files: read, env: env ?? null, commit: await commitOf(folder), secrets: secretsOf(read["pondra.toml"]), prune, test: false, plan: null };
+  return { files: read, env: env ?? null, commit: await commitOf(folder), secrets: secretsOf(read["pondra.toml"], env), prune, test: false, plan: null };
 }
 
 // `name TYPE [DEFAULT value], …` from { name: "TYPE" } or { name: ["TYPE", default] } (Python's `_params`).
@@ -628,10 +654,11 @@ export class Pondra extends Statements {
    * new rows (with GROUP BY, kept per key; a query ending EMIT FINAL keeps each window or session once, when
    * it's over); its other options as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: `{ lateness: "10 seconds" }`
    * or `{ join: "streams", time: "ts", within_secs: 600 }`.
-   * `{ temporary: true }`: this connection's only.
+   * `{ temporary: true }`: this connection's only. A view takes the place of one of its name unless `{ replace: false }`,
+   * a materialized one with `{ replace: true }`; `{ if_not_exists: true }`: one that is there stays as it is.
    * Resolves to the node's answer for the CREATE (`{ view: name }`), and a refusal rejects here, naming what
    * the node refused (a table the query names that isn't there, say). Read the view with `db.table(name)`. */
-  async view(name, query, { materialized, temporary = false, replace, ...options } = {}) {
+  async view(name, query, { materialized, temporary = false, replace, ifNotExists, if_not_exists = ifNotExists, ...options } = {}) {
     const opts = Object.entries(options);
     if (materialized === undefined && opts.length) { // (up to 0.22, view() made every view a materialized one)
       console.warn("view(…) with a materialized view's options: pass { materialized: true } (a view is a stored query unless asked)");
@@ -640,7 +667,7 @@ export class Pondra extends Statements {
     if (!materialized && opts.length) throw new Error(`${opts.map(([k]) => k).join(", ")}: options of a materialized view ({ materialized: true })`);
     if (typeof query === "string" && !isQuery(query)) throw new Error("view(name, query): the query is a SELECT (or WITH, VALUES…), not a statement");
     const frame = typeof query === "string" ? this.sql(query) : query;
-    return frame.toView(name, { temporary, materialized, replace, ...options });
+    return frame.toView(name, { temporary, materialized, replace, if_not_exists, ...options });
   }
 
   /** The current row of one key of a keyed table, or null. */
@@ -677,17 +704,10 @@ export class Pondra extends Statements {
   async *watch(table, { after, changes } = {}) {
     const q = ["marks=true", after == null ? "" : `after=${after}`, changes ? "changes=true" : ""].filter(Boolean).join("&");
     const r = await this.request("GET", `/watch/${table}?${q}`);
-    const decoder = new TextDecoder();
-    let rest = "";
-    for await (const chunk of r.body) {
-      const lines = (rest + decoder.decode(chunk, { stream: true })).split("\n");
-      rest = lines.pop();
-      for (const line of lines) {
-        if (!line) continue;
-        const row = fromJson(line);
-        if ("_after" in row && Object.keys(row).length === 1) this.position = row._after; // (a mark: where to resume)
-        else yield row;
-      }
+    for await (const line of linesOf(r.body)) {
+      const row = fromJson(line);
+      if ("_after" in row && Object.keys(row).length === 1) this.position = row._after; // (a mark: where to resume)
+      else yield row;
     }
   }
 
@@ -697,22 +717,11 @@ export class Pondra extends Statements {
    *   for await (const rows of db.live("SELECT region, sum(amount) AS total FROM orders GROUP BY region")) redraw(rows); */
   async *live(sql, { params = {}, everyMs } = {}) {
     const r = await this.request("POST", "/live" + (everyMs ? `?every_ms=${everyMs}` : ""), requestJson(sql, params), "application/json", true);
-    const decoder = new TextDecoder();
-    let rest = "";
-    try {
-      for await (const chunk of r.body) {
-        const lines = (rest + decoder.decode(chunk, { stream: true })).split("\n");
-        rest = lines.pop();
-        for (const line of lines) {
-          if (!line.trim()) continue; // (the node's keep-alive)
-          const answer = fromJson(line);
-          if (answer.error) throw new Error(answer.error);
-          this.position = answer.at;
-          yield answer.rows;
-        }
-      }
-    } finally {
-      await r.body.cancel().catch(() => {});
+    for await (const line of linesOf(r.body)) {
+      const answer = fromJson(line);
+      if (answer.error) throw new Error(answer.error);
+      this.position = answer.at;
+      yield answer.rows;
     }
   }
 

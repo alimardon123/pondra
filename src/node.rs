@@ -2124,11 +2124,11 @@ mod tests {
             // (a range whose rows are in the file its commit added, an INSERT … SELECT's: read by version, which fetches only the
             // columns a run's plan reads of it, where the commit's read takes the file whole; the same rows, with their commit)
             let fourth = app.lake.visible();
-            crate::write::on_node(&app, crate::write::parse("INSERT INTO t SELECT 1000 + value, 'f' FROM range(0, 50)").unwrap(), None, &node).await.unwrap();
+            crate::write::on_node(&app, crate::write::parse("INSERT INTO t SELECT 1000 + value, 'f' FROM range(0, 9000)").unwrap(), None, &node).await.unwrap();
             let filed = crate::jobs::Input::commits("t", fourth, app.lake.visible());
             assert!(!crate::jobs::few(&app.lake, &filed).await.unwrap(), "an INSERT … SELECT's file: read by version");
             let from_commits = crate::jobs::wrote(&app.lake, &filed).await.unwrap();
-            assert_eq!(rows(&from_commits.added).len(), 50, "its file's rows");
+            assert_eq!(rows(&from_commits.added).len(), 9000, "its file's rows");
             let (frame, taken) = crate::jobs::change(&app.lake, &filed).await.unwrap();
             assert_eq!(rows(&frame.collect().await.unwrap()), rows(&from_commits.added), "by version: the rows its file holds, with their commit");
             let gone = match taken {
@@ -5299,7 +5299,9 @@ mod tests {
             let req = crate::write::Request::from_inbox("change", change).unwrap();
             crate::write::handle(&lake, app.seq.as_ref().expect("leads"), &app.lock, req).await.unwrap();
             assert_eq!(who(newest_naming(&lake, "t").await.author("t", 0)), said("bob", "http", false), "a follower's change names the author it sent");
-            crate::writer::insert_rows(&app, "t", "j-w1f".into(), "SELECT CAST(4 AS BIGINT) AS x".into(), &ann).await.unwrap();
+            crate::writer::insert_rows(&app, "t", "j-w1s".into(), "SELECT CAST(4 AS BIGINT) AS x".into(), &ann).await.unwrap();
+            assert_eq!(who(newest_naming(&lake, "t").await.author("t", 0)), said("ann", "pg", false), "a small INSERT … SELECT's rows, in the log, name her");
+            crate::writer::insert_rows(&app, "t", "j-w1f".into(), "SELECT value AS x FROM range(0, 9000)".into(), &ann).await.unwrap();
             assert_eq!(who(newest_naming(&lake, "t").await.filed_by("t")), said("ann", "pg", false), "a bulk INSERT's files name her (no statement: a row door's)");
             Box::pin(in_session_as(&app, "s", &ann, "CREATE TABLE c AS SELECT CAST(5 AS BIGINT) AS x")).await.unwrap();
             assert_eq!(who(newest_naming(&lake, "c").await.filed_by("c")), said("ann", "pg", true), "a CREATE TABLE … AS names her too");
@@ -5342,7 +5344,7 @@ mod tests {
             let lake = app.lake.clone();
             let u = crate::auth::Principal { name: "u".into(), ..crate::auth::Principal::node() }.at("pg", None);
             Box::pin(in_session(&app, "s", "CREATE TABLE t (x BIGINT)")).await.unwrap();
-            Box::pin(in_session_as(&app, "s", &u, "INSERT INTO t SELECT CAST(1 AS BIGINT) AS x")).await.unwrap();
+            Box::pin(in_session_as(&app, "s", &u, "INSERT INTO t SELECT value AS x FROM range(1, 9001)")).await.unwrap();
             let filed = newest_naming(&lake, "t").await.filed_by("t").map(|b| (b.user.clone(), b.door.clone(), b.statement.is_some()));
             assert_eq!(filed, Some(("u".to_string(), "pg".to_string(), true)), "a file write, under its statement's id");
             Box::pin(in_session_as(&app, "a", &u, "BEGIN")).await.unwrap();
@@ -12885,7 +12887,7 @@ mod tests {
                 Box::pin(async move {
                     let ctx = crate::query::session_for(&lake, "", "", None, &scope).await.unwrap();
                     let kept = match lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap() {
-                        Some(meta) => Some(crate::query::named(&ctx, crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()),
+                        Some(meta) => Some(crate::query::named(crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()),
                         None => None,
                     };
                     if let Some(k) = &kept {
@@ -12958,7 +12960,7 @@ mod tests {
                 Box::pin(async move {
                     let ctx = crate::query::session_for(&lake, "", "", None, &scope).await.unwrap();
                     let kept = match lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap() {
-                        Some(meta) => Some(crate::query::named(&ctx, crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()),
+                        Some(meta) => Some(crate::query::named(crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()),
                         None => None,
                     };
                     ctx.register_table("anomalies", Box::pin(crate::anomalies::table(&lake, kept, &scope)).await.unwrap()).unwrap();
@@ -13019,7 +13021,7 @@ mod tests {
                 Box::pin(async move {
                     let ctx = crate::query::session_for(&lake, "", "", None, &scope).await.unwrap();
                     let kept = match lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap() {
-                        Some(meta) => Some(crate::query::named(&ctx, crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()),
+                        Some(meta) => Some(crate::query::named(crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()),
                         None => None,
                     };
                     if let Some(k) = &kept {
@@ -13160,7 +13162,7 @@ mod tests {
                     let node = crate::auth::Principal::node().scope;
                     let ctx = crate::query::session_for(&lake, "", "", None, &node).await.unwrap();
                     let meta = lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap().unwrap();
-                    ctx.register_table("kept", crate::query::named(&ctx, crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &node).await.unwrap(), &meta, false).unwrap()).unwrap();
+                    ctx.register_table("kept", crate::query::named(crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &node).await.unwrap(), &meta, false).unwrap()).unwrap();
                     ctx.sql("SELECT * FROM kept WHERE fact IS NOT NULL").await.unwrap().count().await.unwrap()
                 }
             };
@@ -15329,8 +15331,8 @@ mod tests {
                 "INSERT INTO c VALUES (1, 'a'), (2, 'b')",
                 "INSERT INTO k VALUES (1, 'gold'), (2, 'silver')",
                 "INSERT INTO o VALUES (10, 1, 5), (11, 1, 7), (12, 2, 5)",
-                // (twenty orders more, so a tick's few rows are read from the change: `rules_of_change::pick`)
-                "INSERT INTO o SELECT value + 100 AS o_id, value % 2 + 1 AS c_id, value % 3 AS amt FROM range(1, 21)",
+                // (nine thousand orders more, in a file, so a tick's few rows are read from the change: `rules_of_change::pick`)
+                "INSERT INTO o SELECT value + 100 AS o_id, value % 2 + 1 AS c_id, value % 3 AS amt FROM range(1, 9001)",
                 "CREATE MATERIALIZED VIEW jv SCHEDULE '1 day' AS SELECT c.seg, o.amt, count(*) AS n FROM o JOIN c ON o.c_id = c.c_id GROUP BY c.seg, o.amt",
                 "CREATE MATERIALIZED VIEW jk SCHEDULE '1 day' AS SELECT k.tier, count(*) AS n, sum(o.amt) AS s FROM o JOIN k ON o.c_id = k.c_id GROUP BY k.tier",
             ] {
@@ -15988,6 +15990,70 @@ mod tests {
                     (Err(_), Err(_)) => {} // (refused, as SQL refuses it)
                     (got, want) => panic!("{params}: {got:?}, where SQL answers {want:?}"),
                 }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// A key lookup answers in every format what its plan answers, byte for byte: each type's column, one that is never null, a row of
+    /// nulls, a few columns under other names, no row and a few keys, from the log and from the lake's files.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_lookup_answers_in_every_format_as_its_plan_does() {
+        use futures::TryStreamExt;
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let write = |sql: &'static str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), None, &node);
+            write("CREATE TABLE every (id BIGINT PRIMARY KEY, must VARCHAR NOT NULL, flag BOOLEAN, small SMALLINT, r REAL, d DOUBLE, n DECIMAL(12, 3), t TEXT, day DATE, at TIMESTAMP, \
+                   zoned TIMESTAMPTZ, clock TIME, u UUID, b BYTEA, i INTERVAL, a INET, j JSON, jb JSONB, l BIGINT[], s STRUCT(x INT, y VARCHAR))").await.unwrap();
+            write("INSERT INTO every VALUES (1, 'é, \"q\"', true, 7, 1.5, 0.1, 12.345, 'text', '2024-02-29', '2024-02-29 01:02:03.5', '2024-02-29 01:02:03+02', '04:05:06', \
+                   'c0ffee00-0000-4000-8000-000000000001', '\\x01ff', '1 day 2 hours', '10.0.0.1', '{\"b\": 1, \"a\": 2}', '{\"b\": 1, \"a\": 2}', [1, NULL, 3], {'x': 1, 'y': 'z'})").await.unwrap();
+            write("INSERT INTO every (id, must) VALUES (2, '')").await.unwrap();
+            let asked = |sql: String, format: &'static str, rows: Option<usize>| {
+                let (app, node) = (&app, node.clone());
+                async move {
+                    let req = crate::routines::Request { sql: sql.clone(), ..Default::default() };
+                    let who = crate::routines::Who::signed(node.clone(), node.role, false);
+                    let answer = crate::statement::run(app, req, crate::statement::How::NONE, who, crate::answer::Takes::Format { format: Some(format), rows }).await;
+                    let whole = async { anyhow::Ok(answer?.expect("an answer whole").encoded().try_collect::<Vec<bytes::Bytes>>().await?.concat()) };
+                    whole.await.map_err(|e| format!("{e:#}")) // (CSV has no form for a list, and says so either way)
+                }
+            };
+            let text = |a: &Result<Vec<u8>, String>| a.as_ref().map(|b| String::from_utf8_lossy(b).into_owned()).map_err(|e| e.clone());
+            for stage in ["in the log", "in files"] {
+                for sql in ["SELECT * FROM every WHERE id = 1", "SELECT * FROM every WHERE id = 2", "SELECT j, must AS m, id, n AS \"N\" FROM every WHERE id = 1", "SELECT * FROM every WHERE id = 3",
+                            "SELECT id, t, u FROM every WHERE id IN (1, 2) ORDER BY id", "SELECT id, must, flag, small, r, d, n, t, day, at, zoned, clock, u, b, i, a, j, jb FROM every WHERE id = 1"] {
+                    let scope = &node.scope;
+                    assert!(crate::statement::lookup(&app.lake, sql, &Default::default(), scope).await.unwrap().is_some(), "{sql}: a lookup");
+                    let planned = sql.replace("WHERE ", "WHERE true AND ");
+                    assert!(crate::statement::lookup(&app.lake, &planned, &Default::default(), scope).await.unwrap().is_none(), "{planned}: planned");
+                    for (format, rows) in [("json", None), ("arrow", None), ("typed", None), ("typed", Some(50)), ("csv", None), ("tsv", None), ("ndjson", None), ("table", None), ("agent", None), ("parquet", None)] {
+                        let (got, want) = (asked(sql.into(), format, rows).await, asked(planned.clone(), format, rows).await);
+                        if let ("parquet", Ok(got), Ok(want)) = (format, &got, &want) {
+                            // (a file's own types and its rows: beside them it notes how a text lay in memory)
+                            let read = |b: &[u8]| {
+                                use datafusion::parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+                                let b = ParquetRecordBatchReaderBuilder::try_new_with_options(bytes::Bytes::from(b.to_vec()), ArrowReaderOptions::new().with_skip_arrow_metadata(true)).unwrap();
+                                (b.parquet_schema().root_schema().clone(), b.build().unwrap().map(|b| b.unwrap()).collect::<Vec<_>>())
+                            };
+                            assert_eq!(read(got), read(want), "{stage}: {sql}");
+                            continue;
+                        }
+                        if let ("arrow", Ok(got), Ok(want)) = (format, &got, &want) {
+                            // (its rows and its columns' types and marks: a column with no NULL may say so in two ways)
+                            let read = |b: &[u8]| {
+                                let r = datafusion::arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(b.to_vec()), None).unwrap();
+                                (r.schema(), datafusion::arrow::compute::concat_batches(&r.schema(), &r.map(|b| b.unwrap()).collect::<Vec<_>>()).unwrap())
+                            };
+                            assert_eq!(read(got), read(want), "{stage}: {sql}");
+                            continue;
+                        }
+                        assert!(got == want, "{stage}: {format}: {sql}:\n{:?}\nplanned:\n{:?}", text(&got), text(&want));
+                    }
+                }
+                run_sql(&app, &node, "CHECKPOINT").await.unwrap();
             }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
@@ -16886,6 +16952,15 @@ mod tests {
                 let opened = read.captures(&told).map(|c| (c[1].parse::<usize>().unwrap(), c[2].parse::<usize>().unwrap()));
                 assert!(opened.is_some_and(|(all, read)| all == 6 && read <= 2), "{order}: the first file sets the bound, the others are pruned as they open: {told}");
             }
+            // The top-N takes a few rows of its newest batch, handed up from its last (`from_last`), from files or from memory: not
+            // each of 8,192 in the last one's place.
+            let took = regex::Regex::new(r"row_replacements=([0-9.]+( K)?)").unwrap();
+            for order in ["DESC", "ASC", "DESC"] {
+                let told = run(format!("EXPLAIN ANALYZE SELECT at, v FROM t WHERE v >= 0 ORDER BY at {order} LIMIT 3")).await;
+                let told = datafusion::arrow::util::pretty::pretty_format_batches(&told).unwrap().to_string();
+                let took: Vec<usize> = took.captures_iter(&told).map(|c| c[1].parse().unwrap_or(usize::MAX)).collect(); // (`8.19 K` is no number)
+                assert!(!took.is_empty() && took.iter().all(|n| *n < 100), "{order}: {told}");
+            }
         }
         .await
     }
@@ -17152,8 +17227,8 @@ mod tests {
             ] {
                 let stmt = crate::write::parse(sql).unwrap();
                 crate::write::on_node(&app, stmt, None, &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                app.tier_all(0).await.unwrap(); // (in files before the next one's spec)
             }
-            app.tier_all(0).await.unwrap();
             let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("p")).await.unwrap().unwrap();
             assert_eq!((meta.spec, meta.partition.as_deref(), meta.specs.get(&0).map(String::as_str), meta.specs.get(&1).map(String::as_str)), (2, None, Some("day(ts), bucket(4, id)"), Some("day(ts)")));
             let mut all = meta.files.clone();
@@ -22334,6 +22409,45 @@ mod tests {
         crate::memory_lake::forget_memory(&app.lake.url);
     }
 
+    /// `ADD CHECK … NOT VALID` in a transaction (`txn::rule_added`): kept over a row that breaks it, without a look at the rows; COMMIT
+    /// keeps it unproven (`convalidated` false), and a breaking row written after it is refused; ROLLBACK leaves nothing; VALIDATE in a
+    /// transaction runs at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_not_valid_is_kept_validated_and_dropped_in_a_transaction() {
+        fn whole(told: &[String]) {
+            assert!(!told.iter().any(|m| m.starts_with("E ")), "{told:?}");
+        }
+        fn code(told: &[String]) -> Option<String> {
+            told.iter().find_map(|m| m.strip_prefix("E ")).and_then(|m| m.split(' ').next()).map(str::to_string)
+        }
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut c, _) = Client::open(&door, &[("user", "ann")]).await;
+        // (row 1 breaks the CHECK the transaction adds)
+        whole(&c.ask("CREATE TABLE nvt (id BIGINT PRIMARY KEY, a BIGINT); INSERT INTO nvt VALUES (1, -1), (2, 5)").await);
+        whole(&c.ask("BEGIN").await);
+        whole(&c.ask("ALTER TABLE nvt ADD CONSTRAINT nvt_pos CHECK (a > 0) NOT VALID").await);
+        whole(&c.ask("COMMIT").await);
+        assert_eq!(c.value("SELECT convalidated FROM pg_constraint WHERE conname = 'nvt_pos'").await, "f", "kept, not proved");
+        assert_eq!(code(&c.ask("INSERT INTO nvt VALUES (3, -5)").await), Some("23514".to_string()), "a breaking row written after it is refused");
+        // (a ROLLBACK keeps nothing of the CHECK)
+        whole(&c.ask("BEGIN").await);
+        whole(&c.ask("ALTER TABLE nvt ADD CONSTRAINT nvt_r CHECK (a > 0) NOT VALID").await);
+        whole(&c.ask("ROLLBACK").await);
+        assert_eq!(c.value("SELECT count(*) FROM pg_constraint WHERE conname = 'nvt_r'").await, "0", "rolled back");
+        // (VALIDATE in a transaction runs at once: row 1 breaks it, so it is refused)
+        whole(&c.ask("BEGIN").await);
+        assert_eq!(code(&c.ask("ALTER TABLE nvt VALIDATE CONSTRAINT nvt_pos").await), Some("23514".to_string()), "row 1 breaks it");
+        whole(&c.ask("ROLLBACK").await);
+        whole(&c.ask("UPDATE nvt SET a = 1 WHERE id = 1").await);
+        whole(&c.ask("BEGIN").await);
+        whole(&c.ask("ALTER TABLE nvt VALIDATE CONSTRAINT nvt_pos").await);
+        whole(&c.ask("COMMIT").await);
+        assert_eq!(c.value("SELECT convalidated FROM pg_constraint WHERE conname = 'nvt_pos'").await, "t", "proved once mended");
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
     /// A table whose rows its leader checks (an enforced UNIQUE): a row a node checked before a link was added (rule ids
     /// `Some(vec![])`) is refused 40001 by the leader's checked append and never lands; a row checked against the table's rules
     /// now commits.
@@ -24746,7 +24860,7 @@ mod tests {
             let kept = {
                 let ctx = crate::query::session_for(&app.lake, "", "", None, &node.scope).await.unwrap();
                 let meta = app.lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap().unwrap();
-                crate::query::named(&ctx, crate::query::table_view(&app.lake, &ctx, crate::monitors::TABLE, &meta, false, None, &node.scope).await.unwrap(), &meta, false).unwrap()
+                crate::query::named(crate::query::table_view(&app.lake, &ctx, crate::monitors::TABLE, &meta, false, None, &node.scope).await.unwrap(), &meta, false).unwrap()
             };
             let (with_kept, _) = crate::health::keys(&app.lake, &state, Some(kept), &node.scope, Some(&wanted)).await.unwrap();
             let details: Vec<String> = with_kept.column_by_name("detail").unwrap().as_string::<i32>().iter().flatten().map(str::to_string).collect();
@@ -24783,7 +24897,7 @@ mod tests {
                 async move {
                     let ctx = crate::query::session_for(&lake, "", "", None, &scope).await.unwrap();
                     let meta = lake.cat.meta(&crate::store::table_key(crate::monitors::TABLE)).await.unwrap().unwrap();
-                    ctx.register_table("kept", crate::query::named(&ctx, crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()).unwrap();
+                    ctx.register_table("kept", crate::query::named(crate::query::table_view(&lake, &ctx, crate::monitors::TABLE, &meta, false, None, &scope).await.unwrap(), &meta, false).unwrap()).unwrap();
                     let mut out = vec![];
                     let batches: Vec<RecordBatch> = ctx.sql("SELECT table_name, count(*) AS n FROM kept WHERE fact IS NOT NULL GROUP BY table_name ORDER BY table_name").await.unwrap().collect().await.unwrap();
                     for b in batches {
@@ -25165,6 +25279,55 @@ mod tests {
         }
         .await
         .unwrap();
+    }
+
+    /// An INSERT whose query ends with few rows goes into the log as a VALUES does (ADR-156), so small ones pile up no files, and one
+    /// with more is written as files, each row once whichever it is. A resend is a duplicate though its rows are
+    /// many by then, or few. A left-out column's DEFAULT now() is the now() its query gives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_small_insert_of_a_query_goes_into_the_log() {
+        let (app, marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+        let files = async |t: &str| app.lake.table_meta(t).await.unwrap().files.len();
+        run("CREATE TABLE src AS SELECT value AS a FROM range(0, 100)").await;
+        run("CREATE TABLE t (a BIGINT, s VARCHAR NOT NULL DEFAULT 'x', at TIMESTAMPTZ DEFAULT now(), given TIMESTAMPTZ)").await;
+        for _ in 0..20 {
+            run("INSERT INTO t (a, given) SELECT a, now() FROM src").await;
+        }
+        run("INSERT INTO t (a, given) SELECT a, now() FROM src WHERE a < 0").await; // (none)
+        assert_eq!((files("t").await, run("SELECT count(*) FROM t WHERE s = 'x' AND at = given").await.as_str()), (0, "2000"));
+        run("INSERT INTO t (a, given) SELECT value, now() FROM range(0, 9000)").await;
+        assert!(files("t").await > 0);
+        assert_eq!(run("SELECT count(*) FROM t WHERE s = 'x' AND at = given").await, "11000");
+        let refused = run_sql(&app, &node, "INSERT INTO t SELECT a, CASE WHEN a = 10 THEN NULL ELSE 'y' END FROM src").await.expect_err("a NULL");
+        assert_eq!(crate::codes::of(&refused), "23502");
+        assert_eq!(run("SELECT count(*) FROM t").await, "11000", "one row refused is all of them");
+        // (read as it was before its first row landed)
+        run("CREATE TABLE own (a BIGINT)").await;
+        run("INSERT INTO own VALUES (1), (2)").await;
+        for _ in 0..3 {
+            run("INSERT INTO own SELECT a FROM own").await;
+        }
+        assert_eq!((files("own").await, run("SELECT count(*) FROM own").await.as_str()), (0, "16"));
+        // (a job once, whichever way its rows went)
+        run("CREATE TABLE once (a BIGINT)").await;
+        let job = async |job: &str, sql: &str| crate::write::on_node(&app, crate::write::parse(sql).unwrap(), Some(job.into()), &node).await.unwrap();
+        let (few, many) = ("INSERT INTO once SELECT value FROM range(0, 5)", "INSERT INTO once SELECT value FROM range(0, 9000)");
+        assert_eq!(job("grew", few).await["rows"], 5);
+        assert_eq!(job("shrank", many).await["rows"], 9000);
+        for (id, sql) in [("grew", few), ("grew", many), ("shrank", few), ("shrank", many)] {
+            assert_eq!(job(id, sql).await["duplicate"], true, "{id}: {sql}");
+        }
+        #[cfg(feature = "doors")]
+        {
+            let door = async |id: &str, sql: &str| crate::writer::insert_rows(&app, "once", id.into(), sql.into(), &node).await.unwrap();
+            assert_eq!(door("door", "SELECT value FROM range(0, 7)").await["rows"], 7);
+            assert_eq!(door("door", "SELECT value FROM range(0, 9000)").await["duplicate"], true);
+        }
+        let all = if cfg!(feature = "doors") { "9012" } else { "9005" };
+        assert_eq!(run("SELECT count(*) FROM once").await, all);
+        marks.abort();
     }
 
     /// 12-22 hunt C2: a bulk write's files are recorded into the table they were written for, or not at all: one renamed,
@@ -27537,9 +27700,10 @@ mod tests {
             let outside = std::env::temp_dir().join(format!("pondra-again-{}", uuid::Uuid::new_v4().simple()));
             std::fs::create_dir_all(&outside).unwrap();
             std::fs::write(outside.join("rows.csv"), "a\n1\n2\n3\n").unwrap();
-            const SLOW: &str = "SELECT CAST(i AS BIGINT) FROM generate_series(1, 3) g(i) WHERE pg_sleep(1) IS NOT NULL";
+            // (more than a few rows, so they are files, and one part of it slow)
+            const SLOW: &str = "SELECT value FROM range(3, 9000) UNION ALL SELECT CAST(i AS BIGINT) FROM generate_series(1, 3) g(i) WHERE pg_sleep(1) IS NOT NULL";
             let copy = format!("COPY INTO t FROM (SELECT a FROM '{}' WHERE pg_sleep(1) IS NOT NULL)", outside.join("rows.csv").display());
-            for way in ["sql", "insert", "copy"] {
+            for (way, rows) in [("sql", 9000), ("insert", 9000), ("copy", 3)] {
                 let send = || async {
                     match way {
                         "sql" => crate::write::on_node(app, crate::write::parse(&format!("INSERT INTO t {SLOW}")).unwrap(), Some("nightly-sql".into()), node).await,
@@ -27553,12 +27717,12 @@ mod tests {
                     run_sql(app, node, "CREATE MATERIALIZED VIEW v AS SELECT count(*) AS n FROM t").await.unwrap();
                 };
                 let (first, ()) = tokio::join!(send(), view);
-                assert_eq!(first.unwrap_or_else(|e| panic!("{way}: {e:#}"))["rows"], 3, "{way}");
+                assert_eq!(first.unwrap_or_else(|e| panic!("{way}: {e:#}"))["rows"], rows, "{way}");
                 let t = app.lake.table_meta("t").await.unwrap();
                 assert!(!t.files.is_empty() && t.files.iter().all(|f| !f.sys), "{way}: its files were written again, without system columns");
                 let again = send().await.unwrap_or_else(|e| panic!("{way}: {e:#}"));
                 assert!(again["duplicate"] == true || again["rows"] == 0, "{way}, sent again: {again}");
-                assert_eq!(run_sql(app, node, "SELECT count(*) FROM t").await.unwrap(), "3", "{way}, sent again");
+                assert_eq!(run_sql(app, node, "SELECT count(*) FROM t").await.unwrap(), rows.to_string(), "{way}, sent again");
                 for sql in ["DROP MATERIALIZED VIEW v", "DROP TABLE t"] {
                     run_sql(app, node, sql).await.unwrap();
                 }

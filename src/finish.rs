@@ -100,15 +100,15 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
                 ast::Value::Number(n, _) => n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)),
                 _ => None,
             },
-            ast::Expr::Identifier(i) => names.iter().position(|n| *n == name(i)),
+            ast::Expr::Identifier(i) => names.iter().position(|n| *n == crate::text::ident(i)),
             _ => items.iter().position(|e| e.to_string() == g.to_string()),
         };
         match at.filter(|&i| i < items.len()) {
             Some(i) => key[i] = true,
             None => {
                 let column = match g {
-                    ast::Expr::Identifier(i) => name(i),
-                    ast::Expr::CompoundIdentifier(p) => p.last().map(name).unwrap_or_default(),
+                    ast::Expr::Identifier(i) => crate::text::ident(i),
+                    ast::Expr::CompoundIdentifier(p) => p.last().map(crate::text::ident).unwrap_or_default(),
                     _ => format!("__key_{}", hidden.len() + 1),
                 };
                 hidden.push((g.clone(), column));
@@ -383,9 +383,6 @@ fn args(f: &ast::Function) -> Vec<ast::Expr> {
         _ => None,
     }).collect()
 }
-
-/// An unquoted name as SQL means it (lower case); a quoted one as written.
-fn name(i: &ast::Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() } }
 
 fn alias(e: ast::Expr, n: &str) -> ast::SelectItem { ast::SelectItem::ExprWithAlias { expr: e, alias: ast::Ident::with_quote('"', n) } }
 

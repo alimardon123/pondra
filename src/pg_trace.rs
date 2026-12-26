@@ -26,10 +26,7 @@ pub(crate) const JSON_MAKERS: &[&str] = &["to_json", "to_jsonb", "row_to_json", 
     "jsonb_build_array", "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg"];
 
 /// Whether `sql` calls a JSON maker (`JSON_MAKERS`), as a name followed by `(`. Only a statement with one has its arguments traced.
-pub(crate) fn makes_json(sql: &str) -> bool {
-    static CALL: crate::text::Look = crate::text::Look::new(JSON_MAKERS, || regex::Regex::new(&format!(r"(?i)\b(?:{})\s*\(", JSON_MAKERS.join("|"))).expect("a regex"));
-    CALL.is_match(sql)
-}
+pub(crate) fn makes_json(sql: &str) -> bool { crate::text::calls_any(sql, |name| JSON_MAKERS.contains(&name)) }
 
 /// What a maker's argument is, for the JSON it writes. A whole row is `Row`, a JSON value `Json` (wrapped as its type prints
 /// it), anything else `Value`. An aggregate's elements are written by it: `json` and `row` elements are JSON text already.
@@ -396,6 +393,15 @@ fn look_up<'a, H: Host + ?Sized>(host: &'a H, stmt: &'a Statement, known: &'a mu
     })
 }
 
+/// The types of the columns of `into` that a row's values go to: those `columns` names, else all.
+fn kept_as(into: &Rel, columns: &[ObjectName]) -> Vec<Option<Ty>> {
+    match (&into.cols, columns.is_empty()) {
+        (None, _) => vec![],
+        (Some(cols), true) => cols.iter().map(|(_, t, _)| t.clone()).collect(),
+        (Some(cols), false) => columns.iter().map(|c| cols.iter().find(|(n, ..)| *n == last(c)).and_then(|(_, t, _)| t.clone())).collect(),
+    }
+}
+
 /// One name `look_up` meets, as its columns: a relation's as `host` answers them, a stored view's as its query traces
 /// (`Trace::statement`). Another lake's view names its own lake's tables, so it is traced over those alone.
 async fn traced<H: Host + ?Sized>(host: &H, name: &str, known: &mut Known, depth: usize) -> Option<Cols> {
@@ -584,7 +590,41 @@ impl<'a> Trace<'a> {
             // makers change now. A plain view is read as it was made, and changed where it is read: `expand_stored`.)
             Statement::CreateView(v) if v.materialized => self.query(&v.query),
             Statement::CreateTable(t) => self.query(t.query.as_deref()?),
+            Statement::Merge(m) => {
+                self.merge(m);
+                None
+            }
+            // (and a statement that holds another)
+            Statement::Explain { statement, .. } | Statement::Prepare { statement, .. } => self.statement(statement),
+            Statement::Declare { stmts } => stmts.iter().find_map(|d| self.query(d.for_query.as_deref()?)),
+            Statement::Copy { source: ast::CopySource::Query(q), .. } => self.query(q),
             _ => None,
+        }
+    }
+
+    /// A MERGE: its source, what it finds its rows by, and what each clause writes.
+    fn merge(&self, m: &ast::Merge) {
+        let mut rels = vec![];
+        self.factor(&m.table, false, &mut rels);
+        let own = rels.len();
+        self.factor(&m.source, false, &mut rels);
+        self.walk(&m.on, &rels);
+        for clause in &m.clauses {
+            clause.predicate.iter().for_each(|e| self.walk(e, &rels));
+            match &clause.action {
+                ast::MergeAction::Insert(ast::MergeInsertExpr { columns, kind: ast::MergeInsertKind::Values(v), .. }) => {
+                    if let [into] = &rels[..own] {
+                        let types = kept_as(into, columns);
+                        v.rows.iter().for_each(|row| self.written(&mut row.iter(), &types));
+                    }
+                    v.rows.iter().flat_map(|row| row.iter()).for_each(|e| self.walk(e, &rels));
+                }
+                ast::MergeAction::Update(u) => u.assignments.iter().for_each(|a| {
+                    self.assigned(a, &rels[..own], |e| self.uuid(e));
+                    self.walk(&a.value, &rels);
+                }),
+                _ => {}
+            }
         }
     }
 
@@ -833,8 +873,8 @@ impl<'a> Trace<'a> {
 
     /// The comparison `e` is, if it is one, read as Postgres reads it: a uuid or a jsonb compared with a parameter or a string
     /// (`c = $1`, `'…' <> c`, `c IN ($1, '…')`, `c IS DISTINCT FROM '…'`), and a simple CASE's WHEN values as `c = '…'` would
-    /// be (`CASE c WHEN '…'`). The strings a jsonb is compared with by equality are noted too (`jsonb_string`). One expression
-    /// only: `walk` visits the rest.
+    /// be (`CASE c WHEN '…'`); a uuid between two strings, or beside one among a COALESCE's or a CASE's values (`one_of`). The
+    /// strings a jsonb is compared with by equality are noted too (`jsonb_string`). One expression only: `walk` visits the rest.
     fn comparison(&self, e: &Expr, rels: &[Rel]) {
         use ast::BinaryOperator as Op;
         match e {
@@ -849,7 +889,14 @@ impl<'a> Trace<'a> {
                     list.iter().for_each(|e| self.compared(e, ty.clone()));
                 }
             }
-            Expr::Case { operand: Some(operand), conditions, .. } => conditions.iter().for_each(|w| self.compared_with(operand, &w.condition, rels, true)),
+            Expr::Between { expr, low, high, .. } => [low, high].into_iter().for_each(|b| self.compared_with(expr, b, rels, false)),
+            Expr::Case { operand, conditions, else_result, .. } => {
+                if let Some(operand) = operand {
+                    conditions.iter().for_each(|w| self.compared_with(operand, &w.condition, rels, true));
+                }
+                self.one_of(conditions.iter().map(|w| &w.result).chain(else_result.as_deref()), rels);
+            }
+            Expr::Function(f) if ["coalesce", "nullif", "ifnull", "greatest", "least"].contains(&object(&f.name).as_str()) => self.one_of(args(f).into_iter().flatten(), rels),
             // (`id = ANY($1)`: a list of uuids, `pg::param_types`)
             Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
                 if let Some(i) = param(right).filter(|_| self.expr(left, rels) == Some(Ty::Uuid)) {
@@ -864,6 +911,15 @@ impl<'a> Trace<'a> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `values`, of which one is the expression's own (a COALESCE's, a CASE's): where one is a uuid, each string and parameter of
+    /// them is read as one.
+    fn one_of<'e>(&self, values: impl Iterator<Item = &'e Expr>, rels: &[Rel]) {
+        let values: Vec<&Expr> = values.collect();
+        if values.iter().any(|e| self.expr(e, rels) == Some(Ty::Uuid)) {
+            values.iter().filter(|e| placeholder(e) || string(e).is_some()).for_each(|e| self.compared(e, Ty::Uuid));
         }
     }
 
@@ -916,32 +972,33 @@ impl<'a> Trace<'a> {
     /// An INSERT's values for uuid columns, by place: `VALUES ($1, '…')`, or a `SELECT $1, '…'`'s items
     /// (and its query's own); and its parameters for json and jsonb ones.
     fn inserted(&self, source: &Query, columns: &[ObjectName], into: &Rel) {
-        let types: Vec<Option<Ty>> = match (&into.cols, columns.is_empty()) {
-            (None, _) => vec![],
-            (Some(cols), true) => cols.iter().map(|(_, t, _)| t.clone()).collect(),
-            (Some(cols), false) => columns.iter().map(|c| cols.iter().find(|(n, ..)| *n == last(c)).and_then(|(_, t, _)| t.clone())).collect(),
-        };
-        let into_typed = |row: &mut dyn Iterator<Item = &Expr>| row.zip(&types).for_each(|(e, t)| match t {
-            Some(Ty::Uuid) => self.uuid(e),
-            Some(ty @ (Ty::Json | Ty::Jsonb)) => self.json_params.borrow_mut().extend(param(e).map(|i| (i, ty.clone()))),
-            _ => {}
-        });
+        let types = kept_as(into, columns);
         match source.body.as_ref() {
             SetExpr::Values(v) => {
-                v.rows.iter().for_each(|row| into_typed(&mut row.iter()));
+                v.rows.iter().for_each(|row| self.written(&mut row.iter(), &types));
                 self.values(v);
             }
             SetExpr::Select(s) => {
-                into_typed(&mut s.projection.iter().map_while(|i| match i {
+                let mut row = s.projection.iter().map_while(|i| match i {
                     SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
                     _ => None, // (a `*`: the places after it aren't known)
-                }));
+                });
+                self.written(&mut row, &types);
                 self.query(source);
             }
             _ => {
                 self.query(source);
             }
         }
+    }
+
+    /// The values of a row that is written, over the types of the columns they go to.
+    fn written<'e>(&self, row: &mut dyn Iterator<Item = &'e Expr>, types: &[Option<Ty>]) {
+        row.zip(types).for_each(|(e, t)| match t {
+            Some(Ty::Uuid) => self.uuid(e),
+            Some(ty @ (Ty::Json | Ty::Jsonb)) => self.json_params.borrow_mut().extend(param(e).map(|i| (i, ty.clone()))),
+            _ => {}
+        })
     }
 
     /// `e` is read as a uuid (compared with one, or written into a uuid column): a parameter is declared
@@ -1696,6 +1753,27 @@ mod tests {
         assert!(names_its_columns(&one("SELECT 1 FROM (SELECT e FROM jsonb_array_elements('[1]') e) s").unwrap()));
     }
 
+    /// A statement that holds another, and a MERGE: its source, its condition and what it writes.
+    #[test]
+    fn a_statement_in_another_and_a_merge_are_traced() {
+        let made = r#"SELECT pondra_json_agg(array_agg(name), 'value') AS "json_agg(name)" FROM t"#;
+        for of in ["EXPLAIN ", "EXPLAIN ANALYZE ", "PREPARE p AS ", "DECLARE c CURSOR WITH HOLD FOR "] {
+            assert_eq!(rewrite_text(&format!("{of}SELECT json_agg(name) FROM t")), format!("{of}{made}"));
+        }
+        let id = "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11";
+        assert_eq!(
+            rewrite_text(&format!(
+                "MERGE INTO t USING (SELECT ref, to_json(b) AS j FROM s.o) AS q ON t.id = q.ref AND t.parent = '{id}' WHEN MATCHED AND t.id <> '{id}' THEN UPDATE SET parent = '{id}', name = to_json(t.doc) \
+                 WHEN NOT MATCHED THEN INSERT (name, id) VALUES (to_json(q.j), '{id}')"
+            )),
+            format!(
+                "MERGE INTO t USING (SELECT ref, to_json(pondra_as_jsonb(b)) AS j FROM s.o) AS q ON t.id = q.ref AND t.parent = '{id}' WHEN MATCHED AND t.id <> '{id}' THEN UPDATE SET parent = '{id}', name = to_json(pondra_as_json(t.doc)) \
+                 WHEN NOT MATCHED THEN INSERT (name, id) VALUES (to_json(pondra_as_json(q.j)), '{id}')",
+                id = id.to_lowercase()
+            )
+        );
+    }
+
     #[test]
     fn a_column_named_like_its_table_stays_a_column() {
         assert_eq!(rewrite_text("SELECT json_agg(doc) FROM t AS doc"), r#"SELECT pondra_json_agg(array_agg(pondra_as_json(doc)), 'json') AS "json_agg(doc)" FROM t AS doc"#);
@@ -1941,5 +2019,16 @@ mod tests {
         assert!(rewrite_text(&format!("SELECT CASE WHEN id = '{u}' THEN 1 END FROM t")).contains(&format!("WHEN id = '{spelled}'")));
         assert!(rewrite_text(&format!("SELECT id = '{u}' FROM t")).contains(&format!("SELECT id = '{spelled}' AS")));
         assert_eq!(rewrite_text("SELECT CASE name WHEN 'x' THEN 1 END FROM t"), "SELECT CASE name WHEN 'x' THEN 1 END FROM t");
+        // (between two; and beside a uuid among the values a call or a CASE gives one of)
+        for (sql, is) in [
+            ("SELECT 1 FROM t WHERE id BETWEEN '{u}' AND '{u}'", "SELECT 1 FROM t WHERE id BETWEEN '{s}' AND '{s}'"),
+            ("SELECT 1 FROM t WHERE coalesce(id, '{u}') = '{u}'", "SELECT 1 FROM t WHERE coalesce(id, '{s}') = '{s}'"),
+            ("SELECT 1 FROM t WHERE coalesce(name, '{u}') = '{u}'", "SELECT 1 FROM t WHERE coalesce(name, '{u}') = '{u}'"),
+            ("SELECT 1 FROM t WHERE nullif(id, '{u}') IS NULL", "SELECT 1 FROM t WHERE nullif(id, '{s}') IS NULL"),
+            ("SELECT 1 FROM t WHERE CASE WHEN name = '{u}' THEN '{u}' ELSE id END = '{u}'", "SELECT 1 FROM t WHERE CASE WHEN name = '{u}' THEN '{s}' ELSE id END = '{s}'"),
+        ] {
+            let filled = |text: &str| text.replace("{u}", u).replace("{s}", spelled);
+            assert_eq!(rewrite_text(&filled(sql)), filled(is));
+        }
     }
 }
