@@ -48,6 +48,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (`pg_types::typed`, oid 2950), and Describe and the answer agree. `harness.py uuids`: "SQL reads
    upper case, braces and no hyphens as Postgres does…" (a key lookup found nothing before
    `serve::point` read its key so), "what isn't a uuid … is refused 22P02 by every write door…".
+663. **A row is the same row by whichever door it comes** (`json_rows.rs`, `rules/typed.rs`): `/append`'s JSON, Kafka's
+   rows and COPY INTO read a value as INSERT reads its text (`fit::strict_to`). arrow's JSON decoder does so for some types
+   alone: it cuts a DECIMAL where INSERT rounds, makes a byte of a BYTEA's odd last digit and knows few spellings of a
+   date, a time, an instant and a boolean, so `given_as` says which columns it reads as text, those of the last kind only
+   once a batch is refused. A BYTEA in JSON is its bytes in hexadecimal; a number in a moment's column is its count. A
+   uuid is written the one way from any of Postgres's spellings by `typed::as_held`, a delete marker's too.
+   `cargo test --lib json_rows:: rows_by_any_door`.
 402. **A JSON or JSONB column holds the text as written, and every write door checks it** (22P02). The
    Postgres port types it 114 or 3802. Postgres's JSON operators and functions answer as Postgres 16 does,
    refusals by SQLSTATE; they are planned ahead of datafusion-functions-json's, and only for text
@@ -59,10 +66,3 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (`smallint`, `bigint`; `numeric field overflow` for a decimal); never a quiet NULL, never Arrow's words. INSERT, a
    bulk INSERT, COPY INTO, the Postgres port's COPY, setval and a DEFAULT's check all cast through `casts::into`, and
    a new write path does too. `cargo test --lib casts:: codes::`, harness `loads`, `found`.
-663. **A row is the same row by whichever door it comes** (`json_rows.rs`, `rules/typed.rs`): `/append`'s JSON, Kafka's
-   rows and COPY INTO read a value as INSERT reads its text (`fit::strict_to`). arrow's JSON decoder does so for some types
-   alone: it cuts a DECIMAL where INSERT rounds, makes a byte of a BYTEA's odd last digit and knows few spellings of a
-   date, a time, an instant and a boolean, so `given_as` says which columns it reads as text, those of the last kind only
-   once a batch is refused. A BYTEA in JSON is its bytes in hexadecimal; a number in a moment's column is its count. A
-   uuid is written the one way from any of Postgres's spellings by `typed::as_held`, a delete marker's too.
-   `cargo test --lib json_rows:: rows_by_any_door`.
