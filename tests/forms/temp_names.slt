@@ -615,3 +615,87 @@ INSERT INTO public.waits VALUES (1, 99)
 
 statement ok
 ROLLBACK
+
+# A view kept by its GROUP BY goes on from the lake's table while a transaction writes both it and the temporary table of its name
+statement ok
+CREATE TABLE txv (k INT PRIMARY KEY, g TEXT, v INT)
+
+statement ok
+INSERT INTO txv VALUES (1, 'a', 1), (2, 'a', 2), (3, 'b', 3)
+
+statement ok
+CREATE MATERIALIZED VIEW txv_g AS SELECT g, sum(v) AS s, count(*) AS n, max(v) AS m FROM txv GROUP BY g
+
+statement ok
+CREATE TEMP TABLE txv (k INT, g TEXT, v INT)
+
+statement ok
+INSERT INTO txv VALUES (9, 'z', 900)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO public.txv VALUES (4, 'b', 40)
+
+statement ok
+UPDATE public.txv SET v = 10 WHERE k = 1
+
+statement ok
+DELETE FROM public.txv WHERE k = 3
+
+statement ok
+UPDATE txv SET v = v + 1
+
+query ITI
+SELECT * FROM txv
+----
+9 z 901
+
+query ITI
+SELECT * FROM public.txv ORDER BY k
+----
+1 a 10
+2 a 2
+4 b 40
+
+statement ok
+COMMIT
+
+statement ok
+REFRESH MATERIALIZED VIEW txv_g
+
+query TIII
+SELECT * FROM txv_g ORDER BY g
+----
+a 12 2 10
+b 40 1 40
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM public.txv WHERE g = 'a'
+
+statement ok
+INSERT INTO public.txv SELECT k + 10, g, v FROM txv
+
+statement ok
+ROLLBACK
+
+statement ok
+REFRESH MATERIALIZED VIEW txv_g
+
+query TIII
+SELECT * FROM txv_g ORDER BY g
+----
+a 12 2 10
+b 40 1 40
+
+statement ok
+DROP TABLE txv
+
+query I
+SELECT count(*) FROM txv
+----
+3
