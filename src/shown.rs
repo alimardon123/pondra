@@ -1,6 +1,6 @@
 //! An operator that runs another way than the one it was made from, and is that one to everything that looks at a plan:
 //! its downcasts (`downcast_delegate`), its name, its text in EXPLAIN, its properties, its children, its estimates. So a
-//! rule that finds a better way to run a filter (`in_turn`), an aggregate (`few_groups`) or a join (`one_report`) says
+//! rule that finds a better way to run a filter (`in_turn`), or an aggregate (`few_groups`) says
 //! only how it runs (`Runs`), and what other rules, the spread steps and EXPLAIN read stays DataFusion's own operator. One
 //! that says too much of its own rows says less this way too (`Runs::properties`: `true_orders`).
 //! These rules run last, where the operators are where they will run (that of `true_orders` before the sorts are placed). What changes one afterwards (new children, a

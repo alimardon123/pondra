@@ -2317,7 +2317,6 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.push(Arc::new(crate::nested_rows::Rule)); // (the joins are where they will run)
     rules.push(Arc::new(crate::packed_sort::PackedSorts)); // (last of those that know a sort by its type)
     rules.push(looked(Arc::new(crate::keys_once::KeysOnce { sent: true }))); // (again, above the exchanges, which are where they will run)
-    rules.push(looked(Arc::new(crate::one_report::OneReport))); // (last: the joins have their filters and are where they will run)
     let post = rules.iter().position(|r| r.name() == "FilterPushdown(Post)").unwrap_or(rules.len());
     rules.insert(post + 1, looked(Arc::new(crate::keys_below::KeysUnused))); // (a `KeysExec` no filter came down to goes again)
     rules.insert(post, Arc::new(crate::keys_below::KeysBelow::default())); // (just before: the joins' dynamic filters come down to it)

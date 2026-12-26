@@ -277,16 +277,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    SF10, one node at a time, 0.973x over the 99, q01 0.955x. Against main, q5 read 1.05x where the rule on and off in
    one program read 0.99x: two programs differ by where their code lands, so a few percent is settled within one.
    `cargo test --lib few_groups::`
-520. **No part of a join waits for a part nobody reads** (`one_report.rs`). A hash join that builds one table for all its
-   parts tells its keys to its other side's scans (a dynamic filter), and in DataFusion each part waits until every one
-   has said the table is built. A part of an outer join with no rows to join drops its other side unread, and with it
-   one part of such a join within: the others waited for ever, with nothing running (12-22: `a JOIN (SELECT … FROM small
-   JOIN big …)` with both sides of the outer join hashed in parts). All parts share one table, so the first says all
-   there is. `OneReport`, last of the physical rules and of a spread step's (`spmd::filtered`), has such a join run over
-   an other side that says it is one part, so DataFusion waits for one report. LEFT, LEFT SEMI, LEFT ANTI and LEFT MARK
-   joins count their parts to put their first side's rows out too and stay as they are: an exchange that reads all their
-   parts always stands above them. The other kinds tell no keys. `cargo test --lib one_report::`,
-   tests/forms/joins_in_parts.slt
+520. **No part of a join waits for a part nobody reads** (our copy of `datafusion-physical-plan`, `hash_join/shared_bounds.rs`).
+   A hash join that builds one table for all its parts tells its keys to its other side's scans (a dynamic filter), and
+   DataFusion's has each part wait until every one has said the table is built. A part of an outer join with no rows to join
+   drops its other side unread, and with it one part of such a join within: the others waited for ever, with nothing running
+   (12-22: `a JOIN (SELECT … FROM small JOIN big …)` with both sides of the outer join hashed in parts). All parts share one
+   table, so the first says all there is, and ours waits for that one alone. A semi, an anti or a mark join drops its other side
+   sooner still: once each of its first side's rows has its match. The crate's `a_dropped_partition_holds_up_no_other` and
+   `a_join_of_marks_stops_once_all_are_matched`, tests/forms/joins_in_parts.slt
 521. **A key a plan says its rows have is one they have** (`true_keys.rs`). DataFusion drops a DISTINCT, a sort key and a
    grouping column that a key tells, and makes a join to a table by its key a look whether a row is there. Its nodes
    carry the keys up (`FunctionalDependencies`), and three of them say too much: an unnest (a row for each value of a
@@ -453,6 +451,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    every place is empty again. So the groups, their order and what goes up are the table's, and where the values lie too far apart
    (past 262,144 places, four for each group the rows are worth, or 32 a row) the table goes on as if there had been none.
    `cargo test --lib places::`, `few_groups::`
+647. **Two rows have one packed number only where every key is the same** (ADR-167, `GroupValuesPacked` in our copy of
+   `datafusion-physical-plan`). Nothing is compared after the number, so a value outside its column's bits is never cut to fit: all the
+   batch's rows are looked at before one is grouped, and one outside has every column's bits worked out again from the groups held and the rows to
+   come. A group keeps its index through that, and through the change to DataFusion's table of several columns, which is given the groups as
+   they stand (`take_groups`): looked up, two of one hash would change places with those between them. The state of every aggregate stands at that index. A place's bits end no later than the greatest BIGINT, whose next number would come round to the least.
+   `a_rows_number_has_its_groups_index`, `the_greatest_number_is_not_before_the_least`, `groups_keep_their_indexes_apart`, `a_number_of_more_bits_is_not_cut`,
+   `many_texts_are_grouped_apart`, `the_first_row_of_each_new_group_stays` (the crate's), `tests/forms/recursive.slt`
 594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
    only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
    first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
