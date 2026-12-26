@@ -1,0 +1,164 @@
+# A table or a view made of a query keeps the types of max(j), first_value(j), a UNION's columns and a cast to text (JSONB, UUID, JSON)
+statement ok
+CREATE TABLE docs (g BIGINT, j JSONB, u UUID, s JSON)
+
+statement ok
+INSERT INTO docs VALUES (1, '9', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{"a": 1}'), (2, '100', 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{"a": 2}')
+
+statement ok
+CREATE MATERIALIZED VIEW ends AS SELECT g, max(j) AS most, min(j) AS least, max(u) AS id, first_value(j ORDER BY g) AS one FROM docs GROUP BY g
+
+statement ok
+INSERT INTO docs VALUES (1, '10', 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{}'), (2, '20', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{}')
+
+statement ok
+REFRESH MATERIALIZED VIEW ends
+
+query IIIT
+SELECT g, most, least, id FROM ends ORDER BY g
+----
+1 10 9 b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+2 100 20 b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+
+query IIIT
+SELECT g, max(j) AS most, min(j) AS least, max(u) AS id FROM docs GROUP BY g ORDER BY g
+----
+1 10 9 b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+2 100 20 b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+
+query I
+SELECT g FROM ends WHERE most > '9' ORDER BY most DESC
+----
+2
+1
+
+statement ok
+INSERT INTO docs VALUES (1, '1000', NULL, NULL), (2, '3', NULL, NULL)
+
+statement ok
+REFRESH MATERIALIZED VIEW ends
+
+query III
+SELECT g, most, least FROM ends ORDER BY g
+----
+1 1000 9
+2 100 3
+
+statement ok
+DELETE FROM docs WHERE j = '1000'
+
+statement ok
+REFRESH MATERIALIZED VIEW ends
+
+query III
+SELECT g, most, least FROM ends ORDER BY g
+----
+1 10 9
+2 100 3
+
+query TTTTTT
+DESCRIBE ends
+----
+g bigint YES NULL NULL NULL
+most jsonb YES NULL NULL NULL
+least jsonb YES NULL NULL NULL
+id uuid YES NULL NULL NULL
+one jsonb YES NULL NULL NULL
+
+statement ok
+CREATE TABLE made AS SELECT max(j) AS a, min(j) AS b, first_value(j ORDER BY g) AS c, any_value(j) AS d, mode(j) AS e, max(u) AS f, max(s::text) AS h, max(u::text) AS i, max(j)::text AS k FROM docs
+
+query TTTTTT
+DESCRIBE made
+----
+a jsonb YES NULL NULL NULL
+b jsonb YES NULL NULL NULL
+c jsonb YES NULL NULL NULL
+d jsonb YES NULL NULL NULL
+e jsonb YES NULL NULL NULL
+f uuid YES NULL NULL NULL
+h text YES NULL NULL NULL
+i text YES NULL NULL NULL
+k text YES NULL NULL NULL
+
+query TT
+SELECT a > '9', b < '10' FROM made
+----
+true true
+
+statement ok
+CREATE TABLE ranked AS SELECT g, lag(j) OVER (PARTITION BY g ORDER BY j) AS p, max(j) OVER (PARTITION BY g) AS m, CASE WHEN g = 1 THEN j END AS w, greatest(j, '3') AS t, u::text AS i, s::text AS x FROM docs
+
+query TTTTTT
+DESCRIBE ranked
+----
+g bigint YES NULL NULL NULL
+p jsonb YES NULL NULL NULL
+m jsonb YES NULL NULL NULL
+w jsonb YES NULL NULL NULL
+t jsonb YES NULL NULL NULL
+i text YES NULL NULL NULL
+x text YES NULL NULL NULL
+
+query II
+SELECT g, p FROM ranked WHERE p IS NOT NULL ORDER BY g, p
+----
+1 9
+2 3
+2 20
+
+statement ok
+INSERT INTO ranked (g, i, x) VALUES (3, 'no uuid', 'no json')
+
+query TT
+SELECT i, x FROM ranked WHERE g = 3
+----
+no uuid no json
+
+statement ok
+CREATE TABLE names (t TEXT)
+
+statement ok
+INSERT INTO names VALUES ('no json')
+
+query TTTTTT
+DESCRIBE SELECT j AS a, u AS b, s AS c FROM docs UNION ALL SELECT t, t, t FROM names
+----
+a text YES NULL NULL NULL
+b text YES NULL NULL NULL
+c text YES NULL NULL NULL
+
+query TTTTTT
+DESCRIBE SELECT t AS a, NULL AS b, t AS c FROM names UNION SELECT j, u, 'x' FROM docs
+----
+a text YES NULL NULL NULL
+b unknown YES NULL NULL NULL
+c text YES NULL NULL NULL
+
+query TTTTTT
+DESCRIBE SELECT j AS a, u AS b FROM docs UNION ALL SELECT '1', NULL UNION ALL SELECT max(j), max(u) FROM docs
+----
+a text YES NULL NULL NULL
+b text YES NULL NULL NULL
+
+statement ok
+CREATE TABLE both AS SELECT j AS a FROM docs WHERE g = 1 UNION ALL SELECT t FROM names
+
+query T
+SELECT a FROM both ORDER BY a
+----
+10
+9
+no json
+
+query T
+SELECT a FROM (SELECT j AS a FROM docs WHERE g = 1 UNION ALL SELECT t FROM names) z ORDER BY a
+----
+10
+9
+no json
+
+query T
+SELECT max(a) FROM (SELECT j AS a FROM docs WHERE g = 1 UNION ALL SELECT t FROM names) z
+----
+no json

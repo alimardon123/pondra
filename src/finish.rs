@@ -65,9 +65,10 @@ pub struct Split {
 /// `sql` split, when it needs a last step: an aggregate kept as more than itself (avg, …), an
 /// expression over aggregates, a GROUP BY expression it doesn't SELECT, HAVING, ORDER BY or LIMIT.
 /// `names` are its columns as planned, `aggregates` the session's aggregate functions; `parts`: an
-/// average or a variance is kept as its query's own state (the lake's format 7, `fvar::PARTS_FORMAT`).
+/// average or a variance is kept as its query's own state (the lake's format 7, `fvar::PARTS_FORMAT`);
+/// `place`: which column of its FROM a name is (`t`, `o.t`), if it is one.
 /// `None`: the query is kept as it is (or isn't one this can split, and `views::merges` says why).
-pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: bool) -> Result<Option<Split>> {
+pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: bool, place: &dyn Fn(&ast::Expr) -> Option<usize>) -> Result<Option<Split>> {
     let Ok(mut stmts) = crate::parsed::once(sql) else { return Ok(None) };
     let (Some(ast::Statement::Query(q)), true) = (stmts.pop(), stmts.is_empty()) else { return Ok(None) };
     let ast::SetExpr::Select(s) = q.body.as_ref() else { return Ok(None) };
@@ -81,8 +82,12 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
     if (by.is_empty() && !all_keys) || !modifiers.is_empty() || items.len() != s.projection.len() || items.len() != names.len() {
         return Ok(None);
     }
-    // Each GROUP BY item: one the SELECT names (by alias, position or the same text), or a key of
-    // its own, named as its column if it is one.
+    // Each GROUP BY item: one the SELECT names (by position, the same column or text, or its alias where no column of the FROM
+    // has the name: Postgres's rule), or a key of its own, named as its column if it is one and no item has that name.
+    let same = |a: &ast::Expr, b: &ast::Expr| match (place(a), place(b)) {
+        (None, None) => a.to_string() == b.to_string(),
+        (a, b) => a == b,
+    };
     let mut key = vec![all_keys; items.len()];
     // (under DISTINCT, an item that repeats an earlier one's text is that column again: no key of its own, or the partial
     // table would keep one value twice as two keys; its finish reads the earlier column, `twin`)
@@ -93,24 +98,26 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
             key[i] = twin[i].is_none();
         }
     }
-    let mut hidden: Vec<(ast::Expr, String)> = vec![];
+    let mut hidden: Vec<(ast::Expr, String)> = vec![]; // (`SELECT ts::date, … GROUP BY ts, ts::date`: the item is called `ts` and isn't it)
     for g in by {
         let at = match g {
             ast::Expr::Value(v) => match &v.value {
                 ast::Value::Number(n, _) => n.parse::<usize>().ok().and_then(|n| n.checked_sub(1)),
                 _ => None,
             },
-            ast::Expr::Identifier(i) => names.iter().position(|n| *n == name(i)),
-            _ => items.iter().position(|e| e.to_string() == g.to_string()),
+            ast::Expr::Identifier(i) if place(g).is_none() => names.iter().position(|n| *n == crate::text::ident(i)),
+            _ => items.iter().position(|e| same(e, g)),
         };
         match at.filter(|&i| i < items.len()) {
             Some(i) => key[i] = true,
             None => {
-                let column = match g {
-                    ast::Expr::Identifier(i) => name(i),
-                    ast::Expr::CompoundIdentifier(p) => p.last().map(name).unwrap_or_default(),
-                    _ => format!("__key_{}", hidden.len() + 1),
+                let own = match g {
+                    ast::Expr::Identifier(i) => Some(crate::text::ident(i)),
+                    ast::Expr::CompoundIdentifier(p) => p.last().map(crate::text::ident),
+                    _ => None,
                 };
+                let free = |n: &String| !names.contains(n) && hidden.iter().all(|(_, h)| h != n);
+                let column = own.filter(free).unwrap_or_else(|| format!("__key_{}", hidden.len() + 1));
                 hidden.push((g.clone(), column));
             }
         }
@@ -127,7 +134,10 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
     if s.distinct.is_some() && !all_keys {
         bail!("SELECT DISTINCT … GROUP BY: the GROUP BY gives each group once already");
     }
-    // The finish: every aggregate a column (or columns) of the partial table, everything else as written.
+    // (each key and its column of the partial table)
+    let shown = items.iter().zip(names).zip(&key).filter(|(_, k)| **k).map(|((e, n), _)| (e.clone(), n.clone()));
+    let columns: Vec<(ast::Expr, String)> = hidden.iter().cloned().chain(shown).collect();
+    // The finish: every aggregate a column (or columns) of the partial table, a key its column, everything else as written.
     let mut parts = Parts { parts, ..Parts::default() };
     let mut finish_of = |e: &ast::Expr| -> Result<ast::Expr> {
         let mut e = e.clone();
@@ -146,13 +156,25 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
             }
             ControlFlow::Continue(())
         });
-        // (what's left names keys, as the partial table does: without the table they came from)
-        let _ = crate::walk::visit_expressions_mut(&mut e, |x| {
-            if let ast::Expr::CompoundIdentifier(p) = x {
-                *x = ast::Expr::Identifier(p.last().expect("a part").clone());
+        // (the whole of a key before a part of it: `v * 2` where the view has it as `v`; what's left without its table)
+        struct Keys<'a>(&'a dyn Fn(&ast::Expr) -> Option<String>);
+        impl ast::VisitorMut for Keys<'_> {
+            type Break = ();
+            fn pre_visit_expr(&mut self, x: &mut ast::Expr) -> ControlFlow<()> {
+                let own = match &*x {
+                    ast::Expr::Identifier(i) => Some(i.clone()),
+                    ast::Expr::CompoundIdentifier(p) => p.last().cloned(),
+                    _ => None,
+                };
+                *x = match ((self.0)(x), own) {
+                    (Some(column), own) => ast::Expr::Identifier(own.filter(|i| crate::text::ident(i) == column).unwrap_or_else(|| ast::Ident::with_quote('"', column))),
+                    (None, Some(own)) => ast::Expr::Identifier(own),
+                    (None, None) => return ControlFlow::Continue(()),
+                };
+                ControlFlow::Continue(())
             }
-            ControlFlow::<()>::Continue(())
-        });
+        }
+        let _ = crate::walk::visit_mut(&mut e, &mut Keys(&|x| columns.iter().find(|(k, _)| same(k, x)).map(|(_, c)| c.clone())));
         failed.map_or(Ok(e), Err)
     };
     let mut out = vec![];
@@ -170,7 +192,8 @@ pub fn split(sql: &str, names: &[String], aggregates: &HashSet<String>, parts: b
     let qualify = s.qualify.as_ref().map(&mut finish_of).transpose()?;
     let mut order_by = q.order_by.clone();
     if let Some(ast::OrderBy { kind: ast::OrderByKind::Expressions(es), .. }) = &mut order_by {
-        for o in es.iter_mut() {
+        // (a name of the SELECT's list is that item: SQL's rule for ORDER BY)
+        for o in es.iter_mut().filter(|o| !matches!(&o.expr, ast::Expr::Identifier(i) if names.contains(&crate::text::ident(i)))) {
             o.expr = finish_of(&o.expr)?;
         }
     }
@@ -384,9 +407,6 @@ fn args(f: &ast::Function) -> Vec<ast::Expr> {
     }).collect()
 }
 
-/// An unquoted name as SQL means it (lower case); a quoted one as written.
-fn name(i: &ast::Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() } }
-
 fn alias(e: ast::Expr, n: &str) -> ast::SelectItem { ast::SelectItem::ExprWithAlias { expr: e, alias: ast::Ident::with_quote('"', n) } }
 
 fn number(n: &str) -> ast::Expr { ast::Expr::value(ast::Value::Number(n.into(), false)) }
@@ -526,7 +546,7 @@ mod tests {
         let aggregates: HashSet<String> = ["count", "sum", "min", "max", "avg", "stddev", "var_pop", "bool_and", "median"].map(String::from).into();
         let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
         let sums = Schema::new(vec![datafusion::arrow::datatypes::Field::new("__sum_1", datafusion::arrow::datatypes::DataType::Decimal128(20, 2), true)]);
-        split(sql, &names, &aggregates, false).unwrap().map(|s| (s.partial.clone(), s.finish(&sums, &[])))
+        split(sql, &names, &aggregates, false, &|_| None).unwrap().map(|s| (s.partial.clone(), s.finish(&sums, &[])))
     }
 
     #[test]
@@ -548,7 +568,7 @@ mod tests {
         // `CAST(s AS DOUBLE) / NULLIF(n, 0)` made it 13 / 2 / 8 / 2; `100 / avg(b)` 25, and `avg(a)::int` 6)
         let aggregates: HashSet<String> = ["count", "sum", "avg"].map(String::from).into();
         let names: Vec<String> = ["k", "r", "h", "i"].map(String::from).into();
-        let s = split("SELECT k, avg(a) / avg(b) AS r, 100 / avg(b) AS h, avg(a)::int + 1 AS i FROM t GROUP BY k", &names, &aggregates, false).unwrap().unwrap();
+        let s = split("SELECT k, avg(a) / avg(b) AS r, 100 / avg(b) AS h, avg(a)::int + 1 AS i FROM t GROUP BY k", &names, &aggregates, false, &|_| None).unwrap().unwrap();
         let ctx = datafusion::prelude::SessionContext::new();
         ctx.sql("CREATE TABLE t AS SELECT * FROM (VALUES (1, 4, 2), (1, 9, 6)) AS v(k, a, b)").await.unwrap().collect().await.unwrap();
         ctx.register_table(PARTIAL, ctx.sql(&s.partial).await.unwrap().into_view()).unwrap();
@@ -567,7 +587,7 @@ mod tests {
         let aggregates: HashSet<String> = ["count", "sum", "avg", "stddev", "var_pop"].map(String::from).into();
         let names: Vec<String> = ["k", "a", "r", "s", "v", "d"].map(String::from).into();
         let sql = "SELECT k, avg(i) AS a, avg(x) / avg(i) AS r, stddev(x) AS s, var_pop(i) AS v, avg(d) AS d FROM t GROUP BY k";
-        let s = split(sql, &names, &aggregates, true).unwrap().unwrap();
+        let s = split(sql, &names, &aggregates, true, &|_| None).unwrap().unwrap();
         assert!(s.parts, "{}", s.partial);
         assert_eq!(s.partial, "SELECT k AS \"k\", pondra_mean_parts(i) AS \"__mean_parts_1\", pondra_mean_parts(x) AS \"__mean_parts_2\", \
             pondra_var_parts(x) AS \"__var_parts_3\", pondra_var_parts(i) AS \"__var_parts_4\", pondra_mean_parts(d) AS \"__mean_parts_5\", count(*) AS \"__count\" FROM t GROUP BY 1");
@@ -586,18 +606,18 @@ mod tests {
         // it; hll_accumulate is kept as itself, merged by hll_combine)
         let aggregates: HashSet<String> = ["count", "approx_distinct", "hll_accumulate", "hll_combine"].map(String::from).into();
         let names: Vec<String> = ["k", "d", "f"].map(String::from).into();
-        let s = split("SELECT k, approx_distinct(x) AS d, approx_distinct(x) FILTER (WHERE x > 0) AS f FROM t GROUP BY k", &names, &aggregates, true).unwrap().unwrap();
+        let s = split("SELECT k, approx_distinct(x) AS d, approx_distinct(x) FILTER (WHERE x > 0) AS f FROM t GROUP BY k", &names, &aggregates, true, &|_| None).unwrap().unwrap();
         assert_eq!(s.partial, "SELECT k AS \"k\", hll_accumulate(x) AS \"__hll_combine_1\", hll_accumulate(x) FILTER (WHERE x > 0) AS \"__hll_combine_2\", count(*) AS \"__count\" FROM t GROUP BY 1");
         assert_eq!(s.finish(&Schema::empty(), &[]), "SELECT \"k\" AS \"k\", hll_estimate(\"__hll_combine_1\") AS \"d\", hll_estimate(\"__hll_combine_2\") AS \"f\" FROM __partial");
         assert_eq!(s.columns.iter().map(|(_, _, kind)| *kind).collect::<Vec<_>>(), ["hll_combine", "hll_combine", "count"]);
-        assert!(split("SELECT k, hll_accumulate(x) AS s, hll_combine(y) AS c FROM t GROUP BY k", &["k".into(), "s".into(), "c".into()], &aggregates, true).unwrap().is_none());
+        assert!(split("SELECT k, hll_accumulate(x) AS s, hll_combine(y) AS c FROM t GROUP BY k", &["k".into(), "s".into(), "c".into()], &aggregates, true, &|_| None).unwrap().is_none());
     }
 
     #[test]
     fn a_percentile_keeps_its_values_sketch() {
         // (S2-4: one sketch of a column answers each percentile asked of it, in either spelling; a FILTER is the sketch's own)
         let aggregates: HashSet<String> = ["count", "approx_percentile_cont", "approx_median", "approx_percentile_accumulate"].map(String::from).into();
-        let of = |sql: &str, names: &[&str]| split(sql, &names.iter().map(|n| n.to_string()).collect::<Vec<_>>(), &aggregates, true);
+        let of = |sql: &str, names: &[&str]| split(sql, &names.iter().map(|n| n.to_string()).collect::<Vec<_>>(), &aggregates, true, &|_| None);
         let s = of(
             "SELECT k, approx_percentile_cont(x, 0.9) AS a, approx_median(x) AS b, approx_percentile_cont(0.25) WITHIN GROUP (ORDER BY x) AS c, approx_percentile_cont(x, 0.5, 200) FILTER (WHERE x > 0) AS d FROM t GROUP BY k",
             &["k", "a", "b", "c", "d"],
@@ -645,14 +665,48 @@ mod tests {
     }
 
     #[test]
+    fn a_key_is_its_column_and_not_the_item_called_so() {
+        // (the FROM has these columns, in this order)
+        let place = |e: &ast::Expr| {
+            let of = match e {
+                ast::Expr::Identifier(i) => crate::text::ident(i),
+                ast::Expr::CompoundIdentifier(p) => crate::text::ident(p.last()?),
+                _ => return None,
+            };
+            ["v", "k", "t"].iter().position(|c| *c == of)
+        };
+        let of = |sql: &str, names: &[&str]| {
+            let aggregates: HashSet<String> = ["count", "sum"].map(String::from).into();
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            split(sql, &names, &aggregates, false, &place).unwrap().map(|s| (s.partial.clone(), s.finish(&Schema::empty(), &[])))
+        };
+        // two groups of one `v::int` stay two: the key `v` isn't the item called `v`
+        let (partial, finish) = of("SELECT v::int, sum(k) FROM b GROUP BY v::int, v", &["v", "sum(b.k)"]).unwrap();
+        assert_eq!(partial, "SELECT v::INT AS \"v\", v AS \"__key_1\", sum(k) AS \"__sum_1\", count(*) AS \"__count\" FROM b GROUP BY 1, 2");
+        assert_eq!(finish, "SELECT \"v\" AS \"v\", \"__sum_1\" AS \"sum(b.k)\" FROM __partial");
+        // an item over the key of another's name, a HAVING and an ORDER BY read the key
+        let (partial, finish) = of("SELECT upper(t) AS t, count(*) AS n FROM b GROUP BY b.t HAVING t > 'a' ORDER BY t, lower(t)", &["t", "n"]).unwrap();
+        assert_eq!(partial, "SELECT b.t AS \"__key_1\", count(*) AS \"__count\" FROM b GROUP BY 1");
+        assert_eq!(finish, "SELECT upper(\"__key_1\") AS \"t\", \"__count\" AS \"n\" FROM __partial WHERE \"__key_1\" > 'a' ORDER BY t, lower(\"__key_1\")");
+        // the whole of a key before a part of it
+        let (_, finish) = of("SELECT v * 2 AS v, v * 2 + 1 AS w, count(*) AS n FROM b GROUP BY v * 2", &["v", "w", "n"]).unwrap();
+        assert_eq!(finish, "SELECT \"v\" AS \"v\", \"v\" + 1 AS \"w\", \"__count\" AS \"n\" FROM __partial");
+        // an alias is a key's name where no column has it, and a column under another name is that column
+        assert!(of("SELECT date_trunc('day', v) AS day, count(*) AS n FROM b GROUP BY day", &["day", "n"]).is_none());
+        assert!(of("SELECT b.k AS key, count(*) AS n FROM b GROUP BY k", &["key", "n"]).is_none());
+        let (partial, _) = of("SELECT k AS v, count(*) AS n FROM b GROUP BY v, k", &["v", "n"]).unwrap();
+        assert_eq!(partial, "SELECT k AS \"v\", v AS \"__key_1\", count(*) AS \"__count\" FROM b GROUP BY 1, 2");
+    }
+
+    #[test]
     fn keys_not_selected_are_kept_and_others_refused() {
         let (partial, finish) = split_of("SELECT upper(region) AS r, count(*) AS n FROM t GROUP BY region", &["r", "n"]).unwrap();
         assert_eq!(partial, "SELECT region AS \"region\", count(*) AS \"__count\" FROM t GROUP BY 1");
         assert_eq!(finish, "SELECT upper(region) AS \"r\", \"__count\" AS \"n\" FROM __partial");
         let aggregates: HashSet<String> = ["count", "median"].map(String::from).into();
-        let e = split("SELECT k, median(x) AS m FROM t GROUP BY k", &["k".into(), "m".into()], &aggregates, true).err().unwrap().to_string();
+        let e = split("SELECT k, median(x) AS m FROM t GROUP BY k", &["k".into(), "m".into()], &aggregates, true, &|_| None).err().unwrap().to_string();
         assert!(e.contains("median() needs every row"), "{e}");
-        assert!(split("SELECT k, count(DISTINCT x) AS m, avg(x) FROM t GROUP BY k", &["k".into(), "m".into(), "a".into()], &aggregates, true).is_err());
+        assert!(split("SELECT k, count(DISTINCT x) AS m, avg(x) FROM t GROUP BY k", &["k".into(), "m".into(), "a".into()], &aggregates, true, &|_| None).is_err());
     }
 
     #[test]
