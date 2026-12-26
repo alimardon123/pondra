@@ -12,12 +12,12 @@
 //! after that, so the tables' DDL runs at once there (`in_the_way`), with what was kept before it, as all DDL did.
 use super::{at_once, leaves_names, writable, with_own, with_txn, Kept, NO_SESSION};
 use crate::ddl::Ddl;
-use crate::store::{json, table_key, Asks, Draft, Lake, Records};
+use crate::store::{json, table_key, Draft, Lake, Records};
 use crate::write::Stmt;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -36,7 +36,7 @@ pub struct Drafted {
     /// would take a later one's table away runs at once (`in_the_way`).
     left: BTreeMap<String, Option<String>>,
     /// The records they write, as the lake had each when the transaction first wrote it, by its hash (None: there was none):
-    /// what another session made or changed since isn't the object they were checked on (`Carried::same`).
+    /// what another session made or changed since isn't the object they were checked on (`Carried`).
     was: BTreeMap<String, Option<String>>,
 }
 
@@ -52,7 +52,7 @@ struct Asked {
 pub(super) struct Drafting {
     before: (Vec<Asked>, Records), // (the statements, and the records they wrote)
     after: (Vec<Asked>, Records),
-    asked: Asks, // the tables whose entries `after` read (`in_the_way`)
+    asked: BTreeSet<String>, // the tables' entries `after` named, and the prefix of all those it asked for (`in_the_way`)
     was: BTreeMap<String, Option<String>>, // `Drafted::was`
     seen: Arc<Draft>,        // what the transaction's statements read: the records of both
     counted: Arc<Counted>,
@@ -98,10 +98,10 @@ impl Drafting {
         carry_out(lake, &first, &before).await?;
         let after = Draft::of_session(&lake.cat, tables.clone(), Some(before.clone()));
         carry_out(lake, &then, &after).await?;
-        Ok(Some(Drafting::of(lake, (first, before.made()), (then, after.made()), after.asked(), &self.was, self.counted.clone()).await?))
+        Ok(Some(Drafting::of(lake, (first, before.made()), (then, after.made()), self.asked.clone(), &self.was, self.counted.clone()).await?))
     }
 
-    async fn of(lake: &Lake, before: (Vec<Asked>, Records), after: (Vec<Asked>, Records), asked: Asks, had: &BTreeMap<String, Option<String>>, counted: Arc<Counted>) -> Result<Drafting> {
+    async fn of(lake: &Lake, before: (Vec<Asked>, Records), after: (Vec<Asked>, Records), asked: BTreeSet<String>, had: &BTreeMap<String, Option<String>>, counted: Arc<Counted>) -> Result<Drafting> {
         let mut was = BTreeMap::new();
         for k in before.1.keys().chain(after.1.keys()) {
             let there = match had.get(k) {
@@ -123,6 +123,19 @@ fn given(d: &Ddl) -> Option<&String> {
     match d {
         Ddl::Unless { then, .. } => given(then),
         Ddl::CreateView { name, .. } | Ddl::RenameTable { to: name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+/// The prefix of the tables' entries that `d` asks something of, whichever tables there are: those of the schema it drops, and
+/// each for the type it drops or changes, by whose name a table made later may be of that type.
+fn every(d: &Ddl) -> Option<String> {
+    use crate::types::Change;
+    match d {
+        Ddl::Unless { then, .. } => every(then),
+        Ddl::DropSchema { name, .. } => Some(table_key(&format!("{name}."))),
+        Ddl::Type(Change::Create { .. }) => None,
+        Ddl::Type(_) => Some(table_key("")),
         _ => None,
     }
 }
@@ -237,7 +250,8 @@ pub(super) async fn keep(app: &crate::app::App, stmt: &Stmt, by: &crate::auth::P
     let ((mut before, mut after), mut reads, was) = had.map(|h| ((h.before.clone(), h.after.clone()), h.asked.clone(), h.was.clone())).unwrap_or_default();
     let side = match draft.leaned() || made.keys().any(|k| under.contains_key(k)) {
         true => {
-            reads.also(draft.asked());
+            reads.extend(draft.asked());
+            reads.extend(ds.iter().filter_map(every));
             &mut after
         }
         false => &mut before,
@@ -274,12 +288,13 @@ fn tables(k: &Kept) -> Records {
 /// Does a statement this transaction drafted, which COMMIT carries out after the tables' DDL, read the entry of a table that `stmt`
 /// drops, renames, makes, or takes a column of, or ask whether there is one? It would find another answer then.
 pub(super) async fn in_the_way(lake: &Lake, stmt: &Stmt) -> Result<bool> {
-    let Some(asked) = with_txn(|t| t.kept.drafted.as_ref().map(|d| d.asked.clone())).flatten().filter(|_| !leaves_names(stmt)) else { return Ok(false) };
+    let Some(asked) = with_txn(|t| t.kept.drafted.as_ref().map(|d| d.asked.clone())).flatten().filter(|a| !a.is_empty() && !leaves_names(stmt)) else { return Ok(false) };
     let mut names = names_given(lake, stmt).await?;
     for name in super::ddl_tables(stmt) {
         names.push(crate::ddl::resolve(lake, &name).await?.1);
     }
-    Ok(names.iter().any(|n| asked.has(&table_key(n))))
+    // (a prefix ends as no table's entry does: `t/`, `t/s.`)
+    Ok(names.iter().map(|n| table_key(n)).any(|k| asked.contains(&k) || asked.iter().any(|p| p.ends_with(['/', '.']) && k.starts_with(p.as_str()))))
 }
 
 /// `stmt` is to give a table or a view a name: the readers of a view that this transaction renamed from it stay on the name
@@ -311,7 +326,7 @@ impl Carried {
             }
         }
         carry_out(lake, &of.before, &draft).await?;
-        of.same(lake, &draft).await?;
+        alone(&draft)?;
         let before = Draft::new(&lake.cat, draft.made(), None);
         Ok(Carried { of, before })
     }
@@ -331,7 +346,13 @@ impl Carried {
         under.extend(entries.iter().map(|(n, m)| (table_key(n), Some(json(&**m).into()))));
         let after = Draft::new(&lake.cat, under, Some(self.before.clone()));
         carry_out(lake, &self.of.after, &after).await?;
-        self.of.same(lake, &after).await?;
+        alone(&after)?;
+        // (one another session made meanwhile, and a statement took for its own: `IF NOT EXISTS`, `OR REPLACE`. The rest refused it)
+        for (k, _) in self.of.was.iter().filter(|(_, was)| was.is_none()) {
+            if lake.cat.get_made(k).await?.is_some() {
+                return Err(meanwhile(k));
+            }
+        }
         let mut all = self.before.over().clone();
         all.extend(tables);
         all.extend(after.made());
@@ -345,18 +366,12 @@ impl Carried {
     }
 }
 
-impl Drafted {
-    /// Refuses what `draft` holds now that they were carried out, where it isn't what they wrote in the transaction: a record of
-    /// another kind (a type's new label, in the entry of a table that another session made of it), and one that another session made
-    /// meanwhile and a statement took for its own (`IF NOT EXISTS`, `OR REPLACE`). The rest was refused in its own words.
-    async fn same(&self, lake: &Lake, draft: &Draft) -> Result<()> {
-        for k in draft.made().keys() {
-            let made_since = self.was.get(k).is_some_and(Option::is_none) && lake.cat.get_made(k).await?.is_some();
-            if made_since || !WRITES.iter().any(|p| k.starts_with(p)) {
-                return Err(meanwhile(k));
-            }
-        }
-        Ok(())
+/// Refuses a `draft` of statements carried out that holds another kind's record than they may write: a type's new label, in the entry
+/// of a table that another session made of the type meanwhile.
+fn alone(draft: &Draft) -> Result<()> {
+    match draft.made().keys().find(|k| !WRITES.iter().any(|p| k.starts_with(p))) {
+        Some(k) => Err(meanwhile(k)),
+        None => Ok(()),
     }
 }
 

@@ -150,5 +150,5 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    prefix that says who may do what (`records::Rights`) is never drafted, as `rights_version` doesn't move with it. A statement whose reads
    leaned on the transaction's tables goes after their DDL, and one of those that would change what it read of the tables runs at once
    (`in_the_way`). A record it writes is the one it was checked on, else 40001 before anything is carried out (`Drafted::was`), and it
-   writes no other kind's there (`Drafted::same`). The transaction's hidden tables aren't found by it.
+   writes no other kind's there (`alone`). The transaction's hidden tables aren't found by it.
    `cargo test --lib a_transactions_other_ddl_is_its_own_until_commit what_a_transaction_drafts drafted_ddl_meets`.

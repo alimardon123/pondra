@@ -34,7 +34,7 @@ are neither used nor kept.
 - A statement that writes more than these records runs at once, with the notice, as before: a materialized view, a sequence, a task, grants, a
   label added to a type that a table uses, `DROP SCHEMA … CASCADE`, `CREATE OR REPLACE TABLE`.
 - So does a `DROP`, a rename or a dropped column of a table that a drafted statement of the "after" kind named: `CREATE TABLE a`, `CREATE VIEW v`
-  on it, `ALTER TABLE a RENAME TO b`. A statement that asked every table (`DROP TYPE`, `DROP SCHEMA`) named each, and those not made yet. What
+  on it, `ALTER TABLE a RENAME TO b`. A `DROP TYPE` or a type's change names every table, made or not yet, and a `DROP SCHEMA` those of its schema. What
   was kept before it then runs first, in its order.
 - So does any of these statements once the transaction renamed a table that views read, and no table of its own has the old name: the views follow
   the table as the `COMMIT` is carried out, and name none until then.

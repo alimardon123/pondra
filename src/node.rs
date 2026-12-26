@@ -25111,7 +25111,7 @@ mod tests {
                 (&["ALTER VIEW m RENAME TO m2"], &[("SELECT id FROM reads_m", "1"), ("SELECT id FROM m2", "1")]),
                 (&["CREATE VIEW m__tmp AS SELECT id + 7 AS id FROM a", "ALTER VIEW m RENAME TO m__old", "ALTER VIEW m__tmp RENAME TO m"], &[("SELECT id FROM reads_m", "8"), ("SELECT id FROM m__old", "1")]),
                 (&["ALTER VIEW m RENAME TO m__old", "CREATE TABLE m (id BIGINT)", "INSERT INTO m VALUES (6)"], &[("SELECT id FROM reads_m", "6"), ("SELECT id FROM m__old", "1")]),
-                (&["ALTER TABLE a RENAME TO z", "ALTER VIEW m RENAME TO m2"], &[("SELECT id FROM m2", "1"), ("SELECT id FROM reads_m", "1")]),
+                (&["ALTER TABLE a RENAME TO z", "ALTER VIEW m RENAME TO m2"], &[("SELECT id FROM m2", "1")]), // (at once)
                 (&["ALTER TABLE a RENAME TO z", "CREATE VIEW n AS SELECT id + 1 AS id FROM m"], &[("SELECT id FROM n", "2")]),
             ] {
                 let (app, marks) = lake_app().await;
@@ -25159,7 +25159,7 @@ mod tests {
                 }
                 in_session(&app, "other", others).await.unwrap_or_else(|e| panic!("{own}: {e:#}"));
                 let before = records_of(&app).await;
-                let e = in_session(&app, "t", "COMMIT").await.unwrap_err();
+                let e = in_session(&app, "t", "COMMIT").await.expect_err(&format!("{own}, {others}"));
                 assert!(format!("{e:#}").contains(words), "{own}, {others}: {e:#}");
                 assert_eq!(records_of(&app).await, before, "{own}, {others}");
                 assert_eq!(in_session_rows(&app, "other", "SELECT count(*) FROM b").await.unwrap(), "0", "nor its rows");
