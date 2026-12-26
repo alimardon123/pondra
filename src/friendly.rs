@@ -3778,7 +3778,7 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
 /// The items of a list written out in a statement, as an IN's: `ARRAY['a', 'b']`, `[1, 2]`, and what drivers send for an array,
 /// `'{1,2}'::int4[]`. None for one with a NULL in it, with nothing or with very many, and one of a type that reads its items by
 /// more than what they say (`'{…}'::uuid[]`).
-fn written_out(list: &Expr) -> Option<Vec<Expr>> {
+fn listed(list: &Expr) -> Option<Vec<Expr>> {
     let whole = |e: &Expr| {
         let e = match e { Expr::UnaryOp { op: UnaryOperator::Minus, expr } => expr, e => e };
         matches!(e, Expr::Value(v) if matches!(&v.value, Value::Number(n, _) if n.bytes().all(|b| b.is_ascii_digit())))
@@ -3787,7 +3787,7 @@ fn written_out(list: &Expr) -> Option<Vec<Expr>> {
     let said = |s: &str| crate::casts::list_literal(s).ok()?.into_iter().collect::<Option<Vec<_>>>();
     let quoted = |s: String| Expr::value(Value::SingleQuotedString(s));
     let items = match list {
-        Expr::Nested(inner) => written_out(inner)?,
+        Expr::Nested(inner) => listed(inner)?,
         Expr::Array(a) if a.elem.iter().all(whole) || a.elem.iter().all(text) => a.elem.clone(),
         Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => said(s)?.into_iter().map(quoted).collect(),
         Expr::Cast { expr, data_type: DataType::Array(ArrayElemTypeDef::SquareBracket(of, None)), format: None, .. } => {
@@ -3814,7 +3814,7 @@ fn written_out(list: &Expr) -> Option<Vec<Expr>> {
     (1..=200).contains(&items.len()).then_some(items)
 }
 
-/// `x = ANY(list)` and `x <> ALL(list)` over a list written out (`written_out`) as the IN and the NOT IN they are, which is planned
+/// `x = ANY(list)` and `x <> ALL(list)` over a list written out (`listed`) as the IN and the NOT IN they are, which is planned
 /// and looked up by its key as one. None for any other expression.
 fn as_an_in(e: &Expr) -> Option<Expr> {
     let (left, list, negated) = match e {
@@ -3822,7 +3822,7 @@ fn as_an_in(e: &Expr) -> Option<Expr> {
         Expr::AllOp { left, compare_op: BinaryOperator::NotEq, right } => (left, right, true),
         _ => return None,
     };
-    Some(Expr::InList { expr: left.clone(), list: written_out(list)?, negated })
+    Some(Expr::InList { expr: left.clone(), list: listed(list)?, negated })
 }
 
 /// Every such list in `s` as its IN (`as_an_in`): whether there was one. Ahead of what reads an IN's strings as the column they are
