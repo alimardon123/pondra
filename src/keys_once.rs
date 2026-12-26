@@ -445,7 +445,7 @@ mod tests {
         let text = |p: &Arc<dyn ExecutionPlan>| displayable(p.as_ref()).indent(true).to_string();
         assert_eq!(text(&again), text(&twice), "a plan that comes by a second time stays");
         // (a filter may tell a float's two zeros apart, which are one key to the set; a GROUP BY's groups are each key once as they come)
-        for sql in ["SELECT count(*) FROM a WHERE g IN (SELECT g FROM a GROUP BY g HAVING count(*) > 7)", "SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM a b WHERE b.g = a.g AND b.v <> a.v AND b.id < 90)"] {
+        for sql in ["SELECT count(*) FROM a WHERE g IN (SELECT g FROM a GROUP BY g HAVING count(*) > 7)", "SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM a b WHERE b.g = a.g AND (b.v <> a.v OR a.id = 3) AND b.id < 90)"] {
             let (plan, _) = plan_and_rows(&each, sql).await;
             assert!(!plan.contains("LeanExec: each ["), "{sql}: {plan}");
         }
