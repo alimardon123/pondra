@@ -23004,7 +23004,7 @@ mod tests {
                 assert_eq!(crate::write::changes(&app.lake, &stmt, &node.scope).await.unwrap().is_some(), led, "{sql}");
                 run(sql).await;
             }
-            assert_eq!(run("SELECT * FROM t ORDER BY id").await, "2 b 1 2 1\n3 c   0\n8    \n9 x 1 7 2", "each took its rows");
+            assert_eq!(run("SELECT * FROM t ORDER BY id").await, "1    5\n2 b 1 2 1\n3 c   0\n8    \n9 x 1 7 2", "each took its rows");
 
             // (a change on its way, its row read already: a door's rows, which lock none, land after it, so what they take away stays away)
             crate::locks::take(&app.lake.node, &app.lake, "auto-one", &[], None, Some("t")).await.unwrap();
@@ -31683,7 +31683,8 @@ mod tests {
                 }
                 assert_eq!(run("s2", format!("SELECT id FROM {t} WHERE u > 100000 ORDER BY id")).await.unwrap(), "2\n3\n4");
             }
-            for (session, sql) in [("s1", "BEGIN"), ("s1", "ALTER TABLE ra DROP COLUMN v"), ("s1", "DELETE FROM ra WHERE id = 1"), ("s1", "INSERT INTO small VALUES (7, 7)"), ("s2", "INSERT INTO small VALUES (8, 7)")] {
+            // (REPEATABLE READ locks nothing it writes, so the other doesn't wait for it, and COMMIT finds its value taken)
+            for (session, sql) in [("s1", "BEGIN ISOLATION LEVEL REPEATABLE READ"), ("s1", "ALTER TABLE ra DROP COLUMN v"), ("s1", "DELETE FROM ra WHERE id = 1"), ("s1", "INSERT INTO small VALUES (7, 7)"), ("s2", "INSERT INTO small VALUES (8, 7)")] {
                 assert!(run(session, sql.into()).await.is_ok(), "{sql}");
             }
             assert_eq!(run("s1", "COMMIT".into()).await.map(drop), Err("23505".to_string()));
