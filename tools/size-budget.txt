@@ -121,3 +121,8 @@ linux-x64-release 388600000 114700000
 # grow into: 133.6 MB on 12-24 (56.8 to download) where the same code without a profile was 154.1 (61.5), and this is halfway,
 # so a program over it was not matched by its profile (build.yml says it for a release, and fails a change to tools/pgo/).
 linux-x64-profiled 144000000 59200000
+# The same for the others built from it (ADR-133), thin: linux-arm64's was 127.5 MB (56.3 to download), and 138.4 without the
+# profile, so this is halfway. macOS's were 128.3 and 137.7 MB, and their lines stand as far above.
+linux-arm64-profiled 133000000 58600000
+macos-arm64-profiled 134000000 59000000
+macos-x64-profiled 143500000 62000000
