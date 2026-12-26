@@ -2550,7 +2550,7 @@ fn physical_cond(e: &Arc<dyn PhysicalExpr>) -> Cond<usize> {
         let within = Cond::Within(c, l.list().len());
         return if l.negated() { Cond::Not(vec![within]) } else { within };
     }
-    if e.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>().is_some_and(|f| f.name() == STANDS) {
+    if stands(e) {
         return Cond::Nearly;
     }
     match e.downcast_ref::<NotExpr>() {
@@ -2562,6 +2562,9 @@ fn physical_cond(e: &Arc<dyn PhysicalExpr>) -> Cond<usize> {
 /// The function that leaves a changed table's old rows out of a read (`old_rows.rs`): a few of its rows, or a purge would
 /// have rewritten its files.
 pub(crate) const STANDS: &str = "stands";
+
+/// Is this condition that function's?
+pub(crate) fn stands(e: &Arc<dyn PhysicalExpr>) -> bool { e.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>().is_some_and(|f| f.name() == STANDS) }
 
 /// A global `min` / `max` hands the scans a filter of the rows that could still change its answer
 /// (DataFusion's `a < least so far OR b > greatest so far`), and the scans skip row groups and hot
