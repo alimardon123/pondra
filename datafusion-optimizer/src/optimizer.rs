@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! [`Optimizer`] and [`OptimizerRule`]
 
@@ -613,6 +614,9 @@ impl Optimizer {
 
         let starting_schema = Arc::clone(new_plan.schema());
 
+        // The rules that left the plan alone and saw it as it is now: they would again
+        let mut settled = vec![false; self.rules.len()];
+
         let mut i = 0;
         while i < options.optimizer.max_passes {
             log_plan(&format!("Optimizer input (pass {i})"), &new_plan);
@@ -623,7 +627,12 @@ impl Optimizer {
             // change.
             let mut has_subqueries = plan_has_subqueries(&new_plan);
 
-            for rule in &self.rules {
+            for (n, rule) in self.rules.iter().enumerate() {
+                if settled[n] {
+                    observer(&new_plan, rule.as_ref());
+                    continue;
+                }
+
                 // If skipping failed rules, copy plan before attempting to rewrite
                 // as rewriting is destructive
                 let prev_plan = options
@@ -632,6 +641,8 @@ impl Optimizer {
                     .then(|| new_plan.clone());
 
                 let starting_schema = Arc::clone(new_plan.schema());
+                #[cfg(debug_assertions)]
+                let before = LogicalPlanSignature::new(&new_plan);
 
                 let result = match rule.apply_order() {
                     // optimizer handles recursion
@@ -701,9 +712,18 @@ impl Optimizer {
                         new_plan = data;
                         observer(&new_plan, rule.as_ref());
                         if transformed {
+                            settled.fill(false);
                             has_subqueries = plan_has_subqueries(&new_plan);
                             log_plan(rule.name(), &new_plan);
                         } else {
+                            // `settled` rests on this
+                            #[cfg(debug_assertions)]
+                            assert!(
+                                before == LogicalPlanSignature::new(&new_plan),
+                                "'{}' changed the plan and said that it had not",
+                                rule.name()
+                            );
+                            settled[n] = true;
                             debug!(
                                 "Plan unchanged by optimizer rule '{}' (pass {})",
                                 rule.name(),
@@ -736,8 +756,8 @@ impl Optimizer {
             log_plan(&format!("Optimized plan (pass {i})"), &new_plan);
 
             // HashSet::insert returns, whether the value was newly inserted.
-            let plan_is_fresh =
-                previous_plans.insert(LogicalPlanSignature::new(&new_plan));
+            let plan_is_fresh = !settled.iter().all(|settled| *settled)
+                && previous_plans.insert(LogicalPlanSignature::new(&new_plan));
             if !plan_is_fresh {
                 // plan did not change, so no need to continue trying to optimize
                 debug!("optimizer pass {i} did not make changes");
@@ -783,7 +803,7 @@ fn assert_valid_optimization(
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use datafusion_common::tree_node::Transformed;
+    use datafusion_common::tree_node::{Transformed, TreeNode};
     use datafusion_common::{
         Column, DFSchema, DFSchemaRef, DataFusionError, Result, assert_contains, plan_err,
     };
@@ -957,6 +977,41 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_rule_is_asked_again_only_of_a_plan_it_has_not_seen() -> Result<()> {
+        // `shorten` takes one of a projection's columns away until one is left; `look` changes
+        // nothing. Each is asked again after a change, and neither once both had nothing to do.
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let rule = |name, least| -> Arc<dyn OptimizerRule + Send + Sync> {
+            let asked = Arc::clone(&asked);
+            Arc::new(ShortenRule { name, least, asked })
+        };
+        let opt = Optimizer::with_rules(vec![
+            rule("look", usize::MAX),
+            rule("shorten", 1),
+            rule("look too", usize::MAX),
+        ]);
+        let plan = LogicalPlanBuilder::empty(false)
+            .project([lit(1), lit(2), lit(3)])?
+            .project([lit(100)])? // to not trigger changed schema error
+            .build()?;
+        let observed = Mutex::new(0);
+        let config = OptimizerContext::new().with_max_passes(16);
+        let plan = opt.optimize(plan, &config, |_, _| *observed.lock().unwrap() += 1)?;
+
+        assert_eq!(plan.inputs()[0].expressions().len(), 1);
+        let passes: [&[&str]; 4] = [
+            &["look", "shorten", "look too"],
+            &["look", "shorten", "look too"],
+            &["look", "shorten"],
+            &[],
+        ];
+        assert_eq!(*asked.lock().unwrap(), passes.concat());
+        // Whoever watches hears of every rule in each pass
+        assert_eq!(*observed.lock().unwrap(), 3 * 3);
+        Ok(())
+    }
+
     fn add_metadata_to_fields(schema: &DFSchema) -> DFSchemaRef {
         let new_fields = schema
             .iter()
@@ -1053,6 +1108,41 @@ mod tests {
             Ok(Transformed::yes(LogicalPlan::Projection(
                 Projection::try_new(vec![expr], Arc::clone(&projection.input))?,
             )))
+        }
+    }
+
+    /// Takes one column away from a projection of more than `least`, and writes down each time
+    /// it is asked.
+    #[derive(Debug)]
+    struct ShortenRule {
+        name: &'static str,
+        least: usize,
+        asked: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl OptimizerRule for ShortenRule {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn supports_rewrite(&self) -> bool {
+            true
+        }
+
+        fn rewrite(
+            &self,
+            plan: LogicalPlan,
+            _config: &dyn OptimizerConfig,
+        ) -> Result<Transformed<LogicalPlan>> {
+            self.asked.lock().unwrap().push(self.name);
+            plan.map_children(|child| match child {
+                LogicalPlan::Projection(p) if p.expr.len() > self.least => {
+                    let expr = p.expr[1..].to_vec();
+                    let p = Projection::try_new(expr, Arc::clone(&p.input))?;
+                    Ok(Transformed::yes(LogicalPlan::Projection(p)))
+                }
+                child => Ok(Transformed::no(child)),
+            })
         }
     }
 

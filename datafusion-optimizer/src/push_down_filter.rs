@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! [`PushDownFilter`] applies filters as early as possible
 
@@ -846,7 +847,9 @@ impl OptimizerRule for PushDownFilter {
                 };
 
                 child_filter.predicate = new_predicate;
-                self.rewrite(LogicalPlan::Filter(child_filter), config)
+                let mut one = self.rewrite(LogicalPlan::Filter(child_filter), config)?;
+                one.transformed = true;
+                Ok(one)
             }
             LogicalPlan::Repartition(mut repartition) => {
                 filter.input = repartition.input;
