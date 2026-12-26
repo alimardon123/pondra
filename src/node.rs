@@ -18188,6 +18188,44 @@ mod tests {
         .await
     }
 
+    /// COPY INTO of a JSON file fills a column with a DEFAULT by a key its first rows don't have: the rows with the key take its value, of
+    /// any type, and the others the DEFAULT, for one file and for several read together. The value was dropped without a word.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_late_json_key_fills_a_column_with_a_default() {
+        crate::ext::scope(true, async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| { let (app, node) = (&app, &node); async move { run_sql(app, node, &sql).await.unwrap() } };
+            let at = std::env::temp_dir().join(format!("pondra-late-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&at).unwrap();
+            let last = r#"{"id": 1500, "n": 5, "Day": "2 Jan 2024", "u": "6b1e9a3e-1111-4222-8333-444455556666", "s": 77, "t": "x", "e": 1.25, "f": true, "z": "2024-01-02 03:04:05+02", "l": [1, 2]}"#;
+            let rows: Vec<String> = (0..1500).map(|i| format!("{{\"id\": {i}}}")).chain([last.to_string()]).collect();
+            for f in ["a", "b", "c"] {
+                std::fs::write(at.join(format!("{f}.json")), rows.join("\n")).unwrap();
+            }
+            run("CREATE SEQUENCE sq START 1000".into()).await;
+            for (table, from) in [("one", "a.json"), ("several", "*.json")] {
+                run(format!("CREATE TABLE {table} (id BIGINT, n INT DEFAULT 7, \"Day\" DATE DEFAULT '2020-02-02', u UUID DEFAULT gen_random_uuid(), s BIGINT DEFAULT nextval('sq'), t VARCHAR DEFAULT 'none', \
+                     e DECIMAL(9, 2) DEFAULT 1.5, f BOOLEAN DEFAULT false, z TIMESTAMPTZ DEFAULT '2020-02-02 00:00:00', l BIGINT[] DEFAULT ARRAY[9], own BIGINT GENERATED ALWAYS AS IDENTITY)")).await;
+                run(format!("COPY INTO {table} FROM '{}/{from}'", at.display())).await;
+                let files = if table == "one" { 1 } else { 3 };
+                let got = run(format!("SELECT DISTINCT n, \"Day\", s, t, e, f, z, l FROM {table} WHERE id = 1500")).await;
+                assert_eq!(got, "5 2024-01-02 77 x 1.25 true 2024-01-02 01:04:05+00 [1, 2]", "{table}: the late row");
+                assert_eq!(run(format!("SELECT count(*), min(u), max(u) FROM {table} WHERE id = 1500")).await, format!("{files} 6b1e9a3e-1111-4222-8333-444455556666 6b1e9a3e-1111-4222-8333-444455556666"));
+                let others = run(format!("SELECT DISTINCT n, \"Day\", t, e, f, z, l FROM {table} WHERE id < 1500")).await;
+                assert_eq!(others, "7 2020-02-02 none 1.50 false 2020-02-02 00:00:00+00 [9]", "{table}: the rest");
+                let each = run(format!("SELECT count(*), count(DISTINCT u), count(DISTINCT s), count(DISTINCT own) FROM {table}")).await;
+                assert_eq!(each, format!("{} {} {} {}", 1501 * files, 1500 * files + 1, 1500 * files + 1, 1501 * files), "{table}: a default is worked out for each row");
+            }
+            // (no key of the table in its first rows, and each column has a DEFAULT: its rows were refused)
+            std::fs::write(at.join("d.json"), format!("{}{{\"n\": 3}}\n", "{}\n".repeat(1200))).unwrap();
+            run("CREATE TABLE bare (n INT DEFAULT 7)".into()).await;
+            run(format!("COPY INTO bare FROM '{}/d.json'", at.display())).await;
+            assert_eq!(run("SELECT count(*), sum(n) FROM bare".into()).await, format!("1201 {}", 1200 * 7 + 3));
+            std::fs::remove_dir_all(&at).ok();
+        }).await
+    }
+
     /// A bulk INSERT … SELECT's rows (`write::write_rows`, which COPY INTO and a member's share of a spread INSERT write through
     /// too) are shaped as every other write's (`rules::shape`, step 9 piece 2d-ii): by position into the table's live columns,
     /// a renamed one's and one added after a drop (stored `a~2`) too, the columns left out taking their DEFAULT, cast as an

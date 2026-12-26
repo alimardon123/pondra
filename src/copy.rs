@@ -659,9 +659,23 @@ struct Reading {
     given: Vec<(String, DataType)>,
     names: Vec<String>,
     types: Vec<(String, String)>,
+    /// The late keys of columns with a DEFAULT, each with what its rows take: its value, or the DEFAULT where it has none.
+    late: Vec<(String, String)>,
 }
 
 impl Reading {
+    /// The query that reads `files` this way.
+    fn query(&self, format: &str, files: &[&str], reader: &BTreeMap<String, String>) -> String {
+        let query = reader_query(format, files, reader, &self.types);
+        match self.late.is_empty() {
+            true => query,
+            false => {
+                let late: Vec<String> = self.late.iter().map(|(c, given)| format!("{given} AS {}", crate::text::quoted(c))).collect();
+                query.replacen("SELECT *", &format!("SELECT * REPLACE ({})", late.join(", ")), 1)
+            }
+        }
+    }
+
     /// Its columns, each with the type it is read as (`typed_columns`, `json_columns`: a text, or its table column's).
     fn read(&self, table_types: &BTreeMap<String, String>) -> Option<Vec<(&str, DataType)>> {
         self.given.iter().zip(&self.names).map(|((c, inferred), name)| Some((c.as_str(), match self.types.iter().find(|(n, _)| n == c) {
@@ -683,30 +697,31 @@ impl Loading<'_> {
 
     /// How `p`, whose reader gives `given`, is read. A CSV's columns and a JSON file's keys are read as the table's types, so the file is
     /// read again with them (none for a CSV when all_varchar reads every column as text already). A JSON key the sample didn't show is
-    /// named too. `beside` other files (`together`): each of a CSV's columns is told its type, whatever its own sample gave it, and a time
+    /// named too, and one of a column with a DEFAULT gives way to it in the rows without it (`late`). `beside` other files (`together`): each of a CSV's columns is told its type, whatever its own sample gave it, and a time
     /// is read as text, so files with the same header are read the same way.
     fn reading(&self, p: &Piece, given: Vec<(String, DataType)>, beside: bool) -> Result<Reading> {
         let mut names = columns_of(&self.app.lake, &given, self.positional, &self.cols, self.table, &p.url)?;
+        let mut late = vec![];
         let types = match &p.reader {
             Some((format, reader)) if format == "csv" && !reader.get("all_varchar").is_some_and(|v| v != "false") => {
                 let sampled = |t: &DataType| if beside { DataType::Null } else { t.clone() };
                 typed_columns(&given.iter().map(|(c, t)| (c.clone(), sampled(t))).collect::<Vec<_>>(), &names, &self.table_types, crate::set::clock().is_some())
             }
-            Some((format, _)) if format == "json" => json_columns(&given, &mut names, &self.cols, &self.meta, &self.table_types),
+            Some((format, _)) if format == "json" => json_columns(&given, &mut names, &mut late, &self.cols, &self.meta, &self.table_types),
             _ => vec![],
         };
-        Ok(Reading { names, types, given })
+        Ok(Reading { names, types, late, given })
     }
 
     /// `p`'s rows as one bulk INSERT, and its answer: None when it was loaded meanwhile.
     async fn alone(&self, p: &Piece) -> Result<Option<serde_json::Value>> {
         let (app, lake, table, scope) = (self.app, &self.app.lake, self.table, &self.by.scope);
         let df = crate::engine::sql(&crate::query::session_for(lake, &p.query, "", None, scope).await?, &p.query).await?;
-        let Reading { names, types, given } = self.reading(p, df.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect(), false)?;
-        if names.is_empty() {
+        let read = self.reading(p, df.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect(), false)?;
+        if read.names.is_empty() {
             // (a file with no rows: an empty one, or a CSV of blank lines, which can't be counted, reads no columns; nothing is written or
             // recorded for it. A JSON file whose first rows are all `{}` has rows, though none names a column yet: it goes on with the
-            // table's that have no DEFAULT. Where there are none, or a query reads the file, its rows are refused, never left out)
+            // table's. Where a query reads the file, its rows are refused, never left out)
             let rows = match &p.reader {
                 Some((format, _)) if format == "csv" => 0,
                 _ => df.count().await?,
@@ -715,11 +730,12 @@ impl Loading<'_> {
             ensure!(rows == 0, crate::codes::coded("22P02", format!("{file} has {rows} rows, and the first of them name no column of {table}: name its columns, INSERT INTO {table} (…) SELECT … FROM read_json('…', columns => {{…}})")));
             return Ok(Some(self.answer(p, 0)));
         }
-        let decimals: Vec<usize> = given.iter().enumerate().filter(|(_, (c, _))| types.iter().any(|(n, t)| n == c && t.starts_with("DECIMAL"))).map(|(i, _)| i).collect();
+        let decimals: Vec<usize> = read.given.iter().enumerate().filter(|(_, (c, _))| read.types.iter().any(|(n, t)| n == c && t.starts_with("DECIMAL"))).map(|(i, _)| i).collect();
         let query = match &p.reader {
-            Some((format, reader)) if !types.is_empty() => crate::routines::expand(lake, &reader_query(format, &[&p.url], reader, &types), scope).await?,
+            Some((format, reader)) if !read.types.is_empty() => crate::routines::expand(lake, &read.query(format, &[&p.url], reader), scope).await?,
             _ => p.query.clone(),
         };
+        let Reading { names, types, given, .. } = read;
         // (the columns whose texts INSERT's cast reads, each with its table column's type)
         let texts: Vec<(usize, DataType)> = given.iter().zip(&names).enumerate().filter_map(|(i, ((c, inferred), name))| {
             let text = types.iter().find(|(n, _)| n == c).map_or(inferred.is_string(), |(_, t)| t == "VARCHAR");
@@ -807,7 +823,7 @@ impl Loading<'_> {
         let urls: Vec<&str> = files.iter().map(|p| p.url.as_str()).collect();
         // (their listing is each one's, so their store isn't asked again)
         crate::ext::keep(&files_of(&crate::routines::expand(lake, &reader_query(format, &urls, reader, &[]), scope).await?)?, &alike.entry);
-        let query = crate::routines::expand(lake, &reader_query(format, &urls, reader, &alike.read.types), scope).await?;
+        let query = crate::routines::expand(lake, &alike.read.query(format, &urls, reader), scope).await?;
         let loads: Vec<(String, String)> = files.iter().map(|p| (p.url.clone(), self.job(p))).collect();
         let each = crate::log::placed_as(self.placed(), crate::write::load_together(self.app, self.table, &self.name, alike.read.names, query, &loads, self.by)).await?;
         ensure!(each.len() == files.len(), "a file's rows not counted");
@@ -972,12 +988,19 @@ fn json_as(table_type: &str, inferred: Option<&DataType>) -> Option<String> {
 }
 
 /// The columns a JSON file is read with (`read_json`'s `types`): the sample's keys as `json_as` has them, and each column of the table that the
-/// sample didn't show, which `names`, the INSERT's columns, gets too. Not one with a DEFAULT or an identity: named, it would be NULL in every row without the key.
-fn json_columns(given: &[(String, DataType)], names: &mut Vec<String>, cols: &[String], meta: &TableMeta, table_types: &BTreeMap<String, String>) -> Vec<(String, String)> {
+/// sample didn't show, which `names`, the INSERT's columns, gets too; one with a DEFAULT, or an identity that takes a value, gives it to
+/// each row without the key (`late`). An identity that always counts is left out: its numbers are its own.
+fn json_columns(given: &[(String, DataType)], names: &mut Vec<String>, late: &mut Vec<(String, String)>, cols: &[String], meta: &TableMeta, table_types: &BTreeMap<String, String>) -> Vec<(String, String)> {
     let mut types: Vec<(String, String)> = given.iter().filter_map(|(c, inferred)| Some((c.clone(), json_as(table_types.get(c)?, Some(inferred))?))).collect();
-    let plain = |c: &String| meta.list().columns.iter().any(|m| !m.dropped && m.name == *c && m.default.is_none() && m.identity.is_none());
-    for c in cols.iter().filter(|c| !given.iter().any(|(g, _)| g == *c) && plain(*c)) {
-        if let Some(t) = table_types.get(c).and_then(|t| json_as(t, None)) {
+    let takes = |c: &String| meta.list().columns.iter().any(|m| !m.dropped && m.name == *c && !m.identity.as_ref().is_some_and(|i| i.always));
+    for c in cols.iter().filter(|c| !given.iter().any(|(g, _)| g == *c) && takes(*c)) {
+        let Some(table_type) = table_types.get(c) else { continue };
+        if let Some(t) = json_as(table_type, None) {
+            if let Some(default) = crate::rules::rows::default_sql(meta, c) {
+                let text = t == "VARCHAR" && !crate::answer::dtype(table_type).is_ok_and(|t| t.is_string());
+                let value = if text { format!("CAST({} AS {})", crate::text::quoted(c), crate::answer::cast_named(table_type)) } else { crate::text::quoted(c) };
+                late.push((c.clone(), format!("COALESCE({value}, {default})")));
+            }
             types.push((c.clone(), t)); // (after the others: `read_json` gives the keys it adds in this order, last)
             names.push(c.clone());
         }
