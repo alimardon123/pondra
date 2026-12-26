@@ -2055,15 +2055,12 @@ fn marked(e: Expr, input: &mut LogicalPlan, config: &dyn OptimizerConfig) -> Res
 fn filter_marked(f: &Filter, config: &dyn OptimizerConfig) -> Result<Option<LogicalPlan>> {
     let terms = split_conjunction(&f.predicate);
     // (a whole term is a semi or an anti join of DataFusion's. Not a constant's, `1 NOT IN (SELECT y …)`: the anti join's only
-    // condition is then the subquery's own, `y = 1`, which filters it before the join can see a NULL among its rows. Nor a NOT
-    // IN that reads the outer row, whole once `OR 1 = 2` is folded: that anti join heeds a NULL by one key alone, all rows')
-    let joined = |e: &Expr, not: bool| match e {
-        Expr::InSubquery(x) if x.subquery.outer_ref_columns.is_empty() => x.expr.any_column_refs(),
-        Expr::InSubquery(x) => x.negated == not,
+    // condition is then the subquery's own, `y = 1`, which filters it before the join can see a NULL among its rows)
+    let whole = |e: &Expr| match e {
+        Expr::InSubquery(x) => !x.subquery.outer_ref_columns.is_empty() || x.expr.any_column_refs(),
         _ => false,
     };
-    let whole = |e: &Expr| if let Expr::Not(e) = e { joined(e, true) } else { joined(e, false) };
-    let tells = |e: &Expr| !whole(e) && nulls_tell(e);
+    let tells = |e: &Expr| !(whole(e) || matches!(e, Expr::Not(e) if whole(e))) && nulls_tell(e);
     if !terms.iter().any(|e| tells(e)) {
         return Ok(None);
     }
@@ -2327,6 +2324,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(rules.iter().position(|r| r.name() == "FilterPushdown(Post)").unwrap_or(rules.len()), looked(Arc::new(crate::idle_keys::IdleKeys))); // (after `KeysBelow`, before the filters come down: a join whose build keys filter nothing gets a filter that holds nothing)
     rules.insert(post, looked(Arc::new(crate::reuse::Reuse))); // (before the joins' dynamic filters come down, which a held copy takes none of: `reuse::keyed`)
     rules.push(looked(Arc::new(crate::kept_keys::KeysInScan::default()))); // (last: nothing after it moves a join or a scan)
+    rules.push(looked(Arc::new(crate::keys_first::KeysFirst::default()))); // (as it, and for scans of files: the filters are in them)
+    rules.push(looked(Arc::new(crate::best_pages::BestPages))); // (after it: a scan it reads another way is left as it is)
     rules.push(looked(Arc::new(crate::reuse::Onces))); // (last of all: a WITH query held for its uses is no other rule's to change)
     rules
 }
