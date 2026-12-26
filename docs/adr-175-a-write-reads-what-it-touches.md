@@ -1,4 +1,4 @@
-# ADR-173: a view's change reads its tables where the change touches them
+# ADR-175: a view's change reads its tables where the change touches them
 
 **Date:** 2026-12-26 · **Status:** accepted, built · **Builds on:** ADR-120 and ADR-164 (first rows kept from the change), invariant 540 (a join's keys looked up in the scan)
 

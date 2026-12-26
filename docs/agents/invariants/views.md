@@ -236,6 +236,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 618. **A window kept once is changed by the joined tables' writes until it is kept, and never after** (`once`, `View::looks_up` on `{v}$open`, ADR-170):
    each group a write came too late for counts one late row (`late_groups`). Only the first table's time says when a group is over; another
    table's is refused by name. `windows_kept_once_take_the_writes_to_the_tables_they_join`.
-649. **A view's DISTINCT ON is kept as a window only where the planner reads both alike** (`views::first_said`, `top::same_first`, ADR-173): one input,
+652. **A view's DISTINCT ON is kept as a window only where the planner reads both alike** (`views::first_said`, `top::same_first`, ADR-173): one input,
    the same columns, keys and order, by the two plans and not by their words. Under a LIMIT, a GROUP BY or a join it stays a DISTINCT ON.
    `a_distinct_on_is_each_keys_first_row`, `first_rows_through_joins_are_kept_from_what_came`.

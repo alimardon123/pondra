@@ -136,6 +136,24 @@ user  n  mean  spread
 ann   3  3.0   1.632993161855452
 ```
 
+### A view's days are UTC's
+
+A materialized view holds the same rows for everybody, so it works in UTC, whatever time zone the session that makes or
+reads it is in. The day, the hour or the text of a `TIMESTAMPTZ` in it is UTC's. For the days of one place, name the place:
+
+```sql
+-- Page visits, each with its moment
+CREATE TABLE visits (page TEXT, at TIMESTAMPTZ);
+
+-- Visits a day, by Tokyo's days
+CREATE MATERIALIZED VIEW visits_tokyo AS
+  SELECT (at AT TIME ZONE 'Asia/Tokyo')::DATE AS day, count(*) AS n
+  FROM visits
+  GROUP BY 1;
+```
+
+`CREATE` says so in a notice where the query goes by a time zone and the session's isn't UTC.
+
 ### Queries read a view in place of its table
 
 A query that aggregates a table can read a grouped view of it instead, when the view answers it: the query's groups
