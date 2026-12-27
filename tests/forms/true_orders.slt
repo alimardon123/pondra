@@ -1,5 +1,6 @@
 # Rows come in the order asked for where a step of the plan said too much of them: an outer join of the columns it fills
-# with NULLs, a join of two sides in order, and GROUPING SETS (`true_orders.rs`). The answers are Postgres 16's; of a ROLLUP
+# with NULLs, a join of two sides in order, GROUPING SETS, a label of each branch of a UNION ALL, and partitions merged by
+# one of their orders (`true_orders.rs`). The answers are Postgres 16's; of a ROLLUP
 # of two equal columns DuckDB's, since Postgres 16 itself sorts by one of the two only.
 
 statement ok
@@ -196,3 +197,99 @@ NULL
 NULL
 NULL
 
+# Each branch of a UNION ALL writes a label, and the first rows by the label and a number are asked for: the least number of
+# one branch cuts off none of another's.
+statement ok
+CREATE TABLE to_east (id INT, amount INT)
+
+statement ok
+INSERT INTO to_east SELECT v, 500000 + v FROM generate_series(1, 20000) AS t(v)
+
+statement ok
+CREATE TABLE to_west (id INT, amount INT)
+
+statement ok
+INSERT INTO to_west SELECT v, v FROM generate_series(1, 20000) AS t(v)
+
+query II
+SELECT 2 AS r, amount FROM to_west UNION ALL SELECT 1, amount FROM to_east ORDER BY r, amount LIMIT 3
+----
+1 500001
+1 500002
+1 500003
+
+query TII
+SELECT region, id, amount FROM (SELECT 'west' AS region, id, amount FROM to_west UNION ALL SELECT 'east', id, amount FROM to_east) q ORDER BY region DESC, amount DESC LIMIT 3 OFFSET 19999
+----
+west 1 1
+east 20000 520000
+east 19999 519999
+
+query TI
+SELECT region, count(*) AS n FROM (SELECT * FROM (SELECT 'west' AS region, amount FROM to_west UNION ALL SELECT 'east', amount FROM to_east) q ORDER BY region, amount LIMIT 20001) c GROUP BY region ORDER BY region
+----
+east 20000
+west 1
+
+query TI
+SELECT DISTINCT ON (region) region, amount FROM (SELECT 'west' AS region, amount FROM to_west UNION ALL SELECT 'east', amount FROM to_east) q ORDER BY region, amount
+----
+east 500001
+west 1
+
+query TI
+SELECT region, amount FROM (SELECT region, amount, row_number() OVER (PARTITION BY region ORDER BY amount) AS n FROM (SELECT 'west' AS region, amount FROM to_west UNION ALL SELECT 'east', amount FROM to_east) q) c WHERE n <= 2 ORDER BY region, amount
+----
+east 500001
+east 500002
+west 1
+west 2
+
+# Windows by two orders over such a union: the second is no order of the first one's rows.
+query TIIR
+SELECT region, x, row_number() OVER (ORDER BY region, x) AS n, sum(x) OVER (ORDER BY x, region) AS s FROM (SELECT 'west' AS region, x FROM (VALUES (1), (2), (3)) AS t(x) UNION ALL SELECT 'east', x FROM (VALUES (8), (9)) AS t(x)) q ORDER BY n
+----
+east 8 1 14
+east 9 2 23
+west 1 3 1
+west 2 4 3
+west 3 5 6
+
+# Branches that each come in two orders, by a number and by its rank, or by two columns, and are merged by one.
+query II
+SELECT x, rn FROM (SELECT x, rn FROM (SELECT x, row_number() OVER (ORDER BY x) AS rn FROM (VALUES (10), (20), (30)) AS t(x) UNION ALL SELECT x, row_number() OVER (ORDER BY x) FROM (VALUES (1), (2), (25), (40)) AS t(x)) u ORDER BY x LIMIT 100) q ORDER BY rn, x
+----
+1 1
+10 1
+2 2
+20 2
+25 3
+30 3
+40 4
+
+query III
+SELECT x, rn, count(*) OVER (ORDER BY rn) AS c FROM (SELECT x, row_number() OVER (ORDER BY x) AS rn FROM (VALUES (10), (20), (30)) AS t(x) UNION ALL SELECT x, row_number() OVER (ORDER BY x) FROM (VALUES (1), (2), (25), (40)) AS t(x)) u ORDER BY row_number() OVER (ORDER BY x)
+----
+1 1 2
+2 2 4
+10 1 2
+20 2 4
+25 3 6
+30 3 6
+40 4 7
+
+query II
+SELECT y, x FROM (SELECT y, x FROM (SELECT * FROM (SELECT * FROM (VALUES (1, 5), (1, 9), (2, 7)) AS t(y, x) ORDER BY y, x LIMIT 9) a UNION ALL SELECT * FROM (SELECT * FROM (VALUES (1, 2), (1, 7), (2, 1)) AS t(y, x) ORDER BY y, x LIMIT 9) b) u ORDER BY y LIMIT 100) q ORDER BY y, x
+----
+1 2
+1 5
+1 7
+1 9
+2 1
+2 7
+
+statement ok
+DROP TABLE to_east
+
+statement ok
+DROP TABLE to_west

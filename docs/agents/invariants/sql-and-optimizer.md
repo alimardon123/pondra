@@ -314,7 +314,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the sorts are placed (after is too late: a top-N whose sort looked needless is a LIMIT by then). `TrueOrders` has
    them say it once more before the check, since a rule that makes such a step anew takes it back. A plan that misses a
    sort gets it at the check (`Met`), where it was refused. An operator of ours that puts out NULLs or repeats rows says
-   so in its own properties. `cargo test --lib true_orders::`, tests/forms/true_orders.slt
+   so in its own properties. And one value in each partition isn't one in all: a UNION ALL whose branches each write a
+   label says nothing of it while the sorts are placed, or a top-N by `label, x` keeps rows by `x` alone (its partitions
+   share one bound); and partitions merged by one order are in no other (`SortPreservingMergeExec`, in the copy of
+   DataFusion). `cargo test --lib true_orders::`, tests/forms/true_orders.slt; the merge's own test is
+   `test_merged_rows_have_the_order_they_are_merged_by`, in the copy's workspace
 655. **The rows of a LIMIT and an OFFSET are cut by their own order, and then sorted by another** (`cut_first.rs`).
    `EnsureRequirements` hands a sort down through every step that keeps its input's order, a limit too, which then cuts
    other rows: `SELECT * FROM (SELECT * FROM t ORDER BY a OFFSET 6) q ORDER BY b` left out the first six by `b`. `Placed`
