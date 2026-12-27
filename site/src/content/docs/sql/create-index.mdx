@@ -85,7 +85,8 @@ ALTER INDEX [IF EXISTS] name RENAME TO new_name;
 DROP INDEX [IF EXISTS] name [, …];
 
 -- A sequence: numbers handed out once each
-CREATE [OR REPLACE] SEQUENCE [IF NOT EXISTS] name [AS smallint | integer | bigint]
+CREATE [OR REPLACE] [TEMP] SEQUENCE [IF NOT EXISTS] name
+  [AS smallint | integer | bigint]
   [INCREMENT [BY] n] [MINVALUE n | NO MINVALUE] [MAXVALUE n | NO MAXVALUE]
   [START [WITH] n] [CACHE n] [CYCLE | NO CYCLE];
 
@@ -381,6 +382,7 @@ WHERE kind = 'index' AND name IN ('by_status', 'by_newest');
 | [CACHE](#cache-and-cycle) | How many values a node takes at once. |
 | [CYCLE](#limits-and-cycling) | Starts again from the minimum, instead of stopping at the maximum. |
 | [Restart and change](#restart-and-change) | `ALTER SEQUENCE` restarts it, or changes any option above. |
+| [TEMP](#a-sessions-own-sequence) | A sequence of the session's own, gone when it ends. |
 | [Rename a sequence](#rename-a-sequence) | `ALTER SEQUENCE … RENAME TO` gives it a new name. |
 | [Drop sequences](#drop-sequences) | `DROP SEQUENCE` removes one or more. |
 
@@ -479,6 +481,26 @@ SELECT nextval('invoice_no') AS first, nextval('invoice_no') AS second;
 +-------+--------+
 | 500   | 501    |
 +-------+--------+
+```
+
+### A session's own sequence
+
+`CREATE TEMP SEQUENCE` makes a sequence that only its session sees, and that ends with it. In that session its name goes before
+a sequence of the lake's with the same name. A `ROLLBACK` undoes the making of it, but gives back no number, as with every
+sequence.
+
+**When to use it:** a script numbers its own rows.
+
+```sql
+-- A sequence for this script, from 100
+CREATE TEMP SEQUENCE step_no START WITH 100;
+
+-- Its first two numbers
+SELECT nextval('step_no') AS first, nextval('step_no') AS second;
+```
+
+```text
+filled
 ```
 
 ### Rename a sequence
