@@ -1,0 +1,270 @@
+# ALTER TABLE … DROP CONSTRAINT of a PRIMARY KEY: the rows stay, their key columns NOT NULL, and another key can be added.
+
+statement ok
+CREATE TABLE dk_a (id INT PRIMARY KEY, b INT, c TEXT)
+
+statement ok
+INSERT INTO dk_a VALUES (1, 10, 'x'), (2, 20, 'y')
+
+statement ok
+UPDATE dk_a SET b = 11 WHERE id = 1
+
+statement ok
+DELETE FROM dk_a WHERE id = 2
+
+statement ok
+INSERT INTO dk_a VALUES (3, 30, 'z')
+
+statement ok
+ALTER TABLE dk_a DROP CONSTRAINT dk_a_pkey
+
+query TTT
+SELECT * FROM dk_a ORDER BY id
+----
+1 11 x
+3 30 z
+
+statement ok
+INSERT INTO dk_a VALUES (1, 12, 'again')
+
+statement error 23502
+INSERT INTO dk_a VALUES (NULL, 12, 'no')
+
+query TTT
+SELECT * FROM dk_a ORDER BY id, b
+----
+1 11 x
+1 12 again
+3 30 z
+
+query T
+SELECT count(*) FROM pg_constraint WHERE conrelid = 'dk_a'::regclass AND contype = 'p'
+----
+0
+
+query TT
+SELECT attname, attnotnull FROM pg_attribute WHERE attrelid = 'dk_a'::regclass AND attnum > 0 ORDER BY attnum
+----
+id true
+b false
+c false
+
+statement ok
+UPDATE dk_a SET c = 'both' WHERE id = 1
+
+query TTT
+SELECT * FROM dk_a ORDER BY id, b
+----
+1 11 both
+1 12 both
+3 30 z
+
+statement error 23505
+ALTER TABLE dk_a ADD PRIMARY KEY (id)
+
+statement ok
+ALTER TABLE dk_a ADD PRIMARY KEY (id, b)
+
+statement error 23505
+INSERT INTO dk_a VALUES (1, 12, 'taken')
+
+query TTT
+SELECT * FROM dk_a ORDER BY id, b
+----
+1 11 both
+1 12 both
+3 30 z
+
+statement ok
+ALTER TABLE dk_a DROP CONSTRAINT dk_a_pkey
+
+statement error 42704
+ALTER TABLE dk_a DROP CONSTRAINT dk_a_pkey
+
+statement ok
+ALTER TABLE dk_a DROP CONSTRAINT IF EXISTS dk_a_pkey
+
+statement ok
+DELETE FROM dk_a WHERE b = 12
+
+statement ok
+ALTER TABLE dk_a ADD CONSTRAINT dk_first PRIMARY KEY (id), ADD CONSTRAINT dk_b UNIQUE (b)
+
+statement ok
+ALTER TABLE dk_a DROP CONSTRAINT dk_first, ADD CONSTRAINT dk_second PRIMARY KEY (b, id)
+
+query TTT
+SELECT conname, contype::text, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'dk_a'::regclass ORDER BY 1
+----
+dk_b u UNIQUE (b)
+dk_second p PRIMARY KEY (b, id)
+
+query TTT
+SELECT * FROM dk_a ORDER BY id, b
+----
+1 11 both
+3 30 z
+
+statement error 42P16
+ALTER TABLE dk_a DROP CONSTRAINT dk_b, ADD PRIMARY KEY (id)
+
+query T
+SELECT conname FROM pg_constraint WHERE conrelid = 'dk_a'::regclass AND contype IN ('p', 'u') ORDER BY 1
+----
+dk_b
+dk_second
+
+statement error 42704
+ALTER TABLE dk_a DROP CONSTRAINT nope, ADD PRIMARY KEY (id)
+
+statement ok
+ALTER TABLE dk_a DROP CONSTRAINT dk_second, DROP CONSTRAINT dk_b, ADD COLUMN d INT DEFAULT 7, ADD PRIMARY KEY (id)
+
+query TTTT
+SELECT * FROM dk_a ORDER BY id
+----
+1 11 both 7
+3 30 z 7
+
+query T
+SELECT conname FROM pg_constraint WHERE conrelid = 'dk_a'::regclass AND contype IN ('p', 'u') ORDER BY 1
+----
+dk_a_pkey
+
+statement ok
+CREATE TABLE dk_kid (id INT PRIMARY KEY, a INT REFERENCES dk_a, up INT REFERENCES dk_kid)
+
+statement ok
+INSERT INTO dk_kid VALUES (1, 1, NULL), (2, 3, 1)
+
+statement error 2BP01
+ALTER TABLE dk_a DROP CONSTRAINT dk_a_pkey
+
+statement error 2BP01
+ALTER TABLE dk_a DROP CONSTRAINT dk_a_pkey, ADD PRIMARY KEY (id, b)
+
+statement error 2BP01
+ALTER TABLE dk_kid DROP CONSTRAINT dk_kid_pkey
+
+statement ok
+ALTER TABLE dk_kid DROP CONSTRAINT dk_kid_up_fkey
+
+statement ok
+ALTER TABLE dk_kid DROP CONSTRAINT dk_kid_pkey
+
+statement error 23503
+INSERT INTO dk_kid VALUES (2, 9, 1)
+
+statement ok
+INSERT INTO dk_kid VALUES (2, 3, 2)
+
+query TTT
+SELECT * FROM dk_kid ORDER BY id, up
+----
+1 1 NULL
+2 3 1
+2 3 2
+
+statement error 23503
+DELETE FROM dk_a WHERE id = 3
+
+statement ok
+ALTER TABLE dk_a ADD CONSTRAINT dk_u UNIQUE (id)
+
+statement ok
+ALTER TABLE dk_kid DROP CONSTRAINT dk_kid_a_fkey
+
+statement ok
+ALTER TABLE dk_a DROP CONSTRAINT dk_a_pkey
+
+statement ok
+ALTER TABLE dk_kid ADD FOREIGN KEY (a) REFERENCES dk_a (id)
+
+statement error 23505
+INSERT INTO dk_a (id, b) VALUES (3, 1)
+
+query TT
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'dk_kid'::regclass AND contype = 'f'
+----
+dk_kid_a_fkey FOREIGN KEY (a) REFERENCES dk_a(id)
+
+statement ok
+CREATE TABLE dk_s (id SERIAL PRIMARY KEY, note TEXT NOT NULL DEFAULT 'n', CHECK (note <> ''))
+
+statement ok
+INSERT INTO dk_s DEFAULT VALUES
+
+statement ok
+INSERT INTO dk_s DEFAULT VALUES
+
+statement ok
+CREATE INDEX dk_s_note ON dk_s (note)
+
+statement ok
+ALTER TABLE dk_s DROP CONSTRAINT dk_s_pkey
+
+statement ok
+INSERT INTO dk_s DEFAULT VALUES
+
+statement error 23514
+INSERT INTO dk_s (note) VALUES ('')
+
+query TT
+SELECT * FROM dk_s ORDER BY id
+----
+1 n
+2 n
+3 n
+
+query T
+SELECT indexname FROM pg_indexes WHERE tablename = 'dk_s' ORDER BY 1
+----
+dk_s_note
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE dk_s ADD COLUMN step BIGINT DEFAULT 0 NOT NULL
+
+statement ok
+ALTER TABLE dk_s ADD CONSTRAINT dk_s_pk PRIMARY KEY (id, step)
+
+statement ok
+ALTER TABLE dk_s DROP CONSTRAINT dk_s_pk
+
+statement ok
+ALTER TABLE dk_s ADD CONSTRAINT dk_s_pk PRIMARY KEY (note, id, step)
+
+statement ok
+INSERT INTO dk_s (note, step) VALUES ('m', 4)
+
+statement ok
+COMMIT
+
+query TTT
+SELECT id, note, step FROM dk_s ORDER BY id
+----
+1 n 0
+2 n 0
+3 n 0
+5 m 4
+
+query TT
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'dk_s'::regclass AND contype = 'p'
+----
+dk_s_pk PRIMARY KEY (note, id, step)
+
+statement ok
+CREATE TABLE dk_e (id INT PRIMARY KEY)
+
+statement ok
+ALTER TABLE dk_e DROP CONSTRAINT dk_e_pkey
+
+statement ok
+INSERT INTO dk_e VALUES (1), (1)
+
+query T
+SELECT count(*) FROM dk_e
+----
+2
