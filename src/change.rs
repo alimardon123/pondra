@@ -680,13 +680,6 @@ impl Upsert {
         if let Some(c) = on.iter().find(|c| !crate::over::is_computed(c) && !meta.columns().any(|(n, _)| n == c.as_str())) {
             return Err(crate::codes::coded("42703", format!("column \"{c}\" does not exist")));
         }
-        // (a table that keeps nothing unique takes any columns, as a MERGE does; one that does is asked what it keeps, as in Postgres)
-        let kept = || Some(&meta.key).filter(|k| !k.is_empty()).into_iter().chain(meta.constraints.iter().filter(|c| c.kind == crate::table_record::Kind::Unique).map(|c| &c.columns));
-        let same = |c: &Vec<String>| c.iter().all(|c| on.contains(c)) && on.iter().all(|o| c.contains(o));
-        if !on.is_empty() && kept().next().is_some() && !kept().any(same) {
-            let keeps = kept().map(|c| format!("({})", c.join(", "))).collect::<Vec<_>>().join(" or ");
-            return Err(crate::codes::coded("42P10", format!("there is no unique or exclusion constraint matching the ON CONFLICT specification: write ON CONFLICT {keeps}, what {target} keeps unique")));
-        }
         let own: &[String] = if on.is_empty() { &meta.key } else { on };
         let mut sets: Vec<Vec<String>> = Some(own.to_vec()).filter(|c| !c.is_empty()).into_iter().collect();
         if on.is_empty() && self.update.is_none() {

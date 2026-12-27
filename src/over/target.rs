@@ -6,6 +6,7 @@ use crate::dialect::{spliced, Piece, Rest};
 use crate::leaves::is_text;
 use crate::passes::{Hook, Parse, Pass, Run, NAMES};
 use crate::store::TableMeta;
+use crate::table_record::{Constraint, Kind};
 use crate::text::print;
 use anyhow::Result;
 use datafusion::common::tree_node::Transformed;
@@ -86,12 +87,26 @@ pub(crate) fn matched<'a>(on: &'a [String], meta: &'a TableMeta, target: &str) -
         return Err(crate::codes::coded("42703", format!("column \"{c}\" does not exist")));
     }
     let (wanted, said) = (set(&columns), terms(over.as_ref().and_then(|over| over.rows.as_deref())));
-    let unique = meta.constraints.iter().filter(|c| c.is_checked_unique()).map(|c| (&c.columns, terms(c.over.as_ref().and_then(|over| over.rows.as_deref()))));
-    [(&meta.key, BTreeSet::new())].into_iter().chain(unique)
+    let kept = || {
+        let rows = |c: &'a Constraint| c.over.as_ref().and_then(|over| over.rows.as_deref());
+        let unique = meta.constraints.iter().filter(|c| c.kind == Kind::Unique).map(move |c| (&c.columns, rows(c)));
+        Some((&meta.key, None)).filter(|(key, _)| !key.is_empty()).into_iter().chain(unique)
+    };
+    let one = kept()
+        .map(|(columns, rows)| (columns, terms(rows)))
         .filter(|(columns, rows)| set(columns) == wanted && rows.is_subset(&said))
-        .min_by_key(|(_, rows)| rows.len()) // (one for every row before one for some)
-        .map(|(columns, _)| &columns[..])
-        .ok_or_else(|| crate::codes::coded("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification"))
+        .min_by_key(|(_, rows)| rows.len()); // (one for every row before one for some)
+    if let Some((columns, _)) = one {
+        return Ok(columns);
+    }
+    // (a table that keeps nothing unique takes any columns, as a MERGE does; one that does is asked what it keeps, as in Postgres)
+    if kept().next().is_none() && over.is_none() {
+        return Ok(on);
+    }
+    let keeps = |(columns, rows): (&Vec<String>, Option<&str>)| format!("({}){}", super::keys(columns).join(", "), rows.map(|r| format!(" WHERE {}", crate::index::shown(r))).unwrap_or_default());
+    let keeps = kept().map(keeps).collect::<Vec<_>>().join(" or ");
+    let help = if keeps.is_empty() { String::new() } else { format!(": write ON CONFLICT {keeps}, what {target} keeps unique") };
+    Err(crate::codes::coded("42P10", format!("there is no unique or exclusion constraint matching the ON CONFLICT specification{help}")))
 }
 
 /// The CREATE UNIQUE INDEX of `table` over what the target `on` says. None: its keys are columns alone, for every row.
