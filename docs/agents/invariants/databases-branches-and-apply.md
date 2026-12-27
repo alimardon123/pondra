@@ -227,11 +227,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    record and deletes every kept plan (each has an older `after` now), so two claims of one approved plan have one winner. A plan's id
    covers its files, environment, prune and secrets' hashes, so a changed value, test or secret needs a new approval. An approval is spent
    by the claim that uses it, whether the apply then succeeds. A superuser without APPROVE is refused, as without APPLY on a protected
-   database; whoever runs the nodes and an open lake pass. A kept plan's files are refused by `GET /files/…` and `files('…')` to who may
-   not see code (42501). `cargo test --lib an_approval_database_runs_only_the_plan_an_approver_accepted`,
+   database; whoever runs the nodes and an open lake pass. A kept plan's files and each apply's are refused to who may not see code
+   (42501) by every door that reads a file by its name: each asks `files::shown`. A pattern of files above them passes over them
+   (`lake_files::hidden`). `cargo test --lib an_approval_database_runs_only_the_plan_an_approver_accepted`,
    `a_plan_is_kept_and_approved_only_while_its_apply_is_the_newest`, `an_applier_approves_its_own_plan_only_when_self_approval_allows_it`,
    `an_emergency_and_nothing_to_change_pass_without_an_approval`, `a_protected_right_is_held_or_run_by_the_nodes_or_open`,
-   `a_kept_plans_files_are_shown_to_who_may_see_code_only`, `approve_is_a_database_right_that_reads_no_rows`; `tools/project_check.py`
+   `a_kept_plans_files_are_shown_to_who_may_see_code_only`, `an_applys_files_are_read_by_who_may_see_code_only`, `approve_is_a_database_right_that_reads_no_rows`; `tools/project_check.py`
    (section "approval").
 597. **A stage of a release path takes only what the stage before passed: these files, with their tests, as the newest finished record
    of them there says (`apply::released`, `apply::files_hash`, `applies::Record`, ADR-136).** An apply of a stage that is on

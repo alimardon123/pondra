@@ -110,6 +110,10 @@ A pull request's job runs the workflow file from the pull request's own branch, 
 So a pull request can reach only `ci_pr_sales`'s token, and with it neither test nor prod. Test's and prod's tokens
 are secrets of GitHub environments named `sales-test` and `sales-prod`, and those take jobs from `main` only.
 
+Two projects in one repository share its secrets, so a pull request of one can also reach the other's
+`ci_pr_` token, and read what that one may clone. Give a project a repository of its own when its data is not for
+everyone who works on the other.
+
 ### What a pull request can read
 
 Everyone who can open a pull request can read what CI may clone. So CI clones only the schemas that the project's

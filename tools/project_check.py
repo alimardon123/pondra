@@ -989,10 +989,11 @@ def project_check(bin, work, port, checks):
     # holder can't approve it; an APPROVE holder can't apply it; the approved plan runs as it was made, and its record names
     # the approver. Then a new change needs a new approval, and a spent plan can't be applied again.
     q("prod", "ALTER DATABASE prod SET (approval = true)")
-    for user, right in [("reviewer", "APPROVE"), ("releaser", "APPLY")]:
+    for user, right in [("reviewer", "APPROVE"), ("releaser", "APPLY"), ("onlooker", None)]:
         q("prod", f"CREATE USER IF NOT EXISTS {user}")
-        q("prod", f"GRANT {right} ON DATABASE prod TO {user}")
-    tokens = {u: q("prod", f"CREATE TOKEN approval_{u} FOR USER {u}")["token"] for u in ["reviewer", "releaser"]}
+        if right:
+            q("prod", f"GRANT {right} ON DATABASE prod TO {user}")
+    tokens = {u: q("prod", f"CREATE TOKEN approval_{u} FOR USER {u}")["token"] for u in ["reviewer", "releaser", "onlooker"]}
     write("objects/sales/waits.sql", "CREATE VIEW sales.waits AS SELECT count(*) AS n FROM sales.orders;\n")
     subprocess.run(["git", "add", "-A"], cwd=proj, env=env, check=True)
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a view that waits for an approval"], cwd=proj, env=env, check=True)
@@ -1011,6 +1012,18 @@ def project_check(bin, work, port, checks):
         signed["Authorization"] = f"Bearer {tok}"
 
     try:
+        as_(tokens["releaser"])
+        # (596: an apply's files and a kept plan's are the database's code, by every door that reads a file)
+        kept = f".deploys/plan-{pid}.json"
+        doors = [f"SELECT decode(file_read('{kept}')) AS t", f"SELECT * FROM read_json('{kept}')", "SELECT path FROM files('.deploys/')", "SELECT decode(file_read('.deploys/1/pondra.toml')) AS t",
+                 "CALL run('.deploys/1/objects/sales/orders.sql')", "CALL plan('.deploys/1')"]
+        read = [len(q("prod", sql)) for sql in doors[:4]]
+        as_(tokens["onlooker"])
+        said = [refused("prod", sql) for sql in doors]
+        checks["the files each apply ran and a waiting plan's: read by who may see code, refused at every door to a user who may not"] = \
+            all(n > 0 for n in read) and all("shown to who may see the database's code" in s for s in said)
+        if not checks["the files each apply ran and a waiting plan's: read by who may see code, refused at every door to a user who may not"]:
+            checks["(kept files)"] = [read, said]
         as_(tokens["releaser"])
         checks["an APPLY holder can't approve the plan (refused: permission denied)"] = "permission denied" in refused("prod", f"CALL approve('{pid}')")
         as_(tokens["reviewer"])
