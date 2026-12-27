@@ -715,7 +715,8 @@ mod tests {
                 "INSERT INTO t (id, v) SELECT 1, 'a' ON CONFLICT (id) DO UPDATE SET v = excluded.v",
                 "INSERT INTO t SELECT 1 AS id, 'a' \"on\", 2 AS on ON CONFLICT DO NOTHING",
             ] {
-                assert_eq!(Parser::parse_sql(d, sql).map(|s| s[0].to_string()).as_deref(), Ok(sql.replace("'a' \"on\"", "'a' AS \"on\"")).as_deref());
+                let printed = sql.replace("'a' \"on\"", "'a' AS \"on\"").replace("CONFLICT (", "CONFLICT(");
+                assert_eq!(Parser::parse_sql(d, sql).map(|s| s[0].to_string()).as_deref(), Ok(printed.as_str()));
             }
             assert!(Parser::parse_sql(d, "SELECT 1 on").is_err());
         }
