@@ -3123,16 +3123,8 @@ async fn key_kept(lake: &Lake, name: &str, mut alter: Alter) -> Result<Option<()
     Ok(Some(()))
 }
 
-/// The rows transaction `t` kept of the table an enforced `link` names meet it: `kept_for`, which is one of that table's `rule_ids`.
-fn parent_meets(t: &mut Txn, link: &Constraint) {
-    if let (true, Some((parent, _))) = (link.enforced, &link.references) {
-        t.tables.get_mut(parent).into_iter().for_each(|c| c.made_for.meets(&link.id));
-    }
-}
-
-/// The rows this transaction kept of table `name` have met `link` as of `at` (`Changes::made_for`), and an enforced one's parent's
-/// rows meet it too: `links::proved` looks at both again at COMMIT, and a row that took no look of it is what `kept_found` says of
-/// the parent it read at `at`.
+/// The rows this transaction kept of table `name` have met `link` as of `at` (`Changes::made_for`): `links::proved` looks at both
+/// sides again at COMMIT, and a row that took no look of it is what `kept_found` says of the parent it read at `at`.
 fn met_now(name: &str, link: &Constraint, at: u64) -> Result<()> {
     if !with_txn(|t| t.tables.contains_key(name)).unwrap_or(false) {
         return Ok(());
@@ -3142,7 +3134,6 @@ fn met_now(name: &str, link: &Constraint, at: u64) -> Result<()> {
         if let Some(c) = t.tables.get_mut(name) {
             c.made_for.meets(&link.id);
         }
-        parent_meets(t, link);
     })?
     .context(NO_SESSION)?;
     // (never inside `with_own`: `kept_found` takes the same lock)
@@ -4721,16 +4712,12 @@ async fn kept_run(app: &crate::app::App, making: &[String]) -> Result<Option<Str
             // (looked at out of the session, whose reads have the transaction's own rows)
             Box::pin(crate::temp::SESSION.scope(None, alter.now(app, &a.name, &a.meta))).await?;
             crate::write::seen_there(&app.lake, Some(table_key(&a.name))).await;
-            if let Alter::Link { link } = alter {
-                with_txn(|t| parent_meets(t, link));
-            }
         }
         with_txn(|t| t.ran(|k| k.altered.retain(|x| x.name != a.name)));
     }
     for (name, link) in linked {
-        Box::pin(at_once(crate::write::ddl_now(app, crate::ddl::Ddl::Constraint { table: name.clone(), change: crate::constraints::Change::Add(link.clone(), false) }))).await?;
+        Box::pin(at_once(crate::write::ddl_now(app, crate::ddl::Ddl::Constraint { table: name.clone(), change: crate::constraints::Change::Add(link, false) }))).await?;
         crate::write::seen_there(&app.lake, Some(table_key(&name))).await; // (a follower reads its new entry before what follows)
-        with_txn(|t| parent_meets(t, &link)); // (a child of this transaction's: its rows were looked up over the parent's kept ones)
     }
     // (the indexes it kept, last: they are on the tables above, and what runs at once after this moves them, `follow`)
     let indexes = with_txn(|t| t.kept.indexes.clone()).unwrap_or_default();
@@ -7756,10 +7743,12 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         // (rows that missed a rule the table has now, one another session added while the transaction ran, as an ALTER … ADD
         // FOREIGN KEY: what its statements' checks found is without it, and the rows never met it. 40001, as the log refuses a
         // stale part: run again, they meet it. Not a table this commit makes: its rules are its words', made again here under
-        // new ids, which its rows met)
+        // new ids, which its rows met. Nor the key that names a parent, `kept_for`: what this commit takes away is looked for in
+        // every child below, `LetGo`, whichever key names it, so a child made beside its parent's rows is no reason to refuse them)
+        let own_rule = |id: &str| stored.kept_for.as_deref() != Some(id) || stored.links().any(|l| l.id == id);
         let met = c.met.get(name).filter(|_| !c.made.iter().any(|(n, _)| n == name));
         // (a key made here is none of the rows' business: they met it when `links::proved` looks at them)
-        if met.is_some_and(|met| stored.rule_ids().any(|id| !met.iter().any(|m| m == id) && !keys.iter().any(|k| k.link.id == id))) {
+        if met.is_some_and(|met| stored.rule_ids().any(|id| own_rule(id) && !met.iter().any(|m| m == id) && !keys.iter().any(|k| k.link.id == id))) {
             return Err(crate::codes::coded("40001", crate::log::stale(name)));
         }
         let meta = stored.logical_ref();

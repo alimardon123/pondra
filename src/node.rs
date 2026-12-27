@@ -8713,7 +8713,8 @@ mod tests {
     }
 
     /// A child that a transaction made, whose key names a table with rows of the same transaction, and then a DDL that runs at once, which
-    /// makes that child: the rows go in at COMMIT (they were refused with 40001 each time it ran). A DROP CONSTRAINT of none is told at once.
+    /// makes that child: the rows go in at COMMIT, changed ones too (they were refused with 40001 each time it ran). A parent's row that the
+    /// transaction took is looked for at COMMIT in a child whose key another session made meanwhile. A DROP CONSTRAINT of none is told at once.
     #[test]
     fn a_parents_rows_go_in_with_a_child_made_at_once() {
         on_a_deep_stack(child_made_at_once_steps)
@@ -8723,11 +8724,12 @@ mod tests {
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
-            run_sql(&app, &node, "CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE p (id BIGINT PRIMARY KEY, n BIGINT)").await.unwrap();
+            run_sql(&app, &node, "INSERT INTO p VALUES (100, 0), (101, 0), (102, 0)").await.unwrap();
             run_sql(&app, &node, "CREATE TABLE there (p BIGINT)").await.unwrap();
             let made = "CREATE TABLE kid (id BIGINT PRIMARY KEY, p BIGINT REFERENCES p)";
             for (i, ddl) in ["ALTER TABLE kid ADD COLUMN s SERIAL", "CREATE MATERIALIZED VIEW mv AS SELECT count(*) AS n FROM kid", "ALTER TABLE kid DROP CONSTRAINT IF EXISTS none"].into_iter().enumerate() {
-                for sql in ["BEGIN".to_string(), format!("INSERT INTO p VALUES ({i})"), made.into(), "ALTER TABLE there ADD CONSTRAINT k FOREIGN KEY (p) REFERENCES p".into(), ddl.into(), format!("INSERT INTO kid (id, p) VALUES (1, {i})"), "COMMIT".into()] {
+                for sql in ["BEGIN".to_string(), format!("INSERT INTO p VALUES ({i})"), format!("UPDATE p SET n = n + 1 WHERE id = {}", 100 + i), made.into(), "ALTER TABLE there ADD CONSTRAINT k FOREIGN KEY (p) REFERENCES p".into(), ddl.into(), format!("INSERT INTO kid (id, p) VALUES (1, {i})"), "COMMIT".into()] {
                     in_session(&app, "txn-1", &sql).await.unwrap_or_else(|e| panic!("{ddl}: {sql}: {e:#}"));
                 }
                 assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM p JOIN kid ON kid.p = p.id").await.unwrap(), "1", "{ddl}");
@@ -8736,6 +8738,15 @@ mod tests {
                 for sql in ["DROP TABLE kid CASCADE", "ALTER TABLE there DROP CONSTRAINT k"] {
                     run_sql(&app, &node, sql).await.unwrap();
                 }
+            }
+            run_sql(&app, &node, "INSERT INTO there VALUES (101)").await.unwrap();
+            for (id, refused) in [(101, Some("23503")), (102, None)] {
+                for sql in ["BEGIN".to_string(), format!("DELETE FROM p WHERE id = {id}")] {
+                    in_session(&app, "txn-1", &sql).await.unwrap();
+                }
+                run_sql(&app, &node, "ALTER TABLE there ADD CONSTRAINT k FOREIGN KEY (p) REFERENCES p").await.unwrap();
+                assert_eq!(in_session(&app, "txn-1", "COMMIT").await.err().map(|e| crate::codes::of(&e)), refused, "{id}");
+                run_sql(&app, &node, "ALTER TABLE there DROP CONSTRAINT k").await.unwrap();
             }
             for sql in ["BEGIN", made] {
                 in_session(&app, "txn-1", sql).await.unwrap();
