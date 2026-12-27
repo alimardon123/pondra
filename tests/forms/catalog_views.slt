@@ -220,3 +220,23 @@ SELECT * FROM cv_low ORDER BY 1
 1 pg-13
 2 g
 3 nc-17
+
+# (a macro over the catalog reads as a view does, at every door)
+statement ok
+CREATE TABLE cv_mac (a INT, b TEXT)
+
+statement ok
+CREATE MACRO cv_columns(t) AS (SELECT count(*) FROM pg_attribute WHERE attrelid = t::regclass AND attnum > 0)
+
+statement ok
+CREATE MACRO cv_named() AS TABLE SELECT 'cv_mac'::regclass::text AS n, (SELECT max(column_name) FROM information_schema.columns WHERE table_name = 'cv_mac') AS c
+
+query I
+SELECT cv_columns('cv_mac')
+----
+2
+
+query TT
+SELECT * FROM cv_named()
+----
+cv_mac b

@@ -3394,16 +3394,21 @@ pub fn rewrite(sql: &str, user: &str, schema: &str) -> String {
     stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join("; ")
 }
 
-/// Is `s` a CREATE VIEW whose query reads the catalog and is kept as it was written, as a view made at another door is, for
-/// whoever reads it (`for_views`)? One that says what only Postgres's own parse reads (`OPERATOR(pg_catalog.~)`), or a bare `user`,
-/// is kept as it is rewritten here.
+/// Is `s` a CREATE VIEW, a CREATE MACRO or a CREATE FUNCTION whose query reads the catalog and is kept as it was written, as one made at
+/// another door is, for whoever reads it (`for_views`, `said`)? One that says what only Postgres's own parse reads
+/// (`OPERATOR(pg_catalog.~)`), or a bare `user`, is kept as it is rewritten here.
 fn stored_as_written(s: &ast::Statement) -> bool {
-    let ast::Statement::CreateView(v) = s else { return false };
+    let reads = match s {
+        ast::Statement::CreateView(v) => !v.materialized && !v.temporary && within(&v.query.to_string()),
+        ast::Statement::CreateMacro { definition, .. } => within(&definition.to_string()),
+        ast::Statement::CreateFunction(f) => f.function_body.is_some() && within(&s.to_string()),
+        _ => false,
+    };
     let user = |e: &ast::Expr| match e {
         ast::Expr::Function(f) if matches!(f.args, ast::FunctionArguments::None) && f.name.to_string().eq_ignore_ascii_case("user") => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),
     };
-    !v.materialized && !v.temporary && within(&v.query.to_string()) && crate::walk::visit_expressions(&*v.query, user).is_continue() && crate::parsed::read(&crate::text::sql(s)).is_ok()
+    reads && crate::walk::visit_expressions(s, user).is_continue() && crate::parsed::read(&crate::text::sql(s)).is_ok()
 }
 
 /// The table a statement makes, alters or inserts into.
@@ -4490,6 +4495,9 @@ mod tests {
         assert_eq!(r("SELECT session_user, current_role AS r"), "SELECT 'ann' AS session_user, 'ann' AS r");
         // what a view, a macro, a function or a table's DEFAULT says of who asks is for whoever reads, calls or writes later: a bare `user` is written as the word every door reads
         assert_eq!(r("CREATE VIEW mine AS SELECT id, user, current_schema() AS s FROM t WHERE owner = session_user"), "CREATE VIEW mine AS SELECT id, current_user AS user, current_schema() AS s FROM t WHERE owner = session_user");
+        // (a macro over the catalog is kept as it is written, for every door reads it)
+        let kept = "CREATE MACRO m(t) AS (SELECT count(*) FROM pg_attribute WHERE attrelid = t::REGCLASS)";
+        assert_eq!(r(kept), kept);
         assert_eq!(r("PREPARE p AS CREATE VIEW mine AS SELECT current_role AS me"), "PREPARE p AS CREATE VIEW mine AS SELECT current_role AS me");
         assert_eq!(r("CREATE MACRO me() AS current_user"), "CREATE MACRO me() AS current_user");
         assert_eq!(r("CREATE FUNCTION me() RETURNS TEXT LANGUAGE sql RETURN user"), "CREATE FUNCTION me() RETURNS TEXT LANGUAGE sql RETURN current_user");

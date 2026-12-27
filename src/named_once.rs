@@ -21,16 +21,20 @@
 use crate::optimize::{any_step, plans_down, plans_typed};
 use crate::pushed::{open, subquery};
 use crate::steady::{redrawn, volatile};
-use datafusion::catalog::Session;
-use datafusion::common::config::ConfigOptions;
+use datafusion::catalog::{CatalogProviderList, Session};
+use datafusion::common::config::{ConfigOptions, TableOptions};
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
-use datafusion::common::{internal_err, Column, DFSchemaRef, Result, Statistics};
+use datafusion::common::{internal_err, Column, DFSchema, DFSchemaRef, Result, Statistics};
+use datafusion::execution::config::SessionConfig;
 use datafusion::execution::context::QueryPlanner;
-use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
+use datafusion::logical_expr::execution_props::ExecutionProps;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-use datafusion::logical_expr::{Expr, Extension, LogicalPlan, Projection, UserDefinedLogicalNode, UserDefinedLogicalNodeCore};
+use datafusion::logical_expr::registry::ExtensionTypeRegistryRef;
+use datafusion::logical_expr::{AggregateUDF, Expr, Extension, HigherOrderUDF, LogicalPlan, Projection, ScalarUDF, UserDefinedLogicalNode, UserDefinedLogicalNodeCore, WindowUDF};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
-use datafusion::physical_optimizer::PhysicalOptimizerContext;
+use datafusion::physical_optimizer::{PhysicalOptimizerContext, PhysicalOptimizerRule};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::operator_statistics::StatisticsRegistry;
 use datafusion::physical_plan::statistics::StatisticsContext;
@@ -419,6 +423,37 @@ impl QueryPlanner for Planner {
     }
 }
 
+/// A session as the scan of a view's own plan is given it, where the statement that reads the view can't be planned with that plan
+/// (`query::Guarded`): it plans the view's steps, and leaves them as they are, for the session's physical rules see them in the
+/// statement's plan. Seen twice, a rule would meet its own work: a hash join whose keys had gone to a scan can't exchange its sides
+/// any more, and refused the statement.
+pub(crate) struct Within<'a>(pub(crate) &'a dyn Session);
+
+#[async_trait::async_trait]
+impl Session for Within<'_> {
+    fn physical_optimizers(&self) -> &[Arc<dyn PhysicalOptimizerRule + Send + Sync>] { &[] }
+    async fn create_physical_plan(&self, plan: &LogicalPlan) -> Result<Arc<dyn ExecutionPlan>> { self.0.query_planner().create_physical_plan(&self.0.optimize(plan)?, self).await }
+
+    fn session_id(&self) -> &str { self.0.session_id() }
+    fn config(&self) -> &SessionConfig { self.0.config() }
+    fn catalog_list(&self) -> Arc<dyn CatalogProviderList> { self.0.catalog_list() }
+    fn query_planner(&self) -> Arc<dyn QueryPlanner + Send + Sync> { self.0.query_planner() }
+    fn optimize(&self, plan: &LogicalPlan) -> Result<LogicalPlan> { self.0.optimize(plan) }
+    fn statistics_registry(&self) -> Option<&StatisticsRegistry> { self.0.statistics_registry() }
+    fn create_physical_expr(&self, expr: Expr, schema: &DFSchema) -> Result<Arc<dyn PhysicalExpr>> { self.0.create_physical_expr(expr, schema) }
+    fn scalar_functions(&self) -> &HashMap<String, Arc<ScalarUDF>> { self.0.scalar_functions() }
+    fn higher_order_functions(&self) -> &HashMap<String, Arc<HigherOrderUDF>> { self.0.higher_order_functions() }
+    fn aggregate_functions(&self) -> &HashMap<String, Arc<AggregateUDF>> { self.0.aggregate_functions() }
+    fn window_functions(&self) -> &HashMap<String, Arc<WindowUDF>> { self.0.window_functions() }
+    fn extension_type_registry(&self) -> &ExtensionTypeRegistryRef { self.0.extension_type_registry() }
+    fn runtime_env(&self) -> &Arc<RuntimeEnv> { self.0.runtime_env() }
+    fn execution_props(&self) -> &ExecutionProps { self.0.execution_props() }
+    fn as_any(&self) -> &dyn std::any::Any { self.0.as_any() }
+    fn table_options(&self) -> &TableOptions { self.0.table_options() }
+    fn table_options_mut(&mut self) -> &mut TableOptions { unreachable!("a scan changes no option of its session") }
+    fn task_ctx(&self) -> Arc<TaskContext> { self.0.task_ctx() }
+}
+
 /// Plans a `Once` as an `OnceExec` over its input's physical plan, which every physical rule of the session has seen but the
 /// last (`reuse::Onces`: a `Once` inside may have uses outside it), brought to one partition.
 struct Extended;
@@ -429,7 +464,9 @@ impl ExtensionPlanner for Extended {
         let Some(once) = node.as_any().downcast_ref::<Once>() else { return Ok(None) };
         let [input] = physical else { return internal_err!("a Once has one input, not {}", physical.len()) };
         let mut input = input.clone();
-        for rule in session.physical_optimizers().iter().filter(|r| r.name() != crate::reuse::ONCES) {
+        // (of the session itself: a view's own plan leaves its steps to the statement's rules, which don't see these, `Within`)
+        let rules = session.as_any().downcast_ref::<SessionState>().map_or(session.physical_optimizers(), |s| s.physical_optimizers());
+        for rule in rules.iter().filter(|r| r.name() != crate::reuse::ONCES) {
             input = rule.optimize_with_context(input, &Rules(session))?;
         }
         if input.output_partitioning().partition_count() > 1 {

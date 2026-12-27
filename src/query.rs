@@ -1315,6 +1315,8 @@ impl TableProvider for Guarded {
             return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(schema)));
         }
         match &self.rows {
+            // (a view's own plan: planned here, and seen by the physical rules with the statement's)
+            None if self.inner.get_logical_plan().is_some() => self.inner.scan(&crate::named_once::Within(state), projection.as_ref(), filters, limit).await,
             None => self.inner.scan(state, projection.as_ref(), filters, limit).await,
             Some(rows) => crate::row_scan::scan(state, &self.inner, &self.name, rows, projection, filters, limit).await,
         }
