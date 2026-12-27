@@ -39,7 +39,7 @@ orders.write.mode("overwrite").saveAsTable("orders")
 | `SparkSession.builder` | `.remote(url)` for a node, `.master("local[*]")` for a lake here (`.config("spark.pondra.lake", folder)`), `.config(key, value)`, `.appName(name)` (accepted, not used), `.getOrCreate()` |
 | `SparkSession.getActiveSession()` | the session in use, or `None` |
 | `spark.sql(query, args=…)` | a DataFrame of a query. `args` fills the `:name` markers. Spark's `range(…)` in its FROM is its rows as `id`, as `spark.range`. Its numbers are typed as Spark's: `0.5` is a DECIMAL and `1e3` a DOUBLE, and a DECIMAL beside a FLOAT or DOUBLE in one VALUES column, `array`, `map` or `if` becomes a DOUBLE. A statement that isn't a query (an `INSERT`, `CREATE TABLE … AS`, `UPDATE`, `MERGE`) runs now, read as Spark SQL as a Spark session reads it (`spark_sql_text`), in the session's time zone; Pondra's own statements (`SHOW`, `SET`…) as written |
-| `spark.con.sql(query)` | Pondra's own SQL, past Spark's reader: a [Python frame](/pondra/reference/frames/) of a query, or a statement that runs now. `spark.createDataFrame(spark.con.sql(…))` makes it a Spark DataFrame ([Pondra's own SQL](/pondra/guides/pyspark/#pondras-own-sql)) |
+| `spark.con.sql(query)` | Pondra's own SQL, past Spark's reader: a [Python frame](/pondra/reference/frames/) of a query, or a statement that runs now. `spark.createDataFrame(spark.con.sql(…))` makes it a Spark DataFrame ([Pondra's own SQL](/pondra/guides/pyspark/#query-with-spark-sql)) |
 | `spark.table(name)` | a table or view as a DataFrame |
 | `spark.conf.set(key, value)`, `get(key, default)`, `unset(key)` | the keys are kept for the functions that read them. The session time zone (`spark.sql.session.timeZone`) is Spark's: see the timestamps' row below. ANSI mode is on, as PySpark 4's is by default: an index past an array's end raises (and `elt`'s past its values), as an overflow does: `+`, `-`, `*`, a minus sign and `sum` of whole numbers raise `ARITHMETIC_OVERFLOW` past their type (an INT's or a BIGINT's) in F and in `spark.sql`. `size` of NULL is NULL. ANSI mode set to `false`, or a map key policy other than `EXCEPTION` and `LAST_WIN`, raises `NotImplementedError` |
 | `spark.range(n)`, `spark.range(start, end)` | a column `id` from `start` up to `end` minus 1 |
@@ -55,7 +55,7 @@ orders.write.mode("overwrite").saveAsTable("orders")
 | `spark.catalog.createDatabase(name, ifNotExists)`, `dropDatabase(name, ifExists, cascade)` | makes or drops a schema |
 | `spark.catalog.listFunctions(pattern=…)`, `functionExists(name)` | the functions |
 | `spark.catalog.cacheTable(name)`, `uncacheTable(name)`, `refreshTable(name)`, `clearCache()` | nothing to do: the nodes keep what is read, and a read sees the newest commit. A name that isn't a table raises |
-| `spark.read`, `spark.udf` | the readers of files and the Python functions: see [Readers](#readers) and [Python functions](/pondra/guides/pyspark/#python-functions) |
+| `spark.read`, `spark.udf` | the readers of files and the Python functions: see [Readers](#readers) and [Python functions](/pondra/guides/functions-and-procedures/) |
 | `spark.stop()` | ends the session. A session on a lake opened here also closes its connection, and the node stops with the last one; a remote one leaves its node running. It is the last example on this page |
 
 ```python
@@ -1083,7 +1083,7 @@ print(here.read.table("menu_table").count())
 | `whenNotMatchedBySourceDelete(condition)` | deletes the target rows the source doesn't have |
 | `execute()` | runs the merge |
 
-The [Update and merge](/pondra/guides/pyspark/#update-and-merge) section of the guide shows a whole job. Here is each step on a
+The [Update and merge](/pondra/guides/pyspark/#update-and-merge-rows) section of the guide shows a whole job. Here is each step on a
 table of its own:
 
 ```python
@@ -1156,7 +1156,7 @@ DeltaTable.forPath: a Pondra table goes by its name (DeltaTable.forName)
 | `UserDefinedFunction` | the class `F.udf` gives |
 
 Python reads a function's source from its file or notebook, so write the function there, as in
-[Python functions](/pondra/guides/pyspark/#python-functions). A lambda works the same way:
+[Python functions](/pondra/guides/functions-and-procedures/). A lambda works the same way:
 
 ```bash
 # Write a script that uses a UDF

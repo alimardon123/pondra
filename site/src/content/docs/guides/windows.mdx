@@ -1,108 +1,103 @@
 ---
-title: Windows and sessions
-description: Keep each time window or session once it is over, with lateness, idle time, sliding windows, and the rows that arrive too late.
+title: Count in time windows
+description: Keep totals per minute, rolling counts and visits once they are over, and count the rows that come late.
+setup: |
+  DROP MATERIALIZED VIEW IF EXISTS per_minute;
+  DROP MATERIALIZED VIEW IF EXISTS per_minute_late;
+  DROP MATERIALIZED VIEW IF EXISTS two_minutes;
+  DROP MATERIALIZED VIEW IF EXISTS per_session;
+  DROP TABLE IF EXISTS taps;
+  CREATE TABLE taps (user VARCHAR, ts TIMESTAMP);
+  INSERT INTO taps VALUES
+    ('ann', '2026-09-29 10:00:05'),
+    ('ann', '2026-09-29 10:00:35'),
+    ('bob', '2026-09-29 10:00:50'),
+    ('ann', '2026-09-29 10:01:20'),
+    ('bob', '2026-09-29 10:01:40'),
+    ('bob', '2026-09-29 10:02:30')
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+import { Aside } from '@astrojs/starlight/components';
+import Connect from '../../../components/Connect.astro';
 
-A window keeps each time bucket of rows, such as each minute, once event time has moved past its end.
-A session keeps one key's run of rows once the gap after them has passed. Both come from `EMIT FINAL`
-on a materialized view, and each is written once, so a total for a closed minute doesn't change.
+A window is a bucket of time: a minute, a run of minutes that moves on every minute, or one visit by a user.
+A view over a window keeps each bucket once it is over. So a total you have read doesn't change later.
 
-## Windows: each group once it's over
+| You want | Use |
+|---|---|
+| a total for each minute, which doesn't change once it is shown | [Fixed windows](#fixed-windows) |
+| a count over the last two minutes, moving on every minute | [Sliding windows](#sliding-windows) |
+| the rows of each visit, split by a quiet gap | [Sessions](#sessions) |
 
-A grouped view keeps running totals: a group changes with every row that arrives. Add `EMIT FINAL`
-and the view keeps each group only once it is over, when event time has moved past it. Group by a
-time bucket of an event-time column: `date_bin`, `date_trunc`, a date, or any expression that only
-grows as time does.
-
-```sql
-CREATE TABLE taps (user VARCHAR, ts TIMESTAMP);
-```
-
-<Tabs syncKey="lang">
-  <TabItem label="SQL">
-    ```sql
-    -- Taps per user and minute, with ten seconds for late rows
-    CREATE MATERIALIZED VIEW per_minute WITH (lateness = '10 seconds') AS
-    SELECT date_bin(INTERVAL '1 minute', ts) AS minute, user, count(*) AS n
-    FROM taps
-    GROUP BY 1, 2
-    EMIT FINAL;
-    ```
-  </TabItem>
-  <TabItem label="Python">
-    ```python
-    import pondra
-
-    # Connect to the node on this machine
-    db = pondra.connect("http://localhost:8080")
-
-    # The same view, by the client's own call
-    db.view(
-        "per_minute",
-        "SELECT date_bin(INTERVAL '1 minute', ts) AS minute, user, count(*) AS n "
-        "FROM taps GROUP BY 1, 2",
-        materialized=True,
-        lateness="10 seconds",
-        emit="final",
-    )
-    ```
-  </TabItem>
-  <TabItem label="JavaScript">
-    ```js
-    import { connect } from "pondra";
-
-    // Connect to the node on this machine
-    const db = connect("http://localhost:8080");
-
-    // The same view, by the client's own call
-    await db.view("per_minute",
-      "SELECT date_bin(INTERVAL '1 minute', ts) AS minute, user, count(*) AS n " +
-        "FROM taps GROUP BY 1, 2",
-      { materialized: true, lateness: "10 seconds", emit: "final" });
-    ```
-  </TabItem>
-</Tabs>
-
-`lateness` is how far out of order rows may arrive. The **watermark** is the newest event time in
-the stream less that lateness, and a minute is over when the watermark passes its end. A row that
-is out of order by less than `lateness` always counts.
+The examples start from six taps: who tapped, and when.
 
 ```sql
--- Taps over three minutes
-INSERT INTO taps VALUES
-  ('ann', '2026-09-29 10:00:05'),
-  ('ann', '2026-09-29 10:00:35'),
-  ('bob', '2026-09-29 10:00:50'),
-  ('ann', '2026-09-29 10:01:20'),
-  ('bob', '2026-09-29 10:01:40'),
-  ('bob', '2026-09-29 10:02:30');
-```
-
-The leader looks for groups that are over twice a second, so give it a moment:
-
-```bash
-sleep 2
-```
-
-```sql
-SELECT minute, user, n FROM per_minute ORDER BY minute, user;
+-- The taps, with the user and the time of each
+SELECT user, ts
+FROM taps
+ORDER BY ts, user;
 ```
 
 ```text
-minute               user  n
-2026-09-29T10:00:00  ann   2
-2026-09-29T10:00:00  bob   1
-2026-09-29T10:01:00  ann   1
-2026-09-29T10:01:00  bob   1
++------+---------------------+
+| user | ts                  |
++------+---------------------+
+| ann  | 2026-09-29T10:00:05 |
+| ann  | 2026-09-29T10:00:35 |
+| bob  | 2026-09-29T10:00:50 |
+| ann  | 2026-09-29T10:01:20 |
+| bob  | 2026-09-29T10:01:40 |
+| bob  | 2026-09-29T10:02:30 |
++------+---------------------+
 ```
 
-The 10:02 minute isn't there yet. The newest row is 10:02:30, so the watermark is 10:02:20, before
-the minute's end. The view's query run on its own answers it as it is now, open minute and all:
+<Connect />
+
+## Fixed windows
+
+`date_bin` puts each row's time into its minute. Group by that bucket, and end the query with `EMIT FINAL`.
+The view keeps each minute once the time has moved past its end. Here 10:00 and 10:01 are over, and 10:02 is still open.
 
 ```sql
--- The same counts, as a query over the table
+-- Taps per user and minute, each minute kept once it is over
+CREATE MATERIALIZED VIEW per_minute AS
+SELECT date_bin(INTERVAL '1 minute', ts) AS minute, user, count(*) AS n
+FROM taps
+GROUP BY 1, 2
+EMIT FINAL;
+```
+
+The view starts from the six taps already in the table. A window view fills a moment after it is made, so the Python block waits a second before it reads it:
+
+```python
+import time
+
+import pondra
+
+db = pondra.connect("http://localhost:8080")
+
+# Give the view a moment to fill, then read the minutes that are over
+time.sleep(1)
+db.sql("SELECT minute, user, n FROM per_minute ORDER BY 1, 2").show()
+```
+
+```text
++---------------------+------+---+
+| minute              | user | n |
++---------------------+------+---+
+| 2026-09-29T10:00:00 | ann  | 2 |
+| 2026-09-29T10:00:00 | bob  | 1 |
+| 2026-09-29T10:01:00 | ann  | 1 |
+| 2026-09-29T10:01:00 | bob  | 1 |
++---------------------+------+---+
+```
+
+The open minute, 10:02, isn't in the view yet: the view keeps a minute once the **watermark** has passed its end. The
+watermark is the newest time in the table, less `lateness`, which is none here. A query over the table counts 10:02 as it
+stands now:
+
+```sql
+-- The same counts from the table, the open minute too
 SELECT date_bin(INTERVAL '1 minute', ts) AS minute, user, count(*) AS n
 FROM taps
 GROUP BY 1, 2
@@ -110,73 +105,23 @@ ORDER BY 1, 2;
 ```
 
 ```text
-minute               user  n
-2026-09-29T10:00:00  ann   2
-2026-09-29T10:00:00  bob   1
-2026-09-29T10:01:00  ann   1
-2026-09-29T10:01:00  bob   1
-2026-09-29T10:02:00  bob   1
++---------------------+------+---+
+| minute              | user | n |
++---------------------+------+---+
+| 2026-09-29T10:00:00 | ann  | 2 |
+| 2026-09-29T10:00:00 | bob  | 1 |
+| 2026-09-29T10:01:00 | ann  | 1 |
+| 2026-09-29T10:01:00 | bob  | 1 |
+| 2026-09-29T10:02:00 | bob  | 1 |
++---------------------+------+---+
 ```
 
-A view made over rows already in the table starts from them, and keeps each group of them that is
-over at once.
+A later row, after 10:03, would close 10:02 and put it in the view.
 
-### Late rows
+## Sliding windows
 
-A row that arrives after its group was kept is late. It is in the table, and the view keeps what
-it had. `pondra.flows` counts each view's late rows:
-
-```sql
-INSERT INTO taps VALUES ('ann', '2026-09-29 10:00:59');
-```
-
-```bash
-sleep 1
-```
-
-```sql
-SELECT name, late_rows
-FROM pondra.flows
-WHERE name = 'per_minute';
-```
-
-```text
-name        late_rows
-per_minute  1
-```
-
-If the count keeps growing, raise `lateness`: each group is then kept that much later. The view
-keeps what it has kept, and its open groups wait the new time:
-
-```sql
-ALTER MATERIALIZED VIEW per_minute SET (lateness = '1 minute');
-```
-
-`RESET (lateness)` takes it back to none.
-
-### When the stream goes quiet
-
-The watermark moves with the rows, so the last group of a stream that stops waits for the next
-row. `idle` moves it on with the clock once no newer row has come for that long:
-
-```sql
--- Taps per minute, with an idle time of 30 seconds
-CREATE MATERIALIZED VIEW per_minute_now WITH (idle = '30 seconds') AS
-SELECT date_trunc('minute', ts) AS minute, count(*) AS n
-FROM taps
-GROUP BY 1
-EMIT FINAL;
-```
-
-A row that comes for a group kept that way is late.
-
-### Sliding windows
-
-`HOP(ts, INTERVAL '1 minute', INTERVAL '2 minutes')` in the GROUP BY keeps a window two minutes long
-starting every minute, each once, when it is over. Pondra adds `window_start` and `window_end`, or
-the SELECT names them where it wants them (`window_start AS minute`). Each row is added once, to its
-minute, and each window adds up the minutes it covers, so the view counts, sums, and keeps a min or
-a max (an average is its sum over its count, divided as you read it):
+`HOP` in the `GROUP BY` keeps a window as long as its size, and starts a new one every slide. Here each window is two
+minutes long and starts every minute, so each tap is in two windows. A window is kept once it is over, as a minute is.
 
 ```sql
 -- Taps per user, in two-minute windows that start every minute
@@ -187,115 +132,138 @@ GROUP BY user, HOP(ts, INTERVAL '1 minute', INTERVAL '2 minutes')
 EMIT FINAL;
 ```
 
-```bash
-sleep 2
-```
-
-```sql
-SELECT window_start, window_end, user, n
-FROM two_minutes
-ORDER BY 1, 3;
-```
-
-```text
-window_start         window_end           user  n
-2026-09-29T09:59:00  2026-09-29T10:01:00  ann   3
-2026-09-29T09:59:00  2026-09-29T10:01:00  bob   1
-2026-09-29T10:00:00  2026-09-29T10:02:00  ann   4
-2026-09-29T10:00:00  2026-09-29T10:02:00  bob   2
-```
-
-A window starts every minute, so the one from 9:59 holds the first rows too. The slide divides the
-size; a window as long as its slide is a plain `date_bin` bucket.
-
-A total over the last five minutes, at any time you read it, is a window frame over the minutes kept.
-Each row is counted once, in its minute, and the frame adds five of them up when it is read:
-
-```sql
--- Each minute, with the last five minutes of the same user
-SELECT minute, user,
-  sum(n) OVER (
-    PARTITION BY user
-    ORDER BY minute
-    RANGE BETWEEN INTERVAL '4 minutes' PRECEDING AND CURRENT ROW
-  ) AS last_five
-FROM per_minute
-ORDER BY minute, user;
+```python
+# Give the view a moment to fill, then read the windows that are over
+time.sleep(1)
+db.sql(
+    """
+    SELECT window_start, window_end, user, n
+    FROM two_minutes
+    ORDER BY window_start, user
+    """
+).show()
 ```
 
 ```text
-minute               user  last_five
-2026-09-29T10:00:00  ann   2
-2026-09-29T10:00:00  bob   1
-2026-09-29T10:01:00  ann   3
-2026-09-29T10:01:00  bob   2
++---------------------+---------------------+------+---+
+| window_start        | window_end          | user | n |
++---------------------+---------------------+------+---+
+| 2026-09-29T09:59:00 | 2026-09-29T10:01:00 | ann  | 2 |
+| 2026-09-29T09:59:00 | 2026-09-29T10:01:00 | bob  | 1 |
+| 2026-09-29T10:00:00 | 2026-09-29T10:02:00 | ann  | 3 |
+| 2026-09-29T10:00:00 | 2026-09-29T10:02:00 | bob  | 2 |
++---------------------+---------------------+------+---+
 ```
 
-## Session windows
+Pondra adds `window_start` and `window_end` to the view. The windows add up the minutes they cover, so a sliding
+view counts, sums, and keeps a minimum or a maximum. An average is its sum over its count.
 
-A session is one key's rows with no gap longer than an interval between them. Group by the key and
-`SESSION(ts, INTERVAL …)`, then add `EMIT FINAL`. Pondra adds `session_start` and `session_end` (the
-last row plus the gap) and keeps each session once, whole, when the watermark passes its end.
+## Sessions
+
+A session is one user's rows with no gap longer than the interval between them. Group by the user and
+`SESSION(ts, INTERVAL …)`, then end with `EMIT FINAL`. Pondra adds `session_start`, and `session_end`, which is the
+last row plus the gap.
 
 ```sql
--- A table of visits, with the amount of each
-CREATE TABLE visits (user VARCHAR, ts TIMESTAMP, amount BIGINT);
-
--- Sessions per user, split by 30 seconds with no visit
-CREATE MATERIALIZED VIEW sessions WITH (lateness = '5 seconds') AS
-SELECT user, count(*) AS n, sum(amount) AS spent
-FROM visits
-GROUP BY user, SESSION(ts, INTERVAL '30 seconds')
+-- Visits per user, split where there is a gap of 40 seconds
+CREATE MATERIALIZED VIEW per_session WITH (lateness = '5 seconds') AS
+SELECT user, count(*) AS n
+FROM taps
+GROUP BY user, SESSION(ts, INTERVAL '40 seconds')
 EMIT FINAL;
-
-INSERT INTO visits VALUES
-  ('ann', '2026-09-29 10:00:00', 2),
-  ('ann', '2026-09-29 10:00:10', 2),
-  ('ann', '2026-09-29 10:00:20', 2),
-  ('bob', '2026-09-29 10:00:00', 2),
-  ('bob', '2026-09-29 10:00:25', 2),
-  ('bob', '2026-09-29 10:02:00', 2),
-  ('cy',  '2026-09-29 10:05:00', 2);
 ```
 
-```bash
-sleep 2
-```
-
-```sql
-SELECT user, n, spent, session_start, session_end
-FROM sessions
-ORDER BY user, session_start;
+```python
+# Give the view a moment to fill, then read the visits that are over
+time.sleep(1)
+db.sql(
+    """
+    SELECT user, n, session_start, session_end
+    FROM per_session
+    ORDER BY user, session_start
+    """
+).show()
 ```
 
 ```text
-user  n  spent  session_start        session_end
-ann   3  6      2026-09-29T10:00:00  2026-09-29T10:00:50
-bob   2  4      2026-09-29T10:00:00  2026-09-29T10:00:55
-bob   1  2      2026-09-29T10:02:00  2026-09-29T10:02:30
++------+---+---------------------+---------------------+
+| user | n | session_start       | session_end         |
++------+---+---------------------+---------------------+
+| ann  | 2 | 2026-09-29T10:00:05 | 2026-09-29T10:01:15 |
+| ann  | 1 | 2026-09-29T10:01:20 | 2026-09-29T10:02:00 |
+| bob  | 1 | 2026-09-29T10:00:50 | 2026-09-29T10:01:30 |
+| bob  | 1 | 2026-09-29T10:01:40 | 2026-09-29T10:02:20 |
++------+---+---------------------+---------------------+
 ```
 
-Bob's rows at 10:00:25 and 10:02:00 are more than 30 seconds apart, so they are two sessions. Cy's
-row moved the watermark to 10:04:55, which closed everything before it. A row that falls inside a
-session already kept is late, and is left out. A row behind the watermark whose session isn't over
-yet still counts. A session view made over rows already in the table starts from them, as a window
-view does.
+Ann's first two taps are 30 seconds apart, so they are one visit. The tap at 10:01:20 is 45 seconds on, so it starts
+a second one. Bob's taps are 50 seconds apart, so each is a visit of its own.
 
 <Aside type="caution">
-A row that comes after its session was kept is left out, and nothing counts it. Give `lateness` as long
-as your rows may be out of order.
+A tap that comes after its visit was kept is left out, and nothing counts it. A tap behind the watermark whose visit is
+still open does count. Give `lateness` as long as your rows may be out of order.
 </Aside>
 
-<Aside type="note">
-Before `EMIT FINAL`, windows and sessions were options of the view. They are retired: a statement
-that gives one is refused, naming what to write instead, and a view made with them keeps working.
-</Aside>
+## Late rows
 
-## What windows and sessions don't do yet
+A row is late when its minute was kept before the row came. Give the view `lateness` to let rows arrive out of order:
+the watermark then trails the newest time by that much. This view waits ten seconds. A row out of order by less than
+that always counts.
 
-- There is one watermark per source table, not per partition or node. A source that goes quiet
-  holds it: its last sessions wait for more rows (a window view's `idle` moves it on).
-- Top-N by event time and timers don't exist. For patterns in ordered rows, use
-  [`MATCH_RECOGNIZE`](/pondra/sql/row-patterns/).
-- A window view's late rows are counted (`pondra.flows`' `late_rows`), not kept apart; there's no
-  side output for them. A session view leaves its late rows out without counting them yet.
+```sql
+-- A minute counts for ten seconds after the time has moved past it
+CREATE MATERIALIZED VIEW per_minute_late WITH (lateness = '10 seconds') AS
+SELECT date_bin(INTERVAL '1 minute', ts) AS minute, user, count(*) AS n
+FROM taps
+GROUP BY 1, 2
+EMIT FINAL;
+```
+
+```python
+import time
+
+# Give the view a moment to fill, before the late row comes
+time.sleep(1)
+```
+
+```sql
+-- Ann's tap at 10:00:59 comes after its minute was kept
+INSERT INTO taps VALUES ('ann', '2026-09-29 10:00:59');
+```
+
+```python
+# Give the view a moment to take the row, then count the rows that came late
+time.sleep(1)
+db.sql(
+    """
+    SELECT name, late_rows
+    FROM pondra.flows
+    WHERE name = 'per_minute_late'
+    """
+).show()
+```
+
+```text
++-----------------+-----------+
+| name            | late_rows |
++-----------------+-----------+
+| per_minute_late | 1         |
++-----------------+-----------+
+```
+
+The late row is in the table, but the view keeps what it had. If the count keeps growing, raise `lateness`, and the open
+minutes wait the new time: `ALTER MATERIALIZED VIEW per_minute_late SET (lateness = '1 minute')`. [The option](/pondra/sql/create-materialized-view/#lateness)
+says more.
+
+## Good to know
+
+- A window or a session fills a moment after its rows are written, so wait before you read it, as the Python blocks do.
+- A session view leaves out a row that comes after its session was kept, and doesn't count it. A window view counts such a row in `late_rows`, and keeps what it had.
+- There is one watermark per source table, not per partition or node. A source that goes quiet holds it, so its last windows wait for the next row unless the view has an `idle` time.
+- Pondra has no top-N by event time and no timers. For a pattern in ordered rows, use [`MATCH_RECOGNIZE`](/pondra/sql/row-patterns/).
+
+## Related
+
+- [Keep a view current](/pondra/guides/views/): the views the windows are made of.
+- [Join two streams](/pondra/guides/stream-joins/): rows of two tables matched as they arrive, within a time.
+- [CREATE MATERIALIZED VIEW](/pondra/sql/create-materialized-view/#windows-and-sessions): every window option, with its examples.

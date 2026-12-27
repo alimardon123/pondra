@@ -1,0 +1,601 @@
+---
+title: COPY
+description: Load files into a table once each, write a query's rows to files, or load rows from psql.
+setup: |
+  DROP TABLE IF EXISTS sales;
+  CREATE TABLE sales (id BIGINT, item VARCHAR, qty INT, amount DOUBLE);
+  DROP TABLE IF EXISTS orders;
+  CREATE TABLE orders (id BIGINT, item VARCHAR, region VARCHAR, qty INT);
+  INSERT INTO orders VALUES (1, 'tea', 'eu', 2), (2, 'cake', 'us', 1), (3, 'pie', 'eu', 4)
+after: SELECT id, item, qty, amount FROM sales ORDER BY id
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`COPY` moves rows between tables and files. `COPY INTO` loads files into a table, and it loads each file once, so a
+folder that gets a new file each night can be loaded every night. `COPY … TO` writes a query's rows out as files, and
+`COPY … FROM STDIN` takes rows from a Postgres client such as `psql`.
+
+Load the files of a folder into a table. These two files are the day's sales, with one header line each:
+
+```bash
+# Two daily files, in a folder here and in the lake's own files
+mkdir -p drop
+printf 'id,item,qty,amount\n1,tea,2,7.0\n2,cake,1,4.5\n' > drop/day1.csv
+printf 'id,item,qty,amount\n3,pie,1,4.0\n' > drop/day2.csv
+curl -s -T drop/day1.csv localhost:8080/files/drop/day1.csv
+curl -s -T drop/day2.csv localhost:8080/files/drop/day2.csv
+```
+
+<Ways
+  sql={`-- Load each file in the folder, once
+    COPY INTO sales FROM 'drop/' (FORMAT csv, HEADER true);`}
+  ours
+/>
+
+```text
++----+------+-----+--------+
+| id | item | qty | amount |
++----+------+-----+--------+
+| 1  | tea  | 2   | 7.0    |
+| 2  | cake | 1   | 4.5    |
+| 3  | pie  | 1   | 4.0    |
++----+------+-----+--------+
+```
+
+The examples load into `sales`, which starts empty. The files above hold the rows they load. `orders` holds the
+orders that `COPY … TO` writes out, and it starts with these rows:
+
+```sql
+-- The orders to write out
+SELECT * FROM orders ORDER BY id;
+```
+
+```text
++----+------+--------+-----+
+| id | item | region | qty |
++----+------+--------+-----+
+| 1  | tea  | eu     | 2   |
+| 2  | cake | us     | 1   |
+| 3  | pie  | eu     | 4   |
++----+------+--------+-----+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- Load files into a table, each file once
+COPY INTO table FROM 'path or URL' [(FORMAT format, option, …)];
+
+-- Write a query's rows to files
+COPY (SELECT …) TO 'path or URL' (FORMAT format, option, …);
+
+-- The same, for a whole table
+COPY table TO 'path or URL' (FORMAT format, option, …);
+
+-- Take rows from a Postgres client
+COPY table FROM STDIN [(FORMAT format, option, …)];
+```
+
+`COPY INTO` reads files into a table. `COPY … TO` writes a query's rows to files. `COPY … FROM STDIN` is the Postgres
+port's, and it is the one form that takes rows over a connection.
+
+| Option | What it does |
+|---|---|
+| [A folder or a pattern](#a-folder-or-a-pattern) | The files of a folder, or the files a pattern names. Each file loads once. |
+| [A query for the source](#a-query-for-the-source) | `FROM (SELECT …)` reads a file in a query, so you choose the columns. |
+| [FORMAT](#a-files-format) | `csv`, `parquet`, `json` or `arrow`. Without it, the file's ending says which. |
+| [HEADER](#a-header-line) | Whether the first line names the columns. |
+| [DELIMITER](#a-delimiter) | The character between the values of a CSV file. `DELIM` and `SEP` are the same. |
+| [QUOTE](#a-quote-character) | The character that wraps a value which holds the delimiter. |
+| [COMMENT](#a-comment-character) | Lines that start with this character are skipped. |
+| [COMPRESSION](#a-files-compression) | The compression of a file that is compressed, such as `gzip`. |
+| [FORCE](#load-a-file-again) | Loads a file again, even if it loaded before. |
+| [FORMAT for writing](#write-a-format) | `parquet`, `csv`, `json`, `arrow`, `delta` or `iceberg`, for `COPY … TO`. |
+| [PARTITION_BY](#partition-the-folders) | One folder for each value of the columns you name. |
+| [COMPRESSION for writing](#compress-the-files) | How a written file is compressed. |
+| [ROW_GROUP_SIZE](#compress-the-files) | How many rows a Parquet row group holds. |
+| [OVERWRITE and APPEND](#overwrite-or-append-a-folder) | What a folder that holds files does with a new write. |
+| [Write a topic](#write-a-topic) | `kafka://` sends each row as a message; `KEY` names the column that keys it. |
+
+## Load files into a table
+
+### A folder or a pattern
+
+Name a folder to load every file in it, or a pattern to load the files it matches. A file loads once, and a file the
+table has taken before is skipped.
+
+**When to use it:** a source writes one file for each day into the same folder.
+
+<Ways
+  sql={`-- Only the files that match the pattern
+    COPY INTO sales FROM 'drop/day*.csv' (FORMAT csv, HEADER true);`}
+  ours
+/>
+
+```text
++----+------+-----+--------+
+| id | item | qty | amount |
++----+------+-----+--------+
+| 1  | tea  | 2   | 7.0    |
+| 2  | cake | 1   | 4.5    |
+| 3  | pie  | 1   | 4.0    |
++----+------+-----+--------+
+```
+
+### A query for the source
+
+`FROM (SELECT …)` reads a file inside a query, so you choose its columns and their order. The query names one file
+with a string, and that file is loaded once, as a plain file is.
+
+**When to use it:** the file has columns the table doesn't keep, or they come in a different order.
+
+<Ways
+  sql={`-- Keep only the orders of more than one item
+    COPY INTO sales FROM (
+      SELECT id, item, qty, amount
+      FROM read_csv('drop/day1.csv', header => true)
+      WHERE qty > 1
+    );`}
+  ours
+/>
+
+```text
++----+------+-----+--------+
+| id | item | qty | amount |
++----+------+-----+--------+
+| 1  | tea  | 2   | 7.0    |
++----+------+-----+--------+
+```
+
+### A file's format
+
+`FORMAT` says whether the file is `csv`, `parquet`, `json` or `arrow`. Without it, the file's ending says which.
+An installed extension's format is named the same way, by its name or by its ending.
+
+**When to use it:** a file has no ending, or its ending doesn't say its format.
+
+```bash
+# One more sale, written as a Parquet file in its own folder
+mkdir -p parquet
+pondra sql --dir lake \
+  "COPY (SELECT 6 AS id, 'milk' AS item, 3 AS qty, 6.5 AS amount)
+   TO 'parquet/day4.parquet' (FORMAT parquet)"
+curl -s -T parquet/day4.parquet localhost:8080/files/parquet/day4.parquet
+```
+
+<Ways
+  sql={`-- A Parquet file of one more sale
+    COPY INTO sales FROM 'parquet/day4.parquet' (FORMAT parquet);`}
+  ours
+/>
+
+```text
++----+------+-----+--------+
+| id | item | qty | amount |
++----+------+-----+--------+
+| 6  | milk | 3   | 6.5    |
++----+------+-----+--------+
+```
+
+### A header line
+
+`HEADER true` matches the columns by the names in the file's first line, so their order doesn't matter. `HEADER false`
+matches them by position: the file's first value goes to the table's first column. A file may have fewer columns than
+the table, but not more.
+
+**When to use it:** a file has no names in its first line.
+
+```bash
+# A file with no names in its first line
+mkdir -p noheader
+printf '7,pear,1,3.5\n' > noheader/day5.csv
+curl -s -T noheader/day5.csv localhost:8080/files/noheader/day5.csv
+```
+
+<Ways
+  sql={`-- No names in the file: its columns go by their place
+    COPY INTO sales FROM 'noheader/day5.csv' (FORMAT csv, HEADER false);`}
+  ours
+/>
+
+```text
++----+------+-----+--------+
+| id | item | qty | amount |
++----+------+-----+--------+
+| 7  | pear | 1   | 3.5    |
++----+------+-----+--------+
+```
+
+### A delimiter
+
+`DELIMITER` is the one character that separates the values of a CSV line. It must be one character.
+
+**When to use it:** a file from a country that writes decimals with a comma, or a spreadsheet's export with `;`.
+
+```bash
+# A file whose values are split by semicolons
+mkdir -p semi
+printf 'id;item;qty;amount\n8;fig;2;5.0\n' > semi/day6.csv
+curl -s -T semi/day6.csv localhost:8080/files/semi/day6.csv
+```
+
+<Ways
+  sql={`-- The values are split by semicolons
+    COPY INTO sales FROM 'semi/day6.csv' (FORMAT csv, HEADER true, DELIMITER ';');`}
+  ours
+/>
+
+```text
++----+------+-----+--------+
+| id | item | qty | amount |
++----+------+-----+--------+
+| 8  | fig  | 2   | 5.0    |
++----+------+-----+--------+
+```
+
+### A quote character
+
+`QUOTE` is the character that wraps a value. Inside the quotes, the delimiter is part of the value. The default is the
+double quote.
+
+**When to use it:** a file wraps its values in single quotes.
+
+```bash
+# A file whose values are wrapped in single quotes
+mkdir -p quoted
+printf "id,item,qty,amount\n9,'pie, big',1,4.0\n" > quoted/day7.csv
+curl -s -T quoted/day7.csv localhost:8080/files/quoted/day7.csv
+```
+
+<Ways
+  sql={`-- Single quotes keep the comma inside the item name
+    COPY INTO sales FROM 'quoted/day7.csv' (FORMAT csv, HEADER true, QUOTE '''');`}
+  ours
+/>
+
+```text
++----+----------+-----+--------+
+| id | item     | qty | amount |
++----+----------+-----+--------+
+| 9  | pie, big | 1   | 4.0    |
++----+----------+-----+--------+
+```
+
+### A comment character
+
+`COMMENT` names a character. A line that starts with it is skipped, wherever it is in the file.
+
+**When to use it:** a file starts with a note about where it came from.
+
+```bash
+# A file that starts with a note line
+mkdir -p comment
+printf '# exported by the shop\nid,item,qty,amount\n10,kiwi,3,2.5\n' > comment/day8.csv
+curl -s -T comment/day8.csv localhost:8080/files/comment/day8.csv
+```
+
+<Ways
+  sql={`-- The first line is a note, not a row
+    COPY INTO sales FROM 'comment/day8.csv' (FORMAT csv, HEADER true, COMMENT '#');`}
+  ours
+/>
+
+```text
++----+------+-----+--------+
+| id | item | qty | amount |
++----+------+-----+--------+
+| 10 | kiwi | 3   | 2.5    |
++----+------+-----+--------+
+```
+
+### A file's compression
+
+`COMPRESSION` says how a compressed file is packed, such as `gzip`, when its ending doesn't say it.
+
+**When to use it:** a daily export arrives gzipped.
+
+```bash
+# A gzipped file of one more sale
+mkdir -p gz
+printf 'id,item,qty,amount\n11,plum,2,3.0\n' | gzip -c > gz/day9.csv.gz
+curl -s -T gz/day9.csv.gz localhost:8080/files/gz/day9.csv.gz
+```
+
+<Ways
+  sql={`-- A gzipped file, read as a CSV
+    COPY INTO sales FROM 'gz/day9.csv.gz' (FORMAT csv, HEADER true, COMPRESSION gzip);`}
+  ours
+/>
+
+```text
++----+------+-----+--------+
+| id | item | qty | amount |
++----+------+-----+--------+
+| 11 | plum | 2   | 3.0    |
++----+------+-----+--------+
+```
+
+### Load a file again
+
+`FORCE true` loads a file even when it loaded before. Without it, a file that has been loaded is skipped, and a file
+that changed under its name loads again on its own.
+
+**When to use it:** a load went wrong, and the file has to go in again.
+
+<Ways
+  sql={`-- Load the first day again, though it was loaded before
+    COPY INTO sales FROM 'drop/day1.csv' (FORMAT csv, HEADER true, FORCE true);`}
+  ours
+/>
+
+```text
++----+------+-----+--------+
+| id | item | qty | amount |
++----+------+-----+--------+
+| 1  | tea  | 2   | 7.0    |
+| 2  | cake | 1   | 4.5    |
++----+------+-----+--------+
+```
+
+A few more options take the names `read_csv` takes:
+
+- `ESCAPE` is the character that escapes a quote inside a quoted value.
+- `NEW_LINE` is the line ending the file uses.
+- `NEWLINES_IN_VALUES true` reads a quoted value that holds a line break as one value.
+- `ALL_VARCHAR true` reads every column as text, so a value that doesn't fit its column's type loads instead of
+  stopping the file.
+
+## Write a query's rows to files
+
+`COPY … TO` writes files outside the lake: on your machine, or in a bucket. Only the node's owner writes to a folder on
+a machine: the `pondra` shell and `pondra sql`, as below. A bucket is written with a secret whose scope covers it.
+
+### Write a format
+
+`FORMAT` says which file the rows become. `parquet`, `csv`, `json` and `arrow` are single files or folders of them.
+`delta` and `iceberg` write a table that other engines read. An installed extension can add a format too, and
+`FORMAT` takes its name: see [File formats](/pondra/guides/extension-formats/#file-formats).
+
+**When to use it:** another tool reads the rows, such as Spark, DuckDB or a BI tool.
+
+```bash
+# The orders as one Parquet file, one CSV file and one JSON file
+pondra lake <<'SQL'
+-- The orders as one Parquet file, for another tool
+COPY (SELECT * FROM orders ORDER BY id) TO 'out/orders.parquet' (FORMAT parquet);
+
+-- The orders as one CSV file, with a header line
+COPY orders TO 'out/orders.csv' (FORMAT csv, HEADER true);
+
+-- The orders as JSON lines
+COPY orders TO 'out/orders.json' (FORMAT json);
+SQL
+```
+
+```text
+{"copied":3,"to":"out/orders.parquet"}
+{"copied":3,"to":"out/orders.csv"}
+{"copied":3,"to":"out/orders.json"}
+```
+
+### Partition the folders
+
+`PARTITION_BY (column, …)` writes one folder for each value of the columns, in Hive's `column=value` names. The
+column's value is then in the folder's name, not in the file.
+
+**When to use it:** a reader asks for one region at a time, and it should open only that region's files.
+
+```bash
+# One folder for each region, then the eu folder read back
+pondra lake <<'SQL'
+-- One folder for each region, with the orders in it
+COPY orders TO 'out/by_region/' (FORMAT parquet, PARTITION_BY (region));
+SQL
+
+# Read the eu folder back, with its region column from the folder's name
+pondra sql --dir lake "SELECT id, item, region, qty
+  FROM read_parquet('out/by_region/*/*.parquet', hive_partitioning => true)
+  WHERE region = 'eu'
+  ORDER BY id"
+```
+
+```text
+{"copied":3,"to":"out/by_region/"}
++----+------+--------+-----+
+| id | item | region | qty |
++----+------+--------+-----+
+| 1  | tea  | eu     | 2   |
+| 3  | pie  | eu     | 4   |
++----+------+--------+-----+
+```
+
+### Header and delimiter of a CSV
+
+`HEADER` writes the column names as the first line, and it is on by default. `DELIMITER` is the character between the
+values, one character long.
+
+**When to use it:** a spreadsheet program reads the file, and it wants `;` between the values.
+
+```bash
+# A header line, and ; between the values; then no header line at all
+pondra lake <<'SQL'
+-- A header line, and ; between the values
+COPY orders TO 'out/orders_semi.csv' (FORMAT csv, HEADER true, DELIMITER ';');
+
+-- No header line, for a reader that wants the values only
+COPY orders TO 'out/orders_bare.csv' (FORMAT csv, HEADER false);
+SQL
+```
+
+```text
+{"copied":3,"to":"out/orders_semi.csv"}
+{"copied":3,"to":"out/orders_bare.csv"}
+```
+
+### Compress the files
+
+`COMPRESSION` packs the file: `zstd`, `snappy`, `gzip` or `brotli` for Parquet, and `gzip` for CSV and JSON.
+`ROW_GROUP_SIZE` sets how many rows a Parquet row group holds, so a reader can skip the groups it doesn't need.
+
+**When to use it:** the files are large, or a reader reads only part of them.
+
+```bash
+# A zstd-compressed Parquet file, with row groups of two rows; a gzipped CSV file
+pondra lake <<'SQL'
+-- A zstd-compressed Parquet file, with row groups of two rows
+COPY orders TO 'out/orders_zstd.parquet'
+  (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 2);
+
+-- A gzipped CSV file
+COPY orders TO 'out/orders_gz.csv' (FORMAT csv, HEADER true, COMPRESSION gzip);
+SQL
+```
+
+```text
+{"copied":3,"to":"out/orders_zstd.parquet"}
+{"copied":3,"to":"out/orders_gz.csv"}
+```
+
+### Overwrite or append a folder
+
+A folder that already holds files refuses a write, unless you say what to do. `OVERWRITE` replaces the files with the
+new ones. `APPEND` adds the new files beside the old. `OVERWRITE_OR_IGNORE` also adds beside them, and it doesn't delete
+any: despite its name, it never replaces a file.
+
+**When to use it:** `OVERWRITE` for a folder that is rebuilt each night, and `APPEND` for a folder that grows by one
+write each time.
+
+```bash
+# Write the folder, replace its files with one order, then add the orders again
+pondra lake <<'SQL'
+-- Write the folder first
+COPY orders TO 'out/daily/' (FORMAT csv, HEADER true);
+
+-- Replace the folder's files with one order
+COPY (SELECT * FROM orders WHERE id = 1)
+  TO 'out/daily/' (FORMAT csv, HEADER true, OVERWRITE);
+
+-- Add the orders to the folder beside the one order it holds
+COPY orders TO 'out/daily/' (FORMAT csv, HEADER true, APPEND);
+SQL
+```
+
+```text
+{"copied":3,"to":"out/daily/"}
+{"copied":1,"to":"out/daily/"}
+{"copied":3,"to":"out/daily/"}
+```
+
+### Write a topic
+
+`COPY … TO` can send a query's rows to a Kafka topic instead of a file: one message for each row. `KEY` names the
+column whose value becomes each message's key.
+
+**When to use it:** other services read the rows from Kafka, as they read any stream.
+
+```sql norun
+-- Each order becomes one message, keyed by its id
+COPY (SELECT id, item, qty FROM orders)
+  TO 'kafka://broker:9092/orders' (FORMAT json, KEY id);
+```
+
+The broker is one you run, so this example is shown as text: point the URL at your own broker and topic.
+
+## Send rows with COPY FROM STDIN
+
+`COPY table FROM STDIN` takes rows from the connection, as Postgres does. It is the Postgres port's: psql and the
+drivers send it, and the rows come in CSV, text or binary format. Over HTTP it is refused, and an HTTP client sends
+`POST /append/table` or `INSERT` instead.
+
+**When to use it:** a Postgres tool loads rows into the lake, and it expects `COPY` to work.
+
+```bash
+# Two sales, sent through psql's COPY
+printf '12,fig,2,5.0\n13,kiwi,1,3.0\n' \
+  | psql -h localhost -p 5432 -c "COPY sales FROM STDIN (FORMAT csv)"
+```
+
+```text
+COPY 2
+```
+
+psql's `\copy sales FROM 'file.csv' WITH (FORMAT csv, HEADER true)` reads a file on your machine and sends it the
+same way.
+
+## Whole jobs
+
+### Load a folder every night
+
+A folder gets a new file each night. Load it each night: the files that loaded before are skipped, and `pondra.loads`
+lists what the table has taken.
+
+```sql
+-- Start with an empty table
+DROP TABLE IF EXISTS sales;
+
+-- An empty table with the four columns
+CREATE TABLE sales (id BIGINT, item VARCHAR, qty INT, amount DOUBLE);
+
+-- Load the folder; files loaded before are skipped
+COPY INTO sales FROM 'drop/' (FORMAT csv, HEADER true);
+
+-- Load it again: nothing new, so nothing is added
+COPY INTO sales FROM 'drop/' (FORMAT csv, HEADER true);
+
+-- The files the table has taken, and their rows
+SELECT file, rows
+FROM pondra.loads
+WHERE name = 'sales'
+ORDER BY file;
+```
+
+```text
++---------------------+------+
+| file                | rows |
++---------------------+------+
+| files/drop/day1.csv | 2    |
+| files/drop/day2.csv | 1    |
++---------------------+------+
+```
+
+## What it answers
+
+`COPY INTO` answers the rows it added and the files it loaded. A load that skips every file answers no rows and says
+why. `COPY … TO` answers how many rows it wrote and where.
+
+```text
+{"rows":3,"loaded":[{"file":"files/drop/day1.csv","version":"…","rows":2},{"file":"files/drop/day2.csv","version":"…","rows":1}]}
+{"rows":0,"loaded":[],"notice":"every file under 'drop/' was loaded before; FORCE true loads them again"}
+{"copied":3,"to":"out/orders.parquet"}
+```
+
+## Good to know
+
+- A table made again starts with no files loaded: after `DROP TABLE` and `CREATE TABLE`, the same folder loads again.
+- A value the column refuses stops the whole file, with `22P02` for a value of the wrong type and `22003` for a number
+  too big for its column. The file loads nothing, and the error names the file and the line.
+- `COPY … TO` writes a folder on a machine only for the node's owner. Over HTTP, a path on a machine is refused with
+  `42501`, so the Python, JavaScript and PySpark clients that connect to a node are refused too. A Python connection
+  that opens a folder, `pondra.connect("folder")`, is the owner. A `COPY … TO` into the lake's own folder is refused.
+- `COPY … FROM STDIN` is refused over HTTP (`0A000`). Use psql, a Postgres driver, or `POST /append/table` instead.
+- A Delta or Iceberg folder that is empty gets a new table. One that holds a table is refused without `APPEND` or
+  `OVERWRITE`.
+- In CSV, NULL is an empty field and an empty text is `""`. Bytes are written as `\x00ff` in CSV and JSON, and JSON's NaN
+  and infinities as text. A Parquet file holds an `INTERVAL` or `INET` column as its text. A name that ends in `.tsv`
+  gets tabs.
+- DataFusion's words work in `COPY … TO` as well: `STORED AS`, `PARTITIONED BY` and `OPTIONS`, in which `'format.has_header'`,
+  `'format.delimiter'` and `'format.max_row_group_size'` mean `HEADER`, `DELIMITER` and `ROW_GROUP_SIZE`.
+  Its writers' other options pass through too, such as `'format.compression' 'zstd(10)'`. One that isn't the format's is
+  refused.
+
+## Related
+
+- [Load CSV, JSON and Parquet files](/pondra/guides/load-data/): the ways rows get into a table, with `COPY INTO` as one of them.
+- [Query files and other lakes](/pondra/guides/files-and-other-lakes/): reading and writing files, in buckets and in other
+  engines' tables.
+- [INSERT](/pondra/sql/insert/): adds rows you write out, or rows a query gives.
+- [Postgres port](/pondra/reference/postgres/): the Postgres port that takes `COPY … FROM STDIN` from psql and drivers.
