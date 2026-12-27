@@ -234,13 +234,13 @@ fn overlaps(s: &Span, cuts: &[ScalarValue], i: usize) -> bool {
     (after_lo && before_hi) || (i == 0 && s.nulls)
 }
 
-/// The columns of `meta` a query can be sliced by: named in its text (by SQL's names), with an order that is SQL's in its files too (a jsonb's isn't:
-/// 10 comes before 9 there). Their stored names: files' ranges and a slice's scan know them so (ADR-022).
+/// The columns of `meta` a query can be sliced by: named in its text (by SQL's names), with an
+/// order. Their stored names: files' ranges and a slice's scan know them so (ADR-022).
 fn named(meta: &TableMeta, words: &HashSet<String>) -> Result<Vec<(String, DataType)>> {
     let schema = meta.read_schema()?;
     let key = |t: &DataType| t.is_integer() || matches!(t, DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Decimal128(..) | DataType::Utf8);
     let live = |c: &String| meta.col(c).is_some_and(|c| !c.dropped && words.contains(&c.name.to_lowercase()));
-    Ok(schema.fields().iter().filter(|f| live(f.name()) && key(f.data_type()) && !crate::sql_order::keyed(f)).map(|f| (f.name().clone(), f.data_type().clone())).collect())
+    Ok(schema.fields().iter().filter(|f| live(f.name()) && key(f.data_type())).map(|f| (f.name().clone(), f.data_type().clone())).collect())
 }
 
 /// How to slice a query's big tables by ranges (the biggest one first in `tables`), or None
@@ -352,15 +352,6 @@ mod tests {
     fn ranged(lo: Option<&str>, hi: Option<&str>, t: DataType, files: Vec<DataFile>) -> Part {
         let range = Range { column: "k".into(), lo: lo.map(String::from), hi: hi.map(String::from), t: Some(t) };
         Part { table: "t".into(), files, range: Some(range), ..Default::default() }
-    }
-
-    /// A table is sliced by a column whose files order it as SQL does: a text, a whole number, and no jsonb, which is text to them.
-    #[test]
-    fn a_jsonb_column_slices_no_table() {
-        let columns = [("n", "Int64"), ("k", "Utf8"), ("doc", "Utf8")].map(|(c, t)| (c.to_string(), t.to_string())).to_vec();
-        let meta = TableMeta::made(crate::store::Made { columns, sql_types: [("doc".to_string(), "jsonb".to_string())].into(), ..Default::default() });
-        let words = ["n", "k", "doc"].map(String::from).into();
-        assert_eq!(named(&meta, &words).unwrap().into_iter().map(|(c, _)| c).collect::<Vec<_>>(), ["n", "k"]);
     }
 
     /// A range cut again covers it once: its shares meet end to end, the first `lo` and the last `hi` are the range's own,
