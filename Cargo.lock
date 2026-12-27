@@ -4361,6 +4361,7 @@ dependencies = [
  "lru",
  "lz4_flex",
  "md-5",
+ "memchr",
  "mimalloc",
  "object_store 0.13.2",
  "object_store 0.14.2",

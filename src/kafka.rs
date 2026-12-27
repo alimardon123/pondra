@@ -704,18 +704,11 @@ async fn queue(app: &App, who: &crate::auth::Principal, table: &str, meta: &Arc<
     };
     let mut acks = vec![];
     for b in batches {
-        let (batch, lines) = match to_rows(rules, &b.recs) {
+        let (batch, absent) = match to_rows(rules, &b.recs) {
             Ok(r) => r,
             Err(e) => return invalid(e),
         };
-        // (a JSON row without a key takes its column's DEFAULT)
-        let left_out = match rules.fills() {
-            true => match crate::rules::absent_keys(meta, &lines) {
-                Ok(masks) => crate::rules::LeftOut::PerRow(masks),
-                Err(e) => return invalid(e),
-            },
-            false => crate::rules::LeftOut::None,
-        };
+        let left_out = crate::rules::LeftOut::PerRow(absent); // (a JSON row without a key takes its column's DEFAULT)
         let src = match b.producer_id >= 0 && b.base_seq >= 0 {
             true => {
                 // A producer that gave up on a batch bumps its epoch and numbers from 0 again
@@ -846,8 +839,9 @@ fn decode_batches(mut b: &[u8]) -> Result<Vec<Batch>> {
     Ok(out)
 }
 
-/// Records as rows of the table: each value a JSON row (see the module comment).
-fn to_rows(t: &crate::rules::Table, recs: &[Rec]) -> Result<(RecordBatch, Vec<u8>)> {
+/// Records as rows of the table, each value a JSON row (see the module comment), and the rows without the key of a column with a DEFAULT
+/// (`json_rows::sent`).
+fn to_rows(t: &crate::rules::Table, recs: &[Rec]) -> Result<(RecordBatch, HashMap<String, BooleanArray>)> {
     let schema = t.schema.clone();
     let raw = schema.index_of("_value").is_ok();
     // Tombstones and change events are rewritten one by one; plain JSON rows go straight through.
@@ -870,9 +864,9 @@ fn to_rows(t: &crate::rules::Table, recs: &[Rec]) -> Result<(RecordBatch, Vec<u8
     }
     let meta_cols = ["_key", "_timestamp", "_value"];
     let json_schema = Arc::new(Schema::new(schema.fields().iter().filter(|f| !meta_cols.contains(&f.name().as_str())).cloned().collect::<Vec<_>>()));
-    let decoded = match raw {
-        true => RecordBatch::try_new_with_options(json_schema.clone(), json_schema.fields().iter().map(|f| new_null_array(f.data_type(), kept.len())).collect(), &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(kept.len())))?,
-        false => crate::json_rows::from_json(&lines, &json_schema)?, // (integers round as SQL writes them: invariant 293)
+    let (decoded, absent) = match raw {
+        true => (RecordBatch::try_new_with_options(json_schema.clone(), json_schema.fields().iter().map(|f| new_null_array(f.data_type(), kept.len())).collect(), &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(kept.len())))?, HashMap::new()),
+        false => crate::json_rows::sent(&lines, &json_schema, &t.defaults(), false)?, // (integers round as SQL writes them: invariant 293)
     };
     ensure!(decoded.num_rows() == kept.len(), "a value isn't a JSON object");
     let text = |f: fn(&Rec) -> Option<&Bytes>| -> ArrayRef { Arc::new(BinaryArray::from_iter(kept.iter().map(|r| f(*r).map(|b| b.as_ref())))) };
@@ -888,7 +882,7 @@ fn to_rows(t: &crate::rules::Table, recs: &[Rec]) -> Result<(RecordBatch, Vec<u8
             _ => cast(&c, f.data_type())?,
         })
     });
-    Ok((RecordBatch::try_new(schema.clone(), columns.collect::<Result<Vec<ArrayRef>>>()?)?, lines))
+    Ok((RecordBatch::try_new(schema.clone(), columns.collect::<Result<Vec<ArrayRef>>>()?)?, absent))
 }
 
 /// A Debezium change event, or Kafka Connect's JSON with its schema alongside?

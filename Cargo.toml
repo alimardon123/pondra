@@ -75,6 +75,7 @@ chrono = { version = "0.4", default-features = false } # (already built for obje
 url = "2"
 http = { version = "1" } # (an AWS catalog's requests signed by object_store's signer, which takes http's; already built for reqwest)
 regex = "1" # (COPY FROM: its NULL string; already built for arrow-csv)
+memchr = "2.8" # (a word list's search, `file_formats/words.rs`; a key looked for in sent rows, `json_rows.rs`; already built for the regex and arrow)
 aho-corasick = "1" # (the front's one matcher over every pass's trigger, `passes.rs`; already built for regex)
 base64 = "0.22" # (Flight's basic-auth handshake; already built for object_store)
 object_store_df = { package = "object_store", version = "0.13", default-features = false }
@@ -135,6 +136,7 @@ http = { workspace = true, optional = true }
 datafusion-functions-json = "0.55" # json_get(…), ->, ->> over JSON strings (Kafka raw values, semi-structured columns)
 datafusion-spark = { version = "55.1", optional = true } # Spark's functions DataFusion doesn't name itself (format_string, pmod, parse_url…): PySpark's vocabulary in SQL
 regex.workspace = true
+memchr.workspace = true
 libm = "0.2" # (DuckDB's gamma, lgamma and nextafter: `duck_math.rs`; already in Cargo.lock through a dependency)
 md-5 = "0.11" # (md5_number_lower and md5_number_upper: `duck_math.rs`; already built for DataFusion's md5)
 quick-xml = { version = "0.41", default-features = false, optional = true } # (Spark's xpath functions read XML: sparksql/xpath.rs; already built for object_store's bucket listings)

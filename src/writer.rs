@@ -813,19 +813,12 @@ impl Writer {
             }
             Sent::Json(text) => {
                 *text = crate::json_lines::listed(std::mem::take(text)).map_err(|e| refused(anyhow::anyhow!(e)))?;
-                let batch = match ignore_unknown {
-                    true => crate::json_rows::from_json(text, schema),
-                    false => crate::json_rows::from_json_known(text, schema),
-                };
-                let batch = batch.map_err(|e| match crate::json_rows::unknown_key(&e) {
+                let read = crate::machine::own_work(text.len(), || crate::json_rows::sent(text, schema, &self.rules.defaults(), !ignore_unknown));
+                let (batch, absent) = read.map_err(|e| match crate::json_rows::unknown_key(&e) {
                     Some(key) => self.no_column(key),
                     None => refused(e),
                 })?;
-                let left_out = match self.rules.fills() {
-                    true => crate::rules::LeftOut::PerRow(crate::rules::absent_keys(&self.meta, text)?), // (a JSON row without the key)
-                    false => crate::rules::LeftOut::None,
-                };
-                (batch, left_out)
+                (batch, crate::rules::LeftOut::PerRow(absent)) // (a JSON row without the key)
             }
         })
     }

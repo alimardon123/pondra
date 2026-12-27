@@ -66,7 +66,7 @@ pub fn taken(t: &Table, old: &[RecordBatch], base: &SessionContext, found: &mut 
 /// with a DEFAULT that `given` doesn't name (by SQL's name).
 pub fn left_out(t: &Table, given: &[String]) -> LeftOut {
     match t.fills() {
-        true => LeftOut::Columns(t.columns.iter().filter(|c| c.default.is_some() && !given.contains(&c.name)).map(|c| c.name.clone()).collect()),
+        true => LeftOut::Columns(t.defaults().into_iter().filter(|c| !given.iter().any(|g| g == c)).map(String::from).collect()),
         false => LeftOut::None,
     }
 }
@@ -84,20 +84,6 @@ pub enum LeftOut {
     None,
     Columns(Vec<String>),
     PerRow(HashMap<String, BooleanArray>),
-}
-
-/// JSON lines: for each default's column, the rows whose object hasn't the key.
-#[cfg(feature = "lake")]
-pub fn absent_keys(meta: &TableMeta, lines: &[u8]) -> Result<std::collections::HashMap<String, BooleanArray>> {
-    let names: Vec<String> = meta.list().columns.iter().filter(|c| c.default.is_some()).map(|c| c.name.clone()).collect();
-    let mut out: std::collections::HashMap<String, Vec<bool>> = names.iter().map(|n| (n.clone(), vec![])).collect();
-    for v in serde_json::Deserializer::from_slice(lines).into_iter::<serde_json::Value>() {
-        let v = v?;
-        for n in &names {
-            out.get_mut(n).expect("a name").push(v.get(n).is_none());
-        }
-    }
-    Ok(out.into_iter().map(|(k, v)| (k, BooleanArray::from(v))).collect())
 }
 
 /// What the rows are for, which says whether `shape` looks for a key given twice among them (step 8): a plain INSERT (`Insert`:
