@@ -2442,14 +2442,29 @@ mod tests {
         use datafusion_expr::registry::FunctionRegistry;
         let state = SessionStateBuilder::new_with_default_features().build();
         let (same, mut other) = (state.clone(), state.clone());
-        assert!(Arc::ptr_eq(&state.scalar_functions.0, &same.scalar_functions.0));
-        assert!(Arc::ptr_eq(&state.window_functions.0, &same.window_functions.0));
+        assert!(Arc::ptr_eq(
+            &state.scalar_functions.0,
+            &same.scalar_functions.0
+        ));
+        assert!(Arc::ptr_eq(
+            &state.window_functions.0,
+            &same.window_functions.0
+        ));
         let abs = other.deregister_udf("abs").unwrap().unwrap();
         assert!(other.udf("abs").is_err() && state.udf("abs").is_ok());
-        assert_eq!(state.scalar_functions().len(), same.scalar_functions().len());
+        assert_eq!(
+            state.scalar_functions().len(),
+            same.scalar_functions().len()
+        );
         other.register_udf(abs).unwrap();
-        assert_eq!(state.scalar_functions().len(), other.scalar_functions().len());
-        assert!(!Arc::ptr_eq(&state.scalar_functions.0, &other.scalar_functions.0));
+        assert_eq!(
+            state.scalar_functions().len(),
+            other.scalar_functions().len()
+        );
+        assert!(!Arc::ptr_eq(
+            &state.scalar_functions.0,
+            &other.scalar_functions.0
+        ));
         assert!(Arc::ptr_eq(
             &state.aggregate_functions.0,
             &other.aggregate_functions.0
