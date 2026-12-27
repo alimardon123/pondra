@@ -481,6 +481,8 @@ fn names_its_columns(stmt: &Statement) -> bool {
 struct Rel {
     names: Vec<String>,
     cols: Option<Cols>,
+    /// Those of its columns whose types are known where not all of its columns are: what a reader's call says of a file's.
+    said: Cols,
     padded: bool,
     shared: Vec<String>,
     /// Whether it is the side a SEMI or ANTI join only looks in: its ON reads its columns, and `*` has none of them.
@@ -556,7 +558,7 @@ impl<'a> Trace<'a> {
             Statement::Insert(i) => {
                 let ast::TableObject::TableName(n) = &i.table else { return None };
                 let (names, cols) = self.table(n);
-                let into = Rel { names: i.table_alias.as_ref().map_or(names, |a| vec![ident(&a.alias)]), cols, padded: false, shared: vec![], hidden: false };
+                let into = Rel { names: i.table_alias.as_ref().map_or(names, |a| vec![ident(&a.alias)]), cols, said: vec![], padded: false, shared: vec![], hidden: false };
                 if let Some(source) = &i.source {
                     self.inserted(source, &i.columns, &into);
                 }
@@ -760,9 +762,12 @@ impl<'a> Trace<'a> {
             TableFactor::Table { alias, .. } | TableFactor::Function { alias, .. } | TableFactor::TableFunction { alias, .. } => (vec![], None, alias),
             _ => (vec![], None, &None),
         };
+        // (columns that an alias names anew are of the file's by place, which its call doesn't say)
+        let anew = alias.as_ref().is_some_and(|a| !a.columns.is_empty());
+        let said = if anew { vec![] } else { crate::ext_names::held_by(f).into_iter().map(|(c, t)| (c, Ty::of(&t), None)).collect() };
         rels.push(match alias {
-            Some(a) => Rel { names: vec![ident(&a.name)], cols: cols.and_then(|c| renamed(c, &a.columns)), padded, shared: vec![], hidden: false },
-            None => Rel { names, cols, padded, shared: vec![], hidden: false },
+            Some(a) => Rel { names: vec![ident(&a.name)], cols: cols.and_then(|c| renamed(c, &a.columns)), said, padded, shared: vec![], hidden: false },
+            None => Rel { names, cols, said, padded, shared: vec![], hidden: false },
         });
     }
 
@@ -1317,7 +1322,7 @@ fn share(op: &ast::JoinOperator, start: usize, at: usize, rels: &mut Vec<Rel>) {
         };
         one.push((k, if l == r { l } else { None }, place));
     }
-    rels.insert(start, Rel { names: vec![], cols: Some(one), padded: false, shared: vec![], hidden: false });
+    rels.insert(start, Rel { names: vec![], cols: Some(one), said: vec![], padded: false, shared: vec![], hidden: false });
 }
 
 /// The one column of `side` that is `name`, and which of its relations shows it.
@@ -1471,7 +1476,7 @@ fn column_name(e: &Expr) -> Option<(Option<String>, String)> {
 /// it one column (`share`).
 fn holding<'r>(q: Option<&'r str>, c: &'r str, rels: &'r [Rel]) -> impl Iterator<Item = (&'r Rel, &'r (String, Option<Ty>, Option<Place>))> + 'r {
     let named = move |r: &&Rel| q.map_or_else(|| !r.shared.iter().any(|s| s == c), |q| r.names.iter().any(|n| n == q));
-    rels.iter().filter(named).filter_map(move |r| Some((r, r.cols.as_ref()?.iter().find(|(n, ..)| n == c)?)))
+    rels.iter().filter(named).filter_map(move |r| Some((r, r.cols.as_ref().unwrap_or(&r.said).iter().find(|(n, ..)| n == c)?)))
 }
 
 /// Which table's column `e` is, where it is one as it stands: no expression's is.
@@ -1507,6 +1512,22 @@ mod tests {
     fn cols(sql: &str) -> Vec<Option<Ty>> {
         let k = known();
         Trace::new(&k).statement(&one(sql).unwrap()).map(|c| c.into_iter().map(|(_, t, _)| t).collect()).unwrap_or_default()
+    }
+
+    /// A file's columns are unknown, but those its reader's call says are a uuid or a document are such, by any name the call goes by.
+    #[test]
+    fn a_reader_s_call_says_which_columns_are_uuids_and_documents() {
+        let csv = "read_csv('f.csv', types => {'u': 'UUID', 'd': 'JSONB', 'n': 'INT'})";
+        for (sql, want) in [
+            (format!("SELECT u, d, n, x FROM {csv}"), vec![Some(Ty::Uuid), Some(Ty::Jsonb), None, None]),
+            (format!("SELECT q.d, t.doc FROM {csv} q JOIN t ON q.u = t.id"), vec![Some(Ty::Jsonb), Some(Ty::Json)]),
+            ("SELECT u FROM read_json(['a.json', 'b.json'], columns => {'u': 'UUID'})".into(), vec![Some(Ty::Uuid)]),
+            (format!("SELECT u, d FROM {csv} q(d, u)"), vec![None, None]), // (named anew, by the file's order)
+            ("SELECT u FROM read_csv('f.csv')".into(), vec![None]),
+            ("SELECT u FROM read_parquet('f.parquet', columns => {'u': 'UUID'})".into(), vec![None]),
+        ] {
+            assert_eq!(cols(&sql), want, "{sql}");
+        }
     }
 
     /// Which table's column each column of an answer is, as Postgres 16 says it: through an alias, a subquery, a CTE and a join,

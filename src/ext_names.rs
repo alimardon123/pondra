@@ -1301,6 +1301,16 @@ pub(crate) fn held(spec: &Spec) -> BTreeMap<String, String> {
     said.and_then(|cols| listed_columns(cols)).into_iter().flatten().filter_map(of).collect()
 }
 
+/// `held` of the files that a reader's call in a FROM names (`read_csv('f.csv', types => {'id': 'UUID'})`), told before the call is
+/// planned. Empty for any other relation, and for a call that is refused later.
+pub(crate) fn held_by(t: &TableFactor) -> BTreeMap<String, String> {
+    let called = match t {
+        TableFactor::Table { args: Some(_), .. } => table(t, &[]).ok().flatten(),
+        _ => None,
+    };
+    called.and_then(|name| crate::ext_spec::spec(&name)).map(|spec| held(&spec)).unwrap_or_default()
+}
+
 /// The columns of a Parquet file whose footer has statistics of them without a count of their NULLs, which its reader takes for none.
 async fn uncounted(state: &SessionState, store: &Arc<dyn ObjectStore>, o: &ObjectMeta) -> Result<std::collections::HashSet<String>> {
     use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
