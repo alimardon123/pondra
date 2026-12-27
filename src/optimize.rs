@@ -1258,7 +1258,7 @@ impl Looks for WiderWins {
             if !wants(self, &plan.data, config) {
                 return Ok(plan); // (most steps of most queries: no float or timestamp can meet anything there)
             }
-            let plan = plan.transform_data(|plan| step_widest(plan, won))?;
+            let plan = plan.transform_data(|plan| step_widest(plan, pondra_base::united::column))?;
             retyped |= plan.transformed;
             Ok(plan)
         })
@@ -1275,7 +1275,7 @@ impl AnalyzerRule for WiderWins {
     }
 }
 
-/// How the values of one column unite, by their types: `united::won`, or `united::mixed` for all that mix.
+/// How the values of one column unite, by their types: `united::column`, or `united::mixed` for all that mix.
 type Unites = fn(&[DataType]) -> Option<DataType>;
 
 /// A step with what meets in it of one type, and its UNION's columns and its CASEs' values as `one` unites them.

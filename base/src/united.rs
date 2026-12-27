@@ -27,6 +27,18 @@ pub fn won(types: &[DataType]) -> Option<DataType> {
     Some(widest(&theirs, &types.iter().collect::<Vec<_>>())).filter(|ours| *ours != theirs)
 }
 
+/// `won` for the values of a UNION's column or a CASE, where a number that meets a text inside lists, STRUCTs or MAPs is its text.
+pub fn column(types: &[DataType]) -> Option<DataType> {
+    match won(types) {
+        Some(one) => Some(texts(one, types)),
+        None if types.iter().any(DataType::is_nested) => {
+            let theirs = type_union_resolution(types)?;
+            Some(texts(theirs.clone(), types)).filter(|ours| *ours != theirs)
+        }
+        None => None,
+    }
+}
+
 /// The type `types`, a column's values', unite as where they aren't one already: the planner says the first one's of it. None
 /// where a text is among others, which type coercion reads as it does: a number beside one is its text, and so it is inside a
 /// list, a STRUCT or a MAP.
@@ -37,8 +49,17 @@ pub fn mixed(types: &[DataType]) -> Option<DataType> {
     if types.iter().all(|t| t == first) || known().any(text) && !known().all(text) {
         return None;
     }
-    let beside = |t: &DataType, types: &[&DataType]| types.iter().find(|of| t.is_numeric() && text(of)).map(|of| (*of).clone());
-    united(types).map(|t| each(&t, &types.iter().collect::<Vec<_>>(), &beside))
+    united(types).map(|t| texts(t, types))
+}
+
+/// `united`, the type `types` unite as, with the text's type for each number inside it that meets a text there: DataFusion takes the
+/// number, and refuses a text that is none.
+fn texts(united: DataType, types: &[DataType]) -> DataType {
+    if !united.is_nested() {
+        return united;
+    }
+    let text = |t: &DataType, types: &[&DataType]| types.iter().find(|of| t.is_numeric() && of.is_string()).map(|of| (*of).clone());
+    each(&united, &types.iter().collect::<Vec<_>>(), &text)
 }
 
 /// What a value of each type is cast to where it is compared with values of the others among `types`, or added to one: a
@@ -118,11 +139,17 @@ fn moment<'a>(types: impl Iterator<Item = &'a DataType> + Clone) -> Option<DataT
 /// Is `t` a type whose values are read as a moment beside one: a DATE, or a text that says it?
 fn said(t: &DataType) -> bool { matches!(t, DataType::Date32 | DataType::Date64) || t.is_string() }
 
-/// The type of the field of `fields` that goes with the one at `i` of `united`: the one of its name, or at its place, where that is a
-/// ROW's (its name is none of `united`'s).
+/// The type of the field of `fields` that goes with the one at `i` of `united`, as type coercion pairs them: a ROW's by its place in a
+/// STRUCT of other names, else the one of its name, in other letters' case where neither has it as written.
 fn placed<'a>(fields: &'a Fields, united: &Fields, i: usize) -> Option<&'a DataType> {
-    let own = |g: &FieldRef| united.iter().any(|f| f.name() == g.name());
-    fields.iter().find(|g| g.name() == united[i].name()).or_else(|| fields.get(i).filter(|g| !own(g))).map(|g| g.data_type())
+    let row = |fields: &Fields| fields.iter().enumerate().all(|(i, f)| *f.name() == format!("c{i}"));
+    let of = |name: &str| fields.iter().find(|g| g.name() == name);
+    let name = united[i].name();
+    let found = match row(fields) && !row(united) {
+        true => fields.get(i),
+        false => of(name).or_else(|| fields.iter().find(|g| g.name().eq_ignore_ascii_case(name) && !united.iter().any(|f| f.name() == g.name()))),
+    };
+    found.map(|g| g.data_type())
 }
 
 #[cfg(test)]
@@ -179,6 +206,14 @@ mod tests {
         let all = Fields::from(vec![Field::new("a", Int32, true), Field::new("b", Int32, true), Field::new("c", Utf8, true)]);
         assert_eq!(mixed(&[one("b", &Int32), one("c", &Utf8)]), Some(DataType::Struct(all)));
         assert_eq!(mixed(&[list(&row(&Utf8, &Int64)), Null, list(&row(&Float64, &Int32))]), Some(list(&row(&Utf8, &Int64))));
+        // (where another field's float wins too; in a list literal or compared, the number stays one)
+        let floats = [row(&Int64, &Decimal128(2, 1)), row(&Utf8, &Float64)];
+        assert_eq!([column(&floats), mixed(&floats), won(&floats)], [Some(row(&Utf8, &Float64)), Some(row(&Utf8, &Float64)), Some(row(&Int64, &Float64))]);
+        assert_eq!([column(&[list(&Int64), list(&Utf8)]), column(&[Int64, Utf8]), won(&[list(&Int64), list(&Utf8)])], [Some(list(&Utf8)), None, None]);
+        // (a name in other letters' case is the same field's, and a ROW's fields go by place whatever a STRUCT calls its own)
+        let of = |fields: &[(&str, &DataType)]| DataType::Struct(fields.iter().map(|(n, t)| Field::new(*n, (*t).clone(), true)).collect::<Vec<_>>().into());
+        assert_eq!(mixed(&[of(&[("b", &Int64), ("a", &Int64)]), of(&[("A", &Utf8)])]), Some(of(&[("b", &Int64), ("a", &Utf8)])));
+        assert_eq!(mixed(&[of(&[("c0", &Utf8), ("c1", &Int64)]), of(&[("c1", &Int64), ("x", &Int64)])]), Some(of(&[("c1", &Utf8), ("x", &Int64)])));
     }
 
     #[test]

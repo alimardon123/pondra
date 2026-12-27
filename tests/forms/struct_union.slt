@@ -164,3 +164,17 @@ SELECT CASE WHEN id = 1 THEN {'v': id} ELSE {'v': s.t} END FROM su_join ORDER BY
 {v: 1}
 {v: q}
 {v: NULL}
+
+# (a number beside a text is its text where another field's float wins over a DECIMAL too)
+query T
+SELECT s FROM (SELECT 1 AS i, {'v': 1, 'f': 1.5} AS s UNION ALL SELECT 2, {'v': 'x', 'f': CAST(2 AS DOUBLE)}) ORDER BY i
+----
+{v: 1, f: 1.5}
+{v: x, f: 2.0}
+
+# (a name in other letters' case is the same field's)
+query T
+SELECT s FROM (SELECT 1 AS i, {'b': 2, 'a': 1} AS s UNION ALL SELECT 2, {'A': 'x'}) ORDER BY i
+----
+{b: 2, a: 1}
+{b: NULL, a: x}
