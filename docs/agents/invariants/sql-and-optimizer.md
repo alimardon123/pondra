@@ -166,8 +166,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    answers are the same (`logs/round36/keys-below-2026-11-02.txt`). Not on a spread query's slices as they are
    planned; `KeysBelow::in_step` takes a shuffled query's step's own plan, whose exchanges are its leaves.
    A join built in parts from a whole table, with no `KeysExec` on its probe side, is given a filter that holds nothing
-   (`idle_keys.rs`, the next rule): its own would be a `CASE` over the partitions, which no scan can skip by, and every
-   partition would wait for the others to make it (TPC-H q9: 157 ms with it, 124 without, from memory). A build side with
+   (`idle_keys.rs`, the next rule): its own would be a range of all its keys, which few scans can skip by where that is a whole table's, and a look in
+   one table of their bits (ADR-192: a key that is in is always found, whatever part built it; the crate's
+   `a_filter_of_all_parts_keeps_what_meets_one`), and every partition would wait for the others to make it (TPC-H q9: 157 ms with it, 124 without, from memory). A build side with
    a filter, or one collected whole, keeps its own.
    `cargo test --lib keys_below::`, `cargo test --lib idle_keys::`
 438. **An OR of ranges of one column that meet is one range** (`or_ranges.rs`): `(q >= 1 AND q <= 11) OR (q >= 10 AND

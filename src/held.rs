@@ -821,7 +821,7 @@ mod tests {
     use datafusion::arrow::datatypes::{Field, Int64Type, Schema};
     use datafusion::datasource::MemTable;
     use datafusion::execution::memory_pool::GreedyMemoryPool;
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
     use datafusion::execution::SessionStateBuilder;
     use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
     use datafusion::physical_plan::displayable;
@@ -1015,6 +1015,22 @@ mod tests {
         Ok(())
     }
 
+    /// The lists of texts a grouping by many keys makes name few buffers, however many groups there are: each group's comes in one
+    /// of its own, and whatever takes a group's list out of them copies the names of all (4,000 groups took seconds, by the square).
+    #[tokio::test]
+    async fn a_groupings_lists_of_texts_name_few_buffers() -> AnyResult<()> {
+        let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(2), Arc::new(RuntimeEnv::default()));
+        ctx.register_table("t", Arc::new(table(2, 3000, DataType::Utf8View)?))?;
+        for list in ["array_agg(DISTINCT repeat(k, 3))", "array_agg(repeat(k, 3)) FILTER (WHERE id >= 0)", "array_agg(repeat(k, 3) ORDER BY id)"] {
+            let grouped = format!("SELECT id, k, {list} AS l FROM t GROUP BY id, k");
+            let named = |b: &RecordBatch| b.column(2).as_list::<i32>().values().as_string_view().data_buffers().len();
+            let most = answer(&ctx, &grouped).await?.iter().map(named).max().unwrap();
+            assert!(most <= 32, "{list}: {most} buffers for 3,000 groups");
+            assert_eq!(number(&ctx, &format!("SELECT count(*) FROM ({grouped}) WHERE array_length(l) = 1 AND l[1] = repeat(k, 3)")).await?, 3000, "{list}");
+        }
+        Ok(())
+    }
+
     /// Joins that gather each other's rows (the left side's, as written: DataFusion's rule that turns them is left out) name
     /// a string's buffer a few times in each batch, not once a batch for each join below: each but the last hands up its
     /// rows lean, once however often the rule runs. The answer is the same without it.
@@ -1036,8 +1052,8 @@ mod tests {
             let ctx = session(lean);
             ctx.register_table("t", Arc::new(table(1, 640, DataType::Utf8View)?))?;
             let batches = answer(&ctx, joins).await?;
-            let named = most(&batches); // (each build side is 10 batches of 64 rows, and the table's strings are in two buffers or so)
-            assert!(if lean { named <= 50 } else { named >= 100 }, "lean: {lean}, {named} buffers");
+            let named = most(&batches); // (each build side is 10 batches of 64 rows, and the table's strings are in two buffers or so;
+            assert!(named <= 50, "lean: {lean}, {named} buffers"); // batches put end to end name one they share once, which alone is enough here)
             let mut found = rows(&batches);
             found.sort();
             answers.push(found);
