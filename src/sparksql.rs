@@ -563,6 +563,12 @@ impl VisitorMut for Turn<'_> {
                 }
             }
         }
+        // (a column named END is quoted: Pondra's SQL takes the word after a SELECT list's comma for the end of a block, `parsed::whole`)
+        if let Expr::Identifier(id) = e {
+            if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("end") {
+                *id = ast::Ident::with_quote('"', "end");
+            }
+        }
         // (a minus over a number's cast folds into the cast of the negative number before the number is turned, which would
         // write `128` past its cast's reach: `-128Y` is TINYINT -128, not `-CAST(128 AS TINYINT)`, which overflows first)
         let folded = match &*e {
