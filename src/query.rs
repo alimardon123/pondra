@@ -1137,13 +1137,29 @@ fn live_frame(meta: &TableMeta, df: DataFrame) -> Result<DataFrame> {
 /// names, through the projection: min/max pruning works as before.) A keyed table's `_deleted`
 /// is left out too, unless the query names it (`deleted`): reads leave deleted rows out anyway,
 /// so `SELECT *` shows the table's own columns.
-pub fn named(provider: Arc<dyn TableProvider>, meta: &TableMeta, deleted: bool) -> Result<Arc<dyn TableProvider>> {
+pub fn named(provider: Arc<dyn TableProvider>, meta: &TableMeta, deleted: bool) -> Result<Arc<dyn TableProvider>> { Ok(Arc::new(named_table(provider, meta, deleted)?)) }
+
+/// `named`, as the read of every row the table has now, which says its FOREIGN KEYs (`links_of`).
+fn named_whole(provider: Arc<dyn TableProvider>, meta: &TableMeta, deleted: bool) -> Result<Arc<dyn TableProvider>> {
+    let mut table = named_table(provider, meta, deleted)?;
+    let schema = table.schema();
+    // (one whose rows from before it may break it says nothing of them)
+    let links = meta.links().filter(|c| c.is_held_link() && !c.held.unproven).filter_map(|c| {
+        let (parent, keys) = c.references.clone()?;
+        let columns = c.columns.iter().map(|s| schema.index_of(meta.name_of(s)).ok()).collect::<Option<Vec<_>>>()?;
+        Some(crate::linked::Link { columns, parent, keys })
+    });
+    table.links = (!deleted).then(|| links.collect());
+    Ok(Arc::new(table))
+}
+
+fn named_table(provider: Arc<dyn TableProvider>, meta: &TableMeta, deleted: bool) -> Result<Table> {
     let hide = !deleted && !meta.key.is_empty() && meta.columns().any(|(c, _)| c == "_deleted");
     // (a view that finishes its answers reads under its query's names already: `finish.rs`, and a
     // view's table is never renamed or dropped a column of)
     let relabeled = meta.relabeled(); // (a column SQL reads as another type than its files hold: `Col::sql_type`)
     if (!meta.mapped() && !hide && !meta.moved() && !relabeled) || meta.finish.is_some() {
-        return Ok(Arc::new(Table(provider, None)));
+        return Ok(Table { read: provider, key: None, links: None });
     }
     // (planned by itself, not as a frame of a session: each holds a copy of the session's whole state, for every table a statement names)
     let plan = datafusion::logical_expr::LogicalPlanBuilder::scan(datafusion::logical_expr::UNNAMED_TABLE, datafusion::datasource::provider_as_source(provider), None)?.build()?;
@@ -1153,7 +1169,7 @@ pub fn named(provider: Arc<dyn TableProvider>, meta: &TableMeta, deleted: bool) 
     let plan = if meta.moved() { crate::answer::reordered(plan, &meta.sql_order())? } else { plan }; // (a column moved: SQL's order)
     // (its key as SQL names it, which each row it reads has alone)
     let key = (meta.merge.is_empty() && !meta.key.is_empty()).then(|| meta.key.iter().map(|k| plan.schema().index_of_column_by_name(None, meta.name_of(k))).collect::<Option<Vec<_>>>()).flatten();
-    Ok(Arc::new(Table(Arc::new(datafusion::catalog::view::ViewTable::new(plan, None)), key)))
+    Ok(Table { read: Arc::new(datafusion::catalog::view::ViewTable::new(plan, None)), key, links: None })
 }
 
 /// `name` as `scope` may read it (the session's: `session_for`): as it is for a token or a superuser; for a user
@@ -1436,31 +1452,45 @@ fn empties(rule: &str, plan: &datafusion::logical_expr::LogicalPlan) -> bool {
 
 /// A lake's table as clients list it (`information_schema.tables`, the shell's `.tables`, the
 /// console): a `BASE TABLE`, though it is planned as the query over its files and log it is (every
-/// call is `inner`'s, its plan included), with the places of its key's columns (`key_of`).
+/// call is `read`'s, its plan included), with the places of its key's columns (`key_of`) and its FOREIGN KEYs (`links_of`).
 #[derive(Debug)]
-pub struct Table(pub Arc<dyn TableProvider>, Option<Vec<usize>>);
+pub struct Table {
+    pub read: Arc<dyn TableProvider>,
+    key: Option<Vec<usize>>,
+    links: Option<Vec<crate::linked::Link>>,
+}
 
 /// The places of the columns of a lake's table that tell its rows apart, its key, under the wrapper a session may put around it.
 pub(crate) fn key_of(p: &dyn TableProvider) -> Option<Vec<usize>> {
     match p.downcast_ref::<Guarded>() {
         Some(g) => key_of(g.inner.as_ref()),
-        None => p.downcast_ref::<Table>()?.1.clone(),
+        None => p.downcast_ref::<Table>()?.key.clone(),
+    }
+}
+
+/// The FOREIGN KEYs Pondra enforces of a lake's table whose every row `p` reads, as the catalog has it now; None where it may read
+/// fewer (a grant's filter on its rows), or others (a transaction's own, another version's).
+pub(crate) fn links_of(p: &dyn TableProvider) -> Option<&[crate::linked::Link]> {
+    match p.downcast_ref::<Guarded>() {
+        Some(g) if g.rows.is_some() || g.why.is_some() => None,
+        Some(g) => links_of(g.inner.as_ref()),
+        None => p.downcast_ref::<Table>()?.links.as_deref(),
     }
 }
 
 #[async_trait::async_trait]
 impl TableProvider for Table {
-    fn schema(&self) -> SchemaRef { self.0.schema() }
+    fn schema(&self) -> SchemaRef { self.read.schema() }
     fn table_type(&self) -> datafusion::datasource::TableType { datafusion::datasource::TableType::Base }
-    fn constraints(&self) -> Option<&datafusion::common::Constraints> { self.0.constraints() }
-    fn get_logical_plan(&self) -> Option<std::borrow::Cow<'_, datafusion::logical_expr::LogicalPlan>> { self.0.get_logical_plan() }
-    fn get_column_default(&self, column: &str) -> Option<&Expr> { self.0.get_column_default(column) }
-    fn statistics(&self) -> Option<datafusion::common::Statistics> { self.0.statistics() }
+    fn constraints(&self) -> Option<&datafusion::common::Constraints> { self.read.constraints() }
+    fn get_logical_plan(&self) -> Option<std::borrow::Cow<'_, datafusion::logical_expr::LogicalPlan>> { self.read.get_logical_plan() }
+    fn get_column_default(&self, column: &str) -> Option<&Expr> { self.read.get_column_default(column) }
+    fn statistics(&self) -> Option<datafusion::common::Statistics> { self.read.statistics() }
     fn supports_filters_pushdown(&self, filters: &[&Expr]) -> datafusion::error::Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
-        self.0.supports_filters_pushdown(filters)
+        self.read.supports_filters_pushdown(filters)
     }
     async fn scan(&self, state: &dyn datafusion::catalog::Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        self.0.scan(state, projection, filters, limit).await
+        self.read.scan(state, projection, filters, limit).await
     }
 }
 
@@ -1471,7 +1501,7 @@ pub(crate) fn lakes_own(p: &dyn TableProvider) -> bool {
         return lakes_own(g.inner.as_ref());
     }
     if let Some(t) = p.downcast_ref::<Table>() {
-        return lakes_own(t.0.as_ref());
+        return lakes_own(t.read.as_ref());
     }
     p.is::<Pruned>()
 }
@@ -1808,8 +1838,9 @@ impl Pruned {
         }
     }
 
-    /// Any other table's rows, planned as a query of their own: the statement's still, by what its scans found held (`seen`).
-    async fn planned(&self, meta: &TableMeta, range: Option<Expr>, projection: &[usize], upto: Option<u64>, scope: &crate::rights::Scope, seen: Option<Arc<crate::hot::Seen>>) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+    /// Any other table's rows, planned as a query of their own: the statement's still (`asked`, its session's), by what its scans found
+    /// held (`hot::Seen`), and with a part for each of its files where it wants them apart (`file_parts::Apart`).
+    async fn planned(&self, meta: &TableMeta, range: Option<Expr>, projection: &[usize], upto: Option<u64>, scope: &crate::rights::Scope, asked: &datafusion::prelude::SessionConfig) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         let e = |e: anyhow::Error| datafusion::error::DataFusionError::External(e.into());
         let ctx = self.lake.session();
         // (a share of its files by range: given to the reader of its files, `scan::Ranges`)
@@ -1818,8 +1849,11 @@ impl Pruned {
             ctx.state_ref().write().config_mut().set_extension(r.clone());
         }
         ctx.state_ref().write().config_mut().set_extension(self.sized().1); // (`known_in`)
-        if let Some(seen) = seen {
+        if let Some(seen) = asked.get_extension::<crate::hot::Seen>() {
             ctx.state_ref().write().config_mut().set_extension(seen);
+        }
+        if let Some(files) = asked.get_extension::<crate::file_parts::Apart>() {
+            crate::file_parts::apart(&ctx, *files);
         }
         if self.deleted.is_some() {
             // (the query this scan is part of may still swap the anti-join's sides: DataFusion
@@ -1882,7 +1916,7 @@ impl TableProvider for Pruned {
             }
             false => {
                 let meta = { let mut entry = (*self.meta).clone(); entry.files = files; entry.sealed = None; entry };
-                self.planned(&meta, range, projection.unwrap_or(&all), self.upto, &self.scope, state.config().get_extension::<crate::hot::Seen>()).await?
+                self.planned(&meta, range, projection.unwrap_or(&all), self.upto, &self.scope, state.config()).await?
             }
         };
         let Some((rows, _)) = self.share else { return Ok(plan) };
@@ -2196,7 +2230,8 @@ pub async fn collect(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Re
 /// `collect`, for the query a door sends (`App::run_query`): once `arm`ed, its answer goes to the door in pieces
 /// past `stream_bytes()` (`send_rest`), and no batches come back here (`handed` says how many rows went).
 pub async fn collect_or_send(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Result<Vec<RecordBatch>> {
-    let takes = PIECES.try_with(|p| p.armed.lock().unwrap_or_else(|e| e.into_inner()).clone()).ok().flatten();
+    // (a plan that rests on its tables' counts may yet fail, and be run again: none of its answer goes before what may fail has ended)
+    let takes = PIECES.try_with(|p| p.armed.lock().unwrap_or_else(|e| e.into_inner()).clone()).ok().flatten().filter(|_| !crate::frugal::rests() || crate::eager::settled(&plan));
     crate::spawns::light(light(&plan), gather(plan, task, takes)).await
 }
 
@@ -3211,7 +3246,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
                     v => v?,
                 }
             };
-            let mut t = named(view, &meta, deleted)?;
+            let mut t = named_whole(view, &meta, deleted)?;
             if touched {
                 t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, named_sys)?;
             }
@@ -3662,11 +3697,29 @@ pub fn frugal(ctx: &SessionContext) {
     crate::frugal::mark(o);
 }
 
-/// Whether `ctx` is a frugal retry's session (`frugally` made it), for a caller that must know it is the second try.
-pub fn retrying(ctx: &SessionContext) -> bool {
-    let state = ctx.state_ref();
-    let state = state.read();
-    crate::frugal::is_on(state.config().options())
+/// Whether what runs is a second try (`frugally`'s), for a caller that must know what the first may have left.
+pub fn retrying() -> bool { crate::frugal::tried() == Some(false) }
+
+/// Run `work` on `ctx` within memory (`within_memory`), and once more, with no plan resting on its tables' counts, where one that did
+/// was refused for a number past its type (`undecided::safe_early`), or for memory or a spill's room, which its first groupings or an
+/// answer held whole (`collect_or_send`) may have taken. An answer half sent is never run again: its client has the first rows. The paths that run a query for someone go through it: a door's query (`app::App::run_query`),
+/// `CREATE TABLE … AS` and `INSERT … SELECT` (`write::write_files`) and a node's share of one (`spmd::insert_share`),
+/// and `COPY … TO` a file or a Delta or Iceberg table (`copy::copy_to`). Not a Kafka topic (records sent are sent),
+/// and not the shares of a spread query or COPY: when one fails, the coordinator runs it again from its own node.
+pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crate::node_state::NodeState, ctx: &SessionContext, work: impl Fn(SessionContext) -> F) -> Result<T> {
+    let rests = &std::sync::atomic::AtomicBool::new(false);
+    let noted = |ctx| {
+        let work = &work;
+        async move {
+            let r = work(ctx).await;
+            rests.store(crate::frugal::rests(), std::sync::atomic::Ordering::Relaxed);
+            r
+        }
+    };
+    match within_memory(node, ctx, true, &noted).await {
+        Err(e) if rests.load(std::sync::atomic::Ordering::Relaxed) && matches!(crate::codes::of(&e), "22003" | "53200" | "53100") && handed().is_none() => within_memory(node, ctx, false, &work).await,
+        r => r,
+    }
 }
 
 /// `df` run, for a writer that takes its plan's parts side by side in one task: a stream for each, in its part's order, worked out in
@@ -3685,13 +3738,10 @@ pub async fn plan_parts(df: DataFrame) -> Result<Vec<datafusion::execution::Send
 /// shares its catalogs, so the retry reads the tables the first try registered at the same snapshot, and changes
 /// only its own options (`ctx` itself is never changed). Out of memory is the pool refusing (`exhausted`), or the
 /// node's memory watch stopping the first try (`panics::first_try`: what grows without asking the pool, as a
-/// median's copies of its values do). An answer half sent is never run again: its client has the first rows. The paths that run a query for someone go through it: a door's query (`app::App::run_query`),
-/// `CREATE TABLE … AS` and `INSERT … SELECT` (`write::write_files`) and a node's share of one (`spmd::insert_share`),
-/// and `COPY … TO` a file or a Delta or Iceberg table (`copy::copy_to`). Not a Kafka topic (records sent are sent),
-/// and not the shares of a spread query or COPY: when one fails, the coordinator runs it again from its own node.
-pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crate::node_state::NodeState, ctx: &SessionContext, work: impl Fn(SessionContext) -> F) -> Result<T> {
+/// median's copies of its values do). `first`: whether this is a first try (`frugal::trying`).
+async fn within_memory<T, F: std::future::Future<Output = Result<T>>>(node: &crate::node_state::NodeState, ctx: &SessionContext, first: bool, work: &impl Fn(SessionContext) -> F) -> Result<T> {
     let (mut one_part, mut stopped) = (false, false);
-    match crate::panics::first_try(work(ctx.clone()), |r| matches!(r, Err(e) if exhausted(e) && handed().is_none())).await {
+    match crate::panics::first_try(crate::frugal::trying(first, async { work(ctx.clone()).await }), |r| matches!(r, Err(e) if exhausted(e) && handed().is_none())).await {
         Ok(Err(e)) if exhausted(&e) && handed().is_none() => one_part = merging_a_sort(&e),
         Ok(r) => return r,
         Err(crate::panics::Stopped::Again) if handed().is_none() => stopped = true, // (the watch stopped the first try, and its memory has gone)
@@ -3713,7 +3763,7 @@ pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crat
     if one_part {
         copy.state_ref().write().config_mut().options_mut().execution.target_partitions = 1;
     }
-    retried(node, stopped, work(copy).await)
+    retried(node, stopped, crate::frugal::trying(false, async { work(copy).await }).await)
 }
 
 /// A frugal retry's answer (`frugally`). When the watch stopped the first try (`stopped`) and the retry, holding half the
@@ -5218,10 +5268,12 @@ mod tests {
             let ctx = SessionContext::new_with_config(datafusion::prelude::SessionConfig::new().with_target_partitions(4));
             let tries = std::sync::Mutex::new(vec![]);
             let out = frugally(&crate::node_state::NodeState::unhosted(), &ctx, |c| {
-                let mut tries = tries.lock().expect("the tries");
-                tries.push((c.state().config().target_partitions(), retrying(&c)));
-                let first = tries.len() == 1;
-                async move { if first { Err(refused(what)) } else { Ok(()) } }
+                let (tries, refused) = (&tries, &refused);
+                async move {
+                    let mut tries = tries.lock().expect("the tries");
+                    tries.push((c.state().config().target_partitions(), retrying()));
+                    if tries.len() == 1 { Err(refused(what)) } else { Ok(()) }
+                }
             }).await;
             assert!(out.is_ok(), "{what}: the retry answers");
             assert_eq!(*tries.lock().expect("the tries"), vec![(4, false), (parts, true)], "{what}");

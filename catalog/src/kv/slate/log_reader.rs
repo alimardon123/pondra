@@ -90,6 +90,12 @@ pub(super) async fn open(store: Store, folder: bool, cache_dir: Option<PathBuf>,
     Ok(Some(reader as Arc<dyn Kv>))
 }
 
+/// The catalog as the bucket holds it now, with its whole log however long that is (`begin`): one view, never polled.
+pub(super) async fn one_view(store: Store) -> Result<Option<Arc<dyn Kv>>, Error> {
+    let at = Error::unless_refused(begin(&store, None, AT_OPEN).await)?;
+    Ok(at.map(|at| over(store, false, None, at.all.into_all(), at.last, at.tag, at.listed) as Arc<dyn Kv>))
+}
+
 /// A reader over a state already read (`snapshot::opened`'s, or `begin`'s): the catalog's records as `all`, its log's last file
 /// `last` with its ETag `tag`, and `listed` the time the log was listed before. It has no task: `poll` starts one.
 pub(in crate::kv) fn over(store: Store, folder: bool, cache_dir: Option<PathBuf>, all: BTreeMap<Vec<u8>, Bytes>, last: u64, tag: Option<String>, listed: Began) -> Arc<LogReader> {
