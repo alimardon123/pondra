@@ -51,6 +51,14 @@ impl Range {
         })
     }
 
+    /// Are all the rows of file `f` in this range, by the values the catalog keeps of it? Such a file is read as it is, nothing sifted out.
+    pub fn holds(&self, f: &DataFile, t: &DataType) -> bool {
+        let at = |s: &Option<String>| s.as_ref().map(|s| ScalarValue::try_from_string(s.clone(), t)).transpose();
+        let span = spans(&[Piece::File(f.clone())], &self.column, t).and_then(|mut spans| spans.pop());
+        let (Some(s), Ok(lo), Ok(hi)) = (span, at(&self.lo), at(&self.hi)) else { return false };
+        (lo.is_none() || !s.nulls) && lo.is_none_or(|lo| s.lo >= lo) && hi.is_none_or(|hi| s.hi < hi) // (the first range holds the NULLs)
+    }
+
     /// Share `j` of the `cuts.len() + 1` the cuts make of this range: from its own `lo` (or the cut before), to its own
     /// `hi` (or the cut after). Only the first share has no `lo`, so only it holds the NULLs.
     pub fn share(&self, cuts: &[String], j: usize) -> Range {
@@ -372,6 +380,20 @@ mod tests {
         let meta = TableMeta::made(crate::store::Made { columns, sql_types, enums, ..Default::default() });
         let words = ["n", "k", "u", "v", "doc", "mood"].map(String::from).into();
         assert_eq!(named(&meta, &words).unwrap().into_iter().map(|(c, _)| c).collect::<Vec<_>>(), ["n", "k", "u", "v"]);
+    }
+
+    /// Only a file whose rows are all in the range is read with nothing sifted out: not one that a cut goes through, one that may hold
+    /// NULLs in a range after the first, nor one that doesn't say what it holds.
+    #[test]
+    fn a_file_within_a_range_is_held_whole() {
+        let range = |lo: Option<&str>, hi: Option<&str>| Range { column: "k".into(), lo: lo.map(Into::into), hi: hi.map(Into::into), t: None };
+        let held = |r: &Range, lo, hi, nulls| r.holds(&file(lo, hi, 9, nulls), &DataType::Int64);
+        let (first, second, last) = (range(None, Some("10")), range(Some("10"), Some("20")), range(Some("20"), None));
+        assert!(held(&first, "1", "9", false) && held(&first, "1", "9", true) && !held(&first, "1", "10", false), "the first holds the NULLs, and no cut's own key");
+        assert!(held(&second, "10", "19", false) && !held(&second, "10", "20", false) && !held(&second, "9", "19", false) && !held(&second, "10", "19", true));
+        assert!(held(&last, "20", "99", false) && !held(&last, "19", "99", false));
+        assert!(second.holds(&file("100", "2", 9, false), &DataType::Utf8View) && !second.holds(&file("10", "3", 9, false), &DataType::Utf8View), "texts by their bytes: '100' is after '10', '2' before '20'");
+        assert!(!second.holds(&DataFile { stats: Default::default(), ..file("10", "19", 9, false) }, &DataType::Int64), "one that says nothing");
     }
 
     /// A range cut again covers it once: its shares meet end to end, the first `lo` and the last `hi` are the range's own,

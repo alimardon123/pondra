@@ -1880,6 +1880,11 @@ impl Pruned {
         }
     }
 
+    /// Are all of file `f`'s rows this slice's own (`ranges::Range::holds`)?
+    fn holds(&self, f: &DataFile) -> bool {
+        self.range.as_ref().is_none_or(|r| self.facts.schema.field_with_name(&r.column).is_ok_and(|c| r.holds(f, c.data_type())))
+    }
+
     /// Any other table's rows, planned as a query of their own: the statement's still (`asked`, its session's), by what its scans found
     /// held (`hot::Seen`), and with a part for each of its files where it wants them apart (`file_parts::Apart`).
     async fn planned(&self, meta: &TableMeta, range: Option<Expr>, projection: &[usize], upto: Option<u64>, scope: &crate::rights::Scope, asked: &datafusion::prelude::SessionConfig) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
@@ -1902,13 +1907,23 @@ impl Pruned {
             // refuses once a join has built its dynamic filter)
             ctx.state_ref().write().config_mut().options_mut().set("datafusion.optimizer.enable_dynamic_filter_pushdown", "false").map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
         }
-        let df = match &self.deleted {
-            Some(deleted) => current(&self.lake, &ctx, &self.name, meta, upto, self.at, deleted, scope).await.map_err(e)?,
-            None => raw(&self.lake, &ctx, &self.name, meta, upto, true, scope).await.map_err(e)?,
-        };
-        let df = match range {
-            Some(r) => df.filter(r)?, // (reaches the Parquet reader: row groups outside it are skipped)
-            None => df,
+        let df = match (&self.deleted, range) {
+            (Some(deleted), range) => {
+                let df = current(&self.lake, &ctx, &self.name, meta, upto, self.at, deleted, scope).await.map_err(e)?;
+                match range { Some(r) => df.filter(r)?, None => df }
+            }
+            (None, None) => raw(&self.lake, &ctx, &self.name, meta, upto, true, scope).await.map_err(e)?,
+            (None, Some(r)) => {
+                // (the filter reaches the Parquet reader: row groups outside the range are skipped)
+                let (whole, cut) = meta.files.iter().cloned().partition::<Vec<_>, _>(|f| self.holds(f));
+                let of = |files| { let mut entry = meta.clone(); entry.files = files; entry };
+                let (tail, files) = sources(&self.lake, &ctx, &self.name, &of(cut), upto, true, scope).await.map_err(e)?;
+                let mut parts = tail.into_iter().chain(files).map(|df| df.filter(r.clone())).collect::<datafusion::error::Result<Vec<_>>>()?;
+                if !whole.is_empty() || parts.is_empty() {
+                    parts.push(raw(&self.lake, &ctx, &self.name, &of(whole), Some(meta.tiered), true, scope).await.map_err(e)?); // (no log: it goes with the others)
+                }
+                parts.into_iter().map(Ok).reduce(|a, b| a?.union(b?)).expect("a part")?
+            }
         };
         let df = df.select_columns(&projection.iter().map(|&i| self.facts.schema.field(i).name().as_str()).collect::<Vec<_>>())?;
         let plan = df.create_physical_plan().await?;
@@ -1950,7 +1965,10 @@ impl TableProvider for Pruned {
         let listed = self.manifests.as_deref().unwrap_or(self.facts.manifests.as_slice());
         let files = crate::manifest::pruned(&self.lake, &self.meta, Some(listed), &filters, &self.facts.schema).await.map_err(e)?;
         let all: Vec<usize> = (0..self.facts.schema.fields().len()).collect();
-        let plain = self.deleted.is_none() && range.is_none() && self.meta.key.is_empty() && self.meta.ext.is_none() && crate::hot::of(&self.lake).on();
+        // (a slice by a key's ranges holds others' rows too in a file that a cut goes through, and in the log)
+        let logged = || self.upto.is_none_or(|upto| upto > self.meta.tiered && self.lake.cat.named_in_log(&self.name, self.meta.tiered, upto) != Some(false));
+        let sifts = range.is_some() && (!files.iter().all(|f| self.holds(f)) || logged());
+        let plain = self.deleted.is_none() && !sifts && self.meta.key.is_empty() && self.meta.ext.is_none() && crate::hot::of(&self.lake).on();
         let plan = match plain {
             true => {
                 let known = self.sized().1;
