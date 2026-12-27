@@ -552,13 +552,17 @@ fn slice_rows(rows: &[RecordBatch], mut from: usize, mut len: usize) -> Vec<Reco
 
 /// Table `name`'s log rows that commits (`after`, `upto`] wrote past its files' mark, from its kept `Tail` in the form a
 /// query of it reads (`sources`, `plain_scan`): in its stored names, a keyed table's with `_ord`, and the system columns
-/// where `meta` has them. None where this node keeps none through `upto` (past `TAILS`, or not read yet): no row is read.
+/// where `meta` has them. None where this node keeps none through the last of them that names it (past `TAILS`, or not read
+/// yet): no row is read. Other tables' commits since don't count: the table's own rows are all here.
 /// A GROUP BY over joins' weighing spans its change's log part so (`rerun::by_steps`, J8 P9).
-pub(crate) fn kept_tail(lake: &Lake, meta: &TableMeta, name: &str, after: u64, upto: u64) -> Result<Option<Vec<RecordBatch>>> {
+pub(crate) async fn kept_tail(lake: &Lake, meta: &TableMeta, name: &str, after: u64, upto: u64) -> Result<Option<Vec<RecordBatch>>> {
     let meta = &*meta.reading();
     let (s, keyed, sys) = log_form(meta)?;
     let of = (meta.tiered, (keyed, sys, s.fields().clone()));
-    Ok(tails_of(lake).lock().unwrap().get(name).and_then(|forms| forms.iter().find(|t| t.of == of && t.through >= upto).map(|t| t.between(after, upto))))
+    let kept = tails_of(lake).lock().unwrap().get(name).and_then(|forms| forms.iter().find(|t| t.of == of).cloned());
+    let Some(t) = kept else { return Ok(None) };
+    let whole = t.through >= upto || listed(lake, name, Some(meta), t.through, Some(upto), false).await?.segs.is_empty();
+    Ok(whole.then(|| t.between(after, upto)))
 }
 
 /// The form a query reads a table's log in (`Tail::of`): its read schema, a keyed table's with `_ord` last, whether it is keyed,

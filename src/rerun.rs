@@ -2869,7 +2869,7 @@ async fn of_records(lake: &Lake, t: &str, columns: &[String], done: u64, now: u6
                 false => vec![],
                 true => {
                     let upto = logs().filter_map(|(k, _)| numbered(k.as_str())).max().unwrap_or(now).max(now);
-                    match crate::query::kept_tail(lake, m, name, done.max(m.tiered), upto)? {
+                    match crate::query::kept_tail(lake, m, name, done.max(m.tiered), upto).await? {
                         Some(rows) => rows,
                         None => log_rows(lake, name, logs()).await?,
                     }
