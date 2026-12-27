@@ -326,7 +326,8 @@ fn limited_user(v: &[u8], schemas: &[String]) -> Option<Vec<u8>> {
     u.grants.retain(|g| match &g.on {
         On::Table(t) => took(schemas, t),
         On::Schema(s) => schemas.iter().any(|x| x == s),
-        On::Lake | On::Secret(_) | On::Database(_) | On::Object { .. } => false,
+        On::Object { kind, name } => kind == crate::pg_roles::SEQUENCE && schemas.iter().any(|x| x == crate::pg_roles::schema_of(name)), // (`s.*`, its schema's, too)
+        On::Lake | On::Secret(_) | On::Database(_) => false,
     });
     Some(json(&u))
 }
