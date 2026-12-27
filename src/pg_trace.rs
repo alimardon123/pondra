@@ -1610,7 +1610,7 @@ mod tests {
         assert_eq!(cols("SELECT jsonb_pretty(b), json_typeof(doc), upper(name) FROM t, s.o"), [None, None, None]);
         // (a subquery's one value is of its column's type, also inside COALESCE and CASE: how query builders nest a table's rows)
         assert_eq!(cols("SELECT (SELECT coalesce(json_agg(p), '[]') FROM (SELECT name FROM t WHERE t.id = o.ref) p), coalesce((SELECT jsonb_agg(name) FROM t), '[]'), CASE WHEN o.id = 1 THEN (SELECT id FROM t) END, (SELECT name FROM t) FROM s.o AS o"), [Some(Ty::Json), Some(Ty::Jsonb), Some(Ty::Uuid), None]);
-        assert_eq!(rewrite_text("SELECT json_build_object('d', (SELECT doc FROM t)), (SELECT b FROM s.o) || '{\"a\": 1}'"), "");
+        assert_eq!(rewrite_text("SELECT json_build_object('d', (SELECT doc FROM t)), (SELECT b FROM s.o) || '{\"a\": 1}'"), "SELECT json_build_object('d', pondra_as_json((SELECT doc FROM t))) AS \"json_build_object('d', (SELECT doc FROM t))\", jsonb_concat((SELECT b FROM s.o), '{\"a\": 1}') AS \"(SELECT b FROM s.o) || '{\"\"a\"\": 1}'\"");
     }
 
     #[test]

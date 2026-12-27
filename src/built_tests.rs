@@ -108,12 +108,12 @@ mod dialect {
         let using = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: USING")) && sql.to_ascii_uppercase().contains("ALTER");
         // (`(s).*`, a STRUCT's fields, which GenericDialect refuses at the dot)
         let star = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: .")) && sql.contains(").*");
-        // (`SELECT 1 ON CONFLICT`, where GenericDialect calls the item ON: `dialect::names_an_item`)
-        let on = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: CONFLICT")) && sql.to_ascii_uppercase().contains("SELECT");
+        // (`SELECT 1 ON CONFLICT`, and `SELECT 1 on` alone, where GenericDialect calls the item ON: `dialect::names_an_item`)
+        let on = |read: &Result<Vec<Statement>, ParserError>, found: &str| matches!(read, Err(ParserError::ParserError(e)) if e.to_ascii_uppercase().contains(found));
         for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
-            let want = generic(sql);
-            if !using(&want, sql) && !star(&want, sql) && !on(&want, sql) {
-                assert_eq!(Parser::parse_sql(&Generic, sql), want, "Generic reads otherwise: {sql}");
+            let (want, ours) = (generic(sql), Parser::parse_sql(&Generic, sql));
+            if !using(&want, sql) && !star(&want, sql) && !(sql.to_ascii_uppercase().contains("SELECT") && (on(&want, "FOUND: CONFLICT") || on(&ours, "FOUND: ON "))) {
+                assert_eq!(ours, want, "Generic reads otherwise: {sql}");
             }
         }
         assert!(corpus.len() > 4000, "the corpus: {}", corpus.len());

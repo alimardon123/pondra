@@ -22,6 +22,7 @@ use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{aggregate_functional_dependencies, Constraint, DFSchema, DFSchemaRef, Dependency, FunctionalDependence, FunctionalDependencies, Result};
 use datafusion::datasource::source_as_provider;
 use datafusion::logical_expr::planner::{PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning};
+use datafusion::logical_expr::utils::grouping_set_to_exprlist;
 use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, TableScan, TableSource, Unnest};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::sql::sqlparser::ast::TableFactor;
@@ -108,7 +109,9 @@ fn unnested(u: &Unnest) -> FunctionalDependencies {
 fn grouped(a: &Aggregate) -> FunctionalDependencies {
     let (input, keys) = (a.input.schema(), a.input.schema().functional_dependencies());
     let names = if keys.is_empty() { vec![] } else { input.field_names() };
-    let groups: Vec<Option<usize>> = a.group_expr.iter().map(|g| (!names.is_empty()).then(|| g.schema_name().to_string()).and_then(|g| names.iter().position(|n| *n == g))).collect();
+    // A thing named twice (`GROUP BY k, k`, or `GROUP BY 1, 2` of one column) is one column of the aggregate.
+    let named = grouping_set_to_exprlist(&a.group_expr).unwrap_or_default();
+    let groups: Vec<Option<usize>> = named.into_iter().map(|g| (!names.is_empty()).then(|| g.schema_name().to_string()).and_then(|g| names.iter().position(|n| *n == g))).collect();
     let all: Vec<usize> = (0..a.schema.fields().len()).collect();
     let mut tell = vec![];
     for d in keys.iter() {
