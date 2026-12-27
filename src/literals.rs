@@ -18,7 +18,8 @@
 //! `VALUES`; in a session with a time zone of its own, a TIMESTAMPTZ or the statement's time, which read
 //! its clock) is planned as before: `literal_rows` (and `literal_rows_of`, for rows already parsed) says None.
 
-use datafusion::arrow::array::{ArrayRef, RecordBatch};
+use datafusion::arrow::array::{new_null_array, ArrayRef, RecordBatch};
+use datafusion::arrow::compute::interleave;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::{plan_err, DFSchema, ScalarValue, TableReference};
@@ -34,14 +35,18 @@ use std::sync::Arc;
 /// The rows of an INSERT's query, when it is a `VALUES` of literals only, as DataFusion would plan them
 /// into `target`'s columns (`write::fit` fits them to the table). Functions of the statement's time are
 /// folded as the planner folds them; any other function is planned. None: not that, so the query is planned.
-pub fn literal_rows(sql: &str, target: &Schema) -> Option<RecordBatch> { literal_rows_of(value_rows(sql)?, target) }
+/// `sql` is mostly a write's print of its own rows, whose tree it kept (`write::parse`): they are read from it, not parsed again.
+pub fn literal_rows(sql: &str, target: &Schema) -> Option<RecordBatch> {
+    let parsed = crate::parsed::already(sql).unwrap_or_else(|| Arc::new(crate::parsed::once(sql)));
+    literal_rows_of(&value_rows(parsed.as_ref().as_ref().ok()?)?, target)
+}
 
 /// `literal_rows` for a `VALUES`' rows already parsed (`value_rows`'s, or a statement's own trees: an upsert's proposed rows,
 /// `change::proposed_rows`). Each row must have the same width, and that width one or more; None otherwise, as for a text.
 /// In a session whose zone isn't UTC its fields say so (`zones::given`): a text for a TIMESTAMPTZ column is read there.
-pub fn literal_rows_of(rows: Vec<Vec<ast::Expr>>, target: &Schema) -> Option<RecordBatch> {
-    let width = rows.first()?.len();
-    if width == 0 || rows.iter().any(|r| r.len() != width) {
+pub fn literal_rows_of<R: AsRef<[ast::Expr]>>(rows: &[R], target: &Schema) -> Option<RecordBatch> {
+    let width = rows.first()?.as_ref().len();
+    if width == 0 || rows.iter().any(|r| r.as_ref().len() != width) {
         return None;
     }
     // (a session's own DataFusion settings may read the literals differently: it plans them)
@@ -60,8 +65,15 @@ pub fn literal_rows_of(rows: Vec<Vec<ast::Expr>>, target: &Schema) -> Option<Rec
         .with_config_options(Arc::clone(options))
         .with_query_execution_start_time(Some(crate::clock::wall()))
         .build();
-    let values = rows.into_iter().map(|row| row.into_iter().map(|v| plan(&planner, v, &ctx, zoned)).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>()?;
-    let rows = columns(typed(values, target)?)?;
+    let decimals = options.sql_parser.parse_float_as_decimal;
+    // (a row gives `_deleted` only by name, `write::by_position`: a column past the table's own has no type to be cast to)
+    let mut types = crate::write::by_position(target).map(|f| f.data_type());
+    let columns = (0..width).map(|j| {
+        let values = rows.iter().map(|row| &row.as_ref()[j]).map(|v| bare(v, decimals).or_else(|| plan(&planner, v.clone(), &ctx, zoned))).collect::<Option<Vec<_>>>()?;
+        column(values, types.next())
+    }).collect::<Option<Vec<_>>>()?;
+    let fields: Vec<_> = columns.iter().enumerate().map(|(j, c)| Field::new(format!("column{}", j + 1), c.data_type().clone(), true)).collect();
+    let rows = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).ok()?;
     let zone = zone.or_else(|| options.execution.time_zone.clone()).filter(|z| !crate::zones::is_utc(Some(z)));
     crate::zones::given(rows, zone.as_deref()).ok()
 }
@@ -94,28 +106,41 @@ fn statement_functions(options: &ConfigOptions) -> Vec<Arc<ScalarUDF>> {
         .collect()
 }
 
-/// The expressions of a query that is only `VALUES`: no WITH, ORDER BY, LIMIT, FETCH or the like, one
-/// statement. None for anything else (rows of other widths: `literal_rows_of`).
-fn value_rows(sql: &str) -> Option<Vec<Vec<ast::Expr>>> {
-    let mut parsed = crate::parsed::once(sql).ok()?;
-    if parsed.len() != 1 {
-        return None;
+/// The expressions of a query that is only `VALUES` (`rules::rows::values_of`), one statement. None for anything else (rows
+/// of other widths: `literal_rows_of`).
+fn value_rows(parsed: &[Statement]) -> Option<Vec<&[ast::Expr]>> {
+    let [Statement::Query(q)] = parsed else { return None };
+    let values = crate::rules::rows::values_of(q).filter(|v| !v.value_keyword)?; // (`VALUE` is DataFusion's error to give, planned)
+    Some(values.rows.iter().map(|r| r.content.as_slice()).collect()) // (their widths: `literal_rows_of`)
+}
+
+/// A bare literal as the constant DataFusion's planner makes of it (`parse_value`, `parse_sql_number`), without asking it: a
+/// text, NULL, a boolean, a whole number that a BIGINT holds and a DECIMAL of 18 digits or fewer, a minus before a number.
+/// Most of a long INSERT's values are one of these, and the planner takes ten times as long for each. None: any other, the
+/// planner's to read, as `1.5` is where a node's settings make it a DOUBLE (`decimals` false: `parse_float_as_decimal`).
+fn bare(value: &ast::Expr, decimals: bool) -> Option<ScalarValue> {
+    let (value, sign) = match value {
+        ast::Expr::UnaryOp { op: ast::UnaryOperator::Minus, expr } => (&**expr, -1),
+        v => (v, 1),
+    };
+    let ast::Expr::Value(v) = value else { return None };
+    match &v.value {
+        ast::Value::Number(n, false) => match n.split_once('.') {
+            None => n.parse::<i64>().ok().map(|n| ScalarValue::Int64(Some(sign * n))),
+            Some((whole, part)) => {
+                let digits = decimals && !part.is_empty() && whole.len() + part.len() <= 18 && whole.bytes().chain(part.bytes()).all(|c| c.is_ascii_digit());
+                let n: i64 = digits.then(|| format!("{whole}{part}").parse().ok()).flatten()?;
+                let places = part.len() as u8;
+                // (its digits, at least as many as its places: 0.05 is a DECIMAL(2, 2))
+                Some(ScalarValue::Decimal128(Some((sign * n).into()), places.max(n.checked_ilog10().unwrap_or(0) as u8 + 1), places as i8))
+            }
+        },
+        _ if sign < 0 => None,
+        ast::Value::SingleQuotedString(s) => Some(ScalarValue::Utf8(Some(s.clone()))),
+        ast::Value::Boolean(b) => Some(ScalarValue::Boolean(Some(*b))),
+        ast::Value::Null => Some(ScalarValue::Null),
+        _ => None,
     }
-    let Statement::Query(q) = parsed.remove(0) else { return None };
-    let plain = q.with.is_none()
-        && q.order_by.is_none()
-        && q.limit_clause.is_none()
-        && q.fetch.is_none()
-        && q.locks.is_empty()
-        && q.for_clause.is_none()
-        && q.settings.is_none()
-        && q.format_clause.is_none()
-        && q.pipe_operators.is_empty();
-    let ast::SetExpr::Values(values) = *q.body else { return None };
-    if !plain || values.value_keyword {
-        return None; // (`VALUE` is DataFusion's error to give, planned)
-    }
-    Some(values.rows.into_iter().map(|r| r.content).collect()) // (their widths: `literal_rows_of`)
 }
 
 /// One value as DataFusion's planner reads it, folded to a constant. None: not a constant (or it fails to plan).
@@ -156,43 +181,53 @@ fn fold(e: &Expr, ctx: &SimplifyContext, zoned: bool) -> Option<ScalarValue> {
     }
 }
 
-/// Each value cast to its column's type where the column is a DOUBLE, REAL or DECIMAL: DataFusion would
-/// otherwise give one column's values the one type it finds for them all, and `1e20` with `1e-20` made a
-/// DECIMAL(38, 20) that couldn't hold the first (`write::values_typed`). The values fill the table's columns as
-/// `write::fit` fills them: a row gives `_deleted` only by name (`write::by_position`).
-fn typed(mut rows: Vec<Vec<ScalarValue>>, target: &Schema) -> Option<Vec<Vec<ScalarValue>>> {
-    for row in &mut rows {
-        for (v, f) in row.iter_mut().zip(crate::write::by_position(target)) {
-            let t = f.data_type();
-            if t.is_floating() || t.is_decimal() {
-                *v = ScalarValue::try_from_array(&crate::leaves::cast_as(&v.to_array().ok()?, t, false).ok()?, 0).ok()?; // (the float nearest to it)
-            }
+/// A column's values as DataFusion's `VALUES` makes them: of the one type they share, a NULL that type's NULL; a column of
+/// NULLs alone is NULL-typed. Two types in one column: None, since DataFusion finds the type they widen to.
+///
+/// Where the table's column (`target`) is a DOUBLE, REAL or DECIMAL each value is cast to it first: DataFusion would
+/// otherwise give one column's values the one type it finds for them all, and `1e20` with `1e-20` made a DECIMAL(38, 20)
+/// that couldn't hold the first (`write::values_typed`). `1.5` and `22.25` are of two types then: the values of each are
+/// cast together.
+fn column(values: Vec<ScalarValue>, target: Option<&DataType>) -> Option<ArrayRef> {
+    let measured = target.filter(|t| t.is_floating() || t.is_decimal());
+    let (mut types, mut of): (Vec<DataType>, Vec<Vec<ScalarValue>>) = (vec![], vec![]);
+    // (each value's array, the first being one NULL, and its place there)
+    let mut places = Vec::with_capacity(values.len());
+    for v in values {
+        if v == ScalarValue::Null {
+            places.push((0, 0));
+            continue;
         }
-    }
-    Some(rows)
-}
-
-/// The rows as columns named `column1`, `column2`, … (as DataFusion names a `VALUES`' columns). A column's
-/// type is the one type its values share, and a NULL is that type's NULL; a column of NULLs alone is NULL-typed.
-/// Two types in one column: None, since DataFusion finds the type they widen to.
-fn columns(rows: Vec<Vec<ScalarValue>>) -> Option<RecordBatch> {
-    let width = rows.first()?.len();
-    let mut fields = vec![];
-    let mut arrays: Vec<ArrayRef> = vec![];
-    for j in 0..width {
-        let mut types = rows.iter().map(|r| r[j].data_type()).filter(|t| *t != DataType::Null);
-        let t = types.next().unwrap_or(DataType::Null);
-        if types.any(|u| u != t) {
-            return None;
+        let t = v.data_type();
+        let i = types.iter().position(|u| *u == t).unwrap_or(types.len());
+        if i == types.len() {
+            types.push(t);
+            of.push(vec![]);
         }
-        let values = rows.iter().map(|r| match &r[j] {
-            ScalarValue::Null => ScalarValue::try_from(&t),
-            v => Ok(v.clone()),
-        }).collect::<datafusion::common::Result<Vec<_>>>().ok()?;
-        fields.push(Field::new(format!("column{}", j + 1), t, true));
-        arrays.push(ScalarValue::iter_to_array(values).ok()?);
+        places.push((i + 1, of[i].len()));
+        of[i].push(v);
     }
-    RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).ok()
+    let to = match (measured, types.as_slice()) {
+        (Some(t), _) => t,
+        (None, []) => &DataType::Null,
+        (None, [t]) => t,
+        (None, _) => return None,
+    };
+    if types.is_empty() {
+        return Some(new_null_array(to, places.len()));
+    }
+    let mut arrays = vec![new_null_array(to, 1)];
+    for values in of {
+        let values = ScalarValue::iter_to_array(values).ok()?;
+        arrays.push(match measured {
+            Some(t) => crate::leaves::cast_as(&values, t, false).ok()?, // (the float nearest to it)
+            None => values,
+        });
+    }
+    if arrays.len() == 2 && arrays[1].len() == places.len() {
+        return arrays.pop();
+    }
+    interleave(&arrays.iter().map(|a| a.as_ref()).collect::<Vec<_>>(), &places).ok()
 }
 
 /// What the planner may ask of the session: the statement's three functions of time, and nothing else. A
@@ -572,6 +607,7 @@ mod tests {
     /// The rows as `value_rows` parses them (an upsert's trees, `literal_rows_of`) give what `literal_rows` gives for the text.
     #[test]
     fn the_parsed_rows_give_the_literal_rows() {
+        let trees = |sql: &str| value_rows(&crate::parsed::once(sql).unwrap()).unwrap().into_iter().map(<[_]>::to_vec).collect::<Vec<_>>();
         let cases = vec![
             (vec![("v", "Int64")], "VALUES (1), (-2)"),
             (vec![("v", "Utf8")], "VALUES ('it''s'), ('')"),
@@ -580,16 +616,60 @@ mod tests {
         ];
         for (columns, sql) in cases {
             let target = meta(&columns).schema().unwrap();
-            let of = literal_rows_of(value_rows(sql).unwrap(), &target).unwrap_or_else(|| panic!("not literal: {sql}"));
+            let of = literal_rows_of(&trees(sql), &target).unwrap_or_else(|| panic!("not literal: {sql}"));
             same(&of, &literal_rows(sql, &target).unwrap_or_else(|| panic!("not literal: {sql}")), sql);
         }
         // (what the text's way plans, the trees' way plans too: a value that isn't a literal, a DEFAULT, rows of two widths)
         let target = meta(&[("v", "Int64")]).schema().unwrap();
         for sql in ["VALUES (1), (1 + 1)", "VALUES (abs(-1))", "VALUES (DEFAULT)", "VALUES (v)"] {
-            assert!(literal_rows(sql, &target).is_none() && literal_rows_of(value_rows(sql).unwrap(), &target).is_none(), "{sql}");
+            assert!(literal_rows(sql, &target).is_none() && literal_rows_of(&trees(sql), &target).is_none(), "{sql}");
         }
         let two = |a: i64, b: i64| vec![vec![ast::Expr::value(ast::Value::Number(a.to_string(), false))], (0..b).map(|_| ast::Expr::value(ast::Value::Number("1".into(), false))).collect()];
-        assert!(literal_rows_of(two(1, 2), &target).is_none() && literal_rows_of(two(1, 0), &target).is_none(), "rows of two widths");
-        assert!(literal_rows_of(vec![], &target).is_none() && literal_rows_of(vec![vec![]], &target).is_none(), "no rows, no values");
+        assert!(literal_rows_of(&two(1, 2), &target).is_none() && literal_rows_of(&two(1, 0), &target).is_none(), "rows of two widths");
+        assert!(literal_rows_of::<Vec<ast::Expr>>(&[], &target).is_none() && literal_rows_of(&[vec![]], &target).is_none(), "no rows, no values");
+    }
+    /// A bare literal is read as the planner reads it, whatever its digits: whole numbers to a BIGINT's ends and past them,
+    /// decimals with zeros at either end, texts, NULL and booleans, with a minus and without. The long ones and the odd
+    /// ones are the planner's (`bare` is None), and most aren't.
+    #[test]
+    fn a_bare_literal_is_what_the_planner_makes_of_it() {
+        let config = crate::optimize::config(SessionConfig::new());
+        let provider = Literals { options: config.options(), functions: vec![] };
+        let planner = SqlToRel::new_with_options(&provider, ParserOptions::from(&config.options().sql_parser));
+        let ctx = SimplifyContext::builder().with_config_options(Arc::clone(config.options())).build();
+        let mut texts: Vec<String> = ["0", "00", "7", "007", "9223372036854775807", "9223372036854775808", "18446744073709551615", "18446744073709551616",
+            "0.0", "0.00", ".5", ".05", "0.05", "00.50", "5.", "10.0", "100.25", "123456789012345.678", "1234567890123456.789", "0.000000000000000001",
+            "99999999999999999.9", "999999999999999999.9", "1e5", "1.5e3", "1.5e-3", "1E400", "'it''s'", "''", "'1.5'", "NULL", "true", "FALSE", "E'a\\nb'", "X'61'", "DATE '2026-01-02'"]
+            .map(String::from).to_vec();
+        let mut seed = 7u64;
+        for _ in 0..3000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let (whole, part) = ((seed >> 20) as usize % 21, (seed >> 30) as usize % 6);
+            let digits = format!("{:020}{:020}", seed, seed.rotate_left(17));
+            texts.push(match part {
+                0 => digits[..whole.max(1)].to_string(),
+                part => format!("{}.{}", &digits[..whole], &digits[20..20 + part]),
+            });
+        }
+        let mut read = 0;
+        for text in texts.iter().flat_map(|t| [t.clone(), format!("-{t}"), format!("- {t}")]) {
+            let Ok(tree) = crate::parsed::expression(&text) else { continue };
+            let Some(v) = bare(&tree, true) else { continue };
+            read += 1;
+            assert_eq!(Some(v), plan(&planner, tree, &ctx, false), "{text}");
+        }
+        assert!(read > 6000, "{read} of {} read", texts.len() * 3);
+        let of = |text: &str| bare(&crate::parsed::expression(text).unwrap(), false);
+        assert!(of("1.5").is_none() && of("-0.25").is_none() && of("15") == Some(ScalarValue::Int64(Some(15))), "a node that reads 1.5 as a DOUBLE has the planner read it");
+    }
+
+    /// A DOUBLE's column whose values are DECIMALs of several types, whole numbers and NULLs has each in its place, as the
+    /// planned rows have them; a text among numbers is planned.
+    #[tokio::test]
+    async fn a_columns_values_of_several_types_keep_their_places() {
+        for (kind, sql) in [("Float64", "VALUES (1.5), (NULL), (22.25), (7), (0.1), (NULL), (1e3), (-3.5)"), ("Decimal128(12, 3)", "VALUES (NULL), (1.5), (22.255), (-7)"), ("Float64", "VALUES (NULL), (NULL)"), ("Int64", "VALUES (NULL), (5)"), ("Utf8", "VALUES ('a'), (NULL), ('')")] {
+            agree(&[("v", kind)], sql).await;
+        }
+        assert!(literal_rows("VALUES (1), ('a')", &meta(&[("v", "Int64")]).schema().unwrap()).is_none());
     }
 }

@@ -772,7 +772,7 @@ pub(crate) async fn proposed_rows(lake: &Lake, name: &str, meta: &TableMeta, rul
     // text and parsed again, `literals::literal_rows_of`; values it says no to are planned from their text, not read
     // again; anything else as an INSERT's rows are, `write::rows_raw`)
     let all = match whole.trees() {
-        Some(rows) => match crate::literals::literal_rows_of(rows, &rules.schema) {
+        Some(rows) => match crate::literals::literal_rows_of(&rows, &rules.schema) {
             Some(all) => Some(all),
             None => crate::write::rows_planned(lake, rules, &whole.sql(), Some(at), files, scope).await?,
         },
@@ -2677,7 +2677,7 @@ mod tests {
     #[test]
     fn an_upsert_is_on_the_key_when_it_conflicts_on_the_key() {
         let k = table(&["id"], &["id", "v"]);
-        let upsert = |on: &[&str]| Upsert { columns: vec![], query: "SELECT 1 AS id, 'a' AS v".into(), parsed: crate::rules::rows::query("SELECT 1 AS id, 'a' AS v").unwrap(), rows: None, on: on.iter().map(|c| c.to_string()).collect(), constraint: None, update: None };
+        let upsert = |on: &[&str]| Upsert { columns: vec![], query: "SELECT 1 AS id, 'a' AS v".into(), parsed: crate::parsed::query("SELECT 1 AS id, 'a' AS v").unwrap(), rows: None, on: on.iter().map(|c| c.to_string()).collect(), constraint: None, update: None };
         assert!(upsert_of("k".into(), upsert(&[]), String::new()).on_key(&k), "no conflict target: the key");
         assert!(upsert_of("k".into(), upsert(&["id"]), String::new()).on_key(&k));
         assert!(!upsert_of("k".into(), upsert(&["v"]), String::new()).on_key(&k), "another column");
