@@ -173,7 +173,7 @@ impl FileFormat for Json {
                 let (first, places) = futures::try_join!(first, places)?;
                 let more = lines_of(places, object.size, 0, |b| b == b'\n');
                 let more = more.iter().filter_map(|lines| crate::json_guess::guess(lines, usize::MAX));
-                Ok(crate::file_types::guessed([first].into_iter().chain(more).collect()))
+                Ok::<_, DataFusionError>(crate::file_types::guessed([first].into_iter().chain(more).collect()))
             }));
         }
         Ok(Arc::new(crate::file_types::guessed(futures::future::try_join_all(each).await?)))
