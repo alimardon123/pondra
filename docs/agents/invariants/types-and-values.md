@@ -75,3 +75,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (`Writer::as_now`): a column added through another node may not be here yet. Only `ignore_unknown` leaves the name out.
    Kafka's records and COPY INTO's JSON files leave it out, as said there.
    `cargo test --lib a_key_with_no_column`, `a_field_a_cast_would_leave_out`; harness `alter`, `flight`, `followers`.
+667. **A STRUCT's fields go by their names wherever one STRUCT becomes another** (`leaves::places`, for a query's cast, `rules::fit::strict`'s
+   and `left_out`): as written, else in any letters' case; one the value lacks is NULL; by position only where they are as many
+   and no name is in both, or the value is a ROW, whose fields are c0, c1, … inside; else 42846. Arrow's kernel pairs them by position as soon as one is lacking, and
+   DataFusion's cast by name: `placed` puts the fields where they go first, so both agree. Never hand a STRUCT to either without it.
+   `cargo test --lib a_structs_fields_go_where`; `tests/forms/struct_by_name.slt`.
