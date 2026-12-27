@@ -5,7 +5,7 @@
 //! and the console's `git_checkout` of a branch (`git.rs`, W24), so a branch is the same pair of a Git branch and a
 //! database whichever door starts it.
 use anyhow::{ensure, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
 
 /// The pondra.toml section every branch takes (`is_branch`): `[branch]`. The environment a branch sends to a node.
@@ -64,6 +64,43 @@ pub(crate) struct Env {
     pub(crate) attach: BTreeMap<String, Attach>, // lakes and catalogs attached to it (ATTACH)
     #[serde(default)]
     pub(crate) secrets: BTreeMap<String, String>, // a `$name` → `env:VARIABLE`, read on the applying machine: this environment's only
+    #[serde(default, deserialize_with = "backup_form")]
+    pub(crate) backup: Option<Backup>, // where its nightly backup goes: a task the project declares (ADR-220)
+}
+
+/// `backup` in an environment (ADR-220): a bucket the database is backed up to, every night unless `schedule` says, and how
+/// many days of runs to keep (`retention_days`; none: the number the backup was last given, 7 at first, as `BACKUP DATABASE` has it).
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Backup {
+    pub(crate) to: String,
+    #[serde(default = "nightly")]
+    pub(crate) schedule: String,
+    #[serde(default)]
+    pub(crate) retention_days: Option<u64>,
+}
+
+/// The schedule a backup takes when pondra.toml names none: 03:00 UTC, every day.
+fn nightly() -> String { "cron 0 3 * * * UTC".into() }
+
+/// The two forms of `backup`: a place alone (`backup = "s3://…"`), or the table. A place alone is the table with the defaults;
+/// the table's own errors are passed on, so an unknown key is named with the one it means (`parse_error`).
+fn backup_form<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Backup>, D::Error> {
+    use serde::de::Error;
+    match toml::Value::deserialize(d)? {
+        toml::Value::String(to) => Ok(Some(Backup { to, schedule: nightly(), retention_days: None })),
+        v => Backup::deserialize(v).map(Some).map_err(|e| D::Error::custom(e.message())),
+    }
+}
+
+/// The task a project's `backup` is declared as (`apply::project`), and the name its copy in a clone keeps: one name, so a
+/// clone's copy and `pondra status` find it by the same name.
+pub(crate) const BACKUP_TASK: &str = "backup";
+
+/// The statement that declares the backup task (ADR-220): when it runs and where the backup goes, as `CREATE TASK` takes them.
+/// The backup itself is `backup::backup_sql`, the statement `pondra backup` runs.
+pub(crate) fn backup_task(b: &Backup) -> String {
+    format!("CREATE TASK {BACKUP_TASK} SCHEDULE {} AS\n{}", crate::objects::literal(&b.schedule), crate::backup::backup_sql(&b.to, b.retention_days))
 }
 
 #[derive(Deserialize, Clone)]
@@ -100,7 +137,7 @@ pub(crate) fn read(text: &str) -> Result<Toml> {
     }
     if let Some(b) = &toml.branch {
         // (a stage's own keys: a branch names no one database, so it can't have one url, lake or database)
-        for (key, set) in [("url", b.url.is_some()), ("lake", b.lake.is_some()), ("database", b.database.is_some()), ("protected", b.protected), ("approval", b.approval)] {
+        for (key, set) in [("url", b.url.is_some()), ("lake", b.lake.is_some()), ("database", b.database.is_some()), ("protected", b.protected), ("approval", b.approval), ("backup", b.backup.is_some())] {
             if set {
                 return refuse(format!("[branch] describes many databases, so it takes no {key}"));
             }
@@ -109,6 +146,7 @@ pub(crate) fn read(text: &str) -> Result<Toml> {
     if let Some(path) = &toml.project.release {
         release_path(&toml, path)?;
     }
+    backup_path(&toml)?;
     if let Some(schemas) = &toml.project.schemas {
         if schemas.is_empty() {
             return refuse("[project] schemas is empty: name the schemas this project may change, or leave the key out".into());
@@ -166,6 +204,35 @@ fn release_path(toml: &Toml, path: &[String]) -> Result<()> {
             if server_of(toml, name) != server {
                 return refuse(format!("{first} and {name} are on different servers, which can't be compared yet"));
             }
+        }
+    }
+    Ok(())
+}
+
+/// `backup` in each environment, refused by name as the file is read (ADR-220). The place must be a bucket (a folder on the
+/// server's disk is backed up by its owner, not by a task); the schedule must come; the retention must keep a run. A clone's
+/// tasks are suspended, so a clone is backed up through its base, and a project that may change only some schemas may not
+/// back up the whole database.
+fn backup_path(toml: &Toml) -> Result<()> {
+    for (name, env) in &toml.env {
+        let Some(b) = &env.backup else { continue };
+        let refuse = |msg: String| Err(crate::codes::coded("22023", format!("[env.{name}] backup: {msg}")));
+        match crate::store::place(&b.to) {
+            Ok(crate::store::Place::Bucket) => {}
+            Ok(crate::store::Place::Folder) => return refuse(format!("{} is a folder on the server's own disk, which only the node's owner backs up into: name a bucket (s3://, gs://, az://), or make the task yourself (CREATE TASK … AS BACKUP DATABASE)", b.to)),
+            _ => return refuse(format!("{} is not a bucket: name one (s3://, gs://, az://)", b.to)),
+        }
+        if b.retention_days == Some(0) {
+            return refuse("retention_days = 0 keeps no run: name the days to keep, 1 or more".into());
+        }
+        if let Err(e) = crate::runs::schedule_ok(&b.schedule) {
+            return refuse(format!("{e:#}"));
+        }
+        if env.clone.is_some() {
+            return refuse("this environment is a clone, and a clone's tasks are suspended: back up the database it is cloned from".into());
+        }
+        if toml.project.schemas.is_some() {
+            return refuse("a backup copies the whole database, and this project may change only its schemas: an admin makes the task".into());
         }
     }
     Ok(())
@@ -513,6 +580,42 @@ mod tests {
         assert_eq!(section_of(&t, "prod").and_then(|e| e.secrets.get("crm")).map(String::as_str), Some("env:CRM_PROD"));
         assert_eq!(section_of(&t, "feature").and_then(|e| e.secrets.get("crm")).map(String::as_str), Some("env:CRM_DEV"));
         assert!(section_of(&t, "prod").is_some_and(|e| e.secrets.len() == 1));
+    }
+
+    /// `backup` in an environment: a place alone, or the table; both give the same task (ADR-220).
+    #[test]
+    fn a_backup_is_a_place_alone_or_a_table_and_declares_one_task() {
+        let alone = toml("[project]\nname = \"s\"\n[env.prod]\nbackup = \"s3://acme-backups/prod\"\n");
+        let b = alone.env["prod"].backup.clone().expect("the place alone");
+        assert_eq!((b.to.as_str(), b.schedule.as_str(), b.retention_days), ("s3://acme-backups/prod", "cron 0 3 * * * UTC", None));
+        assert_eq!(backup_task(&b), "CREATE TASK backup SCHEDULE 'cron 0 3 * * * UTC' AS\nBACKUP DATABASE TO 's3://acme-backups/prod'");
+        let table = toml("[project]\nname = \"s\"\n[env.prod]\nbackup = { to = \"gs://acme-backups/prod\", schedule = \"cron 30 1 * * * UTC\", retention_days = 30 }\n");
+        let b = table.env["prod"].backup.clone().expect("the table");
+        assert_eq!(backup_task(&b), "CREATE TASK backup SCHEDULE 'cron 30 1 * * * UTC' AS\nBACKUP DATABASE TO 'gs://acme-backups/prod' WITH (retention_days = 30)");
+        assert!(toml("[project]\nname = \"s\"\n[env.prod]\n").env.get("prod").map_or(true, |e| e.backup.is_none()), "without it nothing changes");
+    }
+
+    /// Each refusal is named with its environment, and a key the table lacks is named with the one it means.
+    #[test]
+    fn a_backup_refuses_what_a_task_could_not_do_and_names_the_key_it_missed() {
+        let prod = |line: &str| format!("[project]\nname = \"s\"\n[env.prod]\n{line}\n");
+        let e = refused(&prod("backup = \"/var/backups/prod\""));
+        assert!(e.contains("[env.prod] backup: /var/backups/prod is a folder on the server's own disk"), "{e}");
+        let e = refused(&prod("backup = \"https://acme.com/backups\""));
+        assert!(e.contains("[env.prod] backup: https://acme.com/backups is not a bucket"), "{e}");
+        let e = refused(&prod("backup = { to = \"s3://b/p\", retention_days = 0 }"));
+        assert!(e.contains("retention_days = 0 keeps no run"), "{e}");
+        let e = refused(&prod("backup = { to = \"s3://b/p\", schedule = \"yesterday\" }"));
+        assert!(e.contains("[env.prod] backup: SCHEDULE"), "{e}");
+        let e = refused("[project]\nname = \"s\"\n[env.prod]\nbackup = \"s3://b/p\"\nclone = \"test\"\n");
+        assert!(e.contains("this environment is a clone"), "{e}");
+        let e = refused("[project]\nname = \"s\"\nschemas = [\"sales\"]\n[env.prod]\nbackup = \"s3://b/p\"\n");
+        assert!(e.contains("a backup copies the whole database"), "{e}");
+        let e = refused("[project]\nname = \"s\"\n[branch]\nbackup = \"s3://b/p\"\n");
+        assert!(e.contains("[branch] describes many databases, so it takes no backup"), "{e}");
+        let e = refused(&prod("backup = { to = \"s3://b/p\", schedul = \"5 minutes\" }"));
+        assert!(e.contains("did you mean schedule?"), "{e}");
+        assert_eq!(crate::codes::of(&read(&prod("backup = \"/var/backups/prod\"")).err().unwrap()), "22023");
     }
 
     #[test]

@@ -210,6 +210,12 @@ impl Declared {
 
 pub(crate) fn key(kind: Kind, name: &str) -> String { format!("{} {name}", kind.word()) }
 
+/// Whether `k` is the backup task a clone carries from its base (ADR-220): the copy of the base's `backup` task, which is
+/// suspended, and which this database's pondra.toml doesn't declare. Its base keeps it; the clone neither drops it nor lists it.
+pub(crate) fn clones_backup(now: &BTreeMap<String, Current>, k: &str) -> bool {
+    k == key(Kind::named("task"), crate::envs::BACKUP_TASK) && now.get(k).is_some_and(|c| crate::backup::creates_backup(&c.sql))
+}
+
 /// What a project's files say, for one environment.
 pub(crate) struct Project {
     pub(crate) name: String,
@@ -247,7 +253,8 @@ impl Project {
             _ => None,
         };
         let Some(theirs) = Kind::of(word).and_then(|kind| schema(kind, name)) else { return false };
-        self.objects.iter().any(|d| schema(d.kind, &d.name).as_ref() == Some(&theirs) || (d.kind.is("schema") && d.name == theirs))
+        // (what pondra.toml declares is no object of the files: a backup task in `public` holds no schema of its own)
+        self.objects.iter().filter(|d| d.file != "pondra.toml").any(|d| schema(d.kind, &d.name).as_ref() == Some(&theirs) || (d.kind.is("schema") && d.name == theirs))
     }
 }
 
@@ -322,6 +329,14 @@ pub(crate) fn project(ask: &Ask) -> Result<Project> {
         objects.push(Declared { kind: Kind::Attach, name: name.clone(), print: fingerprint(&sql, &values, &ask.secrets), sql, file: "pondra.toml".into() });
     }
     let mut seen: HashMap<String, String> = HashMap::new();
+    // (an environment's `backup` is the task pondra.toml declares, as an objects/ file would: an object of that name in an
+    // objects/ file is then declared twice, and refused as such)
+    if let Some(b) = env.and_then(|e| e.backup.as_ref()) {
+        let sql = crate::envs::backup_task(b);
+        let d = Declared { kind: Kind::named("task"), name: crate::envs::BACKUP_TASK.into(), print: fingerprint(&sql, &values, &ask.secrets), sql, file: "pondra.toml".into() };
+        seen.insert(d.key(), d.file.clone());
+        objects.push(d);
+    }
     for (path, text) in &ask.files {
         if !path.starts_with("objects/") || !path.ends_with(".sql") {
             continue;
@@ -1268,6 +1283,9 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
         let Some(kind) = Kind::of(word) else { continue };
         if !matches!(word, "grant" | "attach" | "secret") && !now.contains_key(k) || other_view(k).is_some_and(|o| declared.contains(&o)) {
             continue; // (dropped outside an apply already: a DROP of it would fail. Or a view of the other kind now, replaced above)
+        }
+        if base_until.is_some() && clones_backup(&now, k) {
+            continue; // (a clone's copy of its base's backup: the base's pondra.toml declares it, not this one's)
         }
         if word == "secret" && !here.contains(name) {
             continue; // (not in the database's secrets: a DROP SECRET of it would fail)
@@ -2647,6 +2665,41 @@ mod tests {
         let new = "CREATE MATERIALIZED VIEW m AS\nSELECT a, count(*) AS n FROM t GROUP BY a";
         assert_eq!(p.objects[0].sql, new);
         assert_eq!(p.objects[0].print, fingerprint(new, &HashMap::new(), &BTreeMap::new()), "it plans as the view the database now has");
+    }
+
+    /// `[env.X] backup` is a task the project declares (ADR-220): made with the files, refused twice when an objects/ file
+    /// declares one too, and holding no schema of its own, so a project of `sales` alone holds nothing in `public`.
+    #[test]
+    fn a_backup_is_a_declared_task_that_holds_no_schema() {
+        let toml = "[project]\nname = \"sales\"\n[env.prod]\nbackup = \"s3://acme-backups/prod\"\n[env.test]\n";
+        let mut files = BTreeMap::new();
+        files.insert("pondra.toml".to_string(), toml.to_string());
+        files.insert("objects/t.sql".to_string(), "CREATE TABLE sales.t (a INT)".to_string());
+        let p = project(&Ask { files: files.clone(), env: Some("prod".into()), ..Default::default() }).unwrap();
+        let task = p.objects.iter().find(|d| d.key() == "task backup").expect("the declared backup task");
+        assert_eq!((task.file.as_str(), task.sql.as_str()), ("pondra.toml", "CREATE TASK backup SCHEDULE 'cron 0 3 * * * UTC' AS\nBACKUP DATABASE TO 's3://acme-backups/prod'"));
+        assert!(!p.holds("task backup"), "a backup task in public holds nothing: the project changes sales alone");
+        assert!(p.holds("table sales.t"), "its own objects still hold their schema");
+        let none = project(&Ask { files: files.clone(), env: Some("test".into()), ..Default::default() }).unwrap();
+        assert!(none.objects.iter().all(|d| d.key() != "task backup"), "an environment with no backup declares none");
+        files.insert("objects/b.sql".to_string(), "CREATE TASK backup SCHEDULE '5 minutes' AS CALL p()".to_string());
+        let err = project(&Ask { files, env: Some("prod".into()), ..Default::default() }).err().unwrap();
+        assert!(err.to_string().contains("task backup is declared twice: in pondra.toml and in objects/b.sql"), "{err}");
+    }
+
+    /// A clone's copy of its base's backup is recognised by its name and its statement alone (`clones_backup`).
+    #[test]
+    fn a_clones_copy_of_its_bases_backup_is_the_bases_not_its_own() {
+        let copy = |sql: &str| Current { sql: sql.into(), meta: None, shape: None };
+        let now = BTreeMap::from([
+            ("task backup".to_string(), copy("CREATE TASK backup SCHEDULE 'cron 0 3 * * * UTC' AS\nBACKUP DATABASE TO 's3://b/prod'")),
+            ("task nightly".to_string(), copy("CREATE TASK nightly SCHEDULE '1 day' AS\nBACKUP DATABASE TO 's3://b/prod'")),
+            ("task other".to_string(), copy("CREATE TASK other SCHEDULE '1 day' AS\nCALL p()")),
+        ]);
+        assert!(clones_backup(&now, "task backup"));
+        assert!(!clones_backup(&now, "task nightly"), "its name is the declared one's, not its statement's alone");
+        assert!(!clones_backup(&now, "task other"));
+        assert!(!clones_backup(&now, "table backup"), "a table of the name is no task");
     }
 
     #[tokio::test]

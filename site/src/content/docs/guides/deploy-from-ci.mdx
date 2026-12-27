@@ -348,6 +348,8 @@ type change they would notice.
 - **`ci init` changes `pondra.toml`**, since it protects prod there. Commit that change with the workflow file.
 - **A workflow from before this release** runs `pondra apply` in its jobs. Run `pondra ci init --force` to write the
   new one. `--force` writes ours over the file, so an edit you made to it is lost: put that edit back by hand after.
+- **A backup that stopped** is named by `pondra status --all`: a suspended task, a run that failed, or a schedule that
+  has not run for two ticks. The project's [backup](/pondra/guides/backups/#a-projects-way) is set in `pondra.toml`.
 - **Tokens are printed once** when they can't be stored. Keep them where only `main`'s jobs read them.
 - **Refused on a protected database:** a change by hand to a project's object, a column that people still read,
   and an apply by a user without `APPLY`. Each is refused by name, with the way out.

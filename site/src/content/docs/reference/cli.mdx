@@ -574,13 +574,14 @@ values = { min_order = 0 }
 | `[project] schemas` | the only schemas its applies and tasks [may change](/pondra/guides/projects/#several-projects-in-one-database) |
 | `[project] release` | the stages in order, as `["test", "prod"]`: each [takes only what the one before it passed](/pondra/guides/deploy-from-ci/#test-before-production) |
 | `[env.NAME]` | a database that a command can name |
-| `[branch]` | what every branch takes: any Git branch whose name the file doesn't declare. It has `clone`, `server`, `values` and `secrets`, and no `url`, `lake`, `database` or `protected` |
+| `[branch]` | what every branch takes: any Git branch whose name the file doesn't declare. It has `clone`, `server`, `values` and `secrets`, and no `url`, `lake`, `database`, `protected` or `backup` |
 | `[env.local]` | this machine's own lake, in the project's `lake/`. It works with no entry |
 | `server` | the server a database is on, for the project or for one environment |
 | `url`, `lake` | the database's own address, or a folder or bucket that the command starts a node for |
 | `database` | the database's name, when it is not the environment's: `database = "finance_test"` |
 | `clone` | the database it is made from, the first time a command needs it, with no data copied |
 | `protected` | its objects change only by an apply, once one has finished |
+| `backup` | where its [nightly backup](/pondra/guides/backups/#every-night) goes: a bucket, as `backup = "s3://acme-backups/prod"`, or a table with `to`, `schedule` (default `cron 0 3 * * * UTC`) and `retention_days`. The apply makes it a task named `backup`; `pondra status --all` says when it last ran. Not on a clone, nor in a project with `[project] schemas` |
 | `approval` | an apply [waits until someone approves its plan](/pondra/guides/approvals/), once one has finished. It protects the database too |
 | `values` | what `$name` stands for in that environment's statements |
 | `attach.NAME` | an outside lake or catalog to attach: `type`, `url`, `read_only = true`, and `endpoint` for an Iceberg catalog |

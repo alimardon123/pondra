@@ -689,7 +689,7 @@ async fn run() -> anyhow::Result<()> {
             }
         }
         Cmd::Lead { dir, .. } => write::lead_only(&dir, &node::native(false)).await?,
-        Cmd::Backup { lake, to, retention_days } => sql_on_guest(&lake, &backup_sql(&to, retention_days), &[], "table").await?,
+        Cmd::Backup { lake, to, retention_days } => sql_on_guest(&lake, &crate::backup::backup_sql(&to, retention_days), &[], "table").await?,
         Cmd::Restore { from, to, at } => {
             let at = at.as_deref().map(backup::instant).transpose()?;
             println!("{}", serde_json::to_string_pretty(&backup::restore(&from, &to, at, &node::native(false)).await?)?);
@@ -743,7 +743,7 @@ async fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `pondra sql`, and `pondra backup` (its one statement, `backup_sql`): one statement, asked of a guest node of the lake
+/// `pondra sql`, and `pondra backup` (its one statement, `backup::backup_sql`): one statement, asked of a guest node of the lake
 /// (`node::Options::guest`), which answers it as `POST /sql` does, and ends. A plain query or an export (`COPY … TO`) reads;
 /// anything else may write, and leads the lake for the moment if nobody does; a write to a lake whose leader is alive but
 /// doesn't answer from here goes through the bucket's inbox (`write::by_inbox`). The output is what the node gives: the
@@ -825,24 +825,8 @@ async fn sql_on_guest(dir: &str, query: &str, attached: &[String], format: &str)
     Ok(())
 }
 
-/// The statement `pondra backup` runs on the lake: `BACKUP DATABASE TO 'to' [WITH (retention_days = n)]`, its place quoted
-/// the way SQL quotes a string (a `'` doubled), which `write::parse` reads back.
-fn backup_sql(to: &str, retention_days: Option<u64>) -> String {
-    let keep = retention_days.map(|d| format!(" WITH (retention_days = {d})")).unwrap_or_default();
-    format!("BACKUP DATABASE TO '{}'{keep}", to.replace('\'', "''"))
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_backup_names_its_place_as_sql_quotes_it() {
-        assert_eq!(super::backup_sql("backups/till", None), "BACKUP DATABASE TO 'backups/till'");
-        let sql = super::backup_sql("it's/here", Some(3));
-        assert_eq!(sql, "BACKUP DATABASE TO 'it''s/here' WITH (retention_days = 3)");
-        let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse(&sql) else { panic!("a backup statement: {sql}") };
-        assert!(matches!(&ds[..], [crate::ddl::Ddl::BackupDatabase { database: None, to, retention_days: Some(3) }] if to == "it's/here"), "{sql}");
-    }
-
     /// Every argument of every command says what it is (what a person reads first: `--help`), and each command's usage
     /// names it whole.
     #[test]

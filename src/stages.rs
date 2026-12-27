@@ -4,9 +4,10 @@
 //! run at the same time, and one that doesn't answer keeps its own line.
 
 use crate::ci::{ci_user_of, layout, project_name};
-use crate::envs::{clone_of, database_of, in_range, BRANCH, LOCAL};
-use crate::objects::{ident, literal};
+use crate::envs::{clone_of, database_of, in_range, BACKUP_TASK, BRANCH, LOCAL};
+use crate::objects::{ident, literal, name_sql};
 use crate::project::{across, address, ask_body, commit, files, first_line, git, lake_of, node_at, node_saved, read_toml, section, shown, Node, Toml, Where, MISSING};
+use crate::runs::{every, next_after};
 use anyhow::{ensure, Result};
 use futures::future::{join, join_all};
 use serde_json::Value;
@@ -219,6 +220,15 @@ async fn stage(cx: &Ctx<'_>, name: &str, place: &Place) -> Stage {
     let waiting = node.sql(&format!("SELECT count(*) AS n FROM pondra.plans WHERE {scope} AND approved_by IS NULL")).await.map(first).unwrap_or(Value::Null);
     set_applied(cx, &mut s, &applied);
     set_notes(&mut s, &own, &finished, &emergency, &waiting);
+    // (a copy's backup task is its base's, suspended there: a copy is asked only where pondra.toml declares a backup of its own,
+    // as for a stage first made by a clone that is now on its own: its task is suspended, which its line says)
+    let declared = cx.toml.env.get(name).is_some_and(|e| e.backup.is_some());
+    if declared || own["base"].is_null() {
+        if let Some(b) = backed(&node, declared).await {
+            s.notes.extend(b.ok.map(|ms| format!("backed up {}", ago(elapsed(ms)))));
+            s.setup.extend(backup_line(name, &b, crate::clock::wall_ms()));
+        }
+    }
     let answer = match ask_body(cx.files, cx.commit, cx.toml, name, &[], false) {
         Ok(body) => node.post("/status", body).await,
         Err(e) => Err(e), // (a secret whose value isn't `env:VARIABLE`: this stage's differs, and no other column)
@@ -234,6 +244,57 @@ async fn stage(cx: &Ctx<'_>, name: &str, place: &Place) -> Stage {
         }
     }
     s
+}
+
+/// A database's backup task and its runs (ADR-220), read from its own `pondra.tasks` and `pondra.runs`.
+struct Backed {
+    task: Value, // the task's row: its name, schedule and state
+    ok: Option<u64>, // when its newest ok run started (ms)
+    last: Value, // its newest finished run: status, error and when it started (ms)
+    running: bool, // a run of it is under way now
+}
+
+/// The backup task of a database (`find_backup`'s rows): the one named `backup` that is this database's backup, else any
+/// task whose statement is one (`backup::is_backup`). A statement the sign-in may not see is null: such a `backup` is the
+/// declared one, by its name alone, when pondra.toml declares a backup.
+fn find_backup(rows: &[Value], declared: bool) -> Option<&Value> {
+    let is_backup = |r: &&Value| r["statement"].as_str().is_some_and(crate::backup::is_backup);
+    rows.iter().find(|r| r["name"] == BACKUP_TASK && (is_backup(r) || declared && r["statement"].is_null())).or_else(|| rows.iter().find(is_backup))
+}
+
+/// The backup of a database, as its own questions answer (`pondra.tasks`, `pondra.runs`). None when any question fails, or
+/// there is no backup task: a sign-in that may not see them says nothing.
+async fn backed(node: &Node, declared: bool) -> Option<Backed> {
+    let rows = node.sql("SELECT name, schedule, state, statement FROM pondra.tasks").await.ok()?;
+    let task = find_backup(rows.as_array()?, declared)?.clone();
+    let routine = literal(task["name"].as_str()?);
+    let ask = |sql: String| async move { node.sql(&sql).await.map(first) };
+    let ok = ask(format!("SELECT epoch_ms(started) AS ms FROM pondra.runs WHERE kind = 'task' AND routine = {routine} AND status = 'ok' ORDER BY started DESC LIMIT 1")).await.ok()?;
+    let last = ask(format!("SELECT status, error, epoch_ms(started) AS ms FROM pondra.runs WHERE kind = 'task' AND routine = {routine} AND status <> 'running' ORDER BY started DESC LIMIT 1")).await.ok()?;
+    let running = ask(format!("SELECT count(*) AS n FROM pondra.runs WHERE kind = 'task' AND routine = {routine} AND status = 'running'")).await.ok()?;
+    Some(Backed { task, ok: ok["ms"].as_u64(), last, running: running["n"].as_u64().unwrap_or(0) > 0 })
+}
+
+/// The backup's line under a stage's table (ADR-220), the first that holds: its task is suspended, its newest finished run
+/// failed, or two of its ticks have passed since its newest ok run (and none is running now). None when all is well, or when
+/// there is nothing to say (a task never run ok, or on no schedule).
+fn backup_line(stage: &str, b: &Backed, now: u64) -> Option<String> {
+    let task = name_sql(b.task["name"].as_str()?); // (`ops.nightly`: each part)
+    if b.task["state"] == "suspended" {
+        return Some(format!("{stage}'s backups are suspended: ALTER TASK {task} RESUME"));
+    }
+    if b.last["status"] == "failed" {
+        let at = ago(now.saturating_sub(b.last["ms"].as_u64()?));
+        let why = b.last["error"].as_str().and_then(|e| e.lines().next()).unwrap_or("no error was kept");
+        return Some(format!("{stage}'s last backup failed ({at}): {why}"));
+    }
+    let (schedule, last) = (b.task["schedule"].as_str()?, b.ok?);
+    if b.running {
+        return None;
+    }
+    let e = every(schedule).ok()?;
+    let two_ticks_on = next_after(&e, next_after(&e, last));
+    (two_ticks_on < now).then(|| format!("{stage} was last backed up {}, and its schedule is {schedule}", ago(now - last)))
 }
 
 /// A stage whose database isn't made yet: its note, and the line for its base when its server doesn't attach that (`unattached`).
@@ -601,5 +662,52 @@ mod tests {
     fn the_setup_part_is_a_heading_and_a_line_each_or_nothing() {
         assert_eq!(setup_block(&[]), "");
         assert_eq!(setup_block(&["one".into(), "two".into()]), "\nsetup\n  ✗ one\n  ✗ two\n");
+    }
+
+    /// The backup task is the one named `backup` whose statement is a backup, else any task whose statement is one; a hidden
+    /// statement counts by name only when pondra.toml declares a backup, and another database's backup never does.
+    #[test]
+    fn the_backup_task_is_found_by_its_statement_then_by_its_name_when_declared() {
+        let row = |name: &str, statement: Value| serde_json::json!({"name": name, "statement": statement, "schedule": "cron 0 3 * * * UTC", "state": "started"});
+        let rows = [row("nightly", Value::Null), row("backup", Value::Null), row("copy", "BACKUP DATABASE TO 's3://b/x'".into()), row("other", "BACKUP DATABASE sales TO 's3://b/s'".into())];
+        assert_eq!(find_backup(&rows, true).unwrap()["name"], "backup", "hidden, and declared: by its name");
+        assert_eq!(find_backup(&rows, false).unwrap()["name"], "copy", "undeclared: by its statement, and only this database's");
+        let only_other = [row("backup", "BACKUP DATABASE sales TO 's3://b/s'".into())];
+        assert!(find_backup(&only_other, true).is_none(), "another database's backup is not this one's");
+        assert!(find_backup(&[row("nightly", Value::Null)], true).is_none());
+        let named = [row("backup", "BACKUP DATABASE TO 's3://b/x'".into()), row("nightly", "BACKUP DATABASE TO 's3://b/y'".into())];
+        assert_eq!(find_backup(&named, false).unwrap()["name"], "backup", "the declared name first");
+    }
+
+    fn backed_of(task: Value, ok: Option<u64>, last: Value, running: bool) -> Backed {
+        Backed { task, ok, last, running }
+    }
+
+    fn task_row(state: &str, schedule: Value) -> Value {
+        serde_json::json!({"name": "backup", "schedule": schedule, "state": state, "statement": null})
+    }
+
+    /// Each setup line, and the boundary of the overdue one: two ticks passed is the line, one tick is not.
+    #[test]
+    fn the_backup_line_says_what_is_wrong_and_nothing_when_all_is_well() {
+        let now = 1_800_000_000_000u64;
+        let good = |ok: Option<u64>| backed_of(task_row("started", "cron 0 3 * * * UTC".into()), ok, Value::Null, false);
+        assert_eq!(backup_line("prod", &backed_of(task_row("suspended", Value::Null), None, Value::Null, false), now).unwrap(), "prod's backups are suspended: ALTER TASK backup RESUME");
+        let failed = backed_of(task_row("started", Value::Null), Some(now - 1), serde_json::json!({"status": "failed", "error": "bucket missing\nat s3", "ms": now - 5 * 3_600_000}), false);
+        assert_eq!(backup_line("prod", &failed, now).unwrap(), "prod's last backup failed (5 hours ago): bucket missing");
+        assert!(backup_line("prod", &good(Some(now - 1)), now).is_none(), "a backup a day old is on time");
+        let e = every("cron 0 3 * * * UTC").unwrap();
+        let last = now - 3 * 86_400_000;
+        let two = next_after(&e, next_after(&e, last));
+        assert!(backup_line("prod", &good(Some(last)), two).is_none(), "two ticks is not yet more than two");
+        let late = backup_line("prod", &good(Some(last)), two + 1).expect("two ticks passed");
+        assert_eq!(late, format!("prod was last backed up {}, and its schedule is cron 0 3 * * * UTC", ago(two + 1 - last)));
+        assert!(backup_line("prod", &good(None), now).is_none(), "never ok: the task is new, or its runs are gone");
+        let running = backed_of(task_row("started", "cron 0 3 * * * UTC".into()), Some(last), Value::Null, true);
+        assert!(backup_line("prod", &running, now).is_none(), "a run under way is not overdue");
+        let unscheduled = backed_of(task_row("started", Value::Null), Some(last), Value::Null, false);
+        assert!(backup_line("prod", &unscheduled, now).is_none(), "a task on no schedule is never overdue");
+        let quoted = backed_of(serde_json::json!({"name": "nightly backup", "schedule": null, "state": "suspended"}), None, Value::Null, false);
+        assert_eq!(backup_line("prod", &quoted, now).unwrap(), "prod's backups are suspended: ALTER TASK \"nightly backup\" RESUME", "a name that needs quotes has them");
     }
 }

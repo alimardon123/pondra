@@ -112,7 +112,8 @@ async fn view(app: &App, ask: &apply::Ask, who: Who) -> Result<View> {
     let declared: Vec<String> = p.objects.iter().map(Declared::key).collect();
     // Untracked: in a schema the project's objects are in, declared by no project now, and in no project's last apply.
     let listed = |k: &str| last.values().any(|r| r.objects.contains_key(k));
-    let untracked: Vec<String> = now.keys().filter(|k| p.holds(k.as_str()) && !declared.contains(*k) && !listed(k.as_str())).cloned().collect();
+    // (a clone's copy of its base's backup task is the base's: neither untracked here nor dropped by an apply, ADR-220)
+    let untracked: Vec<String> = now.keys().filter(|k| p.holds(k.as_str()) && !declared.contains(*k) && !listed(k.as_str()) && !apply::clones_backup(&now, k.as_str())).cloned().collect();
     // A table gone from its name, with a new table in its folder: renamed outside an apply (a folder is kept
     // through a rename, so no other table has it).
     let mut renamed: Vec<(String, String)> = vec![];
@@ -365,6 +366,10 @@ pub async fn capture(app: &App, ask: &apply::Ask, who: Who) -> Result<serde_json
 /// has bound, so the database can't give the statement back as the project means it.
 fn refusal(p: &Project, l: &Line) -> Option<String> {
     let d = p.objects.iter().find(|d| d.key() == l.key())?;
+    // (a declaration in pondra.toml, the environment's backup, is written there by hand: an objects/ file would declare it twice)
+    if d.file == "pondra.toml" {
+        return Some(format!("{}: pondra.toml declares it (the environment's backup): change it there, not by capture", l.name));
+    }
     let used = p.values.keys().find(|k| uses(&d.sql, k.as_str()))?;
     Some(format!("{}: its statement uses ${used}, a value: change it in {} by hand", l.name, d.file))
 }
@@ -591,6 +596,18 @@ mod tests {
 
     fn row(who: &str, door: Option<&str>, statement: &str) -> (Vec<String>, Row) {
         (crate::protect::named(statement), Row { at: "2026-12-27T10:02:11.000000".into(), who: who.into(), door: door.map(String::from), statement: statement.into() })
+    }
+
+    /// A backup task changed by hand is refused by capture, which says where it is declared; an object of an objects/ file is not.
+    #[test]
+    fn a_declared_backup_is_changed_in_pondra_toml_not_captured() {
+        let toml = "[project]\nname = \"sales\"\n[env.prod]\nbackup = \"s3://acme-backups/prod\"\n";
+        let files = BTreeMap::from([("pondra.toml".to_string(), toml.to_string()), ("objects/v.sql".to_string(), "CREATE VIEW v AS SELECT 1 AS x".to_string())]);
+        let p = apply::project(&apply::Ask { files, env: Some("prod".into()), ..Default::default() }).unwrap();
+        let backup = Line::new(&p, "changed", "~", "task backup", "changed outside an apply".into());
+        let why = refusal(&p, &backup).expect("refused");
+        assert_eq!(why, "backup: pondra.toml declares it (the environment's backup): change it there, not by capture");
+        assert!(refusal(&p, &Line::new(&p, "changed", "~", "view v", "changed".into())).is_none(), "an objects/ file's object is written as before");
     }
 
     #[test]

@@ -126,6 +126,27 @@ CREATE TASK nightly_backup
 A copy keeps each of its runs restorable for seven days. `WITH (retention_days = n)` sets the number of days, and
 the copy keeps the last number it was given. A later run deletes the files that no run within that time needs.
 
+### A project's way
+
+A project can say its backup in `pondra.toml`, so it is in the files, planned and applied with them:
+
+```toml
+[env.prod]
+server = "https://data.acme.com"
+backup = "s3://acme-backups/prod"   # every night at 03:00 UTC
+```
+
+or, with the schedule and the days to keep: `backup = { to = "s3://acme-backups/prod", schedule = "cron 30 1 * * * UTC", retention_days = 30 }`.
+The apply makes the task `backup`, and `pondra status --all` says when it last ran: `backed up 5 hours ago`. It names a
+backup that is suspended, whose last run failed, or that has not run for two of its ticks, with the way out. A clone has no
+backup of its own (its tasks are suspended), so back up the database it is cloned from. The place must be a bucket: a
+folder on the server's disk is backed up by the server's owner, with a task made by hand.
+
+Before you add the key, upgrade every server and CI's `pondra`: an older one refuses a key it does not know. A database
+restored into a new place needs a new `backup` place, since the old one belongs to the database it came from; apply, then
+`ALTER TASK backup RESUME`. Runs are kept for 30 days (`PONDRA_RUNS_DAYS`), so a monthly schedule can lose the note of its
+last run.
+
 ## Look inside
 
 A copy is a database of its own. Attach it to read it, or serve it with `pondra serve --dir backups/shop`. It

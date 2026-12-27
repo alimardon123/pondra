@@ -844,9 +844,53 @@ async fn put_new(store: &Store, path: &str, bytes: Bytes) -> Result<bool> {
     }
 }
 
+/// The head of a backup's statement (`backup_sql`, and a task's statement that makes one: `is_backup`).
+const HEAD: &str = "BACKUP DATABASE TO";
+
+/// The statement `pondra backup` runs on the lake: `BACKUP DATABASE TO 'to' [WITH (retention_days = n)]`, its place quoted
+/// the way SQL quotes a string (a `'` doubled), which `write::parse` reads back. An environment's backup task runs it too
+/// (`envs::backup_task`).
+pub(crate) fn backup_sql(to: &str, retention_days: Option<u64>) -> String {
+    let keep = retention_days.map(|d| format!(" WITH (retention_days = {d})")).unwrap_or_default();
+    format!("{HEAD} '{}'{keep}", to.replace('\'', "''"))
+}
+
+/// Whether a task's statement is a backup of this database: it begins `BACKUP DATABASE TO`, in any case. Another
+/// database's backup (`BACKUP DATABASE x TO …`) does not, so a task that runs it is not this database's.
+pub(crate) fn is_backup(statement: &str) -> bool {
+    statement.trim_start().get(..HEAD.len()).is_some_and(|h| h.eq_ignore_ascii_case(HEAD))
+}
+
+/// Whether a `CREATE TASK` text (`objects::task_sql`, which writes its statement after ` AS` on a line of its own) makes a backup.
+pub(crate) fn creates_backup(create: &str) -> bool {
+    create.split_once(" AS\n").is_some_and(|(_, statement)| is_backup(statement))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backup_names_its_place_as_sql_quotes_it() {
+        assert_eq!(backup_sql("backups/till", None), "BACKUP DATABASE TO 'backups/till'");
+        let sql = backup_sql("it's/here", Some(3));
+        assert_eq!(sql, "BACKUP DATABASE TO 'it''s/here' WITH (retention_days = 3)");
+        let Some(crate::write::Stmt::Ddl(ds)) = crate::write::parse(&sql) else { panic!("a backup statement: {sql}") };
+        assert!(matches!(&ds[..], [Ddl::BackupDatabase { database: None, to, retention_days: Some(3) }] if to == "it's/here"), "{sql}");
+    }
+
+    /// A task makes this database's backup when its statement begins `BACKUP DATABASE TO`, in any case; another
+    /// database's, or anything else, does not, and a `CREATE TASK` text is read by its statement after ` AS`.
+    #[test]
+    fn a_task_is_this_databases_backup_by_its_statement_alone() {
+        assert!(is_backup("BACKUP DATABASE TO 's3://b/prod'"));
+        assert!(is_backup("  backup database to 's3://b/prod' WITH (retention_days = 30)"));
+        assert!(!is_backup("BACKUP DATABASE sales TO 's3://b/sales'"), "another database's");
+        assert!(!is_backup("CALL nightly()"));
+        assert!(!is_backup(""), "no statement, no backup");
+        assert!(creates_backup("CREATE TASK backup SCHEDULE 'cron 0 3 * * * UTC' AS\nBACKUP DATABASE TO 's3://b/prod'"));
+        assert!(!creates_backup("CREATE TASK backup SCHEDULE '5 minutes' AS\nCALL nightly()"));
+    }
 
     #[test]
     fn a_lakes_own_keys_never_go() {

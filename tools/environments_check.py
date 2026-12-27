@@ -123,7 +123,7 @@ def moto(port, work):
             if p.poll() is not None or time.time() > deadline:
                 raise Failed(f"moto didn't start on {port} (pip install -r tools/requirements.txt): {open(log).read()[-1500:]}")
             time.sleep(0.5)
-    for bucket in ("acme-prod", "acme-dev"):
+    for bucket in ("acme-prod", "acme-dev", "acme-backups"):
         s3.create_bucket(Bucket=bucket)
     return p
 
@@ -1111,16 +1111,19 @@ def layout_b_check(bin, work, port):
         gates.append(Gate(moto_url, port + 44, counts, env=False))  # (prod's read-only key: reads acme-prod, writes nothing)
         prod = Folder(bin, "s3://acme-prod", port + 40, work, "prod-admin", s3_env(moto_url, key_prod)).start()
         dev = Folder(bin, "s3://acme-dev", port + 41, work, "dev-admin", s3_env(env_url, key_dev)).start()
-        put(proj, "pondra.toml", f'[project]\nname = "sales"\n\n[env.prod]\nserver = "{prod_url}"\n\n[branch]\nserver = "{dev_url}"\n')
+        put(proj, "pondra.toml", f'[project]\nname = "sales"\n\n[env.prod]\nserver = "{prod_url}"\nbackup = "s3://acme-backups/prod"\n\n[branch]\nserver = "{dev_url}"\n')
         put(proj, "objects/schemas.sql", "CREATE SCHEMA sales;\n")
         put(proj, "objects/sales/orders.sql", "CREATE TABLE sales.orders (id BIGINT, amount DOUBLE);\n")
         put(proj, "seeds/001-first-orders.sql", "INSERT INTO sales.orders VALUES (1, 10.0), (2, 20.0);\n")
         cli("login", prod_url, "--token", "prod-admin")
         cli("login", dev_url, "--token", "dev-admin")
 
+        _, planned = cli("plan", "prod")
+        checks["pondra plan prod shows the backup task pondra.toml's [env.prod] backup declares"] = bool(re.search(r"\+\s+task\s+backup\b", planned))
         _, out = cli("apply", "prod")
+        # (the plan above makes a database that isn't there, as an apply does, so the line that says it was new is in the plan's output)
         checks["pondra apply prod: a new database on prod's server, applied, two rows"] = \
-            "a new database" in out and rows(prod, "SELECT id, amount FROM sales.orders ORDER BY id", "prod") == [(1, 10.0), (2, 20.0)]
+            "a new database" in planned + out and rows(prod, "SELECT id, amount FROM sales.orders ORDER BY id", "prod") == [(1, 10.0), (2, 20.0)] or f"{out[-700:]}\n{rows(prod, 'SELECT id, amount FROM sales.orders ORDER BY id', 'prod')}"
 
         # The first ci init: dev's server doesn't attach prod, so ci init says what to run there and makes no ci user on it.
         _, first = cli("ci", "init")
@@ -1149,12 +1152,62 @@ def layout_b_check(bin, work, port):
         granted = [(g, p.upper(), k, n) for g, p, k, n in rows(dev, "SELECT grantee, privilege, on_kind, coalesce(on_name, '') AS on_name FROM pondra.grants")]
         checks["ci_pr_sales holds CLONE on prod on dev's server, where prod is attached (pondra.grants)"] = ("ci_pr_sales", "CLONE", "database", "prod") in granted
 
+        # The backup (ADR-220): the apply made prod's task, its runs are in pondra.runs, status names them, and a task left
+        # suspended, or a run that fails, is named there with its remedy. A failed run is made by pointing the task at a bucket
+        # that isn't there; the apply after it puts the declared statement back.
+        def by_hand(stmt):
+            """A task's statement that a protected prod refuses (its objects change by an apply only): the admin lifts the
+            protection, the statement runs, and the protection goes back on, as protect_check does."""
+            prod.q("ALTER DATABASE prod SET (protected = false)", "prod")
+            try:
+                prod.q(stmt, "prod")
+            finally:
+                prod.q("ALTER DATABASE prod SET (protected = true)", "prod")
+
+        def finished_backups():
+            got = rows(prod, "SELECT count(*) FROM pondra.runs WHERE kind = 'task' AND routine = 'backup' AND status <> 'running'", "prod")
+            return got[0][0] if isinstance(got, list) and got else 0
+
+        def run_backup():
+            """EXECUTE TASK backup, and the status of the run it makes, once it has finished (up to two minutes)."""
+            before = finished_backups()
+            prod.q("EXECUTE TASK backup", "prod")
+            for _ in range(240):
+                if finished_backups() > before:
+                    got = rows(prod, "SELECT status FROM pondra.runs WHERE kind = 'task' AND routine = 'backup' AND status <> 'running' ORDER BY started DESC LIMIT 1", "prod")
+                    return got[0][0] if isinstance(got, list) and got else None
+                time.sleep(0.5)
+            return "timed out"
+
+        _, again = cli("apply", "prod")
+        checks["a second pondra apply prod changes no backup task"] = not re.search(r"^\s*[+~!?-]\s+task\s+backup\b", again, re.M)
+        ran = run_backup()
+        checks["EXECUTE TASK backup: its run is ok, and its objects are in acme-backups/prod"] = ran == "ok" and len(keys("s3://acme-backups/prod")) > 0 or f"run: {ran}"
+        _, st = cli("status", "--all", ok=None)
+        checks["pondra status --all says prod was backed up"] = "backed up" in st or st[-600:]
+        by_hand("ALTER TASK backup SUSPEND")
+        _, st = cli("status", "--all", ok=None)
+        checks["a suspended backup task is named in status, with its RESUME"] = "prod's backups are suspended: ALTER TASK backup RESUME" in st or st[-600:]
+        by_hand("ALTER TASK backup RESUME")
+        by_hand("CREATE OR REPLACE TASK backup SCHEDULE 'cron 0 3 * * * UTC' AS BACKUP DATABASE TO 's3://acme-nowhere/prod'")
+        failed = run_backup()
+        _, st = cli("status", "--all", ok=None)
+        checks["a backup to a bucket that isn't there fails, and status names it with the error's first line"] = failed == "failed" and "prod's last backup failed" in st or f"run: {failed}\n{st[-600:]}"
+        cli("apply", "prod")
+        back = rows(prod, "SELECT statement, state FROM pondra.tasks WHERE name = 'backup'", "prod")
+        checks["the apply after a failed backup puts the declared statement back: its bucket is acme-backups, and the task runs"] = \
+            isinstance(back, list) and len(back) == 1 and "s3://acme-backups/prod" in str(back[0][0]) and back[0][1] == "started" or f"{back}"
+
         # A pull request adds a view. Its branch is made on dev from prod with ci's token: prod's rows, and no file of
         # prod's bucket copied. (prod's rows go into its files first: a branch takes the log rows not yet in a file
         # and tiers them into its own.)
         put(proj, "objects/sales/big.sql", "CREATE VIEW sales.big AS SELECT * FROM sales.orders WHERE amount >= 15;\n")
         prod.q("CHECKPOINT", "prod")
         made_code, made = cli("apply", "pr-1", "--fresh", token=dev_tok, ok=None)
+        _, planned_pr = cli("plan", "pr-1", token=dev_tok, ok=None)
+        _, status_pr = cli("status", "pr-1", token=dev_tok, ok=None)
+        checks["pr-1, a copy of prod, names no backup task in its apply, its plan or its status: prod's backup is prod's"] = \
+            "task backup" not in made and not re.search(r"task\s+backup\b", planned_pr) and "backup" not in status_pr
         branch = rows(dev, "SELECT id, amount FROM sales.orders ORDER BY id", "sales_pr_1")
         checks["pr-1 is made on dev's server from prod with ci's token: prod's rows, its folder in acme-dev with no data file, and nothing written to prod's bucket"] = \
             branch == [(1, 10.0), (2, 20.0)] and parquet("s3://acme-dev/sales_pr_1") == [] and counts["prod_writes"] == 0 \
@@ -1162,6 +1215,7 @@ def layout_b_check(bin, work, port):
         checks["pondra apply pr-1 --fresh with ci's token on dev: the view added (exit 0)"] = \
             made_code == 0 and rows(dev, "SELECT id FROM sales.big ORDER BY id", "sales_pr_1") == [(2,)] or made[-600:]
         diff_code, diffed = cli("diff", "pr-1", token=dev_tok, ok=None)
+        checks["…and it says nothing of prod's backup task, which the copy has as prod's own (ADR-220)"] = "backup" not in diffed or diffed[-800:]
         checks["pondra diff pr-1 with ci's token on dev: the new view, against prod's objects read through its attachment there (exit 0)"] = \
             diff_code == 0 and "- `+` `objects/sales/big.sql`" in diffed and "Objects: prod can't" not in diffed or diffed[-800:]
         checks["…and its rows compared, with those it was made with: dev's server holds no right on the copy's own"] = \
