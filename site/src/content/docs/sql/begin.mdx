@@ -378,9 +378,10 @@ COMMIT;
 
 Two transactions that change the same row never both build on its old value. The second waits for the first to end,
 and then changes the row as the first left it. An `UPDATE`, a `DELETE`, a `MERGE` and an `INSERT … ON CONFLICT` lock
-the rows they change until their transaction ends. A plain `INSERT` locks nothing. A table with a `UNIQUE` constraint
-takes no row locks: its `COMMIT` refuses a row that another commit changed (`40001`) and a value that another
-transaction gave meanwhile (`23505`).
+the rows they change until their transaction ends. A plain `INSERT` locks nothing.
+
+Two transactions that give a `UNIQUE` column the same new value wait for each other in the same way. Once the first
+commits, the second is refused with `23505`, at the statement that gave the value.
 
 ### Lock a row with FOR UPDATE
 
@@ -494,9 +495,8 @@ UPDATE accounts SET balance = 31 WHERE id = 1;
 +----+---------+
 ```
 
-It passes over locks alone. A change that takes no lock, as in a table with a `UNIQUE` constraint, is seen only
-once it commits: one of the two `COMMIT`s is then refused with `40001`. So take a job with a locking read, as
-here, before you change it.
+It passes over locks alone. A transaction under `REPEATABLE READ` takes none for its changes, so a row it changed may
+be handed out until it commits. One of the two `COMMIT`s is then refused with `40001`.
 
 ### Read a row with FOR SHARE
 
@@ -826,7 +826,8 @@ A refused statement answers an error with its SQLSTATE, and the transaction is t
   `ROLLBACK`, or `ROLLBACK TO` a savepoint, clears the failure.
 - Under `REPEATABLE READ`, a `COMMIT` that finds a row another commit changed is refused with `40001`. Run the
   transaction again.
-- A `ROLLBACK TO` keeps every lock taken after the savepoint, on rows, tables and numbers, until the transaction ends.
+- A `ROLLBACK TO` lets go of the row locks taken after the savepoint. Table and advisory locks stay until the
+  transaction ends.
 - Under `REPEATABLE READ`, any DDL is refused (`0A000`). `COMMIT` first, or run it before `BEGIN`.
 - `DISCARD ALL` is refused inside a transaction (`25001`). DDL that runs at once on a table the transaction has already
   written to is refused too (`0A000`): `COMMIT` first.

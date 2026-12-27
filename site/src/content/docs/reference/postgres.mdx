@@ -147,7 +147,8 @@ A `BEGIN` among them makes what came before it part of that transaction. A `COMM
 A few statements can't wait for the others: they commit by themselves, and what came before them is
 committed first. An error that follows says in its `DETAIL` what stays written. They are:
 
-- `UPDATE`, `DELETE` and `MERGE` of a table without a `PRIMARY KEY` or with a `UNIQUE`, or of more than 10,000 rows
+- `UPDATE`, `DELETE` and `MERGE` of a table without a `PRIMARY KEY`, or of more than 10,000 rows
+- An `UPDATE` or a `MERGE` that gives a `UNIQUE` column its value
 - `INSERT … SELECT` into a table without a key
 - `COPY … FROM STDIN`, `CALL` and `DO`
 - `CREATE TABLE … AS` after another write, and DDL that a transaction runs at once
