@@ -5430,8 +5430,17 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
                 }
                 out => out?,
             };
-            if stored.key_checked() && sets_key(&meta, stmt) {
-                moved_keys(lake, &name, &stored, &changed.0, &changed.1, true).await?; // (at its statement, as Postgres checks it: a SAVEPOINT can roll it back)
+            // (new keys, at the statement that gives them, as Postgres checks them: a SAVEPOINT can roll it back)
+            if stored.key_checked() {
+                let brings = match stmt {
+                    Stmt::Merge(m) => crate::change::may_hold_keys(lake, &name, &meta, m, snapshot, scope).await?,
+                    _ => false,
+                };
+                if brings || sets_key(&meta, stmt) {
+                    moved_keys(lake, &name, &stored, &changed.0, &changed.1, true).await?;
+                } else if matches!(stmt, Stmt::Merge(m) if m.upsert().is_none()) {
+                    crate::constraints::distinct_keys(&stored, &name, &changed.1)?;
+                }
             }
             (changed, found)
         }
