@@ -96,7 +96,8 @@ fn word(t: &[Solid], i: usize) -> Option<K> {
 
 /// Is the star of tokens `first` to `last`, which are `t.*` or that in brackets, a value: compared or cast, an argument of a call, an
 /// item of a list in brackets, a key to sort, group or partition by? Else it is an item of a SELECT's or a RETURNING's list, or none
-/// that a row may be (`count(t.*)`, `COLUMNS(t.*)`; `row(t.*)`, whose fields are the row's own, is refused).
+/// that a row may be (`count(t.*)`, `COLUMNS(t.*)`, `rows_behind(sales.*)`, a view's measures; `row(t.*)`, whose fields are the row's
+/// own, is refused).
 fn is_value(t: &[Solid], first: usize, last: usize) -> bool {
     let word = |i: usize| word(t, i);
     let signed = |i: usize| matches!(t.get(i).map(|t| t.token), Some(Token::Eq | Token::DoubleEq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq));
@@ -127,7 +128,7 @@ fn is_value(t: &[Solid], first: usize, last: usize) -> bool {
                     _ => None,
                 };
                 return match called {
-                    Some(name) => !["count", "columns", "row", "struct"].contains(&name.as_str()),
+                    Some(name) => !["count", "columns", "row", "struct", "rows_behind"].contains(&name.as_str()),
                     None => alone && is_value(t, j, after),
                 };
             }
@@ -925,7 +926,7 @@ mod tests {
         for sql in [
             "SELECT t.* FROM t", "SELECT DISTINCT t.*, u.* FROM t, u", "SELECT DISTINCT ON (a) t.* FROM t", "SELECT (t.*) FROM t", "SELECT (SELECT t.* FROM t)", "SELECT a IN (SELECT t.* FROM t) FROM u",
             "SELECT count(t.*), count(DISTINCT t.*) FROM t", "SELECT t.* EXCLUDE (a), COLUMNS(t.*) FROM t", "DELETE FROM t USING u WHERE t.a = u.a RETURNING t.*, u.*", "SELECT t.* LIKE 'a%' FROM t",
-            "SELECT a.b * 2, (a.b) * (3), 't.* = 1', count(*) FROM a -- t.* = u.*", "SELECT (s).*, (f(x)).* FROM t", "SELECT row(t.*) FROM t", "INSERT INTO t VALUES (t.*)",
+            "SELECT a.b * 2, (a.b) * (3), 't.* = 1', count(*) FROM a -- t.* = u.*", "SELECT (s).*, (f(x)).* FROM t", "SELECT row(t.*) FROM t", "INSERT INTO t VALUES (t.*)", "SELECT * FROM pondra.rows_behind(crm.sales.*)",
         ] {
             assert_eq!(super::starred(sql).unwrap(), sql);
         }
