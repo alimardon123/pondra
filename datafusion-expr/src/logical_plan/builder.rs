@@ -61,7 +61,9 @@ use datafusion_common::{
     get_target_functional_dependencies, internal_datafusion_err, plan_datafusion_err,
     plan_err,
 };
-use datafusion_expr_common::type_coercion::binary::type_union_resolution;
+use datafusion_expr_common::type_coercion::binary::{
+    type_union_coercion, type_union_resolution,
+};
 
 use indexmap::IndexSet;
 
@@ -1409,6 +1411,8 @@ impl LogicalPlanBuilder {
             );
         }
 
+        let left_plan = Self::widened(left_plan, &right_plan)?;
+
         // Requalify sides if needed to avoid duplicate qualified field names
         // (e.g., when both sides reference the same table)
         let left_builder = LogicalPlanBuilder::from(left_plan);
@@ -1452,6 +1456,34 @@ impl LogicalPlanBuilder {
                 )?
                 .build()
         }
+    }
+
+    /// `plan` with its numbers of the types that hold those of `other` too, and its dates
+    /// moments beside moments, as a UNION of the two has them. The rows of an INTERSECT or EXCEPT are the left
+    /// side's: `SELECT 7 EXCEPT SELECT 2.5` was a whole number, and half of it 3.
+    fn widened(plan: LogicalPlan, other: &LogicalPlan) -> Result<LogicalPlan> {
+        let mut wider = false;
+        let columns = plan.schema().iter().zip(other.schema().fields());
+        let columns = columns.map(|((table, column), beside)| {
+            let (is, beside) = (column.data_type(), beside.data_type());
+            let expr = Expr::from((table, column));
+            let to = match (is, beside) {
+                (DataType::Date32, DataType::Timestamp(..)) => Some(beside.clone()),
+                _ if is.is_numeric() && beside.is_numeric() => type_union_coercion(is, beside),
+                _ => None,
+            };
+            let Some(to) = to.filter(|to| to != is) else {
+                return Ok(expr);
+            };
+            wider = true;
+            let expr = expr.cast_to(&to, plan.schema())?;
+            Ok(expr.alias_qualified(table.cloned(), column.name()))
+        });
+        let columns = columns.collect::<Result<Vec<_>>>()?;
+        if !wider {
+            return Ok(plan);
+        }
+        LogicalPlanBuilder::from(plan).project(columns)?.build()
     }
 
     /// Build the plan
@@ -2168,11 +2200,13 @@ pub fn wrap_projection_for_join_if_necessary(
             //
             //  then a and cast(a as int) will use the same field name - `a` in projection schema.
             //  https://github.com/apache/datafusion/issues/4478
-            if matches!(key, Expr::Cast(_)) || matches!(key, Expr::TryCast(_)) {
-                let alias = format!("{key}");
-                key.clone().alias(alias)
-            } else {
-                key.clone()
+            //
+            // Any other expression is named as it stands here: the projection qualifies the columns that it
+            // reads (`a + 1` becomes `t.a + 1`), which would change its name, and the join looks it up by it.
+            match key {
+                Expr::Column(_) | Expr::Alias(_) => key.clone(),
+                Expr::Cast(_) | Expr::TryCast(_) => key.clone().alias(format!("{key}")),
+                _ => key.clone().alias(key.schema_name().to_string()),
             }
         })
         .collect::<Vec<_>>();
@@ -2420,6 +2454,36 @@ mod tests {
         Ok(())
     }
 
+    /// (Changed for Pondra)
+    #[test]
+    fn a_union_of_structs_has_the_fields_of_each() -> Result<()> {
+        let of = |fields: &[(&str, DataType)]| {
+            let fields = fields.iter().map(|(n, t)| Field::new(*n, t.clone(), true));
+            DataType::Struct(fields.collect())
+        };
+        let row = |t: DataType| {
+            let value = lit(ScalarValue::try_from(&t)?).alias("s");
+            LogicalPlanBuilder::empty(true).project(vec![value])
+        };
+        let (a, b) = (("a", DataType::Int32), ("b", DataType::Utf8));
+        let (one, other) = (of(std::slice::from_ref(&a)), of(std::slice::from_ref(&b)));
+        let both = of(&[a, b]);
+        let list = |t: &DataType| DataType::new_list(t.clone(), true);
+        for (first, second, want) in [
+            (one.clone(), other.clone(), both.clone()),
+            (list(&one), list(&other), list(&both)),
+            (DataType::Null, one.clone(), one.clone()),
+            (DataType::Int32, DataType::Int64, DataType::Int32),
+        ] {
+            for by_name in [false, true] {
+                let (first, second) = (row(first.clone())?, row(second.clone())?.build()?);
+                let plan = if by_name { first.union_by_name(second) } else { first.union(second) };
+                assert_eq!(plan?.build()?.schema().field(0).data_type(), &want);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn plan_builder_union_distinct() -> Result<()> {
         let plan =
@@ -2635,6 +2699,28 @@ mod tests {
             Field::new("c", DataType::UInt32, false),
         ]);
         table_scan(Some(name), &schema, None)?.build()
+    }
+
+    /// The rows of an EXCEPT are of the type that both sides have in a UNION.
+    #[test]
+    fn plan_builder_except_of_two_types() -> Result<()> {
+        let side = |e: Expr| LogicalPlanBuilder::empty(true).project([e])?.build();
+        let moment = DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None);
+        let null = |of: &DataType| Ok::<_, DataFusionError>(lit(ScalarValue::try_from(of)?));
+        for (is, beside, want) in [
+            (DataType::Int32, DataType::Int64, DataType::Int64),
+            (DataType::Int64, DataType::Float64, DataType::Float64),
+            (DataType::Int64, DataType::Int32, DataType::Int64),
+            (DataType::Int64, DataType::Decimal128(2, 1), DataType::Decimal128(21, 1)),
+            (DataType::Date32, moment.clone(), moment.clone()),
+            (DataType::Int64, DataType::Utf8, DataType::Int64),
+        ] {
+            let left = side(null(&is)?.alias("a"))?;
+            let plan = LogicalPlanBuilder::except(left, side(null(&beside)?.alias("b"))?, false)?;
+            assert_eq!(plan.schema().field(0).data_type(), &want, "{is} EXCEPT {beside}");
+            assert_eq!(plan.schema().field(0).name(), "a");
+        }
+        Ok(())
     }
 
     #[test]
@@ -3095,5 +3181,23 @@ mod tests {
             "Execution error: Types don't match and no valid cast exists, \
          received data of type Boolean for field of type Date32"
         );
+    }
+
+    /// A key that computes with an unqualified column of a table that has an alias is found by its own name.
+    #[test]
+    fn a_joins_computed_key_keeps_its_name() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let t = table_scan(Some("t"), &schema, None)?.alias("x")?.build()?;
+        let keys = [
+            col(Column::from_name("a")) + lit(1),
+            expr_fn::cast(col(Column::from_name("a")), DataType::Int64),
+            col("x.a"),
+        ];
+        let (plan, on, projected) = wrap_projection_for_join_if_necessary(&keys, t)?;
+        assert!(projected);
+        for c in &on {
+            assert!(plan.schema().has_column(c), "{c} in {:?}", plan.schema().field_names());
+        }
+        Ok(())
     }
 }

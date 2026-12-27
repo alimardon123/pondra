@@ -20,7 +20,7 @@ use crate::error::{_plan_err, Result};
 use arrow::{
     array::{
         Array, ArrayRef, AsArray, DictionaryArray, FixedSizeListArray, GenericListArray,
-        GenericListViewArray, RecordBatch, StructArray, UnionArray, downcast_integer,
+        GenericListViewArray, MapArray, RecordBatch, StructArray, UnionArray, downcast_integer,
         make_array, new_null_array,
     },
     buffer::NullBuffer,
@@ -268,6 +268,11 @@ pub fn cast_column(
         (DataType::LargeListView(_), DataType::LargeListView(target_inner)) => {
             cast_list_view_column::<i64>(source_col, target_inner, cast_options)
         }
+        (DataType::Map(_, source_sorted), DataType::Map(target_entries, target_sorted))
+            if source_sorted == target_sorted =>
+        {
+            cast_map_column(source_col, target_entries, *target_sorted, cast_options)
+        }
         (
             DataType::Dictionary(source_key_type, _),
             DataType::Dictionary(target_key_type, target_value_type),
@@ -345,6 +350,31 @@ fn cast_list_column<O: arrow::array::OffsetSizeTrait>(
         source_list.nulls().cloned(),
     );
     Ok(Arc::new(result))
+}
+
+/// A map's keys and values, each cast to its own type: they are the first and the second field of its entries, whatever they are called.
+fn cast_map_column(
+    source_col: &ArrayRef,
+    target_entries: &FieldRef,
+    sorted: bool,
+    cast_options: &CastOptions,
+) -> Result<ArrayRef> {
+    let source = source_col.as_map();
+    let Struct(fields) = target_entries.data_type() else {
+        return _plan_err!("The entries of a map are no struct: {target_entries}");
+    };
+    let columns = [source.keys(), source.values()]
+        .into_iter()
+        .zip(fields)
+        .map(|(column, field)| cast_column(column, field.data_type(), cast_options))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(MapArray::try_new(
+        Arc::clone(target_entries),
+        source.offsets().clone(),
+        StructArray::try_new(fields.clone(), columns, None)?,
+        source.nulls().cloned(),
+        sorted,
+    )?))
 }
 
 fn cast_list_view_column<O: arrow::array::OffsetSizeTrait>(
@@ -661,6 +691,11 @@ pub fn validate_data_type_compatibility(
         | (DataType::LargeListView(s), DataType::LargeListView(t)) => {
             validate_field_compatibility(s, t)?;
         }
+        (DataType::Map(s, s_sorted), DataType::Map(t, t_sorted)) if s_sorted == t_sorted => {
+            for (s, t) in entries(s).iter().zip(entries(t)) {
+                validate_field_compatibility(s, t)?;
+            }
+        }
         (DataType::Dictionary(s_key, s_val), DataType::Dictionary(t_key, t_val)) => {
             if !can_cast_types(s_key, t_key) {
                 return _plan_err!(
@@ -725,11 +760,32 @@ pub fn requires_nested_struct_cast(
         | (DataType::LargeListView(s), DataType::LargeListView(t)) => {
             requires_nested_struct_cast(s.data_type(), t.data_type())
         }
+        (DataType::Map(s, s_sorted), DataType::Map(t, t_sorted)) if s_sorted == t_sorted => {
+            entries(s)
+                .iter()
+                .zip(entries(t))
+                .any(|(s, t)| requires_nested_struct_cast(s.data_type(), t.data_type()))
+        }
         (DataType::Dictionary(_, s_val), DataType::Dictionary(_, t_val)) => {
             requires_nested_struct_cast(s_val, t_val)
         }
         _ => false,
     }
+}
+
+/// The key and the value of a map's entries.
+fn entries(field: &FieldRef) -> &[FieldRef] {
+    match field.data_type() {
+        Struct(fields) => fields,
+        _ => &[],
+    }
+}
+
+/// Is there a cast from `source_type` to `target_type`: Arrow's, or [`cast_column`]'s between two structs, at the same place in both,
+/// whose fields are matched by name when it runs?
+pub fn can_cast(source_type: &DataType, target_type: &DataType) -> bool {
+    requires_nested_struct_cast(source_type, target_type)
+        || can_cast_types(source_type, target_type)
 }
 
 /// Check if two field lists have at least one common field by name.
@@ -1915,6 +1971,65 @@ mod tests {
             &DataType::FixedSizeList(arc_field("item", DataType::Int32), 2),
             &DataType::FixedSizeList(arc_field("item", DataType::Int64), 2),
         ));
+    }
+
+    #[test]
+    fn a_maps_values_are_cast_as_a_lists_items_are() {
+        let of = |fields: Vec<(&str, DataType)>| {
+            Struct(fields.into_iter().map(|(n, t)| Field::new(n, t, true)).collect())
+        };
+        let map = |value: DataType| {
+            let entries = Field::new_struct(
+                "entries",
+                vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", value, true),
+                ],
+                false,
+            );
+            DataType::Map(Arc::new(entries), false)
+        };
+        let (x, xy) = (
+            of(vec![("x", DataType::Int32)]),
+            of(vec![("y", DataType::Int64), ("x", DataType::Int64)]),
+        );
+        let DataType::Map(entries, _) = map(x.clone()) else {
+            unreachable!()
+        };
+        let Struct(fields) = entries.data_type().clone() else {
+            unreachable!()
+        };
+        let Struct(only_x) = x.clone() else {
+            unreachable!()
+        };
+        // {k: {x: 1}, l: {x: 2}}, NULL, {}
+        let values = StructArray::new(only_x, vec![Arc::new(Int32Array::from(vec![1, 2]))], None);
+        let columns: Vec<ArrayRef> =
+            vec![Arc::new(StringArray::from(vec!["k", "l"])), Arc::new(values)];
+        let source: ArrayRef = Arc::new(MapArray::new(
+            entries,
+            arrow::buffer::OffsetBuffer::new(vec![0, 2, 2, 2].into()),
+            StructArray::new(fields, columns, None),
+            Some(NullBuffer::from(vec![true, false, true])),
+            false,
+        ));
+
+        assert!(!can_cast_types(&map(x.clone()), &map(xy.clone())));
+        assert!(can_cast(&map(x.clone()), &map(xy.clone())));
+        assert!(can_cast(&x, &xy));
+        assert!(!can_cast(&map(x.clone()), &xy));
+        validate_data_type_compatibility("m", &map(x.clone()), &map(xy.clone())).unwrap();
+        let other = map(of(vec![("z", DataType::Int64)]));
+        assert!(validate_data_type_compatibility("m", &map(x), &other).is_err());
+
+        let cast = cast_column(&source, &map(xy.clone()), &DEFAULT_CAST_OPTIONS).unwrap();
+        assert_eq!(cast.data_type(), &map(xy));
+        let cast = cast.as_map();
+        assert_eq!((cast.value_length(0), cast.is_null(1), cast.value_length(2)), (2, true, 0));
+        assert_eq!(cast.keys().as_ref(), source.as_map().keys().as_ref());
+        let values = cast.values().as_struct();
+        assert_eq!(values.column(0).null_count(), 2);
+        assert_eq!(values.column(1).as_ref(), &Int64Array::from(vec![1, 2]) as &dyn Array);
     }
 }
 

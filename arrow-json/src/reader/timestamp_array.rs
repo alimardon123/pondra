@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-160.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use arrow_cast::parse::string_to_datetime;
 use arrow_schema::{ArrowError, DataType, TimeUnit};
 use chrono::TimeZone;
 
+use crate::reader::primitive_array::whole;
 use crate::reader::tape::{Tape, TapeElement};
 use crate::reader::{ArrayDecoder, DecoderContext};
 
@@ -100,10 +102,10 @@ where
                 }
                 TapeElement::Number(idx) => {
                     let s = tape.get_string(idx);
-                    let b = s.as_bytes();
-                    lexical_core::parse::<i64>(b)
-                        .or_else(|_| lexical_core::parse::<f64>(b).map(|x| x as i64))
-                        .map_err(|_| {
+                    // (Changed for Pondra: a number that isn't whole counts no moment, and one past an i64 none either: both were cut)
+                    whole(s.as_bytes())
+                        .and_then(|n| i64::try_from(n).ok())
+                        .ok_or_else(|| {
                             ArrowError::JsonError(format!(
                                 "failed to parse {s} as {}",
                                 self.data_type

@@ -256,6 +256,16 @@ impl SqlToRel<'_> {
                     )?;
                     let (group_by_expr, _) =
                         group_by_expr.infer_placeholder_types(&combined_schema)?;
+                    // (the first was refused as a column that is given twice, and the
+                    // second by what else its row says)
+                    if !find_aggregate_exprs([&group_by_expr]).is_empty() {
+                        return plan_err!(
+                            "aggregate functions are not allowed in GROUP BY"
+                        );
+                    }
+                    if !find_window_exprs([&group_by_expr]).is_empty() {
+                        return plan_err!("window functions are not allowed in GROUP BY");
+                    }
                     Ok(group_by_expr)
                 })
                 .collect::<Result<Vec<Expr>>>()?

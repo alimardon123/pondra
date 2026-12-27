@@ -1523,9 +1523,10 @@ mod tests {
     }
 
     fn test_timestamp<T: ArrowTimestampType>() {
+        // (Pondra: a number that is not whole is no count of moments, and refused)
         let buf = r#"
-        {"a": 1, "b": "2020-09-08T13:42:29.190855+00:00", "c": 38.30, "d": "1997-01-31T09:26:56.123"}
-        {"a": 2, "b": "2020-09-08T13:42:29.190855Z", "c": 123.456, "d": 123.456}
+        {"a": 1, "b": "2020-09-08T13:42:29.190855+00:00", "c": 38, "d": "1997-01-31T09:26:56.123"}
+        {"a": 2, "b": "2020-09-08T13:42:29.190855Z", "c": 123, "d": 123}
 
         {"b": 1337, "b": "2020-09-08T13:42:29Z", "c": "1997-01-31T09:26:56.123", "d": "1997-01-31T09:26:56.123Z"}
         {"b": 40, "c": "2020-09-08T13:42:29.190855+00:00", "d": "1997-01-31 09:26:56.123-05:00"}
@@ -1610,6 +1611,23 @@ mod tests {
         test_timestamp::<TimestampMillisecondType>();
         test_timestamp::<TimestampMicrosecondType>();
         test_timestamp::<TimestampNanosecondType>();
+    }
+
+    /// (Pondra's) A number counts a moment only where it is whole and an i64.
+    #[test]
+    fn test_timestamp_counts() {
+        let schema = Arc::new(Schema::new(vec![Field::new("t", DataType::Timestamp(TimeUnit::Microsecond, None), true)]));
+        let read = |number: &str| {
+            let row = format!("{{\"t\": {number}}}");
+            let batch = ReaderBuilder::new(schema.clone()).build(Cursor::new(row)).unwrap().next().unwrap()?;
+            Ok::<_, ArrowError>(batch.column(0).as_primitive::<TimestampMicrosecondType>().value(0))
+        };
+        for (number, count) in [("17", 17), ("-1", -1), ("1.7e15", 1_700_000_000_000_000), ("19.0", 19), ("9223372036854775807", i64::MAX)] {
+            assert_eq!(read(number).unwrap(), count, "{number}");
+        }
+        for number in ["1.7", "1e400", "9223372036854775808", "1e-3"] {
+            assert!(read(number).is_err(), "{number}");
+        }
     }
 
     fn test_time<T: ArrowTemporalType>() {

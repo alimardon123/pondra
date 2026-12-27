@@ -3064,6 +3064,54 @@ mod tests {
     }
 
     #[test]
+    fn test_comment_cut_by_the_end() {
+        let format = Format::default().with_comment(b'#').with_header(true);
+        for (csv, rows) in [
+            ("a,b\n1,2\n3,4\n# the end", 2),
+            ("a,b\n1,2\n#", 1),
+            ("a,b\n1,2\n# one\n# two", 1),
+            ("a,b\n1,2\n3,4", 2),
+            ("a,b\n1,2\n3,", 2),
+            ("a,b\n# none", 0),
+        ] {
+            let (schema, seen) = format.infer_schema(csv.as_bytes(), None).unwrap();
+            assert_eq!((schema.fields().len(), seen), (2, rows), "{csv:?}");
+            for size in [1, 3, 100] {
+                let reader = ReaderBuilder::new(Arc::new(schema.clone()))
+                    .with_format(format.clone())
+                    .build_buffered(std::io::BufReader::with_capacity(size, csv.as_bytes()))
+                    .unwrap();
+                let read = reader.map(|b| b.unwrap().num_rows()).sum::<usize>();
+                assert_eq!(read, rows, "{csv:?} by {size}");
+            }
+        }
+        // (lines that end in a carriage return, as a comment's does: said, or not)
+        for format in [format.clone(), format.with_terminator(b'\r')] {
+            for (csv, columns, rows) in [
+                ("a,b\r1,2\r3,4\r", 2, 2),
+                ("a\r1\r2\r", 1, 2),
+                ("a,b\r1,2\r# end", 2, 1),
+                ("a,b\r# 1\r1,2\r# 2\r3,4", 2, 2),
+            ] {
+                let (schema, seen) = format.infer_schema(csv.as_bytes(), None).unwrap();
+                assert_eq!((schema.fields().len(), seen), (columns, rows), "{csv:?}");
+                let reader = ReaderBuilder::new(Arc::new(schema)).with_format(format.clone());
+                let read = reader.build(csv.as_bytes()).unwrap();
+                let read = read.map(|b| b.unwrap().num_rows()).sum::<usize>();
+                assert_eq!(read, rows, "{csv:?}");
+            }
+        }
+        // (one column, whose last value is an empty text)
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Utf8, true)]));
+        let csv = "1\n\"\"";
+        let mut reader = ReaderBuilder::new(schema)
+            .with_comment(b'#')
+            .build(csv.as_bytes())
+            .unwrap();
+        assert_eq!(reader.next().unwrap().unwrap().num_rows(), 2);
+    }
+
+    #[test]
     fn test_comment() {
         let schema = Schema::new(vec![
             Field::new("a", DataType::Int8, false),

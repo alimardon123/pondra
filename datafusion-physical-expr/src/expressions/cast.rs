@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 // Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 use std::collections::HashMap;
@@ -77,6 +78,10 @@ pub struct CastExpr {
     /// synthesized from a `DataType`), and therefore whether its metadata and
     /// nullability describe the output field exactly.
     explicit_target: bool,
+    /// Whether an explicit `target_field` says a name and no more, as `CAST(x AS t)` of a
+    /// marked value written with one does: its (lack of) metadata is the output's, and
+    /// whether the output may be NULL is its source's to say, as in the logical cast.
+    named_only: bool,
     /// Cast options
     cast_options: CastOptions<'static>,
 }
@@ -131,6 +136,7 @@ impl CastExpr {
             expr,
             target_field: cast_type.into_nullable_field_ref(),
             explicit_target: false,
+            named_only: false,
             cast_options: cast_options.unwrap_or(DEFAULT_CAST_OPTIONS),
         }
     }
@@ -157,6 +163,7 @@ impl CastExpr {
             expr,
             target_field,
             explicit_target: true,
+            named_only: false,
             cast_options: cast_options.unwrap_or(DEFAULT_CAST_OPTIONS),
         }
     }
@@ -178,7 +185,7 @@ impl CastExpr {
 
     /// Explicit nullability for the output field, or `None` to pass through source nullability.
     pub fn target_nullable(&self) -> Option<bool> {
-        self.explicit_target
+        self.has_explicit_nullability()
             .then(|| self.target_field.is_nullable())
     }
 
@@ -211,7 +218,7 @@ impl CastExpr {
 
     /// Whether this cast has explicit nullability (vs pass-through from source).
     pub fn has_explicit_nullability(&self) -> bool {
-        self.explicit_target
+        self.explicit_target && !self.named_only
     }
 
     fn resolved_target_field(&self, input_schema: &Schema) -> Result<FieldRef> {
@@ -222,16 +229,14 @@ impl CastExpr {
 
         if self.explicit_target {
             // Metadata and nullability come from the target field verbatim
-            let name = source_result
+            // (the nullability of one that says a name alone from the source)
+            let (name, nullable) = source_result
                 .as_ref()
-                .map(|f| f.name().to_string())
-                .unwrap_or_default();
+                .map(|f| (f.name().to_string(), f.is_nullable()))
+                .unwrap_or((String::new(), true));
+            let nullable = self.target_nullable().unwrap_or(nullable);
             return Ok(Arc::new(
-                Field::new(
-                    name,
-                    self.cast_type().clone(),
-                    self.target_field.is_nullable(),
-                )
+                Field::new(name, self.cast_type().clone(), nullable)
                 .with_metadata(self.target_field.metadata().clone()),
             ));
         }
@@ -342,9 +347,9 @@ impl PhysicalExpr for CastExpr {
         // optimizers from assuming a non-null result when a null input could
         // still propagate.  `return_field()` continues to expose the exact
         // target metadata separately.
-        let child_nullable = self.expr.nullable(input_schema)?;
-        let target_nullable = self.resolved_target_field(input_schema)?.is_nullable();
-        Ok(child_nullable || target_nullable)
+        // (the child is asked once: `resolved_target_field` asks it again, so each cast in a
+        // chain of casts doubled the work of the ones inside it)
+        Ok(self.target_nullable() == Some(true) || self.expr.nullable(input_schema)?)
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
@@ -371,6 +376,7 @@ impl PhysicalExpr for CastExpr {
             expr: Arc::clone(&children[0]),
             target_field: Arc::clone(&self.target_field),
             explicit_target: self.explicit_target,
+            named_only: self.named_only,
             cast_options: self.cast_options.clone(),
         }))
     }
@@ -555,11 +561,14 @@ pub fn cast_with_target_field(
             cast_options,
         )))
     } else {
-        Ok(Arc::new(CastExpr::new_with_target_field(
+        let named_only =
+            target_field.is_nullable() && target_field.metadata().is_empty();
+        let cast = CastExpr::new_with_target_field(
             expr,
             Arc::clone(target_field),
             cast_options,
-        )))
+        );
+        Ok(Arc::new(CastExpr { named_only, ..cast }))
     }
 }
 
@@ -1532,6 +1541,48 @@ mod tests {
         assert!(!CastExpr::check_bigger_cast(&UInt16, &Int8));
         assert!(!CastExpr::check_bigger_cast(&UInt32, &Int16));
         assert!(!CastExpr::check_bigger_cast(&Int16, &UInt8));
+    }
+
+    /// A target field that says a name alone takes its source's marks away, and whether the
+    /// output may be NULL stays its source's to say.
+    #[test]
+    fn a_named_target_keeps_no_marks() -> Result<()> {
+        for nullable in [false, true] {
+            let marks = HashMap::from([("said".to_string(), "json".to_string())]);
+            let schema =
+                Schema::new(vec![Field::new("a", Utf8, nullable).with_metadata(marks)]);
+            for to in [Utf8, LargeUtf8] {
+                let named = Arc::new(Field::new("text", to.clone(), true));
+                let e = cast_with_target_field(col("a", &schema)?, &schema, &named, None)?;
+                let field = e.return_field(&schema)?;
+                assert!(field.metadata().is_empty(), "{field:?}");
+                assert_eq!((field.name().as_str(), field.data_type()), ("a", &to));
+                assert_eq!(field.is_nullable(), nullable);
+                assert_eq!(e.nullable(&schema)?, nullable);
+            }
+        }
+        Ok(())
+    }
+
+    /// A chain of casts and sums is asked its type in the time of its length: each cast
+    /// asked what is in it twice.
+    #[test]
+    fn a_long_chain_of_casts_is_asked_once() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("a", Int32, false)]);
+        let mut e = col("a", &schema)?;
+        for _ in 0..60 {
+            for to in [Int64, Int32] {
+                e = cast_with_target_field(
+                    e,
+                    &schema,
+                    &Arc::new(Field::new("days", to, true)),
+                    None,
+                )?;
+            }
+        }
+        assert!(!e.nullable(&schema)?);
+        assert_eq!(e.return_field(&schema)?.data_type(), &Int32);
+        Ok(())
     }
 }
 

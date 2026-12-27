@@ -13,9 +13,13 @@
 
 //! SQL Parser
 
+#[cfg(feature = "std")]
+use std::collections::BTreeMap;
+
 #[cfg(not(feature = "std"))]
 use alloc::{
     boxed::Box,
+    collections::BTreeMap,
     format,
     string::{String, ToString},
     vec,
@@ -292,7 +296,7 @@ impl ParserOptions {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq)]
 enum ParserState {
     /// The default state of the parser.
     Normal,
@@ -361,6 +365,10 @@ pub struct Parser<'a> {
     options: ParserOptions,
     /// Ensures the stack does not overflow by limiting recursion depth.
     recursion_counter: RecursionCounter,
+    /// The words that can't be read as the start of a special expression, by their place: why, in which state,
+    /// and whether they can't be read as a name either. Without it a word in a word that is read again as a name
+    /// is read twice at each level: an error inside of 30 nested CASTs took hours to tell.
+    unread: BTreeMap<usize, (ParserState, ParserError, bool)>,
 }
 
 impl<'a> Parser<'a> {
@@ -386,6 +394,7 @@ impl<'a> Parser<'a> {
             state: ParserState::Normal,
             dialect,
             recursion_counter: RecursionCounter::new(DEFAULT_REMAINING_DEPTH),
+            unread: BTreeMap::new(),
             options: ParserOptions::new().with_trailing_commas(dialect.supports_trailing_commas()),
         }
     }
@@ -448,6 +457,7 @@ impl<'a> Parser<'a> {
     pub fn with_tokens_with_locations(mut self, tokens: Vec<TokenWithSpan>) -> Self {
         self.tokens = tokens;
         self.index = 0;
+        self.unread.clear();
         self
     }
 
@@ -1802,7 +1812,12 @@ impl<'a> Parser<'a> {
                 // We first try to parse the word and following tokens as a special expression, and if that fails,
                 // we rollback and try to parse it as an identifier.
                 let w = w.clone();
-                match self.try_parse(|parser| parser.parse_expr_prefix_by_reserved_word(&w, span)) {
+                let read = match self.unread.get(&next_token_index) {
+                    Some((state, e, true)) if *state == self.state => return Err(e.clone()),
+                    Some((state, e, false)) if *state == self.state => Err(e.clone()),
+                    _ => self.try_parse(|parser| parser.parse_expr_prefix_by_reserved_word(&w, span)),
+                };
+                match read {
                     // This word indicated an expression prefix and parsing was successful
                     Ok(Some(expr)) => Ok(expr),
 
@@ -1815,15 +1830,20 @@ impl<'a> Parser<'a> {
                     // We first try to parse the word as an identifier and if that fails
                     // we rollback and return the parsing error we got from trying to parse a
                     // special expression (to maintain backwards compatibility of parsing errors).
+                    // A statement that nests too deep is refused at once.
+                    Err(ParserError::RecursionLimitExceeded) => {
+                        return Err(ParserError::RecursionLimitExceeded)
+                    }
                     Err(e) => {
-                        if !self.dialect.is_reserved_for_identifier(w.keyword) {
-                            if let Ok(Some(expr)) = self.maybe_parse(|parser| {
+                        let name = match self.dialect.is_reserved_for_identifier(w.keyword) {
+                            true => None,
+                            false => self.maybe_parse(|parser| {
                                 parser.parse_expr_prefix_by_unreserved_word(&w, span)
-                            }) {
-                                return Ok(expr);
-                            }
-                        }
-                        return Err(e);
+                            })?,
+                        };
+                        let known = (self.state, e.clone(), name.is_none());
+                        self.unread.insert(next_token_index, known);
+                        return name.ok_or(e);
                     }
                 }
             } // End of Token::Word
@@ -2604,7 +2624,8 @@ impl<'a> Parser<'a> {
                 None
             } else {
                 Some(Box::new(match &self.peek_token_ref().token {
-                    Token::SingleQuotedString(_) => self.parse_interval()?,
+                    // (`'1 day'::INTERVAL` is an expression)
+                    Token::SingleQuotedString(_) if self.peek_nth_token_ref(1).token != Token::DoubleColon => self.parse_interval()?,
                     _ => self.parse_expr()?,
                 }))
             };
@@ -3275,6 +3296,8 @@ impl<'a> Parser<'a> {
     ///
     /// Note that we do not currently attempt to parse the quoted value.
     pub fn parse_interval(&mut self) -> Result<Expr, ParserError> {
+        // (`INTERVAL INTERVAL …` reads each inside the one before it)
+        let _guard = self.recursion_counter.try_decrease()?;
         // The SQL standard allows an optional sign before the value string, but
         // it is not clear if any implementations support that syntax, so we
         // don't currently try to parse it. (The sign can instead be included
@@ -12300,6 +12323,8 @@ impl<'a> Parser<'a> {
     fn parse_data_type_helper(
         &mut self,
     ) -> Result<(DataType, MatchedTrailingBracket), ParserError> {
+        // (a type in a type, `ARRAY<ARRAY<…`, is as deep a tree as an expression in one, for whoever walks it)
+        let _guard = self.recursion_counter.try_decrease()?;
         let dialect = self.dialect;
         self.advance_token();
         let next_token = self.get_current_token();
@@ -12735,7 +12760,9 @@ impl<'a> Parser<'a> {
 
         // (after a `>>` read for this type and the one around it, brackets are the outer one's: `STRUCT<a STRUCT<b INT>>[]`)
         if self.dialect.supports_array_typedef_with_brackets() && !trailing_bracket.0 {
+            let mut deeper = vec![];
             while self.consume_token(&Token::LBracket) {
+                deeper.push(self.recursion_counter.try_decrease()?); // (an array of the type so far)
                 // Parse optional array data type size
                 let size = self.maybe_parse(|p| p.parse_literal_uint())?;
                 self.expect_token(&Token::RBracket)?;
@@ -21374,5 +21401,42 @@ mod tests {
             let sql = format!("\nSELECT\n  :{w}fooBar");
             assert!(Parser::parse_sql(&GenericDialect, &sql).is_err());
         }
+    }
+
+    /// A word whose special reading fails is read again as a name, and so is each word in it: every one of them is
+    /// read once, or 30 of them would take hours.
+    #[test]
+    fn an_error_in_nested_words_is_told_at_once() {
+        for (open, close) in [
+            ("CAST(", " AS INT)"),
+            ("TRY_CAST(", " AS INT)"),
+            ("ARRAY[", "]"),
+            ("SUBSTRING(", " FROM 1)"),
+            ("POSITION(1 IN ", ")"),
+            ("OVERLAY(", " PLACING 1 FROM 1)"),
+            ("CEIL(", ")"),
+            ("EXTRACT(YEAR FROM ", ")"),
+            ("CONVERT(", ", INT)"),
+            ("INTERVAL (", ")"),
+            ("TRIM(", ")"),
+            ("CASE WHEN ", " THEN 1 END"),
+        ] {
+            for inner in ["1 1", "", ")", "a.", "interval", "interval 1 1"] {
+                let nested =
+                    |n| format!("SELECT {}{inner}{}", open.repeat(n), close.repeat(n));
+                for dialect in [&GenericDialect {} as &dyn Dialect, &PostgreSqlDialect {}] {
+                    let once = Parser::parse_sql(dialect, &nested(1));
+                    let often = Parser::parse_sql(dialect, &nested(22));
+                    assert_eq!(once.is_ok(), often.is_ok(), "{open} {inner}: {once:?} {often:?}");
+                }
+            }
+        }
+        // (deeper than the parser goes: refused by the first to say so)
+        let deep = format!("SELECT {}1{}", "ARRAY[".repeat(60), "]".repeat(60));
+        let deep = Parser::parse_sql(&PostgreSqlDialect {}, &deep);
+        assert_eq!(Err(ParserError::RecursionLimitExceeded), deep);
+        // (a word read as a name inside others that are)
+        let names = format!("SELECT {}interval{}", "INTERVAL(".repeat(20), ")".repeat(20));
+        assert!(Parser::parse_sql(&PostgreSqlDialect {}, &names).is_ok());
     }
 }

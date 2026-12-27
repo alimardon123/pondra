@@ -18,7 +18,6 @@
 
 //! Optimizer rule for type validation and coercion
 
-use arrow::compute::can_cast_types;
 use datafusion_expr::binary::BinaryTypeCoercer;
 use itertools::{Itertools as _, izip};
 use std::sync::{Arc, LazyLock};
@@ -29,6 +28,7 @@ use crate::utils::NamePreserver;
 use arrow::datatypes::{DataType, Field, IntervalUnit, Schema, TimeUnit};
 use arrow::temporal_conversions::SECONDS_IN_DAY;
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::nested_struct::can_cast;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, TableReference,
@@ -376,8 +376,8 @@ impl<'a> TypeCoercionRewriter<'a> {
         let (left_type, right_type) =
             BinaryTypeCoercer::new(&left_data_type, &op, &right_data_type)
                 .get_input_types()?;
-        let left_cast_ok = can_cast_types(&left_data_type, &left_type);
-        let right_cast_ok = can_cast_types(&right_data_type, &right_type);
+        let left_cast_ok = can_cast(&left_data_type, &left_type);
+        let right_cast_ok = can_cast(&right_data_type, &right_type);
 
         // handle special cases for
         // * Date +/- int => Date
@@ -407,6 +407,21 @@ impl<'a> TypeCoercionRewriter<'a> {
         };
 
         Ok((left_expr, right_expr))
+    }
+
+    /// Whether this is a DATE and a whole number of days, added or taken away. It is
+    /// worked out as the sum of two whole numbers, as a DATE is a count of days: an
+    /// interval of the days' nanoseconds holds 292 years, and was four casts a row.
+    fn moves_a_date(&self, left: &Expr, op: Operator, right: &Expr) -> Result<bool> {
+        if !matches!(op, Operator::Plus | Operator::Minus) {
+            return Ok(false);
+        }
+        let types = (left.get_type(self.schema)?, right.get_type(self.schema)?);
+        Ok(match types {
+            (DataType::Date32, days) => days.is_integer(),
+            (days, DataType::Date32) => op == Operator::Plus && days.is_integer(),
+            _ => false,
+        })
     }
 
     fn coerce_date_time_math_op(
@@ -471,23 +486,30 @@ impl<'a> TypeCoercionRewriter<'a> {
                 cast(expr, Interval(IntervalUnit::MonthDayNano))
             }
             // These might seem to be a bit convoluted, however for arrow to do date + time arithmetic
-            // date must be cast to Timestamp(Nanosecond) and time cast to Duration(Nanosecond)
+            // date must be cast to Timestamp(Microsecond) and time cast to Duration(Microsecond)
             // (they must be the same timeunit).
             //
-            // For Time32/64 we first need to cast to an Int64, convert that to nanoseconds based
+            // For Time32/64 we first need to cast to an Int64, convert that to microseconds based
             // on the time unit, then cast that to duration.
             //
             // Time + date -> timestamp or
             (
                 Operator::Plus | Operator::Minus,
                 Time32(_) | Time64(_),
-                Duration(TimeUnit::Nanosecond),
-                Timestamp(TimeUnit::Nanosecond, None),
+                Duration(TimeUnit::Microsecond),
+                Timestamp(TimeUnit::Microsecond, None),
             ) => {
-                // cast to int64, convert to nanoseconds
-                let expr = time_to_nanos(expr, left_current_type)?;
+                // cast to int64, convert to microseconds
+                let expr = match left_current_type {
+                    Time32(TimeUnit::Second) => {
+                        cast(cast(expr, Int32), Int64) * lit(1_000_000_i64)
+                    }
+                    Time32(_) => cast(cast(expr, Int32), Int64) * lit(1_000_i64),
+                    Time64(TimeUnit::Microsecond) => cast(expr, Int64),
+                    _ => cast(expr, Int64) / lit(1_000_i64),
+                };
                 // cast to duration
-                cast(expr, Duration(TimeUnit::Nanosecond))
+                cast(expr, Duration(TimeUnit::Microsecond))
             }
             // Similar to above, for arrow to do time - time we need to convert to an interval.
             // To do that we first need to cast to an Int64, convert that to nanoseconds based
@@ -737,6 +759,22 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 ))))
             }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+                if self.moves_a_date(&left, op, &right)? {
+                    // (each cast's field is named `days`: it is told from one a query asks for by that)
+                    let counted = |e: Expr, to: DataType| -> Result<Expr> {
+                        Ok(match e.get_type(self.schema)? == to {
+                            true => e,
+                            false => Expr::Cast(Cast::new_from_field(
+                                Box::new(e),
+                                Arc::new(Field::new("days", to, true)),
+                            )),
+                        })
+                    };
+                    let left = Box::new(counted(*left, DataType::Int32)?);
+                    let right = Box::new(counted(*right, DataType::Int32)?);
+                    let sum = Expr::BinaryExpr(BinaryExpr::new(left, op, right));
+                    return Ok(Transformed::yes(counted(sum, DataType::Date32)?));
+                }
                 let (left, right) =
                     self.coerce_binary_op(*left, self.schema, op, *right, self.schema)?;
                 Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
@@ -1060,14 +1098,29 @@ fn coerce_frame_bound(
     target_type: &DataType,
     bound: WindowFrameBound,
 ) -> Result<WindowFrameBound> {
+    let offset = |v: ScalarValue| {
+        let v = coerce_scalar_range_aware(target_type, &v)?;
+        // (an offset below nothing would turn the frame's side round; NULL is no offset, but UNBOUNDED)
+        let below = match &v {
+            ScalarValue::IntervalMonthDayNano(Some(by)) => {
+                let days = i128::from(by.months) * 30 + i128::from(by.days);
+                let nanos = days * i128::from(SECONDS_IN_DAY) * 1_000_000_000;
+                nanos + i128::from(by.nanoseconds) < 0
+            }
+            v if !v.is_null() && v.data_type().is_numeric() => {
+                matches!(ScalarValue::new_zero(&v.data_type()), Ok(zero) if *v < zero)
+            }
+            _ => false,
+        };
+        if below {
+            return plan_err!("invalid preceding or following size in window function");
+        }
+        Ok(v)
+    };
     match bound {
-        WindowFrameBound::Preceding(v) => {
-            coerce_scalar_range_aware(target_type, &v).map(WindowFrameBound::Preceding)
-        }
+        WindowFrameBound::Preceding(v) => offset(v).map(WindowFrameBound::Preceding),
         WindowFrameBound::CurrentRow => Ok(WindowFrameBound::CurrentRow),
-        WindowFrameBound::Following(v) => {
-            coerce_scalar_range_aware(target_type, &v).map(WindowFrameBound::Following)
-        }
+        WindowFrameBound::Following(v) => offset(v).map(WindowFrameBound::Following),
     }
 }
 
@@ -1439,7 +1492,7 @@ mod test {
 
     use crate::analyzer::Analyzer;
     use crate::analyzer::type_coercion::{
-        TypeCoercion, TypeCoercionRewriter, coerce_case_expression,
+        TypeCoercion, TypeCoercionRewriter, coerce_case_expression, coerce_frame_bound,
     };
     use crate::assert_analyzed_plan_with_config_eq_snapshot;
     use datafusion_common::config::ConfigOptions;
@@ -1457,6 +1510,32 @@ mod test {
         col, create_udaf, is_true, lit,
     };
     use datafusion_functions_aggregate::average::AvgAccumulator;
+
+    /// (Pondra's) UNBOUNDED is a NULL here, which compares as less than nothing.
+    #[test]
+    fn a_window_bound_below_nothing_is_refused_and_unbounded_is_none() {
+        use datafusion_expr::WindowFrameBound::{Following, Preceding};
+        let interval = DataType::Interval(arrow::datatypes::IntervalUnit::MonthDayNano);
+        let days = |n| ScalarValue::new_interval_mdn(0, n, 0);
+        for (t, v, taken) in [
+            (DataType::UInt64, ScalarValue::UInt64(None), true),
+            (DataType::Int64, ScalarValue::Int64(None), true),
+            (DataType::Float64, ScalarValue::Null, true),
+            (interval.clone(), ScalarValue::Null, true),
+            (DataType::Int8, ScalarValue::Int64(Some(300)), true),
+            (DataType::Int64, ScalarValue::Int64(Some(0)), true),
+            (DataType::Int64, ScalarValue::Int64(Some(-1)), false),
+            (DataType::Float64, ScalarValue::Float64(Some(-0.5)), false),
+            (interval.clone(), days(1), true),
+            (interval.clone(), days(-1), false),
+            (interval, ScalarValue::new_interval_mdn(1, -31, 0), false),
+        ] {
+            for bound in [Preceding(v.clone()), Following(v.clone())] {
+                let got = coerce_frame_bound(&t, bound);
+                assert_eq!(got.is_ok(), taken, "{v:?} for {t}: {got:?}");
+            }
+        }
+    }
 
     fn empty() -> Arc<LogicalPlan> {
         Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
@@ -2191,6 +2270,70 @@ mod test {
             err.contains("Function 'avg' failed to match any signature"),
             "Err: {err:?}"
         );
+        Ok(())
+    }
+
+    /// A DATE and a time of day are a moment of microseconds, whatever the time's unit.
+    #[test]
+    fn binary_op_date32_op_time() -> Result<()> {
+        let day = || lit(ScalarValue::Date32(Some(400_000)));
+        let time = || lit(ScalarValue::Time64Microsecond(Some(36_000_000_001)));
+        let schema = DFSchema::empty();
+        for (expr, want) in [
+            (
+                day() + time(),
+                "CAST(Date32(\"3065-03-01\") AS Timestamp(µs)) + CAST(CAST(Time64Microsecond(\"36000000001\") AS Int64) AS Duration(µs))",
+            ),
+            (
+                time() + day(),
+                "CAST(CAST(Time64Microsecond(\"36000000001\") AS Int64) AS Duration(µs)) + CAST(Date32(\"3065-03-01\") AS Timestamp(µs))",
+            ),
+            (
+                day() - lit(ScalarValue::Time64Nanosecond(Some(36_000_000_001_999))),
+                "CAST(Date32(\"3065-03-01\") AS Timestamp(µs)) - CAST(CAST(Time64Nanosecond(\"36000000001999\") AS Int64) / Int64(1000) AS Duration(µs))",
+            ),
+            (
+                day() + lit(ScalarValue::Time32Second(Some(36_000))),
+                "CAST(Date32(\"3065-03-01\") AS Timestamp(µs)) + CAST(CAST(CAST(Time32Second(\"36000\") AS Int32) AS Int64) * Int64(1000000) AS Duration(µs))",
+            ),
+            (
+                day() + lit(ScalarValue::Time32Millisecond(Some(36_000_001))),
+                "CAST(Date32(\"3065-03-01\") AS Timestamp(µs)) + CAST(CAST(CAST(Time32Millisecond(\"36000001\") AS Int32) AS Int64) * Int64(1000) AS Duration(µs))",
+            ),
+        ] {
+            let done = expr.rewrite(&mut TypeCoercionRewriter::new(&schema)).data()?;
+            assert_eq!(done.to_string(), want);
+            let moment = DataType::Timestamp(TimeUnit::Microsecond, None);
+            assert_eq!(done.get_type(&schema)?, moment);
+        }
+        Ok(())
+    }
+
+    /// A DATE moved by a whole number of days is the sum of two whole numbers.
+    #[test]
+    fn binary_op_date32_op_days() -> Result<()> {
+        let day = || cast(lit("1998-03-18"), DataType::Date32);
+        let schema = DFSchema::empty();
+        let mut rewriter = TypeCoercionRewriter::new(&schema);
+        for (expr, want) in [
+            (
+                day() + lit(7_i32),
+                "CAST(CAST(CAST(Utf8(\"1998-03-18\") AS Date32) AS Int32) + Int32(7) AS Date32)",
+            ),
+            (
+                day() - lit(200_000_i64),
+                "CAST(CAST(CAST(Utf8(\"1998-03-18\") AS Date32) AS Int32) - CAST(Int64(200000) AS Int32) AS Date32)",
+            ),
+            (
+                lit(1_u8) + day(),
+                "CAST(CAST(UInt8(1) AS Int32) + CAST(CAST(Utf8(\"1998-03-18\") AS Date32) AS Int32) AS Date32)",
+            ),
+        ] {
+            let done = expr.rewrite(&mut rewriter).data()?;
+            assert_eq!(done.to_string(), want);
+            assert_eq!(done.get_type(&schema)?, DataType::Date32);
+        }
+        assert!((lit(1_i32) - day()).rewrite(&mut rewriter).is_err());
         Ok(())
     }
 
