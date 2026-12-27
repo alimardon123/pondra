@@ -27952,7 +27952,7 @@ mod tests {
             crate::write::create_table(&app.lake, "late", r#"{"columns": [["a", "Int64"], ["s", "Utf8"]]}"#).await.unwrap();
             run_sql(&app, &node, &wide("late", 500)).await.unwrap();
             let me = app.members.me().to_string();
-            crate::tier::tier_table(&app.lake, "late", app.lake.visible(), std::slice::from_ref(&me), &me, None).await.unwrap();
+            crate::tier::tier_table(&app.lake, "late", app.lake.visible(), std::slice::from_ref(&me), &me, Some(&app.lock)).await.unwrap();
             let log = app.lake.cat.segments(&crate::store::seg_key(1), "s0").await.unwrap();
             let [after] = of(&log, "late").try_into().unwrap();
             gone(&after).await;
@@ -27961,7 +27961,9 @@ mod tests {
             gone(&waiting).await;
             for failed in [branch().await.err(), backup().await.err()] {
                 let failed = format!("{:#}", failed.expect("rows that are nowhere else"));
-                assert!(failed.contains(&waiting), "{failed}");
+                // (12-27, a train's run: the backup named another of the three here, which no table needed. If it comes again, this says which)
+                let late = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("late")).await.unwrap().map(|m| m.tiered);
+                assert!(failed.contains(&waiting), "{failed}; tiered {tiered}, waiting {waiting}, after {after}, late's mark {late:?}, the log {:?}", log.iter().map(|(k, s)| (k, &s.path)).collect::<Vec<_>>());
             }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
