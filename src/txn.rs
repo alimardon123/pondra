@@ -4824,7 +4824,10 @@ async fn change(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Arc<Tabl
     }
     let named = match stmt {
         Stmt::Merge(m) => match m.brings(l.name, stored, scope) {
-            Some(b) => given_change(l, b, snapshot).await?,
+            Some(b) => match given_change(l, b, snapshot).await? {
+                None if !l.txn => return Err(crate::locks::Wide.into()), // (matched by SQL: its leader's, as any other MERGE outside a transaction)
+                given => given,
+            },
             None => None,
         },
         _ => point_change(&l.app.lake, l.name, stored, stmt, scope),
@@ -5557,10 +5560,10 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
     if crate::links::takes(&stored, stmt) || uniques != 0 && (alone || gives_unique(&meta, stmt)) {
         return Err(crate::locks::Wide.into());
     }
-    // (an upsert by its keys is checked as `change::run` checks a MERGE: its view refused by that name, and what follows
-    // the table asked once its rows are known, `change::run`'s order)
-    let upsert = matches!(stmt, Stmt::Merge(m) if m.upsert().is_some());
-    if upsert {
+    // (an upsert by its keys, or a change that brings its rows, is checked as `change::run` checks a MERGE: its view refused by that name,
+    // and what follows the table asked once its rows are known, `change::run`'s order)
+    let (merge, upsert) = (matches!(stmt, Stmt::Merge(_)), matches!(stmt, Stmt::Merge(m) if m.upsert().is_some()));
+    if merge {
         ensure!(lake.cat.get::<crate::views::View>(&crate::views::view_key(&name)).await?.is_none(), "{name} is a view's: change the table it follows");
     } else {
         refuse_change(lake, &name, &meta, stmt).await?;
@@ -5578,7 +5581,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
     if stored.key_checked() && sets_key(&meta, stmt) {
         moved_keys(lake, &name, &stored, &old, &new, false).await?; // (under its locks, which its new keys are too)
     }
-    if upsert {
+    if merge {
         if old.iter().any(|b| b.num_rows() > 0) {
             crate::views::can_follow(lake, &name).await?;
             if let Some(v) = crate::views::filling(lake, &name).await? {
@@ -5599,7 +5602,7 @@ async fn autocommit_as(app: &crate::app::App, stmt: &Stmt, job: Job<'_>, owner: 
             return Ok(Tried::Done(j!({"duplicate": true}))); // (it landed while this waited for its locks: that is why no row matches)
         }
         // (no row matched: a MERGE's answer is `change::run`'s, which has no counts; an UPDATE or DELETE's has them)
-        return Ok(Tried::Done(if upsert { j!({"rows": 0}) } else { j!({"rows": 0, "updated": 0, "deleted": 0, "inserted": 0}) }));
+        return Ok(Tried::Done(if merge { j!({"rows": 0}) } else { j!({"rows": 0, "updated": 0, "deleted": 0, "inserted": 0}) }));
     };
     // (a keyed table's key change or upsert: its keys were looked up as of the commit its rows were worked out from, under
     // its locks, which hold the keys it writes; rows of the table after that meet it)
@@ -8288,7 +8291,8 @@ pub(crate) async fn change_keys(lake: &Lake, name: &str, meta: &TableMeta, c: &P
 /// a type that isn't the key's own.
 async fn given_change<'a>(l: &Locks<'_>, b: crate::change::Brings<'a>, snapshot: u64) -> Result<Option<PointChange<'a>>> {
     let Some(rows) = crate::change::brought(&l.app.lake, b.source, snapshot, l.scope).await? else { return Ok(None) };
-    if !crate::serve::batched(l.meta, rows.num_rows()) {
+    // (a key that SQL compares by a rule of its own, as a jsonb or a CHAR, is SQL's to match)
+    if !crate::serve::batched(l.meta, rows.num_rows()) || !l.meta.key.iter().all(|k| crate::serve::compared(l.meta, k)) {
         return Ok(None);
     }
     let types = row_schema(l.meta)?;
@@ -8308,7 +8312,7 @@ async fn given_change<'a>(l: &Locks<'_>, b: crate::change::Brings<'a>, snapshot:
     if at.len() < keys.len() {
         return Ok(None);
     }
-    let from = Given { names: (b.alias.to_string(), b.named), rows, at, only: b.only };
+    let from = Given { names: (b.alias.to_string(), b.named.to_string()), rows, at, only: b.only };
     Ok(Some(PointChange { rows: Rows::Of(keys), checks: vec![], set: b.set, from: Some(Arc::new(from)) }))
 }
 
@@ -8340,9 +8344,9 @@ fn changed_to(lake: &Lake, name: &str, meta: &TableMeta, row: RecordBatch, set_t
     let Some(set_to) = set_to else { return Ok(Some((if held { vec![row] } else { vec![] }, vec![]))) };
     // (what a SET reads: the row, its columns bare or after the table's name; and the one beside it)
     let alone = beside.is_none();
-    let (rows, mut schema) = beside.map_or_else(|| (row.clone(), None), |(rows, schema)| (rows, Some(schema))); // (None: made below, for a value that needs planning)
+    // (one `now()` for every column it sets, and what `matched` asked; no schema yet: made below, for a value that needs planning)
+    let (rows, mut schema, started) = beside.map_or_else(|| (row.clone(), None, crate::clock::wall()), |b| (b.rows, Some(b.schema), b.started));
     let zone = crate::set::clock(); // (None in UTC, whose values are worked out here as SQL would)
-    let started = crate::clock::wall(); // (one `now()` for every column it sets)
     let mut new = row.clone();
     for (c, e) in set_to {
         // (a value that won't evaluate here goes the planned way, which works it out or says what is wrong)
@@ -8387,17 +8391,22 @@ fn worked(rows: &RecordBatch, schema: &datafusion::common::DFSchema, expr: &str,
     crate::rules::fit::evaluate_in(base, rows, schema, expr, started).ok().flatten()
 }
 
-/// Rows side by side, and the names of their columns (`joined`).
-type Joined = (RecordBatch, datafusion::common::DFSchema);
+/// Rows side by side, the names of their columns (`joined`), and the time of the statement they are put so for.
+struct Joined {
+    rows: RecordBatch,
+    schema: datafusion::common::DFSchema,
+    started: chrono::DateTime<chrono::Utc>,
+}
 
 /// Rows of the table beside `given`, one for each, for `changed_to`: `names` is what the table and they go by. `only`: what the two must
 /// meet, an ON's or a WHERE's: a row it isn't true for is left out, and no SET is worked out for it. None: SQL's to work out.
 fn matched(names: (&str, &str), rows: RecordBatch, given: &RecordBatch, only: Option<&str>) -> Result<Option<(RecordBatch, Joined)>> {
-    let (both, schema) = joined(names, &rows, given)?;
-    let Some(only) = only else { return Ok(Some((rows, (both, schema)))) };
-    let holds = worked(&both, &schema, only, crate::set::clock().is_some(), crate::clock::wall());
+    let mut both = joined(names, &rows, given)?;
+    let Some(only) = only else { return Ok(Some((rows, both))) };
+    let holds = worked(&both.rows, &both.schema, only, crate::set::clock().is_some(), both.started);
     let Some(holds) = holds.as_ref().and_then(|v| v.as_boolean_opt()) else { return Ok(None) };
-    Ok(Some((filter_record_batch(&rows, holds)?, (filter_record_batch(&both, holds)?, schema)))) // (a NULL isn't true)
+    both.rows = filter_record_batch(&both.rows, holds)?;
+    Ok(Some((filter_record_batch(&rows, holds)?, both))) // (a NULL isn't true)
 }
 
 /// The keys of the rows that meet `checks`, each once, for `change_keys` to look at: the table's as of the read point
@@ -8467,7 +8476,7 @@ fn joined(names: (&str, &str), rows: &RecordBatch, given: &RecordBatch) -> Resul
     schema.merge(&DFSchema::try_from_qualified_schema(TableReference::bare(names.1), given.schema().as_ref())?);
     let fields: Vec<_> = rows.schema().fields().iter().chain(given.schema().fields()).cloned().collect();
     let columns: Vec<ArrayRef> = rows.columns().iter().chain(given.columns()).cloned().collect();
-    Ok((RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?, schema))
+    Ok(Joined { rows: RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?, schema, started: crate::clock::wall() })
 }
 
 /// A key lookup in this session's transaction (phase 0, `statement::lookup`, which trims `sql` and leaves temporary tables

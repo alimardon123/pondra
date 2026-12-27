@@ -1278,7 +1278,7 @@ fn whole(meta: &TableMeta, c: &str) -> bool {
 
 /// Is a value compared with column `c`, no key's, as one with a key's is: a whole number, a boolean, a text or a uuid, which a row
 /// holds as a statement writes it (`spelled`)? A key's is by its own rules (`exact`); any other's is SQL's.
-fn compared(meta: &TableMeta, c: &str) -> bool {
+pub(crate) fn compared(meta: &TableMeta, c: &str) -> bool {
     whole(meta, c) || boolean(meta, c) || text(meta, c) && meta.held_of(c).map_or(true, |h| h == "uuid" || h.starts_with("varchar"))
 }
 

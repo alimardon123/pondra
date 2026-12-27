@@ -36,7 +36,7 @@ pub struct Merge {
     on: String,
     clauses: Vec<Clause>,
     semi: bool, // DELETE … USING: a row matching several source rows is deleted once, not refused
-    own: bool,  // its source reads nothing but itself (`rules::rows::constant_source`)
+    own: Option<String>, // what its source's rows go by, where it reads nothing but itself (`rules::rows::constant_source`)
     upsert: Option<Upsert>, // INSERT … ON CONFLICT: its clauses once the table's columns are known
 }
 
@@ -107,6 +107,8 @@ impl Merge {
     }
 
     /// Does it set one of `columns`: a WHEN MATCHED … UPDATE SET's, or an upsert's DO UPDATE SET's (`txn::sets_key`)?
+    pub fn deletes(&self) -> bool { self.clauses.iter().any(|c| matches!(c.action, Action::Delete)) }
+
     pub fn sets(&self, columns: &[String]) -> bool {
         let set = |s: &[(String, String)]| s.iter().any(|(c, _)| columns.contains(c));
         self.clauses.iter().any(|c| matches!(&c.action, Action::Update(s) if set(s))) || self.upsert.as_ref().and_then(|u| u.update.as_ref()).is_some_and(|(s, _)| set(s))
@@ -327,7 +329,7 @@ pub fn merge_from(target: &ast::TableFactor, source: &ast::TableFactor, cond: Op
 /// `INSERT … ON CONFLICT`, to be made a MERGE once the table is known (`Upsert::merge`).
 pub fn upsert_of(target: String, upsert: Upsert, sql: String) -> Merge {
     let alias = target.rsplit('.').next().unwrap_or(&target).to_string();
-    Merge { sql, target, alias, source: String::new(), on: String::new(), clauses: vec![], semi: false, own: false, upsert: Some(upsert) }
+    Merge { sql, target, alias, source: String::new(), on: String::new(), clauses: vec![], semi: false, own: None, upsert: Some(upsert) }
 }
 
 /// The columns a MERGE writes, for the identity check (`write::identity`): each INSERT's (`given`, with the rules' way of
@@ -421,19 +423,18 @@ impl Merge {
     /// (`(VALUES …) AS v(id, n)`, `unnest(…)`), matched on the key of the table, `name` to its lake? Then `txn` works it out from the
     /// rows of those keys (ADR-190), as it does a change that names them in its WHERE: `txn::point_sets` says of which tables.
     pub(crate) fn brings(&self, name: &str, stored: &TableMeta, scope: &crate::rights::Scope) -> Option<Brings<'_>> {
-        let ([clause], true) = (self.clauses.as_slice(), self.own) else { return None };
+        let ([clause], Some(named)) = (self.clauses.as_slice(), &self.own) else { return None };
         let set = match (&clause.action, clause.kind) {
             (Action::Update(set), Kind::Matched) => Some(set.as_slice()),
             (Action::Delete, Kind::Matched) => None,
             _ => return None,
         };
-        if !crate::txn::point_sets(name, stored, set, scope) {
+        if *named == self.alias || !crate::txn::point_sets(name, stored, set, scope) {
             return None;
         }
         let (keys, rest) = self.keys_matched(stored)?;
-        let named = keys.first()?.1 .0.clone();
         let only: Vec<String> = rest.iter().map(crate::text::print).chain(clause.when.clone()).map(|e| format!("({e})")).collect();
-        let keys = keys.into_iter().map(|(k, (from, c))| (from == named).then_some((k, c))).collect::<Option<_>>()?;
+        let keys = keys.into_iter().map(|(k, (from, c))| (from == *named).then_some((k, c))).collect::<Option<_>>()?; // (another name is no table's, as SQL says)
         Some(Brings { alias: &self.alias, source: &self.source, named, keys, only: (!only.is_empty()).then(|| only.join(" AND ")), set })
     }
 
@@ -466,7 +467,7 @@ pub(crate) struct Brings<'a> {
     pub alias: &'a str,
     pub source: &'a str,
     /// What the source's rows go by.
-    pub named: String,
+    pub named: &'a str,
     /// Each column of the key, and the source's that it is matched on.
     pub keys: Vec<(String, String)>,
     /// What else the two rows must meet.
@@ -475,10 +476,10 @@ pub(crate) struct Brings<'a> {
     pub set: Option<&'a [(String, String)]>,
 }
 
-/// The rows of a source that reads nothing but itself (`Merge::brings`), worked out by themselves. None: it doesn't plan, which the MERGE's
-/// own plan says better.
+/// The rows of a source that reads nothing but itself (`Merge::brings`), worked out by themselves: one more than are looked up at once, at
+/// most. None: it doesn't plan, which the MERGE's own plan says better.
 pub(crate) async fn brought(lake: &Lake, source: &str, upto: u64, scope: &crate::rights::Scope) -> Result<Option<RecordBatch>> {
-    let sql = format!("SELECT * FROM {source}");
+    let sql = format!("SELECT * FROM {source} LIMIT {}", crate::serve::BATCH + 1);
     let ctx = session(lake, &sql, upto, scope).await?;
     let Ok(rows) = crate::engine::sql(&ctx, &sql).await else { return Ok(None) };
     let schema: SchemaRef = Arc::new(rows.schema().as_arrow().clone());
@@ -719,7 +720,7 @@ impl Upsert {
             }
         }
         clauses.push(insert);
-        Merge { sql: m.sql.clone(), target: m.target.clone(), alias: m.alias.clone(), source, on: on_sql, clauses, semi: false, own: false, upsert: None }
+        Merge { sql: m.sql.clone(), target: m.target.clone(), alias: m.alias.clone(), source, on: on_sql, clauses, semi: false, own: None, upsert: None }
     }
 }
 
@@ -2664,7 +2665,7 @@ mod tests {
     #[test]
     fn text_that_is_no_condition_is_not_on_the_key() {
         let k = table(&["id"], &["id", "v"]);
-        let m = Merge { sql: String::new(), target: "k".into(), alias: "t".into(), source: String::new(), on: "t.id = = s.id".into(), clauses: vec![], semi: false, own: false, upsert: None };
+        let m = Merge { sql: String::new(), target: "k".into(), alias: "t".into(), source: String::new(), on: "t.id = = s.id".into(), clauses: vec![], semi: false, own: None, upsert: None };
         assert!(!m.on_key(&k));
     }
 
