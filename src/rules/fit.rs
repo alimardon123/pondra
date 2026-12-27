@@ -70,8 +70,10 @@ fn taken(c: &ArrayRef, t: &DataType, column: impl Fn() -> String) -> Result<()> 
 }
 
 /// `strict`, into a column of `f`: text given for a column type whose storage isn't text (INET, its field marked) is read as
-/// that type, or refused in its words (`column_types::parsed`).
-pub fn strict_to(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field) -> Result<ArrayRef> {
+/// that type, or refused in its words (`column_types::parsed`). No session gave the rows: their times are UTC's (`zones::in_utc`).
+pub fn strict_to(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field) -> Result<ArrayRef> { parsed_or_cast(&crate::zones::in_utc(c, f.data_type())?, f) }
+
+fn parsed_or_cast(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field) -> Result<ArrayRef> {
     match crate::column_types::parsed(c, f) {
         Some(read) => read,
         None => {
@@ -94,7 +96,7 @@ pub fn strict_from(c: &ArrayRef, from: &datafusion::arrow::datatypes::Field, f: 
     let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8);
     let listed = text(c.data_type()) && !matches!(f.data_type(), DataType::Timestamp(..)) && crate::zones::holds_instants(f.data_type());
     let c = if listed { &lists(c)? } else { c };
-    strict_to(&crate::zones::given_in(c, zone, f.data_type())?, f)
+    parsed_or_cast(&crate::zones::given_in(c, zone, f.data_type())?, f)
 }
 
 /// Text meant as lists, each read as a list's text (`casts::list_literal`): Postgres's `{1,2}`, or pgvector's and
