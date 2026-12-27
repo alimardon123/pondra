@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! This file implements the [`RepartitionExec`] operator, which maps N input
 //! partitions to M output partitions based on a partitioning scheme, optionally
@@ -2055,9 +2056,14 @@ impl RepartitionExec {
             eq_properties.clear_orderings();
         }
         // When there are more than one input partitions, they will be fused at the output.
-        // Therefore, remove per partition constants.
+        // Therefore, remove per partition constants, and any order but the one the
+        // partitions are merged by (see `sort_exprs`).
         if input.output_partitioning().partition_count() > 1 {
             eq_properties.clear_per_partition_constants();
+            if preserve_order {
+                eq_properties.clear_orderings();
+                eq_properties.add_orderings(input.output_ordering().cloned());
+            }
         }
         eq_properties
     }
