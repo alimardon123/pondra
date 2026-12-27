@@ -501,6 +501,23 @@ fn columns(text: &str) -> Vec<String> {
     out
 }
 
+/// The indexes on table `name` as a rewrite of it leaves them (`replace::replace`): of columns stored under the names SQL gives them in its
+/// entry before it, `old`.
+pub(crate) async fn rewritten(lake: &Lake, name: &str, old: &TableMeta) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut puts = vec![];
+    for (key, mut i) in lake.cat.scan::<Index>("ix/", "ix0").await?.into_iter().filter(|(_, i)| i.table == name) {
+        if i.columns().iter().all(|c| old.name_of(c) == c) {
+            continue;
+        }
+        for text in i.keys.iter_mut().map(|k| &mut k.expr).chain(&mut i.predicate) {
+            *text = rewrite(text, true, &|c| Ok(old.name_of(c).to_string()))?;
+        }
+        i.include.iter_mut().for_each(|c| *c = old.name_of(c).to_string());
+        puts.push((key, json(&i)));
+    }
+    Ok(puts)
+}
+
 /// The column a key is, if it is one and not an expression.
 fn plain(text: &str) -> Option<String> {
     match crate::parsed::expression(text) {

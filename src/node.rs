@@ -8637,7 +8637,7 @@ mod tests {
                 };
                 let mut armed = |_: &str| {};
                 let out = match &stmt {
-                    Stmt::AddKey(table, key, named, gone) => Box::pin(crate::replace::add_key(&refusing, &app, table, (key, named, gone.as_deref()), &first, &mut armed, &node)).await,
+                    Stmt::AddKey(table, key, named, gone) => Box::pin(crate::replace::add_key(&refusing, &app, table, (key, named, gone.as_ref()), &first, &mut armed, &node)).await,
                     Stmt::AddFilled(table, f, identity, if_not_exists) => Box::pin(crate::replace::add_filled(&refusing, &app, table, f, identity.as_ref(), *if_not_exists, &first, &mut armed, &node)).await,
                     Stmt::Retype(table, r) => Box::pin(crate::replace::retyped(&refusing, &app, table, r, &first, &mut armed, &node)).await,
                     _ => unreachable!("{sql}"),
@@ -8686,7 +8686,7 @@ mod tests {
                 let mut armed = |_: &str| {};
                 let job = crate::replace::run_of(sql);
                 let out = match &crate::write::parse(sql).unwrap() {
-                    Stmt::AddKey(table, key, named, gone) => Box::pin(crate::replace::add_key(&run, &app, table, (key, named, gone.as_deref()), &job, &mut armed, &node)).await,
+                    Stmt::AddKey(table, key, named, gone) => Box::pin(crate::replace::add_key(&run, &app, table, (key, named, gone.as_ref()), &job, &mut armed, &node)).await,
                     Stmt::AddFilled(table, f, identity, if_not_exists) => Box::pin(crate::replace::add_filled(&run, &app, table, f, identity.as_ref(), *if_not_exists, &job, &mut armed, &node)).await,
                     Stmt::Retype(table, r) => Box::pin(crate::replace::retyped(&run, &app, table, r, &job, &mut armed, &node)).await,
                     _ => unreachable!("{sql}"),
@@ -8725,7 +8725,7 @@ mod tests {
                     crate::write::on_node(&on, s, None, &by).await
                 })
             };
-            let out = Box::pin(crate::replace::add_key(&run, &app, "p", (&[], "", Some("p_pkey")), &crate::replace::run_of("drop"), &mut |_: &str| {}, &node)).await;
+            let out = Box::pin(crate::replace::add_key(&run, &app, "p", (&[], "", Some(&crate::replace::Lost { name: "p_pkey".into(), cascade: false })), &crate::replace::run_of("drop"), &mut |_: &str| {}, &node)).await;
             let e = out.expect_err("a key rests on it now");
             assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
             let drop_it = || crate::write::on_node(&app, crate::write::parse("ALTER TABLE p DROP CONSTRAINT p_pkey").unwrap(), Some("dropping".into()), &node);
@@ -8738,6 +8738,70 @@ mod tests {
             for sql in ["DELETE FROM p WHERE n = 2", "ALTER TABLE p ADD PRIMARY KEY (n)", "ALTER TABLE p ADD COLUMN m BIGINT", "ALTER TABLE p DROP CONSTRAINT p_pkey, ADD PRIMARY KEY (n, m)"] {
                 assert_eq!(run_sql(&app, &node, sql).await.err().map(|e| crate::codes::of(&e)), sql.ends_with("(n, m)").then_some("23502"), "{sql}");
             }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A DROP CONSTRAINT … CASCADE that makes its table again takes the FOREIGN KEYs that rest on what goes along in one commit: none is
+    /// off where the statement is refused, one of the same transaction goes too, and the table's own to itself. A UNIQUE dropped so, whose
+    /// place a key takes, is looked at again as the new table goes in. An index of a renamed column stays that column's.
+    #[test]
+    fn a_key_dropped_with_cascade_takes_its_foreign_keys_along_or_none() {
+        on_a_deep_stack(key_dropped_with_cascade_steps)
+    }
+
+    async fn key_dropped_with_cascade_steps() {
+        use crate::write::Stmt;
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let ask = |sql: &'static str| Box::pin(in_session(&app, "s", sql));
+            fn code<T>(r: anyhow::Result<T>) -> Option<&'static str> { r.err().map(|e| crate::codes::of(&e)) }
+            let orphan = "INSERT INTO kid VALUES (77)";
+            for sql in ["CREATE TABLE p (id BIGINT PRIMARY KEY, n BIGINT, up BIGINT REFERENCES p)", "INSERT INTO p VALUES (1, 5, NULL), (2, 5, 1)", "CREATE TABLE kid (p BIGINT REFERENCES p)", "INSERT INTO kid VALUES (1)", "CREATE MATERIALIZED VIEW mv AS SELECT count(*) AS n FROM p"] {
+                ask(sql).await.unwrap();
+            }
+            assert_eq!(code(ask("ALTER TABLE p DROP CONSTRAINT p_pkey CASCADE").await), Some("2BP01"), "a view follows it");
+            assert_eq!(code(ask(orphan).await), Some("23503"), "and the key that names it stays");
+            ask("DROP MATERIALIZED VIEW mv").await.unwrap();
+            assert_eq!(code(ask("ALTER TABLE p DROP CONSTRAINT p_pkey CASCADE, ADD PRIMARY KEY (n)").await), Some("23505"));
+            assert_eq!(code(ask(orphan).await), Some("23503"), "the new key is refused, and the one that names the old stays");
+            assert_eq!(code(ask("ALTER TABLE p DROP CONSTRAINT p_pkey").await), Some("2BP01"));
+            ask("ALTER TABLE p DROP CONSTRAINT p_pkey CASCADE").await.unwrap();
+            for sql in [orphan, "INSERT INTO p VALUES (1, 5, 99)", "ALTER TABLE p DROP COLUMN up", "DROP TABLE p"] {
+                ask(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            // (one that the transaction made, and one of another session)
+            for sql in ["CREATE TABLE q (id BIGINT PRIMARY KEY)", "INSERT INTO q VALUES (1)", "CREATE TABLE there (q BIGINT REFERENCES q)", "BEGIN", "CREATE TABLE here (q BIGINT REFERENCES q)", "ALTER TABLE q DROP CONSTRAINT q_pkey CASCADE", "INSERT INTO here VALUES (9)", "INSERT INTO there VALUES (9)", "COMMIT", "DROP TABLE q"] {
+                ask(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            // (a UNIQUE goes for a key of another column, while a key to it is made)
+            for sql in ["CREATE TABLE u (a BIGINT, b BIGINT NOT NULL, CONSTRAINT ua UNIQUE (a))", "INSERT INTO u VALUES (1, 1)"] {
+                ask(sql).await.unwrap();
+            }
+            let (on, by) = (app.clone(), node.clone());
+            let run = move |s: Stmt| -> futures::future::BoxFuture<'static, anyhow::Result<serde_json::Value>> {
+                let (on, by) = (on.clone(), by.clone());
+                Box::pin(async move {
+                    if matches!(&s, Stmt::Ddl(ds) if matches!(&ds[..], [crate::ddl::Ddl::ReplaceTable { .. }])) {
+                        run_sql(&on, &by, "CREATE TABLE IF NOT EXISTS uses (a BIGINT REFERENCES u (a))").await?;
+                    }
+                    crate::write::on_node(&on, s, None, &by).await
+                })
+            };
+            for (cascade, refused) in [(false, Some("40001")), (true, None)] {
+                let lost = crate::replace::Lost { name: "ua".into(), cascade };
+                let out = Box::pin(crate::replace::add_key(&run, &app, "u", (&["b".to_string()], "", Some(&lost)), &crate::replace::run_of("again"), &mut |_: &str| {}, &node)).await;
+                assert_eq!(code(out.map(|_| ())), refused, "{cascade}");
+                run_sql(&app, &node, "DROP TABLE IF EXISTS uses").await.unwrap();
+            }
+            // (an index of a column renamed since, and its WHERE)
+            for sql in ["CREATE TABLE i (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)", "CREATE INDEX i_a ON i (a) WHERE b > 0", "ALTER TABLE i RENAME COLUMN a TO c", "ALTER TABLE i RENAME COLUMN b TO a", "ALTER TABLE i DROP CONSTRAINT i_pkey", "ALTER TABLE i ADD COLUMN d BIGINT"] {
+                ask(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            }
+            let def = in_session_rows(&app, "s", "SELECT indexdef FROM pg_indexes WHERE indexname = 'i_a'").await.unwrap();
+            assert!(def.ends_with("(c) WHERE (a > 0)"), "{def}");
             marks.abort();
         }
         .await

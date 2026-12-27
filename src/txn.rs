@@ -1197,7 +1197,7 @@ impl Alter {
                 None => Ok(Value::Null),
             },
             // (its key may be one never made: IF EXISTS)
-            Alter::Unlink { name: key, .. } => crate::write::ddl_now(app, Ddl::Constraint { table: name.to_string(), change: crate::constraints::Change::Drop { name: key.clone(), if_exists: true } }).await,
+            Alter::Unlink { name: key, .. } => crate::write::ddl_now(app, Ddl::Constraint { table: name.to_string(), change: crate::constraints::Change::Drop { name: key.clone(), if_exists: true, cascade: false } }).await,
             Alter::Add { column, sql_type, place } => crate::write::add_column_now(app, name, column, sql_type, place.clone()).await,
             Alter::Default { column: c, expr } => crate::write::ddl_now(app, column(c, Change::Default(expr.clone()))).await,
             Alter::Nullable { column: c } => crate::write::ddl_now(app, column(c, Change::NotNull(false))).await,
@@ -1216,7 +1216,7 @@ impl Alter {
                 crate::write::ddl_now(app, Ddl::Constraint { table: name.to_string(), change }).await
             }
             Alter::Unique { rule, .. } => crate::write::ddl_now(app, Ddl::Constraint { table: name.to_string(), change: crate::constraints::Change::Add(rule.clone(), false) }).await,
-            Alter::Unrule { name: key } => crate::write::ddl_now(app, Ddl::Constraint { table: name.to_string(), change: crate::constraints::Change::Drop { name: key.clone(), if_exists: true } }).await,
+            Alter::Unrule { name: key } => crate::write::ddl_now(app, Ddl::Constraint { table: name.to_string(), change: crate::constraints::Change::Drop { name: key.clone(), if_exists: true, cascade: false } }).await,
         }
     }
 
@@ -2261,7 +2261,7 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
             let [crate::ddl::Ddl::Constraint { table, change }] = &ds[..] else { return Ok(None) };
             match change {
                 Change::Add(link, false) if link.on.is_some() => Box::pin(link_added(app, table, link, by)).await,
-                Change::Drop { name, if_exists } => link_dropped(lake, table, name, *if_exists).await,
+                Change::Drop { name, if_exists, .. } => link_dropped(lake, table, name, *if_exists).await,
                 _ => rule_added(app, table, change).await,
             }
         }

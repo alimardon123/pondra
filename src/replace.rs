@@ -48,7 +48,7 @@ async fn rewrites_itself(lake: &Lake, name: &str, query: &str) -> Result<Option<
     let Some(m) = lake.cat.get::<TableMeta>(&table_key(&local)).await?.filter(|_| other.is_none()) else { return Ok(None) };
     let read_at = lake.visible(); // (before the query is planned: a commit it reads too is refused then, never lost)
     let (reads, _) = crate::rerun::reads(lake, query, &local).await?;
-    Ok(reads.contains(&local).then(|| Rewrite { read_at, was: definition(&local, &m.logical()), of: Some(m.itself(&local)), anew: true, filled: None, retyped: false }))
+    Ok(reads.contains(&local).then(|| Rewrite { read_at, was: definition(&local, &m.logical()), of: Some(m.itself(&local)), anew: true, filled: None, retyped: false, cascade: false }))
 }
 
 /// What a replace makes in the table's place: a CREATE OR REPLACE TABLE's table, or the table itself made again with
@@ -91,6 +91,16 @@ pub struct Rewrite {
     /// An ALTER COLUMN … TYPE's (`retyped`): `filled` too, so that rows shaped by the old type are sent back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retyped: bool,
+    /// A `DROP CONSTRAINT … CASCADE`'s (`Lost`): the FOREIGN KEYs that rest on what the new table hasn't go in the same commit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cascade: bool,
+}
+
+/// The constraint an ALTER that makes its table again takes off it (`add_key`), and whether the FOREIGN KEYs that rest on it go too.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lost {
+    pub name: String,
+    pub cascade: bool,
 }
 
 impl Rewrite {
@@ -124,8 +134,9 @@ fn definition(name: &str, m: &TableMeta) -> String { format!("{}\n{}", crate::ob
 ///
 /// `gone`: a constraint dropped with it, in the same copy (`DROP CONSTRAINT t_pkey, ADD PRIMARY KEY (…)`); with no `key`, the table's own,
 /// dropped alone: the table is made again as one with no key, whose rows are kept as they come. A key's columns stay NOT NULL, as in
-/// Postgres 16, and a constraint that a FOREIGN KEY rests on is refused (2BP01).
-pub(crate) async fn add_key<F>(run: &F, app: &crate::app::App, name: &str, (key, named, gone): (&[String], &str, Option<&str>), job: &str, armed: &mut (dyn FnMut(&str) + Send), by: &crate::auth::Principal) -> Result<Value>
+/// Postgres 16, and a constraint that a FOREIGN KEY rests on is refused (2BP01), or takes it along where it says CASCADE: in the replace's
+/// own commit, so a statement refused at any step leaves it there.
+pub(crate) async fn add_key<F>(run: &F, app: &crate::app::App, name: &str, (key, named, gone): (&[String], &str, Option<&Lost>), job: &str, armed: &mut (dyn FnMut(&str) + Send), by: &crate::auth::Principal) -> Result<Value>
 where
     F: Fn(Stmt) -> futures::future::BoxFuture<'static, Result<Value>>,
 {
@@ -170,12 +181,12 @@ where
     if !key.is_empty() {
         Box::pin(keyable(lake, name, &crate::write::sql_name(name), key, &crate::table_record::pkey(named, name), read_at)).await?;
     }
-    let rewrite = Rewrite { read_at, was: definition(name, &was), of: Some(was.itself(name)), anew: false, filled: None, retyped: false };
+    let rewrite = Rewrite { read_at, was: definition(name, &was), of: Some(was.itself(name)), anew: false, filled: None, retyped: false, cascade: gone.is_some_and(|g| g.cascade) };
     let copied = Copied { at: read_at, without: None, in_order: false, worked: None };
     let mut out = rewritten(run, app, name, New::Rewrite(rewrite_spec(&m, key, named), rewrite), copied, job, armed, by).await?;
     if out["duplicate"] != true {
         match (key, gone) {
-            ([], Some(gone)) => (out["constraint"], out["dropped"]) = (j!(gone), j!(true)),
+            ([], Some(gone)) => (out["constraint"], out["dropped"]) = (j!(gone.name), j!(true)),
             _ => out["key"] = j!(key),
         }
     }
@@ -183,12 +194,18 @@ where
 }
 
 /// The entry `stored` of table `name`, by SQL's names, without its constraint `gone` (`add_key`).
-async fn without(lake: &Lake, name: &str, stored: &TableMeta, gone: &str) -> Result<TableMeta> {
+async fn without(lake: &Lake, name: &str, stored: &TableMeta, Lost { name: gone, cascade }: &Lost) -> Result<TableMeta> {
     let (mut m, keyed) = (stored.logical(), crate::constraints::is_key(name, stored, gone));
-    if keyed || m.constraints.iter().any(|c| c.name == gone && c.is_checked_unique()) {
+    if keyed || m.constraints.iter().any(|c| c.name == *gone && c.is_checked_unique()) {
         let uses = crate::links::rest_on(lake, name, stored, gone).await?;
-        if !uses.is_empty() {
+        if !uses.is_empty() && !cascade {
             return Err(crate::ddl::constraint_used(gone, name, &uses));
+        }
+        for (constraint, child) in uses.iter().filter_map(|label| crate::ddl::link_of(label)) {
+            crate::routines::heard(crate::answer::Notice::notice(&format!("drop cascades to constraint {constraint} on table {child}")));
+            if child == name {
+                crate::constraints::unruled(&mut m, constraint); // (its own to itself; another table's goes in the replace's commit)
+            }
         }
     }
     if !keyed {
@@ -292,7 +309,7 @@ where
         Box::pin(keyable(lake, name, &from, &m.key, &crate::table_record::pkey(&m.key_name, name), read_at)).await?;
     }
     replaceable(lake, name).await?; // (a view, a hidden table, one another format keeps: refused before any row is read)
-    let rewrite = Rewrite { read_at, was: definition(name, &m), of: Some(m.itself(name)), anew: false, filled: Some(crate::log::new_marks()), retyped: true };
+    let rewrite = Rewrite { read_at, was: definition(name, &m), of: Some(m.itself(name)), anew: false, filled: Some(crate::log::new_marks()), retyped: true, cascade: false };
     let copied = Copied { at: read_at, without: None, in_order: false, worked: Some((c.to_string(), value)) };
     rewritten(run, app, name, New::Rewrite(rewrite_spec(&to, &to.key, &to.key_name), rewrite), copied, job, armed, by).await
 }
@@ -387,7 +404,7 @@ where
     }
     replaceable(lake, name).await?; // (a view, a hidden table, one another format keeps: refused before any row is read)
     let (m, to) = (m.logical(), to.logical()); // (as SQL names them)
-    let rewrite = Rewrite { read_at, was: definition(name, &m), of: Some(m.itself(name)), anew: false, filled: Some(f.id.clone()), retyped: false };
+    let rewrite = Rewrite { read_at, was: definition(name, &m), of: Some(m.itself(name)), anew: false, filled: Some(f.id.clone()), retyped: false, cascade: false };
     let counts = identity.is_some() || f.default.as_deref().is_some_and(crate::seq::calls);
     let copied = Copied { at: read_at, without: Some(c.to_string()), in_order: counts && m.ids, worked: None };
     rewritten(run, app, name, New::Rewrite(rewrite_spec(&to, &to.key, &to.key_name), rewrite), copied, job, armed, by).await
@@ -678,18 +695,18 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
     if let (true, Some(m)) = (rewrite.is_none_or(|r| r.anew), &old) {
         crate::links::in_no_key(lake, name, m, "replaced").await?;
     }
+    let mut resting = vec![]; // (the FOREIGN KEYs that go with it: `Rewrite::cascade`)
     if let Some(r) = rewrite {
         // (after `still`: what was on its way into the table is in, and what comes now waits for this commit)
         let changed = match &old {
             Some(m) => definition(name, m) != r.was || r.of.as_ref().is_some_and(|of| *of != m.itself(name)) || written_since(lake, name, m, r.read_at).await?,
             None => true,
         };
-        // (a FOREIGN KEY made since that rests on a key the new table hasn't: 2BP01 once it is run again)
-        let rested = match &old {
-            Some(m) if !r.anew && !m.key.is_empty() && new.logical_ref().key != m.logical_ref().key => !crate::links::rest_on(lake, name, m, &m.key_called(name)).await?.is_empty(),
-            _ => false,
-        };
-        if changed || rested {
+        if let (Some(m), false) = (&old, r.anew) {
+            resting = crate::links::left_by(lake, name, m, &new).await?;
+        }
+        // (a FOREIGN KEY made since that rests on a key or a UNIQUE the new table hasn't: 2BP01 once it is run again)
+        if changed || !resting.is_empty() && !r.cascade {
             return Err(crate::codes::coded("40001", format!("could not serialize access due to concurrent update of {name}: it changed while {} ran. Run it again, and pause what loads {name} if it is loaded all the time", r.said())));
         }
     }
@@ -754,8 +771,11 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
         gone.extend(crate::rules::whole::tables_of(&m.expect)); // (its whole-table rules' totals: set aside, expiry takes them)
     }
     if let (Some(_), Some(m)) = (rewrite, &old) {
-        // (a column's comment is kept by its stored name, `objects::comment_key`: a renamed column's goes under its name in SQL,
-        // which a rewrite's column is stored under)
+        // (a column's comment is kept by its stored name, `objects::comment_key`, and an index names it so: a renamed column's go under
+        // its name in SQL, which a rewrite's column is stored under)
+        if m.live().any(|(s, n, _)| s != n) {
+            puts.extend(crate::index::rewritten(lake, name, m).await?);
+        }
         for (stored, sql, _) in m.live().filter(|(s, n, _)| s != n) {
             let from = crate::objects::comment_key("column", &format!("{name}/{stored}"));
             if let Some(text) = lake.cat.get::<String>(&from).await? {
@@ -776,6 +796,16 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
             stale.extend(objects);
         }
     }
+    let mut had = vec![]; // (the entries that lose a FOREIGN KEY, as they were)
+    for (child, keys) in &resting {
+        let Some(was) = lake.cat.get::<TableMeta>(&table_key(child)).await?.filter(|_| child != name) else { continue };
+        let mut m = was.clone();
+        for key in keys {
+            crate::constraints::unruled(&mut m, key);
+        }
+        puts.push((table_key(child), crate::store::json(&m)));
+        had.push(was);
+    }
     gone.retain(|k| !puts.iter().any(|(p, _)| p == k));
     let swaps = crate::seq::again(lake, &[name], &mut puts, &gone).await?; // (its identity takes the old one's sequence's name)
     crate::seq::commit(lake, puts, &gone, &swaps).await?;
@@ -783,6 +813,9 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
         crate::seq::drop_owned(lake, m, &swaps).await?; // (after the commit: the new table's identity sequences are its own now)
     }
     // After the commit each step is logged, not returned: the replace has happened.
+    for was in &had {
+        crate::links::let_off(lake, was).await;
+    }
     dropped.delete(lake).await;
     if let Some(m) = &old {
         crate::hot::of(lake).forget(&m.files.iter().map(|f| (f.path.clone(), f.bytes)).chain(m.garbage.iter().cloned()).collect::<Vec<_>>()); // (the old's columns held as its types: the new files share the folder)

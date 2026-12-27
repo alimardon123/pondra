@@ -680,7 +680,7 @@ pub enum Stmt {
     Truncate(Vec<String>, Emptied),                      // TRUNCATE a, b, … [RESTART IDENTITY] [CASCADE]: each one's every row, as its DELETE (`truncate_each`)
     AddColumn(String, String, String, bool, Option<crate::ddl::Place>), // table, column, SQL type, IF NOT EXISTS, FIRST | AFTER b
     SetOptions(String, Vec<(String, String)>, bool),     // table, ALTER TABLE … SET (publish = 'delta', cluster_by = 'user', ttl = 'ts:3600'); the bool: TBLPROPERTIES (a key that isn't Pondra's is another engine's, kept)
-    AddKey(String, Vec<String>, String, Option<String>), // table, ALTER TABLE … ADD [CONSTRAINT n] PRIMARY KEY (its columns), n (empty: none given), and the constraint dropped with it (`DROP CONSTRAINT m, ADD …`; no column: the table's own key, dropped alone): made again so (`replace::add_key`)
+    AddKey(String, Vec<String>, String, Option<crate::replace::Lost>), // table, ALTER TABLE … ADD [CONSTRAINT n] PRIMARY KEY (its columns), n (empty: none given), and the constraint dropped with it (`DROP CONSTRAINT m, ADD …`; no column: the table's own key, dropped alone): made again so (`replace::add_key`)
     AddFilled(String, Box<crate::ddl::Filled>, Option<crate::seq::Identity>, bool), // table, ADD COLUMN with a value for the rows there: NOT NULL, a DEFAULT, or an identity; IF NOT EXISTS (`replace::add_filled`)
     Retype(String, Box<crate::ddl::Retyped>),            // table, ALTER COLUMN … TYPE [USING expr] whose rows are written again (`replace::retyped`); the entry alone is `Ddl`, `entry_alone`
     Ddl(Vec<crate::ddl::Ddl>),                            // schemas, views, drops: the leader's (`ddl.rs`)
@@ -1330,13 +1330,13 @@ pub fn parse(sql: &str) -> Option<Stmt> {
 /// Is an ALTER TABLE's action, with `beside` before it, the ADD of an enforced PRIMARY KEY `p` alone, or beside the DROP of the constraint
 /// it takes the place of? Then that one's name, if there is one. None: another statement (one said NOT ENFORCED is a fact, a constraint's
 /// own ADD). Asked too where an ALTER's actions are taken apart, which leaves these two together (`routines::alter_steps`).
-pub(crate) fn key_added(beside: &[ast::AlterTableOperation], p: &ast::PrimaryKeyConstraint) -> Option<Option<String>> {
+pub(crate) fn key_added(beside: &[ast::AlterTableOperation], p: &ast::PrimaryKeyConstraint) -> Option<Option<crate::replace::Lost>> {
     if crate::constraints::informational(&p.characteristics) {
         return None;
     }
     match beside {
         [] => Some(None),
-        [ast::AlterTableOperation::DropConstraint { if_exists: false, name, .. }] => Some(Some(ident(name))),
+        [ast::AlterTableOperation::DropConstraint { if_exists: false, name, drop_behavior }] => Some(Some(crate::replace::Lost { name: ident(name), cascade: *drop_behavior == Some(ast::DropBehavior::Cascade) })),
         _ => None,
     }
 }
@@ -1346,7 +1346,7 @@ pub(crate) fn key_added(beside: &[ast::AlterTableOperation], p: &ast::PrimaryKey
 /// One sent again under the `job` that took the key off is that ALTER still, answered as a duplicate.
 async fn key_dropped(app: &crate::app::App, stmt: Stmt, job: Option<&str>) -> Result<Stmt> {
     let Stmt::Ddl(ds) = &stmt else { return Ok(stmt) };
-    let [crate::ddl::Ddl::Constraint { table, change: crate::constraints::Change::Drop { name, .. } }] = &ds[..] else { return Ok(stmt) };
+    let [crate::ddl::Ddl::Constraint { table, change: crate::constraints::Change::Drop { name, cascade, .. } }] = &ds[..] else { return Ok(stmt) };
     let (other, local) = crate::ddl::resolve(&app.lake, table).await?;
     if other.is_some() {
         return Ok(stmt);
@@ -1357,7 +1357,7 @@ async fn key_dropped(app: &crate::app::App, stmt: Stmt, job: Option<&str>) -> Re
         entry = crate::links::entry(&app.lake, &local).await?;
     }
     Ok(match entry {
-        Some(m) if crate::constraints::is_key(&local, &m, name) || job.is_some_and(|j| crate::replace::made_again(&m, j)) => Stmt::AddKey(table.clone(), vec![], String::new(), Some(name.clone())),
+        Some(m) if crate::constraints::is_key(&local, &m, name) || job.is_some_and(|j| crate::replace::made_again(&m, j)) => Stmt::AddKey(table.clone(), vec![], String::new(), Some(crate::replace::Lost { name: name.clone(), cascade: *cascade })),
         _ => stmt,
     })
 }
@@ -3855,7 +3855,7 @@ async fn rewritten_on_node(app: &crate::app::App, stmt: &Stmt, job: &str, by: &c
     let mut undo = Undo(None);
     let mut armed = |staged: &str| undo.0 = Some((app.clone(), staged.to_string(), job.to_string(), by.clone()));
     let out = match stmt {
-        Stmt::AddKey(table, key, named, gone) => Box::pin(crate::replace::add_key(&run, app, table, (key, named, gone.as_deref()), job, &mut armed, by)).await,
+        Stmt::AddKey(table, key, named, gone) => Box::pin(crate::replace::add_key(&run, app, table, (key, named, gone.as_ref()), job, &mut armed, by)).await,
         Stmt::AddFilled(table, f, identity, if_not_exists) => Box::pin(crate::replace::add_filled(&run, app, table, f, identity.as_ref(), *if_not_exists, job, &mut armed, by)).await,
         Stmt::Retype(table, r) => Box::pin(crate::replace::retyped(&run, app, table, r, job, &mut armed, by)).await,
         _ => unreachable!("an ALTER that makes its table again"),
@@ -6584,7 +6584,7 @@ mod section {
             }
             Some(Stmt::AddColumn(t, c, ty, quiet, at)) => format!("add column {t} {c} {ty} {quiet} {}", serde_json::to_string(at).unwrap_or_default()),
             Some(Stmt::SetOptions(t, o, _)) => format!("set options {t} {o:?}"),
-            Some(Stmt::AddKey(t, key, named, gone)) => format!("add key {t} {key:?} {named}{}", gone.as_ref().map_or(String::new(), |g| format!(" in place of {g}"))),
+            Some(Stmt::AddKey(t, key, named, gone)) => format!("add key {t} {key:?} {named}{}", gone.as_ref().map_or(String::new(), |g| format!(" in place of {}", g.name))),
             Some(Stmt::AddFilled(t, f, identity, quiet)) => format!("add filled {t} {} {identity:?} {quiet}", serde_json::to_string(f).unwrap_or_default()),
             Some(Stmt::Retype(t, r)) => format!("retype {t} {}", serde_json::to_string(r).unwrap_or_default()),
             Some(Stmt::Ddl(d)) => format!("ddl {}", serde_json::to_string(d).unwrap_or_default()),

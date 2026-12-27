@@ -473,7 +473,9 @@ pub enum Change {
     /// `TableMeta::unproven`). Its own variant so that a leader from before refuses it by name, rather than looking at the rows as an
     /// `AddCheck` would. An empty name: named as an `AddRule` is (`named_check`).
     AddUnproven(String, String),
-    Drop { name: String, if_exists: bool },
+    /// `cascade`: with the FOREIGN KEYs that rest on it. A PRIMARY KEY's is read (`write::key_dropped`); any other's is taken apart before
+    /// (`routines::unrested`).
+    Drop { name: String, if_exists: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] cascade: bool },
     /// A check named or not (an empty name: named here, among the table's, `rules::check_name`): a plain CHECK given no
     /// name, or one that keeps (EXPECT) or leaves out (ON VIOLATION DROP ROW) a row, which `rules::create::listed` reads.
     AddRule(crate::rules::Expect),
@@ -516,7 +518,7 @@ pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Chang
         },
         ast::AlterTableOperation::ValidateConstraint { name } => Ok(Change::Validate { name: crate::text::ident(name), met: None }),
         ast::AlterTableOperation::RenameConstraint { old_name, new_name } => Ok(Change::Rename { name: crate::text::ident(old_name), to: crate::text::ident(new_name) }),
-        ast::AlterTableOperation::DropConstraint { if_exists, name, .. } => Ok(Change::Drop { name: crate::text::ident(name), if_exists: *if_exists }),
+        ast::AlterTableOperation::DropConstraint { if_exists, name, drop_behavior } => Ok(Change::Drop { name: crate::text::ident(name), if_exists: *if_exists, cascade: *drop_behavior == Some(ast::DropBehavior::Cascade) }),
         _ => return None,
     })
 }
@@ -1165,7 +1167,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             }
             serde_json::json!({"table": table, "constraint": name})
         }
-        Change::Drop { name, if_exists } => {
+        Change::Drop { name, if_exists, .. } => {
             if is_key(table, &m, &name) {
                 return Err(crate::codes::coded("0A000", format!("constraint \"{name}\" of relation \"{table}\" is its PRIMARY KEY, which is how a table keeps its rows, so it isn't dropped in place: a table without one is made of its rows (CREATE TABLE … AS SELECT * FROM {})", crate::write::sql_name(table))));
             }

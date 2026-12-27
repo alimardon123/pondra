@@ -1847,10 +1847,15 @@ async fn unrested(lake: &Lake, sql: &str, steps: Option<Vec<(String, Option<Stri
             continue;
         };
         let table = crate::ddl::local(lake, &object(&a.name)); // (None: another lake's, whose own path takes it)
+        let again = matches!(&a.operations[..], [gone @ .., ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::PrimaryKey(p), .. }] if crate::write::key_added(gone, p).is_some());
         for op in &mut a.operations {
             let ast::AlterTableOperation::DropConstraint { name, drop_behavior: behavior @ Some(ast::DropBehavior::Cascade), .. } = op else { continue };
             let Some(table) = &table else { continue };
             let Some(m) = crate::links::entry(lake, table).await? else { continue };
+            // (the table made again without it: they go in the commit that puts it there, `replace::Rewrite::cascade`)
+            if crate::constraints::is_key(table, &m, &crate::text::ident(name)) || again {
+                continue;
+            }
             let gone = crate::txn::unlinked(table);
             let mut keys = crate::links::rest_on(lake, table, &m, &crate::text::ident(name)).await?;
             keys.retain(|k| !gone.contains(k));
