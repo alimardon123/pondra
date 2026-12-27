@@ -346,6 +346,7 @@ fn starts_an_item(kw: &Keyword, p: &Parser) -> bool {
         Keyword::SORT | Keyword::CLUSTER | Keyword::DISTRIBUTE => !next(&[Keyword::BY]),
         Keyword::MINUS => !opens && !next(&[Keyword::SELECT, Keyword::WITH, Keyword::VALUES, Keyword::ALL, Keyword::DISTINCT]),
         Keyword::VALUES => !opens,
+        Keyword::ON => !next(&[Keyword::CONFLICT, Keyword::DUPLICATE]), // (`pondra.about_options` has a column of the name)
         kw => names_an_item(kw),
     }
 }
@@ -992,7 +993,7 @@ mod tests {
         let fallback = Fallback { hooks: vec![], used: RefCell::new(vec![]) };
         for d in [&Generic as &dyn Dialect, &fallback] {
             let read = |sql: &str| Parser::parse_sql(d, sql).map(|s| s[0].to_string());
-            for word in ["sort", "view", "top", "cluster", "distribute", "exclude", "explain", "minus", "values", "Sort"] {
+            for word in ["sort", "view", "top", "cluster", "distribute", "exclude", "explain", "minus", "values", "on", "Sort"] {
                 for sql in [format!("SELECT id, {word} FROM t"), format!("SELECT id, {word}, x FROM t"), format!("SELECT * FROM (SELECT id, {word}) AS q"), format!("SELECT id, {word} + 1 AS n, {word} AS m FROM t ORDER BY id, {word}")] {
                     assert_eq!(read(&sql).as_deref(), Ok(sql.as_str()));
                 }
