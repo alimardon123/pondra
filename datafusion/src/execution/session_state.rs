@@ -15,12 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
+
 //! [`SessionState`]: information required to run queries in a session
 
 use std::any::Any;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use crate::catalog::{CatalogProviderList, SchemaProvider, TableProviderFactory};
@@ -159,15 +162,15 @@ pub struct SessionState {
     /// Collection of catalogs containing schemas and ultimately TableProviders
     catalog_list: Arc<dyn CatalogProviderList>,
     /// Table Functions
-    table_functions: HashMap<String, Arc<TableFunction>>,
+    table_functions: Shared<Arc<TableFunction>>,
     /// Scalar functions that are registered with the context
-    scalar_functions: HashMap<String, Arc<ScalarUDF>>,
+    scalar_functions: Shared<Arc<ScalarUDF>>,
     /// Higher order functions that are registered with the context
-    higher_order_functions: HashMap<String, Arc<HigherOrderUDF>>,
+    higher_order_functions: Shared<Arc<HigherOrderUDF>>,
     /// Aggregate functions registered in the context
-    aggregate_functions: HashMap<String, Arc<AggregateUDF>>,
+    aggregate_functions: Shared<Arc<AggregateUDF>>,
     /// Window functions registered in the context
-    window_functions: HashMap<String, Arc<WindowUDF>>,
+    window_functions: Shared<Arc<WindowUDF>>,
     /// Extension types registry for extensions.
     extension_types: ExtensionTypeRegistryRef,
     /// Deserializer registry for extensions.
@@ -207,6 +210,32 @@ pub struct SessionState {
     /// Cache logical plans of prepared statements for later execution.
     /// Key is the prepared statement name.
     prepared_plans: HashMap<String, Arc<PreparedPlan>>,
+}
+
+/// Functions by name, which a state shares with its clones until one of them
+/// changes them: a query clones its session's state several times, and
+/// copying hundreds of names each time was a tenth of a small query's work.
+#[derive(Clone, Debug)]
+struct Shared<T>(Arc<HashMap<String, T>>);
+
+impl<T> Default for Shared<T> {
+    fn default() -> Self {
+        Self(Arc::new(HashMap::new()))
+    }
+}
+
+impl<T> Deref for Shared<T> {
+    type Target = HashMap<String, T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Clone> DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
 }
 
 impl PhysicalOptimizerContext for SessionState {
@@ -373,7 +402,7 @@ impl SessionState {
         {
             return Ok(Arc::new(
                 InformationSchemaProvider::new(Arc::clone(&self.catalog_list))
-                    .with_table_functions(self.table_functions.clone()),
+                    .with_table_functions((*self.table_functions).clone()),
             ));
         }
 
@@ -1161,15 +1190,23 @@ impl SessionStateBuilder {
             physical_optimizers: Some(existing.physical_optimizers),
             query_planner: Some(existing.query_planner),
             catalog_list: Some(existing.catalog_list),
-            table_functions: Some(existing.table_functions),
-            scalar_functions: Some(existing.scalar_functions.into_values().collect_vec()),
+            table_functions: Some(Arc::unwrap_or_clone(existing.table_functions.0)),
+            scalar_functions: Some(
+                existing.scalar_functions.values().cloned().collect_vec(),
+            ),
             higher_order_functions: Some(
-                existing.higher_order_functions.into_values().collect_vec(),
+                existing
+                    .higher_order_functions
+                    .values()
+                    .cloned()
+                    .collect_vec(),
             ),
             aggregate_functions: Some(
-                existing.aggregate_functions.into_values().collect_vec(),
+                existing.aggregate_functions.values().cloned().collect_vec(),
             ),
-            window_functions: Some(existing.window_functions.into_values().collect_vec()),
+            window_functions: Some(
+                existing.window_functions.values().cloned().collect_vec(),
+            ),
             extension_types: Some(existing.extension_types),
             serializer_registry: Some(existing.serializer_registry),
             file_formats: Some(existing.file_formats.into_values().collect_vec()),
@@ -1617,11 +1654,11 @@ impl SessionStateBuilder {
             catalog_list: catalog_list.unwrap_or_else(|| {
                 Arc::new(MemoryCatalogProviderList::new()) as Arc<dyn CatalogProviderList>
             }),
-            table_functions: table_functions.unwrap_or_default(),
-            scalar_functions: HashMap::new(),
-            higher_order_functions: HashMap::new(),
-            aggregate_functions: HashMap::new(),
-            window_functions: HashMap::new(),
+            table_functions: Shared(Arc::new(table_functions.unwrap_or_default())),
+            scalar_functions: Shared::default(),
+            higher_order_functions: Shared::default(),
+            aggregate_functions: Shared::default(),
+            window_functions: Shared::default(),
             extension_types: Arc::new(MemoryExtensionTypeRegistry::default()),
             serializer_registry: serializer_registry
                 .unwrap_or_else(|| Arc::new(EmptySerializerRegistry)),
@@ -2320,10 +2357,10 @@ impl From<&SessionState> for TaskContext {
             task_id,
             state.session_id.clone(),
             state.config.clone(),
-            state.scalar_functions.clone(),
-            state.higher_order_functions.clone(),
-            state.aggregate_functions.clone(),
-            state.window_functions.clone(),
+            (*state.scalar_functions).clone(),
+            (*state.higher_order_functions).clone(),
+            (*state.aggregate_functions).clone(),
+            (*state.window_functions).clone(),
             Arc::clone(&state.runtime_env),
         )
     }
@@ -2397,6 +2434,27 @@ mod tests {
     use datafusion_sql::planner::{PlannerContext, SqlToRel};
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    /// A state's clones have its functions, by the same maps until one of them
+    /// takes a function out or in: then that one alone is another.
+    #[test]
+    fn clones_share_their_functions_until_one_changes_them() {
+        use datafusion_expr::registry::FunctionRegistry;
+        let state = SessionStateBuilder::new_with_default_features().build();
+        let (same, mut other) = (state.clone(), state.clone());
+        assert!(Arc::ptr_eq(&state.scalar_functions.0, &same.scalar_functions.0));
+        assert!(Arc::ptr_eq(&state.window_functions.0, &same.window_functions.0));
+        let abs = other.deregister_udf("abs").unwrap().unwrap();
+        assert!(other.udf("abs").is_err() && state.udf("abs").is_ok());
+        assert_eq!(state.scalar_functions().len(), same.scalar_functions().len());
+        other.register_udf(abs).unwrap();
+        assert_eq!(state.scalar_functions().len(), other.scalar_functions().len());
+        assert!(!Arc::ptr_eq(&state.scalar_functions.0, &other.scalar_functions.0));
+        assert!(Arc::ptr_eq(
+            &state.aggregate_functions.0,
+            &other.aggregate_functions.0
+        ));
+    }
 
     #[test]
     #[cfg(feature = "sql")]
