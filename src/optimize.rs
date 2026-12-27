@@ -3768,11 +3768,11 @@ fn key_values(a: &Weighed, b: &Weighed, (l, r): Key) -> (f64, f64) {
 /// go together (lineitem's part and supplier are partsupp's key), and multiplied they made TPC-H q9
 /// start by joining partsupp to all of lineitem, as if 2,400 rows came out (6 million do).
 fn join_rows(a: &Weighed, b: &Weighed, on: &[Key]) -> u64 {
-    rows_met(a, b, on.iter().fold(1.0, |most, &key| widest(most, a, b, key))) // (a cross join's: as if on one value)
+    rows_met(a, b, on.iter().fold(1.0, |most, &key| most_values(most, a, b, key))) // (a cross join's: as if on one value)
 }
 
 /// The more of `most` and the values either side of a join key counts.
-fn widest(most: f64, a: &Weighed, b: &Weighed, key: Key) -> f64 {
+fn most_values(most: f64, a: &Weighed, b: &Weighed, key: Key) -> f64 {
     let (da, db) = key_values(a, b, key);
     most.max(da).max(db)
 }
@@ -3854,7 +3854,7 @@ fn cheapest(inputs: &[Weighed], keys: &[Key], sides: &[Option<(u64, u64)>], (fir
         // (one pass over the keys for every input still to come: how many join it to what is built, and the values of the widest)
         met.fill((0, 1.0));
         for (i, key) in joining(keys, sides, mask) {
-            met[i] = (met[i].0 + 1, widest(met[i].1, &built, &inputs[i], key));
+            met[i] = (met[i].0 + 1, most_values(met[i].1, &built, &inputs[i], key));
         }
         let weight = |rows: u64, keys: usize| if sooner { (at_most(rows, built.rows, keys), keys == 1) } else { (rows, false) };
         let steps = todo.iter().enumerate().filter(|(_, &i)| met[i].0 > 0).map(|(at, &i)| (at, rows_met(&built, &inputs[i], met[i].1), met[i].0));
