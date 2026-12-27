@@ -415,7 +415,6 @@ fn array_text(e: &ast::Expr) -> Option<(String, ast::DataType)> {
     }
 }
 
-/// An array type, or `VECTOR(n)` (spelled `REAL[n]` after this pass, by `friendly::vector`).
 /// Is `t` a list of TIMESTAMPTZ, each of whose texts the session's zone reads (`long_lists::zoned`)?
 fn of_moments(t: &ast::DataType) -> bool {
     match t {
@@ -424,6 +423,7 @@ fn of_moments(t: &ast::DataType) -> bool {
     }
 }
 
+/// An array type, or `VECTOR(n)` (spelled `REAL[n]` after this pass, by `friendly::vector`).
 fn is_array(t: &ast::DataType) -> bool {
     match t {
         ast::DataType::Array(_) => true,
