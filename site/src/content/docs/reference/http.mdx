@@ -87,7 +87,7 @@ The `typed` and `agent` forms give the id, in `pages`. [Read a long answer in pa
 
 ### `POST /append/{table}`
 
-The body is a JSON object on each line, or an Arrow stream with the header `Content-Type: application/vnd.apache.arrow.stream`.
+The body is a JSON object on each line, a JSON list of rows (`[{…}, {…}]`), or an Arrow stream with the header `Content-Type: application/vnd.apache.arrow.stream`.
 A column you leave out takes its default, or null. A value is read as `INSERT` reads its text, so `1.256` in a
 `DECIMAL(9,2)` column is `1.26` and `"2 Jan 2024"` is a day. A `BYTEA` is its bytes in hexadecimal, `"616263"`, and a
 number in a `TIMESTAMP` column counts microseconds since 1970.
