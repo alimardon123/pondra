@@ -23,6 +23,8 @@ so did the load of its `pg_dump`.
   of a zone it names is taken (`(at AT TIME ZONE 'UTC')::date`), and a time it writes with no zone is kept as the instant its maker's session reads.
 - `ON CONFLICT (lower(email)) WHERE deleted_at IS NULL DO …` finds its UNIQUE as Postgres does: the same keys in any order, and a WHERE that says
   each condition of the index's. No such UNIQUE is 42P10. A hook of the dialect writes such a target in names, since the parser takes names alone there.
+  Where its text isn't the index's own, it is read as a `CREATE UNIQUE INDEX` of the same keys is, its times on the session's clock, and compared by
+  plan (`write::target_told`, `over::meant`): `at >= '2024-01-01'`, `n > 0::INTEGER` and `lower((email))` are what the index says in other words.
 - A `RENAME COLUMN` rewrites its texts, `DROP COLUMN` takes the UNIQUE along, and `ALTER COLUMN … TYPE` proves it again.
 - `pg_index`, `pg_indexes`, `pg_get_indexdef`, `SHOW CREATE INDEX` and `information_schema` say it as Postgres does.
 
