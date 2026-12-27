@@ -40,7 +40,7 @@
   {"of": "expr", "py": "min", "sql": "min({x})"},
   {"of": "expr", "py": "max", "sql": "max({x})"},
   {"of": "expr", "py": "count", "sql": "count({x})"},
-  {"of": "expr", "py": "n_unique", "js": "nUnique", "sql": "count(DISTINCT {x}) + max(CASE WHEN {x} IS NULL THEN 1 ELSE 0 END)"},
+  {"of": "expr", "py": "n_unique", "js": "nUnique", "sql": "count(DISTINCT {x}) + coalesce(max(CASE WHEN {x} IS NULL THEN 1 ELSE 0 END), 0)"},
   {"of": "expr", "py": "first", "sql": "first_value({x})"},
   {"of": "expr", "py": "last", "sql": "last_value({x})"},
   {"of": "expr", "py": "median", "sql": "median({x})"},

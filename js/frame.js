@@ -261,7 +261,7 @@ export class Expr {
   min() { return new Expr(`min(${this.sql})`, this.name); }
   max() { return new Expr(`max(${this.sql})`, this.name); }
   count() { return new Expr(`count(${this.sql})`, this.name); }
-  nUnique() { return new Expr(`count(DISTINCT ${this.sql}) + max(CASE WHEN ${this.sql} IS NULL THEN 1 ELSE 0 END)`, this.name); }
+  nUnique() { return new Expr(`count(DISTINCT ${this.sql}) + coalesce(max(CASE WHEN ${this.sql} IS NULL THEN 1 ELSE 0 END), 0)`, this.name); }
   first() { return new Expr(`first_value(${this.sql})`, this.name); }
   last() { return new Expr(`last_value(${this.sql})`, this.name); }
   median() { return new Expr(`median(${this.sql})`, this.name); }
