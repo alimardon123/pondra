@@ -437,6 +437,7 @@ The command line sends a project's files to these. [Projects](/pondra/guides/pro
 | `commit` | the git commit, if there is one |
 | `secrets` | values for `$name`, used for this run and never kept |
 | `prune` | drops what the project no longer has |
+| `force` | for `/plan` and `/apply`: replaces what someone else changed by hand outside an apply. Without it, a tree's apply is refused for each such object, by name (ADR-207) |
 | `test` | for `/apply`: runs the tests after it |
 | `plan` | for `/apply`: the `id` of the plan you saw. It is refused if the plan has changed since |
 | `names` | for `/capture`: the objects to write, or all of them |

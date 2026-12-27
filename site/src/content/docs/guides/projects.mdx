@@ -271,6 +271,14 @@ and `pondra capture` writes a migration that renames it in the databases that st
 `pondra export DIR` writes a database's objects as a project's files, so a database built by hand becomes a project.
 The [command line](/pondra/reference/cli/#pondra-plan-apply-and-the-projects-commands) has it.
 
+## Work in one database together
+
+Two people can share a database without undoing each other's work. An apply from a folder with changes that aren't
+committed stops on an object someone else changed by hand, and names who and when (only a superuser or an APPLY holder
+sees the name). `pondra capture NAME` keeps that change in the files, a commit agrees on the files and applies them,
+and `pondra apply --force` replaces the object. Your own hand change is yours to replace, with no stop. An apply of a
+commit, a CI job's, an approved plan's or an emergency's goes on, and keeps the hand version in its record.
+
 ## Several projects in one database
 
 When projects share a database, `schemas` names the only ones that this project changes:

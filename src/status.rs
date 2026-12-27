@@ -51,14 +51,14 @@ impl Line {
 
 /// The columns of a table that were renamed, dropped or added outside an apply, by their SQL names.
 #[derive(Default)]
-struct Columns {
+pub(crate) struct Columns {
     renamed: Vec<(String, String)>, // (was, now)
     dropped: Vec<String>,
     added: Vec<String>,
 }
 
 impl Columns {
-    fn is_empty(&self) -> bool { self.renamed.is_empty() && self.dropped.is_empty() && self.added.is_empty() }
+    pub(crate) fn is_empty(&self) -> bool { self.renamed.is_empty() && self.dropped.is_empty() && self.added.is_empty() }
 
     /// What a line says about them, each change in turn.
     fn text(&self) -> String {
@@ -72,7 +72,7 @@ impl Columns {
 
 /// The column changes from `was` (the shape an apply recorded) to `now`. Columns are matched by their stored
 /// names, which a rename keeps: the same stored name with another SQL name was renamed, one gone was dropped.
-fn changes(was: &Shape, now: &Shape) -> Columns {
+pub(crate) fn changes(was: &Shape, now: &Shape) -> Columns {
     let mut c = Columns::default();
     for (stored, old) in &was.columns {
         match now.columns.iter().find(|(s, _)| s == stored) {
@@ -172,8 +172,10 @@ async fn view(app: &App, ask: &apply::Ask, who: Who) -> Result<View> {
         let named = crate::protect::named(&row.statement);
         for l in lines.iter_mut().filter(|l| l.state != "apply") {
             let targets: Vec<String> = std::iter::once(l.name.clone()).chain(l.to.clone()).collect();
-            if targets.iter().any(|t| hits(&named, t, &all_names)) {
-                l.who = Some(row.who.clone()).filter(|w| !w.is_empty()); // (an open node's statements have no user)
+            if names_any(&named, &targets, &all_names) {
+                // (a task's or the node's statements have no user of their own, the door `node` says so: an open server
+                // tells its callers apart by no name, so a row there names none either)
+                l.who = Some(row.who.clone()).filter(|w| !w.is_empty());
                 l.at = Some(clock(&row.at));
                 l.statement = Some(row.statement.clone());
             }
@@ -189,10 +191,16 @@ fn hits(named: &[String], full: &str, all: &[String]) -> bool {
     named.iter().any(|n| n == full || (n == short && !n.contains('.') && all.iter().filter(|x| crate::text::split(x.as_str()).1 == short).count() == 1))
 }
 
+/// Whether a statement that names `named` (`protect::named`) changes one of `targets`: the one matcher of `view` (who changed a
+/// line) and `others` (who changed what an apply would replace). `all` is every name in play, for the short names of `hits`.
+fn names_any(named: &[String], targets: &[String], all: &[String]) -> bool { targets.iter().any(|t| hits(named, t, all)) }
+
 #[derive(Deserialize)]
 struct Row {
     at: String,
     who: String,
+    #[serde(default)]
+    door: Option<String>, // (`node` for a task's or the node's own statements)
     statement: String,
 }
 
@@ -207,6 +215,90 @@ async fn history(app: &App, since: u64, who: Who) -> Vec<Row> {
     };
     apply::rows_json(&rows, usize::MAX).unwrap_or_default().into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect()
 }
+
+/// What an apply of uncommitted files refuses for the objects it would replace (ADR-207): a line for each one that someone else
+/// changed outside an apply since the project's last one (`since`: when it ended), and a note where who did isn't known. `keys` are the objects' keys
+/// (`view sales.big`). An open server tells nobody apart, so nothing stops there.
+pub(crate) async fn others(app: &App, project: &str, keys: &[String], who: &Who, applier: bool) -> Result<(Vec<String>, Vec<String>)> {
+    if keys.is_empty() || app.open().await {
+        return Ok((vec![], vec![]));
+    }
+    if !crate::history::on() {
+        return Ok((vec![], keys.iter().map(|k| unknown(k, "the history is off")).collect()));
+    }
+    let all = applies::records(&app.lake).await?;
+    let since = applies::last_finished(&all).get(project).map_or(0, |r| r.ended_ms.unwrap_or(r.started_ms));
+    let names: Vec<String> = keys.iter().map(|k| name_of(k).to_string()).collect();
+    match naming_rows(app, since, &all, &names).await {
+        Ok(rows) => Ok(verdict(keys, &rows, who.name(), who.scope.superuser() || applier)),
+        Err(e) => Ok((vec![], keys.iter().map(|k| unknown(k, &crate::codes::told(&e, false))).collect())),
+    }
+}
+
+/// The note for an object when who changed it can't be known (`others`).
+fn unknown(key: &str, why: &str) -> String { format!("{key} was changed outside an apply; by whom isn't known ({why})") }
+
+/// The DDL rows with the names each one changes, read again for at most 1.5 s while a name has none: the history's writer is a
+/// second behind the statements.
+async fn naming_rows(app: &App, since: u64, all: &[applies::Record], names: &[String]) -> Result<Vec<(Vec<String>, Row)>> {
+    let mut tries = 0;
+    loop {
+        let rows: Vec<(Vec<String>, Row)> = ddl_rows(app, since, all).await?.into_iter().map(|r| (crate::protect::named(&r.statement), r)).collect();
+        tries += 1;
+        if tries > 3 || names.iter().all(|n| rows.iter().any(|(named, _)| hits(named, n, names))) {
+            return Ok(rows);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+/// The DDL that succeeded since `since`, oldest first, read as the node, with each row's door. Left out are the statements of the
+/// applies in `all` that ran since then, by who applied, from their start to their end (or on, while they run).
+async fn ddl_rows(app: &App, since: u64, all: &[applies::Record]) -> Result<Vec<Row>> {
+    let mut sql = format!("SELECT CAST(at AS VARCHAR) AS at, \"user\" AS who, door, statement FROM pondra.history WHERE class = 'ddl' AND outcome = 'ok' AND at > to_timestamp_millis({since})");
+    for r in all.iter().filter(|r| r.ended_ms.is_none_or(|end| end > since)) {
+        let until = r.ended_ms.map_or(String::new(), |end| format!(" AND at <= to_timestamp_millis({end})"));
+        sql.push_str(&format!(" AND NOT (\"user\" = {} AND at >= to_timestamp_millis({}){until})", crate::objects::literal(&r.who), r.started_ms));
+    }
+    sql.push_str(" ORDER BY at");
+    let node = Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
+    let w = crate::statement::run_rows(app, crate::routines::Request { sql, ..Default::default() }, crate::statement::How::NONE, node).await?;
+    let rows = match w.is_rows() {
+        true => w.rows,
+        false => return Ok(vec![]),
+    };
+    Ok(apply::rows_json(&rows, usize::MAX)?.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
+}
+
+/// What `others` says of `keys` from the rows that name them: a refusal where another than `me` changed the object, nothing where every
+/// change is the asker's own, and a note where no row names it: trimmed, made before it was kept, or in the base of a clone.
+fn verdict(keys: &[String], rows: &[(Vec<String>, Row)], me: &str, sees: bool) -> (Vec<String>, Vec<String>) {
+    let names: Vec<String> = keys.iter().map(|k| name_of(k).to_string()).collect();
+    let (mut refused, mut notes) = (vec![], vec![]);
+    for (key, name) in keys.iter().zip(&names) {
+        let naming: Vec<&Row> = rows.iter().filter(|(named, _)| hits(named, name, &names)).map(|(_, r)| r).collect();
+        match naming.is_empty() {
+            true => notes.push(unknown(key, "pondra.history has no row of it")),
+            false => refused.extend(other_change(key, &naming, me, sees)),
+        }
+    }
+    (refused, notes)
+}
+
+/// The refusal for one object: the newest of its rows that another made (a task's or the node's always counts as another's, by its
+/// door). Who and when only where `sees`; else "someone else".
+fn other_change(key: &str, rows: &[&Row], me: &str, sees: bool) -> Option<String> {
+    let theirs = rows.iter().rev().find(|r| r.door.as_deref() == Some("node") || r.who != me)?;
+    let by = match (theirs.door.as_deref() == Some("node"), sees && !theirs.who.is_empty()) {
+        (true, _) => "a task or the node".to_string(),
+        (false, true) => format!("{} at {}", theirs.who, clock(&theirs.at)),
+        (false, false) => "someone else".to_string(),
+    };
+    Some(format!("{key} was changed by {by} and your files aren't committed: {}", ways(name_of(key))))
+}
+
+/// What a refusal of `others` says to do instead: capture keeps the change in the files, a commit agrees on them, force replaces it.
+fn ways(name: &str) -> String { format!("pondra capture {name} keeps it, a commit agrees on the files, pondra apply --force replaces it") }
 
 /// A history time to the second: `2026-10-11 04:12:03`.
 fn clock(at: &str) -> String { at.replace('T', " ").chars().take(19).collect() }
@@ -492,5 +584,49 @@ mod tests {
     #[test]
     fn a_time_is_read_to_the_second() {
         assert_eq!(clock("2026-10-11T04:12:03.123456"), "2026-10-11 04:12:03");
+    }
+
+    fn row(who: &str, door: Option<&str>, statement: &str) -> (Vec<String>, Row) {
+        (crate::protect::named(statement), Row { at: "2026-12-27T10:02:11.000000".into(), who: who.into(), door: door.map(String::from), statement: statement.into() })
+    }
+
+    #[test]
+    fn another_users_change_is_refused_by_name_to_a_superuser_and_as_someone_else_to_a_reader() {
+        let keys = vec!["view sales.big".to_string()];
+        let rows = [row("bob", None, "CREATE OR REPLACE VIEW sales.big AS SELECT 2")];
+        let (refused, notes) = verdict(&keys, &rows, "ann", true);
+        assert!(notes.is_empty());
+        assert_eq!(refused, ["view sales.big was changed by bob at 2026-12-27 10:02:11 and your files aren't committed: pondra capture sales.big keeps it, a commit agrees on the files, pondra apply --force replaces it"]);
+        let (reader, _) = verdict(&keys, &rows, "ann", false);
+        assert!(reader[0].starts_with("view sales.big was changed by someone else and your files aren't committed"), "{reader:?}");
+    }
+
+    #[test]
+    fn your_own_change_is_yours_to_replace_and_a_task_or_the_node_is_never_compared_by_name() {
+        let keys = vec!["view sales.big".to_string()];
+        assert_eq!(verdict(&keys, &[row("ann", None, "CREATE VIEW sales.big AS SELECT 1")], "ann", true), (vec![], vec![]));
+        let task = [row("ann", Some("node"), "CREATE VIEW sales.big AS SELECT 3")];
+        let (refused, _) = verdict(&keys, &task, "ann", true);
+        assert!(refused[0].starts_with("view sales.big was changed by a task or the node and"), "{refused:?}");
+    }
+
+    #[test]
+    fn the_newest_other_change_is_named_and_a_row_of_another_object_is_no_match() {
+        let keys = vec!["view sales.big".to_string()];
+        let rows = [row("carol", None, "CREATE VIEW sales.big AS SELECT 2"), row("ann", None, "CREATE VIEW sales.big AS SELECT 3")];
+        assert!(verdict(&keys, &rows, "ann", true).0[0].contains("changed by carol"));
+        let other = [row("bob", None, "CREATE VIEW sales.other AS SELECT 2")];
+        let (refused, notes) = verdict(&keys, &other, "ann", true);
+        assert!(refused.is_empty() && notes[0].starts_with("view sales.big was changed outside an apply; by whom isn't known"), "{notes:?}");
+    }
+
+    #[test]
+    fn a_sequence_an_index_or_a_type_is_named_by_the_matcher() {
+        let one = |sql: &str, n: &str| hits(&crate::protect::named(sql), n, &[n.to_string()]);
+        assert!(one("CREATE SEQUENCE sales.ids", "sales.ids"));
+        assert!(one("CREATE INDEX ix ON sales.orders (id)", "ix"));
+        assert!(one("CREATE INDEX ix ON sales.orders (id)", "sales.orders"));
+        assert!(one("CREATE TYPE mood AS ENUM ('a', 'b')", "mood"));
+        assert!(!one("CREATE TYPE mood AS ENUM ('a', 'b')", "ix"));
     }
 }

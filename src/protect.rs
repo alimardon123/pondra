@@ -354,13 +354,40 @@ enum Touch {
 /// The objects a statement changes, by the names `apply` keys them by (`status.rs` reads who changed what).
 pub(crate) fn named(sql: &str) -> Vec<String> {
     let Some(stmt) = crate::write::parse(sql) else { return vec![] };
-    touched(&stmt).into_iter().filter_map(|t| match t {
-        Touch::Object(n) => {
-            let (s, t) = crate::text::split(&n);
-            Some(crate::text::join(s, t))
-        }
+    let mut out: Vec<String> = touched(&stmt).into_iter().filter_map(|t| match t {
+        Touch::Object(n) => Some(n),
         _ => None,
+    }).collect();
+    if let Stmt::Ddl(ds) = &stmt {
+        out.extend(ds.iter().flat_map(kind_names));
+    }
+    out.iter().map(|n| {
+        let (s, t) = crate::text::split(n);
+        crate::text::join(s, t)
     }).collect()
+}
+
+/// The names a sequence, index or type statement changes. `ddl_touches` leaves them out on purpose (a protected database lets
+/// them through), but who changed an object is read from them too, so `named` takes them, as `apply` keys them.
+fn kind_names(d: &Ddl) -> Vec<String> {
+    match d {
+        Ddl::Sequence(c) => match c {
+            crate::seq::Change::Create { name, .. } | crate::seq::Change::Alter { name, .. } | crate::seq::Change::Own { name, .. } => vec![name.clone()],
+            crate::seq::Change::Drop { names, .. } => names.clone(),
+        },
+        Ddl::Index(c) => match c {
+            crate::index::Change::Create { name, table, .. } => std::iter::once(table.clone()).chain(name.clone()).collect(),
+            crate::index::Change::Put { name, index } => vec![name.clone(), index.table.clone()],
+            crate::index::Change::Rename { name, to, .. } => vec![name.clone(), to.clone()],
+            crate::index::Change::Drop { names, .. } => names.clone(),
+        },
+        Ddl::Type(c) => match c {
+            crate::types::Change::Create { name, .. } | crate::types::Change::Add { name, .. } => vec![name.clone()],
+            crate::types::Change::Rename { name, to } => vec![name.clone(), to.clone()],
+            crate::types::Change::Drop { names, .. } => names.clone(),
+        },
+        _ => vec![],
+    }
 }
 
 /// What a statement changes. Rows, and what a session keeps, change no object.

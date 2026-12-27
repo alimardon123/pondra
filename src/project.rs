@@ -140,6 +140,9 @@ pub enum Command {
         /// Apply with no approval, for this reason: whoever runs the nodes only, and recorded as an emergency.
         #[arg(long, value_name = "REASON")]
         emergency: Option<String>,
+        /// Replace what someone else changed by hand, outside an apply: pondra status lists it (ADR-207). A plan says it refuses it.
+        #[arg(long)]
+        force: bool,
     },
     /// Run the project's tests (tests/*.sql: any row back is a failure) in an environment (pondra test test).
     Test {
@@ -1067,9 +1070,9 @@ async fn run(cmd: Command) -> Result<(String, bool)> {
         Command::Status { target, at, all } => status_cmd(&at.with(target), all).await,
         Command::Capture { names, at } => capture_env(&at, &names).await,
         Command::Switch { name, at } => switch_cmd(&at, &name).await,
-        Command::Apply { target, at, watch, fresh, no_test, prune, applies, tag, change, emergency } => {
+        Command::Apply { target, at, watch, fresh, no_test, prune, applies, tag, change, emergency, force } => {
             let at = at.with(target);
-            let run = Run { apply: true, test: !no_test, prune, fresh, release: Release { tag, change, emergency } };
+            let run = Run { apply: true, test: !no_test, prune, fresh, release: Release { tag, change, emergency, force } };
             match watch {
                 true => watch_env(&at, run, applies).await.map(|()| (String::new(), true)),
                 false => apply_env(&at, run).await,
@@ -1286,6 +1289,8 @@ pub(crate) struct Release {
     pub(crate) tag: Option<String>,
     pub(crate) change: Option<String>,
     pub(crate) emergency: Option<String>,
+    /// `--force`: replace what someone else changed by hand (ADR-207). Sent with the plan too, so the plan says what it does.
+    pub(crate) force: bool,
 }
 
 /// What an apply (or a plan) of an environment says, as the fields the command prints and a report is made of (ADR-204).
@@ -1403,7 +1408,7 @@ pub(crate) async fn applied(at: &Where, run: Run) -> Result<Applied> {
 fn release_of(release: &Release, dir: &Path) -> Value {
     let tag = release.tag.clone().or_else(|| git(dir, &["describe", "--tags", "--exact-match"]));
     let kind = release.emergency.as_ref().map(|_| "emergency");
-    json!({"kind": kind, "reason": release.emergency, "tag": tag, "change": release.change, "run": crate::ci_run::Job::link()})
+    json!({"kind": kind, "reason": release.emergency, "tag": tag, "change": release.change, "run": crate::ci_run::Job::link(), "force": release.force})
 }
 
 /// `pondra approve [ID]`: what the plan does, as the node keeps it (`pondra.plans`), then the node accepts it (`POST /approve`,
@@ -1578,7 +1583,8 @@ async fn watch_env(at: &Where, run: Run, applies: Option<usize>) -> Result<()> {
     let mut count = 0;
     loop {
         // (--fresh applies to the first apply only: a save never makes the database again)
-        apply_say(&target, Run { fresh: run.fresh && !local && count == 0, ..run.clone() }).await;
+        let release = Release { force: run.release.force && count == 0, ..run.release.clone() };
+        apply_say(&target, Run { fresh: run.fresh && !local && count == 0, release, ..run.clone() }).await;
         count += 1;
         if applies.is_some_and(|n| count >= n) || !settled(dir, &mut last).await {
             return Ok(());

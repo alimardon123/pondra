@@ -1145,6 +1145,42 @@ def project_check(bin, work, port, checks):
         checks["(reader's capture)"] = probe.stdout + probe.stderr
     q("prod", "DROP VIEW sales.reader_probe")
 
+    # Someone else's hand change (ADR-207): ann replaces a view in the database; bob, whose file for it isn't committed, is stopped
+    # with her name; her own apply and a commit's go on; --force replaces it, and the apply's record keeps hers.
+    def commit(message):
+        subprocess.run(["git", "add", "-A"], cwd=proj, env=env, check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message], cwd=proj, env=env, check=True)
+
+    def as_user(user, *args):
+        r = subprocess.run([bin, *args], cwd=proj, env={**env, "PONDRA_TOKEN": hand[user]}, capture_output=True, text=True, timeout=300)
+        return r.returncode, r.stdout + r.stderr
+
+    hand = {}
+    for user in ["ann_hand", "bob_hand"]:
+        q("prod", f"CREATE USER {user} SUPERUSER")
+        hand[user] = q("prod", f"CREATE TOKEN {user}_cli FOR USER {user}")["token"]
+    write("objects/sales/shared.sql", "CREATE VIEW sales.shared AS SELECT 1 AS n;\n")
+    commit("a view two people change")
+    pondra("apply", "prod", "--no-test")
+    pondra("sql", "--url", base + "/db/prod", "--token", hand["ann_hand"], "CREATE OR REPLACE VIEW sales.shared AS SELECT 2 AS n")
+    write("objects/sales/shared.sql", "CREATE VIEW sales.shared AS SELECT 3 AS n;\n")
+    stopped = as_user("bob_hand", "apply", "prod", "--no-test")
+    own = as_user("ann_hand", "plan", "prod")
+    commit("agreed")
+    agreed = as_user("bob_hand", "plan", "prod")
+    write("objects/sales/shared.sql", "CREATE VIEW sales.shared AS SELECT 4 AS n;\n")
+    still = rows("prod", "SELECT n FROM sales.shared")
+    forced = as_user("bob_hand", "apply", "prod", "--no-test", "--force")
+    kept_hand = json.dumps(rows("prod", "SELECT * FROM pondra.applies ORDER BY apply DESC LIMIT 1"), default=str)
+    checks["a view ann changed by hand stops bob's uncommitted apply, with her name; not her own, nor a commit's; --force replaces it"] = \
+        stopped[0] != 0 and "view sales.shared was changed by ann_hand at 20" in stopped[1] and still == [(2,)] and own[0] == 0 and agreed[0] == 0 \
+        and forced[0] == 0 and rows("prod", "SELECT n FROM sales.shared") == [(4,)] and "SELECT 2 AS n" in kept_hand
+    if not checks["a view ann changed by hand stops bob's uncommitted apply, with her name; not her own, nor a commit's; --force replaces it"]:
+        checks["(hand)"] = [stopped, own, agreed, still, forced, kept_hand[:1500]]
+    os.remove(os.path.join(proj, "objects/sales/shared.sql"))
+    q("prod", "DROP VIEW sales.shared")
+    commit("the shared view gone")
+
     # Approval (ADR-135): prod waits for an approval. The first apply prints the plan and exits 3 with nothing made; an APPLY
     # holder can't approve it; an APPROVE holder can't apply it; the approved plan runs as it was made, and its record names
     # the approver. Then a new change needs a new approval, and a spent plan can't be applied again.

@@ -731,13 +731,13 @@ class Pondra(Statements):
             return self._run(f"CALL run({_literal(where)}{given})", job=job)
         return Run(self, self._run(f"SELECT pondra.start('run', {_literal(where)}{given})", job=job).rows()[0]["run"])
 
-    def plan(self, folder, env=None, prune=False):
+    def plan(self, folder, env=None, prune=False, force=False):
         """A project folder's plan in an environment (`pondra plan`): `["plan"]["steps"]` is what an apply would do,
         `["plan"]["refused"]` what it won't, and `["plan"]["id"]` names the plan an apply is made from. The folder's
         files are read here: pondra.toml, and the `.sql` files under objects/, migrations/, seeds/ and tests/."""
-        return self._json_post("/plan", self._ask(folder, env, prune), again=True)
+        return self._json_post("/plan", self._ask(folder, env, prune, force), again=True)
 
-    def apply(self, folder=None, env=None, test=False, prune=False, plan=None):
+    def apply(self, folder=None, env=None, test=False, prune=False, plan=None, force=False):
         """A project folder applied to an environment (`pondra apply`): its plan first, then the apply of that plan, so
         what runs is what was shown. A plan that refuses anything raises, and nothing is applied. `test` runs tests/
         after. On a database that waits for an approval (ADR-135) the answer is `{"waiting": id, "ok": False, "steps": …}`,
@@ -746,7 +746,7 @@ class Pondra(Statements):
         `tests` when asked."""
         if plan is not None:
             return self._json_post("/apply", {"test": test, "plan": plan})
-        ask = self._ask(folder, env, prune)
+        ask = self._ask(folder, env, prune, force)
         plan = self._json_post("/plan", ask, again=True)["plan"]
         if plan["refused"]:
             raise RuntimeError("the plan refuses: " + "; ".join(plan["refused"]))
@@ -757,10 +757,10 @@ class Pondra(Statements):
         (ADR-135). Returns the node's answer; a refusal raises."""
         return self._json_post("/approve", {"plan": id, "note": note})
 
-    def _ask(self, folder, env, prune):
+    def _ask(self, folder, env, prune, force=False):
         """The body a plan or an apply takes (`apply::Ask`): the folder's files, its environment, git's commit and secrets."""
         files = _project_files(folder)
-        return {"files": files, "env": env, "commit": _commit(folder), "secrets": _secrets(files["pondra.toml"], env), "prune": prune, "test": False, "plan": None}
+        return {"files": files, "env": env, "commit": _commit(folder), "secrets": _secrets(files["pondra.toml"], env), "prune": prune, "force": force, "test": False, "plan": None}
 
     def _json_post(self, path, body, again=False):
         """A JSON body posted to the node, its answer as a dict."""

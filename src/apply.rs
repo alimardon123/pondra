@@ -110,6 +110,8 @@ pub struct Ask {
     pub reason: Option<String>, // why, in the caller's words: an emergency's (E10)
     #[serde(default)]
     pub note: Option<String>, // an approval's: why it is accepted, in the approver's words (`Verb::Approve`)
+    #[serde(default)]
+    pub force: bool, // replace what someone else changed by hand outside an apply (ADR-207); a plan's too, never part of its id
 }
 
 /// The ATTACH that makes an environment's attachment: its url, then the options it sets (as ATTACH takes them).
@@ -895,7 +897,45 @@ pub struct Step {
     pub replaced: Option<String>, // the statement the database had for an object changed outside an apply, which this step replaces (E15: the hand version is kept in the apply's record)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub was: Option<String>, // a migration recorded under a new name: the name it ran under (a rename, `migrations_due`)
+    #[serde(skip)]
+    pub hand: bool, // (the object was changed by hand since the last apply, and this step replaces that: `mark_by_hand`, ADR-207)
 }
+
+/// Marks each step that replaces an object someone changed by hand since the project's last apply (ADR-207): `hand`, and
+/// `replaced`, the statement the database has there now, so the apply's record keeps it. An object the project's last apply
+/// didn't leave (`mine`) counts as changed by hand when the database has one there already. A table is changed by hand when its
+/// shape moved (`status`'s columns) or its statement did, its options with it. A step that only keeps or migrates changes nothing.
+fn mark_by_hand(steps: &mut [Step], now: &BTreeMap<String, Current>, mine: &BTreeMap<String, (String, String)>, shapes: &BTreeMap<String, Shape>) {
+    for s in steps.iter_mut().filter(|s| has_effect(s)) {
+        let key = format!("{} {}", s.kind, s.name);
+        let Some(cur) = now.get(&key).or_else(|| now.get(&other_view(&key)?)) else {
+            // (dropped outside an apply: there is no statement left to keep, but the drop still replaces the hand's work)
+            s.hand |= s.drift && s.what.starts_with("dropped outside an apply");
+            continue;
+        };
+        let moved = match mine.get(&key) {
+            None => true,
+            Some((_, then)) => *then != fingerprint(&cur.sql, &HashMap::new(), &BTreeMap::new()) || shape_moved(shapes.get(&key), cur.shape.as_ref()),
+        };
+        if moved {
+            s.hand = true;
+            if s.replaced.is_none() {
+                s.replaced = Some(cur.sql.clone());
+            }
+        }
+    }
+}
+
+/// Whether a table's columns moved since the last apply, as `status` reads them (`changes`): a renamed, dropped or added column.
+fn shape_moved(was: Option<&Shape>, here: Option<&Shape>) -> bool {
+    match (was, here) {
+        (Some(was), Some(here)) => !crate::status::changes(was, here).is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether a step changes the database: not a mark `!` (kept or refused), nor a migration, seed or record.
+fn has_effect(s: &Step) -> bool { s.mark != "!" && !matches!(s.kind.as_str(), "migration" | "seed") && s.change != "record" }
 
 /// A step's mark as a word (`!` here: refused until the migrations have run).
 fn change_of(mark: &str, kind: Kind) -> &'static str {
@@ -980,7 +1020,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
             refused.push(format!("{k} is project {o}'s: an apply changes only its own project's objects"));
             continue;
         }
-        let step = |mark, what: &str, sql: Vec<String>| Step { mark, change: change_of(mark, d.kind), kind: d.kind.word().into(), name: d.name.clone(), what: what.into(), drift: false, replaced: None, was: None, sql };
+        let step = |mark, what: &str, sql: Vec<String>| Step { mark, change: change_of(mark, d.kind), kind: d.kind.word().into(), name: d.name.clone(), what: what.into(), drift: false, replaced: None, was: None, hand: false, sql };
         // (a view that was the other kind is there, and is replaced)
         let Some(cur) = now.get(&k).or_else(|| now.get(&other_view(&k)?)) else {
             // (grants, secrets and attachments aren't read back: compared with what the last apply made)
@@ -1049,7 +1089,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
                     for f in follow {
                         if !together.iter().any(|t| t.key() == f.key()) {
                             together.push(f);
-                            steps.push(Step { mark: "↻", change: "rebuild", kind: f.kind.word().into(), name: f.name.clone(), what: format!("made again with {}", d.name), drift: false, replaced: None, was: None, sql: vec![] });
+                            steps.push(Step { mark: "↻", change: "rebuild", kind: f.kind.word().into(), name: f.name.clone(), what: format!("made again with {}", d.name), drift: false, replaced: None, was: None, hand: false, sql: vec![] });
                         }
                     }
                 }
@@ -1132,8 +1172,8 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
             continue; // (not in the database's secrets: a DROP SECRET of it would fail)
         }
         gone.push(match prune {
-            true => Step { mark: "-", change: "drop", kind: word.into(), name: name.into(), what: "dropped: no longer in the project".into(), drift: false, replaced: None, was: None, sql: if word == "grant" { ungranted(name, &p.objects) } else { vec![kind.drop(name)] } },
-            false => Step { mark: "!", change: "keep", kind: word.into(), name: name.into(), what: "no longer in the project: kept (prune drops it)".into(), drift: false, replaced: None, was: None, sql: vec![] },
+            true => Step { mark: "-", change: "drop", kind: word.into(), name: name.into(), what: "dropped: no longer in the project".into(), drift: false, replaced: None, was: None, hand: false, sql: if word == "grant" { ungranted(name, &p.objects) } else { vec![kind.drop(name)] } },
+            false => Step { mark: "!", change: "keep", kind: word.into(), name: name.into(), what: "no longer in the project: kept (prune drops it)".into(), drift: false, replaced: None, was: None, hand: false, sql: vec![] },
         });
     }
     gone.reverse(); // (what was made last goes first)
@@ -1142,6 +1182,8 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
         gone.sort_by_key(|s| s.kind != "grant"); // (a grant before the table or the role it names: gone first, its REVOKE finds nothing)
     }
     steps.extend(gone);
+    let shapes = last.get(&p.name).map(|r| r.shapes.clone()).unwrap_or_default();
+    mark_by_hand(&mut steps, &now, &mine, &shapes); // (before the plan's id: `replaced` is in it)
     // In the order they run: what is added (objects made, tables' columns, enum labels), then the migrations
     // (a backfill finds its column, a first apply's rows their table), then what is replaced or
     // dropped (planned again after them: a rename makes a table match its declaration). A table a migration
@@ -1160,12 +1202,12 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     }
     let (mut first, rest): (Vec<Step>, Vec<Step>) = steps.into_iter().partition(|s| s.mark == "+" && !late.contains(&s.name) || shaped(s));
     first.extend(due.iter().map(|d| match (&d.was, new) {
-        (Some(was), _) => Step { mark: "▶", change: "record", kind: "migration".into(), name: d.file.clone(), what: format!("ran already as {was}: recorded under its new name"), drift: false, replaced: None, was: Some(was.clone()), sql: vec![] },
-        (None, true) => Step { mark: "▶", change: "record", kind: "migration".into(), name: d.file.clone(), what: "recorded, not run: a new database is made as the files are now".into(), drift: false, replaced: None, was: None, sql: vec![] },
-        (None, false) => Step { mark: "▶", change: "migrate", kind: "migration".into(), name: d.file.clone(), what: "runs once".into(), drift: false, replaced: None, was: None, sql: vec![d.text.clone()] },
+        (Some(was), _) => Step { mark: "▶", change: "record", kind: "migration".into(), name: d.file.clone(), what: format!("ran already as {was}: recorded under its new name"), drift: false, replaced: None, was: Some(was.clone()), hand: false, sql: vec![] },
+        (None, true) => Step { mark: "▶", change: "record", kind: "migration".into(), name: d.file.clone(), what: "recorded, not run: a new database is made as the files are now".into(), drift: false, replaced: None, was: None, hand: false, sql: vec![] },
+        (None, false) => Step { mark: "▶", change: "migrate", kind: "migration".into(), name: d.file.clone(), what: "runs once".into(), drift: false, replaced: None, was: None, hand: false, sql: vec![d.text.clone()] },
     }));
     if new {
-        first.extend(p.seeds.iter().map(|(f, text)| Step { mark: "▶", change: "seed", kind: "seed".into(), name: f.clone(), what: "loads once: a new database".into(), drift: false, replaced: None, was: None, sql: vec![text.clone()] }));
+        first.extend(p.seeds.iter().map(|(f, text)| Step { mark: "▶", change: "seed", kind: "seed".into(), name: f.clone(), what: "loads once: a new database".into(), drift: false, replaced: None, was: None, hand: false, sql: vec![text.clone()] }));
     }
     first.extend(rest);
     let steps = first;
@@ -1481,6 +1523,7 @@ pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
         Some(id) => app.lake.cat.get::<Kept>(&kept_key(id)).await?.is_some_and(|k| k.approval.is_some()),
         None => false,
     };
+    let by_id = kept_id.is_some();
     let ask = match kept_id {
         Some(id) => kept_ask(app, &id, ask).await?,
         None => ask,
@@ -1499,6 +1542,15 @@ pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
             Ok(passed) => plan.passed = passed,
             Err(e) if verb == Verb::Plan && crate::codes::of(&e) == "55000" => plan.refused.push(crate::codes::words(&e)),
             Err(e) => return Err(e),
+        }
+        // (a tree's own apply, and a plan of one, refuse what someone else changed by hand: a commit's, a run's, an emergency's
+        // and `force` go past it. Its lines are refusals and notes, never part of the plan's id: `plan_id` is made before)
+        let from_tree = !by_id && !ask.force && ask.run.is_none() && ask.kind.as_deref() != Some("emergency") && ask.commit.as_deref().is_none_or(|c| c.ends_with("-dirty"));
+        if from_tree {
+            let keys: Vec<String> = plan.steps.iter().filter(|s| s.hand).map(|s| format!("{} {}", s.kind, s.name)).collect();
+            let (refused, notes) = crate::status::others(app, &p.name, &keys, &who, applier).await?;
+            plan.refused.extend(refused);
+            plan.notes.extend(notes);
         }
     }
     if verb == Verb::Plan {
@@ -1965,7 +2017,8 @@ pub const PROCEDURES: crate::routines::OwnProcedure = crate::routines::OwnProced
 };
 
 /// `CALL plan('files/sales', env => 'prod')`, `CALL apply('files/sales', env => 'prod', test => true,
-/// prune => false)`: the plan's lines, or the apply's steps, as rows. `CALL apply(plan => 'id')` applies a plan kept waiting or
+/// prune => false, force => false)`: the plan's lines, or the apply's steps, as rows. `force => true` replaces what someone
+/// else changed by hand (ADR-207). `CALL apply(plan => 'id')` applies a plan kept waiting or
 /// approved, and `CALL approve('id', note => '…')` approves one (E3).
 pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast::FunctionArg], who: Who) -> Result<Answer> {
     let word = name.to_ascii_lowercase().rsplit('.').next().unwrap_or_default().to_string();
@@ -1987,8 +2040,8 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
         return answer(verb, &out);
     }
     ensure!(!a.given.is_empty(), crate::codes::coded("22023", format!("{name}: the project's folder in the workspace ('files/sales')")));
-    if a.given.len() > 1 || a.named.iter().any(|(n, _)| !["env", "test", "prune", "commit"].contains(&n.as_str())) {
-        bail!(crate::codes::coded("22023", format!("{name}('files/sales', env => 'prod'{}): the project's folder in the workspace, then env (and test, prune) by name", if applying { ", test => true" } else { "" })));
+    if a.given.len() > 1 || a.named.iter().any(|(n, _)| !["env", "test", "prune", "commit", "force"].contains(&n.as_str())) {
+        bail!(crate::codes::coded("22023", format!("{name}('files/sales', env => 'prod'{}): the project's folder in the workspace, then env (and test, prune, force) by name", if applying { ", test => true" } else { "" })));
     }
     let mut select = vec![format!("CAST(({}) AS VARCHAR) AS folder", crate::text::print(a.given[0]))];
     select.extend(a.named.iter().map(|(n, e)| format!("({}) AS {n}", crate::text::print(*e))));
@@ -2016,7 +2069,7 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
         files.insert(rel, String::from_utf8(app.lake.object(&path).await?.to_vec()).with_context(|| format!("{path} isn't text"))?);
     }
     ensure!(files.contains_key("pondra.toml"), crate::codes::coded("22023", format!("{folder} holds no pondra.toml: a project's folder (pondra export, or pondra init)")));
-    let a = Ask { files, env: v["env"].as_str().map(String::from), commit, test: v["test"] == true, prune: v["prune"] == true, ..Default::default() };
+    let a = Ask { files, env: v["env"].as_str().map(String::from), commit, test: v["test"] == true, prune: v["prune"] == true, force: v["force"] == true, ..Default::default() };
     let out = ask(app, verb, a, who).await?;
     answer(verb, &out)
 }
@@ -2390,7 +2443,7 @@ mod tests {
                 crate::ddl::apply(&lake, d, &node).await.unwrap();
             }
             assert_eq!(names(followers(&lake, &objects, "mv").await.unwrap().0), ["pv", "w", "mw"], "a view over it, the view over that, and what is made from it");
-            let step = |word: &str, name: &str| Step { mark: "-", change: "drop", kind: word.into(), name: name.into(), what: String::new(), drift: false, replaced: None, was: None, sql: vec![] };
+            let step = |word: &str, name: &str| Step { mark: "-", change: "drop", kind: word.into(), name: name.into(), what: String::new(), drift: false, replaced: None, was: None, hand: false, sql: vec![] };
             let gone = vec![step("table", "t"), step("view", "pv"), step("materialized view", "mv"), step("view", "w"), step("materialized view", "mw")];
             let order: Vec<String> = readers_first(&lake, gone).await.unwrap().into_iter().map(|s| s.name).collect();
             assert_eq!(order.iter().map(|n| n.as_str()).filter(|n| *n != "mw").collect::<Vec<_>>(), ["w", "pv", "mv", "t"], "each after what reads it");
@@ -2504,6 +2557,50 @@ mod tests {
             assert!(j["replaced"].as_str().is_some_and(|r| r.contains('2')), "{j}");
         }
         .await
+    }
+
+    /// An apply keeps what someone changed by hand since the last one (ADR-207): a view changed, a table altered, and a view dropped
+    /// are each a step marked `hand`, with the statement there now as `replaced`; a view nobody changed, and a migration, are not.
+    #[test]
+    fn a_step_is_by_hand_when_the_database_moved_since_the_last_apply() {
+        let print = |sql: &str| fingerprint(sql, &HashMap::new(), &BTreeMap::new());
+        let cur = |sql: &str, columns: &[(&str, &str)]| Current { sql: sql.into(), meta: None, shape: Some(Shape { folder: "t".into(), columns: columns.iter().map(|(s, n)| (s.to_string(), n.to_string())).collect() }) };
+        let now = BTreeMap::from([
+            ("view v".to_string(), cur("CREATE VIEW v AS SELECT 2 AS x", &[])),
+            ("view u".to_string(), cur("CREATE VIEW u AS SELECT 5 AS x", &[])),
+            ("table t".to_string(), cur("CREATE TABLE t (a INT, b INT)", &[("a", "a"), ("b", "b")])),
+        ]);
+        let mine = BTreeMap::from([
+            ("view v".to_string(), (print("CREATE VIEW v AS SELECT 1 AS x"), print("CREATE VIEW v AS SELECT 1 AS x"))),
+            ("view u".to_string(), (print("CREATE VIEW u AS SELECT 5 AS x"), print("CREATE VIEW u AS SELECT 5 AS x"))),
+            ("table t".to_string(), (print("CREATE TABLE t (a INT)"), print("CREATE TABLE t (a INT)"))),
+            ("view x".to_string(), (print("CREATE VIEW x AS SELECT 7 AS x"), print("CREATE VIEW x AS SELECT 7 AS x"))),
+        ]);
+        let shapes = BTreeMap::from([("table t".to_string(), Shape { folder: "t".into(), columns: vec![("a".into(), "a".into())] })]);
+        let step = |mark: &'static str, kind: &str, name: &str, drift: bool| Step { mark, change: "replace", kind: kind.into(), name: name.into(), what: String::new(), drift, replaced: None, was: None, hand: false, sql: vec![] };
+        let mut steps = vec![
+            step("~", "view", "v", false),
+            step("~", "view", "u", false),
+            step("~", "table", "t", false),
+            Step { what: "dropped outside an apply: made again as the project says".into(), ..step("+", "view", "x", true) },
+            Step { mark: "▶", change: "migrate", ..step("▶", "migration", "001-a.sql", false) },
+        ];
+        mark_by_hand(&mut steps, &now, &mine, &shapes);
+        let by = |name: &str| steps.iter().find(|s| s.name == name).unwrap();
+        assert!(by("v").hand && by("v").replaced.as_deref().is_some_and(|r| r.contains('2')), "a view changed by hand is kept as it is now");
+        assert!(!by("u").hand && by("u").replaced.is_none(), "a view nobody changed is not");
+        assert!(by("t").hand && by("t").replaced.as_deref() == Some("CREATE TABLE t (a INT, b INT)"), "a table altered by hand is kept too");
+        assert!(by("x").hand && by("x").replaced.is_none(), "a view dropped by hand is replaced, and has nothing left to keep");
+        assert!(!by("001-a.sql").hand, "a migration changes nothing by hand");
+        assert!(!has_effect(&Step { mark: "!", ..step("!", "view", "k", false) }), "a kept object is not an effect");
+    }
+
+    /// `Ask.force` is off unless asked, and never part of what a plan is asked (`asked`): a plan with it has the same id.
+    #[test]
+    fn force_is_an_ask_flag_off_unless_asked_and_not_part_of_the_plan() {
+        let asked_with: Ask = serde_json::from_str(r#"{"force": true}"#).unwrap();
+        assert!(asked_with.force && !Ask::default().force && !serde_json::from_str::<Ask>("{}").unwrap().force);
+        assert_eq!(asked(&Ask::default()).unwrap(), asked(&asked_with).unwrap(), "the plan's id doesn't change with force");
     }
 
     #[tokio::test]
