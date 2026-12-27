@@ -305,6 +305,7 @@ fn gives_a_value(f: &ast::TableFactor) -> bool {
     match f {
         ast::TableFactor::Table { name, args: Some(_), with_ordinality: false, .. } => matches!(text::object(name).as_str(), "generate_series" | "unnest"),
         ast::TableFactor::UNNEST { array_exprs, with_offset: false, with_ordinality: false, .. } => array_exprs.len() == 1,
+        ast::TableFactor::Derived { subquery, .. } => matches!(subquery.body.as_ref(), ast::SetExpr::Select(s) if s.optimizer_hints.iter().any(|h| h.text == crate::lateral::VALUE)),
         _ => false,
     }
 }
@@ -596,8 +597,8 @@ impl ast::VisitorMut for Write {
         } else if let ast::Expr::Function(f) = e {
             let counted = self.count(f).is_some();
             self.changed |= counted;
-            // (a count left as it is reads no name of this query: no name in it is made a row)
-            self.left_fns.push(!counted && is_count(f));
+            // (a count of a name, left as it is, reads no name of this query: that name is made no row)
+            self.left_fns.push(!counted && counts_a_name(f));
         } else if let Some(new) = self.test(e) {
             *e = new;
             self.changed = true;
@@ -638,6 +639,12 @@ impl ast::VisitorMut for Write {
 
 /// Whether `f` is a call of `count`, by its name.
 fn is_count(f: &ast::Function) -> bool { matches!(f.name.0.as_slice(), [ast::ObjectNamePart::Identifier(fname)] if text::ident(fname) == "count") }
+
+/// Whether `f` counts a name alone, `count(b)` or `count(b.*)`.
+fn counts_a_name(f: &ast::Function) -> bool {
+    use ast::{Expr::Identifier, FunctionArg::Unnamed, FunctionArgExpr::{Expr, QualifiedWildcard}};
+    is_count(f) && matches!(&f.args, ast::FunctionArguments::List(l) if matches!(l.args.as_slice(), [Unnamed(Expr(Identifier(_)) | QualifiedWildcard(_))]))
+}
 
 /// `"item"."column"`, the item by its whole name: two schemas may each have a table of one name in a FROM.
 fn column(item: &Item, c: &str) -> String { item.whole.iter().map(String::as_str).chain([c]).map(text::quoted).collect::<Vec<_>>().join(".") }

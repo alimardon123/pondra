@@ -412,6 +412,10 @@ fn call_of(f: &ast::TableFactor) -> Option<Call> {
 /// makes it, so `series_rows` makes no rows of its `generate_series`.
 pub(crate) const LIST: &str = "__list";
 
+/// The hint of a SELECT that a call became whose alias names its column (`unnest(l) AS u(x)`): `u` alone is the value in Postgres, not a
+/// row of an `x` (`whole_rows`).
+pub(crate) const VALUE: &str = " a value a row ";
+
 /// Each element's position in its list, from 1 (`WITH ORDINALITY`): a second unnest zipped beside the list's own, over `generate_series` since `range` types the count DECIMAL.
 pub fn positions(list: &str) -> String { numbered(&format!("array_length({list})")) }
 
@@ -452,7 +456,8 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
     };
     let col = |i: usize| named(i).unwrap_or_else(|| if i == 0 { base.clone() } else { ast::Ident::new(format!("{}_{}", base.value, i + 1)) });
     let body = if n == 1 && !call.ordinality {
-        format!("SELECT unnest({}) AS {}", lists[0], col(0))
+        let hint = if col(0) == base { String::new() } else { format!("/*+{VALUE}*/ ") };
+        format!("SELECT {hint}unnest({}) AS {}", lists[0], col(0))
     } else {
         // The lists are computed once, in the FROM of the body, so the elements and their positions come from the same
         // lists; DataFusion zips the unnests of one SELECT as Postgres zips unnest's lists.

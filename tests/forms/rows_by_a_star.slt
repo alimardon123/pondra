@@ -121,6 +121,18 @@ SELECT g + 1, to_json(g)::text, to_json(g.*)::text FROM generate_series(1, 2) AS
 2 1 1
 3 2 2
 
+query TT
+SELECT upper(u), to_json(u)::text FROM unnest(ARRAY['a', 'b']) AS u(x) ORDER BY 1
+----
+A "a"
+B "b"
+
+query T
+SELECT to_json(u)::text FROM (SELECT unnest(ARRAY['a', 'b']) AS x) AS u ORDER BY 1
+----
+{"x":"a"}
+{"x":"b"}
+
 query T
 SELECT u || '!' FROM unnest(ARRAY['a', 'b']) AS u(x) ORDER BY 1
 ----
