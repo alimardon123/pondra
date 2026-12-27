@@ -120,6 +120,9 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     for r in rules.iter_mut().filter(|r| matches!(r.name(), "single_distinct_aggregation_to_group_by" | "decorrelate_lateral_join")) {
         *r = Arc::new(KeepTypes(r.clone()));
     }
+    for r in rules.iter_mut().filter(|r| r.name() == "single_distinct_aggregation_to_group_by") {
+        *r = Arc::new(crate::few_values::FewValues(r.clone()));
+    }
     for r in rules.iter_mut().filter(|r| r.name() == "propagate_empty_relation") {
         *r = Arc::new(crate::apart::Sides(r.clone())); // (a union's one side left, by its columns' places)
     }
@@ -4261,7 +4264,7 @@ fn sized(plan: &LogicalPlan, weighed: bool) -> Option<Size> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use datafusion::arrow::datatypes::Schema;
     use datafusion::prelude::{col, lit};
@@ -5144,7 +5147,7 @@ mod tests {
 
     /// A table as the lake counts one, with no rows: its rows, and each column's distinct values and range (`size`).
     #[derive(Debug)]
-    struct Counted(datafusion::arrow::datatypes::SchemaRef, datafusion::common::Statistics);
+    pub(crate) struct Counted(datafusion::arrow::datatypes::SchemaRef, datafusion::common::Statistics);
 
     #[async_trait::async_trait]
     impl datafusion::catalog::TableProvider for Counted {
@@ -5167,7 +5170,7 @@ mod tests {
     }
 
     /// A `Counted` of so many rows, each column's name, distinct values and greatest value given.
-    fn counted(rows: usize, columns: &[(&str, usize, i64)]) -> Arc<Counted> {
+    pub(crate) fn counted(rows: usize, columns: &[(&str, usize, i64)]) -> Arc<Counted> {
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
         use datafusion::common::{stats::Precision, ColumnStatistics, ScalarValue, Statistics};
         let schema = Arc::new(Schema::new(columns.iter().map(|c| Field::new(c.0, DataType::Int64, false)).collect::<Vec<_>>()));

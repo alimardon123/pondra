@@ -515,8 +515,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    match as the join's do: under `IS NOT DISTINCT FROM` a NULL key's group is kept.
    `cargo test --release --lib a_few_keys_cut_a_big_table_before_its_join`, and `tests/forms/distinct_from.slt`
 671. **What each group counts once is kept in one table** (the crates' `distinct_counts.rs`). A `count(DISTINCT x)` beside other
-   aggregates holds (group, value) once for all groups, as a GROUP BY of both would, not a table a group: 20,000 groups that each met
-   five texts took 25 KB each. What a step hands on is the list a group's values make, as DataFusion's own state is, so one step may
+   aggregates holds each value once, whatever groups have it, and gives it a number; a bit says whether a group has met that number,
+   and a (group, number) pair does where the bits would take over 1 MB and more than the pairs. A table a group took 25 KB for five
+   texts. What a step hands on is the list a group's values make, as DataFusion's own state is, so one step may
    be kept so and the next not. A type whose equal values aren't equal bits (an interval) keeps DataFusion's; a float's come here as
    `pondra_order_key` made them. `create_group_accumulator` is the one place that says which accumulator an aggregate has.
    `cargo test --lib distinct::`
