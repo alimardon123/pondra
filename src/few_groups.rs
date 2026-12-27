@@ -963,7 +963,7 @@ mod tests {
             ("SELECT s, sum(m), avg(m), count(*), count(m), count(n), sum(m * a), avg(m * a), max(a), sum(m) FILTER (WHERE a > 100) FROM t GROUP BY s ORDER BY s", 1),
             ("SELECT s, sum(nullif(m, 0.50)), avg(nullif(m, 0.50)), avg(m), count(*), count(1), count(NULL) FROM t GROUP BY s ORDER BY s", 1),
             // (a group that has only NULLs, in a batch before those of a value in every row, stays NULL)
-            ("SELECT CASE WHEN a % 500 < 100 THEN 'first' ELSE 'rest' END k, count(*), sum(CASE WHEN a % 500 >= 100 THEN m END), avg(CASE WHEN a % 500 >= 100 THEN m END) FROM t GROUP BY 1 ORDER BY 1", 1),
+            ("SELECT arrow_cast(CASE WHEN a % 500 < 100 THEN 'first' ELSE 'rest' END, 'Utf8View') k, count(*), sum(CASE WHEN a % 500 >= 100 THEN m END), avg(CASE WHEN a % 500 >= 100 THEN m END) FROM t GROUP BY 1 ORDER BY 1", 1),
             ("SELECT o, count(*) FROM t GROUP BY o ORDER BY o", 0),
             ("SELECT s, b, median(a) FROM t GROUP BY 1, 2 ORDER BY 1, 2", 0),
         ] {

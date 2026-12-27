@@ -12,15 +12,19 @@ use datafusion::arrow::datatypes::{DataType, Decimal128Type, Schema};
 use datafusion::common::Result;
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::expressions::Literal;
+use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::PhysicalExpr;
 use std::collections::{BTreeSet, HashMap};
 use std::iter::repeat;
 use std::sync::Arc;
 
-/// The groups up to which a batch is added up here first, and the rows a group it must have: past them the places of a group's sums
-/// leave the core's nearest cache, or are more than the batch saves.
+/// The groups up to which a batch is added up here first: past them the places of a group's sums leave the core's nearest cache.
 const FEW: usize = 256;
-const ROWS: usize = 8;
+
+/// The rows a group that a batch must have, or a group's state costs more than its rows save: where additions are shared, and where
+/// all that is saved is an addition's wait for the one before.
+const ROWS: usize = 32;
+const ROWS_ALONE: usize = 2_048;
 
 /// The places a group's rows are added up in, by turns. (Of 8,192 rows in 4 groups a DECIMAL's addition took 1.24 ns in one place
 /// and 0.85 in four, in one group 2.15 and 0.95; in 256 groups 0.79 and 0.84. Eight were no quicker.)
@@ -45,23 +49,28 @@ impl Takes {
     }
 
     /// Whether `x`, its column's values in a batch, can be added up there: it has no NULL, and an i128 holds its sum. (A sum of fewer
-    /// than 38 digits has ten more than its values: DataFusion adds it up unchecked too.)
+    /// than 38 digits has ten more than its values, and an average's values here have 25 at most: DataFusion adds those up unchecked too.)
     fn whole(&self, x: &ArrayRef) -> bool {
-        let checked = matches!(self, Takes::Sum(_, DataType::Decimal128(38, _)) | Takes::Mean(_, DataType::Decimal128(38, _)));
+        let checked = matches!(self, Takes::Sum(_, DataType::Decimal128(38, _)));
         x.logical_null_count() == 0 && (!checked || fits(x.as_primitive()))
     }
 }
 
-/// The columns to add up for `takes`; None where the rows' count and those are more additions a row than the aggregates' own.
-fn summed<'a>(takes: impl Iterator<Item = &'a Takes>) -> Option<BTreeSet<usize>> {
+/// The columns to add up for `takes`, and the rows a group that makes it worth it; None where nothing is: the aggregates go over the
+/// rows once each (an average adds up both of its own in one go), and here the rows' count does and each column.
+fn summed<'a>(takes: impl Iterator<Item = &'a Takes>) -> Option<(BTreeSet<usize>, usize)> {
     let (mut own, mut columns) = (0, BTreeSet::new());
     for t in takes {
-        own += if matches!(t, Takes::Mean(..)) { 2 } else { 1 };
+        own += 1;
         if let Takes::Sum(c, _) | Takes::Mean(c, _) = t {
             columns.insert(*c);
         }
     }
-    (own > columns.len()).then_some(columns)
+    match own - columns.len() {
+        0 => None,
+        1 => Some((columns, ROWS_ALONE)),
+        _ => Some((columns, ROWS)),
+    }
 }
 
 /// What a query's aggregates take of each batch: None for one that goes over the rows with arguments, or a FILTER, of its own.
@@ -96,6 +105,9 @@ impl BatchSums {
     fn takes(&mut self, aggregate: &AggregateFunctionExpr, arg: &Arc<dyn PhysicalExpr>, input: &Schema) -> Result<Option<Takes>> {
         let state: Vec<DataType> = aggregate.state_fields()?.iter().map(|f| f.data_type().clone()).collect();
         let decimal = matches!(arg.data_type(input)?, DataType::Decimal128(..));
+        if is_volatile(arg) {
+            return Ok(None); // (`sum(random()), avg(random())` draw each its own)
+        }
         Ok(match (aggregate.fun().name(), &state[..]) {
             ("count", [DataType::Int64]) => {
                 let every = arg.downcast_ref::<Literal>().is_some_and(|l| !l.value().is_null());
@@ -123,7 +135,7 @@ impl BatchSums {
         }
         let columns: Vec<ArrayRef> = self.columns.iter().map(|c| c.evaluate(batch)?.into_array(rows)).collect::<Result<_>>()?;
         let whole: Vec<Option<&Takes>> = self.aggregates.iter().map(|t| t.as_ref().filter(|t| t.column().is_none_or(|c| t.whole(&columns[c])))).collect();
-        let Some(summed) = summed(whole.iter().flatten().copied()) else {
+        let Some((summed, _)) = summed(whole.iter().flatten().copied()).filter(|(_, least)| rows >= total * least) else {
             let rows = |t: &Option<Takes>| t.as_ref()?.column().map(|c| Gives::Rows(columns[c].clone()));
             return Ok(Some((vec![], self.aggregates.iter().map(rows).collect())));
         };
@@ -136,7 +148,10 @@ impl BatchSums {
             })
             .collect();
         let met: Vec<usize> = (0..total).filter(|g| tally[*g] > 0).collect();
-        let sum = |c: usize, t: &DataType| Arc::new(Decimal128Array::from_iter_values(met.iter().map(|g| sums[&c][*g])).with_data_type(t.clone())) as ArrayRef;
+        let sum = |c: usize, t: &DataType| {
+            let sums = &sums[&c];
+            Arc::new(Decimal128Array::from_iter_values(met.iter().map(|g| sums[*g])).with_data_type(t.clone())) as ArrayRef
+        };
         let gives = self.aggregates.iter().zip(whole).map(|(t, whole)| match whole {
             Some(Takes::Rows(_)) => Some(Gives::State(vec![Arc::new(Int64Array::from_iter_values(met.iter().map(|g| tally[*g] as i64)))])),
             Some(Takes::Sum(c, t)) => Some(Gives::State(vec![sum(*c, t)])),
@@ -186,16 +201,18 @@ mod tests {
         }
     }
 
-    /// A batch is added up here first only where that is no more additions a row than the aggregates make themselves.
+    /// A batch is added up here first only where that is no more additions a row than the aggregates make themselves, and with many rows
+    /// a group where it is as many.
     #[test]
     fn only_what_is_no_more_additions_is_added_up_once() {
         let sum = |c| Takes::Sum(c, DataType::Decimal128(25, 2));
         let mean = |c| Takes::Mean(c, DataType::Decimal128(25, 2));
-        let columns = |takes: &[Takes]| summed(takes.iter()).map(|c| c.into_iter().collect::<Vec<_>>());
-        assert_eq!(columns(&[sum(0), Takes::Rows(None)]), Some(vec![0]));
-        assert_eq!(columns(&[sum(3), mean(3), mean(1), Takes::Rows(Some(2))]), Some(vec![1, 3]));
-        assert_eq!(columns(&[mean(0)]), Some(vec![0]));
-        assert_eq!(columns(&[Takes::Rows(None)]), Some(vec![]));
+        let columns = |takes: &[Takes]| summed(takes.iter()).map(|(c, rows)| (c.into_iter().collect::<Vec<_>>(), rows));
+        assert_eq!(columns(&[sum(0), Takes::Rows(None)]), Some((vec![0], ROWS_ALONE)));
+        assert_eq!(columns(&[sum(3), mean(3), mean(1), Takes::Rows(Some(2))]), Some((vec![1, 3], ROWS)));
+        assert_eq!(columns(&[mean(0), mean(1), Takes::Rows(None)]), Some((vec![0, 1], ROWS_ALONE)));
+        assert_eq!(columns(&[Takes::Rows(None)]), Some((vec![], ROWS_ALONE)));
+        assert_eq!(columns(&[mean(0)]), None);
         assert_eq!(columns(&[sum(0)]), None);
         assert_eq!(columns(&[sum(0), sum(1)]), None);
         assert_eq!(columns(&[]), None);

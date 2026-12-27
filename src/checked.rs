@@ -24,6 +24,7 @@ use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::logical_expr::logical_plan::Aggregate;
 use datafusion::logical_expr::sort_properties::ExprProperties;
+use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
 use datafusion::optimizer::{optimizer::ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr_common::datum::apply;
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
@@ -272,9 +273,9 @@ impl PhysicalExpr for Fast {
                 });
                 return fast.map_or_else(|| slow(&l, &r, op), |answer| Ok(ColumnarValue::Array(Arc::new(answer))));
             }
-            (DataType::Decimal128(..), DataType::Decimal128(..), Operator::Plus | Operator::Minus) => {
+            (x @ DataType::Decimal128(..), y @ DataType::Decimal128(..), Operator::Plus | Operator::Minus) => {
                 let (l, r) = (l.evaluate(batch)?, r.evaluate(batch)?);
-                let of = self.0.data_type(schema)?;
+                let of = BinaryTypeCoercer::new(&x, &op, &y).get_result_type()?;
                 let fast = decimal(&l, scale_of(&of)).zip(decimal(&r, scale_of(&of))).and_then(|(l, r)| match op {
                     Operator::Plus => fast::<Decimal128Type>(l, r, i128::overflowing_add),
                     _ => fast(l, r, i128::overflowing_sub),
