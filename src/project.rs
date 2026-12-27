@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 pub(crate) use crate::envs::{clone_of, database, database_of, server_of, Toml};
-use crate::envs::{branch_db, declared, is_branch, pull_request, section_of, source, BRANCH, LOCAL};
+use crate::envs::{branch_db, declared, is_branch, pull_request, section_of, source, BRANCH, LOCAL, LOCAL_DB};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -1282,7 +1282,12 @@ async fn list_branches(at: &Where) -> Result<String> {
         let mark = if now.as_deref() == Some(name) { "*" } else { " " };
         let when: String = r["branched_at"].as_str().unwrap_or_default().replace('T', " ").chars().take(16).collect();
         let owner = r["owner"].as_str().map(|o| format!("  {o}")).unwrap_or_default();
-        out.push_str(&format!("{mark} {name:<width$}  from {}  {when}{owner}\n", r["base"].as_str().unwrap_or_default()));
+        // (a local project's own database is `local` in every command, and `lake` only in SQL)
+        let from = match r["base"].as_str().unwrap_or_default() {
+            LOCAL_DB if toml.local => LOCAL,
+            base => base,
+        };
+        out.push_str(&format!("{mark} {name:<width$}  from {from}  {when}{owner}\n"));
     }
     Ok(out)
 }
