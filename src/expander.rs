@@ -986,6 +986,7 @@ impl<'a> Expander<'a> {
             ControlFlow::<()>::Continue(())
         });
         self.within(name, r, &mut body, self.scopes.clone())?;
+        crate::balanced::settle(&mut body)?; // (calls in its arguments and in its body: deeper than either was read)
         // (a body calling functions several times grows as theirs do: four calls, ten deep, are a
         // million expressions, which took the node's memory before anything was planned)
         let mut n = 0;
@@ -999,7 +1000,7 @@ impl<'a> Expander<'a> {
 }
 
 /// The most expressions one function's call may come to, written out.
-const LARGEST: usize = 100_000;
+pub(crate) const LARGEST: usize = 100_000;
 
 /// `e`, a call that holds a parameter (`takes`) and totals, as the engine writes its own totals (`outer_totals`): by the engine's
 /// names (`mode(x)` is its `spark_mode`), an aggregate's quoted in lower case.

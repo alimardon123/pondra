@@ -4,6 +4,8 @@
 //! grouping changes nothing, is held as a balanced tree (5,000 terms are 13 deep), and a tree that stays too deep
 //! (`x + x + …`, casts of casts) is refused, as Postgres refuses one past its own depth (54001). A balanced tree prints as
 //! the chain it was written as, whose parse is balanced again the same way.
+//! What the front writes may be deeper than what it read (`x ^ 2 ^ 2 …` is a call in a call, a function's body stands in the
+//! call of another), so a tree is held to the same limit again when a function is written into it, and before it is planned.
 //! A recursive CTE's last arm stays apart: it is the right side of the top union, which the planner takes as the recursive term,
 //! so only the arms before it are regrouped.
 use datafusion::sql::parser::{CopyToSource, CopyToStatement, Statement as Theirs};
@@ -13,12 +15,15 @@ use std::ops::ControlFlow;
 
 /// The longest chain left as it is parsed.
 pub const LONG: usize = 64;
-/// How deep a tree may go, an operator one level, and how many set operations of different kinds may follow each other. A
-/// release build's 8 MB stack held 2,500 operators, 1,000 of a cast or an `IS` test, which count twice, and 1,500 sets
-/// (12-22). A chain of ANDs counts whole: DataFusion takes a filter's apart and chains them again.
+/// How deep a tree may go, an operator one level (`weight`), and how many set operations of different kinds may follow each
+/// other. A release build's 8 MB stack held 2,500 operators, 1,000 of a cast or an `IS` test, 1,000 of JSON's, 590 calls and
+/// 1,500 sets (12-22, 12-27). A chain of ANDs counts whole: DataFusion takes a filter's apart and chains them again.
 const DEEPEST: (usize, usize) = (2000, 1000);
 /// The same on a machine of one loop, a page: its stack is an eighth of that, and held 620, 220 and 140.
 const DEEPEST_ON_A_LOOP: (usize, usize) = (400, 100);
+
+/// What is too deep in a tree of functions, CASEs, lists or subqueries.
+const CALLS: &str = "calls";
 
 /// What a refusal's words start with, Postgres's (`codes.rs` reads it).
 pub(crate) const REFUSED: &str = "stack depth limit exceeded";
@@ -27,12 +32,15 @@ pub(crate) const REFUSED: &str = "stack depth limit exceeded";
 pub(crate) fn rechain<V: ast::VisitMut>(tree: &mut V) { let _ = crate::walk::visit_mut(tree, &mut Settle::to((usize::MAX, usize::MAX))); }
 
 /// A tree as the front holds it (above); an error for one too deep to run.
-pub(crate) fn settle<V: ast::VisitMut>(tree: &mut V) -> Result<(), ParserError> {
+pub fn settle<V: ast::VisitMut>(tree: &mut V) -> Result<(), ParserError> {
     let mut settle = Settle::to(if crate::machine::process().one_loop() { DEEPEST_ON_A_LOOP } else { DEEPEST });
     let _ = crate::walk::visit_mut(tree, &mut settle);
     match settle.too_deep {
         None => Ok(()),
-        Some((what, most)) => Err(ParserError::ParserError(format!("{REFUSED}: a statement nests more than {most} {what} deep; write a long list as IN (…) or VALUES"))),
+        Some((what, most)) => {
+            let write = if what == CALLS { "name the inner ones in a WITH" } else { "write a long list as IN (…) or VALUES" };
+            Err(ParserError::ParserError(format!("{REFUSED}: a statement nests more than {most} {what} deep; {write}")))
+        }
     }
 }
 
@@ -47,7 +55,7 @@ pub fn settle_theirs(stmt: &mut Theirs) -> Result<(), ParserError> {
 }
 
 /// Whether a text may parse to a tree `settle` changes or refuses: a chain of `LONG` takes at least three characters a term.
-pub(crate) fn may_be_long(sql: &str) -> bool { sql.len() > 3 * LONG }
+pub fn may_be_long(sql: &str) -> bool { sql.len() > 3 * LONG }
 
 #[derive(Default)]
 struct Settle {
@@ -66,8 +74,9 @@ struct Settle {
 impl Settle {
     fn to((deepest, most_sets): (usize, usize)) -> Self { Settle { deepest, most_sets, ..Default::default() } }
 
-    fn refuse(&mut self, e: &mut Expr) {
-        self.too_deep = Some(("operators", self.deepest));
+    /// `e` is too deep in the tree, or the chain at its left, each level of `weight`.
+    fn refuse(&mut self, e: &mut Expr, weight: usize) {
+        self.too_deep = Some((if weight == CALL { CALLS } else { "operators" }, self.deepest / weight.max(1)));
         while let Some(x) = left(e) {
             *e = std::mem::replace(x, Expr::value(Value::Null));
         }
@@ -116,26 +125,27 @@ impl VisitorMut for Settle {
                 ors = x;
             }
             if terms(ors).0 > self.deepest {
-                self.refuse(e);
+                self.refuse(e, 1);
             }
         }
+        let own = weight(e);
         match self.counted.checked_sub(1) {
             Some(left) => self.counted = left,
             None => {
-                let (mut n, mut deep, mut at) = (0, weight(e), &mut *e);
+                let (mut n, mut deep, mut at) = (0, own, &mut *e);
                 while let Some(x) = left(at) {
                     (n, deep, at) = (n + 1, deep + weight(x), x);
                 }
                 self.counted = n;
                 if self.depth + deep > self.deepest {
-                    self.refuse(e);
+                    self.refuse(e, own);
                     self.counted = 0;
                 }
             }
         }
-        let weight = weight(e);
-        self.depth += weight;
-        self.around.push((weight, ors(e).is_some()));
+        let own = weight(e); // (its left side may be gone)
+        self.depth += own;
+        self.around.push((own, ors(e).is_some()));
         ControlFlow::Continue(())
     }
 
@@ -221,7 +231,26 @@ fn left(e: &mut Expr) -> Option<&mut Expr> {
     }
 }
 
-fn weight(e: &mut Expr) -> usize { if let Expr::BinaryOp { .. } = e { 1 } else { 2 * usize::from(left(e).is_some()) } }
+/// What a call takes of the stack, in operators (`weight`).
+const CALL: usize = 5;
+
+/// What a level takes of the stack as it is planned and run, in operators: `x + 1` one, a cast or a test two, an operator that is
+/// planned as a call (JSON's) three, a call, a CASE, a list or a subquery `CALL`, a name or a value none.
+fn weight(e: &mut Expr) -> usize {
+    use BinaryOperator as O;
+    use Expr as X;
+    match e {
+        // (`j - 'key'` is JSON's; which of the two `a - b` is, its columns say)
+        X::BinaryOp { op: O::Minus, right, .. } => if matches!(&**right, X::Value(v) if matches!(v.value, Value::Number(..))) { 1 } else { 3 },
+        X::BinaryOp { op: O::Plus | O::Multiply | O::Divide | O::Modulo | O::StringConcat | O::And | O::Or | O::Xor | O::BitwiseAnd | O::BitwiseOr, .. } => 1,
+        X::BinaryOp { op: O::Eq | O::NotEq | O::Lt | O::LtEq | O::Gt | O::GtEq | O::Spaceship, .. } => 1,
+        X::BinaryOp { .. } => 3,
+        X::Identifier(_) | X::CompoundIdentifier(_) | X::Value(_) | X::TypedString(_) | X::Interval(_) | X::Wildcard(_) | X::QualifiedWildcard(..) => 0,
+        X::Nested(_) | X::UnaryOp { .. } => 2,
+        e if left(e).is_some() => 2,
+        _ => CALL,
+    }
+}
 
 /// The terms of a chain, in order: `pair` takes one of its nodes apart, or gives a term back.
 fn split<T>(e: T, pair: impl Fn(T) -> Result<(T, T), T>) -> std::vec::IntoIter<T> {
@@ -342,6 +371,15 @@ mod tests {
             assert_eq!(refused(&format!("SELECT x{}", "::int".repeat(1500))).as_deref(), Some("54001"));
             assert_eq!(refused(&format!("SELECT * FROM t WHERE {}", many(3000, |i| format!("a <> {i}"), " AND "))).as_deref(), Some("54001"));
             assert_eq!(refused(&format!("SELECT * FROM t WHERE NOT ({})", many(3000, |i| format!("a = {i}"), " OR "))).as_deref(), Some("54001"));
+            // (what is planned as a call takes more of the stack, and a call, which only the front writes so deep, the most)
+            assert_eq!(refused(&format!("SELECT j{}", " -> 'a'".repeat(600))), None);
+            assert_eq!(refused(&format!("SELECT j{}", " - 'a'".repeat(700))).as_deref(), Some("54001"));
+            let settled = |n: usize| {
+                let mut calls = (0..n).fold(Expr::value(Value::Null), |x, _| Expr::Extract { field: ast::DateTimeField::Day, syntax: ast::ExtractSyntax::From, expr: Box::new(x) });
+                settle(&mut calls).map_err(|e| e.to_string())
+            };
+            assert_eq!(settled(DEEPEST.0 / CALL), Ok(()));
+            assert!(settled(DEEPEST.0 / CALL + 1).is_err_and(|e| e.contains("more than 400 calls deep")));
             // (one chain at the end of another: the two add up)
             assert_eq!(refused(&format!("SELECT f({}) FROM t", many(1500, |_| "x".into(), " + ")).replace("f(x", &format!("f(({})", many(1500, |_| "y".into(), " + ")))).as_deref(), Some("54001"));
             assert_eq!(refused(&many(3000, |i| format!("SELECT {i}"), " EXCEPT ")).as_deref(), Some("54001"));

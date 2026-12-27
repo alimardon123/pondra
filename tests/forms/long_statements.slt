@@ -75,3 +75,38 @@ DROP TABLE long_t
 # A statement whose parentheses nest deeper than the parser reads is right SQL: 54001, as Postgres says past its own depth.
 statement error 54001 parentheses, CASEs or subqueries nest deeper
 EXECUTE IMMEDIATE (SELECT 'SELECT ' || repeat('(', 400) || '1' || repeat(')', 400))
+
+# What the front writes for a statement may nest deeper than what it read: `^` and JSON's operators run as calls, one in another, and a
+# function's body stands in the call of another. Too deep for the planner's stack is 54001, not the end of the node
+statement error 54001 nests more than
+EXECUTE IMMEDIATE (SELECT 'SELECT 2' || repeat(' ^ 1', 1500))
+
+statement error 54001 nests more than
+EXECUTE IMMEDIATE (SELECT 'SELECT ''{}''::JSONB' || repeat(' -> ''a''', 1500))
+
+statement error 54001 nests more than
+EXECUTE IMMEDIATE (SELECT 'SELECT now()' || repeat(' AT TIME ZONE ''UTC''', 990))
+
+statement ok
+EXECUTE IMMEDIATE (SELECT 'CREATE FUNCTION abs_40(x INT) RETURNS INT LANGUAGE sql AS $$ ' || repeat('abs(', 40) || 'x' || repeat(')', 40) || ' $$')
+
+query I
+SELECT abs_40(abs_40(-7))
+----
+7
+
+statement error 54001 nests more than
+EXECUTE IMMEDIATE (SELECT 'SELECT ' || repeat('abs_40(', 15) || '1' || repeat(')', 15))
+
+statement ok
+DROP FUNCTION abs_40
+
+# A coalesce in a coalesce says its values once: each level said the ones inside it twice, and 30 of them took the node's memory
+query I
+EXECUTE IMMEDIATE (SELECT 'SELECT ' || repeat('coalesce(', 40) || 'x' || repeat(', 2)', 40) || ' FROM (VALUES (1), (NULL)) AS t(x) ORDER BY 1')
+----
+1
+2
+
+statement error 54000 over 100000 expressions
+EXECUTE IMMEDIATE (SELECT 'SELECT ' || repeat('coalesce(abs(', 22) || 'x' || repeat('), 2)', 22) || ' FROM (VALUES (1), (NULL)) AS t(x)')

@@ -6,9 +6,9 @@
 //! A comparison with a number, a date or a time is DataFusion's own, but with a DECIMAL that can't hold the number the text
 //! writes (`finer`); with an INET's it is `column_sql::Compared`'s, and with a bytea's `pg_bytea::beside`'s.
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, IntervalUnit};
-use datafusion::common::tree_node::Transformed;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, Result, ScalarValue};
-use datafusion::logical_expr::expr::ScalarFunction;
+use datafusion::logical_expr::expr::{Case, ScalarFunction};
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr};
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion::logical_expr::{cast, ColumnarValue, Documentation, Expr, ExprSchemable, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
@@ -239,6 +239,7 @@ impl ScalarUDFImpl for Beside {
     }
     /// The function itself, now that its arguments are of one type: DataFusion's rules know their own `make_array`.
     fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
+        let args = if self.name() == "coalesce" { in_one(args)? } else { args };
         Ok(match self.inner.simplify(args, info)? {
             ExprSimplifyResult::Original(args) => ExprSimplifyResult::Simplified(self.inner.call(args)),
             simplified => simplified,
@@ -258,6 +259,31 @@ impl ScalarUDFImpl for Beside {
                 _ => Err(refusal),
             }
         })
+    }
+}
+
+/// The arguments of a `coalesce`, those of another that is one of them in its place: `coalesce(coalesce(a, b), c)` as
+/// `coalesce(a, b, c)`. It runs as a CASE that says each value twice (`WHEN a IS NOT NULL THEN a`), so what stood 20 deep in others
+/// was said a million times. One that still grows so, `coalesce(abs(coalesce(abs(…), 0)), 0)`, is refused before it takes the memory.
+fn in_one(args: Vec<Expr>) -> Result<Vec<Expr>> {
+    let another = |c: &Case| c.expr.is_none() && c.else_expr.is_some() && c.when_then_expr.iter().all(|(when, then)| matches!(&**when, Expr::IsNotNull(x) if x == then));
+    let mut each = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg {
+            Expr::Case(c) if another(&c) => each.extend(c.when_then_expr.into_iter().map(|(_, then)| *then).chain(c.else_expr.map(|e| *e))),
+            arg => each.push(arg),
+        }
+    }
+    let (most, mut n) = (crate::expander::LARGEST, 0);
+    for e in &each {
+        e.apply(|_| {
+            n += 1;
+            Ok(if n > most { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+        })?;
+    }
+    match n > most {
+        true => Err(crate::codes::refused("54000", format!("coalesce: written out, it is over {most} expressions (it says each value twice, as do those inside it); work the inner ones out in a WITH"))),
+        false => Ok(each),
     }
 }
 

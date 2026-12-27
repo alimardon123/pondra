@@ -265,10 +265,15 @@ struct Reader<'a> {
     text: &'a str,
     t: Vec<Tok>,
     i: usize,
+    /// How many blocks, loops and branches the statement at `i` stands in.
+    within: usize,
 }
 
+/// How deep a script's blocks may nest: each is read, and run, inside the one around it, and thousands took a node's stack.
+const DEEPEST: usize = 100;
+
 impl<'a> Reader<'a> {
-    fn new(text: &'a str) -> Self { Reader { text, t: tokens(text), i: 0 } }
+    fn new(text: &'a str) -> Self { Reader { text, t: tokens(text), i: 0, within: 0 } }
     fn word_at(&self, i: usize) -> Option<String> { self.t.get(i).filter(|x| x.k == K::Word).map(|x| self.text[x.at..x.end].to_ascii_lowercase()) }
     fn is(&self, w: &str) -> bool { self.word_at(self.i).as_deref() == Some(w) }
     fn eat(&mut self, w: &str) -> bool {
@@ -330,6 +335,13 @@ impl<'a> Reader<'a> {
     }
     /// Statements up to a word of `stop` where a statement starts (not taken), or the end.
     fn steps(&mut self, stop: &[&str]) -> Result<Steps> {
+        ensure!(self.within <= DEEPEST, crate::codes::coded("54001", format!("line {}: blocks, loops and branches nest more than {DEEPEST} deep", self.line(self.at()))));
+        self.within += 1;
+        let steps = self.steps_here(stop);
+        self.within -= 1;
+        steps
+    }
+    fn steps_here(&mut self, stop: &[&str]) -> Result<Steps> {
         let mut out = vec![];
         loop {
             while self.t.get(self.i).is_some_and(|x| x.k == K::Semi) {
@@ -1566,6 +1578,16 @@ AS BEGIN
   STEP tidy AFTER ALL ALWAYS AS DELETE FROM raw.orders WHERE day < $day - 30;
 END;
 "#;
+
+    /// Blocks in blocks to a set depth: past it they took the stack of the thread that read them, and with it the node.
+    #[test]
+    fn blocks_nest_to_a_set_depth() {
+        let nested = |n: usize| Reader::new(&format!("{}SELECT 1; {}", "IF true THEN ".repeat(n), "END IF; ".repeat(n))).steps(&[]).map(|steps| steps.len());
+        assert_eq!(nested(DEEPEST).unwrap(), 1);
+        for n in [DEEPEST + 1, 50_000] {
+            assert_eq!(crate::codes::of(&nested(n).unwrap_err()), "54001", "{n}");
+        }
+    }
 
     #[test]
     fn blocks_are_one_statement() {
