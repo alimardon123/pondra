@@ -67,7 +67,7 @@ fn read(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError
 }
 
 /// Whether the token at `i` is UNPIVOT, or `pivots`, PIVOT; DuckDB's other names for them are PIVOT_LONGER and PIVOT_WIDER.
-fn is(r: &Rest, i: usize, pivots: bool) -> bool {
+fn begins(r: &Rest, i: usize, pivots: bool) -> bool {
     match pivots {
         true => r.is(i, Keyword::PIVOT) || r.named(i, "pivot_wider"),
         false => r.is(i, Keyword::UNPIVOT) || r.named(i, "pivot_longer"),
@@ -76,14 +76,14 @@ fn is(r: &Rest, i: usize, pivots: bool) -> bool {
 
 /// Whether the token at `i` begins a PIVOT or an UNPIVOT that is a query: it stands where one may, and a table follows.
 fn is_query(r: &Rest, solid: &[Solid], i: usize) -> bool {
-    if !is(r, i, true) && !is(r, i, false) {
+    if !begins(r, i, true) && !begins(r, i, false) {
         return false;
     }
     // (a column of that name in brackets, `(pivot IS NULL)`)
-    const GO_ON: [Keyword; 12] = [
-        Keyword::IS, Keyword::ISNULL, Keyword::NOTNULL, Keyword::NOT, Keyword::IN, Keyword::BETWEEN, Keyword::LIKE, Keyword::ILIKE, Keyword::SIMILAR, Keyword::AND, Keyword::OR, Keyword::COLLATE,
+    const GO_ON: [Keyword; 11] = [
+        Keyword::IS, Keyword::NOTNULL, Keyword::NOT, Keyword::IN, Keyword::BETWEEN, Keyword::LIKE, Keyword::ILIKE, Keyword::SIMILAR, Keyword::AND, Keyword::OR, Keyword::COLLATE,
     ];
-    if GO_ON.iter().any(|&k| r.is(i + 1, k)) {
+    if r.named(i + 1, "isnull") || GO_ON.iter().any(|&k| r.is(i + 1, k)) {
         return false;
     }
     let table = match r.token(i + 1) {
@@ -142,7 +142,7 @@ fn as_factor(r: &Rest, i: usize) -> Result<Splice, String> {
     };
     let on = r.is(clauses, Keyword::ON).then_some(clauses + 1);
 
-    if is(r, i, false) {
+    if begins(r, i, false) {
         let Some(on) = on else { return Err("UNPIVOT: ON names the columns (UNPIVOT orders ON qty, amount INTO NAME field VALUE value)".into()) };
         let into = first(on, &[&[Keyword::INTO]]).filter(|&k| k < tail);
         let named = into.is_none_or(|k| r.named(k + 1, "name") && r.named(k + 3, "value") && k + 4 < tail);
