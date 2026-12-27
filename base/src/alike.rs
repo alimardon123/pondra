@@ -22,18 +22,29 @@ pub enum Said<'a> {
 /// `sql`'s words one after another, without its comments and the space between them.
 pub fn words(sql: &str) -> Vec<Said<'_>> {
     let mut out = Vec::with_capacity(sql.len() / 4);
+    let mut quoted = 0..0; // (the last quoted one)
     stretches(sql, |s, r| match s {
         Stretch::Comment => {}
         Stretch::Code => in_code(&sql[r], &mut out),
-        Stretch::Quoted if sql[r.clone()].starts_with(['"', '`']) => out.push(Said::Named(&sql[r])),
         Stretch::Quoted => {
-            // (its prefix, right before it, is code to `stretches`)
+            let (b, one) = (sql.as_bytes(), !quoted.is_empty() && quoted.end == r.start);
+            let more = one && b[quoted.start] == b[r.start] && b[r.start] != b'$';
+            if more {
+                out.pop(); // (a quote doubled in one, `'it''s'`, is two stretches side by side)
+                quoted.end = r.end;
+            } else {
+                quoted = r;
+            }
+            let named = sql[quoted.clone()].starts_with(['"', '`']);
+            // (a string's prefix, right before it, is code to `stretches`)
+            let before = &sql[..quoted.start];
             match out.as_slice() {
-                [.., Said::Word("U" | "u"), Said::Sign('&')] if sql[..r.start].ends_with("U&") || sql[..r.start].ends_with("u&") => out.truncate(out.len() - 2),
-                [.., Said::Word(w)] if w.len() == 1 && sql[..r.start].ends_with(w) => out.truncate(out.len() - 1),
+                _ if named || more => {}
+                [.., Said::Word("U" | "u"), Said::Sign('&')] if before.ends_with("U&") || before.ends_with("u&") => out.truncate(out.len() - 2),
+                [.., Said::Word("e" | "E" | "n" | "N" | "b" | "B" | "x" | "X" | "r" | "R")] if before.ends_with(|c: char| c.is_ascii_alphabetic()) => out.truncate(out.len() - 1),
                 _ => {}
             }
-            out.push(Said::Text(&sql[r]));
+            out.push(if named { Said::Named(&sql[quoted.clone()]) } else { Said::Text(&sql[quoted.clone()]) });
         }
     });
     out
@@ -50,10 +61,23 @@ fn in_code<'a>(code: &'a str, out: &mut Vec<Said<'a>>) {
         let digit = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
         let next = match c {
             _ if c.is_ascii_whitespace() => at + 1,
-            b'0'..=b'9' | b'.' | b'$' if digit(at + usize::from(!c.is_ascii_digit())) || (c == b'$' && b.get(at + 1).is_some_and(|c| named(*c))) => {
-                // (its exponent's sign too: `1.5e-3`)
-                let signed = |i: usize| matches!(b[i], b'-' | b'+') && matches!(b[i - 1], b'e' | b'E') && digit(i + 1) && !code[at..].starts_with("0x");
-                let next = end(at + 1, &|i| named(b[i]) || b[i] == b'.' || signed(i));
+            b'$' if b.get(at + 1).is_some_and(|c| named(*c)) => {
+                let next = end(at + 1, &|i| named(b[i]));
+                out.push(Said::Number(&code[at..next]));
+                next
+            }
+            b'0'..=b'9' | b'.' if digit(at + usize::from(c == b'.')) => {
+                let next = match b.get(at + 1) {
+                    Some(b'x' | b'X') if c == b'0' => end(at + 2, &|i| b[i].is_ascii_hexdigit()),
+                    _ => {
+                        // (`1_000.5`, and an exponent with its sign: `1.5e-3`. What else follows is a word, as in `1a`)
+                        let digits = |from: usize| end(from, &|i| digit(i) || b[i] == b'_' && digit(i + 1));
+                        let whole = digits(at);
+                        let part = if b.get(whole) == Some(&b'.') { digits(whole + 1) } else { whole };
+                        let power = part + 1 + usize::from(matches!(b.get(part + 1), Some(b'-' | b'+')));
+                        if matches!(b.get(part), Some(b'e' | b'E')) && digit(power) { digits(power) } else { part }
+                    }
+                };
                 out.push(Said::Number(&code[at..next]));
                 next
             }
@@ -135,11 +159,14 @@ mod tests {
     /// Read by hand, a statement has the words that the tokenizer reads in it: over the repository's SQL.
     #[test]
     fn the_words_read_by_hand_are_the_tokenizers() {
+        // (left out: MySQL's hint, code to the tokenizer alone, `stretches`; a few signs, of a word or not; and what only one of the two
+        // takes for a number's end: `1_000`, `0X1F`, `1L`, or for a string: `r"a"`)
+        let own = regex::Regex::new(r#"/\*!|[^\x00-\x7F]|[#@]|\$(?:\W|$)|\d_\d|0X|\d[LYS]\b|[rRbB]"|[qQ]'"#).expect("a regex");
         let mut read = 0;
-        for sql in crate::passes::tests::corpus() {
+        for sql in crate::passes::tests::corpus().iter().map(|s| s.replace("!=", "<>")) {
             let Some(tokens) = crate::text::tokens(&sql) else { continue };
-            if sql.contains("/*!") {
-                continue; // (MySQL's hint is code to the tokenizer alone: `stretches`)
+            if own.is_match(&sql) {
+                continue;
             }
             read += 1;
             let said = |by: &mut dyn Iterator<Item = (char, String)>| -> Vec<(char, String)> {
@@ -171,7 +198,7 @@ mod tests {
             }));
             assert_eq!(ours, theirs, "{sql}");
         }
-        assert!(read > 5000, "{read}");
+        assert!(read > 20_000, "{read}");
     }
 
     #[test]
