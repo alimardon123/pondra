@@ -33,6 +33,11 @@ impl Ask {
     }
 }
 
+/// The values an `Ask::Values` may find, and so the columns a pivot may make: past them, a statement is more likely a slip than meant.
+pub(crate) const VALUES: usize = 10_000;
+
+/// A column that an ask found, or one of a query's values (`Ask::Values`): its text is the `name`, and its `sql_type` what it is
+/// compared in, where that isn't its own type.
 #[derive(Clone, Debug)]
 pub(crate) struct Column {
     pub table: Option<String>,
@@ -353,12 +358,21 @@ async fn answered<H: crate::front::Host + ?Sized>(host: &H, sql: &str, values: b
         };
         return Ok(df.schema().iter().map(|(q, f)| Column { table: q.map(|q| q.table().to_string()), name: f.name().clone(), numeric: f.data_type().is_numeric(), sql_type: crate::type_names::name(f.data_type()), nullable: f.is_nullable(), fields: fields(f.data_type()) }).collect());
     }
+    // (each as its `::VARCHAR`, the text that names its column; one of a type whose text isn't read back as it, a list say, is told
+    // by that text, `sql_type`)
+    use datafusion::arrow::datatypes::DataType;
+    let field = df.schema().field(0).clone();
+    let of = field.data_type();
+    let by_text = of.is_nested() || crate::engine::bytes(of) || matches!(of, DataType::Interval(_) | DataType::Duration(_));
+    let text = datafusion::logical_expr::cast(datafusion::logical_expr::ident(field.name()), DataType::Utf8).alias("value");
+    let df = if of.is_string() { df } else { df.select(vec![text])? };
     let mut out = Vec::new();
     for b in host.collect(df).await? {
-        let col = datafusion::arrow::compute::cast(b.column(0), &datafusion::arrow::datatypes::DataType::Utf8)?;
+        let col = datafusion::arrow::compute::cast(b.column(0), &DataType::Utf8)?;
         let col = col.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().context("a pivot's values as text")?;
-        out.extend(col.iter().flatten().map(|v| Column { table: None, name: v.to_string(), numeric: false, sql_type: String::new(), nullable: true, fields: Vec::new() }));
-        ensure!(out.len() <= 1000, "PIVOT: more than 1,000 values; name them with IN (…)");
+        let sql_type = || if by_text { "VARCHAR".to_string() } else { String::new() };
+        out.extend(col.iter().flatten().map(|v| Column { table: None, name: v.to_string(), numeric: false, sql_type: sql_type(), nullable: true, fields: Vec::new() }));
+        ensure!(out.len() <= VALUES, crate::codes::coded("54011", format!("PIVOT makes more than {VALUES} columns: name the values with IN (…)")));
     }
     Ok(out)
 }

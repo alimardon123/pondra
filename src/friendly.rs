@@ -33,7 +33,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::ast::*;
 use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect};
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
-use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan};
+use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use datafusion::sql::sqlparser::keywords::Keyword;
 use pondra_base::dialect::{spliced, Piece, Rest, Splice};
 use regex::Regex;
@@ -558,7 +558,7 @@ const ALIASED: &str = r#"(?:delete\s+from|update)\s+(?:"[^"]*"|[\w.])+\s+(as\s+)
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\binterval\s*\(|\b(?:quarters|decades|centuries|millennia)\b|\^|\d_\d|[\w)\]"'$]\s*#[^>\-]|\w@>|\w#[>\-]|@\(|\bu&'|'[ \t\r]*(?:--[^\n]*)?\n(?:\s|--[^\n]*\n)*'|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[^\W\d]\w*)\s*:[^:=]"#));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\binterval\s*\(|\b(?:quarters|decades|centuries|millennia)\b|\^|\d_\d|\bu&'|'[ \t\r]*(?:--[^\n]*)?\n(?:\s|--[^\n]*\n)*'|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[^\W\d]\w*)\s*:[^:=]"#));
     // (a radix number whole, its digits to a word's end: a uuid's `'0b4e…'` is none, and was tokenized for it, 12-15)
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
@@ -566,7 +566,7 @@ pub fn text(sql: &str) -> Result<Cow<'_, str>> {
     let mut s = sql.to_string();
     // (each pass reads the text as the passes before it left it, tokenized again only after one of them changed it: a
     // `top` that is only a word in a string costs one tokenize, audit 11-02 L13)
-    let passes = [prefix_aliases, carets, digit_groups, radix_numbers, units, strings, glued];
+    let passes = [prefix_aliases, carets, digit_groups, radix_numbers, units, strings];
     let mut next = 0;
     while next < passes.len() {
         let Some(t) = Tokens::of(&s) else { break };
@@ -1249,67 +1249,39 @@ fn radix_numbers(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
 
 /// The standard's string over several lines, `'to be ' ⏎ 'continued'` (a `-- …` may stand between): one string, as Postgres
 /// and DuckDB read it, where the parser read the second as the first one's name. The second goes on as the first began, so an
-/// `E'…'` keeps its escapes. And Postgres's `U&'d\0061ta'`, a string by its characters' numbers, as the string it is.
+/// `E'…'` keeps its escapes and an `X'…'` its digits. And Postgres's `U&'d\0061ta'`, a string by its characters' numbers, as
+/// the string it is.
 fn strings(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
     use datafusion::sql::sqlparser::tokenizer::Whitespace;
-    let mut edits = Vec::new();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut before = None; // (the string that the tokens since only go on from, and whether a line ended since)
+    let mut numbered = false; // (whether that is a `U&'…'`: the last edit, and what goes on from it)
     for (i, token) in t.toks.iter().enumerate() {
         match token {
             Token::Whitespace(Whitespace::Space | Whitespace::Tab) => {}
             Token::Whitespace(Whitespace::Newline | Whitespace::SingleLineComment { .. }) => before = before.map(|(end, _)| (end, true)),
             Token::SingleQuotedString(_) if t.sql[t.start[i]..].starts_with('\'') => {
-                if let Some((end, true)) = before {
-                    edits.push((end - 1, t.start[i] + 1, String::new()));
+                match (before, edits.last_mut()) {
+                    (Some((_, true)), Some((_, end, all))) if numbered => {
+                        let more = Tokenizer::new(&GenericDialect {}, &format!("U&{}", &t.sql[t.start[i]..t.end(i)])).tokenize();
+                        if let Some(Token::UnicodeStringLiteral(s)) = more.ok().as_deref().and_then(<[Token]>::first) {
+                            all.pop(); // (its closing quote)
+                            (*end, *all) = (t.end(i), format!("{all}{}", &quote(s)[1..]));
+                        }
+                    }
+                    (Some((end, true)), _) => edits.push((end - 1, t.start[i] + 1, String::new())),
+                    _ => numbered = false,
                 }
                 before = Some((t.end(i), false));
             }
-            Token::EscapedStringLiteral(_) | Token::NationalStringLiteral(_) => before = Some((t.end(i), false)),
+            Token::EscapedStringLiteral(_) | Token::NationalStringLiteral(_) => (before, numbered) = (Some((t.end(i), false)), false),
+            Token::HexStringLiteral(_) if t.sql[..t.end(i)].ends_with('\'') => (before, numbered) = (Some((t.end(i), false)), false),
             Token::UnicodeStringLiteral(s) => {
                 edits.push((t.start[i], t.end(i), quote(s)));
-                before = None;
+                (before, numbered) = (Some((t.end(i), false)), true);
             }
             _ => before = None,
         }
-    }
-    Ok(edits)
-}
-
-/// Postgres's operators written with no blank beside a name: the tokenizer lets a name hold a `#` or an `@`, so it read
-/// `tags@>'{a}'` as `tags@` and then `>`, `doc#>>'{a,b}'` as `doc#`, and `5 #3` as 5 named `#3`. A name that ends in the
-/// first sign of `@>`, `#>`, `#>>` or `#-` ends before it; a `#` after a value and before another is XOR (after a word such
-/// as SELECT or a comma, DuckDB's `#1` stays the column at that place), and `@(x)` is an absolute value.
-fn glued(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
-    let mut edits = Vec::new();
-    let mut value = false; // (whether what stands before the token is a value)
-    for (i, token) in t.toks.iter().enumerate() {
-        let Token::Word(w) = token else {
-            value = match token {
-                Token::Whitespace(_) => value,
-                Token::RParen | Token::RBracket | Token::Number(..) | Token::Placeholder(_) => true,
-                _ => false,
-            };
-            continue;
-        };
-        let (start, end) = (t.start[i], t.end(i));
-        let next = || t.sql[end..].as_bytes();
-        match &t.sql[start..end] {
-            _ if w.quote_style.is_some() => {}
-            name if name.starts_with("@(") => edits.push((start, start + 1, "@ ".into())),
-            name if name.starts_with('#') => {
-                if value {
-                    edits.push((start, end, name.replace('#', " # ")));
-                }
-            }
-            name if name.ends_with('@') && next().starts_with(b">") => edits.push((end - 1, end - 1, " ".into())),
-            name if name.ends_with('#') && (next().starts_with(b">") || next().starts_with(b"-")) => {
-                edits.push((start, end, format!("{} #", name[..name.len() - 1].replace('#', " # "))));
-            }
-            name if name.ends_with('#') && !next().starts_with(b"(") => {} // (Oracle's `emp#`, a name)
-            name if name.contains('#') => edits.push((start, end, name.replace('#', " # "))),
-            _ => {}
-        }
-        value = w.quote_style.is_some() || w.keyword == Keyword::NoKeyword;
     }
     Ok(edits)
 }
@@ -1964,6 +1936,7 @@ async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Statemen
     // of its own; done here, not in the visitor, which doesn't reach a view's query)
     for s in stmts.iter_mut() {
         if let Statement::CreateView(CreateView { materialized: true, query, .. }) = s {
+            pivots::kept(query)?;
             unparen(query);
         }
         names_twice(s)?; // (a name given twice: refused where it is read, before `distinct_aliases` names the later one)
@@ -6534,9 +6507,9 @@ mod tests {
     }
 
     /// DuckDB's digit groups and GLOB's pattern as a regex (TABLESAMPLE n% is the hook `friendly.spelled`'s: `built_tests::dialect`).
-    /// A string over several lines is one string, and an operator written with no blank beside a name is that operator.
+    /// A string over several lines is one string.
     #[test]
-    fn strings_over_lines_and_glued_operators() {
+    fn strings_over_lines() {
         for (sql, want) in [
             ("SELECT 'to be '\n  'continued'", "SELECT 'to be continued'"),
             ("SELECT 'a' -- it's one\r\n\t'b'\n'' \n 'c''d', 'e' 'f'", "SELECT 'abc''d', 'e' 'f'"),
@@ -6544,10 +6517,7 @@ mod tests {
             ("SELECT 'a' /* no */ \n 'b'", "SELECT 'a' /* no */ \n 'b'"),
             ("SELECT 'a',\n'b'", "SELECT 'a',\n'b'"),
             (r"SELECT U&'d\0061t''a'", "SELECT 'dat''a'"),
-            ("SELECT tags@>'{a}', t.\"T\"@>x, doc#>'{a}', doc#>>'{a,b}', doc#-'{a}'", "SELECT tags @>'{a}', t.\"T\"@>x, doc #>'{a}', doc #>>'{a,b}', doc #-'{a}'"),
-            ("SELECT 5 #3, a#b, t.a #(b), (a)#(b), a#2|1, @(-5)", "SELECT 5  # 3, a # b, t.a  # (b), (a) # (b), a # 2|1, @ (-5)"),
-            ("SELECT #1, emp# FROM t ORDER BY #2", "SELECT #1, emp# FROM t ORDER BY #2"),
-            ("SELECT '#1 a#b' AS \"x#y\"", "SELECT '#1 a#b' AS \"x#y\""),
+            ("SELECT U&'d\\0061'\n'\\0074''a' -- so\n 'b', X'0F'\n'1A', 0x1F\n'a'", "SELECT 'dat''ab', X'0F1A', 31\n'a'"),
         ] {
             assert_eq!(text(sql).unwrap(), want, "{sql}");
         }

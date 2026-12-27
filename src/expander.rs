@@ -721,6 +721,15 @@ fn totalling(e: &Expr) -> Option<Expr> {
     found.then_some(e)
 }
 
+/// Whether `f` is itself a total, by the engine's name or one the front writes as one (`count_if(x)`), whatever its arguments hold.
+pub(crate) fn totals(f: &ast::Function) -> bool {
+    let of = |f: &ast::Function| crate::engine::own_aggregate(&crate::text::object(&f.name));
+    of(f) || {
+        let within = crate::walk::visit_expressions(&f.args, |e| if matches!(e, Expr::Function(f) if of(f)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) });
+        within.is_continue() && totalling(&Expr::Function(f.clone())).is_some()
+    }
+}
+
 /// A body's statement without the `;` that may end it.
 pub(crate) fn query_text(body: &str) -> &str { body.trim().trim_end_matches(';').trim_end() }
 
@@ -1193,6 +1202,10 @@ impl VisitorMut for Expander<'_> {
             FunctionArguments::List(l) => l.args.clone(),
             _ => vec![],
         };
+        let window = match crate::dropped_clauses::of_users(&name, f, r.language.is_empty()) {
+            Ok(w) => w,
+            Err(e) => return ControlFlow::Break(e),
+        };
         if r.python() {
             return match self.whole(&name, r, &args) {
                 Ok((n, args)) => {
@@ -1204,6 +1217,10 @@ impl VisitorMut for Expander<'_> {
             };
         }
         let expanded = scalar_body(&r.body).and_then(|body| self.call(&name, r, &args, body)).and_then(|(e, args)| {
+            let e = match &window {
+                Some(w) => crate::dropped_clauses::over(&name, f, e, w)?,
+                None => e,
+            };
             let e = match &r.returns {
                 Some(t) => cast(e, t)?,
                 None => e,

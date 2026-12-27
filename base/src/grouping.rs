@@ -18,9 +18,12 @@
 //!   too, where `x ~ '^' || y` is a text, which no condition takes.) Spark SQL has ranks of its own (`spark`), kept in parentheses for Pondra to read (`spelled`).
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, VisitorMut};
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
+use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::Parser;
+use datafusion::sql::sqlparser::tokenizer::Token;
 use std::borrow::Cow;
 use std::ops::ControlFlow;
+use std::sync::LazyLock;
 
 /// Postgres's rank of `Op`: the JSON operators and `||` share it, and it is left-associative.
 const OP: u8 = 70;
@@ -29,17 +32,82 @@ const OP: u8 = 70;
 /// `jsonb_exists(doc, 'a')`, and `a IS DISTINCT FROM b OR c` as `(a IS DISTINCT FROM b) OR c`. Text that needs none of
 /// it (and any text neither dialect reads) comes back borrowed, as it was.
 pub fn text(sql: &str) -> Cow<'_, str> {
+    let sql = apart(sql);
+    match grouped(&sql) {
+        Some(grouped) => Cow::Owned(grouped),
+        None => sql,
+    }
+}
+
+/// `text`'s own, of a text whose operators stand apart from its names.
+fn grouped(sql: &str) -> Option<String> {
     if !wanted(sql) || (!marked(sql) && !wanted(crate::text::shape(sql).as_str())) {
-        return Cow::Borrowed(sql);
+        return None;
     }
     // (the statement's own parse, kept in its context: the front and the engine take it, or the regrouped text's, again)
-    let grouped = match crate::parsed::generic(sql) {
+    match crate::parsed::generic(sql) {
         Ok(stmts) => regrouped(stmts),
         // (the generic dialect reads `?` as a placeholder, so text with one is read as Postgres's dialect reads it)
         Err(_) if sql.contains('?') => questions(sql),
         Err(_) => None,
-    };
-    grouped.map_or(Cow::Borrowed(sql), Cow::Owned)
+    }
+}
+
+/// Postgres's operators written with no blank beside a name: the tokenizer lets a name hold a `#` or an `@`, so it read
+/// `tags@>'{a}'` as `tags@` and then `>`, `doc#>>'{a,b}'` as `doc#`, and `5 #3` as 5 named `#3`. A name that ends in the
+/// first sign of `@>`, `#>`, `#>>` or `#-` ends before it, but where a number follows (`emp#>0`: no path, so Oracle's name `emp#`);
+/// a `#` after a value and before another is XOR (after a word such as SELECT or a comma, DuckDB's `#1` stays the column at that
+/// place), and `@(x)` is an absolute value.
+pub fn apart(sql: &str) -> Cow<'_, str> {
+    static LOOK: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r#"[\w)\]"'$]\s*#[^>\-]|\w@>|\w#[>\-]|@\("#));
+    /// The words that something of its own follows: any other is a value's end (`year #3`, `5::int #3`, `CASE … END #3`).
+    const OPEN: [Keyword; 52] = [
+        Keyword::SELECT, Keyword::DISTINCT, Keyword::ALL, Keyword::TOP, Keyword::BY, Keyword::WHERE, Keyword::HAVING, Keyword::QUALIFY, Keyword::ON, Keyword::USING, Keyword::AND, Keyword::OR, Keyword::XOR,
+        Keyword::NOT, Keyword::CASE, Keyword::WHEN, Keyword::THEN, Keyword::ELSE, Keyword::IN, Keyword::IS, Keyword::LIKE, Keyword::ILIKE, Keyword::RLIKE, Keyword::REGEXP, Keyword::TO, Keyword::ESCAPE,
+        Keyword::BETWEEN, Keyword::ANY, Keyword::SOME, Keyword::DIV, Keyword::INTERVAL, Keyword::RETURNING, Keyword::SET, Keyword::LIMIT, Keyword::OFFSET, Keyword::VALUES, Keyword::AS, Keyword::WITH,
+        Keyword::RECURSIVE, Keyword::FROM, Keyword::JOIN, Keyword::LATERAL, Keyword::INTO, Keyword::UPDATE, Keyword::TABLE, Keyword::VIEW, Keyword::EXISTS, Keyword::FOR, Keyword::CALL, Keyword::TRUNCATE,
+        Keyword::DESCRIBE, Keyword::SHOW,
+    ];
+    if !(sql.contains('#') || sql.contains('@')) || !LOOK.is_match(sql) {
+        return Cow::Borrowed(sql);
+    }
+    let Some(t) = crate::text::tokens(sql) else { return Cow::Borrowed(sql) };
+    let mut edits = Vec::new();
+    let mut value = false; // (whether what stands before the token is a value)
+    for (i, token) in t.toks.iter().enumerate() {
+        let Token::Word(w) = token else {
+            value = match token {
+                Token::Whitespace(_) => value,
+                Token::RParen | Token::RBracket | Token::Number(..) | Token::Placeholder(_) => true,
+                Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::UnicodeStringLiteral(_) | Token::NationalStringLiteral(_) | Token::HexStringLiteral(_) => true,
+                _ => false,
+            };
+            continue;
+        };
+        let (start, end) = (t.start[i], t.end[i]);
+        let next = || sql[end..].as_bytes();
+        match &sql[start..end] {
+            _ if w.quote_style.is_some() => {}
+            name if name.starts_with("@(") => edits.push((start, start + 1, "@ ".into())),
+            name if name.starts_with('#') => {
+                if value {
+                    edits.push((start, end, name.replace('#', " # ")));
+                }
+            }
+            name if name.ends_with('@') && next().starts_with(b">") => edits.push((end - 1, end - 1, " ".into())),
+            name if name.ends_with('#') && matches!(next(), [b'>' | b'-', c, ..] if !c.is_ascii_digit()) => {
+                edits.push((start, end, format!("{} #", name[..name.len() - 1].replace('#', " # "))));
+            }
+            name if name.ends_with('#') && !next().starts_with(b"(") => {} // (Oracle's `emp#`, a name)
+            name if name.contains('#') => edits.push((start, end, name.replace('#', " # "))),
+            _ => {}
+        }
+        value = w.quote_style.is_some() || !OPEN.contains(&w.keyword);
+    }
+    match edits.is_empty() {
+        true => Cow::Borrowed(sql),
+        false => crate::text::spliced(sql, edits).map_or(Cow::Borrowed(sql), Cow::Owned),
+    }
 }
 
 /// One expression (a CHECK, an expectation, a SQL function's body) grouped as `text` groups a statement's: read as the
@@ -759,6 +827,23 @@ mod tests {
     use super::*;
 
     fn grouped(sql: &str) -> String { text(sql).into_owned() }
+
+    /// An operator written with no blank beside a name is that operator, and grouped as one.
+    #[test]
+    fn operators_glued_to_names_stand_apart() {
+        for (sql, want) in [
+            ("SELECT tags@>'{a}', t.\"T\"@>x, doc#>'{a}', doc#>>'{a,b}', doc#-'{a}'", "SELECT tags @>'{a}', t.\"T\"@>x, doc #>'{a}', doc #>>'{a,b}', doc #-'{a}'"),
+            ("SELECT 5 #3, a#b, t.a #(b), (a)#(b), a#2|1, @(-5)", "SELECT 5  # 3, a # b, t.a  # (b), (a) # (b), a # 2|1, @ (-5)"),
+            ("SELECT #1, emp# FROM t WHERE emp#>0 AND emp#-1 = 2 ORDER BY #2", "SELECT #1, emp# FROM t WHERE emp#>0 AND emp#-1 = 2 ORDER BY #2"),
+            ("SELECT 5::int #3, '5' #3, CASE WHEN a THEN #1 END #3, year #b, t.value #3", "SELECT 5::int  # 3, '5'  # 3, CASE WHEN a THEN #1 END  # 3, year  # b, t.value  # 3"),
+            ("SELECT DISTINCT #1 FROM t GROUP BY #1 HAVING #1 > 2 AND #2", "SELECT DISTINCT #1 FROM t GROUP BY #1 HAVING #1 > 2 AND #2"),
+            ("SELECT '#1 a#b' AS \"x#y\"", "SELECT '#1 a#b' AS \"x#y\""),
+        ] {
+            assert_eq!(apart(sql), want, "{sql}");
+        }
+        assert_eq!(grouped("SELECT j#>'{a}'->'b', j#>>'{a}' || 'x' FROM t"), grouped("SELECT j #> '{a}' -> 'b', j #>> '{a}' || 'x' FROM t"));
+        assert_ne!(grouped("SELECT j#>'{a}'->'b'"), "SELECT j#>'{a}'->'b'");
+    }
 
     #[test]
     fn text_groups_right_side_operators_as_postgres_does() {

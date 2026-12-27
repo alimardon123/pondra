@@ -21,14 +21,11 @@ const BY: &str = "pondra_pivot_by";
 const OF: &str = "pondra_pivot_of";
 const TOTAL: &str = "pondra_pivot_total";
 
-/// The columns a pivot may make: past it, a statement is more likely a slip than meant.
-const MOST: usize = 10_000;
-
 pub(super) fn pass() -> Pass {
     Pass {
         name: "friendly.pivot",
         order: 30,
-        words: vec!["pivot", "unpivot"],
+        words: vec!["pivot", "unpivot", "pivot_wider", "pivot_longer"],
         marks: vec![],
         literals: true,
         run: Run::Parse(Parse {
@@ -44,6 +41,8 @@ pub(super) fn pass() -> Pass {
                 "WITH p AS (PIVOT t ON g) SELECT * FROM p",
                 "CREATE TABLE p AS PIVOT t ON g USING sum(x)",
                 "SELECT * FROM t PIVOT (sum(x) FOR a IN (1, 2) b IN ('x' AS y) GROUP BY id) AS p",
+                "SELECT * FROM t PIVOT (sum(x) + 1 FOR a IN (1 one, 2 AS two))",
+                "PIVOT_WIDER t ON g",
             ],
             hook: Hook::Statement(read),
         }),
@@ -67,9 +66,24 @@ fn read(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError
     }
 }
 
+/// Whether the token at `i` is UNPIVOT, or `pivots`, PIVOT; DuckDB's other names for them are PIVOT_LONGER and PIVOT_WIDER.
+fn is(r: &Rest, i: usize, pivots: bool) -> bool {
+    match pivots {
+        true => r.is(i, Keyword::PIVOT) || r.named(i, "pivot_wider"),
+        false => r.is(i, Keyword::UNPIVOT) || r.named(i, "pivot_longer"),
+    }
+}
+
 /// Whether the token at `i` begins a PIVOT or an UNPIVOT that is a query: it stands where one may, and a table follows.
 fn is_query(r: &Rest, solid: &[Solid], i: usize) -> bool {
-    if !(r.is(i, Keyword::PIVOT) || r.is(i, Keyword::UNPIVOT)) {
+    if !is(r, i, true) && !is(r, i, false) {
+        return false;
+    }
+    // (a column of that name in brackets, `(pivot IS NULL)`)
+    const GO_ON: [Keyword; 12] = [
+        Keyword::IS, Keyword::ISNULL, Keyword::NOTNULL, Keyword::NOT, Keyword::IN, Keyword::BETWEEN, Keyword::LIKE, Keyword::ILIKE, Keyword::SIMILAR, Keyword::AND, Keyword::OR, Keyword::COLLATE,
+    ];
+    if GO_ON.iter().any(|&k| r.is(i + 1, k)) {
         return false;
     }
     let table = match r.token(i + 1) {
@@ -128,7 +142,7 @@ fn as_factor(r: &Rest, i: usize) -> Result<Splice, String> {
     };
     let on = r.is(clauses, Keyword::ON).then_some(clauses + 1);
 
-    if r.is(i, Keyword::UNPIVOT) {
+    if is(r, i, false) {
         let Some(on) = on else { return Err("UNPIVOT: ON names the columns (UNPIVOT orders ON qty, amount INTO NAME field VALUE value)".into()) };
         let into = first(on, &[&[Keyword::INTO]]).filter(|&k| k < tail);
         let named = into.is_none_or(|k| r.named(k + 1, "name") && r.named(k + 3, "value") && k + 4 < tail);
@@ -193,7 +207,21 @@ fn as_factor(r: &Rest, i: usize) -> Result<Splice, String> {
     out.push(text("SELECT * FROM"));
     table(&mut out);
     out.push(text("PIVOT ("));
-    for (n, (a, b)) in totals.unwrap_or_default().into_iter().enumerate() {
+    match totals {
+        Some(totals) => out.extend(totalled(r, totals)),
+        None => out.push(text("count(*)")),
+    }
+    out.push(text("FOR"));
+    out.extend(in_list(r, &turned, by)?);
+    out.push(text(")"));
+    Ok(r.splice(i, tail, out))
+}
+
+/// `totals`, a pivot's, each a call as the standard has it (`TOTAL`).
+fn totalled(r: &Rest, totals: Vec<(usize, usize)>) -> Vec<Piece> {
+    let text = |t: &str| Piece::Text(t.to_string());
+    let mut out = vec![];
+    for (n, (a, b)) in totals.into_iter().enumerate() {
         out.push(text(if n > 0 { "," } else { "" }));
         match past_call(r, a, b) {
             true => out.push(Piece::Same(a, b)),
@@ -203,13 +231,17 @@ fn as_factor(r: &Rest, i: usize) -> Result<Splice, String> {
             }
         }
     }
-    if using.is_none() {
-        out.push(text("count(*)"));
+    out
+}
+
+/// The alias of a value of an IN's list, `a..b`, and where the value ends: behind AS, or its last word (`'a' one`).
+fn alias(r: &Rest, a: usize, b: usize) -> Option<(usize, usize)> {
+    if let Some(k) = r.level(a).take_while(|&k| k < b).filter(|&k| r.is(k, Keyword::AS)).last() {
+        return Some((k, k + 1));
     }
-    out.push(text("FOR"));
-    out.extend(in_list(r, &turned, by)?);
-    out.push(text(")"));
-    Ok(r.splice(i, tail, out))
+    let valued = matches!(r.token(b.saturating_sub(2)), Token::Number(..) | Token::SingleQuotedString(_) | Token::RParen | Token::RBracket) || r.is(b.saturating_sub(2), Keyword::NULL);
+    let word = matches!(r.token(b - 1), Token::Word(_)) && !r.is(b - 1, Keyword::END) && !r.is(a, Keyword::INTERVAL); // (`INTERVAL 1 DAY`'s is its unit)
+    (b - a > 1 && valued && word).then_some((b - 1, b - 1))
 }
 
 /// Whether a total, `a..b`, is one call with no more than its FILTER, its WITHIN GROUP and its alias after it: the standard's.
@@ -222,8 +254,8 @@ fn past_call(r: &Rest, a: usize, b: usize) -> bool {
     k >= b || r.is(k, Keyword::AS) || k + 1 == b && matches!(r.token(k), Token::Word(_))
 }
 
-/// The standard's `PIVOT (… FOR a IN (…) b IN (…) GROUP BY g)` at `i`, which GenericDialect reads with one FOR alone, as one. None
-/// where it has one and no GROUP BY.
+/// The standard's `PIVOT (… FOR a IN (…) b IN (…) GROUP BY g)` at `i`, which GenericDialect reads with one FOR alone, as one, with
+/// totals that are calls and an AS before each alias. None where it is one that GenericDialect reads.
 fn in_one_for(r: &Rest, i: usize) -> Option<Result<Splice, String>> {
     if !r.is(i, Keyword::PIVOT) || *r.token(i + 1) != Token::LParen {
         return None;
@@ -238,10 +270,18 @@ fn in_one_for(r: &Rest, i: usize) -> Option<Result<Splice, String>> {
         k = end + 1 + r.is(end + 1, Keyword::FOR) as usize;
     }
     let by = (r.is(k, Keyword::GROUP) && r.is(k + 1, Keyword::BY)).then_some((k + 2, close));
-    if k < close && by.is_none() || turned.len() == 1 && by.is_none() {
+    let totals = items(r, i + 2, from - 1);
+    let bare = |s: &Said| s.values.is_some_and(|(a, b)| items(r, a, b).into_iter().any(|(a, b)| alias(r, a, b).is_some_and(|(end, name)| end == name)));
+    let read = totals.iter().all(|&(a, b)| past_call(r, a, b)) && !turned.iter().any(bare);
+    if k < close && by.is_none() || turned.len() == 1 && by.is_none() && read {
         return None;
     }
-    Some(in_list(r, &turned, by).map(|list| r.splice(from, close, list)))
+    Some(in_list(r, &turned, by).map(|list| {
+        let mut all = totalled(r, totals);
+        all.push(Piece::Text("FOR".into()));
+        all.extend(list);
+        r.splice(i + 2, close, all)
+    }))
 }
 
 /// `value`'s text in a row's, behind the values before it.
@@ -256,7 +296,7 @@ fn in_list(r: &Rest, turned: &[Said], by: Option<(usize, usize)>) -> Result<Vec<
     let text = |t: &str| Piece::Text(t.to_string());
     let of = |s: &Said| -> Result<Vec<Piece>, String> {
         let (a, b) = s.of;
-        let name = (a..b).all(|k| matches!(r.token(k), Token::Word(_) | Token::Period));
+        let name = (b - a) % 2 == 1 && (a..b).all(|k| if (k - a) % 2 == 0 { matches!(r.token(k), Token::Word(_)) } else { *r.token(k) == Token::Period });
         let row = *r.token(a) == Token::LParen && r.close_of(a) == Some(b - 1) && items(r, a + 1, b - 1).len() > 1;
         match s.values {
             // (`ON (a, b)`: the rows the data has, each by its text, `(NL, Amsterdam)`, as DuckDB makes its columns)
@@ -272,10 +312,24 @@ fn in_list(r: &Rest, turned: &[Said], by: Option<(usize, usize)>) -> Result<Vec<
             _ => Ok(vec![text(OF), text("("), Piece::Same(a, b), text(")")]),
         }
     };
+    // (`IN (ANY)`, and `IN (SELECT …)`, which the standard's one column takes)
+    let asks = |&(a, _): &(usize, usize)| r.is(a, Keyword::SELECT) || r.is(a, Keyword::WITH) || r.is(a, Keyword::ANY);
     if let ([one], None) = (turned, by) {
         let mut out = of(one)?;
         out.push(text("IN ("));
-        out.push(one.values.map_or(text("ANY"), |(a, b)| Piece::Same(a, b)));
+        match one.values {
+            None => out.push(text("ANY")),
+            Some((a, b)) if asks(&(a, b)) => out.push(Piece::Same(a, b)),
+            Some((a, b)) => {
+                for (n, (a, b)) in items(r, a, b).into_iter().enumerate() {
+                    out.push(text(if n > 0 { "," } else { "" }));
+                    match alias(r, a, b) {
+                        Some((end, name)) => out.extend([Piece::Same(a, end), text("AS"), Piece::Same(name, b)]),
+                        None => out.push(Piece::Same(a, b)),
+                    }
+                }
+            }
+        }
         out.push(text(")"));
         return Ok(out);
     }
@@ -290,13 +344,13 @@ fn in_list(r: &Rest, turned: &[Said], by: Option<(usize, usize)>) -> Result<Vec<
         out.extend([text(ON), text("(")]);
         // (`IN (ANY)`: the data's)
         let given = s.values.filter(|&(a, b)| !(r.is(a, Keyword::ANY) && a + 1 == b));
-        if given.is_some_and(|(a, _)| r.is(a, Keyword::SELECT) || r.is(a, Keyword::WITH) || r.is(a, Keyword::ANY)) {
+        if given.as_ref().is_some_and(asks) {
             return Err("PIVOT on several columns, or with a GROUP BY: IN (…) lists a column's values one by one, and with no IN they are those the data has".into());
         }
         for (n, (a, b)) in given.map(|(a, b)| items(r, a, b)).unwrap_or_default().into_iter().enumerate() {
             out.push(text(if n > 0 { "," } else { "" }));
-            match r.level(a).take_while(|&k| k < b).filter(|&k| r.is(k, Keyword::AS)).last() {
-                Some(k) => out.extend([text(AS), text("("), Piece::Same(a, k), text(","), Piece::Same(k + 1, b), text(")")]),
+            match alias(r, a, b) {
+                Some((end, name)) => out.extend([text(AS), text("("), Piece::Same(a, end), text(","), Piece::Same(name, b), text(")")]),
                 None => out.push(Piece::Same(a, b)),
             }
         }
@@ -332,6 +386,15 @@ fn unwrapped(e: &Expr, name: &str) -> Expr {
     }
 }
 
+/// A value of an IN's list: a bare name is its own text, `IN (north, south)`, as in DuckDB.
+fn valued(e: &Expr) -> Expr {
+    match e {
+        Expr::Identifier(name) => Expr::Value(Value::SingleQuotedString(name.value.clone()).into()),
+        Expr::Tuple(row) => Expr::Tuple(row.iter().map(valued).collect()),
+        e => e.clone(),
+    }
+}
+
 /// The name a value makes a column under: its alias, a text itself (a date's too), a row's values joined.
 fn label(value: &Expr, alias: Option<&Ident>) -> String {
     let text = |v: &Value| match v {
@@ -356,13 +419,13 @@ fn turns(value_column: &[Expr], source: &PivotValueSource) -> (Vec<Turn>, Option
     let PivotValueSource::List(list) = source else { return (vec![Turn { of: column(), values: None }], None) };
     let lists: Vec<Vec<&Expr>> = list.iter().filter_map(|v| given(&v.expr, ON)).collect();
     if lists.is_empty() {
-        let values = list.iter().map(|v| (v.expr.clone(), label(&v.expr, v.alias.as_ref()))).collect();
+        let values = list.iter().map(|v| (valued(&v.expr), v.alias.as_ref())).map(|(v, alias)| (label(&v, alias), v)).map(|(name, v)| (v, name)).collect();
         return (vec![Turn { of: column(), values: Some(values) }], None);
     }
     let named = |v: &Expr| match given(v, AS).as_deref() {
-        Some([v, Expr::Identifier(name)]) => ((*v).clone(), label(v, Some(name))),
-        Some([v, name]) => ((*v).clone(), label(name, None)),
-        _ => (v.clone(), label(v, None)),
+        Some([v, Expr::Identifier(name)]) => (valued(v), label(v, Some(name))),
+        Some([v, name]) => (valued(v), label(name, None)),
+        _ => (valued(v), label(&valued(v), None)),
     };
     let turned = value_column.iter().zip(lists).map(|(of, values)| Turn { of: unwrapped(of, OF), values: (!values.is_empty()).then(|| values.into_iter().map(named).collect()) });
     let by = list.iter().find_map(|v| given(&v.expr, BY)).map(|by| by.into_iter().cloned().collect());
@@ -385,13 +448,39 @@ pub(super) fn questions(t: &TableFactor) -> Vec<String> {
     asked.map(|of| format!("SELECT DISTINCT {of} FROM {} ORDER BY {order}", crate::text::print(&**table))).collect()
 }
 
-/// `of = value`: of a row, each of its columns.
+/// The rows of `of` that are `value`: of a row, each of its columns, and a NULL's are those that have none.
 fn equal(of: &Expr, value: &Expr) -> Result<String> {
     match (of, value) {
-        (Expr::Tuple(of), Expr::Tuple(value)) if of.len() == value.len() => Ok(of.iter().zip(value).map(|(o, v)| format!("{} = {}", Printed(o), Printed(v))).collect::<Vec<_>>().join(" AND ")),
+        (Expr::Tuple(of), Expr::Tuple(value)) if of.len() == value.len() => Ok(of.iter().zip(value).map(|(o, v)| equal(o, v)).collect::<Result<Vec<_>>>()?.join(" AND ")),
         (Expr::Tuple(of), _) => bail!(crate::codes::coded("42601", format!("PIVOT … FOR {} columns IN (…): each value is a row of {0}, (1, 'a')", of.len()))),
-        (of, value) => Ok(format!("{} = {}", Printed(of), Printed(value))),
+        (of, value) => Ok(format!("{} {} {}", Printed(of), if is_some(value) { "=" } else { "IS NOT DISTINCT FROM" }, Printed(value))),
     }
+}
+
+/// Whether `value` is written out and no NULL.
+fn is_some(value: &Expr) -> bool {
+    match value {
+        Expr::Value(v) => v.value != Value::Null,
+        Expr::Cast { expr, .. } | Expr::UnaryOp { expr, .. } => is_some(expr),
+        e => matches!(e, Expr::TypedString(_)),
+    }
+}
+
+/// Refuses a materialized view's query with a PIVOT whose columns are the values that the data has: the view would keep those of
+/// the day it is made, and leave a later value's rows out without a word.
+pub(super) fn kept(q: &Query) -> Result<()> {
+    struct Open(bool);
+    impl datafusion::sql::sqlparser::ast::Visitor for Open {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
+            self.0 |= !questions(t).is_empty();
+            ControlFlow::Continue(())
+        }
+    }
+    let mut open = Open(false);
+    let _ = datafusion::sql::sqlparser::ast::Visit::visit(q, &mut open);
+    ensure!(!open.0, crate::codes::coded("0A000", "a materialized view's columns stay as they were made, and this PIVOT makes one for each value the data has: list the values, PIVOT … ON g IN ('a', 'b'), or use a plain view (CREATE VIEW), which looks at each read"));
+    Ok(())
 }
 
 /// The columns of `table` that `exprs` name, each once: `t.g` is t's `g`.
@@ -437,19 +526,24 @@ pub(super) fn pivot(t: &TableFactor, found: Vec<Option<Vec<Column>>>) -> Result<
     // (each value of the first with each of the next, `NL_Amsterdam`, `NL_Seattle`, `US_Amsterdam`: the conditions and the name of each)
     let mut found = found.into_iter();
     let mut columns: Vec<(Vec<String>, Vec<String>)> = vec![(vec![], vec![])];
-    for Turn { of, values } in turned {
+    for Turn { mut of, values } in turned {
         let values = match values {
             Some(values) => values,
             None => {
+                // (one column, or an expression: a row's several are written as one text, `in_list`)
                 if let Expr::Tuple(row) = &of {
                     let one = row.iter().map(Expr::to_string).collect::<Vec<_>>().join(" || '_' || ");
                     bail!(crate::codes::coded("0A000", format!("PIVOT … FOR {of} IN (ANY): list the rows, IN ((1, 'a'), …), or pivot on one text of them: use a subquery with {one}")));
                 }
                 let found = found.next().flatten().ok_or_else(|| crate::codes::coded("22023", "PIVOT: no values found"))?;
+                if let Some(sql_type) = found.first().map(|c| &c.sql_type).filter(|t| !t.is_empty()) {
+                    of = expr(&format!("CAST({} AS {sql_type})", Printed(&of)))?;
+                }
                 found.into_iter().map(|c| (Expr::Value(Value::SingleQuotedString(c.name.clone()).into()), c.name)).collect()
             }
         };
-        ensure!(columns.len() * values.len() <= MOST, crate::codes::coded("54011", format!("PIVOT makes more than {MOST} columns: name the values with IN (…)")));
+        let most = crate::asks::VALUES;
+        ensure!(columns.len() * values.len() * totals.len().max(1) <= most, crate::codes::coded("54011", format!("PIVOT makes more than {most} columns: name the values with IN (…)")));
         let mut next = vec![];
         for (conditions, names) in &columns {
             for (value, name) in &values {
@@ -475,14 +569,17 @@ pub(super) fn pivot(t: &TableFactor, found: Vec<Option<Vec<Column>>>) -> Result<
             items.push(format!("{made} AS {}", name(&named)));
         }
     }
-    ensure!(!items.is_empty(), crate::codes::coded("22023", "PIVOT: no values to pivot on"));
-    let (items, table) = (items.join(", "), crate::text::print(&**table));
+    // (no value, so no column of one: the groups alone)
+    let items: String = items.into_iter().flat_map(|i| [", ".to_string(), i]).collect();
+    let table = crate::text::print(&**table);
     let q = match by {
         Some(by) => {
+            let place = by.iter().find(|e| matches!(e, Expr::Value(_)));
+            ensure!(place.is_none(), crate::codes::coded("42601", format!("PIVOT … GROUP BY names columns: {} is none", place.map(Expr::to_string).unwrap_or_default())));
             let by = by.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
-            query(&format!("SELECT {by}, {items} FROM {table} GROUP BY {by}"))?
+            query(&format!("SELECT {by}{items} FROM {table} GROUP BY {by}"))?
         }
-        None => query(&format!("SELECT {}, {items} FROM {table} GROUP BY ALL", star_without(&used)))?,
+        None => query(&format!("SELECT {}{items} FROM {table} GROUP BY ALL", star_without(&used)))?,
     };
     Ok(TableFactor::Derived { lateral: false, subquery: Box::new(q), alias: alias.clone(), sample: None })
 }
@@ -638,6 +735,8 @@ mod tests {
             ("WITH p AS (PIVOT t ON g) SELECT * FROM p WHERE x IN (PIVOT u ON h USING max(y))", "WITH p AS (SELECT * FROM t PIVOT (count(*) FOR g IN (ANY))) SELECT * FROM p WHERE x IN (SELECT * FROM u PIVOT (max(y) FOR h IN (ANY)))"),
             ("WITH p AS (SELECT 1) PIVOT p ON g UNION ALL PIVOT (PIVOT t ON a) ON b", "WITH p AS (SELECT 1) SELECT * FROM p PIVOT (count(*) FOR g IN (ANY)) UNION ALL SELECT * FROM (SELECT * FROM t PIVOT (count(*) FOR a IN (ANY))) PIVOT (count(*) FOR b IN (ANY))"),
             ("CREATE TABLE p AS PIVOT t ON g", "CREATE TABLE p AS SELECT * FROM t PIVOT (count(*) FOR g IN (ANY))"),
+            ("PIVOT_WIDER t ON k IS NULL IN (true yes, false)", "SELECT * FROM t PIVOT (count(*) FOR pondra_pivot_of(k IS NULL) IN (true AS yes, false))"),
+            ("SELECT * FROM t PIVOT (sum(x) + 1 AS s FOR g IN ('a' one, INTERVAL '1' DAY, CASE WHEN true THEN 1 END))", "SELECT * FROM t PIVOT (pondra_pivot_total(sum(x) + 1) AS s FOR g IN ('a' AS one, INTERVAL '1' DAY, CASE WHEN true THEN 1 END))"),
             ("INSERT INTO s.p PIVOT t ON g RETURNING id", "INSERT INTO s.p SELECT * FROM t PIVOT (count(*) FOR g IN (ANY)) RETURNING id"),
             ("UNPIVOT t ON a, b INTO NAME k VALUE v ORDER BY 1", "SELECT * FROM t UNPIVOT (v FOR k IN (a, b)) ORDER BY 1"),
             ("UNPIVOT t ON a, b", "SELECT * FROM t UNPIVOT (value FOR name IN (a, b))"),
@@ -675,12 +774,26 @@ mod tests {
             ("PIVOT t ON t.a % 2 IN (0) USING max(v) AS m, count(*)", "(SELECT * EXCLUDE (a, v), max(v) FILTER (WHERE (t.a % 2) = 0) AS \"0_m\", count(*) FILTER (WHERE (t.a % 2) = 0) AS \"0_count(*)\" FROM t GROUP BY ALL)"),
             ("PIVOT t ON (a, b) IN ((1, 'x'), (2, 'y') AS s)", "(SELECT * EXCLUDE (a, b), count(*) FILTER (WHERE a = 1 AND b = 'x') AS \"1_x\", count(*) FILTER (WHERE a = 2 AND b = 'y') AS \"s\" FROM t GROUP BY ALL)"),
             ("PIVOT t ON d IN (DATE '2024-01-02', '2024-01-03'::DATE)", "(SELECT * EXCLUDE (d), count(*) FILTER (WHERE d = DATE '2024-01-02') AS \"2024-01-02\", count(*) FILTER (WHERE d = '2024-01-03'::DATE) AS \"2024-01-03\" FROM t GROUP BY ALL)"),
+            ("SELECT * FROM t PIVOT (count(*) FOR g IN (NULL, north, -1))", "(SELECT * EXCLUDE (g), count(*) FILTER (WHERE g IS NOT DISTINCT FROM NULL) AS \"NULL\", count(*) FILTER (WHERE g = 'north') AS \"north\", count(*) FILTER (WHERE g = -1) AS \"-1\" FROM t GROUP BY ALL)"),
             ("UNPIVOT t ON (a, b) AS one, (c, t.d) INTO NAME k VALUE v, w", "(SELECT * FROM (SELECT * EXCLUDE (a, b, c, d), unnest(['one', 'c_d']) AS k, unnest([a, c]) AS v, unnest([b, t.d]) AS w FROM t) AS __unpivot WHERE v IS NOT NULL AND w IS NOT NULL)"),
             ("SELECT * FROM t UNPIVOT INCLUDE NULLS (v FOR k IN (a + 1, b))", "(SELECT * EXCLUDE (a, b), unnest(['a', 'b']) AS k, unnest([a + 1, b]) AS v FROM t)"),
         ] {
             assert_eq!(written(sql, vec![]).unwrap(), wrote, "{sql}");
         }
+        // (the values the data has, by their texts where a text isn't read back as its value; and none)
+        let found = |sql_type: &str, names: &[&str]| vec![Some(names.iter().map(|n| Column { table: None, name: n.to_string(), numeric: false, sql_type: sql_type.into(), nullable: true, fields: vec![] }).collect())];
+        for (found, wrote) in [
+            (found("", &["1"]), "(SELECT * EXCLUDE (g), count(*) FILTER (WHERE g = '1') AS \"1\" FROM t GROUP BY ALL)"),
+            (found("VARCHAR", &["[a, b]"]), "(SELECT * EXCLUDE (g), count(*) FILTER (WHERE CAST(g AS VARCHAR) = '[a, b]') AS \"[a, b]\" FROM t GROUP BY ALL)"),
+            (found("", &[]), "(SELECT * EXCLUDE (g) FROM t GROUP BY ALL)"),
+        ] {
+            assert_eq!(written("PIVOT t ON g", found).unwrap(), wrote);
+        }
+        let many: Vec<String> = (0..5_001).map(|i| i.to_string()).collect();
+        let e = written("PIVOT t ON g USING sum(x), max(x)", found("", &many.iter().map(String::as_str).collect::<Vec<_>>())).unwrap_err().to_string();
+        assert!(e.contains("PIVOT makes more than 10000 columns"), "{e}");
         for (sql, said) in [
+            ("PIVOT t ON a IN (1) GROUP BY 2", "PIVOT … GROUP BY names columns: 2 is none"),
             ("PIVOT t ON (a, b) IN (1)", "each value is a row of 2"),
             ("UNPIVOT t ON a + b", "is of more than one column"),
             ("UNPIVOT t ON (a, b), c INTO NAME k VALUE v, w", "names 1 columns for 2 values"),

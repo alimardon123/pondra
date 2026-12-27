@@ -7,7 +7,7 @@ use crate::codes::coded;
 use crate::text;
 use anyhow::Result;
 use datafusion::execution::SessionState;
-use datafusion::sql::sqlparser::ast::{DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Statement};
+use datafusion::sql::sqlparser::ast::{self, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, Statement, WindowType};
 use std::ops::ControlFlow;
 
 /// Whether `sql` may have such a clause.
@@ -37,8 +37,59 @@ fn dropped(f: &Function, state: &SessionState) -> Option<(&'static str, String)>
     let name = text::object(&f.name);
     let has = |names: &[&str]| names.contains(&name.as_str());
     let alone = state.scalar_functions().contains_key(&name) || state.higher_order_functions().contains_key(&name) || has(&["unnest", "grouping"]);
-    let ranks = || state.window_functions().contains_key(&name) && !state.aggregate_functions().contains_key(&name);
+    // (`first_value` is an aggregate too, but over a window it takes none of these either)
+    let ranks = || state.window_functions().contains_key(&name) && (f.over.is_some() || !state.aggregate_functions().contains_key(&name));
     (alone || matches!(clause, "FILTER" | "DISTINCT" | "ORDER BY") && ranks()).then_some((clause, name))
+}
+
+/// The window that a call of the user's own function `name` is over, which its body is given (`over`): a macro's, whose body is
+/// written in the call's place. Any other clause, and one beside a function made in SQL or Python, is refused, as Postgres and
+/// DuckDB refuse it: with the call's place taken by the body, it was left out.
+pub(crate) fn of_users(name: &str, f: &Function, a_macro: bool) -> Result<Option<WindowType>> {
+    match clause(f) {
+        None => Ok(None),
+        Some("OVER") if a_macro => Ok(f.over.clone()),
+        Some(clause) => Err(refusal(clause, name, f)),
+    }
+}
+
+/// `body`, what the call `f` of the macro `name` was written as, over the window `w`: its one aggregate is, as in DuckDB.
+pub(crate) fn over(name: &str, f: &Function, mut body: Expr, w: &WindowType) -> Result<Expr> {
+    let mut one = Outermost { window: w, inside: 0, found: 0 };
+    let _ = ast::VisitMut::visit(&mut body, &mut one);
+    anyhow::ensure!(one.found == 1, coded("42809", format!("{:#}: a macro is one where its body holds one aggregate, as sum(x) + 1 does", refusal("OVER", name, f))));
+    Ok(body)
+}
+
+/// The aggregates of a body that no other call of one holds, each put over `window`, and how many.
+struct Outermost<'a> {
+    window: &'a WindowType,
+    inside: usize,
+    found: usize,
+}
+
+impl Outermost<'_> {
+    fn is(e: &Expr) -> bool { matches!(e, Expr::Function(f) if f.over.is_some() || crate::expander::totals(f)) || matches!(e, Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. }) }
+}
+
+impl ast::VisitorMut for Outermost<'_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+        if Self::is(e) {
+            if let (0, Expr::Function(f @ Function { over: None, .. })) = (self.inside, &mut *e) {
+                f.over = Some(self.window.clone());
+                self.found += 1;
+            }
+            self.inside += 1;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+        self.inside -= Self::is(e) as usize;
+        ControlFlow::Continue(())
+    }
 }
 
 /// The first clause that `f` has beside its arguments, by the name it is refused under.
@@ -53,8 +104,8 @@ fn clause(f: &Function) -> Option<&'static str> {
         _ if list.is_some_and(|l| l.duplicate_treatment == Some(DuplicateTreatment::Distinct)) => "DISTINCT",
         _ if within(|c| matches!(c, FunctionArgumentClause::OrderBy(_))) => "ORDER BY",
         _ if !f.within_group.is_empty() => "WITHIN GROUP",
-        _ if f.over.is_some() => "OVER",
         _ if f.null_treatment.is_some() || within(|c| matches!(c, FunctionArgumentClause::IgnoreOrRespectNulls(_))) => "NULLS",
+        _ if f.over.is_some() => "OVER",
         _ => return None,
     })
 }
@@ -124,6 +175,8 @@ mod tests {
             ("abs(x) WITHIN GROUP (ORDER BY x)", "WITHIN GROUP specified, but abs is not an aggregate function"),
             ("lag(DISTINCT x) OVER (ORDER BY x)", "DISTINCT specified, but lag is not an aggregate function"),
             ("row_number() FILTER (WHERE x > 1) OVER (ORDER BY x)", "FILTER specified, but row_number is not an aggregate function"),
+            ("nth_value(DISTINCT x, 2) OVER ()", "DISTINCT specified, but nth_value is not an aggregate function"),
+            ("last_value(x) FILTER (WHERE x < 5) OVER ()", "FILTER specified, but last_value is not an aggregate function"),
             ("count(DISTINCT *)", "count(DISTINCT *) names nothing to count"),
         ] {
             let sql = format!("SELECT {call} {T}");
@@ -137,6 +190,33 @@ mod tests {
             let sql = format!("SELECT {call} {T}");
             assert_eq!(said(&sql).await, None, "{sql}");
         }
+    }
+
+    /// A macro over a window is its body with its one aggregate over it; a clause a body has no place for is refused.
+    #[test]
+    fn a_macros_window_is_its_aggregates() {
+        let call = |sql: &str| match crate::parsed::expression(sql).unwrap() {
+            Expr::Function(f) => f,
+            e => panic!("{e}"),
+        };
+        let f = call("tot(x) OVER (PARTITION BY k)");
+        let w = of_users("tot", &f, true).unwrap().unwrap();
+        let written = |body: &str| over("tot", &f, crate::parsed::expression(body).unwrap(), &w).map(|e| e.to_string()).map_err(|e| e.to_string());
+        for (body, said) in [
+            ("(sum(x) + 1)", "(sum(x) OVER (PARTITION BY k) + 1)"),
+            ("round(sum(max(x)), 2)", "round(sum(max(x)) OVER (PARTITION BY k), 2)"),
+            ("count_if(x > 1)", "count_if(x > 1) OVER (PARTITION BY k)"),
+        ] {
+            assert_eq!(written(body).unwrap(), said);
+        }
+        for body in ["x + 1", "sum(x) / count(*)", "(SELECT sum(x) FROM t)", "row_number() OVER ()"] {
+            let e = written(body).unwrap_err();
+            assert!(e.contains("OVER specified, but tot is not a window function nor an aggregate function: a macro is one where"), "{body}: {e}");
+        }
+        for (sql, a_macro) in [("tot(DISTINCT x)", true), ("tot(x) FILTER (WHERE x > 1) OVER ()", true), ("tot(x ORDER BY k)", true), ("tot(x) IGNORE NULLS OVER ()", true), ("tot(x) OVER ()", false)] {
+            assert!(of_users("tot", &call(sql), a_macro).is_err(), "{sql}");
+        }
+        assert!(of_users("tot", &call("tot(x)"), false).unwrap().is_none());
     }
 
     #[test]
