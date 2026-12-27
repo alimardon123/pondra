@@ -25,7 +25,10 @@
 //! On its way down it goes through a subquery's select list, where the column is a value worked out: the path of
 //! `coalesce(q.doc, '{"k": "none"}')`. That one it took on below what the subquery reads too: under a LEFT JOIN, whose row
 //! without a match then gave NULL for `none`; under a filter, `10 / x` for the rows it leaves out (12-26). Such a value stays
-//! at that select list (`stays`), and only a field, key or path of a column goes further. Nor does one go into a
+//! at that select list (`stays`), and only a field, key or path of a column goes further. And a list that works a column out under
+//! the name it had below (`SELECT price * 2 AS price, doc`), or takes one of two columns of a name (`SELECT b.id, a.doc FROM a LEFT
+//! JOIN b …`), was dropped once a path was moved below it, so `price` was read as it was before, and `id` was `a`'s (12-26): the rule
+//! sees another name there, and stops above such a list where it drops one further down (`telling`). Nor does one go into a
 //! WITH query named twice, whose rows both read: each found the other's columns there. And what the rule makes of a select
 //! list may give its columns in another order, where a join over it reads them by place: a view joined by a path of its
 //! document lost the column beside it (`No field named v.id`). They are given in the order they had.
@@ -39,9 +42,10 @@
 //! from the subquery: each row was compared with itself, and every one was the highest (12-22). The subquery's column is
 //! given a name of its own first, which nothing else in a plan has. The rule also let an expression's name go with the
 //! comparison in it, and the step over a select list, a GROUP BY or a FILTER then found no such column: it keeps it.
-use crate::optimize::{any_expr, any_in, any_step, expr_up, exprs_mapped, plans_down, plans_told, plans_up};
+use crate::optimize::{any_expr, any_in, any_step, expr_up, exprs_mapped, plans_down, plans_typed, plans_up};
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, JoinType, NullEquality, Result};
+use datafusion::logical_expr::expr::Alias;
 use datafusion::logical_expr::{EmptyRelation, Expr, ExpressionPlacement, ExprSchemable, LogicalPlan, Projection};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use std::collections::{HashMap, HashSet};
@@ -218,7 +222,7 @@ impl OptimizerRule for Leaves {
             })?;
             match before {
                 // (a union whose sides can't be put in one order: the plan as it was, as above)
-                Some(before) if out.transformed => Ok(plans_told(out.data, &mut in_one_order).map_or_else(|_| Transformed::no(before), |p| Transformed::yes(p.data))),
+                Some(before) if out.transformed => Ok(plans_typed(out.data, &mut in_one_order).map_or_else(|_| Transformed::no(before), |p| Transformed::yes(p.data))),
                 _ => Ok(out),
             }
         })
@@ -226,45 +230,67 @@ impl OptimizerRule for Leaves {
 }
 
 impl Leaves {
-    /// A select list with what the rule takes out of it moved down, its columns in the order they had.
+    /// A select list with what the rule takes out of it moved down, its columns the ones it had, in their order; an error where
+    /// the rule makes others of them.
     fn moved(&self, p: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
-        let was = p.schema().clone();
-        let out = self.further(p, config)?;
-        if !out.transformed || names(out.data.schema()).eq(names(&was)) {
+        let out = self.further(p.clone(), config)?;
+        if !out.transformed {
             return Ok(out);
         }
-        Ok(Transformed::yes(in_order(out.data, &was)?))
+        match as_it_was(out.data, &p) {
+            Some(out) => Ok(Transformed::yes(out)),
+            None => datafusion::common::internal_err!("the rule gave a column another value"),
+        }
     }
 
     /// `moved`, its columns as the rule leaves them.
     fn further(&self, p: LogicalPlan, config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         let run = |p| self.0.rewrite(p, config);
         let LogicalPlan::Projection(list) = &p else { return run(p) };
-        if list.expr.iter().any(stays) {
-            // (what stays goes by a name the rule doesn't know while it moves the rest)
-            let hidden = list.expr.iter().map(|e| match e {
-                Expr::Alias(a) if stays(e) => a.expr.as_ref().clone().alias(format!("__pondra{}", a.name)),
-                e => e.clone(),
-            }).collect();
-            let out = self.further(LogicalPlan::Projection(Projection::try_new(hidden, list.input.clone())?), config)?;
-            return Ok(match out.data {
-                LogicalPlan::Projection(rest) if out.transformed && rest.expr.len() == list.expr.len() => {
-                    let named = rest.expr.into_iter().zip(&list.expr).map(|(e, was)| match was {
-                        Expr::Alias(a) if stays(was) => e.unalias().alias(&a.name),
-                        _ => e,
-                    }).collect();
-                    Transformed::yes(LogicalPlan::Projection(Projection::try_new(named, rest.input)?))
-                }
-                _ => Transformed::no(p),
-            });
+        let stay: Vec<bool> = list.expr.iter().map(stays).collect();
+        if stay.contains(&true) {
+            return self.hiding(list, &stay, config);
         }
         let out = run(p.clone())?;
-        let (now, was) = (depths(&out.data), depths(&p));
-        match now.iter().any(|(name, d)| *d > was.get(name).copied().unwrap_or(0)) {
-            // (no further than the select lists over the first step that has rows of its own)
-            true => without(p, |p| !between(p), &run, &|step| Ok(Transformed::no(step))),
-            false => Ok(out),
+        if !out.transformed {
+            return Ok(out);
         }
+        let (now, was) = (depths(&out.data), depths(&p));
+        let deep = now.into_iter().any(|(name, d)| d > was.get(&name).copied().unwrap_or(0));
+        let (dropped, tell) = (as_it_was(out.data.clone(), &p).is_none(), telling(list));
+        if dropped && tell.contains(&true) {
+            return self.hiding(list, &tell, config);
+        }
+        let picks: Picks = match (deep, dropped) {
+            (false, false) => return Ok(out),
+            // (no further than the select lists over the first step that has rows of its own)
+            (true, false) => |p| !between(p),
+            // (nor below a list that the rule dropped on its way)
+            (false, true) => tells,
+            (true, true) => |p| !between(p) || tells(p),
+        };
+        without(p, picks, &run, &|step| Ok(Transformed::no(step)))
+    }
+
+    /// `further`, the items that `hides` names going by names the rule doesn't know while it moves the rest.
+    fn hiding(&self, list: &Projection, hides: &[bool], config: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        let hidden = list.expr.iter().zip(hides).enumerate().map(|(i, (e, hides))| match hides {
+            true => e.clone().unalias().alias(format!("__pondra_stays{i}")),
+            false => e.clone(),
+        }).collect();
+        let out = self.further(LogicalPlan::Projection(Projection::try_new(hidden, list.input.clone())?), config)?;
+        Ok(match out.data {
+            LogicalPlan::Projection(rest) if out.transformed && rest.expr.len() == list.expr.len() => {
+                let named = rest.expr.into_iter().zip(hides).zip(&list.expr).zip(list.schema.iter()).map(|(((e, hides), was), (q, f))| match (hides, was, e.clone().unalias()) {
+                    (true, Expr::Alias(a), e) => Expr::Alias(Alias { expr: Box::new(e), ..a.clone() }),
+                    (true, _, Expr::Column(c)) if c.relation.as_ref() == q && c.name == *f.name() => Expr::Column(c),
+                    (true, _, e) => e.alias_qualified(q.cloned(), f.name()),
+                    _ => e,
+                }).collect();
+                Transformed::yes(LogicalPlan::Projection(Projection::try_new(named, rest.input)?))
+            }
+            _ => Transformed::no(LogicalPlan::Projection(list.clone())),
+        })
     }
 }
 
@@ -280,6 +306,52 @@ fn taken(e: &Expr) -> Option<&str> {
 fn stays(e: &Expr) -> bool {
     let Expr::Alias(a) = e else { return false };
     taken(e).is_some() && !matches!(a.expr.placement(), ExpressionPlacement::MoveTowardsLeafNodes | ExpressionPlacement::Column)
+}
+
+/// Which items of a select list say what value their name has: below the list the name is another value's (`price * 2 AS price`), or
+/// two columns' (`b.id` of a join of `a` and `b`). DataFusion's rule tells a list from the step it moved the fields into by
+/// the names of their columns alone, and drops the list where they are the same: the name was the other value's then, without a word.
+fn telling(list: &Projection) -> Vec<bool> {
+    let mut there: HashMap<&str, usize> = HashMap::new();
+    list.input.schema().fields().iter().for_each(|f| *there.entry(f.name()).or_default() += 1);
+    let tells = |e: &Expr, name: &str| match there.get(name) {
+        None => false,
+        Some(1) => !matches!(e, Expr::Column(_)) && taken(e).is_none(),
+        Some(_) => taken(e).is_none(),
+    };
+    list.expr.iter().zip(list.schema.fields()).map(|(e, f)| tells(e, f.name())).collect()
+}
+
+/// Whether `p` is a select list with an item that is `telling`.
+fn tells(p: &LogicalPlan) -> bool { matches!(p, LogicalPlan::Projection(list) if telling(list).contains(&true)) }
+
+/// What the rule made of `p`, giving `p`'s columns in their order; None where one has another value by now (`same_values`), or is asked
+/// of a union by a table's name (`nameless`).
+fn as_it_was(out: LogicalPlan, p: &LogicalPlan) -> Option<LogicalPlan> {
+    let was = p.schema();
+    let out = if names(out.schema()).eq(names(was)) { out } else { in_order(out, was).ok()? };
+    let bare = matches!(out, LogicalPlan::Union(_)) && was.iter().any(|(table, _)| table.is_some());
+    let union = any_step(&out, &mut |p| matches!(p, LogicalPlan::Union(_)));
+    (!bare && !(union && any_step(&out, &mut nameless)) && crate::same_values::same_values(p, &out)).then_some(out)
+}
+
+/// Whether `p` asks a union for a column by a table's name, which a union gives none of: one given more columns by the rule takes its
+/// first side's names, and names them all anew, without a table, as soon as one of them is dropped again. The union is the step it
+/// reads, or is under steps that hand their rows' columns on: a join of it with a third table (12-27).
+/// (`rules_of_change::delta` names a union's columns by table in a list over it; a statement's SQL can't.)
+fn nameless(p: &LogicalPlan) -> bool {
+    p.expressions().iter().any(|e| e.column_refs().into_iter().any(|c| c.relation.is_some() && p.inputs().into_iter().any(|i| from_union(i, c))))
+}
+
+/// Whether `c` of `p`'s columns is a union's, through the steps that hand on what they read.
+fn from_union(p: &LogicalPlan, c: &Column) -> bool {
+    match p {
+        LogicalPlan::Union(_) => true,
+        LogicalPlan::Join(_) | LogicalPlan::Filter(_) | LogicalPlan::Sort(_) | LogicalPlan::Limit(_) | LogicalPlan::Repartition(_) | LogicalPlan::Window(_) | LogicalPlan::Distinct(_) => {
+            p.inputs().into_iter().any(|i| i.schema().has_column(c) && from_union(i, c))
+        }
+        _ => false,
+    }
 }
 
 /// A select list or a name: the rows of what it reads, each as it came.
@@ -318,7 +390,9 @@ fn named_apart(p: &LogicalPlan) -> bool {
 /// The names of a step's columns, in their order.
 fn names(s: &DFSchema) -> impl Iterator<Item = &str> + Clone { s.fields().iter().map(|f| f.name().as_str()) }
 
-/// A union whose sides give the same columns in several orders gives them in its first side's, which is its own.
+/// A union whose sides give the same columns in several orders gives them in its first side's, which is its own. And its column may be
+/// NULL where any side's may: one the rule gave more columns has its first side's word on that (`coalesce(q.j, '{}')` over a union
+/// whose first side has no NULL was then planned as `q.j`, 12-26).
 fn in_one_order(p: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     let LogicalPlan::Union(mut u) = p else { return Ok(Transformed::no(p)) };
     let mut moved = false;
@@ -329,6 +403,12 @@ fn in_one_order(p: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         }
         let ordered = in_order(u.inputs[i].as_ref().clone(), first)?;
         u.inputs[i] = Arc::new(ordered);
+        moved = true;
+    }
+    let null = |i: usize| u.inputs.iter().any(|side| side.schema().field(i).is_nullable());
+    if u.schema.fields().iter().enumerate().any(|(i, f)| !f.is_nullable() && null(i)) {
+        let columns = u.schema.iter().enumerate().map(|(i, (of, f))| (of.cloned(), Arc::new(f.as_ref().clone().with_nullable(f.is_nullable() || null(i)))));
+        u.schema = Arc::new(DFSchema::new_with_metadata(columns.collect(), u.schema.metadata().clone())?);
         moved = true;
     }
     Ok(Transformed::new_transformed(LogicalPlan::Union(u), moved))
@@ -549,5 +629,24 @@ mod tests {
             });
             assert_eq!(under > 0, sql.contains("get_field(o, 'a')") || sql.contains("get_field(z.o, 'b')"), "{plan}");
         }
+    }
+
+    /// The items of a select list by which the rule would mix it up with the step below (`tests/forms/worked_out_fields.slt` has the
+    /// answers).
+    #[test]
+    fn a_select_list_tells_which_value_a_name_has() {
+        let t = |name: &str| table_scan(Some(name), &Schema::new(vec![Field::new("price", DataType::Float64, true), Field::new("n", DataType::Int64, true)]), None).unwrap();
+        let of = |below: LogicalPlanBuilder, e: Expr| telling(&Projection::try_new(vec![e], Arc::new(below.build().unwrap())).unwrap())[0];
+        for (e, is) in [
+            ((col("t.price") * lit(2.0)).alias("price"), true),
+            (col("t.n").alias("price"), true),
+            (col("t.price"), false),
+            ((col("t.price") * lit(2.0)).alias("twice"), false),
+            (col("t.price").alias("__datafusion_extracted_1"), false),
+        ] {
+            assert_eq!(of(t("t"), e.clone()), is, "{e}");
+        }
+        let two = || t("t").cross_join(t("u").build().unwrap()).unwrap();
+        assert!(of(two(), col("u.price")) && of(two(), col("t.n")) && !of(two(), col("u.price").alias("other")));
     }
 }
