@@ -65,12 +65,33 @@ pub fn grouped(mut r: Routine) -> Routine {
     if r.kind == Kind::Procedure || r.python() {
         return r;
     }
+    // (in quotes, it is a text the front's passes over the statement didn't read: `1_000` in it was 1 under a name)
+    if let Ok(std::borrow::Cow::Owned(read)) = crate::passes::get().text(&r.body) {
+        r.body = read;
+    }
+    if let Some(read) = hooked(&r.body) {
+        r.body = read;
+    }
     if is_query(&r.body) {
         r.body = crate::grouping::text(&r.body).into_owned();
     } else {
         r.body = crate::grouping::expression(&r.body).into_owned();
     }
     r
+}
+
+/// A body in quotes that generic refuses, as the front's hooks read it: `a ** 2` (`^` as the text passes write it) is
+/// `power(a, 2)`, and `BETWEEN SYMMETRIC` is read. None where generic reads it, or nothing does.
+fn hooked(body: &str) -> Option<String> {
+    let query = is_query(body);
+    let sql = if query { body.to_string() } else { format!("SELECT ({body})") };
+    if crate::parsed::once(&sql).is_ok() {
+        return None;
+    }
+    let read = crate::dialect::parse(&sql).0.ok()?;
+    let [one] = &read[..] else { return None };
+    let text = crate::text::print(one);
+    if query { Some(text) } else { text.strip_prefix("SELECT (").and_then(|s| s.strip_suffix(')')).map(str::to_string) }
 }
 
 /// The statements sqlparser doesn't read as Pondra means them: `CREATE [OR REPLACE] FUNCTION`
@@ -106,7 +127,7 @@ pub fn statement(sql: &str) -> Option<Stmt> {
         let if_exists = p.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
         return Some(match p.parse_object_name(false) {
             Ok(n) if task => Stmt::Ddl(vec![Ddl::DropTask { name: object(&n), if_exists }]),
-            Ok(n) => Stmt::Ddl(vec![Ddl::DropRoutine { name: object(&n), if_exists }]),
+            Ok(n) => Stmt::Ddl(vec![Ddl::DropRoutine { name: object(&n), if_exists, takes: None }]),
             Err(e) => Stmt::Invalid(format!("DROP {}: {e}", if task { "TASK" } else { "MACRO" })),
         });
     }
@@ -476,12 +497,23 @@ fn places<T: ast::VisitMut>(r: &Routine, body: &mut T) -> Result<()> {
 
 /// Leader: `DROP MACRO`, `DROP FUNCTION`, `DROP PROCEDURE`. A user's drop refuses while a view, materialized view or streaming
 /// task calls it (`ddl::callers`).
-pub async fn drop(lake: &Lake, name: &str, if_exists: bool, removal: Removal<'_>) -> Result<Value> {
+/// Are `types` the arguments of `r`, as a DROP FUNCTION names them? (A macro's have no type.)
+pub(crate) fn takes(r: &Routine, types: &[String]) -> bool {
+    r.params.len() == types.len() && r.params.iter().zip(types).all(|(p, t)| p.ty.as_deref().is_none_or(|own| crate::pg_names::one_type(own, t)))
+}
+
+/// `types`: its arguments' as the statement gives them, `DROP FUNCTION f(TEXT)`, which must be the function's own (`takes`).
+pub async fn drop(lake: &Lake, name: &str, types: Option<&[String]>, if_exists: bool, removal: Removal<'_>) -> Result<Value> {
     let name = crate::ddl::local(lake, name).ok_or_else(|| crate::codes::coded("0A000", format!("{name}: not this lake's")))?;
     let Some(r) = lake.cat.get::<Routine>(&key(&name)).await? else {
         ensure!(if_exists, "no function or procedure {name}");
         return Ok(j!({"dropped": false}));
     };
+    if let Some(types) = types.filter(|t| !takes(&r, t)) {
+        let own = r.params.iter().map(|p| p.ty.as_deref().unwrap_or(&p.name)).collect::<Vec<_>>().join(", ");
+        ensure!(if_exists, crate::codes::coded("42883", format!("function {name}({}) does not exist: {name} takes ({own})", types.join(", "))));
+        return Ok(j!({"dropped": false}));
+    }
     if removal.is_users() {
         let callers = crate::ddl::callers(lake, &name).await?;
         ensure!(callers.is_empty(), crate::ddl::still_used(&name, "called", &callers, Some(format!("DROP FUNCTION {name} CASCADE"))));

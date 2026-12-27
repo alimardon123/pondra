@@ -1312,15 +1312,15 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Statement::Merge(m) if crate::change::merge_refused(&m).is_some() => Stmt::Invalid(crate::change::merge_refused(&m).unwrap_or_default()),
         Statement::Merge(m) => Stmt::Merge(Box::new(crate::change::merge_of(&m)?)),
         Statement::Query(mut q) => {
-            // `SELECT … INTO t FROM …`: CREATE TABLE t AS SELECT … FROM …
-            let ast::SetExpr::Select(s) = q.body.as_mut() else { return None };
-            let into = s.into.take()?;
+            // `SELECT … INTO t FROM …`: CREATE TABLE t AS SELECT … FROM … (a UNION's first SELECT says it for all of them)
+            let into = crate::path::first_select(&mut q)?.into.take()?;
             return parse(&format!("CREATE {}TABLE {} AS {}", if into.temporary { "TEMP " } else { "" }, into.name, crate::text::print(&*q)));
         }
         Statement::CreateMacro { or_replace, temporary: true, name, args, definition } => Stmt::TempRoutine(object(&name), Box::new(crate::routines::of_macro(&args, &definition)), or_replace, false), // (the session's: `temp.rs`)
         Statement::CreateMacro { or_replace, name, args, definition, .. } => Stmt::Ddl(vec![Ddl::CreateRoutine { name: object(&name), routine: crate::routines::of_macro(&args, &definition), replace: or_replace }]),
         Statement::DropFunction(ast::DropFunction { if_exists, func_desc: names, .. }) | Statement::DropProcedure { if_exists, proc_desc: names, .. } => {
-            Stmt::Ddl(names.iter().map(|f| Ddl::DropRoutine { name: object(&f.name), if_exists }).collect())
+            let takes = |f: &ast::FunctionDesc| f.args.as_ref().map(|a| a.iter().filter(|a| a.mode != Some(ast::ArgMode::Out)).map(|a| a.data_type.to_string()).collect());
+            Stmt::Ddl(names.iter().map(|f| Ddl::DropRoutine { name: object(&f.name), if_exists, takes: takes(f) }).collect())
         }
         _ => return None,
     })
