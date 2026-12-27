@@ -85,3 +85,125 @@ CREATE OR REPLACE VIEW tk2 AS SELECT 1 AS x
 
 statement ok
 DROP TABLE tk2
+
+# (a name given to none is numbered past any relation's; one said IF NOT EXISTS is there whatever has it)
+statement ok
+CREATE TABLE tn (k INT, z INT)
+
+statement ok
+CREATE TABLE tn2 (id INT PRIMARY KEY, k INT)
+
+statement ok
+CREATE INDEX ON tn (z)
+
+statement ok
+CREATE UNIQUE INDEX ON tn (z)
+
+statement ok
+CREATE UNIQUE INDEX ON tn (z)
+
+statement ok
+CREATE INDEX tn_k_key ON tn (k)
+
+statement ok
+ALTER TABLE tn ADD UNIQUE (k)
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS tn_k_key ON tn (k)
+
+statement ok
+CREATE INDEX IF NOT EXISTS tn_z_idx1 ON tn2 (k)
+
+query T
+SELECT indexname FROM pg_indexes WHERE tablename = 'tn' ORDER BY 1
+----
+tn_k_key
+tn_k_key1
+tn_z_idx
+tn_z_idx1
+tn_z_idx2
+
+statement error 42P07
+ALTER TABLE tn2 ADD CONSTRAINT tn_k_key1 UNIQUE (k)
+
+statement ok
+ALTER TABLE tn2 ADD CONSTRAINT tu UNIQUE (k)
+
+statement error 42P07
+ALTER TABLE tn2 RENAME CONSTRAINT tu TO tn_k_key
+
+statement ok
+ALTER TABLE tn2 RENAME CONSTRAINT tu TO tv
+
+# (a transaction holds the names it gives, and has those its drops let go)
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE tn2 DROP CONSTRAINT tv
+
+statement ok
+CREATE INDEX tv ON tn (k)
+
+statement ok
+COMMIT
+
+query TT
+SELECT tablename, indexname FROM pg_indexes WHERE indexname IN ('tv', 'tn2_pkey') ORDER BY 1
+----
+tn tv
+tn2 tn2_pkey
+
+statement ok
+BEGIN
+
+statement error 42P07
+ALTER TABLE tn2 ADD CONSTRAINT tn_z_idx UNIQUE (k)
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE tn2 ADD UNIQUE (k)
+
+statement error 42P07
+CREATE INDEX tn2_k_key ON tn (k)
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE tn3 (id INT PRIMARY KEY)
+
+statement error 42P07
+CREATE INDEX tn3_pkey ON tn2 (k)
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE tn2
+
+statement ok
+CREATE INDEX tn2_pkey ON tn (k)
+
+statement ok
+COMMIT
+
+query TT
+SELECT tablename, indexname FROM pg_indexes WHERE indexname IN ('tv', 'tn2_pkey') ORDER BY 2
+----
+tn tn2_pkey
+tn tv
+
+statement ok
+DROP TABLE tn
