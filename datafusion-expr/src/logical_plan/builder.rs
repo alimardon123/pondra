@@ -2168,11 +2168,13 @@ pub fn wrap_projection_for_join_if_necessary(
             //
             //  then a and cast(a as int) will use the same field name - `a` in projection schema.
             //  https://github.com/apache/datafusion/issues/4478
-            if matches!(key, Expr::Cast(_)) || matches!(key, Expr::TryCast(_)) {
-                let alias = format!("{key}");
-                key.clone().alias(alias)
-            } else {
-                key.clone()
+            //
+            // Any other expression is named as it stands here: the projection qualifies the columns that it
+            // reads (`a + 1` becomes `t.a + 1`), which would change its name, and the join looks it up by it.
+            match key {
+                Expr::Column(_) | Expr::Alias(_) => key.clone(),
+                Expr::Cast(_) | Expr::TryCast(_) => key.clone().alias(format!("{key}")),
+                _ => key.clone().alias(key.schema_name().to_string()),
             }
         })
         .collect::<Vec<_>>();
@@ -3095,5 +3097,23 @@ mod tests {
             "Execution error: Types don't match and no valid cast exists, \
          received data of type Boolean for field of type Date32"
         );
+    }
+
+    /// A key that computes with an unqualified column of a table that has an alias is found by its own name.
+    #[test]
+    fn a_joins_computed_key_keeps_its_name() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let t = table_scan(Some("t"), &schema, None)?.alias("x")?.build()?;
+        let keys = [
+            col(Column::from_name("a")) + lit(1),
+            expr_fn::cast(col(Column::from_name("a")), DataType::Int64),
+            col("x.a"),
+        ];
+        let (plan, on, projected) = wrap_projection_for_join_if_necessary(&keys, t)?;
+        assert!(projected);
+        for c in &on {
+            assert!(plan.schema().has_column(c), "{c} in {:?}", plan.schema().field_names());
+        }
+        Ok(())
     }
 }
