@@ -3564,7 +3564,7 @@ pub fn tidies() -> bool { crate::temp::here().is_some_and(|n| owing(&n, |o| o.ti
 pub(crate) fn undoes(was: crate::temp::Own) { undoing(|o, since| o.undoes(was, since)); }
 
 /// Would `undoes` keep `was`, or is it held from before already? (Called inside the sessions' lock, as it is.)
-pub(crate) fn keeps(was: &crate::temp::Own) -> bool { undoing(|o, since| !o.holds(was, since)).unwrap_or(false) }
+pub(crate) fn undo_wants(was: &crate::temp::Own) -> bool { undoing(|o, since| !o.holds(was, since)).unwrap_or(false) }
 
 /// Tells `f` what the open transactions of the sessions `at`, and the current request's block, keep of their sessions' own objects as
 /// they were (`undoes`). (Another request's block isn't told: it ends with the message it came in.)

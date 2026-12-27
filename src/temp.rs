@@ -417,7 +417,7 @@ impl Sessions {
         let mut kept: HashMap<_, usize> = HashMap::new();
         let mut keep = |t: &Table| kept.extend(t.rows.iter().map(|p| (p.held.as_ptr(), p.bytes)));
         crate::txn::kept(self, |own| if let Own::Table(_, Some(t)) = own { keep(t) });
-        if let Some((s, name, _)) = put.filter(|(_, name, _)| crate::txn::keeps(&Own::Table(name.to_string(), None))) {
+        if let Some((s, name, _)) = put.filter(|(_, name, _)| crate::txn::undo_wants(&Own::Table(name.to_string(), None))) {
             all.get(s).and_then(|x| x.tables.get(name)).into_iter().for_each(keep); // (the rows this change takes the place of)
         }
         if !kept.is_empty() {
