@@ -224,9 +224,8 @@ impl ScalarUDFImpl for Concat {
                 t => Err(refused("42883", format!("struct_concat takes STRUCTs, not a {t}"))),
             })
             .collect::<Result<Vec<_>>>()?;
-        // (a struct whose fields are numbered as DataFusion's row numbers them, c0, c1, … is unnamed; when every one is, the fields
-        // are numbered anew, as DuckDB's tuples are, and none can be named alike)
-        let unnamed = structs.iter().all(|f| f.iter().enumerate().all(|(i, x)| x.name() == &format!("c{i}")));
+        // (where each is a ROW's, whose fields are unnamed, they are numbered anew, as DuckDB's tuples are, and none can be named alike)
+        let unnamed = structs.iter().all(|f| crate::leaves::is_row(f));
         let mut fields: Vec<FieldRef> = Vec::new();
         for f in structs {
             for x in f.iter() {
