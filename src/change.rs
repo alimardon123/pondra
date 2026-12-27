@@ -985,7 +985,7 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     let append = meta.key.is_empty();
     ensure!(meta.ids || !append, crate::codes::coded("0A000", format!("{table} was made before Pondra 0.19, and its rows have no row ids, which UPDATE, DELETE and MERGE need: copy it once (CREATE TABLE t2 AS SELECT * FROM {table}) and change the copy")));
     // (ADR-067 §7: autocommitted appends to this table land before this change reads it, or after it: never between)
-    let _gate = match closed {
+    let _gate = match closed || crate::together::closed(&table)? {
         true => None,
         false => Some(crate::locks::close(lake, std::slice::from_ref(&table)).await?),
     };
@@ -1908,8 +1908,20 @@ pub struct With {
     pub lets_go: Vec<String>,
 }
 
-/// `submit`, with what a transaction's commit writes beside its rows.
+impl With {
+    /// It writes rows and nothing else, and takes no key that another table's rows may name.
+    pub(crate) fn rows_alone(&self) -> bool {
+        let With { defined, puts, deletes, swaps, read: _, children, lets_go } = self;
+        defined.is_empty() && puts.is_empty() && deletes.is_empty() && swaps.is_empty() && children.is_empty() && lets_go.is_empty()
+    }
+}
+
+/// `submit`, with what a transaction's commit writes beside its rows: in the commit of the writes that share its turn of the lake's
+/// lock, where it has one with others (`together`).
 pub async fn submit_with(lake: &Lake, seq: &Sequencer, pending: &[Append], with: &With) -> Result<Outcome> {
+    if let Some(out) = crate::together::handed(pending, with).await {
+        return out;
+    }
     loop {
         match queue_with(lake, seq, pending, with).await?.outcome().await? {
             Outcome::Retry(r) if r.is_empty() => tokio::time::sleep(std::time::Duration::from_millis(10)).await, // (views changed: pack again)
@@ -2191,6 +2203,7 @@ pub async fn companion(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()>
     if meta.changed {
         return Ok(());
     }
+    crate::together::by_itself()?;
     let mut deleted = TableMeta::with_list(crate::store::Stored::replaced(meta.list()));
     (deleted.tiered, deleted.ids) = (lake.visible(), true);
     let changed = { let mut entry = meta.clone(); entry.changed = true; entry.past_from = meta.past_from.or(Some((0, 0))); entry }; // (its past kept whole from here: `past.rs`)
@@ -2390,11 +2403,39 @@ pub struct Asked {
     pub waits: bool,
 }
 
+/// The table a change writes and closes, where it is one of few rows that lands beside others (`together::in_turn`): a plain INSERT or
+/// an upsert of rows it gives itself, or an UPDATE or DELETE that names its rows' keys. None: it may read or write any number of
+/// rows, and the others would wait for it.
+pub(crate) async fn beside(lake: &Lake, stmt: &crate::write::Stmt, scope: &crate::rights::Scope) -> Option<(Vec<String>, Vec<String>)> {
+    use crate::write::Stmt;
+    let given = |q: &str| q.len() <= 64 << 10 && crate::rules::rows::plain_values(q);
+    let (None, table) = crate::ddl::resolve(lake, &stmt.table()).await.ok()? else { return None };
+    let stored = lake.cat.meta(&table_key(&table)).await.ok()??;
+    let few = match stmt {
+        Stmt::Insert(_, q) | Stmt::InsertInto(_, _, q) => given(q),
+        Stmt::Merge(m) => m.upsert.as_ref().is_some_and(|u| u.query.len() <= 64 << 10 && u.rows.is_some_and(|(_, rows)| rows <= crate::together::FEW)),
+        // (one that takes a key that rows of another table may name looks for those, with the lock its own)
+        Stmt::Delete(..) if stored.kept_for.is_some() => false,
+        _ => crate::txn::point_change(lake, &table, &stored, stmt, scope).is_some(),
+    };
+    few.then(|| (vec![table.clone()], vec![table]))
+}
+
+/// A change another node sent (`write::ChangeBody`), carried out here on its table's leader (`run`) in its turn of the lake's `lock`
+/// (`together::in_turn`), in its own scope.
+pub async fn sent_in_turn(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeLock, b: crate::write::ChangeBody, scope: &crate::rights::Scope) -> Result<Value> {
+    let beside = match crate::write::parse(&b.sql) {
+        Some(stmt) if b.sent.is_empty() => beside(lake, &stmt, scope).await,
+        _ => None,
+    };
+    crate::together::in_turn(lake, lock, beside, || run_sent(lake, seq, &b, scope)).await
+}
+
 /// A change another node sent (`write::ChangeBody`), carried out here on its table's leader (`run`), the lake's lock held by
 /// the caller: over the rows sent with it, and as its node said (`Asked`), in a session of its own (`seq::telling`: this process may
 /// lead for a moment within one).
-pub async fn run_sent(lake: &Lake, seq: &Sequencer, b: crate::write::ChangeBody, scope: &crate::rights::Scope) -> Result<Value> {
-    let (sent, asked) = (Arc::new(unpack(&b.sent)?), b.asked.unwrap_or_default());
+pub async fn run_sent(lake: &Lake, seq: &Sequencer, b: &crate::write::ChangeBody, scope: &crate::rights::Scope) -> Result<Value> {
+    let (sent, asked) = (Arc::new(unpack(&b.sent)?), b.asked.clone().unwrap_or_default());
     let scope = match asked.fence {
         Some(f) => scope.clone().fenced(f),
         None => scope.clone(),

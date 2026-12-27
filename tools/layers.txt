@@ -266,6 +266,7 @@ shown engine
 index engine
 intervals engine
 time_text engine
+together engine
 stamp_text engine
 json_rows engine
 keys_below engine

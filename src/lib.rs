@@ -320,6 +320,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod rerun;
 #[cfg(feature = "lake")] mod view_clauses;
 #[cfg(feature = "lake")] mod time_steps;
+#[cfg(feature = "lake")] mod together; // (writes that wait for the lake's lock, checked side by side and landed in one commit)
 #[cfg(feature = "lake")] mod top;
 #[cfg(feature = "lake")] mod rules_of_change; // (how each kind of plan node takes a change, and a view's way from its plan: step 11, G1)
 #[cfg(feature = "lake")] mod by_difference; // (a GROUP BY view takes an UPDATE or a DELETE by its difference: ADR-208)
