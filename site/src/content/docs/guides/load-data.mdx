@@ -101,7 +101,24 @@ adds its rows twice. To load each file once, use [COPY INTO](/pondra/guides/load
 <Ways ours sql={`-- Every file of the pattern, read in one statement
 INSERT INTO shipments
 SELECT id, code, parcel, kg, city
-FROM read_csv('part*.csv', header => true)`} />
+FROM read_csv('part*.csv', header => true)`}
+  python={`# Every file of the pattern, read in one statement
+    db.write_table(
+        "shipments",
+        """
+        SELECT id, code, parcel, kg, city
+        FROM read_csv('part*.csv', header => true)
+        """,
+        mode="append",
+    )`}
+  javascript={`// Every file of the pattern, read in one statement
+    await db.writeTable(
+      "shipments",
+      "SELECT id, code, parcel, kg, city "
+        + "FROM read_csv('part*.csv', header => true)",
+      { mode: "append" },
+    );`}
+/>
 
 ```text
 +----+------+--------+------+-------+
@@ -124,7 +141,26 @@ places.
 <Ways ours sql={`-- kg as a decimal with two places; the other columns as read
 INSERT INTO shipments
 SELECT id, code, parcel, kg, city
-FROM read_csv('more.csv', header => true, types => {'kg': 'DECIMAL(6,2)'})`} />
+FROM read_csv('more.csv', header => true, types => {'kg': 'DECIMAL(6,2)'})`}
+  python={`# kg as a decimal with two places; the other columns as read
+    db.write_table(
+        "shipments",
+        """
+        SELECT id, code, parcel, kg, city
+        FROM read_csv('more.csv', header => true,
+          types => {'kg': 'DECIMAL(6,2)'})
+        """,
+        mode="append",
+    )`}
+  javascript={`// kg as a decimal with two places; the other columns as read
+    await db.writeTable(
+      "shipments",
+      "SELECT id, code, parcel, kg, city "
+        + "FROM read_csv('more.csv', header => true, "
+        + "types => {'kg': 'DECIMAL(6,2)'})",
+      { mode: "append" },
+    );`}
+/>
 
 ```text
 +----+------+--------+------+-------+
@@ -146,7 +182,20 @@ them when the file's columns come in another order.
 <Ways ours sql={`-- The JSON file's rows, with its columns named
 INSERT INTO shipments (id, code, parcel, kg, city)
 SELECT id, code, parcel, kg, city
-FROM 'more.json'`} />
+FROM 'more.json'`}
+  python={`# The JSON file's rows, with its columns named
+    db.write_table(
+        "shipments",
+        "SELECT id, code, parcel, kg, city FROM 'more.json'",
+        mode="append",
+    )`}
+  javascript={`// The JSON file's rows, with its columns named
+    await db.writeTable(
+      "shipments",
+      "SELECT id, code, parcel, kg, city FROM 'more.json'",
+      { mode: "append" },
+    );`}
+/>
 
 ```text
 +----+------+--------+------+-------+
