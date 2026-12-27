@@ -150,6 +150,7 @@ mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
+mod brackets; // (`(id)::text`: a name read without the brackets round it, before a pass looks for a column)
 mod dotted_keys; // (`payload.userId`: a key read by a dot kept as it is written, before a name is folded)
 mod folded; // (a name written without quotes read in lower case, before a pass compares it)
 mod using; // (the one column a join by names makes, `USING (k)`: the front's pass)
@@ -421,6 +422,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] pub use pondra_catalog::members;
 #[cfg(feature = "lake")] pub mod node;
 #[cfg(feature = "lake")] mod objects;
+#[cfg(feature = "lake")] mod old_rows; // (a changed table's old rows, left out by a filter where it is read)
 #[cfg(feature = "lake")] mod own_keys; // (what this machine signs its requests to a cloud with, found out before a bucket's store is made)
 #[cfg(feature = "lake")] use pondra_catalog::kinds; // (the catalog's kinds table: what each kind of object is, as the registry lists it)
 #[cfg(feature = "lake")] mod oom;
