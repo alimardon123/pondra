@@ -132,6 +132,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    parts before it wrote is out of its transaction's sight while it reads, and goes back whether it answered, failed or was dropped.
    So no way to read a table knows about it, and another statement of the session, or its COMMIT, waits till they are back
    (`all_there`): its rows, or the statement's, would be lost. Two parts never change one row (`unwritten`). `cargo test --lib what_a_statement_wrote_is_out_of_sight`.
+665. **A session's own tables, views, functions and secrets change through `temp::Session::put` alone**, which keeps what each was with
+   the open transaction, or with the statements sent with it (`txn::undoes`): a ROLLBACK, one to a savepoint and an error put it back
+   (`Sessions::undo`), as they drop the lake's writes. So a statement on them runs in any transaction, with no notice, and a new kind of
+   object is one more `Own`. `cargo test --lib statements_sent_together_change_a_temporary_table`, `a_rollback_undoes_a_copy_into`;
+   `tests/forms/temp_transactions.slt`.
 664. **Rows of a table with an enforced UNIQUE go in unchecked only where they give it no value, and say so** (`txn::gives_unique`,
    `Looked::uniques`, ADR-187): an UPDATE that sets neither the key nor a UNIQUE's column, or a DELETE, under its rows' locks. The log
    takes them while the table has the UNIQUEs they name (`Src::keeps_uniques`), and their leader carries out any other. They bring

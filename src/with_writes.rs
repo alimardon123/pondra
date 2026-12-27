@@ -485,8 +485,8 @@ pub async fn run(app: &App, w: &WithWrites, who: Who, job: Option<String>) -> Re
     if w.steps.is_empty() && !w.rest_locks {
         return routines::one_of(app, &w.rest, who, job, false).await; // (a lone write: its own checks, and its job's; cut by its caller)
     }
-    temps(w)?;
     let reads = reads_with_views(app, w, &who.scope).await?;
+    temps(w, &reads)?;
     let runs = how(&w.parts, &reads, &w.names)?;
     crate::txn::apart(app).await?; // (sent with others and no BEGIN: its parts land together, whatever each of them writes)
     if let (Some(j), false) = (&job, crate::txn::open()) {
@@ -726,16 +726,20 @@ async fn names(app: &App, w: &WithWrites, scope: &crate::rights::Scope) -> Resul
     Ok(())
 }
 
-/// A write into a temporary table lands at once, outside the transaction the steps share: refused, before anything runs.
-fn temps(w: &WithWrites) -> Result<()> {
-    let (tables, _) = crate::temp::listed();
-    match w.parts.iter().filter_map(|p| p.write.as_ref()).find(|wr| tables.iter().any(|(t, _)| *t == wr.table)) {
-        Some(wr) => Err(crate::codes::coded("0A000", format!("WITH … {}: it writes a temporary table, which would land at once, outside the transaction: write it in a statement of its own", wr.said))),
-        None => Ok(()),
+/// A table of the session's own changes at once, in sight of whatever reads it next: one that a part wrote is neither read nor changed by one
+/// after it, which would see it as the statement left it.
+fn temps(w: &WithWrites, reads: &[Vec<String>]) -> Result<()> {
+    let (own, _) = crate::temp::listed();
+    for (i, wrote) in w.parts.iter().enumerate().filter_map(|(i, p)| Some((i, p.write.as_ref()?))).filter(|(_, wrote)| own.iter().any(|(t, _)| *t == wrote.table)) {
+        let again = |(p, reads): (&Part, &Vec<String>)| reads.contains(&last(&wrote.table)) || p.write.as_ref().is_some_and(|w| w.table == wrote.table && !w.adds);
+        if w.parts.iter().zip(reads).skip(i + 1).any(again) {
+            return Err(crate::codes::coded("0A000", format!("WITH … {}: another part of the statement reads or changes {}, a temporary table, and would see what this one wrote; run that part in a statement after this one", wrote.said, wrote.table)));
+        }
     }
+    Ok(())
 }
 
-/// What each part reads, as `before` looks at it: its own names, and those of the views it names (stored or temporary, and the views
+/// What each part reads, as `how` looks at it: its own names, and those of the views it names (stored or temporary, and the views
 /// those name), as the views' text reads them.
 async fn reads_with_views(app: &App, w: &WithWrites, scope: &crate::rights::Scope) -> Result<Vec<Vec<String>>> {
     let mut out = vec![];

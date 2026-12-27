@@ -312,3 +312,27 @@ WITH u AS (UPDATE wdep SET n = 0 WHERE id = 5 RETURNING id) INSERT INTO wout (id
 
 statement ok
 DROP TABLE wout, wsub, wdep
+
+# a table of the session's own changes at once: read by the parts after it, it would show what was written (Postgres reads it as it was)
+statement ok
+CREATE TEMP TABLE wtemp (id INT)
+
+statement error 0A000 a temporary table, and would see what this one wrote
+WITH i AS (INSERT INTO wtemp VALUES (1) RETURNING id) SELECT count(*) FROM wtemp
+
+statement error 0A000 a temporary table, and would see what this one wrote
+WITH i AS (INSERT INTO wtemp VALUES (1) RETURNING id) UPDATE wtemp SET id = 2
+
+query T
+WITH i AS (INSERT INTO wtemp VALUES (1) RETURNING id), j AS (INSERT INTO wtemp VALUES (2) RETURNING id) SELECT count(*) FROM i, j
+----
+1
+
+query T
+SELECT id FROM wtemp ORDER BY id
+----
+1
+2
+
+statement ok
+DROP TABLE wtemp

@@ -445,6 +445,19 @@ struct Owed {
     sets: Option<Sets>, // its session's settings around its SETs (`Sets`): None until it has one
     tidies: bool,       // it made or wrote a temporary table with an ON COMMIT (`tidies`)
     advisory: bool,     // it took a transaction-level advisory lock (`advisory`)
+    own: Vec<crate::temp::Own>, // what it changed of its session's own tables, views and functions, each as it was, the last last (`undoes`)
+}
+
+impl Owed {
+    /// Is there nothing to do?
+    fn none(&self) -> bool { self.sets.is_none() && !self.tidies && !self.advisory && self.own.is_empty() }
+
+    /// Keeps `was`, unless it holds that object from before already: as it was at `since` (its last savepoint, `Mark::own`).
+    fn undoes(&mut self, was: crate::temp::Own, since: usize) {
+        if !self.own[since..].iter().any(|o| o.is(&was)) {
+            self.own.push(was);
+        }
+    }
 }
 
 /// A session's settings around the SETs of its open transaction or its implicit block (`sets`), copied as the first one
@@ -470,7 +483,8 @@ fn back(x: &mut Settings, now: &Settings, then: &Settings) {
 
 /// What the end of a transaction (or of an implicit block) of session `s` leaves to do there, done as this drops, so a COMMIT
 /// that is cancelled while it is sent does it too: the session's settings are as the COMMIT leaves them (`committed`) or as
-/// they were before the transaction (`Sets`), its temporary tables' ON COMMIT is done (`Sessions::at_end`), and its advisory
+/// they were before the transaction (`Sets`), its own tables, views and functions too where it was rolled back
+/// (`Sessions::undo`), its temporary tables' ON COMMIT is done (`Sessions::at_end`), and its advisory
 /// locks taken at transaction level go (`advisory::Held::over`). Dropped
 /// outside the book's lock: it takes the sessions', which is never taken inside the book's (`temp::Sessions::stale`).
 struct After<'a> {
@@ -491,6 +505,9 @@ impl Drop for After<'_> {
     fn drop(&mut self) {
         if let Some(sets) = self.owed.sets.take() {
             self.at.set(self.s, |x| back(&mut x.settings, &sets.now, if self.committed { &sets.kept } else { &sets.began }));
+        }
+        if !self.committed && !self.owed.own.is_empty() {
+            self.at.undo(self.s, std::mem::take(&mut self.owed.own));
         }
         if self.owed.tidies {
             self.at.at_end(self.s);
@@ -545,7 +562,7 @@ impl Block {
     fn owe<R>(&self, f: impl FnOnce(&mut Owed) -> R) -> R {
         let mut owed = self.owed.lock().unwrap();
         let out = f(&mut owed);
-        self.owes.store(owed.sets.is_some() || owed.tidies || owed.advisory, Ordering::Release);
+        self.owes.store(!owed.none(), Ordering::Release);
         out
     }
 
@@ -665,6 +682,7 @@ struct Mark {
     kept: Kept,
     keys: BTreeMap<String, Vec<String>>, // (each keyed table's key whose rows it kept: a DROP since forgets its `ByKey`)
     sets: Option<Sets>, // (its session's settings then, if it had SET one)
+    own: usize,         // (how many changes of its session's own objects it had kept then: `Owed::own`)
     waits: Waits,       // (which keys waited then: `Txn::waits`)
     moved: bool,        // a table it had made then goes by another name since (`Txn::moved`): what runs at once couldn't be forgotten here (`made_at_once`)
 }
@@ -3349,7 +3367,7 @@ fn savepoint(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     on_open(s, "SAVEPOINT", "SAVEPOINT", |t| {
         refused(t, || None)?;
         t.part += 1;
-        t.marks.push(Mark { name, part: t.part, tables: t.tables.clone(), reads: t.reads.clone(), kept: t.kept.clone(), keys: key_columns_of(t), sets: t.owed.sets.clone(), waits: t.waits.clone(), moved: false });
+        t.marks.push(Mark { name, part: t.part, tables: t.tables.clone(), reads: t.reads.clone(), kept: t.kept.clone(), keys: key_columns_of(t), sets: t.owed.sets.clone(), own: t.owed.own.len(), waits: t.waits.clone(), moved: false });
         Ok(())
     })
 }
@@ -3369,14 +3387,14 @@ fn release_savepoint(s: &str, sql: &str) -> Result<(&'static str, Option<String>
 }
 
 /// `ROLLBACK [WORK] TO [SAVEPOINT] name`: the kept writes and reads go back to the savepoint, which stays, and a failed
-/// state is cleared, so the transaction goes on. The session's settings are as they were then too. Row locks taken since
+/// state is cleared, so the transaction goes on. The session's settings and its own tables are as they were then too. Row locks taken since
 /// are let go of (ADR-184).
 async fn rollback_to(s: &str, sql: &str) -> Result<(&'static str, Option<String>)> {
     let name = savepoint_name(sql)?;
-    let (mut then, mut locked) = (None, None);
+    let (mut then, mut undone, mut locked) = (None, vec![], None);
     let out = on_open(s, "ROLLBACK TO SAVEPOINT", "ROLLBACK", |t| {
         let i = mark_of(t, &name)?;
-        let Mark { part, tables, reads, kept, keys, sets, waits, .. } = t.marks[i].clone();
+        let Mark { part, tables, reads, kept, keys, sets, own, waits, .. } = t.marks[i].clone();
         locked = t.locked.then(|| (place(t), part));
         // (the savepoint's tables alone: one of a name since may be another, with another key)
         t.by_key = keys.iter().map(|(name, key)| Ok((name.clone(), ByKey::of(key, tables.get(name))?))).collect::<Result<_>>()?;
@@ -3388,10 +3406,17 @@ async fn rollback_to(s: &str, sql: &str) -> Result<(&'static str, Option<String>
         t.failed = None;
         // (its settings where it SET any since: the savepoint's, or those before the transaction where no SET came before it)
         then = std::mem::replace(&mut t.owed.sets, sets.clone()).map(|o| (o.now, sets.map_or(o.began, |at| at.now)));
+        undone = t.owed.own.split_off(own);
         Ok(())
     })?;
-    if let (Some(n), Some((now, then))) = (crate::temp::here(), then) {
-        n.at.set(s, |x| back(&mut x.settings, &now, &then)); // (past the book's lock: `After`)
+    if let Some(n) = crate::temp::here() {
+        // (past the book's lock: `After`)
+        if let Some((now, then)) = then {
+            n.at.set(s, |x| back(&mut x.settings, &now, &then));
+        }
+        if !undone.is_empty() {
+            n.at.undo(s, undone);
+        }
     }
     if let Some((place, part)) = locked {
         crate::locks::back_to(place, part).await;
@@ -3654,6 +3679,25 @@ pub fn sets(n: &crate::temp::Named, local: bool, f: &dyn Fn(&mut Settings)) -> b
 /// (`temp::ends`). False: the session is in neither.
 pub fn tidies() -> bool { crate::temp::here().is_some_and(|n| owing(&n, |o| o.tidies = true).is_some()) }
 
+/// Keeps `was`, what the current session held of one of its own objects before the statement that runs changed it, with its open
+/// transaction, or with the statements sent with it (`sent_together`), as their other writes are: a ROLLBACK puts it back
+/// (`Sessions::undo`). What a statement changes that is sent alone, or runs in a script, stands as it is done. (Called inside the
+/// sessions' lock: `Session::put`.)
+pub(crate) fn undoes(was: crate::temp::Own) {
+    let Some(n) = crate::temp::here() else { return };
+    {
+        let mut book = n.at.book.lock().unwrap();
+        // (one the block's statements began is over as they land, and the block with it)
+        if let Some(t) = book.txns.get_mut(&n.name).filter(|t| t.state == State::Open && (t.implicit.is_none() || n.block.is_none())) {
+            let since = t.marks.last().map_or(0, |m| m.own);
+            return t.owed.undoes(was, since);
+        }
+    }
+    if let Some(b) = n.block.as_ref().filter(|_| sent_together()) {
+        b.owe(|o| o.undoes(was, 0));
+    }
+}
+
 /// The end of request `n`'s open transaction, or of its implicit block, lets go of the advisory locks taken at its level
 /// (`advisory::Held::over`). False: it is in neither.
 pub fn advisory(n: &crate::temp::Named) -> bool { owing(n, |o| o.advisory = true).is_some() }
@@ -3728,6 +3772,14 @@ pub async fn together(app: &crate::app::App) -> Result<()> {
 /// them, and before one of them that commits by itself (`apart`). Whether there was anything. An error is the commit's, and
 /// nothing of it is written: refused, or ended while it sat idle.
 pub async fn land(app: &crate::app::App) -> Result<bool> {
+    let wrote = landed(app).await?;
+    // (what they changed of their session's own stays from here: `undoes`)
+    let own = block().is_some_and(|b| b.owes.load(Ordering::Acquire) && b.owe(|o| !std::mem::take(&mut o.own).is_empty()));
+    Ok(wrote || own)
+}
+
+/// `land`, for what they wrote in the lake.
+async fn landed(app: &crate::app::App) -> Result<bool> {
     let taken = crate::temp::here().and_then(|n| n.block.as_ref()?.taken(&n.at, &n.name));
     let Some(mut t) = taken else { return Ok(false) };
     if t.state != State::Open {
@@ -4164,6 +4216,8 @@ fn with_own<R>(f: impl FnOnce(&mut Txn) -> R) -> Result<Option<R>> {
 pub fn gate(lake: &Lake, sql: &str) -> Result<()> {
     let Some(s) = crate::temp::current() else { return Ok(()) };
     let Some(at) = crate::temp::sessions(lake) else { return unopened(sql) };
+    let read_only = at.book.lock().unwrap().txns.get(&s).is_some_and(|t| t.read_only);
+    let word = read_only.then(|| written_word(sql)).flatten(); // (outside the book's lock, as it asks the sessions)
     let mut book = at.book.lock().unwrap();
     let Some(t) = book.txns.get_mut(&s) else {
         drop(book);
@@ -4173,7 +4227,7 @@ pub fn gate(lake: &Lake, sql: &str) -> Result<()> {
         return Err(t.idle.ended());
     }
     t.used = Instant::now();
-    refused(t, || write_word(sql))?;
+    refused(t, || word)?;
     let setting = is_setting(sql);
     if t.level == Level::Committed || (!t.ran && !setting) {
         t.snapshot = lake.visible();
@@ -4186,10 +4240,17 @@ pub fn gate(lake: &Lake, sql: &str) -> Result<()> {
 
 /// A statement in a session with no transaction open: a write is refused under `default_transaction_read_only`.
 fn unopened(sql: &str) -> Result<()> {
-    match default_read_only().then(|| write_word(sql)).flatten() {
+    match default_read_only().then(|| written_word(sql)).flatten() {
         Some(w) => Err(read_only(&w)),
         None => Ok(()),
     }
+}
+
+/// The word of the write that `sql` makes (`write_word`): none for rows of one of the session's own tables, which READ ONLY takes, as
+/// in Postgres (it makes and drops none of them there).
+fn written_word(sql: &str) -> Option<String> {
+    let rows = |s: Stmt| matches!(s, Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_)) && crate::temp::own(&s);
+    write_word(sql).filter(|_| !crate::write::parse(sql).is_some_and(rows))
 }
 
 /// The words Postgres names a statement by in its errors and notices (25006, the DDL notice), for a parsed statement.
@@ -4427,7 +4488,7 @@ fn is_ddl(stmt: &Stmt) -> bool {
 /// What a statement that runs at once in this session's open transaction gets before it runs (ADR-067 §8): None when no
 /// transaction is open, or the statement runs at once already (`at_once`). Otherwise the refusals (`writable`, and 0A000
 /// under REPEATABLE READ: its snapshot can't see what the DDL makes), and the notice to send once it has run. None too in a
-/// transaction its client didn't begin (`together`): it asked for none, and a temporary table's CREATE runs as it does alone.
+/// transaction its client didn't begin (`together`): it asked for none.
 fn at_once_notice(word: &str) -> Result<Option<String>> {
     if once() || with_own(|_| ())?.is_none() || !begun() {
         return Ok(None);
@@ -4441,10 +4502,6 @@ fn at_once_notice(word: &str) -> Result<Option<String>> {
     }
     Ok(Some(crate::rules::txn::ran_at_once(word)))
 }
-
-/// A temporary table's CREATE in this session's open transaction (`temp.rs`): it runs at once too, with the same checks and
-/// notice as DDL (`at_once_notice`).
-pub fn temp_at_once() -> Result<Option<String>> { at_once_notice("CREATE TEMP TABLE") }
 
 /// DDL in this session's open transaction runs at once (ADR-067 §8): a commit of its own that ROLLBACK won't undo (the
 /// notice says so, once it has run: `on_node_listed`). Refused by name on a table this transaction has written, and under
