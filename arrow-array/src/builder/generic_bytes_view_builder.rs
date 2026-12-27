@@ -729,6 +729,7 @@ pub fn make_view(data: &[u8], block_id: u32, offset: u32) -> u128 {
 
 #[cfg(test)]
 mod tests {
+    use crate::StringViewArray;
     use core::str;
 
     use arrow_buffer::ArrowNativeType;

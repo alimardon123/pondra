@@ -561,6 +561,23 @@ fn moved_alike<T: ArrowTimestampType>(
     near.then(|| l.unary(|v| v + by))
 }
 
+/// Every day of `l` moved by one interval, or back by it (`minus`), as one sum: a time that is no whole day goes nowhere. `None`
+/// where months differ in length, or a day is far from any year in use, as `moved_alike` has it.
+fn days_moved_alike(
+    l: &PrimitiveArray<Date32Type>,
+    by: IntervalMonthDayNano,
+    minus: bool,
+) -> Option<PrimitiveArray<Date32Type>> {
+    const FAR: i64 = 36_500_000;
+    if by.months != 0 {
+        return None;
+    }
+    let by = (i64::from(by.days) + by.nanoseconds / 86_400_000_000_000) * if minus { -1 } else { 1 };
+    let (by, far) = (i32::try_from(by).ok()?, i32::try_from(FAR - by.abs()).ok()?);
+    let near = l.values().iter().fold(true, |near, v| near & (*v < far) & (*v > -far));
+    near.then(|| l.unary(|v| v + by))
+}
+
 /// Arithmetic trait for date arrays
 trait DateOp: ArrowTemporalType {
     fn add_year_month(timestamp: Self::Native, delta: i32) -> Result<Self::Native, ArrowError>;
@@ -831,6 +848,16 @@ fn date_op<T: DateOp>(
         _ => {}
     }
 
+    let minus = matches!(op, Op::Sub | Op::SubWrapping);
+    if let (Date32, Interval(MonthDayNano), false, true) = (T::DATA_TYPE, r_t, l_s, r_s) {
+        let one = r.as_primitive::<IntervalMonthDayNanoType>();
+        if one.null_count() == 0 && (minus || matches!(op, Op::Add | Op::AddWrapping)) {
+            if let Some(moved) = days_moved_alike(l.as_primitive(), one.value(0), minus) {
+                return Ok(Arc::new(moved));
+            }
+        }
+    }
+
     let l = l.as_primitive::<T>();
     match (op, r_t) {
         (Op::Add | Op::AddWrapping, Interval(YearMonth)) => {
@@ -1060,6 +1087,30 @@ mod tests {
         check::<TimestampMillisecondType>();
         check::<TimestampMicrosecondType>();
         check::<TimestampNanosecondType>();
+    }
+
+    /// A column of dates moved by one interval is each of them moved by it, whatever part of a day it has.
+    #[test]
+    fn dates_moved_by_one_interval_are_each_moved() {
+        let near: Vec<Option<i32>> = (0..3_000).map(|i| (i % 13 != 0).then_some(i * 7_919 % 90_000 - 40_000)).collect();
+        // (days near chrono's last, and past it: each is asked for)
+        let late = near.iter().copied().chain([Some(95_026_236)]).collect();
+        let past = near.iter().copied().chain([Some(i32::MAX - 3), None]).collect();
+        let hour = 3_600_000_000_000;
+        let by = [(0, 7, 0), (0, -40, 25 * hour), (0, 3, -hour), (0, 0, 7 * 24 * hour), (0, 0, -23 * hour), (0, i32::MAX, 0), (1, 0, 0), (-13, 2, 49 * hour)];
+        for days in [near, late, past] {
+            let array = Date32Array::from(days.clone());
+            for (months, d, nanos) in by {
+                let by = IntervalMonthDayNano::new(months, d, nanos);
+                let interval = Scalar::new(IntervalMonthDayNanoArray::from(vec![by]));
+                let each = |f: fn(i32, IntervalMonthDayNano) -> Option<i32>| days.iter().map(|t| t.map_or(Some(None), |t| f(t, by).map(Some))).collect::<Option<Vec<_>>>();
+                let (each, back) = (each(Date32Type::add_month_day_nano_opt), each(Date32Type::subtract_month_day_nano_opt));
+                for (moved, each) in [(add(&array, &interval), each), (sub(&array, &interval), back)] {
+                    let moved = moved.ok().map(|m| m.as_primitive::<Date32Type>().iter().collect::<Vec<_>>());
+                    assert_eq!(moved, each, "by {by:?}");
+                }
+            }
+        }
     }
 
     fn test_neg_primitive<T: ArrowPrimitiveType>(
