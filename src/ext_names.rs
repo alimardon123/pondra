@@ -671,6 +671,7 @@ pub async fn listed(state: &SessionState, spec: &Spec, places: &(dyn Fn(&str) ->
                 let put_as = |o: &ObjectMeta| Some(percent_encoding::percent_decode_str(o.location.as_ref()).decode_utf8().ok()?.into_owned()).filter(|n| *n != o.location.as_ref() && places(n).contains(&o.location));
                 there.retain(|o| below(o.location.as_ref(), at.prefix()) || named.contains(&o.location) || put_as(o).is_some_and(|n| below(&n, url.prefix())));
             }
+            there.retain(|o| !crate::lake_files::hidden(o.location.as_ref(), at.prefix().as_ref())); // (as `files('…')` lists)
             objects.extend(there.into_iter().map(|o| (at.clone(), o)));
             if glob.is_none() && !u.ends_with('/') && !objects.is_empty() {
                 break; // (one file, found)
