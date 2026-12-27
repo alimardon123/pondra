@@ -27350,10 +27350,10 @@ def formats():
                     # (a cell that its column's guessed type can't hold: ours reads the column again as a wider one, ADR-188;
                     # the extension guesses by itself, and names the row)
                     check = f"CSV corpus: {name}: read_csv reads all as DOUBLE, and read_csvw refuses the row by its line"
-                    got, said = q(f"DESCRIBE SELECT * FROM {csv_sql}"), str(refused(f"SELECT * FROM {csvw_sql}"))
-                    checks[check] = not built and [c["column_type"] for c in got] == ["DOUBLE"] and "at line 1500" in said
+                    types, said = q(f"DESCRIBE SELECT * FROM {csv_sql}"), str(refused(f"SELECT * FROM {csvw_sql}"))
+                    checks[check] = not built and [c["column_type"] for c in types] == ["double precision"] and "at line 1500" in said
                     if not checks[check]:
-                        print(f"formats corpus {name}: built-in {built or got} csvw {said}")
+                        print(f"formats corpus {name}: built-in {built or types} csvw {said}")
                 elif built:
                     csvw_refusal = refused(f"SELECT * FROM {csvw_sql}")
                     checks[check] = bool(built) and bool(csvw_refusal)
