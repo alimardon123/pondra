@@ -706,6 +706,9 @@ fn by_words(text: &str) -> &'static str {
         _ if has("ambiguous reference to unqualified field") => "42702",                        // ambiguous_column (DataFusion's words: `age` that both sides of a join have)
         _ if has("no field named") || has("not found in struct") || has("column") && has("not found") || has("no column ") || has("column \"") && has("\" of relation \"") && has("does not exist") => "42703", // undefined_column
         _ if has("constraint \"") && has("\" of relation \"") && has("does not exist") => "42704", // undefined_object (Postgres's code for a constraint that isn't there)
+        _ if has("cannot cast type ") => "42846",                                               // cannot_coerce (`[1]::INT`)
+        _ if has("limit must be >=") => "2201W",                                               // invalid_row_count_in_limit_clause
+        _ if has("offset must be >=") => "2201X",                                              // invalid_row_count_in_result_offset_clause
         _ if has("which is not a composite type") => "42809",                                   // wrong_object_type (`(1).a`)
         _ if has("operator does not exist") || has("unary operator '") => "42883", // undefined_function (`1 = [1]`, `unlike`; `-'a'`)
         _ if has("types ") && has("cannot be matched") || has("must be type boolean, not type") || has("cannot subscript type") => "42804", // datatype_mismatch (a CASE, UNION or ARRAY of two such types, `unlike`)

@@ -156,6 +156,7 @@ fn function(said: &str) -> Option<String> {
     }
     match (f, &all[..]) {
         ("nullif", [a, b]) => return Some(format!("operator does not exist: {a} = {b}")),
+        ("pondra_uuid" | "pondra_json" | "pondra_jsonb", [a, ..]) => return Some(format!("cannot cast type {a} to {}", &f["pondra_".len()..])), // (what a cast to it calls)
         ("array_element", [a, _]) => return Some(format!("cannot subscript type {a}: it is no list, STRUCT or MAP")),
         _ => {}
     }
@@ -177,6 +178,18 @@ fn other(said: &str) -> Option<String> {
     }
     if said.contains(" to grouping function is not in grouping columns") {
         return Some("arguments to GROUPING must be grouping expressions of the associated query level".into());
+    }
+    let cast = ["This feature is not implemented: Unsupported CAST from ", "This feature is not implemented: Unsupported TRY_CAST from "];
+    if let Some((before, after)) = cast.iter().find_map(|p| around(said, p)) {
+        let (a, rest) = typed(after)?;
+        return Some(format!("{before}cannot cast type {a} to {}", typed(rest.strip_prefix(" to ")?)?.0));
+    }
+    // (`WHERE 'a'`; a HAVING and a FILTER too, which the planner doesn't tell apart)
+    if let Some((before, after)) = around(said, "Cannot create filter with non-boolean predicate ") {
+        return Some(format!("{before}argument of WHERE must be type boolean, not type {}", typed(after.rsplit_once("' returning ")?.1)?.0));
+    }
+    if let Some((before, after)) = around(said, "Join condition must be boolean type, but got ") {
+        return Some(format!("{before}argument of JOIN/ON must be type boolean, not type {}", typed(after)?.0));
     }
     if let Some((before, after)) = around(said, "Cannot access field at argument 1: type ") {
         return Some(format!("{before}column notation applied to type {}, which is not a composite type", typed(after)?.0));
@@ -257,11 +270,21 @@ mod tests {
                 "function substring takes where to begin too: substring(name, 2), or substring(name, 2, 5) for five characters", "42883"),
             ("Argument Int64(0) to grouping function is not in grouping columns a, b", "arguments to GROUPING must be grouping expressions of the associated query level", "42803"),
             ("Cannot access field at argument 1: type Int64 is not Struct, Map, or Null", "column notation applied to type bigint, which is not a composite type", "42809"),
+            ("Cannot create filter with non-boolean predicate 'Utf8(\"it's\")' returning Utf8", "argument of WHERE must be type boolean, not type text", "42804"),
+            ("Join condition must be boolean type, but got Int64", "argument of JOIN/ON must be type boolean, not type bigint", "42804"),
+            ("LIMIT must be >= 0, '-1' was provided", "LIMIT must be >= 0, '-1' was provided", "2201W"),
+            ("OFFSET must be >=0, '-1' was provided", "OFFSET must be >=0, '-1' was provided", "2201X"),
             ("something the planner refuses in words nobody has read yet", "something the planner refuses in words nobody has read yet", "42000"),
         ] {
             let e = anyhow::Error::from(datafusion::error::DataFusionError::Plan(said.to_string()).context("type_coercion"));
             assert_eq!((crate::codes::words(&e).as_str(), crate::codes::of(&e)), (want, code), "{said}");
         }
+        for (said, want) in [("Unsupported CAST from List(Int64) to Int32", "cannot cast type bigint[] to integer"), ("Unsupported TRY_CAST from Boolean to Timestamp(µs, \"+00:00\")", "cannot cast type boolean to timestamp with time zone")] {
+            let e = anyhow::Error::from(datafusion::error::DataFusionError::NotImplemented(said.to_string()));
+            assert_eq!((crate::codes::words(&e).as_str(), crate::codes::of(&e)), (want, "42846"), "{said}");
+        }
+        let e = anyhow::Error::from(datafusion::error::DataFusionError::Plan(trail("pondra_uuid", "Int64", "UserDefined")));
+        assert_eq!((crate::codes::words(&e).as_str(), crate::codes::of(&e)), ("cannot cast type bigint to uuid", "42846"));
         // (what a function says as it runs, and what is the engine's own)
         for (said, code) in [("date_add function requires 2 arguments, got 3", "42883"), ("to_date function unsupported data type at index 1: Int64", "42883"), ("round_even takes a number, not Boolean", "42883"),
             ("Spill file schema mismatch: expected 2, got 3", "XX000"), ("UnionExec requires at least one input", "XX000"), ("Unsupported TopK aggregate value type: Binary", "XX000")] {
