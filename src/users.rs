@@ -239,6 +239,16 @@ pub enum Change {
     Each { all: Vec<Change> },
 }
 
+impl Change {
+    /// The changes it makes, one by one.
+    pub(crate) fn each(&self) -> &[Change] {
+        match self {
+            Change::Each { all } => all,
+            one => std::slice::from_ref(one),
+        }
+    }
+}
+
 
 // ---------------------------------------------------------------- identity providers (ADR-074)
 
@@ -1033,8 +1043,11 @@ async fn named(lake: &Lake, c: &Change) -> Result<()> {
 /// Refuses the first user who signs in at an open node, where they are no superuser: from then on the node answers nobody else (`any`), and
 /// this one could grant nothing, not even to themself. The node's own work, and the command line on its machine (`pondra token`), may.
 pub(crate) async fn may_lock(app: &crate::app::App, ddls: &[crate::ddl::Ddl], by: &crate::auth::Principal) -> Result<()> {
-    for d in ddls {
-        let crate::ddl::Ddl::Users(c) = d else { continue };
+    let users = ddls.iter().filter_map(|d| match d {
+        crate::ddl::Ddl::Users(c) => Some(c.each()),
+        _ => None,
+    });
+    for c in users.flatten() {
         let (Change::Create { name, .. } | Change::Alter { name, .. } | Change::CreateToken { user: name, .. }) = c else { continue };
         if by.door == "node" || !app.open().await {
             return Ok(());

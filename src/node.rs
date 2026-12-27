@@ -1079,6 +1079,26 @@ mod tests {
     /// sweep would read every table inside a statement's count). The returned mark is aborted by the caller.
     async fn lake_app() -> (crate::app::App, tokio::task::JoinHandle<()>) { lake_app_on(super::native(true)).await } // (a guest's node: `node::start_app` starts no loops)
 
+    /// The first user to sign in at an open node is a superuser, whatever else its statement does: one that puts it in a role as it makes it too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_user_to_sign_in_is_a_superuser_in_a_role_too() {
+        let (app, marks) = lake_app().await;
+        let by = crate::auth::Principal::token(crate::auth::Role::Admin);
+        for (sql, taken) in [
+            ("CREATE USER ann PASSWORD 'long enough'", false),
+            ("CREATE USER ann PASSWORD 'long enough' IN ROLE r", false),
+            ("CREATE USER ann PASSWORD 'long enough' SUPERUSER IN ROLE r", true),
+            ("CREATE ROLE ann IN ROLE r", true), // (it doesn't sign in)
+        ] {
+            let Some(crate::write::Stmt::Ddl(ddls)) = crate::write::parse(sql) else { panic!("{sql}") };
+            let said = crate::users::may_lock(&app, &ddls, &by).await;
+            assert_eq!(said.is_ok(), taken, "{sql}");
+            assert!(said.err().is_none_or(|e| crate::codes::of(&e) == "55000"), "{sql}");
+        }
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
     /// Lets go of the columns `app`'s lake holds in memory, once those that a last query's reads started to load are in: the next read is of
     /// the files.
     async fn cold(app: &crate::app::App) {
