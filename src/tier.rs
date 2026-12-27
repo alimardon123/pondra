@@ -26,6 +26,8 @@ use datafusion::parquet::file::properties::WriterProperties;
 use futures::{stream::{BoxStream, Fuse}, StreamExt, TryStreamExt};
 use std::collections::BTreeMap;
 
+pub(crate) mod reindex;
+
 pub use crate::log::{backlog, waiting};
 
 /// What the last `LogPass::waiting` pass found, so the next reads only the log after it: an idle table keeps an old mark
@@ -418,9 +420,11 @@ impl Swap {
     }
 
     /// Swaps it into `meta` if it still fits (`fits`), else lets it go (`let_go`): whether it did.
-    async fn onto(self, lake: &Lake, meta: &mut TableMeta) -> bool {
+    async fn onto(mut self, lake: &Lake, meta: &mut TableMeta) -> bool {
         match self.fits(meta) {
             true => {
+                // (the records let go are the table's as they are now: their stamps may have moved since they were read)
+                self.gone = meta.files.iter().filter(|f| self.gone.iter().any(|g| g.path == f.path)).cloned().collect();
                 crate::metrics::add(&lake.node.metrics.merges_swapped, 1);
                 self.apply(meta);
                 true
@@ -453,6 +457,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, nodes: &[String], me:
         return Ok(None);
     }
     let (shape, was) = (Swap::shape(meta), meta.shadows);
+    let seen = if checking { lake.cat.committed() } else { 0 }; // (what it is checked for may be news to the node that writes it)
     if !meta.key.is_empty() && (generations >= 8 || stale || soon(meta, crate::log::now_ms())) {
         // Tables other engines read compact fully (they see keyed tables as of their last full
         // compaction); the rest merge size-tiered runs.
@@ -461,7 +466,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, nodes: &[String], me:
             true => (Kind::Compact { upto: meta.tiered, rows: 0 }, "compact"), // everything: one row per key, deletes dropped
             false => (Kind::Squash { files: run.clone() }, "squash"),
         };
-        let (history, merged): (Vec<DataFile>, Vec<DataFile>) = crate::pace::slice(&lake.node, kind, deal(lake, vec![Job::new(table, meta, job)], nodes, me)).await?.into_iter().partition(|f| f.until > 0);
+        let (history, merged): (Vec<DataFile>, Vec<DataFile>) = crate::pace::slice(&lake.node, kind, deal(lake, vec![Job { seen, ..Job::new(table, meta, job) }], nodes, me)).await?.into_iter().partition(|f| f.until > 0);
         let new: Vec<String> = merged.iter().map(|f| f.path.clone()).collect();
         // (its delete markers, kept to shadow what's older: positions of its own files, `shadow`)
         let mut after = meta.clone();
@@ -508,7 +513,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, nodes: &[String], me:
     if groups.is_empty() {
         return Ok(None);
     }
-    let jobs: Vec<Job> = groups.iter().map(|g| Job::new(table, meta, Kind::Merge { files: g.clone() })).collect();
+    let jobs: Vec<Job> = groups.iter().map(|g| Job::new(table, meta, Kind::Merge { files: g.clone(), alone: false })).collect();
     // (one after another on a node, each with the row group it reads and the one it writes, unless its caller or the table's
     // writes wait for them: nobody waits for a round's, and beside a load two held an eighth of its memory, ADR-117)
     let a_node = if now_anyway || checking || behind(small.len(), generations) { usize::MAX } else { 1 };
@@ -556,6 +561,14 @@ async fn without_struct_ids(lake: &Lake, table: &str, meta: &mut TableMeta, at_m
     Ok((lacking, through))
 }
 
+/// The footer of a Parquet file of the lake's, whose size its record keeps.
+async fn footer(lake: &Lake, ctx: &datafusion::prelude::SessionContext, f: &DataFile) -> Result<std::sync::Arc<datafusion::parquet::file::metadata::ParquetMetaData>> {
+    let url = crate::scan::listed(&lake.full(&f.path))?;
+    let store = ctx.runtime_env().object_store(&url)?;
+    let object = object_store_df::ObjectMeta { location: url.prefix().clone(), last_modified: Default::default(), size: f.bytes, e_tag: None, version: None };
+    datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata::new(store.as_ref(), &object).fetch_metadata().await.with_context(|| format!("{}: its Parquet footer", f.path))
+}
+
 /// Do a file's struct columns' fields have their field ids (`field_ids`)? Its Parquet footer says. A file whose size
 /// its record doesn't keep is taken as having none (rewriting it costs a write, nothing else), and so is one in another
 /// format (`DataFile::format`), kept from before the table went back to Parquet to publish: it has no Parquet footer,
@@ -565,10 +578,7 @@ async fn struct_ids(lake: &Lake, ctx: &datafusion::prelude::SessionContext, f: D
     if f.bytes == 0 || !f.format.is_empty() {
         return Ok(false);
     }
-    let url = crate::scan::listed(&lake.full(&f.path))?;
-    let store = ctx.runtime_env().object_store(&url)?;
-    let object = object_store_df::ObjectMeta { location: url.prefix().clone(), last_modified: Default::default(), size: f.bytes, e_tag: None, version: None };
-    let md = datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata::new(store.as_ref(), &object).fetch_metadata().await.with_context(|| format!("{}: its Parquet footer", f.path))?;
+    let md = footer(lake, ctx, &f).await?;
     let schema = datafusion::parquet::arrow::parquet_to_arrow_schema(md.file_metadata().schema_descr(), None)?;
     Ok(schema.fields().iter().all(|c| match c.data_type() {
         datafusion::arrow::datatypes::DataType::Struct(fs) => fs.iter().all(|f| f.metadata().contains_key(ID)),
@@ -871,7 +881,9 @@ async fn purge_body(lake: &Lake, table: &str, nodes: &[String], me: &str, retain
         let jobs = groups.into_iter().map(|files| Job::new(table, &meta, Kind::Positions { files, gone: gone.clone(), after, upto })).collect();
         for f in crate::pace::slice(&lake.node, "positions", deal(lake, jobs, nodes, me)).await? { // (timed, never held back: a change's purge)
             if let Some(mine) = meta.files.iter_mut().find(|m| m.path == f.path) {
-                *mine = f; // (the same file, with the positions deleted from it)
+                // (the same file, with the positions deleted from it. What its record here says of the deletes it had stays: a
+                // file back from a manifest is marked with them, `manifest::unseal`, for `stamps::stamp` to see it took more)
+                *mine = DataFile { since: mine.since, deletes_added: std::mem::take(&mut mine.deletes_added), ..f };
             }
         }
         // (sealed again by `maintain`, once it has rewritten the files mostly deleted)
@@ -1153,13 +1165,19 @@ pub struct Job {
     table: String,
     meta: TableMeta,
     kind: Kind,
+    /// The leader's commit the node that takes it reads first (0: none): an index made just before a REINDEX, which the
+    /// files it writes carry.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    seen: u64,
 }
 
+fn is_zero(n: &u64) -> bool { *n == 0 }
+
 impl Job {
-    fn new(table: &str, meta: &TableMeta, kind: Kind) -> Job { Job { table: table.into(), meta: meta.clone(), kind } }
+    fn new(table: &str, meta: &TableMeta, kind: Kind) -> Job { Job { table: table.into(), meta: meta.clone(), kind, seen: 0 } }
 
     /// A view's run, for another node to take (`hand`): it names its view, and no table's entry.
-    fn view(run: crate::views::Away) -> Job { Job { table: run.view.clone(), meta: TableMeta::default(), kind: Kind::View(run) } }
+    fn view(run: crate::views::Away) -> Job { Job { table: run.view.clone(), meta: TableMeta::default(), kind: Kind::View(run), seen: 0 } }
 
     /// The view's run it is (`view`), or the tiering job.
     pub fn into_view(self) -> std::result::Result<crate::views::Away, Job> {
@@ -1183,7 +1201,8 @@ pub enum Done {
 enum Kind {
     // `rows`: this table's rows in those log segments, as the leader counts them (see `caught_up`)
     Fold { after: u64, upto: u64, rows: u64 }, // log segments (after, upto] -> a file (merge tables: one row per key)
-    Merge { files: Vec<DataFile> },            // small files -> one
+    // small files -> one; `alone`: one file's rows as they lie, for what its table's indexes build now (`reindex`)
+    Merge { files: Vec<DataFile>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] alone: bool },
     Compact { upto: u64, rows: u64 },          // files + log up to `upto` -> one row per key
     Squash { files: Vec<DataFile> },           // keyed: a run of newer files -> one (delete markers kept)
     Positions { files: Vec<DataFile>, gone: Vec<DataFile>, after: u64, upto: u64 }, // the places in these files (one partition's) of the old rows `gone` (`{t}$deleted`'s) holds for changes in (after, upto], as a delete file: the files' records with it
@@ -1210,7 +1229,7 @@ async fn deal_body(lake: &Lake, jobs: Vec<Job>, nodes: &[String], me: &str, a_no
     let rounds = lake.state::<Rounds>()?;
     // (a `Positions` job hands its files back with a delete file more: never theirs to delete)
     let given: std::collections::HashSet<String> = jobs.iter().flat_map(|j| match &j.kind {
-        Kind::Merge { files } | Kind::Squash { files } | Kind::Positions { files, .. } | Kind::History { files, .. } => files.iter().flat_map(paths).collect(),
+        Kind::Merge { files, .. } | Kind::Squash { files } | Kind::Positions { files, .. } | Kind::History { files, .. } => files.iter().flat_map(paths).collect(),
         Kind::Fold { .. } | Kind::Compact { .. } | Kind::View(_) => vec![],
     }).collect();
     let runs = jobs.into_iter().map(|job| {
@@ -1296,7 +1315,10 @@ pub fn read_framed(body: bytes::Bytes) -> Result<crate::views::Ran> {
 }
 
 /// Do one job here; returns the Parquet files written.
-pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate::rights::Scope) -> Result<Vec<DataFile>> {
+pub async fn run_job(lake: &Lake, Job { table, meta, kind, seen }: Job, scope: &crate::rights::Scope) -> Result<Vec<DataFile>> {
+    if seen > 0 {
+        crate::write::holds(lake, seen, std::time::Duration::from_secs(5)).await; // (else it runs anyway: `reindex` looks at its files again)
+    }
     let meta = crate::sys::with_sys(&meta); // (files carry every row's system columns)
     // A job holds its rows and the Parquet file it is writing, so what a node runs at once is
     // bounded by the data behind them, not by their number: small merges go side by side, big
@@ -1310,7 +1332,7 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate:
     let slots = [(lake.node.jobs.get_or_init(|| tokio::sync::Semaphore::new(node)), node), (SLOTS.get_or_init(|| tokio::sync::Semaphore::new(process)), process)];
     let mb = |files: &[DataFile]| (files.iter().map(|f| f.bytes).sum::<u64>() >> 20) as usize;
     let takes = match &kind {
-        Kind::Merge { files } | Kind::Squash { files } | Kind::Positions { files, .. } | Kind::History { files, .. } => mb(files),
+        Kind::Merge { files, .. } | Kind::Squash { files } | Kind::Positions { files, .. } | Kind::History { files, .. } => mb(files),
         Kind::Compact { .. } => mb(&meta.files),
         Kind::Fold { .. } => 32,
         Kind::View(run) => anyhow::bail!("{}'s run is a view's: POST /cluster/job runs it (views::taken)", run.view),
@@ -1387,11 +1409,11 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate:
             let until = dead_until(&rows)?;
             Ok(write_file(lake, &table, &rows, &keys).await?.map(|h| DataFile { ord, until, ..h }).into_iter().collect())
         }
-        Kind::Merge { files } => {
+        Kind::Merge { files, alone } => {
             let schema = meta.schema()?;
             let session = lake.session();
             let read = || async { crate::query::files_once(lake, &session, &files.iter().collect::<Vec<_>>(), &meta, &schema).await };
-            let rows = match meta.cluster.is_empty() {
+            let rows = match alone || meta.cluster.is_empty() {
                 false if meta.cluster.len() > 1 => {
                     let rows = crate::hilbert::ordered(read().await?.collect().await?, &meta.cluster, &meta.key)?; // (what a merge takes fits: MERGE_BYTES)
                     let stream = futures::stream::iter(rows.into_iter().map(Ok));
@@ -1414,6 +1436,12 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate:
                 }
             };
             let (ord, part, spec) = (files.iter().map(|f| f.ord).max().unwrap_or(0), files[0].part.clone(), files[0].spec);
+            if alone {
+                // (one file for one, whatever its size: its rows, their order and its place in the table are its own, invariant 603)
+                let (now, whole) = (lake.cat.get::<TableMeta>(&table_key(&table)).await?, files[0].whole);
+                let copy = write_until(lake, &table, now.as_ref(), own_rows(rows).boxed(), (usize::MAX, usize::MAX), &keys, &Default::default(), Default::default()).await?;
+                return Ok(copy.into_iter().map(|f| DataFile { ord, whole, part: part.clone(), spec, ..f }).collect());
+            }
             // (files split by an earlier spec are split again by the table's own as they merge: ALTER TABLE … SET
             // (partition_by = …) moves the small ones over this way, and the others prune by their own spec)
             let respec = spec != meta.spec;
@@ -1591,7 +1619,7 @@ async fn latest_files(from: &Lake, to: &Lake, table: &str, meta: &TableMeta, upt
     if meta.cluster.is_empty() && meta.partition.is_none() {
         let now = to.cat.get::<TableMeta>(&table_key(table)).await?;
         let rows = df.execute_stream().await?.boxed();
-        let files = write_until(to, table, now.as_ref(), rows, (usize::MAX, usize::MAX), keys, &Default::default(), false).await?;
+        let files = write_until(to, table, now.as_ref(), rows, (usize::MAX, usize::MAX), keys, &Default::default(), None).await?;
         return Ok(files.into_iter().map(|f| DataFile { ord, whole, spec: meta.spec, ..f }).collect());
     }
     let rows = in_order(meta, df.collect().await?).await?;
@@ -1677,7 +1705,7 @@ fn as_they_lie(meta: &TableMeta) -> bool { meta.key.is_empty() && meta.cluster.i
 async fn logged_file(from: &Lake, to: &Lake, table: &str, meta: &TableMeta, after: u64, upto: u64) -> Result<Vec<DataFile>> {
     let rows = crate::query::tail_stream(from, table, after, upto).await?;
     let now = to.cat.get::<TableMeta>(&table_key(table)).await?;
-    let files = write_until(to, table, now.as_ref(), rows, (usize::MAX, usize::MAX), &[], &Default::default(), false).await?;
+    let files = write_until(to, table, now.as_ref(), rows, (usize::MAX, usize::MAX), &[], &Default::default(), None).await?;
     Ok(files.into_iter().map(|f| DataFile { ord: upto, spec: meta.spec, ..f }).collect())
 }
 
@@ -2514,8 +2542,8 @@ impl Encoding {
         Ok(Encoding { w: format.writer(ids.clone(), keys, indexed)?, format, ids, rows: 0, sys: schema.index_of(crate::text::ROW_ID).is_ok(), noted: Noted { seen, sketches, hot }, sending: None, apart: false })
     }
 
-    /// `rows` written in order, on the memory of the node's own work (`own_work`). With `apart` (a stream of fewer streams
-    /// than cores) and `APART` bytes or more, their columns are encoded beside helper threads, where there are any.
+    /// `rows` written in order, on the memory of the node's own work (`own_work`). With `apart` (fewer streams still run
+    /// than there are cores) and `APART` bytes or more, their columns are encoded beside helper threads, where there are any.
     fn write(&mut self, rows: &[RecordBatch], apart: bool) -> Result<()> {
         let size: usize = rows.iter().map(crate::answer::size).sum();
         let apart = wants_helpers(apart, size);
@@ -2665,27 +2693,29 @@ fn field_ids(meta: Option<&TableMeta>, schema: &datafusion::arrow::datatypes::Sc
 /// partition's (invariant 26).
 pub async fn write_stream(lake: &Lake, table: &str, stream: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>) -> Result<Vec<DataFile>> {
     let meta = lake.cat.get::<TableMeta>(&table_key(table)).await?;
-    write_rows(lake, table, meta.as_ref(), stream, max_rows, keys, partition, &Default::default(), false).await
+    write_rows(lake, table, meta.as_ref(), stream, max_rows, keys, partition, &Default::default(), None).await
 }
 
 /// `write_stream` of a table as `meta` has it, ended as `write_until` is.
 #[allow(clippy::too_many_arguments)]
 async fn write_rows(
     lake: &Lake, table: &str, meta: Option<&TableMeta>, rows: SendableRecordBatchStream, max_rows: usize, keys: &[String], partition: Option<&str>,
-    stop: &std::sync::atomic::AtomicBool, apart: bool,
+    stop: &std::sync::atomic::AtomicBool, running: Option<&AtomicUsize>,
 ) -> Result<Vec<DataFile>> {
     match partition {
         Some(spec) => write_parts_of(lake, table, meta, rows, max_rows.min(1_000_000), keys, spec, stop).await,
-        None => write_until(lake, table, meta, rows, (max_rows, FILE_BYTES), keys, stop, apart).await,
+        None => write_until(lake, table, meta, rows, (max_rows, FILE_BYTES), keys, stop, running).await,
     }
 }
 
 /// The rows as files, each cut at so many rows or encoded bytes (`cut`), ended (`Stopped`) at the next batch once `stop` is
 /// set: with no put under way, so every file it put is in its `Putting` and goes with it (a put dropped half way may still
-/// land: a store's blocking write runs to its end). With `apart`, a file's batches are asked for a handful at a time (`handful`).
+/// land: a store's blocking write runs to its end). `running`: the write's streams that aren't at their end yet, this one among
+/// them. While they are fewer than the cores, a file's batches are asked for a handful at a time (`handful`) and encoded apart.
+/// None: on one core, whatever else runs (a fold's or a merge's, beside the node's queries).
 async fn write_until(
     lake: &Lake, table: &str, meta: Option<&TableMeta>, stream: BoxStream<'_, datafusion::error::Result<RecordBatch>>, cut: (usize, usize), keys: &[String],
-    stop: &std::sync::atomic::AtomicBool, apart: bool,
+    stop: &std::sync::atomic::AtomicBool, running: Option<&AtomicUsize>,
 ) -> Result<Vec<DataFile>> {
     let (files, mut open) = (Putting::new(lake), None::<Encoding>);
     let mut stream = stream.fuse();
@@ -2699,6 +2729,7 @@ async fn write_until(
     // it may any file already written)
     let mut indexed = None;
     loop {
+        let apart = running.is_some_and(|n| n.load(Relaxed) < crate::env::cores());
         let most = if apart && asked { HANDFUL } else { 0 };
         let left = if in_file >= cut.0 { cut.0 } else { cut.0 - in_file };
         asked = true;
@@ -2789,7 +2820,7 @@ pub async fn write_streams_as(lake: &Lake, table: &str, meta: Option<&TableMeta>
     let (put, stop) = (Putting::new(lake), std::sync::atomic::AtomicBool::new(false));
     let (files, stop) = (&put, &stop);
     let mut streams: Vec<_> = streams.into_iter().collect();
-    let apart = streams.len() < crate::env::cores();
+    let running = &AtomicUsize::new(streams.len()); // (the streams not at their end yet)
     // (a partitioned table's are put in order part by part: `write_parts_of`)
     if let Some(meta) = meta.filter(|m| !m.cluster.is_empty() && partition.is_none()) {
         let (pool, writers) = (lake.session().runtime_env().memory_pool.clone(), streams.len());
@@ -2797,7 +2828,8 @@ pub async fn write_streams_as(lake: &Lake, table: &str, meta: Option<&TableMeta>
     }
     let writes = streams.into_iter().map(move |rows| {
         async move {
-            let wrote = write_rows(lake, table, meta, rows, max_rows, keys, partition, stop, apart).await;
+            let wrote = write_rows(lake, table, meta, rows, max_rows, keys, partition, stop, Some(running)).await;
+            running.fetch_sub(1, Relaxed);
             match wrote {
                 Ok(wrote) => Ok(files.add(wrote)),
                 Err(e) => {
@@ -3675,7 +3707,7 @@ mod tests {
         let meta = lake.cat.get::<TableMeta>(&table_key("t")).await?.unwrap();
         let (one, rest) = meta.files.split_at(1);
         for a_node in [1, usize::MAX] {
-            let jobs = [rest, one].map(|files| Job::new("t", &meta, Kind::Merge { files: files.to_vec() }));
+            let jobs = [rest, one].map(|files| Job::new("t", &meta, Kind::Merge { files: files.to_vec(), alone: false }));
             let came = deal_in_turn(&lake, jobs.into(), &me, "me", a_node).await?;
             assert_eq!(came.iter().map(|f| f.rows).collect::<Vec<_>>(), [rest, one].map(|files| files.iter().map(|f| f.rows).sum::<u64>()), "{a_node} at once");
         }
@@ -3884,7 +3916,7 @@ mod tests {
         Ok(())
     }
 
-    /// A stream written apart (`write_until` with `apart`) gives the files it gives written a batch at a time: the same entries
+    /// A stream written apart (`write_until`, the only one `running`) gives the files it gives written a batch at a time: the same entries
     /// (rows, bytes, stats, bounds, nulls, sizes, sketch), and the same files where its cut is 100,000 rows.
     #[tokio::test]
     async fn a_stream_written_apart_gives_the_files_it_gives_in_turn() -> Result<()> {
@@ -3931,12 +3963,12 @@ mod tests {
                 })
                 .collect()
         };
-        let whole = entries(write_until(&lake, "t", None, stream(false), (usize::MAX, usize::MAX), &[], &stop, false).await?);
-        let apart = entries(write_until(&lake, "u", None, stream(false), (usize::MAX, usize::MAX), &[], &stop, true).await?);
+        let whole = entries(write_until(&lake, "t", None, stream(false), (usize::MAX, usize::MAX), &[], &stop, None).await?);
+        let apart = entries(write_until(&lake, "u", None, stream(false), (usize::MAX, usize::MAX), &[], &stop, Some(&AtomicUsize::new(1))).await?);
         assert_eq!(whole.len(), 1, "one file");
         assert_eq!(apart, whole, "one file, written apart");
-        let cut = entries(write_until(&lake, "v", None, stream(false), (100_000, usize::MAX), &[], &stop, false).await?);
-        let apart = entries(write_until(&lake, "w", None, stream(false), (100_000, usize::MAX), &[], &stop, true).await?);
+        let cut = entries(write_until(&lake, "v", None, stream(false), (100_000, usize::MAX), &[], &stop, None).await?);
+        let apart = entries(write_until(&lake, "w", None, stream(false), (100_000, usize::MAX), &[], &stop, Some(&AtomicUsize::new(1))).await?);
         assert_eq!(cut.len(), 3, "a file per 100,000 rows");
         assert_eq!(apart, cut, "the same files, cut at 100,000 rows");
         lake.cat.close().await?;
@@ -3963,7 +3995,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pondra-apart-fail-{}", uuid::Uuid::new_v4()));
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let Err(err) = write_until(&lake, "t", None, futures::stream::iter(items).boxed(), (100_000, usize::MAX), &[], &stop, true).await else { panic!("the stream's error") };
+        let Err(err) = write_until(&lake, "t", None, futures::stream::iter(items).boxed(), (100_000, usize::MAX), &[], &stop, Some(&AtomicUsize::new(1))).await else { panic!("the stream's error") };
         assert!(format!("{err:#}").contains("the query stopped"), "{err:#}");
         let mut left = usize::MAX;
         for _ in 0..200 {

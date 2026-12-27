@@ -277,7 +277,7 @@ fn write_workflow(root: &Path, name: &str, ours: &str, force: bool) -> Result<Ve
 }
 
 /// The Git root the workflow goes under, and the project's folder relative to it ("" at the root, or with no Git yet).
-fn layout(dir: &Path) -> (PathBuf, String) {
+pub(crate) fn layout(dir: &Path) -> (PathBuf, String) {
     match (git_text(dir, &["rev-parse", "--show-toplevel"]), git_text(dir, &["rev-parse", "--show-prefix"])) {
         (Some(top), Some(sub)) => (PathBuf::from(top), sub.trim_end_matches('/').to_string()),
         _ => (dir.to_path_buf(), String::new()),
@@ -445,7 +445,7 @@ enum Made {
 
 /// The project's name as CI's users, secret, environments and workflow file carry it, spelled as a database's: refused when
 /// pondra.toml has none.
-fn project_name(toml: &Toml) -> Result<String> {
+pub(crate) fn project_name(toml: &Toml) -> Result<String> {
     ensure!(!toml.project.name.is_empty(), "pondra.toml's [project] name is empty: CI's users carry it");
     Ok(database(&toml.project.name))
 }
@@ -457,7 +457,7 @@ fn prod_approves(toml: &Toml) -> bool {
 
 /// The user CI signs in as at one stage (`pr`, `test`, `prod`): `ci_{stage}_{p}`, p the project's database name. The stage
 /// comes first, so project `sales`'s test user is never project `sales_test`'s.
-fn ci_user_of(toml: &Toml, stage: &str) -> Result<String> {
+pub(crate) fn ci_user_of(toml: &Toml, stage: &str) -> Result<String> {
     Ok(format!("ci_{stage}_{}", project_name(toml)?))
 }
 

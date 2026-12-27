@@ -96,16 +96,20 @@ fn in_sql(one: &str) -> String {
     TYPES.replace_all(one, one_of).into_owned()
 }
 
-/// `said`, the words of a refusal of ours, with the type that it ends by, `bar takes a number, not Utf8`, named in SQL.
-pub fn given(said: String) -> String { last_type(&said).unwrap_or(said) }
+/// `said`, the words of a refusal of ours, with the types it was given named in SQL: `bar takes a number, not Utf8`.
+pub fn given(said: String) -> String { last_types(&said).unwrap_or(said) }
 
-/// What was given, said last: `round_even takes a number, not Boolean`, `requires array on right side, not Int64`.
-fn last_type(said: &str) -> Option<String> {
+/// What was given, said last: `round_even takes a number, not Boolean`, `requires array on right side, not Int64`, `date_sub takes two dates, not
+/// Int64 and Int64`, `div takes whole numbers, not Float64: trunc(a / b) …`.
+fn last_types(said: &str) -> Option<String> {
     let at = [", got ", ", not ", ", not of "].iter().filter_map(|w| said.rfind(w).map(|at| at + w.len())).max()?;
-    match typed(&said[at..]) {
-        Some((t, "" | ".")) => Some(format!("{}{t}", &said[..at])),
-        _ => None,
+    let (t, mut rest) = typed(&said[at..])?;
+    let mut out = format!("{}{t}", &said[..at]);
+    while let Some((sep, (t, more))) = [", ", " and "].iter().find_map(|sep| Some((sep, typed(rest.strip_prefix(sep)?)?))) {
+        out += &format!("{sep}{t}");
+        rest = more;
     }
+    Some(out + rest.strip_suffix('.').unwrap_or(rest))
 }
 
 /// Two types that differ, of `all`: the first of them and the next one that is another. The first twice where all are one.
@@ -203,6 +207,10 @@ fn function(said: &str) -> Option<String> {
         // (`function array_length(Int64) does not exist`)
         let named = ours.split_once('(').and_then(|(f, after)| types(after).map(|(all, rest)| format!("{f}({}{rest}", all.join(", "))));
         return Some(named.unwrap_or_else(|| given(ours.to_string())));
+    }
+    // (`to_csv(struct[, options]) takes a struct, not string`: the planner's own reasons name its types and candidates alone)
+    if let Some((_, ours)) = why.rsplit_once(" failed with: Error during planning: ").filter(|(_, ours)| ours.contains(", not ") || crate::codes::takes(ours)) {
+        return Some(given(ours.trim_end().trim_end_matches('.').to_string()));
     }
     let (f, after) = after.split_once('(')?;
     let (all, rest) = if after.starts_with(')') { (vec![], after) } else { types(after)? };
@@ -364,7 +372,7 @@ fn other(said: &str) -> Option<String> {
         let not = typed(got.trim_end_matches('.')).map_or(String::new(), |(t, _)| format!(", not {t}")); // (a type written as Rust's Debug writes it says nothing)
         return Some(format!("{before}function {f} takes {wanted} as argument {at}{not}"));
     }
-    if let Some(told) = last_type(said) {
+    if let Some(told) = last_types(said) {
         return Some(told);
     }
     // (an error a function's own words call internal is about what it was given)
@@ -433,6 +441,14 @@ mod tests {
             (trail("sum", "Utf8View", "Decimal)\n\tsum(Int64)\n\tsum(Int64"),
                 "function sum(text) does not exist: no function of that name takes these types, so an argument may need a cast. It takes sum(numeric), sum(bigint)", "42883"),
             ("Function 'kurtosis_pop' user-defined coercion failed with: Error during planning: kurtosis_pop(x): x is a number, not List(Int64)".to_string(), "kurtosis_pop(x): x is a number, not bigint[]", "42883"),
+            // (the function's own reason, which says more than that no such one exists)
+            ("Function 'spark_to_csv' user-defined coercion failed with: Error during planning: to_csv(struct) takes a struct, not string. No function matches the given name and argument types 'spark_to_csv(Utf8)'. You might need to add explicit type casts.\n\tCandidate functions:\n\tspark_to_csv(UserDefined)".into(),
+                "to_csv(struct) takes a struct, not string", "42883"),
+            ("Function 'date_sub' user-defined coercion failed with: Error during planning: date_sub takes two dates, not Int64 and List(Utf8). No function matches the given name and argument types 'date_sub(Int64, List(Utf8))'.".into(),
+                "date_sub takes two dates, not bigint and text[]", "42883"),
+            ("Function 'div' user-defined coercion failed with: Error during planning: div takes whole numbers, not Float64: trunc(a / b) divides two DOUBLEs. No function matches the given name and argument types 'div(Float64)'.".into(),
+                "div takes whole numbers, not double precision: trunc(a / b) divides two DOUBLEs", "42883"),
+            ("CREATE OR ALTER TABLE takes the table's columns".into(), "CREATE OR ALTER TABLE takes the table's columns", "42000"), // (a statement's words, no function's)
             (trail("ntile", "", "UInt64/Int8"), "function ntile() does not exist: no function of that name takes these types, so an argument may need a cast. It takes ntile(integer)", "42883"),
             (trail("left", "Utf8", "Utf8View, Int64)\n\tleft(String, Int64"), "function left(text) does not exist: no function of that name takes these types, so an argument may need a cast. It takes left(text, bigint)", "42883"),
             ("No field named \"ID\". Did you mean 'id'? Column names are case sensitive. You can use double quotes to refer to the id column or disable the datafusion.sql_parser.enable_ident_normalization configuration. Valid fields are id, name.".to_string(),
