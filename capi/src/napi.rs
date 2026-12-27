@@ -221,6 +221,7 @@ unsafe fn export(env: Env, exports: Value, name: &CStr, cb: Callback) -> Result<
 /// `open(optionsJson)`: a promise of the new node's handle, made on libuv's pool.
 unsafe extern "C" fn open(env: Env, info: Info) -> Value {
     js(env, || {
+        pondra::env::take(); // (on the thread that sets `process.env`)
         let options = string_of(env, arg(env, info)?).ok_or("open takes a JSON string of options")?;
         queue(env, Task::Open(options))
     })
@@ -461,13 +462,14 @@ enum Outcome {
 /// `id` (0 when the body came whole) is read with `read(id)` and let go of with `free(id)`.
 unsafe extern "C" fn request(env: Env, info: Info) -> Value {
     js(env, || {
+        pondra::env::take(); // (on the thread that sets `process.env`: keys set since the last request are used)
         let [handle, method, path, headers, body] = args::<5>(env, info)?;
         let handle = number_of(env, handle).filter(|n| *n >= 0.0 && n.fract() == 0.0).ok_or("request takes a node's handle")? as u64;
         let method = string_of(env, method).ok_or("request takes a method")?;
         let path = string_of(env, path).ok_or("request takes a path")?;
         let headers = crate::headers_from(string_of(env, headers).as_deref()).map_err(|e| format!("{e:#}"))?;
         let body = bytes_of(env, body)?;
-        let asked = crate::node(handle).and_then(|n| n.ask(&method, &path, &headers, body)).map_err(|e| format!("{e:#}"))?;
+        let asked = crate::node(handle).and_then(|n| n.ask(&method, &path, &headers, body, None)).map_err(|e| format!("{e:#}"))?;
         let (promise, deferred) = pending(env)?;
         let (at, deferred) = (env as usize, deferred as usize);
         pondra::library::spawn(async move {

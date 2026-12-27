@@ -1,7 +1,7 @@
 """The client: `connect()` to a node over HTTP, or to a lake, its node in this process (`inprocess.py`) or
 beside it (`_child`). Queries become frames (`frame.py`); writes, scripts and procedures run at once."""
 import atexit
-import base64, contextlib
+import base64, collections, contextlib
 import importlib.util
 import io
 import itertools
@@ -19,6 +19,7 @@ import time
 import urllib.parse
 import uuid
 import warnings
+import weakref
 
 from .frame import _AS_IS, Frame, _installed, _literal, _plain, _quote, _shown, inner, sql_type, trailing_order
 from .statements import Statements
@@ -91,7 +92,8 @@ class PondraError(RuntimeError):
 # A node's SQLSTATE class names the kind of error a client raises: dbapi.py's PEP 249 classes and
 # pondra.spark's exceptions (spark/errors.py) both read this one map. A class not in it stays a PondraError.
 _ERROR_KINDS = {"23": "IntegrityError", "22": "DataError", "42": "ProgrammingError", "3F": "ProgrammingError", "0A": "NotSupportedError",
-               "40": "OperationalError", "53": "OperationalError", "55": "OperationalError", "57": "OperationalError", "08": "OperationalError"}
+               "40": "OperationalError", "53": "OperationalError", "55": "OperationalError", "57": "OperationalError", "08": "OperationalError",
+               "HV": "OperationalError"}
 
 
 def _error_kind(sqlstate):
@@ -99,20 +101,37 @@ def _error_kind(sqlstate):
     return _ERROR_KINDS.get((sqlstate or "")[:2])
 
 
+def _table(out):
+    """An answer's Arrow rows as a table: a stream's bytes, or the table the node in this process gave."""
+    import pyarrow as pa
+    if not isinstance(out, bytes):
+        return out
+    return pa.ipc.open_stream(out).read_all() if out else pa.table({})
+
+
+class _Rows:
+    """A request's body with tables of its own, as the node in this process takes it (`inprocess.opener`): its JSON, and the
+    tables as they lie in memory."""
+
+    def __init__(self, head, tables):
+        self.head, self.tables = head, tables
+
+
 class Result:
-    """Rows a statement returned at once (a script's last query, a procedure's answer): Arrow IPC,
+    """Rows a statement returned at once (a script's last query, a procedure's answer): Arrow (`_table`),
     or JSON rows where pyarrow isn't installed."""
 
-    def __init__(self, ipc: bytes = b"", rows=None):
-        self.ipc, self._rows = ipc, rows
+    def __init__(self, arrow=b"", rows=None):
+        self._arrow, self._rows = arrow, rows
 
     def to_arrow(self):
-        pa = _installed("pyarrow", "to_arrow()")
-        if self._rows is not None:
-            return pa.Table.from_pylist(self._rows)
-        return pa.ipc.open_stream(self.ipc).read_all() if self.ipc else pa.table({})
+        _installed("pyarrow", "to_arrow()")
+        return _of_rows(self._rows) if self._rows is not None else _table(self._arrow)
 
     collect = to_arrow
+
+    def __arrow_c_stream__(self, requested_schema=None):
+        return self.to_arrow().__arrow_c_stream__(requested_schema)
 
     def to_pandas(self):
         _installed("pandas", "to_pandas()")
@@ -159,6 +178,20 @@ class _Refused(Exception):
         self.code, self.headers, self.body = code, headers, body
 
 
+_LAST_WORDS = b"\nx-pondra-error: "
+
+
+def _late(end, headers):
+    """A node sent an answer's first rows, and then its query failed: the last line of the body says why (`last_words` in src/server.rs, where
+    the answer's `x-pondra-late-error` says that it may). It as the refusal it would have been before them, or None where `end`, the body's
+    last bytes, isn't such a line."""
+    at = end.rfind(_LAST_WORDS, max(0, len(end) - 65536)) if end[-2:] == b"}\n" and headers.get("x-pondra-late-error") else -1
+    if at < 0:
+        return None
+    said = json.loads(end[at + len(_LAST_WORDS):])
+    return _Refused(said["status"], {**{k.lower(): v for k, v in headers.items()}, "x-pondra-sqlstate": said["sqlstate"]}, said["error"].encode())
+
+
 class _Request:
     """A request as `_call` makes it: what `_Kept` and the node in this process read of urllib's Request (urllib's
     opener gets its own copy, `_send`), so a connection to the node in this process imports no HTTP client."""
@@ -175,6 +208,13 @@ class _Request:
 
     def has_header(self, name):
         return name.capitalize() in self.headers
+
+
+def _error_of(refused):
+    """The error a refusal is to the caller: its words, code, status and place in the statement."""
+    said = refused.headers.get if refused.headers else lambda _: None
+    at = said("x-pondra-position")
+    return PondraError(f"{refused.code}: {refused.body.decode(errors='replace')}", said("x-pondra-sqlstate"), refused.code, int(at) if at and at.isdigit() else None)
 
 
 class _Kept:
@@ -219,6 +259,56 @@ class _Kept:
         if r.status >= 400:
             raise _Refused(r.status, r.headers, body)
         return _Read(body, r.headers)
+
+
+def _whole(r):
+    """An answer's body, all of it; the refusal its last line says where it failed late."""
+    body = r.read()
+    if isinstance(body, bytes) and (why := _late(body, r.headers)):
+        raise why
+    return body
+
+
+class _Taken(io.RawIOBase):
+    """An Arrow answer's body, read as it comes, or the error its last line says."""
+
+    def __init__(self, r):
+        self._r, self._ends, self._held = r, collections.deque(), 0  # (its last pieces, 64 KB of them at least)
+
+    def readable(self):
+        return True
+
+    def read(self, n=-1):
+        if self._r.cut:  # (by the connection's `close`)
+            raise ValueError("the answer was closed before its end")
+        got = self._r.read() if n is None or n < 0 else self._r.read(n)
+        self._ends.append(got)
+        self._held += len(got)
+        while self._held - len(self._ends[0]) >= 65536:
+            self._held -= len(self._ends.popleft())
+        if len(got) != n and (why := _late(b"".join(self._ends), self._r.headers)):  # (less than was asked: the body's end)
+            raise _error_of(why)
+        return got
+
+    def close(self):
+        self._r.close()
+        super().close()
+
+
+def _cut(r):
+    """End an answer over HTTP that is still read as it comes, and its work on the node. Its socket is shut and no more: another thread may
+    be waiting for its next piece, and closes it itself once that says its end. A fork's child leaves its parent's answers be."""
+    if r.pid != os.getpid():
+        return
+    r.cut = True
+    try:
+        s = socket.socket(fileno=r.fileno())
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        finally:
+            s.detach()
+    except (OSError, ValueError, AttributeError):
+        pass  # (it has ended)
 
 
 class _Read:
@@ -308,7 +398,7 @@ def _secrets(toml, env):
 
 
 def _commit(folder):
-    """The commit an apply is of, as `pondra apply` says it: git's short id, `-dirty` when files changed since. None
+    """The commit an apply is of, as git's full id (the record keeps it whole): `-dirty` when files changed since. None
     where the folder isn't in git (or git isn't installed)."""
     import subprocess
 
@@ -319,11 +409,15 @@ def _commit(folder):
             return None
         return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
 
-    head = git("rev-parse", "--short", "HEAD")
+    head = git("rev-parse", "HEAD")
     return head and (f"{head}-dirty" if git("status", "--porcelain") else head)
 
 
 class Pondra(Statements):
+    _inproc = None  # (what sends its requests to a node in this process, `inprocess.opener`; none: they go over HTTP)
+    _in_transaction = False  # (inside `with con.transaction():`)
+    position = None  # where a subscription resumes (None: no mark yet)
+
     def __init__(self, url="http://127.0.0.1:8080", token=None, producer=None, timeout=300, headers=None, job=None, echo=True, user=None, password=None, ca=None, retry_secs=60):
         """`url`: a node, or several (a list, or separated by commas): any of a cluster's nodes
         answers, and a node that goes away or turns work away (stopping, or a leader cut off from
@@ -349,6 +443,7 @@ class Pondra(Statements):
         self.session = uuid.uuid4().hex  # (this connection's temporary tables and views: the node's, until close())
         self._headers, self._job, self._jobs, self._temp = dict(headers or {}), job, itertools.count(1), {}
         self._ca, self._http_ways = ca, None  # (`_http_ways`: made by the first request over HTTP, see `_http`)
+        self._bodies = weakref.WeakSet()  # (the answers still read as they come: `close` ends them)
         _last = self
 
     def _http(self):
@@ -373,17 +468,20 @@ class Pondra(Statements):
     def _send(self, req, stream, timeout=None):
         """One request, sent once: to the node in this process, or over HTTP. A node's answer of 400 or more is a
         `_Refused`. `timeout`: how long it may take (`self.timeout` if None)."""
-        inproc = getattr(self, "_inproc", None)
-        if inproc:  # (a node in this process answers through its router, with no socket, answers that stream too)
-            return inproc(req, stream=stream)
+        if self._inproc:  # (a node in this process answers through its router, with no socket, answers that stream too)
+            return self._inproc(req, stream=stream)
         import urllib.error, urllib.request
         timeout = self.timeout if timeout is None else timeout
         open_, kept = self._http()
         if kept and not stream:
             return kept(req, timeout=timeout)
         try:
-            return open_(urllib.request.Request(req.full_url, data=req.data, headers=req.headers, method=req.method),
-                         timeout=None if stream else timeout)
+            r = open_(urllib.request.Request(req.full_url, data=req.data, headers=req.headers, method=req.method),
+                      timeout=None if stream else timeout)
+            if stream:
+                r.pid, r.cut = os.getpid(), False
+                self._bodies.add(r)
+            return r
         except urllib.error.HTTPError as e:
             raise _Refused(e.code, e.headers, e.read()) from None
 
@@ -393,7 +491,7 @@ class Pondra(Statements):
         unless said otherwise), until `retry_secs` have passed (see `__init__`). The node holding
         the session gets `x-pondra-held: 1`; a refusal that says it still holds it is raised as it is,
         and anything else that may be sent again means the session is lost (`_new_session`)."""
-        h = {"x-pondra-session": self.session, **self._headers, **(headers or {})}
+        h = {"x-pondra-session": self.session, "x-pondra-late-error": "in-body", **self._headers, **(headers or {})}
         if self.token:
             h["Authorization"] = f"Bearer {self.token}"
         elif self._basic:
@@ -409,13 +507,12 @@ class Pondra(Statements):
             req = _Request(url + path, data=body if method == "POST" else None, headers={**h, "x-pondra-held": "1"} if held else h, method=method)
             try:
                 r = self._send(req, stream)
-                out = r if stream else r.read()
+                out = r if stream else _whole(r)
             except _Refused as e:
                 self._reached = True
                 self._heard(e.headers)
-                code = e.headers.get("x-pondra-sqlstate") if e.headers else None
-                at = e.headers.get("x-pondra-position") if e.headers else None
-                error = PondraError(f"{e.code}: {e.body.decode(errors='replace')}", code, e.code, int(at) if at and at.isdigit() else None)
+                error = _error_of(e)
+                code = error.sqlstate
                 self._holds(session, url, path, e.headers, error)
                 unrun = e.code == 503 and e.headers.get("retry-after") or code == "57P03"  # (stopping, or a leader cut off: it ran nothing)
                 if not (unrun or again and (e.code in (502, 504) or code in _TRY_AGAIN)):
@@ -436,7 +533,7 @@ class Pondra(Statements):
             else:
                 self._reached = True
                 self._holds(session, url, path, r.headers)
-                if not stream:
+                if not stream or path.startswith("/sql"):  # (a watch's answer has none)
                     self._heard(r.headers)
                 return out
             if held:  # (the session's node: its transaction, temporary tables, settings and variables may have gone with it)
@@ -488,7 +585,7 @@ class Pondra(Statements):
             for n in self.notices:
                 print(n)
 
-    def _post(self, sql, params=None, sent=None, job=None, views=None, format=None, catalog=None):
+    def _post(self, sql, params=None, sent=None, job=None, views=None, format=None, catalog=None, stream=False):
         """Send statements: as they are; with `$name` parameters and frames by name (`views`: JSON);
         or with tables of our own too (`application/vnd.pondra.request`: the JSON's length, the
         JSON, then each table's length and Arrow IPC). `catalog="postgres"`: pg_catalog and
@@ -503,16 +600,18 @@ class Pondra(Statements):
         again = bool(changes) or _is_query(sql) and not re.search(r"(?i)\bstart\s*\(", _code(sql))  # (pondra.start runs something)
         path = f"/sql?format={format}" + (f"&job={urllib.parse.quote(job)}" if job else "") + (f"&catalog={catalog}" if catalog else "")
         if not params and not sent and not views:
-            return self._call("POST", path, sql.encode(), again=again)
+            return self._call("POST", path, sql.encode(), again=again, stream=stream)
         head = {"sql": sql, "params": {k: _param(v) for k, v in (params or {}).items()}, "views": views or {}, "tables": list(sent or {})}
         if not sent:
-            return self._call("POST", path, json.dumps(head).encode(), {"content-type": "application/json"}, again=again)
+            return self._call("POST", path, json.dumps(head).encode(), {"content-type": "application/json"}, again=again, stream=stream)
         h = json.dumps(head).encode()
+        if self._inproc:  # (the node is in this process: it reads them where they lie)
+            return self._call("POST", path, _Rows(h, [_arrow(t) for t in sent.values()]), {"content-type": "application/json"}, again=again, stream=stream)
         body = [struct.pack("<I", len(h)), h]
         for t in sent.values():
             b = _encode(t)[0]
             body += [struct.pack("<Q", len(b)), b]
-        return self._call("POST", path, b"".join(body), {"content-type": "application/vnd.pondra.request"}, again=again)
+        return self._call("POST", path, b"".join(body), {"content-type": "application/vnd.pondra.request"}, again=again, stream=stream)
 
     def _run(self, sql, params=None, sent=None, job=None, views=None, catalog=None, format=None):
         """Run statements now: the last one's rows (`Result`) or outcome (a dict); with `format="typed"`,
@@ -520,9 +619,10 @@ class Pondra(Statements):
         if job is None and self._job:
             job = f"{self._job}:{next(self._jobs)}"  # (a procedure's writes: its caller's job, each its own)
         out = self._post(sql, params, sent, job, views, format=format, catalog=catalog)
-        if out[:1] == b"{":
+        kind = out[:1] if isinstance(out, bytes) else b""  # (a table: the node in this process gave one)
+        if kind == b"{":
             return json.loads(out)
-        return Result(rows=_json_rows(out)) if out[:1] == b"[" else Result(out)
+        return Result(rows=_json_rows(out)) if kind == b"[" else Result(out)
 
     # ------------------------------------------------------------ SQL and frames
 
@@ -538,7 +638,7 @@ class Pondra(Statements):
         frames = {k: v for k, v in names.items() if _data(v) or isinstance(v, Frame)}
         params = {k: v for k, v in names.items() if k not in frames}
         text = re.sub(r"\{(\w+)\}", lambda m: m.group(1) if m.group(1) in frames else m.group(0), query)
-        scopes = ((frames, caller.f_locals, caller.f_globals),)
+        scopes = ((frames, _locals(caller), caller.f_globals),)
         if _is_query(text):
             text = inner(text)
             f = Frame(self, text, params=params, scopes=scopes, order=trailing_order(text))
@@ -569,8 +669,9 @@ class Pondra(Statements):
         return At(self, version=version, timestamp=timestamp, offset=offset)
 
     def from_arrow(self, data, name=None):
-        """Rows of this machine as a frame: a pyarrow, pandas or Polars table (or a list of dicts),
-        sent with each query that reads it (and only there: it runs on the node it reached)."""
+        """Rows of this machine as a frame: a pyarrow, pandas or Polars table, a list of dicts, or what gives an
+        Arrow stream (a DuckDB relation, a reader of batches), sent with each query that reads it (and only
+        there: it runs on the node it reached)."""
         name = name or f"_t{next(_names)}"
         return Frame(self, f"SELECT * FROM {name}", rel=name, sent={name: _arrow(data)})
 
@@ -636,15 +737,25 @@ class Pondra(Statements):
         files are read here: pondra.toml, and the `.sql` files under objects/, migrations/, seeds/ and tests/."""
         return self._json_post("/plan", self._ask(folder, env, prune), again=True)
 
-    def apply(self, folder, env=None, test=False, prune=False):
+    def apply(self, folder=None, env=None, test=False, prune=False, plan=None):
         """A project folder applied to an environment (`pondra apply`): its plan first, then the apply of that plan, so
         what runs is what was shown. A plan that refuses anything raises, and nothing is applied. `test` runs tests/
-        after. Returns the node's answer: `ok`, `steps`, and `tests` when asked."""
+        after. On a database that waits for an approval (ADR-135) the answer is `{"waiting": id, "ok": False, "steps": …}`,
+        handed back as it is: someone with APPROVE calls `approve(id)`, then this again. `plan=id` with no folder applies a
+        plan that was approved (`CALL apply(plan => …)`), as it was made. Returns the node's answer: `ok`, `steps`, and
+        `tests` when asked."""
+        if plan is not None:
+            return self._json_post("/apply", {"test": test, "plan": plan})
         ask = self._ask(folder, env, prune)
         plan = self._json_post("/plan", ask, again=True)["plan"]
         if plan["refused"]:
             raise RuntimeError("the plan refuses: " + "; ".join(plan["refused"]))
         return self._json_post("/apply", {**ask, "test": test, "plan": plan["id"]})
+
+    def approve(self, id, note=None):
+        """Approves a plan that waits (`pondra approve`, `CALL approve`): needs APPROVE on the database, or runs the nodes
+        (ADR-135). Returns the node's answer; a refusal raises."""
+        return self._json_post("/approve", {"plan": id, "note": note})
 
     def _ask(self, folder, env, prune):
         """The body a plan or an apply takes (`apply::Ask`): the folder's files, its environment, git's commit and secrets."""
@@ -715,20 +826,46 @@ class Pondra(Statements):
         `format="table"` asks for. A name the lake doesn't have is looked for among this
         connection's temporary views and the Python names where the frame's SQL was written
         (DuckDB's rule)."""
+        out, _ = self._finding(frame, lambda f: self._post(f.sql, f._params, f._sent, format=format))
+        if format == "table":
+            return out.decode()
+        kind = out[:1] if isinstance(out, bytes) else b""
+        if kind == b"[" or not _has_arrow():
+            return _json_rows(out)
+        return _table(out if kind != b"{" else b"")
+
+    def _frame_reader(self, frame):
+        """A frame's rows as a pyarrow reader, its batches read from the node as they are taken (names found as `_frame_rows` does)."""
+        import pyarrow as pa
+        out, _ = self._finding(frame, lambda f: self._post(f.sql, f._params, f._sent, format="arrow", stream=True))
+        return _closing(out.reader() if hasattr(out, "reader") else pa.ipc.open_stream(_Taken(out)))
+
+    def _settled(self, frame):
+        """`frame` for a statement that writes its rows, each Python name its SQL reads bound to what it is. Planned first
+        only where it may read one: a write tried and refused would end the caller's transaction."""
+        if not _names_python(frame, self._temp):
+            return frame
+        return self._finding(frame, lambda f: self._post(f._step(lambda r: f"SELECT * FROM {r} LIMIT 0").sql, f._params, f._sent))[1]
+
+    def _finding(self, frame, run):
+        """`run(frame)`, and the frame it ran as: each name the lake doesn't have bound to the Python one, then run again.
+        In a `transaction()` a savepoint takes the failed try back, which would end the transaction."""
+        kept = self._in_transaction and _names_python(frame, self._temp)
         for _ in range(32):
+            if kept:
+                self._run("SAVEPOINT pondra_names")
             try:
-                out = self._post(frame.sql, frame._params, frame._sent, format=format)
-                if format == "table":
-                    return out.decode()
-                if out[:1] == b"[" or not _has_arrow():
-                    return _json_rows(out)
-                import pyarrow as pa
-                return pa.ipc.open_stream(out).read_all() if out[:1] != b"{" else pa.table({})
+                out = run(frame), frame
+                if kept:
+                    self._run("RELEASE SAVEPOINT pondra_names")
+                return out
             except RuntimeError as e:
                 name = _missing(e)
                 value = name and self._lookup(name, frame._scopes)
                 if value is None:
                     raise
+                if kept:
+                    self._run("ROLLBACK TO SAVEPOINT pondra_names")
                 frame = _bound(frame, name, value)
         raise RuntimeError("too many names to look up")
 
@@ -857,10 +994,11 @@ class Pondra(Statements):
 
     # ------------------------------------------------------------ rows in, rows out
 
-    def append(self, table, data):
+    def append(self, table, data, ignore_unknown=False):
         """Append rows — a list of dicts, or a pandas / Polars / Arrow table — exactly once: sent
         again after a lost answer, on any node, it is recognised and not applied twice (for up to
-        the connection's `retry_secs`)."""
+        the connection's `retry_secs`). A name the table has no column for is refused, so a misspelt one
+        never loses its values; `ignore_unknown=True` leaves it out, for data with more in it than the table keeps."""
         body, ctype = _encode(data)
         _, name, made, free = self._mine()
         # (a producer's batch numbered below its last one is taken for one sent again, so appends at once (from several
@@ -873,7 +1011,7 @@ class Pondra(Statements):
         own[1] += 1
         self.seq = own[1]
         try:
-            return json.loads(self._call("POST", f"/append/{table}?producer={own[0]}&seq={own[1]}", body, {"content-type": ctype}, again=True))
+            return json.loads(self._call("POST", f"/append/{table}?producer={own[0]}&seq={own[1]}{'&ignore_unknown=true' if ignore_unknown else ''}", body, {"content-type": ctype}, again=True))
         finally:
             free.append(own)
 
@@ -888,7 +1026,7 @@ class Pondra(Statements):
             self.producer = name
         return mine
 
-    def view(self, name, query, materialized=None, temporary=False, replace=None, **options):
+    def view(self, name, query, materialized=None, temporary=False, replace=None, if_not_exists=False, **options):
         """A view others read by name, as SQL's `CREATE VIEW` and a frame's `to_view` make one:
         `query` (SQL or a frame) runs over the tables as they are when the view is read.
         `materialized=True`: kept up to date instead (`CREATE MATERIALIZED VIEW`), filled from the
@@ -897,12 +1035,12 @@ class Pondra(Statements):
         `options` as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: `lateness="10 seconds"`,
         `idle="1 minute"`, `primary_key="id", scd=2, sequence_by="at"`,
         or `join="streams", time="ts", within_secs=600`. `temporary`: this connection's only.
-        The view, as a frame."""
+        `replace` and `if_not_exists` as `to_view` takes them. The view, as a frame."""
         if materialized is None and options:  # (up to 0.22, db.view made every view a materialized one)
             warnings.warn("db.view(…) with a materialized view's options: pass materialized=True (a view is a stored query unless asked)", DeprecationWarning, stacklevel=2)
             materialized = True
         frame = query if isinstance(query, Frame) else Frame(self, query)
-        return frame.to_view(name, temporary=temporary, materialized=bool(materialized), replace=replace, **options)
+        return frame.to_view(name, temporary=temporary, materialized=bool(materialized), replace=replace, if_not_exists=if_not_exists, **options)
 
     def write_table(self, name, data, mode="create"):
         """Rows into a table, as a frame's `write_table`: `data` is a frame, SQL, or pandas / Polars
@@ -967,6 +1105,7 @@ class Pondra(Statements):
         reading its own writes, rolled back if the block raises. Another commit that changed one of
         its rows first refuses it: `PondraError` with `sqlstate == "40001"`; run the block again."""
         self._run("BEGIN")
+        self._in_transaction = True
         try:
             yield self
         except BaseException as e:
@@ -976,6 +1115,8 @@ class Pondra(Statements):
                 except Exception:
                     pass  # (a ROLLBACK that fails doesn't hide the block's error)
             raise
+        finally:
+            self._in_transaction = False
         self._run("COMMIT")
 
     def save(self, target):
@@ -999,6 +1140,9 @@ class Pondra(Statements):
         in memory with it), or beside it, by closing its input (it hands the lake on at once), on every
         OS; it would stop the same way if Python were killed."""
         retry_secs, self.retry_secs = self.retry_secs, 0  # (a node that's gone isn't waited for here)
+        if not self._inproc:  # (a reader or a watch left open: the node beside this process would wait for its request to end)
+            for r in list(self._bodies):
+                _cut(r)
         try:
             self._call("DELETE", f"/sessions/{self.session}")
         except Exception:
@@ -1356,13 +1500,14 @@ def _child(dir="lake", port=None, token=None, flags=(), timeout=120, python=True
 
 
 def _last_said(log):
-    """": " and the last line of a node's log that says something, or nothing."""
+    """": " and the last error in a node's log, else its last line that says something, or nothing."""
     try:
         with open(log, encoding="utf-8", errors="replace") as f:
             said = [line.strip() for line in f if line.strip()]
     except OSError:
         said = []
-    return f": {said[-1].removeprefix('Error: ')}" if said else ""
+    said = [line for line in said if line.lower().startswith("error: ")] or said  # (a wrong flag's error has its help after it)
+    return f": {re.sub('(?i)^error: ', '', said[-1])}" if said else ""
 
 
 def binary():
@@ -1456,7 +1601,7 @@ def _changes(sql):
 def _missing(error):
     """The table a planning error says isn't there (its last part), if that's what it says."""
     m = re.search(r"table '([^']+)' not found", str(error))
-    return m and m.group(1).split(".")[-1]
+    return m and "transaction is aborted" not in str(error) and m.group(1).split(".")[-1]
 
 
 def _attach(name, value, views, sent, params):
@@ -1470,23 +1615,63 @@ def _attach(name, value, views, sent, params):
         sent[name] = _arrow(value)
 
 
+def _pandas(v):
+    """pandas' own data, or a subclass of it (a GeoDataFrame)."""
+    return any(c.__module__.split(".")[0] == "pandas" for c in type(v).__mro__)
+
+
+def _locals(frame):
+    """The local names a call in `frame` sees. (Before Python 3.12 a comprehension runs in a frame of its own, inside its function's.)"""
+    seen = frame.f_locals
+    while frame.f_code.co_name in ("<listcomp>", "<setcomp>", "<dictcomp>"):
+        frame = frame.f_back
+        seen = {**frame.f_locals, **seen}
+    return seen
+
+
 def _data(v):
-    """pandas, Polars or Arrow data (what SQL may name by its Python name)."""
-    kind = type(v).__module__.split(".")[0]
-    return kind in ("pandas", "polars", "pyarrow") and hasattr(v, "__len__") or type(v).__name__ == "LazyFrame"
+    """pandas, Polars or Arrow data, or another library's that gives an Arrow stream: what SQL may name by its Python name. Not what is
+    read only once (pyarrow's reader of batches, an iterator): a frame may run again."""
+    if _pandas(v) or type(v).__module__.split(".")[0] in ("polars", "pyarrow"):
+        return hasattr(v, "__len__") or type(v).__name__ == "LazyFrame"
+    return hasattr(type(v), "__arrow_c_stream__") and not hasattr(type(v), "__next__")
+
+
+def _of_rows(rows):
+    """Dicts as an Arrow table of every key any of them has (pyarrow reads the names off the first alone, and drops the rest)."""
+    import pyarrow as pa
+    names = dict.fromkeys(k for r in rows for k in r)
+    return pa.Table.from_pylist([{**names, **rows[0]}, *rows[1:]] if rows else [])
 
 
 def _arrow(data):
     import pyarrow as pa
     if isinstance(data, (list, tuple)):
-        return pa.Table.from_pylist(list(data))
+        return _of_rows(list(data))
     if type(data).__name__ == "LazyFrame":
         data = data.collect()
     if hasattr(data, "to_arrow"):  # Polars
         return data.to_arrow()
     if isinstance(data, (pa.Table, pa.RecordBatch)):
         return data
+    if hasattr(data, "__arrow_c_stream__") and not _pandas(data):  # (pandas' own stream has its index too)
+        return pa.RecordBatchReader.from_stream(data).read_all()
     return pa.Table.from_pandas(data, preserve_index=False)
+
+
+def _closing(reader):
+    """A pyarrow reader whose `close()` (and `with`) lets go of what it reads from. One over a Python source only marks nothing: read
+    through Arrow's C stream, closing it releases the stream, and the source with it."""
+    import pyarrow as pa
+    return pa.RecordBatchReader.from_stream(reader)
+
+
+def _names_python(frame, temporary=()):
+    """Whether a frame's SQL may name data or a frame of the Python it was written in, or one of the connection's
+    `temporary` views: found only when it runs (`_finding`)."""
+    text = frame.sql if "spark_sql(" in frame.sql else _code(frame.sql)  # (PySpark's own SQL is a string in ours)
+    words = set(re.findall(r"\w+", text.lower()))
+    return not words.isdisjoint(temporary) or any(k.lower() in words and (isinstance(v, Frame) or _data(v)) for where in frame._scopes for d in where for k, v in list(d.items()))
 
 
 def _bound(frame, name, value):

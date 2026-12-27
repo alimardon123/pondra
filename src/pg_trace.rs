@@ -26,10 +26,7 @@ pub(crate) const JSON_MAKERS: &[&str] = &["to_json", "to_jsonb", "row_to_json", 
     "jsonb_build_array", "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg"];
 
 /// Whether `sql` calls a JSON maker (`JSON_MAKERS`), as a name followed by `(`. Only a statement with one has its arguments traced.
-pub(crate) fn makes_json(sql: &str) -> bool {
-    static CALL: crate::text::Look = crate::text::Look::new(JSON_MAKERS, || regex::Regex::new(&format!(r"(?i)\b(?:{})\s*\(", JSON_MAKERS.join("|"))).expect("a regex"));
-    CALL.is_match(sql)
-}
+pub(crate) fn makes_json(sql: &str) -> bool { crate::text::calls_any(sql, |name| JSON_MAKERS.contains(&name)) }
 
 /// What a maker's argument is, for the JSON it writes. A whole row is `Row`, a JSON value `Json` (wrapped as its type prints
 /// it), anything else `Value`. An aggregate's elements are written by it: `json` and `row` elements are JSON text already.
@@ -543,11 +540,13 @@ pub(crate) struct Trace<'a> {
     concats: RefCell<Vec<usize>>,
     /// The first refusal the statement earns (`rewritten` returns it before anything changes).
     refused: RefCell<Option<anyhow::Error>>,
+    /// The columns of each query nested in an expression, by place: `nested`.
+    nested: RefCell<HashMap<usize, Option<Cols>>>,
 }
 
 impl<'a> Trace<'a> {
     pub(crate) fn new(known: &'a Known) -> Self {
-        Trace { known, ctes: Default::default(), params: Default::default(), jsonb_params: Default::default(), json_params: Default::default(), typeof_: Default::default(), strings: Default::default(), jsonb_strings: Default::default(), placeholders: Default::default(), wraps: Default::default(), rows: Default::default(), aggregates: Default::default(), concats: Default::default(), refused: Default::default() }
+        Trace { known, ctes: Default::default(), params: Default::default(), jsonb_params: Default::default(), json_params: Default::default(), typeof_: Default::default(), strings: Default::default(), jsonb_strings: Default::default(), placeholders: Default::default(), wraps: Default::default(), rows: Default::default(), aggregates: Default::default(), concats: Default::default(), refused: Default::default(), nested: Default::default() }
     }
 
     /// The columns `stmt` answers: a query's, or a write's RETURNING.
@@ -649,6 +648,18 @@ impl<'a> Trace<'a> {
         let out = self.body(&q.body);
         self.ctes.borrow_mut().truncate(depth);
         out
+    }
+
+    /// The columns of a query nested in an expression, traced once: where its place is walked (`Walk`), or where its type is
+    /// asked (`expr`), whichever comes first.
+    fn nested(&self, q: &Query) -> Option<Cols> {
+        let place = std::ptr::from_ref(q) as usize;
+        if let Some(cols) = self.nested.borrow().get(&place) {
+            return cols.clone();
+        }
+        let cols = self.query(q);
+        self.nested.borrow_mut().insert(place, cols.clone());
+        cols
     }
 
     fn body(&self, s: &SetExpr) -> Option<Cols> {
@@ -795,6 +806,7 @@ impl<'a> Trace<'a> {
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => column_name(e).and_then(|(q, c)| self.column(q.as_deref(), &c, rels)),
             Expr::Cast { data_type, .. } => of_type(data_type),
             Expr::Nested(e) => self.expr(e, rels),
+            Expr::Subquery(q) => self.nested(q).and_then(|cols| cols.into_iter().next()).and_then(|(_, t, _)| t),
             // (`doc -> 'a'` and `doc #> '{a}'` answer a document's own type; `->>` and `#>>` answer text)
             // (and `doc #- '{a}'` the document without a part; `b - 'a'` deletes from a jsonb, and json has no `-`)
             Expr::BinaryOp { left, op: ast::BinaryOperator::Arrow | ast::BinaryOperator::HashArrow | ast::BinaryOperator::HashMinus, .. } => self.document(left, rels),
@@ -806,12 +818,6 @@ impl<'a> Trace<'a> {
                 "json_object_field" | "jsonb_object_field" | "json_array_element" | "jsonb_array_element" | "pondra_json_path" | "pondra_jsonb_subscript" => first_arg(f).and_then(|a| self.document(a, rels)),
                 "nullif" => first_arg(f).and_then(|a| self.expr(a, rels)),
                 "coalesce" => args(f).and_then(|a| same_taking_literals(a.iter().filter(|a| !null(a)).map(|a| (string(a).is_some(), self.expr(a, rels))))),
-                "pg_typeof" => {
-                    if let Some(t) = first_arg(f).and_then(|a| self.expr(a, rels)) {
-                        self.typeof_.borrow_mut().push((at(e), t));
-                    }
-                    None
-                }
                 name => json_type(name),
             },
             Expr::Case { conditions, else_result, .. } => same_taking_literals(conditions.iter().map(|w| &w.result).chain(else_result.as_deref()).filter(|e| !null(e)).map(|e| (string(e).is_some(), self.expr(e, rels)))),
@@ -857,6 +863,17 @@ impl<'a> Trace<'a> {
         }
     }
 
+    /// Notes a `pg_typeof(x)` whose `x` is a uuid, json or jsonb, by place, wherever it stands (`pg_typeof(id)::text`).
+    fn asked(&self, e: &Expr, rels: &[Rel]) {
+        let Expr::Function(f) = e else { return };
+        if object(&f.name) != "pg_typeof" {
+            return;
+        }
+        if let Some(t) = first_arg(f).and_then(|a| self.expr(a, rels)) {
+            self.typeof_.borrow_mut().push((at(e), t));
+        }
+    }
+
     /// Notes a `||` that is jsonb's, by place, and refuses one Postgres refuses (`concat_of`, 42883).
     fn concat(&self, e: &Expr, rels: &[Rel]) {
         let Expr::BinaryOp { left, op: ast::BinaryOperator::StringConcat, right } = e else { return };
@@ -876,8 +893,8 @@ impl<'a> Trace<'a> {
 
     /// The comparison `e` is, if it is one, read as Postgres reads it: a uuid or a jsonb compared with a parameter or a string
     /// (`c = $1`, `'…' <> c`, `c IN ($1, '…')`, `c IS DISTINCT FROM '…'`), and a simple CASE's WHEN values as `c = '…'` would
-    /// be (`CASE c WHEN '…'`). The strings a jsonb is compared with by equality are noted too (`jsonb_string`). One expression
-    /// only: `walk` visits the rest.
+    /// be (`CASE c WHEN '…'`); a uuid between two strings, or beside one among a COALESCE's or a CASE's values (`one_of`). The
+    /// strings a jsonb is compared with by equality are noted too (`jsonb_string`). One expression only: `walk` visits the rest.
     fn comparison(&self, e: &Expr, rels: &[Rel]) {
         use ast::BinaryOperator as Op;
         match e {
@@ -892,7 +909,14 @@ impl<'a> Trace<'a> {
                     list.iter().for_each(|e| self.compared(e, ty.clone()));
                 }
             }
-            Expr::Case { operand: Some(operand), conditions, .. } => conditions.iter().for_each(|w| self.compared_with(operand, &w.condition, rels, true)),
+            Expr::Between { expr, low, high, .. } => [low, high].into_iter().for_each(|b| self.compared_with(expr, b, rels, false)),
+            Expr::Case { operand, conditions, else_result, .. } => {
+                if let Some(operand) = operand {
+                    conditions.iter().for_each(|w| self.compared_with(operand, &w.condition, rels, true));
+                }
+                self.one_of(conditions.iter().map(|w| &w.result).chain(else_result.as_deref()), rels);
+            }
+            Expr::Function(f) if ["coalesce", "nullif", "ifnull", "greatest", "least"].contains(&object(&f.name).as_str()) => self.one_of(args(f).into_iter().flatten(), rels),
             // (`id = ANY($1)`: a list of uuids, `pg::param_types`)
             Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
                 if let Some(i) = param(right).filter(|_| self.expr(left, rels) == Some(Ty::Uuid)) {
@@ -907,6 +931,15 @@ impl<'a> Trace<'a> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// `values`, of which one is the expression's own (a COALESCE's, a CASE's): where one is a uuid, each string and parameter of
+    /// them is read as one.
+    fn one_of<'e>(&self, values: impl Iterator<Item = &'e Expr>, rels: &[Rel]) {
+        let values: Vec<&Expr> = values.collect();
+        if values.iter().any(|e| self.expr(e, rels) == Some(Ty::Uuid)) {
+            values.iter().filter(|e| placeholder(e) || string(e).is_some()).for_each(|e| self.compared(e, Ty::Uuid));
         }
     }
 
@@ -998,7 +1031,7 @@ impl<'a> Trace<'a> {
     }
 
     /// Notes what the trace reads in `e`, where it is: the JSON makers (`maker`, which `change_makers` changes), the `||`s
-    /// (`concat`) and the comparisons (`comparison`). A query nested in `e` is traced with its own relations, which note their
+    /// (`concat`), the `pg_typeof`s (`asked`) and the comparisons (`comparison`). A query nested in `e` is traced with its own relations, which note their
     /// own: this walk leaves its expressions alone (`Walk`).
     fn walk(&self, e: &Expr, rels: &[Rel]) {
         let _ = crate::walk::visit(e, &mut Walk { trace: self, rels, depth: 0 });
@@ -1122,7 +1155,7 @@ impl ast::Visitor for Walk<'_, '_> {
 
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
         if self.depth == 0 {
-            let _ = self.trace.query(q);
+            let _ = self.trace.nested(q);
         }
         self.depth += 1;
         ControlFlow::Continue(())
@@ -1137,6 +1170,7 @@ impl ast::Visitor for Walk<'_, '_> {
         if self.depth == 0 {
             self.trace.maker(e, self.rels);
             self.trace.concat(e, self.rels);
+            self.trace.asked(e, self.rels);
             self.trace.comparison(e, self.rels);
         }
         ControlFlow::Continue(())
@@ -1580,6 +1614,9 @@ mod tests {
         // (`#-` answers its document's type; `-` only a jsonb's: a number minus a number is no document)
         assert_eq!(cols("SELECT doc #- '{a}', b #- '{a}', b - 'a', name #- '{a}', doc - 'a', id - 1 FROM t, s.o"), [Some(Ty::Json), Some(Ty::Jsonb), Some(Ty::Jsonb), None, None, None]);
         assert_eq!(cols("SELECT jsonb_pretty(b), json_typeof(doc), upper(name) FROM t, s.o"), [None, None, None]);
+        // (a subquery's one value is of its column's type, also inside COALESCE and CASE: how query builders nest a table's rows)
+        assert_eq!(cols("SELECT (SELECT coalesce(json_agg(p), '[]') FROM (SELECT name FROM t WHERE t.id = o.ref) p), coalesce((SELECT jsonb_agg(name) FROM t), '[]'), CASE WHEN o.id = 1 THEN (SELECT id FROM t) END, (SELECT name FROM t) FROM s.o AS o"), [Some(Ty::Json), Some(Ty::Jsonb), Some(Ty::Uuid), None]);
+        assert_eq!(rewrite_text("SELECT json_build_object('d', (SELECT doc FROM t)), (SELECT b FROM s.o) || '{\"a\": 1}'"), "SELECT json_build_object('d', pondra_as_json((SELECT doc FROM t))) AS \"json_build_object('d', (SELECT doc FROM t))\", jsonb_concat((SELECT b FROM s.o), '{\"a\": 1}') AS \"(SELECT b FROM s.o) || '{\"\"a\"\": 1}'\"");
     }
 
     #[test]
@@ -1667,6 +1704,10 @@ mod tests {
         let mut s = one("SELECT pg_typeof(b) FROM s.o").unwrap();
         assert!(rewritten(&k, &mut s).unwrap());
         assert_eq!(s.to_string(), "SELECT 'jsonb' AS \"pg_typeof(b)\" FROM s.o");
+        // (wherever it stands in an expression, and in a WHERE)
+        let mut s = one("SELECT pg_typeof(b)::text AS a, upper(pg_typeof(ref)) AS r FROM s.o WHERE pg_typeof(b) = 'jsonb'").unwrap();
+        assert!(rewritten(&k, &mut s).unwrap());
+        assert_eq!(s.to_string(), "SELECT 'jsonb'::TEXT AS a, upper('uuid') AS r FROM s.o WHERE 'jsonb' = 'jsonb'");
         let mut s = one(&format!("INSERT INTO t (name, id) VALUES ('{u}', '{u}'), ('x', 'nope')")).unwrap();
         assert!(rewritten(&k, &mut s).unwrap());
         assert_eq!(s.to_string(), format!("INSERT INTO t (name, id) VALUES ('{u}', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), ('x', 'nope')"));
@@ -2006,5 +2047,16 @@ mod tests {
         assert!(rewrite_text(&format!("SELECT CASE WHEN id = '{u}' THEN 1 END FROM t")).contains(&format!("WHEN id = '{spelled}'")));
         assert!(rewrite_text(&format!("SELECT id = '{u}' FROM t")).contains(&format!("SELECT id = '{spelled}' AS")));
         assert_eq!(rewrite_text("SELECT CASE name WHEN 'x' THEN 1 END FROM t"), "SELECT CASE name WHEN 'x' THEN 1 END FROM t");
+        // (between two; and beside a uuid among the values a call or a CASE gives one of)
+        for (sql, is) in [
+            ("SELECT 1 FROM t WHERE id BETWEEN '{u}' AND '{u}'", "SELECT 1 FROM t WHERE id BETWEEN '{s}' AND '{s}'"),
+            ("SELECT 1 FROM t WHERE coalesce(id, '{u}') = '{u}'", "SELECT 1 FROM t WHERE coalesce(id, '{s}') = '{s}'"),
+            ("SELECT 1 FROM t WHERE coalesce(name, '{u}') = '{u}'", "SELECT 1 FROM t WHERE coalesce(name, '{u}') = '{u}'"),
+            ("SELECT 1 FROM t WHERE nullif(id, '{u}') IS NULL", "SELECT 1 FROM t WHERE nullif(id, '{s}') IS NULL"),
+            ("SELECT 1 FROM t WHERE CASE WHEN name = '{u}' THEN '{u}' ELSE id END = '{u}'", "SELECT 1 FROM t WHERE CASE WHEN name = '{u}' THEN '{s}' ELSE id END = '{s}'"),
+        ] {
+            let filled = |text: &str| text.replace("{u}", u).replace("{s}", spelled);
+            assert_eq!(rewrite_text(&filled(sql)), filled(is));
+        }
     }
 }

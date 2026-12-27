@@ -30,25 +30,61 @@ pub(crate) fn value(meta: &TableMeta, column: &str, text: &str) -> String {
     }
 }
 
-/// The rows of a parsed query that is only `VALUES` (no ORDER BY). `plain_values` asks this of a query's text, once parsed.
+/// The rows of a parsed query that is only `VALUES`: nothing else stands beside them (`only_body`), as a LIMIT would.
+/// `plain_values` asks this of a query's text, once parsed.
 pub(crate) fn values_of(q: &ast::Query) -> Option<&ast::Values> {
-    match (q.body.as_ref(), &q.order_by) {
-        (ast::SetExpr::Values(v), None) => Some(v),
+    match q.body.as_ref() {
+        ast::SetExpr::Values(v) if only_body(q) => Some(v),
         _ => None,
     }
 }
 
-/// A query's text, parsed as every look at an INSERT's rows reads it: sqlparser's generic dialect, one query. A caller that
-/// holds the tree passes it on instead (`change::Upsert::parsed`), so a statement's rows are parsed once.
-pub(crate) fn query(text: &str) -> Result<Box<ast::Query>> {
-    Ok(crate::parsed::query(text)?)
+/// Is a query its body alone: no WITH, ORDER BY, LIMIT, FETCH, pipe (`|>`) or the like?
+fn only_body(q: &ast::Query) -> bool {
+    let ast::Query { with, body: _, order_by, limit_clause, fetch, locks, for_clause, settings, format_clause, pipe_operators } = q;
+    with.is_none() && order_by.is_none() && limit_clause.is_none() && fetch.is_none() && locks.is_empty() && for_clause.is_none() && settings.is_none() && format_clause.is_none() && pipe_operators.is_empty()
 }
 
-/// The rows of a query's text that is only `VALUES` (no ORDER BY): the text is parsed, then `values_of` asks the parse.
-pub(crate) fn plain_values(query: &str) -> Option<ast::Values> {
-    let q = self::query(query).ok()?;
-    values_of(&q).cloned()
+/// A query's text, parsed as every look at an INSERT's rows reads it: sqlparser's generic dialect, one query. The tree is
+/// the one the statement keeps of the text (`write::rows_text`), else made here. A caller that holds it passes it on
+/// instead (`change::Upsert::parsed`), so a statement's rows are parsed once.
+pub(crate) fn query(text: &str) -> Result<Tree> {
+    let kept = crate::parsed::already(text).filter(|p| one(p).is_some());
+    Ok(match kept {
+        Some(p) => Tree::Kept(p),
+        None => Tree::Made(crate::parsed::query(text)?),
+    })
 }
+
+/// A query's tree (`query`): the statement's own of its text, or one made for the look.
+pub(crate) enum Tree {
+    Kept(crate::context::Parsed),
+    Made(Box<ast::Query>),
+}
+
+impl std::ops::Deref for Tree {
+    type Target = ast::Query;
+    fn deref(&self) -> &ast::Query {
+        match self {
+            Tree::Kept(p) => one(p).expect("`query` keeps a parse of one query"),
+            Tree::Made(q) => q,
+        }
+    }
+}
+
+/// The query a text's parse is, when it is one query.
+fn one(p: &crate::context::Parsed) -> Option<&ast::Query> {
+    match p.as_ref() {
+        Ok(stmts) => match stmts.as_slice() {
+            [ast::Statement::Query(q)] => Some(q),
+            _ => None,
+        },
+        Err(_) => None,
+    }
+}
+
+/// Is a query's text only `VALUES` (`values_of`)?
+pub(crate) fn plain_values(text: &str) -> bool { query(text).is_ok_and(|q| values_of(&q).is_some()) }
 
 /// A query that is one row of `VALUES`: its rows can't hold a key twice (`change::merge` asks nothing more of them).
 pub(crate) fn one_row(q: &ast::Query) -> bool { values_of(q).is_some_and(|v| v.rows.len() == 1) }
@@ -75,7 +111,7 @@ pub(crate) fn constant_width(q: &ast::Query) -> Option<usize> {
 /// any other query, which takes the table's columns as they come.
 pub(crate) fn query_width(q: &ast::Query) -> Option<usize> {
     match q.body.as_ref() {
-        ast::SetExpr::Values(_) if q.order_by.is_some() => None, // (`VALUES … ORDER BY` isn't plain: `values_of` says so too)
+        ast::SetExpr::Values(_) if !only_body(q) => None, // (`VALUES … ORDER BY` isn't plain: `values_of` says so too)
         body => body_width(body),
     }
 }
@@ -158,6 +194,14 @@ pub(crate) enum Whole<'q> {
 }
 
 impl Whole<'_> {
+    /// How many values the rows of a `VALUES` hold; none for a query's text.
+    pub(crate) fn cells(&self) -> usize {
+        match self {
+            Whole::Values(columns, rows) => columns.len() * rows.len(),
+            Whole::Sql(_) => 0,
+        }
+    }
+
     /// The rows' text, as `rows_for` gives it (`VALUES (…), (…)`, wrapped when the columns name the delete marker).
     pub(crate) fn sql(&self) -> String {
         match self {
@@ -254,14 +298,19 @@ pub(crate) fn rows_for_parsed(table: &str, columns: &[String], names: &[String],
 /// The names of an INSERT's column list, or a COPY's, as the table has them: 42703 for a column it hasn't, 42701 for one named twice.
 pub(crate) fn named(table: &str, columns: &[String], names: &[String], scope: &crate::rights::Scope) -> Result<()> {
     if let Some(n) = names.iter().find(|n| !columns.contains(n)) {
-        // (its columns, unless the scope is a user's with grants: they may be ones it may not read, which no answer names)
-        let listed = if scope.whole() { format!(" (its columns: {})", columns.join(", ")) } else { String::new() };
-        return Err(crate::codes::coded("42703", format!("column \"{n}\" of relation \"{table}\" does not exist{listed}")));
+        return Err(no_column("column", n, table, columns, scope));
     }
     if let Some((_, n)) = names.iter().enumerate().find(|(i, n)| names[..*i].contains(n)) {
         return Err(crate::codes::coded("42701", format!("column \"{n}\" specified more than once")));
     }
     Ok(())
+}
+
+/// The refusal of a write that gives `name`, a `what` (a column, or a STRUCT's field) that `table` hasn't: 42703.
+pub(crate) fn no_column(what: &str, name: &str, table: &str, columns: &[String], scope: &crate::rights::Scope) -> anyhow::Error {
+    // (its columns, unless the scope is a user's with grants: they may be ones it may not read, which no answer names)
+    let listed = if scope.whole() { format!(" (its columns: {})", columns.join(", ")) } else { String::new() };
+    crate::codes::coded("42703", format!("{what} \"{name}\" of relation \"{table}\" does not exist{listed}"))
 }
 
 /// `rows_for_parsed`'s rows as a `Whole`, from the query's parse (`parsed`), its names checked first (`named`).
@@ -379,6 +428,10 @@ mod tests {
         assert_eq!(rows_width("SELECT unnest(s) FROM t"), None);
         assert_eq!(rows_width("SELECT 1 UNION SELECT 2"), Some(1));
         assert_eq!(rows_width("VALUES (1) ORDER BY 1"), None);
+        // (nor are the rows a LIMIT, an OFFSET, a pipe or a WITH takes some of, or makes: an INSERT that names its columns stored them all)
+        for rest in ["VALUES (1), (2) LIMIT 1", "VALUES (1), (2) OFFSET 1", "VALUES (1), (2) FETCH FIRST 1 ROW ONLY", "VALUES (1), (2) |> LIMIT 1", "WITH x AS (SELECT 1) VALUES (1)"] {
+            assert!(values_of(&parsed(rest)).is_none() && rows_width(rest).is_none() && !plain_values(rest), "{rest}");
+        }
         assert!(one_row(&parsed("VALUES (1, 'a')")) && !one_row(&parsed("VALUES (1), (2)")) && !one_row(&parsed("SELECT 1")) && !one_row(&parsed("VALUES (1) ORDER BY 1")));
         assert!(defaulted(&parsed("VALUES (1, DEFAULT), (2, DEFAULT)"), 1) && !defaulted(&parsed("VALUES (1, DEFAULT), (2, 3)"), 1));
         assert_eq!(constant_width(&parsed("VALUES (1, 'a', -2.5, CAST('3' AS INT), DATE '2026-10-25', now(), CURRENT_DATE, $1)")), Some(8));

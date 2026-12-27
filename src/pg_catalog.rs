@@ -256,6 +256,19 @@ pub fn wanted(sql: &str) -> bool {
 
 // ---------------------------------------------------------------- types
 
+/// `pg_size_pretty(bytes)` as Postgres writes it: the first unit the size is under 10,240 of (PB for any above), rounded to the
+/// nearest. Past bytes the size is held in half units, so that the rounding needs no more digits.
+fn size_pretty(bytes: i64) -> String {
+    if bytes.unsigned_abs() < 10 * 1024 {
+        return format!("{bytes} bytes");
+    }
+    let (mut halves, mut unit) = (bytes / 512, 0);
+    while halves.unsigned_abs() >= 20 * 1024 - 1 && unit < 4 {
+        (halves, unit) = (halves / 1024, unit + 1);
+    }
+    format!("{} {}", (halves + halves.signum()) / 2, ["kB", "MB", "GB", "TB", "PB"][unit])
+}
+
 /// A type's input, output, receive or send function, by Postgres's own name (drivers such as ADBC's
 /// pick a type's binary format by its `typreceive`; newer types' names have an underscore).
 fn type_function(t: &PgType, f: &str) -> String {
@@ -666,8 +679,8 @@ pub(crate) fn table_oid(name: &str) -> u32 { oid("r", name) }
 /// session's temporary one, else this lake's. None for one `pg_class` doesn't list so: another lake's, a catalog's own, or
 /// one of which `scope` reads some columns, which `pg_attribute` numbers for it alone.
 pub(crate) async fn relation_oid(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Option<u32> {
-    if crate::temp::columns_of(name).is_some() || crate::temp::views(name).iter().any(|(n, _)| n == name) {
-        return Some(oid("tmp", name));
+    if crate::temp::columns_of(name).is_some() || crate::temp::view(name).is_some() {
+        return Some(oid("tmp", crate::temp::bare(name)));
     }
     if columns_of(name).is_some() {
         return None;
@@ -951,13 +964,13 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
     let functions = routines.iter().filter(|(_, schema, ..)| public(schema)).map(|(_, _, name, _)| name.clone());
     let whole = texts.then(|| crate::path::Whole::new(lake, &visible, functions, types.iter().filter(|t| public(&t.schema)).map(|t| t.name.clone()), scope)).flatten();
     let mut indexes = vec![];
-    for (k, mut i) in lake.cat.scan::<crate::index::Index>("ix/", "ix0").await? {
+    for (k, mut i) in crate::index::every(lake).await? {
         let Some(r) = rels.iter().find(|r| r.oid == oid("r", &i.table)) else { continue };
-        let meta = lake.cat.meta(&crate::store::table_key(&i.table)).await?;
+        let meta = crate::write::entry_as_read(lake, None, &i.table).await?;
         if hidden.get(&r.oid).is_some_and(|gone| i.names_hidden(meta.as_deref(), |c| gone.iter().any(|g| g == c))) {
             continue; // (its definition would name a column its reader may not read, 11-09 audit M2)
         }
-        let name = crate::text::split(&k[3..]).1.to_string();
+        let name = crate::text::split(&k).1.to_string();
         let at: Vec<i16> = i.keys.iter().map(|key| {
             let column = key.expr.strip_prefix('"').and_then(|e| e.strip_suffix('"')).filter(|c| !c.contains('"'));
             let named = column.map(|c| meta.as_ref().map_or(c, |m| m.name_of(c)));
@@ -970,7 +983,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
         }
         let def = crate::index::create_sql(&crate::objects::ident(&name), &table, &i, meta.as_deref());
         let (keys, options) = (crate::index::keys_sql(&i, meta.as_deref()), i.keys.iter().map(|key| key_option(&key.rest)).collect());
-        indexes.push(PgIndex { oid: oid("ix", &k[3..]), schema: r.schema.clone(), name, table: r.oid, table_name: r.name.clone(), types: types_at(r, &at), at, keys, options, def, unique: false });
+        indexes.push(PgIndex { oid: oid("ix", &k), schema: r.schema.clone(), name, table: r.oid, table_name: r.name.clone(), types: types_at(r, &at), at, keys, options, def, unique: false });
     }
     // An enforced UNIQUE is an index too, as Postgres makes one for it (`\d` lists it).
     for r in &rels {
@@ -2804,12 +2817,7 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
     }));
     ctx.register_udf(udf("pg_size_pretty", to_text, |a, n| {
         let v = int_arg(&a[0])?;
-        Ok(texts_out((0..n).map(|i| v[i].map(|b| match b {
-            b if b < 10 * 1024 => format!("{b} bytes"),
-            b if b < 10 * 1024 * 1024 => format!("{} kB", b / 1024),
-            b if b < 10 * 1024 * 1024 * 1024 => format!("{} MB", b / (1024 * 1024)),
-            b => format!("{} GB", b / (1024 * 1024 * 1024)),
-        }))))
+        Ok(texts_out((0..n).map(|i| v[i].map(size_pretty))))
     }));
     // Objects by name and by oid.
     let sizes: Arc<BTreeMap<u32, u64>> = Arc::new(l.rels.iter().map(|r| (r.oid, r.bytes)).collect());
@@ -4316,6 +4324,18 @@ mod tests {
     use super::*;
     use crate::users::{Grant, User};
     use datafusion::arrow::util::display::array_value_to_string;
+
+    /// Each answer is Postgres 16's.
+    #[test]
+    fn a_size_is_written_as_postgres_writes_it() {
+        for (bytes, says) in [
+            (0, "0 bytes"), (-1, "-1 bytes"), (10239, "10239 bytes"), (10240, "10 kB"), (10751, "10 kB"), (10752, "11 kB"), (-10752, "-11 kB"),
+            (10485247, "10239 kB"), (10485248, "10 MB"), (12345678, "12 MB"), (-12345678, "-12 MB"), (10736893952, "10 GB"), (123456789012, "115 GB"),
+            (1125899906842624, "1024 TB"), (i64::MAX, "8192 PB"), (i64::MIN, "-8192 PB"),
+        ] {
+            assert_eq!(size_pretty(bytes), says, "{bytes}");
+        }
+    }
 
     #[test]
     fn a_query_naming_the_catalog_reads_it_over_any_request() {

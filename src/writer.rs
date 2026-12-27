@@ -22,6 +22,8 @@ use crate::log::Src;
 use crate::rules::{How, Rows, Shaped};
 use crate::store::TableMeta;
 use anyhow::Result;
+use datafusion::arrow::record_batch::RecordBatch;
+use serde_json::{json, Value};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -222,6 +224,8 @@ pub struct AppendParams {
     #[serde(default)]
     pub seq: u64,
     pub prev: Option<u64>, // compare-and-swap on the producer's last seq
+    #[serde(default)]
+    pub ignore_unknown: bool, // (a name the table has no column for is left out, not refused: `Writer::read_sent`)
 }
 
 /// `/append/{name}`'s rows, appended for `who` from their `sent` body (NDJSON, or an Arrow IPC stream): the audit log's line for
@@ -231,12 +235,22 @@ pub async fn append(app: &App, name: &str, p: AppendParams, sent: Sent, who: &Pr
     audited(app, who, "/append", name, |e: &anyhow::Error| crate::codes::told(e, who.scope.shows_code()), rows).await
 }
 
-async fn append_rows(app: &App, name: &str, p: AppendParams, sent: Sent, who: &Principal) -> Result<Ack> {
+async fn append_rows(app: &App, name: &str, p: AppendParams, mut sent: Sent, who: &Principal) -> Result<Ack> {
     app.log()?; // (a read-only node refuses before anything is read)
     first_seq(&p.producer, p.seq)?;
     let name = &place(&app.lake, name, &who.scope).await?; // (an agent's `t` is its branch's: step 6 piece 6d-2)
-    let writer = Writer::open_load(app, who.clone(), name).await?; // (the caller's rights first: `writer::may`)
-    let (batch, left_out) = writer.read_sent(sent)?; // (as the table's rows, or the sender's 22P02: `Writer::read_sent`)
+    let mut writer = Writer::open_load(app, who.clone(), name).await?; // (the caller's rights first: `writer::may`)
+    // (as the table's rows, or the sender's 22P02 or 42703: `Writer::read_sent`)
+    let (batch, left_out) = match writer.read_sent(&mut sent, p.ignore_unknown) {
+        Err(e) if crate::codes::of(&e) == "42703" => {
+            writer = writer.as_now().await?;
+            writer.read_sent(&mut sent, false).map_err(|e| match crate::codes::of(&e) {
+                "42703" => crate::codes::coded("42703", format!("{}: ignore_unknown=true leaves it out", crate::codes::said(&e))),
+                _ => e,
+            })?
+        }
+        read => read?,
+    };
     // (shaped, then the rights its rows ask: a keyed table's replace their keys', UPDATE too; marked _deleted, DELETE: S11)
     let queued = writer.put_sent(batch, left_out, p.producer, p.seq, p.prev).await?;
     Ok(queued.ack.await?)
@@ -341,7 +355,7 @@ pub async fn insert_rows(app: &App, name: &str, job: String, query: String, who:
     // A table there is: its writer, whose rights are a door's that takes rows whole (`writer::Ask::Files`: INSERT, refused
     // under a filter on the rows its caller may insert). One it makes: CREATE TABLE's and INSERT's, and no writer yet, since
     // it has no entry and so no rules.
-    let writer = match entry(app, name).await? {
+    let mut writer = match entry(app, name).await? {
         Some(_) => Some(Writer::open_files(app, who.clone(), name).await?), // (the rights before the rules)
         None => {
             let define = crate::rights::may(who, crate::rights::Action::Define, crate::rights::Object::Table(name)); // (making a table, as CREATE TABLE does)
@@ -363,12 +377,16 @@ pub async fn insert_rows(app: &App, name: &str, job: String, query: String, who:
     };
     let ctx = crate::query::session_for(&app.lake, &query, "", None, scope).await?;
     loop {
-        let stamp = crate::write::stamp(&app.lake, name, Some(&app.to())).await?;
-        let files = match &writer {
-            Some(w) => w.stage(&ctx, &query, &job, stamp).await?,
-            None => crate::write::write_files(&app.lake, &ctx, name, &query, &job, stamp).await?,
+        let to = app.to();
+        let stamp = crate::write::Stamp::of(&app.lake, name, Some(&to));
+        let staged = match &mut writer {
+            Some(w) => w.stage(&ctx, &query, &job, &stamp).await?,
+            None => crate::write::write_files(&app.lake, &ctx, name, &query, &job, Some(&stamp)).await?.map_or_else(|| Staged::In(json!({"duplicate": true})), Staged::Files),
         };
-        let Some(mut f) = files else { return Ok(serde_json::json!({"duplicate": true})) };
+        let mut f = match staged {
+            Staged::Files(f) => f,
+            Staged::In(out) => return Ok(out),
+        };
         f.by = Some(who.author()); // (the rows are the caller's: `Principal::author`, W1)
         match app.record_files(f).await {
             Err(e) => crate::write::again(e).await?,
@@ -698,11 +716,42 @@ impl Writer {
     /// The table's entry, for a door that reads its wire against it (Kafka's and JSON's rows without a key).
     pub fn meta(&self) -> &Arc<TableMeta> { &self.meta }
 
+    /// Its table's name.
+    pub fn table(&self) -> &str { &self.table }
+
     /// The table's rules: its columns under SQL's names (ADR-022), for a door's decoding.
     pub fn rules(&self) -> &Arc<crate::rules::Table> { &self.rules }
 
-    /// The columns rows that give only `given` leave out, which take their DEFAULT (`rules::left_out`): a door's batch's.
-    pub fn left_out(&self, given: &[String]) -> crate::rules::LeftOut { crate::rules::left_out(&self.rules, given) }
+    /// The same writer over its table as it is now: a column added through another node a moment ago may not be in this node's
+    /// catalog yet, so a door looks again here before it refuses a name the table hasn't (as `entry` does for a table).
+    pub async fn as_now(self) -> Result<Writer, Refused> {
+        crate::write::seen_here(&self.app).await;
+        Self::open(&self.app, self.who, &self.table, self.how, self.ask).await
+    }
+
+    /// The columns rows of `given`'s leave out, which take their DEFAULT (`rules::left_out`): a door's Arrow batch's. A column the
+    /// table hasn't is refused, as INSERT refuses one (42703), and a STRUCT's field its column hasn't; `ignore_unknown` leaves both out.
+    pub fn left_out(&self, given: &datafusion::arrow::datatypes::Schema, ignore_unknown: bool) -> Result<crate::rules::LeftOut> {
+        let lost = |f: &Arc<datafusion::arrow::datatypes::Field>| match self.rules.schema.column_with_name(f.name()) {
+            Some((_, own)) => crate::leaves::left_out(f.data_type(), own.data_type()).map(String::from),
+            None => Some(f.name().clone()),
+        };
+        if let Some(name) = given.fields().iter().filter(|_| !ignore_unknown).find_map(lost) {
+            return Err(self.no_column(&name));
+        }
+        let names: Vec<String> = given.fields().iter().map(|f| f.name().clone()).collect();
+        Ok(crate::rules::left_out(&self.rules, &names))
+    }
+
+    /// The refusal of rows that give `name`, which the table has no column for, or a STRUCT of it no field: 42703, as INSERT's.
+    fn no_column(&self, name: &str) -> anyhow::Error {
+        let columns: Vec<String> = self.rules.columns.iter().map(|c| c.name.clone()).collect();
+        let what = match self.rules.schema.fields().iter().any(|f| f.data_type().is_nested()) {
+            true => "column or field",
+            false => "column",
+        };
+        crate::rules::rows::no_column(what, name, &self.table, &columns, &self.who.scope)
+    }
 
     /// Does the table reference itself through a FOREIGN KEY (`rules::Table::self_linked`, by the name it has where the rows go)?
     pub fn self_linked(&self) -> bool { self.rules.self_linked(self.placed().1) }
@@ -733,8 +782,9 @@ impl Writer {
     /// (pandas, Polars and Arrow differ in string types), or NDJSON (integers round as SQL writes them: invariant 293); and the
     /// columns it leaves out, which take their DEFAULT, or are null (as in JSON), e.g. `_deleted`, or one added since: an Arrow
     /// batch's by its columns (`left_out`), a JSON row's key by row. Rows that can't be read as the table's are the sender's:
-    /// 22P02, never the node's 500. What `put_sent` takes.
-    pub fn read_sent(&self, sent: Sent) -> Result<(datafusion::arrow::record_batch::RecordBatch, crate::rules::LeftOut)> {
+    /// 22P02, never the node's 500. A name the table has no column for is refused, so a misspelt one never loses its values:
+    /// 42703, and `sent` still holds its rows; `ignore_unknown` leaves it out. What `put_sent` takes.
+    pub fn read_sent(&self, sent: &mut Sent, ignore_unknown: bool) -> Result<(datafusion::arrow::record_batch::RecordBatch, crate::rules::LeftOut)> {
         let schema = &self.rules.schema; // (rows come under SQL's names; the log keeps stored ones: ADR-022)
         let refused = |e: anyhow::Error| match crate::codes::of(&e) {
             "54000" => e, // (more than there is room for: `sent::Unpacked`)
@@ -742,15 +792,25 @@ impl Writer {
         };
         Ok(match sent {
             Sent::Arrow(read) => {
-                let (given, batches) = read.map_err(refused)?;
-                let names: Vec<String> = given.fields().iter().map(|f| f.name().clone()).collect();
+                let left_out = match read {
+                    Ok((given, _)) => self.left_out(given, ignore_unknown)?,
+                    Err(_) => crate::rules::LeftOut::None, // (refused below)
+                };
+                let (given, batches) = std::mem::replace(read, Err(anyhow::anyhow!("rows read once"))).map_err(refused)?;
                 let bytes = batches.iter().map(crate::answer::size).sum();
-                (crate::machine::own_work(bytes, || crate::rules::fit::joined(&given, batches, schema)).map_err(refused)?, crate::rules::left_out(&self.rules, &names))
+                (crate::machine::own_work(bytes, || crate::rules::fit::joined(&given, batches, schema)).map_err(refused)?, left_out)
             }
             Sent::Json(text) => {
-                let batch = crate::json_rows::from_json(&text, schema).map_err(refused)?;
+                let batch = match ignore_unknown {
+                    true => crate::json_rows::from_json(text, schema),
+                    false => crate::json_rows::from_json_known(text, schema),
+                };
+                let batch = batch.map_err(|e| match crate::json_rows::unknown_key(&e) {
+                    Some(key) => self.no_column(key),
+                    None => refused(e),
+                })?;
                 let left_out = match self.rules.fills() {
-                    true => crate::rules::LeftOut::PerRow(crate::rules::absent_keys(&self.meta, &text)?), // (a JSON row without the key)
+                    true => crate::rules::LeftOut::PerRow(crate::rules::absent_keys(&self.meta, text)?), // (a JSON row without the key)
                     false => crate::rules::LeftOut::None,
                 };
                 (batch, left_out)
@@ -843,19 +903,45 @@ impl Writer {
         Ok(Queued { ack, src, rows: shaped })
     }
 
-    /// A bulk write's end, beside `queue`: `query` runs here in `ctx`, each batch is shaped as a load's (`write::write_rows`,
+    /// A statement's rows as their query gave them (`raw`, by position; None: it gave none), the whole way in: shaped once (each jsonb
+    /// in its own form, so `RETURNING` answers what is held), queued under `producer`, and committed. Its answer.
+    pub(crate) async fn insert(&self, raw: Option<RecordBatch>, producer: String) -> Result<Value> {
+        let rows = self.shape(crate::write::positional(&self.rules, raw)).await?;
+        crate::returning::wrote(&[], std::slice::from_ref(rows.rows())).await?;
+        let n = rows.rows().num_rows();
+        let ack = self.queue(rows, Src { producer, seq: 1, prev: None, door: false, for_table: self.meta.whose(), by: None, keys: None }).await?.ack.await?;
+        Ok(if ack.duplicate { json!({"duplicate": true}) } else { json!({"rows": n}) })
+    }
+
+    /// A bulk write's end, beside `queue`: `query` runs here in `ctx`. While its rows are few they are held, and go into the log as a
+    /// VALUES's do (`insert`), so small ones leave no file each; else each batch is shaped as a load's (`write::write_rows`,
     /// `rules::shape`) and written as Parquet into the table's folder, for the leader to record with `job`
-    /// (`App::record_files`). None: `job` was recorded already. Out of memory, it runs once more, frugally
-    /// (`write::write_files`). `stamp`: the rows' commit number and time, as `write::stamp` reserves them. Its rights were
-    /// asked as it opened: a door's (`Ask::Files`) refuse a caller under a filter on the rows it may insert, and SQL's
-    /// statement comes here only when no such filter holds (`write::on_node_as`).
-    pub async fn stage(&self, ctx: &datafusion::prelude::SessionContext, query: &str, job: &str, stamp: Option<crate::log::Reserved>) -> Result<Option<crate::write::Files>, Refused> {
+    /// (`App::record_files`). Either way under `job`'s one mark, so a resend whose rows are many by then is a duplicate still.
+    /// Out of memory, it runs once more, frugally (`query::frugally`). `stamp`: the rows' commit number and time, reserved
+    /// only for rows written as files. Its rights were asked as it opened: a door's (`Ask::Files`) refuse a caller under a
+    /// filter on the rows it may insert, and SQL's statement comes here only when no such filter holds (`write::on_node_as`).
+    pub async fn stage(&mut self, ctx: &datafusion::prelude::SessionContext, query: &str, job: &str, stamp: &crate::write::Stamp<'_>) -> Result<Staged> {
         if self.there.is_some() {
-            return Err(Refused::Table(crate::codes::coded("0A000", format!("{}: another database's table takes a door's rows a batch at a time (`/append`, COPY, DoPut), or SQL's INSERT … SELECT", self.table))));
+            return Err(crate::codes::coded("0A000", format!("{}: another database's table takes a door's rows a batch at a time (`/append`, COPY, DoPut), or SQL's INSERT … SELECT", self.table)));
         }
         // (its DEFAULTs' `nextval` moves sequences for its scope, which the session `ctx` carries, as `shape`'s do)
-        crate::write::write_files(&self.app.lake, ctx, &self.table, query, job, stamp).await.map_err(Refused::Rows)
+        Ok(match crate::write::rows_or_files(&self.app.lake, ctx, &self.table, query, job, stamp).await.map_err(Refused::Rows)? {
+            None => Staged::In(json!({"duplicate": true})),
+            Some(crate::write::Ran::Files(files)) => Staged::Files(files),
+            Some(crate::write::Ran::Few(rows, at)) => {
+                self.at = at;
+                Staged::In(self.insert(rows, format!("job:{job}")).await?)
+            }
+        })
     }
+}
+
+/// What a bulk write came to (`Writer::stage`).
+pub enum Staged {
+    /// Its files, for the leader to record (`App::record_files`).
+    Files(crate::write::Files),
+    /// In already: its rows, few, in the log, or its job was recorded before. Its answer.
+    In(Value),
 }
 
 #[cfg(all(test, feature = "doors"))]

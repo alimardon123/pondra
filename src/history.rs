@@ -231,6 +231,14 @@ pub fn named_columns(logical: &datafusion::logical_expr::LogicalPlan) {
     with(|_, note| Arc::make_mut(note.columns.get_or_insert_with(Default::default)).extend(named));
 }
 
+/// The same for a read whose plan was kept (`kept_plans`), with the columns it names.
+pub(crate) fn named(columns: &Columns) {
+    with(|_, note| match &mut note.columns {
+        Some(before) => Arc::make_mut(before).extend(columns.iter().cloned()),
+        None => note.columns = Some(columns.clone()),
+    });
+}
+
 /// The same for a read with no plan (`serve::Point`): the columns it names, and the commit it read at.
 pub(crate) fn looked_up(named: &Columns, at: u64) {
     with(|_, note| {
@@ -242,7 +250,7 @@ pub(crate) fn looked_up(named: &Columns, at: u64) {
     });
 }
 
-fn columns_of(logical: &datafusion::logical_expr::LogicalPlan) -> std::collections::BTreeSet<(String, String)> {
+pub(crate) fn columns_of(logical: &datafusion::logical_expr::LogicalPlan) -> std::collections::BTreeSet<(String, String)> {
     use datafusion::logical_expr::{Expr, LogicalPlan};
     use std::collections::HashMap;
     /// A table or view, its columns, and itself where its asker reads it in part (`query::in_part`).
@@ -339,7 +347,7 @@ fn plan_id(plan: &Arc<dyn ExecutionPlan>) -> String {
     fn reads(p: &Arc<dyn ExecutionPlan>) -> bool {
         let passes = match p.downcast_ref::<RepartitionExec>() {
             Some(r) => !matches!(r.partitioning(), Partitioning::Hash(..)),
-            None => matches!(p.name(), "FilterExec" | "ProjectionExec" | "UnionExec" | "CoalesceBatchesExec" | "CoalescePartitionsExec" | "CooperativeExec"),
+            None => matches!(p.name(), "FilterExec" | "ProjectionExec" | "UnionExec" | "CoalesceBatchesExec" | "CoalescePartitionsExec" | "SlicesExec" | "CooperativeExec"),
         };
         p.children().is_empty() || passes && p.children().into_iter().all(reads)
     }
@@ -664,11 +672,23 @@ fn looked(l: &Line, history: Option<&History>) -> (Option<(String, String)>, (Op
         };
         let shape = print.as_ref().map(|(_, shape)| shape.as_str());
         let names = crate::text::control(&l.sql).is_none().then(|| match history { // (BEGIN, COMMIT and the like name none: no parse)
+            _ if wrote.pure && only_rows(&l.sql) => Some(vec![]),
             Some(h) => h.relations_by(shape, &l.sql),
             None => relations(&l.sql),
         });
         (print, (names.flatten(), wrote))
     })
+}
+
+/// Whether an INSERT reads no relation, by its text alone: one statement of `VALUES`, with none of the words that a query of
+/// a table has. A long one's rows are then not parsed again to find that they name none.
+fn only_rows(sql: &str) -> bool {
+    let sql = sql.trim_end().trim_end_matches(';');
+    let has = |words: &[&str]| crate::text::has_word_ci(sql, words);
+    sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("insert"))
+        && ![";", "|>"].iter().any(|c| sql.contains(c))
+        && has(&["values"])
+        && !has(&["select", "from", "join", "table", "with", "pivot", "unpivot", "describe", "summarize"])
 }
 
 /// The tables and views each statement read, and the tables it changed, as this lake names them
@@ -1091,5 +1111,22 @@ mod tests {
         assert!(Arc::ptr_eq(&lake.cache_manager.get_file_metadata_cache(), &mine.cache_manager.get_file_metadata_cache()));
         assert!(!Arc::ptr_eq(&lake.memory_pool, &mine.memory_pool));
         assert_eq!(peak.peak_reserved(), 0);
+    }
+    /// An INSERT taken for one that reads no relation by its text alone names its own table and no other in its parse.
+    #[test]
+    fn an_insert_of_rows_alone_names_no_other_relation() {
+        let alone = ["INSERT INTO t VALUES (1, 'a'), (2, NULL)", " insert into s.t (a, b) values (1, now());", "INSERT INTO t DEFAULT VALUES"];
+        for sql in alone {
+            assert!(only_rows(sql), "{sql}");
+            assert_eq!(relations(sql).map(|r| r.len()), Some(1), "{sql}");
+        }
+        for sql in [
+            "INSERT INTO t SELECT * FROM s", "INSERT INTO t FROM s", "INSERT INTO t VALUES ((SELECT max(x) FROM s))",
+            "INSERT INTO t WITH x AS (VALUES (1)) SELECT * FROM x", "INSERT INTO t VALUES (1); UPDATE s SET a = 1", "UPDATE t SET a = 1", "INSERT INTO t VALUES ('from here')",
+            "INSERT INTO t PIVOT s ON a USING sum(b)", "INSERT INTO t SUMMARIZE s", "INSERT INTO t VALUES (1) |> JOIN s ON true",
+        ] {
+            assert!(!only_rows(sql), "{sql}");
+        }
+        assert!(!only_rows(&format!("INSERT INTO t {}", "TABLE s")));
     }
 }

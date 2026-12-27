@@ -29,12 +29,45 @@ pub fn of(e: &anyhow::Error) -> &'static str {
 /// and for an `io::Error` a library made with words of its own and no OS error (DataFusion's spill past its limit, 53100).
 /// A store's error is read by its kind (`store`), and a `Generic` one by what it carries first: Pondra carries a store's
 /// own error inside DataFusion's (`bridge::err`), and a web server's "lists nothing" is no fault of the machine's.
+/// A place outside the lake (`OUTSIDE`) is no part of the machine: its own store asked it again already, and another node
+/// would be told the same, so it has a code of its own, which no client sends again (`outside`).
 fn machine(e: &anyhow::Error) -> Option<&'static str> {
+    match its(e) {
+        #[cfg(feature = "lake")]
+        Some("58030") if links(e).into_iter().any(|c| matches!(c.downcast_ref(), Some(object_store_df::Error::Generic { store: OUTSIDE, .. }))) => Some(outside(e)),
+        code => code,
+    }
+}
+
+/// The store DataFusion's errors name for a place outside the lake: a bucket or a web server that a statement reads or writes.
+pub const OUTSIDE: &str = "outside the lake";
+
+/// The code of a place outside the lake that failed: refused (insufficient_privilege, as Postgres has it of a file its server
+/// may not read), a bucket that isn't there (undefined_file), and else one that wasn't reached or couldn't answer
+/// (fdw_unable_to_establish_connection).
+#[cfg(feature = "lake")]
+fn outside(e: &anyhow::Error) -> &'static str {
+    use object_store::Error as E;
+    let store = links(e).into_iter().find_map(|c| c.downcast_ref::<E>());
+    let said = store.map(E::to_string).unwrap_or_default();
+    match (store, crate::store_says::status(&said)) {
+        (Some(E::PermissionDenied { .. } | E::Unauthenticated { .. }), _) | (_, Some(401 | 403)) => "42501",
+        (_, Some(404)) => "58P01",
+        _ => "HV00N",
+    }
+}
+
+/// `machine`, wherever the store is.
+fn its(e: &anyhow::Error) -> Option<&'static str> {
     use std::io::ErrorKind as K;
     #[cfg_attr(not(feature = "lake"), allow(unused_mut))]
     let mut bucket = None; // (a store's Generic error: the bucket's own, unless what it carries says otherwise)
     for c in links(e) {
         if let Some(io) = c.downcast_ref::<std::io::Error>() {
+            #[cfg(feature = "lake")]
+            if io.get_ref().is_some_and(|e| e.is::<object_store::Error>() || e.is::<object_store_df::Error>()) {
+                continue; // (a store's, the next link)
+            }
             return match io.kind() {
                 K::NotFound => None,
                 K::StorageFull => Some("53100"),
@@ -102,6 +135,7 @@ pub fn words(e: &anyhow::Error) -> String {
     }
     let out = SPILL_SAYS.iter().chain(POSTGRES_SAYS).fold(out, |out, (from, to)| out.replace(from, to));
     let out = dimensions(out);
+    let out = crate::store_says::told(&out); // (a bucket's or a web server's request that failed)
     crate::ext_spec::readable(&out) // (DataFusion's words for spilling, in the setting Pondra asks for, and in Postgres's words; files as SQL named them)
 }
 
@@ -203,7 +237,10 @@ fn dimensions(out: String) -> String {
     WRONG.replace_all(&out, "expected $1 dimensions, not $2").into_owned()
 }
 
-const POSTGRES_SAYS: &[(&str, &str)] = &[("Scalar subquery returned more than one row", "more than one row returned by a subquery used as an expression")];
+const POSTGRES_SAYS: &[(&str, &str)] = &[
+    ("Scalar subquery returned more than one row", "more than one row returned by a subquery used as an expression"),
+    ("pg_temp, public.", "public."), // (`text::TEMP_FIRST`: a table that isn't there, beside one of the session's own)
+];
 
 /// What a spill that is off says, in the setting a user can change: a page's query pool, `memory_gb`, or a node's `PONDRA_SPILL_GB`.
 #[cfg(target_arch = "wasm32")]
@@ -545,7 +582,8 @@ fn carried<'a>(c: &'a (dyn std::error::Error + 'static)) -> Option<&'a anyhow::E
     c.downcast_ref::<At>().map(|a| &a.error).or_else(|| c.downcast_ref::<Named>().map(|n| &n.error))
 }
 
-/// `e`'s chain with an `At` or a `Named` read as the error it carries, so a typed error under one is still found.
+/// `e`'s chain with an `At` or a `Named` read as the error it carries, so a typed error under one is still found, and with what an
+/// `io::Error` was made of, which its own chain leaves out (a store's error, from a writer of bytes: a COPY's).
 fn links(e: &anyhow::Error) -> Vec<&(dyn std::error::Error + 'static)> {
     let mut out = vec![];
     for c in e.chain() {
@@ -554,7 +592,10 @@ fn links(e: &anyhow::Error) -> Vec<&(dyn std::error::Error + 'static)> {
                 out.extend(links(e));
                 break;
             }
-            None => out.push(c),
+            None => {
+                out.push(c);
+                out.extend(c.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref).map(|made_of| made_of as &(dyn std::error::Error + 'static)));
+            }
         }
     }
     out
@@ -647,7 +688,9 @@ fn by_words(text: &str) -> &'static str {
         _ if has("inconsistent data length across values list") => "42601", // (a VALUES whose rows differ in width: Postgres says syntax_error too)
         _ if has("must appear in the group by clause") => "42803", // grouping_error (a column beside a GROUP BY: `dialect_fns::hinted`)
         _ if has("aggregate functions are not allowed in the where clause") => "42803", // grouping_error (an aggregate in a WHERE: Postgres's own code)
+        _ if has("aggregate function calls cannot be nested") => "42803", // grouping_error (`sum(sum(x))`: Postgres's own code)
         _ if has("for select distinct, order by expressions") => "42P10", // invalid_column_reference (a key the list doesn't have, in Postgres's words too)
+        _ if has("distinct on expressions must match initial order by") => "42P10", // invalid_column_reference (Postgres's own words and code)
         _ if has("order by column out of bounds") => "42P10", // invalid_column_reference (`ORDER BY 5` past the select list's columns, as Postgres has it)
         _ if has("the window ") && has(" is not defined") => "42704", // undefined_object (`OVER w` with no WINDOW clause)
         _ if has("ambiguous reference to unqualified field") => "42702",                        // ambiguous_column (DataFusion's words: `age` that both sides of a join have)
@@ -662,15 +705,20 @@ fn by_words(text: &str) -> &'static str {
         _ if has("can't change while these follow it") => "2BP01",                               // dependent_objects_still_exist (UPDATE or DELETE under a view that can't take it)
         _ if first_said("is a view") || first_said("is a table") => "42809",                    // wrong_object_type (a view's name where a table's goes, or the other way)
         _ if has("already has a column") => "42701",                                           // duplicate_column (ALTER TABLE … ADD or RENAME COLUMN)
+        _ if t.starts_with("schema ") && has("already exists") => "42P06",                      // duplicate_schema
         _ if has("already exists") || has("exists already") => "42P07",                        // duplicate_table
         _ if has("multiple primary keys") => "42P16",                                          // invalid_table_definition
         _ if has("divide by zero") || has("division by zero") => "22012",                       // division_by_zero
         _ if has("field position must not be zero") => "22023",                                // invalid_parameter_value (split_part's field 0, Postgres's code)
         _ if has("unsupported date_trunc granularity") => "22023", // invalid_parameter_value (a unit date_trunc doesn't know; before the words a unit's own quoted text may carry)
+        _ if has("date part '") && has("' not supported") => "22023", // invalid_parameter_value (EXTRACT of a part there isn't: DataFusion's words)
+        _ if has("limit must be >=") => "2201W", // invalid_row_count_in_limit_clause (`LIMIT -1`: DataFusion's words, as the next two)
+        _ if has("offset must be >=") => "2201X", // invalid_row_count_in_result_offset_clause
+        _ if has("negative count not allowed") => "22011", // substring_error
         _ if has("invalid escape character in similar to") => "22025", // invalid_escape_sequence (`SIMILAR TO … ESCAPE` with more than one character)
         _ if has("invalid regex") || has("invalid regular expression") || has("did not compile") => "2201B", // invalid_regular_expression (a pattern the regex engine can't read: `~`, SIMILAR TO, regexp_*)
         _ if has("overflow") || has("out of range") || has("is out of bounds for sequence") => "22003", // numeric_value_out_of_range
-        _ if has("can't cast value") || has("too large to store in a decimal") || int_overflow_text(&t) => "22003", // (Arrow's words for a number that doesn't fit: a value cast to a narrower integer, a decimal's precision, digits that overflow an integer)
+        _ if has("can't cast value") || has("too large to store in a decimal") || has("too small to store in a decimal") || int_overflow_text(&t) => "22003", // (Arrow's words for a number that doesn't fit: a value cast to a narrower integer, a decimal's precision, digits that overflow an integer)
         _ if has("csv error") => "22P04", // bad_copy_file_format (a file read as CSV is malformed: Arrow's words, e.g. a line with more fields than the schema has)
         _ if nan_into_decimal(&t) => "0A000", // feature_not_supported (NaN into a decimal: the planner's own cast, as `casts::into` refuses it)
         _ if has("error parsing timestamp from") => "22007", // invalid_datetime_format (to_date, to_timestamp and their other names: text their format doesn't read)
@@ -702,6 +750,11 @@ fn by_words(text: &str) -> &'static str {
         _ if has("cannot find column with position") => "42P10",                                // invalid_column_reference (`GROUP BY 9`)
         _ if has("was not provided a value") || has("no value found for placeholder") => "42P02", // undefined_parameter (`$1` sent with no value)
         _ if has("non-boolean predicate") || (has("argument #") && has("must be a")) => "42804", // datatype_mismatch (`WHERE 1`, `generate_series('a', 'b')`)
+        _ if has("the subquery should only return one column") => "42601", // syntax_error (`(SELECT 1, 2)` as a value: Postgres's code)
+        _ if has("aggregate function calls cannot be nested") => "42803",                       // grouping_error (`sum(sum(x))`)
+        _ if has("unary operator 'not' requires a boolean") => "42804",                         // datatype_mismatch (`NOT id`)
+        _ if has("cannot coerce arithmetic expression") || has("cannot infer common argument type") || has("there isn't a common type to coerce") || has("unary operator '-' only supports") => "42883", // undefined_function (an operator over types it has none for: `now() + 1`, `id LIKE 'x'`)
+        _ if has("unnest() can only be applied to") => "42883",                                 // (`unnest(5)`)
         _ if has("unsupported function argument type") => "42883",                              // undefined_function (a table function this build doesn't have, given arguments by name)
         _ => "XX000",                                                                          // internal_error
     }
@@ -725,7 +778,7 @@ pub fn named(name: &str) -> Option<&'static str> {
     const NAMES: &[(&str, &str)] = &[
         ("serialization_failure", "40001"), ("check_violation", "23514"), ("foreign_key_violation", "23503"), ("not_null_violation", "23502"), ("unique_violation", "23505"),
         ("insufficient_privilege", "42501"), ("invalid_password", "28P01"), ("syntax_error", "42601"), ("undefined_column", "42703"),
-        ("undefined_function", "42883"), ("undefined_table", "42P01"), ("invalid_schema_name", "3F000"), ("invalid_catalog_name", "3D000"), ("duplicate_table", "42P07"),
+        ("undefined_function", "42883"), ("undefined_table", "42P01"), ("invalid_schema_name", "3F000"), ("invalid_catalog_name", "3D000"), ("duplicate_schema", "42P06"), ("duplicate_table", "42P07"),
         ("division_by_zero", "22012"), ("numeric_value_out_of_range", "22003"), ("invalid_text_representation", "22P02"),
         ("query_canceled", "57014"), ("out_of_memory", "53200"), ("too_many_connections", "53300"), ("feature_not_supported", "0A000"),
         ("read_only_sql_transaction", "25006"), ("invalid_foreign_key", "42830"), ("raise_exception", "P0001"), ("assert_failure", "P0004"), ("internal_error", "XX000"),
@@ -783,6 +836,7 @@ const KINDS: &[(&str, Kind)] = &[
     ("34000", Kind::Missing), // invalid_cursor_name: no such cursor
     ("26000", Kind::Missing), // invalid_sql_statement_name: no such prepared statement
     ("42P07", Kind::Exists),
+    ("42P06", Kind::Exists), // duplicate_schema
     ("42P04", Kind::Exists), // duplicate_database (a lake is in that place: `ddl::TAKEN`)
     ("42701", Kind::Exists),
     ("42710", Kind::Exists), // duplicate_object (a connection's name taken: `connect.rs`)
@@ -794,6 +848,7 @@ const KINDS: &[(&str, Kind)] = &[
     ("57014", Kind::Timeout),
     ("58P01", Kind::Missing), // undefined_file (a file, or a folder's lake, that a statement names)
     ("58030", Kind::Unavailable), // io_error: the bucket or another node didn't answer
+    ("HV00N", Kind::Unavailable), // fdw_unable_to_establish_connection: a bucket or a web server outside the lake didn't (`outside`)
     ("40003", Kind::Internal), // statement_completion_unknown: a write's answer lost, which may have landed; not to send blindly again (`log::Refusal::told`): 500, Flight's Internal, Iceberg's CommitStateUnknownException
     ("40", Kind::Retry),
     ("55", Kind::State),
@@ -890,9 +945,9 @@ mod tests {
             ("38000", Invalid, 400), ("3B001", Invalid, 400), ("3D000", Missing, 404), ("3F000", Missing, 404),
             ("40001", Retry, 409), ("40P01", Retry, 409), ("42501", Denied, 403), ("42601", Invalid, 400), ("42701", Exists, 409), ("42710", Exists, 409), ("0LP01", Invalid, 400), ("0Z002", Invalid, 400),
             ("42703", Missing, 404), ("42704", Missing, 404), ("42723", Invalid, 400), ("42804", Invalid, 400), ("42809", Invalid, 400), ("42830", Invalid, 400), ("42883", Missing, 404), ("42P01", Missing, 404),
-            ("42P04", Exists, 409), ("42P07", Exists, 409), ("53000", Exhausted, 503), ("53100", Exhausted, 503), ("53200", Exhausted, 503), ("53300", Busy, 429),
+            ("42P04", Exists, 409), ("42P06", Exists, 409), ("42P07", Exists, 409), ("53000", Exhausted, 503), ("53100", Exhausted, 503), ("53200", Exhausted, 503), ("53300", Busy, 429),
             ("54000", TooBig, 413), ("54001", Invalid, 400), ("55000", State, 409), ("55P03", State, 409), ("57014", Timeout, 503),
-            ("57P01", Unavailable, 503), ("57P03", Unavailable, 503), ("58000", Internal, 500), ("58030", Unavailable, 503),
+            ("57P01", Unavailable, 503), ("57P03", Unavailable, 503), ("58000", Internal, 500), ("58030", Unavailable, 503), ("HV00N", Unavailable, 503),
             ("58P01", Missing, 404), ("P0001", Invalid, 400), ("XX000", Internal, 500), ("XX001", Internal, 500), ("ZZ999", Internal, 500),
         ];
         for (code, k, status) in cases {
@@ -1009,12 +1064,33 @@ mod tests {
         assert_eq!(super::of(&anyhow::Error::from(coded)), "53100", "a bucket's error that Pondra coded keeps its code");
         // (a store's own error inside one DataFusion's carries, `bridge::err`: what it is, not what carries it. A web
         // server lists nothing, which a page's read of a folder asks: 0A000, as its words say, not the machine's)
-        let inside = |e: object_store::Error| anyhow::Error::from(datafusion::error::DataFusionError::ObjectStore(Box::new(object_store_df::Error::Generic { store: "outside the lake", source: Box::new(e) })));
+        let inside = |e: object_store::Error| anyhow::Error::from(datafusion::error::DataFusionError::ObjectStore(Box::new(object_store_df::Error::Generic { store: "bucket", source: Box::new(e) })));
         assert_eq!(super::of(&inside(object_store::Error::NotSupported { source: "a web server lists nothing".into() })), "0A000");
         assert_eq!(super::of(&inside(object_store::Error::NotImplemented { operation: "copy".into(), implementer: "web".into() })), "0A000");
         assert_eq!(super::of(&inside(object_store::Error::PermissionDenied { path: "x".into(), source: "Permission denied".into() })), "58030");
         assert_eq!(super::of(&inside(object_store::Error::Generic { store: "S3", source: "connection reset".into() })), "58030", "the bucket's own");
         assert_eq!(super::of(&anyhow::anyhow!("permission denied for table t")), "42501", "Pondra's own words still read");
+        // (a place outside the lake: its own answer, never one that a client sends again for a minute)
+        let outside = |e: object_store::Error| anyhow::Error::from(datafusion::error::DataFusionError::ObjectStore(Box::new(object_store_df::Error::Generic { store: super::OUTSIDE, source: Box::new(e) })));
+        let listing = |answer: &str| object_store::Error::Generic { store: "S3", source: format!("Error performing list request: Error performing GET http://h/b?list-type=2 in 1ms - {answer}").into() };
+        for (e, code, said) in [
+            (object_store::Error::PermissionDenied { path: "x".into(), source: "Error performing HEAD http://h/b/x in 1ms - Server returned non-2xx status code: 403 Forbidden: ".into() }, "42501", "http://h/b/x answered 403 Forbidden (its keys come from CREATE SECRET, or from the environment Pondra runs in)"),
+            (listing("Server returned non-2xx status code: 403 Forbidden: <Error><Code>AccessDenied</Code></Error>"), "42501", "http://h/b answered 403 Forbidden (AccessDenied) (its keys come from CREATE SECRET, or from the environment Pondra runs in)"),
+            (listing("Server returned non-2xx status code: 404 Not Found: <Error><Code>NoSuchBucket</Code></Error>"), "58P01", "http://h/b answered 404 Not Found (NoSuchBucket)"),
+            (listing("Server returned non-2xx status code: 503 Service Unavailable: "), "HV00N", "http://h/b answered 503 Service Unavailable"),
+            (listing("HTTP error: error sending request: client error (Connect): dns error: no such host"), "HV00N", "http://h/b wasn't reached: dns error: no such host"),
+            (object_store::Error::NotSupported { source: "a web server lists nothing".into() }, "0A000", "Object Store error: Generic outside the lake error: Operation not supported: a web server lists nothing"),
+        ] {
+            let e = outside(e);
+            assert_eq!((super::of(&e), super::words(&e).as_str()), (code, said));
+        }
+        // (and from a writer of bytes, whose error is the OS's with the store's inside)
+        let refused = || object_store::Error::PermissionDenied { path: "x".into(), source: "Error performing PUT http://h/b/x in 1ms - Server returned non-2xx status code: 403 Forbidden: ".into() };
+        for (of, code) in [(super::OUTSIDE, "42501"), ("bucket", "58030")] {
+            let e = std::io::Error::from(object_store_df::Error::Generic { store: of, source: Box::new(refused()) });
+            let e = anyhow::Error::from(datafusion::error::DataFusionError::IoError(e));
+            assert_eq!((super::of(&e), super::words(&e).starts_with("http://h/b/x answered 403 Forbidden (its keys")), (code, true), "{of}: {}", super::words(&e));
+        }
     }
 
     #[test]
@@ -1070,9 +1146,29 @@ mod tests {
         assert_eq!(of("something else"), "XX000");
         assert_eq!(of("Aggregate functions are not allowed in the WHERE clause. Consider using HAVING instead"), "42803");
         assert_eq!(of("Order by column out of bounds, specified: 5, max: 2"), "42P10");
+        assert_eq!(of("SELECT DISTINCT ON expressions must match initial ORDER BY expressions"), "42P10");
         assert_eq!(of("Source table contains 2 columns but only 3 names given as column alias"), "42P10");
         assert_eq!(of("Source table contains 2 columns but only 1 names given as column alias"), "42P10");
         assert_eq!(of("table 'names given' not found"), "42P01"); // (a name of the user's own is no word for a code)
+        for (words, code) in [
+            ("Invalid argument error: -2147483648.00 is too small to store in a Decimal128 of precision 8. Min is -999999.99", "22003"),
+            ("schema s already exists", "42P06"),
+            ("table s.schema already exists", "42P07"),
+            ("LIMIT must be >= 0, '-1' was provided", "2201W"),
+            ("OFFSET must be >=0, '-1' was provided", "2201X"),
+            ("negative count not allowed: -1", "22011"),
+            ("Date part 'nope' not supported", "22023"),
+            ("Too many columns! The subquery should only return one column: Int64(1), Int64(2)", "42601"),
+            ("Aggregate function calls cannot be nested: 'sum(t.id)' is nested inside 'sum(sum(t.id))'", "42803"),
+            ("Unary operator 'NOT' requires a boolean expression, got Int32", "42804"),
+            ("Unary operator '-' only supports signed numeric, interval and timestamp types", "42883"),
+            ("Cannot coerce arithmetic expression Int32 + Utf8View to valid types", "42883"),
+            ("Cannot infer common argument type for comparison operation Interval(MonthDayNano) > Int64", "42883"),
+            ("There isn't a common type to coerce Int32 and Utf8 in LIKE expression", "42883"),
+            ("unnest() can only be applied to array, struct and null", "42883"),
+        ] {
+            assert_eq!(of(words), code, "{words}");
+        }
         assert_eq!(of("Invalid regex: unclosed group"), "2201B");
         assert_eq!(of("invalid regular expression: unclosed character class"), "2201B");
         assert_eq!(of("Unsupported date_trunc granularity: 'foo'. Supported values are: microsecond, millisecond, second, minute, hour, day, week, month, quarter, year"), "22023");

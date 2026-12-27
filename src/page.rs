@@ -709,7 +709,7 @@ impl Page {
         };
         let q = query_map(query);
         let p = match (q.get("producer").cloned().unwrap_or_default(), number::<u64>(&q, "seq"), number::<u64>(&q, "prev")) {
-            (producer, Ok(seq), Ok(prev)) => crate::writer::AppendParams { producer, seq: seq.unwrap_or(0), prev },
+            (producer, Ok(seq), Ok(prev)) => crate::writer::AppendParams { producer, seq: seq.unwrap_or(0), prev, ignore_unknown: q.get("ignore_unknown").is_some_and(|v| v == "true") },
             (_, Err(e), _) | (_, _, Err(e)) => return refused(400, e),
         };
         let arrow = request_header(headers, "content-type").is_some_and(|kind| kind.starts_with("application/vnd.apache.arrow"));
@@ -875,7 +875,7 @@ impl Page {
         let format = p.format.clone();
         let asked = map.clone(); // (a stop fails the session the statement ran in: the headers name it, `failed_for_memory`)
         let by = lake_principal();
-        let said = match worked(&paged.app.lake.node, Box::pin(crate::statement::sql(paged.app.clone(), p, crate::auth::Role::Admin, by, map, body))).await {
+        let said = match worked(&paged.app.lake.node, Box::pin(crate::statement::sql(paged.app.clone(), p, crate::auth::Role::Admin, by, map, body, None))).await {
             Ok(said) => said,
             Err(words) => {
                 if words == crate::oom::OOM || words == crate::oom::PAGE_OOM {
@@ -917,7 +917,7 @@ impl Page {
         let done = Box::pin(async move {
             match method {
                 "PUT" => crate::files::put(lake, name, if_match, body, &lake_principal()).await,
-                "GET" => crate::files::get(lake, name, &q).await,
+                "GET" => crate::files::get(lake, name, &q, &lake_principal().scope).await, // (the page's own admin token: its scope is whole)
                 "POST" => crate::files::restore(lake, name, &q, &lake_principal()).await,
                 _ => crate::files::remove(lake, name, &lake_principal().name).await, // (DELETE)
             }

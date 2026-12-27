@@ -38,6 +38,8 @@ const PIPELINES = [
   ["group_by two keys, std and var", (o) => o.groupBy("user", "item").agg(col("price").std().alias("sd"), col("price").var().alias("v"))],
   ["sort desc (nulls first) + limit", (o) => o.sort("price", "id", { descending: [true, false] }).limit(15), true],
   ["sort nulls_last, then filter and select (the sort kept)", (o) => o.sort("qty", "id", { nullsLast: true }).filter(col("price").gt(20)).select("id", "qty").head(20), true],
+  ["sort, then first and last of each group", (o) => o.sort("price", "id").groupBy("user").agg(col("id").first().alias("a"), col("id").last().alias("b"))],
+  ["sort, then select(first, last), of a name with a bracket in it", (o) => o.rename({ id: "a) (b" }).sort("price", col("a) (b"), { descending: true }).select(col("a) (b").first().alias("a"), col("a) (b").last().alias("b"))],
   ["sort + tail", (o) => o.sort("price", "id").select("id", "price").tail(7), true],
   ["pivot, one value and two", (o) => o.pivot("item", { index: "user", values: ["qty", "price"], aggregateFunction: "max" })],
   ["pivot: the index is every other column", (o) => o.select("user", "item", "price").pivot("item", { values: "price", aggregateFunction: "mean", onColumns: ["tea", "cake"] })],
@@ -70,7 +72,7 @@ const PIPELINES = [
   ["negated is_in over a frame whose column holds a NULL: the rows not found are kept", (o) => o.filter(col("qty").isIn(o.filter(col("id").lt(300))
     .select(when(col("qty").gt(4)).then(col("qty")).otherwise(lit(null)).alias("qty"))).not()).select("id", "qty")],
   ["fill_null over the frame, drop_nulls", (o) => o.fillNull(0).dropNulls("region")],
-  ["str: case, contains, starts_with, len, slice, replace_all", (o) => o.select("id", col("item").str.toUppercase().alias("up"), col("item").str.contains("ea").alias("ea"),
+  ["str: case, contains, starts_with, len, slice, replace_all", (o) => o.select("id", col("item").str.toUpperCase().alias("up"), col("item").str.contains("ea").alias("ea"),
     col("item").str.startsWith("co").alias("co"), col("item").str.lenChars().alias("n"), col("item").str.slice(1, 2).alias("s"),
     col("item").str.replaceAll("e", "E").alias("r"))],
   ["str: a replacement's groups, a dollar sign, and one that is text", (o) => o.select("id", col("item").str.replace("(\\w)(\\w+)", "$2${1}x$$").alias("a"),
@@ -212,6 +214,8 @@ async function client(url, tlsUrl, dir) {
   const count = async (table) => Number((await db.sql(`SELECT count(*) AS n FROM ${table}`))[0].n);
 
   await check("lookup", () => db.lookup("kt", key));
+
+  await check("late", () => db.sql("SELECT 10 / (990000 - i) AS q FROM generate_series(1, 1000000) g(i)")); // (it fails after its first rows were sent)
 
   await check("querySorts", async () => { // (as frames_check.py's query_sorts: what isn't right, by its query)
     const { table, forms, measures } = JSON.parse(readFileSync(new URL("order_forms.json", import.meta.url), "utf8"));

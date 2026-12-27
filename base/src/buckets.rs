@@ -46,7 +46,12 @@ pub struct Buckets {
     pub answered: Option<fn(&str) -> u64>,
     /// How DataFusion reads a store of ours (a lake in memory): its object store's version is its own.
     pub reader: Option<fn(Store) -> Arc<dyn object_store_df::ObjectStore>>,
+    /// How a file on this machine that a query names is streamed (`streamed`). None where the platform has no folder (a page).
+    pub streamed: Option<fn(object_store_df::GetResult) -> Pieces>,
 }
+
+/// What a store answered, as a stream of its bytes.
+pub type Pieces = futures::stream::BoxStream<'static, object_store_df::Result<bytes::Bytes>>;
 
 impl crate::registry::Section for Buckets {
     const NAME: &'static str = "buckets";
@@ -54,3 +59,12 @@ impl crate::registry::Section for Buckets {
 
 /// The section, as the hosts filled it (`hosted`, in every form).
 pub fn get() -> &'static Buckets { crate::registry::get().section::<Buckets>() }
+
+/// What a store answered as a stream of its bytes: the store's own stream, but a file on this machine a megabyte a call
+/// (`folders::pieces`; the file's own reads 8 KB a call). For whatever reads more than a file's first rows.
+pub fn streamed(got: object_store_df::GetResult) -> Pieces {
+    match get().streamed {
+        Some(streamed) => streamed(got),
+        None => got.into_stream(),
+    }
+}

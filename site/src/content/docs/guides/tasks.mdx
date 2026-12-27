@@ -1,23 +1,32 @@
 ---
-title: Tasks
-description: Run a statement on a schedule, or after other tasks in a graph with retries, timeouts and a result each step can read. Pause, resume and see what ran.
+title: Run tasks on a schedule
+description: Run a statement every night, or after another task ends well, with retries, and see what each run did.
+setup: |
+  DROP TASK IF EXISTS nightly;
+after:
 ---
 
-A **task** runs a statement for you, either on a timer (`SCHEDULE`) or after other tasks (`AFTER`).
-The leader runs each tick once, and a failover neither skips a tick nor runs it twice. Use a task
-for a job that should happen by itself: a nightly load, or a chain of steps where each waits for
-the one before. The statement is usually a `CALL` of a procedure
-([Functions and procedures](/pondra/guides/functions-and-procedures/)) or a script
-([Scripts and variables](/pondra/guides/scripts/)). The syntax of each task statement is in
-[SQL statements](/pondra/sql/statements/#functions-procedures-and-tasks).
+import { Aside } from '@astrojs/starlight/components';
+import Ways from '../../../components/Ways.astro';
 
-Some data and a procedure for the examples:
+A task runs a statement for you: on a timer (`SCHEDULE`), or after other tasks (`AFTER`). The leader runs each tick once,
+and a failover neither skips a tick nor runs it twice. Use a task for a job that should happen by itself, such as a
+nightly load, or steps where each waits for the one before.
+
+| You want | Use |
+|---|---|
+| a statement that runs every night, or every few minutes | [On a schedule](#on-a-schedule) |
+| a step that runs after another, only if that one ended well | [One after another](#one-after-another) |
+| to stop a task, and start it again | [Pause and resume](#pause-and-resume) |
+| to see what each run did | [See what ran](#see-what-ran) |
+| a step that retries, or a procedure told when it fails | [When one fails](#when-one-fails) |
+
+The examples start from some orders, and a procedure that counts one day's orders:
 
 ```sql
 -- Orders, each with its time
 CREATE TABLE orders (id BIGINT, ts TIMESTAMP);
 
--- Three orders, on two days
 INSERT INTO orders VALUES
   (1, TIMESTAMP '2026-09-28 09:00:00'),
   (2, TIMESTAMP '2026-09-29 10:00:00'),
@@ -33,46 +42,49 @@ CREATE PROCEDURE count_day($day DATE) AS BEGIN
   FROM orders
   WHERE ts::DATE = $day;
 END;
+
+-- The orders, to check them
+SELECT id, ts FROM orders ORDER BY id;
 ```
 
-## Run on a schedule
-
-```sql
--- Count yesterday's orders every night at two
-CREATE TASK nightly SCHEDULE 'cron 0 2 * * * UTC' AS CALL count_day(current_date - 1);
-
--- Count today's orders every five minutes
-CREATE TASK refresh SCHEDULE '5 minutes' AS CALL count_day(current_date);
-
--- The tasks and their state
-SHOW TASKS;
+```text
++----+---------------------+
+| id | ts                  |
++----+---------------------+
+| 1  | 2026-09-28T09:00:00 |
+| 2  | 2026-09-29T10:00:00 |
+| 3  | 2026-09-29T11:00:00 |
++----+---------------------+
 ```
 
-- **A schedule** is `'5 minutes'`, `'every 30 seconds'` or `'1 HOUR'`, or a cron line with an optional
-  time zone: `'cron 0 2 * * * Europe/Berlin'`. On the day the clocks change, a time that doesn't come is skipped,
-  and one that comes twice runs twice.
-- **Missed ticks.** Ticks missed while no node led run once, as the latest of them.
-- **Who runs it.** A scheduled task's statement runs as an admin. A job that an extension adds runs as a role
-  named as the extension ([Extensions](/pondra/guides/extensions/#jobs)).
-- **A tick holds no session.** Each statement of its block commits on its own, and a transaction or a `SET` in it is
-  refused, saying so: a session's, such as a Postgres connection's, holds those.
-- **Look at them** with `SHOW TASKS` or the table `pondra.tasks`, which has each task's schedule or
-  what it follows, its state, and its last run's status and result.
-- **Stop one** with `DROP TASK name`.
+## On a schedule
 
-```sql
--- Stop both schedules
-DROP TASK refresh;
-DROP TASK nightly;
+A schedule is `'5 minutes'`, `'every 30 seconds'` or a cron line with a time zone. The examples here use the cron line,
+and the task calls the procedure each night at two, for yesterday.
+
+<Ways sql={`-- Count yesterday's orders every night at two
+CREATE TASK nightly SCHEDULE 'cron 0 2 * * * UTC' AS CALL count_day(current_date - 1)`} python={`# Count yesterday's orders every night at two
+db.task("nightly", "CALL count_day(current_date - 1)", schedule="cron 0 2 * * * UTC")`} javascript={`// Count yesterday's orders every night at two
+await db.task("nightly", "CALL count_day(current_date - 1)", {
+  schedule: "cron 0 2 * * * UTC",
+});`} then={`SELECT name, schedule, state FROM pondra.tasks ORDER BY name`} />
+
+```text
++---------+--------------------+---------+
+| name    | schedule           | state   |
++---------+--------------------+---------+
+| nightly | cron 0 2 * * * UTC | started |
++---------+--------------------+---------+
 ```
 
-## Run tasks in order
+[Cron and time zones](/pondra/sql/create-task/#cron-and-time-zones) says what happens on the day the clocks change.
+A scheduled task's statement runs as an admin. A job that an extension adds runs as a role named as the
+  extension ([Extension jobs](/pondra/guides/extension-jobs/)).
 
-A task can run **after** other tasks instead of on a schedule of its own. A scheduled task and the
-tasks that follow it form a graph, and each of its ticks is one run of the graph. A task runs once
-everything it follows has ended well in that run, so a failure stops what comes after it. A graph runs one run at a
-time: a tick that comes while a task of the last run still runs waits for its end, and of several that came, the latest runs.
-A task that never ends holds its graph: give it a `timeout`.
+## One after another
+
+A task with `AFTER` runs once the tasks it follows have ended well in the same run. `WHEN` is checked first: when it is
+false, the task is skipped, and the tasks after it still run. `pondra.result('t')` is what task `t` answered in this run.
 
 ```sql
 -- The first task counts one day's orders, each night
@@ -82,55 +94,51 @@ CREATE TASK count_orders SCHEDULE 'cron 0 2 * * * UTC' AS BEGIN
   SELECT count(*) FROM orders WHERE ts::DATE = $day;
 END;
 
--- Store the count, with two retries and a one-hour timeout
+-- Store the count, once count_orders has ended with a count above zero
 CREATE TASK load_counts AFTER count_orders
   WHEN pondra.result('count_orders') > 0
-  WITH (retries = 2, retry_delay = '1 minute', timeout = '1 hour')
 AS BEGIN
   DECLARE PARAMETER $day DATE = current_date - 1;
 
   INSERT INTO order_counts VALUES ($day, pondra.result('count_orders'));
-
-  RETURN (SELECT count(*) FROM order_counts);
 END;
+```
 
--- Print how many days are loaded
-CREATE TASK report AFTER load_counts
-  AS PRINT 'days loaded: ' || pondra.result('load_counts');
+`EXECUTE TASK` runs the graph now, from its first task. The run is in the background, so the Python block waits for it
+to end before it reads the counts:
 
--- Run the graph now, for 2026-09-29
-EXECUTE TASK count_orders (day => DATE '2026-09-29');
+```python
+from datetime import date
+
+import pondra
+
+db = pondra.connect("http://localhost:8080")
+
+# Run the graph now, for 2026-09-29, and wait for the run to end
+run = db.execute_task("count_orders", day=date(2026, 9, 29))
+run.wait()
+
+# The counts loaded so far
+db.sql("SELECT day, orders FROM order_counts ORDER BY day").show()
 ```
 
 ```text
-{"task":"count_orders","run":"task-count_orders-1791747661016"}
++------------+--------+
+| day        | orders |
++------------+--------+
+| 2026-09-29 | 2      |
++------------+--------+
 ```
 
-`EXECUTE TASK` answers at once with the run's id, and the graph runs in the background. Its `day` value reaches every task
-of the graph that declares `$day`, so `load_counts` above loads 2026-09-29, not yesterday.
-
-- **`WHEN` is checked first.** When it is false the task is `skipped`, and the tasks after it still run.
-- **`pondra.result('t')`** is what task `t` answered in this run of the graph: its `RETURN`, or the
-  first value of its last query. It is NULL when `t` gave nothing.
-- **`EXECUTE TASK name (…)`** starts a graph now, from its first task, with values for the `$name`s its
-  tasks declare. It runs the task it names, even when suspended, and the tasks after it that aren't suspended. A run's values are worked out once, as it
-  starts, from what `EXECUTE TASK` gave and the first task's `DECLARE PARAMETER` defaults, so every task in
-  the run sees the same `$day`, through retries and a failover, even when the run crosses midnight. A later
-  task's own `DECLARE PARAMETER` of a name the first task doesn't declare still takes its own default. It
-  is refused while that task's last run is still going.
-- **Retries.** `retries = n` runs a failed task again with the same job, so what a try wrote lands
-  once. `retry_delay` waits between tries (10 seconds by default), and `timeout` fails a try that runs
-  longer.
-- **`on_failure`** names a procedure. Once a task has failed for good, that procedure is called with
-  the task's name and its error.
-- **A graph has one start.** `CREATE TASK` refuses a graph with two starts or a loop.
-- **Dropping.** `DROP TASK` refuses a task that another task runs after: drop the later tasks first.
+The `day` value reaches every task of the graph that declares `$day`, so `load_counts` loads 2026-09-29 too, not
+yesterday. Each task that follows another is one row of `pondra.runs`, and a graph runs one run at a time.
 
 ## Pause and resume
 
-`ALTER TASK name SUSPEND` stops a task, and `ALTER TASK name RESUME` starts it again. A suspended task
-has no ticks of its own, and after `RESUME` its ticks count from that moment: a tick that came while it was suspended doesn't run at once. In a graph's scheduled runs, neither it nor the tasks after it run. A run that
-`EXECUTE TASK` starts runs the task it names, and the tasks after it that aren't suspended.
+`ALTER TASK name SUSPEND` stops a task, and `ALTER TASK name RESUME` starts it again. A suspended task has no ticks, and
+after `RESUME` its ticks count from that moment: a tick that came while it was suspended doesn't run at once.
+In a graph's scheduled runs, a suspended task and the tasks after it don't run. `EXECUTE TASK` runs the task it names,
+even when it is suspended.
 
 ```sql
 -- Stop the task, then start it again
@@ -140,17 +148,71 @@ ALTER TASK count_orders RESUME;
 
 ## See what ran
 
-Each task run is a row of `pondra.runs`, with the id `task-<name>-<tick>`. The tick is the same for
-every task in one run of a graph. The columns are in
-[See what ran](/pondra/guides/functions-and-procedures/#see-what-ran).
+`pondra.tasks` has each task, what it follows, and how its last run ended. `pondra.runs` has every run, with the id
+`task-<name>-<tick>`. The tick is the same for every task in one run of a graph.
 
 ```sql
 -- Each task, what it follows, and its last run
 SELECT name, after, state, last_status, last_result
-FROM pondra.tasks;
+FROM pondra.tasks
+ORDER BY name;
+```
 
--- Drop the graph, the last task first
-DROP TASK report;
+```text
++--------------+--------------+---------+-------------+-------------+
+| name         | after        | state   | last_status | last_result |
++--------------+--------------+---------+-------------+-------------+
+| count_orders |              | started | ok          | 2           |
+| load_counts  | count_orders | started | ok          |             |
++--------------+--------------+---------+-------------+-------------+
+```
+
+## When one fails
+
+A failed try is run again with the same job, so what a try wrote lands once. `retries` sets how many more tries there
+are, `retry_delay` waits between them (10 seconds by default), and `timeout` fails a try that runs too long. A task that
+fails for good stops the tasks after it in that run.
+
+`on_failure` names a procedure, which is called with the task's name and its error once the task has failed for good:
+
+```sql
+-- A procedure that hears about a failed load
+CREATE PROCEDURE tell_us(task VARCHAR, error VARCHAR) AS BEGIN
+  PRINT 'failed: ' || task || ' ' || error;
+END;
+
+-- Retry the load twice, and call tell_us when it still fails
+CREATE OR REPLACE TASK load_counts AFTER count_orders
+  WHEN pondra.result('count_orders') > 0
+  WITH (retries = 2, retry_delay = '1 minute', timeout = '1 hour', on_failure = tell_us)
+AS BEGIN
+  DECLARE PARAMETER $day DATE = current_date - 1;
+
+  INSERT INTO order_counts VALUES ($day, pondra.result('count_orders'));
+END;
+```
+
+<Aside type="caution">
+A task that never ends holds its graph, so give every task a `timeout`.
+</Aside>
+
+`DROP TASK` refuses a task that another task runs after, so remove the last task first:
+
+```sql
+-- Remove the graph, the last task first
 DROP TASK load_counts;
 DROP TASK count_orders;
 ```
+
+## Good to know
+
+- A tick holds no session. A transaction or a `SET` in a scheduled statement is refused, and the error says so.
+- A tick that came while no node led runs once, as the latest of the missed ticks.
+- `CREATE TASK` refuses a graph with two starts or a loop.
+
+## Related
+
+- [CREATE TASK](/pondra/sql/create-task/): every option, with its examples.
+- [Write procedures](/pondra/guides/procedures/): the jobs a task calls.
+- [Script in SQL](/pondra/guides/scripts/): the `DECLARE` and `$name` a task's block uses.
+- [Run files as jobs](/pondra/guides/workspace/): a file that runs on a schedule, with its own log.

@@ -563,6 +563,8 @@ async function servePage(req, res) {
   }
   if (pathname === '/spill-worker.js') return send(res, 200, MODULE_TYPES['.js'], SPILL_WORKER);
   if (pathname === '/full-line-worker.js') return send(res, 200, MODULE_TYPES['.js'], FULL_LINE_WORKER);
+  const client = /^\/js\/([\w.-]+\.js)$/.exec(pathname)?.[1]; // (the JavaScript client's own files, js/)
+  if (client) return send(res, 200, MODULE_TYPES['.js'], await readFile(new URL(`../js/${client}`, import.meta.url), 'utf8'));
   const name = /^\/pkg\/([\w.-]+)$/.exec(pathname)?.[1];
   const type = name && MODULE_TYPES[extname(name)];
   const body = type ? await readFile(join(pkg, name)).catch(() => null) : null;
@@ -1739,7 +1741,7 @@ async function lakeChecks(dir) {
     ['lake read_delta of /none', `SELECT * FROM read_delta('http://127.0.0.1:${web.port}/none')`, { error: true, says: 'no Delta table there' }],
     ['lake read_parquet of a folder', `SELECT * FROM read_parquet('${at}/')`, { status: 501, sqlstate: '0A000' }],
     ['lake a file not there', `SELECT * FROM '${at}/nope.parquet'`, { status: 404, sqlstate: '42P01' }],
-    ['lake read_delta with nothing listening', `SELECT * FROM read_delta('http://127.0.0.1:${nobody}/x')`, { status: 503, sqlstate: '58030' }],
+    ['lake read_delta with nothing listening', `SELECT * FROM read_delta('http://127.0.0.1:${nobody}/x')`, { status: 503, sqlstate: 'HV00N', says: "/_last_checkpoint wasn't reached: " }],
   ];
   for (const [name, text, want] of refusals) {
     const answer = await ask(name, 'POST', '/sql?format=csv', undefined, text);
@@ -1818,6 +1820,7 @@ async function nodeChecks(target, node) {
   const nowhere = await ask('withNode: a table nobody has', 'POST', '/sql', undefined, 'SELECT * FROM nowhere', 'withNode');
   if (nowhere) judge('withNode: a table nobody has', nowhere, { status: 404, sqlstate: '42P01' });
   if (IN_BROWSER) await otherOriginCheck(target, node);
+  if (IN_BROWSER) await clientCheck(target, node);
   const where = IN_BROWSER ? `from ${target.origin}` : '(Node)';
   if (failed.length === before) report.node = `a page's table joined with the node's ${where}`;
 }
@@ -1857,6 +1860,20 @@ async function otherOriginCheck(target, node) {
   } finally {
     await tab.close();
   }
+}
+
+// The JavaScript client (js/) in a page of an origin the node names: its rows, and why a query failed that had sent rows by then.
+async function clientCheck(target, node) {
+  const name = "client: from the page's origin";
+  const got = await target.page.evaluate(async (url) => {
+    const { connect } = await import('/js/index.js');
+    const db = connect(url, { retrySecs: 5 });
+    const why = async (sql) => { try { return `${[...(await db.sql(sql))].length} rows`; } catch (e) { return `${e.sqlstate} ${e.message}`; } };
+    return [await why('SELECT 1 AS a'), await why('SELECT 10 / (990000 - i) AS q FROM generate_series(1, 1000000) g(i)')].join(', ');
+  }, node.url).catch(String);
+  if (got === '1 rows, 22012 400: Divide by zero error') return passed++;
+  failed.push(name);
+  console.error(`${name}: ${got}`);
 }
 
 // A's statements while it is open (no user yet): a table and a row, a secret, and the superuser, the lake's first user, which

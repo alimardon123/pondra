@@ -91,6 +91,11 @@ def pipelines():
         lambda o, u, q: o.sort("price", "id", descending=[True, False]).limit(15), True)
     add("sort nulls_last, then filter and select (the sort kept)", lambda c, o, u, q: o.sort("qty", "id", nulls_last=True).filter(col("price") > 20).select("id", "qty").head(20),
         lambda o, u, q: o.sort("qty", "id", nulls_last=True).filter(pl.col("price") > 20).select("id", "qty").head(20), True)
+    add("sort, then first and last of each group", lambda c, o, u, q: o.sort("price", "id").group_by("user").agg(col("id").first().alias("a"), col("id").last().alias("b")),
+        lambda o, u, q: o.sort("price", "id").group_by("user").agg(pl.col("id").first().alias("a"), pl.col("id").last().alias("b")))
+    add("sort, then select(first, last), of a name with a bracket in it",
+        lambda c, o, u, q: o.rename({"id": "a) (b"}).sort("price", col("a) (b"), descending=True).select(col("a) (b").first().alias("a"), col("a) (b").last().alias("b")),
+        lambda o, u, q: o.rename({"id": "a) (b"}).sort("price", "a) (b", descending=True).select(pl.col("a) (b").first().alias("a"), pl.col("a) (b").last().alias("b")))
     add("sort + tail", lambda c, o, u, q: o.sort("price", "id").select("id", "price").tail(7), lambda o, u, q: o.sort("price", "id").select("id", "price").tail(7), True)
     add("pivot, one value and two", lambda c, o, u, q: o.pivot("item", index="user", values=["qty", "price"], aggregate_function="max"),
         lambda o, u, q: o.collect().pivot("item", index="user", values=["qty", "price"], aggregate_function="max", sort_columns=True).lazy())
@@ -454,6 +459,20 @@ def writes(con):
         time.sleep(0.1)
     checks["show() of an answer that isn't a frame's: a PIVOT, and a pondra.start, which starts its run once"] = \
         said.getvalue().startswith("+---+---+\n| k | 1 |\n+---+---+\n| a | 2 |\n+---+---+\n") and kept == [{"n": 7}]
+    # A frame whose SQL reads a Python name, written: only a read looked such a name up.
+    here_rows, here_frame = pa.table({"id": [1, 2], "qty": [5, 6]}), con.sql("SELECT 3 AS id, 7 AS qty")
+    both = con.sql("SELECT * FROM here_rows UNION ALL SELECT * FROM here_frame")
+    both.write_table("w_named_py")
+    with con.transaction():
+        both.write_table("w_named_py", "append")
+    con.sql("CREATE TABLE w_merged (id INT PRIMARY KEY, qty INT)")
+    con.table("w_merged").merge(both, on="id").when_not_matched_insert().run()
+    SparkSession(con).createDataFrame(here_rows).createOrReplaceTempView("spark_rows")
+    SparkSession(con).sql("SELECT * FROM spark_rows").write.mode("overwrite").saveAsTable("w_spark_py")
+    con.sql("SELECT id FROM here_frame").to_view("w_view_py")
+    checks["a frame whose SQL names Python's data, a frame or a temporary view: write_table (in a transaction too), merge, PySpark's saveAsTable, to_view"] = [
+        sorted(r["qty"] for r in con.table(t).rows()) for t in ("w_named_py", "w_merged", "w_spark_py")] == [[5, 5, 6, 6, 7, 7], [5, 6, 7], [5, 6]] \
+        and con.table("w_view_py").rows() == [{"id": 3}]
     checks["spark.sql of a SHOW and a DESCRIBE: its rows, and further steps on them"] = \
         shown.where("name = 'w'").count() == 1 and shown.columns == none.columns == ["name"] and none.collect() == [] \
         and [r["column_name"] for r in spark.sql("DESCRIBE w").select("column_name").collect()] == ["id", "user", "qty"]
@@ -517,6 +536,7 @@ def names(con):
         warnings.simplefilter("always")
         con.view("n_old", per_user, schedule="1 hour")
     checks["0.22's db.view(…, options): still materialized, with a warning"] = kind("n_old") == "materialized" and any(issubclass(w.category, DeprecationWarning) for w in said)
+    checks["a frame of a statement (SHOW, DESC) says its columns"] = (con.sql("SHOW TABLES").columns, con.sql("DESC orders").columns[:2]) == (["name"], ["column_name", "column_type"])
     con.write_table("w_rows", pd.DataFrame({"id": [1, 2, 3]}))
     con.write_table("w_rows", con.table("w_rows").filter(col("id") > 2), mode="append")
     checks["db.write_table: pandas data, then a frame, as a frame's write_table"] = con.table("w_rows").sort("id").rows() == [{"id": 1}, {"id": 2}, {"id": 3}, {"id": 3}]
@@ -744,6 +764,68 @@ def addresses(con):
     return checks
 
 
+def streams(con):
+    """Arrow's PyCapsule interface, both ways: another library takes a frame (or a script's last answer) as Arrow data, and rows come
+    from whatever gives such a stream."""
+    class Theirs:  # (another library's relation)
+        def __arrow_c_stream__(self, requested_schema=None):
+            return pa.table({"id": [4, 5]}).__arrow_c_stream__(requested_schema)
+    con.sql("CREATE TABLE streamed (id BIGINT)")
+    mine, theirs, taken = con.table("streamed").sort("id"), Theirs(), lambda: [r["id"] for r in con.table("streamed").sort("id").rows()]
+    con.append("streamed", pa.RecordBatchReader.from_batches(pa.schema([("id", pa.int64())]), [pa.record_batch({"id": [i]}) for i in (1, 2, 3)]))
+    checks = {
+        "append takes a reader of batches": taken() == [1, 2, 3],
+        "pyarrow and Polars take a frame": pa.table(mine).equals(mine.to_arrow()) and pl.DataFrame(mine)["id"].to_list() == [1, 2, 3],
+        "a script's last answer too": pa.table(con.sql("SELECT 1 AS a; SELECT 2 AS b")).to_pylist() == [{"b": 2}],
+        "from_arrow takes another library's stream": con.from_arrow(theirs).sort("id").rows() == [{"id": 4}, {"id": 5}],
+        "SQL names it, each time it runs": [con.sql("SELECT sum(id) AS n FROM theirs").item() for _ in range(2)] == [9, 9],
+    }
+    con.append("streamed", theirs)
+    checks["append takes it"] = taken() == [1, 2, 3, 4, 5]
+    con.sql("DROP TABLE streamed")
+    many = con.sql("SELECT i FROM generate_series(1, 300000) g(i)")
+    with many.to_arrow_reader() as batches:
+        first = next(batches)
+        checks["a frame is read a batch at a time"] = 0 < first.num_rows < 300_000 and first.num_rows + sum(b.num_rows for b in batches) == 300_000
+    late = con.sql("SELECT 10 / (990000 - i) AS q FROM generate_series(1, 1000000) g(i)")  # (its first rows are sent before the row that can't be)
+
+    def why(read):
+        try:
+            return read() and None
+        except pondra.PondraError as e:
+            return e.sqlstate, "Divide by zero" in str(e)
+    for name, read in {"rows": late.rows, "a table": late.to_arrow}.items():
+        checks[f"a query that fails after its first rows says why: {name}"] = why(read) == ("22012", True)
+    try:
+        said = late.to_arrow_reader().read_all() and ""
+    except OSError as e:  # (a stream of Arrow data tells an error by its text alone)
+        said = str(e)
+    checks["a query that fails after its first rows says why: a reader"] = "Divide by zero" in said
+    here = pondra.connect(":memory:")
+    fails = "SELECT 10 / (990000 - i) AS q FROM generate_series(1, 1000000) g(i)"
+    for form in ("json", "csv", "arrow"):
+        checks[f"in this process too: {form}"] = why(lambda: here._post(fails, format=form)) == ("22012", True)
+    left = here.sql("SELECT i FROM generate_series(1, 10000000) g(i)").to_arrow_reader()
+    with here.sql("SELECT i FROM generate_series(1, 10000000) g(i)").to_arrow_reader() as batches:
+        next(batches)
+    at = time.time()
+    here.close()
+    checks["a reader left open holds up no close()"] = time.time() - at < 10
+
+    def rest():
+        try:
+            return sum(b.num_rows for b in left)
+        except Exception as e:
+            return str(e)
+    checks["and never ends as if it were whole"] = "closed before its end" in str(rest())
+    from pondra.spark import SparkSession
+    each = SparkSession(con).sql("SELECT i AS id, 'n' || i AS s FROM generate_series(1, 300000) g(i)")
+    checks["PySpark's toLocalIterator gives collect()'s rows"] = sorted(each.toLocalIterator(prefetchPartitions=True)) == sorted(each.collect())
+    named = type("Named", (pd.DataFrame,), {})({"id": [6]}, index=["x"])
+    checks["a subclass of a pandas DataFrame gives no index"] = con.from_arrow(named).rows() == [{"id": 6}]
+    return checks
+
+
 def main():
     import frame_verbs  # (tools/frame_verbs.py: both frame files' generated verbs match the spec, or this stops here)
     frame_verbs.check_or_exit()
@@ -797,6 +879,9 @@ def main():
         shown = addresses(con)
         print(json.dumps({"addresses": shown}), flush=True)
         kept.update(shown)
+        given = streams(con)
+        print(json.dumps({"streams": given}), flush=True)
+        kept.update(given)
         if not only:  # (PySpark's own examples, on a node of their own; its ratchet is in spark_golden/baseline.json)
             golden = subprocess.run([sys.executable, os.path.join(HERE, "spark_golden", "check.py"), "--port", str(A.port + 10)])
             kept["pyspark's docstring examples (spark_golden/check.py)"] = golden.returncode == 0

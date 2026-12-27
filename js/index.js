@@ -1,5 +1,5 @@
 // Pondra from JavaScript: SQL, exactly-once appends, key lookups and change feeds, over a node's
-// HTTP API. No dependencies (Node 18+, Deno, Bun, or a web page). A lake connected here has its node in this
+// HTTP API. No dependencies (Node 20.16+, Deno, Bun, or a web page). A lake connected here has its node in this
 // process: the library, loaded with `process.dlopen`, or in a page the WebAssembly module (page.js), each when it
 // is first connected.
 //
@@ -20,22 +20,25 @@ import { Statements } from "./statements.js";
 
 export { Expr, Frame, Merge, all, coalesce, col, concat, concatStr, count, first, fn, last, len, lit, max, mean, median, min, nUnique, sqlExpr, sum, when } from "./frame.js";
 
+// This module never awaits at its top, so `require("pondra")` loads it too (Node 20.19 and later).
+
 // One of Node's own modules. Its name isn't written in the import(), so a bundler making a page's code doesn't look for it.
 const builtin = (name) => import(/* webpackIgnore: true */ /* @vite-ignore */ `node:${name}`);
 
-// A random id: Web Crypto's where it exists (browsers, Deno, Bun, Node 19 and later). Node 18 has it only
-// behind a flag, so there it is node:crypto's, loaded once.
-const randomUUID = globalThis.crypto?.randomUUID ? () => globalThis.crypto.randomUUID() : (await builtin("crypto")).randomUUID;
+/** The same at once. Undefined in a browser, and in a Node before 20.16. */
+const builtinNow = (name) => globalThis.process?.getBuiltinModule?.(`node:${name}`);
+// In a program (Node, Bun, Deno), not a web page: a lake is in this process, and files are this machine's.
+const inProgram = Boolean(globalThis.process?.versions?.node);
 
-// `pondra login` keeps a token per server in `$PONDRA_HOME/login.json` (else `~/.pondra/login.json`). Node, Bun and
-// Deno can read it; a browser has no such file, so there these modules are not loaded.
-const files = globalThis.process?.versions?.node ? await Promise.all([builtin("fs"), builtin("os"), builtin("path")]) : null;
+/** A random id. A page that isn't served over https has no `crypto.randomUUID`, but random bytes it has. */
+const randomUUID = () => crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 
-/** The token `pondra login` kept for the server `url` is on: the longest saved server that `url` equals or starts
- * with and then `/` (as the command line picks it). Undefined when there is no such file, or none for `url`. */
+/** The token `pondra login` kept, in `$PONDRA_HOME/login.json` or else `~/.pondra/login.json`, for the server `url` is on: the longest
+ * saved server that `url` equals or starts with and then `/` (as the command line picks it). Undefined when there is no such file, as in
+ * a browser, or none for `url`. */
 function savedLogin(url) {
-  if (!files) return undefined;
-  const [fs, os, path] = files;
+  const [fs, os, path] = ["fs", "os", "path"].map(builtinNow);
+  if (!fs) return undefined;
   try {
     const home = globalThis.process.env.PONDRA_HOME || path.join(os.homedir(), ".pondra");
     const saved = JSON.parse(fs.readFileSync(path.join(home, "login.json"), "utf8"));
@@ -56,6 +59,60 @@ const isQuery = (sql) => { const c = code(sql); return !c.includes(";") && /^\(*
 const isChange = (sql) => { const c = code(sql); return !c.includes(";") && /^\s*(insert|update|delete|merge)\b/i.test(c); };
 
 const varName = (n) => { if (!/^[A-Za-z_]\w*$/.test(n)) throw new Error(`${n}: not a variable's name (letters, digits and _, not first a digit)`); return n; };
+
+/** An open answer's lines as they come, the node's empty keep-alives left out; leaving the loop ends the answer. (Read by a
+ * reader: Safari's streams can't be looped over.) */
+async function* linesOf(body) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let rest = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      const lines = (rest + decoder.decode(value, { stream: true })).split("\n");
+      rest = lines.pop();
+      yield* lines.filter((line) => line.trim());
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
+const LAST_WORDS = "\nx-pondra-error: ";
+
+/** `r`, an answer sent in pieces, whose body fails with what its last line says where the query failed after its first rows were sent
+ * (`last_words` in src/server.rs, where the answer's `x-pondra-late-error` says that it may). */
+function told(r) {
+  const reader = r.body.getReader();
+  const ends = []; // (its last pieces, 64 KB of them at least)
+  let held = 0, failed;
+  const body = new ReadableStream({
+    async pull(to) {
+      const { value, done } = await reader.read();
+      if (!done) {
+        ends.push(value);
+        held += value.length;
+        while (held - ends[0].length >= 65536) held -= ends.shift().length;
+        return to.enqueue(value);
+      }
+      const last = ends.at(-1);
+      if (last?.at(-1) === 10 && (last.length === 1 || last.at(-2) === 125)) { // ("}" and a line's end: no whole answer ends so, but a line of JSON)
+        const text = new TextDecoder().decode(await new Blob(ends).arrayBuffer()), at = text.lastIndexOf(LAST_WORDS);
+        let said;
+        try { said = at >= 0 && JSON.parse(text.slice(at + LAST_WORDS.length)); } catch {}
+        if (said) throw failed = Object.assign(new Error(`${said.status}: ${said.error}`), { sqlstate: said.sqlstate, status: said.status });
+      }
+      to.close();
+    },
+    cancel: (why) => reader.cancel(why),
+  });
+  const answer = new Response(body, { status: r.status, headers: r.headers });
+  for (const whole of ["arrayBuffer", "blob", "json", "text"]) {
+    answer[whole] = () => Response.prototype[whole].call(answer).catch((e) => { throw failed ?? e; }); // (Chromium says "Failed to fetch" of any body that fails)
+  }
+  return answer;
+}
 
 /** A call's arguments, `[how it is named, value]` each, and as the parameters `$p0`, `$p1`…: a last plain object is
  * arguments by name (a struct is given by its parameter's name). */
@@ -103,8 +160,8 @@ async function bodyOf(body, file) {
 /** A project folder's files, as the command line reads them: pondra.toml, the `.sql` files under objects/ at any
  * depth, and those at the top of migrations/, seeds/ and tests/. Dot names are skipped. Node only: a browser has no folder. */
 async function projectFiles(folder) {
-  if (!files) throw new Error("plan and apply read a project folder: use Node, Bun or Deno (a browser has no folder)");
-  const [fs, , path] = files;
+  const [fs, path] = ["fs", "path"].map(builtinNow);
+  if (!fs) throw new Error("plan and apply read a project folder: use Node 20.16 or later, Bun or Deno (a browser has no folder)");
   const toml = path.join(folder, "pondra.toml");
   if (!fs.existsSync(toml)) throw new Error(`${folder} holds no pondra.toml: pondra init starts a project, pondra export writes one from a database`);
   const out = { "pondra.toml": fs.readFileSync(toml, "utf8") };
@@ -151,7 +208,7 @@ function secretsOf(toml, env) {
   return out;
 }
 
-/** The commit an apply is of, as `pondra apply` says it: git's short id, `-dirty` when files changed since. null where
+/** The commit an apply is of, as git's full id (the record keeps it whole): `-dirty` when files changed since. null where
  * the folder isn't in git (or git isn't installed). */
 async function commitOf(folder) {
   const { execFileSync } = await builtin("child_process");
@@ -162,7 +219,7 @@ async function commitOf(folder) {
       return null;
     }
   };
-  const head = git("rev-parse", "--short", "HEAD");
+  const head = git("rev-parse", "HEAD");
   return head && (git("status", "--porcelain") ? `${head}-dirty` : head);
 }
 
@@ -317,7 +374,7 @@ export class Pondra extends Statements {
   async request(method, path, body, type, again = method === "GET") {
     if (this.ready) await this.ready; // (a lake connect() is still opening: its node first)
     if (this.ca) await (this.trusting ??= trustCa(this.ca)); // (the CA file, read and trusted once for this connection)
-    const headers = { "x-pondra-session": this.session, ...(this.token ? { authorization: `Bearer ${this.token}` } : this.basic && { authorization: this.basic }), ...(type && { "content-type": type }), ...(this.owner && { "x-pondra-owner": this.owner }) };
+    const headers = { "x-pondra-session": this.session, "x-pondra-late-error": "in-body", ...(this.token ? { authorization: `Bearer ${this.token}` } : this.basic && { authorization: this.basic }), ...(type && { "content-type": type }), ...(this.owner && { "x-pondra-owner": this.owner }) };
     const deadline = Date.now() + this.retrySecs * 1000;
     const send = this.fetch ?? globalThis.fetch; // (called on its own: a browser's fetch refuses another object as `this`)
     const session = this.session; // (the session this request is for: a late answer changes nothing once the connection has another)
@@ -333,7 +390,7 @@ export class Pondra extends Statements {
         const said = r.headers.get("x-pondra-notices");
         this.notices = said ? JSON.parse(said) : [];
         if (this.onNotice) this.notices.forEach((n) => this.onNotice(n));
-        if (r.ok) return r;
+        if (r.ok) return r.body && r.headers.get("x-pondra-late-error") ? told(r) : r;
         const sqlstate = r.headers.get("x-pondra-sqlstate") || "XX000"; // (Postgres's code: 23514 a CHECK, 40001 try again…)
         error = Object.assign(new Error(`${r.status}: ${(await r.text()).slice(0, 500)}`), { sqlstate, status: r.status });
         this._holds(session, url, path, r, sqlstate);
@@ -479,12 +536,20 @@ export class Pondra extends Statements {
 
   /** A project folder applied to an environment (`pondra apply`): its plan first, then the apply of that plan, so what
    * runs is what was shown. A plan that refuses anything throws, and nothing is applied. `test` runs tests/ after.
-   * Returns the node's answer: `ok`, `steps`, and `tests` when asked. */
-  async apply(folder, { env, test = false, prune = false } = {}) {
+   * On a database that waits for an approval the answer is `{waiting, ok: false, steps}`, as it is; `plan` (an id, with
+   * no folder) applies an approved plan as it was made. Returns the node's answer: `ok`, `steps`, and `tests` when asked. */
+  async apply(folder, { env, test = false, prune = false, plan: id } = {}) {
+    if (id !== undefined) return (await this.request("POST", "/apply", JSON.stringify({ test, plan: id }), "application/json")).json();
     const ask = await askOf(folder, env, prune);
     const { plan } = await (await this.request("POST", "/plan", JSON.stringify(ask), "application/json", true)).json();
     if (plan.refused.length) throw new Error(`the plan refuses: ${plan.refused.join("; ")}`);
     return (await this.request("POST", "/apply", JSON.stringify({ ...ask, test, plan: plan.id }), "application/json")).json();
+  }
+
+  /** Approves a plan that waits (`pondra approve`, `CALL approve`): needs APPROVE on the database, or runs the nodes
+   * (ADR-135). Returns the node's answer; a refusal throws. */
+  async approve(id, { note } = {}) {
+    return (await this.request("POST", "/approve", JSON.stringify({ plan: id, note }), "application/json")).json();
   }
 
   /** This connection's SQL variables (`DECLARE $day DATE = …`, `$day = …`: ADR-037), as an object
@@ -615,15 +680,17 @@ export class Pondra extends Statements {
   }
 
   /** Append rows exactly once: sent again after a lost answer, on any node, it is recognised and
-   * not applied twice (for up to the connection's `retrySecs`). */
-  async append(table, rows) {
+   * not applied twice (for up to the connection's `retrySecs`). A name the table has no column for is refused, so
+   * a misspelt one never loses its values; `{ ignoreUnknown: true }` leaves it out, for rows with more in them than
+   * the table keeps. */
+  async append(table, rows, { ignoreUnknown = false } = {}) {
     const body = ndjson(rows); // (first: refused rows take no number)
     // (a producer's batch numbered below its last one is taken for one sent again, so appends at once, which may reach the
     // lake in any order, each have a producer of their own: the connection's, then `~2`, `~3`, …)
     const own = this.free.pop() ?? { name: ++this.named === 1 ? this.producer : `${this.producer}~${this.named}`, seq: 0 };
     this.seq = ++own.seq;
     try {
-      return await (await this.request("POST", `/append/${table}?producer=${own.name}&seq=${own.seq}`, body, "application/x-ndjson", true)).json();
+      return await (await this.request("POST", `/append/${table}?producer=${own.name}&seq=${own.seq}${ignoreUnknown ? "&ignore_unknown=true" : ""}`, body, "application/x-ndjson", true)).json();
     } finally {
       this.free.push(own);
     }
@@ -635,10 +702,11 @@ export class Pondra extends Statements {
    * new rows (with GROUP BY, kept per key; a query ending EMIT FINAL keeps each window or session once, when
    * it's over); its other options as `CREATE MATERIALIZED VIEW … WITH (…)` takes them: `{ lateness: "10 seconds" }`
    * or `{ join: "streams", time: "ts", within_secs: 600 }`.
-   * `{ temporary: true }`: this connection's only.
+   * `{ temporary: true }`: this connection's only. A view takes the place of one of its name unless `{ replace: false }`,
+   * a materialized one with `{ replace: true }`; `{ if_not_exists: true }`: one that is there stays as it is.
    * Resolves to the node's answer for the CREATE (`{ view: name }`), and a refusal rejects here, naming what
    * the node refused (a table the query names that isn't there, say). Read the view with `db.table(name)`. */
-  async view(name, query, { materialized, temporary = false, replace, ...options } = {}) {
+  async view(name, query, { materialized, temporary = false, replace, ifNotExists, if_not_exists = ifNotExists, ...options } = {}) {
     const opts = Object.entries(options);
     if (materialized === undefined && opts.length) { // (up to 0.22, view() made every view a materialized one)
       console.warn("view(…) with a materialized view's options: pass { materialized: true } (a view is a stored query unless asked)");
@@ -647,7 +715,7 @@ export class Pondra extends Statements {
     if (!materialized && opts.length) throw new Error(`${opts.map(([k]) => k).join(", ")}: options of a materialized view ({ materialized: true })`);
     if (typeof query === "string" && !isQuery(query)) throw new Error("view(name, query): the query is a SELECT (or WITH, VALUES…), not a statement");
     const frame = typeof query === "string" ? this.sql(query) : query;
-    return frame.toView(name, { temporary, materialized, replace, ...options });
+    return frame.toView(name, { temporary, materialized, replace, if_not_exists, ...options });
   }
 
   /** The current row of one key of a keyed table, or null. */
@@ -684,17 +752,10 @@ export class Pondra extends Statements {
   async *watch(table, { after, changes } = {}) {
     const q = ["marks=true", after == null ? "" : `after=${after}`, changes ? "changes=true" : ""].filter(Boolean).join("&");
     const r = await this.request("GET", `/watch/${table}?${q}`);
-    const decoder = new TextDecoder();
-    let rest = "";
-    for await (const chunk of r.body) {
-      const lines = (rest + decoder.decode(chunk, { stream: true })).split("\n");
-      rest = lines.pop();
-      for (const line of lines) {
-        if (!line) continue;
-        const row = fromJson(line);
-        if ("_after" in row && Object.keys(row).length === 1) this.position = row._after; // (a mark: where to resume)
-        else yield row;
-      }
+    for await (const line of linesOf(r.body)) {
+      const row = fromJson(line);
+      if ("_after" in row && Object.keys(row).length === 1) this.position = row._after; // (a mark: where to resume)
+      else yield row;
     }
   }
 
@@ -704,22 +765,11 @@ export class Pondra extends Statements {
    *   for await (const rows of db.live("SELECT region, sum(amount) AS total FROM orders GROUP BY region")) redraw(rows); */
   async *live(sql, { params = {}, everyMs } = {}) {
     const r = await this.request("POST", "/live" + (everyMs ? `?every_ms=${everyMs}` : ""), requestJson(sql, params), "application/json", true);
-    const decoder = new TextDecoder();
-    let rest = "";
-    try {
-      for await (const chunk of r.body) {
-        const lines = (rest + decoder.decode(chunk, { stream: true })).split("\n");
-        rest = lines.pop();
-        for (const line of lines) {
-          if (!line.trim()) continue; // (the node's keep-alive)
-          const answer = fromJson(line);
-          if (answer.error) throw new Error(answer.error);
-          this.position = answer.at;
-          yield answer.rows;
-        }
-      }
-    } finally {
-      await r.body.cancel().catch(() => {});
+    for await (const line of linesOf(r.body)) {
+      const answer = fromJson(line);
+      if (answer.error) throw new Error(answer.error);
+      this.position = answer.at;
+      yield answer.rows;
     }
   }
 
@@ -808,8 +858,8 @@ let turn = Promise.resolve();
 /** Opens `lake` for `db` (connect()'s): another connection to the node held here, a node in this process,
  * or one beside it. */
 async function opening(db, lake, { python, port }, settings) {
-  if (!files && port !== undefined) throw new Error("connect(…, { port }): a web page listens on no port");
-  if (files && !lake.includes("://") && lake !== ":memory:") {
+  if (!inProgram && port !== undefined) throw new Error("connect(…, { port }): a web page listens on no port");
+  if (inProgram && !lake.includes("://") && lake !== ":memory:") {
     const { resolve } = await builtin("path");
     lake = resolve(lake); // (its node makes the folder, its user's alone)
   }
@@ -817,10 +867,10 @@ async function opening(db, lake, { python, port }, settings) {
   // (a setting as text, String(true) being "true"; a list, `attach: ["sales=/data/sales"]`, as it is)
   const given = Object.fromEntries(Object.entries(settings).filter(([, v]) => v != null).map(([k, v]) => [k, Array.isArray(v) ? v.map(String) : String(v)]));
   if (!(held && lake !== ":memory:" && held.lake === lake)) {
-    if (!files && held) throw new Error(`this page has ${held.lake} open, and holds one lake at a time: close its connections first`);
-    const addon = held || !files ? null : await nativeModule().catch(() => null); // (no library: a node beside this process)
+    if (!inProgram && held) throw new Error(`this page has ${held.lake} open, and holds one lake at a time: close its connections first`);
+    const addon = held || !inProgram ? null : await nativeModule().catch(() => null); // (no library: a node beside this process)
     // (a worker thread's connect() finds the library holding another thread's node: it says so, by name)
-    const opened = !files ? await (await import("./page.js")).inPage(lake, given) : addon && (await here(addon, lake, { python, port }, given).catch((e) => (/open in this process already/.test(e.message) ? null : Promise.reject(e))));
+    const opened = !inProgram ? await (await import("./page.js")).inPage(lake, given) : addon && (await here(addon, lake, { python, port }, given).catch((e) => (/open in this process already/.test(e.message) ? null : Promise.reject(e))));
     if (!opened) {
       const { attach = [], ...env } = given;
       return beside(db, lake, { python, port, flags: [attach].flat().flatMap((a) => ["--attach", a]), env: settingsEnv(env) });
@@ -901,7 +951,8 @@ async function beside(db, dir, { port, flags = [], timeout = 120, python = true,
     } catch {
       if (failed || node.exitCode !== null || Date.now() > until) {
         if (node.pid && node.exitCode === null) node.stdin.end(); // (still running: closing its input stops it, as close() does)
-        const said = fs.readFileSync(log, "utf8").split("\n").findLast((line) => line.trim())?.trim().replace(/^Error: /, "");
+        const lines = fs.readFileSync(log, "utf8").split("\n").map((line) => line.trim()).filter(Boolean);
+        const said = (lines.findLast((line) => /^error: /i.test(line)) ?? lines.at(-1))?.replace(/^error: /i, ""); // (a wrong flag's error has its help after it)
         throw new Error(`the node didn't start${said ? `: ${said}` : ""}; its log: ${log}`, failed ? { cause: failed } : undefined); // (a failed spawn, say; else the log says why)
       }
       continue;

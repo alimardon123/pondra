@@ -35,12 +35,15 @@ m. "a Node program that ends without close() closes its node (the cleanup hook):
 n. "Bun: connect() answers SQL" (Bun, when it is installed)
 o. "the library defines its ABI, and needs only glibc and libgcc by version: nothing of a host binds to it" (Linux, nm)
 p. "a node in a library prints nothing while all goes well, every statement slow (slow_ms=1)" (Linux and macOS)
+q. "rows over a table in the caller's memory (pyarrow, pandas and numpy): the same both ways, in process and over HTTP, and the values the table's; its memory freed after each statement; a change of the array changes no row; a closed connection refused"
+r. "a public bucket is read with no keys here, any other refuses at once, and keys set later are used, while a thread goes on changing the environment too; a lake whose bucket refuses the
+   keys refuses connect() at once" (a bucket's stand-in on this machine)
 
 --bench also prints, not asserted: the time to the first answer and the idle memory, against
 a node beside the process (what pondra.local() was) and DuckDB, and 10 M rows into pandas. Only the standard library is needed; the checks
 that use pandas, pyarrow, Polars or DuckDB are skipped when one of them isn't installed.
 """
-import argparse, importlib.util, json, os, re, shutil, statistics, subprocess, sys, tempfile, time
+import argparse, importlib.util, itertools, json, os, re, shutil, statistics, subprocess, sys, tempfile, threading, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LINUX, FORK = sys.platform.startswith("linux"), hasattr(os, "fork")
@@ -251,6 +254,8 @@ def child_second():
         b.sql(f"ATTACH '{os.path.join(scratch, 'attached')}' AS attached")  # (and one a statement makes)
         memory = pondra.connect(attach=f"shop={os.path.join(scratch, 'other')}")  # (a second lake in memory: beside it too)
         memory_one = memory.sql("SELECT id AS one FROM shop.o").rows()[0]["one"]  # (and it reads the lake it was opened with)
+        other.sql("INSERT INTO o VALUES (2)")
+        memory_then = wait_until(lambda: memory.sql("SELECT count(*) AS n FROM shop.o").rows()[0]["n"] == 2)  # (and what that lake's node commits after)
         beside = [getattr(other, "process", None) is not None, getattr(memory, "process", None) is not None]
         # (a setting is never dropped unsaid: for a node beside, or for a lake that is open with others)
         refused = [refusal(os.path.join(scratch, "misspelt"), memory_gbb=2), refusal(lake, memory_gb=2)]
@@ -265,10 +270,106 @@ def child_second():
             pondra.local(os.path.join(scratch, "third")).close()
         warned = sorted(str(w.message).split(" goes")[0].split()[-1] for w in caught if issubclass(w.category, DeprecationWarning))
         url = pondra.connect("http://127.0.0.1:9")  # (a URL: a connection, nothing started)
-        return {"open_to_others": open_to_others(scratch), "shared": shared, "apart": apart, "left": left, "other_rows": other_rows, "memory_one": memory_one,
+        return {"open_to_others": open_to_others(scratch), "shared": shared, "apart": apart, "left": left, "other_rows": other_rows, "memory_one": memory_one, "memory_then": memory_then,
                 "beside": beside, "again_here": again_here, "warned": warned, "refused": refused, "url": [url.url, getattr(url, "_handle", None)]}
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+def bucket(asked):
+    """A bucket's stand-in on this machine: `s3://open` answers anybody, `s3://shut` whoever signs with the key `good`. `asked` keeps
+    each request's bucket and whether it was signed. The machine's own service, asked for a role, has none."""
+    import http.server, threading
+    rows = b"id\n1\n2\n3\n"
+
+    class Bucket(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True  # (the head and the body are two writes: the second would wait 40 ms)
+
+        def answer(self, code, body, **headers):
+            self.send_response(code)
+            for k, v in {"content-length": len(body), **headers}.items():
+                self.send_header(k.replace("_", "-"), str(v))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def do_GET(self):
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            at, signed = self.path.strip("/").split("/")[0].split("?")[0], self.headers.get("authorization") or ""
+            asked.append((at, bool(signed)))
+            if at == "latest":
+                return self.answer(404, b"")
+            if at == "shut" and "Credential=good/" not in signed:
+                return self.answer(403, b"<Error><Code>InvalidAccessKeyId</Code><Message>The key you provided does not exist.</Message></Error>")
+            if "list-type" in self.path:
+                return self.answer(200, b'<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>')
+            head, of = dict(etag='"1"', last_modified="Sat, 26 Dec 2026 00:00:00 GMT"), re.match(r"bytes=(\d+)-(\d*)", self.headers.get("range") or "")
+            if of:
+                first, last = int(of[1]), min(int(of[2] or len(rows)), len(rows) - 1)
+                return self.answer(206, rows[first:last + 1], content_range=f"bytes {first}-{last}/{len(rows)}", **head)
+            self.answer(200, rows, **head)
+
+        do_HEAD = do_PUT = do_POST = do_DELETE = do_GET
+
+        def log_message(self, *_): pass
+
+    served = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Bucket)
+    served.handle_error = lambda *_: None  # (a client gone midway: said from its thread as Python ends, it brings the process down)
+    threading.Thread(target=served.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{served.server_port}"
+
+
+def child_buckets():
+    import pondra
+    asked = []
+    for k in [k for k in os.environ if k.startswith("AWS_")]:
+        del os.environ[k]
+    at = bucket(asked)
+    os.environ.update(AWS_ENDPOINT_URL=at, AWS_METADATA_ENDPOINT=at, AWS_ALLOW_HTTP="true")
+
+    def told(f):  # (what it gives or how it is refused, in how many seconds, and what the buckets were asked)
+        del asked[:]
+        t0 = time.monotonic()
+        try:
+            said = f()
+        except RuntimeError as e:
+            said = str(e)
+        return said, time.monotonic() - t0, sorted({a for a in asked if a[0] != "latest"})
+
+    db = pondra.connect()
+    total = lambda name: lambda: db.sql(f"SELECT sum(id) AS s FROM 's3://{name}/a.csv'").rows()[0]["s"]
+    found = {"open": told(total("open")), "shut": told(total("shut"))}
+    os.environ.update(AWS_ACCESS_KEY_ID="good", AWS_SECRET_ACCESS_KEY="s")
+    found["keys"] = told(total("shut"))
+    done = threading.Event()
+
+    def changes():  # (a thread that goes on adding variables: each may move the list of them all, which the library's threads read)
+        for i in itertools.count():  # (a name of its own each: one that is there already moves nothing)
+            if done.is_set():
+                return
+            os.environ[f"PLACE_{i}"] = "x" * (i % 60)
+            if i % 20 == 0:
+                time.sleep(0)  # (the other threads' turn)
+
+    beside = threading.Thread(target=changes)
+    beside.start()
+    try:
+        found["beside"] = told(lambda: [total("shut")() for _ in range(150)])
+    finally:
+        done.set()
+        beside.join()
+        for name in [name for name in os.environ if name.startswith("PLACE_")]:  # (a program started below takes only so many)
+            del os.environ[name]
+    del os.environ["AWS_ACCESS_KEY_ID"]
+    found["half"] = told(total("shut"))
+    db.close()
+    del os.environ["AWS_SECRET_ACCESS_KEY"]
+    if RUNTIMES["node"]:
+        js = subprocess.run([RUNTIMES["node"], MJS, "js_keys"], capture_output=True, text=True, timeout=120)
+        found["js"] = next((json.loads(line[6:]) for line in js.stdout.splitlines() if line.startswith("FACTS ")), js.stderr[-500:])
+    os.environ.update(AWS_ACCESS_KEY_ID="bad", AWS_SECRET_ACCESS_KEY="s")
+    return {**found, "lake": told(lambda: refusal("s3://shut/lake"))}
 
 
 def child_misspelt():
@@ -382,6 +483,142 @@ def child_fork():
     return {"child": os.waitstatus_to_exitcode(status), "parent": parent}
 
 
+def child_rows():
+    """Rows over the caller's memory, as the node reads them where they lie: the same both ways (in process and over HTTP), the table's
+    values, nothing of the caller's memory kept after a statement, no stored row changed by a change of the array, a closed connection refused."""
+    import datetime, decimal, gc, weakref
+    import numpy as np
+    import pandas
+    import pyarrow as pa
+    import pondra
+    from pondra import inprocess
+
+    class Owner: pass  # (a class, so that it can have a weakref: it holds the array, and the table's buffer holds it)
+
+    def borrowed(n):  # a table of n int64 over a numpy array's memory: the buffer's base is the owner
+        owner = Owner()
+        owner.a = np.arange(1, n + 1, dtype=np.int64)
+        buf = pa.foreign_buffer(owner.a.ctypes.data, owner.a.nbytes, base=owner)
+        return owner, pa.table({"x": pa.Array.from_buffers(pa.int64(), n, [None, buf])})
+
+    def gone(ref):  # the seconds until the owner is freed (gc, polled for 5 s), or None
+        return wait_until(lambda: gc.collect() >= 0 and ref() is None, 5)
+
+    def rows(t):  # (in their order: a table sent with its statement gives its rows in the order it has them)
+        return list(map(repr, t.to_pylist()))
+
+    base = pa.table({  # (a column of each type; the three rows are repeated for the long table)
+        "i8": pa.array([-128, 0, 127], pa.int8()), "u8": pa.array([0, 1, 255], pa.uint8()), "i16": pa.array([-32768, 0, 32767], pa.int16()), "u16": pa.array([0, 1, 65535], pa.uint16()),
+        "i32": pa.array([-2**31, 0, 2**31 - 1], pa.int32()), "u32": pa.array([0, 1, 2**32 - 1], pa.uint32()), "i64": pa.array([-2**63, 0, 2**63 - 1], pa.int64()),
+        "u64": pa.array([0, 1, 2**64 - 1], pa.uint64()), "f32": pa.array([1.5, float("nan"), None], pa.float32()), "f64": pa.array([0.25, float("nan"), None]),
+        "flag": pa.array([True, None, False]), "text": pa.array(["a", None, "é漢"]), "large": pa.array(["a", None, "é漢"], pa.large_string()),
+        "bin": pa.array([b"\x00\x01", None, b"\xff"]), "day": pa.array([datetime.date(2020, 1, 1), None, datetime.date(1999, 12, 31)], pa.date32()),
+        "us": pa.array([1_600_000_000_123_456, None, 0], pa.timestamp("us")), "ns": pa.array([1_600_000_000_123_456_789, None, 0], pa.timestamp("ns")),
+        "zoned": pa.array([1_600_000_000_123_456, None, 0], pa.timestamp("us", tz="Europe/Paris")),
+        "clock": pa.array([datetime.time(1, 2, 3), None, datetime.time(23, 59, 59, 999999)], pa.time64("us")),
+        "money": pa.array([decimal.Decimal("1.2345"), None, decimal.Decimal("-9999999999999999.9999")], pa.decimal128(20, 4)),
+        "list": pa.array([[1, 2], None, []], pa.list_(pa.int64())), "dict": pa.array(["p", None, "q"]).dictionary_encode(),
+        "struct": pa.array([{"a": 1, "b": "x"}, None, {"a": None, "b": None}], pa.struct([("a", pa.int32()), ("b", pa.string())])),
+        **({"view": pa.array(["x", None, "ü"], pa.string_view())} if hasattr(pa, "string_view") else {}),
+    })
+
+    def variants(n):  # the table of n rows, each by name, as it is passed (take has no kernel for string_view: it goes by string)
+        idx = pa.array(np.arange(n) % 3)
+        big = pa.table({c: base[c].cast(pa.string()).take(idx).cast(pa.string_view()) if base[c].type == pa.string_view() else base[c].take(idx) for c in base.column_names})
+        labels = [("p", "q", None)[i % 3] for i in range(n)]
+        return {"wide": big, "empty": base.schema.empty_table(), "slice": big.slice(1, n - 2),
+                "chunks": pa.concat_tables([big.slice(k * n // 20, max(1, n // 20)) for k in range(20)]), "batch": big.combine_chunks().to_batches()[0],
+                "frame": pandas.DataFrame({"cat": pandas.Categorical(labels), "text": pandas.Series(labels, dtype="string")})}
+
+    con = pondra.connect()
+    http = pondra.connect(con.url, con.owner)  # (the reference: the same node over HTTP)
+    differ = []
+    for n in (3, 20000):  # (an answer under 1 MB is an Arrow stream's bytes in process too)
+        for name, t0 in variants(n).items():
+            inside, outside = (db.sql("SELECT * FROM t0", t0=t0).to_arrow() for db in (con, http))
+            source = pa.Table.from_batches([t0]) if name == "batch" else pa.Table.from_pandas(t0) if name == "frame" else t0
+            if not (inside.schema.equals(outside.schema) and rows(inside) == rows(outside) == rows(source)):
+                differ.append(f"{name} of {n} rows")
+    x, shuffled = np.arange(300_000), []  # (the statements whose rows came in another order than the table's)
+    for batches in (1, 7):
+        t0 = pa.Table.from_batches([pa.record_batch({"x": part}) for part in np.array_split(x, batches)])
+        for sql, right in (("SELECT x * 2 AS y FROM t0", x * 2), ("SELECT x AS y FROM t0 WHERE x % 3 <> 0", x[x % 3 != 0]),
+                           ("SELECT x + 1 AS y FROM t0 WHERE x >= 270000 LIMIT 9000 OFFSET 10", x[270_010:279_010] + 1)):
+            shuffled += [f"{sql} of {batches}" for db in (con, http) if not np.array_equal(db.sql(sql, t0=t0).to_arrow()["y"].to_numpy(), right)]
+    SIMPLE = [("count and sum", "SELECT count(*) AS n, sum(x) AS s FROM t0"), ("SELECT *", "SELECT * FROM t0"),
+              ("CREATE TABLE AS", "CREATE TABLE k{} AS SELECT * FROM t0"), ("INSERT", "INSERT INTO ins SELECT * FROM t0"),
+              ("CREATE TEMP TABLE AS", "CREATE TEMP TABLE tt{} AS SELECT * FROM t0"), ("a failing statement", "SELECT nope FROM t0")]
+    con.sql("CREATE TABLE ins (x BIGINT)")
+    cases, sums, kept = [], [], []  # (n, statement, error, seconds until freed); (label, n, rows, total); the answers, held too
+    for n in (5, 300000):
+        for idx, (name, sql) in enumerate(SIMPLE):
+            owner, t0 = borrowed(n)
+            ref, out, error = weakref.ref(owner), None, None
+            try:
+                out = con.sql(sql.format(f"{idx}_{n}"), t0=t0)
+                out = out.to_arrow() if hasattr(out, "to_arrow") else out
+            except RuntimeError as e:
+                out, error = None, str(e)  # (a Frame that failed is dropped too)
+            if error is None and name == "count and sum":
+                sums.append((f"{n} rows, {name}", n, out["n"][0].as_py(), out["s"][0].as_py()))
+            elif error is None and name == "SELECT *":
+                sums.append((f"{n} rows, {name}", n, out.num_rows, sum(out.column("x").to_pylist())))
+            kept.append(out)
+            del owner, t0, out
+            cases.append((n, name, error, gone(ref)))
+        for name, first in (("INSERT in a transaction, before COMMIT", "INSERT INTO ins SELECT * FROM t0"),
+                            ("a cursor, before FETCH", f"DECLARE cu_{n} CURSOR FOR SELECT * FROM t0")):
+            owner, t0 = borrowed(n)
+            ref = weakref.ref(owner)
+            con.sql("BEGIN")
+            con.sql(first, t0=t0)
+            del owner, t0
+            cases.append((n, name, None, gone(ref)))
+            if name.startswith("a cursor"):
+                fetched = con.sql(f"FETCH ALL FROM cu_{n}").to_arrow()
+                sums.append((f"{n} rows, cursor", n, fetched.num_rows, sum(fetched.column("x").to_pylist())))
+            con.sql("COMMIT")
+    class Half(Exception): pass
+
+    def half(body):  # (a reader that stops after one piece, as Ctrl-C does)
+        body._next(inprocess._batch)
+        raise Half
+
+    owner, t0 = borrowed(1_000_000)
+    ref, whole, inprocess._Body.table = weakref.ref(owner), inprocess._Body.table, half
+    try:
+        con.sql("SELECT * FROM t0", t0=t0).to_arrow()
+    except Half:
+        pass
+    inprocess._Body.table = whole
+    del owner, t0
+    cases.append((1_000_000, "SELECT *, let go after a piece", None, gone(ref)))
+    changed = []  # (n, [SELECT *, cursor, CTAS and temporary table read back after a[:] = -1: their sums])
+    for n in (5, 300000):
+        owner, t0 = borrowed(n)
+        con.sql(f"CREATE TABLE c_{n} AS SELECT * FROM t0", t0=t0)
+        con.sql(f"CREATE TEMP TABLE tt_{n} AS SELECT * FROM t0", t0=t0)
+        selected = con.sql("SELECT * FROM t0", t0=t0).to_arrow()
+        con.sql("BEGIN")
+        con.sql(f"DECLARE cu_{n} CURSOR FOR SELECT * FROM t0", t0=t0)
+        owner.a[:] = -1
+        fetched = con.sql(f"FETCH ALL FROM cu_{n}").to_arrow()
+        con.sql("COMMIT")
+        stored = [con.sql(f"SELECT sum(x) AS s FROM {name}_{n}").rows()[0]["s"] for name in ("c", "tt")]
+        changed.append((n, [sum(selected.column("x").to_pylist()), sum(fetched.column("x").to_pylist()), *stored]))
+        del owner, t0, selected, fetched
+    owner, t0 = borrowed(5)
+    ref = weakref.ref(owner)
+    con.close()
+    try:
+        con.sql("SELECT * FROM t0", t0=t0).to_arrow()
+        closed = None
+    except Exception as e:
+        closed = [type(e).__name__, isinstance(e, RuntimeError), str(e)]
+    del owner, t0
+    return {"differ": differ, "shuffled": shuffled, "cases": cases, "sums": sums, "changed": changed, "closed": [closed, gone(ref)]}
+
+
 def child_tls():
     """What the library asks of the loader (ELF64, little-endian). DF_STATIC_TLS puts its thread-locals in
     the block glibc keeps for the program's own, which has room for a kilobyte or two: a dlopen then fails
@@ -478,9 +715,9 @@ def child_bench_pandas_duckdb():
 
 
 CHILDREN = {
-    "sql": child_sql, "reopen": child_reopen, "second": child_second, "misspelt": child_misspelt,
+    "sql": child_sql, "reopen": child_reopen, "second": child_second, "misspelt": child_misspelt, "buckets": child_buckets,
     "changed": child_changed, "cycles": child_cycles, "fork": child_fork, "calls": child_calls,
-    "tls": child_tls, "quiet": child_quiet,
+    "tls": child_tls, "quiet": child_quiet, "rows": child_rows,
     "bench_open": child_bench_open, "bench_local": child_bench_local, "bench_duckdb": child_bench_duckdb,
     "bench_pandas_open": child_bench_pandas_open, "bench_pandas_local": child_bench_pandas_local,
     "bench_pandas_duckdb": child_bench_pandas_duckdb,
@@ -523,9 +760,10 @@ def judge_quiet(f):
 def judge_second(f):
     yield f["shared"] and f["apart"], f"the same lake connected twice: one node ({f['shared']}), each connection's session its own ({f['apart']})"
     yield f["left"] == 2, f"one of them closed, the other still answers: {f['left']} rows (2)"
+    yield f["memory_then"] is not None, f"a lake attached as a node starts shows what its own node commits after: {'within ' + format(f['memory_then'], '.1f') + ' s' if f['memory_then'] is not None else 'never'}"
     yield f["beside"] == [True, True] and f["other_rows"] == 1 and f["memory_one"] == 1, \
         f"another lake and another memory lake while it is open: a node beside this process each {f['beside']}, answering"
-    yield f["again_here"] == 2, f"its last connection closed, the lake connected again opens here: {f['again_here']} rows (2)"
+    yield f["again_here"] == 4, f"its last connection closed, the lake connected again opens here, with another attached: {f['again_here']} rows (2 by 2)"
     yield f["warned"] == ["pondra.local()", "pondra.open()"], f"local() and open() warn that they go at 1.0: {f['warned']}"
     yield f["open_to_others"] == [4], f"each new lake's folder, opened here, beside or by ATTACH, is its user's alone: {f['open_to_others']} (4 lakes, none open to others)"
     yield never_dropped(f["refused"])
@@ -547,6 +785,27 @@ def judge_misspelt(f):
     said, made = f["address"]
     yield said is not None and "restarted" not in said and "http://localhost:8080" in said and "localhost:8080" not in made, f"a server's address with no http:// is no new lake: {said or 'opened'}, {made} there"
     yield f["shown"] == ["parquet", "check's"], f"settings= SETs the session's, as it opens: SHOW gives {f['shown']}"
+
+
+def judge_buckets(f):
+    """Each is told in under 5 s: the bucket's stand-in answers at once, and the machine's service says it has no role."""
+    said, secs, asked = f["open"]
+    yield said == 6 and secs < 5 and asked == [["open", False]], f"with no keys here, a public bucket is read unsigned: {said} in {secs:.1f} s, asked {asked}"
+    said, secs, asked = f["shut"]
+    plain = "answered 403 Forbidden" in str(said) and "<" not in str(said)  # (what a HEAD answers has no words)
+    yield plain and secs < 5 and asked == [["shut", False]], f"and any other refuses at once, in words: {said} in {secs:.1f} s"
+    said, secs, asked = f["keys"]
+    yield said == 6 and asked == [["shut", True]], f"keys set after that are used by the same connection: {said}, asked {asked}"
+    said, secs, asked = f["half"]
+    yield "AccessKeyId" in str(said) and "CREATE SECRET" in str(said) and secs < 5 and not asked, f"a secret key with no key id is refused at once, by the name that's missing: {said} in {secs:.1f} s"
+    if "js" in f:
+        js = f["js"]
+        yield isinstance(js, dict) and "403" in str(js["without"]) and js["with"] == 6, f"so are they in Node.js: {js}"
+    said, _, _ = f["beside"]
+    yield said == [6] * 150, f"150 statements read a bucket while a thread of the program adds environment variables: {'each right' if said == [6] * 150 else said}"
+    said, secs, _ = f["lake"]
+    once = (said or "").count("InvalidAccessKeyId") == 1 and "s3://shut/lake" in said
+    yield once and secs < 5, f"a lake whose bucket refuses the keys is said once, at once: {said or 'opened'} in {secs:.1f} s"
 
 
 def judge_changed(f):
@@ -587,6 +846,19 @@ def judge_calls(f):
     yield took is not None and took < 2, f"Ctrl-C 0.5 s into a long query stops the call: {'not stopped' if took is None else f'after {took:.2f} s'} (under 2 s)"
     yield f["stopped"] is not None and f["after"] == 1, \
         f"…and its work on the node (no query running {'after ' + format(f['stopped'], '.1f') + ' s' if f['stopped'] is not None else 'never'}); the node answers after: {f['after']}"
+
+
+def judge_rows(f):
+    right = lambda n: n * (n + 1) // 2
+    yield not f["differ"], f"every type's rows, a slice, 20 batches, no rows, a RecordBatch and a pandas DataFrame, small and large: the table's own, and types and names, as over HTTP; differ: {f['differ'] or 'none'}"
+    yield not f["shuffled"], f"a sum, a filter and a LIMIT over a table of one batch and of seven, in process and over HTTP: in the table's order; not: {f['shuffled'] or 'none'}"
+    kept = [f"{name} of {n} rows ({error or 'answered'})" for n, name, error, freed in f["cases"] if freed is None or ("nope" in (error or "")) != (name == "a failing statement")]
+    yield not kept, f"nothing of the caller's memory kept after {len(f['cases'])} statements; kept, or answered wrongly: {kept or 'none'}"
+    wrong = [label for label, n, rows, total in f["sums"] if (rows, total) != (n, right(n))]
+    yield not wrong, f"the rows of {len(f['sums'])} of them right; wrong: {wrong or 'none'}"
+    yield all(s == right(n) for n, got in f["changed"] for s in got), f"the caller's array changed after: its answer, cursor, table and temporary table as they were ({f['changed']})"
+    closed, freed = f["closed"]
+    yield closed is not None and closed[1] and freed is not None, f"after close(): refused, its memory let go ({closed})"
 
 
 def judge_js_calls(f):
@@ -685,9 +957,11 @@ DIRECT = {"symbols": library_symbols}  # (checks read in this process, with no c
 CHECKS = [  # (child, label, judge)
     ("sql", "pondra.connect() with no path: SQL, a frame, pandas in and out, a file here, a live query; its lake in memory, nothing on disk", judge_sql),
     ("calls", "every call through the library, none over the port: a live query, a watch, a big answer; Ctrl-C stops a long query and its work", judge_calls),
+    ("rows", "rows over a table in the caller's memory: the same both ways, the values the table's; its memory freed after each statement; a change of the array changes no row; a closed connection refused", judge_rows),
     ("reopen", "a lake opened, written, closed and opened again in this process: its rows, and a materialized view kept on the change after the open", judge_reopen),
     ("second", "connect() while a node is open here: the same lake another connection, another lake (or memory) a node beside; local() and open() warn", judge_second),
     ("misspelt", "a misspelt setting is refused naming the nearest; settings= SETs the session's, one SET refuses refused", judge_misspelt),
+    ("buckets", "a public bucket is read with no keys here, any other refuses at once, and keys set later are used", judge_buckets),
     ("changed", "a setting changed on a later open is refused naming it", judge_changed),
     ("cycles", "50 opens and closes leave no threads or open files", judge_cycles),
     ("quiet", "a node in a library prints nothing while all goes well, every statement slow (slow_ms=1)", judge_quiet),
@@ -706,7 +980,8 @@ NO_NODE, NO_BUN = RUNTIMES["node"] is None, RUNTIMES["bun"] is None
 SKIP_IF = {"cycles": (not LINUX, "needs Linux's /proc"), "quiet": (os.name == "nt", "reads the process's standard error by its descriptor"), "fork": (not FORK, "needs fork (Linux or macOS)"), "tls": (not LINUX, "glibc's loader"),
            "js_sql": (NO_NODE, "needs node"), "js_calls": (NO_NODE, "needs node"), "js_reopen": (NO_NODE, "needs node"), "js_exit": (NO_NODE, "needs node"), "js_end": (NO_NODE, "needs node"),
            "js_cycles": (NO_NODE or not LINUX, "needs node and Linux's /proc"), "js_bun": (NO_BUN, "needs Bun (bun.sh, or ~/.bun/bin/bun)"),
-           "symbols": (not LINUX or shutil.which("nm") is None, "needs Linux and nm")}
+           "symbols": (not LINUX or shutil.which("nm") is None, "needs Linux and nm"),
+           "rows": (not (has("pyarrow") and has("pandas") and has("numpy")), "needs pyarrow, pandas and numpy")}
 BENCH = [  # (child, what it is, the modules it needs)
     ("bench_open", "pondra.connect()", []),
     ("bench_local", "a node beside (local())", []),

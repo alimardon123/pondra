@@ -347,6 +347,8 @@ def check_client(report, got, py_row, py_sql):
 
     same("querySorts", got.get("querySorts"), [], "a query's own ORDER BY is kept by the steps after it")
     same("lookup", got.get("lookup"), py_row, "lookup of a key with a space, a slash, ? and #: JavaScript reads Python's row")
+    late = obj("late")
+    report.check(late.get("sqlstate") == "22012" and "Divide by zero" in late.get("error", ""), "a query that fails after its first rows says why" if late.get("sqlstate") == "22012" else f"late: {got.get('late')!r}")
     same("transactionCommit", got.get("transactionCommit"), {"inside": 2, "after": 2},
          "transaction commit: its two rows read back inside the block and kept after COMMIT")
     same("transactionRollback", got.get("transactionRollback"), {"thrown": "stop here", "count": 2},
@@ -403,15 +405,14 @@ def starting_check(report, tmp):
     report.check(got.get("timeoutMs") == TIMEOUT_MS_MESSAGE, "local({ timeoutMs }) is refused by name: it is { timeout } now, in seconds" if got.get("timeoutMs") == TIMEOUT_MS_MESSAGE
                  else f"local({{ timeoutMs }}): {got.get('timeoutMs')!r}")
     bad = got.get("badFlag") or ""
-    prefix = "the node didn't start; its log: "
-    path = bad[len(prefix):] if bad.startswith(prefix) else ""
+    said, _, path = bad.partition("; its log: ")
     text = ""
     if path and os.path.isfile(path):
         with open(path, encoding="utf-8", errors="replace") as f:
             text = f.read()
         os.remove(path)
-    good = os.path.dirname(path) == tempfile.gettempdir() and "--no-such-flag" in text
-    report.check(good, "local({ flags: ['--no-such-flag'] }) throws naming its log, in the temp folder, which says why" if good
+    good = os.path.dirname(path) == tempfile.gettempdir() and "--no-such-flag" in text and said.startswith("the node didn't start: ") and "--no-such-flag" in said
+    report.check(good, "local({ flags: ['--no-such-flag'] }) throws saying why, and naming its log in the temp folder" if good
                  else f"local(flags): {bad!r}; its log says {text[:200]!r}")
 
 
@@ -484,6 +485,10 @@ def static_check(report):
             bad = re.findall(r'^(?:import|export)\b[^\n]*\bfrom\s+["\']node:[^\n]*$', f.read(), re.M)
         report.check(not bad, f"js/{name}: no static node: import (its Node modules load when a call needs them)" if not bad
                      else f"js/{name}: static node: import {bad[0]!r}")
+    # (a module that awaits at its top can't be required, and most Node programs still start with require)
+    index = os.path.realpath(os.path.join(HERE, "..", "js", "index.js"))
+    done = subprocess.run(["node", "-e", f"const {{ connect, col }} = require({json.dumps(index)}); console.log(typeof connect, typeof col)"], capture_output=True, text=True, timeout=60)
+    report.check(done.stdout.strip() == "function function", 'require("pondra") loads the client' if done.stdout.strip() == "function function" else f"require: {done.stderr.strip()[-300:]!r}")
 
 
 def printed_check(report):

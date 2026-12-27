@@ -6,7 +6,7 @@ description: The pondra npm package, with every method of a connection, its argu
 import { Aside } from '@astrojs/starlight/components';
 
 The `pondra` package is a small client for a node's HTTP API. It has no dependencies and runs on
-Node 18 or later, or on any runtime with `fetch`. It is an ES module. `connect` is the one way in: it
+Node 20.16 or later, or on any runtime with `fetch`. It is an ES module, which `require("pondra")` loads too from Node 20.19 on. `connect` is the one way in: it
 reaches a node that is running, or opens a lake and runs its node inside this process. It returns the
 connection at once, a `Pondra` (`new Pondra(url, options)` does the same for a node). A query is a
 [frame](#frames), with nodejs-polars' names for Python's frames: the same steps send the same SQL text
@@ -54,7 +54,7 @@ A connection to a node takes these options:
 | Option | Default | Meaning |
 |---|---|---|
 | `token` | none | sent as `Authorization: Bearer …`; the token's role decides what the connection may do |
-| `user`, `password` | none | sign in as a [user](/pondra/guides/security/#users-roles-and-grants) instead: its name and password (or one of its tokens) |
+| `user`, `password` | none | sign in as a [user](/pondra/guides/users/) instead: its name and password (or one of its tokens) |
 | `onNotice` | `console.log` | called with each line a procedure printed. `null` keeps them quiet |
 | `retrySecs` | 60 | how long a call keeps trying while no node answers it (0: once); a write it sends again inside that time is applied once |
 | `ca` | none | a PEM file of the authority that signs an `https` node's certificate. This process trusts it from the first request, as `NODE_EXTRA_CA_CERTS` would. Node 22.19 or later has the call for it; older Nodes throw, naming the two ways round it |
@@ -106,14 +106,14 @@ await db.close();
 | `db.at({ version })`, `db.at({ timestamp })`, `db.at({ offset })` | the lake [as it was](/pondra/guides/past/): its `.sql(query)` and `.table(name)` read every table there |
 | `await db.run(file, params = {})` | a `.sql` file on this machine, or else a `.sql`, `.py` or notebook file of the lake's, run on the node ([Run files as jobs](/pondra/guides/workspace/)); or SQL text. `$name` takes `params.name` |
 | `await db.find(text, { kind })` | every object, part and concept whose name, comment or definition has each word of `text`, best first: the rows of [`pondra.find`](/pondra/sql/system-tables/#parts-and-finding-things). `kind: "column"` searches one kind |
-| `await db.measures(view, measures, { by, where, order, limit })` | a view's measures by name, broken down by its columns, as the rows of [`pondra.measures`](/pondra/guides/measures/#ask-for-measures-by-name). `measures`, `by` and `order` are a name or a list of names: `await db.measures("sales", "revenue", { by: "region", order: "revenue DESC", limit: 2 })` |
-| `await db.rowsBehind(measure, cell, { where, limit })` | the rows one number of a measure is made of, each with its `_table`, `_row_id` and `_version`, as the rows of [`pondra.rows_behind`](/pondra/guides/measures/#the-rows-behind-a-number). `measure` is `"view.measure"`, the measure last after the view's name as FROM writes it (or `"view.*"` for every measure of the view); `cell` is an object of the view's columns and their values, the WHERE (`null` is `IS NULL`): `await db.rowsBehind("sales.revenue", { region: "north" }, { limit: 10 })`. A frame has `rowsBehind(cell, { where, limit })` on its own query, as Python's frame does |
+| `await db.measures(view, measures, { by, where, order, limit })` | a view's measures by name, broken down by its columns, as the rows of [`pondra.measures`](/pondra/sql/measures/#ask-for-measures-by-name). `measures`, `by` and `order` are a name or a list of names: `await db.measures("sales", "revenue", { by: "region", order: "revenue DESC", limit: 2 })` |
+| `await db.rowsBehind(measure, cell, { where, limit })` | the rows one number of a measure is made of, each with its `_table`, `_row_id` and `_version`, as the rows of [`pondra.rows_behind`](/pondra/sql/measures/#the-rows-behind-a-number). `measure` is `"view.measure"`, the measure last after the view's name as FROM writes it (or `"view.*"` for every measure of the view); `cell` is an object of the view's columns and their values, the WHERE (`null` is `IS NULL`): `await db.rowsBehind("sales.revenue", { region: "north" }, { limit: 10 })`. A frame has `rowsBehind(cell, { where, limit })` on its own query, as Python's frame does |
 
 A parameter is a number, a `BigInt`, a string, a boolean, `null`, a `Date`, bytes (`Uint8Array`, `ArrayBuffer`) or an array of them.
 
 | Method | Returns |
 |---|---|
-| `await db.vars()` | this connection's SQL variables (`DECLARE $day …`, `$day = …`: [Variables](/pondra/sql/statements/#variables)) as an object of their values |
+| `await db.vars()` | this connection's SQL variables (`DECLARE $day …`, `$day = …`: [Variables](/pondra/sql/scripting/)) as an object of their values |
 | `await db.getVariable(name)` | one variable's value, `null` if it has none |
 | `await db.setVariable(name, value)` | sets it, as `$name = …` in SQL (the value bound, never pasted in) |
 | `await db.resetVariable(name)` | forgets it (`RESET VARIABLE name`) |
@@ -263,8 +263,8 @@ quoted for you.
 |---|---|
 | `db.createTable(name, columns, { primary_key, if_not_exists, replace, ...options })` | A new, empty table: `columns` maps each name to its SQL type and what follows it. Every other option is one of `WITH`'s: partition_by, order_by, retention, ttl, file_format … `db.createTable("orders", { id: "BIGINT", amount: "DECIMAL(10, 2) NOT NULL" }, { primary_key: "id" })` |
 | `db.cloneTable(name, source, { shallow, if_not_exists })` | A new table `name` that starts as a copy of `source`, with none of its files copied until one of them changes. |
-| `db.alterTable(name, { if_exists, add_column, drop_column, rename_column, alter_type, rename_to, set, reset, set_tags, unset_tag })` | Changes a table. In one call, any of `add_column`, `drop_column`, `rename_column`, `alter_type`, `set` and `reset`; or one of `rename_to`, `set_tags` and `unset_tag`. A tag with no value is null. `db.alterTable("orders", { add_column: { note: "TEXT" }, rename_column: { qty: "quantity" }, set: { retention: "7 days" } })` |
-| `db.dropTable(name, { if_exists, cascade })` | Drops a table; `undropTable` brings it back. `cascade`: the views that read it too. |
+| `db.alterTable(name, { if_exists, add_column, drop_column, rename_column, alter_type, set_default, drop_default, set_not_null, drop_not_null, add_constraint, drop_constraint, move_column, rename_constraint, validate_constraint, rename_to, set, reset, set_tags, unset_tag })` | Changes a table. In one call, any of `add_column`, `drop_column`, `rename_column`, `alter_type`, `set_default` (a value is SQL, or `lit(…)`), `drop_default`, `set_not_null`, `drop_not_null`, `add_constraint` (each name with its SQL), `drop_constraint`, `set` and `reset`; or one of `move_column` (`first`, or `after id`), `rename_constraint`, `validate_constraint`, `rename_to`, `set_tags` and `unset_tag`. A tag with no value is null. `db.alterTable("orders", { add_column: { note: "TEXT" }, rename_column: { qty: "quantity" }, set: { retention: "7 days" } })` |
+| `db.dropTable(name, { if_exists, cascade, purge })` | Drops a table, or a list of them in one commit; `undropTable` brings it back. `cascade`: the views that read it too. `purge`: its files now, so nothing brings it back. |
 | `db.undropTable(name)` | Brings a dropped table back, with its rows. |
 | `db.truncateTable(name)` | Empties a table. |
 | `db.restoreTable(name, { version, timestamp })` | Puts a table's rows back as they were at a `version` or at a `timestamp`, in one change that can itself be undone. `db.restoreTable("orders", { version: 12 })` |
@@ -277,18 +277,21 @@ quoted for you.
 | `db.refreshMaterializedView(name)` | Works a materialized view out now, one with a schedule too. |
 | `db.createSchema(name, { if_not_exists })` | A new schema. |
 | `db.dropSchema(name, { if_exists, cascade })` | Drops a schema; `cascade`: everything in it too. |
+| `db.undropSchema(name)` | Brings a dropped schema back, with what was in it. |
 | `db.alterSchema(name, { set, reset, set_tags, unset_tag })` | Changes what is said of a schema: one of `set`, `reset`, `set_tags` and `unset_tag`. `db.alterSchema("sales", { set: { instructions: "Amounts are in euros" } })` |
 | `db.createDatabase(name, { clone, location, if_not_exists })` | A new database; with `clone` it starts as a copy of another (a branch), and no file is copied. `db.createDatabase("dev", { clone: "prod" })` |
 | `db.dropDatabase(name, { if_exists, purge })` | Drops a database. `purge`: its files now too, so nothing brings it back. |
+| `db.undropDatabase(name)` | Brings a dropped database back. |
 | `db.attach(source, name, { ...options })` | Another lake, or a Delta, Iceberg or Kafka source, read here as the database `name`. |
 | `db.detach(name, { if_exists })` | Lets go of an attached database; its data stays where it is. |
 | `db.backupDatabase(place, { name, ...options })` | A backup of this database (or of `name`) at a folder or a bucket's address; the next one there copies only what is new. |
-| `db.createUser(name, { password, superuser, if_not_exists })` | A user who signs in with a name and a password. |
-| `db.alterUser(name, { password, superuser })` | A new password for a user, or whether they are a superuser. |
+| `db.createUser(name, { password, superuser, if_not_exists, max_queries, statement_timeout, max_rows, max_memory, measure_checks, read_only, writes_to_branch })` | A user who signs in with a name and a password. Its limits: `max_queries`, `statement_timeout` (`5 minutes`), `max_rows` and `max_memory` (`2 GB`), 0 for none; `measure_checks` is `error`, `notice` or `off`; `read_only`; `writes_to_branch`, true or how long a branch is kept (`1 day`). |
+| `db.alterUser(name, { password, superuser, max_queries, statement_timeout, max_rows, max_memory, measure_checks, read_only, writes_to_branch })` | A new password for a user, whether they are a superuser, or the limits `createUser` takes. |
 | `db.dropUser(name, { if_exists })` | Drops a user, with their tokens and grants. |
-| `db.createRole(name, { if_not_exists })` | A role: its members have what it is granted (`grantRole`). |
+| `db.createRole(name, { if_not_exists, max_queries, statement_timeout, max_rows, max_memory, measure_checks, read_only, writes_to_branch })` | A role: its members have what it is granted (`grantRole`), and its limits, which are those `createUser` takes. `db.createRole("analyst", { max_rows: 100000, statement_timeout: "5 minutes" })` |
+| `db.alterRole(name, { superuser, max_queries, statement_timeout, max_rows, max_memory, measure_checks, read_only, writes_to_branch })` | Whether a role's members are superusers, or the limits `createUser` takes. |
 | `db.dropRole(name, { if_exists })` | Drops a role and what was granted to it. |
-| `db.grant(privileges, { on, to, columns, where })` | Lets a user or a role do something, on some `columns` only or on the rows where `where` holds. `on` is a table, or says its kind: `schema sales`, `all tables in schema sales`, `share acme`. `to` is a name or a list of them, `public`, or for a share `recipient acme`. `db.grant("select", { on: "orders", to: "ana", where: "region = 'EU'" })` |
+| `db.grant(privileges, { on, to, columns, where })` | Lets a user or a role do something, on some `columns` only or on the rows where `where` holds. `on` is a table, or says its kind: `schema sales`, `all tables in schema sales`, `share acme`, `secret shop`, `connection incoming`. `to` is a name or a list of them, `public`, or for a share `recipient acme`. `db.grant("select", { on: "orders", to: "ana", where: "region = 'EU'" })` |
 | `db.revoke(privileges, { on, from, columns })` | Takes a grant back. `db.revoke("select", { on: "orders", from: "ana" })` |
 | `db.grantRole(role, { to })` | Makes a user (or a role) a member of a role. `db.grantRole("analyst", { to: "ana" })` |
 | `db.revokeRole(role, { from })` | Takes a user (or a role) out of a role. `db.revokeRole("analyst", { from: "ana" })` |
@@ -296,12 +299,15 @@ quoted for you.
 | `db.dropToken(name, user)` | Ends a user's token. |
 | `db.createSecret(name, type, { replace, persistent, if_not_exists, ...options })` | The keys to a bucket or a service, kept sealed. `db.createSecret("shop", "s3", { key_id: "…", secret: "…", region: "eu-west-1", scope: "s3://shop" })` |
 | `db.dropSecret(name, { if_exists })` | Drops a secret. |
-| `db.createConnection(name, type, { replace, ...options })` | A place outside the lake, by a name. `db.createConnection("incoming", "s3", { url: "s3://shop/in" })` |
+| `db.undropSecret(name)` | Brings a dropped secret back, for 7 days after it went. |
+| `db.createConnection(name, type, { replace, if_not_exists, ...options })` | A place outside the lake, by a name. `db.createConnection("incoming", "s3", { url: "s3://shop/in" })` |
+| `db.alterConnection(name, { if_exists, set, reset, rename_to })` | Changes a connection: one of `set`, `reset` and `rename_to`. `db.alterConnection("incoming", { set: { url: "s3://shop/in2" } })` |
 | `db.dropConnection(name, { if_exists })` | Drops a connection. |
-| `db.createShare(name, { comment })` | A share: tables that people outside the lake may read, over Delta Sharing. |
-| `db.alterShare(name, { add_table, remove_table })` | Puts a table in a share, or takes one out. |
+| `db.createShare(name, { comment, if_not_exists })` | A share: tables that people outside the lake may read, over Delta Sharing. |
+| `db.alterShare(name, { add_table, remove_table, partition, shared_as, with_history })` | Puts a table in a share, or takes one out. Of the table added: only its rows of one `partition`, under another name (`shared_as`), and with its history. `db.alterShare("acme", { add_table: "orders", partition: { region: "EU" }, shared_as: "sales.orders_eu" })` |
 | `db.dropShare(name, { if_exists })` | Drops a share; its tables stay. |
 | `db.createRecipient(name, { comment, expires_in, if_not_exists })` | Someone outside who may read shares; the answer's `profile` is what they connect with, shown this once. `grant` gives them a share. |
+| `db.alterRecipient(name, { expires_in, rotate_token })` | A new token for a recipient (`rotate_token`): the answer's `profile` is shown this once, and the old token ends. `db.alterRecipient("them", { rotate_token: true, expires_in: "90 days" })` |
 | `db.dropRecipient(name, { if_exists })` | Drops a recipient, whose token ends. |
 | `db.dropFunction(name, { if_exists, cascade })` | Drops a function. |
 | `db.dropProcedure(name, { if_exists })` | Drops a procedure. |
@@ -424,7 +430,7 @@ the check failed
 | `await db.call(name, ...args)` | `CALL name(…)`: its rows or outcome. A last plain object is arguments by name: `await db.call("report", { day: "2026-09-27" })`. What the procedure printed is in `db.notices`, and goes to `onNotice` |
 | `await db.start(name, ...args)` | starts the procedure on the node without waiting (its arguments as `call` takes them), and answers the run's id. Its row in `pondra.runs` says how it went |
 | `await db.callProcedure(name, ...args)` | the name `call` had up to 0.22: the same method |
-| `await db.task(name, sql, { schedule, after, when, retries, retryDelay, timeout, onFailure })` | [`CREATE TASK`](/pondra/sql/statements/#functions-procedures-and-tasks): `sql` run on a `schedule`, or `after` other tasks |
+| `await db.task(name, sql, { schedule, after, when, retries, retryDelay, timeout, onFailure })` | [`CREATE TASK`](/pondra/sql/create-task/): `sql` run on a `schedule`, or `after` other tasks |
 | `await db.executeTask(name, values)` | `EXECUTE TASK`: its graph runs now, with these values for its tasks' `$name`s; answers with the run's id |
 | `await db.wait(id)` | waits for a run (`start`'s or `executeTask`'s) to end, as SQL's `AWAIT 'id'`; throws its error if it failed |
 | `await db.createFunction(name, { params, returns, language, body, file, entry, vectorized, strict, volatility, packages, timeout, cache, replace })` | `CREATE FUNCTION`: a function called from SQL and from frames. `language: "sql"` takes a SQL body, which names its parameters as they are; `"python"` (the default) runs Python code on the node, as `body` text or a `file` of it, with `entry` naming the function to run. `params` maps each parameter to its SQL type, or to `[type, default]`; `returns` is a SQL type, or an object of columns and their types (a table). `cache: "10 minutes"` reuses an answer that long for the same arguments |
@@ -497,7 +503,7 @@ true
 
 ## Views
 
-`await db.view(name, query, { materialized, temporary, replace = true, ...options })` makes a view
+`await db.view(name, query, { materialized, temporary, replace, if_not_exists, ...options })` makes a view
 others read by name, from SQL or a frame. It resolves to the node's answer for the `CREATE`, such as
 `{ view: 'big_orders' }`; a refusal rejects there, naming what the node refused. `db.table(name)`
 reads it as a frame.
@@ -506,7 +512,8 @@ reads it as a frame.
 |---|---|
 | `materialized: true` | keep it up to date with each new row (`CREATE MATERIALIZED VIEW`) instead of running the query when it is read |
 | `temporary: true` | a temporary view (`CREATE OR REPLACE TEMP VIEW`): this connection's alone, gone when it closes. A materialized view can't be one |
-| `replace` | for a stored view, `false` refuses to replace one that exists |
+| `replace` | for a stored view, `false` refuses to replace one that exists; a materialized view is replaced with `replace: true` only |
+| `if_not_exists: true` | a view of that name that exists stays as it is |
 | other options | the options of a materialized view: `scd`, `sequence_by`, `delete_when`, `track`, `lateness`, `idle`, `join`, `time`, `within_secs`. They need `materialized: true`. See [table options](/pondra/sql/table-options/#materialized-views) |
 
 ```js
@@ -628,6 +635,10 @@ console.log(plan.plan.steps); // what an apply would do
 const done = await db.apply("sales", { env: "dev", test: true });
 console.log(done.ok, done.tests);
 ```
+
+On a database that [waits for an approval](/pondra/guides/approvals/), `apply` gives
+`{ waiting: id, ok: false, steps }` and changes nothing. `await db.approve(id, { note })` accepts that plan, for
+someone who holds APPROVE, and `await db.apply(null, { plan: id })` then runs it as it was made.
 
 ## Close
 

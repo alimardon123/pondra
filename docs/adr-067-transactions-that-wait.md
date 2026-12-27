@@ -246,8 +246,9 @@ round, DDL in a transaction was refused by name).
    - A `CREATE TABLE … AS SELECT` that runs at once (T8's exceptions above) runs both its steps at once, so dbt's incremental model
      (`CREATE TEMP TABLE tmp AS …; DELETE … USING tmp; INSERT … SELECT FROM tmp; COMMIT`) has its
      DELETE and INSERT in one commit.
-   - `CREATE TEMP TABLE` runs at once as it always did (the session's own, in memory); it gets the
-     same notice and refusals. `IF NOT EXISTS` on a table that is there runs nothing, so no notice.
+   - `CREATE TEMP TABLE` ran at once too, with the same notice and refusals, and what was written into one stayed after a ROLLBACK.
+     Since 12-27 a session's own tables, views and functions are the transaction's as its rows are (invariant 665): no notice, taken
+     under REPEATABLE READ, and undone by ROLLBACK and ROLLBACK TO.
    - Refused by name (0A000), each saying what to do instead: DDL that runs at once on a table this transaction has
      written (its kept writes were made against the old shape: "COMMIT first, then run the DDL");
      any DDL under REPEATABLE READ (its snapshot was taken before the DDL made what it would read:
@@ -299,8 +300,6 @@ release, instead of committing the rows alone and answering COMMIT. A commit of 
 - A `WHERE` subquery under `FOR UPDATE` is allowed: it reads at the snapshot and its table is not
   locked, as in Postgres. A locking read over a join, GROUP BY, DISTINCT, a WITH or a
   subquery's lock clause is refused by name.
-- Temporary tables created under REPEATABLE READ are refused (0A000) as DDL is: their snapshot can't
-  see what the statement makes.
 - `CREATE … IF NOT EXISTS` of a table that is there runs nothing and sends no notice.
 - A `FOR UPDATE` of an attached lake's table is refused (0A000): its leader takes the locks.
 - Jobs keep the unlocked path of rule 7, so a retried change applies once and does not wait.
@@ -351,7 +350,7 @@ thread's.
 
 ## Not now
 
-- `SKIP LOCKED` (refused by name, in a transaction or not), `FOR SHARE` as a shared lock (here it is exclusive, as `FOR UPDATE`
+- `SKIP LOCKED` (built since: ADR-166), `FOR SHARE` as a shared lock (here it is exclusive, as `FOR UPDATE`
   is), and locking reads over a join, GROUP BY or DISTINCT (refused by name). A single table's
   `SELECT … FOR UPDATE` locks the rows it reads (§3, `txn::locked_read`); a subquery in its WHERE is
   read at the transaction's snapshot and its table isn't locked, as in Postgres. Before this round

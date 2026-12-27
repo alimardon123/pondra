@@ -27,6 +27,7 @@ use datafusion::common::{exec_err, plan_err, DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, Operator, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::analyzer::AnalyzerRule;
+use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use crate::optimize::Looks;
 use std::sync::{Arc, LazyLock};
 
@@ -95,6 +96,18 @@ impl Scaling {
         Decimal128Type::validate_decimal_precision(q, self.precision, self.scale)?; // (Arrow's words, as a cast past the precision has them)
         Ok(q)
     }
+
+    /// Every dividend by the one `b`. Where 10^up is a multiple of what it is divided by, the quotient is the dividend
+    /// times a whole number, with nothing to round: `x / 2` with x at 2 places is x · 5·10^13 at 16. Two i64s multiply
+    /// in one instruction, where the division of i128s it stands for takes some forty times that.
+    fn by(&self, b: i128) -> impl Fn(i128) -> Result<i128, ArrowError> + '_ {
+        let by = self.down128.and_then(|down| b.checked_mul(down));
+        let times = self.up128.zip(by).filter(|(up, by)| up.checked_rem(*by) == Some(0)).and_then(|(up, by)| i64::try_from(up / by).ok());
+        move |a| match times.zip(i64::try_from(a).ok()).map(|(k, a)| i128::from(a) * i128::from(k)) {
+            Some(q) if Decimal128Type::is_valid_decimal_precision(q, self.precision) => Ok(q),
+            _ => self.quotient(a, b),
+        }
+    }
 }
 
 /// `n / d` rounded half away from zero (`d` isn't 0).
@@ -133,7 +146,7 @@ pub(crate) fn divided(a: &ColumnarValue, b: &ColumnarValue, rows: usize, to: &Da
     }
     let q: PrimitiveArray<Decimal128Type> = match (a, b) {
         (ColumnarValue::Array(x), ColumnarValue::Scalar(y)) if !safe => match one(y)? {
-            Some(y) => try_unary(x.as_primitive::<Decimal128Type>(), |x| how.quotient(x, y))?, // (`col / 3.0`: no column of threes)
+            Some(y) => try_unary(x.as_primitive::<Decimal128Type>(), how.by(y))?, // (`col / 3.0`: no column of threes)
             None => return Ok(ColumnarValue::Array(new_null_array(to, x.len()))),
         },
         _ => {
@@ -196,7 +209,13 @@ impl ScalarUDFImpl for Divide {
 
 /// The quotient's function, one definition for every lake. Not registered in any session: no SQL names it, and a name
 /// would be a function users could call. `Quotients` puts it in the plans that need it.
-static DIVIDE: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(Divide { signature: Signature::any(2, Volatility::Immutable) })));
+pub(crate) static DIVIDE: LazyLock<Arc<ScalarUDF>> = LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(Divide { signature: Signature::any(2, Volatility::Immutable) })));
+
+/// The dividend and the divisor of an expression that is a DECIMAL's `/`.
+pub(crate) fn sides(e: &Arc<dyn PhysicalExpr>) -> Option<(&Arc<dyn PhysicalExpr>, &Arc<dyn PhysicalExpr>)> {
+    let f = e.downcast_ref::<ScalarFunctionExpr>().filter(|f| f.fun().inner().is::<Divide>())?;
+    Some((f.args().first()?, f.args().get(1)?))
+}
 
 /// Spark SQL's `/`, the name it is called by (the spark extension registers it in every session: a Spark statement
 /// arrives as Pondra's SQL that names it).
@@ -428,6 +447,20 @@ mod tests {
         assert_eq!(q.quotient(ten37, ten37 / 1000 * 3).unwrap(), 3_333_333_333_333_333_333, "333.3333333333333333");
         assert_eq!(q.quotient(-ten37, ten37 / 1000 * 3).unwrap(), -3_333_333_333_333_333_333);
         assert_eq!(q.quotient(2 * ten37, ten37 * 3).unwrap(), 6_666_666_666_666_667, "0.6666666666666667, rounded in i256 too");
+    }
+
+    #[test]
+    fn a_column_by_one_value_answers_as_each_row_by_itself() {
+        let dividends = [0, 1, -1, 7, 1_234_567, -98_765_432_101, i64::MAX.into(), i64::MIN.into(), 1 << 70, -(1 << 90), 10i128.pow(37), i128::MAX, i128::MIN];
+        for (s1, s2, p, s) in [(2, 0, 38, 16), (2, 1, 37, 16), (0, 0, 5, 2), (18, 0, 38, 4), (2, 6, 38, 10)] {
+            let how = at(s1, s2, p, s);
+            for b in [0, 1, -1, 2, -4, 3, 10, 30, 100, 625, -1_000_000, 1 << 60, i128::MAX, i128::MIN] {
+                let by = how.by(b);
+                for a in dividends {
+                    assert_eq!(by(a).map_err(|e| e.to_string()), how.quotient(a, b).map_err(|e| e.to_string()), "{a} at {s1} / {b} at {s2}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -133,7 +133,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `{t}$deleted` rows passed to `derive` only). The change feed, `/watch`, Kafka topics and tasks
    read a file commit's rows from its files (`Lake::filed_rows`, `deleted_rows`, `query::tail_of`),
    a big one a piece at a time. A bulk INSERT stamps its files' system columns only when nothing
-   follows the table (`write::stamp`); files stamped under a reserved commit meeting a table
+   follows the table (`write::Stamp`); files stamped under a reserved commit meeting a table
    followed since go again without them (`write::AGAIN`). `harness.py followers`.
 161. **A published version never looks like a change it isn't** (`iceberg::publish`,
    `delta::publish`): a file listed again is an existing entry with the sequence number and snapshot
@@ -185,3 +185,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    answers from that one entry; `outside::publish_named` purges a torn table before its next version. `stamps::stamp` moves what
    torn versions changed to the purge's commit, so no history lists one. `harness.py every_table` ("a change never read half"),
    `a_torn_table_is_handed_out_whole`, `a_torn_table_tells_its_whole_version_and_its_purge_tells_its_own`.
+630. **Files loaded together are loaded as each would be alone** (ADR-159, `copy::Loading::together`, `write::load_together`, `file_parts.rs`): a COPY INTO's next small
+   files go in one INSERT only where they fill the same columns read as the same types, by each one's own sample, into a table a bulk INSERT writes files for and
+   does no more (`Loading::plain`). The plan must have one whole file to a part, with only columns worked out over it (`file_of_each`): a file's rows are its part's,
+   counted there. Its commit holds each file's job mark and record, or nothing. Any refusal sends them the one way there was, a file at a time, which says
+   which file, line and value it was, so a new refusal needs no words here; an answer lost is the statement's error. What a load does beside its rows, says by
+   its job, or asks of the rows of one load, belongs in `plain`'s list. A leader
+   from before never gets one (`/cluster/files/together`): it would keep the rows and lose the marks. `small_files_are_loaded_in_one_commit_as_one_by_one`.

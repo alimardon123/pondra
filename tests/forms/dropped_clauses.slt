@@ -1,0 +1,76 @@
+# A clause that a call's function doesn't take is refused, as Postgres refuses it: the planner left it out without a word,
+# so `round(sum(x), 2) FILTER (WHERE …)` was the total of every row.
+
+statement ok
+CREATE TABLE dc_sales (g INT, k TEXT, x INT)
+
+statement ok
+INSERT INTO dc_sales VALUES (1, 'a', 1), (1, NULL, 2), (2, 'b', NULL), (NULL, 'a', 4), (2, 'c', 5)
+
+statement error 42809
+SELECT round(sum(x), 1) FILTER (WHERE x > 100) FROM dc_sales
+
+statement error put it inside, with the total, sum
+SELECT coalesce(sum(x), 0) FILTER (WHERE x > 100) FROM dc_sales
+
+statement error 42809
+SELECT upper(k) FILTER (WHERE x > 100) FROM dc_sales
+
+statement error 42809
+SELECT upper(DISTINCT k) FROM dc_sales
+
+statement error 42809
+SELECT upper(k ORDER BY k) FROM dc_sales
+
+statement error 42809
+SELECT abs(x) OVER () FROM dc_sales
+
+statement error 42809
+SELECT lag(DISTINCT x) OVER (ORDER BY x) FROM dc_sales
+
+statement error 42809
+SELECT struct_pack(a := x) FILTER (WHERE x > 1) FROM dc_sales
+
+statement error 42809
+SELECT g FROM dc_sales WHERE x > (SELECT coalesce(max(x), 0) FILTER (WHERE x < 3) FROM dc_sales)
+
+statement error 42601
+SELECT count(DISTINCT *) FROM dc_sales
+
+statement error 42803
+SELECT sum(sum(x)) FROM dc_sales
+
+query I
+SELECT coalesce(sum(x) FILTER (WHERE x > 100), 0) FROM dc_sales
+----
+0
+
+query I
+SELECT count(DISTINCT dc_sales.*) FROM dc_sales
+----
+5
+
+# A pivot's condition is its total's, also inside another call: every value had the total of all before (DuckDB's answers).
+query IIII
+SELECT * FROM (SELECT g, k, x FROM dc_sales) PIVOT (coalesce(sum(x), 0) FOR k IN ('a', 'b', 'c')) ORDER BY g
+----
+1 1 0 0
+2 0 0 5
+NULL 4 0 0
+
+query IIII
+PIVOT dc_sales ON k USING coalesce(sum(x), 0) GROUP BY g ORDER BY g
+----
+1 1 0 0
+2 0 0 5
+NULL 4 0 0
+
+query IRIRIRI
+PIVOT dc_sales ON k USING round(avg(x), 1) AS m, count(*) AS n GROUP BY g ORDER BY g
+----
+1 1 1 NULL 0 NULL 0
+2 NULL 0 NULL 1 5 1
+NULL 4 1 NULL 0 NULL 0
+
+statement error 42803
+PIVOT dc_sales ON k USING round(x, 1) GROUP BY g

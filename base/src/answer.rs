@@ -40,7 +40,7 @@ pub type Encode = fn(&SchemaRef, &[RecordBatch], &Status, Keep<'_>) -> Result<Ve
 /// The formats, JSON first: an answer is JSON when no format is named, or one this build doesn't have.
 const FORMATS: &[Format] = &[
     Format { name: "json", content_type: "application/json", shape: Some(Shape::Json), whole: |_, b, _, _| json(b) },
-    Format { name: "table", content_type: "text/plain", shape: None, whole: |_, b, _, _| Ok(pretty_format_batches(&b.iter().map(|b| as_text(b, false).map(|t| t.into_owned())).collect::<Result<Vec<_>>>()?)?.to_string().into_bytes()) },
+    Format { name: "table", content_type: "text/plain", shape: None, whole: |_, b, _, _| Ok(pretty_format_batches(&b.iter().map(|b| as_text(b, Written::Text).map(|t| t.into_owned())).collect::<Result<Vec<_>>>()?)?.to_string().into_bytes()) },
     Format { name: "typed", content_type: "application/json", shape: None, whole: |_, b, _, keep| typed(b, SHOWN, keep) },
     Format { name: "arrow", content_type: "application/vnd.apache.arrow.stream", shape: Some(Shape::Arrow), whole: |_, b, _, _| arrow_stream(b) },
     Format { name: "csv", content_type: "text/csv; charset=utf-8", shape: Some(Shape::Csv(b',')), whole: |_, b, _, _| csv(b, b',') },
@@ -103,7 +103,7 @@ pub fn piece_rows(b: &RecordBatch) -> Vec<RecordBatch> {
     if rows <= 1 {
         return vec![b.clone()];
     }
-    let per_row = (b.get_array_memory_size() / rows).max(1);
+    let per_row = (size(b) / rows).max(1);
     let step = (PIECE / per_row).max(1);
     (0..rows).step_by(step).map(|at| b.slice(at, step.min(rows - at))).collect()
 }
@@ -135,15 +135,19 @@ pub fn values_size(c: &ArrayRef) -> usize {
 
 /// Batches as the pieces a door sends them in: small ones next to each other as one, up to about `PIECE` (a plan's batches
 /// are 8,192 rows, so a narrow answer would otherwise be a message every 100 KB), and big ones cut (`piece_rows`).
-pub fn pieces(batches: impl IntoIterator<Item = RecordBatch>) -> Vec<RecordBatch> {
-    let (mut out, mut run, mut size) = (vec![], vec![], 0);
+pub fn pieces(batches: impl IntoIterator<Item = RecordBatch>) -> Vec<RecordBatch> { pieces_to(PIECE, batches) }
+
+/// `pieces`, small batches put together up to about `most` alone: where a piece isn't written but handed over (ADR-128), joining
+/// costs a copy, and a piece about 50 µs, so batches of half a megabyte or more go as they are.
+pub fn pieces_to(most: usize, batches: impl IntoIterator<Item = RecordBatch>) -> Vec<RecordBatch> {
+    let (mut out, mut run, mut held) = (vec![], vec![], 0);
     for b in batches {
-        let s = b.get_array_memory_size();
-        if size + s > PIECE {
+        let s = size(&b);
+        if held + s > most {
             out.extend(together(std::mem::take(&mut run)));
-            size = 0;
+            held = 0;
         }
-        size += s;
+        held += s;
         run.push(b);
     }
     out.extend(together(run));
@@ -555,8 +559,8 @@ impl Takes<'_> {
     /// statement's column types are marked on it first (`statement::run_once`, `type_names::of_field`).
     pub fn names_types(&self) -> bool { matches!(self, Takes::Format { format: Some("typed" | "agent"), .. }) }
 
-    /// Does it take a key lookup's answer (`statement::point_answer`)? JSON's, and the Postgres door's rows (`KeptRows`).
-    pub fn takes_point(&self) -> bool { matches!(self, Takes::Format { format: None | Some("json"), .. } | Takes::KeptRows) }
+    /// Does it take a key lookup's answer (`statement::pointed`)? A door's does, in any format, or as rows (`KeptRows`).
+    pub fn takes_point(&self) -> bool { !matches!(self, Takes::Rows) }
 
     /// The format a query's answer may go to its door in, in pieces as its plan makes them (`query::arm`): one that
     /// streams. None: collected. (An EXPLAIN is collected whatever its door takes: `statement::run_once` asks.)
@@ -723,28 +727,46 @@ pub fn json<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>) -> Result<Ve
 pub struct Shown {
     show_of: Option<ShowOf>,
     marked: Option<fn(&Field) -> Option<Field>>,
+    text: Option<TextOf>,
 }
 
 type ShowOf = fn(&Field) -> Option<fn(&ArrayRef) -> anyhow::Result<ArrayRef>>;
+/// A column's values as SQL's cast to text writes them (`casts::texts`).
+type TextOf = fn(&ArrayRef) -> datafusion::common::Result<ArrayRef>;
 
 impl crate::registry::Section for Shown {
     const NAME: &'static str = "text answers";
 }
 
 impl Shown {
-    pub fn set(&mut self, show_of: ShowOf, marked: fn(&Field) -> Option<Field>) { *self = Shown { show_of: Some(show_of), marked: Some(marked) } }
+    pub fn set(&mut self, show_of: ShowOf, marked: fn(&Field) -> Option<Field>, text: TextOf) { *self = Shown { show_of: Some(show_of), marked: Some(marked), text: Some(text) } }
+}
+
+/// What an answer's values are written as (`as_text`): JSON; text, which has no lists and structs (a CSV, a text table, a
+/// spreadsheet); a CSV that formats its days and times itself (`DATE_FORMAT`); or Parquet, which keeps its columns' types.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Written {
+    Json,
+    Text,
+    Formatted,
+    Parquet,
 }
 
 /// `b` as a text answer writes it (`Shown`): each column of a type whose storage isn't text as its text, but for one a JSON
-/// answer (`json`) writes as JSON itself, a struct marked as one (FILE's object); and each address and interval inside a list,
-/// a struct or a map as its text (`interval_math::spans_as_text`). A batch with none, nearly every one, is as it was.
-pub fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, RecordBatch>> {
+/// answer writes as JSON itself, a struct marked as one (FILE's object); each address and interval inside a list,
+/// a struct or a map as its text (`interval_math::spans_as_text`); a list, a struct or a map where the answer has no such value,
+/// as a cast to text writes it; and so a day or a time outside the years 1 to 9999 (`far`), in a column whose others are as Arrow writes them.
+/// A batch with none, nearly every one, is as it was.
+pub fn as_text(b: &RecordBatch, to: Written) -> Result<std::borrow::Cow<'_, RecordBatch>> {
     use crate::interval_math::{holds_spans, spans_as_text};
     use std::borrow::Cow;
-    let registered = crate::registry::get().find::<Shown>().and_then(|s| s.show_of);
+    let (registered, text) = crate::registry::get().find::<Shown>().map_or((None, None), |s| (s.show_of, s.text));
+    let flat = matches!(to, Written::Text | Written::Formatted);
     let object = |f: &Field| f.data_type().is_nested() && f.metadata().contains_key(crate::type_names::MARK);
-    let show_of = |f: &Field| registered.and_then(|of| of(f)).filter(|_| !(json && object(f)));
-    if !b.schema_ref().fields().iter().any(|f| holds_spans(f.data_type()) || show_of(f).is_some()) {
+    let show_of = |f: &Field| registered.and_then(|of| of(f)).filter(|_| flat || !object(f));
+    let far = |c: &ArrayRef| matches!(to, Written::Json | Written::Text) && far(c);
+    let own = |f: &Field, c: &ArrayRef| holds_spans(f.data_type()) || show_of(f).is_some() || text.is_some() && (flat && f.data_type().is_nested() || far(c));
+    if !b.schema_ref().fields().iter().zip(b.columns()).any(|(f, c)| own(f, c)) {
         return Ok(Cow::Borrowed(b));
     }
     let (mut fields, mut columns) = (vec![], vec![]);
@@ -753,12 +775,69 @@ pub fn as_text(b: &RecordBatch, json: bool) -> Result<std::borrow::Cow<'_, Recor
             Some(show) => (Field::new(f.name(), DataType::Utf8, f.is_nullable()), show(c)?),
             None => (f.as_ref().clone(), c.clone()),
         };
-        let c = spans_as_text(&c)?;
+        let c = match (spans_as_text(&c)?, text) {
+            (c, Some(text)) if flat && c.data_type().is_nested() => text(&c)?,
+            (c, Some(text)) if far(&c) => far_as_text(&c, text)?,
+            (c, _) => c,
+        };
         fields.push(field.with_data_type(c.data_type().clone()));
         columns.push(c);
     }
     let schema = Arc::new(Schema::new_with_metadata(fields, b.schema_ref().metadata().clone()));
     Ok(Cow::Owned(RecordBatch::try_new_with_options(schema, columns, &datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(b.num_rows())))?))
+}
+
+/// The first and the last day or time of the years 1 to 9999, as a type counts them. Outside them Arrow's formatter writes a day
+/// as no reader here or elsewhere does (`+12000-02-03`), and past the year 262142 it fails: a CSV stopped at such a day, and a
+/// JSON answer held the failure's words in its place. (A count of nanoseconds never leaves them.)
+fn near(t: &DataType) -> Option<(i64, i64)> {
+    let of = |a_second: i64| Some((-62_135_596_800 * a_second, 253_402_300_800 * a_second - 1));
+    match t {
+        DataType::Date32 => Some((-719_162, 2_932_896)),
+        DataType::Timestamp(TimeUnit::Second, _) => of(1),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => of(1_000),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => of(1_000_000),
+        _ => None,
+    }
+}
+
+/// Whether a column holds, at any depth, a day or a time outside those years (`near`).
+fn far(c: &ArrayRef) -> bool {
+    use datafusion::arrow::array::{Array, ArrayData};
+    fn outside<T: Copy + Into<i64> + Ord>(v: &[T], (first, last): (i64, i64)) -> bool {
+        v.iter().min().is_some_and(|&v| v.into() < first) || v.iter().max().is_some_and(|&v| v.into() > last)
+    }
+    fn held(d: &ArrayData) -> bool {
+        match near(d.data_type()) {
+            Some(years) if d.data_type() == &DataType::Date32 => outside(&d.buffer::<i32>(0)[..d.len()], years),
+            Some(years) => outside(&d.buffer::<i64>(0)[..d.len()], years),
+            None => d.child_data().iter().any(held),
+        }
+    }
+    crate::nested::holds(c.data_type(), &|t| near(t).is_some()) && held(&c.to_data())
+}
+
+/// `c` with its days and times, at any depth, as texts: one outside `near`'s years as `text` writes it (a time's with the `T`
+/// that Arrow's have), any other as Arrow writes it.
+fn far_as_text(c: &ArrayRef, text: TextOf) -> datafusion::common::Result<ArrayRef> {
+    use datafusion::arrow::array::{Array, AsArray, BooleanArray, StringArray};
+    use datafusion::arrow::compute::{cast, kernels::zip::zip, not, nullif};
+    use datafusion::arrow::datatypes::Int64Type;
+    let Some((first, last)) = near(c.data_type()) else {
+        let to = crate::nested::retyped(c.data_type(), &|t| near(t).map(|_| DataType::Utf8));
+        return crate::nested::rebuilt(c, &to, &|c, _| far_as_text(c, text));
+    };
+    let counts = match c.data_type() {
+        DataType::Date32 => cast(&cast(c, &DataType::Int32)?, &DataType::Int64)?,
+        _ => cast(c, &DataType::Int64)?,
+    };
+    let far: BooleanArray = counts.as_primitive::<Int64Type>().iter().map(|v| Some(v.is_some_and(|v| v < first || v > last))).collect();
+    let texts = cast(&text(&nullif(c, &not(&far)?)?)?, &DataType::Utf8)?;
+    let texts: StringArray = match c.data_type() {
+        DataType::Date32 => texts.as_string::<i32>().clone(),
+        _ => texts.as_string::<i32>().iter().map(|v| v.map(|v| v.replacen(' ', "T", 1))).collect(),
+    };
+    Ok(zip(&far, &texts, &cast(&nullif(c, &far)?, &DataType::Utf8)?)?)
 }
 
 /// arrow-json's writer as every answer's JSON is written: a NULL as `null` (`nulls`) or left out, and a map's every entry
@@ -873,7 +952,7 @@ impl arrow_json::writer::Encoder for Entries<'_> {
 fn json_array<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>, nulls: bool) -> Result<Vec<u8>> {
     let mut w = json_writer(nulls, false).build::<_, arrow_json::writer::JsonArray>(Vec::new());
     for b in batches {
-        w.write(as_text(b, true)?.as_ref())?;
+        w.write(as_text(b, Written::Json)?.as_ref())?;
     }
     w.finish()?;
     Ok(w.into_inner())
@@ -888,7 +967,7 @@ pub fn json_file(b: &RecordBatch) -> Result<Vec<u8>> { lines_of([b], true) }
 fn lines_of<'a>(batches: impl IntoIterator<Item = &'a RecordBatch>, file: bool) -> Result<Vec<u8>> {
     let mut w = json_writer(false, file).build::<_, arrow_json::writer::LineDelimited>(Vec::new());
     for b in batches {
-        w.write(as_text(b, true)?.as_ref())?;
+        w.write(as_text(b, Written::Json)?.as_ref())?;
     }
     w.finish()?;
     Ok(w.into_inner())
@@ -958,11 +1037,12 @@ enum Cells<'a> {
 }
 
 /// `b`'s rows as CSV lines, added to `out`, its names' line first where `header`: as arrow-csv writes them, but for an empty string,
-/// which is `""` as Postgres writes it (a NULL is nothing, so the two were one), and bytes (`csv_columns`).
+/// which is `""` as Postgres writes it (a NULL is nothing, so the two were one), bytes, and lists, structs and maps, which it
+/// refuses (`csv_columns`).
 pub fn csv_rows(b: &RecordBatch, delimiter: u8, header: bool, out: &mut Vec<u8>) -> Result<()> {
     use datafusion::arrow::array::{Array, AsArray};
     use datafusion::arrow::error::ArrowError;
-    let b = csv_columns(b)?;
+    let b = csv_columns(b, Written::Text)?;
     if let Some(c) = b.columns().iter().find(|c| c.data_type().is_nested()) {
         return Err(ArrowError::CsvError(format!("Nested type {} is not supported in CSV", c.data_type())).into()); // (arrow-csv's words, and so its SQLSTATE)
     }
@@ -1048,9 +1128,9 @@ fn csv_end(start: usize, out: &mut Vec<u8>) {
 
 /// `b` as a CSV writes it: a type's whose storage isn't its text as its text (`as_text`), and bytes as Postgres writes them, `\x00ff`
 /// (bare hex, Arrow's, was read back as the bytes of its letters).
-pub fn csv_columns(b: &RecordBatch) -> Result<std::borrow::Cow<'_, RecordBatch>> {
+pub fn csv_columns(b: &RecordBatch, to: Written) -> Result<std::borrow::Cow<'_, RecordBatch>> {
     use std::borrow::Cow;
-    let b = as_text(b, false)?;
+    let b = as_text(b, to)?;
     if !b.schema_ref().fields().iter().any(|f| is_bytes(f.data_type())) {
         return Ok(b);
     }
@@ -1089,7 +1169,7 @@ fn hex(c: &ArrayRef) -> Result<ArrayRef> {
 
 /// A Parquet file of the rows (intervals as text: `storable`).
 fn parquet(batches: &[RecordBatch]) -> Result<Vec<u8>> {
-    let batches = batches.iter().map(|b| storable(as_text(b, true)?.as_ref())).collect::<Result<Vec<_>>>()?; // (an INET's text; a FILE stays a struct)
+    let batches = batches.iter().map(|b| storable(as_text(b, Written::Parquet)?.as_ref())).collect::<Result<Vec<_>>>()?; // (an INET's text; a FILE stays a struct)
     let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
     let mut w = datafusion::parquet::arrow::ArrowWriter::try_new(Vec::new(), schema, None)?;
     for b in &batches {
@@ -1384,6 +1464,53 @@ pub fn ipc(batches: &[RecordBatch]) -> Result<Vec<u8>> {
     batches.iter().try_for_each(|b| w.write(&compact(b.clone())))?;
     w.finish()?;
     Ok(w.into_inner()?)
+}
+
+/// `b` in memory of its own, none of it shared with the arrays it came from.
+pub fn owned(b: &RecordBatch) -> Result<RecordBatch> {
+    let columns = b.columns().iter().map(|c| {
+        // (a dictionary's values and a view's strings are shared by the copy below: these go through Arrow's own stream)
+        if sent_type(c.data_type()) != *c.data_type() {
+            let alone = RecordBatch::try_from_iter([("c", c.clone())])?;
+            let back = read_ipc(&ipc(&[alone])?)?;
+            return Ok(back.first().expect("the batch written").column(0).clone());
+        }
+        let data = c.to_data();
+        let mut copy = datafusion::arrow::array::MutableArrayData::new(vec![&data], false, data.len());
+        copy.try_extend(0, 0, data.len())?;
+        Ok(datafusion::arrow::array::make_array(copy.freeze()))
+    });
+    let options = datafusion::arrow::array::RecordBatchOptions::new().with_row_count(Some(b.num_rows()));
+    Ok(RecordBatch::try_new_with_options(b.schema(), columns.collect::<Result<Vec<_>>>()?, &options)?)
+}
+
+/// What a request from the program a node is in brings beside its bytes (`library::Opened::ask`, `capi/src/handed.rs`, ADR-128).
+#[derive(Default)]
+pub struct Handed {
+    /// The rows of each table its JSON names (`"tables"`), in order, in the program's own memory.
+    pub tables: Vec<Vec<RecordBatch>>,
+    /// Its Arrow answer's batches are handed back as this writes each, where the answer goes in pieces (`HANDED`); none: it is an
+    /// Arrow stream, as HTTP's.
+    pub pieces: Option<fn(RecordBatch) -> Result<bytes::Bytes>>,
+}
+
+/// The content type of an answer whose body's pieces are batches, each the addresses of an `ArrowArray` and its `ArrowSchema`
+/// (`handed::piece`). No request names it: it is given only to one that came with `Handed::pieces`.
+pub const HANDED: &str = "application/vnd.pondra.arrow-c";
+
+/// `rows`, or one batch of none where there is no batch: a table sent with no rows keeps `schema`'s columns.
+pub fn with_columns(mut rows: Vec<RecordBatch>, schema: SchemaRef) -> Vec<RecordBatch> {
+    if rows.is_empty() {
+        rows.push(RecordBatch::new_empty(schema));
+    }
+    rows
+}
+
+/// A table sent as an Arrow IPC stream, its columns kept when it has no rows (`with_columns`).
+pub fn read_table(bytes: &[u8]) -> Result<Vec<RecordBatch>> {
+    let mut stream = datafusion::arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)?;
+    let rows = stream.by_ref().collect::<Result<Vec<_>, _>>()?;
+    Ok(with_columns(rows, stream.schema()))
 }
 
 /// An Arrow IPC stream's batches (none for no bytes).
@@ -2246,6 +2373,12 @@ mod tests {
         assert_eq!(concat_batches(&big.schema(), &cut).unwrap().num_rows(), 400_010);
         let apart = pieces([sample(10), sample(10).project(&[0]).unwrap()]);
         assert_eq!(apart.len(), 2, "batches of two schemas stay apart");
+        let handed = pieces_to(PIECE / 8, small.iter().cloned().chain([big.clone()]));
+        assert!(handed.len() > together.len() + cut.len() - 1 && handed.iter().all(|b| size(b) <= PIECE + PIECE / 8), "{} pieces", handed.len());
+        // (a batch read out of a bigger one is weighed by its own rows, not by the buffers it shares: a table asked for whole
+        // went in pieces of 200 rows)
+        let read = pieces((0..400_000).step_by(8_192).map(|at| big.slice(at, 8_192.min(400_000 - at))));
+        assert!(read.len() <= cut.len() + 1, "{} pieces, where the batch itself makes {}", read.len(), cut.len());
     }
 
     /// 12-22 hunt F1: a string view's slice size is its 16 bytes, whatever it points to: a shuffle's bucket of 8,192
@@ -2480,5 +2613,50 @@ mod tests {
         assert_eq!(s.column(0).data_type(), &storable_type(&original_type));
         assert_ne!(s.column(0).data_type(), &original_type);
         assert_eq!(cast(s.column(0), &original_type).unwrap().to_data(), b.column(0).to_data());
+    }
+
+    /// A copy names none of the memory it was made from, at any depth and in any layout (a dictionary's values, a view's strings),
+    /// and is the same batch: its types, NULLs and rows, a slice's too.
+    #[test]
+    fn a_copy_shares_no_memory_with_what_it_was_made_from() {
+        use datafusion::arrow::array::{Array, ArrayData, DictionaryArray, ListArray, StructArray};
+        use datafusion::arrow::datatypes::Int32Type;
+        fn starts(d: &ArrayData) -> Vec<usize> {
+            let own = d.buffers().iter().chain(d.nulls().map(|n| n.buffer())).filter(|b| !b.is_empty()).map(|b| b.as_ptr() as usize);
+            own.chain(d.child_data().iter().flat_map(starts)).collect()
+        }
+        let long = "a string too long to be in its view";
+        let words: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::from_iter([Some("p"), None, Some("q"), Some("p")]));
+        let lists = ListArray::from_iter_primitive::<Int32Type, _, _>([Some(vec![Some(1), None]), None, Some(vec![]), Some(vec![Some(4)])]);
+        let b = RecordBatch::try_from_iter([
+            ("n", Arc::new(Int64Array::from(vec![Some(1), None, Some(3), Some(4)])) as ArrayRef),
+            ("flag", Arc::new(BooleanArray::from(vec![Some(true), None, Some(false), Some(true)]))),
+            ("text", Arc::new(StringArray::from(vec![Some("a"), None, Some(long), Some("")]))),
+            ("view", Arc::new(StringViewArray::from(vec![Some("a"), None, Some(long), Some("")]))),
+            ("list", Arc::new(lists)),
+            ("row", Arc::new(StructArray::from(vec![(Arc::new(Field::new("word", words.data_type().clone(), true)), words.clone())]))),
+            ("word", words),
+        ])
+        .unwrap();
+        for b in [b.clone(), b.slice(1, 2), b.slice(4, 0), b.project(&[]).unwrap()] {
+            let copy = owned(&b).unwrap();
+            assert_eq!((copy.schema(), copy.num_rows()), (b.schema(), b.num_rows()));
+            for (one, other) in copy.columns().iter().zip(b.columns()) {
+                assert_eq!(one, other);
+                let theirs = starts(&other.to_data());
+                assert!(starts(&one.to_data()).iter().all(|at| !theirs.contains(at)), "{}", other.data_type());
+            }
+        }
+    }
+
+    /// A table sent with no rows is one of its columns, not of none.
+    #[test]
+    fn a_table_of_no_rows_keeps_its_columns() {
+        let b = RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef)]).unwrap();
+        let mut none = vec![];
+        datafusion::arrow::ipc::writer::StreamWriter::try_new(&mut none, &b.schema()).unwrap().finish().unwrap();
+        let read = read_table(&none).unwrap();
+        assert_eq!(read.iter().map(|b| (b.schema(), b.num_rows())).collect::<Vec<_>>(), [(b.schema(), 0)]);
+        assert_eq!(read_table(&ipc(&[b.clone()]).unwrap()).unwrap(), [b]);
     }
 }

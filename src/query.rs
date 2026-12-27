@@ -54,12 +54,13 @@ pub async fn tail(lake: &Lake, table: &str, after: u64, upto: Option<u64>, ord: 
 /// `tail`'s rows in (after, upto], when all of them are in the log: None where a file commit (a bulk write's) put some there, whose
 /// files aren't read.
 pub(crate) async fn tail_unfiled(lake: &Lake, table: &str, after: u64, upto: u64) -> Result<Option<Vec<RecordBatch>>> {
-    let listed = listed(lake, table, after, Some(upto), true).await?;
+    let meta = lake.cat.meta(&table_key(table)).await?;
+    let listed = listed(lake, table, meta.as_deref(), after, Some(upto), true).await?;
     if listed.segs.iter().any(|(_, seg)| seg.files.contains_key(table)) {
         return Ok(None);
     }
     let rows = segments_read(lake, table, &listed, false, false, false, false, None).await?.into_iter().flat_map(|(_, rows)| rows).collect();
-    logical(listed.meta.as_deref(), rows).map(Some)
+    logical(meta.as_deref(), rows).map(Some)
 }
 
 /// `rows` of table `m` under the names SQL knows their columns by.
@@ -131,8 +132,8 @@ impl Reading<'_> {
 /// Small commits' rows come `JOINED` at a time, as each batch costs its writer the same, however few its rows. The queries' tail
 /// keeps none of them, as the fold's commit lets the range go.
 pub(crate) async fn tail_stream<'a>(lake: &'a Lake, table: &'a str, after: u64, upto: u64) -> Result<BoxStream<'a, datafusion::error::Result<RecordBatch>>> {
-    let Listed { segs, meta, .. } = listed(lake, table, after, Some(upto), false).await?;
-    let meta = meta.with_context(|| format!("no table {table}"))?;
+    let meta = lake.cat.meta(&table_key(table)).await?.with_context(|| format!("no table {table}"))?;
+    let Listed { segs, .. } = listed(lake, table, Some(&meta), after, Some(upto), false).await?;
     let schema = crate::sys::with_sys(&meta).reading().schema()?;
     let (mut reads, mut all) = (vec![], 0); // (a segment whole, or a piece of it, and whether that is its part's first)
     for (n, seg) in segs {
@@ -208,19 +209,20 @@ fn tail_segments<'a>(lake: &'a Lake, table: &'a str, after: u64, upto: Option<u6
 /// `tail_segments`' body, as its box polls it.
 #[allow(clippy::too_many_arguments)]
 async fn tail_segments_body(lake: &Lake, table: &str, after: u64, upto: Option<u64>, ord: bool, sys: bool, filed: bool, by: bool) -> Result<(Vec<(u64, Vec<RecordBatch>)>, u64)> {
-    let listed = listed(lake, table, after, upto, filed).await?;
+    let meta = lake.cat.meta(&table_key(table)).await?;
+    let listed = listed(lake, table, meta.as_deref(), after, upto, filed).await?;
     Ok((segments_read(lake, table, &listed, ord, sys, filed, by, None).await?, listed.seen))
 }
 
 /// The log's segments with rows of a table, before any row is read: by number, oldest first, the newest segment the look
-/// saw (`tail_segments`), and the table's entry.
-struct Listed {
+/// saw (`tail_segments`), and the entry they are read as.
+struct Listed<'a> {
     segs: Vec<(u64, Arc<crate::store::Segment>)>,
     seen: u64,
-    meta: Option<Arc<TableMeta>>,
+    meta: Option<&'a TableMeta>,
 }
 
-impl Listed {
+impl Listed<'_> {
     /// The least memory its log rows of `table` take in `s`'s columns, a string or a list its place (16 bytes) alone; or
     /// `a_row` bytes each, where they were found to take more (`Tail::a_row`).
     fn bytes(&self, table: &str, s: &Schema, a_row: usize) -> usize {
@@ -230,11 +232,11 @@ impl Listed {
     }
 }
 
-/// `table`'s segments after `after` up to `upto`, the ones of its file commits too with `filed`.
-async fn listed(lake: &Lake, table: &str, after: u64, upto: Option<u64>, filed: bool) -> Result<Listed> {
+/// `table`'s segments after `after` up to `upto`, the ones of its file commits too with `filed`. `meta`: the entry its reader has of it,
+/// never one looked up here, as the name may be another table's by now (`stands`).
+async fn listed<'a>(lake: &Lake, table: &str, meta: Option<&'a TableMeta>, after: u64, upto: Option<u64>, filed: bool) -> Result<Listed<'a>> {
     let end = upto.map_or("s0".to_string(), |u| seg_key(u + 1)); // "s0" sorts right after every "s/…"
-    let meta = lake.cat.meta(&table_key(table)).await?;
-    let after = after.max(meta.as_ref().map_or(0, |m| m.begins())); // (the log before it was made is another table's)
+    let after = after.max(meta.map_or(0, |m| m.begins())); // (the log before it was made is another table's)
     let (mut segs, mut seen) = (vec![], after);
     for (key, seg) in lake.cat.segments_naming(table, after, &end).await? {
         let n = key[2..].parse::<u64>()?;
@@ -248,7 +250,7 @@ async fn listed(lake: &Lake, table: &str, after: u64, upto: Option<u64>, filed: 
 
 /// The rows of `listed`'s segments, each one's in the order of the log (`tail_segments`). With `only`, in its columns alone.
 #[allow(clippy::too_many_arguments)]
-async fn segments_read(lake: &Lake, table: &str, listed: &Listed, ord: bool, sys: bool, filed: bool, by: bool, only: Option<&SchemaRef>) -> Result<Vec<(u64, Vec<RecordBatch>)>> {
+async fn segments_read(lake: &Lake, table: &str, listed: &Listed<'_>, ord: bool, sys: bool, filed: bool, by: bool, only: Option<&SchemaRef>) -> Result<Vec<(u64, Vec<RecordBatch>)>> {
     let segs = &listed.segs;
     let logged = lake.segments_rows(&segs.iter().map(|(n, seg)| (*n, seg.as_ref())).collect::<Vec<_>>(), table, only).await?;
     let mut fetched: Vec<Vec<(RecordBatch, bool)>> = logged.iter().map(|rows| rows.iter().map(|b| (b.clone(), true)).collect()).collect();
@@ -260,7 +262,7 @@ async fn segments_read(lake: &Lake, table: &str, listed: &Listed, ord: bool, sys
         fetched.iter_mut().zip(files).for_each(|(rows, more)| rows.extend(more.into_iter().map(|b| (b, false))));
     }
     // (a merge table's markers too: `TableMeta::reading`)
-    let target = match (only, &listed.meta) {
+    let target = match (only, listed.meta) {
         (Some(only), _) => Some(only.clone()),
         (None, Some(m)) if sys => Some(crate::sys::with_sys(m).reading().schema()?),
         (None, Some(m)) => Some(m.reading().schema()?),
@@ -573,7 +575,7 @@ pub(crate) fn log_form(meta: &TableMeta) -> Result<(SchemaRef, bool, bool)> {
 
 /// A keyed table's log rows past its files up to segment `upto`, oldest first, as its queries read them (`sources_body`):
 /// the batches of the tail the node keeps of it, read as far as `upto` and kept on, each with its columns' ranges.
-/// None: they are more than the node keeps whole, which a plan reads by column (`tail_bounded`).
+/// None: they are more than the node keeps whole, which a plan reads by column (`tail_bounded`), or the name is another table's by now.
 pub(crate) async fn log_rows(lake: &Lake, meta: &TableMeta, name: &str, upto: u64) -> Result<Option<Vec<(RecordBatch, Option<Lazy>)>>> {
     if upto <= meta.tiered {
         return Ok(Some(vec![]));
@@ -587,7 +589,7 @@ pub(crate) async fn log_rows(lake: &Lake, meta: &TableMeta, name: &str, upto: u6
     };
     let (through, bytes) = kept.as_ref().map_or((meta.tiered, 0), |t| (t.through, t.bytes));
     if through < upto {
-        let new = listed(lake, name, through, Some(upto), false).await?;
+        let new = listed(lake, name, Some(meta), through, Some(upto), false).await?;
         if bytes + new.bytes(name, &form, 0) > most {
             return Ok(None);
         }
@@ -596,11 +598,14 @@ pub(crate) async fn log_rows(lake: &Lake, meta: &TableMeta, name: &str, upto: u6
             return Ok(Some(rows.into_iter().zip(bounds).collect()));
         }
     }
-    let read = tail_bounded(lake, name, meta.tiered, Some(upto), keyed, sys, &form, None).await?;
+    let read = match tail_bounded(lake, name, meta, Some(upto), keyed, sys, &form, None, false).await {
+        Err(e) if crate::codes::of(&e) == "40001" => return Ok(None),
+        read => read?,
+    };
     Ok(Some(read.map(|(rows, bounds, _)| rows.into_iter().zip(bounds).collect()).unwrap_or_default()))
 }
 
-/// A table's log rows after `after` up to segment `upto` (None: as far as this node's view goes), as its queries read
+/// A table's log rows past its files up to segment `upto` (None: as far as this node's view goes), as its queries read
 /// them, through the table's kept `Tail`, with each whole batch's lazy bounds (`kept_by_bounds`) and the tail they are of
 /// (`LogRows`); none when there are none.
 /// `asked`: the columns of `s` the read takes. Rows past what the node keeps whole (`TAILS`) are read, and kept, in those
@@ -611,8 +616,11 @@ pub(crate) async fn log_rows(lake: &Lake, meta: &TableMeta, name: &str, upto: u6
 /// guess (a string's bytes are not in it), so rows read whole may be past that room: the columns asked are then kept as such a
 /// tail (`Tail::narrow`), with what a row took, and the next read goes on from it. They were not kept at all, and every query
 /// of a table with 1.4 to 1.7 million line items in the log read them again.
+/// `stood`: `meta` is known to have the name as of `upto` (`stands`, or a table set aside, whose end is `upto`). Else it is asked once the
+/// log is read, and refused where another table has it. (Not where a kept tail has every row: who read it into there asked.)
 #[allow(clippy::too_many_arguments)]
-async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, keyed: bool, sys: bool, s: &SchemaRef, asked: Option<&[usize]>) -> Result<Option<(Vec<RecordBatch>, Vec<Option<Lazy>>, Arc<Tail>)>> {
+async fn tail_bounded(lake: &Lake, table: &str, meta: &TableMeta, upto: Option<u64>, keyed: bool, sys: bool, s: &SchemaRef, asked: Option<&[usize]>, stood: bool) -> Result<Option<(Vec<RecordBatch>, Vec<Option<Lazy>>, Arc<Tail>)>> {
+    let after = meta.tiered;
     if upto.is_some_and(|u| u <= after) {
         return Ok(None); // (a slice of a spread query that reads no log)
     }
@@ -644,7 +652,10 @@ async fn tail_bounded(lake: &Lake, table: &str, after: u64, upto: Option<u64>, k
             }
         }
         let mut t = kept.map_or_else(|| Tail { of: (after, form), through: after, a_row, ..Default::default() }, |t| t.as_ref().clone());
-        let listed = listed(lake, table, t.through, upto, false).await?;
+        let listed = listed(lake, table, Some(meta), t.through, upto, false).await?;
+        if !stood {
+            same(lake, table, meta, lake.cat.meta(&table_key(table)).await?.as_deref())?;
+        }
         if let Some((_, n)) = narrow.as_ref().filter(|_| !only && t.bytes + listed.bytes(table, &s, a_row) > most) {
             (s, only) = (n.clone(), true);
             continue;
@@ -748,9 +759,47 @@ impl crate::lake_state::LakeState for TailsCell {
 /// This lake's tables' tails as queries read them (`Tails`).
 pub fn tails_of(lake: &Lake) -> Arc<TailsCell> { lake.state::<TailsCell>().expect("the engine keeps a lake's tails (`engine::ENGINE`)") }
 
-/// All rows of a table (files ∪ tail up to `upto`); upsert tables carry `_ord` (0 for files).
-pub async fn raw(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<DataFrame> {
-    let (tail, files) = sources(lake, ctx, name, meta, upto, scope).await?;
+/// Table `name`'s `$deleted` as a statement reads it that found the table's entry `meta`: None, no row of it changed. **The one place a read
+/// asks the catalog by name after its table's entry is read**: asked as the statement is planned, once the end of the log it reads is
+/// fixed, and kept with the plan (`Pruned::deleted`), as by the scan the name may be another table's, whose `$deleted` holds none of
+/// this one's old rows and whose log starts later. The name is `meta`'s still, so up to that end every row of the log under it is
+/// too; where it isn't, the statement is refused, and planned again (`session_reading`).
+/// (A change makes `{t}$deleted` in or before its commit, so an entry that says it has none now says no row up to the end is a
+/// change's. An entry read before a table's first UPDATE, its log read past it, kept both versions of the row: `harness.py attached`.)
+pub(crate) async fn stands(lake: &Lake, name: &str, meta: &TableMeta) -> Result<Option<Arc<TableMeta>>> {
+    if !meta.key.is_empty() || meta.ext.is_some() {
+        return Ok(None); // (a keyed table's log is read as it is planned, and asks then: `tail_bounded`; files outside the lake have none)
+    }
+    let key = table_key(name);
+    if !meta.changed {
+        let now = lake.cat.meta(&key).await?;
+        same(lake, name, meta, now.as_deref())?;
+        if !now.is_some_and(|m| m.changed) {
+            return Ok(None);
+        }
+    }
+    let keys = [key, table_key(&crate::sys::deleted(name))]; // (both of one commit)
+    let (got, _) = lake.cat.get_many(&keys).await?;
+    let entry = |i: usize| got[i].as_ref().map(|raw| lake.cat.parsed(&keys[i], raw)).transpose();
+    same(lake, name, meta, entry(0)?.as_deref())?;
+    entry(1)
+}
+
+/// Refuses a read of `meta`, found under `name`, where `now`, the entry there by now, is another table's (`Itself`). A table this
+/// session's transaction made or renamed is its own: nobody else's entry says what it is.
+fn same(lake: &Lake, name: &str, meta: &TableMeta, now: Option<&TableMeta>) -> Result<()> {
+    match now.is_some_and(|now| now.itself(name) == meta.itself(name)) || crate::txn::own_in(lake, name).is_some() {
+        true => Ok(()),
+        false => Err(gone_since(name)),
+    }
+}
+
+/// What a read of table `name` is refused with where it was replaced, dropped or renamed as it was planned.
+pub(crate) fn gone_since(name: &str) -> anyhow::Error { crate::codes::coded("40001", format!("{name} changed while the statement read it: run it again")) }
+
+/// All rows of a table (files ∪ tail up to `upto`); upsert tables carry `_ord` (0 for files). `stood`: `tail_bounded`'s.
+pub async fn raw(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, stood: bool, scope: &crate::rights::Scope) -> Result<DataFrame> {
+    let (tail, files) = sources(lake, ctx, name, meta, upto, stood, scope).await?;
     Ok(match tail.into_iter().chain(files).reduce(|a, b| a.union(b).expect("same schema")) {
         Some(df) => df,
         None => empty(ctx, meta)?,
@@ -764,25 +813,25 @@ pub async fn raw(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta
 /// with none waiting the table reads as if it never changed.
 /// `at`: the commit the whole query reads as of, up to which `{t}$deleted` is read — a slice of a
 /// spread query may read none of the table's log itself (`upto` 0), but its files hold rows
-/// changed since.
-async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, at: Option<u64>, kept: Option<&Arc<TableMeta>>, scope: &crate::rights::Scope) -> Result<DataFrame> {
+/// changed since. `deleted`: its `{t}$deleted`, as it was planned (`stands`).
+async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, at: Option<u64>, deleted: &TableMeta, scope: &crate::rights::Scope) -> Result<DataFrame> {
     use crate::sys::with_sys;
     use crate::text::{ROW_ID, VERSION};
     let upto = upto.or(Some(lake.visible()));
     let at = at.or(upto); // (as of one commit: a change writes both. `at.or` of the `upto` given, None,
     // read every old row while the table's own were read to `visible`: a reader whose view is behind
     // its catalog's entries lost a changed row, `harness.py attached`)
-    let dead = dead(lake, ctx, name, meta, at, kept, scope).await?;
+    let dead = dead(lake, ctx, name, meta, at, deleted, scope).await?;
     if dead.is_empty() {
-        return raw(lake, ctx, name, meta, upto, scope).await;
+        return raw(lake, ctx, name, meta, upto, true, scope).await;
     }
     let (touched, clean): (Vec<DataFile>, Vec<DataFile>) = meta.files.iter().cloned().partition(|f| crate::sys::holds(&dead, f));
     let meta = with_sys(meta);
     let clean = match clean.is_empty() {
         true => None, // (not a read of no rows: a union with one knows nothing of its columns)
-        false => Some(raw(lake, ctx, name, &{ let mut entry = meta.clone(); entry.files = clean; entry }, Some(meta.tiered), scope).await?), // (the log goes with the touched files)
+        false => Some(raw(lake, ctx, name, &{ let mut entry = meta.clone(); entry.files = clean; entry }, Some(meta.tiered), true, scope).await?), // (the log goes with the touched files)
     };
-    let touched = raw(lake, ctx, name, &{ let mut entry = meta; entry.files = touched; entry }, upto, scope).await?;
+    let touched = raw(lake, ctx, name, &{ let mut entry = meta; entry.files = touched; entry }, upto, true, scope).await?;
     let (ids, versions): (Vec<i64>, Vec<i64>) = dead.into_iter().unzip();
     let s = Arc::new(Schema::new(vec![Field::new("__id", DataType::Int64, false), Field::new("__v", DataType::Int64, false)]));
     let gone = ctx.read_batch(RecordBatch::try_new(s, vec![Arc::new(Int64Array::from(ids)), Arc::new(Int64Array::from(versions))])?)?;
@@ -794,24 +843,20 @@ async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta
 }
 
 /// A changed table's old rows (`_row_id`, `_version`), sorted, from the changes after its last
-/// purge up to commit `at` (`{t}$deleted`'s files may be newer than the query's snapshot). `kept`: the `{t}$deleted` kept with
-/// a table set aside (`aside_view`), in place of the catalog's.
-async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, at: Option<u64>, kept: Option<&Arc<TableMeta>>, scope: &crate::rights::Scope) -> Result<Vec<(i64, i64)>> {
+/// purge up to commit `at` (`{t}$deleted`'s files may be newer than the query's snapshot).
+async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, at: Option<u64>, deleted: &TableMeta, scope: &crate::rights::Scope) -> Result<Vec<(i64, i64)>> {
     use crate::sys::with_sys;
     use crate::text::{ROW_ID, VERSION};
     use datafusion::arrow::array::AsArray;
-    let deleted = crate::sys::deleted(name);
-    let dmeta = match kept {
-        Some(d) => Some(d.clone()),
-        None => lake.cat.meta(&table_key(&deleted)).await?,
-    };
-    let Some(dmeta) = dmeta.filter(|d| d.columns().next().is_some()) else { return Ok(vec![]) }; // (an empty one: none kept)
+    if deleted.columns().next().is_none() {
+        return Ok(vec![]); // (an empty one: none kept)
+    }
     let within = col(VERSION).gt(lit(meta.purged() as i64)).and(col(VERSION).lt_eq(lit(at.unwrap_or(u64::MAX >> 1) as i64)));
-    let dmeta = with_sys(&dmeta);
+    let dmeta = with_sys(deleted);
     let files = crate::manifest::pruned(lake, &dmeta, None, &[within.clone()], &dmeta.schema()?).await?;
     let dmeta = { let mut entry = dmeta; entry.files = files; entry.sealed = None; entry };
     let mut out = vec![];
-    for b in raw(lake, ctx, &deleted, &dmeta, at, scope).await?.filter(within)?.select(vec![col(ROW_ID), col("_old_version")])?.collect().await? {
+    for b in raw(lake, ctx, &crate::sys::deleted(name), &dmeta, at, true, scope).await?.filter(within)?.select(vec![col(ROW_ID), col("_old_version")])?.collect().await? {
         let (ids, versions) = (b.column(0).as_primitive::<datafusion::arrow::datatypes::Int64Type>(), b.column(1).as_primitive::<datafusion::arrow::datatypes::Int64Type>());
         out.extend(ids.iter().zip(versions.iter()).filter_map(|(i, v)| Some((i?, v?))));
     }
@@ -822,14 +867,14 @@ async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, a
 /// A table's rows as separate reads: the log tail up to `upto` (if any rows), and the files.
 /// Upsert tables get one read per generation of files, newest first, and `_ord` on every row: a
 /// newer file's rows above an older one's, and log rows (`log::ord`) above both.
-/// Other tables read all their files as one (merge tables combine rows in any order).
+/// Other tables read all their files as one (merge tables combine rows in any order). `stood`: `tail_bounded`'s.
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
-pub fn sources<'a>(lake: &'a Lake, ctx: &'a SessionContext, name: &'a str, meta: &'a TableMeta, upto: Option<u64>, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<(Option<DataFrame>, Vec<DataFrame>)>> {
-    Box::pin(sources_body(lake, ctx, name, meta, upto, scope))
+pub fn sources<'a>(lake: &'a Lake, ctx: &'a SessionContext, name: &'a str, meta: &'a TableMeta, upto: Option<u64>, stood: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<(Option<DataFrame>, Vec<DataFrame>)>> {
+    Box::pin(sources_body(lake, ctx, name, meta, upto, stood, scope))
 }
 
 /// `sources`'s body, as its box polls it.
-async fn sources_body(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<(Option<DataFrame>, Vec<DataFrame>)> {
+async fn sources_body(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, stood: bool, scope: &crate::rights::Scope) -> Result<(Option<DataFrame>, Vec<DataFrame>)> {
     if let Some(spec) = &meta.ext {
         let files = meta.files.iter().collect::<Vec<_>>(); // (files outside the lake: no log, no hot columns)
         return Ok((None, if files.is_empty() { vec![] } else { vec![crate::ext::read(lake, ctx, &files, &meta.read_schema()?, spec, meta.outside.as_ref(), scope).await?] }));
@@ -849,16 +894,16 @@ async fn sources_body(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Tabl
         let df = read_files(lake, ctx, meta.files.iter().collect(), meta, &schema).await?;
         files.push(if keyed { df.with_column("_ord", lit(0u64))? } else { df });
     }
-    let Some((batches, _, tail)) = whole_log(lake, name, meta, upto).await? else { return Ok((None, files)) };
+    let Some((batches, _, tail)) = whole_log(lake, name, meta, upto, stood).await? else { return Ok((None, files)) };
     debug_assert!(tail.pieces.is_empty(), "a whole read of the log has no pieces (`only` is not set)");
     Ok((Some(ctx.read_table(Arc::new(LogRows { schema: batches[0].schema(), batches, tail, known: known_in(ctx) }))?), files))
 }
 
 /// A table's rows in the log past its files, up to segment `upto`, in all of its columns, a keyed table's with `_ord`
 /// (`tail_bounded`); None: there are none. (Its own schema, so every batch agrees; with the system columns where `meta` has them.)
-pub(crate) async fn whole_log(lake: &Lake, name: &str, meta: &TableMeta, upto: Option<u64>) -> Result<Option<(Vec<RecordBatch>, Vec<Option<Lazy>>, Arc<Tail>)>> {
+pub(crate) async fn whole_log(lake: &Lake, name: &str, meta: &TableMeta, upto: Option<u64>, stood: bool) -> Result<Option<(Vec<RecordBatch>, Vec<Option<Lazy>>, Arc<Tail>)>> {
     let (form, keyed, sys) = log_form(meta)?;
-    tail_bounded(lake, name, meta.tiered, upto, keyed, sys, &form, None).await
+    tail_bounded(lake, name, meta, upto, keyed, sys, &form, None, stood).await
 }
 
 /// Parquet files as one read: through the hot columns (`hot.rs`) when they're on, which read a
@@ -894,7 +939,7 @@ async fn plain_scan(lake: &Lake, state: &dyn datafusion::catalog::Session, name:
     let mut parts: Vec<Arc<dyn datafusion::physical_plan::ExecutionPlan>> = vec![];
     let asked = projection.map(|p| (0..schema.fields().len()).filter(|i| p.contains(i) || (p.is_empty() && *i == 0)).collect::<Vec<_>>());
     let mut log = vec![]; // (a tail read by column: its pieces, held beside the files)
-    if let Some((rows, bounds, tail)) = tail_bounded(lake, name, meta.tiered, upto, false, sys, &schema, asked.as_deref()).await? {
+    if let Some((rows, bounds, tail)) = tail_bounded(lake, name, meta, upto, false, sys, &schema, asked.as_deref(), true).await? {
         // (the table's columns, or those asked alone; a tail of pieces alone has no rows to name them)
         let held = rows.first().map_or_else(|| Arc::new(Schema::new(tail.of.1 .2.clone())), |b| b.schema());
         let batches = kept_by_bounds(rows, &bounds, filters, &held);
@@ -974,6 +1019,14 @@ pub fn files_once<'a>(lake: &'a Lake, ctx: &'a SessionContext, files: &'a [&'a D
 
 /// `files_once`'s body, as its box polls it.
 async fn files_once_body(lake: &Lake, ctx: &SessionContext, files: &[&DataFile], meta: &TableMeta, schema: &SchemaRef) -> Result<DataFrame> {
+    let stores = crate::scan::by_store(|p| lake.full(p), files);
+    if stores.len() > 1 {
+        let mut parts = vec![];
+        for files in &stores {
+            parts.push(files_once(lake, ctx, files, meta, schema).await?);
+        }
+        return union_all(parts);
+    }
     let (adopted, own): (Vec<&DataFile>, Vec<&DataFile>) = files.iter().copied().partition(|f| f.lineage.is_some());
     // (a keyed table's positions are the older versions its newer files hold: what others read; its own reads take the newest anyway)
     let (deleted, own): (Vec<&DataFile>, Vec<&DataFile>) = own.into_iter().partition(|f| !f.deletes.is_empty() && meta.key.is_empty());
@@ -1031,7 +1084,7 @@ async fn upsert_view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Table
         let rows = crate::newest::Newest::of(lake, name, meta, facts, upto).await?;
         return Ok(live_frame(meta, ctx.read_table(Arc::new(rows))?)?.into_view());
     }
-    let (tail, files) = sources(lake, ctx, name, meta, upto, scope).await?;
+    let (tail, files) = sources(lake, ctx, name, meta, upto, false, scope).await?;
     match newest_rows(lake, meta, tail, files).await? {
         Some(rows) => Ok(rows.into_view()),
         None => Ok(Arc::new(MemTable::try_new(meta.read_schema()?, vec![vec![]])?)),
@@ -1106,13 +1159,29 @@ fn live_frame(meta: &TableMeta, df: DataFrame) -> Result<DataFrame> {
 /// names, through the projection: min/max pruning works as before.) A keyed table's `_deleted`
 /// is left out too, unless the query names it (`deleted`): reads leave deleted rows out anyway,
 /// so `SELECT *` shows the table's own columns.
-pub fn named(provider: Arc<dyn TableProvider>, meta: &TableMeta, deleted: bool) -> Result<Arc<dyn TableProvider>> {
+pub fn named(provider: Arc<dyn TableProvider>, meta: &TableMeta, deleted: bool) -> Result<Arc<dyn TableProvider>> { Ok(Arc::new(named_table(provider, meta, deleted)?)) }
+
+/// `named`, as the read of every row the table has now, which says its FOREIGN KEYs (`links_of`).
+fn named_whole(provider: Arc<dyn TableProvider>, meta: &TableMeta, deleted: bool) -> Result<Arc<dyn TableProvider>> {
+    let mut table = named_table(provider, meta, deleted)?;
+    let schema = table.schema();
+    // (one whose rows from before it may break it says nothing of them)
+    let links = meta.links().filter(|c| c.is_held_link() && !c.held.unproven).filter_map(|c| {
+        let (parent, keys) = c.references.clone()?;
+        let columns = c.columns.iter().map(|s| schema.index_of(meta.name_of(s)).ok()).collect::<Option<Vec<_>>>()?;
+        Some(crate::linked::Link { columns, parent, keys })
+    });
+    table.links = (!deleted).then(|| links.collect());
+    Ok(Arc::new(table))
+}
+
+fn named_table(provider: Arc<dyn TableProvider>, meta: &TableMeta, deleted: bool) -> Result<Table> {
     let hide = !deleted && !meta.key.is_empty() && meta.columns().any(|(c, _)| c == "_deleted");
     // (a view that finishes its answers reads under its query's names already: `finish.rs`, and a
     // view's table is never renamed or dropped a column of)
     let relabeled = meta.relabeled(); // (a column SQL reads as another type than its files hold: `Col::sql_type`)
     if (!meta.mapped() && !hide && !meta.moved() && !relabeled) || meta.finish.is_some() {
-        return Ok(Arc::new(Table(provider, None)));
+        return Ok(Table { read: provider, key: None, links: None });
     }
     // (planned by itself, not as a frame of a session: each holds a copy of the session's whole state, for every table a statement names)
     let plan = datafusion::logical_expr::LogicalPlanBuilder::scan(datafusion::logical_expr::UNNAMED_TABLE, datafusion::datasource::provider_as_source(provider), None)?.build()?;
@@ -1122,7 +1191,7 @@ pub fn named(provider: Arc<dyn TableProvider>, meta: &TableMeta, deleted: bool) 
     let plan = if meta.moved() { crate::answer::reordered(plan, &meta.sql_order())? } else { plan }; // (a column moved: SQL's order)
     // (its key as SQL names it, which each row it reads has alone)
     let key = (meta.merge.is_empty() && !meta.key.is_empty()).then(|| meta.key.iter().map(|k| plan.schema().index_of_column_by_name(None, meta.name_of(k))).collect::<Option<Vec<_>>>()).flatten();
-    Ok(Arc::new(Table(Arc::new(datafusion::catalog::view::ViewTable::new(plan, None)), key)))
+    Ok(Table { read: Arc::new(datafusion::catalog::view::ViewTable::new(plan, None)), key, links: None })
 }
 
 /// `name` as `scope` may read it (the session's: `session_for`): as it is for a token or a superuser; for a user
@@ -1196,6 +1265,18 @@ struct Guarded {
     shown: bool,
     asked: Arc<str>,
     rows: Option<crate::row_scan::Rows>, // (its grant's filter on its rows: step 6 piece 5b, `row_scan`)
+}
+
+/// What the source of a scan's rows is to the statement's planning (`kept_plans`): its kind, and whether a grant filters its
+/// rows, which decides the filters it takes (`Guarded`). None for one whose asker may not read each of its columns, or which is
+/// neither a lake's table nor what one is read by.
+pub(crate) fn planned_as(p: &dyn TableProvider) -> Option<(std::any::TypeId, bool)> {
+    let of = |p: &dyn TableProvider| (p as &dyn std::any::Any).type_id();
+    match p.downcast_ref::<Guarded>() {
+        Some(g) if g.why.is_none() && !g.shown && g.columns == Some(None) => Some((of(g.inner.as_ref()), g.rows.is_some())),
+        Some(_) => None,
+        None => Some((of(p), false)),
+    }
 }
 
 /// The table `scan` reads, where its asker may read only some of its columns, or none: what `told_of` asks. None: every column.
@@ -1405,31 +1486,45 @@ fn empties(rule: &str, plan: &datafusion::logical_expr::LogicalPlan) -> bool {
 
 /// A lake's table as clients list it (`information_schema.tables`, the shell's `.tables`, the
 /// console): a `BASE TABLE`, though it is planned as the query over its files and log it is (every
-/// call is `inner`'s, its plan included), with the places of its key's columns (`key_of`).
+/// call is `read`'s, its plan included), with the places of its key's columns (`key_of`) and its FOREIGN KEYs (`links_of`).
 #[derive(Debug)]
-pub struct Table(pub Arc<dyn TableProvider>, Option<Vec<usize>>);
+pub struct Table {
+    pub read: Arc<dyn TableProvider>,
+    key: Option<Vec<usize>>,
+    links: Option<Vec<crate::linked::Link>>,
+}
 
 /// The places of the columns of a lake's table that tell its rows apart, its key, under the wrapper a session may put around it.
 pub(crate) fn key_of(p: &dyn TableProvider) -> Option<Vec<usize>> {
     match p.downcast_ref::<Guarded>() {
         Some(g) => key_of(g.inner.as_ref()),
-        None => p.downcast_ref::<Table>()?.1.clone(),
+        None => p.downcast_ref::<Table>()?.key.clone(),
+    }
+}
+
+/// The FOREIGN KEYs Pondra enforces of a lake's table whose every row `p` reads, as the catalog has it now; None where it may read
+/// fewer (a grant's filter on its rows), or others (a transaction's own, another version's).
+pub(crate) fn links_of(p: &dyn TableProvider) -> Option<&[crate::linked::Link]> {
+    match p.downcast_ref::<Guarded>() {
+        Some(g) if g.rows.is_some() || g.why.is_some() => None,
+        Some(g) => links_of(g.inner.as_ref()),
+        None => p.downcast_ref::<Table>()?.links.as_deref(),
     }
 }
 
 #[async_trait::async_trait]
 impl TableProvider for Table {
-    fn schema(&self) -> SchemaRef { self.0.schema() }
+    fn schema(&self) -> SchemaRef { self.read.schema() }
     fn table_type(&self) -> datafusion::datasource::TableType { datafusion::datasource::TableType::Base }
-    fn constraints(&self) -> Option<&datafusion::common::Constraints> { self.0.constraints() }
-    fn get_logical_plan(&self) -> Option<std::borrow::Cow<'_, datafusion::logical_expr::LogicalPlan>> { self.0.get_logical_plan() }
-    fn get_column_default(&self, column: &str) -> Option<&Expr> { self.0.get_column_default(column) }
-    fn statistics(&self) -> Option<datafusion::common::Statistics> { self.0.statistics() }
+    fn constraints(&self) -> Option<&datafusion::common::Constraints> { self.read.constraints() }
+    fn get_logical_plan(&self) -> Option<std::borrow::Cow<'_, datafusion::logical_expr::LogicalPlan>> { self.read.get_logical_plan() }
+    fn get_column_default(&self, column: &str) -> Option<&Expr> { self.read.get_column_default(column) }
+    fn statistics(&self) -> Option<datafusion::common::Statistics> { self.read.statistics() }
     fn supports_filters_pushdown(&self, filters: &[&Expr]) -> datafusion::error::Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
-        self.0.supports_filters_pushdown(filters)
+        self.read.supports_filters_pushdown(filters)
     }
     async fn scan(&self, state: &dyn datafusion::catalog::Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        self.0.scan(state, projection, filters, limit).await
+        self.read.scan(state, projection, filters, limit).await
     }
 }
 
@@ -1440,7 +1535,7 @@ pub(crate) fn lakes_own(p: &dyn TableProvider) -> bool {
         return lakes_own(g.inner.as_ref());
     }
     if let Some(t) = p.downcast_ref::<Table>() {
-        return lakes_own(t.0.as_ref());
+        return lakes_own(t.read.as_ref());
     }
     p.is::<Pruned>()
 }
@@ -1483,42 +1578,40 @@ pub async fn table_view(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Ar
         true => Some(facts(lake, meta, sys).await?), // (kept for every query that plans this version of the table)
         false => None,
     };
-    view(lake, ctx, name, meta, sys, facts, upto, scope).await
+    view(lake, ctx, name, meta, sys, facts, upto, None, scope).await
 }
 
-/// `table_view` for a meta that is not the catalog's, or not one a query keeps (an ext table's, a copy made for the
-/// call): its facts are worked out for this call and not kept.
-/// A table set aside (a replaced one, `past::was`), read as `table_view` reads a live append table with its system columns:
-/// its rows in the log under `name` to `upto`, and its changed rows' old versions from `deleted`, kept with it, not the
-/// catalog's `{name}$deleted` (another table's now, or none).
+/// An append table whose `$deleted` is known, read as `table_view` reads one with its system columns: its rows in the log under `name`
+/// to `upto`, and its changed rows' old versions from `deleted`: `stands`', or the one kept with a table set aside (a replaced one,
+/// `past::was`), not the catalog's `{name}$deleted` (another table's now, or none).
 pub async fn aside_view(lake: &Lake, name: &str, meta: &Arc<TableMeta>, deleted: Option<Arc<TableMeta>>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
     let facts = facts(lake, meta, true).await?;
-    let (meta, changed) = (Arc::new(crate::sys::with_sys(meta)), deleted.is_some());
-    let meta = match meta.changed == changed {
-        true => meta,
-        false => Arc::new({ let mut entry = (*meta).clone(); entry.changed = changed; entry }), // (set aside before any change made its `$deleted`)
-    };
-    let deleted = Some(deleted.unwrap_or_default()); // (none: no row of it is an old one)
+    let meta = Arc::new(crate::sys::with_sys(meta));
     let logged = mostly_logged(lake, name, &meta, &facts, upto).await?;
     Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted, splits: None, logged }))
 }
 
-pub async fn table_view_once(lake: &Lake, ctx: &SessionContext, name: &str, meta: Arc<TableMeta>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
+/// `table_view` for a meta that is not the catalog's, or not one a query keeps (an ext table's, a copy made for the
+/// call): its facts are worked out for this call and not kept. `known`: `view`'s.
+pub async fn table_view_once(lake: &Lake, ctx: &SessionContext, name: &str, meta: Arc<TableMeta>, upto: Option<u64>, known: Option<Option<Arc<TableMeta>>>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
     let facts = match meta.key.is_empty() || crate::newest::reads(lake, &meta) {
         true => Some(Arc::new(facts_once(lake, &meta, false).await?)),
         false => None,
     };
-    view(lake, ctx, name, &meta, false, facts, upto, scope).await
+    view(lake, ctx, name, &meta, false, facts, upto, known, scope).await
 }
 
-/// A table's view, over its facts (an append table's, or those of a keyed one read as one scan).
+/// A table's view, over its facts (an append table's, or those of a keyed one read as one scan). `known`: an append table's `$deleted` where its reader has
+/// it (a slice's, from its coordinator: `spmd::Stood`); None: asked here (`stands`).
 /// (Boxed where it is made, step 16: one copy of its body in the program, not one in each codegen unit that awaits it.)
-fn view<'a>(lake: &'a Lake, ctx: &'a SessionContext, name: &'a str, meta: &'a Arc<TableMeta>, sys: bool, facts: Option<Arc<Facts>>, upto: Option<u64>, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<Arc<dyn TableProvider>>> {
-    Box::pin(view_body(lake, ctx, name, meta, sys, facts, upto, scope))
+#[allow(clippy::too_many_arguments)]
+fn view<'a>(lake: &'a Lake, ctx: &'a SessionContext, name: &'a str, meta: &'a Arc<TableMeta>, sys: bool, facts: Option<Arc<Facts>>, upto: Option<u64>, known: Option<Option<Arc<TableMeta>>>, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<Arc<dyn TableProvider>>> {
+    Box::pin(view_body(lake, ctx, name, meta, sys, facts, upto, known, scope))
 }
 
 /// `view`'s body, as its box polls it.
-async fn view_body(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMeta>, sys: bool, facts: Option<Arc<Facts>>, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
+#[allow(clippy::too_many_arguments)]
+async fn view_body(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<TableMeta>, sys: bool, facts: Option<Arc<Facts>>, upto: Option<u64>, known: Option<Option<Arc<TableMeta>>>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
     let meta = match sys {
         true => Arc::new(crate::sys::with_sys(meta)), // (a copy only when the query names system columns)
         false => meta.clone(),
@@ -1535,10 +1628,15 @@ async fn view_body(lake: &Lake, ctx: &SessionContext, name: &str, meta: &Arc<Tab
         };
     }
     if let Some(facts) = facts {
+        let upto = Some(upto.unwrap_or_else(|| lake.visible())); // (its log's end first, then whether the name is its still up to there)
+        let deleted = match known {
+            Some(known) => known,
+            None => stands(lake, name, &meta).await?,
+        };
         let logged = mostly_logged(lake, name, &meta, &facts, upto).await?;
-        return Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted: None, splits: None, logged }));
+        return Ok(Arc::new(Pruned { lake: lake.arc(), name: name.into(), meta, facts, manifests: None, upto, at: upto, share: None, range: None, own: Default::default(), scope: scope.clone(), deleted, splits: None, logged }));
     }
-    let (tail, files) = sources(lake, ctx, name, &meta, upto, scope).await?;
+    let (tail, files) = sources(lake, ctx, name, &meta, upto, false, scope).await?;
     let logged = tail.is_some(); // (rows in the log after its files: the mark of a table with none stays where it was, `tier::expire`)
     let df = match tail.into_iter().chain(files).reduce(|a, b| a.union(b).expect("same schema")) {
         Some(df) => df,
@@ -1579,7 +1677,7 @@ async fn parts_table(lake: &Lake, ctx: &SessionContext, name: &str, upto: Option
     };
     let mut parts = (*meta).clone();
     parts.finish = None; // (the partial rows, not the answers)
-    view(lake, ctx, local, &Arc::new(parts), false, None, upto, scope).await
+    view(lake, ctx, local, &Arc::new(parts), false, None, upto, None, scope).await
 }
 
 /// What a version of an append table gives every query that plans it, worked out once (`facts`): its read schema, its
@@ -1723,13 +1821,13 @@ pub struct Pruned {
     pub meta: Arc<TableMeta>,
     pub facts: Arc<Facts>,                                  // the whole table's: its schema, manifests, ranges and statistics (`facts`)
     pub manifests: Option<Vec<crate::manifest::Manifest>>, // a slice's share; None: the table's list (in `facts`)
-    pub upto: Option<u64>,                                  // the log up to this segment (None: the latest)
+    pub upto: Option<u64>,                                  // the log up to this segment
     pub at: Option<u64>,                                    // the commit the query reads as of (a slice: its coordinator's; None: the latest)
     pub share: Option<(u64, u64)>, // a distributed query's slice of it, and the whole table's (rows, bytes)
     pub range: Option<crate::ranges::Range>, // a distributed query's slice by a key's range: only its rows
     pub own: std::sync::OnceLock<(datafusion::common::Statistics, Arc<std::collections::HashMap<String, crate::hot::Known>>)>, // a slice's own, worked out once (`sized`)
     pub scope: crate::rights::Scope, // whom it is planned for: the external files a scan reads are theirs to read (`ext`)
-    pub deleted: Option<Arc<TableMeta>>, // its `{t}$deleted`, when it isn't the catalog's under its name: a table set aside, kept with it (`past::was`)
+    pub deleted: Option<Arc<TableMeta>>, // its `{t}$deleted` as it was planned (`stands`); None: no row of it changed. The scan looks nothing up by name
     pub splits: Option<Vec<crate::table_formats::Split>>, // a spread query's share of its files, by split (11.9); None: its files whole
     pub logged: bool, // its rows are mostly in the log (`mostly_logged`): `statistics` can't tell its size
 }
@@ -1782,8 +1880,9 @@ impl Pruned {
         }
     }
 
-    /// Any other table's rows, planned as a query of their own: the statement's still, by what its scans found held (`seen`).
-    async fn planned(&self, meta: &TableMeta, range: Option<Expr>, projection: &[usize], upto: Option<u64>, scope: &crate::rights::Scope, seen: Option<Arc<crate::hot::Seen>>) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+    /// Any other table's rows, planned as a query of their own: the statement's still (`asked`, its session's), by what its scans found
+    /// held (`hot::Seen`), and with a part for each of its files where it wants them apart (`file_parts::Apart`).
+    async fn planned(&self, meta: &TableMeta, range: Option<Expr>, projection: &[usize], upto: Option<u64>, scope: &crate::rights::Scope, asked: &datafusion::prelude::SessionConfig) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         let e = |e: anyhow::Error| datafusion::error::DataFusionError::External(e.into());
         let ctx = self.lake.session();
         // (a share of its files by range: given to the reader of its files, `scan::Ranges`)
@@ -1792,17 +1891,20 @@ impl Pruned {
             ctx.state_ref().write().config_mut().set_extension(r.clone());
         }
         ctx.state_ref().write().config_mut().set_extension(self.sized().1); // (`known_in`)
-        if let Some(seen) = seen {
+        if let Some(seen) = asked.get_extension::<crate::hot::Seen>() {
             ctx.state_ref().write().config_mut().set_extension(seen);
         }
-        if meta.changed {
+        if let Some(files) = asked.get_extension::<crate::file_parts::Apart>() {
+            crate::file_parts::apart(&ctx, *files);
+        }
+        if self.deleted.is_some() {
             // (the query this scan is part of may still swap the anti-join's sides: DataFusion
             // refuses once a join has built its dynamic filter)
             ctx.state_ref().write().config_mut().options_mut().set("datafusion.optimizer.enable_dynamic_filter_pushdown", "false").map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
         }
-        let df = match meta.changed {
-            true => current(&self.lake, &ctx, &self.name, meta, upto, self.at, self.deleted.as_ref(), scope).await.map_err(e)?,
-            false => raw(&self.lake, &ctx, &self.name, meta, upto, scope).await.map_err(e)?,
+        let df = match &self.deleted {
+            Some(deleted) => current(&self.lake, &ctx, &self.name, meta, upto, self.at, deleted, scope).await.map_err(e)?,
+            None => raw(&self.lake, &ctx, &self.name, meta, upto, true, scope).await.map_err(e)?,
         };
         let df = match range {
             Some(r) => df.filter(r)?, // (reaches the Parquet reader: row groups outside it are skipped)
@@ -1847,25 +1949,16 @@ impl TableProvider for Pruned {
         let filters: Vec<Expr> = filters.iter().cloned().chain(range.clone()).collect();
         let listed = self.manifests.as_deref().unwrap_or(self.facts.manifests.as_slice());
         let files = crate::manifest::pruned(&self.lake, &self.meta, Some(listed), &filters, &self.facts.schema).await.map_err(e)?;
-        // The log's end is fixed first, then the table asked whether it changed since its entry was
-        // read: a change makes `{t}$deleted` in or before its commit, so one not there now means no
-        // row up to `upto` is a change's. (An entry read before a table's first UPDATE, its log read
-        // past it, kept both versions of the row: `harness.py attached`.)
-        let upto = Some(self.upto.unwrap_or_else(|| self.lake.visible()));
-        let mut changed = self.meta.changed;
-        if !changed && self.deleted.is_none() && self.meta.key.is_empty() && self.meta.ext.is_none() {
-            changed = self.lake.cat.get_raw(&crate::store::table_key(&crate::sys::deleted(&self.name))).await.map_err(e)?.is_some();
-        }
         let all: Vec<usize> = (0..self.facts.schema.fields().len()).collect();
-        let plain = !changed && range.is_none() && self.meta.key.is_empty() && self.meta.ext.is_none() && crate::hot::of(&self.lake).on();
+        let plain = self.deleted.is_none() && range.is_none() && self.meta.key.is_empty() && self.meta.ext.is_none() && crate::hot::of(&self.lake).on();
         let plan = match plain {
             true => {
                 let known = self.sized().1;
-                plain_scan(&self.lake, state, &self.name, &self.meta, files, upto, projection, &filters, known, self.cuts()).await.map_err(e)?
+                plain_scan(&self.lake, state, &self.name, &self.meta, files, self.upto, projection, &filters, known, self.cuts()).await.map_err(e)?
             }
             false => {
-                let meta = { let mut entry = (*self.meta).clone(); entry.files = files; entry.sealed = None; entry.changed = changed; entry };
-                self.planned(&meta, range, projection.unwrap_or(&all), upto, &self.scope, state.config().get_extension::<crate::hot::Seen>()).await?
+                let meta = { let mut entry = (*self.meta).clone(); entry.files = files; entry.sealed = None; entry };
+                self.planned(&meta, range, projection.unwrap_or(&all), self.upto, &self.scope, state.config()).await?
             }
         };
         let Some((rows, _)) = self.share else { return Ok(plan) };
@@ -2179,7 +2272,8 @@ pub async fn collect(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Re
 /// `collect`, for the query a door sends (`App::run_query`): once `arm`ed, its answer goes to the door in pieces
 /// past `stream_bytes()` (`send_rest`), and no batches come back here (`handed` says how many rows went).
 pub async fn collect_or_send(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Result<Vec<RecordBatch>> {
-    let takes = PIECES.try_with(|p| p.armed.lock().unwrap_or_else(|e| e.into_inner()).clone()).ok().flatten();
+    // (a plan that rests on its tables' counts may yet fail, and be run again: none of its answer goes before what may fail has ended)
+    let takes = PIECES.try_with(|p| p.armed.lock().unwrap_or_else(|e| e.into_inner()).clone()).ok().flatten().filter(|_| !crate::frugal::rests() || crate::eager::settled(&plan));
     crate::spawns::light(light(&plan), gather(plan, task, takes)).await
 }
 
@@ -2420,7 +2514,7 @@ async fn send_rest(out: Vec<RecordBatch>, mut stream: datafusion::physical_plan:
             Ok(vec![])
         }
         Err(e) => {
-            tell(&tx, &why, crate::codes::coded(crate::codes::of(&e), format!("{e:#}")));
+            tell(&tx, &why, crate::codes::coded(crate::codes::of(&e), crate::codes::words(&e))); // (as it would be refused before its first rows)
             Err(e)
         }
     }
@@ -2433,7 +2527,8 @@ async fn send_rest(out: Vec<RecordBatch>, mut stream: datafusion::physical_plan:
 pub fn hand_out(batches: Vec<RecordBatch>, format: Option<&str>, held: Option<MemoryReservation>, node: &crate::node_state::NodeState) -> Result<crate::answer::Answer> {
     let mut maker = Maker::encoded(format);
     let schema = batches.first().map_or_else(|| Arc::new(datafusion::arrow::datatypes::Schema::empty()), |b| b.schema());
-    let mut parts: std::collections::VecDeque<RecordBatch> = crate::answer::pieces(batches.into_iter().map(|b| maker.lean(b))).into();
+    let lean = batches.into_iter().map(|b| maker.lean(b)).collect();
+    let mut parts: std::collections::VecDeque<RecordBatch> = maker.pieces(lean).into();
     let (tx, rx) = tokio::sync::mpsc::channel(2);
     let why = Why::default();
     let piece = parts.pop_front();
@@ -2482,12 +2577,12 @@ async fn pour(maker: &mut Maker, tx: &Feed, prefix: std::collections::VecDeque<R
         let Some(batch) = next else { break };
         // (with the batches the plan already has ready, up to a piece: a message for each of them would be one per 8,192 rows)
         let (mut ready, mut ended) = (vec![maker.lean(batch)], false);
-        let mut size = ready[0].get_array_memory_size();
+        let mut size = crate::answer::size(&ready[0]);
         while size < crate::answer::PIECE {
             match futures::FutureExt::now_or_never(stream.try_next()) {
                 Some(Ok(Some(more))) => {
                     let more = maker.lean(more);
-                    size += more.get_array_memory_size();
+                    size += crate::answer::size(&more);
                     ready.push(more);
                 }
                 Some(Ok(None)) => {
@@ -2520,10 +2615,18 @@ async fn step_to(maker: &mut Maker, tx: &Feed, piece: Option<&RecordBatch>) -> R
     }
 }
 
-/// How a handed answer's parts are made from its pieces: written in a format (`Part::Encoded`), or the rows as they are
-/// (`Part::Rows`, Postgres's), and how long each waits for its door to take it (`give`).
+tokio::task_local! {
+    /// How each batch of an Arrow answer that goes in pieces is handed to the program this node is in (`handed::piece`), for a
+    /// request that asks for them so (`answer::Handed::pieces`).
+    pub static HANDED_AS: fn(RecordBatch) -> Result<bytes::Bytes>;
+}
+
+/// How a handed answer's parts are made from its pieces: written in a format (`Part::Encoded`), its batches as they are for
+/// the program this node is in (`HANDED_AS`, each as Arrow's stream would carry it, `answer::arrow_schema` of the first), or the
+/// rows as they are (`Part::Rows`, Postgres's), and how long each waits for its door to take it (`give`).
 enum Maker {
     Encoded(crate::answer::Encoding, crate::answer::FormatId),
+    Handed(fn(RecordBatch) -> Result<bytes::Bytes>, crate::answer::FormatId, Option<SchemaRef>),
     Rows(std::time::Duration),
 }
 
@@ -2535,12 +2638,19 @@ impl Maker {
         }
     }
 
-    fn encoded(format: Option<&str>) -> Maker { Maker::Encoded(crate::answer::Encoding::new(format), crate::answer::format_id(format)) }
+    fn encoded(format: Option<&str>) -> Maker {
+        let id = crate::answer::format_id(format);
+        match HANDED_AS.try_with(|p| *p) {
+            Ok(piece) if format == Some("arrow") => Maker::Handed(piece, id, None),
+            _ => Maker::Encoded(crate::answer::Encoding::new(format), id),
+        }
+    }
 
     /// A batch as its parts carry it (`Encoding::lean`, for a format).
     fn lean(&mut self, b: RecordBatch) -> RecordBatch {
         match self {
             Maker::Encoded(enc, _) => enc.lean(b),
+            Maker::Handed(..) => crate::answer::as_sent(b, Some("arrow")),
             Maker::Rows(_) => b,
         }
     }
@@ -2551,6 +2661,7 @@ impl Maker {
     fn pieces(&self, batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
         match self {
             Maker::Encoded(..) => crate::answer::pieces(batches),
+            Maker::Handed(..) => crate::answer::pieces_to(crate::answer::PIECE / 8, batches),
             Maker::Rows(_) => batches,
         }
     }
@@ -2559,13 +2670,21 @@ impl Maker {
     fn part(&mut self, piece: Option<&RecordBatch>) -> Result<Option<crate::answer::Part>> {
         Ok(match self {
             Maker::Encoded(enc, id) => Some(crate::answer::Part::Encoded(*id, bytes::Bytes::from(enc.step(piece)?))),
+            Maker::Handed(write, id, schema) => {
+                // (its end is an empty piece: an answer of one batch still goes in pieces, `Answer::settled`)
+                let written = piece.map(|b| {
+                    let schema = schema.get_or_insert_with(|| Arc::new(crate::answer::arrow_schema(b.schema_ref())));
+                    write(crate::answer::arrow_batch(schema, b.clone())?)
+                });
+                Some(crate::answer::Part::Encoded(*id, written.transpose()?.unwrap_or_default()))
+            }
             Maker::Rows(_) => piece.map(|b| crate::answer::Part::Rows(b.clone())),
         })
     }
 
     fn patience(&self) -> std::time::Duration {
         match self {
-            Maker::Encoded(..) => FORMAT_PATIENCE,
+            Maker::Encoded(..) | Maker::Handed(..) => FORMAT_PATIENCE,
             Maker::Rows(patience) => *patience,
         }
     }
@@ -2777,7 +2896,11 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], pa
                 if own && m.every {
                     return Ok(Some(Named { mentioned: m, ..Named::default() })); // (a listing: every table is read, `session_reading`)
                 }
-                names.extend(local(&catalog, &m.tables).filter(|n| asked.insert(n.clone())));
+                let mine = first.is_none(); // (the statement's texts, and not its views')
+                if mine {
+                    named.own.extend(m.tables.iter().filter_map(crate::temp::meant).map(str::to_string)); // (the session's: the lake isn't asked)
+                }
+                names.extend(local(&catalog, m.tables.iter().filter(|r| !mine || crate::temp::meant(r).is_none())).filter(|n| asked.insert(n.clone())));
                 match std::mem::take(&mut own) { // (the statement's own, then each text it reads)
                     true => named.mentioned = m,
                     false => named.mentioned.union(m),
@@ -2838,7 +2961,9 @@ pub struct Named {
     pub tables: std::collections::BTreeMap<String, bytes::Bytes>,
     pub views: Vec<(String, String)>,
     pub(crate) mentioned: crate::mentioned::Mentioned,
-    /// The tables and views the statement's own texts name (not the ones only its views read): what it is told of when
+    /// The session's own tables and views that the statement's texts name (`temp::meant`), over the lake's of the name.
+    pub(crate) own: std::collections::BTreeSet<String>,
+    /// The tables and views of the lake that the statement's own texts name (not the ones only its views read): what it is told of when
     /// tagged deprecated (`about::deprecated`, semantic S3-7).
     pub(crate) direct: std::collections::BTreeSet<String>,
     /// What it is told of the views it names: each one tagged deprecated.
@@ -2859,8 +2984,8 @@ fn names_in(ns: &str, tables: &std::collections::BTreeSet<datafusion::common::Ta
 }
 
 /// The names of `tables` in the session's default catalog, as the lake keys them (`schema.table`, or `table` in public).
-fn local<'a>(catalog: &'a datafusion::config::CatalogOptions, tables: &'a std::collections::BTreeSet<datafusion::common::TableReference>) -> impl Iterator<Item = String> + 'a {
-    tables.iter().filter_map(|r| {
+fn local<'a>(catalog: &'a datafusion::config::CatalogOptions, tables: impl IntoIterator<Item = &'a datafusion::common::TableReference> + 'a) -> impl Iterator<Item = String> + 'a {
+    tables.into_iter().filter_map(|r| {
         let r = r.clone().resolve(&catalog.default_catalog, &catalog.default_schema);
         (r.catalog.as_ref() == catalog.default_catalog.as_str()).then(|| match r.schema.as_ref() {
             crate::text::PUBLIC => r.table.to_string(),
@@ -2963,11 +3088,25 @@ pub(crate) fn with_reads<T>(reads: Option<Arc<std::sync::Mutex<Reads>>>, work: i
 /// `session_for`, every table and view read and their names matched against the text's words when `scan` (as every
 /// statement did before `named_records`: the oracle its test checks against); `parse`, a door's query's (`session_parsed`);
 /// `held`: the commit it reads each table exactly as of (`table_read`): a REPEATABLE READ snapshot's (`session_for`), or
-/// `session_as_of`'s.
+/// `session_as_of`'s. One whose table was replaced, dropped or renamed as it was planned (40001, `stands`) is planned anew, thrice at
+/// most: nothing was read of it yet. A snapshot's isn't: its transaction is told.
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
 #[allow(clippy::too_many_arguments)]
 fn session_reading<'a>(lake: &'a Lake, sql: &'a str, parse: Option<&'a std::sync::OnceLock<crate::context::Parsed>>, except: &'a str, upto: Option<u64>, held: Option<u64>, scan: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<SessionContext>> {
-    Box::pin(session_reading_body(lake, sql, parse, except, upto, held, scan, scope))
+    let read = move || session_reading_body(lake, sql, parse, except, upto, held, scan, scope);
+    Box::pin(async move { if held.is_some() { read().await } else { again(read).await } })
+}
+
+/// `read`, planned anew, thrice at most in all, where a table of it was replaced, dropped or renamed as it was planned (40001, `stands`):
+/// nothing was read of it yet.
+pub(crate) async fn again<T, F: std::future::Future<Output = Result<T>>>(read: impl Fn() -> F) -> Result<T> {
+    for _ in 0..2 {
+        match read().await {
+            Err(e) if crate::codes::of(&e) == "40001" => {}
+            done => return done,
+        }
+    }
+    read().await
 }
 
 /// `session_reading`'s body, as its box polls it.
@@ -2985,7 +3124,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     crate::hot::Seen::onto(&ctx, !scope.nodes_own()); // (its scans of a file read it alike, from memory or not)
     scope.onto(&ctx); // (whose it is, for everything planned in it: `Scope::of_session`)
     let asked = if scope.whole() { Arc::from("") } else { crate::script::asked() }; // (what a refusal of a column may name: `Guarded`)
-    let mut temps = crate::temp::views(sql); // (the session's own: over the lake's of the same name)
+    let mut temps = crate::temp::views(sql); // (the session's own, before the lake's of the same name)
     for (_, v) in temps.iter_mut() {
         let expanded = crate::routines::expand_temp_view(lake, v, scope).await?; // (read as a stored view is: the door's rewrites, with the tables' types now; the text was kept as written)
         *v = expanded;
@@ -3003,29 +3142,27 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         Some(n) => n.mentioned.every,
         None => ["information_schema", "show tables", "show columns"].iter().any(|w| sql.to_lowercase().contains(w)),
     };
-    let (found, mentioned, (own_names, mut told)) = match records {
-        Some(n) if !listing => (Some((n.tables, n.views)), Some(n.mentioned), (n.direct, n.told)),
+    let (found, mentioned, (own_names, mut told, own)) = match records {
+        Some(n) if !listing => (Some((n.tables, n.views)), Some(n.mentioned), (n.direct, n.told, n.own)),
         _ => (None, None, Default::default()),
     };
     let checks = crate::set::measure_checks(scope.limits().as_ref()); // (how it is told of an object tagged deprecated: semantic S3-7)
     // (one of the session's own that only a word of the text is, `SELECT 'v'`, a catalog's listing `WHERE relname = 'v'`: none is
     // read, so none is planned. The tables beneath it may be gone, and the statement would be refused for it)
-    temps.retain(|(n, _)| found.is_none() || own_names.contains(n));
+    temps.retain(|(n, _)| found.is_none() || own.contains(n));
     let mut views = match &found {
         Some((_, views)) => views.clone(),
         None => stored_views(lake, &seen, listing, scope).await?, // (their tables are wanted too)
     };
-    // (the session's own of a name stand over the lake's where the statement, or a view of its own, names it. A table or a view
-    // that only the lake's views read is the lake's)
-    let theirs: Vec<String> = match &found {
-        Some((tables, views)) => tables.keys().filter_map(|k| k.strip_prefix("t/")).chain(views.iter().map(|(n, _)| n.as_str())).filter(|n| !own_names.contains(*n)).map(str::to_string).collect(),
-        None => vec![],
-    };
-    views.retain(|(n, _)| !temps.iter().any(|(m, _)| m == n) && (theirs.contains(n) || !crate::temp::tabled(n)));
-    let own: Vec<String> = temps.iter().map(|(n, _)| n.clone()).collect(); // (by these names, no lake's view is among `views` now)
+    // (the session's own come before the lake's for the names its statement says with no schema, and the lake's are read by
+    // `public.t` and by the lake's views: `temp::first`, below. A listing shows one of a name, and an unparsed text reads one)
+    let apart = found.is_some() && (crate::temp::mentioned(&seen) || sent());
+    if found.is_none() {
+        views.retain(|(n, _)| !temps.iter().any(|(m, _)| m == n) && !crate::temp::tabled(n));
+    }
+    let own: Vec<String> = temps.iter().map(|(n, _)| n.clone()).collect();
     let temp_views = !own.is_empty();
-    views.extend(temps);
-    let text = views.iter().fold(sql.to_string(), |t, (_, s)| format!("{t} {s}"));
+    let text = views.iter().chain(&temps).fold(sql.to_string(), |t, (_, s)| format!("{t} {s}"));
     // (each function it calls, `mentioned.rs`; an unparsed text's words)
     let calls = |f: &str| match &mentioned {
         Some(m) => m.functions.contains(&f.to_lowercase()),
@@ -3151,7 +3288,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
                     v => v?,
                 }
             };
-            let mut t = named(view, &meta, deleted)?;
+            let mut t = named_whole(view, &meta, deleted)?;
             if touched {
                 t = crate::txn::overlaid(&ctx, name, &meta.sql_key(), t, named_sys)?;
             }
@@ -3184,7 +3321,7 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
             Err(e) => return Err(e),
         };
         let meta = if lineage { crate::scan::with_lineage(meta) } else { meta };
-        let view = table_view_once(lake, &ctx, &name, meta.clone(), upto, scope).await?;
+        let view = table_view_once(lake, &ctx, &name, meta.clone(), upto, None, scope).await?;
         ctx.register_table(datafusion::common::TableReference::bare(name.clone()), named(view, &meta, false)?)?; // (another engine's names for its columns)
     }
     let past_read = !past.is_empty();
@@ -3426,6 +3563,22 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
             system.register_table("health".into(), Box::pin(crate::health::table(lake, &ctx, monitored, scope)).await?)?;
         }
     }
+    // (a sequence read as Postgres's is, where nothing else has the name: a session's own table or view comes first, so its rights
+    // to a sequence behind one aren't asked. A statement of tables and views looks for none)
+    for name in unread.iter().flatten() {
+        let at = table_ref(name);
+        if crate::temp::meant(&at).is_some() || views.iter().any(|(v, _)| v == name) || ctx.table_exist(at.clone()).unwrap_or(false) {
+            continue; // (an error: no such schema, which its planning says)
+        }
+        if let Some(row) = crate::seq::row(lake, name, scope).await? {
+            ctx.register_table(at, row)?;
+        }
+    }
+    let strict = !listing && except.is_empty();
+    if apart {
+        register_views(&ctx, std::mem::take(&mut views), &[], std::mem::take(&mut unlisted), strict, listing).await?; // (over the lake's tables, whatever the session has)
+        crate::temp::first(&ctx, &default)?;
+    }
     if let Ok(sent) = SENT.try_with(|t| t.clone()) {
         for (name, batches) in sent.iter() {
             let schema = batches.first().map(|b| b.schema()).unwrap_or_else(|| Arc::new(Schema::empty()));
@@ -3433,25 +3586,15 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
             ctx.register_table(name.as_str(), Arc::new(MemTable::try_new(schema, vec![batches.clone()])?))?;
         }
     }
-    crate::temp::register(&ctx, |n| !theirs.iter().any(|t| t == n) && mentions(&text, n), named_sys, deleted)?; // (the session's temporary tables, over the lake's, read as its tables are)
+    crate::temp::register(&ctx, |n| mentions(&seen, n), named_sys, deleted)?; // (the session's temporary tables, read as the lake's are)
     if let Some((t, ..)) = &target {
-        crate::temp::register_as(&ctx, t, TARGET_NAME)?; // (a MERGE into one: its target, over a lake table of its name)
-    }
-    // (a sequence read as Postgres's is, where nothing else has the name: a session's own table or view comes first, so its rights
-    // to a sequence behind one aren't asked. A statement of tables and views looks for none)
-    for name in unread.iter().flatten() {
-        let at = table_ref(name);
-        if views.iter().any(|(v, _)| v == name) || ctx.table_exist(at.clone()).unwrap_or(false) {
-            continue; // (an error: no such schema, which its planning says)
-        }
-        if let Some(row) = crate::seq::row(lake, name, scope).await? {
-            ctx.register_table(at, row)?;
-        }
+        crate::temp::register_as(&ctx, t, TARGET_NAME)?; // (a MERGE into one: its target)
     }
     // (a listing shows what it can; and so does a session without `except`, whose caller registers that table after, as a
     // view's new rows: a view over it, only named in the query (a subquery's alias, `views::written_in`), can't be planned
     // yet, and the query fails by itself if it reads one)
-    register_views(&ctx, views, &own, unlisted, !listing && except.is_empty(), listing).await?;
+    views.extend(temps);
+    register_views(&ctx, views, &own, unlisted, strict, listing).await?;
     if listing {
         let direct = crate::ext_names::names(sql);
         for n in crate::ext_names::names(&text).into_iter().filter(|n| !direct.contains(n)) {
@@ -3586,35 +3729,61 @@ fn same_pool(a: &Pool, b: &Pool) -> bool { std::ptr::addr_eq(Arc::as_ptr(a), Arc
 pub fn exhausted(e: &anyhow::Error) -> bool { format!("{e:#}").contains("Resources exhausted") && crate::codes::of(e) != "53100" }
 
 /// A session made to run frugally: hash joins as sort-merge joins (hash joins can't spill), sorts
-/// keeping 1 MB aside to merge, a ranking's top K by a sort, and the rewrites in `frugal.rs` (a window over whole partitions as a GROUP BY).
+/// keeping 1 MB aside to merge, and the rewrites in `frugal.rs` (a window over whole partitions as a GROUP BY).
 /// Over one partition, where DataFusion plans every join as a hash join, `frugal::SpillingJoins` makes them sort-merge joins.
 pub fn frugal(ctx: &SessionContext) {
     let state = ctx.state_ref();
     let mut state = state.write();
     let o = state.config_mut().options_mut();
     (o.optimizer.prefer_hash_join, o.execution.sort_spill_reservation_bytes) = (false, 1 << 20);
-    o.optimizer.enable_window_topn = false; // (a ranking's top K by a sort, which spills: `PartitionedTopKExec`'s heaps don't)
     crate::frugal::mark(o);
 }
 
-/// Whether `ctx` is a frugal retry's session (`frugally` made it), for a caller that must know it is the second try.
-pub fn retrying(ctx: &SessionContext) -> bool {
-    let state = ctx.state_ref();
-    let state = state.read();
-    crate::frugal::is_on(state.config().options())
+/// Whether what runs is a second try (`frugally`'s), for a caller that must know what the first may have left.
+pub fn retrying() -> bool { crate::frugal::tried() == Some(false) }
+
+/// Run `work` on `ctx` within memory (`within_memory`), and once more, with no plan resting on its tables' counts, where one that did
+/// was refused for a number past its type (`undecided::safe_early`), or for memory or a spill's room, which its first groupings or an
+/// answer held whole (`collect_or_send`) may have taken. An answer half sent is never run again: its client has the first rows. The paths that run a query for someone go through it: a door's query (`app::App::run_query`),
+/// `CREATE TABLE … AS` and `INSERT … SELECT` (`write::write_files`) and a node's share of one (`spmd::insert_share`),
+/// and `COPY … TO` a file or a Delta or Iceberg table (`copy::copy_to`). Not a Kafka topic (records sent are sent),
+/// and not the shares of a spread query or COPY: when one fails, the coordinator runs it again from its own node.
+pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crate::node_state::NodeState, ctx: &SessionContext, work: impl Fn(SessionContext) -> F) -> Result<T> {
+    let rests = &std::sync::atomic::AtomicBool::new(false);
+    let noted = |ctx| {
+        let work = &work;
+        async move {
+            let r = work(ctx).await;
+            rests.store(crate::frugal::rests(), std::sync::atomic::Ordering::Relaxed);
+            r
+        }
+    };
+    match within_memory(node, ctx, true, &noted).await {
+        Err(e) if rests.load(std::sync::atomic::Ordering::Relaxed) && matches!(crate::codes::of(&e), "22003" | "53200" | "53100") && handed().is_none() => within_memory(node, ctx, false, &work).await,
+        r => r,
+    }
+}
+
+/// `df` run, for a writer that takes its plan's parts side by side in one task: a stream for each, in its part's order, worked out in
+/// a task of its own, on the queries' runtime, as a SELECT's parts are. Polled where they are taken, all of them were worked out on
+/// one core. A stream let go ends its task, and one no part of which is asked for is a batch or two ahead, no more. On a page, or on
+/// a runtime of one thread, they are polled where they are taken.
+pub async fn plan_parts(df: DataFrame) -> Result<Vec<datafusion::execution::SendableRecordBatchStream>> {
+    let parts = df.execute_stream_partitioned().await?;
+    Ok(match parts.len() {
+        0 | 1 => parts,
+        _ => crate::spawns::starts_on_queries(|| parts.into_iter().map(|part| datafusion::physical_plan::common::spawn_buffered(part, 1)).collect()),
+    })
 }
 
 /// Run `work` on `ctx`, and once more when it ran out of memory: on a frugal copy of `ctx` (`frugal`), which
 /// shares its catalogs, so the retry reads the tables the first try registered at the same snapshot, and changes
 /// only its own options (`ctx` itself is never changed). Out of memory is the pool refusing (`exhausted`), or the
 /// node's memory watch stopping the first try (`panics::first_try`: what grows without asking the pool, as a
-/// median's copies of its values do). An answer half sent is never run again: its client has the first rows. The paths that run a query for someone go through it: a door's query (`app::App::run_query`),
-/// `CREATE TABLE … AS` and `INSERT … SELECT` (`write::write_files`) and a node's share of one (`spmd::insert_share`),
-/// and `COPY … TO` a file or a Delta or Iceberg table (`copy::copy_to`). Not a Kafka topic (records sent are sent),
-/// and not the shares of a spread query or COPY: when one fails, the coordinator runs it again from its own node.
-pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crate::node_state::NodeState, ctx: &SessionContext, work: impl Fn(SessionContext) -> F) -> Result<T> {
+/// median's copies of its values do). `first`: whether this is a first try (`frugal::trying`).
+async fn within_memory<T, F: std::future::Future<Output = Result<T>>>(node: &crate::node_state::NodeState, ctx: &SessionContext, first: bool, work: &impl Fn(SessionContext) -> F) -> Result<T> {
     let (mut one_part, mut stopped) = (false, false);
-    match crate::panics::first_try(work(ctx.clone()), |r| matches!(r, Err(e) if exhausted(e) && handed().is_none())).await {
+    match crate::panics::first_try(crate::frugal::trying(first, async { work(ctx.clone()).await }), |r| matches!(r, Err(e) if exhausted(e) && handed().is_none())).await {
         Ok(Err(e)) if exhausted(&e) && handed().is_none() => one_part = merging_a_sort(&e),
         Ok(r) => return r,
         Err(crate::panics::Stopped::Again) if handed().is_none() => stopped = true, // (the watch stopped the first try, and its memory has gone)
@@ -3636,7 +3805,7 @@ pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crat
     if one_part {
         copy.state_ref().write().config_mut().options_mut().execution.target_partitions = 1;
     }
-    retried(node, stopped, work(copy).await)
+    retried(node, stopped, crate::frugal::trying(false, async { work(copy).await }).await)
 }
 
 /// A frugal retry's answer (`frugally`). When the watch stopped the first try (`stopped`) and the retry, holding half the
@@ -5141,10 +5310,12 @@ mod tests {
             let ctx = SessionContext::new_with_config(datafusion::prelude::SessionConfig::new().with_target_partitions(4));
             let tries = std::sync::Mutex::new(vec![]);
             let out = frugally(&crate::node_state::NodeState::unhosted(), &ctx, |c| {
-                let mut tries = tries.lock().expect("the tries");
-                tries.push((c.state().config().target_partitions(), retrying(&c)));
-                let first = tries.len() == 1;
-                async move { if first { Err(refused(what)) } else { Ok(()) } }
+                let (tries, refused) = (&tries, &refused);
+                async move {
+                    let mut tries = tries.lock().expect("the tries");
+                    tries.push((c.state().config().target_partitions(), retrying()));
+                    if tries.len() == 1 { Err(refused(what)) } else { Ok(()) }
+                }
             }).await;
             assert!(out.is_ok(), "{what}: the retry answers");
             assert_eq!(*tries.lock().expect("the tries"), vec![(4, false), (parts, true)], "{what}");

@@ -105,7 +105,7 @@ static ENTRIES: &[Statement] = &[
     entry(&["COMMENT", "ON"], comment, "a comment on an object (COMMENT ON TABLE t IS 'text'), or none (IS NULL)").example(&["CREATE TABLE t_{n} (a BIGINT)", "COMMENT ON TABLE t_{n} IS 'a note'", "SELECT comment FROM pondra.objects WHERE kind = 'table' AND name = 't_{n}'"]),
     entry(&["COMMENT", "IF", "EXISTS", "ON"], comment, "a comment on an object, where it is there").example(&["CREATE TABLE t_{n} (a BIGINT)", "COMMENT IF EXISTS ON TABLE t_{n} IS 'kept'", "COMMENT IF EXISTS ON TABLE gone_{n} IS 'not here'", "SELECT comment FROM pondra.objects WHERE kind = 'table' AND name = 't_{n}'"]),
     entry(&["CREATE", "OR", "ALTER", "*"], or_alter, "a table made or altered to the columns given, a view made anew").example(&["CREATE OR ALTER TABLE t_{n} (a BIGINT, b VARCHAR)", "INSERT INTO t_{n} VALUES (1, 'x')", "CREATE OR ALTER TABLE t_{n} (a BIGINT, b VARCHAR, c BIGINT)", "SELECT count(*) AS n FROM t_{n}"]),
-    tree(&["CREATE", "INDEX"], crate::index::created, "an index, kept as it is written; each file written from then on carries what it builds (a Bloom filter for a column)").example(&["CREATE TABLE t_{n} (a BIGINT, b VARCHAR)", "CREATE INDEX i_{n} ON t_{n} (b)", "SELECT count(*) AS n FROM pondra.objects WHERE kind = 'index' AND name = 'i_{n}'"]),
+    tree(&["CREATE", "INDEX"], crate::index::created, "an index, kept as it is written; each file written from then on carries what it builds (a Bloom filter for a column, its words for `LIKE`)").example(&["CREATE TABLE t_{n} (a BIGINT, b VARCHAR)", "CREATE INDEX i_{n} ON t_{n} (b)", "SELECT count(*) AS n FROM pondra.objects WHERE kind = 'index' AND name = 'i_{n}'"]),
     tree(&["CREATE", "UNIQUE", "INDEX"], crate::index::created, "a UNIQUE constraint on a table's columns, written as an index").example(&["CREATE TABLE t_{n} (a BIGINT)", "CREATE UNIQUE INDEX u_{n} ON t_{n} (a)", "INSERT INTO t_{n} VALUES (1), (2)", "SELECT count(*) AS n FROM t_{n}"]),
     entry(&["ALTER", "INDEX"], crate::index::read, "renames an index").example(&["CREATE TABLE t_{n} (a BIGINT)", "CREATE INDEX i_{n} ON t_{n} (a)", "ALTER INDEX i_{n} RENAME TO j_{n}", "SELECT count(*) AS n FROM pondra.objects WHERE kind = 'index' AND name = 'j_{n}'"]),
     entry(&["DROP", "INDEX"], crate::index::read, "drops indexes").example(&["CREATE TABLE t_{n} (a BIGINT)", "CREATE INDEX i_{n} ON t_{n} (a)", "DROP INDEX i_{n}", "SELECT count(*) AS n FROM pondra.objects WHERE kind = 'index' AND name = 'i_{n}'"]),
@@ -346,9 +346,10 @@ fn create_database(w: &mut Words) -> Result<Stmt> {
 /// `ALTER DATABASE b REFRESH [t, …]`: a branch's tables (all it took from its base, or those named: a view stands for the
 /// tables it reads), and what follows them, as its base has them now (ADR-047). `ALTER DATABASE b SET LOCATION 'dir'`: a
 /// lake held in memory moves there, and goes on there (`memory.rs`). `ALTER DATABASE b SET (protected = true | false)`:
-/// a database's protection (ADR-058: `protect.rs`).
+/// a database's protection (ADR-058: `protect.rs`), and `SET (approval = true | false)` or `SET (self_approval = …)`: its
+/// approval (E3).
 fn alter_database(w: &mut Words) -> Result<Stmt> {
-    formed("ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (binding = 'object' | 'name') or RESET (binding), SET (default_table_format = … | default_file_format = …) or RESET (default_table_format, default_file_format)", w, |w| {
+    formed("ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (approval = true | false), SET (self_approval = true | false), SET (binding = 'object' | 'name') or RESET (binding), SET (default_table_format = … | default_file_format = …) or RESET (default_table_format, default_file_format)", w, |w| {
         w.expect_all(&["alter", "database"])?;
         let database = database(w)?;
         if w.is("refresh") {
@@ -402,17 +403,31 @@ fn alter_database(w: &mut Words) -> Result<Stmt> {
                 Err(e) => Stmt::of_error(&e, format!("{e:#}")),
             });
         }
+        if let Some(key) = w.peek_word().filter(|k| matches!(k.as_str(), "approval" | "self_approval")) {
+            w.next(); // (the key)
+            w.expect_sym('=')?;
+            let on = bool_value(w, &key)?;
+            w.expect_sym(')')?;
+            w.done()?;
+            let (set, own) = if key == "approval" { (Some(on), None) } else { (None, Some(on)) };
+            return Ok(Stmt::Ddl(vec![Ddl::Approval { database, set, own, by: String::new() }]));
+        }
         w.expect("protected")?;
         w.expect_sym('=')?;
-        let on = match w.next().map(|v| v.word()).as_deref() {
-            Some("true") => true,
-            Some("false") => false,
-            _ => bail!("protected is true or false"),
-        };
+        let on = bool_value(w, "protected")?;
         w.expect_sym(')')?;
         w.done()?;
         Ok(Stmt::Ddl(vec![Ddl::Protect { database, on, by: String::new() }]))
     })
+}
+
+/// The value of a database setting that is true or false (`protected`, `approval`, `self_approval`).
+fn bool_value(w: &mut Words, key: &str) -> Result<bool> {
+    match w.next().map(|v| v.word()).as_deref() {
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        _ => bail!("{key} is true or false"),
+    }
 }
 
 const BACKUP_FORM: &str = "a backup is written as BACKUP DATABASE [name] TO 'place' [WITH (retention_days = 7)], and restored as RESTORE DATABASE name FROM 'place' [LOCATION 'place'] [AT (TIMESTAMP => '2026-10-12 03:00:00')]";

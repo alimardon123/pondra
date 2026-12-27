@@ -1230,17 +1230,23 @@ pub struct Request {
     pub params: HashMap<String, Value>,
     pub views: HashMap<String, String>, // (a client's frames, by name: `FROM name` is the query)
     pub tables: Vec<(String, Vec<RecordBatch>)>,
+    /// `tables` lie in the memory of the program this node is in (`answer::Handed`), which may change or free it once it is answered:
+    /// a statement that may keep rows past its end reads a copy (`statement::ran_body`).
+    pub handed: bool,
 }
 
 impl Request {
     /// The body as it came: SQL; JSON (`{"sql": …, "params": {…}}`); or, with tables of its own,
     /// `application/vnd.pondra.request` (`request_body`: the JSON, whose `"tables"` name the Arrow IPC
     /// streams after it, in order). A body that can't be read is the caller's mistake (22P02), not the node's.
-    pub fn read(kind: &str, body: &[u8]) -> Result<Request> {
-        Self::parse(kind, body).map_err(|e| crate::codes::coded("22P02", format!("the request's body can't be read: {e:#}")))
+    pub fn read(kind: &str, body: &[u8]) -> Result<Request> { Self::read_with(kind, body, &[]) }
+
+    /// `read`, of a request whose JSON names tables that came beside it (`answer::Handed::tables`), not after it.
+    pub fn read_with(kind: &str, body: &[u8], handed: &[Vec<RecordBatch>]) -> Result<Request> {
+        Self::parse(kind, body, handed).map_err(|e| crate::codes::coded("22P02", format!("the request's body can't be read: {e:#}")))
     }
 
-    fn parse(kind: &str, body: &[u8]) -> Result<Request> {
+    fn parse(kind: &str, body: &[u8], handed: &[Vec<RecordBatch>]) -> Result<Request> {
         #[derive(Deserialize)]
         struct Head {
             sql: String,
@@ -1264,14 +1270,12 @@ impl Request {
             head.params.iter_mut().for_each(|(k, v)| if let Some(t) = sent.params.get(k) { keep_digits(v, t.get()) });
         }
         // (each name is one stream, in order: a name with no stream is a body that was cut short)
-        if head.tables.len() > streams.len() {
+        if head.tables.len() > streams.len() + handed.len() {
             return Err(anyhow::anyhow!("the request ends too soon"));
         }
-        let mut tables = vec![];
-        for (name, stream) in head.tables.into_iter().zip(streams) {
-            tables.push((name, crate::query::read_ipc(stream)?));
-        }
-        Ok(Request { sql: head.sql, params: head.params, views: head.views.into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect(), tables })
+        let rows = streams.into_iter().map(crate::answer::read_table).chain(handed.iter().map(|rows| Ok(rows.clone())));
+        let tables = head.tables.into_iter().zip(rows).map(|(name, rows)| Ok((name, rows?))).collect::<Result<_>>()?;
+        Ok(Request { sql: head.sql, params: head.params, views: head.views.into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect(), tables, handed: !handed.is_empty() })
     }
 }
 
@@ -1401,7 +1405,8 @@ async fn one_in(app: &App, sent: &str, who: Who, job: Option<String>) -> Result<
     if let Some(word) = crate::text::control(sql) {
         // BEGIN, COMMIT, ROLLBACK: the session's transaction (ADR-036 §5)
         let answer = crate::audit::statement(app, by.as_ref(), sent, Box::pin(crate::txn::command(app, word, sql, job.as_deref()))).await; // (on the heap: procedures call procedures deep)
-        crate::cursors::sweep(); // (a COMMIT or ROLLBACK ends the cursors without HOLD: their answers go now, refused or not)
+        // (a COMMIT ends the cursors without HOLD and a ROLLBACK all of its own: their answers go now, refused or not)
+        crate::cursors::sweep(matches!(&answer, Ok((tag, _)) if *tag == "COMMIT"));
         let (tag, warning) = answer?;
         warning.into_iter().for_each(|w| heard(crate::rules::txn::warning(w)));
         let mut done = crate::answer::Whole::done(j!({"transaction": tag.to_lowercase()}));
@@ -2322,7 +2327,7 @@ impl OwnProcedures {
 /// `git::PROCEDURES`' (`OwnProcedure::names`, from here). A user's procedure takes none of them in a build without it either
 /// (`create`), so a build with it finds none of them taken (12-13 audit L10).
 pub const RUN_NAMES: &[&str] = &["run"];
-pub const PROJECT_NAMES: &[&str] = &["plan", "apply", "status", "capture"];
+pub const PROJECT_NAMES: &[&str] = &["plan", "apply", "status", "capture", "approve"];
 pub const GIT_NAMES: &[&str] = &["git_checkout", "git_status", "git_commit", "git_pull", "git_pull_request"];
 const KEPT: [&[&str]; 3] = [RUN_NAMES, PROJECT_NAMES, GIT_NAMES];
 

@@ -357,7 +357,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    snapshot whose store is done (`Kv::snapshot_apart`), as a reader finds that snapshot or the one before it with a longer log.
    A term taken back, a term followed, and a new or unproven lake open whole, as before.
    A node's own view skips the log, and a leader on the log has commits there that neither the store nor its stream has: the nodes' key, and all from before its start. `Kv::ahead` moves the view to the
-   snapshot and the log, for a key not found (`Catalog::from_view`) and for a leader's commit that doesn't come (`cluster::catch_up`); it never goes back. A leader that changes the nodes' key asks for the
+   snapshot and the log, for a key not found (`Catalog::from_view`) and for a leader's commit that doesn't come (`cluster::catch_up`), however long the log is (`log_reader::one_view`: nodes killed over and over leave more files of it than `LOG_FILES`, and no snapshot); it never goes back. A leader that changes the nodes' key asks for the
    store as a follower would (`users::seal_keys`). Without these, whatever started beside a lake's first node waited 10 s for a key, then up to 3 s for the store.
    A leader's own block of row ids makes no commit (`Sequencer::block`, `Flush::own`): the counter goes in with the catalog's next write, whoever's (`Catalog::along`), so
    with or before every row that has one of its ids. A block for another node (`To::block`) is committed before it is answered: that node's files may be recorded by a later leader.
@@ -395,6 +395,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    64 MB is read by SlateDB's reader as before; a held state is read again whatever its size, or its reader would stay on it.
    A guest beside a server opens the same view (`snapshot::opened`, `log_reader::over`), follows the log from there (`Catalog::follow`, `Kv::poll`), and takes the server's stream over it (ADR-115). As it stops, its own lines alone go out as
    `later`, answered once queued (`log::later_ok`, `log::answer_flush`): one row for any other table in the flush, and it waits for its commit.
+   A lake attached as a node starts (`node::run::attach`) takes its leader's stream only where the stream itself answered: a node that asks for a login says who leads and keeps its commits from another lake's node, and
+   a view opened to be streamed leaves the log out (it showed the folded rows alone, for good). While a stream it has is down, it looks each second. Shown by `inprocess_check.py`'s `second`.
    Tests: `a_reader_node_opens_a_lake_nobody_leads_in_few_requests`, `an_attached_lake_asks_little_while_idle`, `a_guest_beside_a_leader_reads_its_snapshot_and_log_not_the_stores_files`,
    `a_guests_own_lines_go_to_its_leader_and_it_ends_without_waiting_for_them`, `a_leaving_nodes_own_lines_are_let_go_once_queued_and_a_users_rows_wait_for_their_commit`, and the tests of `log_reader.rs`.
 575. **A commit's rows are readable on the leader before its version says the commit is there** (`Lake::readable`: the catalog's entries and what changed (`Catalog::apply`), then the log's end (`Lake::visible`), then `Catalog::version`, then

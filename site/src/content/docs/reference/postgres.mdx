@@ -11,7 +11,7 @@ run exactly as `POST /sql` runs them, so anything SQL does works here.
 
 The port also answers Postgres's catalog (`pg_catalog` and `information_schema`), so psql's `\dt`, `\d`,
 `\dv`, `\dn`, `\df`, `\l` and `\du` work, and so do SQLAlchemy's inspector, pgjdbc (DBeaver, DataGrip,
-Metabase), psqlODBC (Tableau, Excel) and dbt-postgres. [dbt and BI tools](/pondra/guides/dbt-and-bi/) has
+Metabase), psqlODBC (Tableau, Excel) and dbt-postgres. [BI and SQL tools](/pondra/guides/bi-tools/) has
 the settings. Over HTTP (`POST /sql`, the console, `pondra sql`), a query that names the catalog itself,
 `pg_catalog.pg_tables` or `FROM pg_tables`, reads the same `pg_catalog`.
 
@@ -23,9 +23,9 @@ pondra serve lake --pg 127.0.0.1:5432
 
 | Setting | Value |
 |---|---|
-| host, port | the address of `--pg` |
-| database | any name on a node that serves one lake. `SELECT current_database()` gives the lake's name. On a [folder of lakes](/pondra/guides/server/), the database in the connection picks the lake. The name of an [attached lake](/pondra/sql/statements/#settings-and-prepared-statements) starts the session in it, and no `SET search_path` leaves it |
-| user, password | with no tokens set and no user who signs in, anything. Otherwise a [user](/pondra/guides/security/#users-roles-and-grants) and its password, signed in with SCRAM-SHA-256 as Postgres does it (a user with only tokens gives one as its password); or `reader`, `writer` or `admin` and that role's token. With an [identity provider](/pondra/guides/single-sign-on/), a user with no password gives the provider's token as its password, or, when the provider says `POSTGRES 'oauth'`, signs in with OAuth (`OAUTHBEARER`: psql 18's `oauth_issuer` and `oauth_client_id`) |
+| host, port | the address of `--pg`. A list of hosts, `host=10.0.0.1,10.0.0.2`, is tried in order on the one port, as libpq does: the first node that answers takes the connection |
+| database | any name on a node that serves one lake. `SELECT current_database()` gives the lake's name. On a [folder of lakes](/pondra/guides/server/), the database in the connection picks the lake. The name of an [attached lake](/pondra/sql/create-database/) starts the session in it, and no `SET search_path` leaves it |
+| user, password | with no tokens set and no user who signs in, anything. Otherwise a [user](/pondra/guides/users/) and its password, signed in with SCRAM-SHA-256 as Postgres does it (a user with only tokens gives one as its password); or `reader`, `writer` or `admin` and that role's token. With an [identity provider](/pondra/guides/single-sign-on/), a user with no password gives the provider's token as its password, or, when the provider says `POSTGRES 'oauth'`, signs in with OAuth (`OAUTHBEARER`: psql 18's `oauth_issuer` and `oauth_client_id`) |
 | SSL | with a certificate (`--tls-cert`, `--tls-key`), `sslmode=require` from other machines (`prefer` works too: it takes TLS when the node offers it). `sslmode=disable` works from this machine only: a plain connection from another machine gets `FATAL 28000` and the reason. Without a certificate, `sslmode=require` is refused. See [TLS](/pondra/guides/security/#tls) |
 
 `SELECT version()` answers `PostgreSQL 16.0 (Pondra on Apache DataFusion)`, and `SHOW server_version` answers `16.0`.
@@ -47,7 +47,7 @@ A node serves `max_connections` clients at once, a quarter of the files its proc
 (`sorry, too many clients already`), and the last 3 places are kept for superusers, as in Postgres. The files are the
 operating system's limit (`ulimit -n`, often 1,024 in a shell or a container, so 256 clients): raise it to serve more.
 
-The roles are the same as for [HTTP](/pondra/reference/http/#roles): `reader` may query, `writer` may
+The roles are the same as for [HTTP](/pondra/reference/http-requests/#roles): `reader` may query, `writer` may
 also insert, update, delete and copy in, and `admin` may also create tables and other objects.
 
 ```bash norun
@@ -77,6 +77,16 @@ psql "postgresql://reader:$READ_TOKEN@db.example.com:5432/lake?sslmode=require"
     ORDER BY item;
     EOF
     ```
+
+    ```text
+    CREATE TABLE
+    INSERT 0 2
+     item | total 
+    ------+-------
+     cake |   4.5
+     tea  |   7.5
+    (2 rows)
+    ```
   </TabItem>
   <TabItem label="Python">
     ```python
@@ -94,23 +104,17 @@ psql "postgresql://reader:$READ_TOKEN@db.example.com:5432/lake?sslmode=require"
         """
         print(conn.execute(query).fetchall())
     ```
+
+    ```text
+    [('cake', 4.5), ('tea', 7.5)]
+    ```
   </TabItem>
 </Tabs>
-
-```text
-CREATE TABLE
-INSERT 0 2
- item | total 
-------+-------
- cake |   4.5
- tea  |   7.5
-(2 rows)
-```
 
 A driver's transactions are Pondra's: `BEGIN` … `COMMIT` is one commit, at Postgres's default `READ COMMITTED`
 or at `REPEATABLE READ`. A statement that changes a row another transaction holds waits for it, as in
 Postgres. The connection's status says when a transaction is open, as drivers expect. The levels, the
-waits and the errors are in [Transactions](/pondra/guides/change-rows/#transactions). `autocommit=True`
+waits and the errors are in [Transactions](/pondra/guides/transactions/). `autocommit=True`
 makes every statement its own commit.
 
 ### Several statements sent as one
@@ -159,15 +163,15 @@ Over HTTP, MCP and Flight SQL each statement of a script is its own commit. Send
 | `CALL p(…)` | the procedure's rows, or `CALL`. What it prints comes as `NOTICE` messages, which psql shows |
 | `DO LANGUAGE python \| sql $$ … $$` | the block's rows, or the tag `DO`. What Python prints comes as `NOTICE` messages. It needs an admin, and Python needs a node started with `--python` |
 | `BEGIN`, `START TRANSACTION`, `COMMIT`, `END`, `ROLLBACK`, `ABORT` | a transaction: its statements one commit. `DEFERRABLE` is taken, and changes nothing; `PREPARE TRANSACTION` is refused (`0A000`) |
-| `SAVEPOINT`, `RELEASE`, `ROLLBACK TO` | savepoints, as Postgres has them. The connection stays in its transaction, so psycopg's nested `conn.transaction()` works. See [Transactions](/pondra/guides/change-rows/#savepoints) |
-| `LOCK TABLE t` | taken in a transaction: another session's `LOCK TABLE t` waits until it ends, and its reads and writes don't. `ACCESS SHARE`, `ROW SHARE` and `ROW EXCLUSIVE MODE` hold nothing. See [Lock table](/pondra/guides/change-rows/#lock-table) |
-| `pg_advisory_lock`, `pg_try_advisory_lock`, `pg_advisory_unlock`, `pg_advisory_unlock_all`, and the `_xact_` forms | a lock on a number, held by the session or its transaction, over every node. See [Advisory locks](/pondra/guides/change-rows/#advisory-locks) |
+| `SAVEPOINT`, `RELEASE`, `ROLLBACK TO` | savepoints, as Postgres has them. The connection stays in its transaction, so psycopg's nested `conn.transaction()` works. See [Transactions](/pondra/guides/transactions/#undo-only-a-part) |
+| `LOCK TABLE t` | taken in a transaction: another session's `LOCK TABLE t` waits until it ends, and its reads and writes don't. `ACCESS SHARE`, `ROW SHARE` and `ROW EXCLUSIVE MODE` hold nothing. See [Lock table](/pondra/sql/begin/#lock-a-table-with-lock-table) |
+| `pg_advisory_lock`, `pg_try_advisory_lock`, `pg_advisory_unlock`, `pg_advisory_unlock_all`, and the `_xact_` forms | a lock on a number, held by the session or its transaction, over every node. See [Advisory locks](/pondra/sql/begin/#lock-a-number-with-an-advisory-lock) |
 | `SET CONSTRAINTS ALL \| name, … IMMEDIATE \| DEFERRED` | As in Postgres, for the `DEFERRABLE` `FOREIGN KEY`s: `DEFERRED` has them wait for `COMMIT`, `IMMEDIATE` looks at once at what waits (`23503`). A name that isn't `DEFERRABLE` is refused with `DEFERRED` (`42809`) |
 | `ALTER TABLE t DISABLE \| ENABLE TRIGGER ALL`, `SET session_replication_role = replica` | In a transaction, its statements ask the table's `FOREIGN KEY`s nothing and run no `ON DELETE` or `ON UPDATE` action, so rows go in in any order, as Rails loads its fixtures and `pg_restore --disable-triggers --single-transaction` its rows. `COMMIT` then looks at every row (`23503`), where Postgres never does. Outside a transaction nothing is switched off, which a warning says |
-| `SET`, `RESET`, `SHOW` | the connection's [settings](/pondra/sql/statements/#settings-and-prepared-statements): DataFusion's `datafusion.*` options checked and used by its queries, Postgres's names kept and shown, one of your own with a dot (`my.tenant`) too, and a name no setting has refused (`42704`). `SET LOCAL` lasts until its transaction ends, and a `SET` is undone by a `ROLLBACK` |
+| `SET`, `RESET`, `SHOW` | the connection's [settings](/pondra/sql/set/): DataFusion's `datafusion.*` options checked and used by its queries, Postgres's names kept and shown, one of your own with a dot (`my.tenant`) too, and a name no setting has refused (`42704`). `SET LOCAL` lasts until its transaction ends, and a `SET` is undone by a `ROLLBACK` |
 | `PREPARE`, `EXECUTE`, `DEALLOCATE` | the connection's prepared statements (`DEALLOCATE name` and `DEALLOCATE ALL` drop the statements the protocol prepared too, as Postgres's) |
 | `DECLARE`, `FETCH`, `MOVE`, `CLOSE` | cursors: a query's rows a part at a time. See [Cursors](#cursors) |
-| `DISCARD ALL` | the connection starts again, as a pooler expects before it hands it on (PgBouncer's reset): its settings (its [language](/pondra/sql/statements/#settings-and-prepared-statements) too), prepared statements, variables, temporary tables, views and functions, sequences' `currval` and cursors go. Refused in a transaction, and among several statements sent as one, as `VACUUM` is (`25001`). Statements the protocol prepared (a Parse's) and their portals go too |
+| `DISCARD ALL` | the connection starts again, as a pooler expects before it hands it on (PgBouncer's reset): its settings (its [language](/pondra/sql/set/) too), prepared statements, variables, temporary tables, views and functions, sequences' `currval` and cursors go. Refused in a transaction, and among several statements sent as one, as `VACUUM` is (`25001`). Statements the protocol prepared (a Parse's) and their portals go too |
 | `DISCARD TEMP`, `DISCARD SEQUENCES`, `DISCARD PLANS` | as Postgres's: the temporary tables, views and functions go; each sequence's `currval` goes; nothing to drop, as each statement is planned as it runs |
 | `SHOW server_version`, `standard_conforming_strings`, `client_encoding` | a fixed answer, unless the connection set it. `SHOW transaction_isolation` says the level a transaction runs at |
 | `SHOW TABLES` | the current schema's tables and views, by name; `SHOW ALL TABLES`: every schema's, with their columns |
@@ -176,10 +180,16 @@ Over HTTP, MCP and Flight SQL each statement of a script is its own commit. Send
 | `EXPLAIN (FORMAT JSON) query` | the plan in Postgres's JSON, one row of type `json`: each step's `Node Type`, `Plan Rows`, `Total Cost`, `Output` and `Plans`, and a join's `Join Type`, as plan viewers and sqlx's `query!` read them. Postgres's other options are taken beside a `FORMAT` of `JSON` or `TEXT`, and say nothing where a plan here has nothing to say; `ANALYZE` with `JSON`, and `XML` and `YAML`, are refused (`0A000`) |
 | `EXPLAIN EXECUTE p(1)` | the plan of the statement a `PREPARE`, or a driver's Parse, gave the name. A value that is `NULL` is planned as a parameter in the JSON plan, as in Postgres's generic plan |
 
+A query for one key of a keyed table skips planning, and so do the lookups that libraries send. Django, Rails,
+Hibernate, SQLAlchemy and Prisma may name the table before each column, add an alias, a cast or a `LIMIT`, or ask with
+`IN (1)`, and the lookup still skips planning. So do an `UPDATE` or a `DELETE` of one key, a `SELECT … FOR UPDATE` of
+one, and `SELECT 1` asking whether a key is there. [Look one row up](/pondra/guides/keys/#look-one-row-up) shows the
+same lookup from Python.
+
 A connection is a session: `CREATE TEMP TABLE`, temporary views, settings, prepared statements and
 cursors are the connection's own, and end when it closes. Its startup parameters are its settings from the first statement, and what `RESET`
 goes back to; `client_encoding`, `TimeZone`, `DateStyle` and the others Postgres reports are reported to the client as they change. So do its Python variables: `DO LANGUAGE python` blocks on one connection share
-them ([Functions and procedures](/pondra/guides/functions-and-procedures/#cells-that-share-variables)). A request with several statements, separated by `;`, runs them in order, as [one transaction](#several-statements-sent-as-one).
+them ([Functions and procedures](/pondra/guides/scripts/#cells-that-share-variables)). A request with several statements, separated by `;`, runs them in order, as [one transaction](#several-statements-sent-as-one).
 `DateStyle` is `ISO, MDY`: a date's text is read month first, `03/04/2024` as 4 March. A `SET` or a connection that asks for another order is refused (`0A000`); `to_date('03/04/2024', 'DD/MM/YYYY')` reads such a text.
 Text is UTF-8: a client that would ask for another encoding, as `psql` does in a LATIN1 or WIN1252 locale, connects with `PGCLIENTENCODING=UTF8`, or `client_encoding=UTF8` in its connection string.
 
@@ -228,7 +238,7 @@ NOTICE:  orders: 2
 DO
 ```
 
-See [Functions and procedures](/pondra/guides/functions-and-procedures/#run-code-once-do) for what a
+See [Functions and procedures](/pondra/guides/scripts/#run-code-once-do) for what a
 block can return, and how it fails.
 
 ## Parameters
@@ -326,7 +336,7 @@ and a notice says so.
 
 The default `NULL` is `\N` in text and empty in CSV. `COPY` into a lake you attached is refused:
 `INSERT INTO` it instead. A column you leave out takes its default. `COPY … TO 'url'` (with a quoted URL, not
-`STDOUT`) is not this: it is the [files statement](/pondra/sql/statements/#files-and-secrets).
+`STDOUT`) is not this: it is the [files statement](/pondra/sql/copy/).
 
 ```bash
 # A CSV file of two more orders, loaded into the table
@@ -440,9 +450,11 @@ with psycopg.connect("host=localhost port=5432 user=admin dbname=lake") as conn:
 ## The catalog
 
 Drivers and tools look at Postgres's catalog when they connect and when you browse. Pondra answers
-`pg_catalog` (`pg_type`, `pg_class`, `pg_namespace`, `pg_attribute`, `pg_index`, `pg_constraint`,
-`pg_proc`, `pg_database`, `pg_roles` and the other tables they read) and `information_schema`, with the
-lake's tables, views, schemas, functions and keys. It also has the enum types (`pg_enum`), the sequences
+`pg_catalog` (`pg_type`, `pg_class`, `pg_namespace`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_tables`,
+`pg_views`, `pg_matviews`, `pg_proc`, `pg_database`, `pg_roles` and the other tables they read) and `information_schema`
+(`tables`, `columns`, `views`, `schemata`, `routines`, `table_constraints`, `key_column_usage`), with the lake's tables,
+views, schemas, functions and keys. An object keeps its `oid` over a restart, so a tool that remembers one finds the
+same table again. Functions such as `format_type`, `pg_get_viewdef`, `pg_get_constraintdef` and `pg_table_is_visible` answer too. It also has the enum types (`pg_enum`), the sequences
 (`pg_sequence`), `CHECK` constraints and identity columns, so a tool shows them as it would for Postgres.
 `pg_proc` and `information_schema.routines` list the built-in functions too, under `pg_catalog`, so psql's
 `\dfS` and a tool's function list show them.
@@ -506,7 +518,7 @@ These connect and query, run in this repository's tests or checked by hand:
 | SQLAlchemy (`postgresql+psycopg2` and `postgresql+psycopg`) | the inspector: schemas, tables, views, columns, primary keys; pandas' `to_sql` and `read_sql` |
 | pgjdbc, psqlODBC | catalog calls and queries: DBeaver, DataGrip, Metabase, Tableau and Excel connect through them |
 | Npgsql 4.0 and 8 (.NET) | the types it loads on connecting, `GetSchema`, parameters, arrays and decimals: Power BI Desktop's PostgreSQL connector uses it |
-| dbt-postgres | seeds, models, snapshots and tests. See [dbt and BI tools](/pondra/guides/dbt-and-bi/) |
+| dbt-postgres | seeds, models, snapshots and tests. See [Use dbt](/pondra/guides/dbt/) |
 | postgres_fdw (a Postgres's own contrib) | `IMPORT FOREIGN SCHEMA`, queries with their filters, aggregates and joins pushed down, prepared `$1`, `INSERT`, `UPDATE`, `DELETE`, `ANALYZE`, a join with the Postgres's own tables, and `use_remote_estimate`: keep Postgres, and query the lake from it |
 
 ```python
@@ -525,39 +537,8 @@ with adbc.connect("postgresql://admin@localhost:5432/lake") as conn:
 
 ## Error codes
 
-Errors carry Postgres's codes (SQLSTATE), so a driver can tell them apart. The same code is on
-every door: HTTP's `x-pondra-sqlstate` header, Flight SQL's metadata, `PondraError.sqlstate` in
-Python and `err.sqlstate` in JavaScript.
-
-An error that breaks a constraint or a `NOT NULL` also says which, in Postgres's own fields, so a
-driver gives an application the name (psycopg's `e.diag.constraint_name`, node-postgres's
-`err.constraint`): the schema, the table, and the constraint or the column, with what broke it as the
-error's detail (`Key (id)=(1) already exists.`).
-
-| Code | When |
-|---|---|
-| `23514` | a row breaks a `CHECK`, or a view's expectation that fails writes |
-| `23502` | a `NOT NULL` column left empty |
-| `23503` | a `FOREIGN KEY` broken: no such row in the other table, or one that rows still point at |
-| `23505` | a duplicate value in a `PRIMARY KEY` or a `UNIQUE` |
-| `22001` | a text longer than its `VARCHAR(n)` |
-| `40001` | a row the transaction changed was changed by another commit since it read it (`REPEATABLE READ`, or a table with a `UNIQUE`): run the transaction again |
-| `40P01` | a wait that would close a loop of row waits: refused at once, and the other transaction goes on |
-| `40003` | the answer to a write, or to a `COMMIT`, was lost with the node that leads: it may be in, so look before you send it again. Sent with a job of its own (`?job=`, the clients' `job=`) it fails with `08006` instead, and sent again it lands once |
-| `55P03` | `lock_timeout` ran out while waiting for a row, or `NOWAIT` found the row held |
-| `25P02` | a statement in a transaction that already failed: until `ROLLBACK` |
-| `25P03` | a transaction ended while idle (`PONDRA_TXN_IDLE_SECS`). Its `COMMIT` says nothing was committed |
-| `25006` | a write in a `READ ONLY` transaction |
-| `25P01`, `3B001` | a savepoint statement outside a transaction; a `ROLLBACK TO` of a savepoint that doesn't exist |
-| `57014` | a statement cancelled by its client, or past a timeout |
-| `40003` | the write may have been committed, or is committed but not yet known to be in the bucket: the message says which. Look before sending it again |
-| `42P01`, `42703`, `42883` | no such table, column, function |
-| `42601` | a syntax error |
-| `42501` | a user's grants don't allow it |
-| `42P07` | a table or view of that name exists |
-| `22012`, `22003`, `22P02` | division by zero, a number out of range, a value that doesn't cast |
-| `53200`, `53300` | out of memory (an answer bigger than the node's memory for queries too; a `DECLARE` past `PONDRA_CURSORS_MB`); too many queries waiting at once |
-| `0A000` | not supported: `SERIALIZABLE`, `SKIP LOCKED`, a `SCROLL` cursor, shared advisory locks (`pg_advisory_lock_shared` and its kin) and `LISTEN`/`NOTIFY` (both planned for 1.1, and each refusal says what to use until then), and the other refusals named in the guides |
-| `58030`, `53100` | the machine's or the bucket's own fault: the disk read-only or full, a file the OS won't let the node write, the bucket not answering. Never read as a refusal (`42501`, `25006`) from the OS's words: send it again once the fault has passed |
-| `XX000` | anything else |
+Errors carry Postgres's codes (SQLSTATE), so a driver can tell them apart. One that breaks a rule of a table says which,
+in Postgres's own fields: the schema, the table, the constraint or the column, and the detail. psycopg has them in
+`e.diag`, and node-postgres in `err.constraint` and its like. [Error codes](/pondra/reference/errors/) lists every code, with
+what to do.
 

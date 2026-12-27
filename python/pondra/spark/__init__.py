@@ -742,7 +742,7 @@ class SparkSession:
         """From pandas, Polars or Arrow data, or rows (tuples, dicts, `Row`s) with a schema: column
         names, `"a int, b string"`, or a `StructType`."""
         names, types = _schema(schema)
-        if isinstance(data, collections.abc.Iterator):  # (zip(…), a generator: its rows, as PySpark reads them)
+        if isinstance(data, collections.abc.Iterator) and not hasattr(data, "__arrow_c_stream__"):  # (zip(…), a generator: its rows, as PySpark reads them)
             data = list(data)
         if types and any(_nests(t) for t in types) and isinstance(data, (list, tuple)):  # (structs, maps, lists of them: typed in Arrow)
             return DataFrame(self, _nested_frame(self.con, data, names, types))
@@ -759,7 +759,7 @@ class SparkSession:
             rows = _as_text(rows)
             empty = not rows
             import pyarrow as pa
-            data = pa.Table.from_pylist(rows) if rows else pa.table({n: [] for n in names})
+            data = _client._of_rows(rows) if rows else pa.table({n: [] for n in names})
             if maps:  # (a dict is Spark's map, where Arrow would make a struct of it)
                 data = pa.table({n: _map_array(maps[n], [r.get(n) for r in rows]) if n in maps else data.column(n) for n in data.column_names})
         if empty and names:  # (a zero-row Arrow table loses its columns on the node: the named columns are made in SQL)
@@ -970,7 +970,7 @@ class UserDefinedFunction:
 
 def _sql_from(con, query, caller, names, params):
     """`con.sql` as if called where `spark.sql` was (its Python names are the caller's)."""
-    return eval("__con.sql(__q, **__kw)", caller.f_globals, {**caller.f_locals, "__con": con, "__q": query, "__kw": {**names, **params}})
+    return eval("__con.sql(__q, **__kw)", caller.f_globals, {**_client._locals(caller), "__con": con, "__q": query, "__kw": {**names, **params}})
 
 
 # A global temporary view's name, `global_temp.people` (the schema in any case, either part in backticks)
@@ -2291,6 +2291,9 @@ class DataFrame:
         self._gather()
         return _client._shown(self._shown().collect())  # (Spark has no type for an address: its text)
 
+    def __arrow_c_stream__(self, requested_schema=None):  # (another library takes it as Arrow data: `polars.DataFrame(df)`)
+        return self.toArrow().__arrow_c_stream__(requested_schema)
+
     def _shown(self):
         """The frame as its rows leave it: in a session zone that isn't UTC, each TIMESTAMP column as its wall-clock time
         there (`spark_wall`), as Spark shows and collects them; a timestamp inside a struct, an array or a map is walled in
@@ -2316,19 +2319,20 @@ class DataFrame:
             t.columns = list(self._names_shown)
         return t
 
-    def collect(self):
-        t = self.toArrow()
+    def _rows(self, t):
+        """An Arrow table's rows as PySpark's."""
         names = self._names_shown or t.column_names
         convert = [_converts(f.type) for f in t.schema]
-        out = []
         for r in t.to_pylist():
             vals = list(r.values())
             if any(convert):
                 vals = [_py(v, f.type) if c else v for v, f, c in zip(vals, t.schema, convert)]
             row = Row(*vals)
             row.__fields__ = list(names)  # (two of one name kept, as PySpark's Row keeps them)
-            out.append(row)
-        return out
+            yield row
+
+    def collect(self):
+        return list(self._rows(self.toArrow()))
 
     def count(self):
         return self._new(self._settled()).select(Column("count(*)", "count")).collect()[0][0]
@@ -2418,8 +2422,13 @@ class DataFrame:
     def rdd(self):
         raise NotImplementedError("RDDs: use DataFrame methods, or spark.sql")
 
-    def toLocalIterator(self):
-        return iter(self.collect())
+    def toLocalIterator(self, prefetchPartitions=False):
+        """The rows one at a time, read a batch at a time as they are taken, so an answer larger than memory goes through a program."""
+        import pyarrow as pa
+        self._gather()
+        with self._shown().to_arrow_reader() as batches:
+            for batch in batches:
+                yield from self._rows(_client._shown(pa.Table.from_batches([batch])))
 
     def to_view(self, name, **kw):
         """Pondra's own: this DataFrame as a view (materialized=True: kept up to date as rows arrive)."""
@@ -2825,7 +2834,7 @@ class _Writer:
 
     def insertInto(self, name, overwrite=False):
         self.df._gather()
-        f = _written(self.df._f)
+        f = self.df.spark.con._settled(_written(self.df._f))
         if not overwrite:  # (by place, as PySpark's: saveAsTable's append goes by name)
             return self.df.spark.con._run(f"INSERT INTO {_table_name(name)} {f.sql}", f._params, f._sent)
         # The table kept, its rows replaced by the frame's in one statement, as PySpark's overwrite is: a MERGE that inserts
@@ -2865,7 +2874,7 @@ class _Writer:
         folder = path if path.endswith("/") else path + "/"  # (Spark writes a folder of files)
         cols = ", ".join(_quote(c) for c in self.parts)
         opts = [f"FORMAT {self.fmt}"] + [f"PARTITION_BY ({cols})"] * bool(self.parts) + [f"{k.upper()} {_literal(v)}" for k, v in given.items()]
-        f = self.df._f
+        f = self.df.spark.con._settled(self.df._f)
         try:
             self.df.spark.con._run(f"COPY ({f.sql}) TO {_literal(folder)} ({', '.join(opts)})", f._params, f._sent)
             return None  # (PySpark's writer answers nothing)
@@ -2907,6 +2916,7 @@ def _with(parts, options=None):
 
 def _create_as(con, f, name, replace=False, parts=(), options=None):
     """A frame's rows as a new table."""
+    f = con._settled(f)
     return con._run(f"CREATE {'OR REPLACE ' * bool(replace)}TABLE {_table_name(name)}{_with(parts, options)} AS {f.sql}", f._params, f._sent)
 
 
@@ -2929,6 +2939,7 @@ def _append(con, f, name, parts=()):
 def _replace_rows(con, f, name, condition=None):
     """A frame's rows in place of the table's, or of those `condition` holds for, in one MERGE: by place, and with a
     condition into the columns of their names."""
+    f = con._settled(f)
     cols = list(map(_quote, f.columns))
     into = f" ({', '.join(cols)})" if condition is not None else ""
     return con._run(
@@ -3195,7 +3206,7 @@ class _MergeBuilder:
         return self.s._alias if not self.s._alias.startswith("_d") else "source"
 
     def execute(self):
-        src = self.s._f
+        src = self.t.spark.con._settled(self.s._f)
         t = self.t._alias or self.t.name.split(".")[-1]
         sql = f"MERGE INTO {self.t.name} AS {t} USING ({src.sql}) AS {self._sa()} ON {self.cond} " + " ".join(self.whens)
         return self.t.spark.con._run(sql, src._params, src._sent)

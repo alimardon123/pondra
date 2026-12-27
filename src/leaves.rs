@@ -5,6 +5,9 @@
 //! cast writes (`casts::texts`: `1 day 02:00:00`, `1e+20`). Arrow's cast reads `'5'` as 5 months, a bytea's text as its own bytes, any text as a list of itself, and
 //! drops a fraction.
 //!
+//! A STRUCT's fields go to the ones of their names (`places`), whatever their order, and a field that the value lacks is NULL.
+//! Arrow's cast paired them by position wherever the value lacked one: `{'b': 2.5, 'c': 3}` was an `a` of 2 and a `b` of 3.
+//!
 //! A write's values go through it (`rules::fit::strict`), and a query's casts wherever a leaf is inside a list, a struct or a
 //! map, or a text is to be a list (`read`, in `casts::Rounds`): `CAST(['5'] AS INTERVAL[])` holds what `CAST('5' AS INTERVAL)`
 //! is. A query's cast of a value that has no parts keeps its own function (`spelled`).
@@ -12,11 +15,11 @@ use crate::casts::{external, fractional, into};
 use crate::column_types::own;
 use crate::stamp_text;
 use pondra_base::columnar::function;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryArray, Date32Array, ListBuilder, StringArray, StringBuilder};
+use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, BinaryArray, Date32Array, ListBuilder, StringArray, StringBuilder, StructArray};
 use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::{DataType, FieldRef, Fields};
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{plan_err, DFSchema, Result, ScalarValue};
+use datafusion::common::{plan_err, DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, TryCast};
 use datafusion::logical_expr::{Expr, ExprSchemable, ScalarUDF, Signature, Volatility};
 use datafusion::prelude::SessionContext;
@@ -37,9 +40,106 @@ fn misread(from: &DataType, to: &DataType) -> bool {
     }
 }
 
+/// Whether a STRUCT is a ROW's, a tuple's: DataFusion numbers its fields c0, c1, …, and they have no names of their own.
+pub fn is_row(fields: &Fields) -> bool { fields.iter().enumerate().all(|(i, f)| *f.name() == format!("c{i}")) }
+
+/// Which of a STRUCT's fields `from` each of `to`'s is: the one of its name (of its letters, where none is written the same), or
+/// none, which is NULL. By position where no name is in both, or `from` is a ROW's, and they are as many. None: there is no such
+/// cast, as in DuckDB.
+fn places(from: &Fields, to: &Fields) -> Option<Vec<Option<usize>>> {
+    let mut taken = vec![false; from.len()]; // (two fields may have one name: the second goes to the second)
+    let named = to.iter().map(|t| {
+        let first = |is: &dyn Fn(&str) -> bool| from.iter().zip(&taken).position(|(f, taken)| !taken && is(f.name()));
+        let at = first(&|f| f == t.name()).or_else(|| first(&|f| f.eq_ignore_ascii_case(t.name()) && !to.iter().any(|t| t.name() == f)))?;
+        taken[at] = true;
+        Some(at)
+    });
+    let named = named.collect::<Vec<_>>();
+    let (found, as_many) = (named.iter().flatten().count(), from.len() == to.len());
+    match found == to.len() || from.is_empty() || found > 0 && !(as_many && is_row(from)) {
+        true => Some(named),
+        false => as_many.then(|| (0..to.len()).map(Some).collect()),
+    }
+}
+
+/// `from` with the fields of each STRUCT in it named and ordered as `to` has them (`places`), each of its own type still, and
+/// one that it lacks as `to`'s. None where a STRUCT doesn't go to `to`'s.
+fn placed(from: &DataType, to: &DataType) -> Option<DataType> {
+    let part = |f: &FieldRef, to: &DataType| Some(Arc::new(f.as_ref().clone().with_data_type(placed(f.data_type(), to)?)));
+    Some(match (from, to) {
+        (DataType::Struct(fields), DataType::Struct(into)) => {
+            let field = |(t, at): (&FieldRef, Option<usize>)| Some(Arc::new(match at {
+                Some(at) => part(&fields[at], t.data_type())?.as_ref().clone().with_name(t.name()),
+                None => t.as_ref().clone().with_nullable(true),
+            }));
+            DataType::Struct(into.iter().zip(places(fields, into)?).map(field).collect::<Option<Fields>>()?)
+        }
+        (DataType::Map(entries, sorted), DataType::Map(into, _)) => match (entries.data_type(), into.data_type()) {
+            // (a map's key and value by their places, whatever they are called)
+            (DataType::Struct(kv), DataType::Struct(to)) if kv.len() == to.len() => {
+                let kv = kv.iter().zip(to).map(|(f, t)| part(f, t.data_type())).collect::<Option<Fields>>()?;
+                DataType::Map(Arc::new(entries.as_ref().clone().with_data_type(DataType::Struct(kv))), *sorted)
+            }
+            _ => from.clone(),
+        },
+        (DataType::List(f), to) if is_list(to) => DataType::List(part(f, item(to)?)?),
+        (DataType::LargeList(f), to) if is_list(to) => DataType::LargeList(part(f, item(to)?)?),
+        (DataType::FixedSizeList(f, n), to) if is_list(to) => DataType::FixedSizeList(part(f, item(to)?)?, *n),
+        _ => from.clone(),
+    })
+}
+
+/// `c` as the type that `placed` gives of its own: the fields of its STRUCTs where they go, NULLs for one it lacks.
+fn place(c: &ArrayRef, placed: &DataType) -> Result<ArrayRef> {
+    let (DataType::Struct(from), DataType::Struct(into)) = (c.data_type(), placed) else {
+        return if c.data_type() == placed { Ok(c.clone()) } else { pondra_base::nested::rebuilt(c, placed, &place) };
+    };
+    if from == into {
+        return Ok(c.clone());
+    }
+    let (s, at) = (c.as_struct(), places(from, into).unwrap_or_default());
+    let columns = into.iter().zip(at).map(|(t, at)| match at {
+        Some(at) => place(s.column(at), t.data_type()),
+        None => Ok(new_null_array(t.data_type(), s.len())),
+    });
+    Ok(Arc::new(StructArray::try_new_with_length(into.clone(), columns.collect::<Result<_>>()?, s.nulls().cloned(), s.len())?))
+}
+
+/// A list's items' type, or a map's entries'.
+fn item(t: &DataType) -> Option<&DataType> {
+    match t {
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) | DataType::Map(f, _) => Some(f.data_type()),
+        _ => None,
+    }
+}
+
+/// That a `from` has a STRUCT whose fields don't go to `to`'s.
+fn unplaced(from: &DataType, to: &DataType) -> DataFusionError {
+    let said = |t| crate::type_names::name(t);
+    external(format!("cannot cast type {} to {}: a STRUCT's fields go by their names, and none is in both", said(from), said(to)), "42846")
+}
+
+/// The first field of a STRUCT in `from`, however deep, that a cast to `to` finds no field for, and leaves out.
+pub fn left_out<'a>(from: &'a DataType, to: &DataType) -> Option<&'a str> {
+    match (from, to) {
+        (DataType::Struct(fields), DataType::Struct(into)) => {
+            let at = places(fields, into).unwrap_or_default();
+            fields.iter().enumerate().find_map(|(i, f)| match at.iter().position(|at| *at == Some(i)) {
+                Some(t) => left_out(f.data_type(), into[t].data_type()),
+                None => Some(f.name().as_str()),
+            })
+        }
+        (DataType::Map(from, _), DataType::Map(to, _)) => match (from.data_type(), to.data_type()) {
+            (DataType::Struct(kv), DataType::Struct(to)) => kv.iter().zip(to).find_map(|(f, t)| left_out(f.data_type(), t.data_type())),
+            _ => None,
+        },
+        (from, to) if is_list(to) => left_out(item(from)?, item(to)?),
+        _ => None,
+    }
+}
+
 /// `from` on its way to `to`: each leaf that is misread as `to` has it, the rest as it was. It is `from` where Arrow's cast
-/// reads every leaf right. A struct's fields go to the ones the cast takes them for: by name where `to`'s are all there,
-/// else by position.
+/// reads every leaf right. (A `from` whose STRUCTs' fields are where `to` has them: `placed`.)
 fn towards(from: &DataType, to: &DataType) -> DataType {
     if misread(from, to) {
         return to.clone();
@@ -48,32 +148,20 @@ fn towards(from: &DataType, to: &DataType) -> DataType {
         t if t == *f.data_type() => f.clone(),
         t => Arc::new(f.as_ref().clone().with_data_type(t)),
     };
-    let item = |to: &DataType| match to {
-        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => Some(f.data_type().clone()),
-        _ => None,
-    };
+    let parts = |fields: &Fields, to: &Fields| DataType::Struct(fields.iter().zip(to).map(|(f, t)| part(f, t.data_type())).collect());
     match (from, to) {
-        (DataType::Struct(fields), DataType::Struct(into)) => {
-            let named = into.iter().all(|t| fields.iter().any(|f| f.name() == t.name()));
-            DataType::Struct(fields.iter().enumerate().map(|(i, f)| match if named { into.iter().find(|t| t.name() == f.name()) } else { into.get(i) } {
-                Some(t) => part(f, t.data_type()),
-                None => f.clone(),
-            }).collect::<Fields>())
-        }
+        (DataType::Struct(fields), DataType::Struct(into)) if fields.len() == into.len() => parts(fields, into),
         (DataType::Map(entries, sorted), DataType::Map(into, _)) => match (entries.data_type(), into.data_type()) {
-            // (a map's key and value by their places, whatever they are called)
-            (DataType::Struct(kv), DataType::Struct(to)) if kv.len() == to.len() => {
-                let kv = kv.iter().zip(to).map(|(f, t)| part(f, t.data_type())).collect::<Fields>();
-                DataType::Map(Arc::new(entries.as_ref().clone().with_data_type(DataType::Struct(kv))), *sorted)
-            }
+            (DataType::Struct(kv), DataType::Struct(to)) if kv.len() == to.len() => DataType::Map(Arc::new(entries.as_ref().clone().with_data_type(parts(kv, to))), *sorted),
             _ => from.clone(),
         },
-        (from, to) => match (from, item(to)) {
-            (DataType::List(f), Some(to)) => DataType::List(part(f, &to)),
-            (DataType::LargeList(f), Some(to)) => DataType::LargeList(part(f, &to)),
-            (DataType::FixedSizeList(f, n), Some(to)) => DataType::FixedSizeList(part(f, &to), *n),
+        (from, to) if is_list(to) => match (from, item(to)) {
+            (DataType::List(f), Some(to)) => DataType::List(part(f, to)),
+            (DataType::LargeList(f), Some(to)) => DataType::LargeList(part(f, to)),
+            (DataType::FixedSizeList(f, n), Some(to)) => DataType::FixedSizeList(part(f, to), *n),
             _ => from.clone(),
         },
+        _ => from.clone(),
     }
 }
 
@@ -97,11 +185,17 @@ pub fn cast_as(c: &ArrayRef, to: &DataType, lenient: bool) -> Result<ArrayRef> {
     }
 }
 
-/// `c` with each leaf inside it that Arrow's cast to `to` would misread as `to` has it (`towards`): `c` itself where there is none.
+/// `c` with its STRUCTs' fields where `to` has them (`placed`), and each leaf inside it that Arrow's cast to `to` would misread
+/// as `to` has it (`towards`): `c` itself where there is nothing to do.
 fn parts(c: &ArrayRef, to: &DataType, lenient: bool) -> Result<ArrayRef> {
-    match towards(c.data_type(), to) {
-        t if t == *c.data_type() || misread(c.data_type(), to) => Ok(c.clone()),
-        t => pondra_base::nested::rebuilt(c, &t, &|c, t| cast_as(c, t, lenient)),
+    if misread(c.data_type(), to) || !to.is_nested() || c.data_type() == to {
+        return Ok(c.clone());
+    }
+    let placed = placed(c.data_type(), to).ok_or_else(|| unplaced(c.data_type(), to))?;
+    let c = place(c, &placed)?;
+    match towards(&placed, to) {
+        t if t == placed => Ok(c),
+        t => pondra_base::nested::rebuilt(&c, &t, &|c, t| cast_as(c, t, lenient)),
     }
 }
 
@@ -241,7 +335,7 @@ static LEAVES: LazyLock<Vec<[Arc<ScalarUDF>; 2]>> = LazyLock::new(|| {
             let to = a[1].data_type();
             if misread(a[0].data_type(), to) { cast_as(&a[0], to, lenient) } else { parts(&a[0], to, lenient) }
         };
-        Arc::new(function(name, Signature::any(2, Volatility::Immutable), |t| towards(&t[0], &t[1]), body))
+        Arc::new(function(name, Signature::any(2, Volatility::Immutable), |t| towards(&placed(&t[0], &t[1]).unwrap_or_else(|| t[0].clone()), &t[1]), body))
     };
     let texts = |s: &'static Spelling| {
         let gives: fn(&[DataType]) -> DataType = if s.days.is_some() { |_| DataType::Date32 } else { |t| t[0].clone() };
@@ -261,7 +355,8 @@ pub(crate) fn to_nested(e: &Expr) -> bool {
     matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if field.data_type().is_nested())
 }
 
-/// A cast to a list, a struct or a map that Arrow would misread a leaf of, as a cast of its `pondra_leaves`.
+/// A cast to a list, a struct or a map that Arrow would misread a leaf of, or pair a STRUCT's fields wrongly in, as a cast of its
+/// `pondra_leaves`.
 pub(crate) fn read(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let (value, to, lenient) = match &e {
         Expr::Cast(c) if to_nested(&e) => (c.expr.as_ref(), c.field.data_type(), false),
@@ -269,7 +364,7 @@ pub(crate) fn read(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         _ => return Ok(Transformed::no(e)),
     };
     let Ok(from) = value.get_type(schema) else { return Ok(Transformed::no(e)) };
-    if towards(&from, to) == from {
+    if towards(&placed(&from, to).ok_or_else(|| unplaced(&from, to))?, to) == from {
         return Ok(Transformed::no(e));
     }
     let to = Expr::Literal(ScalarValue::try_from(to)?, None);
@@ -284,7 +379,7 @@ pub(crate) fn read(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{Int32Array, Int64Array, ListArray, StructArray};
+    use datafusion::arrow::array::{Float64Array, Int32Array, Int64Array, ListArray};
     use datafusion::arrow::datatypes::{Field, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
 
     const INTERVAL: DataType = DataType::Interval(IntervalUnit::MonthDayNano);
@@ -328,11 +423,27 @@ mod tests {
         assert_eq!(wide.as_primitive::<datafusion::arrow::datatypes::Date64Type>().value(0), 19_727 * 86_400_000);
     }
 
+    /// The field `left_out` names is one the cast leaves out: by name, by position where no name is in both, and inside a list or a map.
+    #[test]
+    fn a_field_a_cast_would_leave_out_is_named() {
+        let of = |names: &[&str]| DataType::Struct(names.iter().map(|n| Field::new(*n, DataType::Int32, true)).collect::<Vec<_>>().into());
+        let list = |t: DataType| DataType::List(Arc::new(Field::new("item", t, true)));
+        assert_eq!(left_out(&of(&["a", "b"]), &of(&["b", "a"])), None);
+        assert_eq!(left_out(&of(&["x", "a"]), &of(&["a"])), Some("x"));
+        assert_eq!(left_out(&of(&["x", "y"]), &of(&["a", "b"])), None, "by position: both have a place");
+        assert_eq!(left_out(&of(&["x", "y"]), &of(&["a"])), Some("x"), "no name in both, nor as many: none has a place");
+        assert_eq!(left_out(&of(&["b", "c"]), &of(&["a", "b"])), Some("c"), "b is b, and c isn't a");
+        assert_eq!(left_out(&of(&["b"]), &of(&["a", "b"])), None);
+        assert_eq!(left_out(&of(&["B", "A"]), &of(&["a", "b"])), None, "the letters tell");
+        assert_eq!(left_out(&list(of(&["a", "b"])), &list(of(&["a"]))), Some("b"));
+        assert_eq!(left_out(&DataType::Utf8, &of(&["a"])), None, "a text is read as the struct it writes");
+    }
+
     /// A struct's fields go where the cast takes them, and a field the target doesn't have, or that reads right, is left.
     #[test]
     fn a_leaf_is_read_at_any_depth() {
         let from = Fields::from(vec![Field::new("n", DataType::Float64, true), Field::new("i", DataType::Utf8, true), Field::new("s", DataType::Utf8, true)]);
-        let row: ArrayRef = Arc::new(StructArray::new(from, vec![Arc::new(datafusion::arrow::array::Float64Array::from(vec![2.5, 3.5])), texts(&[Some("5"), None]), texts(&[Some("x"), Some("y")])], None));
+        let row: ArrayRef = Arc::new(StructArray::new(from, vec![Arc::new(Float64Array::from(vec![2.5, 3.5])), texts(&[Some("5"), None]), texts(&[Some("x"), Some("y")])], None));
         let to = |names: [&str; 3]| DataType::Struct(Fields::from(vec![Field::new(names[0], INTERVAL, true), Field::new(names[1], DataType::Int32, true), Field::new(names[2], DataType::Utf8, true)]));
         let read = cast_as(&row, &to(["i", "n", "s"]), false).unwrap();
         let read = read.as_struct();
@@ -344,6 +455,46 @@ mod tests {
         let whole = cast_as(&deep, &list(DataType::Int64), false).unwrap();
         assert_eq!(whole.as_list::<i32>().value(0).as_ref(), &Int64Array::from(vec![Some(0), Some(2), None]) as &dyn Array);
         assert!(whole.is_null(1));
+    }
+
+    /// A STRUCT's fields go by their names, whatever their order and at any depth; one it lacks is NULL; by position only where no
+    /// name is in both and they are as many; else there is no cast.
+    #[test]
+    fn a_structs_fields_go_where_their_names_are() {
+        let of = |names: &[&str], nulls: Option<Vec<bool>>| -> ArrayRef {
+            let fields = names.iter().map(|n| Field::new(*n, DataType::Float64, true)).collect::<Fields>();
+            let columns = (0..names.len()).map(|i| Arc::new(Float64Array::from(vec![i as f64 + 0.5, i as f64 + 10.0])) as ArrayRef).collect();
+            Arc::new(StructArray::try_new_with_length(fields, columns, nulls.map(Into::into), 2).unwrap())
+        };
+        let to = |names: &[&str]| DataType::Struct(names.iter().map(|n| Field::new(*n, DataType::Int64, true)).collect::<Fields>());
+        let read = |c: &ArrayRef, names: &[&str]| -> Vec<Vec<Option<i64>>> {
+            let cast = cast_as(c, &to(names), false).unwrap();
+            assert_eq!(cast.data_type(), &to(names));
+            cast.as_struct().columns().iter().map(|c| c.as_primitive::<datafusion::arrow::datatypes::Int64Type>().iter().collect()).collect()
+        };
+        assert_eq!(read(&of(&["b"], None), &["a", "b"]), [vec![None, None], vec![Some(0), Some(10)]], "one it lacks");
+        assert_eq!(read(&of(&["b", "c"], None), &["a", "b"]), [vec![None, None], vec![Some(0), Some(10)]], "b is b, whatever is beside it");
+        assert_eq!(read(&of(&["b", "a"], None), &["a", "b"]), [vec![Some(2), Some(11)], vec![Some(0), Some(10)]]);
+        assert_eq!(read(&of(&["B", "a"], None), &["a", "b"]), [vec![Some(2), Some(11)], vec![Some(0), Some(10)]], "the letters tell");
+        assert_eq!(read(&of(&["a", "A"], None), &["A", "a"]), [vec![Some(2), Some(11)], vec![Some(0), Some(10)]], "unless both are there");
+        assert_eq!(read(&of(&["a"], None), &["A", "a"]), [vec![None, None], vec![Some(0), Some(10)]], "a value goes to one field");
+        assert_eq!(read(&of(&["c0", "c1"], None), &["a", "b"]), [vec![Some(0), Some(10)], vec![Some(2), Some(11)]], "a ROW's");
+        assert_eq!(read(&of(&["c0", "c1"], None), &["c1", "c2"]), [vec![Some(0), Some(10)], vec![Some(2), Some(11)]], "a ROW's into fields of such names");
+        assert_eq!(read(&of(&["c0", "c1"], None), &["c1", "c0"]), [vec![Some(2), Some(11)], vec![Some(0), Some(10)]], "each of them named");
+        assert_eq!(read(&of(&["c0"], None), &["c0", "c1"]), [vec![Some(0), Some(10)], vec![None, None]]);
+        assert_eq!(read(&of(&["a", "a"], None), &["a", "a"]), [vec![Some(0), Some(10)], vec![Some(2), Some(11)]], "two of one name");
+        assert_eq!(read(&of(&[], None), &["a", "b"]), [vec![None, None], vec![None, None]]);
+        let whole = cast_as(&of(&["b"], Some(vec![true, false])), &to(&["a", "b"]), false).unwrap();
+        assert_eq!((whole.is_null(0), whole.is_null(1)), (false, true), "its own NULLs stay");
+        for names in [&["x"][..], &["x", "y", "z"]] {
+            assert_eq!(code(cast_as(&of(names, None), &to(&["a", "b"]), false).unwrap_err()), "42846");
+        }
+
+        let lists = |c: ArrayRef| -> ArrayRef { Arc::new(ListArray::new(Arc::new(Field::new("item", c.data_type().clone(), true)), datafusion::arrow::buffer::OffsetBuffer::from_lengths([2]), c, None)) };
+        let deep = cast_as(&lists(of(&["b"], None)), &list(to(&["a", "b"])), false).unwrap();
+        assert_eq!(deep.data_type(), &list(to(&["a", "b"])));
+        let items = deep.as_list::<i32>().value(0);
+        assert_eq!((items.as_struct().column(0).null_count(), items.as_struct().column(1).as_ref()), (2, &Int64Array::from(vec![0, 10]) as &dyn Array), "in a list");
     }
 
     #[test]
