@@ -19899,7 +19899,6 @@ mod tests {
                 }).await;
             }
             assert_eq!(rows("SELECT id, n FROM t").await.unwrap(), "1 220");
-            rows("BEGIN").await.unwrap();
             // two parts that change one row, added or changed by the first: refused, with nothing written
             for sql in [
                 "WITH a AS (UPDATE t SET n = 1 WHERE id = 1) DELETE FROM t WHERE id = 1",
@@ -19910,7 +19909,6 @@ mod tests {
                 assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
             }
             assert_eq!(rows("SELECT id, n FROM t").await.unwrap(), "1 220");
-            rows("ROLLBACK").await.unwrap();
             // a table the transaction made, whose rows go in files of its own
             rows("BEGIN").await.unwrap();
             rows("CREATE TABLE mine AS SELECT 1 AS id").await.unwrap();

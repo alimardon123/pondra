@@ -928,8 +928,8 @@ mod tests {
             let w = of(sql).unwrap_or_else(|| panic!("not taken apart: {sql}")).unwrap_or_else(|e| panic!("{sql}: {e}"));
             how(&w.parts, &w.parts.iter().map(|p| p.reads.clone()).collect::<Vec<_>>(), &w.names).unwrap()
         };
-        // (nothing before it wrote; a query after a write; an INSERT that reads a table, by a WITH of its own too; one that reads no table)
-        assert_eq!(runs("WITH was AS (SELECT * FROM a), w AS (UPDATE a SET n = 1 RETURNING id) SELECT * FROM was JOIN w USING (id)"), [Now, Now, Apart]);
+        // (nothing before it wrote, or it reads other parts' rows alone; a query after a write; an INSERT that reads a table, by a WITH of its own too; one that reads no table)
+        assert_eq!(runs("WITH was AS (SELECT * FROM a), w AS (UPDATE a SET n = 1 RETURNING id) SELECT * FROM was JOIN w USING (id)"), [Now, Now, Now]);
         assert_eq!(runs("WITH i AS (INSERT INTO a (n) VALUES (1) ON CONFLICT DO NOTHING RETURNING id) SELECT id FROM i UNION ALL SELECT id FROM a WHERE n = 1"), [Now, Apart]);
         assert_eq!(runs("WITH d AS (DELETE FROM a RETURNING *) INSERT INTO b SELECT * FROM d WHERE id IN (SELECT id FROM a)"), [Now, Apart]);
         assert_eq!(runs("WITH d AS (DELETE FROM a RETURNING *), i AS (WITH x AS (SELECT * FROM a) INSERT INTO b SELECT * FROM x RETURNING *) SELECT count(*) FROM i"), [Now, Apart, Now]);
