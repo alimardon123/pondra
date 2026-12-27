@@ -34,7 +34,7 @@ use datafusion::physical_plan::{DisplayFormatType, ExecutionPlan, PhysicalExpr};
 use datafusion_datasource::boundary_stream::AlignedBoundaryStream;
 use datafusion_datasource::decoder::{deserialize_stream, DecoderDeserializer};
 use crate::codes::Coded;
-use crate::file_shape::{kept_columns, lines_at, look, syntax_of, Cut, Look, Syntax};
+use crate::file_shape::{kept_columns, read_at, lines_of, look, syntax_of, Cut, Look, Syntax};
 use crate::json_lines::lines;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
@@ -169,8 +169,10 @@ impl FileFormat for Json {
                     false => Look::default(),
                 };
                 let first = first_objects(store, object, compression, self.whole, most, look.whole);
-                let (first, places) = futures::try_join!(first, lines_at(store, object, &look.places, |b| b == b'\n'))?;
-                let more = places.iter().filter_map(|lines| crate::json_guess::guess(lines, usize::MAX));
+                let places = async { read_at(store, &object.location, &look.places).await.map_err(|e| DataFusionError::ObjectStore(Box::new(e))) };
+                let (first, places) = futures::try_join!(first, places)?;
+                let more = lines_of(places, object.size, 0, |b| b == b'\n');
+                let more = more.iter().filter_map(|lines| crate::json_guess::guess(lines, usize::MAX));
                 Ok(crate::file_types::guessed([first].into_iter().chain(more).collect()))
             }));
         }

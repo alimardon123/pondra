@@ -36,18 +36,18 @@ const RECORDS: usize = 1000;
 /// What is read of a JSON file to see its form (its first line, nearly always), and of how many files: those its columns are inferred from.
 /// The first one, whose lines may be all that are inferred from, is read as a CSV is.
 const HEAD: usize = 4096;
-const FILES: usize = 16;
+const FILES: usize = 32;
 /// What is looked at of a text file besides its first records, for its columns' types (`look`): pieces of it, at so many places.
 const PIECE: u64 = 16 * 1024;
 const PLACES: usize = 8;
 
-/// The files a listing's columns are guessed from: sixteen at most of those that hold anything, evenly among them, the first and the last
-/// of them too. The first one where none does.
+/// The files a listing's columns are guessed from, of those that hold anything: all of up to 32, else the first sixteen and as many evenly
+/// among the rest, the last one too. The first one where none does.
 pub fn looked(found: &[Found]) -> Vec<&Found> {
     let files: Vec<&Found> = found.iter().filter(|f| f.object.size > 0).collect();
     match files.len() {
         0 => found.iter().take(1).collect(),
-        n if n > FILES => (0..FILES).map(|k| files[k * (n - 1) / (FILES - 1)]).collect(),
+        n if n > FILES => (0..FILES / 2).chain((1..=FILES / 2).map(|k| FILES / 2 - 1 + k * (n - FILES / 2) / (FILES / 2))).map(|k| files[k]).collect(),
         _ => files,
     }
 }
@@ -72,22 +72,42 @@ pub fn look(size: u64, files: usize, lines: bool) -> Look {
     }
 }
 
-/// The whole lines of `file` at `places`: a piece goes from after its first line's end (`ends`) to its last one, or to the file's.
-pub async fn lines_at(store: &Arc<dyn ObjectStore>, file: &ObjectMeta, places: &[Range<u64>], ends: impl Fn(u8) -> bool) -> DfResult<Vec<Bytes>> {
+/// What is at `places` of the file at `at`. Nothing where its server reads no part of a file by itself: what isn't looked at is the scan's.
+pub async fn read_at(store: &Arc<dyn ObjectStore>, at: &Path, places: &[Range<u64>]) -> StoreResult<Vec<(Range<u64>, Bytes)>> {
     if places.is_empty() {
         return Ok(vec![]);
     }
-    let pieces = store.get_ranges(&file.location, places).await.map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?;
-    Ok(pieces.into_iter().zip(places).filter_map(|(piece, at)| {
-        let from = piece.iter().position(|b| ends(*b))? + 1;
-        let to = if at.end == file.size { piece.len() } else { piece.iter().rposition(|b| ends(*b))? + 1 };
-        Some(piece.slice(from..to)).filter(|p| !p.is_empty())
-    }).collect())
+    match store.get_ranges(at, places).await {
+        Ok(read) => Ok(places.iter().cloned().zip(read).collect()),
+        Err(datafusion::object_store::Error::NotSupported { .. }) => Ok(vec![]),
+        Err(e) => Err(e),
+    }
+}
+
+/// The whole lines in what was `read` at the places of a file of `size` bytes, past its first `known` ones: from after a piece's
+/// first line's end there (`ends`) to its last one, or to the file's.
+pub fn lines_of(read: Vec<(Range<u64>, Bytes)>, size: u64, known: u64, ends: impl Fn(u8) -> bool) -> Vec<Bytes> {
+    let lines = |(at, piece): (Range<u64>, Bytes)| {
+        let past = known.saturating_sub(at.start) as usize;
+        let from = past + piece.get(past..)?.iter().position(|b| ends(*b))? + 1;
+        let to = if at.end == size { piece.len() } else { piece.iter().rposition(|b| ends(*b))? + 1 };
+        (from < to).then(|| piece.slice(from..to))
+    };
+    read.into_iter().filter_map(lines).collect()
+}
+
+/// Whether a value over lines is in whole `lines` of a CSV: a place that begins inside one says nothing of the columns.
+pub fn over_lines(lines: &[Bytes], syntax: &Syntax) -> bool {
+    lines.iter().any(|lines| {
+        let mut records = Records::new(syntax, false);
+        records.feed(lines);
+        records.line_in_value()
+    })
 }
 
 /// `file`'s columns as `guess` finds them, read as `how` says: kept until the file changes, beside its `Shape`, under a key of their own.
 /// A store that gives a file no tag of its own content has them guessed again.
-pub async fn kept_columns(state: &dyn Session, file: &ObjectMeta, how: String, guess: impl Future<Output = DfResult<Schema>>) -> DfResult<Schema> {
+pub async fn kept_columns<E>(state: &dyn Session, file: &ObjectMeta, how: String, guess: impl Future<Output = std::result::Result<Schema, E>>) -> std::result::Result<Schema, E> {
     let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
     let key = Path::from(format!("{}#columns", file.location));
     let kept = cache.get(&key).filter(|c| c.is_valid_for(file) && file.e_tag.is_some() && c.meta.e_tag == file.e_tag);
@@ -234,11 +254,14 @@ async fn shape(state: &SessionState, spec: &Spec, file: &Found, first: bool, fil
         Ok(found)
     };
     // (at the same time: on a bucket the two take one round trip)
-    let places = async {
-        let read = if look.places.is_empty() { vec![] } else { file.store.get_ranges(&file.object.location, &look.places).await? };
-        Ok::<_, anyhow::Error>(look.places.iter().cloned().zip(read).collect())
-    };
-    let (found, places): (Vec<(String, String)>, _) = futures::try_join!(found, places)?;
+    let places = async { Ok::<_, anyhow::Error>(read_at(&file.store, &file.object.location, &look.places).await?) };
+    let (mut found, places): (Vec<(String, String)>, _) = futures::try_join!(found, places)?;
+    if spec.format == "csv" && !found.iter().any(|(k, _)| k == "newlines_in_values") {
+        let syntax = syntax(state, spec)?;
+        if over_lines(&lines_of(places.clone(), file.object.size, 0, |b| syntax.ends(b)), &syntax) {
+            found.push(("newlines_in_values".to_string(), "true".to_string())); // (past the first records)
+        }
+    }
     kept.put(&key, CachedFileMetadataEntry::new(file.object.clone(), Arc::new(Shape { of: file.full(), how, found: found.clone() })));
     Ok((found, Some(Read { start, places })))
 }

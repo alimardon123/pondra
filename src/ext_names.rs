@@ -704,11 +704,11 @@ fn kept_at(url: &ListingTableUrl, places: &(dyn Fn(&str) -> Vec<Path> + Sync)) -
     Ok(out)
 }
 
-/// The columns of a listing's files (`inferred`): every Parquet file's, else those of the sixteen that are `looked` at.
+/// The columns of a listing's files (`inferred`): every Parquet and Arrow file's, which say them, else those of the ones that are `looked` at.
 pub async fn schema_of(state: &SessionState, spec: &Spec, found: &[Found]) -> Result<Columns> {
     let format = file_format(spec, state)?;
     let store = found.first().context("no files")?.store.clone();
-    let files = if spec.format == "parquet" { found.iter().collect() } else { crate::file_shape::looked(found) };
+    let files = if matches!(spec.format.as_str(), "parquet" | "arrow") { found.iter().collect() } else { crate::file_shape::looked(found) };
     let files: Vec<ObjectMeta> = files.into_iter().map(|f| f.object.clone()).collect();
     let columns = inferred(format.as_ref(), state, &store, &files).await.with_context(|| format!("reading {}", spec.urls.join(", ")))?;
     // (Parquet and Arrow files say their columns' types; every other format's are guessed from a sample, an extension's too)
@@ -743,15 +743,22 @@ async fn noted(format: &dyn FileFormat, state: &dyn datafusion::catalog::Session
             r => return Ok(r?.into()),
         }
     }
-    let mut each = vec![]; // (in turn: a Parquet file's footer was kept when all of them were asked at once)
-    for f in files {
-        let schema = if format.get_ext() == "arrow" { arrow_file_schema(store, f).await? } else { None };
-        let schema = match schema {
-            Some(schema) => schema,
-            None => format.infer_schema(state, store, std::slice::from_ref(f)).await?.as_ref().clone(), // (an Arrow stream too)
-        };
-        each.push((f.location.filename().unwrap_or_default().to_string(), schema));
-    }
+    let arrow = format.get_ext() == "arrow";
+    let of = |f: &ObjectMeta| {
+        let f = f.clone();
+        async move {
+            let read = async {
+                let schema = if arrow { arrow_file_schema(store, &f).await? } else { None };
+                Ok(match schema {
+                    Some(schema) => schema,
+                    None => format.infer_schema(state, store, std::slice::from_ref(&f)).await?.as_ref().clone(), // (an Arrow stream too)
+                })
+            };
+            let schema = if arrow { crate::file_shape::kept_columns(state, &f, "arrow".into(), read).await? } else { read.await? };
+            anyhow::Ok((f.location.filename().unwrap_or_default().to_string(), schema))
+        }
+    };
+    let mut each: Vec<(String, Schema)> = futures::stream::iter(files.iter().map(of).collect::<Vec<_>>()).buffered(32).try_collect().await?;
     if each.len() == 1 {
         return Ok(Arc::new(each.remove(0).1).into());
     }
@@ -771,7 +778,7 @@ async fn csv_schema(csv: &CsvFormat, state: &dyn datafusion::catalog::Session, s
 /// The columns of one CSV of so many `files` (`csv_guess`), by its first records and by the lines at its places. What `csv_guess` doesn't
 /// read in the first ones is DataFusion's to refuse, in its own words; past them, it is the scan's.
 async fn csv_file_schema(csv: &CsvFormat, state: &dyn datafusion::catalog::Session, store: &Arc<dyn ObjectStore>, f: &ObjectMeta, files: usize) -> datafusion::error::Result<Schema> {
-    use crate::file_shape::{lines_at, look, pieces_of, syntax_of, Look};
+    use crate::file_shape::{lines_of, look, over_lines, pieces_of, read_at, syntax_of, Look};
     use datafusion::common::parsers::CompressionTypeVariant;
     use datafusion::datasource::file_format::DEFAULT_SCHEMA_INFER_MAX_RECORD;
     use datafusion::object_store::ObjectStoreExt;
@@ -800,12 +807,15 @@ async fn csv_file_schema(csv: &CsvFormat, state: &dyn datafusion::catalog::Sessi
             }
         }
         match guess {
-            Some(g) => Ok(g.columns(header, most > 0)),
-            None => Ok(csv.infer_schema_from_stream(state, most, futures::stream::iter(seen).map(Ok).chain(pieces)).await?.0),
+            Some(g) => Ok((g.columns(header, most > 0), g.read)),
+            None => Ok((csv.infer_schema_from_stream(state, most, futures::stream::iter(seen).map(Ok).chain(pieces)).await?.0, 0)),
         }
     };
     let syntax = syntax_of(csv);
-    let (first, places) = futures::try_join!(first, lines_at(store, f, &look.places, |b| syntax.ends(b))).map_err(named)?;
+    let places = async { read_at(store, &f.location, &look.places).await.map_err(|e| DataFusionError::ObjectStore(Box::new(e))) };
+    let ((first, known), places) = futures::try_join!(first, places).map_err(named)?;
+    // (past the first records, so none of them is the header, wherever blank lines or comments put it)
+    let places = Some(lines_of(places, f.size, known, |b| syntax.ends(b))).filter(|p| !over_lines(p, &syntax)).unwrap_or_default();
     let first = renamed(first, header);
     let more = places.iter().filter_map(|lines| {
         let mut g = crate::csv_guess::Guess::new(o)?;
@@ -1465,6 +1475,26 @@ mod tests {
                 assert_eq!(read.iter().map(|b| b.num_rows()).sum::<usize>(), rows, "{rows} {odd} {format}");
             }
         }
+        // (a place that begins inside a quoted value says nothing of the columns; and where blank lines or comments come before the header, no place takes it for a row)
+        let letters: String = std::iter::once("a,b\n".to_string()).chain((0..9000).map(|i| format!("{i},plain\n"))).chain((9000..12_000).map(|i| format!("{i},\"{}\"\n", "Dear Ann, thanks\n".repeat(8)))).collect();
+        let below = |top: &str, size: usize| {
+            let rows: String = std::iter::once(format!("{top}a,b\n")).chain((0..size / 8).map(|i| format!("{i:07},{i}\n").trim_start_matches('0').to_string())).collect();
+            let mut text = rows[..rows[..size].rfind('\n').unwrap() + 1].to_string();
+            text += &"\n".repeat(size - text.len());
+            text
+        };
+        let mut files = vec![("letters".to_string(), letters)];
+        for size in [131_072, 131_073, 131_500, 133_000] {
+            files.extend([(format!("blank{size}"), below("\n\n\n", size)), (format!("comment{size}"), below("# one\n# two\n", size))]);
+        }
+        for (name, text) in files {
+            store.put(&Path::from(format!("g/{name}.csv")), PutPayload::from(bytes::Bytes::from(text))).await.unwrap();
+            let options = if name.starts_with("comment") { BTreeMap::from([("comment".to_string(), "#".to_string())]) } else { BTreeMap::new() };
+            let spec = Spec { urls: vec![format!("mem:///g/{name}.csv")], format: "csv".to_string(), options };
+            let read = read_all(&ctx, &spec).await.unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert_eq!((read[0].schema().field(0).name().as_str(), read[0].schema().field(0).data_type()), ("a", &DataType::Int64), "{name}");
+            assert!(name != "letters" || read.iter().map(|b| b.num_rows()).sum::<usize>() == 12_000);
+        }
         // (what is wrong past the first records is the scan's to say, with the line: the guess is those records')
         let text: String = std::iter::once("a,b\n".to_string()).chain((0..1500).map(|i| if i == 1400 { "1,2,3\n".into() } else { format!("{i},{i}\n") })).collect();
         store.put(&Path::from("g/broken.csv"), PutPayload::from(bytes::Bytes::from(text))).await.unwrap();
@@ -1492,6 +1522,34 @@ mod tests {
             let read = read_all(&ctx, &spec).await.unwrap();
             let sum: f64 = read.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Float64Array>().unwrap().values().to_vec()).sum();
             assert_eq!(sum, 1_124_250.5, "{format}");
+        }
+    }
+
+    /// Of many files the first sixteen are looked at and as many of the rest; Arrow files, which say their types, are asked every one.
+    #[tokio::test]
+    async fn many_files_are_looked_at_from_the_first_to_the_last() {
+        use datafusion::arrow::array::{ArrayRef, Float64Array, Int64Array, RecordBatch};
+        let ctx = SessionContext::new();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store.clone());
+        for i in 0..40 {
+            let odd = i == 1 || i == 39;
+            let column: ArrayRef = if i == 21 { Arc::new(Float64Array::from(vec![2.5])) } else { Arc::new(Int64Array::from(vec![i])) };
+            let batch = RecordBatch::try_from_iter([("n", column)]).unwrap();
+            let mut file = datafusion::arrow::ipc::writer::FileWriter::try_new(vec![], &batch.schema()).unwrap();
+            file.write(&batch).unwrap();
+            let json = if odd { "{\"n\": 0.5, \"z\": 1}\n".to_string() } else { format!("{{\"n\": {i}}}\n") };
+            for (format, bytes) in [("csv", format!("n\n{}\n", if odd { "0.5".into() } else { i.to_string() }).into_bytes()), ("json", json.into_bytes()), ("arrow", file.into_inner().unwrap())] {
+                store.put(&Path::from(format!("m/{i:02}.{format}")), PutPayload::from(bytes::Bytes::from(bytes))).await.unwrap();
+            }
+        }
+        let whole: f64 = (0..40).sum::<i64>() as f64;
+        for (format, want) in [("csv", whole - 40.0 + 1.0), ("json", whole - 40.0 + 1.0), ("arrow", whole - 21.0 + 2.5)] {
+            let spec = Spec { urls: vec![format!("mem:///m/*.{format}")], format: format.to_string(), options: BTreeMap::new() };
+            let read = read_all(&ctx, &spec).await.unwrap_or_else(|e| panic!("{format}: {e:#}"));
+            let sum: f64 = read.iter().flat_map(|b| b.column_by_name("n").unwrap().as_any().downcast_ref::<Float64Array>().unwrap().values().to_vec()).sum();
+            assert_eq!(sum, want, "{format}");
+            assert!(format != "json" || read[0].schema().field_with_name("z").is_ok(), "{format}");
         }
     }
 

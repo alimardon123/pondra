@@ -41,6 +41,7 @@ pub(crate) struct Guess {
     first: Vec<Kinds>,
     rest: Vec<Kinds>,
     records: Option<usize>, // (after the first one)
+    pub read: u64, // (the bytes of the records that were read)
 }
 
 impl Guess {
@@ -50,7 +51,7 @@ impl Guess {
         let reader = csv_core::ReaderBuilder::new().delimiter(o.delimiter).quote(o.quote).escape(o.escape).comment(o.comment).terminator(end).build();
         let null = o.null_regex.as_ref().map(|r| Regex::new(r)).transpose().ok()?;
         let any_length = o.truncated_rows.unwrap_or(false);
-        Some(Guess { reader, null, any_length, out: vec![0; 1024], ends: vec![0; 64], filled: (0, 0), names: vec![], first: vec![], rest: vec![], records: None })
+        Some(Guess { reader, null, any_length, out: vec![0; 1024], ends: vec![0; 64], filled: (0, 0), names: vec![], first: vec![], rest: vec![], records: None, read: 0 })
     }
 
     /// Reads the next bytes, or the file's end, until `most` records are read, a header not counted: whether they are. None for what a
@@ -63,6 +64,7 @@ impl Guess {
             }
             let (got, read, wrote, ended) = self.reader.read_record(input, &mut self.out[self.filled.0..], &mut self.ends[self.filled.1..]);
             input = &input[read..];
+            self.read += read as u64;
             self.filled = (self.filled.0 + wrote, self.filled.1 + ended);
             match got {
                 InputEmpty => {}
