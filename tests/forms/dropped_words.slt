@@ -1,0 +1,349 @@
+# Words of a write or a definition that were read by nothing: DELETE FROM t PARTITION (p) deleted every row of t, and
+# DROP TEMPORARY TABLE t the lake's own. Each is refused, naming what to write, and nothing changes.
+
+statement ok
+CREATE TABLE dwo (id INT PRIMARY KEY, k TEXT, n INT)
+
+statement ok
+INSERT INTO dwo VALUES (1, 'a', 10), (2, 'b', NULL), (3, 'a', 30)
+
+statement error 0A000 PARTITION
+UPDATE dwo PARTITION (p) SET n = 0
+
+statement error 0A000 PARTITION
+DELETE FROM dwo PARTITION (p) WHERE id = 1
+
+statement error 0A000 PARTITION
+MERGE INTO dwo PARTITION (p) USING (SELECT 1 AS id) AS s ON dwo.id = s.id WHEN MATCHED THEN DELETE
+
+statement error 42601
+DELETE FROM dwo AS q(a, b, c) WHERE a = 1
+
+statement error 42601
+UPDATE dwo q(a, b, c) SET n = 0
+
+statement error 0A000 DROP TABLE
+DROP TEMPORARY TABLE dwo
+
+query IIT
+SELECT id, n, k FROM dwo ORDER BY id
+----
+1 10 a
+2 NULL b
+3 30 a
+
+statement error 0A000 OPTIONS
+CREATE SCHEMA dwo_s OPTIONS (description = 'x')
+
+statement error 0A000 security_barrier
+CREATE VIEW dwo_v WITH (security_barrier = true) AS SELECT 1 AS a
+
+statement ok
+CREATE VIEW dwo_v WITH (security_invoker = true) AS SELECT 1 AS a
+
+# (made anew)
+statement ok
+CREATE OR ALTER VIEW dwo_v AS SELECT 2 AS a
+
+query I
+SELECT a FROM dwo_v
+----
+2
+
+statement error 0A000 COMMENT ON VIEW
+CREATE VIEW dwo_w COMMENT = 'x' AS SELECT 1 AS a
+
+statement error 0A000 ClickHouse
+CREATE MATERIALIZED VIEW dwo_m TO dwo AS SELECT 1 AS a
+
+statement error 42601 multiple default values
+CREATE TABLE dwo_d (a INT DEFAULT 1 DEFAULT 2)
+
+statement error 42601 conflicting NULL/NOT NULL
+CREATE TABLE dwo_d (a INT NULL NOT NULL)
+
+statement error 42703 nosuch
+CREATE TABLE dwo_d (a INT, PRIMARY KEY (nosuch))
+
+statement error 0A000 CONSTRAINT name EXPECT
+CREATE TABLE dwo_d (a INT, CHECK (a > 0) NOT ENFORCED)
+
+statement ok
+CREATE TABLE dwo_e (a INT, CONSTRAINT dwo_p EXPECT (a > 0))
+
+statement ok
+INSERT INTO dwo_e VALUES (1), (-1)
+
+query I
+SELECT a FROM dwo_e ORDER BY a
+----
+-1
+1
+
+statement error 42601 multiple default values
+ALTER TABLE dwo_e ADD COLUMN b INT DEFAULT 1 DEFAULT 2
+
+statement error 42601 conflicting NULL/NOT NULL
+ALTER TABLE dwo_e ADD COLUMN b INT NULL NOT NULL
+
+statement error 0A000 ON CLUSTER
+ALTER TABLE dwo_e ON CLUSTER c DROP COLUMN a
+
+statement error 42809 DISTINCT specified, but abs
+CREATE TABLE dwo_d (a INT CHECK (abs(DISTINCT a) > 0))
+
+statement error 42809 DISTINCT specified, but abs
+CREATE TABLE dwo_d (a INT DEFAULT (abs(DISTINCT -5)))
+
+# (columns that the table keeps unique, in any order, or its key; a table that keeps none takes any)
+statement error 42P10 ON CONFLICT (id)
+INSERT INTO dwo VALUES (1, 'z', 5) ON CONFLICT (k) DO UPDATE SET n = excluded.n
+
+statement ok
+INSERT INTO dwo VALUES (1, 'z', 5) ON CONFLICT (id) DO UPDATE SET n = excluded.n
+
+query IIT
+SELECT id, n, k FROM dwo ORDER BY id
+----
+1 5 a
+2 NULL b
+3 30 a
+
+# (a function goes by the types of its arguments, where the statement names them)
+statement ok
+CREATE FUNCTION dwo_f(x INT) RETURNS INT AS 'SELECT x + 1' LANGUAGE sql
+
+statement error 42883
+DROP FUNCTION dwo_f(TEXT)
+
+statement error 42883
+DROP FUNCTION dwo_f(INT, INT)
+
+query I
+SELECT dwo_f(1)
+----
+2
+
+statement error 0A000 DROP FUNCTION
+DROP TEMPORARY FUNCTION dwo_f
+
+statement ok
+DROP FUNCTION dwo_f(INTEGER)
+
+statement error only one is read here
+CREATE FUNCTION dwo_g(x INT) RETURNS INT AS 'SELECT x + 1; SELECT x + 2' LANGUAGE sql
+
+statement ok
+CREATE FUNCTION dwo_h(x STRING) RETURNS INT AS 'SELECT length(x)' LANGUAGE sql
+
+statement ok
+DROP FUNCTION dwo_h(TEXT)
+
+# (a body in quotes is read as the statement around it is: `x ISNULL` was x under that name, and `1_000` was 1)
+statement ok
+CREATE FUNCTION dwo_n(x INT) RETURNS BOOLEAN LANGUAGE sql AS 'SELECT x ISNULL'
+
+query TT
+SELECT dwo_n(1), dwo_n(NULL)
+----
+false true
+
+statement ok
+CREATE FUNCTION dwo_k(x INT) RETURNS INT LANGUAGE sql AS 'SELECT x + 1_000 + 0x10'
+
+query I
+SELECT dwo_k(1)
+----
+1017
+
+# (and read by the front's hooks: `^` was an XOR in one, a power in every statement)
+statement ok
+CREATE FUNCTION dwo_p(a INT) RETURNS DOUBLE LANGUAGE sql AS 'SELECT a ^ 2 + 1'
+
+statement ok
+CREATE FUNCTION dwo_q(a INT) RETURNS DOUBLE LANGUAGE sql AS 'sqrt(a ^ 4)'
+
+statement ok
+CREATE FUNCTION dwo_b(a INT) RETURNS BOOLEAN LANGUAGE sql AS 'SELECT a BETWEEN SYMMETRIC 3 AND 1'
+
+query RRTT
+SELECT dwo_p(3), dwo_q(3), dwo_b(2), dwo_b(4)
+----
+10 9 true false
+
+statement ok
+CREATE FUNCTION dwo_r() RETURNS TABLE (id INT, none BOOLEAN) LANGUAGE sql AS 'SELECT id, n ISNULL FROM dwo WHERE k NOTNULL'
+
+query IT
+SELECT id, none FROM dwo_r() ORDER BY id
+----
+1 false
+2 true
+3 false
+
+# (a statement of Pondra's own has the two words too)
+statement ok
+CREATE TASK dwo_t SCHEDULE '1 day' AS DELETE FROM dwo_e WHERE a ISNULL
+
+statement ok
+DROP TASK dwo_t
+
+statement ok
+CREATE TABLE dwo_vk (a INT, CHECK (a NOTNULL) ON VIOLATION DROP ROW)
+
+statement ok
+INSERT INTO dwo_vk VALUES (NULL), (1)
+
+query I
+SELECT a FROM dwo_vk
+----
+1
+
+# (a macro's body has none of the call's clauses, so the total below was every row's)
+statement ok
+CREATE MACRO dwo_tot(a) AS sum(a)
+
+query I
+SELECT dwo_tot(n) FROM dwo
+----
+35
+
+statement error 42809 FILTER specified, but dwo_tot
+SELECT dwo_tot(n) FILTER (WHERE id < 2) FROM dwo
+
+statement error 42809 OVER specified, but dwo_tot
+SELECT dwo_tot(n) OVER (ORDER BY id) FROM dwo
+
+statement error 42809 DISTINCT specified, but dwo_tot
+SELECT dwo_tot(DISTINCT n) FROM dwo
+
+statement error 42809 FILTER specified, but dwo_k
+SELECT dwo_k(1) FILTER (WHERE false)
+
+# (one row by its key, and an upsert's, which are worked out without a plan)
+statement error 42809 FILTER specified, but abs
+UPDATE dwo SET n = abs(n) FILTER (WHERE false) WHERE id = 1
+
+statement error 42809 OVER specified, but abs
+UPDATE dwo SET n = abs(n) OVER () WHERE id = 1
+
+statement error 42809 FILTER specified, but abs
+INSERT INTO dwo VALUES (1, 'z', 5) ON CONFLICT (id) DO UPDATE SET n = abs(excluded.n) FILTER (WHERE false)
+
+statement ok
+INSERT INTO dwo VALUES (1, 'z', 6) ON CONFLICT (id, id) DO UPDATE SET n = excluded.n
+
+query IIT
+SELECT id, n, k FROM dwo ORDER BY id
+----
+1 6 a
+2 NULL b
+3 30 a
+
+# (an INTO stands in the first SELECT, for all of a UNION; it made no table)
+statement ok
+SELECT 1 AS a INTO dwo_u UNION ALL SELECT 2
+
+query I
+SELECT a FROM dwo_u ORDER BY a
+----
+1
+2
+
+statement error 42601 INTO is not allowed here
+SELECT 1 AS a UNION ALL SELECT 2 INTO dwo_w
+
+statement error 42601 INTO is not allowed here
+SELECT * FROM (SELECT 1 AS a INTO dwo_w) s
+
+# (a bare name is the search path's, in each place a statement has one)
+statement ok
+CREATE SCHEMA dwo_s
+
+statement ok
+CREATE SEQUENCE dwo_s.one
+
+statement ok
+ALTER SEQUENCE dwo_s.one RENAME TO two
+
+query I
+SELECT nextval('dwo_s.two')
+----
+1
+
+statement ok
+SET search_path TO dwo_s
+
+statement ok
+SELECT 1 AS a INTO dwo_i
+
+statement ok
+CREATE TABLE dwo_j AS SELECT 2 AS a
+
+statement ok
+ALTER TABLE dwo_i SWAP WITH dwo_j
+
+statement ok
+RESET search_path
+
+query II
+SELECT (SELECT a FROM dwo_s.dwo_i), (SELECT a FROM dwo_s.dwo_j)
+----
+2 1
+
+# (a type's USING, a new default and an expectation are asked as a CHECK is)
+statement ok
+CREATE TABLE dwo_y (a INT)
+
+statement error 42809 FILTER specified, but abs is not an aggregate function
+ALTER TABLE dwo_y ALTER COLUMN a TYPE BIGINT USING abs(a) FILTER (WHERE false)
+
+statement error 42809 OVER specified, but abs is not a window function
+ALTER TABLE dwo_vk ALTER COLUMN a SET DEFAULT abs(3) OVER ()
+
+statement error 42809 DISTINCT specified, but abs is not an aggregate function
+ALTER TABLE dwo_vk ADD CONSTRAINT dwo_x EXPECT (abs(DISTINCT a) > 0)
+
+statement error 42809 FILTER specified, but abs is not an aggregate function
+CREATE TABLE dwo_w (a INT, CONSTRAINT p EXPECT (abs(a) FILTER (WHERE false) > 0))
+
+# (isnull and notnull are names where they stand as one: a column, a table, an alias)
+statement ok
+CREATE TABLE notnull (k INT, isnull INT)
+
+statement ok
+INSERT INTO notnull VALUES (1, 5), (1, 6), (2, NULL)
+
+query II
+SELECT DISTINCT ON (k) isnull, k FROM notnull ORDER BY k, isnull
+----
+5 1
+NULL 2
+
+query I
+SELECT * EXCLUDE isnull FROM notnull ORDER BY k
+----
+1
+1
+2
+
+query I
+SELECT isnull.k FROM notnull isnull JOIN notnull b ON isnull.k = b.k AND b.isnull ISNULL
+----
+2
+
+query I
+WITH isnull AS (SELECT 1 AS a) SELECT a FROM (SELECT a FROM isnull) notnull
+----
+1
+
+query TTTT
+SELECT (1 + 1) ISNULL, 'a' NOTNULL, E'x' ISNULL, (SELECT max(k) FROM notnull) NOTNULL
+----
+false true false true
+
+statement ok
+ALTER TABLE notnull DROP COLUMN IF EXISTS isnull
+
+statement ok
+DROP TABLE notnull

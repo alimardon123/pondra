@@ -420,11 +420,18 @@ pub struct Attached {
     /// which are what they were when it was attached (a node of a build before connections reads those).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
+    /// A branch's copy of its base's attachment, not yet bound here (`branch::copied`). Read-only: an attachment over a
+    /// connection that waits is marked here too (`ext::read_attached`), so it waits with its connection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
 }
 
 /// The table of files a name of an attached catalog is (None: not one of theirs).
 pub fn attached_table(all: &[(String, Attached)], parts: &[String]) -> Result<Option<String>> {
     let Some((_, a)) = all.iter().find(|(n, _)| *n == parts[0]) else { return Ok(None) };
+    if a.waiting {
+        return Err(crate::branch::attachment_waits(&parts[0]));
+    }
     let rest = &parts[1..];
     if a.kind == "kafka" {
         let [topic] = rest else { bail!("{}: a Kafka cluster's topics are {0}.topic", parts[0]) };
@@ -665,6 +672,7 @@ pub async fn listed(state: &SessionState, spec: &Spec, places: &(dyn Fn(&str) ->
                 let put_as = |o: &ObjectMeta| Some(percent_encoding::percent_decode_str(o.location.as_ref()).decode_utf8().ok()?.into_owned()).filter(|n| *n != o.location.as_ref() && places(n).contains(&o.location));
                 there.retain(|o| below(o.location.as_ref(), at.prefix()) || named.contains(&o.location) || put_as(o).is_some_and(|n| below(&n, url.prefix())));
             }
+            there.retain(|o| !crate::lake_files::hidden(o.location.as_ref(), at.prefix().as_ref())); // (as `files('…')` lists)
             objects.extend(there.into_iter().map(|o| (at.clone(), o)));
             if glob.is_none() && !u.ends_with('/') && !objects.is_empty() {
                 break; // (one file, found)
