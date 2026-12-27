@@ -25,9 +25,12 @@ use datafusion::logical_expr::logical_plan::{Distinct, DistinctOn, Filter, Limit
 use datafusion::logical_expr::{cast, lit, Aggregate, Expr, LogicalPlan, SortExpr, Subquery, WindowFrameUnits, WindowFunctionDefinition};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::memory::LazyMemoryExec;
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::unnest::UnnestExec;
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
@@ -440,8 +443,9 @@ fn windows_in_turn(e: &Expr) -> bool {
 
 /// An aggregate that takes its rows in turn, over a list's items, a series or a window's rows, takes them from one thread:
 /// `array_agg(x) FROM unnest(l) AS u(x)` is the list again, as in Postgres and DuckDB. DataFusion deals such rows out a batch at
-/// a time to as many threads as there are, and an array of more than 8,192 items came back in another order. Just after the
-/// rule that puts those exchanges in (`EnsureRequirements`).
+/// a time to as many threads as there are, and an array of more than 8,192 items came back in another order. So do a recursive
+/// CTE's rows, whose every step is a batch, and a statement answers them as they were made (`made_in_turn`). Just after the rule
+/// that puts those exchanges in (`EnsureRequirements`).
 #[derive(Debug)]
 pub struct Undealt;
 
@@ -462,6 +466,23 @@ fn undealt(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan
     }
 }
 
+/// A statement's `plan` that answers a recursive CTE's rows in the order they were made, as Postgres does and its programs count
+/// on: `WITH RECURSIVE t(n) AS (…) SELECT n FROM t WHERE n > 3 LIMIT 5` is the first five. None where no exchange dealt them out.
+fn made_in_turn(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if let Some(r) = plan.downcast_ref::<RepartitionExec>() {
+        let mut from = r.input();
+        while let Some(input) = kept_in_turn(from) {
+            from = input;
+        }
+        return if from.is::<RecursiveQueryExec>() { undealt(plan) } else { Ok(None) };
+    }
+    let gathers = plan.is::<CoalescePartitionsExec>() || plan.is::<GlobalLimitExec>() || plan.is::<LocalLimitExec>();
+    match kept_in_turn(plan).or_else(|| plan.children().first().copied().filter(|_| gathers)) {
+        Some(input) => made_in_turn(input)?.map(|input| replace_children_if_necessary(Arc::clone(plan), vec![input])).transpose(),
+        None => Ok(None),
+    }
+}
+
 /// The input of a step that hands its rows on in turn.
 fn kept_in_turn(plan: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionPlan>> {
     plan.downcast_ref::<ProjectionExec>().map(|p| p.input()).or_else(|| plan.downcast_ref::<FilterExec>().map(|f| f.input()))
@@ -470,16 +491,17 @@ fn kept_in_turn(plan: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionPlan>
 fn comes_in_turn(plan: &Arc<dyn ExecutionPlan>) -> bool {
     match kept_in_turn(plan) {
         Some(input) => comes_in_turn(input),
-        None => plan.is::<UnnestExec>() || plan.is::<LazyMemoryExec>() || plan.is::<BoundedWindowAggExec>() || plan.is::<WindowAggExec>(),
+        None => plan.is::<UnnestExec>() || plan.is::<LazyMemoryExec>() || plan.is::<BoundedWindowAggExec>() || plan.is::<WindowAggExec>() || plan.is::<RecursiveQueryExec>(),
     }
 }
 
 impl PhysicalLooks for Undealt {
-    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool { any_exec(plan, &mut exec_in_turn) }
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool { any_exec(plan, &mut |p| exec_in_turn(p) || p.is::<RecursiveQueryExec>()) }
 }
 
 impl PhysicalOptimizerRule for Undealt {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        let plan = made_in_turn(&plan)?.unwrap_or(plan);
         crate::optimize::execs_up(plan, &mut |p| {
             let input = match p.children().first() {
                 Some(input) if exec_in_turn(&p) => undealt(input)?,
@@ -564,6 +586,27 @@ mod tests {
         ] {
             let plan = planned(&ctx, sql).await;
             assert_eq!(sorts(&plan), left, "{sql}\n{plan}");
+        }
+    }
+
+    /// A recursive CTE's rows come in the order they were made: to the statement's own answer through its WHERE and LIMIT, and to
+    /// what reads rows in turn. What puts them in another order anyway still has them dealt out to its threads.
+    #[tokio::test]
+    async fn a_recursion_answers_in_the_order_its_rows_were_made() {
+        let ctx = tables().await;
+        let t = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 9)";
+        let dealt = |plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>| {
+            let shown = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+            shown.split("RecursiveQueryExec").next().is_some_and(|above| above.contains("RoundRobin"))
+        };
+        for (sql, left) in [
+            ("SELECT n FROM t WHERE n > 3", false),
+            ("SELECT n * 2 FROM t WHERE n % 2 = 1 LIMIT 3", false),
+            ("SELECT array_agg(n) FROM t WHERE n > 3", false),
+            ("SELECT n % 3, count(*) FROM t WHERE n > 3 GROUP BY 1", true),
+        ] {
+            let plan = crate::engine::sql(&ctx, &format!("{t} {sql}")).await.unwrap().create_physical_plan().await.unwrap();
+            assert_eq!(dealt(&plan), left, "{sql}\n{}", datafusion::physical_plan::displayable(plan.as_ref()).indent(false));
         }
     }
 }
