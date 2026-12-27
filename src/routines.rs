@@ -1342,9 +1342,14 @@ impl Who {
 
     /// The token the Python code it runs calls back with (`auth::lend`): its sign-in's, with this call's role and scope, as
     /// `asker` says it. So what a migration's procedure writes is by whoever applies, who holds APPLY and not Admin, as the
-    /// apply's own statements are (`apply::raised`), never by the node. The node's own work's (no sign-in): its role's.
+    /// apply's own statements are (`apply::raised`), never by the node. The node's own work's (no sign-in): its role's, with the fence of the task it runs (`runs::Task::fence`).
     pub fn lend(&self, home: &Lake) -> crate::auth::Lease {
-        crate::auth::lend(home, self.by.as_ref().map(|_| self.asker()), self.role, self.files)
+        let fenced = |f: &crate::protect::Fence| {
+            let p = crate::auth::Principal::of(self.role);
+            crate::auth::Principal { scope: p.scope.clone().fenced(f.clone()), ..p }
+        };
+        let by = self.by.as_ref().map(|_| self.asker()).or_else(|| self.scope.fence().map(fenced));
+        crate::auth::lend(home, by, self.role, self.files)
     }
 }
 
@@ -1680,6 +1685,9 @@ async fn steps(app: &App, sql: &str, who: Who, job: Option<&str>) -> Result<Opti
     for (part, _) in &parts {
         let stmt = one_part(part)?;
         crate::rights::may_write(&who.asker(), &stmt)?;
+        if let Some(f) = who.scope.fence() {
+            crate::protect::outside(&app.lake, &stmt, f).await?;
+        }
         if let Stmt::Ddl(ds) = &stmt {
             for d in ds {
                 crate::protect::check_ddl(&app.lake, d).await?;

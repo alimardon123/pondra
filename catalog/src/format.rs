@@ -95,7 +95,8 @@ use std::time::Duration;
 /// 38: a logged batch's numbers kept packed, which a node from before would read as the numbers (`PACKED`, ADR-108).
 /// 39: a database's approval (`protect::Protection::approval`, E3), which a node from before reads the protection without, and
 /// would let a project's plan through unapproved (`APPROVAL`).
-pub const FORMAT: u32 = APPROVAL;
+/// 40: a task's fence (`runs::Task::fence`, ADR-163), which a node from before would run the task without (`FENCED`).
+pub const FORMAT: u32 = FENCED;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
 /// it once every node knows it (`raise`), and a form that leads a lake in memory or a folder alone as it opens (`alone`). The commit sets the
@@ -296,6 +297,10 @@ pub const PACKED: u32 = 38;
 /// it. A node from before reads the protection without it, and would let such a plan through. A lake moves to it only by
 /// `require`, when an approval is first set (`protect::set_approval`); a new lake starts at `PACKED`, as it did.
 pub const APPROVAL: u32 = 39;
+
+/// The format whose tasks may hold a project's fence (ADR-163): what each run may change. A node from before would skip it and
+/// run the task unfenced. A lake moves to it only by `require`, when such a task is first made (`runs::create_task`).
+pub const FENCED: u32 = 40;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it

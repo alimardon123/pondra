@@ -5086,7 +5086,8 @@ async fn moved_keys(lake: &Lake, name: &str, stored: &TableMeta, old: &[RecordBa
         false => None,
     };
     let kept: Vec<Option<bool>> = texts.iter().enumerate().map(|(i, k)| if freed.contains(k) { Some(false) } else { theirs.as_ref().and_then(|t| t[i]) }).collect();
-    crate::constraints::key_check_over(lake, name, stored, &all, &kept, false).await
+    crate::constraints::key_check_over(lake, name, stored, &all, &kept, false).await?;
+    crate::change::moved_in_order(lake, name, stored, old, new, lake.visible()).await
 }
 
 /// What a transaction's statements know of who holds a value of one of a table's UNIQUEs (`unique_values`), kept from one to the
