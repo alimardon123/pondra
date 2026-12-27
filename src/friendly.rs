@@ -104,7 +104,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         Pass {
             name: "friendly.text",
             order: 40,
-            words: vec![],
+            words: vec!["isnull", "notnull"],
             marks: vec![&["^"], &[":"], &["0x"], &["0o"], &["0b"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
             literals: false,
             run: Run::Text(text),
@@ -194,7 +194,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             // (`CHAR VARYING`, `DEFAULT VALUES`, `ESCAPE '…'`, an array literal or
             // `ARRAY[`, a JSONPath after `->` or `->>`, a national string `N'…'`, DuckDB's `#n`)
             marks: vec![&["+0'"], &["+1'"], &["+2'"], &["+3'"], &["+4'"], &["+5'"], &["+6'"], &["+7'"], &["+8'"], &["+9'"], &["-0'"], &["-1'"], &["-2'"], &["-3'"], &["-4'"], &["-5'"], &["-6'"], &["-7'"], &["-8'"], &["-9'"],
-                &["0e"], &["1e"], &["2e"], &["3e"], &["4e"], &["5e"], &["6e"], &["7e"], &["8e"], &["9e"], &["char", "varying"], &["default", "values"], &["escape", "'"],
+                &["0e"], &["1e"], &["2e"], &["3e"], &["4e"], &["5e"], &["6e"], &["7e"], &["8e"], &["9e"], &["char", "varying"], &["default", "values"], &["with", "rollup"], &["with", "cube"], &["escape", "'"],
                 &["["], &["->", "'$"], &["->>", "'$"], &["n'"], &["~"], &["#"]],
             literals: true,
             run: Run::Wants(wants_marked),
@@ -328,6 +328,20 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 hook: Hook::Infix { next: between_next, read: between_read, settle: |_| {} },
             }),
         },
+        // (Postgres's and DuckDB's `x ISNULL` and `x NOTNULL`, which GenericDialect reads as x under that name: `dialect::names_only`
+        // sends a value that one follows here)
+        Pass {
+            name: "friendly.nulls",
+            order: 61,
+            words: vec!["isnull", "notnull"],
+            marks: vec![],
+            literals: false,
+            run: Run::Parse(Parse {
+                claims: "isnull notnull",
+                reads: &["SELECT 1 FROM t WHERE x ISNULL", "SELECT count(*) FROM t WHERE x + 1 NOTNULL AND NOT y ISNULL", "SELECT sum(x) NOTNULL AS any FROM t"],
+                hook: Hook::Infix { next: nulls_next, read: nulls_read, settle: |_| {} },
+            }),
+        },
         // (Postgres's `|/ x` square root, `||/ x` cube root and `@ x` absolute value, which sqlparser's generic dialect reads
         // none of. `literals: false`: an e-mail address in a string has an `@`, and an INSERT of one would be
         // read once more with the statement's own text, for nothing)
@@ -394,12 +408,12 @@ fn wants_forms(sql: &str) -> bool {
 fn wants_marked(sql: &str) -> bool {
     // (the forms the rewrites below take: a timestamp's one-digit zone, a number with an exponent, a bytea
     // literal in either of its forms (matched by the word, since the escape form has no `\x` to match),
-    // a character type's Postgres name, DEFAULT VALUES, LIKE … ESCAPE, an array literal
+    // a character type's Postgres name, DEFAULT VALUES, GROUP BY … WITH ROLLUP, LIKE … ESCAPE, an array literal
     // `[…]` or `ARRAY[…]` (a `[` straight after a word, `)`, `]` or `"` is a subscript, `arr[1]`), and a JSONPath
     // after `->` or `->>` (`payload->>'$.a'`, DuckDB's and MySQL's), a national string `N'…'`, a bitwise NOT `~x`
     // (a `~` where an expression starts, not Postgres's `a ~ 'regex'`), DuckDB's `#n`, and `AT TIME ZONE`)
     static MORE: LazyLock<Regex> = LazyLock::new(|| {
-        crate::text::look(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#)
+        crate::text::look(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bwith\s+(?:rollup|cube)\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#)
     });
     MORE.is_match(sql)
 }
@@ -560,7 +574,7 @@ const ALIASED: &str = r#"(?:delete\s+from|update)\s+(?:"[^"]*"|[\w.])+\s+(as\s+)
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\^|\d_\d|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[^\W\d]\w*)\s*:[^:=]"#));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\^|\b(?:is|not)null\b|\d_\d|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[^\W\d]\w*)\s*:[^:=]"#));
     // (a radix number whole, its digits to a word's end: a uuid's `'0b4e…'` is none, and was tokenized for it, 12-15)
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
@@ -568,7 +582,7 @@ pub fn text(sql: &str) -> Result<Cow<'_, str>> {
     let mut s = sql.to_string();
     // (each pass reads the text as the passes before it left it, tokenized again only after one of them changed it: a
     // `top` that is only a word in a string costs one tokenize, audit 11-02 L13)
-    let passes = [prefix_aliases, carets, digit_groups, radix_numbers];
+    let passes = [prefix_aliases, carets, digit_groups, radix_numbers, null_tests];
     let mut next = 0;
     while next < passes.len() {
         let Some(t) = Tokens::of(&s) else { break };
@@ -866,6 +880,22 @@ fn between_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>
             Expr::Between { expr: Box::new(left.clone()), negated: not, low: Box::new(low), high: Box::new(high) }
         }
     }))
+}
+
+/// Whether the token ahead is ISNULL or NOTNULL, which bind as `IS NULL` does.
+fn nulls_next(p: &Parser) -> Option<u8> {
+    use datafusion::sql::sqlparser::dialect::Precedence;
+    let next = p.peek_token_ref();
+    (word_is(next, "isnull") || word_is(next, "notnull")).then(|| GenericDialect {}.prec_value(Precedence::Is))
+}
+
+/// `x ISNULL` as `x IS NULL`, and `x NOTNULL` as `x IS NOT NULL`.
+fn nulls_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>> {
+    nulls_next(p)?;
+    let null = word_is(p.peek_token_ref(), "isnull");
+    p.next_token(); // (the word)
+    let left = Box::new(left.clone());
+    Some(Ok(if null { Expr::IsNull(left) } else { Expr::IsNotNull(left) }))
 }
 
 /// `|/ x`, `||/ x` and `@ x` as `sqrt`, `cbrt` and `abs` of `x`. `x` is read to the rank Postgres's prefix operators take
@@ -1367,6 +1397,14 @@ fn digit_groups(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
         }
     }
     Ok(edits)
+}
+
+/// Postgres's and DuckDB's `x ISNULL` and `x NOTNULL`: written `x IS NULL` and `x IS NOT NULL` before anything reads the text, so a
+/// statement of Pondra's own (`CREATE TASK … AS DELETE FROM t WHERE x ISNULL`) and a function's body have them too.
+fn null_tests(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    let solid = t.solid();
+    let at = crate::dialect::null_tests(&solid.iter().map(|s| s.token).collect::<Vec<_>>());
+    Ok(at.into_iter().map(|i| (solid[i].start, solid[i].end, if matches!(solid[i].token, Token::Word(w) if w.value.eq_ignore_ascii_case("isnull")) { "IS NULL" } else { "IS NOT NULL" }.to_string())).collect())
 }
 
 /// Postgres 16's whole numbers in hexadecimal, octal and binary, `0x1F`, `0o17` and `0b101` (`_` between digit groups too):
@@ -2209,7 +2247,7 @@ impl VisitorMut for Friendly {
                 }
                 or_break(unpivot(t, cols).map(|u| *t = u))
             }
-            TableFactor::Table { sample: Some(_), .. } if !self.asks.collecting() => or_break(table_sample(t)),
+            TableFactor::Table { sample: Some(_), .. } | TableFactor::Derived { lateral: false, sample: Some(_), .. } if !self.asks.collecting() => or_break(table_sample(t)),
             _ => ControlFlow::Continue(()),
         }
     }
@@ -2698,6 +2736,7 @@ fn unalias(s: &mut Statement) -> Result<()> {
         _ => None,
     };
     let Some(TableWithJoins { relation: TableFactor::Table { name, alias, .. }, .. }) = target else { return Ok(()) };
+    ensure!(alias.as_ref().is_none_or(|a| a.columns.is_empty()), crate::codes::coded("42601", format!("{name} AS a(…): the alias of the table that is written names no columns")));
     let Some(alias) = alias.take() else { return Ok(()) };
     let Some(table) = name.0.last().and_then(|p| p.as_ident()).cloned() else { return Ok(()) };
     let alias = ident(&alias.name);
@@ -4617,9 +4656,13 @@ fn json_step(elem: &JsonPathElem) -> String {
     }
 }
 
-/// A table factor's `TABLESAMPLE` / `SAMPLE`, which DataFusion ignores, as a subquery that samples.
+/// A table's or a subquery's `TABLESAMPLE` / `SAMPLE`, which DataFusion ignores, as a subquery that samples.
 fn table_sample(t: &mut TableFactor) -> Result<()> {
-    let TableFactor::Table { sample, alias, name, .. } = t else { return Ok(()) };
+    let (sample, alias, name) = match t {
+        TableFactor::Table { sample, alias, name, .. } => (sample, alias, name.0.last().and_then(|p| p.as_ident()).cloned()),
+        TableFactor::Derived { lateral: false, sample, alias, .. } => (sample, alias, None),
+        _ => return Ok(()),
+    };
     let s = match sample.take() {
         Some(TableSampleKind::BeforeTableAlias(s) | TableSampleKind::AfterTableAlias(s)) => s,
         None => return Ok(()),
@@ -4629,7 +4672,7 @@ fn table_sample(t: &mut TableFactor) -> Result<()> {
     }
     let q = s.quantity.context("TABLESAMPLE (n PERCENT) or (n ROWS)")?;
     let rows = matches!(q.unit, Some(TableSampleUnit::Rows));
-    let named = alias.take().unwrap_or_else(|| TableAlias { explicit: true, name: name.0.last().and_then(|p| p.as_ident()).cloned().unwrap_or_else(|| Ident::new("t")), columns: vec![], at: None });
+    let named = alias.take().unwrap_or_else(|| TableAlias { explicit: true, name: name.unwrap_or_else(|| Ident::new("t")), columns: vec![], at: None });
     let (from, value) = (crate::text::print(&*t), crate::text::print(&q.value));
     *t = sampled(&from, &value, rows, named)?;
     Ok(())
@@ -4825,8 +4868,11 @@ fn unpivot(t: &TableFactor, cols: Option<Vec<Column>>) -> Result<TableFactor> {
 /// ignored (every column, a silent wrong answer): `COLUMNS('…')`, the columns whose names match, as DuckDB's `* LIKE`
 /// (the hook `friendly.spelled`'s, `respelled`). A `COLUMNS('…')` whose pattern is no regular expression is refused (2201B):
 /// a `* SIMILAR TO` the hook read among them.
+///
+/// And MySQL's `GROUP BY a, b WITH ROLLUP`, SQL Server's `WITH CUBE`: all its keys rolled up, `ROLLUP (a, b)` (`rolled`).
 fn select_forms(s: &mut Select) -> Result<()> {
     s.from.iter().try_for_each(no_positional_join)?;
+    rolled(&mut s.group_by);
     for item in s.projection.iter_mut() {
         if let SelectItem::Wildcard(WildcardAdditionalOptions { opt_ilike: Some(IlikeSelectItem { pattern }), opt_exclude: None, opt_except: None, opt_replace: None, opt_rename: None, opt_alias: None, .. }) = item {
             *item = SelectItem::UnnamedExpr(templated("COLUMNS($_1)", &[Expr::value(Value::SingleQuotedString(like_regex(pattern, true, None)?))]));
@@ -4848,6 +4894,16 @@ fn select_forms(s: &mut Select) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `GROUP BY a, b WITH ROLLUP` (or WITH CUBE) as `GROUP BY ROLLUP (a, b)`: the planner reads neither word, and gave no total.
+/// Beside a set of its own, and over GROUP BY ALL, it stays as written, and `dropped_clauses` refuses it.
+fn rolled(by: &mut GroupByExpr) {
+    let GroupByExpr::Expressions(keys, with) = by else { return };
+    let ([GroupByWithModifier::Rollup | GroupByWithModifier::Cube], false) = (&with[..], keys.iter().any(|k| matches!(k, Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_)))) else { return };
+    let keys = std::mem::take(keys).into_iter().map(|k| vec![k]).collect();
+    let set = if with[0] == GroupByWithModifier::Rollup { Expr::Rollup(keys) } else { Expr::Cube(keys) };
+    *by = GroupByExpr::Expressions(vec![set], vec![]);
 }
 
 /// The FROM items of an UPDATE's FROM and a DELETE's FROM and USING, with no POSITIONAL JOIN (12-10 audit L8).
@@ -6479,6 +6535,11 @@ mod tests {
         ] {
             same(kept, kept);
         }
+        same("SELECT a, b, sum(n) FROM t GROUP BY a, b WITH ROLLUP HAVING sum(n) > 1", "SELECT a, b, sum(n) FROM t GROUP BY ROLLUP (a, b) HAVING sum(n) > 1");
+        same("SELECT 1 AS k, sum(n) FROM t GROUP BY 1 WITH CUBE", "SELECT 1 AS k, sum(n) FROM t GROUP BY CUBE (1)");
+        for kept in ["SELECT a, sum(n) FROM t GROUP BY ROLLUP (a), b WITH CUBE", "SELECT a, sum(n) FROM t GROUP BY ALL WITH ROLLUP"] {
+            same(kept, kept);
+        }
         same("SELECT DISTINCT * ILIKE 'A_' FROM t", "SELECT DISTINCT COLUMNS('(?i)^(?s:A.)$') FROM t");
         same("SELECT x, * ILIKE 'a.b%' FROM t", "SELECT x, COLUMNS('(?i)^(?s:a\\.b.*)$') FROM t");
         for bad in ["SELECT COLUMNS('(?:()') FROM t", "SELECT x, COLUMNS(pondra_unlike('(?:(')) AS y FROM t"] {
@@ -6610,6 +6671,26 @@ mod tests {
         assert_eq!(text("SELECT 1_000.5").unwrap(), "SELECT 1000.5");
         assert_eq!(text("SELECT t1_000 FROM t").unwrap(), "SELECT t1_000 FROM t");
         assert_eq!(text("SELECT '1_000'").unwrap(), "SELECT '1_000'");
+        assert_eq!(text("CREATE TASK k SCHEDULE '1 day' AS DELETE FROM t WHERE x ISNULL AND (y)notnull").unwrap(), "CREATE TASK k SCHEDULE '1 day' AS DELETE FROM t WHERE x IS NULL AND (y)IS NOT NULL");
+        assert_eq!(text("SELECT f(a, (b)) ISNULL, {'a': 1} NOTNULL, E'x' ISNULL FROM t WHERE key ISNULL OR a IS DISTINCT FROM (b) ISNULL").unwrap(), "SELECT f(a, (b)) IS NULL, {'a': 1} IS NOT NULL, E'x' IS NULL FROM t WHERE key IS NULL OR a IS DISTINCT FROM (b) IS NULL");
+        for kept in [
+            "SELECT x AS isnull, isnull, t.isnull FROM t",
+            "SELECT isnull(a, b)",
+            "SELECT x \"isnull\", 'x ISNULL' FROM t",
+            "SELECT DISTINCT ON (k, f(j)) isnull FROM t",
+            "SELECT TOP 1 isnull FROM t",
+            "SELECT * EXCLUDE isnull FROM t",
+            "SELECT * FROM (SELECT (1) a) isnull JOIN s.d notnull ON true",
+            "SELECT * FROM range(3) isnull WINDOW notnull AS (ORDER BY s)",
+            "WITH isnull AS (SELECT 1 a) SELECT [notnull + 1 FOR notnull IN [1, 2]] FROM isnull",
+            "INSERT INTO isnull SELECT 1",
+            "UPDATE notnull SET isnull = 3",
+            "ALTER TABLE t DROP COLUMN IF EXISTS isnull",
+            "CREATE OR REPLACE VIEW notnull AS SELECT 1",
+            "DROP TABLE isnull",
+        ] {
+            assert_eq!(text(kept).unwrap(), kept);
+        }
         assert_eq!(text("SELECT 10 % 3").unwrap(), "SELECT 10 % 3");
         assert_eq!(glob_regex("p*"), "^(?s:p.*)$");
         assert_eq!(glob_regex("a?c"), "^(?s:a.c)$");

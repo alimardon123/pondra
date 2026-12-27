@@ -212,7 +212,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 if let Some((t, c)) = used_by(lake, &name).await? {
                     bail!(crate::codes::coded("2BP01", format!("cannot rename sequence {name}: {t}.{c} takes its DEFAULT from it by name")));
                 }
-                let to = crate::ddl::new_name(lake, &to).await?;
+                let (_, to) = crate::ddl::rename_names(lake, &name, &to).await?; // (a bare name stays in the sequence's schema, as a table's does)
                 ensure!(!relation(lake, &to).await? && lake.cat.get::<Sequence>(&key(&to)).await?.is_none(), "relation \"{to}\" already exists");
                 let ack = submit(lake, Op::Rename { name: name.clone(), to: to.clone() }).await?;
                 followed(lake, &[(name.clone(), to.clone())], &[ack]).await;
@@ -698,6 +698,29 @@ pub(crate) async fn for_its_leader(lake: &Lake, target: &Lake, db: &str, sql: &s
         let said = in_full(db, &name);
         let (name, s) = of_lake(target, name, &said).await?;
         may_move(lake, &Meant { other: Some((db.to_string(), target.arc())), name, s }, set, scope).await?;
+    }
+    Ok(())
+}
+
+/// Refuses a change sent to `lake`'s leader where a sequence it moves is outside `fence` (ADR-163), or named as it runs (0A000).
+/// (What it moves by a view or a DEFAULT, the leader holds to the fence sent with it: `change::Asked`.)
+pub(crate) async fn fenced(lake: &Lake, sql: &str, fence: &crate::protect::Fence) -> Result<()> {
+    if !calls(sql) {
+        return Ok(());
+    }
+    let mut names = vec![];
+    let _ = crate::walk::visit_expressions_mut(&mut crate::parsed::once(sql)?, |e| {
+        if let Some((call, arg)) = sequence_in(e).filter(|(call, _)| *call != "currval") {
+            names.push((call, written_out(arg), crate::text::print(&*arg)));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    for (call, name, said) in names {
+        match name {
+            Some(n) if crate::protect::inside(lake, &n, fence).await => {}
+            Some(n) => return Err(fence.refused(&format!("sequence {n}"))),
+            None => return Err(crate::codes::coded("0A000", format!("{call}({said}) in a change of project {}: name the sequence itself, since the project may move only those of its [project] schemas", fence.project))),
+        }
     }
     Ok(())
 }
@@ -1376,7 +1399,12 @@ async fn set(lake: &Lake, name: &str, value: i64, called: bool, scope: &crate::r
 ///
 /// Another database's sequence is asked for as a write of its tables is, before a number of it is taken: that database opens
 /// to the caller (`users::across`) and may be written from here, and a user's grants are those that name its table here.
+///
+/// A project's apply moves only the sequences of its schemas (`protect::Fence`), whatever statement or DEFAULT calls them.
 async fn may_move(lake: &Lake, at: &Meant, set: bool, scope: &crate::rights::Scope) -> Result<()> {
+    if let Some(f) = scope.fence().filter(|f| at.other.is_some() || !f.holds(&at.name)) {
+        return Err(f.refused(&format!("sequence {}", at.said())));
+    }
     let call = if set { "setval" } else { "nextval" };
     let refused = |why: &str| crate::codes::coded("42501", format!("permission denied for sequence {}: {call} is {why}", at.said()));
     if scope.asker().is_none() {

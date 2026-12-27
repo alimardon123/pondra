@@ -4,13 +4,16 @@
 //! and objects no project declared stay as they were, in the project's schema too. A branch isn't
 //! protected: its `z/` keys are never copied (`branch::make`). Lifting it is an admin's statement,
 //! written to `pondra.audit` (class `role`) and shown in `pondra.databases` until it is set again.
+//!
+//! And a project's fence (ADR-163, invariants 642 and 643): what a project with `[project] schemas` may change, checked for
+//! every statement its apply or a task it made runs (`outside`).
 use crate::ddl::{self, Ddl};
 use crate::store::{json, Lake};
 use crate::write::Stmt;
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Where the protection is kept: under `z/`, which a branch never copies.
@@ -117,16 +120,216 @@ pub fn stamp(d: &mut Ddl, asker: &str) {
     }
 }
 
-/// Where a statement comes in (`write::on_node_listed`): stamps a protection change with who makes
-/// it (`asker`, its sender's name), and refuses a change to a project's object in a protected database.
-pub async fn door(lake: &Lake, mut stmt: Stmt, asker: &str) -> Result<Stmt> {
+/// Where a statement comes in (`write::on_node_listed`): refuses what is outside its asker's fence, stamps a protection change
+/// with who makes it (`by`, its sender) and a task with its fence, and refuses a change to a project's object in a protected
+/// database.
+pub async fn door(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal) -> Result<Stmt> {
+    if let Some(f) = by.scope.fence() {
+        outside(lake, &stmt, f).await?;
+    }
     if let Stmt::Ddl(ds) = &mut stmt {
-        ds.iter_mut().for_each(|d| stamp(d, asker));
+        ds.iter_mut().for_each(|d| {
+            stamp(d, &by.name);
+            fence_tasks(d, by.scope.fence());
+        });
     }
     for t in touched(&stmt) {
         check(lake, t).await?;
     }
     Ok(stmt)
+}
+
+// ---------------------------------------------------------------- a project's fence
+
+/// What a project with `[project] schemas` may change (ADR-163): the objects and rows of its schemas. It goes with the scope of
+/// whoever its apply runs as (`rights::Scope::fenced`), and with each task the apply makes (`runs::Task::fence`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Fence {
+    pub project: String,
+    pub schemas: Vec<String>,
+    /// The keys (`role r`, `secret s`, `attach a`) of what the project declares that is in no schema.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub own: BTreeSet<String>,
+}
+
+impl Fence {
+    /// Is `name`, as the catalog names it (`t`, `s.t`), in one of its schemas? Another database's (`l.s.t`) never is.
+    pub fn holds(&self, name: &str) -> bool {
+        let (schema, own) = crate::text::split(name);
+        !own.contains('.') && self.lists(schema)
+    }
+
+    fn lists(&self, schema: &str) -> bool { self.schemas.iter().any(|s| s == schema) }
+
+    /// What a task made under it keeps: not `own`, which is that apply's alone (a task makes no role, secret or attachment).
+    pub fn for_a_task(&self) -> Fence { Fence { own: BTreeSet::new(), ..self.clone() } }
+
+    /// Why it may not change `what`.
+    pub fn words(&self, what: &str) -> String {
+        format!("permission denied: project {} works in {} ([project] schemas), so it may not change {what}", self.project, self.schemas.join(", "))
+    }
+
+    /// `words`, as every door refuses it.
+    pub fn refused(&self, what: &str) -> anyhow::Error { crate::codes::coded("42501", self.words(what)) }
+}
+
+/// What a statement changes, as a fence judges it.
+enum In {
+    Name(String),        // an object in a schema, as the statement names it
+    Schema(String),      // a schema itself
+    Kept(String),        // what has no schema, by its key: the project's own, or not its to change
+    Role(String),        // the same, of a role; a user is never a project's
+    Admin(&'static str), // never a project's
+}
+
+/// Refuses (42501) what `stmt` changes outside `fence`, by its name. Each name is placed as the statement's own path places it
+/// (`ddl::resolve`); one that names nothing here is judged as it is written.
+pub async fn outside(lake: &Lake, stmt: &Stmt, fence: &Fence) -> Result<()> {
+    if crate::temp::own(stmt) {
+        return Ok(()); // (the session's own tables and views)
+    }
+    for p in places(stmt) {
+        let (ok, what) = match p {
+            In::Name(n) => (inside(lake, &n, fence).await, n),
+            In::Schema(s) => (fence.lists(&s), format!("schema {s}")),
+            In::Kept(k) => (fence.own.contains(&k), format!("{k}, which it doesn't declare")),
+            In::Role(r) => {
+                // (`CREATE ROLE IF NOT EXISTS ann` declares a role where a user has the name: she is still an admin's to drop)
+                let user = lake.cat.get::<crate::users::User>(&crate::users::user_key(&r)).await?.is_some_and(|u| u.login || u.superuser);
+                (!user && fence.own.contains(&format!("role {r}")), format!("role {r}, which it doesn't declare"))
+            }
+            In::Admin(what) => (false, format!("{what}: that is an admin's")),
+        };
+        if !ok {
+            return Err(fence.refused(&what));
+        }
+    }
+    Ok(())
+}
+
+/// Is `name`, as a statement says it, in one of `fence`'s schemas?
+pub(crate) async fn inside(lake: &Lake, name: &str, fence: &Fence) -> bool {
+    match ddl::resolve(lake, name).await {
+        Ok((other, local)) => other.is_none() && fence.holds(&local),
+        // (a schema this plan has yet to make, or none: `lake.sales.t` is `sales.t`, and any other three-part name is another's)
+        Err(_) => fence.holds(name.strip_prefix(&format!("{}.", ddl::lake_name(lake))).filter(|n| n.contains('.')).unwrap_or(name)),
+    }
+}
+
+/// `to`, as a rename of `name` reads it: a bare one is in the old name's schema (`ddl::rename_names`).
+fn beside(name: &str, to: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((schema, _)) if !to.contains('.') => format!("{schema}.{to}"),
+        _ => to.to_string(),
+    }
+}
+
+/// Every table a statement writes, and everything it defines. (No `_` arm, nor in `ddl_places`: a new statement doesn't build
+/// until it is placed.)
+fn places(stmt: &Stmt) -> Vec<In> {
+    match stmt {
+        Stmt::Create(c) => vec![In::Name(crate::text::object(&c.name))],
+        Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::CopyInto(t, ..) | Stmt::Update(t, ..) | Stmt::Delete(t, _) | Stmt::Define(t, _) | Stmt::AddColumn(t, ..)
+        | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, ..) | Stmt::AddFilled(t, ..) | Stmt::Retype(t, _) => vec![In::Name(t.clone())],
+        Stmt::Truncate(tables, _) => tables.iter().cloned().map(In::Name).collect(),
+        Stmt::Merge(m) => vec![In::Name(m.target.clone())],
+        Stmt::Ddl(ds) => ds.iter().flat_map(ddl_places).collect(),
+        // (files, the session's own, and what is refused as it is written)
+        Stmt::CopyTo(..) | Stmt::Theirs | Stmt::UndropFile(_) | Stmt::TempView(..) | Stmt::TempSecret(..) | Stmt::TempRoutine(..) | Stmt::Invalid(_) | Stmt::Refused(..) => vec![],
+    }
+}
+
+/// `ddl_touches` is what a protected database guards, which lets a swap, a comment, a sequence and an index through on purpose:
+/// a fence asks where each is.
+fn ddl_places(d: &Ddl) -> Vec<In> {
+    let one = |n: &str| vec![In::Name(n.to_string())];
+    let two = |a: &str, b: &str| vec![In::Name(a.to_string()), In::Name(b.to_string())];
+    let kept = |kind: &str, n: &str| vec![In::Kept(format!("{kind} {n}"))];
+    match d {
+        Ddl::DropTable { name, .. } | Ddl::Undrop { name } | Ddl::Clone { name, .. } | Ddl::CreateView { name, .. } | Ddl::CreateExternal { name, .. } | Ddl::CreateMaterialized { name, .. }
+        | Ddl::DropView { name, .. } | Ddl::DetachView { name } | Ddl::SuspendView { name, .. } | Ddl::KeepView { name, .. } | Ddl::RefreshView { name } | Ddl::ViewFacts { view: name, .. }
+        | Ddl::PlaceViewColumn { view: name, .. } | Ddl::Constraint { table: name, .. } | Ddl::GiveOut { name, .. } | Ddl::CreateRoutine { name, .. } | Ddl::DropRoutine { name, .. }
+        | Ddl::CreateTask { name, .. } | Ddl::DropTask { name, .. } | Ddl::ExecuteTask { name, .. } | Ddl::AlterTask { name, .. } | Ddl::Object(crate::objects::Op::OrAlterTable { name, .. }) => one(name),
+        Ddl::AlterColumn { table, change: ddl::Change::Identity { sequence: Some(s), .. }, .. } => two(table, s), // (SEQUENCE NAME: it makes that one)
+        Ddl::AlterColumn { table, .. } => one(table),
+        Ddl::RenameTable { name, to, .. } => two(name, &beside(name, to)),
+        Ddl::Swap { name, with } => two(name, with),
+        Ddl::ReplaceTable { name, staged, .. } => two(name, staged),
+        Ddl::Unless { then, .. } => ddl_places(then),
+        Ddl::Replacing { name, then } | Ddl::Staged { name, step: ddl::Step::Make(then), .. } => one(name).into_iter().chain(ddl_places(then)).collect(),
+        Ddl::Staged { name, step: ddl::Step::Swap | ddl::Step::Drop | ddl::Step::Unmake { .. }, .. } => one(name),
+        Ddl::Remade { views } => views.iter().flat_map(ddl_places).collect(),
+        Ddl::UndropKept { kind, name } | Ddl::Object(crate::objects::Op::Comment { kind, name, .. }) => of_kind(kind, name),
+        Ddl::About(c) => match (c.on, &c.kind) {
+            (crate::about::On::Schema, _) => vec![In::Schema(c.name.clone())],
+            (crate::about::On::Other, kind) => of_kind(kind.as_deref().unwrap_or_default(), &c.name),
+            _ => one(&c.name),
+        },
+        Ddl::Question(c) if c.on == crate::about::On::Schema => vec![In::Schema(c.name.clone())],
+        Ddl::Question(c) => one(&c.name),
+        Ddl::Sequence(c) => match c {
+            crate::seq::Change::Create { name, .. } | crate::seq::Change::Alter { name, rename: None, .. } | crate::seq::Change::Own { name, by: None, .. } => one(name),
+            crate::seq::Change::Alter { name, rename: Some(to), .. } => two(name, &beside(name, to)),
+            crate::seq::Change::Own { name, by: Some((table, _)), .. } => two(name, table),
+            crate::seq::Change::Drop { names, .. } => names.iter().cloned().map(In::Name).collect(),
+        },
+        Ddl::Index(c) => match c {
+            crate::index::Change::Create { name, table, .. } => two(table, &beside(table, name.as_deref().unwrap_or("index"))), // (one with no name takes the table's)
+            crate::index::Change::Put { name, index } => two(&index.table, name),
+            crate::index::Change::Rename { name, to, .. } => two(name, &beside(name, to)),
+            crate::index::Change::Drop { names, .. } => names.iter().cloned().map(In::Name).collect(),
+        },
+        Ddl::Type(c) => match c {
+            crate::types::Change::Create { name, .. } | crate::types::Change::Add { name, .. } => one(name),
+            crate::types::Change::Rename { name, to } => two(name, &beside(name, to)),
+            crate::types::Change::Drop { names, .. } => names.iter().cloned().map(In::Name).collect(),
+        },
+        Ddl::CreateSchema { name, .. } | Ddl::DropSchema { name, .. } | Ddl::SchemaDefaults { name, .. } => vec![In::Schema(name.clone())],
+        Ddl::Attach { name, .. } | Ddl::AttachOutside { name, .. } | Ddl::AttachAt { name, .. } | Ddl::Detach { name, .. } => kept("attach", name),
+        Ddl::CreateSecret { name, .. } | Ddl::DropSecret { name, .. } => kept("secret", name),
+        Ddl::Users(c) => user_places(c),
+        Ddl::Shares(_) => vec![In::Admin("a share")],
+        Ddl::FetchExtension { .. } | Ddl::InstallExtension { .. } | Ddl::UninstallExtension { .. } | Ddl::Entry { .. } => vec![In::Admin("an extension or what one adds")],
+        Ddl::CreateDatabase { .. } | Ddl::DropDatabase { .. } | Ddl::Branch(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Refresh { .. } | Ddl::SetLocation { .. } | Ddl::BackupDatabase { .. }
+        | Ddl::RestoreDatabase { .. } | Ddl::Backup(_) | Ddl::Protect { .. } | Ddl::Approval { .. } | Ddl::Binding { .. } | Ddl::DatabaseDefaults { .. } => vec![In::Admin("a database")],
+        Ddl::Apply { .. } | Ddl::RunLog | Ddl::AuditLog | Ddl::HistoryLog | Ddl::MonitorsLog | Ddl::Fed { .. } | Ddl::Uses { .. } => vec![], // (the node's own records)
+    }
+}
+
+/// Where an object of `kind`, as SQL words it, is: a comment's or an UNDROP's. A kind no project places is an admin's.
+fn of_kind(kind: &str, name: &str) -> Vec<In> {
+    vec![match (kind, crate::objects::kind(kind).map(|k| k.family)) {
+        ("column", _) => In::Name(name.rsplit_once('.').map_or(name, |(table, _)| table).to_string()),
+        ("role", _) => In::Role(name.to_string()),
+        (_, Some("relation" | "routine" | "task" | "type")) => In::Name(name.to_string()),
+        (_, Some("schema")) => In::Schema(name.to_string()),
+        (_, Some("secret")) => In::Kept(format!("secret {name}")),
+        _ => In::Admin("an object of this kind"),
+    }]
+}
+
+/// A role of the project's own, and grants on what is in its schemas, to any role.
+fn user_places(c: &crate::users::Change) -> Vec<In> {
+    use crate::users::{Change, On};
+    vec![match c {
+        Change::Create { name, login: false, superuser: false, .. } | Change::Drop { name, .. } => In::Role(name.clone()),
+        Change::Grant { on, database: None, .. } | Change::Revoke { on, database: None, .. } => match on {
+            On::Table(t) => In::Name(t.clone()),
+            On::Schema(s) => In::Schema(s.clone()),
+            On::Lake | On::Secret(_) | On::Database(_) | On::Object { .. } => In::Admin("who may use more than a table or a schema"),
+        },
+        Change::Grant { .. } | Change::Revoke { .. } | Change::Create { .. } | Change::Alter { .. } | Change::GrantRole { .. } | Change::RevokeRole { .. } | Change::CreateToken { .. }
+        | Change::DropToken { .. } | Change::CreateProvider { .. } | Change::DropProvider { .. } => In::Admin("a user, a membership or a sign-in"),
+    }]
+}
+
+/// A task keeps the fence it is made with (invariant 643), as its maker's scope has it: never as its request says.
+fn fence_tasks(d: &mut Ddl, fence: Option<&Fence>) {
+    match d {
+        Ddl::CreateTask { task, .. } => task.fence = fence.map(Fence::for_a_task),
+        Ddl::Unless { then, .. } => fence_tasks(then, fence),
+        _ => {}
+    }
 }
 
 /// The same refusal for one statement sent straight to the cluster's door (`peers::ddl`).
@@ -369,5 +572,154 @@ mod tests {
         assert!(protected(&lake).await.unwrap() && !approval(&lake).await.unwrap());
         let back = serde_json::to_value(&p).unwrap();
         assert!(back.get("approval").is_none() && back.get("self_approval").is_none() && back.get("approval_at_ms").is_none(), "an unset setting is not written");
+    }
+
+    /// What each statement changes, inside a project's schemas and outside (ADR-163, invariant 642): each group has one of both.
+    #[tokio::test]
+    async fn a_fence_holds_every_statement() {
+        let lake = lake().await;
+        let here = ddl::lake_name(&lake);
+        let fence = Fence { project: "sales".into(), schemas: vec!["sales".into(), "sales_raw".into()], own: ["role bi", "secret s3", "attach ref"].iter().map(|s| s.to_string()).collect() };
+        let said = |sql: String| {
+            let (lake, fence) = (lake.clone(), fence.clone());
+            async move {
+                let stmt = crate::write::parse(&sql).unwrap_or_else(|| panic!("{sql}: no statement"));
+                assert!(!matches!(stmt, Stmt::Invalid(_) | Stmt::Refused(..)), "{sql}: doesn't read");
+                outside(&lake, &stmt, &fence).await.map_err(|e| {
+                    assert_eq!(crate::codes::of(&e), "42501", "{sql}");
+                    e.to_string()
+                })
+            }
+        };
+        // (each with `S` the schema: `sales` is let through, `finance` and none are refused)
+        for sql in [
+            "INSERT INTO S.t VALUES (1)",
+            "INSERT INTO S.t (a) VALUES (1)",
+            "UPDATE S.t SET a = 1",
+            "DELETE FROM S.t",
+            "TRUNCATE S.t",
+            "MERGE INTO S.t USING sales.u ON t.a = u.a WHEN MATCHED THEN DELETE",
+            "COPY INTO S.t FROM 'x.csv'",
+            "CREATE TABLE S.t (a int)",
+            "CREATE TABLE S.t AS SELECT 1 a",
+            "ALTER TABLE S.t ADD COLUMN b int",
+            "ALTER TABLE S.t DROP COLUMN b",
+            "ALTER TABLE S.t SET (ttl = 'a:60')",
+            "ALTER TABLE S.t ADD PRIMARY KEY (a)",
+            "ALTER TABLE S.t ALTER COLUMN a TYPE bigint",
+            "ALTER TABLE S.t RENAME TO u",
+            "ALTER TABLE S.t SWAP WITH sales.u",
+            "ALTER TABLE sales.u SWAP WITH S.t",
+            "DROP TABLE S.t",
+            "UNDROP TABLE S.t",
+            "UNDROP VIEW S.v",
+            "CREATE TABLE S.t CLONE finance.u",
+            "CREATE VIEW S.v AS SELECT * FROM finance.t",
+            "CREATE OR REPLACE VIEW S.v AS SELECT 1 a",
+            "DROP VIEW S.v",
+            "CREATE MATERIALIZED VIEW S.v AS SELECT a, count(*) n FROM sales.t GROUP BY a",
+            "CREATE MACRO S.f(x) AS x + 1",
+            "DROP MACRO S.f",
+            "CREATE TASK S.k SCHEDULE '1 hour' AS SELECT 1",
+            "CREATE TASK IF NOT EXISTS S.k SCHEDULE '1 hour' AS SELECT 1",
+            "ALTER TASK S.k SUSPEND",
+            "DROP TASK S.k",
+            "CREATE SEQUENCE S.s",
+            "ALTER SEQUENCE S.s RESTART WITH 1",
+            "ALTER SEQUENCE sales.s OWNED BY S.t.a",
+            "DROP SEQUENCE S.s",
+            "CREATE INDEX i ON S.t (a)",
+            "DROP INDEX S.i",
+            "CREATE TYPE S.mood AS ENUM ('a')",
+            "DROP TYPE S.mood",
+            "CREATE SCHEMA S",
+            "DROP SCHEMA S",
+            "COMMENT ON TABLE S.t IS 'x'",
+            "COMMENT ON COLUMN S.t.a IS 'x'",
+            "COMMENT ON SCHEMA S IS 'x'",
+            "GRANT SELECT ON S.t TO ann",
+            "REVOKE SELECT ON S.t FROM ann",
+            "GRANT SELECT ON SCHEMA S TO ann",
+        ] {
+            let of = |s: &str| sql.replace("S.", &format!("{s}.")).replace("SCHEMA S", &format!("SCHEMA {s}"));
+            assert_eq!(said(of("sales")).await, Ok(()), "{sql}");
+            let told = said(of("finance")).await.expect_err(sql);
+            assert!(told.starts_with("permission denied: project sales works in sales, sales_raw ([project] schemas), so it may not change ") && told.contains("finance"), "{told}");
+            if !sql.contains("SCHEMA S") && !sql.contains("OWNED BY") {
+                assert!(said(sql.replace("S.", "")).await.is_err(), "{sql}: public isn't listed");
+            }
+        }
+        // What has no schema: the project's own only, and an admin's never.
+        for (sql, ok) in [
+            ("CREATE ROLE bi", true),
+            ("DROP ROLE bi", true),
+            ("CREATE ROLE other", false),
+            ("CREATE USER bi PASSWORD 'pw123456'", false),
+            ("CREATE ROLE bi SUPERUSER", false),
+            ("ALTER USER bi SUPERUSER", false),
+            ("GRANT bi TO ann", false),
+            ("CREATE SECRET s3 (TYPE s3, KEY_ID 'a', SECRET 'b')", true),
+            ("DROP SECRET s3", true),
+            ("DROP SECRET gcs", false),
+            ("ATTACH 'memory://r' AS ref", true),
+            ("DETACH ref", true),
+            ("ATTACH 'memory://r' AS other", false),
+            ("GRANT APPLY ON DATABASE pondra TO ann", false),
+            ("GRANT USAGE ON SECRET s3 TO ann", false),
+            ("CREATE DATABASE d", false),
+            ("DROP DATABASE d", false),
+            ("ALTER DATABASE pondra SET (protected = false)", false),
+            ("ALTER DATABASE pondra SET (approval = false)", false),
+            ("CREATE SHARE s", false),
+        ] {
+            assert_eq!(said(sql.to_string()).await.is_ok(), ok, "{sql}");
+        }
+        // Names: quoted, another schema's twin, this lake's in full, another lake's, a rename's bare name.
+        for (sql, ok) in [
+            ("INSERT INTO \"Sales\".t VALUES (1)".to_string(), false),
+            ("INSERT INTO SALES.t VALUES (1)".to_string(), true),
+            ("INSERT INTO sales.\"T\" VALUES (1)".to_string(), true),
+            (format!("INSERT INTO {here}.sales.t VALUES (1)"), true),
+            (format!("INSERT INTO {here}.finance.t VALUES (1)"), false),
+            ("INSERT INTO shop.sales.t VALUES (1)".to_string(), false),
+            ("ALTER TABLE sales.t RENAME TO t2".to_string(), true),
+            ("INSERT INTO sales_raw.t VALUES (1)".to_string(), true),
+            ("TRUNCATE sales.t, finance.t".to_string(), false),
+            ("CREATE TEMP VIEW finance AS SELECT 1".to_string(), true),
+        ] {
+            assert_eq!(said(sql.clone()).await.is_ok(), ok, "{sql}");
+        }
+        // A role of the project's whose name a user has is an admin's to drop.
+        lake.cat.commit(vec![(crate::users::user_key("bi"), json(&crate::users::User { login: true, ..Default::default() }))], &[]).await.unwrap();
+        assert!(said("DROP ROLE bi".to_string()).await.is_err());
+    }
+
+    /// The door: nothing changes without a fence, and a protection (which lets a swap and a comment through) doesn't stand in for one.
+    #[tokio::test]
+    async fn the_door_asks_the_fence_of_who_sends() {
+        let lake = lake().await;
+        let stmt = |sql: &str| crate::write::parse(sql).unwrap();
+        let admin = crate::auth::Principal::of(crate::auth::Role::Admin);
+        let fence = Fence { project: "sales".into(), schemas: vec!["sales".into()], own: BTreeSet::from(["role r".to_string()]) };
+        let fenced = crate::auth::Principal { scope: admin.scope.clone().fenced(fence.clone()), ..admin.clone() };
+        set(&lake, &ddl::lake_name(&lake), true, "ann").await.unwrap();
+        for sql in ["ALTER TABLE finance.t SWAP WITH finance.u", "COMMENT ON TABLE finance.t IS 'x'", "UPDATE finance.t SET a = 1"] {
+            assert!(door(&lake, stmt(sql), &admin).await.is_ok(), "{sql}");
+            assert!(door(&lake, stmt(sql), &fenced).await.is_err(), "{sql}");
+        }
+        // (a task takes its maker's fence, whatever its request says, and never `own`)
+        for sql in ["CREATE TASK sales.k SCHEDULE '1 hour' AS SELECT 1", "CREATE TASK IF NOT EXISTS sales.k SCHEDULE '1 hour' AS SELECT 1"] {
+            for (who, want) in [(&fenced, Some(fence.for_a_task())), (&admin, None)] {
+                let Stmt::Ddl(mut ds) = stmt(sql) else { panic!("{sql}") };
+                fence_tasks(&mut ds[0], Some(&Fence { project: "forged".into(), ..Default::default() }));
+                let Stmt::Ddl(ds) = door(&lake, Stmt::Ddl(ds), who).await.unwrap() else { panic!("{sql}") };
+                let made = match &ds[0] {
+                    Ddl::Unless { then, .. } => then,
+                    d => d,
+                };
+                let Ddl::CreateTask { task, .. } = made else { panic!("{sql}: no task") };
+                assert_eq!(task.fence, want, "{sql}");
+            }
+        }
     }
 }
