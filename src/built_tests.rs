@@ -1079,7 +1079,7 @@ mod log {
     /// A table with a FOREIGN KEY checked on writes (`on` set), as an ALTER TABLE … ADD CONSTRAINT leaves it, whose rule is `id`.
     fn linked(id: &str) -> TableMeta {
         let mut m = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
-        m.constraints.push(crate::table_record::Constraint { name: "k".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["a".into()], references: Some(("p".into(), vec!["id".into()])), full: false, index: false, enforced: false, on: Some(crate::table_record::OnViolation::Fail), id: id.into(), held: Default::default() });
+        m.constraints.push(crate::table_record::Constraint { name: "k".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["a".into()], references: Some(("p".into(), vec!["id".into()])), full: false, index: false, enforced: false, on: Some(crate::table_record::OnViolation::Fail), id: id.into(), held: Default::default(), over: None });
         m
     }
 
@@ -1458,7 +1458,7 @@ mod log {
     async fn a_change_that_gives_no_unique_a_value_goes_in_from_its_node() -> Result<()> {
         use crate::log::Looked;
         let (dir, lake) = fresh().await?;
-        let unique = |columns: &[&str]| crate::constraints::Constraint { name: "u".into(), kind: crate::constraints::Kind::Unique, columns: columns.iter().map(|c| c.to_string()).collect(), references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Default::default() };
+        let unique = |columns: &[&str]| crate::constraints::Constraint { name: "u".into(), kind: crate::constraints::Kind::Unique, columns: columns.iter().map(|c| c.to_string()).collect(), references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Default::default(), over: None };
         let with = |columns: &[&[&str]]| {
             let mut m = TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Int64".into())]);
             m.constraints = columns.iter().map(|c| unique(c)).collect();

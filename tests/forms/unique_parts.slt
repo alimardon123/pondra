@@ -1,0 +1,233 @@
+# CREATE UNIQUE INDEX over expressions and with a WHERE (ADR-189), with the answers of Postgres 16.
+
+# a UNIQUE over an expression
+statement ok
+CREATE TABLE ux_users (id INT PRIMARY KEY, email TEXT, org INT, deleted_at TIMESTAMPTZ, active BOOLEAN DEFAULT true)
+
+statement ok
+CREATE UNIQUE INDEX ux_users_email ON ux_users (lower(email))
+
+statement ok
+INSERT INTO ux_users (id, email) VALUES (1, 'Ann@x.com'), (2, 'bob@x.com')
+
+statement error 23505
+INSERT INTO ux_users (id, email) VALUES (3, 'ANN@X.COM')
+
+statement error 23505
+INSERT INTO ux_users (id, email) VALUES (3, 'cy@x.com'), (4, 'CY@x.com')
+
+statement ok
+INSERT INTO ux_users (id, email) VALUES (3, NULL), (4, NULL)
+
+statement error 23505
+UPDATE ux_users SET email = 'BOB@x.com' WHERE id = 1
+
+statement ok
+UPDATE ux_users SET email = 'ann@x.com' WHERE id = 1
+
+statement ok
+UPDATE ux_users SET org = 7 WHERE id = 1
+
+statement ok
+INSERT INTO ux_users (id, email) VALUES (5, 'BOB@X.com'), (6, 'dee@x.com') ON CONFLICT DO NOTHING
+
+query TTT
+SELECT id, email, org FROM ux_users ORDER BY id
+----
+1 ann@x.com 7
+2 bob@x.com NULL
+3 NULL NULL
+4 NULL NULL
+6 dee@x.com NULL
+
+statement ok
+DELETE FROM ux_users WHERE id = 2
+
+statement ok
+INSERT INTO ux_users (id, email) VALUES (7, 'Bob@x.com')
+
+query T
+SELECT indexdef FROM pg_indexes WHERE tablename = 'ux_users' ORDER BY indexname
+----
+CREATE UNIQUE INDEX ux_users_email ON mkadd.ux_users USING btree (lower(email))
+CREATE UNIQUE INDEX ux_users_pkey ON mkadd.ux_users USING btree (id)
+
+# in a transaction, and after a ROLLBACK TO
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO ux_users (id, email) VALUES (8, 'new@x.com')
+
+statement ok
+SAVEPOINT s
+
+statement error 23505
+INSERT INTO ux_users (id, email) VALUES (9, 'NEW@x.com')
+
+statement ok
+ROLLBACK TO s
+
+statement ok
+UPDATE ux_users SET email = 'other@x.com' WHERE id = 8
+
+statement ok
+INSERT INTO ux_users (id, email) VALUES (9, 'NEW@x.com')
+
+statement ok
+COMMIT
+
+query TT
+SELECT id, email FROM ux_users WHERE id > 7 ORDER BY id
+----
+8 other@x.com
+9 NEW@x.com
+
+# for some rows alone
+statement ok
+DROP INDEX ux_users_email
+
+statement ok
+CREATE UNIQUE INDEX ux_users_live ON ux_users (email, org) WHERE deleted_at IS NULL
+
+statement ok
+INSERT INTO ux_users (id, email, org) VALUES (20, 'a', 1), (21, 'a', 2)
+
+statement error 23505
+INSERT INTO ux_users (id, email, org) VALUES (22, 'a', 1)
+
+statement ok
+UPDATE ux_users SET deleted_at = '2024-01-01' WHERE id = 20
+
+statement ok
+INSERT INTO ux_users (id, email, org) VALUES (22, 'a', 1)
+
+statement error 23505
+UPDATE ux_users SET deleted_at = NULL WHERE id = 20
+
+statement ok
+INSERT INTO ux_users (id, email, org, deleted_at) VALUES (23, 'a', 1, '2024-01-02'), (24, 'a', 1, '2024-01-02')
+
+query TTTT
+SELECT id, email, org, deleted_at IS NULL AS live FROM ux_users WHERE id >= 20 ORDER BY id
+----
+20 a 1 false
+21 a 2 true
+22 a 1 true
+23 a 1 false
+24 a 1 false
+
+query T
+SELECT indexdef FROM pg_indexes WHERE indexname = 'ux_users_live'
+----
+CREATE UNIQUE INDEX ux_users_live ON mkadd.ux_users USING btree (email, org) WHERE (deleted_at IS NULL)
+
+# a name of Postgres's making, one row alone, and what can't be an index's
+statement ok
+CREATE UNIQUE INDEX ON ux_users ((org + 1), lower(email)) WHERE id > 100
+
+query TT
+SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'ux_users' AND indexname LIKE '%idx'
+----
+ux_users_expr_lower_idx CREATE UNIQUE INDEX ux_users_expr_lower_idx ON mkadd.ux_users USING btree (((org + 1)), lower(email)) WHERE (id > 100)
+
+statement error 23505
+CREATE UNIQUE INDEX ux_bad ON ux_users (email) WHERE id >= 20
+
+statement error 42703
+CREATE UNIQUE INDEX ux_bad ON ux_users (lower(nope))
+
+statement error 42P17
+CREATE UNIQUE INDEX ux_bad ON ux_users ((random()))
+
+statement error 42803
+CREATE UNIQUE INDEX ux_bad ON ux_users ((sum(org)))
+
+statement error 42601
+CREATE UNIQUE INDEX ux_bad ON ux_users ((SELECT 1))
+
+statement error 42803
+CREATE UNIQUE INDEX ux_bad ON ux_users (org) WHERE count(*) > 1
+
+# one row that may be said once: the default address
+statement ok
+CREATE TABLE ux_addr (id INT PRIMARY KEY, person INT, is_default BOOLEAN)
+
+statement ok
+CREATE UNIQUE INDEX ux_addr_one ON ux_addr (person) WHERE is_default
+
+statement ok
+INSERT INTO ux_addr VALUES (1, 1, true), (2, 1, false), (3, 1, false), (4, 2, true)
+
+statement error 23505
+INSERT INTO ux_addr VALUES (5, 1, true)
+
+statement error 23505
+UPDATE ux_addr SET is_default = true WHERE id = 2
+
+statement ok
+UPDATE ux_addr SET is_default = (id = 2) WHERE person = 1
+
+query TTT
+SELECT * FROM ux_addr ORDER BY id
+----
+1 1 false
+2 1 true
+3 1 false
+4 2 true
+
+# a renamed column is followed, a dropped one takes it along
+statement ok
+ALTER TABLE ux_addr RENAME COLUMN person TO owner
+
+query T
+SELECT indexdef FROM pg_indexes WHERE indexname = 'ux_addr_one'
+----
+CREATE UNIQUE INDEX ux_addr_one ON mkadd.ux_addr USING btree (owner) WHERE is_default
+
+statement error 23505
+INSERT INTO ux_addr VALUES (6, 2, true)
+
+statement ok
+ALTER TABLE ux_addr DROP COLUMN is_default
+
+query T
+SELECT count(*) AS n FROM pg_indexes WHERE indexname = 'ux_addr_one'
+----
+0
+
+statement ok
+INSERT INTO ux_addr VALUES (6, 2)
+
+# a table with no key, whose UNIQUE's WHERE keeps its expression from a row it can't be worked out of
+statement ok
+CREATE TABLE ux_div (a INT, b INT)
+
+statement ok
+CREATE UNIQUE INDEX ux_div_q ON ux_div ((a / b)) WHERE b <> 0
+
+statement ok
+INSERT INTO ux_div VALUES (1, 0), (2, 0), (6, 3), (9, 3)
+
+statement error 23505
+INSERT INTO ux_div VALUES (4, 2)
+
+statement ok
+INSERT INTO ux_div VALUES (4, 2) ON CONFLICT DO NOTHING
+
+query T
+SELECT count(*) AS n FROM ux_div
+----
+4
+
+statement error 23505
+UPDATE ux_div SET a = 9 WHERE a = 6
+
+statement ok
+DROP TABLE ux_div
+
+statement ok
+DROP TABLE ux_addr
+
+statement ok
+DROP TABLE ux_users

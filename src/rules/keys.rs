@@ -30,7 +30,7 @@ fn refused(table: &str, name: &str, why: String) -> anyhow::Error { crate::codes
 
 /// A key's columns and its values as Postgres's DETAIL names them: `Key (id, "Bin")=(1, \xfe)`, each column quoted where SQL
 /// would need it. (A FOREIGN KEY's DETAIL quotes none, in Postgres too: `links::not_present`.)
-fn said(columns: &[String], key: &str) -> String { format!("Key ({})=({key})", columns.iter().map(|c| crate::pg_text::quote_ident(c)).collect::<Vec<_>>().join(", ")) }
+fn said(columns: &[String], key: &str) -> String { format!("Key ({})=({key})", columns.iter().map(|c| crate::over::shown(c)).collect::<Vec<_>>().join(", ")) }
 
 /// A value of `columns` two new rows give (of two keys, in a keyed table: one key's rows are its
 /// versions), as Postgres's DETAIL writes it; None if there's none. The rows are hashed a column at a

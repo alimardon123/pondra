@@ -327,6 +327,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             if constraints.iter().any(|c| c.on.is_some()) {
                 crate::constraints::links_format(lake, constraints.iter().any(|c| c.is_held_link())).await?; // (an older node would write past them)
             }
+            crate::over::format(lake, &constraints).await?;
             // (a renamed table may still have this name's folder; a staged table's folder is its table's name, unless taken)
             // (a staged table replacing a live one takes that table's folder: its new files go beside the old one's (uuid
             // names), so the published copies stay where other engines read them)
@@ -6696,7 +6697,7 @@ mod tests {
         let key = table_key("t");
         let mut m = lake.cat.get::<TableMeta>(&key).await?.context("no t")?;
         let references = Some(("t".to_string(), vec!["id".to_string()]));
-        m.constraints = vec![crate::table_record::Constraint { name: "up".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["Boss".into()], references, full: false, index: false, enforced: false, on: Some(on), id: "up1".into(), held: Default::default() }];
+        m.constraints = vec![crate::table_record::Constraint { name: "up".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["Boss".into()], references, full: false, index: false, enforced: false, on: Some(on), id: "up1".into(), held: Default::default(), over: None }];
         lake.cat.commit(vec![(key, json(&m))], &[]).await?;
         Ok(())
     }

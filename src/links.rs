@@ -466,7 +466,7 @@ pub(crate) async fn acts(lake: &Lake, stmt: &Stmt) -> Result<bool> {
     let deletes = matches!(stmt, Stmt::Delete(..)) || matches!(stmt, Stmt::Merge(m) if m.upsert().is_none());
     // (an UPDATE of columns no key can name asks no child's entry)
     let logical = p.logical_ref();
-    let nameable = logical.key.iter().chain(logical.constraints.iter().filter(|c| c.is_checked_unique()).flat_map(|c| &c.columns)).cloned().collect::<Vec<_>>();
+    let nameable = logical.key.iter().chain(logical.constraints.iter().filter(|c| c.is_plain_unique()).flat_map(|c| &c.columns)).cloned().collect::<Vec<_>>();
     if !deletes && !crate::txn::sets_one(stmt, &nameable) {
         return Ok(false);
     }
@@ -1053,7 +1053,7 @@ pub(crate) async fn rest_on(lake: &Lake, name: &str, m: &TableMeta, unique: &str
     let kept = children(lake, name, &Arc::new(m.clone())).await?;
     let l = m.logical_ref();
     let same = |a: &[String], keys: &[String]| a.len() == keys.len() && a.iter().all(|c| keys.contains(c));
-    let others = |keys: &[String]| same(&l.key, keys) || l.constraints.iter().any(|c| c.name != unique && c.is_checked_unique() && same(&c.columns, keys));
+    let others = |keys: &[String]| same(&l.key, keys) || l.constraints.iter().any(|c| c.name != unique && c.is_plain_unique() && same(&c.columns, keys));
     Ok(kept.iter().filter(|k| !others(k.link.keys.as_slice())).map(|k| crate::ddl::link_label(&k.link.rule.name, &k.child)).collect())
 }
 

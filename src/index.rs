@@ -458,7 +458,7 @@ pub(crate) async fn find(lake: &Lake, name: &str) -> Result<Option<(String, Inde
 
 /// An expression with each column it names put another way (`to`: SQL's name to the stored one,
 /// kept quoted, or back to SQL's as it is written), or the first column `to` refuses.
-fn rewrite(text: &str, quoted: bool, to: &dyn Fn(&str) -> Result<String>) -> Result<String> {
+pub(crate) fn rewrite(text: &str, quoted: bool, to: &dyn Fn(&str) -> Result<String>) -> Result<String> {
     let mut e = crate::parsed::expression(text)?;
     let mut failed = None;
     let _ = crate::walk::visit_expressions_mut(&mut e, |x| {
@@ -514,6 +514,9 @@ fn in_sql(text: &str, meta: Option<&TableMeta>) -> String {
 /// Each of its keys in SQL's names, without the operator class and order said after it.
 pub fn keys_sql(i: &Index, meta: Option<&TableMeta>) -> Vec<String> { i.keys.iter().map(|k| shown(&in_sql(&k.expr, meta))).collect() }
 
+/// Its WHERE in SQL's names, if it is over some of its table's rows.
+pub fn rows_sql(i: &Index, meta: Option<&TableMeta>) -> Option<String> { i.predicate.as_ref().map(|p| in_sql(p, meta)) }
+
 /// The statement that makes it, in SQL's names (`index` and `table` as they are to be written).
 pub fn create_sql(index: &str, table: &str, i: &Index, meta: Option<&TableMeta>) -> String {
     let sql = |c: &str| crate::objects::ident(meta.map_or(c, |m| m.name_of(c)));
@@ -529,15 +532,15 @@ pub fn create_sql(index: &str, table: &str, i: &Index, meta: Option<&TableMeta>)
     if !i.with.is_empty() {
         out += &format!(" WITH ({})", i.with.join(", "));
     }
-    if let Some(p) = &i.predicate {
-        out += &format!(" WHERE ({})", in_sql(p, meta));
+    if let Some(p) = rows_sql(i, meta) {
+        out += &format!(" WHERE ({p})");
     }
     out
 }
 
 /// A key as written back: an expression that isn't a column or a call goes in parentheses, as
 /// Postgres writes it (`lower(email)`, `(a + b)`).
-fn shown(expr: &str) -> String {
+pub(crate) fn shown(expr: &str) -> String {
     let bare = crate::parsed::expression(expr).is_ok_and(|e| matches!(e, ast::Expr::Identifier(_) | ast::Expr::Function(_)));
     if bare { expr.to_string() } else { format!("({expr})") }
 }

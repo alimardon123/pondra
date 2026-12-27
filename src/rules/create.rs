@@ -112,7 +112,7 @@ fn unique(name: Option<String>, columns: Vec<String>, u: &ast::UniqueConstraint,
         return Err(crate::codes::coded("0A000", "UNIQUE NULLS NOT DISTINCT isn't taken yet: a UNIQUE column holds any number of NULLs, as by default; write plain UNIQUE"));
     }
     deferred(&u.characteristics)?;
-    Ok(Constraint { name: name.unwrap_or_else(|| format!("{table}_{}_key", columns.join("_"))), kind: Kind::Unique, columns, references: None, enforced: !informational(&u.characteristics), on: None, full: false, index: false, id: String::new(), held: Default::default() })
+    Ok(Constraint { name: name.unwrap_or_else(|| format!("{table}_{}_key", columns.join("_"))), kind: Kind::Unique, columns, references: None, enforced: !informational(&u.characteristics), on: None, full: false, index: false, id: String::new(), held: Default::default(), over: None })
 }
 
 /// A FOREIGN KEY as its statement says it. Said NOT ENFORCED, it is a link on a table (`links` Some: checked on each write,
@@ -188,7 +188,7 @@ fn fact(name: Option<String>, kind: Kind, columns: Vec<String>, references: Opti
         Kind::PrimaryKey => format!("{table}_pkey"),
         _ => fk_name(table, &columns),
     });
-    Constraint { name, kind, columns, references, enforced: false, on: None, full: false, index: false, id: String::new(), held: Default::default() }
+    Constraint { name, kind, columns, references, enforced: false, on: None, full: false, index: false, id: String::new(), held: Default::default(), over: None }
 }
 
 /// Refuses a constraint said DEFERRABLE, a key too: only a FOREIGN KEY Pondra enforces is, which `SET CONSTRAINTS` goes by.
@@ -1796,7 +1796,7 @@ mod tests {
     #[test]
     fn a_links_clause_is_written_back_and_read_again() {
         use crate::rules::OnViolation::{Drop, Fail, Keep};
-        let link = |on| Constraint { name: "has_shop".into(), kind: Kind::ForeignKey, columns: vec!["shop".into()], references: Some(("shops".into(), vec!["id".into()])), enforced: false, on, full: false, index: false, id: "x".into(), held: Default::default() };
+        let link = |on| Constraint { name: "has_shop".into(), kind: Kind::ForeignKey, columns: vec!["shop".into()], references: Some(("shops".into(), vec!["id".into()])), enforced: false, on, full: false, index: false, id: "x".into(), held: Default::default(), over: None };
         let k = link(Some(Drop));
         assert_eq!(k.sql(&crate::objects::ident), "CONSTRAINT has_shop FOREIGN KEY (shop) REFERENCES shops(id) NOT ENFORCED ON VIOLATION DROP ROW");
         assert_eq!(k.def(&crate::objects::ident), "FOREIGN KEY (shop) REFERENCES shops(id) NOT ENFORCED");

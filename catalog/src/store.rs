@@ -7926,7 +7926,7 @@ pub(crate) mod tests {
         let col = |c: &str, t: &str| (c.to_string(), t.to_string());
         let set = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<String, String>>();
         let id = |always: bool, seq: &str| Identity { always, declared: vec![], sequence: seq.into(), serial: false };
-        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, index: false, id: String::new(), held: Default::default() };
+        let unique = |name: &str, c: &str, enforced: bool| crate::table_record::Constraint { name: name.into(), kind: crate::table_record::Kind::Unique, columns: vec![c.into()], references: None, enforced, on: None, full: false, index: false, id: String::new(), held: Default::default(), over: None };
         let mut t = TableMeta::made(Made {
             columns: vec![col("id", "Int64"), col("seq_no", "Int64"), col("c_code", "Utf8"), col("c_status", "Utf8"), col("owner", "Utf8"), col("total", "Int64"), col("doc", "Utf8"), col("gone", "Utf8"), col("_deleted", "Boolean")],
             names: set(&[("c_code", "code"), ("c_status", "status")]),
@@ -7949,7 +7949,7 @@ pub(crate) mod tests {
     #[test]
     fn an_enforced_key_round_trips_its_held_parts_and_a_default_is_not_written() -> Result<()> {
         use crate::table_record::{Action, Constraint, Defer, Held, Kind, OnViolation};
-        let fk = |held: Held| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: true, on: Some(OnViolation::Fail), full: true, index: false, id: String::new(), held };
+        let fk = |held: Held| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: true, on: Some(OnViolation::Fail), full: true, index: false, id: String::new(), held, over: None };
         let all = fk(Held { on_delete: Action::SetNull, on_update: Action::Cascade, defer: Defer::Deferred, unproven: true });
         assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&all)?)?, all);
         let plain = fk(Held::default());
@@ -7962,7 +7962,7 @@ pub(crate) mod tests {
         let mut m = with_rules();
         m.constraints = vec![fk(Held::default())];
         assert!(!m.enforced(), "an enforced FOREIGN KEY is not a UNIQUE the leader checks");
-        m.constraints = vec![Constraint { name: "u".into(), kind: Kind::Unique, columns: vec!["c_code".into()], references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Held::default() }];
+        m.constraints = vec![Constraint { name: "u".into(), kind: Kind::Unique, columns: vec!["c_code".into()], references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Held::default(), over: None }];
         assert!(m.enforced(), "an enforced UNIQUE is");
         Ok(())
     }
@@ -7970,7 +7970,7 @@ pub(crate) mod tests {
     #[test]
     fn a_constraint_link_round_trips() -> Result<()> {
         use crate::table_record::{Constraint, Kind, OnViolation};
-        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, index: false, id: id.into(), held: Default::default() };
+        let fk = |on: Option<OnViolation>, id: &str| Constraint { name: "orders_c_code_fkey".into(), kind: Kind::ForeignKey, columns: vec!["c_code".into()], references: Some(("customers".into(), vec!["code".into()])), enforced: false, on, full: false, index: false, id: id.into(), held: Default::default(), over: None };
         let linked = fk(Some(OnViolation::Drop), "fk_1");
         assert_eq!(serde_json::from_str::<Constraint>(&serde_json::to_string(&linked)?)?, linked);
         let plain = serde_json::to_value(fk(None, ""))?;

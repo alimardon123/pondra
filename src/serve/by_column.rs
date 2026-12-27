@@ -118,12 +118,12 @@ fn between(f: &DataFile, c: &str, t: &DataType, checks: &[Check]) -> f64 {
 pub(crate) type Over<'a> = &'a (dyn Fn(RecordBatch) -> Result<RecordBatch> + Send + Sync);
 
 /// The rows of `table` that meet `checks` as of commit `upto`, for a write to look each up by its key and change it (`txn::change_keys`):
-/// their key's columns and those checked. None: a plan finds them, and more of them than are looked up at once (`batched`).
-pub(crate) async fn keys(lake: &Lake, table: &str, meta: &TableMeta, checks: &[Check], rest: &Rest, upto: u64) -> Result<Option<RecordBatch>> {
+/// their key's columns, those checked and `also`. None: a plan finds them, and more of them than are looked up at once (`batched`).
+pub(crate) async fn keys(lake: &Lake, table: &str, meta: &TableMeta, checks: &[Check], also: &[String], rest: &Rest, upto: u64) -> Result<Option<RecordBatch>> {
     if !batched(meta, 1) {
         return Ok(None);
     }
-    let named = meta.key.iter().map(String::as_str).chain(checks.iter().map(Check::column)).collect();
+    let named = meta.key.iter().map(String::as_str).chain(checks.iter().map(Check::column)).chain(also.iter().map(String::as_str)).collect();
     let look = Look { table, meta, named, checks, most: BATCH, rest };
     let Some((rows, n)) = look.found(lake, false, None, upto).await? else { return Ok(None) };
     if planned_sooner(lake, meta, n) {
@@ -138,15 +138,15 @@ pub(crate) async fn keys(lake: &Lake, table: &str, meta: &TableMeta, checks: &[C
 const GIVEN: usize = 32;
 
 /// The rows of `table` as this node has it now that hold in each column of `values` a value it has there, for a UNIQUE's check
-/// (`constraints::kept`): their key's columns and those. One that holds the values of two rows, each a part, is among them. None: a plan
+/// (`constraints::kept`): their key's columns, those and `also`. One that holds the values of two rows, each a part, is among them. None: a plan
 /// finds them.
-pub(crate) async fn holding(lake: &Lake, table: &str, meta: &TableMeta, values: &RecordBatch) -> Result<Option<RecordBatch>> {
+pub(crate) async fn holding(lake: &Lake, table: &str, meta: &TableMeta, values: &RecordBatch, also: &[String]) -> Result<Option<RecordBatch>> {
     let schema = values.schema();
     if values.num_rows() > GIVEN || !schema.fields().iter().all(|f| super::compared(meta, f.name())) {
         return Ok(None);
     }
     let checks: Vec<Check> = schema.fields().iter().zip(values.columns()).map(|(f, v)| Check::Any(f.name().clone(), v.clone())).collect();
-    keys(lake, table, meta, &checks, &Rest::default(), lake.visible()).await
+    keys(lake, table, meta, &checks, also, &Rest::default(), lake.visible()).await
 }
 
 /// A look for the rows of a table that meet `checks`, `most` of them at most: `named`, the columns it reads of them, those checked among

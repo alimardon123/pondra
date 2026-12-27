@@ -333,6 +333,20 @@ fn indexes<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Re
                 let def = crate::index::create_sql(&ident(crate::text::split(&k).1), &format!("{lake_part}{}", name_sql(&i.table)), &i, meta.as_deref());
                 all.push(Object::new("index", &name, &k, Some(def)));
             }
+            // (a UNIQUE over expressions, or over some rows, is said by its index alone: its table's statement has no words for it)
+            for (table, stored) in crate::store::TABLES.all(&l.cat).await? {
+                let (schema, short) = crate::text::split(&table);
+                for c in stored.constraints.iter().filter(|c| c.over.is_some()) {
+                    let Some(seen) = crate::ddl::seen(scope, (name != here).then_some(name.as_str()), schema, short) else { break };
+                    if seen.shown.is_some_and(|these| crate::over::reads(c).iter().any(|r| !these.contains(r))) {
+                        continue;
+                    }
+                    let lake_part = if name == here { String::new() } else { format!("{}.", ident(&name)) };
+                    let c = c.named(&|s: &String| stored.name_of(s).to_string());
+                    let def = crate::over::create_sql(&ident(&c.name), &format!("{lake_part}{}", name_sql(&table)), &c.columns, c.over.as_ref());
+                    all.push(Object::new("index", &name, &crate::text::join(schema, &c.name), Some(def)));
+                }
+            }
         }
         Ok(all)
     })
@@ -571,7 +585,7 @@ pub(crate) fn table_sql(name: &str, m: &TableMeta) -> String {
     }
     parts.extend(m.checks.iter().map(|(n, c)| format!("CONSTRAINT {} CHECK ({c})", ident(n))));
     parts.extend(m.expect.iter().map(|e| format!("CONSTRAINT {} {}", ident(&e.name), expect_sql(e)))); // (EXPECT (…), CHECK (…) ON VIOLATION DROP ROW)
-    parts.extend(m.constraints.iter().map(|c| c.sql(&ident)));
+    parts.extend(m.constraints.iter().filter(|c| c.over.is_none()).map(|c| c.sql(&ident))); // (a UNIQUE over expressions is said by its index alone)
     let mut s = format!("CREATE TABLE {name} (\n  {}\n)", parts.join(",\n  "));
     if let Some(f) = m.kept_by() { s += &format!("\nUSING {f}"); } // (I9c: Pondra's own prints none, so goldens stay)
     if let Some(p) = &m.partition {
@@ -1149,7 +1163,7 @@ async fn or_alter(lake: &Lake, name: &str, sql: &str, scope: &Scope, alter: &Alt
         link_to(lake, &table, &old, c).await?;
     }
     // (a link's id is the leader's: said again, it is the same link. A UNIQUE made as an index is said as SHOW CREATE writes it)
-    let blank = |k: &[Constraint]| k.iter().map(|c| Constraint { id: String::new(), index: false, held: crate::table_record::Held { unproven: false, ..c.held }, ..c.clone() }).collect::<Vec<_>>();
+    let blank = |k: &[Constraint]| k.iter().filter(|c| c.over.is_none()).map(|c| Constraint { id: String::new(), index: false, held: crate::table_record::Held { unproven: false, ..c.held }, ..c.clone() }).collect::<Vec<_>>();
     ensure!(blank(&constraints) == blank(&old.constraints), crate::codes::coded("0A000", format!("{table}'s UNIQUE, PRIMARY KEY and FOREIGN KEY constraints change with ALTER TABLE {table} ADD | DROP CONSTRAINT")));
     let enums: BTreeMap<String, crate::table_record::Enum> = serde_json::from_value(s["enums"].clone()).unwrap_or_default();
     if let Some((c, _)) = was.iter().find(|(c, _)| enums.get(c) != old.col(c).and_then(|h| h.labels.as_ref())) {

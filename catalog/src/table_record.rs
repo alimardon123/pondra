@@ -205,6 +205,23 @@ pub struct Constraint {
     /// How an enforced FOREIGN KEY is held (`Held`). All default, and not written, for any other constraint.
     #[serde(default, skip_serializing_if = "is_default")]
     pub held: Held,
+    /// What a UNIQUE that isn't over columns alone reads of a row, and which rows it is for (`Over`, ADR-189).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<Over>,
+}
+
+/// What a `CREATE UNIQUE INDEX` over expressions, or with a WHERE, has beside its columns (`over.rs`): each part that isn't a column
+/// alone is a computed column, whose name among `Constraint::columns` says how it is worked out. In SQL's names, as a CHECK is.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Over {
+    /// Its WHERE: the rows it is for. None: every row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<String>,
+    /// The table's columns that it reads, in its parts and its WHERE.
+    pub reads: Vec<String>,
+    /// Its computed columns, planned at the first row that is looked at.
+    #[serde(skip)]
+    pub planned: Memo,
 }
 
 impl Constraint {
@@ -214,6 +231,9 @@ impl Constraint {
     /// Is this an index in Postgres, as a table's key is, whose name is a relation's: an enforced UNIQUE. These are the
     /// constraints a write is checked against on the leader (`TableMeta::enforced`).
     pub fn is_checked_unique(&self) -> bool { self.enforced && self.kind == Kind::Unique }
+
+    /// Is this a UNIQUE over columns alone and for every row: what a FOREIGN KEY may name, and a fact of the table's columns.
+    pub fn is_plain_unique(&self) -> bool { self.is_checked_unique() && self.over.is_none() }
 
     /// Is this a FOREIGN KEY held on both its sides, as Postgres holds one (ADR-100): one that doesn't say NOT ENFORCED.
     pub fn is_held_link(&self) -> bool { self.enforced && self.kind == Kind::ForeignKey }

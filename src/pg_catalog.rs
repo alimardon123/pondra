@@ -361,6 +361,7 @@ struct PgIndex {
     keys: Vec<String>, // each key as its definition says it, without its order: `pg_get_indexdef(index, n, …)`
     options: Vec<i16>, // each key's order, as `indoption` says it (`key_option`)
     def: String,
+    rows: Option<String>, // a partial index's WHERE, as `indpred` says it
     unique: bool, // an enforced UNIQUE constraint's
 }
 
@@ -372,9 +373,9 @@ fn key_option(rest: &str) -> i16 {
 }
 
 /// The index Postgres makes for a key or a UNIQUE of `r`'s `columns`, as `pg_get_indexdef` says it.
-fn unique_def(index: &str, r: &Rel, columns: &[String]) -> String {
+fn unique_def(index: &str, r: &Rel, columns: &[String], over: Option<&crate::table_record::Over>) -> String {
     let name = |n: &str| crate::objects::ident(n);
-    format!("CREATE UNIQUE INDEX {} ON {}.{} USING btree ({})", name(index), name(&r.schema), name(&r.name), idents(columns).join(", "))
+    crate::over::create_sql(&name(index), &format!("{}.{}", name(&r.schema), name(&r.name)), columns, over)
 }
 
 /// A table's constraint as `pg_get_constraintdef` says it. A foreign key as Postgres 16 does, so that a dump restores: its table named
@@ -983,14 +984,16 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
         }
         let def = crate::index::create_sql(&crate::objects::ident(&name), &table, &i, meta.as_deref());
         let (keys, options) = (crate::index::keys_sql(&i, meta.as_deref()), i.keys.iter().map(|key| key_option(&key.rest)).collect());
-        indexes.push(PgIndex { oid: oid("ix", &k), schema: r.schema.clone(), name, table: r.oid, table_name: r.name.clone(), types: types_at(r, &at), at, keys, options, def, unique: false });
+        let rows = crate::index::rows_sql(&i, meta.as_deref());
+        indexes.push(PgIndex { oid: oid("ix", &k), schema: r.schema.clone(), name, table: r.oid, table_name: r.name.clone(), types: types_at(r, &at), at, keys, options, def, rows, unique: false });
     }
     // An enforced UNIQUE is an index too, as Postgres makes one for it (`\d` lists it).
     for r in &rels {
         for c in r.constraints.iter().filter(|c| c.is_checked_unique()) {
-            let at = at_of(r, &c.columns);
+            // (a computed column is numbered 0, as an expression is; one that is a column where its WHERE is met has that column's number)
+            let at = at_of(r, &c.columns.iter().map(|k| crate::over::alone(k).unwrap_or_default()).collect::<Vec<_>>());
             indexes.push(PgIndex { oid: unique_index(r, c), schema: r.schema.clone(), name: c.name.clone(), table: r.oid, table_name: r.name.clone(), types: types_at(r, &at), at,
-                keys: idents(&c.columns), options: vec![0; c.columns.len()], def: unique_def(&c.name, r, &c.columns), unique: true });
+                keys: crate::over::keys(&c.columns), options: vec![0; c.columns.len()], def: unique_def(&c.name, r, &c.columns, c.over.as_ref()), rows: c.over.as_ref().and_then(|over| over.rows.clone()), unique: true });
         }
     }
     let mut takes = vec![];
@@ -1563,7 +1566,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         for i in &l.indexes {
             let each = |v: ScalarValue| ScalarValue::List(ScalarValue::new_list_nullable(&i.at.iter().map(|_| v.clone()).collect::<Vec<_>>(), &OID));
             indexes.push(vec![o(i.oid), o(i.table), i2(i.at.len() as i16), i2(i.at.len() as i16), b(i.unique), b(false), b(false), b(false), b(true), b(false), b(true), b(false), b(true), b(true), b(false), i2s(&i.at), each(o(0)),
-                classes(&i.types), i2s(&i.options), n(), n()]);
+                classes(&i.types), i2s(&i.options), n(), i.rows.as_ref().map_or_else(n, |rows| s(rows.clone()))]);
         }
         for r in &l.rels {
             for (name, cond) in &r.checks {
@@ -1642,7 +1645,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         });
     let mut listed: Vec<Vec<ScalarValue>> = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| {
         let index = r.key_called();
-        vec![s(r.schema.clone()), s(r.name.clone()), s(index.clone()), n(), s(unique_def(&index, r, &r.key))]
+        vec![s(r.schema.clone()), s(r.name.clone()), s(index.clone()), n(), s(unique_def(&index, r, &r.key, None))]
     }).collect();
     listed.extend(l.indexes.iter().map(|i| vec![s(i.schema.clone()), s(i.table_name.clone()), s(i.name.clone()), n(), s(i.def.clone())]));
     add!("pg_indexes", &[("schemaname", TEXT), ("tablename", TEXT), ("indexname", TEXT), ("tablespace", TEXT), ("indexdef", TEXT)], listed);
@@ -2851,7 +2854,7 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
         })))
     }));
     // (an index's definition, or its `n`th key alone: `pg_get_indexdef(index, n, pretty)`, '' for a key it hasn't)
-    let keyed = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| (key_index(r), (unique_def(&r.key_called(), r, &r.key), idents(&r.key))));
+    let keyed = l.rels.iter().filter(|r| !r.key.is_empty()).map(|r| (key_index(r), (unique_def(&r.key_called(), r, &r.key, None), idents(&r.key))));
     let indexes: BTreeMap<u32, (String, Vec<String>)> = keyed.chain(l.indexes.iter().map(|i| (i.oid, (i.def.clone(), i.keys.clone())))).collect();
     ctx.register_udf(udf("pg_get_indexdef", to_text, move |a, n| {
         let (v, key) = (int_arg(&a[0])?, a.get(1).map(int_arg).transpose()?);

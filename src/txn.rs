@@ -2351,6 +2351,7 @@ async fn rule_added(app: &crate::app::App, table: &str, change: &crate::constrai
     // (a nameless CHECK, a NOT VALID one too, is named as the leader names it: `constraints::named_check`)
     let mut change = crate::constraints::named_check(&name, &base, change.clone());
     if let Change::Add(c, if_not_exists) = &mut change {
+        crate::over::format(lake, std::slice::from_ref(c)).await?;
         if crate::constraints::unique_named(lake, &name, &base, c, *if_not_exists, &names_kept(lake).await?).await? {
             return Ok(Some(crate::constraints::there_already(&name, &c.name)));
         }
@@ -5059,7 +5060,9 @@ async fn moved_keys(lake: &Lake, name: &str, stored: &TableMeta, old: &[RecordBa
 struct Unique {
     /// The rows it keeps and those it took away, by value, as a key's are. A row NULL in one of the columns is in neither: NULLs are distinct.
     own: ByKey,
-    /// The batches `own` was made of (`Changes::new`, `Changes::old`): these columns of each, by which `follow` knows it again.
+    /// The table's columns that it reads: its own, or those its computed ones are worked out from (`over::reads`).
+    reads: Vec<String>,
+    /// The batches `own` was made of (`Changes::new`, `Changes::old`): the columns it reads of each, by which `follow` knows it again.
     new: Vec<RecordBatch>,
     old: Vec<RecordBatch>,
     /// `Txn::turned` as they were read.
@@ -5084,14 +5087,12 @@ const VALUES: u64 = 1_000_000;
 fn value_hash(text: impl AsRef<str>) -> u64 { std::hash::BuildHasher::hash_one(&datafusion::common::hash_utils::RandomState::with_seed(0), text.as_ref()) }
 
 /// `columns` of `b`, marked as the types `meta`'s table holds them as (a jsonb written before it was a key is one value in each of its
-/// spellings). One it hasn't, which the table got since its rows were kept, is NULL in each.
+/// spellings), a UNIQUE's computed one worked out of them. One it hasn't, which the table got since its rows were kept, is NULL in each.
 fn picked(b: &RecordBatch, columns: &[String], meta: &TableMeta) -> Result<RecordBatch> {
     use datafusion::arrow::datatypes::Field;
-    let of = |c: &String| match b.schema_ref().column_with_name(c) {
-        Some((i, f)) => (f.clone(), b.column(i).clone()),
-        None => (Field::new(c, DataType::Utf8, true), datafusion::arrow::array::new_null_array(&DataType::Utf8, b.num_rows())),
-    };
-    let (fields, values): (Vec<Field>, Vec<ArrayRef>) = columns.iter().map(of).unzip();
+    let none = |c: &String| (Field::new(c, DataType::Utf8, true), datafusion::arrow::array::new_null_array(&DataType::Utf8, b.num_rows()));
+    let of = |c: &String| Ok(crate::over::column(meta, b, c)?.unwrap_or_else(|| none(c)));
+    let (fields, values): (Vec<Field>, Vec<ArrayRef>) = columns.iter().map(of).collect::<Result<Vec<_>>>()?.into_iter().unzip();
     meta.typed_rows(RecordBatch::try_new(Arc::new(Schema::new(fields)), values)?)
 }
 
@@ -5105,15 +5106,16 @@ fn valued(b: &RecordBatch) -> Result<RecordBatch> {
 }
 
 impl Unique {
-    fn on(columns: &[String]) -> Unique { Unique { own: ByKey { key: columns.to_vec(), ..Default::default() }, ..Default::default() } }
+    fn on(columns: &[String], reads: &[String]) -> Unique { Unique { own: ByKey { key: columns.to_vec(), ..Default::default() }, reads: reads.to_vec(), ..Default::default() } }
 
     /// Makes `own` what `c` is now. A batch it was made of is known by its arrays and not read again: a statement adds one, a change of
     /// the transaction's own rows puts a smaller one in a batch's place (`drop_rows`), and ROLLBACK TO puts back those there were. The
     /// last two are counted (`turned`: `Txn::turned`): where neither came, only the batches after the last one known are looked at, so a
     /// transaction of 100,000 INSERTs doesn't compare each statement's batch at each.
     fn follow(&mut self, c: &Changes, turned: u64, meta: &TableMeta) -> Result<()> {
-        let columns = self.own.key.clone();
-        let same = |was: &RecordBatch, b: &RecordBatch| columns.iter().zip(was.columns()).all(|(k, w)| b.column_by_name(k).is_some_and(|now| Arc::ptr_eq(now, w)));
+        let (columns, reads) = (self.own.key.clone(), self.reads.clone());
+        let values = |b: &RecordBatch| valued(&picked(b, &columns, meta)?);
+        let same = |was: &RecordBatch, b: &RecordBatch| reads.iter().zip(was.columns()).all(|(k, w)| b.column_by_name(k).is_some_and(|now| Arc::ptr_eq(now, w)));
         // (the last one is compared all the same: a table dropped and made again under its name begins afresh)
         let last = |was: &[RecordBatch], now: &[RecordBatch]| was.last().is_none_or(|w| now.get(was.len() - 1).is_some_and(|b| same(w, b)));
         let grown = self.turned == turned && last(&self.old, &c.old) && last(&self.new, &c.new);
@@ -5122,8 +5124,8 @@ impl Unique {
             (self.old, self.own.gone) = (vec![], HashSet::new());
         }
         for b in &c.old[self.old.len()..] {
-            let b = picked(b, &columns, meta)?;
-            self.own.taken(&valued(&b)?)?;
+            let b = picked(b, &reads, meta)?;
+            self.own.taken(&values(&b)?)?;
             self.old.push(b);
         }
         for i in (if grown { self.new.len() } else { 0 })..self.new.len().max(c.new.len()) {
@@ -5132,11 +5134,11 @@ impl Unique {
                 continue;
             }
             if let Some(was) = was {
-                self.own.dropped(&valued(was)?)?;
+                self.own.dropped(&values(was)?)?;
             }
             if let Some(now) = now {
-                let now = picked(now, &columns, meta)?;
-                self.own.added(&valued(&now)?)?;
+                let now = picked(now, &reads, meta)?;
+                self.own.added(&values(&now)?)?;
                 match self.new.get_mut(i) {
                     Some(was) => *was = now,
                     None => self.new.push(now),
@@ -5185,7 +5187,8 @@ impl Unique {
     /// ROLLBACK TO may put their rows back.
     async fn values(&self, lake: &Lake, table: &str, stored: &TableMeta, room: u64) -> Result<Option<(u64, HashSet<u64>)>> {
         let (upto, columns) = (lake.visible(), &self.own.key);
-        let sql = format!("SELECT {} FROM {} LIMIT {}", columns.iter().map(|c| crate::text::quoted(c)).collect::<Vec<_>>().join(", "), crate::write::sql_name(table), room + 1);
+        let each = crate::over::in_table(columns).into_iter().zip(columns).map(|(e, c)| format!("{e} AS {}", crate::text::quoted(c))).collect::<Vec<_>>().join(", ");
+        let sql = format!("SELECT {each} FROM {} LIMIT {}", crate::write::sql_name(table), room + 1);
         let ctx = crate::constraints::every_row(lake, &sql, upto).await?;
         let found = crate::engine::sql(&ctx, &sql).await?.collect().await?;
         if found.iter().map(|b| b.num_rows() as u64).sum::<u64>() > room {
@@ -5207,7 +5210,7 @@ impl Unique {
 /// may give each.
 async fn unique_values(lake: &Lake, name: &str, stored: &TableMeta, stmt: Option<&Stmt>, old: &[RecordBatch], new: &[RecordBatch]) -> Result<()> {
     let meta = stored.logical_ref();
-    for c in meta.constraints.iter().filter(|c| c.is_checked_unique() && stmt.is_none_or(|s| gives(&meta, s, &c.columns))) {
+    for c in meta.constraints.iter().filter(|c| c.is_checked_unique() && stmt.is_none_or(|s| gives(&meta, s, crate::over::reads(c)))) {
         let values = |b: &RecordBatch| picked(b, &c.columns, &meta).and_then(|b| valued(&b));
         let parts = new.iter().map(values).collect::<Result<Vec<_>>>()?;
         let Some(schema) = parts.iter().find(|b| b.num_rows() > 0).map(|b| b.schema()) else { continue }; // (NULL in each)
@@ -5223,7 +5226,7 @@ async fn unique_values(lake: &Lake, name: &str, stored: &TableMeta, stmt: Option
         }
         let place = (name.to_string(), c.name.clone());
         let known = with_txn(|t| {
-            let (mut u, none) = (t.uniques.remove(&place).filter(|u| u.own.key == c.columns).unwrap_or_else(|| Unique::on(&c.columns)), Changes::default());
+            let (mut u, none) = (t.uniques.remove(&place).filter(|u| u.own.key == c.columns).unwrap_or_else(|| Unique::on(&c.columns, crate::over::reads(c))), Changes::default());
             u.follow(t.tables.get(name).unwrap_or(&none), t.turned, &meta).map(|()| u)
         });
         let Some(mut u) = known.transpose()? else { return Ok(()) };
@@ -7941,7 +7944,7 @@ pub(crate) fn gives_unique(meta: &TableMeta, stmt: &Stmt) -> bool { meta.enforce
 
 /// The UNIQUEs of a table that `stmt` may give a value to: their columns.
 fn given<'a>(meta: &'a TableMeta, stmt: &'a Stmt) -> impl Iterator<Item = &'a Vec<String>> {
-    meta.constraints.iter().filter(move |c| c.is_checked_unique() && gives(meta, stmt, &c.columns)).map(|c| &c.columns)
+    meta.constraints.iter().filter(move |c| c.is_checked_unique() && gives(meta, stmt, crate::over::reads(c))).map(|c| &c.columns)
 }
 
 /// What a change its leader works out holds as it is written (`locks::writing`): its rows, and the values it gives.
@@ -8391,7 +8394,7 @@ async fn keys_met(lake: &Lake, name: &str, meta: &TableMeta, checks: &[crate::se
         Some(_) => match own_met(lake, name, meta, checks)? { Some(own) => own, None => return Ok(None) },
         None => vec![],
     };
-    let Some(rows) = crate::serve::by_column::keys(lake, name, meta, checks, rest, snapshot.unwrap_or_else(|| lake.visible())).await? else { return Ok(None) };
+    let Some(rows) = crate::serve::by_column::keys(lake, name, meta, checks, &[], rest, snapshot.unwrap_or_else(|| lake.visible())).await? else { return Ok(None) };
     let mut keys = [own, keys_of(&rows, &meta.key)?].concat();
     keys.sort();
     keys.dedup();
@@ -8567,6 +8570,7 @@ mod tests {
             on: Some(crate::table_record::OnViolation::Fail),
             id: "k1".into(),
             held: Default::default(),
+            over: None,
         };
         let alters = vec![Alter::Link { link: link.clone() }, Alter::Unlink { name: "k0".into(), parent: "p".into() }];
         let altered = Altered { name: "c".into(), read: None, alters, meta: Arc::new(TableMeta::with_columns(vec![("pid".into(), "Int64".into())])), seen: None };
@@ -8772,7 +8776,7 @@ mod tests {
     fn a_uniques_values_follow_the_rows_kept() -> Result<()> {
         let rows = |ids: &[i64], us: &[Option<i64>]| RecordBatch::try_from_iter([(crate::text::ROW_ID, Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef), ("u", Arc::new(Int64Array::from(us.to_vec())) as ArrayRef)]).expect("a batch");
         let meta = TableMeta::with_columns(vec![("u".into(), "Int64".into())]);
-        let mut u = Unique::on(&["u".to_string()]);
+        let mut u = Unique::on(&["u".to_string()], &["u".to_string()]);
         let mut known = |c: &Changes, turned: u64| -> Result<[String; 2]> {
             u.follow(c, turned, &meta)?;
             let mut said = [u.own.live.iter().map(|(k, n)| format!("{k}x{n}")).collect::<Vec<_>>(), u.own.gone.iter().cloned().collect()];

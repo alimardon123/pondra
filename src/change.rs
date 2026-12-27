@@ -636,14 +636,14 @@ impl Upsert {
     /// The MERGE this is, for a table of these columns, whose rows `given` names: a row whose `on` columns match one of the
     /// table's updates it (DO UPDATE) or is skipped (DO NOTHING); the others are inserted. The rows are the proposed ones
     /// `merge` shaped once for the table, as a plain INSERT's are, and `excluded` holds them as an INSERT writes them.
-    fn merge(&self, meta: &TableMeta, m: &Merge, given: &[String], on: &[String]) -> Merge {
+    fn merge(&self, meta: &TableMeta, m: &Merge, given: &[String], on: &[String]) -> Result<Merge> {
         // Every column of the table is in `excluded` and the insert: one the rows leave out holds its default (NULL with none),
         // as the rows were shaped. `_deleted` only when the rows give it.
         let columns: Vec<String> = meta.columns().map(|(c, _)| c.to_string()).filter(|c| c != "_deleted" || given.contains(c)).collect();
         let (a, x) = (q(&m.alias), "excluded");
         let names: Vec<String> = columns.iter().map(|c| q(c)).collect();
         let source = format!("(SELECT {} FROM {PROPOSED_TABLE}) AS {x}", names.join(", "));
-        let on_sql = on.iter().map(|c| format!("{a}.{} = {x}.{}", q(c), q(c))).collect::<Vec<_>>().join(" AND ");
+        let on_sql = crate::over::on(on, &|c| Ok(Some(format!("{a}.{}", q(c)))), Some(&|c| Ok(Some(format!("{x}.{}", q(c))))))?.unwrap_or_default();
         let insert = Clause { kind: Kind::NotMatched, when: None, action: Action::Insert(columns.clone(), columns.iter().map(|c| format!("{x}.{}", q(c))).collect()) };
         let mut clauses = vec![];
         if let Some((set, when)) = &self.update {
@@ -657,7 +657,7 @@ impl Upsert {
             }
         }
         clauses.push(insert);
-        Merge { sql: m.sql.clone(), target: m.target.clone(), alias: m.alias.clone(), source, on: on_sql, clauses, semi: false, upsert: None }
+        Ok(Merge { sql: m.sql.clone(), target: m.target.clone(), alias: m.alias.clone(), source, on: on_sql, clauses, semi: false, upsert: None })
     }
 }
 
@@ -730,8 +730,9 @@ const NARROWED: usize = 1024;
 pub(crate) fn narrowed(rows: &RecordBatch, on: &[String], alias: &str) -> Option<String> {
     use datafusion::arrow::util::display::array_value_to_string;
     let mut each = vec![];
-    for c in on {
-        let column = rows.column_by_name(c)?;
+    // (a UNIQUE's computed column narrows by the column it holds, where it holds one: `over::alone`)
+    for (c, column) in on.iter().filter_map(|c| Some((crate::over::alone(c)?, rows.column_by_name(c)))) {
+        let column = column?;
         let text = match column.data_type() {
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => true,
             t if t.is_integer() => false,
@@ -748,9 +749,9 @@ pub(crate) fn narrowed(rows: &RecordBatch, on: &[String], alias: &str) -> Option
         if keys.is_empty() {
             return None;
         }
-        each.push(format!("{alias}.{} IN ({})", q(c), keys.into_iter().collect::<Vec<_>>().join(", ")));
+        each.push(format!("{alias}.{} IN ({})", q(&c), keys.into_iter().collect::<Vec<_>>().join(", ")));
     }
-    Some(each.join(" AND "))
+    (!each.is_empty()).then(|| each.join(" AND "))
 }
 
 /// `rows` keeping each conflict key's first row, in the rows' order, and every row NULL in a conflict column (NULLs never
@@ -1270,9 +1271,11 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         Some(u) => {
             let given = u.given(meta, &m.target)?; // (its width and conflict columns are checked before its rows are worked out)
             let sets = u.conflicts(meta, &m.target)?;
-            let mut rows = proposed_rows(lake, table, meta, rules, &given, u, upto, scope).await?;
+            let rows = proposed_rows(lake, table, meta, rules, &given, u, upto, scope).await?;
+            let columns: Vec<usize> = (0..rows.num_columns()).collect(); // (theirs: a UNIQUE's computed ones come after them)
+            let mut rows = crate::over::rows(meta, &rows, &sets.concat())?.into_owned();
             let [on] = &sets[..] else {
-                return Ok((vec![], vec![unheld(lake, table, rows, &sets, upto).await?]));
+                return Ok((vec![], vec![unheld(lake, table, rows, &sets, upto).await?.project(&columns)?]));
             };
             conflict = Some(on.clone());
             // (one row of VALUES, an ORM's upsert, can't repeat a key: its rows aren't looked at for one)
@@ -1284,12 +1287,12 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
                 }
                 rows = first_of_each(&rows, &sets)?;
             }
-            built = u.merge(meta, m, &given, on);
+            built = u.merge(meta, m, &given, on)?;
             // (its target read narrowed to the keys it proposes: `narrowed`)
             if let Some(keys) = narrowed(&rows, on, &q(&m.alias)) {
                 built.on = format!("{} AND {keys}", built.on);
             }
-            proposed = Some(rows);
+            proposed = Some(rows.project(&columns)?);
             &built
         }
         None => m,
@@ -1380,7 +1383,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
                 Writes::Row(values) => {
                     let (o, n) = select_as(lake, meta, None, Some(&values), &rest, upto, &a, scope, None).await?;
                     match &unseen {
-                        Some(on) => (o, not_unseen(lake, table, n, on, updates, upto).await?),
+                        Some(on) => (o, not_unseen(lake, table, meta, n, on, updates, upto).await?),
                         None => (o, n),
                     }
                 }
@@ -1673,10 +1676,10 @@ fn news_of(rows: &RecordBatch, cols: &[&str], i: usize, marks: Option<&[std::col
 
 /// The rows an upsert inserts (`rows`, which match no row its writer reads on `on`) but those a row the writer doesn't read holds
 /// the conflict key of: DO NOTHING skips them; DO UPDATE (`updates`) is refused 42501 for one (`merge`'s `unseen`).
-async fn not_unseen(lake: &Lake, table: &str, rows: Vec<RecordBatch>, on: &[String], updates: bool, upto: u64) -> Result<Vec<RecordBatch>> {
+async fn not_unseen(lake: &Lake, table: &str, meta: &TableMeta, rows: Vec<RecordBatch>, on: &[String], updates: bool, upto: u64) -> Result<Vec<RecordBatch>> {
     let mut kept = vec![];
     for b in rows {
-        let held = crate::constraints::held_of(lake, table, &b, on, upto, true).await?;
+        let held = crate::constraints::held_of(lake, table, &crate::over::rows(meta, &b, on)?, on, upto, true).await?;
         if held.true_count() > 0 && updates {
             return Err(crate::codes::coded("42501", format!("a row of {table} you can't read (a filter on its rows in your grant) holds a key these rows give: ON CONFLICT DO UPDATE can't update it")));
         }
@@ -2433,7 +2436,7 @@ mod tests {
         let key = crate::store::table_key("s");
         let mut m = lake.cat.get::<TableMeta>(&key).await.unwrap().unwrap();
         let references = Some(("s".to_string(), vec!["id".to_string()]));
-        m.constraints = vec![Constraint { name: "up".into(), kind: Kind::ForeignKey, columns: vec!["boss".into()], references, full: false, index: false, enforced: false, on: Some(OnViolation::Fail), id: "up1".into(), held: Default::default() }];
+        m.constraints = vec![Constraint { name: "up".into(), kind: Kind::ForeignKey, columns: vec!["boss".into()], references, full: false, index: false, enforced: false, on: Some(OnViolation::Fail), id: "up1".into(), held: Default::default(), over: None }];
         lake.cat.commit(vec![(key.clone(), crate::store::json(&m))], &[]).await.unwrap();
         let meta = Arc::new(lake.cat.get::<TableMeta>(&key).await.unwrap().unwrap());
         let rules = meta.rules().unwrap();
@@ -2583,7 +2586,7 @@ mod tests {
     fn a_conflicts_constraint_is_the_columns_it_is_on() {
         use crate::table_record::{Constraint, Kind};
         let mut k = table(&["id"], &["id", "v", "w"]);
-        let named = |name: &str, kind: Kind, index: bool| Constraint { name: name.into(), kind, columns: vec!["v".into()], references: None, full: false, index, enforced: true, on: None, id: String::new(), held: Default::default() };
+        let named = |name: &str, kind: Kind, index: bool| Constraint { name: name.into(), kind, columns: vec!["v".into()], references: None, full: false, index, enforced: true, on: None, id: String::new(), held: Default::default(), over: None };
         k.constraints = vec![named("One V", Kind::Unique, false), named("v_idx", Kind::Unique, true), named("up", Kind::ForeignKey, false)];
         k.checks = vec![("small".into(), "w < 9".into())];
         let on = |k: &TableMeta, name: &str| {

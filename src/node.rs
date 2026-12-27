@@ -3702,7 +3702,7 @@ mod tests {
                 meta.purges.extend((left > 0).then_some((upto + 1, 0)));
                 p.meta = std::sync::Arc::new(meta);
                 let read = crate::serve::by_column::rows(&app.lake, &p, &checks, (0, None), upto, None).await.unwrap();
-                let keys = crate::serve::by_column::keys(&app.lake, "o", &p.meta, &checks, &Default::default(), upto).await.unwrap();
+                let keys = crate::serve::by_column::keys(&app.lake, "o", &p.meta, &checks, &[], &Default::default(), upto).await.unwrap();
                 assert_eq!((read.is_some(), keys.is_some()), (came + left == 0, came + left == 0), "files of a later commit: {came} {left}");
             }
             // (inside a transaction: REPEATABLE READ is the plan's; READ COMMITTED is the point's until it alters the table)
@@ -26169,6 +26169,7 @@ mod tests {
                 on: Some(crate::rules::OnViolation::Keep),
                 id: String::new(),
                 held: Default::default(),
+            over: None,
             };
             run("CREATE TABLE customers (id BIGINT PRIMARY KEY)").await.unwrap();
             run("INSERT INTO customers VALUES (1), (2)").await.unwrap();
@@ -26191,7 +26192,7 @@ mod tests {
             assert_eq!(violations(&app.lake, "emp", &fk(&["boss"], "emp", &["id"], false), app.lake.visible()).await.unwrap(), Some(1), "a self-reference");
 
             // (K1: a UNIQUE's rows past each key's first, a key with a NULL passed over; a PRIMARY KEY's those and its NULL keys)
-            let unique = |columns: &[&str]| Constraint { name: "u".into(), kind: Kind::Unique, columns: columns.iter().map(|c| c.to_string()).collect(), references: None, full: false, index: false, enforced: false, on: None, id: String::new(), held: Default::default() };
+            let unique = |columns: &[&str]| Constraint { name: "u".into(), kind: Kind::Unique, columns: columns.iter().map(|c| c.to_string()).collect(), references: None, full: false, index: false, enforced: false, on: None, id: String::new(), held: Default::default(), over: None };
             let key = |columns: &[&str]| Constraint { kind: Kind::PrimaryKey, ..unique(columns) };
             let lake = &app.lake;
             let count = move |object: &'static str, c: Constraint| async move { violations(lake, object, &c, lake.visible()).await.unwrap() };

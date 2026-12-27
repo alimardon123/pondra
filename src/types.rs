@@ -251,7 +251,7 @@ async fn kept(lake: &Lake, name: &str) -> Option<(Option<Arc<Lake>>, String, Arc
 /// to have (a group may be NULL).
 fn declared_in(m: &TableMeta, view: bool) -> std::collections::HashMap<String, crate::front::Declared> {
     let m = m.logical_ref(); // (SQL's names)
-    let unique = |c: &String| m.constraints.iter().any(|u| u.is_checked_unique() && u.columns[..] == [c.clone()]);
+    let unique = |c: &String| m.constraints.iter().any(|u| u.is_plain_unique() && u.columns[..] == [c.clone()]);
     m.list().columns.iter().filter(|c| !c.dropped).map(|c| {
         let primary = !view && m.key.contains(&c.name);
         let declared = crate::front::Declared {

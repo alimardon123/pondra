@@ -4025,6 +4025,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
             }
             m.rename_column(&stored, &to);
             rename_link_key(m, name, column, &to); // (its own links to its own column, a self-reference, follow it in a transaction too)
+            m.constraints.iter_mut().for_each(|c| crate::over::renamed(c, column, &to));
             for condition in m.checks.iter_mut().map(|(_, c)| c).chain(m.expect.iter_mut().map(|e| &mut e.check)) {
                 *condition = crate::rules::alter::check_renamed(condition, column, &to); // (its checks are in SQL's names: they follow it)
             }
