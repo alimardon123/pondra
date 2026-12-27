@@ -10,16 +10,9 @@ pub const UUID: ColumnType = ColumnType { name: "uuid", extension: "pondra.uuid"
 pub const JSON: ColumnType = ColumnType { name: "json", extension: "arrow.json", storage: text, refusal: Some(json), parse: None, show: None };
 pub const JSONB: ColumnType = ColumnType { name: "jsonb", extension: "pondra.jsonb", storage: text, refusal: Some(jsonb), parse: None, show: None };
 
-/// Not a uuid, or one written another way than the column holds (22P02).
+/// Not a uuid (22P02): one in any of Postgres's spellings was written the column's one way before (`rules::typed::as_held`).
 fn uuid(column: &str, v: &str) -> Option<(String, &'static str)> {
-    if crate::text::is_uuid(v) {
-        return None;
-    }
-    let said = match crate::pg_casts::uuid_of(v) {
-        Ok(u) => format!("invalid input syntax for type uuid: \"{v}\" (column {column} holds a uuid one way, lower case with hyphens: write '{u}', or cast it, '{v}'::uuid)"),
-        Err(_) => format!("invalid input syntax for type uuid: \"{v}\" (column {column} holds uuids)"),
-    };
-    Some((said, "22P02"))
+    (!crate::text::is_uuid(v)).then(|| (format!("invalid input syntax for type uuid: \"{v}\" (column {column} holds uuids)"), "22P02"))
 }
 
 fn json(column: &str, v: &str) -> Option<(String, &'static str)> { held_json("json", column, v) }
