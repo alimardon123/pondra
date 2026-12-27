@@ -128,7 +128,7 @@ pub fn listed() -> (Vec<(String, TableMeta)>, Vec<(String, String)>) {
     let Some(n) = here().filter(|_| !put_aside()) else { return Default::default() };
     let all = n.at.all.lock().unwrap();
     let Some(x) = all.get(&n.name) else { return Default::default() };
-    (x.tables.iter().map(|(n, t)| (n.clone(), t.meta.clone())).collect(), x.views.iter().map(|(n, v)| (n.clone(), v.clone())).collect())
+    (x.tables.iter().map(|(n, t)| (n.clone(), (*t.meta).clone())).collect(), x.views.iter().map(|(n, v)| (n.clone(), v.clone())).collect())
 }
 
 /// The statement that makes one of the current session's temporary views or tables again, and its
@@ -146,8 +146,8 @@ pub fn made(name: &str) -> Option<(&'static str, String)> {
 const NO_SESSION: &str = "a temporary table or view is a session's: a Postgres connection's, or the Python or JavaScript client's (over HTTP, send x-pondra-session: <id>, 8 to 128 letters, digits, - or _)";
 const NO_SESSION_FN: &str = "a temporary function is a session's: a Postgres connection's, or the Python or JavaScript client's (over HTTP, send x-pondra-session: <id>, 8 to 128 letters, digits, - or _)";
 
-struct Table {
-    meta: TableMeta, // its definition as a lake table's is (columns, PRIMARY KEY, NOT NULL, DEFAULT, CHECK, the typed columns): every write is checked as a lake table's is
+pub(crate) struct Table {
+    meta: Arc<TableMeta>, // its definition as a lake table's is (columns, PRIMARY KEY, NOT NULL, DEFAULT, CHECK, the typed columns): every write is checked as a lake table's is
     rules: Arc<crate::rules::Table>, // (its rules, made once at CREATE: every write's rows are shaped for them)
     rows: Vec<RecordBatch>, // its columns, then its system columns (`sys.rs`)
     on_commit: Option<ast::OnCommit>, // what its transaction's end does to it (`at_end`): its rows go (DELETE ROWS), or it does (DROP)
@@ -161,6 +161,26 @@ fn schema_of(meta: &TableMeta) -> Result<datafusion::arrow::datatypes::SchemaRef
 impl Table {
     fn schema(&self) -> Result<datafusion::arrow::datatypes::SchemaRef> { schema_of(&self.meta) }
     fn bytes(&self) -> usize { self.rows.iter().map(|b| b.get_array_memory_size()).sum() }
+}
+
+/// One of a session's own objects by its name: what it holds of it, or None. Put in the session (`Session::swap`) it gives back what it
+/// took the place of, so putting back what each change gave, the last first, undoes them (`Sessions::undo`).
+pub(crate) enum Own {
+    Table(String, Option<Table>),
+    View(String, Option<String>),
+    Routine(String, Option<crate::expander::Routine>),
+    Secret(String, Option<crate::ext::Secret>),
+}
+
+impl Own {
+    fn name(&self) -> &str {
+        match self {
+            Own::Table(name, _) | Own::View(name, _) | Own::Routine(name, _) | Own::Secret(name, _) => name,
+        }
+    }
+
+    /// Is `other` the same object, as it is at another time?
+    pub(crate) fn is(&self, other: &Own) -> bool { std::mem::discriminant(self) == std::mem::discriminant(other) && self.name() == other.name() }
 }
 
 /// A session's settings, each by the name `set.rs` keeps it under.
@@ -184,6 +204,41 @@ pub struct Session {
     pub moved: Vec<crate::seq::Moved>,                              // the sequences its nextval moved, each with the last value it gave (`currval`), the last moved last (`lastval()`); before them those its setval alone set
     used: Option<Instant>,
     version: u64, // changes so far (`live.rs` watches them)
+}
+
+impl Session {
+    /// `own` in the place of what the session holds of that name, which it gives back.
+    fn swap(&mut self, own: Own) -> Own {
+        macro_rules! swapped {
+            ($all:expr, $kind:path, $name:ident, $new:ident) => {{
+                let was = match $new {
+                    Some(new) => $all.insert($name.clone(), new),
+                    None => $all.remove(&$name),
+                };
+                $kind($name, was)
+            }};
+        }
+        match own {
+            Own::Table(name, mut new) => {
+                if let (Some(new), Some(was)) = (&mut new, self.tables.get(&name)) {
+                    new.version = new.version.max(was.version + 1); // (one put back too: a change worked out on what it takes the place of is made again, `apply`)
+                }
+                swapped!(self.tables, Own::Table, name, new)
+            }
+            Own::View(name, new) => swapped!(self.views, Own::View, name, new),
+            Own::Routine(name, new) => swapped!(self.routines, Own::Routine, name, new),
+            Own::Secret(name, new) => swapped!(self.secrets, Own::Secret, name, new),
+        }
+    }
+
+    /// Makes, changes or drops (None) one of the current session's own objects: the one place they change, so a ROLLBACK of the
+    /// transaction the statement is in puts back what was there (`txn::undoes`). Whether something was.
+    fn put(&mut self, own: Own) -> bool {
+        let was = self.swap(own);
+        let there = !matches!(was, Own::Table(_, None) | Own::View(_, None) | Own::Routine(_, None) | Own::Secret(_, None));
+        crate::txn::undoes(was);
+        there
+    }
 }
 
 /// A node's sessions, a state of its home lake (they were the process's): each one's temporary tables, views and
@@ -323,6 +378,17 @@ impl Sessions {
             (x.pinned, x.zone) = (crate::set::pins(x), crate::set::zone_of(x));
         }
         crate::txn::changed(self, session);
+    }
+
+    /// Puts back what a transaction of the session changed of its own tables, views, functions and secrets (`Own`), the last first.
+    pub(crate) fn undo(&self, session: &str, own: Vec<Own>) {
+        if let Some(x) = self.all.lock().unwrap().get_mut(session) {
+            for was in own.into_iter().rev() {
+                x.swap(was);
+            }
+            x.version += 1;
+        }
+        self.changes.send_modify(|v| *v += 1);
     }
 
     /// A transaction of the session's ended, either way: its temporary tables made ON COMMIT DELETE ROWS are emptied, and those
@@ -474,7 +540,11 @@ pub fn holds_relations() -> bool { mine(|x| Some(!x.tables.is_empty() || !x.view
 /// schema; its settings and the rest stay (`set::discard`).
 pub fn discard_temporary(session: &str) -> Result<()> {
     with(session, true, |x| {
-        (x.tables.clear(), x.views.clear(), x.routines.clear(), x.secrets.clear());
+        let tables = x.tables.keys().map(|n| Own::Table(n.clone(), None));
+        let rest = x.views.keys().map(|n| Own::View(n.clone(), None)).chain(x.routines.keys().map(|n| Own::Routine(n.clone(), None))).chain(x.secrets.keys().map(|n| Own::Secret(n.clone(), None)));
+        tables.chain(rest).collect::<Vec<_>>().into_iter().for_each(|own| {
+            x.put(own);
+        });
         Ok(())
     })
 }
@@ -702,11 +772,6 @@ pub fn rules_of(name: &str) -> Result<Arc<crate::rules::Table>> {
     peek(&current().context(NO_SESSION)?, |x| x.tables.get(bare(name)).map(|t| t.rules.clone())).with_context(|| format!("no temporary table {name}"))
 }
 
-/// Do rows put into the current session's temporary table `name` outlive the transaction its client began, a ROLLBACK too? Not in one whose
-/// ON COMMIT empties or drops it at either end (`Sessions::at_end`).
-#[cfg(feature = "doors")]
-pub fn outlives_rollback(name: &str) -> bool { crate::txn::begun() && current().and_then(|s| peek(&s, |x| x.tables.get(bare(name)).map(|t| t.on_commit.is_none()))).unwrap_or(false) }
-
 /// The session's temporary tables that are `named`, as tables of `ctx` (`first`; a listing's stand over the lake's of the
 /// same name), with their system columns if `sys` (the statement names one: `query::session_reading`). A keyed table's
 /// `_deleted` (`TableMeta::marker`) only if `deleted` (the statement names it), as a lake table's is read (`query::named`):
@@ -764,14 +829,7 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
     let session = current();
     match stmt {
         Stmt::Create(c) if c.temporary => {
-            // (in an open transaction it runs at once too, as DDL does: `txn::temp_at_once` refuses REPEATABLE READ and says so)
-            let note = crate::txn::temp_at_once()?;
-            let out = create(app, &session.context(NO_SESSION)?, c, files, &by.scope).await?;
-            // (nothing to say where IF NOT EXISTS left it as it was, or where a ROLLBACK drops it as a COMMIT does)
-            if let (Some(n), false) = (note, out["unchanged"] == true || c.on_commit == Some(ast::OnCommit::Drop)) {
-                crate::routines::heard(crate::answer::Notice::notice(n));
-            }
-            return Ok(Some(out));
+            return Ok(Some(create(app, &session.context(NO_SESSION)?, c, files, &by.scope).await?));
         }
         Stmt::TempView(name, sql, replace, quiet) => {
             let s = session.context(NO_SESSION)?;
@@ -790,7 +848,7 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
             let session = crate::query::session_for(&app.lake, &expanded, "", None, &by.scope).await?;
             let planned = crate::star_names::made(crate::engine::sql(&session, &crate::sys::planned(&expanded)?)).await.with_context(|| format!("temporary view {name}"))?; // (it plans)
             crate::friendly::planned_twice(planned.schema().fields().iter().map(|f| f.name().as_str()))?; // (one of each name, 42701, as a view's: views.rs)
-            with(&s, true, |x| Ok(x.views.insert(name.clone(), sql.clone())))?;
+            with(&s, true, |x| Ok(x.put(Own::View(name.clone(), Some(sql.clone())))))?;
             return Ok(Some(j!({"view": name, "temporary": true})));
         }
         Stmt::TempRoutine(name, r, replace, quiet) => {
@@ -809,7 +867,7 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
             }
             ensure!(*replace || !had, crate::codes::coded("42710", format!("temporary {what} {name} exists (CREATE OR REPLACE TEMP {} replaces it)", what.to_uppercase())));
             let r = crate::routines::temporary(&app.lake, name, (**r).clone(), &by.scope).await?;
-            with(&s, true, |x| Ok(x.routines.insert(name.clone(), r)))?;
+            with(&s, true, |x| Ok(x.put(Own::Routine(name.clone(), Some(r)))))?;
             return Ok(Some(j!({what: name, "temporary": true})));
         }
         Stmt::TempSecret(name, params, replace, quiet) => {
@@ -820,7 +878,7 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
                     return Ok(false); // (IF NOT EXISTS)
                 }
                 ensure!(*replace || !x.secrets.contains_key(name), crate::codes::coded("42710", format!("temporary secret {name} exists (CREATE OR REPLACE TEMPORARY SECRET replaces it)")));
-                x.secrets.insert(name.clone(), secret);
+                x.put(Own::Secret(name.clone(), Some(secret)));
                 Ok(true)
             })?;
             return Ok(Some(if kept { j!({"secret": name, "temporary": true}) } else { j!({"secret": name, "temporary": true, "exists": true}) }));
@@ -842,10 +900,10 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
             }
             let s = session.context(NO_SESSION)?;
             let dropped = with(&s, true, |x| Ok(d.iter().map(|d| match d {
-                Ddl::DropTable { name, made_by: None, .. } => x.tables.remove(name).map(|_| name.clone()),
-                Ddl::DropView { name, .. } => x.views.remove(name).map(|_| name.clone()),
-                Ddl::DropSecret { name, .. } => x.secrets.remove(name).map(|_| name.clone()),
-                Ddl::DropRoutine { name, .. } => x.routines.remove(name).map(|_| name.clone()),
+                Ddl::DropTable { name, made_by: None, .. } => x.put(Own::Table(name.clone(), None)).then(|| name.clone()),
+                Ddl::DropView { name, .. } => x.put(Own::View(name.clone(), None)).then(|| name.clone()),
+                Ddl::DropSecret { name, .. } => x.put(Own::Secret(name.clone(), None)).then(|| name.clone()),
+                Ddl::DropRoutine { name, .. } => x.put(Own::Routine(name.clone(), None)).then(|| name.clone()),
                 _ => None,
             }).collect::<Vec<_>>()))?;
             return Ok(Some(j!({"dropped": dropped, "temporary": true})));
@@ -916,17 +974,15 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
         Some(q) => Some(given(app, &name, (&meta, &rules), None, &crate::text::print(&**q), files, scope).await?),
         None => None,
     };
-    let rows = made.as_ref().map_or(0, |m| m.rows().num_rows());
-    let was = with(s, true, |x| Ok(x.tables.insert(name.clone(), Table { meta, rules, rows: vec![], on_commit, next: 1, version: 0 })))?;
-    if let Some(Err(e)) = made.map(|made| apply(s, &name, HashSet::new(), vec![made])) {
-        // (a key twice, or more than PONDRA_TEMP_MB: no table is made of it, and the one a CREATE OR REPLACE would replace stays)
-        with(s, true, |x| Ok(match was { Some(t) => x.tables.insert(name.clone(), t), None => x.tables.remove(&name) }))?;
-        return Err(e);
-    }
+    let n = made.as_ref().map_or(0, |m| m.rows().num_rows());
+    // (a key twice, or more than PONDRA_TEMP_MB: no table is made of it, and the one a CREATE OR REPLACE would replace stays)
+    let (rows, next) = changed(&meta, &rules, &name, &[], &HashSet::new(), made.as_slice(), 1, 1)?;
+    room(s, &name, &rows)?;
+    with(s, true, |x| Ok(x.put(Own::Table(name.clone(), Some(Table { meta: Arc::new(meta), rules, rows, on_commit, next, version: 1 })))))?;
     if on_commit.is_some() {
         ends(s)?;
     }
-    Ok(j!({"table": name, "temporary": true, "rows": rows}))
+    Ok(j!({"table": name, "temporary": true, "rows": n}))
 }
 
 /// A statement made or wrote one of the session's tables with an ON COMMIT: what that says is done as the open transaction
@@ -943,7 +999,7 @@ fn ends(s: &str) -> Result<()> {
 async fn insert(app: &App, s: &str, name: &str, names: Option<&[String]>, query: &str, files: bool, scope: &crate::rights::Scope) -> Result<Value> {
     let h = here().context("no session here")?;
     let (meta, rules) = h.at.all.lock().unwrap().get(s).and_then(|x| x.tables.get(name)).map(|t| (t.meta.clone(), t.rules.clone())).with_context(|| format!("no temporary table {name}"))?;
-    let rows = given(app, name, (&meta, &rules), names, query, files, scope).await?;
+    let rows = given(app, name, (&*meta, &rules), names, query, files, scope).await?;
     let n = rows.rows().num_rows();
     crate::returning::wrote(&[], std::slice::from_ref(rows.rows())).await?; // (before they are kept: an item that fails on a row refuses them whole)
     apply(s, name, HashSet::new(), vec![rows])?;
@@ -1000,24 +1056,21 @@ async fn change(app: &App, s: &str, name: &str, stmt: &Stmt, scope: &crate::righ
 /// checked outside the sessions' lock, so a big change never stalls another session; they are put in
 /// place only if the table is still as it was read, else made again from what it is now.
 fn apply(s: &str, name: &str, gone: HashSet<i64>, new: Vec<crate::rules::Shaped>) -> Result<()> {
-    static BUDGET: LazyLock<usize> = LazyLock::new(|| crate::env::value::<usize>("PONDRA_TEMP_MB") << 20);
-    let h = here().context("no session here")?;
     loop {
         let (meta, rules, old, next, version) = with(s, false, |x| {
             let t = x.tables.get(name).with_context(|| format!("no temporary table {name}"))?;
             Ok((t.meta.clone(), t.rules.clone(), t.rows.clone(), t.next, t.version))
         })?;
         let (rows, next) = changed(&meta, &rules, name, &old, &gone, &new, next, version + 1)?;
-        let others: usize = h.at.all.lock().unwrap().iter().flat_map(|(k, x)| x.tables.iter().filter(move |(n, _)| k != s || *n != name)).map(|(_, t)| t.bytes()).sum();
-        let bytes: usize = rows.iter().map(|b| b.get_array_memory_size()).sum();
-        ensure!(others + bytes <= *BUDGET, crate::codes::coded("53400", format!("temporary tables on this node would hold {} MB, past PONDRA_TEMP_MB ({} MB): a lake table holds more", (others + bytes) >> 20, *BUDGET >> 20)));
+        room(s, name, &rows)?;
         let put = with(s, true, |x| {
-            let t = x.tables.get_mut(name).with_context(|| format!("no temporary table {name}"))?;
+            let t = x.tables.get(name).with_context(|| format!("no temporary table {name}"))?;
             if t.version != version {
                 return Ok(None);
             }
-            (t.rows, t.next, t.version) = (rows, next, version + 1);
-            Ok(Some(t.on_commit.is_some()))
+            let on_commit = t.on_commit;
+            x.put(Own::Table(name.into(), Some(Table { meta, rules, rows, on_commit, next, version: version + 1 })));
+            Ok(Some(on_commit.is_some()))
         })?;
         match put {
             Some(true) => return ends(s),
@@ -1025,6 +1078,16 @@ fn apply(s: &str, name: &str, gone: HashSet<i64>, new: Vec<crate::rules::Shaped>
             None => {} // (changed meanwhile: made again from what it is now)
         }
     }
+}
+
+/// Do `rows`, as session `s`'s temporary table `name`, fit in what the node's sessions may hold of them together (`PONDRA_TEMP_MB`)?
+fn room(s: &str, name: &str, rows: &[RecordBatch]) -> Result<()> {
+    static BUDGET: LazyLock<usize> = LazyLock::new(|| crate::env::value::<usize>("PONDRA_TEMP_MB") << 20);
+    let h = here().context("no session here")?;
+    let others: usize = h.at.all.lock().unwrap().iter().flat_map(|(k, x)| x.tables.iter().filter(move |(n, _)| k != s || *n != name)).map(|(_, t)| t.bytes()).sum();
+    let bytes: usize = rows.iter().map(|b| b.get_array_memory_size()).sum();
+    ensure!(others + bytes <= *BUDGET, crate::codes::coded("53400", format!("temporary tables on this node would hold {} MB, past PONDRA_TEMP_MB ({} MB): a lake table holds more", (others + bytes) >> 20, *BUDGET >> 20)));
+    Ok(())
 }
 
 /// `old` without the rows `gone` names, and with `new` as change `version`, each new row given its id (from
@@ -1064,7 +1127,7 @@ fn changed(meta: &TableMeta, rules: &Arc<crate::rules::Table>, name: &str, old: 
         let columns = columns.iter().zip(schema.fields()).map(|(c, f)| datafusion::arrow::compute::cast(c, f.data_type())).collect::<Result<_, _>>()?; // (as the table's types)
         rows.push(RecordBatch::try_new(schema.clone(), columns)?);
     }
-    check_key(name, &meta, &rows)?;
+    check_key(name, meta, &rows)?;
     Ok((rows, next))
 }
 
@@ -1144,7 +1207,7 @@ mod tests {
         let s = "unit-temp-types";
         let at = Arc::new(Sessions::default());
         let meta = { let mut entry = TableMeta::made(crate::store::Made { columns: vec![("u".into(), "Utf8".into()), ("v".into(), "Utf8".into()), ("n".into(), "Int64".into())], sql_types: std::collections::BTreeMap::from([("u".to_string(), "uuid".to_string()), ("v".to_string(), "varchar(3)".to_string())]), ..Default::default() }); entry.ids = true; entry };
-        let table = Table { rules: Arc::new(meta.to_rules().unwrap()), meta, rows: vec![], on_commit: None, next: 1, version: 0 };
+        let table = Table { rules: Arc::new(meta.to_rules().unwrap()), meta: Arc::new(meta), rows: vec![], on_commit: None, next: 1, version: 0 };
         at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), table);
         SESSION.sync_scope(named(&at, s), || {
             assert_eq!(columns_of("tt"), Some(vec![("u".to_string(), Some("uuid".to_string())), ("v".to_string(), Some("varchar(3)".to_string())), ("n".to_string(), None)]));
@@ -1179,7 +1242,7 @@ mod tests {
         let at = Arc::new(Sessions::default());
         let meta = { let mut entry = TableMeta::made(crate::store::Made { columns: vec![("a".into(), "Int32".into()), ("c".into(), "Int32".into())], not_null: vec!["a".into()], ..Default::default() }); entry.checks = vec![("tt_c_check".into(), "c > 0".into())]; entry.ids = true; entry };
         let rules = Arc::new(meta.to_rules().unwrap());
-        at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), Table { rules: rules.clone(), meta, rows: vec![], on_commit: None, next: 1, version: 0 });
+        at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), Table { rules: rules.clone(), meta: Arc::new(meta), rows: vec![], on_commit: None, next: 1, version: 0 });
         let null_a = crate::rules::shape(&rules, "tt", crate::rules::Rows::Whole(ac_batch(vec![None], vec![1])), crate::rules::How::Change, &Checks).await.err().expect("a NULL in NOT NULL");
         assert!(format!("{null_a:#}").contains("tt.a is NOT NULL"), "{null_a:#}");
         let bad_c = crate::rules::shape(&rules, "tt", crate::rules::Rows::Whole(ac_batch(vec![Some(1)], vec![-5])), crate::rules::How::Change, &Checks).await.err().expect("a CHECK");
@@ -1200,7 +1263,7 @@ mod tests {
         let mut loose = meta.clone();
         loose.checks.clear();
         let shaped = crate::rules::shape(&Arc::new(loose.to_rules().unwrap()), "tt", crate::rules::Rows::Whole(ac_batch(vec![Some(1)], vec![-5])), crate::rules::How::Change, &Checks).await.unwrap();
-        at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), Table { rules: Arc::new(meta.to_rules().unwrap()), meta, rows: vec![], on_commit: None, next: 1, version: 0 });
+        at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), Table { rules: Arc::new(meta.to_rules().unwrap()), meta: Arc::new(meta), rows: vec![], on_commit: None, next: 1, version: 0 });
         let refused = SESSION.sync_scope(named(&at, s), || apply(s, "tt", HashSet::new(), vec![shaped])).unwrap_err();
         assert!(format!("{refused:#}").contains("violates check constraint \"tt_c_check\""), "{refused:#}");
         let kept: usize = at.all.lock().unwrap()[s].tables["tt"].rows.iter().map(|b| b.num_rows()).sum();

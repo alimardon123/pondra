@@ -224,3 +224,9 @@ query T
 SELECT CAST(CAST('2024-01-02 03:04:05+02' AS TIMESTAMPTZ) AS VARCHAR)
 ----
 2024-01-02 01:04:05+00
+
+# a letter that folds to an ASCII one (the long s, the Kelvin sign) is a letter of a text like any other
+query TTI
+SELECT 'ſelect', 'xK', length('ſ')
+----
+ſelect xK 1

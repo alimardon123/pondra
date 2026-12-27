@@ -79,6 +79,41 @@ async function* linesOf(body) {
   }
 }
 
+const LAST_WORDS = "\nx-pondra-error: ";
+
+/** `r`, an answer sent in pieces, whose body fails with what its last line says where the query failed after its first rows were sent
+ * (`last_words` in src/server.rs, where the answer's `x-pondra-late-error` says that it may). */
+function told(r) {
+  const reader = r.body.getReader();
+  const ends = []; // (its last pieces, 64 KB of them at least)
+  let held = 0, failed;
+  const body = new ReadableStream({
+    async pull(to) {
+      const { value, done } = await reader.read();
+      if (!done) {
+        ends.push(value);
+        held += value.length;
+        while (held - ends[0].length >= 65536) held -= ends.shift().length;
+        return to.enqueue(value);
+      }
+      const last = ends.at(-1);
+      if (last?.at(-1) === 10 && (last.length === 1 || last.at(-2) === 125)) { // ("}" and a line's end: no whole answer ends so, but a line of JSON)
+        const text = new TextDecoder().decode(await new Blob(ends).arrayBuffer()), at = text.lastIndexOf(LAST_WORDS);
+        let said;
+        try { said = at >= 0 && JSON.parse(text.slice(at + LAST_WORDS.length)); } catch {}
+        if (said) throw failed = Object.assign(new Error(`${said.status}: ${said.error}`), { sqlstate: said.sqlstate, status: said.status });
+      }
+      to.close();
+    },
+    cancel: (why) => reader.cancel(why),
+  });
+  const answer = new Response(body, { status: r.status, headers: r.headers });
+  for (const whole of ["arrayBuffer", "blob", "json", "text"]) {
+    answer[whole] = () => Response.prototype[whole].call(answer).catch((e) => { throw failed ?? e; }); // (Chromium says "Failed to fetch" of any body that fails)
+  }
+  return answer;
+}
+
 /** A call's arguments, `[how it is named, value]` each, and as the parameters `$p0`, `$p1`…: a last plain object is
  * arguments by name (a struct is given by its parameter's name). */
 function given(args) {
@@ -173,7 +208,7 @@ function secretsOf(toml, env) {
   return out;
 }
 
-/** The commit an apply is of, as `pondra apply` says it: git's short id, `-dirty` when files changed since. null where
+/** The commit an apply is of, as git's full id (the record keeps it whole): `-dirty` when files changed since. null where
  * the folder isn't in git (or git isn't installed). */
 async function commitOf(folder) {
   const { execFileSync } = await builtin("child_process");
@@ -184,7 +219,7 @@ async function commitOf(folder) {
       return null;
     }
   };
-  const head = git("rev-parse", "--short", "HEAD");
+  const head = git("rev-parse", "HEAD");
   return head && (git("status", "--porcelain") ? `${head}-dirty` : head);
 }
 
@@ -339,7 +374,7 @@ export class Pondra extends Statements {
   async request(method, path, body, type, again = method === "GET") {
     if (this.ready) await this.ready; // (a lake connect() is still opening: its node first)
     if (this.ca) await (this.trusting ??= trustCa(this.ca)); // (the CA file, read and trusted once for this connection)
-    const headers = { "x-pondra-session": this.session, ...(this.token ? { authorization: `Bearer ${this.token}` } : this.basic && { authorization: this.basic }), ...(type && { "content-type": type }), ...(this.owner && { "x-pondra-owner": this.owner }) };
+    const headers = { "x-pondra-session": this.session, "x-pondra-late-error": "in-body", ...(this.token ? { authorization: `Bearer ${this.token}` } : this.basic && { authorization: this.basic }), ...(type && { "content-type": type }), ...(this.owner && { "x-pondra-owner": this.owner }) };
     const deadline = Date.now() + this.retrySecs * 1000;
     const send = this.fetch ?? globalThis.fetch; // (called on its own: a browser's fetch refuses another object as `this`)
     const session = this.session; // (the session this request is for: a late answer changes nothing once the connection has another)
@@ -355,7 +390,7 @@ export class Pondra extends Statements {
         const said = r.headers.get("x-pondra-notices");
         this.notices = said ? JSON.parse(said) : [];
         if (this.onNotice) this.notices.forEach((n) => this.onNotice(n));
-        if (r.ok) return r;
+        if (r.ok) return r.body && r.headers.get("x-pondra-late-error") ? told(r) : r;
         const sqlstate = r.headers.get("x-pondra-sqlstate") || "XX000"; // (Postgres's code: 23514 a CHECK, 40001 try again…)
         error = Object.assign(new Error(`${r.status}: ${(await r.text()).slice(0, 500)}`), { sqlstate, status: r.status });
         this._holds(session, url, path, r, sqlstate);
@@ -501,12 +536,20 @@ export class Pondra extends Statements {
 
   /** A project folder applied to an environment (`pondra apply`): its plan first, then the apply of that plan, so what
    * runs is what was shown. A plan that refuses anything throws, and nothing is applied. `test` runs tests/ after.
-   * Returns the node's answer: `ok`, `steps`, and `tests` when asked. */
-  async apply(folder, { env, test = false, prune = false } = {}) {
+   * On a database that waits for an approval the answer is `{waiting, ok: false, steps}`, as it is; `plan` (an id, with
+   * no folder) applies an approved plan as it was made. Returns the node's answer: `ok`, `steps`, and `tests` when asked. */
+  async apply(folder, { env, test = false, prune = false, plan: id } = {}) {
+    if (id !== undefined) return (await this.request("POST", "/apply", JSON.stringify({ test, plan: id }), "application/json")).json();
     const ask = await askOf(folder, env, prune);
     const { plan } = await (await this.request("POST", "/plan", JSON.stringify(ask), "application/json", true)).json();
     if (plan.refused.length) throw new Error(`the plan refuses: ${plan.refused.join("; ")}`);
     return (await this.request("POST", "/apply", JSON.stringify({ ...ask, test, plan: plan.id }), "application/json")).json();
+  }
+
+  /** Approves a plan that waits (`pondra approve`, `CALL approve`): needs APPROVE on the database, or runs the nodes
+   * (ADR-135). Returns the node's answer; a refusal throws. */
+  async approve(id, { note } = {}) {
+    return (await this.request("POST", "/approve", JSON.stringify({ plan: id, note }), "application/json")).json();
   }
 
   /** This connection's SQL variables (`DECLARE $day DATE = …`, `$day = …`: ADR-037), as an object
