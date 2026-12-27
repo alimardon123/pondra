@@ -23,6 +23,7 @@ use datafusion::functions_nested::expr_fn::{array_length, gen_series};
 use datafusion::logical_expr::expr::{AggregateFunction, WindowFunction};
 use datafusion::logical_expr::logical_plan::{Distinct, DistinctOn, Filter, Limit, Projection, Sort, SubqueryAlias, Union, Unnest, Window};
 use datafusion::logical_expr::{cast, lit, Aggregate, Expr, LogicalPlan, SortExpr, Subquery, WindowFrameUnits, WindowFunctionDefinition};
+use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -476,7 +477,7 @@ fn made_in_turn(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn Executio
         }
         return if from.is::<RecursiveQueryExec>() { undealt(plan) } else { Ok(None) };
     }
-    let gathers = plan.is::<CoalescePartitionsExec>() || plan.is::<GlobalLimitExec>() || plan.is::<LocalLimitExec>();
+    let gathers = plan.is::<CoalescePartitionsExec>() || plan.is::<GlobalLimitExec>() || plan.is::<LocalLimitExec>() || plan.is::<OutputRequirementExec>();
     match kept_in_turn(plan).or_else(|| plan.children().first().copied().filter(|_| gathers)) {
         Some(input) => made_in_turn(input)?.map(|input| replace_children_if_necessary(Arc::clone(plan), vec![input])).transpose(),
         None => Ok(None),
