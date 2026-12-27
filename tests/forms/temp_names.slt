@@ -740,3 +740,35 @@ query I
 SELECT 1 AS table ORDER BY 1
 ----
 1
+
+# A name in quotes keeps its capitals, and hides no other table (it was found as `mixed` alone)
+statement ok
+CREATE TABLE mixed (a INT)
+
+statement ok
+CREATE TEMP TABLE "Mixed" ("Id" INT PRIMARY KEY, "Val" TEXT)
+
+statement ok
+INSERT INTO "Mixed" ("Id", "Val") VALUES (1, 'one'), (2, 'two')
+
+statement ok
+UPDATE "Mixed" SET "Val" = 'uno' WHERE "Id" = 1
+
+query IT
+SELECT * FROM "Mixed" ORDER BY "Id"
+----
+1 uno
+2 two
+
+query I
+SELECT count(*) FROM mixed
+----
+0
+
+statement ok
+MERGE INTO "Mixed" AS m USING (VALUES (2, 'dos'), (3, 'tres')) AS s (id, v) ON m."Id" = s.id WHEN MATCHED THEN UPDATE SET "Val" = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)
+
+query T
+SELECT string_agg("Val", ' ' ORDER BY "Id") FROM "Mixed" AS "M" WHERE "Id" IN (SELECT m."Id" FROM "Mixed" m)
+----
+uno dos tres
