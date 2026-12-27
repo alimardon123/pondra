@@ -78,6 +78,9 @@ ORDER BY name;
 `WITH NO DATA` makes the definitions without the rows, and `WITH (schemas = (…))` takes only some schemas.
 [CREATE DATABASE](/pondra/sql/create-database/#branch-a-database) has both.
 
+With no server named in `pondra.toml`, a branch is a clone of `local` instead, made in `lake.branches/` beside `lake/`
+and kept out of Git. [Keep a project in files](/pondra/guides/projects/#no-server) has the commands.
+
 On a team, `pondra branch orders-by-channel` makes a Git branch and a database of its name. `pondra switch` goes to
 one that exists. [Git folders](/pondra/guides/git/#branches) does the same from SQL, and the
 [command line](/pondra/reference/cli/#pondra-plan-apply-and-the-projects-commands) has every option.

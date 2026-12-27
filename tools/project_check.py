@@ -39,6 +39,10 @@
   ci_prod_sales made with their grants and fresh tokens, GitHub's secrets and sales-test and sales-prod environments set
   through gh (a stand-in that logs its calls); a second run keeps the tokens, --rotate makes new ones; the same with no gh;
   and a second project in a folder of this repository (finance: approval, its own workflow file, the old ci user named);
+- a project that names no server works whole on this machine (ADR-206, `local_check`): `init` and `apply` on main make `lake/`;
+  `branch f` makes `lake.branches/f` beside it, out of Git; a view applied on f is not in lake/, a changed row is in the diff;
+  `branch` lists it, `branch -d` drops it and `branch f` makes it again; a checkout with no lake/ refuses by name; `ci init`
+  writes one job with no secret and `ci pull-request 1` runs it with no base to compare with;
 - a project with `[project] schemas` (ADR-163) changes nothing outside them, by any statement, procedure, seed, test or task of its,
   applied by an admin or an APPLY holder, on one node or through a follower (`fence_check`).
 
@@ -1802,6 +1806,100 @@ def stages_check(bin, work, port, checks):
     checks["pondra status --all with an environment: refused, as clap refuses a conflict (exit 2)"] = named.returncode == 2
 
 
+def local_check(bin, work, checks):
+    """A project that names no server works whole on this machine (ADR-206): `apply` on main makes `lake/`; a branch is a clone of
+    `local` in `lake.branches/`, beside it and out of Git, where its view is applied and not in lake/, and its changed row is in
+    `pondra diff`; `branch` lists it, `branch -d` drops it and `branch f` makes it again; a checkout with no lake/ refuses by name;
+    `ci init` writes the pull request job alone, with no secret and pondra.toml as it was, and `ci pull-request 1` runs it."""
+    root = os.path.join(work, "local")
+    proj, clone = os.path.join(root, "shop"), os.path.join(root, "shop-clone")
+    env = {**os.environ, "PONDRA_HOME": os.path.join(root, "home"), "GIT_CONFIG_GLOBAL": os.devnull}
+    for k in ["PONDRA_ENV", "PONDRA_TOKEN", "GITHUB_ACTIONS", "GITHUB_REPOSITORY", "GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITLAB_CI"]:
+        env.pop(k, None)
+    os.makedirs(proj)
+
+    def pondra(*args, cwd=proj, ok=True):
+        r = subprocess.run([bin, *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=600)
+        if ok is not None and (r.returncode == 0) != ok:
+            raise RuntimeError(f"pondra {' '.join(args)}: exit {r.returncode}\n{r.stdout}{r.stderr}")
+        return r.returncode, r.stdout + r.stderr
+
+    def git(*args, cwd=proj):
+        subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True)
+
+    def commit(message):
+        git("add", "-A")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message)
+
+    def status():
+        return subprocess.run(["git", "status", "--porcelain"], cwd=proj, env=env, capture_output=True, text=True).stdout
+
+    git("init", "-q", "-b", "main")
+    pondra("init")
+    put(proj, "objects/schemas.sql", "CREATE SCHEMA sales;\n")
+    put(proj, "objects/sales/orders.sql", "CREATE TABLE sales.orders (id BIGINT);\n")
+    commit("first")
+    lake = os.path.join(proj, "lake")
+    _, first = pondra("apply")
+    checks["apply on main with no server: lake/ is made, and the project's objects are in it"] = os.path.isdir(lake) and "local:" in first
+    if not checks["apply on main with no server: lake/ is made, and the project's objects are in it"]:
+        checks["(local apply)"] = first
+
+    pondra("branch", "f")
+    folder = os.path.join(proj, "lake.branches", "f")
+    checks["pondra branch f: its database is in lake.branches/f, beside lake/, and Git sees nothing of either"] = \
+        os.path.isdir(folder) and os.path.isfile(os.path.join(proj, "lake.branches", ".gitignore")) and status() == ""
+
+    put(proj, "objects/sales/shown.sql", "CREATE VIEW sales.shown AS SELECT id FROM sales.orders;\n")
+    commit("a view on f")
+    pondra("apply")
+    pondra("sql", "--dir", lake, "INSERT INTO f.sales.orders VALUES (1)")
+    _, diffed = pondra("diff")
+    checks["pondra diff on a branch with no server: the view it adds, and the changed row, against local"] = \
+        "shown" in diffed and re.search(r"\|.*orders.*\|\s*1\s*\|\s*0\s*\|\s*0\s*\|", diffed) is not None
+    if not checks["pondra diff on a branch with no server: the view it adds, and the changed row, against local"]:
+        checks["(local diff)"] = diffed
+
+    git("switch", "-q", "main")
+    _, st = pondra("status")
+    checks["the branch's view is in its own database and not in lake/: status on main finds nothing to apply or capture"] = "nothing differs" in st
+    _, listed = pondra("branch")
+    checks["pondra branch lists f"] = re.search(r"^\s+f\s+from local", listed, re.M) is not None
+
+    pondra("branch", "-d", "f")
+    _, listed = pondra("branch")
+    checks["pondra branch -d f: f is off the list, and its folder is kept as a dropped database is"] = \
+        re.search(r"^\s+f\s+from", listed, re.M) is None and os.path.isdir(folder)
+    pondra("branch", "f")
+    _, listed = pondra("branch")
+    checks["pondra branch f again makes it again, from the kept folder"] = re.search(r"^\*?\s*f\s+from local", listed, re.M) is not None
+
+    git("switch", "-q", "main")
+    before = open(os.path.join(proj, "pondra.toml")).read()
+    pondra("ci", "init", "--host", "github")
+    wf = glob.glob(os.path.join(proj, ".github", "workflows", "*.yml"))
+    text = open(wf[0]).read() if len(wf) == 1 else ""
+    checks["ci init with no server: one workflow, the pull request job alone, no secret, no closed job, no push"] = \
+        len(wf) == 1 and text.count("pondra ci pull-request") == 1 and "secrets." not in text and "PONDRA_TOKEN" not in text \
+        and "closed" not in text and "push:" not in text and "  pull-request:" in text
+    checks["ci init with no server leaves pondra.toml as it was"] = open(os.path.join(proj, "pondra.toml")).read() == before
+    _, again = pondra("ci", "init", "--host", "github")
+    checks["a second ci init with no server keeps the workflow as it was"] = "(as it was)" in again
+
+    code, said = pondra("ci", "pull-request", "1", ok=None)
+    checks["ci pull-request 1 with no server: applies to local, tests, and says there is no base to compare with (exit 0)"] = \
+        code == 0 and "No base to compare with: the project names no server." in said
+    if not checks["ci pull-request 1 with no server: applies to local, tests, and says there is no base to compare with (exit 0)"]:
+        checks["(local pull request)"] = said
+    code, closed = pondra("ci", "pull-request", "1", "--closed", ok=None)
+    checks["ci pull-request 1 --closed with no server: nothing to drop (exit 0)"] = code == 0 and "nothing to drop" in closed
+
+    git("clone", "-q", proj, clone, cwd=root)
+    git("switch", "-q", "-c", "g", cwd=clone)
+    code, refused = pondra("apply", cwd=clone, ok=None)
+    checks["a checkout with no lake/ on a branch is refused by name: pondra apply local first"] = code != 0 and "pondra apply local first" in refused
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--new", default=os.path.join(HERE, "..", "target", "release", "pondra"), help="this build's binary")
@@ -1823,6 +1921,10 @@ def main():
         stages_check(os.path.abspath(a.new), work, a.port + 30, checks)
     except Exception as e:
         checks.update({"stages ran to the end": False, "stages error": str(e)[:1000]})
+    try:
+        local_check(os.path.abspath(a.new), work, checks)
+    except Exception as e:
+        checks.update({"local ran to the end": False, "local error": str(e)[:1000]})
     try:
         fence_check(os.path.abspath(a.new), work, a.port + 20, checks)
     except Exception as e:

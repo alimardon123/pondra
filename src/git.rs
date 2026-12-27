@@ -600,8 +600,13 @@ impl Maker<'_> {
                 Err(e) => (None, Some(format!("{folder}'s pondra.toml isn't read, so {branch} made no database: {e:#}"))),
             },
         };
+        let local = toml.as_ref().is_some_and(|t| t.local);
         let Some((db, from)) = toml.and_then(|t| crate::envs::branch_database(&t, branch)) else { return Ok((None, notice)) };
-        let sql = crate::envs::made_from(&db, &from);
+        if local {
+            // (a project with no server makes its branch's database where `lake/` is, with `pondra branch`: a checkout has no such folder)
+            return Ok((None, Some(format!("{branch} made no database: pondra branch {branch} makes it (a project with no server)"))));
+        }
+        let sql = crate::envs::made_from(&db, &from, None);
         let req = crate::routines::Request { sql: sql.clone(), ..Default::default() };
         Box::pin(crate::statement::run_rows(self.app, req, crate::statement::How::NONE, self.who.clone()))
             .await

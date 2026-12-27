@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 pub(crate) use crate::envs::{clone_of, database, database_of, server_of, Toml};
-use crate::envs::{branch_db, declared, is_branch, pull_request, section_of, BRANCH, LOCAL};
+use crate::envs::{branch_db, declared, is_branch, pull_request, section_of, source, BRANCH, LOCAL};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -258,6 +258,14 @@ pub(crate) fn read_toml(dir: &Path) -> Result<Toml> {
     }
 }
 
+/// The project's pondra.toml as a command at `at` sees it. A project that names no place is local (`Toml.local`), but a
+/// `--url` or `--lake` on the command line names one, so it is not local then (ADR-206).
+pub(crate) fn toml_of(at: &Where) -> Result<Toml> {
+    let mut toml = read_toml(Path::new(&at.project))?;
+    toml.local &= at.url.is_none() && at.lake.is_none();
+    Ok(toml)
+}
+
 pub(crate) fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
@@ -359,9 +367,10 @@ fn env_of(at: &Where, toml: &Toml, dir: &Path) -> Result<String> {
         return Ok(e);
     }
     match git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).as_deref() {
+        Some("main" | "master") if toml.local => Ok(LOCAL.to_string()), // (a project with no place: its database is local's)
         Some(b @ ("main" | "master")) => bail!("on {b}: name the environment (pondra apply test, pondra apply prod; pondra.toml declares {}), or start a branch: pondra branch NAME", declared_envs(toml)),
         Some(b) if b != "HEAD" => Ok(database(b)),
-        _ if at.url.is_some() || at.lake.is_some() => Ok(LOCAL.to_string()), // (no git, or a detached HEAD)
+        _ if toml.local || at.url.is_some() || at.lake.is_some() => Ok(LOCAL.to_string()), // (no git, or a detached HEAD)
         _ => only_env(toml),
     }
 }
@@ -369,8 +378,8 @@ fn env_of(at: &Where, toml: &Toml, dir: &Path) -> Result<String> {
 /// Whether `pondra status` with no environment named lists every stage (`stages::all`) rather than one: on main or master,
 /// or with no Git branch (no Git, a detached HEAD) where `only_env` refuses. Never with a --url or --lake.
 fn lists_stages(at: &Where, toml: &Toml, dir: &Path) -> bool {
-    if named_env(at) || at.url.is_some() || at.lake.is_some() {
-        return false;
+    if toml.local || named_env(at) || at.url.is_some() || at.lake.is_some() {
+        return false; // (a local project has one database: `--all` still lists its stages)
     }
     match git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).as_deref() {
         Some("main" | "master") => true,
@@ -383,7 +392,7 @@ fn lists_stages(at: &Where, toml: &Toml, dir: &Path) -> bool {
 /// environment declared, the one environment's answer (and its error) as before.
 async fn status_cmd(at: &Where, all: bool) -> Result<(String, bool)> {
     let dir = Path::new(&at.project);
-    let toml = read_toml(dir)?;
+    let toml = toml_of(at)?;
     if !toml.env.is_empty() && (all || lists_stages(at, &toml, dir)) {
         return crate::stages::all(at).await;
     }
@@ -447,7 +456,8 @@ impl Node {
 /// (for `local`, the project's `lake/`).
 pub(crate) fn lake_of(at: &Where, toml: &Toml, env: &str) -> Option<String> {
     let local = || (env == LOCAL && toml.env.get(LOCAL).is_none_or(|e| e.url.is_none() && e.server.is_none())).then(|| Path::new(&at.project).join("lake").to_string_lossy().into_owned());
-    at.lake.clone().or_else(|| toml.env.get(env).and_then(|e| e.lake.clone()).or_else(local).filter(|_| at.url.is_none()))
+    let branch = || local_branch(toml, env).then(|| branch_folder(at, toml, env).to_string_lossy().into_owned());
+    at.lake.clone().or_else(|| toml.env.get(env).and_then(|e| e.lake.clone()).or_else(local).or_else(branch).filter(|_| at.url.is_none()))
 }
 
 /// Where an environment's node is, started or not: its url, else its database on its server. None for a
@@ -471,7 +481,30 @@ fn addressed(toml: &Toml, env: &str) -> bool {
 /// Whether an environment is given by an address or a lake (`--url`, `--lake`, or pondra.toml's own `url` or
 /// `lake`). pondra makes no database there.
 fn given(at: &Where, toml: &Toml, env: &str) -> bool {
-    at.url.is_some() || lake_of(at, toml, env).is_some() || addressed(toml, env)
+    at.url.is_some() || addressed(toml, env) || (lake_of(at, toml, env).is_some() && !local_branch(toml, env))
+}
+
+/// A branch of a local project (ADR-206): its database is made beside `lake/`, in `lake.branches/`, from `local`. Never `local`.
+fn local_branch(toml: &Toml, env: &str) -> bool {
+    toml.local && env != LOCAL && is_branch(toml, env)
+}
+
+/// The folder a local project's branches are made in: `lake.branches/`, under the project's folder as an absolute path (a
+/// database's LOCATION keeps it, so it must not depend on where the command ran from).
+fn branches_dir(at: &Where) -> PathBuf {
+    std::fs::canonicalize(&at.project).unwrap_or_else(|_| PathBuf::from(&at.project)).join("lake.branches")
+}
+
+/// A local branch's database folder: `lake.branches/NAME`.
+fn branch_folder(at: &Where, toml: &Toml, env: &str) -> PathBuf {
+    branches_dir(at).join(database_of(toml, env))
+}
+
+/// Whether a local branch's database is there: a catalog in its folder, and not one dropped and kept (`undrop::lake_kept`).
+/// Only its clone makes the folder, so a node is never started on a folder that isn't a lake yet.
+async fn branch_there(at: &Where, toml: &Toml, env: &str) -> Result<bool> {
+    let folder = branch_folder(at, toml, env).to_string_lossy().into_owned();
+    Ok(crate::ddl::has_catalog(&folder, None).await? && crate::undrop::lake_kept(&folder, None).await?.is_none())
 }
 
 /// A command's token for a node: `--token`, `PONDRA_TOKEN`, else the one `pondra login` kept for the server at
@@ -496,14 +529,22 @@ pub(crate) fn node_saved(base: String) -> Node {
 /// The node an environment is served by. A lake's node is started for the command and stopped when it ends.
 pub(crate) async fn node(at: &Where, toml: &Toml, env: &str) -> Result<Node> {
     if let Some(lake) = lake_of(at, toml, env) {
+        // (a local branch's folder is made by its clone only: no node is started on a folder that isn't a lake yet)
+        ensure!(!local_branch(toml, env) || branch_there(at, toml, env).await?, "no database for the branch {env} yet: pondra branch {env}, or pondra apply {env}");
         let (mut child, base, owner, log) = crate::shell::start(&lake)?;
         let http = crate::shell::up(&base, &mut child, &log).await?;
         return Ok(Node { http, base, token: token(at.token.clone(), None), owner, child: Some(child) });
     }
     match address(at, toml, env) {
         Some(base) => Ok(node_at(at, base)),
-        None => bail!("where is {env}? [env.{env}] url = \"https://…\" or [project] server = \"https://…\" in pondra.toml, or --url"),
+        None => bail!(no_place(toml, env)),
     }
+}
+
+/// What a command says of an environment that is nowhere: the ways to name its place.
+fn no_place(toml: &Toml, env: &str) -> String {
+    let local = if toml.local { "; pondra apply local needs no server" } else { "" };
+    format!("where is {env}? [env.{env}] url = \"https://…\" or [project] server = \"https://…\" in pondra.toml, or --url{local}")
 }
 
 // ---------------------------------------------------------------- making databases
@@ -512,6 +553,9 @@ pub(crate) async fn node(at: &Where, toml: &Toml, env: &str) -> Result<Node> {
 /// env is on another server, it is that server's root, where src is attached (ADR-058). An address the
 /// user gave is where they said.
 pub(crate) async fn maker(at: &Where, toml: &Toml, env: &str, src: &str) -> Result<Node> {
+    if local_branch(toml, env) {
+        return node(at, toml, LOCAL).await; // (whatever it starts as: every local branch is attached to lake/, where it is listed, compared and dropped)
+    }
     match across(at, toml, env, src) {
         Some(server) => Ok(node_at(at, server)),
         None => node(at, toml, src).await,
@@ -533,11 +577,28 @@ pub(crate) fn across(at: &Where, toml: &Toml, env: &str, src: &str) -> Option<St
 /// `CREATE DATABASE IF NOT EXISTS env CLONE src`, sent to the node that makes it (`fresh`: dropped first).
 /// The answer has an `attached` key when the database was there already.
 async fn clone_db(at: &Where, toml: &Toml, env: &str, src: &str, fresh: bool) -> Result<Value> {
+    let local = local_branch(toml, env);
+    if local {
+        // (`lake/` is the source of a local branch: without it nothing is made, and `lake.branches/` is made with its own .gitignore)
+        ensure!(Path::new(&at.project).join("lake").is_dir(), "there is no local database yet, which {env} would start as: pondra apply local first");
+        if !fresh && branch_there(at, toml, env).await? {
+            return Ok(json!({"attached": true})); // (there already, as `CREATE … IF NOT EXISTS` says)
+        }
+        std::fs::create_dir_all(branches_dir(at))?;
+        let ignore = branches_dir(at).join(".gitignore");
+        if !ignore.exists() {
+            std::fs::write(&ignore, "*\n")?;
+        }
+    }
     let m = maker(at, toml, env, src).await?;
     if fresh {
         m.sql(&format!("DROP DATABASE IF EXISTS {}", database_of(toml, env))).await?;
     }
-    m.sql(&crate::envs::made_from(&database_of(toml, env), &database_of(toml, src))).await
+    let location = local.then(|| branch_folder(at, toml, env).to_string_lossy().into_owned());
+    let answer = m.sql(&crate::envs::made_from(&database_of(toml, env), &database_of(toml, src), location.as_deref())).await?;
+    // (lake/ was removed and made again since: the DROP found nothing attached, and the folder's rows are read from files that are gone)
+    ensure!(!local || !fresh || answer.get("attached").is_none(), "{} was made from another lake/: remove it to make {env} again", location.unwrap_or_default());
+    Ok(answer)
 }
 
 /// Makes `env`'s database when it is a clone and isn't there (again first, with `fresh`). Returns the line
@@ -546,6 +607,7 @@ async fn clone_db(at: &Where, toml: &Toml, env: &str, src: &str, fresh: bool) ->
 /// see `ensure_named`.
 async fn made(at: &Where, toml: &Toml, env: &str, fresh: bool, named: bool) -> Result<Option<String>> {
     if given(at, toml, env) {
+        ensure!(!fresh || !(toml.local && env == LOCAL), "--fresh starts the local database again by removing lake/: remove it, then apply");
         ensure!(!fresh, "--fresh needs a server: {env} is given by url or lake");
         return Ok(None);
     }
@@ -559,6 +621,10 @@ async fn made(at: &Where, toml: &Toml, env: &str, fresh: bool, named: bool) -> R
         ensure!(!fresh, "{env} isn't a clone: --fresh makes clones again ([env.{env}] clone = \"prod\")");
         return Ok(None);
     };
+    ensure!(!toml.local || local_branch(toml, env), no_place(toml, env)); // (a stage, which a project with no server has nowhere to make)
+    if local_branch(toml, env) && !fresh && branch_there(at, toml, env).await? {
+        return Ok(None); // (a local branch that is there is used as it is: its folder is not asked of a node each time)
+    }
     if named {
         ensure_named(at, toml, env).await?;
     }
@@ -581,15 +647,28 @@ async fn ensure_named(at: &Where, toml: &Toml, env: &str) -> Result<()> {
         return Ok(());
     }
     ensure!(!matches!(env, "main" | "master"), "{env} is git's main line, not a branch: git switch -c a-branch, then pondra branch a-branch");
-    match node(at, toml, env).await?.sql("SELECT 1").await {
-        Ok(_) => return Ok(()),
-        Err(e) if format!("{e:#}").contains("does not exist") => {}
-        Err(e) => return Err(e),
+    let there = match local_branch(toml, env) {
+        true => branch_there(at, toml, env).await?,
+        false => asked(at, toml, env).await?,
+    };
+    if there {
+        return Ok(());
     }
     let names: Vec<&str> = toml.env.keys().map(String::as_str).chain(["prod"]).collect();
     match crate::text::nearest(env, names) {
         Some(near) => bail!("no environment, Git branch or database {env}: did you mean {near}? (pondra branch {env} starts a branch)"),
         None => bail!("no environment, Git branch or database {env}: add [env.{env}] to pondra.toml, or pondra branch {env} starts a branch"),
+    }
+}
+
+/// Whether the database `env` is there, asked of its own node: `pondra.databases` misses one that is not attached.
+async fn asked(at: &Where, toml: &Toml, env: &str) -> Result<bool> {
+    let node = node(at, toml, env).await?;
+    let said = node.sql("SELECT 1").await;
+    match said {
+        Ok(_) => Ok(true),
+        Err(e) if format!("{e:#}").contains("does not exist") => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -1020,7 +1099,7 @@ fn init(dir: &str, name: Option<String>) -> Result<String> {
     std::fs::create_dir_all(dir)?;
     let name = name.unwrap_or_else(|| std::fs::canonicalize(dir).ok().and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_else(|| "project".into()));
     let toml = format!(
-        "[project]\nname = \"{}\"\n# server = \"https://pondra.example.com\"   # where its databases are (pondra serve --lakes)\n# pondra = \">=0.90\"                   # the Pondra versions it needs\n\n[env.prod]\n# url = \"https://prod.example.com\"     # a database served on its own\n# values = {{ min_order = 10 }}          # $name values its statements are given\n# protected = true                     # its objects change only by an apply (GRANT APPLY ON DATABASE prod TO ci)\n# secrets = {{ crm_token = \"env:CRM_TOKEN\" }}  # a $name's value from the applying machine's environment, this environment's own\n\n[branch]                              # what every branch takes: its own database, cloned from prod\n# clone = \"prod\"                      # the database a branch starts as (the default)\n\n# [env.local]                          # pondra apply local: this machine's own database, in lake/ (or lake = \"…\")\n",
+        "[project]\nname = \"{}\"\n# server = \"https://pondra.example.com\"   # where its databases are (pondra serve --lakes)\n# pondra = \">=0.90\"                   # the Pondra versions it needs\n\n[env.prod]\n# url = \"https://prod.example.com\"     # a database served on its own\n# values = {{ min_order = 10 }}          # $name values its statements are given\n# protected = true                     # its objects change only by an apply (GRANT APPLY ON DATABASE prod TO ci)\n# secrets = {{ crm_token = \"env:CRM_TOKEN\" }}  # a $name's value from the applying machine's environment, this environment's own\n\n[branch]                              # what every branch takes: its own database, cloned from prod\n# clone = \"prod\"                      # the database a branch starts as (the default; with no server, local: its lake/ beside lake.branches/)\n\n# [env.local]                          # pondra apply local: this machine's own database, in lake/ (or lake = \"…\")\n",
         database(&name)
     );
     std::fs::write(dir.join("pondra.toml"), toml)?;
@@ -1064,9 +1143,9 @@ async fn branch_cmd(at: &Where, name: Option<String>, from: Option<String>, dele
 /// else prod) with no file copied, and the Git branch of that name switched to.
 async fn start_branch(at: &Where, name: &str, from: Option<String>) -> Result<String> {
     let dir = Path::new(&at.project);
-    let toml = read_toml(dir)?;
+    let toml = toml_of(at)?;
     let db = branch_db(&toml, name)?;
-    let src = from.or_else(|| clone_of(&toml, &db)).unwrap_or_else(|| "prod".into());
+    let src = from.or_else(|| clone_of(&toml, &db)).unwrap_or_else(|| source(&toml, "prod"));
     ensure!(db != database_of(&toml, &src), "{db} is the database it would start as");
     let answer = clone_db(at, &toml, &db, &src, false).await?;
     let in_git = git(dir, &["rev-parse", "--git-dir"]).is_some();
@@ -1107,7 +1186,7 @@ async fn start_branch(at: &Where, name: &str, from: Option<String>) -> Result<St
 /// ```
 async fn switch_cmd(at: &Where, name: &str) -> Result<(String, bool)> {
     let dir = Path::new(&at.project);
-    let toml = read_toml(dir)?;
+    let toml = toml_of(at)?;
     // (main and master are git's lines, not branches: they have no database, and `apply` names an environment)
     let db = match matches!(name, "main" | "master") {
         true => None,
@@ -1136,10 +1215,19 @@ async fn switch_cmd(at: &Where, name: &str) -> Result<(String, bool)> {
 /// `pondra branch -d NAME`: its database dropped, and its Git branch with it when git lets it go.
 pub(crate) async fn drop_branch(at: &Where, name: &str) -> Result<String> {
     let dir = Path::new(&at.project);
-    let toml = read_toml(dir)?;
+    let toml = toml_of(at)?;
     let db = branch_db(&toml, name)?;
-    let src = clone_of(&toml, &db).unwrap_or_else(|| "prod".into());
-    maker(at, &toml, &db, &src).await?.sql(&format!("DROP DATABASE IF EXISTS {db}")).await?;
+    let src = clone_of(&toml, &db).unwrap_or_else(|| source(&toml, "prod"));
+    let answer = maker(at, &toml, &db, &src).await?.sql(&format!("DROP DATABASE IF EXISTS {db}")).await?;
+    if answer["dropped"] == false {
+        // (a local branch's folder can stay with no database attached to lake/: one made from another lake/, or dropped already)
+        let folder = branch_folder(at, &toml, name);
+        let there = match folder.is_dir() {
+            true => format!(", and its folder {} is still there", folder.display()),
+            false => String::new(),
+        };
+        return Ok(format!("{name}: no database of {db} is attached to lake/{there}\n"));
+    }
     let mut out = format!("{name}: its database dropped");
     if git(dir, &["rev-parse", "--git-dir"]).is_some() && git_has_branch(dir, name) {
         match git_do(dir, &["branch", "-d", name]) {
@@ -1154,8 +1242,12 @@ pub(crate) async fn drop_branch(at: &Where, name: &str) -> Result<String> {
 /// branch's marked with `*`.
 async fn list_branches(at: &Where) -> Result<String> {
     let dir = Path::new(&at.project);
-    let toml = read_toml(dir)?;
-    let src = clone_of(&toml, BRANCH).unwrap_or_else(|| "prod".into());
+    let toml = toml_of(at)?;
+    // (a local project with no lake/ yet has no branches: there is no database to list them from)
+    if toml.local && !dir.join("lake").is_dir() {
+        return Ok("no branches yet: pondra branch NAME starts one\n".into());
+    }
+    let src = clone_of(&toml, BRANCH).unwrap_or_else(|| source(&toml, "prod"));
     let rows = maker(at, &toml, BRANCH, &src).await?.sql("SELECT * FROM pondra.databases WHERE base IS NOT NULL ORDER BY name").await?;
     let now = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).map(|b| database_of(&toml, &b));
     let shown: Vec<&Value> = rows.as_array().map(|a| a.iter().filter(|r| !declared(&toml, r["name"].as_str().unwrap_or_default())).collect()).unwrap_or_default();
@@ -1255,7 +1347,7 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
 /// `Applied`'s fields (`apply_env` prints them; ADR-204's report is made of them too).
 pub(crate) async fn applied(at: &Where, run: Run) -> Result<Applied> {
     let dir = Path::new(&at.project);
-    let toml = read_toml(dir)?;
+    let toml = toml_of(at)?;
     let env = env_of(at, &toml, dir)?;
     let head = made(at, &toml, &env, run.fresh, named_env(at)).await?.unwrap_or_default();
     let node = node(at, &toml, &env).await?;
@@ -1319,7 +1411,7 @@ fn release_of(release: &Release, dir: &Path) -> Value {
 /// With no id, each plan that waits.
 async fn approve_env(at: &Where, id: Option<&str>, note: Option<String>) -> Result<(String, bool)> {
     let dir = Path::new(&at.project);
-    let toml = read_toml(dir)?;
+    let toml = toml_of(at)?;
     let env = env_of(at, &toml, dir)?;
     let node = node(at, &toml, &env).await?;
     let which = id.map_or("approved_by IS NULL".to_string(), |id| format!("id = '{}'", id.replace('\'', "''")));
@@ -1343,7 +1435,7 @@ async fn approve_env(at: &Where, id: Option<&str>, note: Option<String>) -> Resu
 /// made first). Returns the environment, what was said when it was made, and the answer.
 async fn ask_files(at: &Where, rel: &str, names: &[String]) -> Result<(String, String, Value)> {
     let dir = Path::new(&at.project);
-    let toml = read_toml(dir)?;
+    let toml = toml_of(at)?;
     let env = env_of(at, &toml, dir)?;
     let head = made(at, &toml, &env, false, named_env(at)).await?.unwrap_or_default();
     let node = node(at, &toml, &env).await?;
@@ -1410,7 +1502,7 @@ fn status_text(lines: &[Value]) -> String {
 async fn capture_env(at: &Where, names: &[String]) -> Result<(String, bool)> {
     let dir = Path::new(&at.project);
     let (env, head, answer) = ask_files(at, "/capture", names).await?;
-    let db = database_of(&read_toml(dir)?, &env);
+    let db = database_of(&toml_of(at)?, &env);
     let migrations: Vec<String> = serde_json::from_value(answer["migrations"].clone()).unwrap_or_default();
     let wrote = answer["files"].as_object().is_some_and(|f| !f.is_empty());
     let refused = answer["refused"].as_array().is_some_and(|r| !r.is_empty());
@@ -1451,7 +1543,7 @@ async fn capture_env(at: &Where, names: &[String]) -> Result<(String, bool)> {
 /// `pondra test`: the project's tests in an environment.
 async fn tests(at: &Where) -> Result<(String, bool)> {
     let dir = Path::new(&at.project);
-    let toml = read_toml(dir)?;
+    let toml = toml_of(at)?;
     let env = env_of(at, &toml, dir)?;
     let head = made(at, &toml, &env, false, named_env(at)).await?.unwrap_or_default();
     let node = node(at, &toml, &env).await?;
@@ -1465,14 +1557,16 @@ async fn tests(at: &Where) -> Result<(String, bool)> {
 /// project's files. An apply that fails is printed and the watch goes on; Ctrl-C ends it.
 async fn watch_env(at: &Where, run: Run, applies: Option<usize>) -> Result<()> {
     let dir = Path::new(&at.project);
-    let toml = read_toml(dir)?;
+    let toml = toml_of(at)?;
     let env = env_of(at, &toml, dir)?;
-    if named_env(at) {
-        ensure_named(at, &toml, &env).await?; // (checked once, before the loop: a name nobody declared is refused here too)
-    }
+    let refuse = || format!("pondra apply --watch applies on every save: not to {env}. git switch -c a-branch first");
+    ensure!(!unwatched(&toml, &env), refuse());
+    // (made once, before the loop: a name nobody declared is refused here too. A local branch is made, or made again, before its node
+    // starts: the loop then goes to that node by its address, which makes nothing)
+    let local = local_branch(&toml, &env);
+    say(&made(at, &toml, &env, run.fresh && local, named_env(at)).await?.unwrap_or_default());
     let node = node(at, &toml, &env).await?;
-    let protected = unwatched(&toml, &env) || is_protected_db(&node, &database_of(&toml, &env)).await?;
-    ensure!(!protected, "pondra apply --watch applies on every save: not to {env}. git switch -c a-branch first");
+    ensure!(!is_protected_db(&node, &database_of(&toml, &env)).await?, refuse());
     say(&format!("{env}: watching the project's files: each save is applied and tested (Ctrl-C stops)\n"));
     // (a lake's node is started once and kept while it watches: each apply goes to it by its address, and its
     // console stays up at the address printed)
@@ -1484,7 +1578,7 @@ async fn watch_env(at: &Where, run: Run, applies: Option<usize>) -> Result<()> {
     let mut count = 0;
     loop {
         // (--fresh applies to the first apply only: a save never makes the database again)
-        apply_say(&target, Run { fresh: run.fresh && count == 0, ..run.clone() }).await;
+        apply_say(&target, Run { fresh: run.fresh && !local && count == 0, ..run.clone() }).await;
         count += 1;
         if applies.is_some_and(|n| count >= n) || !settled(dir, &mut last).await {
             return Ok(());
@@ -1560,7 +1654,7 @@ pub(crate) fn say(text: &str) {
 
 async fn export(dir: &str, at: &Where) -> Result<String> {
     let project = Path::new(&at.project);
-    let toml = read_toml(project)?;
+    let toml = toml_of(at)?;
     let env = env_of(at, &toml, project)?;
     let node = node(at, &toml, &env).await?;
     let files: BTreeMap<String, String> = serde_json::from_value(node.get("/export").await?)?;
@@ -1809,10 +1903,13 @@ async fn files_part(mine: &Node, direct: &Option<Node>, changed: &[String]) -> S
 /// rows (`compared`). When the other can't be read from here, the objects are left out and the rows still come.
 pub(crate) async fn diff(at: &Where, against: Option<String>) -> Result<(String, bool)> {
     let dir = Path::new(&at.project);
-    let toml = read_toml(dir)?;
+    let toml = toml_of(at)?;
     let env = env_of(at, &toml, dir)?;
     let head = made(at, &toml, &env, false, named_env(at)).await?.unwrap_or_default();
-    let against = against.unwrap_or_else(|| clone_of(&toml, &env).unwrap_or_else(|| "prod".into()));
+    if toml.local && env == LOCAL && against.is_none() {
+        return Ok((format!("{head}{LOCAL}: nothing to compare with: name the database with --against\n"), true));
+    }
+    let against = against.unwrap_or_else(|| clone_of(&toml, &env).unwrap_or_else(|| source(&toml, "prod")));
     let mine = node(at, &toml, &env).await?;
     let b = exported(&mine).await?;
     // (against on another server is read where it is attached: env's server's own database, ADR-058; else at its own node)
@@ -1840,9 +1937,14 @@ pub(crate) async fn diff(at: &Where, against: Option<String>) -> Result<(String,
     drop(direct); // (against's own node, a lake's started for the command, stops before the rows are read through this one)
     let without = without_rows(&mine).await;
     let (tables, left) = compared(&b, theirs.as_ref().ok(), &without, &edges);
-    let rows = match &there {
-        Some(n) => row_diffs(n, &other, &format!("{copy}."), &copy, &tables, theirs.is_err()).await,
-        None => row_diffs(&mine, &other, "", &copy, &tables, theirs.is_err()).await,
+    // (a local branch's rows are read where it is attached: local's node, whatever `--against` is)
+    let local_node = match local_branch(&toml, &env) {
+        true => Some(node(at, &toml, LOCAL).await?),
+        false => None,
+    };
+    let rows = match (&local_node, &there) {
+        (Some(n), _) | (None, Some(n)) => row_diffs(n, &other, &format!("{copy}."), &copy, &tables, theirs.is_err()).await,
+        (None, None) => row_diffs(&mine, &other, "", &copy, &tables, theirs.is_err()).await,
     };
     out.push_str(&rows_said(&other, rows, &without, &left));
     Ok((out, true))

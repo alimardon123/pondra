@@ -20,7 +20,7 @@ before they land.
 
 It also writes a `.gitignore` that leaves out `lake/`, this machine's own database.
 
-The example makes a project with a table, a view, a seed and a test, then applies it to a local node:
+The example makes a project with a table, a view, a seed and a test, then applies it to this machine's own database. It names no server, so it needs no URL:
 
 ```bash
 # Make the project, with its first objects and seed rows
@@ -39,20 +39,41 @@ echo "INSERT INTO sales.orders VALUES (1, 10.0), (2, 20.0), (3, 30.0);" \
   > seeds/001-first-orders.sql
 echo "SELECT * FROM sales.orders WHERE amount < 0" > tests/no_negative.sql
 
-# Apply the project to the local node
-pondra apply --url http://127.0.0.1:8080
+# Apply the project to this machine's database, in lake/, and run its tests
+pondra apply
+pondra test
 ```
 
 ```text
 a project in shop: pondra.toml, objects/, migrations/, seeds/, tests/views_kept_from_the_change.sql, .gitignore
-local: apply 1
+local: first apply
   + schema     sales                 made
   + table      sales.orders          made
   + view       sales.big             made
   ▶ seed       001-first-orders.sql  loaded
   ✓ tests      2 passed
-  console: http://127.0.0.1:8080/
 ```
+
+### No server
+
+A project that names no server works whole on this machine. `pondra apply` makes its database in `lake/`, and a
+branch is a clone of it, made in `lake.branches/` beside `lake/`. Both folders are out of Git, so a branch's files
+and its database travel apart: a checkout of a branch has no database until `pondra branch NAME` or `pondra apply`
+makes one.
+
+```bash
+pondra branch add-discounts     # a Git branch, and its database, cloned from local
+pondra apply                    # the branch's objects, applied to its database
+pondra diff                     # what the branch changes against local: objects, and the rows
+pondra branch -d add-discounts  # dropped, and kept for 7 days as every dropped database is
+```
+
+A checkout with no `lake/` refuses a branch by name, and says to run `pondra apply local` first. `pondra branch -d`
+and `--fresh` are refused while `pondra apply --watch` runs on that branch. The console has no folder to make a
+branch in, so it says `pondra branch NAME` instead.
+
+To put the project on a server, name one in `pondra.toml` (`server`, or a `url` for an environment). Then a branch is a
+clone of prod, as [Try changes on a branch](/pondra/guides/environments/) describes.
 
 ### Name the environments
 

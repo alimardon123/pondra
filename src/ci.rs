@@ -14,7 +14,7 @@
 //! `clone` (T9), and a protected stage CI applies gets APPLY there (E6).
 
 use crate::envs::{database, database_of, BRANCH};
-use crate::project::{maker, node, read_toml, say, server_of, Node, Toml, Where};
+use crate::project::{maker, node, say, server_of, toml_of, Node, Toml, Where};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -24,10 +24,7 @@ use std::path::{Path, PathBuf};
 /// root ("" at the root): its jobs run there, and the workflow runs only for changes in it. The jobs only call `pondra ci`:
 /// what they do, and whether a stage waits for an approval, is the program's (ADR-204).
 fn workflow(name: &str, version: &str, sub: &str, test: bool) -> String {
-    let (paths, defaults) = match sub {
-        "" => (String::new(), String::new()),
-        _ => (format!("\n    paths: [\"{sub}/**\"]"), format!("defaults:\n  run:\n    working-directory: {sub}\n")),
-    };
+    let (paths, defaults) = folder_parts(sub);
     let (needs, cond) = match test {
         true => ("    needs: test\n", "github.event_name == 'push' && needs.test.outputs.waiting != 'true'"), // (a stage that waits stops the ones after it)
         false => ("", "github.event_name == 'push'"),
@@ -39,6 +36,48 @@ fn workflow(name: &str, version: &str, sub: &str, test: bool) -> String {
     y.push_str(WORKFLOW_PROD);
     y.replace("@IF@", cond).replace("@NAME@", name).replace("@DEV@", &dev_secret(name)).replace("@VERSION@", version).replace("@NEEDS@", needs)
 }
+
+/// The `paths` a trigger names and the `defaults` a job runs in, for a project in a folder of its Git root (`sub`); both empty at the root.
+fn folder_parts(sub: &str) -> (String, String) {
+    match sub {
+        "" => (String::new(), String::new()),
+        _ => (format!("\n    paths: [\"{sub}/**\"]"), format!("defaults:\n  run:\n    working-directory: {sub}\n")),
+    }
+}
+
+/// The workflow of a project that names no server (ADR-206): the pull request job alone, with no token and no secret, since
+/// there is no server to sign in to. `ci init` replaces it once a server is named (`same_workflow`).
+fn local_workflow(name: &str, version: &str, sub: &str) -> String {
+    let (paths, defaults) = folder_parts(sub);
+    WORKFLOW_LOCAL.replace("@PATHS@", &paths).replace("@DEFAULTS@", &defaults).replace("@NAME@", name).replace("@VERSION@", version)
+}
+
+/// Whether two workflows are one but for the Pondra they install: `ci init` replaces its own local one, unless it was edited.
+fn same_workflow(a: &str, b: &str) -> bool {
+    let but_version = |t: &str| t.lines().filter(|l| !l.contains("pip install pondra==")).map(String::from).collect::<Vec<_>>();
+    but_version(a) == but_version(b)
+}
+
+const WORKFLOW_LOCAL: &str = r##"# Pondra with no server (pondra ci init): each pull request's job applies the project to a new local database on the runner, tests it,
+# and tells the report on the pull request, which has no base to compare with. Name a server in pondra.toml, then run pondra ci init again.
+name: pondra @NAME@
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]@PATHS@
+concurrency: pondra-@NAME@-${{ github.event.pull_request.number }}
+@DEFAULTS@jobs:
+  pull-request:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install pondra==@VERSION@
+      - run: pondra ci pull-request ${{ github.event.number }}
+"##;
 
 /// The workflow's top (the pull requests and the merge's trigger) and its jobs, filled in by `workflow`: `@NAME@` the
 /// project's name, `@DEV@` its pull requests' secret, `@VERSION@` this pondra, `@PATHS@` and `@DEFAULTS@` the folder's,
@@ -136,15 +175,18 @@ struct GitHub {
 pub async fn init(at: &Where, opts: &Opts) -> Result<()> {
     let dir = Path::new(&at.project);
     ensure!(dir.join("pondra.toml").exists(), "no pondra.toml here: pondra init first");
-    let toml = read_toml(dir)?;
+    let toml = toml_of(at)?;
     let name = project_name(&toml)?; // (refused before anything changes: the users and the workflow carry it)
     let host = host(dir, opts)?;
+    if toml.local {
+        return init_local(dir, &name, &host, opts);
+    }
     let (root, sub) = layout(dir);
     let mut wrote = vec![];
     match &host {
         Host::GitHub(_) => {
             let ours = workflow(&name, env!("CARGO_PKG_VERSION"), &sub, toml.env.contains_key("test"));
-            wrote = write_workflow(&root, &name, &ours, opts.force)?;
+            wrote = write_workflow(&root, &name, &ours, &local_workflow(&name, "", &sub), opts.force)?;
         }
         Host::Other => {
             let test = match toml.env.contains_key("test") {
@@ -155,7 +197,7 @@ pub async fn init(at: &Where, opts: &Opts) -> Result<()> {
         }
     }
     protect_file(dir)?;
-    let toml = read_toml(dir)?;
+    let toml = toml_of(at)?;
     if prod_approves(&toml) {
         say(&format!("✓ prod's plan is approved in Pondra (GRANT APPROVE ON DATABASE {} TO …), so GitHub asks nobody\n", database_of(&toml, "prod")));
     }
@@ -177,6 +219,25 @@ pub async fn init(at: &Where, opts: &Opts) -> Result<()> {
         Host::Other => shown(&run.tokens, &toml, false),
     }
     say(&format!("next: git add {} && git commit -m \"Pondra CI\" && git push\n", add.join(" ")));
+    Ok(())
+}
+
+/// `pondra ci init` in a project that names no server (ADR-206): the pull request job's workflow alone, with no token, no user, no
+/// secret and no change to pondra.toml, since there is no server a token could be of. Naming one and running this again adds the rest.
+fn init_local(dir: &Path, name: &str, host: &Host, opts: &Opts) -> Result<()> {
+    let mut wrote = vec![];
+    match host {
+        Host::GitHub(_) => {
+            let (root, sub) = layout(dir);
+            wrote = write_workflow(&root, name, &local_workflow(name, env!("CARGO_PKG_VERSION"), &sub), "", opts.force)?;
+        }
+        Host::Other => say("• no CI file written (not GitHub): a pull request's job runs `pondra ci pull-request N` with no token, as the project names no server\n"),
+    }
+    say("• name a server in pondra.toml, then run pondra ci init again for test and prod\n");
+    if !wrote.is_empty() {
+        let add: Vec<String> = wrote.iter().map(|p| from_here(p)).collect();
+        say(&format!("next: git add {} && git commit -m \"Pondra CI\" && git push\n", add.join(" ")));
+    }
     Ok(())
 }
 
@@ -251,7 +312,7 @@ fn offers(dir: &Path, repo: String, approvers: Option<&str>) -> Result<GitHub> {
 /// Step 1: `.github/workflows/pondra-{name}.yml` under the Git root (GitHub reads the root's workflows only). A file that is
 /// ours already is said to be; one that differs is kept (and said so) unless `force` writes ours over it. The workflow of
 /// before, `pondra.yml`, is named and left. Returns the files this step wrote, for the `git add` that follows.
-fn write_workflow(root: &Path, name: &str, ours: &str, force: bool) -> Result<Vec<PathBuf>> {
+fn write_workflow(root: &Path, name: &str, ours: &str, before: &str, force: bool) -> Result<Vec<PathBuf>> {
     let dir = root.join(".github/workflows");
     let path = dir.join(format!("pondra-{name}.yml"));
     let shown = format!(".github/workflows/pondra-{name}.yml");
@@ -263,7 +324,7 @@ fn write_workflow(root: &Path, name: &str, ours: &str, force: bool) -> Result<Ve
     let mut touched = vec![];
     match there {
         Some(text) if text == ours => say(&format!("✓ {shown} (as it was)\n")),
-        Some(_) if !force => say(&format!("• kept {shown}: yours differs (--force writes ours)\n")),
+        Some(text) if !force && !same_workflow(&text, before) => say(&format!("• kept {shown}: yours differs (--force writes ours)\n")),
         _ => {
             std::fs::create_dir_all(&dir)?;
             std::fs::write(&path, ours)?;
@@ -890,7 +951,7 @@ mod tests {
         // the jobs only call the program: no apply, no diff, no shell script of approvals
         assert!(flat.contains("      - run: pondra ci pull-request ${{ github.event.number }}\n"), "{flat}");
         assert!(flat.contains("      - run: pondra ci pull-request ${{ github.event.number }} --closed\n"), "{flat}");
-        assert!(flat.contains("      - run: pondra ci release test\n") && !flat.contains("pondra apply") && !flat.contains("pondra diff") && !flat.contains("code=$?"), "{flat}");
+        assert!(flat.contains("run: pondra ci release test\n") && !flat.contains("pondra apply") && !flat.contains("pondra diff") && !flat.contains("code=$?"), "{flat}");
         // no test job: prod has no `needs`, and the test job is not there
         let bare = workflow("sales", "0.0.0", "", false);
         assert!(!bare.contains("needs:") && !bare.contains("  test:") && !bare.contains("sales-test"), "{bare}");

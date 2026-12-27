@@ -20,6 +20,10 @@ pub(crate) struct Toml {
     pub(crate) env: BTreeMap<String, Env>,
     #[serde(default)]
     pub(crate) branch: Option<Env>, // what every branch takes: its values, attachments, clone and server
+    /// A project that names no place (`placeless`, ADR-206), with the command line's `--url` and `--lake` not given (`project::toml_of`):
+    /// its database is this machine's own, and a branch of it a clone in `lake.branches/`. Set by `read` from the text, never by a file.
+    #[serde(skip)]
+    pub(crate) local: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -78,11 +82,15 @@ pub(crate) struct Attach {
 /// there, unless `[env.local]` gives a lake, url or server. No server: `pondra apply local --watch` on a laptop.
 pub(crate) const LOCAL: &str = "local";
 
+/// The database a local project's `LOCAL` is, in SQL: the lake's folder is `lake/`, and a lake calls itself by its folder's name.
+/// A local project's branches are made beside it, in `lake.branches/`, and a Git branch of this name is refused (`branch_db`).
+pub(crate) const LOCAL_DB: &str = "lake";
+
 /// The one parser of pondra.toml. Refused by name: a key nobody has (with the nearest one it means, where there is one),
 /// the keys `[branch]` cannot take, `[env.branch]` and a `[env.dev]` with no `[branch]` (whose meaning changed), and a
 /// file for another Pondra (`[project] pondra`).
 pub(crate) fn read(text: &str) -> Result<Toml> {
-    let toml: Toml = toml::from_str(text).map_err(|e| parse_error(&e))?;
+    let mut toml: Toml = toml::from_str(text).map_err(|e| parse_error(&e))?;
     let refuse = |msg: String| Err(crate::codes::coded("22023", msg));
     if toml.env.contains_key(BRANCH) {
         return refuse("[branch] describes every branch: rename [env.branch]".into());
@@ -115,7 +123,24 @@ pub(crate) fn read(text: &str) -> Result<Toml> {
             return refuse(format!("this project needs Pondra {range} (pondra.toml's [project] pondra), and this is {version}"));
         }
     }
+    toml.local = placeless(&toml);
     Ok(toml)
+}
+
+/// Whether pondra.toml names no place (ADR-206): no `server` in [project], and no `server`, `url` or `lake` in any environment
+/// or in [branch]. Such a project works whole on this machine: `local` is its database, and a branch of it is made beside it.
+pub(crate) fn placeless(toml: &Toml) -> bool {
+    let places = |e: &Env| e.server.is_some() || e.url.is_some() || e.lake.is_some();
+    toml.project.server.is_none() && !toml.env.values().any(places) && !toml.branch.as_ref().is_some_and(places)
+}
+
+/// What a name means as a clone's source: `prod` is this machine's own database (`LOCAL`) in a local project, which names no
+/// server for it to be on (ADR-206); any other name, or any name in a project with a place, as it is.
+pub(crate) fn source(toml: &Toml, name: &str) -> String {
+    match name == "prod" && toml.local {
+        true => LOCAL.to_string(),
+        false => name.to_string(),
+    }
 }
 
 /// The stages of `[project] release`, in order (ADR-136), refused by name as the file is read: each one a declared
@@ -219,6 +244,10 @@ pub(crate) fn database(name: &str) -> String {
 /// `pr_12`) of a project with a name, `{project}_pr_12`, so two projects' pull requests never share one; else the
 /// plain spelling (`database`). Every door that turns a name into a database asks this, and no other.
 pub(crate) fn database_of(toml: &Toml, env: &str) -> String {
+    // (a local project's `local` is the lake's database, before a declared `database` of its own)
+    if toml.local && env == LOCAL {
+        return LOCAL_DB.to_string();
+    }
     if let Some(d) = toml.env.get(env).and_then(|e| e.database.as_deref()) {
         return database(d);
     }
@@ -252,9 +281,10 @@ pub(crate) fn section_of<'a>(toml: &'a Toml, env: &str) -> Option<&'a Env> {
 /// for a database of its own (prod), which an apply makes empty on its server.
 pub(crate) fn clone_of(toml: &Toml, env: &str) -> Option<String> {
     let src = match is_branch(toml, env) {
-        true => toml.branch.as_ref().and_then(|b| b.clone.clone()).unwrap_or_else(|| "prod".into()),
+        true => toml.branch.as_ref().and_then(|b| b.clone.clone()).unwrap_or_else(|| source(toml, "prod")),
         false => toml.env.get(env)?.clone.clone()?,
     };
+    let src = source(toml, &src);
     // (a database is not a clone of itself: an undeclared prod is its own database)
     (database_of(toml, env) != database_of(toml, &src)).then_some(src)
 }
@@ -276,6 +306,7 @@ pub(crate) fn branch_db(toml: &Toml, name: &str) -> Result<String> {
     let db = database_of(toml, name);
     ensure!(!matches!(db.as_str(), "main" | "master"), "{name} is git's main line, not a branch: git switch -c a-branch, then pondra branch a-branch");
     ensure!(db != "prod" && db != LOCAL && !declared(toml, &db), "{name} is an environment in pondra.toml, not a branch: pondra apply {name}");
+    ensure!(db != database_of(toml, LOCAL), "{name} is the name of the local database ({LOCAL_DB}/): name the branch another way");
     Ok(db)
 }
 
@@ -284,14 +315,16 @@ pub(crate) fn branch_db(toml: &Toml, name: &str) -> Result<String> {
 /// environments, whose databases an apply changes rather than a checkout).
 pub(crate) fn branch_database(toml: &Toml, name: &str) -> Option<(String, String)> {
     let db = branch_db(toml, name).ok()?;
-    let from = database(&clone_of(toml, &db).unwrap_or_else(|| "prod".into()));
+    let from = database(&clone_of(toml, &db).unwrap_or_else(|| source(toml, "prod")));
     Some((db, from))
 }
 
 /// The statement that makes database `db` from `from` with no file copied (ADR-047), and leaves one that is there as it
-/// is: both names as SQL takes them (`database`). Callers pass a name through `database_of` first.
-pub(crate) fn made_from(db: &str, from: &str) -> String {
-    format!("CREATE DATABASE IF NOT EXISTS {} CLONE {}", database(db), database(from))
+/// is: both names as SQL takes them (`database`). Callers pass a name through `database_of` first. A local project's branch
+/// names its `location`: its files are made there, beside `lake/`, and not in the lake's own folder.
+pub(crate) fn made_from(db: &str, from: &str, location: Option<&str>) -> String {
+    let at = location.map(|l| format!(" LOCATION {}", crate::objects::literal(l))).unwrap_or_default();
+    format!("CREATE DATABASE IF NOT EXISTS {}{at} CLONE {}", database(db), database(from))
 }
 
 #[cfg(test)]
@@ -331,7 +364,8 @@ mod tests {
         for name in ["main", "master", "prod", "local", "test"] {
             assert_eq!(branch_database(&made, name), None, "{name}: no branch's");
         }
-        assert_eq!(made_from("pr-12", "Prod; DROP DATABASE prod"), "CREATE DATABASE IF NOT EXISTS pr_12 CLONE prod__drop_database_prod", "names as SQL takes them, nothing more");
+        assert_eq!(made_from("pr-12", "Prod; DROP DATABASE prod", None), "CREATE DATABASE IF NOT EXISTS pr_12 CLONE prod__drop_database_prod", "names as SQL takes them, nothing more");
+        assert_eq!(made_from("feature-x", "lake", Some("/p/lake.branches/feature_x")), "CREATE DATABASE IF NOT EXISTS feature_x LOCATION '/p/lake.branches/feature_x' CLONE lake");
     }
 
     #[test]
@@ -429,6 +463,41 @@ mod tests {
         assert_eq!(database_of(&t, "pr-x"), "pr_x", "a name that is no pull request's is plain");
         assert_eq!(database_of(&toml("[project]\n"), "pr-12"), "pr_12", "no project name: plain");
         assert_eq!(database_of(&t, "feature/x"), "feature_x");
+    }
+
+    /// A project that names no place is local; one that names a server, url or lake anywhere is not (`[env.local] lake` is one).
+    #[test]
+    fn a_project_naming_no_place_is_local_and_one_naming_one_is_not() {
+        assert!(toml("[project]\nname = \"s\"\n").local);
+        assert!(toml("[project]\nname = \"s\"\n[env.prod]\nprotected = true\n[branch]\nclone = \"prod\"\n").local);
+        assert!(!toml("[project]\nname = \"s\"\nserver = \"https://x\"\n").local);
+        assert!(!toml("[project]\nname = \"s\"\n[env.prod]\nurl = \"https://x\"\n").local);
+        assert!(!toml("[project]\nname = \"s\"\n[env.local]\nlake = \"x\"\n").local);
+        assert!(!toml("[project]\nname = \"s\"\n[env.test]\nserver = \"https://x\"\n").local);
+        assert!(!toml("[project]\nname = \"s\"\n[branch]\nserver = \"https://dev.acme.com\"\n").local);
+    }
+
+    /// A local project's `local` is the database `lake`, a declared `database` stays its own, and a branch is `lake` nowhere.
+    #[test]
+    fn a_local_projects_database_is_lake_and_a_declared_one_stays_its_own() {
+        let local = toml("[project]\nname = \"s\"\n[env.test]\ndatabase = \"finance_test\"\n");
+        assert_eq!(database_of(&local, LOCAL), "lake");
+        assert_eq!(database_of(&local, "test"), "finance_test");
+        assert_eq!(database_of(&toml("[project]\nname = \"s\"\nserver = \"https://x\"\n"), LOCAL), "local", "a project with a place keeps its own");
+        assert_eq!(branch_database(&local, "feature-x"), Some(("feature_x".into(), "lake".into())));
+        assert!(branch_db(&local, "lake").is_err(), "a Git branch named lake is the local database's name, not a branch");
+        assert!(branch_db(&local, "test").is_err(), "a declared environment is not a branch");
+    }
+
+    /// A branch of a local project is a clone of `local`, and `clone = "prod"` names `local` there; a project with a place is as before.
+    #[test]
+    fn a_local_projects_clone_of_prod_is_local() {
+        let local = toml("[project]\nname = \"s\"\n[branch]\nclone = \"prod\"\n[env.test]\nclone = \"prod\"\n");
+        assert_eq!(clone_of(&local, "feature"), Some("local".into()));
+        assert_eq!(clone_of(&local, "test"), Some("local".into()));
+        assert_eq!(clone_of(&local, LOCAL), None, "local is no clone of itself");
+        let placed = toml("[project]\nname = \"s\"\nserver = \"https://x\"\n[branch]\nclone = \"prod\"\n");
+        assert_eq!(clone_of(&placed, "feature"), Some("prod".into()));
     }
 
     #[test]
