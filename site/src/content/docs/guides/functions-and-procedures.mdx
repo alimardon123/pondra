@@ -42,7 +42,7 @@ CREATE FUNCTION twice(x) AS x * 2;
 
 -- A table function: the sales of one day
 CREATE FUNCTION on_day($d DATE) RETURNS TABLE (id BIGINT, item VARCHAR)
-  RETURN SELECT id, item FROM sales WHERE ts::DATE = $d;
+  AS $$ SELECT id, item FROM sales WHERE ts::DATE = $d $$;
 
 -- The sales of one day, from the table function
 SELECT * FROM on_day(DATE '2026-09-29');
@@ -64,9 +64,6 @@ ORDER BY id`} />
   when the body reads a table with a `qty` of its own. When the query and the body read the same
   table under the same name, the function is refused with how to tell them apart: give the query's
   an alias (`FROM orders AS o`).
-- **A table function for each row.** `FROM days d, on_day(d.day)` calls it with each row's value, as
-  `CROSS JOIN LATERAL on_day(d.day)` does; `LEFT JOIN LATERAL … ON true` keeps a row it gives none for.
-  `WITH ORDINALITY` numbers its rows.
 - **Read as they are now.** A function that calls another uses that function as it is when the
   query runs, so changing one changes every function built on it.
 - **Postgres's words work too.** `STRICT` (NULL in, NULL out), `IMMUTABLE`, `STABLE`, `VOLATILE`

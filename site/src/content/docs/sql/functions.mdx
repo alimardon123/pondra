@@ -190,7 +190,6 @@ a value as text. An array's positions count from 0, as `->` and Postgres's `json
 
 A key after a dot is read as you write it, capitals too: `payload.userId` is `payload -> 'userId'`. The answer's column has
 its name as any name without quotes, in lower case, so `SELECT userId FROM (SELECT payload.userId FROM events) e` finds it.
-A dot also follows a subscript: `doc.items[1].sku`, `lines[1].name` where `lines` is a list of STRUCTs, `m['k'].a` of a MAP.
 
 ```sql
 -- Tickets, with a JSON document and a list of tags

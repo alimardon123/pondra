@@ -1503,7 +1503,7 @@ DROP MATERIALIZED VIEW spend_by_item;
 | Statement | Syntax |
 |---|---|
 | SQL function | `CREATE [OR REPLACE] FUNCTION [IF NOT EXISTS] f(x [type] [= v], …) [RETURNS type] AS expression`, or `RETURNS type RETURN expression` |
-| Table function | `CREATE FUNCTION f(…) RETURNS TABLE (c type, …) RETURN SELECT …`, or `… AS $$ SELECT … $$` |
+| Table function | `CREATE FUNCTION f(…) RETURNS TABLE (c type, …) AS $$ SELECT … $$` |
 | Temporary function | `CREATE [OR REPLACE] TEMP FUNCTION f(…) …` or `CREATE TEMP MACRO m(…) AS …`: SQL, the session's own, used before the lake's of the name, gone when the session ends ([temporary functions](/pondra/guides/functions-and-procedures/#temporary-functions)) |
 | Python function | `CREATE FUNCTION f(x type) RETURNS type LANGUAGE python [WITH (…)] AS $$ … $$` |
 | Procedure | `CREATE [OR REPLACE] PROCEDURE [IF NOT EXISTS] p($x type [= v], …) AS BEGIN … END` (or any one statement after `AS`) |
