@@ -406,6 +406,25 @@ or `*`, as in a `SELECT`. They can read the columns of the tables in `FROM` too 
 +------+-----+
 ```
 
+With a `FROM`, the items may show the other table's columns too, and `*` is the changed table's columns, then the
+other's:
+
+<Ways
+  sql={`-- Take the counted number, and show it beside the price
+    UPDATE stock s SET qty = c.qty FROM counts c, prices p
+    WHERE c.item = s.item AND p.item = s.item AND s.item = 'tea'
+    RETURNING s.item, s.qty, p.price;`}
+  ours
+/>
+
+```text
++------+-----+-------+
+| item | qty | price |
++------+-----+-------+
+| tea  | 12  | 2.0   |
++------+-----+-------+
+```
+
 ## Whole jobs
 
 Several options together, each job with the rows it leaves.
