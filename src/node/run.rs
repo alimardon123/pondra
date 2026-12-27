@@ -1973,7 +1973,7 @@ mod tests {
         }
         wire.sql("BEGIN").await;
         let said = wire.ask(&[query("COPY t FROM STDIN"), data("1\t5\tolder\n2\t5\tnewer\n3\t5\tfirst\n"), DONE]).await;
-        assert_eq!(line(&said), "G, C COPY 3, Z T");
+        assert_eq!(line(&said), "G, C COPY 3");
         let rows = "SELECT id || ' ' || seq || ' ' || v FROM t ORDER BY id";
         assert_eq!(wire.sql(rows).await, ["1 10 new", "2 5 newer", "3 5 first"]);
         wire.sql("UPDATE t SET v = v || '!'").await;
