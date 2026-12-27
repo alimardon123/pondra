@@ -90,16 +90,43 @@ says what each part allows.
 ## Check a pull request
 
 Each pull request's job makes a database of its own, fresh from the database it is cloned from. The one of
-pull request 12 in the project `shop` is `shop_pr_12`, and the commands call it `pr-12`. It then applies the project to it, tests it, and compares it with where it came from:
+pull request 12 in the project `shop` is `shop_pr_12`, and the commands call it `pr-12`. The job runs one command,
+which applies the project to it, tests it, and reports what it changes:
 
 ```yaml
-- run: pondra apply pr-${{ github.event.number }} --fresh
-- run: pondra diff pr-${{ github.event.number }} >> "$GITHUB_STEP_SUMMARY"
+- run: pondra ci pull-request ${{ github.event.number }}
 ```
 
-`pondra diff` writes the difference as Markdown: the objects that differ, and the rows of each table that both
-databases have. GitHub shows it as the job's summary, so the reviewer sees what the pull request changes in
-the data. You can run the same comparison yourself:
+When the pull request closes, `pondra ci pull-request ${{ github.event.number }} --closed` drops that database.
+
+The report is Markdown. It goes to the job's summary, and to one comment on the pull request. Each push
+updates the same comment, so there is only one. It has:
+
+- the result, and a link to the job
+- each step of the apply, with the seconds it took
+- the tests: how many passed, and for each one that failed, its name and how many rows came back
+- the rows inserted, changed and deleted in each table, and in each view whose definition changed
+- what reads what changed
+
+```markdown
+<!-- pondra:shop -->
+### ✓ shop: pr-12 applied and tested
+apply 1 · git abc1234 · [the job](https://github.com/acme/shop/actions/runs/7)
+
+| | kind | object | what | seconds |
+|---|---|---|---|---:|
+| + | view | `shop.big_orders` | `made` | 1.2 |
+
+✓ 3 tests passed
+```
+
+The comment has names and counts. It never has rows: the rows of a failed test are in the job's log. Values of
+the environment's secrets, and the token, are hidden in the comment, as GitHub hides them in a log. The job gets
+`pull-requests: write` for the comment and nothing more. A comment is found by its first line, so another
+project's comment, or a comment by someone else, is never written over. If the job may not write the comment, the
+log says so and the job's result stays the same.
+
+`pondra diff` gives the same comparison on your own machine, as Markdown:
 
 ```bash norun
 # A branch against prod: what this pull request changes
@@ -132,7 +159,11 @@ files name. `pondra ci init` prints them, and names a view that reads a schema o
 ## Apply on merge
 
 A merge applies `main` to test, so test always holds the project as it was merged. Test is kept between applies,
-with whatever QA adds to it. `pondra apply test --fresh` makes it again from its `clone`.
+with whatever QA adds to it. Its job runs `pondra ci release test`, which applies, and `pondra apply test --fresh`
+makes it again from its `clone`.
+
+If test waits for an approval, its job ends well with a notice, and production's job doesn't start. Approve the
+plan and run test's job again: it applies the plan, and production's job follows.
 
 ## Test before production
 
@@ -194,9 +225,10 @@ Production's job waits for an approval: yours, or a team's, with `pondra ci init
 than one person can push, whoever started a job can't approve it.
 
 To make every apply wait for an approval inside Pondra, wherever it comes from, put `approval = true` under
-`[env.prod]` before you run `pondra ci init`. Production's job then stops with a notice until someone approves the
-plan, and runs it when you start the job again. GitHub's environment has no reviewers then, so nobody is asked twice.
-[Approve changes to production](/pondra/guides/approvals/) shows how.
+`[env.prod]` before you run `pondra ci init`. Production's job then ends well with a notice that says
+`pondra approve`, and the plan waits. Approve it, then run the job again: the approved plan is applied. GitHub's
+environment has no reviewers then, so nobody is asked twice. [Approve changes to production](/pondra/guides/approvals/)
+shows how.
 
 ### Protect the lake
 
@@ -276,6 +308,8 @@ type change they would notice.
   request can still clone all of prod. `pondra ci init` names the ones it finds. Drop each (`DROP USER ci`), and
   delete the old secret (`gh secret delete PONDRA_DEV_TOKEN`).
 - **`ci init` changes `pondra.toml`**, since it protects prod there. Commit that change with the workflow file.
+- **A workflow from before this release** runs `pondra apply` in its jobs. Run `pondra ci init --force` to write the
+  new one. `--force` writes ours over the file, so an edit you made to it is lost: put that edit back by hand after.
 - **Tokens are printed once** when they can't be stored. Keep them where only `main`'s jobs read them.
 - **Refused on a protected database:** a change by hand to a project's object, a column that people still read,
   and an apply by a user without `APPLY`. Each is refused by name, with the way out.

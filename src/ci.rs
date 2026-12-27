@@ -21,30 +21,31 @@ use std::path::{Path, PathBuf};
 
 /// The workflow `pondra ci init` writes for project `name`, in one file of its own (`pondra-{name}.yml`): the pull requests
 /// and the merge's test job, then prod, which waits for test when there is one. `sub` is the project's folder under the Git
-/// root ("" at the root): its jobs run there, and the workflow runs only for changes in it. With an approval in pondra.toml
-/// prod's step asks for one in Pondra (exit 3: `pondra approve`), and GitHub asks nobody (one approval, not two).
-fn workflow(name: &str, version: &str, sub: &str, test: bool, approval: bool) -> String {
+/// root ("" at the root): its jobs run there, and the workflow runs only for changes in it. The jobs only call `pondra ci`:
+/// what they do, and whether a stage waits for an approval, is the program's (ADR-204).
+fn workflow(name: &str, version: &str, sub: &str, test: bool) -> String {
     let (paths, defaults) = match sub {
         "" => (String::new(), String::new()),
         _ => (format!("\n    paths: [\"{sub}/**\"]"), format!("defaults:\n  run:\n    working-directory: {sub}\n")),
     };
-    let prod_apply = match approval {
-        false => "      - run: pondra apply prod\n",
-        true => PROD_APPROVAL,
+    let (needs, cond) = match test {
+        true => ("    needs: test\n", "github.event_name == 'push' && needs.test.outputs.waiting != 'true'"), // (a stage that waits stops the ones after it)
+        false => ("", "github.event_name == 'push'"),
     };
     let mut y = WORKFLOW_TOP.replace("@PATHS@", &paths).replace("@DEFAULTS@", &defaults);
     if test {
         y.push_str(WORKFLOW_TEST);
     }
     y.push_str(WORKFLOW_PROD);
-    y.replace("@PROD_APPLY@", prod_apply).replace("@NAME@", name).replace("@DEV@", &dev_secret(name)).replace("@VERSION@", version).replace("@NEEDS@", if test { "    needs: test\n" } else { "" })
+    y.replace("@IF@", cond).replace("@NAME@", name).replace("@DEV@", &dev_secret(name)).replace("@VERSION@", version).replace("@NEEDS@", needs)
 }
 
 /// The workflow's top (the pull requests and the merge's trigger) and its jobs, filled in by `workflow`: `@NAME@` the
-/// project's name, `@DEV@` its pull requests' secret, `@VERSION@` this pondra, `@PATHS@` and `@DEFAULTS@` the folder's.
-const WORKFLOW_TOP: &str = r##"# Pondra (pondra ci init): each pull request gets a branch of prod with its code applied and tested, and the diff on
-# the pull request; a merge to main applies to test; an approval in GitHub's "@NAME@-prod" environment applies the same
-# commit to prod (or, with an approval in Pondra, prod's plan waits for `pondra approve`).
+/// project's name, `@DEV@` its pull requests' secret, `@VERSION@` this pondra, `@PATHS@` and `@DEFAULTS@` the folder's,
+/// `@IF@` and `@NEEDS@` prod's condition and dependency.
+const WORKFLOW_TOP: &str = r##"# Pondra (pondra ci init): each pull request gets a branch of prod with its code applied and tested, and the report on the
+# pull request (one comment); a merge to main applies to test; an approval in GitHub's "@NAME@-prod" environment applies the
+# same commit to prod (or, with an approval in Pondra, prod's plan waits for `pondra approve`).
 name: pondra @NAME@
 on:
   pull_request:
@@ -56,13 +57,16 @@ concurrency: pondra-@NAME@-${{ github.event.pull_request.number || github.ref }}
   pull-request:
     if: github.event_name == 'pull_request' && github.event.action != 'closed'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
     env:
       PONDRA_TOKEN: ${{ secrets.@DEV@ }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
       - run: pip install pondra==@VERSION@
-      - run: pondra apply pr-${{ github.event.number }} --fresh
-      - run: pondra diff pr-${{ github.event.number }} >> "$GITHUB_STEP_SUMMARY"
+      - run: pondra ci pull-request ${{ github.event.number }}
   closed:
     if: github.event_name == 'pull_request' && github.event.action == 'closed'
     runs-on: ubuntu-latest
@@ -71,23 +75,26 @@ concurrency: pondra-@NAME@-${{ github.event.pull_request.number || github.ref }}
     steps:
       - uses: actions/checkout@v4
       - run: pip install pondra==@VERSION@
-      - run: pondra branch -d pr-${{ github.event.number }}
+      - run: pondra ci pull-request ${{ github.event.number }} --closed
 "##;
 
 const WORKFLOW_TEST: &str = r##"  test:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: @NAME@-test
+    outputs:
+      waiting: ${{ steps.release.outputs.waiting }}
     env:
       PONDRA_TOKEN: ${{ secrets.PONDRA_TEST_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - run: pip install pondra==@VERSION@
-      - run: pondra apply test
+      - id: release
+        run: pondra ci release test
 "##;
 
 const WORKFLOW_PROD: &str = r##"  prod:
-    if: github.event_name == 'push'
+    if: @IF@
 @NEEDS@    runs-on: ubuntu-latest
     environment: @NAME@-prod
     env:
@@ -95,13 +102,7 @@ const WORKFLOW_PROD: &str = r##"  prod:
     steps:
       - uses: actions/checkout@v4
       - run: pip install pondra==@VERSION@
-@PROD_APPLY@"##;
-
-/// Prod's step when pondra.toml asks for an approval: a plan that waits exits 3, which the job says and passes (the
-/// approval is in Pondra, where `pondra approve` gives it); any other failure fails the job.
-const PROD_APPROVAL: &str = r##"      - run: |
-          code=0; pondra apply prod || code=$?
-          if [ "$code" = 3 ]; then echo "::notice::a plan waits for an approval: pondra approve --env prod, then run this job again"; else exit "$code"; fi
+      - run: pondra ci release prod
 "##;
 
 /// `pondra ci init`'s choices: `--force`, `--host`, `--approvers`, `--rotate`.
@@ -142,15 +143,15 @@ pub async fn init(at: &Where, opts: &Opts) -> Result<()> {
     let mut wrote = vec![];
     match &host {
         Host::GitHub(_) => {
-            let ours = workflow(&name, env!("CARGO_PKG_VERSION"), &sub, toml.env.contains_key("test"), prod_approves(&toml));
+            let ours = workflow(&name, env!("CARGO_PKG_VERSION"), &sub, toml.env.contains_key("test"));
             wrote = write_workflow(&root, &name, &ours, opts.force)?;
         }
         Host::Other => {
             let test = match toml.env.contains_key("test") {
-                true => "`pondra apply test` with PONDRA_TEST_TOKEN, then, once approved, ",
-                false => "once approved, ",
+                true => "`pondra ci release test` with PONDRA_TEST_TOKEN, then ",
+                false => "",
             };
-            say(&format!("• no CI file written (not GitHub): a pull request's job runs `pondra apply pr-N --fresh` and `pondra diff pr-N` with {}, and when it closes `pondra branch -d pr-N`; a merge to main runs {test}`pondra apply prod` with PONDRA_PROD_TOKEN\n", dev_secret(&name)));
+            say(&format!("• no CI file written (not GitHub): a pull request's job runs `pondra ci pull-request N` with {}, and when it closes `pondra ci pull-request N --closed`; a merge to main runs {test}`pondra ci release prod` with PONDRA_PROD_TOKEN\n", dev_secret(&name)));
         }
     }
     protect_file(dir)?;
@@ -842,7 +843,7 @@ fn repo_of(dir: &Path) -> Option<String> {
 
 /// Runs gh in `dir` with `input` on its standard input: a token goes there, never on the command line, where `ps`
 /// shows it. Bails with gh's own words when it refuses.
-fn gh(dir: &Path, args: &[&str], input: Option<&str>) -> Result<String> {
+pub(crate) fn gh(dir: &Path, args: &[&str], input: Option<&str>) -> Result<String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let mut child = Command::new("gh")
@@ -881,27 +882,40 @@ mod tests {
 
     #[test]
     fn the_workflow_is_named_for_its_project_and_folder() {
-        let flat = workflow("sales", "0.0.0", "", true, false);
+        let flat = workflow("sales", "0.0.0", "", true);
         assert!(flat.starts_with("# Pondra (pondra ci init)") && flat.contains("\nname: pondra sales\n"), "{flat}");
         assert!(flat.contains("concurrency: pondra-sales-${{") && flat.contains("environment: sales-test") && flat.contains("environment: sales-prod"));
         assert!(flat.contains("secrets.PONDRA_DEV_TOKEN_SALES") && !flat.contains("defaults:") && !flat.contains("paths:"), "{flat}");
-        assert!(flat.contains("    needs: test\n") && flat.contains("      - run: pondra apply prod\n"));
+        assert!(flat.contains("    needs: test\n") && flat.contains("      - run: pondra ci release prod\n"), "{flat}");
+        // the jobs only call the program: no apply, no diff, no shell script of approvals
+        assert!(flat.contains("      - run: pondra ci pull-request ${{ github.event.number }}\n"), "{flat}");
+        assert!(flat.contains("      - run: pondra ci pull-request ${{ github.event.number }} --closed\n"), "{flat}");
+        assert!(flat.contains("      - run: pondra ci release test\n") && !flat.contains("pondra apply") && !flat.contains("pondra diff") && !flat.contains("code=$?"), "{flat}");
         // no test job: prod has no `needs`, and the test job is not there
-        let bare = workflow("sales", "0.0.0", "", false, false);
+        let bare = workflow("sales", "0.0.0", "", false);
         assert!(!bare.contains("needs:") && !bare.contains("  test:") && !bare.contains("sales-test"), "{bare}");
+        assert!(bare.contains("    if: github.event_name == 'push'\n") && !bare.contains("needs.test"), "{bare}");
         // a folder under the Git root: its jobs run there, and the workflow runs only for its changes, both triggers
-        let sub = workflow("sales", "0.0.0", "shops/eu", true, false);
+        let sub = workflow("sales", "0.0.0", "shops/eu", true);
         assert!(sub.contains("defaults:\n  run:\n    working-directory: shops/eu\n"), "{sub}");
         assert_eq!(sub.matches("paths: [\"shops/eu/**\"]").count(), 2, "{sub}");
-        // an approval: prod's step asks Pondra (exit 3) and passes it, and applies nothing on its own
-        let approved = workflow("sales", "0.0.0", "", true, true);
-        assert!(approved.contains("code=0; pondra apply prod || code=$?") && approved.contains("\"$code\" = 3"), "{approved}");
-        assert!(approved.contains("pondra approve --env prod, then run this job again") && !approved.contains("      - run: pondra apply prod\n"));
+    }
+
+    #[test]
+    fn a_stage_that_waits_stops_the_stages_after_it() {
+        let flow = workflow("sales", "0.0.0", "", true);
+        // the test job's release step names its outputs; prod waits for test's, which says it waits
+        assert!(flow.contains("    outputs:\n      waiting: ${{ steps.release.outputs.waiting }}\n"), "{flow}");
+        assert!(flow.contains("      - id: release\n        run: pondra ci release test\n"), "{flow}");
+        assert!(flow.contains("  prod:\n    if: github.event_name == 'push' && needs.test.outputs.waiting != 'true'\n    needs: test\n"), "{flow}");
+        // without a test job there is nothing to wait for
+        let bare = workflow("sales", "0.0.0", "", false);
+        assert!(!bare.contains("outputs:") && !bare.contains("needs.test"), "{bare}");
     }
 
     #[test]
     fn a_pull_request_s_job_holds_no_token_of_test_or_prod() {
-        let flow = workflow("sales", "0.0.0", "", true, false);
+        let flow = workflow("sales", "0.0.0", "", true);
         // A job is its header's line and the more deeply indented lines under it.
         let jobs = |name: &str| {
             let head = format!("  {name}:");
@@ -909,6 +923,9 @@ mod tests {
         };
         let (pr, closed, test, prod) = (jobs("pull-request"), jobs("closed"), jobs("test"), jobs("prod"));
         assert!(pr.contains("secrets.PONDRA_DEV_TOKEN") && closed.contains("secrets.PONDRA_DEV_TOKEN"), "{flow}");
+        // the pull request's job may comment and nothing more; its GitHub token is the job's own (ADR-204, Security)
+        assert!(pr.contains("pull-requests: write") && pr.contains("GH_TOKEN: ${{ github.token }}") && !closed.contains("pull-requests"), "{pr}");
+        assert!(!pr.contains("PONDRA_TEST_TOKEN") && !pr.contains("PONDRA_PROD_TOKEN"), "{pr}");
         assert!(test.contains("environment: sales-test") && test.contains("secrets.PONDRA_TEST_TOKEN"), "test's token is its environment's: {test}");
         assert!(prod.contains("environment: sales-prod") && prod.contains("secrets.PONDRA_PROD_TOKEN"), "{prod}");
         // Both environments take jobs of main only; prod's is reviewed too.

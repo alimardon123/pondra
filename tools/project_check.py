@@ -106,13 +106,37 @@ def clients_checks(base, work, checks):
 FAKE_GH = """#!@PYTHON@
 # A stand-in for the GitHub CLI: it logs its arguments and its standard input, and answers what `pondra ci init`
 # reads from it: the repository's name; what it is (FAKE_GH_REPO: private or not, its owner's kind and login) and its
-# plan (FAKE_GH_PLAN); the user's id; team acme/release's id; how many can push (FAKE_GH_WRITERS); the branch policies.
+# plan (FAKE_GH_PLAN); the user's id; team acme/release's id; how many can push (FAKE_GH_WRITERS); the branch policies;
+# and the pull request's comments (FAKE_GH_COMMENTS: a JSON list the stand-in keeps, which the job lists, POSTs and PATCHes).
 import json, os, sys
 payload = sys.stdin.read()
 with open(os.environ["FAKE_GH_LOG"], "a") as log:
     log.write(json.dumps({"args": sys.argv[1:], "stdin": payload}) + "\\n")
 args, plan = sys.argv[1:], os.environ.get("FAKE_GH_PLAN", "enterprise")
-if args[:2] == ["repo", "view"]:
+def stored():
+    path = os.environ.get("FAKE_GH_COMMENTS", "")
+    return json.load(open(path)) if path and os.path.exists(path) else []
+def keep(comments):
+    json.dump(comments, open(os.environ["FAKE_GH_COMMENTS"], "w"))
+if args[:2] == ["api", "--paginate"] and "/comments?" in args[2]:
+    # the comments github-actions[bot] holds whose first line is the marker the --jq names (the job takes the first)
+    marker = args[args.index("--jq") + 1].split('startswith("')[1].split('"')[0]
+    for c in stored():
+        if c["login"] == "github-actions[bot]" and c["body"].startswith(marker):
+            print(c["id"])
+elif args[:3] == ["api", "-X", "POST"] and args[3].endswith("/comments"):
+    comments = stored()
+    new = {"id": max([999] + [c["id"] for c in comments]) + 1, "login": "github-actions[bot]", "body": json.loads(payload)["body"]}
+    keep(comments + [new])
+    print(json.dumps(new))
+elif args[:3] == ["api", "-X", "PATCH"] and "/issues/comments/" in args[3]:
+    comments = stored()
+    found = [c for c in comments if str(c["id"]) == args[3].rsplit("/", 1)[1]]
+    if not found:
+        sys.exit("gh: Not Found (HTTP 404)")
+    found[0]["body"] = json.loads(payload)["body"]
+    keep(comments)
+elif args[:2] == ["repo", "view"]:
     print("acme/sales")
 elif args == ["api", "user", "-q", ".id"]:
     print(42)
@@ -814,13 +838,17 @@ def project_check(bin, work, port, checks):
     checks["pondra ci init: the workflow pondra-sales.yml written, with a test job (pondra.toml has [env.test]) and prod after it, in sales-test and sales-prod"] = \
         set(jobs) == {"pull-request", "closed", "test", "prod"} and jobs["test"]["env"]["PONDRA_TOKEN"] == "${{ secrets.PONDRA_TEST_TOKEN }}" \
         and jobs["test"].get("environment") == "sales-test" and jobs["prod"].get("needs") == "test" and jobs["prod"]["environment"] == "sales-prod"
+    checks["pondra ci init: the test job's release step writes waiting=true to GITHUB_OUTPUT, and prod's if waits while test waits (its needs.test.outputs.waiting)"] = \
+        jobs["test"]["outputs"]["waiting"] == "${{ steps.release.outputs.waiting }}" and any(s.get("id") == "release" for s in jobs["test"]["steps"]) \
+        and "pondra ci release test" in runs(jobs["test"]) and "needs.test.outputs.waiting != 'true'" in jobs["prod"]["if"]
     pr_runs, closed_runs = runs(jobs["pull-request"]), runs(jobs["closed"])
-    checks["pondra ci init: a pull request applies pr-N --fresh and diffs it; closed drops only pr-N's database (no BRANCH env, no branch -d of the head ref)"] = \
-        "pondra apply pr-${{ github.event.number }} --fresh" in pr_runs and "pondra diff pr-${{ github.event.number }} >> \"$GITHUB_STEP_SUMMARY\"" in pr_runs \
-        and "BRANCH" not in jobs["closed"]["env"] and not any("$BRANCH" in r for r in closed_runs) and "pondra branch -d pr-${{ github.event.number }}" in closed_runs
+    checks["pondra ci init: a pull request's job runs `pondra ci pull-request N` with pull-requests: write and GH_TOKEN; closed runs it with --closed (no BRANCH env)"] = \
+        "pondra ci pull-request ${{ github.event.number }}" in pr_runs and jobs["pull-request"]["permissions"] == {"contents": "read", "pull-requests": "write"} \
+        and jobs["pull-request"]["env"].get("GH_TOKEN") == "${{ github.token }}" and "BRANCH" not in jobs["closed"]["env"] \
+        and "pondra ci pull-request ${{ github.event.number }} --closed" in closed_runs
     checks["pondra ci init: prod applies with PONDRA_PROD_TOKEN; the pull request with the project's PONDRA_DEV_TOKEN_SALES"] = \
         jobs["prod"]["env"]["PONDRA_TOKEN"] == "${{ secrets.PONDRA_PROD_TOKEN }}" and jobs["pull-request"]["env"]["PONDRA_TOKEN"] == "${{ secrets.PONDRA_DEV_TOKEN_SALES }}" \
-        and "pondra apply prod" in runs(jobs["prod"])
+        and "pondra ci release prod" in runs(jobs["prod"])
     checks["pondra ci init: prod is protected in pondra.toml, under [env.prod]"] = \
         tomllib.loads(open(os.path.join(proj, "pondra.toml")).read()).get("env", {}).get("prod", {}).get("protected") is True
     granted = [(g, p.upper(), k, n) for g, p, k, n in rows("prod", "SELECT grantee, privilege, on_kind, coalesce(on_name, '') AS on_name FROM pondra.grants")]
@@ -974,6 +1002,92 @@ def project_check(bin, work, port, checks):
         ("ci_test_sales", "APPLY", "database", "test") in on_test and ("ci_prod_sales", "APPLY", "database", "prod") in on_prod
     write("pondra.toml", toml_now)
 
+    # `pondra ci pull-request` and `pondra ci release` (ADR-204), run as GitHub's jobs run them: the pull request's token, GitHub's
+    # variables and files, and the stand-in answering the comments. Another bot's comment with the same marker is left alone.
+    comments_file = os.path.join(work, "gh-comments.json")
+    json.dump([{"id": 7, "login": "other-bot[bot]", "body": "<!-- pondra:sales -->\nnot ours"}], open(comments_file, "w"))
+    env["FAKE_GH_COMMENTS"] = comments_file
+    dev_now, prod_now = printed["PONDRA_DEV_TOKEN_SALES"], printed["PONDRA_PROD_TOKEN"]  # (the last rotation's)
+    summaries = []
+
+    def job(tok, *args):
+        """`pondra ci …` as a GitHub job runs it: its token, GitHub's variables, and its event, summary and output files."""
+        n = len(summaries)
+        event, summary, output = (os.path.join(work, f"job-{n}-{name}") for name in ("event.json", "summary.md", "output.txt"))
+        json.dump({"number": 12}, open(event, "w"))
+        summaries.append(summary)
+        ghenv = {**env, "PONDRA_TOKEN": tok, "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "acme/sales", "GITHUB_EVENT_PATH": event,
+                 "GITHUB_STEP_SUMMARY": summary, "GITHUB_OUTPUT": output}
+        return subprocess.run([bin, *args], cwd=proj, env=ghenv, capture_output=True, text=True, timeout=300)
+
+    def ours():
+        """The comments github-actions[bot] holds, as the stand-in has them now."""
+        return [c for c in json.load(open(comments_file)) if c["login"] == "github-actions[bot]"]
+
+    def posts_to_issues():
+        return sum(1 for c in gh_calls() if c["args"][:3] == ["api", "-X", "POST"] and "/issues/" in c["args"][3])
+
+    # The pull request's job: pr-12 made from prod with the project applied and tested. sales.big's definition changes here, so
+    # its rows are compared; the file is put back after the checks.
+    views = os.path.join(proj, "objects/sales/views.sql")
+    views_before = open(views).read()
+    write("objects/sales/views.sql", re.sub(r"CREATE VIEW sales\.big AS .*?;", "CREATE VIEW sales.big AS SELECT * FROM sales.orders WHERE amount > 150;",
+                                            views_before, count=1, flags=re.S))
+    first = job(dev_now, "ci", "pull-request", "12")
+    body = ours()[0]["body"] if ours() else ""
+    summary = open(summaries[0]).read() if os.path.exists(summaries[0]) else ""
+    checks["pondra ci pull-request 12, run as a pull request's job runs it: exit 0; one comment by github-actions[bot], POSTed, its first line the marker, with the steps' seconds, the tests passed and sales.big's rows; the same report in the job's summary; another bot's comment with the marker left alone"] = \
+        first.returncode == 0 and len(ours()) == 1 and body.startswith("<!-- pondra:sales -->\n") and "seconds" in body and "tests passed" in body \
+        and "sales.big" in body and "<!-- pondra:sales -->" in summary \
+        and next(c for c in json.load(open(comments_file)) if c["id"] == 7)["body"] == "<!-- pondra:sales -->\nnot ours" \
+        and any(c["args"][:4] == ["api", "-X", "POST", "repos/acme/sales/issues/12/comments"] for c in gh_calls())
+    if not checks["pondra ci pull-request 12, run as a pull request's job runs it: exit 0; one comment by github-actions[bot], POSTed, its first line the marker, with the steps' seconds, the tests passed and sales.big's rows; the same report in the job's summary; another bot's comment with the marker left alone"]:
+        checks["(ci pull-request)"] = [first.returncode, first.stdout[-600:], first.stderr[-600:], body[:600]]
+
+    # Again: the same comment is PATCHed in place, and no second one is POSTed to the pull request.
+    again = job(dev_now, "ci", "pull-request", "12")
+    patched = [c["args"][3] for c in gh_calls() if c["args"][:3] == ["api", "-X", "PATCH"]]
+    checks["pondra ci pull-request 12 again: exit 0, the same comment PATCHed in place, and no comment POSTed to the pull request"] = \
+        again.returncode == 0 and len(ours()) == 1 and patched == [f"repos/acme/sales/issues/comments/{ours()[0]['id']}"] and posts_to_issues() == 1
+
+    # A failing test: exit 1, and the comment names it and how many rows came back (its rows are in the job's log).
+    write("tests/ci_fails.sql", "SELECT 1 AS failing;\n")
+    failing = job(dev_now, "ci", "pull-request", "12")
+    os.remove(os.path.join(proj, "tests", "ci_fails.sql"))
+    body = ours()[0]["body"]
+    checks["pondra ci pull-request 12, with a failing test: exit 1, and the comment says which test failed and that rows came back"] = \
+        failing.returncode == 1 and "ci_fails" in body and "rows back" in body and len(ours()) == 1
+    open(views, "w").write(views_before)
+
+    # Closed: the copy is dropped by the pull request's own token (its maker), and nothing else.
+    before_close = db_names()
+    closed = job(dev_now, "ci", "pull-request", "12", "--closed")
+    checks["pondra ci pull-request 12 --closed: exit 0, and its copy sales_pr_12 is dropped"] = \
+        closed.returncode == 0 and "sales_pr_12" in before_close and "sales_pr_12" not in db_names()
+
+    # Prod waits for an approval (set in SQL, as the approval section does). The release keeps the plan and ends well with the
+    # words to approve; approved, the next run applies it. A protected database's apply needs a clean tree, so the view is
+    # committed; the approval is set back at the end.
+    q("prod", "ALTER DATABASE prod SET (approval = true)")
+    write("objects/sales/ci_waits.sql", "CREATE VIEW sales.ci_waits AS SELECT 1 AS one;\n")
+    subprocess.run(["git", "add", "-A"], cwd=proj, env=env, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a view that CI's release waits on"], cwd=proj, env=env, check=True)
+    waits = job(prod_now, "ci", "release", "prod")
+    said = waits.stdout + waits.stderr
+    plan = re.search(r"waiting for approval: plan (\w+)", said)
+    q("prod", "CREATE USER IF NOT EXISTS ci_approver")
+    q("prod", "GRANT APPROVE ON DATABASE prod TO ci_approver")
+    approver = q("prod", "CREATE TOKEN approve_ci FOR USER ci_approver")["token"]
+    approved = subprocess.run([bin, "approve", plan.group(1), "--env", "prod"], cwd=proj, env={**env, "PONDRA_TOKEN": approver},
+                              capture_output=True, text=True, timeout=300) if plan else None
+    released = job(prod_now, "ci", "release", "prod")
+    checks["pondra ci release prod, where a plan waits for an approval: exit 0, the notice and `pondra approve` said; approved, the next run applies it (exit 0) and sales.ci_waits is made"] = \
+        waits.returncode == 0 and "pondra approve" in said and "::notice::" in said and approved is not None and approved.returncode == 0 \
+        and released.returncode == 0 and rows("prod", "SELECT one FROM sales.ci_waits") == [(1,)]
+    if not checks["pondra ci release prod, where a plan waits for an approval: exit 0, the notice and `pondra approve` said; approved, the next run applies it (exit 0) and sales.ci_waits is made"]:
+        checks["(ci release)"] = [waits.returncode, said[-600:], released.returncode, released.stdout[-300:] + released.stderr[-300:]]
+    q("prod", "ALTER DATABASE prod SET (approval = false)")
+
     # A second project in a folder of this repository (finance: its own pondra.toml, prod approved in Pondra, so the
     # approval is asked in GitHub never). Its users are its own; its workflow is written at the repository's root beside
     # sales's; and each project's ci init leaves the other's tokens working on the one prod they share. A user of the old
@@ -994,10 +1108,10 @@ def project_check(bin, work, port, checks):
         and whoami(sales_prod_now) == "ci_prod_sales" and whoami(sales_dev_now) == "ci_pr_sales"
     checks["an old ci user is named (ci is from before CI's users carried the project) and still there"] = \
         "• ci is from before CI's users carried the project." in fin_out_text and rows("prod", "SELECT name FROM pondra.users WHERE name = 'ci'") == [("ci",)]
-    checks["two projects in one repository: two workflow files at its root (pondra-sales.yml, pondra-finance.yml); finance's jobs run in finance/ with paths under it; its prod step waits for an approval in Pondra (exit 3, the notice), and finance-prod has no reviewers"] = \
+    checks["two projects in one repository: two workflow files at its root (pondra-sales.yml, pondra-finance.yml); finance's jobs run in finance/ with paths under it; its prod step is `pondra ci release prod`, and finance-prod has no reviewers"] = \
         os.path.isfile(wf_path) and os.path.isfile(fin_wf) and fin_jobs["defaults"]["run"]["working-directory"] == "finance" \
-        and fin_jobs[True]["push"]["paths"] == ["finance/**"] and "code=0; pondra apply prod || code=$?" in runs(fin_jobs["jobs"]["prod"])[-1] \
-        and "pondra approve --env prod" in runs(fin_jobs["jobs"]["prod"])[-1] and "✓ prod's plan is approved in Pondra" in fin_out_text \
+        and fin_jobs[True]["push"]["paths"] == ["finance/**"] and "pondra ci release prod" in runs(fin_jobs["jobs"]["prod"])[-1] \
+        and "✓ prod's plan is approved in Pondra" in fin_out_text \
         and fin_puts.get("finance-prod") == {"deployment_branch_policy": main_only}
     # --rotate on sales: finance's tokens are its own, so they keep working.
     pondra("ci", "init", "--rotate")

@@ -515,6 +515,7 @@ xlsx extensions:xlsx
 
 # hosts: the command line, the library, the page
 ci hosts
+ci_run hosts
 cli hosts
 dbserver hosts
 drain hosts

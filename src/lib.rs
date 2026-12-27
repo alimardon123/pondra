@@ -461,6 +461,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod pg_copy;
 #[cfg(feature = "lake")] mod literals;
 #[cfg(feature = "doors")] mod ci;
+#[cfg(feature = "doors")] mod ci_run;
 #[cfg(feature = "doors")] mod project;
 #[cfg(feature = "doors")] mod stages;
 #[cfg(feature = "lake")] mod protect;

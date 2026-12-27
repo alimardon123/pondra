@@ -197,6 +197,25 @@ pub enum Ci {
         #[arg(long)]
         rotate: bool,
     },
+    /// A pull request's copy of prod: made fresh, applied and tested, then what it changes, told on the pull request as one
+    /// comment (pondra ci pull-request 12). `--closed` drops the copy (the pull request was closed).
+    PullRequest {
+        /// The pull request's number (default: the number the CI host gives the job).
+        number: Option<u64>,
+        /// Drop its copy instead: the pull request was closed.
+        #[arg(long)]
+        closed: bool,
+        #[command(flatten)]
+        at: Where,
+    },
+    /// What CI does next for a stage: applies it, or where it waits for an approval, keeps the plan and says who runs
+    /// `pondra approve`, then it ends well (pondra ci release prod).
+    Release {
+        /// The environment (test, prod).
+        target: String,
+        #[command(flatten)]
+        at: Where,
+    },
 }
 
 #[derive(clap::Args, Clone)]
@@ -224,7 +243,7 @@ pub struct Where {
 
 impl Where {
     /// The same place, for the environment or branch a command's positional names.
-    fn with(self, target: Option<String>) -> Where {
+    pub(crate) fn with(self, target: Option<String>) -> Where {
         match target {
             Some(env) => Where { env: Some(env), ..self },
             None => self,
@@ -300,6 +319,30 @@ pub(crate) fn shown(dir: &Path, commit: &str) -> String {
 /// The first line of an error, as the user reads it.
 pub(crate) fn first_line(e: &anyhow::Error) -> String {
     format!("{e:#}").lines().next().unwrap_or_default().to_string()
+}
+
+/// Text that isn't ours, as code in a Markdown line: in backticks that a backtick in it can't close, a line break
+/// made a space. GitHub reads no mention, link or image inside code, so none of it pings or links.
+pub(crate) fn code(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let flat = text.replace(|c: char| c == '\n' || c == '\r', " ");
+    let fence = "`".repeat(flat.split(|c: char| c != '`').map(str::len).max().unwrap_or(0) + 1);
+    let pad = if flat.starts_with('`') || flat.ends_with('`') { " " } else { "" }; // (a backtick at an end would run into the fence)
+    format!("{fence}{pad}{flat}{pad}{fence}")
+}
+
+/// `code` in a table's cell, which a pipe would end.
+pub(crate) fn cell(text: &str) -> String { code(text).replace('|', "\\|") }
+
+/// Why a table, view or file can't be read, as the Markdown says it: the engine's first line in code. A key held twice says so in
+/// words only, as its words hold row values (`once_each`, diff.rs).
+fn why(e: &anyhow::Error) -> String {
+    if format!("{e:#}").contains("on more than one row") {
+        return "its key is on more than one row".to_string();
+    }
+    code(&first_line(e))
 }
 
 // ---------------------------------------------------------------- environments and branches
@@ -864,7 +907,7 @@ pub(crate) fn files(dir: &Path) -> Result<BTreeMap<String, String>> {
 
 /// The `secrets` of `env`'s own section (never another environment's): their values, from this machine's
 /// environment, bound into statements and never kept.
-fn secrets(toml: &Toml, env: &str) -> Result<BTreeMap<String, String>> {
+pub(crate) fn secrets(toml: &Toml, env: &str) -> Result<BTreeMap<String, String>> {
     section_of(toml, env).into_iter().flat_map(|s| s.secrets.iter()).map(|(name, from)| {
         let var = from.strip_prefix("env:").with_context(|| format!("[env.{env}.secrets] {name} = \"env:VARIABLE\": its value comes from this machine's environment"))?;
         Ok((name.clone(), crate::env::var(var).with_context(|| format!("secret {name}: set {var}"))?))
@@ -957,6 +1000,8 @@ async fn run(cmd: Command) -> Result<(String, bool)> {
         Command::Test { target, at } => tests(&at.with(target)).await,
         Command::Export { dir, at } => export(dir.as_deref().unwrap_or("."), &at).await.map(|s| (s, true)),
         Command::Diff { target, at, against } => diff(&at.with(target), against).await,
+        Command::Ci { cmd: Ci::PullRequest { number, closed, at } } => crate::ci_run::pull_request(&at, number, closed).await,
+        Command::Ci { cmd: Ci::Release { target, at } } => crate::ci_run::release(&at, &target).await,
         Command::Ci { cmd: Ci::Init { project, force, host, approvers, rotate } } => {
             let at = Where { env: None, project, url: None, lake: None, token: None, owner: None };
             let opts = crate::ci::Opts { force, host, approvers, rotate };
@@ -1089,7 +1134,7 @@ async fn switch_cmd(at: &Where, name: &str) -> Result<(String, bool)> {
 }
 
 /// `pondra branch -d NAME`: its database dropped, and its Git branch with it when git lets it go.
-async fn drop_branch(at: &Where, name: &str) -> Result<String> {
+pub(crate) async fn drop_branch(at: &Where, name: &str) -> Result<String> {
     let dir = Path::new(&at.project);
     let toml = read_toml(dir)?;
     let db = branch_db(&toml, name)?;
@@ -1134,26 +1179,81 @@ async fn list_branches(at: &Where) -> Result<String> {
 /// What a run does to an environment. `apply` false is a plan only; `test` runs tests/ after; `fresh` makes a
 /// clone's database again first; `prune` drops the objects the project no longer declares.
 #[derive(Clone)]
-struct Run {
-    apply: bool,
-    test: bool,
-    prune: bool,
-    fresh: bool,
+pub(crate) struct Run {
+    pub(crate) apply: bool,
+    pub(crate) test: bool,
+    pub(crate) prune: bool,
+    pub(crate) fresh: bool,
     /// What an apply says of its release (`--tag`, `--change`, `--emergency`): sent with `/apply` only.
-    release: Release,
+    pub(crate) release: Release,
 }
 
 /// What an apply is for, as the caller words it: sent in its ask (`Ask.kind`, `tag`, `run`, `change`, `reason`).
 #[derive(Clone, Default)]
-struct Release {
-    tag: Option<String>,
-    change: Option<String>,
-    emergency: Option<String>,
+pub(crate) struct Release {
+    pub(crate) tag: Option<String>,
+    pub(crate) change: Option<String>,
+    pub(crate) emergency: Option<String>,
+}
+
+/// What an apply (or a plan) of an environment says, as the fields the command prints and a report is made of (ADR-204).
+/// `head` is the first line(s), `title` that line's words after "env: "; `ran` is whether the node was asked to apply (a plan
+/// that waits counts), which is when notes and refusals are not printed.
+#[derive(Clone)]
+pub(crate) struct Applied {
+    pub head: String,
+    pub title: String,
+    pub steps: Vec<Value>,
+    pub notes: Vec<String>,
+    pub refused: Vec<String>,
+    pub tests: Option<Vec<Value>>,
+    /// The sentence that says who runs what, when the plan waits for an approval.
+    pub waiting: Option<String>,
+    pub console: Option<String>,
+    pub ok: bool,
+    pub ran: bool,
+}
+
+impl Applied {
+    /// What the command prints: the first line, the steps, the notes and refusals of a plan that didn't apply, the tests, the
+    /// console, and for a waiting plan who runs what. Byte for byte what `apply` printed before `Applied` existed.
+    pub(crate) fn text(&self) -> String {
+        let mut out = self.head.clone();
+        out.push_str(&if self.steps.is_empty() { "  nothing to change\n".to_string() } else { steps_text(&self.steps) });
+        if !self.ran {
+            for note in &self.notes {
+                out.push_str(&format!("  {note}\n"));
+            }
+            for r in &self.refused {
+                out.push_str(&format!("  ✗ refused    {r}\n"));
+            }
+        }
+        if let Some(tests) = &self.tests {
+            out.push_str(&tests_text(tests).0);
+        }
+        if let Some(console) = &self.console {
+            out.push_str(console);
+        }
+        if let Some(waiting) = &self.waiting {
+            out.push_str(waiting);
+        }
+        out
+    }
 }
 
 /// Makes the project true in an environment, or shows what it would change: the plan, then each step, then the
 /// tests. Prints the line for a database it made, and the console's address on success.
 async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
+    let a = applied(at, run).await?;
+    if a.waiting.is_some() {
+        return Err(Waiting(a.text()).into());
+    }
+    Ok((a.text(), a.ok))
+}
+
+/// Makes the project true in an environment, or shows what it would change: the plan, then each step, then the tests, as
+/// `Applied`'s fields (`apply_env` prints them; ADR-204's report is made of them too).
+pub(crate) async fn applied(at: &Where, run: Run) -> Result<Applied> {
     let dir = Path::new(&at.project);
     let toml = read_toml(dir)?;
     let env = env_of(at, &toml, dir)?;
@@ -1169,43 +1269,40 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
     let steps = plan["plan"]["steps"].as_array().cloned().unwrap_or_default();
     let refused: Vec<String> = serde_json::from_value(plan["plan"]["refused"].clone()).unwrap_or_default();
     let after = plan["plan"]["after"].as_u64().unwrap_or(0);
+    let notes: Vec<String> = plan["plan"]["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
     let git = commit.as_deref().map(|c| format!(" · git {}", shown(dir, c))).unwrap_or_default();
-    let mut out = format!("{head}{line}{env}: {}{git}\n", if after == 0 { "first apply".to_string() } else { format!("after apply {after}") });
-    out.push_str(&if steps.is_empty() { "  nothing to change\n".to_string() } else { steps_text(&steps) });
-    for note in plan["plan"]["notes"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-        out.push_str(&format!("  {note}\n"));
-    }
-    for r in &refused {
-        out.push_str(&format!("  ✗ refused    {r}\n"));
-    }
-    if !refused.is_empty() || !run.apply {
-        return Ok((out, refused.is_empty()));
+    let title = format!("{}{git}", if after == 0 { "first apply".to_string() } else { format!("after apply {after}") });
+    let mut a = Applied { head: format!("{head}{line}{env}: {title}\n"), title, steps, notes, refused, tests: None, waiting: None, console: None, ok: false, ran: false };
+    if !a.refused.is_empty() || !run.apply {
+        a.ok = a.refused.is_empty();
+        return Ok(a);
     }
     ask["test"] = json!(run.test);
     ask["plan"] = plan["plan"]["id"].clone();
     let done = node.post("/apply", ask).await?;
+    a.ran = true;
     if let Some(id) = done["waiting"].as_str() {
-        let waiting = done["steps"].as_array().cloned().unwrap_or_default();
-        let mut out = format!("{head}{line}{env}: waiting for approval{git}\n");
-        out.push_str(&if waiting.is_empty() { "  nothing to change\n".to_string() } else { steps_text(&waiting) });
         // (the node's message says why it waits, and when the approved plan before it failed: `applies::spent`)
         let said = done["message"].as_str().map_or_else(|| format!("waiting for approval: plan {id}"), String::from);
-        out.push_str(&format!("{said}. Someone with APPROVE runs: pondra approve {id} --env {env}, then run this again\n"));
-        return Err(Waiting(out).into());
+        a.title = format!("waiting for approval{git}");
+        a.head = format!("{head}{line}{env}: {}\n", a.title);
+        a.steps = done["steps"].as_array().cloned().unwrap_or_default();
+        a.waiting = Some(format!("{said}. Someone with APPROVE runs: pondra approve {id} --env {env}, then run this again\n"));
+        return Ok(a);
     }
-    let ran = done["steps"].as_array().cloned().unwrap_or_default();
-    let mut out = format!("{head}{line}{env}: apply {}{git}\n", done["apply"]);
-    out.push_str(&if ran.is_empty() { "  nothing to change\n".to_string() } else { steps_text(&ran) });
-    let mut ok = done["ok"] == true;
+    a.title = format!("apply {}{git}", done["apply"]);
+    a.head = format!("{head}{line}{env}: {}\n", a.title);
+    a.steps = done["steps"].as_array().cloned().unwrap_or_default();
+    a.ok = done["ok"] == true;
     if run.test {
-        let (t, passed) = tests_text(done["tests"].as_array().map(Vec::as_slice).unwrap_or_default());
-        out.push_str(&t);
-        ok &= passed;
+        let tests = done["tests"].as_array().cloned().unwrap_or_default();
+        a.ok &= tests.iter().all(|t| t["ok"] == true);
+        a.tests = Some(tests);
     }
-    if ok && node.child.is_none() {
-        out.push_str(&format!("  console: {}/\n", node.base));
+    if a.ok && node.child.is_none() {
+        a.console = Some(format!("  console: {}/\n", node.base));
     }
-    Ok((out, ok))
+    Ok(a)
 }
 
 /// What an apply sends of its release (`/apply` only: the plan's id is made of what was asked, not of this). The tag defaults to
@@ -1214,15 +1311,7 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
 fn release_of(release: &Release, dir: &Path) -> Value {
     let tag = release.tag.clone().or_else(|| git(dir, &["describe", "--tags", "--exact-match"]));
     let kind = release.emergency.as_ref().map(|_| "emergency");
-    json!({"kind": kind, "reason": release.emergency, "tag": tag, "change": release.change, "run": run_link()})
-}
-
-/// The CI job's link: GitHub's run when its variables are all set, else GitLab's job (`CI_JOB_URL`); none outside CI.
-fn run_link() -> Option<String> {
-    match ["GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID"].map(crate::env::get) {
-        [Some(server), Some(repo), Some(id)] => Some(format!("{server}/{repo}/actions/runs/{id}")),
-        _ => crate::env::get("CI_JOB_URL"),
-    }
+    json!({"kind": kind, "reason": release.emergency, "tag": tag, "change": release.change, "run": crate::ci_run::Job::link()})
 }
 
 /// `pondra approve [ID]`: what the plan does, as the node keeps it (`pondra.plans`), then the node accepts it (`POST /approve`,
@@ -1495,9 +1584,19 @@ fn table_of(path: &str) -> Option<String> {
     Some(rel.replace('/', "."))
 }
 
-/// Is this object file a table's definition.
-fn is_table(text: &str) -> bool {
-    text.trim_start().starts_with("CREATE TABLE")
+/// What an object file defines, from its first words: `table`, `view`, `materialized view`, or "" for anything else.
+fn kind_of(text: &str) -> &'static str {
+    let up = text.trim_start().to_ascii_uppercase();
+    let words = up.strip_prefix("CREATE ").unwrap_or_default().trim_start_matches("OR REPLACE ");
+    if words.starts_with("TABLE") {
+        "table"
+    } else if words.starts_with("MATERIALIZED VIEW") {
+        "materialized view"
+    } else if words.starts_with("VIEW") {
+        "view"
+    } else {
+        ""
+    }
 }
 
 /// A node's `/export`: each object file's path and text.
@@ -1509,9 +1608,9 @@ async fn exported(node: &Node) -> Result<BTreeMap<String, String>> {
 fn objects_diff(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> String {
     let paths: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).filter(|p| p.starts_with("objects/")).collect();
     let lines: Vec<String> = paths.into_iter().filter_map(|p| match (a.get(p), b.get(p)) {
-        (None, Some(_)) => Some(format!("- `+` {p}\n")),
-        (Some(_), None) => Some(format!("- `-` {p}\n")),
-        (Some(x), Some(y)) if x != y => Some(format!("- `~` {p}\n")),
+        (None, Some(_)) => Some(format!("- `+` {}\n", code(p))),
+        (Some(_), None) => Some(format!("- `-` {}\n", code(p))),
+        (Some(x), Some(y)) if x != y => Some(format!("- `~` {}\n", code(p))),
         _ => None,
     }).collect();
     if lines.is_empty() { "Objects: the same.\n\n".to_string() } else { format!("Objects:\n\n{}\n", lines.concat()) }
@@ -1541,28 +1640,174 @@ fn files_said(users: &BTreeMap<String, std::collections::BTreeSet<String>>) -> S
     if users.is_empty() {
         return "Files: none uses what changed.\n\n".to_string();
     }
-    let lines: String = users.iter().map(|(file, names)| format!("- `{file}` uses {}\n", names.iter().cloned().collect::<Vec<_>>().join(", "))).collect();
+    let lines: String = users.iter().map(|(file, names)| format!("- {} uses {}\n", code(file), names.iter().map(|n| code(n)).collect::<Vec<_>>().join(", "))).collect();
     format!("Files that use what changed:\n\n{lines}\n")
 }
 
-/// The rows each table has changed against `against`, as Markdown rows: inserted, changed, deleted, asked of
-/// `node` as `pondra.diff('{against}.t', '{mine}t')`. The first table `against` can't be read from there stops it.
-async fn row_diffs(node: &Node, against: &str, mine: &str, tables: &[String]) -> Result<Vec<String>> {
-    let mut rows = vec![];
-    for t in tables {
-        let sql = format!("SELECT _change_type AS c, count(*) AS n FROM pondra.diff('{against}.{t}', '{mine}{t}') GROUP BY 1");
-        let Value::Array(found) = node.sql(&sql).await? else { continue };
-        if !found.is_empty() {
-            let n = |c: &str| found.iter().filter(|r| r["c"] == c).map(|r| r["n"].as_u64().unwrap_or(0)).sum::<u64>();
-            rows.push(format!("| {t} | {} | {} | {} |\n", n("insert"), n("update_postimage"), n("delete")));
+/// A relation's edge in `pondra.depends`: a name, a reader of it, and the reader's kind (`view`, `materialized view`).
+type Edge = (String, String, String);
+
+/// Who reads what on `node`: each edge of `pondra.depends` but the writes and the targets (none on a node without the table).
+async fn reads(node: &Node) -> Vec<Edge> {
+    let Ok(Value::Array(found)) = node.sql("SELECT name, reader, reader_kind FROM pondra.depends WHERE name IS NOT NULL AND how NOT IN ('writes', 'target')").await else { return vec![] };
+    found.iter().filter_map(|r| Some((r["name"].as_str()?.to_string(), r["reader"].as_str()?.to_string(), r["reader_kind"].as_str()?.to_string()))).collect()
+}
+
+/// The tables the copy has no rows of: `pondra.databases`' `without_rows` (joined with ", "; none on a node without the column).
+async fn without_rows(node: &Node) -> Vec<String> {
+    let Ok(Value::Array(found)) = node.sql("SELECT without_rows FROM pondra.databases WHERE name = current_database()").await else { return vec![] };
+    found.first().and_then(|r| r["without_rows"].as_str()).map(|w| w.split(", ").map(String::from).collect::<Vec<String>>()).unwrap_or_default()
+}
+
+/// The names that read `from`, breadth first, each once, with its kind. `from` itself is never in the answer: a changed name that
+/// reads another changed one is followed, not listed. A cycle ends the walk.
+fn readers(edges: &[Edge], from: &[String]) -> Vec<(String, String)> {
+    let mut seen: std::collections::BTreeSet<String> = from.iter().cloned().collect();
+    let mut queue: std::collections::VecDeque<String> = from.iter().cloned().collect();
+    let mut out = vec![];
+    while let Some(name) = queue.pop_front() {
+        for (_, reader, kind) in edges.iter().filter(|(n, _, _)| *n == name) {
+            if seen.insert(reader.clone()) {
+                out.push((reader.clone(), kind.clone()));
+                queue.push_back(reader.clone());
+            }
         }
+    }
+    out
+}
+
+/// `diff`'s readers part: what reads a changed name, one line each (at most 50, then a count).
+fn reading_said(found: &[(String, String)]) -> String {
+    if found.is_empty() {
+        return String::new();
+    }
+    let mut lines: String = found.iter().take(50).map(|(name, kind)| format!("- {kind} {}\n", code(name))).collect();
+    if found.len() > 50 {
+        lines.push_str(&format!("- and {} more\n", found.len() - 50));
+    }
+    format!("What reads what changed:\n\n{lines}\n")
+}
+
+/// What `diff` compares, and what it leaves out, as `row_diffs` takes it: each table both sides have, and each view or materialized
+/// view both have whose definition changed (a plain view is flagged: it runs over the copy's tables). A table the copy has no rows of
+/// is left out, and so is each view that reads one (`readers`): it would read every row deleted. Those views come back with why.
+fn compared(b: &BTreeMap<String, String>, theirs: Option<&BTreeMap<String, String>>, without: &[String], edges: &[Edge]) -> (Vec<(String, bool)>, Vec<(String, String)>) {
+    let mut tables = vec![];
+    for (p, text) in b {
+        let Some(name) = table_of(p) else { continue };
+        let kind = kind_of(text);
+        let there = theirs.map(|a| a.get(p));
+        let include = match (kind, there) {
+            ("table", None) => true, // (their objects can't be read: every table here)
+            ("table", Some(Some(x))) => kind_of(x) == "table",
+            (k, Some(Some(x))) if k.ends_with("view") => kind_of(x) == k && x != text,
+            _ => false,
+        };
+        if include && !without.contains(&name) {
+            tables.push((name, kind == "view"));
+        }
+    }
+    let stuck: Vec<String> = readers(edges, without).into_iter().filter(|(_, k)| k.ends_with("view")).map(|(n, _)| n).collect();
+    let (mut kept, mut left) = (vec![], vec![]);
+    for (name, plain) in tables {
+        match stuck.contains(&name) {
+            true => left.push((name, "reads a table the copy has no rows of".to_string())),
+            false => kept.push((name, plain)),
+        }
+    }
+    (kept, left)
+}
+
+/// What `row_diffs` found: each table or view with changed rows as a Markdown row, how many it compared, and those it couldn't.
+#[derive(Default)]
+struct Rows {
+    lines: Vec<String>,
+    compared: usize,
+    failed: Vec<(String, String)>,
+}
+
+/// The rows each table or view has changed against `against`, asked of `node` as `pondra.diff('{against}.t', '{mine}t')`. A plain
+/// view (flagged) runs both definitions over the copy's tables (`data =>`): only the code moves its rows. One that can't be compared
+/// is named and the others go on; `stop` (the other side's objects couldn't be read) ends it at the first, with its error.
+async fn row_diffs(node: &Node, against: &str, mine: &str, copy: &str, tables: &[(String, bool)], stop: bool) -> Result<Rows> {
+    let mut rows = Rows::default();
+    for (t, plain) in tables {
+        let data = if *plain { format!(", data => {}", crate::objects::literal(copy)) } else { String::new() };
+        let sql = format!("SELECT _change_type AS c, count(*) AS n FROM pondra.diff({}, {}{data}) GROUP BY 1", crate::objects::literal(&format!("{against}.{t}")), crate::objects::literal(&format!("{mine}{t}")));
+        let found = match node.sql(&sql).await {
+            Ok(Value::Array(found)) => found,
+            Ok(_) => continue,
+            Err(e) if stop => return Err(e),
+            Err(e) => {
+                rows.failed.push((t.clone(), why(&e)));
+                continue;
+            }
+        };
+        rows.compared += 1;
+        if found.is_empty() {
+            continue;
+        }
+        let n = |c: &str| found.iter().filter(|r| r["c"] == c).map(|r| r["n"].as_u64().unwrap_or(0)).sum::<u64>();
+        rows.lines.push(format!("| {} | {} | {} | {} |\n", cell(t), n("insert"), n("update_postimage"), n("delete")));
     }
     Ok(rows)
 }
 
-/// `pondra diff`: what an environment changes against another. When the other can't be read from here, the
-/// objects are left out and the rows still come.
-async fn diff(at: &Where, against: Option<String>) -> Result<(String, bool)> {
+/// `diff`'s rows part: the table of what changed, a line for what is the same, then each table or view that isn't compared with why
+/// (`Not compared`, at most 20 then a count). Rows that can't be read from here at all (`rows` an error) are the one line.
+fn rows_said(against: &str, rows: Result<Rows>, without: &[String], left: &[(String, String)]) -> String {
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(e) => return format!("Rows: not compared from here ({}).\n", why(&e)),
+    };
+    let quiet = rows.failed.is_empty() && left.is_empty() && without.is_empty();
+    let mut out = String::new();
+    if !rows.lines.is_empty() {
+        out.push_str(&format!("Rows, against {} as it is now:\n\n| table | inserted | changed | deleted |\n|---|---:|---:|---:|\n{}\n", code(against), rows.lines.concat()));
+    } else if quiet {
+        out.push_str("Rows: the same in every table both have.\n");
+    } else if rows.compared > 0 {
+        out.push_str(&format!("Rows: the same in the {} compared.\n", rows.compared));
+    } else if let Some((_, reason)) = rows.failed.first() {
+        out.push_str(&format!("Rows: not compared from here ({reason}).\n"));
+    } else {
+        out.push_str("Rows: none compared.\n");
+    }
+    if !without.is_empty() {
+        let names: Vec<String> = without.iter().map(|t| code(t)).collect();
+        out.push_str(&format!("\nNot compared, as the copy has no rows of them: {}\n", names.join(", ")));
+    }
+    let all: Vec<&(String, String)> = rows.failed.iter().chain(left).collect();
+    if !all.is_empty() {
+        out.push('\n');
+    }
+    for (name, reason) in all.iter().take(20) {
+        out.push_str(&format!("- Not compared: {} ({reason})\n", code(name)));
+    }
+    if all.len() > 20 {
+        out.push_str(&format!("- and {} more\n", all.len() - 20));
+    }
+    out
+}
+
+/// `diff`'s files part: the workspace files that use what changed, on this node and, when it is reached, on the other side's.
+async fn files_part(mine: &Node, direct: &Option<Node>, changed: &[String]) -> String {
+    let users = match (file_users(mine, changed).await, direct) {
+        (Ok(mut u), Some(n)) => file_users(n, changed).await.map(|theirs| {
+            theirs.into_iter().for_each(|(f, names)| u.entry(f).or_default().extend(names));
+            u
+        }),
+        (users, _) => users,
+    };
+    match users {
+        Ok(users) => files_said(&users),
+        Err(e) => format!("Files: not compared from here ({}).\n\n", why(&e)),
+    }
+}
+
+/// `pondra diff`: what an environment changes against another: the objects, the files and the names that read what changed, and the
+/// rows (`compared`). When the other can't be read from here, the objects are left out and the rows still come.
+pub(crate) async fn diff(at: &Where, against: Option<String>) -> Result<(String, bool)> {
     let dir = Path::new(&at.project);
     let toml = read_toml(dir)?;
     let env = env_of(at, &toml, dir)?;
@@ -1579,39 +1824,27 @@ async fn diff(at: &Where, against: Option<String>) -> Result<(String, bool)> {
         (Some(n), _) => n.get(&format!("/export?database={}", database_of(&toml, &against))).await.and_then(|v| Ok(serde_json::from_value(v)?)),
         (None, n) => exported(n.as_ref().expect("against's own node, when not across")).await,
     };
-    let mut out = format!("{head}### {} against {}\n\n", database_of(&toml, &env), database_of(&toml, &against));
+    let (copy, other) = (database_of(&toml, &env), database_of(&toml, &against));
+    let mut out = format!("{head}### {} against {}\n\n", code(&copy), code(&other));
     match &theirs {
         Ok(a) => out.push_str(&objects_diff(a, &b)),
-        Err(e) => out.push_str(&format!("Objects: {against} can't be read from here ({}).\n\n", first_line(e))),
+        Err(e) => out.push_str(&format!("Objects: {} can't be read from here ({}).\n\n", code(&against), why(e))),
     }
-    // (the workspace files that use an object changed or dropped here: this database's, made with its base's files and
-    // their uses, and against's own when its node is reached)
+    // (the workspace files that use an object changed or dropped here, and the objects that read one: one walk of `pondra.depends`)
+    let edges = reads(&mine).await;
     let changed = theirs.as_ref().map(|a| changed_names(a, &b)).unwrap_or_default();
     if !changed.is_empty() {
-        let users = match (file_users(&mine, &changed).await, &direct) {
-            (Ok(mut u), Some(n)) => file_users(n, &changed).await.map(|theirs| {
-                theirs.into_iter().for_each(|(f, names)| u.entry(f).or_default().extend(names));
-                u
-            }),
-            (users, _) => users,
-        };
-        out.push_str(&match users {
-            Ok(users) => files_said(&users),
-            Err(e) => format!("Files: not compared from here ({}).\n\n", first_line(&e)),
-        });
+        out.push_str(&files_part(&mine, &direct, &changed).await);
+        out.push_str(&reading_said(&readers(&edges, &changed)));
     }
     drop(direct); // (against's own node, a lake's started for the command, stops before the rows are read through this one)
-    // (a table both sides define; when the other can't be read, every table here)
-    let tables: Vec<String> = b.iter().filter(|(p, t)| is_table(t) && theirs.as_ref().ok().is_none_or(|a| a.get(*p).is_some_and(|x| is_table(x)))).filter_map(|(p, _)| table_of(p)).collect();
+    let without = without_rows(&mine).await;
+    let (tables, left) = compared(&b, theirs.as_ref().ok(), &without, &edges);
     let rows = match &there {
-        Some(n) => row_diffs(n, &database_of(&toml, &against), &format!("{}.", database_of(&toml, &env)), &tables).await,
-        None => row_diffs(&mine, &against, "", &tables).await,
+        Some(n) => row_diffs(n, &other, &format!("{copy}."), &copy, &tables, theirs.is_err()).await,
+        None => row_diffs(&mine, &other, "", &copy, &tables, theirs.is_err()).await,
     };
-    out.push_str(&match rows {
-        Ok(rows) if rows.is_empty() => "Rows: the same in every table both have.\n".to_string(),
-        Ok(rows) => format!("Rows:\n\n| table | inserted | changed | deleted |\n|---|---:|---:|---:|\n{}", rows.concat()),
-        Err(e) => format!("Rows: not compared from here ({}).\n", first_line(&e)),
-    });
+    out.push_str(&rows_said(&other, rows, &without, &left));
     Ok((out, true))
 }
 
@@ -1641,7 +1874,42 @@ mod tests {
         assert_eq!(changed_names(&prod, &mine), ["sales.big", "sales.gone"], "changed and dropped; a new one no file of the base can use");
         assert_eq!(files_said(&BTreeMap::new()), "Files: none uses what changed.\n\n");
         let users = BTreeMap::from([("files/skills/big/SKILL.md".to_string(), ["sales.big".to_string(), "sales.gone".to_string()].into())]);
-        assert_eq!(files_said(&users), "Files that use what changed:\n\n- `files/skills/big/SKILL.md` uses sales.big, sales.gone\n\n");
+        assert_eq!(files_said(&users), "Files that use what changed:\n\n- `files/skills/big/SKILL.md` uses `sales.big`, `sales.gone`\n\n");
+    }
+
+    #[test]
+    fn a_name_is_code_whatever_it_holds() {
+        assert_eq!(code("sales.big"), "`sales.big`");
+        assert_eq!((code("a|b"), cell("a|b")), ("`a|b`".into(), "`a\\|b`".into()));
+        assert_eq!(code("a`b\nc"), "``a`b c``");
+        assert_eq!(code("`x`"), "`` `x` ``");
+        assert_eq!(code("@ana [x](y)"), "`@ana [x](y)`");
+        assert_eq!(code(""), "");
+    }
+
+    #[test]
+    fn what_an_object_file_defines_and_who_reads_what() {
+        assert_eq!(kind_of("CREATE TABLE sales.t (a int)"), "table");
+        assert_eq!(kind_of("CREATE OR REPLACE VIEW v AS SELECT 1"), "view");
+        assert_eq!(kind_of("create materialized view m as select 1"), "materialized view");
+        assert_eq!(kind_of("CREATE FUNCTION f()"), "");
+        let edges: Vec<Edge> = [("t", "v", "view"), ("v", "m", "materialized view"), ("m", "v", "view"), ("x", "y", "view")].map(|(a, b, k)| (a.to_string(), b.to_string(), k.to_string())).to_vec();
+        // breadth first, each once; the cycle through v ends; `t` itself is never listed
+        assert_eq!(readers(&edges, &["t".to_string()]), [("v".to_string(), "view".to_string()), ("m".to_string(), "materialized view".to_string())]);
+        assert!(readers(&edges, &["z".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn rows_are_compared_only_where_the_copy_has_them() {
+        let side = |v: &str| [("objects/hr/pay.sql", "CREATE TABLE hr.pay (id BIGINT)"), ("objects/hr/dept.sql", "CREATE TABLE hr.dept (id BIGINT)"), ("objects/hr/total.sql", &format!("CREATE VIEW hr.total AS SELECT {v} FROM hr.pay")), ("objects/hr/depts.sql", &format!("CREATE VIEW hr.depts AS SELECT {v} FROM hr.dept")), ("objects/hr/same.sql", "CREATE VIEW hr.same AS SELECT 1")]
+            .map(|(p, t)| (p.to_string(), t.to_string())).into_iter().collect::<BTreeMap<_, _>>();
+        let edges: Vec<Edge> = [("hr.pay", "hr.total"), ("hr.dept", "hr.depts")].map(|(a, b)| (a.to_string(), b.to_string(), "view".to_string())).to_vec();
+        let (kept, left) = compared(&side("1"), Some(&side("2")), &["hr.pay".to_string()], &edges);
+        // a table, and a view that changed, but not one that didn't; hr.pay came with no rows, so what reads it is named, not counted
+        assert_eq!(kept, [("hr.dept".to_string(), false), ("hr.depts".to_string(), true)]);
+        assert_eq!(left.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["hr.total"]);
+        // the other side can't be read: every table here that has its rows, and no view
+        assert_eq!(compared(&side("1"), None, &["hr.pay".to_string()], &edges).0, [("hr.dept".to_string(), false)]);
     }
 
     #[test]

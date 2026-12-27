@@ -1448,6 +1448,9 @@ def withheld_check(bin, work, port, root):
         for u in users:
             got = counts(u + "_b")
             checks[f"{u}'s branch has the rows of what {u} reads whole in prod, and no other: {got}"] = got == want[u]
+        named = dict(rows(prod, "SELECT name, without_rows FROM pondra.databases"))
+        checks["pondra.databases names the tables a branch has no rows of (`pondra diff` leaves them out): %s" % named] = \
+            named["ann_b"] == "hr.by_note, hr.pay, hr.people" and named["cat_b"] is None and named["wprod"] is None
         folder = lambda u: rows(prod, f"SELECT location FROM pondra.databases WHERE name = '{u}_b'")[0][0]
         for u in ["ann", "bob", "dan", "eve"]:
             leaked = marked(folder(u), "PAYMARK")

@@ -18,7 +18,7 @@ log or its summary, a click away from the pull request. A pull request whose app
      says who runs what, and ends well: the next run applies the approved plan. The workflow's
      later stages don't start while an earlier one waits.
    The workflow only calls them. N comes from the host's own variables when it isn't given (GitHub, GitLab).
-2. **One report, in Markdown**, made in one place and shown everywhere: printed, in GitHub's job summary, and as **one comment on the pull
+2. **One report, in Markdown**, made in one place, for GitHub's job summary and **one comment on the pull
    request, updated in place**. It has the result, each step of the plan with the seconds it took, the tests, the rows inserted, changed and
    deleted in each table and view, and what reads what changed. A failed apply has a report too, with what failed.
 3. **The comment is found by a hidden first line** with the project's name, among the comments a bot made, so two projects of one repository
@@ -29,7 +29,7 @@ log or its summary, a click away from the pull request. A pull request whose app
    copy's tables, so only the code moves its rows.
 5. **A step of an apply says how long it took** (`ms`, in the apply's record and answer).
 6. **A host is a small thing**: how its number and its run are named, and how a comment is put. GitHub's is through `gh`, which its runners
-   have. Another host has the report on standard output until it has an entry.
+   have. Another host has it all in the job's log until it has an entry.
 
 ## Security
 
