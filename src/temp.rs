@@ -974,7 +974,7 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
         return Ok(None);
     }
     let s = session.context(NO_SESSION)?;
-    entry(&stmt.table(), |m| crate::write::always_numbered(m, stmt)).transpose()?;
+    entry(&stmt.table(), |m| crate::write::always_numbered(m, || m.to_rules(), stmt)).transpose()?;
     Ok(Some(match stmt {
         Stmt::Insert(t, q) => insert(app, &s, t, None, q, files, &by.scope).await?,
         Stmt::InsertInto(t, names, q) => insert(app, &s, t, Some(names), q, files, &by.scope).await?,
