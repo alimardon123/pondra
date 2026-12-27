@@ -1975,6 +1975,32 @@ mod tests {
         wire.close();
     }
 
+    /// In a database whose names ignore case (`name_case.rs`, ADR-155), a COPY … FROM STDIN finds its table and columns in any
+    /// letters; and of two sessions that each make a table in a transaction, by two spellings of one name, the second is
+    /// refused at its COMMIT: the leader looks as it writes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn names_in_any_letters_hold_at_a_copy_and_at_a_commit() {
+        let mut wire = Wire::open().await;
+        wire.sql("ALTER DATABASE CURRENT SET (catalog_collation = 'case_insensitive')").await;
+        wire.sql("CREATE TABLE Orders (CustomerID INT, Total INT)").await;
+        wire.holds([
+            (vec![query("COPY orders (customerid, TOTAL) FROM STDIN"), data("1\t2\n"), DONE], "G, C COPY 1, Z I"),
+            (vec![query("COPY ORDERS (total, CustomerId) FROM STDIN CSV HEADER"), data("t,c\n4,3\n"), DONE], "G, C COPY 1, Z I"),
+            (vec![query("SELECT total FROM ORDERS ORDER BY customerid")], "T, D 2, D 4, C SELECT 2, Z I"),
+        ]).await;
+        let mut other = wire.beside("u").await;
+        wire.holds([(vec![query("BEGIN")], "C BEGIN, Z T"), (vec![query("CREATE TABLE Race (N INT)")], "C CREATE TABLE, Z T")]).await;
+        other.holds([(vec![query("BEGIN")], "C BEGIN, Z T"), (vec![query("CREATE TABLE race (n INT)")], "C CREATE TABLE, Z T")]).await;
+        assert_eq!(refused(&wire.ask(&[query("COMMIT")]).await), None);
+        assert_eq!(refused(&other.ask(&[query("COMMIT")]).await).as_deref(), Some("42P07"));
+        // (a name that the transaction itself frees is another's)
+        wire.sql("BEGIN; DROP TABLE Race; CREATE TABLE race (n INT); COMMIT").await;
+        assert_eq!(wire.sql("SELECT table_name FROM information_schema.tables WHERE lower(table_name) = 'race'").await, ["race"]);
+        other.close();
+        wire.close();
+    }
+
     /// A refused COPY … FROM STDIN says which line of its data was wrong, and which value, in its CONTEXT: each is Postgres
     /// 16's answer.
     #[cfg(unix)]

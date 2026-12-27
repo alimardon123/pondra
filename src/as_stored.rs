@@ -1203,6 +1203,7 @@ mod tests {
             ("customers", stored(&["public", "Customers"], &["CustomerID", "Name", "id", "Items"])),
             ("public.orders", stored(&["public", "Orders"], &["OrderID", "CustomerID", "Total"])),
             ("sales.orders", stored(&["sales", "Orders"], &["OrderID", "CustomerID", "Total"])),
+            ("other.orders", stored(&["other", "public", "Orders"], &["OrderID", "Total"])),
             ("x", stored(&["x"], &["Id", "N"])),
             ("y", stored(&["y"], &["ID", "M"])),
             ("lower", stored(&["lower"], &["p", "q"])),
@@ -1235,6 +1236,8 @@ mod tests {
             ("SELECT 1 FROM nope", "SELECT 1 FROM nope"),
             ("SELECT 1 FROM crm.Nope", r#"SELECT 1 FROM "Crm".nope"#),
             ("FROM orders", r#"FROM "Orders""#),
+            // (another database's `public`, by its two parts)
+            ("SELECT total FROM other.ORDERS", r#"SELECT "Total" FROM other."Orders""#),
             ("SELECT Total FROM (FROM orders) O", r#"SELECT "Total" FROM (FROM "Orders") o"#),
             ("SELECT * FROM Orders AS o", r#"SELECT * FROM "Orders" AS o"#),
             ("WITH Orders AS (SELECT * FROM orders) SELECT * FROM orders", r#"WITH orders AS (SELECT * FROM "Orders") SELECT * FROM orders"#),
@@ -1310,6 +1313,10 @@ mod tests {
             ("SELECT -Total AS TOTAL FROM Orders ORDER BY total + 1", r#"SELECT -"Total" AS "TOTAL" FROM "Orders" ORDER BY "Total" + 1"#),
             ("SELECT Total AS TOTAL FROM Orders ORDER BY total", r#"SELECT "Total" AS "TOTAL" FROM "Orders" ORDER BY "TOTAL""#),
             ("SELECT OrderID FROM Orders ORDER BY total", r#"SELECT "OrderID" FROM "Orders" ORDER BY "Total""#),
+            // of two aliases the exact one
+            (r#"SELECT p AS "Low", q AS "low" FROM lower ORDER BY "low""#, r#"SELECT p AS "Low", q AS "low" FROM lower ORDER BY "low""#),
+            // a union by name: the right side's names as the left's
+            ("SELECT Id, N FROM x UNION ALL BY NAME SELECT ID, M FROM y ORDER BY id, m", r#"SELECT "Id", "N" FROM x UNION ALL BY NAME SELECT * RENAME ("ID" AS "Id") FROM (SELECT "ID", "M" FROM y) AS r ORDER BY "Id", "M""#),
             // an item's own name inside an expression, where the FROM has none
             ("SELECT Total AS T, count(*) AS N FROM Orders GROUP BY t HAVING n > 1 ORDER BY t + 1", r#"SELECT "Total" AS "T", count(*) AS "N" FROM "Orders" GROUP BY "T" HAVING "N" > 1 ORDER BY "T" + 1"#),
             // a measure made of the others
@@ -1350,6 +1357,11 @@ mod tests {
             ("SELECT b.y.m FROM a.x JOIN b.y USING (id)", "0A000"),
             // two of a subquery's columns that differ by case alone
             ("SELECT id FROM (SELECT 1 AS id, 2 AS Id) AS q", "42702"),
+            // two aliases, and neither is the exact one
+            (r#"SELECT p AS "Low", q AS "low" FROM lower ORDER BY "LOW""#, "42702"),
+            // a relation whose columns nobody knows: a name that a query around it has too, and a join by all names
+            ("SELECT n FROM x WHERE n IN (SELECT N FROM read_csv('f.csv'))", "42702"),
+            ("SELECT * FROM x NATURAL JOIN read_csv('f.csv')", "0A000"),
             // two relations that one name names
             ("SELECT orders.total FROM public.orders, sales.orders", "42P09"),
             // a pipe operator, not written yet (rule 9)

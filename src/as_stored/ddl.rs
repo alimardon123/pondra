@@ -268,6 +268,11 @@ mod tests {
             ("CREATE TABLE MyLake.crm.Leads (Id INT)", r#"CREATE TABLE MyLake."Crm"."Leads" ("Id" INT)"#),
             ("CREATE SCHEMA crm", r#"CREATE SCHEMA "Crm""#),
             ("CREATE SCHEMA Hr", r#"CREATE SCHEMA "Hr""#),
+            // another table's columns and rules, beside its own, in whose scope its options and constraints are
+            (
+                "CREATE TABLE Later (LIKE orders INCLUDING ALL, Extra INT, CHECK (total > 0), UNIQUE (extra))",
+                r#"CREATE TABLE "Later" (like "Orders"(including, all), "Extra" INT, CHECK ("Total" > 0), UNIQUE ("Extra"))"#,
+            ),
             // a view: its columns, and its query's names under them
             (
                 "CREATE VIEW V (A, B) AS SELECT customerid, total FROM orders",
