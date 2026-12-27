@@ -129,11 +129,19 @@ impl Host for Asking {
         })
     }
 
-    async fn schemas(&self) -> Result<Option<Vec<String>>> { Ok(crate::name_case::in_use(&self.lake).await?.map(|here| here.schemas())) }
+    // (a stored text's unquoted names are lower-case ones whatever the setting says: made before it, they were read so; made since,
+    // the others were kept with their quotes)
+    async fn schemas(&self) -> Result<Option<Vec<String>>> {
+        if self.stored {
+            return Ok(None);
+        }
+        Ok(crate::name_case::in_use(&self.lake).await?.map(|here| here.schemas()))
+    }
 
     async fn stored(&self, name: &str) -> Option<Vec<String>> {
-        if crate::temp::columns_of(name).is_some() || crate::temp::views(name).iter().any(|(n, _)| n == name) {
-            return Some(vec![name.to_string()]); // (a session's own, which hides the lake's of its name)
+        if let Some(own) = crate::temp::in_any_letters(name) {
+            // (a session's own, which hides the lake's of its name)
+            return Some(if crate::temp::bare(name) == name { vec![own] } else { vec![crate::text::TEMP.to_string(), own] });
         }
         relation(&self.lake, name).await?; // (there is one)
         let (other, local) = crate::ddl::resolve(&self.lake, name).await.ok()?;

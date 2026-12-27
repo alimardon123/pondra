@@ -479,6 +479,7 @@ struct Lakes {
     activity: Vec<Vec<ScalarValue>>, // (`pg_stat_activity`'s rows: `activity`)
     rights: Rights, // (what `has_table_privilege` and its kin say)
     takes: Vec<(u32, u32)>, // (a default's oid, and that of a sequence it takes its numbers from: `pg_depend`)
+    any_case: bool, // (the database's names ignore case: `name_case`)
     row_types: std::sync::OnceLock<HashMap<u32, usize>>, // (each relation's place, by its row type's oid: made where one is named, `format_type`)
 }
 
@@ -1015,7 +1016,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
     let mut all_schemas: Vec<(u32, String)> = vec![(11, "pg_catalog".into()), (13_000, "information_schema".into())];
     all_schemas.extend(schemas.iter().map(|s| (schema_oid(s), s.clone())));
     all_schemas.push((schema_oid(TEMP), TEMP.into()));
-    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible, takes, row_types: Default::default(), members, code: scope.shows_code(), others: vec![], functions: Arc::default(), activity: vec![], rights })
+    Ok(Lakes { indexes, database, databases, user: user.into(), schemas: all_schemas, rels, sequences, types, routines, visible, takes, any_case: crate::name_case::any(lake).await?, row_types: Default::default(), members, code: scope.shows_code(), others: vec![], functions: Arc::default(), activity: vec![], rights })
 }
 
 /// The other databases (`Other`) a statement over `information_schema` lists beside `here`, the one whose rows `lakes` gives:
@@ -2228,22 +2229,32 @@ struct Named {
     l: Arc<Lakes>,
     shown: HashMap<u32, String>,          // (an oid's object, named as Postgres shows it)
     oids: HashMap<(String, String), u32>, // (by schema and name)
+    alike: HashMap<(String, String), u32>, // (… a relation's or a schema's in lower case, where names ignore case)
 }
 
 type NamedLater = Arc<std::sync::LazyLock<Named, Box<dyn FnOnce() -> Named + Send>>>;
 
 impl Named {
     fn of(l: Arc<Lakes>, kind: &'static str) -> Named {
-        let (mut shown, mut oids) = (HashMap::new(), HashMap::new());
+        let (mut shown, mut oids, mut alike) = (HashMap::new(), HashMap::new(), HashMap::new());
         let fam = if kind.starts_with("regproc") { Fam::Routine } else { Fam::Relation };
         for (oid, schema, name, args) in reg_objects(&l, kind) {
             shown.insert(oid, match schema.is_empty() {
                 true => crate::objects::ident(&name), // (a schema or a role, which is in none)
                 false => format!("{}{args}", l.visible.said(fam, &schema, &name)),
             });
+            if l.any_case && matches!(kind, "regclass" | "regnamespace") {
+                alike.insert((schema.to_lowercase(), name.to_lowercase()), oid);
+            }
             oids.insert((schema, name), oid);
         }
-        Named { kind, l, shown, oids }
+        Named { kind, l, shown, oids, alike }
+    }
+
+    /// The oid of what is called `name` in `schema` ("": it is in none).
+    fn called(&self, schema: &str, name: &str) -> Option<u32> {
+        let exact = self.oids.get(&(schema.to_string(), name.to_string()));
+        exact.or_else(|| if self.alike.is_empty() { None } else { self.alike.get(&(schema.to_lowercase(), name.to_lowercase())) }).copied()
     }
 
     /// The oid `text` names, as Postgres reads the type: a name (one with no schema, on the search path), an oid's digits, or
@@ -2262,7 +2273,7 @@ impl Named {
         // (`array_in(cstring,oid,integer)`: by its name, its arguments aside)
         let name = if self.kind.starts_with("regproc") { text.split('(').next().unwrap_or(text) } else { text };
         let (schema, name) = schema_and_name(&self.l, name)?;
-        let at = |schema: &str| self.oids.get(&(schema.to_string(), name.clone())).copied();
+        let at = |schema: &str| self.called(schema, &name);
         match schema {
             Some(s) => at(&s),
             None => std::iter::once("").chain(self.l.visible.schemas.iter().map(String::as_str)).find_map(at),
@@ -2509,7 +2520,7 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
                     (_, None) => oids[i].map(|oid| oid as u32),
                     ("table" | "column" | "sequence", Some(text)) => Some(relations.oid(text).ok_or_else(|| relations.refusal(text))?),
                     // (a schema's name as it is, never read as SQL: `has_schema_privilege(nspname, …)` of one named `Sales`)
-                    ("schema", Some(text)) => Some(*schemas.oids.get(&(String::new(), text.to_string())).ok_or_else(|| refused("3F000", format!("schema \"{text}\" does not exist")))?),
+                    ("schema", Some(text)) => Some(schemas.called("", text).ok_or_else(|| refused("3F000", format!("schema \"{text}\" does not exist")))?),
                     ("database", Some(text)) if !l.databases.iter().any(|d| d == text) => return Err(for_datafusion(coded("3D000", format!("database \"{text}\" does not exist")))),
                     (_, Some(_)) => Some(0), // (of a kind every one of which anyone may use)
                 };
@@ -2632,9 +2643,10 @@ fn typed_by(plan: &datafusion::logical_expr::LogicalPlan, i: usize) -> &Field {
 fn serial_sequence(l: &Lakes, relations: &Named, table: &str, column: &str) -> datafusion::error::Result<Option<String>> {
     let oid = relations.oid(table).ok_or_else(|| relations.refusal(table))?;
     let Some(rel) = l.rels.iter().find(|r| r.oid == oid && r.kind != 'v') else { return Ok(None) };
-    if !rel.columns.iter().any(|c| c.0 == column) {
+    let own = |exact: bool| rel.columns.iter().map(|c| c.0.as_str()).find(|c| if exact { *c == column } else { l.any_case && crate::as_stored::same(c, column) });
+    let Some(column) = own(true).or_else(|| own(false)) else {
         return Err(refused("42703", format!("column \"{column}\" of relation \"{}\" does not exist", rel.name)));
-    }
+    };
     let sequence = rel.identity.get(column).and_then(|id| l.sequences.iter().find(|q| q.lake_name == id.sequence));
     Ok(sequence.map(|q| crate::objects::name_sql(&format!("{}.{}", q.schema, q.name))))
 }
@@ -3544,7 +3556,7 @@ fn marked(e: &ast::Expr, kind: &str) -> Option<ast::Expr> { expr(&format!("pondr
 #[allow(clippy::type_complexity)]
 fn shapes() -> &'static (HashMap<&'static str, Vec<String>>, HashMap<&'static str, Vec<String>>, std::collections::HashSet<String>) {
     static SHAPES: std::sync::LazyLock<(HashMap<&'static str, Vec<String>>, HashMap<&'static str, Vec<String>>, std::collections::HashSet<String>)> = std::sync::LazyLock::new(|| {
-        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: Visible::new(vec![], std::iter::empty()), takes: vec![], row_types: Default::default(), members: vec![], code: false, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()) };
+        let empty = Lakes { database: String::new(), databases: vec![], user: String::new(), schemas: vec![], rels: vec![], sequences: vec![], types: vec![], routines: vec![], indexes: vec![], visible: Visible::new(vec![], std::iter::empty()), takes: vec![], any_case: false, row_types: Default::default(), members: vec![], code: false, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()) };
         let schemas = |made: Result<Vec<(&'static str, Arc<MemTable>)>>| made.unwrap_or_default().into_iter().map(|(n, t)| (n, datafusion::datasource::TableProvider::schema(t.as_ref()))).collect::<Vec<_>>();
         let names = |s: &[(&'static str, datafusion::arrow::datatypes::SchemaRef)]| s.iter().map(|(n, t)| (*n, t.fields().iter().map(|f| f.name().clone()).collect())).collect();
         let (pg, info) = (schemas(tables(&empty, &|_| true)), schemas(information_schema(&empty, &|_| true)));
@@ -4529,7 +4541,7 @@ mod tests {
             indexes: vec![], database: "lake".into(), databases: vec!["lake".into()], user: "u".into(),
             schemas: vec![(2200, "public".into()), (oid("n", "crm"), "crm".into())],
             rels: vec![rel("sales", 'r', 20000), rel("crm.customers", 'r', 2), rel("sales_by_region", 'v', 0), rel("mv", 'm', 4)],
-            sequences: vec![sequence], types: vec![], routines: vec![], visible: Visible::new(vec!["pg_catalog".into(), "public".into()], std::iter::empty()), takes: vec![], row_types: Default::default(), members: members_of(&users, "u", false), code: true, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()),
+            sequences: vec![sequence], types: vec![], routines: vec![], visible: Visible::new(vec!["pg_catalog".into(), "public".into()], std::iter::empty()), takes: vec![], any_case: false, row_types: Default::default(), members: members_of(&users, "u", false), code: true, others: vec![], functions: Arc::default(), activity: vec![], rights: Rights::of(crate::rights::Scope::nothing()),
         }
     }
 

@@ -129,6 +129,34 @@ pub(crate) async fn names(lake: &Lake) -> Result<Seen> {
 /// `names`; None where a statement run on `lake` reads them as Postgres does.
 pub(crate) async fn here(lake: &Lake) -> Result<Option<Seen>> { Ok(if any(lake).await? { Some(names(lake).await?) } else { None }) }
 
+/// `name`, a table's as a door is sent it, as the relation it finds is stored; as it is, where names are read as Postgres reads them.
+pub(crate) async fn as_stored(lake: &Lake, name: String) -> Result<String> {
+    if !any(lake).await? {
+        return Ok(name);
+    }
+    if let Some(own) = crate::temp::in_any_letters(&name) {
+        return Ok(own); // (the session's own, which hides the lake's of its name)
+    }
+    Ok(match crate::ddl::resolve(lake, &name).await {
+        Ok((None, local)) => local,
+        Ok((Some(_), local)) => format!("{}.{local}", name.split('.').next().unwrap_or_default()),
+        Err(_) => name,
+    })
+}
+
+/// The table or view of `lake` whose name is `name` in other letters, where its names ignore case; not one of `freed`, whose
+/// names the statement gives up.
+pub(crate) async fn alike_there(lake: &Lake, name: &str, freed: &[&str]) -> Result<Option<String>> {
+    let seen = if ignores(lake).await? { names(lake).await? } else { return Ok(None) };
+    Ok(seen.relation(name).filter(|there| *there != name && !freed.contains(there)).map(str::to_string))
+}
+
+/// The schema of `lake` whose name is `name` in other letters, where its names ignore case.
+pub(crate) async fn schema_alike_there(lake: &Lake, name: &str) -> Result<Option<String>> {
+    let seen = if ignores(lake).await? { names(lake).await? } else { return Ok(None) };
+    Ok(seen.schema(name).filter(|there| *there != name).map(str::to_string))
+}
+
 /// `here`, of the database the statement's session is in.
 pub(crate) async fn in_use(lake: &Lake) -> Result<Option<Seen>> {
     let used = used(lake);
@@ -136,15 +164,17 @@ pub(crate) async fn in_use(lake: &Lake) -> Result<Option<Seen>> {
 }
 
 /// `name`, which an UNDROP brings back, as the relation there is spells it, or else what is kept under `prefix` of a dropped one
-/// (`<prefix><name>/<when>`), the exact spelling first; as it is, where there is neither, or where names are read as Postgres reads them.
+/// (`<prefix><name>/<when>`), the exact spelling first, then the one dropped last; as it is, where there is neither, or where names
+/// are read as Postgres reads them.
 pub(crate) async fn undropped_as(lake: &Lake, prefix: &str, name: &str) -> Result<String> {
     let Some(here) = here(lake).await? else { return Ok(name.to_string()) };
     if let Some(there) = here.relation(name) {
         return Ok(there.to_string());
     }
     let kept = lake.cat.scan_raw(prefix, &crate::records::end(prefix)).await?;
-    let names = || kept.keys().filter_map(|k| k[prefix.len()..].rsplit_once('/')).map(|(n, _)| n);
-    Ok(names().find(|n| *n == name).or_else(|| names().filter(|n| crate::as_stored::same(n, name)).last()).unwrap_or(name).to_string())
+    let dropped = || kept.keys().filter_map(|k| k[prefix.len()..].rsplit_once('/'));
+    let last = || dropped().filter(|(n, _)| crate::as_stored::same(n, name)).max_by_key(|(_, when)| *when);
+    Ok(dropped().find(|(n, _)| *n == name).or_else(last).map_or(name, |(n, _)| n).to_string())
 }
 
 /// Whether the lake's names ignore case, and the names its catalog tells: where they do, or are `asked` for all the same.

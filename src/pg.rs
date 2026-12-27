@@ -1434,8 +1434,11 @@ impl Backend {
     async fn copy_begun<C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send>(&self, client: &mut C, c: Copy) -> PgWireResult<(Copy, usize, Option<String>)> {
         crate::write::parse(&format!("INSERT INTO {} SELECT 1", c.table)).ok_or_else(|| self.err()(anyhow::anyhow!("COPY: no table {}", c.table)))?; // (a name SQL takes)
         let placed = crate::path::table(&self.app.lake, &c.table, &self.scope()).await.map_err(self.err())?; // (as the session's path places it: an agent's `t` is its branch's, step 6 piece 6d-2)
-        let placed = crate::text::object_of(&placed); // (by its name, not as SQL writes it: `"Vv"` is Vv, `"public"."vv"` is public.vv)
+        // (by its name, not as SQL writes it: `"Vv"` is Vv, `"public"."vv"` is public.vv; and as it is stored, where names ignore case)
+        let placed = crate::name_case::as_stored(&self.app.lake, crate::text::object_of(&placed)).await.map_err(self.err())?;
+        let any_case = crate::name_case::any(&self.app.lake).await.map_err(self.err())?;
         if let Ok(rules) = crate::temp::rules_of(&placed) {
+            let c = c.spelt(&rules, any_case);
             // (this session's temporary table shadows a lake's of the name, and takes a COPY as it takes an INSERT: with no right
             // asked, at once in a transaction too)
             crate::txn::gate(&self.app.lake, &format!("COPY {} FROM STDIN", c.table)).map_err(self.err())?;
@@ -1465,6 +1468,7 @@ impl Backend {
                 let _ = client.feed(PgWireBackendMessage::NoticeResponse(graded(ErrorInfo::new("NOTICE".into(), "00000".into(), note.into())))).await; // (written with CopyInResponse: `told`)
             }
             let writer = copy_writer(&self.app, self.who(), &placed, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
+            let c = c.spelt(writer.rules(), any_case);
             let n = c.fills(&placed, writer.rules(), &self.scope()).map_err(self.err())?.len();
             return Ok((Copy { table: placed, ..c }, n, None));
         }
@@ -1489,6 +1493,7 @@ impl Backend {
         // (the caller's rights first, as every row door asks them (`writer::may`), and again for each chunk (`load`): a
         // keyed table's rows replace their keys', UPDATE too; a `_deleted` column named may delete them: S11)
         let writer = copy_writer(&self.app, self.who(), &table, deletes(&c)).await.map_err(|r| self.err()(r.into()))?;
+        let c = c.spelt(writer.rules(), any_case);
         let n = c.fills(&table, writer.rules(), &self.scope()).map_err(self.err())?.len();
         Ok((Copy { table, ..c }, n, kept))
     }
@@ -2541,6 +2546,18 @@ impl Copy {
             [Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_)] => Err(crate::codes::coded("0A000", "COPY (INSERT, UPDATE, DELETE or MERGE … RETURNING …) TO STDOUT isn't taken: use the statement itself, whose RETURNING gives the same rows")),
             _ => Err(crate::codes::coded("42601", "syntax error: COPY (…) TO STDOUT takes a query, SELECT, WITH, VALUES or TABLE")),
         }
+    }
+
+    /// It with each column it names as the table has it, in a database whose names ignore case.
+    fn spelt(mut self, rules: &crate::rules::Table, any_case: bool) -> Copy {
+        if any_case {
+            for name in self.columns.iter_mut().chain(self.lines.named()) {
+                if let Some(stored) = rules.order.iter().find(|c| crate::as_stored::same(c, name)) {
+                    *name = stored.clone();
+                }
+            }
+        }
+        self
     }
 
     /// The columns of `table` that a COPY FROM's fields fill, in order: its column list's, checked as an INSERT's are, or

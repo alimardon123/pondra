@@ -1984,7 +1984,7 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
                     false => Err(crate::write::already(&name)),
                 };
             }
-            let Some((name, meta, out)) = crate::write::entry_for(lake, &name, &spec, dropped).await? else { return Ok(None) };
+            let Some((name, meta, out)) = crate::write::entry_for(lake, &name, &spec, if dropped { &[&name] } else { &[] }).await? else { return Ok(None) };
             with_own(|t| t.kept.made.push(Made { name, spec, meta: Arc::new(meta) }))?.context(NO_SESSION)?;
             Ok(Some(out))
         }
@@ -2617,7 +2617,7 @@ async fn rename_kept(app: &crate::app::App, name: &str, to: &str, binding: Optio
         None => crate::ddl::taken(lake, &to).await?,
     };
     ensure!(!taken, "{to} exists already");
-    crate::ddl::unclaimed(lake, &to).await?;
+    crate::ddl::unclaimed_but(lake, &to, &[&name]).await?;
     if meta.is_some() {
         crate::ddl::renamable(lake, &name).await?; // (met again at COMMIT, `write_changes`)
         if let Err(e) = crate::ddl::renamed_alone(lake, &name).await {
@@ -7308,13 +7308,13 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
             None => return Err(dropped_meanwhile(&d.name)),
         }
     }
-    let dropping = |name: &str| drops.iter().any(|d| d.name == name);
     // The tables it renamed (step 10, T3c), next: each still the table its RENAME read and its new name free but for the tables
     // this commit drops or renames (40001 otherwise), its checks met again, and its rows into files and held there, as
     // `ddl::rename` does; their entries move in the commit below, where a key one rename deletes and another puts is put
     // (`a → b, b → a`), and so may a table it made under a name one frees. A staged CREATE TABLE's table is one of them, renamed
     // from its hidden name (T8: `made_as`).
-    let freed = |name: &str| dropping(name) || c.renamed.iter().any(|r| r.from == name);
+    let leaving: Vec<&str> = drops.iter().map(|d| d.name.as_str()).chain(c.renamed.iter().map(|r| r.from.as_str())).collect();
+    let freed = |name: &str| leaving.contains(&name);
     let mut held = vec![];
     for r in &c.renamed {
         if !lake.cat.get::<TableMeta>(&table_key(&r.from)).await?.is_some_and(|m| r.read.is(&r.from, &m)) {
@@ -7328,7 +7328,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
                 false => renamed_away(&r.from, &r.to),
             });
         }
-        crate::ddl::unclaimed(lake, &r.to).await?;
+        crate::ddl::unclaimed_but(lake, &r.to, &leaving).await?;
         crate::ddl::renamable(lake, &r.from).await?;
         crate::ddl::renamed_alone(lake, &r.from).await?;
         held.push(crate::ddl::still(lake, &[r.from.clone(), crate::sys::deleted(&r.from)]).await?);
@@ -7358,7 +7358,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
             }
         }
         // (boxed, as below: `table_def`'s future would otherwise be carried by every statement's, which may commit)
-        match Box::pin(crate::write::entry_for(lake, name, spec, freed(name))).await? {
+        match Box::pin(crate::write::entry_for(lake, name, spec, &leaving)).await? {
             Some((name, meta, _)) => {
                 // (two new tables of one commit never share a folder: each chose its own as if it were the only new one)
                 if defined.iter().any(|(n, m)| m.folder(n) == meta.folder(&name)) {

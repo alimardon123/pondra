@@ -222,6 +222,9 @@ impl Lines {
         [("FORCE_QUOTE", &self.force_quote[..]), ("FORCE_NOT_NULL", &self.force_not_null[..]), ("FORCE_NULL", &self.force_null[..])]
     }
 
+    /// The columns a COPY FROM's options name.
+    pub(crate) fn named(&mut self) -> impl Iterator<Item = &mut String> { self.force_not_null.iter_mut().chain(&mut self.force_null) }
+
     /// Refuses a column that FORCE_QUOTE, FORCE_NOT_NULL or FORCE_NULL names and `table`, of the columns `all`, hasn't (42703,
     /// as a column list's: `rules::rows::named`), or a COPY's query where it is None.
     pub(crate) fn known(&self, table: Option<&str>, all: &[String], scope: &crate::rights::Scope) -> anyhow::Result<()> {

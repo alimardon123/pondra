@@ -39,6 +39,9 @@ pub(crate) struct Known {
     pub rules: HashMap<String, Vec<String>>,
     /// Every schema, as stored: a new table's schema is one of them.
     pub schemas: Vec<String>,
+    /// The columns of what the walk can't tell them of (a file's, a table function's, a PIVOT's, a view's that no trace reads), by
+    /// its text: asked of the planner where a name needs them (`Names::told`); None where it can't tell either.
+    pub told: HashMap<String, Option<Vec<String>>>,
 }
 
 impl Known {
@@ -65,10 +68,14 @@ struct Rel {
     shared: Vec<String>,
     /// The table's names before a join put it in a subquery (`spell_as`), which has the last of them alone.
     was: Vec<String>,
+    /// It is a select's own answer, or its measures, beside its FROM: no query of its own around the names it is asked for.
+    answer: bool,
 }
 
 impl Rel {
-    fn new(names: Vec<String>, columns: Option<Vec<String>>) -> Rel { Rel { names, columns, more: false, shared: vec![], was: vec![] } }
+    fn new(names: Vec<String>, columns: Option<Vec<String>>) -> Rel { Rel { names, columns, more: false, shared: vec![], was: vec![], answer: false } }
+
+    fn answer(columns: Vec<String>) -> Rel { Rel { answer: true, ..Rel::new(vec![], Some(columns)) } }
 }
 
 /// What a name is, among the columns of one scope's relations.
@@ -81,6 +88,8 @@ enum Found {
     As(String),
     /// Two spellings the planner can't tell apart.
     Two,
+    /// A column of a query around this one, by its name, or of one here whose columns aren't known: that relation's name.
+    Either(String),
 }
 
 /// The front's step in such a database (`Facts::any_case`), before any pass that reads a name of the statement's own; and once
@@ -121,14 +130,27 @@ pub(crate) async fn query<H: crate::front::Host + ?Sized>(host: &H, sql: String)
 /// them.
 async fn asked<H: crate::front::Host + ?Sized>(host: &H, walk: impl Fn(&mut Names) + Send) -> Result<Option<Known>> {
     let Some(schemas) = host.schemas().await? else { return Ok(None) };
-    let mut known = Known { relations: HashMap::new(), rules: HashMap::new(), schemas };
+    let mut known = Known { relations: HashMap::new(), rules: HashMap::new(), schemas, told: HashMap::new() };
     let mut names = Names::over(&known);
     walk(&mut names);
-    let (unknown, unruled) = (names.unknown, names.unruled);
+    let (unknown, unruled, untold) = (names.unknown, names.unruled, !names.untold.is_empty());
     known.learn(host, unknown).await;
     for table in unruled {
         let rules = host.rules(&table).await;
         known.rules.insert(table, rules);
+    }
+    if untold || known.relations.values().any(|r| r.columns.is_none()) {
+        // (once more, with what the catalog told: does a name need the columns that only the planner knows? What is asked here,
+        // a star over one item, needs none, so it asks nothing in its turn)
+        let mut names = Names::over(&known);
+        walk(&mut names);
+        let asked = if names.unsure { names.untold } else { vec![] };
+        for item in asked {
+            if !known.told.contains_key(&item) {
+                let frame = host.ask(&format!("SELECT * FROM {item} LIMIT 0")).await.ok();
+                known.told.insert(item, frame.map(|f| f.schema().fields().iter().map(|f| f.name().clone()).collect()));
+            }
+        }
     }
     Ok(Some(known))
 }
@@ -200,10 +222,13 @@ struct Names<'k> {
     /// The relations it met that `known` hasn't, and the tables whose constraints it hasn't.
     unknown: Vec<String>,
     unruled: Vec<String>,
+    /// The items of a FROM whose columns it can't tell (`Known::told`), and whether a name needed one's.
+    untold: Vec<String>,
+    unsure: bool,
 }
 
 impl<'k> Names<'k> {
-    fn over(known: &'k Known) -> Self { Names { known, state: State { ctes: vec![], scopes: vec![] }, changed: false, refused: None, unknown: vec![], unruled: vec![] } }
+    fn over(known: &'k Known) -> Self { Names { known, state: State { ctes: vec![], scopes: vec![] }, changed: false, refused: None, unknown: vec![], unruled: vec![], untold: vec![], unsure: false } }
 
     /// A statement's names. What it answers, where that is known: a query's columns, a write's RETURNING.
     fn statement(&mut self, stmt: &mut Statement) -> Option<Vec<Col>> {
@@ -297,6 +322,14 @@ impl<'k> Names<'k> {
         Rel::new(alias.iter().map(|a| a.name.value.clone()).collect(), under(cols, alias.as_ref()))
     }
 
+    /// `rel`, one of whose columns only the planner knows, with all it has: `item`'s, as written; else what is known, and more.
+    fn whole(&mut self, rel: Rel, item: String) -> Rel {
+        match self.told(item) {
+            Some(columns) => Rel { columns: Some(columns), ..rel },
+            None => Rel { more: true, ..rel },
+        }
+    }
+
     /// Runs `walk` with `shown` in scope, innermost.
     fn in_scope<T>(&mut self, shown: &[Rel], walk: impl FnOnce(&mut Self) -> T) -> T {
         self.state.scopes.push(shown.to_vec());
@@ -331,15 +364,32 @@ impl<'k> Names<'k> {
     /// Notes a refusal; the first one is the one reported.
     fn refuse(&mut self, why: anyhow::Error) { self.refused.get_or_insert(why); }
 
-    /// What the bare name `name` is among the scopes around the walk's place, innermost first.
-    fn find(&self, name: &Ident) -> Found {
-        for rels in self.state.scopes.iter().rev() {
-            match one(rels, name) {
-                Found::No => {}
-                found => return found,
+    /// The columns the planner tells of `item`, a FROM's item as text; noted where it wasn't asked yet.
+    fn told(&mut self, item: String) -> Option<Vec<String>> {
+        match self.known.told.get(&item) {
+            Some(columns) => columns.clone(),
+            None => {
+                self.untold.push(item);
+                None
             }
         }
-        Found::No
+    }
+
+    /// What the bare name `name` is among the scopes around the walk's place, innermost first.
+    fn find(&self, name: &Ident) -> Found {
+        let mut unsure: Option<&[Rel]> = None;
+        for rels in self.state.scopes.iter().rev() {
+            match (one(rels, name), unsure) {
+                (Found::No, _) => {}
+                // (`f(…) AS K`: a function's one column has its alias's name)
+                (Found::Unsure, None) if rels.iter().any(|r| r.columns.is_none() && r.names.last().is_some_and(|n| same(n, &name.value))) => return Found::Unsure,
+                (Found::Unsure, _) => unsure = unsure.or(Some(rels)),
+                (found, None) => return found,
+                (found, Some(_)) if rels.iter().any(|r| r.answer) => return found,
+                (_, Some(here)) => return Found::Either(here.iter().find(|r| r.columns.is_none() || r.more).and_then(|r| r.names.last().cloned()).unwrap_or_default()),
+            }
+        }
+        if unsure.is_some() { Found::Unsure } else { Found::No }
     }
 
     /// Writes a bare name as the column it is (rule 2), or else as the relation it names (`to_json(O)`).
@@ -350,9 +400,13 @@ impl<'k> Names<'k> {
         match self.find(i) {
             Found::As(stored) => self.put(i, &stored),
             Found::Two => self.refuse(ambiguous(&i.value)),
-            // (`f(…) AS K`: a function's one column has its alias's name)
+            Found::Either(of) => {
+                self.unsure = true;
+                self.refuse(either(&i.value, &of));
+            }
             found => {
                 let told = matches!(found, Found::No);
+                self.unsure |= !told;
                 let named = |r: &&Rel| (told || r.columns.is_none()) && r.names.last().is_some_and(|n| same(n, &i.value));
                 match self.state.scopes.iter().rev().flatten().find(named).and_then(|r| r.names.last().cloned()) {
                     Some(stored) => self.put(i, &stored),
@@ -384,7 +438,10 @@ impl<'k> Names<'k> {
                             let why = ambiguous(&c.value);
                             self.refuse(why);
                         }
-                        _ => self.fold(c),
+                        found => {
+                            self.unsure |= matches!(found, Found::Unsure);
+                            self.fold(c);
+                        }
                     }
                 }
                 return parts.iter_mut().skip(n + 1).for_each(|p| self.fold(p));
@@ -406,22 +463,29 @@ impl<'k> Names<'k> {
             return self.answered_key(inner, answer);
         }
         if let Expr::Identifier(i) = key {
-            if let Some(stored) = answer.iter().flatten().find(|n| same(n, &i.value)).cloned() {
-                self.put(i, &stored);
+            if self.answered(i, answer) {
                 return;
             }
         }
         self.reads(key);
     }
 
+    /// Writes a bare name that the query's answer has as that column. Whether it has.
+    fn answered(&mut self, i: &mut Ident, answer: &Option<Vec<String>>) -> bool {
+        let Some(columns) = answer else { return false };
+        match one(&[Rel::answer(columns.clone())], i) {
+            Found::As(stored) => self.put(i, &stored),
+            Found::Two => self.refuse(ambiguous(&i.value)),
+            _ => return false,
+        }
+        true
+    }
+
     /// A GROUP BY key: a bare name is the FROM's column first, and the answer's only where the FROM has none.
     fn group_key(&mut self, key: &mut Expr, answer: &Option<Vec<String>>) {
         if let Expr::Identifier(i) = key {
-            if matches!(self.find(i), Found::No) {
-                if let Some(stored) = answer.iter().flatten().find(|n| same(n, &i.value)).cloned() {
-                    self.put(i, &stored);
-                    return;
-                }
+            if matches!(self.find(i), Found::No) && self.answered(i, answer) {
+                return;
             }
         }
         self.reads(key);
@@ -497,7 +561,10 @@ impl<'k> Names<'k> {
                 let why = ambiguous(&i.value);
                 self.refuse(why);
             }
-            _ => self.fold(i),
+            found => {
+                self.unsure |= matches!(found, Found::Unsure);
+                self.fold(i);
+            }
         }
     }
 
@@ -551,12 +618,18 @@ impl<'k> Names<'k> {
             }
             return (written, None);
         };
-        let n = parts.len().min(k.parts.len());
-        let (from, at) = (parts.len() - n, k.parts.len() - n);
-        for (p, stored) in parts[from..].iter_mut().zip(&k.parts[at..]) {
+        // (`other.orders`, of another database's `public`: its own two parts)
+        let known = match &k.parts[..] {
+            [database, _, table] if parts.len() == 2 => vec![database.clone(), table.clone()],
+            all => all.to_vec(),
+        };
+        let n = parts.len().min(known.len());
+        let (from, at) = (parts.len() - n, known.len() - n);
+        for (p, stored) in parts[from..].iter_mut().zip(&known[at..]) {
             self.put(&mut **p, stored);
         }
-        (k.parts.clone(), k.columns.clone())
+        let columns = k.columns.clone().or_else(|| self.told(k.parts.iter().map(|p| crate::text::quoted(p)).collect::<Vec<_>>().join(".")));
+        (known, columns)
     }
 
     /// A name that is no stored one's, a function's or a session's own table's.
@@ -592,8 +665,12 @@ impl<'k> Names<'k> {
                     self.put(i, &a);
                     apart.push((b, a));
                 }
-                (Found::As(a), _) | (_, Found::As(a)) => self.put(i, &a),
-                _ => {}
+                (a, b) => {
+                    self.unsure |= matches!(a, Found::Unsure) || matches!(b, Found::Unsure);
+                    if let (Found::As(a), _) | (_, Found::As(a)) = (a, b) {
+                        self.put(i, &a);
+                    }
+                }
             }
             shared.push(ident(i));
         }
@@ -603,6 +680,12 @@ impl<'k> Names<'k> {
     /// `using`, of the columns a NATURAL join shares.
     fn natural(&mut self, left: &[Rel], right: &[Rel]) -> (Vec<String>, Vec<(String, String)>) {
         let (mut shared, mut apart) = (vec![], vec![]);
+        if let Some(r) = left.iter().chain(right).find(|r| r.columns.is_none() || r.more) {
+            // (the planner would pair the columns spelled alike, and pass over the others)
+            self.unsure = true;
+            let of = r.names.last().map_or_else(String::new, |n| format!(" of {n}"));
+            self.refuse(crate::codes::coded("0A000", format!("a NATURAL JOIN whose columns{of} aren't known here: use USING (…), which names them")));
+        }
         for a in columns(left).into_iter().flatten() {
             match one(right, &Ident::with_quote('"', &a)) {
                 Found::As(b) => {
@@ -612,7 +695,7 @@ impl<'k> Names<'k> {
                     shared.push(a);
                 }
                 Found::Two => self.refuse(ambiguous(&a)),
-                Found::No | Found::Unsure => {}
+                _ => {}
             }
         }
         (shared, apart)
@@ -663,6 +746,42 @@ impl Scopes for Names<'_> {
 
     fn answer(&self, cols: &Option<Vec<Col>>) -> Rel { Rel::new(vec![], cols.clone().map(names_of)) }
 
+    /// BY NAME pairs the columns of the two sides whose names are one but for their case: the right side's take the left's spelling.
+    fn united(&mut self, right: &mut SetExpr, by_name: bool, first: Option<Vec<Col>>, then: Option<Vec<Col>>) -> Option<Vec<Col>> {
+        if !by_name {
+            return first;
+        }
+        let (Some(mut cols), Some(then)) = (first, then) else {
+            self.unsure = true;
+            return None;
+        };
+        let of_first = |c: &str| cols.iter().map(|(a, _)| a).find(|a| *a == c).or_else(|| cols.iter().map(|(a, _)| a).find(|a| same(a, c))).cloned();
+        let (mut apart, mut more) = (vec![], vec![]);
+        for (c, t) in then {
+            match of_first(&c) {
+                Some(a) if a != c => apart.push(format!("{} AS {}", crate::text::quoted(&c), crate::text::quoted(&a))),
+                Some(_) => {}
+                None => more.push((c, t)),
+            }
+        }
+        if !apart.is_empty() {
+            match crate::parsed::query(&format!("SELECT * RENAME ({}) FROM (SELECT 1) AS r", apart.join(", "))) {
+                Ok(mut q) => {
+                    if let SetExpr::Select(s) = &mut *q.body {
+                        if let TableFactor::Derived { subquery, .. } = &mut s.from[0].relation {
+                            std::mem::swap(&mut *subquery.body, right);
+                        }
+                    }
+                    *right = *q.body;
+                    self.changed = true;
+                }
+                Err(e) => self.refuse(e.into()),
+            }
+        }
+        cols.extend(more);
+        Some(cols)
+    }
+
     fn changed(&mut self) { self.changed = true; }
 
     fn write(&mut self, s: &mut Statement) -> Option<Vec<Col>> { self.statement(s) }
@@ -694,7 +813,7 @@ impl Scopes for Names<'_> {
         let own = self.state.scopes.len() - 1;
         let measures = measures(&items);
         if let Some(cols) = &measures {
-            self.state.scopes.insert(own, vec![Rel::new(vec![], Some(cols.clone()))]);
+            self.state.scopes.insert(own, vec![Rel::answer(cols.clone())]);
         }
         for item in &mut items {
             self.item(item, &shown);
@@ -720,7 +839,7 @@ impl Scopes for Names<'_> {
         self.reads(&mut wanted);
         // (a name the FROM hasn't may be the answer's: `HAVING n > 1`, `QUALIFY rn = 1`, `ORDER BY q + 0`)
         if let Some(cols) = &answer {
-            self.state.scopes.insert(own, vec![Rel::new(vec![], Some(cols.clone()))]);
+            self.state.scopes.insert(own, vec![Rel::answer(cols.clone())]);
         }
         order.iter_mut().for_each(|o| self.answered_key(&mut o.expr, &answer));
         self.reads(s);
@@ -730,6 +849,11 @@ impl Scopes for Names<'_> {
     }
 
     fn table(&mut self, f: &mut TableFactor, before: &[Rel]) -> Vec<Rel> {
+        // (as written: what the planner is asked for the columns of, where a name needs them)
+        let written = match f {
+            TableFactor::Table { args: None, .. } => String::new(),
+            other => crate::text::print(&*other),
+        };
         match f {
             TableFactor::Table { name, alias, args: None, .. } => {
                 if let Some(a) = alias.as_mut() {
@@ -746,7 +870,7 @@ impl Scopes for Names<'_> {
             TableFactor::Table { name, alias, args: Some(args), .. } if ["pondra_at", "changes"].iter().any(|f| object(name).eq_ignore_ascii_case(f)) => {
                 self.folded(name);
                 let feed = object(name) == "changes";
-                let (names, cols) = match of_table(args) {
+                let (names, mut cols) = match of_table(args) {
                     Some(Expr::Subquery(q)) => (vec![], Scopes::query(self, q).map(names_of)),
                     Some(of) => self.given(of),
                     None => (vec![], None),
@@ -755,7 +879,15 @@ impl Scopes for Names<'_> {
                     self.named(a);
                 }
                 let names = alias.as_ref().map_or(names, |a| vec![a.name.value.clone()]);
-                vec![Rel { more: feed, ..Rel::new(names, under(cols, alias.as_ref())) }]
+                // (the feed's rows have the table's columns now, its system columns and the feed's own; an older version's may be others)
+                cols = match feed {
+                    true => cols.map(|c| c.into_iter().chain(crate::text::NAMES.map(String::from)).chain(["_change_type".to_string(), crate::text::CHANGED_BY.to_string()]).collect()),
+                    false => None,
+                };
+                vec![match under(cols, alias.as_ref()) {
+                    Some(cols) => Rel::new(names, Some(cols)),
+                    None => Rel::new(names, self.told(written)),
+                }]
             }
             TableFactor::Pivot { table, aggregate_functions, value_column, value_source, default_on_null, alias } => {
                 let of = Scopes::factor(self, table, before);
@@ -765,7 +897,9 @@ impl Scopes for Names<'_> {
                     s.reads(value_source);
                     s.reads(default_on_null);
                 });
-                vec![Rel { more: true, ..self.made_of(alias, columns(&of)) }]
+                // (its values' columns are what the rows hold)
+                let shown = self.made_of(alias, columns(&of));
+                vec![self.whole(shown, written)]
             }
             TableFactor::Unpivot { table, value, name, columns: read, alias, .. } => {
                 let of = Scopes::factor(self, table, before);
@@ -776,8 +910,10 @@ impl Scopes for Names<'_> {
                 self.spelt(name);
                 let gone: Vec<String> = read.iter().filter_map(|e| if let Expr::Identifier(i) = &e.expr { Some(ident(i)) } else { None }).collect();
                 let made = [Some(ident(name)), if let Expr::Identifier(i) = value { Some(ident(i)) } else { None }];
+                let plain = gone.len() == read.len() && made.iter().all(Option::is_some);
                 let cols = columns(&of).map(|c| c.into_iter().filter(|c| !gone.contains(c)).chain(made.into_iter().flatten()).collect());
-                vec![Rel { more: true, ..self.made_of(alias, cols) }]
+                let shown = self.made_of(alias, cols);
+                vec![if plain { shown } else { self.whole(shown, written) }]
             }
             TableFactor::MatchRecognize { table, partition_by, order_by, measures, rows_per_match, pattern, symbols, alias, .. } => {
                 let of = Scopes::factor(self, table, before);
@@ -802,15 +938,20 @@ impl Scopes for Names<'_> {
                 });
                 let made: Vec<String> = measures.iter_mut().map(|m| self.spelt(&mut m.alias)).collect();
                 // (a match's one row has its partition's columns alone beside the measures)
-                let kept = match rows_per_match {
-                    Some(RowsPerMatch::AllRows(_)) => columns(&of),
-                    _ => Some(partition_by.iter().filter_map(|e| crate::text::column_of(e)).map(ident).collect()),
+                let parts: Vec<String> = partition_by.iter().filter_map(|e| crate::text::column_of(e)).map(ident).collect();
+                let (kept, plain) = match rows_per_match {
+                    Some(RowsPerMatch::AllRows(_)) => (columns(&of), true),
+                    _ => (Some(parts.clone()), parts.len() == partition_by.len()),
                 };
-                vec![Rel { more: true, ..self.made_of(alias, kept.map(|c| [c, made].concat())) }]
+                let shown = self.made_of(alias, kept.map(|c| [c, made].concat()));
+                vec![if plain { shown } else { self.whole(shown, written) }]
             }
             other => {
+                let mut sets = matches!(other, TableFactor::UNNEST { .. });
                 if let TableFactor::Table { name, .. } | TableFactor::Function { name, .. } = other {
                     self.folded(name);
+                    let name = object(name);
+                    sets = SETS.contains(&name.as_str()) || crate::pg_json_sets::is_set_name(&name);
                 }
                 // (a function's arguments read the items before it)
                 self.in_scope(before, |s| s.reads(other));
@@ -818,13 +959,18 @@ impl Scopes for Names<'_> {
                     TableFactor::Table { alias, .. } | TableFactor::Function { alias, .. } | TableFactor::UNNEST { alias, .. } | TableFactor::TableFunction { alias, .. } => alias.as_mut(),
                     _ => None,
                 };
-                match alias {
-                    Some(a) => {
-                        self.named(a);
-                        vec![Rel::new(vec![a.name.value.clone()], under(None, Some(&*a)))]
-                    }
-                    None => vec![self.untold()],
-                }
+                let names = alias.map(|a| {
+                    self.named(a);
+                    (a.name.value.clone(), under(None, Some(&*a)))
+                });
+                let (name, cols) = names.map_or((None, None), |(n, c)| (Some(n), c));
+                let cols = match (cols, sets) {
+                    (Some(cols), _) => Some(cols),
+                    // (one that gives a value a row, or keys and values: whatever its arguments are, a column of a row before it too)
+                    (None, true) => Some(["key", "value", "ordinality"].map(String::from).into_iter().chain(name.clone()).collect()),
+                    (None, false) => self.told(written),
+                };
+                vec![Rel::new(name.into_iter().collect(), cols)]
             }
         }
     }
@@ -886,6 +1032,9 @@ impl crate::friendly::Names for Names<'_> {
     }
 }
 
+/// The functions beside `pg_json_sets`' whose rows in a FROM are one value each.
+const SETS: [&str; 7] = ["generate_series", "range", "unnest", "string_to_table", "regexp_split_to_table", "regexp_matches", "generate_subscripts"];
+
 /// The first argument of a call that reads a table: its name, or a query.
 fn of_table(args: &mut TableFunctionArgs) -> Option<&mut Expr> {
     match args.args.first_mut()? {
@@ -922,6 +1071,12 @@ pub(crate) fn same(a: &str, b: &str) -> bool { a.to_lowercase() == b.to_lowercas
 
 /// Whether a relation's names end with `parts`, the same in lower case.
 fn ends_with(names: &[String], parts: &[Ident]) -> bool { names.len() >= parts.len() && names[names.len() - parts.len()..].iter().zip(parts).all(|(a, b)| same(a, &b.value)) }
+
+/// The refusal of a name that a query around this one has, and that `of`, whose columns aren't known here, may have too.
+fn either(name: &str, of: &str) -> anyhow::Error {
+    let of = if of.is_empty() { "a relation here" } else { of };
+    crate::codes::coded("42702", format!("column reference \"{name}\" is ambiguous: a query around this one has it, and the columns of {of} aren't known here: write its table's name before it"))
+}
 
 fn ambiguous(name: &str) -> anyhow::Error { crate::codes::coded("42702", format!("column reference \"{name}\" is ambiguous")) }
 
@@ -972,6 +1127,7 @@ fn answer_names(items: &[SelectItem], shown: &[Rel]) -> Option<Vec<String>> {
     let mut out = vec![];
     for item in items {
         match item {
+            SelectItem::UnnamedExpr(e) if several(e) => return None,
             SelectItem::UnnamedExpr(e) => out.push(name_of(e)),
             SelectItem::ExprWithAlias { alias, .. } => out.push(said_apart(alias).to_string()),
             SelectItem::Wildcard(o) => out.extend(starred(columns(shown)?, o)),
@@ -986,9 +1142,20 @@ fn answer_names(items: &[SelectItem], shown: &[Rel]) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// The name a projection item is called by: a column's (stored) name, a cast's column's; "" for an expression.
+/// Whether an item is one for each column that a `COLUMNS(…)` in it matches.
+fn several(e: &Expr) -> bool {
+    !matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_))
+        && crate::walk::visit_expressions(e, |e| match e {
+            Expr::Function(f) if object(&f.name).eq_ignore_ascii_case("columns") => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        })
+        .is_break()
+}
+
+/// The name a projection item is called by: a column's (stored) name, a cast's column's, a call's function's; "" for an expression.
 fn name_of(e: &Expr) -> String {
     match e {
+        Expr::Function(f) => f.name.0.last().and_then(|p| p.as_ident()).map_or_else(String::new, |i| i.value.to_lowercase()),
         Expr::Identifier(i) => ident(i),
         Expr::CompoundIdentifier(parts) => parts.last().map_or_else(String::new, ident),
         Expr::Cast { expr, .. } => name_of(expr),

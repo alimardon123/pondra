@@ -619,6 +619,19 @@ pub fn schema_naming(state: &datafusion::execution::SessionState, name: &str) ->
 /// The name of one of the session's own without the schema it may be said with: `t` of `pg_temp.t`.
 pub fn bare(name: &str) -> &str { name.strip_prefix(TEMP).and_then(|n| n.strip_prefix('.')).unwrap_or(name) }
 
+/// The current session's own table or view that `name` is in any letters: the one spelt so, else the only one that differs in case alone.
+pub(crate) fn in_any_letters(name: &str) -> Option<String> {
+    let name = bare(name);
+    if put_aside() {
+        return None;
+    }
+    mine(|x| {
+        let own = || x.tables.keys().chain(x.views.keys());
+        let mut alike = own().filter(|n| crate::as_stored::same(n, name));
+        own().find(|n| *n == name).or_else(|| alike.next().filter(|_| alike.next().is_none())).cloned()
+    })
+}
+
 /// The look of `tree_pass`: a text that may say Postgres's schema of temporary tables.
 pub(crate) fn pass() -> crate::passes::Pass {
     crate::passes::Pass { name: "temp.schema", order: 42, words: vec![TEMP], marks: vec![], literals: false, run: crate::passes::Run::Wants(|sql| crate::text::contains_ci(sql, TEMP)) }

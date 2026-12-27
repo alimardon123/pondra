@@ -172,16 +172,16 @@ pub(crate) fn deferrable(spec: &str) -> Result<bool> {
 /// has it, the entry, and the answer its CREATE gives. A transaction's CREATE TABLE keeps one until COMMIT (`txn::kept_ddl`),
 /// made on its node, and the leader makes it again under the lake's lock and writes it in the commit that appends its rows
 /// (`txn::write_changes`). None: a definition `table_def` must write (`deferrable`). 42P07: the name is taken, unless
-/// `dropped`: the transaction dropped the table under it (step 10, T2), and its new one is made as if the name were free.
-pub(crate) async fn entry_for(lake: &Lake, name: &str, spec: &str, dropped: bool) -> Result<Option<(String, TableMeta, Value)>> {
+/// `leaving`: the names the transaction's drops and renames free (step 10, T2), its new one made as if there were no table under them.
+pub(crate) async fn entry_for(lake: &Lake, name: &str, spec: &str, leaving: &[&str]) -> Result<Option<(String, TableMeta, Value)>> {
     if !deferrable(spec)? {
         return Ok(None);
     }
     let name = new_table(lake, name).await?;
-    if !dropped && lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_some() {
+    if !leaving.contains(&name.as_str()) && lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_some() {
         return Err(already(&name)); // (before `table_def`, which would take it as the same definition sent again)
     }
-    match table_def_as(lake, &name, spec, true, dropped).await? {
+    match table_def_as(lake, &name, spec, true, leaving).await? {
         Def::Later(name, meta, out) => Ok(Some((name, *meta, out))),
         Def::Made(_) => bail!("{name}: written at once, where it was to be kept"), // (not for a new, deferrable table)
     }
@@ -189,17 +189,18 @@ pub(crate) async fn entry_for(lake: &Lake, name: &str, spec: &str, dropped: bool
 
 /// `create_table`; with `defer`, a new table with no sequence, key, constraint, partitions or publishing to make, nothing
 /// that reads it by position, isn't written but given back (`Def::Later`), its checks done as for one written.
-pub(crate) async fn table_def(lake: &Lake, name: &str, spec: &str, defer: bool) -> Result<Def> { table_def_as(lake, name, spec, defer, false).await }
+pub(crate) async fn table_def(lake: &Lake, name: &str, spec: &str, defer: bool) -> Result<Def> { table_def_as(lake, name, spec, defer, &[]).await }
 
-/// `table_def`; `dropped`: the table under the name is one the caller's transaction dropped (`entry_for`), so a new one is made.
+/// `table_def`; `leaving`: names the caller's transaction frees (`entry_for`), so under one of them a new table is made.
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
-fn table_def_as<'a>(lake: &'a Lake, name: &'a str, spec: &'a str, defer: bool, dropped: bool) -> futures::future::BoxFuture<'a, Result<Def>> {
-    Box::pin(table_def_as_body(lake, name, spec, defer, dropped))
+fn table_def_as<'a>(lake: &'a Lake, name: &'a str, spec: &'a str, defer: bool, leaving: &'a [&'a str]) -> futures::future::BoxFuture<'a, Result<Def>> {
+    Box::pin(table_def_as_body(lake, name, spec, defer, leaving))
 }
 
 /// `table_def_as`'s body, as its box polls it.
-async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dropped: bool) -> Result<Def> {
+async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, leaving: &[&str]) -> Result<Def> {
     let name = &new_table(lake, name).await?; // (its schema exists; `public.t` is `t`; a staged name is checked by its table)
+    let dropped = leaving.contains(&name.as_str());
     let owner = crate::sys::staged_for(name.as_str()).unwrap_or(name.as_str()); // (a staged table takes its folder and sequences' names from the table it replaces)
     ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(name)).await?.is_none(), "{name} is a view");
     let mut kept: (Vec<(String, Vec<u8>)>, Vec<String>) = Default::default(); // (what reads it by position, kept reading it as it did: `shown_as_stored`)
@@ -311,7 +312,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
         // (A new table reads the log from now on: a table of this name dropped earlier left rows
         // in segments that aren't expired yet.)
         None => {
-            crate::ddl::unclaimed(lake, owner).await?;
+            crate::ddl::unclaimed_but(lake, owner, leaving).await?;
             // (its FOREIGN KEYs' parents found, and each link its id, before anything is made for it: `constraints::link_to`)
             let mut own = TableMeta::made(crate::store::Made { columns: columns.clone(), enums: enums.clone(), sql_types: sql_types.clone(), ..Default::default() });
             (own.key, own.constraints, own.ttl, own.merge) = (key.clone(), constraints.clone(), ttl.clone(), merge.clone());
@@ -3330,7 +3331,7 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
             }
             *made
         }
-        None => { f.go_into(entry.as_ref())?; let mut entry = TableMeta::with_columns(f.columns.clone()); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry }, // (a table `POST /insert/{t}` makes starts at the log's end, as CREATE TABLE's does; SQL's INSERT needs one already: `is_there`)
+        None => { f.go_into(entry.as_ref())?; if entry.is_none() { crate::ddl::unclaimed(lake, &f.table).await?; } let mut entry = TableMeta::with_columns(f.columns.clone()); entry.publish = default_publish(); entry.ids = true; entry.struct_ids = true; entry.starts_at(lake.visible(), crate::log::now_ms()); entry.marks = Some(crate::log::new_marks()); entry }, // (a table `POST /insert/{t}` makes starts at the log's end, as CREATE TABLE's does; SQL's INSERT needs one already: `is_there`)
     };
     let meta = entry.unwrap_or_else(|| new.clone());
     // Types as the lake stores them, so a writer may name them its own way (`Utf8View`, `VARIANT`).

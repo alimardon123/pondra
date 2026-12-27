@@ -193,8 +193,11 @@ pub async fn define_for_load(app: &App, table: &str, schema: &datafusion::arrow:
 }
 
 /// A table's name as a row door is sent it (`/append`'s, a DoPut's, COPY FROM STDIN's), placed by its caller's search
-/// path as SQL's names are (`path::table`): an agent's `t` is its branch's. What the door opens its writer on.
-pub async fn place(lake: &crate::store::Lake, name: &str, scope: &crate::rights::Scope) -> Result<String> { crate::path::table(lake, name, scope).await }
+/// path as SQL's names are (`path::table`): an agent's `t` is its branch's; and as it is stored, where names ignore case. What the
+/// door opens its writer on.
+pub async fn place(lake: &crate::store::Lake, name: &str, scope: &crate::rights::Scope) -> Result<String> {
+    crate::name_case::as_stored(lake, crate::path::table(lake, name, scope).await?).await
+}
 
 /// The first seq a door's producer sends (`/append`'s, a DoPut's): batches count from 1, as the log keeps them (0 is
 /// "nothing yet", and its batch would be taken for a retry: `log::SEQ_FROM_1`). No producer (""): any. Refused 22023.

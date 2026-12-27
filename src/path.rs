@@ -597,6 +597,7 @@ fn unplaced_change(sql: &str) -> Option<(&'static str, &'static str)> {
             (r"drop\s+type\b", "DROP TYPE", "types"),
             (r"alter\s+type\b", "ALTER TYPE", "types"),
             (r"comment\s+on\s+type\b", "COMMENT ON TYPE", "types"),
+            (r"alter\s+database\s+current\s+(?:set|reset)\b", "ALTER DATABASE CURRENT", "settings"),
         ]
         .into_iter()
         .map(|(h, what, kind)| (Regex::new(&format!("(?is){START}{h}")).expect("a regex"), what, kind))
@@ -1453,13 +1454,15 @@ mod tests {
             ("ALTER TYPE ty ADD VALUE 'c'", "ALTER TYPE", "types"),
             ("COMMENT ON TYPE ty IS 'x'", "COMMENT ON TYPE", "types"),
             ("SELECT 1; drop type ty", "DROP TYPE", "types"),
+            ("ALTER DATABASE CURRENT SET (catalog_collation = 'postgres')", "ALTER DATABASE CURRENT", "settings"),
+            ("alter database current reset (binding)", "ALTER DATABASE CURRENT", "settings"),
         ] {
             assert_eq!(unplaced_change(sql), Some((what, kind)), "{sql}");
         }
         for sql in [
             "SELECT * FROM t", "DROP TABLE s.t", "CREATE TABLE schema_x (a INT)", "SELECT 'drop schema' AS a", "GRANT SELECT ON t TO r",
             "CREATE VIEW v AS SELECT schema_name FROM information_schema.schemata", "ALTER TABLE t ALTER COLUMN a TYPE BIGINT", "SELECT m(1) AS drop_macro",
-            "CREATE MACRO m(a) AS a + 1", "CREATE TYPE ty AS ENUM ('a')", "DROP TABLE type_x", "SELECT 'drop function f'",
+            "CREATE MACRO m(a) AS a + 1", "CREATE TYPE ty AS ENUM ('a')", "DROP TABLE type_x", "SELECT 'drop function f'", "ALTER DATABASE br SET (binding = 'x')",
         ] {
             assert_eq!(unplaced_change(sql), None, "{sql}");
         }

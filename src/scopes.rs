@@ -1,7 +1,7 @@
 //! The walk of a statement's scopes, a query at a time: a WITH's queries first, then the body: a select's FROM, its items from
 //! the left (each join's sides), then all that reads it; a set operation's terms; a subquery as a query of its own. What the
 //! items show, and what reads them, is the walk's user's: the methods without a body. `using::Rewrite` is one.
-use datafusion::sql::sqlparser::ast::{self, Cte, Join, OrderBy, OrderByExpr, OrderByKind, Query, Select, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins};
+use datafusion::sql::sqlparser::ast::{self, Cte, Join, OrderBy, OrderByExpr, OrderByKind, Query, Select, SetExpr, SetQuantifier, Statement, TableAlias, TableFactor, TableWithJoins};
 
 /// A column of a relation: its name ("" for an expression, which has none here), and its type's (`type_names`; "" where it
 /// isn't known here).
@@ -30,6 +30,16 @@ pub(crate) trait Scopes: crate::friendly::Names + Sized {
     fn named(&mut self, _: &mut TableAlias) {}
     /// What a query's ORDER BY reads as the answer of a set operation or of a query in parentheses: `cols`, where they are known.
     fn answer(&self, _: &Option<Vec<Col>>) -> Self::Shown { self.untold() }
+    /// The columns of a set operation of a side with the columns `first` and of `right`, with `then`: the first side's, and BY
+    /// NAME those that only the second has after them.
+    fn united(&mut self, _: &mut SetExpr, by_name: bool, first: Option<Vec<Col>>, then: Option<Vec<Col>>) -> Option<Vec<Col>> {
+        let mut cols = first?;
+        if by_name {
+            let more: Vec<Col> = then?.into_iter().filter(|(c, _)| !cols.iter().any(|(a, _)| a == c)).collect();
+            cols.extend(more);
+        }
+        Some(cols)
+    }
     /// A subquery's rows, under its alias.
     fn derived(&mut self, alias: Option<&TableAlias>, cols: Option<Vec<Col>>) -> Self::Shown;
     /// A nested join's items, under its alias.
@@ -87,13 +97,14 @@ pub(crate) trait Scopes: crate::friendly::Names + Sized {
         }
         let cols = match body {
             SetExpr::Query(q) => self.query_of(q, itself),
-            SetExpr::SetOperation { left, right, .. } => {
+            SetExpr::SetOperation { left, right, set_quantifier, .. } => {
+                let by_name = matches!(set_quantifier, SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName);
                 let cols = self.body(left, &mut [], None);
                 if let Some(alias) = itself {
                     self.cte(alias, cols.clone()); // (the terms after its first read it, by that one's columns)
                 }
-                self.body(right, &mut [], None);
-                cols
+                let then = self.body(right, &mut [], None);
+                self.united(right, by_name, cols, then)
             }
             SetExpr::Values(v) => {
                 self.reads(v);

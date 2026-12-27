@@ -223,10 +223,10 @@ impl Text<'_> {
         })
     }
 
-    /// Whether `i` is an option's key: `WITH (binding = 'name')`.
+    /// Whether `i` is an option's key: `WITH (binding = 'name')`, `RESET (retention)`.
     fn key(&self, i: usize) -> bool {
         let open = (0..i).rev().find(|&j| self.is(j, &Token::LParen));
-        self.is(i + 1, &Token::Eq) && open.is_some_and(|j| ["with", "set", "options"].contains(&self.word(j.wrapping_sub(1)).as_str()))
+        open.map(|j| self.word(j.wrapping_sub(1))).is_some_and(|of| of == "reset" || self.is(i + 1, &Token::Eq) && ["with", "set", "options"].contains(&of.as_str()))
     }
 
     /// Whether `i` is in the query of a COPY INTO, whose names are its files'.
@@ -311,6 +311,7 @@ mod tests {
             ("REVOKE SELECT (total) ON orders FROM u WHERE x = 'a, b'", r#"REVOKE SELECT ("Total") ON "Orders" FROM u WHERE x = 'a, b'"#),
             // an option's key is no column
             ("ALTER TABLE x SET (n = 'n', binding = 'name')", "ALTER TABLE x SET (n = 'n', binding = 'name')"),
+            ("ALTER TABLE orders RESET (total, x)", r#"ALTER TABLE "Orders" RESET (total, x)"#),
             // names that are as they are stored, and none that is there
             ("ANALYZE lower (p)", "ANALYZE lower (p)"),
             (r#"VACUUM "Orders""#, r#"VACUUM "Orders""#),

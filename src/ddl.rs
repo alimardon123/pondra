@@ -477,7 +477,14 @@ pub(crate) fn skipping(what: &str, names: &[String]) -> String {
 
 /// Sequences and indexes share names with tables and views (as in Postgres's `pg_class`): a table
 /// or view can't take a name one of them has.
-pub async fn unclaimed(lake: &Lake, name: &str) -> Result<()> {
+pub async fn unclaimed(lake: &Lake, name: &str) -> Result<()> { unclaimed_but(lake, name, &[]).await }
+
+/// `unclaimed`, where the statement frees the names `freed`: and in a database whose names ignore case, no table or view may have
+/// the name in other letters (asked where the entry is written, so two sessions at once make one).
+pub(crate) async fn unclaimed_but(lake: &Lake, name: &str, freed: &[&str]) -> Result<()> {
+    if let Some(there) = crate::name_case::alike_there(lake, name, freed).await? {
+        return Err(crate::codes::coded("42P07", format!("relation \"{there}\" already exists: this database's names ignore case")));
+    }
     for (key, what) in [(crate::seq::key(name), "a sequence"), (crate::index::key(name), "an index")] {
         ensure!(lake.cat.get::<Value>(&key).await?.is_none(), "relation \"{name}\" already exists: {what} has the name");
     }
@@ -850,6 +857,9 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
             let there = has_schema(lake, &name).await?;
             if !(there && name.eq_ignore_ascii_case(EXTENSIONS_SCHEMA)) {
                 not_system(&name, "name the schema another way")?; // (one made before the name was kept answers as it did)
+            }
+            if let Some(alike) = crate::name_case::schema_alike_there(lake, &name).await? {
+                return Err(crate::codes::coded("42P06", format!("schema \"{alike}\" already exists: this database's names ignore case")));
             }
             if there {
                 ensure!(if_not_exists, "schema {name} already exists");
@@ -2484,9 +2494,11 @@ pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal)
 /// published (Delta and Iceberg name files under a table's folder), and its past starts now.
 async fn clone(lake: &Lake, name: &str, from: &str) -> Result<Value> {
     let from = local(lake, from).ok_or_else(|| crate::codes::coded("0A000", format!("{from} is an attached lake's, and a clone is of a table in this lake: copy it, CREATE TABLE … AS SELECT * FROM {from}")))?;
+    let from = crate::name_case::as_stored(lake, from).await?;
     let taken = lake.cat.get::<TableMeta>(&table_key(name)).await?.is_some() || lake.cat.get::<StoredView>(&query_key(name)).await?.is_some()
         || lake.cat.get::<Value>(&crate::views::view_key(name)).await?.is_some();
     ensure!(!taken, "{name} exists already");
+    unclaimed(lake, name).await?;
     let source = lake.cat.get::<TableMeta>(&table_key(&from)).await?.ok_or_else(|| anyhow::anyhow!("no table {from}"))?;
     if let Some(f) = source.kept_by() {
         return Err(TableMeta::kept_elsewhere(&from, f, "a clone shares its files, which only that format's metadata lists"));
@@ -2763,7 +2775,7 @@ async fn given_refused(lake: &Lake, name: &str, meta: &TableMeta, format: &str) 
 async fn rename(lake: &Lake, name: &str, to: &str, stays: bool, binding: Option<Binding>) -> Result<Value> {
     let (name, to) = rename_names(lake, name, to).await?;
     ensure!(!taken(lake, &to).await?, "{to} exists already");
-    unclaimed(lake, &to).await?;
+    unclaimed_but(lake, &to, &[&name]).await?;
     let staying: Vec<&str> = if stays { vec![name.as_str()] } else { vec![] };
     let said: Vec<(&str, Binding)> = binding.map(|b| (name.as_str(), b)).into_iter().collect();
     let renames = [(name.as_str(), to.as_str())];
@@ -2925,7 +2937,8 @@ async fn renaming(lake: &Lake, moves: &[Moving], said: &[(&str, Binding)], stayi
         for new in new_tables.iter().flat_map(|t| [t.clone(), crate::sys::deleted(t)]) {
             let freed_here = freed.iter().any(|f| *f == new || crate::sys::deleted(f) == new);
             ensure!(freed_here || !taken(lake, &new).await?, "{name}'s rename would take {new}, which exists already");
-            unclaimed(lake, &new).await?;
+            let leaving: Vec<&str> = tables.iter().chain(&freed).map(|t| t.as_str()).collect();
+            unclaimed_but(lake, &new, &leaving).await?;
         }
         for (old, new) in tables.iter().zip(new_tables) {
             if lake.cat.get::<TableMeta>(&table_key(old)).await?.is_some() {
