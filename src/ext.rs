@@ -1413,7 +1413,7 @@ pub(crate) fn read_attach(sql: &str) -> Result<crate::write::Stmt> {
         Some(ast::Statement::AttachDatabase { schema_name, database_file_name: ast::Expr::Value(ast::ValueWithSpan { value: ast::Value::SingleQuotedString(dir) | ast::Value::DoubleQuotedString(dir), .. }), .. }) => {
             crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Attach { name: crate::text::ident(&schema_name), dir, read_only: false, endpoint: None }])
         }
-        Some(s) => crate::write::Stmt::Refused("0A000", format!("This feature is not implemented: Unsupported SQL statement: {s}")),
+        Some(s) => crate::write::Stmt::Refused("0A000", format!("this statement is not supported: {s}")),
         None => bail!(crate::codes::coded("42601", "ATTACH 'dir' AS name")),
     })
 }

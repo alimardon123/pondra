@@ -815,7 +815,7 @@ fn given_wrong(t: &str) -> bool {
     let has = |w: &str| t.contains(w);
     let of = |said: &[&str]| said.iter().any(|w| has(w));
     has("function") && of(&[" requires ", "unsupported data type", " expects ", " only accepts ", "unexpected scalar type"])
-        || of(&["user-defined coercion failed", " expects list as first argument", "found unsupported return type ", "got an unexpected scalar type", "unexpected argument type", "unexpected first argument type", "unsupported data type ", "unsupported type for ", " is needed, not ", " only support unions", " expects array arguments", "expected a signed integer literal", "expected an integer value", "expected array<", " expects at least one argument", " expects the first argument to be ", " expects list/",
+        || of(&["user-defined coercion failed", " is a number, not ", " expects list as first argument", "found unsupported return type ", "got an unexpected scalar type", "unexpected argument type", "unexpected first argument type", "unsupported data type ", "unsupported type for ", " is needed, not ", " only support unions", " expects array arguments", "expected a signed integer literal", "expected an integer value", "expected array<", " expects at least one argument", " expects the first argument to be ", " expects list/",
             " requires the input expression plus ", " requires 0-th ", "'s struct has the fields ", "can't compare arrays of different types", " must be a union", "unnest() can only be applied to "])
         || takes(t)
         || has(" requires at least ") && has(" argument")
