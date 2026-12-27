@@ -19857,7 +19857,7 @@ mod tests {
     /// `f` in session `session`, as a door runs what it asks beside a statement.
     async fn in_named<F: std::future::Future>(app: &crate::app::App, session: &str, f: F) -> F::Output { crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), f).await }
 
-    /// ADR-192: while a part of a WITH that writes reads, what the parts before it wrote is out of its transaction's sight, and back once it
+    /// ADR-194: while a part of a WITH that writes reads, what the parts before it wrote is out of its transaction's sight, and back once it
     /// has read, whether it answered, failed or was dropped midway. No other statement of the transaction runs meanwhile, and no two parts
     /// change one row.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

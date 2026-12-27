@@ -1,4 +1,4 @@
-# A part of a WITH that writes reads the data as it was before the statement, whichever part wrote first (ADR-192, inv. 670).
+# A part of a WITH that writes reads the data as it was before the statement, whichever part wrote first (ADR-194, inv. 670).
 # The answers are Postgres 16's.
 
 

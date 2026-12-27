@@ -1,4 +1,4 @@
-# ADR-192: a WITH that writes a table may read it
+# ADR-194: a WITH that writes a table may read it
 
 **Date:** 2026-12-27 · **Status:** accepted, built · **Goes on from:** ADR-067, ADR-166
 
