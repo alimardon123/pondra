@@ -67,8 +67,8 @@ UPDATE/DELETE` on an append table:
 - **Nothing is rewritten when a row changes.** The new version goes into the table like any new
   row, keeping its `_row_id` and `_created_at`. The version it replaces goes into the table's
   hidden companion `{t}$deleted`, its `_version` kept as `_old_version`. Every read of the table
-  leaves out the rows whose (`_row_id`, `_version`) that table holds: an anti-join, with the
-  (few) replaced rows as its build side (`query::current`). A DELETE is only the second half.
+  leaves out the rows whose (`_row_id`, `_version`) that table holds (`query::current`): an
+  anti-join at first, a filter since ADR-180. A DELETE is only the second half.
   (`$`: no name a user gives has one, and object stores take it as it is; round 19's first try,
   `~`, came back from object_store as `%7E` and the old rows reappeared after tiering.)
 - **The leader carries out a change, under the lake's lock, from one snapshot, in one commit.**

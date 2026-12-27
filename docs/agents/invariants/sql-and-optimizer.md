@@ -16,7 +16,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `math.fsum` on every node; `cargo test --lib fvar::`.
 63. **DataFusion settings that have their own switches are changed through `set`**
    (`enable_dynamic_filter_pushdown`): assigning the umbrella field left the joins' own switch on,
-   and a changed table's anti-join, planned with its dynamic filter built, failed when the query
+   and a changed table's anti-join (a filter since ADR-180), planned with its dynamic filter built, failed when the query
    around it swapped its sides (`harness.py changes`' spread query fell back to one node).
 114. **An async function works wherever SQL's own do** (`optimize::AsyncBelow`): in a GROUP BY,
    an ORDER BY, a window or a COUNT(DISTINCT), a projection below computes it. A spread plan
