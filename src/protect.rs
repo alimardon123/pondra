@@ -312,6 +312,8 @@ fn of_kind(kind: &str, name: &str) -> Vec<In> {
 fn user_places(c: &crate::users::Change) -> Vec<In> {
     use crate::users::{Change, On};
     vec![match c {
+        Change::Each { all } => return all.iter().flat_map(user_places).collect(),
+        Change::Stands(_) => return vec![], // (it changes no right: the leader answers whether it stands already)
         Change::Create { name, login: false, superuser: false, .. } | Change::Drop { name, .. } => In::Role(name.clone()),
         Change::Grant { on, database: None, .. } | Change::Revoke { on, database: None, .. } => match on {
             On::Table(t) => In::Name(t.clone()),
