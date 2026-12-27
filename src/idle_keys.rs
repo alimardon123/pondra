@@ -6,7 +6,7 @@
 //! them only for one a scan below holds, so the join then does neither. In one node, TPC-H q9 with the joins' filters on
 //! against off: median 157 ms against 124 from memory, 301 against 269 from files. The gain of collected builds (`CollectLeft`:
 //! TPC-DS q72 2.3x, q37 and q82 3x, `join_filters` and #1277) is left alone: their filter is a plain one a scan can use.
-//! Their parts' wait is `one_report`'s, a later rule that takes no `Partitioned` join.
+//! Their parts don't wait for each other: the first one's report is enough (invariant 520).
 use crate::chosen::reads;
 use crate::keys_below::KeysExec;
 use crate::optimize::{any_exec, PhysicalLooks};
