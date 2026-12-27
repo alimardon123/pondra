@@ -813,6 +813,9 @@ impl Node {
     /// Resolves once nobody has used the node for `secs` and it has nothing left to do (`idle::ended`, `--idle-exit`).
     pub(crate) fn idle(&self, secs: f64) -> impl std::future::Future<Output = ()> + Send + 'static { crate::idle::ended(secs, self.here().clone(), self.work.clone()) }
 
+    /// What it has left to do, for a host that stops idle nodes itself (`dbserver.rs`).
+    pub(crate) fn work(&self) -> crate::idle::Work { self.work.clone() }
+
     /// What the HTTP door serves, for a request made in this process (`library::Opened::ask`).
     pub(crate) fn router(&self) -> axum::Router { self.router.clone() }
 

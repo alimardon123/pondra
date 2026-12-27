@@ -7662,7 +7662,7 @@ mod tests {
         let term = crate::terms::Term { addr: name.into(), ..led };
         let at = object_store::path::Path::from(format!("cluster/term/{:020}", term.n));
         store.put(&at, serde_json::to_vec(&term).unwrap().into()).await.unwrap();
-        let running = super::kept::Running { router: crate::server::router(app.clone()), pg: None, kafka: None, flight: None };
+        let running = super::kept::Running { router: crate::server::router(app.clone()), pg: None, kafka: None, flight: None, work: crate::idle::Work::of(&app) };
         net.join(name, Arc::new(Mutex::new(Some(running))), Arc::new(Mutex::new(super::kept::State::Running)), crate::sim::faults::Faults::new(0));
     }
 
@@ -14357,6 +14357,44 @@ mod tests {
             crate::format::as_if_a_node_knew(&lake, crate::format::SUSPENDED);
             run("ALTER MATERIALIZED VIEW hourly SUSPEND").await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
             run("ALTER MATERIALIZED VIEW hourly RESUME").await.unwrap_or_else(|(code, msg)| panic!("{code} {msg}"));
+        }
+        .await
+    }
+
+    /// What runs only while a node does keeps its lake's node up (`idle::waits`): a task on a schedule, a view fed by a topic, a
+    /// view at a cron schedule's ticks. Not a suspended one, a task after another, or a view that follows commits (invariant 678).
+    #[tokio::test]
+    async fn what_runs_only_while_a_node_does_keeps_it_up() {
+        async {
+            let url = format!("memory://waits-{}", uuid::Uuid::new_v4().simple());
+            let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = crate::node::start_app(lake.clone(), alone, None, &crate::node::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            let after = |sql: &'static str| {
+                let (app, node, lake) = (&app, &node, &lake);
+                async move {
+                    crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    crate::idle::waits(lake).await.unwrap()
+                }
+            };
+            assert_eq!(after("CREATE TABLE t (id BIGINT)").await, None);
+            assert_eq!(after("CREATE MATERIALIZED VIEW paced SCHEDULE '1 hour' AS SELECT count(*) AS n FROM t").await, None, "it follows commits, at a pace");
+            let e = crate::write::on_node(&app, crate::write::parse("ALTER MATERIALIZED VIEW paced RESUME FROM LATEST").unwrap(), None, &node).await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}: it reads no topic");
+            assert_eq!(after("CREATE MATERIALIZED VIEW nightly SCHEDULE 'cron 0 2 * * * UTC' AS SELECT count(*) AS n FROM t").await.as_deref(), Some("materialized view nightly, on a schedule"));
+            assert_eq!(after("ALTER MATERIALIZED VIEW nightly SUSPEND").await, None);
+            assert_eq!(after("CREATE MATERIALIZED VIEW aged AS SELECT count(*) AS n FROM t WHERE id < extract(epoch FROM now())").await, None, "given no pace: it catches up at the next start");
+            assert_eq!(after("CREATE MATERIALIZED VIEW hourly SCHEDULE '1 hour' AS SELECT count(*) AS n FROM t WHERE id < extract(epoch FROM now())").await.as_deref(), Some("materialized view hourly, on a schedule"));
+            assert_eq!(after("ALTER MATERIALIZED VIEW hourly SUSPEND").await, None);
+            assert_eq!(after("CREATE TASK load SCHEDULE '1 day' AS INSERT INTO t VALUES (1)").await.as_deref(), Some("task load"));
+            assert_eq!(after("CREATE TASK then AFTER load AS INSERT INTO t VALUES (2)").await.as_deref(), Some("task load"));
+            assert_eq!(after("ALTER TASK load SUSPEND").await, None, "and the one after it has no tick of its own");
+            let feed = crate::views::Feed { topic: "ext:none".into(), sql: "SELECT 1".into(), latest: false, suspended: false, again: None };
+            lake.cat.commit(vec![crate::views::FEEDS.put("orders_in", &feed)], &[]).await.unwrap();
+            assert_eq!(crate::idle::waits(&lake).await.unwrap().as_deref(), Some("materialized view orders_in, fed by a topic"));
+            assert_eq!(after("ALTER MATERIALIZED VIEW orders_in SUSPEND").await, None);
         }
         .await
     }

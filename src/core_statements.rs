@@ -78,7 +78,7 @@ static ENTRIES: &[Statement] = &[
     entry(&["ALTER", "MATERIALIZED", "VIEW", "IF", "EXISTS", "*", "RENAME"], rename_view, "renames a materialized view: its rows, state and readers go with it").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE MATERIALIZED VIEW v_{n} AS SELECT a FROM t_{n}", "ALTER MATERIALIZED VIEW IF EXISTS v_{n} RENAME TO w_{n}", "SELECT count(*) AS n FROM w_{n}"]),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "DETACH"], detach, "a materialized view's rows stop following, and stay as a table of its name").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE MATERIALIZED VIEW v_{n} AS SELECT a FROM t_{n}", "ALTER MATERIALIZED VIEW v_{n} DETACH", "INSERT INTO t_{n} VALUES (3)", "SELECT count(*) AS n FROM v_{n}"]),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "SUSPEND"], suspend, "a view that runs its query again holds still, as a task does").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE MATERIALIZED VIEW m_{n} SCHEDULE '1 day' AS SELECT a FROM t_{n}", "ALTER MATERIALIZED VIEW m_{n} SUSPEND", "SELECT CASE WHEN suspended THEN 'suspended' ELSE 'running' END AS state FROM pondra.flows WHERE name = 'm_{n}'"]),
-    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RESUME"], suspend, "a suspended view moves again").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE MATERIALIZED VIEW m_{n} SCHEDULE '1 day' AS SELECT a FROM t_{n}", "ALTER MATERIALIZED VIEW m_{n} SUSPEND", "ALTER MATERIALIZED VIEW m_{n} RESUME", "SELECT CASE WHEN suspended THEN 'suspended' ELSE 'running' END AS state FROM pondra.flows WHERE name = 'm_{n}'"]),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RESUME"], suspend, "a suspended view moves again, and one of a topic reads on from where it was, or FROM EARLIEST or LATEST").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE MATERIALIZED VIEW m_{n} SCHEDULE '1 day' AS SELECT a FROM t_{n}", "ALTER MATERIALIZED VIEW m_{n} SUSPEND", "ALTER MATERIALIZED VIEW m_{n} RESUME", "SELECT CASE WHEN suspended THEN 'suspended' ELSE 'running' END AS state FROM pondra.flows WHERE name = 'm_{n}'"]),
     entry(&["CREATE", "TABLE", "*", "CLONE"], clone_table, "a table of another's files as they are now, copying none (ADR-043)").example(&["CREATE TABLE src_{n} (a BIGINT)", "INSERT INTO src_{n} VALUES (1), (2)", "CREATE TABLE copy_{n} CLONE src_{n}", "SELECT sum(a) AS total FROM copy_{n}"]),
     entry(&["CREATE", "TABLE", "*", "SHALLOW", "CLONE"], clone_table, "a table of another's files as they are now, copying none").example(&["CREATE TABLE src_{n} (a BIGINT)", "INSERT INTO src_{n} VALUES (1), (2)", "CREATE TABLE copy_{n} SHALLOW CLONE src_{n}", "SELECT sum(a) AS total FROM copy_{n}"]),
     entry(&["CREATE", "TABLE", "IF", "NOT", "EXISTS", "*", "CLONE"], clone_table, "a clone of a table, unless one of its name is there").example(&["CREATE TABLE src_{n} (a BIGINT)", "INSERT INTO src_{n} VALUES (1), (2)", "CREATE TABLE IF NOT EXISTS copy_{n} CLONE src_{n}", "CREATE TABLE IF NOT EXISTS copy_{n} CLONE src_{n}", "SELECT count(*) AS n FROM copy_{n}"]),
@@ -254,10 +254,10 @@ fn if_exists(w: &mut Words) -> Result<()> {
     Ok(())
 }
 
-/// `ALTER MATERIALIZED VIEW v SUSPEND | RESUME` (M17): a view that runs its query again holds still until RESUME, as a task
-/// does (`REFRESH MATERIALIZED VIEW` still runs it).
+/// `ALTER MATERIALIZED VIEW v SUSPEND | RESUME [FROM EARLIEST | LATEST]` (M17): a view that runs its query again holds still until
+/// RESUME, as a task does (`REFRESH MATERIALIZED VIEW` still runs it), and a topic's view reads no record; FROM is a topic's.
 fn suspend(w: &mut Words) -> Result<Stmt> {
-    formed("ALTER MATERIALIZED VIEW v SUSPEND | RESUME", w, |w| {
+    formed("ALTER MATERIALIZED VIEW v SUSPEND | RESUME [FROM EARLIEST | LATEST]", w, |w| {
         w.expect_all(&["alter", "materialized", "view"])?;
         let name = w.name()?;
         let suspended = match () {
@@ -267,8 +267,16 @@ fn suspend(w: &mut Words) -> Result<Stmt> {
                 false
             }
         };
+        let from = match !suspended && w.is("from") {
+            true if w.is("latest") => Some(crate::views::ReadFrom::Latest),
+            true => {
+                w.expect("earliest")?;
+                Some(crate::views::ReadFrom::Earliest)
+            }
+            false => None,
+        };
         w.done()?;
-        Ok(Stmt::Ddl(vec![Ddl::SuspendView { name, suspended }]))
+        Ok(Stmt::Ddl(vec![Ddl::SuspendView { name, suspended, from }]))
     })
 }
 

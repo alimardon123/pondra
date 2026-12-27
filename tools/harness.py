@@ -3055,7 +3055,7 @@ def serverless_idle(port):
     plain.p.wait(timeout=60)
     node = idle()
     up = ended(node, 6) is None
-    said = "tasks on a schedule (task hourly)" in open(node.log).read()
+    said = "stays up for task hourly" in open(node.log).read()
     sql(port, "ALTER TASK hourly SUSPEND")
     checks["c a task on a schedule keeps it up, said; suspended, it ends"] = up and said and ended(node, 30) == 0
     # d. an open Postgres connection keeps it up, though it sends nothing; closed, the node ends
@@ -14119,6 +14119,39 @@ def server():
     until(lambda: _try(lambda: sql(port, "SELECT 1")) is None, True, 10)
     srv = start(["--lakes", folder])  # (named so, nothing guessed: for services)
     checks["killed and started again, the server serves the same databases"] = sorted(running()) == ["hr", "lake", "sales"] and pq("sales", "SELECT count(*) FROM orders") == [(3,)]
+    # (a task on a schedule runs only while its database's node does: the node outlives the idle time, and starts with the
+    # server, with no client asking; suspended, it stops like the others. Invariant 678)
+    pq("hr", "CREATE TASK hourly SCHEDULE '1 hour' AS SELECT 1")
+    only = {"hr": True, "lake": False, "sales": False}
+    stays = until(running, only, 40) == only and (time.sleep(12) or running()) == only
+    srv.send_signal(signal.SIGTERM)
+    srv.wait()
+    srv = start()
+    woken = until(running, only, 40)
+    pq("hr", "ALTER TASK hourly SUSPEND")
+    ends = until(lambda: running().get("hr"), False, 40)
+    checks["a database with a task on a schedule isn't stopped when idle, and starts with the server; its task suspended, it stops"] = \
+        stays and woken == only and ends is False or (stays, woken, ends)
+    # (a view fed by a topic, here the default database's own table over the server's Kafka port: a clone has it with its rows
+    # and its place in the topic, and reads nothing until it is resumed. ADR-200)
+    fed = lambda db: [r[0] for r in pq(db, "SELECT text FROM noted ORDER BY text")]
+    pq("lake", "CREATE TABLE heard (text VARCHAR)")
+    pq("lake", "INSERT INTO heard VALUES ('hi')")
+    pq("sales", f"CREATE MATERIALIZED VIEW noted AS SELECT value->>'text' AS text FROM 'kafka://127.0.0.1:{port + 1}/heard'")
+    first = until(lambda: fed("sales"), ["hi"], 30)
+    pq("sales", "CREATE DATABASE dev CLONE sales")
+    pq("lake", "INSERT INTO heard VALUES ('two'), ('three')")
+    whole = ["hi", "three", "two"]
+    base = until(lambda: fed("sales"), whole, 30)
+    time.sleep(6)  # (longer than a feed's look, every 5 s)
+    waits = fed("dev"), pq("dev", "SELECT kind, suspended FROM pondra.flows WHERE name = 'noted'")
+    pq("dev", "ALTER MATERIALIZED VIEW noted RESUME")
+    goes_on = until(lambda: fed("dev"), whole, 30)
+    checks["a clone's feed waits, suspended, with its rows; resumed, it goes on from its base's place in the topic"] = \
+        (first, base, waits, goes_on) == (["hi"], whole, (["hi"], [("topic", True)]), whole) or [first, base, waits, goes_on]
+    pq("sales", "DROP DATABASE dev PURGE")
+    pq("sales", "DROP MATERIALIZED VIEW noted")
+    pq("lake", "DROP TABLE heard")
     # A cancel request names no database, only its connection: the server finds whose it is.
     with psycopg.connect(dsn("sales"), autocommit=True) as c:
         threading.Timer(0.5, c.cancel).start()
@@ -42819,7 +42852,7 @@ def memorylake():
 SECS = {"memory": 240, "patterns": 185, "scale": 201, "idle_cost": 141, "doors": 186, "upkeep": 102, "matches": 99,
         "sso": 89, "telemetry": 107, "stopped": 77, "guesses": 76, "hot": 72, "serverless": 72, "refreshed": 66,
         "every_table": 65, "files_asked": 61, "waits": 59, "agents": 31, "kafkas": 51, "agent_branch": 41, "served": 43,
-        "guarded": 39, "answers_big": 55, "crash": 44, "kafka": 38, "outbox": 70, "functions": 36, "server": 36, "backpressure": 15,
+        "guarded": 39, "answers_big": 55, "crash": 44, "kafka": 38, "outbox": 70, "functions": 36, "server": 80, "backpressure": 15,
         "compacting": 38, "behind": 31, "copies": 31, "finals": 35, "users": 29, "pace": 26, "found": 24, "writes": 24,
         "begin": 35, "flows": 21, "tails": 21, "fence": 10, "load": 20, "objects": 20, "history": 18, "live": 17,
         "fills": 15, "secrets": 15, "extensions": 14, "workspace": 14, "listings": 13, "reader": 13, "clients": 17,

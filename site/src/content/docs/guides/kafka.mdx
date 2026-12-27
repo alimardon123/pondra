@@ -266,6 +266,27 @@ SELECT user, amount FROM events_in ORDER BY amount;
 +------+--------+
 ```
 
+### Pause a feed
+
+`ALTER MATERIALIZED VIEW … SUSPEND` stops reading the topic, and `RESUME` goes on after the last record the view
+took. None is lost and none is read twice, as long as the other cluster still keeps the records in between. A partition
+the view has taken nothing from yet starts where the view was made to start.
+
+```sql
+-- stop reading the topic, then go on from where it stopped
+ALTER MATERIALIZED VIEW events_in SUSPEND;
+ALTER MATERIALIZED VIEW events_in RESUME;
+```
+
+`pondra.flows` says which views are suspended. `RESUME FROM LATEST` skips to the records written from now on,
+and `RESUME FROM EARLIEST` reads the topic again from the first record it keeps. Both take a suspended view, and
+both leave the rows the view has: empty it first (make it again with `CREATE OR REPLACE`) if you don't want
+records twice.
+
+In a [clone](/pondra/guides/environments/) and in a restored backup, feeds are suspended until you resume them, so
+a copy never reads your topics on its own. It goes on from where the database it was made from had read to. A
+view that comes without its rows starts where it was made to start.
+
 [A topic as a table](/pondra/sql/table-options/#a-topic-as-a-table) shows the view's options. A cluster that
 needs a sign-in, such as `SASL_SSL` with a user name and password, takes a secret with those fields, and its
 `SCOPE` lists its brokers as the `kafka://` address does. [CREATE SECRET](/pondra/sql/create-secret/#types-and-fields)
