@@ -99,6 +99,11 @@ pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterato
     if matches!(name.as_str(), "hop" | "session") {
         return placed(windows_place("0A000", format!("{}(…) isn't taken here.", name.to_uppercase())));
     }
+    // (Postgres's words for a window function that is given no window)
+    if matches!(name.as_str(), "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" | "ntile" | "lag" | "lead") {
+        let said = format!("window function {name} requires an OVER clause: {name}(…) OVER (ORDER BY …)");
+        return crate::codes::for_datafusion(crate::codes::coded("42P20", said));
+    }
     // (a function the spark set adds, in a build without it: refused by name, not hinted; `kept::spark_function`)
     if let Some(why) = crate::kept::spark_function(&name, cfg!(feature = "spark")) {
         return crate::codes::for_datafusion(crate::codes::coded("0A000", why));
@@ -407,11 +412,12 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (the pattern anchored at both ends; one that isn't a literal joined with `||`, where `concat` would read a NULL
         // pattern as '': a NULL pattern is a NULL answer)
         ("regexp_full_match", 2 | 3) => {
-            let whole = match string(a[1]) {
-                Some(p) => quote(&format!("\\A(?:{p})\\z")),
-                None => format!("'\\A(?:' || ({}) || ')\\z'", t[1]),
+            let (pattern, flags) = duck_pattern(a[1], a.get(2).copied())?;
+            let whole = match pattern {
+                Ok(p) => quote(&format!("\\A(?:{p})\\z")),
+                Err(p) => format!("'\\A(?:' || ({p}) || ')\\z'"),
             };
-            format!("regexp_like({}, {whole}{})", t[0], a.get(2).map(|f| format!(", {}", crate::text::print(*f))).unwrap_or_default())
+            format!("regexp_like({}, {whole}, {flags})", t[0])
         }
         ("make_timestamp", 1) => format!("to_timestamp_micros({})", t[0]),
         // (DuckDB's make_timestamptz(n): n microseconds after 1970-01-01 UTC, as a TIMESTAMPTZ; the same moment as make_timestamp's)
@@ -606,6 +612,25 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         }
         _ => return Ok(None),
     }))
+}
+
+/// The pattern of a function that DuckDB alone has, and its options as the flags of the Postgres one that stands for it (`pg_matches::duck_flags`), as SQL: a literal
+/// pattern as its text, any other as an expression (`Err`). The caller puts the pattern in a group of its own, so one the options say is a literal text (`l`) is
+/// escaped here.
+pub(crate) fn duck_pattern(pattern: &Expr, options: Option<&Expr>) -> Result<(std::result::Result<String, String>, String)> {
+    let given = options.and_then(string);
+    let flags = match (options, given) {
+        (Some(o), None) => format!("'p' || ({})", crate::text::print(o)),
+        (_, o) => quote(&pondra_base::pg_matches::duck_flags(o.unwrap_or_default())?.replace('q', "")),
+    };
+    let literal = given.is_some_and(|o| o.contains('l'));
+    let pattern = match string(pattern) {
+        Some(p) if literal => Ok(regex::escape(p)),
+        Some(p) => Ok(p.to_string()),
+        None if literal => Err(format!("regexp_escape({})", crate::text::print(pattern))),
+        None => Err(crate::text::print(pattern).to_string()),
+    };
+    Ok((pattern, flags))
 }
 
 /// `x` read by `format` as a clock with no zone, which DuckDB's `strptime`, MySQL's `str_to_date` and BigQuery's
@@ -1041,7 +1066,7 @@ mod duck {
                         (_, Some(pattern)) => {
                             let re = match compiled.take() {
                                 Some((q, re)) if q == pattern => re,
-                                _ => pondra_base::pg_matches::regex(pattern, "")?,
+                                _ => pondra_base::pg_matches::regex(pattern, if self.how == How::Regex { "p" } else { "" })?, // (DuckDB's `.` stops at a line's end: `duck_flags`)
                             };
                             let cut = pieces(&re, text, self.how == How::Regex);
                             compiled = Some((pattern.to_string(), re));
@@ -1361,7 +1386,8 @@ mod duck {
         fn add(&mut self, values: &ArrayRef, times: impl Fn(usize) -> u64) -> Result<()> {
             let keys = crate::sql_order::order_key(&self.field, values)?;
             let same = Arc::ptr_eq(&keys, values); // (a key that is the value is not held twice)
-            for i in (0..values.len()).filter(|&i| values.is_valid(i)) {
+            let nulls = values.logical_nulls(); // (a NULL of no type too)
+            for i in (0..values.len()).filter(|&i| nulls.as_ref().is_none_or(|n| n.is_valid(i))) {
                 let key = ScalarValue::try_from_array(&keys, i)?;
                 let n = times(i);
                 if let Some((_, count)) = self.counts.get_mut(&key) {
@@ -1949,6 +1975,7 @@ mod tests {
         let said = |n: &str| hinted(unknown(n), names).to_string();
         assert!(said("len").ends_with("Invalid function 'len'.\nDid you mean 'length'?"), "{}", said("len"));
         assert!(said("nope").ends_with("Invalid function 'nope'."), "{}", said("nope"));
+        assert!(said("row_number").contains("window function row_number requires an OVER clause"), "{}", said("row_number"));
         assert_eq!(hinted(unknown("len"), names).diagnostic().and_then(|d| d.span), span, "where it stood");
         let field = |r: Option<&str>, n: &str| match r { Some(r) => Column::new(Some(datafusion::common::TableReference::bare(r)), n), None => Column::new_unqualified(n) };
         let missing = |r: &str, f: Column| DataFusionError::SchemaError(Box::new(SchemaError::FieldNotFound { field: Box::new(f), valid_fields: vec![field(Some(r), "id"), field(Some(r), "category")] }), Box::new(None));

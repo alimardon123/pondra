@@ -912,7 +912,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
                 r.unproven.retain(|n| r.checks.iter().any(|(c, _)| c == n));
                 r.comments.retain(|c, _| these.contains(c));
                 // (but one its reader may move, as a table it only writes keeps its own: `nextval` answers it)
-                if !crate::seq::moved_by(scope, attached, false, [crate::text::join(&r.schema, &r.name).as_str()]) {
+                if !crate::seq::moved_by(scope, None, attached, false, [crate::text::join(&r.schema, &r.name).as_str()]) {
                     unseen.extend(r.identity.iter().filter(|(c, _)| !these.contains(*c)).map(|(_, i)| i.sequence.clone()));
                 }
                 r.identity.retain(|c, _| these.contains(c));
@@ -1632,7 +1632,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
         ("max_value", INT8), ("increment_by", INT8), ("cycle", BOOL), ("cache_size", INT8), ("last_value", INT8)],
         l.sequences.iter().map(|q| vec![s(q.schema.clone()), s(q.name.clone()), s(l.user.clone()), s(match q.shape.as_type { "SMALLINT" => "smallint", "INTEGER" => "integer", _ => "bigint" }),
             i8(q.shape.start), i8(q.shape.min), i8(q.shape.max), i8(q.shape.increment), b(q.shape.cycle), i8(q.shape.cache),
-            q.last.filter(|_| crate::seq::read_by(&l.rights.own, l.rights.attached.as_deref(), l.rights.takers(q.oid))).map_or_else(n, i8)]).collect());
+            q.last.filter(|_| crate::seq::read_by(&l.rights.own, Some(&q.lake_name), l.rights.attached.as_deref(), l.rights.takers(q.oid))).map_or_else(n, i8)]).collect());
     // The views Postgres builds over those.
     let rel_rows = |kind: char| l.rels.iter().filter(move |r| r.kind == kind);
     add!("pg_tables", &[("schemaname", TEXT), ("tablename", TEXT), ("tableowner", TEXT), ("tablespace", TEXT), ("hasindexes", BOOL), ("hasrules", BOOL), ("hastriggers", BOOL), ("rowsecurity", BOOL)],
@@ -2467,13 +2467,13 @@ fn takes(kind: &str, word: &str) -> Option<Takes> {
 
 /// Does `scope` hold what `takes` says? `granted`: on what, for a grant's; `taken`: the tables a sequence's values go into, of the
 /// database `db` where another's catalog is shown (`Rights::attached`).
-fn held(scope: &crate::rights::Scope, takes: &Takes, granted: impl Fn(&crate::rights::Scope, &Privilege) -> bool, db: Option<&str>, taken: &[String]) -> bool {
+fn held(scope: &crate::rights::Scope, takes: &Takes, granted: impl Fn(&crate::rights::Scope, &Privilege) -> bool, sequence: Option<&str>, db: Option<&str>, taken: &[String]) -> bool {
     use crate::rights::{may_scoped, Action, Object};
     match takes {
         Takes::Anyone => true,
         Takes::Grant(p) => granted(scope, p),
-        Takes::Nextval | Takes::Setval => crate::seq::moved_by(scope, db, matches!(takes, Takes::Setval), taken.iter().map(String::as_str)),
-        Takes::Stands => crate::seq::read_by(scope, db, taken.iter().map(String::as_str)),
+        Takes::Nextval | Takes::Setval => crate::seq::moved_by(scope, sequence, db, matches!(takes, Takes::Setval), taken.iter().map(String::as_str)),
+        Takes::Stands => crate::seq::read_by(scope, sequence, db, taken.iter().map(String::as_str)),
         Takes::Definer => may_scoped(scope, Action::Define, Object::Lake).is_ok(),
     }
 }
@@ -2507,7 +2507,7 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
             let by_oid = a[0].data_type().is_integer();
             let (oids, names) = if by_oid { (int_arg(&a[0])?, vec![None; n]) } else { (vec![None; n], text_arg(&a[0])?) };
             let words = text_arg(&a[a.len() - 1])?;
-            let sequences: std::collections::HashSet<u32> = l.sequences.iter().filter(|_| kind == "sequence").map(|q| q.oid).collect();
+            let sequences: HashMap<u32, String> = l.sequences.iter().filter(|_| kind == "sequence").map(|q| (q.oid, q.lake_name.clone())).collect();
             let answer = |i: usize| -> datafusion::error::Result<Option<bool>> {
                 let scope = match who.as_ref().map(|who| who[i].as_deref()) {
                     None => &l.rights.own,
@@ -2535,7 +2535,7 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
                 if !known {
                     return Ok(None);
                 }
-                if kind == "sequence" && !sequences.contains(&object) {
+                if kind == "sequence" && !sequences.contains_key(&object) {
                     // (by an oid NULL, not Postgres's refusal: `relkind = 'S' AND has_sequence_privilege(oid, …)` may ask it of every
                     // relation here, where Postgres asks it of the sequences alone)
                     return names[i].as_ref().map_or(Ok(None), |said| Err(for_datafusion(coded("42809", format!("\"{said}\" is not a sequence")))));
@@ -2561,7 +2561,7 @@ fn register_rights(ctx: &SessionContext, l: &Arc<Lakes>, relations: &NamedLater,
                     None => *p == Privilege::Select, // (Postgres's catalog, an index or a sequence: read by anyone, written by no one)
                 };
                 let taken = l.rights.taken.get(&object).map_or(&[][..], Vec::as_slice);
-                Ok(Some(asked.iter().any(|t| held(scope, t, &granted, l.rights.attached.as_deref(), taken))))
+                Ok(Some(asked.iter().any(|t| held(scope, t, &granted, sequences.get(&object).map(String::as_str), l.rights.attached.as_deref(), taken))))
             };
             Ok(Arc::new((0..n).map(answer).collect::<datafusion::error::Result<datafusion::arrow::array::BooleanArray>>()?))
         }));

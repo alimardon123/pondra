@@ -719,7 +719,7 @@ pub async fn schema_of(state: &SessionState, spec: &Spec, found: &[Found]) -> Re
     let store = found.first().context("no files")?.store.clone();
     let files = if matches!(spec.format.as_str(), "parquet" | "arrow") { found.iter().collect() } else { crate::file_shape::looked(found) };
     let files: Vec<ObjectMeta> = files.into_iter().map(|f| f.object.clone()).collect();
-    let columns = inferred(format.as_ref(), state, &store, &files).await.with_context(|| format!("reading {}", spec.urls.join(", ")))?;
+    let columns = inferred(format.as_ref(), state, &store, &files).await.map_err(|e| unread(e, &spec.format)).with_context(|| format!("reading {}", spec.urls.join(", ")))?;
     // (Parquet and Arrow files say their columns' types; every other format's are guessed from a sample, an extension's too)
     Ok(if matches!(spec.format.as_str(), "parquet" | "arrow") { columns } else { Columns { schema: blanks_as_text(columns.schema), ..columns } })
 }
@@ -738,6 +738,17 @@ fn blanks_as_text(s: SchemaRef) -> SchemaRef {
 pub async fn inferred(format: &dyn FileFormat, state: &dyn datafusion::catalog::Session, store: &Arc<dyn ObjectStore>, files: &[ObjectMeta]) -> Result<Columns> {
     let columns = noted(format, state, store, files).await?;
     Ok(Columns { schema: crate::column_types::outside(columns.schema), ..columns })
+}
+
+/// What a file that isn't of its format is told, a cut or an empty one too: 22P04 (bad_copy_file_format), where the readers' own words have no code (a lake's file
+/// that is broken is no slip of the statement's). A store's failure stays its own.
+fn unread(e: anyhow::Error, format: &str) -> anyhow::Error {
+    let said = crate::codes::words(&e);
+    let cut = ["Invalid Parquet file", "Parquet files are at least", "Failed to parse Arrow file", "EOF: "].iter().any(|w| said.contains(w));
+    match cut {
+        true => crate::codes::coded("22P04", format!("not a {format} file, or one that was cut short")),
+        false => e,
+    }
 }
 
 /// The files' columns, each of the one type that holds every file's (`file_types`). Files whose notes differ (pandas' metadata, each
@@ -1369,6 +1380,19 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::object_store::{memory::InMemory, path::Path, ObjectStoreExt, PutPayload};
     const WHOLE: &[String] = &[]; // (a file whose columns are the table's: no own order)
+
+    /// A file that isn't of the format it is read as is the statement's own slip (22P04); a store's failure isn't.
+    #[test]
+    fn a_file_of_another_format_is_said_plainly() {
+        let told = |said: &str| {
+            let e = super::unread(anyhow::Error::from(datafusion::error::DataFusionError::Execution(said.into())), "parquet").context("reading x.parquet");
+            (crate::codes::of(&e), crate::codes::words(&e))
+        };
+        for said in ["Parquet error: Invalid Parquet file. Corrupt footer", "Parquet files are at least 8 bytes long, but file length is 3"] {
+            assert_eq!(told(said), ("22P04", "reading x.parquet: not a parquet file, or one that was cut short".to_string()));
+        }
+        assert_eq!(told("error sending request for url").0, "58030");
+    }
 
     /// Only a web address has a query and a fragment: a file's `?` and `#` are its own marks, and its format and compression are
     /// its ending's (`format_of`, `compression_of`, `glob_at`, `listing_url`).
