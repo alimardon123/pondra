@@ -161,6 +161,21 @@ impl std::task::Wake for HandsOver {
     }
 }
 
+/// Said by a step that may hold its thread a while with no wait in it (a statement's parse, its plan), just before it: another
+/// thread of the runtime wakes and watches the sockets and the timers. A tokio worker watches them where it parks, and one
+/// that an event wakes runs what came of it itself. With nothing else to run it wakes no other, so while it planned one
+/// statement the node answered nobody, its other threads parked (12-27, 4 cores: a point read of 0.4 ms took up to 120 ms
+/// beside plans of 120 ms). Two empty tasks: the worker keeps the last it spawned for itself (its LIFO slot), and the one
+/// before it, or what stood there, goes to the queue, which wakes a parked worker. It finds little to run, and parks where
+/// the sockets are watched. On a page or a runtime of one thread there is no other to wake.
+pub fn long_step() {
+    #[cfg(not(target_arch = "wasm32"))]
+    if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread) {
+        tokio::spawn(std::future::ready(()));
+        tokio::spawn(std::future::ready(()));
+    }
+}
+
 /// `start`, a plan's run starting (`query::gather`), with the queries' runtime entered where [`off_node`] would send its
 /// partition tasks there. DataFusion spawns them where it runs, so started with it entered they are that runtime's tasks
 /// at once, each without a wait for it on the node's runtime: such a wait was a task there whose end woke a parked thread

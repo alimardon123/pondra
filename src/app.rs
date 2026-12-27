@@ -580,6 +580,7 @@ impl App {
                         crate::query::mark("parsed to logical plan");
                         let (state, logical) = df.into_parts(); // (its columns noted as it was planned: `engine::sql_from`)
                         let logical = crate::query::capped(logical, cap)?; // (one row more than it may have: it was cut, `answer::cut`)
+                        crate::spawns::long_step(); // (a table read while it was planned may have waited: `long_step`'s watch may be this thread's again)
                         let logical = state.optimize(&logical).map_err(|e| crate::query::said(&state, e))?; // (as `create_physical_plan`, the plan it optimized kept: what its filters were about, `learned.rs`)
                         if let Some(f) = &form {
                             Box::pin(f.keep(&ctx, parse.get(), &logical)).await;

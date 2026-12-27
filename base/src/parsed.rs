@@ -157,6 +157,9 @@ pub fn reads_back(s: &Statement) -> bool {
 /// read further into the text (a typo inside a hook's form points there), generic's on a tie. Not kept: generic's own
 /// answer for the text is its refusal.
 pub fn read(sql: &str) -> Result<Vec<Statement>, ParserError> {
+    if sql.len() > LONG {
+        crate::spawns::long_step();
+    }
     let refused = match generic(sql) {
         Ok(stmts) => return Ok(stmts),
         Err(e) => e,
@@ -174,6 +177,9 @@ pub fn read(sql: &str) -> Result<Vec<Statement>, ParserError> {
         Err(_) => Err(refused),
     }
 }
+
+/// A text longer than this many bytes takes about 0.1 ms and more to parse: other statements are answered meanwhile.
+const LONG: usize = 4096;
 
 /// Pondra's SQL, a language of the registry's (`languages.rs`): the core's, read as the front reads a statement (`pondra`).
 pub static LANGUAGE: crate::languages::Language = crate::languages::Language { name: "pondra", names: &["generic", "postgresql", "postgres", "ansi", "duckdb"], parse: statements, settled: None, inline: None, expr: None, about: "Pondra's SQL", type_name: None };
