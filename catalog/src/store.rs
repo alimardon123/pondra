@@ -1714,8 +1714,18 @@ impl TableMeta {
         }
     }
 
+    /// The UNIQUEs its leader checks (`enforced`), as one number: which a write says it gives no value of (`Looked::uniques`,
+    /// ADR-187). 0 with none.
+    pub fn uniques(&self) -> u64 {
+        let mut said = self.constraints.iter().filter(|c| c.is_checked_unique()).flat_map(|c| c.columns.iter().flat_map(|n| n.bytes().chain([0])).chain([1])).peekable();
+        match said.peek() {
+            None => 0,
+            Some(_) => crate::text::fnv_of(said),
+        }
+    }
+
     /// The rules a write's rows were checked against, when this entry is the one they were shaped for.
-    pub fn against(&self) -> crate::log::Against { crate::log::Against { ids: self.rule_ids().map(str::to_string).collect(), held: self.held_to(), parents: Default::default() } }
+    pub fn against(&self) -> crate::log::Against { crate::log::Against { ids: self.rule_ids().map(str::to_string).collect(), held: self.held_to(), parents: Default::default(), locked: None } }
 
     /// The table a write's rules see (`table_record::Table`), made from the rule fields alone: never `files` or the
     /// statistics. Each column SQL sees (`live`, the one mapping of stored names to SQL's) takes its rules by its
