@@ -1046,7 +1046,7 @@ impl Looks for TextCasts {
     /// Whether an expression casts to text, or is a cast an extension's reader takes. Its look, and the rule's skip, ask it of each
     /// expression.
     fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool {
-        to_text(e) || joins(e) || to_list(e) || self.0.iter().any(|r| (r.takes)(e))
+        to_text(e) || joins(e) || to_list(e) || is_cast_to_type(e) || self.0.iter().any(|r| (r.takes)(e))
     }
 }
 
@@ -1069,7 +1069,7 @@ impl AnalyzerRule for TextCasts {
             let schema = plan_schema(&plan)?;
             let compares = matches!(plan, LogicalPlan::Filter(_) | LogicalPlan::Join(_));
             let read = crate::optimize::named_exprs(plan, &mut |e| {
-                crate::optimize::expr_up(e, &mut |e| self.0.iter().try_fold(as_deep(e, &schema)?.transform_data(|e| leafed(e, &schema, compares))?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))
+                crate::optimize::expr_up(e, &mut |e| self.0.iter().try_fold(typed(e, &schema)?.transform_data(|e| as_deep(e, &schema))?.transform_data(|e| leafed(e, &schema, compares))?, |e, r| e.transform_data(|e| (r.read)(e, &schema))))
             })?;
             if read.transformed { read.map_data(reschema) } else { Ok(read) }
         })
@@ -1345,6 +1345,21 @@ fn called(e: Expr) -> Result<Transformed<Expr>> {
         }
         e => Transformed::no(e),
     })
+}
+
+/// Is `e` a call `cast_to_type(x, y)`, or `try_cast_to_type(x, y)`?
+fn is_cast_to_type(e: &Expr) -> bool { matches!(e, Expr::ScalarFunction(f) if f.args.len() == 2 && matches!(f.func.name(), "cast_to_type" | "try_cast_to_type")) }
+
+/// `cast_to_type(x, y)`, `x` as `y`'s type, as the cast it stands for, so that it rounds and reads its value as any cast does
+/// (DuckDB's too: `cast_to_type(1.5::DOUBLE, 5)` is 2). The simplifier would make it one past the rules that say how a cast does.
+fn typed(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let Expr::ScalarFunction(mut f) = e else { return Ok(Transformed::no(e)) };
+    let tries = f.func.name() == "try_cast_to_type";
+    if f.args.len() != 2 || !(tries || f.func.name() == "cast_to_type") {
+        return Ok(Transformed::no(Expr::ScalarFunction(f)));
+    }
+    let (t, x) = (f.args[1].get_type(schema)?, Box::new(f.args.swap_remove(0)));
+    Ok(Transformed::yes(if tries { Expr::TryCast(TryCast::new(x, t)) } else { Expr::Cast(Cast::new(x, t)) }))
 }
 
 /// Is `e` a cast to text?
@@ -1743,7 +1758,8 @@ mod tests {
         spark.sql("SET datafusion.sql_parser.dialect = 'spark'").await.unwrap().collect().await.unwrap();
         let pondra = "SELECT CAST(2.7 AS INT), CAST(-2.7 AS BIGINT), CAST(2.5 AS INT)";
         let cut = "SELECT CAST(pondra_truncate(2.7) AS INT), CAST(pondra_truncate(-2.7) AS BIGINT), CAST(pondra_truncate(2.5) AS INT)";
-        for (ctx, sql, want) in [(&plain, pondra, ["3", "-3", "3"]), (&spark, pondra, ["3", "-3", "3"]), (&plain, cut, ["2", "-2", "2"])] {
+        let typed = "SELECT cast_to_type(1.5::DOUBLE, 5), cast_to_type(2.5::DOUBLE, 5), try_cast_to_type('x', 5)";
+        for (ctx, sql, want) in [(&plain, pondra, ["3", "-3", "3"]), (&spark, pondra, ["3", "-3", "3"]), (&plain, cut, ["2", "-2", "2"]), (&plain, typed, ["2", "2", ""])] {
             let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
             let got: Vec<String> = (0..3).map(|i| array_value_to_string(batches[0].column(i), 0).unwrap()).collect();
             assert_eq!(got, want, "{sql}");
@@ -1763,6 +1779,7 @@ mod tests {
             ("SELECT CAST(TIMESTAMP '2024-01-02 03:04:05.123456' AS VARCHAR)", "2024-01-02 03:04:05.123456"),
             ("SELECT CAST(CAST('2024-01-02 03:04:05.123456789' AS TIMESTAMP(9)) AS VARCHAR)", "2024-01-02 03:04:05.123456789"),
             ("SELECT CAST(arrow_cast(TIMESTAMP '2024-01-02 03:04:05.120', 'Timestamp(Millisecond, None)') AS VARCHAR)", "2024-01-02 03:04:05.12"),
+            ("SELECT cast_to_type(TIMESTAMP '2024-01-02 03:04:05.120', 'x')", "2024-01-02 03:04:05.12"),
             ("SELECT CAST(TIME '03:04:05.5' AS VARCHAR)", "03:04:05.5"),
             ("SELECT CAST(CAST('2024-01-02 03:04:05.5+00' AS TIMESTAMPTZ) AS VARCHAR)", "2024-01-02 03:04:05.5+00"),
             ("SELECT CAST(arrow_cast(CAST('2024-01-02 03:04:05.5+00' AS TIMESTAMPTZ), 'Timestamp(Microsecond, Some(\"+05:30\"))') AS VARCHAR)", "2024-01-02 08:34:05.5+05:30"), // (the instant at +00, written at +05:30)
