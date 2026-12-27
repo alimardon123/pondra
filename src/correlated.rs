@@ -286,8 +286,9 @@ fn carried(asks: Asks, plan: &LogicalPlan, scope: &DFSchema) -> Result<Option<Be
                     let own = |e: &Expr| matches!(e, Expr::Column(c) if f.input.schema().field_from_column(c).is_ok_and(|f| !crate::sql_order::split(f)));
                     below.plain &= matches!(c, Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) if [(left, right), (right, left)].iter().any(|(l, r)| own(l) && !r.any_column_refs()));
                 }
-                // (a HAVING of a LATERAL's, or of an EXISTS's: the row an empty group has is lost, or kept)
-                (!below.lone || asks == Asks::Value).then_some(below)
+                // (a HAVING of an aggregate with no GROUP BY: the row it gives for no rows is lost or kept whatever the HAVING says of
+                // it, and a value but a count's took no heed of the HAVING at all)
+                (!below.lone).then_some(below)
             }
             LogicalPlan::Projection(x) => walk(&x.input, asks)?.filter(|b| !hides(p, &b.cols)),
             LogicalPlan::SubqueryAlias(x) => {
