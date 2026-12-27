@@ -6673,7 +6673,7 @@ mod tests {
             "strptime('x''''y', f)",
             "epoch('x''''y')",
             "regexp_extract('x''''y', '(.)')",
-            "regexp_extract(s, '(.)', 'x''''y')",
+            "regexp_extract(s, 'x''''y', 0, 'i')",
             "date_diff('day', 'x''''y', b)",
             "dateadd(day, 1, 'x''''y')",
             "date_add('x''''y', 1)",
@@ -6867,7 +6867,7 @@ mod tests {
         assert_eq!(call("count_if(k = 1) OVER (ORDER BY j)").unwrap(), "count(CASE WHEN k = 1 THEN 1 END) OVER (ORDER BY j)");
         assert_eq!(call("countif(k)").unwrap(), "count(CASE WHEN k THEN 1 END)");
         assert_eq!(call("isodow(d)").unwrap(), "CAST((CAST(date_part('dow', d) AS BIGINT) + 6) % 7 + 1 AS BIGINT)");
-        assert_eq!(call("regexp_full_match(y, '[pq]')").unwrap(), "regexp_like(y, '\\A(?:[pq])\\z')");
+        assert_eq!(call("regexp_full_match(y, '[pq]')").unwrap(), "regexp_like(y, '\\A(?:[pq])\\z', 'p')");
         assert_eq!(call("regexp_full_match(y, p, 'i')").unwrap(), "regexp_like(y, '\\A(?:' || (p) || ')\\z', 'i')");
         assert_eq!(call("make_timestamp(1000000)").unwrap(), "to_timestamp_micros(1000000)");
         // (DuckDB's names: their answers are in `tests/forms/duck_names.slt`)
