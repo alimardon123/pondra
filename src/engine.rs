@@ -284,7 +284,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::answer::Shown>().set(crate::column_types::show_of, crate::column_types::marked); // (a JSON or CSV answer shows it as text, an Arrow one says its type)
         r.section_mut::<crate::answer::Agent>().set(crate::set::agent_budget); // (`?format=agent`: the session's byte budget)
         let passes = r.section_mut::<crate::passes::Passes>();
-        for p in [crate::collations::pass(), crate::kept::pass(), crate::dialect_stmts::pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass(), crate::temp::pass(), crate::meant::pass(), crate::using::pass(), crate::sort_names::pass(), crate::headings::pass(), crate::folded::pass(), crate::dotted_keys::pass(), crate::twins::pass()].into_iter().chain(crate::friendly::passes()) {
+        for p in [crate::collations::pass(), crate::kept::pass(), crate::dialect_stmts::pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass(), crate::temp::pass(), crate::meant::pass(), crate::using::pass(), crate::sort_names::pass(), crate::headings::pass(), crate::folded::pass(), crate::dotted_keys::pass(), crate::twins::pass(), crate::whole_table::pass()].into_iter().chain(crate::friendly::passes()) {
             passes.add(p);
         }
         let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: a made table's columns named, `pondra.diff`, inline meaning's place, the expander, two schemas' tables of one name, DuckDB's forms, a query wrapped whole keeping its order, an item beside rows with a column's name, a subquery AT (…))
@@ -315,7 +315,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         #[cfg(feature = "lake")] // (a lake's sessions, and the memory watch it tells of its caches: `store::EngineHooks`)
         {
             *r.section_mut::<crate::store::EngineHooks>() = crate::store::EngineHooks { session: Some(session), on_a_page: Some(crate::in_task::planned), roots: Some(crate::oom::roots), wake: Some(crate::oom::wake), sessions: Some(sessions) };
-            *r.section_mut::<crate::log::Checks>() = crate::log::Checks { rows: Some(crate::rules::logged), routed: Some(crate::constraints::routed) };
+            *r.section_mut::<crate::log::Checks>() = crate::log::Checks { rows: Some(crate::rules::logged), routed: Some(crate::constraints::routed), appends: Some(crate::locks::appends) };
         }
         #[cfg(feature = "lake")] // (what a lake keeps for the engine's modules, `lake_state.rs`: each says what its state holds, `LakeState::ABOUT`)
         {
@@ -859,9 +859,33 @@ pub async fn view_plan(state: &datafusion::execution::SessionState, sql: &str) -
     })
 }
 
+/// The plan of `sql`, which asks a FROM item's columns for `whole_rows`: a name in it is no row (`whole_rows` asks once more, when
+/// it has written it).
+pub(crate) fn probed<'a>(state: &'a datafusion::execution::SessionState, sql: &'a str) -> futures::future::BoxFuture<'a, anyhow::Result<LogicalPlan>> {
+    Box::pin(planned_as(state, sql, None, true, false))
+}
+
 /// `planned_with`'s plan, in `state`. `again`: a VALUES refused for the two types of a column is read once more, its bare
 /// texts of the type its other rows have (`untyped::values`).
 async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>, again: bool) -> anyhow::Result<LogicalPlan> {
+    planned_as(state, sql, tree, again, true).await
+}
+
+/// The plan of `stmt`, `refused` for a name that no column has, with the FROM items of such a name written as their rows
+/// (`whole_rows`). What is written may be refused for what a query's other readings mend (a VALUES of two types, two columns of one
+/// name); the first refusal is the one given.
+async fn as_rows(state: &datafusion::execution::SessionState, mut stmt: datafusion::sql::parser::Statement, refused: datafusion::error::DataFusionError) -> datafusion::error::Result<LogicalPlan> {
+    if !crate::whole_rows::written(state, &mut stmt, &refused.to_string()).await {
+        return Err(refused);
+    }
+    match state.statement_to_plan(stmt.clone()).await {
+        Ok(plan) => Ok(plan),
+        Err(_) => probed(state, &stmt.to_string()).await.map_err(|_| refused),
+    }
+}
+
+/// `planned_in`, where a name may be a FROM item's row (`rows`), or is none.
+async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>, again: bool, rows: bool) -> anyhow::Result<LogicalPlan> {
     // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `Rewords`)
     // (and a query the front's looks parsed, planned from that parse, when the session parses as they did: `parsed_query`)
     let as_looks = parses_as_looks(state);
@@ -888,6 +912,9 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         if let (Ok(Some(stmt)), true) = (stmt.as_mut().map(crate::untyped::tree), crate::star_names::of_a_table(sql)) {
             crate::star_names::in_full(stmt, (&state.config_options().catalog.default_catalog, &|table| crate::temp::schema_naming(state, table)))?;
         }
+        if let (Ok(Some(stmt)), true) = (stmt.as_mut().map(crate::untyped::tree), crate::dropped_clauses::wanted(sql)) {
+            crate::dropped_clauses::refused(stmt, state)?;
+        }
         if let (Ok(stmt), true) = (&mut stmt, crate::quoted_numbers::may_quote_position(sql)) {
             crate::quoted_numbers::positions(stmt)?;
         }
@@ -908,20 +935,14 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
     let planned = match planned {
         // (only once it is refused, so a VALUES whose rows agree costs nothing for it)
         Err(refused) if again && crate::untyped::mixed(&refused.to_string()) => match whole(read().0)? {
-            Ok(stmt) => Box::pin(crate::untyped::values(state, stmt, refused)).await,
+            Ok(stmt) => match Box::pin(crate::untyped::values(state, stmt, refused)).await {
+                Err(refused) if rows && crate::whole_rows::refused(&refused.to_string()) => Box::pin(as_rows(state, whole(read().0)??, refused)).await,
+                planned => planned,
+            },
             Err(_) => Err(refused), // (it parsed before)
         },
         // (a name the planner reads as a column, which a FROM item of that name is as a row: Postgres's, `whole_rows`)
-        Err(refused) if crate::whole_rows::refused(&refused.to_string()) => {
-            let mut stmt = whole(read().0)??;
-            match crate::whole_rows::written(state, &mut stmt, &refused.to_string()).await {
-                true => match state.statement_to_plan(stmt).await {
-                    Ok(plan) => Ok(plan),
-                    Err(_) => Err(refused), // (the first refusal is the one given)
-                },
-                false => Err(refused),
-            }
-        }
+        Err(refused) if rows && crate::whole_rows::refused(&refused.to_string()) => Box::pin(as_rows(state, whole(read().0)??, refused)).await,
         // (two columns of one name, one given with no AS: both answered, as Postgres does, their names apart in the plan)
         Err(refused) if crate::friendly::alike(&refused.to_string()) => {
             let mut stmt = whole(read().0)??;
@@ -937,6 +958,14 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
                 }
             }
             planned
+        }
+        // (a key that a GROUP BY names twice, inside another query: named once)
+        Err(refused) if crate::whole_groups::names_twice(&refused.to_string()) => {
+            let mut stmt = whole(read().0)??;
+            match crate::whole_groups::once(&mut stmt) {
+                true => Box::pin(state.statement_to_plan(stmt)).await,
+                false => Err(crate::codes::refused("0A000", "GROUP BY names one key twice: name it once")),
+            }
         }
         // (a column beside a GROUP BY that a table's key tells: planned once more with each table's key told)
         Err(refused) if crate::true_keys::ungrouped(&refused.to_string()) => {
