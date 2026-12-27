@@ -9,14 +9,14 @@ k,amount,at,day,note
 2,2.5,2024-02-01 10:00:00.25,2024-02-01 12:00:00,late
 
 query ITTTTT
-SELECT k, amount, typeof(amount), at, day, note FROM 'months/*.csv' ORDER BY k
+SELECT k, amount, typeof(amount), at::TEXT, day::TEXT, note FROM 'months/*.csv' ORDER BY k
 ----
 1 5 DOUBLE 2024-01-01 10:00:00 2024-01-01 00:00:00 7
 2 2.5 DOUBLE 2024-02-01 10:00:00.25 2024-02-01 12:00:00 late
 
 # (types says what a column is, whatever was guessed)
 query TT
-SELECT typeof(amount), sum(amount) FROM read_csv('months/*.csv', types => {'amount': 'DECIMAL(10,2)'}) GROUP BY 1
+SELECT typeof(amount), sum(amount)::TEXT FROM read_csv('months/*.csv', types => {'amount': 'DECIMAL(10,2)'}) GROUP BY 1
 ----
 DECIMAL(10,2) 7.50
 
@@ -57,7 +57,7 @@ k,l,b,i,u
 2,"[3, NULL]",,,
 
 query ITTTTT
-SELECT k, n, l[1], b = '\x00ff'::BYTEA, i, u FROM read_csv('parts/**/*.csv', types => {'n': 'VARCHAR', 'l': 'BIGINT[]', 'b': 'BYTEA', 'i': 'INTERVAL', 'u': 'UUID'}) ORDER BY k
+SELECT k, n, l[1], b = '\x00ff'::BYTEA, i::TEXT, u FROM read_csv('parts/**/*.csv', types => {'n': 'VARCHAR', 'l': 'BIGINT[]', 'b': 'BYTEA', 'i': 'INTERVAL', 'u': 'UUID'}) ORDER BY k
 ----
 1 01 1 true 1 day 02:00:00 00000001-0000-4000-8000-000000000001
 2 02 3 NULL NULL NULL

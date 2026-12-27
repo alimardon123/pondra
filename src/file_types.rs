@@ -3,7 +3,7 @@
 //!
 //! A CSV's and a JSON file's types are guesses, so theirs is what one file with the rows of them all would have been given
 //! (`guessed`): a DOUBLE for the first, a text for what nothing else holds, which any value there is read as. A Parquet and an Arrow
-//! file say their types, so only what loses nothing is made one (`stored`): numbers, moments of one zone, texts, and lists and
+//! file say their types, so only what keeps each value is made one (`stored`): numbers (a DOUBLE where any file has one), moments of one zone, texts, and lists and
 //! structs of such. A column that is a number here and a text there is refused, by the names of both files.
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use pondra_base::united::{items, united};
@@ -99,8 +99,8 @@ fn guess(a: &DataType, b: &DataType) -> DataType {
     }
 }
 
-/// The type that holds every value of two that files say, None where none does. A REAL beside a whole number or a DECIMAL is a DOUBLE:
-/// a REAL has seven digits.
+/// The type that holds every value of two that files say, None where none does. A REAL or DOUBLE beside a whole number or a DECIMAL
+/// is a DOUBLE, as a UNION ALL of the two is: a number of more than 15 digits is then the DOUBLE nearest to it.
 fn kept(a: &DataType, b: &DataType) -> Option<DataType> {
     use DataType::*;
     let binary = |t: &DataType| matches!(t, Binary | LargeBinary | BinaryView);
@@ -111,7 +111,9 @@ fn kept(a: &DataType, b: &DataType) -> Option<DataType> {
         _ if a.is_floating() && b.is_floating() => Some(if a.primitive_width() > b.primitive_width() { a.clone() } else { b.clone() }),
         _ if a.is_numeric() && b.is_numeric() && (a.is_floating() || b.is_floating()) => Some(Float64),
         _ if a.is_numeric() && b.is_numeric() => united(&[a.clone(), b.clone()]).filter(|t| [a, b].iter().all(|from| whole(from, t))),
-        _ if a.is_string() && b.is_string() || binary(a) && binary(b) => united(&[a.clone(), b.clone()]),
+        _ if a.is_string() && b.is_string() => united(&[a.clone(), b.clone()]),
+        _ if binary(a) && binary(b) => Some(LargeBinary),
+        (Date32, Date64) | (Date64, Date32) => Some(Date64),
         _ => None,
     }
 }
@@ -175,6 +177,8 @@ mod tests {
             (Int8, UInt8, Int16),
             (Int64, UInt64, Decimal128(20, 0)),
             (Float32, Float64, Float64),
+            (Binary, LargeBinary, LargeBinary),
+            (Date32, Date64, Date64),
             (Float32, Int32, Float64),
             (Decimal128(10, 2), Float32, Float64),
             (Decimal128(10, 2), Decimal128(12, 4), Decimal128(12, 4)),

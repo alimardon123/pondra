@@ -19,7 +19,8 @@ anew for every file; a JSON object was made in full, and a set of types for each
    been given: whole numbers and others are DOUBLE, times take the finer part of a second, a date beside a time is a time, and everything else
    that differs is text, which any value there can be read as. A list's items and a struct's fields are looked at the same way, each by itself.
 2. **A type that a file says is kept unless one holds it whole** (`file_types::stored`). Parquet and Arrow files say their types, so two of them are made one only
-   where no value changes: whole numbers, decimals that fit 38 digits, times of one zone, texts; a REAL beside a whole number is DOUBLE. Anything else is refused,
+   where each value stays what it is: whole numbers, decimals that fit 38 digits, times of one zone, texts. Where one is REAL or DOUBLE, a whole number and a DECIMAL
+   are DOUBLE too, as a UNION ALL of the files is: past 15 digits that is the DOUBLE nearest to them. Anything else is refused,
    by the names of the two files and of the two types, with what to write: `columns => {'a': 'VARCHAR', …}`. DuckDB takes the first file's type there, so
    the answer depends on the files' names.
 3. **What the caller says goes first.** A column named in `types` or `columns` is read as that, whatever the files hold. `types` takes what a CSV's text
