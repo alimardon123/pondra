@@ -49,7 +49,7 @@ SELECT b.id FROM nb b WHERE b.i IN (SELECT b.i FROM nj WHERE nj.id = b.id) ORDER
 1
 2
 
-query IT
+query IT rowsort
 UPDATE nb b SET w = (SELECT b.w || b.i FROM nj WHERE nj.id = b.id) WHERE b.id < 3 RETURNING b.id, b.w
 ----
 1 x10
