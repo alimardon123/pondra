@@ -72,6 +72,13 @@ lake's files, so these examples have no shell tab.
       .sort("id")
       .show()
     )`}
+  javascript={`// The orders of one day file, in order
+    console.log(
+      await db
+        .readCsv("orders/day1.csv")
+        .select("id", "item", "amount")
+        .sort("id")
+    );`}
   pyspark={`# The orders of one day file, in order
     (
       spark.read.csv("orders/day1.csv", header=True, inferSchema=True)
@@ -136,7 +143,6 @@ A node reads a bucket with a [secret](/pondra/sql/create-secret/) whose scope co
 secret once. The keys stay in the lake, and no query shows them.
 
 <Ways
-  ours
   sql={`-- The key for one bucket, kept sealed in the lake
     CREATE OR REPLACE SECRET sales_s3 (
       TYPE s3,
@@ -145,6 +151,25 @@ secret once. The keys stay in the lake, and no query shows them.
       REGION 'eu-west-1',
       SCOPE 's3://my-bucket'
     )`}
+  python={`# The key for one bucket, kept sealed in the lake
+    db.create_secret(
+        "sales_s3",
+        "s3",
+        replace=True,
+        key_id="my-key-id",
+        secret="my-secret",
+        region="eu-west-1",
+        scope="s3://my-bucket",
+    )`}
+  javascript={`// The key for one bucket, kept sealed in the lake
+    await db.createSecret("sales_s3", "s3", {
+      replace: true,
+      key_id: "my-key-id",
+      secret: "my-secret",
+      region: "eu-west-1",
+      scope: "s3://my-bucket",
+    });`}
+  ours
   then={`SELECT name, type, scope FROM secrets() ORDER BY name`}
 />
 
