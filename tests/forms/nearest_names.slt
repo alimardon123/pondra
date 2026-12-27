@@ -1,0 +1,171 @@
+# A table's name in a subquery is the nearest query's that has a table of it, before a column of that name there
+statement ok
+CREATE TABLE nb (id INT PRIMARY KEY, i INT, w TEXT)
+
+statement ok
+CREATE TABLE nj (id INT, b JSONB)
+
+statement ok
+INSERT INTO nb VALUES (1, 10, 'x'), (2, 20, 'y'), (3, NULL, 'z')
+
+statement ok
+INSERT INTO nj VALUES (1, '{"i": 99, "w": "field"}'), (2, '{"i": 98}'), (4, '{"i": 97}')
+
+query II
+SELECT b.id, (SELECT b.i FROM nj WHERE nj.id = b.id) AS i FROM nb b ORDER BY b.id
+----
+1 10
+2 20
+3 NULL
+
+query I
+SELECT b.id FROM nb b WHERE EXISTS (SELECT 1 FROM nj WHERE nj.id = b.id AND b.i = 10) ORDER BY b.id
+----
+1
+
+query IT
+SELECT b.id, (SELECT b.w || nj.id FROM nj WHERE nj.id = b.id) AS w FROM nb b ORDER BY b.id
+----
+1 x1
+2 y2
+3 NULL
+
+query II
+SELECT b.id, (SELECT count(*) FROM nj WHERE b.i > 15) AS n FROM nb b ORDER BY b.id
+----
+1 0
+2 3
+3 0
+
+query II
+SELECT b.id, x.i FROM nb b, LATERAL (SELECT b.i FROM nj WHERE nj.id = b.id) x ORDER BY b.id
+----
+1 10
+2 20
+
+query I
+SELECT b.id FROM nb b WHERE b.i IN (SELECT b.i FROM nj WHERE nj.id = b.id) ORDER BY b.id
+----
+1
+2
+
+query IT
+UPDATE nb b SET w = (SELECT b.w || b.i FROM nj WHERE nj.id = b.id) WHERE b.id < 3 RETURNING b.id, b.w
+----
+1 x10
+2 y20
+
+# Every NaN is one value, the one an invalid operation makes too
+statement ok
+CREATE TABLE nf (id INT, x DOUBLE PRECISION, y DOUBLE PRECISION)
+
+statement ok
+INSERT INTO nf VALUES (1, 'NaN', 0), (2, 'Infinity', 'Infinity'), (3, '-Infinity', '-Infinity'), (4, 1, 1)
+
+query II
+SELECT count(DISTINCT x - y) AS n, count(*) AS m FROM nf
+----
+2 4
+
+query I
+SELECT count(*) AS n FROM (SELECT x - y AS d FROM nf GROUP BY x - y) q
+----
+2
+
+query I
+SELECT count(*) AS n FROM (SELECT DISTINCT x - y AS d, 1 AS k FROM nf) q
+----
+2
+
+query II
+SELECT a.id, b.id FROM nf a JOIN nf b ON a.x - a.y = b.x - b.y ORDER BY a.id, b.id
+----
+1 1
+1 2
+1 3
+2 1
+2 2
+2 3
+3 1
+3 2
+3 3
+4 4
+
+query I
+SELECT id FROM nf WHERE x - y = 'NaN'::float8 ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT count(*) AS n FROM (SELECT x - y FROM nf UNION SELECT 'NaN'::float8) q
+----
+2
+
+query II
+SELECT id, rank() OVER (ORDER BY x - y DESC) AS r FROM nf ORDER BY id
+----
+1 1
+2 1
+3 1
+4 4
+
+query TT
+SELECT max(x - y)::text AS a, min(x - y)::text AS b FROM nf
+----
+NaN 0.0
+
+query I
+SELECT id FROM nf ORDER BY x - y DESC, id
+----
+1
+2
+3
+4
+
+query II
+SELECT id, count(*) OVER (PARTITION BY x - y) AS n FROM nf ORDER BY id
+----
+1 3
+2 3
+3 3
+4 1
+
+query I
+SELECT count(*) AS n FROM nf WHERE x - y > 1e300
+----
+3
+
+query I
+SELECT count(*) AS n FROM nf a WHERE a.x - a.y NOT IN (SELECT b.x - b.y FROM nf b WHERE b.id = 1)
+----
+1
+
+query I
+SELECT count(*) AS n FROM (SELECT (x - y)::real AS d FROM nf GROUP BY (x - y)::real) q
+----
+2
+
+# A scalar subquery is NULL where it has no rows, whatever its column says
+query IT
+SELECT coalesce((SELECT 1 WHERE false), 7) AS a, (SELECT 1 WHERE false) IS NULL AS b
+----
+7 true
+
+query IT
+SELECT coalesce((SELECT nj.id FROM nj WHERE nj.id = 4 AND false), -1) AS a, (SELECT count(*) FROM nj WHERE false GROUP BY nj.id) IS NULL AS b
+----
+-1 true
+
+query II
+SELECT nb.id, coalesce((SELECT 5 FROM nj WHERE nj.id = nb.id), 0) AS a FROM nb ORDER BY nb.id
+----
+1 5
+2 5
+3 0
+
+query I
+SELECT nb.id FROM nb WHERE (SELECT 5 FROM nj WHERE nj.id = nb.id) IS NULL ORDER BY nb.id
+----
+3

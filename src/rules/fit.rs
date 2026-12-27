@@ -53,8 +53,8 @@ pub fn joined(given: &SchemaRef, batches: Vec<RecordBatch>, s: &SchemaRef) -> Re
 }
 
 /// A column as type `t`, or an error saying which value wouldn't go (never a quiet NULL), each value and each part of a
-/// list, a struct or a map read as a query's cast reads it (`leaves::cast_as`, 12-08 audit H1).
-pub fn strict(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> { Ok(crate::leaves::cast_as(c, t, false)?) }
+/// list, a struct or a map read as a query's cast reads it (`leaves::cast_as`, 12-08 audit H1). A NaN is kept as the one NaN.
+pub fn strict(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> { Ok(datafusion::common::utils::one_nan(crate::leaves::cast_as(c, t, false)?)) }
 
 /// `strict`, into a column of `f`: text given for a column type whose storage isn't text (INET, its field marked) is read as
 /// that type, or refused in its words (`column_types::parsed`).

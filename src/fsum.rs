@@ -62,8 +62,12 @@ pub(crate) fn error_of(hi: f64, lo: f64) -> f64 {
 }
 
 pub(crate) fn total(hi: f64, lo: f64) -> f64 {
-    if hi.is_finite() { hi + lo } else { hi }
+    if hi.is_finite() { hi + lo } else { one_nan(hi) }
 }
+
+/// An answer worked out here, a NaN as the one NaN there is (`datafusion::common::utils::one_nan`): ∞ - ∞ gives one with its
+/// sign bit set, which a comparison would hold for less than every number.
+pub(crate) fn one_nan(v: f64) -> f64 { if v.is_nan() { f64::NAN } else { v } }
 
 /// DataFusion's `sum`, and its signature with a BOOLEAN taken as an integer: 1 where it is true, 0 where it is false.
 #[derive(Debug, PartialEq, Eq)]

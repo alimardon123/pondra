@@ -12,7 +12,7 @@
 //! exact and as quick as a plain sum, in the same state columns (`Wholes`). DISTINCT stays DataFusion's own. A window whose
 //! frame's first row moves never takes a value back out of its sums (`slides::Frame`; an average's are `fsum`'s): a large one would
 //! leave its rounding behind.
-use crate::fsum::{add, add_partial, error_of};
+use crate::fsum::{add, add_partial, error_of, one_nan};
 use crate::slides::{Frame, Tally};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, Float64Array, Int64Array, PrimitiveArray};
 use datafusion::arrow::compute::cast;
@@ -264,12 +264,12 @@ impl Moments {
                     return Some(0.0);
                 }
                 let v = self.m2() / d as f64;
-                Some(match (root, self.big) {
+                Some(one_nan(match (root, self.big) {
                     (false, false) => v,
                     (false, true) => v * UP * UP,
                     (true, false) => v.sqrt(),
                     (true, true) => v.sqrt() * UP,
-                })
+                }))
             }
         }
     }
@@ -309,7 +309,7 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
 pub(crate) fn quotient(s: f64, e: f64, n: f64) -> f64 {
     let q = s / n;
     if !q.is_finite() {
-        return q;
+        return one_nan(q);
     }
     q + ((-q).mul_add(n, s) + e) / n
 }
