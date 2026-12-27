@@ -21,13 +21,18 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlan;
 use std::sync::Arc;
 
-/// Morsels a partition's share is cut into, at most. Finer leaves less for the last core, but DataFusion 55 copies a
-/// file's whole footer each time it opens a range of a file without a page index (DuckDB's and pyarrow's): at 16 a
-/// partition TPC-DS q88, eight scans of store_sales, ran 11% slower; at 4, within its noise.
+/// Morsels a partition's share is cut into, at most, of files cut by their bytes. Finer leaves less for the last core, but each is
+/// opened, and one that no row group starts in for nothing: at 16 a partition TPC-DS q88, eight scans of store_sales, ran 11% slower
+/// (12-01, when an open also copied a file's footer); at 4, within its noise.
 const PER_PARTITION: usize = 4;
 
 /// The least a morsel holds, in file bytes: a small file isn't worth the opens.
 const LEAST: u64 = 16 << 20;
+
+/// The same where a file's entry or footer says where its row groups start (`by_groups`): a morsel is whole row groups then and none is
+/// empty, so they are finer. (A bucket is asked no more often: a reader asks for each row group's columns by themselves.)
+const PER_PARTITION_GROUPS: usize = 16;
+const LEAST_GROUPS: u64 = 4 << 20;
 
 /// The least of a CSV's or a JSON file's on this machine, whose bytes take a core several times as long as a Parquet file's: a
 /// load of 116 MB was seven morsels for four cores, one or two of them with nothing left to take for its last quarter. (Of a
@@ -187,12 +192,37 @@ fn finer(files: &FileScanConfig) -> Option<Vec<FileGroup>> {
         return None;
     }
     let bytes: u64 = all.iter().map(|f| f.effective_size()).sum();
-    let morsels = usize::try_from(bytes / least(files)).unwrap_or(usize::MAX).min(parts * PER_PARTITION);
-    if morsels <= all.len() {
-        return None;
+    let cut = match by_groups(&all, LEAST_GROUPS.max(bytes / (parts * PER_PARTITION_GROUPS) as u64) as i64) {
+        Some(cut) => cut,
+        None => {
+            let morsels = usize::try_from(bytes / least(files)).unwrap_or(usize::MAX).min(parts * PER_PARTITION);
+            if morsels <= all.len() {
+                return None;
+            }
+            files.file_source.repartitioned(morsels, 0, None, files).ok()??.file_groups.into_iter().flat_map(FileGroup::into_inner).collect()
+        }
+    };
+    (cut.len() >= parts && cut.len() > all.len()).then(|| (0..parts).map(|i| FileGroup::new(cut[i * cut.len() / parts..(i + 1) * cut.len() / parts].to_vec())).collect())
+}
+
+/// `files` cut where row groups of theirs start, each piece of `least` bytes or more but a file's last; `None` where one doesn't say where.
+fn by_groups(files: &[&PartitionedFile], least: i64) -> Option<Vec<PartitionedFile>> {
+    let mut pieces = vec![];
+    for file in joined(files.iter().map(|f| (*f).clone()).collect()) {
+        let starts = &file.extension::<crate::scan::RangesOfRows>()?.starts;
+        if starts.is_empty() {
+            return None;
+        }
+        let (mut from, end) = file.range.as_ref().map_or((0, file.object_meta.size as i64), |r| (r.start, r.end));
+        for at in starts.iter().map(|at| *at as i64).filter(|at| *at < end) {
+            if at - from >= least {
+                pieces.push(file.clone().with_range(from, at));
+                from = at;
+            }
+        }
+        pieces.push(file.clone().with_range(from, end));
     }
-    let cut: Vec<_> = files.file_source.repartitioned(morsels, 0, None, files).ok()??.file_groups.into_iter().flat_map(FileGroup::into_inner).collect();
-    (cut.len() >= parts).then(|| (0..parts).map(|i| FileGroup::new(cut[i * cut.len() / parts..(i + 1) * cut.len() / parts].to_vec())).collect())
+    Some(pieces)
 }
 
 #[cfg(test)]
@@ -250,6 +280,37 @@ mod tests {
             let total: i64 = r.iter().filter(|x| x.0.ends_with(f)).map(|x| x.2 - x.1).sum();
             assert_eq!(total, 300 << 20, "{f}: {r:?}");
         }
+    }
+
+    /// Files that say where their row groups start are cut there, into pieces of 4 MB and more: each group read once, by one piece, and
+    /// no piece with none; one group bigger than that is a piece, and where one file doesn't say, all are cut by their bytes.
+    #[test]
+    fn a_file_is_cut_where_its_row_groups_start() {
+        let file = |name: &str, group: u64, groups: u64| {
+            let starts: Vec<u64> = (0..groups).map(|g| 4 + g * group).collect();
+            (PartitionedFile::new(name, 4 + group * groups + (100 << 10)).with_extension(crate::scan::RangesOfRows { starts: starts.clone(), words: vec![] }), starts)
+        };
+        let read = |files: &[(PartitionedFile, Vec<u64>)]| {
+            // (as DataFusion cuts them: four ranges by their bytes)
+            let all = scan(files.iter().map(|(f, _)| vec![f.clone()]).collect());
+            let four = all.file_source.repartitioned(4, 0, None, &all).unwrap().unwrap();
+            let cut = finer(&four)?;
+            assert_eq!(cut.len(), 4);
+            let groups: Vec<usize> = ranges(&cut).iter().map(|(name, from, to)| {
+                let starts = &files.iter().find(|(f, _)| f.object_meta.location.as_ref() == name).unwrap().1;
+                starts.iter().filter(|s| (*from..*to).contains(&(**s as i64))).count()
+            }).collect();
+            assert_eq!(groups.iter().sum::<usize>(), files.iter().map(|(_, s)| s.len()).sum::<usize>());
+            Some(groups)
+        };
+        assert_eq!(read(&[file("a", 5 << 19, 90)]), Some(vec![2; 45]), "2.5 MB each");
+        assert_eq!(read(&[file("a", 40 << 20, 6)]), Some(vec![1; 6]));
+        assert_eq!(read(&[file("a", 3 << 20, 9), file("b", 9 << 20, 5)]), Some(vec![2, 2, 2, 2, 1, 1, 1, 1, 1, 1]));
+        assert_eq!(read(&[file("a", 1 << 20, 1_000)]).map(|r| (r.len(), r[0])), Some((63, 16)), "sixteen a core at most");
+        assert_eq!(read(&[file("a", 1 << 20, 4)]), None, "one piece");
+        let (whole, (plain, _)) = (file("a", 5 << 19, 90), file("b", 1, 0));
+        let cut = finer(&scan(vec![vec![whole.0], vec![PartitionedFile { object_meta: PartitionedFile::new("b", 300 << 20).object_meta, ..plain }]])).unwrap();
+        assert!(ranges(&cut).len() <= 2 * PER_PARTITION + 2, "by their bytes: {:?}", ranges(&cut));
     }
 
     #[test]
