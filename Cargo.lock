@@ -4500,6 +4500,7 @@ dependencies = [
  "pondra-base",
  "pondra-tokio-web",
  "reqwest",
+ "rustls-native-certs",
  "serde_json",
  "sha1",
  "sha2 0.11.0",

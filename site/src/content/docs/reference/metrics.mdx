@@ -125,6 +125,8 @@ A counter only grows, so watch how fast it grows. A gauge is a level, so watch t
 | What does the bucket cost? | `pondra_object_requests_total`, by `op` | `list` or `write` grows faster than the work does |
 | Do queries skip the files they don't need? | `pondra_files_skipped_total` beside `pondra_files_scanned_total` | few are skipped: see [CLUSTER BY](/pondra/sql/create-table/#cluster-by) |
 | Are traces lost? | `pondra_spans_dropped_total` | it grows at all |
+| Is a certificate about to end? | `pondra_tls_certificate_expires_seconds`, as Unix time | it is within two weeks of now: renew its files, and the node shows them with no restart |
+| Are new certificate files refused? | `pondra_tls_certificate_refused` | it is 1: the log says why |
 
 These are rules for Prometheus that say so:
 
@@ -198,6 +200,8 @@ under steady writes.
 | `pondra_spans_dropped_total` | counter | spans not sent: the queue was full (OTEL_BSP_MAX_QUEUE_SIZE), or the collector refused or could not be reached |
 | `pondra_spread_fewer_total` | counter | statements run from here over fewer members than are live: `release`, members running another release left out (a rolling upgrade); `needs`, members lacking a fact the statement's functions need left out (a Python function, on a member without Python); `planned`, a shuffle whose members planned it apart, run here instead |
 | `pondra_spread_queries_total` | counter | queries run across the cluster from here |
+| `pondra_tls_certificate_expires_seconds` | gauge | when the certificate the doors show ends, as Unix time; no row without TLS |
+| `pondra_tls_certificate_refused` | gauge | 1 while the certificate's files hold a pair that isn't shown (the log says why), else 0; no row without TLS |
 | `pondra_view_runs_away_total` | counter | views' runs (windows, sessions, and views kept by key or run whole, which the leader then commits) run on another node than the leader: `sent`, the leader's handed to a member; `taken`, a member's taken from its leader |
 | `pondra_visible_segment` | gauge | newest log segment readable here |
 | `pondra_wire_bytes_total` | counter | bytes other nodes sent this node, compressed as sent |

@@ -350,6 +350,8 @@ type change they would notice.
   new one. `--force` writes ours over the file, so an edit you made to it is lost: put that edit back by hand after.
 - **A backup that stopped** is named by `pondra status --all`: a suspended task, a run that failed, or a schedule that
   has not run for two ticks. The project's [backup](/pondra/guides/backups/#a-projects-way) is set in `pondra.toml`.
+- **A certificate that ends** is named by `pondra status --all` within 14 days of its end, once it has ended, or when its
+  new files are refused: renew the files, and the server shows them with no restart (see [security](/pondra/guides/security/)).
 - **Tokens are printed once** when they can't be stored. Keep them where only `main`'s jobs read them.
 - **Refused on a protected database:** a change by hand to a project's object, a column that people still read,
   and an apply by a user without `APPLY`. Each is refused by name, with the way out.

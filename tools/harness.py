@@ -17689,6 +17689,37 @@ def safety():
     checks["a renewed certificate is shown without a restart; files torn mid-write leave the one shown before"] = \
         before != after and after == ssl.PEM_cert_to_DER_cert(open(renewed).read()) and torn == after and http_(P, "/sql", b"SELECT 1 AS x", secure=True) == (200, '[{"x":1}]')
 
+    # Without --tls-ca the system's authorities check a renewal (ADR-224): a node whose SSL_CERT_FILE is the test authority, and
+    # no --tls-ca, shows a renewal that authority signed with no restart, refuses a self-signed one that names the node, and
+    # its metrics say when the shown certificate ends and that the new files are refused.
+    sys_crt, sys_key = os.path.join(here, "sys.pem"), os.path.join(here, "sys.key")
+    shutil.copy(renewed, sys_crt)
+    shutil.copy(renewed_key, sys_key)
+    sysn = Node(new_lake(), P + 40, env={"SSL_CERT_FILE": ca}, tls_cert=sys_crt, tls_key=sys_key).start()
+    def shown_at(port):
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as s, ssl.create_default_context(cafile=ca).wrap_socket(s, server_hostname="127.0.0.1") as t:
+            return t.getpeercert(binary_form=True)
+    sys_first = shown_at(P + 40)
+    renewed2, renewed2_csr, renewed2_key, selfy, selfy_key = [os.path.join(here, n) for n in ("renewed2.pem", "renewed2.csr", "renewed2.key", "selfy.pem", "selfy.key")]
+    sh("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", renewed2_key, "-out", renewed2_csr, "-subj", "/CN=pondra node")
+    sh("openssl", "x509", "-req", "-in", renewed2_csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial", "-out", renewed2, "-days", "2", "-extfile", ext)
+    shutil.copy(renewed2_key, sys_key)
+    shutil.copy(renewed2, sys_crt)
+    time.sleep(1.2)
+    sys_renewed = shown_at(P + 40)
+    sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", selfy_key, "-out", selfy, "-days", "2", "-subj", "/CN=pondra node", "-addext", "subjectAltName=IP:127.0.0.1")
+    shutil.copy(selfy_key, sys_key)
+    shutil.copy(selfy, sys_crt)
+    time.sleep(1.2)
+    sys_self = shown_at(P + 40)  # (refused: the one shown before stays)
+    sys_metrics = {r["name"]: r["value"] for r in sql(P + 40, "SELECT name, value FROM pondra.metrics WHERE name LIKE 'tls_certificate%'")}
+    expires = ssl.cert_time_to_seconds(subprocess.run(["openssl", "x509", "-noout", "-enddate", "-in", renewed2], capture_output=True, text=True).stdout.strip().split("=", 1)[1])
+    info["system_roots"] = {"first": sys_first == ssl.PEM_cert_to_DER_cert(open(renewed).read()), "renewed": sys_renewed == ssl.PEM_cert_to_DER_cert(open(renewed2).read()), "self_signed_kept": sys_self == sys_renewed, "metrics": sys_metrics}
+    checks["without --tls-ca the system's authorities take a renewal they sign with no restart, and refuse a self-signed one that names the node"] = \
+        info["system_roots"]["first"] and info["system_roots"]["renewed"] and info["system_roots"]["self_signed_kept"] \
+        and sys_metrics.get("tls_certificate_expires_seconds") == expires and sys_metrics.get("tls_certificate_refused") == 1
+    sysn.kill()
+
     # A browser page the user visits is kept off an open node by `auth::cross_site` at the guard
     # (its own test block is below, in `users`). Here we only check the settings endpoint's own
     # belt: `web()` reaches it over plain HTTP from this machine, with or without a browser Origin.

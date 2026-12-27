@@ -221,9 +221,13 @@ curl -s --cacert node.pem https://127.0.0.1:8096/sql \
 Clients trust it as they trust any server's: the system's authorities, or the file itself. Python takes
 `ca="node.pem"` in `connect()`, and the [clients' references](/pondra/reference/python/) name the others.
 
-A renewed certificate needs no restart when the nodes trust an authority (`--tls-ca`, below): the node reads the two
-files once a second at most, and shows the new pair from then. A pair whose key isn't the certificate's is refused,
-and the node keeps the one before. Without an authority, a new certificate takes a restart of every node.
+A renewed certificate needs no restart: the node reads the two files once a second at most, and shows the new pair from
+then. A renewal is shown only when the other nodes would take it. With an authority (`--tls-ca`, below), that authority must
+have signed it. Without one, the system's certificate authorities check it, so a public certificate renewed by certbot or
+cert-manager is taken with no restart; a certificate of a private authority is taken only when no other node reaches the
+node by a name the one shown names, and otherwise the node says it needs `--tls-ca` or a restart of every node. A pair whose
+key isn't the certificate's is refused, and the node keeps the one before. `pondra status --all` says when a certificate
+ends within 14 days, and the metrics `pondra_tls_certificate_expires_seconds` and `pondra_tls_certificate_refused` say it too.
 
 ## Between nodes
 

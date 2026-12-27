@@ -12,12 +12,17 @@
 //!   another, and a request signed with the nodes' key is taken only over a connection whose
 //!   certificate that authority signed (`server::guard`). Clients may show one too; none is asked.
 //! - **A renewed certificate is shown without a restart**: every door shows the certificate through one source
-//!   (`Shown`), which `set` replaces (the seam for a certificate Pondra fetches and renews itself, G1) and, where nodes
-//!   trust an authority (`PONDRA_TLS_CA`, which signs the renewed one too), `look` reads again from its files when
-//!   they change (certbot's renewal, a Kubernetes Secret mounted again), looking at most once a second, on a handshake.
-//!   A renewal that authority didn't sign, or that isn't valid now, is refused and the one shown kept: the other nodes
-//!   would refuse it. A node's calls to another show the new one from then (`changes`: the clients kept are made again).
-//!   Without an authority each node trusts the certificate it shows, so a new one there takes a restart of every node.
+//!   (`Shown`), which `set` replaces (the seam for a certificate Pondra fetches and renews itself, G1) and `look` reads
+//!   again from its files when they change (certbot's renewal, a Kubernetes Secret mounted again), looking at most once
+//!   a second, on a handshake or a call out. A renewal is shown only when the other nodes would take it (`Trust`):
+//!   - with an authority (`PONDRA_TLS_CA`), when that authority signed it and it is valid now, and, for each name the
+//!     other nodes reach this node by, as a server's certificate for that name;
+//!   - without one, the system's certificate authorities stand in: a renewal is shown when none of the other nodes
+//!     reaches this node by a name the one shown names (one behind an address it doesn't name), or when the system's
+//!     authorities sign it for each such name. A renewal of a private authority's is refused then, as the other
+//!     nodes trust only what the file shown holds: `--tls-ca` gives them that authority, so it is shown.
+//!   A renewal that is refused leaves the one shown, and `certificate` says so (`refused`). A node's calls to another show
+//!   the new one from then, and trust every certificate this node has shown (`client`).
 //! - **Behind your own proxy** (`PONDRA_TRUSTED_PROXIES`): a request from one of its addresses is
 //!   counted by the client it names in `X-Forwarded-For` (`Peer::client`), so one client's failed
 //!   sign-ins don't lock a user out for everyone behind it.
@@ -51,40 +56,58 @@ struct Shown {
     /// The files' stamp when what they held was last refused, said once in the log though they are read at every look
     /// until they make a pair that is shown (`look`).
     refused: std::sync::Mutex<Option<Stamp>>,
-    /// The lake's authority (`PONDRA_TLS_CA`): a renewal is shown only when the other nodes would take it. None without an
-    /// authority.
-    trust: Option<Trust>,
+    /// What the other nodes trust this node's certificate by (`Trust`): always there, with or without an authority.
+    trust: Trust,
 }
 
-/// The lake's authority, as the other nodes check this node's certificate: as a client's when it calls them, and as a
-/// server's, at each name they reach it by, when they call it.
+/// What the other nodes take this node's certificate by. With `PONDRA_TLS_CA` (`authority`), the lake's authority: as a
+/// client's certificate when this node calls them, and as a server's at each name they reach it by. Without one, the
+/// system's certificate authorities (`system_roots`) stand in for the server's check, and nothing is asked as a client's
+/// (no mutual TLS without an authority). `None` where the system has no authorities: a renewal with a name is refused then.
 #[derive(Debug)]
 struct Trust {
-    client: Arc<dyn rustls::server::danger::ClientCertVerifier>,
-    server: Arc<rustls::client::WebPkiServerVerifier>,
+    client: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+    server: Option<Arc<rustls::client::WebPkiServerVerifier>>,
     /// The names the other nodes reach this node at that the certificate shown names (`reached_at`): a renewal must name
     /// them too, or the nodes calling it would refuse it.
     names: std::sync::Mutex<Vec<ServerName<'static>>>,
+    /// Whether `roots` is the lake's authority (`PONDRA_TLS_CA`), which the other nodes are given, not the system's.
+    authority: bool,
 }
 
 impl Trust {
-    fn new(roots: rustls::RootCertStore, provider: Arc<rustls::crypto::CryptoProvider>) -> Result<Trust> {
+    fn new(roots: rustls::RootCertStore, provider: Arc<rustls::crypto::CryptoProvider>, authority: bool) -> Result<Trust> {
         let roots = Arc::new(roots);
-        let client = rustls::server::WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone()).build()?;
-        let server = rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider).build()?;
-        Ok(Trust { client, server, names: Default::default() })
+        let client: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>> = match authority {
+            true => Some(rustls::server::WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone()).build()?),
+            false => None,
+        };
+        let server = match rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider).build() {
+            Ok(server) => Some(server),
+            Err(_) if !authority => None, // (the system has none: a minimal image, which must still start)
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Trust { client, server, names: Default::default(), authority })
     }
 
-    /// Would the other nodes take `certified`: as a client's, and as a server's at each name they reach this node by?
+    /// Would the other nodes take `certified`: as a client's (with an authority), and as a server's at each name they reach
+    /// this node by? The words say the remedy, which differs with the authority.
     fn takes(&self, certified: &rustls::sign::CertifiedKey, cert: &str) -> Result<()> {
         let now = rustls::pki_types::UnixTime::now();
-        self.client
-            .verify_client_cert(&certified.cert[0], &certified.cert[1..], now)
-            .map_err(|e| anyhow::anyhow!("{cert} isn't a certificate the lake's authority (PONDRA_TLS_CA) signed and that is valid now: {e}"))?;
-        for name in self.names.lock().unwrap().iter() {
-            self.server
-                .verify_server_cert(&certified.cert[0], &certified.cert[1..], name, &[], now)
-                .map_err(|e| anyhow::anyhow!("{cert} isn't a server's certificate for {}, where the other nodes reach this one: {e}", name.to_str()))?;
+        if let Some(client) = &self.client {
+            client
+                .verify_client_cert(&certified.cert[0], &certified.cert[1..], now)
+                .map_err(|e| anyhow::anyhow!("{cert} isn't a certificate the lake's authority (PONDRA_TLS_CA) signed and that is valid now: {e}"))?;
+        }
+        let names = self.names.lock().unwrap().clone();
+        for name in names.iter() {
+            let Some(server) = &self.server else {
+                anyhow::bail!("{cert} can't be checked: this machine's system has no certificate authorities, and the other nodes trust only what the file shown holds: restart every node with it, or give them the authority (--tls-ca)");
+            };
+            server.verify_server_cert(&certified.cert[0], &certified.cert[1..], name, &[], now).map_err(|e| match self.authority {
+                true => anyhow::anyhow!("{cert} isn't a server's certificate for {}, where the other nodes reach this one: {e}", name.to_str()),
+                false => anyhow::anyhow!("{cert} isn't signed by an authority this machine trusts for {}, and the other nodes trust only what the file shown holds: restart every node with it, or give them the authority (--tls-ca): {e}", name.to_str()),
+            })?;
         }
         Ok(())
     }
@@ -120,6 +143,90 @@ struct Now {
     pem: Vec<u8>,
     key: Vec<u8>,
     changes: u64,
+    /// Every certificate this process has shown, as PEM, each once: the other nodes' files are mounted again at a different
+    /// second, so a node's calls out trust all of them, not the one shown now (`client`).
+    trusted: Vec<Vec<u8>>,
+    /// When the leaf certificate ends, as Unix seconds (`ends`), read when it was made.
+    ends: Option<u64>,
+}
+
+impl Now {
+    fn made(certified: Arc<rustls::sign::CertifiedKey>, pem: Vec<u8>, key: Vec<u8>, changes: u64, trusted: Vec<Vec<u8>>) -> Now {
+        let ends = ends(&certified.cert[0]);
+        Now { certified, pem, key, changes, trusted, ends }
+    }
+}
+
+/// When the leaf certificate ends, as Unix seconds, read from its DER: the certificate, its TBS part, the version (when
+/// there is one), then the serial, signature and issuer skipped, and the validity's notAfter, a UTCTime or a
+/// GeneralizedTime. None for bytes that aren't one: it never panics on what the files hold.
+fn ends(cert: &CertificateDer) -> Option<u64> {
+    let (_, body, _) = element(cert)?;
+    let (_, mut tbs, _) = element(body)?;
+    if tbs.first()? == &0xa0 {
+        tbs = element(tbs)?.2;
+    }
+    for _ in 0..3 {
+        tbs = element(tbs)?.2; // (serial, signature, issuer)
+    }
+    let (_, validity, _) = element(tbs)?;
+    let (tag, time, _) = element(element(validity)?.2)?;
+    matches!(tag, 0x17 | 0x18).then(|| time_of(time, tag)).flatten()
+}
+
+/// One DER element: its tag, its contents and what follows it. None where the bytes are cut short, or a length is
+/// indefinite or longer than four bytes.
+fn element(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = der.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (len, rest) = match first {
+        0..=0x7f => (usize::from(first), rest),
+        _ => {
+            let n = usize::from(first & 0x7f);
+            if n == 0 || n > 4 {
+                return None;
+            }
+            let (num, rest) = (rest.get(..n)?, rest.get(n..)?);
+            (num.iter().fold(0, |len, b| len << 8 | usize::from(*b)), rest)
+        }
+    };
+    (rest.len() >= len).then(|| (tag, &rest[..len], &rest[len..]))
+}
+
+/// A UTCTime (`YYMMDDHHMMSSZ`, years 00 to 49 are 20xx, 50 to 99 19xx) or a GeneralizedTime (`YYYYMMDDHHMMSSZ`) as Unix
+/// seconds. Only the Zulu form is taken, as RFC 5280 requires of a certificate's.
+fn time_of(t: &[u8], tag: u8) -> Option<u64> {
+    let digits = |d: &[u8]| d.iter().all(u8::is_ascii_digit).then(|| d.iter().fold(0i64, |n, c| n * 10 + i64::from(c - b'0')));
+    let (year, rest) = match tag {
+        0x17 => (digits(t.get(..2)?)?, t.get(2..)?),
+        _ => (digits(t.get(..4)?)?, t.get(4..)?),
+    };
+    let year = match tag {
+        0x17 if year < 50 => 2000 + year,
+        0x17 => 1900 + year,
+        _ => year,
+    };
+    let fields = rest.strip_suffix(b"Z")?;
+    if fields.len() != 10 {
+        return None;
+    }
+    let n = |i: usize| digits(fields.get(i..i + 2)?);
+    let (month, day, hour, min, sec) = (n(0)?, n(2)?, n(4)?, n(6)?, n(8)?);
+    if !((1..=12).contains(&month) && (1..=31).contains(&day) && hour < 24 && min < 60 && sec < 60) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    u64::try_from(days * 86_400 + hour * 3600 + min * 60 + sec).ok()
+}
+
+/// The days from 1970-01-01 to a date, in the proleptic Gregorian calendar (H. Hinnant's civil-day count).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 impl rustls::server::ResolvesServerCert for Shown {
@@ -153,9 +260,10 @@ impl Shown {
     /// Reads the files again if either changed since they were last read, and shows what they hold from the next
     /// handshake. Ok(true) when it changed. A pair that doesn't make a certificate and its key (a renewal half
     /// written, a key that isn't the certificate's) is refused, the one shown stays, and the files are read again at the
-    /// next look, changed or not (a renewal's second file, written after the first). Where nodes trust an authority, a
-    /// pair it did not sign, or that is not valid now, is refused the same way: one dated ahead of this node's clock is
-    /// shown at the first look after it becomes valid.
+    /// next look, changed or not (a renewal's second file, written after the first). A pair the other nodes would not
+    /// take (`Trust`: not signed by the authority, not valid now, or not a server's for a name they reach) is refused the
+    /// same way; one dated ahead of this node's clock is shown at the first look after it becomes valid. Files holding
+    /// the pair shown already are no change: Ok(false), and nothing is refused any more.
     fn reread(&self) -> Result<bool> {
         let stamps = self.stamps();
         let mut read = self.read.lock().unwrap();
@@ -166,17 +274,31 @@ impl Shown {
             return Ok(false);
         }
         let read = |p: &str| std::fs::read(p).with_context(|| format!("reading {p}"));
-        let shown = read(cert).and_then(|pem| self.show(pem, read(key)?, cert, key));
+        let files = read(cert).and_then(|pem| Ok((pem, read(key)?)));
+        let shown = files.and_then(|(pem, key_pem)| {
+            if self.holds(&pem, &key_pem) {
+                *self.refused.lock().unwrap() = None;
+                return Ok(false);
+            }
+            self.show(pem, key_pem, cert, key).map(|()| true)
+        });
         if shown.is_err() {
             self.read.lock().unwrap().0 = before; // (so the next look reads them again: they may make a pair by then)
         }
-        shown.map(|()| true)
+        shown
+    }
+
+    /// Are `pem` and `key_pem` the pair shown now?
+    fn holds(&self, pem: &[u8], key_pem: &[u8]) -> bool {
+        let now = self.now.read().unwrap();
+        now.pem == pem && now.key == key_pem
     }
 
     /// The other nodes reach this node at `addr` (`host:port`, a database's with its path): from now on a renewal must
-    /// name its host too, as a server's certificate, when the one shown does (a name it doesn't is none a renewal must keep).
+    /// name its host too, when the certificate shown does (a name it doesn't is none a renewal must keep). Only the name
+    /// is checked, not the signature: a self-signed certificate that names the node keeps its name, and so does one that
+    /// has expired.
     fn reached_at(&self, addr: &str) {
-        let Some(trust) = &self.trust else { return };
         let addr = addr.split('/').next().unwrap_or_default();
         let host = match addr.strip_prefix('[') {
             Some(v6) => v6.split(']').next().unwrap_or_default(),
@@ -185,9 +307,9 @@ impl Shown {
         let Ok(name) = ServerName::try_from(host.to_string()) else { return };
         let named = {
             let now = self.now.read().unwrap();
-            trust.server.verify_server_cert(&now.certified.cert[0], &now.certified.cert[1..], &name, &[], rustls::pki_types::UnixTime::now()).is_ok()
+            rustls::server::ParsedCertificate::try_from(&now.certified.cert[0]).is_ok_and(|parsed| rustls::client::verify_server_name(&parsed, &name).is_ok())
         };
-        let mut names = trust.names.lock().unwrap();
+        let mut names = self.trust.names.lock().unwrap();
         if named && !names.contains(&name) {
             names.push(name);
         }
@@ -196,11 +318,15 @@ impl Shown {
     /// Shows `pem` and `key_pem` from the next handshake and call, when the key is the certificate's.
     fn show(&self, pem: Vec<u8>, key_pem: Vec<u8>, cert: &str, key: &str) -> Result<()> {
         let certified = Arc::new(certified(&pem, &key_pem, cert, key)?);
-        if let Some(trust) = &self.trust {
-            trust.takes(&certified, cert)?;
-        }
+        self.trust.takes(&certified, cert)?;
         let mut now = self.now.write().unwrap();
-        *now = Now { certified, pem, key: key_pem, changes: now.changes + 1 };
+        let mut trusted = std::mem::take(&mut now.trusted);
+        if !trusted.contains(&pem) {
+            trusted.push(pem.clone());
+        }
+        *now = Now::made(certified, pem, key_pem, now.changes + 1, trusted);
+        drop(now);
+        *self.refused.lock().unwrap() = None; // (a pair shown: nothing is refused now)
         Ok(())
     }
 }
@@ -268,30 +394,28 @@ fn load() -> Result<Option<Tls>> {
     let read = |p: &str| std::fs::read(p).with_context(|| format!("reading {p}"));
     let stamp = stamps(&(cert.clone(), key.clone())); // (before the files are read: a renewal landing as they are is read again)
     let (pem, key_pem, ca) = (read(&cert)?, read(&key)?, crate::env::get("PONDRA_TLS_CA").map(|p| read(&p)).transpose()?);
-    let now = Now { certified: Arc::new(certified(&pem, &key_pem, &cert, &key)?), pem, key: key_pem, changes: 0 };
-    // (the files are read again when they change only where nodes trust an authority, which signs the renewed certificate
-    // too: without one, each node trusts the certificate it shows, and a node that took a new one first would be refused by
-    // the others until they did)
+    let trusted = vec![pem.clone()];
+    let now = Now::made(Arc::new(certified(&pem, &key_pem, &cert, &key)?), pem, key_pem, 0, trusted);
+    // (the files are read again whatever the trust: a renewal is shown only when the other nodes would take it (`Trust`),
+    // and without an authority the system's authorities check it, so a renewal they sign is taken with no restart)
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let roots = match &ca {
+    let (roots, authority) = match &ca {
         Some(ca) => {
             let mut roots = rustls::RootCertStore::empty();
             for c in CertificateDer::pem_slice_iter(ca) {
                 roots.add(c?)?;
             }
-            Some(roots)
+            (roots, true)
         }
-        None => None,
+        None => (system_roots(), false),
     };
-    // (a renewal is checked as the other nodes check this node's certificate: a client's when it calls them, signed and
-    // valid now, and a server's at the names they reach it by, `advertised`)
-    let trust = roots.as_ref().map(|roots| Trust::new(roots.clone(), provider.clone())).transpose()?;
-    let shown = Arc::new(Shown { now: std::sync::RwLock::new(now), files: ca.is_some().then_some((cert, key)), read: std::sync::Mutex::new((stamp, crate::clock::now())), refused: Default::default(), trust });
+    let trust = Trust::new(roots.clone(), provider.clone(), authority)?;
+    let shown = Arc::new(Shown { now: std::sync::RwLock::new(now), files: Some((cert, key)), read: std::sync::Mutex::new((stamp, crate::clock::now())), refused: Default::default(), trust });
     let config = |alpn: &[&[u8]]| -> Result<tokio_rustls::TlsAcceptor> {
         let builder = ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?;
-        let builder = match &roots {
-            Some(roots) => builder.with_client_cert_verifier(rustls::server::WebPkiClientVerifier::builder_with_provider(roots.clone().into(), provider.clone()).allow_unauthenticated().build()?),
-            None => builder.with_no_client_auth(),
+        let builder = match authority {
+            true => builder.with_client_cert_verifier(rustls::server::WebPkiClientVerifier::builder_with_provider(roots.clone().into(), provider.clone()).allow_unauthenticated().build()?),
+            false => builder.with_no_client_auth(), // (no mutual TLS without an authority)
         };
         let mut c = builder.with_cert_resolver(shown.clone());
         c.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
@@ -302,16 +426,51 @@ fn load() -> Result<Option<Tls>> {
     Ok(Some(tls))
 }
 
-/// The client nodes call each other with, trusting the lake's certificate and showing the one shown now (mTLS).
+/// The client nodes call each other with, trusting the lake's certificate and showing the one shown now (mTLS). Without an
+/// authority it trusts every certificate this process has shown (`Now::trusted`), the system's authorities beside them
+/// (reqwest's own roots), and shows no identity.
 pub fn client(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     let Some(t) = tls() else { return b };
     let now = t.shown.now.read().unwrap();
-    let roots = reqwest::Certificate::from_pem_bundle(t.ca.as_deref().unwrap_or(&now.pem)).unwrap_or_default();
+    let roots = match &t.ca {
+        Some(ca) => pem_roots(std::slice::from_ref(ca)),
+        None => pem_roots(&now.trusted),
+    };
     let b = roots.into_iter().fold(b, |b, c| b.add_root_certificate(c));
     match (&t.ca, reqwest::Identity::from_pem(&[now.pem.as_slice(), b"\n", now.key.as_slice()].concat())) {
         (Some(_), Ok(me)) => b.identity(me),
         _ => b,
     }
+}
+
+/// The certificates in each PEM bundle (what a node's calls out trust).
+fn pem_roots(bundles: &[Vec<u8>]) -> Vec<reqwest::Certificate> {
+    bundles.iter().flat_map(|pem| reqwest::Certificate::from_pem_bundle(pem).unwrap_or_default()).collect()
+}
+
+/// The system's certificate authorities, read once at start, for a node without `PONDRA_TLS_CA` (`Trust`). Best
+/// effort: a store that can't be read, or a certificate in it that isn't one, is skipped, and a minimal image has none.
+fn system_roots() -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    roots
+}
+
+/// What the certificate shown is, for the metrics and `pondra status`: when its leaf ends (Unix seconds, None where it
+/// can't be read), and whether the files hold a pair that is refused, so isn't shown (`look`). None without TLS.
+#[derive(Debug, Clone, Copy)]
+pub struct Certificate {
+    pub ends: Option<u64>,
+    pub refused: bool,
+}
+
+/// The certificate the doors show now (`Certificate`), after looking at the files once, as a handshake does.
+pub fn certificate() -> Option<Certificate> {
+    let t = tls()?;
+    t.shown.look();
+    let refused = t.shown.refused.lock().unwrap().is_some();
+    let ends = t.shown.now.read().unwrap().ends;
+    Some(Certificate { ends, refused })
 }
 
 /// Which door a connection came to (each says its own protocols in the handshake).
@@ -486,11 +645,18 @@ mod tests {
     const H_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQglGzBLM4vHGiVlj3i\nRFCvpqvyol+dmq4V/nBCTHsOt4ShRANCAATgWvPvAFFJm36X7PmBXrGDqe2nASKk\n42L+qvsVLnuhf4qvotxJ7qtbouKuCSg5PAfVQSmbUQy2EoArjQo195Nm\n-----END PRIVATE KEY-----";
     const I_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBnjCCAUOgAwIBAgIUb1UYT7Z0/c/l2l4UncdGiW3IF0AwCgYIKoZIzj0EAwIw\nGjEYMBYGA1UEAwwPcG9uZHJhIGxhdGVyIGNhMCAXDTI2MDEwMTAwMDAwMFoYDzIx\nMjYwMTAxMDAwMDAwWjAYMRYwFAYDVQQDDA1wb25kcmEgdGVzdCBpMFkwEwYHKoZI\nzj0CAQYIKoZIzj0DAQcDQgAEVWX5zdnhMUm2jknEhGXu2VEAHLn0nJmkcsjIx7z4\n82MaB/DKvZszKfTqaSexa9hVP86ADVv99NHBDXtJFTijV6NnMGUwDAYDVR0TAQH/\nBAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwIwDwYDVR0R\nBAgwBocEfwAAATAfBgNVHSMEGDAWgBTpAaQ3xIZcZVZcrECfSkiBYfKdUzAKBggq\nhkjOPQQDAgNJADBGAiEA8LEiTf5N3RHP85aWyLSBSPTp7p1yq6mXgfv5R6j44H4C\nIQDhfgD9OWR8+qskdw6MQSP+Zzj/re0bTmVdrqCCMzcnMA==\n-----END CERTIFICATE-----";
     const I_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg/nO/e3wDIMbB0RqG\njOrvC9+pG7aotiE7kh25rTmexbyhRANCAARVZfnN2eExSbaOScSEZe7ZUQAcufSc\nmaRyyMjHvPjzYxoH8Mq9mzMp9OppJ7Fr2FU/zoANW/300cENe0kVOKNX\n-----END PRIVATE KEY-----";
+    // A self-signed certificate for 127.0.0.1 (P-256, 100 years, CA:FALSE, made for these tests alone with openssl): it
+    // names the node but no authority signed it.
+    const S_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBvDCCAWKgAwIBAgIUSGygOKCuCdyBGW3Med48BBu+bJowCgYIKoZIzj0EAwIw\nGDEWMBQGA1UEAwwNcG9uZHJhIHRlc3QgczAgFw0yNjEyMjcxOTEyMTZaGA8yMTI2\nMTIwMzE5MTIxNlowGDEWMBQGA1UEAwwNcG9uZHJhIHRlc3QgczBZMBMGByqGSM49\nAgEGCCqGSM49AwEHA0IABBT2hh7JB75VGn54kvgfh3fT/PPUqDPKnEuCNRS0AcHk\n1whW5pM6OSkX/PAFXnsC0jl3H+XPhtK6W/56keVGIoqjgYcwgYQwHQYDVR0OBBYE\nFGwPbKv2j6EvSfaNJykrA7910E81MB8GA1UdIwQYMBaAFGwPbKv2j6EvSfaNJykr\nA7910E81MA8GA1UdEQQIMAaHBH8AAAEwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8E\nBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwCgYIKoZIzj0EAwIDSAAwRQIhALUu\nVSl2E537WLOEHTLV+MfLbPoFmt8D7ZL3HrwojZZpAiBquvDdgpeYwwv4YASI8wzS\nU/h0wDzXnfF/xfKA0bfRAg==\n-----END CERTIFICATE-----";
+    const S_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHl0YAKO7FI5pE/N8\nVHP5/k8Bh6fYCTjeGb8C1h+zKf2hRANCAAQU9oYeyQe+VRp+eJL4H4d30/zz1Kgz\nypxLgjUUtAHB5NcIVuaTOjkpF/zwBV57AtI5dx/lz4bSulv+epHlRiKK\n-----END PRIVATE KEY-----";
 
     /// A renewed certificate is shown from the next handshake, through the acceptor the door already has (G1). Its
     /// files rewritten, a look (`Shown::reread`) shows the new one, and a client that trusts only the new one connects;
     /// files that haven't changed are not read again. A key that isn't the certificate's is refused, the one shown
     /// stays, and the files are read again at the next look until they make a pair. `set` would show any pair the same way.
+    /// Without an authority nothing is reached by a name the one shown names, so nothing checks a renewal here; `refused`
+    /// is set while a pair is refused and cleared once the pair shown is back, and every certificate shown is trusted by
+    /// the calls out (`client`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_renewed_certificate_is_shown_without_a_restart() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-tls-{}", uuid::Uuid::new_v4()));
@@ -506,12 +672,14 @@ mod tests {
         };
         write(A_PEM, A_KEY, at)?;
         let files = (cert.to_string_lossy().into_owned(), key.to_string_lossy().into_owned());
-        let now = Now { certified: Arc::new(certified(A_PEM.as_bytes(), A_KEY.as_bytes(), "a", "a")?), pem: A_PEM.into(), key: A_KEY.into(), changes: 0 };
-        let shown = Arc::new(Shown { now: std::sync::RwLock::new(now), files: Some(files.clone()), read: std::sync::Mutex::new((stamps(&files), crate::clock::now())), refused: Default::default(), trust: None });
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let now = Now::made(Arc::new(certified(A_PEM.as_bytes(), A_KEY.as_bytes(), "a", "a")?), A_PEM.into(), A_KEY.into(), 0, vec![A_PEM.into()]);
+        let trust = Trust::new(rustls::RootCertStore::empty(), provider.clone(), false)?;
+        let shown = Arc::new(Shown { now: std::sync::RwLock::new(now), files: Some(files.clone()), read: std::sync::Mutex::new((stamps(&files), crate::clock::now())), refused: Default::default(), trust });
         let calls = || { let now = shown.now.read().unwrap(); (now.pem.clone(), now.changes) }; // (what a node's calls out show)
         let looked_long_ago = || shown.read.lock().unwrap().1 = crate::clock::now().checked_sub(LOOK * 2).expect("a time before"); // (the next handshake looks)
+        let refused = || shown.refused.lock().unwrap().is_some();
 
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let server = ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?.with_no_client_auth().with_cert_resolver(shown.clone());
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -547,35 +715,47 @@ mod tests {
         write(A_PEM, B_KEY, at)?;
         looked_long_ago();
         assert!(trusts(B_PEM).await, "a key that isn't the certificate's is refused at the handshake, and the one shown stays");
+        assert!(refused(), "the refused pair is said to be refused (`certificate`)");
         assert_eq!(calls(), (B_PEM.as_bytes().to_vec(), 1), "for the calls out too");
-        let refused = shown.reread().expect_err("the refused pair is read again at the next look, unchanged (it may be valid by then)");
-        assert!(format!("{refused:#}").contains("is not"), "it says why: {refused:#}");
+        let refusal = shown.reread().expect_err("the refused pair is read again at the next look, unchanged (it may be valid by then)");
+        assert!(format!("{refusal:#}").contains("is not"), "it says why: {refusal:#}");
         assert_eq!(calls(), (B_PEM.as_bytes().to_vec(), 1), "and the one shown stays");
-        write(A_PEM, A_KEY, at)?; // (its key put right, in the same second)
+
+        // (the pair shown put back, its files written again: no change, and nothing is refused any more)
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await; // (past the coarse clock a change time keeps)
+        write(B_PEM, B_KEY, at)?;
+        looked_long_ago();
+        shown.look();
+        assert!(!refused(), "the pair shown is back: nothing refused");
+        assert_eq!(calls(), (B_PEM.as_bytes().to_vec(), 1), "and no change");
+
+        write(A_PEM, A_KEY, at)?;
         assert!(shown.reread()?, "the pair put right is shown at the next look");
         assert_eq!(calls(), (A_PEM.as_bytes().to_vec(), 2), "for the calls out too");
+        let trusted = pem_roots(&shown.now.read().unwrap().trusted);
+        assert_eq!(trusted.len(), 2, "both certificates shown are trusted by the calls out, A and B");
         if cfg!(unix) {
             // Written again in the same second with the same lengths (a renewal's second write): the times and lengths
             // are the ones read last, and only the change time, which nobody sets, says so.
             tokio::time::sleep(std::time::Duration::from_millis(20)).await; // (past the coarse clock a change time keeps)
-            write(A_PEM, A_KEY, at)?;
+            write(B_PEM, B_KEY, at)?;
             assert!(shown.reread()?, "files written again with the times and lengths they had are read");
-            assert_eq!(calls(), (A_PEM.as_bytes().to_vec(), 3), "and shown");
+            assert_eq!(calls(), (B_PEM.as_bytes().to_vec(), 3), "and shown");
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
     /// A renewal the lake's authority did not sign, or that is not valid now (expired, or not yet valid), is refused and the
-    /// one shown kept (`show`, with `trust` as `load` makes it); a pair the authority signed, valid now, is shown.
+    /// one shown kept (`show`, with the authority's `Trust` as `load` makes it); a pair the authority signed, valid now, is shown.
     #[test]
     fn a_renewal_the_authority_did_not_sign_or_that_is_not_valid_now_is_refused() -> Result<()> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from_pem_slice(CA_PEM.as_bytes())?)?;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let trust = Trust::new(roots, provider.clone())?;
-        let now = Now { certified: Arc::new(certified(C_PEM.as_bytes(), C_KEY.as_bytes(), "c", "c")?), pem: C_PEM.into(), key: C_KEY.into(), changes: 0 };
-        let shown = Shown { now: std::sync::RwLock::new(now), files: None, read: std::sync::Mutex::new((None, crate::clock::now())), refused: Default::default(), trust: Some(trust) };
+        let trust = Trust::new(roots, provider.clone(), true)?;
+        let now = Now::made(Arc::new(certified(C_PEM.as_bytes(), C_KEY.as_bytes(), "c", "c")?), C_PEM.into(), C_KEY.into(), 0, vec![C_PEM.into()]);
+        let shown = Shown { now: std::sync::RwLock::new(now), files: None, read: std::sync::Mutex::new((None, crate::clock::now())), refused: Default::default(), trust };
         let state = || { let now = shown.now.read().unwrap(); (now.pem.clone(), now.changes) }; // (what a node's calls out show, and how often it changed)
         for (pem, key, name) in [(D_PEM, D_KEY, "d"), (E_PEM, E_KEY, "e")] {
             let refused = shown.show(pem.as_bytes().to_vec(), key.as_bytes().to_vec(), name, name).expect_err("a pair the authority did not sign, or not valid now");
@@ -589,8 +769,8 @@ mod tests {
         // each look until it is: `reread`).
         let mut later = rustls::RootCertStore::empty();
         later.add(CertificateDer::from_pem_slice(LATER_CA_PEM.as_bytes())?)?;
-        let now = Now { certified: Arc::new(certified(G_PEM.as_bytes(), G_KEY.as_bytes(), "g", "g")?), pem: G_PEM.into(), key: G_KEY.into(), changes: 0 };
-        let shown = Shown { now: std::sync::RwLock::new(now), files: None, read: std::sync::Mutex::new((None, crate::clock::now())), refused: Default::default(), trust: Some(Trust::new(later, provider)?) };
+        let now = Now::made(Arc::new(certified(G_PEM.as_bytes(), G_KEY.as_bytes(), "g", "g")?), G_PEM.into(), G_KEY.into(), 0, vec![G_PEM.into()]);
+        let shown = Shown { now: std::sync::RwLock::new(now), files: None, read: std::sync::Mutex::new((None, crate::clock::now())), refused: Default::default(), trust: Trust::new(later, provider, true)? };
         let state = || { let now = shown.now.read().unwrap(); (now.pem.clone(), now.changes) };
         let refused = shown.show(F_PEM.as_bytes().to_vec(), F_KEY.as_bytes().to_vec(), "f", "f").expect_err("a certificate not valid yet");
         assert!(format!("{refused:#}").contains("not valid yet"), "it says why: {refused:#}");
@@ -599,7 +779,7 @@ mod tests {
         shown.reached_at("127.0.0.1:8080");
         shown.reached_at("10.1.2.3:8080"); // (one the certificate shown doesn't name: none a renewal must keep)
         shown.reached_at("127.0.0.1:5432/db"); // (the same host again, a database's on the server)
-        assert_eq!(shown.trust.as_ref().map(|t| t.names.lock().unwrap().len()), Some(1), "the names the one shown names, once each");
+        assert_eq!(shown.trust.names.lock().unwrap().len(), 1, "the names the one shown names, once each");
         let refused = shown.show(H_PEM.as_bytes().to_vec(), H_KEY.as_bytes().to_vec(), "h", "h").expect_err("a renewal for another name");
         assert!(format!("{refused:#}").contains("127.0.0.1, where the other nodes reach this one"), "it says why: {refused:#}");
         let refused = shown.show(I_PEM.as_bytes().to_vec(), I_KEY.as_bytes().to_vec(), "i", "i").expect_err("a client's certificate alone");
@@ -607,6 +787,74 @@ mod tests {
         assert_eq!(state(), (G_PEM.as_bytes().to_vec(), 0), "the one shown stays");
         shown.show(G_PEM.as_bytes().to_vec(), G_KEY.as_bytes().to_vec(), "g", "g")?;
         assert_eq!(state(), (G_PEM.as_bytes().to_vec(), 1), "a renewal for the name, signed, valid now, is shown");
+        Ok(())
+    }
+
+    /// Without an authority, the system's authorities stand in for the other nodes' check (`Trust`): with no name reached
+    /// by, a renewal is shown; reached by a name the one shown names, it is shown only when the system signed it for that
+    /// name, else refused with the remedy. A certificate that names the node keeps its name though self-signed or expired,
+    /// and where the system has no authorities a renewal with a name is refused.
+    #[test]
+    fn without_an_authority_the_system_stands_in_for_the_other_nodes() -> Result<()> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let system = |pem: &str| -> Result<rustls::RootCertStore> {
+            let mut roots = rustls::RootCertStore::empty();
+            if !pem.is_empty() {
+                roots.add(CertificateDer::from_pem_slice(pem.as_bytes())?)?;
+            }
+            Ok(roots)
+        };
+        let shown = |pem: &str, key: &str, roots: rustls::RootCertStore| -> Result<Shown> {
+            let now = Now::made(Arc::new(certified(pem.as_bytes(), key.as_bytes(), "x", "x")?), pem.into(), key.into(), 0, vec![pem.into()]);
+            Ok(Shown { now: std::sync::RwLock::new(now), files: None, read: std::sync::Mutex::new((None, crate::clock::now())), refused: Default::default(), trust: Trust::new(roots, provider.clone(), false)? })
+        };
+        let pem_of = |s: &Shown| s.now.read().unwrap().pem.clone();
+
+        let none = shown(C_PEM, C_KEY, system(CA_PEM)?)?;
+        none.show(D_PEM.into(), D_KEY.into(), "d", "d")?;
+        assert_eq!(pem_of(&none), D_PEM.as_bytes(), "no name reached: a renewal is shown, as nothing needs checking");
+
+        let signed_by_system = shown(C_PEM, C_KEY, system(CA_PEM)?)?;
+        signed_by_system.reached_at("127.0.0.1:8080");
+        let refused = signed_by_system.show(D_PEM.into(), D_KEY.into(), "d", "d").expect_err("reached by a name, and not signed by the system");
+        assert!(format!("{refused:#}").contains("an authority this machine trusts for 127.0.0.1") && format!("{refused:#}").contains("--tls-ca"), "it says why and the remedy: {refused:#}");
+        assert_eq!(pem_of(&signed_by_system), C_PEM.as_bytes(), "the one shown stays");
+        let refused = signed_by_system.show(S_PEM.into(), S_KEY.into(), "s", "s").expect_err("self-signed, for the name");
+        assert!(format!("{refused:#}").contains("trusts"), "a self-signed renewal is refused: {refused:#}");
+        signed_by_system.show(C_PEM.into(), C_KEY.into(), "c", "c")?;
+        assert_eq!(signed_by_system.now.read().unwrap().changes, 1, "a renewal the system signed for the name is shown");
+
+        let kept = shown(S_PEM, S_KEY, system(CA_PEM)?)?; // (self-signed, names the node: its name is kept)
+        kept.reached_at("127.0.0.1:8080");
+        assert_eq!(kept.trust.names.lock().unwrap().len(), 1, "a self-signed certificate that names the node keeps its name");
+        let expired = shown(E_PEM, E_KEY, system(CA_PEM)?)?;
+        expired.reached_at("127.0.0.1:8080");
+        assert_eq!(expired.trust.names.lock().unwrap().len(), 1, "one that expired keeps its name too");
+
+        let no_system = shown(C_PEM, C_KEY, system("")?)?; // (a minimal image: no authorities)
+        no_system.reached_at("127.0.0.1:8080");
+        let refused = no_system.show(C_PEM.into(), C_KEY.into(), "c", "c").expect_err("a name, and no authorities to check it");
+        assert!(format!("{refused:#}").contains("has no certificate authorities"), "it says why: {refused:#}");
+        Ok(())
+    }
+
+    /// The leaf's expiry is read from the DER: a UTCTime (2021) and a GeneralizedTime (2126) alike, the days counted from the
+    /// epoch, and bytes cut short or odd give None, never a panic.
+    #[test]
+    fn a_certificate_says_when_it_ends_and_odd_bytes_say_nothing() -> Result<()> {
+        let der = |pem: &str| CertificateDer::from_pem_slice(pem.as_bytes());
+        assert_eq!(ends(&der(A_PEM)?), Some(4_950_276_913), "a GeneralizedTime: 2126-11-13 20:55:13");
+        assert_eq!(ends(&der(C_PEM)?), Some(4_922_899_200), "a GeneralizedTime at a year's start");
+        assert_eq!(ends(&der(S_PEM)?), Some(4_951_998_736), "a self-signed one");
+        assert_eq!(ends(&der(E_PEM)?), Some(1_609_459_200), "a UTCTime: 2021-01-01, expired");
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017, "across a leap day");
+        let a = der(A_PEM)?;
+        assert!((0..a.len()).all(|n| ends(&CertificateDer::from(&a[..n])).is_none()), "a certificate cut short says nothing");
+        assert_eq!(ends(&CertificateDer::from(&[0x30, 0x84, 0xff][..])), None, "a length past the bytes");
+        assert_eq!(ends(&CertificateDer::from(&[0x30, 0x80][..])), None, "an indefinite length");
+        assert_eq!(time_of(b"2612072055ZZ", 0x17), None, "a time not in the Zulu form");
+        assert_eq!(time_of(b"991301000000Z", 0x17), None, "a month that isn't one");
         Ok(())
     }
 

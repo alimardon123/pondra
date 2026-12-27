@@ -18,7 +18,7 @@ default = ["lake"]
 lake = ["pondra-base/lake", "dep:object_store", "dep:reqwest", "dep:http", "dep:aws-lc-rs", "dep:sha1", "dep:sha2", "dep:hmac", "dep:subtle", "dep:getrandom"]
 # The doors' deps the platform floor uses (the root's `doors`): the TLS listener and client, the server's store, the native
 # machine's memory and its allocator's statistics.
-doors = ["lake", "pondra-base/doors", "dep:axum", "dep:tokio-rustls", "dep:tonic", "dep:sysinfo", "dep:libc", "dep:tikv-jemalloc-sys"]
+doors = ["lake", "pondra-base/doors", "dep:axum", "dep:tokio-rustls", "dep:tonic", "dep:sysinfo", "dep:libc", "dep:tikv-jemalloc-sys", "dep:rustls-native-certs"]
 
 [dependencies]
 pondra-base = { path = "../base" }
@@ -45,6 +45,9 @@ object_store = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true } # (secrets sealed with AES-256-GCM: already built for object_store's TLS)
 tonic = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
+# (the system's certificate authorities: a renewed certificate is checked against them where no --tls-ca names one, `tls.rs`; the same crate
+# rustls-platform-verifier already builds, and read once at start, where the platform's verifier may go to the network)
+rustls-native-certs = { version = "0.8", optional = true }
 sysinfo = { workspace = true, optional = true } # (RAM and resident memory where there is no /proc: Windows, macOS; already built for SlateDB)
 
 # (a page's stand-in for tokio: sleeps, timeouts and tasks over the browser, `web/tokio`, named `tokio` in `lib.rs`)

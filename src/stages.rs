@@ -105,6 +105,7 @@ pub(crate) async fn all(at: &Where) -> Result<(String, bool)> {
     let (stages, branch) = join(stages, within(unattached(&cx, BRANCH))).await;
     let answered = stages.iter().all(|s| s.answered);
     let mut setup = version_lines(at, &toml, &stages);
+    setup.extend(certificate_lines(at, one, &places, &stages).await);
     setup.extend(stages.iter().flat_map(|s| s.setup.iter().cloned()));
     setup.extend(branch.flatten());
     Ok((format!("{}{}", table(&stages), setup_block(&setup)), answered))
@@ -374,6 +375,61 @@ async fn unattached(cx: &Ctx<'_>, name: &str) -> Option<String> {
     let sql = format!("SELECT count(*) AS n FROM pondra.databases WHERE name = {}", literal(&base));
     let rows = node_for(cx.at, server.clone(), cx.one).sql(&sql).await.ok()?;
     unattached_line(name, &server, &base, first(rows)["n"].as_u64()? == 0)
+}
+
+/// Check 5, for each server a stage on it answered (once for the server, not for each stage): its nodes' certificate, read
+/// from `pondra.metrics` (`certificate_line`). A server that doesn't answer says nothing here: its stages already do.
+async fn certificate_lines(at: &Where, one: bool, places: &[(String, Place)], stages: &[Stage]) -> Vec<String> {
+    let mut servers: Vec<(String, String)> = vec![];
+    for (name, place) in places {
+        let (Place::Address { addr, .. }, Some(stage)) = (place, stages.iter().find(|s| &s.name == name)) else { continue };
+        if stage.answered && !servers.iter().any(|(r, _)| *r == root(addr)) {
+            servers.push((root(addr), addr.clone()));
+        }
+    }
+    let lines = join_all(servers.iter().map(|(server, addr)| async move {
+        let node = node_for(at, addr.clone(), one);
+        let rows = within(node.sql(CERTIFICATE_SQL)).await?.ok()?;
+        let rows = rows.as_array()?;
+        let ends = rows.iter().find(|r| r["name"] == EXPIRES).and_then(|r| r["low"].as_f64()).map(|e| e as u64); // (the smallest over the rows)
+        let refused = rows.iter().find(|r| r["name"] == REFUSED).and_then(|r| r["high"].as_f64()).is_some_and(|v| v >= 1.0); // (the largest)
+        certificate_line(server, ends, refused, crate::clock::wall_ms() / 1000)
+    }))
+    .await;
+    lines.into_iter().flatten().collect()
+}
+
+/// The two metrics a server's certificate is read from (`hosted.rs`): as many rows as its nodes answer, a null value where a
+/// node has none (no TLS).
+const EXPIRES: &str = "tls_certificate_expires_seconds";
+const REFUSED: &str = "tls_certificate_refused";
+const CERTIFICATE_SQL: &str = "SELECT name, min(value) AS low, max(value) AS high FROM pondra.metrics WHERE name IN ('tls_certificate_expires_seconds', 'tls_certificate_refused') GROUP BY name";
+
+/// A certificate ending within this many seconds is said (14 days).
+const SOON: u64 = 14 * 86_400;
+
+/// The line for a server's certificate (`certificate_*`, `now` in Unix seconds): its new files refused, or its certificate
+/// ending within 14 days or ended. None when all is well, or when no row says (no TLS, a proxy holds the certificate, an older
+/// server). A proxy may show another certificate than the nodes do, so the line says what the nodes show.
+fn certificate_line(server: &str, ends: Option<u64>, refused: bool, now: u64) -> Option<String> {
+    if refused {
+        return Some(format!("{server} has new certificate files it doesn't show: its log says why"));
+    }
+    let ends = ends?;
+    let remedy = "renew its files, and the server shows them with no restart";
+    if ends <= now {
+        return Some(format!("the certificate {server}'s nodes show ended {}: {remedy}", ago((now - ends) * 1000)));
+    }
+    if ends - now > SOON {
+        return None;
+    }
+    let days = (ends - now) / 86_400;
+    let when = match days {
+        0 => "in under a day".to_string(),
+        1 => "in 1 day".to_string(),
+        n => format!("in {n} days"),
+    };
+    Some(format!("the certificate {server}'s nodes show ends {when}: {remedy}"))
 }
 
 /// Check 1, for each stage whose base is on another server: its server's version (`older_line`).
@@ -666,6 +722,18 @@ mod tests {
 
     /// The backup task is the one named `backup` whose statement is a backup, else any task whose statement is one; a hidden
     /// statement counts by name only when pondra.toml declares a backup, and another database's backup never does.
+    #[test]
+    fn a_certificate_is_named_when_refused_or_ending_within_14_days_or_ended() {
+        let now = 1_800_000_000u64;
+        let server = "https://data.acme.com";
+        assert_eq!(certificate_line(server, Some(now + 9 * 86_400 + 5), false, now).unwrap(), "the certificate https://data.acme.com's nodes show ends in 9 days: renew its files, and the server shows them with no restart");
+        assert_eq!(certificate_line(server, Some(now + 3600), false, now).unwrap(), "the certificate https://data.acme.com's nodes show ends in under a day: renew its files, and the server shows them with no restart");
+        assert!(certificate_line(server, Some(now + 15 * 86_400), false, now).is_none(), "15 days is not soon");
+        assert_eq!(certificate_line(server, Some(now - 2 * 86_400), false, now).unwrap(), "the certificate https://data.acme.com's nodes show ended 2 days ago: renew its files, and the server shows them with no restart");
+        assert_eq!(certificate_line(server, None, true, now).unwrap(), "https://data.acme.com has new certificate files it doesn't show: its log says why", "refused, whatever its expiry");
+        assert!(certificate_line(server, None, false, now).is_none(), "no row says: no TLS, or a proxy holds it");
+    }
+
     #[test]
     fn the_backup_task_is_found_by_its_statement_then_by_its_name_when_declared() {
         let row = |name: &str, statement: Value| serde_json::json!({"name": name, "statement": statement, "schedule": "cron 0 3 * * * UTC", "state": "started"});

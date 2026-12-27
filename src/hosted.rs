@@ -47,6 +47,11 @@ pub static HOSTED: crate::registry::BuiltIn = crate::registry::BuiltIn {
         let metrics = r.section_mut::<crate::node_metrics::Entries>();
         metrics.add(&TURNS);
         metrics.add(&TURNS_MOST);
+        #[cfg(feature = "doors")]
+        {
+            metrics.add(&CERT_EXPIRES);
+            metrics.add(&CERT_REFUSED);
+        }
     },
 };
 
@@ -85,6 +90,29 @@ static TURNS_MOST: crate::node_metrics::Metric = crate::node_metrics::Metric {
     help: "the most requests it had at once there so far",
     read: |_| turns(true),
     process: true, // (the process\'s: every lake it serves)
+};
+
+// (the certificate the doors show, `tls.rs`: the doors' only, so these are registered here, not beside the lake's metrics;
+// a node without TLS has no sample, so `pondra.metrics` says null for each. Plain gauges: a reader not given the process's
+// samples still gets them, as a node's own certificate is its own.)
+#[cfg(feature = "doors")]
+static CERT_EXPIRES: crate::node_metrics::Metric = crate::node_metrics::Metric {
+    name: "tls_certificate_expires_seconds",
+    kind: crate::node_metrics::Kind::Gauge,
+    most: 1,
+    help: "when the certificate the doors show ends, as Unix time; no row without TLS",
+    read: |_| crate::tls::certificate().and_then(|c| c.ends).map_or_else(Vec::new, |e| vec![(vec![], e as f64)]),
+    process: false,
+};
+
+#[cfg(feature = "doors")]
+static CERT_REFUSED: crate::node_metrics::Metric = crate::node_metrics::Metric {
+    name: "tls_certificate_refused",
+    kind: crate::node_metrics::Kind::Gauge,
+    most: 1,
+    help: "1 while the certificate's files hold a pair that isn't shown (the log says why), else 0; no row without TLS",
+    read: |_| crate::tls::certificate().map_or_else(Vec::new, |c| vec![(vec![], f64::from(u8::from(c.refused)))]),
+    process: false,
 };
 
 /// A lake's whole bucket: with a secret's settings when its reach names one, else as the environment says (`AWS_*`, with

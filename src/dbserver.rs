@@ -400,6 +400,7 @@ fn being_dropped(name: &str) -> anyhow::Error { crate::codes::coded("55006", for
 /// `kafka_advertise` the address clients are told (`kafka::advertised`).
 pub async fn serve(folder: String, addr: String, pg: Option<String>, flight: Option<String>, kafka_addr: Option<String>, kafka_advertise: Option<String>, default: Option<String>, start: crate::node::Start, auth: Arc<Auth>) -> Result<()> {
     let kafka_at = kafka_addr.as_deref().map(|k| crate::kafka::advertised(k, &addr, kafka_advertise)).transpose()?; // (a bad address fails the start, once)
+    crate::tls::advertised(&addr); // (where a renewal of the certificate it shows must name too: its databases open later, `tls.rs`)
     let folder = match folder.contains("://") {
         true => folder.trim_end_matches('/').to_string(), // (a bucket's prefix)
         false => {
