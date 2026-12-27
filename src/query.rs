@@ -850,8 +850,8 @@ async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, a
         return Ok(Default::default()); // (an empty one: none kept)
     }
     let (after, table) = (meta.purged(), crate::sys::deleted(name));
-    let (kept, itself) = (lake.state::<crate::old_rows::Kept>()?, deleted.itself(&table));
-    let (listed, old) = kept.upto(&table, &itself, after, at).unwrap_or((after, Default::default()));
+    let (kept, which) = (lake.state::<crate::old_rows::Kept>()?, (meta.itself(name), meta.begins()));
+    let (listed, old) = kept.upto(&table, &which, after, at).unwrap_or((after, Default::default()));
     let within = col(VERSION).gt(lit(listed as i64)).and(col(VERSION).lt_eq(lit(at as i64)));
     let dmeta = with_sys(deleted);
     let files = crate::manifest::pruned(lake, &dmeta, None, &[within.clone()], &dmeta.schema()?).await?;
@@ -883,7 +883,7 @@ async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, a
         return Ok(old);
     }
     let old = Arc::new(old.and(&more));
-    kept.put(&table, itself, after, to as u64, &old);
+    kept.put(&table, which, after, to as u64, &old);
     Ok(old)
 }
 

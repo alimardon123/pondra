@@ -19,11 +19,15 @@ pub(crate) struct OldRows {
 /// A changed table's list as its reads keep it: every old row of the changes after commit `after` (the table's last purge) up to `to`,
 /// the last one it holds. A commit's rows are all there once the next one's are, so a later read adds what came past `to`.
 struct Listed {
-    table: crate::store::Itself, // (`{t}$deleted`'s own: the name may be another table's by now)
+    table: Which,
     after: u64,
     to: u64,
     old: Arc<OldRows>,
 }
+
+/// Which table a list is of: the changed one, and the commit its name is its own since (`TableMeta::begins`). Its `{t}$deleted` says less:
+/// one made anew for the table a swap or a REFRESH gave the name to is as the one before it was.
+pub(crate) type Which = (crate::store::Itself, u64);
 
 /// The newest list each changed table's reads made, by the name of its `{t}$deleted`: made anew for every read, it cost a table of
 /// a thousand rows longer than its own rows did. Charged to the lake, as its tails are (`query::TailsCell`).
@@ -31,13 +35,13 @@ pub struct Kept(Mutex<ByteLru<String, Listed>>);
 
 impl Kept {
     /// `table`'s list of the changes after `after`, with the last one it holds, where a read as of commit `at` may take it.
-    pub(crate) fn upto(&self, name: &str, table: &crate::store::Itself, after: u64, at: u64) -> Option<(u64, Arc<OldRows>)> {
+    pub(crate) fn upto(&self, name: &str, table: &Which, after: u64, at: u64) -> Option<(u64, Arc<OldRows>)> {
         let mut kept = self.0.lock().unwrap();
         kept.get(name).filter(|k| k.table == *table && k.after == after && k.to <= at).map(|k| (k.to, k.old.clone()))
     }
 
     /// Keeps `old`, `table`'s of the changes after `after` up to `to`, unless what is kept is newer (a read of an earlier moment).
-    pub(crate) fn put(&self, name: &str, table: crate::store::Itself, after: u64, to: u64, old: &Arc<OldRows>) {
+    pub(crate) fn put(&self, name: &str, table: Which, after: u64, to: u64, old: &Arc<OldRows>) {
         let bytes = old.rows.len() * size_of::<(i64, i64)>() + old.may.len() * size_of::<u64>() + name.len() + size_of::<(Listed, OldRows)>();
         let mut kept = self.0.lock().unwrap();
         if kept.peek(name).is_some_and(|k| k.table == table && (k.after, k.to) > (after, to)) {

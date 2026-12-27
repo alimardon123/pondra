@@ -242,7 +242,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    purge's places (`tier::positions_of`) ask the same sorted list, by (`_row_id`, `_version`) both. A row is an old one only where both
    are in it: an id alone names the row's new version too. The filter's function carries its own list, so two reads of one table as of
    two moments are two functions, and its last argument names the table and the commits. A read takes the list the last ones
-   kept (`old_rows::Kept`) only for the same table and purge, and where it holds no change past the read's own moment; it adds the
+   kept (`old_rows::Kept`) only for the same table (the changed one, since it has its name: a new `{t}$deleted` looks like the one
+   before a swap or a REFRESH) and purge, and where it holds no change past the read's own moment; it adds the
    changes after the last one listed, by the commit each was made in (`_version`), wherever they lie by now, in the log or in files.
    `cargo test --lib old_rows::`, `a_changed_tables_old_rows_are_listed_once`, `a_changed_tables_list_grows`, `harness.py changes`.
 601. **A file's word lists never leave out a row that may match** (`words::Segment::may`, `word_lists`, ADR-138): a scan reads fewer rows by them,

@@ -1810,6 +1810,14 @@ mod tests {
             run(sql).await;
         }
         assert_eq!(read("t".into()).await, is(9, 9), "another table by its name");
+        // (two that hold rows of the same ids: what one's list leaves out, the other's reads don't, though each has had the other's name)
+        for sql in ["CREATE TABLE a (id BIGINT, n BIGINT)", "INSERT INTO a SELECT i, 0 FROM generate_series(1, 10) g(i)", "CREATE TABLE b CLONE a", "UPDATE b SET n = 1 WHERE id = 2"] {
+            run(sql).await;
+        }
+        assert_eq!(read("b".into()).await, is(10, 1));
+        run("ALTER TABLE a SWAP WITH b").await;
+        run("DELETE FROM b WHERE id = 5").await;
+        assert_eq!((read("a".into()).await, read("b".into()).await), (is(10, 1), is(9, 0)), "swapped");
     }
 
     /// A read lists the changes since the last list alone, wherever they lie by now (invariant 658): over changes in any order, with
