@@ -1,4 +1,4 @@
-# ADR-214: a table's changes since a place come from its log, and from its files once the log has let them go
+# ADR-214: a table's changes since a place come from its log, and from its files once the log has let them go; WATCH goes on from there
 
 **Date:** 2026-12-27 · **Status:** accepted, built · **Builds on:** ADR-080 (who made a commit's rows), `past.rs` (a table as it
 was) · **From:** the approved streaming design (`since`, one word in every door)
@@ -33,6 +33,17 @@ past, 7 days unless it says otherwise.
 5. **The place is part of the table's name in the plan** (`"changes:t since x"`), as `t AT (…)`'s moment is, and becomes a filter
    over the scan (`pondra_since(_version, x)`), which the scan takes whole. So a parameter is bound in it, `now()` is the
    statement's, and a view or a macro keeps it as written. A subquery there is refused: a variable holds one.
+6. **`WATCH t [SINCE x]` is the same read left open** (`story::watch`): the changes since x up to the commit it began at, then each
+   commit's as it lands. With no place it begins with the rows as they are, not with how each came to be, so what fills a copy and
+   what keeps it current are one statement. A hook reads it as a query over a table of its own (`"watch:t since x"`), whose plan says
+   that it never ends (`Boundedness::Unbounded`): the answer goes to its door as it is made, and a door or a format that needs its
+   end refuses it (0A000), as does whoever would keep it, spread it or cut it at a number of rows.
+7. **What ends a WATCH says how to go on**: its message has `WATCH t SINCE n`, n the last commit sent whole. The table is gone
+   (42P01), is another one now (22023), or has other columns (0A000: the rows' shape was promised as it began); its reader's sign-in
+   ended or what it stands on was taken away (28000, `users::standing`: one more grant ends nothing); its node stops (57P01).
+8. **Waiting costs nothing**: between commits it holds no turn of its user's quota and no statement timeout counts, and many
+   that watch one table read each commit once (`follow::shared_read`). A reader slower than the log is kept goes on from the files, as
+   one who comes back does. The Postgres port sends a row that has waited 50 ms for the next one, for every slow answer (`pg::paced`).
 
 ## What it costs
 
