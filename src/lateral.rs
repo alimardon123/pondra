@@ -251,6 +251,8 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
         failed: Option<anyhow::Error>,
         /// The FROM items' names of the selects this one is inside, outermost first.
         enclosing: Vec<Vec<String>>,
+        /// A plain view's text: a call of one's own function is in it still, and is put in where the view is read.
+        stored: bool,
     }
     impl VisitorMut for Functions {
         type Break = ();
@@ -273,6 +275,7 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
                     self.changed = true;
                 }
                 Ok(None) => {}
+                Err(_) if self.stored => {}
                 Err(e) => {
                     self.failed = Some(e);
                     return ControlFlow::Break(());
@@ -281,7 +284,7 @@ pub fn functions(stmt: &mut Statement) -> anyhow::Result<bool> {
             ControlFlow::Continue(())
         }
     }
-    let mut f = Functions { changed: false, failed: None, enclosing: vec![] };
+    let mut f = Functions { changed: false, failed: None, enclosing: vec![], stored: matches!(stmt, Statement::CreateView(v) if !v.materialized) };
     let _ = crate::walk::visit_mut(stmt, &mut f);
     match f.failed {
         Some(e) => Err(e),

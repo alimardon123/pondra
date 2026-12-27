@@ -979,6 +979,14 @@ impl<'a> Expander<'a> {
                     _ => v,
                 };
             }
+            if let Expr::CompoundFieldAccess { root, access_chain } = e {
+                // (`p.its[1]` given `t.st`: a name's own dots are the first of the path, as the parser reads `t.st.its[1]`)
+                if let Expr::CompoundIdentifier(path) = &mut **root {
+                    let first = path.remove(0);
+                    access_chain.splice(0..0, path.drain(..).map(|i| ast::AccessExpr::Dot(Expr::Identifier(i))));
+                    **root = Expr::Identifier(first);
+                }
+            }
             ControlFlow::<()>::Continue(())
         });
         // (the measures it names, before what they read is put in too, as in a statement)

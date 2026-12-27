@@ -203,7 +203,7 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
                 }
                 None => {
                     expression = true; // (DuckDB's: CREATE FUNCTION f(x) AS x + 1; SQL Server's: … RETURNS TABLE AS RETURN (SELECT …))
-                    let _ = p.parse_keyword(Keyword::RETURN);
+                    let _ = r.params.iter().all(|a| !a.name.eq_ignore_ascii_case("return")) && p.parse_keyword(Keyword::RETURN); // (a parameter may be called so)
                     Some(returned(p, r.kind)?)
                 }
             };

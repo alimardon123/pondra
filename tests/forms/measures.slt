@@ -118,6 +118,31 @@ SELECT max(revenue) FROM (SELECT * FROM sales) AS q
 ----
 40
 
+# … whatever another SELECT of the statement asks for: each reads its own FROM
+query RR
+SELECT max(revenue), (SELECT MEASURE(revenue) FROM sales) FROM (SELECT * FROM sales) AS q
+----
+40 100
+
+query R rowsort
+SELECT MEASURE(revenue) FROM sales UNION ALL SELECT max(revenue) FROM (SELECT * FROM sales) AS q
+----
+100
+40
+
+query TR
+SELECT q.region, q.revenue / (SELECT MEASURE(revenue) FROM sales) AS part FROM (SELECT * FROM sales) AS q ORDER BY 1, 2
+----
+north 0.3
+north 0.3
+south 0.4
+
+query TR
+SELECT region, MEASURE(revenue) AS r FROM (SELECT * FROM sales) GROUP BY region ORDER BY MEASURE(revenue)
+----
+south 40
+north 60
+
 # A subquery's own measures over a join that isn't on a key are refused as a WITH query's are
 statement error 42P17 not on a key
 SELECT MEASURE(revenue) FROM (SELECT r.code, sum(o.amount) AS MEASURE revenue FROM sold o JOIN regions_m20 r ON o.region = r.name) AS s

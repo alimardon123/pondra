@@ -698,6 +698,8 @@ pub(crate) fn routine_sql(name: &str, r: &crate::expander::Routine) -> String {
     let mut s = format!("CREATE {what} {name}({params})");
     if let Some(t) = &r.returns {
         s += &format!(" RETURNS {t}");
+    } else if r.kind == R::Table {
+        s += " RETURNS TABLE"; // (the columns its query names)
     }
     let o = &r.with;
     if let Some(v) = &o.volatility {

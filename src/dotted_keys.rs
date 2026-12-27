@@ -135,6 +135,11 @@ impl Visitor for Tables<'_> {
             F::UNNEST { .. } => Some("unnest".to_string()),
             _ => None,
         };
+        if let (F::Table { name, .. }, None) = (f, alias) {
+            if let [.., schema, table] = &name.0[..] {
+                self.0.extend(schema.as_ident().zip(table.as_ident()).map(|(s, t)| format!("{}.{}", ident(s), ident(t))));
+            }
+        }
         self.0.extend(alias.as_ref().map(|a| ident(&a.name)).or(own));
         ControlFlow::Continue(())
     }
@@ -154,10 +159,13 @@ struct Keys {
 }
 
 impl Keys {
-    /// How many of `parts` name the column, its table before it; what is after them is a path of keys.
+    /// How many of `parts` name the column, its table before it; what is after them is a path of keys. (`js.js.Low` is a key of
+    /// the column `js` of a table `js`; only where the FROM says `js.js` itself are two names its table's.)
     fn column(&self, parts: &[&Ident]) -> usize {
-        let table = (1..parts.len().min(4)).rev().find(|&n| self.tables.contains(&ident(parts[n - 1])));
-        table.map_or(1, |n| n + 1)
+        let is = |n: &usize| self.tables.contains(&ident(parts[n - 1]));
+        let all = 1..parts.len().min(4);
+        let schema = |n: &usize| *n > 1 && self.tables.contains(&format!("{}.{}", ident(parts[n - 2]), ident(parts[n - 1])));
+        all.clone().find(schema).or_else(|| all.clone().find(is)).map_or(1, |n| n + 1)
     }
 
     /// The key that `e` reads by a dot, as a name: the last of its path.
@@ -313,6 +321,9 @@ mod tests {
         ("SELECT doc.Tags[1].Key, o.Tags[1].Key FROM ev, o", "SELECT doc.\"Tags\"[1].\"Key\", o.Tags[1].\"Key\" FROM ev, o"),
         ("SELECT id FROM ev WHERE doc.userId::INT = 5 ORDER BY doc.Geo.Lat", "SELECT id FROM ev WHERE doc.\"userId\"::INT = 5 ORDER BY doc.\"Geo\".\"Lat\""),
         ("SELECT * FROM ev, unnest(doc.Tags) AS u, pondra.diff(s.Orders, s.Old)", "SELECT * FROM ev, unnest(doc.\"Tags\") AS u, pondra.diff(s.Orders, s.Old)"),
+        // (a table called as its column is, and one called as its schema is)
+        ("SELECT js.js.Low, js.js.Items[0].Name FROM fd js", "SELECT js.js.\"Low\", js.js.\"Items\"[0].\"Name\" FROM fd js"),
+        ("SELECT ev.ev.Doc, ev.ev.Doc.Low FROM ev.ev", "SELECT ev.ev.Doc, ev.ev.Doc.\"Low\" FROM ev.ev"),
         ("UPDATE ev SET id = doc.Id WHERE ev.Id = 1", "UPDATE ev SET id = doc.\"Id\" WHERE ev.Id = 1"),
         ("INSERT INTO ev AS x VALUES (1) ON CONFLICT (id) DO UPDATE SET n = excluded.N + x.N", ""),
         // (named by its last key where something may name it)

@@ -82,6 +82,16 @@ SELECT fd_low(st), fd_x(st), fd_low({low: 4}) FROM fd ORDER BY id
 8 8 4
 2 2 4
 
+# … whose argument says its table, too
+statement ok
+CREATE MACRO fd_first(p) AS p.l[1].a
+
+query III
+SELECT fd_first(st), fd_first(o.st), fd_low(o.st) FROM fd o ORDER BY id
+----
+9 9 8
+NULL NULL 2
+
 statement ok
 CREATE FUNCTION fd_key(d JSON) RETURNS INT LANGUAGE sql AS 'SELECT d.tags[0].Key::int'
 
@@ -106,3 +116,10 @@ query I
 SELECT fd_own({id: 40})
 ----
 2
+
+# A key of a table's column keeps its letters where the table is called as the column is
+query II
+SELECT doc.doc.tags[0].Key, doc.doc.tags[0].low[0].x FROM fd doc ORDER BY id
+----
+1 5
+NULL NULL

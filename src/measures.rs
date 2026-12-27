@@ -1076,8 +1076,9 @@ impl Rewrite<'_> {
     }
 
     /// Makes a WITH query of a FROM's subquery that passes a view's rows on (`SELECT region, MEASURE(revenue) FROM (SELECT * FROM
-    /// sales WHERE …) AS q`, as Superset writes a dataset made of a query), or that has measures of its own, where `query` asks
-    /// for a measure: they are then read through it as they are through one written so. In any other query a subquery is a table.
+    /// sales WHERE …) AS q`, as Superset writes a dataset made of a query), or that has measures of its own, where the SELECT that
+    /// reads it asks for a measure: they are then read through it as they are through one written so. To any other SELECT a
+    /// subquery is a table.
     fn withs(&mut self, query: &mut ast::Query, scope: &mut HashMap<String, Option<Passing>>) -> Result<()> {
         fn selects(body: &mut SetExpr) -> Vec<&mut ast::Select> {
             match body {
@@ -1086,22 +1087,20 @@ impl Rewrite<'_> {
                 _ => vec![],
             }
         }
-        if !asks(query, self.routine) {
-            return Ok(());
-        }
+        let asking: Vec<bool> = arms(&query.body).into_iter().map(|s| asks(query, s, self.routine)).collect();
         let mut made = vec![];
-        for select in selects(&mut query.body) {
+        for (select, _) in selects(&mut query.body).into_iter().zip(asking).filter(|(_, asks)| *asks) {
             let found = match lone(select) {
                 Some(q) => own_part(q)?.or_else(|| self.passing(scope, q)),
                 None => None,
             };
             let ([item], Some(_)) = (select.from.as_mut_slice(), &found) else { continue };
-            let TableFactor::Derived { subquery, alias: Some(alias), .. } = &item.relation else { continue };
+            let TableFactor::Derived { subquery, alias, .. } = &item.relation else { continue };
             let name = ident_for(&format!("__pondra_from_{}", scope.len()));
             scope.insert(name.value.clone(), found);
             let itself = ast::TableAlias { explicit: false, name: name.clone(), columns: vec![], at: None };
             made.push(ast::Cte { alias: itself, query: subquery.clone(), from: None, materialized: None, closing_paren_token: ast::helpers::attached_token::AttachedToken::empty() });
-            item.relation = TableFactor::Table { name: ObjectName::from(vec![name]), alias: Some(alias.clone()), args: None, with_hints: vec![], version: None, with_ordinality: false, partitions: vec![], json_path: None, sample: None, index_hints: vec![] };
+            item.relation = TableFactor::Table { name: ObjectName::from(vec![name]), alias: alias.clone(), args: None, with_hints: vec![], version: None, with_ordinality: false, partitions: vec![], json_path: None, sample: None, index_hints: vec![] };
         }
         if !made.is_empty() {
             let with = query.with.get_or_insert_with(|| ast::With { with_token: ast::helpers::attached_token::AttachedToken::empty(), recursive: false, cte_tables: vec![] });
@@ -1166,9 +1165,7 @@ fn own_parts(part: &dyn crate::walk::Part, routine: &dyn Fn(&str) -> bool) -> Re
         type Break = anyhow::Error;
         fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<anyhow::Error> {
             let mut own: Vec<&ast::Query> = q.with.iter().flat_map(|w| w.cte_tables.iter()).map(|c| &*c.query).collect();
-            if asks(q, self.1) {
-                own.extend(arms(&q.body).into_iter().filter_map(lone));
-            }
+            own.extend(arms(&q.body).into_iter().filter(|s| asks(q, s, self.1)).filter_map(lone));
             for q in own {
                 match Definition::of(q) {
                     Ok(Some(d)) => self.0.push(d),
@@ -1189,7 +1186,7 @@ fn own_parts(part: &dyn crate::walk::Part, routine: &dyn Fn(&str) -> bool) -> Re
 /// The subquery that is all a SELECT reads, its columns not named anew: what `Rewrite::withs` may read as a WITH query.
 fn lone(select: &ast::Select) -> Option<&ast::Query> {
     match select.from.as_slice() {
-        [ast::TableWithJoins { relation: TableFactor::Derived { lateral: false, subquery, alias: Some(alias), .. }, joins }] if joins.is_empty() && alias.columns.is_empty() => Some(subquery),
+        [ast::TableWithJoins { relation: TableFactor::Derived { lateral: false, subquery, alias, .. }, joins }] if joins.is_empty() && alias.as_ref().is_none_or(|a| a.columns.is_empty()) => Some(subquery),
         _ => None,
     }
 }
@@ -1203,9 +1200,30 @@ fn arms(body: &SetExpr) -> Vec<&ast::Select> {
     }
 }
 
-/// Whether a query, or one in it, asks for a measure (`MEASURE(…)`).
-fn asks(query: &ast::Query, routine: &dyn Fn(&str) -> bool) -> bool {
-    crate::walk::visit_expressions(query, |e| if matches!(e, Expr::Function(f) if measure_call(f, routine)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+/// Whether a SELECT of `query` asks for a measure (`MEASURE(…)`) itself, or by the ORDER BY of `query` where it is all of it: the
+/// queries in it ask for their own.
+fn asks(query: &ast::Query, select: &ast::Select, routine: &dyn Fn(&str) -> bool) -> bool {
+    struct Own<'a>(usize, &'a dyn Fn(&str) -> bool);
+    impl ast::Visitor for Own<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+            self.0 += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
+            self.0 -= 1;
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            match e {
+                Expr::Function(f) if self.0 == 0 && measure_call(f, self.1) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    let mut own = Own(0, routine);
+    let sorts = query.order_by.as_ref().filter(|_| matches!(&*query.body, SetExpr::Select(_)));
+    crate::walk::visit(select, &mut own).is_break() || sorts.is_some_and(|by| crate::walk::visit(by, &mut own).is_break())
 }
 
 /// The tables a view with measures joins, by the names it gives them: what its join check asks the keys of.

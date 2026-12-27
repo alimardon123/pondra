@@ -6,12 +6,13 @@
 //! subquery, a `*`, and an item worked out from one row's columns (`o.amount * 2 AS a`), so `amount`, `o.amount` and `a` are
 //! one table's column, however the query says it. The join may be said by ON, USING, NATURAL or a WHERE's equality, and by way
 //! of a third column (`a.x = b.x AND b.x = c.x`). Rows that were grouped, made distinct, numbered or joined by a set operation
-//! are no table's any more, and nor are a view's: nothing is said of them. Only key facts say that a join is one to many.
+//! are no table's any more, and nor are a view's: nothing is said of them. Only key facts say that a join is one to many, and
+//! one that finds a single row of the many (`Walk::fixed`, `none`, `few`) is not.
 use crate::agent_checks::{counting, last_name};
 use crate::table_record::{Constraint, Kind};
 use crate::text;
 use datafusion::sql::sqlparser::ast::{self, BinaryOperator, Expr, GroupByExpr, JoinConstraint, JoinOperator, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, Visitor};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::ControlFlow;
 
 /// The key facts of a statement's tables, each by the name the statement has for it, and the columns of those that have facts.
@@ -20,7 +21,7 @@ pub(crate) type Columns = HashMap<String, Vec<String>>;
 
 /// What the check finds in a query, or in the query that a write or a CREATE TABLE … AS runs: a sentence for each such total.
 pub(crate) fn found(stmt: &Statement, facts: &Facts, columns: &Columns) -> Vec<String> {
-    let mut walk = Walk { facts, columns, ctes: vec![], tables: vec![], repeated: HashMap::new(), found: vec![] };
+    let mut walk = Walk { facts, columns, ctes: vec![], tables: vec![], repeated: HashMap::new(), fixed: vec![], none: vec![], few: BTreeSet::new(), found: vec![] };
     walk.reads(stmt);
     walk.found
 }
@@ -46,6 +47,14 @@ struct Col {
     merged: bool,
 }
 
+/// A column of this name stands for the columns of a `*` that aren't known: a place after it is no column's own.
+const UNTOLD: &str = "*";
+
+impl Col {
+    /// A column that is no table's own.
+    fn nobodys(name: &str) -> Col { Col { name: name.to_string(), of: None, merged: false } }
+}
+
 /// An item of a FROM, by the name the query has for it.
 type Item = (String, Rows);
 
@@ -61,6 +70,12 @@ struct Walk<'f> {
     tables: Vec<String>,
     /// The rows that a join repeats: per row of which other, and why.
     repeated: HashMap<Row, (Row, String)>,
+    /// The columns that a query asks to be a constant (`l.line = 1`), or groups its rows by: of one value where it adds up.
+    fixed: Vec<(Row, String)>,
+    /// The columns that a query asks to be NULL: the rows of an outer join that found none, where it joins by them.
+    none: Vec<(Row, String)>,
+    /// The rows of which a query takes a few (LIMIT, FETCH, TOP): perhaps one for each row they are joined to.
+    few: BTreeSet<Row>,
     found: Vec<String>,
 }
 
@@ -76,6 +91,9 @@ impl Walk<'_> {
             self.ctes.push((name, rows));
         }
         let rows = self.body(&q.body);
+        if q.limit_clause.is_some() || q.fetch.is_some() {
+            self.few.extend(rows_of(&rows));
+        }
         self.ctes.truncate(outside);
         rows
     }
@@ -103,6 +121,12 @@ impl Walk<'_> {
         }
         if let Some(on) = &s.selection {
             self.equalities(on, &items, &mut equal);
+            self.chosen(on, &items);
+        }
+        if let GroupByExpr::Expressions(keys, sets) = &s.group_by {
+            if sets.is_empty() {
+                self.fixed.extend(keys.iter().filter_map(|key| own(key, &items).or_else(|| own(item_of(key, &s.projection)?, &items))));
+            }
         }
         self.told(&equal);
         let mut calls: Vec<ast::Function> = s.projection.iter().flat_map(|item| self.reads(item)).collect();
@@ -114,6 +138,9 @@ impl Walk<'_> {
             }
         }
         let rows = Rows { cols: s.projection.iter().flat_map(|item| self.shown(item, &items)).collect(), table: None };
+        if s.top.is_some() {
+            self.few.extend(rows_of(&rows));
+        }
         let grouped = !matches!(&s.group_by, GroupByExpr::Expressions(keys, sets) if keys.is_empty() && sets.is_empty());
         let one_each = s.distinct.is_none() && !grouped && s.having.is_none() && s.qualify.is_none() && !s.projection.iter().any(gathers);
         if one_each { rows } else { nobodys(rows) }
@@ -158,9 +185,17 @@ impl Walk<'_> {
                 each.extend(own(&mut right));
                 each.windows(2).for_each(|two| same(equal, two[0].clone(), two[1].clone()));
             }
+            let before = left.len();
             left.extend(right);
             if let Some(JoinConstraint::On(on)) = constraint {
                 self.equalities(on, &left, equal);
+                // (an outer join keeps a row of its own side whatever ON asks of it)
+                self.chosen(on, match &join.join_operator {
+                    Left(_) | LeftOuter(_) => &left[before..],
+                    Right(_) | RightOuter(_) => &left[..before],
+                    FullOuter(_) => &[],
+                    _ => &left,
+                });
             }
         }
         left
@@ -192,7 +227,7 @@ impl Walk<'_> {
             }
             other => {
                 self.reads(other);
-                vec![]
+                vec![Item::default()] // (rows of its own, whose columns aren't known)
             }
         }
     }
@@ -218,6 +253,13 @@ impl Walk<'_> {
             if let Some(per) = self.repeated.get(&old).cloned() {
                 self.repeated.insert(row, per);
             }
+            for asked in [&mut self.fixed, &mut self.none] {
+                let same: Vec<_> = asked.iter().filter(|(of, _)| *of == old).map(|(_, column)| (row, column.clone())).collect();
+                asked.extend(same);
+            }
+            if self.few.contains(&old) {
+                self.few.insert(row);
+            }
         }
         rows
     }
@@ -231,11 +273,27 @@ impl Walk<'_> {
                 self.equalities(right, items, equal);
             }
             Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => {
-                let own = |e| read(e, items).and_then(|(row, column)| Some((row, column?)));
-                if let (Some(l), Some(r)) = (own(left), own(right)) {
+                if let (Some(l), Some(r)) = (own(left, items), own(right, items)) {
                     same(equal, l, r);
                 }
             }
+            _ => {}
+        }
+    }
+
+    /// Notes the columns of `items` that `on` asks to be a constant or NULL, beside all else it asks.
+    fn chosen(&mut self, on: &Expr, items: &[Item]) {
+        match on {
+            Expr::Nested(e) => self.chosen(e, items),
+            Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
+                self.chosen(left, items);
+                self.chosen(right, items);
+            }
+            Expr::BinaryOp { left, op: BinaryOperator::Eq, right } => {
+                let sides = [(left, right), (right, left)];
+                self.fixed.extend(sides.iter().filter(|(_, other)| constant(other)).filter_map(|(column, _)| own(column, items)));
+            }
+            Expr::IsNull(e) => self.none.extend(own(e, items)),
             _ => {}
         }
     }
@@ -244,6 +302,9 @@ impl Walk<'_> {
     fn told(&mut self, equal: &Equal) {
         let mut pairs: BTreeMap<(Row, Row), Vec<(&str, &str)>> = BTreeMap::new();
         for class in equal {
+            if class.iter().any(|c| self.fixed.contains(c)) {
+                self.fixed.extend(class.iter().cloned()); // (what equals a constant is one)
+            }
             for (one, key) in class {
                 for (many, fk) in class.iter().filter(|(many, _)| many != one) {
                     pairs.entry((*one, *many)).or_default().push((key, fk));
@@ -251,7 +312,11 @@ impl Walk<'_> {
             }
         }
         for ((one, many), on) in pairs {
-            if let Some(why) = self.one_to_many(&self.tables[one], &self.tables[many], &on) {
+            let of_many = |asked: &'_ [(Row, String)], column: &str| asked.iter().any(|(row, c)| *row == many && c.eq_ignore_ascii_case(column));
+            if self.few.contains(&many) || on.iter().any(|(_, fk)| of_many(&self.none, fk)) || self.keys(&self.tables[many]).any(|k| k.kind == Kind::PrimaryKey && k.columns.iter().any(|c| of_many(&self.none, c))) {
+                continue;
+            }
+            if let Some(why) = self.one_to_many(&self.tables[one], &self.tables[many], &on, &|column| of_many(&self.fixed, column)) {
                 self.repeated.entry(one).or_insert((many, why));
             }
         }
@@ -259,23 +324,25 @@ impl Walk<'_> {
 
     /// Whether a join of the tables `one` and `many` on the columns `on` (a pair each: `one`'s, `many`'s) finds many rows of
     /// `many` for a row of `one`, and why: a FOREIGN KEY of `many` names a PRIMARY KEY or UNIQUE of `one`, all its columns are
-    /// joined so, and no key of `many` is among the columns joined on.
-    fn one_to_many(&self, one: &str, many: &str, on: &[(&str, &str)]) -> Option<String> {
-        let keys = |table: &str| self.facts.get(table).into_iter().flatten().filter(|c| matches!(c.kind, Kind::PrimaryKey | Kind::Unique));
+    /// joined so, and no key of `many` is among the columns joined on and those of one value (`fixed`).
+    fn one_to_many(&self, one: &str, many: &str, on: &[(&str, &str)], fixed: &dyn Fn(&str) -> bool) -> Option<String> {
         let is = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
-        if keys(many).any(|k| k.columns.iter().all(|c| on.iter().any(|(_, fk)| is(c, fk)))) {
+        if self.keys(many).any(|k| k.columns.iter().all(|c| fixed(c) || on.iter().any(|(_, fk)| is(c, fk)))) {
             return None;
         }
         self.facts.get(many)?.iter().filter(|c| c.kind == Kind::ForeignKey).find_map(|c| {
             let (table, refs) = c.references.as_ref()?;
             let joined = refs.len() == c.columns.len() && c.columns.iter().zip(refs).all(|(fk, key)| on.iter().any(|(k, f)| is(k, key) && is(f, fk)));
-            let keyed = || keys(one).any(|k| k.columns.len() == refs.len() && k.columns.iter().all(|c| refs.iter().any(|r| is(c, r))));
+            let keyed = || self.keys(one).any(|k| k.columns.len() == refs.len() && k.columns.iter().all(|c| refs.iter().any(|r| is(c, r))));
             let said = |cols: &[String]| if let [one] = cols { one.clone() } else { format!("({})", cols.join(", ")) };
             let (one, many) = (last_name(one), last_name(many)); // (as the query most likely wrote it: a session's path writes `orders` in full)
             (is(last_name(table), one) && joined && keyed())
                 .then(|| format!("counts each {one} row once per {many} row: {many}.{} is a foreign key to {one}.{} (one to many)", said(&c.columns), said(refs)))
         })
     }
+
+    /// The keys of `table`, primary and unique.
+    fn keys(&self, table: &str) -> impl Iterator<Item = &Constraint> { self.facts.get(table).into_iter().flatten().filter(|c| matches!(c.kind, Kind::PrimaryKey | Kind::Unique)) }
 
     /// Whether `call` reads nothing but rows that the joins repeat, one of them per row of a table it doesn't read: that and why.
     fn counted_twice(&self, call: &ast::Function, items: &[Item]) -> Option<(Row, String)> {
@@ -331,35 +398,43 @@ impl Walk<'_> {
             SelectItem::UnnamedExpr(e @ Expr::Identifier(i)) => col(text::ident(i), e),
             SelectItem::UnnamedExpr(e @ Expr::CompoundIdentifier(p)) => col(p.last().map(text::ident).unwrap_or_default(), e),
             SelectItem::ExprWithAlias { expr, alias } => col(text::ident(alias), expr),
+            SelectItem::UnnamedExpr(e) if text::mentions(&e.to_string(), "columns") || text::mentions(&e.to_string(), "unnest") => vec![Col::nobodys(UNTOLD)], // (any number of columns)
+            SelectItem::UnnamedExpr(_) => vec![Col::nobodys("")],
             SelectItem::Wildcard(o) => left_of(all(items), o),
             SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) => {
                 let name = crate::measures::last_part(n);
-                let cols = items.iter().find(|(item, _)| *item == name).map(|(_, rows)| rows.cols.clone()).unwrap_or_default();
-                left_of(cols.into_iter().map(|c| Col { merged: false, ..c }).collect(), o)
+                let cols = items.iter().find(|(item, _)| *item == name).map(|(_, rows)| rows.cols.clone()).filter(|cols| !cols.is_empty());
+                left_of(cols.map_or_else(|| vec![Col::nobodys(UNTOLD)], |cols| cols.into_iter().map(|c| Col { merged: false, ..c }).collect()), o)
             }
-            _ => vec![],
+            _ => vec![Col::nobodys(UNTOLD)],
         }
     }
 }
 
-/// The columns that `*` gives over `items`; the one of a USING is neither side's.
+/// The columns that `*` gives over `items`; the one of a USING is neither side's, and comes before the others.
 fn all(items: &[Item]) -> Vec<Col> {
     let mut out: Vec<Col> = vec![];
-    for col in items.iter().flat_map(|(_, rows)| &rows.cols) {
-        match col.merged {
-            true if out.iter().any(|c| c.name == col.name) => {}
-            true => out.push(Col { name: col.name.clone(), of: None, merged: false }),
-            false => out.push(col.clone()),
+    for (_, rows) in items {
+        if rows.cols.is_empty() || rows.cols.iter().any(|c| c.merged) {
+            out.push(Col::nobodys(UNTOLD));
+        }
+        for col in &rows.cols {
+            match col.merged {
+                true if out.iter().any(|c| c.name == col.name) => {}
+                true => out.push(Col::nobodys(&col.name)),
+                false => out.push(col.clone()),
+            }
         }
     }
     out
 }
 
-/// What a star's own words leave of `cols` as they are: a column that they name is another one, or none.
+/// What a star's own words leave of `cols` as they are: a column that they name is another one, or none, so its place isn't told.
 fn left_of(mut cols: Vec<Col>, words: &ast::WildcardAdditionalOptions) -> Vec<Col> {
     let words = words.to_string();
     if !words.is_empty() {
         cols.retain(|c| !text::mentions(&words, &c.name));
+        cols.insert(0, Col::nobodys(UNTOLD));
     }
     cols
 }
@@ -394,6 +469,8 @@ fn renamed(mut rows: Rows, alias: Option<&TableAlias>) -> Rows {
     let names: Vec<String> = alias.into_iter().flat_map(|a| &a.columns).map(|c| text::ident(&c.name)).collect();
     if !names.is_empty() {
         rows.table = None; // (its columns go by these names alone)
+        let told = rows.cols.iter().position(|c| c.name == UNTOLD).unwrap_or(rows.cols.len());
+        rows.cols.truncate(told);
         rows.cols.iter_mut().zip(names).for_each(|(col, name)| col.name = name);
     }
     rows
@@ -428,6 +505,31 @@ fn read(e: &Expr, items: &[Item]) -> Of {
     }
     let of = one(items.iter().flat_map(|(_, rows)| &rows.cols).filter(|c| c.name == parts[0] && !c.merged).collect());
     if parts.len() == 1 { of } else { of.map(|(row, _)| (row, None)) }
+}
+
+/// The table's own column that `e` is, among `items`.
+fn own(e: &Expr, items: &[Item]) -> Option<(Row, String)> { read(e, items).and_then(|(row, column)| Some((row, column?))) }
+
+/// The rows that the columns of `rows` are read from.
+fn rows_of(rows: &Rows) -> impl Iterator<Item = Row> + '_ { rows.cols.iter().filter_map(|c| c.of.as_ref()).map(|(row, _)| *row) }
+
+/// The item that a GROUP BY's key says by its place or its alias.
+fn item_of<'e>(key: &Expr, items: &'e [SelectItem]) -> Option<&'e Expr> {
+    let said = key.to_string();
+    let called = |i: &&SelectItem| matches!(i, SelectItem::ExprWithAlias { alias, .. } if alias.to_string() == said);
+    match said.parse::<usize>().ok().and_then(|n| items.get(n.checked_sub(1)?)).or_else(|| items.iter().find(called))? {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+        _ => None,
+    }
+}
+
+/// Whether `e` is a constant: it reads no column, asks no query and calls nothing.
+fn constant(e: &Expr) -> bool {
+    crate::walk::visit_expressions(e, |x| match x {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Function(_) | Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_continue()
 }
 
 /// The rows that the columns of `node` are read from, in order, each once; None where one isn't known, there is none, or it asks
@@ -564,6 +666,11 @@ mod tests {
             "CREATE TABLE t AS SELECT sum(amount) FROM orders JOIN lines ON order_id = id",
             "SELECT sum(qty) FROM lines l JOIN packs p ON p.order_id = l.order_id AND p.line = l.line",
             "SELECT sum(o.amount) FROM orders o JOIN lines l ON l.order_id = o.id JOIN packs p USING (order_id, line)",
+            "WITH t (a, q, amt) AS (SELECT o.id, l.qty * 2, o.amount FROM orders o JOIN lines l ON l.order_id = o.id) SELECT sum(amt) FROM t",
+            "SELECT sum(o.amount) FROM (SELECT * FROM orders ORDER BY id LIMIT 10) o JOIN lines l ON l.order_id = o.id",
+            "SELECT sum(o.amount) FROM orders o JOIN lines l ON l.order_id = o.id AND l.qty = 1 WHERE o.id = 5",
+            "SELECT sum(o.amount) FROM lines l LEFT JOIN orders o ON l.order_id = o.id AND l.line = 1",
+            "SELECT o.code, sum(o.amount) FROM orders o JOIN lines l ON l.order_id = o.id WHERE l.qty IS NULL GROUP BY o.code",
         ] {
             let found = fan(sql, &shop());
             assert_eq!(found.len(), 1, "{sql}: {found:?}");
@@ -600,6 +707,19 @@ mod tests {
             "WITH o AS (SELECT * FROM orders) SELECT (SELECT sum(amount) FROM o), count(*) FROM o JOIN lines ON order_id = id",
             "WITH RECURSIVE lines AS (SELECT 1 AS order_id UNION ALL SELECT order_id + 1 FROM lines JOIN orders ON order_id = id) SELECT sum(amount) FROM orders JOIN lines ON order_id = id",
             "SELECT sum(amount) FROM (SELECT * REPLACE (1 AS amount) FROM orders) o JOIN lines ON order_id = id",
+            "WITH t (a, q, amt) AS (SELECT o.id, l.qty * 2, o.amount FROM orders o JOIN lines l ON l.order_id = o.id) SELECT sum(q) FROM t",
+            "SELECT sum(b) FROM (SELECT v.*, o.amount, l.qty FROM v, orders o JOIN lines l ON l.order_id = o.id) t (a, b)",
+            "SELECT sum(b) FROM (SELECT * EXCLUDE (code), l.qty FROM orders o JOIN lines l ON l.order_id = o.id) t (a, b)",
+            // (one row of the many for each of the one)
+            "WITH f AS (SELECT * FROM lines WHERE line = 1) SELECT sum(o.amount) FROM orders o JOIN f ON f.order_id = o.id",
+            "SELECT sum(o.amount) FROM orders o LEFT JOIN lines l ON l.order_id = o.id AND l.line = 1",
+            "SELECT sum(o.amount) FROM orders o JOIN lines l ON l.order_id = o.id JOIN parts n ON n.n = l.line WHERE n.n = 1",
+            "SELECT sum(o.amount) FROM orders o JOIN LATERAL (SELECT * FROM lines l WHERE l.order_id = o.id ORDER BY qty LIMIT 1) x ON x.order_id = o.id",
+            "SELECT sum(amount) FROM orders JOIN (SELECT TOP 1 order_id FROM lines) l ON order_id = id",
+            "SELECT sum(amount) FROM orders LEFT JOIN lines ON order_id = id WHERE order_id IS NULL",
+            "SELECT sum(amount) FROM orders LEFT JOIN lines ON order_id = id WHERE line IS NULL AND code = 'x'",
+            "SELECT line AS n, sum(amount) FROM orders JOIN lines ON order_id = id GROUP BY id, n",
+            "SELECT id, line, sum(amount) FROM orders JOIN lines ON order_id = id GROUP BY 1, 2",
         ] {
             let found = fan(sql, &shop());
             assert!(found.is_empty(), "{sql}: {found:?}");

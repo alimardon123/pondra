@@ -157,3 +157,31 @@ SELECT lt_most(), lt_most() + 1
 
 statement error 42601
 CREATE FUNCTION lt_bad() RETURNS TABLE (a INT) RETURN 1 + 2
+
+# A function made so says RETURNS TABLE where it is shown, and what is shown makes it again.
+query T
+SELECT replace(definition, chr(10), ' ') FROM pondra.objects WHERE name = 'lt_named'
+----
+CREATE FUNCTION lt_named(n INT) RETURNS TABLE LANGUAGE sql AS $$ SELECT id AS i, x * n AS y FROM lt WHERE x IS NOT NULL $$;
+
+# A parameter may be called `return`
+statement ok
+CREATE FUNCTION lt_return(return) AS return + 1
+
+query II
+SELECT lt_return(10), lt_return(10) - 1
+----
+11 10
+
+# A view keeps the numbered call of one's own function, as it keeps the call
+statement ok
+CREATE VIEW lt_numbered AS SELECT * FROM lt_as(1) WITH ORDINALITY AS f (id, n)
+
+query II
+SELECT id, n FROM lt_numbered ORDER BY id
+----
+2 1
+3 2
+
+statement ok
+DROP VIEW lt_numbered
