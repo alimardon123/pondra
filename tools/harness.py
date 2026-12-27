@@ -2211,7 +2211,9 @@ def compacting():
     outside the lake's lock and takes it only to swap the files in (`tier::maintain`, R1b): before, every COMMIT, UPDATE,
     COPY and DDL waited out the whole compaction under the round's lock. A compaction that starts beside them plans on the
     background's share of the partitions (`pace::partitions`, R1c), so they keep about 3/4 of the cores. A commit's median
-    beside it stays within 10% of its median alone (or 5 ms), and no commit beside it waits half the compaction (or 1 s;
+    beside it stays within 10% of its median alone (or 5 ms), but for what the disk's own syncs take longer meanwhile
+    (`synced`: a round of 20 s takes 0.9 s now, all of it writing, and a CI runner's disk put 6 to 30 ms on the median of the 15 to 18
+    commits beside it, 2.7 and 3.1 ms where the disk keeps up), and no commit beside it waits half the compaction (or 1 s;
     the wait it guards against was all of it, one commit held for the whole round: a tenth failed now and then on a CI
     runner, whose disk once held one commit 2.7 s of a 20.5 s round, #1254). Not its p99: on a folder lake the compaction's files and the
     catalog's WAL share one disk, and a commit's sync waits behind the compaction's writes there now and then. A CI
@@ -2234,7 +2236,7 @@ def compacting():
     for g in range(7):  # (seven generations, no run of 4 among them: the table compacts at its eighth, `tier::merge`)
         fill(g, sizes[g])
         call(A.port, "POST", "/tier", timeout=600)
-    stop, times, wrong = threading.Event(), {"commit": [], "point": [], "dashboard": []}, []
+    stop, times, wrong = threading.Event(), {"commit": [], "point": [], "dashboard": [], "disk": []}, []
     want = q("SELECT g, count(*) AS n, sum(x) AS s FROM d GROUP BY g ORDER BY g")
 
     def timed(kind, statement, check=None, gap=0.02):
@@ -2249,7 +2251,24 @@ def compacting():
                 wrong.append((kind, str(got)[:200]))
             time.sleep(gap)
 
-    threads = [
+    def synced():
+        """What a folder lake's disk takes for a commit's syncs: a small new file, and then its folder."""
+        beside, n = tempfile.mkdtemp(prefix="pondra-"), 0
+        folder = os.open(beside, os.O_RDONLY)
+        while not stop.is_set():
+            t, n = time.time(), n + 1
+            with open(os.path.join(beside, str(n)), "wb") as f:
+                f.write(b"x" * 1000)
+                f.flush()
+                os.fsync(f.fileno())
+            os.fsync(folder)
+            times["disk"].append((t, (time.time() - t) * 1000))
+            time.sleep(0.02)
+        os.close(folder)
+        shutil.rmtree(beside, ignore_errors=True)
+
+    threads = [] if A.s3 else [threading.Thread(target=synced, daemon=True)]
+    threads += [
         threading.Thread(target=timed, args=("commit", lambda: "UPDATE s SET n = n + 1 WHERE id = 1", lambda a: isinstance(a, dict) and a.get("rows") == 1), daemon=True),
         threading.Thread(target=timed, args=("point", lambda: f"SELECT v FROM k WHERE id = {random.randrange(1, N)}", lambda a: len(a) == 1), daemon=True),
         threading.Thread(target=timed, args=("dashboard", lambda: f"SELECT g, count(*) AS n, sum(x) AS s FROM d GROUP BY g ORDER BY g -- {uuid.uuid4()}", lambda a: a == want, 0.1), daemon=True),
@@ -2271,10 +2290,11 @@ def compacting():
     alone = {k: [ms for t, ms in v if t < began - 0.5] for k, v in times.items()}
     beside = {k: [ms for t, ms in v if began <= t <= ended] for k, v in times.items()}
     said = {k: f"{k} p50 {p(alone[k], 0.5):.1f}/{p(beside[k], 0.5):.1f} ms, p99 {p(alone[k], 0.99):.1f}/{p(beside[k], 0.99):.1f} ms ({len(alone[k])}/{len(beside[k])})" for k in times}
+    disk = 0 if A.s3 else max(0, p(beside["disk"], 0.5) - p(alone["disk"], 0.5))
     checks = {
         "every answer is right, and the table reads right after its compaction": not wrong and rows == N + 1000,
         "the compaction ran as paced work beside them": compacted > 0,
-        "a commit's median beside a big compaction stays within 10% of its median alone (or 5 ms)": p(beside["commit"], 0.5) <= max(1.1 * p(alone["commit"], 0.5), p(alone["commit"], 0.5) + 5),
+        "a commit's median beside a big compaction stays within 10% of its median alone (or 5 ms), but for the disk's own wait": p(beside["commit"], 0.5) - disk <= max(1.1 * p(alone["commit"], 0.5), p(alone["commit"], 0.5) + 5),
         "no commit beside it waits half the compaction (or 1 s)": max(beside["commit"], default=0) < max(1000, (ended - began) * 500),
         "key lookups' and the dashboard's p99s beside it stay within 2x (or 50 ms)": all(p(beside[k], 0.99) <= max(2 * p(alone[k], 0.99), p(alone[k], 0.99) + 50) for k in ("point", "dashboard")),
     }
