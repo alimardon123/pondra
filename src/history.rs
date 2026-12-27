@@ -664,11 +664,23 @@ fn looked(l: &Line, history: Option<&History>) -> (Option<(String, String)>, (Op
         };
         let shape = print.as_ref().map(|(_, shape)| shape.as_str());
         let names = crate::text::control(&l.sql).is_none().then(|| match history { // (BEGIN, COMMIT and the like name none: no parse)
+            _ if wrote.pure && only_rows(&l.sql) => Some(vec![]),
             Some(h) => h.relations_by(shape, &l.sql),
             None => relations(&l.sql),
         });
         (print, (names.flatten(), wrote))
     })
+}
+
+/// Whether an INSERT reads no relation, by its text alone: one statement of `VALUES`, with none of the words that a query of
+/// a table has. A long one's rows are then not parsed again to find that they name none.
+fn only_rows(sql: &str) -> bool {
+    let sql = sql.trim_end().trim_end_matches(';');
+    let has = |words: &[&str]| crate::text::has_word_ci(sql, words);
+    sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("insert"))
+        && ![";", "|>"].iter().any(|c| sql.contains(c))
+        && has(&["values"])
+        && !has(&["select", "from", "join", "table", "with", "pivot", "unpivot", "describe", "summarize"])
 }
 
 /// The tables and views each statement read, and the tables it changed, as this lake names them
@@ -1091,5 +1103,21 @@ mod tests {
         assert!(Arc::ptr_eq(&lake.cache_manager.get_file_metadata_cache(), &mine.cache_manager.get_file_metadata_cache()));
         assert!(!Arc::ptr_eq(&lake.memory_pool, &mine.memory_pool));
         assert_eq!(peak.peak_reserved(), 0);
+    }
+    /// An INSERT taken for one that reads no relation by its text alone names its own table and no other in its parse.
+    #[test]
+    fn an_insert_of_rows_alone_names_no_other_relation() {
+        let alone = ["INSERT INTO t VALUES (1, 'a'), (2, NULL)", " insert into s.t (a, b) values (1, now());", "INSERT INTO t DEFAULT VALUES"];
+        for sql in alone {
+            assert!(only_rows(sql), "{sql}");
+            assert_eq!(relations(sql).map(|r| r.len()), Some(1), "{sql}");
+        }
+        for sql in [
+            "INSERT INTO t SELECT * FROM s", "INSERT INTO t TABLE s", "INSERT INTO t FROM s", "INSERT INTO t VALUES ((SELECT max(x) FROM s))",
+            "INSERT INTO t WITH x AS (VALUES (1)) TABLE x", "INSERT INTO t VALUES (1); UPDATE s SET a = 1", "UPDATE t SET a = 1", "INSERT INTO t VALUES ('from here')",
+            "INSERT INTO t PIVOT s ON a USING sum(b)", "INSERT INTO t SUMMARIZE s", "INSERT INTO t VALUES (1) |> JOIN s ON true",
+        ] {
+            assert!(!only_rows(sql), "{sql}");
+        }
     }
 }
