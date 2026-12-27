@@ -38752,7 +38752,7 @@ def friendly():
             "TIMESTAMP_SECONDS(1700000000 + id) AS s FROM (SELECT *, make_date(2024, 1 + id % 12, 1 + id % 28) AS d FROM t WHERE id < 60 OR id % 97 = 0) sub",
             "SELECT id, CAST(ts AS DATE) AS a, make_date(2026, 3, k + 1) AS b, CAST(date_trunc('month', d) AS DATE) AS c, date_trunc('hour', ts) AS h, date_sub('hour', TIMESTAMP '2026-01-01 00:00:00', ts) AS dh, "
             "date_sub('minute', ts, TIMESTAMP '2026-01-01 00:10:30') AS dm, strftime(d, '%Y/%m') AS f, CAST(strptime('20260301', '%Y%m%d') AS DATE) AS p, CAST(floor(epoch(ts)) AS BIGINT) AS u, "
-            "make_timestamp(CAST(1700000000 + id AS BIGINT) * 1000000) AS s FROM (SELECT *, make_date(2024, 1 + id % 12, 1 + id % 28) AS d FROM t WHERE id < 60 OR id % 97 = 0) sub"),
+            "to_timestamp(1700000000 + id) AS s FROM (SELECT *, make_date(2024, 1 + id % 12, 1 + id % 28) AS d FROM t WHERE id < 60 OR id % 97 = 0) sub"),
         # (audit 11-02 H4-H6: integers, sub-second steps and Sunday weeks, where the first pairs agreed either way)
         "BigQuery's SAFE_DIVIDE of integers (a FLOAT64), TIMESTAMP_DIFF in exact milliseconds and microseconds, DATETIME_DIFF (boundaries), DATE_TRUNC(d, WEEK) (Sunday)": (
             "SELECT id, SAFE_DIVIDE(id, k) AS r, TIMESTAMP_DIFF(ts + INTERVAL '7 milliseconds', ts, MILLISECOND) AS ms, TIMESTAMP_DIFF(ts + INTERVAL '123457 microseconds', ts, MICROSECOND) AS us, "
