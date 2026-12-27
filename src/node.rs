@@ -7132,7 +7132,7 @@ mod tests {
             // (each view's first versions open as of its first run)
             let mut s0 = std::collections::BTreeMap::new();
             for name in ["hist", "moves", "lived"] {
-                s0.insert(name, lines(format!("SELECT CAST(min(__start_at) AS BIGINT) FROM {name}")).await[0].clone());
+                s0.insert(name, lines(format!("SELECT arrow_cast(min(__start_at), 'Int64') FROM {name}")).await[0].clone());
             }
             let mut c = vec![];
             for sql in ["UPDATE customers SET city = 'bergen' WHERE id = 1", "UPDATE customers SET city = 'paris' WHERE id = 1"] {
@@ -7155,7 +7155,7 @@ mod tests {
                 t.push(at(*n).await.to_string());
             }
             let (a, b, cc, d, e, g) = (&t[0], &t[1], &t[2], &t[3], &t[4], &t[6]);
-            let q = |name: &str, cols: &str| format!("SELECT {cols}, CAST(__start_at AS BIGINT), CAST(__end_at AS BIGINT) FROM {name} ORDER BY id, __start_at, __end_at NULLS LAST");
+            let q = |name: &str, cols: &str| format!("SELECT {cols}, arrow_cast(__start_at, 'Int64'), arrow_cast(__end_at, 'Int64') FROM {name} ORDER BY id, __start_at, __end_at NULLS LAST");
             let h = &s0["hist"];
             assert_eq!(lines(q("hist", "id, name, city")).await, [
                 format!("1 ann oslo {h} {a}"), format!("1 ann bergen {a} {b}"), format!("1 ann paris {b} {d}"), format!("1 ann oslo {e} -"),

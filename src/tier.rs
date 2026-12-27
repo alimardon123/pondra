@@ -681,12 +681,12 @@ fn past_after(meta: &mut TableMeta, left: (u64, u64)) {
 /// The newest version and time (ms) that the versions in `files` that left the past before `from` (ms) left it by: the
 /// ones a history merge leaves out (`Kind::History`). A row written without its `_dead_in` counts as its file's `ord`.
 async fn left_before(lake: &Lake, meta: &TableMeta, files: &[DataFile], from: u64) -> Result<(u64, u64)> {
-    use datafusion::arrow::{array::AsArray, datatypes::{DataType, Int64Type}};
+    use datafusion::arrow::{array::AsArray, datatypes::Int64Type};
     use datafusion::functions_aggregate::expr_fn::max;
-    use datafusion::prelude::{cast, ident, lit};
+    use datafusion::prelude::{arrow_cast, ident, lit};
     let ctx = lake.session();
     let df = crate::query::files_once(lake, &ctx, &files.iter().collect::<Vec<_>>(), meta, &history_schema(meta)?).await?;
-    let (at, ord) = (cast(ident("_dead_at"), DataType::Int64), files.iter().map(|f| f.ord).max().unwrap_or(0) as i64);
+    let (at, ord) = (arrow_cast(ident("_dead_at"), lit("Int64")), files.iter().map(|f| f.ord).max().unwrap_or(0) as i64);
     let dead_in = datafusion::functions::expr_fn::coalesce(vec![ident("_dead_in"), lit(ord)]);
     let b = df.filter(at.clone().lt(lit(from as i64 * 1000)))?.aggregate(vec![], vec![max(dead_in).alias("v"), max(at).alias("t")])?.collect().await?;
     let value = |i: usize| b.iter().find(|b| b.num_rows() > 0).map(|b| b.column(i).as_primitive::<Int64Type>()).filter(|c| c.is_valid(0)).map_or(0, |c| c.value(0).max(0) as u64);
