@@ -218,13 +218,18 @@ where
 impl ScalarUDFImpl for Narrowed {
     fn name(&self) -> &str { if self.lenient { "pondra_try_narrowed" } else { "pondra_narrowed" } }
     fn signature(&self) -> &Signature { &self.signature }
-    fn return_type(&self, types: &[DataType]) -> Result<DataType> { Ok(types[1].clone()) }
+    /// The type asked for, one of a negative scale as the whole numbers it rounds to (`optimize::whole_casts` casts it on to those):
+    /// DataFusion reads the constant beside a cast at its inner type's scale, and divides by zero where that is negative.
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> { Ok(crate::type_names::whole_type(&types[1]).unwrap_or_else(|| types[1].clone())) }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let to = args.return_field.data_type().clone();
+        let (to, whole) = (args.arg_fields[1].data_type().clone(), args.return_field.data_type().clone());
         // (the second argument is one value, only its type is read: a column of rows is never made of it)
         let args = ScalarFunctionArgs { args: args.args.into_iter().take(1).collect(), ..args };
-        answered(args, |a| crate::leaves::cast_as(&a.args[0].to_array(a.number_rows)?, &to, self.lenient))
+        answered(args, |a| {
+            let rounded = crate::leaves::cast_as(&a.args[0].to_array(a.number_rows)?, &to, self.lenient)?;
+            Ok(if to == whole { rounded } else { cast(&rounded, &whole)? })
+        })
     }
 
     /// The values that round to `lit`, from the first up to (not with) the one after the last: half a unit to each side, a
@@ -232,6 +237,9 @@ impl ScalarUDFImpl for Narrowed {
     /// function.
     fn preimage(&self, args: &[Expr], lit: &Expr, info: &SimplifyContext) -> Result<PreimageResult> {
         let (Expr::Literal(answer, _), false) = (lit, self.lenient) else { return Ok(PreimageResult::None) };
+        if crate::type_names::whole_type(&info.get_data_type(&args[1])?).is_some() {
+            return Ok(PreimageResult::None); // (rounded to tens: `answer`'s own unit isn't what it was rounded to)
+        }
         let from = info.get_data_type(&args[0])?;
         Ok(match rounding_to(answer, &from) {
             Some((first, after)) => PreimageResult::Range { expr: args[0].clone(), interval: Box::new(Interval::try_new(first, after)?) },
