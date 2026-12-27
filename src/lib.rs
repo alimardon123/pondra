@@ -230,6 +230,7 @@ mod shown;
 mod in_turn;
 mod unread;
 mod few_groups;
+mod few_values; // (a `count(DISTINCT x)` of few values in one grouping, not two)
 mod places; // (a row's group by where its keys' values lie)
 mod texts; // (a key column's texts as words of 128 bits)
 mod sets_once; // (a ROLLUP's few groups found once, by all its keys)
@@ -456,6 +457,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod path;
 #[cfg(feature = "lake")] mod pg_catalog;
 #[cfg(feature = "lake")] mod pg_names;
+#[cfg(feature = "lake")] mod pg_roles; // (Postgres's statements about roles that say what is so here already)
 #[cfg(feature = "lake")] mod pg_types;
 #[cfg(all(feature = "doors", test))] mod pg_tools_tests;
 #[cfg(feature = "doors")] mod pg_params;

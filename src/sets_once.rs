@@ -9,7 +9,7 @@
 //! DataFusion's does. One of the sets must be of all the keys, so that its groups are no more than the rows go up as anyway. An
 //! aggregate that goes by its rows' order is DataFusion's: these groups come one after another. To all that looks at a plan it
 //! stays the partial aggregate it was (`shown`).
-use crate::few_groups::{accumulator, over_rows, Few};
+use crate::few_groups::{over_rows, Few};
 use crate::kept_order::exec_in_turn;
 use crate::shown::{Runs, ShownExec};
 use datafusion::arrow::array::{new_null_array, Array, ArrayRef, RecordBatch};
@@ -22,7 +22,7 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::aggregates::group_values::{new_group_values, GroupValues};
 use datafusion::physical_plan::aggregates::order::GroupOrdering;
-use datafusion::physical_plan::aggregates::{evaluate_group_by, AggregateExec, AggregateMode, PhysicalGroupBy};
+use datafusion::physical_plan::aggregates::{create_group_accumulator, evaluate_group_by, AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{EmptyRecordBatchStream, ExecutionPlan};
@@ -123,7 +123,7 @@ impl Levels {
             Ok(Level {
                 set: set.clone(),
                 groups: new_group_values(Arc::new(keys), &GroupOrdering::None)?,
-                states: shown.aggr_expr().iter().map(accumulator).collect::<Result<_>>()?,
+                states: shown.aggr_expr().iter().map(create_group_accumulator).collect::<Result<_>>()?,
                 rows: 0,
                 on: i == 0,
                 memory: MemoryConsumer::new(format!("SetsOnce[{partition}]")).register(ctx.memory_pool()),

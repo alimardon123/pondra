@@ -555,8 +555,7 @@ pub async fn query(lake: &Lake, over: &Over, me: &str, sql: &str, tree: Option<&
 /// (`Main`), with one id and the log's upto as the coordinator sees them.
 async fn shares(lake: &Lake, nodes: &[String], sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, m: &Main, scope: &crate::rights::Scope) -> Result<Vec<Slice>> {
     let parts = deal(lake, &m.meta, &m.main, nodes.len()).await?;
-    let whole = whole(lake, &m.tables, &[&m.main], scope).await?; // (before how far the log goes is read)
-    let slice = Slice { whole, analyze, own: scope.nodes_own(), upkeep: scope.is_upkeep(), tree: tree.cloned(), ..Slice::of(lake, sql, &m.tables, &m.ext, lake.visible()) };
+    let slice = Slice { whole: m.whole.clone(), analyze, own: scope.nodes_own(), upkeep: scope.is_upkeep(), tree: tree.cloned(), ..Slice::of(lake, sql, &m.tables, &m.ext, m.end) };
     let slice = Slice { stood: stood(lake, [(&m.main, &m.meta)].into_iter().chain(slice.whole.iter().map(|(t, w)| (t, w)))).await?, ..slice };
     Ok(parts.into_iter().map(|p| Slice { parts: vec![p], ..slice.clone() }).collect())
 }
@@ -695,6 +694,9 @@ struct Main {
     ext: Vec<(String, TableMeta)>,
     main: String,
     meta: TableMeta,
+    /// Its other tables, read whole on every node, and the log's end: all as of the commit `meta` is of (`ext::metas`).
+    whole: Vec<(String, TableMeta)>,
+    end: u64,
 }
 
 /// Whether a table's files may be dealt out: not a keyed table's (a key's versions are spread over
@@ -707,20 +709,21 @@ async fn sliced(lake: &Lake, nodes: usize, sql: &str, tree: Option<&crate::conte
         return Ok(Err(Why::LocalFiles));
     }
     let ext = crate::ext::of(lake, &tables, scope).await?; // (tables of files outside the lake, listed once: every node reads these)
-    let mut main: Option<(String, TableMeta, u64)> = None;
-    for t in &tables {
-        let Some(meta) = crate::ext::meta(lake, t, scope).await?.filter(sliceable) else { continue };
-        let bytes = size(&meta).1;
-        if main.as_ref().is_none_or(|m| bytes > m.2) {
-            main = Some((t.clone(), meta, bytes));
+    let (mut whole, end) = crate::ext::metas(lake, &tables, scope).await?;
+    let mut biggest: Option<(usize, u64)> = None;
+    for (i, (_, meta)) in whole.iter().enumerate().filter(|(_, (_, m))| sliceable(m)) {
+        let bytes = size(meta).1;
+        if biggest.is_none_or(|(_, most)| bytes > most) {
+            biggest = Some((i, bytes));
         }
     }
-    let Some((main, meta, bytes)) = main else { return Ok(Err(Why::NoAppendTable)) };
+    let Some((at, bytes)) = biggest else { return Ok(Err(Why::NoAppendTable)) };
+    let (main, meta) = whole.remove(at);
     let files = size(&meta).0;
     if files == 0 || (!force && (files < nodes || bytes < spread_bytes())) {
         return Ok(Err(Why::TooSmall { table: main, files, bytes })); // (`force`: spread anyway, for tests)
     }
-    Ok(Ok(Main { tables, ext, main, meta }))
+    Ok(Ok(Main { tables, ext, main, meta, whole, end }))
 }
 
 /// The shares a statement's rows are written in by every node at once (`copy`, `insert`), when
@@ -732,7 +735,7 @@ async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, as_of: Op
     if over.live < 2 {
         return Ok(refused(Why::OneNode));
     }
-    let Main { tables, ext, main, meta } = match sliced(lake, over.live, sql, None, forced(), scope).await? {
+    let Main { tables, ext, main, meta, whole, end } = match sliced(lake, over.live, sql, None, forced(), scope).await? {
         Ok(m) => m,
         Err(why) => return Ok(refused(why)),
     };
@@ -741,8 +744,7 @@ async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, as_of: Op
         return Ok(refused(over.why_fewer()));
     }
     let mine = nodes.iter().position(|n| n == me).context("not a member")?;
-    let whole = whole(lake, &tables, &[&main], scope).await?; // (before how far the log goes is read)
-    let slice = Slice { whole, own: scope.nodes_own(), upkeep: scope.is_upkeep(), ..Slice::of(lake, sql, &tables, &ext, as_of.unwrap_or_else(|| lake.visible())) };
+    let slice = Slice { whole, own: scope.nodes_own(), upkeep: scope.is_upkeep(), ..Slice::of(lake, sql, &tables, &ext, as_of.unwrap_or(end)) };
     let slice = Slice { stood: stood(lake, [(&main, &meta)].into_iter().chain(slice.whole.iter().map(|(t, w)| (t, w)))).await?, ..slice };
     let of = |p: Part| Slice { parts: vec![p], ..slice.clone() };
     let mut shares: Vec<(&str, Slice)> = nodes.iter().map(String::as_str).zip(deal(lake, &meta, &main, nodes.len()).await?.into_iter().map(of)).collect();
@@ -1060,17 +1062,6 @@ pub(crate) async fn dealt_rows(lake: &Lake, sql: &str, n: usize, planned: bool, 
         rows.extend(datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?);
     }
     Ok(rows)
-}
-
-/// The tables of this lake a query reads that aren't sliced, as this node sees them now.
-async fn whole(lake: &Lake, tables: &[String], sliced: &[&str], scope: &crate::rights::Scope) -> Result<Vec<(String, TableMeta)>> {
-    let mut out = vec![];
-    for t in tables.iter().filter(|t| !sliced.contains(&t.as_str())) {
-        if let Some(meta) = crate::ext::meta(lake, t, scope).await? {
-            out.push((t.clone(), meta));
-        }
-    }
-    Ok(out)
 }
 
 /// The bytes of the tables a query reads (`guard.rs`: what a query's time goes with).
@@ -1665,13 +1656,12 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree
         }
     }
     for how in [How::Ranged, How::Broadcast, How::Partitioned, How::Sliced] {
-        let upto = as_of.unwrap_or_else(|| lake.visible()); // (each try as of the latest, unless `insert` names a commit)
+        let (metas, end) = crate::ext::metas(lake, tables, scope).await?;
+        let upto = as_of.unwrap_or(end); // (each try as of the latest, unless `insert` names a commit)
         // Its append tables (the biggest first), as of now.
         let mut appends: Vec<(String, TableMeta)> = vec![];
-        for t in tables {
-            if let Some(meta) = crate::ext::meta(lake, t, scope).await?.filter(sliceable) {
-                appends.insert(if t == main { 0 } else { appends.len() }, (t.clone(), meta));
-            }
+        for (t, meta) in metas.iter().filter(|(_, m)| sliceable(m)) {
+            appends.insert(if t == main { 0 } else { appends.len() }, (t.clone(), meta.clone()));
         }
         // By ranges of a key, every table that has it, small ones too: a small table cut by the
         // same ranges meets a big one on the key where it is (else it is read whole, as below).
@@ -1700,7 +1690,7 @@ async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree
             }
         }
         let sliced: Vec<&str> = slices[mine].parts.iter().map(|p| p.table.as_str()).collect();
-        let whole = whole(lake, tables, &sliced, scope).await?;
+        let whole: Vec<(String, TableMeta)> = metas.into_iter().filter(|(t, _)| !sliced.contains(&t.as_str())).collect();
         let stood = stood(lake, big.iter().chain(&whole).map(|(t, m)| (t, m))).await?;
         slices.iter_mut().for_each(|s| (s.whole, s.stood) = (whole.clone(), stood.clone()));
         // The members plan their parts while this node plans its own (`opens_early`): a plan is on the way of every spread query,
