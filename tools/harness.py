@@ -10635,6 +10635,15 @@ def temps():
     idled = _raised(lambda: idle.sql("SELECT * FROM soon").rows())  # (the node says the session is gone: 08006, the client's sqlstate)
     checks["close() ends a session; so does idleness (PONDRA_SESSION_IDLE_SECS)"] = "picked" in closed and getattr(idled, "sqlstate", None) == "08006"
     _temps_typed(checks, A.port)  # (typed columns and checks, temporary views' rewrites, a Postgres connection's uuids: Postgres 16's answers)
+    call(A.port, "POST", "/sql", b"CREATE USER root PASSWORD 'root-password-1' SUPERUSER")  # (last: from here on everyone signs in)
+    signed = lambda who: psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user={who} password={who}-password-1 dbname=lake", autocommit=True)
+    with signed("root") as pg:
+        pg.execute("CREATE USER ann PASSWORD 'ann-password-1'")
+    with signed("ann") as pg:
+        for s in ("CREATE TEMP TABLE hers (a INT)", "INSERT INTO hers VALUES (5)", "CREATE TEMP VIEW orders AS SELECT a FROM hers", "CREATE TEMP VIEW over_it AS SELECT a + 1 AS b FROM orders"):
+            pg.execute(s)
+        ann = [pg.execute("SELECT a FROM orders").fetchall(), pg.execute("SELECT b FROM over_it").fetchall(), _raises_text(lambda: pg.execute("SELECT * FROM public.orders"))]
+    checks["a user's temporary view over another, named as a lake's table the user may not read, reads the user's own; the lake's stays unseen"] = ann[:2] == [[(5,)], [(6,)]] and "public.orders" in ann[2]
     _temps_held(checks)  # (the clients against a session its node holds: stub nodes, no node of ours)
     [n.kill() for n in nodes]
     ok = all(checks.values())
@@ -38751,10 +38760,10 @@ def friendly():
         "BigQuery's DATE(ts), DATE(y, m, d), DATE_TRUNC(d, MONTH), TIMESTAMP_TRUNC, TIMESTAMP_DIFF (whole parts, either way), FORMAT_DATE, PARSE_DATE, UNIX_SECONDS, TIMESTAMP_SECONDS": (
             "SELECT id, DATE(ts) AS a, DATE(2026, 3, k + 1) AS b, DATE_TRUNC(d, MONTH) AS c, TIMESTAMP_TRUNC(ts, HOUR) AS h, TIMESTAMP_DIFF(ts, TIMESTAMP '2026-01-01 00:00:00', HOUR) AS dh, "
             "TIMESTAMP_DIFF(TIMESTAMP '2026-01-01 00:10:30', ts, MINUTE) AS dm, FORMAT_DATE('%Y/%m', d) AS f, PARSE_DATE('%Y%m%d', '20260301') AS p, UNIX_SECONDS(ts) AS u, "
-            "TIMESTAMP_SECONDS(1700000000 + id) AS s FROM (SELECT *, make_date(2024, 1 + id % 12, 1 + id % 28) AS d FROM t WHERE id < 60 OR id % 97 = 0) sub",
+            "TIMESTAMP_SECONDS(1700000000 + id)::TEXT AS s FROM (SELECT *, make_date(2024, 1 + id % 12, 1 + id % 28) AS d FROM t WHERE id < 60 OR id % 97 = 0) sub",
             "SELECT id, CAST(ts AS DATE) AS a, make_date(2026, 3, k + 1) AS b, CAST(date_trunc('month', d) AS DATE) AS c, date_trunc('hour', ts) AS h, date_sub('hour', TIMESTAMP '2026-01-01 00:00:00', ts) AS dh, "
             "date_sub('minute', ts, TIMESTAMP '2026-01-01 00:10:30') AS dm, strftime(d, '%Y/%m') AS f, CAST(strptime('20260301', '%Y%m%d') AS DATE) AS p, CAST(floor(epoch(ts)) AS BIGINT) AS u, "
-            "to_timestamp(1700000000 + id) AS s FROM (SELECT *, make_date(2024, 1 + id % 12, 1 + id % 28) AS d FROM t WHERE id < 60 OR id % 97 = 0) sub"),
+            "strftime(make_timestamp(CAST(1700000000 + id AS BIGINT) * 1000000), '%Y-%m-%d %H:%M:%S+00') AS s FROM (SELECT *, make_date(2024, 1 + id % 12, 1 + id % 28) AS d FROM t WHERE id < 60 OR id % 97 = 0) sub"),
         # (audit 11-02 H4-H6: integers, sub-second steps and Sunday weeks, where the first pairs agreed either way)
         "BigQuery's SAFE_DIVIDE of integers (a FLOAT64), TIMESTAMP_DIFF in exact milliseconds and microseconds, DATETIME_DIFF (boundaries), DATE_TRUNC(d, WEEK) (Sunday)": (
             "SELECT id, SAFE_DIVIDE(id, k) AS r, TIMESTAMP_DIFF(ts + INTERVAL '7 milliseconds', ts, MILLISECOND) AS ms, TIMESTAMP_DIFF(ts + INTERVAL '123457 microseconds', ts, MICROSECOND) AS us, "

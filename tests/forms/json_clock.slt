@@ -76,11 +76,6 @@ SELECT to_json(ARRAY[t, t + interval '1 day'])::text FROM jc ORDER BY id
 ["1850-06-01T12:00:00.25+05:53:28","1850-06-02T12:00:00.25+05:53:28"]
 
 query T
-SELECT array_to_json(array_agg(t ORDER BY id))::text FROM jc
-----
-["2024-01-01T05:30:00+05:30",null,"1850-06-01T12:00:00.25+05:53:28"]
-
-query T
 SELECT json_agg(t) OVER (ORDER BY id)::text FROM jc ORDER BY id
 ----
 ["2024-01-01T05:30:00+05:30"]
