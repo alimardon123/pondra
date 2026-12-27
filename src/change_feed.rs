@@ -123,7 +123,7 @@ pub(crate) fn asked(name: &str) -> Option<(&str, Option<&str>)> {
 
 /// Is `sql`, a statement as sent, a WATCH?
 #[cfg_attr(not(all(feature = "lake", feature = "doors")), allow(dead_code))] // (the Postgres door's)
-pub(crate) fn watches(sql: &str) -> bool { crate::text::first_word(sql).eq_ignore_ascii_case("watch") }
+pub(crate) fn watches(sql: &str) -> bool { crate::text::head(sql) == "watch" }
 
 /// What the Postgres port says as a WATCH begins.
 #[cfg_attr(not(all(feature = "lake", feature = "doors")), allow(dead_code))]
@@ -478,6 +478,7 @@ mod tests {
         ] {
             assert_eq!(read(sql).unwrap(), format!("SELECT * FROM {call}"), "{sql}");
             assert!(watches(sql) && mentioned(&read(sql).unwrap()) && !endless(sql), "{sql}");
+            assert!(crate::past_names::read_at(&crate::parsed::pondra(sql).unwrap()) && crate::passes::get().wants(sql).any().unwrap(), "{sql}: the front expands it");
         }
         let name = rewritten("SELECT * FROM pondra_watch(shop.orders, since => 41)").unwrap();
         assert_eq!(name, "\"watch:shop.orders since 41\" AS watch");

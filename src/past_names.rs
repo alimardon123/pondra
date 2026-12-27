@@ -42,15 +42,15 @@ impl Spec {
 /// only then (`expander.rs`).
 pub(crate) fn wanted(facts: &crate::front::Facts<'_>) -> bool { facts.sql.contains("pondra_at(") || facts.read_apart }
 
-/// A tree the fallback dialect read holds a `pondra_at(…)` in a FROM (the hook `at`'s), which the text may not say: the
-/// front then expands, so `named` reads it as a table (`front.rs`).
+/// A tree the fallback dialect read holds a `pondra_at(…)` in a FROM (the hook `at`'s), or a `pondra_watch(…)`
+/// (`change_feed::watch`'s), which the text may not say: the front then expands, so each is read as a table (`front.rs`).
 pub(crate) fn read_at(stmts: &[ast::Statement]) -> bool {
     struct At;
     impl ast::Visitor for At {
         type Break = ();
         fn pre_visit_table_factor(&mut self, t: &ast::TableFactor) -> std::ops::ControlFlow<()> {
             match t {
-                ast::TableFactor::Table { name, args: Some(_), .. } if crate::text::object(name) == "pondra_at" => std::ops::ControlFlow::Break(()),
+                ast::TableFactor::Table { name, args: Some(_), .. } if matches!(crate::text::object(name).as_str(), "pondra_at" | "pondra_watch") => std::ops::ControlFlow::Break(()),
                 _ => std::ops::ControlFlow::Continue(()),
             }
         }
