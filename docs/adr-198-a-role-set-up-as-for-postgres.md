@@ -12,12 +12,12 @@ The others were syntax errors, though what most of them ask for is so here with 
 A user here signs in, sees a schema's tables by its rights on them, takes a sequence's numbers where it may write a table that uses them,
 calls any function, which reads and writes what its caller may, and makes temporary tables. It never makes a table, a schema, a database or a role: a superuser does. A grant on a schema is for the
 tables made there later too. That stays, since it is simpler than Postgres's four layers (the database, the schema, the table, the
-sequence), and nothing in it is less safe. So no new right is kept.
+sequence), and nothing in it is less safe. So one new right is kept, a grant on a sequence itself, for one that no table takes from (ADR-202).
 
 ## What a statement of Postgres's comes to
 
 - **It is so here:** it answers as Postgres does, with a `NOTICE` that says what it comes to. `GRANT USAGE ON SCHEMA`, `GRANT CONNECT`
-  and `TEMPORARY ON DATABASE`, a `GRANT` on a sequence, a function, a type or a language, and the words `INHERIT`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`,
+  and `TEMPORARY ON DATABASE`, a `GRANT` on a function, a type or a language, and the words `INHERIT`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`,
   `NOBYPASSRLS`, `ENCRYPTED`, `CONNECTION LIMIT -1`, `VALID UNTIL 'infinity'` of a role. What it names is looked up first: a schema, a
   sequence, a function or a role that isn't there is the error it is in Postgres.
 - **It isn't:** it is refused (`0A000`) with the statement that does it. `CREATE` on a schema and `ALL` on a database are a superuser's;
@@ -27,12 +27,10 @@ sequence), and nothing in it is less safe. So no new right is kept.
   and the script didn't say so.
 - **A table's other privileges:** `TRUNCATE` is `DELETE`'s here, and `REFERENCES` and `TRIGGER` are a superuser's. All seven of Postgres's
   together are `ALL`; otherwise the refusal says what to leave out.
-- **A `REVOKE`** of `USAGE` on a schema, or of a sequence, is so while the role has no right on a table there. Where it has one, the user would
-  still see the schema or read the sequence, so it is refused with what to take back. `REVOKE EXECUTE ON FUNCTION` is refused: every user may
+- **A `REVOKE`** of `USAGE` on a schema is so while the role has no right on a table there. Where it has one, the user would still see the
+  schema, so it is refused with what to take back. `REVOKE EXECUTE ON FUNCTION` is refused: every user may
   still call it.
 
-- **A sequence that is no table's** gives its numbers to nobody but a superuser, so a grant on it is refused, with the `ALTER SEQUENCE …
-  OWNED BY` that makes it a table's.
 - **`REVOKE ALL ON DATABASE`** also takes back `CLONE`, `APPLY` and `APPROVE`, the rights on a database that are kept. A `REVOKE` on a table
   or a schema takes back a grant on what it was given on, as before, and a `NOTICE` now says which others still give the role a right there.
 - **`GRANT ALL ON SCHEMA`** gives the rows of every table there, as before; in Postgres it is `USAGE` and `CREATE`. A `NOTICE` says so.

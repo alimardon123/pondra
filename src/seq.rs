@@ -1773,7 +1773,7 @@ mod tests {
                 let at = super::Meant { other: None, name: "s".into(), s };
                 let said = said(super::may_move(&lake, &at, set, &scope).await);
                 // (`has_sequence_privilege`'s answer is the same, but for a door that reads only: it says what the rights are)
-                assert_eq!(super::moved_by(&scope, None, set, super::table_of(&at.s)), said == "ok" || scope.reads_only_door(), "{said}");
+                assert_eq!(super::moved_by(&scope, Some("s"), None, set, super::table_of(&at.s)), said == "ok" || scope.reads_only_door(), "{said}");
                 said
             }
         };

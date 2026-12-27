@@ -914,6 +914,9 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             if matches!(on, On::Database(_)) {
                 crate::format::require(lake, ACROSS, "a grant on another database").await?;
             }
+            if matches!(&on, On::Object { kind, .. } if kind == crate::pg_roles::SEQUENCE) {
+                crate::format::require(lake, ON_OBJECTS, "a grant on a sequence").await?;
+            }
             let on = resolved(lake, on).await?;
             let rows = match (&on, rows) {
                 (On::Table(n), Some(text)) => Some(crate::row_filter::check(&lake.session_with(1), n, &*columns_of(lake, n).await?, &text)?),
@@ -1452,6 +1455,9 @@ pub const SEALED: u32 = 3;
 /// The format a grant on another database needs (`On::Database`): a node from before reads none of
 /// the users once one is there (`any`).
 pub const ACROSS: u32 = 4;
+
+/// The lake format whose nodes all read a grant on an object by its kind (`On::Object`): one from before can't read a user that holds it.
+pub const ON_OBJECTS: u32 = 11;
 
 fn sealed(k: &Keys) -> Result<Kept> {
     let (sealed, key) = crate::ext::seal(&serde_json::to_vec(k)?)?;

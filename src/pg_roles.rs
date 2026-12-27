@@ -446,16 +446,14 @@ mod tests {
 
     async fn lake() -> Result<std::sync::Arc<Lake>> {
         let lake = Lake::open(&format!("memory://roles-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
-        for t in ["t", "u"] {
-            crate::write::create_table(&lake, t, r#"{"columns": [["k", "Int64"]]}"#).await?;
-        }
-        for sql in ["CREATE SCHEMA s", "CREATE FUNCTION f(a INT) RETURNS INT RETURN a + 1", "CREATE ROLE r", "CREATE ROLE r2"] {
-            told(&lake, sql).await.map_err(anyhow::Error::msg)?;
-        }
         for q in ["q", "alone"] {
             crate::seq::made(&lake, q).await?;
         }
-        told(&lake, "ALTER SEQUENCE q OWNED BY t.k").await.map_err(anyhow::Error::msg)?;
+        crate::write::create_table(&lake, "t", r#"{"columns": [["k", "Int64"]], "defaults": {"k": "nextval('q')"}}"#).await?;
+        crate::write::create_table(&lake, "u", r#"{"columns": [["k", "Int64"]]}"#).await?;
+        for sql in ["CREATE SCHEMA s", "CREATE FUNCTION f(a INT) RETURNS INT RETURN a + 1", "CREATE ROLE r", "CREATE ROLE r2"] {
+            told(&lake, sql).await.map_err(anyhow::Error::msg)?;
+        }
         Ok(lake)
     }
 

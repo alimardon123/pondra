@@ -168,7 +168,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    lake with no user yet…".
 377. **A grant on another database needs format 4** (`users::ACROSS`, `On::Database`): a node from
    0.33 can't read a user holding one, so it waits until every node knows format 4. A new kind of grant
-   is stored as one an older node reads (a sequence's as `On::Table`), or waits for its format.
+   is stored as one an older node reads, or waits for its format (a sequence's, `users::ON_OBJECTS`).
    `upgrade_check.py format`: "…a grant on another database, to 4; and Pondra 0.33.0 then refuses it by
    name". And `terms::alive` asks for `cluster/left` too: a leader's last mark, in flight as it stepped
    down, can land after `release` deleted it (`environments_check.py --s3`'s teardown).
