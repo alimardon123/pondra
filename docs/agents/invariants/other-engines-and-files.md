@@ -185,3 +185,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    answers from that one entry; `outside::publish_named` purges a torn table before its next version. `stamps::stamp` moves what
    torn versions changed to the purge's commit, so no history lists one. `harness.py every_table` ("a change never read half"),
    `a_torn_table_is_handed_out_whole`, `a_torn_table_tells_its_whole_version_and_its_purge_tells_its_own`.
+666. **A column of several files has one type that every value of theirs fits** (ADR-188, `file_types.rs`): a guess (CSV, JSON) gives way,
+   to a DOUBLE or at last to text (`guessed`); a type that a file says (Parquet, Arrow) is only made one that changes no value
+   (`stored`), or the files are refused by name (`Columns::apart`), unless the caller declared the columns. Never add a pair to
+   `kept` that rounds, cuts or moves a value. A column whose type isn't every file's own (`Columns::differ`) has no statistics from
+   the files. And the types are guessed as Arrow's inference would (`csv_guess.rs`, `json_guess.rs`): a new spelling there comes
+   with its comparison, `a_columns_type_is_the_one_arrow_infers` and
+   `a_files_columns_are_those_arrow_infers`.
