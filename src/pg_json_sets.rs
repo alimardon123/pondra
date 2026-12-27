@@ -652,10 +652,18 @@ fn derived(set: &Set, args: &[FunctionArg], alias: Option<&TableAlias>, reads: b
     let here = if ordinality { format!(", {pos} AS ordinality") } else { String::new() };
     let nested = if ordinality { format!(", {pos} AS o") } else { String::new() };
     let outer = if ordinality { ", o AS ordinality" } else { "" };
+    // (its row is its value: said where the column has another name than the table, `whole_rows::gives_a_value`)
+    let column = alias.and_then(|a| a.columns.first()).map(|c| crate::text::ident(&c.name));
+    let other = match set.how {
+        How::Elements | How::ElementsText => column.as_deref().unwrap_or("value") != crate::text::ident(&name),
+        How::ObjectKeys | How::Items => column.is_some_and(|c| c != crate::text::ident(&name)),
+        _ => false,
+    };
+    let hint = if other && !ordinality { format!("/*+{}*/ ", crate::lateral::VALUE) } else { String::new() };
     let body = match set.how {
-        How::Elements => format!("SELECT {} AS value{here}{from}", as_json(set, &format!("unnest({elems})"))),
-        How::ElementsText => format!("SELECT unnest({elems}) AS value{here}{from}"),
-        How::ObjectKeys | How::Items => format!("SELECT unnest({elems}) AS {name}{here}{from}"),
+        How::Elements => format!("SELECT {hint}{} AS value{here}{from}", as_json(set, &format!("unnest({elems})"))),
+        How::ElementsText => format!("SELECT {hint}unnest({elems}) AS value{here}{from}"),
+        How::ObjectKeys | How::Items => format!("SELECT {hint}unnest({elems}) AS {name}{here}{from}"),
         How::Each | How::EachText => {
             let value = match set.how {
                 How::Each => as_json(set, "get_field(s, 'value')"),
@@ -981,7 +989,7 @@ mod tests {
     #[test]
     fn from_calls_become_derived_tables() {
         let elements = rewritten("SELECT * FROM jsonb_array_elements('[1,2]') AS e").unwrap();
-        assert!(elements.contains("(SELECT pondra_as_jsonb(unnest(pondra_jsonb_array_elements('[1,2]'))) AS value) AS e"), "{elements}");
+        assert!(elements.contains("(SELECT /*+ a value a row */ pondra_as_jsonb(unnest(pondra_jsonb_array_elements('[1,2]'))) AS value) AS e"), "{elements}");
         let keys = rewritten("SELECT * FROM jsonb_object_keys('{\"a\":1}') AS k").unwrap();
         assert!(keys.contains("(SELECT unnest(pondra_jsonb_object_keys('{\"a\":1}')) AS k) AS k"), "{keys}");
         let each = rewritten("SELECT * FROM jsonb_each('{\"a\":1}') AS e(k, v)").unwrap();
@@ -1053,7 +1061,7 @@ mod tests {
     #[test]
     fn from_calls_reading_a_column_are_lateral() {
         let implicit = rewritten("SELECT * FROM t, jsonb_array_elements(t.doc) e").unwrap();
-        assert!(implicit.contains("LATERAL (SELECT pondra_as_jsonb(unnest(pondra_jsonb_array_elements(t.doc))) AS value) AS e"), "{implicit}");
+        assert!(implicit.contains("LATERAL (SELECT /*+ a value a row */ pondra_as_jsonb(unnest(pondra_jsonb_array_elements(t.doc))) AS value) AS e"), "{implicit}");
         let cross = rewritten("SELECT * FROM t CROSS JOIN LATERAL jsonb_each(t.doc) AS kv").unwrap();
         assert!(cross.contains("CROSS JOIN LATERAL (SELECT get_field(s, 'key') AS key"), "{cross}");
         let left = rewritten("SELECT * FROM t LEFT JOIN LATERAL json_array_elements_text(t.doc) AS x ON true").unwrap();

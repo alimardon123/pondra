@@ -117,6 +117,9 @@ struct Apart {
     order: Vec<(usize, SortOptions)>,
 }
 
+/// The aggregate that `f` gives its different values, where `f` is an `Apart`.
+pub(crate) fn within(f: &AggregateUDF) -> Option<&AggregateUDF> { f.inner().downcast_ref::<Apart>().map(|a| &*a.inner) }
+
 impl AggregateUDFImpl for Apart {
     fn name(&self) -> &str {
         self.inner.name()

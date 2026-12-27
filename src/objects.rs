@@ -103,7 +103,7 @@ impl Object {
             Some("relation" | "routine" | "task" | "type") => split(name),
             _ => ("", name),
         };
-        Object { kind, lake: lake.into(), schema: Some(schema.to_string()).filter(|s| !s.is_empty()), name: name.into(), comment: None, definition, about: None, entry: None, id: None }
+        Object { kind, lake: lake.into(), schema: Some(schema.to_string()).filter(|s| !s.is_empty()), name: name.into(), comment: None, definition: definition.map(crate::text::as_said), about: None, entry: None, id: None }
     }
     /// Its name in its lake's catalog: `schema.name`, or `name` in public.
     pub(crate) fn local(&self) -> String { self.schema.as_deref().map_or_else(|| self.name.clone(), |s| join(s, &self.name)) }

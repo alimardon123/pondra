@@ -2157,8 +2157,9 @@ impl VisitorMut for Friendly {
             value_fields(s, starred, cols.as_deref().unwrap_or_default())?;
             if let Some(cols) = cols {
                 let scope: Vec<Column> = cols.iter().chain(&outer).cloned().collect(); // (what a later alias may not hide: the FROM's, and the outer's)
-                lateral(s, &scope);
-                with_aliases(s, &cols)?;
+                let items = item_names(s);
+                lateral(s, &scope, &items);
+                with_aliases(s, &cols, &items)?;
                 positions(s, &cols)?;
                 expand_columns(s, &cols)?;
                 star_fields(s, &cols)?;
@@ -2900,6 +2901,10 @@ impl Aliased {
     /// the relation's name, and a bare table name noted (`bare`).
     fn refer(&mut self, e: &mut Expr) -> Result<()> {
         match e {
+            // (the row of `x.*`, `whole_rows::by_a_star`)
+            Expr::Identifier(id) if crate::whole_rows::by_a_star(&ident(id)).is_some_and(|parts| parts == [self.alias.clone()]) => {
+                *id = Ident::with_quote('"', format!("{}{}", self.key, crate::text::STAR));
+            }
             Expr::Identifier(id) => {
                 if ident(id) == self.key && !self.shadowed(id) {
                     self.bare = true;
@@ -5731,8 +5736,9 @@ fn scope_items<'a>(froms: &'a [(String, bool)], inner: &str) -> Vec<&'a str> {
 
 /// DuckDB's alias read by a later item of the same SELECT list: the earlier item's expression in its place (`SELECT x + 1
 /// AS a, a * 2 AS b` is `SELECT x + 1 AS a, (x + 1) * 2 AS b`), unless a column of `cols` has that name: `cols` are the
-/// select's FROM's and the enclosing FROMs' that it can read, and a column wins, as in DuckDB, as in a WHERE (`with_aliases`).
-fn lateral(s: &mut Select, cols: &[Column]) {
+/// select's FROM's and the enclosing FROMs' that it can read, and a column wins, as in DuckDB, as in a WHERE (`with_aliases`). So does
+/// an item of the FROM called so (`items`), whose name is its row (`whole_rows`).
+fn lateral(s: &mut Select, cols: &[Column], items: &[String]) {
     let mut named: HashMap<String, Expr> = HashMap::new();
     for item in s.projection.iter_mut() {
         let e = match item {
@@ -5744,11 +5750,16 @@ fn lateral(s: &mut Select, cols: &[Column]) {
         }
         if let SelectItem::ExprWithAlias { expr, alias } = item {
             let name = ident(alias);
-            if !hidden(&name, expr, cols) {
+            if !items.contains(&name) && !hidden(&name, expr, cols) {
                 named.insert(name, expr.clone());
             }
         }
     }
+}
+
+/// The names of the items of `s`'s FROM.
+fn item_names(s: &Select) -> Vec<String> {
+    s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).filter_map(crate::whole_rows::item_name).collect()
 }
 
 /// Which alias of `named` the name `i` is: the one of its spelling (`text::ident`: as written in quotes, else in lower case), or,
@@ -5768,10 +5779,11 @@ fn hidden(alias: &str, e: &Expr, cols: &[Column]) -> bool {
 }
 
 /// A WHERE naming the select's aliases: each name the FROM has no column of becomes its expression (a column of that name wins,
-/// as in DuckDB: `hidden`). Subqueries in it keep their own names.
-fn with_aliases(s: &mut Select, cols: &[Column]) -> Result<()> {
+/// as in DuckDB: `hidden`; so does an item of the FROM, one of `items`, as in Postgres and DuckDB both). Subqueries in it keep their
+/// own names.
+fn with_aliases(s: &mut Select, cols: &[Column], items: &[String]) -> Result<()> {
     let mut used = aliases(s);
-    used.retain(|a, e| !hidden(a, e, cols));
+    used.retain(|a, e| !items.contains(a) && !hidden(a, e, cols));
     if used.is_empty() {
         return Ok(());
     }
@@ -6261,6 +6273,7 @@ mod tests {
         };
         for (sql, wanted) in [
             ("DELETE FROM t AS x WHERE x.id > 1", "DELETE FROM t WHERE t.id > 1"),
+            ("DELETE FROM t AS x WHERE \"x\u{1}\" IS NOT NULL", "DELETE FROM t WHERE \"t\u{1}\" IS NOT NULL"),
             ("UPDATE t AS x SET id = x.id + 1 WHERE x.id = 1 RETURNING x.id, x.*", "UPDATE t SET id = t.id + 1 WHERE t.id = 1 RETURNING t.id, t.*"),
             ("UPDATE t AS x SET c = (SELECT t.c FROM t WHERE t.id = 2) WHERE id = 1", "UPDATE t SET c = (SELECT t_1.c FROM t AS t_1 WHERE t_1.id = 2) WHERE id = 1"),
             ("DELETE FROM t AS x WHERE EXISTS (SELECT 1 FROM t WHERE t.id > x.id)", "DELETE FROM t WHERE EXISTS (SELECT 1 FROM t AS t_1 WHERE t_1.id > t.id)"),

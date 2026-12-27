@@ -23,36 +23,25 @@ use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use crate::text::{self, Solid};
+use crate::text::{self, Solid, STAR};
 
-/// What a relation's name ends in where the statement says its row by a star: no column's name does, so it is the row that is
-/// meant, a column called as the relation is or not.
-const STAR: char = '\u{1}';
+/// What a name ends in where its row is compared with another one (`Write::compared`), after any `STAR`: the row's fields then have
+/// their places' names, as a comparison takes them.
+const PLACED: char = '\u{2}';
 
-/// Such a name in a text.
-static NAMED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new("\"((?:[^\"]|\"\")*)\u{1}\"").expect("a regex"));
-
-/// The relation whose row `name` is by a star.
-pub(crate) fn by_a_star(name: &str) -> Option<&str> { name.strip_suffix(STAR) }
+/// The parts of the name of the relation whose row `name` is by a star: `t` of `t.*`, `s` and `t` of `s.t.*`.
+pub(crate) fn by_a_star(name: &str) -> Option<Vec<String>> { Some(name.strip_suffix(STAR)?.split(STAR).map(str::to_string).collect()) }
 
 /// The name of a column that `i` alone gives a query: a row said by a star is called as its relation is.
 pub(crate) fn name_of(i: &ast::Ident) -> String {
     let name = text::ident(i);
-    by_a_star(&name).map(str::to_string).unwrap_or(name)
-}
-
-/// `text`, SQL or a refusal's words, with each such name as the statement has it: `t.*`.
-pub(crate) fn as_said(text: String) -> String {
-    match text.contains(STAR) {
-        true => NAMED.replace_all(&text, |c: &regex::Captures| format!("{}.*", text::name_text(&c[1].replace("\"\"", "\"")))).into_owned(),
-        false => text,
-    }
+    by_a_star(&name).and_then(|mut parts| parts.pop()).unwrap_or(name)
 }
 
 /// A refusal with such a name in it, in the statement's words.
 pub(crate) fn told(e: datafusion::error::DataFusionError) -> datafusion::error::DataFusionError {
     match e.to_string() {
-        said if said.contains(STAR) => crate::codes::refused("42703", as_said(said)),
+        said if said.contains(STAR) => crate::codes::refused("42703", text::as_said(said)),
         _ => e,
     }
 }
@@ -67,7 +56,7 @@ fn starred(sql: &str) -> anyhow::Result<Cow<'_, str>> {
     // (after a comparison's sign, a word, a bracket or a comma, or before a sign: a star right after SELECT is a list's, most are)
     static MAY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         let name = r#"(?:(?:"[^"]*"|\w+)\s*\.\s*)+\*"#;
-        crate::text::look(&format!(r"(?i)\.\s*\*\s*(?:::|[=<>!]|is\b|in\b|not\s+in\b)|(?:[=<>(\[:]|\b(?:from|and|or|not|where|on|having|when|then|else|by|distinct|all)\b)\s*\(*\s*{name}|,\s*{name}\s*(?:[),\]]|order\b|asc\b|desc\b)"))
+        crate::text::look(&format!(r"(?i)\.\s*\*\s*(?:::|[=<>!]|is\b|in\b|not\s+in\b)|(?:[=<>(\[:]|\b(?:from|and|or|not|where|on|having|when|then|else|by|distinct|all)\b)\s*\(*\s*{name}|,\s*{name}\s*(?:[),;\]]|order\b|asc\b|desc\b|nulls\b|limit\b|offset\b|$)"))
     });
     if !MAY.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
@@ -76,8 +65,7 @@ fn starred(sql: &str) -> anyhow::Result<Cow<'_, str>> {
     let t = tokens.solid();
     let mut edits = vec![];
     for star in 2..t.len() {
-        let Token::Word(name) = t[star - 2].token else { continue };
-        if !matches!((t[star - 1].token, t[star].token), (Token::Period, Token::Mul)) {
+        if !matches!((t[star - 2].token, t[star - 1].token, t[star].token), (Token::Word(_), Token::Period, Token::Mul)) {
             continue;
         }
         let mut first = star - 2;
@@ -85,8 +73,11 @@ fn starred(sql: &str) -> anyhow::Result<Cow<'_, str>> {
             first -= 2;
         }
         if !(first > 0 && matches!(t[first - 1].token, Token::Period)) && is_value(&t, first, star) {
-            let name = if name.quote_style.is_some() { name.value.clone() } else { name.value.to_ascii_lowercase() };
-            edits.push((t[first].start, t[star].end, text::quoted(&format!("{name}{STAR}"))));
+            let part = |i: usize| match t[i].token {
+                Token::Word(w) if w.quote_style.is_some() => format!("{}{STAR}", w.value),
+                part => format!("{}{STAR}", part.to_string().to_ascii_lowercase()),
+            };
+            edits.push((t[first].start, t[star].end, text::quoted(&(first..star).step_by(2).map(part).collect::<String>())));
         }
     }
     Ok(match edits.is_empty() {
@@ -193,10 +184,17 @@ struct Item {
     value: bool,
     /// The item as `SELECT * FROM <item> LIMIT 0`, under the WITH it sits in.
     probe: ast::Query,
+    /// The names a subquery's own list says for all of its columns: what a LATERAL one's are, whose probe, alone, can't be planned.
+    listed: Option<Vec<String>>,
     columns: Option<Vec<String>>,
 }
 
-/// One query's FROM items, and the names its SELECT lists give (a name of the query's own, which is an alias before it is a row).
+impl Item {
+    /// Whether `parts` name it: its whole name, or the end of it; and `public.t` a table the FROM says as `t`.
+    fn is(&self, parts: &[String]) -> bool { self.whole.ends_with(parts) || parts.first().is_some_and(|s| s == text::PUBLIC) && self.whole == parts[1..] }
+}
+
+/// The FROM items a SELECT reads, and the names its list gives (a name of the query's own, which is an alias before it is a row).
 #[derive(Default)]
 struct Scope {
     items: Vec<Item>,
@@ -205,15 +203,17 @@ struct Scope {
     opaque: bool,
 }
 
-/// Each query's scope, in the order the walk enters the queries (`Write` walks them in the same order).
+/// Each query's scope, and that of each SELECT of a set operation, in the order the walk enters them (`Write` walks them in the same
+/// order). A query of one SELECT shares its scope: its ORDER BY reads what the SELECT does.
 #[derive(Default)]
 struct Gather {
     scopes: Vec<Scope>,
     /// The CTEs the query entered may read, each with where its query stands in the statement, and whether any of them is RECURSIVE.
     ctes: Vec<(usize, ast::Cte)>,
     recursive: bool,
-    /// Each open query's CTE count and RECURSIVE flag before it, and the CTEs it can't read: what leaving it puts back.
-    open: Vec<(usize, bool, Vec<(usize, ast::Cte)>)>,
+    /// Each open query's CTE count and RECURSIVE flag before it, and the CTEs it can't read: what leaving it puts back. And whether it
+    /// is a set operation.
+    open: Vec<(usize, bool, Vec<(usize, ast::Cte)>, bool)>,
 }
 
 impl ast::Visitor for Gather {
@@ -224,17 +224,28 @@ impl ast::Visitor for Gather {
         // (a CTE's own query reads the CTEs before it: one that read itself could never be planned, so its items had no columns)
         let own = self.ctes.iter().position(|(i, _)| *i == at(q)).filter(|_| !self.recursive);
         let hidden = own.map_or_else(Vec::new, |i| self.ctes.split_off(i));
-        self.open.push((self.ctes.len(), self.recursive, hidden));
+        let sets = is_set(&q.body);
+        self.open.push((self.ctes.len(), self.recursive, hidden, sets));
         if let Some(with) = &q.with {
             self.ctes.extend(with.cte_tables.iter().map(|c| (at(&c.query), c.clone())));
             self.recursive |= with.recursive;
         }
-        self.scopes.push(scope_of(&q.body, &|factor| self.read_by(factor)));
+        self.scopes.push(match &*q.body {
+            ast::SetExpr::Select(s) => scope_of(s, &|factor| self.read_by(factor)),
+            _ => Scope { aliases: first_aliases(&q.body), ..Scope::default() },
+        });
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, s: &ast::Select) -> ControlFlow<()> {
+        if self.open.last().is_some_and(|open| open.3) {
+            self.scopes.push(scope_of(s, &|factor| self.read_by(factor)));
+        }
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
-        if let Some((n, recursive, hidden)) = self.open.pop() {
+        if let Some((n, recursive, hidden, _)) = self.open.pop() {
             self.ctes.truncate(n);
             self.ctes.extend(hidden);
             self.recursive = recursive;
@@ -281,53 +292,66 @@ impl Gather {
     }
 }
 
-/// The scope of a query whose body is `body`; `with` tells the WITH that an item is read in.
-fn scope_of(body: &ast::SetExpr, with: &dyn Fn(&ast::TableFactor) -> Option<ast::With>) -> Scope {
+/// Whether a query's body is a set operation, whose SELECTs each read a FROM of their own.
+fn is_set(body: &ast::SetExpr) -> bool { matches!(body, ast::SetExpr::SetOperation { .. }) }
+
+/// The names that `s`'s list gives by an AS.
+fn aliases(s: &ast::Select) -> Vec<String> {
+    s.projection.iter().filter_map(|item| match item {
+        ast::SelectItem::ExprWithAlias { alias, .. } => Some(text::ident(alias)),
+        _ => None,
+    }).collect()
+}
+
+/// The names a set operation's rows have by an AS: its first SELECT's.
+fn first_aliases(body: &ast::SetExpr) -> Vec<String> {
+    match body {
+        ast::SetExpr::Select(s) => aliases(s),
+        ast::SetExpr::SetOperation { left, .. } => first_aliases(left),
+        _ => vec![],
+    }
+}
+
+/// The scope of `s`; `with` tells the WITH that an item is read in.
+fn scope_of(s: &ast::Select, with: &dyn Fn(&ast::TableFactor) -> Option<ast::With>) -> Scope {
     let mut from = vec![];
-    let mut scope = Scope::default();
-    selects(body, &mut from, &mut scope.aliases);
+    let mut scope = Scope { aliases: aliases(s), ..Scope::default() };
+    s.from.iter().for_each(|twj| relations(twj, &mut from));
     for (factor, padded) in from {
         let whole = match &factor {
             ast::TableFactor::Table { name, alias: None, .. } => crate::star_names::parts(name),
             _ => None,
         };
-        let value = gives_a_value(&factor);
+        let (value, listed) = (gives_a_value(&factor), listed(&factor));
         match (item_name(&factor), probe_of(with(&factor), factor)) {
-            (Some(name), Some(probe)) => scope.items.push(Item { whole: whole.unwrap_or_else(|| vec![name.clone()]), name, padded, value, probe, columns: None }),
+            (Some(name), Some(probe)) => scope.items.push(Item { whole: whole.unwrap_or_else(|| vec![name.clone()]), name, padded, value, probe, listed, columns: None }),
             _ => scope.opaque = true,
         }
     }
     scope
 }
 
+/// The columns of the subquery `f`, where its list names each one: by an AS, or as the column it is.
+fn listed(f: &ast::TableFactor) -> Option<Vec<String>> {
+    let ast::TableFactor::Derived { subquery, alias, .. } = f else { return None };
+    let ast::SetExpr::Select(s) = subquery.body.as_ref() else { return None };
+    let given: Vec<String> = alias.iter().flat_map(|a| &a.columns).map(|c| text::ident(&c.name)).collect();
+    let own = s.projection.iter().map(|item| match item {
+        ast::SelectItem::ExprWithAlias { alias, .. } | ast::SelectItem::UnnamedExpr(ast::Expr::Identifier(alias)) => Some(text::ident(alias)),
+        ast::SelectItem::UnnamedExpr(ast::Expr::CompoundIdentifier(parts)) => parts.last().map(text::ident),
+        _ => None,
+    }).collect::<Option<Vec<String>>>()?;
+    let named = given.len();
+    Some(given.into_iter().chain(own.into_iter().skip(named)).collect())
+}
+
 /// Whether `f` is `generate_series(…)` or the `unnest` of one list, with no number beside each value.
-fn gives_a_value(f: &ast::TableFactor) -> bool {
+pub(crate) fn gives_a_value(f: &ast::TableFactor) -> bool {
     match f {
         ast::TableFactor::Table { name, args: Some(_), with_ordinality: false, .. } => matches!(text::object(name).as_str(), "generate_series" | "unnest"),
         ast::TableFactor::UNNEST { array_exprs, with_offset: false, with_ordinality: false, .. } => array_exprs.len() == 1,
         ast::TableFactor::Derived { subquery, .. } => matches!(subquery.body.as_ref(), ast::SetExpr::Select(s) if s.optimizer_hints.iter().any(|h| h.text == crate::lateral::VALUE)),
         _ => false,
-    }
-}
-
-/// The FROM items of the SELECTs of `body` (a set operation's both sides, not a parenthesised query's: that one is its own), and the
-/// names their lists give.
-fn selects(body: &ast::SetExpr, from: &mut Vec<(ast::TableFactor, bool)>, aliases: &mut Vec<String>) {
-    match body {
-        ast::SetExpr::Select(s) => {
-            for twj in &s.from {
-                relations(twj, from);
-            }
-            aliases.extend(s.projection.iter().filter_map(|item| match item {
-                ast::SelectItem::ExprWithAlias { alias, .. } => Some(text::ident(alias)),
-                _ => None,
-            }));
-        }
-        ast::SetExpr::SetOperation { left, right, .. } => {
-            selects(left, from, aliases);
-            selects(right, from, aliases);
-        }
-        _ => {}
     }
 }
 
@@ -400,7 +424,7 @@ async fn columns_of(state: &SessionState, probe: ast::Query) -> Option<Vec<Strin
     };
     let mut names: Vec<String> = plan.schema().fields().iter().map(|f| f.name().to_string()).collect();
     if names.len() > text::NAMES.len() && text::NAMES.iter().all(|n| names.iter().any(|name| name == n)) {
-        names.retain(|n| !text::NAMES.contains(&n.as_str())); // (the table a write changes, which the write reads with what Pondra keeps of each row)
+        names.retain(|n| !text::NAMES.contains(&n.as_str()) && n != "_deleted"); // (the table a write changes, which the write reads with what Pondra keeps of each row)
     }
     (!names.is_empty()).then_some(names)
 }
@@ -414,12 +438,10 @@ async fn written_in(state: &SessionState, stmt: &mut DfStatement, said: &str) ->
     if matches!(tree, ast::Statement::Update(_) | ast::Statement::Delete(_) | ast::Statement::Merge(_)) {
         return false;
     }
-    // (a name of a CTE whose own query names a row is written once that query is: each round writes what the one before let be read)
+    // (a name of a CTE whose own query names a row is written once that query is: each round writes what the one before let be read,
+    // and none writes a name anew)
     let mut changed = false;
-    for _ in 0..16 {
-        if !written_once(state, tree, said).await {
-            break;
-        }
+    while written_once(state, tree, said).await {
         changed = true;
     }
     changed
@@ -437,7 +459,7 @@ async fn written_once(state: &SessionState, tree: &mut ast::Statement, said: &st
         return false;
     }
     for item in scopes.iter_mut().flat_map(|s| s.items.iter_mut()) {
-        item.columns = columns_of(state, item.probe.clone()).await;
+        item.columns = columns_of(state, item.probe.clone()).await.or_else(|| item.listed.take());
     }
     let mut write = Write { scopes, ..Write::default() };
     // (an item written anew keeps its name: `SELECT b FROM b` is a column named b)
@@ -447,16 +469,27 @@ async fn written_once(state: &SessionState, tree: &mut ast::Statement, said: &st
     })
 }
 
+/// What a SELECT holds up to its GROUP BY.
+struct Apart {
+    distinct: Option<ast::Distinct>,
+    top: Option<ast::Top>,
+    list: Vec<ast::SelectItem>,
+    from: Vec<ast::TableWithJoins>,
+    selection: Option<ast::Expr>,
+}
+
 /// The walk that writes the names: each query's scope is the one `Gather` made for it.
 #[derive(Default)]
 struct Write {
     scopes: Vec<Scope>,
-    /// The index of the next query to be entered, and the indexes of those open, innermost last, each with whether the walk is in its
+    /// The index of the next scope to be entered, and the indexes of those open, innermost last, each with whether the walk is in its
     /// SELECT list: an alias of the list is a name of the query's own after it, and in the list none.
     next: usize,
     open: Vec<(usize, bool)>,
-    /// What stands in each open SELECT up to its FROM, which is read before the rest (`pre_visit_select`).
-    lists: Vec<(Option<ast::Distinct>, Option<ast::Top>, Vec<ast::SelectItem>)>,
+    /// Whether each open query is a set operation, whose SELECTs have scopes of their own.
+    sets: Vec<bool>,
+    /// What stands in each open SELECT up to its GROUP BY, which is read before the rest (`pre_visit_select`).
+    apart: Vec<Apart>,
     /// The parameters of the lambdas open, and each lambda's count of them before it.
     lambdas: Vec<String>,
     lambda_marks: Vec<usize>,
@@ -491,18 +524,21 @@ impl Write {
     /// The FROM item a bare name stands for, if it is one: the innermost query with a column, an alias or a lambda's parameter of
     /// that name decides it (a column wins), else the one item of that name it reads. Said by a star (`STAR`), it is the item whatever
     /// else has the name. Anything unclear is None.
-    fn item(&self, name: &str) -> Option<&Item> {
-        let (name, star) = by_a_star(name).map_or((name, false), |name| (name, true));
-        if !star && self.lambdas.iter().any(|l| l == name) {
+    fn item(&self, name: &str) -> Option<&Item> { self.item_from(name, None) }
+
+    /// `item`, read in the SELECT list of the scope `inner` where one is given, which the walk is about to enter.
+    fn item_from(&self, name: &str, inner: Option<usize>) -> Option<&Item> {
+        let star = by_a_star(name);
+        if star.is_none() && self.lambdas.iter().any(|l| l == name) {
             return None;
         }
-        for &(i, list) in self.open.iter().rev() {
+        for (i, list) in inner.map(|i| (i, true)).into_iter().chain(self.open.iter().rev().copied()) {
             let scope = self.scopes.get(i)?;
             let column = |it: &Item| it.columns.as_ref().map_or(true, |cs| cs.iter().any(|c| c == name));
-            if !star && (scope.opaque || !list && scope.aliases.iter().any(|a| a == name) || scope.items.iter().any(column)) {
+            if star.is_none() && (scope.opaque || !list && scope.aliases.iter().any(|a| a == name) || scope.items.iter().any(column)) {
                 return None;
             }
-            let mut named = scope.items.iter().filter(|it| it.name == name);
+            let mut named = scope.items.iter().filter(|it| star.as_ref().map_or(it.name == name, |parts| it.is(parts)));
             match (named.next(), named.next()) {
                 (None, _) => continue,
                 (Some(one), None) => return Some(one),
@@ -512,15 +548,69 @@ impl Write {
         None
     }
 
-    /// Says whether the walk is in the innermost query's SELECT list.
-    fn in_list(&mut self, list: bool) {
+    /// Says whether the walk is where no alias of the innermost query's list is read.
+    fn no_alias(&mut self, none: bool) {
         if let Some(open) = self.open.last_mut() {
-            open.1 = list;
+            open.1 = none;
         }
     }
 
     /// Whether a query open here reads an item of that name.
     fn knows(&self, name: &str) -> bool { self.open.iter().filter_map(|&(i, _)| self.scopes.get(i)).flat_map(|s| &s.items).any(|it| it.name == name) }
+
+    /// Two rows are compared field by field in their order, whatever their columns are called: where every side of a comparison is
+    /// one the statement says (a relation's row, `ROW(…)`, or a query of such a one), each has its fields named by their places.
+    fn compared(&self, e: &mut ast::Expr) {
+        use ast::{BinaryOperator as Op, Expr};
+        let mut sides: Vec<&mut Expr> = match e {
+            Expr::BinaryOp { left, op: Op::Eq | Op::NotEq | Op::Lt | Op::LtEq | Op::Gt | Op::GtEq, right } | Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => vec![left, right],
+            Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => vec![left, right],
+            Expr::InList { expr, list, .. } => std::iter::once(&mut **expr).chain(list).collect(),
+            Expr::InSubquery { expr, subquery, .. } => {
+                if self.is_row(expr, None) && self.gives_rows(subquery) {
+                    placed(expr);
+                    lists(&mut subquery.body, &mut |s| s.projection.iter_mut().for_each(|i| placed_item(i)));
+                }
+                return;
+            }
+            _ => return,
+        };
+        if !sides.iter().any(|x| self.is_row(x, None) && matches!(bare(x), Expr::Identifier(_))) {
+            return;
+        }
+        // (a query's scope is the next one where no other query comes before it)
+        let query = |x: &Expr| matches!(bare(x), Expr::Subquery(_));
+        let whole = |x: &Expr| match bare(x) {
+            Expr::Subquery(q) => self.gives_rows(q),
+            x => self.is_row(x, None),
+        };
+        let one = !sides.iter().any(|x| query(x)) || sides.len() == 2 && sides.iter().any(|x| matches!(bare(x), Expr::Identifier(_)));
+        if one && sides.iter().all(|x| whole(x)) {
+            for x in sides.iter_mut() {
+                match bare_mut(x) {
+                    Expr::Subquery(q) => lists(&mut q.body, &mut |s| s.projection.iter_mut().for_each(|i| placed_item(i))),
+                    x => placed(x),
+                }
+            }
+        }
+    }
+
+    /// Whether `e` is a row whose fields may be named by their places: a relation's whose columns are known, or `ROW(…)` and `(a, b)`.
+    fn is_row(&self, e: &ast::Expr, inner: Option<usize>) -> bool {
+        match bare(e) {
+            ast::Expr::Identifier(i) => self.item_from(&text::ident(i), inner).is_some_and(|item| item.columns.is_some() && !item.value),
+            ast::Expr::Tuple(_) => true,
+            ast::Expr::Function(f) => matches!(text::object(&f.name).as_str(), "row" | "struct"),
+            _ => false,
+        }
+    }
+
+    /// Whether the query about to be entered is one SELECT of one item, a row.
+    fn gives_rows(&self, q: &ast::Query) -> bool {
+        let ast::SetExpr::Select(s) = &*q.body else { return false };
+        // (its scope is the next one, unless a query of its WITH comes before it)
+        matches!(s.projection.as_slice(), [ast::SelectItem::UnnamedExpr(x) | ast::SelectItem::ExprWithAlias { expr: x, .. }] if self.is_row(x, Some(self.next)))
+    }
 
     /// `count(b)` and `count(b.*)`, without DISTINCT, count the rows: `count(*)` for an item no join pads, which reads no column,
     /// else the rows with a value in some column. With DISTINCT the row itself is counted (`row`). The call's FILTER, OVER and
@@ -542,7 +632,7 @@ impl Write {
             // (the other forms read the item's columns: until the planner has them, the call is left as it is)
             _ if item.columns.is_none() => return None,
             (false, true) => ast::FunctionArgExpr::Expr(parse(&format!("CASE WHEN {} THEN NULL ELSE 1 END", every(item, "IS NULL")))?),
-            (true, _) => ast::FunctionArgExpr::Expr(parse(&row(item))?),
+            (true, _) => ast::FunctionArgExpr::Expr(parse(&row(item, false))?),
         };
         list.args = vec![ast::FunctionArg::Unnamed(new)];
         Some(())
@@ -561,31 +651,43 @@ impl Write {
 impl ast::VisitorMut for Write {
     type Break = ();
 
-    fn pre_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
+    fn pre_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<()> {
         self.open.push((self.next, false));
         self.next += 1;
+        self.sets.push(is_set(&q.body));
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _: &mut ast::Query) -> ControlFlow<()> {
         self.open.pop();
+        self.sets.pop();
         ControlFlow::Continue(())
     }
 
     fn pre_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
-        let mut list = (s.distinct.take(), s.top.take(), std::mem::take(&mut s.projection));
-        let _ = crate::walk::visit_mut(&mut list.0, self);
-        let _ = crate::walk::visit_mut(&mut list.1, self);
-        self.in_list(true);
-        let _ = crate::walk::visit_mut(&mut list.2, self);
-        self.in_list(false);
-        self.lists.push(list);
+        if self.sets.last() == Some(&true) {
+            self.open.push((self.next, false));
+            self.next += 1;
+        }
+        // (in the order of the walk, by which each query finds its scope)
+        let mut apart = Apart { distinct: s.distinct.take(), top: s.top.take(), list: std::mem::take(&mut s.projection), from: std::mem::take(&mut s.from), selection: s.selection.take() };
+        let _ = crate::walk::visit_mut(&mut apart.distinct, self);
+        let _ = crate::walk::visit_mut(&mut apart.top, self);
+        self.no_alias(true);
+        let _ = crate::walk::visit_mut(&mut apart.list, self);
+        let _ = crate::walk::visit_mut(&mut apart.from, self);
+        let _ = crate::walk::visit_mut(&mut apart.selection, self);
+        self.no_alias(false);
+        self.apart.push(apart);
         ControlFlow::Continue(())
     }
 
     fn post_visit_select(&mut self, s: &mut ast::Select) -> ControlFlow<()> {
-        if let Some(list) = self.lists.pop() {
-            (s.distinct, s.top, s.projection) = list;
+        if let Some(a) = self.apart.pop() {
+            (s.distinct, s.top, s.projection, s.from, s.selection) = (a.distinct, a.top, a.list, a.from, a.selection);
+        }
+        if self.sets.last() == Some(&true) {
+            self.open.pop();
         }
         ControlFlow::Continue(())
     }
@@ -602,6 +704,8 @@ impl ast::VisitorMut for Write {
         } else if let Some(new) = self.test(e) {
             *e = new;
             self.changed = true;
+        } else {
+            self.compared(e);
         }
         ControlFlow::Continue(())
     }
@@ -619,11 +723,19 @@ impl ast::VisitorMut for Write {
             }
             ast::Expr::Identifier(_) if self.left_fns.contains(&true) => {}
             ast::Expr::Identifier(id) => {
-                let name = text::ident(id);
+                let mut name = text::ident(id);
+                let placed = name.ends_with(PLACED);
+                if placed {
+                    name.pop();
+                    id.value.pop();
+                }
                 let new = match (self.item(&name), by_a_star(&name)) {
-                    (Some(item), _) => item.columns.as_ref().and_then(|_| parse(&row(item))),
+                    (Some(item), _) => item.columns.as_ref().and_then(|_| parse(&row(item, placed))),
                     // (no relation of that name: a STRUCT's column, or a name that the planner refuses as any other)
-                    (None, Some(name)) if !self.knows(name) => Some(ast::Expr::Identifier(ast::Ident::with_quote('"', name))),
+                    (None, Some(parts)) if !parts.last().is_some_and(|name| self.knows(name)) => {
+                        let mut parts: Vec<ast::Ident> = parts.into_iter().map(|p| ast::Ident::with_quote('"', p)).collect();
+                        if parts.len() == 1 { parts.pop().map(ast::Expr::Identifier) } else { Some(ast::Expr::CompoundIdentifier(parts)) }
+                    }
                     _ => None,
                 };
                 if let Some(new) = new {
@@ -655,13 +767,44 @@ fn every(item: &Item, test: &str) -> String {
     columns.iter().map(|c| format!("{} {test}", column(item, c))).collect::<Vec<_>>().join(" AND ")
 }
 
-/// The row of `item`: `named_struct` of its columns by name, and for a padded item NULL where no column has a value; the value, of an
-/// item that gives one a row.
-fn row(item: &Item) -> String {
+/// `e` with no brackets round it.
+fn bare(e: &ast::Expr) -> &ast::Expr { if let ast::Expr::Nested(e) = e { bare(e) } else { e } }
+
+fn bare_mut(e: &mut ast::Expr) -> &mut ast::Expr {
+    match e {
+        ast::Expr::Nested(e) => bare_mut(e),
+        e => e,
+    }
+}
+
+/// Marks the relation's name `e` as a row to be compared (`PLACED`).
+fn placed(e: &mut ast::Expr) {
+    if let ast::Expr::Identifier(i) = bare_mut(e) {
+        *i = ast::Ident::with_quote('"', format!("{}{PLACED}", text::ident(i)));
+    }
+}
+
+fn placed_item(i: &mut ast::SelectItem) {
+    if let ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } = i {
+        placed(e);
+    }
+}
+
+/// `f` on the SELECT that a query's body is.
+fn lists(body: &mut ast::SetExpr, f: &mut dyn FnMut(&mut ast::Select)) {
+    if let ast::SetExpr::Select(s) = body {
+        f(s);
+    }
+}
+
+/// The row of `item`: `named_struct` of its columns by name, or by place (`placed`: `c0`, `c1`, as `ROW(…)` names them), and for a
+/// padded item NULL where no column has a value; the value, of an item that gives one a row.
+fn row(item: &Item, placed: bool) -> String {
     if let (true, Some([c])) = (item.value, item.columns.as_deref()) {
         return column(item, c);
     }
-    let fields: Vec<String> = item.columns.as_deref().unwrap_or(&[]).iter().map(|c| format!("{}, {}", text::plain_lit(c), column(item, c))).collect();
+    let name = |i: usize, c: &str| if placed { format!("c{i}") } else { c.to_string() };
+    let fields: Vec<String> = item.columns.as_deref().unwrap_or(&[]).iter().enumerate().map(|(i, c)| format!("{}, {}", text::plain_lit(&name(i, c)), column(item, c))).collect();
     let row = format!("named_struct({})", fields.join(", "));
     match item.padded {
         true => format!("(CASE WHEN {} THEN NULL ELSE {row} END)", every(item, "IS NULL")),
@@ -771,7 +914,7 @@ mod tests {
         ] {
             assert_eq!(super::starred(sql).unwrap(), sql);
         }
-        assert_eq!(super::as_said(format!("to_json(\"t{0}\") = \"a\".\"My \"\"T{0}\"", super::STAR)), "to_json(t.*) = \"a\".\"My \"\"T\".*");
+        assert_eq!(crate::text::as_said(format!("to_json(\"t{0}\") = \"a\".\"My \"\"T{0}\"", super::STAR)), "to_json(t.*) = \"a\".\"My \"\"T\".*");
     }
 
     #[tokio::test]

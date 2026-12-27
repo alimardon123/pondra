@@ -44,6 +44,22 @@ pub fn sql_name(name: &str) -> String {
 /// it otherwise.
 pub fn name_text(name: &str) -> String { name.split('.').map(|p| if plain(p) { p.to_string() } else { quoted(p) }).collect::<Vec<_>>().join(".") }
 
+/// What the front ends each part of a relation's name in where a statement says its row by a star (`t.*` as a value, `whole_rows`):
+/// a name the parser reads, as it reads no star there, and no column's.
+pub const STAR: char = '\u{1}';
+
+/// `text`, SQL or a refusal's words, with each such name as the statement has it: `t.*`.
+pub fn as_said(text: String) -> String {
+    static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new("\"((?:[^\"\u{1}]|\"\")*(?:\u{1}(?:[^\"\u{1}]|\"\")+)*)\u{1}\"").expect("a regex"));
+    match text.contains(STAR) {
+        true => NAMED.replace_all(&text, |c: &regex::Captures| {
+            let parts: Vec<String> = c[1].split(STAR).map(|p| p.replace("\"\"", "\"")).map(|p| if plain(&p) { p } else { quoted(&p) }).collect();
+            format!("{}.*", parts.join("."))
+        }).into_owned(),
+        false => text,
+    }
+}
+
 /// The table a staged name (`sys::staged`: a replace's `t$new-…`, a transaction's CREATE TABLE … AS) is for, if the name is one.
 pub fn staged_for(name: &str) -> Option<&str> {
     let (table, h) = name.rsplit_once("$new-")?;
@@ -815,9 +831,10 @@ fn named(e: &Expr) -> String {
         at = inner;
     }
     match at {
-        Expr::Identifier(i) => ident(i),
+        // (a row said by a star is called as its relation is)
+        Expr::Identifier(i) => ident(i).trim_end_matches(STAR).rsplit(STAR).next().unwrap_or_default().to_string(),
         Expr::CompoundIdentifier(parts) => parts.last().map(ident).unwrap_or_default(),
-        _ => e.to_string(),
+        _ => as_said(e.to_string()),
     }
 }
 

@@ -643,8 +643,8 @@ async fn schema_in(lake: &Lake, db: &str, s: &str) -> Result<()> {
 }
 
 /// `sql` read as statements, with the past's and DuckDB's forms first (as `front::expand` reads them).
-/// `sql` parsed as the path reads it, after the text pass that writes a form sqlparser can't read (DuckDB's, `friendly::text`;
-/// `t AT (…)` is a hook's): with `Sent` where it left it as it came, so the tree's places are `sql`'s, else `Lost`.
+/// `sql` parsed as the path reads it, after the text passes, which write a form sqlparser can't read (`t.* IS NOT NULL`, `TABLE t`,
+/// DuckDB's; `t AT (…)` is a hook's): with `Sent` where it left it as it came, so the tree's places are `sql`'s, else `Lost`.
 fn parse_text(sql: &str) -> Option<(Vec<Statement>, Places)> {
     let mut read = std::borrow::Cow::Borrowed(sql);
     if crate::text::head(sql) == "create" {
@@ -657,7 +657,7 @@ fn parse_text(sql: &str) -> Option<(Vec<Statement>, Places)> {
             _ => read,
         };
     }
-    let passed = crate::friendly::text(&read).ok()?.into_owned();
+    let passed = crate::passes::get().text(&read).ok()?.into_owned();
     let places = Places::of(&passed, sql);
     crate::parsed::read(&passed).ok().map(|stmts| (stmts, places))
 }

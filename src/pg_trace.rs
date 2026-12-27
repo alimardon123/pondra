@@ -51,7 +51,8 @@ impl Kind {
 /// A relation an argument names as a whole row: the name its columns are qualified by, its columns, and whether an
 /// outer join pads it with NULLs (`Rel::padded`).
 struct Whole {
-    name: String,
+    /// The parts of its name: `t`, `s.t`.
+    name: Vec<String>,
     cols: Cols,
     padded: bool,
 }
@@ -301,7 +302,7 @@ fn row_expr(w: &Whole) -> Expr {
 }
 
 /// `"name"."col"`: a column of a relation, qualified as the statement names it.
-fn column_of(name: &str, col: &str) -> Expr { Expr::CompoundIdentifier(vec![quoted(name), quoted(col)]) }
+fn column_of(name: &[String], col: &str) -> Expr { Expr::CompoundIdentifier(name.iter().map(String::as_str).chain([col]).map(quoted).collect()) }
 
 /// `json_agg(x …)` as `pondra_json_agg(array_agg(x …), 'kind')`, and `json_object_agg(k, v …)` as
 /// `pondra_json_object_agg(array_agg(named_struct('k', k, 'v', v) …), 'kind')`; `jsonb` forms alike. The call's own clauses
@@ -488,6 +489,8 @@ struct Rel {
     shared: Vec<String>,
     /// Whether it is the side a SEMI or ANTI join only looks in: its ON reads its columns, and `*` has none of them.
     hidden: bool,
+    /// Whether it gives a value a row, which is its row (`whole_rows::gives_a_value`).
+    value: bool,
 }
 
 impl Rel {
@@ -558,7 +561,7 @@ impl<'a> Trace<'a> {
             Statement::Insert(i) => {
                 let ast::TableObject::TableName(n) = &i.table else { return None };
                 let (names, cols) = self.table(n);
-                let into = Rel { names: i.table_alias.as_ref().map_or(names, |a| vec![ident(&a.alias)]), cols, padded: false, shared: vec![], hidden: false };
+                let into = Rel { names: i.table_alias.as_ref().map_or(names, |a| vec![ident(&a.alias)]), cols, padded: false, shared: vec![], hidden: false, value: false };
                 if let Some(source) = &i.source {
                     self.inserted(source, &i.columns, &into);
                 }
@@ -765,9 +768,10 @@ impl<'a> Trace<'a> {
             TableFactor::Table { alias, .. } | TableFactor::Function { alias, .. } | TableFactor::TableFunction { alias, .. } => (vec![], None, alias),
             _ => (vec![], None, &None),
         };
+        let value = crate::whole_rows::gives_a_value(f);
         rels.push(match alias {
-            Some(a) => Rel { names: vec![ident(&a.name)], cols: cols.map(|c| renamed(c, &a.columns)), padded, shared: vec![], hidden: false },
-            None => Rel { names, cols, padded, shared: vec![], hidden: false },
+            Some(a) => Rel { names: vec![ident(&a.name)], cols: cols.map(|c| renamed(c, &a.columns)), padded, shared: vec![], hidden: false, value },
+            None => Rel { names, cols, padded, shared: vec![], hidden: false, value },
         });
     }
 
@@ -1115,15 +1119,18 @@ impl<'a> Trace<'a> {
     fn whole(&self, i: &ast::Ident, rels: &[Rel]) -> Option<Whole> {
         let name = ident(i);
         let star = crate::whole_rows::by_a_star(&name);
-        let name = star.map_or(name.clone(), str::to_string);
-        let rel = rels.iter().find(|r| r.names.contains(&name))?;
+        let of = star.clone().unwrap_or_else(|| vec![name.clone()]);
+        let mut named = rels.iter().filter(|r| r.names.contains(&of.join(".")));
+        let rel = named.next().filter(|r| named.next().is_none() && !r.value)?;
         let has_column = |r: &Rel| r.cols.as_ref().is_some_and(|cols| cols.iter().any(|(c, ..)| *c == name));
         if star.is_none() && rels.iter().any(|r| has_column(r)) {
             return None;
         }
         let told = |r: &Rel| r.cols.as_ref().is_some_and(|cols| sure(cols) == cols.len());
-        let cols = rel.cols.as_ref().filter(|cols| rels.iter().all(told) && !cols.iter().any(|(c, ..)| c.starts_with(UNNAMED)))?.clone();
-        Some(Whole { name, cols, padded: rel.padded })
+        // (two columns of one name are told apart by the plan alone)
+        let own = |cols: &Cols| cols.iter().enumerate().all(|(i, (c, ..))| !c.starts_with(UNNAMED) && !cols[..i].iter().any(|(other, ..)| other == c));
+        let cols = rel.cols.as_ref().filter(|cols| rels.iter().all(told) && own(cols))?.clone();
+        Some(Whole { name: of, cols, padded: rel.padded })
     }
 
     /// Keeps the first refusal: the statement fails with it, and nothing is changed.
@@ -1302,7 +1309,7 @@ fn share(op: &ast::JoinOperator, start: usize, at: usize, rels: &mut Vec<Rel>) {
         };
         one.push((k, if l == r { l } else { None }, place));
     }
-    rels.insert(start, Rel { names: vec![], cols: Some(one), padded: false, shared: vec![], hidden: false });
+    rels.insert(start, Rel { names: vec![], cols: Some(one), padded: false, shared: vec![], hidden: false, value: false });
 }
 
 /// The one column of `side` that is `name`, and which of its relations shows it.

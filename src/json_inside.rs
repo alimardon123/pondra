@@ -47,6 +47,7 @@ fn calls(e: &Expr) -> bool {
     match e {
         Expr::ScalarFunction(f) => makes(&f.func) && !f.args.is_empty(),
         Expr::AggregateFunction(a) => crate::duck_json::groups(&a.func),
+        Expr::WindowFunction(w) => matches!(&w.fun, WindowFunctionDefinition::AggregateUDF(f) if crate::duck_json::groups(f)),
         Expr::HigherOrderFunction(_) => true,
         _ => false,
     }
@@ -97,15 +98,20 @@ fn told(mut e: Expr, from: &From<'_>) -> Transformed<Expr> {
             f.func = Arc::new(with_fields(&f.func, fields).expect("a function that makes JSON"));
         }
         // (`json_group_array(x)` reads its rows by their field alone: it is given each value as JSON)
-        Expr::AggregateFunction(a) => {
-            let Some(last) = a.params.args.last_mut() else { return Transformed::no(e) };
-            let Some((fields, true)) = marks(std::slice::from_ref(last), from) else { return Transformed::no(e) };
-            let quote = with_fields(&crate::duck_json::quote(), fields).expect("a function that makes JSON");
-            *last = Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(quote), vec![std::mem::take(last)]));
-        }
+        Expr::AggregateFunction(a) => return Transformed::new_transformed(quoted(&mut a.params.args, from), e),
+        Expr::WindowFunction(w) => return Transformed::new_transformed(quoted(&mut w.params.args, from), e),
         _ => return Transformed::no(e),
     }
     Transformed::yes(e)
+}
+
+/// Writes the value among `args`, `json_group_array`'s or `json_group_object`'s, as JSON where it holds some. Whether it did.
+fn quoted(args: &mut [Expr], from: &From<'_>) -> bool {
+    let Some(last) = args.last_mut() else { return false };
+    let Some((fields, true)) = marks(std::slice::from_ref(last), from) else { return false };
+    let quote = with_fields(&crate::duck_json::quote(), fields).expect("a function that makes JSON");
+    *last = Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(quote), vec![std::mem::take(last)]));
+    true
 }
 
 /// Each argument's field with its marks, and whether any has more than its own field says. None where a type can't be told.
@@ -307,6 +313,11 @@ fn call(name: &str, args: &[Expr], own: &Field, from: &From<'_>) -> Option<Field
             DataType::Map(entry, _) => pair(entry).map(|(_, v)| v.clone()),
             _ => None,
         },
+        "map_entries" => match of(args.first()?, from)?.data_type() {
+            DataType::Map(entry, _) => Some(list_of(entry)),
+            _ => None,
+        },
+        "map_from_entries" => Some(Arc::new(Field::new("", DataType::Map(items(args.first()?)?, false), true))),
         "map_extract" | "map_values" => match of(args.first()?, from)?.data_type() {
             DataType::Map(entry, _) => pair(entry).map(|(_, v)| list_of(v)),
             _ => None,
@@ -415,7 +426,7 @@ fn output(plan: &LogicalPlan, i: usize, known: &Known) -> Option<FieldRef> {
         LogicalPlan::Projection(p) => made(&p.expr[i]),
         LogicalPlan::Aggregate(a) => match i.checked_sub(a.schema.fields().len() - a.aggr_expr.len()) {
             Some(n) => made(&a.aggr_expr[n]),
-            None => a.group_expr.get(i).filter(|g| !matches!(g, Expr::GroupingSet(_))).and_then(made),
+            None => datafusion::logical_expr::utils::grouping_set_to_exprlist(&a.group_expr).ok().and_then(|keys| keys.get(i).copied()).and_then(made),
         },
         LogicalPlan::Window(w) => match i.checked_sub(w.input.schema().fields().len()) {
             Some(n) => made(&w.window_expr[n]),
@@ -424,6 +435,8 @@ fn output(plan: &LogicalPlan, i: usize, known: &Known) -> Option<FieldRef> {
         LogicalPlan::Distinct(Distinct::On(d)) => made(&d.select_expr[i]),
         // (a branch may have no value there: `… UNION ALL SELECT NULL`)
         LogicalPlan::Union(u) => every(u.inputs.iter().map(|p| if nothing(p, i) { null() } else { output(p, i, known) })),
+        // (its columns are its first rows', but one that begins as an empty list)
+        LogicalPlan::RecursiveQuery(r) => output(if nothing(&r.static_term, i) { &r.recursive_term } else { &r.static_term }, i, known),
         LogicalPlan::Values(v) => shared(v.values.iter().map(|row| &row[i]), &from()),
         LogicalPlan::Join(j) => {
             let n = j.left.schema().fields().len();

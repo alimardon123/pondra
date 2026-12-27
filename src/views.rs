@@ -344,7 +344,7 @@ pub fn shown(sql: &str) -> String {
             s = Cow::Owned(o);
         }
     }
-    s.into_owned()
+    crate::text::as_said(s.into_owned())
 }
 
 /// What a caller may see of a view's query, or of a name or expression taken from it: `text`, for a caller whose `scope` may see

@@ -514,7 +514,7 @@ fn heading(item: &SelectItem) -> Heading {
 }
 
 /// The text of `e` as the statement has it.
-fn text_of(e: &Expr) -> String { crate::whole_rows::as_said(crate::text::print(e)) }
+fn text_of(e: &Expr) -> String { crate::text::as_said(crate::text::print(e)) }
 
 /// The function that a front's text writes for another language's generator (Spark's `explode`, `sparksql/generate.rs`), which a
 /// later pass writes as its columns, each with its name (`col`; `pos`, `col`).

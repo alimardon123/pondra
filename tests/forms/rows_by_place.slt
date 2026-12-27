@@ -1,0 +1,261 @@
+# x
+# Rows said by a star or a name, as Postgres 16 answers them: compared by their places, of the schema they say, under an alias's name
+statement ok
+CREATE TABLE rc_a (id INT, name TEXT)
+
+statement ok
+CREATE TABLE rc_b (k INT, label TEXT)
+
+statement ok
+CREATE TABLE rc_swap (name TEXT, id INT)
+
+statement ok
+CREATE TABLE rc_ab (a INT, b INT)
+
+statement ok
+CREATE TABLE rc_ba (b INT, a INT)
+
+statement ok
+INSERT INTO rc_a VALUES (1, 'x'), (2, 'y'), (3, NULL)
+
+statement ok
+INSERT INTO rc_b VALUES (1, 'x'), (2, 'z'), (3, NULL)
+
+statement ok
+INSERT INTO rc_ab VALUES (1, 2), (3, 3)
+
+statement ok
+INSERT INTO rc_ba VALUES (1, 2), (2, 1)
+
+# two rows are equal by their places, whatever their columns are called
+query ITT
+SELECT x.id, x.* = y.* AS same, x.* IS DISTINCT FROM y.* AS apart FROM rc_a x JOIN rc_b y ON x.id = y.k ORDER BY x.id
+----
+1 true false
+2 false true
+3 true false
+
+query IIII
+SELECT p.a, p.b, q.b AS qb, q.a AS qa FROM rc_ab p JOIN rc_ba q ON p.* = q.* ORDER BY 1, 2
+----
+1 2 1 2
+
+query II
+SELECT p.a, p.b FROM rc_ab p WHERE p.* IN (SELECT q FROM rc_ba q) ORDER BY 1
+----
+1 2
+
+query I
+SELECT count(*) FROM rc_ab p, rc_ba q WHERE p < q
+----
+1
+
+query I
+SELECT id FROM rc_a a WHERE a.* = ROW(2, 'y'::text)
+----
+2
+
+query I
+SELECT id FROM rc_a a WHERE a.* IN (ROW(1, 'x'::text), ROW(3, 'z'::text)) ORDER BY 1
+----
+1
+
+query I
+SELECT id FROM rc_a a WHERE a = (SELECT b FROM rc_b b WHERE k = 1)
+----
+1
+
+query I
+SELECT id FROM rc_a a WHERE a <> ALL (SELECT b FROM rc_b b WHERE k < 3) ORDER BY 1
+----
+2
+3
+
+# an alias of the list called as the table is no name of the WHERE's
+query T
+SELECT name AS a FROM rc_a a WHERE a IS NOT NULL ORDER BY 1
+----
+x
+y
+
+query T
+SELECT id FROM (SELECT id, name AS a FROM rc_a a WHERE a IS NULL) q
+----
+
+# each SELECT of a UNION reads its own FROM
+query T
+SELECT to_json(t)::text AS j FROM rc_a t WHERE t.id = 1 UNION ALL SELECT to_json(t)::text FROM rc_b t WHERE t.k = 2 ORDER BY 1
+----
+{"id":1,"name":"x"}
+{"k":2,"label":"z"}
+
+query T
+SELECT to_json(t)::text AS j FROM (SELECT id FROM rc_a) t WHERE t.id = 1 UNION SELECT to_json(t)::text FROM (SELECT label FROM rc_b) t WHERE t.label = 'z' ORDER BY 1
+----
+{"id":1}
+{"label":"z"}
+
+# a LATERAL item's row
+query T
+SELECT to_json(l)::text AS j FROM rc_a a, LATERAL (SELECT a.id + 1 AS n, a.name AS m) l ORDER BY 1
+----
+{"n":2,"m":"x"}
+{"n":3,"m":"y"}
+{"n":4,"m":null}
+
+query I
+SELECT count(l) FROM rc_a a LEFT JOIN LATERAL (SELECT a.id AS n WHERE a.id > 1) l ON true
+----
+2
+
+# a row beside its count
+query TI
+SELECT to_json(a)::text AS j, count(*) FROM rc_a a GROUP BY a ORDER BY 1
+----
+{"id":1,"name":"x"} 1
+{"id":2,"name":"y"} 1
+{"id":3,"name":null} 1
+
+query IT
+SELECT a.id, row_to_json(a.*)::text AS j FROM rc_a a ORDER BY a.name DESC NULLS LAST, a.*
+----
+2 {"id":2,"name":"y"}
+1 {"id":1,"name":"x"}
+3 {"id":3,"name":null}
+
+# the rows of a function that gives a value are its values
+query T
+SELECT e::text FROM jsonb_array_elements('[1, {"a": 2}]') AS e ORDER BY 1
+----
+1
+{"a": 2}
+
+query T
+SELECT to_json(e)::text AS j FROM jsonb_array_elements('[1, {"a": 2}]') AS e(v) ORDER BY 1
+----
+1
+{"a": 2}
+
+query T
+SELECT to_json(e)::text AS j FROM jsonb_array_elements_text('["x", "y"]') AS e(v) ORDER BY 1
+----
+"x"
+"y"
+
+query T
+SELECT to_json(k)::text AS j FROM jsonb_object_keys('{"p": 1, "q": 2}') AS k(n) ORDER BY 1
+----
+"p"
+"q"
+
+query T
+SELECT to_json(s)::text AS j FROM string_to_table('a,b', ',') AS s(p) ORDER BY 1
+----
+"a"
+"b"
+
+query T
+SELECT to_json(e)::text AS j FROM jsonb_array_elements('[7]') WITH ORDINALITY AS e(v, n)
+----
+{"v":7,"n":1}
+
+# writes that say their table's row, under an alias too
+statement ok
+UPDATE rc_a AS t SET name = 'new' FROM rc_b s WHERE t.id = s.k AND t.* IS DISTINCT FROM s.*
+
+query IT
+SELECT id, name FROM rc_a ORDER BY id
+----
+1 x
+2 new
+3 NULL
+
+statement ok
+UPDATE rc_a t SET name = 'gone' WHERE t.* IS NULL
+
+statement ok
+DELETE FROM rc_a AS t WHERE t.* = ROW(1, 'x'::text)
+
+statement ok
+DELETE FROM rc_a AS t USING rc_b s WHERE t.id = s.k AND t.* IS DISTINCT FROM s.* AND s.k = 2
+
+query IT
+SELECT id, name FROM rc_a ORDER BY id
+----
+3 NULL
+
+# a view says its row as it was written
+statement ok
+CREATE VIEW rc_v AS SELECT b.k, b.*::text AS t, b.* IS NOT NULL AS whole FROM rc_b b
+
+query ITT
+SELECT k, t, whole FROM rc_v ORDER BY k
+----
+1 (1,x) true
+2 (2,z) true
+3 (3,) false
+
+statement ok
+CREATE TABLE rc_c AS SELECT b.*::text FROM rc_b b WHERE k = 1
+
+query T
+SELECT * FROM rc_c
+----
+(1,x)
+
+# under a search path the row is of the path's table, and so is a write's
+statement ok
+CREATE SCHEMA rc_s
+
+statement ok
+CREATE TABLE rc_s.rc_b (k INT, label TEXT)
+
+statement ok
+INSERT INTO rc_s.rc_b VALUES (9, 'nine')
+
+query T
+SELECT to_json(rc_s.rc_b.*)::text AS j FROM rc_s.rc_b
+----
+{"k":9,"label":"nine"}
+
+query T
+SELECT rc_s.rc_b.*::text AS j FROM rc_s.rc_b JOIN rc_b x ON x.k = 1
+----
+(9,nine)
+
+statement ok
+SET search_path = rc_s, public
+
+query T
+SELECT b.*::text AS j FROM rc_b b WHERE b.* IS NOT NULL
+----
+(9,nine)
+
+statement ok
+DELETE FROM rc_b WHERE rc_b.* IS NOT NULL
+
+query I
+SELECT count(*) FROM rc_b
+----
+0
+
+statement ok
+RESET search_path
+
+query I
+SELECT count(*) FROM rc_b
+----
+3
+
+# a list a recursive query carries, a ROLLUP's key and a list in an ordered total keep their JSON
+query IT
+WITH RECURSIVE r AS (SELECT 1 AS n, ARRAY['{"a": 1}'::jsonb] AS l UNION ALL SELECT n + 1, l FROM r WHERE n < 2) SELECT n, to_json(l)::text FROM r ORDER BY n
+----
+1 [{"a": 1}]
+2 [{"a": 1}]
+
+query TI
+SELECT to_json(l)::text AS j, count(*) FROM (VALUES (ARRAY['{"a": 1}'::jsonb], 1), (ARRAY['{"a": 1}'::jsonb], 2)) t(l, n) GROUP BY ROLLUP (l) ORDER BY 2, 1
+----
+[{"a": 1}] 2
+NULL 2

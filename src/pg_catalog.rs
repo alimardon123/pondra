@@ -333,7 +333,7 @@ impl Rel {
     fn key_called(&self) -> String { crate::table_record::pkey(&self.key_name, &self.name) }
 
     /// A view's query as Postgres says one, its `;` with it (pg_dump takes the last character off to write `CREATE VIEW`).
-    fn definition(&self) -> Option<String> { self.sql.as_ref().map(|q| format!("{};", q.trim_end().trim_end_matches(';'))) }
+    fn definition(&self) -> Option<String> { self.sql.as_ref().map(|q| crate::text::as_said(format!("{};", q.trim_end().trim_end_matches(';')))) }
 }
 
 /// An index made with `CREATE INDEX` (`index.rs`): a key's own index is its table's `Rel`'s.
@@ -1652,7 +1652,7 @@ fn tables(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'static str, A
             let volatility = match r.with.volatility.as_deref() { Some("immutable") => "i", Some("stable") => "s", _ => "v" };
             vec![o(*oid), s(name.clone()), o(schema_oid(schema)), o(owner), o(lang), f4(100.0), f4(if r.kind == Kind::Table { 1000.0 } else { 0.0 }), o(0), s("-"), s(kind), b(false), b(false), b(r.with.strict),
                 b(r.kind == Kind::Table), s(volatility), s("u"), i2(r.params.len() as i16), i2(r.params.iter().filter(|p| p.default.is_some()).count() as i16), o(rettype),
-                ScalarValue::List(ScalarValue::new_list_nullable(&args, &OID)), n(), n(), names, n(), n(), if l.code { s(r.body.clone()) } else { n() }, n(), n(), n(), n()]
+                ScalarValue::List(ScalarValue::new_list_nullable(&args, &OID)), n(), n(), names, n(), n(), if l.code { s(crate::text::as_said(r.body.clone())) } else { n() }, n(), n(), n(), n()]
         }).chain(type_functions().into_iter().map(|f| vec![o(oid("tf", &f)), s(f.clone()), o(11), o(10), o(12), f4(1.0), f4(0.0), o(0), s("-"), s("f"), b(false), b(false), b(true),
             b(false), s("i"), s("s"), i2(1), i2(0), o(0), ScalarValue::List(ScalarValue::new_list_nullable(&[o(0)], &OID)), n(), n(), n(), n(), n(), s(f), n(), n(), n(), n()])).collect())?;
         let names = l.routines.iter().map(|(_, _, name, _)| name.clone()).collect();
@@ -1960,7 +1960,7 @@ fn information_schema(l: &Lakes, want: &dyn Fn(&str) -> bool) -> Result<Vec<(&'s
             let (procedure, function_type) = match r.kind { Kind::Procedure => (true, n()), Kind::Table => (false, s("TABLE")), Kind::Macro => (false, s("SCALAR")) };
             let returns = match r.kind { Kind::Procedure => n(), Kind::Table => declared("table"), Kind::Macro => r.returns.as_deref().map_or_else(n, declared) };
             routines.push(vec![db(), s(schema.clone()), s(specific.clone()), db(), s(schema.clone()), s(name.clone()), s(if procedure { "PROCEDURE" } else { "FUNCTION" }), returns.clone(),
-                s(if r.language == "python" { "EXTERNAL" } else { "SQL" }), if l.code { s(r.body.clone()) } else { n() }, s(if r.language.is_empty() { "SQL".to_string() } else { r.language.to_uppercase() }), s("NO"),
+                s(if r.language == "python" { "EXTERNAL" } else { "SQL" }), if l.code { s(crate::text::as_said(r.body.clone())) } else { n() }, s(if r.language.is_empty() { "SQL".to_string() } else { r.language.to_uppercase() }), s("NO"),
                 function_type, n(), n()]);
             for (i, p) in r.params.iter().enumerate() {
                 parameters.push(vec![db(), s(schema.clone()), s(specific.clone()), i4(i as i32 + 1), s("IN"), s("NO"), s("NO"), p.named().map_or_else(n, s),

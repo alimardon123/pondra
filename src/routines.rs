@@ -732,6 +732,7 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
     let sql = &crate::languages::inline(sql)?; // (a parameter of Spark SQL's is in its text: bound once it is Pondra's)
     // (as the front reads it: `[x * $k FOR x IN l]`, `LAMBDA x: x * $k`, `t AT (VERSION => $v)`; and `doc ? $k`, which only
     // Postgres's dialect reads as its operator)
+    let sql: &str = &crate::passes::get().text(sql)?; // (a form no parser reads written as one it does: `a.* IS NOT NULL`, `TABLE a`)
     let mut stmts = crate::parsed::read(sql).or_else(|e| match crate::grouping::text(sql) {
         std::borrow::Cow::Owned(grouped) => crate::parsed::read(&grouped),
         std::borrow::Cow::Borrowed(_) => Err(e),

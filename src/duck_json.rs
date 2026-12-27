@@ -740,8 +740,8 @@ struct Group {
     signature: Signature,
 }
 
-/// Whether `f` is `json_group_array` or `json_group_object`.
-pub(crate) fn groups(f: &AggregateUDF) -> bool { f.inner().is::<Group>() }
+/// Whether `f` is `json_group_array` or `json_group_object`, over its different values alone too (`distinct::Apart`).
+pub(crate) fn groups(f: &AggregateUDF) -> bool { f.inner().is::<Group>() || crate::distinct::within(f).is_some_and(groups) }
 
 impl AggregateUDFImpl for Group {
     fn name(&self) -> &str { if self.object { "json_group_object" } else { "json_group_array" } }

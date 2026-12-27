@@ -126,12 +126,20 @@ fn in_turn(e: &Expr) -> Option<&AggregateFunction> {
 
 /// `f`, an `in_turn` whose answer is of type `to`, as the list it is written from and what is written of `list`.
 fn from_rows(mut f: AggregateFunction, list: Expr, rows: &DFSchema, to: &DataType) -> Result<(AggregateFunction, Expr)> {
-    let json = |e: &Expr| -> Result<bool> { Ok(crate::pg_json_make::is_json_field(&*e.to_field(rows)?.1)) };
     let args = &mut f.params.args;
+    // (a value of several is written as JSON before it is an item of the list: what it holds is told where that is done, `json_inside`)
+    let json = |e: &mut Expr| -> Result<bool> {
+        let field = e.to_field(rows)?.1;
+        let nested = field.data_type().is_nested();
+        if nested {
+            *e = crate::duck_json::quote().call(vec![std::mem::take(e)]);
+        }
+        Ok(nested || crate::pg_json_make::is_json_field(&*field))
+    };
     let above = match f.func.name() {
-        "json_group_array" => crate::duck_json::of_list(list, false, json(&args[0])?),
+        "json_group_array" => crate::duck_json::of_list(list, false, json(&mut args[0])?),
         "json_group_object" => {
-            let of_json = json(&args[1])?;
+            let of_json = json(&mut args[1])?;
             *args = vec![named_struct().call([lit("k"), args.remove(0), lit("v"), args.remove(0)].into())];
             crate::duck_json::of_list(list, true, of_json)
         }
