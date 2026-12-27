@@ -3932,7 +3932,7 @@ pub(crate) async fn readers_refuse(lake: &Lake, name: &str, m: &TableMeta, colum
 /// where the stored type is the column's own or widens (`widens`), and no other check of the rows is needed: false for an enum;
 /// a type the lake checks as it is written (uuid, JSON, JSONB, one `column_types::stored` knows) when the column doesn't hold
 /// that very type; a moment that loses digits past the second (`Narrowed::Places`: rounded, so the rows are written again); a
-/// column a partition, a spec or a whole-table rule reads; and a REAL a CHECK reads (`c::text` and `c * c` are others of the same
+/// column a partition, a spec or a whole-table rule reads; and a REAL a CHECK or a UNIQUE's expression reads (`c::text` and `c * c` are others of the same
 /// value as a DOUBLE).
 pub(crate) async fn reads_as(lake: &Lake, m: &TableMeta, column: &str, sql_type: &str) -> Result<bool> {
     let Some(stored) = m.stored(column).map(str::to_string) else { return Ok(false) };
@@ -3949,7 +3949,7 @@ pub(crate) async fn reads_as(lake: &Lake, m: &TableMeta, column: &str, sql_type:
     let (old, new) = (crate::answer::dtype(&m.col(&stored).expect("a live column").dtype)?, crate::answer::dtype(&planned)?);
     let real = old != new && matches!(old, datafusion::arrow::datatypes::DataType::Float32);
     let reads = |check: &str| crate::rules::alter::check_reads(check, column);
-    let checked = m.expect.iter().any(|e| reads(&e.check) && crate::rules::whole::is_whole(e)) || real && m.checks.iter().any(|(_, check)| reads(check));
+    let checked = m.expect.iter().any(|e| reads(&e.check) && crate::rules::whole::is_whole(e)) || real && (m.checks.iter().any(|(_, check)| reads(check)) || m.constraints.iter().any(|c| c.over.is_some() && crate::over::reads(c).iter().any(|r| r == column)));
     if partition || checked {
         return Ok(false);
     }
@@ -4117,6 +4117,7 @@ pub(crate) async fn column_changed(lake: &Lake, name: &str, m: &mut TableMeta, c
                     return Err(crate::codes::coded("0A000", format!("{column} is read by whole-table rule {}, whose running totals keep its type: drop the rule, change the type, then add it again", e.name)));
                 }
                 m.retype_column(&stored, crate::answer::type_name(&new));
+                m.constraints.iter().filter(|c| crate::over::reads(c).iter().any(|r| r == column)).try_for_each(|c| crate::over::planned(m, c))?;
                 j!({"column": column, "type": m.col(&stored).map(|c| c.dtype.as_str())})
             }
         }

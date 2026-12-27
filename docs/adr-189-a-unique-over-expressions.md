@@ -34,4 +34,4 @@ A table with such a UNIQUE needs lake format 39 (`format::COMPUTED_KEYS`): a nod
 
 ## Checked
 
-`tests/forms/unique_parts.slt`, with Postgres 16's answers, and invariant 667's tests.
+`tests/forms/unique_parts.slt`, with Postgres 16's answers, and invariant 668's tests.

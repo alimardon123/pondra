@@ -22993,9 +22993,9 @@ def round7():
     checks["N2: an UPDATE of a materialized view's table, and an UPDATE or DELETE of a merge table: refused by name (0A000), in a transaction and outside one"] = \
         all(v == ["0A000", "0A000"] for v in refused.values())
 
-    # N7: two transactions insert id 5 into an append table with ON CONFLICT (id) DO NOTHING. The second waits for the
+    # N7: two transactions insert id 5 into a table with a UNIQUE (id) and no key, ON CONFLICT (id) DO NOTHING. The second waits for the
     # first's lock (its conflict target), and after the first COMMITs it reads that row and does nothing: one row.
-    q("CREATE TABLE onc (id BIGINT, v VARCHAR)")
+    q("CREATE TABLE onc (id BIGINT UNIQUE, v VARCHAR)")
     t1, t2 = "round7-n7-first", "round7-n7-second"
     http(A.port, "BEGIN", t1)
     first = http(A.port, "INSERT INTO onc (id, v) VALUES (5, 'a') ON CONFLICT (id) DO NOTHING", t1)
@@ -23010,7 +23010,7 @@ def round7():
     committed2 = http(A.port, "COMMIT", t2)
     onc_rows = q("SELECT count(*) AS n FROM onc WHERE id = 5")[0]["n"]
     info["n7"] = {"first": first[:2], "second_waited": waited, "second": second.get("r", ("none",))[:2], "commit1": committed1[:2], "commit2": committed2[:2], "rows": onc_rows}
-    checks["N7: two transactions insert id 5 into an append table with ON CONFLICT (id) DO NOTHING: the second waits for the first's lock, and one row is there after both COMMIT"] = \
+    checks["N7: two transactions insert id 5 into a table with a UNIQUE (id) and no key, ON CONFLICT (id) DO NOTHING: the second waits for the first's lock, and one row is there after both COMMIT"] = \
         first[0] == 200 and waited and second.get("r", (0,))[0] == 200 and committed1[0] == 200 and committed2[0] == 200 and onc_rows == 1
 
     # N3: a locking read in REPEATABLE READ keeps the snapshot BEGIN saw: a row another transaction changed after it is still

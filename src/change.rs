@@ -1679,7 +1679,8 @@ fn news_of(rows: &RecordBatch, cols: &[&str], i: usize, marks: Option<&[std::col
 async fn not_unseen(lake: &Lake, table: &str, meta: &TableMeta, rows: Vec<RecordBatch>, on: &[String], updates: bool, upto: u64) -> Result<Vec<RecordBatch>> {
     let mut kept = vec![];
     for b in rows {
-        let held = crate::constraints::held_of(lake, table, &crate::over::rows(meta, &b, on)?, on, upto, true).await?;
+        let keyed = crate::over::rows(meta, &b, on)?;
+        let held = crate::constraints::held_of(lake, table, &keyed, on, upto, true).await?;
         if held.true_count() > 0 && updates {
             return Err(crate::codes::coded("42501", format!("a row of {table} you can't read (a filter on its rows in your grant) holds a key these rows give: ON CONFLICT DO UPDATE can't update it")));
         }

@@ -1,7 +1,7 @@
 //! What a conflict is on, where it isn't columns alone: `INSERT … ON CONFLICT (org, lower(email)) WHERE deleted_at IS NULL DO …`
 //! (ADR-189). The parser takes names there, so a hook of the dialect gives it names: one that isn't a column alone as a computed column is
 //! called (`super::name`), with its text alone, and the WHERE as one with no key. `matched` reads them back beside the table's UNIQUEs.
-use super::{alone, is_computed, name, parts, shown, unique, MARK};
+use super::{alone, name, parts, shown, unique, MARK};
 use crate::dialect::{spliced, Piece, Rest};
 use crate::passes::{Hook, Parse, Pass, Run, NAMES};
 use crate::store::TableMeta;
@@ -61,10 +61,10 @@ fn read(d: &dyn Dialect, p: &mut Parser) -> Option<Result<ast::Statement, Parser
 }
 
 /// The columns of `meta`'s key or UNIQUE that a conflict on `on` is looked for by, as Postgres infers its index: the one over just these
-/// keys, in any order, whose rows are among those the target's WHERE says. Columns alone, of a table whose UNIQUEs are over columns alone,
-/// are those they are.
+/// keys, in any order, whose rows are among those the target's WHERE says.
 pub(crate) fn matched<'a>(on: &'a [String], meta: &'a TableMeta, target: &str) -> Result<&'a [String]> {
-    if !on.iter().any(|c| is_computed(c)) && !meta.constraints.iter().any(|c| c.over.is_some()) || on.is_empty() {
+    // (most upserts': no target, or the key as it is)
+    if on.is_empty() || *on == meta.key {
         return Ok(on);
     }
     let (mut keys, mut rows) = (vec![], None);

@@ -23903,7 +23903,7 @@ mod tests {
         .await
     }
 
-    /// A UNIQUE over an expression and for some rows (ADR-189, invariant 667) holds whichever way a row comes, and lets by what it isn't
+    /// A UNIQUE over an expression and for some rows (ADR-189, invariant 668) holds whichever way a row comes, and lets by what it isn't
     /// over: another row's value, a row out of its WHERE.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_unique_over_expressions_holds_whichever_way_a_row_comes() {

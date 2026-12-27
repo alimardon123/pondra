@@ -363,3 +363,73 @@ SELECT id, email, n FROM ux_up WHERE id IN (1, 14, 15, 16) ORDER BY id
 
 statement ok
 DROP TABLE ux_up
+
+# A column that an expression reads takes another type, and another name
+statement ok
+CREATE TABLE ux_type (id BIGINT PRIMARY KEY, n INT, r REAL, s TEXT)
+
+statement ok
+INSERT INTO ux_type VALUES (1, 1, 1.5, 'One'), (2, 2, 2.5, 'two')
+
+statement ok
+CREATE UNIQUE INDEX ux_type_n ON ux_type ((n + 1))
+
+statement ok
+CREATE UNIQUE INDEX ux_type_s ON ux_type (lower(s)) WHERE n > 0
+
+statement ok
+ALTER TABLE ux_type ALTER COLUMN n TYPE BIGINT
+
+statement error 23505
+INSERT INTO ux_type VALUES (3, 2, 0, 'x')
+
+statement error 23505
+INSERT INTO ux_type VALUES (3, 3000000000, 0, 'TWO')
+
+statement ok
+INSERT INTO ux_type VALUES (3, 3000000000, 0, 'three')
+
+statement error 42883
+ALTER TABLE ux_type ALTER COLUMN n TYPE TEXT
+
+statement ok
+ALTER TABLE ux_type ALTER COLUMN s TYPE VARCHAR(20)
+
+statement error 23505
+INSERT INTO ux_type VALUES (4, 4, 0, 'THREE')
+
+statement ok
+CREATE UNIQUE INDEX ux_type_r ON ux_type ((r > 2)) WHERE r > 0
+
+statement ok
+ALTER TABLE ux_type RENAME COLUMN s TO "The Name"
+
+query T
+SELECT indexdef FROM pg_indexes WHERE tablename = 'ux_type' ORDER BY indexname
+----
+CREATE UNIQUE INDEX ux_type_n ON public.ux_type USING btree ((n + 1))
+CREATE UNIQUE INDEX ux_type_pkey ON public.ux_type USING btree (id)
+CREATE UNIQUE INDEX ux_type_r ON public.ux_type USING btree ((r > 2)) WHERE (r > 0)
+CREATE UNIQUE INDEX ux_type_s ON public.ux_type USING btree (lower("The Name")) WHERE (n > 0)
+
+statement error 23505
+INSERT INTO ux_type VALUES (4, 4, 0, 'THREE')
+
+statement ok
+ALTER TABLE ux_type DROP COLUMN "The Name"
+
+query T
+SELECT indexname FROM pg_indexes WHERE tablename = 'ux_type' ORDER BY indexname
+----
+ux_type_n
+ux_type_pkey
+ux_type_r
+
+statement ok
+ALTER TABLE ux_type RENAME TO ux_kind
+
+statement error 23505
+INSERT INTO ux_kind VALUES (4, 1, 0)
+
+statement ok
+DROP TABLE ux_kind
