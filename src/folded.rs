@@ -10,14 +10,18 @@ use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
-/// The front's look (`passes.rs`): capitals in a name the planner takes as it is written.
+/// The front's look (`passes.rs`): capitals in a name the planner takes as it is written. (Of the text itself: `dotted_keys::pass`.)
 pub(crate) fn pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "folded.capitals", order: 4, words: vec!["from", "using", "exclude", "except", "replace", "rename"], marks: vec![], literals: false, run: crate::passes::Run::Wants(wanted) }
+    crate::passes::Pass { name: "folded.capitals", order: 4, words: vec!["from", "using", "exclude", "except", "replace", "rename"], marks: vec![], literals: true, run: crate::passes::Run::Wants(wanted) }
 }
 
 /// A stored body as it is read: its names in lower case.
 pub(crate) fn body(sql: &str) -> Cow<'_, str> {
-    let keyed = crate::dotted_keys::body(sql);
+    let bare = crate::brackets::body(sql);
+    let keyed = match &bare {
+        Some(bare) => Cow::Owned(crate::dotted_keys::body(bare).into_owned()),
+        None => crate::dotted_keys::body(sql),
+    };
     crate::text::folded(&keyed).map_or(keyed, Cow::Owned)
 }
 

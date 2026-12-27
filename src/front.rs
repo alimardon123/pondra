@@ -430,8 +430,18 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
         Err(e) if !crate::layout::worded(sql) && crate::parsed::generic(sql).err().is_some_and(|g| g != e) => return Err(datafusion::error::DataFusionError::SQL(Box::new(e), None).into()),
         Err(_) => return if expands || from_first { Ok(Expanded::of_text(sql.to_string())) } else { as_written() },
     };
+    // (a name with no brackets round it: `(id)::text` is `id::text`, for the headings and every pass)
+    let bare = match crate::brackets::wanted(crate::text::shape(sql).as_str()) {
+        true => crate::brackets::off(&mut stmts),
+        false if crate::passes::checked() => {
+            // (the fallback dialect's hooks put brackets of their own round the parts of a list comprehension)
+            anyhow::ensure!(crate::parsed::generic(sql).is_err() || !crate::brackets::off(&mut stmts.clone()), "brackets: a text whose shape has no name in brackets was written without them: {sql}");
+            false
+        }
+        false => false,
+    };
     let headings = crate::headings::Headings::of(&stmts); // (before a pass writes an item otherwise)
-    let keyed = crate::dotted_keys::wanted(sql) && crate::dotted_keys::read(&mut stmts); // (a key read by a dot as it is written)
+    let keyed = crate::dotted_keys::wanted(sql) && crate::dotted_keys::read(&mut stmts) || bare; // (a key read by a dot as it is written)
     let text = keyed.then(|| crate::text::text(&stmts));
     let folded = crate::folded::read(text.as_deref().unwrap_or(sql), &mut stmts) || keyed; // (a name without quotes in lower case, before a pass compares it)
     // (a tree only the fallback dialect read, or the FROM-first reading: printed, as nothing after the front reads the text)

@@ -7,6 +7,7 @@ use crate::ext_names::{compression_in, compression_named, compression_of, format
 use crate::log::{forget_producers, now_ms};
 use crate::app::App;
 use crate::store::{json, producer_key, table_key, Lake, TableMeta, QUIET};
+use crate::file_refusals::Unread;
 use crate::write::Stmt;
 use std::sync::Arc;
 use anyhow::{bail, ensure, Context, Result};
@@ -534,13 +535,16 @@ const LOAD_KNOWN: &[&str] = &["format", "header", "delim", "sep", "delimiter", "
 pub(crate) use crate::store::retention_ms;
 
 /// A file loaded into a table, as its job names it (`load:` and this JSON). The folder, not the
-/// table's name, so that renames, swaps and UNDROP keep the loads with the rows they made; `run` is
-/// set by FORCE, so that the job's mark doesn't dedupe the load.
+/// table's name, so that renames, swaps and UNDROP keep the loads with the rows they made; `since` says
+/// which of the tables the folder has had (`TableMeta::loads_since`: a CREATE OR REPLACE TABLE's is another);
+/// `run` is set by FORCE, so that the job's mark doesn't dedupe the load.
 #[derive(Serialize, Deserialize)]
 pub struct Load {
     pub folder: String,
     pub file: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
 }
@@ -563,7 +567,8 @@ pub struct Entry {
 /// Its record is written in the commit that records its rows (`adopt::file`, `entries`).
 ///
 /// A file loaded is skipped when its record has the same version, or when it was last changed
-/// before the retention window (its record may be gone); FORCE true loads every file again. A file
+/// before the retention window and the table is older than that too (its record may be gone: the
+/// answer's notice says so); FORCE true loads every file again. A file
 /// column the table lacks is refused by name; a table column the file lacks is NULL or its DEFAULT,
 /// as INSERT does it. Refused: a view, a keyed table, a table of another lake.
 ///
@@ -575,7 +580,7 @@ pub struct Entry {
 /// stays `007`, `2.5` into an integer is refused, where the file's own inferred type would round it, and a DECIMAL keeps
 /// its digits. A CSV's times are read a value at a time where the file's own type would move one: a time that names no zone is
 /// the session's in a TIMESTAMPTZ, and one that names its zone is the time it writes in a TIMESTAMP. A value that won't go into
-/// its column is refused with Postgres's words and SQLSTATE (`casts::into`, `casts::parse_refusal`).
+/// its column is refused with Postgres's words and SQLSTATE (`casts::into`, `file_refusals`).
 ///
 /// Invariant 337: a file is loaded into a table once a version (`copy::copy_into`, `adopt::file`):
 /// its load is a bulk INSERT whose job names the table's folder, the file and its version, so a
@@ -610,9 +615,13 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
     }
     let run = force.then(|| uuid::Uuid::new_v4().to_string());
     let now = now_ms();
+    let had: std::collections::HashSet<(&str, &str)> = known.values().filter(|e| its_own(meta.loads_since, e)).map(|e| (e.file.as_str(), e.version.as_str())).collect();
+    let gone = |ms: u64| ms.saturating_add(retention_ms()) < now; // (a record of then may be)
+    let (all, mut unsure) = (pieces.len(), 0);
     let left: Vec<Piece> = pieces.into_iter().filter(|p| {
-        let done = known.get(&ld_key(&folder, &p.url)).is_some_and(|e| e.version == p.version);
-        force || !(done || p.modified.saturating_add(retention_ms()) < now)
+        let (done, old) = (had.contains(&(&p.url, &p.version)), gone(p.modified) && meta.loads_since.is_none_or(gone));
+        unsure += usize::from(!force && !done && old);
+        force || !(done || old)
     }).collect();
     let into = Loading { app, table, cols: meta.sql_order(), table_types: meta.logical_columns().into_iter().collect(), name, meta, folder, positional, run, by };
     let (mut left, mut loaded, mut joined) = (&left[..], vec![], into.plain().await?);
@@ -635,7 +644,10 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
     }
     let rows: u64 = loaded.iter().map(|l| l["rows"].as_u64().unwrap_or(0)).sum();
     let mut out = serde_json::json!({"rows": rows, "loaded": loaded});
-    if out["loaded"].as_array().is_some_and(|l| l.is_empty()) {
+    if unsure > 0 {
+        let days = retention_ms() / (24 * 60 * 60 * 1000);
+        out["notice"] = format!("{unsure} of the {all} files under '{shown}' last changed more than {days} days ago, longer than a load is remembered, and may be loaded already: they were left out. FORCE true loads every file").into();
+    } else if out["loaded"].as_array().is_some_and(|l| l.is_empty()) {
         out["notice"] = format!("every file under '{shown}' was loaded before; FORCE true loads them again").into();
     }
     Ok(out)
@@ -679,10 +691,18 @@ impl Reading {
             Some(_) => crate::answer::dtype(table_types.get(name)?).ok()?,
         }))).collect()
     }
+
+    /// The column of the CSV file `p` whose value `e` refuses, if it was the file's reader that refused it, not INSERT's cast of its text.
+    fn unread(&self, p: &Piece, e: &anyhow::Error) -> Option<String> {
+        let column = &crate::codes::find::<Unread>(e)?.column;
+        let (_, inferred) = self.given.iter().find(|(c, _)| c == column).filter(|_| p.reader.as_ref().is_some_and(|(format, _)| format == "csv"))?;
+        let text = self.types.iter().find(|(c, _)| c == column).map_or(inferred.is_string(), |(_, t)| t == "VARCHAR");
+        (!text).then(|| column.clone())
+    }
 }
 
 impl Loading<'_> {
-    fn job(&self, p: &Piece) -> String { job_of(&Load { folder: self.folder.clone(), file: p.url.clone(), version: p.version.clone(), run: self.run.clone() }) }
+    fn job(&self, p: &Piece) -> String { job_of(&Load { folder: self.folder.clone(), file: p.url.clone(), version: p.version.clone(), since: self.meta.loads_since, run: self.run.clone() }) }
 
     /// (a headerless CSV's columns fill the table's by this node's order, which the leader checks: a node that hadn't seen a
     /// move yet would fill the old one, as an INSERT without a column list would, `log::placed_for`: 11-07 audit M1)
@@ -709,10 +729,10 @@ impl Loading<'_> {
 
     /// `p`'s rows as one bulk INSERT, and its answer: None when it was loaded meanwhile.
     async fn alone(&self, p: &Piece) -> Result<Option<serde_json::Value>> {
-        let (app, lake, table, scope) = (self.app, &self.app.lake, self.table, &self.by.scope);
-        let df = crate::engine::sql(&crate::query::session_for(lake, &p.query, "", None, scope).await?, &p.query).await?;
-        let Reading { names, types, given } = self.reading(p, df.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect(), false)?;
-        if names.is_empty() {
+        let df = crate::engine::sql(&crate::query::session_for(&self.app.lake, &p.query, "", None, &self.by.scope).await?, &p.query).await?;
+        let given = df.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect();
+        let mut read = self.reading(p, given, false)?;
+        if read.names.is_empty() {
             // (a file with no rows: an empty one, or a CSV of blank lines, which can't be counted, reads no columns; nothing is written or
             // recorded for it. A JSON file whose first rows are all `{}` has rows, though none names a column yet: it goes on with the
             // table's that have no DEFAULT. Where there are none, or a query reads the file, its rows are refused, never left out)
@@ -720,39 +740,56 @@ impl Loading<'_> {
                 Some((format, _)) if format == "csv" => 0,
                 _ => df.count().await?,
             };
-            let (table, file) = (self.table, shown_file(lake, &p.url));
+            let (table, file) = (self.table, shown_file(&self.app.lake, &p.url));
             ensure!(rows == 0, crate::codes::coded("22P02", format!("{file} has {rows} rows, and the first of them name no column of {table}: name its columns, INSERT INTO {table} (…) SELECT … FROM read_json('…', columns => {{…}})")));
             return Ok(Some(self.answer(p, 0)));
         }
-        let decimals: Vec<usize> = given.iter().enumerate().filter(|(_, (c, _))| types.iter().any(|(n, t)| n == c && t.starts_with("DECIMAL"))).map(|(i, _)| i).collect();
+        loop {
+            match self.inserted(p, &read).await {
+                Ok(out) => return Ok(out["rows"].as_u64().map(|rows| self.answer(p, rows))),
+                // (a value past the sample, written as only INSERT's cast reads it, `10:00 PM`, `t` or `0x1F`: its column is read as
+                // text, as it is where the sample has such a value)
+                Err(e) => match read.unread(p, &e) {
+                    Some(column) => {
+                        read.types.retain(|(c, _)| *c != column);
+                        read.types.push((column, "VARCHAR".to_string()));
+                    }
+                    None => return Err(self.refused(p, &read, e).await),
+                },
+            }
+        }
+    }
+
+    /// What the bulk INSERT of `p`'s rows says, read as `read` has them.
+    async fn inserted(&self, p: &Piece, read: &Reading) -> Result<serde_json::Value> {
         let query = match &p.reader {
-            Some((format, reader)) if !types.is_empty() => crate::routines::expand(lake, &reader_query(format, &[&p.url], reader, &types), scope).await?,
+            Some((format, reader)) if !read.types.is_empty() => crate::routines::expand(&self.app.lake, &reader_query(format, &[&p.url], reader, &read.types), &self.by.scope).await?,
             _ => p.query.clone(),
         };
+        let insert = crate::write::on_node_as(self.app, Stmt::InsertInto(self.table.to_string(), read.names.clone(), query), Some(self.job(p)), owner(), self.by);
+        crate::log::placed_as(self.placed(), insert).await
+    }
+
+    /// The INSERT's error `e`, with where the value it refuses stands in `p`.
+    async fn refused(&self, p: &Piece, read: &Reading, e: anyhow::Error) -> anyhow::Error {
+        let (lake, scope) = (&self.app.lake, &self.by.scope);
         // (the columns whose texts INSERT's cast reads, each with its table column's type)
-        let texts: Vec<(usize, DataType)> = given.iter().zip(&names).enumerate().filter_map(|(i, ((c, inferred), name))| {
-            let text = types.iter().find(|(n, _)| n == c).map_or(inferred.is_string(), |(_, t)| t == "VARCHAR");
+        let texts: Vec<(usize, DataType)> = read.given.iter().zip(&read.names).enumerate().filter_map(|(i, ((c, inferred), name))| {
+            let text = read.types.iter().find(|(n, _)| n == c).map_or(inferred.is_string(), |(_, t)| t == "VARCHAR");
             let to = crate::answer::dtype(self.table_types.get(name)?).ok()?;
             (text && !to.is_string()).then_some((i, to))
         }).collect();
-        let insert = crate::write::on_node_as(app, Stmt::InsertInto(table.to_string(), names, query.clone()), Some(self.job(p)), owner(), self.by);
-        let out = match crate::log::placed_as(self.placed(), insert).await {
-            Ok(out) => out,
-            Err(e) => {
-                let dialect = match &p.shaped {
-                    Some(spec) if crate::codes::of(&e).starts_with("22") => shown_dialect(lake, spec, scope).await, // (a value refused)
-                    _ => p.dialect.clone(),
-                };
-                return Err(match refused_text(&e, &texts) {
-                    Some(cell) => {
-                        let place = place_of(lake, &p.url, dialect, Some(cell), scope).await;
-                        crate::codes::coded(crate::codes::of(&e), format!("{} ({place})", crate::codes::words(&e)))
-                    }
-                    None => refused_at(lake, &query, &p.url, dialect, &decimals, e, scope).await,
-                });
-            }
+        let dialect = match &p.shaped {
+            Some(spec) if crate::codes::of(&e).starts_with("22") => shown_dialect(lake, spec, scope).await, // (a value refused)
+            _ => p.dialect.clone(),
         };
-        Ok(out["rows"].as_u64().map(|rows| self.answer(p, rows)))
+        match refused_text(&e, &texts) {
+            Some(cell) => {
+                let place = place_of(lake, &p.url, dialect, Some(cell), scope).await;
+                crate::codes::coded(crate::codes::of(&e), format!("{} ({place})", crate::codes::words(&e)))
+            }
+            None => refused_at(lake, &p.url, dialect, &read.given, e, scope).await,
+        }
     }
 
     /// Those of `files`, from the first on, that `together` can load at once: small ones, two or more, that read alike.
@@ -966,8 +1003,9 @@ fn read_as(table_type: &str, inferred: &DataType, elsewhere: bool) -> Option<Str
 }
 
 /// The type a JSON key is read as, for its table column: a number as the table's type, exact and rounded as INSERT rounds one
-/// (`file_numbers::Number`), or as its own text into a text column. `inferred` is None for a key the sample didn't show, whose type must be
-/// said. None: as inferred, which INSERT casts (a key that was null in the whole sample is text).
+/// (`file_numbers::Number`), or as its own text into a text column; an object or a list into a column of text or JSON as its JSON text.
+/// `inferred` is None for a key the sample didn't show, whose type must be said. None: as inferred, which INSERT casts (a key that was
+/// null in the whole sample is text).
 fn json_as(table_type: &str, inferred: Option<&DataType>) -> Option<String> {
     use DataType as D;
     let t = crate::answer::dtype(table_type).ok()?;
@@ -975,6 +1013,7 @@ fn json_as(table_type: &str, inferred: Option<&DataType>) -> Option<String> {
         None if t.is_nested() || t == D::Boolean => true,
         None if !t.is_numeric() => return Some("VARCHAR".into()), // (a date, a uuid, bytes: JSON has them as text, which INSERT casts)
         None | Some(D::Int64 | D::Float64) => t.is_numeric() || t.is_string(),
+        Some(i) if i.is_nested() && t.is_string() => return Some("VARCHAR".into()), // (an object or a list into text or JSON: its JSON text)
         Some(i) => i.is_string() && t.is_decimal(),
     };
     asked.then(|| crate::answer::cast_named(table_type))
@@ -1003,68 +1042,16 @@ fn typed_columns(given: &[(String, DataType)], names: &[String], table_types: &B
     given.iter().zip(names).filter_map(|((file, inferred), table)| Some((file.clone(), read_as(table_types.get(table)?, inferred, elsewhere)?))).collect()
 }
 
-/// A CSV value the reader refused (`22P02`, `22003`) with the file and the line its cell starts on (`casts::parse_refusal_in`).
-/// The INSERT's error has Postgres's words only (its stream lost the reader's text), so the file is read again by `query`, as
-/// the INSERT reads it: each of its partitions (byte ranges, in file order) on its own task, a batch at a time (no batch is
-/// kept). The reader's own error names the column and the value. The first refusal in partition order is the file's first
-/// refusal; the later partitions are stopped there. The line is then the file's first cell of that column with that text
-/// (`line_of`), when the file's reader is one `dialect` describes. Without one, or when the bytes can't be read, the file
-/// alone: never a line that may be wrong. Any other error is kept as it is.
-async fn refused_at(lake: &Lake, query: &str, file: &str, dialect: Option<Dialect>, decimals: &[usize], e: anyhow::Error, scope: &crate::rights::Scope) -> anyhow::Error {
-    if !matches!(crate::codes::of(&e), "22P02" | "22003") {
-        return e;
-    }
-    let read = async {
-        let ctx = crate::query::session_for(lake, query, "", None, scope).await?;
-        {
-            // (each partition reads only its own byte range, as planned: with the sharing of files between partitions on, a
-            // partition takes whichever range is next, so a partition's order is not the file's)
-            let state = ctx.state_ref();
-            state.write().config_mut().options_mut().execution.enable_file_stream_work_stealing = false;
-        }
-        let df = crate::engine::sql(&ctx, query).await?;
-        let mut parts: Vec<_> = df
-            .execute_stream_partitioned()
-            .await?
-            .into_iter()
-            .map(|mut part| {
-                lake.node.tasks.spawn_as(crate::auth::caller(), async move {
-                    while let Some(batch) = part.next().await {
-                        batch?; // (dropped as it is read: one batch at a time)
-                    }
-                    anyhow::Ok(())
-                })
-            })
-            .collect();
-        let mut first = anyhow::Ok(());
-        for part in parts.iter_mut() {
-            match part.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    first = Err(e);
-                    break;
-                }
-                Err(joined) => {
-                    first = Err(joined.into());
-                    break;
-                }
-            }
-        }
-        for part in &parts {
-            part.abort(); // (the partitions after the first refusal are not needed)
-        }
-        first
-    };
-    let Err(r) = read.await else { return e };
-    let text = format!("{r:#}");
-    let place = place_of(lake, file, dialect, crate::casts::refused_cell(&text, decimals), scope).await;
-    match crate::casts::parse_refusal_in(&text, &place) {
-        Some(refusal) => anyhow::Error::from(refusal),
-        None => e,
-    }
+/// `e`, where it is a value that the reader of `file` refused (`Unread`), with the file and the line its cell starts on (`place_of`); any
+/// other as it is. `given`: the file's own columns, in its order.
+async fn refused_at(lake: &Lake, file: &str, dialect: Option<Dialect>, given: &[(String, DataType)], e: anyhow::Error, scope: &crate::rights::Scope) -> anyhow::Error {
+    let Some(u) = crate::codes::find::<Unread>(&e) else { return e };
+    let cell = given.iter().position(|(c, _)| *c == u.column).map(|at| (vec![at], u.value.clone()));
+    let place = place_of(lake, file, dialect, cell, scope).await;
+    crate::codes::coded(u.why.1, format!("{} ({place})", u.why.0))
 }
 
-/// The value that INSERT's cast refused with `e`, as `casts::refused_cell` gives a reader's: its text, and the columns of `texts` whose types
+/// The value that INSERT's cast refused with `e`: its text, and the columns of `texts` whose types
 /// refuse that text with those words (the first such cell is a refused one, whichever of them it is in). No column where the words don't quote
 /// the text; None for any other error.
 fn refused_text(e: &anyhow::Error, texts: &[(usize, DataType)]) -> Option<(Vec<usize>, String)> {
@@ -1374,9 +1361,9 @@ fn columns_of(lake: &Lake, given: &[(String, DataType)], positional: bool, cols:
 /// COPY's records in the catalog (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "ld/", owner: "copy", holds: "each file a COPY INTO loaded, by its folder, so it loads once (ld_key)" }];
 
-fn ld_key(folder: &str, file: &str) -> String {
-    let hash = crate::crypto::sha256(file.as_bytes());
-    format!("ld/{folder}/{}", crate::text::hex(&hash))
+fn ld_key(folder: &str, since: Option<u64>, file: &str) -> String {
+    let named = since.map_or_else(|| file.to_string(), |s| format!("{s} {file}"));
+    format!("ld/{folder}/{}", crate::text::hex(&crate::crypto::sha256(named.as_bytes())))
 }
 
 fn job_of(load: &Load) -> String { format!("load:{}", serde_json::to_string(load).expect("a load")) }
@@ -1384,11 +1371,14 @@ fn job_of(load: &Load) -> String { format!("load:{}", serde_json::to_string(load
 /// The load a job names, if it is one (`adopt::file` records it).
 pub fn load_of(job: &str) -> Option<Load> { crate::from_json::read(job.strip_prefix("load:")?).ok() }
 
+/// Is `e`, a record of its folder, a load of the table whose loads are remembered since `since` (`TableMeta::loads_since`)?
+fn its_own(since: Option<u64>, e: &Entry) -> bool { since.is_none() || load_of(&e.job).is_some_and(|l| l.since == since) }
+
 /// Leader, for the commit that records a file's rows (`adopt::file` puts these into its `Filing`):
 /// the file's record, and the job mark of the version it replaces, which goes with it. A retry of
 /// the same job is answered "loaded already" before the commit, so nothing is written twice.
 pub async fn entries(lake: &Lake, load: &Load, job: &str, rows: u64) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
-    let key = ld_key(&load.folder, &load.file);
+    let key = ld_key(&load.folder, load.since, &load.file);
     let old = lake.cat.get::<Entry>(&key).await?.filter(|e| e.job != job);
     let entry = Entry { file: load.file.clone(), version: load.version.clone(), rows, at: now_ms(), job: job.to_string() };
     let marks: Vec<String> = old.iter().map(|e| producer_key(&format!("job:{}", e.job))).collect();
@@ -1434,17 +1424,17 @@ pub async fn tables(lake: &Lake, text: &str, scope: &crate::rights::Scope) -> Re
     if !text.to_lowercase().contains("pondra.loads") {
         return Ok(vec![]);
     }
-    let mut by_folder: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut by_folder: BTreeMap<String, Vec<(String, String, Option<u64>)>> = BTreeMap::new();
     for (name, m) in crate::store::TABLES.all(&lake.cat).await? {
         let folder = m.folder(&name).to_string();
         let (schema, table) = crate::text::split(&name);
-        by_folder.entry(folder).or_default().push((schema.to_string(), table.to_string()));
+        by_folder.entry(folder).or_default().push((schema.to_string(), table.to_string(), m.loads_since));
     }
     let (mut schema, mut table, mut file, mut version, mut rows, mut at) = (vec![], vec![], vec![], vec![], vec![], vec![]);
     for (key, e) in lake.cat.scan::<Entry>("ld/", "ld0").await? {
         let folder = key[3..].rsplit_once('/').map_or("", |(f, _)| f);
-        for (s, t) in by_folder.get(folder).into_iter().flatten() {
-            if !scope.sees(crate::rights::Object::Table(&crate::text::join(s, t))) {
+        for (s, t, since) in by_folder.get(folder).into_iter().flatten() {
+            if !its_own(*since, &e) || !scope.sees(crate::rights::Object::Table(&crate::text::join(s, t))) {
                 continue;
             }
             schema.push(s.clone());
@@ -1528,6 +1518,11 @@ mod tests {
         assert_eq!(json_as("Decimal128(38, 0)", Some(&DataType::Float64)), named("DECIMAL(38, 0)"));
         assert_eq!(json_as("Float64", Some(&DataType::Int64)), named("DOUBLE"));
         assert_eq!(json_as("Utf8", Some(&DataType::Int64)), named("VARCHAR"), "a number's own text");
+        let object = DataType::Struct(vec![datafusion::arrow::datatypes::Field::new("x", DataType::Utf8, true)].into());
+        for text in ["Utf8", "JSON", "VARIANT"] {
+            assert_eq!(json_as(text, Some(&object)), named("VARCHAR"), "an object's JSON text");
+        }
+        assert_eq!(json_as(&object.to_string(), Some(&object)), None);
         assert_eq!(json_as("Decimal128(9, 2)", Some(&DataType::Utf8)), named("DECIMAL(9, 2)"));
         assert_eq!(json_as("Int64", Some(&DataType::Utf8)), None, "INSERT refuses '2.5'");
         assert_eq!(json_as("Date32", Some(&DataType::Utf8)), None);

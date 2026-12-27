@@ -1353,9 +1353,10 @@ fn part(all: &RecordBatch, meta: &TableMeta, prefix: &str, ids: bool) -> Result<
 
 /// The texts a MERGE or an upsert was written with: its source, ON, and its clauses' conditions and values.
 fn texts(m: &Merge) -> impl Iterator<Item = &str> {
+    fn set(set: &[(String, String)]) -> Vec<&str> { set.iter().map(|(_, v)| v.as_str()).collect() }
     let clauses = m.clauses.iter().flat_map(|c| {
-        let values: Vec<&str> = match &c.action {
-            Action::Update(set) => set.iter().map(|(_, v)| v.as_str()).collect(),
+        let values = match &c.action {
+            Action::Update(sets) => set(sets),
             Action::Insert(_, values) => values.iter().map(String::as_str).collect(),
             Action::Delete => vec![],
         };

@@ -44,6 +44,7 @@ pub mod in_task;
 #[cfg(feature = "lake")] pub mod page; // (a page is a member on the core's lake, one per module)
 pub mod request_body;
 pub use pondra_base::text;
+#[cfg(feature = "lake")] pub(crate) use pondra_base::alike;
 pub use pondra_base::hashes;
 use pondra_base::hll_registers;
 use pondra_base::words;
@@ -67,6 +68,7 @@ pub mod built_in_already; // (Postgres's built-in extensions and OWNER TO notice
 pub mod ext_names;
 mod file_shape;
 mod file_numbers;
+mod file_refusals;
 mod json_lines;
 use pondra_base::ext_spec;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its entries are the lake's extensions')
@@ -150,6 +152,7 @@ mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
+mod brackets; // (`(id)::text`: a name read without the brackets round it, before a pass looks for a column)
 mod dotted_keys; // (`payload.userId`: a key read by a dot kept as it is written, before a name is folded)
 mod folded; // (a name written without quotes read in lower case, before a pass compares it)
 mod using; // (the one column a join by names makes, `USING (k)`: the front's pass)
@@ -421,6 +424,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] pub use pondra_catalog::members;
 #[cfg(feature = "lake")] pub mod node;
 #[cfg(feature = "lake")] mod objects;
+#[cfg(feature = "lake")] mod old_rows; // (a changed table's old rows, left out by a filter where it is read)
 #[cfg(feature = "lake")] mod own_keys; // (what this machine signs its requests to a cloud with, found out before a bucket's store is made)
 #[cfg(feature = "lake")] use pondra_catalog::kinds; // (the catalog's kinds table: what each kind of object is, as the registry lists it)
 #[cfg(feature = "lake")] mod oom;
@@ -462,6 +466,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod literals;
 #[cfg(feature = "doors")] mod ci;
 #[cfg(feature = "doors")] mod project;
+#[cfg(feature = "doors")] mod stages;
 #[cfg(feature = "lake")] mod protect;
 #[cfg(feature = "lake")] mod query;
 #[cfg(feature = "lake")] mod readings;

@@ -746,6 +746,88 @@ pub struct Declared {
     pub constraints: Vec<Constraint>,
 }
 
+/// What a `LIKE t [INCLUDING … | EXCLUDING …]` takes of t beside its columns, their types and their NOT NULL, as Postgres
+/// says it: a later word wins over an earlier one.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Taken {
+    pub defaults: bool,
+    pub identity: bool,
+    pub constraints: bool,
+    pub indexes: bool,
+}
+
+/// The table's name in the pseudo column that a `LIKE t` in a CREATE TABLE's list is read as (`dialect::columns_named`): a
+/// column named `like`, unquoted, of the type t.
+pub fn like_mut(c: &mut ast::ColumnDef) -> Option<&mut ast::ObjectName> {
+    match &mut c.data_type {
+        ast::DataType::Custom(t, _) if c.name.quote_style.is_none() && c.name.value.eq_ignore_ascii_case("like") => Some(t),
+        _ => None,
+    }
+}
+
+/// The table such a column names, and what is taken of it.
+pub fn like(c: &ast::ColumnDef) -> Result<Option<(ast::ObjectName, Taken)>> {
+    let Some(table) = like_mut(&mut c.clone()).map(|t| t.clone()) else { return Ok(None) };
+    let mut taken = Taken::default();
+    let ast::DataType::Custom(_, words) = &c.data_type else { return Ok(None) };
+    for pair in words.chunks(2) {
+        let (on, what) = (pair[0].eq_ignore_ascii_case("including"), pair.get(1).map(|w| w.to_lowercase()).unwrap_or_default());
+        match what.as_str() {
+            "all" => taken = Taken { defaults: on, identity: on, constraints: on, indexes: on },
+            "defaults" => taken.defaults = on,
+            "identity" => taken.identity = on,
+            "constraints" => taken.constraints = on,
+            "indexes" => taken.indexes = on,
+            // (what a table here has none of, or, a comment, keeps for itself)
+            "comments" | "compression" | "generated" | "statistics" | "storage" => {}
+            _ => return Err(crate::codes::coded("42601", format!("LIKE {table} … {}: ALL, COMMENTS, COMPRESSION, CONSTRAINTS, DEFAULTS, GENERATED, IDENTITY, INDEXES, STATISTICS or STORAGE", pair.join(" ").to_uppercase()))),
+        }
+    }
+    Ok(Some((table, taken)))
+}
+
+/// A LIKE's columns and constraints: `of`, the CREATE TABLE of the table it names (`objects::table_sql`), without what isn't
+/// `taken`. The names of its key and its UNIQUEs are left out, so the new table names its own, as Postgres's does; a CHECK
+/// keeps its name. A FOREIGN KEY is never taken. `serial` gives a column's DEFAULT where Postgres has one and the table an
+/// identity: a `serial` column's, which counts in the sequence of the table it is LIKE.
+pub fn like_that(of: ast::CreateTable, taken: Taken, serial: &dyn Fn(&str) -> Option<ast::Expr>) -> (Vec<ast::ColumnDef>, Vec<ast::TableConstraint>) {
+    use ast::{ColumnOption, ColumnOptionDef, TableConstraint};
+    let mut columns = of.columns;
+    let key: Vec<String> = of.constraints.iter().flat_map(|k| match k {
+        TableConstraint::PrimaryKey(k) => k.columns.iter().map(|c| c.column.expr.to_string().trim_matches('"').to_string()).collect(),
+        _ => vec![],
+    }).collect();
+    for c in &mut columns {
+        let name = ident(&c.name);
+        let next = serial(&name);
+        let numbered = c.options.iter().any(|o| matches!(o.option, ColumnOption::Generated { .. } | ColumnOption::Identity(_)));
+        c.options.retain(|o| match &o.option {
+            ColumnOption::NotNull => true,
+            ColumnOption::Default(_) => taken.defaults,
+            ColumnOption::Generated { .. } | ColumnOption::Identity(_) => taken.identity && next.is_none(),
+            _ => false,
+        });
+        let mut add = |option| c.options.push(ColumnOptionDef { name: None, option });
+        // (a key's column and an identity's are NOT NULL, which their table's text leaves unsaid)
+        if (numbered && !(taken.identity && next.is_none())) || (!taken.indexes && key.contains(&name)) {
+            add(ColumnOption::NotNull);
+        }
+        if let Some(next) = next.filter(|_| taken.defaults) {
+            add(ColumnOption::Default(next));
+        }
+    }
+    let constraints = of.constraints.into_iter().filter_map(|mut k| {
+        let keep = match &mut k {
+            TableConstraint::Check(_) => taken.constraints,
+            TableConstraint::PrimaryKey(k) => { k.name = None; taken.indexes }
+            TableConstraint::Unique(k) => { k.name = None; taken.indexes }
+            _ => false,
+        };
+        keep.then_some(k)
+    }).collect();
+    (columns, constraints)
+}
+
 /// A CHECK said NOT ENFORCED was enforced: refused, with what lets such rows in. So is one with a clause that its functions don't take.
 pub(crate) fn check_enforced(k: &ast::CheckConstraint) -> Result<()> {
     let e = || crate::text::print(&*k.expr);
@@ -1448,6 +1530,32 @@ mod tests {
             Some(Stmt::Create(c)) => *c,
             _ => panic!("not a CREATE TABLE: {sql}"),
         }
+    }
+
+    /// A LIKE among a table's columns is read as the table it names and what it takes of it, and gives the columns and
+    /// constraints of that table's definition: Postgres's.
+    #[test]
+    fn a_like_takes_what_its_words_say() {
+        let items = |sql: &str| create(sql).columns.iter().map(|c| super::like(c).map(|l| l.map(|(t, taken)| (t.to_string(), taken)))).collect::<Result<Vec<_>>>();
+        let taken = |defaults, identity, constraints, indexes| super::Taken { defaults, identity, constraints, indexes };
+        assert_eq!(items("CREATE TABLE a (LIKE s.b)").unwrap(), [Some(("s.b".into(), taken(false, false, false, false)))]);
+        assert_eq!(items("CREATE TABLE a (x int, LIKE \"B\" INCLUDING ALL EXCLUDING INDEXES INCLUDING COMMENTS, y text)").unwrap(), [None, Some(("\"B\"".into(), taken(true, true, true, false))), None]);
+        assert_eq!(items("CREATE TEMP TABLE a (LIKE date INCLUDING DEFAULTS)").unwrap(), [Some(("\"date\"".into(), taken(true, false, false, false)))]);
+        assert_eq!(items("CREATE TABLE a (\"like\" mood)").unwrap(), [None]);
+        assert_eq!(crate::codes::of(&items("CREATE TABLE a (LIKE b INCLUDING NOTHING)").unwrap_err()), "42601");
+        // (what the parser gives is written and read back as it is)
+        let text = crate::text::print(&ast::Statement::CreateTable(create("CREATE TABLE a (LIKE date INCLUDING ALL, y text)")));
+        assert_eq!(crate::text::print(&ast::Statement::CreateTable(create(&text))), text);
+
+        let of = || create("CREATE TABLE t (id int GENERATED BY DEFAULT AS IDENTITY, k int, n text NOT NULL DEFAULT 'x', CONSTRAINT tk PRIMARY KEY (k), CONSTRAINT c CHECK (n <> ''), CONSTRAINT u UNIQUE (n), CONSTRAINT f FOREIGN KEY (n) REFERENCES p (n))");
+        let next = |c: &str| (c == "id").then(|| crate::parsed::expression("nextval('t_id_seq')").unwrap());
+        let made = |words: super::Taken, serial: bool| {
+            let (columns, constraints) = super::like_that(of(), words, &|c| next(c).filter(|_| serial));
+            columns.iter().map(|c| c.to_string()).chain(constraints.iter().map(|c| c.to_string())).collect::<Vec<_>>()
+        };
+        assert_eq!(made(super::Taken::default(), false), ["id INT NOT NULL", "k INT NOT NULL", "n TEXT NOT NULL"]);
+        assert_eq!(made(taken(true, false, false, false), true), ["id INT NOT NULL DEFAULT nextval('t_id_seq')", "k INT NOT NULL", "n TEXT NOT NULL DEFAULT 'x'"]);
+        assert_eq!(made(taken(true, true, true, true), false), ["id INT GENERATED BY DEFAULT AS IDENTITY", "k INT", "n TEXT NOT NULL DEFAULT 'x'", "PRIMARY KEY (k)", "CONSTRAINT c CHECK (n <> '')", "UNIQUE (n)"]);
     }
 
     /// `c`'s columns, each of a text type: all a page's refusals need of its form's columns.

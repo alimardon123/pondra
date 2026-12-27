@@ -237,8 +237,9 @@ static FUNCTIONS: LazyLock<Vec<Arc<ScalarUDF>>> = LazyLock::new(|| {
         Arc::new(follows_json("pondra_jsonb_subscript", two(), |_| DataType::Utf8, |a, n| field(a, n, Via::Subscript).map_err(fail))),
         Arc::new(follows_json("pondra_json_path", two(), |_| DataType::Utf8, |a, n| path(a, n, false).map_err(fail))),
         Arc::new(function("pondra_json_path_text", two(), |_| DataType::Utf8, |a, n| path(a, n, true).map_err(fail))),
-        Arc::new(marked("pondra_json_at", two(), |_| DataType::Utf8, Some("json"), |a, n| json_at(a, n, false).map_err(fail))),
-        Arc::new(function("pondra_json_at_text", two(), |_| DataType::Utf8, |a, n| json_at(a, n, true).map_err(fail))),
+        Arc::new(marked("pondra_json_at", two(), |_| DataType::Utf8, Some("json"), |a, n| json_at(a, n, |raw| answer(raw, false, false)).map_err(fail))),
+        Arc::new(function("pondra_json_at_text", two(), |_| DataType::Utf8, |a, n| json_at(a, n, |raw| answer(raw, true, false)).map_err(fail))),
+        Arc::new(function("pondra_json_value", two(), |_| DataType::Utf8, |a, n| json_at(a, n, scalar_text).map_err(fail))),
         Arc::new(function("jsonb_contains", two(), |_| DataType::Boolean, |a, n| contains_all(a, n).map_err(fail))),
         Arc::new(function("jsonb_contained", two(), |_| DataType::Boolean, |a, n| contained(a, n).map_err(fail))),
         Arc::new(function("jsonb_exists", two(), |_| DataType::Boolean, |a, n| exists(a, n).map_err(fail))),
@@ -401,7 +402,7 @@ fn type_of(a: &[ArrayRef], n: usize) -> anyhow::Result<ArrayRef> {
 
 /// `json_array_length` and `jsonb_array_length`: how many elements each document's array has. A document that isn't an
 /// array is 22023, as Postgres words it; NULL where the document is.
-fn array_length(a: &[ArrayRef], n: usize) -> anyhow::Result<ArrayRef> {
+pub(crate) fn array_length(a: &[ArrayRef], n: usize) -> anyhow::Result<ArrayRef> {
     let docs = cast(&a[0], &DataType::Utf8)?;
     let docs = docs.as_string::<i32>();
     let lengths = (0..n).map(|i| docs.is_valid(i).then(|| length_of(docs.value(i))).transpose()).collect::<anyhow::Result<Vec<_>>>()?;
@@ -539,9 +540,18 @@ pub(crate) fn is_integer(d: &DataType) -> bool {
     matches!(d, DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64)
 }
 
-/// `pondra_json_at(doc, path)` and `pondra_json_at_text`: what a JSON path reaches in each document, as `json_extract` and
-/// `json_extract_string` answer it (DuckDB's grammar, `friendly::json_steps`). The path is a text, or an integer (an index).
-fn json_at(a: &[ArrayRef], n: usize, text: bool) -> anyhow::Result<ArrayRef> {
+/// `json_value`'s answer for what a path reached: a scalar's text, NULL for an object or an array.
+fn scalar_text(raw: &str) -> anyhow::Result<Option<String>> {
+    match raw.starts_with(['{', '[']) {
+        true => Ok(None),
+        false => text_of(raw, false),
+    }
+}
+
+/// `pondra_json_at(doc, path)`, `pondra_json_at_text` and `pondra_json_value`: what a JSON path reaches in each document, as
+/// `json_extract`, `json_extract_string` and `json_value` answer it (DuckDB's grammar, `friendly::json_steps`; `answered`
+/// writes the value). The path is a text, or an integer (an index).
+fn json_at(a: &[ArrayRef], n: usize, answered: impl Fn(&str) -> anyhow::Result<Option<String>>) -> anyhow::Result<ArrayRef> {
     let docs = as_text(&a[0])?;
     let (paths, rows) = path_rows(&a[1], n)?;
     let paths: Vec<Vec<Step>> = paths.iter().map(|p| p.iter().map(walk_step).collect()).collect();
@@ -551,17 +561,20 @@ fn json_at(a: &[ArrayRef], n: usize, text: bool) -> anyhow::Result<ArrayRef> {
         }
         let Some(at) = rows[i] else { return Ok(None) };
         match find(text_at(&docs, i), &paths[at]) {
-            Some(raw) => answer(raw, text, false),
+            Some(raw) => answered(raw),
             None => Ok(None),
         }
     });
     Ok(texts_out(out.collect::<anyhow::Result<Vec<_>>>()?))
 }
 
-/// Each row's path for `json_at`: `paths[rows[i]]` is its steps, None where the path is NULL. A text path is parsed once for
-/// each distinct text; an integer path is an index.
-fn path_rows(a: &ArrayRef, n: usize) -> anyhow::Result<(Vec<Vec<PathStep>>, Vec<Option<usize>>)> {
+/// Each row's path, for `json_at` and `duck_json`: `paths[rows[i]]` is its steps, None where the path is NULL. A text path is
+/// parsed once for each distinct text; an integer path is an index.
+pub(crate) fn path_rows(a: &ArrayRef, n: usize) -> anyhow::Result<(Vec<Vec<PathStep>>, Vec<Option<usize>>)> {
     let mut paths = Vec::new();
+    if matches!(a.data_type(), DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) {
+        return Err(crate::codes::coded("0A000", "a JSON path is one text: give a list of paths as a list of texts, json_extract(j, ['$.a', '$.b'])"));
+    }
     if is_integer(a.data_type()) {
         let ints = cast(a, &DataType::Int64)?;
         let ints = ints.as_primitive::<Int64Type>();
@@ -603,11 +616,12 @@ fn walk_step(s: &PathStep) -> Step<'_> {
         PathStep::Key(k) => Step::Key(k.as_str()),
         PathStep::Index(n) => Step::Index(*n),
         PathStep::Digits(d) => Step::Digits(d.as_str()),
+        PathStep::End => Step::Index(i64::MAX), // (no array has an element there)
     }
 }
 
 /// The index a JSON pointer's digit part spells: `0`, or digits with no leading zero (`01` and `+1` spell none).
-fn pointer_index(text: &str) -> Option<i64> {
+pub(crate) fn pointer_index(text: &str) -> Option<i64> {
     let spelled = text == "0" || (text.starts_with(|c: char| ('1'..='9').contains(&c)) && text.bytes().all(|b| b.is_ascii_digit()));
     if spelled {
         text.parse::<i64>().ok()

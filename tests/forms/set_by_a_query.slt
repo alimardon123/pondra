@@ -1,0 +1,47 @@
+# Several columns set by one query: an item beside a total is of the one row that the total makes, of no rows too
+statement ok
+CREATE TABLE sq (id INT PRIMARY KEY, bal BIGINT, kind TEXT)
+
+statement ok
+INSERT INTO sq VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 5, 'a')
+
+query IT
+UPDATE sq SET (bal, kind) = (SELECT max(bal) + 1, 'top' FROM sq) WHERE id = 1 RETURNING bal, kind
+----
+21 top
+
+query IT
+UPDATE sq SET (bal, kind) = (SELECT count(*), 'none' FROM sq WHERE id > 100) WHERE id = 1 RETURNING bal, kind
+----
+0 none
+
+query IIT rowsort
+UPDATE sq SET (bal, kind) = (SELECT sum(x.bal), 'c' || sq.kind FROM sq x WHERE x.id < sq.id) WHERE id > 1 RETURNING id, bal, kind
+----
+2 0 cb
+3 20 ca
+
+query IIT rowsort
+UPDATE sq SET (bal, kind) = (SELECT 7, string_agg(x.kind, ',' ORDER BY x.id) FROM sq x WHERE x.id > sq.id) RETURNING id, bal, kind
+----
+1 7 cb,ca
+2 7 ca
+3 7 NULL
+
+query IT
+INSERT INTO sq VALUES (1, 3, 'z') ON CONFLICT (id) DO UPDATE SET (bal, kind) = (SELECT excluded.bal, max(x.kind) FROM sq x) RETURNING bal, kind
+----
+3 cb,ca
+
+statement ok
+MERGE INTO sq USING (VALUES (2)) v(id) ON sq.id = v.id WHEN MATCHED THEN UPDATE SET (bal, kind) = (SELECT v.id, max(x.kind) || '!' FROM sq x WHERE x.id = v.id)
+
+query IIT
+SELECT id, bal, kind FROM sq ORDER BY id
+----
+1 3 cb,ca
+2 2 ca!
+3 7 NULL
+
+statement ok
+DROP TABLE sq

@@ -24,7 +24,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
 }
 
 /// `sql` with each `TABLE t` that is a query, and each `FROM t` with no SELECT after a WITH, as `SELECT * FROM t`.
-fn select(sql: &str) -> anyhow::Result<Cow<'_, str>> {
+pub(crate) fn select(sql: &str) -> anyhow::Result<Cow<'_, str>> {
     static MAY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| crate::text::look(r"(?is)\btable\b|\bwith\b.*\)\s*(?:/\*.*\*/|--[^\n]*\n|\s)*from\b|\b(?:explain|declare)\b"));
     if !MAY.is_match(sql) {
         return Ok(Cow::Borrowed(sql)); // (most texts with `) FROM` are a function's call and its FROM)

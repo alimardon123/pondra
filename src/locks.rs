@@ -9,7 +9,8 @@
 //! The leader keeps them in memory, one table per lake, and nothing about them is written down: a
 //! leader that takes over starts with none. A commit still checks what it changed (`txn::commit_here`),
 //! so a lock lost to a lapsed lease (a holder silent for `PONDRA_LOCK_LEASE_SECS`) can only refuse a
-//! commit, never lose an update.
+//! commit, never lose an update. An autocommitted write's rows go into the log only while its locks last, which they do
+//! from there until the commit is in, however long the bucket takes (`lands`): without them they are worked out again.
 //!
 //! Each transaction waits for one lock at a time, so the waits form chains. A wait that would close a
 //! loop is refused at once (40P01). A `lock_timeout` bounds a wait (55P03). The table itself is sync
@@ -34,6 +35,9 @@ const TICK: Duration = Duration::from_millis(50);
 
 /// How much longer than a `lock_timeout` a follower waits for the leader's answer before it asks again.
 const MARGIN: Duration = Duration::from_secs(2);
+
+/// How long the locks of rows on their way into the log last (`Table::lands`): longer than any commit takes, whose end says that they are in.
+const LANDS: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// Most row locks one write takes (more than this, its rows go through the leader's change path, ADR-067 §3).
 pub const LOCK_MAX: usize = 10_000;
@@ -287,6 +291,22 @@ impl Table {
     /// Does an owner with a lease that lasts append to `table`? A closer waits for it.
     fn appending(&self, table: &str, now: Instant) -> bool { self.flying.get(table).is_some_and(|owners| owners.iter().any(|o| self.leased(o, now))) }
 
+    /// Is `owner` appending to `table`, its lease not run out? Then its locks last until its rows are in (`landed`).
+    fn lands(&mut self, owner: &str, table: &str, now: Instant) -> bool {
+        let lands = self.flying.get(table).is_some_and(|owners| owners.contains(owner)) && self.leased(owner, now);
+        if lands {
+            self.leases.insert(owner.to_string(), now + LANDS);
+        }
+        lands
+    }
+
+    /// The rows of `owner` are in, or never will be: its lease runs again. (One whose locks are gone has none.)
+    fn landed(&mut self, owner: &str, now: Instant) {
+        if let Some(until) = self.leases.get_mut(owner) {
+            *until = now + self.lease;
+        }
+    }
+
     /// Does `owner`'s lease last?
     fn leased(&self, owner: &str, now: Instant) -> bool { self.leases.get(owner).is_some_and(|until| *until > now) }
 
@@ -401,10 +421,11 @@ impl Table {
     }
 
     /// Moves `owner`'s lease to `now` plus the lease, so what it holds lasts while it asks or is renewed. An owner that
-    /// let its locks go stays let go.
+    /// let its locks go stays let go, and one whose rows are on their way in keeps them longer (`lands`).
     fn renew(&mut self, owner: &str, now: Instant) {
         if !self.is_ended(owner, now) {
-            self.leases.insert(owner.to_string(), now + self.lease);
+            let until = now + self.lease;
+            self.leases.entry(owner.to_string()).and_modify(|u| *u = until.max(*u)).or_insert(until);
         }
     }
 
@@ -1155,13 +1176,16 @@ pub fn resources(table: &str, keys: &[Vec<String>]) -> Vec<String> {
     keys.iter().map(|k| format!("{table}{}{}", crate::txn::KEY_SEP, k.join(crate::txn::KEY_SEP))).collect()
 }
 
-/// Is `owner` appending to `name` under row locks of this leader's (`Table::enter`), its lease not run out? What the log asks of a part that
-/// says whose locks its rows were changed under (`log::Part::locked`).
-pub fn appends(lake: &Lake, owner: &str, name: &str) -> bool {
-    table(lake).is_ok_and(|t| {
-        let t = t.lock().unwrap();
-        t.flying.get(name).is_some_and(|owners| owners.contains(owner)) && t.leased(owner, Instant::now())
-    })
+/// Is `owner` appending to `name` under row locks of this leader's, its lease not run out? What the log asks of a part that says whose locks
+/// its rows were changed under (`log::Part::locked`), as its rows go in. Its locks last from here until `landed`.
+pub fn lands(lake: &Lake, owner: &str, name: &str) -> bool { table(lake).is_ok_and(|t| t.lock().unwrap().lands(owner, name, Instant::now())) }
+
+/// The rows of `owners` are in the log, or never will be: their locks last a lease from now, if their answers are lost.
+pub fn landed(lake: &Lake, owners: &[String]) {
+    if let Ok(t) = table(lake) {
+        let (mut t, now) = (t.lock().unwrap(), Instant::now());
+        owners.iter().for_each(|o| t.landed(o, now));
+    }
 }
 
 /// Does `owner` hold the lock of each row of `name` with a key among `keys`? Then nothing else has one of them on its way to the log: an
@@ -1631,6 +1655,30 @@ mod tests {
         assert!(granted(t.ask("A", "j", soon)), "asking for another key renews k");
         let later = now + Duration::from_secs(70);
         assert!(waiting(t.ask("B", "k", later)).is_some(), "k's lease runs to 110 s: B waits");
+    }
+
+    /// The locks of rows on their way into the log last until they are in, however long that takes, and a lease longer; a lease that ran
+    /// out before they got there is none, and says so.
+    #[test]
+    fn a_lock_lasts_until_its_rows_are_in() {
+        let (mut t, now, later) = (lease_table(), Instant::now(), |secs| Instant::now() + Duration::from_secs(secs));
+        assert!(granted(t.ask("A", "k", now)) && t.enter("A", "t", now));
+        assert!(!t.lands("A", "u", now) && !t.lands("B", "t", now), "another table's, or another's");
+        assert!(t.lands("A", "t", now));
+        let (mut rx, _) = waiting(t.ask("B", "k", later(3600))).expect("the rows are on their way");
+        t.renew("A", later(3600)); // (asked again meanwhile: no shorter)
+        t.sweep(later(7200));
+        t.settle("k", later(7200));
+        assert!(rx.try_recv().is_err() && t.appending("t", later(7200)), "still theirs, and a closer waits for them");
+        t.landed("A", later(7200));
+        t.settle("k", later(7230));
+        assert!(rx.try_recv().is_err(), "its answer may be lost: a lease longer");
+        t.settle("k", later(7261));
+        assert!(rx.try_recv().is_ok());
+        assert!(!t.lands("A", "t", later(7262)), "a lease that ran out");
+        t.release("A", later(7262));
+        t.landed("A", later(7262));
+        assert!(!t.leased("A", later(7262)), "nothing of one that let go");
     }
 
     #[test]

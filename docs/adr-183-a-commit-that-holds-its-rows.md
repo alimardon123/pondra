@@ -25,7 +25,7 @@ transaction holds its own from the statement that wrote them until its `COMMIT` 
   takes the whole lock.
 - **Rows changed under locks say whose** (`Part::locked`). The log sends a `COMMIT` back when rows that no lock ordered came into its
   tables since its checks read them, as a loading door's do. These are ordered, so they don't count, while the leader has their owner as
-  appending to the table (`locks::appends`). A node from before says nothing and its rows count, as they did.
+  appending to the table (`locks::lands`). A node from before says nothing and its rows count, as they did.
 - **A `UNIQUE` is safe the same way**: rows go in outside the leader's lock only where they give a `UNIQUE` no value (invariant 664). So a
   `COMMIT`'s look for a value finds it at the row that has it, whatever is on its way.
 

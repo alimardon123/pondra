@@ -6,12 +6,15 @@
 //! the rest are known by their words; anything else is XX000 (internal_error), as in Postgres.
 //! An error may also say where in its statement's text it stood (`At`, E1), which each door says once beside the code.
 
+/// The error of type `E` that `e` is or carries.
+pub fn find<E: std::error::Error + 'static>(e: &anyhow::Error) -> Option<&E> { links(e).into_iter().find_map(|c| c.downcast_ref()) }
+
 /// The SQLSTATE of an error.
 pub fn of(e: &anyhow::Error) -> &'static str {
-    if let Some(v) = links(e).into_iter().find_map(|c| c.downcast_ref::<Violation>()) {
+    if let Some(v) = find::<Violation>(e) {
         return v.1; // check_violation (a table's CHECK, a view's expectation), or an enum's invalid_text_representation
     }
-    if let Some(c) = links(e).into_iter().find_map(|c| c.downcast_ref::<Coded>()) {
+    if let Some(c) = find::<Coded>(e) {
         return c.0;
     }
     if let Some(code) = machine(e) {
@@ -747,6 +750,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("schema contains duplicate unqualified") => "42701",                           // duplicate_column (`CREATE TABLE t (a INT, a INT)`)
         _ if has("schema contains duplicate") || has("with query name") => "42712",             // duplicate_alias (`FROM a, a`, two CTEs of one name)
         _ if has("queries have different number of columns") || has("requires a table name") => "42601", // syntax_error (a UNION's sides, `SHOW COLUMNS` of nothing)
+        _ if has("cannot infer common argument type") => "42883",                               // undefined_function (`ts > 5`: Postgres has no such operator)
         _ if has("cannot find column with position") => "42P10",                                // invalid_column_reference (`GROUP BY 9`)
         _ if has("was not provided a value") || has("no value found for placeholder") => "42P02", // undefined_parameter (`$1` sent with no value)
         _ if has("non-boolean predicate") || (has("argument #") && has("must be a")) || has("incompatible inputs for union") => "42804", // datatype_mismatch (`WHERE 1`, `generate_series('a', 'b')`, a UNION of a boolean and a text)
