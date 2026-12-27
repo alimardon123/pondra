@@ -764,6 +764,68 @@ def addresses(con):
     return checks
 
 
+def streams(con):
+    """Arrow's PyCapsule interface, both ways: another library takes a frame (or a script's last answer) as Arrow data, and rows come
+    from whatever gives such a stream."""
+    class Theirs:  # (another library's relation)
+        def __arrow_c_stream__(self, requested_schema=None):
+            return pa.table({"id": [4, 5]}).__arrow_c_stream__(requested_schema)
+    con.sql("CREATE TABLE streamed (id BIGINT)")
+    mine, theirs, taken = con.table("streamed").sort("id"), Theirs(), lambda: [r["id"] for r in con.table("streamed").sort("id").rows()]
+    con.append("streamed", pa.RecordBatchReader.from_batches(pa.schema([("id", pa.int64())]), [pa.record_batch({"id": [i]}) for i in (1, 2, 3)]))
+    checks = {
+        "append takes a reader of batches": taken() == [1, 2, 3],
+        "pyarrow and Polars take a frame": pa.table(mine).equals(mine.to_arrow()) and pl.DataFrame(mine)["id"].to_list() == [1, 2, 3],
+        "a script's last answer too": pa.table(con.sql("SELECT 1 AS a; SELECT 2 AS b")).to_pylist() == [{"b": 2}],
+        "from_arrow takes another library's stream": con.from_arrow(theirs).sort("id").rows() == [{"id": 4}, {"id": 5}],
+        "SQL names it, each time it runs": [con.sql("SELECT sum(id) AS n FROM theirs").item() for _ in range(2)] == [9, 9],
+    }
+    con.append("streamed", theirs)
+    checks["append takes it"] = taken() == [1, 2, 3, 4, 5]
+    con.sql("DROP TABLE streamed")
+    many = con.sql("SELECT i FROM generate_series(1, 300000) g(i)")
+    with many.to_arrow_reader() as batches:
+        first = next(batches)
+        checks["a frame is read a batch at a time"] = 0 < first.num_rows < 300_000 and first.num_rows + sum(b.num_rows for b in batches) == 300_000
+    late = con.sql("SELECT 10 / (990000 - i) AS q FROM generate_series(1, 1000000) g(i)")  # (its first rows are sent before the row that can't be)
+
+    def why(read):
+        try:
+            return read() and None
+        except pondra.PondraError as e:
+            return e.sqlstate, "Divide by zero" in str(e)
+    for name, read in {"rows": late.rows, "a table": late.to_arrow}.items():
+        checks[f"a query that fails after its first rows says why: {name}"] = why(read) == ("22012", True)
+    try:
+        said = late.to_arrow_reader().read_all() and ""
+    except OSError as e:  # (a stream of Arrow data tells an error by its text alone)
+        said = str(e)
+    checks["a query that fails after its first rows says why: a reader"] = "Divide by zero" in said
+    here = pondra.connect(":memory:")
+    fails = "SELECT 10 / (990000 - i) AS q FROM generate_series(1, 1000000) g(i)"
+    for form in ("json", "csv", "arrow"):
+        checks[f"in this process too: {form}"] = why(lambda: here._post(fails, format=form)) == ("22012", True)
+    left = here.sql("SELECT i FROM generate_series(1, 10000000) g(i)").to_arrow_reader()
+    with here.sql("SELECT i FROM generate_series(1, 10000000) g(i)").to_arrow_reader() as batches:
+        next(batches)
+    at = time.time()
+    here.close()
+    checks["a reader left open holds up no close()"] = time.time() - at < 10
+
+    def rest():
+        try:
+            return sum(b.num_rows for b in left)
+        except Exception as e:
+            return str(e)
+    checks["and never ends as if it were whole"] = "closed before its end" in str(rest())
+    from pondra.spark import SparkSession
+    each = SparkSession(con).sql("SELECT i AS id, 'n' || i AS s FROM generate_series(1, 300000) g(i)")
+    checks["PySpark's toLocalIterator gives collect()'s rows"] = sorted(each.toLocalIterator(prefetchPartitions=True)) == sorted(each.collect())
+    named = type("Named", (pd.DataFrame,), {})({"id": [6]}, index=["x"])
+    checks["a subclass of a pandas DataFrame gives no index"] = con.from_arrow(named).rows() == [{"id": 6}]
+    return checks
+
+
 def main():
     import frame_verbs  # (tools/frame_verbs.py: both frame files' generated verbs match the spec, or this stops here)
     frame_verbs.check_or_exit()
@@ -817,6 +879,9 @@ def main():
         shown = addresses(con)
         print(json.dumps({"addresses": shown}), flush=True)
         kept.update(shown)
+        given = streams(con)
+        print(json.dumps({"streams": given}), flush=True)
+        kept.update(given)
         if not only:  # (PySpark's own examples, on a node of their own; its ratchet is in spark_golden/baseline.json)
             golden = subprocess.run([sys.executable, os.path.join(HERE, "spark_golden", "check.py"), "--port", str(A.port + 10)])
             kept["pyspark's docstring examples (spark_golden/check.py)"] = golden.returncode == 0
