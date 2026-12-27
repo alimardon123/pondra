@@ -9,7 +9,7 @@ use crate::store::TableMeta;
 use crate::text::print;
 use anyhow::Result;
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::DFSchema;
+use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::{Cast, Expr, ExprSchemable};
 use datafusion::sql::sqlparser::ast;
 use datafusion::sql::sqlparser::dialect::Dialect;
@@ -138,11 +138,13 @@ pub(crate) fn meant(meta: &TableMeta, asked: &crate::table_record::Constraint) -
     }))
 }
 
-/// `e` without the casts that change nothing of its rows: a text's to another of its forms, a value's to its own type (`lower(email::text)`).
+/// `e` without the casts that change nothing of its rows, a text's to another of its forms, a value's to its own type (`lower(email::text)`),
+/// and each text it is written with in one form.
 fn bare(e: Expr, columns: &DFSchema) -> Option<Expr> {
     let idle = |c: &Cast| c.expr.get_type(columns).is_ok_and(|from| from == *c.field.data_type() || is_text(&from) && is_text(c.field.data_type()));
     let read = crate::optimize::expr_up(e, &mut |e| Ok(match e {
         Expr::Cast(c) if idle(&c) => Transformed::yes(*c.expr),
+        Expr::Literal(ScalarValue::Utf8View(text), m) => Transformed::yes(Expr::Literal(ScalarValue::Utf8(text), m)), // (`'id'::text`)
         e => Transformed::no(e),
     }));
     read.ok().map(|e| e.data)
