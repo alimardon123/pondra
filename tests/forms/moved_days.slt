@@ -85,6 +85,10 @@ SELECT day, sum(small) OVER (ORDER BY day RANGE BETWEEN '30 days'::INTERVAL PREC
 2024-01-31 -1
 2024-02-29 -1
 
+# (a bound below nothing takes no frame, as Postgres says: it gave NULLs)
+statement error 22013 invalid preceding or following size in window function
+SELECT sum(small) OVER (ORDER BY day RANGE BETWEEN INTERVAL '-1 day' PRECEDING AND CURRENT ROW) FROM moved
+
 # a bin's stride and origin may be texts, in any year too (a stride in words was counted in nanoseconds)
 query TTT
 SELECT date_bin('1 hour', TIMESTAMP '3000-01-01 10:30', '2000-01-01')::TEXT, date_bin('15 days', TIMESTAMP '1500-03-01', TIMESTAMP '2000-01-01')::TEXT, date_bin('1 day', DATE '3000-01-01', DATE '2000-01-01')::DATE
@@ -151,6 +155,36 @@ SELECT count(*) FROM generate_series(TIMESTAMPTZ '2024-03-09 12:00', NULL, INTER
 ----
 0
 
+# (a time that the zone's clock skips, or has twice, ends no series: as Postgres steps over it)
+statement ok
+SET TIME ZONE 'Europe/Berlin'
+
+query T
+SELECT t::TEXT FROM generate_series(TIMESTAMPTZ '2024-03-30 02:30', TIMESTAMPTZ '2024-04-02 02:30', INTERVAL '1 day') g(t) ORDER BY t
+----
+2024-03-30 02:30:00+01
+2024-03-31 03:30:00+02
+2024-04-01 03:30:00+02
+
+query T
+SELECT array_to_string(generate_series(TIMESTAMPTZ '2024-10-28 02:30', TIMESTAMPTZ '2024-10-26 02:30', INTERVAL '-1 day'), ', ')
+----
+2024-10-28 02:30:00+01, 2024-10-27 02:30:00+01, 2024-10-26 02:30:00+02
+
+query IT
+SELECT count(*), max(t)::TEXT FROM generate_series(TIMESTAMPTZ '2000-01-31 02:30', TIMESTAMPTZ '2025-01-01', INTERVAL '1 month') g(t)
+----
+300 2024-12-28 03:30:00+01
+
+# (an origin with no zone is one of the session's beside a TIMESTAMPTZ, in any year)
+query T
+SELECT date_bin('1 day', TIMESTAMPTZ '2300-06-01 12:00+00', TIMESTAMP '2024-01-01 06:00')::TEXT
+----
+2300-06-01 07:00:00+02
+
+statement ok
+SET TIME ZONE 'UTC'
+
 query error 22023 step size cannot equal zero
 SELECT * FROM generate_series(TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-02', INTERVAL '0 days')
 
@@ -174,6 +208,15 @@ put comment_end.csv from tests/fixtures/scan/comment_end.csv
 
 query II
 SELECT * FROM read_csv('comment_end.csv', comment => '#') ORDER BY a
+----
+1 2
+3 4
+
+# (and one whose lines end in \r, as old Macs wrote them: a comment ends with its line, and takes no row after it)
+put comment_cr.csv from tests/fixtures/scan/comment_cr.csv
+
+query II
+SELECT * FROM read_csv('comment_cr.csv', comment => '#') ORDER BY a
 ----
 1 2
 3 4

@@ -1,9 +1,9 @@
 //! The moments of a `generate_series` or `range`: the list the function makes and the table a FROM reads. Each is the one before
 //! it moved by the step, as Postgres and DuckDB count (a month from the 31st of January is the 29th of February, then the 29th
-//! of March), in the zone's own days where they have one. They are counted in microseconds, as every moment here is. DataFusion
-//! counts nanoseconds, which end in the year 2262: its list past that was empty, and its table was refused.
-use crate::duck_lists::no_step;
-use datafusion::arrow::array::timezone::Tz;
+//! of March), in the zone's own days where they have one, as `+` moves each (`zones::Shifted`): a time that the clock skips or
+//! has twice ends no series. They are counted in microseconds, as every moment here is. DataFusion counts nanoseconds, which
+//! end in the year 2262: its list past that was empty, and its table was refused.
+use crate::{duck_lists::no_step, zones::Shifted};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListArray, PrimitiveArray, RecordBatch};
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::SortOptions;
@@ -19,8 +19,8 @@ use datafusion::physical_plan::ExecutionPlan;
 use parking_lot::RwLock;
 use std::sync::Arc;
 
-/// The moments from one to another by a step, as an iterator.
-#[derive(Debug, Clone)]
+/// The moments from one to another by a step.
+#[derive(Debug, Clone, Copy)]
 struct Moments {
     /// The next one; None past the last there can be.
     at: Option<i64>,
@@ -29,37 +29,33 @@ struct Moments {
     stops: bool,
     step: IntervalMonthDayNano,
     back: bool,
-    zone: Tz,
 }
 
 impl Moments {
     /// Refused for a step that goes nowhere, as every series is.
-    fn new(name: &str, (start, stop): (i64, i64), step: IntervalMonthDayNano, zone: Tz) -> Result<Self> {
-        let next = Micros::add_month_day_nano(start, step, zone);
+    fn new(name: &str, (start, stop): (i64, i64), step: IntervalMonthDayNano, zone: &mut Shifted) -> Result<Self> {
+        let next = zone.of(start, step).ok();
         if next == Some(start) {
             return Err(no_step());
         }
         // (no moment at all on that side: one step is past the end)
         let back = next.map_or(stop < start, |next| next < start);
-        Ok(Self { at: Some(start), stop, stops: name != "range", step, back, zone })
+        Ok(Self { at: Some(start), stop, stops: name != "range", step, back })
     }
-}
 
-impl Iterator for Moments {
-    type Item = i64;
-    fn next(&mut self) -> Option<i64> {
+    /// The next one, moved on the clock of their zone.
+    fn next(&mut self, zone: &mut Shifted) -> Option<i64> {
+        let ahead = |from: i64, to: i64| if self.back { from > to } else { from < to };
         let at = self.at?;
-        let left = if self.back { at > self.stop } else { at < self.stop };
-        self.at = if left { Micros::add_month_day_nano(at, self.step, self.zone) } else { None };
+        let left = ahead(at, self.stop);
+        // (`1 day -24 hours` moves over a clock change alone: where it goes nowhere, nothing is to come)
+        self.at = if left { zone.of(at, self.step).ok().filter(|next| ahead(at, *next)) } else { None };
         (left || self.stops && at == self.stop).then_some(at)
     }
 }
 
 /// Moments as a column of them, in their zone.
 fn column(moments: Vec<i64>, zone: &Option<Arc<str>>) -> ArrayRef { Arc::new(PrimitiveArray::<Micros>::from(moments).with_timezone_opt(zone.clone())) }
-
-/// A zone by its name; UTC where there is none.
-fn zone(name: &Option<Arc<str>>) -> Result<Tz> { Ok(name.as_deref().unwrap_or("+00:00").parse()?) }
 
 /// The list of the moments that `name` makes of each row's start, stop and step; NULL where one of them is. What the lists come
 /// to in all is looked at before (`duck_lists::fits`).
@@ -68,12 +64,13 @@ pub(crate) fn listed(name: &str, args: &[ColumnarValue], n: usize) -> Result<Arr
     let a = args.iter().map(|a| a.to_array(n)).collect::<Result<Vec<_>>>()?;
     let [start, stop, step] = &a[..] else { return exec_err!("{name} of moments takes a start, a stop and a step") };
     let DataType::Timestamp(TimeUnit::Microsecond, named) = start.data_type() else { return exec_err!("{name} counts no {}", start.data_type()) };
-    let (tz, start, stop, step) = (zone(named)?, start.as_primitive::<Micros>(), stop.as_primitive::<Micros>(), step.as_primitive::<IntervalMonthDayNanoType>());
+    let (mut zone, start, stop, step) = (Shifted::in_zone(named.as_deref())?, start.as_primitive::<Micros>(), stop.as_primitive::<Micros>(), step.as_primitive::<IntervalMonthDayNanoType>());
     let valid = NullBuffer::union_many([start.nulls(), stop.nulls(), step.nulls()]);
     let (mut out, mut offsets) = (vec![], vec![0i32]);
     for row in 0..n {
         if valid.as_ref().is_none_or(|v| v.is_valid(row)) {
-            out.extend(Moments::new(name, (start.value(row), stop.value(row)), step.value(row), tz)?);
+            let mut moments = Moments::new(name, (start.value(row), stop.value(row)), step.value(row), &mut zone)?;
+            out.extend(std::iter::from_fn(|| moments.next(&mut zone)));
         }
         offsets.push(out.len() as i32);
     }
@@ -105,7 +102,7 @@ impl Table {
             _ => return Ok(None),
         };
         let moments = match (moment(start)?, moment(stop)?, step) {
-            (Some(start), Some(stop), Some(step)) => Some(Moments::new(name, (start, stop), step, zone(&named)?)?),
+            (Some(start), Some(stop), Some(step)) => Some(Moments::new(name, (start, stop), step, &mut Shifted::in_zone(named.as_deref())?)?),
             _ => None,
         };
         let schema = Arc::new(Schema::new(vec![Field::new("value", of, false)]));
@@ -119,7 +116,7 @@ impl TableProvider for Table {
     fn table_type(&self) -> TableType { TableType::Base }
     async fn scan(&self, state: &dyn Session, projection: Option<&Vec<usize>>, _: &[Expr], _: Option<usize>) -> Result<Arc<dyn ExecutionPlan>> {
         let rows = state.config_options().execution.batch_size.get();
-        let made = Made { name: self.name, schema: self.schema.clone(), zone: self.zone.clone(), from: self.moments.clone(), left: self.moments.clone(), rows };
+        let made = Made { name: self.name, schema: self.schema.clone(), zone: self.zone.clone(), shift: Shifted::in_zone(self.zone.as_deref())?, from: self.moments, left: self.moments, rows };
         let mut plan = LazyMemoryExec::try_new(self.schema.clone(), vec![Arc::new(RwLock::new(made))])?.with_projection(projection.cloned());
         if let (Some(moments), false) = (&self.moments, plan.schema().fields().is_empty()) {
             let order = SortOptions { descending: moments.back, nulls_first: false };
@@ -135,6 +132,7 @@ struct Made {
     name: &'static str,
     schema: SchemaRef,
     zone: Option<Arc<str>>,
+    shift: Shifted,
     from: Option<Moments>,
     left: Option<Moments>,
     rows: usize,
@@ -152,11 +150,14 @@ impl std::fmt::Display for Made {
 impl LazyBatchGenerator for Made {
     fn as_any(&self) -> &dyn std::any::Any { self }
     fn generate_next_batch(&mut self) -> Result<Option<RecordBatch>> {
-        let batch: Vec<i64> = self.left.iter_mut().flatten().take(self.rows).collect();
+        let mut batch = vec![];
+        if let Some(moments) = &mut self.left {
+            batch.extend(std::iter::from_fn(|| moments.next(&mut self.shift)).take(self.rows));
+        }
         if batch.is_empty() {
             return Ok(None);
         }
         Ok(Some(RecordBatch::try_new(self.schema.clone(), vec![column(batch, &self.zone)])?))
     }
-    fn reset_state(&self) -> Arc<RwLock<dyn LazyBatchGenerator>> { Arc::new(RwLock::new(Self { left: self.from.clone(), ..self.clone() })) }
+    fn reset_state(&self) -> Arc<RwLock<dyn LazyBatchGenerator>> { Arc::new(RwLock::new(Self { left: self.from, ..self.clone() })) }
 }

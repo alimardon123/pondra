@@ -764,6 +764,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("limit must be >=") => "2201W", // invalid_row_count_in_limit_clause (`LIMIT -1`: DataFusion's words, as the next two)
         _ if has("offset must be >=") => "2201X", // invalid_row_count_in_result_offset_clause
         _ if has("negative count not allowed") => "22011", // substring_error
+        _ if has("invalid preceding or following size") => "22013", // invalid_preceding_or_following_size (a window's bound below nothing)
         _ if has("invalid escape character in similar to") => "22025", // invalid_escape_sequence (`SIMILAR TO … ESCAPE` with more than one character)
         _ if has("op any/all (array) requires array on right side") => "42809", // wrong_object_type (Postgres's own words and code)
         _ if has(" lambda must return boolean, got ") => "42804", // datatype_mismatch (`list_filter(l, x -> x + 1)`)
@@ -1232,6 +1233,7 @@ mod tests {
             ("LIMIT must be >= 0, '-1' was provided", "2201W"),
             ("OFFSET must be >=0, '-1' was provided", "2201X"),
             ("negative count not allowed: -1", "22011"),
+            ("Error during planning: invalid preceding or following size in window function", "22013"),
             ("Date part 'nope' not supported", "22023"),
             ("Too many columns! The subquery should only return one column: Int64(1), Int64(2)", "42601"),
             ("Aggregate function calls cannot be nested: 'sum(t.id)' is nested inside 'sum(sum(t.id))'", "42803"),

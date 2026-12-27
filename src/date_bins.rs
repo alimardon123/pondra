@@ -54,7 +54,9 @@ impl ScalarUDFImpl for DateBin {
             Some(Date32) => Timestamp(TimeUnit::Microsecond, None),
             _ => return crate::duck_lists::coerced(&self.inner, types),
         };
-        let ours = types.len() < 4 && (text(&types[0]) || matches!(types[0], Interval(_))) && types[2..].iter().all(|o| *o == to || *o == Date32 || text(o));
+        // (an origin with no zone is one of the session's beside a TIMESTAMPTZ, as in Postgres)
+        let origin = |o: &DataType| *o == to || *o == Date32 || text(o) || matches!((&to, o), (Timestamp(_, Some(_)), Timestamp(TimeUnit::Microsecond, _)));
+        let ours = types.len() < 4 && (text(&types[0]) || matches!(types[0], Interval(_))) && types[2..].iter().all(origin);
         if !ours {
             return crate::duck_lists::coerced(&self.inner, types);
         }

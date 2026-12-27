@@ -235,6 +235,7 @@ fn instant_of(us: i64, zone: Zone) -> Result<i64> {
 }
 
 /// `wall_of` and `instant_of` in one zone, for each row of a column: what its rules say is asked once for the rows near each other.
+#[derive(Debug, Clone)]
 struct Rows {
     zone: Zone,
     clock: Option<Clock>,
@@ -572,7 +573,8 @@ impl ScalarUDFImpl for Shift {
 }
 
 /// What moves an instant, a count of `unit`s since 1970, by an interval, or back by it (`minus`), as `Shift` says.
-struct Shifted {
+#[derive(Debug, Clone)]
+pub(crate) struct Shifted {
     rows: Rows,
     unit: TimeUnit,
     minus: bool,
@@ -581,7 +583,13 @@ struct Shifted {
 }
 
 impl Shifted {
-    fn of(&mut self, v: i64, by: IntervalMonthDayNano) -> Result<i64> {
+    /// Of microseconds, on the clock of a zone by its name; UTC's where there is none.
+    pub(crate) fn in_zone(name: Option<&str>) -> Result<Shifted> {
+        let zone = name.map_or(Ok(Zone::Fixed(0)), session)?;
+        Ok(Shifted { rows: Rows::of(zone), unit: TimeUnit::Microsecond, minus: false, months: None })
+    }
+
+    pub(crate) fn of(&mut self, v: i64, by: IntervalMonthDayNano) -> Result<i64> {
         // (whole microseconds, and the nanoseconds past them)
         let (us, past) = match self.unit {
             TimeUnit::Second => (v.checked_mul(MICROS_PER_SEC), 0),
