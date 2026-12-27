@@ -1260,14 +1260,7 @@ async fn given(app: &App, name: &str, (meta, rules): (&TableMeta, &Arc<crate::ru
         Some(names) => crate::write::whole_rows_of(&app.lake, name, meta, names, query, None, scope).await?, // (a column left out takes its DEFAULT)
         None => query.to_string(),
     };
-    let all = match crate::literals::literal_rows(&query, &rules.schema) {
-        Some(all) => Some(all), // (rows of literals, as an ORM and a seed send them: no session is made)
-        None => {
-            let ctx = crate::query::session_for(&app.lake, &query, "", None, scope).await?;
-            let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
-            crate::write::planned(&ctx, &rules.schema, &query).await?
-        }
-    };
+    let all = crate::write::rows_raw(&app.lake, rules, &query, None, files, scope).await?;
     crate::write::shaped(&app.lake, rules, name, all, crate::rules::How::Load, scope).await // (Load: its key is checked over all its rows, `checked`: R6)
 }
 
