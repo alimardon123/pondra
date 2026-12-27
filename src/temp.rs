@@ -546,7 +546,7 @@ pub fn own(stmt: &Stmt) -> bool {
             Ddl::DropTable { name, made_by: None, .. } => has(&s, name, true), // (a failed CREATE TABLE … AS's drop is the lake's table, never a session's)
             Ddl::DropView { name, .. } => has(&s, name, false),
             Ddl::DropSecret { name, .. } => n.at.all.lock().unwrap().get(&s).is_some_and(|x| x.secrets.contains_key(name)),
-            Ddl::DropRoutine { name, .. } => n.at.all.lock().unwrap().get(&s).is_some_and(|x| x.routines.contains_key(name)), // (the session's, over the lake's of the name)
+            Ddl::DropRoutine { name, takes, .. } => n.at.all.lock().unwrap().get(&s).is_some_and(|x| x.routines.get(name).is_some_and(|r| takes.as_ref().is_none_or(|t| crate::routines::takes(r, t)))), // (the session's, over the lake's of the name)
             _ => false,
         }),
         Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::Update(t, ..) | Stmt::Delete(t, _) => has(&s, t, true),

@@ -1,0 +1,142 @@
+# Words of a write or a definition that were read by nothing: DELETE FROM t PARTITION (p) deleted every row of t, and
+# DROP TEMPORARY TABLE t the lake's own. Each is refused, naming what to write, and nothing changes.
+
+statement ok
+CREATE TABLE dwo (id INT PRIMARY KEY, k TEXT, n INT)
+
+statement ok
+INSERT INTO dwo VALUES (1, 'a', 10), (2, 'b', NULL), (3, 'a', 30)
+
+statement error 0A000 PARTITION
+UPDATE dwo PARTITION (p) SET n = 0
+
+statement error 0A000 PARTITION
+DELETE FROM dwo PARTITION (p) WHERE id = 1
+
+statement error 0A000 PARTITION
+MERGE INTO dwo PARTITION (p) USING (SELECT 1 AS id) AS s ON dwo.id = s.id WHEN MATCHED THEN DELETE
+
+statement error 42601
+DELETE FROM dwo AS q(a, b, c) WHERE a = 1
+
+statement error 42601
+UPDATE dwo q(a, b, c) SET n = 0
+
+statement error 0A000 DROP TABLE
+DROP TEMPORARY TABLE dwo
+
+query IIT
+SELECT id, n, k FROM dwo ORDER BY id
+----
+1 10 a
+2 NULL b
+3 30 a
+
+statement error 0A000 OPTIONS
+CREATE SCHEMA dwo_s OPTIONS (description = 'x')
+
+statement error 0A000 security_barrier
+CREATE VIEW dwo_v WITH (security_barrier = true) AS SELECT 1 AS a
+
+statement ok
+CREATE VIEW dwo_v WITH (security_invoker = true) AS SELECT 1 AS a
+
+# (made anew)
+statement ok
+CREATE OR ALTER VIEW dwo_v AS SELECT 2 AS a
+
+query I
+SELECT a FROM dwo_v
+----
+2
+
+statement error 0A000 COMMENT ON VIEW
+CREATE VIEW dwo_w COMMENT = 'x' AS SELECT 1 AS a
+
+statement error 0A000 ClickHouse
+CREATE MATERIALIZED VIEW dwo_m TO dwo AS SELECT 1 AS a
+
+statement error 42601 multiple default values
+CREATE TABLE dwo_d (a INT DEFAULT 1 DEFAULT 2)
+
+statement error 42601 conflicting NULL/NOT NULL
+CREATE TABLE dwo_d (a INT NULL NOT NULL)
+
+statement error 42703 nosuch
+CREATE TABLE dwo_d (a INT, PRIMARY KEY (nosuch))
+
+statement error 0A000 ON VIOLATION KEEP
+CREATE TABLE dwo_d (a INT, CHECK (a > 0) NOT ENFORCED)
+
+# (columns that the table keeps unique, in any order, or its key; a table that keeps none takes any)
+statement error 42P10 ON CONFLICT (id)
+INSERT INTO dwo VALUES (1, 'z', 5) ON CONFLICT (k) DO UPDATE SET n = excluded.n
+
+statement ok
+INSERT INTO dwo VALUES (1, 'z', 5) ON CONFLICT (id) DO UPDATE SET n = excluded.n
+
+query IIT
+SELECT id, n, k FROM dwo ORDER BY id
+----
+1 5 a
+2 NULL b
+3 30 a
+
+# (a function goes by the types of its arguments, where the statement names them)
+statement ok
+CREATE FUNCTION dwo_f(x INT) RETURNS INT AS 'SELECT x + 1' LANGUAGE sql
+
+statement error 42883
+DROP FUNCTION dwo_f(TEXT)
+
+statement error 42883
+DROP FUNCTION dwo_f(INT, INT)
+
+query I
+SELECT dwo_f(1)
+----
+2
+
+statement error 0A000 DROP FUNCTION
+DROP TEMPORARY FUNCTION dwo_f
+
+statement ok
+DROP FUNCTION dwo_f(INTEGER)
+
+statement error only one is read here
+CREATE FUNCTION dwo_g(x INT) RETURNS INT AS 'SELECT x + 1; SELECT x + 2' LANGUAGE sql
+
+# (a bare name is the search path's, in each place a statement has one)
+statement ok
+CREATE SCHEMA dwo_s
+
+statement ok
+CREATE SEQUENCE dwo_s.one
+
+statement ok
+ALTER SEQUENCE dwo_s.one RENAME TO two
+
+query I
+SELECT nextval('dwo_s.two')
+----
+1
+
+statement ok
+SET search_path TO dwo_s
+
+statement ok
+SELECT 1 AS a INTO dwo_i
+
+statement ok
+CREATE TABLE dwo_j AS SELECT 2 AS a
+
+statement ok
+ALTER TABLE dwo_i SWAP WITH dwo_j
+
+statement ok
+RESET search_path
+
+query II
+SELECT (SELECT a FROM dwo_s.dwo_i), (SELECT a FROM dwo_s.dwo_j)
+----
+2 1

@@ -475,11 +475,29 @@ pub fn only(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserE
 }
 
 /// Whether a text's tokens (those that are no whitespace or comment) have an ONLY before a table, or a BETWEEN that an unquoted
-/// SYMMETRIC or ASYMMETRIC follows: GenericDialect reads that word as a name (`SYMMETRIC -3` is a column less 3), so the
-/// fallback dialect's hook reads the BETWEEN (`friendly`'s `between`).
+/// SYMMETRIC or ASYMMETRIC follows, or a value that ISNULL or NOTNULL does: GenericDialect reads that word as a name (`SYMMETRIC -3`
+/// is a column less 3, and `SELECT x ISNULL` is x under that name), so the fallback dialect's hook reads the BETWEEN (`friendly`'s
+/// `between`) or the test (its `nulls`).
 pub(crate) fn names_only(t: &[&Token]) -> bool {
     !only_tables(t).is_empty()
         || t.windows(2).any(|w| matches!(w, [Token::Word(a), Token::Word(b)] if a.keyword == Keyword::BETWEEN && b.quote_style.is_none() && matches!(b.keyword, Keyword::SYMMETRIC | Keyword::ASYMMETRIC)))
+        || (1..t.len()).any(|i| tests_null(t, i))
+}
+
+/// Whether the token at `i` is ISNULL or NOTNULL after what ends a value: neither a name (`AS isnull`, `t.isnull`, `SELECT isnull`)
+/// nor a function's (`isnull(a, b)`).
+fn tests_null(t: &[&Token], i: usize) -> bool {
+    const BEGINS: [Keyword; 29] = [
+        Keyword::SELECT, Keyword::DISTINCT, Keyword::ALL, Keyword::WHERE, Keyword::AND, Keyword::OR, Keyword::NOT, Keyword::AS, Keyword::BY, Keyword::ON, Keyword::HAVING, Keyword::QUALIFY, Keyword::WHEN, Keyword::THEN,
+        Keyword::ELSE, Keyword::CASE, Keyword::IN, Keyword::IS, Keyword::LIKE, Keyword::BETWEEN, Keyword::SET, Keyword::RETURNING, Keyword::FROM, Keyword::JOIN, Keyword::USING, Keyword::COLUMN, Keyword::ADD, Keyword::RENAME,
+        Keyword::TO,
+    ];
+    let named = matches!(t[i], Token::Word(w) if w.quote_style.is_none() && (w.keyword == Keyword::NOTNULL || w.value.eq_ignore_ascii_case("isnull")));
+    let ends = |t: &Token| match t {
+        Token::Word(w) => w.quote_style.is_some() || !BEGINS.contains(&w.keyword),
+        t => matches!(t, Token::RParen | Token::RBracket | Token::Number(..) | Token::SingleQuotedString(_) | Token::Placeholder(_)),
+    };
+    named && ends(t[i - 1]) && !matches!(t.get(i + 1), Some(Token::LParen | Token::Period))
 }
 
 /// A text's tokens without its ONLYs before a table: for a text read with no hook (`parsed::query`, a session's own dialect).

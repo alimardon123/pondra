@@ -323,6 +323,20 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 hook: Hook::Infix { next: between_next, read: between_read, settle: |_| {} },
             }),
         },
+        // (Postgres's and DuckDB's `x ISNULL` and `x NOTNULL`, which GenericDialect reads as x under that name: `dialect::names_only`
+        // sends a value that one follows here)
+        Pass {
+            name: "friendly.nulls",
+            order: 61,
+            words: vec!["isnull", "notnull"],
+            marks: vec![],
+            literals: false,
+            run: Run::Parse(Parse {
+                claims: "isnull notnull",
+                reads: &["SELECT x ISNULL FROM t", "SELECT count(*) FROM t WHERE x + 1 NOTNULL AND NOT y ISNULL", "SELECT sum(x) NOTNULL AS any FROM t"],
+                hook: Hook::Infix { next: nulls_next, read: nulls_read, settle: |_| {} },
+            }),
+        },
         // (Postgres's `|/ x` square root, `||/ x` cube root and `@ x` absolute value, which sqlparser's generic dialect reads
         // none of. `literals: false`: an e-mail address in a string has an `@`, and an INSERT of one would be
         // read once more with the statement's own text, for nothing)
@@ -859,6 +873,22 @@ fn between_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>
             Expr::Between { expr: Box::new(left.clone()), negated: not, low: Box::new(low), high: Box::new(high) }
         }
     }))
+}
+
+/// Whether the token ahead is ISNULL or NOTNULL, which bind as `IS NULL` does.
+fn nulls_next(p: &Parser) -> Option<u8> {
+    use datafusion::sql::sqlparser::dialect::Precedence;
+    let next = p.peek_token_ref();
+    (word_is(next, "isnull") || word_is(next, "notnull")).then(|| GenericDialect {}.prec_value(Precedence::Is))
+}
+
+/// `x ISNULL` as `x IS NULL`, and `x NOTNULL` as `x IS NOT NULL`.
+fn nulls_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>> {
+    nulls_next(p)?;
+    let null = word_is(p.peek_token_ref(), "isnull");
+    p.next_token(); // (the word)
+    let left = Box::new(left.clone());
+    Some(Ok(if null { Expr::IsNull(left) } else { Expr::IsNotNull(left) }))
 }
 
 /// `|/ x`, `||/ x` and `@ x` as `sqrt`, `cbrt` and `abs` of `x`. `x` is read to the rank Postgres's prefix operators take
@@ -2144,7 +2174,7 @@ impl VisitorMut for Friendly {
                 }
                 or_break(unpivot(t, cols).map(|u| *t = u))
             }
-            TableFactor::Table { sample: Some(_), .. } if !self.asks.collecting() => or_break(table_sample(t)),
+            TableFactor::Table { sample: Some(_), .. } | TableFactor::Derived { lateral: false, sample: Some(_), .. } if !self.asks.collecting() => or_break(table_sample(t)),
             _ => ControlFlow::Continue(()),
         }
     }
@@ -2633,6 +2663,7 @@ fn unalias(s: &mut Statement) -> Result<()> {
         _ => None,
     };
     let Some(TableWithJoins { relation: TableFactor::Table { name, alias, .. }, .. }) = target else { return Ok(()) };
+    ensure!(alias.as_ref().is_none_or(|a| a.columns.is_empty()), crate::codes::coded("42601", format!("{name} AS a(…): the alias of the table that is written names no columns")));
     let Some(alias) = alias.take() else { return Ok(()) };
     let Some(table) = name.0.last().and_then(|p| p.as_ident()).cloned() else { return Ok(()) };
     let alias = ident(&alias.name);
@@ -3984,11 +4015,11 @@ pub(crate) fn calls_written(e: &mut Expr) {
 /// One expression's own forms (a call's FILTER goes with what it is written as: `dropped_clauses`).
 fn expression(e: &mut Expr) -> Result<()> {
     let filtered = match e {
-        Expr::Function(f) if f.filter.is_some() => Some(crate::text::object(&f.name)),
+        Expr::Function(f) => f.filter.clone().map(|only| (crate::text::object(&f.name), only)),
         _ => None,
     };
     respelt(e)?;
-    filtered.map_or(Ok(()), |name| crate::dropped_clauses::kept(&name, e))
+    filtered.map_or(Ok(()), |(name, only)| crate::dropped_clauses::kept(&name, &only, e))
 }
 
 fn respelt(e: &mut Expr) -> Result<()> {
@@ -4552,9 +4583,13 @@ fn json_step(elem: &JsonPathElem) -> String {
     }
 }
 
-/// A table factor's `TABLESAMPLE` / `SAMPLE`, which DataFusion ignores, as a subquery that samples.
+/// A table's or a subquery's `TABLESAMPLE` / `SAMPLE`, which DataFusion ignores, as a subquery that samples.
 fn table_sample(t: &mut TableFactor) -> Result<()> {
-    let TableFactor::Table { sample, alias, name, .. } = t else { return Ok(()) };
+    let (sample, alias, name) = match t {
+        TableFactor::Table { sample, alias, name, .. } => (sample, alias, name.0.last().and_then(|p| p.as_ident()).cloned()),
+        TableFactor::Derived { lateral: false, sample, alias, .. } => (sample, alias, None),
+        _ => return Ok(()),
+    };
     let s = match sample.take() {
         Some(TableSampleKind::BeforeTableAlias(s) | TableSampleKind::AfterTableAlias(s)) => s,
         None => return Ok(()),
@@ -4564,7 +4599,7 @@ fn table_sample(t: &mut TableFactor) -> Result<()> {
     }
     let q = s.quantity.context("TABLESAMPLE (n PERCENT) or (n ROWS)")?;
     let rows = matches!(q.unit, Some(TableSampleUnit::Rows));
-    let named = alias.take().unwrap_or_else(|| TableAlias { explicit: true, name: name.0.last().and_then(|p| p.as_ident()).cloned().unwrap_or_else(|| Ident::new("t")), columns: vec![], at: None });
+    let named = alias.take().unwrap_or_else(|| TableAlias { explicit: true, name: name.unwrap_or_else(|| Ident::new("t")), columns: vec![], at: None });
     let (from, value) = (crate::text::print(&*t), crate::text::print(&q.value));
     *t = sampled(&from, &value, rows, named)?;
     Ok(())

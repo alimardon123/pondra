@@ -30,12 +30,19 @@ pub(crate) fn value(meta: &TableMeta, column: &str, text: &str) -> String {
     }
 }
 
-/// The rows of a parsed query that is only `VALUES` (no ORDER BY). `plain_values` asks this of a query's text, once parsed.
+/// The rows of a parsed query that is only `VALUES`: nothing else stands beside them (`only_body`), as a LIMIT would.
+/// `plain_values` asks this of a query's text, once parsed.
 pub(crate) fn values_of(q: &ast::Query) -> Option<&ast::Values> {
-    match (q.body.as_ref(), &q.order_by) {
-        (ast::SetExpr::Values(v), None) => Some(v),
+    match q.body.as_ref() {
+        ast::SetExpr::Values(v) if only_body(q) => Some(v),
         _ => None,
     }
+}
+
+/// Is a query its body alone: no WITH, ORDER BY, LIMIT, FETCH, pipe (`|>`) or the like?
+pub(crate) fn only_body(q: &ast::Query) -> bool {
+    let ast::Query { with, body: _, order_by, limit_clause, fetch, locks, for_clause, settings, format_clause, pipe_operators } = q;
+    with.is_none() && order_by.is_none() && limit_clause.is_none() && fetch.is_none() && locks.is_empty() && for_clause.is_none() && settings.is_none() && format_clause.is_none() && pipe_operators.is_empty()
 }
 
 /// A query's text, parsed as every look at an INSERT's rows reads it: sqlparser's generic dialect, one query. A caller that
@@ -44,7 +51,7 @@ pub(crate) fn query(text: &str) -> Result<Box<ast::Query>> {
     Ok(crate::parsed::query(text)?)
 }
 
-/// The rows of a query's text that is only `VALUES` (no ORDER BY): the text is parsed, then `values_of` asks the parse.
+/// The rows of a query's text that is only `VALUES`: the text is parsed, then `values_of` asks the parse.
 pub(crate) fn plain_values(query: &str) -> Option<ast::Values> {
     let q = self::query(query).ok()?;
     values_of(&q).cloned()
@@ -75,7 +82,7 @@ pub(crate) fn constant_width(q: &ast::Query) -> Option<usize> {
 /// any other query, which takes the table's columns as they come.
 pub(crate) fn query_width(q: &ast::Query) -> Option<usize> {
     match q.body.as_ref() {
-        ast::SetExpr::Values(_) if q.order_by.is_some() => None, // (`VALUES … ORDER BY` isn't plain: `values_of` says so too)
+        ast::SetExpr::Values(_) if !only_body(q) => None, // (`VALUES … ORDER BY` isn't plain: `values_of` says so too)
         body => body_width(body),
     }
 }
@@ -379,6 +386,10 @@ mod tests {
         assert_eq!(rows_width("SELECT unnest(s) FROM t"), None);
         assert_eq!(rows_width("SELECT 1 UNION SELECT 2"), Some(1));
         assert_eq!(rows_width("VALUES (1) ORDER BY 1"), None);
+        // (nor are the rows a LIMIT, an OFFSET, a pipe or a WITH takes some of, or makes: an INSERT that names its columns stored them all)
+        for rest in ["VALUES (1), (2) LIMIT 1", "VALUES (1), (2) OFFSET 1", "VALUES (1), (2) FETCH FIRST 1 ROW ONLY", "VALUES (1), (2) |> LIMIT 1", "WITH x AS (SELECT 1) VALUES (1)"] {
+            assert!(values_of(&parsed(rest)).is_none() && rows_width(rest).is_none() && plain_values(rest).is_none(), "{rest}");
+        }
         assert!(one_row(&parsed("VALUES (1, 'a')")) && !one_row(&parsed("VALUES (1), (2)")) && !one_row(&parsed("SELECT 1")) && !one_row(&parsed("VALUES (1) ORDER BY 1")));
         assert!(defaulted(&parsed("VALUES (1, DEFAULT), (2, DEFAULT)"), 1) && !defaulted(&parsed("VALUES (1, DEFAULT), (2, 3)"), 1));
         assert_eq!(constant_width(&parsed("VALUES (1, 'a', -2.5, CAST('3' AS INT), DATE '2026-10-25', now(), CURRENT_DATE, $1)")), Some(8));
