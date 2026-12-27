@@ -505,78 +505,49 @@ pub fn distance(a: &str, b: &str) -> usize {
 /// Does `hay` hold `needle`, whatever its case (ASCII's)?
 pub fn contains_ci(hay: &str, needle: &str) -> bool { contains_any_ci(hay, &[needle]) }
 
-/// Does `hay` hold one of `needles`, whatever its case (ASCII's)? A short text is lowered once and each needle found in it as
-/// `str::contains` finds one: read byte by byte, a needle at a time, a 75-byte SELECT cost some 20 instructions a byte a
-/// needle, about 2.4x the time of a lowered copy's search for one needle and 4x for twelve. A long one (a bulk INSERT's
-/// rows, past `SCANNED_BY_BYTES`) is read once for all of them by an automaton that skips to the bytes a needle may start
-/// with: byte by byte, a 124 KB upsert's text cost about 4 instructions a byte a needle, and the front asks of it some 20
-/// needles a statement.
+/// Does `hay` hold one of `needles`, whatever its case (ASCII's)? `hay` is lowered once and each needle found in it by
+/// `str::contains`, both of which take many bytes at a time: a 7 KB SELECT is asked for four words in 2 µs, a 128 KB INSERT
+/// in 40, at any length less than an automaton for the words takes to build (12-26: 40 and 400 µs), and the front asks some
+/// twenty such questions of a statement.
 pub fn contains_any_ci(hay: &str, needles: &[&str]) -> bool {
-    let lowered = || {
-        let hay = hay.to_ascii_lowercase();
-        needles.iter().any(|n| match n.bytes().any(|b| b.is_ascii_uppercase()) {
-            true => hay.contains(&*n.to_ascii_lowercase()),
-            false => hay.contains(n),
-        })
-    };
-    if hay.len() <= SCANNED_BY_BYTES {
-        return lowered();
-    }
-    match aho_corasick::AhoCorasick::builder().ascii_case_insensitive(true).build(needles) {
-        Ok(ac) => ac.is_match(hay), // (an empty needle matches anywhere, as `contains` finds it)
-        Err(_) => lowered(), // (an automaton too big to build)
+    let hay = hay.to_ascii_lowercase();
+    needles.iter().any(|n| hay.contains(&*lowered(n)))
+}
+
+/// `word` in lower case (ASCII's): itself where it has no capital.
+fn lowered(word: &str) -> std::borrow::Cow<'_, str> {
+    match word.bytes().any(|c| c.is_ascii_uppercase()) {
+        true => std::borrow::Cow::Owned(word.to_ascii_lowercase()),
+        false => std::borrow::Cow::Borrowed(word),
     }
 }
 
 /// Does `hay` spell one of `words` as a whole word, whatever its case (ASCII's)? A word stands where no letter, digit or `_`
 /// is beside it (anything not ASCII stands between words), so this is a superset of the tokens' unquoted word: a string's
-/// or a comment's counts too. Read once for all of them: a short text a word of its own at a time, each measured against
-/// theirs by its length first; a long one as `contains_any_ci` reads it.
+/// or a comment's counts too. A word that `hay` doesn't hold at all is passed over as `contains_any_ci` finds it; the places
+/// of one it holds are walked, overlapping ones too (`.."` in `"..."`), since a word with a non-word char at an edge may be
+/// whole only at one of them.
 pub fn has_word_ci(hay: &str, words: &[&str]) -> bool {
-    let b = hay.as_bytes();
-    let of_word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
-    let word = |i: usize| b.get(i).is_some_and(of_word);
-    let whole = |start: usize, end: usize| !(start > 0 && word(start - 1)) && !word(end);
-    if hay.len() <= SCANNED_BY_BYTES {
-        return match words.iter().all(|w| w.bytes().all(|c| of_word(&c))) {
-            true => b.split(|c| !of_word(c)).any(|own| !own.is_empty() && words.iter().any(|w| own.eq_ignore_ascii_case(w.as_bytes()))),
-            false => spelled_whole(hay, words, whole),
-        };
-    }
-    match aho_corasick::AhoCorasick::builder().ascii_case_insensitive(true).build(words) {
-        Ok(ac) => ac.find_overlapping_iter(hay).any(|m| whole(m.start(), m.end())),
-        Err(_) => spelled_whole(hay, words, whole),
-    }
-}
-
-/// Whether one of `words` is spelled in `hay` (ASCII's case) where `whole` says a whole word stands. `hay` is lowered once:
-/// ASCII lowering keeps every byte's position, so an index into the copy is one into `hay`. A word with no capital is searched
-/// as it is; each occurrence is walked, overlapping ones too (`.."` in `"..."`), since a word with a non-word char at an edge
-/// may be whole only at one of them.
-fn spelled_whole(hay: &str, words: &[&str], whole: impl Fn(usize, usize) -> bool) -> bool {
-    let lowered = hay.to_ascii_lowercase();
+    let hay = hay.to_ascii_lowercase();
+    let of_word = |i: usize| hay.as_bytes().get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
     words.iter().filter(|w| !w.is_empty()).any(|w| {
-        let lw: std::borrow::Cow<str> = match w.bytes().any(|c| c.is_ascii_uppercase()) {
-            true => std::borrow::Cow::Owned(w.to_ascii_lowercase()),
-            false => std::borrow::Cow::Borrowed(w),
-        };
+        let w = lowered(w);
+        if !hay.contains(&*w) {
+            return false;
+        }
         // (a miss steps past the word's first char, so `from` stays on a char boundary: a step of one byte would split `é`)
-        let step = lw.chars().next().map_or(1, char::len_utf8);
+        let step = w.chars().next().map_or(1, char::len_utf8);
         let mut from = 0;
-        while let Some(at) = lowered[from..].find(&*lw) {
-            let i = from + at;
-            if whole(i, i + lw.len()) {
+        while let Some(at) = hay[from..].find(&*w) {
+            let (start, end) = (from + at, from + at + w.len());
+            if !(start > 0 && of_word(start - 1)) && !of_word(end) {
                 return true;
             }
-            from = i + step;
+            from = start + step;
         }
         false
     })
 }
-
-/// The longest text `contains_any_ci` and `has_word_ci` read without an automaton: building one costs about what reading
-/// this much byte by byte does.
-const SCANNED_BY_BYTES: usize = 4 << 10;
 
 /// The word of the write a query makes (`WITH … INSERT`, `… UPDATE`, `… DELETE`, `… MERGE`), or None for one that only
 /// reads. sqlparser reads each of those as a query whose body is the write, so the body is what says it.
@@ -1500,6 +1471,9 @@ pub struct Look {
 /// The texts a `Look` answers by `needs` before it compiles its regex.
 const WARM: u8 = 32;
 
+/// The longest text a `Look` asks for its `needs`.
+const SHORT: usize = 4 << 10;
+
 impl Look {
     pub const fn new(needs: &'static [&'static str], make: fn() -> regex::Regex) -> Look {
         Look { needs, make, asked: AtomicU8::new(0), made: OnceLock::new() }
@@ -1523,7 +1497,7 @@ impl Look {
     }
 
     /// (A text not ASCII always may: `(?i)` folds `ſ` to an `s` and `K` to a `k`. A long one is the regex's to read, once.)
-    fn may(&self, sql: &str) -> bool { sql.len() > SCANNED_BY_BYTES || !sql.is_ascii() || contains_any_ci(sql, self.needs) }
+    fn may(&self, sql: &str) -> bool { sql.len() > SHORT || !sql.is_ascii() || contains_any_ci(sql, self.needs) }
 
     // (the regex's own methods, `None` or nothing where it wasn't asked)
     pub fn is_match(&self, sql: &str) -> bool { self.of(sql).is_some_and(|r| r.is_match(sql)) }
@@ -1781,12 +1755,11 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?} for 40K strings on one line", started.elapsed());
     }
 
-    /// A long text is read by one automaton for every needle, a short one lowered once: they answer alike, ASCII case
-    /// aside (not another letter's), an empty needle found anywhere and no needle nowhere.
+    /// A text's words, long or short, are found ASCII case aside (not another letter's), an empty needle anywhere and no
+    /// needle nowhere.
     #[test]
     fn a_long_text_is_searched_as_a_short_one() {
         let rows = "(1, 'abc', NULL), ".repeat(1000);
-        assert!(rows.len() > SCANNED_BY_BYTES);
         let cases: [(String, &[&str], bool); 10] = [
             (format!("{rows} Current_Date"), &["current_date", "now"], true),
             (format!("CURRENT_DATE {rows}"), &["current_date"], true),
@@ -1841,7 +1814,6 @@ mod tests {
     #[test]
     fn a_whole_word_is_found_in_a_long_text_as_in_a_short_one() {
         let rows = "(1, 'vector of halfvecs', NULL), ".repeat(200);
-        assert!(rows.len() > SCANNED_BY_BYTES);
         let words: &[&str] = &["halfvec", "tensor"];
         for (tail, found) in [("", false), (" x HALFVEC(3)", true), (" \"Tensor\"", true), (" my_tensor tensor2", false), (" ét\u{e9}tensor", true), (" halfvec", true)] {
             assert_eq!(has_word_ci(&format!("{rows}{tail}"), words), found, "long: {tail}");
@@ -1850,7 +1822,7 @@ mod tests {
         assert!(!has_word_ci("halfvecs", words) && has_word_ci("halfvec", words) && !has_word_ci("", words) && !has_word_ci("halfvec", &[]));
     }
 
-    /// `has_word_ci` as it was: each word's every window, compared byte by byte, in a short text (the long path is unchanged).
+    /// `has_word_ci` as it reads: each word's every window, compared byte by byte.
     fn reference(hay: &str, words: &[&str]) -> bool {
         let b = hay.as_bytes();
         let word = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
@@ -1858,8 +1830,8 @@ mod tests {
         words.iter().any(|w| !w.is_empty() && b.windows(w.len()).enumerate().any(|(i, x)| x.eq_ignore_ascii_case(w.as_bytes()) && whole(i, i + w.len())))
     }
 
-    /// The new short path, its walk and its fallback agree with the windows loop on every combination of these texts and word
-    /// lists, the edges and overlaps, the capitals and the non-ASCII ones included.
+    /// The search agrees with the windows loop on every combination of these texts and word lists, the edges and overlaps, the
+    /// capitals and the non-ASCII ones included.
     #[test]
     fn the_word_walk_answers_as_the_windows_loop_does() {
         let hays = [
@@ -1879,7 +1851,6 @@ mod tests {
             }
         }
         for hay in hays {
-            assert!(hay.len() <= SCANNED_BY_BYTES, "{hay}");
             for words in &lists {
                 assert_eq!(has_word_ci(hay, words), reference(hay, words), "{hay:?} with {words:?}");
             }
@@ -1887,8 +1858,6 @@ mod tests {
         assert!(has_word_ci("xééé", &["éé"]) == reference("xééé", &["éé"]) && !has_word_ci("é", &["É"]) && !reference("é", &["É"]));
         assert!(has_word_ci("...", &[".."]) && has_word_ci("a..b", &[".."]) == reference("a..b", &[".."]));
         assert!(has_word_ci("étsum(", &["sum("]) == reference("étsum(", &["sum("]) && has_word_ci("sumé", &["sum"]) == reference("sumé", &["sum"]));
-        // (the fallback's walk is the same one: an automaton's failure is no part of the answers)
-        assert!(spelled_whole("xééé", &["éé"], |s, e| !(s > 0 && "xééé".as_bytes()[s - 1].is_ascii_alphanumeric()) && e <= 7) == reference("xééé", &["éé"]));
         assert!(!has_word_ci("", &["a"]) && !has_word_ci("halfvec", &[]) && !has_word_ci("", &[]));
     }
 

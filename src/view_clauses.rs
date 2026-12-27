@@ -86,8 +86,8 @@ pub(crate) fn placed(v: &mut ast::CreateView, change: impl FnOnce(&mut Named)) {
     let mut named = Named {
         after: crate::text::names(said("after")),
         key: crate::text::names(said(crate::views::KEY)),
-        expect: serde_json::from_str(said("expect")).unwrap_or_default(),
-        facts: serde_json::from_str(said("facts")).unwrap_or_default(),
+        expect: crate::from_json::read(said("expect")).unwrap_or_default(),
+        facts: crate::from_json::read(said("facts")).unwrap_or_default(),
     };
     change(&mut named);
     let json = |all: serde_json::Result<String>| all.unwrap_or_default();
