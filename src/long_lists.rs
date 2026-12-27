@@ -118,7 +118,8 @@ impl VisitorMut for Values {
         if let Expr::InSubquery { subquery: q, .. } | Expr::Subquery(q) = e {
             // (`x IN ((VALUES (1), (2)))`: a query in brackets is one whose body is that query)
             let mut q = &mut **q;
-            while let ast::SetExpr::Query(inner) = &mut *q.body {
+            while matches!(*q.body, ast::SetExpr::Query(_)) {
+                let ast::SetExpr::Query(inner) = &mut *q.body else { return ControlFlow::Continue(()) };
                 q = inner;
             }
             if matches!(*q.body, ast::SetExpr::Values(_)) {
