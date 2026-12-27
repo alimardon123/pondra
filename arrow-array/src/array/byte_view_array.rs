@@ -1178,22 +1178,40 @@ impl StringViewArray {
         // (2) It is quite difficult to know the range of each buffer (unlike StringArray)
         // This means that this operation is quite expensive, shall we cache the result?
         //  i.e. track `is_ascii` in the builder.
-        // So the short texts are read in their views, and the longer ones' buffers whole, where these hold little else.
+        // So the short texts are read in their views, and the longer ones that lie one behind the other in a buffer as one
+        // text, with the few bytes between them. Where those say no, each text is asked.
         const HIGH_BITS: u128 = 0x8080_8080_8080_8080_8080_8080 << 32; // (a view's letters are behind its length)
+        const BETWEEN: usize = 64;
         if self.null_count() == 0 {
-            let (mut short, mut long) = (0, 0);
+            let read = |buffer: u32, from: usize, to: usize| {
+                from == to || self.data_buffers()[buffer as usize][from..to].is_ascii()
+            };
+            let (mut buffer, mut from, mut to) = (0, 0, 0);
+            let mut ascii = true;
             for views in self.views().chunks(1024) {
+                let mut short = 0;
                 for view in views {
                     let len = *view as u32;
-                    short |= if len <= MAX_INLINE_VIEW_LEN { *view } else { 0 };
-                    long += (len > MAX_INLINE_VIEW_LEN) as usize * len as usize;
+                    if len <= MAX_INLINE_VIEW_LEN {
+                        short |= *view;
+                        continue;
+                    }
+                    let view = ByteView::from(*view);
+                    let at = view.offset as usize;
+                    if view.buffer_index != buffer || at < to || at > to + BETWEEN {
+                        ascii &= read(buffer, from, to);
+                        (buffer, from) = (view.buffer_index, at);
+                    }
+                    to = at + len as usize;
                 }
                 if short & HIGH_BITS != 0 {
                     return false;
                 }
+                if !ascii {
+                    break;
+                }
             }
-            let held: usize = self.data_buffers().iter().map(|b| b.len()).sum();
-            if long == 0 || held / 2 <= long && self.data_buffers().iter().all(|b| b.is_ascii()) {
+            if ascii && read(buffer, from, to) {
                 return true;
             }
         }
@@ -1283,6 +1301,39 @@ mod tests {
             }
         }
         assert!(!arrays[3].is_ascii() && !arrays[4].is_ascii() && arrays[1].is_ascii());
+        // Texts apart in two buffers, one behind the other, twice, and backwards, beside others that no view names.
+        let blocks = [
+            format!("{}é{}", "a".repeat(100), "b".repeat(200)),
+            "c".repeat(90),
+        ];
+        for (texts, want) in [
+            (
+                &[(0, 0, 30), (0, 30, 20), (0, 60, 40), (1, 0, 90)][..],
+                true,
+            ),
+            (
+                &[
+                    (0, 60, 40),
+                    (0, 110, 20),
+                    (1, 40, 20),
+                    (1, 40, 20),
+                    (0, 0, 13),
+                ],
+                true,
+            ),
+            (&[(0, 60, 40), (0, 95, 20)], false),
+            (&[(1, 0, 90), (0, 80, 60)], false),
+            (&[(0, 200, 13), (0, 0, 90)], true),
+        ] {
+            let mut views = StringViewBuilder::new();
+            for block in &blocks {
+                views.append_block(block.as_bytes().into());
+            }
+            for (block, at, len) in texts {
+                views.try_append_view(*block, *at, *len).unwrap();
+            }
+            assert_eq!(views.finish().is_ascii(), want, "{texts:?}");
+        }
     }
 
     #[test]
