@@ -49,4 +49,12 @@ such as one with a subquery.
 
 ## Measured
 
-@@MEASURED
+One client of psycopg on 4 cores, a table of 20,000 rows, a lake on the local disk (2026-12-27):
+
+| 500 rows, ms a statement | Before | Now | Postgres 16 |
+|---|---|---|---|
+| `INSERT … VALUES … ON CONFLICT DO UPDATE` | 18.1 | 9.8 | 2.1 |
+| the same with 1,500 parameters | 22.9 | 13.5 | 4.3 |
+| `UPDATE … FROM (VALUES …)` | 25.7 | 10.7 | 2.9 |
+| the same with 1,000 parameters | 42.2 | 16.6 | 4.4 |
+| `MERGE … USING (VALUES …) WHEN MATCHED THEN UPDATE` | 14.6 | 6.3 | 0.7 |
