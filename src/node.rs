@@ -35043,18 +35043,23 @@ mod tests {
                 }
             };
             let (next, set) = ("SELECT nextval('orders_seq')", "SELECT setval('orders_seq', 100)");
-            let has = "SELECT has_sequence_privilege('orders_seq', 'usage'), has_sequence_privilege('orders_seq', 'update'), has_sequence_privilege('other.q', 'usage')";
+            // (as a client of Postgres's asks it)
+            let may = "SELECT has_sequence_privilege('orders_seq', 'usage'), has_sequence_privilege('orders_seq', 'update'), has_sequence_privilege('other.q', 'usage')";
+            let has = || async {
+                let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+                texts(crate::pg_catalog::over_http(&app.lake, may, &ann.scope).await.unwrap()).join("|")
+            };
             assert_eq!(ann(next).await, Err("42501".into()));
-            assert_eq!(ann(has).await.unwrap(), "false false false");
+            assert_eq!(has().await, "false false false");
             boss("GRANT USAGE ON SEQUENCE orders_seq TO ann").await;
             assert_eq!(ann(next).await.unwrap(), "1");
             assert_eq!(ann(set).await, Err("42501".into()), "USAGE takes a number, and sets none");
             assert_eq!(ann("SELECT nextval('other.q')").await, Err("42501".into()));
-            assert_eq!(ann(has).await.unwrap(), "true false false");
+            assert_eq!(has().await, "true false false");
             boss("GRANT UPDATE ON ALL SEQUENCES IN SCHEMA public TO ann").await;
             boss("GRANT ALL ON ALL SEQUENCES IN SCHEMA other TO ann").await;
             assert_eq!(ann(set).await.unwrap(), "100");
-            assert_eq!(ann(has).await.unwrap(), "true true true");
+            assert_eq!(has().await, "true true true");
             boss("CREATE SEQUENCE other.later").await;
             assert_eq!(ann("SELECT nextval('other.later')").await.unwrap(), "1", "one made later too");
             assert_eq!(ann("SELECT last_value FROM other.later").await.unwrap(), "1");
