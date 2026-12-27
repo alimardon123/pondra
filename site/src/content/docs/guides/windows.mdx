@@ -255,6 +255,46 @@ The late row is in the table, but the view keeps what it had. If the count keeps
 minutes wait the new time: `ALTER MATERIALIZED VIEW per_minute_late SET (lateness = '1 minute')`. [The option](/pondra/sql/create-materialized-view/#lateness)
 says more.
 
+## Windows over a join
+
+Over a join, the rows of the first table say when a window is over, so group by that table's time. A row of the other
+table counts in every window that is still open, also when it comes after the rows that it joins.
+
+```sql
+-- Which team each user plays for
+CREATE TABLE players (user VARCHAR, team VARCHAR);
+
+-- Taps per team and minute
+CREATE MATERIALIZED VIEW per_team WITH (lateness = '10 seconds') AS
+SELECT date_bin(INTERVAL '1 minute', t.ts) AS minute, p.team, count(*) AS n
+FROM taps t JOIN players p ON p.user = t.user
+GROUP BY 1, 2
+EMIT FINAL;
+
+-- A tap, then its player's team, then a tap that ends the first one's minute
+INSERT INTO taps VALUES ('cem', '2026-09-29 10:05:10');
+INSERT INTO players VALUES ('cem', 'red');
+INSERT INTO taps VALUES ('cem', '2026-09-29 10:07:00');
+```
+
+```python
+# Give the view a moment to fill, then read the minutes that are over
+time.sleep(2)
+db.sql("SELECT minute, team, n FROM per_team ORDER BY minute, team").show()
+```
+
+```text
++---------------------+------+---+
+| minute              | team | n |
++---------------------+------+---+
+| 2026-09-29T10:05:00 | red  | 1 |
++---------------------+------+---+
+```
+
+A window that is kept stays as it is. `late_rows` counts one for each window that a write to the joined table came too
+late for. A joined view, or a table of another lake, is looked up as each row of the first table arrives. Its later
+changes don't count, and `CREATE` says so.
+
 ## Good to know
 
 - A window or a session fills a moment after its rows are written, so wait before you read it, as the Python blocks do.

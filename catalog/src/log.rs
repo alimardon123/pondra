@@ -71,6 +71,9 @@ pub trait Owes: Send + Sync {
     /// back from them, M18b2), and the table they follow: a flush packed before one of those was written goes back to be
     /// packed again (`commit`, 0).
     fn joins(&self, _table: &str) -> Option<(&str, &[String])> { None }
+    /// The table by whose marks the rows it derives for `table` were judged (the windows a view keeps once: a row for one that is
+    /// cut is late): a flush packed before one of its marks moved goes back too.
+    fn marked(&self, _table: &str) -> Option<&str> { None }
 }
 
 /// The registry's commit hooks, in the order their extensions add them.
@@ -2084,6 +2087,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
                 let reworks = p.rows > 0 && joins.iter().any(|t| writes.contains(t.as_str()));
                 stale |= joins.iter().any(|t| since(t)) || reworks && since(source);
             }
+            stale |= p.rows > 0 && owes.iter().filter_map(|o| o.marked(&p.table)).any(|t| since(t));
         }
         if stale {
             replies.push((reply, Outcome::Retry(vec![])));
@@ -2213,7 +2217,9 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             continue;
         }
         seqs.extend(mine);
-        touched.extend(f.parts.iter().enumerate().filter(|(i, p)| p.rows > 0 && !bad.contains(i)).map(|(_, p)| p.table.clone()));
+        // (a part that moves its producer's mark with no rows writes its table too: what was judged by that mark goes back, `Owes::marked`)
+        let writes = |p: &Part| p.rows > 0 || p.src.as_ref().is_some_and(|s| s.prev.is_some());
+        touched.extend(f.parts.iter().enumerate().filter(|(i, p)| writes(p) && !bad.contains(i)).map(|(_, p)| p.table.clone()));
         if !f.checked {
             loaded.extend(f.parts.iter().enumerate().filter(|(i, p)| carries(p) && !bad.contains(i) && !ordered[*i]).map(|(_, p)| p.table.clone()));
         }
@@ -2258,6 +2264,8 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             lake.backlog.add(*next, p.rows);
         }
         let seg = match (parts.is_empty() && filings.is_empty(), inlined) {
+            // (a mark alone, `Owes::marked`: its commit's last number, set below, so a read as of it has every row before it)
+            (true, _) if f.parts.iter().enumerate().any(|(i, p)| writes(p) && !bad.contains(&i)) => u64::MAX,
             (true, _) => 0,
             (false, true) => {
                 inline.data.extend_from_slice(&f.data);
@@ -2290,10 +2298,16 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         replies.push((reply, Outcome::Acks(acks)));
     }
     inline.seal(next, &mut puts, &mut replies);
-    written.tables.extend(touched.into_iter().map(|t| (t, *next - 1))); // (this commit's last number: `since`)
-    written.loaded.extend(loaded.into_iter().map(|t| (t, *next - 1)));
-    written.let_go.extend(let_go.into_iter().map(|t| (t, *next - 1)));
-    written.wide.extend(wide.into_iter().map(|t| (t, *next - 1)));
+    let last = *next - 1; // (this commit's)
+    for (_, o) in replies.iter_mut() {
+        if let Outcome::Acks(acks) = o {
+            acks.iter_mut().filter(|a| a.seg == u64::MAX).for_each(|a| a.seg = last);
+        }
+    }
+    written.tables.extend(touched.into_iter().map(|t| (t, last))); // (`since`)
+    written.loaded.extend(loaded.into_iter().map(|t| (t, last)));
+    written.let_go.extend(let_go.into_iter().map(|t| (t, last)));
+    written.wide.extend(wide.into_iter().map(|t| (t, last)));
     // 5. One catalog write for everything; acks once it's committed (see `Lake::commits`).
     puts.extend(producers.keyed(&seqs)); // (the marks' expiries: those due go in an upkeep commit, `tend`)
     puts.extend(seqs.iter().map(|(p, s)| (producer_key(p), json(s))));
