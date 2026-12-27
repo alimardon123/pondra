@@ -1,6 +1,6 @@
 //! `SELECT user_id, phrase, count(*) FROM hits GROUP BY user_id, phrase LIMIT 10`, with no ORDER BY: any ten groups answer it.
 //!
-//! DataFusion makes every group, 1.8 million of them, and gives the first ten that come out. So where a LIMIT stands right above a
+//! DataFusion makes every group, 1.2 million of them, and gives the first ten that come out. So where a LIMIT stands right above a
 //! GROUP BY, and more rows are expected than a look at them costs, the groups are picked first (`AnyGroupsExec`, below the
 //! grouping's first step): of the first batch any partition reads, the `n` groups whose last row there is the longest ago. Every
 //! row of those goes up, and no row of another, so each group's aggregates are whole, and the grouping holds `n` groups. (The ones

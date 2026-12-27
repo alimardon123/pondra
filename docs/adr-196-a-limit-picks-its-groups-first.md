@@ -6,7 +6,7 @@
 
 `SELECT user_id, phrase, count(*) FROM hits GROUP BY user_id, phrase LIMIT 10` has no ORDER BY, so any ten groups answer it. It is what
 someone types to see what a grouping looks like, and what a tool sends that puts a LIMIT behind every query. DataFusion made all the
-groups, @@GROUPS million of them out of 4 million rows, and gave the first ten: @@BEFORE ms.
+groups, 1.2 million of them out of 4 million rows, and gave the first ten: 108 ms.
 
 A grouping can't stop early: a group's last row may be the table's last. But it needn't hold any group but the ten.
 
@@ -32,9 +32,17 @@ those plans, and `spmd::spread` refuses the step by name.
 
 ## What it gives
 
-@@TABLE
+| 4 million rows, 4 cores, ms | before | now |
+|---|---:|---:|
+| ClickBench q17: `user_id, phrase` of 1.2 million, `LIMIT 10` | 108 | 15 |
+| one key of a million values, `sum(v)`, `LIMIT 10` | 81 | 11 |
+| two keys, `LIMIT 1000` | 154 | 10 |
+| 20 groups, `LIMIT 10` (few: grouped as before) | 17 | 17 |
+| 100 groups, `LIMIT 10` (the same) | 14 | 14 |
+
+The 43 queries of ClickBench otherwise, the 99 of TPC-DS and TPC-H's 22 take what they took.
 
 ## What it costs
 
 Every row is asked whether it is of a picked group. Where the groups left behind come back and are most of the rows after all, each row is looked
-up and then grouped: @@WORST.
+up and then grouped: 42 ms where all but the first 8,192 of 4 million rows are of the one group picked, 18 without the step.
