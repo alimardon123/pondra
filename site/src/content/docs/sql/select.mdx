@@ -91,7 +91,7 @@ FROM table
 [HAVING condition]
 [QUALIFY condition]
 [ORDER BY { expression [ASC | DESC] [NULLS FIRST | NULLS LAST], … | ALL [DESC] }]
-[LIMIT n [OFFSET m]];
+[LIMIT n [OFFSET m] | FETCH FIRST n [PERCENT] ROWS { ONLY | WITH TIES }];
 
 -- Or with FROM first, then any of the clauses above
 FROM table
@@ -128,6 +128,7 @@ Only the list of columns is needed. The clauses in brackets are optional, and go
 | [ORDER BY ALL](#order-by-all) | Sorts by every column of the result, from left to right. |
 | [NULLS FIRST and NULLS LAST](#nulls-first-and-nulls-last) | Says where the empty values go in the order. |
 | [LIMIT](#limit) | Returns the first `n` rows of the order, and no more. |
+| [FETCH FIRST … WITH TIES](#fetch-first-with-ties) | Returns the first `n` rows, and every row that ties with the last of them. |
 | [OFFSET](#offset) | Skips the first `m` rows of the order. |
 | [USING SAMPLE](#using-sample) | Takes random rows of a table. |
 | [A subquery as a value](#a-subquery-as-a-value) | A query in brackets that gives one value, used where a value goes. |
@@ -339,7 +340,8 @@ Gives columns new names, and keeps the rest of `*`.
 
 ### Start with FROM
 
-Names the table first, then the clauses in any order, as DuckDB does. A bare `FROM orders` is every column.
+Names the table first, then the clauses in any order, as DuckDB does. A bare `FROM orders` is every column,
+and so is `TABLE orders`, as in Postgres.
 
 **When to use it:** you think of the table first, and write its columns after.
 
@@ -605,7 +607,8 @@ level does not group by is NULL in its rows.
 +---------+--------+-------+
 ```
 
-A blank cell is a NULL: the level did not group by that column.
+A blank cell is a NULL: the level did not group by that column. MySQL's `GROUP BY user_id, item WITH ROLLUP`
+and SQL Server's `WITH CUBE` are read as `ROLLUP` and `CUBE` of all the keys.
 
 ### CUBE
 
@@ -653,7 +656,8 @@ Groups by every combination of the listed columns, so each column also gets subt
 
 ### GROUPING SETS
 
-Groups by each set of columns you list. An empty `()` is the grand total.
+Groups by each set of columns you list. An empty `()` is the grand total. A `ROLLUP` or a `CUBE` can stand among the
+sets, and `GROUP BY ()` alone is one group, also when there are no rows.
 
 **When to use it:** you want two summaries in one query, and not the others that CUBE would add.
 
@@ -1016,6 +1020,34 @@ Returns the first `n` rows of the order, and no more.
 +----+--------+
 ```
 
+### FETCH FIRST WITH TIES
+
+Returns the first `n` rows, and every row that ties with the last of them by the `ORDER BY`.
+
+**When to use it:** a top three, where two rows share the third place and dropping one would be a matter of luck.
+
+<Ways
+  ours
+  sql={`-- The two biggest quantities, with every order that ties for second place
+    SELECT id, item, qty
+    FROM orders
+    ORDER BY qty DESC
+    FETCH FIRST 2 ROWS WITH TIES;`}
+/>
+
+```text
++----+--------+-----+
+| id | item   | qty |
++----+--------+-----+
+| 4  | coffee | 3   |
+| 1  | tea    | 2   |
+| 5  | cake   | 2   |
++----+--------+-----+
+```
+
+`FETCH FIRST n ROWS ONLY` is `LIMIT n`. `FETCH FIRST 10 PERCENT ROWS` gives that share of the rows, rounded up to a
+whole row, and `LIMIT 10%` rounds down. SQL Server's `SELECT TOP 3 WITH TIES` is read too.
+
 ### OFFSET
 
 Skips the first `m` rows of the order, and returns the rest. With `LIMIT`, it gives the next page of a sorted list.
@@ -1285,7 +1317,8 @@ A column you name with `AS` has that name. The others are named as DuckDB names 
 | `ts::DATE` | `ts`, or `ts::DATE` beside another column that is called `ts` |
 | `id, id` or `id, *` | `id` and `id_1` |
 
-A Postgres client gets Postgres's names instead: `sum` and `?column?`. A table or a view made from a query keeps the
+A Postgres client gets Postgres's names instead: `sum` and `?column?`. A query's own `ORDER BY` and `GROUP BY` may use
+such a name from any client, as in `SELECT item, count(*) FROM orders GROUP BY item ORDER BY count DESC`. A table or a view made from a query keeps the
 names of its columns, so give each a name of its own: one name for two columns is refused there (`42701`).
 
 ## Good to know
@@ -1298,8 +1331,9 @@ names of its columns, so give each a name of its own: one name for two columns i
   for a quoted one. A column of that name wins.
 - A column that is neither grouped nor summed is refused, and so is a misspelled column. The error names the
   column it may have meant.
-- `FETCH FIRST n ROWS ONLY` is `LIMIT n`, and so is `OFFSET m ROWS FETCH NEXT n ROWS ONLY` with an `OFFSET`. `LIMIT 25%` gives a quarter of the rows, rounded down, and a share
-  over 100% is refused (`22003`). `FETCH` takes no `PERCENT` and no `WITH TIES`.
+- `OFFSET m ROWS FETCH NEXT n ROWS ONLY` is `LIMIT n OFFSET m`. A share over 100%, as in `LIMIT 120%`, is refused
+  (`22003`), and so is `WITH TIES` without an `ORDER BY` (`42601`).
+- `DESCRIBE t`, `SHOW TABLES` and `SUMMARIZE t` can stand in a `FROM`: `SELECT column_name FROM (DESCRIBE orders)`.
 - `* LIKE 'i%'`, `* ILIKE`, `* NOT LIKE`, `* SIMILAR TO` and DuckDB's `#1` for the first column are also
   accepted.
 - A name that two columns of a subquery share can't be read from outside it (`42702`): name each with `AS`.

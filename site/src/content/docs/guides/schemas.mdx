@@ -13,6 +13,7 @@ setup: |
 ---
 
 import { Aside } from '@astrojs/starlight/components';
+import Ways from '../../../components/Ways.astro';
 
 A schema groups tables under one name, as a folder groups files. A lake can also hold other lakes as databases next to
 it, so one query reads tables from several of them. Use these when two teams each need a table with the same name, or
@@ -103,14 +104,26 @@ ORDER BY id;
 On a plain node, `CREATE DATABASE` makes a new lake in a folder beside this one, and attaches it under that name. Its
 tables are named by the lake's name in front, as `archive.public.old_orders` here.
 
+<Ways
+  sql={`-- A new lake next to this one, attached as archive
+    CREATE DATABASE archive;
+
+    -- Copy the sales orders into it
+    CREATE TABLE archive.public.old_orders AS
+    SELECT * FROM sales.orders`}
+  python={`# A new lake next to this one, attached as archive
+    db.create_database("archive")
+
+    # Copy the sales orders into it
+    db.write_table("archive.public.old_orders", db.table("sales.orders"))`}
+  javascript={`// A new lake next to this one, attached as archive
+    await db.createDatabase("archive");
+
+    // Copy the sales orders into it
+    await db.writeTable("archive.public.old_orders", db.table("sales.orders"));`}
+/>
+
 ```sql
--- A new lake next to this one, attached as archive
-CREATE DATABASE archive;
-
--- Copy the sales orders into it
-CREATE TABLE archive.public.old_orders AS
-SELECT * FROM sales.orders;
-
 -- Join the two lakes on id
 SELECT o.id, o.amount
 FROM archive.old_orders o

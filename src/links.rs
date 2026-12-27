@@ -70,7 +70,12 @@ pub(crate) fn going(parent: &str) -> String { format!("{parent}\u{1}") }
 /// Does `stmt`, autocommitted, take a key away from the keyed table `stored`, which an enforced key names? Then it runs as a
 /// transaction of its own, whose COMMIT looks for the rows that name it.
 pub(crate) fn takes(stored: &TableMeta, stmt: &Stmt) -> bool {
-    stored.kept_for.is_some() && (matches!(stmt, Stmt::Delete(..)) || crate::txn::sets_key(&stored.logical_ref(), stmt))
+    let deletes = match stmt {
+        Stmt::Delete(..) => true,
+        Stmt::Merge(m) => m.deletes(),
+        _ => false,
+    };
+    stored.kept_for.is_some() && (deletes || crate::txn::sets_key(&stored.logical_ref(), stmt))
 }
 
 /// Table `name`'s entry as this statement reads it: its transaction's own, else the lake's.

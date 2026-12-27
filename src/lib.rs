@@ -139,6 +139,7 @@ mod duck_text;
 mod duck_types;
 mod asks;
 mod friendly;
+mod function_texts;
 mod sort_names;
 mod mixed;
 mod moment_format; // (a format of digits, names and plain text: read once, a column written or read by it)

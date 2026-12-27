@@ -171,6 +171,8 @@ The program keeps this list, with the statements that come in 1.1. `SELECT * FRO
 | `DESCRIBE TABLE customers` | `DESCRIBE TABLE is Snowflake's and Spark's: write DESCRIBE customers` (`0A000`) |
 | `DROP DASHBOARD` | `DROP DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `DROP PIPELINE` | `DROP PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `DROP TEMP FUNCTION price` | `DROP TEMP FUNCTION is MySQL's and Spark's: write DROP FUNCTION, which drops the session's own before the lake's of the name` (`0A000`) |
+| `DROP TEMPORARY TABLE orders` | `DROP TEMPORARY TABLE is MySQL's and Spark's: write DROP TABLE, which drops the session's own before the lake's of the name` (`0A000`) |
 | `EXECUTE PIPELINE nightly` | `EXECUTE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
 | `EXPLAIN CODEGEN SELECT 1` | `EXPLAIN CODEGEN is Spark's: write EXPLAIN VERBOSE query, or EXPLAIN ANALYZE query to run it and see its numbers` (`0A000`) |
 | `EXPLAIN COST SELECT 1` | `EXPLAIN COST is Spark's: write EXPLAIN VERBOSE query, or EXPLAIN ANALYZE query to run it and see its numbers` (`0A000`) |

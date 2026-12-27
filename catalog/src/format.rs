@@ -95,7 +95,8 @@ use std::time::Duration;
 /// 38: a logged batch's numbers kept packed, which a node from before would read as the numbers (`PACKED`, ADR-108).
 /// 39: a database's approval (`protect::Protection::approval`, E3), which a node from before reads the protection without, and
 /// would let a project's plan through unapproved (`APPROVAL`).
-/// 40: a UNIQUE over expressions, or for some of its table's rows (`Constraint::over`, ADR-189), which a node from before would check by
+/// 40: a task's fence (`runs::Task::fence`, ADR-163), which a node from before would run the task without (`FENCED`).
+/// 41: a UNIQUE over expressions, or for some of its table's rows (`Constraint::over`, ADR-189), which a node from before would check by
 /// columns its rows haven't (`COMPUTED_KEYS`).
 pub const FORMAT: u32 = COMPUTED_KEYS;
 
@@ -299,11 +300,15 @@ pub const PACKED: u32 = 38;
 /// `require`, when an approval is first set (`protect::set_approval`); a new lake starts at `PACKED`, as it did.
 pub const APPROVAL: u32 = 39;
 
+/// The format whose tasks may hold a project's fence (ADR-163): what each run may change. A node from before would skip it and
+/// run the task unfenced. A lake moves to it only by `require`, when such a task is first made (`runs::create_task`).
+pub const FENCED: u32 = 40;
+
 /// The format whose tables may hold a UNIQUE over expressions or for some of their rows (`CREATE UNIQUE INDEX … ON t (lower(email)) WHERE …`,
 /// `Constraint::over`, ADR-189). A node from before finds no column by a computed one's name and refuses each write, and drops what the UNIQUE
 /// reads when it writes the entry again. A lake moves to it only by `require`, at the first such UNIQUE (`over::format`). (Main's FORMAT + 1
 /// when it rides: renumbered with FORMAT and tools/upgrade_check.py if main moved first.)
-pub const COMPUTED_KEYS: u32 = 40;
+pub const COMPUTED_KEYS: u32 = 41;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it

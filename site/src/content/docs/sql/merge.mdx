@@ -212,6 +212,16 @@ A list of rows, or a DataFrame from your program.
         .when_not_matched_insert({"item": "s.item", "qty": "s.qty"})
         .run()
     )`}
+  javascript={`// Two changes, written out
+    const rows = db.sql(
+      "SELECT * FROM (VALUES ('tea', 1), ('fig', 4)) AS s(item, qty)",
+    );
+    await db
+      .table("stock")
+      .merge(rows, "item")
+      .whenMatchedUpdate({ qty: "t.qty + s.qty" })
+      .whenNotMatchedInsert({ item: "s.item", qty: "s.qty" })
+      .run();`}
   pyspark={`# Two changes, written out
     rows = spark.createDataFrame([("tea", 1), ("fig", 4)], ["item", "qty"])
     (
@@ -501,6 +511,19 @@ Puts back the value the column starts with.
     USING deliveries AS s ON t.item = s.item
     WHEN MATCHED THEN
       UPDATE SET qty = s.qty, note = DEFAULT;`}
+  python={`# A counted item starts its note again
+    (
+        db.table("stock")
+        .merge(db.table("deliveries"), on="item")
+        .when_matched_update({"qty": "s.qty", "note": "DEFAULT"})
+        .run()
+    )`}
+  javascript={`// A counted item starts its note again
+    await db
+      .table("stock")
+      .merge(db.table("deliveries"), "item")
+      .whenMatchedUpdate({ qty: "s.qty", note: "DEFAULT" })
+      .run();`}
   pyspark={`# A counted item starts its note again
     (
         DeltaTable.forName(spark, "stock")
@@ -626,6 +649,21 @@ Leaves the row as it is, and no later clause takes it.
       DO NOTHING
     WHEN MATCHED THEN
       UPDATE SET qty = t.qty + s.qty;`}
+  python={`# Leave what was sent back, add the rest
+    (
+        db.table("stock")
+        .merge(db.table("deliveries"), on="item")
+        .when_matched_do_nothing(predicate="s.qty < 0")
+        .when_matched_update({"qty": "t.qty + s.qty"})
+        .run()
+    )`}
+  javascript={`// Leave what was sent back, add the rest
+    await db
+      .table("stock")
+      .merge(db.table("deliveries"), "item")
+      .whenMatchedDoNothing({ predicate: "s.qty < 0" })
+      .whenMatchedUpdate({ qty: "t.qty + s.qty" })
+      .run();`}
   pyspark={`# Leave what was sent back, add the rest
     (
         DeltaTable.forName(spark, "stock")
@@ -807,6 +845,19 @@ Changes table rows the source has no row for.
     USING deliveries AS s ON t.item = s.item
     WHEN NOT MATCHED BY SOURCE THEN
       UPDATE SET note = 'no delivery';`}
+  python={`# Mark the items no delivery named
+    (
+        db.table("stock")
+        .merge(db.table("deliveries"), on="item")
+        .when_not_matched_by_source_update({"note": lit("no delivery")})
+        .run()
+    )`}
+  javascript={`// Mark the items no delivery named
+    await db
+      .table("stock")
+      .merge(db.table("deliveries"), "item")
+      .whenNotMatchedBySourceUpdate({ note: lit("no delivery") })
+      .run();`}
 />
 
 ```text
@@ -1046,8 +1097,6 @@ The number of rows changed in all, and how many of them were updated, deleted an
 - Each statement is one commit. A retry with the same job id is applied once, as in [A job id](/pondra/sql/insert/#a-job-id).
 - It needs the right to `SELECT` from the source, and to do to the table what its clauses do.
 - `MERGE` has no `RETURNING`, and it can't stand in a `WITH`.
-- In Python and JavaScript, `DO NOTHING`, `DEFAULT` and an update of rows the source lacks have no method of their own, so
-  the examples send the SQL. The others are methods of `merge()`.
 
 ## Related
 
