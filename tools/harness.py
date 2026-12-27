@@ -24750,7 +24750,8 @@ def sequences():
     q("CREATE TABLE d (n BIGINT DEFAULT nextval('o2'), v INT)")
     q("INSERT INTO d (v) VALUES (1)")
     no = [err(x) for x in ("DROP SEQUENCE o2", "DROP SEQUENCE orders_id_seq", "CREATE TABLE bad (n BIGINT DEFAULT nextval('missing'))",
-                           "CREATE MATERIALIZED VIEW mv AS SELECT nextval('s') AS n, v FROM d", "CREATE TEMP SEQUENCE t1")]
+                           "CREATE MATERIALIZED VIEW mv AS SELECT nextval('s') AS n, v FROM d")]
+    no.append(err("CREATE TEMP SEQUENCE t1", hh={}))
     # (an identity added to a table with rows numbers them, and goes on: ADR-090)
     q("ALTER TABLE d ADD COLUMN m BIGINT GENERATED ALWAYS AS IDENTITY")
     q("INSERT INTO d (v) VALUES (2)")
@@ -24912,12 +24913,13 @@ def constraints():
                            "CREATE TABLE bad3 (a INT UNIQUE DEFERRABLE)", "CREATE TABLE bad4 (a INT PRIMARY KEY, b INT, PRIMARY KEY (b) NOT ENFORCED)",
                            "CREATE TABLE bad6 (a INT, UNIQUE (b))", "CREATE TABLE bad7 (a INT PRIMARY KEY, b INT PRIMARY KEY)",
                            "CREATE TABLE bad8 (a INT, PRIMARY KEY (a), PRIMARY KEY (a))")]
-    no.append(err("CREATE TEMP TABLE bad5 (a INT UNIQUE)", hh=temp))
+    q("CREATE TEMP TABLE own (a INT UNIQUE)", hh=temp)
+    no.append(err("INSERT INTO own VALUES (1), (1)", hh=temp))
     no.append(err("CREATE TABLE bad9 (a INT, ts TIMESTAMP) WITH (order_by = 'ts')", ports[2]))  # (the leader's refusal, through a follower)
     q("CREATE TEMP TABLE fine (a INT UNIQUE NOT ENFORCED)", hh=temp)
     info["facts"] = [facts, no]
-    checks["NOT ENFORCED keeps a fact (a PRIMARY KEY makes no key, a reference counts and keeps its rows); refused, each with its SQLSTATE: a NOT ENFORCED reference with CASCADE, NULLS NOT DISTINCT, DEFERRABLE and a temporary table's UNIQUE (0A000), two keys (42P16, as Postgres: two columns' keys too), a missing column (42703), and the leader's refusal through a follower (42P16)"] = \
-        facts == [[1, 1, "x"], [1, 99, "x"]] and all(no[i][:2] == (501, "0A000") for i in (0, 1, 2, 7)) and \
+    checks["NOT ENFORCED keeps a fact (a PRIMARY KEY makes no key, a reference counts and keeps its rows); refused, each with its SQLSTATE: a NOT ENFORCED reference with CASCADE, NULLS NOT DISTINCT, DEFERRABLE (0A000), a temporary table's UNIQUE holds (23505), two keys (42P16, as Postgres: two columns' keys too), a missing column (42703), and the leader's refusal through a follower (42P16)"] = \
+        facts == [[1, 1, "x"], [1, 99, "x"]] and all(no[i][:2] == (501, "0A000") for i in (0, 1, 2)) and no[7][:2] == (409, "23505") and \
         all(no[i][:2] == (400, "42P16") for i in (3, 5, 6, 8)) and no[4][:2] == (404, "42703")
     # ALTER TABLE … ADD | DROP CONSTRAINT
     q("CREATE TABLE tags (id INT, tag TEXT)")
