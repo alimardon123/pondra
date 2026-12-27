@@ -15,7 +15,7 @@ table the same way. A join also hid what is above it from the scan: no dynamic f
 
 ## Decision
 
-1. **The old rows are a sorted list that a filter asks** (`old_rows.rs`): `stands(_row_id, _version, …)` is true of every
+1. **The old rows are a sorted list that a filter asks** (`old_rows.rs`): `$stands(_row_id, _version, …)` is true of every
    row but them. The columns of the query stay where they are, and the filter meets the query's own.
 2. **Most rows are answered by one bit.** Beside the list stand 32 bits or more for each old row, and each id sets one. Ids
    that follow one another have bits that do, so a file's rows read them in order; a row whose bit isn't set is no

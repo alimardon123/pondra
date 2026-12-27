@@ -2,7 +2,7 @@
 //! row's old version in its file until a purge, so a read passes over every (`_row_id`, `_version`) that `{t}$deleted`
 //! names. They are held as one sorted list and asked for row by row, by a filter beside the query's own: a join of them
 //! moved every row of the table, with all its columns, to tell a few apart.
-use crate::optimize::STANDS; // (the filter's name: `stands(_row_id, _version)` is true of every row but the old ones)
+use crate::optimize::STANDS; // (the filter's name: `$stands(_row_id, _version)` is true of every row but the old ones)
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder};
 use datafusion::arrow::datatypes::{DataType, Int64Type};
 use datafusion::common::{exec_err, Result, ScalarValue};
@@ -11,7 +11,6 @@ use crate::ledger::{ByteLru, Charged};
 use std::sync::{Arc, Mutex};
 
 /// Old rows by (`_row_id`, `_version`): sorted, and which ids can be among them.
-#[derive(Default)]
 pub(crate) struct OldRows {
     pub(crate) rows: Vec<(i64, i64)>,
     may: Vec<u64>, // (32 bits or more a row, each id's set: a row whose bit isn't is none of them)
@@ -67,6 +66,10 @@ impl Charged for Kept {
     fn held(&self) -> usize { self.0.held() }
     fn give_back(&self, bytes: usize) -> usize { self.0.give_back(bytes) }
     fn gives_back(&self) -> bool { true }
+}
+
+impl Default for OldRows {
+    fn default() -> OldRows { OldRows::of(vec![]) } // (`may` is never empty: `each` asks it of every row)
 }
 
 impl OldRows {

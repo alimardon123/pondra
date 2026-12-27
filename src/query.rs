@@ -866,6 +866,7 @@ async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, a
     for b in &runs {
         let column = |c: &str| anyhow::Ok(b.column_by_name(c).with_context(|| format!("{table} has no {c}"))?.as_primitive::<Int64Type>());
         let since = column(VERSION)?;
+        debug_assert!(since.null_count() > 0 || since.values().is_sorted(), "the log's rows of {table} lie by commit");
         if since.null_count() == 0 && since.values().last().is_none_or(|last| *last <= listed as i64) {
             continue; // (the log's rows lie by commit: all of these are listed)
         }

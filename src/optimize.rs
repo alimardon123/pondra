@@ -2678,7 +2678,7 @@ fn physical_cond(e: &Arc<dyn PhysicalExpr>) -> Cond<usize> {
 
 /// The function that leaves a changed table's old rows out of a read (`old_rows.rs`): a few of its rows, or a purge would
 /// have rewritten its files.
-pub(crate) const STANDS: &str = "stands";
+pub(crate) const STANDS: &str = "$stands"; // (no name a statement can give a function of its own)
 
 /// Is this condition that function's?
 pub(crate) fn stands(e: &Arc<dyn PhysicalExpr>) -> bool { e.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>().is_some_and(|f| f.name() == STANDS) }
