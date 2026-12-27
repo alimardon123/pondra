@@ -30475,7 +30475,7 @@ def registry():
     indexes = lambda: [r["name"] for r in q("SELECT name FROM pondra.objects WHERE kind = 'index' ORDER BY name")]
     renamed = indexes()
     refused_ix = [http(s) for s in ("CREATE INDEX v_idx ON eu_orders (id)", "CREATE INDEX ON visits (nothing)", "CREATE INDEX ON visits USING hnsw (path)",
-                                    "CREATE UNIQUE INDEX ON visits (lower(path))", "CREATE TABLE visits_path (x INT)", "CREATE INDEX visits ON totals (region)")]
+                                    "CREATE UNIQUE INDEX ON visits ((path || now()::text))", "CREATE TABLE visits_path (x INT)", "CREATE INDEX visits ON totals (region)")]
     q("ALTER TABLE visits DROP COLUMN path")
     after_column = indexes()
     q("CREATE INDEX ON totals (region)")
