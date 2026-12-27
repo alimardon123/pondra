@@ -6,7 +6,7 @@
 use crate::dialect::Generic;
 use datafusion::sql::sqlparser::ast::{self, Expr, Query, Statement};
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
-use datafusion::sql::sqlparser::tokenizer::Tokenizer;
+use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -48,7 +48,16 @@ pub fn once(sql: &str) -> Result<Vec<Statement>, ParserError> { settled_parse(sq
 /// One expression, and one query, read from a text as `once` reads statements.
 pub fn expression(sql: &str) -> Result<Expr, ParserError> { next_expression(&mut part(sql)?) }
 
-pub fn query(sql: &str) -> Result<Box<Query>, ParserError> { next_query(&mut part(sql)?) }
+/// (All of the text is the query: what stands after it was dropped, a function's second statement among it.)
+pub fn query(sql: &str) -> Result<Box<Query>, ParserError> {
+    let mut p = part(sql)?;
+    let q = next_query(&mut p)?;
+    while p.consume_token(&Token::SemiColon) {}
+    match &p.peek_token_ref().token {
+        Token::EOF => Ok(q),
+        more => Err(ParserError::ParserError(format!("one query ends before {more}: only one is read here"))),
+    }
+}
 
 /// A parser at the start of a function's body or another part of a statement kept as its text: the front's hooks never see it,
 /// so Postgres's `ONLY t` is taken off here.
@@ -104,8 +113,8 @@ fn kept_generic(sql: &str) -> Parsed {
 /// `sql` parsed by GenericDialect from its tokens (`text::tokens`: one tokenize of a text serves its parse and every look
 /// at its words, the statement's fingerprint among them, `history::prints`), read by `dialect::Generic`, which takes a
 /// literal without first trying it as a type; a text the tokenizer refuses is parsed for the refusal `parse_sql` gives.
-/// A text with Postgres's `ONLY t` is refused, for the fallback dialect's hook to read: GenericDialect reads a table named
-/// `only` in it. Under the one-parse check (`checked`) each query is held to its print.
+/// A text with Postgres's `ONLY t`, or `x ISNULL`, is refused, for the fallback dialect's hook to read: GenericDialect reads a table
+/// named `only` in it, and a column named `isnull`. Under the one-parse check (`checked`) each query is held to its print.
 fn made(sql: &str) -> Parsed {
     let parsed = match crate::text::tokens(sql) {
         Some(t) if t.only && crate::dialect::names_only(&t.solid_refs()) => Err(ParserError::ParserError("ONLY before a table".into())),
@@ -277,6 +286,13 @@ pub fn checked() -> bool { crate::env::front_checked() }
 mod tests {
     use super::*;
     use datafusion::sql::sqlparser::dialect::GenericDialect;
+
+    /// One query is all of its text: what stood after it was left out without a word.
+    #[test]
+    fn a_text_of_one_query_holds_no_other() {
+        assert!(query("SELECT 1").is_ok() && query("SELECT 1 ;; ").is_ok());
+        assert!(query("SELECT 1; SELECT 2").is_err() && query("SELECT 1 AS a b").is_err());
+    }
 
     #[test]
     fn a_text_parses_as_sqlparser_parses_it_again_and_again() {

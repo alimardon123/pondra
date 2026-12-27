@@ -204,6 +204,9 @@ pub fn evaluate_in(base: &SessionContext, rows: &RecordBatch, schema: &datafusio
 
 /// `evaluate_in`'s plan of `expr` over rows `schema` names, `now()` in it `at`. None where it doesn't plan over them.
 pub(crate) fn planned(base: &SessionContext, schema: &datafusion::common::DFSchema, expr: &str, at: chrono::DateTime<chrono::Utc>) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    if crate::dropped_clauses::has(expr, &base.state_ref().read()) {
+        return Ok(None); // (`abs(x) FILTER (WHERE …)`: SQL refuses it)
+    }
     let Ok(e) = base.parse_sql_expr(expr, schema) else { return Ok(None) };
     let Ok(e) = (match crate::optimize::analyzed_alone(&e, schema) {
         true => Ok(e),

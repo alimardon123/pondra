@@ -33,6 +33,8 @@ pub(crate) struct Section {
     pub(crate) pondra: Option<String>, // the Pondra versions the project needs: `>=0.95, <1.0` (`in_range`)
     #[serde(default)]
     pub(crate) release: Option<Vec<String>>, // the stages in order: each takes only what the stage before it passed (`released`, ADR-136)
+    #[serde(default)]
+    pub(crate) schemas: Option<Vec<String>>, // the only schemas its applies and tasks may change (`protect::Fence`, ADR-163)
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -98,6 +100,14 @@ pub(crate) fn read(text: &str) -> Result<Toml> {
     }
     if let Some(path) = &toml.project.release {
         release_path(&toml, path)?;
+    }
+    if let Some(schemas) = &toml.project.schemas {
+        if schemas.is_empty() {
+            return refuse("[project] schemas is empty: name the schemas this project may change, or leave the key out".into());
+        }
+        if let Some(s) = schemas.iter().find(|s| !crate::text::plain(s)) {
+            return refuse(format!("[project] schemas: {s:?} is no plain schema name (small letters, digits and _)"));
+        }
     }
     if let Some(range) = &toml.project.pondra {
         let version = env!("CARGO_PKG_VERSION");
@@ -296,6 +306,18 @@ mod tests {
         match read(text) {
             Ok(_) => panic!("{text} is read, and it must be refused"),
             Err(e) => format!("{e:#}"),
+        }
+    }
+
+    /// `[project] schemas`: plain names, one at least (`public` as any other); left out, nothing is said.
+    #[test]
+    fn a_projects_schemas_are_plain_names() {
+        assert_eq!(toml("[project]\nname = \"s\"\nschemas = [\"sales\", \"public\"]\n").project.schemas, Some(vec!["sales".to_string(), "public".to_string()]));
+        assert_eq!(toml("[project]\nname = \"s\"\n").project.schemas, None);
+        for (list, why) in [("[]", "schemas is empty"), ("[\"Sales\"]", "no plain schema name"), ("[\"b.sales\"]", "no plain schema name"), ("[\"\"]", "no plain schema name")] {
+            let text = format!("[project]\nname = \"s\"\nschemas = {list}\n");
+            assert!(refused(&text).contains(why), "{list}");
+            assert_eq!(crate::codes::of(&read(&text).err().unwrap()), "22023");
         }
     }
 

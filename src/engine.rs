@@ -305,7 +305,8 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         #[cfg(feature = "lake")] // (the functions of the lake a session queries: `Lake::session_on`)
         {
             let sets = r.section_mut::<Functions>();
-            sets.lake("files", crate::files::register); // files('…'), file_read(path)
+            sets.lake("files", crate::files::register); // files('…')
+            sets.session("file_read", crate::files::register_read); // file_read(path): what it may read is its caller's
             sets.session("sequences", crate::seq::register); // nextval, currval, lastval, setval: `currval` and `lastval` are the connection's
             sets.session("advisory_locks", crate::advisory::register); // pg_advisory_lock and its kin: the session's
             sets.lake("secrets", crate::ext::register_secrets); // secrets()
@@ -937,8 +938,8 @@ async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree
         if let (Ok(Some(stmt)), true) = (stmt.as_mut().map(crate::untyped::tree), crate::star_names::of_a_table(sql)) {
             crate::star_names::in_full(stmt, (&state.config_options().catalog.default_catalog, &|table| crate::temp::schema_naming(state, table)))?;
         }
-        if let (Ok(Some(stmt)), true) = (stmt.as_mut().map(crate::untyped::tree), crate::dropped_clauses::wanted(sql)) {
-            crate::dropped_clauses::refused(stmt, state)?;
+        if let (Ok(Some(stmt)), true) = (stmt.as_mut().map(crate::untyped::tree), crate::dropped_clauses::wanted(sql) && !crate::rights::Scope::of_session(state.config()).is_upkeep()) {
+            crate::dropped_clauses::refused(sql, stmt, state)?; // (not a kept view's upkeep: `Scope::upkeep`)
         }
         if let (Ok(stmt), true) = (&mut stmt, crate::quoted_numbers::may_quote_position(sql)) {
             crate::quoted_numbers::positions(stmt)?;
@@ -1388,7 +1389,7 @@ mod tests {
     async fn a_lakes_sessions_have_its_functions() -> anyhow::Result<()> {
         let sets = crate::registry::get().section::<Functions>();
         let tier = |t: &str| sets.names().filter(|(_, n)| *n == t).map(|(s, _)| s).collect::<Vec<_>>();
-        assert_eq!((tier("lake"), tier("session")), (vec!["files", "secrets", "extensions"], vec!["sequences", "advisory_locks"]));
+        assert_eq!((tier("lake"), tier("session")), (vec!["files", "secrets", "extensions"], vec!["file_read", "sequences", "advisory_locks"]));
         assert_eq!(tier("mentioned"), ["flight", "python", "installed"], "the functions a lake's users make, only where a statement names them");
         let url = format!("memory://lake-functions-{}", uuid::Uuid::new_v4().simple());
         let lake = crate::store::Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
