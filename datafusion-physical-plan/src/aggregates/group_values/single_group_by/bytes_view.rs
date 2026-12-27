@@ -15,116 +15,63 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 use crate::aggregates::group_values::GroupValues;
+use crate::aggregates::group_values::texts::Texts;
 use arrow::array::{Array, ArrayRef};
+use arrow::datatypes::DataType;
+use datafusion_common::Result;
 use datafusion_expr::EmitTo;
-use datafusion_physical_expr::binary_map::OutputType;
-use datafusion_physical_expr_common::binary_view_map::ArrowBytesViewMap;
 use std::mem::size_of;
 
-/// A [`GroupValues`] storing single column of Utf8View/BinaryView values
-///
-/// This specialization is significantly faster than using the more general
-/// purpose `Row`s format
+/// A [`GroupValues`] storing single column of Utf8View/BinaryView values: each text's number
+/// in [`Texts`] is its group's.
 pub struct GroupValuesBytesView {
-    /// Map string/binary values to group index
-    map: ArrowBytesViewMap<usize>,
-    /// The total number of groups so far (used to assign group_index)
-    num_groups: usize,
+    texts: Texts,
+    data_type: DataType,
 }
 
 impl GroupValuesBytesView {
-    pub fn new(output_type: OutputType) -> Self {
+    pub fn new(data_type: DataType) -> Self {
         Self {
-            map: ArrowBytesViewMap::new(output_type),
-            num_groups: 0,
+            texts: Texts::default(),
+            data_type,
         }
     }
 }
 
 impl GroupValues for GroupValuesBytesView {
-    fn intern(
-        &mut self,
-        cols: &[ArrayRef],
-        groups: &mut Vec<usize>,
-    ) -> datafusion_common::Result<()> {
+    fn intern(&mut self, cols: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
         assert_eq!(cols.len(), 1);
-
-        // look up / add entries in the table
-        let arr = &cols[0];
-
-        groups.clear();
-        self.map.insert_if_new(
-            arr,
-            // called for each new group
-            |_value| {
-                // assign new group index on each insert
-                let group_idx = self.num_groups;
-                self.num_groups += 1;
-                group_idx
-            },
-            // called for each group
-            |group_idx| {
-                groups.push(group_idx);
-            },
-        );
-
-        // ensure we assigned a group to for each row
-        assert_eq!(groups.len(), arr.len());
-        Ok(())
+        // (what goes out is said to be of this type, and not looked at again)
+        assert_eq!(cols[0].data_type(), &self.data_type);
+        self.texts.numbers(&cols[0], groups)
     }
 
     fn size(&self) -> usize {
-        self.map.size() + size_of::<Self>()
+        self.texts.size() + size_of::<Self>()
     }
 
     fn is_empty(&self) -> bool {
-        self.num_groups == 0
+        self.len() == 0
     }
 
     fn len(&self) -> usize {
-        self.num_groups
+        self.texts.len()
     }
 
-    fn emit(&mut self, emit_to: EmitTo) -> datafusion_common::Result<Vec<ArrayRef>> {
-        // Reset the map to default, and convert it into a single array
-        let map_contents = self.map.take().into_state();
-
-        let group_values = match emit_to {
-            EmitTo::All => {
-                self.num_groups -= map_contents.len();
-                map_contents
-            }
-            EmitTo::First(n) if n == self.len() => {
-                self.num_groups -= map_contents.len();
-                map_contents
-            }
-            EmitTo::First(n) => {
-                // if we only wanted to take the first n, insert the rest back
-                // into the map we could potentially avoid this reallocation, at
-                // the expense of much more complex code.
-                // see https://github.com/apache/datafusion/issues/9195
-                let emit_group_values = map_contents.slice(0, n);
-                let remaining_group_values =
-                    map_contents.slice(n, map_contents.len() - n);
-
-                self.num_groups = 0;
-                let mut group_indexes = vec![];
-                self.intern(&[remaining_group_values], &mut group_indexes)?;
-
-                // Verify that the group indexes were assigned in the correct order
-                assert_eq!(0, group_indexes[0]);
-
-                emit_group_values
-            }
+    fn emit(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
+        let texts = self.texts.take(&self.data_type);
+        let EmitTo::First(n) = emit_to else {
+            return Ok(vec![texts]);
         };
-
-        Ok(vec![group_values])
+        // the rest get their numbers again, from 0 on
+        let left = texts.slice(n, texts.len() - n);
+        self.texts.numbers(&left, &mut Vec::new())?;
+        Ok(vec![texts.slice(0, n)])
     }
 
     fn clear_shrink(&mut self, _num_rows: usize) {
-        // in theory we could potentially avoid this reallocation and clear the
-        // contents of the maps, but for now we just reset the map from the beginning
-        self.map.take();
+        self.texts = Texts::default();
     }
 }

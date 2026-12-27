@@ -211,6 +211,7 @@ pub mod group_values;
 mod grouped_hash_stream;
 mod grouped_topk_stream;
 mod hash_stream;
+mod met;
 pub mod order;
 mod ordered_final_stream;
 mod ordered_partial_stream;
