@@ -218,3 +218,57 @@ SELECT id, qty FROM rjo ORDER BY id
 
 statement ok
 DROP TABLE rjo, rju, rjs, rjp
+
+statement ok
+CREATE TABLE rjt (id BIGINT PRIMARY KEY, uid BIGINT, qty BIGINT, note TEXT)
+
+statement ok
+CREATE TABLE rjv (id BIGINT, name TEXT, city TEXT)
+
+statement ok
+INSERT INTO rjt VALUES (1, 5, 10, 'a'), (2, 6, 20, 'b'), (3, 6, 30, 'c')
+
+statement ok
+INSERT INTO rjv VALUES (5, 'x', 'same'), (5, 'x', 'same'), (6, 'z', 'one')
+
+# two rows beside one that match it: one is answered
+query TT
+UPDATE rjt SET qty = 0 FROM rjv WHERE rjv.id = rjt.uid AND rjt.id = 1 RETURNING rjt.id, rjv.name
+----
+1 x
+
+query TT
+DELETE FROM rjt USING rjv WHERE rjv.id = rjt.uid AND rjt.id = 1 RETURNING rjt.id, rjv.name
+----
+1 x
+
+# a table's name is its whole row, as it is written
+query TTT
+UPDATE rjt SET qty = qty + 1 FROM rjv v WHERE v.id = rjt.uid AND rjt.id = 2 RETURNING row_to_json(rjt), v.name, row_to_json(v)
+----
+{"id":2,"uid":6,"qty":21,"note":"b"} z {"id":6,"name":"z","city":"one"}
+
+# a name that both have says neither
+statement error 42702
+UPDATE rjt SET qty = 1 FROM rjv WHERE rjv.id = rjt.uid RETURNING id, name
+
+query TTTT
+UPDATE rjt SET note = city FROM rjv WHERE rjv.id = uid AND rjt.id = 3 RETURNING rjt.id, note, city, qty
+----
+3 one one 30
+
+# two conditions of the other table, a function drawn once
+query TT rowsort
+UPDATE rjt SET qty = v.id * 2 FROM rjv v WHERE v.id = rjt.uid AND v.name = 'z' AND v.city = 'one' RETURNING rjt.id, v.id * 2 = rjt.qty AS same
+----
+2 true
+3 true
+
+query TTT
+SELECT id, qty, note FROM rjt ORDER BY id
+----
+2 12 b
+3 12 one
+
+statement ok
+DROP TABLE rjt, rjv

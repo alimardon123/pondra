@@ -460,7 +460,8 @@ zeros.
 - An `UPDATE` that sets a key column moves the row to its new key. The row keeps its `_row_id` and `_created_at`. Two
   rows given one key are refused (`23505`) and nothing changes. The key is checked when the statement is done, so
   `SET id = id + 1` and a swap of two keys work in one statement.
-- `RETURNING` shows another table's columns (`FROM`) for a table with a key, and where `SET` doesn't change the key.
+- `RETURNING` shows another table's columns (`FROM`) for a table with a key, where `SET` doesn't change the key, and
+  for up to 10,000 changed rows.
   Otherwise it is refused (`0A000`): return the changed table's own columns, `RETURNING stock.*`.
 - A change is one commit made from one snapshot. Two changes to the same rows, from different nodes at once, don't
   lose either.

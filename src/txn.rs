@@ -683,16 +683,14 @@ struct Aside {
     tables: Vec<(String, Option<Changes>, Option<ByKey>)>,
     before: BTreeMap<String, Changes>,
     own: Vec<Pointed>,
+    over: tokio::sync::watch::Sender<()>, // (gone with this: what waits for the rows to be back, `all_there`)
 }
 
 impl Aside {
-    /// Puts away what `t` has kept since `began`.
-    fn of(t: &mut Txn, began: &Began) -> Result<Aside> {
-        let wrote: Vec<String> = t.tables.iter().filter(|(n, c)| !began.tables.get(*n).is_some_and(|was| was.same(c))).map(|(n, _)| n.clone()).collect();
-        // (the keys first: what fails here has changed nothing)
-        let keys = wrote.iter().map(|n| t.by_key.get(n).map(|by| ByKey::of(&by.key, began.tables.get(n))).transpose()).collect::<Result<Vec<_>>>()?;
-        let mut aside = Aside { tables: vec![], before: BTreeMap::new(), own: std::mem::replace(&mut t.kept.own, began.own.clone()) };
-        for (name, key) in wrote.into_iter().zip(keys) {
+    /// Puts away what `t` has kept of the tables of `keys` since `began`: each with the keys of the rows it had then.
+    fn of(t: &mut Txn, began: &Began, keys: Vec<(String, Option<ByKey>)>) -> Aside {
+        let mut aside = Aside { tables: vec![], before: BTreeMap::new(), own: std::mem::replace(&mut t.kept.own, began.own.clone()), over: tokio::sync::watch::channel(()).0 };
+        for (name, key) in keys {
             let was = began.tables.get(&name).cloned();
             let now = match &was {
                 Some(was) => t.tables.insert(name.clone(), was.clone()),
@@ -700,12 +698,12 @@ impl Aside {
             };
             let by = match key {
                 Some(key) => t.by_key.insert(name.clone(), key),
-                None => None,
+                None => t.by_key.remove(&name),
             };
             aside.before.extend(was.map(|was| (name.clone(), was)));
             aside.tables.push((name, now, by));
         }
-        Ok(aside)
+        aside
     }
 
     /// Puts them back. What another statement of the transaction kept meanwhile (one sent beside this one, in progress before: `next` lets
@@ -716,6 +714,7 @@ impl Aside {
             if !match (&there, self.before.get(&name)) { (Some(a), Some(b)) => a.same(b), (a, b) => a.is_none() && b.is_none() } {
                 t.failed.get_or_insert_with(|| format!("two of its statements at once wrote {name}"));
             }
+            t.by_key.remove(&name);
             t.tables.extend(now.map(|c| (name.clone(), c)));
             t.by_key.extend(by.map(|by| (name, by)));
         }
@@ -726,12 +725,18 @@ impl Aside {
 /// What the session's open transaction keeps now, for the parts of the statement that begins (`reading_as`). None: none is open.
 pub(crate) fn as_began() -> Option<Began> { with_txn(|t| Began { id: t.id.clone(), tables: t.tables.clone(), own: t.kept.own.clone() }) }
 
+/// The tables whose rows the transaction `t` has kept or let go of since `began`.
+fn changed_of<'a>(t: &'a Txn, began: &'a Began) -> impl Iterator<Item = &'a String> { t.tables.iter().filter(|(n, c)| !began.tables.get(*n).is_some_and(|was| was.same(c))).map(|(n, _)| n) }
+
+/// The tables that the statement which began at `began` has changed so far, by name or by what follows a FOREIGN KEY.
+pub(crate) fn changed_since(began: &Began) -> Vec<String> { with_txn(|t| changed_of(t, began).cloned().collect()).unwrap_or_default() }
+
 /// Runs `read`, a part that only reads of the statement that began at `began`, over the data as it was then: what the statement's parts
 /// wrote since is out of the transaction's sight until it ends, dropped midway too. So whatever way it is read (a plan, a key looked up,
-/// a table of the transaction's own), it reads as it would have before them.
+/// a table of the transaction's own), it reads as it would have before them. An error where the transaction ended meanwhile.
 pub(crate) async fn reading_as<F: Future>(began: &Began, read: F) -> Result<F::Output> {
     /// The session's transaction, whose rows go back as this is dropped.
-    struct Back<'a>(crate::temp::Named, &'a str);
+    struct Back<'a>(&'a crate::temp::Named, &'a str);
     impl Drop for Back<'_> {
         fn drop(&mut self) {
             at_in(&self.0.at, &self.0.name, |t| {
@@ -742,16 +747,36 @@ pub(crate) async fn reading_as<F: Future>(began: &Began, read: F) -> Result<F::O
         }
     }
     let here = crate::temp::here().context(NO_SESSION)?;
-    at_in(&here.at, &here.name, |t| {
-        still(t, &began.id)?;
-        if t.aside.is_some() {
-            return Err(at_a_time());
+    let now = |f: &mut dyn FnMut(&mut Txn)| at_in(&here.at, &here.name, |t| still(t, &began.id).map(|()| f(t))).unwrap_or_else(|| Err(ended_since()));
+    let back = loop {
+        all_there(&here.at, &here.name).await; // (another statement of the session may have a part that reads)
+        let mut wrote: Vec<(String, Option<Vec<String>>)> = vec![];
+        now(&mut |t| wrote = changed_of(t, began).map(|n| (n.clone(), t.by_key.get(n).map(|by| by.key.clone()))).collect())?;
+        // (worked out with no session waiting for it: as many rows as the transaction had kept)
+        let keys = wrote.into_iter().map(|(n, key)| Ok((n.clone(), key.map(|key| ByKey::of(&key, began.tables.get(&n))).transpose()?))).collect::<Result<Vec<_>>>()?;
+        let (mut keys, mut put) = (Some(keys), false);
+        now(&mut |t| {
+            put = t.aside.is_none() && changed_of(t, began).eq(keys.iter().flatten().map(|(n, _)| n));
+            if put {
+                t.aside = Some(Aside::of(t, began, keys.take().unwrap_or_default()));
+            }
+        })?;
+        if put {
+            break Back(&here, &began.id);
         }
-        t.aside = Some(Aside::of(t, began)?);
-        Ok(())
-    }).unwrap_or_else(|| Err(ended_since()))?;
-    let _back = Back(here, &began.id);
-    Ok(read.await)
+    };
+    let out = read.await;
+    drop(back);
+    now(&mut |_| ())?;
+    Ok(out)
+}
+
+/// Waits while a part of a statement of session `s` reads what was there before it (`reading_as`): its transaction isn't all there till then,
+/// so no other statement of the session, nor its COMMIT, goes on beside it.
+async fn all_there(at: &crate::temp::Sessions, s: &str) {
+    while let Some(mut over) = at_in(at, s, |t| t.aside.as_ref().map(|a| a.over.subscribe())).flatten() {
+        let _ = over.changed().await; // (an error: it is over)
+    }
 }
 
 /// Runs `write`, a part of the statement that began at `began` which changes rows of a table that a part before it wrote: other rows
@@ -764,16 +789,14 @@ pub(crate) fn beside<F: Future>(began: &Arc<Began>, write: F) -> impl Future<Out
 fn unwritten(table: &str, old: &[RecordBatch]) -> Result<()> {
     let Ok(began) = BESIDE.try_with(Arc::clone) else { return Ok(()) };
     let ids = |b: &RecordBatch| b.column_by_name(crate::text::ROW_ID).map(|c| c.as_primitive::<Int64Type>().iter().flatten().collect::<Vec<_>>()).unwrap_or_default();
-    let was = began.tables.get(table).map(|c| c.new.as_slice()).unwrap_or_default();
-    let wrote: HashSet<i64> = with_txn(|t| t.tables.get(table).map(|c| c.new.iter().filter(|b| !was.iter().any(|w| same_rows(b, w))).flat_map(ids).collect())).flatten().unwrap_or_default();
+    let was = began.tables.get(table).map_or(0, |c| c.new.len());
+    // (rows are kept behind those there, which stay in their places: `add_rows`, `drop_rows`)
+    let wrote: HashSet<i64> = with_txn(|t| t.tables.get(table).map(|c| c.new.iter().skip(was).flat_map(ids).collect())).flatten().unwrap_or_default();
     match old.iter().flat_map(ids).any(|id| wrote.contains(&id)) {
         true => Err(crate::codes::coded("0A000", format!("two parts of the statement change one row of {table}: each would see it as it was before the statement; change it in two statements"))),
         false => Ok(()),
     }
 }
-
-/// A statement of a transaction that came while a part of another reads (`Aside`).
-fn at_a_time() -> anyhow::Error { crate::codes::coded("55006", "another statement of this transaction is in progress: send this one once that has answered") }
 
 /// The DDL a transaction keeps until COMMIT (step 10: `kept_ddl`, `index_kept`), as one: a savepoint takes it whole and ROLLBACK
 /// TO puts it back whole (`Mark`), its end forgets it, and what runs at once leaves it and every savepoint's (`Txn::ran`). So a
@@ -3277,6 +3300,7 @@ pub async fn protocol(app: &crate::app::App, word: &str) -> Result<(&'static str
 /// The transaction word `word` for session `s` (`command`, `protocol`): an idle end first, then the word.
 async fn word_in(app: &crate::app::App, s: &str, word: &str, sql: &str, job: Option<&str>) -> Result<(&'static str, Option<String>)> {
     let at = crate::temp::here().context(NO_SESSION)?.at; // (the request's node's sessions: its transactions)
+    all_there(&at, s).await;
     // (an idle end: a COMMIT must not say its writes landed; a transaction word ends the refusal)
     let implicit = block().is_some_and(|b| b.open.load(Ordering::SeqCst)); // (a transaction the statements sent with it began, which is none to it)
     if let Some(idle) = ended(s) {
@@ -4008,21 +4032,20 @@ fn at_work(t: &Txn, talking: bool) -> bool { t.state == State::Open && quiet_for
 /// Before each statement, at each door (ADR-067 §1, §2): the gate (`gate`). The statement runs while the guard it returns
 /// lives: a transaction with a statement in progress isn't idle, even while that statement waits for a lock.
 pub async fn next(app: &crate::app::App, sql: &str) -> Result<Busy> {
-    let (mut begun, mut free) = (false, true);
+    let mut begun = false;
     let of = crate::temp::here().and_then(|n| {
         let leader = leader_of(app);
         let id = at_in(&n.at, &n.name, |t| {
             t.busy += 1;
             t.leader = leader;
             begun = t.implicit.is_none();
-            free = t.aside.is_none();
             t.id.clone()
         })?;
         Some((n.at, n.name, id))
     });
     let mut busy = Busy { of, begun, left: false };
-    if !free {
-        return Err(at_a_time());
+    if let Some((at, name, _)) = &busy.of {
+        all_there(at, name).await;
     }
     gate(&app.lake, sql)?;
     busy.left = true; // (from here until it is `done`)
@@ -6059,9 +6082,9 @@ pub async fn locked_read(app: &crate::app::App, sql: &str, who: &crate::routines
     for stmt in &stmts {
         let Some(q) = lock_clause(stmt)? else { continue };
         if let Some(open) = with_txn(|t| (t.level, t.read_only, t.snapshot)) {
-            return lock_select(app, open, q, who).await.map(Some);
+            return lock_select(app, open, q, crate::rights::Action::Lock, who).await.map(Some);
         }
-        let alone = || lock_select(app, (Level::Committed, default_read_only(), app.lake.visible()), q, who);
+        let alone = || lock_select(app, (Level::Committed, default_read_only(), app.lake.visible()), q, crate::rights::Action::Lock, who);
         return match Box::pin(as_one(app, None, false, alone)).await {
             Err(e) if crate::codes::of(&e) == "0A000" && !q.locks.iter().any(skips) => Ok(None),
             rows => Ok(Some(rows?.unwrap_or_default())), // (no job names it, so it is no duplicate)
@@ -6071,12 +6094,12 @@ pub async fn locked_read(app: &crate::app::App, sql: &str, who: &crate::routines
 }
 
 /// The rows of `sql`, a part of a statement that locks them (`with_writes::steps`), in the transaction it runs in: locked as
-/// those of a locking read are.
-pub(crate) async fn locked_part(app: &crate::app::App, sql: &str, who: &crate::routines::Who) -> Result<Vec<RecordBatch>> {
+/// those of a locking read are, by one who may do `to` to them.
+pub(crate) async fn locked_part(app: &crate::app::App, sql: &str, to: crate::rights::Action, who: &crate::routines::Who) -> Result<Vec<RecordBatch>> {
     let Some(Statement::Query(q)) = crate::pg_types::one(sql) else { bail!("a part that locks rows is no query: {sql}") };
     // (a statement's own transaction is as the session's next one would be: `locked_read`)
     let open = with_txn(|t| (t.level, t.read_only || t.alone && default_read_only(), t.snapshot)).context(NO_SESSION)?;
-    lock_select(app, open, &q, who).await
+    lock_select(app, open, &q, to, who).await
 }
 
 /// Is it a lock that passes over the rows others hold?
@@ -6103,7 +6126,7 @@ fn lock_clause(stmt: &Statement) -> Result<Option<&Query>> {
 
 /// One locking read in the transaction (`locked_read`): its rows are locked (waited for as `lock_timeout` says; at once with
 /// NOWAIT) and returned as they are under the locks. The answer's rows are the last run's, without the key columns.
-async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool, u64), q: &Query, who: &crate::routines::Who) -> Result<Vec<RecordBatch>> {
+async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool, u64), q: &Query, to: crate::rights::Action, who: &crate::routines::Who) -> Result<Vec<RecordBatch>> {
     let scope = &who.scope;
     let lake = &app.lake;
     let lock = q.locks.first().context("a locking read has a lock clause")?;
@@ -6329,7 +6352,7 @@ impl Locking {
             return Err(crate::codes::coded("0A000", format!("{name} is a merge table: its rows add up as they're read, so there is no row to lock")));
         }
         ensure!(stored.ids, crate::codes::coded("0A000", format!("{name} holds rows from before row ids (made before Pondra 0.19): copy it once and change the copy")));
-        crate::rights::may(&who.asker(), crate::rights::Action::Lock, crate::rights::Object::Table(&name))?; // (the right to UPDATE it: Postgres asks that of FOR UPDATE)
+        crate::rights::may(&who.asker(), to, crate::rights::Object::Table(&name))?; // (the right to UPDATE it: Postgres asks that of FOR UPDATE)
         let meta = stored.logical_ref();
         let append = meta.key.is_empty();
         if append && !columns.is_empty() {
@@ -6560,7 +6583,7 @@ fn without_keys(schema: &Schema, batches: &[RecordBatch], n: usize) -> Result<Ve
 }
 
 pub(crate) fn too_many(table: &str) -> anyhow::Error {
-    crate::codes::coded("0A000", format!("FOR UPDATE over more than {LOCK_MAX} rows of {table} isn't taken here: narrow its WHERE"))
+    crate::codes::coded("0A000", format!("more than {LOCK_MAX} rows of {table} can't be locked by one statement: narrow its WHERE"))
 }
 
 // ---------------------------------------------------------------- the commit (the leader)

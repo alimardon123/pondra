@@ -26,9 +26,10 @@ use std::sync::Arc;
 const BESIDE: &str = "pondra_beside";
 const WROTE: &str = "pondra_wrote";
 
-/// The WITH that answers it, and what its columns are called.
+/// The WITH that answers it, what it does to the rows it locks first, and what its columns are called.
 pub(crate) struct Joined {
     with: String,
+    to: crate::rights::Action,
     headings: Arc<Vec<String>>,
 }
 
@@ -38,7 +39,8 @@ impl Joined {
 
     /// Runs it: its rows, one a row written.
     pub(crate) async fn run(self, app: &App, who: crate::routines::Who, job: Option<String>) -> Result<RecordBatch> {
-        let with = crate::with_writes::of(&self.with).context("a WITH that writes")??;
+        let mut with = crate::with_writes::of(&self.with).context("a WITH that writes")??;
+        with.locks_to = self.to;
         let run = crate::with_writes::run(app, &with, who, job);
         let answer = match super::promise() {
             // (its client was told these names, not the WITH's)
@@ -86,13 +88,16 @@ pub(crate) async fn of(app: &App, r: &Returning, scope: &crate::rights::Scope) -
         return Err(refused("isn't answered where the key is set"));
     }
     let all = std::iter::once(crate::text::print(&table)).chain(from.iter().map(crate::text::print)).collect::<Vec<_>>().join(", ");
-    let mut read = Read { own: &r.names, columns: &columns, theirs: &theirs, item: true, inner: vec![], beside: vec![] };
+    // (what the tables beside it call their columns: a bare name that both have says neither)
+    let beside = crate::with_writes::planned(app, &format!("SELECT * FROM {all}"), scope).await?;
+    let both: Vec<&String> = beside.fields().iter().skip(columns.len()).map(|f| f.name()).filter(|n| columns.contains(n)).collect();
+    let mut read = Read { own: &r.names, columns: &columns, theirs: &theirs, both: &both, item: true, inner: vec![], lambdas: vec![], twice: None, beside: vec![] };
 
     // The items: each column of a `*` by itself, and what each is called.
     let (mut items, mut headings) = (vec![], vec![]);
     for item in &r.items {
         let stars = match item {
-            SelectItem::Wildcard(o) if o.to_string().trim().is_empty() && !from.iter().any(merges) => {
+            SelectItem::Wildcard(o) if o.to_string().trim().is_empty() && !from.iter().any(|t| merges(t) || unnamed(t)) => {
                 let mut stars = vec![format!("{own}.*")];
                 stars.extend(theirs.iter().filter(|q| q.len() == 1).map(|q| format!("{}.*", Ident::with_quote('"', &q[0]))));
                 stars
@@ -127,6 +132,9 @@ pub(crate) async fn of(app: &App, r: &Returning, scope: &crate::rights::Scope) -
             let _ = crate::walk::visit_mut(&mut a.value, &mut read);
         }
     }
+    if let Some(name) = read.twice {
+        return Err(crate::codes::coded("42702", format!("column reference \"{name}\" is ambiguous")));
+    }
     let on = |table: &str| key.iter().enumerate().map(|(i, k)| format!("{table}.{} = {BESIDE}.pondra_k{i}", Ident::with_quote('"', k))).collect::<Vec<_>>().join(" AND ");
     let by_key = Some(expr(&on(&own.to_string()))?);
     let beside = vec![TableWithJoins { relation: factor(BESIDE)?, joins: vec![] }];
@@ -139,16 +147,14 @@ pub(crate) async fn of(app: &App, r: &Returning, scope: &crate::rights::Scope) -
         .chain(read.beside.iter().enumerate().map(|(i, e)| format!("{} AS pondra_x{i}", crate::text::print(e)))).collect();
     let filter = filter.map(|f| format!(" WHERE {}", crate::text::print(&f))).unwrap_or_default();
     let items: Vec<String> = items.iter().enumerate().map(|(i, e)| format!("{} AS c{i}", crate::text::print(e))).collect();
-    // (a row removed answers once, whatever number of rows beside it matched; one changed by two is refused, 21000)
-    let once = match &stmt {
-        Statement::Delete(_) => format!("DISTINCT ON ({}) ", key.iter().map(|k| format!("{WROTE}.{}", Ident::with_quote('"', k))).collect::<Vec<_>>().join(", ")),
-        _ => String::new(),
-    };
+    // (a row written answers once, whatever number of rows beside it matched: beside one of them, as in Postgres. A SET that reads two is refused, 21000)
+    let once = key.iter().map(|k| format!("{WROTE}.{}", Ident::with_quote('"', k))).collect::<Vec<_>>().join(", ");
     let with = format!(
-        "WITH {BESIDE} AS (SELECT {} FROM {all}{filter} FOR UPDATE OF {own}), {WROTE} AS ({} RETURNING {own}.*) SELECT {once}{} FROM {WROTE} JOIN {BESIDE} ON {}",
+        "WITH {BESIDE} AS (SELECT {} FROM {all}{filter} FOR UPDATE OF {own}), {WROTE} AS ({} RETURNING {own}.*) SELECT DISTINCT ON ({once}) {} FROM {WROTE} JOIN {BESIDE} ON {}",
         kept.join(", "), crate::text::sql(&stmt), items.join(", "), on(WROTE)
     );
-    Ok(Some(Joined { with, headings: Arc::new(headings) }))
+    let to = if matches!(stmt, Statement::Delete(_)) { crate::rights::Action::Delete } else { crate::rights::Action::Update };
+    Ok(Some(Joined { with, to, headings: Arc::new(headings) }))
 }
 
 /// The table an UPDATE or DELETE writes, those it reads beside it, and its WHERE. None: it has none beside it, or says more than this module
@@ -190,9 +196,18 @@ fn called(t: &TableFactor) -> Vec<Vec<String>> {
             let parts: Vec<String> = object(name).split('.').map(String::from).collect();
             (0..parts.len()).rev().map(|i| parts[i..].to_vec()).collect()
         }
+        TableFactor::NestedJoin { alias: Some(a), .. } => vec![vec![ident(&a.name)]],
         TableFactor::NestedJoin { table_with_joins, alias: None } => tables(table_with_joins),
         _ => vec![],
     }
+}
+
+/// Has one of its tables no name, so that nothing can ask for its columns?
+fn unnamed(from: &TableWithJoins) -> bool {
+    std::iter::once(&from.relation).chain(from.joins.iter().map(|j| &j.relation)).any(|t| match t {
+        TableFactor::NestedJoin { table_with_joins, alias: None } => unnamed(table_with_joins),
+        t => called(t).is_empty(),
+    })
 }
 
 /// Does a join of it show a column of both tables once (`USING`, NATURAL)?
@@ -206,7 +221,7 @@ fn merges(from: &TableWithJoins) -> bool {
 
 /// Do the items show a column of the tables beside the written one?
 fn shows(items: &[SelectItem], own: &[Vec<String>], columns: &[String], theirs: &[Vec<String>]) -> bool {
-    let mut read = Read { own, columns, theirs, item: false, inner: vec![], beside: vec![] };
+    let mut read = Read { own, columns, theirs, both: &[], item: false, inner: vec![], lambdas: vec![], twice: None, beside: vec![] };
     items.iter().any(|item| match item {
         SelectItem::Wildcard(_) => true,
         SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) => theirs.contains(&object(n).split('.').map(String::from).collect::<Vec<_>>()),
@@ -248,10 +263,16 @@ struct Read<'a> {
     columns: &'a [String],
     /// What the tables beside it may be called.
     theirs: &'a [Vec<String>],
+    /// The columns that both have.
+    both: &'a [&'a String],
     /// Is it a RETURNING's item, which reads the written table's own columns from the rows written? (A SET reads the table.)
     item: bool,
     /// What the FROM of each subquery around calls its tables, which mean those there.
     inner: Vec<Vec<Vec<String>>>,
+    /// The parameters of each lambda around, which mean those there.
+    lambdas: Vec<Vec<String>>,
+    /// A bare name of a column that both have.
+    twice: Option<String>,
     beside: Vec<Expr>,
 }
 
@@ -297,7 +318,17 @@ impl VisitorMut for Read<'_> {
         ControlFlow::Continue(())
     }
 
+    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+        if matches!(e, Expr::Lambda(_)) {
+            self.lambdas.pop();
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+        if let Expr::Lambda(l) = e {
+            self.lambdas.push(l.params.iter().map(|p| ident(&p.name)).collect());
+        }
         let wrote = |rest: &[Ident]| Expr::CompoundIdentifier(std::iter::once(Ident::new(WROTE)).chain(rest.iter().cloned()).collect());
         let read = match &*e {
             Expr::CompoundIdentifier(parts) if self.inner.iter().any(|names| led(names, parts).is_some()) => None,
@@ -305,9 +336,16 @@ impl VisitorMut for Read<'_> {
             Expr::CompoundIdentifier(parts) if led(self.theirs, parts).is_some() => Some(self.kept(&e.clone())),
             Expr::CompoundIdentifier(parts) => led(self.own, parts).filter(|_| self.item).map(|n| wrote(&parts[n..])),
             // (in a subquery, a bare name is its own tables' first; `SET n = DEFAULT` names no column)
-            Expr::Identifier(i) if self.inner.is_empty() && !(i.quote_style.is_none() && i.value.eq_ignore_ascii_case("default")) => match self.columns.contains(&ident(i)) {
-                true => self.item.then(|| wrote(std::slice::from_ref(i))),
-                false => Some(self.kept(&e.clone())),
+            Expr::Identifier(i) if !self.inner.is_empty() || i.quote_style.is_none() && i.value.eq_ignore_ascii_case("default") => None,
+            Expr::Identifier(i) => match ident(i) {
+                name if self.lambdas.iter().any(|l| l.contains(&name)) => None,
+                name if self.columns.contains(&name) => {
+                    self.twice = self.twice.take().or(self.both.contains(&&name).then_some(name));
+                    self.item.then(|| wrote(std::slice::from_ref(i)))
+                }
+                // (the table's own name: its whole row)
+                name if self.own.iter().any(|n| *n == [name.as_str()]) && !self.theirs.iter().any(|n| *n == [name.as_str()]) => self.item.then(|| Expr::Identifier(Ident::new(WROTE))),
+                _ => Some(self.kept(&e.clone())),
             },
             _ => None,
         };

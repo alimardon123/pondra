@@ -237,3 +237,78 @@ query TT
 WITH p AS (INSERT INTO wpar VALUES (5) RETURNING id) INSERT INTO wkid SELECT 50, id FROM p WHERE NOT EXISTS (SELECT 1 FROM wpar WHERE id = 5) RETURNING *
 ----
 50 5
+
+statement ok
+CREATE TABLE wdep (id INT PRIMARY KEY, n INT)
+
+statement ok
+CREATE TABLE wsub (id INT PRIMARY KEY, dep INT REFERENCES wdep (id) ON DELETE CASCADE)
+
+statement ok
+CREATE TABLE wout (id INT, n INT, why TEXT)
+
+statement ok
+INSERT INTO wdep VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+INSERT INTO wsub VALUES (11, 1), (12, 1), (21, 2)
+
+# a write with a WITH of its own
+query T
+WITH d AS (DELETE FROM wdep WHERE id = 3 RETURNING *), i AS (WITH x AS (SELECT * FROM wdep) INSERT INTO wout SELECT id, n, 'all' FROM x RETURNING *) SELECT count(*) FROM i
+----
+3
+
+# what goes with a row by a FOREIGN KEY is there too
+statement ok
+WITH d AS (DELETE FROM wdep WHERE id = 1 RETURNING id) INSERT INTO wout SELECT id, dep, 'kid' FROM wsub
+
+query T
+WITH d AS (DELETE FROM wdep WHERE id = 2 RETURNING id) SELECT count(*) FROM wsub
+----
+1
+
+query TTT
+SELECT id, n, why FROM wout ORDER BY why, id
+----
+1 10 all
+2 20 all
+3 30 all
+11 1 kid
+12 1 kid
+21 2 kid
+
+query T
+SELECT count(*) FROM wsub
+----
+0
+
+# rows of the transaction's own, each changed by a part
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO wdep VALUES (5, 100), (6, 100)
+
+query T
+WITH a AS (UPDATE wdep SET n = n - 50 WHERE id = 5 RETURNING n) UPDATE wdep SET n = n + 50 WHERE id = 6 RETURNING n
+----
+150
+
+query TT
+SELECT id, n FROM wdep ORDER BY id
+----
+5 50
+6 150
+
+statement ok
+COMMIT
+
+# two columns of one name
+query TT
+WITH u AS (UPDATE wdep SET n = 0 WHERE id = 5 RETURNING id) INSERT INTO wout (id, n) SELECT a.id, b.id FROM wdep a JOIN wdep b ON a.id = b.id WHERE a.n = 50 RETURNING id, n
+----
+5 5
+
+statement ok
+DROP TABLE wout, wsub, wdep

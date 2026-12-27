@@ -300,7 +300,8 @@ reads them:
 ### Get a row, or create it
 
 The `INSERT` adds the name if it isn't there, and the query after it reads the table as it was before the
-statement. One of the two always answers, so the statement gives the row's id either way.
+statement. So the statement gives the row's id either way. (If another session adds the name at the same moment, neither
+answers: send the statement again.)
 
 **When to use it:** look up a tag, a user or a device by its name, and create it the first time it's seen.
 
