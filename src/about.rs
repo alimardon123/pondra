@@ -1110,7 +1110,7 @@ fn inline_in(keys: &[&Key], view: &str, q: &mut ast::Query) -> Result<Vec<Change
         for item in &mut s.projection {
             let ast::SelectItem::ExprWithAlias { alias, .. } = item else { continue };
             let Some((value, said)) = alias.value.split_once(INLINE).map(|(v, s)| (v.to_string(), s.to_string())) else { continue };
-            let said: Said = serde_json::from_str(&said).context("what an output says")?;
+            let said: Said = crate::from_json::read(&said).context("what an output says")?;
             let mut c = Change { on: On::View, name: view.to_string(), column: Some(said.column), ..Default::default() };
             for (key, value) in options(&said.list)? {
                 let k = key_named(keys, &key, &c)?;
@@ -1141,7 +1141,7 @@ pub(crate) const OPTION: &str = "about";
 /// The inline meaning a materialized view's options carry, taken out of them so its own options never see it.
 pub(crate) fn taken(options: &mut std::collections::BTreeMap<String, String>) -> Result<Vec<Change>> {
     let Some(text) = options.remove(OPTION) else { return Ok(vec![]) };
-    serde_json::from_str(&text).context("what a view's outputs say")
+    crate::from_json::read(&text).context("what a view's outputs say")
 }
 
 /// What a materialized view's statement says beside how it is kept, taken out of its options: its facts (`facts::taken`)
