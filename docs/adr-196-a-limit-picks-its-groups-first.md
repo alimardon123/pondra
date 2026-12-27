@@ -1,0 +1,38 @@
+# ADR-196: a LIMIT picks its groups first
+
+**Date:** 2026-12-27 · **Status:** accepted, built · **Builds on:** ADR-149 (rows told apart by any key)
+
+## Context
+
+`SELECT user_id, phrase, count(*) FROM hits GROUP BY user_id, phrase LIMIT 10` has no ORDER BY, so any ten groups answer it. It is what
+someone types to see what a grouping looks like, and what a tool sends that puts a LIMIT behind every query. DataFusion made all the
+groups, @@GROUPS million of them out of 4 million rows, and gave the first ten: @@BEFORE ms.
+
+A grouping can't stop early: a group's last row may be the table's last. But it needn't hold any group but the ten.
+
+## Decision
+
+Where a LIMIT (with its OFFSET, 1,024 groups at most) stands right above a GROUP BY, `any_groups::AnyGroups` puts a step below the grouping's
+first one, `AnyGroupsExec`:
+
+1. **The groups are picked from the first batch any partition reads**, and are the same for every partition: the `n` its rows met last. The
+   ones met first are the ones with the most rows (the empty phrase), and their rows are what the grouping would have to read.
+2. **Every row of a picked group goes up, and no other row.** So each aggregate is whole, whatever it is, and the grouping holds `n` groups. A
+   row is told to be none of them by a glance at one column mostly (`RowKeys`, ADR-149), and a key is compared, not only its hash.
+3. **Where the groups are few, all rows go up as before.** The first batch tells: it has fewer than `n` groups, or theirs are more than an eighth
+   of its rows. That look at one batch is all it costs then.
+
+It is left alone where the planner expects fewer than 131,072 rows or eight groups for each one picked; for a key that isn't told apart by its
+bytes (a float's -0.0, jsonb); with a HAVING, a ROLLUP, or rows that come in the groups' order, which stop by themselves.
+
+One node's plan alone. Over a spread query's slices each node would pick its own groups, and the counts would be of some rows: the rule leaves
+those plans, and `spmd::spread` refuses the step by name.
+
+## What it gives
+
+@@TABLE
+
+## What it costs
+
+A key whose rows come late (`LIMIT 1` over a table in the order of its tenants' coming, where the tenant met last in the first batch has most of the
+rows after it) has each row looked up and then grouped: @@WORST.

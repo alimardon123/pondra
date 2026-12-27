@@ -9,8 +9,8 @@
 //! Where that batch has fewer than `n` groups, or theirs are more than one row in `SHARE` of it, the groups are few: looking
 //! each row up would cost what the grouping does, so every row goes up as before, and all it cost is the one look.
 //!
-//! One node's plan alone: over a spread query's slices each node would pick its own (`optimize::spread`; and `spmd::spread` knows
-//! no `AnyGroupsExec`). A key a row isn't told apart by at its bytes (a float, jsonb: `row_keys::tells_apart`) stays as it was.
+//! One node's plan alone: over a spread query's slices each node would pick its own (`optimize::spread`; and `spmd::spread` refuses
+//! an `AnyGroupsExec`). A key a row isn't told apart by at its bytes (a float, jsonb: `row_keys::tells_apart`) stays as it was.
 use crate::optimize::{any_exec, execs_down, expected, PhysicalLooks};
 use crate::row_keys::{met_by, tells_apart, RowKeys};
 use datafusion::arrow::array::{ArrayRef, BooleanArray, RecordBatch};
@@ -39,7 +39,7 @@ const MOST: usize = 1024;
 /// The rows from which on it pays, by the planner's estimate: fewer are grouped in the time a look takes.
 const ROWS: usize = 1 << 17;
 /// The groups there must be for each one picked, by the planner's estimate; and the rows of the first batch for each of a picked group.
-const SHARE: usize = 16;
+const SHARE: usize = 8;
 
 /// Picks the groups a LIMIT gives before they are made (the module's doc). After the rules that place the grouping's steps.
 #[derive(Debug)]
@@ -78,7 +78,8 @@ fn limit(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
 
 /// The one step under `plan` that gives a row for each of its rows, or takes what a grouping's first step made to its second.
 fn next(plan: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionPlan>> {
-    let through = matches!(plan.name(), "GlobalLimitExec" | "LocalLimitExec" | "CoalescePartitionsExec" | "ProjectionExec" | "CooperativeExec" | "RepartitionExec");
+    // (no GlobalLimitExec: one that skips rows needs more groups than the LIMIT above it, and is asked by itself)
+    let through = matches!(plan.name(), "LocalLimitExec" | "CoalescePartitionsExec" | "ProjectionExec" | "CooperativeExec" | "RepartitionExec");
     if through { plan.children().first().copied() } else { None }
 }
 
