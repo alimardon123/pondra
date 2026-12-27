@@ -15,7 +15,7 @@ const THEIR_BUG: &str = "\nThis issue was likely caused by a bug in DataFusion's
 /// `said`, an error's words, with the planner's of types that don't go together put in Postgres's, and everything else as it is.
 pub fn told(said: String) -> String {
     let said = if said.contains(THEIR_BUG) { said.replace(THEIR_BUG, "") } else { said };
-    let said = written(said);
+    let said = written(if said.contains("Schema error: ") { said.replace("Schema error: ", "") } else { said }); // (a label that says nothing)
     match function(&said).or_else(|| operator(&said)).or_else(|| matched(&said)).or_else(|| value(&said)).or_else(|| other(&said)) {
         Some(told) => told,
         None => said,
@@ -79,7 +79,7 @@ fn unlike(all: &[String]) -> Option<(&String, &String)> {
 /// The words before `phrase` in `said`, without DataFusion's or Arrow's label of the error, and those after it.
 fn around<'a>(said: &'a str, phrase: &str) -> Option<(&'a str, &'a str)> {
     let (before, after) = said.split_once(phrase)?;
-    let label = ["Internal error: ", "Cast error: ", "Schema error: ", "Invalid argument error: "].iter().find_map(|l| before.strip_suffix(l));
+    let label = ["Internal error: ", "Cast error: ", "Invalid argument error: "].iter().find_map(|l| before.strip_suffix(l));
     Some((label.unwrap_or(before), after))
 }
 
@@ -238,6 +238,9 @@ fn other(said: &str) -> Option<String> {
     if let Some((before, after)) = around(said, "This feature is not implemented: Unsupported SQL type ") {
         return Some(format!("{before}type \"{}\" does not exist", after.to_lowercase()));
     }
+    if let Some((before, after)) = around(said, "This feature is not implemented: Unsupported SQL statement: ") {
+        return Some(format!("{before}this statement is not supported: {after}"));
+    }
     if let Some((before, after)) = around(said, "Schema contains duplicate unqualified field name ") {
         return Some(format!("{before}column {after} is given more than once"));
     }
@@ -278,7 +281,7 @@ fn other(said: &str) -> Option<String> {
     if said.contains(" to grouping function is not in grouping columns") {
         return Some("arguments to GROUPING must be grouping expressions of the associated query level".into());
     }
-    let cast = ["This feature is not implemented: Unsupported CAST from ", "This feature is not implemented: Unsupported TRY_CAST from "];
+    let cast = ["This feature is not implemented: Unsupported CAST from ", "This feature is not implemented: Unsupported TRY_CAST from ", "Casting from "];
     if let Some((before, after)) = cast.iter().find_map(|p| around(said, p)) {
         let (a, rest) = typed(after)?;
         return Some(format!("{before}cannot cast type {a} to {}", typed(rest.strip_prefix(" to ")?)?.0));
@@ -387,6 +390,9 @@ mod tests {
             ("Invalid argument error: 1000.50 is too large to store in a Decimal128 of precision 4. Max is 99.99", "numeric field overflow: 1000.50 has more digits than a DECIMAL of 4 holds, whose greatest is 99.99", "22003"),
             ("Invalid argument error: -1000.50 is too small to store in a Decimal128 of precision 4. Min is -99.99", "numeric field overflow: -1000.50 has more digits than a DECIMAL of 4 holds, whose least is -99.99", "22003"),
             // (names, and what goes where)
+            ("Cast error: Casting from Utf8 to Struct(\"x\": Int32, \"y\": Utf8View) not supported", "cannot cast type text to struct(x integer, y text)", "42846"),
+            ("z DEFAULT nope: Schema error: No field named nope.", "z DEFAULT nope: No field named nope.", "42703"),
+            ("This feature is not implemented: Unsupported SQL statement: KILL 5", "this statement is not supported: KILL 5", "0A000"),
             ("Cast error: Cannot cast LIST to non-list data type Int64", "cannot cast a list to type bigint", "42846"),
             ("This feature is not implemented: Unsupported SQL type INTT", "type \"intt\" does not exist", "42704"),
             ("Schema error: Schema contains duplicate unqualified field name x", "column x is given more than once", "42701"),

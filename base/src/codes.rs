@@ -131,7 +131,7 @@ pub fn words(e: &anyhow::Error) -> String {
         // Unwrap DataFusion's and Arrow's wrappers, repeatedly, so the inner message — the part a
         // user can act on — leads, not an engine-internal label.
         let mut c = uncontexted(&c).to_string();
-        while let Some(inner) = ["External error: ", "Error during planning: ", "Arrow error: ", "Execution error: ", "Schema error: "]
+        while let Some(inner) = ["External error: ", "Error during planning: ", "Arrow error: ", "Execution error: "]
             .iter()
             .find_map(|p| c.strip_prefix(p))
         {
