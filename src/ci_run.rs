@@ -5,7 +5,7 @@
 
 use crate::ci::{gh, project_name};
 use crate::envs::LOCAL;
-use crate::project::{applied, cell, code, diff, drop_branch, secrets, toml_of, Applied, Release, Run, Toml, Where};
+use crate::project::{applied, cell, code, diff, drop_branch, secrets_here, toml_of, Applied, Release, Run, Toml, Where};
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::io::Write;
@@ -163,8 +163,9 @@ pub(crate) async fn release(at: &Where, env: &str) -> Result<(String, bool)> {
 
 /// The values a report must not show: the environment's secrets and the token (the flag's, else PONDRA_TOKEN), each line of one that
 /// has several, and each one's JSON-escaped form. GitHub hides a secret in a job's log, not in a comment, so this is ours to do.
+/// The secrets this machine has: one it lacks doesn't stop the others from being hidden.
 fn hidden(at: &Where, toml: &Toml, env: &str) -> Vec<String> {
-    let raw: Vec<String> = secrets(toml, env).unwrap_or_default().into_values().chain(at.token.clone().or_else(|| crate::env::get("PONDRA_TOKEN"))).collect();
+    let raw: Vec<String> = secrets_here(toml, env).map(|(values, _)| values).unwrap_or_default().into_values().chain(at.token.clone().or_else(|| crate::env::get("PONDRA_TOKEN"))).collect();
     let mut out = vec![];
     for v in raw {
         out.extend(v.lines().map(String::from));

@@ -987,13 +987,31 @@ pub(crate) fn files(dir: &Path) -> Result<BTreeMap<String, String>> {
     Ok(out)
 }
 
-/// The `secrets` of `env`'s own section (never another environment's): their values, from this machine's
-/// environment, bound into statements and never kept.
-pub(crate) fn secrets(toml: &Toml, env: &str) -> Result<BTreeMap<String, String>> {
-    section_of(toml, env).into_iter().flat_map(|s| s.secrets.iter()).map(|(name, from)| {
+/// The `secrets` of `env`'s own section (never another environment's) that this machine has, as their values, and the names
+/// it doesn't have. A plan and a status go on without the unset ones; the node says which are unset (`Project.unset`).
+pub(crate) fn secrets_here(toml: &Toml, env: &str) -> Result<(BTreeMap<String, String>, Vec<String>)> {
+    let (mut values, mut unset) = (BTreeMap::new(), vec![]);
+    for (name, from) in section_of(toml, env).into_iter().flat_map(|s| s.secrets.iter()) {
         let var = from.strip_prefix("env:").with_context(|| format!("[env.{env}.secrets] {name} = \"env:VARIABLE\": its value comes from this machine's environment"))?;
-        Ok((name.clone(), crate::env::var(var).with_context(|| format!("secret {name}: set {var}"))?))
-    }).collect()
+        match crate::env::var(var) {
+            Some(value) => {
+                values.insert(name.clone(), value);
+            }
+            None => unset.push(name.clone()),
+        }
+    }
+    Ok((values, unset))
+}
+
+/// The `secrets` an apply, a test or a capture is sent with: every one of `env`'s section, their values bound into statements and
+/// never kept. One that this machine doesn't have is refused by name, with the variable to set.
+pub(crate) fn secrets(toml: &Toml, env: &str) -> Result<BTreeMap<String, String>> {
+    let (values, unset) = secrets_here(toml, env)?;
+    if let Some(name) = unset.first() {
+        let var = section_of(toml, env).into_iter().flat_map(|s| s.secrets.get(name)).find_map(|from| from.strip_prefix("env:")).unwrap_or_default();
+        bail!("secret {name}: set {var}");
+    }
+    Ok(values)
 }
 
 /// The name pondra.toml's section a database takes its values from is sent as: its own environment's, else `branch` for
@@ -1357,7 +1375,9 @@ pub(crate) async fn applied(at: &Where, run: Run) -> Result<Applied> {
     let head = made(at, &toml, &env, run.fresh, named_env(at)).await?.unwrap_or_default();
     let node = node(at, &toml, &env).await?;
     let commit = commit(dir);
-    let mut ask = json!({"files": files(dir)?, "env": section(&toml, &env), "commit": commit, "secrets": secrets(&toml, &env)?, "prune": run.prune});
+    // (a plan goes on without the values this machine lacks: the node says which are unset, and refuses an apply that needs them)
+    let values = if run.apply { secrets(&toml, &env)? } else { secrets_here(&toml, &env)?.0 };
+    let mut ask = json!({"files": files(dir)?, "env": section(&toml, &env), "commit": commit, "secrets": values, "prune": run.prune});
     // (an emergency's kind and reason go with the plan too: the plan's id leaves them out, `apply::asked`, so `released` can skip the path)
     for (k, v) in release_of(&run.release, dir).as_object().into_iter().flatten() {
         ask[k] = v.clone();
@@ -1438,39 +1458,52 @@ async fn approve_env(at: &Where, id: Option<&str>, note: Option<String>) -> Resu
 
 /// Asks an environment's node `rel` with the project's files, as `pondra plan` does (a database that is a clone is
 /// made first). Returns the environment, what was said when it was made, and the answer.
-async fn ask_files(at: &Where, rel: &str, names: &[String]) -> Result<(String, String, Value)> {
+async fn ask_files(at: &Where, rel: &str, names: &[String], strict: bool) -> Result<(String, String, Value)> {
     let dir = Path::new(&at.project);
     let toml = toml_of(at)?;
     let env = env_of(at, &toml, dir)?;
     let head = made(at, &toml, &env, false, named_env(at)).await?.unwrap_or_default();
     let node = node(at, &toml, &env).await?;
-    let body = ask_body(&files(dir)?, &commit(dir), &toml, &env, names)?;
+    let body = ask_body(&files(dir)?, &commit(dir), &toml, &env, names, strict)?;
     let (answer, line) = ask_node(at, &toml, &env, &node, rel, body).await?;
     Ok((env, head + &line, answer))
 }
 
 /// The body a plan, status, capture or test asks a node with: the project's files and commit, the environment's section and
-/// secrets, and the names asked of (`ask_files`, and each stage of `stages::all`, which builds its own after its reads).
-pub(crate) fn ask_body(files: &BTreeMap<String, String>, commit: &Option<String>, toml: &Toml, env: &str, names: &[String]) -> Result<Value> {
-    Ok(json!({"files": files, "env": section(toml, env), "commit": commit, "secrets": secrets(toml, env)?, "names": names}))
+/// secrets, and the names asked of (`ask_files`, and each stage of `stages::all`, which builds its own after its reads). A read
+/// (`strict` false: a status) goes on without the values this machine lacks, as a plan does; a `strict` one needs them all.
+pub(crate) fn ask_body(files: &BTreeMap<String, String>, commit: &Option<String>, toml: &Toml, env: &str, names: &[String], strict: bool) -> Result<Value> {
+    let values = if strict { secrets(toml, env)? } else { secrets_here(toml, env)?.0 };
+    Ok(json!({"files": files, "env": section(toml, env), "commit": commit, "secrets": values, "names": names}))
 }
 
 /// `pondra status`: what an apply would change, what changed outside one, and what no project declares, as lines
 /// (`status.rs`). Exit 0 unless something is refused.
 async fn status_env(at: &Where) -> Result<(String, bool)> {
-    let (env, head, answer) = ask_files(at, "/status", &[]).await?;
+    let (env, head, answer) = ask_files(at, "/status", &[], false).await?;
     let st = &answer["status"];
     let lines: Vec<Value> = st["lines"].as_array().cloned().unwrap_or_default();
     let refused: Vec<String> = serde_json::from_value(st["refused"].clone()).unwrap_or_default();
     let after = st["after"].as_u64().unwrap_or(0);
     let dir = Path::new(&at.project);
     let git = commit(dir).map(|c| format!(" · git {}", shown(dir, &c))).unwrap_or_default();
+    let notes: Vec<String> = st["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
     let mut out = format!("{head}{env}: {}{git}\n", if after == 0 { "first apply".to_string() } else { format!("after apply {after}") });
-    out.push_str(&if lines.is_empty() { "  nothing differs: the database is the files\n".to_string() } else { status_text(&lines) });
+    out.push_str(&status_body(&lines, &notes));
     for r in &refused {
         out.push_str(&format!("  ✗ refused    {r}\n"));
     }
     Ok((out, refused.is_empty()))
+}
+
+/// What `pondra status` prints of its lines and notes: "nothing differs" only when there is neither a line nor a note (a note says
+/// what this machine can't tell, ADR-209), then the notes, one a line each.
+fn status_body(lines: &[Value], notes: &[String]) -> String {
+    let mut out = if lines.is_empty() && notes.is_empty() { "  nothing differs: the database is the files\n".to_string() } else { status_text(lines) };
+    for note in notes {
+        out.push_str(&format!("  {note}\n"));
+    }
+    out
 }
 
 /// The lines of `pondra status`, in the groups an apply, a change outside one, and an untracked object make.
@@ -1506,7 +1539,7 @@ fn status_text(lines: &[Value]) -> String {
 /// was refused.
 async fn capture_env(at: &Where, names: &[String]) -> Result<(String, bool)> {
     let dir = Path::new(&at.project);
-    let (env, head, answer) = ask_files(at, "/capture", names).await?;
+    let (env, head, answer) = ask_files(at, "/capture", names, true).await?;
     let db = database_of(&toml_of(at)?, &env);
     let migrations: Vec<String> = serde_json::from_value(answer["migrations"].clone()).unwrap_or_default();
     let wrote = answer["files"].as_object().is_some_and(|f| !f.is_empty());
@@ -1962,6 +1995,14 @@ pub(crate) async fn diff(at: &Where, against: Option<String>) -> Result<(String,
 mod tests {
     use super::*;
     use crate::envs::{is_branch, BRANCH};
+
+    /// A status with an unset secret's note is never "nothing differs" (ADR-209), and one with neither line nor note is.
+    #[test]
+    fn a_status_with_a_note_never_says_nothing_differs() {
+        let note = "view sales.v: $crm isn't set here, so whether its value changed isn't known".to_string();
+        assert!(!status_body(&[], std::slice::from_ref(&note)).contains("nothing differs"));
+        assert!(status_body(&[], &[]).contains("nothing differs"));
+    }
 
     fn parse(text: &str) -> Toml {
         crate::envs::read(text).unwrap()

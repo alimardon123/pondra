@@ -219,12 +219,15 @@ async fn stage(cx: &Ctx<'_>, name: &str, place: &Place) -> Stage {
     let waiting = node.sql(&format!("SELECT count(*) AS n FROM pondra.plans WHERE {scope} AND approved_by IS NULL")).await.map(first).unwrap_or(Value::Null);
     set_applied(cx, &mut s, &applied);
     set_notes(&mut s, &own, &finished, &emergency, &waiting);
-    let answer = match ask_body(cx.files, cx.commit, cx.toml, name, &[]) {
+    let answer = match ask_body(cx.files, cx.commit, cx.toml, name, &[], false) {
         Ok(body) => node.post("/status", body).await,
-        Err(e) => Err(e), // (a secret whose variable isn't set here: this stage's differs, and no other column)
+        Err(e) => Err(e), // (a secret whose value isn't `env:VARIABLE`: this stage's differs, and no other column)
     };
     match answer {
-        Ok(v) => s.differs = differs(&v["status"]),
+        Ok(v) => {
+            s.differs = differs(&v["status"]);
+            s.notes.extend(v["status"]["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from));
+        }
         Err(e) => {
             s.differs = "?".into();
             s.notes.push(first_line(&e));
@@ -451,10 +454,12 @@ fn differs(status: &Value) -> String {
         .filter(|(n, _)| *n > 0)
         .map(|(n, what)| format!("{n} {what}"))
         .collect();
-    if parts.is_empty() {
-        "nothing".into()
-    } else {
+    if !parts.is_empty() {
         parts.join(", ")
+    } else if status["notes"].as_array().is_some_and(|n| !n.is_empty()) {
+        "?".into() // (a note says what this machine can't tell: not "nothing")
+    } else {
+        "nothing".into()
     }
 }
 
@@ -542,6 +547,7 @@ mod tests {
         assert_eq!(differs(&status), "2 to apply, 1 changed there");
         assert_eq!(differs(&serde_json::json!({"lines": [], "refused": ["x"]})), "1 refused");
         assert_eq!(differs(&serde_json::json!({})), "nothing");
+        assert_eq!(differs(&serde_json::json!({"lines": [], "refused": [], "notes": ["x"]})), "?", "a note is not nothing");
     }
 
     #[test]

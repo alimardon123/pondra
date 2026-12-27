@@ -181,9 +181,10 @@ async function projectFiles(folder) {
 
 /** The `secrets` of the environment `env` is sent as: its own `[env.NAME.secrets]`, or `[branch.secrets]` for a branch
  * (a name pondra.toml declares no environment for; prod is never one). Each name's value is read from the environment
- * variable its `"env:VARIABLE"` names; sent with the files, never kept. A value that isn't `env:…`, or a variable that
- * isn't set, is an error. No environment, no secrets. */
-function secretsOf(toml, env) {
+ * variable its `"env:VARIABLE"` names; sent with the files, never kept. A value that isn't `env:…` is an error, and so is a
+ * variable that isn't set, unless `strict` is false: a plan goes on without it, and the node says which are unset (ADR-209).
+ * No environment, no secrets. */
+function secretsOf(toml, env, strict = true) {
   if (!env) return {};
   const lines = toml.split("\n").map((line) => line.replace(/#.*$/, "").trim());
   const header = (text) => text.replace(/^\[+|\]+$/g, "").replace(/[\s"']/g, "");
@@ -202,7 +203,10 @@ function secretsOf(toml, env) {
   for (const [name, source] of Object.entries(table)) {
     if (!source.startsWith("env:")) throw new Error(`secrets: ${name} = "env:VARIABLE": its value comes from this machine's environment`);
     const variable = source.slice("env:".length);
-    if (vars[variable] === undefined) throw new Error(`secret ${name}: set ${variable}`);
+    if (vars[variable] === undefined) {
+      if (strict) throw new Error(`secret ${name}: set ${variable}`);
+      continue;
+    }
     out[name] = vars[variable];
   }
   return out;
@@ -224,9 +228,9 @@ async function commitOf(folder) {
 }
 
 /** The body a plan or an apply takes (`apply::Ask`): the folder's files, its environment, git's commit and its secrets. */
-async function askOf(folder, env, prune, force = false) {
+async function askOf(folder, env, prune, force = false, strict = true) {
   const read = await projectFiles(folder);
-  return { files: read, env: env ?? null, commit: await commitOf(folder), secrets: secretsOf(read["pondra.toml"], env), prune, force, test: false, plan: null };
+  return { files: read, env: env ?? null, commit: await commitOf(folder), secrets: secretsOf(read["pondra.toml"], env, strict), prune, force, test: false, plan: null };
 }
 
 // `name TYPE [DEFAULT value], …` from { name: "TYPE" } or { name: ["TYPE", default] } (Python's `_params`).
@@ -530,7 +534,7 @@ export class Pondra extends Statements {
   /** A project folder's plan in an environment (`pondra plan`): `plan.steps` is what an apply would do, `plan.refused`
    * what it won't do, and `plan.id` names the plan an apply is made from. The folder is read here (Node only). */
   async plan(folder, { env, prune = false, force = false } = {}) {
-    const ask = await askOf(folder, env, prune, force);
+    const ask = await askOf(folder, env, prune, force, false); // (a plan goes on without the secrets this machine lacks, ADR-209)
     return (await this.request("POST", "/plan", JSON.stringify(ask), "application/json", true)).json();
   }
 

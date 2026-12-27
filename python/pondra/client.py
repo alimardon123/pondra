@@ -371,11 +371,12 @@ def _secrets_read(toml, env):
     return table
 
 
-def _secrets(toml, env):
+def _secrets(toml, env, strict=True):
     """The `secrets` of the environment `env` is sent as: its own `[env.NAME.secrets]`, or `[branch.secrets]` for a branch
     (a name pondra.toml declares no environment for; prod is never one). Each name's value is read from the environment
-    variable its `"env:VARIABLE"` names; sent with the files, never kept. A value that isn't `env:…`, or a variable that
-    isn't set, is an error. No environment, no secrets."""
+    variable its `"env:VARIABLE"` names; sent with the files, never kept. A value that isn't `env:…` is an error, and so is a
+    variable that isn't set, unless `strict` is false: a plan goes on without it, and the node says which are unset (ADR-209).
+    No environment, no secrets."""
     if not env:
         return {}
     if sys.version_info >= (3, 11):
@@ -392,7 +393,9 @@ def _secrets(toml, env):
             raise ValueError(f'secrets: {name} = "env:VARIABLE": its value comes from this machine\'s environment')
         var = str(source)[len("env:"):]
         if var not in os.environ:
-            raise ValueError(f"secret {name}: set {var}")
+            if strict:
+                raise ValueError(f"secret {name}: set {var}")
+            continue
         out[name] = os.environ[var]
     return out
 
@@ -735,7 +738,7 @@ class Pondra(Statements):
         """A project folder's plan in an environment (`pondra plan`): `["plan"]["steps"]` is what an apply would do,
         `["plan"]["refused"]` what it won't, and `["plan"]["id"]` names the plan an apply is made from. The folder's
         files are read here: pondra.toml, and the `.sql` files under objects/, migrations/, seeds/ and tests/."""
-        return self._json_post("/plan", self._ask(folder, env, prune, force), again=True)
+        return self._json_post("/plan", self._ask(folder, env, prune, force, strict=False), again=True)
 
     def apply(self, folder=None, env=None, test=False, prune=False, plan=None, force=False):
         """A project folder applied to an environment (`pondra apply`): its plan first, then the apply of that plan, so
@@ -757,10 +760,11 @@ class Pondra(Statements):
         (ADR-135). Returns the node's answer; a refusal raises."""
         return self._json_post("/approve", {"plan": id, "note": note})
 
-    def _ask(self, folder, env, prune, force=False):
-        """The body a plan or an apply takes (`apply::Ask`): the folder's files, its environment, git's commit and secrets."""
+    def _ask(self, folder, env, prune, force=False, strict=True):
+        """The body a plan or an apply takes (`apply::Ask`): the folder's files, its environment, git's commit and secrets. A plan
+        is asked `strict=False`: it goes on without the secrets this machine lacks."""
         files = _project_files(folder)
-        return {"files": files, "env": env, "commit": _commit(folder), "secrets": _secrets(files["pondra.toml"], env), "prune": prune, "force": force, "test": False, "plan": None}
+        return {"files": files, "env": env, "commit": _commit(folder), "secrets": _secrets(files["pondra.toml"], env, strict), "prune": prune, "force": force, "test": False, "plan": None}
 
     def _json_post(self, path, body, again=False):
         """A JSON body posted to the node, its answer as a dict."""

@@ -222,6 +222,7 @@ pub(crate) struct Project {
     pub(crate) release: Option<Vec<String>>, // (the stages `[project] release` names, in order)
     pub(crate) databases: BTreeMap<String, String>, // (each declared environment's database, by its name: `envs::database_of`)
     pub(crate) schemas: Option<Vec<String>>, // (the only schemas it may change, `[project] schemas`; None: any)
+    pub(crate) unset: Vec<String>, // (the chosen section's secrets the ask doesn't carry: a plan goes on without them, `all_values` refuses the rest)
 }
 
 impl Project {
@@ -340,7 +341,8 @@ pub(crate) fn project(ask: &Ask) -> Result<Project> {
     let mut migrations = of("migrations/");
     migrations.sort_by_cached_key(|(f, _)| order_key(f)); // (the order they run in, and "sorts before" is judged by: `order_key`)
     let databases = toml.env.keys().map(|e| (e.clone(), crate::envs::database_of(&toml, e))).collect();
-    Ok(Project { name: toml.project.name, objects: ordered(objects), migrations, seeds: of("seeds/"), tests: of("tests/"), values, protect, approval, asked, files: files_hash(&ask.files), release: toml.project.release, databases, schemas: toml.project.schemas })
+    let unset: Vec<String> = env.map(|e| e.secrets.keys().filter(|n| !ask.secrets.contains_key(*n)).cloned().collect()).unwrap_or_default();
+    Ok(Project { name: toml.project.name, objects: ordered(objects), migrations, seeds: of("seeds/"), tests: of("tests/"), values, protect, approval, asked, files: files_hash(&ask.files), release: toml.project.release, databases, schemas: toml.project.schemas, unset })
 }
 
 fn first_line(sql: &str) -> String { sql.trim().lines().next().unwrap_or_default().chars().take(80).collect() }
@@ -461,6 +463,84 @@ pub(crate) fn fingerprint(sql: &str, values: &HashMap<String, Value>, secrets: &
         text = text.replacen(from, to, 1);
     }
     crate::users::sha256(&text)
+}
+
+/// The `$name`s of `unset` that a statement uses, in its order: `$crm` is `crm`. Its tokens, so a value in a string or a comment isn't one.
+pub(crate) fn unset_uses(sql: &str, unset: &[String]) -> Vec<String> {
+    let Some(tokens) = crate::text::tokens(sql) else { return vec![] };
+    let mut used = vec![];
+    for t in tokens.solid_refs() {
+        if let Token::Placeholder(p) = t {
+            let name = p.trim_start_matches('$');
+            if unset.iter().any(|u| u == name) {
+                used.push(name.to_string());
+            }
+        }
+    }
+    used
+}
+
+/// How an object whose statement uses a `$name` this machine doesn't set compares with the one the project's last finished apply
+/// kept (`keep_files`), without values (ADR-209): the same, changed, or unknown, when the kept files can't say.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Verdict {
+    Same,
+    Changed,
+    Unknown,
+}
+
+/// The objects of the files the project's last finished apply kept, each as its statement without values, by key. Read here, once
+/// a plan has one to compare. Empty when the files can't be read or don't make a project: then none is known to be the one kept.
+async fn kept_prints(lake: &Lake, last: &Record, paths: Vec<String>) -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    for path in std::iter::once("pondra.toml".to_string()).chain(paths) {
+        if let Ok(text) = lake.object(&format!("{}{}/{path}", crate::files::APPLIES, last.n)).await {
+            files.insert(path, String::from_utf8_lossy(&text).into_owned());
+        }
+    }
+    let Ok(kept) = project(&Ask { files, ..Default::default() }) else { return BTreeMap::new() };
+    kept.objects.iter().map(|d| (d.key(), fingerprint(&d.sql, &HashMap::new(), &BTreeMap::new()))).collect()
+}
+
+/// The verdicts (ADR-209) of the objects whose statements use a `$name` nobody here sets, and the notes that say so. An object the
+/// last apply left and the database has is compared with what that apply kept, by its statement alone, since its value can't be
+/// seen here; any other such object is noted as one that comes from the machine that applies.
+async fn unset_checks(lake: &Lake, p: &Project, last: Option<&Record>, now: &BTreeMap<String, Current>, here: &std::collections::BTreeSet<String>) -> (BTreeMap<String, Verdict>, Vec<String>) {
+    let there = |d: &Declared| now.contains_key(&d.key()) || (d.kind.is("secret") && here.contains(&d.name));
+    let mine = |d: &Declared| last.is_some_and(|r| r.objects.contains_key(&d.key()));
+    let uses: Vec<(&Declared, String)> = p.objects.iter().filter_map(|d| Some((d, unset_uses(&d.sql, &p.unset).into_iter().next()?))).collect();
+    let checked: Vec<&Declared> = uses.iter().map(|(d, _)| *d).filter(|d| mine(d) && there(d)).collect();
+    let files: std::collections::BTreeSet<String> = checked.iter().map(|d| d.file.clone()).collect();
+    let kept = match last {
+        Some(r) if !files.is_empty() => kept_prints(lake, r, files.into_iter().collect()).await,
+        _ => BTreeMap::new(),
+    };
+    let (mut verdicts, mut notes) = (BTreeMap::new(), vec![]);
+    for (d, name) in &uses {
+        let owner = format!("{} {}: ", d.kind.word(), d.name);
+        if !checked.iter().any(|c| c.key() == d.key()) {
+            notes.push(format!("{owner}${name} isn't set here: it comes from the machine that applies"));
+            continue;
+        }
+        let verdict = match kept.get(&d.key()) {
+            Some(was) if *was == fingerprint(&d.sql, &HashMap::new(), &BTreeMap::new()) => Verdict::Same,
+            Some(_) => Verdict::Changed,
+            None => Verdict::Unknown,
+        };
+        notes.push(match verdict {
+            Verdict::Unknown => format!("{owner}${name} isn't set here, so whether its value or its statement changed isn't known"),
+            _ => format!("{owner}${name} isn't set here, so whether its value changed isn't known"),
+        });
+        verdicts.insert(d.key(), verdict);
+    }
+    (verdicts, notes)
+}
+
+/// An apply, a test or a capture needs every secret its environment names: a plan or a status may go on without some, which the
+/// node says (`Project.unset`, ADR-209). Refused by name, at every door.
+pub(crate) fn all_values(p: &Project) -> Result<()> {
+    ensure!(p.unset.is_empty(), crate::codes::coded("22023", format!("secret {} isn't set here: an apply, a test or a capture needs every secret its environment names, so run it where they are set", p.unset.join(", "))));
+    Ok(())
 }
 
 /// The order migrations run in, and what "sorts before" means. A leading number compares as a number, then the name, so `9-x`
@@ -979,6 +1059,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     let mine: BTreeMap<String, (String, String)> = last.get(&p.name).map(|r| r.objects.clone()).unwrap_or_default();
     let owner: HashMap<&String, &String> = last.iter().filter(|(n, _)| **n != p.name).flat_map(|(n, r)| r.objects.keys().map(move |k| (k, n))).collect();
     let now = current(lake).await?;
+    let (verdicts, mut notes) = unset_checks(lake, p, last.get(&p.name).copied(), &now, &here).await;
     let (mut steps, mut refused) = (vec![], vec![]);
     for (other, r) in last.iter().filter(|(n, _)| **n != p.name) {
         for s in p.schemas.iter().flatten().filter(|s| r.schemas.contains(s)) {
@@ -1021,6 +1102,13 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
             continue;
         }
         let step = |mark, what: &str, sql: Vec<String>| Step { mark, change: change_of(mark, d.kind), kind: d.kind.word().into(), name: d.name.clone(), what: what.into(), drift: false, replaced: None, was: None, hand: false, sql };
+        // (an unset value is compared by its statement alone: the verdict decides, `unset_checks`)
+        if let Some(verdict) = verdicts.get(&k) {
+            if *verdict == Verdict::Changed {
+                steps.push(step("~", "its statement changed", vec![or_replace(&d.sql)]));
+            }
+            continue;
+        }
         // (a view that was the other kind is there, and is replaced)
         let Some(cur) = now.get(&k).or_else(|| now.get(&other_view(&k)?)) else {
             // (grants, secrets and attachments aren't read back: compared with what the last apply made)
@@ -1028,6 +1116,11 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
                 ("grant", Some(_)) => continue,
                 ("attach", Some((was, _))) if *was == d.print && attachments.get(&d.name) == Some(&false) => continue,
                 ("secret", Some((was, _))) if *was == d.print && here.contains(&d.name) => continue,
+                // (a secret the database has, whose value or statement differs: replaced in place, first of what is made, `shaped`)
+                ("secret", Some(_)) if here.contains(&d.name) => {
+                    steps.push(step("~", "its value or its statement changed", vec![or_replace(&d.sql)]));
+                    continue;
+                }
                 ("attach", Some(_)) if attachments.contains_key(&d.name) => {
                     steps.push(step("~", "replaced", vec![d.kind.drop(&d.name), d.sql.clone()])); // (changed, or waiting to be bound)
                     continue;
@@ -1190,7 +1283,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     // renames to waits for the migrations too: made first, the rename would find it there already.
     // (and what reads one that waits waits too, as what reads a view or a function this plan replaces does: made first, it would
     // name a table the rename has yet to make, or a column the new view has and the old one hasn't)
-    let shaped = |s: &Step| s.mark == "~" && (s.kind == "table" || s.kind == "type");
+    let shaped = |s: &Step| s.mark == "~" && matches!(s.kind.as_str(), "table" | "type" | "secret"); // (a secret's replacement runs first, as a table's does)
     let renamed: Vec<String> = pending.iter().flat_map(|d| renames(&d.text)).map(|(_, to)| to).collect();
     let mut late = renamed.clone();
     late.extend(steps.iter().filter(|s| matches!(s.mark, "~" | "↻") && matches!(s.kind.as_str(), "view" | "materialized view" | "function")).map(|s| s.name.clone()));
@@ -1201,6 +1294,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
         }
     }
     let (mut first, rest): (Vec<Step>, Vec<Step>) = steps.into_iter().partition(|s| s.mark == "+" && !late.contains(&s.name) || shaped(s));
+    first.sort_by_key(|s| !(s.mark == "~" && s.kind == "secret")); // (a secret replaced in place runs before what is made, a stable sort: the rest keep their order)
     first.extend(due.iter().map(|d| match (&d.was, new) {
         (Some(was), _) => Step { mark: "▶", change: "record", kind: "migration".into(), name: d.file.clone(), what: format!("ran already as {was}: recorded under its new name"), drift: false, replaced: None, was: Some(was.clone()), hand: false, sql: vec![] },
         (None, true) => Step { mark: "▶", change: "record", kind: "migration".into(), name: d.file.clone(), what: "recorded, not run: a new database is made as the files are now".into(), drift: false, replaced: None, was: None, hand: false, sql: vec![] },
@@ -1211,6 +1305,12 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     }
     first.extend(rest);
     let steps = first;
+    // (a migration or a seed that uses a value this machine lacks says so, as an object does; one that ran already has no statement here)
+    for s in steps.iter().filter(|s| matches!(s.change, "migrate" | "seed")) {
+        if let Some(name) = s.sql.iter().flat_map(|sql| unset_uses(sql, &p.unset)).next() {
+            notes.push(format!("{} {}: ${name} isn't set here: it comes from the machine that applies", s.kind, s.name));
+        }
+    }
     // (what a migration or a seed changes is known as it runs: `making`'s fence)
     if let Some(fence) = p.fence(&steps) {
         for s in steps.iter().filter(|s| !matches!(s.kind.as_str(), "migration" | "seed")) {
@@ -1223,7 +1323,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     }
     let objects: BTreeMap<String, String> = p.objects.iter().map(|d| (d.key(), d.print.clone())).collect();
     let id = plan_id(&steps, &refused, after, &p.asked)?;
-    Ok(Plan { id, asked: p.asked.clone(), after, steps, refused, tests: p.tests.len(), objects, new, passed: None, notes: vec![] })
+    Ok(Plan { id, asked: p.asked.clone(), after, steps, refused, tests: p.tests.len(), objects, new, passed: None, notes })
 }
 
 /// A plan's id: what it does (its steps and refusals), the apply it follows, and what was asked (`asked`). Two plans that do
@@ -1492,7 +1592,7 @@ async fn table_change(lake: &Lake, d: &Declared, m: &TableMeta, scope: &crate::r
 // ---------------------------------------------------------------- the apply
 
 /// `POST /apply`: the plan, the apply, or the tests alone, of the project sent.
-pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
+pub async fn ask(app: &App, verb: Verb, mut ask: Ask, who: Who) -> Result<Value> {
     // (another project's apply would have that one's fence in place of this one's)
     if let Some(f) = who.scope.fence().filter(|_| !matches!(verb, Verb::Plan | Verb::Status)) {
         return Err(f.refused("what another apply, approval or test does"));
@@ -1505,6 +1605,8 @@ pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
     if verb == Verb::Apply {
         authorize(app, who.clone(), applier).await?;
     }
+    let may = may_apply(app, &who, applier).await?;
+    left_to_appliers(verb, may, &mut ask);
     // (checked, not bound: the apply that binds it is `keep`'s, under the lock)
     bind(&crate::ddl::lake_name(&app.lake), app.lake.cat.get::<Identity>(IDENTITY).await?.as_ref(), ask.env.as_deref(), None, "", 0)?; // (the project is recorded by `keep`, not checked here)
     if verb == Verb::Status {
@@ -1529,6 +1631,9 @@ pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
         None => ask,
     };
     let p = project(&ask)?;
+    if matches!(verb, Verb::Apply | Verb::Test) {
+        all_values(&p)?;
+    }
     if verb == Verb::Test {
         let tests = tests(app, &p, fenced(who, p.fence(&[]))).await?;
         let ok = tests.iter().all(|t| t["ok"] == true);
@@ -1734,14 +1839,31 @@ pub(crate) fn protected_right(holds: bool, operator: bool, open: bool) -> bool {
 /// (`protect.rs`): an APPLY holder, whoever runs the nodes (their tokens, their key, the program that
 /// started them), or an open lake; a superuser without APPLY is refused.
 pub(crate) async fn authorize(app: &App, who: Who, applier: bool) -> Result<()> {
-    let db = crate::ddl::lake_name(&app.lake);
-    match crate::protect::protected(&app.lake).await? {
-        true => ensure!(protected_right(applier, who.scope.operator(), app.open().await), "permission denied: {db} is protected: an apply needs APPLY (GRANT APPLY ON DATABASE {db} TO …), or an admin lifts the protection first (ALTER DATABASE {db} SET (protected = false))"),
-        false if !(who.role >= crate::auth::Role::Admin || applier) =>
-            return Err(crate::codes::coded("42501", "permission denied: an apply changes what the database is, so it needs an admin token or APPLY (a plan or a test runs as you are)")),
-        false => {}
+    if may_apply(app, &who, applier).await? {
+        return Ok(());
     }
-    Ok(())
+    let db = crate::ddl::lake_name(&app.lake);
+    if crate::protect::protected(&app.lake).await? {
+        bail!("permission denied: {db} is protected: an apply needs APPLY (GRANT APPLY ON DATABASE {db} TO …), or an admin lifts the protection first (ALTER DATABASE {db} SET (protected = false))");
+    }
+    Err(crate::codes::coded("42501", "permission denied: an apply changes what the database is, so it needs an admin token or APPLY (a plan or a test runs as you are)"))
+}
+
+/// A plan or a status is a read, and its caller sends the values: one who may not apply has them left out, so a guessed value changes
+/// nothing and every reader gets the same plan (ADR-209). An apply, a test or a capture keeps what it sent.
+fn left_to_appliers(verb: Verb, may: bool, ask: &mut Ask) {
+    if matches!(verb, Verb::Plan | Verb::Status) && !may {
+        ask.secrets.clear();
+    }
+}
+
+/// `authorize`'s rule as a yes or no: whether the caller may apply here. A plan or a status asks it too, to leave the values of a
+/// caller who may not out (`ask`).
+pub(crate) async fn may_apply(app: &App, who: &Who, applier: bool) -> Result<bool> {
+    Ok(match crate::protect::protected(&app.lake).await? {
+        true => protected_right(applier, who.scope.operator(), app.open().await),
+        false => who.role >= crate::auth::Role::Admin || applier,
+    })
 }
 
 /// An apply that succeeded: its statements (`making`), then the database protected when the project's
@@ -2104,21 +2226,7 @@ async fn text_of(app: &App, e: &datafusion::sql::sqlparser::ast::Expr, who: &Who
 /// The rows a CALL answers: the plan's lines, or the apply's steps. An apply's rows say whether it `applied` or is `waiting`, and
 /// which plan they are (`plan`), so a waiting answer and an applied one read alike.
 fn answer(verb: Verb, out: &Value) -> Result<Answer> {
-    // (what a refusal is, as a row: the refused lines of a plan or a status)
-    let refusals = |k: &str| out[k]["refused"].as_array().into_iter().flatten().map(|r| j!({"mark": "!", "change": "refuse", "state": "refused", "kind": "refused", "name": "", "what": r})).collect::<Vec<Value>>();
-    let mut steps: Vec<Value> = match verb {
-        Verb::Apply => out["steps"].as_array().cloned().unwrap_or_default(),
-        Verb::Status => out["status"]["lines"].as_array().into_iter().flatten().cloned().chain(refusals("status")).collect(),
-        _ => out["plan"]["steps"].as_array().into_iter().flatten().cloned().chain(refusals("plan")).collect(),
-    };
-    let state = if out.get("waiting").is_some() { "waiting" } else { "applied" };
-    let plan = out["waiting"].as_str().or(out["plan"].as_str()).unwrap_or_default().to_string();
-    if verb == Verb::Apply {
-        for s in steps.iter_mut() {
-            s["state"] = j!(state);
-            s["plan"] = j!(plan);
-        }
-    }
+    let steps = answer_rows(verb, out);
     use datafusion::arrow::array::{ArrayRef, StringArray};
     use std::sync::Arc;
     let col = |k: &str| Arc::new(steps.iter().map(|s| s[k].as_str().map(String::from)).collect::<StringArray>()) as ArrayRef;
@@ -2129,6 +2237,29 @@ fn answer(verb: Verb, out: &Value) -> Result<Answer> {
     };
     let batch = datafusion::arrow::array::RecordBatch::try_from_iter(cols.iter().map(|c| (*c, col(c))))?;
     Ok(Answer::rows(vec![batch]))
+}
+
+/// The rows a CALL answers, as JSON: a plan's steps with its refusals and notes, a status's lines with its refusals and notes, or an
+/// apply's steps, each with the state an apply gives it. A note is a row too (ADR-209), so a reader of the rows sees it.
+fn answer_rows(verb: Verb, out: &Value) -> Vec<Value> {
+    // (what a refusal is, as a row: the refused lines of a plan or a status)
+    let refusals = |k: &str| out[k]["refused"].as_array().into_iter().flatten().map(|r| j!({"mark": "!", "change": "refuse", "state": "refused", "kind": "refused", "name": "", "what": r})).collect::<Vec<Value>>();
+    // (what a plan or a status can't tell, as a row: a secret this machine lacks, ADR-209)
+    let notes = |k: &str| out[k]["notes"].as_array().into_iter().flatten().map(|n| j!({"mark": "?", "change": "note", "state": "noted", "kind": "note", "name": "", "what": n})).collect::<Vec<Value>>();
+    let mut steps: Vec<Value> = match verb {
+        Verb::Apply => out["steps"].as_array().cloned().unwrap_or_default(),
+        Verb::Status => out["status"]["lines"].as_array().into_iter().flatten().cloned().chain(refusals("status")).chain(notes("status")).collect(),
+        _ => out["plan"]["steps"].as_array().into_iter().flatten().cloned().chain(refusals("plan")).chain(notes("plan")).collect(),
+    };
+    let state = if out.get("waiting").is_some() { "waiting" } else { "applied" };
+    let plan = out["waiting"].as_str().or(out["plan"].as_str()).unwrap_or_default().to_string();
+    if verb == Verb::Apply {
+        for s in steps.iter_mut() {
+            s["state"] = j!(state);
+            s["plan"] = j!(plan);
+        }
+    }
+    steps
 }
 
 /// `CALL approve('id', note => '…')`: an approver accepts a plan that waits (E3, A5). Its row: the plan, and whether it was
@@ -2627,6 +2758,123 @@ mod tests {
             assert!(dropped(&plan(&lake, &empty, true, false, &scope).await.unwrap()));
         }
         .await
+    }
+
+    /// A project with one secret, `crm`, that this machine doesn't set, for the tests below (`files_of`, `ask_of`).
+    const SECRET_TOML: &str = "[project]\nname = \"sales\"\n[env.prod.secrets]\ncrm = \"env:PONDRA_TEST_CRM_UNSET\"\n";
+
+    /// The files of that project, with one object, `objects/s.sql`, as `statement`.
+    fn files_of(statement: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([("pondra.toml".to_string(), SECRET_TOML.to_string()), ("objects/s.sql".to_string(), statement.to_string())])
+    }
+
+    /// `files` as the environment `prod` asks for them, with the secrets `secrets` gives.
+    fn ask_of(files: BTreeMap<String, String>, secrets: &[(&str, &str)]) -> Ask {
+        Ask { files, env: Some("prod".into()), secrets: secrets.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(), ..Default::default() }
+    }
+
+    /// A lake whose project last applied `statement` (its secret `shop_login`, with `crm` given as "one"): its record, the database's
+    /// secret when `here`, and the files that apply kept when `kept`.
+    async fn applied_lake(statement: &str, kept: bool, here: bool) -> Lake {
+        let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let print = project(&ask_of(files_of(statement), &[("crm", "one")])).unwrap().objects[0].print.clone();
+        let record = Record { n: 1, project: "sales".into(), status: "ok".into(), objects: BTreeMap::from([("secret shop_login".to_string(), (print.clone(), print))]), ..Default::default() };
+        lake.cat.commit(vec![(record_key(1), json(&record))], &[]).await.unwrap();
+        if here {
+            lake.cat.commit(vec![(crate::ext::secret_key("shop_login"), json(&j!({})))], &[]).await.unwrap();
+        }
+        if kept {
+            for (path, text) in files_of(statement) {
+                lake.put(&format!("{}1/{path}", crate::files::APPLIES), text.into_bytes()).await.unwrap();
+            }
+        }
+        lake
+    }
+
+    /// A value this machine lacks is no reason to refuse a plan, and no edit of it: `Project.unset` names it, and an apply, a test or a
+    /// capture needs it (`all_values`); the values it has are still the ones bound (ADR-209).
+    #[test]
+    fn a_plan_goes_on_without_an_unset_secret_and_an_apply_names_it() {
+        let toml = crate::envs::read(SECRET_TOML).unwrap();
+        let (values, unset) = crate::project::secrets_here(&toml, "prod").unwrap();
+        assert!(values.is_empty() && unset == ["crm"], "{unset:?}");
+        assert!(crate::project::secrets(&toml, "prod").unwrap_err().to_string().contains("secret crm: set PONDRA_TEST_CRM_UNSET"));
+        let statement = "CREATE SECRET shop_login (TYPE s3, KEY_ID 'i', SECRET $crm)";
+        let lacking = project(&ask_of(files_of(statement), &[])).unwrap();
+        assert_eq!(lacking.unset, ["crm"]);
+        assert!(all_values(&lacking).unwrap_err().to_string().contains("secret crm"));
+        let given = project(&ask_of(files_of(statement), &[("crm", "x")])).unwrap();
+        assert!(given.unset.is_empty() && all_values(&given).is_ok());
+    }
+
+    /// A declared object whose statement uses a value this machine lacks is compared without the value, with the files the last apply
+    /// kept: the same is no step; a changed statement is a `~`; files that can't be read are said so. One the database doesn't have is
+    /// noted as one the machine that applies makes (ADR-209).
+    #[tokio::test]
+    async fn an_unset_value_is_compared_by_its_statement_and_noted_otherwise() {
+        async {
+            let scope = crate::rights::Scope::everything();
+            let statement = "CREATE SECRET shop_login (TYPE s3, KEY_ID 'i', SECRET $crm)";
+            let lake = applied_lake(statement, true, true).await;
+            let same = plan(&lake, &project(&ask_of(files_of(statement), &[])).unwrap(), false, false, &scope).await.unwrap();
+            assert!(same.steps.iter().all(|s| s.name != "shop_login"), "the same statement is no step: {:?}", same.steps);
+            assert!(same.notes.contains(&"secret shop_login: $crm isn't set here, so whether its value changed isn't known".to_string()), "{:?}", same.notes);
+            let edited = "CREATE SECRET shop_login (TYPE s3, KEY_ID 'j', SECRET $crm)";
+            let changed = plan(&lake, &project(&ask_of(files_of(edited), &[])).unwrap(), false, false, &scope).await.unwrap();
+            assert!(changed.steps.iter().any(|s| s.name == "shop_login" && s.mark == "~" && s.what == "its statement changed"), "{:?}", changed.steps);
+            let unread = applied_lake(statement, false, true).await;
+            let unknown = plan(&unread, &project(&ask_of(files_of(statement), &[])).unwrap(), false, false, &scope).await.unwrap();
+            assert!(unknown.steps.iter().all(|s| s.name != "shop_login"), "{:?}", unknown.steps);
+            assert!(unknown.notes.contains(&"secret shop_login: $crm isn't set here, so whether its value or its statement changed isn't known".to_string()), "{:?}", unknown.notes);
+            let absent = applied_lake(statement, true, false).await;
+            let not_there = plan(&absent, &project(&ask_of(files_of(statement), &[])).unwrap(), false, false, &scope).await.unwrap();
+            assert!(not_there.notes.contains(&"secret shop_login: $crm isn't set here: it comes from the machine that applies".to_string()), "{:?}", not_there.notes);
+        }
+        .await
+    }
+
+    /// A secret the database has, whose value changed, is replaced in place as `~` (its value or its statement changed), and runs first
+    /// of what is made: before a pending migration and a new view (ADR-209).
+    #[tokio::test]
+    async fn a_changed_secret_is_replaced_first_of_what_is_made() {
+        async {
+            let scope = crate::rights::Scope::everything();
+            let statement = "CREATE SECRET shop_login (TYPE s3, KEY_ID 'i', SECRET $crm)";
+            let lake = applied_lake(statement, true, true).await;
+            let mut files = files_of(statement);
+            files.insert("objects/v.sql".to_string(), "CREATE VIEW v AS SELECT 1 AS x".to_string());
+            files.insert("migrations/001-m.sql".to_string(), "CREATE TABLE m (x INT)".to_string());
+            let pl = plan(&lake, &project(&ask_of(files, &[("crm", "two")])).unwrap(), false, false, &scope).await.unwrap();
+            let first = pl.steps.first().expect("a plan with steps");
+            assert_eq!((first.name.as_str(), first.mark, first.what.as_str()), ("shop_login", "~", "its value or its statement changed"), "{:?}", pl.steps);
+            assert!(pl.steps.iter().any(|s| s.name == "v" && s.mark == "+"), "the new view is made too: {:?}", pl.steps);
+        }
+        .await
+    }
+
+    /// A reader's plan is left without the values it sent, so a guessed value gives the same plan (same asked, so the same id), while an
+    /// applier's plan keeps them (ADR-209).
+    #[test]
+    fn a_reader_of_a_plan_sends_no_values_so_a_guess_changes_nothing() {
+        let sent = || Ask { secrets: BTreeMap::from([("crm".to_string(), "right".to_string())]), ..Default::default() };
+        let mut reader = sent();
+        left_to_appliers(Verb::Plan, false, &mut reader);
+        assert!(reader.secrets.is_empty());
+        assert_eq!(asked(&reader).unwrap(), asked(&Ask::default()).unwrap(), "a wrong value and a right one are the same plan");
+        let mut applier = sent();
+        left_to_appliers(Verb::Plan, true, &mut applier);
+        let mut apply = sent();
+        left_to_appliers(Verb::Apply, false, &mut apply);
+        assert!(applier.secrets.len() == 1 && apply.secrets.len() == 1, "an applier's plan, and an apply, keep their values");
+    }
+
+    /// A plan and a status answer each note as a row, so `CALL plan` and `CALL status` say what a plan can't tell (ADR-209).
+    #[test]
+    fn a_plan_and_a_status_answer_each_note_as_a_row() {
+        let plan_rows = answer_rows(Verb::Plan, &j!({"plan": {"steps": [], "notes": ["secret crm: $crm isn't set here"]}}));
+        assert!(plan_rows.iter().any(|r| r["change"] == "note" && r["mark"] == "?" && r["what"] == "secret crm: $crm isn't set here"), "{plan_rows:?}");
+        let status_rows = answer_rows(Verb::Status, &j!({"status": {"lines": [], "refused": [], "notes": ["n"]}}));
+        assert!(status_rows.iter().any(|r| r["change"] == "note" && r["what"] == "n"), "{status_rows:?}");
     }
 
     /// The migrations' rules, as `migrations_due` says them: a file is (name, text), a run is (name, text, when, captured).

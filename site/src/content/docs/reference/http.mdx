@@ -435,7 +435,7 @@ The command line sends a project's files to these. [Projects](/pondra/guides/pro
 | `files` | the project's files, as an object of path to text. Needed |
 | `env` | the environment whose values apply |
 | `commit` | the git commit, if there is one |
-| `secrets` | values for `$name`, used for this run and never kept |
+| `secrets` | values for `$name`, used for this run and never kept. A plan or a status may leave some out: its answer then says what it can't tell, in `notes`. An apply, a test or a capture needs them all, and names the ones missing (ADR-209) |
 | `prune` | drops what the project no longer has |
 | `force` | for `/plan` and `/apply`: replaces what someone else changed by hand outside an apply. Without it, a tree's apply is refused for each such object, by name (ADR-207) |
 | `test` | for `/apply`: runs the tests after it |
@@ -460,7 +460,7 @@ curl -s localhost:8080/plan -H 'content-type: application/json' -d '{
 | `/plan` | `plan` with its `id`, `asked` (the hash of everything it was made from), `after`, `steps`, `refused`, `tests` and `notes` (when a release path changes after this apply), then `project` and `ok` |
 | `/apply` | `apply`, `status`, `steps`, `tests` and `ok` |
 | `/test` | `tests` and `ok` |
-| `/status` | `status` with `after`, `lines` and `refused`, then `project` and `ok` |
+| `/status` | `status` with `after`, `lines`, `refused` and `notes` (what it can't tell, such as a secret this machine lacks), then `project` and `ok` |
 | `/capture` | `files`, where `null` is a file to remove, then `captured`, `migrations`, `refused` and `ok` |
 
 ## Health and metrics

@@ -235,6 +235,10 @@ To make every apply wait for an approval inside Pondra, wherever it comes from, 
 environment has no reviewers then, so nobody is asked twice. [Approve changes to production](/pondra/guides/approvals/)
 shows how.
 
+Before anyone approves, someone who may read production runs `pondra plan prod` on their own machine, with no secret
+values. A plan goes on without the secrets a machine doesn't have: it shows every change, and says where it can't tell
+whether a secret's value changed. The approver reads what the plan will do, and CI, which has every value, applies it.
+
 ### Protect the lake
 
 Here the lake is protected, and then the protection is lifted, as an admin does it. Lifting is written to

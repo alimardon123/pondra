@@ -92,6 +92,7 @@ struct View {
     now: BTreeMap<String, Current>,
     lines: Vec<Line>,
     refused: Vec<String>,
+    notes: Vec<String>, // what the plan says it can't tell here (a secret this machine lacks, ADR-209)
 }
 
 /// The name of a key (`table sales.orders` is `sales.orders`).
@@ -181,7 +182,7 @@ async fn view(app: &App, ask: &apply::Ask, who: Who) -> Result<View> {
             }
         }
     }
-    Ok(View { p, after: plan.after, now, lines, refused })
+    Ok(View { p, after: plan.after, now, lines, refused, notes: plan.notes })
 }
 
 /// Whether a statement names `full`: by its full name, or unqualified by its short name when only one line
@@ -306,7 +307,7 @@ fn clock(at: &str) -> String { at.replace('T', " ").chars().take(19).collect() }
 /// `POST /status` (`CALL status`): what differs between the project's files and the database, as lines.
 pub async fn status(app: &App, ask: &apply::Ask, who: Who) -> Result<serde_json::Value> {
     let v = view(app, ask, who).await?;
-    Ok(j!({"status": {"after": v.after, "lines": v.lines, "refused": v.refused}, "project": v.p.name, "ok": v.refused.is_empty()}))
+    Ok(j!({"status": {"after": v.after, "lines": v.lines, "refused": v.refused, "notes": v.notes}, "project": v.p.name, "ok": v.refused.is_empty()}))
 }
 
 /// `POST /capture` (`pondra capture NAME…`): the files that write the chosen changed and untracked objects
@@ -318,6 +319,7 @@ pub async fn capture(app: &App, ask: &apply::Ask, who: Who) -> Result<serde_json
     let applier = apply::applier(&who.scope);
     ensure!(who.scope.shows_code(), crate::codes::coded("42501", "permission denied: capture writes each object's definition into the files, so it needs a user who may see them (APPLY, or CLONE ON DATABASE)"));
     let v = view(app, ask, who.clone()).await?;
+    apply::all_values(&v.p)?; // (capture writes what the database holds: it needs every value its environment names)
     // A name chooses the lines it is the name of (a renamed table's old or new name).
     let named = |l: &Line, n: &str| l.name == n || l.to.as_deref() == Some(n);
     let changes: Vec<&Line> = v.lines.iter().filter(|l| l.state != "apply").collect();
