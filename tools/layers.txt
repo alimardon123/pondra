@@ -224,6 +224,7 @@ kept_plans engine
 friendly engine
 front engine
 frugal engine
+function_texts engine
 fsum engine
 fvar engine
 guard engine

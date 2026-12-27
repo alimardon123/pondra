@@ -12,6 +12,8 @@ setup: |
   INSERT INTO orders VALUES (1, 'EU', 10.5), (2, 'US', 20.0), (3, 'EU', 7.25), (4, 'UK', 3.0)
 ---
 
+import Ways from '../../../components/Ways.astro';
+
 A **share** is a list of tables that a company may read. A **recipient** is that company. It gets a profile
 file, and with it reads the share's files straight from your bucket, with its own compute. Your node only
 says which files to read, and signs a link to each one. No key to your bucket leaves, and nothing else in
@@ -157,10 +159,15 @@ db.sql(
 [{'region': 'EU', 'total': 17.75}, {'region': 'UK', 'total': 3.0}, {'region': 'US', 'total': 20.0}]
 ```
 
-```sql
--- Let the attachment go, and its token with it
-DETACH acme;
-```
+<Ways
+  ours
+  sql={`-- Let the attachment go, and its token with it
+    DETACH acme;`}
+  python={`# Let the attachment go, and its token with it
+    db.detach("acme")`}
+  javascript={`// Let the attachment go, and its token with it
+    await db.detach("acme");`}
+/>
 
 ## Share part of a table
 
