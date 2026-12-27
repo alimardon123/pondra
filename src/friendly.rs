@@ -2499,7 +2499,7 @@ pub(crate) fn names_twice(stmt: &Statement) -> Result<()> {
 /// Refused (42701) where `q`, which a table's or a view's columns are made of, gives a name twice.
 pub(crate) fn made_twice(q: &Query) -> Result<()> { twice_seen(q, &[]).first().map_or(Ok(()), |name| Err(given_twice(name))) }
 
-fn given_twice(name: &str) -> anyhow::Error { crate::codes::coded("42701", format!("column \"{name}\" specified more than once")).into() }
+pub(crate) fn given_twice(name: &str) -> anyhow::Error { crate::codes::coded("42701", format!("column \"{name}\" specified more than once")).into() }
 
 /// The name a SELECT's item is written with: its AS, or a bare column's name (the last part); a quoted name as written, any
 /// other in lower case.

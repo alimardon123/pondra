@@ -33770,7 +33770,7 @@ mod tests {
                 ("3D000", &["CREATE DATABASE x CLONE nope", "ALTER DATABASE nope REFRESH a", "DROP SEQUENCE nodb.x.y"]),
                 // (it is there already)
                 ("42P07", &["CREATE MATERIALIZED VIEW a AS SELECT v, count(*) AS c FROM b GROUP BY v"]),
-                ("42701", &["CREATE TABLE c (id INT, id INT)"]),
+                ("42701", &["CREATE TABLE c (id INT, id INT)", "CREATE TABLE c (id INT, LIKE b)", "CREATE TABLE c (LIKE a, LIKE b)", "CREATE TABLE c (n, n) AS SELECT 1, 2"]),
                 // (it is another kind of thing)
                 ("42809", &["DROP TABLE mv", "ALTER MATERIALIZED VIEW a DETACH"]),
                 // (words that don't read)

@@ -1554,7 +1554,13 @@ async fn definition_of(from: &Lake, table: &ast::ObjectName, taken: crate::rules
         return Ok((read(&sql)?, BTreeMap::new()));
     }
     if let Ok((other, local)) = crate::ddl::resolve(from, &name).await {
-        if let Some(m) = other.as_deref().unwrap_or(from).cat.get::<TableMeta>(&table_key(&local)).await? {
+        let lake = other.as_deref().unwrap_or(from);
+        // (as the open transaction has it: one it made or altered; one it dropped, the SELECT above refused)
+        let meta = match crate::txn::own_in(lake, &local) {
+            Some(own) => own,
+            None => lake.cat.get::<TableMeta>(&table_key(&local)).await?.map(Arc::new),
+        };
+        if let Some(m) = meta {
             if taken.indexes && !m.merge.is_empty() {
                 return Err(crate::codes::coded("0A000", format!("LIKE {name} INCLUDING INDEXES: {name} adds up the rows of a key as they come; use SHOW CREATE TABLE {name}, or EXCLUDING INDEXES")));
             }
@@ -1578,6 +1584,10 @@ async fn definition_of(from: &Lake, table: &ast::ObjectName, taken: crate::rules
 async fn spec_planned_body(c: &ast::CreateTable, from: &Lake, files: bool, scope: &crate::rights::Scope) -> Result<(String, Option<SessionContext>)> {
     let like = liked(c, from, scope).await?;
     let c = like.as_ref().unwrap_or(c);
+    let mut names = std::collections::HashSet::new();
+    if let Some(twice) = c.columns.iter().map(|col| ident(&col.name)).find(|name| !names.insert(name.clone())) {
+        return Err(crate::friendly::given_twice(&twice));
+    }
     // (C2: made on another engine's metadata file, checked here, outside the lake's lock: `registration`)
     let registered = match registers(c) {
         true => Some(registration(c, from).await?),

@@ -236,8 +236,9 @@ pub async fn door_placed(lake: &Lake, input: &str, skip: &HashSet<String>, scope
         return Ok((format!("{} WHERE {rows}", Box::pin(door(lake, grant, skip, scope)).await?), Places::Lost));
     }
     let inlined = crate::languages::inline(sql)?; // (`spark_sql('…')` first: its text is placed like any SQL's)
-    let places = printed(&inlined, sql, places);
-    let sql = inlined.as_str();
+    let whole = crate::whole_table::select(&inlined)?; // (and `TABLE t`, whose name the parse gives no walk: it was public's t)
+    let places = printed(&whole, sql, places);
+    let sql = whole.as_ref();
     if let Some(out) = head(lake, &path, sql, &HEADS, scope).await? {
         return Ok((out, Places::Lost));
     }
