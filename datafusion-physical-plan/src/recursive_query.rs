@@ -30,6 +30,8 @@ use crate::execution_plan::{Boundedness, EmissionType, reset_plan_states};
 use crate::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, RecordOutput,
 };
+use crate::repartition::RepartitionExec;
+use crate::work_table::WorkTableExec;
 use crate::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
     RecordBatchStream, ReplaceChildrenOptions, SendableRecordBatchStream,
@@ -284,6 +286,8 @@ struct RecursiveQueryStream {
     work_table: Arc<WorkTable>,
     /// The dynamic part (recursive term) as is (without being executed)
     recursive_term: Arc<dyn ExecutionPlan>,
+    /// The same as a step of few rows runs it ([`undealt`]), once there was one.
+    undealt_term: Option<Arc<dyn ExecutionPlan>>,
     /// The static part (static term) as a stream. If the processing of this
     /// part is completed, then it will be None.
     static_stream: Option<SendableRecordBatchStream>,
@@ -323,6 +327,7 @@ impl RecursiveQueryStream {
             task_context,
             work_table,
             recursive_term,
+            undealt_term: None,
             static_stream: Some(static_stream),
             recursive_stream: None,
             schema,
@@ -381,11 +386,44 @@ impl RecursiveQueryStream {
         // Downstream plans should not expect any partitioning.
         let partition = 0;
 
-        let recursive_plan = reset_plan_states(Arc::clone(&self.recursive_term))?;
+        let term = if total_length <= self.task_context.session_config().batch_size() {
+            if self.undealt_term.is_none() {
+                self.undealt_term = Some(undealt(Arc::clone(&self.recursive_term))?);
+            }
+            self.undealt_term.as_ref().unwrap_or(&self.recursive_term)
+        } else {
+            &self.recursive_term
+        };
+        let recursive_plan = reset_plan_states(Arc::clone(term))?;
         self.recursive_stream =
             Some(recursive_plan.execute(partition, Arc::clone(&self.task_context))?);
         self.poll_next(cx)
     }
+}
+
+/// The recursive term as a step of few rows runs it: the work table's rows aren't dealt out
+/// to every core. A round robin moves whole batches, so one batch goes to one of them
+/// anyway, and the tasks, channels and waits it starts were most of such a step's time.
+fn undealt(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    fn reads_the_work_table(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        match plan.children()[..] {
+            [] => plan.is::<WorkTableExec>(),
+            [input] => reads_the_work_table(input),
+            _ => false,
+        }
+    }
+    plan.transform_up(|plan| {
+        Ok(match plan.downcast_ref::<RepartitionExec>() {
+            Some(dealt)
+                if matches!(dealt.partitioning(), Partitioning::RoundRobinBatch(_))
+                    && reads_the_work_table(dealt.input()) =>
+            {
+                Transformed::yes(Arc::clone(dealt.input()))
+            }
+            _ => Transformed::no(plan),
+        })
+    })
+    .data()
 }
 
 fn assign_work_table(
@@ -516,10 +554,17 @@ fn new_groups_mask(groups: &[usize], size_before: usize) -> BooleanArray {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coalesce_partitions::CoalescePartitionsExec;
     use crate::empty::EmptyExec;
+    use crate::filter::FilterExec;
     use crate::projection::ProjectionExec;
+    use crate::test::TestMemoryExec;
+    use crate::{collect, displayable};
 
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::array::{AsArray, Int64Array};
+    use arrow::datatypes::{DataType, Field, Int64Type, Schema};
+    use datafusion_expr::Operator;
+    use datafusion_physical_expr::expressions::{binary, col, lit};
 
     fn empty_exec(fields: Vec<Field>) -> Arc<dyn ExecutionPlan> {
         Arc::new(EmptyExec::new(Arc::new(Schema::new(fields))))
@@ -579,6 +624,56 @@ mod tests {
         assert!(exec.schema().field(0).is_nullable());
         assert!(exec.static_term().schema().field(0).is_nullable());
         assert!(exec.recursive_term().schema().field(0).is_nullable());
+        Ok(())
+    }
+
+    /// 0, and then `n + 1` of the step before while it is under `last`, dealt out as a
+    /// planner deals it, of `rows` rows each step.
+    async fn counted(rows: usize, last: i64) -> Result<Vec<i64>> {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let first = Int64Array::from(vec![0; rows]);
+        let first = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(first)])?;
+        let input = Arc::new(WorkTableExec::new(
+            "r".to_string(),
+            Arc::clone(&schema),
+            None,
+        )?);
+        let dealt = RepartitionExec::try_new(input, Partitioning::RoundRobinBatch(4))?;
+        let n = || col("n", &schema);
+        let under = binary(n()?, Operator::Lt, lit(last), &schema)?;
+        let kept = Arc::new(FilterExec::try_new(under, Arc::new(dealt))?);
+        let next = binary(n()?, Operator::Plus, lit(1i64), &schema)?;
+        let next = ProjectionExec::try_new([(next, "n".to_string())], kept)?;
+        let term = Arc::new(CoalescePartitionsExec::new(Arc::new(next)));
+        assert!(shown(term.as_ref()).contains("RoundRobin"));
+        assert!(!shown(undealt(Arc::clone(&term) as _)?.as_ref()).contains("RoundRobin"));
+        let exec = RecursiveQueryExec::try_new(
+            "r".to_string(),
+            Arc::clone(&schema),
+            TestMemoryExec::try_new_exec(&[vec![first]], Arc::clone(&schema), None)?,
+            term,
+            false,
+        )?;
+        let batches = collect(Arc::new(exec), Arc::new(TaskContext::default())).await?;
+        let numbers = batches.iter().flat_map(|batch| {
+            let numbers = batch.column(0).as_primitive::<Int64Type>();
+            numbers.values().to_vec()
+        });
+        Ok(numbers.collect())
+    }
+
+    fn shown(plan: &dyn ExecutionPlan) -> String {
+        displayable(plan).indent(false).to_string()
+    }
+
+    /// A step of few rows and one of many (they go to every core) make the same rows.
+    #[tokio::test]
+    async fn steps_of_few_and_of_many_rows_count_alike() -> Result<()> {
+        assert_eq!(counted(1, 100).await?, (0..=100).collect::<Vec<_>>());
+        let many = counted(10_000, 3).await?;
+        for n in 0..=3 {
+            assert_eq!(many.iter().filter(|&&m| m == n).count(), 10_000);
+        }
         Ok(())
     }
 }

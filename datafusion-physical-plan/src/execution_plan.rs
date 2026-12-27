@@ -1997,11 +1997,21 @@ pub fn check_not_null_constraints(
 /// * represents a recursive query.
 ///
 pub fn reset_plan_states(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-    plan.transform_up(|plan| {
-        let new_plan = Arc::clone(&plan).reset_state()?;
-        Ok(Transformed::yes(new_plan))
-    })
-    .data()
+    let children = plan.children();
+    if children.is_empty() {
+        return plan.reset_state();
+    }
+    let children = children
+        .into_iter()
+        .map(|child| reset_plan_states(Arc::clone(child)))
+        .collect::<Result<_>>()?;
+    // (a child made anew says of itself what the one before it did, so nothing is worked
+    // out again: each step of a recursive query comes through here)
+    plan.replace_children(
+        children,
+        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+    )?
+    .reset_state()
 }
 
 /// Check if the `plan` children has the same properties as passed `children`.

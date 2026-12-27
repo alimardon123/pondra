@@ -2399,9 +2399,12 @@ where
             single_decimal_to_float_lossy::<D, F>(&as_float, x, <i32 as From<i8>>::from(*scale))
                 as f32
         }),
-        Float64 => cast_decimal_to_float::<D, Float64Type, _>(array, |x| {
-            single_decimal_to_float_lossy::<D, F>(&as_float, x, <i32 as From<i8>>::from(*scale))
-        }),
+        Float64 => match narrow_decimal_to_f64(array, *scale) {
+            Some(quick) => Ok(Arc::new(quick)),
+            None => cast_decimal_to_float::<D, Float64Type, _>(array, |x| {
+                single_decimal_to_float_lossy::<D, F>(&as_float, x, <i32 as From<i8>>::from(*scale))
+            }),
+        },
         Utf8View => value_to_string_view(array, cast_options),
         Utf8 => value_to_string::<i32>(array, cast_options),
         LargeUtf8 => value_to_string::<i64>(array, cast_options),

@@ -579,7 +579,9 @@ pub fn parse_string_to_decimal_native<T: DecimalType>(
 where
     T::Native: DecimalCast + ArrowNativeTypeOp,
 {
-    if let Some(value) = plain_decimal(value_str.as_bytes(), scale).and_then(T::Native::from_decimal) {
+    if let Some(value) =
+        plain_decimal(value_str.as_bytes(), scale).and_then(T::Native::from_decimal)
+    {
         return Ok(value);
     }
     let value_str = value_str.trim();
@@ -982,20 +984,83 @@ where
     Ok(Arc::new(array))
 }
 
+/// The DOUBLEs of a column of `Decimal128` whose numbers all fit 64 bits, as nearly every
+/// column's do: they are turned many at a time, where one of 128 bits is a call each.
+pub(crate) fn narrow_decimal_to_f64(array: &dyn Array, scale: i8) -> Option<Float64Array> {
+    let array = array.as_primitive_opt::<Decimal128Type>()?;
+    let narrow = |values: &[i128]| {
+        values
+            .iter()
+            .fold(true, |all, &v| all & (v as i64 as i128 == v))
+    };
+    if !array.values().chunks(64).all(narrow) {
+        return None;
+    }
+    let unit = 10_f64.powi(scale.into());
+    Some(array.unary(|v| v as i64 as f64 / unit))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Numbers of 64 bits and of more are the DOUBLEs they were, the ends of 64 bits, NULLs and
+    /// a scale under zero among them.
+    #[test]
+    fn test_narrow_decimal_to_f64() {
+        let ends = [
+            0,
+            1,
+            -1,
+            123_456_789,
+            (1 << 53) + 1,
+            i64::MAX as i128,
+            i64::MIN as i128,
+        ];
+        let past = [i64::MAX as i128 + 1, i64::MIN as i128 - 1, i128::MAX];
+        for scale in [-3, 0, 2, 18] {
+            let (as_float, by) = (|v: i128| v as f64, scale as i32);
+            let slow = |v| single_decimal_to_float_lossy::<Decimal128Type, _>(&as_float, v, by);
+            let all =
+                (0..200).map(|i| (i % 9 != 4).then(|| ends[i % ends.len()] / (1 + i as i128 / 7)));
+            let array = Decimal128Array::from_iter(all.clone());
+            let quick = narrow_decimal_to_f64(&array, scale).unwrap();
+            assert_eq!(quick, Float64Array::from_iter(all.map(|v| v.map(slow))));
+            for v in past {
+                let array = Decimal128Array::from_iter_values(ends.into_iter().chain([v]));
+                assert!(narrow_decimal_to_f64(&array, scale).is_none());
+            }
+        }
+    }
 
     /// A plain text is read in one pass as the slow way reads it, whose own texts begin with a space here.
     #[test]
     fn test_plain_decimal() {
         let parts = [
-            "0", "00", "1", "4", "5", "49", "50", "99", "123456789", "999999999", ".", ".", "-", "+", " ", "e2", "é",
+            "0",
+            "00",
+            "1",
+            "4",
+            "5",
+            "49",
+            "50",
+            "99",
+            "123456789",
+            "999999999",
+            ".",
+            ".",
+            "-",
+            "+",
+            " ",
+            "e2",
+            "é",
         ];
         let (mut seed, mut plain) = (7usize, 0);
         for _ in 0..200_000 {
             let mut next = |most: usize| {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 (seed >> 33) % most
             };
             let sign = ["", "", "-", "+"][next(4)];
