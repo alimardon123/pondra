@@ -1467,7 +1467,7 @@ mod tests {
         ("CREATE TABLE t (a UUID[])", "0A000", "an array of uuids isn't kept yet"),
         ("CREATE TABLE t (a INT, UNIQUE (zz))", "42703", "column \"zz\" named in a constraint does not exist"),
         ("CREATE TABLE t (a INT PRIMARY KEY, b INT, FOREIGN KEY (zz) REFERENCES s (x) NOT ENFORCED)", "42703", "named in a constraint does not exist"),
-        ("CREATE TABLE t (id TEXT GENERATED ALWAYS AS IDENTITY)", "42P16", "is an identity column: it counts in smallint, integer or bigint, not Utf8"),
+        ("CREATE TABLE t (id TEXT GENERATED ALWAYS AS IDENTITY)", "42P16", "is an identity column: it counts in smallint, integer or bigint, not text"),
         ("CREATE TABLE t (a INT REFERENCES s (x) ON DELETE CASCADE NOT ENFORCED)", "0A000", "ON DELETE CASCADE: nothing cascades"),
         ("CREATE TABLE t (a INT, FOREIGN KEY (a) REFERENCES s (x) ON UPDATE SET NULL NOT ENFORCED)", "0A000", "ON UPDATE SET NULL: nothing cascades"),
         ("CREATE TABLE t (a INT REFERENCES s (x) MATCH PARTIAL NOT ENFORCED)", "0A000", "MATCH PARTIAL not yet implemented"),
