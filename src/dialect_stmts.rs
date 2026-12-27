@@ -441,7 +441,7 @@ fn headed(s: &[Token]) -> Option<String> {
             let at = if is(1, "OR") && is(2, "REPLACE") { 3 } else { 1 };
             if is(at, "STREAM") && matches!(w(name(s, at + 1).1).as_deref(), Some("ON")) {
                 let (t, _) = name(s, name(s, at + 1).1 + 2);
-                return Some(format!("CREATE STREAM … ON TABLE is Snowflake's: here GET /watch/{t}?changes=true follows a table's changes as they commit (db.watch('{t}', changes=True) in Python)"));
+                return Some(format!("CREATE STREAM … ON TABLE is Snowflake's: here WATCH {t} follows a table's changes as they commit, and changes({t}, since => x) in a FROM reads those since a place"));
             }
             let at = if is(1, "UNIQUE") { 2 } else { 1 };
             let kind = w(at).filter(|k| k == "CLUSTERED" || k == "NONCLUSTERED")?;
@@ -522,7 +522,7 @@ mod tests {
         assert!(said("SELECT o.id, f.value FROM orders o, LATERAL FLATTEN(INPUT => SPLIT(o.tags, ',')) f").starts_with("FLATTEN(INPUT => …) is Snowflake's: unnest the array"));
         assert_eq!(said("SELECT VERSION(), DATABASE(), CURRENT_USER()"), "DATABASE() is MySQL's: write current_database()");
         assert_eq!(said("select user()"), "USER() is MySQL's: write current_user (no parentheses)");
-        assert!(said("CREATE OR REPLACE STREAM orders_stream ON TABLE orders").contains("GET /watch/orders?changes=true"));
+        assert!(said("CREATE OR REPLACE STREAM orders_stream ON TABLE orders").contains("WATCH orders follows"));
         assert_eq!(said("commit prepared 'order-5'"), "COMMIT PREPARED ends a transaction that PREPARE TRANSACTION kept, which isn't built here: write COMMIT in the session that began it");
         assert!(said("ROLLBACK /* now */ PREPARED 'order-5'").starts_with("ROLLBACK PREPARED ends a transaction"));
         assert!(refusal("COMMIT").is_none() && refusal("ROLLBACK AND CHAIN").is_none());

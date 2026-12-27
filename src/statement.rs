@@ -772,7 +772,7 @@ pub(crate) fn begins_a_query(one: &str) -> bool {
         one = crate::text::first_word(inner);
     }
     match crate::text::head(one).as_str() {
-        "select" | "values" | "from" | "table" | "show" | "describe" | "summarize" => true,
+        "select" | "values" | "from" | "table" | "show" | "describe" | "summarize" | "watch" => true,
         "with" | "explain" => !["insert", "update", "delete", "merge"].iter().any(|w| crate::text::mentions(one, w)),
         _ => false,
     }

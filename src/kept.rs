@@ -86,7 +86,7 @@ const GRANT_EXECUTE: &str = "GRANT EXECUTE comes in 1.1, with pipelines; until t
 const ADVISORY: &str = "{}: shared advisory locks aren't built yet; pg_advisory_lock takes an exclusive one";
 /// What LISTEN, NOTIFY and `pg_notify` say; `{}` is the statement's words or the function's name. Migration tools
 /// send these first, so the answer says what streams rows instead.
-const LISTEN: &str = "{}: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit";
+const LISTEN: &str = "{}: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, WATCH t streams a table's changes as they commit (over HTTP, GET /watch/{table} too)";
 
 /// A step's `ON FAILURE [OF step]` or `ALWAYS` in a task's head (`runs::task`), or the older `AFTER … FAILED`: a pipeline
 /// step's, not a task's.
