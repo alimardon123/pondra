@@ -42,7 +42,7 @@ use crate::util::seen::Seen;
 /// The column's dictionary, and the places in it of the page under way.
 #[derive(Default)]
 struct Dictionary {
-    seen: Seen<[u64; 2]>,
+    seen: Seen,
     values: Vec<i128>,
     places: Vec<u64>,
 }
@@ -93,13 +93,11 @@ impl DecimalEncoder {
             }
             return;
         };
+        let word_of = |v: i128| [v as u64, (v >> 64) as u64];
         for v in values {
-            let word = [v as u64, (v >> 64) as u64];
-            let place = seen.find(word, |_| true).unwrap_or_else(|slot| {
-                let place = all.len() as u32;
+            let place = seen.find(word_of(v), |place| all[place as usize] == v).unwrap_or_else(|slot| {
                 all.push(v);
-                seen.add(slot, word, place);
-                place
+                seen.add(slot, word_of(v), |place| word_of(all[place as usize]))
             });
             places.push(place as u64);
         }

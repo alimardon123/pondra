@@ -89,7 +89,7 @@ pub struct DictEncoder<T: DataType> {
     interner: Interner<KeyStorage<T>>,
 
     /// Where each value is, of a type whose values are numbers (`ParquetValueType::word`): the interner's own table isn't used then.
-    seen: Option<Seen<u64>>,
+    seen: Option<Seen>,
 
     /// The buffered indices
     indices: Vec<u64>,
@@ -164,12 +164,12 @@ impl<T: DataType> Encoder<T> for DictEncoder<T> {
         self.indices.reserve(values.len());
         if let Some(seen) = &mut self.seen {
             let storage = self.interner.storage_mut();
+            let word_of = |v: &T::T| v.word().expect("a number");
             for v in values {
-                let word = v.word().expect("a number");
-                let place = seen.find(word, |_| true).unwrap_or_else(|slot| {
-                    let place = storage.push(v) as u32;
-                    seen.add(slot, word, place);
-                    place
+                let word = word_of(v);
+                let place = seen.find(word, |place| word_of(storage.get(place as u64)) == word).unwrap_or_else(|slot| {
+                    storage.push(v);
+                    seen.add(slot, word, |place| word_of(storage.get(place as u64)))
                 });
                 self.indices.push(place as u64);
             }
