@@ -7,6 +7,9 @@
 //! left out then. And where a step over a sort works something out, it deals the rows out to every core and gathers them as they
 //! come: `SELECT upper(name) FROM (SELECT * FROM t ORDER BY a) q` gave rows in any order once they were more than one batch.
 //!
+//! And a sort by `y, x` over the first rows by `y` of partitions that each come sorted by both went below their merge, which
+//! still merged by `y` alone: the rows came in the order of `y` only (12-27).
+//!
 //! So what a limit cuts by an order that doesn't show is planned by itself, and so is a limit below a step that asks for an
 //! order: the rule sees each as one step with nothing below. The steps over a sort, up to the limit or to the answer, take its
 //! rows as they come (`over`).
@@ -52,10 +55,11 @@ pub(crate) fn opened(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPl
 /// `plan` with each limit below a step that asks for an order (`asked`: one over `plan` does), and the rows of one that are sorted
 /// by a column they don't show, placed and held as one step.
 fn held(rule: &dyn PhysicalOptimizerRule, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions, asked: bool) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let firsts = || plan.is::<SortExec>() && plan.fetch().is_some(); // (a sort that has its LIMIT)
+    if asked && (plan.is::<GlobalLimitExec>() || firsts()) {
+        return Ok(Transformed::yes(one_step(placed(rule, plan, config)?)));
+    }
     if plan.is::<GlobalLimitExec>() {
-        if asked {
-            return Ok(Transformed::yes(one_step(placed(rule, plan, config)?)));
-        }
         let rows = plan.children()[0].clone();
         if !sort(&rows) && through(&rows, sort) {
             let rows = one_step(over(rule, rows, sort, config)?);
