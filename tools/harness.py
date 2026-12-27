@@ -131,6 +131,9 @@ def hot_settled(port):
     return held[0]
 
 
+REAL_POPEN = subprocess.Popen
+
+
 class Popen(subprocess.Popen):
     """A Pondra program that doesn't end in its time says where it waits before its test gives up and kills it (`where_it_waits`).
     A `pondra sql` beside three nodes didn't end once, on 12-24, and the test's log told nothing but that."""
@@ -162,9 +165,12 @@ def where_it_waits(pid, e):
             return ""
     said = lambda b: (b.decode(errors="replace") if isinstance(b, bytes) else b or "")[-2000:]
     out = [f"{e}\nit printed: {said(e.output)!r}\non stderr: {said(e.stderr)}"]
-    for t in sorted(os.listdir(f"/proc/{pid}/task"), key=int):
-        at = f"/proc/{pid}/task/{t}"
-        out.append(f"thread {t} {read(at + '/comm')}: {read(at + '/stat').rpartition(')')[2].split()[:1]} {read(at + '/wchan')} syscall {read(at + '/syscall')}")
+    def threads(pid):  # (each with its state and the time it has run, in clock ticks)
+        for t in sorted(os.listdir(f"/proc/{pid}/task"), key=int):
+            at = f"/proc/{pid}/task/{t}"
+            stat = read(at + "/stat").rpartition(")")[2].split()
+            yield f"thread {t} {read(at + '/comm')}: {stat[:1]} ran {stat[11:13]} {read(at + '/wchan')} syscall {read(at + '/syscall')}"
+    out += threads(pid)
     open_ = {link(f"/proc/{pid}/fd/{f}"): f for f in os.listdir(f"/proc/{pid}/fd")}
     out += [f"open: {f} {name}" for name, f in open_.items()]
     for row in read(f"/proc/{pid}/net/tcp").splitlines()[1:]:
@@ -181,7 +187,15 @@ def where_it_waits(pid, e):
                     answer = call(n.port, "POST", "/sql", ask.encode(), timeout=5, headers=owner)
                 except Exception as why:
                     answer = f"no answer: {why}"
+                    if "401" in str(why):  # (a node whose users sign in: asked with the lake's own key, as the program that hangs asked it)
+                        try:
+                            asked = REAL_POPEN([BIN, "sql", *n.args[2:4], ask], env=n.env, cwd=n.cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                            answer = asked.communicate(timeout=10)[0]
+                        except subprocess.TimeoutExpired:
+                            asked.kill()
+                            answer = "no answer in 10 s"
                 out.append(f"node :{n.port}, asked {ask}: {str(answer)[:1000]}")
+            out += [f"node :{n.port}'s {t}" for t in threads(n.p.pid)]
             out.append(f"node :{n.port}'s stderr: {read(n.log)[-1000:]}")
     return "\n".join(out)
 
