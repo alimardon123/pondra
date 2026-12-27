@@ -216,7 +216,7 @@ fn granted_kind(word: &str) -> Option<&'static crate::objects::Kind> {
 /// What a statement about users changes: the leader carries it out (`ddl::Ddl::Users`). A password
 /// is turned into its verifier where the statement arrives: it goes no further.
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(tag = "do", rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum Change {
     Create { name: String, login: bool, if_not_exists: bool, verifier: Option<Verifier>, superuser: bool, #[serde(default)] limits: Limits },
     Alter { name: String, verifier: Option<Verifier>, superuser: Option<bool>, #[serde(default)] limits: Limits, #[serde(default)] login: Option<bool> },
@@ -236,6 +236,7 @@ pub enum Change {
     // (Postgres's words for what is so here already: `pg_roles.rs`)
     Stands(crate::pg_roles::Standing),
 }
+pondra_base::kind_inside!(Change, "do");
 
 
 // ---------------------------------------------------------------- identity providers (ADR-074)
