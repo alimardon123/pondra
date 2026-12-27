@@ -1,0 +1,271 @@
+---
+title: Speed up reads with partitions and clustering
+description: Lay a table's files out so a query opens fewer. Partition by a day or a value, sort by a column, and index an id.
+setup: |
+  DROP TABLE IF EXISTS readings;
+  DROP TABLE IF EXISTS sensor_readings;
+  DROP TABLE IF EXISTS daily_readings;
+  DROP TABLE IF EXISTS day_sensor_readings;
+  CREATE TABLE readings (sensor VARCHAR, ts TIMESTAMP, temp DOUBLE);
+  INSERT INTO readings VALUES
+    ('s1', TIMESTAMP '2026-09-27 10:00:00', 20.5),
+    ('s2', TIMESTAMP '2026-09-27 11:00:00', 19.0),
+    ('s1', TIMESTAMP '2026-09-28 10:00:00', 21.0),
+    ('s3', TIMESTAMP '2026-09-29 09:00:00', 18.2)
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A query reads every file of a table, unless the layout lets it skip some. `PARTITION BY` keeps each day's or each value's
+rows in files of their own. `CLUSTER BY` sorts each file, so a filter on the sorted column skips most of it. Both are set
+when the table is made, and they apply to the files written from then on.
+
+| You have | Use |
+|---|---|
+| a filter on a time range, such as one day | [`PARTITION BY day(ts)`](#partition-by-day) |
+| a filter on one column, such as a sensor | [`CLUSTER BY`](#cluster-by-the-columns-you-filter-on) |
+| both | [`PARTITION BY` and `CLUSTER BY` together](#do-both) |
+| a filter on a value that may lie anywhere, such as an order's id | [`CREATE INDEX`](#index-a-value-that-lies-anywhere) |
+
+The examples start from four readings of three sensors, over three days:
+
+```sql
+-- Every reading, as it was written
+SELECT * FROM readings ORDER BY ts;
+```
+
+```text
++--------+---------------------+------+
+| sensor | ts                  | temp |
++--------+---------------------+------+
+| s1     | 2026-09-27T10:00:00 | 20.5 |
+| s2     | 2026-09-27T11:00:00 | 19.0 |
+| s1     | 2026-09-28T10:00:00 | 21.0 |
+| s3     | 2026-09-29T09:00:00 | 18.2 |
++--------+---------------------+------+
+```
+
+## When it pays
+
+It pays on a big table, written in many files, that is read with a narrow filter. A table of a few rows lives in one
+file, and a query reads that file whole whatever the layout.
+
+Sorting has a cost. [Measured on 8 million rows](/pondra/concepts/lake-format/#small-files-and-merging),
+a query for one user ran 6.4 times faster with `CLUSTER BY`, and a full scan ran 0.6 times as fast, since sorted
+columns compress worse. Choose the column your queries filter on most, and no other.
+
+## Cluster by the columns you filter on
+
+`CLUSTER BY` sorts each new file by the columns you name. A filter on one of them then reads only the part of each file
+that holds it.
+
+```sql
+-- Readings, with each file sorted by sensor
+CREATE TABLE sensor_readings (
+  sensor VARCHAR,
+  ts     TIMESTAMP,
+  temp   DOUBLE
+)
+CLUSTER BY (sensor);
+
+-- Write the readings: each file comes out sorted
+INSERT INTO sensor_readings SELECT * FROM readings;
+
+-- One sensor's readings
+SELECT sensor, ts, temp
+FROM sensor_readings
+WHERE sensor = 's1'
+ORDER BY ts;
+```
+
+```text
++--------+---------------------+------+
+| sensor | ts                  | temp |
++--------+---------------------+------+
+| s1     | 2026-09-27T10:00:00 | 20.5 |
+| s1     | 2026-09-28T10:00:00 | 21.0 |
++--------+---------------------+------+
+```
+
+With two or more columns, the rows follow a Hilbert curve, so a filter on any one of them still skips most of a file.
+[CREATE TABLE](/pondra/sql/create-table/#cluster-by) has the clause in full.
+
+## Partition by day
+
+`PARTITION BY` keeps one partition in each file, so a filter on the partition's value opens only the files of that value.
+Here each day is one file.
+
+**When to use it:** a big table that is read one day, or one month, at a time.
+
+```sql
+-- One partition per day, so one file per day
+CREATE TABLE daily_readings (
+  sensor VARCHAR,
+  ts     TIMESTAMP,
+  temp   DOUBLE
+)
+PARTITION BY day(ts);
+
+INSERT INTO daily_readings SELECT * FROM readings;
+
+-- Write the rows into their files now, one file for each day
+CHECKPOINT;
+
+-- The readings from the 28th on
+SELECT sensor, ts, temp
+FROM daily_readings
+WHERE ts >= TIMESTAMP '2026-09-28 00:00:00'
+ORDER BY ts;
+```
+
+```text
++--------+---------------------+------+
+| sensor | ts                  | temp |
++--------+---------------------+------+
+| s1     | 2026-09-28T10:00:00 | 21.0 |
+| s3     | 2026-09-29T09:00:00 | 18.2 |
++--------+---------------------+------+
+```
+
+The filter may also cut the time itself. `CAST(ts AS DATE) = '2026-09-28'`, `date_trunc('month', ts) = '2026-09-01'` and
+`year(ts) = 2026` skip files as the range of times does.
+
+`day` takes a timestamp or a date. `year`, `month` and `hour` do the same at those sizes, and `bucket(n, col)` and
+`truncate(w, col)` split other values. [CREATE TABLE](/pondra/sql/create-table/#partition-by) has each form.
+
+## Do both
+
+Partition by the time, and sort each partition by the column you filter on. A query with a range of days and one sensor
+then opens the days in range, and skips most of each of their files.
+
+```sql
+-- Partitioned by day, and sorted by sensor inside each day
+CREATE TABLE day_sensor_readings (
+  sensor VARCHAR,
+  ts     TIMESTAMP,
+  temp   DOUBLE
+)
+PARTITION BY day(ts)
+CLUSTER BY (sensor);
+
+INSERT INTO day_sensor_readings SELECT * FROM readings;
+
+-- Sensor s1 since the 28th
+SELECT sensor, ts, temp
+FROM day_sensor_readings
+WHERE sensor = 's1' AND ts >= TIMESTAMP '2026-09-28 00:00:00'
+ORDER BY ts;
+```
+
+```text
++--------+---------------------+------+
+| sensor | ts                  | temp |
++--------+---------------------+------+
+| s1     | 2026-09-28T10:00:00 | 21.0 |
++--------+---------------------+------+
+```
+
+## Index a value that lies anywhere
+
+A table sorted by time can't also be sorted by a trace's id, so every file may hold any id. `CREATE INDEX` gives each file
+written from then on a Bloom filter for the column. A filter for one id then skips the parts of a file that can't hold it.
+
+**When to use it:** a big table where you look up one id or one name that no layout keeps together.
+
+```sql
+-- Each file written from now on carries a filter for its sensors
+CREATE INDEX ON readings (sensor);
+
+-- One sensor's readings: parts of a file without s3 are skipped
+SELECT sensor, ts, temp
+FROM readings
+WHERE sensor = 's3';
+```
+
+```text
++--------+---------------------+------+
+| sensor | ts                  | temp |
++--------+---------------------+------+
+| s3     | 2026-09-29T09:00:00 | 18.2 |
++--------+---------------------+------+
+```
+
+Measured on 11.2 million log lines, a search for a value that is not there took 36 ms with an index and 129 ms without.
+The filters made the load a quarter slower, so index the columns you look values up by, and no others.
+[CREATE INDEX](/pondra/sql/create-index/) says which types have one.
+
+## Search a text for a word
+
+`LIKE '%word%'` reads the whole column, since a word may stand in any row. An index with `gin_trgm_ops` keeps the words
+of each stretch of rows, so the search reads only the stretches that may match.
+
+**When to use it:** a big table of log lines or messages, searched for an id, an address or an error's name.
+
+```sql
+-- A log, with its words kept for LIKE
+CREATE TABLE log_lines (id BIGINT, message VARCHAR);
+CREATE INDEX ON log_lines USING gin (message gin_trgm_ops);
+
+-- Three lines of the log
+INSERT INTO log_lines VALUES
+  (1, 'started'), (2, 'failed with ERR-2471'), (3, 'stopped');
+
+-- The lines with one error
+SELECT id, message
+FROM log_lines
+WHERE message LIKE '%ERR-2471%';
+```
+
+```text
++----+----------------------+
+| id | message              |
++----+----------------------+
+| 2  | failed with ERR-2471 |
++----+----------------------+
+```
+
+Measured on 11.2 million log lines, a search for one id took 121 ms with the index and 648 ms without. A word that most
+lines have takes as long as before, and a load takes twice as long. [CREATE INDEX](/pondra/sql/create-index/#words-for-like)
+has the rest.
+
+## Check that files are skipped
+
+`EXPLAIN` lists the files a query will open. A filter on the partition leaves out the files of the other days, and the
+plan shows only the rest. Without the filter, it lists all three.
+
+```sql
+-- The files a query on the 29th opens
+EXPLAIN
+SELECT sensor, temp
+FROM daily_readings
+WHERE ts >= TIMESTAMP '2026-09-29 00:00:00';
+```
+
+```text other
+DataSourceExec: file_groups={1 group: [[…parquet]]}, …
+```
+
+One file is listed, where the table has three days. A node counts the files it reads and the ones it skips, in
+`pondra_files_scanned_total` and `pondra_files_skipped_total`: see [Metrics](/pondra/reference/metrics/).
+
+Inside each file, Parquet keeps the smallest and largest value of each row group and of each page. A filter skips the
+groups and pages that can't match, so a query on a sorted column reads only a few of them.
+
+<Aside type="caution">
+A new layout applies to the files written from then on. Files already written keep their order until they are merged.
+[ALTER TABLE](/pondra/sql/alter-table/) changes a layout, and says what it can't change.
+</Aside>
+
+## Good to know
+
+- `PARTITION BY week(ts)` is refused. The forms are `year`, `month`, `day` and `hour` of a time, and `bucket` and `truncate` of any value.
+- `CLUSTER BY` names columns of the table: a column it lacks is refused with `CLUSTER BY: columns of the table`.
+- A keyed table's `PARTITION BY` can't be changed once it is made. An append table's can.
+- Giving `PARTITION BY` both as a clause and in `WITH (partition_by = …)` is refused. Use one of the two.
+
+## Related
+
+- [CREATE TABLE](/pondra/sql/create-table/#layout-and-merges): each layout clause, with its options.
+- [ALTER TABLE](/pondra/sql/alter-table/): changing a layout later.
+- [How the lake stores files](/pondra/concepts/lake-format/#small-files-and-merging): how files merge, and what is skipped.
+- [Metrics](/pondra/reference/metrics/): the counters of files read and skipped.
