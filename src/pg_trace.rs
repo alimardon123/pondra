@@ -1054,15 +1054,15 @@ impl<'a> Trace<'a> {
                 if object_keys && i % 2 == 0 {
                     self.key(a, rels);
                 } else {
-                    self.argument(f, a, rels);
+                    self.argument(a, rels);
                 }
             }
         }
     }
 
-    /// What an argument `a` of the maker call `f` is, for the JSON it writes. A whole row is noted for `pondra_row`, or
+    /// What an argument `a` of a maker call is, for the JSON it writes. A whole row is noted for `pondra_row`, or
     /// refused by name; a JSON value is noted for its wrapper, unless it is one already; any other value needs nothing.
-    fn argument(&self, f: &ast::Function, a: &Expr, rels: &[Rel]) -> Kind {
+    fn argument(&self, a: &Expr, rels: &[Rel]) -> Kind {
         if let Expr::Identifier(i) = a {
             if let Some(w) = self.whole(i, rels) {
                 self.rows.borrow_mut().push((at(a), w));
@@ -1100,7 +1100,7 @@ impl<'a> Trace<'a> {
         if object {
             self.key(args[0], rels);
         }
-        let kind = self.argument(f, value, rels);
+        let kind = self.argument(value, rels);
         let distinct = matches!(&f.args, ast::FunctionArguments::List(l) if l.duplicate_treatment == Some(ast::DuplicateTreatment::Distinct));
         if distinct && kind == Kind::Json && !name.starts_with("jsonb") {
             self.refuse(coded("42883", "could not identify an equality operator for type json"));
