@@ -1796,10 +1796,10 @@ mod tests {
         let one = list().expect("its old row is listed");
         run("INSERT INTO other VALUES (1)").await;
         assert_eq!(read("t".into()).await, is(100, 1));
-        assert!(Arc::ptr_eq(&one, &list().unwrap()), "nothing of it changed: the same list");
+        assert!(std::sync::Arc::ptr_eq(&one, &list().unwrap()), "nothing of it changed: the same list");
         run("UPDATE t SET n = 2 WHERE id <= 2").await;
         assert_eq!(read("t".into()).await, is(100, 4));
-        assert!(!Arc::ptr_eq(&one, &list().unwrap()), "two rows more are old");
+        assert!(!std::sync::Arc::ptr_eq(&one, &list().unwrap()), "two rows more are old");
         assert_eq!(read(format!("t AT (VERSION => {first})")).await, is(100, 1), "as of a moment before the second change");
         assert_eq!(read("t".into()).await, is(100, 4), "and now again");
         run("CHECKPOINT").await;
