@@ -1209,8 +1209,8 @@ async fn list_offsets(app: &App, ver: i16, r: &mut Rd, who: &crate::auth::Princi
             let at = r.i64()?;
             let offset = match at {
                 -1 => crate::log::ord(app.lake.visible() + 1, 0),
-                -2 => crate::log::ord(first_segment(app).await?.max(begins), 0),
-                t => crate::log::ord(after_time(app, t).await?.max(begins), 0),
+                -2 => crate::log::ord(crate::change_feed::first_segment(&app.lake).await?.max(begins), 0),
+                t => crate::log::ord(crate::change_feed::after_time(&app.lake, t).await?.max(begins), 0),
             };
             w.put_i32(index);
             w.put_i16(match &meta {
@@ -1228,23 +1228,6 @@ async fn list_offsets(app: &App, ver: i16, r: &mut Rd, who: &crate::auth::Princi
     Ok(w)
 }
 
-/// The oldest segment still in the log (segments expire oldest first). Some numbers never hold
-/// one (a commit number reserved, a big segment's rows running on: `log::span`), so the search
-/// looks at a window of them at a time: the first window holding a segment is where it starts.
-async fn first_segment(app: &App) -> Result<u64> {
-    const WINDOW: u64 = 4096;
-    let first = |from: u64| async move { anyhow::Ok(app.lake.cat.scan_raw(&seg_key(from), &seg_key(from + WINDOW)).await?.keys().next().map(|k| k[2..].parse::<u64>()).transpose()?) }; // (keys only: nothing parsed)
-    let (mut lo, mut hi) = (0, app.lake.visible() + 1); // the answer is in [lo, hi]
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        match first(mid).await?.is_some() {
-            true => hi = mid,
-            false => lo = mid + 1,
-        }
-    }
-    Ok(first(lo).await?.unwrap_or(lo))
-}
-
 /// The oldest segment kept, as found at most a second ago: segments only expire, so one found earlier is no newer than
 /// the oldest, and an offset raised to it still reads every row kept. Each waiting fetch searched again at every commit of
 /// any table: 65% of a caught-up consumer's fetch (callgrind, 12-06), each step of the search a scan of the catalog.
@@ -1255,22 +1238,9 @@ async fn oldest(app: &App) -> Result<u64> {
             return Ok(n);
         }
     }
-    let n = first_segment(app).await?;
+    let n = crate::change_feed::first_segment(&app.lake).await?;
     *kept.oldest.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), n));
     Ok(n)
-}
-
-/// The first segment committed at or after `t_ms`.
-async fn after_time(app: &App, t_ms: i64) -> Result<u64> {
-    let (mut lo, mut hi) = (first_segment(app).await?, app.lake.visible() + 1);
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        match app.lake.cat.get::<Segment>(&seg_key(mid)).await? {
-            Some(s) if (s.ts_ms as i64) < t_ms => lo = mid + 1,
-            _ => hi = mid,
-        }
-    }
-    Ok(lo)
 }
 
 struct FetchReq {

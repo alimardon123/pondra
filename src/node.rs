@@ -5585,6 +5585,97 @@ mod tests {
         run_sql(app, &node, &format!("SELECT _change_type, coalesce(_changed_by, '-') AS by, count(*) AS n FROM changes({t}) GROUP BY 1, 2 ORDER BY 1, 2")).await.unwrap()
     }
 
+    /// Every CHECKPOINT and round it takes until the log holds nothing any more of the commits up to now.
+    async fn let_the_log_go(app: &crate::app::App) {
+        let at = app.lake.visible();
+        for _ in 0..200 {
+            app.tier_all(0).await.unwrap();
+            app.checkpoint().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await; // (a floor counts once it has held for the grace: here none)
+            crate::tier::expire(&app.lake, 0).await.unwrap();
+            if crate::change_feed::first_segment(&app.lake).await.unwrap() > at {
+                return;
+            }
+        }
+        panic!("the log still holds a commit up to {at}");
+    }
+
+    /// `changes(t, since => n)` once the log has let its commits go says what it said while the log held them, but for who made
+    /// each change: at every commit of a random history of an append table and a keyed one, with a column renamed, one added, one
+    /// dropped, transactions, a TRUNCATE and the rows moved to files on the way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changes_are_the_same_once_the_log_let_them_go() {
+        async {
+            let node = crate::auth::Principal::node();
+            for seed in 1..=6u64 {
+                let (app, marks) = lake_app().await;
+                let run = |sql: String| {
+                    let (app, node) = (&app, &node);
+                    async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("seed {seed}: {sql}: {e:#}")) }
+                };
+                let mut n = seed;
+                let mut any = move |most: u64| {
+                    n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (n >> 33) % most
+                };
+                for t in ["a", "k"] {
+                    run(format!("CREATE TABLE {t} (id BIGINT{}, v BIGINT, w TEXT)", if t == "k" { " PRIMARY KEY" } else { "" })).await;
+                    run(format!("INSERT INTO {t} SELECT i, i % 9, 'w' || i % 4 FROM generate_series(1, 40) AS g(i)")).await;
+                }
+                for i in 0..40 {
+                    match i {
+                        12 => {
+                            run("ALTER TABLE a RENAME COLUMN v TO n".into()).await;
+                            run("ALTER TABLE k RENAME COLUMN v TO n".into()).await;
+                            run("ALTER TABLE a ADD COLUMN v TEXT".into()).await;
+                        }
+                        25 => _ = run("ALTER TABLE a DROP COLUMN w".into()).await,
+                        _ => {}
+                    }
+                    let (t, v) = (if any(2) == 0 { "a" } else { "k" }, if i < 12 { "v" } else { "n" });
+                    let (w, m) = if t == "a" && i >= 25 { ("", "") } else { (", w", ", 'm'") }; // (dropped)
+                    let (x, y) = (any(9), any(9));
+                    let more = (0..=any(5)).map(|_| format!("({}, {}{m})", any(60), any(9))).collect::<Vec<_>>().join(", ");
+                    let sql = match any(16) {
+                        0..=3 if t == "k" => format!("INSERT INTO k (id, {v}, w) SELECT DISTINCT ON (id) * FROM (VALUES {more}) AS x(id, y, m) ORDER BY id, y ON CONFLICT (id) DO UPDATE SET {v} = excluded.{v}"),
+                        0..=3 => format!("INSERT INTO a (id, {v}{w}) VALUES {more}"),
+                        4..=6 => format!("UPDATE {t} SET {v} = {v} + 1 WHERE {v} = {x}"),
+                        7..=8 => format!("DELETE FROM {t} WHERE {v} = {x} AND id % 3 = {}", y % 3),
+                        9 => format!("BEGIN; UPDATE {t} SET {v} = {v} + 1 WHERE {v} < {x}; DELETE FROM {t} WHERE {v} = {y}; UPDATE {t} SET {v} = {v} + 1 WHERE id < 20; COMMIT"),
+                        10 => format!("MERGE INTO {t} USING (SELECT DISTINCT id + {x} AS id, {y} AS n FROM {t} WHERE id < 30) s ON {t}.id = s.id WHEN MATCHED AND s.n > 4 THEN DELETE WHEN MATCHED THEN UPDATE SET {v} = s.n WHEN NOT MATCHED THEN INSERT (id, {v}{w}) VALUES (s.id, s.n{m})"),
+                        11 => format!("DELETE FROM {t}"),
+                        12 => format!("INSERT INTO {t} (id, {v}) SELECT 100000 * {i} + i, i % 9 FROM generate_series(1, 30) AS g(i)"),
+                        13 => format!("TRUNCATE {t}"),
+                        _ => "CHECKPOINT".into(),
+                    };
+                    run(sql).await;
+                }
+                let last = app.lake.visible();
+                let ask = |t: &'static str, since: String| run(format!("SELECT _version, _change_type, c.* EXCLUDE (_change_type, _changed_by), _row_id, _created_at, _updated_at FROM changes({t}{since}) c WHERE _version > 0"));
+                let sorted = |text: String| { let mut lines: Vec<String> = text.lines().map(String::from).collect(); lines.sort(); lines };
+                let mut said = vec![];
+                for t in ["a", "k"] {
+                    said.push(sorted(ask(t, String::new()).await));
+                    for n in 1..=last {
+                        said.push(sorted(ask(t, format!(", since => {n}")).await));
+                    }
+                }
+                assert!(said[0].len() > 60 && said[last as usize + 1].len() > 60, "seed {seed}: {} and {} changes", said[0].len(), said[last as usize + 1].len());
+                let_the_log_go(&app).await;
+                let mut before = said.into_iter();
+                for t in ["a", "k"] {
+                    for n in 0..=last {
+                        let (was, is) = (before.next().unwrap(), sorted(ask(t, format!(", since => {n}")).await));
+                        assert_eq!(is, was, "seed {seed}: changes({t}, since => {n})");
+                    }
+                }
+                marks.abort();
+                crate::memory_lake::forget_memory(&app.lake.url);
+            }
+        }
+        .await
+    }
+
     /// The change feed names who made each change (W1 P4, `_changed_by`): the user whose statement made it, and NULL where
     /// its writer said none.
     #[test]

@@ -19,7 +19,8 @@ use datafusion::common::{JoinType, ScalarValue};
 use datafusion::prelude::*;
 use std::sync::Arc;
 
-enum At {
+/// The moment a table is read as of.
+pub(crate) enum At {
     Version(i64),
     Time(i64), // microseconds since 1970, UTC
 }
@@ -165,7 +166,7 @@ pub(crate) fn as_of(meta: &TableMeta, n: u64) -> bool {
 /// aside's `$deleted`, kept with it (`Was`).
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
 #[allow(clippy::too_many_arguments)]
-fn rows_then<'a>(lake: &'a Lake, ctx: &'a SessionContext, local: &'a str, meta: &'a Arc<TableMeta>, kept: Option<Option<Arc<TableMeta>>>, at: &'a At, upto: Option<u64>, sys: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<DataFrame>> {
+pub(crate) fn rows_then<'a>(lake: &'a Lake, ctx: &'a SessionContext, local: &'a str, meta: &'a Arc<TableMeta>, kept: Option<Option<Arc<TableMeta>>>, at: &'a At, upto: Option<u64>, sys: bool, scope: &'a crate::rights::Scope) -> futures::future::BoxFuture<'a, Result<DataFrame>> {
     Box::pin(rows_then_body(lake, ctx, local, meta, kept, at, upto, sys, scope))
 }
 
@@ -202,18 +203,21 @@ async fn rows_then_body(lake: &Lake, ctx: &SessionContext, local: &str, meta: &A
             }
         };
         let old = match sys {
-            // (when its version was made: at the change before it, or when the row was)
-            true => {
-                let before = d.select(vec![col(ROW_ID).alias("__r2"), col(VERSION).alias("__v2"), col(UPDATED).alias("__u2")])?;
-                let old = old.join(before, JoinType::Left, &[ROW_ID, "_old_version"], &["__r2", "__v2"], None)?;
-                let made_at = datafusion::functions::expr_fn::coalesce(vec![col("__u2"), col(CREATED)]).alias(UPDATED);
-                old.select(shown(vec![col(ROW_ID), col("_old_version").alias(VERSION), col(CREATED), made_at]))?
-            }
+            true => made_at(old, &d)?.select(shown(vec![col(ROW_ID), col("_old_version").alias(VERSION), col(CREATED), col(UPDATED)]))?,
             false => old.select(shown(vec![]))?,
         };
         out = out.union(old)?;
     }
     Ok(out)
+}
+
+/// `old`, rows of a table's changed ones (`{t}$deleted`, `all` of them), with the time each one's version was made as its
+/// `_updated_at`, where they say when it ended: the time of the change before it, or, of a row's first, the row's own.
+pub(crate) fn made_at(old: DataFrame, all: &DataFrame) -> Result<DataFrame> {
+    use crate::text::{CREATED, ROW_ID, UPDATED, VERSION};
+    let before = all.clone().select(vec![col(ROW_ID).alias("__r2"), col(VERSION).alias("__v2"), col(UPDATED).alias("__u2")])?;
+    let made = datafusion::functions::expr_fn::coalesce(vec![col("__u2"), col(CREATED)]);
+    Ok(old.join(before, JoinType::Left, &[ROW_ID, "_old_version"], &["__r2", "__v2"], None)?.with_column(UPDATED, made)?)
 }
 
 /// A keyed table as of `at` (I2, his pick 11-29: exact to the statement): of each key, the version that was its newest
@@ -481,7 +485,7 @@ fn before(at: &At, v: u64, ms: u64) -> bool {
 }
 
 /// A time in ms, as an error names it.
-fn stamp(ms: u64) -> String { chrono::DateTime::from_timestamp_millis(ms as i64).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default() }
+pub(crate) fn stamp(ms: u64) -> String { chrono::DateTime::from_timestamp_millis(ms as i64).map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default() }
 
 /// A moment before `t` was made (version `v`, at `ms`): a value out of its range (22023). A Pondra table's (`table`) and an own one's
 /// (`own_then`) in the same words.

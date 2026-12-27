@@ -2,18 +2,25 @@
 //! system columns and `_change_type`: insert, update_preimage, update_postimage, delete; a keyed table's upsert and
 //! delete), the name written bare as `rows_behind` takes it: `SELECT * FROM changes(shop.orders) WHERE _version > 41`.
 //!
-//! The expander names the call's table `"changes:<t>"` (`table_factor`), as `t AT (…)` is named `"at:…"`; the node reads
-//! that name as a table whose scan reads the feed when the query runs (`table`), from the commit after the one a
-//! `_version >` (or `>=`, `=`) in the WHERE gives, to the query's own commit, so a reader that keeps its place reads only
-//! what came since. Every column of each row is read, so the caller needs SELECT on every column (as `/watch`, Kafka's
-//! and MCP's `changes` do).
+//! `changes(t, since => x)` are those a reader who has `t` as it was at `x` hasn't seen: `x` a commit's number, a time or
+//! `'now'`. Left out (or 0, or NULL: a place not kept yet), they are all of it: the rows as the oldest commit kept had them,
+//! then each change after it. So a reader's first read and its next one are the same statement, with the place it kept.
+//!
+//! The expander names the call's table `"changes:<t>"` (`table_factor`), its `since` after it as written, as `t AT (…)` is
+//! named `"at:…"`; the node reads that name as a table whose scan reads the changes when the query runs (`table`,
+//! `story.rs`: from the log, and from the table's files what the log has let go), from its place, and from the commit after
+//! the one a `_version >` (or `>=`, `=`) in the WHERE gives, to the query's own commit. Every column of each row is read, so
+//! the caller needs SELECT on every column (as `/watch`, Kafka's and MCP's `changes` do).
 use anyhow::Result;
 use datafusion::sql::sqlparser::ast;
 
 /// The name a call's table is read under: `"changes:shop.orders"`.
-pub(crate) const PREFIX: &str = "changes:";
+const PREFIX: &str = "changes:";
 
-const SHAPE: &str = "changes(t) takes a table's name, written bare: changes(shop.orders)";
+/// What stands between the table's name and its `since` there: a name holds no blank (`naming`).
+const SINCE: &str = " since ";
+
+const SHAPE: &str = "changes(t) takes a table's name, written bare, and since => the place to go on from: changes(shop.orders), changes(shop.orders, since => 41)";
 
 /// Whether `sql` may call `changes(…)`: the front then expands it (`front::expand_front`).
 pub(crate) fn mentioned(sql: &str) -> bool {
@@ -29,10 +36,16 @@ pub fn table_factor(lake: &str, t: &mut ast::TableFactor) -> Result<bool> {
         return Ok(false);
     }
     let a = crate::text::own_args("changes", &args.args).map_err(|_| crate::codes::coded("42601", SHAPE))?;
-    let table = match (a.given.as_slice(), a.named.is_empty()) {
-        ([ast::Expr::Identifier(i)], true) => crate::text::ident(i),
-        ([ast::Expr::CompoundIdentifier(parts)], true) => parts.iter().map(crate::text::ident).collect::<Vec<_>>().join("."),
-        ([ast::Expr::Value(v)], true) => match &v.value {
+    let since = match a.named.as_slice() {
+        [] => None,
+        [(name, value)] if name == "since" => Some(crate::text::print(*value)),
+        [(name, _), ..] if ["net", "name"].contains(&name.as_str()) => return Err(crate::codes::coded("0A000", format!("changes(t, {name} => …) isn't there yet: use changes(t, since => x) and keep the place yourself, last_commit()"))),
+        _ => return Err(crate::codes::coded("42601", SHAPE)),
+    };
+    let table = match a.given.as_slice() {
+        [ast::Expr::Identifier(i)] => crate::text::ident(i),
+        [ast::Expr::CompoundIdentifier(parts)] => parts.iter().map(crate::text::ident).collect::<Vec<_>>().join("."),
+        [ast::Expr::Value(v)] => match &v.value {
             ast::Value::SingleQuotedString(s) => s.clone(), // (`changes('shop.orders')`, as `pondra.diff` takes a name)
             _ => return Err(crate::codes::coded("42601", SHAPE)),
         },
@@ -46,8 +59,16 @@ pub fn table_factor(lake: &str, t: &mut ast::TableFactor) -> Result<bool> {
         *alias = Some(ast::TableAlias { explicit: true, name: ast::Ident::new("changes"), columns: vec![], at: None });
     }
     let ast::TableFactor::Table { name, args, .. } = t else { unreachable!() };
-    (*name, *args) = (ast::ObjectName::from(vec![ast::Ident::with_quote('"', format!("{PREFIX}{table}"))]), None);
+    let asked = since.map_or_else(|| format!("{PREFIX}{table}"), |since| format!("{PREFIX}{table}{SINCE}{since}"));
+    (*name, *args) = (ast::ObjectName::from(vec![ast::Ident::with_quote('"', asked)]), None);
     Ok(true)
+}
+
+/// The table a name `table_factor` wrote reads the changes of, and the place it asks for them since, as written.
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a node's: a page keeps no changes)
+pub(crate) fn asked(name: &str) -> Option<(&str, Option<&str>)> {
+    let t = name.strip_prefix(PREFIX)?;
+    Some(t.split_once(SINCE).map_or((t, None), |(t, since)| (t, Some(since))))
 }
 
 /// Does this (expanded) SQL read a table's changes? Such a query runs on its node alone, as one reading a past does.
@@ -57,37 +78,46 @@ pub fn read(sql: &str) -> bool { sql.contains("\"changes:") || mentioned(sql) } 
 /// The tables of changes `sql` (expanded) reads, by their names in it.
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a node's: a page keeps no changes)
 pub fn names(sql: &str) -> Vec<String> {
-    static NAMES: crate::text::Look = crate::text::Look::new(&["changes"], || regex::Regex::new(r#""(changes:[^"]+)""#).expect("a regex"));
-    let mut out: Vec<String> = NAMES.captures_iter(sql).map(|c| c[1].to_string()).collect();
+    static NAMES: crate::text::Look = crate::text::Look::new(&["changes"], || regex::Regex::new(r#""(changes:(?:[^"]|"")+)""#).expect("a regex"));
+    let mut out: Vec<String> = NAMES.captures_iter(sql).map(|c| c[1].replace("\"\"", "\"")).collect();
     out.sort();
     out.dedup();
     out
 }
 
 #[cfg(feature = "lake")]
+mod story;
+#[cfg(feature = "lake")]
 pub use node::table;
+#[cfg(all(feature = "lake", feature = "doors"))]
+pub(crate) use story::after_time;
+#[cfg(feature = "lake")]
+pub(crate) use story::first_segment;
 
 #[cfg(feature = "lake")]
 mod node {
+    use super::story::{self, Asked, Since};
     use crate::codes::coded;
     use crate::store::{table_key, Lake, TableMeta};
-    use anyhow::Result;
-    use datafusion::arrow::datatypes::SchemaRef;
+    use anyhow::{Context, Result};
+    use datafusion::arrow::datatypes::{DataType, SchemaRef};
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::catalog::{Session, TableProvider};
-    use datafusion::common::tree_node::TreeNodeRecursion;
-    use datafusion::common::ScalarValue;
-    use datafusion::datasource::TableType;
+    use datafusion::catalog::{view::ViewTable, Session, TableProvider};
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::common::{exec_err, ScalarValue};
+    use datafusion::datasource::{provider_as_source, TableType};
+    use datafusion::error::{DataFusionError, Result as DfResult};
     use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-    use datafusion::logical_expr::{BinaryExpr, Expr, Operator, TableProviderFilterPushDown};
+    use datafusion::logical_expr::{BinaryExpr, ColumnarValue, Expr, LogicalPlan, LogicalPlanBuilder, Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TableProviderFilterPushDown, Volatility};
     use datafusion::physical_plan::{execution_plan::*, stream::RecordBatchStreamAdapter, ExecutionPlan, Partitioning, PhysicalExpr, PlanProperties};
-    use std::sync::{Arc, Weak};
+    use futures::{StreamExt, TryStreamExt};
+    use std::sync::{Arc, LazyLock, Weak};
 
-    /// The table `name` (`changes:t`) stands for: `t`'s changes up to `upto`, as `scope` may read them. A table it
-    /// doesn't know is one that isn't there (42P01, as a plain read says); one it knows but may not read every column
+    /// The table `name` (`changes:t`, `changes:t since x`) stands for: `t`'s changes up to `upto`, as `scope` may read them. A
+    /// table it doesn't know is one that isn't there (42P01, as a plain read says); one it knows but may not read every column
     /// of is refused (42501); a view has no changes kept (0A000), nor, yet, an attached lake's table.
     pub async fn table(lake: &Lake, name: &str, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
-        let t = name.strip_prefix(super::PREFIX).unwrap_or(name);
+        let (t, since) = super::asked(name).unwrap_or((name, None));
         let (other, local) = crate::ddl::resolve(lake, t).await?;
         if other.is_some() {
             return Err(coded("0A000", format!("changes({t}): an attached lake's changes aren't read yet; read them where that lake is served")));
@@ -108,7 +138,59 @@ mod node {
             return Err(TableMeta::kept_elsewhere(t, f, "its changes aren't in Pondra's log, so changes() can't read them"));
         }
         crate::follow::refuse_grouped(lake, &local, &meta).await?; // (a GROUP BY view's partial rows: no changes of them to read)
-        Ok(Arc::new(Feed { lake: Arc::downgrade(&lake.arc()), table: local, upto, schema: shape(&meta)? }))
+        let feed: Arc<dyn TableProvider> = Arc::new(Feed { lake: Arc::downgrade(&lake.arc()), table: local, upto, schema: shape(&meta)? });
+        let Some(since) = since else { return Ok(feed) };
+        // (a filter over all of them that the feed's own read takes (`scan`), so the place is worked out as any value of the
+        // statement is: with its parameters, at its moment, in its session's zone)
+        let since = SINCE.call(vec![datafusion::prelude::col(crate::text::VERSION), place(lake, t, since, scope).await?]);
+        let read = LogicalPlanBuilder::scan("changes", provider_as_source(feed), None)?.filter(since)?.build()?;
+        Ok(Arc::new(ViewTable::new(read, None)))
+    }
+
+    /// `since`'s value as the statement's plan holds it: an expression with no column, read as the rest of its query is.
+    async fn place(lake: &Lake, t: &str, since: &str, scope: &crate::rights::Scope) -> Result<Expr> {
+        let what = || format!("changes({t}, since => {since})");
+        let sql = crate::front::expand(&crate::host::Asking::of(lake, scope), &format!("SELECT ({since})"), &std::collections::HashMap::new()).await.with_context(what)?;
+        // (planned where no table is: a place that read one would move with it, unseen by what keeps an answer or a view)
+        let of_a_table = || coded("0A000", format!("{}: its value reads a table, which since doesn't: make it a variable first, SET VARIABLE v = (SELECT …), then since => $v", what()));
+        let plan = lake.session().state().create_logical_plan(&sql).await.map_err(anyhow::Error::from).map_err(|e| match crate::codes::of(&e) {
+            "42P01" => of_a_table(),
+            _ => e.context(what()),
+        })?;
+        match plan {
+            LogicalPlan::Projection(p) if p.expr.len() == 1 && matches!(*p.input, LogicalPlan::EmptyRelation(_)) => {
+                let value = p.expr.into_iter().next().expect("one").unalias_nested().data;
+                match value.exists(|e| Ok(matches!(e, Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_))))? {
+                    true => Err(of_a_table()),
+                    false => Ok(value),
+                }
+            }
+            _ => Err(coded("42601", format!("{}: since takes one value", what()))),
+        }
+    }
+
+    /// `pondra_since(_version, x)`: whether a change came after the place `x`. No row is ever asked: the feed's read answers it
+    /// (`Feed::scan`), as it alone knows where each place is.
+    static SINCE: LazyLock<ScalarUDF> = LazyLock::new(|| ScalarUDF::new_from_impl(After { signature: Signature::any(2, Volatility::Immutable) }));
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct After {
+        signature: Signature,
+    }
+
+    impl ScalarUDFImpl for After {
+        fn name(&self) -> &str { "pondra_since" }
+        fn signature(&self) -> &Signature { &self.signature }
+        fn return_type(&self, _: &[DataType]) -> DfResult<DataType> { Ok(DataType::Boolean) }
+        fn invoke_with_args(&self, _: ScalarFunctionArgs) -> DfResult<ColumnarValue> { exec_err!("changes(t, since => x) was planned apart from its table") }
+    }
+
+    /// `pondra_since(_version, x)`'s place, `x`.
+    fn since_of(f: &Expr) -> Option<&Expr> {
+        match f {
+            Expr::ScalarFunction(f) if f.func.name() == "pondra_since" => f.args.get(1),
+            _ => None,
+        }
     }
 
     /// The feed's columns: the table's, its system columns, `_change_type` and `_changed_by`, under the names SQL knows (`change::feed`).
@@ -121,6 +203,19 @@ mod node {
         table: String,
         upto: Option<u64>,
         schema: SchemaRef,
+    }
+
+    impl Feed {
+        /// The place `since` says, worked out as `session` reads it.
+        fn place(&self, session: &dyn Session, since: &Expr) -> DfResult<Since> {
+            let none = datafusion::common::DFSchema::empty();
+            let row = RecordBatch::try_new_with_options(Arc::new(datafusion::arrow::datatypes::Schema::empty()), vec![], &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(1)))?;
+            let v = match session.create_physical_expr(since.clone(), &none)?.evaluate(&row)? {
+                ColumnarValue::Scalar(v) => v,
+                ColumnarValue::Array(a) => ScalarValue::try_from_array(&a, 0)?,
+            };
+            Since::of(&self.table, &v, &crate::zones::session_text(session.config_options())).map_err(|e| DataFusionError::External(e.into()))
+        }
     }
 
     /// The commits a `_version` bound in a WHERE keeps: (after, upto). A filter of any other shape keeps every one.
@@ -162,37 +257,37 @@ mod node {
     impl TableProvider for Feed {
         fn schema(&self) -> SchemaRef { self.schema.clone() }
         fn table_type(&self) -> TableType { TableType::Temporary }
-        fn supports_filters_pushdown(&self, filters: &[&Expr]) -> datafusion::error::Result<Vec<TableProviderFilterPushDown>> {
-            Ok(filters.iter().map(|_| TableProviderFilterPushDown::Inexact).collect()) // (each still applied: `bounds` only narrows the commits read)
+        fn supports_filters_pushdown(&self, filters: &[&Expr]) -> DfResult<Vec<TableProviderFilterPushDown>> {
+            // (its own place is this read's to heed; any other is applied again over it: `bounds` only narrows the commits read)
+            Ok(filters.iter().map(|f| if since_of(f).is_some() { TableProviderFilterPushDown::Exact } else { TableProviderFilterPushDown::Inexact }).collect())
         }
-        async fn scan(&self, _: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], _: Option<usize>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        async fn scan(&self, session: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], _: Option<usize>) -> DfResult<Arc<dyn ExecutionPlan>> {
             let all: Vec<usize> = (0..self.schema.fields().len()).collect();
             let projected = Arc::new(self.schema.project(projection.unwrap_or(&all))?);
-            let (after, upto) = bounds(filters);
+            let since = filters.iter().find_map(since_of).map(|x| self.place(session, x)).transpose()?.unwrap_or(Since::Nothing);
+            let filters: Vec<Expr> = filters.iter().filter(|f| since_of(f).is_none()).cloned().collect();
+            let (after, upto) = bounds(&filters);
             let upto = match (upto, self.upto) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
+            let asked = Asked { table: self.table.clone(), since, after, upto, filters, projection: projection.cloned() };
             let props = PlanProperties::new(datafusion::physical_expr::EquivalenceProperties::new(projected.clone()), Partitioning::UnknownPartitioning(1), EmissionType::Final, Boundedness::Bounded);
-            Ok(Arc::new(FeedExec { lake: self.lake.clone(), table: self.table.clone(), after, upto, schema: self.schema.clone(), projection: projection.cloned(), projected, props: Arc::new(props) }))
+            Ok(Arc::new(FeedExec { lake: self.lake.clone(), asked, projected, props: Arc::new(props) }))
         }
     }
 
     #[derive(Debug, Clone)]
     struct FeedExec {
         lake: Weak<Lake>,
-        table: String,
-        after: u64,
-        upto: Option<u64>,
-        schema: SchemaRef,
-        projection: Option<Vec<usize>>,
+        asked: Asked,
         projected: SchemaRef,
         props: Arc<PlanProperties>,
     }
 
     impl datafusion::physical_plan::DisplayAs for FeedExec {
         fn fmt_as(&self, _: datafusion::physical_plan::DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            write!(f, "ChangesExec: table={}, after={}, upto={:?}", self.table, self.after, self.upto)
+            write!(f, "ChangesExec: table={}, since={:?}, after={}, upto={:?}", self.asked.table, self.asked.since, self.asked.after, self.asked.upto)
         }
     }
 
@@ -200,23 +295,22 @@ mod node {
         fn name(&self) -> &str { "ChangesExec" }
         fn properties(&self) -> &Arc<PlanProperties> { &self.props }
         fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> { vec![] }
-        fn apply_expressions(&self, _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>) -> datafusion::error::Result<TreeNodeRecursion> { Ok(TreeNodeRecursion::Continue) }
-        fn with_new_children(self: Arc<Self>, _: Vec<Arc<dyn ExecutionPlan>>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> { Ok(self) }
-        fn execute(&self, _: usize, _: Arc<TaskContext>) -> datafusion::error::Result<SendableRecordBatchStream> {
-            let me = self.clone();
+        fn apply_expressions(&self, _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>) -> DfResult<TreeNodeRecursion> { Ok(TreeNodeRecursion::Continue) }
+        fn with_new_children(self: Arc<Self>, _: Vec<Arc<dyn ExecutionPlan>>) -> DfResult<Arc<dyn ExecutionPlan>> { Ok(self) }
+        fn execute(&self, _: usize, task: Arc<TaskContext>) -> DfResult<SendableRecordBatchStream> {
+            let (me, projected) = (self.clone(), self.projected.clone());
             let read = async move {
                 let lake = Lake::of(&me.lake)?;
-                let rows = crate::change::feed(&lake, &me.table, me.after, me.upto).await.map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
-                let out: datafusion::error::Result<Vec<RecordBatch>> = rows.iter().map(|b| {
-                    let b = RecordBatch::try_new(me.schema.clone(), b.columns().to_vec())?; // (its columns are the table's now: `shape`)
-                    Ok(match &me.projection {
-                        Some(p) => b.project(p)?,
-                        None => b,
-                    })
-                }).collect();
-                Ok::<_, datafusion::error::DataFusionError>(futures::stream::iter(out?.into_iter().map(Ok)))
+                // (what the statement's memory goes through is this read's too)
+                let ctx = lake.session_on(task.session_config().target_partitions(), Some(&|_| task.runtime_env().memory_pool.clone()));
+                let rows = story::read(&lake, &ctx, &me.asked).await.map_err(|e| DataFusionError::External(e.into()))?;
+                Ok::<_, DataFusionError>(rows.map(move |b| {
+                    let b = b.map_err(|e| DataFusionError::External(e.into()))?;
+                    // (its columns are the table's now: `shape`)
+                    let options = datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(b.num_rows()));
+                    Ok(RecordBatch::try_new_with_options(projected.clone(), b.columns().to_vec(), &options)?)
+                }))
             };
-            use futures::{StreamExt, TryStreamExt};
             Ok(Box::pin(RecordBatchStreamAdapter::new(self.projected.clone(), futures::stream::once(read).try_flatten().boxed())))
         }
     }

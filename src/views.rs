@@ -893,8 +893,9 @@ impl Apart {
 
 /// `name` as the front names `changes(t)`, `t AT (…)` and `(SELECT …) AT (…)`: None for a table read as it is.
 pub(crate) fn apart(name: &str) -> Option<Apart> {
-    if let Some(t) = name.strip_prefix(crate::change_feed::PREFIX) {
-        return Some(Apart { tables: vec![t.into()], said: format!("changes({t})"), at: None });
+    if let Some((t, since)) = crate::change_feed::asked(name) {
+        let said = since.map_or_else(|| format!("changes({t})"), |since| format!("changes({t}, since => {since})"));
+        return Some(Apart { tables: vec![t.into()], said, at: None });
     }
     let spec = crate::past_names::Spec::of(name.starts_with("at:").then_some(name)?).ok()?;
     let said = crate::past_names::spelled(&format!("\"{name}\""));
