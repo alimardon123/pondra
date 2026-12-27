@@ -220,6 +220,16 @@ a [MERGE](/pondra/sql/merge/) and in `ON CONFLICT … DO UPDATE SET`.
 <Ways
   sql={`-- A counted item starts its note again
     UPDATE stock SET note = DEFAULT WHERE item = 'cake';`}
+  python={`# A counted item starts its note again
+    db.table("stock").update(
+        {"note": "DEFAULT"},
+        where=col("item") == "cake",
+    )`}
+  javascript={`// A counted item starts its note again
+    await db.table("stock").update(
+      { note: "DEFAULT" },
+      col("item").eq("cake"),
+    );`}
   ours
 />
 
@@ -303,6 +313,11 @@ A `WHERE` takes the rows where the condition holds. The other rows are left as t
     UPDATE stock SET note = 'low' WHERE qty <= 3;`}
   python={`# Items with three or fewer left are marked low
     db.table("stock").update({"note": lit("low")}, where=col("qty") <= 3)`}
+  javascript={`// Items with three or fewer left are marked low
+    await db.table("stock").update(
+      { note: lit("low") },
+      col("qty").ltEq(3),
+    );`}
 />
 
 ```text
@@ -327,6 +342,16 @@ A `WHERE` can hold a query. `IN (SELECT …)` takes the rows whose value is in t
     UPDATE stock
     SET note = 'counted'
     WHERE item IN (SELECT item FROM counts WHERE qty > 6);`}
+  python={`# Items the last check counted above six are marked counted
+    db.table("stock").update(
+        {"note": lit("counted")},
+        where="item IN (SELECT item FROM counts WHERE qty > 6)",
+    )`}
+  javascript={`// Items the last check counted above six are marked counted
+    await db.table("stock").update(
+      { note: lit("counted") },
+      "item IN (SELECT item FROM counts WHERE qty > 6)",
+    );`}
   ours
 />
 
@@ -353,6 +378,23 @@ or `*`, as in a `SELECT`.
 <Ways
   sql={`-- One cake is sold, and the new count comes back
     UPDATE stock SET qty = qty - 1 WHERE item = 'cake' RETURNING item, qty;`}
+  python={`# One cake is sold, and the new count comes back
+    print(
+        db.table("stock")
+        .update(
+            {"qty": col("qty") - 1},
+            where=col("item") == "cake",
+            returning=["item", "qty"],
+        )
+        .rows()
+    )`}
+  javascript={`// One cake is sold, and the new count comes back
+    const sold = await db.table("stock").update(
+      { qty: col("qty").sub(1) },
+      col("item").eq("cake"),
+      { returning: ["item", "qty"] },
+    );
+    console.log(sold);`}
   ours
 />
 
@@ -449,8 +491,8 @@ zeros.
   in a query, so that each row matches once.
 - A column the table doesn't have is refused (`42703`).
 - A retry can't change a row twice if you give the statement a job id. See [A job id](/pondra/sql/insert/#a-job-id).
-- Python, JavaScript and PySpark have a method for setting columns to values and for a `WHERE`. A `DEFAULT`, a
-  `FROM`, a subquery and `RETURNING` have no method of their own, so their examples send the SQL.
+- Python, JavaScript and PySpark have a method for setting columns to values and for a `WHERE`. A `FROM`
+  has none, so its examples send the SQL.
 
 ## Related
 

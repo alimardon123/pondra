@@ -3133,9 +3133,12 @@ async fn functions_body(ctx: &SessionContext, lake: &Lake, l: &Lakes) -> Result<
                 all.push((kind, sure == Some(true), text(batch, "data_type", i)));
             }
             let yes = sure.map_or_else(n, |v| s(if v { "YES" } else { "NO" }));
+            let own = (text(batch, "description", i), text(batch, "syntax_example", i));
+            let (about, example) = crate::function_texts::said(&name, (own.0.as_deref(), own.1.as_deref()));
+            let (about, example) = (about.map_or_else(n, s), example.map_or_else(n, s));
             rows.push(vec![db(), s("pg_catalog"), s(builtin(&name)), db(), s("pg_catalog"), s(name), s("FUNCTION"),
                 text(batch, "data_type", i).map_or_else(n, |t| s(pg_word(l, &mut said, &t))), s("EXTERNAL"), n(), s("INTERNAL"), yes,
-                text(batch, "function_type", i).map_or_else(n, s), text(batch, "description", i).map_or_else(n, s), text(batch, "syntax_example", i).map_or_else(n, s)]);
+                text(batch, "function_type", i).map_or_else(n, s), about, example]);
         }
     }
     let routines = batch(ROUTINES, rows)?;

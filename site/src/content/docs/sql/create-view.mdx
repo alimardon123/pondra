@@ -191,6 +191,18 @@ first view as it is.
       SELECT id, item, amount
       FROM orders
       WHERE item = 'tea';`}
+  python={`# Make the view, unless the name is taken
+    db.view(
+        "tea_orders",
+        "SELECT id, item, amount FROM orders WHERE item = 'tea'",
+        if_not_exists=True,
+    )`}
+  javascript={`// Make the view, unless the name is taken
+    await db.view(
+      "tea_orders",
+      "SELECT id, item, amount FROM orders WHERE item = 'tea'",
+      { ifNotExists: true },
+    );`}
   then={`-- Read the view
     SELECT id, item, amount
     FROM tea_orders
