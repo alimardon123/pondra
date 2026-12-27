@@ -46,6 +46,8 @@ impl Words {
                 Token::Word(w) => W::Word(w.value.to_ascii_lowercase(), false),
                 Token::SingleQuotedString(s) => W::Str(s.clone()),
                 Token::Number(n, _) => W::Num(n.clone()),
+                // (`0x2` of a name such as `pondra-0x2g815l`, which the tokenizer reads as X'2'; a number in hexadecimal is decimal by now)
+                Token::HexStringLiteral(n) if sql[start..].starts_with("0x") => W::Num(format!("0x{n}")),
                 Token::Comma => W::Sym(','),
                 Token::LParen => W::Sym('('),
                 Token::RParen => W::Sym(')'),

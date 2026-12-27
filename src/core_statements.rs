@@ -702,6 +702,7 @@ mod tests {
         let read = |n: &str, near: &str| Some((n.to_string(), near.to_string()));
         assert_eq!(name("pondra-ab12 SET"), read("pondra-ab12", "near set"));
         assert_eq!(name("pondra-1a2b SET"), read("pondra-1a2b", "near set"), "a number then a word, as the tokenizer splits them");
+        assert_eq!(name("pondra-0x2g815l SET"), read("pondra-0x2g815l", "near set"), "one that begins as a number in hexadecimal does");
         assert_eq!(name("My-Lake_2-9"), read("my-lake_2-9", "at the end"));
         assert_eq!(name("\"a-B\" SET"), read("a-B", "near set"));
         for sql in ["a - b", "a -b", "a- b", "a/* c */-b", "a-"] {
