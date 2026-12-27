@@ -324,9 +324,10 @@ impl PhysicalExpr for CastExpr {
         // optimizers from assuming a non-null result when a null input could
         // still propagate.  `return_field()` continues to expose the exact
         // target metadata separately.
-        let child_nullable = self.expr.nullable(input_schema)?;
-        let target_nullable = self.resolved_target_field(input_schema)?.is_nullable();
-        Ok(child_nullable || target_nullable)
+        // (the child is asked once: `resolved_target_field` asks it again, so each cast in a
+        // chain of casts doubled the work of the ones inside it)
+        Ok(self.explicit_target && self.target_field.is_nullable()
+            || self.expr.nullable(input_schema)?)
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
@@ -1485,6 +1486,27 @@ mod tests {
         assert!(!CastExpr::check_bigger_cast(&UInt16, &Int8));
         assert!(!CastExpr::check_bigger_cast(&UInt32, &Int16));
         assert!(!CastExpr::check_bigger_cast(&Int16, &UInt8));
+    }
+
+    /// A chain of casts and sums is asked its type in the time of its length: each cast
+    /// asked what is in it twice.
+    #[test]
+    fn a_long_chain_of_casts_is_asked_once() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("a", Int32, false)]);
+        let mut e = col("a", &schema)?;
+        for _ in 0..60 {
+            for to in [Int64, Int32] {
+                e = cast_with_target_field(
+                    e,
+                    &schema,
+                    &Arc::new(Field::new("days", to, true)),
+                    None,
+                )?;
+            }
+        }
+        assert!(!e.nullable(&schema)?);
+        assert_eq!(e.return_field(&schema)?.data_type(), &Int32);
+        Ok(())
     }
 }
 
