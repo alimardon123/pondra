@@ -11,6 +11,7 @@
 //! - `pondra_pivot_of(e)`: what the rows are turned by, where it is no column (`year % 100`);
 //! - `pondra_pivot_total(e)`: a total that is more than one call (`sum(x) / 2`).
 use super::*;
+use crate::passes::{Hook, Parse, Pass, Run};
 use crate::text::Solid;
 use datafusion::sql::sqlparser::keywords::RESERVED_FOR_TABLE_ALIAS;
 
