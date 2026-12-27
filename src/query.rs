@@ -1466,7 +1466,7 @@ impl Table {
     pub(crate) fn changed(now: Arc<dyn TableProvider>, was: &dyn TableProvider) -> Arc<dyn TableProvider> {
         let (before, after) = (was.schema(), now.schema());
         let key = key_of(was).and_then(|key| key.into_iter().map(|i| after.index_of(before.field(i).name()).ok()).collect());
-        Arc::new(Table(now, key))
+        Arc::new(Table { read: now, key, links: None }) // (its links are the committed rows')
     }
 }
 
