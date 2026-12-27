@@ -39,6 +39,7 @@ use datafusion::optimizer::analyzer::AnalyzerRule;
 use crate::optimize::{reschema, wants, Looks};
 use datafusion::prelude::SessionContext;
 use crate::codes::Violation;
+use crate::rounds::{by_64_bits, nearest};
 use crate::type_names::INET_BYTES;
 use crate::united::items;
 use pondra_base::date_trunc;
@@ -66,6 +67,11 @@ pub fn whole(c: &ArrayRef) -> Result<ArrayRef> {
         DataType::Float16 => cast(&whole(&cast(c, &DataType::Float32)?)?, &DataType::Float16)?, // (every whole f16 is an f32)
         DataType::Decimal32(..) => Arc::new(decimal::<Decimal32Type>(c.as_primitive(), true)?),
         DataType::Decimal64(..) => Arc::new(decimal::<Decimal64Type>(c.as_primitive(), true)?),
+        DataType::Decimal128(_, s @ 1..=18) => {
+            let (a, one) = (c.as_primitive(), 10i64.pow(*s as u32)); // (its places fit in 64 bits, and nearly always its values: `rounds`)
+            let wide = i128::from(one);
+            Arc::new(by_64_bits(a, |v| i128::from(nearest(v, one, one / 2)) * wide, |v| nearest(v, wide, wide / 2) * wide).with_data_type(whole_type(c.data_type())))
+        }
         DataType::Decimal128(..) => Arc::new(decimal::<Decimal128Type>(c.as_primitive(), true)?),
         DataType::Decimal256(..) => Arc::new(decimal::<Decimal256Type>(c.as_primitive(), true)?),
         _ => c.clone(),
@@ -327,19 +333,7 @@ fn decimal<T: DecimalType>(a: &PrimitiveArray<T>, rounds: bool) -> Result<Primit
     }
     let one = T::Native::usize_as(10).pow_wrapping(s as u32); // (1 in the column's scale)
     let half = one.div_wrapping(T::Native::usize_as(2));
-    let dropped = a.unary::<_, T>(|v| {
-        let fraction = v.mod_wrapping(one); // (with the value's sign)
-        let cut = v.sub_wrapping(fraction);
-        if !rounds {
-            cut
-        } else if fraction.is_ge(half) {
-            cut.add_wrapping(one)
-        } else if fraction.is_le(half.neg_wrapping()) {
-            cut.sub_wrapping(one)
-        } else {
-            cut
-        }
-    });
+    let dropped = a.unary::<_, T>(|v| if rounds { nearest(v, one, half) } else { v.div_wrapping(one) }.mul_wrapping(one));
     let t = if rounds { whole_type(a.data_type()) } else { a.data_type().clone() }; // (a cut keeps the type; a rounding can need a digit more)
     Ok(dropped.with_data_type(t))
 }
@@ -1522,6 +1516,19 @@ mod tests {
         let w: Vec<f64> = whole(&f).unwrap().as_primitive::<Float64Type>().values().to_vec();
         assert_eq!(&w[..6], &[2.0, 4.0, -2.0, -4.0, 2.0, 1e300]);
         assert!(w[6].is_nan());
+    }
+
+    /// A DECIMAL's values that 64 bits hold are rounded there, and come out as the others do.
+    #[test]
+    fn a_decimal_is_rounded_the_same_in_64_bits() {
+        for s in [1i8, 2, 17, 18] {
+            let one = 10i128.pow(s as u32);
+            let near = [0, one / 2 - 1, one / 2, one / 2 + 1, one - 1, 3 * one / 2];
+            let ends = [0, i128::from(i64::MAX) / one * one, i128::from(i64::MIN) / one * one, 10i128.pow(37)];
+            let a: PrimitiveArray<Decimal128Type> = ends.into_iter().flat_map(|e| near.into_iter().flat_map(move |n| [Some(e + n), Some(e - n), None])).collect();
+            let c: ArrayRef = Arc::new(a.with_precision_and_scale(38, s).unwrap());
+            assert_eq!(&whole(&c).unwrap(), &(Arc::new(decimal::<Decimal128Type>(c.as_primitive(), true).unwrap()) as ArrayRef), "{s} places");
+        }
     }
 
     #[test]

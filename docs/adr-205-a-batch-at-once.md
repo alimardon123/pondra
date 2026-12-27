@@ -23,9 +23,14 @@ In our copy of the crates:
    lie one behind the other in a buffer, up to 64 bytes apart, as one text. Where a stretch has another letter, each text is asked, as before.
 4. **A DECIMAL column made DOUBLEs** goes by 64 bits where its values fit.
 
-And in the engine, with its half in the crates:
+In the engine:
 
-5. **A NOT IN builds on its subquery where that has fewer rows** (`lists_its_subquery`). DataFusion never turns a NOT IN's join: it learned of a NULL among
+5. **`round` of a DECIMAL to so many places**, and a DECIMAL cast to an integer (`rounds.rs`), divide once, by 64 bits where a value fits. DataFusion's
+   `round` works out the power of ten anew for each row, and divides 128 bits by it twice.
+
+And in both:
+
+6. **A NOT IN builds on its subquery where that has fewer rows** (`lists_its_subquery`). DataFusion never turns a NOT IN's join: it learned of a NULL among
    the subquery's rows only as it probed with them, so the table was the side kept in memory, whatever its size. Now a join that builds on the
    subquery knows of its NULLs before the first row of the table comes: with one, no row passes; without, none whose own key is NULL (unless the subquery
    has no row at all). A table that a HAVING keeps few rows of stays the side built on. Over nodes the subquery goes to each of them whole, as any side that is built on does, and each reads its own part of the table.

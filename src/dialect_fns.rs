@@ -866,6 +866,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(duck::like_pattern()); // pondra_like_pattern(p, esc): a column's LIKE pattern with its ESCAPE (`friendly`)
     crate::duck_math::register(ctx);
     crate::date_bins::register(ctx); // date_bin of any year, in microseconds (`date_bins.rs`)
+    crate::rounds::register(ctx); // round of a DECIMAL column, a batch at once
     crate::letter_case::register(ctx); // upper, lower and initcap: each letter on its own, as Postgres maps it
     ctx.register_udf(crate::div::udf()); // div(y, x): Postgres's whole quotient
     crate::radix::register(ctx); // pondra_whole_text(x): what `radix::WholeTexts` puts under a text's cast to an integer
