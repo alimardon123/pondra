@@ -202,7 +202,7 @@ fn function(said: &str) -> Option<String> {
         let ours = ours.trim_end().trim_end_matches('.');
         // (`function array_length(Int64) does not exist`)
         let named = ours.split_once('(').and_then(|(f, after)| types(after).map(|(all, rest)| format!("{f}({}{rest}", all.join(", "))));
-        return Some(named.unwrap_or_else(|| ours.to_string()));
+        return Some(named.unwrap_or_else(|| given(ours.to_string())));
     }
     let (f, after) = after.split_once('(')?;
     let (all, rest) = if after.starts_with(')') { (vec![], after) } else { types(after)? };
@@ -333,7 +333,7 @@ fn other(said: &str) -> Option<String> {
         return Some(format!("{before}Valid fields are {}.{rest}", each.join(", "))).filter(|_| each.len() < all.split(", ").count());
     }
     // (a pattern that is no regular expression, drawn with its fault pointed at: the last line says what it is)
-    if let Some((before, after)) = said.split_once("Invalid regex caused by ") {
+    if let Some((before, after)) = said.split_once("Invalid regex\ncaused by\n") {
         return Some(format!("{before}invalid regular expression: {}", after.rsplit_once("error: ")?.1.trim_end()));
     }
     if let Some((before, _)) = around(said, "Substring without for/from is not valid ") {
@@ -439,6 +439,8 @@ mod tests {
                 "No field named \"ID\". Did you mean 'id'? A name in double quotes keeps its capitals. Valid fields are id, name.", "42703"),
             ("Function 'array_append' user-defined coercion failed with: External error: types bigint and text cannot be matched. No function matches the given name and argument types 'array_append(List(Int64), Utf8)'. You might need to add explicit type casts.\n\tCandidate functions:\n\tarray_append(UserDefined)".into(),
                 "types bigint and text cannot be matched", "42804"),
+            ("Function 'pondra_any' user-defined coercion failed with: External error: op ANY/ALL (array) requires array on right side, not Int64. No function matches the given name and argument types 'pondra_any(Int64, Int64, Utf8)'. You might need to add explicit type casts.".to_string(),
+                "op ANY/ALL (array) requires array on right side, not bigint", "42809"),
         ] {
             let e = anyhow::Error::from(datafusion::error::DataFusionError::Plan(said.clone()));
             assert_eq!((crate::codes::words(&e).as_str(), crate::codes::of(&e)), (want, code), "{said}");
@@ -458,7 +460,7 @@ mod tests {
             ("Cannot create filter with non-boolean predicate 'Utf8(\"it's\")' returning Utf8", "argument of WHERE, HAVING or FILTER must be type boolean, not type text", "42804"),
             ("op ANY/ALL (array) requires array on right side, not Int64", "op ANY/ALL (array) requires array on right side, not bigint", "42809"),
             ("array_filter lambda must return boolean, got Int64", "array_filter lambda must return boolean, got bigint", "42804"),
-            ("Invalid regex caused by External error: regex parse error:\n    (\n    ^\nerror: unclosed group", "invalid regular expression: unclosed group", "2201B"),
+            ("Invalid regex\ncaused by\nExternal error: regex parse error:\n    (\n    ^\nerror: unclosed group", "invalid regular expression: unclosed group", "2201B"),
             ("Join condition must be boolean type, but got Int64", "argument of JOIN/ON must be type boolean, not type bigint", "42804"),
             // (a value that its type doesn't hold)
             ("Cast error: Cannot cast string 'it's' to value of Int32 type", "invalid input syntax for type integer: \"it's\"", "22P02"),
