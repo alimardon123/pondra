@@ -529,7 +529,12 @@ pub enum Ddl {
     },
     GiveOut { name: String, format: String }, // ALTER TABLE name SET USING format: its versions kept by that format from now on (I12a, `give_out`)
     CreateRoutine { name: String, routine: crate::expander::Routine, replace: bool }, // CREATE MACRO, CREATE PROCEDURE (ADR-023)
-    DropRoutine { name: String, if_exists: bool },
+    DropRoutine {
+        name: String,
+        if_exists: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        takes: Option<Vec<String>>, // (its arguments' types, where the statement gives them)
+    },
     CreateSecret { name: String, params: std::collections::BTreeMap<String, String>, replace: bool, if_not_exists: bool }, // (ADR-026: `ext.rs`)
     AttachOutside {
         name: String,
@@ -749,7 +754,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         Ddl::ReplaceTable { name, staged, rewrite } => Ddl::ReplaceTable { name: here(name), staged: here(staged), rewrite },
         Ddl::GiveOut { name, format } => Ddl::GiveOut { name: here(name), format },
         Ddl::CreateRoutine { name, routine, replace } => Ddl::CreateRoutine { name: here(name), routine, replace },
-        Ddl::DropRoutine { name, if_exists } => Ddl::DropRoutine { name: here(name), if_exists },
+        Ddl::DropRoutine { name, if_exists, takes } => Ddl::DropRoutine { name: here(name), if_exists, takes },
         Ddl::Unless { name, kind, then } => Ddl::Unless { name: here(name), kind, then },
         Ddl::Replacing { name, then } => Ddl::Replacing { name: here(name), then },
         Ddl::Staged { name, job, step } => Ddl::Staged {
@@ -873,7 +878,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
             let (mut with, mut lost, mut keep_ms) = (vec![], vec![], KEEP_MS);
             for r in &routines {
                 let kind = lake.cat.get::<crate::expander::Routine>(&crate::routines::key(r)).await?.map(|r| r.kind_name());
-                crate::routines::drop(lake, r, true, Removal::Schema(by)).await?;
+                crate::routines::drop(lake, r, None, true, Removal::Schema(by)).await?;
                 with.extend(kind.map(|k| (k.to_string(), r.clone())));
             }
             for v in &views {
@@ -1062,7 +1067,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         Ddl::ReplaceTable { name, staged, rewrite } => crate::replace::replace(lake, &name, &staged, rewrite.as_ref(), &by.user()).await,
         Ddl::GiveOut { name, .. } => bail!("ALTER TABLE {name} SET USING …: given out on the leader, under its lock (`write::apply_once`)"),
         Ddl::CreateRoutine { name, routine, replace } => crate::routines::create(lake, &name, routine, replace, &by.scope).await,
-        Ddl::DropRoutine { name, if_exists } => crate::routines::drop(lake, &name, if_exists, Removal::User(&by.user())).await,
+        Ddl::DropRoutine { name, if_exists, takes } => crate::routines::drop(lake, &name, takes.as_deref(), if_exists, Removal::User(&by.user())).await,
         Ddl::CreateSecret { name, params, replace, if_not_exists } => crate::ext::create(lake, &name, params, replace, if_not_exists).await,
         Ddl::DropSecret { name, if_exists, purge } => crate::ext::drop(lake, &name, if_exists, purge, &by.user()).await,
         Ddl::InstallExtension { name, record } => crate::extension::install(lake, &name, record).await,
@@ -4490,7 +4495,8 @@ async fn rewritten_view(lake: &Lake, key: &str, v: StoredView, edit: &(dyn Fn(&s
         // (but a materialized view made from it that is carried in the same commit reads the renamed tables itself: `carried`)
         made_from(lake, key.strip_prefix("q/").unwrap_or(key), "rename", carried).await?;
     }
-    let (was, now) = (outputs_over(lake, &v.sql, &[]).await?, outputs_over(lake, &sql, over).await);
+    let was = outputs_over(lake, &v.sql, &[]).await.with_context(|| format!("view {}", key.strip_prefix("q/").unwrap_or(key)))?;
+    let now = outputs_over(lake, &sql, over).await;
     if !now.is_ok_and(|now| now == was) {
         return Ok(None);
     }
@@ -4655,7 +4661,7 @@ async fn place_view_column(lake: &Lake, name: &str, column: &str, place: &Place)
         });
     };
     ensure!(!before.external, crate::codes::coded("0A000", format!("{name} is an external table: its columns are its files' own, in their order")));
-    let was = view_outputs(lake, &before.sql).await?;
+    let was = view_outputs(lake, &before.sql).await.with_context(|| format!("view {name}"))?;
     let names: Vec<String> = was.iter().map(|(c, ..)| c.clone()).collect();
     let Some(order) = view_places(name, &names, column, place)? else { return Ok(j!({"view": name, "unchanged": true})) };
     if crate::views::shown(&before.sql) != before.sql {
@@ -4780,7 +4786,7 @@ async fn movable(lake: &Lake, name: &str, column: &str) -> Result<(crate::views:
     if let Some(why) = other {
         return Err(crate::rules::alter::cant_move(name, column, why, MATERIALIZED));
     }
-    let was = view_outputs(lake, v.query()).await?;
+    let was = view_outputs(lake, v.query()).await.with_context(|| format!("materialized view {name}"))?;
     let listed: Vec<String> = m.described().into_columns().into_iter().map(|(c, _)| c).filter(|c| !m.marker(c)).collect();
     ensure!(was.iter().map(|(c, ..)| c).eq(listed.iter()), crate::rules::alter::cant_move(name, column, "its columns aren't its query's as SHOW CREATE gives it", MATERIALIZED));
     Ok((v, m, was))
@@ -4981,7 +4987,7 @@ async fn keep_readers_body(lake: &Lake, name: &str, column: &str, was: Vec<(Stri
             let written = v.written.is_some();
             if let Some(f) = crate::rules::alter::frozen(&v.sql, &is, &listed) {
                 // (proved: read as it was, after the move, its query gives what it gives now, before it, the columns it writes)
-                let ran = outputs_over(lake, &v.sql, &[]).await?;
+                let ran = outputs_over(lake, &v.sql, &[]).await.with_context(|| who.clone())?;
                 let out = outputs_over(lake, &f, &over).await.map_err(|e| cant(&who, &x, format!("read as it was, its query doesn't plan ({e:#})")))?;
                 ensure!(out == ran, cant(&who, &x, format!("read as it was, its query gives {} where it gives {}", out.join(", "), ran.join(", "))));
                 if crate::rules::alter::natural(v.query()) || unread(lake, v.query(), &over).await {

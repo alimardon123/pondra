@@ -8,12 +8,11 @@
 //! The corpus test holds the two to one reading of every text generic reads. Both read a column named `index` or `key`
 //! as a column, where generic reads MySQL's index, and `RENAME CONSTRAINT` and `CREATE TABLE t (a, b) AS`, which it refuses
 //! (`columns_named`).
-//! Both read the clause behind a select list with no FROM (`is_select_item_alias`), Postgres's `x ISNULL` and `x NOTNULL`
-//! (`null_test`), and DuckDB's `s.trim()` (`dot_call`).
+//! Both read the clause behind a select list with no FROM (`is_select_item_alias`) and DuckDB's `s.trim()` (`dot_call`).
 use crate::sorts::Sorts;
 use crate::passes::{Hook, Parse};
 use datafusion::sql::sqlparser::ast::{Expr, ObjectName, Statement};
-use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect, PostgreSqlDialect, Precedence};
+use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect, PostgreSqlDialect};
 use datafusion::sql::sqlparser::keywords::{Keyword, RESERVED_FOR_COLUMN_ALIAS};
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
 use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
@@ -361,7 +360,7 @@ impl Dialect for Fallback {
         self.hooks.iter().find_map(|(_, h)| match h.hook {
             Hook::Infix { next, .. } => next(parser).map(Ok),
             _ => None,
-        }).or_else(|| infix_next(parser))
+        })
     }
 
     fn parse_infix(&self, parser: &mut Parser, expr: &Expr, _precedence: u8) -> Option<Result<Expr, ParserError>> {
@@ -372,7 +371,7 @@ impl Dialect for Fallback {
                 return Some(read);
             }
         }
-        infix_read(parser, expr)
+        None
     }
 
     fn parse_statement(&self, parser: &mut Parser) -> Option<Result<Statement, ParserError>> {
@@ -395,7 +394,7 @@ impl Dialect for Fallback {
 /// GenericDialect, with sqlparser's literal arm of `parse_prefix` taken before the type it tries first (`literal`): the front's
 /// own parse of a text (`parsed::made`). Written against sqlparser 0.62.0, every method GenericDialect answers itself copied
 /// (`generic_methods!`, `the_generic_list_is_sqlparsers_own`); its trees are GenericDialect's, held so over the corpus
-/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`), but for `columns_named`, `is_select_item_alias`, `infix_next`, `(s).*`, and an
+/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`), but for `columns_named`, `is_select_item_alias`, `(s).*`, and an
 /// ALTER COLUMN … TYPE's USING, which GenericDialect refuses: its expression is Pondra's to plan, as the copy of the rows reads it.
 #[derive(Debug, Default)]
 pub struct Generic;
@@ -412,23 +411,9 @@ impl Dialect for Generic {
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> { literal(parser).or_else(|| dot_call(parser)) }
 
-    fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> { infix_next(parser) }
-
-    fn parse_infix(&self, parser: &mut Parser, expr: &Expr, _precedence: u8) -> Option<Result<Expr, ParserError>> { infix_read(parser, expr) }
-
     fn parse_statement(&self, parser: &mut Parser) -> Option<Result<Statement, ParserError>> { columns_named(self, parser) }
 
     generic_methods!();
-}
-
-/// What both dialects read behind an expression that GenericDialect doesn't (`null_test`), at its precedence.
-fn infix_next(p: &Parser) -> Option<Result<u8, ParserError>> { null_test(p).map(|(at, _)| Ok(at)) }
-
-fn infix_read(p: &mut Parser, x: &Expr) -> Option<Result<Expr, ParserError>> {
-    let (_, null) = null_test(p)?;
-    p.next_token();
-    let x = Box::new(x.clone());
-    Some(Ok(if null { Expr::IsNull(x) } else { Expr::IsNotNull(x) }))
 }
 
 /// A call behind a dot of a function that sqlparser reads in a grammar of its own (`trim(BOTH …)`): DuckDB's `s.trim()` and
@@ -449,18 +434,6 @@ fn dot_call(p: &mut Parser) -> Option<Result<Expr, ParserError>> {
     p.next_token();
     Some(p.parse_function(ObjectName::from(vec![name])))
 }
-
-/// Postgres's and DuckDB's `x ISNULL` and `x NOTNULL` at `p`'s place behind an expression: at which precedence, IS's own, and
-/// whether NULL is what it asks for. Generic reads the word as the item's name (`SELECT id ISNULL` was `id`), or refuses it.
-fn null_test(p: &Parser) -> Option<(u8, bool)> {
-    let Token::Word(w) = &p.peek_token_ref().token else { return None };
-    let null = w.value.eq_ignore_ascii_case("isnull");
-    (w.quote_style.is_none() && (null || w.value.eq_ignore_ascii_case("notnull"))).then(|| (GenericDialect {}.prec_value(Precedence::Is), null))
-}
-
-/// Whether a text's shape (`text::shape`) may hold a test only these dialects read (`null_test`): its tree is printed, as
-/// nothing after the front reads the text.
-pub fn tests_null(shape: &str) -> bool { crate::text::contains_any_ci(shape, &["isnull", "notnull"]) }
 
 /// A CREATE TABLE or ALTER TABLE at `p`'s place whose column is named `index`, `key`, `fulltext` or `spatial`, read with the
 /// word quoted: None when it has none. The words are MySQL's, and a name like any other in Postgres, whose tables pandas and
@@ -629,11 +602,80 @@ pub fn only(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserE
 }
 
 /// Whether a text's tokens (those that are no whitespace or comment) have an ONLY before a table, or a BETWEEN that an unquoted
-/// SYMMETRIC or ASYMMETRIC follows: GenericDialect reads that word as a name (`SYMMETRIC -3` is a column less 3), so the
-/// fallback dialect's hook reads the BETWEEN (`friendly`'s `between`).
+/// SYMMETRIC or ASYMMETRIC follows, or a value that ISNULL or NOTNULL does: GenericDialect reads that word as a name (`SYMMETRIC -3`
+/// is a column less 3, and `SELECT x ISNULL` is x under that name), so the fallback dialect's hook reads the BETWEEN (`friendly`'s
+/// `between`) or the test (its `nulls`).
 pub(crate) fn names_only(t: &[&Token]) -> bool {
     !only_tables(t).is_empty()
         || t.windows(2).any(|w| matches!(w, [Token::Word(a), Token::Word(b)] if a.keyword == Keyword::BETWEEN && b.quote_style.is_none() && matches!(b.keyword, Keyword::SYMMETRIC | Keyword::ASYMMETRIC)))
+        || (1..t.len()).any(|i| tests_null(t, i))
+}
+
+/// Where ISNULL and NOTNULL test the value before them, among a text's tokens (`names_only`'s): what `friendly`'s text pass writes
+/// as IS NULL and IS NOT NULL.
+pub fn null_tests(t: &[&Token]) -> Vec<usize> { (1..t.len()).filter(|&i| tests_null(t, i)).collect() }
+
+/// Whether the token at `i` is ISNULL or NOTNULL after what ends a value: neither a name (`AS isnull`, `t.isnull`, `SELECT isnull`),
+/// an alias of a FROM's (`FROM t isnull`, `JOIN (SELECT …) isnull`), nor a function's (`isnull(a, b)`). They are names Postgres
+/// keeps for itself, and taken here where nothing else reads them.
+fn tests_null(t: &[&Token], i: usize) -> bool {
+    const BEGINS: [Keyword; 47] = [
+        Keyword::SELECT, Keyword::DISTINCT, Keyword::ALL, Keyword::WHERE, Keyword::AND, Keyword::OR, Keyword::NOT, Keyword::AS, Keyword::BY, Keyword::ON, Keyword::HAVING, Keyword::QUALIFY, Keyword::WHEN, Keyword::THEN,
+        Keyword::ELSE, Keyword::CASE, Keyword::IN, Keyword::IS, Keyword::LIKE, Keyword::ILIKE, Keyword::BETWEEN, Keyword::SET, Keyword::RETURNING, Keyword::FROM, Keyword::JOIN, Keyword::USING, Keyword::COLUMN, Keyword::ADD,
+        Keyword::RENAME, Keyword::TO, Keyword::INTO, Keyword::UPDATE, Keyword::TABLE, Keyword::EXISTS, Keyword::DROP, Keyword::ALTER, Keyword::TRUNCATE, Keyword::WITH, Keyword::RECURSIVE, Keyword::WINDOW, Keyword::FOR,
+        Keyword::LATERAL, Keyword::ONLY, Keyword::LIMIT, Keyword::OFFSET, Keyword::ESCAPE, Keyword::DESCRIBE,
+    ];
+    let named = matches!(t[i], Token::Word(w) if w.quote_style.is_none() && (w.keyword == Keyword::NOTNULL || w.value.eq_ignore_ascii_case("isnull")));
+    if !named || matches!(t.get(i + 1), Some(Token::LParen | Token::Period)) {
+        return false;
+    }
+    let before = |at: usize| at.checked_sub(1).map_or(Keyword::NoKeyword, |b| word(t, b));
+    let ends = match t[i - 1] {
+        Token::Word(w) if w.quote_style.is_some() => true,
+        // (a thing's kind is a column's name too, `WHERE key ISNULL`, but after the word that makes or drops one)
+        Token::Word(w) if matches!(w.keyword, Keyword::VIEW | Keyword::INDEX | Keyword::SCHEMA | Keyword::SEQUENCE | Keyword::FUNCTION | Keyword::MACRO) => {
+            !matches!(before(i - 1), Keyword::CREATE | Keyword::DROP | Keyword::ALTER | Keyword::REPLACE | Keyword::MATERIALIZED | Keyword::TEMPORARY | Keyword::TEMP | Keyword::UNIQUE)
+        }
+        Token::Word(w) if w.keyword == Keyword::EXCLUDE => i < 2 || *t[i - 2] != Token::Mul,
+        Token::Word(w) => !BEGINS.contains(&w.keyword),
+        Token::Number(..) => before(i - 1) != Keyword::TOP,
+        Token::RParen | Token::RBracket | Token::RBrace | Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::HexStringLiteral(_) | Token::NationalStringLiteral(_) | Token::DollarQuotedString(_) | Token::Placeholder(_) => true,
+        _ => false,
+    };
+    ends && !aliased(t, i)
+}
+
+/// Whether the name at `i` stands after an item of a FROM's list, or after DISTINCT ON's brackets: an alias, or a column.
+fn aliased(t: &[&Token], i: usize) -> bool {
+    let mut at = i - 1; // (where what stands before it begins: a name, a call, a query in brackets)
+    if *t[at] == Token::RParen {
+        let mut depth = 0usize;
+        loop {
+            match t[at] {
+                Token::RParen => depth += 1,
+                Token::LParen => depth -= 1,
+                _ => {}
+            }
+            match (depth, at) {
+                (0, _) => break,
+                (_, 0) => return false,
+                _ => at -= 1,
+            }
+        }
+        match at.checked_sub(1).map(|b| t[b]) {
+            Some(Token::Word(w)) if w.keyword == Keyword::ON => return at > 1 && word(t, at - 2) == Keyword::DISTINCT,
+            Some(Token::Word(w)) if !matches!(w.keyword, Keyword::FROM | Keyword::JOIN | Keyword::LATERAL) => at -= 1,
+            _ => {}
+        }
+    }
+    while at > 1 && *t[at - 1] == Token::Period {
+        at -= 2;
+    }
+    match at.checked_sub(1).map_or(Keyword::NoKeyword, |b| word(t, b)) {
+        Keyword::FROM => at < 2 || word(t, at - 2) != Keyword::DISTINCT, // (`a IS DISTINCT FROM b ISNULL`)
+        Keyword::JOIN | Keyword::LATERAL | Keyword::INTO | Keyword::UPDATE => true,
+        _ => false,
+    }
 }
 
 /// A text's tokens without its ONLYs before a table: for a text read with no hook (`parsed::query`, a session's own dialect).
@@ -805,23 +847,6 @@ mod tests {
             let want = Parser::parse_sql(&GenericDialect {}, sql);
             assert_eq!(Parser::parse_sql(&Generic, sql), want, "Generic reads otherwise: {sql}");
             assert_eq!(Parser::parse_sql(&fallback, sql), want, "the fallback reads otherwise: {sql}");
-        }
-    }
-
-    /// `x ISNULL` and `x NOTNULL` read as `x IS NULL` and `x IS NOT NULL`, no item's name: behind AS, quoted or as a function
-    /// the word is a name.
-    #[test]
-    fn a_word_tests_for_null() {
-        use super::*;
-        let fallback = Fallback { hooks: vec![], used: RefCell::new(vec![]) };
-        for (sql, read) in [
-            ("SELECT a ISNULL, b + 1 notnull AS n FROM t WHERE a NOTNULL AND NOT b isnull", "SELECT a IS NULL, b + 1 IS NOT NULL AS n FROM t WHERE a IS NOT NULL AND NOT b IS NULL"),
-            ("SELECT CASE WHEN a = 1 ISNULL THEN 1 END", "SELECT CASE WHEN a = 1 IS NULL THEN 1 END"),
-            ("SELECT isnull, a AS notnull, a \"isnull\", isnull(a, 1), t.notnull FROM t", "SELECT isnull, a AS notnull, a AS \"isnull\", isnull(a, 1), t.notnull FROM t"),
-        ] {
-            for d in [&Generic as &dyn Dialect, &fallback] {
-                assert_eq!(Parser::parse_sql(d, sql), Parser::parse_sql(&GenericDialect {}, read), "{sql}");
-            }
         }
     }
 

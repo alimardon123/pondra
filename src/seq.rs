@@ -212,7 +212,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 if let Some((t, c)) = used_by(lake, &name).await? {
                     bail!(crate::codes::coded("2BP01", format!("cannot rename sequence {name}: {t}.{c} takes its DEFAULT from it by name")));
                 }
-                let to = crate::ddl::new_name(lake, &to).await?;
+                let (_, to) = crate::ddl::rename_names(lake, &name, &to).await?; // (a bare name stays in the sequence's schema, as a table's does)
                 ensure!(!relation(lake, &to).await? && lake.cat.get::<Sequence>(&key(&to)).await?.is_none(), "relation \"{to}\" already exists");
                 let ack = submit(lake, Op::Rename { name: name.clone(), to: to.clone() }).await?;
                 followed(lake, &[(name.clone(), to.clone())], &[ack]).await;

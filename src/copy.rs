@@ -149,6 +149,7 @@ pub async fn copy_to(lake: &Lake, query: &str, to: &str, options: &BTreeMap<Stri
     }
     let partition: Vec<String> = options.get("partition_by").map(|p| crate::text::names(p)).unwrap_or_default();
     let target = Target { to: crate::ext_names::target(to)?, format, partition, options, tag: tag() };
+    ensure!(target.folder() || !on("append"), crate::codes::coded("0A000", format!("COPY … TO {to} (APPEND): a single file is written whole; write COPY … TO 'folder/' (APPEND), which adds a file to those there")));
     let mut stopped: Vec<String> = vec![]; // (the tags of the tries that failed)
     if target.folder() {
         // What is there: kept and added to, replaced, or a mistake (Spark's and DuckDB's default).
