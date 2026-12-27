@@ -53,6 +53,41 @@ pub(crate) fn plain_values(query: &str) -> Option<ast::Values> {
 /// A query that is one row of `VALUES`: its rows can't hold a key twice (`change::merge` asks nothing more of them).
 pub(crate) fn one_row(q: &ast::Query) -> bool { values_of(q).is_some_and(|v| v.rows.len() == 1) }
 
+/// The functions that say the statement's time: its rows read nothing else through them.
+const TIME: [&str; 6] = ["now", "current_timestamp", "current_date", "current_time", "localtimestamp", "localtime"];
+
+/// Does a MERGE's source (`(VALUES …) AS v(id, n)`, `unnest($1::int[], $2::text[]) AS v(id, n)`, `(SELECT unnest(…) AS id) AS v`) read
+/// nothing but itself: no table, and no function but the statement's time and those that make rows of what they are given? A program sends
+/// its rows so, and they can be worked out before their keys' locks, as an upsert's (`constant_rows`).
+pub(crate) fn constant_source(source: &ast::TableFactor) -> bool {
+    use std::ops::ControlFlow::{self, Break, Continue};
+    struct Reads;
+    impl Reads {
+        fn call(name: &ast::ObjectName) -> ControlFlow<()> {
+            const MAKES: [&str; 4] = ["unnest", "generate_series", "json_to_recordset", "jsonb_to_recordset"];
+            let name = name.to_string();
+            if TIME.iter().chain(&MAKES).any(|f| name.eq_ignore_ascii_case(f)) { Continue(()) } else { Break(()) }
+        }
+    }
+    impl crate::walk::Visitor for Reads {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, f: &ast::TableFactor) -> ControlFlow<()> {
+            match f {
+                ast::TableFactor::Table { name, args: Some(_), .. } | ast::TableFactor::Function { name, .. } => Self::call(name),
+                ast::TableFactor::Derived { .. } | ast::TableFactor::UNNEST { .. } => Continue(()),
+                _ => Break(()),
+            }
+        }
+        fn pre_visit_expr(&mut self, e: &ast::Expr) -> ControlFlow<()> {
+            match e {
+                ast::Expr::Function(f) => Self::call(&f.name),
+                _ => Continue(()),
+            }
+        }
+    }
+    crate::walk::visit(source, &mut Reads).is_continue()
+}
+
 /// The width of the rows of a query that is `VALUES` whose values read nothing but themselves, and how many they are: no subquery, and
 /// no function but the statement's time (`now()`, `current_date`, …), where a function may be a routine that reads a table.
 /// An upsert's rows are worked out once, before their keys' locks (`txn::upsert_point`), so a value that read a table
@@ -60,7 +95,6 @@ pub(crate) fn one_row(q: &ast::Query) -> bool { values_of(q).is_some_and(|v| v.r
 /// None for any other query, and for more rows than are looked up at once. `write::parse` asks it once, of the statement it parsed
 /// (`change::Upsert::rows`).
 pub(crate) fn constant_rows(q: &ast::Query) -> Option<(usize, usize)> {
-    const TIME: [&str; 6] = ["now", "current_timestamp", "current_date", "current_time", "localtimestamp", "localtime"];
     let v = values_of(q).filter(|v| v.rows.len() <= crate::serve::BATCH)?;
     let width = v.rows.first()?.len();
     let reads = crate::walk::visit_expressions(v, |e| match e {
@@ -395,6 +429,17 @@ mod tests {
         assert_eq!(constant_rows(&parsed("VALUES (1, 2), (2, 3), (4, 5)")), Some((2, 3)));
         assert_eq!(constant_rows(&parsed("VALUES (1, 2), (2)")), None);
         assert_eq!(constant_rows(&parsed("VALUES (1, 2), (2, (SELECT 1))")), None);
+        let source = |sql: &str| match crate::parsed::once(&format!("SELECT * FROM {sql}")).unwrap().pop().unwrap() {
+            ast::Statement::Query(q) => constant_source(&q.body.as_select().unwrap().from[0].relation),
+            other => panic!("{other}"),
+        };
+        for own in ["(VALUES (1, 'a'), (2, now()::text)) AS v(id, s)", "unnest(ARRAY[1, 2], ARRAY['a', 'b']) AS v(id, s)", "(SELECT unnest(ARRAY[1, 2]) AS id, unnest(ARRAY['a', 'b']) AS s) AS v",
+            "json_to_recordset('[]') AS v(id INT, s TEXT)", "(SELECT i, i + 1 AS n FROM generate_series(1, 9) AS g(i)) AS v"] {
+            assert!(source(own), "{own}");
+        }
+        for reads in ["s", "a.b AS v", "(SELECT * FROM s) AS v", "(VALUES (1, (SELECT max(id) FROM s))) AS v(id, n)", "f(1) AS v", "(VALUES (1, f(2))) AS v(id, n)", "read_parquet('x') AS v", "(VALUES (nextval('q'))) AS v(id)"] {
+            assert!(!source(reads), "{reads}");
+        }
         let names: Vec<String> = ["a", "b", "c"].iter().map(|n| n.to_string()).collect();
         assert_eq!(implicit(&names, Some(1)), ["a"]);
         assert_eq!(implicit(&names, Some(2)), ["a", "b"]);

@@ -5276,7 +5276,8 @@ async fn changes_in(lake: &Lake, here: bool, table: &str, stmt: &Stmt, scope: &c
     // was waited for as an append on its way (`locks::close`) by the very change that held the lock: 5 s, and a 40001)
     let joined = meta.as_ref().is_some_and(|m| m.looked_up || m.taken_back);
     if let (Stmt::Merge(m), true, Some(stored), false) = (stmt, here, &meta, joined) {
-        if m.point_upsert(table, stored, scope).is_some() {
+        // (one that brings the rows of its keys goes by their locks as an UPDATE does: that of a table with a UNIQUE too, unless it sets it)
+        if m.point_upsert(table, stored, scope).is_some() || !crate::txn::gives_unique(&stored.logical_ref(), stmt) && m.brings(table, stored, scope).is_some() {
             return Ok(None);
         }
     }
