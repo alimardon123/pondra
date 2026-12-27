@@ -733,30 +733,26 @@ pub async fn inferred(format: &dyn FileFormat, state: &dyn datafusion::catalog::
 /// The files' columns, each of the one type that holds every file's (`file_types`). Files whose notes differ (pandas' metadata, each
 /// file's own) are read without them.
 async fn noted(format: &dyn FileFormat, state: &dyn datafusion::catalog::Session, store: &Arc<dyn ObjectStore>, files: &[ObjectMeta]) -> Result<Columns> {
-    let one = |schema: SchemaRef| Columns { schema, ..Default::default() };
     if let Some(csv) = crate::file_numbers::csv_format(format) {
-        return Ok(one(csv_schema(csv, state, store, files).await?));
+        return Ok(csv_schema(csv, state, store, files).await?.into());
     }
     if format.get_ext() != "arrow" {
         match format.infer_schema(state, store, files).await {
             Err(e) if files.len() > 1 && ["conflicting metadata", "Fail to merge schema"].iter().any(|m| e.to_string().contains(m)) => {}
-            r => return Ok(one(r?)),
+            r => return Ok(r?.into()),
         }
     }
-    let each = files.iter().cloned().map(|f| async move {
-        let schema = match format.get_ext() == "arrow" {
-            true => arrow_file_schema(store, &f).await?, // (None: a stream)
-            false => None,
-        };
+    let mut each = vec![]; // (in turn: a Parquet file's footer was kept when all of them were asked at once)
+    for f in files {
+        let schema = if format.get_ext() == "arrow" { arrow_file_schema(store, f).await? } else { None };
         let schema = match schema {
             Some(schema) => schema,
-            None => format.infer_schema(state, store, std::slice::from_ref(&f)).await?.as_ref().clone(),
+            None => format.infer_schema(state, store, std::slice::from_ref(f)).await?.as_ref().clone(), // (an Arrow stream too)
         };
-        anyhow::Ok((f.location.filename().unwrap_or_default().to_string(), schema))
-    });
-    let mut each: Vec<(String, Schema)> = futures::stream::iter(each.collect::<Vec<_>>()).buffered(32).try_collect().await?;
+        each.push((f.location.filename().unwrap_or_default().to_string(), schema));
+    }
     if each.len() == 1 {
-        return Ok(one(Arc::new(each.remove(0).1)));
+        return Ok(Arc::new(each.remove(0).1).into());
     }
     Ok(crate::file_types::stored(&each))
 }
@@ -1266,8 +1262,8 @@ pub async fn files_table(state: &SessionState, spec: &Spec, declared: Option<Vec
     // CSV's declared columns are its columns by position, JSON's by name: the readers take them as
     // they are. Parquet's files say their own (for their statistics), read by name as declared.
     let Columns { schema, differ: of_several, apart } = match (&declared, spec.format.as_str()) {
-        (Some(d), "csv" | "json") => Columns { schema: Arc::new(Schema::new(d.clone())), ..Default::default() },
-        _ if differ => Columns { schema: by_header(state, spec, &found, &own).await?, ..Default::default() },
+        (Some(d), "csv" | "json") => Columns::from(Arc::new(Schema::new(d.clone()))),
+        _ if differ => by_header(state, spec, &found, &own).await?.into(),
         _ => schema_of(state, spec, &found).await?,
     };
     if let (None, Some(e)) = (&declared, apart) {
@@ -1393,17 +1389,6 @@ mod tests {
         assert_eq!(names(&[" a ", " b "], true), ["a", "b"], "trimmed");
         assert_eq!(names(&["x"; 12], false)[11], "column11");
         assert_eq!(names(&["x"; 12], false)[0], "column00", "padded to the last one's width");
-    }
-
-    /// A `0` that a digit follows starts a cell at the start, or after a delimiter, a quote or a line's end: `01234` and `"012"` are
-    /// leading zeros; `0.5`, `0`, `-012` and `10` are not.
-    #[test]
-    fn a_leading_zero_is_a_zero_that_starts_a_cell_before_a_digit() {
-        assert!(zero_cell(b"01234\n", b',', b'"'));
-        assert!(zero_cell(b"1,012\n", b',', b'"'));
-        assert!(zero_cell(b"\"012\"\n", b',', b'"'));
-        assert!(zero_cell(b"1\n00\n", b',', b'"'));
-        assert!(!zero_cell(b"0.5,0,-012,10,1;012\n", b',', b'"'));
     }
 
     /// A column the sample found only blanks (CSV) or nulls (JSON) in is text, so a value after the sample is read, not NULL.

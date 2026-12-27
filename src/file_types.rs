@@ -22,13 +22,16 @@ pub(crate) fn guessed(each: Vec<Schema>) -> Schema {
 }
 
 /// The columns of a table's files.
-#[derive(Default)]
 pub struct Columns {
     pub schema: SchemaRef,
     /// Those whose type isn't every file's own: what a file's statistics say of them is of another type.
     pub differ: Vec<String>,
     /// Why they can't be read as `schema`: two files' types that none holds both of. No matter where the columns' types are declared.
     pub apart: Option<anyhow::Error>,
+}
+
+impl From<SchemaRef> for Columns {
+    fn from(schema: SchemaRef) -> Self { Columns { schema, differ: vec![], apart: None } }
 }
 
 /// The columns of files that say their types, each file beside its name.
