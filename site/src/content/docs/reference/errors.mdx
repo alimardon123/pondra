@@ -194,6 +194,7 @@ A table, a column or another name isn't there, is there already, or could mean t
 | `26000` | 404 | There is no such prepared statement. | `PREPARE` it in this session. |
 | `34000` | 404 | There is no such cursor, or its answer was read already. | `DECLARE` it again in this transaction. |
 | `42P07` | 409 | A table or a view of that name is there. | Say `IF NOT EXISTS` or `OR REPLACE`. |
+| `42P06` | 409 | A schema of that name is there. | Say `IF NOT EXISTS`. |
 | `42710` | 409 | Another kind of object of that name is there. | Say `IF NOT EXISTS` or `OR REPLACE`, or choose another name. |
 | `42701` | 409 | A column is named twice. | Give each column a name of its own. |
 | `42P04` | 409 | A lake is in that place already. | `ATTACH` it, or choose an empty place. |

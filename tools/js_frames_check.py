@@ -347,6 +347,8 @@ def check_client(report, got, py_row, py_sql):
 
     same("querySorts", got.get("querySorts"), [], "a query's own ORDER BY is kept by the steps after it")
     same("lookup", got.get("lookup"), py_row, "lookup of a key with a space, a slash, ? and #: JavaScript reads Python's row")
+    late = obj("late")
+    report.check(late.get("sqlstate") == "22012" and "Divide by zero" in late.get("error", ""), "a query that fails after its first rows says why" if late.get("sqlstate") == "22012" else f"late: {got.get('late')!r}")
     same("transactionCommit", got.get("transactionCommit"), {"inside": 2, "after": 2},
          "transaction commit: its two rows read back inside the block and kept after COMMIT")
     same("transactionRollback", got.get("transactionRollback"), {"thrown": "stop here", "count": 2},

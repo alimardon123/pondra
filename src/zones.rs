@@ -21,15 +21,15 @@
 //! What is kept never depends on who writes or reads it: a CHECK, a DEFAULT, a generated column, a grant's filter on rows
 //! and a view's rows are worked out in sessions of the node's own, in UTC. A time one of them writes is its maker's, as
 //! Postgres keeps it: a DEFAULT's (`default_in`), and a condition's or a view's query's (`Constants`), kept as the instant.
-use crate::optimize::{wants, Looks};
-use chrono::{DateTime, LocalResult, Months, Offset, TimeDelta, TimeZone, Utc};
+use crate::optimize::{any_expr, Looks};
+use chrono::{DateTime, LocalResult, Offset, TimeDelta, TimeZone, Utc};
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, FixedSizeListArray, Int64Array, LargeListArray, ListArray, PrimitiveArray, StringArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, Schema, TimeUnit, TimestampMicrosecondType};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::{Cast, ScalarFunction, TryCast};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
@@ -40,6 +40,8 @@ use datafusion::logical_expr::{BinaryExpr, ColumnarValue, Expr, ExprSchemable, L
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::execution::SessionState;
 use datafusion::prelude::SessionContext;
+use pondra_base::zone_clock::{Clock, Kept};
+use pondra_base::{columnar, date_trunc};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -233,6 +235,38 @@ fn instant_of(us: i64, zone: Zone) -> Result<i64> {
     us.checked_sub(offset.local_minus_utc() as i64 * MICROS_PER_SEC).ok_or_else(out_of_range)
 }
 
+/// `wall_of` and `instant_of` in one zone, for each row of a column: what its rules say is asked once for the rows near each other.
+struct Rows {
+    zone: Zone,
+    clock: Option<Clock>,
+}
+
+impl Rows {
+    fn of(zone: Zone) -> Rows {
+        let clock = match zone {
+            Zone::Fixed(_) => None,
+            Zone::Named(tz) => Some(Clock::of(tz)),
+        };
+        Rows { zone, clock }
+    }
+
+    #[inline]
+    fn wall(&mut self, us: i64) -> Result<i64> {
+        match self.clock.as_mut().and_then(|c| c.at(us.div_euclid(MICROS_PER_SEC))) {
+            Some(east) => us.checked_add(east * MICROS_PER_SEC).ok_or_else(out_of_range),
+            None => wall_of(us, self.zone),
+        }
+    }
+
+    #[inline]
+    fn instant(&mut self, us: i64) -> Result<i64> {
+        match self.clock.as_mut().and_then(|c| c.reading(us.div_euclid(MICROS_PER_SEC))) {
+            Some(east) => us.checked_sub(east * MICROS_PER_SEC).ok_or_else(out_of_range),
+            None => instant_of(us, self.zone),
+        }
+    }
+}
+
 /// The instant at which the clock of the region `name`, in any case, reads `clock`, both microseconds since 1970
 /// (`instant_of`); None where no region has the name.
 pub(crate) fn instant(name: &str, clock: i64) -> Option<i64> {
@@ -289,17 +323,25 @@ fn fixed(x: &ArrayRef, read: Read, off: i64, session_text: &str) -> Result<Array
     Ok(Arc::new(out.with_timezone_opt((read == Read::Plain).then_some(session_text))))
 }
 
-/// `x`, zoned timestamps or plain ones (`read`), converted in one zone: `fixed` or `convert`.
-fn converted(x: &ArrayRef, read: Read, zone: Zone, session_text: &str) -> Result<ArrayRef> {
-    match zone {
-        Zone::Fixed(off) => fixed(x, read, off, session_text),
-        zone => convert(x, read, |_| Ok(Some(zone)), zone, session_text),
-    }
+/// `convert` for one zone, `fixed` where it is one offset: a named one's rules are asked once for the rows near each other.
+fn converted(x: &ArrayRef, read: Read, zone: Option<Zone>, session: Zone, session_text: &str) -> Result<ArrayRef> {
+    let zone = match zone {
+        Some(Zone::Fixed(off)) if read != Read::Date => return fixed(x, read, off, session_text),
+        Some(zone) => zone,
+        None => return convert(x, read, |_| Ok(None), session, session_text),
+    };
+    let (mut there, mut here) = (Rows::of(zone), Rows::of(session));
+    let out = columnar::each_of(x.as_primitive::<TimestampMicrosecondType>(), |v| match read {
+        Read::Zoned => there.wall(v),
+        Read::Plain => there.instant(v),
+        Read::Date => here.instant(v).and_then(|v| there.wall(v)),
+    })?;
+    Ok(Arc::new(out.with_timezone_opt((read == Read::Plain).then_some(session_text))))
 }
 
 /// The wall clock in `zone` of the zoned timestamps `x`, as plain ones in microseconds.
 fn walls(x: &ArrayRef, zone: Zone) -> Result<ArrayRef> {
-    converted(&cast(x, &DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())))?, Read::Zoned, zone, "")
+    converted(&cast(x, &DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())))?, Read::Zoned, Some(zone), zone, "")
 }
 
 /// Moments as the clock a function reads (`to_char`'s templates, `age`): plain timestamps in microseconds, a zoned one its
@@ -457,14 +499,8 @@ impl ScalarUDFImpl for AtTimeZone {
         };
         let x = if read == Read::Date { cast(&x, &DataType::Timestamp(TimeUnit::Microsecond, None))? } else { x };
         let out = match args.args.get(1) {
-            None => match session_zone {
-                Zone::Fixed(off) if read != Read::Date => fixed(&x, read, off, &self.session)?,
-                zone => convert(&x, read, |_| Ok(Some(zone)), session_zone, &self.session)?,
-            },
-            Some(ColumnarValue::Scalar(z)) => match scalar_zone(z)? {
-                Some(Zone::Fixed(off)) if read != Read::Date => fixed(&x, read, off, &self.session)?,
-                zone => convert(&x, read, |_| Ok(zone), session_zone, &self.session)?,
-            },
+            None => converted(&x, read, Some(session_zone), session_zone, &self.session)?,
+            Some(ColumnarValue::Scalar(z)) => converted(&x, read, scalar_zone(z)?, session_zone, &self.session)?,
             Some(ColumnarValue::Array(z)) => convert(&x, read, |i| array_zone(z, i), session_zone, &self.session)?,
         };
         Ok(ColumnarValue::Array(out))
@@ -518,41 +554,71 @@ impl ScalarUDFImpl for Shift {
         Ok(types[0].clone())
     }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let zone = session(&self.session)?;
-        let (x, by) = (args.args[0].to_array(args.number_rows)?, args.args[1].to_array(args.number_rows)?);
+        let x = args.args[0].to_array(args.number_rows)?;
         let DataType::Timestamp(unit, _) = x.data_type() else { return Err(DataFusionError::Internal(format!("{} takes a timestamp, not {}", self.name(), x.data_type()))) };
+        let one = matches!(args.args[1], ColumnarValue::Scalar(_));
+        let mut shift = Shifted { rows: Rows::of(session(&self.session)?), unit: *unit, minus: self.minus, months: one.then(Kept::new) };
         let counts = cast(&x, &DataType::Int64)?;
-        let moved = counts.as_primitive::<Int64Type>().iter().zip(by.as_primitive::<IntervalMonthDayNanoType>().iter());
-        let moved = moved.map(|(v, by)| v.zip(by).map(|(v, by)| shifted(v, *unit, by, self.minus, zone)).transpose()).collect::<Result<Int64Array>>()?;
+        let counts = counts.as_primitive::<Int64Type>();
+        let moved: Int64Array = match &args.args[1] {
+            ColumnarValue::Scalar(ScalarValue::IntervalMonthDayNano(Some(by))) => columnar::each_of(counts, |v| shift.of(v, *by))?,
+            by => {
+                let by = by.to_array(args.number_rows)?;
+                let rows = counts.iter().zip(by.as_primitive::<IntervalMonthDayNanoType>().iter());
+                rows.map(|(v, by)| v.zip(by).map(|(v, by)| shift.of(v, by)).transpose()).collect::<Result<_>>()?
+            }
+        };
         Ok(ColumnarValue::Array(cast(&(Arc::new(moved) as ArrayRef), x.data_type())?))
     }
 }
 
-/// The instant `v` (a count of `unit`s since 1970) moved by `by`, or back by it (`minus`), as `Shift` says.
-fn shifted(v: i64, unit: TimeUnit, by: IntervalMonthDayNano, minus: bool, zone: Zone) -> Result<i64> {
-    let nanos: i128 = match unit {
-        TimeUnit::Second => 1_000_000_000,
-        TimeUnit::Millisecond => 1_000_000,
-        TimeUnit::Microsecond => 1_000,
-        TimeUnit::Nanosecond => 1,
-    };
-    let at = i128::from(v) * nanos;
-    let mut us = i64::try_from(at.div_euclid(1_000)).map_err(|_| out_of_range())?;
-    let back = |n: i32| (n < 0) != minus;
-    if by.months != 0 {
-        let wall = DateTime::<Utc>::from_timestamp_micros(wall_of(us, zone)?).ok_or_else(out_of_range)?;
-        let months = Months::new(by.months.unsigned_abs()); // (a day past the month's last is its last)
-        let wall = if back(by.months) { wall.checked_sub_months(months) } else { wall.checked_add_months(months) };
-        us = instant_of(wall.ok_or_else(out_of_range)?.timestamp_micros(), zone)?;
+/// What moves an instant, a count of `unit`s since 1970, by an interval, or back by it (`minus`), as `Shift` says.
+struct Shifted {
+    rows: Rows,
+    unit: TimeUnit,
+    minus: bool,
+    /// Where the interval's months take a day (counted from 1970). None where each row has an interval of its own.
+    months: Option<Kept>,
+}
+
+impl Shifted {
+    fn of(&mut self, v: i64, by: IntervalMonthDayNano) -> Result<i64> {
+        // (whole microseconds, and the nanoseconds past them)
+        let (us, past) = match self.unit {
+            TimeUnit::Second => (v.checked_mul(MICROS_PER_SEC), 0),
+            TimeUnit::Millisecond => (v.checked_mul(1_000), 0),
+            TimeUnit::Microsecond => (Some(v), 0),
+            TimeUnit::Nanosecond => (Some(v.div_euclid(1_000)), v.rem_euclid(1_000)),
+        };
+        let mut us = us.ok_or_else(out_of_range)?;
+        let way = if self.minus { -1 } else { 1 };
+        if by.months != 0 {
+            let wall = self.rows.wall(us)?;
+            let day = self.months_on(wall.div_euclid(MICROS_PER_DAY), by.months);
+            us = self.rows.instant(day.checked_mul(MICROS_PER_DAY).and_then(|us| us.checked_add(wall.rem_euclid(MICROS_PER_DAY))).ok_or_else(out_of_range)?)?;
+        }
+        if by.days != 0 {
+            let wall = self.rows.wall(us)?.checked_add(way * i64::from(by.days) * MICROS_PER_DAY).ok_or_else(out_of_range)?;
+            us = self.rows.instant(wall)?;
+        }
+        let past = past + way * by.nanoseconds.rem_euclid(1_000);
+        us = us.checked_add(way * by.nanoseconds.div_euclid(1_000) + past.div_euclid(1_000)).ok_or_else(out_of_range)?;
+        Ok(match self.unit {
+            TimeUnit::Second => us.div_euclid(MICROS_PER_SEC),
+            TimeUnit::Millisecond => us.div_euclid(1_000),
+            TimeUnit::Microsecond => us,
+            TimeUnit::Nanosecond => i64::try_from(i128::from(us) * 1_000 + i128::from(past.rem_euclid(1_000))).map_err(|_| out_of_range())?,
+        })
     }
-    if by.days != 0 {
-        let days = i64::from(by.days.unsigned_abs()) * MICROS_PER_DAY;
-        let wall = wall_of(us, zone)?.checked_add(if back(by.days) { -days } else { days }).ok_or_else(out_of_range)?;
-        us = instant_of(wall, zone)?;
+
+    /// The day `months` from `day`, or before it: a day past the month's last is its last.
+    fn months_on(&mut self, day: i64, months: i32) -> i64 {
+        let by = if self.minus { -i64::from(months) } else { i64::from(months) };
+        match &mut self.months {
+            Some(kept) => kept.get(day, |day| date_trunc::months_on(day, by)),
+            None => date_trunc::months_on(day, by),
+        }
     }
-    let time = i128::from(by.nanoseconds) * if minus { -1 } else { 1 };
-    let at = i128::from(us) * 1_000 + at.rem_euclid(1_000) + time;
-    i64::try_from(at.div_euclid(nanos)).map_err(|_| out_of_range())
 }
 
 /// Whether a type is text.
@@ -562,6 +628,26 @@ pub(crate) fn worded(t: &DataType) -> bool {
 
 pub(crate) fn dated(t: &DataType) -> bool {
     matches!(t, DataType::Date32 | DataType::Date64)
+}
+
+/// Whether a type is, or holds at any depth, a TIMESTAMPTZ labelled with a zone that isn't UTC's.
+pub(crate) fn of_another(t: &DataType) -> bool { pondra_base::nested::holds(t, &|t| utc_of(t).is_some()) }
+
+/// The type of a TIMESTAMPTZ labelled with another zone as UTC labels it; None of any other.
+fn utc_of(t: &DataType) -> Option<DataType> {
+    match t {
+        DataType::Timestamp(unit, Some(z)) if !is_utc(Some(z)) => Some(DataType::Timestamp(*unit, Some("+00:00".into()))),
+        _ => None,
+    }
+}
+
+/// `c`, rows no session gave, as a cast to a column of type `wanted` then reads them: on UTC's clock, whatever zone a frame or a
+/// file labels them with (`names_another`). Of the same type they are kept as they are.
+pub(crate) fn in_utc(c: &ArrayRef, wanted: &DataType) -> Result<ArrayRef> {
+    if c.data_type() == wanted || !of_another(c.data_type()) {
+        return Ok(c.clone());
+    }
+    Ok(cast(c, &pondra_base::nested::retyped(c.data_type(), &utc_of))?)
 }
 
 /// Whether a type is a TIMESTAMPTZ.
@@ -618,10 +704,10 @@ fn as_it_was(e: Expr, was: Option<DataType>, schema: &DFSchema) -> Expr {
     }
 }
 
-/// `plan` with the expressions of each step `rule` looks at rewritten by `f`, under the names they had.
-fn rewritten(rule: &dyn Looks, plan: LogicalPlan, config: &ConfigOptions, f: &dyn Fn(Expr, &DFSchema) -> Result<Transformed<Expr>>) -> Result<LogicalPlan> {
+/// `plan` with the expressions of each step that has one `looked` is true of rewritten by `f`, under the names they had.
+fn rewritten(looked: fn(&Expr) -> bool, plan: LogicalPlan, f: &dyn Fn(Expr, &DFSchema) -> Result<Transformed<Expr>>) -> Result<LogicalPlan> {
     crate::optimize::plans_told(plan, &mut |plan| {
-        if !wants(rule, &plan, config) {
+        if !any_expr(&plan, &mut |e| looked(e)) {
             return Ok(Transformed::no(plan));
         }
         let schema = crate::casts::plan_schema(&plan)?;
@@ -635,6 +721,25 @@ fn rewritten(rule: &dyn Looks, plan: LogicalPlan, config: &ConfigOptions, f: &dy
     .data()
 }
 
+/// The zone `plan`'s TIMESTAMPTZs are read in, where they need reading: the session's; and in a session in UTC, UTC, where the
+/// plan reads a column that names another (`names_another`).
+fn read_in(plan: &LogicalPlan, config: &ConfigOptions) -> Result<Option<String>> {
+    if let Some(zone) = elsewhere(config) {
+        return Ok(Some(zone));
+    }
+    let mut another = false;
+    plan.apply_with_subqueries(|step| {
+        another |= names_another(step);
+        Ok(if another { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    })?;
+    Ok(another.then(|| session_text(config)))
+}
+
+/// Whether a step reads rows (a table's, or those an expression alone is worked out over, `fit::analyzed`) that have a TIMESTAMPTZ
+/// labelled with a zone that isn't UTC's: a frame's, a Parquet file's, or that of a table made from one. Its label says where
+/// its rows were made, not whose clock a query reads: Arrow's casts and functions would read that one's, in a session in UTC too.
+fn names_another(step: &LogicalPlan) -> bool { step.inputs().is_empty() && step.schema().fields().iter().any(|f| of_another(f.data_type())) }
+
 /// The operands type coercion would pair in UTC, paired in the session's zone before it runs. A DATE compared with a
 /// TIMESTAMPTZ is cast to one (its midnight, which `InZone` reads in the session's zone), so the column stays bare and its
 /// files are pruned: coercion cast both to a plain TIMESTAMP. A difference with a TIMESTAMPTZ on either side has both
@@ -647,15 +752,19 @@ fn compares(op: &Operator) -> bool {
     matches!(op, Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq | Operator::IsDistinctFrom | Operator::IsNotDistinctFrom)
 }
 
-impl Looks for Paired {
-    fn looks_in(&self, e: &Expr, config: &ConfigOptions) -> bool {
-        let pairs = match e {
-            Expr::BinaryExpr(b) => compares(&b.op) || b.op == Operator::Minus,
-            Expr::Between(_) | Expr::InList(_) => true,
-            _ => false,
-        };
-        pairs && !is_utc(config.execution.time_zone.as_deref())
+/// Whether `e` pairs operands, as `Paired` looks at them.
+fn pairs(e: &Expr) -> bool {
+    match e {
+        Expr::BinaryExpr(b) => compares(&b.op) || b.op == Operator::Minus,
+        Expr::Between(_) | Expr::InList(_) => true,
+        _ => false,
     }
+}
+
+impl Looks for Paired {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool { names_another(step) }
+
+    fn looks_in(&self, e: &Expr, config: &ConfigOptions) -> bool { pairs(e) && !is_utc(config.execution.time_zone.as_deref()) }
 }
 
 impl AnalyzerRule for Paired {
@@ -664,10 +773,10 @@ impl AnalyzerRule for Paired {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        match elsewhere(config) {
+        match read_in(&plan, config)? {
             Some(zone) => {
                 let zone: Arc<str> = zone.into();
-                rewritten(self, plan, config, &|e, schema| Ok(paired(e, schema, &zone)))
+                rewritten(pairs, plan, &|e, schema| Ok(paired(e, schema, &zone)))
             }
             None => Ok(plan),
         }
@@ -733,19 +842,24 @@ fn among(types: &[DataType]) -> Option<DataType> {
 }
 
 /// The one place a plan's TIMESTAMPTZs meet the session's zone (the module's text): the casts, calls and sums after type
-/// coercion, in a session that isn't in UTC. Running it again changes nothing.
+/// coercion, in a session that isn't in UTC or a plan that reads a column labelled with another zone (`read_in`). Running it
+/// again changes nothing.
 #[derive(Debug)]
 pub struct InZone;
 
-impl Looks for InZone {
-    fn looks_in(&self, e: &Expr, config: &ConfigOptions) -> bool {
-        let reads = match e {
-            Expr::Cast(_) | Expr::TryCast(_) | Expr::ScalarFunction(_) => true,
-            Expr::BinaryExpr(b) => matches!(b.op, Operator::Plus | Operator::Minus),
-            _ => false,
-        };
-        reads && !is_utc(config.execution.time_zone.as_deref())
+/// Whether `e` may read a clock, as `InZone` looks at it.
+fn reads(e: &Expr) -> bool {
+    match e {
+        Expr::Cast(_) | Expr::TryCast(_) | Expr::ScalarFunction(_) => true,
+        Expr::BinaryExpr(b) => matches!(b.op, Operator::Plus | Operator::Minus),
+        _ => false,
     }
+}
+
+impl Looks for InZone {
+    fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool { names_another(step) }
+
+    fn looks_in(&self, e: &Expr, config: &ConfigOptions) -> bool { reads(e) && !is_utc(config.execution.time_zone.as_deref()) }
 }
 
 impl AnalyzerRule for InZone {
@@ -754,8 +868,8 @@ impl AnalyzerRule for InZone {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        match Here::new(config) {
-            Some(here) => rewritten(self, plan, config, &|e, schema| Ok(here.read(e, schema))),
+        match read_in(&plan, config)?.and_then(|zone| Here::new(zone, config)) {
+            Some(here) => rewritten(reads, plan, &|e, schema| Ok(here.read(e, schema))),
             None => Ok(plan),
         }
     }
@@ -795,9 +909,8 @@ struct Here {
 }
 
 impl Here {
-    /// None in a session in UTC (or whose zone is none Arrow knows: its casts say so, as they did).
-    fn new(config: &ConfigOptions) -> Option<Here> {
-        let text = elsewhere(config)?;
+    /// The session's, its zone's text `text`; None for one Arrow doesn't know (its casts say so, as they did).
+    fn new(text: String, config: &ConfigOptions) -> Option<Here> {
         let zone = session(&text).ok()?;
         let shift = |minus| ScalarUDF::new_from_impl(Shift { session: text.clone(), minus, signature: Signature::any(2, Volatility::Immutable) });
         Some(Here {
@@ -1112,7 +1225,7 @@ pub fn given_in(c: &ArrayRef, zone: &str, wanted: &DataType) -> Result<ArrayRef>
     let wanted = leaf(wanted);
     leaves(c, &|c| match (c.data_type(), wanted) {
         (t, DataType::Timestamp(_, Some(_))) if worded(t) => texts_in(c, at),
-        (DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64, DataType::Timestamp(_, Some(_))) => converted(&cast(c, &PLAIN)?, Read::Plain, at, "+00:00"),
+        (DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64, DataType::Timestamp(_, Some(_))) => converted(&cast(c, &PLAIN)?, Read::Plain, Some(at), at, "+00:00"),
         (DataType::Timestamp(_, Some(_)), DataType::Timestamp(_, None) | DataType::Date32 | DataType::Date64 | DataType::Time32(_) | DataType::Time64(_)) => walls(c, at),
         (DataType::Timestamp(unit, Some(_)), t) if worded(t) => Ok(cast(c, &DataType::Timestamp(*unit, Some(zone.into())))?),
         _ => Ok(c.clone()),
@@ -1287,6 +1400,49 @@ mod tests {
         assert!(zone_text("GMT-02:00").is_err(), "AT TIME ZONE's words are its own");
     }
 
+    /// A column's label (a frame's or a file's `Europe/Paris`) never says whose clock a query reads: the same instants labelled
+    /// with it and with UTC's answer alike, in a session in UTC and in another, in a table's column they are put in too.
+    #[tokio::test]
+    async fn a_columns_own_zone_is_read_as_any_other_columns() {
+        use datafusion::arrow::array::TimestampMicrosecondArray;
+        let at = [Some(1_711_839_723_000_000), Some(1_719_835_200_000_000), None]; // (2024-03-30 23:02:03 and 2024-07-01 12:00, UTC)
+        let of = |zone: &str| Arc::new(TimestampMicrosecondArray::from(at.to_vec()).with_timezone(zone)) as ArrayRef;
+        for zone in ["UTC", "America/New_York"] {
+            let ctx = session_in(zone).await;
+            for (name, label) in [("p", "Europe/Paris"), ("u", "+00:00")] {
+                // (built as it is: arrow's own cast to a label takes a time without one for that zone's clock's)
+                let (item, there) = (Arc::new(Field::new("item", of(label).data_type().clone(), true)), datafusion::arrow::buffer::NullBuffer::from(vec![true, true, false]));
+                let list = Arc::new(ListArray::new(item, datafusion::arrow::buffer::OffsetBuffer::from_lengths([1, 1, 0]), of(label).slice(0, 2), Some(there))) as ArrayRef;
+                let s = Arc::new(datafusion::arrow::array::StructArray::from(vec![(Arc::new(Field::new("at", of(label).data_type().clone(), true)), of(label))])) as ArrayRef;
+                let rows = RecordBatch::try_from_iter([("v", of(label)), ("l", list), ("s", s)]).unwrap();
+                // (a CHECK, an UPDATE's SET: an expression alone, over rows)
+                let broken = crate::rules::fit::breaking(&session_in("UTC").await, &rows, "CAST(v AS DATE) = DATE '2024-03-30'").unwrap();
+                assert_eq!(broken.iter().collect::<Vec<_>>(), [Some(false), Some(true), Some(false)], "a CHECK of {label}'s");
+                ctx.register_batch(name, rows).unwrap();
+            }
+            for e in [
+                "CAST(v AS DATE)", "CAST(v AS VARCHAR)", "CAST(v AS TIMESTAMP)", "CAST(v AS TIME)", "TRY_CAST(v AS DATE)", "CAST(date_trunc('day', v) AS VARCHAR)", "date_part('hour', v)", "to_char(v, '%d %H')",
+                "CAST(v + INTERVAL '1 day' AS VARCHAR)", "CAST(v - INTERVAL '1 month' AS VARCHAR)", "v = '2024-03-30 23:02:03+00'", "v >= DATE '2024-03-31'", "v BETWEEN DATE '2024-03-30' AND DATE '2024-03-31'",
+                "v IN (TIMESTAMPTZ '2024-03-30 23:02:03+00')", "CAST(v - (SELECT min(v) FROM u) AS VARCHAR)", "concat(v, '')", "CAST(l AS VARCHAR)", "CAST(s['at'] AS DATE)",
+            ] {
+                let mut seen = vec![];
+                for t in ["p", "u"] {
+                    let rows = ctx.sql(&format!("SELECT {e} AS x FROM {t}")).await.unwrap_or_else(|x| panic!("{e} of {t}: {x}")).collect().await.unwrap_or_else(|x| panic!("{e} of {t}: {x}"));
+                    seen.push(datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string());
+                }
+                assert_eq!(seen[0], seen[1], "{e} in {zone}");
+            }
+            let plan = ctx.sql("SELECT v FROM u WHERE v > TIMESTAMPTZ '2024-01-01 00:00+00'").await.unwrap().into_optimized_plan().unwrap().display_indent().to_string();
+            assert!(!plan.contains("pondra_"), "nothing to read: {plan}");
+        }
+        for t in [DataType::Date32, DataType::Utf8, PLAIN, DataType::Time64(TimeUnit::Microsecond), DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()))] {
+            let into = |label: &str| crate::rules::fit::strict_from(&of(label), &Field::new("v", of(label).data_type().clone(), true), &Field::new("c", t.clone(), true)).unwrap();
+            assert_eq!(&into("Europe/Paris"), &into("+00:00"), "put into a {t}");
+            let kept = |label: &str| crate::rules::fit::strict_to(&of(label), &Field::new("c", t.clone(), true)).unwrap();
+            assert_eq!(&kept("Europe/Paris"), &into("+00:00"), "sent into a {t}");
+        }
+    }
+
     /// A session in `zone` with an empty table `t` of a TIMESTAMPTZ, a TIMESTAMP and a DATE.
     async fn session_in(zone: &str) -> SessionContext {
         let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), Default::default());
@@ -1379,7 +1535,8 @@ mod tests {
     fn a_day_is_added_on_the_clock_and_an_hour_is_a_span() {
         let at = |t: &str, months, days, hours: i64, minus| {
             let by = IntervalMonthDayNano::new(months, days, hours * 3_600_000_000_000);
-            naive(shifted(us(t), TimeUnit::Microsecond, by, minus, zone("America/New_York")).unwrap())
+            let mut shift = Shifted { rows: Rows::of(zone("America/New_York")), unit: TimeUnit::Microsecond, minus, months: Some(Kept::new()) };
+            naive(shift.of(us(t), by).unwrap())
         };
         assert_eq!(at("2024-03-09 17:00:00", 0, 1, 0, false), "2024-03-10 16:00:00");
         assert_eq!(at("2024-03-09 17:00:00", 0, 0, 24, false), "2024-03-10 17:00:00");
@@ -1387,6 +1544,87 @@ mod tests {
         assert_eq!(at("2024-11-02 05:30:00", 0, 1, 0, false), "2024-11-03 06:30:00", "01:30, which it reads twice");
         assert_eq!(at("2024-11-04 06:30:00", 0, 1, 0, true), "2024-11-03 06:30:00");
         assert_eq!(at("2024-01-31 17:00:00", 1, 1, 1, false), "2024-03-01 18:00:00", "a month past its end is its last day, then the day");
+    }
+
+    /// What is kept from row to row changes no answer: 30,000 moments from 1890 to 2110, and each quarter hour about a few clock changes,
+    /// read, converted and moved together as each is alone, by chrono's own months.
+    #[test]
+    fn many_rows_are_moved_as_each_is() {
+        let far = (0..30_000i64).map(|i| (i * 7_919 * 1_000_003) % 7_000_000_000 - 2_500_000_000 + i);
+        let near = [1_710_054_000i64, 1_730_613_600, 1_143_900_000, 1_162_089_060, 1_325_239_200].into_iter().flat_map(|c| (-200..200).map(move |i| c + i * 900));
+        let moments: Vec<i64> = far.chain(near).map(|s| s * MICROS_PER_SEC + s.rem_euclid(1_000_003)).collect();
+        let zoned: ArrayRef = Arc::new(TimestampMicrosecondArray::from(moments.clone()).with_timezone("+00:00"));
+        let plain: ArrayRef = Arc::new(TimestampMicrosecondArray::from(moments.clone()));
+        let named = ["America/New_York", "Australia/Lord_Howe", "America/St_Johns", "Pacific/Apia", "Africa/Casablanca"].map(|name| (name, zone(name)));
+        for (name, here) in named.into_iter().chain([("+05:30", Zone::Fixed(19_800 * MICROS_PER_SEC))]) {
+            for (x, read) in [(&zoned, Read::Zoned), (&plain, Read::Plain), (&plain, Read::Date)] {
+                let each = convert(x, read, |_| Ok(Some(here)), zone("Asia/Karachi"), "+00:00").unwrap();
+                assert_eq!(&converted(x, read, Some(here), zone("Asia/Karachi"), "+00:00").unwrap(), &each, "{name}");
+            }
+            for (months, days, nanos, minus) in [(1, 0, 0, false), (13, 0, 0, true), (-3, 1, 0, false), (0, 1, 0, false), (0, -40, 3_600_000_000_001, true), (0, 0, -1, false), (0, 0, 1, true)] {
+                for (unit, each) in [(TimeUnit::Second, MICROS_PER_SEC), (TimeUnit::Millisecond, 1_000), (TimeUnit::Microsecond, 1)] {
+                    let mut shift = Shifted { rows: Rows::of(here), unit, minus, months: Some(Kept::new()) };
+                    for us in &moments {
+                        let v = us.div_euclid(each);
+                        let mut at = v * each;
+                        if months != 0 {
+                            let wall = DateTime::<Utc>::from_timestamp_micros(wall_of(at, here).unwrap()).unwrap();
+                            let by = chrono::Months::new(i32::unsigned_abs(months));
+                            let wall = if (months < 0) != minus { wall.checked_sub_months(by) } else { wall.checked_add_months(by) };
+                            at = instant_of(wall.unwrap().timestamp_micros(), here).unwrap();
+                        }
+                        let way = if minus { -1 } else { 1 };
+                        if days != 0 {
+                            at = instant_of(wall_of(at, here).unwrap() + way * i64::from(days) * MICROS_PER_DAY, here).unwrap();
+                        }
+                        let at = (i128::from(at) * 1_000 + i128::from(way * nanos)).div_euclid(i128::from(each) * 1_000);
+                        assert_eq!(i128::from(shift.of(v, IntervalMonthDayNano::new(months, days, nanos)).unwrap()), at, "{v} {unit:?} by {months} months, {days} days, {nanos} ns, back {minus}, in {name}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A filter on a moment's day is one on the moment, in any session's zone, and takes the rows whose day it is; so does one on a
+    /// TIMESTAMPTZ's own day, and the parts of a moment are those of what the session's clock shows.
+    #[tokio::test]
+    async fn a_filter_on_a_day_is_asked_of_the_moment() {
+        for zone in ["UTC", "America/New_York", "America/Sao_Paulo", "Asia/Karachi"] {
+            let ctx = session_in(zone).await;
+            let seconds: Vec<i64> = (0..20_000i64).map(|i| 1_538_000_000 + i * 613).collect();
+            let at: Vec<Option<i64>> = seconds.iter().map(|s| (s % 11 != 0).then_some(s * MICROS_PER_SEC + 7)).collect();
+            let rows: [(&str, ArrayRef); 2] = [
+                ("tz", Arc::new(TimestampMicrosecondArray::from(at.clone()).with_timezone("+00:00"))),
+                ("ts", Arc::new(TimestampMicrosecondArray::from(at))),
+            ];
+            ctx.deregister_table("t").unwrap();
+            ctx.register_batch("t", RecordBatch::try_from_iter(rows).unwrap()).unwrap();
+            let text = async |sql: String| {
+                let rows = ctx.sql(&sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).collect().await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+                datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string()
+            };
+            for x in ["ts", "tz"] {
+                // (2018-11-04: São Paulo's day has no midnight, New York's 25 hours)
+                for test in ["= DATE '2018-11-04'", "= '2018-10-20'", "< DATE '2018-11-04'", "<= DATE '2018-11-05'", "> DATE '2018-11-03'", ">= DATE '2018-11-04'", "<> DATE '2018-11-04'", "BETWEEN DATE '2018-11-01' AND DATE '2018-11-04'", "IN (DATE '2018-11-04', DATE '2018-12-01')", "IS DISTINCT FROM DATE '2018-11-04'"] {
+                    let asked = text(format!("SELECT count(*), min({x}), max({x}) FROM t WHERE {x}::DATE {test}")).await;
+                    let each = text(format!("SELECT count(*), min({x}), max({x}) FROM t WHERE ({x}::DATE + 0 * extract(day FROM {x})::INT) {test}")).await;
+                    assert_eq!(asked, each, "{x}::DATE {test} in {zone}");
+                }
+                let plan = ctx.sql(&format!("SELECT 1 FROM t WHERE {x}::DATE = DATE '2018-10-20'")).await.unwrap().into_optimized_plan().unwrap().display_indent().to_string();
+                assert!(!plan.contains("CAST") && !plan.contains("pondra_"), "{zone}: {plan}");
+                // (a day no constant is beside is a cast, which a join's filter passes over files by as the query runs)
+                for asked in [format!("SELECT 1 FROM t JOIN (VALUES (DATE '2018-10-20')) d (day) ON {x}::DATE = day"), format!("SELECT * FROM t ORDER BY {x}::DATE LIMIT 5")] {
+                    let plan = ctx.sql(&asked).await.unwrap().into_optimized_plan().unwrap().display_indent().to_string();
+                    assert!(plan.contains(" AS Date32)") && !plan.contains("pondra_"), "{zone}: {plan}");
+                }
+                let turned = text(format!("SELECT day, other, n FROM (SELECT {x}::DATE AS day, date_trunc('day', {x})::DATE AS other, count(*) AS n FROM t GROUP BY 1, 2) WHERE day <> other")).await;
+                assert!(!turned.contains("2018"), "{zone}: {turned}");
+            }
+            for part in ["hour", "dow", "day", "week", "isodow", "minute", "second", "year", "quarter", "millisecond", "doy"] {
+                let sql = format!("SELECT count(*) FROM t WHERE extract({part} FROM tz) IS DISTINCT FROM extract({part} FROM tz::TIMESTAMP)");
+                assert!(text(sql).await.contains("| 0 "), "{part} in {zone}");
+            }
+        }
     }
 
     /// The rows a statement gives a table say their session's zone (`given`), and are read there as they are fitted; those of a
