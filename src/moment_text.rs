@@ -73,15 +73,18 @@ pub(crate) fn one(a: &dyn Array, i: usize) -> Result<Option<String>> {
         return Ok(Some(text(|out| day(out, a.as_primitive::<Date32Type>().value(i).into(), |_| ()))));
     }
     let (DataType::Timestamp(_, zone), Some((seconds, fraction))) = (a.data_type(), moment(a, i)) else { return Ok(None) };
-    let (east, zone) = match zone {
-        None => (0, String::new()),
-        Some(zone) if utc(zone) => (0, "+00".to_string()),
-        Some(zone) => match east(&zone.parse()?, seconds) {
-            Some(there) => there,
-            None => return Ok(None),
-        },
-    };
+    let Some((east, zone)) = clock_of(zone.as_deref(), seconds)? else { return Ok(None) };
     Ok(Some(text(|out| stamp(out, seconds + east, fraction, ' ', &zone))))
+}
+
+/// The clock a timestamp is written on, by the zone its type names: how many seconds east of UTC it is `seconds` after 1970, and
+/// what stands after the time (nothing for a type with no zone). None past chrono's calendar.
+pub(crate) fn clock_of(zone: Option<&str>, seconds: i64) -> Result<Option<(i64, String)>> {
+    Ok(match zone {
+        None => Some((0, String::new())),
+        Some(zone) if utc(zone) => Some((0, "+00".to_string())),
+        Some(zone) => east(&zone.parse()?, seconds),
+    })
 }
 
 /// Row `i` of a timestamp column, not NULL: its whole seconds since 1970, and the units past them, of so many digits a second.

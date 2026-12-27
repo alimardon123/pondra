@@ -355,12 +355,20 @@ pub fn to_seal(meta: &TableMeta) -> Vec<&DataFile> {
 }
 
 pub async fn seal(lake: &Lake, table: &str, meta: &mut TableMeta) -> Result<bool> {
-    let taking: std::collections::HashSet<String> = to_seal(meta).into_iter().map(|f| f.path.clone()).collect();
+    let taking = to_seal(meta).into_iter().map(|f| f.path.clone()).collect();
+    seal_these(lake, table, meta, &taking).await
+}
+
+/// `seal`, of the inline files `taking` names: what came out of a manifest goes back into one (`tier::reindex`), the
+/// others left where they are. Only files a commit has stamped, as `to_seal` says.
+pub async fn seal_these(lake: &Lake, table: &str, meta: &mut TableMeta, taking: &std::collections::HashSet<String>) -> Result<bool> {
     if taking.is_empty() {
         return Ok(false);
     }
     let (dir, schema) = (format!("data/{}/_manifests", meta.folder(table)), crate::row_stamps::with_sys(meta).schema()?);
     let (mut sealing, kept): (Vec<DataFile>, Vec<DataFile>) = std::mem::take(&mut meta.files).into_iter().partition(|f| taking.contains(&f.path));
+    // (one put back as it came out has no deletes to stamp: `unseal`'s mark goes)
+    sealing.iter_mut().for_each(|f| f.deletes_added.retain(|(at, ..)| *at > 0));
     meta.files = kept;
     meta.files.order_by_key(|f| f.ord);
     sealing.order_by(|a, b| (&a.part, a.ord).cmp(&(&b.part, b.ord))); // (a manifest covers few partitions)
