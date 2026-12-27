@@ -144,9 +144,13 @@ pub fn made(name: &str) -> Option<(&'static str, String)> {
     })
 }
 
+mod alter;
+pub(crate) use alter::indexes;
+
 const NO_SESSION: &str = "a temporary table or view is a session's: a Postgres connection's, or the Python or JavaScript client's (over HTTP, send x-pondra-session: <id>, 8 to 128 letters, digits, - or _)";
 const NO_SESSION_FN: &str = "a temporary function is a session's: a Postgres connection's, or the Python or JavaScript client's (over HTTP, send x-pondra-session: <id>, 8 to 128 letters, digits, - or _)";
 
+#[derive(Clone)]
 pub(crate) struct Table {
     meta: Arc<TableMeta>, // its definition as a lake table's is (columns, PRIMARY KEY, NOT NULL, DEFAULT, CHECK, the typed columns): every write is checked as a lake table's is
     rules: Arc<crate::rules::Table>, // (its rules, made once at CREATE: every write's rows are shaped for them)
@@ -154,6 +158,7 @@ pub(crate) struct Table {
     on_commit: Option<ast::OnCommit>, // what its transaction's end does to it (`at_end`): its rows go (DELETE ROWS), or it does (DROP)
     next: i64,              // the next row id
     version: i64,           // the last change's number (its rows' `_version`)
+    indexes: Vec<(String, crate::index::Index)>, // CREATE INDEX's, by name (`alter`)
 }
 
 /// A temporary table's rows' schema: its columns, then its system columns.
@@ -242,6 +247,12 @@ impl Session {
         let there = !matches!(was, Own::Table(_, None) | Own::Sequence(_, None) | Own::View(_, None) | Own::Routine(_, None) | Own::Secret(_, None));
         crate::txn::undoes(was);
         there
+    }
+
+    /// The names its tables, sequences, views and indexes (a UNIQUE's too) take: none is given twice, as in Postgres's `pg_class`.
+    fn names(&self) -> impl Iterator<Item = &str> {
+        let of = self.tables.iter().flat_map(|(_, t)| t.indexes.iter().map(|(n, _)| n.as_str()).chain(t.meta.constraints.iter().map(|c| c.name.as_str())));
+        self.tables.keys().chain(self.sequences.keys()).chain(self.views.keys()).map(String::as_str).chain(of)
     }
 
     /// The sequences that go with its table `name` (its identity columns', and those OWNED BY a column of it).
@@ -648,7 +659,7 @@ pub fn own(stmt: &Stmt) -> bool {
         Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::Update(t, ..) | Stmt::Delete(t, _) => has(&s, t, true),
         Stmt::Merge(m) => has(&s, &m.target, true),
         _ => false,
-    }
+    } || alter::own(&s, stmt)
 }
 
 /// Is `name` one of the current session's own: a temporary table or view, or a table that its request sent?
@@ -956,6 +967,9 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
                 return Ok(None);
             }
             let s = session.context(NO_SESSION)?;
+            if alter::own(&s, stmt) {
+                return Ok(Some(Box::pin(alter::run(app, &s, stmt, &by.scope)).await?));
+            }
             if let [Ddl::Sequence(change)] = d.as_slice() {
                 return Ok(Some(with(&s, true, |x| sequence_changed(x, change))?));
             }
@@ -974,7 +988,10 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
         return Ok(None);
     }
     let s = session.context(NO_SESSION)?;
-    entry(&stmt.table(), |m| crate::write::always_numbered(m, stmt)).transpose()?;
+    if alter::own(&s, stmt) {
+        return Ok(Some(Box::pin(alter::run(app, &s, stmt, &by.scope)).await?));
+    }
+    entry(&stmt.table(), |m| crate::write::always_numbered(m, || m.to_rules(), stmt)).transpose()?;
     Ok(Some(match stmt {
         Stmt::Insert(t, q) => insert(app, &s, t, None, q, files, &by.scope).await?,
         Stmt::InsertInto(t, names, q) => insert(app, &s, t, Some(names), q, files, &by.scope).await?,
@@ -1018,7 +1035,7 @@ fn sequence_changed(x: &mut Session, change: &Change) -> Result<Value> {
             if x.sequences.contains_key(name) && *if_not_exists {
                 return Ok(j!({"sequence": name, "temporary": true, "exists": true}));
             }
-            ensure!(!(x.tables.contains_key(name) || x.views.contains_key(name)) && (*replace || !x.sequences.contains_key(name)), crate::codes::coded("42P07", format!("relation \"{name}\" already exists")));
+            ensure!((*replace && x.sequences.contains_key(name)) || !x.names().any(|n| n == name), crate::codes::coded("42P07", format!("relation \"{name}\" already exists")));
             if let Some(column) = identity(x, name) {
                 return Err(crate::codes::coded("42809", format!("sequence {name} numbers {column}: it goes with its table")));
             }
@@ -1036,7 +1053,7 @@ fn sequence_changed(x: &mut Session, change: &Change) -> Result<Value> {
                     return Err(crate::codes::coded("2BP01", format!("cannot rename sequence {name}: {column} takes its DEFAULT from it by name")));
                 }
                 let to = bare(to);
-                ensure!(!(x.tables.contains_key(to) || x.views.contains_key(to) || x.sequences.contains_key(to)), crate::codes::coded("42P07", format!("relation \"{to}\" already exists")));
+                ensure!(!x.names().any(|n| n == to), crate::codes::coded("42P07", format!("relation \"{to}\" already exists")));
                 x.put(Own::Sequence(name.to_string(), None));
                 x.put(Own::Sequence(to.to_string(), Some(s)));
                 return Ok(j!({"sequence": name, "renamed": to}));
@@ -1089,40 +1106,8 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
         return Ok(j!({"table": name, "temporary": true, "unchanged": true}));
     }
     let spec: Value = serde_json::from_str(&crate::write::create_spec(c, &app.lake, files, scope).await?)?;
-    let key: Vec<String> = serde_json::from_value(spec["key"].clone()).unwrap_or_default(); // (PRIMARY KEY: checked as rows come, `checked`)
-    ensure!(spec["merge"].as_object().is_none_or(|m| m.is_empty()), crate::codes::coded("0A000", format!("{name}: a merge table is a lake table's (a temporary table keeps its rows as they come)")));
-    ensure!(spec["enums"].as_object().is_none_or(|e| e.is_empty()), crate::codes::coded("0A000", format!("{name}: a temporary table's columns are plain types (an enum column is a lake table's)")));
-    if spec["expect"].as_array().is_some_and(|e| !e.is_empty()) {
-        // (its writes don't carry what such checks find: nothing would count or keep their rows)
-        return Err(crate::codes::coded("0A000", format!("{name}: a temporary table's EXPECT and ON VIOLATION DROP ROW checks aren't taken yet (a lake table's are; CHECK (…) is)")));
-    }
-    let keys: Vec<crate::table_record::Constraint> = serde_json::from_value(spec["constraints"].clone()).unwrap_or_default();
-    if let Some((parent, _)) = keys.iter().filter(|k| k.is_held_link()).find_map(|k| k.references.as_ref()) {
-        return Err(match *parent == name || made(parent).is_some() {
-            true => crate::codes::coded("0A000", format!("{name}: a temporary table's FOREIGN KEY isn't enforced yet: write NOT ENFORCED (it is taken, and kept nowhere)")),
-            false => crate::codes::coded("42P16", "constraints on temporary tables may reference only temporary tables"),
-        });
-    }
-    if spec["constraints"].as_array().is_some_and(|k| k.iter().any(|k| k["on"] == "drop" || k["on"] == "fail")) {
-        return Err(crate::codes::coded("0A000", format!("{name}: a temporary table's FOREIGN KEY isn't checked: ON VIOLATION DROP ROW or FAIL is a lake table's (NOT ENFORCED alone is taken, and kept nowhere)")));
-    }
-    let columns: Vec<(String, String)> = serde_json::from_value(spec["columns"].clone())?;
-    let columns = columns.iter().map(|(n, t)| Ok((n.clone(), crate::answer::type_name(&crate::answer::stored(&crate::answer::dtype(t)?))))).collect::<Result<Vec<_>>>()?;
-    ensure!(columns.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str())), crate::codes::coded("42701", format!("{}: system columns (every table has them)", crate::text::NAMES.join(", "))));
-    let sql_types: std::collections::BTreeMap<String, String> = serde_json::from_value(spec["sql_types"].clone()).unwrap_or_default(); // (a uuid, JSON or VARCHAR(n) column: its values checked as a lake table's are)
-    let mut not_null: Vec<String> = serde_json::from_value(spec["not_null"].clone()).unwrap_or_default();
-    let mut defaults: std::collections::BTreeMap<String, String> = serde_json::from_value(spec["defaults"].clone()).unwrap_or_default();
-    let checks: Vec<(String, String)> = serde_json::from_value(spec["checks"].clone()).unwrap_or_default();
-    for default in defaults.values() {
-        crate::seq::named_exist(&app.lake, default, true).await?;
-    }
-    let mut identity: std::collections::BTreeMap<String, crate::seq::Identity> = serde_json::from_value(spec["identity"].clone()).unwrap_or_default();
-    crate::rules::create::identity_types(&columns, &identity)?;
-    let counters = numbered(s, &name, &columns, &mut identity, &mut defaults)?;
-    not_null.extend(identity.keys().filter(|c| !not_null.contains(c)).cloned().collect::<Vec<_>>());
-    crate::defaults::definition(&columns, &defaults, &checks).await.map_err(crate::write::definition)?; // (checked as CREATE TABLE checks them: 42P16 when wrong)
-    let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, not_null, defaults, identity, ..Default::default() }); entry.key = key; entry.constraints = keys.into_iter().filter(|k| k.is_checked_unique()).collect(); entry.key_name = spec["key_name"].as_str().unwrap_or_default().to_string(); entry.checks = checks; entry.ids = true; entry };
-    let rules = Arc::new(meta.to_rules()?);
+    ensure!(has(s, &name, true) || !peek(s, |x| x.names().any(|n| n == name)).unwrap_or(false), crate::codes::coded("42P07", format!("relation \"{name}\" already exists")));
+    let (meta, rules, counters) = defined(app, s, &name, &spec, true).await?;
     let on_commit = c.on_commit.filter(|o| *o != ast::OnCommit::PreserveRows); // (PRESERVE ROWS is what a table without one does)
     // (its rows before it is there: in `CREATE TEMP TABLE t AS SELECT … FROM t` t is the lake's, and with OR REPLACE the one it replaces)
     let made = match &c.query {
@@ -1137,7 +1122,7 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
         x.sequences_of(&name).into_iter().for_each(|gone| {
             x.put(Own::Sequence(gone, None)); // (the replaced one's)
         });
-        x.put(Own::Table(name.clone(), Some(Table { meta: Arc::new(meta), rules, rows, on_commit, next, version: 1 })));
+        x.put(Own::Table(name.clone(), Some(Table { meta: Arc::new(meta), rules, rows, on_commit, next, version: 1, indexes: vec![] })));
         counters.into_iter().for_each(|(counter, s)| {
             x.put(Own::Sequence(counter, Some(s)));
         });
@@ -1149,13 +1134,64 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
     Ok(j!({"table": name, "temporary": true, "rows": n}))
 }
 
+/// The entry and the rules of session `s`'s table `name` from its definition (`write::create_spec`'s, or `replace::rewrite_spec`'s of one
+/// altered), and the sequences its new identity columns count in, which are put beside it. `anew`: in place of any of its name, whose
+/// sequences go with it.
+async fn defined(app: &App, s: &str, name: &str, spec: &Value, anew: bool) -> Result<(TableMeta, Arc<crate::rules::Table>, Vec<(String, Sequence)>)> {
+    let key: Vec<String> = serde_json::from_value(spec["key"].clone()).unwrap_or_default(); // (PRIMARY KEY: checked as rows come, `checked`)
+    ensure!(spec["merge"].as_object().is_none_or(|m| m.is_empty()), crate::codes::coded("0A000", format!("{name}: a merge table is a lake table's (a temporary table keeps its rows as they come)")));
+    ensure!(spec["enums"].as_object().is_none_or(|e| e.is_empty()), crate::codes::coded("0A000", format!("{name}: a temporary table's columns are plain types (an enum column is a lake table's)")));
+    if spec["expect"].as_array().is_some_and(|e| !e.is_empty()) {
+        // (its writes don't carry what such checks find: nothing would count or keep their rows)
+        return Err(crate::codes::coded("0A000", format!("{name}: a temporary table's EXPECT and ON VIOLATION DROP ROW checks aren't taken yet (a lake table's are; CHECK (…) is)")));
+    }
+    let keys: Vec<crate::table_record::Constraint> = serde_json::from_value(spec["constraints"].clone()).unwrap_or_default();
+    links_untaken(name, &keys)?;
+    let columns: Vec<(String, String)> = serde_json::from_value(spec["columns"].clone())?;
+    let columns = columns.iter().map(|(n, t)| Ok((n.clone(), crate::answer::type_name(&crate::answer::stored(&crate::answer::dtype(t)?))))).collect::<Result<Vec<_>>>()?;
+    ensure!(columns.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str())), crate::codes::coded("42701", format!("{}: system columns (every table has them)", crate::text::NAMES.join(", "))));
+    let sql_types: std::collections::BTreeMap<String, String> = serde_json::from_value(spec["sql_types"].clone()).unwrap_or_default(); // (a uuid, JSON or VARCHAR(n) column: its values checked as a lake table's are)
+    let mut not_null: Vec<String> = serde_json::from_value(spec["not_null"].clone()).unwrap_or_default();
+    let mut defaults: std::collections::BTreeMap<String, String> = serde_json::from_value(spec["defaults"].clone()).unwrap_or_default();
+    let checks: Vec<(String, String)> = serde_json::from_value(spec["checks"].clone()).unwrap_or_default();
+    for default in defaults.values() {
+        crate::seq::named_exist(&app.lake, default, true).await?;
+    }
+    let mut identity: std::collections::BTreeMap<String, crate::seq::Identity> = serde_json::from_value(spec["identity"].clone()).unwrap_or_default();
+    crate::rules::create::identity_types(&columns, &identity)?;
+    let counters = numbered(s, (name, anew), &columns, &mut identity, &mut defaults)?;
+    not_null.extend(identity.keys().filter(|c| !not_null.contains(c)).cloned().collect::<Vec<_>>());
+    crate::defaults::definition(&columns, &defaults, &checks).await.map_err(crate::write::definition)?; // (checked as CREATE TABLE checks them: 42P16 when wrong)
+    let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, not_null, defaults, identity, ..Default::default() }); entry.key = key; entry.constraints = keys.into_iter().filter(|k| k.is_checked_unique()).collect(); entry.key_name = spec["key_name"].as_str().unwrap_or_default().to_string(); entry.checks = checks; entry.ids = true; entry };
+    let rules = Arc::new(meta.to_rules()?);
+    Ok((meta, rules, counters))
+}
+
+/// Refuses a FOREIGN KEY among `keys` that says it is enforced, or what a row it refuses does: a temporary table's isn't.
+fn links_untaken(name: &str, keys: &[crate::table_record::Constraint]) -> Result<()> {
+    if let Some((parent, _)) = keys.iter().filter(|k| k.is_held_link()).find_map(|k| k.references.as_ref()) {
+        return Err(match *parent == name || made(parent).is_some() {
+            true => crate::codes::coded("0A000", format!("{name}: a temporary table's FOREIGN KEY isn't enforced yet: write NOT ENFORCED (it is taken, and kept nowhere)")),
+            false => crate::codes::coded("42P16", "constraints on temporary tables may reference only temporary tables"),
+        });
+    }
+    if keys.iter().any(|k| matches!(k.on, Some(crate::table_record::OnViolation::Drop | crate::table_record::OnViolation::Fail))) {
+        return Err(crate::codes::coded("0A000", format!("{name}: a temporary table's FOREIGN KEY isn't checked: ON VIOLATION DROP ROW or FAIL is a lake table's (NOT ENFORCED alone is taken, and kept nowhere)")));
+    }
+    Ok(())
+}
+
 /// The sequences that the identity columns of the session's new table `name` count in, each named as Postgres names it (`t_id_seq`, or the
 /// first of `t_id_seq1`… that nothing of the session's has), and its column's DEFAULT.
-fn numbered(s: &str, name: &str, columns: &[(String, String)], identity: &mut std::collections::BTreeMap<String, crate::seq::Identity>, defaults: &mut std::collections::BTreeMap<String, String>) -> Result<Vec<(String, Sequence)>> {
+fn numbered(s: &str, (name, anew): (&str, bool), columns: &[(String, String)], identity: &mut std::collections::BTreeMap<String, crate::seq::Identity>, defaults: &mut std::collections::BTreeMap<String, String>) -> Result<Vec<(String, Sequence)>> {
     let mut made: Vec<(String, Sequence)> = vec![];
     for (column, i) in identity {
+        if !i.sequence.is_empty() {
+            defaults.insert(column.clone(), crate::rules::create::identity_default(&i.sequence)); // (an altered table's: it counts on)
+            continue;
+        }
         let base = crate::rules::create::identity_sequence(name, column);
-        let has = |n: &str| made.iter().any(|(m, _)| m == n) || peek(s, |x| Some(x.tables.contains_key(n) || x.views.contains_key(n) || x.sequences.contains_key(n) && !x.sequences_of(name).iter().any(|gone| gone == n))).unwrap_or(false);
+        let has = |n: &str| made.iter().any(|(m, _)| m == n) || peek(s, |x| Some(x.names().any(|m| m == n) && !(anew && x.sequences_of(name).iter().any(|gone| gone == n)))).unwrap_or(false);
         let own = (0..).map(|k| if k == 0 { base.clone() } else { format!("{base}{k}") }).find(|n| !has(n)).expect("a free name");
         let counts_in = match columns.iter().find(|(c, _)| c == column).map(|(_, t)| t.as_str()) { Some("Int16") => "smallint", Some("Int32") => "integer", _ => "bigint" };
         i.sequence = crate::text::join(TEMP, &own);
@@ -1244,8 +1280,8 @@ fn apply(s: &str, name: &str, gone: Ids, new: Vec<crate::rules::Shaped>) -> Resu
             if t.version != version {
                 return Ok(None);
             }
-            let on_commit = t.on_commit;
-            x.put(Own::Table(name.into(), Some(Table { meta, rules, rows, on_commit, next, version: version + 1 })));
+            let (on_commit, indexes) = (t.on_commit, t.indexes.clone());
+            x.put(Own::Table(name.into(), Some(Table { meta, rules, rows, on_commit, next, version: version + 1, indexes })));
             Ok(Some(on_commit.is_some()))
         })?;
         match put {
@@ -1484,7 +1520,7 @@ mod tests {
         let s = "unit-temp-types";
         let at = Arc::new(Sessions::default());
         let meta = { let mut entry = TableMeta::made(crate::store::Made { columns: vec![("u".into(), "Utf8".into()), ("v".into(), "Utf8".into()), ("n".into(), "Int64".into())], sql_types: std::collections::BTreeMap::from([("u".to_string(), "uuid".to_string()), ("v".to_string(), "varchar(3)".to_string())]), ..Default::default() }); entry.ids = true; entry };
-        let table = Table { rules: Arc::new(meta.to_rules().unwrap()), meta: Arc::new(meta), rows: vec![], on_commit: None, next: 1, version: 0 };
+        let table = Table { rules: Arc::new(meta.to_rules().unwrap()), meta: Arc::new(meta), rows: vec![], on_commit: None, next: 1, version: 0, indexes: vec![] };
         at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), table);
         SESSION.sync_scope(named(&at, s), || {
             assert_eq!(columns_of("tt"), Some(vec![("u".to_string(), Some("uuid".to_string())), ("v".to_string(), Some("varchar(3)".to_string())), ("n".to_string(), None)]));
@@ -1519,7 +1555,7 @@ mod tests {
         let at = Arc::new(Sessions::default());
         let meta = { let mut entry = TableMeta::made(crate::store::Made { columns: vec![("a".into(), "Int32".into()), ("c".into(), "Int32".into())], not_null: vec!["a".into()], ..Default::default() }); entry.checks = vec![("tt_c_check".into(), "c > 0".into())]; entry.ids = true; entry };
         let rules = Arc::new(meta.to_rules().unwrap());
-        at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), Table { rules: rules.clone(), meta: Arc::new(meta), rows: vec![], on_commit: None, next: 1, version: 0 });
+        at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), Table { rules: rules.clone(), meta: Arc::new(meta), rows: vec![], on_commit: None, next: 1, version: 0, indexes: vec![] });
         let null_a = crate::rules::shape(&rules, "tt", crate::rules::Rows::Whole(ac_batch(vec![None], vec![1])), crate::rules::How::Change, &Checks).await.err().expect("a NULL in NOT NULL");
         assert!(format!("{null_a:#}").contains("tt.a is NOT NULL"), "{null_a:#}");
         let bad_c = crate::rules::shape(&rules, "tt", crate::rules::Rows::Whole(ac_batch(vec![Some(1)], vec![-5])), crate::rules::How::Change, &Checks).await.err().expect("a CHECK");
@@ -1540,7 +1576,7 @@ mod tests {
         let mut loose = meta.clone();
         loose.checks.clear();
         let shaped = crate::rules::shape(&Arc::new(loose.to_rules().unwrap()), "tt", crate::rules::Rows::Whole(ac_batch(vec![Some(1)], vec![-5])), crate::rules::How::Change, &Checks).await.unwrap();
-        at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), Table { rules: Arc::new(meta.to_rules().unwrap()), meta: Arc::new(meta), rows: vec![], on_commit: None, next: 1, version: 0 });
+        at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), Table { rules: Arc::new(meta.to_rules().unwrap()), meta: Arc::new(meta), rows: vec![], on_commit: None, next: 1, version: 0, indexes: vec![] });
         let refused = SESSION.sync_scope(named(&at, s), || apply(s, "tt", Ids::default(), vec![shaped])).unwrap_err();
         assert!(format!("{refused:#}").contains("violates check constraint \"tt_c_check\""), "{refused:#}");
         let kept: usize = at.all.lock().unwrap()[s].tables["tt"].rows.iter().map(|p| p.rows.num_rows()).sum();

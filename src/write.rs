@@ -5092,17 +5092,17 @@ pub(crate) async fn identity(lake: &Lake, stmt: &Stmt) -> Result<()> {
     // (a name not in a lake here, say an outside catalog's table: its own path takes it)
     let Ok((other, name)) = crate::ddl::resolve(lake, &table).await else { return Ok(()) };
     let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { return Ok(()) }; // (as parsed once a version: `rules` is the memo)
-    always_numbered(&meta, stmt)
+    always_numbered(&meta, || meta.rules(), stmt)
 }
 
-/// `identity`'s check for the table whose entry is `meta` (a session's own one too: `temp::statement`).
-pub(crate) fn always_numbered(meta: &TableMeta, stmt: &Stmt) -> Result<()> {
+/// `identity`'s check for the table whose entry is `meta` and whose rules are `rules` (a session's own one too: `temp::statement`).
+pub(crate) fn always_numbered(meta: &TableMeta, rules: impl FnOnce() -> Result<Arc<crate::rules::Table>>, stmt: &Stmt) -> Result<()> {
     use crate::rules::keys::{given, set};
     let table = stmt.table();
     if !meta.list().columns.iter().any(|c| c.identity.as_ref().is_some_and(|i| i.always)) {
         return Ok(());
     }
-    let t = meta.rules()?;
+    let t = rules()?;
     match stmt {
         // (a positional `INSERT INTO t query` and `INSERT INTO t (names) query`, as the core reads each: a value that says DEFAULT
         // is not given, and the first columns the rows have are the ones a positional row gives)

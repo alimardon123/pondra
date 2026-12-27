@@ -88,6 +88,13 @@ impl Index {
     /// The stored columns it names: its keys' expressions', its predicate's and its include.
     pub(crate) fn columns(&self) -> Vec<String> { self.keys.iter().flat_map(|k| columns(&k.expr)).chain(self.predicate.iter().flat_map(|p| columns(p))).chain(self.include.iter().cloned()).collect() }
 
+    /// It over its table made again with its columns called as `to` says.
+    pub(crate) fn renamed(&self, to: &dyn Fn(&str) -> String) -> Result<Index> {
+        let said = |text: &str| rewrite(text, true, &|c| Ok(to(c)));
+        let keys = self.keys.iter().map(|k| Ok(Key { expr: said(&k.expr)?, rest: k.rest.clone() })).collect::<Result<_>>()?;
+        Ok(Index { keys, include: self.include.iter().map(|c| to(c)).collect(), predicate: self.predicate.as_deref().map(said).transpose()?, ..self.clone() })
+    }
+
     /// Does it name a column its reader may not read (`hidden`, asked of each by its name in SQL: `meta` is its table's)? Its
     /// statement says every column it names, a key's, INCLUDE's and its WHERE's, so no listing shows such a one (invariant 382).
     pub(crate) fn names_hidden(&self, meta: Option<&TableMeta>, hidden: impl Fn(&str) -> bool) -> bool {
@@ -325,7 +332,9 @@ pub(crate) async fn made(lake: &Lake, meta: &TableMeta, c: Change, held: &BTreeS
             }
         }
     };
-    crate::ddl::new_name(lake, &name).await?;
+    if schema != crate::text::TEMP {
+        crate::ddl::new_name(lake, &name).await?; // (a session's own has no schema in the lake: `temp::alter`)
+    }
     let there = held.contains(&name) || (lake.cat.get::<Value>(&key(&name)).await?.is_some() && !freed.contains(&name));
     if if_not_exists && there {
         return Ok(Err(name));

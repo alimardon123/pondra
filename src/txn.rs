@@ -919,7 +919,7 @@ impl Alter {
     /// what reads the table by position, `keep_readers`), and those readers. None: it changes nothing (a column dropped IF EXISTS
     /// that isn't there, a type it has, a place it is at). `carry`: with the views and grants a RENAME takes along (`column_changed`), asked alone. Its `$deleted` table follows the entry the ALTERs make (`ddl::deleted_follows`).
     /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
-    fn made<'a>(&'a self, lake: &'a Lake, name: &'a str, m: &'a mut TableMeta, carry: bool) -> futures::future::BoxFuture<'a, Result<Option<(Vec<(String, Vec<u8>)>, Vec<String>)>>> {
+    pub(crate) fn made<'a>(&'a self, lake: &'a Lake, name: &'a str, m: &'a mut TableMeta, carry: bool) -> futures::future::BoxFuture<'a, Result<Option<(Vec<(String, Vec<u8>)>, Vec<String>)>>> {
         Box::pin(self.made_body(lake, name, m, carry))
     }
 

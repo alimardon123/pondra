@@ -314,6 +314,18 @@ pub async fn changed(lake: &Lake, table: &str, m: &mut TableMeta, column: &str, 
 /// NULL already, and with no DEFAULT. Its sequence is made as a CREATE TABLE's is (`seq::owned`), under the name given, if one
 /// is, and counts from its own start, whatever the rows there hold (a dump's `setval` follows).
 async fn numbered(lake: &Lake, table: &str, column: &str, mut m: TableMeta, mut identity: crate::seq::Identity, sequence: Option<String>) -> Result<Value> {
+    let (stored, as_type) = numberable(table, column, &m)?;
+    let options = [vec![crate::seq::Opt::As(as_type.into())], identity.declared.clone()].concat();
+    identity.sequence = crate::seq::owned(lake, table, &stored, sequence.as_deref(), options).await?;
+    let counts = identity.sequence.clone();
+    m.set_identity(&stored, identity);
+    lake.cat.commit(vec![(crate::store::table_key(table), crate::store::json(&m))], &[]).await?;
+    Ok(json!({"table": table, "column": column, "sequence": counts}))
+}
+
+/// The stored name of table `table`'s `column` (entry `m`), which an ALTER makes an identity, and the type its sequence counts in; or why
+/// it can't be one.
+pub(crate) fn numberable(table: &str, column: &str, m: &TableMeta) -> Result<(String, &'static str)> {
     use crate::codes::coded;
     let stored = m.stored(column).map(str::to_string).with_context(|| format!("column \"{column}\" of relation \"{table}\" does not exist"))?;
     let refused = |why: &str| Err(coded("55000", format!("column \"{column}\" of relation \"{table}\" {why}")));
@@ -330,12 +342,7 @@ async fn numbered(lake: &Lake, table: &str, column: &str, mut m: TableMeta, mut 
         "Int64" => "bigint",
         _ => return Err(coded("22023", "identity column type must be smallint, integer, or bigint")),
     };
-    let options = [vec![crate::seq::Opt::As(as_type.into())], identity.declared.clone()].concat();
-    identity.sequence = crate::seq::owned(lake, table, &stored, sequence.as_deref(), options).await?;
-    let counts = identity.sequence.clone();
-    m.set_identity(&stored, identity);
-    lake.cat.commit(vec![(crate::store::table_key(table), crate::store::json(&m))], &[]).await?;
-    Ok(json!({"table": table, "column": column, "sequence": counts}))
+    Ok((stored, as_type))
 }
 
 /// SET NOT NULL (`constraints::held_from_now`): refused with a NULL among the rows there.

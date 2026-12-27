@@ -229,21 +229,9 @@ where
         return Err(crate::codes::coded("0A000", format!("{name} {held}, so {c} isn't written again with its new type: ALTER TABLE {name} ADD COLUMN new with the type, then UPDATE {name} SET new = …, then DROP COLUMN {c}, then RENAME new TO {c}")));
     }
     crate::ddl::retypable(lake, name, &m, r).await?;
-    let (planned, held, enumerated) = crate::write::column_type(lake, &r.sql_type).await?;
-    let value = copied_value(r, held.as_deref(), enumerated.is_some())?;
-    using_checks(lake, name, &value, r.using.as_deref()).await?;
     let m = m.logical(); // (as SQL names it)
-    let stored = m.stored(c).map(str::to_string).ok_or_else(|| anyhow::anyhow!(crate::rules::alter::no_column(name, c)))?;
-    if let Some(default) = m.col(&stored).filter(|c| c.identity.is_none()).and_then(|c| c.default.clone()) {
-        crate::defaults::validate(c, &planned, &default).await.map_err(|_| crate::codes::coded("42804", format!("default for column \"{c}\" cannot be cast automatically to type {}: ALTER TABLE {name} ALTER COLUMN {c} DROP DEFAULT first", r.sql_type)))?;
-    }
-    let mut to = m.clone(); // (the entry the table is made with: the column's type, held type and labels as the ALTER says)
-    to.retype_column(&stored, planned);
-    to.hold_column(&stored, None);
-    to.label_column(&stored, enumerated);
-    if held.is_some() {
-        to.hold_column(&stored, held);
-    }
+    let (to, value) = retyped_entry(lake, name, &m, r).await?;
+    using_checks(lake, name, &value, r.using.as_deref()).await?;
     let read_at = lake.visible(); // (the rows copied, and the keys looked at: those of this commit)
     let keyed = m.key.iter().any(|k| k == c);
     if keyed {
@@ -255,6 +243,26 @@ where
     let rewrite = Rewrite { read_at, was: definition(name, &m), of: Some(m.itself(name)), anew: false, filled: Some(crate::log::new_marks()), retyped: true };
     let copied = Copied { at: read_at, without: None, in_order: false, worked: Some((c.to_string(), value)) };
     rewritten(run, app, name, New::Rewrite(rewrite_spec(&to, &to.key, &to.key_name), rewrite), copied, job, armed, by).await
+}
+
+/// The entry a table of entry `m` (as SQL names it) is made again with by `r`: its column's type, held type and labels as the ALTER
+/// says; and what gives that column its values (`copied_value`). Refused where its DEFAULT can't be of the new type.
+pub(crate) async fn retyped_entry(lake: &Lake, name: &str, m: &TableMeta, r: &crate::ddl::Retyped) -> Result<(TableMeta, String)> {
+    let c = r.column.as_str();
+    let (planned, held, enumerated) = crate::write::column_type(lake, &r.sql_type).await?;
+    let value = copied_value(r, held.as_deref(), enumerated.is_some())?;
+    let stored = m.stored(c).map(str::to_string).ok_or_else(|| anyhow::anyhow!(crate::rules::alter::no_column(name, c)))?;
+    if let Some(default) = m.col(&stored).filter(|c| c.identity.is_none()).and_then(|c| c.default.clone()) {
+        crate::defaults::validate(c, &planned, &default).await.map_err(|_| crate::codes::coded("42804", format!("default for column \"{c}\" cannot be cast automatically to type {}: ALTER TABLE {name} ALTER COLUMN {c} DROP DEFAULT first", r.sql_type)))?;
+    }
+    let mut to = m.clone(); // (the entry the table is made with: the column's type, held type and labels as the ALTER says)
+    to.retype_column(&stored, planned);
+    to.hold_column(&stored, None);
+    to.label_column(&stored, enumerated);
+    if held.is_some() {
+        to.hold_column(&stored, held);
+    }
+    Ok((to, value))
 }
 
 /// The part of an ALTER COLUMN … TYPE's copy that gives the column its value (`CAST((x) AS T)`, x the USING or the column), as the
@@ -435,7 +443,7 @@ async fn keyable(lake: &Lake, name: &str, from: &str, key: &[String], called: &s
 /// The definition of `m` (as SQL names it) made again with `key` as its key, `named` as its statement names it: what `write::table_def`
 /// takes, as a CREATE TABLE's spec gives it (`write::spec_planned`), with `_deleted` for a keyed one's deletes. Its columns in SQL's order, each with its type as
 /// stored, its NOT NULL, DEFAULT, enum labels and held type; an identity column keeps its sequence, so its numbers go on.
-fn rewrite_spec(m: &TableMeta, key: &[String], named: &str) -> String {
+pub(crate) fn rewrite_spec(m: &TableMeta, key: &[String], named: &str) -> String {
     // (its checks that keep or leave out a row, counted from 0 in the table made again: its rows are written into it again;
     // its links likewise, each given a new id (`constraints::link_to`), and the copy (`copy_rows`, How::Load) runs the table's
     // rules again, as it does a DROP ROW check's: the same rows, the same answer; but a DROP ROW link's, whose parents may have gone)
