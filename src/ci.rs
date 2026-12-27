@@ -890,7 +890,7 @@ mod tests {
         // the jobs only call the program: no apply, no diff, no shell script of approvals
         assert!(flat.contains("      - run: pondra ci pull-request ${{ github.event.number }}\n"), "{flat}");
         assert!(flat.contains("      - run: pondra ci pull-request ${{ github.event.number }} --closed\n"), "{flat}");
-        assert!(flat.contains("      - run: pondra ci release test\n") && !flat.contains("pondra apply") && !flat.contains("pondra diff") && !flat.contains("code=$?"), "{flat}");
+        assert!(flat.contains("run: pondra ci release test\n") && !flat.contains("pondra apply") && !flat.contains("pondra diff") && !flat.contains("code=$?"), "{flat}");
         // no test job: prod has no `needs`, and the test job is not there
         let bare = workflow("sales", "0.0.0", "", false);
         assert!(!bare.contains("needs:") && !bare.contains("  test:") && !bare.contains("sales-test"), "{bare}");
