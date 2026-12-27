@@ -25,10 +25,19 @@ pub fn of(e: &anyhow::Error) -> &'static str {
 }
 
 /// Whether the planner refused the statement (DataFusion's `Plan`, whatever stands around it) and not one of its own parts (`Internal`): nothing ran, and
-/// only another statement can do better, so its words are never an internal error, which a client may send again.
+/// only another statement can do better, so its words are never an internal error, which a client may send again. A `Plan` error of the steps a
+/// statement became is the engine's own fault, whichever kind it says: a rule's over them (`SanityCheckPlan`), or one that names a step (`HashJoinExec`).
 fn planned_wrong(e: &anyhow::Error) -> bool {
     use datafusion::error::DataFusionError as D;
-    links(e).into_iter().find_map(|c| c.downcast_ref::<D>()).is_some_and(|d| matches!(d.find_root(), D::Plan(_)))
+    let Some(mut d) = links(e).into_iter().find_map(|c| c.downcast_ref::<D>()) else { return false };
+    while let D::Context(by, inner) = d {
+        if by.starts_with(|c: char| c.is_ascii_uppercase()) && by.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return false; // (a rule over the steps: the rules over a statement are named in small letters)
+        }
+        d = inner;
+    }
+    let step = |w: &str| w.len() > 4 && w.ends_with("Exec");
+    matches!(d.find_root(), D::Plan(said) if !said.starts_with("Plan: ") && !said.split(|c: char| !c.is_ascii_alphanumeric()).any(step))
 }
 
 /// The code of `e`, which no typed error coded, when it is the machine's or the bucket's own (the OS's, object_store's):
@@ -131,6 +140,10 @@ pub fn words(e: &anyhow::Error) -> String {
         // Unwrap DataFusion's and Arrow's wrappers, repeatedly, so the inner message — the part a
         // user can act on — leads, not an engine-internal label.
         let mut c = uncontexted(&c).to_string();
+        let mut file = String::new(); // (the one of a folder's files that is wrong)
+        if let Some((name, cause)) = c.strip_prefix("Error when processing CSV file ").and_then(|c| c.split_once("\ncaused by\n")) {
+            (file, c) = (format!("{name}: "), uncontexted(cause).to_string());
+        }
         while let Some(inner) = ["External error: ", "Error during planning: ", "Arrow error: ", "Execution error: "]
             .iter()
             .find_map(|p| c.strip_prefix(p))
@@ -143,11 +156,13 @@ pub fn words(e: &anyhow::Error) -> String {
         let c = parser_said(&c).unwrap_or(c);
         if !out.contains(c.trim()) {
             out += if out.is_empty() { "" } else { ": " };
+            out += &file;
             out += &c;
         }
     }
     let out = SPILL_SAYS.iter().chain(POSTGRES_SAYS).fold(out, |out, (from, to)| out.replace(from, to));
-    let out = crate::unlike::told(dimensions(out)); // (types that don't go together)
+    let coded = links(e).into_iter().any(|c| c.is::<Coded>() || c.is::<Violation>()); // (said in our words already, or by the user: a RAISE)
+    let out = if coded { dimensions(out) } else { crate::unlike::told(dimensions(out)) }; // (types that don't go together)
     let out = crate::store_says::told(&out); // (a bucket's or a web server's request that failed)
     crate::ext_spec::readable(&out) // (DataFusion's words for spilling, in the setting Pondra asks for, and in Postgres's words; files as SQL named them)
 }
@@ -158,7 +173,7 @@ pub fn words(e: &anyhow::Error) -> String {
 fn uncontexted(c: &str) -> &str {
     let label = |l: &str| {
         let named = !l.is_empty() && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        named || (l.starts_with("Optimizer rule '") && l.ends_with("' failed")) || l == "Invalid input plan passed to Analyzer" || l.starts_with("Error when processing CSV file ")
+        named || (l.starts_with("Optimizer rule '") && l.ends_with("' failed")) || l == "Invalid input plan passed to Analyzer"
     };
     let mut c = c;
     while let Some((l, cause)) = c.split_once("\ncaused by\n") {
@@ -796,10 +811,16 @@ fn given_wrong(t: &str) -> bool {
     let has = |w: &str| t.contains(w);
     let of = |said: &[&str]| said.iter().any(|w| has(w));
     has("function") && of(&[" requires ", "unsupported data type", " expects ", " only accepts ", "unexpected scalar type"])
-        || of(&["unexpected argument type to ", "unexpected first argument type", "unsupported data type ", "unsupported type for ", " takes ", " is needed, not ", " only support unions", " expects array arguments", "expected a signed integer literal", "expected an integer value", "expected array<", " expects at least one argument", " expects the first argument to be ", " expects list/",
+        || of(&["unexpected argument type to ", "unexpected first argument type", "unsupported data type ", "unsupported type for ", " is needed, not ", " only support unions", " expects array arguments", "expected a signed integer literal", "expected an integer value", "expected array<", " expects at least one argument", " expects the first argument to be ", " expects list/",
             " requires the input expression plus ", " requires 0-th ", "'s struct has the fields ", "can't compare arrays of different types", " must be a union", "unnest() can only be applied to "])
+        || takes(t)
         || has(" requires at least ") && has(" argument")
         || has(" requires ") && of(&[" arguments, got ", " argument, got ", " second argument to be ", " to be a non-empty constant string"])
+}
+
+/// Whether lowercase `t` says what a function `takes` (`round_even takes a number, not boolean`), and not what a table, a sequence or a step of the engine's does.
+fn takes(t: &str) -> bool {
+    t.split_once(" takes ").and_then(|(before, _)| before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()).is_some_and(|by| !["", "it", "sequence", "pondra"].contains(&by) && !by.ends_with("exec"))
 }
 
 /// Whether lowercase `t` holds Arrow's words for digits (an optional sign) that overflow an integer type:

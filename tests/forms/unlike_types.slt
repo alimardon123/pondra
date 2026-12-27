@@ -94,7 +94,7 @@ SELECT TRY_CAST(true AS INTERVAL)
 query error 42846 cannot cast type bigint to uuid
 SELECT 1::UUID
 
-query error 42804 argument of WHERE must be type boolean, not type bigint
+query error 42804 argument of WHERE, HAVING or FILTER must be type boolean, not type bigint
 SELECT 1 WHERE 1
 
 query error 42804 argument of JOIN/ON must be type boolean, not type bigint
@@ -140,3 +140,12 @@ query TTT
 SELECT 1 = 1.0, coalesce(NULL, 'a'), CASE WHEN false THEN 1 ELSE 2.5 END
 ----
 true a 2.5
+
+# (the long s and the Kelvin sign are letters as any other, though `(?i)` reads them as an s and a k)
+query TTI
+SELECT 'ſ', 'K', length('ſK')
+----
+ſ K 2
+
+query error P0001 Cannot coerce arithmetic expression, got Null
+SELECT error('Cannot coerce arithmetic expression, got Null')

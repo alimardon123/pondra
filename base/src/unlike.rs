@@ -35,10 +35,12 @@ fn written(said: String) -> String {
         Some(s) => format!("'{}'", s.as_str()),
         None => ["n", "b", "m", "c"].iter().find_map(|g| c.name(g)).map_or(String::new(), |v| v.as_str().to_string()),
     };
-    LITERAL.replace_all(&said, one).into_owned()
+    // (inside quotes it is a text of the user's: `invalid input syntax for type integer: "Int64(5)"`)
+    LITERAL.replace_all(&said, |c: &regex::Captures| if said[..c.get(0).map_or(0, |m| m.start())].ends_with(['\'', '"']) { c[0].to_string() } else { one(c) }).into_owned()
 }
 
-/// The type that `text` begins with, as Arrow writes one, by its name in SQL, and what follows it.
+/// The type that `text` begins with, as Arrow writes one, by its name in SQL, and what follows it. None of one that nests deeper than any column's: Arrow
+/// reads a level by a call of its own, and an error's words may be the user's.
 fn typed(text: &str) -> Option<(String, &str)> {
     let (mut depth, mut quoted, mut escaped, mut end) = (0, false, false, text.len());
     for (at, c) in text.char_indices() {
@@ -47,6 +49,7 @@ fn typed(text: &str) -> Option<(String, &str)> {
             '\\' if quoted => escaped = true,
             '"' => quoted = !quoted,
             _ if quoted => {}
+            '(' | '[' if depth == 64 => return None,
             '(' | '[' => depth += 1,
             ')' | ']' if depth > 0 => depth -= 1,
             ' ' | ',' | ')' | ']' | ':' | '\n' if depth == 0 => {
@@ -90,7 +93,7 @@ fn operator(said: &str) -> Option<String> {
     let sides = |after: &str| {
         let (a, mut rest) = typed(after)?;
         let mut op = vec![];
-        loop {
+        while op.len() < 8 {
             rest = rest.trim_start();
             if let Some((b, _)) = typed(rest) {
                 return Some((a, op.join(" "), b));
@@ -99,6 +102,7 @@ fn operator(said: &str) -> Option<String> {
             op.push(word);
             rest = more;
         }
+        None
     };
     if let Some((before, after)) = around(said, "Cannot infer common argument type for logical boolean operation ") {
         let (a, op, b) = sides(after)?;
@@ -230,13 +234,19 @@ fn value(said: &str) -> Option<String> {
     Some(format!("{before}value {n} is out of range for type {t}{rest}"))
 }
 
+/// Postgres's types that Pondra has not: a name of no type is another error.
+const POSTGRES_TYPES: &[&str] = &["point", "line", "lseg", "box", "path", "polygon", "circle", "money", "bit", "bit varying", "varbit", "macaddr", "macaddr8", "inet", "cidr", "xml",
+    "tsvector", "tsquery", "pg_lsn", "pg_snapshot", "geometry", "geography"];
+
 /// What else the planner says by its own names, or as an error of its own, of a call that is the statement's to change.
 fn other(said: &str) -> Option<String> {
     if let Some((before, after)) = around(said, "Cannot cast LIST to non-list data type ") {
         return Some(format!("{before}cannot cast a list to type {}", typed(after)?.0));
     }
     if let Some((before, after)) = around(said, "This feature is not implemented: Unsupported SQL type ") {
-        return Some(format!("{before}type \"{}\" does not exist", after.to_lowercase()));
+        let t = after.to_lowercase();
+        let theirs = POSTGRES_TYPES.contains(&t.split('(').next().unwrap_or_default().trim_end());
+        return Some(format!("{before}type \"{t}\" {}", if theirs { "is not supported" } else { "does not exist" }));
     }
     if let Some((before, after)) = around(said, "This feature is not implemented: Unsupported SQL statement: ") {
         return Some(format!("{before}this statement is not supported: {after}"));
@@ -288,7 +298,7 @@ fn other(said: &str) -> Option<String> {
     }
     // (`WHERE 'a'`; a HAVING and a FILTER too, which the planner doesn't tell apart)
     if let Some((before, after)) = around(said, "Cannot create filter with non-boolean predicate ") {
-        return Some(format!("{before}argument of WHERE must be type boolean, not type {}", typed(after.rsplit_once("' returning ")?.1)?.0));
+        return Some(format!("{before}argument of WHERE, HAVING or FILTER must be type boolean, not type {}", typed(after.rsplit_once("' returning ")?.1)?.0));
     }
     if let Some((before, after)) = around(said, "Join condition must be boolean type, but got ") {
         return Some(format!("{before}argument of JOIN/ON must be type boolean, not type {}", typed(after)?.0));
@@ -352,6 +362,16 @@ mod tests {
         }
     }
 
+    /// An error's words may be long, and the user's own: they are read in one pass, and what is no type of ours is left as it is.
+    #[test]
+    fn a_long_error_is_told_as_it_is() {
+        for said in [format!("Cannot coerce arithmetic expression {}", "List(".repeat(300_000)), format!("Cannot coerce arithmetic expression Int64 {}", "( ".repeat(100_000)), format!("it was, got {}", "Struct(\"a\": ".repeat(100_000))] {
+            let began = std::time::Instant::now();
+            assert_eq!(told(said.clone()).len(), said.len());
+            assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
+        }
+    }
+
     /// A function that takes no such types is said once, with what it takes, without the planner's own trail; what is syntax in Postgres is said as it does.
     #[test]
     fn a_function_s_types_are_said_once() {
@@ -378,7 +398,7 @@ mod tests {
                 "function substring takes where to begin too: substring(name, 2), or substring(name, 2, 5) for five characters", "42883"),
             ("Argument Int64(0) to grouping function is not in grouping columns a, b", "arguments to GROUPING must be grouping expressions of the associated query level", "42803"),
             ("Cannot access field at argument 1: type Int64 is not Struct, Map, or Null", "column notation applied to type bigint, which is not a composite type", "42809"),
-            ("Cannot create filter with non-boolean predicate 'Utf8(\"it's\")' returning Utf8", "argument of WHERE must be type boolean, not type text", "42804"),
+            ("Cannot create filter with non-boolean predicate 'Utf8(\"it's\")' returning Utf8", "argument of WHERE, HAVING or FILTER must be type boolean, not type text", "42804"),
             ("Join condition must be boolean type, but got Int64", "argument of JOIN/ON must be type boolean, not type bigint", "42804"),
             // (a value that its type doesn't hold)
             ("Cast error: Cannot cast string 'it's' to value of Int32 type", "invalid input syntax for type integer: \"it's\"", "22P02"),
@@ -395,6 +415,8 @@ mod tests {
             ("This feature is not implemented: Unsupported SQL statement: KILL 5", "this statement is not supported: KILL 5", "0A000"),
             ("Cast error: Cannot cast LIST to non-list data type Int64", "cannot cast a list to type bigint", "42846"),
             ("This feature is not implemented: Unsupported SQL type INTT", "type \"intt\" does not exist", "42704"),
+            ("This feature is not implemented: Unsupported SQL type POINT", "type \"point\" is not supported", "0A000"),
+            ("Cast error: Cannot cast string 'Int64(5)' to value of Int32 type", "invalid input syntax for type integer: \"Int64(5)\"", "22P02"),
             ("Schema error: Schema contains duplicate unqualified field name x", "column x is given more than once", "42701"),
             ("Schema error: Schema contains duplicate qualified field name t.id", "table name t is given more than once: name one of the two otherwise (t AS other)", "42712"),
             ("Schema error: No field named nope. Did you mean 't.name'? Valid fields are t.id, t.name, t.id, t.name.", "No field named nope. Did you mean 't.name'? Valid fields are t.id, t.name.", "42703"),
@@ -435,11 +457,22 @@ mod tests {
         let e = anyhow::Error::from(datafusion::error::DataFusionError::Plan(trail("pondra_uuid", "Int64", "UserDefined")));
         assert_eq!((crate::codes::words(&e).as_str(), crate::codes::of(&e)), ("cannot cast type bigint to uuid", "42846"));
         // (what a function says as it runs, and what is the engine's own)
-        for (said, code) in [("date_add function requires 2 arguments, got 3", "42883"), ("to_date function unsupported data type at index 1: Int64", "42883"), ("round_even takes a number, not Boolean", "42883"), ("json_tuple requires at least 2 arguments (json_string, field1), got 1", "42883"),
+        for (said, code) in [("date_add function requires 2 arguments, got 3", "42883"), ("to_date function unsupported data type at index 1: Int64", "42883"), ("round_even takes a number, not Boolean", "42883"), ("t has UNIQUE (id): it takes rows through SQL's INSERT", "XX000"), ("InTaskExec takes one child", "XX000"), ("json_tuple requires at least 2 arguments (json_string, field1), got 1", "42883"),
             ("mask's upperChar is one character, not 'ab'", "22023"), ("Failed to decode value using base64pad: Invalid symbol 123, offset 0.", "22023"), ("spark_instant: '-5' isn't a time zone (a region's name, or an offset)", "22023"),
             ("Spill file schema mismatch: expected 2, got 3", "XX000"), ("UnionExec requires at least one input", "XX000"), ("Unsupported TopK aggregate value type: Binary", "XX000")] {
             assert_eq!(crate::codes::of(&datafusion::error::DataFusionError::Execution(said.to_string()).into()), code, "{said}");
         }
+        // (the engine's own faults, though a planner's error says them; what a folder's file has wrong, by its name; and a user's own words, as they are)
+        use datafusion::error::DataFusionError as D;
+        let own = D::Plan("Plan: [\"SortMergeJoinExec\"] does not satisfy order requirements: [a]. Child-0 order: []".into());
+        for e in [own.context("SanityCheckPlan"), D::Plan("sorted by no column".into()).context("EnsureRequirements"), D::Plan("Filter predicate of FilterExec must return BOOLEAN values".into())] {
+            assert_eq!(crate::codes::of(&e.into()), "XX000");
+        }
+        let line = "Encountered unequal lengths between records on CSV file. Expected 2 records, found 3 records at line 3";
+        let e = anyhow::Error::from(D::ArrowError(Box::new(datafusion::arrow::error::ArrowError::CsvError(line.into())), None).context("Error when processing CSV file data/two.csv"));
+        assert_eq!((crate::codes::words(&e).as_str(), crate::codes::of(&e)), ("data/two.csv: Csv error: line 3 has 3 fields, not 2 as the lines before it", "22P04"));
+        let raised = "x, got Null: Schema error: Int64(5)";
+        assert_eq!(crate::codes::words(&crate::codes::coded("P0001", raised)), raised);
         // (words that hold no type Arrow writes stay as they are)
         for said in ["Cannot infer common argument type for comparison operation x = y", "no such thing", "CASE types nobody knows"] {
             assert_eq!(told(said.to_string()), said);
