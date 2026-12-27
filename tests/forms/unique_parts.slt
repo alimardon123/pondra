@@ -49,8 +49,8 @@ INSERT INTO ux_users (id, email) VALUES (7, 'Bob@x.com')
 query T
 SELECT indexdef FROM pg_indexes WHERE tablename = 'ux_users' ORDER BY indexname
 ----
-CREATE UNIQUE INDEX ux_users_email ON mkadd.ux_users USING btree (lower(email))
-CREATE UNIQUE INDEX ux_users_pkey ON mkadd.ux_users USING btree (id)
+CREATE UNIQUE INDEX ux_users_email ON public.ux_users USING btree (lower(email))
+CREATE UNIQUE INDEX ux_users_pkey ON public.ux_users USING btree (id)
 
 # in a transaction, and after a ROLLBACK TO
 statement ok
@@ -120,7 +120,7 @@ SELECT id, email, org, deleted_at IS NULL AS live FROM ux_users WHERE id >= 20 O
 query T
 SELECT indexdef FROM pg_indexes WHERE indexname = 'ux_users_live'
 ----
-CREATE UNIQUE INDEX ux_users_live ON mkadd.ux_users USING btree (email, org) WHERE (deleted_at IS NULL)
+CREATE UNIQUE INDEX ux_users_live ON public.ux_users USING btree (email, org) WHERE (deleted_at IS NULL)
 
 # a name of Postgres's making, one row alone, and what can't be an index's
 statement ok
@@ -129,7 +129,7 @@ CREATE UNIQUE INDEX ON ux_users ((org + 1), lower(email)) WHERE id > 100
 query TT
 SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'ux_users' AND indexname LIKE '%idx'
 ----
-ux_users_expr_lower_idx CREATE UNIQUE INDEX ux_users_expr_lower_idx ON mkadd.ux_users USING btree (((org + 1)), lower(email)) WHERE (id > 100)
+ux_users_expr_lower_idx CREATE UNIQUE INDEX ux_users_expr_lower_idx ON public.ux_users USING btree ((org + 1), lower(email)) WHERE (id > 100)
 
 statement error 23505
 CREATE UNIQUE INDEX ux_bad ON ux_users (email) WHERE id >= 20
@@ -183,7 +183,7 @@ ALTER TABLE ux_addr RENAME COLUMN person TO owner
 query T
 SELECT indexdef FROM pg_indexes WHERE indexname = 'ux_addr_one'
 ----
-CREATE UNIQUE INDEX ux_addr_one ON mkadd.ux_addr USING btree (owner) WHERE is_default
+CREATE UNIQUE INDEX ux_addr_one ON public.ux_addr USING btree (owner) WHERE is_default
 
 statement error 23505
 INSERT INTO ux_addr VALUES (6, 2, true)

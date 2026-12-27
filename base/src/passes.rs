@@ -71,6 +71,9 @@ pub enum Hook {
 /// what comes after a table (`insert into <a name> as`).
 pub const NAME: &str = "\0name";
 
+/// A mark's piece that stands for one name or more, with commas between them.
+pub const NAMES: &str = "\0names";
+
 /// A pass: its name (`module.look`), its place (its run's phase, and its order in it: no two passes of a phase share
 /// one), its trigger, and what it runs.
 pub struct Pass {
@@ -81,7 +84,7 @@ pub struct Pass {
     /// whitespace between (and anywhere in a text with a comment, which may stand between).
     pub words: Vec<&'static str>,
     /// Marks, each a trigger anywhere (case aside): pieces in a row, with any whitespace (or none) between two pieces,
-    /// as `&[")", "."]` is `)` then `.` (`) .x`). One piece is a plain run: `&["::"]`. A piece after the first may be `NAME`.
+    /// as `&[")", "."]` is `)` then `.` (`) .x`). One piece is a plain run: `&["::"]`. A piece after the first may be `NAME` or `NAMES`.
     pub marks: Vec<&'static [&'static str]>,
     /// Whether its look reads inside string literals. A pass that doesn't (false) has its words and marks matched in the
     /// text's shape, each literal's content taken out (`text::Shape`), and its `Wants` look reads the shape: a bulk
@@ -518,7 +521,36 @@ fn follows(sql: &str, at: usize, rest: &[&str]) -> bool {
     if *piece == NAME {
         return named(tail).is_some_and(|n| follows(sql, at + n, more));
     }
+    if *piece == NAMES {
+        let mut at = at;
+        while let Some(n) = named(&sql[at..]) {
+            at += n;
+            if follows(sql, at, more) {
+                return true;
+            }
+            at = solid(sql, at);
+            if !sql[at..].starts_with(',') {
+                return false;
+            }
+            at = solid(sql, at + 1);
+        }
+        return false;
+    }
     sql.get(at..at + piece.len()).is_some_and(|s| s.eq_ignore_ascii_case(piece)) && follows(sql, at + piece.len(), more)
+}
+
+/// Where the text goes on from `at`, past whitespace and comments (read flat).
+fn solid(sql: &str, mut at: usize) -> usize {
+    loop {
+        at = sql.len() - sql[at..].trim_start().len();
+        let tail = &sql[at..];
+        let past = match tail.get(..2) {
+            Some("--") => tail.find('\n'),
+            Some("/*") => tail.find("*/").map(|e| e + 2),
+            _ => return at,
+        };
+        at = past.map_or(sql.len(), |n| at + n);
+    }
 }
 
 /// Where the name at the start of `s` ends (`NAME`): its last part, a quoted one read to its own quote, a doubled one inside it.
@@ -662,6 +694,21 @@ pub mod tests {
             assert!(!fired(sql), "{sql}");
         }
         assert!(!fired(&format!("INSERT INTO {} VALUES (1)", "a.".repeat(100_000))), "a long name is read in a loop");
+    }
+
+    /// A mark's `NAMES` is each name of a list up to where the next piece stands.
+    #[test]
+    fn a_marks_names_are_a_list() {
+        let mut s = Passes::default();
+        s.add(pass("a.call", Phase::Wants, 1, &[], &[&["conflict", "(", NAMES, "("], &["conflict", "(", NAMES, ",", "("]]));
+        let fired = |sql: &str| s.fired(sql).has(0);
+        for sql in ["ON CONFLICT (lower(a))", "ON CONFLICT ( a, \"b \"\" c\" , lower (d))", "ON CONFLICT(a -- one\n , /* two, */ b, (c + 1))"] {
+            assert!(fired(sql), "{sql}");
+        }
+        for sql in ["ON CONFLICT (a) DO UPDATE SET b = lower(c)", "ON CONFLICT (a, b) DO NOTHING", "ON CONFLICT DO UPDATE SET (a) = (1)", "ON CONFLICT (a,", "ON CONFLICT (a, 'b')", "ON CONFLICT (a /* b", "ON CONFLICT (a, -- b"] {
+            assert!(!fired(sql), "{sql}");
+        }
+        assert!(!fired(&format!("ON CONFLICT ({}a) DO NOTHING", "a, ".repeat(100_000))), "a long list is read in a loop");
     }
 
     /// Two passes of one phase can't share an order, so no extension's pass lands where no one put it.

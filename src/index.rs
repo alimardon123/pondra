@@ -533,7 +533,7 @@ pub fn create_sql(index: &str, table: &str, i: &Index, meta: Option<&TableMeta>)
         out += &format!(" WITH ({})", i.with.join(", "));
     }
     if let Some(p) = rows_sql(i, meta) {
-        out += &format!(" WHERE ({p})");
+        out += &format!(" WHERE {}", shown(&p));
     }
     out
 }

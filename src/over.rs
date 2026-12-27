@@ -17,6 +17,9 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::Arc;
 
+mod target;
+pub(crate) use target::{matched, pass};
+
 /// What stands before a computed column's name, and between its two parts: a sign that no name in SQL has.
 const MARK: char = '\u{1}';
 
@@ -49,7 +52,7 @@ pub(crate) fn shown(column: &str) -> Cow<'_, str> {
 pub(crate) fn keys(columns: &[String]) -> Vec<String> { columns.iter().map(|c| parts(c).map_or_else(|| crate::objects::ident(c), |(shown, _)| shown.to_string())).collect() }
 
 pub(crate) fn create_sql(index: &str, table: &str, columns: &[String], over: Option<&Over>) -> String {
-    let rows = over.and_then(|over| over.rows.as_ref()).map(|rows| format!(" WHERE ({rows})")).unwrap_or_default();
+    let rows = over.and_then(|over| over.rows.as_ref()).map(|rows| format!(" WHERE {}", crate::index::shown(rows))).unwrap_or_default();
     format!("CREATE UNIQUE INDEX {index} ON {table} USING btree ({}){rows}", keys(columns).join(", "))
 }
 

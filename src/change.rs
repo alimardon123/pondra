@@ -539,7 +539,7 @@ fn from_source(values: &[String], source: Option<&ast::Ident>) -> bool {
 }
 
 /// The terms an AND joins, through parentheses (any other condition is one term).
-fn conjuncts<'a>(e: &'a ast::Expr, out: &mut Vec<&'a ast::Expr>) {
+pub(crate) fn conjuncts<'a>(e: &'a ast::Expr, out: &mut Vec<&'a ast::Expr>) {
     match e {
         ast::Expr::BinaryOp { left, op: ast::BinaryOperator::And, right } => {
             conjuncts(left, out);
@@ -590,7 +590,7 @@ impl Upsert {
     /// the table's key or a UNIQUE. None: it names neither. Another constraint is refused as Postgres refuses it, and a unique index
     /// is no constraint there.
     fn on<'a>(&'a self, target: &str, meta: &'a TableMeta) -> Result<&'a [String]> {
-        let Some(name) = &self.constraint else { return Ok(&self.on) };
+        let Some(name) = &self.constraint else { return crate::over::matched(&self.on, meta, target) };
         if !meta.key.is_empty() && meta.key_called(target) == *name {
             return Ok(&meta.key);
         }
@@ -606,7 +606,7 @@ impl Upsert {
     /// row conflicts).
     fn conflicts(&self, meta: &TableMeta, target: &str) -> Result<Vec<Vec<String>>> {
         let on = self.on(target, meta)?;
-        if let Some(c) = on.iter().find(|c| !meta.columns().any(|(n, _)| n == c.as_str())) {
+        if let Some(c) = on.iter().find(|c| !crate::over::is_computed(c) && !meta.columns().any(|(n, _)| n == c.as_str())) {
             return Err(crate::codes::coded("42703", format!("column \"{c}\" does not exist")));
         }
         let own: &[String] = if on.is_empty() { &meta.key } else { on };
