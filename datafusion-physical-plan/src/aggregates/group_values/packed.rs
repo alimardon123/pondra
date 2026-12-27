@@ -21,16 +21,17 @@ use crate::aggregates::AGGREGATION_HASH_SEED;
 use crate::aggregates::group_values::GroupValues;
 use crate::aggregates::group_values::multi_group_by::GroupValuesColumn;
 use crate::aggregates::group_values::single_group_by::primitive::{
-    GroupValuesPrimitive, hash_half, spread,
+    GroupValuesPrimitive, Halves, HashValue, hash_half, spread,
 };
-use arrow::array::types::UInt64Type;
+use arrow::array::types::{ArrowPrimitiveType, Decimal128Type, UInt64Type};
 use arrow::array::{Array, ArrayData, ArrayRef, AsArray, make_array};
-use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
+use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion_common::Result;
 use datafusion_expr::EmitTo;
 use hashbrown::hash_table::{Entry, HashTable};
 use std::hash::BuildHasher;
+use std::ops::{BitAnd, BitOr, BitOrAssign};
 
 /// A [`GroupValues`] of several columns of whole numbers (dates, times and decimals
 /// of up to 18 digits too) and texts.
@@ -43,9 +44,10 @@ use std::hash::BuildHasher;
 /// memory of its own.
 ///
 /// A value outside its column's bits has every group's number written again with
-/// more of them, and once the columns take more than 64 bits, or a column has too many
-/// texts, the groups go on in a [`GroupValuesColumn`]. Each group keeps its index in
-/// all of this.
+/// more of them, and in numbers of 128 bits once 64 don't hold them (a user's id is
+/// often a hash, which takes 64 alone). Once those don't either, or a column has too
+/// many texts, the groups go on in a [`GroupValuesColumn`]. Each group keeps its index
+/// in all of this.
 pub struct GroupValuesPacked {
     schema: SchemaRef,
     /// Where each column's values stand in a row's number
@@ -57,14 +59,107 @@ pub struct GroupValuesPacked {
     /// How many times a value has come outside of its place
     widened: u32,
     /// How many groups' numbers were written again for that: past two for each row, where
-    /// a column grows and the others leave it little room, the groups go on apart
+    /// a column grows and the others leave it little room, the numbers are wider ones, or
+    /// the groups go on apart
     rewritten: usize,
-    groups: GroupValuesPrimitive<UInt64Type>,
-    /// One batch's numbers
-    rows: Vec<u64>,
-    /// The groups, where one number doesn't hold their values
-    apart: Option<Box<GroupValuesColumn<false>>>,
+    groups: Groups,
 }
+
+/// The groups by their numbers, or apart from them.
+enum Groups {
+    Narrow(Numbered<UInt64Type>),
+    /// (numbers of 128 bits: a DECIMAL's type is one of those)
+    Wide(Numbered<Decimal128Type>),
+    /// Where one number doesn't hold their values
+    Apart(Box<GroupValuesColumn<false>>),
+}
+
+struct Numbered<T: ArrowPrimitiveType> {
+    groups: GroupValuesPrimitive<T>,
+    /// One batch's numbers
+    rows: Vec<T::Native>,
+}
+
+impl<T: ArrowPrimitiveType> Numbered<T>
+where
+    T::Native: Number,
+{
+    fn new() -> Self {
+        Self {
+            groups: GroupValuesPrimitive::new(T::DATA_TYPE),
+            rows: vec![],
+        }
+    }
+
+    fn size(&self) -> usize {
+        self.groups.size() + self.rows.capacity() * size_of::<T::Native>()
+    }
+
+    fn clear_shrink(&mut self, num_rows: usize) {
+        self.groups.clear_shrink(num_rows);
+        self.rows.clear();
+        self.rows.shrink_to(num_rows);
+    }
+
+    /// Gives out groups by their numbers.
+    fn emit(&mut self, emit_to: EmitTo) -> Result<ScalarBuffer<T::Native>> {
+        let groups = self.groups.emit(emit_to)?.remove(0);
+        Ok(groups.as_primitive::<T>().values().clone())
+    }
+}
+
+/// What a row's number is made of
+trait Number:
+    HashValue
+    + Halves
+    + Default
+    + PartialEq
+    + BitAnd<Output = Self>
+    + BitOr<Output = Self>
+    + BitOrAssign
+{
+    /// Every bit
+    const ALL: Self;
+    fn of(value: u64) -> Self;
+    fn low(self) -> u64;
+    fn plus(self, one: Self) -> Self;
+    fn up(self, bits: u32) -> Self;
+    fn down(self, bits: u32) -> Self;
+    /// The first `bits` bits
+    #[inline(always)]
+    fn first(bits: u32) -> Self {
+        Self::of(1).up(bits).plus(Self::ALL)
+    }
+}
+
+macro_rules! number {
+    ($($t:ty: $all:expr),+) => {
+        $(impl Number for $t {
+            const ALL: Self = $all;
+            #[inline(always)]
+            fn of(value: u64) -> Self {
+                value as Self
+            }
+            #[inline(always)]
+            fn low(self) -> u64 {
+                self as u64
+            }
+            #[inline(always)]
+            fn plus(self, one: Self) -> Self {
+                self.wrapping_add(one)
+            }
+            #[inline(always)]
+            fn up(self, bits: u32) -> Self {
+                self.wrapping_shl(bits)
+            }
+            #[inline(always)]
+            fn down(self, bits: u32) -> Self {
+                self.wrapping_shr(bits)
+            }
+        })+
+    };
+}
+number!(u64: u64::MAX, i128: -1);
 
 /// A column's `bits` bits of a row's number, from `shift` on: 0 for a NULL, 1 for
 /// `least` and one more for each value after it.
@@ -76,22 +171,27 @@ struct Place {
 }
 
 impl Place {
+    /// Any value of 64 bits has this place, and a NULL
+    const WIDEST: u32 = 65;
+
     /// A row's value, None for a NULL.
     #[inline(always)]
-    fn of(self, row: u64) -> Option<i64> {
-        let at = row.wrapping_shr(self.shift) & ((1 << self.bits) - 1);
-        (at != 0).then(|| self.least.wrapping_add((at - 1) as i64))
+    fn of<N: Number>(self, row: N) -> Option<i64> {
+        let at = row.down(self.shift) & N::first(self.bits);
+        let after = at.plus(N::ALL).low() as i64;
+        (at != N::default()).then(|| self.least.wrapping_add(after))
     }
 
     /// A value at its place, which it has one at.
     #[inline(always)]
-    fn put(self, value: i64) -> u64 {
-        (value.wrapping_sub(self.least) as u64 + 1).wrapping_shl(self.shift)
+    fn put<N: Number>(self, value: i64) -> N {
+        let after = N::of(value.wrapping_sub(self.least) as u64);
+        after.plus(N::of(1)).up(self.shift)
     }
 }
 
 /// A value of up to 64 bits of a fixed width
-trait Whole: Copy {
+trait Whole: Copy + Into<i128> {
     fn wide(self) -> i64;
     /// Whether it is that number: a DECIMAL past its digits may take more bits
     fn fits(self) -> bool {
@@ -179,28 +279,27 @@ impl GroupValuesPacked {
             seen: 0,
             widened: 0,
             rewritten: 0,
-            groups: GroupValuesPrimitive::new(DataType::UInt64),
-            rows: vec![],
-            apart: None,
+            groups: Groups::Narrow(Numbered::new()),
         }
     }
 
     /// Each row's number into `rows`; false where a value is outside its place.
     fn pack(&mut self, columns: &[ArrayRef]) -> bool {
-        self.rows.clear();
-        self.rows.resize(columns[0].len(), 0);
-        let (rows, mut fits) = (&mut self.rows, true);
-        let kinds = self.places.iter().zip(&mut self.words);
         let keys = columns.iter().zip(self.schema.fields());
-        for ((column, field), (place, words)) in keys.zip(kinds) {
-            let (is, key) = (column.data_type(), field.data_type());
+        for (is, key) in keys.map(|(c, f)| (c.data_type(), f.data_type())) {
             assert!(alike(is, key), "a key of type {key} in a column of {is}");
-            fits &= match words {
-                Some(words) => words.put(column, *place, rows),
-                None => over!(column, |values, nulls| put(values, nulls, *place, rows)),
-            }
         }
-        fits
+        let (places, words) = (&self.places, &mut self.words);
+        match &mut self.groups {
+            Groups::Narrow(of) => pack(columns, places, words, &mut of.rows),
+            Groups::Wide(of) => pack(columns, places, words, &mut of.rows),
+            Groups::Apart(_) => true,
+        }
+    }
+
+    /// Whether one number doesn't hold the groups' values.
+    fn apart(&self) -> bool {
+        matches!(self.groups, Groups::Apart(_))
     }
 
     /// Whether a column has too many texts: more than 2^16, or twice as many beside another
@@ -229,8 +328,25 @@ impl GroupValuesPacked {
     /// Places with room for the values of `columns` too, and the groups' numbers
     /// written again; or the groups in a table of several columns.
     fn widen(&mut self, columns: &[ArrayRef]) -> Result<()> {
-        let held = self.groups.emit(EmitTo::All)?.remove(0);
-        let held = held.as_primitive::<UInt64Type>().values();
+        match &mut self.groups {
+            Groups::Narrow(of) => {
+                let held = of.emit(EmitTo::All)?;
+                self.widen_from(&held, columns, false)
+            }
+            Groups::Wide(of) => {
+                let held = of.emit(EmitTo::All)?;
+                self.widen_from(&held, columns, true)
+            }
+            Groups::Apart(_) => Ok(()),
+        }
+    }
+
+    fn widen_from<N: Number>(
+        &mut self,
+        held: &[N],
+        columns: &[ArrayRef],
+        mut wide: bool,
+    ) -> Result<()> {
         let kinds = self.places.iter().zip(&self.words);
         let ends: Vec<Ends> = columns
             .iter()
@@ -239,43 +355,51 @@ impl GroupValuesPacked {
                 Some(words) => words.ends(),
                 None => over!(column, |values, nulls| ends(values, nulls))
                     .into_iter()
-                    .chain(held.iter().filter_map(|row| place.of(*row)).map(|v| (v, v)))
+                    .chain(
+                        held.iter()
+                            .filter_map(|row| place.of(*row).map(i128::from))
+                            .map(|v| (v, v)),
+                    )
                     .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))),
             })
             .collect();
+        self.rewritten += held.len();
+        let often = self.rewritten > 2 * self.seen;
         // (32 bits at best: the table's entries then hold all of a number)
         let widened = self.widened;
-        let rooms = (widened..=widened + 1).rev().map(|room| (32, room));
-        let rooms = rooms.chain((0..=widened + 1).rev().map(|room| (64, room)));
-        self.rewritten += held.len();
-        let many = self.many() || self.rewritten > 2 * self.seen;
-        let places = rooms
-            .filter(|_| !many)
-            .find_map(|(bits, room)| places(&ends, room, bits));
+        let rooms = |bits: u32, most: u32| (0..=most).rev().map(move |room| (bits, room));
+        let narrow = rooms(32, widened + 1).take(2).chain(rooms(64, widened + 1));
+        let narrow = narrow.filter(|_| !wide && !often);
+        let places = narrow
+            .chain(rooms(128, widened + 1).filter(|_| !(wide && often)))
+            .filter(|_| !self.many())
+            .find_map(|(bits, room)| Some((bits, places(&ends, room, bits)?)));
         self.widened += 1;
-        match places {
-            Some(places) => {
-                let moved = |row: &u64| {
-                    let columns = self.places.iter().zip(&places);
-                    columns.fold(0, |new, (from, to)| {
-                        new | from.of(*row).map_or(0, |value| to.put(value))
-                    })
-                };
-                let held: Vec<u64> = held.iter().map(moved).collect();
-                self.places = places;
-                self.groups.intern_values(&held, &mut vec![])
+        let Some((bits, places)) = places else {
+            let mut apart = GroupValuesColumn::try_new(self.schema.clone())?;
+            if !held.is_empty() {
+                apart.take_groups(&self.columns(held)?)?;
             }
-            None => {
-                let mut apart = GroupValuesColumn::try_new(self.schema.clone())?;
-                if !held.is_empty() {
-                    apart.take_groups(&self.columns(held)?)?;
-                }
-                self.apart = Some(Box::new(apart));
-                self.groups.clear_shrink(0);
-                self.words.clear();
-                self.rows = vec![];
-                Ok(())
+            self.groups = Groups::Apart(Box::new(apart));
+            self.words.clear();
+            return Ok(());
+        };
+        wide |= bits > u64::BITS;
+        if wide && !matches!(self.groups, Groups::Wide(_)) {
+            self.rewritten = 0;
+            self.groups = Groups::Wide(Numbered::new());
+        }
+        let from = std::mem::replace(&mut self.places, places);
+        match &mut self.groups {
+            Groups::Narrow(of) => {
+                let held = moved(held, &from, &self.places);
+                of.groups.intern_values(&held, &mut vec![])
             }
+            Groups::Wide(of) => {
+                let held = moved(held, &from, &self.places);
+                of.groups.intern_values(&held, &mut vec![])
+            }
+            Groups::Apart(_) => Ok(()),
         }
     }
 
@@ -289,7 +413,7 @@ impl GroupValuesPacked {
     }
 
     /// The columns of these numbers.
-    fn columns(&mut self, rows: &[u64]) -> Result<Vec<ArrayRef>> {
+    fn columns<N: Number>(&mut self, rows: &[N]) -> Result<Vec<ArrayRef>> {
         let fields = self.schema.fields().iter().zip(&self.places);
         fields
             .zip(&mut self.words)
@@ -301,8 +425,39 @@ impl GroupValuesPacked {
     }
 }
 
+/// Each row's number from its columns; false where a value is outside its place.
+fn pack<N: Number>(
+    columns: &[ArrayRef],
+    places: &[Place],
+    words: &mut [Option<Words>],
+    rows: &mut Vec<N>,
+) -> bool {
+    rows.clear();
+    rows.resize(columns[0].len(), N::default());
+    let kinds = places.iter().zip(words);
+    let mut fits = true;
+    for (column, (place, words)) in columns.iter().zip(kinds) {
+        fits &= match words {
+            Some(words) => words.put(column, *place, rows),
+            None => over!(column, |values, nulls| put(values, nulls, *place, rows)),
+        }
+    }
+    fits
+}
+
+/// These numbers with each value moved from its place in `from` to that in `to`.
+fn moved<N: Number, M: Number>(rows: &[N], from: &[Place], to: &[Place]) -> Vec<M> {
+    let moved = |row: &N| {
+        let places = from.iter().zip(to);
+        places.fold(M::default(), |new, (from, to)| {
+            new | from.of(*row).map_or(M::default(), |value| to.put(value))
+        })
+    };
+    rows.iter().map(moved).collect()
+}
+
 /// The least and the greatest of a column's values, None where it has none.
-type Ends = Option<(i64, i64)>;
+type Ends = Option<(i128, i128)>;
 
 /// Places for values between `ends`, side by side in `most` bits, each with `room`
 /// bits more than those values take, half of it below them (but none below 0 for values
@@ -316,17 +471,23 @@ fn places(ends: &[Ends], room: u32, most: u32) -> Option<Vec<Place>> {
                 ..Default::default()
             });
         };
-        let values = greatest.abs_diff(least).checked_add(1)?;
+        let (first, last) = (i64::try_from(least).ok()?, i64::try_from(greatest).ok()?);
+        let values = last.abs_diff(first).saturating_add(1);
         let bits = u64::BITS - values.leading_zeros() + room;
-        if shift + bits > most || bits == u64::BITS {
+        let widest = bits >= u64::BITS;
+        let bits = if widest { Place::WIDEST } else { bits };
+        if shift + bits > most {
             return None;
         }
-        // (a place past the greatest number of all would take in the least ones)
-        let after = (1u64 << bits) - 2;
-        let floor = if least < 0 { i64::MIN } else { 0 };
-        let least = least.saturating_sub_unsigned((after + 1 - values) / 2);
-        let least = least.max(floor);
-        let least = least.min(i64::MAX.wrapping_sub_unsigned(after));
+        let least = if widest {
+            i64::MIN
+        } else {
+            // (a place past the greatest number of all would take in the least ones)
+            let after = (1u64 << bits) - 2;
+            let floor = if first < 0 { i64::MIN } else { 0 };
+            let least = first.saturating_sub_unsigned((after + 1 - values) / 2);
+            least.max(floor).min(i64::MAX.wrapping_sub_unsigned(after))
+        };
         shift += bits;
         Some(Place {
             least,
@@ -338,25 +499,25 @@ fn places(ends: &[Ends], room: u32, most: u32) -> Option<Vec<Place>> {
 }
 
 /// Puts each value at its place in its row's number; false where one is outside.
-fn put<T: Whole>(
+fn put<T: Whole, N: Number>(
     values: &[T],
     nulls: Option<&NullBuffer>,
     place: Place,
-    rows: &mut [u64],
+    rows: &mut [N],
 ) -> bool {
-    let mut outside = 0;
-    let mut add = |row: &mut u64, value: T, there: u64| {
-        let there = there.wrapping_neg();
-        let after = value.wide().wrapping_sub(place.least) as u64;
-        let at = after.wrapping_add(1);
-        outside |= (after | at | if value.fits() { 0 } else { u64::MAX }) & there;
-        *row |= (at & there).wrapping_shl(place.shift);
+    let mut outside = N::default();
+    let mut add = |row: &mut N, value: T, there: N| {
+        let after = N::of(value.wide().wrapping_sub(place.least) as u64);
+        let at = after.plus(N::of(1));
+        let odd = if value.fits() { N::default() } else { N::ALL };
+        outside |= (after | at | odd) & there;
+        *row |= (at & there).up(place.shift);
     };
     match nulls {
         None => rows
             .iter_mut()
             .zip(values)
-            .for_each(|(row, value)| add(row, *value, 1)),
+            .for_each(|(row, value)| add(row, *value, N::ALL)),
         Some(nulls) => {
             let there = nulls.inner().bit_chunks();
             for ((rows, values), there) in rows
@@ -365,33 +526,38 @@ fn put<T: Whole>(
                 .zip(there.iter_padded())
             {
                 for (i, (row, value)) in rows.iter_mut().zip(values).enumerate() {
-                    add(row, *value, there >> i & 1);
+                    let there = there >> i & 1 == 1;
+                    add(row, *value, if there { N::ALL } else { N::default() });
                 }
             }
         }
     }
-    outside >> place.bits == 0
+    outside | N::first(place.bits) == N::first(place.bits)
 }
 
 /// The least and the greatest of the values that are there.
 fn ends<T: Whole>(values: &[T], nulls: Option<&NullBuffer>) -> Ends {
     let (mut least, mut greatest) = (i64::MAX, i64::MIN);
+    let mut odd = None;
     let mut meet = |value: &T| {
-        // (one of more bits has no place: from the least number to the greatest)
-        let fits = value.fits();
-        least = least.min(if fits { value.wide() } else { i64::MIN });
-        greatest = greatest.max(if fits { value.wide() } else { i64::MAX });
+        if value.fits() {
+            least = least.min(value.wide());
+            greatest = greatest.max(value.wide());
+        } else {
+            odd = Some((*value).into()); // (no place holds it)
+        }
     };
     match nulls {
         None => values.iter().for_each(meet),
         Some(nulls) => nulls.valid_indices().for_each(|i| meet(&values[i])),
     }
-    (least <= greatest).then_some((least, greatest))
+    let ends = (least <= greatest).then_some((least as i128, greatest as i128));
+    odd.map(|odd| (odd, odd)).or(ends)
 }
 
 /// The column of whole numbers of type `data_type` that stand at `place` in `rows`.
-fn column(rows: &[u64], place: Place, data_type: &DataType) -> Result<ArrayRef> {
-    let value = |row: &u64| place.of(*row).unwrap_or(0);
+fn column<N: Number>(rows: &[N], place: Place, data_type: &DataType) -> Result<ArrayRef> {
+    let value = |row: &N| place.of(*row).unwrap_or(0);
     let values: Buffer = match data_type.primitive_width() {
         Some(1) => rows
             .iter()
@@ -424,7 +590,7 @@ fn column(rows: &[u64], place: Place, data_type: &DataType) -> Result<ArrayRef> 
 }
 
 /// Where a column's values are there, None where all are.
-fn nulls(rows: &[u64], place: Place) -> Option<NullBuffer> {
+fn nulls<N: Number>(rows: &[N], place: Place) -> Option<NullBuffer> {
     let there = BooleanBuffer::collect_bool(rows.len(), |i| place.of(rows[i]).is_some());
     Some(NullBuffer::new(there)).filter(|n| n.null_count() > 0)
 }
@@ -499,7 +665,10 @@ impl Words {
     }
 
     fn ends(&self) -> Ends {
-        self.views.len().checked_sub(1).map(|last| (0, last as i64))
+        self.views
+            .len()
+            .checked_sub(1)
+            .map(|last| (0, last as i128))
     }
 
     fn size(&self) -> usize {
@@ -511,7 +680,12 @@ impl Words {
     }
 
     /// Puts each text's number at its place in its row's; false where one is outside.
-    fn put(&mut self, column: &ArrayRef, place: Place, rows: &mut [u64]) -> bool {
+    fn put<N: Number>(
+        &mut self,
+        column: &ArrayRef,
+        place: Place,
+        rows: &mut [N],
+    ) -> bool {
         let data = column.to_data();
         let (views, buffers) = (data.buffer::<u128>(0), &data.buffers()[1..]);
         self.near.resize(1 << Self::NEAR, Near::default());
@@ -519,11 +693,11 @@ impl Words {
         match data.nulls() {
             None => {
                 for (row, view) in rows.iter_mut().zip(views) {
-                    *row |= place.put(self.near(*view, buffers) as i64);
+                    *row |= place.put::<N>(self.near(*view, buffers) as i64);
                 }
             }
             Some(nulls) => nulls.valid_indices().for_each(|i| {
-                rows[i] |= place.put(self.near(views[i], buffers) as i64);
+                rows[i] |= place.put::<N>(self.near(views[i], buffers) as i64);
             }),
         }
         let after = (self.views.len() as i64).wrapping_sub(place.least) as u64;
@@ -587,11 +761,16 @@ impl Words {
     }
 
     /// The column of the texts whose numbers stand at `place` in `rows`.
-    fn column(&mut self, rows: &[u64], place: Place, data_type: &DataType) -> ArrayRef {
+    fn column<N: Number>(
+        &mut self,
+        rows: &[N],
+        place: Place,
+        data_type: &DataType,
+    ) -> ArrayRef {
         if !self.open.is_empty() {
             self.kept.push(std::mem::take(&mut self.open).into());
         }
-        let view = |row: &u64| place.of(*row).map_or(0, |n| self.views[n as usize]);
+        let view = |row: &N| place.of(*row).map_or(0, |n| self.views[n as usize]);
         let views: Vec<u128> = rows.iter().map(view).collect();
         let data = ArrayData::builder(data_type.clone())
             .len(rows.len())
@@ -606,29 +785,32 @@ impl Words {
 
 impl GroupValues for GroupValuesPacked {
     fn intern(&mut self, columns: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
-        if self.apart.is_none() {
+        if !self.apart() {
             let (before, told) = (self.seen, self.told(columns));
             if !told {
                 self.seen = before + columns[0].len();
             }
             if told || !self.pack(columns) || self.many() {
                 self.widen(columns)?;
-                if self.apart.is_none() {
-                    let packed = self.pack(columns);
-                    debug_assert!(packed);
-                }
+                let packed = self.pack(columns);
+                debug_assert!(packed);
             }
         }
-        match &mut self.apart {
-            Some(apart) => apart.intern(columns, groups),
-            None => self.groups.intern_values(&self.rows, groups),
+        match &mut self.groups {
+            Groups::Narrow(of) => of.groups.intern_values(&of.rows, groups),
+            Groups::Wide(of) => of.groups.intern_values(&of.rows, groups),
+            Groups::Apart(apart) => apart.intern(columns, groups),
         }
     }
 
     fn size(&self) -> usize {
-        let apart = self.apart.as_ref().map_or(0, |apart| apart.size());
         let words: usize = self.words.iter().flatten().map(Words::size).sum();
-        self.groups.size() + self.rows.capacity() * size_of::<u64>() + words + apart
+        words
+            + match &self.groups {
+                Groups::Narrow(of) => of.size(),
+                Groups::Wide(of) => of.size(),
+                Groups::Apart(apart) => apart.size(),
+            }
     }
 
     fn is_empty(&self) -> bool {
@@ -636,31 +818,38 @@ impl GroupValues for GroupValuesPacked {
     }
 
     fn len(&self) -> usize {
-        self.apart
-            .as_ref()
-            .map_or(self.groups.len(), |apart| apart.len())
+        match &self.groups {
+            Groups::Narrow(of) => of.groups.len(),
+            Groups::Wide(of) => of.groups.len(),
+            Groups::Apart(apart) => apart.len(),
+        }
     }
 
     fn emit(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
-        if let Some(apart) = &mut self.apart {
-            return apart.emit(emit_to);
-        }
-        let rows = self.groups.emit(emit_to)?.remove(0);
-        let columns = self.columns(rows.as_primitive::<UInt64Type>().values());
-        if self.groups.is_empty() {
+        let columns = match &mut self.groups {
+            Groups::Narrow(of) => {
+                let rows = of.emit(emit_to)?;
+                self.columns(&rows)
+            }
+            Groups::Wide(of) => {
+                let rows = of.emit(emit_to)?;
+                self.columns(&rows)
+            }
+            Groups::Apart(apart) => apart.emit(emit_to),
+        };
+        if self.is_empty() {
             self.forget_texts();
         }
         columns
     }
 
     fn clear_shrink(&mut self, num_rows: usize) {
-        self.groups.clear_shrink(num_rows);
-        if let Some(apart) = &mut self.apart {
-            apart.clear_shrink(num_rows);
+        match &mut self.groups {
+            Groups::Narrow(of) => of.clear_shrink(num_rows),
+            Groups::Wide(of) => of.clear_shrink(num_rows),
+            Groups::Apart(apart) => apart.clear_shrink(num_rows),
         }
         self.forget_texts();
-        self.rows.clear();
-        self.rows.shrink_to(num_rows);
     }
 }
 
@@ -668,13 +857,22 @@ impl GroupValues for GroupValuesPacked {
 mod tests {
     use super::*;
     use arrow::array::{
-        Date32Array, Decimal128Array, Int8Array, Int64Array, StringViewArray,
+        Date32Array, Decimal128Array, Int8Array, Int32Array, Int64Array, StringViewArray,
         TimestampMicrosecondArray, UInt16Array, UInt64Array,
     };
     use arrow::datatypes::{Field, Schema, TimeUnit};
     use std::sync::Arc;
 
     type Row = [Option<i64>; 7];
+
+    /// The bits of a number that holds a row, 0 where the groups are apart
+    fn bits(packed: &GroupValuesPacked) -> u32 {
+        match packed.groups {
+            Groups::Narrow(_) => 64,
+            Groups::Wide(_) => 128,
+            Groups::Apart(_) => 0,
+        }
+    }
 
     /// Rows of an item's, a small number's, a day's, a moment's, a big number's, a price's and a
     /// name's columns.
@@ -727,14 +925,14 @@ mod tests {
     /// out before the rest come.
     #[test]
     fn a_rows_number_has_its_groups_index() -> Result<()> {
-        // (two columns that move by 2^40 are soon too far apart for one number, and so is one whose
-        // values are a third of a type's range apart)
-        for (step, spread, apart) in [
-            (0, 1, false),
-            (30, 40, false),
-            (-900, 1_000, false),
-            (1 << 40, 1 << 10, true),
-            (i64::MAX / 3, 7, true),
+        // (two columns that move by 2^40 are soon too far apart for a number of 64 bits, and two whose
+        // values are a third of a type's range apart for one of 128)
+        for (step, spread, most) in [
+            (0, 1, 64),
+            (30, 40, 64),
+            (-900, 1_000, 64),
+            (1 << 40, 1 << 10, 128),
+            (i64::MAX / 3, 7, 0),
         ] {
             let mut packed = GroupValuesPacked::new(schema());
             let mut plain = GroupValuesColumn::<false>::try_new(schema())?;
@@ -749,7 +947,7 @@ mod tests {
                         1 => v - 3 - batch,
                         2 => v * 1_000 - batch,
                         5 | 6 => v,
-                        _ => v.wrapping_sub(3 * (batch > 3 && apart) as i64),
+                        _ => v.wrapping_sub(3 * (batch > 3 && most != 64) as i64),
                     })
                 };
                 let rows: Vec<Row> = (0..1_000)
@@ -768,7 +966,7 @@ mod tests {
                     assert_eq!(packed.emit(first)?, plain.emit(first)?);
                 }
             }
-            assert_eq!(packed.apart.is_some(), apart, "step {step}");
+            assert_eq!(bits(&packed), most, "step {step}");
             assert!(packed.widened > 1 || step == 0, "step {step}");
             assert!(packed.size() > 0 && !packed.is_empty());
             assert_eq!(packed.emit(EmitTo::All)?, plain.emit(EmitTo::All)?);
@@ -801,7 +999,7 @@ mod tests {
         assert_eq!(groups, [1, 0, 2]);
         packed.intern(&batch(vec![None], vec![Some(i64::MAX)]), &mut groups)?;
         assert_eq!(groups, [3]);
-        assert!(packed.apart.is_some());
+        assert_eq!(bits(&packed), 128);
         let all = vec![None, Some(i64::MIN), Some(i64::MIN + 9), Some(i64::MAX)];
         let first = vec![None, None, Some(65_535), None];
         assert_eq!(packed.emit(EmitTo::All)?, batch(first, all));
@@ -820,7 +1018,7 @@ mod tests {
                 let column = || Arc::new(Int64Array::from(vec![end])) as ArrayRef;
                 packed.intern(&[column(), column()], &mut groups)?;
                 assert_eq!(groups, [at]);
-                assert_eq!(packed.apart.is_some(), at == 1);
+                assert_eq!(packed.apart(), at == 1);
             }
             let column = || Arc::new(Int64Array::from(ends.to_vec())) as ArrayRef;
             assert_eq!(packed.emit(EmitTo::All)?, [column(), column()]);
@@ -855,12 +1053,50 @@ mod tests {
         assert_eq!(groups, [0, 1, 2, 3, 4, 5, 6, 7]);
         let ends = columns(&[[Some(i64::MIN); 3], [Some(i64::MAX); 3]]);
         packed.intern(&ends, &mut groups)?;
-        assert!(packed.apart.is_some());
+        assert!(packed.apart());
         assert_eq!(groups, [8, 9]);
         packed.intern(&rows, &mut groups)?;
         assert_eq!(groups, [0, 1, 2, 3, 4, 5, 6, 7]);
         let shown = packed.emit(EmitTo::First(8))?;
         assert_eq!(shown, rows);
+        Ok(())
+    }
+
+    /// A user's number that is a hash, any 64 bits, beside others: one number of 128 bits, and what comes after the first
+    /// batch never changes its place; two such are apart.
+    #[test]
+    fn a_hash_beside_a_number_is_a_wide_number() -> Result<()> {
+        let of = |r: i64| AGGREGATION_HASH_SEED.hash_one(r) as i64;
+        for (second, most) in [(DataType::Int32, 128), (DataType::Int64, 0)] {
+            let fields = [("a", DataType::Int64), ("b", second.clone())];
+            let field = |(name, t)| Field::new(name, t, true);
+            let schema = Arc::new(Schema::new(fields.map(field).to_vec()));
+            let mut packed = GroupValuesPacked::new(schema.clone());
+            let mut plain = GroupValuesColumn::<false>::try_new(schema)?;
+            let (mut got, mut want) = (vec![], vec![]);
+            for at in (0..40_000).step_by(4_000) {
+                let rows = (at..at + 4_000).map(|r| r % 13_000);
+                let user = |r: i64| (r % 97 > 0).then(|| of(r));
+                let users = Int64Array::from_iter(rows.clone().map(user));
+                let beside: ArrayRef = match second {
+                    DataType::Int32 => Arc::new(Int32Array::from_iter_values(
+                        rows.map(|r| of(r * r) as i32),
+                    )),
+                    _ => Arc::new(Int64Array::from_iter_values(rows.map(|r| of(r * r)))),
+                };
+                let columns: [ArrayRef; 2] = [Arc::new(users), beside];
+                packed.intern(&columns, &mut got)?;
+                plain.intern(&columns, &mut want)?;
+                assert_eq!(got, want, "row {at}");
+                assert!(packed.widened <= 2, "{}", packed.widened);
+                if at == 20_000 {
+                    let first = EmitTo::First(7_000);
+                    assert_eq!(packed.emit(first)?, plain.emit(first)?);
+                }
+            }
+            assert_eq!(bits(&packed), most);
+            assert_eq!(packed.emit(EmitTo::All)?, plain.emit(EmitTo::All)?);
+        }
         Ok(())
     }
 
@@ -885,10 +1121,10 @@ mod tests {
     }
 
     /// A column that grows, beside one that leaves it little room: its groups are not written
-    /// again at every other batch. Texts of no group take no memory.
+    /// again at every other batch.
     #[test]
-    fn a_column_that_grows_is_soon_apart() -> Result<()> {
-        for (far, apart) in [(1 << 30, false), (1 << 48, true)] {
+    fn a_column_that_grows_soon_has_wide_numbers() -> Result<()> {
+        for (far, most) in [(1 << 30, 64), (1 << 48, 128)] {
             let field = |name| Field::new(name, DataType::Int64, true);
             let schema = Arc::new(Schema::new(["a", "b"].map(field).to_vec()));
             let (mut packed, mut groups) = (GroupValuesPacked::new(schema), vec![]);
@@ -902,7 +1138,7 @@ mod tests {
                 packed.intern(&columns, &mut groups)?;
                 assert_eq!(groups[999], packed.len() - 1);
             }
-            assert_eq!(packed.apart.is_some(), apart);
+            assert_eq!(bits(&packed), most);
             assert!(packed.rewritten <= 3 * 64_000, "{}", packed.rewritten);
         }
         Ok(())
@@ -923,7 +1159,7 @@ mod tests {
             packed.intern(&columns, &mut groups)?;
             assert_eq!(groups, (0..1_000).collect::<Vec<_>>());
             assert_eq!(packed.emit(EmitTo::First(1_000))?, columns);
-            assert!(packed.is_empty() && packed.apart.is_none());
+            assert!(packed.is_empty() && !packed.apart());
             assert!(packed.words.iter().flatten().all(|w| w.size() == 0));
         }
         Ok(())
@@ -953,7 +1189,7 @@ mod tests {
                 plain.intern(&columns, &mut want)?;
                 assert_eq!(got, want, "row {at} of {rows}");
             }
-            assert!(packed.apart.is_some());
+            assert!(packed.apart());
             assert_eq!(packed.widened > 1, rows > 1 << 13);
             assert_eq!(packed.emit(EmitTo::All)?, plain.emit(EmitTo::All)?);
         }
@@ -986,7 +1222,7 @@ mod tests {
                 plain.intern(&columns, &mut want)?;
                 assert_eq!(got, want, "row {at}");
             }
-            assert_eq!(packed.apart.is_none(), texts);
+            assert_eq!(!packed.apart(), texts);
             assert_eq!(packed.emit(EmitTo::All)?, plain.emit(EmitTo::All)?);
         }
         Ok(())
@@ -1009,9 +1245,9 @@ mod tests {
                 let names = StringViewArray::from_iter_values(names);
                 let few = StringViewArray::from_iter_values(rows.map(|r| name(r % 3)));
                 packed.intern(&[Arc::new(names), Arc::new(few)], &mut groups)?;
-                assert!(many || packed.apart.is_none(), "row {at} of {texts} texts");
+                assert!(many || !packed.apart(), "row {at} of {texts} texts");
             }
-            assert_eq!(packed.apart.is_some(), many);
+            assert_eq!(packed.apart(), many);
         }
         Ok(())
     }
