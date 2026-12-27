@@ -455,6 +455,7 @@
   "CREATE INDEX": "rare work of whoever runs the lake, written once: db.sql() is as short",
   "ALTER INDEX": "rare work of whoever runs the lake, written once: db.sql() is as short",
   "DROP INDEX": "rare work of whoever runs the lake, written once: db.sql() is as short",
+  "REINDEX": "rare work of whoever runs the lake, written once: db.sql() is as short",
   "CREATE SEQUENCE": "rare work of whoever runs the lake, written once: db.sql() is as short",
   "ALTER SEQUENCE": "rare work of whoever runs the lake, written once: db.sql() is as short",
   "DROP SEQUENCE": "rare work of whoever runs the lake, written once: db.sql() is as short",
