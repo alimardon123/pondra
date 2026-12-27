@@ -4174,6 +4174,10 @@ mod tests {
             assert!(shown_names.contains(&"tm".to_string()) && !shown_names.contains(&"noop".to_string()), "the lake's table macro, not its procedure");
             let one = shown_by("SHOW FUNCTIONS LIKE 'twi%'").await;
             assert_eq!(one.into_iter().collect::<Vec<_>>(), vec![vec!["twice", "bigint", "[x]", "[bigint]", "SCALAR", "", ""].into_iter().map(String::from).collect::<Vec<_>>()]);
+            // (a built-in says what `pondra.functions` says of it, not DataFusion's text)
+            let left = &crate::function_texts::TEXTS["left"];
+            let lefts = shown_by("SHOW FUNCTIONS LIKE 'left'").await;
+            assert!(!lefts.is_empty() && lefts.iter().all(|r| r[5] == left.about && Some(r[6].as_str()) == left.example), "{lefts:?}");
             // (the built-ins are kept for the lake (`pg_catalog::Listed`), its own functions read fresh: one made since is listed once)
             let sql = "CREATE FUNCTION thrice(x BIGINT) RETURNS BIGINT RETURN x * 3";
             let text = crate::routines::expand_front(&app.lake, sql, scope).await.unwrap().text;
@@ -18099,6 +18103,72 @@ mod tests {
             let told = crate::ext::scope(true, run_sql(&app, &node, &format!("EXPLAIN ANALYZE {sql}"))).await.unwrap();
             std::fs::remove_file(at).ok();
             assert!(read.captures_iter(&told).all(|c| c[1].parse::<f64>().unwrap() * if c.get(2).is_some() { 1e3 } else { 1.0 } < 60_000.0), "{told}");
+        }
+        .await
+    }
+
+    /// Found by making every query of the forms' records a view (12-26): one whose HAVING, answers or ORDER BY ask a subquery was kept from
+    /// each change, and no read could finish it; and a sum, an average or a variance that met a NaN or an infinity stayed one when that row was
+    /// changed or deleted, in the view and in one that follows it. One that met a value beside which the others round away lost them with it.
+    /// And one whose GROUP BY names a key twice was kept a row a write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn views_beside_a_subquery_or_a_nan_answer_as_their_queries() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE t (g INT, x INT, y DOUBLE, z DOUBLE NOT NULL DEFAULT 0.75)").await;
+            run("CREATE TABLE lim (least INT)").await;
+            run("INSERT INTO lim VALUES (3)").await;
+            run("INSERT INTO t VALUES (1, 1, 1), (1, 5, 2.5), (2, 3, 'NaN'), (2, 7, 4), (3, NULL, 'inf'), (3, 2, 8), (4, 2, NULL)").await;
+            let views = [
+                ("having", "SELECT g, max(x) AS m FROM t GROUP BY g HAVING max(x) > (SELECT min(least) FROM lim)"),
+                ("among", "SELECT g, count(*) AS n FROM t GROUP BY g HAVING max(x) IN (SELECT x FROM t WHERE g = 2) OR EXISTS (SELECT 1 FROM lim WHERE least > 100)"),
+                ("beside", "SELECT g, sum(x) + (SELECT max(least) FROM lim) AS s FROM t GROUP BY g"),
+                ("floats", "SELECT g, count(*) AS n, sum(y) AS s, avg(y) AS a, stddev(y) AS d FROM t GROUP BY g"),
+                ("grown", "SELECT count(*) AS n, sum(s) AS s FROM floats"),
+                ("shown", "SELECT g, s * 2 AS twice FROM floats"),
+                ("mean", "SELECT g, count(*) AS n, avg(y) AS a FROM t GROUP BY g"),
+                ("spread", "SELECT g, count(*) AS n, var_pop(y) AS d FROM t GROUP BY g"),
+                ("total", "SELECT g, count(*) AS n, sum(z) AS s FROM t GROUP BY g"),
+            ];
+            for (name, query) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
+                filled(&app, name).await;
+            }
+            let queries = |name: &str, query: &str| match name {
+                "grown" | "shown" => query.replace("floats", &format!("({})", views[3].1)),
+                _ => query.to_string(),
+            };
+            for write in [
+                "UPDATE t SET y = 1 WHERE g = 2 AND x = 3",
+                "DELETE FROM t WHERE g = 3 AND x IS NULL",
+                "INSERT INTO t VALUES (4, 9, '-inf'), (4, 9, 'inf'), (5, 7, 'NaN')",
+                "UPDATE lim SET least = 6",
+                "DELETE FROM t WHERE g = 4 AND x = 9",
+                "INSERT INTO lim VALUES (200)",
+                "DELETE FROM t WHERE g = 5",
+                "INSERT INTO t VALUES (1, 9, 1e16, 1e16), (1, 9, 1e40, 1e40)",
+                "DELETE FROM t WHERE x = 9 AND y = 1e40",
+                "INSERT INTO t VALUES (2, 9, 1e200, 1), (2, 9, 3, 2)",
+                "DELETE FROM t WHERE x = 9",
+                "UPDATE t SET y = y + 1, x = x + 1",
+            ] {
+                run(write).await;
+                for (name, query) in views {
+                    let want = run(&format!("SELECT * FROM ({}) q ORDER BY ALL", queries(name, query))).await;
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    loop {
+                        app.run_tasks().await;
+                        let got = run(&format!("SELECT * FROM {name} ORDER BY ALL")).await;
+                        if got == want {
+                            break;
+                        }
+                        assert!(std::time::Instant::now() < until, "{name} after {write}: {got:?}, not {want:?}");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                }
+            }
         }
         .await
     }
