@@ -272,24 +272,22 @@ fn is_space(b: u8) -> bool { matches!(b, b' ' | b'\t' | b'\n' | b'\r') }
 /// A byte as a message shows it.
 fn found(b: u8) -> String { format!("{:?}", char::from(b)) }
 
-/// What a file's start shows of its form: `array` for a list, `unstructured` for an object that runs over lines or for two on one
-/// line, and None for one object a line, or for anything else the reader takes as it does now. `whole`: `head` is the whole file,
+/// What a file's start shows of its form: `array` for a list, `unstructured` for an object that runs over lines, for two on one
+/// line or for one after a byte-order mark, which only `Rows` skips, and None for one object a line, or for anything else the reader takes as it does now. `whole`: `head` is the whole file,
 /// so a first line with no end is all of it.
 pub fn form(head: &[u8], whole: bool) -> Option<&'static str> {
     let body = skip_start(head);
     match body.first()? {
         b'[' => Some("array"),
+        b'{' if head.starts_with(&BOM) => Some("unstructured"),
         b'{' => {
-            let line = match body.iter().position(|&b| b == b'\n') {
-                Some(end) => &body[..end],
-                None if whole => body,
-                None => return None,
-            };
+            let end = body.iter().position(|&b| b == b'\n');
+            let line = &body[..end.unwrap_or(body.len())];
             let (mut out, mut rows) = (vec![], Rows::new());
             if rows.push(line, &mut out).is_err() {
                 return None;
             }
-            if rows.finish().is_err() {
+            if (end.is_some() || whole) && rows.finish().is_err() {
                 return Some("unstructured");
             }
             (out.iter().filter(|&&b| b == b'\n').count() > 1).then_some("unstructured")
@@ -305,10 +303,10 @@ fn skip_start(head: &[u8]) -> &[u8] {
     &head[at..]
 }
 
-/// Rows sent whole: a list of them (`[{…}, {…}]`), as `JSON.stringify` writes one, with each on a line of its own; any other text as it came.
+/// Rows sent whole: a list of them (`[{…}, {…}]`), as `JSON.stringify` writes one, with each on a line of its own; any other text as it came, less a byte-order mark.
 pub fn listed(text: Bytes) -> Result<Bytes, String> {
     if skip_start(&text).first() != Some(&b'[') {
-        return Ok(text);
+        return Ok(text.slice(if text.starts_with(&BOM) { BOM.len() } else { 0 }..));
     }
     let (mut rows, mut out) = (Rows::new(), Vec::with_capacity(text.len()));
     rows.push(&text, &mut out)?;
@@ -477,6 +475,7 @@ mod tests {
         for text in ["", "{\"a\": 1}\n{\"a\": 2}", "{\"a\": 1} {\"a\": 2}"] {
             assert_eq!(read(text).unwrap(), text, "as it came");
         }
+        assert_eq!(read("\u{feff}{\"a\": 1}\n").unwrap(), "{\"a\": 1}\n");
         assert!(read("[{\"a\": 1}, 2]").unwrap_err().starts_with("a list holds objects"));
         assert!(read("[{\"a\": 1}").unwrap_err().starts_with("the JSON ends inside its list"));
     }
@@ -539,6 +538,8 @@ mod tests {
         assert_eq!(form_of("{\"a\": 1}", true), None, "the whole file is one object");
         assert_eq!(form_of("{\"a\": 1} {\"a\": 2}", true), Some("unstructured"));
         assert_eq!(form_of("{\"a\": 1}", false), None, "no line's end, and not the whole file: as it is");
+        assert_eq!(form_of("{\"a\": 1}{\"a\": 2}{\"a", false), Some("unstructured"), "two of them, all the same");
+        assert_eq!(form_of("\u{feff}{\"a\": 1}\n", false), Some("unstructured"), "one a line, after a BOM");
         assert_eq!(form_of("1 2\n", false), None);
         assert_eq!(form_of("", true), None);
     }

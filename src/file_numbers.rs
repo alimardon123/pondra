@@ -251,7 +251,7 @@ pub(crate) const LACKS: &str = "\u{1}lacks ";
 fn lacking(rows: Vec<Result<RecordBatch>>, piece: &[u8], columns: &SchemaRef) -> Result<Vec<Result<RecordBatch>>> {
     let rows = rows.into_iter().collect::<Result<Vec<_>>>()?;
     let keys = columns.fields().iter().filter_map(|f| f.name().strip_prefix(LACKS)).collect::<Vec<_>>();
-    let lack = crate::json_rows::absent(&rows, piece, &keys).map_err(|e| DataFusionError::External(e.into()))?;
+    let lack = crate::json_rows::absent(&rows, piece, &keys);
     let mut from = 0;
     Ok(rows.into_iter().map(|b| {
         let (mut read, mut lack, n) = (b.columns().iter(), lack.iter(), b.num_rows());

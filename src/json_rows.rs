@@ -7,7 +7,9 @@ use datafusion::arrow::compute::kernels::cast_utils::parse_decimal;
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, Schema, SchemaRef, UInt16Type, UInt32Type, UInt64Type, UInt8Type};
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::ScalarValue;
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::Arc;
 
 /// Rows a door was sent, one JSON object after another, as `schema`'s columns, and for each of `defaults` the rows whose object hasn't
@@ -25,7 +27,7 @@ use std::sync::Arc;
 pub fn sent(body: &[u8], schema: &SchemaRef, defaults: &[&str], known: bool) -> Result<(RecordBatch, HashMap<String, BooleanArray>)> {
     let read = |part: &[u8]| -> Result<Part> {
         let rows = json_rows(part, schema, JSON_ROWS, known)?.0;
-        Ok(Part { absent: absent(&rows, part, defaults)?, rows })
+        Ok(Part { absent: absent(&rows, part, defaults), rows })
     };
     let helpers = crate::spawns::helpers(if body.len() < crate::answer::OWNED_APART { 0 } else { crate::env::cores() - 1 });
     let parts = parts(body, 1 + helpers.count);
@@ -81,7 +83,7 @@ fn parts(body: &[u8], most: usize) -> Vec<&[u8]> {
 
 /// For each of `names`, the rows of `text` that don't have the key, `rows` being what was read from it: None where each has it, as where each
 /// gave a value. A key that the text never says is one that no row has. What is left is found in one pass over the text (`keys_of`).
-pub(crate) fn absent(rows: &[RecordBatch], text: &[u8], names: &[&str]) -> Result<Vec<Option<BooleanBuffer>>> {
+pub(crate) fn absent(rows: &[RecordBatch], text: &[u8], names: &[&str]) -> Vec<Option<BooleanBuffer>> {
     let len = rows.iter().map(|b| b.num_rows()).sum();
     let mut absent: Vec<Option<BooleanBuffer>> = vec![None; names.len()];
     let held = |name: &str| rows.iter().all(|b| b.column_by_name(name).is_some_and(|c| c.null_count() == 0));
@@ -97,12 +99,12 @@ pub(crate) fn absent(rows: &[RecordBatch], text: &[u8], names: &[&str]) -> Resul
         });
     }
     if !ask.is_empty() {
-        let keys = keys_of(text, &ask.iter().map(|&i| names[i]).collect::<Vec<_>>(), len)?;
+        let keys = keys_of(text, &ask.iter().map(|&i| names[i]).collect::<Vec<_>>());
         for (i, keys) in ask.into_iter().zip(keys) {
             absent[i] = Some(keys.iter().map(|k| *k == Key::None).collect());
         }
     }
-    Ok(absent)
+    absent
 }
 
 /// How many names `absent` looks for one after another in the text, before one pass over its rows is the quicker way.
@@ -216,12 +218,14 @@ fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool], spell
     let mut flagged = false;
     // (a TIMESTAMP's column, or another whose numbers are counts, with an all-digit text: which rows gave it as a JSON string, every such column's in one pass)
     let digits: Vec<&str> = schema.fields().iter().zip(batch.columns())
-        .filter(|(f, c)| counted(f.data_type()) && c.data_type() == &DataType::Utf8 && c.as_string::<i32>().iter().flatten().any(|s| s.parse::<i64>().is_ok()))
+        .filter(|(f, c)| counted(f.data_type()) && c.data_type() == &DataType::Utf8 && c.as_string::<i32>().iter().flatten().any(|s| count(s).is_some()))
         .map(|(f, _)| f.name().as_str()).collect();
-    let strings = (!digits.is_empty()).then(|| keys_of(rows_json, &digits, batch.num_rows()).ok()).flatten();
+    let strings = (!digits.is_empty()).then(|| keys_of(rows_json, &digits));
+    let inside = |t: &DataType| t.is_nested() && pondra_base::nested::holds(t, &|t| counted(t) && by_text(t, spelled));
     for (i, (f, c)) in schema.fields().iter().zip(batch.columns()).enumerate() {
         let t = f.data_type();
         let column = match (t.is_integer(), text[i]) {
+            (false, _) if inside(t) => inserted(&told(rows_json, f, batch.num_rows(), spelled)?, f, spelled, None)?,
             (false, _) if given_as(t, spelled).is_some_and(|given| given == *c.data_type()) => inserted(c, f, spelled, strings.as_ref().and_then(|s| digits.iter().position(|n| n == f.name()).map(|i| &s[i])))?,
             (false, _) => crate::column_types::parsed(c, f).transpose()?.unwrap_or_else(|| c.clone()), // (an INET's text: its bytes)
             (true, true) => text_column(c.as_string_view(), t)?,
@@ -282,6 +286,71 @@ fn is_bytes(t: &DataType) -> bool { matches!(t, DataType::Binary | DataType::Lar
 /// since midnight (Kafka's rows).
 fn counted(t: &DataType) -> bool { matches!(t, DataType::Timestamp(..) | DataType::Date32 | DataType::Time64(_)) }
 
+/// The count a JSON number is, read as arrow reads one for a moment (`1.7e15` too).
+fn count(number: &str) -> Option<i64> {
+    let number = Some(number).filter(|s| s.starts_with(|c: char| c == '-' || c.is_ascii_digit()))?;
+    number.parse().ok().or_else(|| number.parse::<f64>().ok().map(|n| n as i64))
+}
+
+/// `f`'s values in the `rows` rows of `rows_json`, read as `spelled` says, for a list, a STRUCT or a MAP that holds moments: a number
+/// for one is a count there too, so each is put in the text as the moment it counts.
+fn told(rows_json: &[u8], f: &datafusion::arrow::datatypes::Field, rows: usize, spelled: Spelled) -> Result<ArrayRef> {
+    let mut text = vec![];
+    for (_, row) in Held::rows(rows_json) {
+        text.extend(b"{\"v\": ");
+        match Held::of(row).filter(|(key, _)| *spoken(key) == *f.name().as_bytes()).last() {
+            Some((_, value)) => tell(value, f.data_type(), &mut text)?,
+            None => text.extend(b"null"),
+        }
+        text.extend(b"}\n");
+    }
+    let one = Arc::new(Schema::new(vec![f.clone().with_name("v").with_nullable(true)]));
+    let mut decoder = json_decoder(&one, &[false], spelled, rows, false)?;
+    decoder.decode(&text)?;
+    match decoder.flush()? {
+        Some(read) if read.num_rows() == rows => Ok(read.column(0).clone()),
+        _ => bail!("the rows of JSON aren't those that were read"),
+    }
+}
+
+/// Puts a JSON value for a `t` after `out`, each count of a moment in it as that moment's text.
+fn tell(value: &[u8], t: &DataType, out: &mut Vec<u8>) -> Result<()> {
+    let number = || std::str::from_utf8(value).ok().and_then(count);
+    let of = |key: &[u8]| match t {
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => Some(f.data_type()),
+        DataType::Struct(fields) => fields.iter().find(|f| *f.name().as_bytes() == *spoken(key)).map(|f| f.data_type()),
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(fields) => fields.get(1).map(|f| f.data_type()),
+            _ => None,
+        },
+        _ => None,
+    };
+    match (value[0], if counted(t) { number() } else { None }) {
+        (_, Some(count)) => {
+            let days = i32::try_from(count).ok().filter(|_| t == &DataType::Date32);
+            let count: ScalarValue = days.map_or(count.into(), |days| days.into());
+            write!(out, "\"{}\"", count.cast_to(t)?.cast_to(&DataType::Utf8)?)?;
+        }
+        (open @ (b'[' | b'{'), _) if t.is_nested() => {
+            out.push(open);
+            for (i, (key, value)) in Held::of(value).enumerate() {
+                out.extend(if i == 0 { &b""[..] } else { b"," });
+                if !key.is_empty() {
+                    out.extend(key);
+                    out.push(b':');
+                }
+                match of(key) {
+                    Some(t) => tell(value, t, out)?,
+                    None => out.extend(value),
+                }
+            }
+            out.push(open + 2); // (`]` and `}` are two past their openers)
+        }
+        _ => out.extend(value),
+    }
+    Ok(())
+}
+
 /// Text JSON gave for a column `given_as` names, as INSERT reads it (`fit::strict_to`), but for a BYTEA's, which is its bytes'
 /// hexadecimal digits (`hexed`). A JSON number for a type `counted` holds of is its count, as arrow reads it (Kafka's rows:
 /// their microseconds). A JSON string is its text, as INSERT reads it, digits too (`'20240102'`, 12-10 audit L4): `strings`
@@ -297,13 +366,12 @@ fn inserted(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field, spelled: Spel
         return crate::rules::fit::strict_to(c, f);
     }
     let texts = c.as_string::<i32>();
-    let number = |s: &str| s.parse::<i64>().ok();
-    if !texts.iter().flatten().any(|s| number(s).is_some()) {
+    if !texts.iter().flatten().any(|s| count(s).is_some()) {
         return crate::rules::fit::strict_to(c, f);
     }
     let string = |i: usize| strings.is_some_and(|s| s[i] == Key::String);
-    let counts: ArrayRef = Arc::new(texts.iter().enumerate().map(|(i, s)| s.and_then(number).filter(|_| !string(i))).collect::<datafusion::arrow::array::Int64Array>());
-    let rest: ArrayRef = Arc::new(texts.iter().enumerate().map(|(i, s)| s.filter(|s| string(i) || number(s).is_none())).collect::<datafusion::arrow::array::StringArray>());
+    let counts: ArrayRef = Arc::new(texts.iter().enumerate().map(|(i, s)| s.and_then(count).filter(|_| !string(i))).collect::<datafusion::arrow::array::Int64Array>());
+    let rest: ArrayRef = Arc::new(texts.iter().enumerate().map(|(i, s)| s.filter(|s| string(i) || count(s).is_none())).collect::<datafusion::arrow::array::StringArray>());
     let counts = match t {
         DataType::Date32 => strict(&counts, &DataType::Int32)?, // (its days are an INT, which arrow's cast starts from)
         _ => counts,
@@ -328,19 +396,21 @@ fn hexed(c: &ArrayRef, to: &DataType) -> datafusion::common::Result<ArrayRef> {
     Ok(datafusion::arrow::compute::cast(&(Arc::new(bytes.finish()) as ArrayRef), to)?)
 }
 
-/// For each of `names`, what each of the `rows` rows of `rows_json` gives it: one pass over the text that builds nothing of the rows
-/// (12-11 audit M6: it parsed the whole batch into a tree once for each column). An error where the text has other rows.
-fn keys_of(rows_json: &[u8], names: &[&str], rows: usize) -> serde_json::Result<Vec<Vec<Key>>> {
-    use serde::de::DeserializeSeed;
-    let mut keys = vec![Vec::with_capacity(rows); names.len()];
-    let mut sorted: Vec<(&str, usize)> = names.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+/// For each of `names`, what each of the rows of `rows_json` gives it: one pass over the text that builds nothing of the rows
+/// (12-11 audit M6: it parsed the whole batch into a tree once for each column).
+fn keys_of(rows_json: &[u8], names: &[&str]) -> Vec<Vec<Key>> {
+    let mut keys = vec![vec![]; names.len()];
+    let mut sorted: Vec<(&[u8], usize)> = names.iter().enumerate().map(|(i, n)| (n.as_bytes(), i)).collect();
     sorted.sort_unstable();
-    let mut read = serde_json::Deserializer::from_slice(rows_json);
-    for _ in 0..rows { // (not until `end` says so: its error counts the lines from the text's start, for each row)
-        Row(&sorted, &mut keys).deserialize(&mut read)?;
+    for (_, row) in Held::rows(rows_json) {
+        keys.iter_mut().for_each(|keys| keys.push(Key::None));
+        for (key, value) in Held::of(row) {
+            if let Ok(at) = sorted.binary_search_by(|(n, _)| (*n).cmp(&spoken(key))) {
+                *keys[sorted[at].1].last_mut().expect("this row's") = if value[0] == b'"' { Key::String } else { Key::Other };
+            }
+        }
     }
-    read.end()?;
-    Ok(keys)
+    keys
 }
 
 /// What a row gives a column: nothing (the row hasn't the key), a JSON string, or another value.
@@ -351,51 +421,67 @@ enum Key {
     Other,
 }
 
-/// One JSON object read for what it gives each of the names (in order, each with its place), put after what the rows before it gave, and
-/// nothing kept of the rest (`IgnoredAny`).
-struct Row<'a>(&'a [(&'a str, usize)], &'a mut Vec<Vec<Key>>);
-
-impl<'de> serde::de::DeserializeSeed<'de> for Row<'_> {
-    type Value = ();
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> { d.deserialize_map(self) }
+/// What a JSON object or list holds, one after another, or a text of rows: each value as it is written, after its key in an object. The
+/// text is one that arrow has read, and it is read as loosely as arrow reads it (a tab in a string, a comma after the last value).
+struct Held<'a> {
+    text: &'a [u8],
+    at: usize,
+    keyed: bool,
 }
 
-impl<'de> serde::de::Visitor<'de> for Row<'_> {
-    type Value = ();
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("a row's JSON object") }
-    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut m: M) -> std::result::Result<(), M::Error> {
-        self.1.iter_mut().for_each(|keys| keys.push(Key::None));
-        while let Some(key) = m.next_key::<std::borrow::Cow<'de, str>>()? {
-            match self.0.binary_search_by(|(n, _)| (*n).cmp(&key)) {
-                Ok(at) => *self.1[self.0[at].1].last_mut().expect("this row's") = m.next_value::<Key>()?,
-                Err(_) => {
-                    m.next_value::<serde::de::IgnoredAny>()?;
-                }
+impl<'a> Held<'a> {
+    fn rows(text: &'a [u8]) -> Held<'a> { Held { text, at: 0, keyed: false } }
+
+    fn of(value: &'a [u8]) -> Held<'a> { Held { text: value, at: 1, keyed: value.first() == Some(&b'{') } }
+
+    /// The key or the value that comes next.
+    fn next_text(&mut self) -> Option<&'a [u8]> {
+        let ends = |b: u8| b.is_ascii_whitespace() || matches!(b, b',' | b':');
+        self.at += self.text[self.at..].iter().take_while(|b| ends(**b)).count();
+        let (from, mut depth) = (self.at, 0);
+        while let Some(&b) = self.text.get(self.at) {
+            match b {
+                b'}' | b']' if depth == 0 => break, // (of the object or the list itself)
+                b if depth == 0 && ends(b) => break,
+                b'"' => self.at = string_end(self.text, self.at),
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth -= 1,
+                _ => {}
+            }
+            self.at += 1;
+            if depth == 0 && matches!(b, b'"' | b'}' | b']') {
+                break;
             }
         }
-        Ok(())
+        (self.at > from).then(|| &self.text[from..self.at])
     }
 }
 
-/// Whether a JSON value is a string (anything else is read past, keeping nothing).
-impl<'de> serde::Deserialize<'de> for Key {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> { d.deserialize_any(Key::Other) }
+impl<'a> Iterator for Held<'a> {
+    type Item = (&'a [u8], &'a [u8]);
+    fn next(&mut self) -> Option<Self::Item> {
+        let key = if self.keyed { self.next_text()? } else { &[] };
+        Some((key, self.next_text()?))
+    }
 }
 
-impl<'de> serde::de::Visitor<'de> for Key {
-    type Value = Key;
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("a JSON value") }
-    fn visit_str<E>(self, _: &str) -> std::result::Result<Key, E> { Ok(Key::String) }
-    fn visit_bool<E>(self, _: bool) -> std::result::Result<Key, E> { Ok(self) }
-    fn visit_i64<E>(self, _: i64) -> std::result::Result<Key, E> { Ok(self) }
-    fn visit_u64<E>(self, _: u64) -> std::result::Result<Key, E> { Ok(self) }
-    fn visit_f64<E>(self, _: f64) -> std::result::Result<Key, E> { Ok(self) }
-    fn visit_unit<E>(self) -> std::result::Result<Key, E> { Ok(self) }
-    fn visit_map<M: serde::de::MapAccess<'de>>(self, m: M) -> std::result::Result<Key, M::Error> {
-        serde::de::Visitor::visit_map(serde::de::IgnoredAny, m).map(|_| self)
+/// Where the JSON string that starts at `at` has its last quote.
+fn string_end(text: &[u8], mut at: usize) -> usize {
+    loop {
+        at += 1;
+        match text.get(at..).and_then(|rest| memchr::memchr2(b'"', b'\\', rest)) {
+            Some(n) if text[at + n] == b'"' => return at + n,
+            Some(n) => at += n + 1,
+            None => return text.len() - 1,
+        }
     }
-    fn visit_seq<S: serde::de::SeqAccess<'de>>(self, s: S) -> std::result::Result<Key, S::Error> {
-        serde::de::Visitor::visit_seq(serde::de::IgnoredAny, s).map(|_| self)
+}
+
+/// A JSON string's own text.
+fn spoken(string: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    match string.contains(&b'\\').then(|| serde_json::from_slice::<String>(string)) {
+        Some(Ok(text)) => text.into_bytes().into(),
+        _ => string.get(1..string.len() - 1).unwrap_or_default().into(),
     }
 }
 
@@ -776,16 +862,33 @@ mod tests {
         assert_eq!(b.column(0).as_primitive::<Float64Type>().iter().collect::<Vec<_>>(), [Some(f64::INFINITY), Some(f64::NEG_INFINITY), Some(1.5), None]);
     }
 
+    /// A number is a moment's count inside a list, a STRUCT and a MAP too, whether or not another row had its columns read as texts.
+    #[test]
+    fn a_count_inside_a_value_is_one_whatever_the_rows_beside_it() {
+        use datafusion::arrow::datatypes::{Field, TimeUnit};
+        let days = DataType::List(Arc::new(Field::new_list_field(DataType::Date32, true)));
+        let at = |tz: Option<&str>| DataType::Timestamp(TimeUnit::Microsecond, tz.map(Into::into));
+        let held = DataType::Struct(vec![Field::new("at", at(None), true), Field::new("z", at(Some("UTC")), true), Field::new("n", DataType::Float64, true), Field::new("days", days.clone(), true)].into());
+        let s = table_of(&[("day", DataType::Date32), ("t", DataType::Time64(TimeUnit::Microsecond)), ("s", held), ("days", days)]);
+        let row = r#"{"day": 1.9723e4, "t": 34200000000, "s": {"n": 19723, "at": 1.7e15, "z": 1700000000000001, "days": [19723.0, null]}, "days": [19723, "2024-01-02"]}"#;
+        let none = r#"{"day": null, "s": {"at": null}}"#;
+        let alone = from_json(&lines(&[row, none]), &s).unwrap();
+        let beside = from_json(&lines(&[row, none, r#"{"day": "2 Jan 2024", "days": ["2 Jan 2024"]}"#]), &s).unwrap();
+        assert_eq!(beside.slice(0, 2), alone);
+        assert_eq!((beside.column(0).null_count(), alone.column(3).as_list::<i32>().value(0).null_count()), (1, 0));
+    }
+
     /// What each row gives a column, a JSON string, another value or nothing, every column's in the one pass, past nested values and other keys.
     #[test]
     fn what_each_row_gives_is_told_in_one_pass() {
         let rows = br#"{"a": 1, "x": {"a": "in"}, "b": "2"} {"b": 3, "a": "4", "y": [1, "a"]}
 {"a": null}"#;
         let [no, string, other] = [Key::None, Key::String, Key::Other];
-        assert_eq!(keys_of(rows, &["a", "b"], 3).unwrap(), vec![vec![other, string, other], vec![string, other, no]]);
-        assert_eq!(keys_of(rows, &["c"], 3).unwrap(), vec![vec![no; 3]]);
-        assert!(keys_of(b"[1, 2]", &["a"], 1).is_err(), "not an object");
-        assert!(keys_of(rows, &["a"], 2).is_err() && keys_of(rows, &["a"], 4).is_err(), "as many rows as were read");
+        assert_eq!(keys_of(rows, &["a", "b"]), vec![vec![other, string, other], vec![string, other, no]]);
+        assert_eq!(keys_of(rows, &["c"]), vec![vec![no; 3]]);
+        // (as loosely as arrow reads: a tab in a string, zeros before a number, a comma after the last; and a key's escapes)
+        let loose = b"{\"a\": \"x\ty\", \"b\": 007,}{\"\\u0061\" : [\"}\", {\"b\": \"\\\\\"}] ,\"b\":\"\\\"\"}\n{}";
+        assert_eq!(keys_of(loose, &["a", "b"]), vec![vec![string, other, no], vec![other, string, no]]);
         // (each of many names, which are looked for in one pass, gives what it gives alone)
         let many: Vec<String> = (0..LOOKED_FOR + 4).rev().map(|i| format!("c{i}")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
@@ -794,10 +897,10 @@ mod tests {
             format!("{{{}}}\n", row.collect::<Vec<_>>().join(", "))
         }).collect();
         let read = [from_json(text.as_bytes(), &table_of(&many.iter().map(|n| (*n, DataType::Utf8)).collect::<Vec<_>>())).unwrap()];
-        for (i, (name, absent)) in many.iter().zip(super::absent(&read, text.as_bytes(), &many).unwrap()).enumerate() {
+        for (i, (name, absent)) in many.iter().zip(super::absent(&read, text.as_bytes(), &many)).enumerate() {
             let left: Vec<bool> = (1..9).map(|r| i % r != 0).collect();
             assert_eq!(absent.map_or(vec![false; 8], |a| a.iter().collect()), left, "{name}");
-            assert_eq!(super::absent(&read, text.as_bytes(), &[name]).unwrap()[0].as_ref().map_or(vec![false; 8], |a| a.iter().collect::<Vec<_>>()), left, "{name} alone");
+            assert_eq!(super::absent(&read, text.as_bytes(), &[name])[0].as_ref().map_or(vec![false; 8], |a| a.iter().collect::<Vec<_>>()), left, "{name} alone");
         }
     }
 
