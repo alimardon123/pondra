@@ -134,7 +134,7 @@ pub fn words(e: &anyhow::Error) -> String {
         }
     }
     let out = SPILL_SAYS.iter().chain(POSTGRES_SAYS).fold(out, |out, (from, to)| out.replace(from, to));
-    let out = dimensions(out);
+    let out = crate::unlike::told(dimensions(out)); // (types that don't go together)
     let out = crate::store_says::told(&out); // (a bucket's or a web server's request that failed)
     crate::ext_spec::readable(&out) // (DataFusion's words for spilling, in the setting Pondra asks for, and in Postgres's words; files as SQL named them)
 }
@@ -696,6 +696,8 @@ fn by_words(text: &str) -> &'static str {
         _ if has("ambiguous reference to unqualified field") => "42702",                        // ambiguous_column (DataFusion's words: `age` that both sides of a join have)
         _ if has("no field named") || has("not found in struct") || has("column") && has("not found") || has("no column ") || has("column \"") && has("\" of relation \"") && has("does not exist") => "42703", // undefined_column
         _ if has("constraint \"") && has("\" of relation \"") && has("does not exist") => "42704", // undefined_object (Postgres's code for a constraint that isn't there)
+        _ if has("operator does not exist") || has("unary operator '") => "42883", // undefined_function (`1 = [1]`, `unlike`; `-'a'`)
+        _ if has("types ") && has("cannot be matched") || has("must be type boolean, not type") => "42804", // datatype_mismatch (a CASE, UNION or ARRAY of two such types, `unlike`)
         _ if has("invalid function") || has("function") && (has("not found") || has("does not exist")) || has("no function ") => "42883", // undefined_function
         _ if has("table '") && has("not found") || has("no table ") || has("no table or view") || has("no view ") || has("relation") && has("does not exist") || has("invalid qualifier") => "42P01", // undefined_table
         _ if has("no schema ") || has("schema") && has("does not exist") => "3F000",            // invalid_schema_name

@@ -93,6 +93,7 @@ pub mod languages;
 pub mod dialect;
 pub mod passes;
 pub mod united;
+pub mod unlike;
 pub mod sorts;
 // `x op ANY(list)` and `x op ALL(list)` with Postgres's NULLs.
 #[cfg_attr(not(feature = "lake"), allow(dead_code))]
