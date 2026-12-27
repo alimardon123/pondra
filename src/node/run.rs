@@ -2675,6 +2675,48 @@ mod tests {
         wire.close();
     }
 
+    /// A RETURNING shows the tables beside the one written as its write read them: once the rows it changes are its own, so that a row
+    /// another session was changing is shown with the row beside it now, as Postgres shows it. It asks for the right to read what it
+    /// shows, and its tag counts the rows written, whatever number of them `MAX_ROWS` lets through.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_returning_shows_the_tables_beside_it_as_its_write_read_them() {
+        let mut wire = Wire::open().await;
+        for sql in [
+            "CREATE TABLE who (id INT PRIMARY KEY, name TEXT, pin TEXT)",
+            "INSERT INTO who VALUES (1, 'ann', 'p1'), (2, 'bo', 'p2')",
+            "CREATE TABLE ord (id INT PRIMARY KEY, who INT, qty INT)",
+            "INSERT INTO ord VALUES (10, 1, 5), (11, 2, 7)",
+            "CREATE USER ann PASSWORD 'ann-password-1' MAX_ROWS 1",
+            "GRANT SELECT, UPDATE, DELETE ON ord TO ann",
+            "GRANT SELECT (id, name) ON who TO ann",
+        ] {
+            wire.sql(sql).await;
+        }
+        let mut other = wire.beside("u").await;
+        let joined = "ord.id || ' ' || w.name || ' ' || qty";
+        for (begun, change, rows) in [
+            ("UPDATE ord SET who = 2 WHERE id = 10", format!("UPDATE ord SET qty = qty + 1 FROM who w WHERE w.id = ord.who AND ord.id = 10 RETURNING {joined}"), "T, D 10 bo 6, C UPDATE 1, Z I"),
+            ("UPDATE ord SET qty = 50 WHERE id = 10", format!("MERGE INTO ord USING who w ON w.id = ord.who WHEN MATCHED AND ord.id = 10 THEN UPDATE SET qty = qty + 1 RETURNING {joined}"), "T, D 10 bo 51, C MERGE 1, Z I"),
+            ("UPDATE ord SET who = 1 WHERE id = 10", format!("DELETE FROM ord USING who w WHERE w.id = ord.who AND ord.id = 10 RETURNING {joined}"), "T, D 10 ann 51, C DELETE 1, Z I"),
+        ] {
+            other.holds([(vec![query(&format!("BEGIN; {begun}"))], "C BEGIN, C UPDATE 1, Z T")]).await;
+            wire.send(&[query(&change)]).await;
+            tokio::time::sleep(Duration::from_millis(300)).await; // (it waits for the row by now; asked later, it would answer the same)
+            other.sql("COMMIT").await;
+            assert_eq!(wire.heard('Z').await, rows, "{change}");
+        }
+        wire.sql("INSERT INTO ord VALUES (10, 1, 5)").await;
+        let mut ann = wire.beside("ann").await;
+        ann.holds([
+            (vec![query("UPDATE ord SET qty = 1 FROM who w WHERE w.id = ord.who RETURNING ord.id, w.pin")], "E 42501, Z I"),
+            (vec![query("DELETE FROM ord USING who w WHERE w.id = ord.who RETURNING *")], "E 42501, Z I"),
+            (vec![query("UPDATE ord SET qty = 1 FROM who w WHERE w.id = ord.who RETURNING 'x' || length(w.name) / length(w.name)")], "T, D x1, C UPDATE 2, Z I"),
+        ]).await;
+        assert_eq!(wire.sql("SELECT id || ' ' || qty FROM ord ORDER BY id").await, ["10 1", "11 1"], "both were written, and nothing by a statement that was refused");
+        wire.close();
+    }
+
     /// What lands statements sent as one, and a COMMIT, waits for the lake's lock where another change holds it: a cancel
     /// request ends that wait, with nothing written, and lets go of the row locks, which the client's next try asks for (they
     /// stood for a lease's 60 s).

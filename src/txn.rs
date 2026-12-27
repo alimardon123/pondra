@@ -8517,8 +8517,11 @@ pub(crate) async fn change_keys(lake: &Lake, name: &str, meta: &TableMeta, c: &P
 
 /// An `UPDATE … FROM` or a `DELETE … USING` of rows it brings itself (`change::Merge::brings`), as a change of the rows of their keys. The
 /// rows are worked out once, before any lock. None: SQL matches them: more than are looked up at once, a key given twice, or one of
-/// a type that isn't the key's own.
+/// a type that isn't the key's own; or its RETURNING shows them.
 async fn given_change<'a>(l: &Locks<'_>, b: crate::change::Brings<'a>, snapshot: u64) -> Result<Option<PointChange<'a>>> {
+    if !crate::returning::beside().is_empty() {
+        return Ok(None); // (its RETURNING shows columns of the rows it brings, which SQL's own join hands over: `change::read_rows`)
+    }
     let Some(rows) = crate::change::brought(&l.app.lake, &b, snapshot, l.scope).await? else { return Ok(None) };
     // (a key that SQL compares by a rule of its own, as a jsonb or a CHAR, is SQL's to match)
     if !crate::serve::batched(l.meta, rows.num_rows()) || !l.meta.key.iter().all(|k| crate::serve::compared(l.meta, k)) {

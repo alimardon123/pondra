@@ -50,9 +50,6 @@ pub struct WithWrites {
     rest_locks: bool,
     /// The command's words for the answer: the main statement's, or `SELECT` for a query (`kind`).
     tag: &'static str,
-    /// What a step that locks rows needs a right to do to them: to UPDATE them, as Postgres's FOR UPDATE does, or what the statement this one
-    /// was made of does to them next (`returning::joined`).
-    pub locks_to: crate::rights::Action,
     /// What each part reads and writes, the steps' in order and the rest's last, as `how` looks at them.
     parts: Vec<Part>,
     /// The names the WITH gives its CTEs, as SQL reads them.
@@ -392,7 +389,7 @@ fn build(sql: &str) -> Result<Option<WithWrites>> {
         Statement::Merge(_) => "MERGE",
         _ => "SELECT",
     };
-    Ok(Some(WithWrites { steps, rest: crate::text::sql(&main), rest_locks: main_locks, locks_to: crate::rights::Action::Lock, tag, parts, names, sql: sql.to_string() }))
+    Ok(Some(WithWrites { steps, rest: crate::text::sql(&main), rest_locks: main_locks, tag, parts, names, sql: sql.to_string() }))
 }
 
 /// How a part runs, beside what the write CTEs before it wrote: each part sees the data as it was before the statement, though they have
@@ -652,7 +649,7 @@ fn apart_names(rows: RecordBatch) -> Result<RecordBatch> {
 /// The rows of a step that locks them (`txn::locked_part`). One taken out of a subquery reads no column of the statement it
 /// stood in, and an unknown one says so.
 async fn locked(app: &App, w: &WithWrites, name: &str, sql: &str, who: &Who) -> Result<Vec<RecordBatch>> {
-    crate::txn::locked_part(app, sql, w.locks_to, who).await.map_err(|e| match name.starts_with(LOCKED) && crate::codes::of(&e) == "42703" {
+    crate::txn::locked_part(app, sql, crate::rights::Action::Lock, who).await.map_err(|e| match name.starts_with(LOCKED) && crate::codes::of(&e) == "42703" {
         true => crate::codes::coded("42703", format!("{e} (a subquery that locks rows runs before the statement it is in, and can't read its columns)")),
         false => e,
     })

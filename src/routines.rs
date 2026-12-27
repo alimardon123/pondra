@@ -1638,10 +1638,7 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
     if let Some(r) = crate::returning::of(sql) {
         let kind = r.kind();
         let cap = who.scope.max_rows();
-        let rows = match r.joined(app, &who.scope).await? {
-            Some(joined) => Box::pin(joined.run(app, who, job)).await?, // (UPDATE … FROM … RETURNING, with a column of the other table)
-            None => Box::pin(crate::returning::run(app, &r, who.files, &who.asker(), job)).await?, // (INSERT … RETURNING: the rows it wrote)
-        };
+        let rows = Box::pin(crate::returning::run(app, &r, who.files, &who.asker(), job)).await?; // (INSERT … RETURNING: the rows it wrote)
         let wrote = rows.num_rows() as u64; // (its tag's count, whatever `MAX_ROWS` sends: `pg::counted`)
         let (rows, _) = crate::app::cut(vec![rows], cap.filter(|_| door))?; // (`MAX_ROWS`: as a query's answer; the write ran whole)
         return Ok(Answer::rows(rows).kinded(kind, Some(wrote)));
