@@ -147,8 +147,9 @@ subprocess.Popen = Popen  # (`subprocess.run` starts its program with it too)
 
 
 def where_it_waits(pid, e):
-    """What program `pid`, which didn't end in time (`e`), printed so far, what each of its threads does, its connections, and whether the
-    nodes of this run still answer a query and a change: enough to tell whether it waits for a node, for a file or for itself."""
+    """What program `pid`, which didn't end in time (`e`), printed so far, what each of its threads does, its connections, whether the
+    nodes of this run still answer a query and a change, and how they stand: enough to tell whether it waits for a node, for a file or for
+    itself."""
     def read(path):
         try:
             with open(path) as f:
@@ -160,18 +161,22 @@ def where_it_waits(pid, e):
             return os.readlink(path)
         except OSError:
             return ""
+    def stands(pid):
+        """Each thread of process `pid`, what it has open, and its connections: what waits to be sent, and what came that it hasn't read."""
+        out = []
+        for t in sorted(os.listdir(f"/proc/{pid}/task"), key=int):
+            at = f"/proc/{pid}/task/{t}"
+            out.append(f"thread {t} {read(at + '/comm')}: {read(at + '/stat').rpartition(')')[2].split()[:1]} {read(at + '/wchan')} syscall {read(at + '/syscall')}")
+        open_ = {link(f"/proc/{pid}/fd/{f}"): f for f in os.listdir(f"/proc/{pid}/fd")}
+        out += [f"open: {f} {name}" for name, f in open_.items() if not name.startswith("socket:")]
+        for row in (read(f"/proc/{pid}/net/tcp") + "\n" + read(f"/proc/{pid}/net/tcp6")).splitlines():
+            c = row.split()
+            if len(c) > 9 and f"socket:[{c[9]}]" in open_:
+                # (each address as its port alone: all are this machine's. State 01: connected, 08: the other side closed, 0A: it listens)
+                out.append(f"connection {open_[f'socket:[{c[9]}]']}: :{int(c[1].rpartition(':')[2], 16)} to :{int(c[2].rpartition(':')[2], 16)}, state {c[3]}, waiting to send and to be read {c[4]}")
+        return out
     said = lambda b: (b.decode(errors="replace") if isinstance(b, bytes) else b or "")[-2000:]
-    out = [f"{e}\nit printed: {said(e.output)!r}\non stderr: {said(e.stderr)}"]
-    for t in sorted(os.listdir(f"/proc/{pid}/task"), key=int):
-        at = f"/proc/{pid}/task/{t}"
-        out.append(f"thread {t} {read(at + '/comm')}: {read(at + '/stat').rpartition(')')[2].split()[:1]} {read(at + '/wchan')} syscall {read(at + '/syscall')}")
-    open_ = {link(f"/proc/{pid}/fd/{f}"): f for f in os.listdir(f"/proc/{pid}/fd")}
-    out += [f"open: {f} {name}" for name, f in open_.items()]
-    for row in read(f"/proc/{pid}/net/tcp").splitlines()[1:]:
-        c = row.split()
-        if f"socket:[{c[9]}]" in open_:
-            # (each address as its port alone: all are this machine's. State 01: connected, 08: the other side closed)
-            out.append(f"connection {open_[f'socket:[{c[9]}]']}: :{int(c[1].rpartition(':')[2], 16)} to :{int(c[2].rpartition(':')[2], 16)}, state {c[3]}, waiting to send and to be read {c[4]}")
+    out = [f"{e}\nit printed: {said(e.output)!r}\non stderr: {said(e.stderr)}", *stands(pid)]
     for n in NODES:
         if n.p.poll() is None:
             # (a query, and a change that needs the lake's lock at its leader: which of the two still go through)
@@ -183,6 +188,15 @@ def where_it_waits(pid, e):
                     answer = f"no answer: {why}"
                 out.append(f"node :{n.port}, asked {ask}: {str(answer)[:1000]}")
             out.append(f"node :{n.port}'s stderr: {read(n.log)[-1000:]}")
+            out += [f"node :{n.port}, {line}" for line in stands(n.p.pid)]  # (a write sent to it that it never answered: did it read it, and does a thread of its hold the others up?)
+    # (and the same again, as the same program: one write that was lost, or all of them? Its class is the library's, which doesn't come back here)
+    env = dict(v.split("=", 1) for v in read(f"/proc/{pid}/environ").split("\0") if "=" in v)
+    again = Popen.__base__(e.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+    try:
+        out.append(f"the same again: {said(again.communicate(timeout=20)[0])!r}, exit {again.returncode}")
+    except subprocess.TimeoutExpired:
+        again.kill()
+        out.append(f"the same again: no end in 20 s either: {said(again.communicate()[0])!r}")
     return "\n".join(out)
 
 
