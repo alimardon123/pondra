@@ -14,6 +14,7 @@
 //!
 //! `pondra.tags` (`find.rs`) shows each tag a column takes this way as `inherited`, with the column it is set on
 //! (`source`), worked out over the whole lake, so what a user sees doesn't depend on what else it may read.
+use crate::alike::Said;
 use crate::store::{table_key, Lake, TableMeta};
 use anyhow::Result;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -22,8 +23,7 @@ use datafusion::config::CatalogOptions;
 use datafusion::logical_expr::utils::grouping_set_to_exprlist;
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::prelude::SessionContext;
-use datafusion::sql::sqlparser::keywords::Keyword;
-use datafusion::sql::sqlparser::tokenizer::Token;
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -271,6 +271,9 @@ pub(crate) struct Write {
     pub excluded: Option<(String, Vec<String>)>,
 }
 
+/// Words that are values themselves, or a value's place.
+const VALUES: [&str; 7] = ["null", "default", "true", "false", "interval", "current_date", "current_timestamp"];
+
 impl Write {
     /// The columns `into` set each to its value over the rows `from` names; None where no value reads a column but the one
     /// it sets, as few writes of one row by its key do (`SET n = n + 1`, `SET total = excluded.total`, `SET at = now()`).
@@ -278,19 +281,22 @@ impl Write {
     /// table (a MERGE's INSERT: `s.email` for `email` is the source's). DEFAULT holds its value's place.
     pub fn of_values(target: &str, into: &[String], values: &[String], from: &str, mine: &[&str]) -> Option<Write> {
         let reads = |i: usize, value: &str| {
-            let Some(tokens) = crate::text::tokens(value) else { return false };
-            let words = tokens.solid_refs();
-            words.iter().enumerate().any(|(at, t)| {
-                let Token::Word(w) = t else { return false };
-                let bare = w.quote_style.is_none();
+            let words = crate::alike::words(value);
+            words.iter().enumerate().any(|(at, w)| {
+                let (w, bare) = match w {
+                    Said::Word(w) => (Cow::Borrowed(*w), true),
+                    Said::Named(w) => (Cow::Owned(crate::text::unquoted(w)), false),
+                    _ => return false,
+                };
                 // (a function's name, a column's table, a cast's type and the words that are values: none is a column)
-                let named = matches!(words.get(at + 1), Some(Token::LParen | Token::Period)) || (at > 0 && matches!(words[at - 1], Token::DoubleColon));
-                let value = bare && matches!(w.keyword, Keyword::NULL | Keyword::DEFAULT | Keyword::TRUE | Keyword::FALSE | Keyword::INTERVAL | Keyword::CURRENT_DATE | Keyword::CURRENT_TIMESTAMP);
+                let named = matches!(words.get(at + 1), Some(Said::Sign('(' | '.'))) || matches!(words[..at], [.., Said::Sign(':'), Said::Sign(':')]);
+                let value = bare && VALUES.iter().any(|v| v.eq_ignore_ascii_case(&w));
                 let of_mine = match &words[..at] {
-                    [.., Token::Word(of), Token::Period] => mine.iter().any(|m| m.eq_ignore_ascii_case(&of.value)),
+                    [.., Said::Word(of), Said::Sign('.')] => mine.iter().any(|m| m.eq_ignore_ascii_case(of)),
+                    [.., Said::Named(of), Said::Sign('.')] => mine.iter().any(|m| m.eq_ignore_ascii_case(&crate::text::unquoted(of))),
                     _ => !mine.is_empty(),
                 };
-                let own = of_mine && into.get(i).is_some_and(|c| if bare { *c == w.value.to_ascii_lowercase() } else { *c == w.value });
+                let own = of_mine && into.get(i).is_some_and(|c| if bare { *c == w.to_ascii_lowercase() } else { *c == w });
                 !named && !value && !own
             })
         };
@@ -316,21 +322,12 @@ impl Write {
     /// The queries it reads.
     fn texts(&self) -> impl Iterator<Item = &str> { std::iter::once(self.query.as_str()).chain(self.excluded.as_ref().map(|(rows, _)| rows.as_str())) }
 
-    /// What `Noted` knows it by: its words, whatever its numbers and strings, which fill no column from another, and what
-    /// its writer may read.
+    /// What `Noted` knows it by: its words, whatever its values, which fill no column from another, and however many rows of them
+    /// (`alike`); and what its writer may read.
     fn key(&self, scope: &crate::rights::Scope) -> u64 {
         let mut h = DefaultHasher::new();
         (&self.target, &self.into, self.excluded.as_ref().map(|(_, columns)| columns), scope.key()).hash(&mut h);
-        for sql in self.texts() {
-            match crate::text::tokens(sql) {
-                Some(tokens) => tokens.solid_refs().into_iter().for_each(|t| match t {
-                    Token::Number(..) => 0.hash(&mut h),
-                    Token::SingleQuotedString(_) => 1.hash(&mut h),
-                    t => t.hash(&mut h),
-                }),
-                None => sql.hash(&mut h),
-            }
-        }
+        self.texts().for_each(|sql| crate::alike::alike(&crate::alike::words(sql), false, false).hash(&mut h));
         h.finish()
     }
 

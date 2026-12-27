@@ -565,5 +565,12 @@ SELECT * FROM pself ORDER BY k
 7 f 1
 8 f 1
 
+# (its other name too, where a subquery reads the table by its own)
+query TTT rowsort
+INSERT INTO pself AS p VALUES (1, 'h', 0), (9, 'i', 3) ON CONFLICT (k) DO UPDATE SET s = excluded.s, n = p.n + (SELECT max(z.n) FROM pself AS z WHERE z.k <> p.k) WHERE p.k IN (SELECT k FROM pself) RETURNING p.*
+----
+1 h 17
+9 i 3
+
 statement ok
 DROP TABLE pself

@@ -148,7 +148,7 @@ pub fn of(sql: &str) -> Option<Returning> {
     let parts: Vec<String> = crate::text::object(&name).split('.').map(String::from).collect();
     let mut names: Vec<Vec<String>> = (0..parts.len()).map(|i| parts[i..].to_vec()).collect();
     names.extend(alias);
-    Some(Returning { write: crate::text::sql(&statement), items, names, kind, joined })
+    Some(Returning { write: crate::text::text_kept(vec![statement]), items, names, kind, joined }) // (its parse kept: `parsed`)
 }
 
 impl Returning {
