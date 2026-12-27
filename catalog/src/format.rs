@@ -93,7 +93,9 @@ use std::time::Duration;
 /// 37: a FOREIGN KEY Pondra enforces (`constraints::links_format`): a node from before says of no row it writes when it read the parent, and
 /// takes a parent's row without asking its children (`ENFORCED`).
 /// 38: a logged batch's numbers kept packed, which a node from before would read as the numbers (`PACKED`, ADR-108).
-/// 39: a UNIQUE over expressions, or for some of its table's rows (`Constraint::over`, ADR-189), which a node from before would check by
+/// 39: a database's approval (`protect::Protection::approval`, E3), which a node from before reads the protection without, and
+/// would let a project's plan through unapproved (`APPROVAL`).
+/// 40: a UNIQUE over expressions, or for some of its table's rows (`Constraint::over`, ADR-189), which a node from before would check by
 /// columns its rows haven't (`COMPUTED_KEYS`).
 pub const FORMAT: u32 = COMPUTED_KEYS;
 
@@ -292,11 +294,16 @@ pub const ENFORCED: u32 = 37;
 /// (Main's FORMAT + 1 when it rides: this one number, with tools/upgrade_check.py's PACKED and tools/forms_check.py's FIRST.)
 pub const PACKED: u32 = 38;
 
+/// The format whose lake keeps a database's approval (E3): a project's plan waits for an APPROVE holder before an apply makes
+/// it. A node from before reads the protection without it, and would let such a plan through. A lake moves to it only by
+/// `require`, when an approval is first set (`protect::set_approval`); a new lake starts at `PACKED`, as it did.
+pub const APPROVAL: u32 = 39;
+
 /// The format whose tables may hold a UNIQUE over expressions or for some of their rows (`CREATE UNIQUE INDEX … ON t (lower(email)) WHERE …`,
 /// `Constraint::over`, ADR-189). A node from before finds no column by a computed one's name and refuses each write, and drops what the UNIQUE
 /// reads when it writes the entry again. A lake moves to it only by `require`, at the first such UNIQUE (`over::format`). (Main's FORMAT + 1
 /// when it rides: renumbered with FORMAT and tools/upgrade_check.py if main moved first.)
-pub const COMPUTED_KEYS: u32 = 39;
+pub const COMPUTED_KEYS: u32 = 40;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
