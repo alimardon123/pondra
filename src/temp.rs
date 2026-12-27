@@ -788,8 +788,8 @@ pub fn register(ctx: &SessionContext, named: impl Fn(&str) -> bool, sys: bool, d
         let own = t.meta.columns().enumerate().filter(|(_, (c, _))| deleted || !t.meta.marker(c)).map(|(i, _)| i);
         let keep: Vec<usize> = own.chain(t.meta.columns().len()..t.meta.columns().len() + if sys { crate::text::NAMES.len() } else { 0 }).collect();
         let rows = t.rows.iter().map(|b| b.project(&keep)).collect::<Result<Vec<_>, _>>()?;
-        ctx.deregister_table(name.as_str())?;
-        ctx.register_table(name.as_str(), Arc::new(MemTable::try_new(Arc::new(t.schema()?.project(&keep)?), vec![rows])?))?;
+        ctx.deregister_table(TableReference::bare(name.as_str()))?; // (as it is spelled: a text would be folded)
+        ctx.register_table(TableReference::bare(name.as_str()), Arc::new(MemTable::try_new(Arc::new(t.schema()?.project(&keep)?), vec![rows])?))?;
     }
     Ok(())
 }
@@ -807,8 +807,8 @@ pub fn register_as(ctx: &SessionContext, name: &str, as_name: &str) -> Result<()
     let Some(t) = x.tables.get(own) else { return Ok(()) };
     let keep: Vec<usize> = (0..t.meta.columns().len() + crate::text::NAMES.len()).collect();
     let rows = t.rows.iter().map(|b| b.project(&keep)).collect::<Result<Vec<_>, _>>()?;
-    ctx.deregister_table(as_name)?;
-    ctx.register_table(as_name, Arc::new(MemTable::try_new(Arc::new(t.schema()?.project(&keep)?), vec![rows])?))?;
+    ctx.deregister_table(TableReference::bare(as_name))?;
+    ctx.register_table(TableReference::bare(as_name), Arc::new(MemTable::try_new(Arc::new(t.schema()?.project(&keep)?), vec![rows])?))?;
     Ok(())
 }
 
@@ -827,9 +827,26 @@ pub fn views(sql: &str) -> Vec<(String, String)> {
     }
 }
 
+/// The name by which `stmt` changes the definition of one of the session's own (or loads files into it), which the name says before
+/// the lake's.
+fn altered(stmt: &Stmt) -> Option<&str> {
+    let name = match stmt {
+        Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, ..) | Stmt::AddFilled(t, ..) | Stmt::Retype(t, ..) | Stmt::CopyInto(t, ..) => t,
+        Stmt::Ddl(d) => d.iter().find_map(|d| match d {
+            Ddl::AlterColumn { table: t, .. } | Ddl::Constraint { table: t, .. } | Ddl::RenameTable { name: t, .. } | Ddl::Swap { name: t, .. } | Ddl::GiveOut { name: t, .. } => Some(t),
+            _ => None,
+        })?,
+        _ => return None,
+    };
+    Some(bare(name)).filter(|n| holds(n))
+}
+
 /// A statement about the session's temporary tables or views, carried out here (None: not one).
 pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Principal) -> Result<Option<Value>> {
     let session = current();
+    if let Some(t) = altered(stmt) {
+        bail!(crate::codes::coded("0A000", format!("{t} is a temporary table or view here, and ALTER and COPY INTO don't take one yet: make it again (CREATE OR REPLACE TEMP TABLE {t} AS SELECT …), or say public.{t} for the lake's")));
+    }
     match stmt {
         Stmt::Create(c) if c.temporary => {
             return Ok(Some(create(app, &session.context(NO_SESSION)?, c, files, &by.scope).await?));
