@@ -6,9 +6,9 @@
 //! its own ORDER BY, which is a constant there and no position (`string_agg(name, ',' ORDER BY 1)` was in the order of the
 //! table's first column). And a cast to `VARCHAR(n)` or `CHAR(n)`, which cuts its text to `n` characters, and one to a
 //! `TIMESTAMP(p)` or a `TIME(p)`, which rounds its moment to `p` digits past the second. And a DISTINCT ON by an item's place
-//! (`distinct_by_places`).
+//! (`distinct_by_places`). A join that says no condition is refused (`joined`).
 use anyhow::Result;
-use datafusion::sql::sqlparser::ast::{DataType, Distinct, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident, ObjectName, OrderBy, OrderByExpr, OrderByKind, Query, Select, SelectItem, SetExpr, Statement, TimezoneInfo, TypedString, UnaryOperator, Value, ValueWithSpan, Visitor, VisitorMut};
+use datafusion::sql::sqlparser::ast::{ArrayElemTypeDef, DataType, Distinct, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, ObjectName, OrderBy, OrderByExpr, OrderByKind, Query, Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, TimezoneInfo, TypedString, UnaryOperator, Value, ValueWithSpan, Visitor, VisitorMut};
 use regex::Regex;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
@@ -18,7 +18,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
     crate::passes::Pass {
         name: "meant.forms",
         order: 32,
-        words: vec!["array", "row", "group", "order", "distinct", "every", "varchar", "nvarchar", "char", "character", "timestamp", "timestamptz", "timestamp_s", "timestamp_ms", "time", "generate_series"],
+        words: vec!["array", "row", "group", "order", "distinct", "every", "varchar", "nvarchar", "char", "character", "timestamp", "timestamptz", "timestamp_s", "timestamp_ms", "time", "generate_series", "join"],
         // (a row compared, with a row or a query on the other side, and one that `IS NULL`)
         marks: vec![&[")", "="], &[")", "<"], &[")", ">"], &[")", "!"], &[")", "is"], &[")", "in"], &[")", "not"], &[")", "between"]],
         literals: false,
@@ -46,6 +46,7 @@ fn wants(sql: &str) -> bool {
             r"|\bevery\s*\(",
             r"|\bgenerate_series\s*\(",
             r"|\bdistinct\s+on\s*\(",
+            r"|\bjoin\b",
             r"|(?:\bas|::)\s*(?:n?varchar|char(?:acter)?(?:\s+varying)?)\s*\(",
             &format!(r"|\border\s+by\b(?:{no_paren}*,)?\s*\d+(?:\s+(?:asc|desc)\b)?(?:\s+nulls\s+\w+)?\s*(?:,(?:{no_paren}|\({no_paren}*\))*)?\)"),
             &format!(r"|(?:\bgroup\s+by\b|\(){any}\border\s+by\b(?:{any},)?\s*{place}"),
@@ -118,8 +119,15 @@ impl VisitorMut for Placed {
         ControlFlow::Continue(())
     }
 
+    fn pre_visit_table_factor(&mut self, f: &mut TableFactor) -> ControlFlow<anyhow::Error> {
+        match f {
+            TableFactor::NestedJoin { table_with_joins: t, .. } => joined(t).map_or_else(ControlFlow::Break, ControlFlow::Continue),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
     fn post_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
-        distinct_by_places(s).map_or_else(ControlFlow::Break, |changed| {
+        s.from.iter().try_for_each(joined).and_then(|_| distinct_by_places(s)).map_or_else(ControlFlow::Break, |changed| {
             self.0 |= changed;
             ControlFlow::Continue(())
         })
@@ -158,19 +166,55 @@ impl VisitorMut for Placed {
     }
 }
 
+/// Refuses a join that says neither ON nor USING: DataFusion gives each row beside each, so a condition left out was no error, and
+/// neither Postgres nor DuckDB takes one. What the right side makes of each row (`JOIN unnest(t.l) AS u(x)`) needs none. And
+/// ClickHouse's `a ANY JOIN b`, which was read as a table `a` called `any`, joined as if the word weren't there.
+fn joined(t: &TableWithJoins) -> Result<()> {
+    let mut left = &t.relation;
+    for Join { relation, join_operator, .. } in &t.joins {
+        if let TableFactor::Table { alias: Some(TableAlias { explicit: false, name, .. }), .. } | TableFactor::Derived { alias: Some(TableAlias { explicit: false, name, .. }), .. } = left {
+            if name.quote_style.is_none() && ["any", "all"].iter().any(|w| name.value.eq_ignore_ascii_case(w)) {
+                let word = name.value.to_uppercase();
+                anyhow::bail!(crate::codes::coded("42601", format!("{word} JOIN is ClickHouse's: for one match a row use a subquery with DISTINCT ON, or write AS \"{}\" where it is the table's name", name.value)));
+            }
+        }
+        let each = matches!(relation, TableFactor::UNNEST { .. } | TableFactor::Function { .. } | TableFactor::TableFunction { .. } | TableFactor::Table { args: Some(_), .. } | TableFactor::Derived { lateral: true, .. });
+        if let (JoinOperator::Join(JoinConstraint::None) | JoinOperator::Inner(JoinConstraint::None), false) = (join_operator, each) {
+            let of = crate::text::print(relation);
+            anyhow::bail!(crate::codes::coded("42601", format!("JOIN {of} says no condition: write ON … or USING (…) after it, or CROSS JOIN {of} for each row beside each")));
+        }
+        left = relation;
+    }
+    Ok(())
+}
+
 /// `x::VARCHAR(3)` as `left(x::VARCHAR, 3)`: Postgres cuts a text a cast gives to the type's length (DuckDB and DataFusion take
-/// the length and drop it). A literal is cut where it stands. A `CHAR(n)` is cut and gets no blanks after it.
+/// the length and drop it). A literal is cut where it stands. A `CHAR(n)` is cut and gets no blanks after it. A list's texts
+/// are cut too, each: `l::VARCHAR(3)[]`.
 fn cut(e: &mut Expr) -> Result<bool> {
     let Expr::Cast { data_type, expr, .. } = &mut *e else { return Ok(false) };
-    let Some(n) = crate::text::length_of(data_type)? else { return Ok(false) };
-    *data_type = DataType::Varchar(None);
-    if let Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) = expr.as_mut() {
+    let listed = matches!(data_type, DataType::Array(_));
+    let of = innermost(data_type);
+    let Some(n) = crate::text::length_of(of)? else { return Ok(false) };
+    *of = DataType::Varchar(None);
+    if let (false, Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. })) = (listed, expr.as_mut()) {
         *s = s.chars().take(n as usize).collect();
         return Ok(true);
     }
     let text = std::mem::replace(e, Expr::value(Value::Null));
-    *e = crate::text::function("left", vec![text, Expr::value(Value::Number(n.to_string(), false))]);
+    *e = crate::text::function(if listed { ITEMS_CUT } else { "left" }, vec![text, Expr::value(Value::Number(n.to_string(), false))]);
     Ok(true)
+}
+
+/// The function a list's texts are cut by (`pg_text::items_cut`).
+const ITEMS_CUT: &str = "pondra_items_cut";
+
+/// The type of a list type's items, a list of lists' too; any other is itself.
+fn innermost(mut t: &mut DataType) -> &mut DataType {
+    while let DataType::Array(ArrayElemTypeDef::SquareBracket(item, _) | ArrayElemTypeDef::AngleBracket(item) | ArrayElemTypeDef::Parenthesis(item)) = t {
+        t = item;
+    }
+    t
 }
 
 /// The function a moment is rounded by (`interval_math::in_places`).
@@ -178,12 +222,15 @@ pub(crate) const ROUNDED: &str = "pondra_in_places";
 
 /// `x::TIMESTAMP(1)`, or a TIMESTAMPTZ's, as x's moment rounded to that many digits, as Postgres rounds it: DataFusion cuts what
 /// is past them, and has no type of 1, 2, 4 or 5, nor a TIME(p). One it has a
-/// type for stays of that type. Whether `e` was one, not written so before.
+/// type for stays of that type. Each of a list's moments is rounded too: `l::TIMESTAMP(0)[]`. Whether `e` was one, not written so
+/// before.
 fn rounded(e: &mut Expr) -> bool {
+    let (Expr::Cast { data_type, .. } | Expr::TypedString(TypedString { data_type, .. })) = &mut *e else { return false };
+    let listed = matches!(data_type, DataType::Array(_));
+    let to = short(innermost(data_type));
     let to = match &*e {
-        Expr::Cast { expr, data_type, .. } => short(data_type).filter(|to| !rounded_so(expr, to)),
-        Expr::TypedString(TypedString { data_type, .. }) => short(data_type),
-        _ => None,
+        Expr::Cast { expr, .. } => to.filter(|to| listed || !rounded_so(expr, to)),
+        _ => to,
     };
     let (places, plain) = match &to {
         Some(DataType::Timestamp(Some(places), zone)) => (*places, DataType::Timestamp(Some(6), zone.clone())),
@@ -192,10 +239,10 @@ fn rounded(e: &mut Expr) -> bool {
     };
     let mut moment = std::mem::replace(e, Expr::value(Value::Null));
     if let Expr::Cast { data_type, .. } | Expr::TypedString(TypedString { data_type, .. }) = &mut moment {
-        *data_type = plain;
+        *innermost(data_type) = plain;
     }
     *e = crate::text::function(ROUNDED, vec![moment, Expr::value(Value::Number(places.to_string(), false))]);
-    if let Some(to) = to.filter(typed) {
+    if let Some(to) = to.filter(|to| !listed && typed(to)) {
         *e = crate::text::cast(std::mem::replace(e, Expr::value(Value::Null)), to);
     }
     true
@@ -209,7 +256,7 @@ pub(crate) fn cast_of(f: &Function) -> Option<Expr> {
     let Value::Number(places, _) = &places.value else { return None };
     let mut moment = moment.clone();
     let (Expr::Cast { data_type, .. } | Expr::TypedString(TypedString { data_type, .. })) = &mut moment else { return None };
-    let (DataType::Timestamp(held, _) | DataType::Time(held, _)) = data_type else { return None };
+    let (DataType::Timestamp(held, _) | DataType::Time(held, _)) = innermost(data_type) else { return None };
     *held = Some(places.parse().ok()?);
     Some(moment)
 }
@@ -488,6 +535,23 @@ mod tests {
     }
 
     #[test]
+    fn a_join_that_says_no_condition_is_refused() {
+        let read = |sql: &str| {
+            let mut stmts = crate::parsed::generic(sql).expect("parses");
+            assert!(wants(sql), "{sql}");
+            rewrite(&mut stmts[0]).map_err(|e| (crate::codes::of(&e), e.to_string()))
+        };
+        for sql in ["SELECT * FROM a JOIN b", "SELECT * FROM a INNER JOIN b JOIN c ON b.x = c.x", "SELECT * FROM (a JOIN b) CROSS JOIN c", "SELECT x IN (SELECT 1 FROM a JOIN (SELECT 1) AS s) FROM c"] {
+            let (code, words) = read(sql).unwrap_err();
+            assert!(code == "42601" && words.contains("CROSS JOIN"), "{sql}: {code} {words}");
+        }
+        assert!(read("SELECT * FROM a ANY INNER JOIN b ON x = y").unwrap_err().1.starts_with("ANY JOIN is ClickHouse's"));
+        for sql in ["SELECT * FROM a JOIN b ON true", "SELECT * FROM a JOIN b USING (x)", "SELECT * FROM a NATURAL JOIN b", "SELECT * FROM a CROSS JOIN b", "SELECT * FROM a JOIN unnest(a.l) AS u(x)", "SELECT * FROM a AS any JOIN b ON true"] {
+            assert_eq!(read(sql), Ok(false), "{sql}");
+        }
+    }
+
+    #[test]
     fn a_cast_cuts_its_text_to_its_length() {
         let read = |sql: &str| {
             let mut stmts = crate::parsed::generic(sql).expect("parses");
@@ -497,10 +561,12 @@ mod tests {
             ("SELECT t.X::varchar(3), CAST(1 + 2 AS CHAR(1)) FROM t", "SELECT left(t.X::VARCHAR, 3) AS \"x\", left(CAST(1 + 2 AS VARCHAR), 1) AS \"CAST(1 + 2 AS CHAR(1))\" FROM t"),
             ("SELECT x FROM t WHERE x = 'aébc'::character varying(2)", "SELECT x FROM t WHERE x = 'aé'::VARCHAR"),
             ("CREATE TABLE u AS SELECT TRY_CAST(a AS NVARCHAR(5)) AS a FROM t", "CREATE TABLE u AS SELECT left(TRY_CAST(a AS VARCHAR), 5) AS a FROM t"),
+            ("SELECT x::varchar(3)[] FROM t", "SELECT pondra_items_cut(x::VARCHAR[], 3) AS \"x\" FROM t"),
+            ("SELECT CAST(x AS CHAR(2)[][]) AS x FROM t", "SELECT pondra_items_cut(CAST(x AS VARCHAR[][]), 2) AS x FROM t"),
         ] {
             assert_eq!(read(sql).unwrap().as_deref(), Some(want), "{sql}");
         }
-        for sql in ["SELECT x::varchar, y::char, z::varchar(3)[] FROM t", "CREATE TABLE t (a VARCHAR(3), b CHAR(2))"] {
+        for sql in ["SELECT x::varchar, y::char, z::varchar[] FROM t", "CREATE TABLE t (a VARCHAR(3), b CHAR(2))"] {
             assert_eq!(read(sql).unwrap(), None, "{sql}");
         }
         let refused = read("SELECT x::varchar(0) FROM t").unwrap_err();
@@ -515,6 +581,7 @@ mod tests {
         };
         for (sql, want) in [
             ("SELECT t.x::timestamp(0) FROM t", "SELECT CAST(pondra_in_places(t.x::TIMESTAMP(6), 0) AS TIMESTAMP(0)) AS \"x\" FROM t"),
+            ("SELECT x::timestamp(0)[] AS a, y::time(2)[] AS b FROM t", "SELECT pondra_in_places(x::TIMESTAMP(6)[], 0) AS a, pondra_in_places(y::TIME[], 2) AS b FROM t"),
             ("SELECT TRY_CAST(x AS TIMESTAMP(1)) AS a FROM t", "SELECT pondra_in_places(TRY_CAST(x AS TIMESTAMP(6)), 1) AS a FROM t"),
             ("SELECT y FROM t WHERE y = timestamp(3) '2024-01-01 10:11:12.0005'", "SELECT y FROM t WHERE y = CAST(pondra_in_places(TIMESTAMP(6) '2024-01-01 10:11:12.0005', 3) AS TIMESTAMP(3))"),
             ("SELECT x::timestamp(1)::timestamp(0) AS a FROM t", "SELECT CAST(pondra_in_places(pondra_in_places(x::TIMESTAMP(6), 1)::TIMESTAMP(6), 0) AS TIMESTAMP(0)) AS a FROM t"),

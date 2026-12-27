@@ -765,6 +765,7 @@ mod passes {
                 (Phase::Parse, "view_clauses.read"), // (first: the other hooks then read in a statement the parser takes)
                 (Phase::Parse, "friendly.from_first"),
                 (Phase::Parse, "friendly.asof"),
+                (Phase::Parse, "friendly.last_ons"),
                 (Phase::Parse, "friendly.sample"),
                 (Phase::Parse, "friendly.locks"),
                 (Phase::Parse, "past_names.at"),

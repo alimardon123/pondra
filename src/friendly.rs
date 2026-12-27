@@ -42,6 +42,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
+mod last_ons;
 mod pivots;
 
 fn expr(sql: &str) -> Result<Expr> { Ok(crate::parsed::expression(sql)?) }
@@ -229,6 +230,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 hook: Hook::Prefix(trim_from),
             }),
         },
+        last_ons::pass(),
         pivots::pass(),
         Pass {
             name: "friendly.power",

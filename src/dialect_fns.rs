@@ -132,7 +132,7 @@ const fn ours(name: &'static str, says: &'static str) -> RefusedName {
 /// reads this list, so a name `call` takes is never missed by the look that decides whether it runs (12-07 audit M8).
 /// `every_name_call_takes_is_listed` checks the two agree.
 pub const NAMES: &[&str] = &[
-    "iff", "iif", "lcase", "ucase", "mid", "locate", "replicate", "square", "truncate", "newid", "generate_uuid",
+    "iff", "iif", "lcase", "ucase", "mid", "locate", "position", "replicate", "square", "truncate", "newid", "generate_uuid",
     "uuid_string", "startswith", "endswith", "rlike", "editdistance", "editdist3", "to_varchar", "div0", "dayname",
     "n_unique", "weighted_avg", "wavg", "xor", "zeroifnull", "dayofweek", "weekday", "array_intersect", "dayofyear",
     "days_in_month", "make_timestamptz", "current_localtime", "localtime", "get_current_time", "current_localtimestamp", "localtimestamp",
@@ -224,6 +224,9 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             format!("CASE WHEN {null} THEN NULL WHEN {p} > 0 THEN {} WHEN -({p}) <= char_length({s}) AND {p} < 0 THEN {} ELSE '' END", take(p.to_string()), take(format!("char_length({s}) + ({p}) + 1")))
         }
         ("locate", 2) => format!("strpos({}, {})", t[1], t[0]),
+        // (`position(x IN s)` is one of SQL's own forms. With a comma Spark's looks for its first argument and ClickHouse's for its second,
+        // so neither Postgres nor DuckDB reads it, and DataFusion's strpos found `position('b', 'abcb')` nowhere)
+        ("position", 2) => return Err(crate::codes::coded("42601", format!("position takes IN, not a comma: write position({} IN {}), or strpos(text, what)", t[0], t[1]))),
         ("replicate", 2) => format!("repeat({}, {})", t[0], t[1]),
         ("square", 1) => format!("power({}, 2)", t[0]),
         ("truncate", 2) => format!("trunc({}, {})", t[0], t[1]),

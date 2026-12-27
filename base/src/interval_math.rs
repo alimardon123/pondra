@@ -239,10 +239,11 @@ fn step_of(unit: &TimeUnit, places: u32) -> i64 { per_second(unit) / 10_i64.satu
 /// Timestamps rounded to `places` digits past the second, of the type they were, as Postgres rounds one into a TIMESTAMP(p):
 /// to the nearest, a half away from its first day, 2000-01-01. (Arrow's cast cuts the digits, toward 1970.) A TIME (Time64,
 /// microseconds or nanoseconds) rounds half up, as Postgres does; what would be 24:00:00 stays the last moment of its
-/// places, since Arrow has no 24:00:00 (a TIME of 23:59:59.6 at 0 places is 23:59:59).
+/// places, since Arrow has no 24:00:00 (a TIME of 23:59:59.6 at 0 places is 23:59:59). A list's moments are rounded each.
 pub fn in_places(a: &ArrayRef, places: u32) -> Result<ArrayRef> {
     let unit = match a.data_type() {
         DataType::Timestamp(unit, _) | DataType::Time64(unit) => *unit,
+        DataType::List(_) | DataType::LargeList(_) => return crate::nested::rebuilt(a, a.data_type(), &|items, _| in_places(items, places)),
         t => return plan_err!("a timestamp or a time is needed, not {t}"),
     };
     let step = step_of(&unit, places);

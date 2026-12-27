@@ -95,6 +95,10 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(function("array_lower", pure(2), |_| DataType::Int32, |a, n| bound(a, n, "array_lower")));
     ctx.register_udf(function("array_upper", pure(2), |_| DataType::Int32, |a, n| bound(a, n, "array_upper")));
     ctx.register_udf(format_udf());
+    ctx.register_udf(function("pondra_items_cut", pure(2), |t| t[0].clone(), |a, _| match columnar::int_arg(&a[1])?.first() {
+        Some(Some(n)) => items_cut(&a[0], usize::try_from(*n).unwrap_or(0)),
+        _ => Ok(a[0].clone()), // (no rows)
+    }));
     // (width_bucket takes four numbers, or an operand and an array of thresholds: one name, so one function, by its count)
     let two_or_four = Signature::one_of(vec![TypeSignature::Any(2), TypeSignature::Any(4)], Volatility::Immutable);
     let numbers = Arc::new(function("width_bucket", two_or_four, |_| DataType::Int32, |a, n| match a.len() {
@@ -262,6 +266,17 @@ fn list_at(a: &ArrayRef, i: usize) -> Option<ArrayRef> {
 
 /// `format`, as Postgres writes a value's text: `format('%s', true)` is `t`. `casts::joined` reads a boolean of `concat` with it.
 pub(crate) fn format_udf() -> ScalarUDF { function("format", Signature::variadic_any(Volatility::Immutable), |_| DataType::Utf8, format) }
+
+/// Each text of a list cut to its first `n` characters, a list of lists' too, as a cast to `VARCHAR(n)[]` cuts them (`meant::cut`).
+fn items_cut(a: &ArrayRef, n: usize) -> Result<ArrayRef> {
+    if matches!(a.data_type(), DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..)) {
+        return pondra_base::nested::rebuilt(a, a.data_type(), &|items, _| items_cut(items, n));
+    }
+    let texts = cast(a, &DataType::Utf8)?;
+    let cut = |s: &str| s.char_indices().nth(n).map_or(s.len(), |(at, _)| at);
+    let texts = texts.as_string::<i32>().iter().map(|v| v.map(|s| &s[..cut(s)])).collect::<datafusion::arrow::array::StringArray>();
+    Ok(cast(&texts, a.data_type())?)
+}
 
 /// `format('%s.%I', a, b)`: each argument as Postgres writes it as text.
 fn format(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
