@@ -67,6 +67,7 @@ pub mod ext_names;
 mod file_shape;
 mod file_types;
 mod file_numbers;
+mod json_guess;
 mod json_lines;
 use pondra_base::ext_spec;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its entries are the lake's extensions')

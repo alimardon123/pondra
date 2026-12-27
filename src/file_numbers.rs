@@ -442,7 +442,10 @@ async fn first_objects(store: &Arc<dyn ObjectStore>, object: &ObjectMeta, compre
         }
         head.extend_from_slice(&piece);
     }
-    Ok(infer_json_schema(head.as_slice(), Some(most))?)
+    match crate::json_guess::guess(&head, most) {
+        Some(guess) => Ok(guess),
+        None => Ok(infer_json_schema(head.as_slice(), Some(most))?),
+    }
 }
 
 /// A key no column has, which the strict reader refuses (`column 'k' missing from schema`, with `whilst decoding field 'o': `
