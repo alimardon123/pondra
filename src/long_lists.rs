@@ -102,7 +102,7 @@ impl VisitorMut for Values {
     }
 
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-        // (in brackets where an expression stands, `x IN ((VALUES (1), (2)))`, sqlparser reads its first row as a call and the others beside it)
+        // (in brackets where an expression stands, `x = ANY ((VALUES (1), (2)))`, sqlparser reads its first row as a call and the others beside it)
         let rows = match &*e {
             Expr::Tuple(rows) if rows.first().is_some_and(one_row) => crate::text::print(&*e),
             e if one_row(e) => format!("({})", crate::text::print(e)),
@@ -115,23 +115,16 @@ impl VisitorMut for Values {
     }
 
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-        match e {
-            Expr::InSubquery { subquery: q, .. } | Expr::Subquery(q) if matches!(*q.body, ast::SetExpr::Values(_)) => {
-                let values = std::mem::replace(&mut **q, crate::text::query_of(crate::text::select_of(vec![], vec![], None)));
-                **q = crate::text::rows_of(values);
+        if let Expr::InSubquery { subquery: q, .. } | Expr::Subquery(q) = e {
+            // (`x IN ((VALUES (1), (2)))`: a query in brackets is one whose body is that query)
+            let mut q = &mut **q;
+            while let ast::SetExpr::Query(inner) = &mut *q.body {
+                q = inner;
             }
-            // (a list of one subquery is that subquery, as Postgres reads its brackets)
-            Expr::InList { expr, list, negated } if list.len() == 1 => {
-                let mut one = &mut list[0];
-                while let Expr::Nested(inner) = one {
-                    one = inner;
-                }
-                if let Expr::Subquery(q) = one {
-                    let nothing = || Box::new(Expr::value(ast::Value::Null));
-                    *e = Expr::InSubquery { expr: std::mem::replace(expr, nothing()), subquery: q.clone(), negated: *negated };
-                }
+            if matches!(*q.body, ast::SetExpr::Values(_)) {
+                let values = std::mem::replace(q, crate::text::query_of(crate::text::select_of(vec![], vec![], None)));
+                *q = crate::text::rows_of(values);
             }
-            _ => {}
         }
         ControlFlow::Continue(())
     }
@@ -428,6 +421,17 @@ mod tests {
         let mut q = crate::parsed::query(&format!("VALUES {}", rows.join(", "))).expect(row);
         of_rows(&mut q.body);
         crate::text::print(&*q)
+    }
+
+    /// In brackets of its own too, which sqlparser reads as a query whose body is one, or as a tuple.
+    #[test]
+    fn a_values_that_is_compared_with_is_a_select_of_it() {
+        for with in ["IN (VALUES (1), (2))", "NOT IN ((VALUES (1), (2)))", "IN (((VALUES (1))))", "= (VALUES (1))", "= ANY (VALUES (1), (2))", "= ANY ((VALUES (1), (2)))", "= ANY (VALUES (1))"] {
+            let mut stmt = crate::parsed::read(&format!("SELECT a FROM t WHERE a {with}")).expect(with).remove(0);
+            made(&mut stmt);
+            let text = crate::text::print(&stmt);
+            assert_eq!((text.matches("VALUES").count(), text.matches("FROM (VALUES").count()), (1, 1), "{with}: {text}");
+        }
     }
 
     #[test]
