@@ -18063,7 +18063,11 @@ mod tests {
             let order = append("o", batch(vec![("id", Arc::new(Int64Array::from(vec![2]))), ("region", Arc::new(StringArray::from(vec!["b"])))]));
             let at = 1_767_225_640_000_000i64; // (2026-01-01 00:00:40)
             let paid = append("p", batch(vec![("id", Arc::new(Int64Array::from(vec![1]))), ("paid", Arc::new(Int64Array::from(vec![5]))), ("ts", Arc::new(TimestampMicrosecondArray::from(vec![at])))]));
-            let packs = async |a: &Append| crate::views::LOCKED.scope(true, crate::log::pack(&lake, std::slice::from_ref(a))).await.unwrap();
+            let packs = async |a: &Append| {
+                let mut f = crate::views::LOCKED.scope(true, crate::log::pack(&lake, std::slice::from_ref(a))).await.unwrap();
+                f.checked = a.table == "o"; // (a table that a view joins takes rows under the lake's lock alone)
+                f
+            };
             let early = [packs(&order).await, packs(&paid).await];
             assert!(early.iter().all(|f| f.parts.iter().any(|p| p.table == "w$open" && p.rows > 0)), "their groups' rows are packed with them");
             run("INSERT INTO o VALUES (3, 'c')").await; // (in the window: before its cut)
