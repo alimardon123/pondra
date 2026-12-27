@@ -143,7 +143,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    beside it: they were changed under their own rows' locks and say so (`Part::locked`), so the log sends no `COMMIT` back for them. The
    leader believes that only of an owner it has as appending to the table now (`locks::lands`), not of one that an earlier leader let
    in. `cargo test --lib a_commit_that_holds_its_rows_locks`.
-674. **Rows changed under row locks go into the log only while their leader has those locks, which then last until the commit is in**
+675. **Rows changed under row locks go into the log only while their leader has those locks, which then last until the commit is in**
    (`log::Landing`, `locks::lands`, `locks::landed`), however long the bucket takes: one that gave them to the next writer meanwhile had
    it read the row as it was before, and write over this one. Rows whose locks ran out on their way, or came from a leader before this
    one, are sent back as met (`Ack::met`) and worked out again; their mark stays, so a job is still done once.

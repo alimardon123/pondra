@@ -1452,7 +1452,7 @@ mod log {
         done(lake, dir).await
     }
 
-    /// Rows changed under row locks go in only while their leader has those locks (`Landing::orders`, invariant 674): not where their lease ran
+    /// Rows changed under row locks go in only while their leader has those locks (`Landing::orders`, invariant 675): not where their lease ran
     /// out on the way, nor where a leader before this one gave them. Such rows are met, and their mark stays: worked out again, they go in.
     #[tokio::test]
     async fn rows_whose_locks_ran_out_on_their_way_are_not_written() -> Result<()> {
