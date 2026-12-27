@@ -32,7 +32,7 @@ fn is_list(t: &DataType) -> bool { matches!(t, DataType::List(_) | DataType::Lar
 /// Whether Arrow's cast of a `from` to a `to` reads another value than Postgres's and DuckDB's do.
 fn misread(from: &DataType, to: &DataType) -> bool {
     match is_text(from) {
-        true => spelling(to).is_some() || is_bytes(to) || is_list(to) || own(to).is_some() || to.is_integer() || to.is_decimal(),
+        true => spelling(to).is_some() || is_bytes(to) || is_list(to) || own(to).is_some() || to.is_numeric(),
         false => to.is_integer() && fractional(from) || crate::narrowed::misses(from, to) || is_text(to) && crate::casts::own_text(from),
     }
 }
@@ -328,6 +328,8 @@ mod tests {
         let spans = spans.as_primitive::<IntervalMonthDayNanoType>();
         assert_eq!((spans.value(0).months, spans.value(0).nanoseconds, spans.value(1).days), (0, 5_000_000_000, 1));
         assert_eq!(code(of(&[Some("no list")], DataType::Int32, false).unwrap_err()), "22P02");
+        assert_eq!(code(of(&[Some("{1,1e400}")], DataType::Float64, false).unwrap_err()), "22003", "past a DOUBLE's range inside a list too");
+        assert_eq!(of(&[Some("{1.5,NaN,Infinity}")], DataType::Float32, false).unwrap().as_list::<i32>().value(0).as_primitive::<datafusion::arrow::datatypes::Float32Type>().value(2), f32::INFINITY);
         let tried = of(&[Some("no list"), Some("[1, x]")], DataType::Int32, true).unwrap();
         let tried = tried.as_list::<i32>();
         assert!(tried.is_null(0));
