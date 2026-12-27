@@ -394,7 +394,7 @@ fn aggregate(f: &Function) -> bool {
 }
 
 /// Whether `e` holds a call `is` says yes to, outside its subqueries.
-fn holds(e: &Expr, is: &dyn Fn(&Function) -> bool) -> bool {
+pub(crate) fn holds(e: &Expr, is: &dyn Fn(&Function) -> bool) -> bool {
     struct Calls<'a>(&'a dyn Fn(&Function) -> bool, usize);
     impl Visitor for Calls<'_> {
         type Break = ();

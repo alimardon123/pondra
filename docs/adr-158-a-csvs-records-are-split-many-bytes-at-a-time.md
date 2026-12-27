@@ -58,9 +58,16 @@ Then points 6 and 7, of the same program with and without them (another hour of 
 | The second file into a table | 157 (436) | 138 (434) |
 | A table AS a window over two groups of the first | 380 | 290 |
 
-And point 9, the first file compressed (gzip, 37 MB; zstd) and with a line end in a value:
+And point 9, the first file compressed (gzip, zstd) and with a line end in a value (the middle of two rounds, on the machine alone):
 
-@@PIECES@@
+| | Before | Now | DuckDB 2.0 |
+|---|---|---|---|
+| gzip: `count(*)` | 495 ms | 411 | 879 |
+| gzip: an aggregate of each column | 750 | 442 | 968 |
+| zstd: `count(*)` | 318 | 199 | 450 |
+| zstd: an aggregate of each column | 590 | 240 | 532 |
+| A line end in a value: `count(*)` | 215 | 75 | 153 |
+| A line end in a value: an aggregate of each column | 468 | 130 | 244 |
 
 The reader alone, on one core: the first file's typed records 440 → 250 ms, the second's 365 → 185, long texts 93 → 52, every
 field quoted 130 → 95, a doubled quote in each record 64 → 52.

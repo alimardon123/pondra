@@ -80,7 +80,7 @@ pub(crate) async fn run_in(plans: &Kept, lake: &Lake, source: &str, (s, rows): (
     }
     // (planned as the node's own work: a view's, a task's or a feed's rows, which read what its definition reads, whoever
     // wrote them; and a plan kept here is taken by every run, so it is one scope's)
-    let ctx = crate::query::session_for(lake, sql, source, None, &crate::auth::Principal::node().scope).await?;
+    let ctx = crate::query::session_for(lake, sql, source, None, &crate::auth::Principal::node().scope.upkeep()).await?;
     let alone = registered_none(&ctx);
     let table: Arc<dyn TableProvider> = match alone {
         true => {

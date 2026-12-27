@@ -17,7 +17,7 @@ code of a node's own failing disk (`58030`), which another node may not have. Wh
 
 1. **Whether the machine has keys is found out before a bucket's store is made** (`own_keys.rs`): its environment names some, or its own service gives a
    role's within a second, asked twice at most. A machine with neither reads buckets unsigned. A public one answers, any other refuses at once.
-2. **Both answers stay true.** The environment is read at each statement, so a notebook that sets its keys after a refusal needs no new connection. The
+2. **Both answers stay true.** The environment is read at each statement (in a library, as the host's thread took it before that statement: ADR-182), so a notebook that sets its keys after a refusal needs no new connection. The
    machine's service is asked once; where it gave no role, again beside the reads when that is over a minute old, so a role that comes late is used.
 3. **A bucket whose region nobody said is asked for it** (one request, kept): by no secret, no environment and no endpoint.
 4. **The first start of a node that fails is said at once in every form**, with no retry. A node that has served goes on being started again. What the retries

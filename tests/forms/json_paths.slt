@@ -1,0 +1,365 @@
+# JSON paths: every function that takes one reads the same (a pointer, $.a.b[0], $.a[#-1], a bare key, a list of paths). DuckDB 2.0's answers, but that json_value gives a text as it is (Postgres 17's), a number as it was written, and for the refusals below.
+query T
+SELECT (json_keys('[1]'))::VARCHAR
+----
+[]
+
+query T
+SELECT (json_keys('5'))::VARCHAR
+----
+[]
+
+query T
+SELECT (json_keys('null'))::VARCHAR
+----
+[]
+
+query T
+SELECT (json_keys(NULL))::VARCHAR
+----
+NULL
+
+query T
+SELECT (json_keys('{"a":1}', '$.b'))::VARCHAR
+----
+NULL
+
+query T
+SELECT (json_keys('{"a":1}', '$.a'))::VARCHAR
+----
+[]
+
+query T
+SELECT (json_keys('{"a":{"b":1,"c":2}}', '$.a'))::VARCHAR
+----
+[b, c]
+
+query T
+SELECT (json_keys('{"a":{"b":1,"c":2}}', 'a'))::VARCHAR
+----
+[b, c]
+
+query T
+SELECT (json_keys('{"a":{"b":1,"c":2}}', '/a'))::VARCHAR
+----
+[b, c]
+
+query T
+SELECT (json_keys('{"a":[{"b":1,"c":2}]}', '$.a[0]'))::VARCHAR
+----
+[b, c]
+
+query T
+SELECT (json_keys('{"a":[{"b":1,"c":2}]}', '/a/0'))::VARCHAR
+----
+[b, c]
+
+query T
+SELECT (json_type('{"a":{"b":1,"c":2}}', '/a'))::VARCHAR
+----
+OBJECT
+
+query T
+SELECT (json_exists('{"a":{"b":1,"c":2}}', '/a'))::VARCHAR
+----
+true
+
+query T
+SELECT (json_exists('{"a":{"b":1,"c":2}}', '/a/b'))::VARCHAR
+----
+true
+
+query T
+SELECT (json_array_length('{"a":[1,2]}', '/a'))::VARCHAR
+----
+2
+
+query T
+SELECT (json_array_length('{"a":[1,2]}', '$.a'))::VARCHAR
+----
+2
+
+query T
+SELECT (json_type('{"a":{"b":1,"c":2}}', '$.a.b'))::VARCHAR
+----
+UBIGINT
+
+query T
+SELECT (json_type('{"a.b":1}', 'a.b'))::VARCHAR
+----
+UBIGINT
+
+query T
+SELECT (json_type('{"a":[1,2]}', '$.a[#-1]'))::VARCHAR
+----
+UBIGINT
+
+query T
+SELECT (json_extract('{"a":[1,2]}', '$.a[#-1]'))::VARCHAR
+----
+2
+
+query T
+SELECT (json_type('{"a":[1,2]}', '$.a[-1]'))::VARCHAR
+----
+UBIGINT
+
+query T
+SELECT (json_array_length('{"a":[1,2]}', ['$.a', '$.b']))::VARCHAR
+----
+[2, NULL]
+
+query T
+SELECT (json_type('{"a":[1,2]}', ['$.a', '$.b']))::VARCHAR
+----
+[ARRAY, NULL]
+
+query T
+SELECT (json_exists('{"a":[1,2]}', ['$.a', '$.b']))::VARCHAR
+----
+[true, false]
+
+query T
+SELECT (json_keys('{"a":{"x":2}}', ['$.a', '$.b']))::VARCHAR
+----
+[[x], NULL]
+
+query T
+SELECT (json_exists('{"":[1,2]}', ''))::VARCHAR
+----
+true
+
+query T
+SELECT (json_exists('{"":[1,2]}', '/'))::VARCHAR
+----
+true
+
+query T
+SELECT (json_exists('{"a b":{"0":5}}', '$.a b'))::VARCHAR
+----
+true
+
+query T
+SELECT (json_exists('{"a":1}', NULL))::VARCHAR
+----
+NULL
+
+query T
+SELECT (json_exists('{"a":[1,2]}', '$.a[#-1]'))::VARCHAR
+----
+true
+
+query T
+SELECT (json_exists('{"a":[1,2]}', '$.a[#-3]'))::VARCHAR
+----
+false
+
+query T
+SELECT (json_exists('{"a":[1,2]}', '$.a[#]'))::VARCHAR
+----
+false
+
+query T
+SELECT (json_exists('{"a":[1,2]}', ''))::VARCHAR
+----
+true
+
+query T
+SELECT (json_exists('{"a":[1,2]}', '/'))::VARCHAR
+----
+false
+
+query T
+SELECT (json_exists('{"a":{"0":5}}', '$.a.0'))::VARCHAR
+----
+true
+
+query T
+SELECT (json_exists('{"a-b":[1,2]}', '$.a-b'))::VARCHAR
+----
+true
+
+query T
+SELECT (json_exists('{"é":[1,2]}', '$.é'))::VARCHAR
+----
+true
+
+query T
+SELECT (json_extract('{"$b":[1,2]}', '$.$b'))::VARCHAR
+----
+[1,2]
+
+query T
+SELECT (json_extract('{"@id":[1,2]}', '$.@id'))::VARCHAR
+----
+[1,2]
+
+query T
+SELECT (json_extract('{"a b":[1,2]}', '$.a b'))::VARCHAR
+----
+[1,2]
+
+query T
+SELECT (json_extract('{"a":[1,2]}', '$.a [0]'))::VARCHAR
+----
+NULL
+
+query T
+SELECT (json_extract('{"a":[1,2]}', '$.a[#-2]'))::VARCHAR
+----
+1
+
+query T
+SELECT (json_extract('{"a":[1,2]}', ''))::VARCHAR
+----
+{"a":[1,2]}
+
+query T
+SELECT (json_extract('{"a":{"0":5}}', '$.a.0'))::VARCHAR
+----
+5
+
+query T
+SELECT (json_extract('{"a":{"0":5}}', '/a/0'))::VARCHAR
+----
+5
+
+query T
+SELECT (json_extract('{"a$b":[1,2]}', '$.a$b'))::VARCHAR
+----
+[1,2]
+
+query T
+SELECT (json_extract('{"a*":[1,2]}', '$.a*'))::VARCHAR
+----
+[1,2]
+
+query T
+SELECT (json_extract('{"a-b":[1,2]}', '$.a-b'))::VARCHAR
+----
+[1,2]
+
+query T
+SELECT (json_extract('{"a/b":1}', '/a~1b'))::VARCHAR
+----
+1
+
+query T
+SELECT (json_extract('{"a:b":[1,2]}', '$.a:b'))::VARCHAR
+----
+[1,2]
+
+query T
+SELECT (json_extract('{"a\"":[1,2]}', '$.a"'))::VARCHAR
+----
+[1,2]
+
+query T
+SELECT (json_extract('{"a]":[1,2]}', '$.a]'))::VARCHAR
+----
+[1,2]
+
+query T
+SELECT (json_extract('{"é":[1,2]}', '$.é'))::VARCHAR
+----
+[1,2]
+
+query T
+SELECT (json_extract_string('{"a":[1,2]}', '$.a'))::VARCHAR
+----
+[1,2]
+
+query T
+SELECT (json_extract_string('{"a":[1,2]}', ['$.a', '$.b']))::VARCHAR
+----
+['[1,2]', NULL]
+
+query T
+SELECT (json_type('{"a":1}', p))::VARCHAR FROM (VALUES ('$.a'), ('/a'), ('a'), ('$.b')) t(p)
+----
+UBIGINT
+UBIGINT
+UBIGINT
+NULL
+
+query T
+SELECT (json_value('{"a":"x"}', '$.a'))::VARCHAR
+----
+x
+
+query T
+SELECT (json_value('{"a":1.50}', '$.a'))::VARCHAR
+----
+1.50
+
+query T
+SELECT (json_value('{"a":[1,2]}', '$'))::VARCHAR
+----
+NULL
+
+query T
+SELECT (json_value('{"a":[1,2]}', '$.a'))::VARCHAR
+----
+NULL
+
+query T
+SELECT (json_value('{"a":[1,2]}', 'a'))::VARCHAR
+----
+NULL
+
+query T
+SELECT (json_value('{"a":[1,2]}', ['$.a', '$.b']))::VARCHAR
+----
+[NULL, NULL]
+
+query T
+SELECT (json_value('{"a":null}', '$.a'))::VARCHAR
+----
+NULL
+
+query T
+SELECT (json_value('{"a":true}', '$.a'))::VARCHAR
+----
+true
+
+query T
+SELECT (json_value('{"a":{"b":1}}', '$.a'))::VARCHAR
+----
+NULL
+
+query T
+SELECT json_value('[[1],2]', '$[1]')::VARCHAR
+----
+2
+
+query T
+SELECT json_extract('[1,2]', 1)::VARCHAR
+----
+2
+
+# (a path of many answers is a list in DuckDB)
+statement error 0A000
+SELECT json_exists('{"a":[1,2]}', '$.a[*]')
+
+statement error 0A000
+SELECT json_type('{"a":[1,2]}', '$.*')
+
+query TTTT
+SELECT json_set('{}', '/a/0', '5'), json_set('{"a":[1]}', '$.a[#]', '2'), json_remove('{"a":[1,2]}', '$.a[#-1]'), json_insert('{"a-b":1}', '$.c-d', '2')
+----
+{"a":{"0":5}} {"a":[1,2]} {"a":[1]} {"a-b":1,"c-d":2}
+
+statement error 22023
+SELECT json_exists('{"a":1}', '$.a.')
+
+statement error 22023
+SELECT json_extract('{"a":[1,2]}', '$.a[')
+
+statement error 22023
+SELECT json_extract('{"a":[1,2]}', '$.a[0')
+
+statement error 22023
+SELECT json_extract('{"a":[1,2]}', '$.a[x]')
+
+statement error 22023
+SELECT json_extract('{"a":[1,2]}', '$a')

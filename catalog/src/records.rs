@@ -185,6 +185,13 @@ pub fn owner(key: &str) -> Option<String> {
     all_of(crate::registry::get()).into_iter().find(|p| covers(p.prefix, key)).map(|p| p.owner)
 }
 
+/// Every prefix of this registry, the kinds' included, in the order `pondra.prefixes` lists them (a walk of the registry: a
+/// check or a clone asks it, no hot path does).
+pub fn prefixes() -> Vec<&'static str> { all_of(crate::registry::get()).into_iter().map(|p| p.prefix).collect() }
+
+/// The registered prefix that `key` is kept under, or None when no prefix covers it.
+pub fn prefix_of(key: &str) -> Option<&'static str> { all_of(crate::registry::get()).into_iter().find(|p| covers(p.prefix, key)).map(|p| p.prefix) }
+
 /// Whether `key` is kept under `prefix`, or is that single key when it doesn't end in `/`.
 fn covers(prefix: &str, key: &str) -> bool {
     match prefix.ends_with('/') {

@@ -685,3 +685,32 @@ DROP MATERIALIZED VIEW ends_v
 
 statement ok
 DROP TABLE ends
+
+# a subquery's jsonb is one outside it too (it sorted, and was compared, as its text)
+statement ok
+CREATE TABLE jb_sub (id INT, d JSONB)
+
+statement ok
+INSERT INTO jb_sub VALUES (1, '10'), (2, '9'), (3, '"a"'), (4, '{"b": 1, "a": 2}')
+
+query I
+SELECT id FROM jb_sub ORDER BY (SELECT k.d FROM jb_sub k WHERE k.id = jb_sub.id)
+----
+3
+2
+1
+4
+
+query I
+SELECT id FROM (SELECT id, (SELECT k.d FROM jb_sub k WHERE k.id = jb_sub.id) AS s FROM jb_sub) q WHERE s > '9' ORDER BY s
+----
+1
+4
+
+query I
+SELECT count(DISTINCT s) FROM (SELECT (SELECT k.d FROM jb_sub k WHERE k.id = jb_sub.id) AS s FROM jb_sub UNION ALL SELECT '10.0'::jsonb) q
+----
+4
+
+statement ok
+DROP TABLE jb_sub

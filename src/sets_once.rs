@@ -230,7 +230,7 @@ impl Runs for Once {
     fn execute(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let Some(a) = shown.downcast_ref::<AggregateExec>() else { return internal_err!("sets of no aggregate") };
         let mut levels = Levels::new(&self.sets, a, partition, &ctx)?;
-        let mut found = self.rows.execute(partition, Arc::clone(&ctx))?;
+        let mut found = self.rows.execute(partition, Arc::clone(&ctx))?.try_filter(|groups| std::future::ready(groups.num_rows() > 0));
         // (a partition of no rows is DataFusion's: the set of no keys has a row there too, `count(*)` 0)
         let none = over_rows(shown, Box::pin(EmptyRecordBatchStream::new(shown.children()[0].schema())))?;
         let baseline = BaselineMetrics::new(&self.metrics, partition);
@@ -272,7 +272,7 @@ mod tests {
     use crate::shown::ShownExec;
     use datafusion::arrow::array::{Array, AsArray};
     use datafusion::arrow::compute::cast;
-    use datafusion::arrow::datatypes::{DataType, Int64Type};
+    use datafusion::arrow::datatypes::{DataType, Field, Int64Type};
     use datafusion::arrow::util::display::array_value_to_string;
     use datafusion::execution::memory_pool::{FairSpillPool, GreedyMemoryPool};
     use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
@@ -302,7 +302,7 @@ mod tests {
             }
         };
         let aggs = "count(*), count(x), sum(x), min(b), max(d), avg(m), sum(m), avg(f), stddev(x), sum(x) FILTER (WHERE c % 2 = 0), bool_or(x > 990), min(x) FILTER (WHERE x > 995)";
-        for (by, handed) in [("ROLLUP (a, b)", "handed_on=0"), ("CUBE (c, b)", "handed_on=3")] {
+        for (by, handed) in [("ROLLUP (a, b)", "handed_on=0"), ("CUBE (c, b)", "alone=40.00 K"), ("ROLLUP (x, b)", "handed_on=3")] {
             let ran = rows(format!("EXPLAIN ANALYZE SELECT count(*), sum(x) FROM t GROUP BY {by}")).await.join("\n");
             assert!(ran.contains(handed), "{by}: {ran}");
         }
@@ -356,6 +356,21 @@ mod tests {
             assert_eq!(one(sql.leak()).await, format!("{groups} {}", 60000 * sets), "{by}");
         }
         assert_eq!(one("SELECT string_agg(v::text, ',') AS s, v % 2 AS g FROM generate_series(1, 6) s(v) GROUP BY ROLLUP (v % 2) ORDER BY g NULLS FIRST").await, "1,2,3,4,5,6");
+    }
+
+    /// A table whose rows come as one batch of none still has the set of no keys: a row that counts 0.
+    #[tokio::test]
+    async fn a_batch_of_no_rows_is_no_rows() {
+        use datafusion::arrow::{datatypes::Schema, record_batch::RecordBatch};
+        let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(2), Arc::new(RuntimeEnv::default()));
+        let schema = Arc::new(Schema::new(["a", "b"].map(|name| Field::new(name, DataType::Int64, true)).to_vec()));
+        let none = vec![vec![RecordBatch::new_empty(schema.clone())]; 2];
+        ctx.register_table("t", Arc::new(datafusion::datasource::MemTable::try_new(schema, none).unwrap())).unwrap();
+        for by in ["ROLLUP (a, b)", "CUBE (a, b)"] {
+            let found = ctx.sql(&format!("SELECT a, b, count(*) FROM t GROUP BY {by}")).await.unwrap().collect().await.unwrap();
+            let rows: Vec<_> = found.iter().flat_map(|b| (0..b.num_rows()).map(|r| b.columns().iter().map(|c| array_value_to_string(c, r).unwrap()).collect::<Vec<_>>())).collect();
+            assert_eq!(rows, [["", "", "0"]], "{by}");
+        }
     }
 
     /// A set refused memory hands its groups on and begins again: a group goes up more than once, and its parts add up to what it has.

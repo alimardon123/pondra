@@ -44,8 +44,9 @@ const COMMITS_IN_FLIGHT: usize = 4; // leader: catalog writes not yet committed
 #[derive(Clone, Copy)]
 pub struct CommitHook {
     pub name: &'static str,
-    /// The rows it adds to a flush, from the rows the flush carries by table (`new`) and each batch's producer (`by`).
-    pub derive: for<'a> fn(&'a Lake, &'a BTreeMap<String, Vec<RecordBatch>>, &'a BTreeMap<String, Vec<String>>) -> futures::future::BoxFuture<'a, Result<Vec<(String, RecordBatch)>>>,
+    /// The rows it adds to a flush, from the rows the flush carries by table (`new`) and each batch's producer (`by`), and what
+    /// it made them by (`MadeBy`).
+    pub derive: for<'a> fn(&'a Lake, &'a BTreeMap<String, Vec<RecordBatch>>, &'a BTreeMap<String, Vec<String>>) -> futures::future::BoxFuture<'a, Result<(Vec<(String, RecordBatch)>, MadeBy)>>,
     /// Whether an error from `derive` refuses the rows it was given: a producer's write packed with others then fails
     /// alone, and the others go again without it.
     pub refused: fn(&anyhow::Error) -> bool,
@@ -63,6 +64,9 @@ pub trait Owes: Send + Sync {
     fn owed(&self, table: &str) -> &[String];
     /// Whether the hook derives rows for `table`: a flush's derived rows are each for one a hook derives.
     fn derives(&self, table: &str) -> bool;
+    /// The id of what the hook derives rows for under `name` (a view's), which no other has, nor one made again under the name:
+    /// rows made by another go back to be packed again (`commit`, 0).
+    fn id(&self, name: &str) -> Option<&str>;
     /// The tables the rows it derives for `table` read besides the flush's own (a GROUP BY view's joins and the rows taken
     /// back from them, M18b2), and the table they follow: a flush packed before one of those was written goes back to be
     /// packed again (`commit`, 0).
@@ -94,13 +98,18 @@ pub fn hooks() -> &'static [CommitHook] {
     crate::registry::get().find::<CommitHooks>().map_or(&[], |h| &h.0)
 }
 
-/// Every hook's rows for a flush carrying `new` (by `by`), in hook order.
-async fn derived(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, by: &BTreeMap<String, Vec<String>>) -> Result<Vec<(String, RecordBatch)>> {
-    let mut out = vec![];
+/// What a flush's rows were derived by: every view its rows feed, also one they gave no row, by its name and id (`Owes::id`).
+pub type MadeBy = Vec<(String, String)>;
+
+/// Every hook's rows for a flush carrying `new` (by `by`), and what made them, in hook order.
+async fn derived(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, by: &BTreeMap<String, Vec<String>>) -> Result<(Vec<(String, RecordBatch)>, MadeBy)> {
+    let (mut out, mut made_by) = (vec![], vec![]);
     for h in hooks() {
-        out.extend((h.derive)(lake, new, by).await?);
+        let (rows, views) = (h.derive)(lake, new, by).await?;
+        out.extend(rows);
+        made_by.extend(views);
     }
-    Ok(out)
+    Ok((out, made_by))
 }
 
 /// Whether a hook refuses the rows behind `e`.
@@ -130,6 +139,11 @@ pub struct Checks {
     pub rows: Option<fn(&crate::table_record::Table, &str, RecordBatch) -> Result<RecordBatch>>,
     /// A write the leader checks (`routed`), queued there (`constraints::routed`), with the table's entry the log read for it.
     pub routed: Option<fn(Arc<Lake>, Arc<TableMeta>, String, Src, RecordBatch, Vec<(String, RecordBatch)>, WorkedBy) -> Result<futures::future::BoxFuture<'static, Result<Ack>>>>,
+    /// Whether an owner of row locks this leader keeps is appending to a table now (`locks::lands`), asked of a part's `Part::locked`. Its
+    /// locks last from then until `landed` says otherwise.
+    pub lands: Option<fn(&Lake, &str, &str) -> bool>,
+    /// These owners' rows are in the log, or never will be (`locks::landed`).
+    pub landed: Option<fn(&Lake, &[String])>,
 }
 
 impl crate::registry::Section for Checks {
@@ -156,7 +170,9 @@ pub struct By {
 /// The keys a keyed write looked up, as of commit `at` (`txn::insert_as`, `txn::appended`). A write whose rows came after that
 /// is looked up again before it lands (`Ack::met`). `unlocked`: no key lock held them, as over `LOCK_MAX` rows, so any
 /// rows of the table after `at` count against them. `alone`: the write was met before, so its leader looks the keys up and
-/// lands it itself (`constraints::landed_alone`), without the lake's lock and without a second run of its query.
+/// lands it itself (`constraints::landed_alone`), without the lake's lock and without a second run of its query. `uniques`: the
+/// UNIQUEs its table had as it was worked out (`TableMeta::uniques`), where it gives none of them, nor the key, a value: a change
+/// of rows under their locks that leaves nothing to look for (invariant 664). 0: not said.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Looked {
     pub at: u64,
@@ -164,6 +180,8 @@ pub struct Looked {
     pub unlocked: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alone: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub uniques: u64,
 }
 
 /// Who sent a batch: its producer and sequence number (and, optionally, the seq it expects to
@@ -206,6 +224,9 @@ pub enum Stands {
 impl Src {
     /// Does the table with the name now (`meta`) take these rows: the one they were made for (`for_table`), or whichever it is?
     pub fn takes(&self, meta: &TableMeta) -> bool { self.for_table.is_none() || self.for_table == meta.whose() }
+
+    /// Do its rows give the UNIQUEs that the table (`meta`) has now no value (`Looked::uniques`)?
+    fn keeps_uniques(&self, meta: &TableMeta) -> bool { self.keys.is_some_and(|k| k.uniques != 0 && k.uniques == meta.uniques()) }
 
     /// How this batch stands to its producer's mark, `last`.
     ///
@@ -268,6 +289,10 @@ pub struct Part {
     /// leader refuses them as stale (`Ack::stale`) when that parent let a key go since, or may have. Wire only, as `rules`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parents: BTreeMap<String, u64>,
+    /// The owner of the row locks its rows were changed under (`locked_by`), where the leader's grants cover them all: no `COMMIT` that
+    /// holds its own rows' locks writes one of them, so none is read again for these (`Written::loaded`). Wire only, as `rules`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<String>,
 }
 
 impl Part {
@@ -287,6 +312,8 @@ pub struct Against {
     pub held: u64,
     /// As `Part::parents`: the parents an enforced key's rows were read as of.
     pub parents: BTreeMap<String, u64>,
+    /// As `Part::locked`.
+    pub locked: Option<String>,
 }
 
 impl Against {
@@ -347,6 +374,9 @@ pub struct Flush {
     /// joins is that commit's (M18b2). 0: not said (a node from before).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub packed: u64,
+    /// The views its views' rows were made by. Empty: it feeds none, or doesn't say (a node from before).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub made_by: MadeBy,
     /// The appends to these tables held while it is sequenced (`views::holding`: the sources of the GROUP BY views that join
     /// a table it writes, M18b2). Never sent.
     #[serde(skip)]
@@ -488,6 +518,9 @@ impl Outcome {
 /// one rule: this lake's queue (`Log::queued`) and a row door's batch into another database's table (`write::flush_there`)
 /// both ask it, and the sequencer refuses as stale what a node that didn't route it sent (`commit`, step 2).
 pub fn routed(meta: &TableMeta) -> bool { meta.enforced() || meta.looked_up || meta.taken_back }
+
+/// Do `src`'s rows go that way: a `routed` table's, but for a change that gives its UNIQUEs no value (`Src::keeps_uniques`).
+pub fn checked_there(meta: &TableMeta, src: &Src) -> bool { routed(meta) && (meta.looked_up || meta.taken_back || !src.keeps_uniques(meta)) }
 
 /// Rows `shape` made for a table's rules (the engine's `rules::Shaped`), with the rules they were shaped for: the log takes them
 /// without checking them again while the table's rules are the same (R9), and commits the rows their checks derived with them.
@@ -803,9 +836,9 @@ impl Log {
                     None if rules.decides() => return Err(crate::codes::coded("0A000", format!("{table}'s EXPECT, ON VIOLATION DROP ROW and FOREIGN KEY checks don't reach this way of writing yet"))),
                     _ => checks(|c| c.rows)?(&rules, &table, batch)?, // (NOT NULL, and jsonb in its own form, whichever door the rows came in by)
                 };
-                let against = Against { parents, ..m.against() };
+                let against = Against { parents, locked: LOCKED.try_with(Clone::clone).ok(), ..m.against() };
                 // (a keyed write met before goes to its leader too: it lands there, looked up again, `constraints::landed_alone`)
-                if routed(&m) || src.keys.is_some_and(|k| k.alone) {
+                if checked_there(&m, &src) || src.keys.is_some_and(|k| k.alone) {
                     let by = WorkedBy { rules: Some(against.ids), placed: placed_for(&table), parents: against.parents };
                     // (an enforced UNIQUE: checked on the leader, `constraints.rs`; a table GROUP BY views join: their groups
                     // worked out again there, under the lake's lock, as an INSERT's are: M18b2; a keyed table views kept from each
@@ -973,6 +1006,16 @@ tokio::task_local! {
     /// The statement's INSERT without a column list: its table and the order this node put its values by
     /// (`write::in_sql_order`).
     static PLACED: (String, u64);
+    /// The owner whose row locks cover every row that is sent to the log (`locked_by`).
+    static LOCKED: String;
+}
+
+/// `append`, which sends the log rows that the row locks of `owner` cover, each of them (`Part::locked`).
+pub fn locked_by<F: std::future::Future>(owner: Option<String>, append: F) -> impl std::future::Future<Output = F::Output> + use<F> {
+    match owner {
+        Some(o) => Either::Left(LOCKED.scope(o, append)),
+        None => Either::Right(append),
+    }
 }
 
 /// The order the running statement put its values into `table` by, when it is an INSERT without a column list
@@ -1069,8 +1112,8 @@ async fn encoded(parts: Vec<(Part, RecordBatch)>, small: bool) -> Result<Vec<(Pa
 async fn pack_seeded(lake: &Lake, pending: &[Append], followed: BTreeMap<String, Vec<RecordBatch>>, followed_by: BTreeMap<String, String>, entries: &[(String, Arc<TableMeta>)]) -> Result<Flush> {
     let packed = lake.visible(); // (its views read the tables they join as of this commit, or a later one: M18b2)
     let part = |table: &str, src: Option<Src>, placed: Option<u64>, against: Option<Against>| {
-        let (rules, held, parents) = against.map_or((None, None, Default::default()), |a| (Some(a.ids), Some(a.held), a.parents));
-        Part { table: table.into(), off: 0, len: 0, rows: 0, src, placed, rules, held, parents } // (its place is given it as its bytes are laid down)
+        let (rules, held, parents, locked) = against.map_or((None, None, Default::default(), None), |a| (Some(a.ids), Some(a.held), a.parents, a.locked));
+        Part { table: table.into(), off: 0, len: 0, rows: 0, src, placed, rules, held, parents, locked } // (its place is given it as its bytes are laid down)
     };
     let mut appended: Vec<(Part, RecordBatch)> = vec![];
     // (each batch's producer, in its place: a view names the run its dropped rows came with, its hook's `derive`)
@@ -1095,14 +1138,14 @@ async fn pack_seeded(lake: &Lake, pending: &[Append], followed: BTreeMap<String,
     appended.extend(pending.iter().flat_map(|a| &a.also).map(|(table, batch)| (part(table, None, None, None), batch.clone())));
     // (side by side: a million line items take as long to compress as a view of them takes to join, and neither needs the other)
     let small = crate::format::at_packed(&lake.cat).await; // (once: the lake's format is read before both encodes below)
-    let (appended, made) = tokio::try_join!(encoded(appended, small), derived(lake, &by_table, &by))?;
+    let (appended, (made, made_by)) = tokio::try_join!(encoded(appended, small), derived(lake, &by_table, &by))?;
     let made = encoded(made.into_iter().map(|(table, batch)| (part(&table, None, None, None), batch)).collect(), small).await?;
     let (mut data, mut parts) = (Pieces::default(), vec![]);
     for (part, bytes) in appended.into_iter().chain(made) {
         parts.push(Part { off: data.len() as u64, len: bytes.len() as u64, ..part });
         data.append(bytes);
     }
-    let mut f = Flush { parts, packed, ..Default::default() };
+    let mut f = Flush { parts, packed, made_by, ..Default::default() };
     if data.len() > inline_bytes(lake) {
         f.path = format!("log/{}-{:015}.seg", uuid::Uuid::new_v4().simple(), now_ms()); // (a random first part: every node's flushes spread over the key range, C5; the catalog holds each path)
         lake.put(&f.path, data.into_iter().collect::<object_store::PutPayload>()).await?;
@@ -1797,8 +1840,8 @@ pub struct Written {
     /// Each table's last commit with rows or files for it, since `since` (this leader's first): what a flush whose views
     /// read a table it doesn't carry was packed before (`Owes::joins`, M18b2).
     tables: HashMap<String, u64>,
-    /// Each table's last commit with rows no lock of the leader's ordered (a loading door's: `Flush::checked` is false), since
-    /// `since`: what a change or a COMMIT's checks may have missed (`Flush::read`).
+    /// Each table's last commit with rows no lock of the leader's ordered (a loading door's: `Flush::checked` is false, and
+    /// `Landing::orders` too), since `since`: what a change or a COMMIT's checks may have missed (`Flush::read`).
     loaded: HashMap<String, u64>,
     /// Each table's last commit that took a key away, since `since`: a part that read a key of it before is sent back.
     let_go: HashMap<String, u64>,
@@ -1806,6 +1849,33 @@ pub struct Written {
     /// what a keyed write looked up as of before it must meet (`met`).
     wide: HashMap<String, u64>,
     since: u64,
+}
+
+/// The owners of the row locks that a commit's rows were changed under: their locks last until it is in, or never will be, however long the
+/// bucket takes. One whose lease ran out meanwhile went to the next writer, which read the row as it was before and wrote over this one.
+struct Landing {
+    lake: Arc<Lake>,
+    owners: Vec<String>,
+}
+
+impl Landing {
+    /// Do row locks that this leader keeps order `p`'s rows? Asked of the leader's own book: one granted by a leader before it is in none.
+    fn orders(&mut self, p: &Part) -> bool {
+        let Some(owner) = &p.locked else { return false };
+        let orders = checks(|c| c.lands).is_ok_and(|lands| lands(&self.lake, owner, &p.table));
+        if orders {
+            self.owners.push(owner.clone());
+        }
+        orders
+    }
+}
+
+impl Drop for Landing {
+    fn drop(&mut self) {
+        if let (false, Ok(landed)) = (self.owners.is_empty(), checks(|c| c.landed)) {
+            landed(&self.lake, &self.owners);
+        }
+    }
 }
 
 /// The last commit whose acks went out, and the barriers each waiting for a commit to (the commit, its answer).
@@ -1968,6 +2038,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
     let mut let_go = std::collections::HashSet::new(); // (the tables this commit's flushes take keys away from: `Written::let_go`)
     let mut wide = std::collections::HashSet::new(); // (those it writes unlocked keyed rows into: `Written::wide`)
     let mut takes = None; // (only numbers taken, sequences' blocks, row ids' blocks, a bulk write's commit: a commit no read sees)
+    let mut landing = Landing { lake: lake.clone(), owners: vec![] };
     for (mut f, reply) in batch {
         if let Some(op) = f.sequence.take() {
             takes = Some(takes.unwrap_or(true) && matches!(op, crate::sequencer::Op::Take { .. }));
@@ -1994,6 +2065,9 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         let filed = f.filed.iter().filter(|x| !x.added.is_empty() || !x.removed.is_empty() || !x.deleted.is_empty()).map(|x| x.table.as_str()); // (a file commit's rows: its views derived theirs too)
         // (a view's own rows are owed to the views that follow it: a flow, ADR-036 §1)
         let mut stale = derived.iter().any(|t| !owes.iter().any(|o| o.derives(t)));
+        // (made by the views as they are, not by one dropped and made again or swapped since: the new one has the name, maybe the
+        // columns, and other rows. Only the views its rows feed: others come and go while a big flush is packed)
+        stale |= f.made_by.iter().any(|(view, id)| !owes.iter().any(|o| o.id(view) == Some(id.as_str())));
         let writes: std::collections::HashSet<&str> = f.parts.iter().filter(|p| p.rows > 0).map(|p| p.table.as_str()).chain(filed).collect();
         for t in &writes {
             for o in &owes {
@@ -2038,6 +2112,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         // change followed a keyed table (`taken_back`): sent again, they go through the leader's lock, which hands the views
         // the rows they replace (`constraints::append`, `write::changes_in`). Rows made for one table (`Src::for_table`) go into no other that took its name since.
         let (mut acks, mut bad, mut mine) = (vec![Ack::default(); f.parts.len()], vec![], HashMap::new());
+        let ordered: Vec<bool> = f.parts.iter().map(|p| landing.orders(p)).collect(); // (asked once: from here on their locks last)
         let mut metas = HashMap::new(); // (each written part's table, for its producer's mark: `mark_name`)
         // (a table this flush makes is its own entry, `defined`; one that a flush before it makes isn't in the catalog yet: `made`, `coming`)
         let entry = |t: &str| {
@@ -2057,7 +2132,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
                     acks[i].refused = true;
                     acks[i].kept = true;
                 }
-                Some(m) if !f.checked && m.enforced() => acks[i].refused = true,
+                Some(m) if !f.checked && m.enforced() && !p.src.as_ref().is_some_and(|s| s.keeps_uniques(&m)) => acks[i].refused = true,
                 Some(m) if !f.checked && (m.looked_up || m.taken_back) => acks[i].stale = true,
                 Some(m) if !f.checked && p.outdated(&m) => acks[i].stale = true,
                 Some(m) if p.placed.is_some_and(|placed| !m.places(placed)) => acks[i].moved = true,
@@ -2100,6 +2175,9 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
                 Stands::In => acks[i].duplicate = true,
                 Stands::Early => acks[i].conflict = true,
                 Stands::Next(_) if parents_lost(&p.parents) => acks[i].stale = true, // (before its mark is taken, or the same rows sent again would be a duplicate; after `In`, or rows already in would be stale)
+                // (its rows' locks ran out before it got here, or a leader before this one gave them: another may have changed those rows
+                // since, and its own would go over that. Worked out again)
+                Stands::Next(_) if p.rows > 0 && p.locked.is_some() && !ordered[i] => acks[i].met = true,
                 Stands::Next(mark) => {
                     if src.keys.as_ref().is_some_and(|k| met(k, &f.parts[i].table, written, &touched, &wide, &here, &here_wide)) {
                         acks[i].met = true; // (not written, and its mark stays: sent again, it is looked up again)
@@ -2137,7 +2215,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         seqs.extend(mine);
         touched.extend(f.parts.iter().enumerate().filter(|(i, p)| p.rows > 0 && !bad.contains(i)).map(|(_, p)| p.table.clone()));
         if !f.checked {
-            loaded.extend(f.parts.iter().enumerate().filter(|(i, p)| carries(p) && !bad.contains(i)).map(|(_, p)| p.table.clone()));
+            loaded.extend(f.parts.iter().enumerate().filter(|(i, p)| carries(p) && !bad.contains(i) && !ordered[*i]).map(|(_, p)| p.table.clone()));
         }
         let_go.extend(std::mem::take(&mut f.lets_go)); // (after its own check: a flush doesn't send itself back)
         touched.extend(f.filed.iter().filter(|x| !x.added.is_empty() || !x.removed.is_empty() || !x.deleted.is_empty()).map(|x| x.table.clone()));
@@ -2243,6 +2321,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
     let node = lake.node.clone();
     node.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
         let done = durable.await.is_ok();
+        drop(landing);
         acked.lock().unwrap().coming.retain(|_, (at, _)| *at != this);
         if done {
             let mut ms = ms.lock().unwrap();
@@ -2897,7 +2976,7 @@ mod tests {
     async fn parts_are_encoded_in_their_order_wherever_that_is() {
         let of = |n: i64| RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
         for big in [SLICE as i64 / 8 + 1, 10] {
-            let part = |t: &str| Part { table: t.into(), off: 0, len: 0, rows: 0, src: None, placed: None, rules: None, held: None, parents: Default::default() };
+            let part = |t: &str| Part { table: t.into(), off: 0, len: 0, rows: 0, src: None, placed: None, rules: None, held: None, parents: Default::default(), locked: None };
             let given = [("a", of(big)), ("b", of(0)), ("a", of(1))];
             let made: Vec<(Part, Vec<u8>)> = encoded(given.iter().map(|(t, b)| (part(t), b.clone())).collect(), false).await.unwrap().into_iter().map(|(p, b)| (p, b.whole())).collect();
             assert_eq!(made.len(), given.len());
@@ -2917,7 +2996,7 @@ mod tests {
         let url = format!("memory://packed-{}", uuid::Uuid::new_v4().simple());
         let lake = Lake::open_as(&url, None, crate::node_state::NodeState::unhosted()).await?;
         let rows = loaded(2_000);
-        let part = || Part { table: "t".into(), off: 0, len: 0, rows: 0, src: None, placed: None, rules: None, held: None, parents: Default::default() };
+        let part = || Part { table: "t".into(), off: 0, len: 0, rows: 0, src: None, placed: None, rules: None, held: None, parents: Default::default(), locked: None };
         let has = |bytes: &[u8]| bytes.windows(b"pondra.held".len()).any(|w| w == b"pondra.held");
         let read = |bytes: &[u8], only: Option<&Schema>| -> Result<RecordBatch> {
             let batches = decode_part(bytes, only)?;
@@ -2955,7 +3034,7 @@ mod tests {
     fn keys_looked_up_before_a_new_leader_are_looked_up_again() {
         let of = |n: u64| HashMap::from([("t".to_string(), n)]);
         let none = HashSet::new();
-        let at = |at, unlocked, w: &Written| met(&Looked { at, unlocked, alone: false }, "t", w, &none, &none, &HashSet::new(), &HashSet::new());
+        let at = |at, unlocked, w: &Written| met(&Looked { at, unlocked, alone: false, uniques: 0 }, "t", w, &none, &none, &HashSet::new(), &HashSet::new());
         let new = Written { since: 8, ..Default::default() };
         assert_eq!([at(6, false, &new), at(6, true, &new), at(7, false, &new), at(7, true, &new)], [true, true, false, false]);
         let rows = Written { since: 8, tables: of(9), ..Default::default() };

@@ -1,12 +1,13 @@
 //! A hash join whose build keys filter nothing (TPC-H q9 joins all of `orders` with `lineitem` so). In `PartitionMode::Partitioned`
-//! every partition waits until all have built (`shared_bounds.rs`), and the filter they make is `CASE hash(key) % n …`, which
-//! `PruningPredicate` reads as `true`: no scan skips anything by it. Only an operator that checks rows one by one can use it:
-//! our `KeysExec`, or a Parquet reader with `pushdown_filters` on. Where none is, this rule gives such a join a filter of its
+//! every partition waits until all have built (`shared_bounds.rs`), and the filter they make is a range of all their keys and a
+//! look in one table of their bits (ADR-192). A whole table's keys seldom lie in less of a range than those that point at them, so
+//! no scan skips anything by it, and only an operator that checks rows one by one can use the rest: our `KeysExec`, or a
+//! Parquet reader with `pushdown_filters` on. Where none is, this rule gives such a join a filter of its
 //! own that holds nothing (`true`). DataFusion pushes no filter from a join that has one, and gathers its keys and waits for
 //! them only for one a scan below holds, so the join then does neither. In one node, TPC-H q9 with the joins' filters on
 //! against off: median 157 ms against 124 from memory, 301 against 269 from files. The gain of collected builds (`CollectLeft`:
 //! TPC-DS q72 2.3x, q37 and q82 3x, `join_filters` and #1277) is left alone: their filter is a plain one a scan can use.
-//! Their parts' wait is `one_report`'s, a later rule that takes no `Partitioned` join.
+//! Their parts don't wait for each other: the first one's report is enough (invariant 520).
 use crate::chosen::reads;
 use crate::keys_below::KeysExec;
 use crate::optimize::{any_exec, PhysicalLooks};

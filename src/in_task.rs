@@ -33,6 +33,14 @@ pub fn stream(input: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Result<S
     Ok(Box::pin(RecordBatchStreamAdapter::new(input.schema(), select_all(partitions))))
 }
 
+/// The rows of all partitions of `plan`, for what a scan reads beside the query's own plan: a task each, but where there is no runtime.
+pub(crate) fn rows(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(_) => datafusion::physical_plan::execute_stream(plan, task),
+        Err(_) => stream(plan, task),
+    }
+}
+
 /// A `CoalescePartitionsExec` whose input runs in the task that executes it (`stream`), where the coalesce would start
 /// a task per partition. It stands for the coalesce it replaces: the same input, fetch and properties, so the plan above
 /// it sees the same schema, ordering and partitioning.

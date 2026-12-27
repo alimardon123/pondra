@@ -27,9 +27,13 @@ The groups' own first rows (`row_number() … <= 3`) keep their small heaps: a g
 
 ## What it gives
 
-4 cores, no server, a million rows of five columns in a table, all columns asked for, in ms, DuckDB 2.0 beside it:
+4 cores, no server, a million rows of five columns in a table, all columns asked for, in ms, before → now (DuckDB 2.0):
 
-TABLE
+| ORDER BY | LIMIT 100 | LIMIT 1,000 | LIMIT 10,000 | LIMIT 100,000 | LIMIT 300,000 |
+|---|---|---|---|---|---|
+| `amount` | 8.8 → 7.0 (10) | 19 → 7.8 (14) | 76 → 14 (65) | 254 → 49 (68) | 398 → 72 (86) |
+| `name, id` | 8.7 → 8.3 (14) | 12 → 9.4 (16) | 44 → 15 (56) | 150 → 56 (60) | 267 → 104 (67) |
+| `id DESC`, the order it lies in, backwards | 6.8 → 3.9 (6.7) | 8.6 → 4.0 (7.3) | 20 → 6.8 (28) | 70 → 31 (29) | 167 → 68 (43) |
 
 ## Rejected
 

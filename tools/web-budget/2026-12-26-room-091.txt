@@ -1,0 +1,8 @@
++110_000
+
+Room above main again, under the owner's standing yes (12-07 21:41 UTC: a feature PR that fits the wasm gate may add
++110 KB of brotli room). Measured at brotli 11 as web_check.mjs runs it: main's module is 67,170,971 wasm bytes and
+11,916,262 B brotli (CI run 51939700589). The first pull requests of 0.91.0 together (#2154, #2158, #2163, #2171, #2175,
+#2179, #2181), each under the ceiling alone, are 68,085,207 wasm bytes and 12,128,157 B brotli (CI run 51942256355),
+35,585 over the ceiling of 12,092,572; #2163's routes of a page are 90 KB of it. +110,000 puts the ceiling 74,415 B above
+that module, for them and for this one: a keyed table and a kept GROUP BY's answers read as one scan.

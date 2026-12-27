@@ -1,13 +1,13 @@
 ---
-title: How Pondra works
-description: One binary, a lake in a folder or a bucket, nodes that all take writes, and a leader that only puts commits in order.
+title: From a write to an answer
+description: What happens to a row between the moment you send it and the moment a query reads it.
 ---
 
-import { Aside, Steps, LinkCard, CardGrid } from '@astrojs/starlight/components';
+import { Aside, Steps } from '@astrojs/starlight/components';
 
-Pondra is one program. Copies of it share one **lake**, and the lake holds all the state: the rows,
-the log of the newest rows, and the catalog that lists them. This page follows a row from the moment
-you write it to the moment a query reads it, so you know where your data is and what you can count on.
+Pondra is one program. Copies of it share one **lake**, and the lake holds all the state: the rows, the log of
+the newest rows, and the catalog that lists them. This page follows a row from the moment you write it to the
+moment a query reads it. For the ways to run it, see [Ways to run it](/pondra/concepts/ways-to-run/).
 
 ## The pieces
 
@@ -58,24 +58,28 @@ you write it to the moment a query reads it, so you know where your data is and 
 <figcaption>Every node takes writes and queries. The leader is one of them. All of them read and write the same lake.</figcaption>
 </figure>
 
-- **One binary.** `pondra` is the SQL shell, the server and `pondra sql`. The pip and npm packages
-  carry the same engine as a library, which their `pondra` command runs. There is no JVM, no Postgres, no ZooKeeper and no Kafka to run beside it.
-- **The lake** is a folder, or a prefix in an S3, R2, MinIO, GCS or Azure bucket. Tables are Parquet
-  files plus a **log tail**: the newest rows, not yet in a Parquet file.
-  [The lake format](/pondra/concepts/lake-format/) says what is in the folder.
-- **Nodes** are running copies of `pondra`. Every node takes writes and answers queries. Start
-  another on the same bucket and it joins.
-- **The leader** is one of the nodes. It puts commits in order, tiers and cleans up. The work of a
-  write or a query is done by the node that took it. The nodes elect it through the bucket, so no other service has to run.
+- **One binary.** `pondra` is the SQL shell, the server and `pondra sql`. The pip and npm packages carry the same
+  engine as a library. There is no JVM, no Postgres, no ZooKeeper and no Kafka to run beside it.
+- **The lake** is a folder, or a prefix in an S3, R2, MinIO, GCS or Azure bucket. Tables are Parquet files plus
+  a **log tail**: the newest rows, not yet in a Parquet file. [The lake's folder](/pondra/concepts/lake-format/)
+  says what is in it.
+- **Nodes** are running copies of `pondra`. Every node takes writes and queries, and does the work of those it
+  takes. Start another on the same bucket and it joins.
+- **The leader** is one of the nodes. It puts commits in order, tiers and cleans up. The nodes elect it through
+  the bucket, so no other service has to run.
+- **The catalog** is a small key-value store (SlateDB) in `catalog/`, inside the lake. It lists the tables, log
+  segments and files, and holds views, tasks, functions, procedures, secrets (sealed) and attached lakes. The
+  leader writes it and everyone reads it. So there is no metastore to run, and the bucket is the only state:
+  nodes are disposable.
 
-## Follow a write
+## A write's way
 
 <Steps>
 1. **You send rows to any node.** An `INSERT`, `append` from Python or JavaScript, a Kafka producer,
    a Postgres `COPY`.
-2. **That node batches them.** It encodes the batch (Arrow, compressed with ZSTD), runs the
-   materialized views over that table on it, and writes it to the bucket if it is over 64 KB (1 MB
-   with `--ack replicated`). Smaller batches ride inside the catalog commit.
+2. **That node batches them.** It encodes the batch (Arrow, compressed with ZSTD), runs the materialized
+   views over that table, and writes it to the bucket if it is over 64 KB (1 MB with `--ack replicated`).
+   Smaller batches ride inside the catalog commit.
 3. **The leader puts it in order.** It drops a retry it has already seen (the same producer and
    `seq`), numbers the batch, and commits every node's batch of that round in one catalog write.
 4. **You get the acknowledgement.** That is when the commit is in the bucket. In a lake of three or more
@@ -85,18 +89,10 @@ you write it to the moment a query reads it, so you know where your data is and 
    files are deleted after `--retain-secs` (60 by default).
 </Steps>
 
-[Freshness and guarantees](/pondra/concepts/freshness-and-guarantees/) has what each step costs, and
-what is safe when.
-
-## Follow a read
-
-A query reads the Parquet files and the log tail together, from one snapshot. A row is queryable the
-moment it commits: you don't wait for it to become Parquet. Every node keeps the whole catalog in
-memory, kept current by the leader's stream of commits, so a read doesn't ask the bucket for
-metadata.
+Here three rows wait in the log, not yet in a file:
 
 ```sql
--- Three orders in one table
+-- A table of orders, and three of them written
 CREATE TABLE orders (
   id     BIGINT,
   item   VARCHAR,
@@ -109,27 +105,29 @@ INSERT INTO orders VALUES
   (2, 'cake', 1, 4.5),
   (3, 'tea', 1, 3.5);
 
--- Count the orders and add up their amounts
-SELECT count(*) AS orders, sum(amount) AS total
-FROM orders;
+-- Rows of the table in Parquet files: none yet
+SELECT name, rows_in_files
+FROM pondra.tables
+WHERE name = 'orders';
 ```
 
 ```text
-+--------+-------+
-| orders | total |
-+--------+-------+
-| 3      | 15.0  |
-+--------+-------+
++--------+---------------+
+| name   | rows_in_files |
++--------+---------------+
+| orders | 0             |
++--------+---------------+
 ```
 
-`CHECKPOINT` turns every waiting row into Parquet now. The answer doesn't change, because the query
-already read those rows from the log tail:
+## A read's way
+
+A query reads the Parquet files and the log tail together, from one snapshot. A row is queryable the
+moment it commits: you don't wait for it to become Parquet. Every node keeps the whole catalog in
+memory, kept current by the leader's stream of commits, so a read doesn't ask the bucket for
+metadata.
 
 ```sql
--- Write the waiting rows to Parquet
-CHECKPOINT;
-
--- Count again: the answer is the same
+-- Count the orders and add up their amounts, from the log
 SELECT count(*) AS orders, sum(amount) AS total
 FROM orders;
 ```
@@ -142,68 +140,41 @@ FROM orders;
 +--------+-------+
 ```
 
-A node's `/stats` counts the rows still waiting in the log:
+`CHECKPOINT` writes the waiting rows into Parquet now. The rows move, and the answer doesn't change:
 
-```bash
-curl -s localhost:8080/stats | grep -o '"untiered_rows":[0-9]*'
+```sql
+-- Write the log's rows to Parquet files
+CHECKPOINT;
+
+-- The same table, now with its three rows in a file
+SELECT name, rows_in_files
+FROM pondra.tables
+WHERE name = 'orders';
 ```
 
 ```text
-"untiered_rows":0
++--------+---------------+
+| name   | rows_in_files |
++--------+---------------+
+| orders | 3             |
++--------+---------------+
 ```
 
-## A process with no node
+A node's `/stats` counts the rows still waiting in the log, and reads `0` after a `CHECKPOINT`
+([HTTP API](/pondra/reference/http/)).
 
-A machine with the binary and access to the folder or bucket can read, and write, without running a
-node. `pondra sql` opens the catalog and reads the log tail and the Parquet files itself. Nothing
-has to be running for it to work.
-
-```bash
-pondra sql --dir lake "SELECT count(*) AS orders FROM orders"
-```
-
-```text
-+--------+
-| orders |
-+--------+
-| 3      |
-+--------+
-```
-
-An `INSERT` from `pondra sql` does its own work: it runs the query on that machine and writes the
-Parquet. The leader only records the files. If nobody leads, `pondra sql` leads for a moment to
-record them. [Clusters](/pondra/guides/clusters/) has the details.
-
-<Aside type="caution">
-Opening the catalog itself costs about 20 sequential requests to the bucket: about 0.2 s on local disk, and 3 to
-6 seconds on Cloudflare R2 from the 2-vCPU test sandbox. A read usually skips that: the leader leaves a snapshot of the
-catalog when it stops (and within a minute of a change while it runs), and `pondra sql` reads it with the catalog's log
-after it, so it sees every commit in the bucket. Only when more than 256 log files came after the snapshot does the read open the catalog. For fast reads on a
-bucket all the time, start a node (`pondra serve --reader`): it keeps the catalog in memory.
-</Aside>
-
-## The catalog is in the bucket
-
-The catalog is a small key-value store (SlateDB) kept inside the lake, in `catalog/`. It lists the
-tables, log segments and files, and holds views, tasks, functions, procedures, secrets (sealed) and
-the lakes attached. One process, the leader, writes it. Everyone reads it.
-
-So there is no metastore to run and no separate database to back up. The bucket is the only state,
-and nodes are disposable: a node's SSD cache holds only copies of objects that are in the bucket.
-
-## The leader, and what happens when it goes
+## The leader
 
 A node becomes leader by writing a small object, `cluster/term/N`, that fails if it already exists.
-Nodes check on each other over HTTP. If no peer still hears the leader, another node takes over after
-about 5 seconds (4.5 to 5.3 seconds measured with all nodes on one machine). The catalog fences the
-old leader, so once it is replaced it can't write. After a full shutdown, the first node started on
-the lake leads at once.
+If no peer still hears the leader over HTTP, another node takes over after about 5 seconds (4.5 to 5.3
+seconds measured with all nodes on one machine). The catalog fences the old leader, so it can't write
+once replaced. After a full shutdown, the first node started on the lake leads at once.
 
-The leader rewrites `cluster/alive/N` every 10 seconds, so a machine outside the cluster can tell a
-live leader from a dead one. A writer that can't reach the leader rings a bell in the lake, and a
-live leader rewrites its mark within a second or two. One that doesn't in 5 seconds is gone, killed
-or lost with its machine, and the writer takes over. On the leader's own machine a writer knows at
-once, from a file the leader holds open.
+The leader rewrites `cluster/alive/N` every 10 seconds, so a machine outside the cluster can tell a live
+leader from a dead one. A writer that can't reach the leader rings a bell in the lake, and a live leader
+rewrites its mark within a second or two. One that doesn't in 5 seconds is gone, and the writer takes over.
+On the leader's own machine a writer knows at once, from a file the leader holds open. [What it
+survives](/pondra/concepts/failures/) says what clients see meanwhile.
 
 ## Queries across nodes
 
@@ -227,11 +198,36 @@ spreads only when that pays. Nothing bigger has been measured.
 [Performance](/pondra/concepts/performance/#more-than-one-machine) has the numbers.
 </Aside>
 
-## Where next
+## A process with no node
 
-<CardGrid>
-  <LinkCard title="The lake format" description="What is in the folder, and who can read it." href="/pondra/concepts/lake-format/" />
-  <LinkCard title="Keyed tables" description="Upserts, deletes, merge tables and TTL." href="/pondra/concepts/keyed-tables/" />
-  <LinkCard title="Freshness and guarantees" description="When a write is safe, and when each reader sees it." href="/pondra/concepts/freshness-and-guarantees/" />
-  <LinkCard title="Design notes" description="Why it was built this way: the decision records." href="/pondra/concepts/design-notes/" />
-</CardGrid>
+A machine with the binary and access to the folder or bucket can read and write without a node.
+`pondra sql` opens the catalog and reads the log tail and the Parquet files itself.
+
+```bash
+pondra sql --lake lake "SELECT count(*) AS orders FROM orders"
+```
+
+```text
++--------+
+| orders |
++--------+
+| 3      |
++--------+
+```
+
+An `INSERT` from `pondra sql` does its own work: it runs the query on that machine and writes the
+Parquet. The leader only records the files. If nobody leads, `pondra sql` leads for a moment to
+record them. [Clusters](/pondra/guides/clusters/) has the details.
+
+<Aside type="caution">
+Opening the catalog costs about 20 sequential requests to the bucket: about 0.2 s on local disk, and 3 to 6 seconds
+on Cloudflare R2 from the 2-vCPU test sandbox. A read usually skips that: the leader leaves a snapshot of the catalog when it
+stops (and within a minute of a change while it runs), and `pondra sql` reads it with the log after it. Only when more than 256 log files came after the snapshot does it open
+the catalog. For fast reads on a bucket all the time, start a node (`pondra serve --reader`): it keeps the catalog in memory.
+</Aside>
+
+## Related
+
+- [What is in the lake's folder](/pondra/concepts/lake-format/): the files behind each step.
+- [What you can count on](/pondra/concepts/freshness-and-guarantees/): when a write is safe, and who sees it.
+- Design notes: [one for each decision](https://github.com/alimardon123/pondra/blob/main/docs/README.md), with its reasons.

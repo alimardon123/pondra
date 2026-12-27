@@ -1,0 +1,197 @@
+---
+title: Set memory and disk
+description: Set how much memory a node may use, and see what spills to disk, what is cached and what happens at the limit.
+---
+
+A node uses memory for its queries and its caches, and disk for what does not fit in memory: the sorts and joins that
+spill, and a copy of the objects it reads from a bucket. This page covers the setting that matters, what each part
+takes, and what a node does when it runs short of room.
+
+**When to use it:** a node runs out of memory or disk, or you run one on a small machine.
+
+## The one setting to know
+
+`--memory-gb`, or `PONDRA_MEMORY_GB`, is the memory for queries and every cache together. Unset, it is 72% of the
+machine's memory. A query that needs memory takes it from the caches first. A sort, join or aggregation that needs
+more than that spills to disk. In a container, the node reads the container's limit, so give the container one, as
+[Run in Docker](/pondra/guides/docker/#memory) shows.
+
+The setting is fixed when the node starts. It can't be changed in SQL:
+
+```sql
+-- The memory setting, and the variable that sets it
+SELECT variable, type
+FROM pondra.settings
+WHERE name = 'memory_gb';
+```
+
+```text
++------------------+------+
+| variable         | type |
++------------------+------+
+| PONDRA_MEMORY_GB | gb   |
++------------------+------+
+```
+
+`SET memory_gb = 4` is refused, and the error says to start the node with `--memory-gb` instead. `pondra sql` reads
+the variable from the environment, as it has no flag for it.
+
+## What spills to disk
+
+A sort, an aggregation, a join or a shuffle that needs more memory than it has doesn't fail. It writes the rest to a
+spill folder and goes on, more slowly. The folder is `PONDRA_SPILL_DIR`: the cache folder when one is set, else the
+temporary folder. The answer is the same either way.
+
+A shuffle across the nodes of a cluster holds `PONDRA_SHUFFLE_MEMORY_MB` (64 MB) of rows in each bucket before it
+writes them to disk.
+
+`PONDRA_SPILL_GB` caps how much may spill. Its default is the free space of that disk, less what the lake keeps for
+itself. Past the cap, the query is refused with `53100`. [EXPLAIN ANALYZE](/pondra/guides/slow-queries/#run-it-and-compare)
+shows each step's `spill_count` and `spilled_bytes`.
+
+This builds a lake of three million rows, then sorts them under 50 MB of memory:
+
+```bash
+# A lake of three million rows
+pondra sql --lake spill-lake "CREATE OR REPLACE TABLE t AS
+  SELECT x AS id, (x * 7919) % 100003 AS k
+  FROM generate_series(1, 3000000) g(x)" > /dev/null
+
+# The sort spills when its plan says so, and the answer is the same
+PONDRA_MEMORY_GB=0.05 pondra sql --lake spill-lake \
+  "EXPLAIN ANALYZE SELECT id, k FROM t ORDER BY k, id" \
+  | grep -q 'spill_count=[1-9]' && echo "the sort spilled to disk"
+PONDRA_MEMORY_GB=0.05 pondra sql --lake spill-lake \
+  "SELECT count(*) AS n FROM (SELECT id, k FROM t ORDER BY k, id) s"
+```
+
+```text
+the sort spilled to disk
++---------+
+| n       |
++---------+
+| 3000000 |
++---------+
+```
+
+## The caches
+
+Each cache is memory, and some are also copied to disk. Most share the one budget, `PONDRA_MEMORY_GB`. A cache with
+its own setting keeps that budget beside it:
+
+| Cache | What it keeps | Its own setting |
+|---|---|---|
+| Hot columns | The columns queries read lately, decoded, so a repeat query reads neither the bucket nor a file | `PONDRA_HOT_GB`, half the machine's memory |
+| Read cache | The byte ranges read from a bucket | `PONDRA_MEMORY_CACHE_MB` |
+| Remembered answers | A query's answer, until its table changes | none: it shares the budget |
+| Files from outside | Delta, Iceberg and URL files that are attached | `PONDRA_FILES_CACHE_MB` |
+| Function answers | The answers of a function that says `cache = '…'` | `PONDRA_FUNCTION_CACHE_MB` |
+| Pages | Answers of more than 10,000 rows, for the console's pages | `PONDRA_PAGES_MB` |
+
+The sizes of the caches with a budget of their own are the defaults shown here:
+
+```sql
+-- The budgets of the caches that have one, in megabytes
+SELECT variable, default_value
+FROM pondra.settings
+WHERE name IN ('memory_cache_mb', 'files_cache_mb', 'function_cache_mb', 'pages_mb')
+ORDER BY variable;
+```
+
+```text
++--------------------------+---------------+
+| variable                 | default_value |
++--------------------------+---------------+
+| PONDRA_FILES_CACHE_MB    | 512           |
+| PONDRA_FUNCTION_CACHE_MB | 256           |
+| PONDRA_MEMORY_CACHE_MB   | 1024          |
+| PONDRA_PAGES_MB          | 256           |
++--------------------------+---------------+
+```
+
+A lake held in memory, with `:memory:` or `connect()`, keeps up to `PONDRA_MEMORY_LAKE_GB` (a quarter of the machine's
+memory) there. Past it, its new files go to a folder on disk. Temporary tables share `PONDRA_TEMP_MB` (1024 MB), and a
+change past it is refused.
+
+The disk copy of a bucket's objects is the SSD cache, `PONDRA_CACHE_GB`. [Keep the lake in a bucket](/pondra/guides/object-storage/#the-disk-cache)
+says where it goes and how big it is.
+
+## Many queries at once
+
+A node runs `PONDRA_QUERIES` statements at once: four per core, and at least 16. The others wait their turn, in the order
+they came, for up to `PONDRA_QUEUE_SECS` (60 seconds). After that they are refused with `53300`: try again, or ask
+another node. Every running query takes its memory from the same budget, so more queries at once leave each less.
+
+```sql
+-- How many queries run at once, and how long one waits for its turn
+SELECT variable, shown_default
+FROM pondra.settings
+WHERE name IN ('queries', 'queue_secs')
+ORDER BY variable;
+```
+
+```text
++-------------------+--------------------------+
+| variable          | shown_default            |
++-------------------+--------------------------+
+| PONDRA_QUERIES    | four a core, 16 at least |
+| PONDRA_QUEUE_SECS | 60                       |
++-------------------+--------------------------+
+```
+
+Postgres cursors (`DECLARE … CURSOR`) share `PONDRA_CURSORS_MB`, the smaller of 1024 MB and a quarter of the memory.
+A `DECLARE` past it is refused with `53200`.
+
+A user can have a cap of their own on the memory their statements hold together. [Quotas](/pondra/guides/quotas/#cap-memory)
+has `MAX_MEMORY`.
+
+## What happens at the limit
+
+`PONDRA_MEMORY_MAX_GB` is the line past which the node stops a query, rather than being killed by the system. Its
+default is 85% of the machine's memory, or the container's. A query that grows past it is stopped with `53200`, and
+the other queries go on. The caches give way first: the least recently read columns go before any query is stopped.
+
+A stopped query that has never run before gets one more try, in a way that holds less. A sort takes a median, and a
+hash join becomes a merge join. It is stopped for good only if that passes the line too.
+
+An answer counts in memory until it is sent. An answer bigger than the memory is refused with `53200`, too. Ask for
+fewer rows, or write them out with `COPY (…) TO`.
+
+## Small machines
+
+Set the limit low, and queries spill rather than fail. Here are the settings of a small machine: two gigabytes for
+queries and caches together, and no disk copy of a bucket:
+
+```bash
+# Two gigabytes for queries and caches, and no SSD copy of a bucket
+PONDRA_MEMORY_GB=2 PONDRA_CACHE_GB=0 pondra sql --lake :memory: \
+  "SELECT variable, value FROM pondra.settings WHERE name IN ('memory_gb', 'cache_gb') ORDER BY variable"
+```
+
+```text
++------------------+-------+
+| variable         | value |
++------------------+-------+
+| PONDRA_CACHE_GB  | 0     |
+| PONDRA_MEMORY_GB | 2     |
++------------------+-------+
+```
+
+The program is small itself. On a 4-core machine it used 44 MB at rest, and 52 MB after one query over a million rows.
+[Performance](/pondra/concepts/performance/#small-on-disk-and-in-memory) has the measurements.
+
+Writes wait in memory too. A flood of rows waits in the log until it is tiered, and `--backlog` caps how many may wait
+(10 million by default). Lower it for less memory and fresher views.
+
+## Good to know
+
+- `SET memory_gb` is refused, and so is `pondra sql --memory-gb`: give the variable or the flag, and start the node again to change it.
+- A query stopped for memory answers `53200`, and a spill past `PONDRA_SPILL_GB` answers `53100`. [The errors](/pondra/reference/errors/) list the codes.
+- `pondra.settings` shows what each setting is now, and its default on this machine, with `value` and `shown_default`.
+
+## Related
+
+- [See why a query is slow](/pondra/guides/slow-queries/): the spill counts in a plan, and a query that runs out of memory.
+- [Watch a node](/pondra/guides/observability/): `peak_memory` for each statement in `pondra.history`.
+- [Limit what a user may use](/pondra/guides/quotas/): cap the memory and queries of each user.
+- [Environment variables](/pondra/reference/environment/#memory-and-disk): every memory and disk setting, with its default.

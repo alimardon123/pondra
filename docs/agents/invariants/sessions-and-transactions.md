@@ -34,7 +34,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    with a lease of `PONDRA_LOCK_LEASE_SECS` (60) that each lock request renews; a new leader starts
    with none, and a transaction's locks go once its commit is visible on the leader. COMMIT still
    checks under the lake's lock that every row it changed is at the version it read, so a lost or
-   lapsed lock, or a writer that takes none (a loading door, a UNIQUE table's write), makes a COMMIT
+   lapsed lock, or a writer that takes none (a loading door), makes a COMMIT
    refuse 40001 and never loses an update. Each row is held to the commit its own statement read it at
    (`txn::note`), locked or not: another session's change that a later statement saw is no conflict. Waits are first
    come, first served; a wait that would close a loop is 40P01 at once; `lock_timeout` is 55P03. `harness.py waits`,
@@ -51,7 +51,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    lake's lock** (`txn::autocommit`, `locks::take`, `locks::close`, ADR-067 §7): it registers as
    appending to its table in the request that grants its locks, and every writer that changes rows
    under the lake's lock (`txn::commit_here`, `change::run`, `iceberg::record`, `branch::refresh`)
-   closes the table's gate first, waiting for the appends in flight. Its locks go once its append is
+   closes the table's gate first, waiting for the appends in flight (but for a COMMIT that holds each of its rows' locks: 657). Its locks go once its append is
    answered; an answer lost in transit, or a server error from the leader (`log::Refusal::lost`:
    only a 4xx is the leader's own refusal), keeps them to the lease, since the append may still
    land. A closer waits at most 5 s (`GATE_WAIT`) for the appends in flight, then refuses with
@@ -62,7 +62,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    autocommitted** (`txn.rs`, ADR-067 §8–10): a DDL statement commits on its own with a notice that
    ROLLBACK won't undo it (refused on a table the transaction wrote, and under REPEATABLE READ); a
    savepoint keeps the transaction's kept writes and reads (`Mark`), and the row locks taken after
-   it stay to the end; after `PONDRA_TXN_IDLE_SECS` (600) without a statement (or the session's shorter
+   it go back with them (660); after `PONDRA_TXN_IDLE_SECS` (600) without a statement (or the session's shorter
    `idle_in_transaction_session_timeout`, by SET or startup option) the kept writes and the locks go, and every statement but BEGIN, COMMIT and ROLLBACK is refused 25P03 (a COMMIT too,
    saying nothing was committed). `harness.py begin`, `waits`.
 508. **Statements sent as one to the Postgres door are written together or not at all, and one sent alone opens no
@@ -114,6 +114,46 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    row that changed since is read again at the commit it was granted at. So of many workers each job goes to one, in the state it is
    read in. A part of a statement that locks rows is a step before the parts that read it (`with_writes::hoisted`), and what can't be
    locked so is refused, never read unlocked. A join's rows are locked table by table and read again together (`locks::passes_of`). A
-   change that takes no row lock (ADR-067 §3, §6) isn't seen so: a COMMIT refuses it, or the holder's (40001).
+   change that takes no row lock (one under REPEATABLE READ) isn't seen so: a COMMIT refuses it, or the holder's (40001).
    `cargo test --lib workers_take_each_job_once`, `a_read_that_passes_over_held_rows`, `a_joins_rows_are_locked_table_by_table`,
    `a_part_that_locks_its_rows_is_a_step`; `harness.py waits`.
+649. **A held row is waited for by every write of it, whatever its table is** (ADR-173): a READ COMMITTED statement locks the rows
+   it changes, a table's with a UNIQUE or without a key too. A change its leader works out under the lake's lock (`change::run`)
+   takes its rows' locks all at once and holds them until its commit is in (`locks::writing`), and never waits there: where
+   another holds one it is refused (55P03) with nothing written, and its node runs it as a transaction of its own, which waits
+   and works it out again (`write::by_leader`). Its job is one name on both ways, so a resend is a duplicate. More than
+   `LOCK_MAX` rows take no locks. `cargo test --lib a_held_row_is_waited_for_whatever_its_table_is`; `harness.py waits`.
+651. **A new value of a UNIQUE is locked by who gives it** (`txn::value_keys`, `hold_values`, ADR-174): as an ON key beside the rows'
+   keys, so two that give one wait for each other and the second is refused at its statement (23505), or goes on where the first rolled
+   back. Where another holds it, the table is asked first: a value a committed row has is refused at once and never waited for, or two
+   transactions that each took such a refusal back would wait in a loop. The locks are a schedule: COMMIT checks every value (236).
+   `cargo test --lib two_that_give_a_unique_one_new_value_wait_for_each_other`.
+670. **Each part of a WITH that writes reads the data as it was before the statement** (`txn::reading_as`, `Aside`, ADR-194): what the
+   parts before it wrote is out of its transaction's sight while it reads, and goes back whether it answered, failed or was dropped.
+   So no way to read a table knows about it, and another statement of the session, or its COMMIT, waits till they are back
+   (`all_there`): its rows, or the statement's, would be lost. Two parts never change one row (`unwritten`). `cargo test --lib what_a_statement_wrote_is_out_of_sight`.
+665. **A session's own tables, views, functions and secrets change through `temp::Session::put` alone**, which keeps what each was with
+   the open transaction, or with the statements sent with it (`txn::undoes`): a ROLLBACK, one to a savepoint and an error put it back
+   (`Sessions::undo`), as they drop the lake's writes. So a statement on them runs in any transaction, with no notice, and a new kind of
+   object is one more `Own`. `cargo test --lib statements_sent_together_change_a_temporary_table`, `a_rollback_undoes_a_copy_into`;
+   `tests/forms/temp_transactions.slt`.
+664. **Rows of a table with an enforced UNIQUE go in unchecked only where they give it no value, and say so** (`txn::gives_unique`,
+   `Looked::uniques`, ADR-187): an UPDATE that sets neither the key nor a UNIQUE's column, or a DELETE, under its rows' locks. The log
+   takes them while the table has the UNIQUEs they name (`Src::keeps_uniques`), and their leader carries out any other. They bring
+   their row's old value back, so a writer under the lake's lock that may take a value from a row closes the table's gate before it
+   reads, a loading door's rows too (`constraints::append`). `cargo test --lib a_change_that_gives_no_unique_a_value`.
+657. **A `COMMIT` leaves its tables open only where it holds the lock of every row it writes** (`txn::holds_its_rows`, `locks::holds`,
+   ADR-183), as its leader finds in its own book, and keeps them until it has landed (`locks::kept`). Rows outside a transaction go in
+   beside it: they were changed under their own rows' locks and say so (`Part::locked`), so the log sends no `COMMIT` back for them. The
+   leader believes that only of an owner it has as appending to the table now (`locks::lands`), not of one that an earlier leader let
+   in. `cargo test --lib a_commit_that_holds_its_rows_locks`.
+675. **Rows changed under row locks go into the log only while their leader has those locks, which then last until the commit is in**
+   (`log::Landing`, `locks::lands`, `locks::landed`), however long the bucket takes: one that gave them to the next writer meanwhile had
+   it read the row as it was before, and write over this one. Rows whose locks ran out on their way, or came from a leader before this
+   one, are sent back as met (`Ack::met`) and worked out again; their mark stays, so a job is still done once.
+   `cargo test --lib rows_whose_locks_ran_out a_lock_lasts_until_its_rows_are_in`.
+660. **A lock is let go of before its transaction ends only where no kept row was changed under it** (`locks::Table::back_to`, ADR-184).
+   Each is of the part of its transaction that first took it (`Txn::part`, a savepoint begins one), and `ROLLBACK TO` lets go of
+   those of the parts it undoes, whose writes are gone. One taken before the savepoint stays, asked for again since or not. A `DO
+   NOTHING` waits for who holds the row it finds and keeps no lock on it (`txn::looked_past`). A request to let go of a part is one an
+   older leader reads as asking for nothing, never as a release of all. `cargo test --lib a_transaction_keeps_no_lock_it_has_no_use_for`.

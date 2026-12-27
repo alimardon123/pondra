@@ -124,3 +124,49 @@ SELECT * FROM (SELECT jb.id, id FROM dk_ev) q ORDER BY 2
 NULL 2
 NULL 3
 NULL 10
+
+# The column may have its name from an alias: a list's is no table's (the key was looked for in lower case, NULL with no word).
+statement ok
+CREATE TABLE dk_raw (id INT, v JSONB, st STRUCT("userId" INT, low INT))
+
+statement ok
+INSERT INTO dk_raw VALUES (1, '{"userId": 5, "madeAt": "2026-12-27T00:00:00", "ÖdemeNo": 3}', {userId: 7, low: 8})
+
+query I
+WITH e AS (SELECT v AS payload FROM dk_raw) SELECT payload.userId FROM e
+----
+5
+
+query I
+SELECT payload.userId FROM (SELECT v::jsonb AS payload FROM dk_raw) q
+----
+5
+
+query II
+SELECT payload.userId, s.low FROM (SELECT v payload, st s FROM dk_raw) q WHERE s.userId > 1
+----
+5 8
+
+statement ok
+CREATE VIEW dk_named AS SELECT payload.userId, id FROM (SELECT v payload, id FROM dk_raw) q
+
+query II
+SELECT userId, id FROM dk_named
+----
+5 1
+
+# (a FROM that names no table: a function's, a comparison's; and a key that begins with a letter outside ASCII)
+query I
+SELECT extract(year FROM v.madeAt::timestamp) FROM dk_raw
+----
+2026
+
+query I
+SELECT id FROM dk_raw WHERE 5 IS NOT DISTINCT FROM v.userId::int
+----
+1
+
+query I
+SELECT v.ÖdemeNo FROM dk_raw
+----
+3

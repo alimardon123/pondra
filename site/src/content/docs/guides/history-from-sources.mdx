@@ -1,0 +1,146 @@
+---
+title: One history from several systems
+description: Put a customer's name, city and tier, each from a system of its own, into one history of the customer.
+---
+
+import Ways from '../../../components/Ways.astro';
+
+A customer's name may come from a CRM, their city from nightly loads of an address file, and their loyalty tier from a third
+system. This page makes one history of the customer: a new version each time any source changes a value.
+
+**When to use it:** you need to know what all your systems said about someone, or something, on a given day.
+
+## Keep a history of each source
+
+A [history view](/pondra/guides/history/) reads one source, so make one for each:
+
+```sql
+-- A CRM table, with the time of each update
+CREATE TABLE crm (
+  customer_id BIGINT,
+  name        VARCHAR,
+  updated_at  BIGINT
+);
+
+INSERT INTO crm VALUES
+  (1, 'ann', 1),
+  (2, 'bob', 1),
+  (1, 'ann lee', 4);
+
+-- Address loads, with the time of each load
+CREATE TABLE address_loads (
+  customer_id BIGINT,
+  city        VARCHAR,
+  loaded_at   BIGINT
+);
+
+INSERT INTO address_loads VALUES
+  (1, 'paris', 1),
+  (2, 'nyc', 1),
+  (1, 'paris', 2),
+  (2, 'nyc', 2),
+  (1, 'rome', 3),
+  (2, 'nyc', 3);
+
+-- Loyalty tiers, with the time they were joined
+CREATE TABLE loyalty (
+  customer_id BIGINT,
+  tier        VARCHAR,
+  joined_at   BIGINT
+);
+
+INSERT INTO loyalty VALUES (2, 'gold', 2);
+
+-- A history of the CRM rows, keyed by customer
+CREATE MATERIALIZED VIEW crm_history (PRIMARY KEY (customer_id))
+WITH (scd = 2, sequence_by = updated_at) AS
+  SELECT customer_id, name, updated_at
+  FROM crm;
+
+-- A history of the address loads
+CREATE MATERIALIZED VIEW address_history (PRIMARY KEY (customer_id))
+WITH (scd = 2, sequence_by = loaded_at) AS
+  SELECT customer_id, city, loaded_at
+  FROM address_loads;
+
+-- A history of the loyalty tiers
+CREATE MATERIALIZED VIEW loyalty_history (PRIMARY KEY (customer_id))
+WITH (scd = 2, sequence_by = joined_at) AS
+  SELECT customer_id, tier, joined_at
+  FROM loyalty;
+```
+
+## Put them together
+
+One view puts the versions of the three side by side:
+
+1. `UNION ALL` the versions, each source with its own columns and NULL for the others.
+2. Carry each value forward with `last_value(…) IGNORE NULLS`. `DISTINCT` keeps one row where
+   two sources change at the same instant.
+3. Keep an instant only when something changed. The nightly loads that said `paris` again are left
+   out here.
+4. End each version where the next one starts.
+
+```sql
+-- Every change to a customer, with the time span it held
+CREATE VIEW customer_history AS
+WITH versions AS (
+  SELECT customer_id, __start_at, name, NULL AS city, NULL AS tier
+  FROM crm_history
+  UNION ALL SELECT customer_id, __start_at, NULL, city, NULL FROM address_history
+  UNION ALL SELECT customer_id, __start_at, NULL, NULL, tier FROM loyalty_history
+),
+carried AS (
+  SELECT DISTINCT customer_id, __start_at,
+    last_value(name) IGNORE NULLS OVER w AS name,
+    last_value(city) IGNORE NULLS OVER w AS city,
+    last_value(tier) IGNORE NULLS OVER w AS tier
+  FROM versions
+  WINDOW w AS (PARTITION BY customer_id ORDER BY __start_at)
+),
+marked AS (
+  SELECT *,
+    (name, city, tier) IS DISTINCT FROM lag((name, city, tier)) OVER w AS changed
+  FROM carried
+  WINDOW w AS (PARTITION BY customer_id ORDER BY __start_at)
+)
+SELECT customer_id, __start_at, lead(__start_at) OVER w AS __end_at, name, city, tier
+FROM marked
+WHERE changed
+WINDOW w AS (PARTITION BY customer_id ORDER BY __start_at);
+```
+
+<Ways sql={`SELECT *
+FROM customer_history
+ORDER BY customer_id, __start_at`} />
+
+```text
+customer_id  __start_at  __end_at  name     city   tier
+1            1           3         ann      paris
+1            3           4         ann      rome
+1            4                     ann lee  rome
+2            1           2         bob      nyc
+2            2                     bob      nyc    gold
+```
+
+Ten source rows give five versions.
+
+## Ask what was true on a day
+
+The customer as they were on a given day is the version that was open then:
+
+<Ways sql={`SELECT customer_id, name, city, tier
+FROM customer_history
+WHERE 2 >= __start_at AND (2 < __end_at OR __end_at IS NULL)
+ORDER BY customer_id`} />
+
+```text
+customer_id  name  city   tier
+1            ann   paris
+2            bob   nyc    gold
+```
+
+## Related
+
+- [Keep each row's history](/pondra/guides/history/): the history of one table, and how versions are ordered.
+- [Flows](/pondra/guides/flows/): views that read views, and checks on the way.

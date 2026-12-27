@@ -10,7 +10,7 @@
 //! Cursors move forward only (NO SCROLL, Postgres's default): SCROLL, BINARY and the backward moves
 //! are refused by name. A cursor without HOLD lives as long as the transaction it was declared in,
 //! as in Postgres: it keeps that transaction's id, and `sweep` drops it once the session's open
-//! transaction is no longer that one. A WITH HOLD cursor lives until CLOSE or the session's end.
+//! transaction is no longer that one. A WITH HOLD cursor that a COMMIT made its own lives until CLOSE or the session's end.
 //!
 //! The answers the node's cursors hold are kept within a budget together: `PONDRA_CURSORS_MB`, or by
 //! default a quarter of the node's memory up to 1024 MB (`budget`). A DECLARE that would pass it is
@@ -45,7 +45,8 @@ pub(crate) struct Cursor {
     batches: Vec<RecordBatch>,
     batch: usize,        // the batch the next row is in
     row: usize,          // and its row in that batch
-    txn: Option<String>, // the transaction it was declared in (None: WITH HOLD)
+    txn: Option<String>, // the transaction it was declared in, till a COMMIT for one WITH HOLD
+    hold: bool,
     bytes: usize,        // what its answer holds in memory, counted as pages.rs counts an answer
 }
 
@@ -81,7 +82,7 @@ fn declare(s: &str) -> Option<Result<Cmd>> {
     let Some(f) = FOR.captures(&c[3]) else { return Some(Err(syntax(&c[3]))) };
     let query = f[2].trim().to_string();
     let first = crate::text::first_word(&query).split_whitespace().next().unwrap_or_default().to_uppercase();
-    if !(["SELECT", "WITH", "VALUES", "TABLE"].contains(&first.as_str()) || query.starts_with('(')) {
+    if !(["SELECT", "WITH", "VALUES", "TABLE", "FROM"].contains(&first.as_str()) || query.starts_with('(')) {
         return Some(Err(coded("42601", "DECLARE … FOR takes a query: SELECT, WITH, VALUES or TABLE")));
     }
     let hold = f.get(1).is_some_and(|h| h.as_str().eq_ignore_ascii_case("with"));
@@ -139,7 +140,7 @@ pub async fn run(app: &App, cmd: Cmd, role: Role, scope: &crate::rights::Scope) 
     if role < Role::Read {
         return Err(coded("28000", "sign in first"));
     }
-    sweep();
+    sweep(false);
     match cmd {
         Cmd::Declare { name, hold, query } => declare_as(app, &name, hold, &query, scope).await,
         Cmd::Fetch { name, rows } => fetch(&name, rows, false),
@@ -152,10 +153,10 @@ pub async fn run(app: &App, cmd: Cmd, role: Role, scope: &crate::rights::Scope) 
 async fn declare_as(app: &App, name: &str, hold: bool, query: &str, scope: &crate::rights::Scope) -> Result<Answer> {
     let node = crate::temp::here().ok_or_else(|| coded("0A000", NO_SESSION))?; // (its session, and its node's cursors)
     let session = node.name.clone();
-    let in_txn = match hold {
-        true => None,
-        false => Some(txn::id().ok_or_else(|| coded("25P01", "DECLARE CURSOR can only be used in transaction blocks"))?),
-    };
+    let in_txn = txn::id();
+    if in_txn.is_none() && !hold {
+        return Err(coded("25P01", "DECLARE CURSOR can only be used in transaction blocks"));
+    }
     free(&node, name)?; // (before the query runs: a name taken is answered at once)
     let batches = crate::app::answering(crate::headings::written(query), app.query(query, None, scope)).await?; // (its rows are what FETCH answers)
     let schema = match batches.first() {
@@ -172,7 +173,7 @@ async fn declare_as(app: &App, name: &str, hold: bool, query: &str, scope: &crat
     match all.entry(session).or_default().entry(name.to_string()) {
         Entry::Occupied(_) => Err(taken(name)),
         Entry::Vacant(v) => {
-            v.insert(Cursor { schema, batches, batch: 0, row: 0, txn: in_txn, bytes });
+            v.insert(Cursor { schema, batches, batch: 0, row: 0, txn: in_txn, hold, bytes });
             Ok(Answer::Done(crate::answer::Kind::new("DECLARE CURSOR"), None))
         }
     }
@@ -277,15 +278,20 @@ fn close_as(name: Option<String>) -> Result<Answer> {
     }
 }
 
-/// Drops the current session's cursors without HOLD whose transaction is no longer its open one
-/// (a COMMIT or ROLLBACK ended it, or another began). Run before each cursor statement and after a
+/// Drops the current session's cursors whose transaction is no longer its open one (a COMMIT or ROLLBACK ended it, or another
+/// began), but for those WITH HOLD that it `committed`, which outlive it. Run before each cursor statement and after a
 /// COMMIT or ROLLBACK, so their answers' memory goes at once.
-pub fn sweep() {
+pub fn sweep(committed: bool) {
     let now = txn::id(); // (taken before the lock: txn.rs has its own)
     let Some(node) = crate::temp::here() else { return }; // (no session here: no cursors to sweep)
     let mut all = node.at.cursors.lock().unwrap();
     if all.get_mut(&node.name).is_some_and(|cs| {
-        cs.retain(|_, c| c.txn.is_none() || c.txn == now);
+        cs.retain(|_, c| {
+            if c.txn != now && c.hold && committed {
+                c.txn = None;
+            }
+            c.txn.is_none() || c.txn == now
+        });
         cs.is_empty()
     }) {
         all.remove(&node.name);
@@ -296,7 +302,7 @@ pub fn sweep() {
 /// such cursor), and none for the statements that send no rows.
 pub fn columns(cmd: &Cmd) -> Result<Option<SchemaRef>> {
     let Cmd::Fetch { name, .. } = cmd else { return Ok(None) };
-    sweep();
+    sweep(false);
     let node = crate::temp::here().ok_or_else(|| missing(name))?;
     let all = node.at.cursors.lock().unwrap();
     let c = all.get(&node.name).and_then(|cs| cs.get(name)).ok_or_else(|| missing(name))?;
@@ -313,7 +319,7 @@ mod tests {
     #[test]
     fn two_nodes_keep_their_cursors_apart() {
         let (a, b) = (Arc::new(crate::temp::Sessions::default()), Arc::new(crate::temp::Sessions::default()));
-        let cursor = Cursor { schema: Arc::new(datafusion::arrow::datatypes::Schema::empty()), batches: vec![], batch: 0, row: 0, txn: None, bytes: 0 };
+        let cursor = Cursor { schema: Arc::new(datafusion::arrow::datatypes::Schema::empty()), batches: vec![], batch: 0, row: 0, txn: None, hold: false, bytes: 0 };
         a.cursors.lock().unwrap().entry("ann~c".to_string()).or_default().insert("c".to_string(), cursor);
         assert!(a.cursors.lock().unwrap().contains_key("ann~c"), "a holds ann's cursor");
         assert!(!b.cursors.lock().unwrap().contains_key("ann~c"), "b counts apart: no cursor there");

@@ -1,0 +1,279 @@
+---
+title: Give rows a key
+description: Keep one row for each key, replace it with an upsert, look one up, keep the latest by time, or add up numbers by key.
+setup: |
+  DROP TABLE IF EXISTS members, visits, trackers, totals PURGE;
+  CREATE TABLE members (
+    id   BIGINT PRIMARY KEY,
+    name VARCHAR,
+    plan VARCHAR
+  );
+  INSERT INTO members VALUES
+    (1, 'ann', 'free'),
+    (2, 'bob', 'free'),
+    (3, 'cy', 'pro')
+after:
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+A table with a `PRIMARY KEY` keeps one row for each key. A new row with a key the table already holds replaces the old one,
+so the table always shows the latest state of each thing: a member, a device or a price. A plain `INSERT` of that key
+is refused, so a replacement is always a choice you make.
+
+| You have | Use |
+|---|---|
+| a table that should keep one row for each thing | [Make a keyed table](#make-a-keyed-table) |
+| a table of rows that are there already | [Add a key to a table with rows](#add-a-key-to-a-table-with-rows) |
+| a program that asks for one key at a time | [Look one row up](#look-one-row-up) |
+| events that can arrive late | [Keep the latest by time](#keep-the-latest-by-time) |
+| amounts that must add up for each key | [Add up numbers by key](#add-up-numbers-by-key) |
+
+The examples start from three members, one row each, keyed by `id`:
+
+```sql
+-- Members, one row each
+SELECT * FROM members ORDER BY id;
+```
+
+```text
++----+------+------+
+| id | name | plan |
++----+------+------+
+| 1  | ann  | free |
+| 2  | bob  | free |
+| 3  | cy   | pro  |
++----+------+------+
+```
+
+<Connect />
+
+## Make a keyed table
+
+`PRIMARY KEY` on a column makes the table keyed. Each key may appear once, and its columns can't be `NULL`.
+
+```sql
+-- One row for each member, found by id
+CREATE OR REPLACE TABLE members (
+  id   BIGINT PRIMARY KEY,
+  name VARCHAR,
+  plan VARCHAR
+);
+
+INSERT INTO members VALUES
+  (1, 'ann', 'free'),
+  (2, 'bob', 'free');
+
+-- Bob upgrades: his row is replaced, not added to
+INSERT OR REPLACE INTO members VALUES (2, 'bob', 'pro');
+
+-- Who is on which plan now
+SELECT * FROM members ORDER BY id;
+```
+
+```text
++----+------+------+
+| id | name | plan |
++----+------+------+
+| 1  | ann  | free |
+| 2  | bob  | pro  |
++----+------+------+
+```
+
+The same replacement from a client is `append`. It writes each row by its key, so sending the same row twice leaves one row.
+
+<Ways sql={`-- Bob's plan is pro, under his key
+INSERT OR REPLACE INTO members VALUES (2, 'bob', 'pro')`} python={`# Bob's plan is pro, under his key
+db.append("members", [{"id": 2, "name": "bob", "plan": "pro"}])`} javascript={`// Bob's plan is pro, under his key
+await db.append("members", [{ id: 2, name: "bob", plan: "pro" }]);`} then={`-- Bob is on the pro plan
+SELECT * FROM members WHERE id = 2`} />
+
+```text
++----+------+------+
+| id | name | plan |
++----+------+------+
+| 2  | bob  | pro  |
++----+------+------+
+```
+
+[Update, delete and merge](/pondra/guides/change-rows/) has `ON CONFLICT`, which keeps or changes the row that is there.
+
+## Add a key to a table with rows
+
+`ALTER TABLE … ADD PRIMARY KEY` makes a table that has rows into a keyed one. The rows must give each key once, and
+no key column may be `NULL`. A table with a repeated key is refused, and stays as it was.
+
+```sql
+-- Visits, with no key yet
+CREATE TABLE visits (id BIGINT, member_id BIGINT, page VARCHAR);
+
+INSERT INTO visits VALUES
+  (1, 1, 'home'),
+  (2, 2, 'cart'),
+  (3, 1, 'pay');
+
+-- Make id the key, now that the rows are in
+ALTER TABLE visits ADD PRIMARY KEY (id);
+
+-- The key the table now has
+SELECT constraint_name, constraint_type
+FROM information_schema.table_constraints
+WHERE table_name = 'visits';
+```
+
+```text
++-----------------+-----------------+
+| constraint_name | constraint_type |
++-----------------+-----------------+
+| visits_pkey     | PRIMARY KEY     |
++-----------------+-----------------+
+```
+
+[ALTER TABLE](/pondra/sql/alter-table/#add-a-key) has the rest.
+
+## Look one row up
+
+A keyed table answers a lookup of one key without planning a query, so a program can ask for a member by id and get the
+row at once. A key that isn't there gives `None` in Python, and `null` in JavaScript.
+
+```python
+import pondra
+
+db = pondra.connect("http://localhost:8080")
+
+# The row with key 2, and the row with key 8, which is not there
+print(db.lookup("members", 2), db.lookup("members", 8))
+```
+
+```text
+{'id': 2, 'name': 'bob', 'plan': 'free'} None
+```
+
+Over HTTP, `GET /lookup/members/2` gives the same row, and in SQL a `WHERE id = 2` does.
+
+A query that finds rows by another column is answered from the table's columns in memory, with no plan, while they are
+held there. It takes `=`, `IN`, `= ANY` and `IS [NOT] NULL` joined by `AND`, and beside them `<>`, or `<`, `>` and `BETWEEN`
+on whole numbers. It can end with `ORDER BY`, `LIMIT` and `OFFSET`, and finds up to 2,000 rows. Anything else is planned,
+with the same answer.
+
+```sql
+-- Members on the free plan, the newest first
+SELECT id, name
+FROM members
+WHERE plan = 'free'
+ORDER BY id DESC
+LIMIT 10;
+```
+
+```text
++----+------+
+| id | name |
++----+------+
+| 2  | bob  |
+| 1  | ann  |
++----+------+
+```
+
+A join reads each table after the first by its whole key. So a visit with the name of its member takes two lookups:
+
+```sql
+-- Each visit with the name of its member
+SELECT v.id, v.page, m.name
+FROM visits v
+JOIN members m ON m.id = v.member_id
+WHERE v.id = 2;
+```
+
+```text
++----+------+------+
+| id | page | name |
++----+------+------+
+| 2  | cart | bob  |
++----+------+------+
+```
+
+A condition on a joined table, or another kind of join, is planned, with the same answer.
+
+## Keep the latest by time
+
+`SEQUENCE BY` names the column that gives each row its event time. The row with the latest event time is the current one,
+not the row that arrived last. A late row, from an earlier time, doesn't replace a newer one.
+
+```sql
+-- One current place for each tracker, by the time it was seen
+CREATE TABLE trackers (
+  id    VARCHAR PRIMARY KEY,
+  seen  TIMESTAMP,
+  place VARCHAR
+) SEQUENCE BY seen;
+
+INSERT INTO trackers VALUES
+  ('t1', TIMESTAMP '2026-09-27 10:05:00', 'Oslo');
+
+-- A row seen earlier arrives late, and does not replace the newer one
+INSERT OR REPLACE INTO trackers VALUES
+  ('t1', TIMESTAMP '2026-09-27 10:01:00', 'Lima');
+
+-- The place each tracker was seen at last
+SELECT * FROM trackers ORDER BY id;
+```
+
+```text
++----+---------------------+-------+
+| id | seen                | place |
++----+---------------------+-------+
+| t1 | 2026-09-27T10:05:00 | Oslo  |
++----+---------------------+-------+
+```
+
+[How rows are kept by key](/pondra/concepts/keyed-tables/#how-the-files-are-kept) explains how the
+current row is found.
+
+## Add up numbers by key
+
+A merge table has a key, and combines the rows that share it. Each column except the key names how to combine its
+values: `MERGE sum`, `count`, `min` or `max`. Every such column needs one, or `CREATE` is refused.
+
+```sql
+-- Each member's count of visits and total spent, added up by key
+CREATE TABLE totals (
+  member VARCHAR PRIMARY KEY,
+  n      BIGINT MERGE sum,
+  total  DOUBLE MERGE sum
+);
+
+INSERT INTO totals VALUES
+  ('ann', 1, 5.0),
+  ('bob', 1, 2.0);
+
+-- A second order from ann adds to her row
+INSERT INTO totals VALUES ('ann', 1, 7.0);
+
+-- Each member's sums
+SELECT * FROM totals ORDER BY member;
+```
+
+```text
++--------+---+-------+
+| member | n | total |
++--------+---+-------+
+| ann    | 2 | 12.0  |
+| bob    | 1 | 2.0   |
++--------+---+-------+
+```
+
+A merge table takes `INSERT` only, since its rows combine as they are read. [Keyed tables](/pondra/concepts/keyed-tables/#totals-by-key) explains it.
+
+## Good to know
+
+- A plain `INSERT` of a key the table holds is refused with `23505`, as in Postgres. Use `INSERT OR REPLACE` or `ON CONFLICT`.
+- A key's columns are `NOT NULL`. A load (`append`, `COPY` or Kafka) replaces a key's row too.
+- `UPDATE` and `DELETE` find a row by its key. On a merge table they are refused with `0A000`.
+- `WITH (key = 'id')` is refused. Write `PRIMARY KEY` in the column or as a clause of the table.
+
+## Related
+
+- [Update, delete and merge](/pondra/guides/change-rows/): change the rows of a keyed table, with `WHERE`, `ON CONFLICT` and `MERGE`.
+- [How rows are kept by key](/pondra/concepts/keyed-tables/): why a key makes a lookup and a change quick.
+- [Refuse bad rows](/pondra/guides/rules/): `NOT NULL`, `CHECK`, `UNIQUE` and foreign keys, next to the key.

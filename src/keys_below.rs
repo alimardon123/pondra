@@ -37,7 +37,8 @@
 //! TPC-H plan that holds and one of the three TPC-DS ones (q38 and q75 as before); at SF1 none holds
 //! (`logs/round36/keys-held-2026-12-01.txt`). A filter that keeps most rows costs its checks and saves nothing, the
 //! more so where an aggregate groups few keys or a join below already dropped the rows. So each filter, once it has
-//! checked `TRIAL` rows, stops checking if it kept more than `KEPT` of them; the others go on.
+//! checked `TRIAL` rows, stops checking if it kept more than `KEPT` of them; the others go on. The keys of a build in
+//! parts are one table of bits, asked once a row (ADR-192: TPC-DS q38 at SF5, whose rows are held so, 0.77x).
 //!
 //! `KeysBelow` puts one under each grouping aggregate reached from a hash join's probe side through operators that pass
 //! rows as they are (projections, exchanges, filters), or where there is none, under the first such filter of `COSTLY`

@@ -253,7 +253,7 @@ pub fn mixed(said: &str) -> bool {
 /// ours put in its place, which is of no type to DataFusion too, so it types the column by the others and casts the
 /// parameter to that; then the text goes back in, under that cast. Where a column holds no bare text, or its others don't
 /// agree either, it is refused in Postgres's words.
-pub async fn values(state: &SessionState, mut stmt: Statement, refused: DataFusionError) -> Result<LogicalPlan> {
+pub async fn values(state: &SessionState, sql: &str, mut stmt: Statement, refused: DataFusionError) -> Result<LogicalPlan> {
     let mut texts = Texts::default();
     if let Some(tree) = tree(&mut stmt) {
         let _ = crate::walk::visit_mut(tree, &mut texts);
@@ -261,7 +261,7 @@ pub async fn values(state: &SessionState, mut stmt: Statement, refused: DataFusi
     if !texts.found {
         return Err(worded(refused));
     }
-    let plan = match state.statement_to_plan(stmt).await {
+    let plan = match crate::whole_groups::planned(state, sql, stmt).await {
         Ok(plan) => plan,
         Err(e) if e.to_string().contains(TAKEN) => return Err(worded(refused)), // (a PREPARE that names its parameters' types has none of ours)
         Err(e) => return Err(worded(e)),

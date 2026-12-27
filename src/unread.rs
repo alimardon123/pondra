@@ -8,16 +8,17 @@
 //!
 //! Where the scan both looks keys up and is filtered, whichever takes less time goes first (`First`): a year's orders are a
 //! seventh of them all, but those of the hundred customers a change is of are one in fifteen hundred, so their year is asked
-//! of those alone. A condition that may fail on a row goes first always: no key's lookup is to hide what it says.
+//! of those alone. So do the rows it leaves out by a key that takes a hash to find (`left_out`, `Unread::later`). A condition that may fail on a row goes first always: no key's lookup is to hide what it says.
 //!
 //! The rows, their order, their errors and the plan (`shown`) are the filter's own.
 use crate::clock::Instant;
 use crate::in_turn::{trues, turned, InTurn, Kept, Term};
 use crate::kept_keys::{Asks, Lookups};
+use crate::left_out::LeftOut;
 use crate::narrow::{compared, wide, Base};
 use crate::shown::{each, in_place, Runs, ShownExec};
 use crate::undecided::may_fail;
-use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, Scalar, UInt32Array};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch, RecordBatchOptions, Scalar, UInt32Array};
 use datafusion::arrow::buffer::BooleanBuffer;
 #[cfg(feature = "lake")]
 use datafusion::arrow::compute::kernels::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
@@ -33,7 +34,7 @@ use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricType, MetricsSet, RatioMetrics};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
-use futures::{stream::poll_fn, Stream, StreamExt, TryStreamExt};
+use futures::{future::BoxFuture, stream::poll_fn, Stream, StreamExt, TryFutureExt, TryStreamExt};
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -63,13 +64,20 @@ impl Cell {
         Ok(self.array.clone())
     }
 
+    /// The rows `at` of it, as they are held.
+    pub fn at(&self, at: &UInt32Array) -> Result<Cell> { Ok(Cell { array: take(&self.array, at, None)?, ..self.clone() }) }
+
     /// The rows, `at` or all, whose value compares so with `than`, where that is told from how it is held (`narrow::compared`).
     fn compared(&self, at: Option<&UInt32Array>, op: Operator, than: &ArrayRef) -> Result<Option<BooleanBuffer>> {
-        if matches!(self.from, Base::Itself) {
+        if matches!(self.from, Base::Itself) && self.of != DataType::Boolean {
             return Ok(None);
         }
         let some = at.map(|at| take(&self.array, at, None)).transpose()?;
-        Ok(compared(some.as_ref().unwrap_or(&self.array), &self.of, self.from, op, than))
+        let held = some.as_ref().unwrap_or(&self.array);
+        Ok(match (held.as_boolean_opt(), than.as_boolean_opt()) {
+            (Some(held), Some(than)) => flags(held, op, than.value(0)),
+            _ => compared(held, &self.of, self.from, op, than),
+        })
     }
 
     /// The rows whose value, no NULL, compares so with `value`, one of the column's type: told from how the column is held
@@ -93,20 +101,39 @@ impl Cell {
     }
 }
 
+/// The rows of a BOOLEAN that compare so with `than`, 64 at once: Arrow's kernel makes a byte's work of each row, a third of a sum
+/// over a keyed table, whose every scan asks `_deleted IS DISTINCT FROM true`.
+fn flags(held: &BooleanArray, op: Operator, than: bool) -> Option<BooleanBuffer> {
+    if !matches!(op, Operator::Eq | Operator::NotEq | Operator::IsDistinctFrom | Operator::IsNotDistinctFrom) {
+        return None;
+    }
+    let is = if than != (op == Operator::NotEq) { held.values().clone() } else { !held.values() };
+    let is = held.nulls().map_or_else(|| is.clone(), |valid| &is & valid.inner()); // (a null compares with neither)
+    Some(if op == Operator::IsDistinctFrom { !&is } else { is })
+}
+
 /// A batch's columns as they are held (the module's doc), and its rows.
 pub(crate) struct Unread {
     pub cells: Vec<Cell>,
     pub rows: usize,
+    /// What some of its rows are to be left out by yet, each beside the columns of their key (`Unread::stay`).
+    pub later: Vec<(Vec<Cell>, Arc<LeftOut>)>,
 }
 
 impl From<RecordBatch> for Unread {
     fn from(b: RecordBatch) -> Unread {
         let rows = b.num_rows();
-        Unread { cells: b.columns().iter().map(|a| Cell::from(a.clone())).collect(), rows }
+        Unread::of(b.columns().iter().map(|a| Cell::from(a.clone())).collect(), rows)
     }
 }
 
 impl Unread {
+    /// `rows` rows, the columns `cells`.
+    pub fn of(cells: Vec<Cell>, rows: usize) -> Unread { Unread { cells, rows, later: vec![] } }
+
+    /// Those of the rows `kept` that aren't left out by their key.
+    fn stay(&mut self, kept: Kept) -> Result<Kept> { self.later.iter_mut().try_fold(kept, |kept, (key, out)| out.among(key, kept)) }
+
     /// The rows (`at`, or all) a condition is true on: it is given the columns it reads, which `schema` names.
     pub fn trues(&mut self, t: &Term, schema: &SchemaRef, at: Option<&UInt32Array>) -> Result<BooleanBuffer> {
         if let (Some((op, than)), &[c]) = (&t.than, &t.reads[..]) {
@@ -120,17 +147,17 @@ impl Unread {
         trues(t.narrow.evaluate(&read)?, rows)
     }
 
-    /// Its columns `out` (all of them: None) of the rows kept, still unread.
+    /// Its columns `out` (all of them: None) of the rows kept, still unread. (None are left out later: `stay` said which are kept.)
     pub fn kept(self, kept: Kept, out: Option<&[usize]>) -> Result<Unread> {
         let cells = match out {
             Some(out) => out.iter().map(|&c| self.cells[c].clone()).collect(),
             None => self.cells,
         };
         let of = |rows: usize, pick: &dyn Fn(&ArrayRef) -> Result<ArrayRef>| {
-            Ok(Unread { cells: cells.iter().map(|c| Ok(Cell { array: pick(&c.array)?, ..c.clone() })).collect::<Result<_>>()?, rows })
+            Ok(Unread::of(cells.iter().map(|c| Ok(Cell { array: pick(&c.array)?, ..c.clone() })).collect::<Result<_>>()?, rows))
         };
         match kept {
-            Kept::All => Ok(Unread { cells, rows: self.rows }),
+            Kept::All => Ok(Unread::of(cells, self.rows)),
             Kept::At(at) => of(at.len(), &|a| Ok(take(a, &at, None)?)),
             Kept::Some(mask) => {
                 let f = FilterBuilder::new(&BooleanArray::new(mask, None)).optimize().build();
@@ -150,7 +177,8 @@ impl Unread {
         let most = most.max(1);
         (0..self.rows.div_ceil(most).max(1)).map(move |i| {
             let (at, rows) = (i * most, most.min(self.rows - i * most));
-            Unread { cells: self.cells.iter().map(|c| Cell { array: c.array.slice(at, rows), ..c.clone() }).collect(), rows }
+            let cut = |cells: &[Cell]| cells.iter().map(|c| Cell { array: c.array.slice(at, rows), ..c.clone() }).collect();
+            Unread { cells: cut(&self.cells), rows, later: self.later.iter().map(|(key, out)| (cut(key), out.clone())).collect() }
         })
     }
 
@@ -159,21 +187,31 @@ impl Unread {
 }
 
 /// The batches of a scan's partition, as they are held.
-pub(crate) type Batches = Box<dyn Iterator<Item = Unread> + Send>;
+pub(crate) type Batches = Box<dyn Iterator<Item = Result<Unread>> + Send>;
 
 /// The batches a step takes in one go before it lets the other tasks on its thread run.
 pub(crate) const TURN: usize = 64;
 
 /// `plan`'s partition `p` where it is a scan of columns held narrow, and the keys to look its rows up by; None for any
-/// other step.
+/// other step. `later`: does the caller leave out the rows whose key is found by a hash itself (`Unread::stay`)?
 #[cfg(feature = "lake")]
-fn held(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: &TaskContext) -> Option<(Batches, Lookups)> {
+fn held(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: &TaskContext, later: bool) -> Option<(Batches, Lookups)> {
     let most = ctx.session_config().batch_size();
-    let (batches, keys) = crate::hot::unread(plan, p)?;
-    Some((Box::new(batches.flat_map(move |b| b.split(most))), keys))
+    let (batches, keys) = crate::hot::unread(plan, p, later)?;
+    let split = move |b: Result<Unread>| {
+        let (b, e) = b.map_or_else(|e| (None, Some(Err(e))), |b| (Some(b), None));
+        b.into_iter().flat_map(move |b| b.split(most)).map(Ok).chain(e)
+    };
+    Some((Box::new(batches.flat_map(split)), keys))
 }
 #[cfg(not(feature = "lake"))]
-fn held(_: &Arc<dyn ExecutionPlan>, _: usize, _: &TaskContext) -> Option<(Batches, Lookups)> { None }
+fn held(_: &Arc<dyn ExecutionPlan>, _: usize, _: &TaskContext, _: bool) -> Option<(Batches, Lookups)> { None }
+
+/// What a scan of columns held in memory waits for before its rows are read (`hot::ready`): None where it waits for nothing.
+#[cfg(feature = "lake")]
+fn ready(plan: &Arc<dyn ExecutionPlan>, ctx: &Arc<TaskContext>) -> Option<BoxFuture<'static, Result<()>>> { crate::hot::ready(plan, ctx) }
+#[cfg(not(feature = "lake"))]
+fn ready(_: &Arc<dyn ExecutionPlan>, _: &Arc<TaskContext>) -> Option<BoxFuture<'static, Result<()>>> { None }
 
 /// Whether `plan` is a scan of columns held narrow.
 #[cfg(feature = "lake")]
@@ -188,6 +226,22 @@ pub(crate) fn asked(plan: &Arc<dyn ExecutionPlan>, column: usize, join: &Asks) -
 #[cfg(not(feature = "lake"))]
 pub(crate) fn asked(_: &Arc<dyn ExecutionPlan>, _: usize, _: &Asks) -> Option<Arc<dyn ExecutionPlan>> { None }
 
+/// `plan` as a scan of hot columns that leaves out the rows whose key, its `column`, is one of `out` (`left_out`); None for
+/// another step, or a column that isn't looked up by its number (the join's own may be a wider one, cast from it).
+#[cfg(feature = "lake")]
+pub(crate) fn leaving(plan: &Arc<dyn ExecutionPlan>, column: usize, out: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> {
+    let number = plan.schema().fields().get(column).is_some_and(|f| crate::kept_keys::told(f.data_type()));
+    if number { crate::hot::leaving(plan, &[column], out) } else { None }
+}
+#[cfg(not(feature = "lake"))]
+pub(crate) fn leaving(_: &Arc<dyn ExecutionPlan>, _: usize, _: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> { None }
+
+/// `plan` where it is a scan that does so.
+#[cfg(feature = "lake")]
+pub(crate) fn leaves(plan: &Arc<dyn ExecutionPlan>, column: usize, out: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> { crate::hot::leaves(plan, &[column], out).then(|| plan.clone()) }
+#[cfg(not(feature = "lake"))]
+pub(crate) fn leaves(_: &Arc<dyn ExecutionPlan>, _: usize, _: &Arc<LeftOut>) -> Option<Arc<dyn ExecutionPlan>> { None }
+
 /// A plan's batches, some or all of their columns unread.
 pub(crate) type Rows = Pin<Box<dyn Stream<Item = Result<Unread>> + Send>>;
 
@@ -196,7 +250,11 @@ pub(crate) fn rows(s: SendableRecordBatchStream) -> Rows { s.map_ok(Unread::from
 
 /// `plan`'s partition `p`, its columns as they are held where it is a scan of columns held narrow.
 pub(crate) fn stream(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: Arc<TaskContext>) -> Result<Rows> {
-    let Some((mut batches, keys)) = held(plan, p, &ctx) else { return Ok(rows(plan.execute(p, ctx)?)) };
+    if let Some(ready) = ready(plan, &ctx) {
+        let plan = plan.clone();
+        return Ok(async move { ready.await?; stream(&plan, p, ctx) }.try_flatten_stream().boxed());
+    }
+    let Some((mut batches, keys)) = held(plan, p, &ctx, false) else { return Ok(rows(plan.execute(p, ctx)?)) };
     let mut took = 0;
     Ok(poll_fn(move |cx| loop {
         took += 1;
@@ -205,8 +263,11 @@ pub(crate) fn stream(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: Arc<TaskConte
             return Poll::Pending;
         }
         let Some(b) = batches.next() else { return Poll::Ready(None) };
-        let kept = keys.cut(&b, Kept::All);
-        match b.kept(kept, None) {
+        let cut = |b: Unread| {
+            let kept = keys.cut(&b, Kept::All);
+            b.kept(kept, None)
+        };
+        match b.and_then(cut) {
             Ok(b) if b.rows == 0 => {}
             b => return Poll::Ready(Some(b)),
         }
@@ -214,7 +275,7 @@ pub(crate) fn stream(plan: &Arc<dyn ExecutionPlan>, p: usize, ctx: Arc<TaskConte
 }
 
 /// How a filter runs as one step with its scan (the module's doc).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Sifted {
     turn: Arc<InTurn>,
     schemas: Arc<[Vec<SchemaRef>]>, // (each condition's columns, as each of its `ways` reads them)
@@ -242,27 +303,31 @@ impl Runs for Sifted {
 
     fn execute(&self, shown: &Arc<dyn ExecutionPlan>, p: usize, ctx: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let Some(f) = shown.downcast_ref::<FilterExec>() else { return internal_err!("a filter was sifted, not {}", shown.name()) };
-        let Some((batches, keys)) = held(f.input(), p, &ctx) else { return shown.clone().execute(p, ctx) };
+        if let Some(ready) = ready(f.input(), &ctx) {
+            let (own, plan) = (self.clone(), shown.clone());
+            let rows = async move { ready.await?; own.execute(&plan, p, ctx) }.try_flatten_stream();
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(shown.schema(), rows)));
+        }
+        // (a condition that may fail asks no row that is left out: the scan leaves them out itself then)
+        let turns = !self.fails;
+        let Some((batches, keys)) = held(f.input(), p, &ctx, turns) else { return shown.clone().execute(p, ctx) };
         let schema = shown.schema();
         let mut sift = Sift::new(batches, schema.clone(), f.batch_size(), f.fetch());
         let (turn, schemas, out) = (self.turn.clone(), self.schemas.clone(), f.projection().as_ref().map(|out| out.to_vec()));
         let baseline = BaselineMetrics::new(&self.metrics, p);
         let selectivity: RatioMetrics = MetricBuilder::new(&self.metrics).with_type(MetricType::Summary).ratio_metrics("selectivity", p);
         let mut first = First::default();
-        let turns = !self.fails;
         let sifted = move |cx: &mut Context<'_>| {
             let time = baseline.elapsed_compute().timer();
             let got = sift.poll(cx, &mut |mut b| {
                 selectivity.add_total(b.rows);
                 let of = b.rows;
                 let filter = |b: &mut Unread, kept| turn.kept(of, kept, &mut |i, t, at| t.settled(&mut |way, t| b.trues(t, &schemas[i][way], at)));
-                let kept = match turns && keys.told() {
+                let by_keys = |b: &mut Unread, kept| b.stay(keys.cut(b, kept));
+                let kept = match turns && (keys.told() || !b.later.is_empty()) {
                     true => first.of(of, |keys_first| match keys_first {
-                        true => {
-                            let kept = keys.cut(&b, Kept::All);
-                            filter(&mut b, kept)
-                        }
-                        false => filter(&mut b, Kept::All).map(|kept| keys.cut(&b, kept)),
+                        true => by_keys(&mut b, Kept::All).and_then(|kept| filter(&mut b, kept)),
+                        false => filter(&mut b, Kept::All).and_then(|kept| by_keys(&mut b, kept)),
                     })?,
                     false => filter(&mut b, Kept::All).map(|kept| keys.cut(&b, kept))?,
                 };
@@ -339,10 +404,10 @@ impl Sift {
                 return Poll::Pending;
             }
             let more = match batches.next() {
-                Some(b) => {
+                Some(b) => b.and_then(|b| {
                     let read = b.rows;
                     cut(b).and_then(|b| self.push(b, read))
-                }
+                }),
                 None => Ok(false),
             };
             match more {
@@ -490,7 +555,7 @@ pub(crate) mod tests {
     fn a_batch_nothing_is_dropped_from_is_not_copied() {
         let batch = |from: i64| RecordBatch::try_from_iter([("k", Arc::new(Int64Array::from_iter_values(from..from + 1000)) as ArrayRef)]).unwrap();
         let all: Vec<RecordBatch> = (0..5).map(|b| batch(b * 1000)).collect();
-        let mut sift = Sift::new(Box::new(all.clone().into_iter().map(Unread::from)), all[0].schema(), 1000, None);
+        let mut sift = Sift::new(Box::new(all.clone().into_iter().map(|b| Ok(Unread::from(b)))), all[0].schema(), 1000, None);
         let mut n = 0;
         let mut cut = |b: Unread| {
             n += 1;
@@ -570,20 +635,42 @@ pub(crate) mod tests {
     #[test]
     fn a_column_no_condition_reads_is_made_wide_for_the_rows_kept_alone() {
         let b = batches().swap_remove(3);
-        let mut unread = Unread { cells: b.columns().iter().cloned().map(held).collect(), rows: 1000 };
+        let mut unread = Unread::of(b.columns().iter().cloned().map(held).collect(), 1000);
         assert!(unread.cells[1].array.data_type() != b.column(1).data_type(), "the price is held narrow");
         unread.cells[0].read(None).unwrap();
         assert_eq!(&unread.cells[0].array, b.column(0), "a column read whole is wide from then on");
         let at = UInt32Array::from(vec![4, 8, 900]);
         assert_eq!(&unread.cells[1].read(Some(&at)).unwrap(), &take(b.column(1), &at, None).unwrap());
         for (kept, rows) in [(Kept::At(at.clone()), at.clone()), (Kept::Some(BooleanBuffer::collect_bool(1000, |i| i % 3 == 0)), (0..1000).filter(|i| i % 3 == 0).collect()), (Kept::All, (0..1000).collect())] {
-            let all = Unread { cells: unread.cells.clone(), rows: 1000 };
+            let all = Unread::of(unread.cells.clone(), 1000);
             let some = all.kept(kept, Some(&[3, 1])).unwrap();
             assert_eq!(some.rows, rows.len());
             assert!(some.cells[1].array.data_type() != b.column(1).data_type() && some.cells[1].array.len() == rows.len(), "still narrow, and the rows kept alone");
             let schema = Arc::new(b.schema().project(&[3, 1]).unwrap());
             let expected: Vec<ArrayRef> = [3, 1].iter().map(|&c| take(b.column(c), &rows, None).unwrap()).collect();
             assert_eq!(some.whole(&schema).unwrap(), RecordBatch::try_new(schema, expected).unwrap());
+        }
+    }
+
+    /// A BOOLEAN compared with a constant 64 rows at once says what Arrow says of each row, nulls and a batch's part too.
+    #[test]
+    fn a_boolean_is_compared_as_arrow_compares_it() {
+        use datafusion::arrow::compute::kernels::cmp::{distinct, not_distinct};
+        let some = BooleanArray::from_iter((0..200).map(|i| (i % 7 != 0).then_some(i % 3 == 0)));
+        let all = BooleanArray::from_iter((0..200).map(|i| Some(i % 5 == 0)));
+        for of in [some.slice(3, 150), all.slice(1, 70), some, all.slice(0, 0)] {
+            for than in [true, false] {
+                let value = BooleanArray::from(vec![than]);
+                let value = Scalar::new(&value);
+                let kernels: [(Operator, fn(&dyn datafusion::arrow::array::Datum, &dyn datafusion::arrow::array::Datum) -> _); 4] =
+                    [(Operator::Eq, eq), (Operator::NotEq, neq), (Operator::IsDistinctFrom, distinct), (Operator::IsNotDistinctFrom, not_distinct)];
+                for (op, kernel) in kernels {
+                    let want: BooleanArray = kernel(&of, &value).unwrap();
+                    let want: Vec<bool> = want.iter().map(|b| b.unwrap_or(false)).collect();
+                    assert_eq!(flags(&of, op, than).unwrap().iter().collect::<Vec<_>>(), want, "{op} {than}");
+                }
+                assert!(flags(&of, Operator::Lt, than).is_none());
+            }
         }
     }
 

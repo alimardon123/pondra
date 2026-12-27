@@ -818,8 +818,7 @@ pub(crate) async fn overlapping(lake: &Lake, t: &str, held: &Held, near: &[Near]
     let facts = crate::query::facts(lake, &meta, false).await?;
     let filters: Vec<Expr> = near.iter().filter_map(|n| {
         let stored = meta.stored(&n.column)?;
-        let ty = facts.schema.field_with_name(stored).ok()?.data_type().clone();
-        Some(ident(stored).between(lit(n.lo.cast_to(&ty).ok()?), lit(n.hi.cast_to(&ty).ok()?)))
+        kept_within(ident(stored), facts.schema.field_with_name(stored).ok()?, &n.lo, &n.hi)
     }).collect();
     if filters.is_empty() {
         return Ok(all);
@@ -1178,7 +1177,8 @@ pub(crate) async fn ages_out(lake: &Lake, v: &View, upto: u64, ran_ms: u64, now_
     if now_ms <= ran_ms || !alone || !plain {
         return Ok(true); // (a clock that stepped back; another table, a file, a stored view; rows worked out as it is read)
     }
-    let (ctx, plan) = work_plan(lake, v, upto, None).await?; // (the plan its whole run runs)
+    let ctx = run_session(lake, v, upto).await?;
+    let plan = crate::engine::sql(&ctx, &crate::sys::planned(&v.sql)?).await?.into_unoptimized_plan(); // (the plan its whole run runs)
     let options = Arc::new(datafusion::config::ConfigOptions::clone(ctx.state_ref().read().config_options()));
     if !crate::zones::is_utc(options.execution.time_zone.as_deref()) {
         return Ok(true); // (a zone's wall clock reads a plain TIMESTAMP otherwise than its files' bounds hold it)
@@ -1888,6 +1888,28 @@ pub(crate) fn led_anew(lake: &Lake, view: &str) {
         kept.pace.retain(|v| v != view);
     }
     crate::jobs::ask(lake, LOOK);
+}
+
+/// The runs of view `view`, the one `of`, held here until this is let go (a set's old views, while the ones beside them catch up:
+/// `ddl::swapped_together`), after the one that is going, if it ends within 5 s; then the runner looks at once.
+pub(crate) struct HeldRuns<'a>(&'a Lake, Option<crate::jobs::Turn<Pace>>);
+
+pub(crate) async fn hold_runs<'a>(lake: &'a Lake, view: &str, of: &str) -> Result<HeldRuns<'a>> {
+    let kept = lake.state::<Kept>()?;
+    for _ in 0..200 {
+        if let Some(t) = kept.pace.take(view, of, |p| Pace { asked: std::mem::take(&mut p.asked), ..Default::default() }, |_| true) {
+            return Ok(HeldRuns(lake, Some(t)));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(HeldRuns(lake, None))
+}
+
+impl Drop for HeldRuns<'_> {
+    fn drop(&mut self) {
+        self.1.take();
+        crate::jobs::ask(self.0, LOOK);
+    }
 }
 
 /// Whether a run of `view` is going here: taken by `run_all` and not yet ended (a test that counts what a later write
@@ -2805,7 +2827,7 @@ fn or_whole<T>(read: Result<T>) -> Result<Option<T>> {
 
 /// A session for view `v`'s query as of commit `now`, as the node's own work: a view's run is no request's.
 async fn run_session(lake: &Lake, v: &View, now: u64) -> Result<SessionContext> {
-    session_for(lake, &v.sql, "", Some(now), &crate::auth::Principal::node().scope).await
+    session_for(lake, &v.sql, "", Some(now), &crate::auth::Principal::node().scope.upkeep()).await
 }
 
 /// `plan`'s rows; under `PONDRA_TRACE_RERUN`, with each of its operators' rows and bytes on stderr as it ends (DataFusion's
@@ -2912,7 +2934,8 @@ pub(crate) async fn as_scan(work: &Work) -> Result<(Option<Touched>, bool)> {
         // (no key is there twice: 2 million of them were made distinct at every step beside a load, 0.2 to 2 s)
         Work::Top(t, added) if t.one_a_key() => added.iter().map(|b| {
             let b = b.project(&t.by.iter().map(|k| b.schema().index_of(k)).collect::<Result<Vec<_>, _>>()?)?;
-            let named = |(i, f): (usize, &Arc<Field>)| Field::new(format!("__k{i}"), f.data_type().clone(), true);
+            // (with its mark: a JSONB's keys `1.0` and `1` are one)
+            let named = |(i, f): (usize, &Arc<Field>)| f.as_ref().clone().with_name(format!("__k{i}")).with_nullable(true);
             Ok(RecordBatch::try_new(Arc::new(Schema::new(b.schema().fields().iter().enumerate().map(named).collect::<Vec<_>>())), b.columns().to_vec())?)
         }).collect::<Result<Vec<_>>>()?,
         Work::Top(t, added) => {
@@ -3871,6 +3894,16 @@ pub(crate) struct Near {
     pub(crate) hi: ScalarValue,
 }
 
+/// `column`, a column of field `f`, within `lo` and `hi`: the filter by which a scan under it skips files. None where `lo` or `hi`
+/// won't cast to its type, and for one that SQL orders otherwise than its files' bounds and `min_max` do: '10' is before '9' there and
+/// a jsonb's 10 after its 9, so a filter from '10' to '9' kept no row, and a view lost each group two of which one write touched.
+fn kept_within(column: Expr, f: &Field, lo: &ScalarValue, hi: &ScalarValue) -> Option<Expr> {
+    if crate::sql_order::keyed(f) {
+        return None;
+    }
+    Some(column.between(lit(lo.cast_to(f.data_type()).ok()?), lit(hi.cast_to(f.data_type()).ok()?)))
+}
+
 /// The least and greatest of `column`'s values in `rows`, as `Touched::ranges` takes a key's (`prunes`): None where
 /// `rows` lack the column or a row, or it holds a NULL or a float.
 fn spanned(rows: &[RecordBatch], column: &str) -> Option<(ScalarValue, ScalarValue)> {
@@ -3911,11 +3944,24 @@ pub(crate) async fn worked_out_at(lake: &Lake, v: &View, now: u64, touched: Opti
 /// `worked_out`'s plan in its session, before it runs (a test reads the window's rows from its metrics, G1e). A GROUP BY
 /// over joins cut to its touched keys (J8 piece 2) is read exactly as of `now` (`query::session_as_of`, as its steps
 /// read it: no group of a state that never was, Q7) and cut where its shape's `cuts` say, its shape planned from the
-/// same text.
+/// same text; a view of first rows is too (`Work::Top`), whole or cut.
 pub(crate) async fn work_plan(lake: &Lake, v: &View, now: u64, touched: Option<&Touched>) -> Result<(SessionContext, LogicalPlan)> {
     let sql = crate::sys::planned(&v.sql)?;
     let ctx = run_session(lake, v, now).await?;
     let plan = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
+    if v.rerun.as_ref().is_some_and(|r| r.top != Some(false) && fitting_top(&plan, r.full.is_some(), &r.keys, &r.joins).is_some()) {
+        // (its next run adds to these rows what came since, `added`: they are its table's as of `now`, and of no later commit)
+        let scope = crate::rights::Scope::of_session(ctx.state_ref().read().config());
+        let ctx = crate::query::session_as_of(lake, &sql, now, &scope).await?;
+        let then = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
+        let Some(t) = touched else { return Ok((ctx, then)) };
+        ensure!(t.span.is_none(), "first rows have no span");
+        kept_as_written(&ctx);
+        // (its keys by the plan of its table as it is: a table read as it was is a query of its own, a join under the window)
+        let by = keyed(&plan).context("a view of first rows kept by key")?.by;
+        let then = cut_read(peeled(&then), &table_ref(&v.source), &|read: &LogicalPlan| semi(read, &by, t))?;
+        return Ok((ctx, then));
+    }
     let Some(t) = touched else { return Ok((ctx, plan)) };
     if !over_joins(&plan) {
         kept_as_written(&ctx);
@@ -4084,9 +4130,14 @@ fn semi(input: &LogicalPlan, by: &[Expr], touched: &Touched) -> Result<LogicalPl
 /// range, then `input`'s rows streamed past the touched keys.
 fn semi_at(input: &LogicalPlan, at: &[(usize, Expr)], touched: &Touched) -> Result<LogicalPlan> {
     let on: Vec<Expr> = at.iter().map(|(i, g)| same(g.clone().unalias(), key(*i))).collect();
-    let ranged = at.iter().filter_map(|(i, g)| Some(g.clone().unalias().try_as_col()?.clone()).zip(touched.ranges.get(*i).cloned().flatten()));
+    let ranged = at.iter().filter_map(|(i, g)| {
+        let (c, (lo, hi)) = (g.clone().unalias().try_as_col()?.clone(), touched.ranges.get(*i)?.as_ref()?);
+        let (_, field) = input.schema().qualified_field_from_column(&c).ok()?;
+        kept_within(Expr::Column(c), field, lo, hi)
+    });
+    let ranged = ranged.reduce(Expr::and);
     let mut input = LogicalPlanBuilder::from(input.clone());
-    if let Some(f) = ranged.map(|(c, (lo, hi))| Expr::Column(c).between(lit(lo), lit(hi))).reduce(Expr::and) {
+    if let Some(f) = ranged {
         input = input.filter(f)?;
     }
     Ok(LogicalPlanBuilder::from(touched.plan.clone()).join_on(input.build()?, JoinType::RightSemi, on)?.build()?)
@@ -4110,7 +4161,7 @@ fn kept_as_written(ctx: &SessionContext) {
 /// `_created_at` and `_version`.
 pub(crate) async fn old_rows(lake: &Lake, view: &str, keys: &[String], touched: Option<&Touched>, at: u64) -> Result<Vec<RecordBatch>> {
     let sql = format!("SELECT *, {ROW_ID}, {CREATED}, {VERSION} FROM {}", crate::write::sql_name(view));
-    let ctx = session_for(lake, &sql, "", Some(at), &crate::auth::Principal::node().scope).await?;
+    let ctx = session_for(lake, &sql, "", Some(at), &crate::auth::Principal::node().scope.upkeep()).await?;
     let mut plan = ctx.sql(&crate::sys::hide(&sql)).await?.into_unoptimized_plan(); // (`*` without the system columns)
     if let Some(t) = touched {
         kept_as_written(&ctx);
@@ -4352,10 +4403,7 @@ async fn as_read(ctx: &SessionContext, t: &str, schema: &Schema) -> Result<Arc<d
 /// nothing; `p` itself where nothing is said.
 fn bounded(p: &Arc<dyn datafusion::catalog::TableProvider>, near: &[Near]) -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
     let schema = p.schema();
-    let kept = near.iter().filter_map(|n| {
-        let ty = schema.field_with_name(&n.column).ok()?.data_type().clone();
-        Some(ident(&n.column).between(lit(n.lo.cast_to(&ty).ok()?), lit(n.hi.cast_to(&ty).ok()?)))
-    }).reduce(Expr::and);
+    let kept = near.iter().filter_map(|n| kept_within(ident(&n.column), schema.field_with_name(&n.column).ok()?, &n.lo, &n.hi)).reduce(Expr::and);
     let Some(f) = kept else { return Ok(p.clone()) };
     let rows = p.get_logical_plan().context("a table as a step reads it is a view of its plan (`as_read`)")?.into_owned();
     Ok(Arc::new(datafusion::datasource::ViewTable::new(LogicalPlanBuilder::from(rows).filter(f)?.build()?, None)))

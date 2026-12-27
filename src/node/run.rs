@@ -813,6 +813,9 @@ impl Node {
     /// Resolves once nobody has used the node for `secs` and it has nothing left to do (`idle::ended`, `--idle-exit`).
     pub(crate) fn idle(&self, secs: f64) -> impl std::future::Future<Output = ()> + Send + 'static { crate::idle::ended(secs, self.here().clone(), self.work.clone()) }
 
+    /// What it has left to do, for a host that stops idle nodes itself (`dbserver.rs`).
+    pub(crate) fn work(&self) -> crate::idle::Work { self.work.clone() }
+
     /// What the HTTP door serves, for a request made in this process (`library::Opened::ask`).
     pub(crate) fn router(&self) -> axum::Router { self.router.clone() }
 
@@ -1016,7 +1019,7 @@ pub(crate) fn exec_again(guest: bool, carried: &[(&str, String)]) -> ! {
 /// places it reaches (`reaches`).
 pub(crate) async fn lead_once(dir: &str, values: &crate::settings::Values, reaches: &crate::reaches::Reaches) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
-    let mut cmd = tokio::process::Command::new(crate::node::exe()?);
+    let mut cmd = tokio::process::Command::from(crate::env::program(crate::node::exe()?));
     cmd.args(["lead", "--dir", dir]).env_remove("PONDRA_JOB").env_remove("PONDRA_TRIES").stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let line = crate::settings::Line::of(values).with(crate::reaches::REACH_VAR, reaches.handed()).hand(cmd.as_std_mut()); // (and the keys this node reaches other places with)
     let mut child = cmd.spawn()?;
@@ -2135,6 +2138,28 @@ mod tests {
         wire.close();
     }
 
+    /// A TIMESTAMPTZ is shown on its session's clock, in an array and a COPY too: Postgres 16's answers. A TIMESTAMP has none.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_instant_is_shown_on_its_sessions_clock() {
+        let mut wire = Wire::open().await;
+        let [summer, old] = ["TIMESTAMPTZ '2024-07-01 12:00:00.5+00'", "TIMESTAMPTZ '1883-01-01 00:00:00+00'"];
+        for (zone, shown) in [
+            ("America/New_York", ["2024-07-01 08:00:00.5-04", "1882-12-31 19:03:58-04:56:02"]),
+            ("Asia/Kolkata", ["2024-07-01 17:30:00.5+05:30", "1883-01-01 05:21:10+05:21:10"]),
+            ("UTC", ["2024-07-01 12:00:00.5+00", "1883-01-01 00:00:00+00"]),
+        ] {
+            wire.sql(&format!("SET TIME ZONE '{zone}'")).await;
+            assert_eq!([wire.sql(&format!("SELECT {summer}")).await, wire.sql(&format!("SELECT {old}")).await].concat(), shown, "{zone}");
+            assert_eq!(wire.sql(&format!("SELECT ({summer})::text")).await, [shown[0]], "{zone}: as its text");
+            assert_eq!(wire.sql(&format!("SELECT ARRAY[{summer}, NULL]")).await, [format!("{{\"{}\",NULL}}", shown[0])], "{zone}");
+            assert_eq!(wire.sql("SELECT TIMESTAMP '2024-07-01 12:00:00.5'").await, ["2024-07-01 12:00:00.5"], "{zone}");
+            let copied = wire.ask(&[query(&format!("COPY (SELECT {summer}) TO STDOUT"))]).await;
+            assert_eq!(copied.iter().find(|(kind, _)| *kind == 'd').map(|(_, row)| String::from_utf8_lossy(row).into_owned()), Some(format!("{}\n", shown[0])), "{zone}");
+        }
+        wire.close();
+    }
+
     /// A column that a COPY's FORCE_ option names is one of its table's, or its query's (else 42703), and one the COPY copies
     /// (else 42P10): Postgres 16's answers.
     #[cfg(unix)]
@@ -2158,27 +2183,47 @@ mod tests {
         wire.close();
     }
 
-    /// A COPY into a temporary table in a transaction runs at once, and says so where its rows outlive a ROLLBACK: not where its
-    /// ON COMMIT takes them at either end, nor out of a transaction.
+    /// What a transaction does to its session's temporary tables goes with its ROLLBACK, a COPY's rows too, and stays with its COMMIT.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_copy_into_a_temporary_table_says_a_rollback_keeps_its_rows() {
+    async fn a_rollback_undoes_a_copy_into_a_temporary_table() {
         let mut wire = Wire::open().await;
         wire.sql("CREATE TEMP TABLE kept (a INT)").await;
         wire.sql("CREATE TEMP TABLE emptied (a INT) ON COMMIT DELETE ROWS").await;
-        for (table, open, said, rows) in [("kept", true, true, "1"), ("emptied", true, false, "0"), ("kept", false, false, "2")] {
+        for (table, open, end, rows) in [("kept", true, "ROLLBACK", "0"), ("kept", true, "COMMIT", "1"), ("emptied", true, "COMMIT", "0"), ("kept", false, "", "2")] {
             if open {
                 wire.sql("BEGIN").await;
             }
             let heard = wire.ask(&[query(&format!("COPY {table} FROM STDIN")), data("1\n"), DONE]).await;
             assert_eq!(line(&heard), "G, C COPY 1");
             let notices: Vec<String> = heard.iter().filter(|(kind, _)| *kind == 'N').map(|(_, body)| field(body, "M")).collect();
-            assert_eq!(notices.iter().any(|n| n.contains("ROLLBACK won't undo it")), said, "{table}: {notices:?}");
+            assert_eq!(notices, [""; 0], "{table}: nothing ran at once");
             if open {
-                wire.sql("ROLLBACK").await;
+                wire.sql(end).await;
             }
             assert_eq!(wire.sql(&format!("SELECT count(*) FROM {table}")).await, [rows]);
         }
+        wire.close();
+    }
+
+    /// Statements sent as one land or go together, what they do to the session's temporary tables too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn statements_sent_together_change_a_temporary_table_together() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TEMP TABLE kept (a INT)").await;
+        for (sent, rows) in [
+            ("INSERT INTO kept VALUES (1); SELECT 1/0", "0"),
+            ("CREATE TEMP TABLE more (a INT); INSERT INTO kept VALUES (1); DROP TABLE kept; SELECT 1/0", "0"),
+            ("INSERT INTO kept VALUES (1); BEGIN; INSERT INTO kept VALUES (2); ROLLBACK", "0"),
+            ("INSERT INTO kept VALUES (1); INSERT INTO kept VALUES (2)", "2"),
+            ("INSERT INTO kept VALUES (3); COMMIT; INSERT INTO kept VALUES (4); SELECT 1/0", "3"),
+            ("DELETE FROM kept; CREATE TEMP TABLE more (a INT)", "0"),
+        ] {
+            wire.ask(&[query(sent)]).await;
+            assert_eq!(wire.sql("SELECT count(*) FROM kept").await, [rows], "{sent}");
+        }
+        assert_eq!(wire.sql("SELECT count(*) FROM more").await, ["0"], "made by the last ones alone");
         wire.close();
     }
 
@@ -3355,10 +3400,59 @@ mod tests {
             assert_eq!((refused(&answer), notices), (None, vec![said.to_string()]), "{sql}");
         }
         assert!(!wire.ask(&[query("DROP TABLE IF EXISTS t")]).await.iter().any(|(kind, _)| *kind == 'N'));
+        // (in a schema that isn't there nothing is: alone, in a transaction, and beside one that is there, which goes)
+        let gone = "schema \"nosuch\" does not exist, skipping";
+        for sql in [
+            "DROP TABLE IF EXISTS nosuch.t", "DROP TABLE IF EXISTS nosuch.t CASCADE", "DROP VIEW IF EXISTS nosuch.t", "DROP MATERIALIZED VIEW IF EXISTS nosuch.t", "DROP INDEX IF EXISTS nosuch.t",
+            "DROP SEQUENCE IF EXISTS nosuch.t", "DROP TYPE IF EXISTS nosuch.t", "ALTER INDEX IF EXISTS nosuch.t RENAME TO u", "ALTER SEQUENCE IF EXISTS nosuch.t RESTART", "DROP TABLE IF EXISTS there, nosuch.t",
+        ] {
+            wire.sql("CREATE TABLE IF NOT EXISTS there (a INT)").await;
+            for within in [false, true] {
+                if within {
+                    wire.sql("BEGIN").await;
+                }
+                let answer = wire.ask(&[query(sql)]).await;
+                let notices: Vec<String> = answer.iter().filter(|(kind, _)| *kind == 'N').map(|(_, notice)| field(notice, "M")).collect();
+                assert_eq!((refused(&answer), notices), (None, vec![gone.to_string()]), "{sql}");
+                if within {
+                    wire.sql("COMMIT").await;
+                }
+                assert_eq!(wire.sql("SELECT count(*) FROM pg_class WHERE relname = 'there'").await, [if sql.contains("there") { "0" } else { "1" }], "{sql}");
+                wire.sql("CREATE TABLE IF NOT EXISTS there (a INT)").await;
+            }
+        }
+        assert!(refused(&wire.ask(&[query("DROP TABLE nosuch.t")]).await).is_some());
         for sql in ["CREATE SCHEMA s", "SET search_path = s", "CREATE TABLE u (a INT)", "INSERT INTO u VALUES (7)", "CREATE UNLOGGED TABLE w AS SELECT a FROM u"] {
             wire.sql(sql).await;
         }
         assert_eq!(wire.sql("SELECT a FROM s.w").await, ["7"]);
+        wire.close();
+    }
+
+    /// A transaction's list of indexes has the ones it made, none of a table it dropped, and those of a table it renamed under the new
+    /// name: a migration that asks which index a column has (Django's) drops the right one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_transaction_lists_its_own_indexes() {
+        let mut wire = Wire::open().await;
+        for sql in ["CREATE TABLE a (id INT, k INT)", "CREATE INDEX a_k ON a (k)", "CREATE TABLE b (k INT)", "CREATE INDEX b_k ON b (k)"] {
+            wire.sql(sql).await;
+        }
+        let list = "SELECT tablename || '.' || indexname || ' ' || (indexdef LIKE '% ON public.' || tablename || ' %') FROM pg_indexes ORDER BY 1";
+        let named = "SELECT i.relname || ' ' || t.relname FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class t ON t.oid = x.indrelid ORDER BY 1";
+        for (steps, lists, names) in [
+            (vec!["CREATE INDEX a_id ON a (id, k)", "DROP TABLE b"], vec!["a.a_id true", "a.a_k true"], vec!["a_id a", "a_k a"]),
+            (vec!["ALTER TABLE a RENAME TO c"], vec!["b.b_k true", "c.a_k true"], vec!["a_k c", "b_k b"]),
+            (vec!["DROP TABLE b", "CREATE TABLE b (k INT)", "CREATE INDEX b_2 ON b (k)"], vec!["a.a_k true", "b.b_2 true"], vec!["a_k a", "b_2 b"]),
+        ] {
+            wire.sql("BEGIN").await;
+            for sql in &steps {
+                wire.sql(sql).await;
+            }
+            assert_eq!((wire.sql(list).await, wire.sql(named).await), (lists.iter().map(|s| s.to_string()).collect(), names.iter().map(|s| s.to_string()).collect()), "{steps:?}");
+            wire.sql("ROLLBACK").await;
+            assert_eq!(wire.sql(named).await, ["a_k a", "b_k b"], "{steps:?}");
+        }
         wire.close();
     }
 

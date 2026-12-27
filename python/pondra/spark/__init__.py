@@ -22,11 +22,11 @@ import sys
 import weakref
 
 from .. import client as _client
-from ..frame import Frame, _literal, _quote, _cast_sql, _table_name, sql_expr, trailing_order
+from ..frame import Frame, _MARK, _ids, _literal, _quote, _cast_sql, _table_name, sql_expr, trailing_order
+from ..columns import Answer
 from . import errors, types
 from .udtf import AnalyzeArgument
 
-_ids = itertools.count(1)
 _SIMPLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
 _NOVALUE = object()  # (na.replace's value, when it isn't given: None is a value)
 TYPES = {"int": "INT", "integer": "INT", "bigint": "BIGINT", "long": "BIGINT", "short": "SMALLINT", "smallint": "SMALLINT", "byte": "TINYINT",
@@ -742,7 +742,7 @@ class SparkSession:
         """From pandas, Polars or Arrow data, or rows (tuples, dicts, `Row`s) with a schema: column
         names, `"a int, b string"`, or a `StructType`."""
         names, types = _schema(schema)
-        if isinstance(data, collections.abc.Iterator):  # (zip(…), a generator: its rows, as PySpark reads them)
+        if isinstance(data, collections.abc.Iterator) and not hasattr(data, "__arrow_c_stream__"):  # (zip(…), a generator: its rows, as PySpark reads them)
             data = list(data)
         if types and any(_nests(t) for t in types) and isinstance(data, (list, tuple)):  # (structs, maps, lists of them: typed in Arrow)
             return DataFrame(self, _nested_frame(self.con, data, names, types))
@@ -759,7 +759,7 @@ class SparkSession:
             rows = _as_text(rows)
             empty = not rows
             import pyarrow as pa
-            data = pa.Table.from_pylist(rows) if rows else pa.table({n: [] for n in names})
+            data = _client._of_rows(rows) if rows else pa.table({n: [] for n in names})
             if maps:  # (a dict is Spark's map, where Arrow would make a struct of it)
                 data = pa.table({n: _map_array(maps[n], [r.get(n) for r in rows]) if n in maps else data.column(n) for n in data.column_names})
         if empty and names:  # (a zero-row Arrow table loses its columns on the node: the named columns are made in SQL)
@@ -970,7 +970,7 @@ class UserDefinedFunction:
 
 def _sql_from(con, query, caller, names, params):
     """`con.sql` as if called where `spark.sql` was (its Python names are the caller's)."""
-    return eval("__con.sql(__q, **__kw)", caller.f_globals, {**caller.f_locals, "__con": con, "__q": query, "__kw": {**names, **params}})
+    return eval("__con.sql(__q, **__kw)", caller.f_globals, {**_client._locals(caller), "__con": con, "__q": query, "__kw": {**names, **params}})
 
 
 # A global temporary view's name, `global_temp.people` (the schema in any case, either part in backticks)
@@ -1432,7 +1432,7 @@ def _py(v, t):
         row.__fields__ = [f.name for f in t]
         return row
     if pa.types.is_map(t):
-        return {_py(k, t.key_type): _py(x, t.item_type) for k, x in v}
+        return {_py(k, t.key_type): _py(x, t.item_type) for k, x in (v.items() if isinstance(v, dict) else v)}
     if pa.types.is_list(t) or pa.types.is_large_list(t):
         return [_py(x, t.value_type) for x in v]
     if pa.types.is_binary(t) or pa.types.is_large_binary(t):
@@ -1512,7 +1512,7 @@ class DataFrame:
     """A PySpark DataFrame: a `pondra.Frame` underneath (`df._f`), run when asked."""
 
     def __init__(self, spark, frame, alias=None, join=None, lineage=()):
-        self.spark, self._f, self._alias = spark, frame, alias or f"_d{next(_ids)}"
+        self.spark, self._f, self._alias = spark, frame, alias or f"_d{_MARK}{next(_ids)}"
         self._named = alias is not None  # (a name `alias()` gave: the steps after it keep the name)
         self._join = join  # (just joined: FROM clause, WHERE, SELECT — the aliases still in scope)
         self._lineage = {self._alias, *lineage}  # (the DataFrames joined into this one: `orders.o_orderkey` still means its column)
@@ -1846,7 +1846,7 @@ class DataFrame:
         DataFrame's alias stays for the query around this one."""
         if not any(_BIND.search(t) for t in texts):
             return None, texts
-        rel, names, mine = f"_o{next(_ids)}", None, {a.lower() for a in self._lineage}
+        rel, names, mine = f"_o{_MARK}{next(_ids)}", None, {a.lower() for a in self._lineage}
 
         def bind(m):
             nonlocal names
@@ -2291,6 +2291,9 @@ class DataFrame:
         self._gather()
         return _client._shown(self._shown().collect())  # (Spark has no type for an address: its text)
 
+    def __arrow_c_stream__(self, requested_schema=None):  # (another library takes it as Arrow data: `polars.DataFrame(df)`)
+        return self.toArrow().__arrow_c_stream__(requested_schema)
+
     def _shown(self):
         """The frame as its rows leave it: in a session zone that isn't UTC, each TIMESTAMP column as its wall-clock time
         there (`spark_wall`), as Spark shows and collects them; a timestamp inside a struct, an array or a map is walled in
@@ -2316,19 +2319,18 @@ class DataFrame:
             t.columns = list(self._names_shown)
         return t
 
-    def collect(self):
-        t = self.toArrow()
+    def _rows(self, t):
+        """An Arrow table's rows as PySpark's."""
         names = self._names_shown or t.column_names
         convert = [_converts(f.type) for f in t.schema]
-        out = []
-        for r in t.to_pylist():
-            vals = list(r.values())
-            if any(convert):
-                vals = [_py(v, f.type) if c else v for v, f, c in zip(vals, t.schema, convert)]
+        columns = [[_py(v, f.type) for v in c] if converts else c for c, f, converts in zip(Answer(table=t).columns(), t.schema, convert)]
+        for vals in zip(*columns) if columns else [()] * t.num_rows:
             row = Row(*vals)
             row.__fields__ = list(names)  # (two of one name kept, as PySpark's Row keeps them)
-            out.append(row)
-        return out
+            yield row
+
+    def collect(self):
+        return list(self._rows(self.toArrow()))
 
     def count(self):
         return self._new(self._settled()).select(Column("count(*)", "count")).collect()[0][0]
@@ -2418,8 +2420,13 @@ class DataFrame:
     def rdd(self):
         raise NotImplementedError("RDDs: use DataFrame methods, or spark.sql")
 
-    def toLocalIterator(self):
-        return iter(self.collect())
+    def toLocalIterator(self, prefetchPartitions=False):
+        """The rows one at a time, read a batch at a time as they are taken, so an answer larger than memory goes through a program."""
+        import pyarrow as pa
+        self._gather()
+        with self._shown().to_arrow_reader() as batches:
+            for batch in batches:
+                yield from self._rows(_client._shown(pa.Table.from_batches([batch])))
 
     def to_view(self, name, **kw):
         """Pondra's own: this DataFrame as a view (materialized=True: kept up to date as rows arrive)."""
@@ -2469,7 +2476,7 @@ def _strip(sql, alias=None):
     """A column made from `df["x"]`, or from `F.col("o.x")` on `df.alias("o")`, names its DataFrame's
     alias. Outside a join a step's columns are the frame's own, so the alias goes. Only outside
     quotes: text in quotes is data, so 'o.k' and "a.b" keep their dots."""
-    names = "|".join([r"_d\d+", *([re.escape(alias)] if alias else [])])
+    names = "|".join([rf"_d{_MARK}\d+", *([re.escape(alias)] if alias else [])])
 
     def cut(m):
         if m.group(1) is not None:  # a string literal

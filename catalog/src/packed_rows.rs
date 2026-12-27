@@ -98,7 +98,7 @@ fn pack_column(field: &Field, a: &ArrayRef) -> Result<Option<(ArrayRef, Field)>>
 
 /// A marked column as it was: its values wide again, its field with its type and without the mark.
 fn unpack_column(field: &Field, a: &ArrayRef, mark: &str) -> Result<(ArrayRef, Field)> {
-    let held: Held = serde_json::from_str(mark).with_context(|| format!("column {}: its {HELD} mark isn't read", field.name()))?;
+    let held: Held = crate::from_json::read(mark).with_context(|| format!("column {}: its {HELD} mark isn't read", field.name()))?;
     let of = held.of.parse::<DataType>().with_context(|| format!("column {}: its {HELD} mark's type isn't read", field.name()))?;
     let from = match held.from {
         From::Least(least) => Base::Least(least.parse::<i128>().with_context(|| format!("column {}: its {HELD} mark's least isn't read", field.name()))?),

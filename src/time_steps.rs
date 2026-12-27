@@ -9,7 +9,7 @@ use datafusion::arrow::datatypes::{DataType, Int64Type, TimeUnit, TimestampMicro
 use datafusion::common::ScalarValue;
 use datafusion::dataframe::DataFrame;
 use datafusion::logical_expr::Expr;
-use datafusion::prelude::{ident, lit};
+use datafusion::prelude::{arrow_cast, ident, lit};
 
 /// A catch-up's steps run back to back for this long, then go on next round, so the leader's other views emit too.
 pub(crate) const STEPS_FOR: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 300 } else { 5 }); // (a test counts every step, however busy its machine)
@@ -24,6 +24,9 @@ async fn cut(table: &DataFrame, t: &Expr, time: &str, time_type: &DataType, w0: 
         None => Ok(w),
     }
 }
+
+/// The whole number a time is kept as, in its own unit. (A query's cast from a moment to a number is refused, `casts::apart`.)
+fn count(t: Expr) -> Expr { arrow_cast(t, lit("Int64")) }
 
 /// About how many slices of time a catch-up's pass counts its rows in (`cut_points`).
 const SLICES: i64 = 4096;
@@ -41,10 +44,10 @@ async fn cut_points(table: &DataFrame, time: &str, time_type: &DataType, w0: u64
     let us = match time_type {
         DataType::Timestamp(TimeUnit::Nanosecond, _) => {
             // (a whole division drops toward zero: one more µs for what is left above it, below 1970 too)
-            let ns = datafusion::logical_expr::cast(t.clone(), DataType::Int64);
+            let ns = count(t.clone());
             ns.clone() / lit(1000_i64) + datafusion::logical_expr::cast((ns % lit(1000_i64)).gt(lit(0_i64)), DataType::Int64)
         }
-        _ => datafusion::logical_expr::cast(datafusion::logical_expr::cast(t.clone(), DataType::Timestamp(TimeUnit::Microsecond, None)), DataType::Int64),
+        _ => count(datafusion::logical_expr::cast(t.clone(), DataType::Timestamp(TimeUnit::Microsecond, None))),
     };
     let lo = match w0 > 0 {
         true => w0 as i64 + 1,
@@ -154,10 +157,13 @@ mod tests {
     use datafusion::arrow::array::ArrayRef;
     use std::sync::Arc;
 
+    /// A session of ours, as a view's run reads its rows in: its rules see these plans too.
+    fn ctx() -> datafusion::prelude::SessionContext { crate::engine::session(datafusion::prelude::SessionConfig::new(), Arc::new(Default::default())) }
+
     #[tokio::test]
     async fn cut_is_just_past_the_nth_time() -> Result<()> {
         use datafusion::arrow::array::{TimestampMicrosecondArray, TimestampNanosecondArray};
-        let ctx = datafusion::prelude::SessionContext::new();
+        let ctx = ctx();
         let frame = |array: ArrayRef| -> Result<DataFrame> { Ok(ctx.read_batch(RecordBatch::try_from_iter(vec![("ts", array)])?)?) };
         let (micro, nano) = (DataType::Timestamp(TimeUnit::Microsecond, None), DataType::Timestamp(TimeUnit::Nanosecond, None));
         let t = ident("ts");
@@ -182,7 +188,7 @@ mod tests {
     #[tokio::test]
     async fn cut_points_cut_the_span_into_steps_of_about_most_rows() -> Result<()> {
         use datafusion::arrow::array::TimestampMicrosecondArray;
-        let ctx = datafusion::prelude::SessionContext::new();
+        let ctx = ctx();
         let micro = DataType::Timestamp(TimeUnit::Microsecond, None);
         // Times 1..=100 µs, one row each: a point every 10 rows, and the last 10 rows (91..=100) are left to W.
         let df = frame_of(&ctx, Arc::new(TimestampMicrosecondArray::from((1..=100).collect::<Vec<i64>>())))?;
@@ -193,7 +199,7 @@ mod tests {
     #[tokio::test]
     async fn next_cut_takes_the_exact_cut_within_a_full_slice() -> Result<()> {
         use datafusion::arrow::array::TimestampMicrosecondArray;
-        let ctx = datafusion::prelude::SessionContext::new();
+        let ctx = ctx();
         let micro = DataType::Timestamp(TimeUnit::Microsecond, None);
         // 50 rows at 7 µs and times 1..=6 and 8..=20: from W0 6, the one slice [7, 31] holds 63 rows, so it is full, and
         // its exact cut is just past the 10th row's time, 7 µs.
@@ -210,7 +216,7 @@ mod tests {
     #[tokio::test]
     async fn cut_points_are_empty_when_the_span_fits_in_one_step() -> Result<()> {
         use datafusion::arrow::array::TimestampMicrosecondArray;
-        let ctx = datafusion::prelude::SessionContext::new();
+        let ctx = ctx();
         let micro = DataType::Timestamp(TimeUnit::Microsecond, None);
         let df = frame_of(&ctx, Arc::new(TimestampMicrosecondArray::from(vec![1_i64, 2, 3])))?;
         assert!(cut_points(&df, "ts", &micro, 0, 100, 10).await?.is_empty());
@@ -226,7 +232,7 @@ mod tests {
     #[tokio::test]
     async fn next_cut_walks_its_points_and_makes_no_pass_while_one_is_left() -> Result<()> {
         use datafusion::arrow::array::TimestampMicrosecondArray;
-        let ctx = datafusion::prelude::SessionContext::new();
+        let ctx = ctx();
         let micro = DataType::Timestamp(TimeUnit::Microsecond, None);
         // Times 1..=100 from W0 40: a point every 10 rows, 50 first.
         let df = frame_of(&ctx, Arc::new(TimestampMicrosecondArray::from((1..=100).collect::<Vec<i64>>())))?;
@@ -242,11 +248,11 @@ mod tests {
     #[tokio::test]
     async fn cut_points_count_a_nanosecond_time_by_its_ceiling_in_micros() -> Result<()> {
         use datafusion::arrow::array::TimestampNanosecondArray;
-        let ctx = datafusion::prelude::SessionContext::new();
+        let ctx = ctx();
         let nano = DataType::Timestamp(TimeUnit::Nanosecond, None);
         let df = frame_of(&ctx, Arc::new(TimestampNanosecondArray::from(vec![11_500_i64, 12_500])))?;
         // The ns count is the raw count in ns: 11,500 ns is 12 µs by the ceiling, so from W0 10 with most 1 the point is 12.
-        let raw = df.clone().select(vec![datafusion::logical_expr::cast(ident("ts"), DataType::Int64).alias("raw")])?.collect().await?;
+        let raw = df.clone().select(vec![count(ident("ts")).alias("raw")])?.collect().await?;
         assert_eq!(ints(&raw[0], "raw")?, [11_500, 12_500]);
         assert_eq!(cut_points(&df, "ts", &nano, 10, 100, 1).await?, [(12, false)]);
         assert_eq!(df.filter(span(&ident("ts"), &nano, 10, 12)?)?.count().await?, 1, "the span (10, 12] holds the 11,500 ns row");
@@ -256,7 +262,7 @@ mod tests {
     #[tokio::test]
     async fn cut_points_clamp_negative_times_to_one() -> Result<()> {
         use datafusion::arrow::array::TimestampMicrosecondArray;
-        let ctx = datafusion::prelude::SessionContext::new();
+        let ctx = ctx();
         let micro = DataType::Timestamp(TimeUnit::Microsecond, None);
         let df = frame_of(&ctx, Arc::new(TimestampMicrosecondArray::from(vec![-5_i64, -3])))?;
         assert_eq!(cut_points(&df, "ts", &micro, 0, 100, 1).await?, [(1, false)]);
@@ -266,7 +272,7 @@ mod tests {
     #[tokio::test]
     async fn next_cut_stops_at_w_when_w_is_below_the_head() -> Result<()> {
         use datafusion::arrow::array::TimestampMicrosecondArray;
-        let ctx = datafusion::prelude::SessionContext::new();
+        let ctx = ctx();
         let micro = DataType::Timestamp(TimeUnit::Microsecond, None);
         let empty = frame_of(&ctx, Arc::new(TimestampMicrosecondArray::from(Vec::<i64>::new())))?;
         let mut points = vec![(50, false)];

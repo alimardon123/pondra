@@ -286,7 +286,7 @@ async fn ran_body(app: &App, mut req: Request, how: How<'_>, who: Who, takes: Ta
     // (rows in the memory of the program this node is in are read where they lie by a plain read alone. Anything else may keep
     // some past its end, in a temporary table, a cursor, a transaction or a typed answer's later pages: it reads a copy)
     let tables = match req.handed && (takes.names_types() || !reads_only(&req.sql)) {
-        true => req.tables.into_iter().map(|(name, rows)| Ok((name, rows.iter().map(crate::answer::owned).collect::<Result<_>>()?))).collect::<Result<_>>()?,
+        true => req.tables.into_iter().map(|(name, rows)| Ok((name, crate::answer::all_owned(&rows)?))).collect::<Result<_>>()?,
         false => req.tables,
     };
     let script = crate::query::SENT.scope(Arc::new(tables), routines::script(app, &req.sql, &req.params, &req.views, who, how.job.map(str::to_string)));
@@ -1060,6 +1060,11 @@ impl Lookup {
 /// table's rows of the key (a filter of typed values, never text) are combined as every read combines them, on one thread.
 /// Its columns as `SELECT *` shows them. No rows: no such key.
 pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &crate::auth::Principal) -> Result<Vec<RecordBatch>> {
+    crate::query::again(|| key_row_once(lake, name, key, who)).await
+}
+
+/// `key_row`, refused (40001) where the table is replaced as it is read.
+async fn key_row_once(lake: &crate::store::Lake, name: &str, key: &str, who: &crate::auth::Principal) -> Result<Vec<RecordBatch>> {
     use datafusion::prelude::{lit, Expr};
     let scope = &who.scope;
     crate::rights::may_via(who, crate::rights::Action::SelectAll, crate::rights::Object::Table(name), crate::rights::Via::Sql)?; // (a user's: the whole row. One row, an answer MAX_ROWS never cuts: asked as SQL, `rights::uncut`)
@@ -1085,7 +1090,7 @@ pub async fn key_row(lake: &crate::store::Lake, name: &str, key: &str, who: &cra
     }
     let on = meta.key.iter().zip(crate::serve::typed(&meta, &parts)?).map(|(c, v)| Expr::Column(datafusion::common::Column::from_name(c)).eq(lit(v))).reduce(Expr::and).expect("(a key has a column)");
     let ctx = lake.session_with(1);
-    ctx.register_table("__key", crate::query::raw(lake, &ctx, name, &meta, None, scope).await?.filter(on)?.into_view())?;
+    ctx.register_table("__key", crate::query::raw(lake, &ctx, name, &meta, None, false, scope).await?.filter(on)?.into_view())?;
     let named = |c: &str| datafusion::sql::sqlparser::ast::Ident::with_quote('"', c).to_string();
     let sql = match meta.merge.is_empty() {
         // Upsert table: the newest version of the key wins (no window over the whole table).

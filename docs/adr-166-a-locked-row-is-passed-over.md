@@ -26,10 +26,9 @@ join, which Django's `select_for_update()` with `select_related()`, SQLAlchemy's
   finished in that moment is left out. REPEATABLE READ refuses it (40001), as Postgres does.
 - **Further, only where it must.** When fewer than it wanted were free, the leader also says how many of the table's rows others
   hold, and the read goes that much further, until it has its rows or has seen every one (`locks::passes_over`).
-- **What holds no lock isn't passed over.** Some changes take none (ADR-067 §3 and §6): in a transaction, one of a table with a UNIQUE
-  beside its key and one under REPEATABLE READ; outside one, one of a table without a key. A row such a change is at work on is handed out as
-  it was before it, and whichever of the two commits last is refused (40001). Workers that take their jobs with the forms above hold
-  their locks whatever the table is, so they never meet this; an UPDATE that marks a job without having locked it does.
+- **What holds no lock isn't passed over.** A change under REPEATABLE READ takes none (ADR-067 §3), nor does one of more than 10,000
+  rows. A row such a change is at work on is handed out as it was before it, and whichever of the two commits last is refused (40001).
+  (Until ADR-173 a change of a table with a UNIQUE, and one of a table without a key outside a transaction, took none either.)
 - A join that shows a row of the table twice may lock a few rows more than the page shows: it asks for as many keys as it wants rows.
 - An OFFSET's rows are locked and left out, as in Postgres. A LIMIT is a number (`5`, `5::integer`).
 - SKIP LOCKED over the rows of two tables of a join is refused, and says to name one with `OF`; so is one over a GROUP BY. Outside a

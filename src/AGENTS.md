@@ -65,6 +65,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           nested_rows.rs (a nested loop join reads the side it holds once, into memory or to disk);
           keys_once.rs (the side of a semi join that only says which keys are there hands each on about once: invariant 594);
           best_pages.rs (a top N over files runs first over the best pages of the best file: invariant 610);
+          left_out.rs (a join that leaves rows out by key, done by the scan: invariant 612); newest.rs (a keyed table as one scan: 613); combined.rs (a kept GROUP BY's answers as one scan: 614); by_days.rs (`ts::DATE = …` asked of `ts`);
           word_lists.rs (a scan of files reads only the rows whose word lists may hold what its filter asks: ADR-138);
           reuse.rs (a subplan that appears more than once alike runs once: invariant 477);
           eager.rs (a grouping by a dimension's text columns groups the big table by its keys first: invariant 478);
@@ -80,8 +81,10 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           collations.rs (COLLATE: taken where it names the order text has, else a notice or a refusal by name);
            range_join.rs (a join by a comparison, whose rows are looked up and not compared one by one);
           headings.rs (an answer's columns with no name, and those of a table made of a query, are headed as they were written);
+          brackets.rs (`(id)::text`: the brackets round a name taken off, before a pass looks for a column);
           dotted_keys.rs (`payload.userId`, a key of a JSON column or a STRUCT's field read by a dot: put in quotes as it is written, and what it is named by);
           folded.rs (a name written without quotes is read in lower case, before a pass compares it: `text::folded`);
+          whole_table.rs (`TABLE t`, wherever a query may stand: `SELECT * FROM t`, written before a parse);
           star_names.rs (an item named as a column a `*` beside it gives: named apart once the planner refuses it);
           twins.rs (`orders` and `staging.orders` in one statement with no alias: each is given its own before a column's table is looked for);
           beside_rows.rs (an item beside an `unnest` that is named as a column: the query is said in two);
@@ -138,17 +141,17 @@ src/sim/  (redesign step 3) a whole cluster in one test, on paused time, its fau
 
 ## Invariants, by topic
 
-- `docs/agents/invariants/queries-and-spmd.md` (46): planning and running a query on every node, slices, shuffles and buckets, key ranges, hot columns, answers and the result cache (`spmd.rs`, `spmd/`, `query.rs`, `hot.rs`, `answer.rs`, `guard.rs`, `serve.rs`, `skew.rs`)
+- `docs/agents/invariants/queries-and-spmd.md` (50): planning and running a query on every node, slices, shuffles and buckets, key ranges, hot columns, answers and the result cache (`spmd.rs`, `spmd/`, `query.rs`, `hot.rs`, `answer.rs`, `guard.rs`, `serve.rs`, `skew.rs`)
 - `docs/agents/invariants/sql-where-it-comes-in.md` (15): what is rewritten before planning: macros, statements split, DuckDB's and Spark's spellings, the search path, variables, scripts (`routines.rs`, `friendly.rs`, `sparksql/`, `path.rs`, `vars.rs`, `script.rs`)
 - `docs/agents/invariants/sql-and-optimizer.md` (33): optimizer rules, joins, as-of joins, row patterns, numbers and their rounding, what runs learned (`optimize.rs`, `learned.rs`, `asof.rs`, `fsum.rs`, `literals.rs`, `matcher/`, `in_turn.rs`)
-- `docs/agents/invariants/views.md` (27): views, windows and watermarks, stream joins, flows, feeds, views run again by key or whole, measures and facts (`views.rs`, `rerun.rs`, `fresh.rs`, `finish.rs`, `measures.rs`, `facts.rs`, `feeds.rs`)
+- `docs/agents/invariants/views.md` (28): views, windows and watermarks, stream joins, flows, feeds, views run again by key or whole, measures and facts (`views.rs`, `rerun.rs`, `fresh.rs`, `finish.rs`, `measures.rs`, `facts.rs`, `feeds.rs`)
 - `docs/agents/invariants/writes-and-ddl.md` (38): writes, changes, DDL, the registry of kinds, sequences, indexes, constraints, COPY (`write.rs`, `ddl.rs`, `change.rs`, `objects.rs`, `seq.rs`, `index.rs`, `constraints.rs`, `copy.rs`, `defaults.rs`)
 - `docs/agents/invariants/sessions-and-transactions.md` (11): a session's settings and temporary tables, transactions, row locks and advisory locks (`txn.rs`, `locks.rs`, `advisory.rs`, `set.rs`, `temp.rs`)
-- `docs/agents/invariants/types-and-values.md` (6): enum, VARCHAR(n), uuid and JSON columns, casts, a value its column can't take (`types.rs`, `casts.rs`, `pg_json*.rs`, `defaults.rs`)
+- `docs/agents/invariants/types-and-values.md` (7): enum, VARCHAR(n), uuid and JSON columns, casts, a value its column can't take, a name the table lacks (`types.rs`, `casts.rs`, `pg_json*.rs`, `defaults.rs`)
 - `docs/agents/invariants/other-engines-and-files.md` (28): Iceberg and Delta, files read by name, adopted files, catalogs attached from outside (`iceberg.rs`, `adopt.rs`, `ext.rs`, `catalogs.rs`, `cache.rs`)
 - `docs/agents/invariants/procedures-python-and-workspace.md` (26): procedures and functions, Python workers, tasks and their runs, the workspace's files (`routines.rs`, `python.rs`, `pyfn.rs`, `runs.rs`, `workspace.rs`, `files.rs`)
 - `docs/agents/invariants/doors-and-sign-in.md` (37): the HTTP, Postgres, Kafka and Flight doors, the one check at every door, users, tokens, TLS, single sign-on, error codes (`server.rs`, `auth.rs`, `users.rs`, `pg.rs`, `pg_catalog.rs`, `kafka.rs`, `tls.rs`, `sso.rs`, `codes.rs`)
-- `docs/agents/invariants/databases-branches-and-apply.md` (29): clones and branches, apply and projects, protected databases, Git folders, sharing, backups (`branch.rs`, `apply.rs`, `project.rs`, `protect.rs`, `git.rs`, `shares.rs`, `sharing.rs`, `backup.rs`)
+- `docs/agents/invariants/databases-branches-and-apply.md` (31): clones and branches, apply and projects, protected databases, Git folders, sharing, backups (`branch.rs`, `apply.rs`, `project.rs`, `protect.rs`, `git.rs`, `shares.rs`, `sharing.rs`, `backup.rs`)
 - `docs/agents/invariants/history-and-audit.md` (6): `pondra.history`, `pondra.audit`, the requests a statement made (`history.rs`, `audit.rs`, `requests.rs`)
 - `docs/agents/invariants/nodes-and-the-library.md` (26): starting and stopping a node, settings, runtimes and threads, the command line, services, draining, the library in a host's process (`node.rs`, `node/`, `lifecycle.rs`, `spawns.rs`, `env.rs`, `cli.rs`, `library.rs`, `drain.rs`, `capi/`)
 - `docs/agents/invariants/memory-and-spill.md` (12): the memory line, what a window, sort or median holds, spilling, giving memory back (`oom.rs`, `held.rs`, `frugal.rs`, `spill.rs`)

@@ -33,7 +33,7 @@ impl Reaches {
     pub fn inherited(handed: Option<&str>) -> Reaches {
         let reaches = Reaches::default();
         if let Some(text) = handed {
-            match serde_json::from_str::<BTreeMap<String, Reach>>(text) {
+            match crate::from_json::read::<BTreeMap<String, Reach>>(text) {
                 Ok(all) => all.into_iter().for_each(|(url, r)| reaches.by(&url, r)),
                 Err(e) => eprintln!("{REACH_VAR}: {e}"),
             }

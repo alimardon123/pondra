@@ -24,6 +24,12 @@ Add a new item to the shelf:
     db.write_table(
         "stock", [{"item": "kiwi", "qty": 6, "note": "new"}], mode="append"
     )`}
+  javascript={`// One new item, with its count and note
+    await db.writeTable(
+      "stock",
+      [{ item: "kiwi", qty: 6, note: "new" }],
+      { mode: "append" },
+    );`}
   pyspark={`# One new item, with its count and note
     rows = spark.createDataFrame([("kiwi", 6, "new")], ["item", "qty", "note"])
     rows.write.insertInto("stock")`}
@@ -103,7 +109,8 @@ A row with no column list gives the table's first columns in order, and the rest
 
 ### Rows you write out
 
-A list of rows, each in brackets and separated by commas. Each row gives its values in the table's column order.
+A list of rows, each in brackets and separated by commas. Each row gives its values in the table's column order. A
+row with more values than the table has columns is refused (`42601`).
 
 **When to use it:** a few rows you already have in your program or a script.
 
@@ -121,6 +128,15 @@ A list of rows, each in brackets and separated by commas. Each row gives its val
         ],
         mode="append",
     )`}
+  javascript={`// Two items arrive for the first time
+    await db.writeTable(
+      "stock",
+      [
+        { item: "fig", qty: 4, note: "new" },
+        { item: "plum", qty: 3, note: "new" },
+      ],
+      { mode: "append" },
+    );`}
   pyspark={`# Two items arrive for the first time
     rows = spark.createDataFrame(
         [("fig", 4, "new"), ("plum", 3, "new")], ["item", "qty", "note"]
@@ -160,6 +176,13 @@ A list of rows, each in brackets and separated by commas. Each row gives its val
         WHERE item NOT IN (SELECT item FROM stock)
         """)
     db.write_table("stock", new, mode="append")`}
+  javascript={`// Start the items that are new, with their count
+    await db.writeTable(
+      "stock",
+      "SELECT item, qty FROM deliveries "
+        + "WHERE item NOT IN (SELECT item FROM stock)",
+      { mode: "append" },
+    );`}
 />
 
 ```text
@@ -187,6 +210,10 @@ you leave out takes its default.
     VALUES ('kiwi', 6);`}
   python={`# Only the item and count are known: the note takes its default
     db.write_table("stock", [{"item": "kiwi", "qty": 6}], mode="append")`}
+  javascript={`// Only the item and count are known: the note takes its default
+    await db.writeTable("stock", [{ item: "kiwi", qty: 6 }], {
+      mode: "append",
+    });`}
 />
 
 ```text
@@ -210,6 +237,10 @@ In `VALUES`, `DEFAULT` gives a column the value it starts with. A column with no
 <Ways
   sql={`-- A new item starts with the defaults for its count and note
     INSERT INTO stock VALUES ('kiwi', DEFAULT, DEFAULT);`}
+  python={`# A new item starts with the defaults for its count and note
+    db.write_table("stock", [{"item": "kiwi"}], mode="append")`}
+  javascript={`// A new item starts with the defaults for its count and note
+    await db.writeTable("stock", [{ item: "kiwi" }], { mode: "append" });`}
 />
 
 ```text
@@ -357,6 +388,24 @@ keeps its value. This is how SQLite and DuckDB write it.
     INSERT OR REPLACE INTO stock VALUES
       ('cake', 1, 'counted'),
       ('kiwi', 6, 'new');`}
+  python={`# The count and note for cake are replaced; kiwi is new
+    db.write_table(
+        "stock",
+        [
+            {"item": "cake", "qty": 1, "note": "counted"},
+            {"item": "kiwi", "qty": 6, "note": "new"},
+        ],
+        mode="upsert",
+    )`}
+  javascript={`// The count and note for cake are replaced; kiwi is new
+    await db.writeTable(
+      "stock",
+      [
+        { item: "cake", qty: 1, note: "counted" },
+        { item: "kiwi", qty: 6, note: "new" },
+      ],
+      { mode: "upsert" },
+    );`}
   ours
 />
 
@@ -395,6 +444,8 @@ are columns, expressions or `*`, as in a `SELECT`.
 | kiwi | 6   |
 +------+-----+
 ```
+
+The rows come back in the order you wrote them, whether each went in or changed the row that was there.
 
 A row that `DO NOTHING` skips gives no row back, so `RETURNING` lists only the rows that were written. If an item
 fails for a row, such as `CAST(note AS INT)`, the whole write is refused and nothing is changed. `RETURNING` needs
@@ -507,17 +558,21 @@ many it inserted. With `RETURNING`, the answer is the rows instead.
 
 ## Good to know
 
-- A plain `INSERT` of a key the table holds is refused with `23505`, and nothing of the statement is written. Over
-  HTTP it answers `409`.
+- A plain `INSERT` of a key the table holds is refused with `23505`, and nothing of the statement is written. Two rows
+  with one key in the same statement are refused the same way. Over HTTP it answers `409`.
 - Two rows with one key in one `ON CONFLICT … DO UPDATE` are refused with `21000`. `DO NOTHING` keeps the first of
   them.
+- An `INSERT` into a table that isn't there is refused. `CREATE TABLE … AS SELECT` makes one from a query.
+- `INSERT … SELECT` is for as many rows as you have: a long answer goes straight into the table's files, on every
+  core, and a short one is as quick as `VALUES`. Send a stream of small batches with
+  [append](/pondra/guides/append/).
 - NULLs never conflict: two rows with NULL in a `UNIQUE` column both go in.
 - MySQL's `ON DUPLICATE KEY UPDATE` is refused by name. Write `ON CONFLICT (key) DO UPDATE SET` instead.
-- Python and PySpark insert with a method of their own, `write_table` and `insertInto`, which are plain inserts. The
-  other options have no method of their own, so their examples send the SQL.
+- Python's `write_table`, JavaScript's `writeTable` and PySpark's `insertInto` are plain inserts, and
+  `mode="upsert"` is `INSERT OR REPLACE`. The other options have no method of their own, so their examples send the SQL.
 
 ## Related
 
 - [UPDATE](/pondra/sql/update/): changes the rows that are there, with a `WHERE` and a `FROM` another table.
 - [MERGE](/pondra/sql/merge/): updates, deletes and inserts in one statement, from a source. It works on a table with no key too.
-- [Change rows](/pondra/guides/change-rows/): a guide to changing rows, with exactly-once changes and the change feed.
+- [Update, delete and merge](/pondra/guides/change-rows/): a guide to changing rows, with exactly-once changes and the change feed.

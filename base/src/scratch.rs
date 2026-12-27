@@ -124,7 +124,7 @@ pub fn spill_base() -> PathBuf {
     let temp = std::env::temp_dir();
     #[cfg(target_os = "linux")]
     if held_in_ram(&temp) {
-        let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
+        let cache = crate::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| crate::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
         if let Some(cache) = cache.filter(|c| c.is_absolute()) {
             if !held_in_ram(&cache) {
                 return cache;

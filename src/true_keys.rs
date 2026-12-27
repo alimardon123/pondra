@@ -19,7 +19,7 @@
 //! window's frame), and before each optimizer rule that goes by keys (`ByKeys`), since the rules before make nodes anew.
 
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
-use datafusion::common::{DFSchema, DFSchemaRef, Dependency, FunctionalDependence, FunctionalDependencies, Result};
+use datafusion::common::{aggregate_functional_dependencies, Constraint, DFSchema, DFSchemaRef, Dependency, FunctionalDependence, FunctionalDependencies, Result};
 use datafusion::datasource::source_as_provider;
 use datafusion::logical_expr::planner::{PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning};
 use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, TableScan, TableSource, Unnest};
@@ -27,12 +27,13 @@ use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::sql::sqlparser::ast::TableFactor;
 use std::sync::Arc;
 
-/// Whether a node of `plan` says more, or other, than its columns tell. (Each is asked by its input's word: with no such
-/// node below it, that is right.)
+/// Whether a node of `plan` says more, or other, than its columns tell, or was made to say so: the nodes over it may hold what
+/// it said then, though it has been put right since. (Each is asked by its input's word: with no such node below it, that is
+/// right.)
 fn doubts(plan: &LogicalPlan) -> bool {
     let mut any = false;
     let _ = crate::optimize::steps_seen(plan, &mut |p| {
-        any = told(p).is_some_and(|t| t != *p.schema().functional_dependencies());
+        any = told(p).is_some_and(|t| t != *p.schema().functional_dependencies() || oversaid(p, &t));
         Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
     });
     any
@@ -43,17 +44,43 @@ fn many_nulls(d: &FunctionalDependence, schema: &DFSchema) -> bool {
     d.nullable && d.source_indices.iter().any(|i| schema.field(*i).is_nullable())
 }
 
+/// Whether the table of a scan has a UNIQUE constraint over columns that may be NULL, all of which the scan reads.
+fn unique_of_nulls(t: &TableScan) -> bool {
+    let (of, reads) = (t.source.schema(), |i: &usize| t.projection.as_ref().is_none_or(|p| p.contains(i)));
+    let nulls = |c: &Constraint| matches!(c, Constraint::Unique(at) if at.iter().all(reads) && at.iter().any(|i| of.field(*i).is_nullable()));
+    t.source.constraints().is_some_and(|all| all.iter().any(nulls))
+}
+
 /// What the columns of `plan` do tell, by what its input's do, where DataFusion's word may be too much; None for any other
 /// node, whose word is right where its input's is.
 fn told(plan: &LogicalPlan) -> Option<FunctionalDependencies> {
     match plan {
         LogicalPlan::Unnest(u) => Some(unnested(u)),
         LogicalPlan::Aggregate(a) => (!a.group_expr.iter().any(|g| matches!(g, Expr::GroupingSet(_)))).then(|| grouped(a)),
-        LogicalPlan::TableScan(TableScan { projected_schema: s, .. }) => {
-            let says = s.functional_dependencies();
-            says.iter().any(|d| many_nulls(d, s)).then(|| FunctionalDependencies::new(says.iter().filter(|d| !many_nulls(d, s)).cloned().collect()))
+        LogicalPlan::TableScan(t) => {
+            let (s, says) = (&t.projected_schema, t.projected_schema.functional_dependencies());
+            let tells = || FunctionalDependencies::new(says.iter().filter(|d| !many_nulls(d, s)).cloned().collect());
+            (says.iter().any(|d| many_nulls(d, s)) || unique_of_nulls(t)).then(tells)
         }
         _ => None,
+    }
+}
+
+/// Whether DataFusion, making the node `plan`, says other of it than `tell`, what its columns do tell.
+fn oversaid(plan: &LogicalPlan, tell: &FunctionalDependencies) -> bool {
+    match plan {
+        LogicalPlan::Unnest(u) => u.input.schema().functional_dependencies() != tell,
+        LogicalPlan::Aggregate(a) if !a.input.schema().functional_dependencies().is_empty() => {
+            let mut names: Vec<String> = vec![];
+            for name in a.group_expr.iter().map(|g| g.schema_name().to_string()) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            aggregate_functional_dependencies(a.input.schema(), &names, &a.schema) != *tell
+        }
+        LogicalPlan::TableScan(t) => unique_of_nulls(t),
+        _ => false,
     }
 }
 
@@ -98,15 +125,20 @@ fn grouped(a: &Aggregate) -> FunctionalDependencies {
     FunctionalDependencies::new(tell)
 }
 
-/// `plan` with what its columns tell put right, from the lowest node up.
+/// `plan` with what its columns tell put right, from the lowest node up; and what each node over one that says too much says,
+/// told anew: a rule asked of a Sort puts right the plan below it and no node above, and DISTINCT over the unnest of a sorted
+/// subquery then went by the word of one of those (12-26: `SELECT DISTINCT id FROM (SELECT id, unnest(tags) … ORDER BY id LIMIT
+/// 9)` gave each id as often as it has tags).
 fn kept(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     let below = crate::optimize::inputs_mapped(plan, &mut kept)?.transform_data(|p| crate::optimize::subqueries_mapped(p, &mut kept))?;
     let (plan, changed) = (below.data, below.transformed);
     let says_its_inputs = matches!(plan, LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::Window(_) | LogicalPlan::Join(_));
     let plan = if changed && says_its_inputs { plan.recompute_schema()? } else { plan };
-    let Some(tell) = told(&plan).filter(|t| t != plan.schema().functional_dependencies()) else {
-        return Ok(Transformed::new_transformed(plan, changed));
-    };
+    let Some(tell) = told(&plan) else { return Ok(Transformed::new_transformed(plan, changed)) };
+    if tell == *plan.schema().functional_dependencies() {
+        let anew = changed || oversaid(&plan, &tell);
+        return Ok(Transformed::new_transformed(plan, anew));
+    }
     let schema = |s: &DFSchemaRef| DFSchema::clone(s).with_functional_dependencies(tell).map(Arc::new);
     Ok(Transformed::yes(match plan {
         LogicalPlan::Unnest(mut u) => {
@@ -313,6 +345,8 @@ mod tests {
             ("SELECT c.id, o.status, count(*) AS n FROM c JOIN o ON c.id = o.cid GROUP BY c.id, o.status ORDER BY c.id, o.status".to_string(), &["1,a,2", "1,m,1", "1,z,1", "2,b,1", "2,k,1"][..]),
             (format!("SELECT DISTINCT id FROM {TAGGED} q ORDER BY id"), &["1", "2"]),
             (format!("SELECT id, x FROM {TAGGED} q ORDER BY id, x"), &["1,1", "1,1", "1,3", "2,1", "2,2"]),
+            ("SELECT DISTINCT id FROM (SELECT id, unnest(xs) AS x FROM tags ORDER BY id, x LIMIT 9) q ORDER BY id".to_string(), &["1", "2"]),
+            ("SELECT c.name FROM c JOIN (SELECT id, unnest(xs) AS x FROM tags ORDER BY id, x LIMIT 9) q ON c.id = q.id ORDER BY 1".to_string(), &["x", "x", "x", "y", "y"]),
             (format!("SELECT c.name FROM c JOIN {TAGGED} q ON c.id = q.id ORDER BY 1"), &["x", "x", "x", "y", "y"]),
             (format!("SELECT id, sum(x) OVER (ORDER BY id) AS s FROM {TAGGED} q ORDER BY 1, 2"), &["1,5", "1,5", "1,5", "2,8", "2,8"]),
             ("SELECT count(*) AS n FROM (SELECT email, name FROM u GROUP BY email, name) q".to_string(), &["3"]),

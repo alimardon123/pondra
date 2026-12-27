@@ -1078,6 +1078,11 @@ pub struct TableMeta {
     /// refused (`past::table`); None for a table made before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<(u64, u64)>,
+    /// Since when (ms) the files a COPY INTO loaded are remembered as its own (`copy::its_own`): when it was first made. A rewrite of its rows
+    /// keeps it, where `made` moves; a CREATE OR REPLACE TABLE's table, in the folder of the one it replaced, has its own. None: a table
+    /// made before this was kept, whose are all its folder's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loads_since: Option<u64>,
     /// When it took the name it has, after it was made (a swap, a branch's REFRESH, a rename, a clone, an UNDROP: `takes_name`): the log's end then. The log
     /// below it holds, under this name, another table's rows (a dropped one's, or the old owner's of a swapped name), so its
     /// readers start after it (`begins`). None: it has the name it was made with. (A node from before this that writes the
@@ -1230,6 +1235,7 @@ impl TableMeta {
     pub fn starts_at(&mut self, at: u64, ms: u64) {
         self.tiered = at;
         self.made = Some((at, ms));
+        self.loads_since = Some(ms);
     }
 
     /// Its columns as its rows are read and folded: a merge table with markers (`resets`) with `_reset` (`RESET`) last, as
@@ -1714,8 +1720,18 @@ impl TableMeta {
         }
     }
 
+    /// The UNIQUEs its leader checks (`enforced`), as one number: which a write says it gives no value of (`Looked::uniques`,
+    /// ADR-187). 0 with none.
+    pub fn uniques(&self) -> u64 {
+        let mut said = self.constraints.iter().filter(|c| c.is_checked_unique()).flat_map(|c| c.columns.iter().flat_map(|n| n.bytes().chain([0])).chain([1])).peekable();
+        match said.peek() {
+            None => 0,
+            Some(_) => crate::text::fnv_of(said),
+        }
+    }
+
     /// The rules a write's rows were checked against, when this entry is the one they were shaped for.
-    pub fn against(&self) -> crate::log::Against { crate::log::Against { ids: self.rule_ids().map(str::to_string).collect(), held: self.held_to(), parents: Default::default() } }
+    pub fn against(&self) -> crate::log::Against { crate::log::Against { ids: self.rule_ids().map(str::to_string).collect(), held: self.held_to(), parents: Default::default(), locked: None } }
 
     /// The table a write's rules see (`table_record::Table`), made from the rule fields alone: never `files` or the
     /// statistics. Each column SQL sees (`live`, the one mapping of stored names to SQL's) takes its rules by its
@@ -2894,7 +2910,7 @@ pub fn open_store(url: &str, reaches: Option<&crate::reaches::Reaches>) -> Resul
 /// which then says it all (`from_env` reads both). Only the lake's buckets take it (`ext::build`'s `For::Lake`): a bucket
 /// reached otherwise, maybe another account's, is sent a key only its own secret names (`kms_key_id`).
 pub fn sse_kms_from_env() -> Option<String> {
-    std::env::var("AWS_SSE_KMS_KEY_ID").ok().filter(|k| !k.is_empty() && std::env::var_os("AWS_SERVER_SIDE_ENCRYPTION").is_none())
+    crate::env::var("AWS_SSE_KMS_KEY_ID").filter(|k| !k.is_empty() && crate::env::var_os("AWS_SERVER_SIDE_ENCRYPTION").is_none())
 }
 
 /// `b` encrypting what it writes with `key`, when there is one (`sse_kms_from_env`, or a secret's `kms_key_id`).

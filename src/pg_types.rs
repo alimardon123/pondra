@@ -123,14 +123,11 @@ fn marked(schema: &SchemaRef, marks: &[Option<Ty>]) -> SchemaRef {
 }
 
 /// The shape of the answer `sql` gives: which types its columns are, in order (a query's, or a write's
-/// RETURNING; none when none is, or when it can't tell), the Postgres names of its columns, and which tables' they are. A
-/// catalog query gets names only, as before: its types are never traced. The statement is parsed once for all.
+/// RETURNING; none when none is, or when it can't tell), the Postgres names of its columns, and which tables' they are. The
+/// statement is parsed once for all.
 pub async fn columns(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Shape {
     let Some(stmt) = one(sql) else { return Shape::default() };
     let names = pg_names::of(&stmt);
-    if crate::pg_catalog::wanted(sql) {
-        return Shape { names, ..Default::default() };
-    }
     let mut known = known(&crate::host::Asking::of(lake, scope), &stmt).await; // (names and types, traced for the asker)
     placed(lake, &mut known, scope).await;
     let (types, places): (Vec<_>, Vec<_>) = Trace::new(&known).statement(&stmt).unwrap_or_default().into_iter().map(|(_, t, at)| (t, at)).unzip();

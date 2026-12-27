@@ -50,5 +50,28 @@ SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE year(ts) = 2025 
 ----
 1
 
+# A moment's date is asked the same way (src/by_days.rs): `ts::DATE = '2026-01-01'` is the moments of that day.
+query TTT
+SELECT (SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE ts::DATE = '2026-01-01'), (SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE ts::DATE <> '2026-01-01'),
+  (SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE DATE '2026-01-01' > CAST(ts AS DATE))
+----
+2 3 1 4 1
+
+query TTT
+SELECT (SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE ts::DATE BETWEEN '2025-12-31' AND '2026-01-01'), (SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE ts::DATE > '2026-01-01'),
+  (SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE ts::DATE IS DISTINCT FROM '2026-01-01')
+----
+1 2 3 4 1 4 5
+
+query TT
+SELECT (SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE ts::DATE IN ('2025-12-31', '2026-01-02')), (SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE ts::DATE NOT IN ('2025-12-31', '2026-01-02'))
+----
+1 4 2 3
+
+query T
+SELECT string_agg(id::VARCHAR, ' ' ORDER BY id) FROM seen WHERE tz::DATE = '2026-01-01'
+----
+2 3
+
 statement ok
 DROP TABLE seen

@@ -90,6 +90,9 @@ pub struct Definition {
     #[serde(rename = "type")]
     pub ty: String,
     pub options: BTreeMap<String, Value>,
+    /// A branch's copy of its base's connection, not yet bound here (`branch::copied`): nothing reaches outside through it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
 }
 
 /// Where the catalog keeps the connection `name`.

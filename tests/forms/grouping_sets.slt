@@ -94,3 +94,29 @@ NULL 1 923 115877.5
 
 statement ok
 DROP TABLE sales
+
+# A list of sets given twice: each set of the first with each of the second, so (a) stands three times and () once.
+query II
+SELECT a, count(*) FROM (VALUES (1, 1), (1, 2), (2, 1)) t(a, b) GROUP BY ROLLUP (a), ROLLUP (a) ORDER BY 1, 2
+----
+1 2
+1 2
+1 2
+2 1
+2 1
+2 1
+NULL 3
+
+query III
+SELECT a, b, count(*) FROM (VALUES (1, 1), (1, 2), (2, 1)) t(a, b) GROUP BY GROUPING SETS ((a), (b)), GROUPING SETS ((a), (b)) ORDER BY 1, 2
+----
+1 1 1
+1 1 1
+1 2 1
+1 2 1
+1 NULL 2
+2 1 1
+2 1 1
+2 NULL 1
+NULL 1 2
+NULL 2 1

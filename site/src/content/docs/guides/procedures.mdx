@@ -1,0 +1,285 @@
+---
+title: Write procedures
+description: Write a job in SQL or Python that changes tables, with parameters and a secret, and call it now or in the background.
+setup: |
+  DROP TABLE IF EXISTS daily;
+  DROP TABLE IF EXISTS shipments;
+  CREATE TABLE shipments (id BIGINT, carrier VARCHAR, parcels BIGINT, shipped DATE);
+  INSERT INTO shipments VALUES
+    (1, 'post', 3, DATE '2026-12-01'),
+    (2, 'courier', 5, DATE '2026-12-01'),
+    (3, 'post', 2, DATE '2026-12-02'),
+    (4, 'courier', 4, DATE '2026-12-02');
+  CREATE TABLE daily (shipped DATE, carrier VARCHAR, parcels BIGINT)
+after:
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+A procedure is a job that you `CALL`. Unlike a function, it may change tables, call an API or send mail. Its body
+is a script of SQL or Python, and it runs with the rights of whoever calls it.
+
+**When to use it:** a job changes tables, runs the same steps again, or calls another service.
+
+| You have | Use |
+|---|---|
+| statements that rebuild a table | [SQL](#write-a-procedure-in-sql) |
+| a step that needs a Python library | [Python](#write-a-procedure-in-python) |
+| values that change with each call | [Parameters](#give-a-procedure-parameters) |
+| a login that the job uses and must not print | [A secret](#read-a-secret-in-a-procedure) |
+| a job that takes longer than one request | [Start without waiting](#start-without-waiting) |
+
+The examples start from these shipments. The procedures fill `daily`, which starts empty.
+
+```sql
+-- What left the warehouse, one row for each parcel group
+SELECT * FROM shipments ORDER BY id;
+```
+
+```text
++----+---------+---------+------------+
+| id | carrier | parcels | shipped    |
++----+---------+---------+------------+
+| 1  | post    | 3       | 2026-12-01 |
+| 2  | courier | 5       | 2026-12-01 |
+| 3  | post    | 2       | 2026-12-02 |
+| 4  | courier | 4       | 2026-12-02 |
++----+---------+---------+------------+
+```
+
+<Connect />
+
+## Write a procedure in SQL
+
+A SQL procedure is a script between `BEGIN` and `END`. The rows of its last statement are its answer.
+
+<Ways ours sql={`-- Rebuild one day's totals from that day's shipments
+CREATE OR REPLACE PROCEDURE rebuild_day($day DATE, $min BIGINT = 0) AS BEGIN
+  -- Drop the day's totals, so that a second run does not double them
+  DELETE FROM daily WHERE shipped = $day;
+
+  -- Add each carrier's parcels, from the shipments of at least $min
+  INSERT INTO daily
+  SELECT shipped, carrier, sum(parcels)
+  FROM shipments
+  WHERE shipped = $day AND parcels >= $min
+  GROUP BY shipped, carrier;
+
+  -- The day's totals are the answer
+  SELECT carrier, parcels
+  FROM daily
+  WHERE shipped = $day
+  ORDER BY carrier;
+END`} then={`-- Rebuild the first day, with no minimum
+CALL rebuild_day(DATE '2026-12-01')`} />
+
+```text
++---------+---------+
+| carrier | parcels |
++---------+---------+
+| courier | 5       |
+| post    | 3       |
++---------+---------+
+```
+
+## Write a procedure in Python
+
+A Python procedure runs on the node's workers, and its `pondra.sql` reads with the caller's rights. What it prints
+comes back as a notice, and what it returns is the answer.
+
+```python
+import pondra
+
+# Connect to the node on this machine
+db = pondra.connect("http://localhost:8080")
+
+# The carriers with the most parcels, and a notice about the best one
+db.create_procedure(
+    "top_carriers",
+    """
+    rows = pondra.sql(
+        "SELECT carrier, sum(parcels) AS n FROM shipments "
+        "GROUP BY carrier ORDER BY n DESC, carrier LIMIT $k",
+        k=k,
+    ).rows()
+    print("best:", rows[0]["carrier"])
+    return rows
+    """,
+    params={"k": ("BIGINT", 1)},
+)
+
+# Call it with two, then read the notice it printed
+print(db.call("top_carriers", 2).rows())
+print(db.notices)
+```
+
+```text
+best: courier
+[{'carrier': 'courier', 'n': 9}, {'carrier': 'post', 'n': 5}]
+['best: courier']
+```
+
+## Give a procedure parameters
+
+Each parameter is written `$name type`. One with `= value` may be left out by the caller. A call gives its values in
+order, or names them, so the caller changes only what differs from the defaults.
+
+<Ways ours sql={`-- Only the shipments of at least four parcels, for the second day
+CALL rebuild_day(DATE '2026-12-02', min => 4)`} python={`# Only the shipments of at least four parcels, for the second day
+db.call("rebuild_day", "2026-12-02", min=4)`} javascript={`// Only the shipments of at least four parcels, for the second day
+await db.call("rebuild_day", "2026-12-02", 4);`} then={`-- The day's totals now: only the courier passes the minimum
+SELECT carrier, parcels FROM daily ORDER BY carrier`} />
+
+```text
++---------+---------+
+| carrier | parcels |
++---------+---------+
+| courier | 4       |
++---------+---------+
+```
+
+## Read a secret in a procedure
+
+A secret keeps a login out of the code, and only an admin makes one. SQL lists its name and type, never its values.
+A procedure reads them with `pondra.secret`, and each value of four characters or more shows as `***`.
+[Keep secrets](/pondra/guides/secrets/) covers the key that seals them.
+
+<Ways ours sql={`-- A secret with the mail server's host and login
+CREATE OR REPLACE SECRET mail (
+  TYPE generic,
+  HOST 'smtp.example.com',
+  USER 'reports@example.com',
+  PASSWORD 'not-a-real-password'
+)`} then={`-- The secrets, by name: the values stay hidden
+SHOW SECRETS`} />
+
+```text
++------+---------+-------+
+| name | type    | scope |
++------+---------+-------+
+| mail | generic |       |
++------+---------+-------+
+```
+
+A procedure reads the values, and prints only what is safe to show:
+
+```sql
+-- A procedure that reads the mail secret, and prints its host
+CREATE OR REPLACE PROCEDURE check_mail() LANGUAGE python AS $$
+    s = pondra.secret("mail")
+    print("mail host:", s["host"])
+$$;
+```
+
+```python
+# Call it, then read the notice: the host shows as ***
+db.call("check_mail")
+print(db.notices)
+```
+
+```text
+mail host: ***
+['mail host: ***']
+```
+
+## Write one in a file or a notebook
+
+`@db.procedure` turns a Python function into a procedure. Its `pondra.sql` is the caller's connection.
+
+```bash
+# A Python file, with a procedure that SQL and clients both call
+cat > jobs.py <<'EOF'
+from datetime import date
+import pondra
+
+# Connect to the node on this machine
+db = pondra.connect("http://localhost:8080")
+
+# CALL busiest(DATE '2026-12-01'), as its caller
+@db.procedure
+def busiest(day: date):
+    rows = pondra.sql(
+        "SELECT carrier, sum(parcels) AS n FROM shipments "
+        "WHERE shipped = $day GROUP BY carrier ORDER BY n DESC",
+        day=day,
+    ).rows()
+
+    # A notice to whoever called it
+    print(f"{day}: best is {rows[0]['carrier']}")
+    return rows
+
+# Call it, then read the notice it printed
+db.call("busiest", date(2026, 12, 1))
+print(db.notices)
+EOF
+
+python3 jobs.py
+```
+
+```text
+2026-12-01: best is courier
+['2026-12-01: best is courier']
+```
+
+## Start without waiting
+
+A call can start in the background, and your script goes on. The answer is the id of its run, at once. Use it when a
+job is slow and the next step does not need its answer. `ASYNC CALL` keeps the handle, and `AWAIT` waits for it.
+
+```sql
+-- Start the rebuild, and keep the handle of its run
+$run = ASYNC CALL rebuild_day(DATE '2026-12-01');
+
+-- Wait for it, then read the day's totals
+AWAIT $run;
+
+-- The day's totals, once the run has ended
+SELECT * FROM daily ORDER BY shipped, carrier;
+```
+
+```text
++------------+---------+---------+
+| shipped    | carrier | parcels |
++------------+---------+---------+
+| 2026-12-01 | courier | 5       |
+| 2026-12-01 | post    | 3       |
++------------+---------+---------+
+```
+
+With `wait=False`, Python's `db.call` gives a `Run`, and `run.wait()` returns once the run has ended.
+
+## See what ran
+
+Every call is a row of `pondra.runs`: its `routine`, `caller`, `status`, `notices` and `error`. A background run
+reads `running` until it ends. Rows are kept for 30 days (`PONDRA_RUNS_DAYS`).
+
+```sql
+-- The last run of the mail check, and what it printed
+SELECT routine, status, notices
+FROM pondra.runs
+WHERE routine = 'check_mail'
+ORDER BY started DESC
+LIMIT 1;
+```
+
+```text
++------------+--------+----------------+
+| routine    | status | notices        |
++------------+--------+----------------+
+| check_mail | ok     | mail host: *** |
++------------+--------+----------------+
+```
+
+## Good to know
+
+- Only an admin makes a procedure. A Python procedure needs a node started with `--python`, or it is refused (`0A000`).
+- A procedure runs with its caller's rights. A reader's `CALL` of a procedure that writes is refused at the write, with
+  `403`. [Who it runs as](/pondra/guides/functions-and-procedures/#who-it-runs-as) says more.
+- Mail and HTTP calls go outside the lake, so a retried call sends again. A call with a `job` id applies its writes once:
+  [Run it again safely](/pondra/guides/scripts/#run-it-again-safely).
+
+## Related
+
+- [Write your own functions](/pondra/guides/functions-and-procedures/): values you use inside a query, where a procedure is a job you call.
+- [CREATE PROCEDURE and CALL](/pondra/sql/create-procedure/): every option, and the calls the lake ships with.

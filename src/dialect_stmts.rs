@@ -53,6 +53,8 @@ static REFUSED: &[Refused] = &[
     theirs(&["CREATE", "NONCLUSTERED"], "CREATE NONCLUSTERED INDEX ix ON orders (customer_id)"),
     theirs(&["CREATE", "UNIQUE", "CLUSTERED"], "CREATE UNIQUE CLUSTERED INDEX ix ON orders (id)"),
     theirs(&["CREATE", "UNIQUE", "NONCLUSTERED"], "CREATE UNIQUE NONCLUSTERED INDEX ix ON orders (code)"),
+    theirs(&["DROP", "TEMPORARY"], "DROP TEMPORARY TABLE orders"),
+    theirs(&["DROP", "TEMP"], "DROP TEMP FUNCTION price"),
     theirs(&["DESC", "TABLE"], "DESC TABLE customers"),
     theirs(&["DESCRIBE", "TABLE"], "DESCRIBE TABLE customers"),
     theirs(&["EXPLAIN", "EXTENDED"], "EXPLAIN EXTENDED SELECT 1"),
@@ -404,6 +406,11 @@ fn headed(s: &[Token]) -> Option<String> {
     }
     match first.as_str() {
         "DESC" | "DESCRIBE" if is(1, "TABLE") => Some(format!("DESCRIBE TABLE is Snowflake's and Spark's: write DESCRIBE {}", name(s, 2).0)),
+        // (the session's own goes before the lake's: a word left out dropped the lake's where the session has none)
+        "DROP" if (is(1, "TEMPORARY") || is(1, "TEMP")) && !is(2, "SECRET") => {
+            let kind = w(2).unwrap_or_default();
+            Some(format!("DROP {} {kind} is MySQL's and Spark's: write DROP {kind}, which drops the session's own before the lake's of the name", w(1).unwrap_or_default()))
+        }
         "EXPLAIN" => {
             let how = w(1)?;
             match how.as_str() {

@@ -41,7 +41,7 @@ SELECT n FROM vw
 statement error 42P07
 CREATE VIEW vv AS SELECT 1
 
-statement error 42809
+statement error 42P07
 CREATE VIEW vt AS SELECT 1
 
 statement error 42809

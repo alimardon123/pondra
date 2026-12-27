@@ -44,6 +44,7 @@ pub async fn run(app: &App, args: &[FunctionArg], who: Who, job: Option<String>,
         p if p.starts_with("files/notebooks/") && p.matches('/').count() == 2 && !p.ends_with(".ipynb") => latest(app, &p).await?, // (a notebook by name: its newest version)
         p => p,
     };
+    crate::files::shown(&path, &who.scope)?;
     let kind = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
     ensure!(matches!(kind.as_str(), "sql" | "py" | "ipynb"), crate::codes::coded("22023", format!("run: {path}: a .sql, .py or .ipynb file runs")));
     let (bytes, version) = app.lake.file(&path).await.map_err(|e| match e.downcast_ref::<object_store::Error>() {
@@ -351,6 +352,7 @@ pub async fn parameters_in(lake: &crate::store::Lake, sql: &str) -> Result<Optio
             return Err(crate::codes::coded("42601", "pondra.parameters('path'): a file's path, in quotes"));
         };
         let path = crate::lake_files::under_files(file)?;
+        crate::files::refuse_kept(&path)?;
         let (bytes, _) = lake.file(&path).await.map_err(|e| match e.downcast_ref::<object_store::Error>() {
             Some(object_store::Error::NotFound { .. }) => crate::codes::coded("42704", format!("pondra.parameters: no file {path}")),
             _ => e,

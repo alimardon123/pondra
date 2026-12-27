@@ -41,7 +41,7 @@ pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
     // (every element equal to the one given goes, NULLs kept: DataFusion's array_remove drops the first only)
     ("spark_array_remove", &[(2, "(CASE WHEN $_1 IS NULL THEN NULL ELSE array_remove_all($_1, $_2) END)")]),
     // (the keys of a JSON object, in order; NULL where the text is no object)
-    ("spark_json_object_keys", &[(1, "(CASE WHEN json_valid($_1) THEN json_keys($_1) END)")]),
+    ("spark_json_object_keys", &[(1, "(CASE WHEN json_valid($_1) THEN CASE WHEN json_type($_1) = 'OBJECT' THEN json_keys($_1) END END)")]),
     // (Spark's seconds since 1970 as text in its pattern, the default one; the wall-clock time in UTC, as a call with no zone reads it)
     ("spark_from_unixtime", &[
         (1, "date_format(to_timestamp_seconds(CAST($_1 AS BIGINT)), 'yyyy-MM-dd HH:mm:ss')"),
@@ -61,7 +61,7 @@ pub(crate) const RULES: &[(&str, &[(usize, &str)])] = &[
     // on both sides, the parts after the (n-1)th joined back), 0 or below every part. pondra.spark's F calls it too.)
     ("spark_split", &[
         (2, "CASE WHEN $_1 = '' THEN make_array('') ELSE string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'gp'), chr(1)) END"),
-        (3, "CASE WHEN $_1 = '' THEN make_array('') WHEN $_3 <= 0 OR array_length(string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'gp'), chr(1))) <= $_3 THEN string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'gp'), chr(1)) \
+        (3, "CASE WHEN $_1 IS NULL OR $_2 IS NULL OR $_3 IS NULL THEN NULL WHEN $_1 = '' THEN make_array('') WHEN $_3 <= 0 OR array_length(string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'gp'), chr(1))) <= $_3 THEN string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'gp'), chr(1)) \
              ELSE array_append(array_slice(string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1), 'gp'), chr(1)), 1, $_3 - 1), \
              array_to_string(array_slice(string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1) || '\\&' || chr(1), 'gp'), chr(1)), 2 * $_3 - 1, CAST(array_length(string_to_array(regexp_replace((CASE WHEN CAST(CASE WHEN strpos($_1, chr(1)) > 0 THEN 'split: text holds U+0001' ELSE '0' END AS INT) = 0 THEN $_1 END), $_2, chr(1) || '\\&' || chr(1), 'gp'), chr(1))) AS BIGINT)), '')) END"),
     ]),
@@ -476,7 +476,7 @@ mod tests {
         fits("SELECT spark_array_position(make_array(312, 773, 708, 708), 414) FROM t", "CAST(coalesce(array_position(make_array(312, 773, 708, 708), 414), 0) AS BIGINT)");
         fits("SELECT spark_array_position(a, 2) FROM t", "array_position(a, 2)");
         fits("SELECT spark_array_remove(a, 3) FROM t", "array_remove_all(a, 3)");
-        fits("SELECT spark_json_object_keys('{}') FROM t", "CASE WHEN json_valid('{}') THEN json_keys('{}') END");
+        fits("SELECT spark_json_object_keys('{}') FROM t", "CASE WHEN json_valid('{}') THEN CASE WHEN json_type('{}') = 'OBJECT' THEN json_keys('{}') END END");
         fits("SELECT spark_from_unixtime(0) FROM t", "date_format(to_timestamp_seconds(CAST(0 AS BIGINT)), 'yyyy-MM-dd HH:mm:ss')");
         fits("SELECT spark_from_unixtime(0, 'yyyy') FROM t", "date_format(to_timestamp_seconds(CAST(0 AS BIGINT)), 'yyyy')");
     }

@@ -84,6 +84,10 @@ SELECT id FROM vc_then
 2
 3
 
+# (this one follows its table some ms behind: caught up first)
+statement ok
+REFRESH MATERIALIZED VIEW vc.vc_keyed
+
 query I rowsort
 SELECT id FROM vc.vc_keyed
 ----

@@ -102,7 +102,7 @@ fn kept_choice() -> Option<std::path::PathBuf> { crate::env::settings_dir().map(
 /// launcher's, and Anaconda's and Miniconda's (their environments too).
 async fn candidates() -> Vec<String> {
     let mut out: Vec<std::path::PathBuf> = vec![];
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let var = |k: &str| crate::env::var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
     out.extend(crate::env::os("PONDRA_PYTHON").map(std::path::PathBuf::from));
     out.extend(kept_choice().and_then(|f| std::fs::read_to_string(f).ok()).map(|p| p.trim().into()));
     let names: &[&str] = if cfg!(windows) { &["python.exe", "python3.exe"] } else { &["python3", "python"] };
@@ -116,7 +116,7 @@ async fn candidates() -> Vec<String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     if cfg!(windows) { // (the py launcher knows every python.org install)
-        let listed = tokio::time::timeout(Duration::from_secs(5), tokio::process::Command::new("py").arg("-0p").stdin(std::process::Stdio::null()).kill_on_drop(true).output()).await;
+        let listed = tokio::time::timeout(Duration::from_secs(5), tokio::process::Command::from(crate::env::program("py")).arg("-0p").stdin(std::process::Stdio::null()).kill_on_drop(true).output()).await;
         if let Ok(Ok(o)) = listed {
             out.extend(String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.split_whitespace().last()).filter(|p| p.to_lowercase().ends_with(".exe")).map(std::path::PathBuf::from));
         }
@@ -145,7 +145,7 @@ async fn probe(paths: Vec<String>) -> Vec<Value> {
     const TRY: &str = "import sys, json, importlib.util as u\nr = {'version': sys.version.split()[0], 'pondra': bool(u.find_spec('pondra')), 'pyarrow': bool(u.find_spec('pyarrow'))}\ntry:\n    import pyarrow, pondra, pondra.worker\n    r['ok'] = True; r['pondra_version'] = getattr(pondra, '__version__', '')\nexcept BaseException as e:\n    r['ok'] = False; r['error'] = (type(e).__name__ + ': ' + str(e))[:300]\nprint(json.dumps(r))";
     let limit = crate::env::secs("PONDRA_PYTHON_PROBE_SECS");
     let probes = paths.into_iter().map(|path| async move {
-        let run = tokio::process::Command::new(&path).args(["-c", TRY]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true).output();
+        let run = tokio::process::Command::from(crate::env::program(&path)).args(["-c", TRY]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true).output();
         let mut v = match tokio::time::timeout(limit, run).await {
             Ok(Ok(o)) => String::from_utf8_lossy(&o.stdout).lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok()).unwrap_or_else(|| json!({"ok": false, "error": format!("it didn't start (exit {})", o.status)})),
             Ok(Err(e)) => json!({"ok": false, "error": format!("it didn't start: {e}")}),
@@ -345,8 +345,8 @@ async fn install(packages: &str) -> Result<String> {
         let list: Vec<&str> = packages.split(',').collect();
         let target = dir.to_string_lossy().to_string();
         let out = match which("uv") {
-            Some(uv) => tokio::process::Command::new(uv).args(["pip", "install", "--quiet", "--python", &exe().await?, "--target", &target]).args(&list).output().await?,
-            None => tokio::process::Command::new(exe().await?).args(["-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--target", &target]).args(&list).output().await?,
+            Some(uv) => tokio::process::Command::from(crate::env::program(uv)).args(["pip", "install", "--quiet", "--python", &exe().await?, "--target", &target]).args(&list).output().await?,
+            None => tokio::process::Command::from(crate::env::program(exe().await?)).args(["-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--target", &target]).args(&list).output().await?,
         };
         ensure!(out.status.success(), "installing {packages}: {}", String::from_utf8_lossy(&out.stderr).trim());
         std::fs::write(&done, packages)?;
@@ -361,7 +361,7 @@ async fn install(_: &str) -> Result<String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn which(name: &str) -> Option<std::path::PathBuf> {
-    std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|p| p.join(name)).find(|p| p.is_file()))
+    crate::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|p| p.join(name)).find(|p| p.is_file()))
 }
 
 /// The most of one line of a worker's standard error kept.
@@ -413,10 +413,10 @@ impl Pool {
 #[cfg(not(target_arch = "wasm32"))]
 async fn spawn(path: Option<&str>) -> Result<Worker> {
     let exe = &exe().await?;
-    let mut cmd = tokio::process::Command::new(exe);
+    let mut cmd = tokio::process::Command::from(crate::env::program(exe));
     cmd.args(["-m", "pondra.worker"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
     if let Some(p) = path {
-        let old = std::env::var("PYTHONPATH").unwrap_or_default();
+        let old = crate::env::var("PYTHONPATH").unwrap_or_default();
         cmd.env("PYTHONPATH", if old.is_empty() { p.to_string() } else { format!("{p}{}{old}", if cfg!(windows) { ";" } else { ":" }) });
     }
     let mut child = cmd.spawn().with_context(|| format!("couldn't start {exe} -m pondra.worker"))?;

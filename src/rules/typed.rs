@@ -4,13 +4,14 @@
 //! only by trailing spaces cut to `n`, as Postgres stores it (so the length the Postgres port sends, `pg::field_type`, holds
 //! for every value). A TIMESTAMP(p), TIMESTAMPTZ(p) or TIME(p) value is rounded to its p digits as it is written, as Postgres
 //! rounds it (`rounded`). An enum column takes only its labels, and each refusal carries Postgres's SQLSTATE (22P02, 22001, 54001).
-use crate::pg_casts::{quoted, uuid_of};
+use crate::pg_casts::{quoted, uuid_of, uuid_spelled};
 use crate::pg_json::json_refusal;
 use crate::rules::{Column, Table};
 use crate::text::is_uuid;
 use anyhow::Result;
-use datafusion::arrow::array::{Array, AsArray, RecordBatch};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use datafusion::arrow::datatypes::DataType;
+use std::borrow::Cow;
 
 /// The most characters a `varchar(n)` column's values have (`type_names::length`, which the catalog reads too).
 pub use pondra_base::type_names::length;
@@ -36,7 +37,7 @@ pub fn cut(v: &str, n: usize) -> Option<&str> {
 }
 
 /// A text column's values, each `cut` to `n` characters; None when none is longer (nearly always: a pass over their lengths).
-pub fn cut_all(c: &datafusion::arrow::array::ArrayRef, n: usize) -> Result<Option<datafusion::arrow::array::ArrayRef>> {
+pub fn cut_all(c: &ArrayRef, n: usize) -> Result<Option<ArrayRef>> {
     let longer = |values: &mut dyn Iterator<Item = Option<&str>>| values.flatten().any(|v| cut(v, n).is_some());
     let some = match c.data_type() {
         // (read in place: no copy of a column whose values all fit)
@@ -64,22 +65,42 @@ fn in_rows(c: &Column, sql_names: bool) -> &str {
 
 /// `rows`' uuid columns (`Column::held`), under SQL's names when `sql_names` (else the stored ones), written the one way
 /// from any spelling Postgres takes, as Postgres's `COPY` reads them; what isn't a uuid is refused (22P02). A column
-/// already written so is left as it is (nearly always: a pass over its values).
+/// already written so is left as it is (nearly always: a pass over its values). `as_held` writes them so at every door:
+/// this is for the one that says which line was wrong.
 pub fn spelled(t: &Table, rows: RecordBatch, sql_names: bool) -> Result<RecordBatch> {
     let mut cols = rows.columns().to_vec();
-    for column in t.columns.iter().filter(|c| c.held.as_deref() == Some("uuid")) {
+    for column in uuids(t) {
         let Some(i) = rows.schema().index_of(in_rows(column, sql_names)).ok() else { continue };
-        let Some(a) = cols[i].as_string_opt::<i32>() else { continue };
-        if a.iter().flatten().all(is_uuid) {
-            continue;
+        if let Some(one_way) = uuids_as(&cols[i], &|v| uuid_of(v).map(Cow::Owned))? {
+            cols[i] = one_way;
         }
-        let one_way: datafusion::arrow::array::StringArray = a.iter().map(|v| v.map(uuid_of).transpose()).collect::<Result<_>>()?;
-        cols[i] = std::sync::Arc::new(one_way);
     }
     Ok(RecordBatch::try_new(rows.schema(), cols)?)
 }
 
-/// `rows` with each jsonb column's values (`Column::held`) written as jsonb writes them (`jsonb_text`: keys
+/// `t`'s uuid columns.
+fn uuids(t: &Table) -> impl Iterator<Item = &Column> { t.columns.iter().filter(|c| c.held.as_deref() == Some("uuid")) }
+
+/// A column of uuids' texts, each not written the one way as `one_way` has it; None when all are (`is_uuid`).
+fn uuids_as(c: &ArrayRef, one_way: &dyn Fn(&str) -> Result<Cow<'_, str>>) -> Result<Option<ArrayRef>> {
+    let same = |values: &mut dyn Iterator<Item = Option<&str>>| values.flatten().all(is_uuid);
+    let same = match c.data_type() {
+        DataType::Utf8 => same(&mut c.as_string::<i32>().iter()),
+        DataType::LargeUtf8 => same(&mut c.as_string::<i64>().iter()),
+        DataType::Utf8View => same(&mut c.as_string_view().iter()),
+        _ => true, // (`check` reads any other as text)
+    };
+    if same {
+        return Ok(None);
+    }
+    let text = datafusion::arrow::compute::cast(c, &DataType::Utf8)?;
+    let read = text.as_string::<i32>().iter().map(|v| v.map(|v| if is_uuid(v) { Ok(Cow::Borrowed(v)) } else { one_way(v) }).transpose());
+    let read = read.collect::<Result<datafusion::arrow::array::StringArray>>()?;
+    Ok(Some(datafusion::arrow::compute::cast(&read, c.data_type())?))
+}
+
+/// `rows` with each uuid column's values written the one way, from any spelling Postgres takes (what is none is left for
+/// `check` to refuse), and each jsonb column's (`Column::held`) as jsonb writes them (`jsonb_text`: keys
 /// sorted and once, Postgres's spacing), so `=`, `GROUP BY` and `DISTINCT` compare values as Postgres's do; a json column
 /// keeps its text as written; a `varchar(n)` value longer only by trailing spaces cut to `n` characters (`cut`). What isn't
 /// JSON is refused as `check` refuses it (22P02). A column already written so is left as it is. `sql_names`: whether
@@ -87,7 +108,7 @@ pub fn spelled(t: &Table, rows: RecordBatch, sql_names: bool) -> Result<RecordBa
 /// columns) is kept in one spelling too, its numbers' last zeros cut (`jsonb_order::same`), so the texts keys are matched
 /// by (the log's, files' and locks') agree with `=`: `{"a": 1.0}` is kept as `{"a": 1}`.
 pub fn as_held(t: &Table, rows: RecordBatch, sql_names: bool) -> Result<RecordBatch> {
-    if !t.columns.iter().any(|c| c.held.as_deref().is_some_and(|h| h == "jsonb" || length(h).is_some() || crate::type_names::rounded_to(h).is_some())) {
+    if !t.columns.iter().any(|c| c.held.as_deref().is_some_and(|h| matches!(h, "uuid" | "jsonb") || length(h).is_some() || crate::type_names::rounded_to(h).is_some())) {
         return Ok(rows);
     }
     let rows = rounded(t, rows, sql_names)?;
@@ -96,6 +117,13 @@ pub fn as_held(t: &Table, rows: RecordBatch, sql_names: bool) -> Result<RecordBa
     for (column, n) in t.columns.iter().filter_map(|c| Some((c, c.held.as_deref().and_then(length)?))) {
         let Some(i) = rows.schema().index_of(in_rows(column, sql_names)).ok() else { continue };
         if let Some(kept) = cut_all(&cols[i], n)? {
+            cols[i] = kept;
+            changed = true;
+        }
+    }
+    for column in uuids(t) {
+        let Some(i) = rows.schema().index_of(in_rows(column, sql_names)).ok() else { continue };
+        if let Some(kept) = uuids_as(&cols[i], &|v| Ok(uuid_spelled(v).map_or(Cow::Borrowed(v), Cow::Owned)))? {
             cols[i] = kept;
             changed = true;
         }
@@ -227,7 +255,7 @@ pub fn check(t: &Table, rows: &RecordBatch, sql_names: bool, marker: &dyn Fn(usi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion::arrow::array::{ArrayRef, StringArray, StringViewArray};
+    use datafusion::arrow::array::{StringArray, StringViewArray};
     use datafusion::arrow::datatypes::{Field, Schema};
     use std::sync::Arc;
 
@@ -386,6 +414,15 @@ mod tests {
         assert_eq!(out.column_by_name("u").unwrap().as_string::<i32>().value(0), "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11");
         let e = spelled(&uuid_table, batch("nope"), true).unwrap_err();
         assert_eq!(crate::codes::of(&e), "22P02");
+        // `as_held`, every door's, writes them so too, and leaves what is none for `check`, whose words name the column.
+        let mixed = StringViewArray::from(vec![Some("{A0EEBC999C0B4EF8BB6D6BB9BD380A11}"), None, Some("nope"), Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12")]);
+        let schema = Arc::new(Schema::new(vec![Field::new("u", DataType::Utf8View, true)]));
+        let out = as_held(&uuid_table, RecordBatch::try_new(schema, vec![Arc::new(mixed)]).unwrap(), true).unwrap();
+        let kept: Vec<_> = out.column(0).as_string_view().iter().collect();
+        assert_eq!(kept, [Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"), None, Some("nope"), Some("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12")]);
+        assert_eq!(crate::codes::of(&check(&uuid_table, &out, true, &|_| false).unwrap_err()), "22P02");
+        let right = batch("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12");
+        assert!(Arc::ptr_eq(as_held(&uuid_table, right.clone(), true).unwrap().column(0), right.column(0)), "written so already: the same array");
     }
 
     /// A `varchar(n)` value longer only by trailing spaces is kept as Postgres stores it, cut to `n` characters (by

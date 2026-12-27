@@ -8,13 +8,15 @@
 //! as DuckDB writes it (`column`). Numbers are serde_json's, so a double of very large or very small size is written in
 //! another notation than DuckDB's.
 use crate::pg_functions::{function, marked, text_arg, texts_out};
-use crate::pg_json::{checked, is_json, is_text, json_refusal};
+use crate::friendly::PathStep;
+use crate::pg_json::{checked, is_json, is_text, json_refusal, path_rows, pointer_index};
 use crate::duck_lists::items_of;
 use crate::pg_text::array_literal;
 use crate::pg_json_edit::position;
+use crate::pg_json_sets::{list_of, texts_array};
 use crate::pg_json_make::{as_text, fail, is_json_field, is_null_at, jsonb_text, make, refuse, text_at, Arg};
-use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, BooleanArray, GenericListArray, OffsetSizeTrait};
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::array::{new_empty_array, Array, ArrayRef, AsArray, BooleanArray, GenericListArray, Int32Array, OffsetSizeTrait, UInt32Array};
+use datafusion::arrow::compute::{cast, take};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Field, FieldRef, Float32Type, Float64Type, Int64Type, TimeUnit, UInt64Type};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::common::scalar::ScalarStructBuilder;
@@ -22,10 +24,9 @@ use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::{lit, Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
-use regex::Regex;
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 /// The functions and aggregates of this module, in a session (`pg_json::register` calls it, after its own).
 pub fn register(ctx: &SessionContext) {
@@ -37,8 +38,9 @@ pub fn register(ctx: &SessionContext) {
     let functions = vec![
         marked("json", one(), utf8, Some("json"), |a, _| each_doc(a, |s| Ok(text(&read(s)?)))),
         function("json_valid", one(), boolean, |a, _| Ok(Arc::new(BooleanArray::from(text_arg(&a[0])?.iter().map(|d| d.as_deref().map(is_json)).collect::<Vec<_>>())))),
-        function("json_type", either, utf8, |a, _| Ok(texts_out(reached(a, |v| v.map(|v| type_name(v).to_string()))?))),
-        function("json_exists", two(), boolean, |a, _| Ok(Arc::new(BooleanArray::from(reached(a, |v| Some(v.is_some()))?)))),
+        function("json_type", either.clone(), |t| each_path(t, DataType::Utf8), |a, n| over_paths(a, n, type_of)),
+        function("json_array_length", either, |t| each_path(t, DataType::Int32), |a, n| over_paths(a, n, length)),
+        function("json_exists", two(), |t| each_path(t, DataType::Boolean), |a, n| over_paths(a, n, there)),
         make("json_object", any(), "json", object_of),
         make("jsonb_object", Signature::one_of(vec![TypeSignature::Any(1), TypeSignature::Any(2)], Volatility::Immutable), "jsonb", jsonb_object_of),
         make("json_array", any(), "json", array_of),
@@ -48,10 +50,10 @@ pub fn register(ctx: &SessionContext) {
         marked("json_deep_merge", any(), utf8, Some("json"), |a, _| fold(a, deep)),
         marked("json_normalize", one(), utf8, Some("json"), |a, _| each_doc(a, |s| Ok(text(&sorted(read(s)?))))),
         function("json_pretty", one(), utf8, |a, _| each_doc(a, |s| Ok(pretty(&read(s)?)))),
-        marked("json_set", three(), utf8, Some("json"), |a, _| edit(a, Mode::Set)),
-        marked("json_insert", three(), utf8, Some("json"), |a, _| edit(a, Mode::Insert)),
-        marked("json_replace", three(), utf8, Some("json"), |a, _| edit(a, Mode::Replace)),
-        marked("json_remove", two(), utf8, Some("json"), |a, _| remove(a)),
+        marked("json_set", three(), utf8, Some("json"), |a, n| edit(a, n, Mode::Set)),
+        marked("json_insert", three(), utf8, Some("json"), |a, n| edit(a, n, Mode::Insert)),
+        marked("json_replace", three(), utf8, Some("json"), |a, n| edit(a, n, Mode::Replace)),
+        marked("json_remove", two(), utf8, Some("json"), |a, n| remove(a, n)),
         marked("json_structure", one(), utf8, Some("json"), |a, _| each_doc(a, |s| Ok(text(&named(&shape(&read(s)?)))))),
     ];
     for f in functions {
@@ -379,55 +381,111 @@ fn type_name(v: &Value) -> &'static str {
     }
 }
 
-/// One step of a path: an object's key, an array's index (negative from the end), or `[#]`, the place past an array's end.
-#[derive(Clone, Copy)]
-enum Step<'a> {
-    Key(&'a str),
-    Index(i64),
-    End,
+/// The object's key a step names, None for an array's place.
+fn member(step: &PathStep) -> Option<&str> {
+    match step {
+        PathStep::Key(k) | PathStep::Digits(k) => Some(k),
+        PathStep::Index(_) | PathStep::End => None,
+    }
 }
 
-/// A path as the steps it names: `$.a."b c"[0][#]`. A path without `$` is one key, as DuckDB reads it.
-fn path_of(path: &str) -> Result<Vec<Step<'_>>> {
-    static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:\.([^\W\d]\w*)|\."([^"]*)"|\[(-?\d+)\]|\[(#)\])"#).expect("a regex"));
-    let Some(mut rest) = path.strip_prefix('$') else { return Ok(vec![Step::Key(path)]) };
-    let mut steps = Vec::new();
-    while !rest.is_empty() {
-        let m = PART.captures(rest).ok_or_else(|| refuse("22023", format!("a JSON path the json functions take: $.a.b[0] (not {path})")))?;
-        steps.push(match (m.get(1).or(m.get(2)), m.get(3)) {
-            (Some(k), _) => Step::Key(k.as_str()),
-            (None, Some(i)) => Step::Index(i.as_str().parse().map_err(|_| refuse("22003", "a JSON path's index is past 64 bits"))?),
-            (None, None) => Step::End,
-        });
-        rest = &rest[m.get(0).map_or(0, |g| g.end())..];
+/// The place a step names in an array of `len` elements (negative from its end, `len` for the one past it), None for a key.
+fn place(step: &PathStep, len: usize) -> Option<i64> {
+    match step {
+        PathStep::Index(i) => Some(*i),
+        PathStep::End => Some(len as i64),
+        PathStep::Digits(d) if d == "-" => Some(len as i64),
+        PathStep::Digits(d) => pointer_index(d),
+        PathStep::Key(_) => None,
     }
-    Ok(steps)
 }
 
 /// What the steps reach in `doc`, None where they reach nothing.
-fn find<'a>(doc: &'a Value, steps: &[Step]) -> Option<&'a Value> {
-    steps.iter().try_fold(doc, |cur, step| match *step {
-        Step::Key(k) => cur.as_object()?.get(k),
-        Step::Index(i) => cur.as_array().and_then(|a| a.get(position(a.len(), i)?)),
-        Step::End => None,
+fn find<'a>(doc: &'a Value, steps: &[PathStep]) -> Option<&'a Value> {
+    steps.iter().try_fold(doc, |cur, step| match cur {
+        Value::Object(m) => m.get(member(step)?),
+        Value::Array(a) => a.get(position(a.len(), place(step, a.len())?)?),
+        _ => None,
     })
 }
 
 /// What each row's path reaches in its document (`f` gets it, None where it reaches nothing); None where the row is NULL.
-fn reached<T>(a: &[ArrayRef], f: impl Fn(Option<&Value>) -> Option<T>) -> Result<Vec<Option<T>>> {
+/// With no path it is the document itself.
+fn reached<T>(a: &[ArrayRef], n: usize, f: impl Fn(Option<&Value>) -> Option<T>) -> Result<Vec<Option<T>>> {
     let docs = text_arg(&a[0])?;
-    let paths = match a.get(1) {
-        Some(p) => text_arg(p)?,
-        None => vec![Some("$".to_string()); docs.len()],
+    let (paths, rows) = match a.get(1) {
+        Some(p) => path_rows(p, n).map_err(fail)?,
+        None => (vec![vec![]], vec![Some(0); docs.len()]),
     };
     docs.iter()
-        .zip(&paths)
+        .zip(&rows)
         .map(|(doc, path)| -> Result<Option<T>> {
             let (Some(doc), Some(path)) = (doc, path) else { return Ok(None) };
-            let doc = read(doc)?;
-            Ok(f(find(&doc, &path_of(path)?)))
+            Ok(f(find(&read(doc)?, &paths[*path])))
         })
         .collect()
+}
+
+/// What a function of a document and a path answers: `item`, or a list of it beside a list of paths, as in DuckDB.
+pub(crate) fn each_path(types: &[DataType], item: DataType) -> DataType {
+    match types.get(1) {
+        Some(t) if is_list(t) => DataType::new_list(item, true),
+        _ => item,
+    }
+}
+
+/// `f` over each row's document and path. Beside a list of paths, over each of them: a list of the answers, NULL where the
+/// document or the list is.
+fn over_paths(a: &[ArrayRef], n: usize, f: impl Fn(&[ArrayRef], usize) -> Result<ArrayRef>) -> Result<ArrayRef> {
+    let Some(paths) = a.get(1).filter(|p| is_list(p.data_type())) else { return f(a, n) };
+    let paths = cast(paths, &DataType::new_list(DataType::Utf8, true))?;
+    let paths = paths.as_list::<i32>();
+    let (mut docs, mut items, mut lengths) = (Vec::new(), Vec::new(), Vec::with_capacity(n));
+    for (row, ends) in paths.value_offsets().windows(2).enumerate() {
+        let there = (paths.is_valid(row) && a[0].is_valid(row)).then_some(ends[0]..ends[1]);
+        lengths.push(there.as_ref().map(|r| r.len()));
+        for item in there.into_iter().flatten() {
+            docs.push(row as u32);
+            items.push(item as u32);
+        }
+    }
+    let of = |values: &ArrayRef, rows: Vec<u32>| take(values, &UInt32Array::from(rows), None);
+    let rows = docs.len();
+    let answers = f(&[of(&a[0], docs)?, of(paths.values(), items)?], rows)?;
+    list_of(Field::new_list_field(answers.data_type().clone(), true), answers, &lengths).map_err(fail)
+}
+
+/// `json_type(doc [, path])`.
+fn type_of(a: &[ArrayRef], n: usize) -> Result<ArrayRef> { Ok(texts_out(reached(a, n, |v| v.map(|v| type_name(v).to_string()))?)) }
+
+/// `json_exists(doc, path)`.
+fn there(a: &[ArrayRef], n: usize) -> Result<ArrayRef> { Ok(Arc::new(BooleanArray::from(reached(a, n, |v| Some(v.is_some()))?))) }
+
+/// `json_array_length`. Over a path it is DuckDB's, for which what is no array has no elements; of a document it is Postgres's,
+/// which refuses one that isn't an array.
+fn length(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+    match a {
+        [_] => crate::pg_json::array_length(a, n).map_err(fail),
+        _ => Ok(Arc::new(Int32Array::from(reached(a, n, |v| v.map(|v| v.as_array().map_or(0, |items| items.len() as i32)))?))),
+    }
+}
+
+/// `json_keys(doc [, path])`: the object's keys, in the order it has them; no keys for what is no object, NULL where the path
+/// reaches nothing.
+pub(crate) fn keys(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+    let of = |v: &Value| v.as_object().map_or_else(Vec::new, |m| m.keys().cloned().map(Some).collect());
+    if let [docs] = a {
+        // (from its text: a key that is there twice is told twice, as both databases do)
+        let docs = text_arg(docs)?;
+        let told = |doc: &str| -> Result<Vec<Option<String>>> {
+            match crate::pg_json_sets::members(doc, false).filter(|_| is_json(doc)) {
+                Some(members) => Ok(members.into_iter().map(|(key, _)| Some(key)).collect()),
+                None => read(doc).map(|v| of(&v)), // (no object, or no JSON: refused)
+            }
+        };
+        return texts_array(&docs.iter().map(|doc| doc.as_deref().map(told).transpose()).collect::<Result<Vec<_>>>()?).map_err(fail);
+    }
+    over_paths(a, n, |a, n| texts_array(&reached(a, n, |v| v.map(of))?).map_err(fail))
 }
 
 /// `json_set`, `json_insert` and `json_replace`: the document with the value at the path, as `mode` says.
@@ -448,21 +506,22 @@ impl Mode {
 
 /// What a missing key or index holds: `value`, or for a path past it, the containers it passes through with `value` at its
 /// end (None where the path can't be made).
-fn made(rest: &[Step], value: &Value, mode: Mode) -> Option<Value> {
+fn made(rest: &[PathStep], value: &Value, mode: Mode) -> Option<Value> {
     let Some(first) = rest.first() else { return Some(value.clone()) };
-    let mut child = match first {
-        Step::Key(_) => Value::Object(Map::new()),
-        _ => Value::Array(Vec::new()),
+    let mut child = match member(first) {
+        Some(_) => Value::Object(Map::new()),
+        None => Value::Array(Vec::new()),
     };
     put(&mut child, rest, value, mode).then_some(child)
 }
 
 /// Writes `value` at `steps` in `target` as `mode` says, true if it changed something. Within an object a missing key is
 /// added at its end; within an array an index that is one past its end is appended, and any other missing index is left.
-fn put(target: &mut Value, steps: &[Step], value: &Value, mode: Mode) -> bool {
+fn put(target: &mut Value, steps: &[PathStep], value: &Value, mode: Mode) -> bool {
     let Some((step, rest)) = steps.split_first() else { return false };
-    match (*step, target) {
-        (Step::Key(k), Value::Object(m)) => {
+    match target {
+        Value::Object(m) => {
+            let Some(k) = member(step) else { return false };
             if let Some(child) = m.get_mut(k) {
                 if !rest.is_empty() {
                     return put(child, rest, value, mode);
@@ -483,11 +542,8 @@ fn put(target: &mut Value, steps: &[Step], value: &Value, mode: Mode) -> bool {
                 None => false,
             }
         }
-        (Step::Index(_) | Step::End, Value::Array(a)) => {
-            let at = match *step {
-                Step::Index(i) => i,
-                _ => a.len() as i64,
-            };
+        Value::Array(a) => {
+            let Some(at) = place(step, a.len()) else { return false };
             if let Some(pos) = position(a.len(), at) {
                 let child = &mut a[pos];
                 if !rest.is_empty() {
@@ -514,7 +570,7 @@ fn put(target: &mut Value, steps: &[Step], value: &Value, mode: Mode) -> bool {
 }
 
 /// `put` at the document's root: `$` is the whole document, replaced by `set` and `replace`.
-fn put_doc(doc: &mut Value, steps: &[Step], value: &Value, mode: Mode) {
+fn put_doc(doc: &mut Value, steps: &[PathStep], value: &Value, mode: Mode) {
     if steps.is_empty() {
         if mode.replaces() {
             *doc = value.clone();
@@ -525,12 +581,15 @@ fn put_doc(doc: &mut Value, steps: &[Step], value: &Value, mode: Mode) {
 }
 
 /// Removes what `steps` reach in `target`, true if something was there.
-fn cut(target: &mut Value, steps: &[Step]) -> bool {
+fn cut(target: &mut Value, steps: &[PathStep]) -> bool {
     let Some((step, rest)) = steps.split_first() else { return false };
-    match (*step, target) {
-        (Step::Key(k), Value::Object(m)) if rest.is_empty() => m.shift_remove(k).is_some(),
-        (Step::Key(k), Value::Object(m)) => m.get_mut(k).is_some_and(|child| cut(child, rest)),
-        (Step::Index(i), Value::Array(a)) => match position(a.len(), i) {
+    match target {
+        Value::Object(m) => match member(step) {
+            Some(k) if rest.is_empty() => m.shift_remove(k).is_some(),
+            Some(k) => m.get_mut(k).is_some_and(|child| cut(child, rest)),
+            None => false,
+        },
+        Value::Array(a) => match place(step, a.len()).and_then(|i| position(a.len(), i)) {
             Some(pos) if rest.is_empty() => {
                 a.remove(pos);
                 true
@@ -543,13 +602,13 @@ fn cut(target: &mut Value, steps: &[Step]) -> bool {
 }
 
 /// `json_set`, `json_insert` and `json_replace` over the rows: NULL where the document, path or value is.
-fn edit(a: &[ArrayRef], mode: Mode) -> Result<ArrayRef> {
-    let (docs, paths, values) = (text_arg(&a[0])?, text_arg(&a[1])?, text_arg(&a[2])?);
+fn edit(a: &[ArrayRef], n: usize, mode: Mode) -> Result<ArrayRef> {
+    let (docs, (paths, rows), values) = (text_arg(&a[0])?, path_rows(&a[1], n).map_err(fail)?, text_arg(&a[2])?);
     let answers = (0..docs.len())
         .map(|i| -> Result<Option<String>> {
-            let (Some(doc), Some(path), Some(value)) = (&docs[i], &paths[i], &values[i]) else { return Ok(None) };
+            let (Some(doc), Some(path), Some(value)) = (&docs[i], rows[i], &values[i]) else { return Ok(None) };
             let (mut doc, value) = (read(doc)?, read(value)?);
-            put_doc(&mut doc, &path_of(path)?, &value, mode);
+            put_doc(&mut doc, &paths[path], &value, mode);
             Ok(Some(text(&doc)))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -557,18 +616,18 @@ fn edit(a: &[ArrayRef], mode: Mode) -> Result<ArrayRef> {
 }
 
 /// `json_remove(j, path)`: the document without what the path reaches; NULL for the path `$`.
-fn remove(a: &[ArrayRef]) -> Result<ArrayRef> {
-    let (docs, paths) = (text_arg(&a[0])?, text_arg(&a[1])?);
+fn remove(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
+    let (docs, (paths, rows)) = (text_arg(&a[0])?, path_rows(&a[1], n).map_err(fail)?);
     let answers = docs
         .iter()
-        .zip(&paths)
+        .zip(&rows)
         .map(|(doc, path)| -> Result<Option<String>> {
             let (Some(doc), Some(path)) = (doc, path) else { return Ok(None) };
-            let (mut doc, steps) = (read(doc)?, path_of(path)?);
+            let (mut doc, steps) = (read(doc)?, &paths[*path]);
             if steps.is_empty() {
                 return Ok(None);
             }
-            cut(&mut doc, &steps);
+            cut(&mut doc, steps);
             Ok(Some(text(&doc)))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1096,6 +1155,41 @@ mod tests {
             ok(&["OBJECT", "ARRAY", "VARCHAR", "BIGINT", "DOUBLE", "BOOLEAN", "NULL", "NULL"])
         );
         assert_eq!(row("SELECT json_exists('{\"a\":1}', '$.a'), json_exists('{\"a\":null}', '$.a'), json_exists('[1]', '$[1]')").await.unwrap(), ok(&["true", "true", "false"]));
+    }
+
+    /// The functions that take a path read json_extract's grammar, a list of paths too (each answer as DuckDB 2.0 gives it).
+    #[tokio::test]
+    async fn json_functions_read_a_path_and_a_list_of_paths_as_json_extract_does() {
+        for (sql, answer) in [
+            (r#"json_keys('{"a":{"b":1,"c":2}}', '$.a')"#, "[b, c]"),
+            (r#"json_keys('{"a":{"b":1,"c":2}}', 'a')"#, "[b, c]"),
+            (r#"json_keys('{"a":[{"b":1}]}', '/a/0')"#, "[b]"),
+            (r#"json_keys('[{"b":1}]', 0)"#, "[b]"),
+            ("json_keys('[1]')", "[]"),
+            (r#"json_keys('{"a":1}', '$.b')"#, "NULL"),
+            ("json_keys(NULL)", "NULL"),
+            (r#"json_keys('{"a":{"b":{"c":1}}}', 'a', 'b')"#, "[c]"),
+            (r#"json_keys('{"a":{"x":2}}', ['$.a', '$.b'])"#, "[[x], ]"),
+            (r#"json_type('{"a":[1,2]}', ['$.a', '$.b'])"#, "[ARRAY, ]"),
+            (r#"json_exists('{"a":[1,2]}', ['$.a', '$.b'])"#, "[true, false]"),
+            (r#"json_array_length('{"a":[1,2]}', ['$.a', '$.b'])"#, "[2, ]"),
+            (r#"json_exists('{"a":{"0":5}}', '/a/0')"#, "true"),
+            (r#"json_exists('{"a-b":1}', '$.a-b')"#, "true"),
+            (r#"json_type('{"a":[1,2]}', '$.a[#-1]')"#, "UBIGINT"),
+            (r#"json_type('{"a":1}', '')"#, "OBJECT"),
+            (r#"pondra_json_at('{"a":[1,2]}', '$.a[#]')"#, "NULL"),
+            (r#"pondra_json_value('{"a":[1,2]}', '$.a')"#, "NULL"),
+            (r#"pondra_json_value('{"a":[1,"x"]}', '$.a[1]')"#, "x"),
+            (r#"json_set('{}', '/a/0', '5')"#, r#"{"a":{"0":5}}"#),
+            (r#"json_set('{"a":[1]}', '/a/0', '5')"#, r#"{"a":[5]}"#),
+            (r#"json_set('{"a":[1]}', '/a/-', '5')"#, r#"{"a":[1,5]}"#),
+            (r#"json_set('{"a":[1]}', '$.a[#]', '5')"#, r#"{"a":[1,5]}"#),
+            (r#"json_set('{"a":[1]}', '$.a[#-1]', '5')"#, r#"{"a":[5]}"#),
+            (r#"json_remove('{"a":[1]}', '/a/0')"#, r#"{"a":[]}"#),
+        ] {
+            assert_eq!(row(&format!("SELECT {sql}")).await.unwrap(), [answer], "{sql}");
+        }
+        assert!(row(r#"SELECT json_exists('{"a":1}', '$.*')"#).await.unwrap_err().contains("a list, which Pondra doesn't read"));
     }
 
     #[tokio::test]

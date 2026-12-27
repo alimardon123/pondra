@@ -78,12 +78,16 @@ pub enum Command {
     },
     /// What differs between the project's files and an environment, as `git status` does: what an apply would
     /// change, what was changed in the database outside an apply, and what no project declares (pondra status).
+    /// With no environment named on main (or with no branch), every stage, one line each (pondra status --all).
     Status {
         /// The environment or branch (default: the git branch's).
         #[arg(value_name = "ENV", conflicts_with = "env")]
         target: Option<String>,
         #[command(flatten)]
         at: Where,
+        /// Every environment pondra.toml declares, one line each.
+        #[arg(long, conflicts_with_all = ["target", "env", "url", "lake"])]
+        all: bool,
     },
     /// Write what was changed in the database outside an apply into the project's files: each object's statement,
     /// a migration for a renamed table or column (pondra capture sales.memos).
@@ -93,7 +97,19 @@ pub enum Command {
         #[command(flatten)]
         at: Where,
     },
-    /// Make the project true in an environment: its plan, each step, then its tests (pondra apply test).
+    /// Accept a plan that waits for an approval: someone with APPROVE on the database, or whoever runs the nodes.
+    /// Then `pondra apply` runs it, as it was made. With no ID, the plans that wait and what each would do.
+    Approve {
+        /// The plan's id, as `pondra apply` printed it.
+        id: Option<String>,
+        /// Why it is accepted, in the approver's words (kept with the plan).
+        #[arg(long)]
+        note: Option<String>,
+        #[command(flatten)]
+        at: Where,
+    },
+    /// Make the project true in an environment: its plan, each step, then its tests (pondra apply test). On a database
+    /// that waits for an approval it prints the plan and exits 3: `pondra approve ID`, then this again.
     Apply {
         /// The environment or branch (default: the git branch's).
         #[arg(value_name = "ENV", conflicts_with = "env")]
@@ -115,6 +131,15 @@ pub enum Command {
         /// Stop after this many applies (for the tests; with --watch).
         #[arg(long, hide = true)]
         applies: Option<usize>,
+        /// The release's tag (default: the tag HEAD is exactly at, when there is one).
+        #[arg(long)]
+        tag: Option<String>,
+        /// The change it makes: a pull request or a ticket (recorded in pondra.applies).
+        #[arg(long)]
+        change: Option<String>,
+        /// Apply with no approval, for this reason: whoever runs the nodes only, and recorded as an emergency.
+        #[arg(long, value_name = "REASON")]
+        emergency: Option<String>,
     },
     /// Run the project's tests (tests/*.sql: any row back is a failure) in an environment (pondra test test).
     Test {
@@ -168,6 +193,9 @@ pub enum Ci {
         /// Who approves prod's job in GitHub: a team, `org/team` (default: you).
         #[arg(long)]
         approvers: Option<String>,
+        /// Make new tokens for CI's users (and GitHub's secrets with them): a user with a token keeps it otherwise.
+        #[arg(long)]
+        rotate: bool,
     },
 }
 
@@ -187,7 +215,7 @@ pub struct Where {
     lake: Option<String>,
     /// A token for it (also PONDRA_TOKEN).
     #[arg(long)]
-    token: Option<String>,
+    pub(crate) token: Option<String>,
     /// The key of a node this command started (`--watch` reaches it by its address): such a node answers only
     /// the program that started it (`x-pondra-owner`). Never a flag.
     #[arg(skip)]
@@ -211,7 +239,7 @@ pub(crate) fn read_toml(dir: &Path) -> Result<Toml> {
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
 }
@@ -223,28 +251,62 @@ fn git_do(dir: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Whether git in `dir` has a branch of this name.
-fn git_has_branch(dir: &Path, name: &str) -> bool {
-    let reference = format!("refs/heads/{name}");
-    git(dir, &["rev-parse", "--verify", "--quiet", reference.as_str()]).is_some()
+/// Whether git in `dir` has this full reference (`refs/heads/NAME`, `refs/remotes/origin/NAME`).
+fn git_has_ref(dir: &Path, reference: &str) -> bool {
+    git(dir, &["rev-parse", "--verify", "--quiet", reference]).is_some()
 }
 
-/// The commit an apply is of: git's short id, `-dirty` when files changed since.
-fn commit(dir: &Path) -> Option<String> {
-    let id = git(dir, &["rev-parse", "--short", "HEAD"])?;
+/// Whether git in `dir` has a branch of this name.
+fn git_has_branch(dir: &Path, name: &str) -> bool {
+    git_has_ref(dir, &format!("refs/heads/{name}"))
+}
+
+/// Whether the branch is here or on origin. When it is neither, origin is asked once, quietly: a fetch that fails
+/// (no origin, offline) leaves it unknown, and the branch is started as a new one.
+fn git_knows_branch(dir: &Path, name: &str) -> bool {
+    let remote = format!("refs/remotes/origin/{name}");
+    if git_has_branch(dir, name) || git_has_ref(dir, &remote) {
+        return true;
+    }
+    if git(dir, &["remote", "get-url", "origin"]).is_none() {
+        return false;
+    }
+    let refspec = format!("+refs/heads/{name}:{remote}");
+    let _ = git(dir, &["fetch", "--quiet", "origin", refspec.as_str()]); // (its failure is the answer no, as the look below says)
+    git_has_ref(dir, &remote)
+}
+
+/// Switch to origin's branch, as one here that tracks it (said whole: `git switch NAME` refuses to guess with two remotes).
+fn git_track(dir: &Path, name: &str) -> Result<()> {
+    git_do(dir, &["switch", "-c", name, "--track", &format!("origin/{name}")])
+}
+
+/// The commit an apply is of, as git's full id (the record keeps it whole): `-dirty` when files changed since.
+pub(crate) fn commit(dir: &Path) -> Option<String> {
+    let id = git(dir, &["rev-parse", "HEAD"])?;
     Some(if git(dir, &["status", "--porcelain"]).is_some() { format!("{id}-dirty") } else { id })
 }
 
+/// A commit as people read it: git's short id (as `git log --oneline` shows it), `-dirty` kept. The one place that shortens one.
+pub(crate) fn shown(dir: &Path, commit: &str) -> String {
+    let (id, dirty) = match commit.strip_suffix("-dirty") {
+        Some(id) => (id, "-dirty"),
+        None => (commit, ""),
+    };
+    let short = git(dir, &["rev-parse", "--short", id]).unwrap_or_else(|| id.chars().take(7).collect());
+    format!("{short}{dirty}")
+}
+
 /// The first line of an error, as the user reads it.
-fn first_line(e: &anyhow::Error) -> String {
+pub(crate) fn first_line(e: &anyhow::Error) -> String {
     format!("{e:#}").lines().next().unwrap_or_default().to_string()
 }
 
 // ---------------------------------------------------------------- environments and branches
 
-/// Environments a save never applies to: prod (and git's main lines), and any pondra.toml protects.
+/// Environments a save never applies to: prod (and git's main lines), and any pondra.toml protects or makes wait for an approval.
 fn unwatched(toml: &Toml, env: &str) -> bool {
-    matches!(env, "prod" | "main" | "master") || toml.env.get(env).is_some_and(|e| e.protected)
+    matches!(env, "prod" | "main" | "master") || toml.env.get(env).is_some_and(|e| e.protected || e.approval)
 }
 
 /// The environment meant: `--env` or the positional, `PONDRA_ENV`, else the git branch's database (refused on
@@ -259,6 +321,30 @@ fn env_of(at: &Where, toml: &Toml, dir: &Path) -> Result<String> {
         _ if at.url.is_some() || at.lake.is_some() => Ok(LOCAL.to_string()), // (no git, or a detached HEAD)
         _ => only_env(toml),
     }
+}
+
+/// Whether `pondra status` with no environment named lists every stage (`stages::all`) rather than one: on main or master,
+/// or with no Git branch (no Git, a detached HEAD) where `only_env` refuses. Never with a --url or --lake.
+fn lists_stages(at: &Where, toml: &Toml, dir: &Path) -> bool {
+    if named_env(at) || at.url.is_some() || at.lake.is_some() {
+        return false;
+    }
+    match git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).as_deref() {
+        Some("main" | "master") => true,
+        Some(b) if b != "HEAD" => false,
+        _ => only_env(toml).is_err(),
+    }
+}
+
+/// `pondra status`: every stage with `--all` (or where `lists_stages` says so), else the one environment. Without any
+/// environment declared, the one environment's answer (and its error) as before.
+async fn status_cmd(at: &Where, all: bool) -> Result<(String, bool)> {
+    let dir = Path::new(&at.project);
+    let toml = read_toml(dir)?;
+    if !toml.env.is_empty() && (all || lists_stages(at, &toml, dir)) {
+        return crate::stages::all(at).await;
+    }
+    status_env(at).await
 }
 
 /// pondra.toml's environment names, joined, for a message: `dev, prod`, or `none`.
@@ -307,23 +393,23 @@ impl Node {
         Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
     }
 
-    async fn post(&self, rel: &str, body: Value) -> Result<Value> { self.send(self.http.post(format!("{}{rel}", self.base)).json(&body)).await }
+    pub(crate) async fn post(&self, rel: &str, body: Value) -> Result<Value> { self.send(self.http.post(format!("{}{rel}", self.base)).json(&body)).await }
 
-    async fn get(&self, rel: &str) -> Result<Value> { self.send(self.http.get(format!("{}{rel}", self.base))).await }
+    pub(crate) async fn get(&self, rel: &str) -> Result<Value> { self.send(self.http.get(format!("{}{rel}", self.base))).await }
 
     pub(crate) async fn sql(&self, sql: &str) -> Result<Value> { self.post("/sql", json!({"sql": sql})).await }
 }
 
 /// The lake an environment's node is started for: `--lake`, or pondra.toml's `lake` unless a `--url` is given
 /// (for `local`, the project's `lake/`).
-fn lake_of(at: &Where, toml: &Toml, env: &str) -> Option<String> {
+pub(crate) fn lake_of(at: &Where, toml: &Toml, env: &str) -> Option<String> {
     let local = || (env == LOCAL && toml.env.get(LOCAL).is_none_or(|e| e.url.is_none() && e.server.is_none())).then(|| Path::new(&at.project).join("lake").to_string_lossy().into_owned());
     at.lake.clone().or_else(|| toml.env.get(env).and_then(|e| e.lake.clone()).or_else(local).filter(|_| at.url.is_none()))
 }
 
 /// Where an environment's node is, started or not: its url, else its database on its server. None for a
 /// lake (its node is started for the command) and for an environment given nowhere.
-fn address(at: &Where, toml: &Toml, env: &str) -> Option<String> {
+pub(crate) fn address(at: &Where, toml: &Toml, env: &str) -> Option<String> {
     if lake_of(at, toml, env).is_some() {
         return None;
     }
@@ -353,9 +439,15 @@ pub(crate) fn token(given: Option<String>, url: Option<&str>) -> Option<String> 
 }
 
 /// A node at `base`, as it is. Nothing is started.
-fn node_at(at: &Where, base: String) -> Node {
+pub(crate) fn node_at(at: &Where, base: String) -> Node {
     let token = token(at.token.clone(), Some(&base));
     Node { http: crate::net::process().client(crate::net::Policy::ENDPOINT), base, token, owner: at.owner.clone().unwrap_or_default(), child: None }
+}
+
+/// A node at `base` with the token `pondra login` kept for that server, and no other (a command across servers).
+pub(crate) fn node_saved(base: String) -> Node {
+    let token = saved(&base);
+    Node { http: crate::net::process().client(crate::net::Policy::ENDPOINT), base, token, owner: String::new(), child: None }
 }
 
 /// The node an environment is served by. A lake's node is started for the command and stopped when it ends.
@@ -385,7 +477,7 @@ pub(crate) async fn maker(at: &Where, toml: &Toml, env: &str, src: &str) -> Resu
 
 /// env's server, when src is on another (where src is attached, ADR-058). None on one server, or at an
 /// address the user gave.
-fn across(at: &Where, toml: &Toml, env: &str, src: &str) -> Option<String> {
+pub(crate) fn across(at: &Where, toml: &Toml, env: &str, src: &str) -> Option<String> {
     if at.url.is_some() || at.lake.is_some() {
         return None;
     }
@@ -431,8 +523,11 @@ async fn made(at: &Where, toml: &Toml, env: &str, fresh: bool, named: bool) -> R
     if answer.get("attached").is_some() && !fresh {
         return Ok(None);
     }
-    Ok(Some(format!("{env}: made from {src}, no file copied\n")))
+    Ok(Some(format!("{env}: made from {src}, no file copied\n{}", noticed(&answer))))
 }
+
+/// What a clone's answer has to say besides (`branch::create`: the tables that came without rows), as a line.
+fn noticed(answer: &Value) -> String { answer["notice"].as_str().map(|n| format!("  {n}\n")).unwrap_or_default() }
 
 /// A branch the person named makes no database unless something says it is one: a Git branch of that name (local or
 /// remote-tracking), a pull request's name, or a database that is there already, asked of its own node (`pondra.databases`
@@ -477,7 +572,7 @@ fn own_server(at: &Where, toml: &Toml, env: &str) -> Option<String> {
     server_of(toml, env)
 }
 
-const MISSING: &str = "does not exist (CREATE DATABASE";
+pub(crate) const MISSING: &str = "does not exist (CREATE DATABASE";
 
 /// Asks an environment's node `rel` (a plan, an apply, the tests). A database of its own that isn't there yet
 /// is made on its server, and the request asked again; the line returned says so.
@@ -493,10 +588,11 @@ async fn ask_node(at: &Where, toml: &Toml, env: &str, node: &Node, rel: &str, bo
     }
 }
 
-/// Whether a database is protected (its `pondra.databases` row says so). A database not there yet isn't.
+/// Whether a database is protected, or waits for an approval (its `pondra.databases` row says so: approval is protection too,
+/// ADR-135). A database not there yet isn't.
 async fn is_protected_db(node: &Node, db: &str) -> Result<bool> {
-    match node.sql(&format!("SELECT protected FROM pondra.databases WHERE name = '{db}'")).await {
-        Ok(rows) => Ok(rows[0]["protected"] == true),
+    match node.sql(&format!("SELECT protected, approval FROM pondra.databases WHERE name = '{db}'")).await {
+        Ok(rows) => Ok(rows[0]["protected"] == true || rows[0]["approval"] == true),
         Err(e) if format!("{e:#}").contains("does not exist") => Ok(false),
         Err(e) => Err(e),
     }
@@ -508,8 +604,7 @@ fn home() -> Result<PathBuf> {
     if let Some(h) = crate::env::os("PONDRA_HOME") {
         return Ok(PathBuf::from(h));
     }
-    let h = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).context("no home folder: set PONDRA_HOME")?;
-    Ok(PathBuf::from(h).join(".pondra"))
+    Ok(crate::env::home().context("no home folder: set PONDRA_HOME")?.join(".pondra"))
 }
 
 fn logins() -> BTreeMap<String, String> {
@@ -732,7 +827,7 @@ fn keep_login(base: &str, token: String) -> Result<()> {
 
 /// The files an apply reads: pondra.toml, objects/**/*.sql, migrations/*.sql, seeds/*.sql, tests/*.sql, and the YAML and
 /// Python files under objects/ (listed by name, not read: apply refuses them, `apply::later_object`).
-fn files(dir: &Path) -> Result<BTreeMap<String, String>> {
+pub(crate) fn files(dir: &Path) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     let toml = dir.join("pondra.toml");
     ensure!(toml.exists(), "{} holds no pondra.toml: pondra init starts a project, pondra export writes one from a database", dir.display());
@@ -772,13 +867,13 @@ fn files(dir: &Path) -> Result<BTreeMap<String, String>> {
 fn secrets(toml: &Toml, env: &str) -> Result<BTreeMap<String, String>> {
     section_of(toml, env).into_iter().flat_map(|s| s.secrets.iter()).map(|(name, from)| {
         let var = from.strip_prefix("env:").with_context(|| format!("[env.{env}.secrets] {name} = \"env:VARIABLE\": its value comes from this machine's environment"))?;
-        Ok((name.clone(), std::env::var(var).with_context(|| format!("secret {name}: set {var}"))?))
+        Ok((name.clone(), crate::env::var(var).with_context(|| format!("secret {name}: set {var}"))?))
     }).collect()
 }
 
 /// The name pondra.toml's section a database takes its values from is sent as: its own environment's, else `branch` for
 /// a branch (`[branch]`, when the file has one).
-fn section(toml: &Toml, env: &str) -> Option<String> {
+pub(crate) fn section(toml: &Toml, env: &str) -> Option<String> {
     if toml.env.contains_key(env) {
         Some(env.to_string())
     } else if is_branch(toml, env) && toml.branch.is_some() {
@@ -812,8 +907,28 @@ fn tests_text(tests: &[Value]) -> (String, bool) {
 
 // ---------------------------------------------------------------- the commands
 
+/// An apply that waits for an approval (ADR-135): what it printed, and the command exits 3, not 1, so a script can tell it
+/// from a failure (`pondra apply` documents it).
+#[derive(Debug)]
+pub struct Waiting(String);
+
+impl std::fmt::Display for Waiting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for Waiting {}
+
 pub async fn command(cmd: Command) -> Result<()> {
-    let (said, ok) = run(cmd).await?;
+    let (said, ok) = match run(cmd).await {
+        Ok(done) => done,
+        Err(e) => match e.downcast::<Waiting>() {
+            Ok(waiting) => {
+                print!("{waiting}");
+                std::process::exit(3);
+            }
+            Err(e) => return Err(e),
+        },
+    };
     print!("{said}");
     if !ok {
         std::process::exit(1);
@@ -826,24 +941,25 @@ async fn run(cmd: Command) -> Result<(String, bool)> {
         Command::Init { dir, name } => init(dir.as_deref().unwrap_or("."), name).map(|s| (s, true)),
         Command::Login { url, project, token, user, provider } => login(url, &project, token, user, provider).await.map(|s| (s + "\n", true)),
         Command::Branch { name, from, delete, at } => branch_cmd(&at, name, from, delete).await,
-        Command::Plan { target, at, prune } => apply_env(&at.with(target), Run { apply: false, test: false, prune, fresh: false }).await,
-        Command::Status { target, at } => status_env(&at.with(target)).await,
+        Command::Plan { target, at, prune } => apply_env(&at.with(target), Run { apply: false, test: false, prune, fresh: false, release: Release::default() }).await,
+        Command::Status { target, at, all } => status_cmd(&at.with(target), all).await,
         Command::Capture { names, at } => capture_env(&at, &names).await,
         Command::Switch { name, at } => switch_cmd(&at, &name).await,
-        Command::Apply { target, at, watch, fresh, no_test, prune, applies } => {
+        Command::Apply { target, at, watch, fresh, no_test, prune, applies, tag, change, emergency } => {
             let at = at.with(target);
-            let run = Run { apply: true, test: !no_test, prune, fresh };
+            let run = Run { apply: true, test: !no_test, prune, fresh, release: Release { tag, change, emergency } };
             match watch {
                 true => watch_env(&at, run, applies).await.map(|()| (String::new(), true)),
                 false => apply_env(&at, run).await,
             }
         }
+        Command::Approve { id, note, at } => approve_env(&at, id.as_deref(), note).await,
         Command::Test { target, at } => tests(&at.with(target)).await,
         Command::Export { dir, at } => export(dir.as_deref().unwrap_or("."), &at).await.map(|s| (s, true)),
         Command::Diff { target, at, against } => diff(&at.with(target), against).await,
-        Command::Ci { cmd: Ci::Init { project, force, host, approvers } } => {
+        Command::Ci { cmd: Ci::Init { project, force, host, approvers, rotate } } => {
             let at = Where { env: None, project, url: None, lake: None, token: None, owner: None };
-            let opts = crate::ci::Opts { force, host, approvers };
+            let opts = crate::ci::Opts { force, host, approvers, rotate };
             crate::ci::init(&at, &opts).await.map(|()| (String::new(), true)) // (its lines are printed as each step is done)
         }
     }
@@ -909,21 +1025,28 @@ async fn start_branch(at: &Where, name: &str, from: Option<String>) -> Result<St
     ensure!(db != database_of(&toml, &src), "{db} is the database it would start as");
     let answer = clone_db(at, &toml, &db, &src, false).await?;
     let in_git = git(dir, &["rev-parse", "--git-dir"]).is_some();
+    let mut from_origin = "";
     if in_git {
         let switched = match git_has_branch(dir, name) {
             true => git_do(dir, &["switch", name]),
+            false if git_knows_branch(dir, name) => {
+                from_origin = " (origin's branch)";
+                git_track(dir, name)
+            }
             false => git_do(dir, &["switch", "-c", name]),
         };
         switched.with_context(|| format!("{db} is made, but git couldn't switch"))?;
     }
     let mut out = match answer.get("attached") {
-        Some(_) => format!("{name}: its database was there already"),
-        None => format!("{name}: a branch with {src}'s data as it is now, no file copied"),
+        Some(_) => format!("{name}{from_origin}: its database was there already"),
+        None => format!("{name}{from_origin}: a branch with {src}'s data as it is now, no file copied"),
     };
     if !in_git {
         out.push_str(" (a database only: no git repository here)");
     }
-    out.push_str("\n  next: pondra apply (or pondra apply --watch to apply on every save)\n");
+    out.push('\n');
+    out.push_str(&noticed(&answer));
+    out.push_str("  next: pondra apply (or pondra apply --watch to apply on every save)\n");
     if let Some(base) = address(at, &toml, &db) {
         out.push_str(&format!("  console: {base}/\n"));
     }
@@ -945,15 +1068,18 @@ async fn switch_cmd(at: &Where, name: &str) -> Result<(String, bool)> {
         true => None,
         false => Some(branch_db(&toml, name)?),
     };
-    ensure!(git_has_branch(dir, name), "no branch {name}: pondra branch {name} starts one");
-    git_do(dir, &["switch", name])?;
+    ensure!(git_knows_branch(dir, name), "no branch {name}: pondra branch {name} starts one");
+    let from_origin = match git_has_branch(dir, name) {
+        true => git_do(dir, &["switch", name]).map(|_| "")?,
+        false => git_track(dir, name).map(|_| " (origin's branch)")?,
+    };
     let Some(db) = db else {
-        return Ok((format!("{name}: apply to an environment with pondra apply test or pondra apply prod\n"), true));
+        return Ok((format!("{name}{from_origin}: apply to an environment with pondra apply test or pondra apply prod\n"), true));
     };
     let new_db = made(at, &toml, &db, false, false).await?.is_some();
     let mut out = match new_db {
-        true => format!("{name}: switched to it, its database made from {} with no file copied\n", clone_of(&toml, &db).unwrap_or_default()),
-        false => format!("{name}: switched to it, its database was there already\n"),
+        true => format!("{name}{from_origin}: switched to it, its database made from {} with no file copied\n", clone_of(&toml, &db).unwrap_or_default()),
+        false => format!("{name}{from_origin}: switched to it, its database was there already\n"),
     };
     out.push_str("  next: pondra apply (or pondra apply --watch to apply on every save)\n");
     if let Some(base) = address(at, &toml, &db) {
@@ -1007,12 +1133,22 @@ async fn list_branches(at: &Where) -> Result<String> {
 
 /// What a run does to an environment. `apply` false is a plan only; `test` runs tests/ after; `fresh` makes a
 /// clone's database again first; `prune` drops the objects the project no longer declares.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Run {
     apply: bool,
     test: bool,
     prune: bool,
     fresh: bool,
+    /// What an apply says of its release (`--tag`, `--change`, `--emergency`): sent with `/apply` only.
+    release: Release,
+}
+
+/// What an apply is for, as the caller words it: sent in its ask (`Ask.kind`, `tag`, `run`, `change`, `reason`).
+#[derive(Clone, Default)]
+struct Release {
+    tag: Option<String>,
+    change: Option<String>,
+    emergency: Option<String>,
 }
 
 /// Makes the project true in an environment, or shows what it would change: the plan, then each step, then the
@@ -1025,13 +1161,20 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
     let node = node(at, &toml, &env).await?;
     let commit = commit(dir);
     let mut ask = json!({"files": files(dir)?, "env": section(&toml, &env), "commit": commit, "secrets": secrets(&toml, &env)?, "prune": run.prune});
+    // (an emergency's kind and reason go with the plan too: the plan's id leaves them out, `apply::asked`, so `released` can skip the path)
+    for (k, v) in release_of(&run.release, dir).as_object().into_iter().flatten() {
+        ask[k] = v.clone();
+    }
     let (plan, line) = ask_node(at, &toml, &env, &node, "/plan", ask.clone()).await?;
     let steps = plan["plan"]["steps"].as_array().cloned().unwrap_or_default();
     let refused: Vec<String> = serde_json::from_value(plan["plan"]["refused"].clone()).unwrap_or_default();
     let after = plan["plan"]["after"].as_u64().unwrap_or(0);
-    let git = commit.map(|c| format!(" · git {c}")).unwrap_or_default();
+    let git = commit.as_deref().map(|c| format!(" · git {}", shown(dir, c))).unwrap_or_default();
     let mut out = format!("{head}{line}{env}: {}{git}\n", if after == 0 { "first apply".to_string() } else { format!("after apply {after}") });
     out.push_str(&if steps.is_empty() { "  nothing to change\n".to_string() } else { steps_text(&steps) });
+    for note in plan["plan"]["notes"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        out.push_str(&format!("  {note}\n"));
+    }
     for r in &refused {
         out.push_str(&format!("  ✗ refused    {r}\n"));
     }
@@ -1041,6 +1184,15 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
     ask["test"] = json!(run.test);
     ask["plan"] = plan["plan"]["id"].clone();
     let done = node.post("/apply", ask).await?;
+    if let Some(id) = done["waiting"].as_str() {
+        let waiting = done["steps"].as_array().cloned().unwrap_or_default();
+        let mut out = format!("{head}{line}{env}: waiting for approval{git}\n");
+        out.push_str(&if waiting.is_empty() { "  nothing to change\n".to_string() } else { steps_text(&waiting) });
+        // (the node's message says why it waits, and when the approved plan before it failed: `applies::spent`)
+        let said = done["message"].as_str().map_or_else(|| format!("waiting for approval: plan {id}"), String::from);
+        out.push_str(&format!("{said}. Someone with APPROVE runs: pondra approve {id} --env {env}, then run this again\n"));
+        return Err(Waiting(out).into());
+    }
     let ran = done["steps"].as_array().cloned().unwrap_or_default();
     let mut out = format!("{head}{line}{env}: apply {}{git}\n", done["apply"]);
     out.push_str(&if ran.is_empty() { "  nothing to change\n".to_string() } else { steps_text(&ran) });
@@ -1056,6 +1208,48 @@ async fn apply_env(at: &Where, run: Run) -> Result<(String, bool)> {
     Ok((out, ok))
 }
 
+/// What an apply sends of its release (`/apply` only: the plan's id is made of what was asked, not of this). The tag defaults to
+/// the one git's HEAD is exactly at; the run is the CI job's link, from GitHub's variables when they are all set, else GitLab's.
+/// An emergency is kind `emergency` with its reason.
+fn release_of(release: &Release, dir: &Path) -> Value {
+    let tag = release.tag.clone().or_else(|| git(dir, &["describe", "--tags", "--exact-match"]));
+    let kind = release.emergency.as_ref().map(|_| "emergency");
+    json!({"kind": kind, "reason": release.emergency, "tag": tag, "change": release.change, "run": run_link()})
+}
+
+/// The CI job's link: GitHub's run when its variables are all set, else GitLab's job (`CI_JOB_URL`); none outside CI.
+fn run_link() -> Option<String> {
+    match ["GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID"].map(crate::env::get) {
+        [Some(server), Some(repo), Some(id)] => Some(format!("{server}/{repo}/actions/runs/{id}")),
+        _ => crate::env::get("CI_JOB_URL"),
+    }
+}
+
+/// `pondra approve [ID]`: what the plan does, as the node keeps it (`pondra.plans`), then the node accepts it (`POST /approve`,
+/// as `CALL approve`), as the approver's sign-in says: a plan that can't be shown isn't approved. Then `pondra apply` runs it.
+/// With no id, each plan that waits.
+async fn approve_env(at: &Where, id: Option<&str>, note: Option<String>) -> Result<(String, bool)> {
+    let dir = Path::new(&at.project);
+    let toml = read_toml(dir)?;
+    let env = env_of(at, &toml, dir)?;
+    let node = node(at, &toml, &env).await?;
+    let which = id.map_or("approved_by IS NULL".to_string(), |id| format!("id = '{}'", id.replace('\'', "''")));
+    let plans = node.sql(&format!("SELECT id, caller, commit, steps, passed FROM pondra.plans WHERE {which} ORDER BY at")).await?;
+    let mut out = String::new();
+    for p in plans.as_array().into_iter().flatten() {
+        let git = p["commit"].as_str().map(|c| format!(" · git {}", shown(dir, c))).unwrap_or_default();
+        let passed = p["passed"].as_str().map(|w| format!(" · {w}")).unwrap_or_default(); // (what let it through a release path: ADR-136)
+        let steps: Vec<Value> = serde_json::from_str(p["steps"].as_str().unwrap_or("[]"))?;
+        out.push_str(&format!("{env}: plan {}{git}{passed} · asked by {}\n{}", p["id"].as_str().unwrap_or_default(), p["caller"].as_str().unwrap_or_default(), steps_text(&steps)));
+    }
+    let Some(id) = id else {
+        return Ok((if out.is_empty() { format!("{env}: no plan waits for an approval\n") } else { out }, true));
+    };
+    node.post("/approve", json!({"plan": id, "note": note})).await?;
+    out.push_str(&format!("{env}: plan {id} approved: pondra apply --env {env} runs it\n"));
+    Ok((out, true))
+}
+
 /// Asks an environment's node `rel` with the project's files, as `pondra plan` does (a database that is a clone is
 /// made first). Returns the environment, what was said when it was made, and the answer.
 async fn ask_files(at: &Where, rel: &str, names: &[String]) -> Result<(String, String, Value)> {
@@ -1064,9 +1258,15 @@ async fn ask_files(at: &Where, rel: &str, names: &[String]) -> Result<(String, S
     let env = env_of(at, &toml, dir)?;
     let head = made(at, &toml, &env, false, named_env(at)).await?.unwrap_or_default();
     let node = node(at, &toml, &env).await?;
-    let body = json!({"files": files(dir)?, "env": section(&toml, &env), "commit": commit(dir), "secrets": secrets(&toml, &env)?, "names": names});
+    let body = ask_body(&files(dir)?, &commit(dir), &toml, &env, names)?;
     let (answer, line) = ask_node(at, &toml, &env, &node, rel, body).await?;
     Ok((env, head + &line, answer))
+}
+
+/// The body a plan, status, capture or test asks a node with: the project's files and commit, the environment's section and
+/// secrets, and the names asked of (`ask_files`, and each stage of `stages::all`, which builds its own after its reads).
+pub(crate) fn ask_body(files: &BTreeMap<String, String>, commit: &Option<String>, toml: &Toml, env: &str, names: &[String]) -> Result<Value> {
+    Ok(json!({"files": files, "env": section(toml, env), "commit": commit, "secrets": secrets(toml, env)?, "names": names}))
 }
 
 /// `pondra status`: what an apply would change, what changed outside one, and what no project declares, as lines
@@ -1077,7 +1277,8 @@ async fn status_env(at: &Where) -> Result<(String, bool)> {
     let lines: Vec<Value> = st["lines"].as_array().cloned().unwrap_or_default();
     let refused: Vec<String> = serde_json::from_value(st["refused"].clone()).unwrap_or_default();
     let after = st["after"].as_u64().unwrap_or(0);
-    let git = commit(Path::new(&at.project)).map(|c| format!(" · git {c}")).unwrap_or_default();
+    let dir = Path::new(&at.project);
+    let git = commit(dir).map(|c| format!(" · git {}", shown(dir, &c))).unwrap_or_default();
     let mut out = format!("{head}{env}: {}{git}\n", if after == 0 { "first apply".to_string() } else { format!("after apply {after}") });
     out.push_str(&if lines.is_empty() { "  nothing differs: the database is the files\n".to_string() } else { status_text(&lines) });
     for r in &refused {
@@ -1194,7 +1395,7 @@ async fn watch_env(at: &Where, run: Run, applies: Option<usize>) -> Result<()> {
     let mut count = 0;
     loop {
         // (--fresh applies to the first apply only: a save never makes the database again)
-        apply_say(&target, Run { fresh: run.fresh && count == 0, ..run }).await;
+        apply_say(&target, Run { fresh: run.fresh && count == 0, ..run.clone() }).await;
         count += 1;
         if applies.is_some_and(|n| count >= n) || !settled(dir, &mut last).await {
             return Ok(());

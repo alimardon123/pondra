@@ -699,3 +699,76 @@ query I
 SELECT count(*) FROM txv
 ----
 3
+
+# An ALTER by the bare name would be the temporary table's, never the lake's behind it
+statement error 0A000 is a temporary table or view here
+ALTER TABLE people DROP COLUMN x
+
+statement error 0A000 public.people
+ALTER TABLE people RENAME TO folk
+
+# A temporary view may have the name of the table it reads, by itself or through another
+statement ok
+CREATE TABLE seen (a INT, b TEXT)
+
+statement ok
+INSERT INTO seen VALUES (1, 'l1'), (2, 'l2')
+
+statement ok
+CREATE TEMP VIEW seen AS SELECT * FROM seen WHERE a = 1
+
+query IT
+SELECT * FROM seen
+----
+1 l1
+
+query I
+SELECT count(*) FROM seen JOIN public.seen AS all_seen ON all_seen.a >= seen.a
+----
+2
+
+statement ok
+CREATE TABLE kept_seen AS SELECT * FROM seen
+
+query IT
+SELECT * FROM kept_seen
+----
+1 l1
+
+# A word that is a name after AS, before ORDER BY too
+query I
+SELECT 1 AS table ORDER BY 1
+----
+1
+
+# A name in quotes keeps its capitals, and hides no other table (it was found as `mixed` alone)
+statement ok
+CREATE TABLE mixed (a INT)
+
+statement ok
+CREATE TEMP TABLE "Mixed" ("Id" INT PRIMARY KEY, "Val" TEXT)
+
+statement ok
+INSERT INTO "Mixed" ("Id", "Val") VALUES (1, 'one'), (2, 'two')
+
+statement ok
+UPDATE "Mixed" SET "Val" = 'uno' WHERE "Id" = 1
+
+query IT
+SELECT * FROM "Mixed" ORDER BY "Id"
+----
+1 uno
+2 two
+
+query I
+SELECT count(*) FROM mixed
+----
+0
+
+statement ok
+MERGE INTO "Mixed" AS m USING (VALUES (2, 'dos'), (3, 'tres')) AS s (id, v) ON m."Id" = s.id WHEN MATCHED THEN UPDATE SET "Val" = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)
+
+query T
+SELECT string_agg("Val", ' ' ORDER BY "Id") FROM "Mixed" AS "M" WHERE "Id" IN (SELECT m."Id" FROM "Mixed" m)
+----
+uno dos tres

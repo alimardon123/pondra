@@ -39,11 +39,7 @@ SELECT c_region, count(*) FROM orders JOIN customers ON o_customer = c_id GROUP 
   Lean
     sort
       group by, Linear
-        group by, Linear
-          hash join Right, Partitioned
-            group by, Linear
-              scan hot (c_region, _reset), filtered
-            scan hot (c_region, n, _reset), filtered
+        scan hot (c_region, n), filtered
 
 SELECT c_name, count(*) FROM orders JOIN customers ON o_customer = c_id GROUP BY c_name ORDER BY c_name
   here
@@ -100,11 +96,7 @@ SELECT * FROM per_region ORDER BY c_region
   here
   Lean
     sort
-      group by, Linear
-        hash join Right, Partitioned
-          group by, Linear
-            scan hot (c_region, _reset), filtered
-          scan hot (c_region, n, total, _reset), filtered
+      scan hot (c_region, n, total), filtered
 
 SELECT DISTINCT c_region FROM customers ORDER BY c_region
   here

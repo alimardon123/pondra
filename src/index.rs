@@ -15,7 +15,7 @@
 //! and goes with its table, or with a column it names (`follow`, from `ddl::apply`).
 use crate::store::{json, table_key, Lake, TableMeta};
 use crate::file_formats::{parquet::blooms_for, Indexed};
-use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use crate::write::Stmt;
 use anyhow::{bail, ensure, Context, Result};
 use datafusion::sql::sqlparser::ast;
@@ -26,6 +26,13 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 pub fn key(name: &str) -> String { format!("ix/{name}") }
+
+/// The lake's indexes by their names, as this statement's transaction has them (`txn::indexes_in`): what a list of them reads.
+pub(crate) async fn every(lake: &Lake) -> Result<Vec<(String, Index)>> {
+    let mut all = crate::records::Of::<Index>::new("ix/").all(&lake.cat).await?;
+    crate::txn::indexes_in(lake, &mut all);
+    Ok(all)
+}
 
 /// Does the index `name` name a column of its table that `scope` may not read (`Index::names_hidden`)?
 pub(crate) async fn unread(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Result<bool> {
@@ -85,6 +92,20 @@ impl Index {
         }
     }
 
+    /// What it builds on the plain columns it names, of a table of `schema`.
+    fn asks(&self, schema: &Schema) -> Indexed {
+        let mut out = Indexed::default();
+        for key in &self.keys {
+            let Some(column) = plain(&key.expr) else { continue };
+            match self.builds(key, schema.field_with_name(&column).ok()) {
+                Builds::Bloom => out.blooms.push(column),
+                Builds::Words => out.words.push(column),
+                Builds::Nothing(_) => {}
+            }
+        }
+        out
+    }
+
     /// The stored columns it names: its keys' expressions', its predicate's and its include.
     pub(crate) fn columns(&self) -> Vec<String> { self.keys.iter().flat_map(|k| columns(&k.expr)).chain(self.predicate.iter().flat_map(|p| columns(p))).chain(self.include.iter().cloned()).collect() }
 
@@ -109,6 +130,9 @@ pub enum Change {
     Create { name: Option<String>, table: String, keys: Vec<Key>, using: Option<String>, include: Vec<String>, predicate: Option<String>, with: Vec<String>, if_not_exists: bool },
     Rename { name: String, to: String, if_exists: bool },
     Drop { names: Vec<String>, if_exists: bool },
+    /// `REINDEX TABLE t` or `REINDEX INDEX i` (`index`): the files its table has already get what it builds (`App::reindex`,
+    /// which copies them outside the lake's lock).
+    Rebuild { name: String, index: bool },
     /// Writes an index a transaction kept (`txn::made_at_once`): its table as the transaction names it, its columns stored names,
     /// checked as `Create` checks them (the name free, or its own under its transaction's mark).
     Put { name: String, index: Index },
@@ -166,6 +190,45 @@ pub(crate) fn read(w: &mut crate::words::Words) -> Result<Stmt> {
     Ok(dropped.map_or_else(|_| Stmt::Invalid("DROP INDEX [IF EXISTS] name [, …]".into()), ddl))
 }
 
+/// `REINDEX [(CONCURRENTLY | VERBOSE [on | off], …)] {TABLE | INDEX} [CONCURRENTLY] name`, Postgres's: the statements section's
+/// entry's reader. Nobody waits for a REINDEX, so CONCURRENTLY says nothing more, and nor does VERBOSE.
+pub(crate) fn rebuild(w: &mut crate::words::Words) -> Result<Stmt> {
+    let read = (|| -> Result<Change> {
+        w.expect("reindex")?;
+        if w.sym('(') {
+            loop {
+                match w.next().map(|o| o.word()).unwrap_or_default().as_str() {
+                    "concurrently" | "verbose" => {}
+                    "tablespace" => return Err(crate::codes::coded("0A000", "REINDEX (TABLESPACE …): a lake has no tablespaces, leave it out")),
+                    other => return Err(crate::codes::coded("42601", format!("unrecognized REINDEX option \"{other}\""))),
+                }
+                while w.0.last().is_some_and(|v| !matches!(v, crate::words::W::Sym(',' | ')'))) {
+                    w.next(); // (on, off, true, 1: the option's value)
+                }
+                if !w.sym(',') {
+                    break;
+                }
+            }
+            w.expect_sym(')')?;
+        }
+        let index = match w.next().map(|k| k.word()).unwrap_or_default().as_str() {
+            "table" => false,
+            "index" => true,
+            k @ ("schema" | "database" | "system") => return Err(crate::codes::coded("0A000", format!("REINDEX {}: write REINDEX TABLE t or REINDEX INDEX i, one at a time", k.to_uppercase()))),
+            _ => bail!("expected TABLE or INDEX"),
+        };
+        let _ = w.is("concurrently");
+        let name = w.name()?;
+        w.done()?;
+        Ok(Change::Rebuild { name, index })
+    })();
+    Ok(match read {
+        Ok(c) => Stmt::Ddl(vec![crate::ddl::Ddl::Index(c)]),
+        Err(e) if e.is::<crate::codes::Coded>() => Stmt::of_error(&e, format!("{e:#}")),
+        Err(e) => Stmt::Refused("42601", format!("REINDEX [(CONCURRENTLY | VERBOSE)] {{TABLE | INDEX}} [CONCURRENTLY] name: {e:#}")),
+    })
+}
+
 /// What a `CREATE INDEX` says, checked as far as it can be without the table.
 fn create(c: ast::CreateIndex) -> Result<Change> {
     ensure!(c.alter_options.is_empty(), crate::codes::coded("0A000", format!("CREATE INDEX … {}: MySQL's options for ALTER TABLE aren't taken", c.alter_options.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(" "))));
@@ -209,7 +272,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 None => bail!("relation \"{table}\" does not exist"),
             };
             let c = Change::Create { name, table: table.clone(), keys, using, include, predicate, with, if_not_exists };
-            Ok(match made(lake, &meta, c, &BTreeSet::new(), &BTreeSet::new()).await? {
+            Ok(match made(lake, &meta, c, &Names::default()).await? {
                 Ok((name, index)) => {
                     lake.cat.commit(vec![(key(&name), json(&index))], &[]).await?;
                     answer_made(&name, &index, &meta)
@@ -227,6 +290,8 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             lake.cat.commit(vec![(key(&name), json(&index))], &[]).await?;
             Ok(answer_made(&name, &index, &meta))
         }
+        // (it would hold the lake's lock for as long as it copies: `write::ddl_led` has the leader's `App` carry it out)
+        Change::Rebuild { name, .. } => Err(crate::codes::coded("0A000", format!("REINDEX {name}: run it on a node of the lake while one leads it"))),
         Change::Rename { name, to, if_exists } => {
             let Some((name, index)) = find(lake, &name).await? else {
                 // (a key's or a UNIQUE's is its constraint)
@@ -250,12 +315,12 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             };
             ensure!(crate::text::split(&to).0 == crate::text::split(&name).0, crate::codes::coded("0A000", "an index stays in its table's schema: give its new name alone"));
             let to = crate::ddl::new_name(lake, &to).await?;
-            ensure!(!taken(lake, &to).await?, "relation \"{to}\" already exists");
+            ensure!(!Names::default().taken(lake, &to).await?, "relation \"{to}\" already exists");
             lake.cat.commit(vec![(key(&to), json(&index))], &[key(&name)]).await?;
             Ok(j!({"index": name, "renamed": to}))
         }
         Change::Drop { names, if_exists } => {
-            let (mut gone, mut missing) = (vec![], vec![]);
+            let (mut gone, mut missing, mut uniques) = (vec![], vec![], vec![]);
             for n in names {
                 match find(lake, &n).await? {
                     Some((n, _)) => gone.push(n),
@@ -263,12 +328,15 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                         // (a unique index is its table's UNIQUE constraint: `constraints::unique_index`)
                         let (schema, short) = crate::text::split(&n);
                         match crate::constraints::index_of(lake, schema, short).await? {
-                            Some(t) => drop(crate::constraints::apply(lake, &t, crate::constraints::Change::Drop { name: short.into(), if_exists: false }).await?),
+                            Some(t) => uniques.push((t, short.to_string())),
                             None if if_exists => missing.push(n.clone()),
                             None => return Err(crate::codes::coded("42704", format!("index \"{n}\" does not exist"))),
                         }
                     }
                 }
+            }
+            for (t, name) in uniques {
+                crate::constraints::apply(lake, &t, crate::constraints::Change::Drop { name, if_exists: false }).await?;
             }
             lake.cat.commit(vec![], &gone.iter().map(|n| key(n)).collect::<Vec<_>>()).await?;
             let mut out = j!({"index": gone.first(), "dropped": gone});
@@ -283,9 +351,9 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
 /// The index a `CREATE INDEX` makes on a table, checked as far as the lake goes and as `held` and `freed` say (`apply` gives none;
 /// a transaction's kept one, `txn::index_kept`, gives the names it holds and the lake's index names its dropped tables free).
 /// `c` names its table as the statement does, resolved, and `meta` is the table's entry. Its name is the written one, or
-/// Postgres's `{table}_{columns}_idx`, then `1`, `2`… while the lake or `held` has it. Err(name): IF NOT EXISTS, and an index
-/// has the name; nothing is made.
-pub(crate) async fn made(lake: &Lake, meta: &TableMeta, c: Change, held: &BTreeSet<String>, freed: &BTreeSet<String>) -> Result<Result<(String, Index), String>> {
+/// Postgres's `{table}_{columns}_idx`, numbered while that is taken (`Names::free`). Err(name): IF NOT EXISTS, and a relation has
+/// the name; nothing is made.
+pub(crate) async fn made(lake: &Lake, meta: &TableMeta, c: Change, names: &Names) -> Result<Result<(String, Index), String>> {
     let Change::Create { name, table, keys, using, include, predicate, with, if_not_exists } = c else { bail!("an index: not a CREATE INDEX") };
     if let Some(f) = meta.kept_by() {
         return Err(TableMeta::kept_elsewhere(&table, f, "an index on it isn't taken yet")); // (I12a: its files are its format's; an index is kept from Pondra's own)
@@ -314,31 +382,72 @@ pub(crate) async fn made(lake: &Lake, meta: &TableMeta, c: Change, held: &BTreeS
             // (Postgres's name: the table's, its columns', `idx`; then idx1, idx2… while taken. The table is the name the statement used)
             let words: Vec<String> = kept.iter().map(|k| plain(&k.expr).map_or("expr".to_string(), |c| meta.name_of(&c).to_string())).collect();
             let base = crate::text::join(schema, &format!("{t}_{}_idx", words.join("_")));
-            let mut i = 0;
-            loop {
-                let n = if i == 0 { base.clone() } else { format!("{base}{i}") };
-                let clash = held.contains(&n) || (taken(lake, &n).await? && !freed.contains(&n));
-                if !clash {
-                    break n;
-                }
-                i += 1;
-            }
+            names.free(lake, &base, &|_| false).await?
         }
     };
     crate::ddl::new_name(lake, &name).await?;
-    let there = held.contains(&name) || (lake.cat.get::<Value>(&key(&name)).await?.is_some() && !freed.contains(&name));
-    if if_not_exists && there {
+    if names.taken(lake, &name).await? {
+        ensure!(if_not_exists, "relation \"{name}\" already exists");
         return Ok(Err(name));
     }
-    let clash = held.contains(&name) || (taken(lake, &name).await? && !freed.contains(&name));
-    ensure!(!clash, "relation \"{name}\" already exists");
     Ok(Ok((name, Index { object_id: Default::default(), table, keys: kept, using, include, predicate, with, made_by: None })))
 }
 
 /// What a `CREATE INDEX` answers once it is kept, `apply`'s and a transaction's (`txn::index_kept`): what each file written
 /// from now on carries for it, said per key (`built_said`).
 pub(crate) fn answer_made(name: &str, index: &Index, meta: &TableMeta) -> Value {
-    j!({"index": name, "on": index.table, "notice": format!("index {name} on {} is kept as an object; {}", index.table, built_said(index, meta))})
+    let mut said = format!("index {name} on {} is kept as an object; {}", index.table, built_said(index, meta));
+    // (the files there already have none of it)
+    if (!meta.files.is_empty() || meta.sealed.is_some()) && meta.typed_schema().is_ok_and(|s| index.asks(&s) != Indexed::default()) {
+        said.push_str(&format!("; REINDEX INDEX {name} builds it for the files {} already has", index.table));
+    }
+    j!({"index": name, "on": index.table, "notice": said})
+}
+
+/// What a `REINDEX` is of (`Change::Rebuild`): its table, and the index it names.
+pub(crate) struct Rebuilt {
+    pub table: String,
+    index: Option<String>,
+}
+
+/// The table and the index a `REINDEX` names, or why it can't be done. A key's or a UNIQUE's index is its constraint, for which
+/// nothing is built apart: Err(a notice).
+pub(crate) async fn rebuilt(lake: &Lake, name: &str, index: bool) -> Result<std::result::Result<Rebuilt, String>> {
+    let (other, local) = crate::ddl::resolve(lake, name).await?;
+    ensure!(other.is_none(), crate::codes::coded("0A000", format!("{name} is an attached lake's: REINDEX it from a node of that lake")));
+    let missing = || crate::codes::coded("42P01", format!("relation \"{name}\" does not exist"));
+    if index {
+        if let Some(i) = lake.cat.get::<Index>(&key(&local)).await? {
+            return Ok(Ok(Rebuilt { table: i.table, index: Some(local) }));
+        }
+        let (schema, short) = crate::text::split(&local);
+        let table = crate::constraints::index_of(lake, schema, short).await?.ok_or_else(missing)?;
+        return Ok(Err(format!("{short} is {table}'s constraint: its files carry what it needs from the first")));
+    }
+    match lake.cat.get::<TableMeta>(&table_key(&local)).await?.filter(|_| !crate::sys::hidden(&local)) {
+        Some(_) => Ok(Ok(Rebuilt { table: local, index: None })),
+        None if lake.cat.get::<Value>(&crate::ddl::query_key(&local)).await?.is_some() => Err(crate::codes::coded("42809", format!("\"{name}\" is a view: REINDEX is for a table or a materialized view"))),
+        None => Err(missing()),
+    }
+}
+
+impl Rebuilt {
+    /// What its index, or all its table's, build now, or why nothing is built.
+    pub(crate) async fn asks(&self, lake: &Lake) -> Result<std::result::Result<Indexed, String>> {
+        let table = &self.table;
+        let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? else { return Err(crate::codes::coded("42P01", format!("{table} was dropped or renamed while its files were copied"))) };
+        let indexes = match &self.index {
+            None => on(lake, table).await?,
+            Some(name) => lake.cat.get::<Index>(&key(name)).await?.into_iter().collect(),
+        };
+        let out = together(&indexes, &meta)?;
+        Ok(match indexes.is_empty() {
+            true => Err(format!("table \"{table}\" has no indexes to reindex")),
+            false if out == Indexed::default() => Err(indexes.iter().map(|i| built_said(i, &meta)).collect::<Vec<_>>().join("; ")),
+            false if !matches!(meta.file_format.as_str(), "" | "parquet") => Err(format!("{table}'s files are in the {} format, which carries no indexes", meta.file_format)),
+            false => Ok(out),
+        })
+    }
 }
 
 /// The notice's part on what the index builds, a sentence per key, `;`-joined. A key column that is one of the table's keys
@@ -366,25 +475,23 @@ fn trigram(rest: &str) -> bool { matches!(rest.trim().to_lowercase().as_str(), "
 /// each plain column they name, read from the index objects' records (`ddl::indexes_on`), so a file begun after a CREATE
 /// INDEX has them. Read once per file begun, never per batch. A hidden table has none, and a missing record only means none.
 pub(crate) async fn built(lake: &Lake, table: &str) -> Result<Indexed> {
-    let mut out = Indexed::default();
     if crate::sys::hidden(table) {
-        return Ok(out);
+        return Ok(Indexed::default());
     }
     let indexes = on(lake, table).await?;
     if indexes.is_empty() {
-        return Ok(out);
+        return Ok(Indexed::default());
     }
-    let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? else { return Ok(out) };
-    let schema = meta.typed_schema()?;
-    for i in indexes {
-        for key in &i.keys {
-            let Some(column) = plain(&key.expr) else { continue };
-            match i.builds(key, schema.field_with_name(&column).ok()) {
-                Builds::Bloom => out.blooms.push(column),
-                Builds::Words => out.words.push(column),
-                Builds::Nothing(_) => {}
-            }
-        }
+    let Some(meta) = lake.cat.get::<TableMeta>(&table_key(table)).await? else { return Ok(Indexed::default()) };
+    together(&indexes, &meta)
+}
+
+/// What `indexes` of the table `meta` build together, each column once.
+fn together(indexes: &[Index], meta: &TableMeta) -> Result<Indexed> {
+    let (mut out, schema) = (Indexed::default(), meta.typed_schema()?);
+    for asks in indexes.iter().map(|i| i.asks(&schema)) {
+        out.blooms.extend(asks.blooms);
+        out.words.extend(asks.words);
     }
     for v in [&mut out.blooms, &mut out.words] {
         v.sort();
@@ -409,6 +516,34 @@ async fn on(lake: &Lake, table: &str) -> Result<Vec<Index>> {
 /// What a `CREATE INDEX IF NOT EXISTS` answers for a name an index has.
 pub(crate) fn answer_exists(name: &str) -> Value {
     j!({"index": name, "exists": true, "notice": format!("relation \"{name}\" already exists, skipping")})
+}
+
+/// The names relations have, as a statement that names an index asks (a CREATE INDEX; a UNIQUE, whose index has its name): the
+/// lake's, and within a transaction those it holds, and those its drops let go, which are the lake's until its COMMIT.
+#[derive(Default)]
+pub(crate) struct Names {
+    pub held: BTreeSet<String>,
+    pub freed: BTreeSet<String>,
+}
+
+impl Names {
+    /// Has a relation this name: a table, a view, a sequence, an index, or the one a key or a UNIQUE is?
+    pub async fn taken(&self, lake: &Lake, name: &str) -> Result<bool> {
+        if self.held.contains(name) || self.freed.contains(name) {
+            return Ok(self.held.contains(name));
+        }
+        Ok(taken(lake, name).await? || crate::store::TABLES.all(&lake.cat).await?.iter().any(|(t, m)| crate::constraints::index_names(t, m).iter().any(|n| n == name)))
+    }
+
+    /// `base`, or the first of `base1`, `base2`, … that neither a relation nor `also` has: Postgres's name for what is given none.
+    pub async fn free(&self, lake: &Lake, base: &str, also: &(dyn Fn(&str) -> bool + Sync)) -> Result<String> {
+        let (mut name, mut n) = (base.to_string(), 0);
+        while also(&name) || self.taken(lake, &name).await? {
+            n += 1;
+            name = format!("{base}{n}");
+        }
+        Ok(name)
+    }
 }
 
 /// Does a relation of the lake (a table, a view, a sequence, an index) have this name?
@@ -635,25 +770,21 @@ mod tests {
             with: vec![],
             if_not_exists,
         };
-        let none = BTreeSet::new();
-        let (name, index) = made(&lake, &meta, create(None, false), &none, &none).await?.expect("a new name");
+        let names = |held: &[&str], freed: &[&str]| Names { held: held.iter().map(|n| n.to_string()).collect(), freed: freed.iter().map(|n| n.to_string()).collect() };
+        let (name, index) = made(&lake, &meta, create(None, false), &names(&[], &[])).await?.expect("a new name");
         assert_eq!((name.as_str(), index.table.as_str(), index.made_by.is_none()), ("m_email_idx", "m", true));
-        let held: BTreeSet<String> = ["m_email_idx".to_string()].into();
-        assert_eq!(made(&lake, &meta, create(None, false), &held, &none).await?.expect("1").0, "m_email_idx1");
+        assert_eq!(made(&lake, &meta, create(None, false), &names(&["m_email_idx"], &[])).await?.expect("1").0, "m_email_idx1");
         // (the lake has it: 1 again, and the transaction's own 1 makes 2)
         lake.cat.commit(vec![(key("m_email_idx"), json(&index))], &[]).await?;
-        assert_eq!(made(&lake, &meta, create(None, false), &none, &none).await?.expect("1").0, "m_email_idx1");
-        let held: BTreeSet<String> = ["m_email_idx1".to_string()].into();
-        assert_eq!(made(&lake, &meta, create(None, false), &held, &none).await?.expect("2").0, "m_email_idx2");
+        assert_eq!(made(&lake, &meta, create(None, false), &names(&[], &[])).await?.expect("1").0, "m_email_idx1");
+        assert_eq!(made(&lake, &meta, create(None, false), &names(&["m_email_idx1"], &[])).await?.expect("2").0, "m_email_idx2");
         // (an index on a table this transaction dropped frees its name)
-        let freed: BTreeSet<String> = ["m_email_idx".to_string()].into();
-        assert_eq!(made(&lake, &meta, create(None, false), &none, &freed).await?.expect("freed").0, "m_email_idx");
-        assert_eq!(made(&lake, &meta, create(Some("m_named"), false), &none, &none).await?.expect("written").0, "m_named");
-        assert!(made(&lake, &meta, create(Some("m_email_idx"), false), &none, &none).await.is_err(), "taken, without IF NOT EXISTS");
-        assert_eq!(made(&lake, &meta, create(Some("m_email_idx"), true), &none, &none).await?.expect_err("exists"), "m_email_idx");
-        let held: BTreeSet<String> = ["m_named".to_string()].into();
-        assert_eq!(made(&lake, &meta, create(Some("m_named"), true), &held, &none).await?.expect_err("held"), "m_named");
-        assert!(made(&lake, &meta, create(Some("m_named"), false), &held, &none).await.is_err(), "held, without IF NOT EXISTS");
+        assert_eq!(made(&lake, &meta, create(None, false), &names(&[], &["m_email_idx"])).await?.expect("freed").0, "m_email_idx");
+        assert_eq!(made(&lake, &meta, create(Some("m_named"), false), &names(&[], &[])).await?.expect("written").0, "m_named");
+        assert!(made(&lake, &meta, create(Some("m_email_idx"), false), &names(&[], &[])).await.is_err(), "taken, without IF NOT EXISTS");
+        assert_eq!(made(&lake, &meta, create(Some("m_email_idx"), true), &names(&[], &[])).await?.expect_err("exists"), "m_email_idx");
+        assert_eq!(made(&lake, &meta, create(Some("m_named"), true), &names(&["m_named"], &[])).await?.expect_err("held"), "m_named");
+        assert!(made(&lake, &meta, create(Some("m_named"), false), &names(&["m_named"], &[])).await.is_err(), "held, without IF NOT EXISTS");
         lake.cat.close().await?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())

@@ -22,7 +22,26 @@ const WITH_START = /^\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*WITH\s+(RECURSIVE
 const STATEMENT = /^\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*(EXPLAIN|SHOW|DESCRIBE|DESC|SUMMARIZE)\b/i;
 
 let ids = 0; // (frame.py's `_ids`: the names of the steps, _1, _2…, and of the joins' sides)
-const nextId = () => ++ids;
+const MARK = "\ua78f"; // (a letter no name has: it marks the numbers `nextId` gave, `_ꞏ17`, for `numbered`)
+const nextId = () => `${MARK}${++ids}`;
+
+/** `sql` with the names the frames' steps were given (`_ꞏ17`, and a join's sides, `_lꞏ18`) as `_1`, `_l2`, … in the order they stand: a
+ * frame made again is the same statement again, so the node finds the plan or the answer it kept for it (frame.py's `_numbered`). A number
+ * that a name in the text has already (another frame's `sql()`, written into this one's) is passed over. */
+function numbered(sql) {
+  if (!sql.includes(MARK)) return sql;
+  const taken = new Set([...sql.matchAll(/(?<![\p{L}\p{N}_])_[a-z]?(\d+)(?![\p{L}\p{N}_])/gu)].map((m) => m[1]));
+  const given = new Map();
+  let last = 0;
+  return sql.replace(NUMBERED, (_, side, n) => {
+    if (!given.has(n)) {
+      do last++; while (taken.has(String(last)));
+      given.set(n, last);
+    }
+    return `_${side}${given.get(n)}`;
+  });
+}
+const NUMBERED = new RegExp(`(?<![\\p{L}\\p{N}_])_([a-z]?)${MARK}(\\d+)`, "gu");
 
 /** `fn` of `values` at once, or, when one is a promise, once they all are. */
 function later(values, fn) {
@@ -57,7 +76,8 @@ function timestampText(d) {
   return `${iso.slice(0, 10)} ${iso.slice(11, 19)}${ms === "000" ? "" : `.${ms}000`}`;
 }
 
-const isBytes = (v) => v instanceof Uint8Array || v instanceof ArrayBuffer;
+export const isBytes = (v) => v instanceof Uint8Array || v instanceof ArrayBuffer;
+export const hex = (bytes) => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
 
 /** A JavaScript value as a SQL literal. A whole number is an integer (write `.cast("DOUBLE")` for a
  * double); a fraction is a double, as frame.py writes Python floats. */
@@ -69,7 +89,7 @@ export function literal(v) {
   if (typeof v === "string") return `'${v.replaceAll("'", "''")}'`;
   if (v instanceof Date) return `TIMESTAMP '${timestampText(v)}'`;
   if (Array.isArray(v)) return `[${v.map((x) => literal(x)).join(", ")}]`;
-  if (isBytes(v)) return `X'${Array.from(new Uint8Array(v), (b) => b.toString(16).padStart(2, "0")).join("")}'`;
+  if (isBytes(v)) return `X'${hex(v)}'`;
   throw new TypeError(`${typeof v} isn't a SQL value here: use numbers, text, true or false, Dates, bytes, arrays or null`);
 }
 
@@ -261,7 +281,7 @@ export class Expr {
   min() { return new Expr(`min(${this.sql})`, this.name); }
   max() { return new Expr(`max(${this.sql})`, this.name); }
   count() { return new Expr(`count(${this.sql})`, this.name); }
-  nUnique() { return new Expr(`count(DISTINCT ${this.sql}) + max(CASE WHEN ${this.sql} IS NULL THEN 1 ELSE 0 END)`, this.name); }
+  nUnique() { return new Expr(`count(DISTINCT ${this.sql}) + coalesce(max(CASE WHEN ${this.sql} IS NULL THEN 1 ELSE 0 END), 0)`, this.name); }
   first() { return new Expr(`first_value(${this.sql})`, this.name); }
   last() { return new Expr(`last_value(${this.sql})`, this.name); }
   median() { return new Expr(`median(${this.sql})`, this.name); }
@@ -298,7 +318,10 @@ class StrNs {
   slice(offset, length = null) { return length == null ? this._f("substr", offset + 1) : this._f("substr", offset + 1, length); }
   stripChars(characters = null) { return characters == null ? this._f("trim") : new Expr(`btrim(${this.e.sql}, ${literal(characters)})`, this.e.name); }
   toDate(format = null) { return format == null ? this._f("to_date") : this._f("to_date", format); }
-  toDatetime(format = null) { return format == null ? this._f("to_timestamp") : this._f("to_timestamp", format); }
+  toDatetime(format = null) { // (a clock with no zone, as Polars' is)
+    const at = format == null ? this._f("to_timestamp") : this._f("to_timestamp", format);
+    return new Expr(`CAST(${at.sql} AS TIMESTAMP)`, this.e.name);
+  }
 
   // --- verbs from tools/frame_verbs.json (tools/frame_verbs.py --write): don't edit by hand ---
   toLowerCase() { return new Expr(`lower(${this.e.sql})`, this.e.name); }
@@ -521,11 +544,11 @@ function fillKind(v) {
 
 /** `query` with `steps` (`name AS (…)`) as its CTEs: first in its own WITH where it has one. */
 function stepped(query, steps) {
-  if (!steps.length) return query;
+  if (!steps.length) return numbered(query);
   const ours = steps.join(",\n     ");
   const m = WITH_START.exec(query);
-  if (m) return `WITH ${m[1] || ""}${ours},\n     ${query.slice(m[0].length)}`; // (SQL with a WITH of its own: ours go first in it)
-  return `WITH ${ours}\n${query}`;
+  if (m) return numbered(`WITH ${m[1] || ""}${ours},\n     ${query.slice(m[0].length)}`); // (SQL with a WITH of its own: ours go first in it)
+  return numbered(`WITH ${ours}\n${query}`);
 }
 
 /** A query that hasn't run yet, over a lake. `await frame.sql()` is its statement. */

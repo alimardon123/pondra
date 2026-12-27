@@ -82,6 +82,12 @@ impl LogRows {
         let rows = MemorySourceConfig::try_new(std::slice::from_ref(&self.batches), self.schema.clone(), projection.cloned())?;
         Ok(DataSourceExec::from_data_source(Source { rows, of: Arc::new(self) }))
     }
+
+    /// The rows as one read, where `batches` are of the columns `projected` already.
+    pub fn read_projected(self, projected: SchemaRef) -> Result<Arc<dyn ExecutionPlan>> {
+        let rows = MemorySourceConfig::try_new(std::slice::from_ref(&self.batches), projected, None)?;
+        Ok(DataSourceExec::from_data_source(Source { rows, of: Arc::new(self) }))
+    }
 }
 
 impl std::fmt::Debug for LogRows {

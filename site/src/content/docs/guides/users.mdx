@@ -1,0 +1,264 @@
+---
+title: Users, roles and grants
+description: Give each person and program a sign-in of its own, and say what each one may read and change.
+---
+
+A user signs in as one person, with a password or a token of its own, and may do only what it is granted. A role holds
+rights that several users are given together. This page makes both, and grants rights down to some columns.
+
+| You have | Use |
+|---|---|
+| a person who signs in | [A user](#a-user) |
+| a program that signs in without a password | [A token for a program](#a-token-for-a-program) |
+| several people who need the same rights | [A role](#a-role) |
+| a table, a schema or some columns to open | [Grant and take back](#grant-and-take-back), [Some columns](#some-columns) |
+| a user that must not take too much | [Limit what a user may use](/pondra/guides/quotas/) |
+
+The examples sign in to a node that asks for a token, as the [security guide](/pondra/guides/security/) does. Its
+admin token makes the users, and each user then signs in with its own password. Start that node first:
+
+```bash
+# Make the admin token, in a file
+cat > tokens.env <<EOF
+export PONDRA_ADMIN_TOKEN=$(
+  python3 -c "import secrets; print(secrets.token_urlsafe(16))"
+)
+EOF
+
+# Start a node that asks for it, and wait until it answers
+. ./tokens.env
+nohup pondra serve users-lake --addr 127.0.0.1:8086 > users.log 2>&1 &
+echo $! > users.pid
+until curl -sf localhost:8086/stats > /dev/null; do sleep 0.3; done
+```
+
+The admin's connection makes two small tables. `salaries` holds two people's pay, and `notes` a few lines:
+
+```python
+import re
+import pondra
+
+# The admin's connection, with the token from the file
+token = re.search(r"PONDRA_ADMIN_TOKEN=(\S+)", open("tokens.env").read())[1]
+admin = pondra.connect("http://localhost:8086", token=token)
+
+# Salaries, with two people
+admin.sql("CREATE TABLE salaries (id BIGINT, name VARCHAR, pay DOUBLE)")
+admin.sql("INSERT INTO salaries VALUES (1, 'ann', 100.0), (2, 'bob', 120.0)")
+
+# Notes, with one line
+admin.sql("CREATE TABLE notes (id BIGINT, body VARCHAR)")
+admin.sql("INSERT INTO notes VALUES (1, 'first')")
+
+# What is in the salaries table
+admin.sql("SELECT * FROM salaries ORDER BY id").rows()
+```
+
+```text
+[{'id': 1, 'name': 'ann', 'pay': 100.0}, {'id': 2, 'name': 'bob', 'pay': 120.0}]
+```
+
+## A user
+
+A user signs in as itself. A password is kept only as SCRAM's verifier, so the catalog never holds it in clear. A
+password has at least 8 characters, and it can't begin `pt_`, `ps_`, `pn_` or `pb_`, the forms of Pondra's tokens. A
+user has no rights until a grant gives it some, so a new user's reads are refused:
+
+```python
+# Ann signs in with a password of their own
+admin.sql("CREATE USER ann PASSWORD 'correct-horse-battery'")
+ann = pondra.connect(
+    "http://localhost:8086", user="ann", password="correct-horse-battery"
+)
+
+def attempt_as(db, sql):
+    try:
+        # A query runs when its rows are asked for
+        getattr(db.sql(sql), "rows", list)()
+        return "ran"
+    except Exception as e:
+        # The message, without the HTTP status
+        return str(e).split(" (GRANT")[0].split(": ", 1)[1]
+
+# Ann has no grant, so the table reads as if it were not there
+print(attempt_as(ann, "SELECT * FROM salaries"))
+```
+
+```text
+table 'users-lake.public.salaries' not found
+```
+
+A token sent as the password signs in its own user under any name, and it never counts as a wrong guess. Ten wrong
+passwords for a user from one address within a minute lock that address out of that user until the minute ends (`429`). Behind a load balancer, name it in [`PONDRA_TRUSTED_PROXIES`](/pondra/reference/environment/), so that each
+client is counted apart.
+
+A superuser may do everything the admin token does. `CREATE USER … SUPERUSER` makes one, and
+`ALTER USER … NOSUPERUSER` takes the right back. On a node with no tokens, the first user who signs in is a superuser,
+and from then on everyone signs in, and only a superuser makes more. `DROP USER` removes a user, which can't sign in
+after that. Only a superuser, or the admin token, makes users, roles, tokens and grants. If the superuser's password is
+lost, stop the node, and run `pondra sql --lake LAKE "CREATE USER … PASSWORD '…' SUPERUSER"` on its lake.
+
+## A role
+
+A role groups rights. Give the rights to the role, then give the role to the users who need them. A role has no
+password, and a user may hold several roles:
+
+```python
+# Staff is a role: its rights go to each member
+admin.sql("CREATE ROLE staff")
+admin.sql("GRANT staff TO ann")
+```
+
+`GRANT role TO public` gives the role to every user. `DROP ROLE` takes its grants and its members with it, at once on
+every node. A role's [limits](/pondra/guides/quotas/) reach its members, and the tightest wins: a member runs the fewest
+statements at once, each for the shortest time, that the member itself, a role it holds or `public` sets. Nothing a member
+sets lifts a role's.
+
+## Grant and take back
+
+`GRANT` gives one right on one thing. The rights are `SELECT`, `INSERT`, `UPDATE`, `DELETE` and `ALL`, and the things are
+a table or a view. `GRANT … ON SCHEMA s`, or `ON ALL TABLES IN SCHEMA s`, gives the right on every table of a schema, now
+and later. A user may also be given a right to use a [secret](/pondra/guides/secrets/), or to make
+[branches](/pondra/guides/environments/#good-to-know) of a database.
+
+```python
+# Staff may read the notes, and ann is in staff
+admin.sql("GRANT SELECT ON notes TO staff")
+
+# Ann reads the notes through the role
+ann.sql("SELECT id, body FROM notes ORDER BY id").rows()
+```
+
+```text
+[{'id': 1, 'body': 'first'}]
+```
+
+`REVOKE` takes back a grant, as `GRANT` named it. Only the right named goes, and the read that ann holds through
+staff stays:
+
+```python
+# Ann may also add notes, by a grant of their own
+admin.sql("GRANT INSERT ON notes TO ann")
+
+admin.sql("REVOKE INSERT ON notes FROM ann")
+print(attempt_as(ann, "INSERT INTO notes VALUES (2, 'second')"))
+print(attempt_as(ann, "SELECT count(*) AS n FROM notes"))
+```
+
+```text
+permission denied: INSERT on notes
+ran
+```
+
+A procedure runs with the rights of whoever calls it, not of whoever wrote it. So a reader may call a procedure that
+writes, and the write is refused.
+
+### A token for a program
+
+A token signs in as a user at every door, with no password. It is shown once, and the node keeps only its hash. A
+token that ends after a time suits a nightly job:
+
+```python
+# A token for ann that ends in 30 days
+token = admin.sql("CREATE TOKEN nightly FOR USER ann EXPIRES IN '30 days'")["token"]
+
+# A job reads with it, and reads what ann may read
+job = pondra.connect("http://localhost:8086", token=token)
+
+# The rows the job reads
+job.sql("SELECT id, body FROM notes ORDER BY id").rows()
+```
+
+```text
+[{'id': 1, 'body': 'first'}]
+```
+
+```python
+# End the token now, before it expires
+admin.sql("DROP TOKEN nightly FOR USER ann")
+```
+
+```text
+{'token': 'nightly', 'user': 'ann', 'dropped': True}
+```
+
+## Some columns
+
+`GRANT SELECT` names the columns it gives. The others stay hidden from the user, whatever the table holds:
+
+```python
+# Staff may read the id and name of salaries, not the pay
+admin.sql("GRANT SELECT (id, name) ON salaries TO staff")
+
+# Ann reads those two columns
+ann.sql("SELECT id, name FROM salaries ORDER BY id").rows()
+```
+
+```text
+[{'id': 1, 'name': 'ann'}, {'id': 2, 'name': 'bob'}]
+```
+
+A column or a write the user isn't granted is refused, and the message says which. The message names only the columns the
+statement itself names: `*` names none of the hidden ones. A filter on a column the user may not read is refused too,
+because its answer would tell the user what the column holds:
+
+```python
+print(attempt_as(ann, "SELECT * FROM salaries"))
+print(attempt_as(ann, "SELECT name FROM salaries WHERE pay > 110"))
+```
+
+```text
+permission denied: SELECT on salaries
+permission denied: SELECT (pay) on salaries
+```
+
+To give a user some rows only, rather than some columns, see [limit which rows a user sees](/pondra/guides/row-limits/).
+
+## See who has what
+
+`pondra.users` lists the users and roles, with their limits, and `pondra.grants` lists every grant. Only a superuser
+reads them all, and a user sees its own rows.
+
+```python
+# The users and roles, with the role each one is in
+admin.sql("SELECT name, kind, member_of FROM pondra.users ORDER BY name").rows()
+```
+
+```text
+[{'name': 'ann', 'kind': 'user', 'member_of': 'staff'}, {'name': 'staff', 'kind': 'role', 'member_of': None}]
+```
+
+```python
+# Every grant, and the columns each one gives
+admin.sql(
+    "SELECT grantee, privilege, on_name, columns FROM pondra.grants "
+    "ORDER BY grantee, on_name, privilege"
+).rows()
+```
+
+```text
+[{'grantee': 'staff', 'privilege': 'SELECT', 'on_name': 'notes', 'columns': None}, {'grantee': 'staff', 'privilege': 'SELECT', 'on_name': 'salaries', 'columns': 'id, name'}]
+```
+
+Listings show a user what it may read: `information_schema.tables`, `pondra.tables` and the console's Data tree.
+
+## Good to know
+
+- **A view doesn't yet lend its owner's rights.** A user who reads a view needs SELECT on what the view reads.
+- **Once a user who signs in exists, a node with no tokens refuses whoever doesn't sign in, too.**
+- **A stream ends when its right does.** A watch, a live query or a Flight follow ends with the commit of the statement
+  that drops the user, revokes its grant or takes its superuser away, or when its session or token runs out. A Kafka or
+  Postgres connection is asked again at its next fetch or statement, which is refused.
+
+## Related
+
+- [Turn on sign-in and TLS](/pondra/guides/security/): the three tokens, and what each door checks.
+- [Limit what a user may use](/pondra/guides/quotas/): statements at once, time, memory, rows, and writes sent to a branch.
+- [Limit which rows a user sees](/pondra/guides/row-limits/): a grant that holds some rows only.
+- [CREATE USER, ROLE and GRANT](/pondra/sql/grant/): every option, with its syntax.
+- [Try changes on a branch](/pondra/guides/environments/): branches a team makes, and the rights to make them.
+
+```bash
+# Stop the node when you're done
+kill $(cat users.pid)
+```

@@ -1,114 +1,133 @@
 ---
-title: What Pondra survives
-description: What happens to your reads and writes when a node dies, the bucket fails or a disk fills, and what your clients should do.
+title: What it survives
+description: Each failure, what the lake does, and what you do.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 
-This page says what a running lake does when something fails: a node, the bucket, a disk, a client's
-connection. Each failure on it is one the repository's `tools/resilience_check.py` causes on purpose,
-with writers and readers going the whole time. It checks that every acknowledged write is there
-exactly once, on every node, that no read was torn or went back in time, and that writes go on once
-the fault is gone. The times below are from that check on a 4-vCPU test machine with a simulated S3
-bucket, so they show the shape, not what your hardware will do.
+This page says what a running lake does when something fails: a node, the leader, the bucket, a disk, or a client's
+connection. Each failure on it is one the repository's `tools/resilience_check.py` causes on purpose, with writers and
+readers going the whole time. It checks that every acknowledged write is there exactly once, on every node, that no read
+was torn or went back in time, and that writes go on once the fault is gone. The times below are from that check on a
+4-vCPU test machine with a simulated S3 bucket, so they show the shape, not what your hardware will do.
 
-## Give your clients every node
+Through every failure below, no acknowledged write was lost or applied twice, and every node gave the same answers once
+the fault was gone.
 
-A client given one node's address can only wait for that node. Give it all of them, and it carries
-on when one goes away:
+## A node stops
 
-```python norun
-db = pondra.connect([
-    "http://10.0.0.1:8080",
-    "http://10.0.0.2:8080",
-    "http://10.0.0.3:8080",
-])
-```
-
-```js norun
-const db = connect([
-  "http://10.0.0.1:8080",
-  "http://10.0.0.2:8080",
-  "http://10.0.0.3:8080",
-]);
-```
-
-```text
-host=10.0.0.1,10.0.0.2,10.0.0.3 port=5432 dbname=lake user=me     # psql, psycopg, any libpq driver
-bootstrap.servers=10.0.0.1:9092,10.0.0.2:9092,10.0.0.3:9092         # a Kafka producer or consumer
-```
-
-The Python and JavaScript clients send a call to the next node when no node ran it, and also when
-running it twice couldn't apply it twice: a query, an `append`, and a single `INSERT`, `UPDATE`,
-`DELETE` or `MERGE`, which they send with a job. They keep trying for `retry_secs` (60 by default), and a
-write they send again inside that time is applied once: the job id says how long the node must remember it.
-A connection whose node holds its session (a transaction, temporary tables, `SET`, variables) stays
-on that node, and if the node goes, its next call fails with SQLSTATE `08006`: the session is gone,
-and nothing of an open transaction was applied. See [Python](/pondra/reference/python/#connect) and
-[JavaScript](/pondra/reference/javascript/).
-
-## What each failure does
+A follower, or a server, can stop at any time. The other nodes carry on. A node killed while a producer sends to it is
+no problem: the producer retries on another node, and a retried batch (one with a producer name and a `seq`) is
+recognised. [Once, even when you retry](/pondra/concepts/freshness-and-guarantees/#once-even-when-you-retry) says how.
 
 | Failure | Reads | Writes | Measured |
 |---|---|---|---|
 | **A follower killed** | go on, on the other nodes | go on, on the other nodes | writes again 0.3 s after |
+| **A [`pondra serve --lakes`](/pondra/guides/server/) server killed** and started again | wait until it is back, then go on | wait until it is back, then go on | writes again 0.3 s after the restart |
+| **`pondra sql` killed mid-INSERT** | none | none of its rows or all of them, never part | none applied in four kills; the next INSERT 0.1 s later (0.3 s on the bucket) |
+
+The repository's `tools/harness.py crash` kills the process with `kill -9` and injects crashes at chosen points. It found
+no lost and no duplicated rows across the runs, including leader failover and a split brain.
+
+## The leader stops
+
+The leader takes the writes. When it stops, another node takes over. The catalog fences the old leader, so it can't write
+once it is replaced. A new leader recovers before it takes writes: it asks every follower that counted for what it holds
+beyond the bucket, and commits those changes again. A reader node follows the new leader within about a second.
+
+| Failure | Reads | Writes | Measured |
+|---|---|---|---|
 | **The leader killed** | go on | wait until another node leads, then go on | writes again 7.3 s after (the lease, then the new leader opens the catalog) |
 | **The leader killed and started again** | go on | go on; it comes back as a follower | writes again 0.3 s after |
+
+Kill to writes acknowledged again took 10 to 13 seconds on simulated R2 (10.9 s in `durable` mode), and 14 to 16 seconds on
+real R2 with replicated acks. With the nodes on one machine, another node takes over after 4.5 to 5.3 seconds when the
+leader dies.
+
+If everything is stopped, the first node started on the lake leads at once. A lake with nothing running still answers
+`pondra sql`.
+
+Replicated acknowledgements survive any one node dying, the leader included. The [replicated acknowledgement](/pondra/concepts/freshness-and-guarantees/#when-a-write-is-acknowledged)
+is what makes that so.
+
+## The bucket is out of reach
+
+The bucket is the lake's storage, so a failure there stops the commits, not the reads of what the nodes hold.
+
+| Failure | Reads | Writes | Measured |
+|---|---|---|---|
 | **The bucket answers errors** (500, 503, replies lost) | go on | go on, a little slower: every request is retried | 106 acks a second, against 366 with no faults; the longest wait 0.7 s |
 | **The bucket slow** (every request 250 ms slower, some held 20 s) | go on | go on, slower | 3.4 acks a second; the longest wait 15.6 s (a commit waits for its slowest request) |
 | **The bucket down** for longer than a leader's lease | what the nodes hold go on | wait, then go on when it is back | the first ack 0.3 s after the bucket was back from 40 s down |
 | **Only the leader cut off from the bucket** | go on, on the other nodes | another node leads and takes them | another node took writes 25 s after the cut |
+
+A leader that can't reach the bucket can't commit, though its followers may still reach both. After 15 seconds without
+reaching it (slow answers and requests to slow down count as reaching it), it tells its followers, one of them claims the
+next term at once, and meanwhile it turns requests away with HTTP 503 and `Retry-After` (SQLSTATE `57P03`), so a client
+given every node goes to another, and `GET /ready` answers 503, so a load balancer or Kubernetes stops sending it
+requests. A leader alone, with no other node to lead, keeps serving what it can. When it reaches the bucket again it
+follows the new leader.
+
+## A disk is full
+
+A full disk stops writes until there is room. Reads go on from what is already there.
+
+| Failure | Reads | Writes | Measured |
+|---|---|---|---|
 | **The lake's disk full** (a lake on local disk) | go on | wait, then all go in when there is room | 31,352 reads answered while it was full; the first ack 0.8 s after there was room |
 | **The nodes' cache disk full** (a lake on a bucket) | go on | go on | 289 acks a second, the longest wait 0.1 s; a spread query answered as on one node |
-| **A [`pondra serve --lakes`](/pondra/guides/server/) server killed** and started again | wait until it is back, then go on | wait until it is back, then go on | writes again 0.3 s after the restart |
-| **`pondra sql` killed mid-INSERT** | — | none of its rows or all of them, never part | none applied in four kills; the next INSERT 0.1 s later (0.3 s on the bucket) |
 
-Through every one of them, no acknowledged write was lost or applied twice, and every node gave the
-same answers once the fault was gone.
+## What clients see meanwhile
 
-## Each door through a failover
+A client given one node's address can only wait for that node. Give it every node, as [Any node takes any request](/pondra/guides/clusters/#any-node-takes-any-request)
+describes, and it carries on when one goes away.
 
-- **Python and JavaScript clients** given every node: no call failed through a leader killed, a
-  follower killed, and a leader killed and started again. Six Python writers and one JavaScript writer had 25,172 calls acknowledged.
-- **Postgres** (psycopg, a connection string naming every node): it reconnects to a live node at
-  once, but a statement running on the node that died, or sent in the seconds while the next leader
-  takes over, fails (SQLSTATE `58030` or `57P03`), as on any database. Run it again. A write whose
-  answer was lost, a `COMMIT` too, may have been applied: it fails with `40003` instead (so does a script stopped after one of its writes), so look before you run that one again, give such writes a key,
-  or send them through a client that adds a job, whose resend is applied once (`08006`). Three writers had 20,782 INSERTs acknowledged, each there once, and 3,267 refused while a leader was being replaced, in quick retries.
-- **Kafka** (an idempotent producer given every node): every record delivered once, in order,
-  through a leader and a follower killed. A producer that gives up on a batch (its
-  `delivery.timeout.ms` passed) and goes on under a new epoch has each record it was told was
-  delivered written once. 73,650 of 73,650 records delivered; of a producer that gave up on 2,840, the 27,240 it was told were delivered were each there once.
-- **Arrow Flight** (pyarrow, a `DoPut` to `[table, producer, first seq]`): a stream cut off by a
-  node's death is sent again from its first unacknowledged batch to another node, and each batch is
-  written once; no `DoGet` answer was torn; the table's log read as a stream and resumed on another
-  node from the last `{"after": N}` it saw sees every batch once. Six writers had 37,616 batches acknowledged, each there once, 1,052 of them in the 8 seconds the leader was down.
-- **`pondra sql`** on a lake nobody serves, or beside running nodes: killed mid-INSERT, it leaves
-  none of the INSERT's rows or all of them, and the next INSERT goes in at once. Pointed at a bucket
-  that isn't there, it says so (`NoSuchBucket`) instead of waiting.
+The Python and JavaScript clients send a call to the next node when no node ran it, and also when running it twice
+couldn't apply it twice: a query, an `append`, and a single `INSERT`, `UPDATE`, `DELETE` or `MERGE`, which they send with a
+job. They keep trying for `retry_secs` (60 by default). A connection whose node holds its session (a transaction,
+temporary tables, `SET`, variables) stays on that node. If the node goes, its next call fails with SQLSTATE `08006`: the
+session is gone, and nothing of an open transaction was applied. See [Python](/pondra/reference/python/#connect) and
+[JavaScript](/pondra/reference/javascript/).
 
-## A leader cut off from the bucket
-
-A leader that can't reach the bucket can't commit, though its followers may still reach both. After
-15 seconds without reaching it (slow answers and requests to slow down count as reaching it), it
-tells its followers, one of them claims the next term at once, and meanwhile it turns requests away
-with HTTP 503 and `Retry-After` (SQLSTATE `57P03`), so a client given every node goes to another,
-and `GET /ready` answers 503, so a load balancer or Kubernetes stops sending it requests. A
-leader alone, with no other node to lead, keeps serving what it can. When it reaches the bucket
-again it follows the new leader.
+- **Python and JavaScript clients** given every node: no call failed through a leader killed, a follower killed, and a
+  leader killed and started again. Six Python writers and one JavaScript writer had 25,172 calls acknowledged.
+- **Postgres** (psycopg, a connection string naming every node): it reconnects to a live node at once, but a statement
+  running on the node that died, or sent in the seconds while the next leader takes over, fails (SQLSTATE `58030` or
+  `57P03`), as on any database. Run it again. A write whose answer was lost, a `COMMIT` too, may have been applied: it
+  fails with `40003` instead (so does a script stopped after one of its writes). So look before you run that one again,
+  give such writes a key, or send them through a client that adds a job, whose resend is applied once (`08006`). Three
+  writers had 20,782 INSERTs acknowledged, each there once, and 3,267 refused while a leader was being replaced, in quick
+  retries.
+- **Kafka** (an idempotent producer given every node): every record delivered once, in order, through a leader and a
+  follower killed. A producer that gives up on a batch (its `delivery.timeout.ms` passed) and goes on under a new epoch has
+  each record it was told was delivered written once. 73,650 of 73,650 records delivered; of a producer that gave up on
+  2,840, the 27,240 it was told were delivered were each there once.
+- **Arrow Flight** (pyarrow, a `DoPut` to `[table, producer, first seq]`): a stream cut off by a node's death is sent again
+  from its first unacknowledged batch to another node, and each batch is written once; no `DoGet` answer was torn; the
+  table's log read as a stream and resumed on another node from the last `{"after": N}` it saw sees every batch once. Six
+  writers had 37,616 batches acknowledged, each there once, 1,052 of them in the 8 seconds the leader was down.
+- **`pondra sql`** on a lake nobody serves, or beside running nodes: killed mid-INSERT, it leaves none of the INSERT's rows
+  or all of them, and the next INSERT goes in at once. Pointed at a bucket that isn't there, it says so (`NoSuchBucket`)
+  instead of waiting.
 
 <Aside type="caution">
 What these checks don't cover yet, or where Pondra waits instead of failing:
 
-- **Writes wait, without an error,** while the bucket is down or the lake's disk is full, for as long
-  as it lasts. Your client's timeout decides when to give up; a write that timed out may still go in,
-  so send it again with the same `producer` and `seq`, or job.
-- **A failover takes seconds:** the new leader opens the catalog before it takes writes (about 4 s
-  on the simulated bucket, longer on a slow one).
-- **A request the bucket holds holds the commits behind it,** until it is answered or times out:
-  with 2% of requests held for 20 s, writes went on at a few a second.
-- Every run on a pull request is on one machine with a simulated bucket. The bucket's failures run
-  against a real R2 bucket every night (`resilience_check.py --real`). A 4.8-hour soak on R2 stopped
-  and killed eight nodes, and every batch landed once. A full 24-hour soak and runs on several
-  machines are next.
+- **Writes wait, without an error,** while the bucket is down or the lake's disk is full, for as long as it lasts. Your
+  client's timeout decides when to give up. A write that timed out may still go in, so send it again with the same
+  `producer` and `seq`, or job.
+- **A failover takes seconds:** the new leader opens the catalog before it takes writes (about 4 s on the simulated bucket,
+  longer on a slow one).
+- **A request the bucket holds holds the commits behind it,** until it is answered or times out: with 2% of requests held
+  for 20 s, writes went on at a few a second.
+- Every run on a pull request is on one machine with a simulated bucket. The bucket's failures run against a real R2 bucket
+  every night (`resilience_check.py --real`). A 4.8-hour soak on R2 stopped and killed eight nodes, and every batch landed
+  once. A full 24-hour soak and runs on several machines are next.
 </Aside>
+
+## Related
+
+- [What you can count on](/pondra/concepts/freshness-and-guarantees/): when a write is acknowledged, and who sees it.
+- [Add nodes: a cluster](/pondra/guides/clusters/): running several nodes on one bucket, and what a leader does.
+- Design notes: [ADR-009](https://github.com/alimardon123/pondra/blob/main/docs/adr-009-native-first.md) has the replicated
+  acknowledgement and its safety rules.

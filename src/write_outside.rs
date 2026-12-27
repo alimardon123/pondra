@@ -231,7 +231,7 @@ impl Fit {
     pub(crate) fn fit(&self, b: RecordBatch) -> Result<RecordBatch> {
         let cast = |c: &datafusion::arrow::array::ArrayRef, t: &DataType| match &self.zone {
             Some(z) => crate::rules::fit::strict(&crate::zones::given_in(c, z, t)?, t),
-            None => crate::rules::fit::strict(c, t),
+            None => crate::rules::fit::strict(&crate::zones::in_utc(c, t)?, t),
         };
         let cols = b.columns().iter().zip(&self.cast).zip(self.target.fields()).map(|((c, t), f)| Ok(crate::answer::relabeled(&cast(c, t)?, f.data_type())?)).collect::<Result<Vec<_>>>()?;
         if let Some(name) = cols.iter().zip(&self.not_null).find_map(|(c, n)| n.as_ref().filter(|_| c.null_count() > 0)) {

@@ -185,3 +185,21 @@ SELECT (99999999999999999999999999999999999998 + 1)::text
 
 statement ok
 DROP TABLE od
+
+# A DECIMAL's sum of 38 digits is refused past them, so it isn't put before a join that would bring it back within them
+statement ok
+CREATE TABLE of38 (k INT, v DECIMAL(38, 18))
+
+statement ok
+INSERT INTO of38 VALUES (1, 60000000000000000000), (1, 60000000000000000000), (2, -60000000000000000000), (2, -50000000000000000000), (3, 90000000000000000000), (3, 90000000000000000000)
+
+statement ok
+CREATE TABLE of38_names (k INT, n TEXT, m TEXT)
+
+statement ok
+INSERT INTO of38_names VALUES (1, 'z', 'q'), (2, 'z', 'q')
+
+query TTR
+SELECT n, m, sum(v) FROM of38 JOIN of38_names ON of38.k = of38_names.k GROUP BY n, m
+----
+z q 10000000000000000000

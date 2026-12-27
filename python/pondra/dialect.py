@@ -151,10 +151,11 @@ class _Parts:
         """Pondra's table options, read back from SHOW CREATE TABLE (what WITH (…) wrote)."""
         return _options_of(connection, self.identifier_preparer, table_name, schema)
 
-    def _get_columns_info(self, rows, domains, enums, schema):
+    def _get_columns_info(self, rows, *types_and_schema):
         """An identity column's options come as JSON text over HTTP and in process, where no driver decodes it.
-        The port types them json, so psycopg hands over a dict already; SQLAlchemy and Alembic read a dict."""
-        return super()._get_columns_info([_identity_as_dict(row) for row in rows], domains, enums, schema)
+        The port types them json, so psycopg hands over a dict already; SQLAlchemy and Alembic read a dict.
+        (What follows the rows is SQLAlchemy's own to hand on: 2.0 sends the domains and the enums, 2.1 one loader of both.)"""
+        return super()._get_columns_info([_identity_as_dict(row) for row in rows], *types_and_schema)
 
 
 class PondraDialect(_Parts, PGDialect):

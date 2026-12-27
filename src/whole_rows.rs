@@ -66,38 +66,80 @@ struct Scope {
 #[derive(Default)]
 struct Gather {
     scopes: Vec<Scope>,
-    /// The CTEs of the queries around the one entered, and whether any of them is RECURSIVE.
-    ctes: Vec<ast::Cte>,
+    /// The CTEs the query entered may read, each with where its query stands in the statement, and whether any of them is RECURSIVE.
+    ctes: Vec<(usize, ast::Cte)>,
     recursive: bool,
-    /// Each open query's CTE count and RECURSIVE flag before it: what leaving it puts back.
-    open: Vec<(usize, bool)>,
+    /// Each open query's CTE count and RECURSIVE flag before it, and the CTEs it can't read: what leaving it puts back.
+    open: Vec<(usize, bool, Vec<(usize, ast::Cte)>)>,
 }
 
 impl ast::Visitor for Gather {
     type Break = ();
 
     fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<()> {
-        self.open.push((self.ctes.len(), self.recursive));
+        let at = |q: &ast::Query| std::ptr::from_ref(q) as usize;
+        // (a CTE's own query reads the CTEs before it: one that read itself could never be planned, so its items had no columns)
+        let own = self.ctes.iter().position(|(i, _)| *i == at(q)).filter(|_| !self.recursive);
+        let hidden = own.map_or_else(Vec::new, |i| self.ctes.split_off(i));
+        self.open.push((self.ctes.len(), self.recursive, hidden));
         if let Some(with) = &q.with {
-            self.ctes.extend(with.cte_tables.iter().cloned());
+            self.ctes.extend(with.cte_tables.iter().map(|c| (at(&c.query), c.clone())));
             self.recursive |= with.recursive;
         }
-        let with = (!self.ctes.is_empty()).then(|| ast::With { with_token: AttachedToken::empty(), recursive: self.recursive, cte_tables: self.ctes.clone() });
-        self.scopes.push(scope_of(&q.body, with));
+        self.scopes.push(scope_of(&q.body, &|factor| self.read_by(factor)));
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
-        if let Some((n, recursive)) = self.open.pop() {
+        if let Some((n, recursive, hidden)) = self.open.pop() {
             self.ctes.truncate(n);
+            self.ctes.extend(hidden);
             self.recursive = recursive;
         }
         ControlFlow::Continue(())
     }
 }
 
-/// The scope of a query whose body is `body`, under `with` (the CTEs its items are read in).
-fn scope_of(body: &ast::SetExpr, with: Option<ast::With>) -> Scope {
+impl Gather {
+    /// The WITH that `factor` is read in: the CTEs it names, and those that these name. (One it doesn't name may hold a name still to
+    /// be written, a RECURSIVE one the very query that `factor` is in, and could not be planned.)
+    fn read_by(&self, factor: &ast::TableFactor) -> Option<ast::With> {
+        if self.ctes.is_empty() {
+            return None;
+        }
+        fn names<N: ast::Visit>(node: &N) -> Vec<String> {
+            let mut names = vec![];
+            let _ = crate::walk::visit_relations(node, |name| {
+                names.extend(crate::star_names::parts(name).filter(|parts| parts.len() == 1).into_iter().flatten());
+                ControlFlow::<()>::Continue(())
+            });
+            names
+        }
+        let mut read: Vec<Option<ast::Cte>> = vec![None; self.ctes.len()];
+        let mut open: Vec<(String, usize)> = names(factor).into_iter().map(|name| (name, self.ctes.len())).collect();
+        while let Some((name, before)) = open.pop() {
+            let Some(i) = self.ctes[..before].iter().rposition(|(_, c)| text::ident(&c.alias.name) == name) else { continue };
+            if read[i].is_none() {
+                let mut c = self.ctes[i].1.clone();
+                // (the first rows of one that reads itself name its columns; the others may hold a name still to be written)
+                if self.recursive && names(&c.query).contains(&name) {
+                    if let ast::SetExpr::SetOperation { left, .. } = c.query.body.as_ref() {
+                        let first = left.clone();
+                        c.query.body = first;
+                    }
+                }
+                let before = if self.recursive { self.ctes.len() } else { i };
+                open.extend(names(&c.query).into_iter().map(|name| (name, before)));
+                read[i] = Some(c);
+            }
+        }
+        let cte_tables: Vec<ast::Cte> = read.into_iter().flatten().collect();
+        (!cte_tables.is_empty()).then(|| ast::With { with_token: AttachedToken::empty(), recursive: self.recursive, cte_tables })
+    }
+}
+
+/// The scope of a query whose body is `body`; `with` tells the WITH that an item is read in.
+fn scope_of(body: &ast::SetExpr, with: &dyn Fn(&ast::TableFactor) -> Option<ast::With>) -> Scope {
     let mut from = vec![];
     let mut scope = Scope::default();
     selects(body, &mut from, &mut scope.aliases);
@@ -106,7 +148,7 @@ fn scope_of(body: &ast::SetExpr, with: Option<ast::With>) -> Scope {
             ast::TableFactor::Table { name, alias: None, .. } => crate::star_names::parts(name),
             _ => None,
         };
-        match (item_name(&factor), probe_of(with.clone(), factor)) {
+        match (item_name(&factor), probe_of(with(&factor), factor)) {
             (Some(name), Some(probe)) => scope.items.push(Item { whole: whole.unwrap_or_else(|| vec![name.clone()]), name, padded, probe, columns: None }),
             _ => scope.opaque = true,
         }
@@ -192,9 +234,16 @@ fn probe_of(with: Option<ast::With>, factor: ast::TableFactor) -> Option<ast::Qu
     Some(*q)
 }
 
-/// The columns the planner gives `probe`'s rows (None for none, or a probe it refuses: an item that reads an outer row).
+/// The columns the planner gives `probe`'s rows (None for none, or a probe it refuses: an item that reads an outer row, or one with
+/// a name in it that a further round writes).
 async fn columns_of(state: &SessionState, probe: ast::Query) -> Option<Vec<String>> {
-    let plan = state.statement_to_plan(DfStatement::Statement(Box::new(ast::Statement::Query(Box::new(probe))))).await.ok()?;
+    let sql = text::print(&probe);
+    let plan = match state.statement_to_plan(DfStatement::Statement(Box::new(ast::Statement::Query(Box::new(probe))))).await {
+        Ok(plan) => plan,
+        Err(e) if refused(&e.to_string()) => return None,
+        // (what a statement's other refusals are answered by: a VALUES of two types, two columns of one name)
+        Err(_) => crate::engine::probed(state, &sql).await.ok()?,
+    };
     let names: Vec<String> = plan.schema().fields().iter().map(|f| f.name().to_string()).collect();
     (!names.is_empty()).then_some(names)
 }
@@ -208,42 +257,19 @@ async fn written_in(state: &SessionState, stmt: &mut DfStatement, said: &str) ->
     if matches!(tree, ast::Statement::Update(_) | ast::Statement::Delete(_) | ast::Statement::Merge(_)) {
         return false;
     }
-    // (a WITH's CTEs are written first, in turn: a probe of a name reads the CTEs before it as they are written)
+    // (a name of a CTE whose own query names a row is written once that query is: each round writes what the one before let be read)
     let mut changed = false;
-    if let ast::Statement::Query(q) = tree {
-        changed = ctes_in_turn(state, q, said).await;
-    }
-    written_once(state, tree, said).await || changed
-}
-
-/// The CTEs of `q`'s WITH written in the order it gives them: each one's query as a statement of its own, under the CTEs before
-/// it. A RECURSIVE WITH, and a CTE with a WITH of its own, are left to the pass over the whole statement. Whether any was written.
-async fn ctes_in_turn(state: &SessionState, q: &mut ast::Query, said: &str) -> bool {
-    let Some(mut with) = q.with.take() else { return false };
-    let mut changed = false;
-    if !with.recursive {
-        for i in 0..with.cte_tables.len() {
-            let mut own = (*with.cte_tables[i].query).clone();
-            if own.with.is_some() {
-                continue;
-            }
-            own.with = (i > 0).then(|| ast::With { with_token: AttachedToken::empty(), recursive: false, cte_tables: with.cte_tables[..i].to_vec() });
-            let mut stmt = ast::Statement::Query(Box::new(own));
-            if written_once(state, &mut stmt, said).await {
-                if let ast::Statement::Query(mut done) = stmt {
-                    done.with = None;
-                    with.cte_tables[i].query = done;
-                    changed = true;
-                }
-            }
+    for _ in 0..16 {
+        if !written_once(state, tree, said).await {
+            break;
         }
+        changed = true;
     }
-    q.with = Some(with);
     changed
 }
 
-/// `written_in` for one statement, its CTEs as they are: each name of a FROM item that `said` refuses is written as its row, the
-/// planner's columns of the items deciding it. Whether any name was written.
+/// One round of `written_in`: each name of a FROM item that `said` refuses is written as its row, the planner's columns of the
+/// items deciding it. Whether any name was written.
 async fn written_once(state: &SessionState, tree: &mut ast::Statement, said: &str) -> bool {
     let mut gather = Gather::default();
     let _ = crate::walk::visit(&*tree, &mut gather);
@@ -475,6 +501,12 @@ mod tests {
         ("SELECT a.k, count(b.*) AS one, count(sales.b.*) AS two, count(*) FROM a LEFT JOIN sales.b ON a.k = b.k GROUP BY a.k", &["1|0|0|1", "2|1|1|1", "3|0|0|1"]),
         ("SELECT count(b.*) AS one, count(DISTINCT sales.b.*) AS two FROM a LEFT JOIN sales.b ON a.k = b.k", &["1|1"]),
         ("SELECT count(b), count(b.*) FROM sales.b FULL JOIN a ON a.k = b.k", &["1|1"]),
+        // (in a WITH RECURSIVE, whose own rows are rows too, and beside what the planner answers only when asked again)
+        ("WITH RECURSIVE r AS (SELECT count(b.*) AS n, 1 AS d FROM a LEFT JOIN b ON a.k = b.k UNION ALL SELECT n, d + 1 FROM r WHERE d < 3 AND r IS NOT NULL) SELECT count(r), sum(n) FROM r", &["3|6"]),
+        ("WITH RECURSIVE r(n, d) AS (SELECT 1 AS a, 1 AS b UNION SELECT n, d + 1 FROM r WHERE d < 3 AND NOT (r IS NULL)) SELECT count(*), sum(n) FROM r", &["3|3"]),
+        ("WITH y AS (SELECT count(a) AS n FROM a), x AS (SELECT n, 1 AS n2 FROM y) SELECT count(x), count(b) FROM x, b", &["3|3"]),
+        ("SELECT count(q), count(*) FROM (VALUES (DATE '2024-01-01', 1), ('2024-02-01', 2)) q(d, n)", &["2|2"]),
+        ("SELECT count(q) FROM (SELECT 1 AS a, 1 AS b UNION ALL SELECT 1 AS a, 1 AS b) q(x, y)", &["2"]),
     ];
 
     /// The rows of one statement as the engine plans it, each row's cells joined by `|`, sorted.

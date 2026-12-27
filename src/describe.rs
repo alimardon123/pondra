@@ -220,7 +220,10 @@ async fn fresh(l: &Lake, o: &Object, scope: &crate::rights::Scope) -> Result<Opt
                 Some(v) => v,
                 None => match l.cat.get::<crate::views::View>(&crate::views::view_key(&crate::once::open(&local))).await? {
                     Some(v) => v,
-                    None => return Ok(None),
+                    None => return Ok(crate::views::FEEDS.get(&l.cat, &local).await?.map(|f| match f.suspended {
+                        true => "suspended: its topic isn't read until ALTER MATERIALIZED VIEW … RESUME".into(),
+                        false => "current: its topic's records, as they arrive".into(),
+                    })),
                 },
             };
             let how = match &view.rerun {

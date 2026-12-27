@@ -1,0 +1,255 @@
+---
+title: See why a query is slow
+description: Read the plan, find the step that costs, and fix it.
+setup: |
+  DROP TABLE IF EXISTS shipments;
+  DROP TABLE IF EXISTS depots;
+  CREATE TABLE shipments (id BIGINT, depot VARCHAR, weight_kg DOUBLE, shipped TIMESTAMP);
+  INSERT INTO shipments VALUES
+    (1, 'tashkent', 12.5, TIMESTAMP '2026-09-27 09:00:00'),
+    (2, 'paris', 3.0, TIMESTAMP '2026-09-27 10:30:00'),
+    (3, 'tashkent', 8.0, TIMESTAMP '2026-09-28 08:15:00'),
+    (4, 'rome', 20.0, TIMESTAMP '2026-09-28 12:00:00');
+  CREATE TABLE depots (id VARCHAR PRIMARY KEY, name VARCHAR, country VARCHAR);
+  INSERT INTO depots VALUES ('tashkent', 'Tashkent depot', 'UZ'), ('paris', 'Paris depot', 'FR'), ('rome', 'Rome depot', 'IT')
+after:
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+A slow query takes time in one of its steps. The plan shows every step, the rows the planner expected from it and
+the rows it really gave. Use this page when a query is slow, to find the step that costs, and then to change the
+query or the table that it reads.
+
+| You want | Use |
+|---|---|
+| the steps a query takes, before it runs | [Read a plan](#read-a-plan) |
+| the steps, with the rows and the time each one really took | [Run it and compare](#run-it-and-compare) |
+| a query that reads too many files | [Too many files read](#too-many-files-read) |
+| a join whose steps the planner guessed wrong | [A join in the wrong order](#a-join-in-the-wrong-order) |
+| a query that runs out of memory | [Out of memory](#out-of-memory) |
+| the plan of a slow query that already ran | [Find a slow query after it ran](#find-a-slow-query-after-it-ran) |
+
+The examples start from a shipper's parcels, and the depots they leave from:
+
+```sql
+-- Every shipment, in id order
+SELECT * FROM shipments ORDER BY id;
+```
+
+```text
++----+----------+-----------+---------------------+
+| id | depot    | weight_kg | shipped             |
++----+----------+-----------+---------------------+
+| 1  | tashkent | 12.5      | 2026-09-27T09:00:00 |
+| 2  | paris    | 3.0       | 2026-09-27T10:30:00 |
+| 3  | tashkent | 8.0       | 2026-09-28T08:15:00 |
+| 4  | rome     | 20.0      | 2026-09-28T12:00:00 |
++----+----------+-----------+---------------------+
+```
+
+```sql
+-- Every depot, by id
+SELECT * FROM depots ORDER BY id;
+```
+
+```text
++----------+----------------+---------+
+| id       | name           | country |
++----------+----------------+---------+
+| paris    | Paris depot    | FR      |
+| rome     | Rome depot     | IT      |
+| tashkent | Tashkent depot | UZ      |
++----------+----------------+---------+
+```
+
+<Connect />
+
+## Read a plan
+
+`EXPLAIN` shows the steps a query takes, and runs none of them. The logical plan is what the query means. The
+physical plan is what the engine runs. Read each part from the top down: a step takes the rows of the indented
+step under it, and the bottom step reads the table. `expected_rows` is the count the planner guessed for a step.
+
+```sql
+-- The steps of the shipments heavier than five kilos
+EXPLAIN
+SELECT id, depot
+FROM shipments
+WHERE weight_kg > 5
+ORDER BY id;
+```
+
+```text
++---------------+------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                             |
++---------------+------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Sort: shipments.id ASC NULLS LAST                                                                                |
+|               |   Projection: shipments.id, shipments.depot                                                                      |
+|               |     Filter: shipments.weight_kg > Float64(5)                                                                     |
+|               |       TableScan: shipments projection=[id, depot, weight_kg], partial_filters=[shipments.weight_kg > Float64(5)] |
+| physical_plan | LeanExec: expected_rows=4                                                                                        |
+|               |   SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false], expected_rows=4                           |
+|               |     FilterExec: weight_kg@2 > 5, projection=[id@0, depot@1], expected_rows=4                                     |
+|               |       DataSourceExec: partitions=1, partition_sizes=[1], expected_rows=4                                         |
+|               |                                                                                                                  |
++---------------+------------------------------------------------------------------------------------------------------------------+
+```
+
+## Run it and compare
+
+`EXPLAIN ANALYZE` runs the query, and adds to each step the rows it really gave, `output_rows`, and the time it took.
+Set those beside `expected_rows`. A step whose two counts are far apart is where the planner guessed wrong about the
+data. On a lake in a bucket, the `Bucket requests` row counts the requests the query made, and `Bytes read` says where
+its bytes came from. On a cluster, the query runs across the nodes too. Its first row, `Plan with Metrics`, is what the node did with the
+others' results, and each step then has a row for each member (`step 0, member 1`). Those rows say what each exchange
+brought from each member (`rows_from_2`, `bytes_from_2`), and how long it waited for them (`wait_from_2`).
+
+```sql
+-- The same query, run, with the rows and the time of each step
+EXPLAIN ANALYZE
+SELECT id, depot
+FROM shipments
+WHERE weight_kg > 5
+ORDER BY id;
+```
+
+```text
++-------------------+--------------------------------------------------------------------+
+| plan_type         | plan                                                               |
++-------------------+--------------------------------------------------------------------+
+| Plan with Metrics | LeanExec: expected_rows=4, metrics=[]                              |
+|                   |   SortExec: expr=[id@0 ASC NULLS LAST], …, metrics=[…]             |
+|                   |     FilterExec: weight_kg@2 > 5, …, metrics=[…]                    |
+|                   |       DataSourceExec: …, metrics=[]                                |
+| Bucket requests   | 0 (reads=0, lists=0, writes=0, deletes=0)                          |
++-------------------+--------------------------------------------------------------------+
+```
+
+The times and counts of `metrics` change from one run to the next, so they are shown here as `…`. The
+[EXPLAIN](/pondra/sql/explain/) page has every form of the command, and `EXPLAIN ANALYZE` of a write is refused.
+
+## Too many files read
+
+A query over a big table reads the files that hold its rows, and a query that reads every file of the table is
+slow. Two clauses of the table make it read fewer: `PARTITION BY`, for a filter on a time, and `CLUSTER BY`, for a filter on another
+column. [Speed up reads with partitions and clustering](/pondra/guides/layout/) shows both, and when they pay:
+
+```sql
+-- Shipments, with one partition for each day they left
+CREATE TABLE shipments_by_day (
+  id        BIGINT,
+  depot     VARCHAR,
+  weight_kg DOUBLE,
+  shipped   TIMESTAMP
+)
+PARTITION BY day(shipped);
+```
+
+```text
+{"table":"shipments_by_day","publish":[]}
+```
+
+On a lake in a bucket, the `Bucket requests` row of `EXPLAIN ANALYZE` counts what the query asked of the bucket, so a
+query that reads fewer files shows fewer requests.
+
+## A join in the wrong order
+
+The planner picks which side of a join it reads first, from its guess of how many rows each side keeps. When the guess
+is far off, the join can start from the big side. `EXPLAIN ANALYZE` shows it: the join's `expected_rows` is far from
+its `output_rows`. One cause is two filters that go together, such as every Paris depot being in France. The planner
+counts each filter on its own, so it guesses the rows of both together wrongly. The node can learn these counts from the queries it runs,
+and plan with them when `PONDRA_LEARN=on` is set.
+
+The node keeps what it learned in `pondra.learned`: each filter that kept far more or fewer rows than expected, with
+the expected and the actual count, and how many runs saw it. A fresh lake has learned nothing yet:
+
+```sql
+-- What the node has learned about its filters
+SELECT object, about, expected, actual, runs
+FROM pondra.learned;
+```
+
+```text
++--------+-------+----------+--------+------+
+| object | about | expected | actual | runs |
++--------+-------+----------+--------+------+
++--------+-------+----------+--------+------+
+```
+
+Planning with them is off by default: on TPC-H and TPC-DS it made no query faster. When it is on, a query is planned without
+them once in a while and timed, and they are set aside for it if it ran slower with them twice in a row. A query of 100 ms or more is the one that
+learns, and [the settings](/pondra/reference/environment/) say what `PONDRA_LEARN_MS` changes.
+
+## Out of memory
+
+A sort, a join or an aggregation that needs more memory than the node may use spills to the temporary directory, and
+runs slower for it. `--memory-gb` sets the memory that queries and caches share. It is 72% of the machine's memory by
+default, and a query takes memory from the caches first. The plan's `spill_count` and `spilled_bytes` count what
+spilled. An answer bigger than the memory is refused with `53200`: ask for fewer rows, or write them out with
+`COPY (…) TO`.
+
+A window over a whole partition, such as `avg(x) OVER (PARTITION BY k)` or `count(*) OVER ()`, holds no rows at all. It
+is answered as a `GROUP BY`, joined back to the table, which is read again. The [command line](/pondra/reference/cli/)
+has the flag, and [the errors](/pondra/reference/errors/) list the codes.
+
+## Find a slow query after it ran
+
+A statement slower than `PONDRA_SLOW_MS` (1000 ms by default) keeps its plan in `pondra.history`, with each step's
+expected and actual rows and its time. The node also writes a line to its log. To see one, here is a function that
+takes over a second, as a slow step in a real query would:
+
+```sql
+-- A Python function that naps for 1.2 seconds
+CREATE FUNCTION nap(x BIGINT) RETURNS BIGINT LANGUAGE python AS $$
+import time
+time.sleep(1.2)
+return x
+$$;
+```
+
+```text
+{"function":"nap"}
+```
+
+```python
+import time
+
+import pondra
+
+db = pondra.connect("http://localhost:8080")
+
+# Run the slow function, then give the history a moment
+db.sql("SELECT nap(1) AS x").rows()
+time.sleep(2)
+
+# The plan of the latest slow statement, one line for each step
+for row in db.sql(
+    "SELECT plan FROM pondra.history WHERE ms >= 1000 ORDER BY at DESC LIMIT 1"
+).rows():
+    print(row["plan"])
+```
+
+```text
+ProjectionExec: expr=[__async_fn_0@0 as x], metrics=[…]
+  AsyncFuncExec: async_expr=[async_expr(name=__async_fn_0, expr=nap(1))], metrics=[…]
+    PlaceholderRowExec: expected_rows=1, metrics=[]
+```
+
+[Watch a node](/pondra/guides/observability/) has every column of `pondra.history`, and the counters a node reports.
+
+## Good to know
+
+- `EXPLAIN` runs nothing, and `EXPLAIN ANALYZE` runs its query, so it costs what the query costs.
+- A write can't be analyzed: `EXPLAIN ANALYZE INSERT` is refused with `DML not supported`, and nothing is written.
+- Spark's `EXPLAIN EXTENDED`, `EXPLAIN CODEGEN` and `EXPLAIN COST` are refused with `0A000`. Write `EXPLAIN VERBOSE` instead,
+  or `EXPLAIN ANALYZE` for the numbers.
+- `EXPLAIN CREATE MATERIALIZED VIEW` shows how a view would be kept, before you make it.
+
+## Related
+
+- [Query tables](/pondra/guides/query/): asking in SQL, and getting the rows back.
+- [EXPLAIN](/pondra/sql/explain/): every form of the command, with `FORMAT` and `VERBOSE`.
+- [Watch a node](/pondra/guides/observability/): every statement's row in `pondra.history`, and the metrics a node reports.
+- [Big queries use every node](/pondra/guides/clusters/#when-a-query-uses-them-all): how a query is spread over a cluster.

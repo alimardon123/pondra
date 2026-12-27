@@ -709,7 +709,7 @@ impl Page {
         };
         let q = query_map(query);
         let p = match (q.get("producer").cloned().unwrap_or_default(), number::<u64>(&q, "seq"), number::<u64>(&q, "prev")) {
-            (producer, Ok(seq), Ok(prev)) => crate::writer::AppendParams { producer, seq: seq.unwrap_or(0), prev },
+            (producer, Ok(seq), Ok(prev)) => crate::writer::AppendParams { producer, seq: seq.unwrap_or(0), prev, ignore_unknown: q.get("ignore_unknown").is_some_and(|v| v == "true") },
             (_, Err(e), _) | (_, _, Err(e)) => return refused(400, e),
         };
         let arrow = request_header(headers, "content-type").is_some_and(|kind| kind.starts_with("application/vnd.apache.arrow"));
@@ -917,7 +917,7 @@ impl Page {
         let done = Box::pin(async move {
             match method {
                 "PUT" => crate::files::put(lake, name, if_match, body, &lake_principal()).await,
-                "GET" => crate::files::get(lake, name, &q).await,
+                "GET" => crate::files::get(lake, name, &q, &lake_principal().scope).await, // (the page's own admin token: its scope is whole)
                 "POST" => crate::files::restore(lake, name, &q, &lake_principal()).await,
                 _ => crate::files::remove(lake, name, &lake_principal().name).await, // (DELETE)
             }
@@ -1095,7 +1095,7 @@ impl Page {
     /// imported all the same.
     async fn restored(&mut self, at: &object_store::path::Path, name: &str, kept: &Schema, plain: bool) -> anyhow::Result<()> {
         let counted: BTreeMap<String, counters::Counter> = match kept.metadata().get(COUNTERS_KEY) {
-            Some(json) => serde_json::from_str(json).with_context(|| format!("its {COUNTERS_KEY} note is not a table's counters"))?,
+            Some(json) => crate::from_json::read(json).with_context(|| format!("its {COUNTERS_KEY} note is not a table's counters"))?,
             None => BTreeMap::new(),
         };
         for field in kept.fields() {
@@ -1557,8 +1557,16 @@ fn page_names(named: Vec<(Home, String)>) -> anyhow::Result<BTreeSet<String>> {
 /// Whether a query writes: its body is a write (`text::write_of`, a `WITH … INSERT` among them), or it is a `SELECT … INTO`
 /// that makes a table, or one of its CTEs writes so.
 fn writes(q: &Query) -> bool {
+    fn makes(body: &SetExpr) -> bool {
+        match body {
+            SetExpr::Select(s) => s.into.is_some(),
+            SetExpr::Query(q) => makes(&q.body),
+            SetExpr::SetOperation { left, .. } => makes(left), // (`path::first_select`'s)
+            _ => false,
+        }
+    }
     crate::text::write_of(q).is_some()
-        || matches!(&*q.body, SetExpr::Select(s) if s.into.is_some())
+        || makes(&q.body)
         || q.with.as_ref().is_some_and(|w| w.cte_tables.iter().any(|c| writes(&c.query)))
 }
 

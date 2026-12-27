@@ -5,7 +5,7 @@ import { sqlWords } from './src/sql-words.mjs';
 
 const NAMES = {
   sql: 'SQL', python: 'Python', py: 'Python', js: 'JavaScript', javascript: 'JavaScript', bash: 'CLI', sh: 'CLI',
-  powershell: 'PowerShell', yaml: 'YAML', json: 'JSON', toml: 'TOML', properties: 'Properties', rust: 'Rust', markdown: 'Markdown',
+  powershell: 'PowerShell', yaml: 'YAML', c: 'C', json: 'JSON', toml: 'TOML', properties: 'Properties', rust: 'Rust', markdown: 'Markdown',
 };
 
 /** What a block is to its reader: a Python block that drives Spark is PySpark, a command that is curl is HTTP. */

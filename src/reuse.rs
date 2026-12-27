@@ -25,11 +25,13 @@
 //! hold copies too, each node its own share, every node alike (`Reuse`).
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, Statistics};
 use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, SpillFile, TaskContext};
+use datafusion::physical_expr::expressions::LikeExpr;
+use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
@@ -90,7 +92,7 @@ impl PhysicalOptimizerRule for Reuse {
         let spread = crate::optimize::spread(&plan);
         let (whole, apart) = (plan.clone(), std::cell::OnceCell::new()); // (worked out only for a copy that may hold across)
         let apart = |p: &Arc<dyn ExecutionPlan>, ids: &Ids| ids.of(p).is_none_or(|k| apart.get_or_init(|| self::apart(&whole, ids)).contains(&k));
-        hold(plan, spread || config.optimizer.enable_join_dynamic_filter_pushdown, &|p, ids| !spread || crate::spmd::stays(p) || (crate::spmd::holds(p) && !apart(p, ids)))
+        hold(plan, config, spread, &|p, ids| !spread || crate::spmd::stays(p) || (crate::spmd::holds(p) && !apart(p, ids)))
     }
 
     fn name(&self) -> &str {
@@ -103,8 +105,8 @@ impl PhysicalOptimizerRule for Reuse {
 }
 
 /// `plan` with each subplan that appears more than once alike, and `may` be, held for all its uses (`ReuseExec`), once
-/// it does real work (`worth`); with `keyed`, a use a join filters as the query runs keeps its own copy.
-fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn ExecutionPlan>, &Ids) -> bool) -> Result<Arc<dyn ExecutionPlan>> {
+/// it does real work (`worth`); where joins filter as the query runs, a use one filters keeps its own copy (`keyed`).
+fn hold(plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions, spread: bool, may: &dyn Fn(&Arc<dyn ExecutionPlan>, &Ids) -> bool) -> Result<Arc<dyn ExecutionPlan>> {
     // (most plans read no table twice alike: they pay for a look at their scans' shapes alone, the node's name and its
     // columns' names and types, and `key` only for the scans whose shape another scan shares; `key` sees no more than that)
     let all = leaves(&plan);
@@ -153,8 +155,12 @@ fn hold(plan: Arc<dyn ExecutionPlan>, keyed_on: bool, may: &dyn Fn(&Arc<dyn Exec
         })
         .data()?;
     // A use a join above filters as the query runs keeps its own copy (`keyed`).
-    let plan = match keyed_on {
-        true => crate::optimize::execs_up(plan, &mut |p| keyed(p)).data()?,
+    let plan = match spread || config.optimizer.enable_join_dynamic_filter_pushdown {
+        true => {
+            // (a spread query's scans take a join's keys only as each step runs: none of its copies is of these)
+            let few = if spread { HashSet::new() } else { few(&plan, config)? };
+            crate::optimize::execs_up(plan, &mut |p| keyed(p, &few)).data()?
+        }
         false => plan,
     };
     // A copy held where it is used just once (its other uses were inside a wider one, or kept their own) runs as it did.
@@ -419,12 +425,10 @@ fn read(p: &Arc<dyn ExecutionPlan>) -> Option<usize> {
 
 /// The tables `p` reads: its scans, or a spread query's tables shared out or read whole (`read`).
 fn tables(p: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
-    match p.children() {
-        _ if matches!(p.name(), "ShareExec" | "WholeExec") => vec![p.clone()],
-        kids if kids.is_empty() => vec![p.clone()],
-        kids => kids.into_iter().flat_map(tables).collect(),
-    }
+    if is_table(p) { vec![p.clone()] } else { p.children().into_iter().flat_map(tables).collect() }
 }
+
+fn is_table(p: &Arc<dyn ExecutionPlan>) -> bool { p.children().is_empty() || matches!(p.name(), "ShareExec" | "WholeExec") }
 
 /// Does `p` call what may answer otherwise at each run (11-09 audit H3): a function its signature says is volatile
 /// (`random()`, `uuidv7()`, `clock_timestamp()`, an extension's or a user's), an aggregate one, or an async one (a
@@ -470,36 +474,101 @@ fn leaves(p: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
 /// `p`, a hash join, with the use its probe side reaches unwrapped when the join filters it as the query runs: its build
 /// side's keys come down to the use's grouping and drop the rows of the groups they can't match (`keys_below`), so that
 /// use groups only what it needs. Held, the copy would group every row once for all its uses: TPC-DS q23's
-/// `frequent_ss_items` is wanted for 4,200 items of 102,000, and holding it took the query from 3.2 to 6.3 s. Not when
-/// the build side is a whole table, whose keys keep every row that can match, nor when it holds another use of the same
-/// copy, whose keys keep the copy's own rows (TPC-H q15's `revenue` joined to `supplier`, TPC-DS q65's `sa` to itself).
-fn keyed(p: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+/// `frequent_ss_items` is wanted for 4,200 items of 102,000, and holding it took the query from 3.2 to 6.3 s. So with a copy
+/// whose uses want few of its rows between them (`few`). Not when the build side is a whole table, whose keys keep every row
+/// that can match, nor when it holds another use of the same copy, whose keys keep the copy's own rows (TPC-H q15's `revenue` joined to `supplier`, TPC-DS q65's `sa` to itself).
+fn keyed(p: Arc<dyn ExecutionPlan>, few: &HashSet<*const Held>) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
     let Some(j) = p.downcast_ref::<HashJoinExec>() else { return Ok(Transformed::no(p)) };
     let (build, probe) = (j.left().clone(), j.right().clone()); // (DataFusion's probe side is the right)
     if whole(&build) {
         return Ok(Transformed::no(p));
     }
-    match unheld(&probe, &build)? {
+    match unheld(&probe, &build, few)? {
         Some(probe) => Ok(Transformed::yes(replace_children_if_necessary(p, vec![build, probe])?)),
         None => Ok(Transformed::no(p)),
     }
 }
 
 /// `plan` with the use it reaches through what passes rows as they are unwrapped, when that use groups at its top as
-/// `keys_below` finds a grouping (through the same operators), and `build` holds no other use of it; None otherwise.
-fn unheld(plan: &Arc<dyn ExecutionPlan>, build: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+/// `keys_below` finds a grouping (through the same operators), or is one of `few`, and `build` holds no other use of it; None
+/// otherwise.
+fn unheld(plan: &Arc<dyn ExecutionPlan>, build: &Arc<dyn ExecutionPlan>, few: &HashSet<*const Held>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     if let Some(r) = plan.downcast_ref::<ReuseExec>() {
         let own = crate::optimize::any_exec(build, &mut |n| n.downcast_ref::<ReuseExec>().is_some_and(|b| Arc::ptr_eq(&b.held, &r.held)));
-        return Ok((!own && grouped(&r.input)).then(|| r.input.clone()));
+        return Ok((!own && (grouped(&r.input) || few.contains(&Arc::as_ptr(&r.held)))).then(|| r.input.clone()));
     }
     if !passes(plan) {
         return Ok(None);
     }
     let [child] = plan.children()[..] else { return Ok(None) };
-    Ok(match unheld(child, build)? {
+    Ok(match unheld(child, build, few)? {
         Some(child) => Some(replace_children_if_necessary(plan.clone(), vec![child])?),
         None => None,
     })
+}
+
+/// The held copies whose uses read half as much between them on their own, or less: each use is met by a join that keeps few of
+/// its rows (`wanted`). Of TPC-DS q75's sales of books in five years, held for its two years, each use wanted a fifth.
+fn few(plan: &Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<HashSet<*const Held>> {
+    let (mut uses, mut reads): (HashMap<*const Held, usize>, HashMap<*const Held, Vec<f64>>) = Default::default();
+    crate::optimize::execs_seen(plan, &mut |p| {
+        if let Some(r) = p.downcast_ref::<ReuseExec>() {
+            *uses.entry(Arc::as_ptr(&r.held)).or_default() += 1;
+        }
+        if let Some((held, read)) = wanted(p, config)? {
+            reads.entry(held).or_default().push(read);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(reads.into_iter().filter(|(held, reads)| reads.len() == uses[held] && reads.iter().sum::<f64>() <= 0.5).map(|(held, _)| held).collect())
+}
+
+/// Where `p` is a join whose probe side is a use of a held copy, through what passes rows as they are, and the use on its own
+/// has its biggest table's scan look the join's keys up (`kept_keys::pays`): the copy, and what the use reads then beside the
+/// copy's one read of that table: the share of the copy's rows that the join keeps, and what is read again beside it (`reads`).
+fn wanted(p: &Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Option<(*const Held, f64)>> {
+    let Some(j) = p.downcast_ref::<HashJoinExec>().filter(|j| !whole(j.left())) else { return Ok(None) };
+    let mut at = j.right();
+    while !at.is::<ReuseExec>() {
+        match at.children()[..] {
+            [child] if passes(at) => at = child,
+            _ => return Ok(None),
+        }
+    }
+    let Some(copy) = at.downcast_ref::<ReuseExec>() else { return Ok(None) };
+    let (Some(kept), Some(given), Some(big)) = (rows(p), rows(at), probed(&copy.input).and_then(rows)) else { return Ok(None) };
+    let Some(again) = reads(&copy.input).map(|all| all.saturating_sub(big)) else { return Ok(None) };
+    let held = Arc::as_ptr(&copy.held);
+    let Some(own) = unheld(j.right(), j.left(), &HashSet::from([held]))? else { return Ok(None) };
+    let own = replace_children_if_necessary(p.clone(), vec![j.left().clone(), own])?;
+    Ok(crate::kept_keys::pays(&own, config)?.then(|| (held, kept as f64 / given.max(1) as f64 + again as f64 / big.max(1) as f64)))
+}
+
+/// The table at the end of `p`'s joins' probe sides: the one whose scan the keys of a join above come down to.
+fn probed(p: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionPlan>> {
+    match p.children()[..] {
+        _ if is_table(p) => Some(p),
+        [child] => probed(child),
+        [_, probe] if p.is::<HashJoinExec>() => probed(probe),
+        _ => None,
+    }
+}
+
+/// The rows `p` takes to run, as a scan's: each of its tables', and eight for one put in a join's table. None where a row costs more
+/// than a scan's, or that isn't known: a grouping, a sort, a function or a text looked through.
+fn reads(p: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+    let mut dear = false;
+    p.apply_expressions(&mut |e| {
+        dear |= e.exists(|e| Ok(e.is::<ScalarFunctionExpr>() || e.is::<LikeExpr>()))?;
+        Ok(TreeNodeRecursion::Continue)
+    }).ok()?;
+    match p.children()[..] {
+        _ if dear => None,
+        _ if is_table(p) => rows(p),
+        [child] if passes(p) => reads(child),
+        [build, probe] if p.is::<HashJoinExec>() => Some(reads(probe)?.saturating_add(reads(build)?).saturating_add(rows(build)?.saturating_mul(8))),
+        _ => None,
+    }
 }
 
 /// Does a join's filter that comes down to `p` meet a grouping, through what passes rows as they are (`keys_below`)?
@@ -905,6 +974,45 @@ mod tests {
         let plain = session(Arc::new(RuntimeEnv::default()), false).await?;
         plain.sql("CREATE TABLE few AS SELECT v AS item, v % 3 AS kind FROM generate_series(1, 30) AS t(v)").await?.collect().await?;
         assert_eq!(got, answer(&plain, sql).await?.0);
+        Ok(())
+    }
+
+    /// A part of joins that its uses want few rows of between them, whose biggest table's scan then looks up the keys each wants
+    /// (`kept_keys`), runs once a use, each over its own rows: TPC-DS q75's sales of books, five years of them held where each use
+    /// wants one year's. Held as before where the uses want as many rows as it has, and where what each use would run again beside that
+    /// scan is much: another table as big, a grouping, a function of each row.
+    #[cfg(feature = "lake")]
+    #[tokio::test]
+    async fn uses_that_want_few_rows_of_a_scan_keep_their_own() -> Result<()> {
+        use crate::unread::tests::session_of;
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        let sold: Vec<RecordBatch> = (0..25i64)
+            .map(|b| {
+                let of = |f: fn(i64) -> i64| Arc::new(Int64Array::from_iter_values((b * 8000..(b + 1) * 8000).map(f))) as ArrayRef;
+                RecordBatch::try_from_iter([("item", of(|v| v % 10_000)), ("day", of(|v| v % 99)), ("amount", of(|v| v))]).unwrap()
+            })
+            .collect();
+        let (ctx, plain) = (session_of(&sold, ""), session_of(&sold, "Reuse"));
+        for ctx in [&ctx, &plain] {
+            ctx.sql("CREATE TABLE kinds AS SELECT v AS item, v % 20 AS kind FROM generate_series(0, 1999) AS t(v)").await?.collect().await?;
+            ctx.sql("CREATE TABLE marks AS SELECT v % 10000 AS item FROM generate_series(0, 99999) AS t(v)").await?.collect().await?;
+            ctx.sql("CREATE TABLE days AS SELECT v AS day, v % 10 AS year FROM generate_series(0, 99) AS t(v)").await?.collect().await?;
+            ctx.sql("CREATE TABLE eras AS SELECT v AS day, v % 10 AS year FROM generate_series(0, 9999) AS t(v)").await?.collect().await?;
+        }
+        // (tables in memory say how many rows they have, and no more: by that a use wants 100 of the copy's 2,000 rows, or all of them)
+        for (also, days, held) in [
+            ("", "days", false),
+            ("", "eras", true),
+            (" AND EXISTS (SELECT 1 FROM marks m WHERE m.item = t.item)", "days", true),
+            (" AND t.item IN (SELECT item FROM kinds GROUP BY item HAVING count(*) = 1)", "days", true),
+            (" AND regexp_like(CAST(k.item AS TEXT), '^[0-9]')", "days", true),
+        ] {
+            let year = |y: u8| format!("SELECT sum(s.amount) AS n FROM s JOIN {days} d ON s.day = d.day WHERE d.year = {y}");
+            let sql = format!("WITH s AS (SELECT t.day, t.amount FROM t JOIN kinds k ON t.item = k.item WHERE k.kind = 3{also}) {} UNION ALL {} ORDER BY n", year(1), year(2));
+            let (got, plan) = answer(&ctx, &sql).await?;
+            assert_eq!(plan.contains("ReuseExec: uses=2"), held, "{days}{also}: {plan}");
+            assert_eq!(got, answer(&plain, &sql).await?.0, "{days}{also}");
+        }
         Ok(())
     }
 

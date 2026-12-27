@@ -73,6 +73,13 @@ jobs:
           pattern: pondra-*
           path: dist
           merge-multiple: true
+      - name: Every program tuned (from a profile of itself at work, with the LTO a release has, ADR-110; build.yml's `Build` says so)
+        run: |
+          for p in linux-x64 linux-arm64 macos-x64 macos-arm64 windows-x64; do
+            [ -f dist/tuned-$p ] || { echo "::error::$p's program is a plain build, up to a fifth slower than a release's: start the build workflow by hand on this commit's branch (it builds every platform tuned), then this again"; plain=1; }
+          done
+          rm -f dist/tuned-*
+          [ -z "${plain:-}" ]
       - name: The packages, every platform, of this version
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)

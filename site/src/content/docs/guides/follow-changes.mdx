@@ -1,0 +1,206 @@
+---
+title: Follow every change
+description: Get each new, changed and deleted row of a table as it commits, from code, over HTTP, or in SQL.
+setup: |
+  DROP TABLE IF EXISTS orders;
+  CREATE TABLE orders (id BIGINT, item VARCHAR, qty INT);
+  INSERT INTO orders VALUES (1, 'tea', 2), (2, 'cake', 1);
+  UPDATE orders SET qty = 5 WHERE id = 2;
+  DELETE FROM orders WHERE id = 1
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Ways from '../../../components/Ways.astro';
+
+Every table can tell you what happened to it: which rows were added, which changed and how, and which were deleted. A program can listen for it, and a
+query can read it. There is nothing to turn on.
+
+**When to use it:** keep a cache, a search index or another database in step with a table, send a message when something changes, or see who changed what.
+
+In the examples, a table got two orders. Then order 2 went from 1 to 5, and order 1 was deleted:
+
+```sql norun
+-- Two orders come in
+CREATE TABLE orders (id BIGINT, item VARCHAR, qty INT);
+
+INSERT INTO orders VALUES (1, 'tea', 2), (2, 'cake', 1);
+
+-- One is changed
+UPDATE orders SET qty = 5 WHERE id = 2;
+
+-- The other is gone
+DELETE FROM orders WHERE id = 1;
+```
+
+## Read the changes in SQL
+
+`changes(t)` is a table of what happened to `t`. Filter, join and count it as any other.
+
+<Ways ours sql={`-- What happened to the orders, in the order it happened
+SELECT _change_type, id, item, qty
+FROM changes(orders)
+ORDER BY _version, _change_type DESC, id`} />
+
+```text
++------------------+----+------+-----+
+| _change_type     | id | item | qty |
++------------------+----+------+-----+
+| insert           | 1  | tea  | 2   |
+| insert           | 2  | cake | 1   |
+| update_preimage  | 2  | cake | 1   |
+| update_postimage | 2  | cake | 5   |
+| delete           | 1  | tea  | 2   |
++------------------+----+------+-----+
+```
+
+Each row says what it is in `_change_type`:
+
+| `_change_type` | What the row is |
+|---|---|
+| `insert` | a new row |
+| `update_preimage` | a row as it was before a change |
+| `update_postimage` | the same row after it |
+| `delete` | a row that was deleted |
+| `upsert` | in a table with a key: a row that is new, or took the place of the one with its key |
+
+It has the row's [system columns](/pondra/sql/system-tables/) too: `_version` is the commit, `_updated_at` its time. `_changed_by` says who did it, where that is known.
+
+### Read only what is new
+
+Keep the last `_version` you have seen, and ask for what came after it.
+
+**When to use it:** a job that runs every few minutes and takes on where it stopped.
+
+<Ways ours sql={`-- The changes after the commit that added the orders
+SELECT _change_type, id, qty
+FROM changes(orders)
+WHERE _version > (
+  SELECT min(_version) FROM changes(orders)
+)
+ORDER BY _version, _change_type DESC`} />
+
+```text
++------------------+----+-----+
+| _change_type     | id | qty |
++------------------+----+-----+
+| update_preimage  | 2  | 1   |
+| update_postimage | 2  | 5   |
+| delete           | 1  | 2   |
++------------------+----+-----+
+```
+
+## Listen from a program
+
+`watch` waits, and gives your program each row as it commits. With `changes` it gives the updates and deletes too. `after=0` starts from the oldest one still kept, and
+without `after` it starts from now.
+
+```python
+import itertools
+import pondra
+
+db = pondra.connect("http://localhost:8080")
+
+# The first five changes, from the start
+for row in itertools.islice(db.watch("orders", after=0, changes=True), 5):
+    print(row["_change_type"], row["id"], row["qty"])
+```
+
+```text
+insert 1 2
+insert 2 1
+update_preimage 2 1
+update_postimage 2 5
+delete 1 2
+```
+
+```js
+import { connect } from "pondra";
+
+const db = connect("http://localhost:8080");
+
+// The first five changes, from the start
+let n = 0;
+for await (const row of db.watch("orders", { after: 0, changes: true })) {
+  console.log(row._change_type, row.id, row.qty);
+  if (++n === 5) break;
+}
+```
+
+```text
+insert 1 2
+insert 2 1
+update_preimage 2 1
+update_postimage 2 5
+delete 1 2
+```
+
+Over HTTP it is a stream with a JSON object on each line:
+
+```bash
+# Listen for two seconds, from the start
+curl -s --max-time 2 'localhost:8080/watch/orders?after=0&changes=true' \
+  | grep -o '"_change_type":"[a-z_]*"'
+```
+
+```text
+"_change_type":"insert"
+"_change_type":"insert"
+"_change_type":"update_preimage"
+"_change_type":"update_postimage"
+"_change_type":"delete"
+```
+
+### Go on where you stopped
+
+`db.position` is the place your program has reached. Save it, and give it as `after` the next time.
+
+```python
+# Read what is there, then one more order as it comes
+feed = db.watch("orders", after=0, changes=True)
+old = [next(feed) for _ in range(5)]
+db.sql("INSERT INTO orders VALUES (3, 'pie', 4)")
+print(next(feed)["item"])
+
+# Remember the place, and stop
+place = db.position
+feed.close()
+
+# Later: go on from there
+print(next(db.watch("orders", after=place, changes=True))["item"])
+```
+
+```text
+pie
+pie
+```
+
+The place is the last commit your program has read to its end. The rows of the one after it come again, as the pie does here, so make each step safe to do twice.
+
+## Choose how far back you can go
+
+A node keeps its log for a minute. To let a program be away for longer, start the node with `--changelog-secs`:
+
+```bash norun
+# Keep every change for a day
+pondra serve lake --changelog-secs 86400
+```
+
+A program that asks for a place that is gone gets an error, and doesn't miss rows in silence. Read the whole table then, and listen from there. In SQL, `changes(t)` goes
+back as far as the [table's past](/pondra/guides/past/#how-long-the-past-is-kept) is kept.
+
+## Other ways to listen
+
+- **Kafka clients** can read a table as a topic: see [Kafka](/pondra/guides/kafka/). They get new rows and a table's upserts, and a deleted key as an empty message.
+- **AI agents** have a tool for it, `changes`: see [MCP](/pondra/reference/mcp/).
+- **A query's answer**, not a table's rows: see [Watch a query live](/pondra/guides/live-queries/).
+
+<Aside type="note">
+You need the right to read every column and every row of the table. A view keeps no changes: read the changes of the tables under it. A
+[materialized view](/pondra/guides/views/) is a table of its own here, and has them.
+</Aside>
+
+## Related
+
+- [Copy changes from another database](/pondra/guides/change-data-capture/): the other way round.
+- [Read and restore the past](/pondra/guides/past/): the table as it was, and not what happened to it.
+- [Keep a view current](/pondra/guides/views/): often you don't need to listen, because a view does the work.

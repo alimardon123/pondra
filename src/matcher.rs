@@ -88,12 +88,13 @@ struct DefineSpec {
 /// `offset` rows, and the value column it reads), an aggregate over `var`'s rows (a value column, or none for count(*)),
 /// or MATCH_NUMBER().
 #[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 enum SlotSpec {
     Nav { index: usize, var: Option<usize>, first: bool, m: usize, offset: i64, value: usize },
     Agg { index: usize, fun: String, var: Option<usize>, value: Option<usize> },
     MatchNumber { index: usize },
 }
+pondra_base::kind_inside!(reads SlotSpec, "kind");
 
 impl SlotSpec {
     fn index(&self) -> usize {
@@ -148,7 +149,7 @@ struct Define {
 
 /// The plan of a spec, refused by name when it is malformed or too big.
 fn compile(text: &str) -> Result<Plan> {
-    let spec: Spec = serde_json::from_str(text).map_err(|e| anyhow!("MATCH_RECOGNIZE: the pattern's spec doesn't read: {e}"))?;
+    let spec: Spec = crate::from_json::read(text).map_err(|e| anyhow!("MATCH_RECOGNIZE: the pattern's spec doesn't read: {e}"))?;
     let (pattern, syms) = read(&spec.pattern)?;
     let (defines, slots) = defines_of(&spec, syms.len())?;
     let mut c = Compiler { code: vec![], parts: 0 };
@@ -238,13 +239,14 @@ const PARTS: usize = 100_000;
 
 /// AFTER MATCH SKIP: where the search for the next match goes on. A symbol is named, as the pattern names it.
 #[derive(Debug, Deserialize)]
-#[serde(tag = "to", rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 enum Skip {
     PastLast,
     NextRow,
     First { symbol: String },
     Last { symbol: String },
 }
+pondra_base::kind_inside!(reads Skip, "to");
 
 /// A pattern as `read` reads it: a symbol is its index in the symbols `read` returns, and `^` and `$` are the anchors.
 #[derive(Debug, PartialEq)]

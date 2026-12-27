@@ -47,7 +47,7 @@ they hold lands, and the next begins another.
 - A materialized view shows a held write only once it has landed, as in any transaction here.
 - The syntax check ahead covers the first 64 KB of a Query, in Pondra's SQL alone. A statement in the extended protocol
   is read as it runs, and its error drops the pipeline's writes.
-- Temporary tables aren't part of any transaction here: what was written into one stays.
+- What the statements changed of the session's temporary tables lands or goes with the rest (since 12-27: invariant 665).
 - A script over HTTP, MCP or Flight commits a statement at a time, as before: ADR-023 §6 stays for them, and `BEGIN; …;
   COMMIT` is how one is all or nothing.
 

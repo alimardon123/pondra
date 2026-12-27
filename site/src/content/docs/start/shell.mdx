@@ -1,17 +1,16 @@
 ---
-title: The SQL shell
-description: Open a SQL shell on a lake with pondra, pipe a script into it, and run a .sql file with parameters.
-setup: |
-  CREATE TABLE sales (day DATE, item VARCHAR, amount DOUBLE);
-  INSERT INTO sales VALUES (DATE '2026-09-27', 'tea', 7.0), (DATE '2026-09-28', 'cake', 4.5);
+title: The shell
+description: Ask questions and run scripts from a terminal.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 
 `pondra` opens a SQL shell on a lake, the way `duckdb` or `psql` open one on a database. Use it to
-try SQL, load a file, or run a script, with nothing to start first.
+try SQL, load a file or run a script, with nothing to start first.
 
-## Open a shell
+## Open a lake
+
+Give `pondra` the folder of a lake. With no folder, it opens `./lake`, and makes the lake if it isn't there.
 
 ```bash norun
 # The lake in ./lake, made if it isn't there
@@ -29,7 +28,7 @@ pondra :memory:
 
 This is a session on a terminal. Type a statement, end it with `;`, and read the answer:
 
-```text
+```text other
 $ pondra shop
 Pondra 0.90.2 on shop, also at http://127.0.0.1:37957. Databases: crm, shop. End each statement with ;  .tables and .databases list them, .help lists the commands, .quit leaves.
 The console, as this shell: http://127.0.0.1:37957/#key=6f0c…
@@ -41,38 +40,25 @@ pondra> SELECT item, sum(qty) AS items FROM orders GROUP BY item ORDER BY item;
 | tea  | 3     |
 +------+-------+
 (0.008 s)
-pondra> SELECT 1 +
-   ...> 1 AS two;
-+-----+
-| two |
-+-----+
-| 2   |
-+-----+
-(0.004 s)
 pondra> .quit
 ```
 
-- A statement ends at a `;` that is outside a string, a quoted name and a comment. It can run over
-  several lines.
-- An error is printed and the session goes on.
-- `.tables` lists the tables and views of every database with each one's kind (`table`, `view`,
-  `materialized view`, `external table`: [`pondra.tables`](/pondra/sql/system-tables/#tables-and-views)),
-  `.databases` lists the databases, and
-  `.quit` leaves (so do `quit`, `exit`, `.exit`, `\q` and Ctrl+D).
-- `.help` (or `help`, `\?`) lists the commands. psql's `\dt`, `\l` and `\d orders` work too: they are `.tables`,
-  `.databases` and `DESCRIBE orders;`. `.save my-lake` keeps a lake held in memory in a folder. Any other word after a dot or a `\` is an error.
+A statement ends at a `;` that is outside a string, a quoted name and a comment, so it can run over several lines.
+An error is printed, and the session goes on. `.tables` lists the tables and views of every lake, with each one's
+kind, `.databases` lists the databases, and `.quit` leaves. [The command line](/pondra/reference/cli/#the-shell)
+has every line the shell reads.
 
-The shell starts a node on the lake, in the background, and sends each statement to it. So everything
-a node does keeps running while the shell is open: views update, tasks run, and other programs can
-use the lake. The startup line gives the node's address (`http://127.0.0.1:37957` above), and
-`pondra.connect("http://127.0.0.1:37957")` reaches it. The node stops when the shell does.
+The shell starts a node on the lake, in the background, and sends each statement to it. So views update, tasks run,
+and other programs can use the lake while the shell is open. The startup line gives the node's address
+(`http://127.0.0.1:37957` above), and `pondra.connect("http://127.0.0.1:37957")` reaches it. The second line is the
+link to [the console](/pondra/start/console/), which works while the shell runs. The node stops when the shell does.
 
 ## Run a script
 
-Piped or redirected input runs the same way, with no prompts and no timings, so it works in scripts:
+Input from a pipe or a file runs the same way, with no prompts, so a script can use it:
 
 ```bash
-# A table of orders, with three rows
+# A table of orders, then the items sold per item
 pondra shop <<'SQL'
 CREATE TABLE orders (
   id     BIGINT,
@@ -105,12 +91,14 @@ SQL
 +------+-------+
 ```
 
-Writes print a one-line outcome, queries print a table. The last statement runs even without its `;`.
-A file works the same way: `pondra shop < setup.sql`. A statement that fails prints its error and the
-script goes on with the next one, then the shell exits with an error status, so a script or a CI job
-can tell:
+Writes print a one-line outcome, and queries print a table. The last statement runs even without its `;`.
+A file works the same way: `pondra shop < setup.sql`.
+
+A statement that fails prints its error, and the script goes on with the next one. Then the shell exits with an
+error status, so a script or a CI job can tell:
 
 ```bash
+# A query of a table that isn't there, then one that works
 printf 'SELECT nope FROM missing;\nSELECT 1 AS one' \
   | pondra scratch || echo "exit status: $?"
 ```
@@ -127,54 +115,62 @@ LINE 1: SELECT nope FROM missing
 exit status: 1
 ```
 
-## Use the lakes beside yours as databases
+## Give a script parameters
 
-Every lake in the folder you start the shell from is a database in the shell, under the lake's
-folder name. Tables are `database.table`, or `database.schema.table`, and you can join across them:
+`pondra run` runs a `.sql` file: its statements in order, on a lake it opens for the run. `$name` in the file takes
+the value of `--name` on the command line. The lake comes second, and `./lake` is used when you leave it out.
 
 ```bash
-# A folder for the lakes, then a crm lake in it
-mkdir -p databases && cd databases
-echo "CREATE TABLE customers (id BIGINT, name VARCHAR);
-INSERT INTO customers VALUES (1, 'ann'), (2, 'bob');" | pondra crm
+# A script with two parameters, $day and $min
+cat > report.sql <<'SQL'
+-- The sales, made fresh on each run
+CREATE OR REPLACE TABLE sales (day DATE, item VARCHAR, amount DOUBLE);
 
-# A shop lake with its own orders, joined to crm
-pondra shop <<'SQL'
-CREATE TABLE orders (id BIGINT, item VARCHAR);
-INSERT INTO orders VALUES (1, 'tea'), (2, 'cake');
-.databases
-SELECT o.item, c.name
-FROM orders o
-JOIN crm.customers c ON c.id = o.id
-ORDER BY o.id
+INSERT INTO sales VALUES
+  (DATE '2026-09-27', 'tea', 7.0),
+  (DATE '2026-09-28', 'cake', 4.5);
+
+SELECT item, amount
+FROM sales
+WHERE day = $day AND amount >= $min;
 SQL
+
+# Run it on the lake called daily, with the two values
+pondra run report.sql daily --day 2026-09-27 --min 5
 ```
 
 ```text
-{"table":"customers","publish":[]}
-{"rows":2}
-{"table":"orders","publish":[]}
-{"rows":2}
-+----------+
-| database |
-+----------+
-| crm      |
-| shop     |
-+----------+
-+------+------+
-| item | name |
-+------+------+
-| tea  | ann  |
-| cake | bob  |
-+------+------+
++------+--------+
+| item | amount |
++------+--------+
+| tea  | 7.0    |
++------+--------+
 ```
 
-`INSERT`, `UPDATE`, `DELETE` and `MERGE` work on `crm.customers` too. `CREATE DATABASE archive;` makes
-a new lake in a folder beside this one, and it appears in `.databases` at once.
+The node binds each value, so a value is never pasted into the SQL text. Numbers and `true` or `false` are passed as
+such, and everything else is text. [The command line](/pondra/reference/cli/#pondra-run) has every option.
 
-Only the shell does this, and only for the folder you started it in: a lake you open from somewhere
-else lists no neighbours, and nothing is written into the lake about them. Attaching a lake that
-lives elsewhere is in [Tables](/pondra/guides/tables/).
+If a node is already running, give its address with `--url` instead of a lake, and the file runs on that node. Here
+the node at `localhost:8080` makes the `sales` table, and runs the same report:
+
+```bash
+# The same report, on the node at localhost:8080
+pondra run report.sql --url http://localhost:8080 --day 2026-09-27 --min 5
+```
+
+```text
++------+--------+
+| item | amount |
++------+--------+
+| tea  | 7.0    |
++------+--------+
+```
+
+<Aside type="caution">
+The shell has no line editing of its own: on a terminal you get your terminal's, and there is no
+history between sessions. For longer SQL, write a file and run it with `pondra shop < file.sql` or
+`pondra run`.
+</Aside>
 
 ## Read files on your machine
 
@@ -213,71 +209,52 @@ only the shell knows. A node you start with `pondra serve` refuses SQL that read
 disk, whoever asks. [Files and other lakes](/pondra/guides/files-and-other-lakes/) has the rest.
 </Aside>
 
-## Run a SQL file with parameters
+## Use the lakes beside yours
 
-`pondra run` runs a `.sql` file: its statements in order, on a node it starts for the run. `$name` in
-the file takes the value of `--name`:
+Every lake in the folder you start the shell from is a database in the shell, under the lake's folder name. Tables are
+`database.table`, or `database.schema.table`, and you can join across them:
 
 ```bash
-# A script with two parameters, $day and $min
-cat > report.sql <<'SQL'
-CREATE TABLE IF NOT EXISTS sales (day DATE, item VARCHAR, amount DOUBLE);
+# A folder for the lakes, then a crm lake in it
+mkdir -p databases && cd databases
+echo "CREATE TABLE customers (id BIGINT, name VARCHAR);
+INSERT INTO customers VALUES (1, 'ann'), (2, 'bob');" | pondra crm
 
-INSERT INTO sales VALUES
-  (DATE '2026-09-27', 'tea', 7.0),
-  (DATE '2026-09-28', 'cake', 4.5);
-
-SELECT item, amount
-FROM sales
-WHERE day = $day AND amount >= $min;
+# A shop lake with its own orders, joined to crm
+pondra shop <<'SQL'
+CREATE TABLE orders (id BIGINT, item VARCHAR);
+INSERT INTO orders VALUES (1, 'tea'), (2, 'cake');
+.databases
+SELECT o.item, c.name
+FROM orders o
+JOIN crm.customers c ON c.id = o.id
+ORDER BY o.id
 SQL
-
-# Run it on the lake called daily, with the two values
-pondra run report.sql daily --day 2026-09-27 --min 5
 ```
 
 ```text
-+------+--------+
-| item | amount |
-+------+--------+
-| tea  | 7.0    |
-+------+--------+
+{"table":"customers","publish":[]}
+{"rows":2}
+{"table":"orders","publish":[]}
+{"rows":2}
++----------+
+| database |
++----------+
+| crm      |
+| shop     |
++----------+
++------+------+
+| item | name |
++------+------+
+| tea  | ann  |
+| cake | bob  |
++------+------+
 ```
 
-- The second argument is the lake (`./lake` if you leave it out).
-- Numbers and `true` / `false` are passed as such; everything else is text. `--day=2026-09-27` works
-  too, and a dash in a name becomes an underscore (`--min-amount` fills `$min_amount`).
-- The node binds each value; it is never pasted into the SQL text.
-- The last statement's answer is printed. A failing statement stops the run with its error, and the
-  command exits with an error status.
+`INSERT`, `UPDATE`, `DELETE` and `MERGE` work on `crm.customers` too. `CREATE DATABASE archive;` makes a new lake in a
+folder beside this one, and it appears in `.databases` at once. [CREATE DATABASE](/pondra/sql/create-database/) has the
+details.
 
-To run the file on a node that is already running, give `--url` instead of the lake. `--url` and
-`--token` may come anywhere after the file, mixed with the parameters:
-
-```bash
-# A script with one parameter, $day
-cat > today.sql <<'SQL'
-SELECT item, amount FROM sales WHERE day = $day
-SQL
-
-# Run it on the node at localhost:8080
-pondra run today.sql --url http://localhost:8080 --day 2026-09-28
-```
-
-A lake and `--url` together are refused: a script runs on one or the other.
-
-```text
-+------+--------+
-| item | amount |
-+------+--------+
-| cake | 4.5    |
-+------+--------+
-```
-
-If the node has tokens, pass one with `--token`, or set `PONDRA_TOKEN`.
-
-<Aside type="caution">
-The shell has no line editing of its own: on a terminal you get your terminal's, and there is no
-history between sessions. For longer SQL, write a file and run it with `pondra shop < file.sql` or
-`pondra run`.
-</Aside>
+Only the shell does this, and only for the folder you started it in. A lake you open from somewhere else lists no
+neighbours, and nothing is written into the lake about them. [Attach another lake](/pondra/guides/schemas/#attach-another-lake)
+reads a lake that lives elsewhere.

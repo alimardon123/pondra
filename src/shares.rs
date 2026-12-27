@@ -101,7 +101,7 @@ pub struct Recipient {
 
 /// What a statement about shares changes: the leader carries it out (`ddl::Ddl::Shares`).
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(tag = "do", rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum Change {
     CreateShare { name: String, comment: Option<String>, if_not_exists: bool },
     DropShare { name: String, if_exists: bool },
@@ -113,6 +113,7 @@ pub enum Change {
     Grant { share: String, recipients: Vec<String> },
     Revoke { share: String, recipients: Vec<String> },
 }
+pondra_base::kind_inside!(Change, "do");
 
 impl Change {
     /// Does it drop a share or a recipient (what a comment on it may have been on)?
@@ -515,15 +516,21 @@ async fn shareable(lake: &Lake, table: &str) -> Result<(String, TableMeta)> {
     let Some(meta) = lake.cat.meta(&table_key(&t)).await? else {
         bail!("no table {table} (a share hands out files: a view is shared as a materialized view of it, CREATE MATERIALIZED VIEW … AS …)");
     };
+    carries(table, &meta)?;
+    Ok((t, Arc::unwrap_or_clone(meta)))
+}
+
+/// Can a share hand out `table`, as its entry `meta` has it? Refused by name where Delta's whole files can't carry it.
+pub(crate) fn carries(table: &str, meta: &TableMeta) -> Result<()> {
     if let Some(f) = meta.kept_by() {
         return Err(TableMeta::kept_elsewhere(table, f, "Delta Sharing shares Pondra's own tables"));
     }
     ensure!(meta.ext.is_none() && meta.shares.is_empty(), crate::codes::coded("0A000", format!("{table} is a clone, whose files are partly another table's: share the table it was cloned from, or a copy (CREATE TABLE … AS SELECT * FROM {table})")));
-    if let Some(why) = crate::outside::refused(&meta, "delta") {
+    if let Some(why) = crate::outside::refused(meta, "delta") {
         bail!(crate::codes::coded("0A000", format!("{table} can't be shared: a share hands it out as Delta, and {why}"))); // (one check: `outside::refused`)
     }
     ensure!(meta.merge.is_empty() && meta.order.is_none(), crate::codes::coded("0A000", format!("{table}'s rows combine as they are read (merge, order_by), which files can't carry: share a materialized view of it")));
-    Ok((t, Arc::unwrap_or_clone(meta)))
+    Ok(())
 }
 
 /// `PARTITION (col = 'v'), …`: values of the table's own `partition_by` column, whose files each

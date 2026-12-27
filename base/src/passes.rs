@@ -77,7 +77,7 @@ pub struct Pass {
     pub name: &'static str,
     pub order: u16,
     /// Lower-case words, each a trigger where it stands whole: no ASCII letter, digit or `_` just before or after it. One
-    /// written `^from` triggers only where a query may begin: first in the text or after `;`, `(` or the word AS, with
+    /// written `^from` triggers only where a query may begin: first in the text or after `;`, `(`, AS or FOR, with
     /// whitespace between (and anywhere in a text with a comment, which may stand between).
     pub words: Vec<&'static str>,
     /// Marks, each a trigger anywhere (case aside): pieces in a row, with any whitespace (or none) between two pieces,
@@ -461,9 +461,9 @@ impl Automaton {
             return 0;
         }
         // (a look's `(?i)` folds case as Unicode does, where `ſ` is an `s` and `K` (the Kelvin sign) a `k`: a text with
-        // either fires every pass, so a trigger stays a superset of its look)
+        // either fires every pass that has a trigger, so a trigger stays a superset of its look)
         if !sql.is_ascii() && sql.contains(['\u{17F}', '\u{212A}']) {
-            return u128::MAX;
+            return self.what.iter().fold(0, |all, (_, _, bits)| all | bits);
         }
         let b = sql.as_bytes();
         let word = |i: usize| b.get(i).is_some_and(|c| in_word(*c));
@@ -488,14 +488,17 @@ impl Automaton {
     }
 }
 
-/// Whether a query may begin at `at` in `sql` (a `^word`'s trigger): first in the text, or after `;`, `(` or the word AS,
-/// with whitespace between; anywhere in a text with a comment (`--`, `/*`: `commented`, asked once a text), which may stand
+/// Whether a query may begin at `at` in `sql` (a `^word`'s trigger): first in the text, or after `;`, `(` or the word AS or
+/// FOR (a cursor's query), with whitespace between; anywhere in a text with a comment (`--`, `/*`: `commented`, asked once a text), which may stand
 /// between, so a trigger stays a superset of where its hook reads.
 fn begins(sql: &str, at: usize, commented: impl Fn() -> bool) -> bool {
     let before = sql.get(..at).unwrap_or("").trim_end();
     let b = before.as_bytes();
-    let as_word = b.len() >= 2 && b[b.len() - 2..].eq_ignore_ascii_case(b"as") && !(b.len() > 2 && (b[b.len() - 3].is_ascii_alphanumeric() || b[b.len() - 3] == b'_'));
-    before.is_empty() || before.ends_with([';', '(']) || as_word || commented()
+    let after = |word: &[u8]| {
+        let at = b.len().checked_sub(word.len());
+        at.is_some_and(|at| b[at..].eq_ignore_ascii_case(word) && !(at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_')))
+    };
+    before.is_empty() || before.ends_with([';', '(']) || after(b"as") || after(b"for") || commented()
 }
 
 /// Whether `rest`'s pieces follow `at` in `sql`, in a row, with any whitespace or comment before each (case aside):
@@ -608,6 +611,7 @@ pub mod tests {
         assert_eq!(fired("SELECT (x) -- .a"), Vec::<usize>::new(), "a line comment to the end");
         assert_eq!(fired("SELECT x::INT"), [1]);
         assert_eq!(fired("SELECT \u{17F}ample"), [0, 1, 2], "Unicode's case folding: every pass");
+        assert_eq!(s.fired("SELECT '\u{212A}'"), Fired(0b111), "and no bit past the last pass's: `Wants::any` goes by the bits");
         assert_eq!(fired("SELECT TOP 1 x"), [2]);
         assert_eq!(s.fired("SELECT 1"), Fired(0));
     }
@@ -630,17 +634,17 @@ pub mod tests {
         assert_eq!(fired(), short);
     }
 
-    /// A word written `^from` triggers only where a query may begin: first, or after `;`, `(` or AS; anywhere once the
+    /// A word written `^from` triggers only where a query may begin: first, or after `;`, `(`, AS or FOR; anywhere once the
     /// text has a comment, which may stand between.
     #[test]
     fn a_start_word_triggers_where_a_query_begins() {
         let mut s = Passes::default();
         s.add(pass("a.first", Phase::Wants, 1, &["^from"], &[]));
         let fired = |sql: &str| s.fired(sql).has(0);
-        for sql in ["FROM t WHERE x > 1", "  from t", "SELECT 1; FROM t", "SELECT * FROM (FROM t GROUP BY g) s", "CREATE VIEW v AS\n FROM t", "WITH c AS (FROM t) FROM c", "SELECT 1 -- x\nFROM t"] {
+        for sql in ["FROM t WHERE x > 1", "  from t", "SELECT 1; FROM t", "SELECT * FROM (FROM t GROUP BY g) s", "CREATE VIEW v AS\n FROM t", "WITH c AS (FROM t) FROM c", "DECLARE c CURSOR FOR FROM t", "SELECT 1 -- x\nFROM t"] {
             assert!(fired(sql), "{sql}");
         }
-        for sql in ["SELECT * FROM t", "SELECT trim(both FROM x)", "SELECT x alias FROM t", "SELECT 1 AS has_from FROM t", "SELECT a fromage"] {
+        for sql in ["SELECT * FROM t", "SELECT trim(both FROM x)", "SELECT x alias FROM t", "SELECT 1 AS has_from FROM t", "SELECT a fromage", "SELECT x AS a_for FROM t"] {
             assert!(!fired(sql), "{sql}");
         }
     }
@@ -711,8 +715,11 @@ pub mod tests {
         let strings = regex::Regex::new(r#"(?s)r#"(.*?)"[#]|"""(.*?)"""|"((?:[^"\\\n]|\\.)*)""#).unwrap();
         let unescape = |s: &str| s.replace("\\n", "\n").replace("\\t", "\t").replace("\\\"", "\"").replace("\\'", "'").replace("\\\\", "\\");
         let mut out = BTreeSet::new();
+        // (`INTERVAL (3) DAY`, which the front writes with no brackets before any parse, `friendly::units`: GenericDialect reads the type
+        // INTERVAL(3) and a value DAY, and prints it without the 3)
+        let counted = regex::Regex::new(r"(?i)\binterval\s*\(\s*\d+\s*\)\s*['a-z]").unwrap();
         let mut take = |t: String| {
-            if starts.is_match(&t) && t.len() < crate::parsed::LONGEST {
+            if starts.is_match(&t) && t.len() < crate::parsed::LONGEST && !counted.is_match(&t) {
                 out.insert(t);
             }
         };

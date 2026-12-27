@@ -7,8 +7,9 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::Result;
 use datafusion::logical_expr::expr::{InSubquery, SetQuantifier};
-use datafusion::logical_expr::{Expr, LogicalPlan, Operator};
+use datafusion::logical_expr::{lit, Expr, LogicalPlan, LogicalPlanBuilder, Operator};
 use datafusion::optimizer::analyzer::AnalyzerRule;
+use std::sync::Arc;
 
 /// The analyzer rule. Before type coercion, which types `IN` and the comparison alike.
 #[derive(Debug)]
@@ -24,8 +25,12 @@ fn negated(e: &Expr) -> Option<bool> {
     }
 }
 
+/// Whether `e` is `EXISTS (SELECT FROM t …)`, whose subquery gives rows of no column: what reads a subquery, here and in
+/// DataFusion, reads its first.
+fn bare(e: &Expr) -> bool { matches!(e, Expr::Exists(x) if x.subquery.subquery.schema().fields().is_empty()) }
+
 impl Looks for Quantified {
-    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool { negated(e).is_some() }
+    fn looks_in(&self, e: &Expr, _: &ConfigOptions) -> bool { negated(e).is_some() || bare(e) }
 }
 
 impl AnalyzerRule for Quantified {
@@ -39,6 +44,10 @@ impl AnalyzerRule for Quantified {
             named_exprs(plan, &mut |e| {
                 expr_up(e, &mut |e| match (negated(&e), e) {
                     (Some(not), Expr::SetComparison(c)) => Ok(Transformed::yes(Expr::InSubquery(InSubquery::new(c.expr, c.subquery, not)))),
+                    (_, Expr::Exists(mut x)) if x.subquery.subquery.schema().fields().is_empty() => {
+                        x.subquery.subquery = Arc::new(LogicalPlanBuilder::from(x.subquery.subquery).project([lit(1)])?.build()?);
+                        Ok(Transformed::yes(Expr::Exists(x)))
+                    }
                     (_, e) => Ok(Transformed::no(e)),
                 })
             })

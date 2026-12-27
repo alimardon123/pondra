@@ -1,0 +1,467 @@
+---
+title: CREATE EXTERNAL TABLE
+description: Give a name to Parquet, CSV, JSON or Arrow files that stay where they are, and read them as a table.
+---
+
+`CREATE EXTERNAL TABLE` gives a name to files that stay where they are. A query reads them as a table, and no rows
+are copied. Use it for a folder that another tool fills, such as a daily export, when the rows should stay in those
+files.
+
+The folder is on the node's own disk, so the examples on this page run in the `pondra` shell, where a relative path
+is read from the folder the shell runs in. Make the files first, here with a header line and without one, and a JSON
+file, and a day folder for each day:
+
+```bash
+# A menu with a header line, the same rows with none, a JSON menu, and two days of sales
+mkdir -p drop raw json sales/day=2026-03-01 sales/day=2026-03-02
+printf 'id,name\n1,tea\n2,cake\n' > drop/menu.csv
+printf '3,pie\n4,jam\n' > raw/menu.csv
+printf '{"id":1,"name":"tea"}\n{"id":2,"name":"cake"}\n' > json/menu.json
+printf 'id,amount\n1,7.0\n' > sales/day=2026-03-01/part.csv
+printf 'id,amount\n2,4.5\n' > sales/day=2026-03-02/part.csv
+```
+
+Name the folder of menu files as a table. The table reads every file in it:
+
+```sql norun
+-- Start over, so the example runs again
+DROP VIEW IF EXISTS menu;
+
+-- A table that reads the files in the drop folder, in place
+CREATE EXTERNAL TABLE menu STORED AS CSV LOCATION 'drop/';
+
+-- The menu, in id order
+SELECT *
+FROM menu
+ORDER BY id;
+```
+
+```text
++----+------+
+| id | name |
++----+------+
+| 1  | tea  |
+| 2  | cake |
++----+------+
+```
+
+Each example below makes its own table, and leaves the files as they are.
+
+## Syntax
+
+```sql norun
+-- A name for files that stay where they are
+CREATE [OR REPLACE] [UNBOUNDED] EXTERNAL TABLE [IF NOT EXISTS] table [(column type, …)]
+  STORED AS PARQUET | CSV | JSON | ARROW
+  LOCATION 'path'
+  [PARTITIONED BY (column, …)]
+  [OPTIONS ('name' 'value', …)];
+
+-- Add a file to a folder table: a new file is written into the folder
+INSERT INTO table [(column, …)] VALUES … | SELECT …;
+
+-- Drop the name: the files stay
+DROP TABLE [IF EXISTS] table;
+```
+
+| Option | What it does |
+|---|---|
+| [OR REPLACE](#or-replace) | Takes the place of a table of that name. |
+| [IF NOT EXISTS](#if-not-exists) | Does nothing when a table of that name is there. |
+| [LOCATION](#location) | The file, or the folder of files, to read. |
+| [PARTITIONED BY](#partitioned-by) | Reads the folders named `day=…` as a column. |
+| [Columns](#columns) | The columns and types to read, in place of the files' own. |
+| [STORED AS](#stored-as) | The format of the files: Parquet, CSV, JSON or Arrow. |
+| [OPTIONS](#options) | Settings for how CSV and JSON files are read. |
+| [UNBOUNDED](#unbounded) | Accepted for files that grow. It changes nothing. |
+| [INSERT](#insert) | Writes a new file into a folder table. |
+| [DROP](#drop) | Removes the name. The files stay. |
+
+## Replace or keep
+
+### OR REPLACE
+
+`OR REPLACE` takes the place of a table of that name, and reads the files it names from then on.
+
+**When to use it:** a table that points at the wrong folder, which should now read the right one.
+
+```sql norun
+-- Start over, so the example runs again
+DROP VIEW IF EXISTS menu;
+
+-- A table on the raw folder, which has no header line
+CREATE EXTERNAL TABLE menu (id INT, name VARCHAR)
+STORED AS CSV
+LOCATION 'raw/'
+OPTIONS ('format.has_header' 'false');
+
+-- Replace it with one on the folder that has a header line
+CREATE OR REPLACE EXTERNAL TABLE menu
+STORED AS CSV
+LOCATION 'drop/';
+
+-- The menu now reads the header folder
+SELECT *
+FROM menu
+ORDER BY id;
+```
+
+```text
++----+------+
+| id | name |
++----+------+
+| 1  | tea  |
+| 2  | cake |
++----+------+
+```
+
+### IF NOT EXISTS
+
+`IF NOT EXISTS` does nothing when a table of that name is there. The table keeps the files it already reads.
+
+**When to use it:** a script that may run twice, where the second run should not change the table.
+
+```sql norun
+-- Start over, so the example runs again
+DROP VIEW IF EXISTS menu;
+
+-- The first run makes the table on the header folder
+CREATE EXTERNAL TABLE menu STORED AS CSV LOCATION 'drop/';
+
+-- The second run finds the table, and leaves it on the same folder
+CREATE EXTERNAL TABLE IF NOT EXISTS menu STORED AS CSV LOCATION 'raw/';
+
+-- Still the header folder
+SELECT *
+FROM menu
+ORDER BY id;
+```
+
+```text
++----+------+
+| id | name |
++----+------+
+| 1  | tea  |
+| 2  | cake |
++----+------+
+```
+
+## Where the files are
+
+### LOCATION
+
+`LOCATION` names the file, or the folder, to read. A path ending in `/` reads the files of the format in that folder.
+
+**When to use it:** one file that a job writes once, read in place.
+
+```sql norun
+-- Start over, so the example runs again
+DROP VIEW IF EXISTS menu_one;
+
+-- A table that reads one file, by its path
+CREATE EXTERNAL TABLE menu_one STORED AS CSV LOCATION 'drop/menu.csv';
+
+-- The rows of that one file, in id order
+SELECT *
+FROM menu_one
+ORDER BY id;
+```
+
+```text
++----+------+
+| id | name |
++----+------+
+| 1  | tea  |
+| 2  | cake |
++----+------+
+```
+
+### PARTITIONED BY
+
+`PARTITIONED BY` names a column that comes from the folders. With the folders `day=2026-03-01/` and `day=2026-03-02/`,
+the column `day` gives each file's rows its folder's value, typed as declared. The column must be in the column list.
+
+**When to use it:** a folder with one subfolder per day, where a query often needs one day.
+
+```sql norun
+-- Start over, so the example runs again
+DROP VIEW IF EXISTS sales;
+
+-- Sales read from the day folders, with the day as a column
+CREATE EXTERNAL TABLE sales (day VARCHAR, id INT, amount DOUBLE)
+STORED AS CSV
+LOCATION 'sales/'
+PARTITIONED BY (day)
+OPTIONS ('format.has_header' 'true');
+
+-- The sales, by day and id
+SELECT day, id, amount
+FROM sales
+ORDER BY day, id;
+```
+
+```text
++------------+----+--------+
+| day        | id | amount |
++------------+----+--------+
+| 2026-03-01 | 1  | 7.0    |
+| 2026-03-02 | 2  | 4.5    |
++------------+----+--------+
+```
+
+## What the table reads
+
+### Columns
+
+With no column list, the table has the files' own columns. With one, each column is read as the type you declare.
+
+**When to use it:** a file whose types should be fixed, such as an id that must be a whole number.
+
+```sql norun
+-- Start over, so the example runs again
+DROP VIEW IF EXISTS menu_typed;
+
+-- The menu, with the id as a big number and the name as text
+CREATE EXTERNAL TABLE menu_typed (id BIGINT, name VARCHAR)
+STORED AS CSV
+LOCATION 'drop/'
+OPTIONS ('format.has_header' 'true');
+
+-- The menu, in id order
+SELECT *
+FROM menu_typed
+ORDER BY id;
+```
+
+```text
++----+------+
+| id | name |
++----+------+
+| 1  | tea  |
+| 2  | cake |
++----+------+
+```
+
+### STORED AS
+
+`STORED AS` says what the files are: `PARQUET`, `CSV`, `JSON` or `ARROW`. A file read as another format is an error, and
+the error names the file.
+
+**When to use it:** a folder of JSON files that another tool writes, one object to a line.
+
+```sql norun
+-- Start over, so the example runs again
+DROP VIEW IF EXISTS menu_json;
+
+-- A table that reads the JSON files in the json folder
+CREATE EXTERNAL TABLE menu_json STORED AS JSON LOCATION 'json/';
+
+-- The menu, in id order
+SELECT *
+FROM menu_json
+ORDER BY id;
+```
+
+```text
++----+------+
+| id | name |
++----+------+
+| 1  | tea  |
+| 2  | cake |
++----+------+
+```
+
+### OPTIONS
+
+`OPTIONS` sets how CSV and JSON files are read. For CSV, `'format.has_header'` says whether the first line is a header. When
+it isn't given, the file says. `'format.delimiter'`, `'format.quote'`, `'format.escape'`, `'format.comment'` and
+`'format.terminator'` are the other CSV settings. An option the format doesn't read is refused, and the error names it.
+
+**When to use it:** a CSV folder without a header line, such as one a tool writes for a load.
+
+```sql norun
+-- Start over, so the example runs again
+DROP VIEW IF EXISTS menu_raw;
+
+-- A table that reads the raw folder, where the first line is data
+CREATE EXTERNAL TABLE menu_raw (id INT, name VARCHAR)
+STORED AS CSV
+LOCATION 'raw/'
+OPTIONS ('format.has_header' 'false');
+
+-- The rows of the raw folder, in id order
+SELECT *
+FROM menu_raw
+ORDER BY id;
+```
+
+```text
++----+------+
+| id | name |
++----+------+
+| 3  | pie  |
+| 4  | jam  |
++----+------+
+```
+
+### UNBOUNDED
+
+`UNBOUNDED` is DataFusion's word for files that keep growing. Pondra takes it, and changes nothing: the table reads the
+files as they are each time it is read.
+
+**When to use it:** a folder that a tool keeps adding to, written in the form another engine uses for it.
+
+```sql norun
+-- Start over, so the example runs again
+DROP VIEW IF EXISTS menu_live;
+
+-- A table of a folder that keeps growing
+CREATE UNBOUNDED EXTERNAL TABLE menu_live STORED AS CSV LOCATION 'drop/';
+
+-- The rows the table reads now
+SELECT count(*) AS n
+FROM menu_live;
+```
+
+```text
++---+
+| n |
++---+
+| 2 |
++---+
+```
+
+## Writing and dropping
+
+### INSERT
+
+`INSERT INTO` a table whose `LOCATION` is a folder writes a new file into that folder, in the table's format. A column
+list fills the others with `NULL`.
+
+**When to use it:** a folder that the database should fill, which other tools then read.
+
+The insert and the read are two statements in two blocks, since a read in the same run as the write doesn't see the new file:
+
+```sql norun
+-- A folder table of events, with no header line
+CREATE OR REPLACE EXTERNAL TABLE events (id INT, name VARCHAR)
+STORED AS CSV
+LOCATION 'events/'
+OPTIONS ('format.has_header' 'false');
+
+-- Two events, written as one new file in the folder
+INSERT INTO events VALUES (1, 'one'), (2, 'two');
+```
+
+```text
+{"rows":2}
+```
+
+```sql norun
+-- The events, in id order
+SELECT *
+FROM events
+ORDER BY id;
+```
+
+```text
++----+------+
+| id | name |
++----+------+
+| 1  | one  |
+| 2  | two  |
++----+------+
+```
+
+### DROP
+
+`DROP TABLE` removes the name, and `DROP VIEW` does the same. The files stay where they are.
+
+**When to use it:** a table that is no longer needed, while the files that other tools use stay.
+
+```sql norun
+-- Start over, so the example runs again
+DROP VIEW IF EXISTS menu;
+
+-- A table on the menu folder
+CREATE EXTERNAL TABLE menu STORED AS CSV LOCATION 'drop/';
+
+-- Drop the name: the files stay
+DROP TABLE menu;
+```
+
+```text
+{"table":"menu","dropped":true}
+```
+
+The file `drop/menu.csv` is still in its folder.
+
+## Whole jobs
+
+A real task that uses several options together.
+
+### Totals per day from a folder of day files
+
+Sales that another tool writes into one folder per day. The table reads every day at once, and the totals come from
+the rows:
+
+```sql norun
+-- Start over, so the example runs again
+DROP VIEW IF EXISTS sales;
+
+-- The sales, with the day as a column from each folder's name
+CREATE EXTERNAL TABLE sales (day VARCHAR, id INT, amount DOUBLE)
+STORED AS CSV
+LOCATION 'sales/'
+PARTITIONED BY (day)
+OPTIONS ('format.has_header' 'true');
+
+-- The total amount for each day
+SELECT day, sum(amount) AS total
+FROM sales
+GROUP BY day
+ORDER BY day;
+```
+
+```text
++------------+-------+
+| day        | total |
++------------+-------+
+| 2026-03-01 | 7.0   |
+| 2026-03-02 | 4.5   |
++------------+-------+
+```
+
+## What it answers
+
+Over HTTP, each statement answers with what it did:
+
+```text
+{"table":"menu","files":true}
+{"table":"menu","unchanged":true}
+{"rows":2}
+{"table":"menu","dropped":true}
+```
+
+`files` is true when the table reads files. `unchanged` is true when `IF NOT EXISTS` found a table of that name, and left
+it as it was.
+
+## Good to know
+
+- The table is a view of the files: nothing is copied. A read sees the files as they are, so a file added to a folder
+  shows on the next read. `information_schema` lists the table as a `VIEW`.
+- A folder with no files is an empty table when the columns are declared. Without declared columns, a path with no
+  files is an error: `no file matches …`.
+- `INSERT` adds a file to a table over a folder. `UPDATE`, `DELETE` and `ALTER` are refused.
+- `STORED AS DELTA` and `STORED AS ICEBERG` are refused. Pondra reads Parquet, CSV, JSON and Arrow here.
+- A path on the node's machine is read and written only by the program that started the node: the shell, or
+  `pondra.connect("lake")`. A client over the network that names one is refused, and a URL needs a
+  [secret](/pondra/sql/create-secret/) that covers it.
+- `DROP TABLE` and `DROP VIEW` remove only the name. The files stay, and a new table can read them again.
+
+## Related
+
+- [CREATE TABLE](/pondra/sql/create-table/): tables that Pondra keeps, with rows of their own.
+- [COPY](/pondra/sql/copy/): loads files into a table once each, when the rows should be kept in the lake.
+- [Names for reading and writing](/pondra/reference/names/): a path or a URL in a query, when no table is needed at all.
+- [CREATE SECRET](/pondra/sql/create-secret/): the secret a URL needs before its files can be read.

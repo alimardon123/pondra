@@ -1,0 +1,546 @@
+---
+title: DO and scripting
+sidebar:
+  label: Scripting
+description: Hold values in a script with DECLARE, branch and loop on them, handle errors and run statements at once.
+setup: |
+  CREATE OR REPLACE TABLE stock (item VARCHAR, qty INT);
+  INSERT INTO stock VALUES ('cake', 5), ('jam', 8), ('pie', 2), ('tea', 10)
+---
+
+A **script** is SQL with control flow on top: values held in variables, branches, loops, error handlers
+and statements that run at once. Send several statements in one request and they share their variables.
+Use a script when a job has steps that depend on a value from an earlier step.
+
+The examples start from this stock, one row per item on the shelf:
+
+```sql
+-- The shelf, one row per item
+SELECT * FROM stock ORDER BY item;
+```
+
+```text
++------+-----+
+| item | qty |
++------+-----+
+| cake | 5   |
+| jam  | 8   |
+| pie  | 2   |
+| tea  | 10  |
++------+-----+
+```
+
+## Syntax
+
+```sql norun
+-- Hold a value, and set it later
+DECLARE $name [type] [= value];
+
+$name = value;
+
+-- Branch, by a condition or by a value
+IF condition THEN
+  statements
+[ELSEIF condition THEN statements]
+[ELSE statements]
+END IF;
+
+-- Branch on the value of one expression
+CASE [$x] WHEN value THEN statements … END CASE;
+
+-- Loop while a condition holds, until it holds, or over a query's rows
+WHILE condition DO statements END WHILE;
+
+REPEAT statements UNTIL condition END REPEAT;
+
+LOOP statements END LOOP;
+
+FOR r IN (query) [PARALLEL n] DO statements END FOR;
+
+-- Handle the errors of a block
+BEGIN statements EXCEPTION WHEN name THEN statements END;
+
+-- Show a message, and take a procedure's answer into variables
+PRINT value;
+
+CALL p(…) INTO $x;
+
+-- Start a statement, and wait for it later
+ASYNC statement;
+
+$handle = ASYNC statement;
+
+AWAIT ALL;
+
+AWAIT $handle;
+
+-- Build a statement from text, and give the answer
+EXECUTE IMMEDIATE 'sql' [INTO $a, …] [USING x, …];
+
+-- Stop the script, with an answer
+RETURN value;
+```
+
+| Option | What it does |
+|---|---|
+| [Declare and set](#declare-and-set) | `DECLARE $name` holds a value, and `$name = …` changes it. |
+| [IF and CASE](#if-and-case) | Branches on a condition, or on the value of one expression. |
+| [WHILE and REPEAT](#while-and-repeat) | Loops that test their condition before or after each pass. |
+| [LOOP and LEAVE](#loop-and-leave) | A loop that runs until a `LEAVE` ends it. |
+| [FOR over rows](#for-over-rows) | One pass for each row of a query, with `$r.column` as its value. |
+| [Labels with LEAVE and ITERATE](#labels-with-leave-and-iterate) | A loop with a name, so a pass can end an outer loop. |
+| [Handle an error](#handle-an-error) | `EXCEPTION WHEN` catches the errors its names give. |
+| [RAISE and ASSERT](#raise-and-assert) | Raise your own error, or fail unless a condition holds. |
+| [Build SQL from text](#build-sql-from-text) | `EXECUTE IMMEDIATE` runs a statement made as text, with `USING` values. |
+| [Run in parallel](#run-in-parallel) | `FOR … PARALLEL n` runs passes at once, and `ASYNC` starts a statement. |
+| [Print a message](#print-a-message) | `PRINT` and `RAISE NOTICE` send a notice, and the script goes on. |
+| [Call into variables](#call-into-variables) | `CALL … INTO` takes a procedure's first row into variables. |
+| [Return a value](#return-a-value) | `RETURN` stops the script, and its value is the answer. |
+
+## Declare and set
+
+`DECLARE $name` holds a value for the statements after it, in the same script. Its type and its value
+are both optional. `$name = value` sets it later, and `RESET $name` forgets it.
+
+**When to use it:** a count or a total is worked out once, and used by several statements after it.
+
+```sql
+-- The number of pieces on the shelf, worked out once
+DECLARE $left INT = (SELECT sum(qty) FROM stock);
+
+-- Sell two of them
+$left = $left - 2;
+
+-- What is left on the shelf
+SELECT $left AS remaining;
+```
+
+```text
++-----------+
+| remaining |
++-----------+
+| 23        |
++-----------+
+```
+
+## IF and CASE
+
+`IF … THEN … ELSEIF … ELSE … END IF` runs the first branch whose condition holds. `CASE $x WHEN … THEN`
+picks a branch by the value of one expression, and `CASE WHEN condition THEN` by a condition.
+
+**When to use it:** a step depends on a count, such as restocking only when a shelf runs low.
+
+```sql
+-- Count the items that are running low
+DECLARE $low = (SELECT count(*) FROM stock WHERE qty < 3);
+
+-- Restock with a fig when one is low, and say so
+IF $low > 0 THEN
+  PRINT 'low: ' || $low;
+
+  INSERT INTO stock VALUES ('fig', 6);
+END IF;
+
+-- The shelf after the check
+SELECT item, qty FROM stock ORDER BY item;
+```
+
+```text
++------+-----+
+| item | qty |
++------+-----+
+| cake | 5   |
+| fig  | 6   |
+| jam  | 8   |
+| pie  | 2   |
+| tea  | 10  |
++------+-----+
+```
+
+## Loops
+
+### WHILE and REPEAT
+
+`WHILE condition DO … END WHILE` runs while the condition holds, and tests it before each pass.
+`REPEAT … UNTIL condition END REPEAT` runs at least once, and stops when the condition holds.
+
+**When to use it:** a count goes up or down by a step, until it reaches a limit.
+
+```sql
+-- Bring the cake up by two, while it is below ten
+DECLARE $cake INT = (SELECT qty FROM stock WHERE item = 'cake');
+
+WHILE $cake < 10 DO
+  $cake = $cake + 2;
+END WHILE;
+
+-- Put the new count on the shelf
+UPDATE stock SET qty = $cake WHERE item = 'cake';
+
+-- Then a pass that runs once, and tests after
+DECLARE $tea INT = 0;
+
+REPEAT
+  $tea = $tea + 4;
+UNTIL $tea >= 10
+END REPEAT;
+
+-- The shelf after both loops
+SELECT item, qty FROM stock ORDER BY item;
+```
+
+```text
++------+-----+
+| item | qty |
++------+-----+
+| cake | 11  |
+| fig  | 6   |
+| jam  | 8   |
+| pie  | 2   |
+| tea  | 10  |
++------+-----+
+```
+
+### LOOP and LEAVE
+
+`LOOP … END LOOP` runs until a `LEAVE` ends it.
+
+**When to use it:** the number of passes is not known until one of them finds the answer.
+
+```sql
+-- Count up until the pies reach five
+DECLARE $n INT = 0;
+DECLARE $pie INT = 2;
+
+LOOP
+  $n = $n + 1;
+
+  -- Stop once there are five pies, or after six passes
+  IF $n >= 6 OR $pie >= 5 THEN
+    LEAVE;
+  END IF;
+
+  $pie = $pie + 1;
+END LOOP;
+
+-- The number of passes
+SELECT $n AS passes;
+```
+
+```text
++--------+
+| passes |
++--------+
+| 4      |
++--------+
+```
+
+### FOR over rows
+
+`FOR r IN (query) DO … END FOR` runs one pass for each row. Inside the pass, `$r.column` is that row's
+value.
+
+**When to use it:** each row of a table needs its own step, such as a restock.
+
+```sql
+-- Top up each item that is below five, one row at a time
+FOR r IN (
+  SELECT item, qty
+  FROM stock
+  WHERE qty < 5
+  ORDER BY item
+) DO
+  UPDATE stock
+  SET qty = qty + 5
+  WHERE item = $r.item;
+END FOR;
+
+-- The shelf after the top-up
+SELECT item, qty FROM stock ORDER BY item;
+```
+
+```text
++------+-----+
+| item | qty |
++------+-----+
+| cake | 11  |
+| fig  | 6   |
+| jam  | 8   |
+| pie  | 7   |
+| tea  | 10  |
++------+-----+
+```
+
+### Labels with LEAVE and ITERATE
+
+A loop with a label can be left or passed by name. `LEAVE label` ends that loop, and `ITERATE label`
+goes on with its next pass.
+
+**When to use it:** an inner loop finds a case that should end the outer loop too.
+
+```sql
+-- Look for a row with a quantity of nine or more, pass by pass
+DECLARE $found VARCHAR = 'none';
+
+scan: FOR r IN (SELECT item, qty FROM stock ORDER BY item) DO
+  -- Skip the items that are too low to bother with
+  IF $r.qty < 9 THEN
+    ITERATE scan;
+  END IF;
+
+  $found = $r.item;
+  LEAVE scan;
+END FOR scan;
+
+-- The first item with nine or more
+SELECT $found AS found;
+```
+
+```text
++-------+
+| found |
++-------+
+| cake  |
++-------+
+```
+
+## Errors
+
+### Handle an error
+
+`BEGIN … EXCEPTION WHEN name THEN … END` runs its statements, and a handler catches the errors its name
+gives. Inside a handler, `$error` is the message and `$sqlstate` is the code. A name is a Postgres code or
+a name such as `assert_failure`, and `OTHERS` catches every error.
+
+**When to use it:** a failed check should print a message, and let the rest of the script go on.
+
+```sql
+-- Check that the shelf holds at least a hundred pieces
+BEGIN
+  ASSERT (SELECT sum(qty) FROM stock) >= 100,
+    'only ' || (SELECT sum(qty) FROM stock) || ' pieces';
+
+-- The check failed: print why, and go on
+EXCEPTION WHEN assert_failure THEN
+  PRINT 'checked: ' || $error;
+END;
+
+-- The script goes on after the handler
+SELECT count(*) AS items FROM stock;
+```
+
+```text
++-------+
+| items |
++-------+
+| 5     |
++-------+
+```
+
+### RAISE and ASSERT
+
+`RAISE 'text %', $x` raises an error with the code `P0001`, and each `%` takes a value. `RAISE` alone
+raises the handled error again, inside a handler. `ASSERT condition, 'text'` raises `P0004` unless the
+condition holds.
+
+**When to use it:** a step must not go on with a value it can't use.
+
+```sql
+-- The pies on the shelf: a count below zero is a mistake
+DECLARE $pies INT = (SELECT qty FROM stock WHERE item = 'pie');
+
+ASSERT $pies >= 0, 'pies cannot be negative';
+
+-- A shelf with no pies at all is an error, with the count named in it
+IF $pies < 1 THEN
+  RAISE 'no pies left: %', $pies;
+END IF;
+
+-- The count, when the shelf has some
+SELECT $pies AS pies;
+```
+
+```text
++------+
+| pies |
++------+
+| 7    |
++------+
+```
+
+## Build SQL from text
+
+`EXECUTE IMMEDIATE 'sql'` runs a statement that is made as text, from variables. Its `USING` values are
+bound as `$1`, `$2`, … and never pasted into the text. `INTO` puts the first row's values into variables.
+`IDENTIFIER(value)` turns a value into a table or column name, where a name goes.
+
+**When to use it:** the table or the filter is not known until the job runs.
+
+```sql
+-- The item to count, and the number of pieces it must have
+DECLARE $item VARCHAR = 'tea';
+DECLARE $most INT = 7;
+DECLARE $big INT;
+
+-- Count the items that hold more than the number, from text made now
+EXECUTE IMMEDIATE 'SELECT count(*) FROM stock WHERE qty > $1' INTO $big USING $most;
+
+-- The count, and the quantity of the item named in the variable
+SELECT $big AS big,
+  (
+    SELECT qty
+    FROM IDENTIFIER('stock')
+    WHERE item = $item
+  ) AS qty;
+```
+
+```text
++-----+-----+
+| big | qty |
++-----+-----+
+| 3   | 10  |
++-----+-----+
+```
+
+## Run in parallel
+
+`FOR r IN (query) PARALLEL n DO … END FOR` runs up to `n` passes at once, from 1 to 64. `ASYNC statement`
+starts a statement and goes on, and `$handle = ASYNC statement` keeps its handle. `AWAIT $handle` waits
+for one, and `AWAIT ALL` waits for every statement started.
+
+**When to use it:** several loads are independent, and each one waits on the network or the disk.
+
+```sql
+-- A table of loaded parts
+CREATE OR REPLACE TABLE loads (part BIGINT, rows BIGINT);
+
+-- Four passes, two at a time, each loading one part
+FOR p IN (SELECT value AS n FROM generate_series(1, 4)) PARALLEL 2 DO
+  INSERT INTO loads VALUES ($p.n, (SELECT sum(qty) FROM stock));
+END FOR;
+
+-- One more load that runs at once, and waits for it
+$last = ASYNC INSERT INTO loads VALUES (5, 0);
+AWAIT $last;
+
+-- How many parts, and how many rows they hold
+SELECT count(*) AS parts, sum(rows) AS rows FROM loads;
+```
+
+```text
++-------+------+
+| parts | rows |
++-------+------+
+| 5     | 168  |
++-------+------+
+```
+
+## Messages and answers
+
+### Print a message
+
+`PRINT value` sends a notice: the console's Messages, psql's `NOTICE`, and the clients' `notices`. `RAISE NOTICE
+'text %', value` does the same, with each `%` filled in. The script goes on after either.
+
+**When to use it:** a long load should say how far it has got, without stopping.
+
+```sql
+-- Hold the number of items on the shelf
+DECLARE $n INT = 2;
+
+-- Say how many items there are, as a notice
+PRINT 'items: ' || $n;
+
+-- Say the same with a format, as a notice too
+RAISE NOTICE 'checked %', $n;
+
+-- The rest of the script runs after the notices
+SELECT $n AS n;
+```
+
+```text
+items: 2
+checked 2
++---+
+| n |
++---+
+| 2 |
++---+
+```
+
+### Call into variables
+
+`CALL p(…) INTO $x` runs a procedure and puts the first row of its answer into variables.
+
+**When to use it:** a procedure works out one number, and the script needs it for the next step.
+
+```sql
+-- A procedure that adds one to its number
+CREATE PROCEDURE add_one($n INT) AS BEGIN SELECT $n + 1 AS c; END;
+
+-- Call it with 2, and keep the answer
+CALL add_one(2) INTO $r;
+
+-- The answer, from the variable
+SELECT $r AS r;
+```
+
+```text
+r
+3
+```
+
+## Return a value
+
+`RETURN value` stops the script. The value is the script's answer, and it is what a client gets back.
+
+**When to use it:** a script that finds its answer early, and need not run the rest.
+
+```sql
+-- If the shelf is empty, the answer is zero, and nothing else runs
+DECLARE $total = (SELECT sum(qty) FROM stock);
+
+IF $total = 0 THEN
+  RETURN 0;
+END IF;
+
+-- Otherwise the answer is the total
+RETURN $total;
+```
+
+```text
++--------+
+| result |
++--------+
+| 42     |
++--------+
+```
+
+## Good to know
+
+- A `DECLARE` sent with no session is refused, since a variable belongs to a session or a script.
+- `PARALLEL` and `ASYNC` can't run inside `BEGIN … COMMIT`, since their passes would share it.
+- `LEAVE` and `RETURN` can't end a `PARALLEL` loop, since its passes run apart. `ITERATE` ends one pass.
+- A pass or an `ASYNC` statement gets a copy of the variables, so pass its results on through tables.
+- A failed pass stops the loop: no new pass starts, and the loop fails with its error.
+- A script run again with the same job (`?job=…` over HTTP, or a task's tick) writes each statement once.
+- `END` on its own closes any block. `END IF`, `END WHILE`, `END FOR` and `END LOOP` say which one, and one that names
+  another kind is refused at its line.
+- A `DECLARE` inside a `BEGIN … END` block ends with the block: a later statement can't read it.
+- `PARALLEL` takes from 1 to 64 passes at once. A number outside that is refused.
+- Other databases' spellings work too. `FOR r IN (…)` and `FOR $r IN (…)` both run, and the body reads `$r.column`.
+  `RAISE NOTICE` works as `PRINT` does, and `END IF` is accepted as Postgres and Snowflake write it. `ELSIF` works as
+  `ELSEIF` does.
+  `AWAIT ALL` is `AWAIT`, which waits for every statement started. `$x := value` is `$x = value`, and
+  `DECLARE $x type := value` is `DECLARE $x type = value`.
+- A variable holds one value: a number, text, a date, bytes, a list or a struct, not a map. It is worked out once, when it
+  is set, and bound wherever it is used.
+- `BEGIN;` and `BEGIN TRANSACTION` start a transaction. `BEGIN` followed by a statement starts a block.
+- A script's end waits for every `ASYNC` statement it started, and `AWAIT ALL` fails with the first one's error.
+
+## Related
+
+- [CREATE PROCEDURE and CALL](/pondra/sql/create-procedure/): a script you name and call again, with
+  `DO` for a block you run once.
+- [CREATE TASK](/pondra/sql/create-task/): a script that runs on a schedule, or after other tasks.
+- [Script in SQL](/pondra/guides/scripts/): a guide to the same statements, with more examples.

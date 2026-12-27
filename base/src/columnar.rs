@@ -1,7 +1,7 @@
 //! How a function of Pondra's over whole columns meets DataFusion: a body that gets every argument as an array of the rows'
 //! values and answers one (`function`: every Postgres function is made with it), the same where an argument that is one
 //! value stays one (`over_given`), and the one place that answers one value where every argument is one (`answered`).
-use datafusion::arrow::array::{new_empty_array, new_null_array, Array, ArrayRef, AsArray, StringArray, UInt32Array};
+use datafusion::arrow::array::{new_empty_array, new_null_array, Array, ArrayRef, ArrowPrimitiveType, AsArray, PrimitiveArray, StringArray, UInt32Array};
 use datafusion::arrow::compute::{cast, interleave, take};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type};
 use datafusion::common::{exec_err, Result, ScalarValue};
@@ -43,6 +43,15 @@ fn given(args: &ScalarFunctionArgs) -> Result<Vec<Given>> {
 
 type Body = dyn Fn(&ScalarFunctionArgs) -> Result<ArrayRef> + Send + Sync;
 type Marks = dyn Fn(Field, &[FieldRef]) -> Field + Send + Sync;
+
+/// `f` of each value of `a` that is there: `try_unary` for an `f` that keeps something from one row to the next.
+pub fn each_of<T: ArrowPrimitiveType, E>(a: &PrimitiveArray<T>, mut f: impl FnMut(T::Native) -> Result<T::Native, E>) -> Result<PrimitiveArray<T>, E> {
+    let mut out = Vec::with_capacity(a.len());
+    for (i, v) in a.values().iter().enumerate() {
+        out.push(if a.is_null(i) { T::Native::default() } else { f(*v)? });
+    }
+    Ok(PrimitiveArray::new(out.into(), a.nulls().cloned()))
+}
 
 /// A function by its name, any arguments its signature takes; `returns` from the arguments' types.
 struct Whole {

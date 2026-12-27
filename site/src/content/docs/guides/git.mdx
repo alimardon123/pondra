@@ -1,35 +1,39 @@
 ---
-title: Git folders
-description: Pair a project folder in the workspace with a branch of a GitHub repository, then check out, commit, pull and open pull requests from SQL with no git program; a person's token is a secret whose SCOPE says where it may go.
+title: Use Git folders
+description: Check out, commit and open pull requests on a repository's files from SQL, with no git installed.
 ---
 
-A Git folder is a folder of the workspace paired with a branch of a GitHub repository. The node talks
-to GitHub itself, so the console, or any SQL that calls a procedure, commits the project's files and
-opens pull requests, with no `git` installed. The folder holds a [project](/pondra/guides/projects/),
-and `pondra` applies it the same way.
+A Git folder is a folder of the workspace that is paired with a branch of a GitHub repository. The node talks to
+GitHub itself. So SQL can commit the project's files and open pull requests, with no `git` program installed.
+The folder holds a [project](/pondra/guides/projects/), and `pondra apply` applies it in the same way.
 
-## Give a person a token
+**When to use it:** the project lives in GitHub, and you want to check it out, commit and pull from the lake
+without a terminal.
 
-Each person keeps their own token as a secret, so commits and pull requests are theirs. Its `SCOPE`
+## Give a token
+
+Each person keeps their own token as a secret, so that commits and pull requests are theirs. The token's `SCOPE`
 says which repositories it may go to:
 
 ```sql
+-- Ann's token, for the repositories of one organization
 CREATE SECRET ann_git (TYPE git, TOKEN 'ghp_…', SCOPE 'https://github.com/acme');
 ```
 
-Grant it to the people who may use it: `GRANT USAGE ON SECRET ann_git TO ann;`. Secrets and their
-`SCOPE` are covered in [security](/pondra/guides/security/#secrets).
+Grant it to the people who may use it with `GRANT USAGE ON SECRET ann_git TO ann;`.
+[Secrets](/pondra/guides/secrets/) covers `SCOPE` and the rest.
 
-## Refused outside the scope
+### Refused outside the scope
 
-A token goes only to a repository its `SCOPE` covers. A repository outside it is refused before the
-node asks GitHub anything, and so is a folder that isn't a Git folder yet:
+A token goes only to a repository that its `SCOPE` covers. A repository outside it is refused before the node asks
+GitHub anything. So is a folder that isn't a Git folder yet:
 
 ```python
 import pondra
 
 # Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
+
 
 # Turn a refusal into the message alone
 def refused(sql):
@@ -38,6 +42,7 @@ def refused(sql):
     except RuntimeError as error:
         return str(error).split(": ", 1)[1]
     return "ran"
+
 
 # A repository outside the token's scope, then a folder that is not one yet
 print(refused(
@@ -52,11 +57,11 @@ no git secret covers https://github.com/other/sales: an admin makes one (CREATE 
 files/sales is not a Git folder: CALL git_checkout('sales', repository => …, branch => …) first
 ```
 
-## Check out a repository
+## Check out
 
-`git_checkout` copies a branch's files into the folder and writes the folder's record, which says which
-repository, branch and commit the folder matches. The first checkout names the repository; later ones
-name only the branch.
+`git_checkout` copies a branch's files into the folder, and writes the folder's record. The record says which
+repository, branch and commit the folder matches. The first checkout names the repository. Later ones name only
+the branch.
 
 ```sql norun
 -- Copy the branch's files into the folder
@@ -70,20 +75,23 @@ CALL git_checkout(
 CALL plan('files/sales');
 ```
 
-## See what changed
+## Commit and pull
 
-`pondra.git_status` lists the folder's changes since its commit as rows: `path`, `change` (`added`,
-`modified` or `deleted`), `branch` and `commit`. It reads the folder's record and its files, so it needs
-no network. `CALL git_status('sales')` gives the same rows.
+### See what changed
+
+`pondra.git_status` lists the folder's changes since its commit, as rows with `path`, `change` (`added`,
+`modified` or `deleted`), `branch` and `commit`. It reads the folder's record and its files, so it needs no
+network. `CALL git_status('sales')` gives the same rows.
 
 ```sql norun
+-- What changed in the folder since its commit
 SELECT * FROM pondra.git_status('sales');
 ```
 
-## Commit
+### Commit
 
-`git_commit` writes every changed file on top of the folder's commit and moves the branch onto it. Name
-`paths` to commit only some.
+`git_commit` writes every changed file on top of the folder's commit, and moves the branch onto it. Name `paths`
+to commit only some of them.
 
 ```sql norun
 -- Commit every changed file
@@ -93,59 +101,73 @@ CALL git_commit('sales', 'Discounts by channel');
 CALL git_commit('sales', 'Discounts', paths => ['objects/sales/discounts.sql']);
 ```
 
-- **A commit only moves the branch forward.** If someone pushed since the folder's commit, the commit is
-  refused: `main moved on since 1a2b3c4 (the folder's commit): git_pull('sales') first`. Nothing is lost.
-- **Of two commits of one folder at once**, the second is told to try again.
-
-## Pull
+### Pull
 
 `git_pull` writes the branch's new commits into the folder, so you have what others pushed.
 
 ```sql norun
+-- Bring in what others pushed
 CALL git_pull('sales');
 ```
 
-A file changed both here and on the branch, to different things, is refused by name, and nothing changes:
-commit or undo one side, then pull.
-
-## Branches
-
-`git_checkout` with a `branch` moves the folder to another branch of the same repository. A branch the
-repository lacks is made at the folder's commit, and the local changes carry over, as `git switch -c`
-does.
-
-```sql norun
-CALL git_checkout('sales', branch => 'discounts');
-```
-
-A switch to a branch that exists is refused while the folder has changes not committed, and names the
-files.
-
-A branch comes with its own database, as [`pondra branch`](/pondra/guides/environments/#branches-and-environments-on-a-team) makes one: when the
-folder is a project's (it holds a `pondra.toml`), the checkout of `discounts` first runs `CREATE DATABASE IF
-NOT EXISTS discounts CLONE prod`, as you, so your rights decide. The database is made from `[branch]`'s
-`clone`, else `prod`, with no file copied, and the answer names it (`"database": "discounts"`). A branch's name
-becomes a database's the same way: `feature/x` is `feature_x`. Git's main line, `prod` and the environments
-`pondra.toml` declares get no database: an apply changes theirs. A database that can't be made (no such
-`clone`, or no right to clone it) refuses the checkout, and nothing moves.
-
-## Pull requests
+### Open a pull request
 
 `git_pull_request` opens a pull request from the folder's branch into the repository's default branch. Name
-`base` to aim it at another.
+`base` to aim it at another branch.
 
 ```sql norun
+-- From the folder's branch into the default branch
 CALL git_pull_request('sales', title => 'Discounts by channel');
 ```
 
-## Who may do what
+[Deploy from CI](/pondra/guides/deploy-from-ci/#check-a-pull-request) shows what the pull request's job then
+checks.
+
+## Branches
+
+`git_checkout` with a `branch` moves the folder to another branch of the same repository. A branch that the
+repository lacks is made at the folder's commit, and the local changes carry over, as `git switch -c` does.
+
+```sql norun
+-- A new branch, with the changes made so far
+CALL git_checkout('sales', branch => 'discounts');
+```
+
+A switch to a branch that exists is refused while the folder has changes that aren't committed. The refusal
+names the files.
+
+When the folder is a project's (it holds a `pondra.toml`), the checkout of a new branch also makes its database.
+It first runs `CREATE DATABASE IF NOT EXISTS discounts CLONE prod`, as you, so your own rights decide. The
+database is made from `[branch]`'s `clone`, or from `prod`, and no file is copied. The answer names it, as
+`"database": "discounts"`. A branch's name becomes a database's name in the same way: `feature/x` is `feature_x`.
+[Try changes on a branch](/pondra/guides/environments/) has the rest of a branch's database.
+
+Git's main line, `prod`, and the environments that `pondra.toml` declares get no database, because an apply
+changes theirs. A database that can't be made refuses the checkout, and nothing moves.
+
+## Who may
 
 - `git_status` reads a folder, so any reader may call it.
-- `git_checkout`, `git_commit`, `git_pull` and `git_pull_request` write the workspace's files, so they need
-  a write token (or a user with the right to write). A branch's database is made with the caller's own
-  rights, as their `CREATE DATABASE … CLONE` would be.
-- A token goes only to a repository its `SCOPE` covers, over https (or to this machine), and only for those
-  with `USAGE` on the secret. It is never used to read files. Any of these procedures takes
-  `secret => 'name'` when more than one secret covers a repository.
+- `git_checkout`, `git_commit`, `git_pull` and `git_pull_request` write the workspace's files. They need a write
+  token, or a user with the right to write.
+- A token goes only to a repository that its `SCOPE` covers, over https (or to this machine), and only for the
+  people with `USAGE` on the secret. The node never uses it to read files.
+- When more than one secret covers a repository, each of these procedures takes `secret => 'name'`.
 - **GitLab** is next. `PROVIDER 'gitlab'` is refused by name for now.
 
+## Good to know
+
+- **A commit only moves the branch forward.** If someone pushed since the folder's commit, the commit is refused:
+  `main moved on since 1a2b3c4 (the folder's commit): git_pull('sales') first`. Nothing is lost.
+- **Two commits of one folder at once:** the second is told to try again.
+- **A pull that meets a change on both sides** is refused by name, and nothing changes. Commit or undo one side,
+  then pull.
+- **A switch with changes not committed** is refused, and names the files. Commit them first.
+
+## Related
+
+- [Deploy from CI](/pondra/guides/deploy-from-ci/): the check that runs on each pull request, and the approval for
+  production.
+- [Keep a project in files](/pondra/guides/projects/): what the folder holds, and the plan and apply that read it.
+- [Try changes on a branch](/pondra/guides/environments/): the database that a branch of the repository gets.
+- [Procedures](/pondra/sql/create-procedure/#built-in-calls): the `git_` calls, with their options.

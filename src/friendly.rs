@@ -73,7 +73,7 @@ const CALLS: &[&str] = &[
     "list_avg", "list_product", "unnest", "fsum", "sumkahan", "kahan_sum", "favg", "struct_insert", "struct_update",
     "transform", "len", "alias", "try", "argmax", "argmin", "arg_max_null", "arg_min_null", "arg_max_nulls_last",
     "arg_min_nulls_last", "listagg", "count_star", "arbitrary", "sum_no_overflow", "overlaps", "count_if", "countif",
-    "make_interval", "regr_avgx", "regr_avgy", "any_value", "printf",
+    "make_interval", "regr_avgx", "regr_avgy", "any_value", "printf", "string_agg",
 ];
 
 /// The functions that give quantiles of their first argument's values, in an order of its own (`within_group`).
@@ -93,7 +93,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         "tablesample", "sample", "pondra_sample", "pondra_limit_percent", "pivot", "unpivot", "rename", "apply",
         "list_apply", "array_apply", "top", "int64", "float64", "float", "number", "byteint", "within", "safe",
         "materialized", "timestamp_ntz", "timestamp", "timestamptz", "time", "vector", "interval", "max", "min",
-        "semi", "anti", "generate_series", "range", "positional", "ilike", "any", "some", "distinct", "replace",
+        "semi", "anti", "generate_series", "range", "positional", "ilike", "any", "some", "distinct", "replace", "notnull",
     ];
     forms.extend(CALLS);
     forms.extend(crate::dialect_fns::NAMES);
@@ -104,8 +104,8 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         Pass {
             name: "friendly.text",
             order: 40,
-            words: vec![],
-            marks: vec![&["^"], &[":"], &["0x"], &["0o"], &["0b"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
+            words: vec!["isnull", "notnull", "quarters", "decades", "centuries", "millennia"],
+            marks: vec![&["interval", "("], &["^"], &[":"], &["0x"], &["0o"], &["0b"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
             literals: false,
             run: Run::Text(text),
         },
@@ -194,7 +194,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             // (`CHAR VARYING`, `DEFAULT VALUES`, `ESCAPE '…'`, an array literal or
             // `ARRAY[`, a JSONPath after `->` or `->>`, a national string `N'…'`, DuckDB's `#n`)
             marks: vec![&["+0'"], &["+1'"], &["+2'"], &["+3'"], &["+4'"], &["+5'"], &["+6'"], &["+7'"], &["+8'"], &["+9'"], &["-0'"], &["-1'"], &["-2'"], &["-3'"], &["-4'"], &["-5'"], &["-6'"], &["-7'"], &["-8'"], &["-9'"],
-                &["0e"], &["1e"], &["2e"], &["3e"], &["4e"], &["5e"], &["6e"], &["7e"], &["8e"], &["9e"], &["char", "varying"], &["default", "values"], &["escape", "'"],
+                &["0e"], &["1e"], &["2e"], &["3e"], &["4e"], &["5e"], &["6e"], &["7e"], &["8e"], &["9e"], &["char", "varying"], &["default", "values"], &["with", "rollup"], &["with", "cube"], &["escape", "'"],
                 &["["], &["->", "'$"], &["->>", "'$"], &["n'"], &["~"], &["#"]],
             literals: true,
             run: Run::Wants(wants_marked),
@@ -212,6 +212,19 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 claims: "[",
                 reads: &["SELECT [x * 2 FOR x IN [1, 2, 3]] AS v", "SELECT [x FOR x IN l IF x > 1] FROM t", "SELECT [[y FOR y IN x] FOR x IN [[1, 2], [3]]] AS v"],
                 hook: Hook::Prefix(comprehension),
+            }),
+        },
+        // (Postgres's `trim(LEADING FROM x)` and `trim(FROM x, 'ab')`: sqlparser wants the characters before the FROM)
+        Pass {
+            name: "friendly.trim_from",
+            order: 21,
+            words: vec!["trim"],
+            marks: vec![],
+            literals: true,
+            run: Run::Parse(Parse {
+                claims: "trim",
+                reads: &["SELECT trim(LEADING FROM s) FROM t", "SELECT TRIM ( FROM s ) || 'x', trim(BOTH FROM s, 'ab') FROM t"],
+                hook: Hook::Prefix(trim_from),
             }),
         },
         Pass {
@@ -251,11 +264,11 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             name: "friendly.in_list",
             order: 53,
             words: vec![],
-            marks: vec![&["in", "["]],
+            marks: vec![&["in", "["], &["in", crate::passes::NAME]],
             literals: true,
             run: Run::Parse(Parse {
                 claims: "in [",
-                reads: &["SELECT 2 IN [1, 2]", "SELECT x NOT IN [1, 2] FROM t", "SELECT * FROM t WHERE x IN [1.0, 2.0] AND x > 0"],
+                reads: &["SELECT 2 IN [1, 2]", "SELECT x NOT IN [1, 2] FROM t", "SELECT * FROM t WHERE x IN [1.0, 2.0] AND x > 0", "SELECT 2 IN l, 'a' NOT IN u.tags FROM u"],
                 hook: Hook::Infix { next: in_list_next, read: in_list_read, settle: |_| {} },
             }),
         },
@@ -328,6 +341,20 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 hook: Hook::Infix { next: between_next, read: between_read, settle: |_| {} },
             }),
         },
+        // (Postgres's and DuckDB's `x ISNULL` and `x NOTNULL`, which GenericDialect reads as x under that name: `dialect::names_only`
+        // sends a value that one follows here)
+        Pass {
+            name: "friendly.nulls",
+            order: 61,
+            words: vec!["isnull", "notnull"],
+            marks: vec![],
+            literals: false,
+            run: Run::Parse(Parse {
+                claims: "isnull notnull",
+                reads: &["SELECT 1 FROM t WHERE x ISNULL", "SELECT count(*) FROM t WHERE x + 1 NOTNULL AND NOT y ISNULL", "SELECT sum(x) NOTNULL AS any FROM t"],
+                hook: Hook::Infix { next: nulls_next, read: nulls_read, settle: |_| {} },
+            }),
+        },
         // (Postgres's `|/ x` square root, `||/ x` cube root and `@ x` absolute value, which sqlparser's generic dialect reads
         // none of. `literals: false`: an e-mail address in a string has an `@`, and an INSERT of one would be
         // read once more with the statement's own text, for nothing)
@@ -366,7 +393,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        crate::text::look(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_"]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\*[^*]*\breplace\s*\(|\b(?:any|all|some)\s*\(|\bdistinct\s+from\s+'|'\s+is\s+(?:not\s+)?distinct\b|@@\w|\blocaltime(?:stamp)?\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w")]\s*\.\s*\*"#)
+        crate::text::look(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\b(?:isnull|notnull)\b|\)\s*\.\s*[a-z_"]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\*[^*]*\breplace\s*\(|\b(?:any|all|some)\s*\(|\bdistinct\s+from\s+'|'\s+is\s+(?:not\s+)?distinct\b|@@\w|\blocaltime(?:stamp)?\b|\binterval\b\s*(?:\(|-|[a-z_"$]|\d*\.\d|\d+\s+(?:quarter|millen|\w+\s+(?:preceding|following)))|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w")]\s*\.\s*\*"#)
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -394,12 +421,12 @@ fn wants_forms(sql: &str) -> bool {
 fn wants_marked(sql: &str) -> bool {
     // (the forms the rewrites below take: a timestamp's one-digit zone, a number with an exponent, a bytea
     // literal in either of its forms (matched by the word, since the escape form has no `\x` to match),
-    // a character type's Postgres name, DEFAULT VALUES, LIKE … ESCAPE, an array literal
+    // a character type's Postgres name, DEFAULT VALUES, GROUP BY … WITH ROLLUP, LIKE … ESCAPE, an array literal
     // `[…]` or `ARRAY[…]` (a `[` straight after a word, `)`, `]` or `"` is a subscript, `arr[1]`), and a JSONPath
     // after `->` or `->>` (`payload->>'$.a'`, DuckDB's and MySQL's), a national string `N'…'`, a bitwise NOT `~x`
     // (a `~` where an expression starts, not Postgres's `a ~ 'regex'`), DuckDB's `#n`, and `AT TIME ZONE`)
     static MORE: LazyLock<Regex> = LazyLock::new(|| {
-        crate::text::look(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#)
+        crate::text::look(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bwith\s+(?:rollup|cube)\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#)
     });
     MORE.is_match(sql)
 }
@@ -560,7 +587,7 @@ const ALIASED: &str = r#"(?:delete\s+from|update)\s+(?:"[^"]*"|[\w.])+\s+(as\s+)
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\^|\d_\d|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[^\W\d]\w*)\s*:[^:=]"#));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\binterval\s*\(|\b(?:quarters|decades|centuries|millennia)\b|\^|\b(?:is|not)null\b|\d_\d|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[^\W\d]\w*)\s*:[^:=]"#));
     // (a radix number whole, its digits to a word's end: a uuid's `'0b4e…'` is none, and was tokenized for it, 12-15)
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
@@ -568,7 +595,7 @@ pub fn text(sql: &str) -> Result<Cow<'_, str>> {
     let mut s = sql.to_string();
     // (each pass reads the text as the passes before it left it, tokenized again only after one of them changed it: a
     // `top` that is only a word in a string costs one tokenize, audit 11-02 L13)
-    let passes = [prefix_aliases, carets, digit_groups, radix_numbers];
+    let passes = [prefix_aliases, carets, digit_groups, radix_numbers, units, null_tests];
     let mut next = 0;
     while next < passes.len() {
         let Some(t) = Tokens::of(&s) else { break };
@@ -714,14 +741,20 @@ fn signed_base(e: &mut Expr, op: UnaryOperator) {
 }
 
 /// DuckDB's `x IN [list]` and `x NOT IN [list]`, a list in brackets where SQL takes a parenthesis: `array_has(list, x)`,
-/// which DataFusion answers as DuckDB does (false where the list holds no `x`, NULL for a NULL `x`). IN binds where
+/// which DataFusion answers as DuckDB does (false where the list holds no `x`, NULL for a NULL `x`); and `x IN l`, a list by its
+/// name or a text (`'a' IN s`), `contains(l, x)`. IN binds where
 /// sqlparser's own IN does, `Precedence::Between` (`prec_value` in dialect/mod.rs: 20), and the list is read at that too.
 const IN_LIST: u8 = 20;
 
-/// Whether the tokens ahead are `IN [`, or `NOT IN [` (unquoted words, any case).
+/// Whether the tokens ahead are `IN [` or `IN l`, or `NOT IN` them (unquoted words, any case; `IN UNNEST(l)` is generic's own).
 fn in_list_next(p: &Parser) -> Option<u8> {
     let [a, b, c] = p.peek_tokens_ref::<3>();
-    ((word_is(a, "in") && matches!(b.token, Token::LBracket)) || (word_is(a, "not") && word_is(b, "in") && matches!(c.token, Token::LBracket))).then_some(IN_LIST)
+    let list = |t: &TokenWithSpan| match &t.token {
+        Token::LBracket => true,
+        Token::Word(w) => w.keyword != Keyword::UNNEST,
+        _ => false,
+    };
+    ((word_is(a, "in") && list(b)) || (word_is(a, "not") && word_is(b, "in") && list(c))).then_some(IN_LIST)
 }
 
 /// `x [NOT] IN [list]` as `array_has(list, x)`, NOT wrapped as NOT's (`Expr::Nested`).
@@ -729,7 +762,8 @@ fn in_list_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>
     in_list_next(p)?;
     let not = p.parse_keyword(Keyword::NOT);
     p.next_token(); // (the IN that `in_list_next` saw)
-    Some(p.parse_subexpr(IN_LIST).map(|list| negated(not, templated("array_has($_1, $_2)", &[list, left.clone()]))))
+    let holds = if p.peek_token_ref().token == Token::LBracket { "array_has($_1, $_2)" } else { "contains($_1, $_2)" };
+    Some(p.parse_subexpr(IN_LIST).map(|list| negated(not, templated(holds, &[list, left.clone()]))))
 }
 
 /// Whether the tokens ahead are `[NOT] IN (` and a list whose first value begins with a query in parentheses: one of those
@@ -868,6 +902,22 @@ fn between_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>
     }))
 }
 
+/// Whether the token ahead is ISNULL or NOTNULL, which bind as `IS NULL` does.
+fn nulls_next(p: &Parser) -> Option<u8> {
+    use datafusion::sql::sqlparser::dialect::Precedence;
+    let next = p.peek_token_ref();
+    (word_is(next, "isnull") || word_is(next, "notnull")).then(|| GenericDialect {}.prec_value(Precedence::Is))
+}
+
+/// `x ISNULL` as `x IS NULL`, and `x NOTNULL` as `x IS NOT NULL`.
+fn nulls_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserError>> {
+    nulls_next(p)?;
+    let null = word_is(p.peek_token_ref(), "isnull");
+    p.next_token(); // (the word)
+    let left = Box::new(left.clone());
+    Some(Ok(if null { Expr::IsNull(left) } else { Expr::IsNotNull(left) }))
+}
+
 /// `|/ x`, `||/ x` and `@ x` as `sqrt`, `cbrt` and `abs` of `x`. `x` is read to the rank Postgres's prefix operators take
 /// (XOR's here, as `xor_read` reads it): `+`, `-`, `*` and `/` are in it, `=` and the rest are not. `@` is an operator only where
 /// whitespace follows it: `@x`, `@(` and `@5` read as they did (a name, a parameter).
@@ -940,6 +990,30 @@ fn glob_regex(p: &str) -> String {
 
 /// Whether the token is the unquoted word `word` (any case).
 fn word_is(t: &TokenWithSpan, word: &str) -> bool { matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word)) }
+
+/// `trim([BOTH | LEADING | TRAILING] FROM x[, chars])`, Postgres's with nothing before its FROM: x without the blanks, or those
+/// characters, at that end or both.
+fn trim_from(p: &mut Parser) -> Option<Result<Expr, ParserError>> {
+    let [name, open, a, b] = p.peek_tokens_ref::<4>();
+    if !word_is(name, "trim") || open.token != Token::LParen {
+        return None;
+    }
+    let (side, skipped) = match (word_is(a, "from"), word_is(b, "from")) {
+        (true, _) => (None, 3),
+        (_, true) if word_is(a, "both") => (Some(TrimWhereField::Both), 4),
+        (_, true) if word_is(a, "leading") => (Some(TrimWhereField::Leading), 4),
+        (_, true) if word_is(a, "trailing") => (Some(TrimWhereField::Trailing), 4),
+        _ => return None,
+    };
+    (0..skipped).for_each(|_| drop(p.next_token()));
+    let mut read = || {
+        let expr = Box::new(p.parse_expr()?);
+        let chars = p.consume_token(&Token::Comma).then(|| p.parse_expr()).transpose()?;
+        p.expect_token(&Token::RParen)?;
+        Ok(Expr::Trim { expr, trim_where: side.or(chars.is_some().then_some(TrimWhereField::Both)), trim_what: chars.map(Box::new), trim_characters: None })
+    };
+    Some(read())
+}
 
 fn comprehension(p: &mut Parser) -> Option<Result<Expr, datafusion::sql::sqlparser::parser::ParserError>> {
     use datafusion::sql::sqlparser::parser::ParserError;
@@ -1369,6 +1443,14 @@ fn digit_groups(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
     Ok(edits)
 }
 
+/// Postgres's and DuckDB's `x ISNULL` and `x NOTNULL`: written `x IS NULL` and `x IS NOT NULL` before anything reads the text, so a
+/// statement of Pondra's own (`CREATE TASK … AS DELETE FROM t WHERE x ISNULL`) and a function's body have them too.
+fn null_tests(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    let solid = t.solid();
+    let at = crate::dialect::null_tests(&solid.iter().map(|s| s.token).collect::<Vec<_>>());
+    Ok(at.into_iter().map(|i| (solid[i].start, solid[i].end, if matches!(solid[i].token, Token::Word(w) if w.value.eq_ignore_ascii_case("isnull")) { "IS NULL" } else { "IS NOT NULL" }.to_string())).collect())
+}
+
 /// Postgres 16's whole numbers in hexadecimal, octal and binary, `0x1F`, `0o17` and `0b101` (`_` between digit groups too):
 /// written as the decimal number they are (`radix::decimal`). The tokenizer read `0x1F` as MySQL's binary string `X'1F'`,
 /// and `0b101` as `0 AS b101`. A `0` with a word glued to it that isn't such a number is left as it was.
@@ -1387,6 +1469,78 @@ fn radix_numbers(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
         }
         if let Some(d) = crate::radix::decimal(&t.sql[start + 1..end]) {
             edits.push((start, end, d));
+        }
+    }
+    Ok(edits)
+}
+
+/// What the parser misreads of an INTERVAL: DuckDB's plurals (`INTERVAL 2 QUARTERS` was 2 seconds named "quarters"), its number in
+/// brackets (`INTERVAL (3) DAY` lost the 3), and Postgres's digits of a second before the text, `INTERVAL (2) '1.234'` (dropped).
+fn units(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    const UNITS: [&str; 20] = [
+        "year", "years", "quarter", "month", "months", "week", "weeks", "day", "days", "hour", "hours", "minute", "minutes", "second", "seconds", "millisecond", "milliseconds",
+        "microsecond", "microseconds", "decade",
+    ];
+    let word = |i: usize| match t.toks.get(i) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_ascii_lowercase()),
+        _ => None,
+    };
+    let one = |unit: &str| match unit {
+        "quarters" => Some("QUARTER"),
+        "decades" => Some("DECADE"),
+        "centuries" => Some("CENTURY"),
+        "millennia" => Some("MILLENNIUM"),
+        _ => None,
+    };
+    let is_unit = |i: usize| word(i).is_some_and(|w| UNITS.contains(&w.as_str()) || matches!(w.as_str(), "century" | "millennium") || one(&w).is_some());
+    let closed = |open: usize| {
+        let mut depth = 0;
+        (open..t.toks.len()).find(|&k| {
+            depth += i32::from(t.toks[k] == Token::LParen) - i32::from(t.toks[k] == Token::RParen);
+            depth == 0
+        })
+    };
+    let (mut edits, mut before) = (vec![], None);
+    for i in 0..t.toks.len() {
+        if matches!(t.toks[i], Token::Whitespace(_)) {
+            continue;
+        }
+        let named = before.replace(i).is_some_and(|b: usize| t.toks[b] == Token::DoubleColon || word(b).as_deref() == Some("as")); // (a type)
+        if named || word(i).as_deref() != Some("interval") {
+            continue;
+        }
+        let mut first = t.next(i);
+        if matches!(t.toks.get(first), Some(Token::Minus | Token::Plus)) {
+            first = t.next(first);
+        }
+        let mut last = match t.toks.get(first) {
+            Some(Token::LParen) => closed(first),
+            Some(Token::Word(w)) if w.keyword == Keyword::NoKeyword => Some(first),
+            Some(Token::Number(..) | Token::SingleQuotedString(_)) => Some(first),
+            _ => None,
+        };
+        // (a column with its table's name, or a call)
+        while let Some(l) = last {
+            let next = t.next(l);
+            last = match t.toks.get(next) {
+                Some(Token::Period) => Some(t.next(next)),
+                Some(Token::LParen) if matches!(t.toks[l], Token::Word(_)) => closed(next),
+                _ => break,
+            };
+        }
+        let Some(last) = last else { continue };
+        let (unit, inner) = (t.next(last), t.next(first));
+        if t.toks[first] == Token::LParen && matches!(t.toks.get(inner), Some(Token::Number(..))) && t.next(inner) == last {
+            let n = &t.sql[t.start[inner]..t.end(inner)];
+            if is_unit(unit) {
+                edits.push((t.start[first], t.end(last), format!(" {n} ")));
+            } else if matches!(t.toks.get(unit), Some(Token::SingleQuotedString(_))) && !is_unit(t.next(unit)) {
+                edits.push((t.start[first], t.end(last), " ".into()));
+                edits.push((t.end(unit), t.end(unit), format!(" SECOND({n})")));
+            }
+        }
+        if let Some(one) = word(unit).as_deref().and_then(one) {
+            edits.push((t.start[unit], t.end(unit), one.into()));
         }
     }
     Ok(edits)
@@ -1417,7 +1571,7 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 
 /// Forms other bases spell their own way, read as the spelling generic reads (a statement hook, `friendly.spelled`: `respelled`):
 /// - DuckDB's `LIMIT 25%` (and `LIMIT 25 PERCENT`), a share of the rows, as `LIMIT pondra_limit_percent(25)`, which
-///   `limit_percent_of` makes the query's share. A `%` with an operand after it (`LIMIT 25 % 7`, `% -3`, `% $1`) is a
+///   `kept_share` makes the query's share. A `%` with an operand after it (`LIMIT 25 % 7`, `% -3`, `% $1`) is a
 ///   remainder, which generic reads.
 /// - DuckDB's `TABLESAMPLE 10%` (a `BERNOULLI`, `SYSTEM` or `RESERVOIR` before the count, a parenthesis around it) as
 ///   `TABLESAMPLE 10 PERCENT`, which the tree takes as a sample.
@@ -1594,7 +1748,7 @@ fn name_read(t: &Token) -> Option<String> {
 
 /// `INSERT INTO t AS x …`, its table's name from the token `from` on: the alias left out, and each `x.c` of its ON CONFLICT and
 /// RETURNING written `t.c`, as the row is called there with no alias. No edit, so the syntax error it was, where that could
-/// mean another row: an alias `excluded`, or a subquery there that has an `x` or a `t` of its own.
+/// mean another row: an alias `excluded`, or a subquery there that has an `x` of its own, or that reads `t` and says `x.c`.
 fn insert_alias(r: &Rest, from: usize) -> Vec<Splice> {
     use Keyword as K;
     let mut table = from + r.is(from, K::TABLE) as usize;
@@ -1605,15 +1759,19 @@ fn insert_alias(r: &Rest, from: usize) -> Vec<Splice> {
     let (Some(t), true, false, Some(x)) = (name_read(r.token(table)), r.is(table + 1, K::AS), taken, name_read(r.token(table + 2)).filter(|x| x != "excluded")) else { return vec![] };
     let mut edits = vec![r.splice(table + 1, table + 3, vec![])];
     let Some(after) = r.level(table + 3).find(|&k| r.is(k, K::RETURNING) || (r.is(k, K::ON) && r.is(k + 1, K::CONFLICT))) else { return edits };
-    let subquery = (after..r.len()).any(|k| r.is(k, K::SELECT));
-    for k in after..r.len() {
-        let Some(word) = name_read(r.token(k)) else { continue };
-        let qualifies = matches!(r.token(k + 1), Token::Period) && !matches!(r.token(k - 1), Token::Period);
-        if subquery && (word == t || (word == x && !qualifies)) {
-            return vec![];
-        }
-        if word == x && qualifies {
-            edits.push(r.splice(k, k + 1, vec![Piece::Same(table, table + 1)]));
+    let word = |k: usize, name: &str| name_read(r.token(k)).is_some_and(|w| w == name);
+    let qualifies = |k: usize| matches!(r.token(k + 1), Token::Period) && !matches!(r.token(k - 1), Token::Period);
+    let renamed = |k: usize| r.is(k + 1, K::AS) || matches!(r.token(k + 1), Token::Word(w) if w.quote_style.is_some() || w.keyword == K::NoKeyword);
+    // (each subquery there, and whether it may read `t` by its name: `t.c` in it is that row's)
+    let queries = (after..r.len()).filter(|&k| *r.token(k) == Token::LParen && (r.is(k + 1, K::SELECT) || r.is(k + 1, K::WITH))).map(|k| k..r.close_of(k).unwrap_or(r.len()));
+    let queries: Vec<_> = queries.map(|q| (q.clone(), q.into_iter().any(|k| word(k, &t) && !qualifies(k) && !renamed(k)))).collect();
+    for k in (after..r.len()).filter(|&k| word(k, &x)) {
+        let mut within = queries.iter().filter(|(q, _)| q.contains(&k));
+        match qualifies(k) {
+            true if within.any(|(_, own)| *own) => return vec![],
+            true => edits.push(r.splice(k, k + 1, vec![Piece::Same(table, table + 1)])),
+            false if within.next().is_some() => return vec![],
+            false => {}
         }
     }
     edits
@@ -1941,6 +2099,8 @@ struct Friendly {
     apart: Vec<Vec<Column>>,
     /// Whether what is visited is a MATCH_RECOGNIZE's (`NAVIGATIONS`).
     matching: bool,
+    /// Whether two columns named alike in one list are left to the planner (`named_apart`).
+    left_alike: bool,
 }
 
 /// MATCH_RECOGNIZE's own calls, which its clause reads its match with: no other database's names for a function there. (Only
@@ -1950,11 +2110,15 @@ const NAVIGATIONS: [&str; 6] = ["first", "last", "prev", "next", "classifier", "
 /// The front's tree pass (`front::Trees`): DuckDB's and Snowflake's forms (`rewrite`), last.
 pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "friendly.rewrite", order: 60, looks: &["friendly.forms", "friendly.marked", "friendly.aliases", "friendly.methods"], run: tree } }
 
-fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> { Box::pin(rewrite(front, stmts)) }
+fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], facts: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
+    // (two columns named alike with no AS, `SELECT 1 a, 2 a`, are no look's: the planner refuses them, and `named_apart` names them)
+    let alike = facts.expands() || wants_aliases(crate::text::shape(facts.sql).as_str());
+    Box::pin(rewrite(front, stmts, Friendly { left_alike: !alike, ..Friendly::default() }))
+}
 
 /// `stmts` with every friendly form in them rewritten, asking the host what they need to know;
 /// whether any was.
-pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Statement]) -> Result<bool> {
+async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Statement], mut with: Friendly) -> Result<bool> {
     let before = stmts.to_vec();
     for s in stmts.iter_mut() {
         default_values(host, s).await?;
@@ -1980,7 +2144,7 @@ pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Stat
         series_names(s);
     }
     // (a stored view keeps its text: it is expanded as it is read, as its functions are)
-    crate::asks::walk(host, stmts, &mut Friendly::default()).await?;
+    crate::asks::walk(host, stmts, &mut with).await?;
     Ok(before != stmts)
 }
 
@@ -2051,7 +2215,7 @@ impl VisitorMut for Friendly {
         if self.asks.collecting() {
             return ControlFlow::Continue(());
         }
-        or_break(top(q).and_then(|_| fetch(q)).and_then(|_| order_by_all(q, n)).and_then(|_| order_positions(q)).and_then(|_| distinct_order(q)).and_then(|_| limit_percent_of(q)))
+        or_break(top(q).and_then(|_| fetch(q)).and_then(|_| order_by_all(q, n)).and_then(|_| order_positions(q)).and_then(|_| distinct_order(q)).and_then(|_| kept_share(q)))
     }
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
@@ -2158,7 +2322,9 @@ impl VisitorMut for Friendly {
                 star_fields(s, &cols)?;
                 rename(s, &cols, &apart)?;
             }
-            distinct_aliases(s);
+            if !self.left_alike {
+                distinct_aliases(s);
+            }
             sample(s)
         })())
     }
@@ -2201,7 +2367,7 @@ impl VisitorMut for Friendly {
                 }
                 or_break(unpivot(t, cols).map(|u| *t = u))
             }
-            TableFactor::Table { sample: Some(_), .. } if !self.asks.collecting() => or_break(table_sample(t)),
+            TableFactor::Table { sample: Some(_), .. } | TableFactor::Derived { lateral: false, sample: Some(_), .. } if !self.asks.collecting() => or_break(table_sample(t)),
             _ => ControlFlow::Continue(()),
         }
     }
@@ -2288,10 +2454,10 @@ fn apart(s: &mut Select, name: fn(&SelectItem) -> Option<(String, &Expr)>) {
 
 /// Each item of a SELECT list that is no column, after the first such, named by its own text (in quotes, `_1`, `_2`… where the
 /// list has that name already): two calls of one function (`trim(both 'x' from s)` beside `btrim(s, 'x')`) plan to one name,
-/// which the planner refuses. Only a statement the planner refused is changed (`named_apart`).
-fn texts_apart(s: &mut Select) {
+/// which the planner refuses. Only a statement the planner refused is changed (`named_apart`). `every`: the first too.
+fn texts_apart(s: &mut Select, every: bool) {
     let mut taken: HashSet<String> = s.projection.iter().filter_map(|i| item_name(i).map(|(n, _)| n)).collect();
-    let mut first = true;
+    let mut first = !every;
     for item in s.projection.iter_mut() {
         if item_name(item).is_some() {
             continue;
@@ -2308,6 +2474,21 @@ fn texts_apart(s: &mut Select) {
     }
 }
 
+/// Every item that is no column of the later SELECTs of a set operation named (`texts_apart`). The planner gives one with no name
+/// the name of the first SELECT's column in its place, which may be one the later list has already: `SELECT 1 AS a, 2 AS b UNION
+/// ALL SELECT 5, a FROM t`. The names of a later SELECT are never seen.
+fn later_named(body: &mut SetExpr, later: bool) {
+    match body {
+        SetExpr::SetOperation { left, right, .. } => {
+            later_named(left, later);
+            later_named(right, true);
+        }
+        SetExpr::Select(s) if later => texts_apart(s, true),
+        SetExpr::Query(q) => later_named(&mut q.body, later),
+        _ => {}
+    }
+}
+
 /// Did the planner refuse a statement (`said`) that `distinct_aliases` may have it take: one whose list names a column twice, a
 /// name given with no AS among them (`SELECT 1 a, 2 a`), which `alias_twice` doesn't look for? Every statement would pay for it.
 pub(crate) fn alike(said: &str) -> bool { said.contains("require unique expression names") || said.contains("which would be ambiguous") }
@@ -2320,7 +2501,11 @@ pub(crate) fn named_apart(stmt: &mut Statement) -> Result<bool> {
         type Break = ();
         fn post_visit_select(&mut self, s: &mut Select) -> ControlFlow<()> {
             apart(s, item_name);
-            texts_apart(s);
+            texts_apart(s, false);
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+            later_named(&mut q.body, false);
             ControlFlow::Continue(())
         }
     }
@@ -2356,7 +2541,7 @@ pub(crate) fn names_twice(stmt: &Statement) -> Result<()> {
 /// Refused (42701) where `q`, which a table's or a view's columns are made of, gives a name twice.
 pub(crate) fn made_twice(q: &Query) -> Result<()> { twice_seen(q, &[]).first().map_or(Ok(()), |name| Err(given_twice(name))) }
 
-fn given_twice(name: &str) -> anyhow::Error { crate::codes::coded("42701", format!("column \"{name}\" specified more than once")).into() }
+pub(crate) fn given_twice(name: &str) -> anyhow::Error { crate::codes::coded("42701", format!("column \"{name}\" specified more than once")).into() }
 
 /// The name a SELECT's item is written with: its AS, or a bare column's name (the last part); a quoted name as written, any
 /// other in lower case.
@@ -2671,6 +2856,7 @@ fn unalias(s: &mut Statement) -> Result<()> {
         _ => None,
     };
     let Some(TableWithJoins { relation: TableFactor::Table { name, alias, .. }, .. }) = target else { return Ok(()) };
+    ensure!(alias.as_ref().is_none_or(|a| a.columns.is_empty()), crate::codes::coded("42601", format!("{name} AS a(…): the alias of the table that is written names no columns")));
     let Some(alias) = alias.take() else { return Ok(()) };
     let Some(table) = name.0.last().and_then(|p| p.as_ident()).cloned() else { return Ok(()) };
     let alias = ident(&alias.name);
@@ -3123,6 +3309,13 @@ fn literal(t: &DataType, s: &str) -> Result<Read> {
             static ZONE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(.*\d:\d{2}(?::\d{2}(?:\.\d+)?)?)([+-])(\d)$").expect("a regex"));
             ZONE.captures(s).map_or(Read::Same, |c| Read::Text(format!("{}{}0{}:00", &c[1], &c[2], &c[3])))
         }
+        // (`'1.5'::INTERVAL DAY`, `CAST('1-5' AS INTERVAL YEAR TO MONTH)`: as the INTERVAL written so, `interval_of`)
+        DataType::Interval { fields: Some(units), precision } => {
+            let units = units.to_string().to_lowercase();
+            let (first, least) = units.split_once(" to ").unwrap_or((&units, &units));
+            let text = crate::interval_text::counted(s, least, first == "minute" && least == "second", precision.map(|d| d as u32));
+            Read::Whole(format!("INTERVAL '{}'", text.map_err(|e| crate::codes::coded(crate::interval_text::code(&e), e))?))
+        }
         DataType::Interval { fields: None, .. } => Read::Text(crate::interval_text::canonical(s).map_err(|e| crate::codes::coded(crate::interval_text::code(&e), e))?),
         DataType::Bytea => Read::Whole(crate::pg_bytea::parse(s).map(|b| crate::pg_bytea::sql(&b)).map_err(|e| crate::codes::coded(e.code, e.message))?),
         _ if numeric(t) => plain_decimal(s)?.map_or(Read::Same, Read::Text),
@@ -3201,6 +3394,62 @@ fn typed_literal(e: &mut Expr) -> Result<Option<String>> {
         // (`INTERVAL '…'` with no field after it: its text as Postgres reads it, `interval_text`)
         Expr::Interval(Interval { value, leading_field: None, leading_precision: None, last_field: None, fractional_seconds_precision: None }) => read_literal(value, &DataType::Interval { fields: None, precision: None }),
         _ => Ok(None),
+    }
+}
+
+/// An `INTERVAL` that DataFusion doesn't read, or reads otherwise than Postgres and DuckDB do: a text or a number that its unit
+/// cuts (`INTERVAL '1.5' DAY` is 1 day), one of several units (`INTERVAL '1-5' YEAR TO MONTH`) or of a unit that is
+/// DuckDB's alone, as the text of that interval (`interval_text::counted`); and a number of units that is worked out, DuckDB's
+/// `INTERVAL (n * 5) MINUTE` and BigQuery's `INTERVAL n DAY`. None: as it is written.
+fn interval_of(i: &Interval) -> Result<Option<Expr>> {
+    fn written(e: &Expr) -> Option<String> {
+        match e {
+            Expr::Nested(e) => written(e),
+            Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => Some(s.clone()),
+            Expr::Value(ValueWithSpan { value: Value::Number(n, _), .. }) if !n.contains(['e', 'E']) => Some(n.to_string()),
+            Expr::UnaryOp { op: UnaryOperator::Minus, expr } => written(expr).filter(|n| n.starts_with(|c: char| c.is_ascii_digit() || c == '.')).map(|n| format!("-{n}")),
+            _ => None,
+        }
+    }
+    let unit = |f: &DateTimeField| f.to_string().to_lowercase().trim_end_matches('s').to_string();
+    let Some(first) = &i.leading_field else {
+        // (`INTERVAL (n || ' days')`: a text that is worked out; one written out has its place in `typed_literal`)
+        return Ok(match (written(&i.value), &*i.value) {
+            (None, Expr::Nested(e)) => Some(Expr::Nested(Box::new(templated("CAST($_1 AS INTERVAL)", &[(**e).clone()])))),
+            _ => None,
+        });
+    };
+    let first = unit(first);
+    let least = i.last_field.as_ref().map_or_else(|| first.clone(), unit);
+    // (`SECOND(2)`: the digits of a second, which the standard's `SECOND(4, 2)` says second)
+    let digits = i.fractional_seconds_precision.or(i.leading_precision);
+    match written(&i.value) {
+        Some(n) => {
+            let whole = n.strip_prefix('-').unwrap_or(&n).bytes().all(|b| b.is_ascii_digit());
+            if whole && i.last_field.is_none() && digits.is_none() && !matches!(least.as_str(), "quarter" | "millennium" | "millenium") && matches!(*i.value, Expr::Value(_)) {
+                // (`INTERVAL '3' DAY`, as a window's frame takes it alone)
+                let quoted = || Expr::Interval(Interval { value: Box::new(Expr::value(Value::SingleQuotedString(n))), ..i.clone() });
+                return Ok(matches!(&*i.value, Expr::Value(v) if matches!(v.value, Value::Number(..))).then(quoted));
+            }
+            let least = if least == "millenium" { "millennium" } else { &least };
+            let text = crate::interval_text::counted(&n, least, first == "minute" && least == "second", digits.map(|d| d as u32)).map_err(|e| crate::codes::coded(crate::interval_text::code(&e), e))?;
+            Ok(Some(Expr::Interval(Interval { value: Box::new(Expr::value(Value::SingleQuotedString(text))), leading_field: None, leading_precision: None, last_field: None, fractional_seconds_precision: None })))
+        }
+        None => {
+            let Some((one, whole)) = crate::dialect_fns::one_of(&least).filter(|_| i.last_field.is_none() && digits.is_none()) else { return Ok(None) };
+            let form = if whole { format!("(trunc(CAST($_1 AS DOUBLE)) * INTERVAL '{one}')") } else { format!("(CAST($_1 AS DOUBLE) * INTERVAL '{one}')") };
+            Ok(Some(templated(&form, &[(*i.value).clone()])))
+        }
+    }
+}
+
+/// Whether an argument is an INTERVAL as it is written: a literal, a cast to one, or a number of units (`interval_of`).
+pub(crate) fn an_interval(e: &Expr) -> bool {
+    match e {
+        Expr::Interval(_) | Expr::Cast { data_type: DataType::Interval { .. }, .. } => true,
+        Expr::Nested(e) => an_interval(e),
+        Expr::BinaryOp { op: BinaryOperator::Multiply, right, .. } => matches!(&**right, Expr::Interval(_)),
+        _ => false,
     }
 }
 
@@ -3382,6 +3631,7 @@ fn dot_calls(stmts: &mut [Statement], made: &dyn Fn(&Function) -> bool) {
                     f.name = ObjectName::from(vec![name]);
                     let first = parts.remove(0);
                     called(f, compound(Expr::Identifier(first), parts.into_iter().map(|i| AccessExpr::Dot(Expr::Identifier(i))).collect()));
+                    as_called(e);
                 }
                 Expr::CompoundFieldAccess { .. } if dot_called(e) => {
                     let Expr::CompoundFieldAccess { root, access_chain } = std::mem::replace(e, Expr::value(Value::Null)) else { unreachable!() };
@@ -3391,6 +3641,7 @@ fn dot_calls(stmts: &mut [Statement], made: &dyn Fn(&Function) -> bool) {
                             AccessExpr::Dot(Expr::Function(mut f)) if matches!(f.args, FunctionArguments::List(_)) => {
                                 called(&mut f, compound(on, std::mem::take(&mut pending)));
                                 on = Expr::Function(f);
+                                as_called(&mut on);
                             }
                             a => pending.push(a),
                         }
@@ -3401,6 +3652,14 @@ fn dot_calls(stmts: &mut [Statement], made: &dyn Fn(&Function) -> bool) {
             }
             ControlFlow::<()>::Continue(())
         });
+    }
+}
+
+/// A call of a function sqlparser reads in a grammar of its own (`trim(s)`, `ceil(x)`) as the tree its text reads as.
+fn as_called(e: &mut Expr) {
+    let own = matches!(e, Expr::Function(f) if ["ceil", "floor", "overlay", "substr", "substring", "trim"].contains(&function_name(f).as_str()));
+    if let Some(read) = own.then(|| expr(&crate::text::print(&*e)).ok()).flatten() {
+        *e = read;
     }
 }
 
@@ -3438,34 +3697,26 @@ async fn default_values<H: crate::front::Host + ?Sized>(host: &H, s: &mut Statem
     Ok(true)
 }
 
-/// SQL Server's `SELECT TOP n …` (or `TOP (n)`) as `LIMIT n`, where the query is that select. A TOP in a UNION's branch
-/// is left to DataFusion's refusal.
-fn top(q: &mut Query) -> Result<()> {
+/// SQL Server's `SELECT TOP n [PERCENT] [WITH TIES] …` (or `TOP (n)`) as the standard's `FETCH FIRST n [PERCENT] ROWS ONLY | WITH
+/// TIES`, where the query is that select: whoever wraps the select next leaves the rows to keep to the query. A TOP in a UNION's
+/// branch is left to DataFusion's refusal.
+pub(crate) fn top(q: &mut Query) -> Result<()> {
     let SetExpr::Select(s) = &mut *q.body else { return Ok(()) };
     let Some(t) = s.top.take() else { return Ok(()) };
-    if t.with_ties || t.percent {
-        return Err(crate::codes::coded("0A000", format!("SELECT TOP … {}: not taken; LIMIT n", if t.percent { "PERCENT" } else { "WITH TIES" })));
-    }
+    ensure!(q.fetch.is_none() && !matches!(&q.limit_clause, Some(LimitClause::LimitOffset { limit: Some(_), .. } | LimitClause::OffsetCommaLimit { .. })), crate::codes::coded("42601", "SELECT TOP and LIMIT together: write one of them (LIMIT n)"));
     let n = match t.quantity {
         Some(TopQuantity::Expr(e)) => e,
         Some(TopQuantity::Constant(c)) => number(c),
         None => return Err(crate::codes::coded("42601", "SELECT TOP without a number: LIMIT n")),
     };
-    match &mut q.limit_clause {
-        None => q.limit_clause = Some(LimitClause::LimitOffset { limit: Some(n), offset: None, limit_by: vec![] }),
-        Some(LimitClause::LimitOffset { limit: l @ None, .. }) => *l = Some(n),
-        _ => return Err(crate::codes::coded("42601", "SELECT TOP and LIMIT together: write one of them (LIMIT n)")),
-    }
+    q.fetch = Some(Fetch { with_ties: t.with_ties, percent: t.percent, quantity: Some(n) });
     Ok(())
 }
 
-/// `FETCH FIRST n ROWS ONLY` as `LIMIT n`.
+/// `FETCH FIRST n ROWS ONLY` as `LIMIT n`; the others are `kept_share`'s.
 fn fetch(q: &mut Query) -> Result<()> {
-    let Some(f) = q.fetch.take() else { return Ok(()) };
-    if f.with_ties || f.percent {
-        return Err(crate::codes::coded("0A000", format!("FETCH FIRST … {}: not taken; write LIMIT n", if f.percent { "PERCENT" } else { "WITH TIES" })));
-    }
-    let n = f.quantity.unwrap_or_else(|| expr("1").expect("a literal"));
+    let Some(f) = q.fetch.take_if(|f| !f.with_ties && !f.percent) else { return Ok(()) };
+    let n = f.quantity.unwrap_or_else(|| number(1));
     match &mut q.limit_clause {
         None => q.limit_clause = Some(LimitClause::LimitOffset { limit: Some(n), offset: None, limit_by: vec![] }),
         Some(LimitClause::LimitOffset { limit: l @ None, .. }) => *l = Some(n),
@@ -3510,50 +3761,92 @@ fn order_by_all(q: &mut Query, n: Option<usize>) -> Result<()> {
     Ok(())
 }
 
-/// Is a query's LIMIT a share of its rows (`limit_percent_of`)?
-pub(crate) fn limits_percent(q: &Query) -> bool {
-    matches!(&q.limit_clause, Some(LimitClause::LimitOffset { limit: Some(Expr::Function(f)), .. }) if function_name(f) == "pondra_limit_percent")
+/// How many of its rows a query keeps, past its OFFSET, where a LIMIT can't say it: a share of them, or as many and those that
+/// tie with the last.
+pub(crate) struct Share {
+    n: Expr,
+    /// Of a hundred: what makes the share a whole number.
+    percent: Option<&'static str>,
+    ties: bool,
 }
 
-/// DuckDB's `LIMIT 25%` (`LIMIT pondra_limit_percent(25)` from the hook `respelled`), a share from 0% to 100% (22003 past it,
-/// as DuckDB): of the query's n rows, in its order and
-/// past its OFFSET k, the first `floor(n * 25 / 100)`. The query is numbered by its ORDER BY's keys, read as its answer's
-/// columns (`ORDER BY 2` the second's name; one the answer doesn't have is selected beside it and left out at the end,
-/// `sort_names::keys`), and counted, beside its own rows:
+/// `q`'s, where it says one: DuckDB's `LIMIT 25%` (`LIMIT pondra_limit_percent(25)` from the hook `respelled`), whose share is cut
+/// to a whole number, or `FETCH FIRST n [PERCENT] ROWS ONLY | WITH TIES` (the standard's; SQL Server's TOP by `top`), whose share
+/// goes up to one.
+pub(crate) fn share_of(q: &Query) -> Option<Share> {
+    if let Some(LimitClause::LimitOffset { limit: Some(Expr::Function(f)), .. }) = &q.limit_clause {
+        if let ("pondra_limit_percent", [n]) = (function_name(f).as_str(), args(f).as_slice()) {
+            return Some(Share { n: (*n).clone(), percent: Some("floor"), ties: false });
+        }
+    }
+    let f = q.fetch.as_ref().filter(|f| f.with_ties || f.percent)?;
+    Some(Share { n: f.quantity.clone().unwrap_or_else(|| number(1)), percent: f.percent.then_some("ceil"), ties: f.with_ties })
+}
+
+/// A query that keeps a share of its rows, or those that tie with its last too (`share_of`). A share is from 0% to 100% (22003 past
+/// it, as DuckDB): of the query's n rows, in its order and past its OFFSET k, the first `floor(n * 25 / 100)`. The query is numbered
+/// by its ORDER BY's keys, read as its answer's columns (`ORDER BY 2` the second's name; one the answer doesn't have is selected
+/// beside it and left out at the end, `sort_names::keys`), and counted, beside its own rows:
 /// `SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER (ORDER BY keys) AS __pondra_n, count(*)
 /// OVER () AS __pondra_c FROM (query) …) … WHERE __pondra_n > k AND __pondra_n <= k + floor(__pondra_c * 25 / 100.0)`.
-fn limit_percent_of(q: &mut Query) -> Result<()> {
-    if !limits_percent(q) {
-        return Ok(());
-    }
-    let Some(LimitClause::LimitOffset { limit: Some(Expr::Function(f)), offset, .. }) = &q.limit_clause else { return Ok(()) };
-    let given = args(f);
-    let [share] = given.as_slice() else { bail!("pondra_limit_percent takes the share") };
-    let (share, k) = (share.to_string(), offset.as_ref().map_or_else(|| "0".to_string(), |o| o.value.to_string()));
-    // (a NULL share is no rows, as the share's sum makes it)
-    ensure!(share.eq_ignore_ascii_case("null") || share.parse::<f64>().is_ok_and(|p| (0.0..=100.0).contains(&p)), crate::codes::coded("22003", format!("LIMIT {share}%: a share of the rows is from 0% to 100%")));
+/// WITH TIES the last one kept is told by `rank()` over the same keys, one number for all rows that tie.
+fn kept_share(q: &mut Query) -> Result<()> {
+    let Some(Share { n, percent, ties }) = share_of(q) else { return Ok(()) };
+    // (while the query says its share: `keys` then gives an item with no name one)
     let mut hidden = None;
     if let Some((kind, more)) = crate::sort_names::keys(q, None, false) {
         q.order_by = Some(OrderBy { kind, interpolate: None });
         hidden = if more.is_empty() { None } else { crate::sort_names::hide(q, more) };
     }
+    let limit = match q.limit_clause.take() {
+        Some(LimitClause::LimitOffset { limit, offset, .. }) => {
+            ensure!(limit.is_none() || q.fetch.is_none(), crate::codes::coded("42601", "FETCH FIRST and LIMIT together: write one of them (LIMIT n, or FETCH FIRST n ROWS ONLY)"));
+            offset.map(|o| o.value)
+        }
+        _ => None,
+    };
+    let (said, k) = (n.to_string(), limit.map(|k| if matches!(k, Expr::Value(_)) { k.to_string() } else { format!("coalesce({k}, 0)") }));
+    if percent.is_some() {
+        // (a NULL share is no rows, as the share's sum makes it)
+        ensure!(said.eq_ignore_ascii_case("null") || said.parse::<f64>().is_ok_and(|p| (0.0..=100.0).contains(&p)), crate::codes::coded("22003", format!("LIMIT {said}%: a share of the rows is from 0% to 100%")));
+    } else {
+        ensure!(!said.starts_with('-'), crate::codes::coded("2201W", "LIMIT must not be negative"));
+        ensure!(!said.eq_ignore_ascii_case("null"), crate::codes::coded("2201W", "row count cannot be null in FETCH FIRST ... WITH TIES clause"));
+    }
+    ensure!(!ties || q.order_by.is_some(), crate::codes::coded("42601", "WITH TIES cannot be specified without ORDER BY clause"));
+    let form = if percent.is_some() { "LIMIT …%" } else { "WITH TIES" };
     let keys = match q.order_by.take() {
         Some(OrderBy { kind: OrderByKind::Expressions(es), .. }) => es,
-        Some(_) => bail!(crate::codes::coded("0A000", "LIMIT …%: ORDER BY ALL over * names no column here; order by the columns' names")),
+        Some(_) => bail!(crate::codes::coded("0A000", format!("{form}: ORDER BY ALL over * names no column here; order by the columns' names"))),
         None => vec![],
     };
     let keys = keys.into_iter().map(|mut o| {
         o.expr = match o.expr {
             Expr::Value(ValueWithSpan { value: Value::Number(i, _), .. }) => match i.parse().ok().and_then(|i| output_name(&q.body, i)) {
                 Some(name) => Expr::Identifier(name),
-                None => bail!(crate::codes::coded("0A000", format!("LIMIT …% ordered by column {i}: it has no name here; order by its name, or give it one (AS …)"))),
+                None => bail!(crate::codes::coded("0A000", format!("{form} ordered by column {i}: it has no name here; order by its name, or give it one (AS …)"))),
             },
             Expr::CompoundIdentifier(mut names) => Expr::Identifier(names.pop().expect("a name")),
             e => e,
         };
         Ok(o)
     }).collect::<Result<Vec<_>>>()?;
-    let template = format!("SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER () AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT 1) AS __pondra_q) AS __pondra_r WHERE __pondra_n > {k} AND __pondra_n <= {k} + floor(__pondra_c * {share} / 100.0) ORDER BY __pondra_n");
+    // (only what is asked for is worked out: `rank() <= n` alone is a first rows' step)
+    let numbers = [
+        (k.is_some() || !ties).then_some("row_number() OVER () AS __pondra_n"),
+        ties.then_some("rank() OVER () AS __pondra_t"),
+        percent.map(|_| "count(*) OVER () AS __pondra_c"),
+    ];
+    let numbers: Vec<&str> = numbers.into_iter().flatten().collect();
+    let names: Vec<&str> = numbers.iter().filter_map(|n| n.rsplit(' ').next()).collect();
+    let most = percent.map_or_else(|| said.clone(), |whole| format!("{whole}(__pondra_c * {said} / 100.0)"));
+    let (first, last) = (names[0], if ties { "__pondra_t" } else { "__pondra_n" });
+    let kept = match k {
+        None => format!("{last} <= {most}"),
+        // (none kept: nor those that tie with the last one passed over)
+        Some(k) => format!("__pondra_n > {k} AND {last} <= {k} + {most}{}", if ties { format!(" AND {most} > 0") } else { String::new() }),
+    };
+    let template = format!("SELECT * EXCLUDE ({}) FROM (SELECT *, {} FROM (SELECT 1) AS __pondra_q) AS __pondra_r WHERE {kept} ORDER BY {first}", names.join(", "), numbers.join(", "));
     let Statement::Query(mut w) = crate::parsed::once(&template)?.remove(0) else { unreachable!("a query") };
     let SetExpr::Select(outer) = &mut *w.body else { unreachable!("a select") };
     if let (SelectItem::Wildcard(WildcardAdditionalOptions { opt_exclude: Some(ExcludeSelectItem::Multiple(own)), .. }), Some(ExcludeSelectItem::Multiple(more))) = (&mut outer.projection[0], hidden) {
@@ -3561,12 +3854,17 @@ fn limit_percent_of(q: &mut Query) -> Result<()> {
     }
     let TableFactor::Derived { subquery: numbered, .. } = &mut outer.from[0].relation else { unreachable!("a derived table") };
     let SetExpr::Select(inner) = &mut *numbered.body else { unreachable!("a select") };
-    if let SelectItem::ExprWithAlias { expr: Expr::Function(Function { over: Some(WindowType::WindowSpec(spec)), .. }), .. } = &mut inner.projection[1] {
-        spec.order_by = keys;
+    for item in &mut inner.projection {
+        // (each number goes by the query's keys, but the rows' count)
+        if let SelectItem::ExprWithAlias { expr: Expr::Function(Function { over: Some(WindowType::WindowSpec(spec)), .. }), alias } = item {
+            if alias.value != "__pondra_c" {
+                spec.order_by = keys.clone();
+            }
+        }
     }
     let TableFactor::Derived { subquery: rows, .. } = &mut inner.from[0].relation else { unreachable!("a derived table") };
     std::mem::swap(&mut rows.body, &mut q.body);
-    (q.body, q.order_by, q.limit_clause) = (w.body, w.order_by, None);
+    (q.body, q.order_by, q.limit_clause, q.fetch) = (w.body, w.order_by, None, None);
     Ok(())
 }
 
@@ -3642,9 +3940,9 @@ fn within_group(f: &mut Function) -> Result<()> {
 }
 
 /// MySQL's and DuckDB's `group_concat(x [ORDER BY …] [SEPARATOR ', '])`, and DuckDB's `group_concat(x, sep)` and
-/// `listagg(x[, sep])`: `string_agg(x, ', ' [ORDER BY …])`, its separator `,` when none is given.
+/// `listagg(x[, sep])`: `string_agg(x, ', ' [ORDER BY …])`, its separator `,` when none is given, `string_agg(x)`'s too.
 fn group_concat(f: &mut Function) {
-    if !matches!(function_name(f).as_str(), "group_concat" | "listagg") {
+    if !matches!(function_name(f).as_str(), "group_concat" | "listagg" | "string_agg") {
         return;
     }
     let FunctionArguments::List(l) = &mut f.args else { return };
@@ -3792,7 +4090,7 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                     _ => format!("coalesce({})", tries.join(", ")),
                 }
             }
-            _ if name == "strptime" => format!("to_timestamp({}, {})", t[0], t[1]),
+            _ if name == "strptime" => crate::dialect_fns::clock_of(&t[0], &t[1]),
             _ => return Err(crate::codes::coded("0A000", "try_strptime(s, format): the format is a literal, as DuckDB's codes are read")),
         },
         ("epoch", 1) => format!("date_part('epoch', {})", t[0]),
@@ -3862,7 +4160,7 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             format!("({}) + {n} * INTERVAL '1 {one}'", t[2])
         }
         ("date_subtract", 2) => format!("({}) - ({})", t[0], t[1]), // (Postgres's: of an interval alone)
-        ("date_add" | "date_sub", 2) if matches!(a[1], Expr::Interval(_) | Expr::Cast { data_type: DataType::Interval { .. }, .. }) => format!("({}) {} {}", t[0], if name == "date_add" { "+" } else { "-" }, t[1]),
+        ("date_add" | "date_sub", 2) if an_interval(a[1]) => format!("({}) {} {}", t[0], if name == "date_add" { "+" } else { "-" }, t[1]),
         ("date_add" | "date_sub", 2) if !matches!(a[1], Expr::Cast { .. }) => format!("{name}({}, CAST({} AS INT))", t[0], t[1]),
         _ => return Ok(None),
     }))
@@ -3995,8 +4293,17 @@ pub(crate) fn calls_written(e: &mut Expr) {
     });
 }
 
-/// One expression's own forms.
+/// One expression's own forms (a call's FILTER goes with what it is written as: `dropped_clauses`).
 fn expression(e: &mut Expr) -> Result<()> {
+    let filtered = match e {
+        Expr::Function(f) => f.filter.clone().map(|only| (crate::text::object(&f.name), only)),
+        _ => None,
+    };
+    respelt(e)?;
+    filtered.map_or(Ok(()), |(name, only)| crate::dropped_clauses::kept(&name, &only, e))
+}
+
+fn respelt(e: &mut Expr) -> Result<()> {
     // (`x = ANY(list)`, `x <> ALL(list)`, `x LIKE ANY (…)`: `any_of`)
     if let Some(call) = over_a_list(e) {
         *e = call;
@@ -4027,6 +4334,12 @@ fn expression(e: &mut Expr) -> Result<()> {
     if let Expr::UnaryOp { op: UnaryOperator::BitwiseNot, expr } = e {
         *e = templated("pondra_bit_not($_1)", &[(**expr).clone()]);
         return Ok(());
+    }
+    if let Expr::Interval(i) = e {
+        if let Some(read) = interval_of(i)? {
+            *e = read;
+            return Ok(());
+        }
     }
     // (DataFusion's planner puts the sign in the text, so `-INTERVAL '1 day 2 hours'` lost it past the first field: in
     // parentheses it is negated whole, as every database has it)
@@ -4400,17 +4713,22 @@ pub(crate) enum PathStep {
     Key(String),
     /// An array's element by position, from the end when negative (`[-1]`, `[#-1]`).
     Index(i64),
-    /// A pointer's digit part as written: an object's member, or an array's element when the digits spell an index.
+    /// A pointer's part that may name a place, as written: an object's member, or an array's element when its digits spell
+    /// an index (`-` is the place past the end).
     Digits(String),
+    /// `[#]`, the place past an array's end: nothing is there to read, and `json_set` and `json_insert` add there.
+    End,
 }
 
 /// A JSON path as its steps. `duck` reads DuckDB's grammar, which json_extract and json_extract_string take: `$.a.b[0]`,
-/// `$.1` (a key), `$[-1]` and `$[#-1]` (from the end), `$."a b"`, `$['a']`, a pointer `/a/0` (`~0` and `~1` escapes, a digit
-/// part as `Digits`), `''` (the document itself) and a bare text (one key). Without it, the grammar of `json_path`: a pointer's
-/// digits are indexes, and a bare text is one key. A wildcard (`*`) answers a list, so it is refused in both.
+/// `$.1` (a key), `$[-1]` and `$[#-1]` (from the end), `$[#]` (past the end), `$."a b"`, `$['a']`, a pointer `/a/0` (`~0` and
+/// `~1` escapes, a part that may name a place as `Digits`), `''` (the document itself) and a bare text (one key). Without it,
+/// the grammar of `json_path`: a pointer's digits are indexes, and a bare text is one key. A name after a dot goes on to the
+/// next dot or bracket (`$.a-b`, `$.@id`). A wildcard (`*`, `..`) answers a list, so it is refused in both.
 pub(crate) fn json_steps(path: &str, duck: bool) -> Result<Vec<PathStep>> {
-    if duck && (path == "*" || path.starts_with("$.*") || path.starts_with("$[*]")) {
-        return Err(crate::codes::coded("0A000", format!("{path}: a wildcard (*) path answers a list, which Pondra doesn't read: name each key or index")));
+    let wildcard = || crate::codes::coded("0A000", format!("{path}: a wildcard (* or ..) path answers a list, which Pondra doesn't read: name each key or index"));
+    if duck && path == "*" {
+        return Err(wildcard());
     }
     if duck && path.is_empty() {
         return Ok(vec![]);
@@ -4421,7 +4739,7 @@ pub(crate) fn json_steps(path: &str, duck: bool) -> Result<Vec<PathStep>> {
             .map(|k| {
                 let key = k.replace("~1", "/").replace("~0", "~");
                 match (duck, k.parse::<u64>()) {
-                    (true, _) if !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()) => PathStep::Digits(k.to_string()),
+                    (true, _) if k == "-" || (!k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) => PathStep::Digits(k.to_string()),
                     (true, _) => PathStep::Key(key),
                     (false, Ok(n)) => PathStep::Digits(n.to_string()),
                     (false, Err(_)) => PathStep::Key(key),
@@ -4431,10 +4749,13 @@ pub(crate) fn json_steps(path: &str, duck: bool) -> Result<Vec<PathStep>> {
     }
     let Some(mut p) = path.strip_prefix('$') else { return Ok(vec![PathStep::Key(path.to_string())]) };
     // (groups: 1 a name after a dot, 2 a number after a dot, 3 a double-quoted key after a dot, 4 an index, 5 `#-n`,
-    // 6 and 7 a quoted key in brackets)
-    static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:\.([^\W\d]\w*)|\.(\d+)|\."((?:[^"\\]|\\.)*)"|\[(-?\d+)\]|\[#(-\d+)\]|\['((?:[^'\\]|\\.)*)'\]|\["((?:[^"\\]|\\.)*)"\])"#).expect("a regex"));
+    // 6 and 7 a quoted key in brackets, 8 `#`)
+    static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:\.([^."'\[*\d][^.\[]*)|\.(\d[^.\[]*)|\."((?:[^"\\]|\\.)*)"|\[(-?\d+)\]|\[#(-\d+)\]|\['((?:[^'\\]|\\.)*)'\]|\["((?:[^"\\]|\\.)*)"\]|\[(#)\])"#).expect("a regex"));
     let mut steps = Vec::new();
     while !p.is_empty() {
+        if duck && [".*", "[*", ".."].iter().any(|w| p.starts_with(w)) {
+            return Err(wildcard());
+        }
         let m = PART.captures(p).ok_or_else(|| crate::codes::coded("22023", format!("a JSON path the json functions take: $.a.b[0] (not {path})")))?;
         let group = |i: usize| m.get(i).map(|g| g.as_str());
         let key = group(1).or(group(3)).or(group(6)).or(group(7)).or(group(2).filter(|_| duck));
@@ -4445,6 +4766,7 @@ pub(crate) fn json_steps(path: &str, duck: bool) -> Result<Vec<PathStep>> {
             (None, Some(n), _) if duck => PathStep::Index(n.parse::<i64>().with_context(|| format!("a JSON path's index is too large: {path}"))?),
             (None, Some(n), _) => PathStep::Digits(n.to_string()),
             (None, None, Some(n)) => PathStep::Index(n.parse::<i64>().with_context(|| format!("a JSON path's index is too large: {path}"))?),
+            (None, None, None) if duck && group(8).is_some() => PathStep::End,
             (None, None, None) => bail!(crate::codes::coded("22023", format!("a JSON path the json functions take: $.a.b[0] (not {path})"))),
         });
         p = &p[m.get(0).expect("a match").end()..];
@@ -4460,6 +4782,7 @@ fn json_keys(steps: &[PathStep]) -> Vec<String> {
             PathStep::Key(k) => quote(k),
             PathStep::Index(n) => n.to_string(),
             PathStep::Digits(d) => d.clone(),
+            PathStep::End => i64::MAX.to_string(), // (no array has an element there)
         })
         .collect()
 }
@@ -4484,8 +4807,11 @@ fn whole_number(e: &Expr) -> bool {
 /// reads as an index). A list is `make_array` of such reads, where the document is a column or a literal. `duck` reads
 /// DuckDB's grammar (`json_steps`); without it a path is a literal, as `json_path` takes it.
 fn json_call(name: &str, doc: &Expr, path: &Expr, duck: bool) -> Result<String> {
-    let as_json = name == "json_extract";
-    let (fast, run) = if as_json { ("json_get_json", "pondra_json_at") } else { ("json_as_text", "pondra_json_at_text") };
+    let (fast, run) = match name {
+        "json_extract" => (Some("json_get_json"), "pondra_json_at"),
+        "json_value" => (None, "pondra_json_value"), // (a scalar's text: NULL where the path reaches an object or an array)
+        _ => (Some("json_as_text"), "pondra_json_at_text"),
+    };
     if matches!(doc, Expr::Value(ValueWithSpan { value: Value::Null, .. })) {
         return Ok("CAST(NULL AS TEXT)".into()); // (a bare NULL has no type of its own, which the reads want)
     }
@@ -4496,19 +4822,17 @@ fn json_call(name: &str, doc: &Expr, path: &Expr, duck: bool) -> Result<String> 
             let steps = json_steps(p, duck)?;
             let at_run_time = steps.iter().any(|s| match s {
                 PathStep::Key(k) => k.parse::<isize>().is_ok(),
-                PathStep::Digits(_) => true,
+                PathStep::Digits(_) | PathStep::End => true,
                 PathStep::Index(_) => false,
             });
-            if duck && (at_run_time || steps.is_empty()) {
-                return Ok(at(path));
-            }
+            let Some(fast) = fast.filter(|_| !(duck && (at_run_time || steps.is_empty()))) else { return Ok(at(path)) };
             let keys = json_keys(&steps);
             Ok(match keys.is_empty() {
                 true => Printed(doc).to_string(),
                 false => format!("{fast}({}, {})", Printed(doc), keys.join(", ")),
             })
         }
-        _ if duck && whole_number(path) => Ok(format!("{fast}({}, {})", Printed(doc), Printed(path))),
+        _ if duck && whole_number(path) => Ok(format!("{}({}, {})", fast.unwrap_or(run), Printed(doc), Printed(path))),
         Expr::Array(Array { elem, .. }) if duck && matches!(doc, Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_)) => {
             let calls = elem
                 .iter()
@@ -4557,9 +4881,13 @@ fn json_step(elem: &JsonPathElem) -> String {
     }
 }
 
-/// A table factor's `TABLESAMPLE` / `SAMPLE`, which DataFusion ignores, as a subquery that samples.
+/// A table's or a subquery's `TABLESAMPLE` / `SAMPLE`, which DataFusion ignores, as a subquery that samples.
 fn table_sample(t: &mut TableFactor) -> Result<()> {
-    let TableFactor::Table { sample, alias, name, .. } = t else { return Ok(()) };
+    let (sample, alias, name) = match t {
+        TableFactor::Table { sample, alias, name, .. } => (sample, alias, name.0.last().and_then(|p| p.as_ident()).cloned()),
+        TableFactor::Derived { lateral: false, sample, alias, .. } => (sample, alias, None),
+        _ => return Ok(()),
+    };
     let s = match sample.take() {
         Some(TableSampleKind::BeforeTableAlias(s) | TableSampleKind::AfterTableAlias(s)) => s,
         None => return Ok(()),
@@ -4569,7 +4897,7 @@ fn table_sample(t: &mut TableFactor) -> Result<()> {
     }
     let q = s.quantity.context("TABLESAMPLE (n PERCENT) or (n ROWS)")?;
     let rows = matches!(q.unit, Some(TableSampleUnit::Rows));
-    let named = alias.take().unwrap_or_else(|| TableAlias { explicit: true, name: name.0.last().and_then(|p| p.as_ident()).cloned().unwrap_or_else(|| Ident::new("t")), columns: vec![], at: None });
+    let named = alias.take().unwrap_or_else(|| TableAlias { explicit: true, name: name.unwrap_or_else(|| Ident::new("t")), columns: vec![], at: None });
     let (from, value) = (crate::text::print(&*t), crate::text::print(&q.value));
     *t = sampled(&from, &value, rows, named)?;
     Ok(())
@@ -4675,16 +5003,10 @@ fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
     let mut items = Vec::new();
     for (v, label) in &values {
         for a in aggregate_functions {
-            let Expr::Function(f) = &a.expr else { bail!(crate::codes::coded("42601", "PIVOT's aggregates are calls: sum(x), count(*)")) };
-            let mut f = f.clone();
-            let only = format!("{} = {v}", Printed(col));
-            f.filter = Some(Box::new(expr(&match &f.filter {
-                Some(w) => format!("({}) AND {only}", Printed(w)),
-                None => only,
-            })?));
+            let total = total_where(&a.expr, &format!("{} = {v}", Printed(col)))?;
             let agg = match default_on_null {
-                Some(d) => format!("COALESCE({}, {})", crate::text::print(&f), Printed(d)),
-                None => crate::text::print(&f),
+                Some(d) => format!("COALESCE({}, {})", Printed(&total), Printed(d)),
+                None => crate::text::print(&total),
             };
             let named = match (&a.alias, aggregate_functions.len()) {
                 (Some(n), _) => format!("{label}_{}", n.value),
@@ -4697,6 +5019,42 @@ fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
     ensure!(!items.is_empty(), crate::codes::coded("22023", "PIVOT: no values to pivot on"));
     let q = query(&format!("SELECT * EXCLUDE ({}), {} FROM {} GROUP BY ALL", used.join(", "), items.join(", "), crate::text::print(&**table)))?;
     Ok(TableFactor::Derived { lateral: false, subquery: Box::new(q), alias: alias.clone(), sample: None })
+}
+
+/// `total`, a PIVOT's, of the rows where `only` holds: the condition is each aggregate's own, wherever it stands in the total
+/// (`coalesce(sum(x), 0)`, `round(avg(x), 1)`), beside a FILTER it has. A call the engine has no function for, a user's, is the
+/// aggregate where there is no other.
+fn total_where(total: &Expr, only: &str) -> Result<Expr> {
+    let named = |f: &Function| crate::text::object(&f.name);
+    let has = |v: &FunctionArguments, is: &dyn Fn(&Function) -> bool| crate::walk::visit_expressions(v, |e| match e {
+        Expr::Function(f) if is(f) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    }).is_break();
+    let aggregate = |f: &Function| crate::engine::own_aggregate(&named(f));
+    let users = |f: &Function| !crate::engine::own_functions().contains(&named(f));
+    for is in [&aggregate as &dyn Fn(&Function) -> bool, &users] {
+        let (mut total, mut found) = (total.clone(), false);
+        let narrowed = crate::walk::visit_expressions_mut(&mut total, |e| match e {
+            Expr::Function(f) if is(f) && !has(&f.args, is) => {
+                found = true;
+                or_break((|| {
+                    f.filter = Some(Box::new(match f.filter.take() {
+                        Some(w) => expr(&format!("({}) AND {only}", Printed(&w)))?,
+                        None => expr(only)?,
+                    }));
+                    Ok(())
+                })())
+            }
+            _ => ControlFlow::Continue(()),
+        });
+        if let ControlFlow::Break(e) = narrowed {
+            return Err(e);
+        }
+        if found {
+            return Ok(total);
+        }
+    }
+    bail!(crate::codes::coded("42803", format!("PIVOT … USING takes a total, sum(x) or round(avg(x), 1): {} adds nothing up", Printed(total))))
 }
 
 /// The standard's UNPIVOT as two lists unnested side by side: `(SELECT * EXCLUDE (a, b),
@@ -4735,8 +5093,11 @@ fn unpivot(t: &TableFactor, cols: Option<Vec<Column>>) -> Result<TableFactor> {
 /// ignored (every column, a silent wrong answer): `COLUMNS('…')`, the columns whose names match, as DuckDB's `* LIKE`
 /// (the hook `friendly.spelled`'s, `respelled`). A `COLUMNS('…')` whose pattern is no regular expression is refused (2201B):
 /// a `* SIMILAR TO` the hook read among them.
+///
+/// And MySQL's `GROUP BY a, b WITH ROLLUP`, SQL Server's `WITH CUBE`: all its keys rolled up, `ROLLUP (a, b)` (`rolled`).
 fn select_forms(s: &mut Select) -> Result<()> {
     s.from.iter().try_for_each(no_positional_join)?;
+    rolled(&mut s.group_by);
     for item in s.projection.iter_mut() {
         if let SelectItem::Wildcard(WildcardAdditionalOptions { opt_ilike: Some(IlikeSelectItem { pattern }), opt_exclude: None, opt_except: None, opt_replace: None, opt_rename: None, opt_alias: None, .. }) = item {
             *item = SelectItem::UnnamedExpr(templated("COLUMNS($_1)", &[Expr::value(Value::SingleQuotedString(like_regex(pattern, true, None)?))]));
@@ -4758,6 +5119,16 @@ fn select_forms(s: &mut Select) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `GROUP BY a, b WITH ROLLUP` (or WITH CUBE) as `GROUP BY ROLLUP (a, b)`: the planner reads neither word, and gave no total.
+/// Beside a set of its own, and over GROUP BY ALL, it stays as written, and `dropped_clauses` refuses it.
+fn rolled(by: &mut GroupByExpr) {
+    let GroupByExpr::Expressions(keys, with) = by else { return };
+    let ([GroupByWithModifier::Rollup | GroupByWithModifier::Cube], false) = (&with[..], keys.iter().any(|k| matches!(k, Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_)))) else { return };
+    let keys = std::mem::take(keys).into_iter().map(|k| vec![k]).collect();
+    let set = if with[0] == GroupByWithModifier::Rollup { Expr::Rollup(keys) } else { Expr::Cube(keys) };
+    *by = GroupByExpr::Expressions(vec![set], vec![]);
 }
 
 /// The FROM items of an UPDATE's FROM and a DELETE's FROM and USING, with no POSITIONAL JOIN (12-10 audit L8).
@@ -5817,6 +6188,38 @@ pub async fn by_name<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Res
     Ok(Some(format!("{into} ({}) {rows}", cols.iter().map(|c| name(&c.name)).collect::<Vec<_>>().join(", "))))
 }
 
+// ---------------------------------------------------------------- DESCRIBE, SHOW and SUMMARIZE in a FROM
+
+/// DuckDB's `FROM (DESCRIBE t)`, `(SUMMARIZE t)` and `(SHOW TABLES)`, as a query of their rows: each as the query the statement
+/// itself is answered by. None where `sql` has none.
+pub async fn told_within<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
+    static TOLD: crate::text::Look = crate::text::Look::new(&["describe", "summarize", "show"], || Regex::new(r"(?i)\(\s*(?:describe|summarize|show)\b").expect("a regex"));
+    if !TOLD.is_match(sql) {
+        return Ok(None);
+    }
+    let Some(tokens) = crate::text::tokens(sql) else { return Ok(None) };
+    let solid = tokens.solid();
+    let is = |i: usize, among: &[&str]| matches!(solid.get(i).map(|t| t.token), Some(Token::Word(w)) if w.quote_style.is_none() && among.iter().any(|k| w.value.eq_ignore_ascii_case(k)));
+    let mut edits = vec![];
+    for i in 1..solid.len() {
+        if !matches!(solid[i].token, Token::LParen) || !is(i + 1, &["describe", "summarize", "show"]) || !(is(i - 1, &["from", "join", "as"]) || matches!(solid[i - 1].token, Token::Comma)) {
+            continue;
+        }
+        let Some(end) = crate::text::closing(&sql[solid[i].start..]).map(|n| solid[i].start + n) else { continue };
+        let own = match crate::front::Host::own(host, &sql[solid[i + 1].start..end]).await? {
+            crate::front::Own::Answer(q) => Some(q),
+            crate::front::Own::Go(said) => match (summarize(host, &said).await?, describe(host, &said).await?) {
+                (None, None) => show_columns(host, &said).await?,
+                (summary, columns) => summary.or(columns),
+            },
+        };
+        if let Some(q) = own {
+            edits.push((solid[i].end, end, q));
+        }
+    }
+    Ok(if edits.is_empty() { None } else { crate::text::spliced(sql, edits) })
+}
+
 // ---------------------------------------------------------------- SUMMARIZE
 
 /// DuckDB's `SUMMARIZE t` (or `SUMMARIZE SELECT …`): a row per column (its type, least and
@@ -6133,6 +6536,22 @@ mod tests {
         assert_eq!((code.as_str(), text.as_str()), ("42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"));
     }
 
+    /// A pivot's condition is its aggregate's, also inside another call: `coalesce(sum(x), 0) FILTER (…)` was every value's total.
+    #[test]
+    fn a_pivots_condition_is_its_aggregates() {
+        for (total, said) in [
+            ("sum(x)", "sum(x) FILTER (WHERE g = 1)"),
+            ("coalesce(sum(x), 0)", "coalesce(sum(x) FILTER (WHERE g = 1), 0)"),
+            ("round(sum(x) FILTER (WHERE a OR b) / count(*), 1)", "round(sum(x) FILTER (WHERE (a OR b) AND g = 1) / count(*) FILTER (WHERE g = 1), 1)"),
+            ("round(my_total(x), 1)", "round(my_total(x) FILTER (WHERE g = 1), 1)"),
+            ("string_agg(upper(k), ',')", "string_agg(upper(k), ',') FILTER (WHERE g = 1)"),
+        ] {
+            assert_eq!(crate::text::print(&total_where(&expr(total).unwrap(), "g = 1").unwrap()), said, "{total}");
+        }
+        let e = total_where(&expr("round(x, 1)").unwrap(), "g = 1").unwrap_err().to_string();
+        assert!(e.contains("round(x, 1) adds nothing up"), "{e}");
+    }
+
     /// DuckDB's PIVOT and UNPIVOT statements read as the old text pass wrote them (`reordered`), its clauses in any case,
     /// a FROM item of any kind, with a hook's form inside; and refused where it refused them, said where the parse stopped.
     #[test]
@@ -6216,6 +6635,15 @@ mod tests {
         assert_eq!(read("SELECT 'abc'.length() AS b", &none), "SELECT length('abc') AS b");
         assert_eq!(read("SELECT y.lower().upper() FROM u", &none), "SELECT upper(lower(y)) FROM u");
         assert_eq!(read("SELECT upper(y).length() FROM u", &none), "SELECT length(upper(y)) FROM u");
+        // (a function sqlparser reads in a grammar of its own: the tree its text reads as)
+        for (sql, wrote) in [
+            ("SELECT s.trim(), u.s.substr(1, 2).upper(), ('a' || s).trim('a') FROM u", "SELECT TRIM(s), upper(SUBSTR(u.s, 1, 2)), TRIM(('a' || s), 'a') FROM u"),
+            ("SELECT x.ceil(), (x + 1).floor() FROM u", "SELECT CEIL(x), FLOOR((x + 1)) FROM u"),
+        ] {
+            let mut stmts = crate::parsed::once(sql).expect("parses");
+            dot_calls(&mut stmts, &none);
+            assert_eq!(stmts, crate::parsed::once(wrote).expect("parses"), "{sql}: {}", stmts[0]);
+        }
         assert_eq!(read("SELECT l.list_transform(x -> x + 1).list_sum() FROM t", &none), "SELECT list_sum(list_transform(l, x -> x + 1)) FROM t");
         // (a schema's own function, Pondra's, Postgres's catalogs' and BigQuery's SAFE.: as written)
         assert_eq!(read("SELECT s.f(x) FROM t", &|f| f.name.to_string() == "s.f"), "SELECT s.f(x) FROM t");
@@ -6270,7 +6698,7 @@ mod tests {
         }
         let shared = |sql: &str| -> Result<String> {
             let mut q = query(sql)?;
-            limit_percent_of(&mut q)?;
+            kept_share(&mut q)?;
             Ok(q.to_string())
         };
         let s = shared("SELECT id, t.name AS n FROM t ORDER BY 2 DESC, t.id LIMIT pondra_limit_percent(25) OFFSET 2").unwrap();
@@ -6279,7 +6707,9 @@ mod tests {
         }
         let s = shared("WITH w AS (SELECT 1 AS id) SELECT id FROM w UNION ALL SELECT 2 LIMIT pondra_limit_percent(50)").unwrap();
         assert!(s.starts_with("WITH w AS (SELECT 1 AS id) SELECT * EXCLUDE") && s.contains("row_number() OVER () AS __pondra_n") && s.contains("FROM (SELECT id FROM w UNION ALL SELECT 2) AS __pondra_q"), "{s}");
-        assert_eq!(crate::codes::of(&shared("SELECT id + 1 FROM t ORDER BY 1 LIMIT pondra_limit_percent(10)").unwrap_err()), "0A000");
+        // (an item with no name is ordered by as a copy of it, but in a DISTINCT, whose rows a copy might change)
+        assert!(shared("SELECT id + 1 FROM t ORDER BY 1 LIMIT pondra_limit_percent(10)").unwrap().contains("FROM (SELECT id + 1, id + 1 AS __pondra_order_0 FROM t)"));
+        assert_eq!(crate::codes::of(&shared("SELECT DISTINCT id + 1 FROM t ORDER BY 1 LIMIT pondra_limit_percent(10)").unwrap_err()), "0A000");
         // (a share from 0% to 100%, a number: the call's share is written into the query)
         for past in ["SELECT id FROM t LIMIT pondra_limit_percent(150)", "SELECT id FROM t LIMIT pondra_limit_percent(-1)", "SELECT id FROM t LIMIT pondra_limit_percent((SELECT 1))"] {
             assert_eq!(crate::codes::of(&shared(past).unwrap_err()), "22003", "{past}");
@@ -6287,6 +6717,31 @@ mod tests {
         assert_eq!(shared("SELECT id FROM t LIMIT 3").unwrap(), "SELECT id FROM t LIMIT 3");
         // (a NULL share is no rows, as it was before the check)
         assert!(shared("SELECT id FROM t LIMIT pondra_limit_percent(NULL)").unwrap().contains("FLOOR(__pondra_c * NULL / 100.0)"));
+    }
+
+    /// Those that tie with the last row kept have its rank, so one number tells them; `TOP` is a `FETCH`.
+    #[test]
+    fn with_ties_keeps_what_ties_with_the_last() {
+        let kept = |sql: &str| -> Result<String> {
+            let mut q = query(sql)?;
+            top(&mut q).and_then(|_| fetch(&mut q)).and_then(|_| kept_share(&mut q))?;
+            Ok(q.to_string())
+        };
+        for (sql, want) in [
+            ("SELECT id FROM t ORDER BY v DESC FETCH FIRST 2 ROWS WITH TIES", "SELECT * EXCLUDE (__pondra_t, __pondra_order_0) FROM (SELECT *, rank() OVER (ORDER BY __pondra_order_0 DESC) AS __pondra_t FROM (SELECT id, v AS __pondra_order_0 FROM t) AS __pondra_q) AS __pondra_r WHERE __pondra_t <= 2 ORDER BY __pondra_t"),
+            ("SELECT TOP 2 WITH TIES id FROM t ORDER BY id", "SELECT * EXCLUDE (__pondra_t) FROM (SELECT *, rank() OVER (ORDER BY id) AS __pondra_t FROM (SELECT id FROM t) AS __pondra_q) AS __pondra_r WHERE __pondra_t <= 2 ORDER BY __pondra_t"),
+            ("SELECT id FROM t ORDER BY id OFFSET 1 ROW FETCH NEXT ROW WITH TIES", "SELECT * EXCLUDE (__pondra_n, __pondra_t) FROM (SELECT *, row_number() OVER (ORDER BY id) AS __pondra_n, rank() OVER (ORDER BY id) AS __pondra_t FROM (SELECT id FROM t) AS __pondra_q) AS __pondra_r WHERE __pondra_n > 1 AND __pondra_t <= 1 + 1 AND 1 > 0 ORDER BY __pondra_n"),
+            ("SELECT TOP 10 PERCENT id FROM t", "SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER () AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT id FROM t) AS __pondra_q) AS __pondra_r WHERE __pondra_n <= CEIL(__pondra_c * 10 / 100.0) ORDER BY __pondra_n"),
+        ] {
+            assert_eq!(kept(sql).unwrap(), want, "{sql}");
+        }
+        for (sql, code) in [
+            ("SELECT id FROM t FETCH FIRST 2 ROWS WITH TIES", "42601"), ("SELECT id FROM t ORDER BY id LIMIT 3 FETCH FIRST 2 ROWS WITH TIES", "42601"),
+            ("SELECT TOP 2 WITH TIES id FROM t ORDER BY id LIMIT 3", "42601"),
+            ("SELECT id FROM t ORDER BY id FETCH FIRST NULL ROWS WITH TIES", "2201W"), ("SELECT TOP 101 PERCENT id FROM t", "22003"),
+        ] {
+            assert_eq!(crate::codes::of(&kept(sql).unwrap_err()), code, "{sql}");
+        }
     }
 
     /// What generic reads in a select with another meaning, as the rewrite's visitor takes it: DuckDB's POSITIONAL JOIN
@@ -6312,6 +6767,11 @@ mod tests {
             "SELECT positional FROM t JOIN q ON true", "SELECT * FROM t \"positional\" JOIN q ON true", "SELECT * FROM t AS positional JOIN q ON true",
             "SELECT * FROM t positional LEFT JOIN q ON true", "SELECT * FROM t positional, q", "SELECT * EXCLUDE (a) FROM t", "SELECT COLUMNS('^i') FROM t",
         ] {
+            same(kept, kept);
+        }
+        same("SELECT a, b, sum(n) FROM t GROUP BY a, b WITH ROLLUP HAVING sum(n) > 1", "SELECT a, b, sum(n) FROM t GROUP BY ROLLUP (a, b) HAVING sum(n) > 1");
+        same("SELECT 1 AS k, sum(n) FROM t GROUP BY 1 WITH CUBE", "SELECT 1 AS k, sum(n) FROM t GROUP BY CUBE (1)");
+        for kept in ["SELECT a, sum(n) FROM t GROUP BY ROLLUP (a), b WITH CUBE", "SELECT a, sum(n) FROM t GROUP BY ALL WITH ROLLUP"] {
             same(kept, kept);
         }
         same("SELECT DISTINCT * ILIKE 'A_' FROM t", "SELECT DISTINCT COLUMNS('(?i)^(?s:A.)$') FROM t");
@@ -6437,6 +6897,23 @@ mod tests {
         assert_eq!(text("SELECT a, :p FROM t").unwrap(), "SELECT a, :p FROM t");
     }
 
+    /// DuckDB's units in the plural and a number in brackets; Postgres's digits of a second before the text.
+    #[test]
+    fn an_intervals_unit_brackets_and_digits() {
+        for (sql, read) in [
+            ("SELECT d + INTERVAL 2 QUARTERS FROM t", "SELECT d + INTERVAL 2 QUARTER FROM t"),
+            ("SELECT INTERVAL '2' DECADES AS d", "SELECT INTERVAL '2' DECADE AS d"),
+            ("SELECT INTERVAL (t.n + 1) centuries, INTERVAL -f(n) MILLENNIA", "SELECT INTERVAL (t.n + 1) CENTURY, INTERVAL -f(n) MILLENNIUM"),
+            ("SELECT INTERVAL (3) DAY", "SELECT INTERVAL  3  DAY"),
+            ("SELECT INTERVAL (2) '1.234'", "SELECT INTERVAL   '1.234' SECOND(2)"),
+            ("SELECT x::interval AS quarters", "SELECT x::interval AS quarters"),
+            ("SELECT CAST(x AS interval(3)) FROM t", "SELECT CAST(x AS interval(3)) FROM t"),
+            ("SELECT interval, quarters FROM t", "SELECT interval, quarters FROM t"),
+        ] {
+            assert_eq!(text(sql).unwrap(), read);
+        }
+    }
+
     /// DuckDB's digit groups and GLOB's pattern as a regex (TABLESAMPLE n% is the hook `friendly.spelled`'s: `built_tests::dialect`).
     #[test]
     fn digit_groups_and_glob() {
@@ -6445,6 +6922,26 @@ mod tests {
         assert_eq!(text("SELECT 1_000.5").unwrap(), "SELECT 1000.5");
         assert_eq!(text("SELECT t1_000 FROM t").unwrap(), "SELECT t1_000 FROM t");
         assert_eq!(text("SELECT '1_000'").unwrap(), "SELECT '1_000'");
+        assert_eq!(text("CREATE TASK k SCHEDULE '1 day' AS DELETE FROM t WHERE x ISNULL AND (y)notnull").unwrap(), "CREATE TASK k SCHEDULE '1 day' AS DELETE FROM t WHERE x IS NULL AND (y)IS NOT NULL");
+        assert_eq!(text("SELECT f(a, (b)) ISNULL, {'a': 1} NOTNULL, E'x' ISNULL FROM t WHERE key ISNULL OR a IS DISTINCT FROM (b) ISNULL").unwrap(), "SELECT f(a, (b)) IS NULL, {'a': 1} IS NOT NULL, E'x' IS NULL FROM t WHERE key IS NULL OR a IS DISTINCT FROM (b) IS NULL");
+        for kept in [
+            "SELECT x AS isnull, isnull, t.isnull FROM t",
+            "SELECT isnull(a, b)",
+            "SELECT x \"isnull\", 'x ISNULL' FROM t",
+            "SELECT DISTINCT ON (k, f(j)) isnull FROM t",
+            "SELECT TOP 1 isnull FROM t",
+            "SELECT * EXCLUDE isnull FROM t",
+            "SELECT * FROM (SELECT (1) a) isnull JOIN s.d notnull ON true",
+            "SELECT * FROM range(3) isnull WINDOW notnull AS (ORDER BY s)",
+            "WITH isnull AS (SELECT 1 a) SELECT [notnull + 1 FOR notnull IN [1, 2]] FROM isnull",
+            "INSERT INTO isnull SELECT 1",
+            "UPDATE notnull SET isnull = 3",
+            "ALTER TABLE t DROP COLUMN IF EXISTS isnull",
+            "CREATE OR REPLACE VIEW notnull AS SELECT 1",
+            "DROP TABLE isnull",
+        ] {
+            assert_eq!(text(kept).unwrap(), kept);
+        }
         assert_eq!(text("SELECT 10 % 3").unwrap(), "SELECT 10 % 3");
         assert_eq!(glob_regex("p*"), "^(?s:p.*)$");
         assert_eq!(glob_regex("a?c"), "^(?s:a.c)$");
@@ -6616,6 +7113,7 @@ mod tests {
         assert_eq!(call("DATEADD(week, 2, ts)").unwrap(), "((ts) + CAST(2 AS BIGINT) * 7 * INTERVAL '1 day')");
         assert_eq!(call("date_add(d, INTERVAL 7 DAY)").unwrap(), "((d) + INTERVAL 7 DAY)");
         assert_eq!(call("date_sub(d, INTERVAL '1 month')").unwrap(), "((d) - INTERVAL '1 month')");
+        assert_eq!(call("date_add(d, INTERVAL (n) DAY)").unwrap(), "((d) + INTERVAL (n) DAY)"); // (its interval was read before it)
         assert_eq!(call("date_add(d, '1 day'::interval)").unwrap(), "((d) + '1 day'::INTERVAL)");
         assert_eq!(call("date_subtract(d, i)").unwrap(), "((d) - (i))");
         // (Spark's own: its days as an INT, once; the part may be a column)
@@ -6647,6 +7145,8 @@ mod tests {
         };
         assert_eq!(call("GROUP_CONCAT(status ORDER BY id SEPARATOR ', ')").unwrap(), "string_agg(status, ', ' ORDER BY id)");
         assert_eq!(call("group_concat(status)").unwrap(), "string_agg(status, ',')");
+        assert_eq!(call("string_agg(DISTINCT status ORDER BY status)").unwrap(), "string_agg(DISTINCT status, ',' ORDER BY status)");
+        assert_eq!(call("string_agg(status, ';')").unwrap(), "string_agg(status, ';')");
         assert_eq!(call("ARRAY_AGG(x ORDER BY y DESC LIMIT 2)").unwrap(), "array_slice(ARRAY_AGG(x ORDER BY y DESC), 1, 2)");
         assert_eq!(call("CAST(x AS INT64)").unwrap(), "CAST(x AS BIGINT)");
         assert_eq!(call("CAST(x AS FLOAT(53))").unwrap(), "CAST(x AS DOUBLE)");
@@ -6656,11 +7156,11 @@ mod tests {
         assert_eq!(call("CAST(x AS NUMBER)").unwrap(), "CAST(x AS DECIMAL(38,0))");
         assert_eq!(call("CAST(x AS FLOAT64)").unwrap(), "CAST(x AS DOUBLE)");
         let mut q = query("SELECT TOP 3 id FROM t ORDER BY id DESC").unwrap();
-        top(&mut q).unwrap();
+        top(&mut q).and_then(|_| fetch(&mut q)).unwrap();
         assert_eq!(q.to_string(), "SELECT id FROM t ORDER BY id DESC LIMIT 3");
         let mut q = query("SELECT TOP (2) PERCENT id FROM t").unwrap();
-        let e = top(&mut q).unwrap_err();
-        assert!(e.to_string().contains("PERCENT: not taken; LIMIT n") && crate::codes::of(&e) == "0A000", "{e:#}"); // (11-01 audit L1: coded, not XX000)
+        top(&mut q).unwrap();
+        assert_eq!(q.to_string(), "SELECT id FROM t FETCH FIRST 2 PERCENT ROWS ONLY");
         let mut q = query("SELECT TOP 2 id FROM t LIMIT 3").unwrap();
         assert_eq!(crate::codes::of(&top(&mut q).unwrap_err()), "42601");
         assert!(wanted("SELECT TOP 3 id FROM t") && wanted("SELECT CAST(x AS INT64)") && wanted("SELECT CAST(x AS FLOAT(53))") && wanted("SELECT x::float ( 53 )") && !wanted("SELECT x::float") && wanted("SELECT GROUP_CONCAT(s) FROM t") && !wanted("SELECT topping FROM t"));
@@ -6747,7 +7247,7 @@ mod tests {
         assert_eq!(call("strptime(s, ['%d/%m/%Y', '%Y-%m-%d'])").unwrap(), "coalesce(try_strptime(s, '%d/%m/%Y'), duck_strptime(s, '%Y-%m-%d'))");
         assert_eq!(call("try_strptime(s, ['%d/%m/%Y', '%Y-%m-%d'])").unwrap(), "coalesce(try_strptime(s, '%d/%m/%Y'), try_strptime(s, '%Y-%m-%d'))");
         assert_eq!(call("strptime(s, ['%Y-%m-%d'])").unwrap(), "duck_strptime(s, '%Y-%m-%d')");
-        assert_eq!(call("strptime(s, col)").unwrap(), "to_timestamp(s, col)"); // (a column of formats is Postgres's, as before)
+        assert_eq!(call("strptime(s, col)").unwrap(), "CAST(to_timestamp(s, col) AS TIMESTAMP)"); // (a column of formats is Postgres's, as before)
         assert_eq!(call("aggregate(l, 'sum')").unwrap(), "array_sum(l)");
         assert_eq!(call("date_part(NULL, d)").unwrap(), "CAST(NULL AS DOUBLE)");
         assert_eq!(call("datepart(NULL, d)").unwrap(), "CAST(NULL AS DOUBLE)");
@@ -6923,6 +7423,8 @@ mod tests {
             named_apart(&mut stmt).map(|any| any.then(|| stmt.to_string())).map_err(|e| crate::codes::of(&e).to_string())
         };
         assert_eq!(apart("SELECT * FROM (SELECT 1 a, 2 a) s").unwrap().unwrap(), "SELECT * FROM (SELECT 1 AS a, 2 AS \"a_1\") s");
+        assert_eq!(apart("SELECT 1 AS a, 2 AS b UNION ALL SELECT 5, a FROM t").unwrap().unwrap(), "SELECT 1 AS a, 2 AS b UNION ALL SELECT 5 AS \"5\", a FROM t");
+        assert_eq!(apart("SELECT 1 AS \"1\", 2 AS y UNION (SELECT 1, 1 AS \"1\")").unwrap().unwrap(), "SELECT 1 AS \"1\", 2 AS y UNION (SELECT 1 AS \"1_1\", 1 AS \"1\")");
         assert_eq!((apart("SELECT 1 a, 2 b").unwrap(), apart("SELECT 1 a, 2 a ORDER BY a").unwrap_err().as_str()), (None, "42702"));
     }
 
@@ -7182,12 +7684,39 @@ mod tests {
         assert!(json_path("$.a[*]").is_err());
     }
 
+    /// An INTERVAL's text is cut at its unit, as Postgres and DuckDB cut it, and a number of units may be worked out.
+    #[test]
+    fn an_interval_is_read_in_its_unit() {
+        let call = |sql: &str| {
+            let mut e = expr(sql).unwrap();
+            expression(&mut e).map(|_| crate::text::print(&e))
+        };
+        for (sql, read) in [
+            ("INTERVAL '3' DAY", "INTERVAL '3' DAY"),
+            ("INTERVAL 3 DAYS", "INTERVAL '3' DAYS"),
+            ("INTERVAL '1.5' DAY", "INTERVAL '1 days'"),
+            ("INTERVAL 1.5 HOUR", "INTERVAL '3600000000000 nanoseconds'"),
+            ("INTERVAL -2 DAY", "INTERVAL '-2 days'"),
+            ("INTERVAL 2 QUARTER", "INTERVAL '6 months'"),
+            ("INTERVAL '1-5' YEAR TO MONTH", "INTERVAL '17 months'"),
+            ("INTERVAL '04:05' MINUTE TO SECOND", "INTERVAL '245000000000 nanoseconds'"),
+            ("INTERVAL '1.23456' SECOND(2)", "INTERVAL '1230000000 nanoseconds'"),
+            ("INTERVAL (n * 5) MINUTE", "(trunc(CAST((n * 5) AS DOUBLE)) * INTERVAL '1 minute')"),
+            ("INTERVAL n SECOND", "(CAST(n AS DOUBLE) * INTERVAL '1 second')"),
+            ("INTERVAL (n || ' days')", "(CAST(n || ' days' AS INTERVAL))"),
+            ("'1.5'::INTERVAL DAY", "(INTERVAL '1 days')"),
+        ] {
+            assert_eq!(call(sql).unwrap(), read, "{sql}");
+        }
+        assert_eq!(crate::codes::of(&call("INTERVAL 'x' DAY").unwrap_err()), "22007");
+    }
+
     /// DuckDB's grammar (`json_extract`): a negative or `#-` index counts from the end, a digit after a dot is a key, a
     /// pointer's digits are a key or an index (`Digits`), `~0` and `~1` escape, `''` is the document, and `*` is refused.
     /// Without it (`json_path`, Spark's), a dot digit and a negative index are refused and a pointer's digits are indexes.
     #[test]
     fn duckdb_paths_are_read_as_duckdb_reads_them() {
-        use PathStep::{Digits, Index, Key};
+        use PathStep::{Digits, End, Index, Key};
         assert_eq!(json_steps("$[-1]", true).unwrap(), [Index(-1)]);
         assert_eq!(json_steps("$[#-2]", true).unwrap(), [Index(-2)]);
         assert_eq!(json_steps("$.1", true).unwrap(), [Key("1".into())]);
@@ -7198,7 +7727,15 @@ mod tests {
         assert_eq!(json_steps("a", true).unwrap(), [Key("a".into())]);
         assert!(json_steps("", true).unwrap().is_empty());
         assert_eq!(crate::codes::of(&json_steps("*", true).unwrap_err()), "0A000");
-        assert!(json_steps("$.*", true).is_err() && json_steps("$[*]", true).is_err());
+        for wild in ["$.*", "$[*]", "$.a[*].b", "$..a"] {
+            assert_eq!(crate::codes::of(&json_steps(wild, true).unwrap_err()), "0A000", "{wild}");
+        }
+        // (a name after a dot goes on to the next dot or bracket; `[#]` and a pointer's `-` are the place past an array's end)
+        assert_eq!(json_steps("$.a-b.@id[0]", true).unwrap(), [Key("a-b".into()), Key("@id".into()), Index(0)]);
+        assert_eq!(json_path("$.a-b c").unwrap(), ["'a-b c'"]);
+        assert_eq!(json_steps("$.a[#]", true).unwrap(), [Key("a".into()), End]);
+        assert_eq!(json_steps("/a/-", true).unwrap(), [Key("a".into()), Digits("-".into())]);
+        assert!(json_steps("$[#]", false).is_err() && json_steps("$.a[", true).is_err() && json_steps("$.'a'", true).is_err());
         assert!(json_steps("$.1", false).is_err() && json_steps("$[-1]", false).is_err() && json_steps("$[#-1]", false).is_err());
         assert_eq!(json_path("/1").unwrap(), ["1"]);
         assert_eq!(json_path("/a/+1").unwrap(), ["'a'", "1"]);
@@ -7217,6 +7754,9 @@ mod tests {
         assert_eq!(call("json_extract(j, 1)").unwrap(), "json_get_json(j, 1)");
         assert_eq!(call("json_extract(j, -1)").unwrap(), "json_get_json(j, -1)");
         assert_eq!(call("json_extract_string(j, '$.a')").unwrap(), "json_as_text(j, 'a')");
+        // (a scalar's text is read by its own function, which leaves out an object and an array)
+        assert_eq!(call("json_value(j, '$.a')").unwrap(), "pondra_json_value(j, '$.a')");
+        assert_eq!(call("json_value(j, 0)").unwrap(), "pondra_json_value(j, 0)");
         // (a digit part, a key that spells an integer, the document itself and an expression are read at run time)
         assert_eq!(call("json_extract(j, '/1')").unwrap(), "pondra_json_at(j, '/1')");
         assert_eq!(call("json_extract(j, '$.1')").unwrap(), "pondra_json_at(j, '$.1')");

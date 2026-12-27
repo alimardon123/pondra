@@ -1,0 +1,270 @@
+---
+title: Find patterns in rows
+description: Describe a sequence of rows, and get each place it happens.
+setup: |
+  DROP MATERIALIZED VIEW IF EXISTS dips;
+  DROP TABLE IF EXISTS sales;
+  DROP TABLE IF EXISTS hourly_sales;
+  CREATE TABLE sales (day INT, orders INT);
+  INSERT INTO sales VALUES (1, 12), (2, 7), (3, 9), (4, 11), (5, 6), (6, 8);
+  CREATE TABLE hourly_sales (ts TIMESTAMP, orders INT);
+  INSERT INTO hourly_sales VALUES
+    (TIMESTAMP '2026-03-02 09:00:00', 12),
+    (TIMESTAMP '2026-03-02 10:00:00', 7),
+    (TIMESTAMP '2026-03-02 11:00:00', 9),
+    (TIMESTAMP '2026-03-02 12:00:00', 11),
+    (TIMESTAMP '2026-03-02 13:00:00', 6),
+    (TIMESTAMP '2026-03-02 14:00:00', 8)
+after:
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+`MATCH_RECOGNIZE` finds the runs of rows that follow a pattern you write, such as a fall in orders and the rise
+after it. It reports each run as one row. Use it when the answer depends on the order of the rows, and `GROUP BY`
+can't say where a run starts and where it ends.
+
+| You want | Use |
+|---|---|
+| one row for each run | [Find a dip and the rise after it](#find-a-dip-and-the-rise-after-it) |
+| to decide whether runs may share a row | [Choose whether runs may share rows](#choose-whether-runs-may-share-rows) |
+| a limit on how long a run lasts | [Limit how long a run lasts](#limit-how-long-a-run-lasts) |
+| a value that summarizes each run | [Report values from each run](#report-values-from-each-run) |
+| runs that stay current as the rows change | [Keep the runs as a view](#keep-the-runs-as-a-view) |
+
+The examples start from a shop's orders, one row for each day, and its orders by the hour:
+
+```sql
+-- Orders of each day
+SELECT * FROM sales ORDER BY day;
+```
+
+```text
++-----+--------+
+| day | orders |
++-----+--------+
+| 1   | 12     |
+| 2   | 7      |
+| 3   | 9      |
+| 4   | 11     |
+| 5   | 6      |
+| 6   | 8      |
++-----+--------+
+```
+
+```sql
+-- Orders of each hour
+SELECT * FROM hourly_sales ORDER BY ts;
+```
+
+```text
++---------------------+--------+
+| ts                  | orders |
++---------------------+--------+
+| 2026-03-02T09:00:00 | 12     |
+| 2026-03-02T10:00:00 | 7      |
+| 2026-03-02T11:00:00 | 9      |
+| 2026-03-02T12:00:00 | 11     |
+| 2026-03-02T13:00:00 | 6      |
+| 2026-03-02T14:00:00 | 8      |
++---------------------+--------+
+```
+
+<Connect />
+
+## Find a dip and the rise after it
+
+The pattern names three kinds of row. `strt` is any row. `down+` is one or more rows where the orders fell, and
+`up+` is one or more rows where they rose. `DEFINE` says what each name means on a row, and `PATTERN` says how
+they follow each other.
+
+<Ways ours sql={`-- Each dip in the orders, with the day it bottomed out and the day it recovered
+SELECT start_day, bottom_day, end_day
+FROM sales MATCH_RECOGNIZE (
+  ORDER BY day
+  MEASURES
+    strt.day AS start_day,
+    LAST(down.day) AS bottom_day,
+    LAST(up.day) AS end_day
+  ONE ROW PER MATCH
+  AFTER MATCH SKIP TO LAST up
+  PATTERN (strt down+ up+)
+  DEFINE
+    down AS down.orders < PREV(down.orders),
+    up AS up.orders > PREV(up.orders)
+)
+ORDER BY start_day`} />
+
+```text
++-----------+------------+---------+
+| start_day | bottom_day | end_day |
++-----------+------------+---------+
+| 1         | 2          | 4       |
+| 4         | 5          | 6       |
++-----------+------------+---------+
+```
+
+`ORDER BY` sets the order the rows are read in, and `MEASURES` names the values to report. Day 4 ends the first run
+and starts the second, so it is in both. The next section shows how to change that.
+
+## Choose whether runs may share rows
+
+`AFTER MATCH SKIP` says where the search for the next run starts. `TO LAST up` starts it at the run's last rising
+day, so day 4 begins a second run. `PAST LAST ROW` starts it after the run's last row, so no row is in two runs.
+With that choice, day 4 is in the first run only, and the rest of the days make no run:
+
+<Ways ours sql={`-- The same dips, and no row in two of them
+SELECT start_day, bottom_day, end_day
+FROM sales MATCH_RECOGNIZE (
+  ORDER BY day
+  MEASURES
+    strt.day AS start_day,
+    LAST(down.day) AS bottom_day,
+    LAST(up.day) AS end_day
+  ONE ROW PER MATCH
+  AFTER MATCH SKIP PAST LAST ROW
+  PATTERN (strt down+ up+)
+  DEFINE
+    down AS down.orders < PREV(down.orders),
+    up AS up.orders > PREV(up.orders)
+)
+ORDER BY start_day`} />
+
+```text
++-----------+------------+---------+
+| start_day | bottom_day | end_day |
++-----------+------------+---------+
+| 1         | 2          | 4       |
++-----------+------------+---------+
+```
+
+## Limit how long a run lasts
+
+`WITHIN INTERVAL` goes after `PATTERN`, and says the most time a run may span. The time is the first `ORDER BY`
+column, which must be a timestamp. The hourly orders here are an hour apart, so `'2' HOUR` lets a run reach two
+hours after its first row:
+
+<Ways ours sql={`-- The same dips, each within two hours of its start
+SELECT start_at, bottom_at, end_at
+FROM hourly_sales MATCH_RECOGNIZE (
+  ORDER BY ts
+  MEASURES
+    strt.ts AS start_at,
+    LAST(down.ts) AS bottom_at,
+    LAST(up.ts) AS end_at
+  ONE ROW PER MATCH
+  AFTER MATCH SKIP TO LAST up
+  PATTERN (strt down+ up+) WITHIN INTERVAL '2' HOUR
+  DEFINE
+    down AS down.orders < PREV(down.orders),
+    up AS up.orders > PREV(up.orders)
+)
+ORDER BY start_at`} />
+
+```text
++---------------------+---------------------+---------------------+
+| start_at            | bottom_at           | end_at              |
++---------------------+---------------------+---------------------+
+| 2026-03-02T09:00:00 | 2026-03-02T10:00:00 | 2026-03-02T11:00:00 |
+| 2026-03-02T12:00:00 | 2026-03-02T13:00:00 | 2026-03-02T14:00:00 |
++---------------------+---------------------+---------------------+
+```
+
+Without `WITHIN`, the first run went on to 12:00. With it, the run stops at 11:00, the last hour that is within two
+hours of 9:00. A row exactly the interval after the first row is still in the run.
+
+## Report values from each run
+
+`MEASURES` names the values to report for each run. `FIRST` and `LAST` give a row's value, `count(*)` counts the rows
+of the run, and `avg` averages a column over one symbol. `MATCH_NUMBER()` numbers the runs from 1:
+
+<Ways ours sql={`-- How far each run fell on average, and how many days it covers
+SELECT start_day, avg_fall, days
+FROM sales MATCH_RECOGNIZE (
+  ORDER BY day
+  MEASURES
+    strt.day AS start_day,
+    avg(down.orders) AS avg_fall,
+    count(*) AS days
+  ONE ROW PER MATCH
+  AFTER MATCH SKIP TO LAST up
+  PATTERN (strt down+ up+)
+  DEFINE
+    down AS down.orders < PREV(down.orders),
+    up AS up.orders > PREV(up.orders)
+)
+ORDER BY start_day`} />
+
+```text
++-----------+----------+------+
+| start_day | avg_fall | days |
++-----------+----------+------+
+| 1         | 7.0      | 4    |
+| 4         | 6.0      | 3    |
++-----------+----------+------+
+```
+
+`ALL ROWS PER MATCH` gives every row of a run instead, with `CLASSIFIER()` naming the symbol of each row.
+[Row patterns](/pondra/sql/row-patterns/) has every measure and every option.
+
+## Keep the runs as a view
+
+A view over `MATCH_RECOGNIZE` keeps its runs as the rows change. This one has no `PARTITION BY`, so the whole query runs
+again after each change, a moment later. When a read must see a change at once, `REFRESH` works the view out first:
+
+```sql
+-- The runs, kept as a view
+CREATE MATERIALIZED VIEW dips AS
+  SELECT start_day, end_day
+  FROM sales MATCH_RECOGNIZE (
+    ORDER BY day
+    MEASURES
+      strt.day AS start_day,
+      LAST(up.day) AS end_day
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO LAST up
+    PATTERN (strt down+ up+)
+    DEFINE
+      down AS down.orders < PREV(down.orders),
+      up AS up.orders > PREV(up.orders)
+  );
+
+-- Day 7 takes orders up to 10, so the second run goes on
+INSERT INTO sales VALUES (7, 10);
+
+-- Work the view out now
+REFRESH MATERIALIZED VIEW dips;
+
+-- The runs, as the view has them
+SELECT start_day, end_day
+FROM dips
+ORDER BY start_day;
+```
+
+```text
++-----------+---------+
+| start_day | end_day |
++-----------+---------+
+| 1         | 4       |
+| 4         | 7       |
++-----------+---------+
+```
+
+[Keep a view current](/pondra/guides/views/) explains how views are kept. [Row patterns](/pondra/sql/row-patterns/#each-match-once-emit-final)
+has `EMIT FINAL`, which writes each run once, when no later row can change it.
+
+## Good to know
+
+- A `WITHIN` needs an `ORDER BY` on a timestamp, in ascending order. Without one the query is refused with `42601`:
+  `WITHIN reads the first ORDER BY`. With a descending order it is refused with `0A000`.
+- `FINAL` is for `MEASURES`. Written in a `DEFINE`, it is refused with `42601`, which says to drop it.
+- The first row has no `PREV`, so `down` and `up` are false on it. It can only start a run as `strt`.
+- A `DEFINE` can read the rows that a run has so far, not only its own row. [What a DEFINE can read](/pondra/sql/row-patterns/#what-a-define-can-read) has the rules.
+
+## Related
+
+- [Row patterns](/pondra/sql/row-patterns/): every clause, measure and option, with the refusals and the forms not supported yet.
+- [Join by nearest time](/pondra/guides/nearest-time/): match each row with the last row before it, by time.
+- [Keep a view current](/pondra/guides/views/): how a view takes each change, and when it needs a refresh.
+- [Query tables](/pondra/guides/query/): asking in SQL, and getting the rows as a list, a DataFrame or Arrow.

@@ -26,42 +26,66 @@ pub fn conform_with(b: &RecordBatch, s: &SchemaRef, mut made: impl FnMut(&str) -
     Ok(RecordBatch::try_new_with_options(s.clone(), columns.collect::<Result<Vec<_>>>()?, &options)?)
 }
 
-/// `batches` of `given`'s columns as one of `s`'s, as `conform` makes each. A column at a time: its pieces go once they are joined,
-/// so what a load sent is held once, and one column of it twice.
-pub fn joined(given: &SchemaRef, batches: Vec<RecordBatch>, s: &SchemaRef) -> Result<RecordBatch> {
+/// `batches` of `given`'s columns, `bytes` of rows, as one of `s`'s, as `conform` makes each. A column at a time: its pieces go once
+/// they are joined, so what a load sent is held once, and one column of it twice, on each core that the process has free
+/// (`spawns::helpers`).
+pub fn joined(given: &SchemaRef, batches: Vec<RecordBatch>, s: &SchemaRef, bytes: usize) -> Result<RecordBatch> {
     use datafusion::arrow::array::{new_empty_array, new_null_array, Array};
     let rows = batches.iter().map(|b| b.num_rows()).sum();
     let mut pieces: Vec<Vec<ArrayRef>> = given.fields().iter().map(|_| Vec::with_capacity(batches.len())).collect();
     for b in batches {
         pieces.iter_mut().zip(b.columns()).for_each(|(of, c)| of.push(c.clone()));
     }
-    let columns = s.fields().iter().map(|f| {
-        let Ok(i) = given.index_of(f.name()) else { return Ok(new_null_array(f.data_type(), rows)) };
-        let mut of = std::mem::take(&mut pieces[i]);
-        if given.field(i) != &**f {
-            for c in &mut of {
-                *c = strict_from(c, given.field(i), f)?;
+    let parts: Vec<_> = s.fields().iter().map(|f| given.index_of(f.name()).ok().map(|i| (given.field(i), std::mem::take(&mut pieces[i])))).collect();
+    let mut columns: Vec<Option<ArrayRef>> = vec![None; parts.len()];
+    let helpers = crate::spawns::helpers(if bytes < crate::answer::OWNED_APART { 0 } else { parts.len().saturating_sub(1) });
+    crate::spawns::share(1 + helpers.count, s.fields().iter().zip(parts).zip(&mut columns), bytes, |((f, part), column)| {
+        *column = Some(match part {
+            None => new_null_array(f.data_type(), rows),
+            Some((_, of)) if of.is_empty() => new_empty_array(f.data_type()),
+            Some((from, mut of)) => {
+                if from != &**f {
+                    for c in &mut of {
+                        *c = strict_from(c, from, f)?;
+                    }
+                }
+                datafusion::arrow::compute::concat(&of.iter().map(|c| &**c as &dyn Array).collect::<Vec<_>>())?
             }
-        }
-        Ok(match of.is_empty() {
-            true => new_empty_array(f.data_type()),
-            false => datafusion::arrow::compute::concat(&of.iter().map(|c| &**c as &dyn Array).collect::<Vec<_>>())?,
-        })
-    });
+        });
+        Ok(())
+    })?;
     let options = RecordBatchOptions::new().with_row_count(Some(rows));
-    Ok(RecordBatch::try_new_with_options(s.clone(), columns.collect::<Result<Vec<_>>>()?, &options)?)
+    Ok(RecordBatch::try_new_with_options(s.clone(), columns.into_iter().flatten().collect(), &options)?)
 }
 
 /// A column as type `t`, or an error saying which value wouldn't go (never a quiet NULL), each value and each part of a
 /// list, a struct or a map read as a query's cast reads it (`leaves::cast_as`, 12-08 audit H1).
-pub fn strict(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> { Ok(crate::leaves::cast_as(c, t, false)?) }
+pub fn strict(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> {
+    taken(c, t, || "a column".into())?;
+    Ok(crate::leaves::cast_as(c, t, false)?)
+}
+
+/// Refuses values whose type no cast takes to the column's (`casts::apart`: a number for a DATE, a TIME or a timestamp, or one of
+/// those for a number), in Postgres's words. NULLs of any type go into every column.
+fn taken(c: &ArrayRef, t: &DataType, column: impl Fn() -> String) -> Result<()> {
+    if c.null_count() == c.len() || !crate::casts::apart(c.data_type(), t) {
+        return Ok(());
+    }
+    let (of, given) = (crate::type_names::name(t), crate::type_names::name(c.data_type()));
+    Err(crate::codes::coded("42804", format!("{} is of type {of} but expression is of type {given}: {}", column(), crate::casts::instead(c.data_type(), t))))
+}
 
 /// `strict`, into a column of `f`: text given for a column type whose storage isn't text (INET, its field marked) is read as
-/// that type, or refused in its words (`column_types::parsed`).
-pub fn strict_to(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field) -> Result<ArrayRef> {
+/// that type, or refused in its words (`column_types::parsed`). No session gave the rows: their times are UTC's (`zones::in_utc`).
+pub fn strict_to(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field) -> Result<ArrayRef> { parsed_or_cast(&crate::zones::in_utc(c, f.data_type())?, f) }
+
+fn parsed_or_cast(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field) -> Result<ArrayRef> {
     match crate::column_types::parsed(c, f) {
         Some(read) => read,
-        None => strict(c, f.data_type()),
+        None => {
+            taken(c, f.data_type(), || format!("column \"{}\"", f.name()))?;
+            strict(c, f.data_type())
+        }
     }
 }
 
@@ -78,7 +102,7 @@ pub fn strict_from(c: &ArrayRef, from: &datafusion::arrow::datatypes::Field, f: 
     let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8);
     let listed = text(c.data_type()) && !matches!(f.data_type(), DataType::Timestamp(..)) && crate::zones::holds_instants(f.data_type());
     let c = if listed { &lists(c)? } else { c };
-    strict_to(&crate::zones::given_in(c, zone, f.data_type())?, f)
+    parsed_or_cast(&crate::zones::given_in(c, zone, f.data_type())?, f)
 }
 
 /// Text meant as lists, each read as a list's text (`casts::list_literal`): Postgres's `{1,2}`, or pgvector's and
@@ -186,6 +210,9 @@ pub fn evaluate_in(base: &SessionContext, rows: &RecordBatch, schema: &datafusio
 
 /// `evaluate_in`'s plan of `expr` over rows `schema` names, `now()` in it `at`. None where it doesn't plan over them.
 pub(crate) fn planned(base: &SessionContext, schema: &datafusion::common::DFSchema, expr: &str, at: chrono::DateTime<chrono::Utc>) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    if crate::dropped_clauses::has(expr, &base.state_ref().read()) {
+        return Ok(None); // (`abs(x) FILTER (WHERE …)`: SQL refuses it)
+    }
     let Ok(e) = base.parse_sql_expr(expr, schema) else { return Ok(None) };
     let Ok(e) = (match crate::optimize::analyzed_alone(&e, schema) {
         true => Ok(e),
@@ -445,7 +472,7 @@ mod tests {
         assert_eq!(broke.iter().collect::<Vec<_>>(), [Some(false), Some(true), Some(false), Some(true)]);
     }
 
-    /// The batches of one stream joined a column at a time are the rows `conform` makes of each, one after another: a column cast,
+    /// The batches of one stream joined a column at a time, on one thread or several, are the rows `conform` makes of each, one after another: a column cast,
     /// moved, left out or not the table's, and no batch at all; a value that won't go is refused in the same words.
     #[test]
     fn batches_joined_a_column_at_a_time_are_each_conformed() {
@@ -462,11 +489,13 @@ mod tests {
         let given = batch(0, 1).schema();
         for sent in [vec![], vec![batch(0, 9)], vec![batch(0, 40), batch(40, 0), batch(40, 3)]] {
             let each = sent.iter().map(|b| conform(b, &s).expect("conforms")).collect::<Vec<_>>();
-            assert_eq!(joined(&given, sent, &s).expect("joins"), datafusion::arrow::compute::concat_batches(&s, &each).expect("concat"));
+            for bytes in [0, crate::answer::OWNED_APART] { // (on this thread, and on as many as are free)
+                assert_eq!(joined(&given, sent.clone(), &s, bytes).expect("joins"), datafusion::arrow::compute::concat_batches(&s, &each).expect("concat"));
+            }
         }
         let wide = [batch(1, 3), batch(1 << 40, 3)];
         let one = conform(&wide[1], &s).expect_err("past an INTEGER").to_string();
-        assert_eq!(joined(&given, wide.to_vec(), &s).expect_err("past an INTEGER").to_string(), one);
+        assert_eq!(joined(&given, wide.to_vec(), &s, 0).expect_err("past an INTEGER").to_string(), one);
     }
 
     /// A float's zero is one value in a CHECK, an expectation, an upsert's condition and a DEFAULT, as in a query's WHERE:

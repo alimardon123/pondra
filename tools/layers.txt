@@ -7,6 +7,7 @@
 
 # base: the shared words
 answer base
+from_json base
 moment base
 nested base
 united base
@@ -46,6 +47,7 @@ lists base
 registry base
 settings base
 text base
+alike base
 hashes base
 hll_registers base
 ext_spec base
@@ -159,6 +161,7 @@ duck_dates engine
 duck_structs engine
 duck_math engine
 date_bins engine
+days engine
 duck_aggs engine
 duck_lists engine
 duck_list_aggs engine
@@ -183,6 +186,7 @@ eager engine
 another_value engine
 pivoted engine
 page_first engine
+linked engine
 from_last engine
 engine engine
 expander engine
@@ -212,14 +216,17 @@ measure_views engine
 finish engine
 few_groups engine
 places engine
+texts engine
 sets_once engine
 nans engine
 few engine
 file_parts engine
 fresh engine
+kept_plans engine
 friendly engine
 front engine
 frugal engine
+function_texts engine
 fsum engine
 fvar engine
 guard engine
@@ -242,11 +249,11 @@ pg_arrays engine
 pg_matches engine
 pg_patterns engine
 date_trunc engine
+zone_clock engine
 date_diff engine
 pg_numbers engine
 row_values engine
 shown engine
-one_report engine
 index engine
 intervals engine
 time_text engine
@@ -254,16 +261,20 @@ stamp_text engine
 json_rows engine
 keys_below engine
 kept_keys engine
+left_out engine
+row_keys engine
 keys_first engine
 best_pages engine
 word_lists engine
 same_names engine
+same_values engine
 kept engine
 kept_order engine
 refusals engine
 lateral engine
 using engine
 scopes engine
+brackets engine
 dotted_keys engine
 folded engine
 tried engine
@@ -277,6 +288,8 @@ late_rows engine
 layout engine
 learned engine
 log_rows engine
+newest engine
+combined engine
 links engine
 lineage engine
 column_lineage engine
@@ -297,13 +310,18 @@ morsels engine
 multiply engine
 one_set engine
 once engine
+old_rows engine
 one_row engine
 short_lists engine
 true_keys engine
 true_orders engine
+cut_first engine
+merge_joins engine
 whole_groups engine
+dropped_clauses engine
 whole_windows engine
 whole_rows engine
+whole_table engine
 numbers_in_turn engine
 numbers_in_order engine
 slices engine
@@ -311,6 +329,7 @@ oom engine
 checked engine
 best_rows engine
 first_rows engine
+any_groups engine
 keys_once engine
 packed_sort engine
 range_join engine
@@ -388,6 +407,7 @@ tasks engine
 temp engine
 tier engine
 bound engine
+by_days engine
 by_key engine
 time_steps engine
 top engine
@@ -511,6 +531,7 @@ node hosts
 page hosts
 peers hosts
 project hosts
+stages hosts
 reset hosts
 service hosts
 shell hosts

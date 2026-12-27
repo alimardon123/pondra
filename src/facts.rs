@@ -331,7 +331,7 @@ pub async fn materialized(lake: &Lake, name: &str, facts: Vec<Constraint>) -> Re
 /// so the view's own options never see them.
 pub fn taken(options: &mut BTreeMap<String, String>) -> Result<Vec<Constraint>> {
     let Some(text) = options.remove("facts") else { return Ok(vec![]) };
-    serde_json::from_str(&text).context("a view's facts")
+    crate::from_json::read(&text).context("a view's facts")
 }
 
 /// The list SHOW CREATE and export write after a view's name: `""` for none, else its facts as

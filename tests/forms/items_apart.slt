@@ -156,3 +156,51 @@ NULL NULL 1
 statement ok
 DROP TABLE apart
 
+
+# a cast inside brackets is told apart from the item without it
+statement ok
+CREATE TABLE apart_b (a INT, b INT, t TEXT)
+
+statement ok
+INSERT INTO apart_b VALUES (1, 2, 'x'), (4, 3, 'y'), (NULL, 5, NULL)
+
+query RIIR
+SELECT sum((a + 1)::numeric), sum(a + 1), sum((a) + 1), sum(((a + 1))::float8) FROM apart_b
+----
+7 7 7 7
+
+query TITI
+SELECT (a + b)::text, a + b, (a)::text, a FROM apart_b ORDER BY b
+----
+3 3 1 1
+7 7 4 4
+NULL NULL NULL NULL
+
+query TTT
+SELECT upper((t)::text), upper(t), upper((t)) FROM apart_b ORDER BY b
+----
+X X X
+Y Y Y
+NULL NULL NULL
+
+query TIT
+SELECT max((a)::text), max(a), max((a))::text FROM apart_b
+----
+4 4 4
+
+query TI
+SELECT x.* FROM (SELECT (a)::text, a AS y FROM apart_b) x ORDER BY 2
+----
+1 1
+4 4
+NULL NULL
+
+query TII
+SELECT (a + 1)::text, count(*), a + 1 FROM apart_b GROUP BY a + 1 ORDER BY 3
+----
+2 1 2
+5 1 5
+NULL 1 NULL
+
+statement ok
+DROP TABLE apart_b

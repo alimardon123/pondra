@@ -311,10 +311,13 @@ where
     F: Future<Output = Vec<Result<RecordBatch>>> + Send + 'static,
 {
     let read = pieces.enumerate().map(move |(at, piece)| {
-        let rows = piece.map(|piece| SpawnedTask::spawn(read(at, piece)));
+        let rows = piece.map(|piece| match crate::machine::process().one_loop() {
+            true => read(at, piece).map(Ok).boxed(), // (a page: no other core, and no task can start)
+            false => SpawnedTask::spawn(read(at, piece)).join_unwind().boxed(),
+        });
         async move {
             let rows = match rows {
-                Ok(rows) => rows.join_unwind().await.unwrap_or_else(|e| vec![Err(DataFusionError::External(Box::new(e)))]),
+                Ok(rows) => rows.await.unwrap_or_else(|e| vec![Err(DataFusionError::External(Box::new(e)))]),
                 Err(e) => vec![Err(e)],
             };
             futures::stream::iter(rows)

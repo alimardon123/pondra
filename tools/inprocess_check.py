@@ -10,8 +10,8 @@ script, because a process holds one node and its settings are fixed by its first
 this checkout's python/ first on its path. The JavaScript children (i to n) are in inprocess_check.mjs, run by
 Node, or by Bun for n (RUNNERS); o reads the library's symbols here, with nm.
 
-a. "pondra.connect() with no path: SQL, a frame, pandas in and out, a file here, a live query; no HTTP client
-   loaded (http.client, urllib, ssl, email, inspect); its lake held in memory, with nothing written in the
+a. "pondra.connect() with no path: SQL, a frame, pandas in and out, a file here, a live query; no HTTP client,
+   pyarrow or NumPy loaded for its rows; its lake held in memory, with nothing written in the
    temporary folder or here, and a new open a new lake"
 b. "a lake opened, written, closed and opened again in this process: its rows, and a materialized view kept on the change
    after the open"
@@ -36,14 +36,14 @@ n. "Bun: connect() answers SQL" (Bun, when it is installed)
 o. "the library defines its ABI, and needs only glibc and libgcc by version: nothing of a host binds to it" (Linux, nm)
 p. "a node in a library prints nothing while all goes well, every statement slow (slow_ms=1)" (Linux and macOS)
 q. "rows over a table in the caller's memory (pyarrow, pandas and numpy): the same both ways, in process and over HTTP, and the values the table's; its memory freed after each statement; a change of the array changes no row; a closed connection refused"
-r. "a public bucket is read with no keys here, any other refuses at once, and keys set later are used; a lake whose bucket refuses the
+r. "a public bucket is read with no keys here, any other refuses at once, and keys set later are used, while a thread goes on changing the environment too; a lake whose bucket refuses the
    keys refuses connect() at once" (a bucket's stand-in on this machine)
 
 --bench also prints, not asserted: the time to the first answer and the idle memory, against
 a node beside the process (what pondra.local() was) and DuckDB, and 10 M rows into pandas. Only the standard library is needed; the checks
 that use pandas, pyarrow, Polars or DuckDB are skipped when one of them isn't installed.
 """
-import argparse, importlib.util, json, os, re, shutil, statistics, subprocess, sys, tempfile, time
+import argparse, importlib.util, itertools, json, os, re, shutil, statistics, subprocess, sys, tempfile, threading, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LINUX, FORK = sys.platform.startswith("linux"), hasattr(os, "fork")
@@ -93,7 +93,7 @@ def child_sql():
     db.sql("CREATE TABLE t (id INT, name TEXT)")
     db.sql("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
     facts = {"count": db.sql("SELECT count(*) AS n FROM t").rows()[0]["n"], "pandas": None, "polars": None}
-    facts["http"] = sorted(m for m in ("email", "http.client", "inspect", "ssl", "urllib.error", "urllib.request") if m in sys.modules)  # (before the door check below imports urllib itself)
+    facts["loaded"] = sorted(m for m in ("email", "http.client", "inspect", "numpy", "pyarrow", "ssl", "urllib.error", "urllib.request") if m in sys.modules)  # (before the door check below imports urllib itself)
     if has("pandas") and has("pyarrow"):
         import pandas
         db.write_table("p", pandas.DataFrame({"x": [1, 2]}))
@@ -284,6 +284,7 @@ def bucket(asked):
 
     class Bucket(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True  # (the head and the body are two writes: the second would wait 40 ms)
 
         def answer(self, code, body, **headers):
             self.send_response(code)
@@ -341,8 +342,33 @@ def child_buckets():
     found = {"open": told(total("open")), "shut": told(total("shut"))}
     os.environ.update(AWS_ACCESS_KEY_ID="good", AWS_SECRET_ACCESS_KEY="s")
     found["keys"] = told(total("shut"))
+    done = threading.Event()
+
+    def changes():  # (a thread that goes on adding variables: each may move the list of them all, which the library's threads read)
+        for i in itertools.count():  # (a name of its own each: one that is there already moves nothing)
+            if done.is_set():
+                return
+            os.environ[f"PLACE_{i}"] = "x" * (i % 60)
+            if i % 20 == 0:
+                time.sleep(0)  # (the other threads' turn)
+
+    beside = threading.Thread(target=changes)
+    beside.start()
+    try:
+        found["beside"] = told(lambda: [total("shut")() for _ in range(150)])
+    finally:
+        done.set()
+        beside.join()
+        for name in [name for name in os.environ if name.startswith("PLACE_")]:  # (a program started below takes only so many)
+            del os.environ[name]
+    del os.environ["AWS_ACCESS_KEY_ID"]
+    found["half"] = told(total("shut"))
     db.close()
-    os.environ["AWS_ACCESS_KEY_ID"] = "bad"
+    del os.environ["AWS_SECRET_ACCESS_KEY"]
+    if RUNTIMES["node"]:
+        js = subprocess.run([RUNTIMES["node"], MJS, "js_keys"], capture_output=True, text=True, timeout=120)
+        found["js"] = next((json.loads(line[6:]) for line in js.stdout.splitlines() if line.startswith("FACTS ")), js.stderr[-500:])
+    os.environ.update(AWS_ACCESS_KEY_ID="bad", AWS_SECRET_ACCESS_KEY="s")
     return {**found, "lake": told(lambda: refusal("s3://shut/lake"))}
 
 
@@ -513,6 +539,13 @@ def child_rows():
             source = pa.Table.from_batches([t0]) if name == "batch" else pa.Table.from_pandas(t0) if name == "frame" else t0
             if not (inside.schema.equals(outside.schema) and rows(inside) == rows(outside) == rows(source)):
                 differ.append(f"{name} of {n} rows")
+            for db, into in ((con, "ap_in"), (http, "ap_out")):
+                con.sql(f"DROP TABLE IF EXISTS {into}")
+                con.sql(f"CREATE TABLE {into} AS SELECT * FROM t0 LIMIT 0", t0=t0)
+                db.append(into, t0)
+            appended, sent = (con.sql(f"SELECT * FROM {into}").to_arrow() for into in ("ap_in", "ap_out"))
+            if not (appended.schema.equals(sent.schema) and sorted(rows(appended)) == sorted(rows(sent)) and appended.num_rows == source.num_rows):
+                differ.append(f"{name} of {n} rows, appended")
     x, shuffled = np.arange(300_000), []  # (the statements whose rows came in another order than the table's)
     for batches in (1, 7):
         t0 = pa.Table.from_batches([pa.record_batch({"x": part}) for part in np.array_split(x, batches)])
@@ -521,7 +554,7 @@ def child_rows():
             shuffled += [f"{sql} of {batches}" for db in (con, http) if not np.array_equal(db.sql(sql, t0=t0).to_arrow()["y"].to_numpy(), right)]
     SIMPLE = [("count and sum", "SELECT count(*) AS n, sum(x) AS s FROM t0"), ("SELECT *", "SELECT * FROM t0"),
               ("CREATE TABLE AS", "CREATE TABLE k{} AS SELECT * FROM t0"), ("INSERT", "INSERT INTO ins SELECT * FROM t0"),
-              ("CREATE TEMP TABLE AS", "CREATE TEMP TABLE tt{} AS SELECT * FROM t0"), ("a failing statement", "SELECT nope FROM t0")]
+              ("CREATE TEMP TABLE AS", "CREATE TEMP TABLE tt{} AS SELECT * FROM t0"), ("append", None), ("a failing statement", "SELECT nope FROM t0")]
     con.sql("CREATE TABLE ins (x BIGINT)")
     cases, sums, kept = [], [], []  # (n, statement, error, seconds until freed); (label, n, rows, total); the answers, held too
     for n in (5, 300000):
@@ -529,7 +562,7 @@ def child_rows():
             owner, t0 = borrowed(n)
             ref, out, error = weakref.ref(owner), None, None
             try:
-                out = con.sql(sql.format(f"{idx}_{n}"), t0=t0)
+                out = con.sql(sql.format(f"{idx}_{n}"), t0=t0) if sql else con.append("ins", t0)
                 out = out.to_arrow() if hasattr(out, "to_arrow") else out
             except RuntimeError as e:
                 out, error = None, str(e)  # (a Frame that failed is dropped too)
@@ -559,26 +592,28 @@ def child_rows():
         raise Half
 
     owner, t0 = borrowed(1_000_000)
-    ref, whole, inprocess._Body.table = weakref.ref(owner), inprocess._Body.table, half
+    ref, whole, inprocess._Body.answer = weakref.ref(owner), inprocess._Body.answer, half
     try:
         con.sql("SELECT * FROM t0", t0=t0).to_arrow()
     except Half:
         pass
-    inprocess._Body.table = whole
+    inprocess._Body.answer = whole
     del owner, t0
     cases.append((1_000_000, "SELECT *, let go after a piece", None, gone(ref)))
-    changed = []  # (n, [SELECT *, cursor, CTAS and temporary table read back after a[:] = -1: their sums])
+    changed = []  # (n, [SELECT *, cursor, CTAS, temporary table and append read back after a[:] = -1: their sums])
     for n in (5, 300000):
         owner, t0 = borrowed(n)
         con.sql(f"CREATE TABLE c_{n} AS SELECT * FROM t0", t0=t0)
         con.sql(f"CREATE TEMP TABLE tt_{n} AS SELECT * FROM t0", t0=t0)
+        con.sql(f"CREATE TABLE ap_{n} (x BIGINT)")
+        con.append(f"ap_{n}", t0)
         selected = con.sql("SELECT * FROM t0", t0=t0).to_arrow()
         con.sql("BEGIN")
         con.sql(f"DECLARE cu_{n} CURSOR FOR SELECT * FROM t0", t0=t0)
         owner.a[:] = -1
         fetched = con.sql(f"FETCH ALL FROM cu_{n}").to_arrow()
         con.sql("COMMIT")
-        stored = [con.sql(f"SELECT sum(x) AS s FROM {name}_{n}").rows()[0]["s"] for name in ("c", "tt")]
+        stored = [con.sql(f"SELECT sum(x) AS s FROM {name}_{n}").rows()[0]["s"] for name in ("c", "tt", "ap")]
         changed.append((n, [sum(selected.column("x").to_pylist()), sum(fetched.column("x").to_pylist()), *stored]))
         del owner, t0, selected, fetched
     owner, t0 = borrowed(5)
@@ -717,7 +752,7 @@ def judge_sql(f):
     yield f["lake"] == ":memory:" and not f["while_open"] and not f["after_close"], \
         f"its lake ({f['lake']}) is held in memory: nothing written in the temporary folder or here, open or closed: {f['while_open'] + f['after_close'] or 'none'}"
     yield f["fresh"] == 0, f"open(':memory:') after close is a new lake: {f['fresh']} tables named t (0)"
-    yield f["http"] == [], f"connect() and its queries load no HTTP client: {', '.join(f['http']) or 'none of http.client, urllib, ssl, email, inspect'} imported"
+    yield f["loaded"] == [], f"connect() and its rows load no HTTP client, pyarrow or NumPy: {', '.join(f['loaded']) or 'none of them'} imported"
 
 
 def judge_reopen(f):
@@ -770,6 +805,13 @@ def judge_buckets(f):
     yield plain and secs < 5 and asked == [["shut", False]], f"and any other refuses at once, in words: {said} in {secs:.1f} s"
     said, secs, asked = f["keys"]
     yield said == 6 and asked == [["shut", True]], f"keys set after that are used by the same connection: {said}, asked {asked}"
+    said, secs, asked = f["half"]
+    yield "AccessKeyId" in str(said) and "CREATE SECRET" in str(said) and secs < 5 and not asked, f"a secret key with no key id is refused at once, by the name that's missing: {said} in {secs:.1f} s"
+    if "js" in f:
+        js = f["js"]
+        yield isinstance(js, dict) and "403" in str(js["without"]) and js["with"] == 6, f"so are they in Node.js: {js}"
+    said, _, _ = f["beside"]
+    yield said == [6] * 150, f"150 statements read a bucket while a thread of the program adds environment variables: {'each right' if said == [6] * 150 else said}"
     said, secs, _ = f["lake"]
     once = (said or "").count("InvalidAccessKeyId") == 1 and "s3://shut/lake" in said
     yield once and secs < 5, f"a lake whose bucket refuses the keys is said once, at once: {said or 'opened'} in {secs:.1f} s"
@@ -823,7 +865,7 @@ def judge_rows(f):
     yield not kept, f"nothing of the caller's memory kept after {len(f['cases'])} statements; kept, or answered wrongly: {kept or 'none'}"
     wrong = [label for label, n, rows, total in f["sums"] if (rows, total) != (n, right(n))]
     yield not wrong, f"the rows of {len(f['sums'])} of them right; wrong: {wrong or 'none'}"
-    yield all(s == right(n) for n, got in f["changed"] for s in got), f"the caller's array changed after: its answer, cursor, table and temporary table as they were ({f['changed']})"
+    yield all(s == right(n) for n, got in f["changed"] for s in got), f"the caller's array changed after: its answer, cursor, table, temporary table and append as they were ({f['changed']})"
     closed, freed = f["closed"]
     yield closed is not None and closed[1] and freed is not None, f"after close(): refused, its memory let go ({closed})"
 

@@ -60,11 +60,27 @@ pub use crate::sent::Unpacked;
 pub enum Sent {
     /// An Arrow IPC stream's schema and batches, or why it isn't one.
     Arrow(Result<(datafusion::arrow::datatypes::SchemaRef, Vec<datafusion::arrow::record_batch::RecordBatch>)>),
-    /// NDJSON's text.
+    /// NDJSON's text, or a list of rows' (`json_lines::listed`).
     Json(bytes::Bytes),
 }
 
+/// A body of `len` bytes, refused past `BODY`.
+fn within(len: usize) -> Result<()> {
+    match len > BODY {
+        true => Err(crate::codes::coded("54000", "a request's body is at most 1 GiB: send the rows in several")),
+        false => Ok(()),
+    }
+}
+
 impl Sent {
+    /// Rows that lie in the memory of the program this node is in (`answer::Handed`), copied: it may change or free them once it is
+    /// answered, and the lake keeps an append's rows.
+    pub fn handed(rows: &[datafusion::arrow::record_batch::RecordBatch]) -> Result<Self> {
+        within(rows.iter().map(crate::answer::size).sum())?;
+        let schema = rows.first().map_or_else(|| Arc::new(datafusion::arrow::datatypes::Schema::empty()), |b| b.schema());
+        Ok(Self::Arrow(crate::answer::all_owned(rows).map(|rows| (schema, rows))))
+    }
+
     /// Reads `body` as its pieces come, `size` bytes in all as far as its sender says. A big Arrow stream's rows are read as they are
     /// here, never the stream beside them (`sent::SentReader`); a small one's once it is, from where they lie, which copies less.
     /// One that isn't one is read to its end all the same, so a sender still sending hears why. Past `BODY` bytes it is refused.
@@ -75,9 +91,7 @@ impl Sent {
         while let Some(piece) = futures::StreamExt::next(&mut body).await {
             let piece = piece.map_err(|e| crate::codes::coded("08006", format!("the request's body broke off: {e}")))?;
             len += piece.len();
-            if len > BODY {
-                return Err(crate::codes::coded("54000", "a request's body is at most 1 GiB: send the rows in several"));
-            }
+            within(len)?;
             if whole {
                 all.reserve(if all.is_empty() { (size as usize).clamp(piece.len(), BODY) } else { piece.len() });
                 all.extend_from_slice(&piece);
@@ -224,6 +238,8 @@ pub struct AppendParams {
     #[serde(default)]
     pub seq: u64,
     pub prev: Option<u64>, // compare-and-swap on the producer's last seq
+    #[serde(default)]
+    pub ignore_unknown: bool, // (a name the table has no column for is left out, not refused: `Writer::read_sent`)
 }
 
 /// `/append/{name}`'s rows, appended for `who` from their `sent` body (NDJSON, or an Arrow IPC stream): the audit log's line for
@@ -233,12 +249,22 @@ pub async fn append(app: &App, name: &str, p: AppendParams, sent: Sent, who: &Pr
     audited(app, who, "/append", name, |e: &anyhow::Error| crate::codes::told(e, who.scope.shows_code()), rows).await
 }
 
-async fn append_rows(app: &App, name: &str, p: AppendParams, sent: Sent, who: &Principal) -> Result<Ack> {
+async fn append_rows(app: &App, name: &str, p: AppendParams, mut sent: Sent, who: &Principal) -> Result<Ack> {
     app.log()?; // (a read-only node refuses before anything is read)
     first_seq(&p.producer, p.seq)?;
     let name = &place(&app.lake, name, &who.scope).await?; // (an agent's `t` is its branch's: step 6 piece 6d-2)
-    let writer = Writer::open_load(app, who.clone(), name).await?; // (the caller's rights first: `writer::may`)
-    let (batch, left_out) = writer.read_sent(sent)?; // (as the table's rows, or the sender's 22P02: `Writer::read_sent`)
+    let mut writer = Writer::open_load(app, who.clone(), name).await?; // (the caller's rights first: `writer::may`)
+    // (as the table's rows, or the sender's 22P02 or 42703: `Writer::read_sent`)
+    let (batch, left_out) = match writer.read_sent(&mut sent, p.ignore_unknown) {
+        Err(e) if crate::codes::of(&e) == "42703" => {
+            writer = writer.as_now().await?;
+            writer.read_sent(&mut sent, false).map_err(|e| match crate::codes::of(&e) {
+                "42703" => crate::codes::coded("42703", format!("{}: ignore_unknown=true leaves it out", crate::codes::said(&e))),
+                _ => e,
+            })?
+        }
+        read => read?,
+    };
     // (shaped, then the rights its rows ask: a keyed table's replace their keys', UPDATE too; marked _deleted, DELETE: S11)
     let queued = writer.put_sent(batch, left_out, p.producer, p.seq, p.prev).await?;
     Ok(queued.ack.await?)
@@ -409,7 +435,7 @@ pub async fn insert_staged(app: &App, name: &str, job: &str, body: &str, who: &P
         return Err(crate::codes::coded("22023", "a staged INSERT's job is letters, digits and hyphens, 64 at most")); // (invalid_parameter_value)
     }
     crate::rights::may(who, crate::rights::Action::Insert, crate::rights::Object::Table(name))?; // (its INSERT grant, as SQL's)
-    let Staged { columns, files, placed } = serde_json::from_str(body)?;
+    let Staged { columns, files, placed } = crate::from_json::read(body)?;
     if files > crate::write::STAGED_FILES_MOST {
         return Err(crate::codes::coded("54000", format!("a staged INSERT takes {} files at most, and this one says {files}", crate::write::STAGED_FILES_MOST)));
     }
@@ -704,11 +730,42 @@ impl Writer {
     /// The table's entry, for a door that reads its wire against it (Kafka's and JSON's rows without a key).
     pub fn meta(&self) -> &Arc<TableMeta> { &self.meta }
 
+    /// Its table's name.
+    pub fn table(&self) -> &str { &self.table }
+
     /// The table's rules: its columns under SQL's names (ADR-022), for a door's decoding.
     pub fn rules(&self) -> &Arc<crate::rules::Table> { &self.rules }
 
-    /// The columns rows that give only `given` leave out, which take their DEFAULT (`rules::left_out`): a door's batch's.
-    pub fn left_out(&self, given: &[String]) -> crate::rules::LeftOut { crate::rules::left_out(&self.rules, given) }
+    /// The same writer over its table as it is now: a column added through another node a moment ago may not be in this node's
+    /// catalog yet, so a door looks again here before it refuses a name the table hasn't (as `entry` does for a table).
+    pub async fn as_now(self) -> Result<Writer, Refused> {
+        crate::write::seen_here(&self.app).await;
+        Self::open(&self.app, self.who, &self.table, self.how, self.ask).await
+    }
+
+    /// The columns rows of `given`'s leave out, which take their DEFAULT (`rules::left_out`): a door's Arrow batch's. A column the
+    /// table hasn't is refused, as INSERT refuses one (42703), and a STRUCT's field its column hasn't; `ignore_unknown` leaves both out.
+    pub fn left_out(&self, given: &datafusion::arrow::datatypes::Schema, ignore_unknown: bool) -> Result<crate::rules::LeftOut> {
+        let lost = |f: &Arc<datafusion::arrow::datatypes::Field>| match self.rules.schema.column_with_name(f.name()) {
+            Some((_, own)) => crate::leaves::left_out(f.data_type(), own.data_type()).map(String::from),
+            None => Some(f.name().clone()),
+        };
+        if let Some(name) = given.fields().iter().filter(|_| !ignore_unknown).find_map(lost) {
+            return Err(self.no_column(&name));
+        }
+        let names: Vec<String> = given.fields().iter().map(|f| f.name().clone()).collect();
+        Ok(crate::rules::left_out(&self.rules, &names))
+    }
+
+    /// The refusal of rows that give `name`, which the table has no column for, or a STRUCT of it no field: 42703, as INSERT's.
+    fn no_column(&self, name: &str) -> anyhow::Error {
+        let columns: Vec<String> = self.rules.columns.iter().map(|c| c.name.clone()).collect();
+        let what = match self.rules.schema.fields().iter().any(|f| f.data_type().is_nested()) {
+            true => "column or field",
+            false => "column",
+        };
+        crate::rules::rows::no_column(what, name, &self.table, &columns, &self.who.scope)
+    }
 
     /// Does the table reference itself through a FOREIGN KEY (`rules::Table::self_linked`, by the name it has where the rows go)?
     pub fn self_linked(&self) -> bool { self.rules.self_linked(self.placed().1) }
@@ -736,11 +793,12 @@ impl Writer {
     }
 
     /// What a door was sent (`/append`'s body) as the table's rows: an Arrow stream's columns by name, cast to the table's types
-    /// (pandas, Polars and Arrow differ in string types), or NDJSON (integers round as SQL writes them: invariant 293); and the
+    /// (pandas, Polars and Arrow differ in string types), or NDJSON or a JSON list (integers round as SQL writes them: invariant 293); and the
     /// columns it leaves out, which take their DEFAULT, or are null (as in JSON), e.g. `_deleted`, or one added since: an Arrow
     /// batch's by its columns (`left_out`), a JSON row's key by row. Rows that can't be read as the table's are the sender's:
-    /// 22P02, never the node's 500. What `put_sent` takes.
-    pub fn read_sent(&self, sent: Sent) -> Result<(datafusion::arrow::record_batch::RecordBatch, crate::rules::LeftOut)> {
+    /// 22P02, never the node's 500. A name the table has no column for is refused, so a misspelt one never loses its values:
+    /// 42703, and `sent` still holds its rows; `ignore_unknown` leaves it out. What `put_sent` takes.
+    pub fn read_sent(&self, sent: &mut Sent, ignore_unknown: bool) -> Result<(datafusion::arrow::record_batch::RecordBatch, crate::rules::LeftOut)> {
         let schema = &self.rules.schema; // (rows come under SQL's names; the log keeps stored ones: ADR-022)
         let refused = |e: anyhow::Error| match crate::codes::of(&e) {
             "54000" => e, // (more than there is room for: `sent::Unpacked`)
@@ -748,15 +806,26 @@ impl Writer {
         };
         Ok(match sent {
             Sent::Arrow(read) => {
-                let (given, batches) = read.map_err(refused)?;
-                let names: Vec<String> = given.fields().iter().map(|f| f.name().clone()).collect();
+                let left_out = match read {
+                    Ok((given, _)) => self.left_out(given, ignore_unknown)?,
+                    Err(_) => crate::rules::LeftOut::None, // (refused below)
+                };
+                let (given, batches) = std::mem::replace(read, Err(anyhow::anyhow!("rows read once"))).map_err(refused)?;
                 let bytes = batches.iter().map(crate::answer::size).sum();
-                (crate::machine::own_work(bytes, || crate::rules::fit::joined(&given, batches, schema)).map_err(refused)?, crate::rules::left_out(&self.rules, &names))
+                (crate::machine::own_work(bytes, || crate::rules::fit::joined(&given, batches, schema, bytes)).map_err(refused)?, left_out)
             }
             Sent::Json(text) => {
-                let batch = crate::json_rows::from_json(&text, schema).map_err(refused)?;
+                *text = crate::json_lines::listed(std::mem::take(text)).map_err(|e| refused(anyhow::anyhow!(e)))?;
+                let batch = match ignore_unknown {
+                    true => crate::json_rows::from_json(text, schema),
+                    false => crate::json_rows::from_json_known(text, schema),
+                };
+                let batch = batch.map_err(|e| match crate::json_rows::unknown_key(&e) {
+                    Some(key) => self.no_column(key),
+                    None => refused(e),
+                })?;
                 let left_out = match self.rules.fills() {
-                    true => crate::rules::LeftOut::PerRow(crate::rules::absent_keys(&self.meta, &text)?), // (a JSON row without the key)
+                    true => crate::rules::LeftOut::PerRow(crate::rules::absent_keys(&self.meta, text)?), // (a JSON row without the key)
                     false => crate::rules::LeftOut::None,
                 };
                 (batch, left_out)
@@ -920,5 +989,17 @@ mod tests {
         }
         let piece = bytes::Bytes::from(vec![0u8; 64 << 20]);
         assert_eq!(code(read(vec![Ok(piece); 17], 0, true).await), "54000");
+    }
+
+    /// Rows handed over in process are the lake's own: none of their memory is the program's.
+    #[test]
+    fn rows_handed_over_are_copied() {
+        use datafusion::arrow::array::{Array, ArrayRef, Int64Array};
+        let given: ArrayRef = Arc::new(Int64Array::from_iter_values(0..9));
+        let rows = datafusion::arrow::record_batch::RecordBatch::try_from_iter([("x", given.slice(2, 5))]).expect("a batch");
+        let Ok(Sent::Arrow(Ok((schema, kept)))) = Sent::handed(std::slice::from_ref(&rows)) else { panic!("rows") };
+        assert_eq!((schema, &kept[..]), (rows.schema(), std::slice::from_ref(&rows)));
+        let at = |c: &ArrayRef| c.to_data().buffers()[0].as_ptr();
+        assert_ne!(at(kept[0].column(0)), at(rows.column(0)));
     }
 }

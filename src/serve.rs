@@ -473,7 +473,7 @@ fn ordered(rows: RecordBatch, order: &[Order]) -> Result<RecordBatch> {
 
 /// The most keys one batched lookup takes (`found_many`, `held_many`): more are one query, where the keys as a table of their own
 /// let the files' key ranges prune.
-const BATCH: usize = 1_000;
+pub(crate) const BATCH: usize = 1_000;
 
 /// Can `keys` keys of `meta`'s table be looked up at once (`found_many`, `held_many`), each a point read of the log tail and the
 /// files whose key ranges hold it: a table with ids and no `order`, a key of types it reads back from text (whole numbers and text),
@@ -813,7 +813,7 @@ async fn worked_out(lake: &Lake, sql: &str) -> Result<Option<Plan>> {
     if !reads(sql) {
         return Ok(None); // (most statements: no parse)
     }
-    let Some(now) = lake.cat.version() else { return plan_of(lake, sql).await };
+    let Some(now) = lake.cat.version() else { return Box::pin(plan_of(lake, sql)).await };
     let plans = lake.state::<PointPlans>()?;
     if let Some((kept, p)) = plans.0.lock().unwrap().get(sql) {
         if kept.holds(&lake.cat, now) {
@@ -828,7 +828,8 @@ async fn worked_out(lake: &Lake, sql: &str) -> Result<Option<Plan>> {
             return Ok(Some(p));
         }
     }
-    let p = plan_of(lake, sql).await?;
+    // (boxed: its trees and its reads of the catalog would be in the future of every lookup, which finds its plan kept)
+    let p = Box::pin(plan_of(lake, sql)).await?;
     // (a plan holds its table's columns and files, which its entry says: the rows are read live, so only the entry keeps it)
     let kept = match &p {
         Some(p) => lake.cat.seen(p.tables(), crate::store::Part::Entries, now).map(crate::store::KeptBy::Seen).unwrap_or(crate::store::KeptBy::At(now)),
@@ -1231,7 +1232,7 @@ fn numeral(items: &[datafusion::sql::sqlparser::ast::SelectItem]) -> Option<(i64
 
 /// A table a key lookup answers without SQL: keyed, with no merge, no renamed or moved columns, no event-time order and no
 /// TTL (SQL answers those), and not tagged deprecated (a plan tells or refuses who reads one: `set::tell_checks`).
-fn pointable(meta: &TableMeta) -> bool {
+pub(crate) fn pointable(meta: &TableMeta) -> bool {
     crate::about::deprecated("", &meta.about).is_none() && !meta.key.is_empty() && meta.merge.is_empty() && !meta.mapped() && !meta.moved() && meta.order.is_none() && meta.ttl.is_none()
 }
 
@@ -1278,7 +1279,7 @@ fn whole(meta: &TableMeta, c: &str) -> bool {
 
 /// Is a value compared with column `c`, no key's, as one with a key's is: a whole number, a boolean, a text or a uuid, which a row
 /// holds as a statement writes it (`spelled`)? A key's is by its own rules (`exact`); any other's is SQL's.
-fn compared(meta: &TableMeta, c: &str) -> bool {
+pub(crate) fn compared(meta: &TableMeta, c: &str) -> bool {
     whole(meta, c) || boolean(meta, c) || text(meta, c) && meta.held_of(c).map_or(true, |h| h == "uuid" || h.starts_with("varchar"))
 }
 

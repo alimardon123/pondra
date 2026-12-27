@@ -1,0 +1,18 @@
+
+# Rows that differ only in which column is NULL have one hash: the second's group is numbered after the rest of its batch, and no row
+# between them is a duplicate for that (invariant 647).
+query IIII
+WITH RECURSIVE t(a, b, c) AS (
+  SELECT * FROM (VALUES (1::BIGINT, NULL::BIGINT, 5::BIGINT), (1, 5, NULL), (2, 2, 2), (3, 3, 3), (2, 2, 2)) v(a, b, c)
+  UNION SELECT a + 10, b, c FROM t WHERE a < 20
+) SELECT a, count(*), sum(b), sum(c) FROM t GROUP BY a ORDER BY a
+----
+1 2 5 5
+2 1 2 2
+3 1 3 3
+11 2 5 5
+12 1 2 2
+13 1 3 3
+21 2 5 5
+22 1 2 2
+23 1 3 3

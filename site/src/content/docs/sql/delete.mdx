@@ -181,6 +181,14 @@ A `WHERE` can hold a query. `IN (SELECT …)` removes the rows whose value is in
   sql={`-- Items the recall named go
     DELETE FROM stock
     WHERE item IN (SELECT item FROM recalled);`}
+  python={`# Items the recall named go
+    db.table("stock").delete(
+        where="item IN (SELECT item FROM recalled)",
+    )`}
+  javascript={`// Items the recall named go
+    await db.table("stock").delete(
+      "item IN (SELECT item FROM recalled)",
+    );`}
   ours
 />
 
@@ -222,13 +230,25 @@ is removed once, even when it matches more than one row of the other table.
 ### RETURNING
 
 `RETURNING` answers with the rows that were removed, as they were before the delete. Its items are columns,
-expressions or `*`, as in a `SELECT`.
+expressions or `*`, as in a `SELECT`. With a `USING`, they may show the other table's columns too, for a table with
+a key.
 
 **When to use it:** you need to show or log what was removed, without a second query.
 
 <Ways
   sql={`-- Remove the item that is down to nothing, and return it
     DELETE FROM stock WHERE item = 'pie' RETURNING item, qty;`}
+  python={`# Remove the item that is down to nothing, and return it
+    print(
+        db.table("stock")
+        .delete(where=col("item") == "pie", returning=["item", "qty"])
+        .rows()
+    )`}
+  javascript={`// Remove the item that is down to nothing, and return it
+    const gone = await db.table("stock").delete(col("item").eq("pie"), {
+      returning: ["item", "qty"],
+    });
+    console.log(gone);`}
   ours
 />
 
@@ -254,6 +274,10 @@ tables in one commit. `DROP TABLE` removes the table too.
 <Ways
   sql={`-- The scratch table is emptied
     TRUNCATE scratch;`}
+  python={`# The scratch table is emptied
+    db.truncate_table("scratch")`}
+  javascript={`// The scratch table is emptied
+    await db.truncateTable("scratch");`}
   after={`SELECT count(*) AS n FROM scratch`}
 />
 
@@ -418,8 +442,9 @@ Over HTTP, a `DELETE` answers how many rows it removed, and a `TRUNCATE` answers
 - A row of the table that matches several rows of `USING` is removed once.
 - `TRUNCATE` of a table that a foreign key names is refused (`0A000`), unless you add `CASCADE` or truncate the
   table that names it in the same statement.
-- Python and PySpark have a method for `DELETE ... WHERE`, and JavaScript has one too. `USING`, a subquery, `RETURNING`
-  and `TRUNCATE` have no method of their own, so their examples send the SQL.
+- A foreign key said `NOT ENFORCED` doesn't stop a `TRUNCATE`: its child rows stay.
+- `TRUNCATE` of several tables is all or none. If one name is not a table, no table is emptied.
+- Python, JavaScript and PySpark have a method for `DELETE ... WHERE`. `USING` has none, so its examples send the SQL.
 - A retry can't remove a row twice if you give the statement a job id. See [A job id](/pondra/sql/insert/#a-job-id).
 
 ## Related

@@ -1,0 +1,138 @@
+---
+title: Add a file format or a statement
+description: Beyond functions, an extension can add a file format, an aggregate, a statement, or a clause of its own to SQL.
+---
+
+[Add an extension](/pondra/guides/extensions/) shows how to write a function, build it and install it. An extension can
+add more than functions. It says what it adds in its `describe()`, as JSON, and exports the calls that Pondra then makes.
+The kit covers functions and [clauses](#clauses). For the rest, implement the world named below from `wit/extension.wit` in Pondra's repository.
+
+| You want | Export |
+|---|---|
+| your files read and written like Parquet's | [a file format](#file-formats) |
+| a function over a group of rows | [an aggregate](#aggregates) |
+| a statement of your own, and objects it keeps | [a kind and its statements](#kinds-of-object-and-statements) |
+| a word of your own inside a query | [a clause](#clauses) |
+
+## File formats
+
+An extension can add a file format. Its `describe()` names it, the endings of its files' names, and the options it takes:
+
+```json
+"file_formats": [{"name": "csvw", "suffixes": ["csvw"], "options": ["delim", "header"], "about": "CSV in an extension"}]
+```
+
+and it exports `infer`, `read-open`, `read-chunk`, `read-close`, `write-open`, `write-batch` and `write-finish` (the
+`extension-with-file-formats` world in `wit/extension.wit`). Once it is installed, its files are read as Parquet's and
+CSV's are, at every door:
+
+```sql norun
+-- Read one CSVW file, by its suffix
+SELECT * FROM 'sales.csvw';
+
+-- Read a folder of them, with the delimiter
+SELECT * FROM read_csvw('exports/', delim => ';');
+
+-- A table over the folder
+CREATE EXTERNAL TABLE sales STORED AS csvw LOCATION 'exports/';
+
+-- Write a query's rows out, partitioned by region
+COPY (SELECT * FROM orders) TO 's3://bucket/out/' (FORMAT csvw, PARTITION_BY region);
+```
+
+A file's columns come from `infer`, given the first 1 MiB of the first file. Each file is then read whole by one instance
+of the extension: Pondra reads it in pieces of 8 MiB and passes each to `read-chunk`, which answers the rows those bytes
+complete as Arrow IPC. A row cut by a piece's end waits in the extension for the next piece, so a read holds one piece and
+a row, whatever the file's size. A format's name and endings can't be ones Pondra reads already (`csv`, `.parquet`, `.gz`),
+and its files aren't read compressed.
+
+`COPY … TO` writes the format as it writes CSV: one file (`'out.csvw'`), a folder of files (`'out/'`), or folders by
+value (`PARTITION_BY`), with the format's own options. Each file is written by one instance: `write-open`, then
+`write-batch` for each batch of rows, whose bytes are appended to the file, and `write-finish` for its last bytes. A file
+whose write fails isn't put. `tests/extensions/csvw` is a whole example.
+
+## Aggregates
+
+An extension can add an aggregate, such as a geometric mean. Its `describe()` names the columns each group's state is
+kept in:
+
+```json
+"aggregates": [{"name": "geo_mean", "arguments": ["Float64"], "returns": "Float64", "state": ["Float64", "Int64"]}]
+```
+
+and it exports `update`, `merge` and `finish` (the `extension-with-aggregates` world in `wit/extension.wit`). Pondra
+keeps the states, a row of the `state` columns for each group, NULL for a new one; the extension keeps nothing between
+calls. For each batch, `update(name, states, rows)` is given the states of the groups the batch touches and the rows,
+each with a last column naming its group, and answers their new states. `merge` folds in the states of partial aggregates
+from other nodes the same way, and `finish(name, states)` answers each group's value. `tests/extensions/folds` is a
+whole example. An aggregate works with `GROUP BY`, without it, and over a window's frame.
+
+## Kinds of object and statements
+
+An extension can add a kind of object and the statements that keep it. Its `describe()` names them:
+
+```json
+"kinds": [{"name": "widget", "about": "a widget", "schema": {"type": "object", "required": ["size"],
+           "properties": {"size": {"type": "integer"}, "color": {"type": "string"}}}}],
+"statements": [{"words": ["CREATE", "WIDGET"], "about": "keeps a widget"}, {"words": ["DROP", "WIDGET"]}]
+```
+
+and it exports `statement(words, text)` (the `extension-with-statements` world in `wit/extension.wit`), which answers
+what the statement means as JSON: `{"put": {"kind": "widget", "name": "w1", "definition": {…}}}` keeps an object once
+its definition fits the kind's schema, `{"drop": {…}}` drops one, and `{"sql": ["…"]}` runs statements as the caller.
+Pondra's own statements are read first, so a word Pondra already uses is refused at `INSTALL`. The kinds and statements
+are listed in `pondra.kinds` and `pondra.statements`. Anyone may run an extension's statement, each on its own (not
+inside `BEGIN` … `COMMIT`), and it runs as its caller: its `sql` has the caller's rights, so a reader's statement writes
+nothing, and keeping or dropping an object of its kind is an admin's, as defining any other object of the lake is.
+`UNINSTALL` is refused while objects of its kinds remain, and `UNINSTALL name CASCADE` drops them too, for good.
+
+### Query the lake from a statement
+
+While it carries out a statement, an extension can ask read-only queries of its own through `request@1`
+(`pondra:request/request`'s `query(sql)`), answered as Arrow IPC stream bytes: a statement that sums a table before it
+answers, or reads the rows it reports on. A query runs as the statement's caller, so it sees only the rows they may
+read, and a write is refused: what a statement changes goes in its `{"sql": …}` answer. Only an extension that names
+statements or [jobs](/pondra/guides/extension-jobs/) imports it, and only those may call it: a function takes the rows it needs as its arguments.
+
+## Clauses
+
+An extension can add a word to SQL itself. It names the word, and turns a statement that has it into plain SQL:
+
+```rust
+Extension::new("sessions", "0.1")
+    .clause("SESSIONIZE", "a table's rows in sessions, with a session_id", sessionize)
+```
+
+```sql norun
+-- Adds the word SESSIONIZE to SQL
+INSTALL sessions FROM '/path/sessions-0.1.wasm';
+
+-- How many visits each user made: 30 minutes without a click ends one
+SELECT user, max(session_id) AS visits
+FROM clicks SESSIONIZE BY user GAP '30 minutes'
+GROUP BY user;
+```
+
+`sessionize(text, at)` is given the whole statement and the byte offsets of its word, outside strings, comments and quoted
+names. It answers the statement in Pondra's SQL, or the text as it came where the word is something else, such as a column.
+
+- **It works wherever a statement does:** in a CTE, a join, an `INSERT … SELECT`, a view, a task or a procedure's body, over
+  every connection. A SQL function's or a macro's body can't use one.
+- **A view keeps the SQL the clause wrote,** so it still answers after `UNINSTALL`.
+- **The function sees only the text:** no network, files, secrets or queries, and its settings' defaults.
+- **A column with the clause's name** is safe in quotes: `"sessionize"`.
+
+## Good to know
+
+- Each capability has a version of its own, such as `pondra:http/http@1.0.0`. A file built for a later Pondra that needs
+  one this Pondra lacks is refused at `INSTALL`, by name.
+- The memory and time limits of a function's call hold for these calls too: [Limits](/pondra/guides/extensions/#limits).
+- Two whole extensions are in Pondra's repository: `tests/extensions/csvw` (a file format) and `tests/extensions/folds`
+  (an aggregate).
+
+## Related
+
+- [Add an extension](/pondra/guides/extensions/): functions, the build, and what an extension may reach.
+- [Jobs and requirements](/pondra/guides/extension-jobs/): work on a schedule, and one extension built on another.
+- [INSTALL](/pondra/sql/install/): the statement, its grants and what it answers.
+- [What stays stable](/pondra/reference/stability/): how long a built file keeps working.

@@ -160,19 +160,6 @@ pub async fn of(lake: &Lake, t: &ast::DataType) -> Result<Option<Enum>> {
     })
 }
 
-/// A table's enum columns and its other SQL types' columns by SQL's names (`CREATE TABLE t LIKE
-/// s`): none when it has none, or isn't this lake's table.
-pub async fn of_table(lake: &Lake, name: &str) -> (BTreeMap<String, Enum>, BTreeMap<String, String>) {
-    let Ok((None, local)) = crate::ddl::resolve(lake, name).await else { return Default::default() };
-    match lake.cat.get::<TableMeta>(&table_key(&local)).await {
-        Ok(Some(m)) => {
-            let live = || m.list().columns.iter().filter(|c| !c.dropped);
-            (live().filter_map(|c| Some((c.name.clone(), c.labels.clone()?))).collect(), live().filter_map(|c| Some((c.name.clone(), c.held.clone()?))).collect())
-        }
-        _ => Default::default(),
-    }
-}
-
 /// A table's declared columns with every enum's, uuid's and VARCHAR(n)'s type said as text (what its files
 /// hold), the enums by column, and the other SQL types by column (`sql_types`). A moment's (TIMESTAMP(p), TIME(p)) is
 /// said as its plain type, which its rows are stored in and rounded to its places (`rules::create::plain_moment`).

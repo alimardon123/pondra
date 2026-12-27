@@ -16,6 +16,7 @@
 use crate::few_groups::Rest;
 use crate::file_formats::{Page, Pages, TableFileFormat};
 use crate::nested_rows::ForAll;
+use crate::newest::NewestExec;
 use crate::optimize::any_exec;
 use crate::shown::{Runs, ShownExec};
 use datafusion::arrow::array::RecordBatch;
@@ -97,15 +98,16 @@ fn way<T>(plan: &Arc<dyn ExecutionPlan>, asked: &dyn Fn(&Arc<dyn ExecutionPlan>)
     if let Some(found) = asked(plan) {
         return Some((vec![], found));
     }
-    // (a join that hides the rows of a file that newer ones in the log have changed, which it holds, once for both runs)
+    // (a join that hides the rows of a file that newer ones in the log have changed, which it holds, once for both runs; a keyed
+    // table's scan leaves them out itself, `NewestExec`)
     let hides = |j: &HashJoinExec| *j.join_type() == JoinType::RightAnti && *j.partition_mode() == PartitionMode::CollectLeft;
     let from = match plan.downcast_ref::<HashJoinExec>() {
         Some(join) if hides(join) => 1,
-        None if plan.is::<FilterExec>() || plan.is::<ProjectionExec>() || plan.is::<UnionExec>() || plan.is::<RepartitionExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<BufferExec>() => 0,
+        None if plan.is::<FilterExec>() || plan.is::<NewestExec>() || plan.is::<ProjectionExec>() || plan.is::<UnionExec>() || plan.is::<RepartitionExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<BufferExec>() => 0,
         _ => return None,
     };
-    // (a filter says of each row by itself whether it stays, whichever way it runs)
-    if plan.fetch().is_some() || !(ShownExec::as_is(plan) || plan.is::<FilterExec>()) {
+    // (a filter says of each row by itself whether it stays, whichever way it runs, and so does that join)
+    if plan.fetch().is_some() || !(ShownExec::as_is(plan) || plan.is::<FilterExec>() || plan.is::<HashJoinExec>()) {
         return None;
     }
     plan.children().into_iter().enumerate().skip(from).find_map(|(i, input)| {

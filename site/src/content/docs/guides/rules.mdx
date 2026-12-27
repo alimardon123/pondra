@@ -1,0 +1,312 @@
+---
+title: Refuse bad rows
+description: Put rules on a table, such as NOT NULL, CHECK, UNIQUE, foreign keys and a fixed list of values, so bad rows are refused.
+setup: |
+  DROP TABLE IF EXISTS shipments, carriers PURGE;
+  DROP TYPE IF EXISTS shipment_status;
+  CREATE TABLE carriers (code VARCHAR PRIMARY KEY, name VARCHAR);
+  INSERT INTO carriers VALUES ('dhl', 'DHL'), ('ups', 'UPS'), ('fed', 'FedEx')
+after:
+---
+
+A rule on a table refuses a row that breaks it, before the row is kept. The rule holds on every way of writing rows:
+`INSERT`, `POST /append`, `COPY`, Arrow Flight, Kafka and `INSERT … SELECT`. A refused row refuses its whole statement,
+and the error gives the rule's SQLSTATE, so a program can tell the cases apart.
+
+| You have | Use |
+|---|---|
+| a column every row must fill | [NOT NULL and DEFAULT](#not-null-and-default) |
+| a condition each value must meet | [CHECK](#check) |
+| a value that may appear only once | [UNIQUE](#unique) |
+| a value that must exist in another table | [Foreign keys](#foreign-keys) |
+| a short list of allowed values | [A fixed list of values](#a-fixed-list-of-values) |
+
+## NOT NULL and DEFAULT
+
+`NOT NULL` refuses a row that gives the column no value. `DEFAULT` gives a value to a column that a row leaves out.
+Each row gets its own default, so `DEFAULT now()` is the time of each row.
+
+**When to use it:** a column every row must fill in, such as a tracking code, and a status most rows start with.
+
+```sql
+-- A tracking code every shipment needs, and a status that starts as new
+CREATE OR REPLACE TABLE shipments (
+  id       BIGINT PRIMARY KEY,
+  tracking VARCHAR NOT NULL,
+  status   VARCHAR DEFAULT 'new'
+);
+
+-- Two shipments that leave out their status
+INSERT INTO shipments (id, tracking) VALUES
+  (1, 'T-100'),
+  (2, 'T-200');
+
+-- Each shipment and its status
+SELECT id, tracking, status FROM shipments ORDER BY id;
+```
+
+```text
++----+----------+--------+
+| id | tracking | status |
++----+----------+--------+
+| 1  | T-100    | new    |
+| 2  | T-200    | new    |
++----+----------+--------+
+```
+
+A row without a tracking code is refused. The program sees the SQLSTATE `23502`:
+
+```python
+import pondra
+
+db = pondra.connect("http://localhost:8080")
+
+# A shipment with no tracking code is refused
+try:
+    db.sql("INSERT INTO shipments (id, status) VALUES (3, 'sent')")
+except pondra.PondraError as e:
+    print("refused:", e.sqlstate)
+```
+
+```text
+refused: 23502
+```
+
+## CHECK
+
+`CHECK` is a condition that each row must meet. A row that makes it false is refused with `23514`. A `NULL` passes a
+`CHECK`, as it does in Postgres, so pair it with `NOT NULL` when a value must be there.
+
+**When to use it:** a rule about the values themselves, such as a weight that is never zero or below.
+
+```sql
+-- Each shipment has a weight above zero
+CREATE OR REPLACE TABLE shipments (
+  id        BIGINT PRIMARY KEY,
+  weight_kg DOUBLE CHECK (weight_kg > 0)
+);
+
+INSERT INTO shipments VALUES
+  (1, 2.5),
+  (2, 12.0);
+
+-- The shipments and their weights
+SELECT * FROM shipments ORDER BY id;
+```
+
+```text
++----+-----------+
+| id | weight_kg |
++----+-----------+
+| 1  | 2.5       |
+| 2  | 12.0      |
++----+-----------+
+```
+
+A weight of minus one is refused, with `23514`:
+
+```python
+# A weight below zero breaks the check
+try:
+    db.sql("INSERT INTO shipments VALUES (3, -1.0)")
+except pondra.PondraError as e:
+    print("refused:", e.sqlstate)
+```
+
+```text
+refused: 23514
+```
+
+## UNIQUE
+
+`UNIQUE` lets a value appear in one row only. A row that repeats it is refused with `23505`. Several rows may leave the
+column `NULL`, since `NULL`s are never equal to each other.
+
+**When to use it:** a value that identifies one thing, such as a tracking code.
+
+```sql
+-- Each tracking code is used by one shipment
+CREATE OR REPLACE TABLE shipments (
+  id       BIGINT PRIMARY KEY,
+  tracking VARCHAR UNIQUE
+);
+
+INSERT INTO shipments VALUES
+  (1, 'T-100'),
+  (2, 'T-200');
+
+-- The shipments and their codes
+SELECT * FROM shipments ORDER BY id;
+```
+
+```text
++----+----------+
+| id | tracking |
++----+----------+
+| 1  | T-100    |
+| 2  | T-200    |
++----+----------+
+```
+
+A second row with `T-100` is refused with `23505`:
+
+```python
+# T-100 is taken by shipment 1
+try:
+    db.sql("INSERT INTO shipments VALUES (3, 'T-100')")
+except pondra.PondraError as e:
+    print("refused:", e.sqlstate)
+```
+
+```text
+refused: 23505
+```
+
+## Foreign keys
+
+`REFERENCES` says that a column's value must be in another table's column. The examples use a `carriers` table, with
+the codes `dhl`, `fed` and `ups`. A shipment that names any other carrier is refused with `23503`. The same holds the
+other way: a carrier that a shipment names can't be deleted, unless the rule says what happens to the shipments.
+[CREATE TABLE](/pondra/sql/create-table/#references) has `ON DELETE CASCADE` and the other choices.
+
+**When to use it:** a row points at another row, such as a shipment at its carrier.
+
+```sql
+-- Begin again with a new shipments table
+DROP TABLE shipments;
+
+-- Each shipment names a carrier that is in the carriers table
+CREATE TABLE shipments (
+  id      BIGINT PRIMARY KEY,
+  carrier VARCHAR REFERENCES carriers (code)
+);
+
+INSERT INTO shipments VALUES
+  (1, 'dhl'),
+  (2, 'ups');
+
+-- Each shipment with its carrier
+SELECT id, carrier FROM shipments ORDER BY id;
+```
+
+```text
++----+---------+
+| id | carrier |
++----+---------+
+| 1  | dhl     |
+| 2  | ups     |
++----+---------+
+```
+
+A code the table lacks, such as `xyz`, is refused:
+
+```python
+# There is no carrier with the code xyz
+try:
+    db.sql("INSERT INTO shipments VALUES (3, 'xyz')")
+except pondra.PondraError as e:
+    print("refused:", e.sqlstate)
+```
+
+```text
+refused: 23503
+```
+
+## A fixed list of values
+
+An enum type is a name for a list of labels, in order. A column of that type takes one of the labels, and nothing else.
+
+**When to use it:** a status or a kind with a few values that never change, such as `new`, `sent` and `delivered`.
+
+```sql
+-- The only statuses a shipment can have, in this order
+CREATE TYPE shipment_status AS ENUM ('new', 'sent', 'delivered');
+
+-- Begin again with a new shipments table
+DROP TABLE shipments;
+
+-- Shipments, each with a status that starts as new
+CREATE TABLE shipments (
+  id     BIGINT PRIMARY KEY,
+  status shipment_status DEFAULT 'new'
+);
+
+INSERT INTO shipments VALUES
+  (1, 'sent'),
+  (2, 'delivered');
+
+-- Each shipment and its status
+SELECT id, status FROM shipments ORDER BY id;
+```
+
+```text
++----+-----------+
+| id | status    |
++----+-----------+
+| 1  | sent      |
+| 2  | delivered |
++----+-----------+
+```
+
+A label that isn't in the list is refused:
+
+```python
+# lost is not one of the labels
+try:
+    db.sql("INSERT INTO shipments VALUES (3, 'lost')")
+except pondra.PondraError as e:
+    print("refused:", e.sqlstate)
+```
+
+```text
+refused: 22P02
+```
+
+[CREATE INDEX, SEQUENCE and TYPE](/pondra/sql/create-index/#enum-types) explains how to add a label or rename a type.
+
+## See what was refused
+
+A `CHECK` written with `ON VIOLATION DROP ROW` doesn't refuse the statement. It leaves its broken row out of the table,
+and keeps that row in `pondra.rejects`, with the rule it broke. The other rows of the statement are kept.
+
+```sql
+-- A shipment without a weight is left out, and kept in pondra.rejects
+CREATE OR REPLACE TABLE shipments (
+  id        BIGINT,
+  weight_kg DOUBLE,
+  CONSTRAINT has_weight CHECK (weight_kg IS NOT NULL) ON VIOLATION DROP ROW
+);
+
+INSERT INTO shipments VALUES
+  (1, 2.5),
+  (2, NULL),
+  (3, 7.0);
+
+-- The rows that were left out, and the rule each one broke
+SELECT rule, row FROM pondra.rejects WHERE object = 'shipments';
+```
+
+```text
++------------+----------+
+| rule       | row      |
++------------+----------+
+| has_weight | {"id":2} |
++------------+----------+
+```
+
+## Good to know
+
+- A row that leaves out a column with a `DEFAULT` gets the default. A row that gives an explicit `NULL` keeps the `NULL`,
+  and is refused if the column is `NOT NULL`.
+- A JSON row sent to `/append` or Kafka follows the same rule: a missing key takes the default, and a `null` stays `NULL`.
+- A `DEFAULT` that can't be cast to its column's type is refused when the table is made.
+- A key's columns are always `NOT NULL`.
+- The SQLSTATE codes: `23502` for `NOT NULL`, `23514` for `CHECK`, `23505` for `UNIQUE`, `23503` for a foreign key,
+  and `22P02` for a label that isn't in an enum. A refused statement keeps none of its rows.
+
+## Related
+
+- [Make a table](/pondra/guides/tables/): the columns a rule is put on.
+- [Give rows a key](/pondra/guides/keys/): `PRIMARY KEY`, which is a `NOT NULL` and a `UNIQUE` at once.
+- [CREATE TABLE](/pondra/sql/create-table/): every rule, with its name and its `ON VIOLATION` choice.
+- [System tables](/pondra/sql/system-tables/#flows-and-checks): `pondra.checks` and `pondra.rejects`, for every rule that keeps rows.

@@ -435,7 +435,7 @@ fn stopped(store: &Store<Held>, limits: Limits, name: &str, function: &str, e: w
 /// compiled code only that release reads. None: compiled at each load.
 fn cache() -> Option<PathBuf> {
     let base = crate::env::get("PONDRA_CACHE_DIR").map(PathBuf::from).or_else(|| {
-        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache"))).map(|c| c.join("pondra"))
+        crate::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| crate::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache"))).map(|c| c.join("pondra"))
     })?;
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();

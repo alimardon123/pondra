@@ -66,7 +66,7 @@ started it exits, or is killed, and hands the lake on at once, so the next one o
 To keep a node running on a machine, starting at boot and again if it stops: `pondra server
 install --lake s3://bucket/lake --addr 0.0.0.0:8080` (systemd, launchd or a Windows service;
 `pondra server status`, `pondra server uninstall`). Kubernetes, compose and the image are in
-the site's deploy guide (`site/src/content/docs/guides/deploy.mdx`, ADR-041).
+the site's Docker and Kubernetes guides (`site/src/content/docs/guides/docker.mdx`, `kubernetes.mdx`, ADR-041).
 
 ## Run it
 
