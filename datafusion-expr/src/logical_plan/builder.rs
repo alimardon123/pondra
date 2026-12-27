@@ -1016,6 +1016,11 @@ impl LogicalPlanBuilder {
         }
 
         let schema = plan.schema();
+        // (a name that one field has needs none of the plan's joins, for which every expression
+        // under it is walked: of a query's 1,000 columns, 1,000 times)
+        if let [one] = schema.qualified_fields_with_unqualified_name(&column.name)[..] {
+            return Ok(Column::from(one));
+        }
         let fallback_schemas = plan.fallback_normalize_schemas();
         let using_columns = plan.using_columns()?;
         column.normalize_with_schemas_and_ambiguity_check(
