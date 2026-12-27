@@ -212,7 +212,7 @@ Pondra refuses what it can't do before anything runs, and names what to write in
 | `CREATE TRIGGER` | Refused (`0A000`). Keep the result as a [materialized view](/pondra/sql/create-materialized-view/), or follow the table with a [task](/pondra/sql/create-task/). |
 | a PL/pgSQL function, `LANGUAGE plpgsql` | Refused. Write it with `LANGUAGE sql` or `LANGUAGE python`, or as `RETURN expression`. |
 | `CREATE EXTENSION pg_trgm` | Refused. Install a Pondra extension from its file: `INSTALL pg_trgm FROM 'path or URL'`, then `LOAD pg_trgm`. |
-| `LISTEN` and `NOTIFY` | Refused: not built yet, and planned for 1.1. `GET /watch/{table}` streams a table's rows as they commit. |
+| `LISTEN` and `NOTIFY` | Refused: not built yet, and planned for 1.1. [`WATCH t`](/pondra/sql/watch/) sends a table's rows, and then every change as it commits. |
 | `SERIALIZABLE` | Refused (`0A000`). Use `REPEATABLE READ`, and lock the rows you read. |
 | `ALTER TABLE … ADD COLUMN … CHECK` | Refused (`0A000`). Add the column, then `ADD CONSTRAINT`. |
 | `CREATE INDEX` that changes the order rows are read in | It builds a Bloom filter, which serves `c = …`, or a list of words, which serves `LIKE`. For a range or an order, use [`CLUSTER BY`](/pondra/guides/layout/). |

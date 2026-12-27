@@ -215,6 +215,7 @@ what each page **owns**. A topic is explained on its owner page only; every othe
 | `sql/measures.mdx` | every form of `MEASURE`, `AT`, `over_time`, `pondra.measures`, `rows_behind`, what a column means, tags, questions, key facts, Mermaid and Ossie | ADR-065 §2–3, `src/measures.rs`, `src/facts.rs` |
 | `sql/pivot.mdx` | `PIVOT` and `UNPIVOT`, both forms; every option with an example in each API | |
 | `sql/at.mdx` | `AT` and its other spellings, `retention`; every option with an example | |
+| `sql/watch.mdx` | `WATCH t [SINCE x]`: what it sends, going on where you stopped, what ends it | ADR-214 |
 | `sql/explain.mdx` | `EXPLAIN` of a query, a view and a drop; every option with an example | |
 | `sql/copy.mdx` | `COPY INTO`, `COPY … TO`, `COPY … FROM STDIN`; every option with an example in each API | |
 | `sql/begin.mdx` | transactions, savepoints, isolation levels, row, table and advisory locks; every option with an example | |

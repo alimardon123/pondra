@@ -1334,6 +1334,13 @@ for row in itertools.islice(db.watch("stock", after=0, changes=True), 3):
     print(row["_change_type"], row["sku"], row["qty"])
 ```
 
+In SQL, `WATCH t` sends a table's rows and then every change, for as long as you listen, and `WATCH t SINCE x` goes on where you stopped. [WATCH](/pondra/sql/watch/)
+
+```bash
+# The stock there is, then each change: two seconds of it
+curl -sN --max-time 2 'localhost:8080/sql?format=csv' -d 'WATCH stock' | head -n 2
+```
+
 ### A table as it was
 
 `t AT (VERSION => n)`, `AT (TIMESTAMP => '…')` or `AT (OFFSET => -3600)` reads a table as it was then, one with a primary key too, anywhere a table is read, joins included. A merge table has no past to read. [Read and restore the past](/pondra/guides/past/#read-a-table-as-it-was), [AT: a table's past](/pondra/sql/at/)

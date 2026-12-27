@@ -1,0 +1,152 @@
+---
+title: WATCH
+description: Read a table's rows, and then every change to them as it commits, for as long as you listen.
+setup: |
+  DROP TABLE IF EXISTS orders;
+  CREATE TABLE orders (id BIGINT, item VARCHAR, qty INT);
+  INSERT INTO orders VALUES (1, 'tea', 2), (2, 'cake', 1)
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`WATCH t` sends a table's rows as they are now, and then stays open: each row that is added, changed or deleted comes as its
+commit makes it. Use it to keep a copy, a cache or a screen up to date.
+
+`changes(t)` gives the same rows once and ends, like any query: see [Follow every change](/pondra/guides/follow-changes/).
+
+Send the orders, and then everything that happens to them:
+
+```sql norun
+-- The orders there are, then each change
+WATCH orders;
+```
+
+Over HTTP it is an answer that goes on, a line for each row. Here it is read for two seconds:
+
+```bash
+# The orders there are, as they come
+curl -sN --max-time 2 'localhost:8080/sql?format=csv' -d 'WATCH orders' \
+  | cut -d, -f1-3,8
+```
+
+```text
+id,item,qty,_change_type
+1,tea,2,insert
+2,cake,1,insert
+```
+
+## Syntax
+
+```sql norun
+WATCH [schema.]table [SINCE place];
+```
+
+| `SINCE` | What you get | Good for |
+|---|---|---|
+| left out, or `0` | the rows as they are now, then every change | filling a copy, and keeping it up to date |
+| `'now'` | only what comes from now on | a live screen, an alert |
+| `'2026-12-26 09:00'`, or `now() - INTERVAL '1 hour'` | every change after that time, then what comes | what did I miss? |
+| `41` | every change after commit 41, then what comes | a program that stopped, and comes back |
+
+A time with no zone is read on your session's clock. A place from before the [table's past](/pondra/guides/past/#how-long-the-past-is-kept)
+is an error that names the oldest commit you can ask for, so no change is missed in silence.
+
+## What each row says
+
+Each row has the table's columns, its [system columns](/pondra/sql/system-tables/), and what happened to it in `_change_type`:
+
+| `_change_type` | What the row is |
+|---|---|
+| `insert` | a row that was there as the WATCH began, or a new one |
+| `update_preimage`, `update_postimage` | a row as it was before a change, and after it |
+| `delete` | a row that was deleted |
+| `upsert` | in a table with a key: a row that is new, or took the place of the one with its key |
+
+This program keeps a copy of the orders. It reads two rows, and then what another connection does:
+
+```python
+import psycopg
+
+dsn = "host=localhost port=5432 user=admin dbname=lake"
+listening = psycopg.connect(dsn, autocommit=True)
+writing = psycopg.connect(dsn, autocommit=True)
+
+copy = {}
+rows = listening.cursor(row_factory=psycopg.rows.dict_row).stream("WATCH orders")
+for n, row in enumerate(rows, 1):
+    # An old version and a deleted row go, any other is put in
+    if row["_change_type"] in ("update_preimage", "delete"):
+        copy.pop(row["id"], None)
+    else:
+        copy[row["id"]] = row["qty"]
+
+    # Both orders are here: change one, and add one
+    if n == 2:
+        writing.execute("UPDATE orders SET qty = 5 WHERE id = 2")
+        writing.execute("INSERT INTO orders VALUES (3, 'pie', 4)")
+    if n == 5:
+        break
+
+print(copy)
+```
+
+```text
+{1: 2, 2: 5, 3: 4}
+```
+
+## Go on where you stopped
+
+`_version` is the commit that wrote a row. Rows come in its order, so once a row of a later commit is here, the one before it is whole.
+Keep that number, and give it to `SINCE` the next time:
+
+```bash
+# Only what came after the first commit of the orders
+seen=$(curl -s 'localhost:8080/sql?format=csv' \
+  -d 'SELECT min(_version) FROM orders' | tail -n 1)
+curl -sN --max-time 2 'localhost:8080/sql?format=csv' -d "WATCH orders SINCE $seen" \
+  | cut -d, -f1-3,8
+```
+
+```text
+id,item,qty,_change_type
+2,cake,1,update_preimage
+2,cake,5,update_postimage
+3,pie,4,insert
+```
+
+## Where to read it
+
+| From | How |
+|---|---|
+| the command line | `pondra sql --lake ./lake "WATCH orders"`: a JSON object a line, until you press Ctrl-C |
+| HTTP | `POST /sql` with `?format=ndjson`, `csv` or `arrow`: the answer goes on |
+| a Postgres driver | read the rows as they come: `cursor.stream()` in psycopg, a query stream in node-postgres, `COPY (WATCH orders) TO STDOUT` in any |
+| Python and JavaScript | [`db.watch("orders")`](/pondra/guides/follow-changes/#listen-from-a-program) |
+
+A client that collects an answer before it shows it, as `psql` does with a query, shows nothing: use `COPY (WATCH orders) TO STDOUT` there. In a
+format that has to end, such as `json`, the statement is refused (`0A000`).
+
+## What ends it
+
+A WATCH goes on until you stop reading it or cancel it. What else ends it is an error, and its message has the `WATCH … SINCE …` that goes on from the last
+change you were sent:
+
+| What happened | Error |
+|---|---|
+| the table was dropped | `42P01` |
+| the table was replaced by another one (`CREATE OR REPLACE`, a rename) | `22023` |
+| its columns changed | `0A000` |
+| your sign-in ended, or a right was taken away | `28000` |
+| the node is stopping | `57P01` |
+
+It holds none of the turns that [quotas](/pondra/guides/quotas/) count while it waits, and a statement timeout doesn't stop it.
+
+<Aside type="note">
+You need the right to read every column and every row of the table. A view keeps no changes: to follow a query, make it a
+[materialized view](/pondra/sql/create-materialized-view/) and WATCH that.
+</Aside>
+
+## Related
+
+- [Follow every change](/pondra/guides/follow-changes/): the same rows from a program, over HTTP, and with `changes(t)` in a query.
+- [Watch a query live](/pondra/guides/live-queries/): a query's answer again each time it changes.
