@@ -1360,7 +1360,8 @@ pub(crate) fn instead(from: &DataType, to: &DataType) -> &'static str {
 fn taken(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     if let Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) = &e {
         let to = field.data_type();
-        if let Some(from) = expr.get_type(schema).ok().filter(|from| apart(from, to)) {
+        // (`day + 7`, planned as the sum of two whole numbers: the planner's own casts, whose field it names `days`)
+        if let Some(from) = expr.get_type(schema).ok().filter(|from| field.name() != "days" && apart(from, to)) {
             return Err(crate::codes::refused("42846", format!("cannot cast type {} to {}: {}", crate::type_names::name(&from), crate::type_names::name(to), instead(&from, to))));
         }
     }
