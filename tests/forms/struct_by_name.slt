@@ -1,0 +1,83 @@
+# A STRUCT's fields go to the ones of their names wherever one STRUCT becomes another: in a cast, an INSERT, an UPDATE, at any
+# depth. One that the value lacks is NULL (each was paired by position before, wherever the value lacked one).
+query T
+SELECT CAST({'b': 2.5::DOUBLE} AS STRUCT(a INT, b DOUBLE))
+----
+{'a': NULL, 'b': 2.5}
+
+query T
+SELECT CAST({'b': 'x'} AS STRUCT(a INT, b TEXT))
+----
+{'a': NULL, 'b': x}
+
+query T
+SELECT CAST({'b': 2.5::DOUBLE, 'a': 1.5::DOUBLE} AS STRUCT(a INT, b DOUBLE))
+----
+{'a': 2, 'b': 2.5}
+
+query T
+SELECT CAST({'b': 2, 'c': 3} AS STRUCT(a INT, b DOUBLE))
+----
+{'a': NULL, 'b': 2.0}
+
+query T
+SELECT CAST([{'b': 2.5::DOUBLE}, NULL, {'b': 3.5::DOUBLE}] AS STRUCT(a INT, b INT)[])
+----
+[{'a': NULL, 'b': 2}, NULL, {'a': NULL, 'b': 4}]
+
+query T
+SELECT CAST(MAP {'k': {'b': 2.5::DOUBLE}} AS MAP(TEXT, STRUCT(a INT, b DOUBLE)))
+----
+{k={'a': NULL, 'b': 2.5}}
+
+query T
+SELECT CAST({'in': {'y': '5'}} AS STRUCT("in" STRUCT(x INT, y INTERVAL)))
+----
+{'in': {'x': NULL, 'y': 00:00:05}}
+
+query T
+SELECT TRY_CAST({'b': 'x', 'c': '7'} AS STRUCT(a INT, b INT, c INT))
+----
+{'a': NULL, 'b': NULL, 'c': 7}
+
+# By position only where no name is in both and they are as many: a ROW's.
+query T
+SELECT CAST(ROW(1, 2.5) AS STRUCT(a TEXT, b INT))
+----
+{'a': 1, 'b': 3}
+
+statement error cannot cast type STRUCT
+SELECT CAST({'x': 1} AS STRUCT(a INT, b INT))
+
+statement error cannot cast type STRUCT
+SELECT CAST({'x': 1, 'y': 2, 'z': 3} AS STRUCT(a INT, b INT))
+
+statement ok
+CREATE TABLE named (id INT, s STRUCT(a INT, b DOUBLE), l STRUCT(a INT, b DOUBLE)[])
+
+statement ok
+INSERT INTO named SELECT 1, {'b': 2.5::DOUBLE}, [{'b': 2.5::DOUBLE}]
+
+statement ok
+INSERT INTO named VALUES (2, {'b': 3.5::DOUBLE, 'a': 7}, [{'b': 1::DOUBLE, 'a': 8}]), (3, ROW(4, 4.5), NULL)
+
+statement ok
+INSERT INTO named (id, s) SELECT id + 10, {'b': id::DOUBLE} FROM named
+
+query ITT
+SELECT * FROM named ORDER BY id
+----
+1 {'a': NULL, 'b': 2.5} [{'a': NULL, 'b': 2.5}]
+2 {'a': 7, 'b': 3.5} [{'a': 8, 'b': 1.0}]
+3 {'a': 4, 'b': 4.5} NULL
+11 {'a': NULL, 'b': 1.0} NULL
+12 {'a': NULL, 'b': 2.0} NULL
+13 {'a': NULL, 'b': 3.0} NULL
+
+statement ok
+UPDATE named SET s = {'b': 9.5::DOUBLE} WHERE id = 2
+
+query IR
+SELECT s.a, s.b FROM named WHERE id = 2
+----
+NULL 9.5

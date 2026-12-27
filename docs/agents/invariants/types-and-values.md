@@ -66,3 +66,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (`smallint`, `bigint`; `numeric field overflow` for a decimal); never a quiet NULL, never Arrow's words. INSERT, a
    bulk INSERT, COPY INTO, the Postgres port's COPY, setval and a DEFAULT's check all cast through `casts::into`, and
    a new write path does too. `cargo test --lib casts:: codes::`, harness `loads`, `found`.
+667. **A STRUCT's fields go by their names wherever one STRUCT becomes another** (`leaves::places`, for a query's cast and
+   `rules::fit::strict`'s): as written, else in any letters' case; one the value lacks is NULL; by position only where no name is in both
+   and they are as many (`ROW(1, 2)`); else 42846. Arrow's kernel pairs them by position as soon as one is lacking, and
+   DataFusion's cast by name: `placed` puts the fields where they go first, so both agree. Never hand a STRUCT to either without it.
+   `cargo test --lib a_structs_fields_go_where`; `tests/forms/struct_by_name.slt`.

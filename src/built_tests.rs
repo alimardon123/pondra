@@ -769,6 +769,7 @@ mod passes {
                 (Phase::Parse, "friendly.in_subquery"),
                 (Phase::Parse, "friendly.between"),
                 (Phase::Parse, "friendly.roots"),
+                (Phase::Parse, "friendly.nulls"), // (`x ISNULL`, `x NOTNULL`)
             ]
         );
     }

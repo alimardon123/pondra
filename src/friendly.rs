@@ -333,7 +333,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             literals: false,
             run: Run::Parse(Parse {
                 claims: "isnull notnull",
-                reads: &["SELECT x ISNULL FROM t", "SELECT count(*) FROM t WHERE x + 1 NOTNULL AND NOT y ISNULL", "SELECT sum(x) NOTNULL AS any FROM t"],
+                reads: &["SELECT 1 FROM t WHERE x ISNULL", "SELECT count(*) FROM t WHERE x + 1 NOTNULL AND NOT y ISNULL", "SELECT sum(x) NOTNULL AS any FROM t"],
                 hook: Hook::Infix { next: nulls_next, read: nulls_read, settle: |_| {} },
             }),
         },
