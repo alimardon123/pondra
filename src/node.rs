@@ -18161,6 +18161,7 @@ mod tests {
     async fn a_write_beside_a_windows_cut_is_in_it_or_late() {
         use crate::log::{Append, Outcome, Src};
         use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+        use std::sync::Arc;
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
