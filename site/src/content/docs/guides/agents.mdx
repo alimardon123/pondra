@@ -1,21 +1,24 @@
 ---
-title: AI agents (MCP)
-description: Connect Claude, Cursor or any MCP client to a node so it can list tables, query them, write through procedures you wrote and follow changes, with only the rights of its token.
+title: Connect an AI agent
+description: Give an agent the tools to read your lake, and only the rights its job needs.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
 
-An AI agent reaches a node over the Model Context Protocol (MCP) at `POST /mcp`, on the node's HTTP port.
-This guide connects one and decides what it may do. The tools, their arguments and the wire format are in
-the [MCP reference](/pondra/reference/mcp/). To keep your agents' own runs (their model calls, tool calls,
-tokens and cost), see [Agent traces](/pondra/guides/agent-traces/).
+An AI agent reaches a node through the Model Context Protocol (MCP), at `POST /mcp` on the node's HTTP port. It
+lists the tables, runs queries, writes through the procedures you wrote and follows changes, with only the rights of
+its token.
+
+**When to use it:** you want Claude, Cursor or another MCP client to read your lake, or change it through procedures.
+
+The tools are in the [MCP reference](/pondra/reference/mcp/). For the agents' own runs, see
+[Keep AI agents' traces](/pondra/guides/agent-traces/).
 
 ## Connect a client
 
-Give the client the node's URL, `http://HOST:8080/mcp`. No flag is needed. With
-[tokens](/pondra/guides/security/#a-token-at-every-door) on, also send `Authorization: Bearer TOKEN`. From
-another machine, use `https://` when the node has a certificate; a plain request from another machine is
-refused.
+Give the client the node's URL, `http://HOST:8080/mcp`. With [tokens](/pondra/guides/security/#check-every-way-in)
+on, also send `Authorization: Bearer TOKEN`. From another machine, use `https://` when the node has a certificate:
+a plain `http://` request from there is refused.
 
 ```bash norun
 # Connect Claude Code to a node on this machine
@@ -26,7 +29,7 @@ claude mcp add --transport http pondra https://node.example.com/mcp \
   --header "Authorization: Bearer $PONDRA_READ_TOKEN"
 ```
 
-Clients that read a settings file take the same two things, a URL and a header. For Cursor, in `mcp.json`:
+Clients with a settings file take the same two things, a URL and a header. For Cursor, in `mcp.json`:
 
 ```json
 {
@@ -39,8 +42,7 @@ Clients that read a settings file take the same two things, a URL and a header. 
 }
 ```
 
-Claude Desktop's settings file starts local programs, so it reaches a remote server through a bridge such
-as `mcp-remote`:
+Claude Desktop starts only local programs, so it reaches a remote server through a bridge, `mcp-remote`:
 
 ```json
 {
@@ -58,80 +60,57 @@ as `mcp-remote`:
 }
 ```
 
-These are the settings the clients document; they aren't run here. The [Python check](#check-the-connection-from-python)
-below runs the same protocol with the official SDK.
+The clients document these settings; the blocks above aren't run here. To test a node from code, see
+[Call the tools from Python](#call-the-tools-from-python).
 
-## Choose its token
+## Choose what it may do
 
-An agent has the rights of its token, and no more:
+An agent has the rights of its token, and no more ([the tokens](/pondra/reference/mcp/#tokens)):
 
 - a **read** token: the agent lists the tables, queries them, follows changes and keeps temporary tables;
 - a **write** token: also inserts, updates and deletes rows, and calls procedures;
 - an **admin** token: also creates, alters and drops tables, views and schemas.
 
-An agent can also sign in as a [user](/pondra/guides/security/#users-roles-and-grants) of its own. Then it sees only the tables, columns and rows it is
-granted, and its role can hold it further: `READ ONLY`, `MAX_ROWS`, `MAX_MEMORY`, or `WRITES TO BRANCH`,
-which sends what it writes to a branch that you review and merge ([Quotas](/pondra/guides/security/#quotas)).
+An agent can also sign in as a [user](/pondra/guides/users/) of its own, and then sees only what is granted to it.
+A role limits it further, with `READ ONLY`, `MAX_ROWS`, `MAX_MEMORY` or `WRITES TO BRANCH` ([Quotas](/pondra/guides/quotas/)).
 
-Start an agent with a read token. Give it a write token only for an agent that should change rows, and
-prefer a procedure to raw writes: a procedure does one job, with the rights you choose, as shown below.
+Start an agent with a read token. Give it a write token only if it should change rows, and prefer a procedure to
+raw writes ([below](#give-it-jobs)).
 
 <Aside type="caution">
-An agent with a write token can insert, update and delete any row it can reach, and one with an admin token
-can drop tables. Both can do it in a loop, so give them only what their job needs.
+An agent with a write token can insert, update and delete any row it can reach, and one with an admin token can
+drop tables. Both can do it in a loop, so give them only what their job needs.
 </Aside>
 
-## Where an agent starts
+## Help it find the right table
 
-The node's opening words send the agent to what the owners defined before the raw tables, as Anthropic's own
-analytics agents work. For a business number, it calls `questions` first, for a query the owners checked, and then
-`measures` on the view that defines the number. It reads what is tagged `certified` before anything else, takes a
-`deprecated` object's replacement from the tag's value, and calls `describe` before it quotes a number. The
-[guide for AI agents](/pondra/reference/agent-guide/#find-your-way-first) lists the same steps, written from the same
-lines.
+An agent reads the database's own words before the raw tables: the business numbers first, then what the owners
+certified ([the agent guide](/pondra/reference/agent-guide/#find-your-way-first)). `list_tables` lists every table and
+view with its kind, and `find` searches names, comments and synonyms, so an agent asked about "revenue" finds the
+column whose comment says so.
 
-For anything else, `list_tables` answers every table and view with its columns and its kind: `append`, `upsert` (a
-primary key: the newest row per key wins), `merge` (rows per key combine, as a sum does) or `view`. A view also gives its
-SQL, so the agent can see how it is built.
+### Tell it what the data means
 
-## Find what the data means
+An agent that has never seen your data guesses what a column means, and writes your rules again. Five steps
+prevent most of that. Run each one once:
 
-`find` searches tables, views, columns, keys, links and routines by their names, a column's label and synonyms, comments and definitions,
-best match first, so an agent asked about "revenue" finds the column whose comment says so. It takes
-other products' words too: "foreign key" finds Pondra's `link`. `kind` narrows it to one kind, such as
-`column`. It answers the rows of [`pondra.find`](/pondra/sql/system-tables/#parts-and-finding-things),
-and only what the agent's token may see. Comments on tables and columns (`COMMENT ON`) are what make it
-useful.
-
-Say what the whole database is about with `COMMENT ON DATABASE`, under its own name: what it holds, what its
-words mean, which views hold the business rules. An agent gets it first: MCP's `initialize` ends its opening
-words with it.
+1. Say what the database is about, with `COMMENT ON DATABASE`. An agent reads it first.
+2. Explain the confusing columns with `COMMENT ON COLUMN`, and give each a `label` and `synonyms`.
+3. Put each business rule in a view, such as what counts as revenue.
+4. Name the business numbers as measures, with `AS MEASURE` ([measures](/pondra/guides/measures/)).
+5. Declare the keys, and tag what to trust: `certified`, or `deprecated` for what to leave alone.
 
 ```sql
--- What the whole database is about
+-- What the whole database is about, read first by an agent
 COMMENT ON DATABASE lake IS
-  'A shop: customers, orders and their lines. Revenue is paid orders only (the revenue view).';
-```
+  'A shop: customers, orders and their lines. Revenue is paid orders only.';
 
-## Prepare the lake for agents
-
-An agent that has never seen your data guesses what a column means, writes business rules again in its own
-words and sums what it should count. Five steps take most of the guessing away. Each is a statement you run once.
-
-1. **Say what the database is about**, with `COMMENT ON DATABASE`, as above: its domain, its words and where
-   its rules live. An agent reads it first.
-2. **Explain the confusing columns.** `COMMENT ON COLUMN` says what a code, a flag or a unit means, and a
-   column's `label` and `synonyms` give the words people use for it, which `find` searches.
-3. **Put each business rule in a view**: what counts as revenue, which customer is active. The agent reads
-   the view rather than writing the rule again.
-4. **Name the business numbers as measures** (`AS MEASURE` in a view). The agent asks for `revenue` by any
-   grouping and gets the one sum, rather than writing its own ([measures](/pondra/guides/measures/)).
-5. **Declare the keys and mark what to trust.** A primary key and a `REFERENCES … NOT ENFORCED` say how tables
-   join. A `certified` tag marks what to use and a `deprecated` one what to leave alone.
-
-```sql
 -- Customers, one row each
-CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR, segment VARCHAR);
+CREATE TABLE customers (
+  id      BIGINT PRIMARY KEY,
+  name    VARCHAR,
+  segment VARCHAR
+);
 
 -- Each order points at its customer
 CREATE TABLE orders (
@@ -145,11 +124,7 @@ CREATE TABLE orders (
 COMMENT ON COLUMN orders.status
   IS 'paid, refunded or open; only paid orders count as revenue';
 
--- What the segment values mean
-COMMENT ON COLUMN customers.segment
-  IS 'smb: under 50 seats; ent: 50 seats or more';
-
--- The label and synonyms agents search for
+-- The label and synonyms an agent searches for
 ALTER TABLE orders
   ALTER COLUMN amount
   SET (label = 'Order value', synonyms = ['sales', 'order total']);
@@ -167,27 +142,52 @@ WHERE o.status = 'paid';
 ALTER VIEW paid_sales SET TAG certified;
 ```
 
-A skill or prompt written for these numbers can say so in its front matter (`upstream: [paid_sales.revenue]`). Then
-`pondra.lineage` lists it downstream of them, and a drop or rename that would break it names it
-([files that say what they use](/pondra/guides/workspace/#files-that-say-what-they-use)).
+## Files that say what they use
 
-## Query
+A skill, a prompt or a notebook can list the tables, views and measures it depends on as its `upstream`.
+Then `pondra.lineage` lists the file downstream of them, and a change that would break it names the file, as it
+names a view. A Markdown file says it in its front matter, the YAML block at its very top:
 
-`query` runs one SQL query and answers its rows, up to 32,768 bytes of them, and the total; the `page` tool gives
-the rest. A statement that writes is refused with `this changes data or a transaction: use the write tool`. On an upsert table, `WHERE key = …` is a point lookup. For vector
-search, `ORDER BY cosine_distance(embedding, [0.1, …]) LIMIT k` (see [AI and files](/pondra/guides/ai-and-files/)).
+```markdown
+---
+name: revenue-report
+description: Explain this week's revenue.
+upstream: [sales.revenue, sales.orders]
+---
+```
 
-## Write
+An Agent Skill's `SKILL.md` takes only the skill spec's keys there, so it puts the list in the spec's
+`metadata` instead, as one text: `metadata: {upstream: "sales.revenue, sales.orders"}`. A notebook puts it
+in its own metadata: `{"metadata": {"pondra": {"upstream": ["sales.revenue"]}}}`.
 
-`write` runs `INSERT`, `UPDATE`, `DELETE` and `CALL`, and, for an admin token, `CREATE`, `ALTER` and `DROP` of
-tables, views, materialized views and schemas. It is committed and durable when it answers. Give the write a
-`job` id: sent again with the same id, it is applied once, so an agent that loses an answer can ask again safely.
+- **Each name** is a table or a view (`orders`, `sales.orders`), or a view's measure (`sales.revenue`: the
+  measure `revenue` of the view `sales`). Names read as SQL reads them: `Sales` is `sales`, `"Sales"` keeps
+  its case. A name the lake has no object of is said back when the file is saved (`unknown_upstream` in
+  `PUT /files`' answer), and the file is saved all the same. A table made later under that name is the
+  file's too.
+- **In `pondra.lineage`**, each name is a row from the table or view (and the measure, in
+  `source_column`) to the file's path, with `target_kind` and `how` both `file`. `pondra.depends` lists the
+  file as a reader of kind `file`.
+- **A `DROP` or a rename** of a table or view a file names is refused (`2BP01`), naming the file.
+  `DROP … CASCADE` drops the views that read it, never a file: it is refused the same way. Save the file
+  without the name, or with the new name, first:
 
-## Give it a job: procedures
+```text other
+ERROR 2BP01: other is listed in the upstream of file files/skills/revenue/SKILL.md: take other out of the files' upstream (their front matter) first
+```
 
-A stored procedure is a tool of its own. Its name is the tool's name, its parameters are the tool's arguments,
-and its `COMMENT ON PROCEDURE` (or, for a token, its first comment line) is the tool's description. Write the job as a procedure, and the agent calls it
-with its arguments instead of composing SQL:
+Every save through Pondra keeps the list: `PUT /files`, a restore, `UNDROP FILE`, a workspace push and a git
+pull. A delete lets it go. A file written straight into the bucket says nothing until it is saved through
+Pondra, as its versions aren't kept either.
+
+## Give it jobs
+
+`write` runs the changes, and it is committed when it answers. Give it a `job` id: sent again with the same id, it
+is applied once, so an agent that lost an answer can ask again safely.
+
+For a job the agent does again and again, write a procedure. It is a tool of its own: its name and parameters become
+the tool's name and arguments, and its `COMMENT ON PROCEDURE` the description
+([procedures as tools](/pondra/reference/mcp/#procedures-as-tools)):
 
 ```sql
 -- Tickets, one row each
@@ -205,43 +205,18 @@ UPDATE tickets SET status = 'closed', note = $note WHERE id = $id;
 $$;
 ```
 
-The agent sees `close_ticket` with `id` required and `note` optional. The procedure runs with the rights of
-the agent's token: a read token that calls it is refused by the `UPDATE`, as it would be anywhere else. The
-parameter types and the other parts of a tool are in the [reference](/pondra/reference/mcp/#procedures-as-tools).
+The agent sees `close_ticket`, with `id` required and `note` optional. The procedure runs with the rights of the
+agent's token: a read token that calls it is refused by the `UPDATE`, as it would be anywhere else.
 
-## Follow changes
+Calls can share a transaction. A `write` of `BEGIN` opens one in the client's session (the `Mcp-Session-Id` that
+`initialize` gives), and `COMMIT` or `ROLLBACK` ends it. A session lives on the node that made it, so behind a load
+balancer pin each client to one node. A call that reaches another node gets `404`, and nothing in it is committed
+([sessions](/pondra/reference/mcp/#sessions-and-transactions)).
 
-`changes` answers what was committed to a table after a position: every insert, update and delete, each row
-with its `_change_type`, `_changed_by`, `_row_id` and `_version`, and the `position` to ask from next. `after: 0` starts from
-the oldest change the node still keeps; leave `after` out to start from now. An agent that watches a table
-keeps the last `position` and asks from there. On a keyed table the change type is `upsert`.
+### Call the tools from Python
 
-## Transactions
-
-Calls can share a transaction. The MCP client keeps the `Mcp-Session-Id` that `initialize` gives, and a
-`write` of `BEGIN` opens a transaction in that session. The calls after it run in the transaction until a
-`write` of `COMMIT` commits it or `ROLLBACK` drops it. The [MCP reference](/pondra/reference/mcp/#sessions-and-transactions)
-has the rules, such as how long a session lasts.
-
-A session lives on the node that made it. Behind a load balancer, pin each MCP client to one node, with the
-balancer's session affinity or a route of its own for the agent. A call that reaches another node gets `404`: that
-transaction can't be reached from there, and nothing in it is committed. Initialize again to go on.
-
-## When a tool fails
-
-A tool that fails doesn't stop the agent: it answers with `isError: true` and the reason, with Postgres's
-code in front (`SQLSTATE 23514: …` for a row that breaks a check). The agent can read it and act on it.
-
-- `query` refuses `BEGIN`, `COMMIT` and `ROLLBACK` with `SQLSTATE 25006`: send transactions through `write`,
-  in one session ([above](#transactions)). Or put the steps that must succeed together in one procedure, and
-  call it once.
-- What a procedure prints comes back as `notices` in its answer. If it fails after printing, the error says
-  what it printed (`it printed:`), so the agent sees how far it got.
-
-## Check the connection from Python
-
-The official MCP SDK does the handshake and the framing. It is a good way to test a node before you connect a
-client. This runs the procedure above and reads the table back:
+The official MCP SDK does the handshake and the framing. This lists the tools, calls the procedure and reads the
+table back:
 
 ```python
 import asyncio
@@ -252,13 +227,14 @@ from mcp.client.streamable_http import streamablehttp_client
 
 async def main():
     # Connect to the node's MCP endpoint
-    async with streamablehttp_client("http://localhost:8080/mcp") as (read, write, _):
+    url = "http://localhost:8080/mcp"
+    async with streamablehttp_client(url) as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()
 
-            # List the tools the node offers
+            # The procedure is one of the tools the node offers
             tools = await session.list_tools()
-            print([tool.name for tool in tools.tools])
+            print("close_ticket" in [tool.name for tool in tools.tools])
 
             # Close ticket 1 with the procedure
             closed = await session.call_tool("close_ticket", {"id": 1})
@@ -277,9 +253,12 @@ async def main():
             feed = json.loads(changes.content[0].text)
 
             # Each row is an array, in the columns' order
-            at = {column["name"]: i for i, column in enumerate(feed["columns"])}
+            at = {
+                column["name"]: i for i, column in enumerate(feed["columns"])
+            }
             kinds = [
-                (row[at["status"]], row[at["_change_type"]]) for row in feed["rows"]
+                (row[at["status"]], row[at["_change_type"]])
+                for row in feed["rows"]
             ]
             print(kinds)
 
@@ -288,8 +267,37 @@ asyncio.run(main())
 ```
 
 ```text
-['list_tables', 'query', 'page', 'write', 'changes', 'find', 'questions', 'values', 'describe', 'measures', 'rows_behind', 'health', 'close_ticket']
+True
 {'rows': 1, 'updated': 1, 'deleted': 0, 'inserted': 0}
 [[1, 'closed', 'closed by an agent']]
 [('open', 'upsert'), ('closed', 'upsert')]
 ```
+
+An agent that watches a table uses `changes`: every insert, update and delete after a `position`, and the
+`position` to ask from next. `after: 0` starts from the oldest change the node keeps.
+
+## When a call fails
+
+A tool that fails doesn't stop the agent. It answers `isError: true` with the reason, and Postgres's code in front,
+such as `SQLSTATE 23514` for a row that breaks a check.
+
+- `query` refuses `BEGIN`, `COMMIT` and `ROLLBACK` with `SQLSTATE 25006`. Send transactions through `write`, in one
+  session, or put the steps that must succeed together in one procedure and call it once.
+- What a procedure prints comes back as `notices` in its answer. If it fails after printing, the error says what
+  it printed (`it printed:`), so the agent sees how far it got.
+- A token that may not do a thing is refused, and the reason names the token it needs
+  ([errors](/pondra/reference/mcp/#errors)).
+
+## Good to know
+
+- An answer is cut at 32,768 bytes. `query` says so with `next` and `pages`, and `page` gives the rest for 20 minutes.
+- A session ends after 3600 seconds without a call (`PONDRA_SESSION_IDLE_SECS`). Its transaction is rolled back,
+  and its next call is `404`.
+- A write token can't create, alter or drop tables. That needs an admin token, or a superuser.
+
+## Related
+
+- [MCP](/pondra/reference/mcp/): every tool, its arguments and the wire format.
+- [Guide for AI agents](/pondra/reference/agent-guide/): what an agent reads first, written for the agent.
+- [Turn on sign-in and TLS](/pondra/guides/security/): the tokens an agent signs in with.
+- [Limit what a user may use](/pondra/guides/quotas/): the limits for an agent that signs in as a user.
