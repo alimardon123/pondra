@@ -330,7 +330,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    through one that asks a condition (`around`), and `Conditions` puts each as the join reads it. A new way to run a query again
    passes every record that way too: `PONDRA_SQL_OPTIONS=datafusion.optimizer.prefer_hash_join=false` and `tools/forms_check.py`.
    `cargo test --lib merge_joins::`, tests/forms/merge_joins.slt
-672. **There is one NaN** (`one_nan` of our copy of `datafusion-common`, ADR-099). An operation that has no answer (∞ - ∞, 0 × ∞, the
+673. **There is one NaN** (`one_nan` of our copy of `datafusion-common`, ADR-099). An operation that has no answer (∞ - ∞, 0 × ∞, the
    root of -1) gives a NaN with its sign bit set on x86, and a file of what pandas divided by zero holds such ones. Arrow's
    comparisons, its sort and its keys hold that one for less than every number and unequal to the other. In SQL a NaN is equal to
    itself and greater than every number. So a NaN is made the one there is where it comes in, and no comparison has to look:

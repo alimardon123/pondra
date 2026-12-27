@@ -8,7 +8,7 @@ use crate::interval_math::span;
 use crate::nested;
 use datafusion::arrow::array::{make_comparator, Array, ArrayRef, AsArray, BinaryArray};
 use datafusion::arrow::compute::{interleave, SortOptions};
-use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type, Float16Type, Float32Type, Float64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit};
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit};
 use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::Result;
 use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
@@ -38,7 +38,7 @@ pub fn key_type(t: &DataType) -> DataType {
 pub fn keys(a: &ArrayRef) -> Result<ArrayRef> {
     let t = a.data_type();
     Ok(match t {
-        DataType::Float16 | DataType::Float32 | DataType::Float64 => zeroed(&one_nan(a)),
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => zeroed(a),
         DataType::Interval(IntervalUnit::MonthDayNano) => span_array(a)?,
         _ if keyed(t) => row_bytes(a)?,
         _ => a.clone(),
@@ -111,41 +111,13 @@ fn one_interval(i: IntervalMonthDayNano) -> IntervalMonthDayNano {
     i32::try_from(days / 30).map_or(i, |months| IntervalMonthDayNano::new(months, (days % 30) as i32, time))
 }
 
-/// A REAL or DOUBLE column with -0.0 made 0.0, any other as it is: the two zeros `=` calls one value get one key wherever rows
-/// are keyed by their bytes or a float's total order (`one_spelling`, `keys`), and so do the values the aggregates that count by
-/// value keep and show (`quantiles::Counts`, `histogram`, `duck_aggs`). A NaN keeps its bits, as DataFusion's hashes and groups
-/// keep them (`one_nan`).
-pub fn zeroed(a: &ArrayRef) -> ArrayRef {
-    match a.data_type() {
-        DataType::Float16 => zeroed_of::<Float16Type>(a),
-        DataType::Float32 => zeroed_of::<Float32Type>(a),
-        DataType::Float64 => zeroed_of::<Float64Type>(a),
-        _ => a.clone(),
-    }
-}
+/// A float column with -0.0 made 0.0 and every NaN the one `NAN`, any other as it is: what `=` calls one value gets one key wherever
+/// rows are keyed by their bytes or a float's total order (`one_spelling`, `keys`), and so do the values the aggregates that count
+/// by value keep and show (`quantiles::Counts`, `histogram`, `duck_aggs`).
+pub fn zeroed(a: &ArrayRef) -> ArrayRef { datafusion::common::utils::normalize_float_zero(a) }
 
-fn zeroed_of<T: ArrowPrimitiveType>(a: &ArrayRef) -> ArrayRef {
-    let zero = T::Native::default();
-    Arc::new(a.as_primitive::<T>().unary::<_, T>(|x| if x == zero { zero } else { x }))
-}
-
-/// A REAL, DOUBLE or Float16 column with every NaN the one `NAN`, whatever its sign bit; the column as it is when it holds none.
-pub fn one_nan(a: &ArrayRef) -> ArrayRef {
-    match a.data_type() {
-        DataType::Float16 => nans_of::<Float16Type>(a, <Float16Type as ArrowPrimitiveType>::Native::NAN),
-        DataType::Float32 => nans_of::<Float32Type>(a, f32::NAN),
-        DataType::Float64 => nans_of::<Float64Type>(a, f64::NAN),
-        _ => a.clone(),
-    }
-}
-
-fn nans_of<T: ArrowPrimitiveType>(a: &ArrayRef, nan: T::Native) -> ArrayRef {
-    let v = a.as_primitive::<T>();
-    if !v.values().chunks(1024).any(|c| c.iter().fold(false, |nan, x| nan | (x != x))) {
-        return a.clone();
-    }
-    Arc::new(v.unary::<_, T>(|x| if x != x { nan } else { x }))
-}
+/// A float column with every NaN the one `NAN`, whatever its sign bit, its zeros as they are.
+pub fn one_nan(a: &ArrayRef) -> ArrayRef { datafusion::common::utils::one_nan(a.clone()) }
 
 fn opts() -> SortOptions {
     SortOptions { descending: false, nulls_first: false } // (an inner NULL is the greatest)
@@ -169,10 +141,10 @@ fn plain_leaf(t: &DataType) -> bool {
 }
 
 /// `a` with each leaf that has more than one spelling of one value made plain, as `to` (`plain_type`) types it: a float
-/// `zeroed(one_nan)`, an interval its span, a nested value's children the same. A type with no such leaf is `a` as it is.
+/// `zeroed`, an interval its span, a nested value's children the same. A type with no such leaf is `a` as it is.
 fn plain(a: &ArrayRef, to: &DataType) -> Result<ArrayRef> {
     match a.data_type() {
-        DataType::Float16 | DataType::Float32 | DataType::Float64 => Ok(zeroed(&one_nan(a))),
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => Ok(zeroed(a)),
         DataType::Interval(IntervalUnit::MonthDayNano) => span_array(a),
         t if nested::holds(t, &plain_leaf) => nested::rebuilt(a, to, &|c, t| plain(c, t)),
         _ => Ok(a.clone()),
@@ -186,7 +158,7 @@ fn plain_type(t: &DataType) -> DataType { nested::retyped(t, &|t| matches!(t, Da
 mod tests {
     use super::*;
     use datafusion::arrow::array::{Float64Array, Int64Array, ListArray, StructArray};
-    use datafusion::arrow::datatypes::{Field, Fields, Int64Type};
+    use datafusion::arrow::datatypes::{Field, Fields, Float32Type, Float64Type, Int64Type};
     use datafusion::prelude::SessionContext;
     use futures::executor::block_on;
 

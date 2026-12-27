@@ -171,6 +171,79 @@ mod tests {
         assert_eq!(kept[0].column(0).as_primitive::<datafusion::arrow::datatypes::Int64Type>().value(0), 2, "a filter keeps both zeros");
     }
 
+    /// A NaN is a NaN wherever values are matched, as Postgres has it, whatever its sign and bits: `inf - inf` has its sign set on
+    /// x86, so by the bits it equalled `'NaN'` on ARM alone.
+    #[tokio::test]
+    async fn every_nan_is_one_value() {
+        for (cores, frugal) in [(1, false), (4, false), (1, true), (4, true)] {
+            every_nan_in(cores, frugal).await;
+        }
+    }
+
+    /// `frugal`: as a query run again because memory ran out, its joins merge joins.
+    async fn every_nan_in(cores: usize, frugal: bool) {
+        let config = SessionConfig::new().with_target_partitions(cores);
+        let ctx = crate::engine::session(config, Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        if frugal {
+            crate::query::frugal(&ctx);
+        }
+        // (one NaN written, one of ∞ - ∞ and one of a negated NaN: each is the one NaN from where it is made on)
+        let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, false), Field::new("x", DataType::Float64, true)]));
+        let x = Float64Array::from(vec![Some(f64::INFINITY), Some(f64::INFINITY), Some(f64::INFINITY), Some(1.5), None]);
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])) as ArrayRef, Arc::new(x)]).unwrap();
+        ctx.register_batch("x", batch).unwrap();
+        let made = "SELECT i, CASE i WHEN 1 THEN 'NaN' WHEN 2 THEN x - x WHEN 3 THEN -CAST('NaN' AS DOUBLE) ELSE x END AS a FROM x";
+        let t = ctx.sql(made).await.unwrap().cache().await.unwrap();
+        ctx.register_table("t", t.into_view()).unwrap();
+        let (y, n, u) = ("true", "false", "");
+        for (p, want) in [
+            ("a = 'NaN'", [y, y, y, n, u]),
+            ("a <> 'NaN'", [n, n, n, y, u]),
+            ("a > 5", [y, y, y, n, u]),
+            ("a < 'NaN'", [n, n, n, y, u]),
+            ("a <= 5", [n, n, n, y, u]),
+            ("CAST(a AS REAL) = 'NaN'", [y, y, y, n, u]),
+            ("a IN ('NaN', 7)", [y, y, y, n, u]),
+            ("a IN ('NaN', 0, 1.5)", [y, y, y, y, u]),
+            ("a NOT IN ('NaN', 0, 7)", [n, n, n, y, u]),
+            ("a IS DISTINCT FROM 'NaN'", [n, n, n, y, y]),
+            ("CASE a WHEN 'NaN' THEN true ELSE false END", [y, y, y, n, n]),
+            ("nullif(a, 'NaN') IS NULL", [y, y, y, n, y]),
+            ("a = CAST('inf' AS DOUBLE) - CAST('inf' AS DOUBLE)", [y, y, y, n, u]),
+            ("a IN (a + 1, i, -i, -a, 9)", [y, y, y, n, u]),
+        ] {
+            assert_eq!(texts(&ctx, &format!("SELECT {p} FROM t ORDER BY i")).await.1, want, "{p}");
+        }
+        for (sql, want) in [
+            ("SELECT a, count(*) FROM t GROUP BY a", "3"),
+            ("SELECT a, i > 0, count(*) FROM t GROUP BY 1, 2", "3"),
+            ("SELECT DISTINCT a FROM t", "3"),
+            ("SELECT DISTINCT CAST(a AS REAL) FROM t", "3"),
+            ("SELECT DISTINCT [a] FROM t", "3"),
+            ("SELECT a FROM t UNION SELECT -a FROM t WHERE i < 4", "3"),
+            ("SELECT a FROM t INTERSECT SELECT -a FROM t WHERE i < 4", "1"),
+            ("SELECT a FROM t EXCEPT SELECT -a FROM t WHERE i < 4", "2"),
+            ("SELECT l.i FROM t l JOIN t r ON l.a = r.a", "10"),
+            ("SELECT l.i FROM t l JOIN t r ON l.a = r.a AND l.a = -r.a", "9"),
+            ("SELECT l.i FROM t l JOIN t r ON l.a = r.a AND l.i < r.i", "3"),
+            ("SELECT l.i FROM t l LEFT JOIN t r ON l.a = -r.a", "11"),
+            ("SELECT l.i FROM t l FULL JOIN t r ON l.a = CAST(r.a AS REAL) AND r.i <> 2", "10"),
+            ("SELECT l.i FROM t l JOIN generate_series(1, 40) s(v) ON l.a < s.v", "39"),
+            ("SELECT l.i FROM t l JOIN (SELECT v, CASE WHEN v < 9 THEN -l.a ELSE v END AS x FROM generate_series(1, 40) s(v), t l WHERE l.i = 1) r ON l.a < r.x", "40"),
+            ("SELECT a FROM t EXCEPT ALL SELECT -a FROM t WHERE i < 3", "3"),
+            ("SELECT a FROM t INTERSECT ALL SELECT -a FROM t WHERE i < 3", "2"),
+            ("SELECT i FROM t WHERE a IN (SELECT -a FROM t WHERE i = 1)", "3"),
+            ("SELECT i FROM t l WHERE NOT EXISTS (SELECT 1 FROM t r WHERE r.a = l.a AND r.i <> l.i)", "2"),
+            ("SELECT a, max(i) FROM t GROUP BY a ORDER BY max(i) DESC LIMIT 4", "3"),
+        ] {
+            assert_eq!(texts(&ctx, &format!("SELECT count(*) FROM ({sql}) s")).await.1, [want], "{sql}");
+        }
+        assert_eq!(texts(&ctx, "SELECT count(DISTINCT a) FROM t").await.1, ["2"]);
+        assert_eq!(texts(&ctx, "SELECT count(DISTINCT a) OVER () FROM t").await.1, ["2"; 5]);
+        assert_eq!(texts(&ctx, "SELECT count(*) OVER (PARTITION BY a) FROM t ORDER BY i").await.1, ["3", "3", "3", "1", "1"]);
+        assert_eq!(texts(&ctx, "SELECT max(a) || ' ' || min(a) FROM t").await.1, ["NaN 1.5"]);
+    }
+
     /// A float CASE's operand and NULLIF take the two zeros as one, as `=` does (Postgres's answers, over -0.0, 0.0, 2.0,
     /// NULL and 1.5), keep the name they had, and give a value back with its sign.
     #[tokio::test]
