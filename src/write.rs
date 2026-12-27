@@ -4471,7 +4471,7 @@ pub(crate) async fn target_told(lake: &Lake, stmt: &mut Stmt, index: &str) -> Re
     if crate::over::matched(on, &meta.logical_ref(), &target).is_ok() {
         return Ok(());
     }
-    if let Stmt::Ddl(mut ds) = parse(index)? {
+    if let Some(Stmt::Ddl(mut ds)) = parse(index) {
         if let Some(crate::ddl::Ddl::Constraint { change: crate::constraints::Change::Add(c, _), .. }) = ds.first_mut() {
             unique_told(lake, &meta, c).await?;
             *on = crate::over::meant(&meta.logical_ref(), c)?;
