@@ -496,17 +496,17 @@ pub fn schema_string(columns: &[(String, String)]) -> Option<String> {
             let each = fs.iter().map(|(n, t, nullable)| Some(json!({"name": n, "type": element(t)?, "nullable": nullable, "metadata": {}})));
             return Some(json!({"name": name, "type": {"type": "struct", "fields": each.collect::<Option<Vec<_>>>()?}, "nullable": true, "metadata": {}}));
         }
-        let t = match t.as_str() {
+        let t = match &*crate::outside::held_as(t) {
             "Int64" => "long",
             "Int32" => "integer",
             "Int16" => "short",
             "Int8" => "byte",
             "Float64" => "double",
             "Float32" => "float",
-            "Utf8" | "LargeUtf8" | "Utf8View" => "string",
+            "Utf8" => "string",
             "Boolean" => "boolean",
             "Date32" => "date",
-            "Binary" | "LargeBinary" => "binary",
+            "Binary" => "binary",
             // (Delta has no fixed width: an INET's 17 bytes are binary to its readers, as Parquet's fixed-length bytes read)
             t if t.starts_with("FixedSizeBinary(") => "binary",
             // (Delta's `timestamp` is an instant; `timestamp_ntz` a wall-clock time)

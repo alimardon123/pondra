@@ -229,6 +229,36 @@ SELECT min(p), max(p), count(*) FROM delta_scan('dv')
 ----
 1 5 3
 
+# A table made from a file has the types a declaration of their names gives: a TIME in milli- or microseconds, a DATE in
+# milliseconds and a half float are the TIME, DATE and REAL of any other table, and take and compare their values.
+put kinds.parquet from tests/fixtures/scan/kinds.parquet
+
+statement ok
+CREATE TABLE kinds AS SELECT * FROM read_parquet('kinds.parquet')
+
+query I
+SELECT id FROM kinds WHERE ms = TIME '09:30' AND us = '09:30'
+----
+1
+
+query I
+SELECT id FROM kinds WHERE us > TIME '12:00' OR ms IN (TIME '23:59:59.999') OR day < DATE '1970-01-01' ORDER BY id
+----
+2
+3
+
+statement ok
+INSERT INTO kinds (id, ms, us, day, half) VALUES (4, '10:00:00.000001', '10:00:00.000001', '2026-01-03', 1.1)
+
+query TTTT
+SELECT ms, us, day, half FROM kinds WHERE id = 4
+----
+10:00:00.000001 10:00:00.000001 2026-01-03 1.1
+
+# Its words from a dictionary, its long texts and its bytes are Delta's and Iceberg's string and binary too.
+statement ok
+CREATE TABLE kinds_told WITH (publish = 'delta, iceberg') AS SELECT id, day, half, word, long, raw FROM read_parquet('kinds.parquet')
+
 # A Parquet file's INTERVAL column loses its months in the reader: it is refused by name where it is read, and the
 # file's other columns still read.
 put interval.parquet from tests/fixtures/scan/interval.parquet

@@ -968,15 +968,15 @@ pub fn carries(t: &str) -> bool {
 fn fields(meta: &TableMeta) -> Option<Vec<Value>> {
     let list = meta.column_list();
     let iceberg = |t: &str| -> Option<String> {
-        Some(match t {
+        Some(match &*crate::outside::held_as(t) {
             "Int64" => "long".into(),
             "Int32" => "int".into(),
             "Float64" => "double".into(),
             "Float32" => "float".into(),
-            "Utf8" | "LargeUtf8" | "Utf8View" => "string".into(),
+            "Utf8" => "string".into(),
             "Boolean" => "boolean".into(),
             "Date32" => "date".into(),
-            "Binary" | "LargeBinary" => "binary".into(),
+            "Binary" => "binary".into(),
             t => match t.parse() {
                 Ok(DataType::Timestamp(TimeUnit::Microsecond, tz)) => if tz.is_some() { "timestamptz" } else { "timestamp" }.into(),
                 Ok(DataType::FixedSizeBinary(n)) => format!("fixed[{n}]"), // (an INET's bytes, as its Parquet holds them)
