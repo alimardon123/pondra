@@ -5579,6 +5579,9 @@ fn not_by_inbox(stmt: &Stmt) -> Result<()> {
 /// view: filled, `App::settle`), and its notice told here (carried out on the leader, perhaps over HTTP).
 async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str, named: bool, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let lake = &app.lake;
+    if !named {
+        views_there(app, &ddls).await?;
+    }
     let mut out = j!({});
     for (i, mut d) in ddls.into_iter().enumerate() {
         crate::attach_at::into(lake, &d).await?; // (`DROP TABLE nov1.t`, a database at a moment's: 25006, not "no table")
@@ -5599,6 +5602,25 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
         told(&out);
     }
     Ok(out)
+}
+
+/// Refuses `DROP VIEW a, nosuch` before `a` goes: each view is a commit of its own, where Postgres drops all of a list or none.
+/// (Not of a job its client named: sent again, the views it dropped the first time are gone, as its marks say.) A node that
+/// follows its leader looks again once it has what the leader committed.
+async fn views_there(app: &crate::app::App, ddls: &[crate::ddl::Ddl]) -> Result<()> {
+    let names: Vec<&String> = ddls.iter().filter_map(|d| if let crate::ddl::Ddl::DropView { name, .. } = d { Some(name) } else { None }).collect();
+    if names.len() < 2 || names.len() < ddls.len() {
+        return Ok(());
+    }
+    for d in ddls {
+        let crate::ddl::Ddl::DropView { name, if_exists: false } = d else { continue };
+        let (None, own) = crate::ddl::resolve(&app.lake, name).await? else { continue };
+        if !crate::ddl::view_there(&app.lake, &own).await? {
+            seen_here(app).await;
+            ensure!(crate::ddl::view_there(&app.lake, &own).await?, "no view {own}");
+        }
+    }
+    Ok(())
 }
 
 /// `ALTER DATABASE b REFRESH` of a branch attached here is in this node's reads of it before it answers, as a write to it is
