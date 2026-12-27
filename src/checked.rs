@@ -24,6 +24,7 @@ use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::logical_expr::logical_plan::Aggregate;
 use datafusion::logical_expr::sort_properties::ExprProperties;
+use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
 use datafusion::optimizer::{optimizer::ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr_common::datum::apply;
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
@@ -229,9 +230,18 @@ impl PhysicalExpr for Proven {
     }
 }
 
-/// A checked `+`, `-` or `*` (DataFusion's `BinaryExpr`, `fail_on_overflow`), BIGINTs' as fast as a wrapping one: each
-/// answer and whether it overflowed in one loop the compiler vectorizes, where DataFusion's checked kernels take six times
-/// a wrapping one's time (a `Result` a value). Only where one overflowed (or a value under a NULL did) do they decide.
+/// `l` and `r` by DataFusion's checked kernel.
+fn slow(l: &ColumnarValue, r: &ColumnarValue, op: Operator) -> Result<ColumnarValue> {
+    match op {
+        Operator::Plus => apply(l, r, numeric::add),
+        Operator::Minus => apply(l, r, numeric::sub),
+        _ => apply(l, r, numeric::mul),
+    }
+}
+
+/// A checked `+`, `-` or `*` (DataFusion's `BinaryExpr`, `fail_on_overflow`), BIGINTs' as fast as a wrapping one, and a sum's or a
+/// difference's of two DECIMALs: each answer and whether it overflowed in one loop, the BIGINTs' vectorized, where DataFusion's
+/// checked kernels take six times a wrapping one's time (a `Result` a value). Only where one overflowed (or a value under a NULL did) do they decide.
 /// Its bounds, statistics and orderings are the `BinaryExpr`'s, which other rules read.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Fast(BinaryExpr);
@@ -250,23 +260,31 @@ impl PhysicalExpr for Fast {
         self.0.nullable(schema)
     }
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
-        let (l, r) = (self.0.left(), self.0.right());
-        if l.data_type(batch.schema_ref())? != DataType::Int64 || r.data_type(batch.schema_ref())? != DataType::Int64 {
-            let answer = self.0.evaluate(batch)?;
-            return if digits_fit(&answer) { Ok(answer) } else { Err(crate::codes::for_datafusion(crate::codes::coded("22003", TOO_WIDE))) };
-        }
-        let (l, r) = (l.evaluate(batch)?, r.evaluate(batch)?);
-        let fast = match self.0.op() {
-            Operator::Plus => bigints(&l, &r, i64::overflowing_add),
-            Operator::Minus => bigints(&l, &r, i64::overflowing_sub),
-            _ => bigints(&l, &r, i64::overflowing_mul),
+        let schema = batch.schema_ref();
+        let (l, r, op) = (self.0.left(), self.0.right(), *self.0.op());
+        let answer = match (l.data_type(schema)?, r.data_type(schema)?, op) {
+            (DataType::Int64, DataType::Int64, _) => {
+                let (l, r) = (l.evaluate(batch)?, r.evaluate(batch)?);
+                // (each its own loop, with no call in it)
+                let fast = bigint(&l).zip(bigint(&r)).and_then(|(l, r)| match op {
+                    Operator::Plus => fast::<Int64Type>(l, r, i64::overflowing_add),
+                    Operator::Minus => fast(l, r, i64::overflowing_sub),
+                    _ => fast(l, r, i64::overflowing_mul),
+                });
+                return fast.map_or_else(|| slow(&l, &r, op), |answer| Ok(ColumnarValue::Array(Arc::new(answer))));
+            }
+            (x @ DataType::Decimal128(..), y @ DataType::Decimal128(..), Operator::Plus | Operator::Minus) => {
+                let (l, r) = (l.evaluate(batch)?, r.evaluate(batch)?);
+                let of = BinaryTypeCoercer::new(&x, &op, &y).get_result_type()?;
+                let fast = decimal(&l, scale_of(&of)).zip(decimal(&r, scale_of(&of))).and_then(|(l, r)| match op {
+                    Operator::Plus => fast::<Decimal128Type>(l, r, i128::overflowing_add),
+                    _ => fast(l, r, i128::overflowing_sub),
+                });
+                fast.map_or_else(|| slow(&l, &r, op), |answer| Ok(ColumnarValue::Array(Arc::new(answer.with_data_type(of)))))?
+            }
+            _ => self.0.evaluate(batch)?,
         };
-        match (fast, self.0.op()) {
-            (Some(answer), _) => Ok(answer),
-            (None, Operator::Plus) => apply(&l, &r, numeric::add),
-            (None, Operator::Minus) => apply(&l, &r, numeric::sub),
-            (None, _) => apply(&l, &r, numeric::mul),
-        }
+        if digits_fit(&answer) { Ok(answer) } else { Err(crate::codes::for_datafusion(crate::codes::coded("22003", TOO_WIDE))) }
     }
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
         self.0.children()
@@ -310,31 +328,45 @@ pub(crate) fn digits_fit(v: &ColumnarValue) -> bool {
     }
 }
 
-/// `f` of two BIGINT sides (a column's, or a constant's on one side), or None where any overflowed (a value under a NULL
-/// too) or both are constants, for DataFusion's checked kernel to decide.
-fn bigints(l: &ColumnarValue, r: &ColumnarValue, f: impl Fn(i64, i64) -> (i64, bool)) -> Option<ColumnarValue> {
+/// One side of a `+`, a `-` or a `*`: a column's values, or the constant every row has.
+enum Side<'a, T> {
+    Each(&'a [T], Option<&'a NullBuffer>),
+    One(T),
+}
+
+fn bigint(v: &ColumnarValue) -> Option<Side<'_, i64>> {
+    match v {
+        ColumnarValue::Array(a) => Some(Side::Each(a.as_primitive::<Int64Type>().values(), a.nulls())),
+        ColumnarValue::Scalar(ScalarValue::Int64(Some(x))) => Some(Side::One(*x)),
+        _ => None,
+    }
+}
+
+/// A DECIMAL side in units of 10⁻ˢ: a column that is held so, or a constant.
+fn decimal(v: &ColumnarValue, s: i8) -> Option<Side<'_, i128>> {
+    match v {
+        ColumnarValue::Array(a) if matches!(a.data_type(), DataType::Decimal128(_, of) if *of == s) => Some(Side::Each(a.as_primitive::<Decimal128Type>().values(), a.nulls())),
+        ColumnarValue::Scalar(ScalarValue::Decimal128(Some(x), _, of)) => Some(Side::One(x.checked_mul(10i128.checked_pow(s.checked_sub(*of)?.try_into().ok()?)?)?)),
+        _ => None,
+    }
+}
+
+/// `f` of two sides, or None where any overflowed (a value under a NULL too) or both are constants, for DataFusion's checked
+/// kernel to decide.
+fn fast<T: ArrowPrimitiveType>(l: Side<T::Native>, r: Side<T::Native>, f: impl Fn(T::Native, T::Native) -> (T::Native, bool)) -> Option<PrimitiveArray<T>> {
     let mut over = false;
-    let mut each = |x: i64, y: i64| {
+    let mut each = |x: T::Native, y: T::Native| {
         let (v, o) = f(x, y);
         over |= o;
         v
     };
-    let (values, nulls): (Vec<i64>, _) = match (l, r) {
-        (ColumnarValue::Array(a), ColumnarValue::Array(b)) => {
-            let (a, b) = (a.as_primitive::<Int64Type>(), b.as_primitive::<Int64Type>());
-            (a.values().iter().zip(b.values()).map(|(&x, &y)| each(x, y)).collect(), NullBuffer::union(a.nulls(), b.nulls()))
-        }
-        (ColumnarValue::Array(a), ColumnarValue::Scalar(ScalarValue::Int64(Some(y)))) => {
-            let a = a.as_primitive::<Int64Type>();
-            (a.values().iter().map(|&x| each(x, *y)).collect(), a.nulls().cloned())
-        }
-        (ColumnarValue::Scalar(ScalarValue::Int64(Some(x))), ColumnarValue::Array(b)) => {
-            let b = b.as_primitive::<Int64Type>();
-            (b.values().iter().map(|&y| each(*x, y)).collect(), b.nulls().cloned())
-        }
-        _ => return None,
+    let (values, nulls): (Vec<T::Native>, _) = match (l, r) {
+        (Side::Each(a, n), Side::Each(b, m)) => (a.iter().zip(b).map(|(&x, &y)| each(x, y)).collect(), NullBuffer::union(n, m)),
+        (Side::Each(a, nulls), Side::One(y)) => (a.iter().map(|&x| each(x, y)).collect(), nulls.cloned()),
+        (Side::One(x), Side::Each(b, nulls)) => (b.iter().map(|&y| each(x, y)).collect(), nulls.cloned()),
+        (Side::One(_), Side::One(_)) => return None,
     };
-    (!over).then(|| ColumnarValue::Array(Arc::new(Int64Array::new(values.into(), nulls))))
+    (!over).then(|| PrimitiveArray::new(values.into(), nulls))
 }
 
 /// Each of `es` checked over `schema`'s rows, and whether any had arithmetic to check.
@@ -1424,6 +1456,41 @@ pub(crate) mod tests {
             got => wrong.push(format!("{sql}: {got:?}")),
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A `+` and a `-` of two DECIMALs are DataFusion's own, and refused where they are: two columns, a column and a constant on
+    /// either side, of one scale and of two, with NULLs, and values that pass 38 digits or an i128.
+    #[test]
+    fn a_decimals_sum_is_datafusions() {
+        use super::*;
+        use datafusion::physical_expr::expressions::{Column, Literal};
+        let column = |p: u8, s: i8, f: &dyn Fn(i128) -> Option<i128>| Arc::new((0..100).map(f).collect::<Decimal128Array>().with_precision_and_scale(p, s).unwrap()) as ArrayRef;
+        let most = 10i128.pow(38) - 1;
+        let columns = [
+            column(15, 2, &|i| Some(i * 7_919 - 300_000)),
+            column(15, 2, &|i| (i % 7 != 3).then_some(i * i * 101)),
+            column(9, 4, &|i| Some(i * 13 - 500)),
+            column(38, 2, &|i| Some(if i == 60 { most } else { i })),
+            column(38, 2, &|i| (i != 61).then_some(if i == 60 { -most } else { -i })),
+        ];
+        let fields: Vec<Field> = columns.iter().enumerate().map(|(i, c)| Field::new(format!("c{i}"), c.data_type().clone(), true)).collect();
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns.to_vec()).unwrap();
+        let mut sides: Vec<Arc<dyn PhysicalExpr>> = (0..columns.len()).map(|i| Arc::new(Column::new(&format!("c{i}"), i)) as _).collect();
+        for (x, p, s) in [(Some(100), 3, 2), (Some(1), 1, 0), (Some(12_345), 9, 4), (Some(most), 38, 2), (None, 15, 2)] {
+            sides.push(Arc::new(Literal::new(ScalarValue::Decimal128(x, p, s))));
+        }
+        let mut refused = 0;
+        for (l, r) in sides.iter().flat_map(|l| sides.iter().map(move |r| (l, r))) {
+            for op in [Operator::Plus, Operator::Minus] {
+                let own = BinaryExpr::new(l.clone(), op, r.clone()).with_fail_on_overflow(true);
+                let answer = |v: Result<ColumnarValue>| v.ok().filter(digits_fit).map(|v| v.into_array(100).unwrap());
+                let (fast, own) = (answer(Fast(own.clone()).evaluate(&batch)), answer(own.evaluate(&batch)));
+                refused += usize::from(own.is_none());
+                assert_eq!(fast.as_ref().map(|a| a.data_type()), own.as_ref().map(|a| a.data_type()), "{l} {op} {r}");
+                assert_eq!(fast.as_ref(), own.as_ref(), "{l} {op} {r}");
+            }
+        }
+        assert!((5..60).contains(&refused), "{refused} refused");
     }
 
     /// A UBIGINT's sum is checked as a BIGINT's (`arrow_cast`: the bare session has no UBIGINT name, the front's passes give it): past its range it refuses (22003), where DataFusion's wrapped round, and its
