@@ -695,7 +695,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
     if let (true, Some(m)) = (rewrite.is_none_or(|r| r.anew), &old) {
         crate::links::in_no_key(lake, name, m, "replaced").await?;
     }
-    let mut resting = vec![]; // (the FOREIGN KEYs that go with it: `Rewrite::cascade`)
+    let mut resting = std::collections::BTreeMap::new(); // (the FOREIGN KEYs that go with it: `Rewrite::cascade`)
     if let Some(r) = rewrite {
         // (after `still`: what was on its way into the table is in, and what comes now waits for this commit)
         let changed = match &old {

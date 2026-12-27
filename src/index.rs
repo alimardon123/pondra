@@ -336,7 +336,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 }
             }
             for (t, name) in uniques {
-                crate::constraints::apply(lake, &t, crate::constraints::Change::Drop { name, if_exists: false }).await?;
+                crate::constraints::apply(lake, &t, crate::constraints::Change::Drop { name, if_exists: false, cascade: false }).await?;
             }
             lake.cat.commit(vec![], &gone.iter().map(|n| key(n)).collect::<Vec<_>>()).await?;
             let mut out = j!({"index": gone.first(), "dropped": gone});
