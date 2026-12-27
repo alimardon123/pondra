@@ -465,6 +465,30 @@ mod tests {
         assert!(mentioned("select * from CHANGES (t)") && !mentioned("SELECT changes_count FROM t"));
     }
 
+    /// `WATCH t [SINCE x]` is a query over a table of its own, which only its door reads (`endless`); anything after is refused,
+    /// saying what does that.
+    #[test]
+    fn a_watch_is_a_query_over_its_tables_changes() {
+        let read = |sql: &str| crate::parsed::pondra(sql).map(|s| crate::text::text(&s));
+        for (sql, call) in [
+            ("WATCH t", "pondra_watch(t)"),
+            ("watch shop.\"Orders\" since 41", "pondra_watch(shop.\"Orders\", since => 41)"),
+            ("WATCH t SINCE now() - INTERVAL '1 hour'", "pondra_watch(t, since => now() - INTERVAL '1 hour')"),
+            ("WATCH t SINCE $1", "pondra_watch(t, since => $1)"),
+        ] {
+            assert_eq!(read(sql).unwrap(), format!("SELECT * FROM {call}"), "{sql}");
+            assert!(watches(sql) && mentioned(&read(sql).unwrap()) && !endless(sql), "{sql}");
+        }
+        let name = rewritten("SELECT * FROM pondra_watch(shop.orders, since => 41)").unwrap();
+        assert_eq!(name, "\"watch:shop.orders since 41\" AS watch");
+        assert!(endless(&name) && super::read(&name) && !endless("\"changes:t\""));
+        assert_eq!(asked(&names(&name)[0]), Some(("shop.orders", Some("41"))));
+        for (sql, why) in [("WATCH", "takes a table's name"), ("WATCH t SINCE", "the place to go on from"), ("WATCH t WHERE id = 1", "make it a materialized view"), ("WATCH t, u", "make it a materialized view")] {
+            let e = read(sql).unwrap_err().to_string();
+            assert!(e.contains(why), "{sql}: {e}");
+        }
+    }
+
     /// `since` goes with the name, as written, and is read back from it; what isn't there yet is refused by its name.
     #[test]
     fn a_calls_place_goes_with_its_name() {

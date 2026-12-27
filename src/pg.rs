@@ -2713,7 +2713,7 @@ where
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
     client.feed(PgWireBackendMessage::CopyOutResponse(CopyOutResponse::new(out.format, out.columns as i16, out.column_formats()))).await?;
-    let mut unsent = false;
+    let mut unsent = true;
     while let Some(row) = paced(client, out.data_stream(), &mut unsent).await? {
         client.feed(PgWireBackendMessage::CopyData(row?)).await?;
         unsent = true;
@@ -3145,7 +3145,7 @@ where
     C: Sink<PgWireBackendMessage> + Unpin + Send,
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
-    let (mut n, mut unsent) = (0, false);
+    let (mut n, mut unsent) = (0, true); // (its RowDescription goes ahead of a first row that takes its time)
     while let Some(row) = paced(client, rows.data_rows(), &mut unsent).await? {
         client.feed(PgWireBackendMessage::DataRow(row?)).await?;
         (n, unsent) = (n + 1, true);

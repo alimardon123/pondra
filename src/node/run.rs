@@ -2250,6 +2250,92 @@ mod tests {
         wire.close();
     }
 
+    /// The next `n` changes a WATCH sends, each as `1 insert`: the row's first value and what happened to it. An error, and what
+    /// ends the statement, count as one.
+    #[cfg(unix)]
+    async fn changes(wire: &mut Wire, n: usize) -> Vec<String> {
+        let mut out = vec![];
+        while out.len() < n {
+            let (kind, body) = wire.next().await;
+            let text = |cell: &Option<Vec<u8>>| String::from_utf8(cell.clone().unwrap_or_default()).unwrap();
+            match kind {
+                'D' => {
+                    let row = cells(&body);
+                    out.push(format!("{} {}", text(&row[0]), text(&row[row.len() - 2])));
+                }
+                'E' => out.push(format!("E {}: {}", field(&body, "C"), field(&body, "M"))),
+                'C' | 'Z' | END => out.push(line(&[(kind, body)])),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// `WATCH t` sends the rows there are, then each change as its commit makes it, and ends by an error alone, which says how
+    /// to go on from the last change sent; `SINCE x` begins after x.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_watch_sends_each_change_as_it_commits() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (id INT, v TEXT)").await;
+        wire.sql("INSERT INTO t VALUES (1, 'a'), (2, 'b')").await;
+        let mut watching = wire.beside("u").await;
+        watching.send(&[query("WATCH t")]).await;
+        assert_eq!(changes(&mut watching, 2).await, ["1 insert", "2 insert"]);
+        let steps: [(&str, &[&str]); 5] = [
+            ("INSERT INTO t VALUES (3, 'c')", &["3 insert"]),
+            ("UPDATE t SET v = 'x' WHERE id = 1", &["1 update_preimage", "1 update_postimage"]),
+            ("DELETE FROM t WHERE id = 2", &["2 delete"]),
+            ("BEGIN; INSERT INTO t VALUES (4, 'd'); INSERT INTO t VALUES (5, 'e'); COMMIT", &["4 insert", "5 insert"]),
+            ("CREATE TABLE other (x INT); INSERT INTO other VALUES (1); INSERT INTO t VALUES (6, 'f')", &["6 insert"]),
+        ];
+        for (sql, told) in steps {
+            wire.ask(&[query(sql)]).await;
+            assert_eq!(changes(&mut watching, told.len()).await, told, "{sql}");
+        }
+        // (what ends it says how to go on, and that reads what it hadn't sent)
+        wire.sql("ALTER TABLE t ADD COLUMN w INT").await;
+        wire.sql("INSERT INTO t VALUES (7, 'g', 1)").await;
+        let said = changes(&mut watching, 2).await;
+        assert!(said[0].starts_with("E 0A000: ") && said[1] == "Z I", "{said:?}");
+        let on = said[0].split_once("WATCH t SINCE ").expect("the statement that goes on").1.trim_end_matches('.').to_string();
+        watching.send(&[query(&format!("WATCH t SINCE {on}"))]).await;
+        assert_eq!(changes(&mut watching, 1).await, ["7 insert"], "since {on}");
+        // (it waits for no commit to hear that its table is gone)
+        wire.sql("DROP TABLE t").await;
+        let said = changes(&mut watching, 2).await;
+        assert!(said[0].starts_with("E 42P01: ") && said[1] == "Z I", "{said:?}");
+        wire.close();
+    }
+
+    /// A WATCH is read as any query is: to STDOUT as a COPY, some rows at a time by a portal, and until its client stops it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_watch_is_copied_out_suspended_and_canceled() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (id INT PRIMARY KEY)").await;
+        wire.sql("INSERT INTO t VALUES (1), (2)").await;
+        let mut watching = wire.beside("u").await;
+        watching.send(&[query("COPY (WATCH t SINCE 'now') TO STDOUT")]).await;
+        assert_eq!(watching.heard('H').await, "H");
+        wire.sql("INSERT INTO t VALUES (3)").await;
+        let row = watching.until('d').await;
+        assert!(row.last().unwrap().1.starts_with(b"3\t"), "{row:?}");
+        watching.cancel().await;
+        assert_eq!(watching.heard('Z').await, "E 57014, Z I");
+        watching.send(&[parse("", "WATCH t", &[]), bind("", ""), execute("", 2), FLUSH]).await;
+        assert_eq!(watching.heard('s').await, "1, 2, D 1, D 2, s");
+        watching.send(&[execute("", 1), FLUSH]).await;
+        assert_eq!(watching.heard('s').await, "D 3, s");
+        watching.send(&[execute("", 1), FLUSH]).await;
+        wire.sql("DELETE FROM t WHERE id = 1").await;
+        assert_eq!(watching.heard('s').await, "D 1, s");
+        watching.send(&[SYNC]).await;
+        assert_eq!(watching.heard('Z').await, "Z I");
+        assert_eq!(watching.sql("SELECT count(*) FROM t").await, ["2"], "its portal ended with its Sync");
+        wire.close();
+    }
+
     /// A list's column is one type wherever it is named: a Describe, `pg_typeof` and the catalog say the array that is sent, its
     /// NULLs in it. A struct, and a list of lists of any length, go as text. A row of a COPY … TO STDOUT that can't be sent (a
     /// NULL has no place in an array of two dimensions) ends it in an error, as any other statement's does, and the
