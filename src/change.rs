@@ -881,8 +881,8 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
         Some(stmt) => stmt,
         None => crate::write::parse(sql).context("not an UPDATE, DELETE or MERGE")?,
     };
-    if let Some(index) = crate::write::target_index(&mut stmt) {
-        Box::pin(crate::write::target_told(lake, &mut stmt, &index)).await?;
+    if let Some(told) = crate::write::target_told(lake, &mut stmt) {
+        told.await?;
     }
     // (a retried job is answered before anything is read: its own change is in, so a DELETE sent again would find no row and
     // say 0, an INSERT meet its own keys, and a table changed since refuse what is done)

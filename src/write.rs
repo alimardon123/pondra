@@ -4453,25 +4453,25 @@ async fn unique_told(lake: &Lake, meta: &TableMeta, c: &mut crate::table_record:
     Ok(())
 }
 
-/// The CREATE UNIQUE INDEX that the conflict of `stmt`, an upsert, asks for, where it is over expressions or some rows (`over::as_index`).
-pub(crate) fn target_index(stmt: &mut Stmt) -> Option<String> {
+/// `stmt`, an upsert whose conflict is over expressions or some rows (`over::as_index`), with it said as its table's UNIQUE says it. None: any
+/// other statement. (Asked of a statement wherever it is parsed to be run: its text says what its client wrote.)
+pub(crate) fn target_told<'a>(lake: &'a Lake, stmt: &'a mut Stmt) -> Option<futures::future::BoxFuture<'a, Result<()>>> {
     let Stmt::Merge(m) = stmt else { return None };
     let table = m.target.clone();
-    crate::over::as_index(m.conflict_target()?, &table)
+    let on = m.conflict_target()?;
+    let index = crate::over::as_index(on, &table)?;
+    Some(Box::pin(index_told(lake, on, table, index)))
 }
 
-/// `stmt`, an upsert whose conflict asks for `index` (`target_index`), with it said as its table's UNIQUE says it: read by the passes that read
-/// a CREATE UNIQUE INDEX, its times this session's, and found by what it means (`over::meant`).
-pub(crate) async fn target_told(lake: &Lake, stmt: &mut Stmt, index: &str) -> Result<()> {
-    let Stmt::Merge(m) = stmt else { return Ok(()) };
-    let target = m.target.clone();
-    let Some(on) = m.conflict_target() else { return Ok(()) };
-    let (other, name) = crate::ddl::resolve(lake, &target).await?;
+/// `on`, the target that asks for `index` of `table`: read by the passes that read a CREATE UNIQUE INDEX, its times this session's, and found
+/// by what it means (`over::meant`).
+async fn index_told(lake: &Lake, on: &mut Vec<String>, table: String, index: String) -> Result<()> {
+    let (other, name) = crate::ddl::resolve(lake, &table).await?;
     let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { return Ok(()) }; // (none: its run says)
-    if crate::over::matched(on, &meta.logical_ref(), &target).is_ok() {
+    if crate::over::matched(on, &meta.logical_ref(), &table).is_ok() {
         return Ok(());
     }
-    if let Some(Stmt::Ddl(mut ds)) = parse(index) {
+    if let Some(Stmt::Ddl(mut ds)) = parse(&index) {
         if let Some(crate::ddl::Ddl::Constraint { change: crate::constraints::Change::Add(c, _), .. }) = ds.first_mut() {
             unique_told(lake, &meta, c).await?;
             *on = crate::over::meant(&meta.logical_ref(), c)?;
@@ -4604,8 +4604,8 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
     let Some(stmt) = in_schemas_there(app, stmt).await? else { return Ok(j!({"exists": false})) };
     identity(&app.lake, &stmt).await?; // (every SQL write's identity, before the DDL and transaction splits: autocommit and transactions both meet it)
     let mut stmt = constants_told(&app.lake, stmt, by).await?;
-    if let Some(index) = target_index(&mut stmt) {
-        Box::pin(target_told(&app.lake, &mut stmt, &index)).await?;
+    if let Some(told) = target_told(&app.lake, &mut stmt) {
+        told.await?;
     }
     let stmt = entry_alone(app, stmt, job.as_deref()).await?; // (an ALTER of a type the entry carries alone is a DDL, kept by a transaction as one)
     // DDL in an open transaction runs at once, as a commit of its own (ADR-067 §7); the notice follows its success. A
@@ -5057,10 +5057,16 @@ async fn by_leader_body(app: &crate::app::App, stmt: Stmt, sql: String, job: Str
     let waits = !crate::txn::open() && crate::txn::leader_needed(app).is_ok();
     match WAITS.scope(waits, at_its_leader(app, stmt, &sql, &job, files, by)).await {
         Err(e) if waits && crate::codes::of(&e) == "55P03" => {
-            let again = || parse(&sql).context("not a write");
-            match Box::pin(crate::txn::narrow(crate::txn::placed(app, &again()?, Some(job.clone()), files, by))).await {
+            let again = async || {
+                let mut stmt = parse(&sql).context("not a write")?;
+                if let Some(told) = target_told(&app.lake, &mut stmt) {
+                    told.await?;
+                }
+                anyhow::Ok(stmt)
+            };
+            match Box::pin(crate::txn::narrow(crate::txn::placed(app, &again().await?, Some(job.clone()), files, by))).await {
                 // (or one that a transaction can't hold: its rows pass what one keeps in memory. Nothing of it was written)
-                Err(e) if e.is::<crate::locks::Wide>() || matches!(crate::codes::of(&e), "0A000" | "53200") => at_its_leader(app, again()?, &sql, &job, files, by).await,
+                Err(e) if e.is::<crate::locks::Wide>() || matches!(crate::codes::of(&e), "0A000" | "53200") => at_its_leader(app, again().await?, &sql, &job, files, by).await,
                 out => out,
             }
         }

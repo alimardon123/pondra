@@ -24637,6 +24637,31 @@ mod tests {
         .await
     }
 
+    /// An upsert whose target says its UNIQUE in other words waits for the transaction that holds its row, and is worked out again as the row is
+    /// then: the statement is parsed again for that, and its target told again (`write::target_told`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upsert_by_a_target_in_other_words_waits_for_its_row() {
+        async {
+            let (app, marks) = lake_app().await;
+            let app = &app;
+            let ask = |session: &'static str, sql: &'static str| async move { in_session(app, session, sql).await.map(drop).map_err(|e| crate::codes::of(&e).to_string()) };
+            ask("a", "CREATE TABLE t (id BIGINT PRIMARY KEY, u TEXT, n BIGINT)").await.unwrap();
+            ask("a", "CREATE UNIQUE INDEX t_u ON t (lower(u)) WHERE n > 0").await.unwrap();
+            ask("a", "INSERT INTO t VALUES (1, 'Ann', 1)").await.unwrap();
+            ask("a", "BEGIN").await.unwrap();
+            ask("a", "UPDATE t SET n = n + 1 WHERE id = 1").await.unwrap();
+            let upsert = ask("b", "INSERT INTO t VALUES (2, 'ANN', 5) ON CONFLICT ((lower((u)))) WHERE (n) > 0 DO UPDATE SET n = t.n + 10");
+            let (upserted, _) = tokio::join!(upsert, async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                ask("a", "COMMIT").await.unwrap();
+            });
+            assert_eq!(upserted, Ok(()));
+            assert_eq!(in_session_rows(app, "a", "SELECT id, n FROM t").await.unwrap(), "1 12");
+            marks.abort();
+        }
+        .await
+    }
+
     /// A UNIQUE over an expression and for some rows (ADR-189, invariant 668) holds whichever way a row comes, and lets by what it isn't
     /// over: another row's value, a row out of its WHERE.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
