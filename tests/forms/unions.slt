@@ -36,3 +36,20 @@ query I
 SELECT count(*) AS n FROM u JOIN (SELECT x FROM u WHERE x > 0 UNION ALL SELECT x FROM u WHERE x > 0) v ON u.x = v.x
 ----
 4
+
+# The sides come as they are written, with no ORDER BY, though each may be a task of its own.
+query TI
+SELECT 'orders' AS what, 3 AS n UNION ALL SELECT 'lines', 7 UNION ALL SELECT 'customers', 2 UNION ALL SELECT 'refunds', 0 UNION ALL SELECT 'open', 1
+----
+orders 3
+lines 7
+customers 2
+refunds 0
+open 1
+
+query I
+SELECT x FROM (SELECT 1 AS x UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) q WHERE x <> 2
+----
+1
+3
+4
