@@ -1095,7 +1095,7 @@ impl Page {
     /// imported all the same.
     async fn restored(&mut self, at: &object_store::path::Path, name: &str, kept: &Schema, plain: bool) -> anyhow::Result<()> {
         let counted: BTreeMap<String, counters::Counter> = match kept.metadata().get(COUNTERS_KEY) {
-            Some(json) => serde_json::from_str(json).with_context(|| format!("its {COUNTERS_KEY} note is not a table's counters"))?,
+            Some(json) => crate::from_json::read(json).with_context(|| format!("its {COUNTERS_KEY} note is not a table's counters"))?,
             None => BTreeMap::new(),
         };
         for field in kept.fields() {
