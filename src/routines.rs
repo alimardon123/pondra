@@ -65,12 +65,33 @@ pub fn grouped(mut r: Routine) -> Routine {
     if r.kind == Kind::Procedure || r.python() {
         return r;
     }
+    // (in quotes, it is a text the front's passes over the statement didn't read: `1_000` in it was 1 under a name)
+    if let Ok(std::borrow::Cow::Owned(read)) = crate::passes::get().text(&r.body) {
+        r.body = read;
+    }
+    if let Some(read) = hooked(&r.body) {
+        r.body = read;
+    }
     if is_query(&r.body) {
         r.body = crate::grouping::text(&r.body).into_owned();
     } else {
         r.body = crate::grouping::expression(&r.body).into_owned();
     }
     r
+}
+
+/// A body in quotes that generic refuses, as the front's hooks read it: `a ** 2` (`^` as the text passes write it) is
+/// `power(a, 2)`, and `BETWEEN SYMMETRIC` is read. None where generic reads it, or nothing does.
+fn hooked(body: &str) -> Option<String> {
+    let query = is_query(body);
+    let sql = if query { body.to_string() } else { format!("SELECT ({body})") };
+    if crate::parsed::once(&sql).is_ok() {
+        return None;
+    }
+    let read = crate::dialect::parse(&sql).0.ok()?;
+    let [one] = &read[..] else { return None };
+    let text = crate::text::print(one);
+    if query { Some(text) } else { text.strip_prefix("SELECT (").and_then(|s| s.strip_suffix(')')).map(str::to_string) }
 }
 
 /// The statements sqlparser doesn't read as Pondra means them: `CREATE [OR REPLACE] FUNCTION`
@@ -106,7 +127,7 @@ pub fn statement(sql: &str) -> Option<Stmt> {
         let if_exists = p.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
         return Some(match p.parse_object_name(false) {
             Ok(n) if task => Stmt::Ddl(vec![Ddl::DropTask { name: object(&n), if_exists }]),
-            Ok(n) => Stmt::Ddl(vec![Ddl::DropRoutine { name: object(&n), if_exists }]),
+            Ok(n) => Stmt::Ddl(vec![Ddl::DropRoutine { name: object(&n), if_exists, takes: None }]),
             Err(e) => Stmt::Invalid(format!("DROP {}: {e}", if task { "TASK" } else { "MACRO" })),
         });
     }
@@ -476,12 +497,23 @@ fn places<T: ast::VisitMut>(r: &Routine, body: &mut T) -> Result<()> {
 
 /// Leader: `DROP MACRO`, `DROP FUNCTION`, `DROP PROCEDURE`. A user's drop refuses while a view, materialized view or streaming
 /// task calls it (`ddl::callers`).
-pub async fn drop(lake: &Lake, name: &str, if_exists: bool, removal: Removal<'_>) -> Result<Value> {
+/// Are `types` the arguments of `r`, as a DROP FUNCTION names them? (A macro's have no type.)
+pub(crate) fn takes(r: &Routine, types: &[String]) -> bool {
+    r.params.len() == types.len() && r.params.iter().zip(types).all(|(p, t)| p.ty.as_deref().is_none_or(|own| crate::pg_names::one_type(own, t)))
+}
+
+/// `types`: its arguments' as the statement gives them, `DROP FUNCTION f(TEXT)`, which must be the function's own (`takes`).
+pub async fn drop(lake: &Lake, name: &str, types: Option<&[String]>, if_exists: bool, removal: Removal<'_>) -> Result<Value> {
     let name = crate::ddl::local(lake, name).ok_or_else(|| crate::codes::coded("0A000", format!("{name}: not this lake's")))?;
     let Some(r) = lake.cat.get::<Routine>(&key(&name)).await? else {
         ensure!(if_exists, "no function or procedure {name}");
         return Ok(j!({"dropped": false}));
     };
+    if let Some(types) = types.filter(|t| !takes(&r, t)) {
+        let own = r.params.iter().map(|p| p.ty.as_deref().unwrap_or(&p.name)).collect::<Vec<_>>().join(", ");
+        ensure!(if_exists, crate::codes::coded("42883", format!("function {name}({}) does not exist: {name} takes ({own})", types.join(", "))));
+        return Ok(j!({"dropped": false}));
+    }
     if removal.is_users() {
         let callers = crate::ddl::callers(lake, &name).await?;
         ensure!(callers.is_empty(), crate::ddl::still_used(&name, "called", &callers, Some(format!("DROP FUNCTION {name} CASCADE"))));
@@ -1339,9 +1371,14 @@ impl Who {
 
     /// The token the Python code it runs calls back with (`auth::lend`): its sign-in's, with this call's role and scope, as
     /// `asker` says it. So what a migration's procedure writes is by whoever applies, who holds APPLY and not Admin, as the
-    /// apply's own statements are (`apply::raised`), never by the node. The node's own work's (no sign-in): its role's.
+    /// apply's own statements are (`apply::raised`), never by the node. The node's own work's (no sign-in): its role's, with the fence of the task it runs (`runs::Task::fence`).
     pub fn lend(&self, home: &Lake) -> crate::auth::Lease {
-        crate::auth::lend(home, self.by.as_ref().map(|_| self.asker()), self.role, self.files)
+        let fenced = |f: &crate::protect::Fence| {
+            let p = crate::auth::Principal::of(self.role);
+            crate::auth::Principal { scope: p.scope.clone().fenced(f.clone()), ..p }
+        };
+        let by = self.by.as_ref().map(|_| self.asker()).or_else(|| self.scope.fence().map(fenced));
+        crate::auth::lend(home, by, self.role, self.files)
     }
 }
 
@@ -1677,6 +1714,9 @@ async fn steps(app: &App, sql: &str, who: Who, job: Option<&str>) -> Result<Opti
     for (part, _) in &parts {
         let stmt = one_part(part)?;
         crate::rights::may_write(&who.asker(), &stmt)?;
+        if let Some(f) = who.scope.fence() {
+            crate::protect::outside(&app.lake, &stmt, f).await?;
+        }
         if let Stmt::Ddl(ds) = &stmt {
             for d in ds {
                 crate::protect::check_ddl(&app.lake, d).await?;
