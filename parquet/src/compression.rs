@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 //! Contains codec interface and supported codec implementations.
 //!
 //! See [`Compression`](crate::basic::Compression) enum for all available compression
@@ -505,25 +506,32 @@ pub use lz4_codec::*;
 mod zstd_codec {
     use crate::compression::{Codec, ZstdLevel};
     use crate::errors::Result;
+    use std::cell::RefCell;
     use std::io::Cursor;
+    use zstd::bulk::{Compressor, Decompressor};
+
+    thread_local! {
+        // A thread's one decompressor. It holds 100 KB and more, nothing from one page to the next, and there is
+        // a codec for each column of each row group.
+        static DECOMPRESSOR: RefCell<Decompressor<'static>> =
+            RefCell::new(Decompressor::new().expect("can create zstd decompressor"));
+    }
 
     /// Codec for Zstandard compression algorithm.
     ///
-    /// Uses `zstd::bulk` API with reusable compressor/decompressor contexts
-    /// to avoid the overhead of reinitializing contexts for each operation.
+    /// Uses `zstd::bulk` API with a compressor made for the first page it compresses, and the
+    /// thread's decompressor.
     pub struct ZSTDCodec {
-        compressor: zstd::bulk::Compressor<'static>,
-        decompressor: zstd::bulk::Decompressor<'static>,
+        level: ZstdLevel,
+        compressor: Option<Compressor<'static>>,
     }
 
     impl ZSTDCodec {
         /// Creates new Zstandard compression codec.
         pub(crate) fn new(level: ZstdLevel) -> Self {
             Self {
-                compressor: zstd::bulk::Compressor::new(level.compression_level())
-                    .expect("valid zstd compression level"),
-                decompressor: zstd::bulk::Decompressor::new()
-                    .expect("can create zstd decompressor"),
+                level,
+                compressor: None,
             }
         }
     }
@@ -549,9 +557,9 @@ mod zstd_codec {
 
             let mut cursor = Cursor::new(output_buf);
             cursor.set_position(offset as u64);
-            let len = self
-                .decompressor
-                .decompress_to_buffer(input_buf, &mut cursor)?;
+            let len = DECOMPRESSOR.with_borrow_mut(|decompressor| {
+                decompressor.decompress_to_buffer(input_buf, &mut cursor)
+            })?;
             Ok(len)
         }
 
@@ -562,7 +570,11 @@ mod zstd_codec {
 
             let mut cursor = Cursor::new(output_buf);
             cursor.set_position(offset as u64);
-            let _written = self.compressor.compress_to_buffer(input_buf, &mut cursor)?;
+            let compressor = match &mut self.compressor {
+                Some(compressor) => compressor,
+                none => none.insert(Compressor::new(self.level.compression_level())?),
+            };
+            let _written = compressor.compress_to_buffer(input_buf, &mut cursor)?;
             Ok(())
         }
     }
