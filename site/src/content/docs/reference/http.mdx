@@ -88,7 +88,8 @@ The `typed` and `agent` forms give the id, in `pages`. [Read a long answer in pa
 ### `POST /append/{table}`
 
 The body is a JSON object on each line, or an Arrow stream with the header `Content-Type: application/vnd.apache.arrow.stream`.
-A column you leave out takes its default, or null.
+A column you leave out takes its default, or null. An object or a list goes into a `JSON` or text column as its JSON
+text.
 
 **When to use it:** a program or a device that sends rows as they happen.
 
