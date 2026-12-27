@@ -183,10 +183,10 @@ fn turned(text: &str, zone: Option<&str>, last_win: bool) -> Result<Vec<ast::Sta
 /// `text` read by Spark's grammar. (Its `TABLE t` is a query as Pondra's is, `whole_table`: the parser takes the two words after
 /// the name away, `TABLE t LIMIT 5`'s too.)
 fn parsed(text: &str) -> std::result::Result<Vec<ast::Statement>, ParserError> {
-    match crate::text::contains_ci(text, "table") {
-        true => Parser::new(&Spark).with_tokens_with_locations(crate::whole_table::written(Tokenizer::new(&Spark, text).tokenize_with_location()?)).parse_statements(),
-        false => Parser::parse_sql(&Spark, text),
-    }
+    crate::parsed::whole(match crate::text::contains_ci(text, "table") {
+        true => Parser::new(&Spark).with_tokens_with_locations(crate::whole_table::written(Tokenizer::new(&Spark, text).tokenize_with_location()?)),
+        false => Parser::new(&Spark).try_with_sql(text)?,
+    })
 }
 
 /// Spark's raw strings, `r'…'` and `r"…"` (no escapes: `r'\d'` is `\d`), written as ordinary strings that read back the same

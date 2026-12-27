@@ -43,7 +43,17 @@ pub fn generic(sql: &str) -> Result<Vec<Statement>, ParserError> {
 }
 
 /// `sql` parsed as `generic` parses it, and kept nowhere: for a text that isn't one the running statement asks for again.
-pub fn once(sql: &str) -> Result<Vec<Statement>, ParserError> { settled_parse(sql, Parser::parse_sql(&Generic, sql)?) }
+pub fn once(sql: &str) -> Result<Vec<Statement>, ParserError> { settled_parse(sql, whole(Parser::new(&Generic).try_with_sql(sql)?)?) }
+
+/// Every statement of a parser's text. sqlparser stops at an END past a statement, as if the statement stood in a block, and says
+/// nothing of what follows: `SELECT 1, end FROM t` answered 1 with no look at `t`, and `DELETE FROM t END WHERE id = 1` read no WHERE.
+pub fn whole(mut p: Parser) -> Result<Vec<Statement>, ParserError> {
+    let stmts = p.parse_statements()?;
+    match p.peek_token_ref() {
+        t if t.token == Token::EOF => Ok(stmts),
+        more => p.expected_ref("end of statement", more),
+    }
+}
 
 /// One expression, and one query, read from a text as `once` reads statements.
 pub fn expression(sql: &str) -> Result<Expr, ParserError> { next_expression(&mut part(sql)?) }
@@ -118,8 +128,8 @@ fn kept_generic(sql: &str) -> Parsed {
 fn made(sql: &str) -> Parsed {
     let parsed = match crate::text::tokens(sql) {
         Some(t) if t.only && crate::dialect::names_only(&t.solid_refs()) => Err(ParserError::ParserError("ONLY before a table".into())),
-        Some(t) => Parser::new(&crate::dialect::Generic).with_tokens_with_locations(Arc::try_unwrap(t).map_or_else(|t| t.spanned(), crate::text::Tokens::into_spanned)).parse_statements(),
-        None => Parser::parse_sql(&Generic, sql),
+        Some(t) => whole(Parser::new(&crate::dialect::Generic).with_tokens_with_locations(Arc::try_unwrap(t).map_or_else(|t| t.spanned(), crate::text::Tokens::into_spanned))),
+        None => Parser::new(&Generic).try_with_sql(sql).and_then(whole),
     }
     .and_then(|s| settled_parse(sql, s));
     if let (Ok(stmts), true) = (&parsed, checked()) {
@@ -292,6 +302,19 @@ mod tests {
     fn a_text_of_one_query_holds_no_other() {
         assert!(query("SELECT 1").is_ok() && query("SELECT 1 ;; ").is_ok());
         assert!(query("SELECT 1; SELECT 2").is_err() && query("SELECT 1 AS a b").is_err());
+    }
+
+    /// An END past a statement ends no text (`whole`): what follows was dropped, a DELETE's WHERE among it. A block's END is its own.
+    #[test]
+    fn a_text_goes_on_past_an_end() {
+        for sql in ["SELECT 1, end FROM t", "SELECT 1 END", "SELECT 1 END; SELECT 2", "DELETE FROM t END WHERE id = 1"] {
+            for read in [generic(sql), once(sql), read(sql), crate::dialect::parse(sql).0] {
+                assert!(read.as_ref().is_err_and(|e| e.to_string().contains("end of statement, found: ")), "{sql}: {read:?}");
+            }
+        }
+        for (sql, n) in [("SELECT 1; END", 2), ("BEGIN; SELECT 1; END;", 3), ("SELECT CASE WHEN a THEN 1 END FROM t", 1), ("SELECT 1 AS end", 1)] {
+            assert_eq!(generic(sql).map(|s| s.len()), Ok(n), "{sql}");
+        }
     }
 
     #[test]

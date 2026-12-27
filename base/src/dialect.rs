@@ -28,7 +28,7 @@ pub(crate) struct Fallback {
 /// `sql` parsed with the fallback dialect and this build's hooks, and the names of the hooks that read part of it.
 pub fn parse(sql: &str) -> (Result<Vec<Statement>, ParserError>, Vec<&'static str>) {
     let d = Fallback { hooks: crate::passes::get().hooks().collect(), used: RefCell::new(vec![]) };
-    let mut parsed = Parser::parse_sql(&d, sql);
+    let mut parsed = Parser::new(&d).try_with_sql(sql).and_then(crate::parsed::whole);
     let used = d.used.into_inner();
     if let Ok(stmts) = &mut parsed {
         // (an infix hook's form, read as an expression, as generic reads its stored text: `AS MEASURE m`'s alias)

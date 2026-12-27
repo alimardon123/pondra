@@ -154,6 +154,14 @@ SELECT id, end FROM pages
 statement error 42601
 SELECT id, group FROM pages
 
+statement error 42601
+DELETE FROM pages end WHERE id = 1
+
+query T
+SELECT count(*) > 1 FROM pages
+----
+true
+
 statement ok
 DROP VIEW sorted
 
