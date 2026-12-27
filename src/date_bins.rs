@@ -23,14 +23,15 @@ pub fn register(ctx: &SessionContext) {
     ctx.register_udf(ScalarUDF::new_from_impl(DateBin { inner, signature }));
 }
 
-/// DataFusion's signature of `date_bin`, and one of its own for a time and an origin of microseconds (`coerce_types`): DataFusion
-/// casts every origin, and a TIMESTAMPTZ's time, to nanoseconds, which one before 1677 or after 2262 doesn't fit.
+/// One signature of its own for a time and an origin of microseconds (`coerce_types`), and DataFusion's of `date_bin`, which
+/// cast every origin, a TIMESTAMPTZ's time and any time beside a stride in words to nanoseconds: one before 1677 or after 2262
+/// doesn't fit.
 fn with_micros(signature: &Signature) -> Signature {
     let all = match signature.type_signature.clone() {
         TypeSignature::OneOf(all) => all,
         it => vec![it],
     };
-    Signature::one_of(all.into_iter().chain([TypeSignature::UserDefined]).collect(), signature.volatility)
+    Signature::one_of([TypeSignature::UserDefined].into_iter().chain(all).collect(), signature.volatility)
 }
 
 /// `args` with an origin of microseconds as the nanoseconds DataFusion's `date_bin` takes.
@@ -53,13 +54,21 @@ struct DateBin {
 impl ScalarUDFImpl for DateBin {
     fn name(&self) -> &str { self.inner.name() }
     fn signature(&self) -> &Signature { &self.signature }
-    /// A stride with a time of microseconds, and an origin of the same type or none, stay as they are. Any other call is not
-    /// this signature's: DataFusion's read it.
+    /// A time of microseconds or a day, beside a stride and an origin that may be texts, the origin a day too, are taken in
+    /// microseconds. Any other call is not this signature's: DataFusion's read it.
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
-        match types {
-            [DataType::Interval(IntervalUnit::MonthDayNano), DataType::Timestamp(TimeUnit::Microsecond, _), origin @ ..] if origin.iter().all(|o| *o == types[1]) => Ok(types.to_vec()),
-            _ => datafusion::common::plan_err!("not a time and an origin of microseconds"),
+        use DataType::{Date32, Interval, LargeUtf8, Null, Timestamp, Utf8, Utf8View};
+        let text = |t: &DataType| matches!(t, Utf8 | Utf8View | LargeUtf8 | Null);
+        let [stride, time, origin @ ..] = types else { return datafusion::common::plan_err!("a stride and a time are asked for") };
+        let to = match time {
+            Timestamp(TimeUnit::Microsecond, _) => time.clone(),
+            Date32 => Timestamp(TimeUnit::Microsecond, None),
+            _ => return datafusion::common::plan_err!("not a time of microseconds"),
+        };
+        if !(text(stride) || matches!(stride, Interval(_))) || origin.len() > 1 || !origin.iter().all(|o| *o == to || *o == Date32 || text(o)) {
+            return datafusion::common::plan_err!("not a stride and an origin of microseconds");
         }
+        Ok([Interval(IntervalUnit::MonthDayNano)].into_iter().chain(types[1..].iter().map(|_| to.clone())).collect())
     }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
     fn output_ordering(&self, inputs: &[ExprProperties]) -> Result<SortProperties> { self.inner.output_ordering(inputs) }

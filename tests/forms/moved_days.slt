@@ -84,5 +84,21 @@ SELECT day, sum(small) OVER (ORDER BY day RANGE BETWEEN '30 days'::INTERVAL PREC
 2024-01-31 -1
 2024-02-29 -1
 
+# a bin's stride and origin may be texts, in any year too (a stride in words was counted in nanoseconds)
+query TTT
+SELECT date_bin('1 hour', TIMESTAMP '3000-01-01 10:30', '2000-01-01')::TEXT, date_bin('15 days', TIMESTAMP '1500-03-01', TIMESTAMP '2000-01-01')::TEXT, date_bin('1 day', DATE '3000-01-01', DATE '2000-01-01')::DATE
+----
+3000-01-01 10:00:00 1500-02-23 00:00:00 3000-01-01
+
+query TTT
+SELECT typeof(date_bin('1 day', DATE '2020-01-01')), typeof(date_bin('1 day', TIMESTAMP '2020-01-01')), date_bin(NULL, TIMESTAMP '2020-01-01')
+----
+TIMESTAMP TIMESTAMP NULL
+
+query T
+SELECT date_bin('1 hour', TIMESTAMPTZ '3000-01-01 10:30+00', '2000-01-01') = TIMESTAMPTZ '3000-01-01 10:00+00'
+----
+true
+
 statement ok
 DROP TABLE moved
