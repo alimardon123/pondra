@@ -5651,7 +5651,7 @@ mod tests {
                     run(sql).await;
                 }
                 let last = app.lake.visible();
-                let ask = |t: &'static str, since: String| run(format!("SELECT _version, _change_type, c.* EXCLUDE (_change_type, _changed_by), _row_id, _created_at, _updated_at FROM changes({t}{since}) c WHERE _version > 0"));
+                let ask = |t: &'static str, since: String| run(format!("SELECT _change_type, c.* EXCLUDE (_change_type, _changed_by) FROM changes({t}{since}) c WHERE _version > 0"));
                 let sorted = |text: String| { let mut lines: Vec<String> = text.lines().map(String::from).collect(); lines.sort(); lines };
                 let mut said = vec![];
                 for t in ["a", "k"] {

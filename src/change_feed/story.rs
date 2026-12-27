@@ -65,7 +65,10 @@ impl Since {
                 w if w.eq_ignore_ascii_case("last_run") => Err(coded("0A000", format!("changes({table}, since => 'last_run'): only a pipeline's step keeps its place by itself: give the place, a commit's number or a time"))),
                 w => match w.parse::<i64>() {
                     Ok(n) => commit(n),
-                    Err(_) => instant(&ScalarValue::from(w)),
+                    Err(_) => match crate::stamp_text::zoned(&crate::zones::text_in(w, zone)) {
+                        Ok(at) => instant(&ScalarValue::from(&*at)), // (as a cast reads it: `2026-12-01 06:00+00` too)
+                        Err(_) => Err(refused(FORMS)),
+                    },
                 },
             },
             v if matches!(v.data_type(), DataType::Timestamp(..) | DataType::Date32 | DataType::Date64) => instant(v),
