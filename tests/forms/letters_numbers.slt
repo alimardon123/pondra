@@ -48,7 +48,7 @@ SELECT div(7, 2), div(-7, 2), div(7.5, 2), div(10, 3.3), div(-922337203685477580
 statement error 22012
 SELECT div(7, 0)
 
-statement error 42883 function div(double precision, bigint) does not exist
+statement error 42883 div takes whole numbers or DECIMALs, not double precision
 SELECT div(CAST(7 AS DOUBLE), 2)
 
 # Whole numbers in hexadecimal, octal and binary, as Postgres 16 reads them (0x1F was a binary string, 0b101 was 0 AS b101)
