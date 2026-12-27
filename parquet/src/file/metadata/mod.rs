@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 //! Parquet metadata API
 //!
 //! Users should use these structures to interact with Parquet metadata.
@@ -186,8 +187,9 @@ pub type ParquetOffsetIndex = Vec<Vec<OffsetIndexMetaData>>;
 pub struct ParquetMetaData {
     /// File level metadata
     file_metadata: FileMetaData,
-    /// Row group metadata
-    row_groups: Vec<RowGroupMetaData>,
+    /// Row group metadata, shared by the copies: a reader that looks for a page index the file
+    /// doesn't have copies the footer each time it opens the file
+    row_groups: Arc<Vec<RowGroupMetaData>>,
     /// Page level index for each page in each column chunk
     column_index: Option<ParquetColumnIndex>,
     /// Offset index for each page in each column chunk
@@ -203,7 +205,7 @@ impl ParquetMetaData {
     pub fn new(file_metadata: FileMetaData, row_groups: Vec<RowGroupMetaData>) -> Self {
         ParquetMetaData {
             file_metadata,
-            row_groups,
+            row_groups: Arc::new(row_groups),
             column_index: None,
             offset_index: None,
             #[cfg(feature = "encryption")]
@@ -361,13 +363,13 @@ impl ParquetMetaDataBuilder {
 
     /// Adds a row group to the metadata
     pub fn add_row_group(mut self, row_group: RowGroupMetaData) -> Self {
-        self.0.row_groups.push(row_group);
+        Arc::make_mut(&mut self.0.row_groups).push(row_group);
         self
     }
 
     /// Sets all the row groups to the specified list
     pub fn set_row_groups(mut self, row_groups: Vec<RowGroupMetaData>) -> Self {
-        self.0.row_groups = row_groups;
+        self.0.row_groups = Arc::new(row_groups);
         self
     }
 
@@ -377,7 +379,7 @@ impl ParquetMetaDataBuilder {
     /// This can be used for more efficient creation of a new ParquetMetaData
     /// from an existing one.
     pub fn take_row_groups(&mut self) -> Vec<RowGroupMetaData> {
-        std::mem::take(&mut self.0.row_groups)
+        Arc::unwrap_or_clone(std::mem::take(&mut self.0.row_groups))
     }
 
     /// Return a reference to the current row groups
@@ -2047,9 +2049,9 @@ mod tests {
             .build();
 
         #[cfg(not(feature = "encryption"))]
-        let base_expected_size = 2734;
+        let base_expected_size = 2758;
         #[cfg(feature = "encryption")]
-        let base_expected_size = 2902;
+        let base_expected_size = 2926;
 
         assert_eq!(parquet_meta.memory_size(), base_expected_size);
 
@@ -2078,9 +2080,9 @@ mod tests {
             .build();
 
         #[cfg(not(feature = "encryption"))]
-        let bigger_expected_size = 3160;
+        let bigger_expected_size = 3184;
         #[cfg(feature = "encryption")]
-        let bigger_expected_size = 3328;
+        let bigger_expected_size = 3352;
 
         // more set fields means more memory usage
         assert!(bigger_expected_size > base_expected_size);
@@ -2127,7 +2129,7 @@ mod tests {
             .set_row_groups(row_group_meta.clone())
             .build();
 
-        let base_expected_size = 2042;
+        let base_expected_size = 2066;
         assert_eq!(parquet_meta_data.memory_size(), base_expected_size);
 
         let footer_key = "0123456789012345".as_bytes();
@@ -2153,7 +2155,7 @@ mod tests {
             .set_file_decryptor(Some(decryptor))
             .build();
 
-        let expected_size_with_decryptor = 3056;
+        let expected_size_with_decryptor = 3080;
         assert!(expected_size_with_decryptor > base_expected_size);
 
         assert_eq!(
