@@ -132,10 +132,8 @@ pondra apply --url http://127.0.0.1:8080
   options. Sequences, enum types and indexes change in place too. A renamed or dropped column is refused, with the
   migration to write. An apply never loses data unasked.
 - **A view that changed is replaced.** A materialized view is made again from the rows already there. The old one
-  answers until the new one is full, and then one commit swaps them. Views that read it are made again with it,
-  and swapped in the same commit: all of them, or none. Until then their rows are kept twice, and the plan says
-  how many. A view fed by a topic, published for other engines, or kept by `EMIT` can't be made beside the old
-  one. The plan says that it is dropped first. If the server stops in the middle of that, apply again.
+  answers until the new one is filled, and then one commit swaps them. A view or share made by hand on top of it
+  has to be made again by you.
 - **Each object has one owner.** Drift is listed, and the apply puts it back. An apply changes only its own project's
   objects. One apply runs at a time, from the plan it showed, and if it stops half way, applying again finishes it.
 
@@ -144,8 +142,7 @@ and `CALL apply('shop', env => 'prod', test => true)` applies it.
 
 ## Tests
 
-`tests/` holds queries. Each should return no rows: any row it returns is a failure. A test runs on the live
-database, so one that writes or calls a procedure is refused before it runs. The tests run after every
+`tests/` holds queries. Each should return no rows: any row it returns is a failure. The tests run after every
 apply, and `pondra test` runs them alone. This one fails when a sale has no amount:
 
 ```bash
