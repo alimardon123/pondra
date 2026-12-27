@@ -344,7 +344,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    rows a statement gives a table where they are fitted, by the zone their fields carry (`zones::given`, read by
    `fit::strict_from`). `fit::strict` and `conform` know no zone: rows no session wrote are in UTC. A new path that casts
    a statement's values outside a plan marks them, or their texts are read in UTC. A constant is an instant before the
-   query runs, so files are pruned and a key is looked up; a session in UTC has no step of either. What is kept (a
+   query runs, so files are pruned and a key is looked up; a session in UTC has no step of either, but where the plan reads a
+   column labelled with another zone (a frame's or a Parquet file's `Europe/Paris`, `zones::names_another`): a label never says
+   whose clock is read, in a plan or where rows are fitted (`zones::in_utc`). What is kept (a
    column's type, a CHECK, a DEFAULT's value, a grant's filter, a view's rows) never says who wrote it: a time its text
    writes is kept as its maker's instant (`write::constants_told`, `zones::Constants`), and a new kind that keeps a
    condition or a query joins it there.
@@ -426,6 +428,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    and what isn't sure is planned, for a reader of only some of the table's columns or rows too (`Asked::steps`).
    `steps_are_written_into_one_select`, `a_lookup_in_steps_answers_as_its_plan_does`,
    `tests/forms/lookups_in_steps.slt`.
+653. **A column's rows read a zone, or the calendar, through `zone_clock`** (`Clock`, `Kept`; ADR-176): `zones::Rows`, `date_trunc::Cuts` and
+   `date_trunc::days` ask once for the rows of one day or stretch, and give a clock change's rows to the zone's own rules, so a new function of
+   local time uses them and never `offset_from_utc_datetime` for each row. `Clock` goes by an offset that both ends of 18 hours share: no zone has
+   left one and come back sooner than 167. What a filter on a function of a moment asks of the moment itself (`date_trunc::asked_of`) is a range
+   that starts and ends at moments cut to themselves, and nothing where the clock reads a day's start twice or never.
+   `a_clock_says_what_its_zones_rules_say`, `many_rows_are_moved_as_each_is`, `a_filter_on_a_day_is_asked_of_the_moment`.
 639. **A statement reads every table as of the one moment it was planned** (`query::stands`): the entry of its `$deleted`, where its log starts and
    where it ends are found as it is planned and go with the plan (`Pruned`, a slice's `Stood`), and a scan looks up nothing by the table's name. By then the
    name may be another table's (CREATE OR REPLACE, or DROP and CREATE), whose `$deleted` holds none of the old rows and whose log starts later. The end of the
