@@ -7572,7 +7572,7 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
         for ((name, ..), (_, old)) in c.tables.iter().zip(&rows) {
             if old.iter().any(|b| b.num_rows() > 0) {
                 if let Some(meta) = lake.cat.get::<TableMeta>(&table_key(name)).await? {
-                    crate::change::companions(lake, name, &meta).await?;
+                    crate::change::companions(lake, name, &meta, true).await?;
                 }
             }
         }

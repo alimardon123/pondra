@@ -142,18 +142,23 @@ async fn explained(lake: &Lake, stmt: &str, analyze: bool, scope: &Scope) -> Res
     let append = source.as_ref().is_none_or(|s| s.key.is_empty());
     match crate::views::unfollowable(lake, &view, &meta, append).await? {
         Some(why) => rows.push(("refuses".into(), format!("an UPDATE or DELETE of {}: the view {why}", view.source))),
-        None if append && view.inline() && !meta.merge.is_empty() && !crate::views::subtracts(&meta) => {
-            let how = match crate::by_difference::takes(&view, &meta)? {
-                Some(_) => "by its difference in its own commit; groups that lose their only, least or greatest value are worked out again",
-                None => "the groups it touches are worked out again in its own commit",
-            };
-            rows.push(("changes".into(), format!("an UPDATE or DELETE of {}: {how}", view.source)))
+        // (a keyed table's change says which rows it replaces as an append table's does; one kept as partial rows takes none)
+        None if source.as_ref().is_none_or(|s| s.merge.is_empty()) && view.inline() && !meta.merge.is_empty() && !crate::views::subtracts(&meta) => {
+            rows.push(("changes".into(), format!("an UPDATE or DELETE of {}: {}", view.source, taken_by(&view, &meta, true)?)))
         }
         None => {}
     }
     if !view.looks_up.is_empty() {
-        let open = if view.once.is_some() { "open groups it touches are worked out again in its own commit, and those kept already stay" } else { "groups it touches are worked out again in its own commit" };
-        rows.push(("changes".into(), format!("a write to {}: the {open}", view.looks_up.join(", "))));
+        let shape = crate::rerun::shape(lake, &crate::sys::planned(&view.sql)?, &view.source, None, scope).await?.filter(|_| !meta.merge.is_empty());
+        let mut told: Vec<(&str, Vec<&str>)> = vec![]; // (the tables a write reaches the view from in one way, by that way)
+        for t in &view.looks_up {
+            let how = taken_by(&view, &meta, shape.as_ref().is_some_and(|p| crate::rules_of_change::appends_alone(p, t)))?;
+            match told.iter_mut().find(|(h, _)| *h == how) {
+                Some((_, tables)) => tables.push(t),
+                None => told.push((how, vec![t])),
+            }
+        }
+        rows.extend(told.into_iter().map(|(how, tables)| ("changes".into(), format!("a write to {}: {how}", tables.join(", ")))));
     }
     if taken {
         rows.push(("note".into(), format!("{name} exists: CREATE makes nothing when it is this view, else is refused; CREATE OR REPLACE makes it again")));
@@ -185,6 +190,18 @@ async fn explained(lake: &Lake, stmt: &str, analyze: bool, scope: &Scope) -> Res
         rows.push(("rows".into(), "cut as each session or match closes: not counted ahead".into()));
     }
     Ok(rows.into_iter().map(|(k, v)| (k, said(&v))).collect())
+}
+
+/// How the view `v` (`meta`: its table) takes a write to a table it reads, in EXPLAIN's words; `by_itself`: that table's rows say
+/// which of the query's rows come and go (`views::derive`, `rules_of_change::appends_alone`).
+fn taken_by(v: &View, meta: &TableMeta, by_itself: bool) -> Result<&'static str> {
+    Ok(match () {
+        _ if v.once.is_some() => "the open groups it touches are worked out again in its own commit, and those kept already stay",
+        _ if meta.merge.is_empty() => "the rows it touches are worked out again in its own commit",
+        _ if !by_itself || crate::by_difference::takes(v, meta)?.is_none() => "the groups it touches are worked out again in its own commit",
+        _ if crate::views::subtracts(meta) => "by its difference in its own commit",
+        _ => "by its difference in its own commit; groups that lose their only, least or greatest value are worked out again",
+    })
 }
 
 /// How view `v` is kept, and why: the words of EXPLAIN's "kept" row and of CREATE's notice (`notice`), said here only (M17).
@@ -419,8 +436,9 @@ mod tests {
             crate::ddl::apply(&lake, d.into_iter().next().unwrap(), &node).await?;
         }
         let renamed = said("CREATE MATERIALIZED VIEW crews AS SELECT p.crew, max(m.total) AS most FROM moved m JOIN places p ON m.region = p.region GROUP BY p.crew", false).await?;
-        let scans: Vec<String> = get(&renamed, "node").into_iter().filter(|n| n.starts_with("scan")).collect();
-        assert_eq!(scans, [format!("scan of its source: {row}"), format!("scan of another table: {row}")], "{renamed:?}");
+        let scans: Vec<String> = get(&renamed, "node").into_iter().filter(|n| ["scan", "alias"].iter().any(|w| n.starts_with(w))).collect();
+        let alias = format!("alias: {row}"); // (`m` and `p`, as written: the steps of a table's own plan aren't said)
+        assert_eq!(scans, [alias.clone(), format!("scan of its source: {row}"), alias, format!("scan of another table: {row}")], "{renamed:?}");
         let again = said("CREATE OR REPLACE MATERIALIZED VIEW by_region AS SELECT region, min(amount) AS least FROM orders GROUP BY region", false).await?;
         assert!(get(&again, "changes")[0].starts_with("an UPDATE or DELETE of orders") && get(&again, "note")[0].starts_with("by_region exists") && !format!("{again:?}").contains("explained_"), "{again:?}");
         let e = said("CREATE MATERIALIZED VIEW orders AS SELECT nope FROM orders", false).await.unwrap_err();
