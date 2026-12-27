@@ -891,7 +891,7 @@ fn may_read(who: &crate::auth::Principal, name: &str) -> Result<(), Refusal> {
 
 /// `POST …/tables/{table}/plan`: a scan's files, from the catalog (`iceberg::plan`). /v1/config asks clients to plan on the
 /// server (`scan-planning-mode`), so one that can reads no manifest; a client's own setting turns it off.
-async fn plan(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, body: bytes::Bytes) -> Reply {
+async fn plan(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, headers: axum::http::HeaderMap, body: bytes::Bytes) -> Reply {
     let (lake, name) = scanned(&app, &who, &ns, &table).await?;
     let asked: Value = match body.is_empty() {
         true => json!({}),
@@ -903,15 +903,32 @@ async fn plan(axum::extract::State(app): axum::extract::State<crate::statement::
         true => app.whole(&lake, &name).await.map_err(whole_refusal)?,
         false => None,
     };
-    Ok(axum::Json(crate::iceberg::plan(&lake, &name, &asked, whole).await.map_err(door)?))
+    Ok(axum::Json(taken_by(&headers, crate::iceberg::plan(&lake, &name, &asked, whole).await.map_err(door)?)))
 }
 
 /// `POST …/tables/{table}/tasks`: a page of a big plan, by the token its answer gave (`iceberg::fetched`).
-async fn tasks(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, body: bytes::Bytes) -> Reply {
+async fn tasks(axum::extract::State(app): axum::extract::State<crate::statement::App>, axum::Extension(who): axum::Extension<crate::auth::Principal>, axum::extract::Path((ns, table)): axum::extract::Path<(String, String)>, headers: axum::http::HeaderMap, body: bytes::Bytes) -> Reply {
     let (lake, name) = scanned(&app, &who, &ns, &table).await?;
     let asked: Value = serde_json::from_slice(&body).map_err(|e| bad(format!("the fetch: {e}")))?;
     let token = asked["plan-task"].as_str().ok_or_else(|| bad("a fetch of scan tasks names its plan-task".into()))?;
-    Ok(axum::Json(crate::iceberg::fetched(&lake, &name, token).await.map_err(door)?))
+    Ok(axum::Json(taken_by(&headers, crate::iceberg::fetched(&lake, &name, token).await.map_err(door)?)))
+}
+
+/// A plan as the client that asks reads it. PyIceberg (0.12) refuses the whole plan for a partition value that is null, and
+/// takes a file with no partition named at all; it reads the value of no column that the file holds, as each of ours does. So
+/// such a file is named to it without one.
+fn taken_by(headers: &axum::http::HeaderMap, mut plan: Value) -> Value {
+    if !headers.get("user-agent").is_some_and(|a| a.as_bytes().starts_with(b"PyIceberg/")) {
+        return plan;
+    }
+    let unread = |file: &mut Value| {
+        if file["partition"].as_array().is_some_and(|p| p.contains(&Value::Null)) {
+            file.as_object_mut().map(|f| f.remove("partition"));
+        }
+    };
+    plan["file-scan-tasks"].as_array_mut().into_iter().flatten().for_each(|t| unread(&mut t["data-file"]));
+    plan["delete-files"].as_array_mut().into_iter().flatten().for_each(unread);
+    plan
 }
 
 /// A table a scan is planned of: its lake and its name there, once the caller may read it whole (`may_read`).
@@ -1130,6 +1147,23 @@ async fn commit(app: &crate::statement::App, lake: &std::sync::Arc<Lake>, commit
 
 #[cfg(test)]
 mod tests {
+    /// A file whose partition has a value that is null is named to PyIceberg without its partition, a delete file too.
+    #[test]
+    fn pyiceberg_is_given_no_partition_value_that_is_null() {
+        use serde_json::json;
+        let plan = || json!({"status": "completed", "delete-files": [{"partition": [null, 1], "file-path": "d"}], "file-scan-tasks": [
+            {"data-file": {"partition": [null], "file-path": "a"}, "delete-file-references": [0]}, {"data-file": {"partition": ["eu"], "file-path": "b"}}, {"data-file": {"partition": [], "file-path": "c"}}]});
+        let of = |agent: Option<&str>| {
+            let headers = agent.map(|a| (axum::http::header::USER_AGENT, a.parse().unwrap())).into_iter().collect();
+            super::taken_by(&headers, plan())
+        };
+        assert_eq!((of(None), of(Some("Apache-HttpClient/5.4"))), (plan(), plan()));
+        let mut want = plan();
+        want["delete-files"][0].as_object_mut().unwrap().remove("partition");
+        want["file-scan-tasks"][0]["data-file"].as_object_mut().unwrap().remove("partition");
+        assert_eq!(of(Some("PyIceberg/0.12.0")), want);
+    }
+
     /// On a commit, a statement to try again is Iceberg's 409, which an engine retries; one whose outcome isn't known its
     /// 500, CommitStateUnknownException, on which an engine keeps the files it wrote. Never a 400, on which it deletes them.
     /// Elsewhere a 409 says the name exists: a retry is a 503, an internal error a 500 (11-14 audit L2).
