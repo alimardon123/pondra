@@ -605,7 +605,8 @@ level does not group by is NULL in its rows.
 +---------+--------+-------+
 ```
 
-A blank cell is a NULL: the level did not group by that column.
+A blank cell is a NULL: the level did not group by that column. MySQL's `GROUP BY user_id, item WITH ROLLUP`
+and SQL Server's `WITH CUBE` are read as `ROLLUP` and `CUBE` of all the keys.
 
 ### CUBE
 

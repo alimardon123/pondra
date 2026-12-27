@@ -194,7 +194,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             // (`CHAR VARYING`, `DEFAULT VALUES`, `ESCAPE '…'`, an array literal or
             // `ARRAY[`, a JSONPath after `->` or `->>`, a national string `N'…'`, DuckDB's `#n`)
             marks: vec![&["+0'"], &["+1'"], &["+2'"], &["+3'"], &["+4'"], &["+5'"], &["+6'"], &["+7'"], &["+8'"], &["+9'"], &["-0'"], &["-1'"], &["-2'"], &["-3'"], &["-4'"], &["-5'"], &["-6'"], &["-7'"], &["-8'"], &["-9'"],
-                &["0e"], &["1e"], &["2e"], &["3e"], &["4e"], &["5e"], &["6e"], &["7e"], &["8e"], &["9e"], &["char", "varying"], &["default", "values"], &["escape", "'"],
+                &["0e"], &["1e"], &["2e"], &["3e"], &["4e"], &["5e"], &["6e"], &["7e"], &["8e"], &["9e"], &["char", "varying"], &["default", "values"], &["with", "rollup"], &["with", "cube"], &["escape", "'"],
                 &["["], &["->", "'$"], &["->>", "'$"], &["n'"], &["~"], &["#"]],
             literals: true,
             run: Run::Wants(wants_marked),
@@ -408,12 +408,12 @@ fn wants_forms(sql: &str) -> bool {
 fn wants_marked(sql: &str) -> bool {
     // (the forms the rewrites below take: a timestamp's one-digit zone, a number with an exponent, a bytea
     // literal in either of its forms (matched by the word, since the escape form has no `\x` to match),
-    // a character type's Postgres name, DEFAULT VALUES, LIKE … ESCAPE, an array literal
+    // a character type's Postgres name, DEFAULT VALUES, GROUP BY … WITH ROLLUP, LIKE … ESCAPE, an array literal
     // `[…]` or `ARRAY[…]` (a `[` straight after a word, `)`, `]` or `"` is a subscript, `arr[1]`), and a JSONPath
     // after `->` or `->>` (`payload->>'$.a'`, DuckDB's and MySQL's), a national string `N'…'`, a bitwise NOT `~x`
     // (a `~` where an expression starts, not Postgres's `a ~ 'regex'`), DuckDB's `#n`, and `AT TIME ZONE`)
     static MORE: LazyLock<Regex> = LazyLock::new(|| {
-        crate::text::look(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#)
+        crate::text::look(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bwith\s+(?:rollup|cube)\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#)
     });
     MORE.is_match(sql)
 }
@@ -4868,8 +4868,11 @@ fn unpivot(t: &TableFactor, cols: Option<Vec<Column>>) -> Result<TableFactor> {
 /// ignored (every column, a silent wrong answer): `COLUMNS('…')`, the columns whose names match, as DuckDB's `* LIKE`
 /// (the hook `friendly.spelled`'s, `respelled`). A `COLUMNS('…')` whose pattern is no regular expression is refused (2201B):
 /// a `* SIMILAR TO` the hook read among them.
+///
+/// And MySQL's `GROUP BY a, b WITH ROLLUP`, SQL Server's `WITH CUBE`: all its keys rolled up, `ROLLUP (a, b)` (`rolled`).
 fn select_forms(s: &mut Select) -> Result<()> {
     s.from.iter().try_for_each(no_positional_join)?;
+    rolled(&mut s.group_by);
     for item in s.projection.iter_mut() {
         if let SelectItem::Wildcard(WildcardAdditionalOptions { opt_ilike: Some(IlikeSelectItem { pattern }), opt_exclude: None, opt_except: None, opt_replace: None, opt_rename: None, opt_alias: None, .. }) = item {
             *item = SelectItem::UnnamedExpr(templated("COLUMNS($_1)", &[Expr::value(Value::SingleQuotedString(like_regex(pattern, true, None)?))]));
@@ -4891,6 +4894,16 @@ fn select_forms(s: &mut Select) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `GROUP BY a, b WITH ROLLUP` (or WITH CUBE) as `GROUP BY ROLLUP (a, b)`: the planner reads neither word, and gave no total.
+/// Beside a set of its own, and over GROUP BY ALL, it stays as written, and `dropped_clauses` refuses it.
+fn rolled(by: &mut GroupByExpr) {
+    let GroupByExpr::Expressions(keys, with) = by else { return };
+    let ([GroupByWithModifier::Rollup | GroupByWithModifier::Cube], false) = (&with[..], keys.iter().any(|k| matches!(k, Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_)))) else { return };
+    let keys = std::mem::take(keys).into_iter().map(|k| vec![k]).collect();
+    let set = if with[0] == GroupByWithModifier::Rollup { Expr::Rollup(keys) } else { Expr::Cube(keys) };
+    *by = GroupByExpr::Expressions(vec![set], vec![]);
 }
 
 /// The FROM items of an UPDATE's FROM and a DELETE's FROM and USING, with no POSITIONAL JOIN (12-10 audit L8).
@@ -6520,6 +6533,11 @@ mod tests {
             "SELECT positional FROM t JOIN q ON true", "SELECT * FROM t \"positional\" JOIN q ON true", "SELECT * FROM t AS positional JOIN q ON true",
             "SELECT * FROM t positional LEFT JOIN q ON true", "SELECT * FROM t positional, q", "SELECT * EXCLUDE (a) FROM t", "SELECT COLUMNS('^i') FROM t",
         ] {
+            same(kept, kept);
+        }
+        same("SELECT a, b, sum(n) FROM t GROUP BY a, b WITH ROLLUP HAVING sum(n) > 1", "SELECT a, b, sum(n) FROM t GROUP BY ROLLUP (a, b) HAVING sum(n) > 1");
+        same("SELECT 1 AS k, sum(n) FROM t GROUP BY 1 WITH CUBE", "SELECT 1 AS k, sum(n) FROM t GROUP BY CUBE (1)");
+        for kept in ["SELECT a, sum(n) FROM t GROUP BY ROLLUP (a), b WITH CUBE", "SELECT a, sum(n) FROM t GROUP BY ALL WITH ROLLUP"] {
             same(kept, kept);
         }
         same("SELECT DISTINCT * ILIKE 'A_' FROM t", "SELECT DISTINCT COLUMNS('(?i)^(?s:A.)$') FROM t");
