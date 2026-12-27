@@ -271,6 +271,7 @@ fn dimensions(out: String) -> String {
 
 const POSTGRES_SAYS: &[(&str, &str)] = &[
     ("Scalar subquery returned more than one row", "more than one row returned by a subquery used as an expression"),
+    ("Arithmetic overflow: Overflow happened on: ", "value out of range: "),
     ("table \"pondra_view\" has ", "the query has "), // (`CREATE VIEW v (a, b) AS SELECT 1`, whose text gives its names so)
     ("table \"__in\" has ", "the subquery has "), // (`(a, b) IN (SELECT 1)`)
     ("pg_temp, public.", "public."), // (`text::TEMP_FIRST`: a table that isn't there, beside one of the session's own)
