@@ -96,7 +96,8 @@ end in `~`, `regexp_replace` and `regexp_matches`, as in Postgres. The functions
 stops at a line's end, and the option `'s'` lets it go on.
 
 ```sql
--- LIKE escapes a backslash; SIMILAR TO's dot is a literal dot; a dot takes a line end in ~, not in regexp_extract
+-- LIKE escapes a backslash; SIMILAR TO's dot is a literal dot
+-- A dot takes a line end in ~, not in regexp_extract
 SELECT 'a_b' LIKE 'a\_b' AS like_escape,
   'abc' SIMILAR TO 'a.c' AS similar,
   E'a\nb' ~ 'a.b' AS dot_newline,
