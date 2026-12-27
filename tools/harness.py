@@ -6520,25 +6520,25 @@ def flight():
     sent = [(per_user, (5, "u0"), (5, "'u0'")), (per_user, (100, "u3"), (100, "'u3'")),
             (since, (datetime.datetime(2026, 9, 22, 10, 0),), ("TIMESTAMP '2026-09-22 10:00:00'",)),
             (since, (zoned,), ("TIMESTAMPTZ '2026-09-22 12:00:00+02:00'",)), (plain, None, ())]
-    def answers(port, fport):  # (each of `sent` written in, over HTTP, and prepared with its values, over ADBC)
+    def answers(port, fport, mark):  # (each of `sent` written in, over HTTP, and prepared with its values, over ADBC)
         conn = adbc.connect(f"grpc://127.0.0.1:{fport}", db_kwargs={"adbc.flight.sql.authorization_header": "Bearer a"}, autocommit=True)
         cur, written, prepared = conn.cursor(), [], []
         try:
             for sql, values, literals in sent:
                 written.append(call(port, "POST", "/sql", sql.format(*literals).encode(), headers={"authorization": "Bearer a"}))
-                cur.execute(sql.format(*[f"${i + 1}" for i in range(len(literals))]), parameters=values)
+                cur.execute(sql.format(*[mark(i + 1) for i in range(len(literals))]), parameters=values)
                 prepared.append([dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()])
         except Exception as e:  # (a refusal fails the check, it doesn't end the run)
             prepared = str(e).splitlines()[0][:200]
         cur.close(); conn.close()
         return written, prepared
-    on_two = answers(port, fport)
+    on_two = answers(port, fport, "${}".format)
     alone = Node(new_lake(), port + 2, flight=f"127.0.0.1:{fport + 2}", **tokens).start()
     for sql in ["CREATE TABLE ev (user VARCHAR, amount BIGINT, ts TIMESTAMP)",
                 "INSERT INTO ev VALUES ('u0', 5, TIMESTAMP '2026-09-22 10:00:00'), ('u1', 5, TIMESTAMP '2026-09-22 09:00:00'), "
                 "('u3', 100, TIMESTAMP '2026-09-22 11:00:00'), ('u4', 100, TIMESTAMP '2026-09-21 11:00:00')"]:
         call(alone.port, "POST", "/sql", sql.encode(), headers={"authorization": "Bearer a"})
-    on_one = answers(alone.port, fport + 2)
+    on_one = answers(alone.port, fport + 2, lambda n: "?")
     alone.kill()
     # A prepared INSERT writes its values, once and for each row of `executemany`; an `executemany` of no rows writes none
     # (not the values bound before). A value missing is refused in every door's words (42P02).
@@ -6576,7 +6576,7 @@ def flight():
             raise
     ended = sqlstate_of(after_commit)
     cur.close(); conn.close()
-    checks["a Flight SQL prepared statement answers as its values written in: with values, again with others, a timestamp's, a zoned one's, and with none, on two nodes (bound into the text) and on one (typed)"] = \
+    checks["a Flight SQL prepared statement answers as its values written in: with values, again with others, a timestamp's, a zoned one's, and with none, on two nodes (bound into the text, each a $1) and on one (typed, each a ?)"] = \
         on_two[0] == on_two[1] and on_one[0] == on_one[1]
     checks["a prepared INSERT over Flight SQL writes its values, executed once and for each row of executemany, and none for an executemany of none"] = \
         bound_rows == [{"user": "bound", "s": 3}, {"user": "many", "s": 3}] and many == 2
@@ -36986,6 +36986,9 @@ def cursors():
             cur.execute("DECLARE r CURSOR FOR SELECT 1")
             c.rollback()
             checks["ROLLBACK ends a cursor without HOLD"] = first_error(c, "FETCH 1 FROM r") == "34000"
+            cur.execute("DECLARE rh CURSOR WITH HOLD FOR SELECT 1")
+            c.rollback()
+            checks["ROLLBACK ends its own cursor WITH HOLD too"] = first_error(c, "FETCH 1 FROM rh") == "34000"
 
         # Cancelling: psycopg's cancel() (the extended protocol) and psql's Ctrl-C (the simple one).
         with psycopg.connect(url, autocommit=True) as ca:
@@ -38032,11 +38035,12 @@ def withwrites():
 
         def refused():
             got = {label: post(text)[1] for label, text in refusals.items()}
-            got["a write into a temporary table"] = sqlstate_of(lambda: c.execute("WITH d AS (INSERT INTO tt VALUES (1) RETURNING id) SELECT * FROM d"))
             info["refused: SQLSTATE by case"] = got
             return all(v == "0A000" for v in got.values())
-        check("refused 0A000, before anything runs: a table read by another part, through a view, two writes of one table, a named write with no RETURNING, MERGE as a CTE, a write under a subquery or in a CTE's own WITH, a CTE named like a view, a write into a temporary table", refused)
+        check("refused 0A000, before anything runs: a table read by another part, through a view, two writes of one table, a named write with no RETURNING, MERGE as a CTE, a write under a subquery or in a CTE's own WITH, a CTE named like a view", refused)
         check("...and orders and archive are as they were before those statements", lambda: state() == before)
+        check("a write into the session's own table is taken, its row given and kept",
+              lambda: c.execute("WITH d AS (INSERT INTO tt VALUES (1) RETURNING id) SELECT * FROM d").fetchall() == [(1,)] and c.execute("SELECT * FROM tt").fetchall() == [(1,)])
 
         # A job sent again is refused 55000 before anything runs: order 3 moved once, and archive holds one row of it.
         job_sql = "WITH d AS (DELETE FROM orders WHERE id = 3 RETURNING *) INSERT INTO archive SELECT * FROM d"
