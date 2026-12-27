@@ -1084,6 +1084,13 @@ def loads():
     checks["8. past the retention a load's record goes and its old file isn't loaded again; a new file loads"] = (
         first8["rows"] == 2 and [l["file"].rsplit("/", 1)[1] for l in second8["loaded"]] == ["b.csv"] and second8["rows"] == 1
         and [r["file"].rsplit("/", 1)[1] for r in left8] == ["b.csv"] and r8("SELECT count(*) AS n, sum(amount) AS s FROM t8") == [{"n": 3, "s": 60}])
+    third8 = r8(f"COPY INTO t8 FROM '{d}/in8/' (FORMAT csv, HEADER true)").get("notice", "")  # (a.csv's record is gone by now)
+    checks["8b. an answer that left an old file out says so"] = "1 of the 2 files" in third8 and "may be loaded already" in third8
+    # (a table younger than the window has loaded nothing that is forgotten: a file of any age goes in)
+    os.utime(os.path.join(d, "in8/a.csv"), (1_000_000_000, 1_000_000_000))
+    r8("CREATE TABLE t8b (id BIGINT, amount BIGINT)")
+    young = r8(f"COPY INTO t8b FROM '{d}/in8/a.csv' (FORMAT csv, HEADER true)")
+    checks["8c. a new table takes a file that is years old"] = young["rows"] == 2 and "notice" not in young
     n8.kill()
     for n in nodes:  # (the next section starts its own on these ports)
         n.kill()
@@ -5476,7 +5483,7 @@ def schemas():
     q("CREATE VIEW from_first AS FROM warehouse.stock")
     from_first = [q("FROM warehouse.stock ORDER BY id"), q("SELECT count(*) AS n FROM (FROM warehouse.stock)", 1), q("FROM from_first ORDER BY id", 2)]
     before_change = q("SELECT max(_version) AS v FROM warehouse.stock")[0]["v"]
-    before_time = q("SELECT CAST(max(_updated_at) AS BIGINT) AS us FROM warehouse.stock")[0]["us"]
+    before_time = q("SELECT epoch_us(max(_updated_at)) AS us FROM warehouse.stock")[0]["us"]
     change = q("UPDATE warehouse.stock SET qty = qty + 1 WHERE id = 1", 2)  # (from a follower: that lake's leader carries it out, ADR-028)
     checks["FROM t is SELECT * FROM t (alone, a subquery, a view's); UPDATE on an attached lake, from any node, is its leader's"] = \
         from_first[0] == [{"id": 1, "qty": 100}, {"id": 2, "qty": 200}, {"id": 3, "qty": 300}] and from_first[1] == [{"n": 3}] and from_first[2] == from_first[0] \

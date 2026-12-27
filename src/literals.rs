@@ -173,7 +173,10 @@ fn fold(e: &Expr, ctx: &SimplifyContext, zoned: bool) -> Option<ScalarValue> {
             if crate::engine::bytes(&v.data_type()) && !crate::engine::bytes(c.field.data_type()) {
                 return None;
             }
-            // (as the planned path's `casts::Rounds` reads it; a cast that fails is the planned path's error to report)
+            // (as the planned path's `casts::Rounds` reads it; a cast that fails, or that there is none of, is the planned path's error to report)
+            if crate::casts::apart(&v.data_type(), c.field.data_type()) {
+                return None;
+            }
             let cast = crate::leaves::cast_as(&v.to_array().ok()?, c.field.data_type(), false).ok()?;
             ScalarValue::try_from_array(&cast, 0).ok()
         }
@@ -220,6 +223,7 @@ fn column(values: Vec<ScalarValue>, target: Option<&DataType>) -> Option<ArrayRe
     for values in of {
         let values = ScalarValue::iter_to_array(values).ok()?;
         arrays.push(match measured {
+            Some(t) if crate::casts::apart(values.data_type(), t) => return None, // (a DATE for a DOUBLE: the planned path's to refuse)
             Some(t) => crate::leaves::cast_as(&values, t, false).ok()?, // (the float nearest to it)
             None => values,
         });
