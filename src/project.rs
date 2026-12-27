@@ -2042,6 +2042,15 @@ mod tests {
     use super::*;
     use crate::envs::{is_branch, BRANCH};
 
+    /// A secret this machine lacks is named by the lenient reader and refused, with the variable to set, by the strict one (ADR-209).
+    #[test]
+    fn a_secret_that_isnt_set_is_named_and_refused_only_where_every_one_is_needed() {
+        let t = parse("[project]\nname = \"sales\"\n[env.prod.secrets]\ncrm = \"env:PONDRA_TEST_CRM_UNSET\"\n");
+        let (values, unset) = secrets_here(&t, "prod").unwrap();
+        assert!(values.is_empty() && unset == ["crm"], "{unset:?}");
+        assert!(secrets(&t, "prod").unwrap_err().to_string().contains("secret crm: set PONDRA_TEST_CRM_UNSET"));
+    }
+
     /// A status with an unset secret's note is never "nothing differs" (ADR-209), and one with neither line nor note is.
     #[test]
     fn a_status_with_a_note_never_says_nothing_differs() {

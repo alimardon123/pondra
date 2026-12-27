@@ -262,6 +262,7 @@ async fn ddl_rows(app: &App, since: u64, all: &[applies::Record]) -> Result<Vec<
         sql.push_str(&format!(" AND NOT (\"user\" = {} AND at >= to_timestamp_millis({}){until})", crate::objects::literal(&r.who), r.started_ms));
     }
     sql.push_str(" ORDER BY at");
+    // (as the node, since a caller sees its own rows alone: `verdict` says who and when only to one who may know)
     let node = Who::signed(crate::auth::Principal::node(), crate::auth::Role::Admin, false);
     let w = crate::statement::run_rows(app, crate::routines::Request { sql, ..Default::default() }, crate::statement::How::NONE, node).await?;
     let rows = match w.is_rows() {

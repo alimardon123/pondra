@@ -1162,6 +1162,7 @@ def project_check(bin, work, port, checks):
     write("objects/sales/shared.sql", "CREATE VIEW sales.shared AS SELECT 1 AS n;\n")
     commit("a view two people change")
     pondra("apply", "prod", "--no-test")
+    q("prod", "ALTER DATABASE prod SET (protected = false)")  # (a hand change is for a stage people share: a protected one refuses it)
     signed["Authorization"] = f"Bearer {hand['ann_hand']}"
     q("prod", "CREATE OR REPLACE VIEW sales.shared AS SELECT 2 AS n")
     signed["Authorization"] = f"Bearer {root_token}"
@@ -1180,7 +1181,9 @@ def project_check(bin, work, port, checks):
     if not checks["a view ann changed by hand stops bob's uncommitted apply, with her name; not her own, nor a commit's; --force replaces it"]:
         checks["(hand)"] = [stopped, own, agreed, still, forced, kept_hand[:1500]]
     os.remove(os.path.join(proj, "objects/sales/shared.sql"))
+    q("prod", "ALTER DATABASE prod SET (protected = false)")  # (bob's apply turned it on again, as pondra.toml says)
     q("prod", "DROP VIEW sales.shared")
+    q("prod", "ALTER DATABASE prod SET (protected = true)")
     commit("the shared view gone")
 
     # Approval (ADR-135): prod waits for an approval. The first apply prints the plan and exits 3 with nothing made; an APPLY

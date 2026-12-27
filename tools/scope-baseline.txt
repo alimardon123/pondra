@@ -35,6 +35,7 @@ node replica.rs 1
 node rerun.rs 3
 node runs.rs 6
 node spmd.rs 2
+node status.rs 1  # (who changed an object by hand, for an apply that would replace it: a caller's own history has its own rows alone, ADR-207)
 node store.rs 3
 node terms.rs 1
 node tier.rs 1

@@ -2795,10 +2795,6 @@ mod tests {
     /// capture needs it (`all_values`); the values it has are still the ones bound (ADR-209).
     #[test]
     fn a_plan_goes_on_without_an_unset_secret_and_an_apply_names_it() {
-        let toml = crate::envs::read(SECRET_TOML).unwrap();
-        let (values, unset) = crate::project::secrets_here(&toml, "prod").unwrap();
-        assert!(values.is_empty() && unset == ["crm"], "{unset:?}");
-        assert!(crate::project::secrets(&toml, "prod").unwrap_err().to_string().contains("secret crm: set PONDRA_TEST_CRM_UNSET"));
         let statement = "CREATE SECRET shop_login (TYPE s3, KEY_ID 'i', SECRET $crm)";
         let lacking = project(&ask_of(files_of(statement), &[])).unwrap();
         assert_eq!(lacking.unset, ["crm"]);
