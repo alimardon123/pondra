@@ -16,7 +16,7 @@
 use crate::envs::{database, database_of, BRANCH};
 use crate::project::{maker, node, read_toml, say, server_of, Node, Toml, Where};
 use anyhow::{ensure, Context, Result};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 /// The workflow `pondra ci init` writes for project `name`, in one file of its own (`pondra-{name}.yml`): the pull requests
@@ -409,20 +409,25 @@ fn list(names: &[String]) -> String {
     }
 }
 
-/// CI's clone of the base's schemas for `user` (C) on `node`, the base's server: each granted schema's CLONE, the new ones first,
+/// CI's clone of the base's schemas for `user` (C) on `node`, the base's server: each granted schema's CLONE, and SELECT, since a
+/// table its maker may not read comes without rows (ADR-162), the new ones first,
 /// then the REVOKEs of what it held and may not any more: a schema that is gone too (REVOKE takes one that is gone, and a
 /// schema made again under that name would otherwise be readable), and CLONE ON DATABASE, which a pull request may not hold
 /// here. A branch made before keeps what it had (said).
 async fn grant_clones(node: &Node, db: &str, user: &str, granted: &[String]) -> Result<()> {
-    let held = node.sql(&format!("SELECT on_kind, on_name FROM pondra.grants WHERE grantee = '{user}' AND privilege = 'CLONE'")).await?;
+    let held = node.sql(&format!("SELECT privilege, on_kind, on_name FROM pondra.grants WHERE grantee = '{user}' AND privilege IN ('CLONE', 'SELECT')")).await?;
     let rows = held.as_array().cloned().unwrap_or_default();
-    let whole = rows.iter().any(|r| r["on_kind"] == "database");
-    let held_schemas: Vec<String> = rows.iter().filter(|r| r["on_kind"] == "schema").filter_map(|r| r["on_name"].as_str().map(str::to_string)).collect();
-    for s in granted.iter().filter(|s| !held_schemas.contains(s)) {
-        node.sql(&format!("GRANT CLONE ON SCHEMA {} TO {user}", crate::objects::ident(s))).await?;
+    let whole = rows.iter().any(|r| r["privilege"] == "CLONE" && r["on_kind"] == "database");
+    let mut gone = vec![];
+    for p in ["CLONE", "SELECT"] {
+        let held: Vec<String> = rows.iter().filter(|r| r["privilege"] == p && r["on_kind"] == "schema").filter_map(|r| r["on_name"].as_str().map(str::to_string)).collect();
+        for s in granted.iter().filter(|s| !held.contains(s)) {
+            node.sql(&format!("GRANT {p} ON SCHEMA {} TO {user}", crate::objects::ident(s))).await?;
+        }
+        gone.extend(held.into_iter().filter(|s| !granted.contains(s)).map(|s| format!("REVOKE {p} ON SCHEMA {} FROM {user}", crate::objects::ident(&s))));
     }
-    for s in held_schemas.iter().filter(|s| !granted.contains(s)) {
-        node.sql(&format!("REVOKE CLONE ON SCHEMA {} FROM {user}", crate::objects::ident(s))).await?;
+    for revoke in gone {
+        node.sql(&revoke).await?;
     }
     if whole {
         node.sql(&format!("REVOKE CLONE ON DATABASE {db} FROM {user}")).await?;
@@ -568,6 +573,11 @@ async fn ci_on(at: &Where, toml: &Toml, env: &str, user: &str, run: &mut Run) ->
             // (on the branches' server, across from the base: CLONE ON DATABASE there means all the link may, `link`)
             false => {
                 n.sql(&format!("GRANT CLONE ON DATABASE {} TO {user}", database_of(toml, b))).await?;
+                match across {
+                    true if env == BRANCH || server_of(toml, env) != server_of(toml, BRANCH) => linked(at, toml, b, &link_user(&server_name(toml, env, "")), &run.granted).await?,
+                    true => {} // (the branches' server: said once)
+                    false => drop(n.sql(&format!("GRANT SELECT ON ALL TABLES TO {user}")).await?), // (test is made of all its rows)
+                }
             }
         }
     }
@@ -587,6 +597,23 @@ async fn ci_on(at: &Where, toml: &Toml, env: &str, user: &str, run: &mut Run) ->
         }
     }
     Ok(Made::On(token))
+}
+
+/// Says what to grant the link user `link` of a server that attached `base` before a clone's rows went by SELECT (ADR-162): until
+/// then the branches made there come without rows. A link made now has it (`link`).
+async fn linked(at: &Where, toml: &Toml, base: &str, link: &str, granted: &[String]) -> Result<()> {
+    let home = node(at, toml, base).await?;
+    let held = home.sql(&format!("SELECT privilege, on_kind, on_name FROM pondra.grants WHERE grantee = '{link}' AND privilege IN ('CLONE', 'SELECT')")).await?;
+    let (clones, held): (Vec<Value>, Vec<Value>) = held.as_array().cloned().unwrap_or_default().into_iter().partition(|r| r["privilege"] == "CLONE");
+    // (no CLONE: the server attached the base with a token of the admin's own choosing, and the clone's notice names its user)
+    if clones.is_empty() || held.iter().any(|r| r["on_kind"] == "lake") {
+        return Ok(());
+    }
+    let missing: Vec<String> = granted.iter().filter(|s| !held.iter().any(|r| r["on_kind"] == "schema" && r["on_name"] == s.as_str())).map(|s| format!("GRANT SELECT ON SCHEMA {} TO {link};", crate::objects::ident(s))).collect();
+    if !missing.is_empty() {
+        say(&format!("• {link} may clone {base}, but not read all of it, so branches made with it have tables without rows. Run on {base}: {}\n", missing.join(" ")));
+    }
+    Ok(())
 }
 
 /// The server an environment's users are made on, as the notices and the users line name it: its server, else
@@ -645,7 +672,9 @@ async fn link(at: &Where, toml: &Toml, w: &Waiting, granted: &[String]) -> Resul
     // (the link's schemas are added to, never revoked: other projects on this server use the same link. Not CLONE ON DATABASE:
     // the branches' server's pull requests may clone only what this link may, `grant_clones`)
     for s in granted {
-        home.sql(&format!("GRANT CLONE ON SCHEMA {} TO {user}", crate::objects::ident(s))).await?;
+        for p in ["CLONE", "SELECT"] {
+            home.sql(&format!("GRANT {p} ON SCHEMA {} TO {user}", crate::objects::ident(s))).await?; // (SELECT: its rows come, ADR-162)
+        }
     }
     let location = location(&home, &db).await?.with_context(|| format!("{db}'s location on {}", home.base))?;
     let base = &home.base; // (the base's own address: its database's URL on its server)
