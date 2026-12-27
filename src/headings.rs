@@ -2,8 +2,10 @@
 //! text, as it was written (`1 + 1`, `sum(amount)`, `s[1]`), as DuckDB heads it. DataFusion heads it by its plan
 //! (`Int64(1) + Int64(1)`, `sum(t.amount)`), which no one wrote. Only an answer's names change, where a door's query ends
 //! (`App::run_query`): what is planned, kept or matched is as it was. The Postgres door names them as Postgres does
-//! (`pg_names`). The columns of a table or a view made of a query are named the same way, each by an AS that the front puts
-//! into the statement (`tree_pass`).
+//! (`pg_names`). Three are named the same way, each by an AS that the front puts into the statement (`tree_pass`): the columns of a
+//! table or a view made of a query; those of a subquery in a FROM and of a WITH's, which the query around it may name (`SELECT count
+//! FROM (SELECT count(*) FROM t) q`, Postgres's); and one that its own query's ORDER BY, GROUP BY or DISTINCT ON calls by its
+//! function (`SELECT a, count(*) FROM t GROUP BY a ORDER BY count`, Postgres's at every door).
 
 use std::collections::HashSet;
 use std::ops::ControlFlow;
@@ -13,7 +15,7 @@ use anyhow::Result;
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::physical_plan::{expressions::Column, projection::ProjectionExec, ExecutionPlan, PhysicalExpr};
-use datafusion::sql::sqlparser::ast::{AccessExpr, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, Query, SelectItem, SetExpr, SetQuantifier, Statement};
+use datafusion::sql::sqlparser::ast::{AccessExpr, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, OrderByKind, Query, SelectItem, SetExpr, SetQuantifier, Statement, TableFactor, VisitorMut};
 
 use crate::text::ident;
 
@@ -184,25 +186,188 @@ fn list_mut(q: &mut Query) -> Option<&mut Vec<SelectItem>> {
     of(&mut q.body)
 }
 
-/// The look of `tree_pass`: a CREATE with a SELECT in it.
+/// The look of `tree_pass`: a CREATE with a SELECT in it, a query in parentheses, or a key that is a function's name.
 pub(crate) fn pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "headings.made", order: 3, words: vec!["^create"], marks: vec![], literals: false, run: crate::passes::Run::Wants(made_of_a_query) }
+    let words = vec!["select", "^with", "^from", "by", "distinct"];
+    crate::passes::Pass { name: "headings.made", order: 3, words, marks: vec![], literals: false, run: crate::passes::Run::Wants(wanted) }
 }
 
-fn made_of_a_query(sql: &str) -> bool {
-    crate::text::first_word(sql).get(..6).is_some_and(|w| w.eq_ignore_ascii_case("create")) && crate::text::contains_any_ci(sql, &["select"])
+fn wanted(sql: &str) -> bool {
+    // (after `EXISTS`, `IN` or `=` a query is no table; a comment may stand between any two words)
+    static WITHIN: crate::text::Look = crate::text::Look::new(&["("], || regex::Regex::new(r"(?i)(?:,|\b(\w+))\s*\((?:\s*\()*\s*(?:select|with|from)\b").expect("a regex"));
+    const NO_TABLE: [&str; 22] = [
+        "exists", "in", "any", "some", "all", "array", "select", "distinct", "and", "or", "not", "then", "else", "when", "on", "where", "having", "union", "except", "intersect", "between", "like",
+    ];
+    let made = || crate::text::first_word(sql).get(..6).is_some_and(|w| w.eq_ignore_ascii_case("create")) && crate::text::contains_any_ci(sql, &["select"]);
+    let within = || WITHIN.captures_iter(sql).any(|c| !c.get(1).is_some_and(|w| NO_TABLE.iter().any(|o| w.as_str().eq_ignore_ascii_case(o))));
+    let commented = || (sql.contains("--") || sql.contains("/*")) && crate::text::has_word_ci(sql, &["select"]);
+    commented() || made() || within() || keyed(sql)
+}
+
+/// Is a key of an ORDER BY, a GROUP BY or a DISTINCT ON in `sql` a name that is called somewhere in it (`ORDER BY count`)?
+fn keyed(sql: &str) -> bool {
+    static KEYS: crate::text::Look = crate::text::Look::new(&["by", "distinct"], || regex::Regex::new(r"(?i)\b(?:(?:order|group)\s+by|distinct\s+on)\b").expect("a regex"));
+    static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| crate::text::look(r#"^[\s(]*(?:"([^"]+)"|([\w$]+))\s*([(.]?)"#));
+    let mut lower = None;
+    let mut called = |name: &str| {
+        let lower: &String = lower.get_or_insert_with(|| sql.to_ascii_lowercase());
+        let name = name.to_ascii_lowercase();
+        lower.match_indices(&name).any(|(at, _)| lower[at + name.len()..].trim_start_matches('"').trim_start().starts_with('('))
+    };
+    KEYS.captures_iter(sql).any(|c| {
+        let mut rest = &sql[c.get(0).map_or(0, |m| m.end())..];
+        loop {
+            if let Some(name) = NAME.captures(rest) {
+                if name[3].is_empty() && called(name.get(1).or(name.get(2)).map_or("", |m| m.as_str())) {
+                    return true;
+                }
+            }
+            // (on to the next key: past the next comma that no parenthesis opened since holds)
+            let mut deep = 0i32;
+            let Some(comma) = rest.bytes().position(|b| {
+                deep += i32::from(b == b'(') - i32::from(b == b')');
+                b == b',' && deep <= 0
+            }) else { return false };
+            rest = &rest[comma + 1..];
+        }
+    })
 }
 
 /// The front's tree pass of this module (`front::Trees`), before any that writes an item otherwise.
 pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "headings.made", order: 1, looks: &["headings.made"], run: tree } }
 
 fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
-    Box::pin(std::future::ready(Ok(made(stmts))))
+    let inner = stmts.iter_mut().fold(false, |changed, stmt| within(stmt) || changed);
+    Box::pin(std::future::ready(Ok(made(stmts) || inner)))
 }
 
 /// The columns of each table and view that `stmts` make of a query named (`named`). Whether any was.
 pub(crate) fn made(stmts: &mut [Statement]) -> bool {
-    stmts.iter_mut().fold(false, |changed, stmt| items_made(stmt).is_some_and(|items| named(items)) || changed)
+    stmts.iter_mut().fold(false, |changed, stmt| items_made(stmt).is_some_and(|items| named(items, false)) || changed)
+}
+
+/// The columns named that a query of `stmt` may call by a name: those of its subqueries in a FROM and of its WITHs, and those that a
+/// key of theirs calls by their function. Whether any was.
+pub(crate) fn within(stmt: &mut Statement) -> bool {
+    let mut changed = false;
+    each_within(stmt, &mut |list| changed |= named(list, true));
+    struct Queries(bool);
+    impl VisitorMut for Queries {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+            self.0 |= keys_named(q);
+            ControlFlow::Continue(())
+        }
+    }
+    let mut queries = Queries(changed);
+    let _ = crate::walk::visit_mut(stmt, &mut queries);
+    queries.0
+}
+
+/// Does `f` with the SELECT list of each subquery of `node` in a FROM, and of each WITH's, that has no list of names of its own.
+fn each_within<N: datafusion::sql::sqlparser::ast::VisitMut>(node: &mut N, f: &mut dyn FnMut(&mut Vec<SelectItem>)) {
+    struct Within<'f>(&'f mut dyn FnMut(&mut Vec<SelectItem>));
+    impl VisitorMut for Within<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+            for cte in q.with.iter_mut().flat_map(|w| &mut w.cte_tables).filter(|c| c.alias.columns.is_empty()) {
+                list_mut(&mut cte.query).into_iter().for_each(&mut *self.0);
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Derived { subquery, alias, .. } = t {
+                if alias.as_ref().is_none_or(|a| a.columns.is_empty()) {
+                    list_mut(subquery).into_iter().for_each(&mut *self.0);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = crate::walk::visit_mut(node, &mut Within(f));
+}
+
+/// Names each item of `q`'s list that a key of it calls by its function, where no other item has the name: `count(*)` of `ORDER BY
+/// count`. In Postgres an ORDER BY's name is the list's first, and a GROUP BY's the FROM's: so are an alias's here.
+fn keys_named(q: &mut Query) -> bool {
+    fn key(e: &Expr) -> Option<String> { if let Expr::Identifier(i) = e { Some(ident(i)) } else { None } }
+    let mut keys: Vec<String> = match q.order_by.as_ref().map(|o| &o.kind) {
+        Some(OrderByKind::Expressions(keys)) => keys.iter().filter_map(|k| key(&k.expr)).collect(),
+        _ => vec![],
+    };
+    if let SetExpr::Select(s) = &*q.body {
+        if let GroupByExpr::Expressions(by, _) = &s.group_by {
+            keys.extend(by.iter().filter_map(key));
+        }
+        if let Some(Distinct::On(on)) = &s.distinct {
+            keys.extend(on.iter().filter_map(key));
+        }
+    }
+    if keys.is_empty() {
+        return false;
+    }
+    let Some(items) = list_mut(q) else { return false };
+    let names: Vec<Option<String>> = items.iter().map(|item| match (item, heading(item)) {
+        (SelectItem::ExprWithAlias { expr, alias }, _) => as_text(expr, alias).or_else(|| Some(ident(alias))),
+        (_, Heading::Column(name)) => Some(name),
+        (SelectItem::UnnamedExpr(e), Heading::Text(_)) => function(e),
+        _ => None,
+    }).collect();
+    if items.iter().any(|i| matches!(heading(i), Heading::Spread)) {
+        return false; // (its columns may have the name too)
+    }
+    let mut changed = false;
+    let mut called: Vec<(String, Ident)> = vec![]; // (a key, and the name its item has already: `within`'s)
+    for (item, name) in items.iter_mut().zip(&names) {
+        let Some(n) = name.as_ref().filter(|n| keys.contains(n) && names.iter().filter(|other| other.as_ref() == Some(*n)).count() == 1) else { continue };
+        match &*item {
+            SelectItem::UnnamedExpr(e) if column(e).is_none() => {
+                *item = SelectItem::ExprWithAlias { expr: e.clone(), alias: Ident::with_quote('"', n) };
+                changed = true;
+            }
+            SelectItem::ExprWithAlias { alias, .. } if ident(alias) != *n => called.push((n.clone(), alias.clone())),
+            _ => {}
+        }
+    }
+    if called.is_empty() {
+        return changed;
+    }
+    let to = |e: &mut Expr| if let Some((_, name)) = key(e).and_then(|k| called.iter().find(|(n, _)| *n == k)) { *e = Expr::Identifier(name.clone()) };
+    if let Some(OrderByKind::Expressions(keys)) = q.order_by.as_mut().map(|o| &mut o.kind) {
+        keys.iter_mut().for_each(|k| to(&mut k.expr));
+    }
+    if let SetExpr::Select(s) = &mut *q.body {
+        if let GroupByExpr::Expressions(by, _) = &mut s.group_by {
+            by.iter_mut().for_each(to);
+        }
+        if let Some(Distinct::On(on)) = &mut s.distinct {
+            on.iter_mut().for_each(to);
+        }
+    }
+    true
+}
+
+/// The function that an item is called by though it is named: by its own text, as `within` names it (`upper(name) AS "upper(name)"`).
+fn as_text(e: &Expr, alias: &Ident) -> Option<String> {
+    match heading(&SelectItem::UnnamedExpr(e.clone())) {
+        Heading::Text(text) if text == alias.value => function(e),
+        _ => None,
+    }
+}
+
+/// The name of the function that `e` is a call of, which is what Postgres calls a column with no name. (Of those written with
+/// parentheses: `keyed` looks for one.)
+fn function(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Nested(e) | Expr::Cast { expr: e, .. } => function(e),
+        Expr::Function(f) => f.name.0.last().and_then(|p| p.as_ident()).map(ident),
+        Expr::Extract { .. } => Some("extract".into()),
+        Expr::Ceil { .. } => Some("ceil".into()),
+        Expr::Floor { .. } => Some("floor".into()),
+        Expr::Position { .. } => Some("position".into()),
+        Expr::Substring { shorthand, .. } => Some(if *shorthand { "substr" } else { "substring" }.into()),
+        _ => None,
+    }
 }
 
 /// The SELECT list that names the columns of a table or a view that `stmt` makes of a query with no list of its own.
@@ -222,12 +387,27 @@ pub(crate) fn kept(stmt: &mut Statement, again: &mut Statement) {
             *now = SelectItem::ExprWithAlias { expr: expr.clone(), alias: alias.clone() };
         }
     }
+    let mut given = vec![];
+    each_within(stmt, &mut |list| given.push(list.clone()));
+    let mut given = given.into_iter();
+    each_within(again, &mut |list| {
+        for (was, now) in given.next().into_iter().flatten().zip(list) {
+            if let (SelectItem::ExprWithAlias { alias, .. }, SelectItem::UnnamedExpr(expr)) = (was, &*now) {
+                *now = SelectItem::ExprWithAlias { expr: expr.clone(), alias };
+            }
+        }
+    });
 }
 
 /// Does the door that makes a view of `query` name a column of it (`name_of`): made again at another, it may have another name.
 #[cfg(feature = "lake")]
 pub(crate) fn by_door(query: &Query) -> bool {
-    crate::pg_catalog::speaks() && list(query).is_some_and(|items| items.iter().any(|i| matches!(heading(i), Heading::Text(_))))
+    let named = |items: &[SelectItem]| items.iter().any(|i| matches!(heading(i), Heading::Text(_)));
+    let mut any = list(query).is_some_and(named);
+    if crate::pg_catalog::speaks() && !any {
+        each_within(&mut query.clone(), &mut |list| any |= named(list));
+    }
+    crate::pg_catalog::speaks() && any
 }
 
 /// The name of an expression `e` whose text is `text`: that, or what a Postgres client expects of it (`sum`, `?column?`).
@@ -245,7 +425,7 @@ fn name_of(e: &Expr, text: String) -> String {
 pub(crate) fn spelled(sql: &str) -> String {
     let Ok(mut stmts) = crate::parsed::generic(sql) else { return sql.to_string() };
     let query = match stmts.as_mut_slice() {
-        [Statement::Query(q)] => list_mut(q).is_some_and(|items| named(items)),
+        [Statement::Query(q)] => list_mut(q).is_some_and(|items| named(items, false)),
         _ => false,
     };
     if query { crate::text::print(&stmts[0]) } else { sql.to_string() }
@@ -261,7 +441,7 @@ pub(crate) fn same(old: &str, new: &str) -> bool { old == new || unnamed(old).is
 fn unnamed(sql: &str) -> Option<String> {
     let mut stmts = crate::parsed::generic(crate::text::folded(sql).as_deref().unwrap_or(sql)).ok()?;
     let [Statement::Query(q)] = stmts.as_mut_slice() else { return None };
-    for item in list_mut(q)? {
+    let bare = |items: &mut Vec<SelectItem>| for item in items {
         if let SelectItem::ExprWithAlias { expr, alias } = item {
             let numbered = |k: &str| k.is_empty() || k.strip_prefix('_').is_some_and(|k| k.bytes().all(|b| b.is_ascii_digit()));
             let given = |name: String| alias.quote_style == Some('"') && alias.value.get(..name.len()).is_some_and(|k| k.eq_ignore_ascii_case(&name)) && numbered(&alias.value[name.len()..]);
@@ -269,12 +449,15 @@ fn unnamed(sql: &str) -> Option<String> {
                 *item = SelectItem::UnnamedExpr(expr.clone());
             }
         }
-    }
+    };
+    bare(list_mut(q)?);
+    each_within(&mut **q, &mut |items| bare(items));
     Some(crate::text::print(&stmts[0]))
 }
 
 /// Gives each item its heading with an AS, where the plan would name it otherwise: an expression by its text, no two alike.
-fn named(items: &mut [SelectItem]) -> bool {
+/// `within`: a subquery's, whose items of one name are each its text, as a query that says the name means neither.
+fn named(items: &mut [SelectItem], within: bool) -> bool {
     let headings: Vec<Heading> = items.iter().map(heading).collect();
     let mut taken: HashSet<String> = items.iter().zip(&headings).filter_map(|(item, h)| match (item, h) {
         (SelectItem::ExprWithAlias { alias, .. }, _) => Some(ident(alias)),
@@ -282,9 +465,14 @@ fn named(items: &mut [SelectItem]) -> bool {
         _ => None,
     }).collect();
     let mut changed = false;
-    for (item, heading) in items.iter_mut().zip(headings) {
-        let (SelectItem::UnnamedExpr(e), Heading::Text(text)) = (&*item, heading) else { continue };
-        let name = free(&name_of(e, text), &taken);
+    let names: Vec<Option<String>> = items.iter().zip(&headings).map(|(item, h)| match (item, h) {
+        (SelectItem::UnnamedExpr(e), Heading::Text(text)) if !(within && kept_name(e)) => Some(name_of(e, text.clone())),
+        _ => None,
+    }).collect();
+    for ((item, heading), name) in items.iter_mut().zip(headings).zip(&names) {
+        let (SelectItem::UnnamedExpr(e), Heading::Text(text), Some(name)) = (&*item, heading, name) else { continue };
+        let two = within && (taken.contains(name) || names.iter().flatten().filter(|n| *n == name).count() > 1);
+        let name = free(if two { &text } else { name }, &taken);
         taken.insert(name.clone());
         if name == "count(*)" {
             continue; // (the plan's own name for it)
@@ -293,6 +481,12 @@ fn named(items: &mut [SelectItem]) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Whether the planner names `e` as Postgres does, so that a query about it may say the name at every door: a subquery by its column,
+/// `generate_series(1, 3)` by its function.
+fn kept_name(e: &Expr) -> bool {
+    crate::sort_names::named_within(e).is_some() || matches!(crate::sort_names::bare_key(e), Expr::Function(f) if called(f, "generate_series"))
 }
 
 /// Is `e` an `unnest`: of a struct, more columns than one.
@@ -413,10 +607,48 @@ mod tests {
         }
     }
 
+    /// The columns a query around may call by a name are named, and one that a key calls by its function.
+    #[test]
+    fn a_subquerys_columns_and_a_keys_have_their_names() {
+        let cases = [
+            ("SELECT * FROM (SELECT max(b), a + 1, a, 2 AS c FROM t) q", "SELECT * FROM (SELECT max(b) AS \"max(b)\", a + 1 AS \"a + 1\", a, 2 AS c FROM t) q"),
+            ("WITH q AS (SELECT upper('a') UNION ALL SELECT 'b') SELECT * FROM q", "WITH q AS (SELECT upper('a') AS \"upper('a')\" UNION ALL SELECT 'b') SELECT * FROM q"),
+            ("SELECT * FROM t JOIN LATERAL ((SELECT 1, 1)) q ON true", "SELECT * FROM t JOIN LATERAL ((SELECT 1 AS \"1\", 1 AS \"1_1\")) q ON true"),
+            ("DELETE FROM t USING (SELECT min(b) FROM u) q", "DELETE FROM t USING (SELECT min(b) AS \"min(b)\" FROM u) q"),
+            // (a list of names of its own, a subquery that is no table, a star, a pipe)
+            ("SELECT * FROM (SELECT max(b) FROM t) q(m), (SELECT * FROM t) r", ""),
+            ("SELECT a FROM t WHERE a = (SELECT max(b) FROM t) AND EXISTS (SELECT max(b) FROM t)", ""),
+            ("SELECT count(*) FROM (SELECT a, count(*) FROM t GROUP BY a) q", ""), // (the plan's own name for it)
+            ("SELECT * FROM (SELECT generate_series(1, 2), (SELECT g.v AS m FROM g) FROM t) q", ""), // (so are these)
+            // (a key that says a function)
+            ("SELECT a, count(*) FROM t GROUP BY a ORDER BY a, count DESC", "SELECT a, count(*) AS \"count\" FROM t GROUP BY a ORDER BY a, count DESC"),
+            ("SELECT date_trunc('day', d), sum(b) FROM t GROUP BY date_trunc", "SELECT date_trunc('day', d) AS \"date_trunc\", sum(b) FROM t GROUP BY date_trunc"),
+            ("SELECT DISTINCT ON (lower) lower(a)::text, b FROM t", "SELECT DISTINCT ON (lower) lower(a)::text AS \"lower\", b FROM t"),
+            ("SELECT max(a) FROM t UNION SELECT 1 ORDER BY max", "SELECT max(a) AS \"max\" FROM t UNION SELECT 1 ORDER BY max"),
+            // (two of the name, a column of it, a star that may have one, a key of more than the name)
+            ("SELECT sum(a), sum(b) FROM t ORDER BY sum", ""),
+            ("SELECT length(a), length FROM t ORDER BY length", ""),
+            ("SELECT *, length(a) FROM t ORDER BY length", ""),
+            ("SELECT length(a) FROM t ORDER BY length + 1", ""),
+        ];
+        for (sql, want) in cases {
+            let mut stmts = crate::parsed::pondra(sql).unwrap();
+            let was = crate::text::print(&stmts[0]);
+            assert_eq!(within(&mut stmts[0]), !want.is_empty(), "{sql}");
+            let printed = |sql: &str| crate::text::print(&crate::parsed::pondra(sql).unwrap()[0]);
+            assert_eq!(crate::text::print(&stmts[0]), if want.is_empty() { was } else { printed(want) }, "{sql}");
+            assert!(want.is_empty() || wanted(sql), "no look for {sql}");
+        }
+        for sql in ["SELECT a, sum(b) FROM t WHERE a IN (SELECT a FROM u) GROUP BY a ORDER BY a DESC, b", "SELECT a FROM t ORDER BY sum(b), a", "SELECT row_number() OVER (PARTITION BY a ORDER BY b) FROM t"] {
+            assert!(!wanted(sql), "{sql}");
+        }
+    }
+
     /// A view asked again is the one there is, whichever door or build named its columns.
     #[cfg(feature = "lake")]
     #[test]
     fn two_queries_that_differ_in_made_names_alone_are_the_same() {
+        assert!(same("SELECT q.a FROM (SELECT a, max(b) FROM t) AS q", "SELECT q.a FROM (SELECT a, max(b) AS \"max\" FROM t) AS q"));
         let old = "SELECT k, sum(v), 1 + 1, 1 + 1 FROM t GROUP BY k";
         let here = "SELECT k, sum(v) AS \"sum(v)\", 1 + 1 AS \"1 + 1\", 1 + 1 AS \"1 + 1_1\" FROM t GROUP BY k";
         let postgres = "SELECT k, sum(v) AS \"sum\", 1 + 1 AS \"?column?\", 1 + 1 AS \"?column?_1\" FROM t GROUP BY k";

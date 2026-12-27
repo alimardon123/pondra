@@ -421,6 +421,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    be combined. The function that combines a column is the one a query's GROUP BY has for its type (`sql_order::extreme_of`: no analyzer sees this plan). `a_view_that_groups_combines_only_the_keys_that_came_since`, `a_range_meets_the_ranges_it_meets`.
 615. **A key found by its hash is compared itself before anything is said of its row** (`row_keys`, ADR-149): 64 bits are not the key. The columns compared are the key's own types, none whose equal values have different bytes
    (`row_keys::tells_apart`: no float, no jsonb, no interval). `a_row_is_found_by_its_whole_key`, `a_hash_is_no_key`, `a_key_of_any_kind_is_read_as_a_number_is`.
+644. **A lookup in steps is the one SELECT it is** (`serve::steps`, ADR-165): a WITH's steps and a query in FROM go into the statement that reads
+   them only where each is columns of rows that meet a condition, read once, and nothing else is in its text. The names outside are the
+   step's, not its table's: `WITH a AS (SELECT id AS v, v AS id FROM kv) SELECT v FROM a` is the id. The answer's columns are headed as before,
+   and what isn't sure is planned, for a reader of only some of the table's columns or rows too (`Asked::steps`).
+   `steps_are_written_into_one_select`, `a_lookup_in_steps_answers_as_its_plan_does`,
+   `tests/forms/lookups_in_steps.slt`.
 639. **A statement reads every table as of the one moment it was planned** (`query::stands`): the entry of its `$deleted`, where its log starts and
    where it ends are found as it is planned and go with the plan (`Pruned`, a slice's `Stood`), and a scan looks up nothing by the table's name. By then the
    name may be another table's (CREATE OR REPLACE, or DROP and CREATE), whose `$deleted` holds none of the old rows and whose log starts later. The end of the

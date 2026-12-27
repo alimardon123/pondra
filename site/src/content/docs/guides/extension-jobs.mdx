@@ -1,0 +1,109 @@
+---
+title: Give an extension jobs
+description: An extension that works on a schedule, with a role of its own, and one that builds on another extension.
+---
+
+[Add an extension](/pondra/guides/extensions/) shows how to write functions, build the file and install it. An extension can
+also do work on a schedule, such as syncing a tool, and it can build on what another extension adds.
+
+## Add a job
+
+A job has a name, a schedule and a line on what it does. Its closure answers the SQL to run, in order, or nothing:
+
+```rust
+fn maps() -> Extension {
+    Extension::new("maps", "0.1")
+        .job("sync", "5 minutes", "new places into the lake", || {
+            Ok(vec!["INSERT INTO places SELECT * FROM incoming".to_string()])
+        })
+}
+
+pondra_extension::export_all!(maps);
+```
+
+The schedule is written as a [task's](/pondra/guides/tasks/) is: `5 minutes`, or `cron 0 2 * * * UTC`.
+
+## Install it, and grant what it needs
+
+`INSTALL` makes each job a task named `<extension>_<job>`, and one role named as the extension, which every job runs as. The
+role may do nothing until you grant it what the jobs need. A run without a grant fails, and `pondra.runs` says so.
+
+```sql norun
+-- Makes the task maps_sync and the role maps
+INSTALL maps FROM '/path/maps-0.1.wasm';
+
+-- What the job reads and writes
+GRANT SELECT ON incoming TO maps;
+GRANT INSERT ON places TO maps;
+
+-- The task is listed with the others: maps_sync, every 5 minutes
+SHOW TASKS;
+```
+
+A job's task is run, stopped and started like any other:
+
+```sql norun
+-- Run it now
+EXECUTE TASK maps_sync;
+
+-- Stop it, until RESUME starts it again
+ALTER TASK maps_sync SUSPEND;
+ALTER TASK maps_sync RESUME;
+```
+
+## Answer the same SQL twice
+
+If a run fails, or its node is lost, the job is asked again, and each statement that already landed is passed over. So a
+job should work out what to do from the lake, and answer the same SQL while nothing changed. Write `now()` in the SQL, not a
+time that the job worked out: that text differs at each try, so its rows would land twice.
+
+A job can read the lake as it decides, with the read-only queries that
+[a statement has](/pondra/guides/extension-formats/#query-the-lake-from-a-statement).
+
+## Build on another extension
+
+An extension that uses another's functions or objects names it, with a range of its versions:
+
+```rust
+Extension::new("tiles", "0.1")
+    .requires("geo", ">=1.2, <2")
+```
+
+`INSTALL` never installs another extension for you, since each one's hosts, secrets and files are yours to grant. Install
+the one it needs first:
+
+```sql norun
+-- geo first, then tiles, which requires geo >=1.2, <2
+INSTALL geo FROM '/path/geo-1.4.wasm';
+INSTALL tiles FROM '/path/tiles-0.1.wasm';
+
+-- What each installed extension requires
+SELECT name, version, requires
+FROM extensions()
+WHERE NOT built_in;
+
+-- Takes tiles too, and the objects of both
+UNINSTALL geo CASCADE;
+```
+
+| Range | What it takes |
+|---|---|
+| `>=1.2, <2` | comparators (`>=`, `>`, `<=`, `<`, `=`), separated by commas |
+| `1.2` | the same as `>=1.2, <2` |
+| `0.3` | the same as `>=0.3, <0.4` |
+| nothing | any version |
+
+What an extension requires is there for as long as it is. Without `CASCADE`, `UNINSTALL geo` is refused while `tiles` is
+installed, and so is a new version of `geo` that `tiles` doesn't fit.
+
+## Good to know
+
+- Upgrade every node before you install an extension with jobs.
+- `UNINSTALL` removes the tasks and the role of the extension's jobs.
+- A job runs as its role, never as the person who installed the extension.
+
+## Related
+
+- [Add an extension](/pondra/guides/extensions/): functions, the build, and what an extension may reach.
+- [Run a task on a schedule](/pondra/guides/tasks/): what a task is, its runs and its history.
+- [INSTALL](/pondra/sql/install/): the statement, its grants and what it answers.
