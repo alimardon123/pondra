@@ -187,3 +187,11 @@ SELECT i, n FROM docs MATCH_RECOGNIZE (ORDER BY i MEASURES LAST(A.doc->'n') AS n
 
 statement ok
 DROP TABLE docs
+
+# A pattern that any text matches answers NULL for a NULL, as any other pattern does.
+query TTTTT rowsort
+SELECT s, s ~ '.*', s !~ '.*', NOT (s ~* '.*'), s ~ '' FROM (VALUES ('ab'), (''), (NULL)) v(s)
+----
+(empty) true false false true
+NULL NULL NULL NULL NULL
+ab true false false true

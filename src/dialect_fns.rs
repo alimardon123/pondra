@@ -859,6 +859,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     crate::duck_dates::register(ctx);
     crate::duck_structs::register(ctx);
     ctx.register_udf(duck::bit_not()); // pondra_bit_not(x): Postgres's and DuckDB's `~x` (`friendly`)
+    ctx.register_udf(bit_xor()); // pondra_bit_xor(a, b): Postgres's `a # b` (`engine::NullConcat`)
     ctx.register_udf(duck::like_pattern()); // pondra_like_pattern(p, esc): a column's LIKE pattern with its ESCAPE (`friendly`)
     crate::duck_math::register(ctx);
     crate::date_bins::register(ctx); // date_bin of any year, in microseconds (`date_bins.rs`)
@@ -880,17 +881,20 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     crate::duck_list_aggs::register(ctx); // list_median(l), list_var_pop(l)…: each list aggregate, the session's own, one answer per row
 }
 
+pub(crate) use duck::bit_xor;
+
 /// DuckDB's functions that its arguments' types decide (`len`, a list's or a string's; `epoch_ms`, both ways), or that DataFusion hasn't:
 /// `string_split`, `string_split_regex` and Postgres's `regexp_split_to_array` (`split`), and the aggregates `product`, `histogram`, `skewness`, `kurtosis`,
 /// `kurtosis_pop` and `entropy`.
 mod duck {
     use datafusion::arrow::compute::kernels::length::length;
     use datafusion::functions::unicode::character_length;
-    use datafusion::arrow::array::{make_comparator, new_empty_array, Array, ArrayRef, AsArray, Int64Array, ListBuilder, MapArray, StringBuilder, StructArray, UInt64Array};
+    use datafusion::arrow::array::{make_comparator, new_empty_array, new_null_array, Array, ArrayRef, AsArray, Int64Array, ListBuilder, MapArray, StringBuilder, StructArray, UInt64Array};
     use datafusion::arrow::compute::{cast, SortOptions};
     use datafusion::arrow::buffer::OffsetBuffer;
     use datafusion::arrow::datatypes::UInt64Type;
-    use datafusion::logical_expr::ReturnFieldArgs;
+    use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
+    use datafusion::logical_expr::{Operator, ReturnFieldArgs};
     use std::collections::HashMap;
     use datafusion::arrow::array::IntervalMonthDayNanoArray;
     use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float32Type, Float64Type, Int64Type, IntervalMonthDayNano, IntervalUnit, TimeUnit, TimestampMicrosecondType};
@@ -939,6 +943,7 @@ mod duck {
     }
 
     pub(super) fn bit_not() -> ScalarUDF { ScalarUDF::new_from_impl(BitNot(Signature::any(1, Volatility::Immutable))) }
+    pub fn bit_xor() -> ScalarUDF { ScalarUDF::new_from_impl(BitXor(Signature::user_defined(Volatility::Immutable))) }
 
     pub(super) fn like_pattern() -> ScalarUDF { ScalarUDF::new_from_impl(LikePattern(Signature::any(2, Volatility::Immutable))) }
 
@@ -1724,6 +1729,37 @@ mod duck {
                     _ => Arc::new(Int64Array::new_null(a.len())), // (a NULL)
                 };
                 Ok(out)
+            })
+        }
+    }
+
+    /// `pondra_bit_xor(a, b)`: `a # b` (`xor(a, b)`, Spark's `a ^ b`), in the type DataFusion's own operator takes the two to.
+    /// That operator isn't used: DataFusion writes `a ^ 3 ^ a` as 3 and `a ^ a` as 0, where a NULL is NULL.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct BitXor(Signature);
+
+    impl ScalarUDFImpl for BitXor {
+        fn name(&self) -> &str { "pondra_bit_xor" }
+        fn signature(&self) -> &Signature { &self.0 }
+        fn coerce_types(&self, args: &[DataType]) -> Result<Vec<DataType>> {
+            let [a, b] = args else { return plan_err!("# takes two values") };
+            let (a, b) = BinaryTypeCoercer::new(a, &Operator::BitwiseXor, b).get_input_types()?;
+            Ok(vec![a, b])
+        }
+        fn return_type(&self, args: &[DataType]) -> Result<DataType> { Ok(args[0].clone()) }
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            columnar::answered(args, |args| {
+                use datafusion::arrow::array::downcast_integer;
+                use datafusion::arrow::compute::kernels::bitwise::bitwise_xor;
+                let [a, b] = &args.args[..] else { return exec_err!("# takes two values") };
+                let (a, b) = (a.to_array(args.number_rows)?, b.to_array(args.number_rows)?);
+                macro_rules! xor {
+                    ($t:ty) => { Arc::new(bitwise_xor(a.as_primitive::<$t>(), b.as_primitive::<$t>())?) as ArrayRef }
+                }
+                Ok(downcast_integer! {
+                    a.data_type() => (xor),
+                    t => new_null_array(t, a.len()), // (two NULLs)
+                })
             })
         }
     }

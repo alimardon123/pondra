@@ -246,3 +246,16 @@ query I
 SELECT y FROM mixed_table
 ----
 4
+
+# A NULL's XOR is NULL, though it is there twice; `~x` after BETWEEN.
+query IIII
+SELECT x # 3 # x, x # x, xor(xor(x, 4), x), CASE WHEN x BETWEEN ~x AND 1 THEN 1 ELSE 0 END FROM bits ORDER BY x NULLS LAST
+----
+3 0 4 1
+3 0 4 0
+NULL NULL NULL 0
+
+query I
+SELECT count(*) FROM bits WHERE (x # 3 # x) = 3
+----
+2

@@ -92,10 +92,14 @@ fn translated_literal(e: &Expr) -> Option<Expr> {
 }
 
 /// The pattern of an operator in the crate's syntax: translated, and `(?s)` in front where it has a `.` (Postgres's `.`
-/// matches a newline). None when there is nothing to change, and for `.*` alone, which DataFusion reads as "is not NULL".
+/// matches a newline). None when there is nothing to change. `.*` alone, which any text matches, is the empty pattern, as any
+/// text matches that: DataFusion reads `s ~ '.*'` as "s is not NULL", so a NULL answered false.
 fn operator_pattern(p: &str) -> Option<String> {
+    if p == ".*" {
+        return Some(String::new());
+    }
     let t = pg_patterns::translated(p);
-    let dot = p != ".*" && !p.starts_with("(?s)") && pg_patterns::has_dot(p);
+    let dot = !p.starts_with("(?s)") && pg_patterns::has_dot(p);
     if t.is_none() && !dot {
         return None;
     }
