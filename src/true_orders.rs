@@ -15,9 +15,10 @@
 //! A UNION ALL says only what is so, and the rule that places the sorts takes it for more (12-27). Where each branch writes a
 //! label of its own (`SELECT 'east' AS r, x FROM a UNION ALL SELECT 'west', x FROM b`), `r` is one value in each partition
 //! and not in all. `ORDER BY r, x LIMIT 5` had each partition sorted by `x` alone, and a top-N's partitions share one bound:
-//! the least `x` of the west cut off all rows of the east. So while the sorts are placed (`Placed`), and no longer, such a
-//! union says nothing of its labels. (That a merge of partitions is in no order but the one it merges by is mended in the
-//! copy of DataFusion itself, whose rule makes the merges as it places the sorts.)
+//! the least `x` of the west cut off all rows of the east. So while the sorts of a query that takes the first rows of
+//! something are placed (`Placed`), and no longer, such a union says nothing of its labels. (That a merge of partitions is
+//! in no order but the one it merges by is mended in the copy of DataFusion itself, whose rule makes the merges as it
+//! places the sorts.)
 //!
 //! The other way round, DataFusion's rules can lose sight of an order that is there, and then left a plan without a sort
 //! it needs: over `SELECT s AS a, s AS b FROM p UNION ALL SELECT x, y FROM u ORDER BY b, a` the first branch is sorted by
@@ -223,7 +224,8 @@ impl PhysicalOptimizerRule for Placed {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         let asks = |p: &Arc<dyn ExecutionPlan>| !p.is::<OutputRequirementExec>() && p.required_input_ordering().iter().any(Option::is_some);
         let sorts = any_exec(&plan, &mut |p| Join::of(p).is_some()) && any_exec(&plan, &mut |p| asks(p));
-        let labels = any_exec(&plan, &mut |p| labelled(p)) && any_exec(&plan, &mut |p| p.is::<SortExec>() || asks(p));
+        // (a sort of all rows does without the label: only a top-N's partitions share a bound, which a LIMIT over a window's sort makes it later)
+        let labels = any_exec(&plan, &mut |p| labelled(p)) && any_exec(&plan, &mut |p| p.fetch().is_some() || asks(p));
         if !sorts && !labels && !TrueOrders.looks(&plan, config) {
             return crate::cut_first::placed(self.0.as_ref(), plan, config);
         }
