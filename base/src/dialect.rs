@@ -16,7 +16,7 @@ use datafusion::sql::sqlparser::ast::{Expr, ObjectName, Statement};
 use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect, PostgreSqlDialect, Precedence};
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
-use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
 use std::cell::RefCell;
 
 /// The fallback dialect: this build's hooks, and the ones that read something in the text parsed with it.
@@ -100,6 +100,9 @@ impl<'p, 'd> Rest<'p, 'd> {
             None => &Token::EOF,
         }
     }
+
+    /// Where the token at `i` ends in the text, the last one's past the end: a refusal's place (its print is ` at Line: 1, Column: 8`).
+    pub fn ends_at(&self, i: usize) -> Location { self.solid.get(i).or(self.solid.last()).map_or_else(Location::empty, |&at| self.p.token_at(at).span.end) }
 
     /// Whether the token at `i` is the keyword `kw`, unquoted.
     pub fn is(&self, i: usize, kw: Keyword) -> bool { matches!(self.token(i), Token::Word(w) if w.quote_style.is_none() && w.keyword == kw) }
@@ -530,7 +533,7 @@ fn names_alone(r: &Rest, open: usize) -> Result<Vec<Splice>, ParserError> {
         }
     }
     if let Some(twice) = names.iter().enumerate().find_map(|(i, n)| names[..i].contains(n).then_some(n)) {
-        return Err(ParserError::ParserError(format!("column \"{twice}\" specified more than once")));
+        return Err(ParserError::ParserError(format!("column \"{twice}\" specified more than once{}", r.ends_at(close))));
     }
     let list = vec![Piece::Text("WITH __named".into()), Piece::Same(open, close + 1), Piece::Text("AS (".into())];
     let end = vec![Piece::Text(") SELECT * FROM __named".into())];
