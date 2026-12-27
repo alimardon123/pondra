@@ -7,7 +7,6 @@
 //! A space stands between the date and the time, and a fraction has only the digits it needs. A year past 9999 is written whole
 //! (`12000-01-02`; Arrow's `+12000-01-02` is no date to Postgres), and one before 1 by its number before Christ (`0044-03-15 BC`).
 //! Spark's casts have Java's years (`sparks`).
-use crate::stamp_text::civil;
 use chrono::{Offset, TimeZone};
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, StringArray};
@@ -17,6 +16,7 @@ use datafusion::arrow::datatypes::{
     DataType, Date32Type, Int64Type, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
 };
 use datafusion::common::Result;
+use pondra_base::calendar::civil;
 
 /// The seconds of a day.
 const DAY: i64 = 86_400;
