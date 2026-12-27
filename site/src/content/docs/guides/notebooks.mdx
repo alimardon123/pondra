@@ -1,43 +1,37 @@
 ---
-title: Notebooks
-description: Use Pondra in Jupyter with a node of your own, SQL cells, frames that display as tables, and pandas and Polars on either side.
+title: Use notebooks
+description: Work in Jupyter or the console, with SQL and Python cells. Start a lake from a cell, and run a notebook as a job.
 ---
 
-In a notebook, Pondra is the [Python client](/pondra/guides/dataframes/): a lake on your laptop or a
-node somewhere else, and frames that display as tables. There is nothing to configure.
-`pip install pondra` brings the client and the `pondra` binary, and `pip install jupyterlab` brings
-the notebook if you don't have one. SQL cells (`%%sql`), and the Python and SQL that meet in them, are
-on [SQL and Python together](/pondra/guides/sql-and-python/).
+In a notebook, Pondra is its [Python client](/pondra/guides/dataframes/). A cell starts a node on a
+lake in a folder, or connects to a node somewhere else, and a frame shows its rows as a table. There is
+nothing to configure. `pip install pondra` brings the client and the `pondra` program, and
+`pip install jupyterlab` brings the notebook if you don't have one.
 
-You don't need Jupyter to try this. Every node serves [a console](/pondra/start/console/) at its
-address, with SQL and Python cells, and it saves what you write as a Jupyter notebook (`.ipynb`) in the
-lake. Download one and Jupyter, VS Code and GitHub open it.
+You don't need Jupyter to try this. Every node serves [a console](/pondra/start/console/) with SQL and
+Python cells. It saves what you write as a Jupyter notebook (`.ipynb`) in the lake, and Jupyter, VS Code
+and GitHub open that file too.
 
-## Start a node from a cell
+**When to use it:** you want to explore a lake, or keep SQL and Python steps together with their answers.
 
-`pondra.connect(folder)` starts a node on a lake in that folder, here, and connects to it. It stops when
-the kernel does or when you call `close()`, and the lake stays. The first cell of most notebooks:
+| You have | Use |
+|---|---|
+| a folder on this machine | [Start a lake from a cell](#start-a-lake-from-a-cell): `pondra.connect("folder")` |
+| a node that is already running | the same cells, with `pondra.connect("http://…", token=…)` |
+| a browser and no Jupyter | [the console's notebooks](/pondra/start/console/): SQL and Python cells, saved in the lake |
+
+## Start a lake from a cell
+
+`pondra.connect(folder)` starts a node on the lake in that folder and connects to it. The node stops when
+the kernel does, or when you call `close()`. The lake stays in its folder. `pondra.connect()` on its own
+uses `./lake`.
 
 ```python
 import pondra
 
 # Start a node on the lake in this folder
 db = pondra.connect("notebook-lake")
-```
 
-`pondra.connect("lake")` on its own uses `./lake`. To use a node that is already running, on a server or in a
-cluster, connect to it instead: `pondra.connect("http://host:8080", token=…)`. Either way the rest of the
-notebook is the same.
-
-[Python functions and procedures](/pondra/guides/functions-and-procedures/) written in a notebook run
-with the notebook's own Python only through `pondra.connect("lake")`, which starts the node with that Python.
-A node you `connect()` to runs them with the Python it was started with (`--python`). Without one, it
-refuses them.
-
-Make some data. Put a frame in the last line of a cell and the notebook shows its first rows as a
-table. Nothing runs until then, so a frame is cheap to build up:
-
-```python
 # One row per order line
 db.sql("""
 CREATE TABLE orders (
@@ -49,6 +43,7 @@ CREATE TABLE orders (
 )
 """)
 
+# The order lines
 db.sql("""
 INSERT INTO orders VALUES
   (1, 'ann', 'tea', 2, 3.5),
@@ -57,7 +52,7 @@ INSERT INTO orders VALUES
   (4, 'cy', 'coffee', 3, 3.0)
 """)
 
-# Show the orders, sorted by id
+# A frame in the last line shows its first rows as a table
 db.table("orders").sort("id")
 ```
 
@@ -69,10 +64,49 @@ db.table("orders").sort("id")
 3   4   cy  coffee    3    3.0
 ```
 
-## Run a notebook's cells in a script
+Nothing runs until a frame's rows are asked for, so a frame is cheap to build up in a cell.
 
-IPython runs the same cells outside a browser, which is how to keep a notebook's SQL honest in a
-test or a scheduled job. This runs the cells above, magics and all:
+To use a node that is already running, on a server or in a cluster, connect to its address with its token:
+`pondra.connect("http://host:8080", token=…)`. The rest of the notebook is the same either way.
+
+A Python function written in a notebook runs with the notebook's own Python only when the notebook starts
+the node. A node you connect to runs it with the Python it was started with (`--python`). Without one, it
+refuses the function. [Write functions and procedures](/pondra/guides/functions-and-procedures/) has the
+rest.
+
+## Ask SQL from a cell
+
+`%load_ext pondra` adds `%%sql`. A `%%sql` cell runs its SQL on your newest connection and shows the
+answer as a frame. Name the cell with `<<`, as in `%%sql top <<`, to keep that frame in a Python variable
+for the cells after it. `%sql` is the one-line form. The names a SQL cell can read are on
+[SQL and Python together](/pondra/guides/sql-and-python/#sql-cells-in-a-notebook).
+
+The SQL cells share the connection's session. A `SET` or a `DECLARE` in one holds in the cells after it,
+and a `BEGIN` stays open until a cell runs `COMMIT` or `ROLLBACK`.
+
+In the console, a SQL cell has a **Live** switch. When it is on, the answer runs again each time a commit changes what it
+reads. [Live queries](/pondra/guides/live-queries/) do the same from code.
+
+## Draw a chart of an answer
+
+In the console's notebooks, an answer has the views a SQL file's answer has: **Results**, **Chart**,
+**Data profile** and **Plan**. **Chart** draws the rows as bars, lines, areas, points or a pie, by any
+column. The [console](/pondra/start/console/#sql-files) describes the settings.
+
+A notebook keeps the chart's settings and the view you chose. When it is saved, it keeps up to 100 rows
+of each answer, so the chart is drawn again when the notebook opens.
+
+## Run it as a job
+
+A notebook kept in the lake runs as a job on the node, as a SQL or Python file does. In the console, its **Run all ▾** menu has **Run as a
+job** and **Schedule…**. The cells run in order, as one job. The cell tagged `parameters` holds the values
+a run can change. [Run files as jobs](/pondra/guides/workspace/) shows the parameters and the run log,
+and the [console's jobs](/pondra/start/console/#jobs-and-schedules) say how a schedule is made.
+
+### Run the cells in a script
+
+IPython runs the same cells outside a browser, magics and all. Use it to test a notebook's SQL,
+or to run it from a job of your own. This runs four cells in order, the way a notebook does:
 
 ```python
 from IPython.core.interactiveshell import InteractiveShell
@@ -109,12 +143,21 @@ shell.user_ns["top"].rows(), run.result.rows()
  [{'id': 1, 'item': 'TEA!'}, {'id': 2, 'item': 'CAKE!'}, {'id': 3, 'item': 'TEA!'}, {'id': 4, 'item': 'COFFEE!'}])
 ```
 
-The SQL cells share the connection's session: a `SET` or a `DECLARE` in one holds in the cells after it, and a `BEGIN`
-stays open until a cell's `COMMIT` or `ROLLBACK`.
-
-Stop the node when you're done, or let the kernel end:
+Stop the node when you're done, or let the kernel end it:
 
 ```python
 # Stop the node
 db.close()
 ```
+
+## Good to know
+
+- A `%%sql` cell needs a connection first. Without one it stops with `no connection yet: pondra.connect(…) first`.
+- A frame in a cell shows only its first rows. Call `.rows()` or `.to_pandas()` to get all of them.
+
+## Related
+
+- [Use SQL and Python together](/pondra/guides/sql-and-python/): frames, `%%sql` cells and Python inside SQL.
+- [Work with frames](/pondra/guides/dataframes/): the methods a frame has, in Python and JavaScript.
+- [Run files as jobs](/pondra/guides/workspace/): a notebook as a job, with parameters and a log.
+- [The console](/pondra/start/console/): notebooks in the browser, and the views of an answer.
