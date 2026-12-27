@@ -294,3 +294,27 @@ PREPARE lam_a AS PREPARE lam_b AS SELECT 1
 
 statement error 42601
 PREPARE lam_a AS EXPLAIN EXECUTE lam_a
+
+# (a select's own alias reads a column named as another item's lambda's parameter; the GROUP BY says the lambda again)
+statement ok
+CREATE TABLE lam_twice (x INT, l INT[]);
+
+statement ok
+INSERT INTO lam_twice VALUES (10, [1, 2]), (10, [1, 2]), (3, [5]);
+
+query ITI
+SELECT x AS b, list_transform(l, x -> x + 1)::text AS m, count(*) FROM lam_twice WHERE b = 10 GROUP BY x, list_transform(l, x -> x + 1)
+----
+10 [2, 3] 2
+
+# (JSON's arrow in a user's function named as one of the lists' is no lambda)
+statement ok
+CREATE FUNCTION lam_beside(a, b) AS concat(a, b);
+
+statement ok
+CREATE FUNCTION lam_arrow(doc, k) AS lam_beside('v', doc -> k);
+
+query T
+SELECT lam_arrow('{"a": 5}'::json, 'a')
+----
+v5

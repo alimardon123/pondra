@@ -2640,9 +2640,11 @@ pub(crate) fn names_read(node: &impl Visit, names: &mut HashSet<String>) {
     });
 }
 
-/// `node` with a name of its own for each lambda's parameter that `taken` holds (`x_1`), so an expression that reads those names is
-/// put in the lambda's body and still means what it meant outside: `x -> x + b` with a column `x` for `b` is `x_1 -> x_1 + x`.
-pub(crate) fn lambdas_apart(node: &mut impl VisitMut, taken: &HashSet<String>) {
+/// `node` with a name of its own for a lambda's parameter (`x_1`) before the names in `given` are put as their values, which read the
+/// names in `read`: the values go in the lambda's body and still mean what they meant outside, so `x -> x + b` with a column `x`
+/// for `b` is `x_1 -> x_1 + x`. A lambda that reads none of `given` keeps its text, which a GROUP BY may say again. One whose parameter
+/// is itself in `given` is told apart where `all`: what puts the values there doesn't see that the lambda hides it.
+pub(crate) fn lambdas_apart(node: &mut impl VisitMut, given: &HashSet<String>, read: &HashSet<String>, all: bool) {
     // (from the inside out: once the lambdas in a lambda have names of their own, each `x` left in it is its own)
     let _ = crate::walk::visit_expressions_mut(node, |e| {
         let Expr::Function(f) = e else { return ControlFlow::<()>::Continue(()) };
@@ -2652,17 +2654,20 @@ pub(crate) fn lambdas_apart(node: &mut impl VisitMut, taken: &HashSet<String>) {
         for (k, a) in l.args.iter_mut().enumerate().filter(|_| takes || may) {
             let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = a else { continue };
             let Some(Expr::Lambda(l)) = lambda(x).or_else(|| matches!(x, Expr::Lambda(_)).then(|| x.clone())) else { continue };
-            let (mut params, mut read) = (lambda_params(&l), HashSet::new());
-            names_read(&*l.body, &mut read);
-            // (an arrow may be JSON's in a function of the user's, and in a call's first argument, which a dot call's lambda is)
-            if !(k > 0 && (takes || !read.is_empty()) || params.iter().any(|p| read.contains(p))) {
+            let (mut params, mut body) = (lambda_params(&l), HashSet::new());
+            names_read(&*l.body, &mut body);
+            // (an arrow may be JSON's in a function of the user's, `apply('v', doc -> k)`, and in a call's first argument, which a dot
+            // call's lambda is)
+            let own = params.iter().any(|p| body.contains(p));
+            if !own && (k == 0 || !takes && params.iter().any(|p| given.contains(p))) {
                 continue;
             }
-            params.retain(|p| taken.contains(p));
+            let reads_one = body.iter().any(|n| given.contains(n) && !params.contains(n));
+            params.retain(|p| reads_one && read.contains(p) || all && given.contains(p));
             if params.is_empty() {
                 continue;
             }
-            let mut used = taken.clone();
+            let mut used: HashSet<String> = given.union(read).cloned().collect();
             names_read(&*x, &mut used);
             let own: HashMap<String, String> = params.into_iter().filter_map(|p| {
                 let name = (1..).map(|n| format!("{p}_{n}")).find(|n| !used.contains(n))?;
@@ -5779,9 +5784,9 @@ fn with_aliases(s: &mut Select, cols: &[Column]) -> Result<()> {
 /// Each name of an alias in `named` read in an expression of the select's own (`lateral`, `with_aliases`) as the
 /// alias's expression.
 fn put(named: &HashMap<String, Expr>, e: &mut Expr) {
-    let mut names = HashSet::new();
-    named.values().for_each(|x| names_read(x, &mut names));
-    lambdas_apart(e, &names);
+    let (given, mut read) = (named.keys().map(|k| k.to_lowercase()).collect(), HashSet::new());
+    named.values().for_each(|x| names_read(x, &mut read));
+    lambdas_apart(e, &given, &read, false);
     read_as(e, &|i| meant(named, i).map(|(_, x)| Expr::Nested(Box::new(x.clone()))));
 }
 
