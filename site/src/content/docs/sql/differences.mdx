@@ -287,6 +287,26 @@ SELECT CAST(INTERVAL '-1 day' AS VARCHAR) AS text,
 
 Pondra follows DuckDB for the sum, since Postgres refuses it.
 
+## A date and an interval
+
+A DATE moved by an interval of whole days, months or years stays a DATE in Pondra. Postgres and DuckDB both make it a TIMESTAMP at midnight. With hours in the interval, or an interval from a column, it is a TIMESTAMP here too.
+
+```sql
+-- A date moved by a month is a date; moved by an hour, a moment
+SELECT DATE '2024-01-31' + INTERVAL '1 month' AS a_month_on,
+  DATE '2024-01-31' + INTERVAL '1 hour' AS an_hour_on;
+```
+
+```text
++------------+---------------------+
+| a_month_on | an_hour_on          |
++------------+---------------------+
+| 2024-02-29 | 2024-01-31 01:00:00 |
++------------+---------------------+
+```
+
+The two compare as equal, so a filter or a join on a day finds the same rows either way. Cast it with `::TIMESTAMP` where a program needs the type.
+
 ## NULLs in sorts
 
 A `NULL` sorts above every value. So `DESC` puts it first, and `ASC` puts it last.
