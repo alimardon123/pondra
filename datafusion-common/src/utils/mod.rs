@@ -1388,14 +1388,14 @@ fn any_of<T: Copy>(values: &[T], of: impl Fn(T) -> bool) -> bool {
 }
 
 /// What an operation gave, or a file holds, with every NaN as the one `NAN` of its type; an array
-/// of anything but `Float32` or `Float64` as it is.
+/// of anything but floats as it is.
 ///
 /// An invalid operation (`∞ - ∞`, `0 × ∞`, the root of -1) gives a NaN whose sign bit is set on
 /// x86, and so do files of what pandas divided by zero. Arrow's comparisons order that one before
 /// every number, where SQL's NaN is greater than all of them and equal to itself. They needn't
 /// look for it where no value begins as one.
 pub fn one_nan(array: ArrayRef) -> ArrayRef {
-    use arrow::datatypes::{Float32Type, Float64Type};
+    use arrow::datatypes::{Float16Type, Float32Type, Float64Type};
     fn one<T: ArrowPrimitiveType>(array: ArrayRef) -> ArrayRef
     where
         T::Native: OneFloat,
@@ -1413,6 +1413,7 @@ pub fn one_nan(array: ArrayRef) -> ArrayRef {
         }
     }
     match array.data_type() {
+        DataType::Float16 => one::<Float16Type>(array),
         DataType::Float32 => one::<Float32Type>(array),
         DataType::Float64 => one::<Float64Type>(array),
         _ => array,
@@ -1422,6 +1423,9 @@ pub fn one_nan(array: ArrayRef) -> ArrayRef {
 /// [`one_nan`] of a scalar value.
 pub fn one_nan_scalar(scalar: ScalarValue) -> ScalarValue {
     match scalar {
+        ScalarValue::Float16(Some(v)) if v.is_nan() => {
+            ScalarValue::Float16(Some(half::f16::NAN))
+        }
         ScalarValue::Float32(Some(v)) if v.is_nan() => {
             ScalarValue::Float32(Some(f32::NAN))
         }

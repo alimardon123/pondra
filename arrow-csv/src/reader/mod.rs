@@ -875,12 +875,16 @@ fn parse(
                 DataType::Float16 => {
                     build_primitive_array::<Float16Type>(line_number, rows, i, null_regex)
                 }
+                // (`-nan` is the one NaN there is, as SQL has it: greater than every number)
                 DataType::Float32 => {
-                    build_primitive_array::<Float32Type>(line_number, rows, i, null_regex)
+                    build_array::<Float32Type>(line_number, rows, i, null_regex, |s| {
+                        Float32Type::parse(s).map(|v| if v.is_nan() { f32::NAN } else { v })
+                    })
                 }
                 DataType::Float64 => {
                     build_array::<Float64Type>(line_number, rows, i, null_regex, |s| {
-                        values::float(s.as_bytes()).or_else(|| Float64Type::parse(s))
+                        let other = || Float64Type::parse(s).map(|v| if v.is_nan() { f64::NAN } else { v });
+                        values::float(s.as_bytes()).or_else(other)
                     })
                 }
                 DataType::Date32 => {
@@ -3157,6 +3161,23 @@ mod tests {
         assert!(!c2.is_null(2));
         assert_eq!(c2.value(1), "something_cannot_be_inlined");
         assert_eq!(c2.value(2), "bar");
+    }
+
+    #[test]
+    fn a_nan_is_the_one_nan() {
+        let fields = [("a", DataType::Float64), ("b", DataType::Float32)];
+        let fields = fields.map(|(name, of)| Field::new(name, of, true));
+        let schema = Arc::new(Schema::new(fields.to_vec()));
+        let mut read = ReaderBuilder::new(schema)
+            .build(Cursor::new("-nan,-NaN\nNaN,nan\n-1.5,-inf\n"))
+            .unwrap();
+        let rows = read.next().unwrap().unwrap();
+        let a = rows.column(0).as_primitive::<Float64Type>().values();
+        assert!(a[..2].iter().all(|v| v.to_bits() == f64::NAN.to_bits()));
+        assert_eq!(a[2], -1.5);
+        let b = rows.column(1).as_primitive::<Float32Type>().values();
+        assert!(b[..2].iter().all(|v| v.to_bits() == f32::NAN.to_bits()));
+        assert_eq!(b[2], f32::NEG_INFINITY);
     }
 
     #[test]
