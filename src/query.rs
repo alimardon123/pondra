@@ -852,7 +852,8 @@ pub(crate) async fn rows_by_id(lake: &Lake, name: &str, ids: Vec<i64>, at: u64, 
     let keys = [table_key(name), table_key(&crate::sys::deleted(name))]; // (both of one commit)
     let got = lake.cat.get_many(&keys).await?.found;
     let entry = |i: usize| got[i].as_ref().map(|raw| lake.cat.parsed(&keys[i], raw)).transpose();
-    let meta = crate::sys::with_sys(&entry(0)?.with_context(|| format!("no table {name}"))?);
+    let meta = entry(0)?.with_context(|| format!("no table {name}"))?;
+    let meta = crate::sys::with_sys(&meta);
     let within = col(ROW_ID).in_list(ids.into_iter().map(lit).collect(), false);
     let files = crate::manifest::pruned(lake, &meta, None, &[within.clone()], &meta.schema()?).await?;
     let meta = { let mut entry = meta; entry.files = files; entry.sealed = None; entry };
