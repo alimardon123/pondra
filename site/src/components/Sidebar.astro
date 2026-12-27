@@ -8,7 +8,8 @@ import SidebarSublist from '@astrojs/starlight/components/SidebarSublist.astro';
 import Tabs from './Tabs.astro';
 import icons from '../icons.json';
 const groups = Astro.locals.starlightRoute.sidebar.filter((e) => e.type === 'group');
-const holds = (g: (typeof groups)[number]) => g.entries.some((e) => e.type === 'link' && e.isCurrent);
+type Entry = (typeof Astro.locals.starlightRoute.sidebar)[number];
+const holds = (e: Entry): boolean => (e.type === 'link' ? e.isCurrent : e.entries.some(holds));
 ---
 
 <div class="md:sl-hidden sidebar-tabs"><Tabs /></div>
