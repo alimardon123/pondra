@@ -446,7 +446,11 @@ fn form_word(p: &mut Parser) -> Option<Result<Expr, ParserError>> {
         return None;
     }
     let word = w.keyword;
-    let name = Ident { value: w.value.to_ascii_lowercase(), quote_style: Some('"'), span: at.span };
+    // (behind a dot, `t.interval`, as generic reads the name there)
+    let name = match behind_a_dot(p) {
+        true => w.to_ident(at.span),
+        false => Ident { value: w.value.to_ascii_lowercase(), quote_style: Some('"'), span: at.span },
+    };
     let mut form = false;
     // (looked at past the word, and the parser put back: `maybe_parse` does so after an error)
     let _ = p.maybe_parse(|p| -> Result<(), ParserError> {
@@ -498,6 +502,9 @@ fn is_interval(p: &mut Parser) -> bool {
     p.next_token_is_temporal_unit()
 }
 
+/// Whether a dot is the last token before `p`'s place.
+fn behind_a_dot(p: &Parser) -> bool { (0..p.index()).rev().map(|i| &p.token_at(i).token).find(|t| !matches!(t, Token::Whitespace(_))) == Some(&Token::Period) }
+
 /// A call behind a dot of a function that sqlparser reads in a grammar of its own (`trim(BOTH …)`): DuckDB's `s.trim()` and
 /// `s.substr(1, 2)`, whose first argument is what stands before the dot, read as any function's call is. GenericDialect
 /// refused the first, and took the second's arguments for a text and a place in it.
@@ -509,8 +516,7 @@ fn dot_call(p: &mut Parser) -> Option<Result<Expr, ParserError>> {
         return None;
     }
     let name = w.to_ident(name.span);
-    let before = (0..p.index()).rev().map(|i| &p.token_at(i).token).find(|t| !matches!(t, Token::Whitespace(_)));
-    if before != Some(&Token::Period) {
+    if !behind_a_dot(p) {
         return None;
     }
     p.next_token();
@@ -1066,6 +1072,7 @@ mod tests {
             ("SELECT a.x FROM a JOIN b ON a.x = interval JOIN day ON true", r#"SELECT a.x FROM a JOIN b ON a.x = "interval" JOIN day ON true"#),
             ("SELECT interval['a'], struct.a FROM t", r#"SELECT "interval"['a'], "struct".a FROM t"#),
             ("SELECT interval /* the step */ , 1", r#"SELECT "interval", 1"#),
+            ("SELECT t.Interval - 1, t.exists = 'a' FROM t", "SELECT t.Interval - 1, t.exists = 'a' FROM t"),
         ] {
             assert_eq!(both(sql), reads, "{sql}");
         }
