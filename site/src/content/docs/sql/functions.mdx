@@ -164,6 +164,9 @@ A JSON document is a `VARCHAR` column, or a `JSON` (or `VARIANT`) column, which 
 Operators and functions read it by a path: keys for objects, positions for arrays. A path that
 isn't there gives `NULL`.
 
+A JSON file, `append` and `POST /append` put an object or a list into such a column as it is:
+`{"id": 1, "doc": {"plan": "pro"}}`. A string there is taken as JSON text.
+
 `->` answers the value as JSON text, as Postgres and DuckDB do: a string keeps its quotes, an object
 keeps its braces. `->>` answers text: a string without its quotes, and `NULL` for a JSON `null`. Chain
 `->` to go deeper, and end with `->>` to read the value.
@@ -1262,6 +1265,10 @@ A CSV column's type is inferred from the first 1,000 lines: `BOOLEAN`, `BIGINT`,
 `2024-03-01 00:00:00+02`) are a `TIMESTAMPTZ`, the same instants whatever the session's time zone. Times that name none
 are a `TIMESTAMP`. A column with some of each is `VARCHAR`: name its type with `types`, or cast it. A Parquet file's
 `INT96` times, as Spark writes them, are a `TIMESTAMP` in UTC: write `at AT TIME ZONE 'UTC'` for the instant.
+
+A JSON column's type is inferred from the first 1,000 rows. A field that is an object in one row and a list or a number
+in another is text: an object or a list comes as its JSON text, which `->` and `->>` read. In both kinds of file a later
+value that doesn't fit its column is refused, and the error names the file and the column.
 
 An option Pondra doesn't know is an error that lists the ones it does. A bare quoted name in
 `FROM` (`FROM 'sales.csv'`) picks the reader from the file's extension.
