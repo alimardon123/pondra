@@ -89,7 +89,7 @@ fn looked_up(c: &Case, schema: &DFSchema) -> Result<Option<Expr>> {
         false => return Ok(None),
     };
     let values = values.into_iter().map(|v| v.cast_to(&to)).collect::<Result<Vec<_>>>()?;
-    let list = |items: Vec<ScalarValue>| Ok(Expr::Literal(SingleRowListArrayBuilder::new(ScalarValue::iter_to_array(items)?).build_list_scalar(), None));
+    let list = |items: Vec<ScalarValue>| -> Result<Expr> { Ok(Expr::Literal(SingleRowListArrayBuilder::new(ScalarValue::iter_to_array(items)?).build_list_scalar(), None)) };
     let mut args = vec![of.clone(), list(keys)?, list(values)?];
     args.extend(otherwise.map(|e| e.clone().cast_to(&to, schema)).transpose()?);
     Ok(Some(Expr::ScalarFunction(ScalarFunction::new_udf(CASE_OF.clone(), args))))
