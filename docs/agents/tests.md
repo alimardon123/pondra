@@ -186,8 +186,8 @@ jobs again, then is halved until the pull request that broke it is sent back wit
 that changes `.github/workflows/` or the version takes `ci`. A pull request's linux-x64 is built in
 the release profile (packages `pr-linux-x64`), the page's module compiles the crate without
 `server`, and what ships is built on main. Main builds Linux, x64 and arm64, on its newest commit (a push waits while a run goes,
-and drops one that waited before it), macOS arm64 and Windows once a night, and every platform on a version commit, which
-a release tags, or by hand, with deploy.yml when what it tries changes; a platform that
+and drops one that waited before it), macOS arm64 and Windows once a night, and every platform, tuned as a release
+is, on a version commit, a push to a `release/` branch, or by hand (`release.yml` publishes no other), with deploy.yml when what it tries changes; a platform that
 fails there is commented on the pull request it came from, and that lane fixes it at once. Never
 turn on auto-merge before its run starts. Three pull requests' runs go at once (ci-slots.yml; the
 account's runners are shared with the owner's other work, 2026-10-16; three on GitHub Pro, 2026-10-17;

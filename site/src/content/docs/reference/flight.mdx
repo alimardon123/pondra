@@ -25,7 +25,7 @@ checked here.
 |---|---|
 | `CommandStatementQuery` | runs a query. A write statement sent this way (as a DB-API `execute` does) answers one row: `rows`, the number of rows it wrote. It runs in the connection's transaction, or at once with autocommit on (see [Transactions](#transactions)). A `CALL` runs at once too, and its ticket answers what the procedure returned |
 | `CommandStatementUpdate` | runs a write statement (`CREATE`, `ALTER`, `DROP`, `INSERT`, `UPDATE`, `DELETE`) and answers with the row count. Needs the `write` role |
-| `CommandPreparedStatementQuery`, `CommandPreparedStatementUpdate` | run a prepared statement with the values bound to its `$1`, `$2`, … ([below](#bound-values)) |
+| `CommandPreparedStatementQuery`, `CommandPreparedStatementUpdate` | run a prepared statement with the values bound to its `$1`, `$2`, … or `?` ([below](#bound-values)) |
 | `CommandStatementIngest` | bulk load: Arrow batches into a table, in one of four [modes](#bulk-ingest). A table that does not exist is created from the batches' schema, which needs the `admin` role. `db_schema_name` picks the schema |
 | `CommandGetCatalogs` | one catalog: the lake's name |
 | `CommandGetDbSchemas` | the lake's schemas |
@@ -78,7 +78,7 @@ A write's answer is one row, `rows`, so `fetchall()` gives `[(2,)]`. `cur.rowcou
 
 ### Bound values
 
-Write a value as `$1`, `$2` and so on (`?` isn't taken), and pass the values beside the SQL:
+Write a value as `$1`, `$2` and so on, or as `?`, and pass the values beside the SQL:
 
 ```python
 # The actions and amounts of one user, with the id as $1
@@ -90,6 +90,9 @@ with conn.cursor() as cur:
 ```text
 [('buy', 9.5)]
 ```
+
+A statement writes all its values one way or the other. Beside a `JSONB` value, `?` is still the operator that asks for a
+key: `data ? 'plan'`.
 
 A query takes one row of values. A write runs once for each row, up to 10,000 rows. Values of more than
 1 MB are refused (`54000`). A statement prepared in a transaction ends with it (`25P01`).

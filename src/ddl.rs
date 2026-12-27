@@ -1736,7 +1736,8 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
             return Err(crate::codes::coded("42P07", format!("{name} is a materialized view: CREATE OR REPLACE VIEW {name} replaces it")));
         }
     } else {
-        ensure!(lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_none(), "{name} is a table");
+        let taken = if replace { "42809" } else { "42P07" }; // (it is no view to replace; the name is taken)
+        ensure!(lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_none(), crate::codes::coded(taken, format!("{name} is a table")));
         ensure!(!mat, crate::codes::coded("42809", format!("{name} is a materialized view")));
     }
     let before = lake.cat.get::<StoredView>(&query_key(&name)).await?;
@@ -1746,6 +1747,9 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
     ensure!(replace || before.is_none(), "view {name} already exists (CREATE OR REPLACE VIEW)");
     if before.as_ref().is_some_and(|b| b.sql != sql) {
         made_from(lake, &name, "replace", &[]).await?;
+    }
+    if mat || before.is_some() {
+        not_of_itself(lake, &name, &sql).await?;
     }
     let over = sql.clone();
     let Viewed { entry, mut puts, mut gone, unkept } = viewed(lake, &name, sql, &over, (replace, external, mat), before, facts, text, inline, scope).await?;
@@ -1768,6 +1772,18 @@ async fn create_view(lake: &Lake, name: &str, sql: String, replace: bool, extern
         (false, false) => j!({"view": name}),
         (false, true) => j!({"view": name, "notice": crate::authored::UNKEPT}),
     })
+}
+
+/// Refused: a view made anew over itself, by its own name or by that of a view that reads it. Nothing could read it, nor drop it.
+async fn not_of_itself(lake: &Lake, name: &str, sql: &str) -> Result<()> {
+    let over: Vec<String> = crate::spmd::relations(sql).unwrap_or_default().iter().filter_map(|t| local(lake, t)).collect();
+    let through = readers_through(lake, name, &["q/", "v/"]).await?;
+    let reads = |t: &String| t == name || through.contains(&query_key(t)) || through.contains(&crate::views::view_key(t));
+    match over.iter().find(|t| reads(t)) {
+        Some(t) if t == name => Err(crate::codes::coded("42P17", format!("infinite recursion: the view {name} can't read itself"))),
+        Some(t) => Err(crate::codes::coded("42P17", format!("infinite recursion: the view {name} can't read {t}, which reads {name}"))),
+        None => Ok(()),
+    }
 }
 
 /// A plain view worked out, not written: its entry, what else its commit puts and deletes, and whether its comments aren't kept.
