@@ -263,7 +263,7 @@ def child_second():
         spark.range(3).createOrReplaceTempView("seen")
         sparks = [spark.con._handle == anew.con._handle == b._handle, anew.catalog.tableExists("seen")]
         anew.stop()
-        sparks.append(spark.table("s").count())
+        sparks.append(spark.con.sql("SELECT count(*) AS n FROM s").rows()[0]["n"])  # (a DataFrame's own count() needs pyarrow, which this install may not have)
         spark.newSession()
         spark.stop()  # (with the session made from it: else this process would hold the node on)
         beside = [getattr(other, "process", None) is not None, getattr(memory, "process", None) is not None]
