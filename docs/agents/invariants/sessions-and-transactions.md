@@ -128,6 +128,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    back. Where another holds it, the table is asked first: a value a committed row has is refused at once and never waited for, or two
    transactions that each took such a refusal back would wait in a loop. The locks are a schedule: COMMIT checks every value (236).
    `cargo test --lib two_that_give_a_unique_one_new_value_wait_for_each_other`.
+665. **A session's own tables, views, functions and secrets change through `temp::Session::put` alone**, which keeps what each was with
+   the open transaction, or with the statements sent with it (`txn::undoes`): a ROLLBACK, one to a savepoint and an error put it back
+   (`Sessions::undo`), as they drop the lake's writes. So a statement on them runs in any transaction, with no notice, and a new kind of
+   object is one more `Own`. `cargo test --lib statements_sent_together_change_a_temporary_table`, `a_rollback_undoes_a_copy_into`;
+   `tests/forms/temp_transactions.slt`.
 664. **Rows of a table with an enforced UNIQUE go in unchecked only where they give it no value, and say so** (`txn::gives_unique`,
    `Looked::uniques`, ADR-187): an UPDATE that sets neither the key nor a UNIQUE's column, or a DELETE, under its rows' locks. The log
    takes them while the table has the UNIQUEs they name (`Src::keeps_uniques`), and their leader carries out any other. They bring

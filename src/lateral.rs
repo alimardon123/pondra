@@ -420,15 +420,15 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
     let Some(call) = call_of(f) else { return Ok(None) };
     let lower = call.name.value.to_lowercase();
     // (the lists the rows are made of: each of unnest's arguments, or a set function's one call)
-    let lists: Vec<String> = match lower.as_str() {
-        "unnest" => call.args.iter().map(crate::text::print).collect(),
-        _ if SET_FUNCTIONS.contains(&lower.as_str()) => vec![format!("{}({})", call.name, call.args.iter().map(crate::text::print).collect::<Vec<_>>().join(", "))],
+    let reads = call.args.iter().any(reads_column);
+    let lists: Vec<ast::Expr> = match lower.as_str() {
+        "unnest" => call.args,
+        _ if SET_FUNCTIONS.contains(&lower.as_str()) => vec![crate::text::function(&lower, call.args)],
         _ => vec![],
     };
-    let reads = call.args.iter().any(reads_column);
-    // (unnest of several lists, without WITH ORDINALITY, is DataFusion's own UNNEST: it zips them, a column's too. Of one it
-    // names the column by the list's text, which no `FROM unnest(ARRAY[1, 2]) AS x` reads)
-    if lists.is_empty() || !(call.ordinality || ((reads || lower == "unnest") && lists.len() == 1)) {
+    // (DataFusion's own UNNEST names each column by its list's text, which no `FROM unnest(ARRAY[1, 2]) AS x` reads, and refuses
+    // two lists of one text: `unnest($1::int[], $2::int[])` of the same values, or of two empty lists)
+    if lists.is_empty() || !(call.ordinality || lower == "unnest" || (reads && lists.len() == 1)) {
         if call.ordinality {
             return Err(crate::codes::coded("0A000", format!("WITH ORDINALITY over {}(…) is not supported yet: write the function's rows in a subquery, and number them with ROW_NUMBER() OVER ()", call.name)));
         }
@@ -444,8 +444,13 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
         _ => call.name.clone(),
     };
     let col = |i: usize| named(i).unwrap_or_else(|| if i == 0 { base.clone() } else { ast::Ident::new(format!("{}_{}", base.value, i + 1)) });
+    let width = n + usize::from(call.ordinality);
+    if let Some(a) = call.alias.as_ref().filter(|a| a.columns.len() > width) {
+        return Err(crate::codes::coded("42P10", format!("table {} has {width} columns available but {} columns specified", ast::Ident::with_quote('"', &a.name.value), a.columns.len())));
+    }
+    let given = |i: usize| format!("__given{i}"); // (each list is put in as it is: a long one isn't written and read again)
     let body = if n == 1 && !call.ordinality {
-        format!("SELECT unnest({}) AS {}", lists[0], col(0))
+        format!("SELECT unnest({}) AS {}", given(0), col(0))
     } else {
         // The lists are computed once, in the FROM of the body, so the elements and their positions come from the same
         // lists; DataFusion zips the unnests of one SELECT as Postgres zips unnest's lists.
@@ -459,14 +464,22 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
             };
             items.push(format!("{at} AS {ord}"));
         }
-        format!("SELECT {} FROM (SELECT {}) AS __l", items.join(", "), (0..n).map(|i| format!("{} AS {}", lists[i], l(i))).collect::<Vec<_>>().join(", "))
+        format!("SELECT {} FROM (SELECT {}) AS __l", items.join(", "), (0..n).map(|i| format!("{} AS {}", given(i), l(i))).collect::<Vec<_>>().join(", "))
     };
     let alias = match call.alias {
         Some(a) => ast::TableAlias { explicit: a.explicit, name: a.name, columns: vec![], at: None },
         None => ast::TableAlias { explicit: false, name: call.name.clone(), columns: vec![], at: None },
     };
-    let mut stmts = crate::parsed::once(&body)?;
-    let Some(Statement::Query(subquery)) = stmts.pop() else { return Ok(None) };
+    let mut subquery = crate::parsed::query(&body)?;
+    let mut lists: Vec<Option<ast::Expr>> = lists.into_iter().map(Some).collect();
+    let _ = crate::walk::visit_expressions_mut(&mut subquery, |e| {
+        if let ast::Expr::Identifier(name) = e {
+            if let Some(list) = name.value.strip_prefix("__given").and_then(|i| lists.get_mut(i.parse::<usize>().ok()?)?.take()) {
+                *e = list;
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
     Ok(Some(ast::TableFactor::Derived { lateral: reads, subquery, alias: Some(alias), sample: None }))
 }
 
@@ -774,6 +787,24 @@ mod tests {
             ("SELECT u.x, u.y, u.o FROM unnest(make_array(1, 2, 3), make_array('a', 'b')) WITH ORDINALITY AS u(x, y, o)", &["1,a,1", "2,b,2", "3,,3"][..]),
             ("SELECT t.id, u.x, u.y, u.o FROM t, unnest(t.xs, make_array(t.n)) WITH ORDINALITY AS u(x, y, o)", &["1,1,2,1", "1,2,,2", "1,3,,3", "2,,1,1", "3,,3,1"]),
             ("SELECT u.unnest, u.unnest_2, u.ordinality FROM unnest(make_array(7), make_array(8, 9)) WITH ORDINALITY AS u", &[",9,2", "7,8,1"]),
+            ("SELECT t.id, u.x, u.o FROM t LEFT JOIN LATERAL unnest(t.xs, make_array(t.n)) WITH ORDINALITY AS u(x, y, o) ON u.x > 1", &["1,2,2", "1,3,3", "2,,", "3,,"]),
+        ] {
+            assert_eq!(run(&ctx, sql).await.expect(sql), rows(want), "{sql}");
+        }
+    }
+
+    /// Lists of one text are as many columns: two of the same values, two empty ones, two that differ by a cast alone.
+    #[tokio::test]
+    async fn unnest_of_equal_lists_zips_them() {
+        let ctx = session().await.expect("a session");
+        for (sql, want) in [
+            ("SELECT x + 1, y FROM unnest(make_array(1, 2), make_array(1, 2)) AS u(x, y)", &["2,1", "3,2"][..]),
+            ("SELECT * FROM unnest(CAST(make_array() AS INT[]), CAST(make_array() AS TEXT[])) AS u(x, y)", &[]),
+            ("SELECT x, y FROM unnest(CAST(make_array('01') AS INT[]), CAST(make_array('01') AS TEXT[])) AS u(x, y)", &["1,01"]),
+            ("SELECT x, y FROM unnest(CAST(make_array(NULL) AS INT[]), CAST(make_array(NULL) AS TEXT[]), make_array(NULL)) AS u(x, y)", &[","]),
+            ("SELECT t.id, u.x, u.y FROM t, unnest(t.xs, t.xs) AS u(x, y)", &["1,1,1", "1,2,2", "1,3,3"]),
+            ("SELECT t.id, u.x, u.y FROM t LEFT JOIN LATERAL unnest(t.xs, make_array(t.n)) AS u(x, y) ON true", &["1,1,2", "1,2,", "1,3,", "2,,1", "3,,3"]),
+            ("SELECT t.id, u.x, u.y FROM t LEFT JOIN LATERAL unnest(t.xs, t.xs) AS u(x, y) ON true", &["1,1,1", "1,2,2", "1,3,3", "2,,", "3,,"]),
         ] {
             assert_eq!(run(&ctx, sql).await.expect(sql), rows(want), "{sql}");
         }
