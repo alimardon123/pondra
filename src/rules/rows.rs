@@ -67,7 +67,7 @@ pub(crate) fn constant_source(source: &ast::TableFactor) -> Option<String> {
             if makes { Continue(()) } else { Break(()) }
         }
     }
-    impl crate::walk::Visitor for Reads {
+    impl ast::Visitor for Reads {
         type Break = ();
         fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<()> {
             if values_of(q).is_some_and(|v| v.rows.len() > crate::serve::BATCH) { Break(()) } else { Continue(()) }
