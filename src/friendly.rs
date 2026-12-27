@@ -7023,7 +7023,7 @@ mod tests {
             "'x''''y' -> '$'",
         ] {
             let out = call(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
-            assert!(out.contains("'x''''y'"), "{sql} is {out}");
+            assert!(out.contains("'x''''y'") || out.contains("'(x''''y)'"), "{sql} is {out}"); // (a pattern's whole match is a group)
         }
         // (a PIVOT's values and its default, as `pivot` writes its GROUP BY)
         let q = Parser::new(&GenericDialect {}).try_with_sql("SELECT * FROM t PIVOT (sum(x) FOR g IN ('x''''y') DEFAULT ON NULL ('x''''y'))").unwrap().parse_query().unwrap();
@@ -7096,12 +7096,12 @@ mod tests {
         ] {
             assert!(call(wrong).unwrap_err().to_string().contains(why), "{wrong}");
         }
-        assert_eq!(call("regexp_extract(email, '@(.+)$', 1)").unwrap(), "coalesce(regexp_match(email, '(@(.+)$)')[2], CASE WHEN (email) IS NOT NULL THEN '' END)");
-        assert_eq!(call("regexp_extract(email, p)").unwrap(), "coalesce(regexp_match(email, ('(' || p || ')'))[1], CASE WHEN (email) IS NOT NULL AND (p) IS NOT NULL THEN '' END)");
+        assert_eq!(call("regexp_extract(email, '@(.+)$', 1)").unwrap(), "coalesce(regexp_match(email, '(@(.+)$)', 'p')[2], CASE WHEN (email) IS NOT NULL THEN '' END)");
+        assert_eq!(call("regexp_extract(email, p)").unwrap(), "coalesce(regexp_match(email, ('(' || p || ')'), 'p')[1], CASE WHEN (email) IS NOT NULL AND (p) IS NOT NULL THEN '' END)");
         // (DuckDB's options in the third place, and its names of groups for a struct)
-        assert_eq!(call("regexp_extract(s, '[a-z]', 'i')").unwrap(), "coalesce(regexp_match(s, '([a-z])', 'i')[1], CASE WHEN (s) IS NOT NULL THEN '' END)");
+        assert_eq!(call("regexp_extract(s, '[a-z]', 'i')").unwrap(), "coalesce(regexp_match(s, '([a-z])', 'pi')[1], CASE WHEN (s) IS NOT NULL THEN '' END)");
         let named = call("regexp_extract(s, '(\\d+)-(\\d+)', ['y', 'm'], 'i')").unwrap();
-        assert_eq!(named, "CASE WHEN (s) IS NOT NULL THEN named_struct('y', coalesce(regexp_match(s, '((\\d+)-(\\d+))', 'i')[2], CASE WHEN (s) IS NOT NULL THEN '' END), 'm', coalesce(regexp_match(s, '((\\d+)-(\\d+))', 'i')[3], CASE WHEN (s) IS NOT NULL THEN '' END)) END");
+        assert_eq!(named, "CASE WHEN (s) IS NOT NULL THEN named_struct('y', coalesce(regexp_match(s, '((\\d+)-(\\d+))', 'pi')[2], CASE WHEN (s) IS NOT NULL THEN '' END), 'm', coalesce(regexp_match(s, '((\\d+)-(\\d+))', 'pi')[3], CASE WHEN (s) IS NOT NULL THEN '' END)) END");
         let short = call("regexp_extract(s, '(a)', ['x', 'y'])").unwrap_err().to_string();
         assert!(short.contains("the pattern has 1 groups for 2 names"), "{short}");
         assert_eq!(call("date_diff('week', a, b)").unwrap(), "pondra_date_diff('week', a, b)");

@@ -804,7 +804,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("non-boolean predicate") || (has("argument #") || has(" argument must be a")) && has("must be a") => "42804", // datatype_mismatch (`WHERE 1`, `generate_series('a', 'b')`)
         _ if has("arguments to grouping must be") => "42803",                                   // grouping_error (`GROUPING(x)` of what the GROUP BY hasn't: Postgres's words)
         _ if BAD_VALUES.iter().any(|w| has(w)) => "22023",                                      // invalid_parameter_value (a function's own words for a value it can't use)
-        _ if given_wrong(&t) => "42883",                                                        // undefined_function (a function's own words for arguments it doesn't take)
+        _ if given_wrong(&t) || takes(text) => "42883",                                       // undefined_function (a function's own words for arguments it doesn't take)
         _ if has("unsupported function argument type") => "42883",                              // undefined_function (a table function this build doesn't have, given arguments by name)
         _ => "XX000",                                                                          // internal_error
     }
@@ -825,14 +825,15 @@ fn given_wrong(t: &str) -> bool {
     has("function") && of(&[" requires ", "unsupported data type", " expects ", " only accepts ", "unexpected scalar type"])
         || of(&["user-defined coercion failed", " is a number, not ", " expects list as first argument", "found unsupported return type ", "got an unexpected scalar type", "unexpected argument type", "unexpected first argument type", "unsupported data type ", "unsupported type for ", " is needed, not ", " only support unions", " expects array arguments", "expected a signed integer literal", "expected an integer value", "expected array<", " expects at least one argument", " expects the first argument to be ", " expects list/",
             " requires the input expression plus ", " requires 0-th ", "'s struct has the fields ", "can't compare arrays of different types", " must be a union", "unnest() can only be applied to "])
-        || takes(t)
         || has(" requires at least ") && has(" argument")
         || has(" requires ") && of(&[" arguments, got ", " argument, got ", " second argument to be ", " to be a non-empty constant string"])
 }
 
-/// Whether lowercase `t` says what a function `takes` (`round_even takes a number, not boolean`), and not what a table, a sequence or a step of the engine's does.
-fn takes(t: &str) -> bool {
-    t.split_once(" takes ").and_then(|(before, _)| before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()).is_some_and(|by| !["", "it", "sequence", "pondra"].contains(&by) && !by.ends_with("exec"))
+/// Whether `said` says what a function `takes` (`round_even takes a number, not boolean`), and not what a table, a sequence, a step of the engine's or a
+/// statement does (`CREATE OR ALTER TABLE takes the table's columns`: a function's name is in small letters).
+pub(crate) fn takes(said: &str) -> bool {
+    let by = said.split_once(" takes ").and_then(|(before, _)| before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next());
+    by.is_some_and(|by| !["", "it", "It", "sequence", "pondra"].contains(&by) && !by.bytes().any(|b| b.is_ascii_uppercase()))
 }
 
 /// Whether lowercase `t` holds Arrow's words for digits (an optional sign) that overflow an integer type:

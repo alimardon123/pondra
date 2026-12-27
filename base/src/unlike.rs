@@ -204,6 +204,10 @@ fn function(said: &str) -> Option<String> {
         let named = ours.split_once('(').and_then(|(f, after)| types(after).map(|(all, rest)| format!("{f}({}{rest}", all.join(", "))));
         return Some(named.unwrap_or_else(|| given(ours.to_string())));
     }
+    // (`to_csv(struct[, options]) takes a struct, not string`: the planner's own reasons name its types and candidates alone)
+    if let Some((_, ours)) = why.rsplit_once(" failed with: Error during planning: ").filter(|(_, ours)| ours.contains(", not ") || crate::codes::takes(ours)) {
+        return Some(given(ours.trim_end().trim_end_matches('.').to_string()));
+    }
     let (f, after) = after.split_once('(')?;
     let (all, rest) = if after.starts_with(')') { (vec![], after) } else { types(after)? };
     let what = match f {
@@ -433,6 +437,10 @@ mod tests {
             (trail("sum", "Utf8View", "Decimal)\n\tsum(Int64)\n\tsum(Int64"),
                 "function sum(text) does not exist: no function of that name takes these types, so an argument may need a cast. It takes sum(numeric), sum(bigint)", "42883"),
             ("Function 'kurtosis_pop' user-defined coercion failed with: Error during planning: kurtosis_pop(x): x is a number, not List(Int64)".to_string(), "kurtosis_pop(x): x is a number, not bigint[]", "42883"),
+            // (the function's own reason, which says more than that no such one exists)
+            ("Function 'spark_to_csv' user-defined coercion failed with: Error during planning: to_csv(struct) takes a struct, not string. No function matches the given name and argument types 'spark_to_csv(Utf8)'. You might need to add explicit type casts.\n\tCandidate functions:\n\tspark_to_csv(UserDefined)".into(),
+                "to_csv(struct) takes a struct, not string", "42883"),
+            ("CREATE OR ALTER TABLE takes the table's columns".into(), "CREATE OR ALTER TABLE takes the table's columns", "42000"), // (a statement's words, no function's)
             (trail("ntile", "", "UInt64/Int8"), "function ntile() does not exist: no function of that name takes these types, so an argument may need a cast. It takes ntile(integer)", "42883"),
             (trail("left", "Utf8", "Utf8View, Int64)\n\tleft(String, Int64"), "function left(text) does not exist: no function of that name takes these types, so an argument may need a cast. It takes left(text, bigint)", "42883"),
             ("No field named \"ID\". Did you mean 'id'? Column names are case sensitive. You can use double quotes to refer to the id column or disable the datafusion.sql_parser.enable_ident_normalization configuration. Valid fields are id, name.".to_string(),
