@@ -528,7 +528,12 @@ pub enum Ddl {
     },
     GiveOut { name: String, format: String }, // ALTER TABLE name SET USING format: its versions kept by that format from now on (I12a, `give_out`)
     CreateRoutine { name: String, routine: crate::expander::Routine, replace: bool }, // CREATE MACRO, CREATE PROCEDURE (ADR-023)
-    DropRoutine { name: String, if_exists: bool },
+    DropRoutine {
+        name: String,
+        if_exists: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        takes: Option<Vec<String>>, // (its arguments' types, where the statement gives them)
+    },
     CreateSecret { name: String, params: std::collections::BTreeMap<String, String>, replace: bool, if_not_exists: bool }, // (ADR-026: `ext.rs`)
     AttachOutside {
         name: String,
@@ -748,7 +753,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         Ddl::ReplaceTable { name, staged, rewrite } => Ddl::ReplaceTable { name: here(name), staged: here(staged), rewrite },
         Ddl::GiveOut { name, format } => Ddl::GiveOut { name: here(name), format },
         Ddl::CreateRoutine { name, routine, replace } => Ddl::CreateRoutine { name: here(name), routine, replace },
-        Ddl::DropRoutine { name, if_exists } => Ddl::DropRoutine { name: here(name), if_exists },
+        Ddl::DropRoutine { name, if_exists, takes } => Ddl::DropRoutine { name: here(name), if_exists, takes },
         Ddl::Unless { name, kind, then } => Ddl::Unless { name: here(name), kind, then },
         Ddl::Replacing { name, then } => Ddl::Replacing { name: here(name), then },
         Ddl::Staged { name, job, step } => Ddl::Staged {
@@ -872,7 +877,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
             let (mut with, mut lost, mut keep_ms) = (vec![], vec![], KEEP_MS);
             for r in &routines {
                 let kind = lake.cat.get::<crate::expander::Routine>(&crate::routines::key(r)).await?.map(|r| r.kind_name());
-                crate::routines::drop(lake, r, true, Removal::Schema(by)).await?;
+                crate::routines::drop(lake, r, None, true, Removal::Schema(by)).await?;
                 with.extend(kind.map(|k| (k.to_string(), r.clone())));
             }
             for v in &views {
@@ -1060,7 +1065,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         Ddl::ReplaceTable { name, staged, rewrite } => crate::replace::replace(lake, &name, &staged, rewrite.as_ref(), &by.user()).await,
         Ddl::GiveOut { name, .. } => bail!("ALTER TABLE {name} SET USING …: given out on the leader, under its lock (`write::apply_once`)"),
         Ddl::CreateRoutine { name, routine, replace } => crate::routines::create(lake, &name, routine, replace, &by.scope).await,
-        Ddl::DropRoutine { name, if_exists } => crate::routines::drop(lake, &name, if_exists, Removal::User(&by.user())).await,
+        Ddl::DropRoutine { name, if_exists, takes } => crate::routines::drop(lake, &name, takes.as_deref(), if_exists, Removal::User(&by.user())).await,
         Ddl::CreateSecret { name, params, replace, if_not_exists } => crate::ext::create(lake, &name, params, replace, if_not_exists).await,
         Ddl::DropSecret { name, if_exists, purge } => crate::ext::drop(lake, &name, if_exists, purge, &by.user()).await,
         Ddl::InstallExtension { name, record } => crate::extension::install(lake, &name, record).await,

@@ -393,7 +393,7 @@ pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Chang
     let table = table.rsplit('.').next().unwrap_or(table);
     Some(match op {
         // (NOT VALID: kept unproven, its rows looked at by VALIDATE alone, as a FOREIGN KEY's is: `AddUnproven`)
-        ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::Check(k), not_valid } => Ok(match (&k.name, *not_valid) {
+        ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::Check(k), not_valid } => crate::rules::create::check_enforced(k).map(|()| match (&k.name, *not_valid) {
             (Some(n), false) => Change::AddCheck(crate::text::ident(n), crate::text::print(&k.expr)),
             (Some(n), true) => Change::AddUnproven(crate::text::ident(n), crate::text::print(&k.expr)),
             (None, true) => Change::AddUnproven(String::new(), crate::text::print(&k.expr)), // (named by its leader, as the next arm)

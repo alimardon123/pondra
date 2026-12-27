@@ -1320,7 +1320,8 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Statement::CreateMacro { or_replace, temporary: true, name, args, definition } => Stmt::TempRoutine(object(&name), Box::new(crate::routines::of_macro(&args, &definition)), or_replace, false), // (the session's: `temp.rs`)
         Statement::CreateMacro { or_replace, name, args, definition, .. } => Stmt::Ddl(vec![Ddl::CreateRoutine { name: object(&name), routine: crate::routines::of_macro(&args, &definition), replace: or_replace }]),
         Statement::DropFunction(ast::DropFunction { if_exists, func_desc: names, .. }) | Statement::DropProcedure { if_exists, proc_desc: names, .. } => {
-            Stmt::Ddl(names.iter().map(|f| Ddl::DropRoutine { name: object(&f.name), if_exists }).collect())
+            let takes = |f: &ast::FunctionDesc| f.args.as_ref().map(|a| a.iter().filter(|a| a.mode != Some(ast::ArgMode::Out)).map(|a| a.data_type.to_string()).collect());
+            Stmt::Ddl(names.iter().map(|f| Ddl::DropRoutine { name: object(&f.name), if_exists, takes: takes(f) }).collect())
         }
         _ => return None,
     })

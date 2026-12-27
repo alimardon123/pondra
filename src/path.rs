@@ -1176,6 +1176,14 @@ impl VisitorMut for Walk<'_> {
     fn pre_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<()> {
         self.keeping.enter(s);
         match s {
+            // (`SELECT … INTO t`: t is made where a CREATE TABLE makes it)
+            Statement::Query(q) => {
+                if let ast::SetExpr::Select(s) = &mut *q.body {
+                    if let Some(into) = s.into.as_mut().filter(|i| !i.temporary) {
+                        self.name(&mut into.name, Fam::Relation, true);
+                    }
+                }
+            }
             Statement::Insert(i) => {
                 if let TableObject::TableName(n) = &mut i.table {
                     self.name(n, Fam::Relation, false);
@@ -1240,6 +1248,9 @@ impl VisitorMut for Walk<'_> {
                             self.name(&mut f.foreign_table, Fam::Relation, false); // (ADD FOREIGN KEY … REFERENCES p: the parent is placed too)
                         }
                         ast::AlterTableOperation::AddColumn { column_def, .. } => self.column(column_def),
+                        ast::AlterTableOperation::SwapWith { table_name } => {
+                            self.name(table_name, Fam::Relation, false);
+                        }
                         ast::AlterTableOperation::AlterColumn { op: ast::AlterColumnOperation::SetDataType { data_type, .. }, .. } => self.ty(data_type),
                         _ => {}
                     }

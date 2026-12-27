@@ -887,7 +887,7 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
             crate::star_names::in_full(stmt, (&state.config_options().catalog.default_catalog, &|table| crate::temp::schema_naming(state, table)))?;
         }
         if let (Ok(Some(stmt)), true) = (stmt.as_mut().map(crate::untyped::tree), crate::dropped_clauses::wanted(sql)) {
-            crate::dropped_clauses::refused(stmt, state)?;
+            crate::dropped_clauses::refused(sql, stmt, state)?;
         }
         if let (Ok(stmt), true) = (&mut stmt, crate::quoted_numbers::may_quote_position(sql)) {
             crate::quoted_numbers::positions(stmt)?;

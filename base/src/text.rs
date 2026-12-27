@@ -1069,8 +1069,8 @@ fn tokenized(sql: &str) -> Option<Tokens> {
     let n = spans.len();
     let mut t = Tokens { toks: Vec::with_capacity(n), start: Vec::with_capacity(n), end: Vec::with_capacity(n), spans: Vec::with_capacity(n), only: false };
     for s in spans {
-        // (SYMMETRIC and ASYMMETRIC too: a BETWEEN they follow is read by the fallback dialect, as an ONLY is, `dialect::names_only`)
-        t.only |= matches!(&s.token, Token::Word(w) if matches!(w.keyword, Keyword::ONLY | Keyword::SYMMETRIC | Keyword::ASYMMETRIC));
+        // (SYMMETRIC and ASYMMETRIC too, and ISNULL and NOTNULL: a BETWEEN and a value they follow are read by the fallback dialect, as an ONLY is, `dialect::names_only`)
+        t.only |= matches!(&s.token, Token::Word(w) if matches!(w.keyword, Keyword::ONLY | Keyword::SYMMETRIC | Keyword::ASYMMETRIC | Keyword::NOTNULL) || w.value.eq_ignore_ascii_case("isnull"));
         t.start.push(at.byte(&s.span.start));
         t.end.push(at.byte(&s.span.end)); // (a span's end is just past its token)
         t.toks.push(s.token);

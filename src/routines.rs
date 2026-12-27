@@ -106,7 +106,7 @@ pub fn statement(sql: &str) -> Option<Stmt> {
         let if_exists = p.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
         return Some(match p.parse_object_name(false) {
             Ok(n) if task => Stmt::Ddl(vec![Ddl::DropTask { name: object(&n), if_exists }]),
-            Ok(n) => Stmt::Ddl(vec![Ddl::DropRoutine { name: object(&n), if_exists }]),
+            Ok(n) => Stmt::Ddl(vec![Ddl::DropRoutine { name: object(&n), if_exists, takes: None }]),
             Err(e) => Stmt::Invalid(format!("DROP {}: {e}", if task { "TASK" } else { "MACRO" })),
         });
     }
@@ -476,12 +476,23 @@ fn places<T: ast::VisitMut>(r: &Routine, body: &mut T) -> Result<()> {
 
 /// Leader: `DROP MACRO`, `DROP FUNCTION`, `DROP PROCEDURE`. A user's drop refuses while a view, materialized view or streaming
 /// task calls it (`ddl::callers`).
-pub async fn drop(lake: &Lake, name: &str, if_exists: bool, removal: Removal<'_>) -> Result<Value> {
+/// Are `types` the arguments of `r`, as a DROP FUNCTION names them? (A macro's have no type.)
+pub(crate) fn takes(r: &Routine, types: &[String]) -> bool {
+    r.params.len() == types.len() && r.params.iter().zip(types).all(|(p, t)| p.ty.as_deref().is_none_or(|own| crate::pg_names::one_type(own, t)))
+}
+
+/// `types`: its arguments' as the statement gives them, `DROP FUNCTION f(TEXT)`, which must be the function's own (`takes`).
+pub async fn drop(lake: &Lake, name: &str, types: Option<&[String]>, if_exists: bool, removal: Removal<'_>) -> Result<Value> {
     let name = crate::ddl::local(lake, name).ok_or_else(|| crate::codes::coded("0A000", format!("{name}: not this lake's")))?;
     let Some(r) = lake.cat.get::<Routine>(&key(&name)).await? else {
         ensure!(if_exists, "no function or procedure {name}");
         return Ok(j!({"dropped": false}));
     };
+    if let Some(types) = types.filter(|t| !takes(&r, t)) {
+        let own = r.params.iter().map(|p| p.ty.as_deref().unwrap_or(&p.name)).collect::<Vec<_>>().join(", ");
+        ensure!(if_exists, crate::codes::coded("42883", format!("function {name}({}) does not exist: {name} takes ({own})", types.join(", "))));
+        return Ok(j!({"dropped": false}));
+    }
     if removal.is_users() {
         let callers = crate::ddl::callers(lake, &name).await?;
         ensure!(callers.is_empty(), crate::ddl::still_used(&name, "called", &callers, Some(format!("DROP FUNCTION {name} CASCADE"))));
