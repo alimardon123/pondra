@@ -152,7 +152,7 @@ pub(crate) enum Def {
 /// constraint, partitions, publishing (asked, or the node's `--publish`) or file format but Parquet's: what a transaction's
 /// CREATE TABLE keeps until its COMMIT (`txn::kept_ddl`, `entry_for`).
 pub(crate) fn deferrable(spec: &str) -> Result<bool> {
-    Ok(match serde_json::from_str::<TableSpec>(spec)? {
+    Ok(match crate::from_json::read::<TableSpec>(spec)? {
         TableSpec::Columns(_) => default_publish().is_empty(),
         TableSpec::Full { key, identity, constraints, expect, partition_by, publish, file_format, shown, table_format, .. } => {
             key.is_empty()
@@ -1147,9 +1147,9 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         // DEFAULT, and every column after it left out, which takes its own)
         Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: None, assignments, or: None, ignore: false, on: None, format_clause: None, .. }) if assignments.is_empty() => Stmt::InsertInto(object(&t), vec![], "VALUES (DEFAULT)".into()),
         Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: Some(mut q), columns, .. }) => match (distinct_names(&mut q), columns.is_empty()).1 {
-            true if crate::rules::rows::says_default(&q) => Stmt::InsertInto(object(&t), vec![], crate::text::print(&*q)),
-            true => Stmt::Insert(object(&t), crate::text::print(&*q)),
-            false => Stmt::InsertInto(object(&t), columns.iter().map(object).collect(), crate::text::print(&*q)),
+            true if crate::rules::rows::says_default(&q) => Stmt::InsertInto(object(&t), vec![], rows_text(q)),
+            true => Stmt::Insert(object(&t), rows_text(q)),
+            false => Stmt::InsertInto(object(&t), columns.iter().map(object).collect(), rows_text(q)),
         },
         Statement::Update(u) if u.from.is_some() => {
             let (Some(ast::UpdateTableFromKind::BeforeSet(f) | ast::UpdateTableFromKind::AfterSet(f)), true) = (&u.from, u.table.joins.is_empty()) else { return None };
@@ -2139,7 +2139,17 @@ pub(crate) async fn whole_rows_of(lake: &Lake, table: &str, meta: &TableMeta, na
     // `rows_for_parsed`, after its names are checked)
     let own = if parsed.is_none() { crate::rules::rows::query(query).ok() } else { None };
     match parsed.or(own.as_deref()) {
-        Some(p) => Ok(whole_of(lake, table, meta, names, query, p, scope).await?.sql()),
+        Some(p) => {
+            let whole = whole_of(lake, table, meta, names, query, p, scope).await?;
+            // (rows of a `VALUES` keep their tree with their text, as `rows_text` keeps a statement's own, where so many are kept)
+            Ok(match (whole.cells() <= crate::parsed::MOST_EXPRESSIONS).then(|| whole.trees()).flatten() {
+                Some(rows) => {
+                    let rows = rows.into_iter().map(ast::Parens::with_empty_span).collect();
+                    rows_text(Box::new(crate::text::query_of(ast::SetExpr::Values(ast::Values { explicit_row: false, value_keyword: false, rows }))))
+                }
+                None => whole.sql(),
+            })
+        }
         None => {
             let columns = crate::rules::rows::row_columns(meta.logical_columns().into_iter().map(|(c, _)| c), names);
             let default = |c: &str| crate::rules::rows::default_sql(meta, c);
@@ -2252,6 +2262,15 @@ fn distinct_names(q: &mut ast::Query) {
                 *item = ast::SelectItem::ExprWithAlias { expr: e.clone(), alias: ast::Ident::new(format!("__pondra_{i}")) };
             }
         }
+    }
+}
+
+/// An INSERT's query as its text. A `VALUES` keeps its tree as that text's parse (`text::text_kept`): the literal reader takes
+/// its values from it (`literals::literal_rows`), and a long INSERT's rows are parsed once.
+fn rows_text(q: Box<ast::Query>) -> String {
+    match *q.body {
+        ast::SetExpr::Values(_) => crate::text::text_kept(vec![Statement::Query(q)]),
+        _ => crate::text::print(&*q),
     }
 }
 
@@ -4463,7 +4482,7 @@ pub(crate) async fn view_told(lake: &Lake, sql: &mut String, text: &mut Option<S
     }
     let Ok(plan) = plan else { return };
     if let Some(checks) = checks {
-        let mut all: Vec<crate::rules::Expect> = serde_json::from_str(checks).unwrap_or_default();
+        let mut all: Vec<crate::rules::Expect> = crate::from_json::read(checks).unwrap_or_default();
         for e in all.iter_mut() {
             if let Some(told) = condition_told(lake, plan.schema(), &e.check, zone).await {
                 e.check = told;
@@ -5061,8 +5080,8 @@ pub fn stages(sql: &str) -> bool {
 /// columns it names (none: the table's first ones, as many as the query's width).
 fn staging(stmt: &Stmt) -> Option<(&str, &[String], &str)> {
     match stmt {
-        Stmt::Insert(t, q) if crate::rules::rows::plain_values(q).is_none() => Some((t.as_str(), &[] as &[String], q.as_str())),
-        Stmt::InsertInto(t, names, q) if crate::rules::rows::plain_values(q).is_none() => Some((t.as_str(), names.as_slice(), q.as_str())),
+        Stmt::Insert(t, q) if !crate::rules::rows::plain_values(q) => Some((t.as_str(), &[] as &[String], q.as_str())),
+        Stmt::InsertInto(t, names, q) if !crate::rules::rows::plain_values(q) => Some((t.as_str(), names.as_slice(), q.as_str())),
         _ => None,
     }
 }
