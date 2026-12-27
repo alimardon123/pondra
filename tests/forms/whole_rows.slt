@@ -185,6 +185,27 @@ WITH x AS (SELECT a FROM a) SELECT count(*) FROM x
 ----
 3
 
+# In a WITH inside a WITH or a FROM's subquery too: each query reads the CTEs before it
+query I
+WITH z AS (WITH c AS (SELECT k FROM a) SELECT count(c) AS n FROM c) SELECT * FROM z
+----
+3
+
+query I
+WITH z AS (WITH x AS (SELECT a FROM a) SELECT count(x) AS n FROM x) SELECT * FROM z
+----
+3
+
+query I
+SELECT * FROM (WITH x AS (SELECT a FROM a) SELECT count(*) AS n FROM x) z
+----
+3
+
+query I
+WITH y AS (SELECT 1 AS one), z AS (WITH c AS (SELECT a FROM a), d AS (SELECT c FROM c) SELECT count(d) AS n FROM d) SELECT n + one FROM y, z
+----
+4
+
 query I
 SELECT count(x.*) FROM a, LATERAL (SELECT a.k + 1 AS q) x
 ----
@@ -200,3 +221,56 @@ query I
 WITH x AS (SELECT unnest(ARRAY[1,2,3]) AS u, random() AS id), y AS (SELECT * FROM x ORDER BY id LIMIT 3) SELECT count(DISTINCT id) FROM y
 ----
 3
+
+# Rows inside a WITH RECURSIVE, whose own rows are rows too, and rows of what the planner answers only when it is asked again.
+statement ok
+CREATE TABLE wr_a (k INT, v TEXT)
+
+statement ok
+INSERT INTO wr_a VALUES (1, 'x'), (2, 'y'), (3, NULL)
+
+statement ok
+CREATE TABLE wr_b (k INT, w BYTEA)
+
+statement ok
+INSERT INTO wr_b VALUES (1, '\x01'), (2, NULL)
+
+query III
+WITH RECURSIVE r AS (SELECT a.k, count(b.*) AS n, 1 AS d FROM wr_a a LEFT JOIN wr_b b ON a.k = b.k GROUP BY 1 UNION ALL SELECT k, n, d + 1 FROM r WHERE d < 3) SELECT * FROM r ORDER BY 1, 3
+----
+1 1 1
+1 1 2
+1 1 3
+2 1 1
+2 1 2
+2 1 3
+3 0 1
+3 0 2
+3 0 3
+
+query IR
+WITH RECURSIVE r AS (SELECT q.*, 1 AS d FROM (SELECT a.k, count(wr_b) FROM wr_a a LEFT JOIN wr_b ON a.k = wr_b.k GROUP BY 1) AS q(z0, z1) UNION ALL SELECT z0, z1, d + 1 FROM r WHERE d < 2 AND r IS NOT NULL) SELECT count(r), sum(z1) FROM r
+----
+6 4
+
+query IIR
+WITH RECURSIVE one AS (SELECT count(wr_a) AS n FROM wr_a), r AS (SELECT n FROM one UNION SELECT n - 1 FROM r WHERE n > 0) SELECT count(r), count(DISTINCT r), sum(n) FROM r
+----
+4 4 6
+
+query II
+SELECT count(q), count(DISTINCT q) FROM (VALUES (DATE '2024-01-01', 1), ('2024-02-01', 2), ('2024-02-01', 2)) q(d, n)
+----
+3 2
+
+query I
+SELECT count(q) FROM (SELECT string_agg(w, ',' ORDER BY k)::text, count(*) FROM (VALUES (1, '\x01'::bytea), (2, '\x02')) v(k, w)) AS q(x, y) WHERE q IS NOT NULL
+----
+1
+
+query II
+SELECT (s).a, (s).n FROM (SELECT q AS s FROM (SELECT a.k, count(b) FROM wr_a a LEFT JOIN wr_b b USING (k) GROUP BY 1) AS q(a, n)) z ORDER BY 1
+----
+1 1
+2 1
+3 0
