@@ -2775,7 +2775,7 @@ mod tests {
 
     /// A lake whose project last applied `statement` (its secret `shop_login`, with `crm` given as "one"): its record, the database's
     /// secret when `here`, and the files that apply kept when `kept`.
-    async fn applied_lake(statement: &str, kept: bool, here: bool) -> Lake {
+    async fn applied_lake(statement: &str, kept: bool, here: bool) -> std::sync::Arc<Lake> {
         let lake = Lake::open(&format!("memory://apply-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
         let print = project(&ask_of(files_of(statement), &[("crm", "one")])).unwrap().objects[0].print.clone();
         let record = Record { n: 1, project: "sales".into(), status: "ok".into(), objects: BTreeMap::from([("secret shop_login".to_string(), (print.clone(), print))]), ..Default::default() };
