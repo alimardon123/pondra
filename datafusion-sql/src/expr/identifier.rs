@@ -155,11 +155,15 @@ impl SqlToRel<'_> {
                 // Found matching field with spare identifier(s) for nested field(s) in structure
                 Some((field, qualifier, nested_names)) if !nested_names.is_empty() => {
                     // `b.i` is column `i` of an outer query's relation `b` before it is field
-                    // `i` of a column `b` found here, as in PostgreSQL
+                    // `i` of a column `b` found here, as in PostgreSQL. (Where a relation `b`
+                    // stands here too, it is the one the name can mean.)
                     if nested_names.len() + 1 == ids.len()
+                        && !schema
+                            .iter()
+                            .any(|(q, _)| q.is_some_and(|q| q.table() == ids[0]))
                         && let Some(column) = outer_column(&ids, planner_context)
                     {
-                        return Ok(column);
+                        return column;
                     }
                     // Found matching field with spare identifier(s) for nested field(s) in structure
                     for planner in self.context_provider.get_expr_planners() {
@@ -315,14 +319,25 @@ fn form_identifier(idents: &[String]) -> Result<(Option<TableReference>, &String
     }
 }
 
-/// The column that `ids` names whole, its relation too, in the nearest outer query that has it.
-fn outer_column(ids: &[String], planner_context: &PlannerContext) -> Option<Expr> {
+/// The column that `ids` names by its relation, in the nearest outer query that has it.
+fn outer_column(
+    ids: &[String],
+    planner_context: &PlannerContext,
+) -> Option<Result<Expr>> {
     planner_context.outer_schemas_iter().find_map(|outer| {
         let (field, qualifier, nested_names) = search_dfschema(ids, outer)?;
-        (qualifier.is_some() && nested_names.is_empty()).then(|| {
-            Expr::OuterReferenceColumn(
-                Arc::clone(field),
-                Column::from((qualifier, field)),
+        qualifier?;
+        // (a name of two parts and more found by its first alone is a column's field there too)
+        if nested_names.len() + 1 == ids.len() {
+            return None;
+        }
+        let column = Column::from((qualifier, field));
+        Some(if nested_names.is_empty() {
+            Ok(Expr::OuterReferenceColumn(Arc::clone(field), column))
+        } else {
+            not_impl_err!(
+                "Nested identifiers are not yet supported for OuterReferenceColumn {}",
+                column.quoted_flat_name()
             )
         })
     })
@@ -392,6 +407,33 @@ fn generate_schema_search_terms(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn an_outer_relations_column_comes_before_a_field() -> Result<()> {
+        use arrow::datatypes::{DataType, Field};
+        let relation = |name: &str, columns: Vec<(&str, DataType)>| {
+            let fields = columns
+                .into_iter()
+                .map(|(c, t)| {
+                    (Some(TableReference::bare(name)), Arc::new(Field::new(c, t, true)))
+                })
+                .collect();
+            DFSchema::new_with_metadata(fields, Default::default())
+        };
+        let fields = vec![Field::new("i", DataType::Int32, true)];
+        let outer = relation("b", vec![("i", DataType::Int64), ("s", DataType::Struct(fields.into()))])?;
+        let mut context = PlannerContext::new();
+        context.append_outer_query_schema(Arc::new(outer));
+        let ids = |name: &str| name.split('.').map(str::to_string).collect::<Vec<_>>();
+
+        let found = outer_column(&ids("b.i"), &context).unwrap()?;
+        assert!(matches!(&found, Expr::OuterReferenceColumn(f, c) if f.data_type() == &DataType::Int64 && c.flat_name() == "b.i"));
+        assert!(outer_column(&ids("b.s.i"), &context).unwrap().is_err());
+        // no relation of the name: `s.i` is a field there as it is here, `c.i` nothing
+        assert!(outer_column(&ids("s.i"), &context).is_none());
+        assert!(outer_column(&ids("c.i"), &context).is_none());
+        Ok(())
+    }
 
     #[test]
     // testing according to documentation of generate_schema_search_terms function

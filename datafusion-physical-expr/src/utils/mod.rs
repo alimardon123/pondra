@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 mod guarantee;
 pub use guarantee::{Guarantee, LiteralGuarantee};
@@ -32,10 +33,23 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_common::{HashMap, HashSet, Result};
-use datafusion_expr::Operator;
+use datafusion_expr::{ColumnarValue, Operator};
 
 use petgraph::graph::NodeIndex;
 use petgraph::stable_graph::StableGraph;
+
+/// What an expression worked out, with every NaN as the one of its type
+/// ([`datafusion_common::utils::one_nan`]).
+pub(crate) fn one_nan(value: ColumnarValue) -> ColumnarValue {
+    match value {
+        ColumnarValue::Array(array) => {
+            ColumnarValue::Array(datafusion_common::utils::one_nan(array))
+        }
+        ColumnarValue::Scalar(scalar) => {
+            ColumnarValue::Scalar(datafusion_common::utils::one_nan_scalar(scalar))
+        }
+    }
+}
 
 /// Assume the predicate is in the form of CNF, split the predicate to a Vec of PhysicalExprs.
 ///

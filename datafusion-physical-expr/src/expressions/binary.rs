@@ -14,11 +14,13 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 mod kernels;
 
 use crate::PhysicalExpr;
 use crate::intervals::cp_solver::{propagate_arithmetic, propagate_comparison};
+use crate::utils::one_nan;
 use std::cmp::Ordering;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -620,19 +622,19 @@ impl PhysicalExpr for BinaryExpr {
             {
                 return apply_time_interval(&lhs, &rhs, true);
             }
-            Operator::Plus if self.fail_on_overflow => return apply(&lhs, &rhs, add),
-            Operator::Plus => return apply(&lhs, &rhs, add_wrapping),
+            Operator::Plus if self.fail_on_overflow => return Ok(one_nan(apply(&lhs, &rhs, add)?)),
+            Operator::Plus => return Ok(one_nan(apply(&lhs, &rhs, add_wrapping)?)),
             // Special case: Date - Date returns Int64 (days difference)
             // This aligns with PostgreSQL, DuckDB, and MySQL behavior
             Operator::Minus if is_date_minus_date(&left_data_type, &right_data_type) => {
                 return apply_date_subtraction(&lhs, &rhs);
             }
-            Operator::Minus if self.fail_on_overflow => return apply(&lhs, &rhs, sub),
-            Operator::Minus => return apply(&lhs, &rhs, sub_wrapping),
-            Operator::Multiply if self.fail_on_overflow => return apply(&lhs, &rhs, mul),
-            Operator::Multiply => return apply(&lhs, &rhs, mul_wrapping),
-            Operator::Divide => return apply(&lhs, &rhs, div),
-            Operator::Modulo => return apply(&lhs, &rhs, rem),
+            Operator::Minus if self.fail_on_overflow => return Ok(one_nan(apply(&lhs, &rhs, sub)?)),
+            Operator::Minus => return Ok(one_nan(apply(&lhs, &rhs, sub_wrapping)?)),
+            Operator::Multiply if self.fail_on_overflow => return Ok(one_nan(apply(&lhs, &rhs, mul)?)),
+            Operator::Multiply => return Ok(one_nan(apply(&lhs, &rhs, mul_wrapping)?)),
+            Operator::Divide => return Ok(one_nan(apply(&lhs, &rhs, div)?)),
+            Operator::Modulo => return Ok(one_nan(apply(&lhs, &rhs, rem)?)),
 
             Operator::Eq
             | Operator::NotEq

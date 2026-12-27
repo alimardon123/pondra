@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use crate::arrow::array_reader::{ArrayReader, read_records, skip_records};
 use crate::arrow::record_reader::RecordReader;
@@ -189,14 +190,14 @@ where
                 ScalarBuffer::new(record_data, 0, len),
                 nulls,
             )),
-            PhysicalType::FLOAT => Arc::new(Float32Array::new(
+            PhysicalType::FLOAT => Arc::new(one_nan(Float32Array::new(
                 ScalarBuffer::new(record_data, 0, len),
                 nulls,
-            )),
-            PhysicalType::DOUBLE => Arc::new(Float64Array::new(
+            ))),
+            PhysicalType::DOUBLE => Arc::new(one_nan(Float64Array::new(
                 ScalarBuffer::new(record_data, 0, len),
                 nulls,
-            )),
+            ))),
             PhysicalType::INT96 => Arc::new(Int64Array::new(
                 ScalarBuffer::new(record_data, 0, len),
                 nulls,
@@ -231,6 +232,21 @@ where
     fn max_def_level(&self) -> i16 {
         self.record_reader.max_def_level()
     }
+}
+
+/// The values read with every NaN as the one `NAN` of the type: a file of what pandas divided by
+/// zero holds NaNs with the sign bit set, which a comparison orders before every number.
+fn one_nan<T: ArrowPrimitiveType>(array: PrimitiveArray<T>) -> PrimitiveArray<T>
+where
+    T::Native: num_traits::Float,
+{
+    // (some hundred looked at in one go, so that the scan has no branch inside)
+    let any = |part: &[T::Native]| part.iter().fold(false, |any, v| any | v.is_nan());
+    if !array.values().chunks(256).any(any) {
+        return array;
+    }
+    let one = |v: T::Native| if v.is_nan() { T::Native::nan() } else { v };
+    array.unary_mut(one).unwrap_or_else(|array| array.unary(one))
 }
 
 /// Coerce the parquet physical type array to the target type
@@ -507,6 +523,17 @@ mod tests {
             values.append(&mut data);
             page_lists.push(Vec::from(pages));
         }
+    }
+
+    #[test]
+    fn a_nan_is_read_as_the_one_nan() {
+        let odd = f64::from_bits(f64::NAN.to_bits() | 1 << 63);
+        let mut values = vec![Some(1.0); 300];
+        values.extend([Some(odd), None, Some(-0.0)]);
+        let read = one_nan(Float64Array::from(values));
+        assert_eq!(read.value(300).to_bits(), f64::NAN.to_bits());
+        assert!(read.is_null(301) && read.value(302).to_bits() == (-0.0f64).to_bits());
+        assert_eq!(one_nan(Float32Array::from(vec![-f32::NAN])).value(0).to_bits(), f32::NAN.to_bits());
     }
 
     #[test]

@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Declaration of built-in (scalar) functions.
 //! This module contains built-in functions' enumeration and metadata.
@@ -35,6 +36,7 @@ use std::sync::Arc;
 
 use crate::PhysicalExpr;
 use crate::expressions::Literal;
+use crate::utils::one_nan;
 
 use arrow::array::{Array, RecordBatch};
 use arrow::datatypes::{DataType, FieldRef, Schema};
@@ -267,7 +269,8 @@ impl PhysicalExpr for ScalarFunctionExpr {
             // returning a one-element array is equivalent to returning a scalar.
             let preserve_scalar = array.len() == 1 && !input_empty && input_all_scalar;
             return if preserve_scalar {
-                ScalarValue::try_from_array(array, 0).map(ColumnarValue::Scalar)
+                ScalarValue::try_from_array(array, 0)
+                    .map(|v| one_nan(ColumnarValue::Scalar(v)))
             } else {
                 internal_err!(
                     "UDF {} returned a different number of rows than expected. Expected: {}, Got: {}",
@@ -277,7 +280,7 @@ impl PhysicalExpr for ScalarFunctionExpr {
                 )
             };
         }
-        Ok(output)
+        Ok(one_nan(output))
     }
 
     fn return_field(&self, _input_schema: &Schema) -> Result<FieldRef> {

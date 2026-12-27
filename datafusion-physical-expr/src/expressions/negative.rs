@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Negation (-) expression
 
@@ -21,6 +22,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use crate::PhysicalExpr;
+use crate::utils::one_nan;
 
 use arrow::datatypes::FieldRef;
 use arrow::{
@@ -88,15 +90,14 @@ impl PhysicalExpr for NegativeExpr {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
-        match self.arg.evaluate(batch)? {
+        Ok(one_nan(match self.arg.evaluate(batch)? {
             ColumnarValue::Array(array) => {
-                let result = neg_wrapping(array.as_ref())?;
-                Ok(ColumnarValue::Array(result))
+                ColumnarValue::Array(neg_wrapping(array.as_ref())?)
             }
             ColumnarValue::Scalar(scalar) => {
-                Ok(ColumnarValue::Scalar(scalar.arithmetic_negate()?))
+                ColumnarValue::Scalar(scalar.arithmetic_negate()?)
             }
-        }
+        }))
     }
 
     fn return_field(&self, input_schema: &Schema) -> Result<FieldRef> {

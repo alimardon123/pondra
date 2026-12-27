@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -159,7 +160,8 @@ impl PhysicalExpr for TryCastExpr {
             safe: true,
             format_options: DEFAULT_FORMAT_OPTIONS,
         };
-        value.cast_to(self.cast_type(), Some(&options))
+        let value = value.cast_to(self.cast_type(), Some(&options))?;
+        Ok(crate::utils::one_nan(value))
     }
 
     fn return_field(&self, input_schema: &Schema) -> Result<FieldRef> {

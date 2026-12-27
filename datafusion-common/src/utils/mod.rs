@@ -1350,6 +1350,7 @@ pub trait OneFloat: Copy {
     fn one(self) -> Self;
     /// Whether [`Self::one`] is another bit pattern.
     fn other(self) -> bool;
+    fn nan(self) -> bool;
 }
 
 macro_rules! one_float {
@@ -1370,10 +1371,66 @@ macro_rules! one_float {
                 ((self.to_bits() << 1 == 0) & (self.to_bits() != 0))
                     | (self.is_nan() & (self.to_bits() != Self::NAN.to_bits()))
             }
+            #[inline]
+            fn nan(self) -> bool {
+                self.is_nan()
+            }
         })+
     };
 }
 one_float!(half::f16, f32, f64);
+
+/// Whether `of` holds for one of `values` (some hundred looked at in one go, so that the scan has
+/// no branch inside).
+fn any_of<T: Copy>(values: &[T], of: impl Fn(T) -> bool) -> bool {
+    let any = |part: &[T]| part.iter().fold(false, |any, v| any | of(*v));
+    values.chunks(256).any(any)
+}
+
+/// What an operation gave, or a file holds, with every NaN as the one `NAN` of its type; an array
+/// of anything but `Float32` or `Float64` as it is.
+///
+/// An invalid operation (`∞ - ∞`, `0 × ∞`, the root of -1) gives a NaN whose sign bit is set on
+/// x86, and so do files of what pandas divided by zero. Arrow's comparisons order that one before
+/// every number, where SQL's NaN is greater than all of them and equal to itself. They needn't
+/// look for it where no value begins as one.
+pub fn one_nan(array: ArrayRef) -> ArrayRef {
+    use arrow::datatypes::{Float32Type, Float64Type};
+    fn one<T: ArrowPrimitiveType>(array: ArrayRef) -> ArrayRef
+    where
+        T::Native: OneFloat,
+    {
+        if !any_of(array.as_primitive::<T>().values(), OneFloat::nan) {
+            return array;
+        }
+        let own = array.as_primitive::<T>().clone();
+        drop(array);
+        let one = |v: T::Native| if v.nan() { v.one() } else { v };
+        match own.unary_mut(one) {
+            Ok(own) => Arc::new(own),
+            // (another array has the same values)
+            Err(shared) => Arc::new(shared.unary::<_, T>(one)),
+        }
+    }
+    match array.data_type() {
+        DataType::Float32 => one::<Float32Type>(array),
+        DataType::Float64 => one::<Float64Type>(array),
+        _ => array,
+    }
+}
+
+/// [`one_nan`] of a scalar value.
+pub fn one_nan_scalar(scalar: ScalarValue) -> ScalarValue {
+    match scalar {
+        ScalarValue::Float32(Some(v)) if v.is_nan() => {
+            ScalarValue::Float32(Some(f32::NAN))
+        }
+        ScalarValue::Float64(Some(v)) if v.is_nan() => {
+            ScalarValue::Float64(Some(f64::NAN))
+        }
+        other => other,
+    }
+}
 
 /// Replace `-0.0` with `+0.0`, and every NaN with the one `NAN`, in any `Float16`, `Float32`, or
 /// `Float64` array. For non-float arrays returns the input unchanged.
@@ -1394,9 +1451,7 @@ pub fn normalize_float_zero(array: &ArrayRef) -> ArrayRef {
         T::Native: OneFloat,
     {
         let arr = array.as_primitive::<T>();
-        // (some hundred at a time, so that the scan has no branch inside)
-        let any = |part: &[T::Native]| part.iter().fold(false, |any, v| any | v.other());
-        match arr.values().chunks(256).any(any) {
+        match any_of(arr.values(), OneFloat::other) {
             true => Arc::new(arr.unary::<_, T>(OneFloat::one)),
             false => Arc::clone(array),
         }
@@ -1433,6 +1488,50 @@ mod tests {
     };
     #[cfg(feature = "sql")]
     use sqlparser::ast::Ident;
+
+    #[test]
+    fn an_operations_nan_is_the_one_and_its_zeros_stay() {
+        let root = std::hint::black_box(-1.0f64).sqrt();
+        let odd = f64::from_bits(root.to_bits() | (1 << 63));
+        let array = |values: Vec<Option<f64>>| Arc::new(Float64Array::from(values)) as ArrayRef;
+        let bits = |a: &ArrayRef| -> Vec<Option<u64>> {
+            let a = a.as_primitive::<arrow::datatypes::Float64Type>();
+            a.iter().map(|v| v.map(f64::to_bits)).collect()
+        };
+        let one = [Some(f64::NAN), None, Some(-0.0), Some(1.0)].map(|v| v.map(f64::to_bits));
+        let given = array(vec![Some(odd), None, Some(-0.0), Some(1.0)]);
+        let shared = Arc::clone(&given);
+        assert_eq!(bits(&one_nan(given)), one);
+        // (values that another array has too stay as they are there)
+        assert_eq!(bits(&shared)[0], Some(odd.to_bits()));
+        let at = shared.as_primitive::<arrow::datatypes::Float64Type>().values().as_ptr();
+        let own = one_nan(shared);
+        assert_eq!(bits(&own), one);
+        assert_eq!(own.as_primitive::<arrow::datatypes::Float64Type>().values().as_ptr(), at, "written where they are");
+        assert!(matches!(one_nan_scalar(ScalarValue::Float64(Some(odd))), ScalarValue::Float64(Some(v)) if v.to_bits() == f64::NAN.to_bits()));
+    }
+
+    #[test]
+    fn every_nan_is_one_value_and_both_zeros() {
+        let odd = |nan: f64| f64::from_bits(nan.to_bits() ^ (1 << 63) ^ 1);
+        let bits = |a: &ArrayRef| -> Vec<Option<u64>> {
+            let a = a.as_primitive::<arrow::datatypes::Float64Type>();
+            a.iter().map(|v| v.map(f64::to_bits)).collect()
+        };
+        let mut values = vec![Some(1.5); 300];
+        values.extend([Some(-0.0), Some(odd(f64::NAN)), None, Some(-1.5), Some(f64::NEG_INFINITY)]);
+        let array: ArrayRef = Arc::new(Float64Array::from(values));
+        let one = bits(&normalize_float_zero(&array));
+        let said = [Some(0.0), Some(f64::NAN), None, Some(-1.5), Some(f64::NEG_INFINITY)];
+        assert_eq!(one[300..], said.map(|v| v.map(f64::to_bits)));
+        // an array with none of them is the one given
+        let plain: ArrayRef = Arc::new(Float64Array::from(vec![0.0, f64::NAN, 2.0]));
+        assert!(Arc::ptr_eq(&plain, &normalize_float_zero(&plain)));
+        let ScalarValue::Float64(Some(v)) = normalize_float_zero_scalar(ScalarValue::Float64(Some(odd(f64::NAN)))) else {
+            unreachable!()
+        };
+        assert_eq!(v.to_bits(), f64::NAN.to_bits());
+    }
 
     #[test]
     fn test_bisect_linear_left_and_right() -> Result<()> {

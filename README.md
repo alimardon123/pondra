@@ -14,6 +14,9 @@ its last commit under `[patch.crates-io]`.
   time that names its zone; a JSON number that is not whole where whole numbers are read is refused, and not cut; `WITH RECURSIVE … UNION` over three
   or more columns keeps each new row, where it lost some whose NULLs stood in other columns; and `GROUP BY k, k` groups by one key, where a query around it
   was refused. Each file changed says so in its header.
+- Four more answers are SQL's now: `b.i` in a subquery is column `i` of an outer query's table `b` before it is field `i` of a column `b`
+  there; every NaN is one value, greater than every number, whatever its sign bit: a group's, a join key's, an operation's answer, a Parquet file's; a scalar subquery may be NULL
+  whatever its column says; and `* EXCLUDE (id)` leaves out the `id` of every table. A WITH inside a WITH is walked once.
 
 Why, and how a new version is made: `docs/adr-099-datafusion-with-our-changes.md`, `docs/adr-102-the-parser-with-our-changes.md` and
 `docs/agents/raise-datafusion.md` on `main`.
