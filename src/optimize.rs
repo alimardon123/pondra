@@ -2403,7 +2403,6 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.push(Arc::new(crate::nested_rows::Rule)); // (the joins are where they will run)
     rules.push(Arc::new(crate::packed_sort::PackedSorts)); // (last of those that know a sort by its type)
     rules.push(looked(Arc::new(crate::keys_once::KeysOnce { sent: true }))); // (again, above the exchanges, which are where they will run)
-    rules.push(looked(Arc::new(crate::one_report::OneReport))); // (last: the joins have their filters and are where they will run)
     let post = rules.iter().position(|r| r.name() == "FilterPushdown(Post)").unwrap_or(rules.len());
     rules.insert(post + 1, looked(Arc::new(crate::keys_below::KeysUnused))); // (a `KeysExec` no filter came down to goes again)
     rules.insert(post, Arc::new(crate::keys_below::KeysBelow::default())); // (just before: the joins' dynamic filters come down to it)
@@ -2418,7 +2417,29 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.push(looked(Arc::new(crate::reuse::Onces))); // (last of all: a WITH query held for its uses is no other rule's to change)
     #[cfg(feature = "lake")]
     rules.insert(rules.iter().position(|r| r.name() == "SanityCheckPlan").unwrap_or(rules.len()), Arc::new(crate::slices::BySlices)); // (after the rest: the steps it runs over slices are the ones that run)
+    for r in rules.iter_mut().filter(|r| matches!(r.name(), "join_selection" | "EnsureRequirements" | "shared_builds")) {
+        *r = Arc::new(KeptCounts(r.clone()));
+    }
     rules
+}
+
+/// A rule that asks step after step what rows its inputs give: each answer is worked out once while the rule runs, not
+/// down to the scans again for every step above them.
+#[derive(Debug)]
+struct KeptCounts(Arc<dyn PhysicalOptimizerRule + Send + Sync>);
+
+impl PhysicalOptimizerRule for KeptCounts {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        datafusion::physical_plan::statistics::kept(|| self.0.optimize(plan, config))
+    }
+
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn schema_check(&self) -> bool {
+        self.0.schema_check()
+    }
 }
 
 /// DataFusion's `ProjectionPushdown`, but not over a projection right above a filter that already
@@ -2526,8 +2547,8 @@ impl PhysicalOptimizerRule for FilterShares {
 }
 
 /// A share as a filter's estimate says it: a whole percent, 1% at least.
-fn percent(kept: f64) -> u8 {
-    (kept * 100.0).round().clamp(1.0, 100.0) as u8
+fn percent(kept: f64) -> f64 {
+    (kept * 100.0).round().clamp(1.0, 100.0)
 }
 
 /// `f` as two filters (`FilterShares`): its conditions DataFusion can't size, at the share Pondra
@@ -3160,7 +3181,10 @@ impl OptimizerRule for SemiJoinDown {
         // Any other set goes down only onto the smaller side: a table it filters before the joins
         // read it (TPC-DS q58's one week of dates: 0.8 s, DuckDB 0.05 s), not the big one whose rows
         // the joins above cut first.
-        let reduced = any_own_step(set, &mut |p| matches!(p, LogicalPlan::Aggregate(_) | LogicalPlan::Limit(_)));
+        let reduced = any_own_step(set, &mut |p| match p {
+            LogicalPlan::Sort(s) => s.fetch.is_some(), // (a LIMIT over a sort is the sort's own)
+            p => matches!(p, LogicalPlan::Aggregate(_) | LogicalPlan::Limit(_)),
+        });
         let kept = |m: &Size| m.share_in(size(set)?.rows, on.iter().map(|(_, x)| x));
         // (a side its keys cut to fewer rows than the other side's. Keys of a table and its filters alone, whose rows `size`
         // counts by the filters' share: a join's or a grouping's rows it guesses, and TPC-DS q10's customers who bought, store
@@ -4159,6 +4183,13 @@ mod tests {
         assert!(options_in("").is_empty());
     }
 
+    /// The three rules that ask each step for its inputs' rows keep the answers while they run (`KeptCounts`).
+    #[test]
+    fn the_rules_that_count_keep_their_counts() {
+        let kept = physical_rules().into_iter().filter(|r| format!("{r:?}").starts_with("KeptCounts(")).map(|r| r.name().to_string()).collect::<Vec<_>>();
+        assert_eq!(kept, ["join_selection", "shared_builds", "EnsureRequirements"]);
+    }
+
     /// A time's text given its seconds (`Seconds`) leaves its column the name that text gave it: an answer with no name of its
     /// own was refused, its plan's schema another than it had (XX000). The answers are Postgres 16.15's.
     #[tokio::test]
@@ -4617,7 +4648,7 @@ mod tests {
     /// column's scale in a ROLLUP's children (`rewrite_typed`) keeps the set's own name and answers.
     #[tokio::test]
     async fn a_decimal_product_is_the_same_answer_in_native_integers() {
-        use datafusion::arrow::array::{ArrayRef, Decimal128Array, Int32Array, RecordBatch};
+        use datafusion::arrow::array::{ArrayRef, Decimal128Array, Int16Array, Int32Array, Int64Array, RecordBatch};
         use datafusion::arrow::datatypes::{Field, Schema};
         let dec = |v: Vec<Option<i128>>, p: u8, s: i8| -> ArrayRef { Arc::new(Decimal128Array::from(v).with_precision_and_scale(p, s).unwrap()) };
         let table = |fields: Vec<Field>, columns: Vec<ArrayRef>| RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
@@ -4630,6 +4661,8 @@ mod tests {
                 Field::new("c", DataType::Decimal128(15, 4), false),
                 Field::new("n", DataType::Decimal128(10, 2), false),
                 Field::new("m", DataType::Decimal128(10, 2), false),
+                Field::new("h", DataType::Int16, false),
+                Field::new("q", DataType::Int64, true),
             ],
             vec![
                 Arc::new(Int32Array::from(vec![1, 1, 2, 2, 3])),
@@ -4638,6 +4671,8 @@ mod tests {
                 dec(vec![Some(5_000), Some(12_500), Some(-30_000), Some(1), Some(0)], 15, 4),
                 dec(vec![Some(1_234_567_890), Some(-150), Some(0), Some(5), Some(99)], 10, 2),
                 dec(vec![Some(-150), Some(200), Some(7), Some(5), Some(-99)], 10, 2),
+                Arc::new(Int16Array::from(vec![3, -4, i16::MAX, 0, i16::MIN])),
+                Arc::new(Int64Array::from(vec![Some(3), None, Some(i64::MAX), Some(-7), Some(i64::MIN)])),
             ],
         );
         let u = table(vec![Field::new("x", DataType::Decimal128(31, 4), true)], vec![dec(vec![Some(30_000), Some(-62_500), Some(3_086_419_725_308_500), Some(7)], 31, 4)]);
@@ -4651,6 +4686,11 @@ mod tests {
         }
         assert!(plan_of(&ctx, "SELECT a * b FROM t").await.contains("pondra_multiply"));
         assert!(!plan_of(&plain, "SELECT a * b FROM t").await.contains("pondra_multiply"));
+        // (a whole number is read as it is, with no cast; one cast to another DECIMAL than its type's keeps it)
+        for (sql, call) in [("SELECT q * n FROM t", "pondra_multiply(t.q, t.n)"), ("SELECT n * k FROM t", "pondra_multiply(t.n, t.k)"), ("SELECT CAST(k AS DECIMAL(12, 0)) * n FROM t", "pondra_multiply(CAST(t.k AS Decimal128(12, 0)), t.n)")] {
+            let plan = plan_of(&ctx, sql).await;
+            assert!(plan.contains(call), "{sql}: {call} in {plan}");
+        }
         let same = [
             "SELECT a * b FROM t ORDER BY k, a",
             "SELECT a * 1.5 FROM t ORDER BY k, a",
@@ -4667,6 +4707,9 @@ mod tests {
             "SELECT t.k, u.x FROM t JOIN u ON t.a * t.b = u.x ORDER BY t.k, u.x",
             "SELECT sum(a * b), avg(a * b) FROM t",
             "SELECT n * m FROM t ORDER BY k, a",
+            "SELECT q * b, b * q, k * n, h * a, q * 1.5, 2.25 * h, q * 0.5 * n FROM t ORDER BY k, a",
+            "SELECT sum(q * n), avg(k * a), sum(q * q * n) FROM t WHERE q BETWEEN -1000 AND 1000 AND h * a < 5000",
+            "SELECT CAST(q AS DECIMAL(20, 1)) * n, CAST(k AS DECIMAL(12, 0)) * n, CAST(q AS DECIMAL(20, 0)) * CAST(k AS DECIMAL(10, 0)) FROM t WHERE k < 3 AND q < 9 ORDER BY k, a",
         ];
         for sql in same {
             assert_eq!(answer(&ctx, sql).await, answer(&plain, sql).await, "{sql}: the types, names and answers without the rule");

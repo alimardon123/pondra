@@ -47,12 +47,25 @@ struct Far {
     less: bool,
 }
 
-/// The one key a RANGE frame is told by, and how its values' places in the order are told.
+/// The one key a RANGE frame is told by, or a max or a min picks by, and how its values' places in the order are told.
 #[derive(Debug, Clone)]
 struct Key {
     of: PhysicalSortExpr,
-    places: Places,
+    told: Told,
 }
+
+/// How a type's values are told as numbers that compare as they do.
+#[derive(Debug, Clone, Copy)]
+enum Told {
+    /// By a place of 64 bits (`packed_sort::places`).
+    Place(Places),
+    /// A DECIMAL's are its own, which may take more: a sum of DECIMALs has 19 digits and more.
+    Decimal,
+}
+
+/// The place of a NULL that comes before every value, or after: no value's, nor an edge's past them all (`Key::edges`).
+const FIRST: i128 = i128::MIN + 1;
+const LAST: i128 = i128::MAX - 1;
 
 /// How an aggregate over a frame is worked out (`Fold`).
 #[derive(Debug, Clone)]
@@ -130,16 +143,15 @@ fn key_of(order: &[PhysicalSortExpr], schema: &Schema, edges: &[&Edge]) -> Optio
     let [of] = order else { return None };
     let t = of.expr.data_type(schema).ok()?;
     let nothing = new_null_array(&t, 1);
-    let told = edges.iter().all(|e| {
+    let has_places = edges.iter().all(|e| {
         let Edge::Far(far) = e else { return true };
         match (moved(&nothing, far).map(|m| m.data_type().clone()), &t) {
-            // (a sum has a digit more; a place holds 18)
-            (Ok(DataType::Decimal128(digits, scale)), DataType::Decimal128(_, s)) => digits <= 19 && scale == *s,
+            (Ok(DataType::Decimal128(_, scale)), DataType::Decimal128(_, s)) => scale == *s, // (a sum has a digit more)
             (Ok(m), t) => m == *t && !t.is_unsigned_integer(), // (below 0 it has none)
             _ => false,
         }
     });
-    Some(Key { of: of.clone(), places: places(&t).filter(|_| told)? })
+    Some(Key { of: of.clone(), told: Told::of(&t).filter(|_| has_places)? })
 }
 
 /// Each of `keys` as far away as `far` says. An error where one is past its type's range.
@@ -169,9 +181,9 @@ fn exact(of: &AggregateFunctionExpr, schema: &Schema) -> bool {
 fn best(of: &AggregateFunctionExpr, schema: &Schema) -> Option<How> {
     let (descending, [x]) = (of.fun().name() == "min", &of.expressions()[..]) else { return None };
     let t = x.data_type(schema).ok()?;
-    let told = matches!(of.fun().name(), "max" | "min") && *of.field().data_type() == t && !matches!(t, DataType::Boolean | DataType::Decimal128(19.., _));
+    let picks = matches!(of.fun().name(), "max" | "min") && *of.field().data_type() == t && t != DataType::Boolean;
     let key = PhysicalSortExpr::new(Arc::clone(x), SortOptions { descending, nulls_first: true }); // (the best is the last in this order)
-    Some(How::Best(Key { of: key, places: places(&t).filter(|_| told)? }, t))
+    Some(How::Best(Key { of: key, told: Told::of(&t).filter(|_| picks)? }, t))
 }
 
 /// Where a run of tied rows stands: its rows, the first of its group and the first past what is known of it, and its first and
@@ -227,14 +239,14 @@ struct Best {
     at: u64,
     places: VecDeque<i128>,
     stand: VecDeque<(u64, i128)>,
-    picks: Vec<Option<u64>>,
+    picks: Vec<Option<i128>>,
 }
 
 impl Best {
     /// Takes in the rows up to `to`. Where no frame leaves a row out (`slides`), only the best of them stands.
     fn take_in(&mut self, to: u64, slides: bool) {
         for (row, place) in (self.at..to).zip(self.places.drain(..(to - self.at) as usize)) {
-            if place < 0 || !slides && self.stand.front().is_some_and(|(_, best)| *best >= place) {
+            if place == FIRST || !slides && self.stand.front().is_some_and(|(_, best)| *best >= place) {
                 continue; // (a NULL is no value)
             }
             while self.stand.back().is_some_and(|(_, last)| *last <= place) {
@@ -365,7 +377,7 @@ impl Frame {
                 while slides && best.stand.front().is_some_and(|(row, _)| *row < from) {
                     best.stand.pop_front();
                 }
-                best.picks.push(best.stand.front().map(|(_, place)| *place as u64));
+                best.picks.push(best.stand.front().map(|(_, place)| *place));
             }
             Fold::ByRow { frame, at, said, out, none } => {
                 if (from, to) != (self.from, self.to) {
@@ -413,7 +425,11 @@ impl Frame {
             }
             Fold::Best(best) => {
                 let least = best.key.of.options.descending;
-                Ok(placed(&best.of, best.picks.drain(..).map(|p| p.map(|p| if least { !p } else { p })))?)
+                let picks = best.picks.drain(..).map(|p| p.map(|p| if least { !p } else { p }));
+                Ok(match best.of {
+                    DataType::Decimal128(digits, scale) => Arc::new(picks.collect::<Decimal128Array>().with_precision_and_scale(digits, scale)?),
+                    _ => placed(&best.of, picks.map(|p| p.map(|p| p as u64)))?,
+                })
             }
             Fold::ByRow { out, .. } => Ok(Arc::new(Float64Array::from(std::mem::take(out)))),
             Fold::Each { rows, out, .. } => {
@@ -450,19 +466,35 @@ fn by_row(plan: &Framed) -> Option<Fold> {
     Some(Fold::ByRow { frame, at: 0, said: none, out: vec![], none })
 }
 
+impl Told {
+    fn of(t: &DataType) -> Option<Told> {
+        match t {
+            DataType::Decimal128(..) => Some(Told::Decimal),
+            t => places(t).map(Told::Place),
+        }
+    }
+}
+
 impl Key {
     /// Each of `values`' place in the order, a NULL's before or after them all.
     fn of_values(&self, values: &ArrayRef) -> Result<Vec<i128>> {
-        let (mut told, order) = (vec![], self.of.options);
-        if !(self.places)(values, &mut told) {
-            return internal_err!("a key's place is past 64 bits");
-        }
-        let null = if order.nulls_first { -1 } else { 1 << 64 };
-        let place = |(i, v): (usize, u64)| match values.is_valid(i) {
-            true => i128::from(if order.descending { !v } else { v }),
-            false => null,
+        let (nulls, order) = (values.nulls(), self.of.options);
+        let null = if order.nulls_first { FIRST } else { LAST };
+        let place = |(i, v): (usize, i128)| match nulls.is_some_and(|n| n.is_null(i)) {
+            true => null,
+            // (a key that a frame's offset moved past 38 digits is still not past the NULLs; `!` turns the order round, below 0 too)
+            false => (if order.descending { !v } else { v }).clamp(FIRST + 1, LAST - 1),
         };
-        Ok(told.into_iter().enumerate().map(place).collect())
+        match self.told {
+            Told::Decimal => Ok(values.as_primitive::<Decimal128Type>().values().iter().copied().enumerate().map(place).collect()),
+            Told::Place(places) => {
+                let mut told = vec![];
+                if !places(values, &mut told) {
+                    return internal_err!("a key's place is past 64 bits");
+                }
+                Ok(told.into_iter().map(i128::from).enumerate().map(place).collect())
+            }
+        }
     }
 
     /// Where the frame of each of `values`' rows has its edge: past every row before it, or after it, where the key there would be past

@@ -61,6 +61,14 @@ fn node(handle: u64) -> anyhow::Result<Arc<Opened>> {
         .ok_or_else(|| anyhow::anyhow!("no node is open with handle {handle} (it was closed, or never opened): open the lake again"))
 }
 
+/// Takes the process's environment for the library's threads to read (a bucket's keys, a setting): called where nothing changes it
+/// meanwhile, before `pondra_open` and before a request that is to see what changed since. Python calls it holding its lock, which each
+/// `os.environ[…] = …` holds too. A host that never calls it is read once, at its first open.
+#[no_mangle]
+pub extern "C" fn pondra_environment() {
+    caught((), || Ok(pondra::env::take()))
+}
+
 /// Opens a node in this process from a JSON object of options (`lake`, `addr`, `owner`, `python`,
 /// `attach`, and settings by name): its handle once it serves, or 0.
 #[no_mangle]
@@ -70,6 +78,7 @@ pub unsafe extern "C" fn pondra_open(options_json: *const c_char) -> u64 {
 
 /// A node opened from its options, kept under a new handle (the C ABI's and Node-API's alike).
 fn open_node(options: &str) -> anyhow::Result<u64> {
+    pondra::env::take_once();
     let opened = Opened::open_json(options)?;
     let handle = NEXT.fetch_add(1, SeqCst);
     NODES.lock().unwrap_or_else(PoisonError::into_inner).insert(handle, Arc::new(opened));
