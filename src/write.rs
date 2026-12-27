@@ -3291,7 +3291,7 @@ impl<'a> Load<'a> {
         let sink = Arc::new(Sink::default()); // (this try's: a second makes its own)
         let streams = streams.into_iter().map(|rows| match &rules {
             Some((t, names)) => shaped_stream(lake.arc(), t.clone(), table, names.clone(), at, zone.clone(), scope.clone(), rows, sink.clone()),
-            None => refusals(rows),
+            None => rows,
         }).map(|rows| match stamp {
             Some(reserved) => crate::sys::stamp_stream(rows, next.clone(), reserved),
             None => Ok(rows),
@@ -3335,7 +3335,7 @@ fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, name
     }).collect();
     let out = Arc::new(datafusion::arrow::datatypes::Schema::new(stored));
     let (schema, table) = (out.clone(), table.to_string());
-    let shaped = refusals(rows).then(move |b| {
+    let shaped = rows.then(move |b| {
         let (lake, t, table, names, out, sink, scope, zone) = (lake.clone(), t.clone(), table.clone(), names.clone(), out.clone(), sink.clone(), scope.clone(), zone.clone());
         async move {
             let rows = crate::rules::Rows::Named(crate::zones::given(b?, zone.as_deref())?, crate::rules::left_out(&t, &names));
@@ -3346,15 +3346,6 @@ fn shaped_stream(lake: Arc<Lake>, t: Arc<crate::rules::Table>, table: &str, name
         }
     });
     Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, shaped))
-}
-
-/// `rows`, a value its reader refuses as its column's type (`read_csv`'s `types`) refused in the words a cast's refusal has
-/// (`casts::parse_refusal`).
-fn refusals(rows: datafusion::execution::SendableRecordBatchStream) -> datafusion::execution::SendableRecordBatchStream {
-    use futures::StreamExt;
-    let schema = rows.schema();
-    let worded = rows.map(|b| b.map_err(|e| crate::casts::parse_refusal(&e.to_string()).unwrap_or(e)));
-    Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, worded))
 }
 
 /// A write rule's refusal as a stream's error: a DataFusion error (a cast's, `casts::into`) as it is, a coded refusal or a
@@ -5878,11 +5869,11 @@ pub(crate) fn once_mark(job: Option<&str>, d: &crate::ddl::Ddl) -> Option<String
     // (a refresh, a backup's or a restore's run, a location's move: `ddl_here` runs them outside the lake's lock, so a check
     // then a mark can't hold; they are records of their own. A pin, an unpin and a backup's take are renewals that never
     // travel with a job: a frozen lake's catalog refuses their `p/` put. A staged step: its job's `sys::next` does the once.
-    // Views made again together, made once more, are as they were made)
+    // Views made again together, made once more, are as they were made. A REINDEX asked again finds nothing left to do)
     // (a CTAS's undo, `made_drop`: `made_by` keeps it to the table its job made, so it runs again; a mark would answer a
     // retried statement's second undo as done and leave the table it made again, 12-13 audit L1)
     if matches!(d, Ddl::Refresh { .. } | Ddl::RefreshView { .. } | Ddl::SetLocation { .. } | Ddl::BackupDatabase { .. } | Ddl::RestoreDatabase { .. }
-        | Ddl::Backup(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Staged { .. } | Ddl::Remade { .. } | Ddl::DropTable { made_by: Some(_), .. })
+        | Ddl::Index(crate::index::Change::Rebuild { .. }) | Ddl::Backup(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Staged { .. } | Ddl::Remade { .. } | Ddl::DropTable { made_by: Some(_), .. })
     {
         return None;
     }
@@ -6170,6 +6161,10 @@ pub async fn ddl_here(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
 /// stopped halfway, some of them would be missing.
 pub(crate) async fn ddl_led(app: &crate::app::App, d: crate::ddl::Ddl, by: &crate::auth::Principal, job: Option<&str>) -> Result<Value> {
     let leads = |app: &crate::app::App| app.seq.clone().context("this node leads no more");
+    if let crate::ddl::Ddl::Index(crate::index::Change::Rebuild { name, index }) = &d {
+        leads(app)?;
+        return app.reindex(name, *index).await; // (outside the lake's lock, but to land its copies)
+    }
     if !matches!(d, crate::ddl::Ddl::Remade { .. }) {
         return ddl_here(&app.lake, &*leads(app)?, &app.lock, d, by, job).await;
     }

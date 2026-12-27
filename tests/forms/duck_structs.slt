@@ -181,3 +181,15 @@ query I
 SELECT c['a\b'] FROM dsq3
 ----
 5
+
+# A list of STRUCTs that hold a STRUCT is a list: the brackets after a >> are the outer type's.
+statement ok
+CREATE TABLE nested_list (s STRUCT(a INT, b STRUCT(p INT))[])
+
+statement ok
+INSERT INTO nested_list VALUES ([{'a': 1, 'b': {'p': 2}}, {'a': 3, 'b': {'p': 4}}])
+
+query TI
+SELECT s, (s[2]).b.p FROM nested_list
+----
+[{a: 1, b: {p: 2}}, {a: 3, b: {p: 4}}] 4

@@ -265,7 +265,7 @@ fn classed(p: &str) -> Option<Share> {
     use Share::*;
     Some(match p {
         // (a comment or a fact (`cm`, `ab`) is its object's: `object_taken`)
-        "ns/" | "t/" | "q/" | "v/" | "sq/" | "ix/" | "ty/" | "r/" | "j/" | "k/" | "cm/" | "ab/" => BySchema,
+        "ns/" | "t/" | "q/" | "v/" | "sq/" | "ix/" | "ty/" | "r/" | "j/" | "k/" | "fd/" | "cm/" | "ab/" => BySchema,
         // (what a pull request needs to run the migrations it has run: `dm`, `df`; the producers' and views' marks, and the
         // database's settings, installed extensions (their functions are the database's, no schema's) and the lake's format: none
         // holds a row or a project's code)
@@ -274,9 +274,9 @@ fn classed(p: &str) -> Option<Share> {
         // the schemas taken; the loads of the tables taken, `ld`)
         "u/" | "dp/" | "ld/" => Filtered,
         // (the logs (`s/`, `d/`): their rows are every schema's, so the rows not yet in files are folded instead; sign-ins, keys,
-        // secrets, shares, attachments, pins, plans waiting, locks, dropped definitions, workspace-bound records, feeds, replicas)
+        // secrets, shares, attachments, pins, plans waiting, locks, dropped definitions, workspace-bound records, replicas)
         "s/" | "d/" | "jt/" | "pn/" | "pa/" | "dl" | "bs" | "a/" | "cn/" | "o/" | "xo/" | "ex/" | "e/" | "sh/" | "sr/" | "ip/"
-        | "zb/" | "x/" | "i/" | "f/" | "wu/" | "fd/" | "dt/" | "dk/" | "rf/" | "fu/" | "dep/" | "z/auth" | "z/protect" | "z/signed"
+        | "zb/" | "x/" | "i/" | "f/" | "wu/" | "dt/" | "dk/" | "rf/" | "fu/" | "dep/" | "z/auth" | "z/protect" | "z/signed"
         | "z/identity" | "bk" | "quiet" | "m" | "mt" => Out,
         _ => return None,
     })
@@ -948,7 +948,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     // (what a branch never takes: the kinds the registry marks `Leave` (a secret, a share and a
     // recipient, with their comments: a branch hands nothing to another company), and the catalog's
     // own keys, which no kind has)
-    let mut deny: Vec<String> = ["z/", "x/", "i/", "dt/", "dk/", "jt/", "pn/", "pa/", "fd/", "s/", "d/"].iter().map(|p| p.to_string()).collect(); // (`pa/`: a plan waiting for an approval is the database's own)
+    let mut deny: Vec<String> = ["z/", "x/", "i/", "dt/", "dk/", "jt/", "pn/", "pa/", "s/", "d/"].iter().map(|p| p.to_string()).collect(); // (`pa/`: a plan waiting for an approval is the database's own)
     for k in all_kinds().filter(|k| k.on_clone == OnClone::Leave) {
         deny.push(k.prefix.to_string());
         deny.push(format!("cm/{}/", k.family));
@@ -975,7 +975,7 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
         };
         Some(crate::rules::whole::tables_of(&rules)) // (one that won't read fails below)
     }).flatten().collect();
-    let (mut tables, mut tiered, mut marks, mut loose, mut waiting) = (0, end, BTreeMap::new(), vec![], vec![]);
+    let (mut tables, mut tiered, mut marks, mut loose, mut waiting, mut held) = (0, end, BTreeMap::new(), vec![], vec![], vec![]);
     for (k, v) in &snap {
         let (prefix, name) = k.split_once('/').map_or((k.as_str(), ""), |(p, n)| (p, n));
         match prefix {
@@ -1031,6 +1031,8 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
             "v" | "q" | "w" | "k" | "ix" | "ty" if !wanted(name) => {} // (an index and an enum type are their schema's too)
             "ns" if !m.schemas.is_empty() && !m.schemas.iter().any(|s| s == name) => {}
             "w" if rows.withholds_bound(k) => {}
+            // (nor the place in its topic of a view that comes without its rows: resumed, it starts where it was made to start)
+            "p" if name.strip_prefix("feed:").and_then(|f| f.rsplit_once(':')).is_some_and(|(view, _)| rows.withholds(view)) => {}
             "p" | "g" | "w" if !m.data => {} // (`g/`: the expiries of `p/`'s marks, and the old marks' cursor)
             "j" => {
                 // (nothing in a branch reaches the outside on its own: ALTER TASK … RESUME)
@@ -1041,11 +1043,20 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
                 }
                 puts.push((k.clone(), json(&task)));
             }
+            "fd" => {
+                // (nor does it read from there: ALTER MATERIALIZED VIEW … RESUME, which goes on from the base's place in the topic, `p/`)
+                puts.push((k.clone(), crate::views::held(v).with_context(|| k.clone())?.unwrap_or_else(|| v.to_vec())));
+                held.push(name.to_string());
+            }
             _ => puts.push((k.clone(), v.to_vec())),
         }
     }
     if !waiting.is_empty() {
         loose.push(format!("waiting in this branch, as they were its base's (bind each here, or it refuses): {}", waiting.join(", ")));
+    }
+    if !held.is_empty() {
+        crate::views::feeds_may_hold(lake).await?;
+        loose.push(format!("views of topics suspended in this branch (ALTER MATERIALIZED VIEW name RESUME, once it should read them): {}", held.join(", ")));
     }
     // The maker owns what it made: a superuser there, whatever it may do in the database it was made
     // from. (Whether the base's users were copied above or not, `"u" if away`, its record is this one.)
@@ -1137,14 +1148,18 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
     Ok(out)
 }
 
-/// A digest of the records that hold what a user defined: those under a kind's prefix (`objects::all_kinds`) or a comment's
-/// (`objects::PREFIXES`), as `make` takes them and `own_writes` reads them back. A table counts as its key and its columns
+/// The prefixes of the records that hold what a user defined: each kind's, a comment's, and a topic's view's (its feed), once each.
+fn defining() -> std::collections::BTreeSet<&'static str> {
+    all_kinds().map(|k| k.prefix).chain(crate::objects::PREFIXES.iter().map(|p| p.prefix)).chain([crate::views::FEEDS.prefix]).collect()
+}
+
+/// A digest of the records that hold what a user defined (`defining`), as `make` takes them and `own_writes` reads them back. A table counts as its key and its columns
 /// (`logical_columns`: a file, a tiering or a compaction moves none of them, ALTER TABLE does); a table whose name holds `$`
 /// (the run log, the audit, the history, a staged or a deleted table) is left out, and one whose value doesn't parse counts
 /// as its bytes. Each other record counts as its key and value. A key given twice counts once, its last value (as a commit
 /// does), and the digest is over the keys in order.
 pub(crate) fn definitions<'a>(records: impl Iterator<Item = (&'a str, &'a [u8])>) -> u64 {
-    let kinds: Vec<&str> = all_kinds().map(|k| k.prefix).chain(crate::objects::PREFIXES.iter().map(|p| p.prefix)).collect();
+    let kinds = defining();
     let mut defs: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
     for (key, value) in records.filter(|(k, _)| kinds.iter().any(|p| k.starts_with(p))) {
         match key.strip_prefix("t/") {
@@ -1178,11 +1193,8 @@ pub(crate) fn definitions<'a>(records: impl Iterator<Item = (&'a str, &'a [u8])>
 pub async fn own_writes(branch: &Lake) -> Result<bool> {
     let made = branch.cat.get::<Bases>(BASES).await?.and_then(|b| b.made);
     let n = branch.cat.get::<u64>("n").await?.unwrap_or(0);
-    let mut prefixes: Vec<&str> = all_kinds().map(|k| k.prefix).chain(crate::objects::PREFIXES.iter().map(|p| p.prefix)).collect();
-    prefixes.sort_unstable();
-    prefixes.dedup();
     let mut records = vec![];
-    for p in prefixes {
+    for p in defining() {
         records.extend(branch.cat.scan_raw(p, &format!("{}0", p.trim_end_matches('/'))).await?);
     }
     let defs = definitions(records.iter().map(|(k, v)| (k.as_str(), &v[..])));
@@ -1437,6 +1449,13 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
         ensure!(ours.get(*v).is_none_or(|o| serde_json::to_value(o).ok() == serde_json::to_value(t).ok()), crate::codes::coded("55000", format!("{v} is defined here otherwise than in {}: drop it, REFRESH, then make it again", me.base)));
         ensure!(t.emit.is_none() && t.sessions.is_none() && t.join.is_none(), crate::codes::coded("55000", format!("{v} keeps state of its own (a window, sessions or a stream join): drop it, REFRESH, then make it again")));
     }
+    // (a topic's view: its rows and its place in the topic are of the topic and query it had there)
+    for t in &set {
+        if let Some(own) = crate::views::FEEDS.get(&lake.cat, t).await? {
+            let base: Option<crate::views::Feed> = snap.get(&crate::views::feed_key(t)).map(|v| serde_json::from_slice(v)).transpose()?;
+            ensure!(base.is_some_and(|b| (b.topic, b.sql) == (own.topic, own.sql)), crate::codes::coded("55000", format!("{t} is defined here otherwise than in {}: drop it, REFRESH, then make it again", me.base)));
+        }
+    }
     // (each with its `$deleted` and the running totals of its whole-table rules, as the base has them)
     let totals = |t: &String| -> Vec<String> {
         let rules = match theirs.get(t) {
@@ -1518,6 +1537,17 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
         if let Some(p) = snap.get(&key) {
             puts.push((key, p.to_vec()));
             fills.push(fill);
+        }
+    }
+    // (a topic's view: its place in the topic is that of the rows it has, or RESUME would read some of them again)
+    for t in &all {
+        if lake.cat.get::<serde_json::Value>(&crate::views::feed_key(t)).await?.is_some() {
+            let own = crate::ddl::feed_offsets(lake, t).await?;
+            let under = crate::store::producer_key(&format!("feed:{t}:"));
+            let theirs: Vec<_> = snap.iter().filter(|(k, _)| k.starts_with(&under) && !rows.withholds(t)).map(|(k, v)| (k.clone(), v.to_vec())).collect();
+            gone.extend(own.iter().filter(|k| !theirs.iter().any(|(o, _)| o == *k)).cloned());
+            fills.extend(own.into_iter().chain(theirs.iter().map(|(k, _)| k.clone())).map(|k| k[2..].to_string()));
+            puts.extend(theirs);
         }
     }
     // (what is here without its base's rows from now on: what came with them isn't, and a view emptied is)

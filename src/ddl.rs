@@ -489,7 +489,7 @@ pub async fn unclaimed(lake: &Lake, name: &str) -> Result<()> {
 
 /// A statement that changes what the lake holds, not its rows: the leader carries it out.
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum Ddl {
     CreateSchema { name: String, if_not_exists: bool, #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")] defaults: std::collections::BTreeMap<String, String> }, // (`defaults`: CREATE SCHEMA … WITH (default_table_format = …), `set.rs`)
     DropSchema { name: String, if_exists: bool, cascade: bool },
@@ -574,7 +574,12 @@ pub enum Ddl {
     Remade { views: Vec<Ddl> }, // `pondra apply`: views changed and those that follow them, made again together, all of them or none (`remake`)
     Staged { name: String, job: String, step: Step }, // CREATE OR REPLACE MATERIALIZED VIEW in steps: the new one made under `sys::next(name, job)`, then swapped in (`write::ddl_listed`)
     DetachView { name: String },                             // ALTER MATERIALIZED VIEW v DETACH: its rows stop following, and stay a table
-    SuspendView { name: String, suspended: bool },            // ALTER MATERIALIZED VIEW v SUSPEND | RESUME: one that runs its query again holds still (M17)
+    SuspendView { // ALTER MATERIALIZED VIEW v SUSPEND | RESUME [FROM …]: one that runs its query again holds still (M17), or a topic's
+        name: String,
+        suspended: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<crate::views::ReadFrom>, // (a topic's view: where it reads on from)
+    },
     KeepView { name: String, set: Vec<(String, String)>, reset: Vec<String> }, // ALTER MATERIALIZED VIEW v SET (lateness = '…') | RESET (idle): how it's kept (M5)
     About(crate::about::Change), // ALTER TABLE | [MATERIALIZED] VIEW | SCHEMA x [ALTER [COLUMN] c] SET (label = …) | RESET (…): what it means (`about.rs`)
     Question(crate::questions::Change), // ALTER SCHEMA | VIEW x ADD QUESTION … | DROP QUESTION …: its verified questions (`questions.rs`)
@@ -586,6 +591,7 @@ pub enum Ddl {
     Type(crate::types::Change),                              // CREATE TYPE … AS ENUM, ALTER TYPE, DROP TYPE (`types.rs`)
     Constraint { table: String, change: crate::constraints::Change }, // ALTER TABLE … ADD | DROP CONSTRAINT (`constraints.rs`)
 }
+pondra_base::kind_inside!(Ddl, "op");
 
 impl Ddl {
     /// The tables it makes, changes or drops, by the names it gives them (`write::Stmt::wrote`): none for what isn't a table's, a
@@ -711,7 +717,7 @@ fn in_another<'a>(lake: &Lake, d: &'a Ddl) -> Option<(&'static str, &'a str)> {
         Ddl::CreateMaterialized { name, .. } => ("CREATE MATERIALIZED VIEW", name),
         Ddl::DropView { name, .. } => ("DROP VIEW", name),
         Ddl::DetachView { name } => ("ALTER MATERIALIZED VIEW … DETACH", name),
-        Ddl::SuspendView { name, suspended } => (if *suspended { "ALTER MATERIALIZED VIEW … SUSPEND" } else { "ALTER MATERIALIZED VIEW … RESUME" }, name),
+        Ddl::SuspendView { name, suspended, .. } => (if *suspended { "ALTER MATERIALIZED VIEW … SUSPEND" } else { "ALTER MATERIALIZED VIEW … RESUME" }, name),
         Ddl::KeepView { name, .. } => ("ALTER MATERIALIZED VIEW … SET", name),
         Ddl::CreateRoutine { name, routine, .. } => (if routine.kind == crate::expander::Kind::Procedure { "CREATE PROCEDURE" } else { "CREATE FUNCTION" }, name),
         Ddl::DropRoutine { name, .. } => ("DROP FUNCTION", name), // (or a procedure: the text says which, the name is the same)
@@ -793,7 +799,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
             },
         },
         Ddl::DetachView { name } => Ddl::DetachView { name: here(name) },
-        Ddl::SuspendView { name, suspended } => Ddl::SuspendView { name: here(name), suspended },
+        Ddl::SuspendView { name, suspended, from } => Ddl::SuspendView { name: here(name), suspended, from },
         Ddl::KeepView { name, set, reset } => Ddl::KeepView { name: here(name), set, reset },
         Ddl::ViewFacts { view, if_exists, change } => Ddl::ViewFacts { view: here(view), if_exists, change },
         Ddl::PlaceViewColumn { view, column, place, materialized } => Ddl::PlaceViewColumn { view: here(view), column, place, materialized },
@@ -840,7 +846,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         Ddl::Remade { .. } => bail!("views made again together take the lake's lock themselves"), // (`write::ddl_here`: `remake`)
         Ddl::Staged { name, job, step } => staged(lake, &name, &job, step, by).await,
         Ddl::DetachView { name } => detach_view(lake, &new_name(lake, &name).await?).await,
-        Ddl::SuspendView { name, suspended } => crate::rerun::suspend(lake, &new_name(lake, &name).await?, suspended).await,
+        Ddl::SuspendView { name, suspended, from } => suspend_view(lake, &new_name(lake, &name).await?, suspended, from).await,
         Ddl::KeepView { name, set, reset } => crate::views::keep(lake, &new_name(lake, &name).await?, &set, &reset).await,
         Ddl::About(c) => crate::about::apply(lake, c).await,
         Ddl::Question(c) => crate::questions::apply(lake, c).await,
@@ -1953,8 +1959,7 @@ pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: b
     // (kept or not: a rename or CREATE onto the name in the same commit takes it before the commit)
     let _held = match (kept, lake.to.get()) {
         (true, _) => Some(still(lake, &[name.to_string(), deleted.clone()]).await?),
-        (false, Some(crate::log::To::Local(seq))) => Some(seq.hold(&[name.to_string(), deleted.clone()]).await?),
-        (false, _) => None,
+        (false, _) => rows_held(lake, &[name.to_string(), deleted.clone()]).await?,
     };
     let meta = lake.cat.get::<TableMeta>(&table_key(name)).await?.ok_or_else(|| anyhow::anyhow!("no table {name}"))?; // (its rows in files now: the entry as it is)
     let (puts, from, _) = set_aside(lake, name, &meta, kept, false, purge, by).await?;
@@ -5160,6 +5165,15 @@ pub(crate) async fn is_materialized(lake: &Lake, name: &str) -> Result<bool> {
 /// The feed of topic's view `name`, if it is one.
 async fn feed_of(lake: &Lake, name: &str) -> Result<Option<crate::views::Feed>> { lake.cat.get(&crate::views::feed_key(name)).await }
 
+/// `ALTER MATERIALIZED VIEW name SUSPEND | RESUME [FROM …]`, whichever keeps it: a topic's feed, or its query run again.
+async fn suspend_view(lake: &Lake, name: &str, suspended: bool, from: Option<crate::views::ReadFrom>) -> Result<Value> {
+    if let Some(feed) = feed_of(lake, name).await? {
+        return crate::views::hold_feed(lake, name, feed, suspended, from).await;
+    }
+    ensure!(from.is_none(), crate::codes::coded("0A000", format!("{name} reads no topic, so RESUME takes no FROM: it catches up with what its tables hold")));
+    crate::rerun::suspend(lake, name, suspended).await
+}
+
 /// Is `name` a view of any kind that DROP VIEW takes (`drop_view`)?
 pub(crate) async fn view_there(lake: &Lake, name: &str) -> Result<bool> {
     Ok(lake.cat.get::<StoredView>(&query_key(name)).await?.is_some() || feed_of(lake, name).await?.is_some() || materialized_entry(lake, name).await?.is_some())
@@ -5833,7 +5847,7 @@ impl Before {
                 if !facts.is_empty() {
                     crate::facts::keep(&mut d, &facts);
                 }
-                (vec![d], false)
+                (vec![d], f.suspended)
             }
             None => {
                 let Some((_, view)) = materialized_entry(lake, name).await? else { return Ok(None) };
@@ -5877,8 +5891,8 @@ impl Before {
                 for d in made {
                     apply(lake, d, by).await?;
                 }
-                if suspended {
-                    crate::rerun::suspend(lake, name, true).await?;
+                if suspended || feed_of(lake, name).await?.is_some_and(|f| f.suspended) { // (a feed made in a branch is; the one there may have been resumed)
+                    suspend_view(lake, name, suspended, None).await?;
                 }
                 match meant {
                     Some(meant) => crate::about::carry(lake, name, meant).await,
@@ -5961,7 +5975,26 @@ async fn made_again(lake: &Lake, name: &str, view: &crate::views::View) -> Resul
 }
 
 /// A materialized view's (or topic's view's) drop up to its commit: `drop_view` commits it, `create_view` with its own (L4).
-struct ViewDropping { puts: Vec<(String, Vec<u8>)>, gone: Vec<String>, copies: Vec<Copies>, producers: Vec<String>, out: Value, kind: Option<&'static str> }
+pub(crate) struct ViewDropping {
+    puts: Vec<(String, Vec<u8>)>,
+    gone: Vec<String>,
+    copies: Vec<Copies>,
+    producers: Vec<String>,
+    out: Value,
+    kind: Option<&'static str>,
+    // (`rows_held`, until the sequencer knows that the view is gone: `dropped`)
+    _held: Option<crate::log::Hold>,
+}
+
+/// `tables`, a view's that is being dropped, held at the sequencer: every flush with rows for one that was sequenced before is in, and none
+/// comes later. One on its way would land past where a view or table made next under the name starts (`TableMeta::starts_at`, the last
+/// commit seen), and its rows of the old view be read as the new one's, counted twice (12-27: 1 in 10 of DROP then CREATE under writes).
+async fn rows_held(lake: &Lake, tables: &[String]) -> Result<Option<crate::log::Hold>> {
+    match lake.to.get() {
+        Some(crate::log::To::Local(seq)) => Ok(Some(seq.hold(tables).await?)),
+        _ => Ok(None),
+    }
+}
 
 impl ViewDropping {
     /// Its commit is in: its copies' objects go, the log forgets its producers.
@@ -5977,7 +6010,7 @@ impl ViewDropping {
 
 /// `drop_view`'s work for materialized view (or topic's view) `name`, up to its commit; None for neither.
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
-fn view_dropping<'a>(lake: &'a Lake, name: &'a str, removal: Removal<'a>) -> futures::future::BoxFuture<'a, Result<Option<ViewDropping>>> {
+pub(crate) fn view_dropping<'a>(lake: &'a Lake, name: &'a str, removal: Removal<'a>) -> futures::future::BoxFuture<'a, Result<Option<ViewDropping>>> {
     Box::pin(view_dropping_body(lake, name, removal))
 }
 
@@ -5988,11 +6021,12 @@ async fn view_dropping_body(lake: &Lake, name: &str, removal: Removal<'_>) -> Re
         if removal.is_users() {
             ensure_unread(lake, name, "read", Some(format!("DROP VIEW {name} CASCADE"))).await?;
         }
+        let _held = rows_held(lake, &[name.to_string()]).await?;
         let offsets = feed_offsets(lake, name).await?;
         let gone: Vec<String> = [crate::views::feed_key(name), table_key(name)].into_iter().chain(offsets.iter().cloned()).collect();
         let (unshared, from) = crate::shares::tables_moved(lake, &[(name, None)]).await?;
         let producers = offsets.into_iter().map(|k| k[2..].to_string()).collect(); // (its offsets: made again, it starts over)
-        return Ok(Some(ViewDropping { puts: unshared, gone, copies: vec![], producers, out: left_shares(j!({"view": name, "dropped": true}), from), kind: None }));
+        return Ok(Some(ViewDropping { puts: unshared, gone, copies: vec![], producers, out: left_shares(j!({"view": name, "dropped": true}), from), kind: None, _held }));
     }
     let shown = name;
     let Some((entry, view)) = materialized_entry(lake, name).await? else { return Ok(None) }; // (EMIT FINAL's entry is `{name}$open`, with its partial rows)
@@ -6008,6 +6042,7 @@ async fn view_dropping_body(lake: &Lake, name: &str, removal: Removal<'_>) -> Re
     let mut gone: Vec<String> = [crate::views::view_key(name), crate::views::open_key(job)].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
     let mut tables: Vec<String> = view_tables(name, &view);
     tables.insert(1 + usize::from(kept.is_some()), crate::sys::deleted(name)); // (its table's old rows: after its kept table, before a MATCH_RECOGNIZE's)
+    let _held = rows_held(lake, &tables).await?;
     // (the lasting ids a kept copy keeps for UNDROP: the view's entry's, and its table's, read below)
     let mut ids: Vec<(String, String)> = vec![];
     if by.is_some() {
@@ -6038,7 +6073,7 @@ async fn view_dropping_body(lake: &Lake, name: &str, removal: Removal<'_>) -> Re
         let made = made_again(lake, shown, &view).await?;
         unshared.extend(crate::undrop::aside_made(lake, "materialized view", shown, made, ids, by).await?);
     }
-    Ok(Some(ViewDropping { puts: unshared, gone, copies, producers, out: left_shares(j!({"view": shown, "dropped": true}), from), kind: by.map(|_| "materialized view") }))
+    Ok(Some(ViewDropping { puts: unshared, gone, copies, producers, out: left_shares(j!({"view": shown, "dropped": true}), from), kind: by.map(|_| "materialized view"), _held }))
 }
 
 /// `DROP VIEW` or `DROP MATERIALIZED VIEW`: a stored view, or a live one with its tables and state
@@ -6088,6 +6123,11 @@ async fn materialized(lake: &Lake, name: &str, sql: String, mut options: std::co
             return Err(e);
         }
         let way = crate::explain_view::notice(name, None); // (how it is kept, in EXPLAIN's words for a topic's view, M17)
+        let held = feed_of(lake, name).await?.is_some_and(|f| f.suspended);
+        let way = match held {
+            true => format!("{way}; it is suspended, as nothing in a branch reads from outside on its own: ALTER MATERIALIZED VIEW {} RESUME starts it", crate::objects::name_sql(name)),
+            false => way,
+        };
         return Ok(j!({"view": name, "feed": true, "notice": way}));
     }
     crate::views::followable(&sql)?;
