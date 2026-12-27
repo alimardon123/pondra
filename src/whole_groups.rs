@@ -8,7 +8,7 @@
 
 use crate::text;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{Column, Result};
+use datafusion::common::{Column, DataFusionError, Result};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::{Aggregate, Expr as Planned, GroupingSet, LogicalPlan};
 use datafusion::sql::parser::Statement;
@@ -209,14 +209,32 @@ fn place(key: &Expr) -> Option<usize> {
     }
 }
 
+/// `stmt`, which `sql` was read as, planned: its GROUP BYs written so where it has such. Every planning of a statement goes through
+/// here, the ones after a refusal too (`engine::planned_in`): each planned another way added a key's column to every set again.
+pub fn planned<'a>(state: &'a SessionState, sql: &str, stmt: Statement) -> futures::future::BoxFuture<'a, Result<LogicalPlan>> {
+    let whole = wanted(sql).then(|| whole(&stmt)).flatten();
+    Box::pin(async move {
+        match whole {
+            Some(w) => w.planned(state, stmt).await,
+            None => state.statement_to_plan(stmt).await,
+        }
+    })
+}
+
+/// What a refusal of `Whole::planned`'s says to write.
+const NAME_THEM: &str = "name every column of the SELECT in the GROUP BY";
+
+/// Whether `e` is one of those: it says what to write, where the refusal before it may not.
+pub fn refused(e: &DataFusionError) -> bool { e.to_string().contains(NAME_THEM) }
+
 /// A statement whose GROUP BYs are written so, and the columns that their sets name.
-pub struct Whole {
+struct Whole {
     stmt: Statement,
     in_sets: Vec<String>,
 }
 
 /// `stmt` written so, where it has such a GROUP BY.
-pub fn whole(stmt: &Statement) -> Option<Whole> {
+fn whole(stmt: &Statement) -> Option<Whole> {
     let mut stmt = stmt.clone();
     let mut in_sets = InSets::default();
     let mut at = &mut stmt;
@@ -255,21 +273,10 @@ impl VisitorMut for InSets {
     }
 }
 
-/// What a refusal says of a key beside a ROLLUP of a column that the key tells.
-pub(crate) const TOLD: &str = "a GROUP BY of a key beside ROLLUP, CUBE or GROUPING SETS of a column it tells";
-
-/// The plan of `stmt`, `sql`'s tree, in `state`: written whole where it groups by a key and by sets beside it.
-pub(crate) async fn planned(state: &SessionState, stmt: Statement, sql: &str) -> Result<LogicalPlan> {
-    match wanted(sql).then(|| whole(&stmt)).flatten() {
-        Some(grouped) => grouped.planned(state, stmt).await,
-        None => state.statement_to_plan(stmt).await,
-    }
-}
-
 impl Whole {
     /// Its plan. One that names a column beside its GROUP BY, which a key may tell, is planned `as_written`, and refused
     /// where a column of the sets was then added to each of them.
-    pub async fn planned(self, state: &SessionState, as_written: Statement) -> Result<LogicalPlan> {
+    async fn planned(self, state: &SessionState, as_written: Statement) -> Result<LogicalPlan> {
         match state.statement_to_plan(self.stmt).await {
             Err(e) if e.to_string().contains("must appear in the GROUP BY clause") => {}
             plan => return plan,
@@ -286,7 +293,7 @@ impl Whole {
             None => Ok(plan),
             Some(c) => Err(crate::codes::for_datafusion(crate::codes::coded(
                 "0A000",
-                format!("{TOLD} (\"{c}\"), and a column in neither: name every column of the SELECT in the GROUP BY"),
+                format!("a GROUP BY of a key beside ROLLUP, CUBE or GROUPING SETS of a column it tells (\"{c}\"), and a column in neither: {NAME_THEM}"),
             ))),
         }
     }
