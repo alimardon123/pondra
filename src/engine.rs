@@ -769,7 +769,7 @@ pub fn read_only() -> datafusion::execution::context::SQLOptions {
 /// the tree). A session's language reads its own text before it gets here (Spark's `"a"` is a string by then).
 /// Pondra's own queries go through here; a statement's own query goes through `sql_from`, which also notes the columns it names.
 pub async fn sql(ctx: &SessionContext, sql: &str) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    planned_sql(ctx, sql, None, &[], true).await
+    planned_sql(ctx, sql, None, &[], true, statement_state(ctx)).await
 }
 
 /// A statement's own query, planned as `sql` plans it: a read's (the front's, phase 6, step 8, or a share of a read spread
@@ -779,13 +779,13 @@ pub async fn sql(ctx: &SessionContext, sql: &str) -> anyhow::Result<datafusion::
 /// as SQL named them, before the planner's rules moved any: 12-11 audit L9), so a new write path that plans its query here
 /// notes them too.
 pub async fn sql_from(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, params: &Params) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    planned_sql(ctx, sql, tree, params, true).await.map(noted)
+    planned_sql(ctx, sql, tree, params, true, own_state(ctx, params)).await.map(noted)
 }
 
 /// An INSERT's rows as first planned: `sql_from`, but a VALUES of two types in one column is left refused
 /// (`untyped::mixed`), since its table's columns say what its texts are, not the other rows (`write::planned`).
 pub async fn rows_from(ctx: &SessionContext, sql: &str) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    planned_sql(ctx, sql, None, &[], false).await.map(noted)
+    planned_sql(ctx, sql, None, &[], false, own_state(ctx, &[])).await.map(noted)
 }
 
 /// `df`, the columns it names noted for the statement's history.
@@ -795,9 +795,9 @@ fn noted(df: datafusion::dataframe::DataFrame) -> datafusion::dataframe::DataFra
     df
 }
 
-/// `sql`, `sql_from` and `rows_from`'s plan (`again`: `planned_in`).
-async fn planned_sql(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, params: &Params, again: bool) -> anyhow::Result<datafusion::dataframe::DataFrame> {
-    let (plan, state) = planned_with(ctx, sql, tree, again).await?;
+/// `sql`, `sql_from` and `rows_from`'s plan, in `state` (`again`: `planned_in`).
+async fn planned_sql(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, params: &Params, again: bool, state: datafusion::execution::SessionState) -> anyhow::Result<datafusion::dataframe::DataFrame> {
+    let (plan, state) = planned_on(state, sql, tree, again).await?;
     let plan = crate::bound::bound(plan, params)?;
     #[cfg(feature = "lake")]
     let plan = crate::linked::paged(ctx, plan)?;
@@ -853,6 +853,16 @@ pub(crate) fn statement_state(ctx: &SessionContext) -> datafusion::execution::Se
     state
 }
 
+/// `statement_state` for a statement's own query, which runs as it is planned: a large plan may be cut in parts (`with_parts`), but
+/// for one with parameters, which are put into it once it is planned.
+fn own_state(ctx: &SessionContext, params: &Params) -> datafusion::execution::SessionState {
+    let mut state = statement_state(ctx);
+    if params.is_empty() {
+        state.config_mut().set_extension(Arc::new(crate::with_parts::Runs));
+    }
+    state
+}
+
 /// A query's plan as SQL gives it, its parameters not in it yet, with the state it was planned in (`kept_plans`).
 #[cfg(feature = "lake")]
 pub(crate) async fn unbound(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>) -> anyhow::Result<(LogicalPlan, datafusion::execution::SessionState)> {
@@ -865,7 +875,11 @@ pub(crate) async fn unbound(ctx: &SessionContext, sql: &str, tree: Option<&crate
 /// (a clone of all of it, about 0.3M instructions with its drop), so `run_planned` runs a query on it rather than copy
 /// it again. The copy is taken here, so a query's `now()` is the statement's start.
 async fn planned_with(ctx: &SessionContext, sql: &str, tree: Option<&crate::context::Parsed>, again: bool) -> anyhow::Result<(LogicalPlan, datafusion::execution::SessionState)> {
-    let mut state = statement_state(ctx);
+    planned_on(statement_state(ctx), sql, tree, again).await
+}
+
+/// `planned_with`, in the copy of the session's state it is given.
+async fn planned_on(mut state: datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>, again: bool) -> anyhow::Result<(LogicalPlan, datafusion::execution::SessionState)> {
     crate::untyped::listen(&mut state, [sql])?; // (a FROM's function's arguments, read as a statement's own expressions are)
     Ok((planned_in(&state, sql, tree, again).await?, state))
 }
@@ -1021,6 +1035,14 @@ async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree
         }
         planned => planned,
     };
+    // (a recursive query whose steps give more than its first term's types hold: planned with those that do, `recursive_types`)
+    let planned = match planned {
+        Ok(plan) if crate::recursive_types::wanted(sql) && crate::recursive_types::needed(state, &plan) => match Box::pin(crate::recursive_types::typed(state, whole(read().0)??)).await {
+            Ok(Some(stmt)) => plan_of(stmt).await.or(Ok(plan)),
+            _ => Ok(plan), // (one that no type holds is refused as it runs, in the words it had)
+        },
+        planned => planned,
+    };
     let plan = planned.map_err(|e| {
         // (an unknown function's hint, Pondra's: `dialect_fns::hinted`)
         let names = state.scalar_functions().keys().chain(state.aggregate_functions().keys()).chain(state.window_functions().keys());
@@ -1035,6 +1057,11 @@ async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree
     let plan = match crate::named_once::wanted(sql) {
         true => crate::named_once::marked(plan)?,
         false => plan,
+    };
+    // (and one of a plan too large to give each use a copy of, planned apart: `with_parts`)
+    let plan = match state.config().get_extension::<crate::with_parts::Runs>() {
+        Some(_) => crate::with_parts::parted(plan, state)?,
+        None => plan,
     };
     let plan = crate::kept_order::kept(plan)?;
     // (read before the optimizer folds `now()` into the moment it planned at; and only for a run whose answer may be kept:

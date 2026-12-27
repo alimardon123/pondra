@@ -155,7 +155,7 @@ impl<'a> Around<'a> {
             LogicalPlan::Distinct(Distinct::On(d)) => of(&d.input, &mut d.select_expr.iter()),
             LogicalPlan::Values(v) => (0..width).map(|i| v.values.iter().flat_map(|row| self.of_expr(&row[i], &v.schema, &[])).collect()).collect(),
             LogicalPlan::EmptyRelation(_) => vec![],
-            LogicalPlan::Extension(_) if crate::named_once::is_once(plan) => self.origins(plan.inputs()[0]), // (a Once passes its rows as they are)
+            LogicalPlan::Extension(_) if crate::named_once::is_once(plan) => crate::named_once::within(plan).map_or_else(Vec::new, |p| self.origins(p)), // (a Once passes its rows as they are)
             other => {
                 let inputs: Vec<Vec<Sources>> = other.inputs().into_iter().map(|i| self.origins(i)).collect();
                 match inputs.iter().all(|i| i.len() == width) {

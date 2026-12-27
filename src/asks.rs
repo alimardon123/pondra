@@ -53,6 +53,14 @@ pub(crate) struct Asks {
     with: Vec<Level>,
 }
 
+/// Whether `v` reads a table or a WITH query named `name`.
+pub(crate) fn reads(v: &impl Visit, name: &str) -> bool {
+    crate::walk::visit_relations(v, |r| match r.0.as_slice() {
+        [ObjectNamePart::Identifier(one)] if ident(one) == name => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    }).is_break()
+}
+
 /// A query being visited: its WITH, which of its parent's CTEs it defines (if it is one), and how
 /// many of its own CTEs have been entered (they are visited first, in order).
 struct Level {
@@ -93,10 +101,12 @@ impl Asks {
     pub fn leave(&mut self) { self.with.pop(); }
 
     /// A query over `from`, under every WITH it is inside: inside a CTE, only the CTEs before it,
-    /// and itself as its first term when the WITH is recursive (its columns are that term's). Its
-    /// own definition in a probe would ask the same probe again, without end.
+    /// and itself as its first term when the WITH is recursive (its columns are that term's), where
+    /// the query reads it. Its own definition in a probe would ask the same probe again, without end,
+    /// and so would its first term in a probe of that term's own.
     pub fn over(&self, sql: String) -> String {
-        let ctes = self.read().into_iter().map(|(c, itself)| {
+        let read = |c: &Cte, itself: bool| !itself || crate::parsed::query(&sql).map_or(true, |q| reads(&*q, &ident(&c.alias.name)));
+        let ctes = self.read().into_iter().filter(|(c, itself)| read(c, *itself)).map(|(c, itself)| {
             let mut first = &*c.query.body;
             while let (true, SetExpr::SetOperation { left, .. }) = (itself, first) {
                 first = left;
@@ -120,6 +130,12 @@ impl Asks {
             ctes.extend(before.filter(|_| w.recursive).map(|i| (&w.cte_tables[i], true)));
         }
         ctes
+    }
+
+    /// The query of a RECURSIVE WITH that the walk went into last, where it is in one's own (no query inside it).
+    pub fn itself(&self) -> Option<&Cte> {
+        let [.., around, own] = &self.with[..] else { return None };
+        around.with.as_ref().filter(|w| w.recursive).zip(own.defines).map(|(w, i)| &w.cte_tables[i])
     }
 
     fn recursive(&self) -> bool { self.with.iter().filter_map(|l| l.with.as_ref()).any(|w| w.recursive) }

@@ -882,9 +882,19 @@ pub(crate) fn any_step(plan: &LogicalPlan, f: &mut dyn FnMut(&LogicalPlan) -> bo
     any
 }
 
-/// Each step of `plan`, its subqueries' steps too, given to `f`, which says where the walk goes from it.
+/// Each step of `plan`, its subqueries' steps too, given to `f`, which says where the walk goes from it. The steps of a query
+/// planned apart (`with_parts`) are given once, where it is met first.
 pub(crate) fn steps_seen(plan: &LogicalPlan, f: &mut dyn FnMut(&LogicalPlan) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
-    plan.apply_with_subqueries(f)
+    fn seen(plan: &LogicalPlan, f: &mut dyn FnMut(&LogicalPlan) -> Result<TreeNodeRecursion>, parts: &mut Vec<u64>) -> Result<TreeNodeRecursion> {
+        plan.apply_with_subqueries(|p| match (f(p)?, crate::with_parts::under(p)) {
+            (TreeNodeRecursion::Continue, Some((id, part))) if !parts.contains(&id) => {
+                parts.push(id);
+                seen(part, f, parts)
+            }
+            (next, _) => Ok(next),
+        })
+    }
+    seen(plan, f, &mut vec![])
 }
 
 /// `steps_seen` of `plan`'s own steps: no subquery's.
@@ -1780,7 +1790,7 @@ fn filtered_leaf(p: &Arc<LogicalPlan>, col: &Column) -> Option<LogicalPlan> {
 }
 
 /// Is `t` a recursive query's read of its own rows, which it may have one of.
-fn recursive(t: &datafusion::logical_expr::TableScan) -> bool {
+pub(crate) fn recursive(t: &datafusion::logical_expr::TableScan) -> bool {
     datafusion::datasource::source_as_provider(&t.source).is_ok_and(|p| p.is::<datafusion::catalog::cte_worktable::CteWorkTable>())
 }
 

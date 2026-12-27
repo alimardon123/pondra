@@ -363,6 +363,8 @@ returning engine
 nested_rows engine
 reuse engine
 named_once engine
+with_parts engine
+recursive_types engine
 stays engine
 routines engine
 rules engine

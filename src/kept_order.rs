@@ -394,7 +394,7 @@ fn numbers(_rows: &LogicalPlan) -> bool {
 }
 
 /// Whether a sort orders a plan's rows, through steps that keep them in turn and that `carried` reads.
-fn in_order(plan: &LogicalPlan) -> bool {
+pub(crate) fn in_order(plan: &LogicalPlan) -> bool {
     use LogicalPlan as P;
     match plan {
         P::Sort(_) => true,

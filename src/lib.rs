@@ -277,6 +277,8 @@ mod median;
 mod nested_rows; // (the side a nested loop join holds is read once, in memory or on disk)
 mod reuse;
 mod named_once;
+mod with_parts;
+mod recursive_types;
 mod stays; // (the conditions that don't go below a step)
 use pondra_catalog::bounds;
 use pondra_catalog::data_file;

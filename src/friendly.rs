@@ -42,7 +42,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
-fn expr(sql: &str) -> Result<Expr> { Ok(crate::parsed::expression(sql)?) }
+/// The expression `sql`, what a rewrite writes for one.
+fn expr(sql: &str) -> Result<Expr> {
+    let e = crate::parsed::expression(sql)?;
+    if sql.len() > crate::expander::LARGEST {
+        crate::expander::bounded(&e, || format!("an expression written out is over {} expressions (calls inside calls that read a value several times each)", crate::expander::LARGEST))?;
+    }
+    Ok(e)
+}
 /// The literal `n`, made without a parse: `ORDER BY ALL` writes one for each column of its answer.
 pub(crate) fn number(n: impl std::fmt::Display) -> Expr { Expr::value(Value::Number(n.to_string(), false)) }
 /// An expression as the front reads it back (`text::print`), for the text a rewrite writes and parses again (`expr`):
@@ -2311,7 +2318,7 @@ impl VisitorMut for Friendly {
             value_fields(s, starred, cols.as_deref().unwrap_or_default())?;
             if let Some(cols) = cols {
                 let scope: Vec<Column> = cols.iter().chain(&outer).cloned().collect(); // (what a later alias may not hide: the FROM's, and the outer's)
-                lateral(s, &scope);
+                lateral(s, &scope)?;
                 with_aliases(s, &cols)?;
                 positions(s, &cols)?;
                 expand_columns(s, &cols)?;
@@ -5925,15 +5932,15 @@ fn scope_items<'a>(froms: &'a [(String, bool)], inner: &str) -> Vec<&'a str> {
 /// DuckDB's alias read by a later item of the same SELECT list: the earlier item's expression in its place (`SELECT x + 1
 /// AS a, a * 2 AS b` is `SELECT x + 1 AS a, (x + 1) * 2 AS b`), unless a column of `cols` has that name: `cols` are the
 /// select's FROM's and the enclosing FROMs' that it can read, and a column wins, as in DuckDB, as in a WHERE (`with_aliases`).
-fn lateral(s: &mut Select, cols: &[Column]) {
+fn lateral(s: &mut Select, cols: &[Column]) -> Result<()> {
     let mut named: HashMap<String, Expr> = HashMap::new();
     for item in s.projection.iter_mut() {
         let e = match item {
             SelectItem::ExprWithAlias { expr, .. } | SelectItem::UnnamedExpr(expr) => expr,
             _ => continue,
         };
-        if !named.is_empty() {
-            put(&named, e);
+        if !named.is_empty() && put(&named, e) {
+            crate::expander::bounded(&*e, || format!("an item of a SELECT with its earlier items' names written out is over {} expressions", crate::expander::LARGEST))?;
         }
         if let SelectItem::ExprWithAlias { expr, alias } = item {
             let name = ident(alias);
@@ -5942,6 +5949,7 @@ fn lateral(s: &mut Select, cols: &[Column]) {
             }
         }
     }
+    Ok(())
 }
 
 /// Which alias of `named` the name `i` is: the one of its spelling (`text::ident`: as written in quotes, else in lower case), or,
@@ -5975,10 +5983,8 @@ fn with_aliases(s: &mut Select, cols: &[Column]) -> Result<()> {
 }
 
 /// Each name of an alias in `named` read in an expression of the select's own (`lateral`, `with_aliases`) as the
-/// alias's expression.
-fn put(named: &HashMap<String, Expr>, e: &mut Expr) {
-    read_as(e, &|i| meant(named, i).map(|(_, x)| Expr::Nested(Box::new(x.clone()))));
-}
+/// alias's expression. Whether any was.
+fn put(named: &HashMap<String, Expr>, e: &mut Expr) -> bool { read_as(e, &|i| meant(named, i).map(|(_, x)| Expr::Nested(Box::new(x.clone())))) }
 
 /// Each name read alone in `node` that `is` knows, as what it is: not in a subquery, nor where a higher-order function's
 /// lambda names it (`list_reduce(l, (a, b) -> a + b) AS a, … AS b`: its `a` and `b` are the lambda's). Whether any was.
@@ -7316,10 +7322,10 @@ mod tests {
         };
         let mut s = select("SELECT id + 1 AS a, a * 10 AS b, b - a AS c, (SELECT a FROM w) AS d, \"a\" AS e, \"A\" AS f FROM u");
         assert!(later_aliases(&s));
-        lateral(&mut s, &[col("id"), col("y")]);
+        lateral(&mut s, &[col("id"), col("y")]).unwrap();
         assert_eq!(s.to_string(), "SELECT id + 1 AS a, (id + 1) * 10 AS b, ((id + 1) * 10) - (id + 1) AS c, (SELECT a FROM w) AS d, (id + 1) AS e, \"A\" AS f FROM u");
         let mut s = select("SELECT id + 1 AS y, y * 2 AS z FROM u");
-        lateral(&mut s, &[col("id"), col("y")]);
+        lateral(&mut s, &[col("id"), col("y")]).unwrap();
         assert_eq!(s.to_string(), "SELECT id + 1 AS y, y * 2 AS z FROM u"); // (u's y wins, as in DuckDB)
         assert!(!later_aliases(&select("SELECT id AS a, y FROM u ORDER BY a")));
         assert!(wants_aliases("SELECT id + 1 AS a, a * 10 AS b FROM u") && !wants_aliases("SELECT id AS a FROM u ORDER BY a"));
@@ -7468,7 +7474,7 @@ mod tests {
             _ => unreachable!(),
         };
         let mut s = select("SELECT 1 AS total, total + 1 AS n");
-        lateral(&mut s, &[col("total")]);
+        lateral(&mut s, &[col("total")]).unwrap();
         assert_eq!(s.to_string(), "SELECT 1 AS total, total + 1 AS n");
         let inner = "SELECT 1 AS total, total + 1 AS n";
         let lateral_from = [("t".to_string(), false), (format!("LATERAL ({inner}) x"), true)];

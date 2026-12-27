@@ -988,18 +988,25 @@ impl<'a> Expander<'a> {
         self.within(name, r, &mut body, self.scopes.clone())?;
         // (a body calling functions several times grows as theirs do: four calls, ten deep, are a
         // million expressions, which took the node's memory before anything was planned)
-        let mut n = 0;
-        let _ = crate::walk::visit_expressions(&body, |_| {
-            n += 1;
-            if n > LARGEST { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
-        });
-        ensure!(n <= LARGEST, crate::codes::coded("54000", format!("{name}: written out, it is over {LARGEST} expressions (functions calling functions several times each); work a value out once, in a CTE")));
+        bounded(&body, || format!("{name}: written out, it is over {LARGEST} expressions (functions calling functions several times each)"))?;
         Ok((body, r.params.iter().map(|p| values[&p.name].clone()).collect()))
     }
 }
 
-/// The most expressions one function's call may come to, written out.
-const LARGEST: usize = 100_000;
+/// The most expressions one function's call, or one item of a SELECT, may come to, written out.
+pub(crate) const LARGEST: usize = 100_000;
+
+/// Refuses what a rewrite wrote (`v`) once it is over `LARGEST` expressions, in the words of `what`: one that writes a value in
+/// two places grows twofold at each step, and thirty such are more than a node's memory.
+pub(crate) fn bounded(v: &impl ast::Visit, what: impl FnOnce() -> String) -> Result<()> {
+    let mut n = 0;
+    let _ = crate::walk::visit_expressions(v, |_| {
+        n += 1;
+        if n > LARGEST { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    });
+    ensure!(n <= LARGEST, crate::codes::coded("54000", format!("{}; work a value out once, in a CTE", what())));
+    Ok(())
+}
 
 /// `e`, a call that holds a parameter (`takes`) and totals, as the engine writes its own totals (`outer_totals`): by the engine's
 /// names (`mode(x)` is its `spark_mode`), an aggregate's quoted in lower case.

@@ -51,7 +51,8 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::spill::SpillManager;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{displayable, ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties, StatisticsArgs};
+use datafusion::physical_plan::statistics::StatisticsContext;
+use datafusion::physical_plan::{displayable, ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PhysicalExpr, PlanProperties, StatisticsArgs};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -151,7 +152,7 @@ fn hold(plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions, spread: bool, may:
                 return Ok(Transformed::no(p));
             }
             let held = held.entry(k).or_default().clone();
-            Ok(Transformed::new(Arc::new(ReuseExec { input: p, held }) as Arc<dyn ExecutionPlan>, true, TreeNodeRecursion::Jump))
+            Ok(Transformed::new(Arc::new(ReuseExec { input: p, held, shown: true }) as Arc<dyn ExecutionPlan>, true, TreeNodeRecursion::Jump))
         })
         .data()?;
     // A use a join above filters as the query runs keeps its own copy (`keyed`).
@@ -295,7 +296,7 @@ impl PhysicalOptimizerRule for Onces {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         let mut uses = HashMap::new();
         once_uses(&plan, &mut uses);
-        match uses.is_empty() {
+        match uses.is_empty() && !crate::optimize::any_exec(&plan, &mut |p| p.is::<OnceExec>()) {
             true => Ok(plan),
             false => once_held(plan, &uses, &mut HashMap::new()),
         }
@@ -313,7 +314,7 @@ impl PhysicalOptimizerRule for Onces {
 /// How many uses each id has in `plan`, those inside another `OnceExec` too.
 fn once_uses(plan: &Arc<dyn ExecutionPlan>, uses: &mut HashMap<u64, usize>) {
     crate::optimize::any_exec(plan, &mut |p| {
-        if let Some(o) = p.downcast_ref::<OnceExec>() {
+        if let Some(o) = p.downcast_ref::<OnceExec>().filter(|o| o.part.is_none()) {
             *uses.entry(o.id).or_default() += 1;
             once_uses(&o.input, uses);
         }
@@ -326,13 +327,16 @@ fn once_uses(plan: &Arc<dyn ExecutionPlan>, uses: &mut HashMap<u64, usize>) {
 fn once_held(plan: Arc<dyn ExecutionPlan>, uses: &HashMap<u64, usize>, held: &mut HashMap<u64, Arc<Held>>) -> Result<Arc<dyn ExecutionPlan>> {
     crate::optimize::execs_up(plan, &mut |p| {
         let Some(o) = p.downcast_ref::<OnceExec>() else { return Ok(Transformed::no(p)) };
+        if let Some(part) = &o.part {
+            return Ok(Transformed::yes(part.read(&o.input) as Arc<dyn ExecutionPlan>));
+        }
         let input = once_held(o.input.clone(), uses, held)?;
         let n = uses[&o.id];
         if n < 2 {
             return Ok(Transformed::yes(input));
         }
         let held = held.entry(o.id).or_insert_with(|| Arc::new(Held { once: true, uses: AtomicUsize::new(n), ..Held::default() })).clone();
-        Ok(Transformed::yes(Arc::new(ReuseExec { input, held }) as Arc<dyn ExecutionPlan>))
+        Ok(Transformed::yes(Arc::new(ReuseExec { input, held, shown: true }) as Arc<dyn ExecutionPlan>))
     })
     .data()
 }
@@ -350,7 +354,7 @@ pub(crate) fn alike(plans: Vec<Arc<dyn ExecutionPlan>>) -> Result<Vec<Arc<dyn Ex
             crate::optimize::execs_up(plan, &mut |p| {
                 let Some(r) = p.downcast_ref::<ReuseExec>().filter(|r| !crate::spmd::stays(&r.input)) else { return Ok(Transformed::no(p)) };
                 match first.get(&Arc::as_ptr(&r.held)) {
-                    Some(input) if !Arc::ptr_eq(input, &r.input) => Ok(Transformed::yes(Arc::new(ReuseExec { input: input.clone(), held: r.held.clone() }) as Arc<dyn ExecutionPlan>)),
+                    Some(input) if !Arc::ptr_eq(input, &r.input) => Ok(Transformed::yes(Arc::new(ReuseExec { input: input.clone(), held: r.held.clone(), shown: r.shown }) as Arc<dyn ExecutionPlan>)),
                     Some(_) => Ok(Transformed::no(p)),
                     None => {
                         first.insert(Arc::as_ptr(&r.held), r.input.clone());
@@ -610,7 +614,7 @@ fn groups_at_top(p: &Arc<dyn ExecutionPlan>) -> bool {
 /// many uses there are (`Reuse` counts them: shown in the plan). One copy runs every partition, whichever use asks first: a copy's
 /// exchanges run all of their input for any partition of it, so partitions run by two copies would run it twice.
 #[derive(Debug, Default)]
-struct Held {
+pub(crate) struct Held {
     input: std::sync::OnceLock<Arc<dyn ExecutionPlan>>,
     parts: Mutex<HashMap<usize, Part>>,
     uses: AtomicUsize,
@@ -618,6 +622,15 @@ struct Held {
     again: Mutex<Option<Arc<Held>>>,
     /// A `Once`'s copy (`named_once`): its rows are kept until the plan goes, and a read past the uses counted reads them too.
     once: bool,
+    part: Option<Whole>,
+}
+
+/// What a part of a statement (`with_parts`) is to its uses, which may be a hundred: one plan, named, and shown under one of them.
+#[derive(Debug)]
+struct Whole {
+    name: String,
+    statistics: Arc<Statistics>,
+    shown: std::sync::atomic::AtomicBool,
 }
 
 /// One partition of a held subplan: its rows (none once every use counted has started reading them: they go when the last of
@@ -629,6 +642,32 @@ struct Part {
 }
 
 impl Held {
+    /// The rows of a part of a statement, `input`, planned already, for the uses counted as each is planned (`used`).
+    pub(crate) fn of_part(name: String, input: Arc<dyn ExecutionPlan>) -> Result<Held> {
+        let statistics = StatisticsContext::new().compute(input.as_ref(), &StatisticsArgs::new())?;
+        Ok(Held { input: std::sync::OnceLock::from(input), part: Some(Whole { name, statistics, shown: Default::default() }), ..Held::default() })
+    }
+
+    /// The plan of a part, for one use more.
+    pub(crate) fn used(&self) -> Result<Arc<dyn ExecutionPlan>> {
+        self.uses.fetch_add(1, Relaxed);
+        self.input.get().cloned().ok_or_else(|| DataFusionError::Internal("a part of a statement with no plan".into()))
+    }
+
+    /// What is known of a part's rows, worked out once: a use's own look would go through every part in it, and theirs.
+    pub(crate) fn statistics(&self, args: &StatisticsArgs, input: &Arc<dyn ExecutionPlan>) -> Arc<Statistics> {
+        match &self.part {
+            Some(part) if args.partition().is_none() || input.output_partitioning().partition_count() == 1 => part.statistics.clone(),
+            _ => Arc::new(Statistics::new_unknown(&input.schema())),
+        }
+    }
+
+    /// The step that reads a part's rows, the first asked for with its plan shown under it.
+    fn read(self: &Arc<Self>, input: &Arc<dyn ExecutionPlan>) -> Arc<ReuseExec> {
+        let shown = self.part.as_ref().is_none_or(|p| !p.shown.swap(true, Relaxed));
+        Arc::new(ReuseExec { input: input.clone(), held: self.clone(), shown })
+    }
+
     fn parts(&self) -> std::sync::MutexGuard<'_, HashMap<usize, Part>> {
         self.parts.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -723,12 +762,14 @@ impl std::fmt::Debug for Spilled {
 pub struct ReuseExec {
     input: Arc<dyn ExecutionPlan>,
     held: Arc<Held>,
+    /// Whether `input` is under it for a walk of the plan: all but one use of a part have it above or below them.
+    shown: bool,
 }
 
 impl ReuseExec {
-    /// Whether this is one use of a `Once`'s copy (`named_once`).
+    /// Whether this is one use of a `Once`'s copy (`named_once`), or of a part of a statement (`with_parts`): planned for its one run.
     pub(crate) fn once(&self) -> bool {
-        self.held.once
+        self.held.once || self.held.part.is_some()
     }
 }
 
@@ -737,7 +778,11 @@ pub(crate) fn holds(plan: &Arc<dyn ExecutionPlan>) -> bool { crate::optimize::an
 
 impl DisplayAs for ReuseExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "ReuseExec: uses={}", self.held.uses.load(Relaxed))
+        write!(f, "ReuseExec: uses={}", self.held.uses.load(Relaxed))?;
+        match &self.held.part {
+            Some(part) => write!(f, ", rows of {}{}", part.name, if self.shown { "" } else { " (its plan is shown once)" }),
+            None => Ok(()),
+        }
     }
 }
 
@@ -752,7 +797,7 @@ impl ExecutionPlan for ReuseExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![&self.input]
+        self.shown.then_some(&self.input).into_iter().collect()
     }
 
     fn apply_expressions(&self, _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
@@ -761,36 +806,37 @@ impl ExecutionPlan for ReuseExec {
 
     fn with_new_children(self: Arc<Self>, mut children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
         match children.len() {
-            1 => Ok(Arc::new(ReuseExec { input: children.swap_remove(0), held: self.held.clone() })),
-            n => Err(DataFusionError::Internal(format!("ReuseExec has one input, not {n}"))),
+            0 if !self.shown => Ok(self),
+            1 if self.shown => Ok(Arc::new(ReuseExec { input: children.swap_remove(0), held: self.held.clone(), shown: true })),
+            n => Err(DataFusionError::Internal(format!("ReuseExec has {} input, not {n}", self.shown as usize))),
         }
     }
 
     // A plan reset to run again runs each use's own copy (its input, reset), as it would without this: the rows held
     // for the run before are another run's, and the uses' copies reset one at a time share nothing to say they are one run.
     // (a `Once`'s copy is held for the plan's life: the rows its uses read are the same in each run of the plan, as a
-    // WITH query's are in one run)
+    // WITH query's are in one run; and so is a part's)
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
-        match self.held.once {
+        match self.once() {
             true => Ok(self),
             false => Ok(self.input.clone()),
         }
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
-        vec![true]
+        vec![true; self.shown as usize]
     }
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
-        vec![false]
+        vec![false; self.shown as usize]
     }
 
     fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
-        vec![ChildStats::At(partition)]
+        vec![ChildStats::At(partition); self.shown as usize]
     }
 
-    fn statistics_from_inputs(&self, input_stats: &[Arc<Statistics>], _: &StatisticsArgs) -> Result<Arc<Statistics>> {
-        Ok(input_stats[0].clone())
+    fn statistics_from_inputs(&self, input_stats: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> {
+        Ok(input_stats.first().cloned().unwrap_or_else(|| self.held.statistics(args, &self.input)))
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {
@@ -1085,8 +1131,8 @@ mod tests {
             held.uses.store(2, Relaxed);
             let rt = RuntimeEnvBuilder::new().with_memory_limit(limit, 1.0).build_arc()?;
             let task = Arc::new(TaskContext::default().with_runtime(rt));
-            let one: Arc<dyn ExecutionPlan> = Arc::new(ReuseExec { input: input.clone(), held: held.clone() });
-            let two: Arc<dyn ExecutionPlan> = Arc::new(ReuseExec { input: empty.clone(), held: held.clone() });
+            let one: Arc<dyn ExecutionPlan> = Arc::new(ReuseExec { input: input.clone(), held: held.clone(), shown: true });
+            let two: Arc<dyn ExecutionPlan> = Arc::new(ReuseExec { input: empty.clone(), held: held.clone(), shown: true });
             let (mut first, mut second) = (0, 0);
             for p in 0..parts {
                 // (the first use asks first for the first partition, the second for every other)
@@ -1129,7 +1175,7 @@ mod tests {
             let held = Arc::new(Held::default());
             held.uses.store(3, Relaxed);
             let task = ctx.task_ctx();
-            let uses: Vec<Arc<dyn ExecutionPlan>> = (0..3).map(|_| Arc::new(ReuseExec { input: input.clone(), held: held.clone() }) as _).collect();
+            let uses: Vec<Arc<dyn ExecutionPlan>> = (0..3).map(|_| Arc::new(ReuseExec { input: input.clone(), held: held.clone(), shown: true }) as _).collect();
             let (mut left, mut next) = (vec![], vec![]);
             for p in 0..parts {
                 let (mut gone, mut waits) = (uses[0].execute(p, task.clone())?, uses[1].execute(p, task.clone())?);

@@ -261,13 +261,15 @@ pub(crate) fn distinct_by_places(s: &mut Select) -> Result<bool> {
             anyhow::bail!(crate::codes::coded("42P10", format!("DISTINCT ON position {n} is not in select list")));
         }
         if let Some(SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = at.and_then(|at| item(&s.projection, at)) {
-            // (an item that is a number itself, in parentheses: no place)
-            *k = if place(e).is_some() { Expr::Nested(Box::new(e.clone())) } else { e.clone() };
+            *k = as_key(e);
             changed = true;
         }
     }
     Ok(changed)
 }
+
+/// `item`, a SELECT's, as a key of its DISTINCT ON or its ORDER BY: a number cast to what it is, or it would be read as a place.
+fn as_key(item: &Expr) -> Expr { if place(item).is_some() { crate::text::cast(item.clone(), DataType::BigInt(None)) } else { item.clone() } }
 
 /// Whether a DISTINCT ON has a key by a place behind a star (`distinct_by_places` left it).
 pub(crate) fn behind_a_star(s: &Select) -> bool { matches!(&s.distinct, Some(Distinct::On(on)) if on.iter().any(|k| place(k).is_some())) }
@@ -282,7 +284,7 @@ pub(crate) fn distinct_order(s: &mut Select, keys: &mut Vec<OrderByExpr>) -> boo
     for k in keys.iter_mut() {
         let Some(SelectItem::UnnamedExpr(e)) = place(&k.expr).and_then(|at| item(items, at)) else { continue };
         if !matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-            k.expr = e.clone();
+            k.expr = as_key(e);
             changed = true;
         }
     }

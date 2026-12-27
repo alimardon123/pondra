@@ -20,11 +20,13 @@
 
 use crate::optimize::{any_step, plans_down, plans_typed};
 use crate::pushed::{open, subquery};
+use crate::reuse::Held;
 use crate::steady::{redrawn, volatile};
+use crate::with_parts::{Part, Planned};
 use datafusion::catalog::Session;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
-use datafusion::common::{internal_err, Column, DFSchemaRef, Result, Statistics};
+use datafusion::common::{internal_err, Column, DFSchema, DFSchemaRef, Result, Statistics};
 use datafusion::execution::context::QueryPlanner;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
@@ -75,14 +77,19 @@ impl UserDefinedLogicalNodeCore for Once {
 }
 
 /// `plan`, where it is a `Once`.
-fn as_once(plan: &LogicalPlan) -> Option<&Once> {
+pub(crate) fn as_once(plan: &LogicalPlan) -> Option<&Once> {
     let LogicalPlan::Extension(e) = plan else { return None };
     e.node.as_any().downcast_ref()
 }
 
-/// Whether `plan` is a `Once`.
+/// Whether `plan` is a `Once`, or a part of a statement planned apart (`with_parts`): what holds its rows for all its uses.
 pub(crate) fn is_once(plan: &LogicalPlan) -> bool {
-    as_once(plan).is_some()
+    as_once(plan).is_some() || crate::with_parts::as_part(plan).is_some()
+}
+
+/// The plan whose rows `plan`, one that `is_once` says holds some, gives as they are.
+pub(crate) fn within(plan: &LogicalPlan) -> Option<&LogicalPlan> {
+    as_once(plan).map(|o| &o.input).or_else(|| crate::with_parts::under(plan).map(|(_, p)| p))
 }
 
 /// `plan`, which a rule puts in the plan twice, so that both read the same rows of it (`outer_rows`). It reads no row of a query
@@ -91,9 +98,13 @@ pub(crate) fn held(plan: LogicalPlan) -> LogicalPlan { once(plan) }
 
 /// `input` under a new `Once`.
 fn once(input: LogicalPlan) -> LogicalPlan {
+    LogicalPlan::Extension(Extension { node: Arc::new(Once { id: next_id(), input }) })
+}
+
+/// An id no `Once` and no part has, greater than those made before it.
+pub(crate) fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    let id = NEXT.fetch_add(1, Relaxed);
-    LogicalPlan::Extension(Extension { node: Arc::new(Once { id, input }) })
+    NEXT.fetch_add(1, Relaxed)
 }
 
 /// Each address of a plan once, and how many `SubqueryAlias`es stand over each plan.
@@ -127,6 +138,29 @@ fn enter(plan: &LogicalPlan, seen: &mut HashSet<*const LogicalPlan>, uses: &mut 
         true => walk(plan, seen, uses),
         false => Ok(()),
     }
+}
+
+/// Whether a step of `plan`, or of its subqueries, gives other rows each time it is read (`steady::redrawn`); each step looked at once.
+fn draws(plan: &LogicalPlan, seen: &mut HashSet<*const LogicalPlan>) -> Result<bool> {
+    if !seen.insert(plan as *const LogicalPlan) || is_once(plan) {
+        return Ok(false);
+    }
+    if redrawn(plan).unwrap_or(true) {
+        return Ok(true);
+    }
+    for input in plan.inputs() {
+        if draws(input, seen)? {
+            return Ok(true);
+        }
+    }
+    let mut any = false;
+    crate::optimize::exprs_seen(plan, &mut |e| {
+        crate::optimize::expr_seen(e, &mut |x| {
+            any = any || subquery(x).map_or(Ok(false), |s| draws(s, seen))?;
+            Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+        })
+    })?;
+    Ok(any)
 }
 
 /// The rewrite of one plan: which WITH queries are named more than once, and each one's `Once`, made once.
@@ -183,7 +217,7 @@ impl Named {
 }
 
 /// The names of the recursive queries in `plan`.
-fn recursive_names(plan: &LogicalPlan) -> HashSet<String> {
+pub(crate) fn recursive_names(plan: &LogicalPlan) -> HashSet<String> {
     let mut names = HashSet::new();
     any_step(plan, &mut |p| {
         if let LogicalPlan::RecursiveQuery(r) = p {
@@ -225,7 +259,9 @@ pub(crate) fn marked(plan: LogicalPlan) -> Result<LogicalPlan> {
     let keep = plan.clone(); // (the plan's own Arcs stay alive while their addresses are held)
     let (mut seen, mut uses) = (HashSet::new(), Uses::new());
     enter(&plan, &mut seen, &mut uses)?;
-    if !uses.values().any(|&n| n >= 2) {
+    // (each step looked at once, and the plan left as it is where none draws: the uses of a query share its steps, which a
+    // rewrite gives each a copy of, twice as many at each query that reads another twice)
+    if !uses.values().any(|&n| n >= 2) || !draws(&plan, &mut HashSet::new())? {
         return Ok(plan);
     }
     let out = Named { uses, recursive: recursive_names(&plan), held: HashMap::new() }.rewrite(plan)?;
@@ -298,19 +334,32 @@ impl OptimizerRule for Columns {
 /// What a plan reads of its `Once`s, by the names its expressions give: a column of the same name read elsewhere counts, so more
 /// may be kept than is read, never less.
 #[derive(Default)]
-struct Read {
+pub(crate) struct Read {
     /// The names read in the plan over the `Once`s, then in each `Once`'s own plan, which reads the `Once`s in it alone.
     names: Vec<HashSet<String>>,
-    /// Each `Once` met, by its id, and which of those plans use it.
+    /// Each `Once` and each part met, by its id, and which of those plans use it.
     used: HashMap<u64, HashSet<usize>>,
     /// The ids of those a step takes whole, with no expression that names their columns (a UNION's side, a plan's own answer).
     whole: HashSet<u64>,
 }
 
 impl Read {
+    /// Adds what `plan`, one of a statement's own, reads.
+    pub(crate) fn add(&mut self, plan: &LogicalPlan) -> Result<()> {
+        self.names.push(HashSet::new());
+        self.of(plan, self.names.len() - 1, true)
+    }
+
     /// Adds what `plan`, a step of the plan whose names are `names[at]`, reads; `whole`: all its own columns are read.
     fn of(&mut self, plan: &LogicalPlan, at: usize, whole: bool) -> Result<()> {
         use LogicalPlan as P;
+        if let Some((id, _)) = crate::with_parts::under(plan) {
+            if whole {
+                self.whole.insert(id);
+            }
+            self.used.entry(id).or_default().insert(at); // (what its own plan reads is told of once it is cut: `with_parts::planned`)
+            return Ok(());
+        }
         if let Some(once) = as_once(plan) {
             if whole {
                 self.whole.insert(once.id);
@@ -348,18 +397,24 @@ impl Read {
 
     /// `plan`, a `Once` with a column no use reads, cut to those that are read (its first where a use only counts its rows).
     fn cut(&self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-        let Some(once) = as_once(&plan).filter(|o| !self.whole.contains(&o.id)) else { return Ok(Transformed::no(plan)) };
-        let schema = once.input.schema();
-        let read = |name: &String| self.used.get(&once.id).is_none_or(|plans| plans.iter().any(|&p| self.names[p].contains(name)));
+        let Some(once) = as_once(&plan) else { return Ok(Transformed::no(plan)) };
+        let Some(kept) = self.kept(once.id, once.input.schema()) else { return Ok(Transformed::no(plan)) };
+        let input = LogicalPlan::Projection(Projection::try_new(kept, Arc::new(once.input.clone()))?);
+        Ok(Transformed::yes(LogicalPlan::Extension(Extension { node: Arc::new(Once { id: once.id, input }) })))
+    }
+
+    /// The columns of `schema`, those of `id`'s rows, that its uses read (its first where they only count the rows). None where they
+    /// read them all.
+    pub(crate) fn kept(&self, id: u64, schema: &DFSchema) -> Option<Vec<Expr>> {
+        if self.whole.contains(&id) {
+            return None;
+        }
+        let read = |name: &String| self.used.get(&id).is_none_or(|plans| plans.iter().any(|&p| self.names[p].contains(name)));
         let mut kept = schema.iter().filter(|(_, f)| read(f.name())).map(|c| Expr::Column(Column::from(c))).collect::<Vec<_>>();
         if kept.is_empty() {
             kept.extend(schema.iter().take(1).map(|c| Expr::Column(Column::from(c))));
         }
-        if kept.len() == schema.fields().len() {
-            return Ok(Transformed::no(plan));
-        }
-        let input = LogicalPlan::Projection(Projection::try_new(kept, Arc::new(once.input.clone()))?);
-        Ok(Transformed::yes(LogicalPlan::Extension(Extension { node: Arc::new(Once { id: once.id, input }) })))
+        (kept.len() < schema.fields().len()).then_some(kept)
     }
 }
 
@@ -370,6 +425,13 @@ impl Read {
 pub(crate) struct OnceExec {
     pub(crate) id: u64,
     pub(crate) input: Arc<dyn ExecutionPlan>,
+    /// A part's rows (`with_parts`), which all its uses share from the start.
+    pub(crate) part: Option<Arc<Held>>,
+}
+
+impl OnceExec {
+    /// One use of a part.
+    pub(crate) fn of_part(id: u64, part: Arc<Held>) -> Result<OnceExec> { Ok(OnceExec { id, input: part.used()?, part: Some(part) }) }
 }
 
 impl DisplayAs for OnceExec {
@@ -400,7 +462,10 @@ impl ExecutionPlan for OnceExec {
     }
 
     fn statistics_from_inputs(&self, _: &[Arc<Statistics>], args: &StatisticsArgs) -> Result<Arc<Statistics>> {
-        StatisticsContext::new().compute(self.input.as_ref(), args)
+        match &self.part {
+            Some(part) => Ok(part.statistics(args, &self.input)),
+            None => StatisticsContext::new().compute(self.input.as_ref(), args),
+        }
     }
 
     fn execute(&self, _: usize, _: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
@@ -415,17 +480,26 @@ pub(crate) struct Planner;
 #[async_trait::async_trait]
 impl QueryPlanner for Planner {
     async fn create_physical_plan(&self, plan: &LogicalPlan, session: &dyn Session) -> Result<Arc<dyn ExecutionPlan>> {
-        DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(Extended)]).create_physical_plan(plan, session).await
+        match crate::with_parts::planned(plan, session).await? {
+            Some((plan, parts)) => planner(parts).create_physical_plan(&plan, session).await,
+            None => planner(Planned::default()).create_physical_plan(plan, session).await,
+        }
     }
 }
 
+/// DataFusion's planner, with this one for a `Once`, and for the uses of `parts`.
+pub(crate) fn planner(parts: Planned) -> DefaultPhysicalPlanner { DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(Extended(parts))]) }
+
 /// Plans a `Once` as an `OnceExec` over its input's physical plan, which every physical rule of the session has seen but the
-/// last (`reuse::Onces`: a `Once` inside may have uses outside it), brought to one partition.
-struct Extended;
+/// last (`reuse::Onces`: a `Once` inside may have uses outside it), brought to one partition. A part is planned already.
+struct Extended(Planned);
 
 #[async_trait::async_trait]
 impl ExtensionPlanner for Extended {
     async fn plan_extension(&self, _: &dyn PhysicalPlanner, node: &dyn UserDefinedLogicalNode, _: &[&LogicalPlan], physical: &[Arc<dyn ExecutionPlan>], session: &dyn Session, _: &PhysicalPlanningContext) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        if let Some(part) = node.as_any().downcast_ref::<Part>() {
+            return self.0.used(part).map(Some);
+        }
         let Some(once) = node.as_any().downcast_ref::<Once>() else { return Ok(None) };
         let [input] = physical else { return internal_err!("a Once has one input, not {}", physical.len()) };
         let mut input = input.clone();
@@ -435,7 +509,7 @@ impl ExtensionPlanner for Extended {
         if input.output_partitioning().partition_count() > 1 {
             input = Arc::new(CoalescePartitionsExec::new(input)); // (rows under an ORDER BY are in one partition by now)
         }
-        Ok(Some(Arc::new(OnceExec { id: once.id, input })))
+        Ok(Some(Arc::new(OnceExec { id: once.id, input, part: None })))
     }
 }
 

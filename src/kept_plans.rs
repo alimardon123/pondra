@@ -246,8 +246,8 @@ impl Asked<'_> {
     /// Keeps a plan for the form, now that its statement was planned as any other (to `optimised`), where it was asked often
     /// enough: at its second run, and after each try once it ran twice as often again, till a plan of it is used.
     pub(crate) async fn keep(&self, ctx: &SessionContext, tree: Option<&crate::context::Parsed>, optimised: &LogicalPlan) {
-        if !self.due() {
-            return;
+        if !self.due() || crate::with_parts::any(optimised) {
+            return; // (a plan in parts holds the rows of its run)
         }
         let tree = tree.filter(|_| matches!(self.params, Cow::Borrowed(_))); // (the parse is of the text as it was sent)
         match kept(ctx, &self.form.text, tree, &self.params, optimised).await {
