@@ -1333,8 +1333,8 @@ mod tests {
             ("generate_series('2024-01-01 10:00'::timestamp, '2024-01-01 11:30', '1 hour')", "['2024-01-01 10:00:00', '2024-01-01 11:00:00']"),
             // (each moment is the last one moved, in its zone's days, whatever the year)
             ("generate_series(TIMESTAMP '2024-01-31', TIMESTAMP '2024-04-30', '1 month')", "['2024-01-31 00:00:00', '2024-02-29 00:00:00', '2024-03-29 00:00:00', '2024-04-29 00:00:00']"),
-            ("generate_series(TIMESTAMP '3000-01-01', TIMESTAMP '3000-01-03', INTERVAL '1 day')", "['3000-01-01 00:00:00', '3000-01-02 00:00:00', '3000-01-03 00:00:00']"),
-            ("generate_series(TIMESTAMP '1500-01-02', TIMESTAMP '1500-01-01', INTERVAL '-12 hours')", "['1500-01-02 00:00:00', '1500-01-01 12:00:00', '1500-01-01 00:00:00']"),
+            ("generate_series(arrow_cast('3000-01-01', 'Timestamp(Microsecond, None)'), arrow_cast('3000-01-03', 'Timestamp(Microsecond, None)'), INTERVAL '1 day')", "['3000-01-01 00:00:00', '3000-01-02 00:00:00', '3000-01-03 00:00:00']"),
+            ("generate_series(arrow_cast('1500-01-02', 'Timestamp(Microsecond, None)'), arrow_cast('1500-01-01', 'Timestamp(Microsecond, None)'), INTERVAL '-12 hours')", "['1500-01-02 00:00:00', '1500-01-01 12:00:00', '1500-01-01 00:00:00']"),
             ("generate_series(TIMESTAMP '2024-01-02', TIMESTAMP '2024-01-01', INTERVAL '1 day')", "[]"),
             ("range(TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-03', INTERVAL '1 day')", "['2024-01-01 00:00:00', '2024-01-02 00:00:00']"),
             ("generate_series(TIMESTAMP '2024-01-01', NULL::timestamp, INTERVAL '1 day')", "NULL"),
