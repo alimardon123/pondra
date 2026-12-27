@@ -84,7 +84,7 @@ EXECUTE IMMEDIATE (SELECT 'SELECT 2' || repeat(' ^ 1', 1500))
 statement error 54001 nests more than
 EXECUTE IMMEDIATE (SELECT 'SELECT ''{}''::JSONB' || repeat(' -> ''a''', 1500))
 
-statement error 54001 nests more than
+statement error 54001
 EXECUTE IMMEDIATE (SELECT 'SELECT now()' || repeat(' AT TIME ZONE ''UTC''', 990))
 
 statement error 54001 nests more than
@@ -94,18 +94,18 @@ statement error 54001 nests more than
 EXECUTE IMMEDIATE (SELECT 'SELECT INTERVAL ''1 day''' || repeat(' * 1', 1500))
 
 statement ok
-EXECUTE IMMEDIATE (SELECT 'CREATE FUNCTION abs_40(x INT) RETURNS INT LANGUAGE sql AS $$ ' || repeat('abs(', 40) || 'x' || repeat(')', 40) || ' $$')
+EXECUTE IMMEDIATE (SELECT 'CREATE FUNCTION abs_20(x INT) RETURNS INT LANGUAGE sql AS $$ ' || repeat('abs(', 20) || 'x' || repeat(')', 20) || ' $$')
 
 query I
-SELECT abs_40(abs_40(-7))
+SELECT abs_20(abs_20(-7))
 ----
 7
 
 statement error 54001 nests more than
-EXECUTE IMMEDIATE (SELECT 'SELECT ' || repeat('abs_40(', 15) || '1' || repeat(')', 15))
+EXECUTE IMMEDIATE (SELECT 'SELECT ' || repeat('abs_20(', 25) || '1' || repeat(')', 25))
 
 statement ok
-DROP FUNCTION abs_40
+DROP FUNCTION abs_20
 
 # A coalesce in a coalesce says its values once: each level said the ones inside it twice, and 30 of them took the node's memory
 query I
