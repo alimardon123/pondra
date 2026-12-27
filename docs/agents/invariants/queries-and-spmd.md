@@ -344,7 +344,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    rows a statement gives a table where they are fitted, by the zone their fields carry (`zones::given`, read by
    `fit::strict_from`). `fit::strict` and `conform` know no zone: rows no session wrote are in UTC. A new path that casts
    a statement's values outside a plan marks them, or their texts are read in UTC. A constant is an instant before the
-   query runs, so files are pruned and a key is looked up; a session in UTC has no step of either. What is kept (a
+   query runs, so files are pruned and a key is looked up; a session in UTC has no step of either, but where the plan reads a
+   column labelled with another zone (a frame's or a Parquet file's `Europe/Paris`, `zones::names_another`): a label never says
+   whose clock is read, in a plan or where rows are fitted (`zones::in_utc`). What is kept (a
    column's type, a CHECK, a DEFAULT's value, a grant's filter, a view's rows) never says who wrote it: a time its text
    writes is kept as its maker's instant (`write::constants_told`, `zones::Constants`), and a new kind that keeps a
    condition or a query joins it there.
@@ -407,12 +409,31 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    becomes of it (`best_pages::way`: no aggregate, no limit, no join whose other side is big). The sort lets go of a row that ties with its bound, and
    the first run's last row is that tie: its rows go past the second's sort, into the one that takes both.
    `a_top_n_reads_the_best_pages_of_a_file_first`.
+612. **A join that leaves rows out by key gives exactly DataFusion's rows, whoever leaves them out** (`left_out`, ADR-146): a scan leaves out only once it has all the keys, and only the keys whose
+   build rows the join's condition is true of for that input of the union; a NULL key stays; and where the plan runs anew the scan stops leaving out before the join starts again (`LeftOut::off`), or a row would be
+   lost whose key is no longer among the keys. The rule runs before `best_pages`, whose second run shares the keys of the first.
+   `a_join_that_leaves_rows_out_gives_the_joins_own_rows`, `a_keyed_table_leaves_out_the_rows_replaced_since`.
+613. **A keyed table's scan gives each key's newest row of the commit it is read as of, and no other** (`newest`, ADR-147): the log's rows with no later one of
+   their key up to that commit, and a generation's rows whose key neither those nor a newer generation has, deleted rows' keys with them. What it reads of the newer keys is cut by filters on the key alone: one on another column
+   may be false of the newer row and true of the one it replaced. A scan that leaves rows out waits for all its keys (`LeftOut::ready`), and says no limit of its own.
+   `a_keyed_table_leaves_out_the_rows_replaced_since`, `the_newest_rows_of_a_log_are_known_as_it_grows`.
+614. **A generation of a merge table's files, those one commit recorded under one `ord`, holds each key once** (`combined`, ADR-148; a NULL key too, and beside it at most one marker, `_reset`, which takes back no row of its own generation): whatever writes one writes one GROUP BY of all it writes (`query::latest_sql`, a view's fill, which can share its `ord` with the first fold beside it: `since` tells them apart). A read stands on it: a row of
+   the biggest generation whose key no other part has is an answer as it is, not added up with others of its own generation. And a partial row is no answer: a filter on a merged column goes to those rows alone, never to the ones still to
+   be combined. The function that combines a column is the one a query's GROUP BY has for its type (`sql_order::extreme_of`: no analyzer sees this plan). `a_view_that_groups_combines_only_the_keys_that_came_since`, `a_range_meets_the_ranges_it_meets`.
+615. **A key found by its hash is compared itself before anything is said of its row** (`row_keys`, ADR-149): 64 bits are not the key. The columns compared are the key's own types, none whose equal values have different bytes
+   (`row_keys::tells_apart`: no float, no jsonb, no interval). `a_row_is_found_by_its_whole_key`, `a_hash_is_no_key`, `a_key_of_any_kind_is_read_as_a_number_is`.
 644. **A lookup in steps is the one SELECT it is** (`serve::steps`, ADR-165): a WITH's steps and a query in FROM go into the statement that reads
    them only where each is columns of rows that meet a condition, read once, and nothing else is in its text. The names outside are the
    step's, not its table's: `WITH a AS (SELECT id AS v, v AS id FROM kv) SELECT v FROM a` is the id. The answer's columns are headed as before,
    and what isn't sure is planned, for a reader of only some of the table's columns or rows too (`Asked::steps`).
    `steps_are_written_into_one_select`, `a_lookup_in_steps_answers_as_its_plan_does`,
    `tests/forms/lookups_in_steps.slt`.
+653. **A column's rows read a zone, or the calendar, through `zone_clock`** (`Clock`, `Kept`; ADR-176): `zones::Rows`, `date_trunc::Cuts` and
+   `date_trunc::days` ask once for the rows of one day or stretch, and give a clock change's rows to the zone's own rules, so a new function of
+   local time uses them and never `offset_from_utc_datetime` for each row. `Clock` goes by an offset that both ends of 18 hours share: no zone has
+   left one and come back sooner than 167. What a filter on a function of a moment asks of the moment itself (`date_trunc::asked_of`) is a range
+   that starts and ends at moments cut to themselves, and nothing where the clock reads a day's start twice or never.
+   `a_clock_says_what_its_zones_rules_say`, `many_rows_are_moved_as_each_is`, `a_filter_on_a_day_is_asked_of_the_moment`.
 639. **A statement reads every table as of the one moment it was planned** (`query::stands`): the entry of its `$deleted`, where its log starts and
    where it ends are found as it is planned and go with the plan (`Pruned`, a slice's `Stood`), and a scan looks up nothing by the table's name. By then the
    name may be another table's (CREATE OR REPLACE, or DROP and CREATE), whose `$deleted` holds none of the old rows and whose log starts later. The end of the

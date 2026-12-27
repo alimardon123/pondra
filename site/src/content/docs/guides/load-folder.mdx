@@ -7,6 +7,9 @@ setup: |
   INSERT INTO readings VALUES (1, 'a1', 20.5), (2, 'a2', 19.0)
 ---
 
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
 A source writes a file into a folder, and you want each file's rows in a table, once. `COPY INTO` loads the files of a
 folder into a table, and it remembers which files it has loaded. Run the same statement each night, and only the new
 file goes in.
@@ -41,15 +44,22 @@ printf 'id,sensor,celsius\n3,a3,20.5\n4,a4,18.5\n' > drop/day1.csv
 curl -s -T drop/day1.csv localhost:8080/files/drop/day1.csv
 ```
 
+<Connect />
+
 ## Load the folder with COPY INTO
 
 `COPY INTO` names the table, then the folder. `HEADER true` takes the column names from the first line of each file, so
 their order in the file doesn't matter.
 
-```sql
--- Load each file in the folder, once
-COPY INTO readings FROM 'drop/' (FORMAT csv, HEADER true);
-```
+<Ways
+  sql={`-- Load each file in the folder, once
+    COPY INTO readings FROM 'drop/' (FORMAT csv, HEADER true)`}
+  python={`# Load each file in the folder, once
+    db.copy_into("readings", "drop/", format="csv", header=True)`}
+  javascript={`// Load each file in the folder, once
+    await db.copyInto("readings", "drop/", { format: "csv", header: true });`}
+  ours
+/>
 
 ```text
 {"rows":2,"loaded":[{"file":"files/drop/day1.csv","version":"…","rows":2}]}
@@ -82,10 +92,15 @@ printf 'id,sensor,celsius\n5,a5,21.0\n' > drop/day2.csv
 curl -s -T drop/day2.csv localhost:8080/files/drop/day2.csv
 ```
 
-```sql
--- Only day2.csv is new
-COPY INTO readings FROM 'drop/' (FORMAT csv, HEADER true);
-```
+<Ways
+  sql={`-- Only day2.csv is new
+    COPY INTO readings FROM 'drop/' (FORMAT csv, HEADER true)`}
+  python={`# Only day2.csv is new
+    db.copy_into("readings", "drop/", format="csv", header=True)`}
+  javascript={`// Only day2.csv is new
+    await db.copyInto("readings", "drop/", { format: "csv", header: true });`}
+  ours
+/>
 
 ```text
 {"rows":1,"loaded":[{"file":"files/drop/day2.csv","version":"…","rows":1}]}
@@ -93,10 +108,15 @@ COPY INTO readings FROM 'drop/' (FORMAT csv, HEADER true);
 
 Run it once more with nothing new in the folder, and it adds nothing. It says why:
 
-```sql
--- Nothing new: no rows are added
-COPY INTO readings FROM 'drop/' (FORMAT csv, HEADER true);
-```
+<Ways
+  sql={`-- Nothing new: no rows are added
+    COPY INTO readings FROM 'drop/' (FORMAT csv, HEADER true)`}
+  python={`# Nothing new: no rows are added
+    db.copy_into("readings", "drop/", format="csv", header=True)`}
+  javascript={`// Nothing new: no rows are added
+    await db.copyInto("readings", "drop/", { format: "csv", header: true });`}
+  ours
+/>
 
 ```text
 {"rows":0,"loaded":[],"notice":"every file under 'drop/' was loaded before; FORCE true loads them again"}
@@ -107,29 +127,62 @@ COPY INTO readings FROM 'drop/' (FORMAT csv, HEADER true);
 A task runs the statement on a timer, so nobody has to. This one runs at the top of every hour. The
 [tasks guide](/pondra/guides/tasks/) covers the schedules and the other ways to run a task.
 
-```sql
--- Load the folder every hour
-CREATE TASK load_readings SCHEDULE '1 hour' AS
-  COPY INTO readings FROM 'drop/' (FORMAT csv, HEADER true);
-```
+<Ways
+  sql={`-- Load the folder every hour
+    CREATE TASK load_readings SCHEDULE '1 hour' AS
+      COPY INTO readings FROM 'drop/' (FORMAT csv, HEADER true)`}
+  python={`# Load the folder every hour
+    db.task(
+        "load_readings",
+        "COPY INTO readings FROM 'drop/' (FORMAT csv, HEADER true)",
+        schedule="1 hour",
+    )`}
+  javascript={`// Load the folder every hour
+    await db.task(
+      "load_readings",
+      "COPY INTO readings FROM 'drop/' (FORMAT csv, HEADER true)",
+      { schedule: "1 hour" },
+    );`}
+  ours
+/>
 
 ```text
 {"task":"load_readings","next":…,"after":[]}
 ```
 
-```sql
--- Stop the schedule
-DROP TASK load_readings;
-```
+<Ways
+  sql={`-- Stop the schedule
+    DROP TASK load_readings`}
+  python={`# Stop the schedule
+    db.drop_task("load_readings")`}
+  javascript={`// Stop the schedule
+    await db.dropTask("load_readings");`}
+  ours
+/>
 
 ## Load a file again
 
 `FORCE true` loads a file even when it loaded before. Use it when a load went wrong and the file has to go in again.
 
-```sql
--- Load day2.csv again, though it loaded before
-COPY INTO readings FROM 'drop/day2.csv' (FORMAT csv, HEADER true, FORCE true);
-```
+<Ways
+  sql={`-- Load day2.csv again, though it loaded before
+    COPY INTO readings FROM 'drop/day2.csv' (FORMAT csv, HEADER true, FORCE true)`}
+  python={`# Load day2.csv again, though it loaded before
+    db.copy_into(
+        "readings",
+        "drop/day2.csv",
+        format="csv",
+        header=True,
+        force=True,
+    )`}
+  javascript={`// Load day2.csv again, though it loaded before
+    await db.copyInto("readings", "drop/day2.csv", {
+      format: "csv",
+      header: true,
+      force: true,
+    });`}
+  ours
+/>
 
 ```text
 {"rows":1,"loaded":[{"file":"files/drop/day2.csv","version":"…","rows":1}]}
@@ -163,7 +216,9 @@ ORDER BY loaded_at;
 
 - A table that is dropped and made again starts with no files loaded, so the same folder loads into it again.
 - A value the column refuses stops the whole file: `22P02` for a value of the wrong type, and `22003` for a number too
-  big for its column. None of that file loads, and the error names the file and the line.
+  big for its column. None of that file loads, and the error names the file and the line. The files before it are in.
+- Small files with the same columns load together, in one commit, so a folder of many small files loads quickly.
+- A JSON file whose rows name none of the table's columns is refused, and the error says how to name them.
 - A `VARCHAR` column keeps `007` as written. An integer column reads ` 3 ` and `+1` as 3 and 1, and refuses `2.5`,
   `1.0` and `1e3`. A `DATE` column takes a day in each form an `INSERT` takes, and drops a time and its zone. A
   `DECIMAL` keeps every digit and rounds to its scale.
