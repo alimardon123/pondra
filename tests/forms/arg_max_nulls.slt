@@ -25,3 +25,9 @@ query TTTT
 SELECT group_concat(x, '-' ORDER BY x) AS a, listagg(x ORDER BY x) AS b, listagg(x, '|' ORDER BY x DESC) AS c, group_concat(x ORDER BY x) AS d FROM (VALUES ('a'), ('b'), ('a')) t(x)
 ----
 a-a-b a,a,b b|a|a a,a,b
+
+# max(x, n) of any expression, parentheses in it too (one with a call or a DECIMAL(p, s) in it was refused)
+query TT
+SELECT max(abs(x), 2)::TEXT, min(CAST((x + 1) AS DECIMAL(10, 2)), 2)::TEXT FROM (VALUES (1), (-5), (3)) t(x)
+----
+[5, 3] [-4.00, 2.00]
