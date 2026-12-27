@@ -75,6 +75,7 @@ chrono = { version = "0.4", default-features = false } # (already built for obje
 url = "2"
 http = { version = "1" } # (an AWS catalog's requests signed by object_store's signer, which takes http's; already built for reqwest)
 regex = "1" # (COPY FROM: its NULL string; already built for arrow-csv)
+regex-syntax = "0.8" # (a pattern's parts, `pg_steps`; already built for regex)
 aho-corasick = "1" # (the front's one matcher over every pass's trigger, `passes.rs`; already built for regex)
 base64 = "0.22" # (Flight's basic-auth handshake; already built for object_store)
 object_store_df = { package = "object_store", version = "0.13", default-features = false }

@@ -3060,6 +3060,7 @@ dependencies = [
  "parquet",
  "pondra-tokio-web",
  "regex",
+ "regex-syntax",
  "reqwest",
  "serde",
  "serde_json",
