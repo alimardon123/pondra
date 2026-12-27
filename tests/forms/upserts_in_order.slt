@@ -191,3 +191,29 @@ SELECT id, name, n FROM ro_users ORDER BY id
 3 c 9
 6 f 1
 8 k 7
+
+# A value sent as text is the column's: a date, a number and a time written otherwise than they are kept find their places.
+statement ok
+CREATE TABLE ro_days (day DATE, at TIMESTAMP, price NUMERIC(8,2), n INT, PRIMARY KEY (day, price), UNIQUE (at))
+
+statement ok
+INSERT INTO ro_days VALUES ('2026-01-05', '2026-01-05 10:00:00', 1.50, 1), ('2026-01-07', '2026-01-07 10:00:00', 2.00, 1)
+
+query TTT
+INSERT INTO ro_days (day, price, n) VALUES ('2026-1-6', '1', 2), ('2026-1-5', '1.5', 2), ('2026-1-8', '3.0', 2), ('2026-1-7', '2', 2) ON CONFLICT (day, price) DO UPDATE SET n = excluded.n RETURNING day, price::TEXT, n
+----
+2026-01-06 1.00 2
+2026-01-05 1.50 2
+2026-01-08 3.00 2
+2026-01-07 2.00 2
+
+query TT
+INSERT INTO ro_days (day, price, at, n) VALUES ('2026-2-1', 1, '2026-1-9 10:00', 3), ('2026-2-2', 1, '2026-1-7 10:00', 3), ('2026-2-3', 1, '2026-1-10 10:00', 3), ('2026-2-4', 1, '2026-1-5T10:00', 3) ON CONFLICT (at) DO UPDATE SET n = excluded.n RETURNING at::TEXT, n
+----
+2026-01-09 10:00:00 3
+2026-01-07 10:00:00 3
+2026-01-10 10:00:00 3
+2026-01-05 10:00:00 3
+
+statement ok
+DROP TABLE ro_days

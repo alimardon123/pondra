@@ -1433,7 +1433,8 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
     };
     match proposed {
         Some(rows) => {
-            let (old, new) = PROPOSED.scope(Arc::new(meta.typed_rows(rows.clone())?), clauses).await?;
+            let rows = Arc::new(meta.typed_rows(rows)?); // (a date sent as text is the table's then: `as_proposed` finds its place)
+            let (old, new) = PROPOSED.scope(rows.clone(), clauses).await?;
             Ok((old, as_proposed(new, &rows, &conflict)?))
         }
         None => clauses.await,
