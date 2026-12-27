@@ -256,6 +256,19 @@ pub fn wanted(sql: &str) -> bool {
 
 // ---------------------------------------------------------------- types
 
+/// `pg_size_pretty(bytes)` as Postgres writes it: the first unit the size is under 10,240 of (PB for any above), rounded to the
+/// nearest. Past bytes the size is held in half units, so that the rounding needs no more digits.
+fn size_pretty(bytes: i64) -> String {
+    if bytes.unsigned_abs() < 10 * 1024 {
+        return format!("{bytes} bytes");
+    }
+    let (mut halves, mut unit) = (bytes / 512, 0);
+    while halves.unsigned_abs() >= 20 * 1024 - 1 && unit < 4 {
+        (halves, unit) = (halves / 1024, unit + 1);
+    }
+    format!("{} {}", (halves + halves.signum()) / 2, ["kB", "MB", "GB", "TB", "PB"][unit])
+}
+
 /// A type's input, output, receive or send function, by Postgres's own name (drivers such as ADBC's
 /// pick a type's binary format by its `typreceive`; newer types' names have an underscore).
 fn type_function(t: &PgType, f: &str) -> String {
@@ -2816,12 +2829,7 @@ fn register_functions(ctx: &SessionContext, l: Arc<Lakes>, node: Arc<crate::node
     }));
     ctx.register_udf(udf("pg_size_pretty", to_text, |a, n| {
         let v = int_arg(&a[0])?;
-        Ok(texts_out((0..n).map(|i| v[i].map(|b| match b {
-            b if b < 10 * 1024 => format!("{b} bytes"),
-            b if b < 10 * 1024 * 1024 => format!("{} kB", b / 1024),
-            b if b < 10 * 1024 * 1024 * 1024 => format!("{} MB", b / (1024 * 1024)),
-            b => format!("{} GB", b / (1024 * 1024 * 1024)),
-        }))))
+        Ok(texts_out((0..n).map(|i| v[i].map(size_pretty))))
     }));
     // Objects by name and by oid.
     let sizes: Arc<BTreeMap<u32, u64>> = Arc::new(l.rels.iter().map(|r| (r.oid, r.bytes)).collect());
@@ -4328,6 +4336,18 @@ mod tests {
     use super::*;
     use crate::users::{Grant, User};
     use datafusion::arrow::util::display::array_value_to_string;
+
+    /// Each answer is Postgres 16's.
+    #[test]
+    fn a_size_is_written_as_postgres_writes_it() {
+        for (bytes, says) in [
+            (0, "0 bytes"), (-1, "-1 bytes"), (10239, "10239 bytes"), (10240, "10 kB"), (10751, "10 kB"), (10752, "11 kB"), (-10752, "-11 kB"),
+            (10485247, "10239 kB"), (10485248, "10 MB"), (12345678, "12 MB"), (-12345678, "-12 MB"), (10736893952, "10 GB"), (123456789012, "115 GB"),
+            (1125899906842624, "1024 TB"), (i64::MAX, "8192 PB"), (i64::MIN, "-8192 PB"),
+        ] {
+            assert_eq!(size_pretty(bytes), says, "{bytes}");
+        }
+    }
 
     #[test]
     fn a_query_naming_the_catalog_reads_it_over_any_request() {

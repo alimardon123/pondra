@@ -31,6 +31,8 @@ pub(crate) struct Section {
     pub(crate) server: Option<String>, // the server the project's databases are on, unless an environment says
     #[serde(default)]
     pub(crate) pondra: Option<String>, // the Pondra versions the project needs: `>=0.95, <1.0` (`in_range`)
+    #[serde(default)]
+    pub(crate) release: Option<Vec<String>>, // the stages in order: each takes only what the stage before it passed (`released`, ADR-136)
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -48,6 +50,8 @@ pub(crate) struct Env {
     pub(crate) clone: Option<String>, // made from this database when it isn't there (and by --fresh)
     #[serde(default)]
     pub(crate) protected: bool, // its objects change only by an apply: `pondra apply --watch` never applies here
+    #[serde(default)]
+    pub(crate) approval: bool, // its plans wait for an approval before an apply makes them (E3); turned on after an apply, never off here
     #[serde(default)]
     pub(crate) values: BTreeMap<String, toml::Value>, // $name values its statements are given
     #[serde(default)]
@@ -86,11 +90,14 @@ pub(crate) fn read(text: &str) -> Result<Toml> {
     }
     if let Some(b) = &toml.branch {
         // (a stage's own keys: a branch names no one database, so it can't have one url, lake or database)
-        for (key, set) in [("url", b.url.is_some()), ("lake", b.lake.is_some()), ("database", b.database.is_some()), ("protected", b.protected)] {
+        for (key, set) in [("url", b.url.is_some()), ("lake", b.lake.is_some()), ("database", b.database.is_some()), ("protected", b.protected), ("approval", b.approval)] {
             if set {
                 return refuse(format!("[branch] describes many databases, so it takes no {key}"));
             }
         }
+    }
+    if let Some(path) = &toml.project.release {
+        release_path(&toml, path)?;
     }
     if let Some(range) = &toml.project.pondra {
         let version = env!("CARGO_PKG_VERSION");
@@ -99,6 +106,34 @@ pub(crate) fn read(text: &str) -> Result<Toml> {
         }
     }
     Ok(toml)
+}
+
+/// The stages of `[project] release`, in order (ADR-136), refused by name as the file is read: each one a declared
+/// `[env.X]` (prod too) once, with no url or lake of its own, and all on one server (`server_of`), since a stage can't read
+/// another server's database yet.
+fn release_path(toml: &Toml, path: &[String]) -> Result<()> {
+    let refuse = |msg: String| Err(crate::codes::coded("22023", format!("release: {msg}")));
+    let mut seen = std::collections::BTreeSet::new();
+    for name in path {
+        let Some(env) = toml.env.get(name) else {
+            return refuse(format!("{name} isn't an environment in pondra.toml: add [env.{name}]"));
+        };
+        if !seen.insert(name) {
+            return refuse(format!("{name} is in the path twice"));
+        }
+        if env.url.is_some() || env.lake.is_some() {
+            return refuse(format!("{name} has its own url or lake: the stages of a release path are on one server"));
+        }
+    }
+    if let Some(first) = path.first() {
+        let server = server_of(toml, first);
+        for name in &path[1..] {
+            if server_of(toml, name) != server {
+                return refuse(format!("{first} and {name} are on different servers, which can't be compared yet"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// toml's own message, with the line and column it gives, and what the key was meant to be when a name is near.
@@ -298,6 +333,21 @@ mod tests {
         let e = refused("[env.test]\nbase = \"prod\"\n");
         assert!(e.contains("an environment's base is its clone = \"prod\""), "{e}");
         assert_eq!(crate::codes::of(&read("[env.test]\nbase = \"prod\"\n").err().unwrap()), "22023");
+    }
+
+    #[test]
+    fn a_release_path_names_declared_stages_on_one_server() {
+        let ok = toml("[project]\nname = \"s\"\nserver = \"https://pre.acme.com\"\nrelease = [\"test\", \"prod\"]\n[env.test]\n[env.prod]\n");
+        assert_eq!(ok.project.release.as_deref(), Some(&["test".to_string(), "prod".to_string()][..]));
+        assert!(toml("[project]\nname = \"s\"\n[env.prod]\n").project.release.is_none(), "without it nothing changes");
+        let e = refused("[project]\nname = \"s\"\nrelease = [\"test\", \"prod\"]\n[env.test]\n");
+        assert!(e.contains("release: prod isn't an environment in pondra.toml: add [env.prod]"), "{e}");
+        let e = refused("[project]\nname = \"s\"\nrelease = [\"test\", \"test\"]\n[env.test]\n");
+        assert!(e.contains("release: test is in the path twice"), "{e}");
+        let e = refused("[project]\nname = \"s\"\nrelease = [\"test\", \"prod\"]\n[env.test]\nserver = \"https://pre.acme.com\"\n[env.prod]\nserver = \"https://data.acme.com\"\n");
+        assert!(e.contains("release: test and prod are on different servers, which can't be compared yet"), "{e}");
+        let e = refused("[project]\nname = \"s\"\nrelease = [\"test\", \"prod\"]\n[env.test]\nurl = \"https://x\"\n[env.prod]\n");
+        assert!(e.contains("test has its own url or lake"), "{e}");
     }
 
     #[test]

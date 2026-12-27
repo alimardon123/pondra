@@ -552,11 +552,13 @@ pub(crate) struct Trace<'a> {
     concats: RefCell<Vec<usize>>,
     /// The first refusal the statement earns (`rewritten` returns it before anything changes).
     refused: RefCell<Option<anyhow::Error>>,
+    /// The columns of each query nested in an expression, by place: `nested`.
+    nested: RefCell<HashMap<usize, Option<Cols>>>,
 }
 
 impl<'a> Trace<'a> {
     pub(crate) fn new(known: &'a Known) -> Self {
-        Trace { known, ctes: Default::default(), params: Default::default(), jsonb_params: Default::default(), json_params: Default::default(), typeof_: Default::default(), strings: Default::default(), jsonb_strings: Default::default(), placeholders: Default::default(), wraps: Default::default(), rows: Default::default(), aggregates: Default::default(), concats: Default::default(), refused: Default::default() }
+        Trace { known, ctes: Default::default(), params: Default::default(), jsonb_params: Default::default(), json_params: Default::default(), typeof_: Default::default(), strings: Default::default(), jsonb_strings: Default::default(), placeholders: Default::default(), wraps: Default::default(), rows: Default::default(), aggregates: Default::default(), concats: Default::default(), refused: Default::default(), nested: Default::default() }
     }
 
     /// The columns `stmt` answers: a query's, or a write's RETURNING.
@@ -658,6 +660,18 @@ impl<'a> Trace<'a> {
         let out = self.body(&q.body);
         self.ctes.borrow_mut().truncate(depth);
         out
+    }
+
+    /// The columns of a query nested in an expression, traced once: where its place is walked (`Walk`), or where its type is
+    /// asked (`expr`), whichever comes first.
+    fn nested(&self, q: &Query) -> Option<Cols> {
+        let place = std::ptr::from_ref(q) as usize;
+        if let Some(cols) = self.nested.borrow().get(&place) {
+            return cols.clone();
+        }
+        let cols = self.query(q);
+        self.nested.borrow_mut().insert(place, cols.clone());
+        cols
     }
 
     fn body(&self, s: &SetExpr) -> Option<Cols> {
@@ -830,6 +844,7 @@ impl<'a> Trace<'a> {
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => column_name(e).and_then(|(q, c)| self.column(q.as_deref(), &c, rels)),
             Expr::Cast { data_type, .. } => of_type(data_type),
             Expr::Nested(e) => self.expr(e, rels),
+            Expr::Subquery(q) => self.nested(q).and_then(|cols| cols.into_iter().next()).and_then(|(_, t, _)| t),
             // (`doc -> 'a'` and `doc #> '{a}'` answer a document's own type; `->>` and `#>>` answer text)
             // (and `doc #- '{a}'` the document without a part; `b - 'a'` deletes from a jsonb, and json has no `-`)
             Expr::BinaryOp { left, op: ast::BinaryOperator::Arrow | ast::BinaryOperator::HashArrow | ast::BinaryOperator::HashMinus, .. } => self.document(left, rels),
@@ -841,12 +856,6 @@ impl<'a> Trace<'a> {
                 "json_object_field" | "jsonb_object_field" | "json_array_element" | "jsonb_array_element" | "pondra_json_path" | "pondra_jsonb_subscript" => first_arg(f).and_then(|a| self.document(a, rels)),
                 "nullif" => first_arg(f).and_then(|a| self.expr(a, rels)),
                 "coalesce" => args(f).and_then(|a| same_taking_literals(a.iter().filter(|a| !null(a)).map(|a| (string(a).is_some(), self.expr(a, rels))))),
-                "pg_typeof" => {
-                    if let Some(t) = first_arg(f).and_then(|a| self.expr(a, rels)) {
-                        self.typeof_.borrow_mut().push((at(e), t));
-                    }
-                    None
-                }
                 name => json_type(name),
             },
             Expr::Case { conditions, else_result, .. } => same_taking_literals(conditions.iter().map(|w| &w.result).chain(else_result.as_deref()).filter(|e| !null(e)).map(|e| (string(e).is_some(), self.expr(e, rels)))),
@@ -889,6 +898,17 @@ impl<'a> Trace<'a> {
             Some(t @ (Ty::Json | Ty::Jsonb)) => Side::Document(t),
             Some(Ty::Uuid) => Side::Other("uuid"),
             Some(Ty::Varchar(_) | Ty::Enum(_)) | None => Side::Unknown, // (text's operator, as for a text column)
+        }
+    }
+
+    /// Notes a `pg_typeof(x)` whose `x` is a uuid, json or jsonb, by place, wherever it stands (`pg_typeof(id)::text`).
+    fn asked(&self, e: &Expr, rels: &[Rel]) {
+        let Expr::Function(f) = e else { return };
+        if object(&f.name) != "pg_typeof" {
+            return;
+        }
+        if let Some(t) = first_arg(f).and_then(|a| self.expr(a, rels)) {
+            self.typeof_.borrow_mut().push((at(e), t));
         }
     }
 
@@ -1049,7 +1069,7 @@ impl<'a> Trace<'a> {
     }
 
     /// Notes what the trace reads in `e`, where it is: the JSON makers (`maker`, which `change_makers` changes), the `||`s
-    /// (`concat`) and the comparisons (`comparison`). A query nested in `e` is traced with its own relations, which note their
+    /// (`concat`), the `pg_typeof`s (`asked`) and the comparisons (`comparison`). A query nested in `e` is traced with its own relations, which note their
     /// own: this walk leaves its expressions alone (`Walk`).
     fn walk(&self, e: &Expr, rels: &[Rel]) {
         let _ = crate::walk::visit(e, &mut Walk { trace: self, rels, depth: 0 });
@@ -1173,7 +1193,7 @@ impl ast::Visitor for Walk<'_, '_> {
 
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
         if self.depth == 0 {
-            let _ = self.trace.query(q);
+            let _ = self.trace.nested(q);
         }
         self.depth += 1;
         ControlFlow::Continue(())
@@ -1188,6 +1208,7 @@ impl ast::Visitor for Walk<'_, '_> {
         if self.depth == 0 {
             self.trace.maker(e, self.rels);
             self.trace.concat(e, self.rels);
+            self.trace.asked(e, self.rels);
             self.trace.comparison(e, self.rels);
         }
         ControlFlow::Continue(())
@@ -1634,6 +1655,9 @@ mod tests {
         // (`#-` answers its document's type; `-` only a jsonb's: a number minus a number is no document)
         assert_eq!(cols("SELECT doc #- '{a}', b #- '{a}', b - 'a', name #- '{a}', doc - 'a', id - 1 FROM t, s.o"), [Some(Ty::Json), Some(Ty::Jsonb), Some(Ty::Jsonb), None, None, None]);
         assert_eq!(cols("SELECT jsonb_pretty(b), json_typeof(doc), upper(name) FROM t, s.o"), [None, None, None]);
+        // (a subquery's one value is of its column's type, also inside COALESCE and CASE: how query builders nest a table's rows)
+        assert_eq!(cols("SELECT (SELECT coalesce(json_agg(p), '[]') FROM (SELECT name FROM t WHERE t.id = o.ref) p), coalesce((SELECT jsonb_agg(name) FROM t), '[]'), CASE WHEN o.id = 1 THEN (SELECT id FROM t) END, (SELECT name FROM t) FROM s.o AS o"), [Some(Ty::Json), Some(Ty::Jsonb), Some(Ty::Uuid), None]);
+        assert_eq!(rewrite_text("SELECT json_build_object('d', (SELECT doc FROM t)), (SELECT b FROM s.o) || '{\"a\": 1}'"), "SELECT json_build_object('d', pondra_as_json((SELECT doc FROM t))) AS \"json_build_object('d', (SELECT doc FROM t))\", jsonb_concat((SELECT b FROM s.o), '{\"a\": 1}') AS \"(SELECT b FROM s.o) || '{\"\"a\"\": 1}'\"");
     }
 
     #[test]
@@ -1721,6 +1745,10 @@ mod tests {
         let mut s = one("SELECT pg_typeof(b) FROM s.o").unwrap();
         assert!(rewritten(&k, &mut s).unwrap());
         assert_eq!(s.to_string(), "SELECT 'jsonb' AS \"pg_typeof(b)\" FROM s.o");
+        // (wherever it stands in an expression, and in a WHERE)
+        let mut s = one("SELECT pg_typeof(b)::text AS a, upper(pg_typeof(ref)) AS r FROM s.o WHERE pg_typeof(b) = 'jsonb'").unwrap();
+        assert!(rewritten(&k, &mut s).unwrap());
+        assert_eq!(s.to_string(), "SELECT 'jsonb'::TEXT AS a, upper('uuid') AS r FROM s.o WHERE 'jsonb' = 'jsonb'");
         let mut s = one(&format!("INSERT INTO t (name, id) VALUES ('{u}', '{u}'), ('x', 'nope')")).unwrap();
         assert!(rewritten(&k, &mut s).unwrap());
         assert_eq!(s.to_string(), format!("INSERT INTO t (name, id) VALUES ('{u}', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), ('x', 'nope')"));
