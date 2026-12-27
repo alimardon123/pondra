@@ -100,6 +100,20 @@ fn invalid(e: regex::Error) -> DataFusionError {
     refused("2201B", format!("invalid regular expression: {reason}"))
 }
 
+/// DuckDB's options of a pattern, in Postgres's letters, for the functions DuckDB alone has: there `.` stops at a line's end (Postgres's `p`) unless `s` says
+/// otherwise, which `m`, `n` and `p` ask for by name, and its `l`, a literal text, is Postgres's `q`. `g` is refused as DuckDB refuses it outside regexp_replace
+/// (12-06 audit L15), and so is any other letter.
+pub fn duck_flags(options: &str) -> Result<String> {
+    let each = options.chars().map(|o| match o {
+        'i' | 'c' | 's' => Ok(o),
+        'l' => Ok('q'),
+        'm' | 'n' | 'p' => Ok('p'),
+        'g' => Err(refused("22023", "Option 'g' (global replace) is only valid for regexp_replace")),
+        other => Err(refused("22023", format!("Unrecognized Regex option {other}"))),
+    });
+    std::iter::once(Ok('p')).chain(each).collect()
+}
+
 /// A pattern with Postgres's `flags`, compiled as `compile` does: for the functions that find their matches themselves
 /// (`pondra_substring`, `regexp_extract_all`, the splits), so one pattern reads one way in every function.
 pub fn regex(pattern: &str, flags: &str) -> Result<Regex> {
@@ -236,9 +250,12 @@ fn uz(v: i32) -> usize { usize::try_from(v).unwrap_or(0) }
 /// A text argument as Utf8, whatever text or NULL type it came as.
 fn texts(a: &ArrayRef) -> Result<ArrayRef> { Ok(cast(a, &DataType::Utf8)?) }
 
+/// Whether an argument is a text, in any of the ways a column holds one.
+fn text(a: &ArrayRef) -> bool { matches!(a.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) }
+
 /// An integer argument as Postgres reads it: a number as it is (out of 32 bits: 22003), a text as an integer literal (22P02).
 fn ints(a: &ArrayRef) -> Result<Vec<Option<i32>>> {
-    let wide = if matches!(a.data_type(), DataType::Utf8) { None } else { Some(cast(a, &DataType::Int64)?) };
+    let (a, wide) = if text(a) { (&cast(a, &DataType::Utf8)?, None) } else { (a, Some(cast(a, &DataType::Int64)?)) };
     let mut out = Vec::with_capacity(a.len());
     for i in 0..a.len() {
         let v = match &wide {
@@ -583,7 +600,7 @@ fn replace(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
     let p = texts(arg(a, 1)?)?;
     let r = texts(arg(a, 2)?)?;
     // (a text fourth argument is flags in the four-argument form only: in the six-argument one it is an integer literal)
-    let four_text = a.len() == 4 && a.get(3).is_some_and(|c| matches!(c.data_type(), DataType::Utf8));
+    let four_text = a.len() == 4 && a.get(3).is_some_and(text);
     let (start, nth, flags) = if four_text {
         (None, None, a.get(3).map(texts).transpose()?)
     } else {

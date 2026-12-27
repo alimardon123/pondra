@@ -3878,12 +3878,12 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                 },
             };
             // (a NULL pattern is a NULL answer, as a NULL text is)
-            let (pattern, given) = match string_of(a[1]) {
-                Some(p) => (quote(&format!("({p})")), format!("({}) IS NOT NULL", t[0])), // (the whole match is the first group: the pattern's own come after)
-                None => (format!("('(' || {} || ')')", t[1]), format!("({}) IS NOT NULL AND ({}) IS NOT NULL", t[0], t[1])), // (`||`, as concat would read a NULL as '')
+            let (pattern, flags) = crate::dialect_fns::duck_pattern(a[1], flags)?;
+            let (pattern, given) = match pattern {
+                Ok(p) => (quote(&format!("({p})")), format!("({}) IS NOT NULL", t[0])), // (the whole match is the first group: the pattern's own come after)
+                Err(p) => (format!("('(' || {p} || ')')"), format!("({}) IS NOT NULL AND ({}) IS NOT NULL", t[0], t[1])), // (`||`, as concat would read a NULL as '')
             };
-            let flags = flags.map(|f| format!(", {}", Printed(f))).unwrap_or_default();
-            let at = |g: usize| format!("coalesce(regexp_match({s}, {pattern}{flags})[{g}], CASE WHEN {given} THEN '' END)", s = t[0]);
+            let at = |g: usize| format!("coalesce(regexp_match({s}, {pattern}, {flags})[{g}], CASE WHEN {given} THEN '' END)", s = t[0]);
             let Some(names) = names else { return Ok(Some(at(group as usize))) };
             // (a struct of the groups by those names, each `''` where nothing matches, NULL for a NULL text)
             if let Some(groups) = string_of(a[1]).and_then(|p| regex::Regex::new(p).ok()).map(|r| r.captures_len() - 1) {

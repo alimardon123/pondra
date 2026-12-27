@@ -388,11 +388,12 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (the pattern anchored at both ends; one that isn't a literal joined with `||`, where `concat` would read a NULL
         // pattern as '': a NULL pattern is a NULL answer)
         ("regexp_full_match", 2 | 3) => {
-            let whole = match string(a[1]) {
-                Some(p) => quote(&format!("\\A(?:{p})\\z")),
-                None => format!("'\\A(?:' || ({}) || ')\\z'", t[1]),
+            let (pattern, flags) = duck_pattern(a[1], a.get(2).copied())?;
+            let whole = match pattern {
+                Ok(p) => quote(&format!("\\A(?:{p})\\z")),
+                Err(p) => format!("'\\A(?:' || ({p}) || ')\\z'"),
             };
-            format!("regexp_like({}, {whole}{})", t[0], a.get(2).map(|f| format!(", {}", crate::text::print(*f))).unwrap_or_default())
+            format!("regexp_like({}, {whole}, {flags})", t[0])
         }
         ("make_timestamp", 1) => format!("to_timestamp_micros({})", t[0]),
         // (DuckDB's make_timestamptz(n): n microseconds after 1970-01-01 UTC, as a TIMESTAMPTZ; the same moment as make_timestamp's)
@@ -598,6 +599,25 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         }
         _ => return Ok(None),
     }))
+}
+
+/// The pattern of a function that DuckDB alone has, and its options as the flags of the Postgres one that stands for it (`pg_matches::duck_flags`), as SQL: a literal
+/// pattern as its text, any other as an expression (`Err`). The caller puts the pattern in a group of its own, so one the options say is a literal text (`l`) is
+/// escaped here.
+pub(crate) fn duck_pattern(pattern: &Expr, options: Option<&Expr>) -> Result<(std::result::Result<String, String>, String)> {
+    let given = options.and_then(string);
+    let flags = match (options, given) {
+        (Some(o), None) => format!("'p' || ({})", crate::text::print(o)),
+        (_, o) => quote(&pondra_base::pg_matches::duck_flags(o.unwrap_or_default())?.replace('q', "")),
+    };
+    let literal = given.is_some_and(|o| o.contains('l'));
+    let pattern = match string(pattern) {
+        Some(p) if literal => Ok(regex::escape(p)),
+        Some(p) => Ok(p.to_string()),
+        None if literal => Err(format!("regexp_escape({})", crate::text::print(pattern))),
+        None => Err(crate::text::print(pattern).to_string()),
+    };
+    Ok((pattern, flags))
 }
 
 /// `grouping_id(columns)`: a grouped row's bits, one a column it is not grouped by, the first column the highest (`grouping`'s),
@@ -1029,7 +1049,7 @@ mod duck {
                         (_, Some(pattern)) => {
                             let re = match compiled.take() {
                                 Some((q, re)) if q == pattern => re,
-                                _ => pondra_base::pg_matches::regex(pattern, "")?,
+                                _ => pondra_base::pg_matches::regex(pattern, if self.how == How::Regex { "p" } else { "" })?, // (DuckDB's `.` stops at a line's end: `duck_flags`)
                             };
                             let cut = pieces(&re, text, self.how == How::Regex);
                             compiled = Some((pattern.to_string(), re));
