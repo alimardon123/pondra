@@ -152,18 +152,7 @@ fn first(a: &Aggregate, near: Option<(bool, usize)>) -> Result<Option<LogicalPla
     if !crate::optimize::flat(top, equality) {
         return Ok(None);
     }
-    let (mut leaves, mut keys, mut filters) = (vec![], vec![], vec![]);
-    crate::optimize::flatten_through(input, equality, &mut leaves, &mut keys, &mut filters);
     let schema = input.schema();
-    let Some(parts) = a.aggr_expr.iter().map(|e| part(e, schema)).collect::<Result<Option<Vec<Part>>>>()? else { return Ok(None) };
-    let args: Vec<&Column> = parts.iter().flat_map(|p| p.arg().column_refs()).collect();
-    // (grouped first already: the second grouping's arguments are the first's. A grouping with no aggregate, a DISTINCT,
-    // is left as it is: nothing would tell its second grouping from the first, and the rule would group it again and
-    // again, TPC-DS q38's planning never ending)
-    if parts.is_empty() || args.iter().any(|c| c.name.starts_with(FIRST)) {
-        return Ok(None);
-    }
-    let owner = |c: &Column| leaves.iter().position(|l| l.schema().has_column(c));
     let grouped: Vec<&Column> = a.group_expr.iter().flat_map(|e| e.column_refs()).collect();
     let wide = |c: &Column| schema.field_from_column(c).is_ok_and(|f| text(f.data_type()));
     // Grouping first adds a grouping: it pays where the one it saves hashes several strings a row, two text columns or
@@ -173,6 +162,17 @@ fn first(a: &Aggregate, near: Option<(bool, usize)>) -> Result<Option<LogicalPla
     if near.is_none() && !sets && grouped.iter().filter(|c| wide(c)).count() < 2 {
         return Ok(None);
     }
+    let (mut leaves, mut keys, mut filters) = (vec![], vec![], vec![]);
+    crate::optimize::flatten_through(input, equality, &mut leaves, &mut keys, &mut filters);
+    let Some(parts) = a.aggr_expr.iter().map(|e| part(e, schema)).collect::<Result<Option<Vec<Part>>>>()? else { return Ok(None) };
+    let args: Vec<&Column> = parts.iter().flat_map(|p| p.arg().column_refs()).collect();
+    // (grouped first already: the second grouping's arguments are the first's. A grouping with no aggregate, a DISTINCT,
+    // is left as it is: nothing would tell its second grouping from the first, and the rule would group it again and
+    // again, TPC-DS q38's planning never ending)
+    if parts.is_empty() || args.iter().any(|c| c.name.starts_with(FIRST)) {
+        return Ok(None);
+    }
+    let owner = |c: &Column| leaves.iter().position(|l| l.schema().has_column(c));
 
     // The dimensions: whole tables giving the grouping a text column, no argument and no other condition.
     let dims: Vec<bool> = (0..leaves.len())

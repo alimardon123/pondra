@@ -4,6 +4,7 @@ description: Point a Kafka producer at Pondra and its topic becomes a table you 
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
+import Ways from '../../../components/Ways.astro';
 
 Every node speaks the Kafka protocol, so a producer or consumer written for Kafka works with Pondra without
 a change to its code. A topic is a table: each record's value becomes a row, and a consumer reads the table's
@@ -31,14 +32,25 @@ Each record's value is a JSON object, and its fields go into the columns with th
 object leaves out takes its `DEFAULT`, or null. A row with no value for a `NOT NULL` column is refused with
 `INVALID_RECORD`, and nothing of that batch is written.
 
-```sql
--- One row per record: _key takes the record's key
-CREATE TABLE events (
-  user   VARCHAR,
-  amount BIGINT,
-  _key   VARCHAR
-);
-```
+<Ways
+  sql={`-- One row per record: _key takes the record's key
+    CREATE TABLE events (
+      user   VARCHAR,
+      amount BIGINT,
+      _key   VARCHAR
+    )`}
+  python={`# One row per record: _key takes the record's key
+    db.create_table(
+        "events",
+        {"user": "VARCHAR", "amount": "BIGINT", "_key": "VARCHAR"},
+    )`}
+  javascript={`// One row per record: _key takes the record's key
+    await db.createTable("events", {
+      user: "VARCHAR",
+      amount: "BIGINT",
+      _key: "VARCHAR",
+    });`}
+/>
 
 ```python
 import json
@@ -162,29 +174,64 @@ Kafka's transactions.
 To try it without another cluster, attach this node's own Kafka port. A secret names the cluster's address
 and its security settings. [CREATE SECRET](/pondra/sql/create-secret/) lists the fields.
 
-```sql
--- A secret for this node's own broker, without SASL
-CREATE SECRET this_node (
-  TYPE kafka,
-  SECURITY_PROTOCOL 'PLAINTEXT',
-  SCOPE 'kafka://localhost:9092'
-);
+<Ways
+  sql={`-- A secret for this node's own broker, without SASL
+    CREATE SECRET this_node (
+      TYPE kafka,
+      SECURITY_PROTOCOL 'PLAINTEXT',
+      SCOPE 'kafka://localhost:9092'
+    );
 
--- Attach the broker as k
-ATTACH 'kafka://localhost:9092' AS k (TYPE kafka);
-```
+    -- Attach the broker as k
+    ATTACH 'kafka://localhost:9092' AS k (TYPE kafka)`}
+  python={`# A secret for this node's own broker, without SASL
+    db.create_secret(
+        "this_node",
+        "kafka",
+        security_protocol="PLAINTEXT",
+        scope="kafka://localhost:9092",
+    )
+
+    # Attach the broker as k
+    db.attach("kafka://localhost:9092", "k", type="kafka")`}
+  javascript={`// A secret for this node's own broker, without SASL
+    await db.createSecret("this_node", "kafka", {
+      security_protocol: "PLAINTEXT",
+      scope: "kafka://localhost:9092",
+    });
+
+    // Attach the broker as k
+    await db.attach("kafka://localhost:9092", "k", { type: "kafka" });`}
+  ours
+/>
 
 Each row of an attached topic has `_partition`, `_offset`, `_timestamp`, `key` and `value`, and the JSON
 functions read the fields of `value`. A view over the topic makes the feed. It reads from the first record by
 default, and `start = 'latest'` reads only what comes next:
 
-```sql
--- A view that keeps the events from the topic
-CREATE MATERIALIZED VIEW events_in WITH (start = 'earliest') AS
-SELECT json_get_str(value, 'user') AS user,
-  json_get_int(value, 'amount') AS amount
-FROM k.events;
-```
+<Ways
+  sql={`-- A view that keeps the events from the topic
+    CREATE MATERIALIZED VIEW events_in WITH (start = 'earliest') AS
+    SELECT json_get_str(value, 'user') AS user,
+      json_get_int(value, 'amount') AS amount
+    FROM k.events`}
+  python={`# A view that keeps the events from the topic
+    db.view(
+        "events_in",
+        "SELECT json_get_str(value, 'user') AS user, "
+        "json_get_int(value, 'amount') AS amount FROM k.events",
+        materialized=True,
+        start="earliest",
+    )`}
+  javascript={`// A view that keeps the events from the topic
+    await db.view(
+      "events_in",
+      "SELECT json_get_str(value, 'user') AS user, " +
+        "json_get_int(value, 'amount') AS amount FROM k.events",
+      { materialized: true, start: "earliest" },
+    );`}
+  ours
+/>
 
 The feed fills in the background. Its first rows arrive a moment after the view is made. This waits until
 the five events are there:
