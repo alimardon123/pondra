@@ -272,5 +272,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    worked out again. `views_that_join_keyed_tables_take_each_change`, `views_of_joined_tables_are_their_queries`.
 687. **A joined table's rows are looked up for a change only where one left out can be in no row of the answer** (`looked_up::met`, ADR-216): each table by its
    whole key, through equalities that every row of the answer holds, or an outer join's ON from the side it keeps to the side it pads; the change's own rows on no
-   padded side. The plan kept over them is for the tables' shapes then (`looked_up::now`), holds no row of any write (invariant 200), and is told no row count.
+   padded side. All of them are read as of one
+   commit (680), and the plan kept over them is for the tables' shapes then (`looked_up::found`), holds no row of any write (200), and is told no row count.
    `a_joined_tables_rows_are_looked_up_by_a_kept_plan`.

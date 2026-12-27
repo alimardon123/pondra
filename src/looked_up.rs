@@ -61,18 +61,6 @@ pub(crate) async fn beside(lake: &Lake, sql: &str, source: &str) -> Result<Optio
     Ok(Some(tables).filter(|t| !elsewhere && !t.is_empty()))
 }
 
-/// The entries of `tables` as they are now. None: one has another shape than it was planned with, or is gone.
-pub(crate) async fn now(lake: &Lake, tables: &[Table]) -> Result<Option<Vec<Arc<TableMeta>>>> {
-    let mut metas = vec![];
-    for t in tables {
-        match lake.cat.meta(&table_key(&t.name)).await? {
-            Some(meta) if Table::of(&t.name, &meta)? == *t => metas.push(meta),
-            _ => return Ok(None),
-        }
-    }
-    Ok(Some(metas))
-}
-
 /// How the rows of `tables` are found from a change's, in the order they are, by `plan`, a query over a plain join of them (below its
 /// GROUP BY, if it has one), each table a scan that `place` knows. None: one is read twice, isn't met by its whole key, or the change's
 /// rows are padded with NULLs, where its own absence gives rows.
@@ -135,12 +123,43 @@ fn given(p: &LogicalPlan, from: &LogicalPlan, to: &LogicalPlan) -> bool {
     }
 }
 
-/// The rows a query is run over, by table: `rows`, the change's, and those of `tables` (their entries `metas`) that they meet (`met`).
-/// None: they are too many to look up.
-pub(crate) async fn found(lake: &Lake, tables: &[Table], metas: &[Arc<TableMeta>], met: &[Met], rows: &[RecordBatch]) -> Result<Option<Vec<Vec<RecordBatch>>>> {
-    if !tables.is_empty() && rows.iter().map(|b| b.num_rows()).sum::<usize>() > MANY {
-        return Ok(None);
+/// What `found` says of the rows a query is run over.
+pub(crate) enum Found {
+    /// By table: the change's, and those beside it that they meet.
+    Rows(Vec<Vec<RecordBatch>>),
+    /// They aren't looked up: the query says so (`met`), they are too many, or others were written all the while.
+    Unread,
+    /// A table has another shape than the query was planned with, or is gone.
+    Reshaped,
+}
+
+/// The rows of `tables` that `rows`, a change's, meet (`met`; None: they aren't looked up), all as of one commit.
+pub(crate) async fn found(lake: &Lake, tables: &[Table], met: Option<&Vec<Met>>, rows: &[RecordBatch]) -> Result<Found> {
+    if tables.is_empty() {
+        return Ok(met.map_or(Found::Unread, |_| Found::Rows(vec![rows.to_vec()])));
     }
+    let keys: Vec<String> = tables.iter().map(|t| table_key(&t.name)).collect();
+    for _ in 0..3 {
+        let (entries, end) = lake.get_ended(&keys).await?;
+        let mut metas = vec![];
+        for ((t, key), raw) in tables.iter().zip(&keys).zip(entries) {
+            match raw.map(|raw| lake.cat.parsed(key, &raw)).transpose()? {
+                Some(meta) if Table::of(&t.name, &meta)? == *t => metas.push(meta),
+                _ => return Ok(Found::Reshaped),
+            }
+        }
+        let Some(met) = met.filter(|_| rows.iter().map(|b| b.num_rows()).sum::<usize>() <= MANY) else { break };
+        let Some(all) = by_key(lake, tables, &metas, met, rows).await? else { break };
+        // (one table's rows are of one commit by themselves; two tables' where none came while they were read)
+        if tables.len() == 1 || lake.visible() == end {
+            return Ok(Found::Rows(all));
+        }
+    }
+    Ok(Found::Unread)
+}
+
+/// `rows`, and the rows of each of `tables` (their entries `metas`) that they meet, by table. None: they are too many to look up.
+async fn by_key(lake: &Lake, tables: &[Table], metas: &[Arc<TableMeta>], met: &[Met], rows: &[RecordBatch]) -> Result<Option<Vec<Vec<RecordBatch>>>> {
     let mut all = vec![vec![]; tables.len() + 1];
     all[0] = rows.to_vec();
     for m in met {

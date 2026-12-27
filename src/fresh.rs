@@ -14,7 +14,7 @@ use datafusion::logical_expr::{Expr, LogicalPlan, Volatility};
 use datafusion::physical_plan::{execution_plan::*, memory::MemoryStream, ExecutionPlan, Partitioning, PlanProperties, PhysicalExpr};
 use datafusion::prelude::SessionContext;
 use crate::ledger::{ByteLru, Charged};
-use crate::looked_up::{beside, found, met, now, Met, Table};
+use crate::looked_up::{beside, found, met, Found, Met, Table};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -80,23 +80,19 @@ pub(crate) async fn run_in(plans: &Kept, lake: &Lake, source: &str, (s, rows): (
     let functions = lake.cat.scan_raw("f/", "f0").await?; // (a function replaced is planned again)
     let key = (format!("{kind}\0{sql}\0{parts}\0{:x}", fingerprint(&functions)), s.fields().clone());
     // (how its query reads the tables beside the rows, from the last time, unless one of them has another shape now)
-    let known = plans.lock().unwrap().get(&key).map(|p| (p.beside.clone(), p.met.clone()));
-    let (known, mut metas) = match known {
-        Some(k) => match now(lake, &k.0).await? {
-            Some(metas) => (Some(k), metas),
-            None => {
+    let mut known = plans.lock().unwrap().get(&key).map(|p| (p.beside.clone(), p.met.clone()));
+    let mut given = None; // (each table's rows: the new ones, and those they meet)
+    if let Some((beside, met)) = &known {
+        match found(lake, beside, met.as_deref(), rows).await? {
+            Found::Rows(rows) => given = Some(rows),
+            Found::Unread => {}
+            Found::Reshaped => {
                 let gone = plans.lock().unwrap().pop(&key);
                 drop(gone); // (after the lock)
-                (None, vec![])
+                known = None;
             }
-        },
-        None => (None, vec![]),
-    };
-    // (each table's rows: the new ones, and those they meet. None: too many to look up, or not found so)
-    let mut given = match &known {
-        Some((beside, Some(met))) => found(lake, beside, &metas, met, rows).await?,
-        _ => None,
-    };
+        }
+    }
     if let (Some((beside, met)), Some(given)) = (&known, &given) {
         // (a kept plan is taken out while it runs, so two runs at once never share its operators' state, a window's held
         // rows among it: a run that finds none plans afresh. Taken out here, not cloned: the lock is not held while it runs)
@@ -139,9 +135,8 @@ pub(crate) async fn run_in(plans: &Kept, lake: &Lake, source: &str, (s, rows): (
             None => met(&plan, &tables, &place).filter(|_| steady).map(Arc::new),
         };
         if let (None, Some(met)) = (&given, &met) {
-            if let Some(entries) = now(lake, &tables).await? {
-                metas = entries;
-                given = found(lake, &tables, &metas, met, rows).await?;
+            if let Found::Rows(rows) = found(lake, &tables, Some(met), rows).await? {
+                given = Some(rows);
             }
         }
         if let (Some(met), Some(given)) = (&met, &given) {
