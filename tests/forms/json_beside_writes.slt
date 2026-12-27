@@ -28,10 +28,10 @@ UPDATE jw_t SET s = v.w FROM string_to_table('p,q', ',') WITH ORDINALITY AS v (w
 query IITTT
 SELECT * FROM jw_t ORDER BY id
 ----
-1	11	one1	2026-01-01	{"y": [1, 2]}
-2	20	two	NULL	NULL
-3	3	p	NULL	NULL
-4	4	q	NULL	NULL
+1 11 one1 2026-01-01 {"y": [1, 2]}
+2 20 two NULL NULL
+3 3 p NULL NULL
+4 4 q NULL NULL
 
 statement ok
 DELETE FROM jw_t USING jsonb_to_recordset('[{"id":4}]') AS v (id int) WHERE jw_t.id = v.id
@@ -50,20 +50,20 @@ WITH moved AS (UPDATE jw_t SET q = v.q FROM jsonb_to_recordset('[{"id":5,"q":51}
 query IITTT
 SELECT * FROM jw_t ORDER BY id
 ----
-1	11	one1	2026-01-01	{"y": [1, 2]}
-2	33	two	NULL	NULL
-5	51	NULL	NULL	NULL
+1 11 one1 2026-01-01 {"y": [1, 2]}
+2 33 two NULL NULL
+5 51 NULL NULL NULL
 
 query IITTT
 SELECT * FROM json_populate_recordset(NULL::jw_t, '[{"id":7,"q":"70","at":"2026-02-03","doc":{"z":null},"more":1},{"id":8}]') ORDER BY id
 ----
-7	70	NULL	2026-02-03	{"z": null}
-8	NULL	NULL	NULL	NULL
+7 70 NULL 2026-02-03 {"z": null}
+8 NULL NULL NULL NULL
 
 query IT
 SELECT r.id, r.doc->'z' FROM jsonb_populate_record(NULL::jw_t, '{"id":7,"doc":{"z":[1]}}') AS r
 ----
-7	[1]
+7 [1]
 
 statement ok
 INSERT INTO jw_t SELECT * FROM json_populate_recordset(NULL::jw_t, '[{"id":7,"q":70,"s":"seven"}]')
@@ -77,11 +77,11 @@ UPDATE jw_t SET s = p.s FROM jsonb_populate_recordset(NULL::jw_t, '[{"id":8,"s":
 query IIT
 SELECT id, q, s FROM jw_t ORDER BY id
 ----
-1	11	one1
-2	33	two
-5	51	NULL
-7	71	seven
-8	80	eight
+1 11 one1
+2 33 two
+5 51 NULL
+7 71 seven
+8 80 eight
 
 statement error 42704
 SELECT * FROM json_populate_recordset(NULL::jw_nosuch, '[]')
