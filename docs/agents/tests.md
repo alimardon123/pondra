@@ -33,7 +33,7 @@ python3 tools/soak.py --minutes 10 [--hours 24] [--s3]                   # C4: s
 python3 tools/sharing_check.py [--s3]   # shares read by the delta-sharing client (its own venv: it pins pandas < 3) and another Pondra == the provider's rows; refusals; the audit log
 python3 tools/environments_check.py [--s3]   # CREATE DATABASE dev CLONE prod: no file copied, ids kept, writes apart, prod's merges and purges under it, REFRESH, DROP lets go; Layout B: two servers, ci init, a pull request's branch on dev from prod (--across: sealed keys, leases, the lent key)
 python3 tools/git_check.py              # Git folders against a stand-in GitHub: checkout, status, commit (some paths, all), pull, a conflict refused, a new branch, a pull request; refusals
-python3 tools/project_check.py          # pondra init, plan, apply, test, export, branch, switch, diff against a lakes server: migrations once (recorded in a new database, seeds loaded), drift, renames refused, a failed test, a stale plan, one owner per object, apply to test, prod and local, --watch, ci init with a stand-in gh
+python3 tools/project_check.py          # pondra init, plan, apply, test, export, branch, switch, diff against a lakes server: migrations once (recorded in a new database, seeds loaded), drift, renames refused, a failed test, a stale plan, one owner per object, apply to test, prod and local, a project held to its schemas, --watch, ci init with a stand-in gh
 python3 tools/history_check.py   # DROP/UNDROP, retention, PURGE, Delta; AT (VERSION | TIMESTAMP | OFFSET) == a model of 13 states; RESTORE; CLONE (no copy, apart, merges and drops); refusals
 python3 tools/deploy_check.py                  # the image and compose; add python, chart, helm (kind), service: deploy.yml runs them all
 python3 tools/harness.py versions       # every file keeps its versions: listed, read, restored, after a delete, retention, old notebooks
@@ -186,8 +186,8 @@ jobs again, then is halved until the pull request that broke it is sent back wit
 that changes `.github/workflows/` or the version takes `ci`. A pull request's linux-x64 is built in
 the release profile (packages `pr-linux-x64`), the page's module compiles the crate without
 `server`, and what ships is built on main. Main builds Linux, x64 and arm64, on its newest commit (a push waits while a run goes,
-and drops one that waited before it), macOS arm64 and Windows once a night, and every platform on a version commit, which
-a release tags, or by hand, with deploy.yml when what it tries changes; a platform that
+and drops one that waited before it), macOS arm64 and Windows once a night, and every platform, tuned as a release
+is, on a version commit, a push to a `release/` branch, or by hand (`release.yml` publishes no other), with deploy.yml when what it tries changes; a platform that
 fails there is commented on the pull request it came from, and that lane fixes it at once. Never
 turn on auto-merge before its run starts. Three pull requests' runs go at once (ci-slots.yml; the
 account's runners are shared with the owner's other work, 2026-10-16; three on GitHub Pro, 2026-10-17;

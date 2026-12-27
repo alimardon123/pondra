@@ -16,6 +16,7 @@ use datafusion::physical_optimizer::{optimizer::PhysicalOptimizer, PhysicalOptim
 use datafusion::physical_expr::expressions::{lit, Column as PhysicalColumn, DynamicFilterPhysicalExpr};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -2713,8 +2714,13 @@ pub(crate) const WIDE: usize = 16;
 impl PhysicalOptimizerRule for WideTopN {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         execs_down(plan, &mut |p| {
-            if !p.downcast_ref::<SortExec>().is_some_and(|s| s.fetch().is_some()) {
-                return Ok(Transformed::no(p));
+            let Some(rows) = p.downcast_ref::<SortExec>().and_then(|s| s.fetch()) else { return Ok(Transformed::no(p)) };
+            let input = p.children()[0].clone();
+            if input.schema().fields().is_empty() {
+                // (rows of no columns are all alike, so any of them are the first: DataFusion's top-N makes no batch of such rows, and
+                // `SELECT count(*) FROM (SELECT x FROM t ORDER BY random() LIMIT 2)` failed)
+                let one: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(input));
+                return Ok(Transformed::yes(Arc::new(GlobalLimitExec::new(one, 0, Some(rows)))));
             }
             let child = late(p.children()[0].clone(), self.kept)?;
             if Arc::ptr_eq(&child, p.children()[0]) {

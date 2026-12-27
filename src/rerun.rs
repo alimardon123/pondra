@@ -2921,7 +2921,7 @@ fn or_whole<T>(read: Result<T>) -> Result<Option<T>> {
 
 /// What a view's run reads as: the node's own work, no request's.
 fn own_work() -> crate::rights::Scope {
-    crate::auth::Principal::node().scope
+    crate::auth::Principal::node().scope.upkeep()
 }
 
 /// A session for view `v`'s query as of commit `now`.
