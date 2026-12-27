@@ -162,7 +162,7 @@ CREATE FUNCTION lt_bad() RETURNS TABLE (a INT) RETURN 1 + 2
 query T
 SELECT replace(definition, chr(10), ' ') FROM pondra.objects WHERE name = 'lt_named'
 ----
-CREATE FUNCTION lt_named(n INT) RETURNS TABLE LANGUAGE sql AS $$ SELECT id AS i, x * n AS y FROM lt WHERE x IS NOT NULL $$;
+CREATE FUNCTION lt_named(n INT) RETURNS TABLE LANGUAGE sql AS $$ SELECT id AS i, x * n AS y FROM lt WHERE x IS NOT NULL $$
 
 # A parameter may be called `return`
 statement ok
