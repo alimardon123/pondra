@@ -622,8 +622,8 @@ is unused for an hour loses its locks.
 
 ## Tables in a transaction
 
-`CREATE TABLE`, `DROP TABLE`, `ALTER TABLE` and `CREATE INDEX` belong to the transaction, as in Postgres. Its own
-statements see the change at once. Everyone else sees the tables as they were until `COMMIT`, which makes the changes
+`CREATE`, `ALTER` and `DROP` belong to the transaction, as in Postgres: of tables, indexes, views, types, functions,
+schemas and comments. Its own statements see the change at once. Everyone else sees the tables as they were until `COMMIT`, which makes the changes
 and the rows visible together. `ROLLBACK` leaves nothing behind.
 
 **When to use it:** a migration, which should land whole or not at all.
@@ -655,6 +655,33 @@ SELECT * FROM accounts ORDER BY id;
 +----+---------+--------+
 ```
 
+If a step fails, `ROLLBACK` leaves nothing of the steps before it, so you can run the migration again:
+
+```sql
+BEGIN;
+
+-- A type, a table that uses it, and a view of the table
+CREATE TYPE ticket_state AS ENUM ('new', 'done');
+CREATE TABLE repairs (id BIGINT PRIMARY KEY, state ticket_state NOT NULL);
+CREATE VIEW open_repairs AS SELECT id FROM repairs WHERE state = 'new';
+
+-- None of the three stays
+ROLLBACK;
+
+-- What is there of them
+SELECT count(*) AS left_behind
+FROM information_schema.tables
+WHERE table_name IN ('repairs', 'open_repairs');
+```
+
+```text
++-------------+
+| left_behind |
++-------------+
+| 0           |
++-------------+
+```
+
 ### What belongs to it
 
 | Statement | In a transaction |
@@ -665,14 +692,17 @@ SELECT * FROM accounts ORDER BY id;
 | `ALTER TABLE … ADD`, `RENAME`, `DROP` and move a column, a wider type, `SET DEFAULT`, `SET NOT NULL` | yes, even after the transaction wrote to the table |
 | `ALTER TABLE … RENAME TO` | yes, for a table the transaction hasn't written |
 | `ADD CONSTRAINT`, `DROP CONSTRAINT` | yes. `COMMIT` checks a foreign key over the rows of both tables |
-| `CREATE INDEX`, `CREATE UNIQUE INDEX` | yes |
+| `CREATE`, `ALTER` and `DROP` of an index | yes |
+| Views, enum types, functions, macros, procedures, schemas and comments, made, replaced, renamed or dropped | yes. `COMMIT` makes them again beside what others committed meanwhile, and is refused where one can't be made any more |
 | `COPY … FROM STDIN` | yes, up to a quarter of the node's memory for queries (`53200` past it) |
 | `CREATE OR REPLACE TABLE`, `LIKE`, `CLONE`, a table published as Delta or Iceberg | runs at once |
 | `ADD PRIMARY KEY`, a table's options, an added identity column, a type that doesn't widen | runs at once |
-| views, `DROP INDEX`, `ALTER INDEX` and the rest | runs at once |
+| materialized views, sequences, tasks, grants, `DROP SCHEMA … CASCADE` | runs at once |
+| a new value of a type that a table uses | runs at once |
+| a table's rename, or a column dropped, after the transaction made a view on it | runs at once |
 
-A statement that runs at once is a commit of its own, and `ROLLBACK` doesn't undo it. It takes the tables that the
-transaction made, dropped, renamed or altered so far with it. The node says so in a notice:
+A statement that runs at once is a commit of its own, and `ROLLBACK` doesn't undo it. It takes what the
+transaction made, dropped, renamed or altered so far with it. The rows it wrote stay its own until `COMMIT`. The node says so in a notice:
 
 ```text
 CREATE TABLE ran at once: DDL isn't part of a transaction here, and ROLLBACK won't undo it
