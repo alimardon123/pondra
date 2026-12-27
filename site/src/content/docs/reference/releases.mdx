@@ -33,6 +33,8 @@ What follows is what you may have to change when you come from 0.90.
 - **An interval's unit cuts what is smaller**, as in Postgres: `INTERVAL '1.5' DAY` is one day, where it was a day and a half.
 - **A list of dates goes by whole months.** `range(DATE '2024-01-31', DATE '2024-06-30', INTERVAL 1 MONTH)` has the last day
   of February, and each step starts from the one before it.
+- **A series of times goes over a clock change, and past the year 2262.** `generate_series` in a session's time zone ended
+  at a midnight that the zone's clock skips. Each time is now the one before it, moved by the step, as in Postgres.
 - **A `ROLLBACK` undoes what its transaction did to its session's temporary tables**, views, functions and secrets. It kept
   them before. `CREATE TEMP TABLE` in a transaction no longer says that it ran at once.
 - **A key of `pondra.toml` that isn't known is refused**, and the error names the one it means. `[branch]` describes

@@ -236,6 +236,7 @@ fn instant_of(us: i64, zone: Zone) -> Result<i64> {
 }
 
 /// `wall_of` and `instant_of` in one zone, for each row of a column: what its rules say is asked once for the rows near each other.
+#[derive(Debug, Clone)]
 struct Rows {
     zone: Zone,
     clock: Option<Clock>,
@@ -573,7 +574,8 @@ impl ScalarUDFImpl for Shift {
 }
 
 /// What moves an instant, a count of `unit`s since 1970, by an interval, or back by it (`minus`), as `Shift` says.
-struct Shifted {
+#[derive(Debug, Clone)]
+pub(crate) struct Shifted {
     rows: Rows,
     unit: TimeUnit,
     minus: bool,
@@ -582,7 +584,13 @@ struct Shifted {
 }
 
 impl Shifted {
-    fn of(&mut self, v: i64, by: IntervalMonthDayNano) -> Result<i64> {
+    /// Of microseconds, on the clock of a zone by its name; UTC's where there is none.
+    pub(crate) fn in_zone(name: Option<&str>) -> Result<Shifted> {
+        let zone = name.map_or(Ok(Zone::Fixed(0)), session)?;
+        Ok(Shifted { rows: Rows::of(zone), unit: TimeUnit::Microsecond, minus: false, months: None })
+    }
+
+    pub(crate) fn of(&mut self, v: i64, by: IntervalMonthDayNano) -> Result<i64> {
         // (whole microseconds, and the nanoseconds past them)
         let (us, past) = match self.unit {
             TimeUnit::Second => (v.checked_mul(MICROS_PER_SEC), 0),
@@ -598,7 +606,8 @@ impl Shifted {
             us = self.rows.instant(day.checked_mul(MICROS_PER_DAY).and_then(|us| us.checked_add(wall.rem_euclid(MICROS_PER_DAY))).ok_or_else(out_of_range)?)?;
         }
         if by.days != 0 {
-            let wall = self.rows.wall(us)?.checked_add(way * i64::from(by.days) * MICROS_PER_DAY).ok_or_else(out_of_range)?;
+            let days = (way * i64::from(by.days)).checked_mul(MICROS_PER_DAY).ok_or_else(out_of_range)?;
+            let wall = self.rows.wall(us)?.checked_add(days).ok_or_else(out_of_range)?;
             us = self.rows.instant(wall)?;
         }
         let past = past + way * by.nanoseconds.rem_euclid(1_000);
