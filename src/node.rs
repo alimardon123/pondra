@@ -29057,7 +29057,7 @@ mod tests {
         }
         assert_eq!(c.prepared("UPDATE o SET n = 7 FROM u WHERE u.id = o.who AND o.id = 3 RETURNING o.id, u.name, upper(u.name)").await, ["D 3|bo|BO", "C UPDATE 1", "Z I"]);
         let r = crate::returning::of("UPDATE o SET n = 8 FROM u WHERE u.id = o.who RETURNING o.id, u.name, u.name AS other, u.id").unwrap();
-        let told = crate::returning::columns(&app, &r, &crate::rights::Scope::all()).await.unwrap();
+        let told = crate::returning::columns(&app, &r, &crate::rights::Scope::everything()).await.unwrap();
         assert_eq!(told.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["id", "name", "other", "id"]);
         marks.abort();
         crate::memory_lake::forget_memory(&app.lake.url);
