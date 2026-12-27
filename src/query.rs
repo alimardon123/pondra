@@ -1880,9 +1880,10 @@ impl Pruned {
         }
     }
 
-    /// Are all of file `f`'s rows this slice's own (`ranges::Range::holds`)?
-    fn holds(&self, f: &DataFile) -> bool {
-        self.range.as_ref().is_none_or(|r| self.facts.schema.field_with_name(&r.column).is_ok_and(|c| r.holds(f, c.data_type())))
+    /// A slice by a key's ranges: its files whose rows are all its own, and those that a cut goes through, which hold others' too.
+    fn sifted(&self, files: Vec<DataFile>) -> (Vec<DataFile>, Vec<DataFile>) {
+        let key = self.range.as_ref().and_then(|r| Some((r, self.facts.schema.field_with_name(&r.column).ok()?.data_type())));
+        files.into_iter().partition(|f| key.is_some_and(|(r, t)| r.holds(f, t)))
     }
 
     /// Any other table's rows, planned as a query of their own: the statement's still (`asked`, its session's), by what its scans found
@@ -1907,23 +1908,13 @@ impl Pruned {
             // refuses once a join has built its dynamic filter)
             ctx.state_ref().write().config_mut().options_mut().set("datafusion.optimizer.enable_dynamic_filter_pushdown", "false").map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
         }
-        let df = match (&self.deleted, range) {
-            (Some(deleted), range) => {
-                let df = current(&self.lake, &ctx, &self.name, meta, upto, self.at, deleted, scope).await.map_err(e)?;
-                match range { Some(r) => df.filter(r)?, None => df }
-            }
-            (None, None) => raw(&self.lake, &ctx, &self.name, meta, upto, true, scope).await.map_err(e)?,
-            (None, Some(r)) => {
-                // (the filter reaches the Parquet reader: row groups outside the range are skipped)
-                let (whole, cut) = meta.files.iter().cloned().partition::<Vec<_>, _>(|f| self.holds(f));
-                let of = |files| { let mut entry = meta.clone(); entry.files = files; entry };
-                let (tail, files) = sources(&self.lake, &ctx, &self.name, &of(cut), upto, true, scope).await.map_err(e)?;
-                let mut parts = tail.into_iter().chain(files).map(|df| df.filter(r.clone())).collect::<datafusion::error::Result<Vec<_>>>()?;
-                if !whole.is_empty() || parts.is_empty() {
-                    parts.push(raw(&self.lake, &ctx, &self.name, &of(whole), Some(meta.tiered), true, scope).await.map_err(e)?); // (no log: it goes with the others)
-                }
-                parts.into_iter().map(Ok).reduce(|a, b| a?.union(b?)).expect("a part")?
-            }
+        let df = match &self.deleted {
+            Some(deleted) => current(&self.lake, &ctx, &self.name, meta, upto, self.at, deleted, scope).await.map_err(e)?,
+            None => raw(&self.lake, &ctx, &self.name, meta, upto, true, scope).await.map_err(e)?,
+        };
+        let df = match range {
+            Some(r) => df.filter(r)?, // (reaches the Parquet reader: row groups outside it are skipped)
+            None => df,
         };
         let df = df.select_columns(&projection.iter().map(|&i| self.facts.schema.field(i).name().as_str()).collect::<Vec<_>>())?;
         let plan = df.create_physical_plan().await?;
@@ -1965,25 +1956,31 @@ impl TableProvider for Pruned {
         let listed = self.manifests.as_deref().unwrap_or(self.facts.manifests.as_slice());
         let files = crate::manifest::pruned(&self.lake, &self.meta, Some(listed), &filters, &self.facts.schema).await.map_err(e)?;
         let all: Vec<usize> = (0..self.facts.schema.fields().len()).collect();
-        // (a slice by a key's ranges holds others' rows too in a file that a cut goes through, and in the log)
-        let logged = || self.upto.is_none_or(|upto| upto > self.meta.tiered && self.lake.cat.named_in_log(&self.name, self.meta.tiered, upto) != Some(false));
-        let sifts = range.is_some() && (!files.iter().all(|f| self.holds(f)) || logged());
-        let plain = self.deleted.is_none() && !sifts && self.meta.key.is_empty() && self.meta.ext.is_none() && crate::hot::of(&self.lake).on();
-        let plan = match plain {
-            true => {
-                let known = self.sized().1;
-                plain_scan(&self.lake, state, &self.name, &self.meta, files, self.upto, projection, &filters, known, self.cuts()).await.map_err(e)?
+        let asked = projection.unwrap_or(&all);
+        let entry = |files| { let mut entry = (*self.meta).clone(); entry.files = files; entry.sealed = None; entry };
+        let plain = async |files, upto| plain_scan(&self.lake, state, &self.name, &self.meta, files, upto, projection, &filters, self.sized().1, self.cuts()).await.map_err(e);
+        let plan = match (self.deleted.is_none() && self.meta.key.is_empty() && self.meta.ext.is_none() && crate::hot::of(&self.lake).on(), range) {
+            (true, None) => plain(files, self.upto).await?,
+            // (nothing is sifted out of the files that are all its own: only out of those a cut goes through, and of the log)
+            (true, Some(range)) => {
+                let (own, cut) = self.sifted(files);
+                let logged = || self.upto.is_none_or(|upto| upto > self.meta.tiered && self.lake.cat.named_in_log(&self.name, self.meta.tiered, upto) != Some(false));
+                let mut parts = vec![];
+                if !cut.is_empty() || logged() {
+                    parts.push(self.planned(&entry(cut), Some(range), asked, self.upto, &self.scope, state.config()).await?);
+                }
+                if !own.is_empty() || parts.is_empty() {
+                    parts.push(plain(own, Some(self.meta.tiered)).await?);
+                }
+                datafusion::physical_plan::union::UnionExec::try_new(parts)?
             }
-            false => {
-                let meta = { let mut entry = (*self.meta).clone(); entry.files = files; entry.sealed = None; entry };
-                self.planned(&meta, range, projection.unwrap_or(&all), self.upto, &self.scope, state.config()).await?
-            }
+            (false, range) => self.planned(&entry(files), range, asked, self.upto, &self.scope, state.config()).await?,
         };
         let Some((rows, _)) = self.share else { return Ok(plan) };
         // (with each column's distinct values and range, from the catalog: an aggregate over a
         // slice then knows it puts out a few groups, not a row per row — `guard.rs` weighs that)
         let stats = self.sized().0;
-        let columns = Some(projection.unwrap_or(&all).iter().map(|&i| stats.column_statistics[i].clone()).collect());
+        let columns = Some(asked.iter().map(|&i| stats.column_statistics[i].clone()).collect());
         Ok(Arc::new(crate::spmd::ShareExec::new(plan, &self.name, rows, self.range.as_ref().map(|r| r.column.clone()), columns)?))
     }
 }
