@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use crate::rules::keys::rows_said;
 use crate::text::{first_word, head, ident, object};
 use crate::file_formats::{TableFileFormat, TableWriter};
 pub(crate) use crate::rules::fit::{by_position, implicit};
@@ -1112,17 +1113,17 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         // DuckDB's and SQLite's INSERT OR IGNORE and INSERT OR REPLACE, and MySQL's INSERT IGNORE:
         // ON CONFLICT DO NOTHING, and DO UPDATE of every column the rows give. (Read and then
         // dropped, OR IGNORE replaced a keyed table's row.)
-        Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: Some(q), columns, or, ignore, on, .. }) if or.is_some() || ignore => {
+        Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: Some(q), columns, or, ignore, on, optimizer_hints: said, .. }) if or.is_some() || ignore => {
             let update = match (or.unwrap_or(ast::SqliteOnConflict::Ignore), on) {
                 (_, Some(_)) => return Some(Stmt::Invalid("INSERT OR … ON CONFLICT: one or the other".into())),
                 (ast::SqliteOnConflict::Ignore, None) => None,
                 (ast::SqliteOnConflict::Replace, None) => Some((vec![], None)), // (an empty SET: every column the rows give, `Upsert::merge`)
                 (other, None) => return Some(Stmt::Invalid(format!("INSERT {other}: Pondra takes INSERT OR IGNORE and INSERT OR REPLACE, or ON CONFLICT (…) DO …"))),
             };
-            let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: crate::text::print(&*q), on: vec![], constraint: None, update, parsed: q };
+            let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: rows_said(&q, &said), on: vec![], constraint: None, update, parsed: q };
             Stmt::Merge(Box::new(crate::change::upsert_of(object(&t), upsert, printed(text))))
         }
-        Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: Some(q), columns, on: Some(on), .. }) => match on {
+        Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: Some(q), columns, on: Some(on), optimizer_hints: said, .. }) => match on {
             ast::OnInsert::OnConflict(oc) => {
                 let (on, constraint) = match oc.conflict_target {
                     None => (vec![], None),
@@ -1136,7 +1137,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                         _ => None,
                     }).collect::<Option<Vec<_>>>()?, u.selection.map(|w| crate::text::print(&w)))),
                 };
-                let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: crate::text::print(&*q), on, constraint, update, parsed: q };
+                let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: rows_said(&q, &said), on, constraint, update, parsed: q };
                 Stmt::Merge(Box::new(crate::change::upsert_of(object(&t), upsert, printed(text))))
             }
             _ => Stmt::Invalid("ON DUPLICATE KEY UPDATE is MySQL's: write INSERT … ON CONFLICT (…) DO UPDATE SET …, or MERGE".into()),
@@ -1144,10 +1145,10 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         // (`DEFAULT VALUES` of a table whose columns the front doesn't know, another database's (`friendly::default_values`): one
         // DEFAULT, and every column after it left out, which takes its own)
         Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: None, assignments, or: None, ignore: false, on: None, format_clause: None, .. }) if assignments.is_empty() => Stmt::InsertInto(object(&t), vec![], "VALUES (DEFAULT)".into()),
-        Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: Some(mut q), columns, .. }) => match (distinct_names(&mut q), columns.is_empty()).1 {
-            true if crate::rules::rows::says_default(&q) => Stmt::InsertInto(object(&t), vec![], crate::text::print(&*q)),
-            true => Stmt::Insert(object(&t), crate::text::print(&*q)),
-            false => Stmt::InsertInto(object(&t), columns.iter().map(object).collect(), crate::text::print(&*q)),
+        Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: Some(mut q), columns, optimizer_hints: said, .. }) => match (distinct_names(&mut q), columns.is_empty()).1 {
+            true if crate::rules::rows::says_default(&q) => Stmt::InsertInto(object(&t), vec![], rows_said(&q, &said)),
+            true => Stmt::Insert(object(&t), rows_said(&q, &said)),
+            false => Stmt::InsertInto(object(&t), columns.iter().map(object).collect(), rows_said(&q, &said)),
         },
         Statement::Update(u) if u.from.is_some() => {
             let (Some(ast::UpdateTableFromKind::BeforeSet(f) | ast::UpdateTableFromKind::AfterSet(f)), true) = (&u.from, u.table.joins.is_empty()) else { return None };

@@ -763,6 +763,7 @@ mod passes {
                 (Phase::Parse, "pattern.spelled"),
                 (Phase::Parse, "friendly.only"),
                 (Phase::Parse, "friendly.comprehension"),
+                (Phase::Parse, "friendly.overriding"),
                 (Phase::Parse, "friendly.lambda"),
                 (Phase::Parse, "friendly.pivot"),
                 (Phase::Parse, "friendly.unpivot"),

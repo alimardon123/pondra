@@ -377,7 +377,9 @@ impl Merge {
                     false => set.extend(assigned.iter().filter(|(_, e)| !is_default(e)).map(|(c, _)| c.clone())),
                 }
             }
-            given.push((kept, said));
+            if !crate::rules::keys::overrides(&u.query) {
+                given.push((kept, said)); // (OVERRIDING SYSTEM VALUE: an identity's values are the rows')
+            }
         }
         Written { given, set }
     }
