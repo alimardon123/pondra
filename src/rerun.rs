@@ -4132,7 +4132,7 @@ fn semi_at(input: &LogicalPlan, at: &[(usize, Expr)], touched: &Touched) -> Resu
     let on: Vec<Expr> = at.iter().map(|(i, g)| same(g.clone().unalias(), key(*i))).collect();
     let ranged = at.iter().filter_map(|(i, g)| {
         let (c, (lo, hi)) = (g.clone().unalias().try_as_col()?.clone(), touched.ranges.get(*i)?.as_ref()?);
-        let field = input.schema().field_from_column(&c).ok()?;
+        let (_, field) = input.schema().qualified_field_from_column(&c).ok()?;
         kept_within(Expr::Column(c), field, lo, hi)
     });
     let ranged = ranged.reduce(Expr::and);
