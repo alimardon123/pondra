@@ -29,6 +29,16 @@ const PER_PARTITION: usize = 4;
 /// The least a morsel holds, in file bytes: a small file isn't worth the opens.
 const LEAST: u64 = 16 << 20;
 
+/// The least of a CSV's or a JSON file's on this machine, whose bytes take a core several times as long as a Parquet file's: a
+/// load of 116 MB was seven morsels for four cores, one or two of them with nothing left to take for its last quarter. (Of a
+/// bucket each range is a request more.)
+const LEAST_TEXT: u64 = 2 << 20;
+
+fn least(files: &FileScanConfig) -> u64 {
+    let text = matches!(files.file_source.file_type(), "csv" | "json");
+    if text && files.object_store_url.as_str().starts_with("file:") { LEAST_TEXT } else { LEAST }
+}
+
 /// The least rows of a scan that is cut however few bytes it reads (`SmallFiles`): two row groups of 65,000 rows read as fast by two
 /// cores as by one, and from there on faster (12-25, 4 cores: 250,000 rows filtered 6.8 to 5.7 ms, 500,000 grouped 14.3 to 12.6).
 const MANY: usize = 1 << 17;
@@ -177,7 +187,7 @@ fn finer(files: &FileScanConfig) -> Option<Vec<FileGroup>> {
         return None;
     }
     let bytes: u64 = all.iter().map(|f| f.effective_size()).sum();
-    let morsels = usize::try_from(bytes / LEAST).unwrap_or(usize::MAX).min(parts * PER_PARTITION);
+    let morsels = usize::try_from(bytes / least(files)).unwrap_or(usize::MAX).min(parts * PER_PARTITION);
     if morsels <= all.len() {
         return None;
     }
@@ -248,6 +258,9 @@ mod tests {
         assert!(finer(&scan(small)).is_none(), "16 MB in all: no morsel worth an open");
         let one = scan(vec![vec![PartitionedFile::new("a.parquet", 1 << 30)]]);
         assert!(finer(&one).is_none(), "one partition has no one to share with");
+        let text = |size: u64| finer(&scan_of(Arc::new(CsvSource::new(schema())), FileCompressionType::UNCOMPRESSED, (0..4).map(|i| vec![PartitionedFile::new(format!("t{i}.csv"), size)]).collect()));
+        assert_eq!(text(4 << 20).map(|cut| cut.iter().map(FileGroup::len).sum()), Some(8), "16 MB of text on this machine: 2 MB each");
+        assert!(text(2 << 20).is_none());
         let mut ordered = scan(vec![vec![PartitionedFile::new("a.parquet", 1 << 30)], vec![PartitionedFile::new("b.parquet", 1 << 30)]]);
         ordered.preserve_order = true;
         assert!(finer(&ordered).is_none(), "a scan that keeps its order");

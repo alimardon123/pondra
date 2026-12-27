@@ -103,6 +103,9 @@ impl ShownExec {
     /// its rows.
     pub fn as_is(plan: &Arc<dyn ExecutionPlan>) -> bool { ShownExec::is(plan).is_none_or(|s| s.runs.properties().is_some()) }
 
+    /// The operator it is shown as.
+    pub fn shown(&self) -> &Arc<dyn ExecutionPlan> { &self.shown }
+
     /// Whether it runs as a `T` says.
     pub fn runs_as<T: Runs>(&self) -> bool { (self.runs.as_ref() as &dyn Any).is::<T>() }
 
@@ -257,13 +260,5 @@ impl ExecutionPlan for ShownExec {
             done.updated_node = Some(self.again(node)?);
         }
         Ok(done)
-    }
-}
-
-#[cfg(test)]
-impl ShownExec {
-    /// The operator it is shown as (for the tests that compare the two).
-    pub fn shown(&self) -> &Arc<dyn ExecutionPlan> {
-        &self.shown
     }
 }

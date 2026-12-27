@@ -1903,6 +1903,12 @@ impl Pruned {
         }
     }
 
+    /// A slice by a key's ranges: its files whose rows are all its own, and those that a cut goes through, which hold others' too.
+    fn sifted(&self, files: Vec<DataFile>) -> (Vec<DataFile>, Vec<DataFile>) {
+        let key = self.range.as_ref().and_then(|r| Some((r, self.facts.schema.field_with_name(&r.column).ok()?.data_type())));
+        files.into_iter().partition(|f| key.is_some_and(|(r, t)| r.holds(f, t)))
+    }
+
     /// Any other table's rows, planned as a query of their own: the statement's still (`asked`, its session's), by what its scans found
     /// held (`hot::Seen`), and with a part for each of its files where it wants them apart (`file_parts::Apart`).
     async fn planned(&self, meta: &TableMeta, range: Option<Expr>, projection: &[usize], upto: Option<u64>, scope: &crate::rights::Scope, asked: &datafusion::prelude::SessionConfig) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
@@ -1968,22 +1974,31 @@ impl TableProvider for Pruned {
         let listed = self.manifests.as_deref().unwrap_or(self.facts.manifests.as_slice());
         let files = crate::manifest::pruned(&self.lake, &self.meta, Some(listed), &filters, &self.facts.schema).await.map_err(e)?;
         let all: Vec<usize> = (0..self.facts.schema.fields().len()).collect();
-        let plain = self.deleted.is_none() && range.is_none() && self.meta.key.is_empty() && self.meta.ext.is_none() && crate::hot::of(&self.lake).on();
-        let plan = match plain {
-            true => {
-                let known = self.sized().1;
-                plain_scan(&self.lake, state, &self.name, &self.meta, files, self.upto, projection, &filters, known, self.cuts()).await.map_err(e)?
+        let asked = projection.unwrap_or(&all);
+        let entry = |files| { let mut entry = (*self.meta).clone(); entry.files = files; entry.sealed = None; entry };
+        let plain = async |files, upto| plain_scan(&self.lake, state, &self.name, &self.meta, files, upto, projection, &filters, self.sized().1, self.cuts()).await.map_err(e);
+        let plan = match (self.deleted.is_none() && self.meta.key.is_empty() && self.meta.ext.is_none() && crate::hot::of(&self.lake).on(), range) {
+            (true, None) => plain(files, self.upto).await?,
+            // (nothing is sifted out of the files that are all its own: only out of those a cut goes through, and of the log)
+            (true, Some(range)) => {
+                let (own, cut) = self.sifted(files);
+                let logged = || self.upto.is_none_or(|upto| upto > self.meta.tiered && self.lake.cat.named_in_log(&self.name, self.meta.tiered, upto) != Some(false));
+                let mut parts = vec![];
+                if !cut.is_empty() || logged() {
+                    parts.push(self.planned(&entry(cut), Some(range), asked, self.upto, &self.scope, state.config()).await?);
+                }
+                if !own.is_empty() || parts.is_empty() {
+                    parts.push(plain(own, Some(self.meta.tiered)).await?);
+                }
+                datafusion::physical_plan::union::UnionExec::try_new(parts)?
             }
-            false => {
-                let meta = { let mut entry = (*self.meta).clone(); entry.files = files; entry.sealed = None; entry };
-                self.planned(&meta, range, projection.unwrap_or(&all), self.upto, &self.scope, state.config()).await?
-            }
+            (false, range) => self.planned(&entry(files), range, asked, self.upto, &self.scope, state.config()).await?,
         };
         let Some((rows, _)) = self.share else { return Ok(plan) };
         // (with each column's distinct values and range, from the catalog: an aggregate over a
         // slice then knows it puts out a few groups, not a row per row — `guard.rs` weighs that)
         let stats = self.sized().0;
-        let columns = Some(projection.unwrap_or(&all).iter().map(|&i| stats.column_statistics[i].clone()).collect());
+        let columns = Some(asked.iter().map(|&i| stats.column_statistics[i].clone()).collect());
         Ok(Arc::new(crate::spmd::ShareExec::new(plan, &self.name, rows, self.range.as_ref().map(|r| r.column.clone()), columns)?))
     }
 }
@@ -3788,13 +3803,13 @@ pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crat
 
 /// `df` run, for a writer that takes its plan's parts side by side in one task: a stream for each, in its part's order, worked out in
 /// a task of its own, on the queries' runtime, as a SELECT's parts are. Polled where they are taken, all of them were worked out on
-/// one core. A stream let go ends its task, and one no part of which is asked for is a batch or two ahead, no more. On a page, or on
+/// one core. A stream let go ends its task, and one no part of which is asked for is a few batches ahead, no more. On a page, or on
 /// a runtime of one thread, they are polled where they are taken.
 pub async fn plan_parts(df: DataFrame) -> Result<Vec<datafusion::execution::SendableRecordBatchStream>> {
     let parts = df.execute_stream_partitioned().await?;
     Ok(match parts.len() {
         0 | 1 => parts,
-        _ => crate::spawns::starts_on_queries(|| parts.into_iter().map(|part| datafusion::physical_plan::common::spawn_buffered(part, 1)).collect()),
+        _ => crate::spawns::starts_on_queries(|| parts.into_iter().map(|part| datafusion::physical_plan::common::spawn_buffered(part, 2)).collect()),
     })
 }
 
