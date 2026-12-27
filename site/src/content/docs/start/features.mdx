@@ -2790,6 +2790,21 @@ SELECT name, protected, lifted_at, lifted_by
 FROM pondra.databases;
 ```
 
+### Approvals before production changes
+
+A database can make each apply wait: it shows the plan, someone with `APPROVE` accepts it, and exactly that plan runs. [Approve changes to production](/pondra/guides/approvals/)
+
+```sql norun
+-- Every apply to prod waits for an approval
+ALTER DATABASE prod SET (approval = true);
+
+-- The leads give it
+GRANT APPROVE ON DATABASE prod TO leads;
+
+-- One of the leads accepts a plan that waits
+CALL approve('3f9c2a7b1e4d8c05', note => 'checked the orders change');
+```
+
 ### Git folders
 
 A project folder paired with a GitHub branch: the node commits, pulls and opens pull requests itself, with no `git` installed. [Git folders](/pondra/guides/git/)
