@@ -3914,7 +3914,10 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         }
         ("date_subtract", 2) => format!("({}) - ({})", t[0], t[1]), // (Postgres's: of an interval alone)
         ("date_add" | "date_sub", 2) if matches!(a[1], Expr::Interval(_) | Expr::Cast { data_type: DataType::Interval { .. }, .. }) => format!("({}) {} {}", t[0], if name == "date_add" { "+" } else { "-" }, t[1]),
-        ("date_add" | "date_sub", 2) if !matches!(a[1], Expr::Cast { .. }) => format!("{name}({}, CAST({} AS INT))", t[0], t[1]),
+        // (Spark's: days from a date, of a text or a time too)
+        ("date_add" | "date_sub" | "dateadd", 2) if !matches!((a[0], a[1]), (Expr::Cast { data_type: DataType::Date, .. }, Expr::Cast { .. })) => {
+            format!("{}(CAST({} AS DATE), CAST({} AS INT))", if name == "date_sub" { name } else { "date_add" }, t[0], t[1])
+        }
         _ => return Ok(None),
     }))
 }
@@ -4251,7 +4254,9 @@ fn respelt(e: &mut Expr) -> Result<()> {
                     if x != by && !n.ends_with("_null") && !n.ends_with("_nulls_last") {
                         only.push(format!("({x}) IS NOT NULL"));
                     }
-                    let order = format!("{by} {} NULLS LAST", if desc { "DESC" } else { "ASC" });
+                    // (a number alone would be a column's place)
+                    let key = if by.starts_with(|c: char| c.is_ascii_digit()) { format!("({by})") } else { by.clone() };
+                    let order = format!("{key} {} NULLS LAST", if desc { "DESC" } else { "ASC" });
                     let only = only.join(" AND ");
                     let filter = if only.is_empty() { String::new() } else { format!(" FILTER (WHERE {only})") };
                     let counts = if only.is_empty() { "true" } else { &only };
@@ -6783,8 +6788,9 @@ mod tests {
         assert_eq!(call("date_add(d, '1 day'::interval)").unwrap(), "((d) + '1 day'::INTERVAL)");
         assert_eq!(call("date_subtract(d, i)").unwrap(), "((d) - (i))");
         // (Spark's own: its days as an INT, once; the part may be a column)
-        assert_eq!(call("date_add(d, 7)").unwrap(), "date_add(d, CAST(7 AS INT))");
-        assert_eq!(call("date_add(d, CAST(7 AS INT))").unwrap(), "date_add(d, CAST(7 AS INT))");
+        assert_eq!(call("date_add(d, 7)").unwrap(), "date_add(CAST(d AS DATE), CAST(7 AS INT))");
+        assert_eq!(call("dateadd('2024-01-01', n)").unwrap(), "date_add(CAST('2024-01-01' AS DATE), CAST(n AS INT))");
+        assert_eq!(call("date_sub(CAST(d AS DATE), CAST(7 AS INT))").unwrap(), "date_sub(CAST(d AS DATE), CAST(7 AS INT))");
         assert_eq!(call("datediff(b, a)").unwrap(), "datediff(b, a)");
         assert_eq!(call("date_diff(unit, a, b)").unwrap(), "pondra_date_diff(unit, a, b)");
         let m = call("date_diff('m', a, b)").unwrap_err();
@@ -6838,6 +6844,7 @@ mod tests {
             expression(&mut e).map(|_| e.to_string())
         };
         assert_eq!(call("max(x, 2)").unwrap(), "array_slice(array_agg(x ORDER BY x DESC NULLS LAST) FILTER (WHERE (x) IS NOT NULL), 1, 2)");
+        assert_eq!(call("max(1.5, 2)").unwrap(), "array_slice(array_agg(1.5 ORDER BY (1.5) DESC NULLS LAST) FILTER (WHERE (1.5) IS NOT NULL), 1, 2)");
         assert_eq!(call("arg_min(y, x, 3) FILTER (WHERE k > 1)").unwrap(), "array_slice(array_agg(y ORDER BY x ASC NULLS LAST) FILTER (WHERE (k > 1) AND (x) IS NOT NULL AND (y) IS NOT NULL), 1, 3)");
         // (DuckDB's arg_max leaves a NULL arg out too; arg_max_null keeps it, arg_max_nulls_last a NULL val too, last)
         assert_eq!(call("argmax(y, x)").unwrap(), "first_value(y ORDER BY x DESC NULLS LAST) FILTER (WHERE (x) IS NOT NULL AND (y) IS NOT NULL)");

@@ -1349,7 +1349,8 @@ mod duck {
         fn add(&mut self, values: &ArrayRef, times: impl Fn(usize) -> u64) -> Result<()> {
             let keys = crate::sql_order::order_key(&self.field, values)?;
             let same = Arc::ptr_eq(&keys, values); // (a key that is the value is not held twice)
-            for i in (0..values.len()).filter(|&i| values.is_valid(i)) {
+            let nulls = values.logical_nulls(); // (a NULL of no type too)
+            for i in (0..values.len()).filter(|&i| nulls.as_ref().is_none_or(|n| n.is_valid(i))) {
                 let key = ScalarValue::try_from_array(&keys, i)?;
                 let n = times(i);
                 if let Some((_, count)) = self.counts.get_mut(&key) {
