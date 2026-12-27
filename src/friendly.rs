@@ -139,9 +139,14 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             name: "friendly.locks",
             order: 4,
             words: vec!["key"],
-            marks: vec![],
+            marks: vec![
+                &["update", "limit"], &["share", "limit"], &["nowait", "limit"], &["locked", "limit"],
+                &["update", "offset"], &["share", "offset"], &["nowait", "offset"], &["locked", "offset"],
+                &["update", "fetch"], &["share", "fetch"], &["nowait", "fetch"], &["locked", "fetch"],
+                &["update", "of"], &["share", "of"],
+            ],
             literals: true,
-            run: Run::Parse(Parse { claims: "for key", reads: &["SELECT * FROM t FOR NO KEY UPDATE", "SELECT * FROM t WHERE id = 1 FOR KEY SHARE NOWAIT"], hook: Hook::Statement(lock_words) }),
+            run: Run::Parse(Parse { claims: "for key", reads: &["SELECT * FROM t FOR NO KEY UPDATE", "SELECT * FROM t WHERE id = 1 FOR KEY SHARE NOWAIT", "DELETE FROM t WHERE id = (SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)"], hook: Hook::Statement(lock_words) }),
         },
         Pass {
             name: "friendly.spelled",
@@ -358,6 +363,9 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
 
 /// Another database's word, function or type, a dbt view in parentheses, or a call Pondra refuses by name.
 fn wants_forms(sql: &str) -> bool {
+    if crate::meant::on_a_place(sql) {
+        return true; // (the place may stand behind a star, which is then written out)
+    }
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
@@ -1702,18 +1710,71 @@ fn nothing_done(r: &Rest) -> Vec<Splice> {
 }
 
 /// Postgres's weaker row locks, `FOR NO KEY UPDATE` and `FOR KEY SHARE`, read as the `FOR UPDATE` and `FOR SHARE` generic
-/// reads: they take the same locks here (ADR-067 §3). A statement hook (`friendly.locks`).
+/// reads: they take the same locks here (ADR-067 §3). And a lock clause before the LIMIT, OFFSET or FETCH, which Postgres
+/// takes in either order (`FOR UPDATE SKIP LOCKED LIMIT 1`, as many a job queue has it), read after it, as generic does. And
+/// `OF a, b`, a clause for each, as generic takes one name. A statement hook (`friendly.locks`).
 fn lock_words(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
     let r = Rest::of(p);
-    let mut edits = Vec::new();
-    for i in (0..r.len()).filter(|&i| r.is(i, Keyword::FOR)) {
-        if r.named(i + 1, "no") && r.named(i + 2, "key") && r.named(i + 3, "update") {
-            edits.push(r.splice(i + 1, i + 3, vec![]));
-        } else if r.named(i + 1, "key") && r.named(i + 2, "share") {
-            edits.push(r.splice(i + 1, i + 2, vec![]));
+    let (mut edits, mut i) = (Vec::new(), 0);
+    while i < r.len() {
+        // (the lock clauses that stand here in a row, as generic reads them)
+        let (mut at, mut locks, mut said) = (i, vec![], false);
+        while let Some(LockWords { kind, names, tail, end }) = lock_clause(&r, at) {
+            match names.as_slice() {
+                [] | [_] => locks.extend([Piece::Same(at, at + 1), Piece::Same(kind, end)]),
+                names => names.iter().for_each(|&(from, to)| locks.extend([Piece::Same(at, at + 1), Piece::Same(kind, kind + 2), Piece::Same(from, to), Piece::Same(tail, end)])),
+            }
+            said |= kind > at + 1 || names.len() > 1;
+            at = end;
         }
+        if !locks.is_empty() {
+            let page = [Keyword::LIMIT, Keyword::OFFSET, Keyword::FETCH].iter().any(|&k| r.is(at, k));
+            // (up to the INSERT's own clauses, where the query is one's)
+            let after = |k: usize| r.is(k, Keyword::RETURNING) || r.is(k, Keyword::ON) && r.is(k + 1, Keyword::CONFLICT);
+            let end = if page { r.level(at).find(|&k| after(k)).unwrap_or_else(|| r.level_end(at)) } else { at };
+            if page {
+                locks.insert(0, Piece::Same(at, end));
+            }
+            if page || said {
+                edits.push(r.splice(i, end, locks));
+            }
+            at = end;
+        }
+        i = at.max(i + 1);
     }
     spliced(d, p, edits)
+}
+
+/// A lock clause's places: its UPDATE or SHARE, its `OF`'s names, the words after them (NOWAIT, SKIP LOCKED) and its end.
+struct LockWords {
+    kind: usize,
+    names: Vec<(usize, usize)>,
+    tail: usize,
+    end: usize,
+}
+
+/// The lock clause at `at`: `FOR [NO KEY] UPDATE | [KEY] SHARE [OF t, …] [NOWAIT | SKIP LOCKED]`.
+fn lock_clause(r: &Rest, at: usize) -> Option<LockWords> {
+    let kind = match r.is(at, Keyword::FOR) {
+        true if r.is(at + 1, Keyword::UPDATE) || r.is(at + 1, Keyword::SHARE) => at + 1,
+        true if r.named(at + 1, "key") && r.is(at + 2, Keyword::SHARE) => at + 2,
+        true if r.named(at + 1, "no") && r.named(at + 2, "key") && r.is(at + 3, Keyword::UPDATE) => at + 3,
+        _ => return None,
+    };
+    let (mut tail, mut names) = (kind + 1, vec![]);
+    while r.is(tail, Keyword::OF) && names.is_empty() || !names.is_empty() && matches!(r.token(tail), Token::Comma) {
+        let from = tail + 1;
+        tail = from + 1;
+        while matches!(r.token(tail), Token::Period) {
+            tail += 2;
+        }
+        names.push((from, tail));
+    }
+    let end = match r.is(tail, Keyword::SKIP) && r.is(tail + 1, Keyword::LOCKED) {
+        true => tail + 2,
+        false => tail + usize::from(r.is(tail, Keyword::NOWAIT)),
+    };
+    Some(LockWords { kind, names, tail, end })
 }
 
 /// DuckDB's FROM first with no SELECT and a clause of a select after its FROM list (`FROM t WHERE …`, GROUP BY, HAVING,
@@ -1900,6 +1961,8 @@ struct Friendly {
     outer: Vec<Vec<Column>>,
     /// The fields of each `(e).*` in a select's list, in the list's order (parallel to `selects`).
     starred: Vec<Vec<Vec<Column>>>,
+    /// Each relation's own columns where a select's FROM joins by names and a `t.*` of it says more (`apart`; parallel to `selects`).
+    apart: Vec<Vec<Column>>,
     /// Whether what is visited is a MATCH_RECOGNIZE's (`NAVIGATIONS`).
     matching: bool,
 }
@@ -2012,7 +2075,7 @@ impl VisitorMut for Friendly {
         if self.asks.collecting() {
             return ControlFlow::Continue(());
         }
-        or_break(top(q).and_then(|_| fetch(q)).and_then(|_| order_by_all(q, n)).and_then(|_| order_positions(q)).and_then(|_| limit_percent_of(q)))
+        or_break(top(q).and_then(|_| fetch(q)).and_then(|_| order_by_all(q, n)).and_then(|_| order_positions(q)).and_then(|_| distinct_order(q)).and_then(|_| limit_percent_of(q)))
     }
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
@@ -2040,18 +2103,30 @@ impl VisitorMut for Friendly {
             SelectItem::UnnamedExpr(e) => Some(e.to_string()),
             _ => None,
         }).collect());
-        let needed = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty() || value_stars(s).next().is_some() || positional(s);
-        let wanted = needed || replaces(s) || s.projection.iter().any(|i| unnested(i).is_some());
+        let typed = renames(s) || has_columns(s) || !struct_stars(s).is_empty() || value_stars(s).next().is_some() || positional(s) || crate::meant::behind_a_star(s);
+        let helped = replaces(s) || s.projection.iter().any(|i| unnested(i).is_some());
+        let needed = typed || !aliases(s).is_empty() || later_aliases(s);
+        let wanted = needed || helped;
         let from = s.from.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
         // (each table or subquery of the FROM, a join's too, and whether it is LATERAL: what a select inside one can read, `scope_items`)
         let items: Vec<(String, bool)> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).map(|r| (crate::text::print(r), matches!(r, TableFactor::Derived { lateral: true, .. }))).collect();
         let cols = match wanted && !from.is_empty() {
             true => {
-                let probe = self.asks.over(format!("SELECT * FROM {from} LIMIT 0"));
-                self.asks.ask(|| if needed { Ask::Columns(probe) } else { Ask::Maybe(probe) }).or_else(|| (!self.asks.collecting()).then(Vec::new))
+                // (an alias's reader asks no more than whether a column has its name)
+                let names = (!typed && !helped).then(|| self.asks.names(&s.from, false)).flatten();
+                let ask = names.unwrap_or_else(|| {
+                    let probe = self.asks.over(format!("SELECT * FROM {from} LIMIT 0"));
+                    if needed { Ask::Columns(probe) } else { Ask::Maybe(probe) }
+                });
+                self.asks.ask(|| ask).or_else(|| (!self.asks.collecting()).then(Vec::new))
             }
             false => wanted.then(Vec::new),
         };
+        let apart = wanted.then(|| both_sides(s)).flatten().map(|from| {
+            let probe = self.asks.over(format!("SELECT * FROM {from} LIMIT 0"));
+            self.asks.ask(|| Ask::Maybe(probe)).unwrap_or_default()
+        });
+        self.apart.push(apart.unwrap_or_default());
         // (a later alias here may name a column an enclosing select's FROM has, which then wins: the FROM items that select's
         // columns come from are probed here, whether or not it probed them itself, since its FROM may hold this select: `scope_items`)
         let outer = match later_aliases(s) {
@@ -2083,6 +2158,7 @@ impl VisitorMut for Friendly {
         let (cols, names) = (self.selects.pop().flatten(), self.names.pop().unwrap_or_default());
         let outer = self.outer.pop().unwrap_or_default();
         let starred = self.starred.pop().unwrap_or_default();
+        let apart = self.apart.pop().unwrap_or_default();
         self.froms.pop();
         if self.asks.collecting() {
             return ControlFlow::Continue(());
@@ -2104,7 +2180,7 @@ impl VisitorMut for Friendly {
                 positions(s, &cols)?;
                 expand_columns(s, &cols)?;
                 star_fields(s, &cols)?;
-                rename(s, &cols)?;
+                rename(s, &cols, &apart)?;
             }
             distinct_aliases(s);
             sample(s)
@@ -4987,7 +5063,17 @@ fn tables_named(s: &Select) -> Vec<String> {
         TableFactor::Derived { alias: a, .. } | TableFactor::TableFunction { alias: a, .. } | TableFactor::Function { alias: a, .. } | TableFactor::UNNEST { alias: a, .. } | TableFactor::NestedJoin { alias: a, .. } => alias(a),
         _ => None,
     };
-    s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).filter_map(named).collect()
+    fn relations<'t>(t: &'t TableWithJoins, out: &mut Vec<&'t TableFactor>) {
+        for r in std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)) {
+            match r {
+                TableFactor::NestedJoin { table_with_joins, alias: None } => relations(table_with_joins, out),
+                r => out.push(r),
+            }
+        }
+    }
+    let mut all = vec![];
+    s.from.iter().for_each(|t| relations(t, &mut all));
+    all.into_iter().filter_map(named).collect()
 }
 
 /// The names of a select's `x.*` items where `x` is no table of its FROM: DuckDB's STRUCT column's fields (`s.*`).
@@ -5190,6 +5276,14 @@ fn order_positions(q: &mut Query) -> Result<()> {
     Ok(())
 }
 
+/// The ORDER BY of a DISTINCT ON whose list had a star written out, as `meant` writes it where there is none.
+fn distinct_order(q: &mut Query) -> Result<()> {
+    if let (SetExpr::Select(s), Some(OrderBy { kind: OrderByKind::Expressions(keys), .. })) = (&mut *q.body, &mut q.order_by) {
+        crate::meant::distinct_order(s, keys);
+    }
+    Ok(())
+}
+
 /// Every `COLUMNS(…)` in `e` replaced by `col`.
 fn substituted(e: &Expr, col: &str) -> Result<Expr> {
     let mut e = e.clone();
@@ -5262,7 +5356,7 @@ fn expand_columns(s: &mut Select, cols: &[Column]) -> Result<()> {
 
 /// Refuses a name that a `*`'s EXCLUDE, EXCEPT, REPLACE or RENAME writes and that no column it reaches has (42703), in the words
 /// DataFusion's refusal of it has: a join's `*` answers every column when it is written so, where DuckDB refuses it.
-fn unknown_options(s: &Select, cols: &[Column]) -> Result<()> {
+fn unknown_options(s: &Select, cols: &[Column], apart: &[Column]) -> Result<()> {
     if cols.is_empty() {
         return Ok(()); // (nothing tells what the FROM's are)
     }
@@ -5272,8 +5366,7 @@ fn unknown_options(s: &Select, cols: &[Column]) -> Result<()> {
             SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) => (o, n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone())),
             _ => continue,
         };
-        let reach: Vec<&Column> = cols.iter().filter(|c| table.as_ref().is_none_or(|t| c.table.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(t)))).collect();
-        options_known(o, &reach.iter().map(|c| c.name.as_str()).collect::<Vec<_>>())?;
+        options_known(o, &reached(table.as_deref(), cols, apart).map(|c| c.name.as_str()).collect::<Vec<_>>())?;
     }
     Ok(())
 }
@@ -5314,25 +5407,48 @@ fn renames(s: &Select) -> bool {
 
 fn written_out(o: &WildcardAdditionalOptions) -> bool { o.opt_rename.is_some() || o.opt_ilike.is_some() }
 
+/// The columns a `*` (`of` none) or a `t.*` reaches: the FROM's, or `t`'s own of them, which a join by names doesn't show all
+/// of (`both_sides`).
+fn reached<'c>(of: Option<&'c str>, cols: &'c [Column], apart: &'c [Column]) -> impl Iterator<Item = &'c Column> {
+    let cols = if of.is_some() && !apart.is_empty() { apart } else { cols };
+    cols.iter().filter(move |c| of.is_none_or(|t| c.table.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(t))))
+}
+
+/// The FROM of `s` with each join by names (USING, NATURAL) as one that keeps both sides' columns, where a `t.*` of `s` says
+/// more than itself, or is written out (`rename`): `*` shows a shared column once, as the left side's, so `r.* RENAME (v AS w)` over `l JOIN r USING (k)`
+/// left `r.k` out, and `r.* RENAME (k AS id)` was refused. None where its `*` shows every column.
+fn both_sides(s: &Select) -> Option<String> {
+    let more = |o: &WildcardAdditionalOptions| written_out(o) || o.opt_exclude.is_some() || o.opt_except.is_some() || o.opt_replace.is_some();
+    let all = crate::meant::behind_a_star(s);
+    if !s.projection.iter().any(|i| matches!(i, SelectItem::QualifiedWildcard(_, o) if all || more(o))) || !s.from.iter().any(crate::using::shares) {
+        return None;
+    }
+    let mut from = s.from.clone();
+    from.iter_mut().for_each(|t| crate::using::by_an_on(t, &mut std::iter::repeat_with(|| Some(Expr::value(Value::Boolean(true))))));
+    Some(from.iter().map(crate::text::print).collect::<Vec<_>>().join(", "))
+}
+
 /// `* RENAME (a AS b)`, `t.* ILIKE 'a%'`: the columns the star gives, in their order, the renamed ones under their new
-/// names (and EXCLUDE, EXCEPT, REPLACE with it, as they are).
-fn rename(s: &mut Select, cols: &[Column]) -> Result<()> {
-    unknown_options(s, cols)?;
-    if !renames(s) {
+/// names (and EXCLUDE, EXCEPT, REPLACE with it, as they are). And every star of a list whose DISTINCT ON has a key by a place
+/// behind one, which is then its item (`meant::distinct_by_places`).
+fn rename(s: &mut Select, cols: &[Column], apart: &[Column]) -> Result<()> {
+    unknown_options(s, cols, apart)?;
+    let all = crate::meant::behind_a_star(s);
+    if !all && !renames(s) {
         return Ok(());
     }
     let mut out = Vec::new();
     for item in std::mem::take(&mut s.projection) {
         let (o, of) = match &item {
-            SelectItem::Wildcard(o) if written_out(o) => (o, None),
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) if written_out(o) => (o, n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone())),
+            SelectItem::Wildcard(o) if all || written_out(o) => (o, None),
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) if all || written_out(o) => (o, n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone())),
             _ => {
                 out.push(item);
                 continue;
             }
         };
         let mut given = Vec::new();
-        for c in cols.iter().filter(|c| of.as_ref().is_none_or(|t| c.table.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(t)))) {
+        for c in reached(of.as_deref(), cols, apart) {
             let value = match &of {
                 Some(t) => format!("{}.{}", name(t), name(&c.name)),
                 None => reference(c, cols),
@@ -5342,12 +5458,15 @@ fn rename(s: &mut Select, cols: &[Column]) -> Result<()> {
         out.extend(star(o, given)?);
     }
     s.projection = out;
+    if all {
+        crate::meant::distinct_by_places(s)?;
+    }
     Ok(())
 }
 
 /// The items `*` stands for, with what is written after it (a pattern, EXCLUDE, EXCEPT, REPLACE, RENAME): `cols`, each its name
 /// and what it is, in their order, under their names.
-fn star(o: &WildcardAdditionalOptions, cols: impl IntoIterator<Item = (String, Expr)>) -> Result<Vec<SelectItem>> {
+pub(crate) fn star(o: &WildcardAdditionalOptions, cols: impl IntoIterator<Item = (String, Expr)>) -> Result<Vec<SelectItem>> {
     if o.opt_alias.is_some() {
         bail!(crate::codes::coded("0A000", format!("*{o} isn't supported here; name the columns")));
     }

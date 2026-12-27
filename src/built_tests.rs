@@ -3,7 +3,6 @@
 
 mod answer {
     use crate::answer::*;
-    use crate::file_formats::Indexed;
     use datafusion::arrow::array::{Float64Array, Int64Array, StringViewArray};
     use datafusion::arrow::array::ArrayRef;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -193,6 +192,14 @@ mod dialect {
             ("SELECT * FROM (SELECT * FROM t USING SAMPLE reservoir(5 ROWS)) AS s", "SELECT * FROM (SELECT * FROM t WHERE pondra_sample('reservoir(5 ROWS)')) AS s"),
             ("SELECT * FROM t FOR NO KEY UPDATE", "SELECT * FROM t FOR UPDATE"),
             ("SELECT * FROM t WHERE id = 1 for key share nowait", "SELECT * FROM t WHERE id = 1 FOR SHARE NOWAIT"),
+            // (a lock clause before the page, as Postgres takes it too: at the end, in a subquery, over a schema's table, each of two)
+            ("SELECT * FROM t ORDER BY id FOR UPDATE LIMIT 1", "SELECT * FROM t ORDER BY id LIMIT 1 FOR UPDATE"),
+            ("DELETE FROM t WHERE id = (SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *", "DELETE FROM t WHERE id = (SELECT id FROM t ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *"),
+            ("INSERT INTO u SELECT id FROM t FOR UPDATE LIMIT 1 ON CONFLICT DO NOTHING RETURNING id", "INSERT INTO u SELECT id FROM t LIMIT 1 FOR UPDATE ON CONFLICT DO NOTHING RETURNING id"),
+            ("SELECT * FROM t FOR NO KEY UPDATE OF t NOWAIT OFFSET 1 ROW FETCH FIRST ROW ONLY", "SELECT * FROM t OFFSET 1 ROW FETCH FIRST ROW ONLY FOR UPDATE OF t NOWAIT"),
+            ("SELECT * FROM a JOIN b ON a.x = b.x FOR UPDATE OF a, b", "SELECT * FROM a JOIN b ON a.x = b.x FOR UPDATE OF a FOR UPDATE OF b"),
+            ("SELECT * FROM a, b, c WHERE a.x = b.x FOR NO KEY UPDATE OF a, \"B\" SKIP LOCKED FOR SHARE OF c LIMIT 1", "SELECT * FROM a, b, c WHERE a.x = b.x LIMIT 1 FOR UPDATE OF a SKIP LOCKED FOR UPDATE OF \"B\" SKIP LOCKED FOR SHARE OF c"),
+            ("SELECT * FROM t FOR SHARE NOWAIT FOR KEY SHARE LIMIT 2", "SELECT * FROM t LIMIT 2 FOR SHARE NOWAIT FOR SHARE"),
             ("FROM t WHERE x > 1", "SELECT * FROM t WHERE x > 1"),
             ("FROM t GROUP BY g HAVING count(*) > 1 ORDER BY g", "SELECT * FROM t GROUP BY g HAVING count(*) > 1 ORDER BY g"),
             ("SELECT * FROM (FROM t WHERE x > 1) AS s, (FROM u QUALIFY 1 = 1) AS v", "SELECT * FROM (SELECT * FROM t WHERE x > 1) AS s, (SELECT * FROM u QUALIFY 1 = 1) AS v"),
@@ -716,7 +723,6 @@ mod passes {
             [
                 (Phase::Refuse, "kept.refused"),
                 (Phase::Refuse, "dialect_stmts.refused"),
-                (Phase::Refuse, "dialect_stmts.skip_locked"),
                 (Phase::Refuse, "pattern.refused"),
                 (Phase::Refuse, "create.toast"),
                 (Phase::Text, "friendly.text"),
@@ -738,6 +744,7 @@ mod passes {
                 (Phase::Wants, "friendly.methods"), // (DuckDB's dot call, `y.upper()`)
                 (Phase::Wants, "diff.diffs"), // (a tree pass since Trellis T1a: the parse reads a side that is a query)
                 (Phase::Wants, "twins.looks"), // (a tree pass's look: two schemas' tables of one name, or a column named with its schema)
+                (Phase::Wants, "temp.schema"), // (a tree pass's look: `pg_temp.t`)
                 (Phase::Wants, "measures.asked"), // (`pondra.measures(…)`: its query in its place, S1-7c)
                 (Phase::Wants, "agent_checks.joins"), // (an aggregate across a join, told of its fan-out: semantic S3-7)
                 (Phase::Wants, "pattern.wanted"),

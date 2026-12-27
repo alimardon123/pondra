@@ -372,6 +372,12 @@ pub fn plain_lit(s: &str) -> String { format!("'{}'", ast::escape_single_quote_s
 
 pub const PUBLIC: &str = "public";
 
+/// The schema of a session's own tables and views, as Postgres names it: `pg_temp.t` (`temp.rs`).
+pub const TEMP: &str = "pg_temp";
+
+/// Where a name with no schema is looked for in a statement that names one of the session's own: there first, then in public.
+pub const TEMP_FIRST: &str = "pg_temp, public";
+
 /// A plain lower-case word (`a_1`, `_x`): a name SQL reads bare, as it is written, and the only name a function made outside
 /// SQL may have (an extension's, a Flight server's), so that a call reads it as itself.
 pub fn plain(n: &str) -> bool { n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') }
@@ -1534,6 +1540,8 @@ impl Look {
     // (the regex's own methods, `None` or nothing where it wasn't asked)
     pub fn is_match(&self, sql: &str) -> bool { self.of(sql).is_some_and(|r| r.is_match(sql)) }
     pub fn find<'t>(&self, sql: &'t str) -> Option<regex::Match<'t>> { self.of(sql)?.find(sql) }
+    /// Where each of its matches starts.
+    pub fn places<'t>(&self, sql: &'t str) -> impl Iterator<Item = usize> + use<'_, 't> { self.of(sql).into_iter().flat_map(move |r| r.find_iter(sql)).map(|m| m.start()) }
     pub fn captures<'t>(&self, sql: &'t str) -> Option<regex::Captures<'t>> { self.of(sql)?.captures(sql) }
     pub fn captures_iter<'t>(&self, sql: &'t str) -> impl Iterator<Item = regex::Captures<'t>> + use<'_, 't> { self.of(sql).into_iter().flat_map(move |r| r.captures_iter(sql)) }
     pub fn replace<'t>(&self, sql: &'t str, with: &str) -> std::borrow::Cow<'t, str> { self.of(sql).map_or(std::borrow::Cow::Borrowed(sql), |r| r.replace(sql, with)) }
