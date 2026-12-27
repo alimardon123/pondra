@@ -1019,7 +1019,7 @@ mod tests {
     #[tokio::test]
     async fn a_run_of_a_groups_rows_goes_up_as_one() {
         let all = "count(*), count(nullif(v % 7, 3)), count(*) FILTER (WHERE v % 3 = 1), sum(v), sum(nullif(v % 7, 3)) FILTER (WHERE v % 2 = 1), avg(v / 4.0), min(v), max(v % 11), stddev(v % 5), approx_distinct(v)";
-        for key in ["v / 5", "v / 5 k, v / 5 % 3", "nullif(v / 5 % 20000, 77)", "arrow_cast('a user of a long name ' || (v / 5), 'Utf8View')", "v / 5 k, arrow_cast(nullif('u' || (v / 5), 'u99'), 'Utf8View')", "CAST(v / 5 AS DOUBLE)"] {
+        for key in ["v / 5", "v / 5 k, v / 5 % 3", "nullif(v / 5 % 20000, 77)", "arrow_cast('a user of a long name ' || (v / 5), 'Utf8View')", "v / 5 k, arrow_cast(nullif('u' || (v / 5), 'u99'), 'Utf8View')", "CAST(v / 5 AS DECIMAL(12, 2))", "DATE '2020-01-01' + CAST(v / 5 AS INT)"] {
             let by = if key.starts_with("v / 5 k,") { "1, 2" } else { "1" };
             let sql = format!("SELECT {key} b, {all} FROM generate_series(0, 99999) g(v) GROUP BY {by} ORDER BY {by}");
             assert_eq!(passed_by(&sql, 1000).await, (20_000, 0), "{key}");
