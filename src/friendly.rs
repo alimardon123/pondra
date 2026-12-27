@@ -2563,6 +2563,26 @@ impl Twice {
 impl Visitor for Twice {
     type Break = anyhow::Error;
 
+    /// What a MERGE reads of its source, an UPDATE of its FROM and a DELETE of its USING (`UPDATE SET v = s.v`).
+    fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<anyhow::Error> {
+        let from: &[TableWithJoins] = match s {
+            Statement::Update(Update { from: Some(UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from)), .. }) => from,
+            Statement::Delete(d) => d.using.as_deref().unwrap_or_default(),
+            _ => &[],
+        };
+        let source = if let Statement::Merge(m) = s { Some(&m.source) } else { None };
+        let froms: Vec<_> = from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).chain(source).filter_map(|r| self.given(r)).collect();
+        if froms.is_empty() {
+            return ControlFlow::Continue(());
+        }
+        let mut reads = Reads { depth: 0, found: None, froms: &froms, params: Vec::new() };
+        let _ = crate::walk::visit(s, &mut reads);
+        match reads.found {
+            Some(name) => ControlFlow::Break(crate::codes::coded("42702", format!("column reference \"{name}\" is ambiguous")).into()),
+            None => ControlFlow::Continue(()),
+        }
+    }
+
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<anyhow::Error> {
         let ctes = q.with.iter().flat_map(|w| &w.cte_tables).filter(|c| c.alias.columns.is_empty()).map(|c| (ident(&c.alias.name), twice(&c.query)));
         self.ctes.push(ctes.filter(|(_, n)| !n.is_empty()).collect());
@@ -2982,6 +3002,16 @@ impl VisitorMut for Aliased {
                 ControlFlow::Continue(())
             }
             Expr::Function(f) => or_break(self.function(f)),
+            // (`d.tags[1]`: the parser has `d` alone, and `.tags` with the bracket behind it)
+            Expr::CompoundFieldAccess { root, access_chain } => {
+                if let (Expr::Identifier(of), Some(AccessExpr::Dot(Expr::Identifier(c)))) = (&**root, access_chain.first()) {
+                    if !self.shadowed(of) && [&self.alias, &self.key].contains(&&ident(of)) {
+                        **root = Expr::CompoundIdentifier(vec![of.clone(), c.clone()]);
+                        access_chain.remove(0);
+                    }
+                }
+                ControlFlow::Continue(())
+            }
             _ => ControlFlow::Continue(()),
         }
     }
@@ -6202,6 +6232,7 @@ mod tests {
             Ok(crate::text::sql(&stmts[0]))
         };
         for (sql, wanted) in [
+            ("UPDATE t AS d SET v = d.l[1] WHERE d.l[d.id] = 2 RETURNING d.l[2], d.s.f[1]", "UPDATE t SET v = t.l[1] WHERE t.l[t.id] = 2 RETURNING t.l[2], t.s.f[1]"),
             ("DELETE FROM t AS x WHERE x.id > 1", "DELETE FROM t WHERE t.id > 1"),
             ("UPDATE t AS x SET id = x.id + 1 WHERE x.id = 1 RETURNING x.id, x.*", "UPDATE t SET id = t.id + 1 WHERE t.id = 1 RETURNING t.id, t.*"),
             ("UPDATE t AS x SET c = (SELECT t.c FROM t WHERE t.id = 2) WHERE id = 1", "UPDATE t SET c = (SELECT t_1.c FROM t AS t_1 WHERE t_1.id = 2) WHERE id = 1"),
@@ -7128,6 +7159,10 @@ mod tests {
             ("SELECT a FROM (SELECT 1 AS a, 2 AS a) s", ("42702", ambiguous("a"))),
             ("SELECT s.a FROM (SELECT 1 AS a, 2 AS A) s", ("42702", ambiguous("a"))),
             ("SELECT 1 FROM (SELECT 1 AS a, 2 AS a) AS s WHERE a > 0", ("42702", ambiguous("a"))),
+            ("MERGE INTO t USING (SELECT 1 AS a, 2 AS a) s ON t.id = 1 WHEN MATCHED THEN UPDATE SET v = s.a", ("42702", ambiguous("a"))),
+            ("MERGE INTO t USING (SELECT 1 AS id, 1 AS a, 2 AS a) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, v) VALUES (id, a)", ("42702", ambiguous("a"))),
+            ("UPDATE t SET v = v + s.a FROM u, (SELECT 1 AS a, 2 AS a) s WHERE t.id = u.id", ("42702", ambiguous("a"))),
+            ("DELETE FROM t USING u JOIN (SELECT 1 AS a, 2 AS a) s ON true WHERE t.id = s.a", ("42702", ambiguous("a"))),
             ("SELECT count(*) FROM (SELECT 1 AS a, 2 AS a) s GROUP BY a", ("42702", ambiguous("a"))),
             ("WITH c AS (SELECT 1 AS a, 2 AS a) SELECT x.a FROM c AS x", ("42702", ambiguous("a"))),
             ("SELECT * FROM t JOIN (SELECT 1 AS a, 2 AS a) s USING (a)", ("42702", shared("right"))),

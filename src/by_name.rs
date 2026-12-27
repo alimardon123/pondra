@@ -59,9 +59,9 @@ fn wanted(sql: &str) -> bool {
 /// The front's tree pass (`front::Trees`): before any that reads an INSERT's columns.
 pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "by_name.listed", order: 7, looks: &["by_name.wanted"], run: tree } }
 
-fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
+fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], facts: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
     Box::pin(async move {
-        let mut listed = Listed::default();
+        let mut listed = Listed { here: facts.name.to_string(), ..Default::default() };
         crate::asks::walk(front, stmts, &mut listed).await?;
         Ok(listed.any)
     })
@@ -127,6 +127,8 @@ pub(crate) fn merged(r: &Rest, merge: usize) -> Vec<Splice> {
 struct Listed {
     asks: Asks,
     any: bool,
+    /// The database's name here.
+    here: String,
 }
 
 impl crate::asks::Asking for Listed {
@@ -178,7 +180,10 @@ impl Listed {
         // (a source whose name is the target's in another schema: each by its whole name)
         let twins = table.is_some() && table.as_ref().map(crate::text::ident) == source.as_ref().map(crate::text::ident);
         let whole = |side: &TableFactor, last: Ident| match side {
-            TableFactor::Table { name, alias: None, .. } if twins => name.0.iter().filter_map(|p| p.as_ident().cloned()).collect(),
+            TableFactor::Table { name, alias: None, .. } if twins => {
+                let name: Vec<String> = name.0.iter().filter_map(|p| p.as_ident().map(crate::text::ident)).collect();
+                crate::twins::whole(&name, &self.here).iter().map(|part| exact(part)).collect()
+            }
             _ => vec![last],
         };
         if let Some(keys) = shared(&m.on) {
