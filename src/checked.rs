@@ -692,7 +692,9 @@ fn settled(e: &Expr) -> bool {
         Expr::ScalarFunction(f) => f.func.short_circuits(),
         _ => false,
     };
-    !e.any_column_refs() || crate::optimize::any_in(e, picks)
+    // (`current_date` is no constant before its statement runs, and each `+` of a chain on it would ask all before it)
+    let told = &mut |e: &Expr| matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility == Volatility::Stable);
+    !(e.any_column_refs() || crate::optimize::any_in(e, told)) || crate::optimize::any_in(e, picks)
 }
 
 /// Whether `when` compares a column with a value, or is an AND or an OR of such: true of one row and not of another.
