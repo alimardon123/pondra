@@ -10361,10 +10361,9 @@ def followers():
     ok = all(checks.values())
     print(json.dumps({"followers": checks, "ok": ok}, indent=1))
     if not ok:
-        print(json.dumps({"made": made, "plain": plain}, default=str))
-        print(json.dumps({"appended": appended, "versions": versions, "files": files[:3], "deleted": deleted, "want": want(), "kinds": sorted(kinds), "state": len(state), "kafka": [len(got), got[:3], got[-3:]],
+        print(json.dumps({"made": made, "plain": plain, "appended": appended, "versions": versions, "files": files[:3], "deleted": deleted, "want": want(), "kinds": sorted(kinds), "state": len(state), "kafka": [len(got), got[:3], got[-3:]],
                           "task": task, "refused": refused[:300], "pairs": pairs}, default=str))
-    [x.kill() for x in (a, b)]  # (after the last `want()`, which asks one of them)
+    [x.kill() for x in (a, b)]
     if not ok:
         sys.exit(1)
     return f"followers: file commits followed as the log's rows are (views, the change feed, Kafka, tasks, a stream join): all {len(checks)} checks pass"
