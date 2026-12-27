@@ -46,7 +46,6 @@ fn wants(sql: &str) -> bool {
             r"|\bevery\s*\(",
             r"|\bgenerate_series\s*\(",
             r"|\bdistinct\s+on\s*\(",
-            r"|\bjoin\b",
             r"|(?:\bas|::)\s*(?:n?varchar|char(?:acter)?(?:\s+varying)?)\s*\(",
             &format!(r"|\border\s+by\b(?:{no_paren}*,)?\s*\d+(?:\s+(?:asc|desc)\b)?(?:\s+nulls\s+\w+)?\s*(?:,(?:{no_paren}|\({no_paren}*\))*)?\)"),
             &format!(r"|(?:\bgroup\s+by\b|\(){any}\border\s+by\b(?:{any},)?\s*{place}"),
@@ -57,7 +56,7 @@ fn wants(sql: &str) -> bool {
     // (`(a, b) IS NULL`: a test after a parenthesis, and a parenthesis that no call opens)
     static NULL: crate::text::Look = crate::text::Look::new(&["null"], || Regex::new(r"(?i)\)\s*is\s+(?:not\s+)?null\b").expect("a regex"));
     static OPEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)(?:^|(?-i:[^\w"\s])|\b(?:select|distinct|where|and|or|not|on|when|having|then|else|by))\s*\("#).expect("a regex"));
-    FORMS.is_match(sql) || (NULL.is_match(sql) && OPEN.is_match(sql))
+    FORMS.is_match(sql) || (NULL.is_match(sql) && OPEN.is_match(sql)) || crate::friendly::unsaid(sql)
 }
 
 /// Whether `sql` may hold a DISTINCT ON by an item's place, `DISTINCT ON (1) *`: `friendly`'s look, whose pass writes a star
@@ -556,14 +555,17 @@ mod tests {
     fn a_join_that_says_no_condition_is_refused() {
         let read = |sql: &str| {
             let mut stmts = crate::parsed::generic(sql).expect("parses");
-            assert!(wants(sql), "{sql}");
             rewrite(&mut stmts[0]).map_err(|e| (crate::codes::of(&e), e.to_string()))
         };
         for sql in ["SELECT * FROM a JOIN b", "SELECT * FROM a INNER JOIN b JOIN c ON b.x = c.x", "SELECT * FROM (a JOIN b) CROSS JOIN c", "SELECT * FROM a LEFT JOIN b", "DELETE FROM c USING a JOIN b WHERE c.x = a.x", "UPDATE c SET y = 1 FROM a JOIN b WHERE c.x = a.x", "SELECT x IN (SELECT 1 FROM a JOIN (SELECT 1) AS s) FROM c"] {
             let (code, words) = read(sql).unwrap_err();
-            assert!(code == "42601" && words.contains("CROSS JOIN"), "{sql}: {code} {words}");
+            assert!(wants(sql) && code == "42601" && words.contains("CROSS JOIN"), "{sql}: {code} {words}");
         }
-        assert!(read("SELECT * FROM a ANY INNER JOIN b ON x = y").unwrap_err().1.starts_with("ANY JOIN is ClickHouse's"));
+        let any = "SELECT * FROM a ANY INNER JOIN b ON x = y";
+        assert!(wants(any) && read(any).unwrap_err().1.starts_with("ANY JOIN is ClickHouse's"));
+        for sql in ["SELECT * FROM a JOIN b ON f(a.x, 1) = b.x JOIN c USING (x), d WHERE a.x > 1", "SELECT * FROM a LEFT JOIN b JOIN c ON b.x = c.x ON a.x = b.x", "SELECT * FROM a NATURAL JOIN b CROSS JOIN c"] {
+            assert!(!wants(sql), "each join says its condition, so the front has nothing to read it for: {sql}");
+        }
         for sql in ["SELECT * FROM a JOIN b ON true", "SELECT * FROM a JOIN b USING (x)", "SELECT * FROM a NATURAL JOIN b", "SELECT * FROM a CROSS JOIN b", "SELECT * FROM a JOIN unnest(a.l) AS u(x)", "SELECT * FROM a AS any JOIN b ON true"] {
             assert_eq!(read(sql), Ok(false), "{sql}");
         }

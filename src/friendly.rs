@@ -43,6 +43,7 @@ use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
 mod last_ons;
+pub(crate) use last_ons::unsaid;
 mod pivots;
 
 fn expr(sql: &str) -> Result<Expr> { Ok(crate::parsed::expression(sql)?) }
