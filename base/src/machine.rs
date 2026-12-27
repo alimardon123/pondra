@@ -90,16 +90,22 @@ pub fn allocator() -> &'static Allocator {
 /// The least bytes of rows for which a step of a load takes its memory from the pools of the node's own work (`own_work`).
 const OWN_FROM: usize = 1 << 20;
 
+/// The least bytes of rows for which a step of a load says that it takes a while (`spawns::long_step`): about half a millisecond.
+const LONG_FROM: usize = 1 << 17;
+
 /// Runs `work`, a step of a load (a request read, logged, or written into files) on `bytes` of rows, as far as it knows, with its memory
 /// from the pools of the node's own work, apart from the queries' (ADR-116). Such steps follow each other on whatever thread is free, and
 /// an allocator keeps what one frees for the next ask of the same pool, one a core: a load's buffers were kept once for each core. From
-/// one pool, a step takes what the last one gave back. A small step stays where it is.
+/// one pool, a step takes what the last one gave back. A small step stays where it is. Others are answered meanwhile.
 pub fn own_work<T>(bytes: usize, work: impl FnOnce() -> T) -> T {
     struct Back(fn(Option<u32>) -> Option<u32>, u32);
     impl Drop for Back {
         fn drop(&mut self) {
             self.0(Some(self.1));
         }
+    }
+    if bytes >= LONG_FROM {
+        crate::spawns::long_step(); // (it holds its thread all through)
     }
     let _back = allocator().pool.filter(|_| bytes >= OWN_FROM).and_then(|pool| Some(Back(pool, pool(None)?)));
     work()
