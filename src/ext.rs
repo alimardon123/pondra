@@ -314,12 +314,8 @@ pub fn local(lake: &Lake, table: &str) -> bool {
 /// A table by name: this lake's, or the files an `ext:` name reads (checked: see `check`).
 pub async fn meta(lake: &Lake, table: &str, scope: &crate::rights::Scope) -> Result<Option<TableMeta>> {
     if !is(table) {
-        // (a catalog entry: an own table's metadata is read as its current metadata lists it, `table_formats::current`)
         let Some(m) = lake.cat.meta(&crate::store::table_key(table)).await? else { return Ok(None) };
-        if m.kept_by().is_some() {
-            return Ok(Some(Arc::unwrap_or_clone(crate::table_formats::current(lake, table, &m, scope).await?)));
-        }
-        return Ok(Some(Arc::unwrap_or_clone(m)));
+        return own(lake, table, m, scope).await.map(Some);
     }
     let spec = for_caller(lake, spec(table).context("not a table of files")?)?;
     check(lake, &spec, scope).await?;
@@ -332,6 +328,34 @@ pub async fn meta(lake: &Lake, table: &str, scope: &crate::rights::Scope) -> Res
     };
     keep(table, &m);
     Ok(Some(m))
+}
+
+/// This lake's table `m`, as its entry says it: an own table's metadata as its current metadata lists it (`table_formats::current`).
+async fn own(lake: &Lake, table: &str, m: Arc<TableMeta>, scope: &crate::rights::Scope) -> Result<TableMeta> {
+    Ok(Arc::unwrap_or_clone(match m.kept_by() {
+        Some(_) => crate::table_formats::current(lake, table, &m, scope).await?,
+        None => m,
+    }))
+}
+
+/// Each of `tables` there is, as `meta` reads it, and the log's end: this lake's entries and the end are of one commit
+/// (`Lake::get_ended`), so tables that one commit wrote show it together.
+pub async fn metas(lake: &Lake, tables: &[String], scope: &crate::rights::Scope) -> Result<(Vec<(String, TableMeta)>, u64)> {
+    let keys: Vec<String> = tables.iter().filter(|t| !is(t)).map(|t| crate::store::table_key(t)).collect();
+    let (found, end) = lake.get_ended(&keys).await?;
+    let mut found = keys.iter().zip(found);
+    let mut out = vec![];
+    for t in tables {
+        let m = match is(t) {
+            true => meta(lake, t, scope).await?,
+            false => match found.next().and_then(|(k, raw)| Some((k, raw?))) {
+                Some((k, raw)) => Some(own(lake, t, lake.cat.parsed(k, &raw)?, scope).await?),
+                None => None,
+            },
+        };
+        out.extend(m.map(|m| (t.clone(), m)));
+    }
+    Ok((out, end))
 }
 
 /// `table`'s listing, for the rest of the statement.
