@@ -273,7 +273,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    their own (a sign of many: TPC-DS q01's customers by store go on after one batch), at a batch with a longer
    text where the tables' counts don't say that there are 16 rows for each group (or its texts are too much to keep), or
    where the memory pool refuses the table's growth, the groups so far go up as they are and the rest of the input, that
-   batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
+   batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds to its own: a partial aggregate may send a group up twice, and the final one merges them.
+   Until then, while nearly every row is a group of its own (`Alone`), each goes up as the state its values alone make, ungrouped
+   (`alone` in EXPLAIN ANALYZE): nine in ten of a batch's first 256 rows, and eight in ten of the rows so far of a thousand keys,
+   counted over all batches, since groups that come round again and again look so in each batch. `FewGroups`, last of the
    physical rules, does so for a partial aggregate of one grouping set over input in no order, with no limit, no dynamic
    filter and no DISTINCT or ordered aggregate (a key that a filter gives one value in every row is no order: our DataFusion's
    `AggregateExec` leaves it out, where the published one finds such input's groups a row at a time: TPC-DS q78 0.70 of the time, q39
