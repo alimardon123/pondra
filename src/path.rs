@@ -737,6 +737,7 @@ static HEADS: LazyLock<Vec<Head>> = LazyLock::new(|| heads(&[
     (r"(?:alter|drop) task @", Fam::Task, false),
     (r"execute task @", Fam::Task, false),
     (r"copy into @", Fam::Relation, false),
+    (r"reindex(?:\s*\([^)]*\)\s*| )(?:table|index)(?: concurrently)? @", Fam::Relation, false),
     (r#"alter share [\w"]+ (?:add|remove)(?: table)? @"#, Fam::Relation, false),
 ]));
 
@@ -1522,6 +1523,8 @@ mod tests {
             (&HEADS, "ALTER SHARE acme ADD TABLE t PARTITION (c = 'x') AS u.t", "t"),
             (&HEADS, "EXECUTE TASK tk (day => 1)", "tk"),
             (&HEADS, "REFRESH MATERIALIZED VIEW CONCURRENTLY m", "m"),
+            (&HEADS, "REINDEX TABLE t", "t"),
+            (&HEADS, "reindex(verbose, concurrently) index CONCURRENTLY a.i", "a.i"),
             (&LATE, "CREATE SEQUENCE s START WITH 100 INCREMENT BY 10", "s"),
             (&LATE, "CREATE OR REPLACE SEQUENCE s START 7 OWNED BY a.t.id CYCLE", "s,a.t"),
             (&LATE, "CREATE EXTERNAL TABLE IF NOT EXISTS e (id INT) STORED AS CSV LOCATION 'x'", "e"),

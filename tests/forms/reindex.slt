@@ -82,6 +82,37 @@ SELECT count(*), min(id) FROM rx WHERE m LIKE '%gate-7%'
 statement error 42P01 does not exist
 REINDEX TABLE rx_gone
 
+# a name is looked for along the session's search path, a table's and an index's, in the schema that has it
+statement ok
+CREATE SCHEMA rxs
+
+statement ok
+CREATE TABLE rxs.rp (id BIGINT, m TEXT)
+
+statement ok
+INSERT INTO rxs.rp VALUES (1, 'gate-7')
+
+statement ok
+CREATE INDEX rp_m ON rxs.rp (m)
+
+statement error 42P01 does not exist
+REINDEX TABLE rp
+
+statement ok
+SET search_path TO public, rxs
+
+statement ok
+REINDEX TABLE rp
+
+statement ok
+REINDEX (VERBOSE) INDEX CONCURRENTLY rp_m
+
+statement ok
+RESET search_path
+
+statement ok
+DROP SCHEMA rxs CASCADE
+
 statement ok
 DROP TABLE rx
 
