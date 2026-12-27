@@ -4,7 +4,7 @@ gates build with the release profile, as before; this only answers sooner.
 
     python3 tools/quick.py                    # builds this worktree's unit tests as its files are now (nothing committed)
     python3 tools/quick.py name [name…]       # and runs the tests whose names hold one of these (`--exact`, … after `--`)
-    python3 tools/quick.py --all              # and runs them all, the floors' own first where Cargo's files or a floor changed
+    python3 tools/quick.py --all              # and runs them all, the floors' too where Cargo's files or a floor changed
     python3 tools/quick.py --crate catalog …  # a floor crate's own tests (base, catalog, platform)
     python3 tools/quick.py --program FILE     # the program itself: PONDRA_BIN=FILE for the harness, or an arm of an A/B
     python3 tools/quick.py --small …          # the tests, built in less memory: for a machine of 16 GB
@@ -83,19 +83,20 @@ def free_gb():
 
 
 def built(command, **env):
-    """The program that cargo's `command` makes in the tree."""
+    """The programs that cargo's `command` makes in the tree, each by its crate's name."""
     shutil.copyfile(__file__, WRAPPER)  # (not the tree's: an older worktree has none)
     os.chmod(WRAPPER, 0o755)
     env = {**os.environ, "CARGO_TARGET_DIR": TARGET, "CARGO_INCREMENTAL": "1", "RUSTC_WRAPPER": WRAPPER, **env}
-    began, program = time.monotonic(), None
+    began, programs = time.monotonic(), {}
     p = subprocess.Popen(["cargo", *command, "--message-format=json-render-diagnostics"], cwd=TREE, env=env, stdout=subprocess.PIPE, text=True)
     for line in p.stdout:
         m = json.loads(line) if line.startswith("{") else {}
-        program = m.get("executable") or program
-    if p.wait() != 0 or not program:
+        if m.get("executable"):
+            programs[m["target"]["name"]] = m["executable"]
+    if p.wait() != 0 or not programs:
         sys.exit(p.returncode or "cargo named no program")
-    print(f"built in {time.monotonic() - began:.0f} s: {program}", file=sys.stderr)
-    return program
+    print(f"built in {time.monotonic() - began:.0f} s: {', '.join(programs.values())}", file=sys.stderr)
+    return programs
 
 
 def run(program, where, names, more):
@@ -109,13 +110,25 @@ def run(program, where, names, more):
     return subprocess.run([program, *names, *more], cwd=where, env=env).returncode
 
 
-def floors_changed(worktree):
-    """Whether the worktree changes what a floor is built of, since it left main: the crates it names, or a floor itself."""
+def changed(worktree):
+    """What the root crate is built on (`FLOORS`) that the worktree changes since it left main."""
     try:
         since = git(worktree, "merge-base", "HEAD", "origin/main")
     except subprocess.CalledProcessError:
-        return True  # (a clone that knows no main)
-    return any(p.startswith(FLOORS) for p in git(worktree, "diff", "--name-only", since).splitlines())
+        return list(FLOORS)  # (a clone that knows no main)
+    paths = git(worktree, "diff", "--name-only", since).splitlines()
+    return [f for f in FLOORS if any(p.startswith(f) for p in paths)]
+
+
+def tested(crates, a, theirs):
+    """Builds the tests of `crates` ("": the root crate's) in one call and runs them, each crate's in its folder; stops at one that fails."""
+    of = lambda c: "pondra" + (c and f"-{c}")
+    doors = [] if "" in crates else ["--features", "doors"]  # (a floor as the program has it)
+    tests = built(["test", "--lib", "--no-run", *(x for c in crates for x in ("-p", of(c))), *doors], CARGO_PROFILE_DEV_DEBUG="0", **(SMALL if a.small else {}))
+    for c in crates if a.names or a.all or theirs else []:
+        code = run(tests[of(c).replace("-", "_")], os.path.join(TREE, c), a.names, theirs)
+        if code:
+            sys.exit(code)
 
 
 def main():
@@ -139,14 +152,15 @@ def main():
         if free_gb() < MOST_GB:
             print(f"only {free_gb():.1f} GB of memory is free: the build may take {MOST_GB}, and the kernel stops what is too much (--small takes less)", file=sys.stderr)
         if a.program:
-            return shutil.copy(built(["build", "--release", "-p", "pondra", "--bin", "pondra", "--config", UNITS]), a.program)
-        floors = [c.rstrip("/") for c in FLOORS if c.endswith("/")] if a.all and not a.crate and floors_changed(worktree) else []
-        for of in [*floors, a.crate]:
-            crate = [f"pondra-{of}", "--features", "doors"] if of else ["pondra"]  # (a floor as the program has it)
-            tests = built(["test", "--lib", "--no-run", "-p", *crate], CARGO_PROFILE_DEV_DEBUG="0", **(SMALL if a.small else {}))
-            code = run(tests, os.path.join(TREE, of or ""), a.names, theirs) if a.names or a.all or theirs else 0
-            if code:
-                sys.exit(code)
+            return shutil.copy(built(["build", "--release", "-p", "pondra", "--bin", "pondra", "--config", UNITS])["pondra"], a.program)
+        if a.crate or not a.all:
+            return tested([a.crate or ""], a, theirs)
+        # (in one call with the root crate: alone, Cargo gives a floor's dependencies other features and builds them all again. So it
+        # does for the platform's tests beside any crate's: only where that floor changed)
+        floors = changed(worktree)
+        tested([*(["base", "catalog"] if floors else []), ""], a, theirs)
+        if "platform/" in floors:
+            tested(["platform"], a, theirs)
 
 
 if __name__ == "__main__":
