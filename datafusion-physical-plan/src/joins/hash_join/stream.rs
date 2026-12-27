@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Stream implementation for Hash Join
 //!
@@ -33,7 +34,8 @@ use crate::joins::hash_join::shared_bounds::{
     PartitionBounds, PartitionBuildData, SharedBuildAccumulator,
 };
 use crate::joins::utils::{
-    OnceFut, equal_rows_arr, get_final_indices_from_shared_bitmap, matchable_join_keys,
+    OnceFut, equal_rows_arr, get_final_indices_from_shared_bitmap, join_keys,
+    matchable_join_keys,
 };
 use crate::stream::EmptyRecordBatchStream;
 use crate::{
@@ -57,7 +59,6 @@ use datafusion_common::{
 use datafusion_physical_expr::PhysicalExprRef;
 
 use datafusion_common::hash_utils::RandomState;
-use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 use futures::{Stream, StreamExt, ready};
 
 /// Represents build-side of hash join.
@@ -711,7 +712,7 @@ impl HashJoinStream {
             }
             Some(Ok(batch)) => {
                 // Precalculate hash values for fetched batch
-                let keys_values = evaluate_expressions_to_arrays(&self.on_right, &batch)?;
+                let keys_values = join_keys(&self.on_right, &batch)?;
 
                 let valid_keys = if let Map::HashMap(_) =
                     self.build_side.try_as_ready()?.left_data.map()

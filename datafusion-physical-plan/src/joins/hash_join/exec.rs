@@ -42,8 +42,8 @@ use crate::joins::hash_join::stream::{
 };
 use crate::joins::join_hash_map::{JoinHashMapU32, JoinHashMapU64, PackedRows};
 use crate::joins::utils::{
-    OnceAsync, OnceFut, asymmetric_join_output_partitioning, matchable_join_keys,
-    reorder_output_after_swap, swap_join_projection, update_hash,
+    OnceAsync, OnceFut, asymmetric_join_output_partitioning, join_keys,
+    matchable_join_keys, reorder_output_after_swap, swap_join_projection, update_hash,
 };
 use crate::joins::{JoinOn, JoinOnRef, PartitionMode, SharedBitmapBuilder};
 use crate::metrics::{Count, MetricBuilder, MetricCategory};
@@ -2407,7 +2407,7 @@ async fn collect_left_input(
             // Merge all batches into a single batch, so we can directly index into the arrays
             let batch = concat_batches(&schema, batches_iter.clone())?;
 
-            let left_values = evaluate_expressions_to_arrays(&on_left, &batch)?;
+            let left_values = join_keys(&on_left, &batch)?;
 
             (Map::HashMap(hashmap), batch, left_values)
         };

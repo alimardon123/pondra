@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! A wrapper around `hashbrown::HashTable` that allows entries to be tracked by index
 
@@ -21,13 +22,15 @@ use crate::aggregates::group_values::HashValue;
 use crate::aggregates::topk::heap::Comparable;
 use arrow::array::types::{IntervalDayTime, IntervalMonthDayNano};
 use arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, LargeStringArray, PrimitiveArray, StringArray,
-    StringViewArray, builder::PrimitiveBuilder, cast::AsArray, downcast_primitive,
+    Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, LargeStringArray,
+    PrimitiveArray, StringArray, StringViewArray, builder::PrimitiveBuilder,
+    cast::AsArray, downcast_primitive,
 };
 use arrow::datatypes::{DataType, i256};
 use datafusion_common::Result;
 use datafusion_common::exec_datafusion_err;
 use datafusion_common::hash_utils::RandomState;
+use datafusion_common::utils::normalize_float_zero;
 use half::f16;
 use hashbrown::hash_table::HashTable;
 use std::fmt::Debug;
@@ -285,13 +288,21 @@ where
     }
 }
 
+/// Whether two ids are one, as a GROUP BY has it: a NaN is a NaN.
+fn same<T: ArrowNativeTypeOp>(a: &Option<T>, b: &Option<T>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.is_eq(*b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
 impl<VAL: ArrowPrimitiveType> ArrowHashTable for PrimitiveHashTable<VAL>
 where
     Option<<VAL as ArrowPrimitiveType>::Native>: Comparable,
     Option<<VAL as ArrowPrimitiveType>::Native>: HashValue,
 {
     fn set_batch(&mut self, ids: ArrayRef) {
-        self.owned = ids;
+        self.owned = normalize_float_zero(&ids);
     }
 
     fn len(&self) -> usize {
@@ -325,15 +336,8 @@ where
         row_idx: usize,
         replace_idx: usize,
     ) -> (usize, InsertKind) {
-        let ids = self.owned.as_primitive::<VAL>();
-        let id: Option<VAL::Native> = if ids.is_null(row_idx) {
-            None
-        } else {
-            Some(ids.value(row_idx))
-        };
-        // Compute hash and create equality closure for hash table lookup.
-        let hash: u64 = id.hash(&self.rnd);
-        let eq = |mi: &Option<VAL::Native>| id == *mi;
+        let (id, hash) = self.id_and_hash(row_idx);
+        let eq = |mi: &Option<VAL::Native>| same(&id, mi);
 
         // Use entry API to avoid double lookup
         self.map.find_or_insert(hash, id, replace_idx, eq)
@@ -341,13 +345,13 @@ where
 
     fn insert_null(&mut self, row_idx: usize) -> bool {
         let (id, hash) = self.id_and_hash(row_idx);
-        let eq = move |mi: &Option<VAL::Native>| id == *mi;
+        let eq = move |mi: &Option<VAL::Native>| same(&id, mi);
         self.map.insert_null(hash, id, eq)
     }
 
     fn remove_if_null(&mut self, row_idx: usize) -> bool {
         let (id, hash) = self.id_and_hash(row_idx);
-        let eq = move |mi: &Option<VAL::Native>| id == *mi;
+        let eq = move |mi: &Option<VAL::Native>| same(&id, mi);
         self.map.remove_if_null(hash, eq)
     }
 
@@ -626,6 +630,18 @@ mod tests {
         let ids = ht.take_all(vec![0]);
         assert_eq!(ids.data_type(), &dt);
 
+        Ok(())
+    }
+
+    /// A NaN's group is found again, whatever its sign, and either zero's.
+    #[test]
+    fn floats_of_one_value_are_one_group() -> Result<()> {
+        let ids = vec![f64::NAN, -f64::NAN, 0.0, -0.0, f64::NAN];
+        let mut ht = new_hash_table(5, DataType::Float64)?;
+        ht.set_batch(Arc::new(arrow::array::Float64Array::from(ids)));
+        let kinds = (0..5).map(|row| ht.find_or_insert(row, row).1);
+        let new = kinds.map(|k| k == InsertKind::New).collect::<Vec<_>>();
+        assert_eq!(new, [true, false, true, false, false]);
         Ok(())
     }
 

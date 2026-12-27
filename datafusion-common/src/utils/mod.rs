@@ -33,8 +33,8 @@ use arrow::array::{
     cast::AsArray,
 };
 use arrow::array::{
-    ArrowPrimitiveType, BooleanArray, Datum, GenericListArray, Int32Array, Int64Array,
-    MutableArrayData, PrimitiveArray, make_array,
+    ArrowNativeTypeOp, ArrowPrimitiveType, BooleanArray, Datum, GenericListArray,
+    Int32Array, Int64Array, MutableArrayData, PrimitiveArray, make_array,
 };
 use arrow::array::{LargeListViewArray, ListViewArray};
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
@@ -1353,8 +1353,8 @@ fn fsl_values_row_number(list_size: i32, array_len: usize) -> Result<Int32Array>
 /// equals `'NaN'::float8` on one machine and not on another.)
 pub trait FloatAsOne: Copy {
     fn as_one(self) -> Self;
-    /// Whether `as_one` gives other bits.
-    fn is_other(self) -> bool;
+    /// With the zeros alone as one: a NaN keeps its sign and payload.
+    fn zero_as_one(self) -> Self;
 }
 
 macro_rules! float_as_one {
@@ -1362,48 +1362,65 @@ macro_rules! float_as_one {
         $(impl FloatAsOne for $t {
             #[inline]
             fn as_one(self) -> Self {
-                if self.is_nan() {
-                    Self::NAN
-                } else if self.to_bits() << 1 == 0 {
-                    Self::from_bits(0)
-                } else {
-                    self
-                }
+                if self.is_nan() { Self::NAN } else { self.zero_as_one() }
             }
 
             #[inline]
-            fn is_other(self) -> bool {
-                self.as_one().to_bits() != self.to_bits()
+            fn zero_as_one(self) -> Self {
+                match self.to_bits() << 1 == 0 {
+                    true => Self::from_bits(0),
+                    false => self,
+                }
             }
         })+
     };
 }
 float_as_one!(half::f16, f32, f64);
 
-/// The values of a float array as [`FloatAsOne`] has them; any other array as it is.
+/// The floats of `array` as the method of [`FloatAsOne`] has them; any other array as it is.
+///
+/// The common case, where all are as they should be, only reads the values, a run at a
+/// time (which the compiler makes vector code of).
+macro_rules! floats {
+    ($array:expr, $as_one:ident) => {
+        match $array.data_type() {
+            DataType::Float16 => floats_by::<Float16Type>($array, |v| v.$as_one()),
+            DataType::Float32 => floats_by::<Float32Type>($array, |v| v.$as_one()),
+            DataType::Float64 => floats_by::<Float64Type>($array, |v| v.$as_one()),
+            _ => Arc::clone($array),
+        }
+    };
+}
+
+fn floats_by<T: ArrowPrimitiveType>(
+    array: &ArrayRef,
+    one: impl Fn(T::Native) -> T::Native,
+) -> ArrayRef {
+    let floats = array.as_primitive::<T>();
+    let other = |run: &[T::Native]| {
+        // (by the bits)
+        run.iter().fold(false, |other, &v| other | !one(v).is_eq(v))
+    };
+    match floats.values().chunks(256).any(other) {
+        true => Arc::new(floats.unary::<_, T>(one)),
+        false => Arc::clone(array),
+    }
+}
+
+/// The values of a float array as [`FloatAsOne::as_one`] has them.
 ///
 /// Arrow's comparison kernels (`arrow::compute::kernels::cmp::eq` etc.) and
 /// row-encoding (`arrow::row::RowConverter`) go by IEEE 754's totalOrder, which tells
 /// `-0.0` from `+0.0` and one NaN from another. SQL (as PostgreSQL has it) requires them
 /// to compare equal, so callers normalize before invoking those kernels.
-///
-/// The common case, where all are as they should be, only reads the values, a run at a
-/// time (which the compiler makes vector code of).
 pub fn normalize_float_zero(array: &ArrayRef) -> ArrayRef {
-    fn of<T: ArrowPrimitiveType<Native: FloatAsOne>>(array: &ArrayRef) -> ArrayRef {
-        let floats = array.as_primitive::<T>();
-        let run = |run: &[T::Native]| run.iter().fold(false, |o, v| o | v.is_other());
-        match floats.values().chunks(256).any(run) {
-            true => Arc::new(floats.unary::<_, T>(|v| v.as_one())),
-            false => Arc::clone(array),
-        }
-    }
-    match array.data_type() {
-        DataType::Float16 => of::<Float16Type>(array),
-        DataType::Float32 => of::<Float32Type>(array),
-        DataType::Float64 => of::<Float64Type>(array),
-        _ => Arc::clone(array),
-    }
+    floats!(array, as_one)
+}
+
+/// The values of a float array with its zeros as one, for what compares rows that lie in
+/// totalOrder: there a NaN with its sign set is the least of all.
+pub fn zeros_as_one(array: &ArrayRef) -> ArrayRef {
+    floats!(array, zero_as_one)
 }
 
 /// [`normalize_float_zero`] of one value.
@@ -1459,6 +1476,9 @@ mod tests {
             half::f16::NAN.to_bits()
         );
         assert_eq!((-1.5_f64).as_one(), -1.5);
+        let floats = [-0.0, -f64::NAN].map(Some).to_vec();
+        let one = zeros_as_one(&(Arc::new(Float64Array::from(floats)) as ArrayRef));
+        assert_eq!(bits(&one), [0.0, -f64::NAN].map(|v| Some(v.to_bits())));
     }
 
     #[test]

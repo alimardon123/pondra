@@ -49,8 +49,8 @@ use arrow::array::{
 };
 use arrow::array::{
     ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
-    Decimal128Array, FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
+    Decimal128Array, FixedSizeBinaryArray, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
     StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array,
 };
@@ -65,10 +65,10 @@ use datafusion_common::cast::as_boolean_array;
 use datafusion_common::hash_utils::RandomState;
 use datafusion_common::hash_utils::create_hashes;
 use datafusion_common::stats::Precision;
-use datafusion_common::utils::normalize_float_zero;
+use datafusion_common::utils::{normalize_float_zero, zeros_as_one};
 use datafusion_common::{
     DataFusionError, JoinSide, JoinType, NullEquality, Result, SharedResult,
-    internal_datafusion_err, not_impl_err, plan_err,
+    internal_datafusion_err, plan_err,
 };
 use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_physical_expr::expressions::Column;
@@ -2190,6 +2190,18 @@ pub(crate) fn matchable_join_keys(
     }
 }
 
+/// The key columns of a hash join: their floats as one ([`FloatAsOne`]), once for each
+/// batch, so that rows are compared as they were hashed, by the bits.
+///
+/// [`FloatAsOne`]: datafusion_common::utils::FloatAsOne
+pub(super) fn join_keys(
+    on: &[PhysicalExprRef],
+    batch: &RecordBatch,
+) -> Result<Vec<ArrayRef>> {
+    let keys = evaluate_expressions_to_arrays(on, batch)?;
+    Ok(keys.iter().map(normalize_float_zero).collect())
+}
+
 pub(super) fn equal_rows_arr(
     indices_left: &UInt64Array,
     indices_right: &UInt32Array,
@@ -2239,7 +2251,7 @@ pub(super) fn equal_rows_arr(
 
     let sort_options = vec![SortOptions::default(); left_arrays.len()];
     let comparator =
-        JoinKeyComparator::new(left_arrays, right_arrays, &sort_options, null_equality)?;
+        JoinKeyComparator::of(left_arrays, right_arrays, &sort_options, null_equality)?;
 
     let mut left_filtered = Vec::with_capacity(indices_left.len());
     let mut right_filtered = Vec::with_capacity(indices_right.len());
@@ -2367,8 +2379,30 @@ pub struct JoinKeyComparator {
 }
 
 impl JoinKeyComparator {
-    /// Build comparators for each join key column pair.
+    /// Build comparators for each join key column pair of a merge join.
+    ///
+    /// `make_comparator` uses IEEE 754 totalOrder for floats and treats `-0.0` / `+0.0`
+    /// as distinct: they are made one here, so that the keys honor SQL equality. A NaN
+    /// keeps its sign, since the inputs lie in that order, a negative one first, and are
+    /// read in step. (Who joins by floats sorts them by keys with one NaN.)
     pub fn new(
+        left_arrays: &[ArrayRef],
+        right_arrays: &[ArrayRef],
+        sort_options: &[SortOptions],
+        null_equality: NullEquality,
+    ) -> Result<Self> {
+        let of =
+            |arrays: &[ArrayRef]| arrays.iter().map(zeros_as_one).collect::<Vec<_>>();
+        Self::of(
+            &of(left_arrays),
+            &of(right_arrays),
+            sort_options,
+            null_equality,
+        )
+    }
+
+    /// `new` of keys whose floats need nothing done (a hash join's: [`join_keys`]).
+    fn of(
         left_arrays: &[ArrayRef],
         right_arrays: &[ArrayRef],
         sort_options: &[SortOptions],
@@ -2382,16 +2416,7 @@ impl JoinKeyComparator {
             .zip(right_arrays.iter())
             .zip(sort_options.iter())
             .map(|((l, r), opts)| {
-                // `make_comparator` uses IEEE 754 totalOrder for floats and
-                // treats `-0.0` / `+0.0` as distinct. Normalize float arrays
-                // so SMJ / piecewise-merge equi-keys honor SQL equality;
-                // no-op (Arc::clone) for non-floats and for float arrays
-                // that contain no `-0.0`. `normalize_float_zero` preserves
-                // null positions, so the original null masks below remain
-                // valid.
-                let l_norm = normalize_float_zero(l);
-                let r_norm = normalize_float_zero(r);
-                let inner = make_comparator(l_norm.as_ref(), r_norm.as_ref(), *opts)?;
+                let inner = make_comparator(l.as_ref(), r.as_ref(), *opts)?;
                 if null_equality == NullEquality::NullEqualsNothing {
                     let ln = l.logical_nulls().filter(|n| n.null_count() > 0);
                     let rn = r.logical_nulls().filter(|n| n.null_count() > 0);
@@ -2453,7 +2478,9 @@ impl JoinKeyComparator {
     }
 }
 
-/// Get comparison result of two rows of join arrays
+/// Get comparison result of two rows of join arrays, for a single pair of them
+/// (a batch's last row and the next one's first): of all types, and with a
+/// NaN, as [`JoinKeyComparator`] has them.
 pub fn compare_join_arrays(
     left_arrays: &[ArrayRef],
     left: usize,
@@ -2462,88 +2489,9 @@ pub fn compare_join_arrays(
     sort_options: &[SortOptions],
     null_equality: NullEquality,
 ) -> Result<Ordering> {
-    let mut res = Ordering::Equal;
-    for ((left_array, right_array), sort_options) in
-        left_arrays.iter().zip(right_arrays).zip(sort_options)
-    {
-        macro_rules! compare_value {
-            ($T:ty) => {{
-                let left_array = left_array.as_any().downcast_ref::<$T>().unwrap();
-                let right_array = right_array.as_any().downcast_ref::<$T>().unwrap();
-                match (left_array.is_null(left), right_array.is_null(right)) {
-                    (false, false) => {
-                        let left_value = &left_array.value(left);
-                        let right_value = &right_array.value(right);
-                        res = left_value.partial_cmp(right_value).unwrap();
-                        if sort_options.descending {
-                            res = res.reverse();
-                        }
-                    }
-                    (true, false) => {
-                        res = if sort_options.nulls_first {
-                            Ordering::Less
-                        } else {
-                            Ordering::Greater
-                        };
-                    }
-                    (false, true) => {
-                        res = if sort_options.nulls_first {
-                            Ordering::Greater
-                        } else {
-                            Ordering::Less
-                        };
-                    }
-                    _ => {
-                        res = match null_equality {
-                            NullEquality::NullEqualsNothing => Ordering::Less,
-                            NullEquality::NullEqualsNull => Ordering::Equal,
-                        };
-                    }
-                }
-            }};
-        }
-
-        match left_array.data_type() {
-            DataType::Null => {}
-            DataType::Boolean => compare_value!(BooleanArray),
-            DataType::Int8 => compare_value!(Int8Array),
-            DataType::Int16 => compare_value!(Int16Array),
-            DataType::Int32 => compare_value!(Int32Array),
-            DataType::Int64 => compare_value!(Int64Array),
-            DataType::UInt8 => compare_value!(UInt8Array),
-            DataType::UInt16 => compare_value!(UInt16Array),
-            DataType::UInt32 => compare_value!(UInt32Array),
-            DataType::UInt64 => compare_value!(UInt64Array),
-            DataType::Float32 => compare_value!(Float32Array),
-            DataType::Float64 => compare_value!(Float64Array),
-            DataType::Binary => compare_value!(BinaryArray),
-            DataType::BinaryView => compare_value!(BinaryViewArray),
-            DataType::FixedSizeBinary(_) => compare_value!(FixedSizeBinaryArray),
-            DataType::LargeBinary => compare_value!(LargeBinaryArray),
-            DataType::Utf8 => compare_value!(StringArray),
-            DataType::Utf8View => compare_value!(StringViewArray),
-            DataType::LargeUtf8 => compare_value!(LargeStringArray),
-            DataType::Decimal128(..) => compare_value!(Decimal128Array),
-            DataType::Timestamp(time_unit, None) => match time_unit {
-                TimeUnit::Second => compare_value!(TimestampSecondArray),
-                TimeUnit::Millisecond => compare_value!(TimestampMillisecondArray),
-                TimeUnit::Microsecond => compare_value!(TimestampMicrosecondArray),
-                TimeUnit::Nanosecond => compare_value!(TimestampNanosecondArray),
-            },
-            DataType::Date32 => compare_value!(Date32Array),
-            DataType::Date64 => compare_value!(Date64Array),
-            dt => {
-                return not_impl_err!(
-                    "Unsupported data type in sort merge join comparator: {}",
-                    dt
-                );
-            }
-        }
-        if !res.is_eq() {
-            break;
-        }
-    }
-    Ok(res)
+    let keys =
+        JoinKeyComparator::new(left_arrays, right_arrays, sort_options, null_equality)?;
+    Ok(keys.compare(left, right))
 }
 
 #[cfg(test)]
@@ -2563,6 +2511,30 @@ mod tests {
 
     fn assert_u32_values(array: &UInt32Array, expected: &[u32]) {
         assert_eq!(array.values().as_ref(), expected);
+    }
+
+    /// A batch's last row and the next one's first, of a type the merge join's streams meet too (a time with a zone), and
+    /// of floats: the zeros are one, a NaN is one with its like and lies where the sort put it.
+    #[test]
+    fn two_rows_of_join_arrays_compare_as_they_were_sorted() -> Result<()> {
+        let nan = f64::NAN;
+        let floats: ArrayRef = Arc::new(Float64Array::from(vec![-nan, -0.0, 0.0, nan]));
+        let times = TimestampMicrosecondArray::from(vec![1, 2, 2, 3]);
+        let times: ArrayRef = Arc::new(times.with_timezone("UTC"));
+        for (array, equal) in [
+            (floats, [(0, 0), (1, 2), (3, 3)]),
+            (times, [(0, 0), (1, 2), (3, 3)]),
+        ] {
+            let array = [array];
+            for (l, r) in (0..4).flat_map(|l| (0..4).map(move |r| (l, r))) {
+                let options = [SortOptions::default()];
+                let nulls = NullEquality::NullEqualsNothing;
+                let is = compare_join_arrays(&array, l, &array, r, &options, nulls)?;
+                let one = equal.contains(&(l.min(r), l.max(r))) || l == r;
+                assert_eq!(is, if one { Ordering::Equal } else { l.cmp(&r) }, "{l} {r}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

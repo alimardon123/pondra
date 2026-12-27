@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Specialized implementation of `COUNT DISTINCT` for "Native" arrays such as
 //! [`Int64Array`] and [`Float64Array`]
@@ -36,8 +37,8 @@ use datafusion_common::hash_utils::RandomState;
 
 use datafusion_common::ScalarValue;
 use datafusion_common::cast::{as_boolean_array, as_list_array, as_primitive_array};
-use datafusion_common::utils::SingleRowListArrayBuilder;
 use datafusion_common::utils::memory::estimate_memory_size;
+use datafusion_common::utils::{SingleRowListArrayBuilder, normalize_float_zero};
 use datafusion_expr_common::accumulator::Accumulator;
 
 use crate::utils::GenericDistinctBuffer;
@@ -158,7 +159,9 @@ impl<T: ArrowPrimitiveType + Debug> Accumulator for FloatDistinctCountAccumulato
 
     #[inline(never)]
     fn update_batch(&mut self, values: &[ArrayRef]) -> datafusion_common::Result<()> {
-        self.values.update_batch(values)
+        // (the set goes by the bits: both zeros are one value, and so is every NaN)
+        let values = values.iter().map(normalize_float_zero).collect::<Vec<_>>();
+        self.values.update_batch(&values)
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> datafusion_common::Result<()> {

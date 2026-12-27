@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Implementation of `InList` expressions: [`InListExpr`]
 
@@ -31,6 +32,7 @@ use arrow::compute::kernels::boolean::{not, or_kleene};
 use arrow::compute::kernels::cmp::eq as arrow_eq;
 use arrow::datatypes::*;
 
+use datafusion_common::utils::{normalize_float_zero, normalize_float_zero_scalar};
 use datafusion_common::{
     DFSchema, Result, ScalarValue, assert_or_internal_err, exec_err,
 };
@@ -362,13 +364,15 @@ impl PhysicalExpr for InListExpr {
                 // Use Arrow's vectorized eq kernel for types it supports (primitive,
                 // boolean, string, binary, dictionary), falling back to row-by-row
                 // comparator for unsupported types (nested, RunEndEncoded, etc.).
-                let value = value.into_array(num_rows)?;
+                // Floats are compared as `=` compares them (either zero, any NaN).
+                let value = normalize_float_zero(&value.into_array(num_rows)?);
                 let lhs_supports_arrow_eq = supports_arrow_eq(value.data_type());
 
                 // Helper: compare value against a single list expression
                 let compare_one = |expr: &Arc<dyn PhysicalExpr>| -> Result<BooleanArray> {
                     match expr.evaluate(batch)? {
                         ColumnarValue::Array(array) => {
+                            let array = normalize_float_zero(&array);
                             if lhs_supports_arrow_eq
                                 && supports_arrow_eq(array.data_type())
                             {
@@ -388,6 +392,7 @@ impl PhysicalExpr for InListExpr {
                             }
                         }
                         ColumnarValue::Scalar(scalar) => {
+                            let scalar = normalize_float_zero_scalar(scalar);
                             // Check if scalar is null once, before the loop
                             if scalar.is_null() {
                                 // If scalar is null, all comparisons return null

@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! This file implements the symmetric hash join algorithm with range-based
 //! data pruning to join two (potentially infinite) streams.
@@ -43,7 +44,7 @@ use crate::joins::utils::{
     BatchSplitter, BatchTransformer, ColumnIndex, JoinFilter, JoinHashMapType, JoinOn,
     JoinOnRef, NoopBatchTransformer, StatefulStreamResult, apply_join_filter_to_indices,
     build_batch_from_indices, build_join_schema, check_join_is_valid, equal_rows_arr,
-    matchable_join_keys, symmetric_join_output_partitioning, update_hash,
+    join_keys, matchable_join_keys, symmetric_join_output_partitioning, update_hash,
 };
 use crate::projection::{
     JoinData, ProjectionExec, try_pushdown_through_join_with_column_indices,
@@ -81,7 +82,6 @@ use datafusion_physical_expr_common::physical_expr::{PhysicalExprRef, fmt_sql};
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, OrderingRequirements};
 
 use datafusion_common::hash_utils::RandomState;
-use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 use futures::{Stream, StreamExt, ready};
 
 const HASHMAP_SHRINK_SCALE_FACTOR: usize = 4;
@@ -1350,8 +1350,8 @@ fn lookup_join_hashmap(
     hashes_buffer: &mut Vec<u64>,
     deleted_offset: Option<usize>,
 ) -> Result<(UInt64Array, UInt32Array)> {
-    let keys_values = evaluate_expressions_to_arrays(probe_on, probe_batch)?;
-    let build_join_values = evaluate_expressions_to_arrays(build_on, build_batch)?;
+    let keys_values = join_keys(probe_on, probe_batch)?;
+    let build_join_values = join_keys(build_on, build_batch)?;
 
     hashes_buffer.clear();
     hashes_buffer.resize(probe_batch.num_rows(), 0);

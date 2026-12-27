@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Int64Array, ListArray, UInt32Array,
+    new_empty_array,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::compute::{cast, take};
@@ -75,24 +76,43 @@ fn held(t: &DataType) -> bool {
 struct DistinctCounts {
     /// What a list of the state holds
     value: Arc<Field>,
+    /// What `met` holds a value as
+    kept: DataType,
     /// Each value once for its group: the group's number, then the value
     met: Box<dyn GroupValues>,
+    /// All that `met` held, once some of the groups were given out, until more values come
+    laid: Option<Laid>,
     /// How many each group has
     counts: Vec<i64>,
     /// Which of `met` each row of the last batch is
     ids: Vec<usize>,
 }
 
+/// Values that lie group by group, those of the groups not given out yet.
+struct Laid {
+    values: ArrayRef,
+    /// Where in `values` each lies, the first group's first
+    rows: UInt32Array,
+}
+
 impl DistinctCounts {
     fn try_new(value: Arc<Field>) -> Result<Self> {
+        // (views: the texts of all groups may be more than one array of them holds, 2 GB)
+        let kept = match value.data_type() {
+            DataType::Utf8 | DataType::LargeUtf8 => DataType::Utf8View,
+            DataType::Binary | DataType::LargeBinary => DataType::BinaryView,
+            other => other.clone(),
+        };
         let columns = vec![
             Field::new("group", DataType::UInt32, false),
-            Field::new("value", value.data_type().clone(), false),
+            Field::new("value", kept.clone(), false),
         ];
         let met = new_group_values(Arc::new(Schema::new(columns)), &GroupOrdering::None)?;
         Ok(Self {
             value,
+            kept,
             met,
+            laid: None,
             counts: vec![],
             ids: vec![],
         })
@@ -102,6 +122,13 @@ impl DistinctCounts {
     fn add(&mut self, values: ArrayRef, groups: UInt32Array) -> Result<()> {
         if values.is_empty() {
             return Ok(());
+        }
+        if let Some(laid) = self.laid.take() {
+            let of = self.counts.iter().enumerate();
+            let of = of.flat_map(|(g, &n)| std::iter::repeat_n(g as u32, n as usize));
+            let of = UInt32Array::from_iter_values(of);
+            self.counts.fill(0); // (counted again as they come in)
+            self.add(take(&laid.values, &laid.rows, None)?, of)?;
         }
         let before = self.met.len();
         let of = groups.values().clone();
@@ -135,9 +162,9 @@ impl DistinctCounts {
         filter: Option<&BooleanArray>,
     ) -> Result<(ArrayRef, UInt32Array)> {
         // (a dictionary's keys tell its values apart in one batch only)
-        let values = match values.data_type() == self.value.data_type() {
+        let values = match values.data_type() == &self.kept {
             true => Arc::clone(values),
-            false => cast(values, self.value.data_type())?,
+            false => cast(values, &self.kept)?,
         };
         let nulls = values.logical_nulls().filter(|n| n.null_count() > 0);
         if nulls.is_none() && filter.is_none() {
@@ -157,50 +184,79 @@ impl DistinctCounts {
 
     /// The counts of the groups given out, and with `values` those too, the groups' one after another. The groups that stay
     /// are numbered from 0 again.
+    ///
+    /// Rows that come in their groups' order have their groups given out a batch at a time, thousands of times over: what stays
+    /// is laid out once, and looked up again only when more rows come.
     fn out(
         &mut self,
         emit: EmitTo,
         values: bool,
     ) -> Result<(Vec<i64>, Option<ArrayRef>)> {
-        let counts = emit.take_needed(&mut self.counts);
-        if self.met.is_empty() || (self.counts.is_empty() && !values) {
+        let all = match emit {
+            EmitTo::All => true,
+            EmitTo::First(groups) => groups >= self.counts.len(),
+        };
+        let laid = match self.laid.take() {
+            Some(laid) => Some(laid),
+            None if all && !values => None,
+            None => Some(self.laid_out()?),
+        };
+        if all {
             self.met.clear_shrink(0);
+        }
+        let counts = emit.take_needed(&mut self.counts);
+        let Some(Laid { values: met, rows }) = laid else {
             return Ok((counts, None));
+        };
+        let given = counts.iter().sum::<i64>() as usize;
+        let mut out = None;
+        if values {
+            let values = take(&met, &rows.slice(0, given), None)?;
+            // (a part of the views holds the texts of all)
+            out = Some(match values.data_type() {
+                DataType::Utf8View if given < met.len() => {
+                    Arc::new(values.as_string_view().gc()) as ArrayRef
+                }
+                DataType::BinaryView if given < met.len() => {
+                    Arc::new(values.as_binary_view().gc())
+                }
+                _ => values,
+            });
+        }
+        self.laid = (!all).then(|| Laid {
+            values: met,
+            rows: rows.slice(given, rows.len() - given),
+        });
+        Ok((counts, out))
+    }
+
+    /// The values `met` held, which holds none then.
+    fn laid_out(&mut self) -> Result<Laid> {
+        if self.met.is_empty() {
+            let (values, rows) = (
+                new_empty_array(&self.kept),
+                UInt32Array::from_iter_values([]),
+            );
+            return Ok(Laid { values, rows });
         }
         let met = self.met.emit(EmitTo::All)?;
         self.met.clear_shrink(0); // (a table given out still finds what it held)
-        let groups = met[0].as_primitive::<UInt32Type>().values();
-        let given = counts.len();
-        if !self.counts.is_empty() {
-            let (mut rows, mut of) = (vec![], vec![]);
-            for (row, &group) in groups.iter().enumerate() {
-                if group as usize >= given {
-                    rows.push(row as u32);
-                    of.push(group - given as u32);
-                }
-            }
-            self.counts.fill(0); // (counted again as they come in)
-            self.add(take(&met[1], &UInt32Array::from(rows), None)?, of.into())?;
-        }
-        if !values {
-            return Ok((counts, None));
-        }
         // (where the next value of each group goes)
-        let mut next = Vec::with_capacity(given);
+        let mut next = Vec::with_capacity(self.counts.len());
         let mut all = 0;
-        for &count in &counts {
+        for &count in &self.counts {
             next.push(all);
             all += count as usize;
         }
         let mut rows = vec![0_u32; all];
+        let groups = met[0].as_primitive::<UInt32Type>().values();
         for (row, &group) in groups.iter().enumerate() {
-            if let Some(next) = next.get_mut(group as usize) {
-                rows[*next] = row as u32;
-                *next += 1;
-            }
+            let next = &mut next[group as usize];
+            rows[*next] = row as u32;
+            *next += 1;
         }
-        let values = take(&met[1], &UInt32Array::from(rows), None)?;
-        Ok((counts, Some(values)))
+        let (values, rows) = (Arc::clone(&met[1]), UInt32Array::from(rows));
+        Ok(Laid { values, rows })
     }
 
     /// A list a group (or a row): `counts` tells how many of `values` each has.
@@ -215,6 +271,10 @@ impl DistinctCounts {
                 values.len()
             )
         })?;
+        let values = match values.data_type() == self.value.data_type() {
+            true => values,
+            false => cast(&values, self.value.data_type())?,
+        };
         let ends = OffsetBuffer::from_lengths(counts);
         let lists = ListArray::try_new(Arc::clone(&self.value), ends, values, None)?;
         Ok(vec![Arc::new(lists)])
@@ -259,8 +319,7 @@ impl GroupsAccumulator for DistinctCounts {
 
     fn state(&mut self, emit: EmitTo) -> Result<Vec<ArrayRef>> {
         let (counts, values) = self.out(emit, true)?;
-        let none = || arrow::array::new_empty_array(self.value.data_type());
-        let values = values.unwrap_or_else(none);
+        let values = values.unwrap_or_else(|| new_empty_array(&self.kept));
         self.lists(counts.iter().map(|&count| count as usize), values)
     }
 
@@ -278,7 +337,11 @@ impl GroupsAccumulator for DistinctCounts {
     }
 
     fn size(&self) -> usize {
+        let laid = self.laid.as_ref().map_or(0, |laid| {
+            laid.values.get_array_memory_size() + laid.rows.get_array_memory_size()
+        });
         size_of_val(self)
+            + laid
             + self.met.size()
             + self.counts.capacity() * size_of::<i64>()
             + self.ids.capacity() * size_of::<usize>()
@@ -383,7 +446,13 @@ mod tests {
             let state = first.state(EmitTo::All)?;
             let of = (done..done + state[0].len()).collect::<Vec<_>>();
             last.merge_batch(&state, &of, done + 30)?;
-            for emit in [EmitTo::First(11), EmitTo::First(100), EmitTo::All] {
+            for groups in [11, 1, 0, 98] {
+                let given = last.evaluate(EmitTo::First(groups))?;
+                counts.extend_from_slice(
+                    given.as_primitive::<arrow::datatypes::Int64Type>().values(),
+                );
+            }
+            for emit in [EmitTo::First(3), EmitTo::All] {
                 let given = last.evaluate(emit)?;
                 counts.extend_from_slice(
                     given.as_primitive::<arrow::datatypes::Int64Type>().values(),
