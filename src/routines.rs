@@ -69,12 +69,29 @@ pub fn grouped(mut r: Routine) -> Routine {
     if let Ok(std::borrow::Cow::Owned(read)) = crate::passes::get().text(&r.body) {
         r.body = read;
     }
+    if let Some(read) = hooked(&r.body) {
+        r.body = read;
+    }
     if is_query(&r.body) {
         r.body = crate::grouping::text(&r.body).into_owned();
     } else {
         r.body = crate::grouping::expression(&r.body).into_owned();
     }
     r
+}
+
+/// A body in quotes that generic refuses, as the front's hooks read it: `a ** 2` (`^` as the text passes write it) is
+/// `power(a, 2)`, and `BETWEEN SYMMETRIC` is read. None where generic reads it, or nothing does.
+fn hooked(body: &str) -> Option<String> {
+    let query = is_query(body);
+    let sql = if query { body.to_string() } else { format!("SELECT ({body})") };
+    if crate::parsed::once(&sql).is_ok() {
+        return None;
+    }
+    let read = crate::dialect::parse(&sql).0.ok()?;
+    let [one] = &read[..] else { return None };
+    let text = crate::text::print(one);
+    if query { Some(text) } else { text.strip_prefix("SELECT (").and_then(|s| s.strip_suffix(')')).map(str::to_string) }
 }
 
 /// The statements sqlparser doesn't read as Pondra means them: `CREATE [OR REPLACE] FUNCTION`

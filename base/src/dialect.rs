@@ -488,20 +488,67 @@ pub(crate) fn names_only(t: &[&Token]) -> bool {
 /// as IS NULL and IS NOT NULL.
 pub fn null_tests(t: &[&Token]) -> Vec<usize> { (1..t.len()).filter(|&i| tests_null(t, i)).collect() }
 
-/// Whether the token at `i` is ISNULL or NOTNULL after what ends a value: neither a name (`AS isnull`, `t.isnull`, `SELECT isnull`)
-/// nor a function's (`isnull(a, b)`).
+/// Whether the token at `i` is ISNULL or NOTNULL after what ends a value: neither a name (`AS isnull`, `t.isnull`, `SELECT isnull`),
+/// an alias of a FROM's (`FROM t isnull`, `JOIN (SELECT …) isnull`), nor a function's (`isnull(a, b)`). They are names Postgres
+/// keeps for itself, and taken here where nothing else reads them.
 fn tests_null(t: &[&Token], i: usize) -> bool {
-    const BEGINS: [Keyword; 29] = [
+    const BEGINS: [Keyword; 47] = [
         Keyword::SELECT, Keyword::DISTINCT, Keyword::ALL, Keyword::WHERE, Keyword::AND, Keyword::OR, Keyword::NOT, Keyword::AS, Keyword::BY, Keyword::ON, Keyword::HAVING, Keyword::QUALIFY, Keyword::WHEN, Keyword::THEN,
-        Keyword::ELSE, Keyword::CASE, Keyword::IN, Keyword::IS, Keyword::LIKE, Keyword::BETWEEN, Keyword::SET, Keyword::RETURNING, Keyword::FROM, Keyword::JOIN, Keyword::USING, Keyword::COLUMN, Keyword::ADD, Keyword::RENAME,
-        Keyword::TO,
+        Keyword::ELSE, Keyword::CASE, Keyword::IN, Keyword::IS, Keyword::LIKE, Keyword::ILIKE, Keyword::BETWEEN, Keyword::SET, Keyword::RETURNING, Keyword::FROM, Keyword::JOIN, Keyword::USING, Keyword::COLUMN, Keyword::ADD,
+        Keyword::RENAME, Keyword::TO, Keyword::INTO, Keyword::UPDATE, Keyword::TABLE, Keyword::EXISTS, Keyword::DROP, Keyword::ALTER, Keyword::TRUNCATE, Keyword::WITH, Keyword::RECURSIVE, Keyword::WINDOW, Keyword::FOR,
+        Keyword::LATERAL, Keyword::ONLY, Keyword::LIMIT, Keyword::OFFSET, Keyword::ESCAPE, Keyword::DESCRIBE,
     ];
     let named = matches!(t[i], Token::Word(w) if w.quote_style.is_none() && (w.keyword == Keyword::NOTNULL || w.value.eq_ignore_ascii_case("isnull")));
-    let ends = |t: &Token| match t {
-        Token::Word(w) => w.quote_style.is_some() || !BEGINS.contains(&w.keyword),
-        t => matches!(t, Token::RParen | Token::RBracket | Token::Number(..) | Token::SingleQuotedString(_) | Token::Placeholder(_)),
+    if !named || matches!(t.get(i + 1), Some(Token::LParen | Token::Period)) {
+        return false;
+    }
+    let before = |at: usize| at.checked_sub(1).map_or(Keyword::NoKeyword, |b| word(t, b));
+    let ends = match t[i - 1] {
+        Token::Word(w) if w.quote_style.is_some() => true,
+        // (a thing's kind is a column's name too, `WHERE key ISNULL`, but after the word that makes or drops one)
+        Token::Word(w) if matches!(w.keyword, Keyword::VIEW | Keyword::INDEX | Keyword::SCHEMA | Keyword::SEQUENCE | Keyword::FUNCTION | Keyword::MACRO) => {
+            !matches!(before(i - 1), Keyword::CREATE | Keyword::DROP | Keyword::ALTER | Keyword::REPLACE | Keyword::MATERIALIZED | Keyword::TEMPORARY | Keyword::TEMP | Keyword::UNIQUE)
+        }
+        Token::Word(w) if w.keyword == Keyword::EXCLUDE => i < 2 || *t[i - 2] != Token::Mul,
+        Token::Word(w) => !BEGINS.contains(&w.keyword),
+        Token::Number(..) => before(i - 1) != Keyword::TOP,
+        Token::RParen | Token::RBracket | Token::RBrace | Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::HexStringLiteral(_) | Token::NationalStringLiteral(_) | Token::DollarQuotedString(_) | Token::Placeholder(_) => true,
+        _ => false,
     };
-    named && ends(t[i - 1]) && !matches!(t.get(i + 1), Some(Token::LParen | Token::Period))
+    ends && !aliased(t, i)
+}
+
+/// Whether the name at `i` stands after an item of a FROM's list, or after DISTINCT ON's brackets: an alias, or a column.
+fn aliased(t: &[&Token], i: usize) -> bool {
+    let mut at = i - 1; // (where what stands before it begins: a name, a call, a query in brackets)
+    if *t[at] == Token::RParen {
+        let mut depth = 0usize;
+        loop {
+            match t[at] {
+                Token::RParen => depth += 1,
+                Token::LParen => depth -= 1,
+                _ => {}
+            }
+            match (depth, at) {
+                (0, _) => break,
+                (_, 0) => return false,
+                _ => at -= 1,
+            }
+        }
+        match at.checked_sub(1).map(|b| t[b]) {
+            Some(Token::Word(w)) if w.keyword == Keyword::ON => return at > 1 && word(t, at - 2) == Keyword::DISTINCT,
+            Some(Token::Word(w)) if !matches!(w.keyword, Keyword::FROM | Keyword::JOIN | Keyword::LATERAL) => at -= 1,
+            _ => {}
+        }
+    }
+    while at > 1 && *t[at - 1] == Token::Period {
+        at -= 2;
+    }
+    match at.checked_sub(1).map_or(Keyword::NoKeyword, |b| word(t, b)) {
+        Keyword::FROM => at < 2 || word(t, at - 2) != Keyword::DISTINCT, // (`a IS DISTINCT FROM b ISNULL`)
+        Keyword::JOIN | Keyword::LATERAL | Keyword::INTO | Keyword::UPDATE => true,
+        _ => false,
+    }
 }
 
 /// A text's tokens without its ONLYs before a table: for a text read with no hook (`parsed::query`, a session's own dialect).

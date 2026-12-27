@@ -156,6 +156,21 @@ SELECT dwo_k(1)
 ----
 1017
 
+# (and read by the front's hooks: `^` was an XOR in one, a power in every statement)
+statement ok
+CREATE FUNCTION dwo_p(a INT) RETURNS DOUBLE LANGUAGE sql AS 'SELECT a ^ 2 + 1'
+
+statement ok
+CREATE FUNCTION dwo_q(a INT) RETURNS DOUBLE LANGUAGE sql AS 'sqrt(a ^ 4)'
+
+statement ok
+CREATE FUNCTION dwo_b(a INT) RETURNS BOOLEAN LANGUAGE sql AS 'SELECT a BETWEEN SYMMETRIC 3 AND 1'
+
+query RRTT
+SELECT dwo_p(3), dwo_q(3), dwo_b(2), dwo_b(4)
+----
+10 9 true false
+
 statement ok
 CREATE FUNCTION dwo_r() RETURNS TABLE (id INT, none BOOLEAN) LANGUAGE sql AS 'SELECT id, n ISNULL FROM dwo WHERE k NOTNULL'
 
@@ -275,3 +290,57 @@ query II
 SELECT (SELECT a FROM dwo_s.dwo_i), (SELECT a FROM dwo_s.dwo_j)
 ----
 2 1
+
+# (a type's USING, a new default and an expectation are asked as a CHECK is)
+statement error 42809 FILTER specified, but abs is not an aggregate function
+ALTER TABLE dwo_vk ALTER COLUMN a TYPE BIGINT USING abs(a) FILTER (WHERE false)
+
+statement error 42809 OVER specified, but abs is not a window function
+ALTER TABLE dwo_vk ALTER COLUMN a SET DEFAULT abs(3) OVER ()
+
+statement error 42809 DISTINCT specified, but abs is not an aggregate function
+ALTER TABLE dwo_vk ADD CONSTRAINT dwo_x EXPECT (abs(DISTINCT a) > 0)
+
+statement error 42809 FILTER specified, but abs is not an aggregate function
+CREATE TABLE dwo_w (a INT, CONSTRAINT p EXPECT (abs(a) FILTER (WHERE false) > 0))
+
+# (isnull and notnull are names where they stand as one: a column, a table, an alias)
+statement ok
+CREATE TABLE notnull (k INT, isnull INT)
+
+statement ok
+INSERT INTO notnull VALUES (1, 5), (1, 6), (2, NULL)
+
+query II
+SELECT DISTINCT ON (k) isnull, k FROM notnull ORDER BY k, isnull
+----
+5 1
+NULL 2
+
+query I
+SELECT * EXCLUDE isnull FROM notnull ORDER BY k
+----
+1
+1
+2
+
+query I
+SELECT isnull.k FROM notnull isnull JOIN notnull b ON isnull.k = b.k AND b.isnull ISNULL
+----
+2
+
+query I
+WITH isnull AS (SELECT 1 AS a) SELECT a FROM (SELECT a FROM isnull) notnull
+----
+1
+
+query TTTT
+SELECT (1 + 1) ISNULL, 'a' NOTNULL, E'x' ISNULL, (SELECT max(k) FROM notnull) NOTNULL
+----
+false true false true
+
+statement ok
+ALTER TABLE notnull DROP COLUMN IF EXISTS isnull
+
+statement ok
+DROP TABLE notnull
