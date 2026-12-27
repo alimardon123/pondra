@@ -1,4 +1,6 @@
 /* The start page (content/docs/index.mdx and components/home/): the site's colours and corners, on a page of its own width. */
+body:has(.home) { background: var(--site-page); }
+:root[data-theme='light'] .home { --site-frame: color-mix(in srgb, var(--sl-color-black) 55%, var(--site-page)); }
 body:has(.home) .page > .header { position: absolute; background: none; }
 @media (min-width: 50rem) { body:has(.home) .page > .header { padding-inline: max(clamp(1.25rem, 4vw, 3rem), (100vw - 83rem) / 2 + 3rem); } }
 body:has(.home) .page > .header :is(.social-icons a, starlight-theme-select select, starlight-theme-select svg) { color: var(--sl-color-white); }
@@ -116,7 +118,7 @@ home-switch .tabs button:focus-visible, .home a:focus-visible { outline: 2px sol
 .home .ways .tabs button span { font-size: 0.875rem; line-height: 1.4; color: var(--sl-color-gray-3); }
 .home .ways .tabs button[aria-selected='true'] { background: var(--sl-color-black); }
 .home .ways .tabs button[aria-selected='true'] b { color: var(--sl-color-accent-high); }
-.home .ways .panes { display: flex; flex-direction: column; }
+.home .ways .panes { background: var(--sl-color-black); display: flex; flex-direction: column; }
 .home .ways .pane { flex: 1; min-height: 20rem; padding-block: 0.5rem; }
 .home .ways .answer { background: var(--site-answer); padding-top: 1rem; font-size: 0.8125rem; color: var(--sl-color-gray-3); }
 .home .ways .answer > p { padding-inline: 1.5rem; }
