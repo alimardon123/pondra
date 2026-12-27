@@ -103,11 +103,9 @@ pub(crate) fn read(w: &mut crate::words::Words) -> anyhow::Result<Stmt> {
         };
         let name = w.name()?;
         let mut renamed = w.clone();
-        if renamed.is("rename") && renamed.is("to") {
-            if let Ok(to) = renamed.name() {
-                if renamed.done().is_ok() {
-                    return Ok(Stmt::Ddl(vec![Ddl::Sequence(Change::Alter { name, declared: vec![], restart: None, rename: Some(to), if_exists })]));
-                }
+        if let Ok(to) = crate::core_statements::renamed_to(&mut renamed, &name) {
+            if renamed.done().is_ok() {
+                return Ok(Stmt::Ddl(vec![Ddl::Sequence(Change::Alter { name, declared: vec![], restart: None, rename: Some(to), if_exists })]));
             }
         }
         let mut owned = w.clone();
@@ -125,7 +123,7 @@ pub(crate) fn read(w: &mut crate::words::Words) -> anyhow::Result<Stmt> {
         }
         return Ok(match crate::rules::create::options_in(w.rest_upper(), true) {
             Ok((declared, None)) if declared.is_empty() => {
-                Stmt::Invalid(format!("ALTER SEQUENCE {name}: what to change (RESTART [WITH n], INCREMENT BY n, MINVALUE n, MAXVALUE n, START WITH n, CACHE n, [NO] CYCLE, AS type, RENAME TO name)"))
+                Stmt::Invalid(format!("ALTER SEQUENCE {name}: what to change (RESTART [WITH n], INCREMENT BY n, MINVALUE n, MAXVALUE n, START WITH n, CACHE n, [NO] CYCLE, AS type, RENAME TO name, SET SCHEMA name)"))
             }
             Ok((declared, restart)) => Stmt::Ddl(vec![Ddl::Sequence(Change::Alter { name, declared, restart, rename: None, if_exists })]),
             Err(e) => invalid(e),
@@ -209,10 +207,14 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             };
             if let Some(to) = rename {
                 ensure!(s.owned.is_none(), crate::codes::coded("42809", format!("sequence {name} numbers {}: it is named with its table", s.owned.unwrap_or_default())));
+                let said = to;
+                let (_, to) = crate::ddl::rename_names(lake, &name, &said).await?; // (a bare name stays in the sequence's schema, as a table's does)
+                if crate::ddl::in_place(&name, &said, &to) {
+                    return Ok(j!({"sequence": name, "renamed": to}));
+                }
                 if let Some((t, c)) = used_by(lake, &name).await? {
                     bail!(crate::codes::coded("2BP01", format!("cannot rename sequence {name}: {t}.{c} takes its DEFAULT from it by name")));
                 }
-                let (_, to) = crate::ddl::rename_names(lake, &name, &to).await?; // (a bare name stays in the sequence's schema, as a table's does)
                 ensure!(!relation(lake, &to).await? && lake.cat.get::<Sequence>(&key(&to)).await?.is_none(), "relation \"{to}\" already exists");
                 renamed(lake, &name, &to, vec![]).await?;
                 return Ok(j!({"sequence": name, "renamed": to}));

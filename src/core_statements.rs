@@ -57,11 +57,110 @@ static REFUSED: &[Refused] = &[
     refused(&["CREATE", "TEMPORARY", "EXTERNAL", "TABLE"], TEMP_EXTERNAL),
     refused(&["CREATE", "OR", "REPLACE", "TEMP", "EXTERNAL", "TABLE"], TEMP_EXTERNAL),
     refused(&["CREATE", "OR", "REPLACE", "TEMPORARY", "EXTERNAL", "TABLE"], TEMP_EXTERNAL),
+    // (what Postgres makes and Pondra hasn't; a `DROP … IF EXISTS` of one finds none: `built_in_already.rs`)
+    refused(&["CREATE", "TRIGGER"], TRIGGERS),
+    refused(&["CREATE", "OR", "REPLACE", "TRIGGER"], TRIGGERS),
+    refused(&["CREATE", "CONSTRAINT", "TRIGGER"], TRIGGERS),
+    refused(&["ALTER", "TRIGGER"], TRIGGERS),
+    refused(&["DROP", "TRIGGER"], TRIGGERS),
+    refused(&["CREATE", "EVENT", "TRIGGER"], EVENT_TRIGGERS),
+    refused(&["ALTER", "EVENT", "TRIGGER"], EVENT_TRIGGERS),
+    refused(&["DROP", "EVENT", "TRIGGER"], EVENT_TRIGGERS),
+    refused(&["CREATE", "RULE"], RULES),
+    refused(&["CREATE", "OR", "REPLACE", "RULE"], RULES),
+    refused(&["ALTER", "RULE"], RULES),
+    refused(&["DROP", "RULE"], RULES),
+    refused(&["CREATE", "DOMAIN"], DOMAINS),
+    refused(&["ALTER", "DOMAIN"], DOMAINS),
+    refused(&["DROP", "DOMAIN"], DOMAINS),
+    refused(&["CREATE", "AGGREGATE"], AGGREGATES),
+    refused(&["CREATE", "OR", "REPLACE", "AGGREGATE"], AGGREGATES),
+    refused(&["ALTER", "AGGREGATE"], AGGREGATES),
+    refused(&["DROP", "AGGREGATE"], AGGREGATES),
+    refused(&["CREATE", "OPERATOR"], OPERATORS),
+    refused(&["ALTER", "OPERATOR"], OPERATORS),
+    refused(&["DROP", "OPERATOR"], OPERATORS),
+    refused(&["CREATE", "CAST"], OPERATORS),
+    refused(&["DROP", "CAST"], OPERATORS),
+    refused(&["CREATE", "COLLATION"], COLLATIONS),
+    refused(&["ALTER", "COLLATION"], COLLATIONS),
+    refused(&["DROP", "COLLATION"], COLLATIONS),
+    refused(&["CREATE", "CONVERSION"], COLLATIONS),
+    refused(&["CREATE", "LANGUAGE"], LANGUAGES),
+    refused(&["CREATE", "OR", "REPLACE", "LANGUAGE"], LANGUAGES),
+    refused(&["CREATE", "TRUSTED", "LANGUAGE"], LANGUAGES),
+    refused(&["CREATE", "PROCEDURAL", "LANGUAGE"], LANGUAGES),
+    refused(&["DROP", "LANGUAGE"], LANGUAGES),
+    refused(&["CREATE", "STATISTICS"], STATISTICS),
+    refused(&["ALTER", "STATISTICS"], STATISTICS),
+    refused(&["DROP", "STATISTICS"], STATISTICS),
+    refused(&["CREATE", "TABLESPACE"], TABLESPACES),
+    refused(&["ALTER", "TABLESPACE"], TABLESPACES),
+    refused(&["DROP", "TABLESPACE"], TABLESPACES),
+    refused(&["CREATE", "PUBLICATION"], REPLICATION),
+    refused(&["ALTER", "PUBLICATION"], REPLICATION),
+    refused(&["DROP", "PUBLICATION"], REPLICATION),
+    refused(&["CREATE", "SUBSCRIPTION"], REPLICATION),
+    refused(&["ALTER", "SUBSCRIPTION"], REPLICATION),
+    refused(&["DROP", "SUBSCRIPTION"], REPLICATION),
+    refused(&["CREATE", "FOREIGN", "TABLE"], FOREIGN),
+    refused(&["CREATE", "FOREIGN", "DATA", "WRAPPER"], FOREIGN),
+    refused(&["CREATE", "SERVER"], FOREIGN),
+    refused(&["ALTER", "SERVER"], FOREIGN),
+    refused(&["DROP", "SERVER"], FOREIGN),
+    refused(&["DROP", "FOREIGN", "TABLE"], FOREIGN),
+    refused(&["IMPORT", "FOREIGN", "SCHEMA"], FOREIGN),
+    refused(&["CREATE", "TEXT", "SEARCH"], TEXT_SEARCH),
+    refused(&["ALTER", "TEXT", "SEARCH"], TEXT_SEARCH),
+    refused(&["DROP", "TEXT", "SEARCH"], TEXT_SEARCH),
+    refused(&["ALTER", "SYSTEM"], SYSTEM),
+    refused(&["REASSIGN", "OWNED"], OWNED),
+    refused(&["DROP", "OWNED"], OWNED),
+    refused(&["SECURITY", "LABEL"], LABELS),
+    refused(&["CLUSTER"], CLUSTERS),
+    refused(&["ALTER", "TABLE", "*", "ATTACH"], PARTITIONS),
+    refused(&["ALTER", "TABLE", "ONLY", "*", "ATTACH"], PARTITIONS),
+    refused(&["ALTER", "TABLE", "*", "DETACH", "PARTITION"], PARTITIONS),
+    refused(&["ALTER", "TABLE", "*", "INHERIT"], PARTITIONS),
+    refused(&["ALTER", "TABLE", "ONLY", "*", "INHERIT"], PARTITIONS),
+    refused(&["ALTER", "TABLE", "*", "NO", "INHERIT"], PARTITIONS),
+    refused(&["CREATE", "TABLE", "*", "PARTITION", "OF"], PARTITIONS),
+    refused(&["CREATE", "TABLE", "IF", "NOT", "EXISTS", "*", "PARTITION", "OF"], PARTITIONS),
+    refused(&["CREATE", "RECURSIVE", "VIEW"], RECURSIVE_VIEWS),
+    refused(&["CREATE", "OR", "REPLACE", "RECURSIVE", "VIEW"], RECURSIVE_VIEWS),
+    refused(&["ALTER", "VIEW", "*", "RENAME", "COLUMN"], VIEW_COLUMNS),
+    refused(&["ALTER", "MATERIALIZED", "VIEW", "*", "RENAME", "COLUMN"], VIEW_COLUMNS),
+    refused(&["ALTER", "SCHEMA", "*", "RENAME"], SCHEMA_NAMES),
+    refused(&["ALTER", "FUNCTION"], ROUTINES),
+    refused(&["ALTER", "PROCEDURE"], ROUTINES),
+    refused(&["ALTER", "ROUTINE"], ROUTINES),
 ];
 
 const PORTABLE: &str = "EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows";
 const TEMP_SEQUENCE: &str = "{} isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)";
 const TEMP_EXTERNAL: &str = "{}: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))";
+const TRIGGERS: &str = "{}: Pondra has no triggers: use CREATE MATERIALIZED VIEW to keep what follows from a table's rows, a DEFAULT for a value each new row takes, or CREATE TASK … SCHEDULE to act on new rows";
+const EVENT_TRIGGERS: &str = "{}: Pondra has no triggers: use SELECT * FROM pondra.audit to read who changed what";
+const RULES: &str = "{}: Pondra has no rewrite rules: use CREATE VIEW, or CREATE TASK … SCHEDULE to act on new rows";
+const DOMAINS: &str = "{}: Pondra has no domains: use the domain's type and its CHECK on each column, or CREATE TYPE … AS ENUM for a list of values";
+const AGGREGATES: &str = "{}: use CREATE FUNCTION for one of a list, and call it on array_agg(x)";
+const OPERATORS: &str = "{}: Pondra has no operators or casts of your own: use CREATE FUNCTION, and call it";
+const COLLATIONS: &str = "{}: text is compared by its bytes, as COLLATE \"C\" is: use lower(x) to compare without regard to letter case";
+const LANGUAGES: &str = "{}: a function's body is written in SQL or Python: use LANGUAGE sql or LANGUAGE python";
+const STATISTICS: &str = "{}: statistics are kept with every write: leave the statement out";
+const TABLESPACES: &str = "{}: Pondra has no tablespaces: use CREATE DATABASE … LOCATION to keep a database somewhere else";
+const REPLICATION: &str = "{}: Pondra doesn't speak Postgres's replication: use GET /watch/{table} to read a table's rows as they commit";
+const FOREIGN: &str = "{}: use ATTACH … (TYPE iceberg) for another catalog's tables, or CREATE EXTERNAL TABLE for files";
+const TEXT_SEARCH: &str = "{}: text search is written as functions here: use contains(x, 'word'), x ILIKE '%word%' or regexp_matches(x, 'pattern')";
+const SYSTEM: &str = "{}: use SET name = value for a session, and the PONDRA_… environment variables for a node";
+const OWNED: &str = "{}: Pondra keeps no owners: use DROP ROLE, which takes a role's grants along";
+const LABELS: &str = "{}: use COMMENT ON, or ALTER … SET TAG name = 'value', to say something of an object";
+const CLUSTERS: &str = "{}: use CLUSTER BY (columns) in CREATE TABLE or ALTER TABLE, which keeps a table's files in that order as they are written";
+const PARTITIONS: &str = "{}: a table's partitions are files of its own: use PARTITION BY (columns) in CREATE TABLE, and one table for all the rows";
+const RECURSIVE_VIEWS: &str = "{}: write the recursion in the view's query: CREATE VIEW v AS WITH RECURSIVE q (n) AS (…) SELECT * FROM q";
+const VIEW_COLUMNS: &str = "{}: a view's columns are named by its query: use CREATE OR REPLACE, with the new name in it";
+const SCHEMA_NAMES: &str = "{}: use CREATE SCHEMA for the new name, and ALTER TABLE t SET SCHEMA for each of its tables and views";
+const ROUTINES: &str = "{}: use CREATE OR REPLACE to change one, and CREATE with its new name, then DROP, to rename it";
 
 /// A refused entry of the core's, saying `says` (0A000).
 pub(crate) const fn refused(words: &'static [&'static str], says: &'static str) -> Refused {
@@ -76,6 +175,12 @@ static ENTRIES: &[Statement] = &[
     entry(&["ALTER", "VIEW", "IF", "EXISTS", "*", "RENAME"], rename_view, "renames a view").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE VIEW v_{n} AS SELECT a FROM t_{n}", "ALTER VIEW IF EXISTS v_{n} RENAME TO w_{n}", "SELECT count(*) AS n FROM w_{n}"]),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RENAME"], rename_view, "renames a materialized view: its rows, state and readers go with it").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE MATERIALIZED VIEW v_{n} AS SELECT a FROM t_{n}", "ALTER MATERIALIZED VIEW v_{n} RENAME TO w_{n}", "SELECT count(*) AS n FROM w_{n}"]),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "IF", "EXISTS", "*", "RENAME"], rename_view, "renames a materialized view: its rows, state and readers go with it").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE MATERIALIZED VIEW v_{n} AS SELECT a FROM t_{n}", "ALTER MATERIALIZED VIEW IF EXISTS v_{n} RENAME TO w_{n}", "SELECT count(*) AS n FROM w_{n}"]),
+    entry(&["ALTER", "TABLE", "*", "SET", "SCHEMA"], rename_view, "moves a table into another schema, its rows and its name kept (Postgres's)").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE SCHEMA s_{n}", "ALTER TABLE t_{n} SET SCHEMA s_{n}", "SELECT count(*) AS n FROM s_{n}.t_{n}"]),
+    entry(&["ALTER", "TABLE", "IF", "EXISTS", "*", "SET", "SCHEMA"], rename_view, "moves a table into another schema, its rows and its name kept (Postgres's)").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE SCHEMA s_{n}", "ALTER TABLE IF EXISTS t_{n} SET SCHEMA s_{n}", "SELECT count(*) AS n FROM s_{n}.t_{n}"]),
+    entry(&["ALTER", "VIEW", "*", "SET", "SCHEMA"], rename_view, "moves a view into another schema, its rows and its name kept (Postgres's)").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE SCHEMA s_{n}", "CREATE VIEW v_{n} AS SELECT a FROM t_{n}", "ALTER VIEW v_{n} SET SCHEMA s_{n}", "SELECT count(*) AS n FROM s_{n}.v_{n}"]),
+    entry(&["ALTER", "VIEW", "IF", "EXISTS", "*", "SET", "SCHEMA"], rename_view, "moves a view into another schema, its rows and its name kept (Postgres's)").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE SCHEMA s_{n}", "CREATE VIEW v_{n} AS SELECT a FROM t_{n}", "ALTER VIEW IF EXISTS v_{n} SET SCHEMA s_{n}", "SELECT count(*) AS n FROM s_{n}.v_{n}"]),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "SET", "SCHEMA"], rename_view, "moves a materialized view into another schema, its rows and its name kept (Postgres's)").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE SCHEMA s_{n}", "CREATE MATERIALIZED VIEW v_{n} AS SELECT a FROM t_{n}", "ALTER MATERIALIZED VIEW v_{n} SET SCHEMA s_{n}", "SELECT count(*) AS n FROM s_{n}.v_{n}"]),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "IF", "EXISTS", "*", "SET", "SCHEMA"], rename_view, "moves a materialized view into another schema, its rows and its name kept (Postgres's)").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE SCHEMA s_{n}", "CREATE MATERIALIZED VIEW v_{n} AS SELECT a FROM t_{n}", "ALTER MATERIALIZED VIEW IF EXISTS v_{n} SET SCHEMA s_{n}", "SELECT count(*) AS n FROM s_{n}.v_{n}"]),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "DETACH"], detach, "a materialized view's rows stop following, and stay as a table of its name").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE MATERIALIZED VIEW v_{n} AS SELECT a FROM t_{n}", "ALTER MATERIALIZED VIEW v_{n} DETACH", "INSERT INTO t_{n} VALUES (3)", "SELECT count(*) AS n FROM v_{n}"]),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "SUSPEND"], suspend, "a view that runs its query again holds still, as a task does").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE MATERIALIZED VIEW m_{n} SCHEDULE '1 day' AS SELECT a FROM t_{n}", "ALTER MATERIALIZED VIEW m_{n} SUSPEND", "SELECT CASE WHEN suspended THEN 'suspended' ELSE 'running' END AS state FROM pondra.flows WHERE name = 'm_{n}'"]),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RESUME"], suspend, "a suspended view moves again, and one of a topic reads on from where it was, or FROM EARLIEST or LATEST").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE MATERIALIZED VIEW m_{n} SCHEDULE '1 day' AS SELECT a FROM t_{n}", "ALTER MATERIALIZED VIEW m_{n} SUSPEND", "ALTER MATERIALIZED VIEW m_{n} RESUME", "SELECT CASE WHEN suspended THEN 'suspended' ELSE 'running' END AS state FROM pondra.flows WHERE name = 'm_{n}'"]),
@@ -234,20 +339,33 @@ fn if_not_exists(w: &mut Words) -> Result<bool> {
 /// as a lake's folder names it (`pondra-ab12`: `Words::joined`).
 fn database(w: &mut Words) -> Result<String> { w.joined().map_err(|_| anyhow::anyhow!("expected a database's name {}", w.near())) }
 
-/// `ALTER [MATERIALIZED] VIEW [IF EXISTS] v RENAME TO w` (dbt's): the parser takes only ALTER VIEW … AS. (A view that
-/// isn't there is the rename's refusal, IF EXISTS or not.)
+/// `ALTER [MATERIALIZED] VIEW [IF EXISTS] v RENAME TO w` (dbt's): the parser takes only ALTER VIEW … AS. And `SET SCHEMA s`
+/// (Postgres's) of a view or a table, which is a rename too (`renamed_to`). (A view that isn't there is the rename's refusal,
+/// IF EXISTS or not.)
 fn rename_view(w: &mut Words) -> Result<Stmt> {
-    formed("ALTER [MATERIALIZED] VIEW v RENAME TO w", w, |w| {
+    formed("ALTER [MATERIALIZED] VIEW v RENAME TO w, or ALTER TABLE | [MATERIALIZED] VIEW v SET SCHEMA s", w, |w| {
         w.expect("alter")?;
-        w.is("materialized");
-        w.expect("view")?;
+        if !w.is("table") {
+            w.is("materialized");
+            w.expect("view")?;
+        }
         if_exists(w)?;
         let name = w.name()?;
-        w.expect_all(&["rename", "to"])?;
-        let to = w.name()?;
+        let to = renamed_to(w, &name)?;
         w.done()?;
         Ok(Stmt::Ddl(vec![Ddl::RenameTable { name, to, stays: false, binding: None }]))
     })
+}
+
+/// The name that `RENAME TO w` or `SET SCHEMA s` gives the object `name`: `w`, or its own name in `s`.
+pub(crate) fn renamed_to(w: &mut Words, name: &str) -> Result<String> {
+    if w.is("set") {
+        w.expect("schema")?;
+        let schema = w.name()?;
+        return Ok(format!("{schema}.{}", name.rsplit_once('.').map_or(name, |(_, own)| own)));
+    }
+    w.expect_all(&["rename", "to"])?;
+    w.name()
 }
 
 fn if_exists(w: &mut Words) -> Result<()> {
@@ -518,7 +636,7 @@ fn comment(w: &mut Words) -> Result<Stmt> {
     }
     let read = match kind {
         "database" => database(w).and_then(|name| Ok((name, crate::objects::comment_text(w.rest())?))),
-        _ => crate::objects::comment_of(w.rest()),
+        _ => crate::objects::comment_of(kind, w.rest()),
     };
     Ok(match read {
         Ok((name, text)) => Stmt::Ddl(vec![Ddl::Object(crate::objects::Op::Comment { kind: kind.to_string(), name, text, if_exists })]),
@@ -624,7 +742,7 @@ mod tests {
     #[test]
     fn the_core_entries_on_stand_ins_are_counted() {
         let s = crate::registry::get().section::<Statements>();
-        assert_eq!((ENTRIES.len(), s.stand_ins()), (138, 147), "the core's 138, the sharing extension's 6 and the identity providers' 3");
+        assert_eq!((ENTRIES.len(), s.stand_ins()), (144, 153), "the core's 144, the sharing extension's 6 and the identity providers' 3");
     }
 
     /// A statement refused by its words is refused 0A000 in them at every door (`statements::matched`), whatever its
@@ -642,6 +760,20 @@ mod tests {
             ("ALTER IDENTITY PROVIDER o SET (LABEL 'x')", "CREATE OR REPLACE IDENTITY PROVIDER name (…) changes one"),
             ("CREATE OR REPLACE SHARE s", "CREATE OR REPLACE SHARE: replacing one would drop its tables and grants"),
             ("CREATE OR REPLACE RECIPIENT r", "its token and the shares granted to it"),
+            ("CREATE TRIGGER stamp BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()", "CREATE TRIGGER: Pondra has no triggers: use CREATE MATERIALIZED VIEW"),
+            ("create constraint trigger c after insert on t for each row execute function f()", "CREATE CONSTRAINT TRIGGER: Pondra has no triggers"),
+            ("CREATE DOMAIN d AS int CHECK (VALUE > 0)", "use the domain's type and its CHECK on each column"),
+            ("CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = f)", "use CREATE FUNCTION, and call it"),
+            ("ALTER SYSTEM SET work_mem = '1MB'", "use SET name = value for a session"),
+            ("ALTER TABLE ONLY public.m ATTACH PARTITION public.p FOR VALUES FROM (1) TO (2)", "use PARTITION BY (columns) in CREATE TABLE"),
+            ("ALTER TABLE c INHERIT p", "ALTER TABLE … INHERIT: "),
+            ("IMPORT FOREIGN SCHEMA s FROM SERVER v INTO p", "IMPORT FOREIGN SCHEMA: use ATTACH"),
+            ("CLUSTER t USING i", "CLUSTER: use CLUSTER BY (columns)"),
+            ("CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (1) TO (2)", "CREATE TABLE … PARTITION OF: a table's partitions are files of its own"),
+            ("CREATE RECURSIVE VIEW v (n) AS SELECT 1 UNION ALL SELECT n + 1 FROM v WHERE n < 9", "CREATE VIEW v AS WITH RECURSIVE"),
+            ("ALTER VIEW v RENAME COLUMN a TO b", "ALTER VIEW … RENAME COLUMN: a view's columns are named by its query"),
+            ("ALTER SCHEMA s RENAME TO t", "ALTER TABLE t SET SCHEMA for each"),
+            ("ALTER FUNCTION f(int) RENAME TO g", "ALTER FUNCTION: use CREATE OR REPLACE to change one"),
         ] {
             let got = match crate::write::parse(sql) {
                 Some(Stmt::Refused(code, e)) => format!("{code} {e}"),
@@ -653,6 +785,22 @@ mod tests {
         let rows = crate::statements::rows(crate::registry::get());
         let taken = rows.iter().filter(|r| r["refused"].is_null());
         assert!(taken.clone().count() > 90 && taken.into_iter().all(|r| !r["about"].as_str().unwrap_or_default().starts_with("refused")), "an entry that only refuses is a refused entry");
+    }
+
+    /// Postgres's `SET SCHEMA` is a rename into another schema, for a table, a view and a sequence.
+    #[test]
+    fn set_schema_is_a_rename() {
+        for (sql, name, to) in [
+            ("ALTER TABLE t SET SCHEMA s", "t", "s.t"),
+            ("alter table if exists a.\"T\" set schema public;", "a.T", "public.T"),
+            ("ALTER MATERIALIZED VIEW a.v SET SCHEMA \"S\"", "a.v", "S.v"),
+            ("ALTER VIEW IF EXISTS v RENAME TO w", "v", "w"),
+        ] {
+            let Some(Stmt::Ddl(d)) = crate::write::parse(sql) else { panic!("{sql}") };
+            assert!(matches!(&d[..], [Ddl::RenameTable { name: n, to: t, .. }] if n == name && t == to), "{sql}");
+        }
+        let Some(Stmt::Ddl(d)) = crate::write::parse("ALTER SEQUENCE a.q SET SCHEMA s") else { panic!("a sequence's") };
+        assert!(matches!(&d[..], [Ddl::Sequence(crate::seq::Change::Alter { rename: Some(to), .. })] if to == "s.q"));
     }
 
     /// A column named first or after is a name in ALTER COLUMN's other forms, which are the tree's: no place entry takes

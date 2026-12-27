@@ -43,7 +43,7 @@ pub fn is(sql: &str) -> bool {
     (matches!(word.as_str(), "SET" | "RESET" | "PREPARE" | "EXECUTE" | "EXEC" | "DEALLOCATE" | "DISCARD" | "ANALYZE" | "ANALYSE" | "VACUUM" | "USE" | "UNLISTEN" | "LOCK")
         && crate::runs::execute_of(sql).is_none()) // (EXECUTE TASK: the leader's)
         || crate::extension::is(sql) // (DuckDB's INSTALL, FORCE INSTALL and LOAD, and Pondra's: `extension.rs`)
-        || matches!(word.as_str(), "CREATE" | "ALTER" | "DROP" | "COMMENT") && crate::built_in_already::is(sql) // (Postgres's built-in extensions, and OWNER TO: `built_in_already.rs`)
+        || matches!(word.as_str(), "CREATE" | "ALTER" | "DROP" | "COMMENT") && crate::built_in_already::is(sql) // (what is built in or kept nowhere: Postgres's extensions, OWNER TO, SET TABLESPACE)
         || word == "ALTER" && triggers(sql).is_some()
 }
 

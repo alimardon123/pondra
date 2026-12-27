@@ -2793,8 +2793,17 @@ async fn given_refused(lake: &Lake, name: &str, meta: &TableMeta, format: &str) 
 /// the rename (`carried_readers`, `tables_renamed`), except where `stays` (`readers_follow`); a share
 /// hands out the renamed table, under the name it had there. A materialized view's rename is `rename_view`.
 async fn rename(lake: &Lake, name: &str, to: &str, stays: bool, binding: Option<Binding>) -> Result<Value> {
-    let (name, to) = rename_names(lake, name, to).await?;
-    ensure!(!taken(lake, &to).await?, "{to} exists already");
+    let said = to;
+    let (name, to) = rename_names(lake, name, said).await?;
+    if taken(lake, &to).await? {
+        if in_place(&name, said, &to) {
+            return Ok(j!({"table": name, "renamed": to}));
+        }
+        if !taken(lake, &name).await? {
+            renamable_alone(lake, &name).await?; // (what isn't there is told first)
+        }
+        bail!("{to} exists already");
+    }
     unclaimed(lake, &to).await?;
     let staying: Vec<&str> = if stays { vec![name.as_str()] } else { vec![] };
     let said: Vec<(&str, Binding)> = binding.map(|b| (name.as_str(), b)).into_iter().collect();
@@ -3006,6 +3015,12 @@ pub(crate) async fn rename_names(lake: &Lake, name: &str, to: &str) -> Result<(S
     };
     let to = new_name(lake, &to).await?;
     Ok((name, to))
+}
+
+/// Is a rename to `said`, read as `to`, `name`'s own whole name? A SET SCHEMA to the schema it is in, which is done as it is
+/// (Postgres's; Rails and Alembic write one for every table). A bare name of its own is refused as taken.
+pub(crate) fn in_place(name: &str, said: &str, to: &str) -> bool {
+    said.contains('.') && name == to
 }
 
 /// Does the lake have a table or view called `name`? (A sequence's or an index's name: `unclaimed`.)

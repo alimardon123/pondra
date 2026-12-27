@@ -2822,7 +2822,15 @@ async fn rename_kept(app: &crate::app::App, name: &str, to: &str, binding: Optio
     if other.is_some() {
         return Ok(None);
     }
-    let (name, to) = crate::ddl::rename_names(lake, &name, to).await?;
+    let said = to;
+    let (name, to) = crate::ddl::rename_names(lake, &name, said).await?;
+    if crate::ddl::in_place(&name, said, &to) {
+        return match own_in(lake, &name) {
+            Some(None) => bail!("no table or view {name}"), // (one it dropped or renamed)
+            None if !crate::ddl::taken(lake, &name).await? => Ok(None), // (none at all: the RENAME's own refusal)
+            _ => Ok(Some(j!({"table": name, "renamed": to}))),
+        };
+    }
     let made = made_here(&name); // (nobody else knows a table it made, so its rows and its indexes only follow the name)
     if matches!(made, Some(Some(_))) && with_txn(|t| t.kept.links_to(&name).next().is_some() || t.kept.altered.iter().any(|a| a.name == name && a.meta.links().next().is_some())).unwrap_or(false) {
         return Ok(None); // (one it made plain, in a FOREIGN KEY kept by the names it has now: at once)

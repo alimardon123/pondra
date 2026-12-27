@@ -162,14 +162,14 @@ class Statements:
         """A new table `name` that starts as a copy of `source`, with none of its files copied until one of them changes."""
         return self._run(_statement("CREATE TABLE[ IF NOT EXISTS{if_not_exists}] {name}[ SHALLOW{shallow}] CLONE {source}", name=_table(name), source=_table(source), shallow=_flag(shallow), if_not_exists=_flag(if_not_exists)))
 
-    def alter_table(self, name, *, if_exists=False, add_column=None, drop_column=None, rename_column=None, alter_type=None, set_default=None, drop_default=None, set_not_null=None, drop_not_null=None, add_constraint=None, drop_constraint=None, move_column=None, rename_constraint=None, validate_constraint=None, rename_to=None, set=None, reset=None, set_tags=None, unset_tag=None):
+    def alter_table(self, name, *, if_exists=False, add_column=None, drop_column=None, rename_column=None, alter_type=None, set_default=None, drop_default=None, set_not_null=None, drop_not_null=None, add_constraint=None, drop_constraint=None, move_column=None, rename_constraint=None, validate_constraint=None, rename_to=None, set_schema=None, set=None, reset=None, set_tags=None, unset_tag=None):
         """Changes a table. In one call, any of `add_column`, `drop_column`, `rename_column`, `alter_type`, `set_default` (a value is SQL,
         or `lit(…)`), `drop_default`, `set_not_null`, `drop_not_null`, `add_constraint` (each name with its SQL), `drop_constraint`, `set`
-        and `reset`; or one of `move_column` (`first`, or `after id`), `rename_constraint`, `validate_constraint`, `rename_to`, `set_tags`
-        and `unset_tag`. A tag with no value is null.
+        and `reset`; or one of `move_column` (`first`, or `after id`), `rename_constraint`, `validate_constraint`, `rename_to`,
+        `set_schema`, `set_tags` and `unset_tag`. A tag with no value is null.
         `db.alter_table("orders", add_column={"note": "TEXT"}, rename_column={"qty": "quantity"}, set={"retention": "7 days"})`"""
-        _one(dict(add_column=add_column, drop_column=drop_column, rename_column=rename_column, alter_type=alter_type, set_default=set_default, drop_default=drop_default, set_not_null=set_not_null, drop_not_null=drop_not_null, add_constraint=add_constraint, drop_constraint=drop_constraint, set=set, reset=reset), dict(move_column=move_column), dict(rename_constraint=rename_constraint), dict(validate_constraint=validate_constraint), dict(rename_to=rename_to), dict(set_tags=set_tags), dict(unset_tag=unset_tag))
-        return self._run(_statement("ALTER TABLE[ IF EXISTS{if_exists}] {name} {actions}", name=_table(name), if_exists=_flag(if_exists), actions=_actions(("ADD COLUMN {}", _adds(add_column)), ("DROP COLUMN {}", _drops(drop_column)), ("RENAME COLUMN {}", _renames(rename_column)), ("ALTER COLUMN {}", _types(alter_type)), ("ALTER COLUMN {}", _defaults(set_default)), ("ALTER COLUMN {} DROP DEFAULT", _drops(drop_default)), ("ALTER COLUMN {} SET NOT NULL", _drops(set_not_null)), ("ALTER COLUMN {} DROP NOT NULL", _drops(drop_not_null)), ("ADD CONSTRAINT {}", _adds(add_constraint)), ("DROP CONSTRAINT {}", _drops(drop_constraint)), ("ALTER COLUMN {}", _moves(move_column)), ("RENAME CONSTRAINT {}", _renames(rename_constraint)), ("VALIDATE CONSTRAINT {}", _name(validate_constraint)), ("RENAME TO {}", _table(rename_to)), ("SET ({})", _settings(set)), ("RESET ({})", _words(reset)), ("SET TAGS ({})", _tags(set_tags)), ("UNSET TAG {}", _names(unset_tag)))))
+        _one(dict(add_column=add_column, drop_column=drop_column, rename_column=rename_column, alter_type=alter_type, set_default=set_default, drop_default=drop_default, set_not_null=set_not_null, drop_not_null=drop_not_null, add_constraint=add_constraint, drop_constraint=drop_constraint, set=set, reset=reset), dict(move_column=move_column), dict(rename_constraint=rename_constraint), dict(validate_constraint=validate_constraint), dict(rename_to=rename_to), dict(set_schema=set_schema), dict(set_tags=set_tags), dict(unset_tag=unset_tag))
+        return self._run(_statement("ALTER TABLE[ IF EXISTS{if_exists}] {name} {actions}", name=_table(name), if_exists=_flag(if_exists), actions=_actions(("ADD COLUMN {}", _adds(add_column)), ("DROP COLUMN {}", _drops(drop_column)), ("RENAME COLUMN {}", _renames(rename_column)), ("ALTER COLUMN {}", _types(alter_type)), ("ALTER COLUMN {}", _defaults(set_default)), ("ALTER COLUMN {} DROP DEFAULT", _drops(drop_default)), ("ALTER COLUMN {} SET NOT NULL", _drops(set_not_null)), ("ALTER COLUMN {} DROP NOT NULL", _drops(drop_not_null)), ("ADD CONSTRAINT {}", _adds(add_constraint)), ("DROP CONSTRAINT {}", _drops(drop_constraint)), ("ALTER COLUMN {}", _moves(move_column)), ("RENAME CONSTRAINT {}", _renames(rename_constraint)), ("VALIDATE CONSTRAINT {}", _name(validate_constraint)), ("RENAME TO {}", _table(rename_to)), ("SET SCHEMA {}", _name(set_schema)), ("SET ({})", _settings(set)), ("RESET ({})", _words(reset)), ("SET TAGS ({})", _tags(set_tags)), ("UNSET TAG {}", _names(unset_tag)))))
 
     def drop_table(self, name, *, if_exists=False, cascade=False, purge=False):
         """Drops a table, or a list of them in one commit; `undrop_table` brings it back. `cascade`: the views that read it too. `purge`:
@@ -205,22 +205,22 @@ class Statements:
         """Drops a view (`drop_materialized_view` a materialized one)."""
         return self._run(_statement("DROP VIEW[ IF EXISTS{if_exists}] {name}[ CASCADE{cascade}]", name=_table(name), if_exists=_flag(if_exists), cascade=_flag(cascade)))
 
-    def alter_view(self, name, *, if_exists=False, rename_to=None, set=None, reset=None, set_tags=None, unset_tag=None):
-        """Changes a view: one of `rename_to`, `set`, `reset`, `set_tags` and `unset_tag`.
+    def alter_view(self, name, *, if_exists=False, rename_to=None, set_schema=None, set=None, reset=None, set_tags=None, unset_tag=None):
+        """Changes a view: one of `rename_to`, `set_schema`, `set`, `reset`, `set_tags` and `unset_tag`.
         `db.alter_view("sales", set={"label": "Sales by day"})`"""
-        _one(dict(rename_to=rename_to), dict(set=set), dict(reset=reset), dict(set_tags=set_tags), dict(unset_tag=unset_tag))
-        return self._run(_statement("ALTER VIEW[ IF EXISTS{if_exists}] {name} {actions}", name=_table(name), if_exists=_flag(if_exists), actions=_actions(("RENAME TO {}", _table(rename_to)), ("SET ({})", _settings(set)), ("RESET ({})", _words(reset)), ("SET TAGS ({})", _tags(set_tags)), ("UNSET TAG {}", _names(unset_tag)))))
+        _one(dict(rename_to=rename_to), dict(set_schema=set_schema), dict(set=set), dict(reset=reset), dict(set_tags=set_tags), dict(unset_tag=unset_tag))
+        return self._run(_statement("ALTER VIEW[ IF EXISTS{if_exists}] {name} {actions}", name=_table(name), if_exists=_flag(if_exists), actions=_actions(("RENAME TO {}", _table(rename_to)), ("SET SCHEMA {}", _name(set_schema)), ("SET ({})", _settings(set)), ("RESET ({})", _words(reset)), ("SET TAGS ({})", _tags(set_tags)), ("UNSET TAG {}", _names(unset_tag)))))
 
     def drop_materialized_view(self, name, *, if_exists=False, cascade=False):
         """Drops a materialized view and the rows it keeps."""
         return self._run(_statement("DROP MATERIALIZED VIEW[ IF EXISTS{if_exists}] {name}[ CASCADE{cascade}]", name=_table(name), if_exists=_flag(if_exists), cascade=_flag(cascade)))
 
-    def alter_materialized_view(self, name, *, if_exists=False, suspend=False, resume=False, detach=False, rename_to=None, set=None, reset=None, set_tags=None, unset_tag=None):
-        """Changes a materialized view: one of `suspend`, `resume`, `detach` (a table of its own from now on), `rename_to`, `set`,
-        `reset`, `set_tags` and `unset_tag`.
+    def alter_materialized_view(self, name, *, if_exists=False, suspend=False, resume=False, detach=False, rename_to=None, set_schema=None, set=None, reset=None, set_tags=None, unset_tag=None):
+        """Changes a materialized view: one of `suspend`, `resume`, `detach` (a table of its own from now on), `rename_to`, `set_schema`,
+        `set`, `reset`, `set_tags` and `unset_tag`.
         `db.alter_materialized_view("by_day", set={"lateness": "1 minute"})`"""
-        _one(dict(suspend=suspend), dict(resume=resume), dict(detach=detach), dict(rename_to=rename_to), dict(set=set), dict(reset=reset), dict(set_tags=set_tags), dict(unset_tag=unset_tag))
-        return self._run(_statement("ALTER MATERIALIZED VIEW[ IF EXISTS{if_exists}] {name} {actions}", name=_table(name), if_exists=_flag(if_exists), actions=_actions(("SUSPEND", _flag(suspend)), ("RESUME", _flag(resume)), ("DETACH", _flag(detach)), ("RENAME TO {}", _table(rename_to)), ("SET ({})", _settings(set)), ("RESET ({})", _words(reset)), ("SET TAGS ({})", _tags(set_tags)), ("UNSET TAG {}", _names(unset_tag)))))
+        _one(dict(suspend=suspend), dict(resume=resume), dict(detach=detach), dict(rename_to=rename_to), dict(set_schema=set_schema), dict(set=set), dict(reset=reset), dict(set_tags=set_tags), dict(unset_tag=unset_tag))
+        return self._run(_statement("ALTER MATERIALIZED VIEW[ IF EXISTS{if_exists}] {name} {actions}", name=_table(name), if_exists=_flag(if_exists), actions=_actions(("SUSPEND", _flag(suspend)), ("RESUME", _flag(resume)), ("DETACH", _flag(detach)), ("RENAME TO {}", _table(rename_to)), ("SET SCHEMA {}", _name(set_schema)), ("SET ({})", _settings(set)), ("RESET ({})", _words(reset)), ("SET TAGS ({})", _tags(set_tags)), ("UNSET TAG {}", _names(unset_tag)))))
 
     def refresh_materialized_view(self, name):
         """Works a materialized view out now, one with a schedule too."""
