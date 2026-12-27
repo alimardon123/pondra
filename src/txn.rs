@@ -679,6 +679,12 @@ struct Kept {
 fn user_of(by: Option<&crate::log::By>) -> &str { by.map_or(crate::auth::NODE_USER, |b| b.user.as_str()) }
 
 impl Kept {
+    /// The entries of the tables it made, renamed and altered, under the names they have in the transaction.
+    fn entries(&self) -> impl Iterator<Item = (&String, &Arc<TableMeta>)> {
+        let renamed = self.renamed.iter().map(|r| (&r.to, &r.meta));
+        self.made.iter().map(|m| (&m.name, &m.meta)).chain(renamed).chain(self.altered.iter().map(|a| (&a.name, &a.meta)))
+    }
+
     /// Does it keep nothing?
     fn is_empty(&self) -> bool {
         let Kept { made, dropped, dropped_by, altered, renamed, indexes, own, fed, restarted, drafted } = self;
@@ -1946,6 +1952,10 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
     if matches!(stmt, Stmt::Create(_) | Stmt::Ddl(_)) {
         crate::constraints::may_reference_in(lake, stmt, &by.scope).await?; // (as `run_listed` asks it: the steps `made_as` takes say no REFERENCES)
     }
+    if let Some((name, dropped)) = unindexed(lake, stmt).await? {
+        let kept = Box::pin(kept_ddl(app, &dropped, files, by)).await?;
+        return Ok(kept.map(|_| j!({"index": name, "dropped": [name]})));
+    }
     drafted::name_taken(lake, stmt).await?;
     if let Some(out) = Box::pin(drafted::keep(app, stmt, by)).await? {
         return Ok(Some(out));
@@ -2541,6 +2551,26 @@ async fn index_kept(lake: &Lake, c: crate::index::Change) -> Result<Option<Value
     }
 }
 
+/// `DROP INDEX u` of a UNIQUE, whose index it is in Postgres, as the DROP CONSTRAINT of the table that has it in this transaction,
+/// which is kept until COMMIT. None: any other statement.
+async fn unindexed(lake: &Lake, stmt: &Stmt) -> Result<Option<(String, Stmt)>> {
+    use crate::ddl::Ddl;
+    let Stmt::Ddl(ds) = stmt else { return Ok(None) };
+    let [Ddl::Index(crate::index::Change::Drop { names, .. })] = &ds[..] else { return Ok(None) };
+    let [name] = &names[..] else { return Ok(None) };
+    if crate::index::find(lake, name).await?.is_some() {
+        return Ok(None);
+    }
+    let (schema, short) = crate::text::split(name);
+    let has = |(table, m): &(&String, &Arc<TableMeta>)| crate::text::split(table).0 == schema && m.constraints.iter().any(|c| c.name == short && c.is_checked_unique());
+    let table = match with_txn(|t| t.kept.entries().find(has).map(|(table, _)| table.clone())).flatten() {
+        Some(own) => Some(own),
+        None => crate::constraints::index_of(lake, schema, short).await?.filter(|t| own_in(lake, t).is_none()),
+    };
+    let change = crate::constraints::Change::Drop { name: short.to_string(), if_exists: false };
+    Ok(table.map(|table| (name.clone(), Stmt::Ddl(vec![Ddl::Constraint { table, change }]))))
+}
+
 /// The names of relations as this session's transaction has them (`index::Names`): it holds those of the tables it made, renamed and
 /// altered, their keys' and UNIQUEs' among them, and of the indexes it keeps; and it lets go those the lake has of the tables it
 /// dropped, altered or renamed away, which are the lake's until its COMMIT.
@@ -2549,8 +2579,7 @@ async fn names_kept(lake: &Lake) -> Result<crate::index::Names> {
     let (mut names, dropped, changed) = with_txn(|t| {
         let Kept { made, renamed, indexes, altered, dropped, .. } = &t.kept;
         let mut held: BTreeSet<String> = made.iter().map(|m| &m.name).chain(renamed.iter().map(|r| &r.to)).chain(indexes.iter().map(|i| &i.name)).cloned().collect();
-        let entries = made.iter().map(|m| (&m.name, &m.meta)).chain(renamed.iter().map(|r| (&r.to, &r.meta))).chain(altered.iter().map(|a| (&a.name, &a.meta)));
-        held.extend(entries.flat_map(|(name, meta)| index_names(name, meta)));
+        held.extend(t.kept.entries().flat_map(|(name, meta)| index_names(name, meta)));
         let dropped: BTreeSet<String> = dropped.iter().map(|d| d.name.clone()).collect();
         let changed: Vec<String> = dropped.iter().chain(altered.iter().map(|a| &a.name)).chain(renamed.iter().map(|r| &r.from)).cloned().collect();
         (crate::index::Names { held, freed: BTreeSet::new() }, dropped, changed)

@@ -25128,7 +25128,7 @@ mod tests {
     async fn a_transactions_other_ddl_is_its_own_until_commit() {
         async {
             const THERE: &[&str] = &[
-                "CREATE TABLE a (id BIGINT PRIMARY KEY, v TEXT)", "INSERT INTO a VALUES (1, 'x')", "CREATE INDEX a_v ON a (v)", "CREATE VIEW w AS SELECT id FROM a", "CREATE VIEW x AS SELECT id FROM w",
+                "CREATE TABLE a (id BIGINT PRIMARY KEY, v TEXT)", "INSERT INTO a VALUES (1, 'x')", "CREATE INDEX a_v ON a (v)", "CREATE UNIQUE INDEX a_u ON a (v)", "CREATE VIEW w AS SELECT id FROM a", "CREATE VIEW x AS SELECT id FROM w",
                 "CREATE TYPE mood AS ENUM ('sad')", "CREATE FUNCTION g(n) AS n + 1", "CREATE SCHEMA old", "COMMENT ON VIEW w IS 'before'",
             ];
             // (the statement, what reads it, and that answer before it and after it: None is a refusal)
@@ -25150,6 +25150,7 @@ mod tests {
                 ("CREATE SCHEMA s", "SELECT count(*) FROM information_schema.schemata WHERE schema_name = 's'", Some("0"), Some("1")),
                 ("DROP SCHEMA old", "SELECT count(*) FROM information_schema.schemata WHERE schema_name = 'old'", Some("1"), Some("0")),
                 ("DROP INDEX a_v", "SELECT count(*) FROM pg_indexes WHERE indexname = 'a_v'", Some("1"), Some("0")),
+                ("DROP INDEX a_u", "SELECT count(*) FROM pg_indexes WHERE indexname = 'a_u'", Some("1"), Some("0")),
                 ("ALTER INDEX a_v RENAME TO a_w", "SELECT count(*) FROM pg_indexes WHERE indexname = 'a_w'", Some("0"), Some("1")),
             ];
             for (ddl, look, was, is) in cases.iter().copied() {
@@ -25293,6 +25294,7 @@ mod tests {
                 (&["COMMENT ON TABLE a IS 'one'", "ALTER TABLE b RENAME TO c", "COMMENT ON TABLE c IS 'two'"], &[("SELECT pg_catalog.obj_description('a'::regclass)", "one"), ("SELECT pg_catalog.obj_description('c'::regclass)", "two")]),
                 (&["CREATE INDEX i ON a (id)", "ALTER INDEX i RENAME TO j", "CREATE INDEX k ON a (id)", "DROP INDEX k"], &[("SELECT string_agg(indexname, ',') FROM pg_indexes WHERE indexname IN ('i', 'j', 'k')", "j")]),
                 (&["CREATE VIEW v AS SELECT id FROM a", "DROP VIEW v", "CREATE VIEW v AS SELECT id + 2 AS id FROM a"], &[("SELECT id FROM v", "3")]),
+                (&["CREATE TABLE c (id BIGINT PRIMARY KEY, x BIGINT)", "CREATE UNIQUE INDEX u ON c (x)", "ALTER TABLE c RENAME TO d", "DROP INDEX u", "INSERT INTO d VALUES (1, 5), (2, 5)"], &[("SELECT count(*) FROM d", "2"), ("SELECT count(*) FROM pg_indexes WHERE indexname = 'u'", "0")]),
                 // (a type changed, or put in another's place, and a table made of it, whose rows go in the same commit)
                 (&["CREATE TYPE mood AS ENUM ('sad')", "ALTER TYPE mood ADD VALUE 'ok'", "CREATE TABLE t (id BIGINT PRIMARY KEY, m mood)", "INSERT INTO t VALUES (1, 'ok')"], &[("SELECT id, m FROM t", "1 ok")]),
                 (&["ALTER TYPE had RENAME TO had_old", "CREATE TYPE had AS ENUM ('new')", "CREATE TABLE t (id BIGINT PRIMARY KEY, m had)", "INSERT INTO t VALUES (1, 'new')", "DROP TYPE had_old"], &[("SELECT m FROM t", "new"), ("SELECT data_type || udt_name FROM information_schema.columns WHERE table_name = 't' AND column_name = 'm'", "USER-DEFINEDhad")]),
