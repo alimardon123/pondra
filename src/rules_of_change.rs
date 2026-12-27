@@ -294,6 +294,20 @@ pub struct Node {
     pub words: String,
     /// It reads the view's source: a scan of it, itself or under it, or a scan of no name its nearest alias names (`walk`).
     pub reads: bool,
+    /// It is a step of a table's own plan, which no query wrote (`inlined`).
+    pub inlined: bool,
+}
+
+/// Is `n` a step of a table's own plan inlined under its name (`query::named`: its columns as SQL has them, a keyed table's delete
+/// markers left out), over its scan of no name? Its name's alias is one too: the scan alone says the table.
+fn inlined(n: &LogicalPlan) -> bool {
+    let unnamed = |p: &LogicalPlan| p.schema().iter().any(|(q, _)| q.is_some_and(|q| q.table() == datafusion::logical_expr::UNNAMED_TABLE));
+    match n {
+        LogicalPlan::SubqueryAlias(_) | LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => {
+            n.inputs().iter().any(|i| unnamed(i) || (!matches!(i, LogicalPlan::SubqueryAlias(_)) && inlined(i)))
+        }
+        _ => false,
+    }
 }
 
 impl Node {
@@ -331,7 +345,7 @@ fn ruled(n: &LogicalPlan, rules: &ChangeRules, of: &TableReference) -> Node {
         LogicalPlan::Aggregate(a) => rules.needs_every_row(a),
         _ => None,
     };
-    Node { rule: if why.is_some() { Rule::ByKey } else { rule }, why, words, reads: reads(n, of), kind }
+    Node { rule: if why.is_some() { Rule::ByKey } else { rule }, why, words, reads: reads(n, of), inlined: inlined(n), kind }
 }
 
 /// What makes a view look across rows of its source `of` that each write's rows alone can't answer (`chosen` asks
@@ -486,7 +500,7 @@ pub fn way(plan: &LogicalPlan, source: &Source) -> Way {
 /// Each node of a view's plan with its kind's rule (no way chosen, so no first rows: `topped`), as `how` says them: a view
 /// kept from each change that moves at ticks (`SCHEDULE`, `AFTER`) runs by key or whole, whatever its way (`views::made`).
 pub fn said(plan: &LogicalPlan, source: &str) -> Vec<String> {
-    walk(crate::registry::get().section::<ChangeRules>(), plan, &crate::query::table_ref(source)).iter().map(Node::said).collect()
+    walk(crate::registry::get().section::<ChangeRules>(), plan, &crate::query::table_ref(source)).iter().filter(|n| !n.inlined).map(Node::said).collect()
 }
 
 /// `way` by the rules in `rules` (the registry's, or a test's own: an extension's node with its entry or without).
