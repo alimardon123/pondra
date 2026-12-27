@@ -4455,22 +4455,23 @@ async fn unique_told(lake: &Lake, meta: &TableMeta, c: &mut crate::table_record:
 
 /// `stmt`, an upsert whose conflict is over expressions or some rows (`over::as_index`), with it said as its table's UNIQUE says it. None: any
 /// other statement. (Asked of a statement wherever it is parsed to be run: its text says what its client wrote.)
-pub(crate) fn target_told<'a>(lake: &'a Lake, stmt: &'a mut Stmt) -> Option<futures::future::BoxFuture<'a, Result<()>>> {
+pub(crate) fn target_told<'a>(lake: &'a Lake, stmt: &'a mut Stmt, scope: &'a crate::rights::Scope) -> Option<futures::future::BoxFuture<'a, Result<()>>> {
     let Stmt::Merge(m) = stmt else { return None };
     let table = m.target.clone();
     let on = m.conflict_target()?;
     let index = crate::over::as_index(on, &table)?;
-    Some(Box::pin(index_told(lake, on, table, index)))
+    Some(Box::pin(index_told(lake, on, table, index, scope)))
 }
 
 /// `on`, the target that asks for `index` of `table`: read by the passes that read a CREATE UNIQUE INDEX, its times this session's, and found
 /// by what it means (`over::meant`).
-async fn index_told(lake: &Lake, on: &mut Vec<String>, table: String, index: String) -> Result<()> {
+async fn index_told(lake: &Lake, on: &mut Vec<String>, table: String, index: String, scope: &crate::rights::Scope) -> Result<()> {
     let (other, name) = crate::ddl::resolve(lake, &table).await?;
     let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { return Ok(()) }; // (none: its run says)
     if crate::over::matched(on, &meta.logical_ref(), &table).is_ok() {
         return Ok(());
     }
+    let index = crate::front::expand(&crate::host::Asking::of(lake, scope), &index, &std::collections::HashMap::new()).await?;
     if let Some(Stmt::Ddl(mut ds)) = parse(&index) {
         if let Some(crate::ddl::Ddl::Constraint { change: crate::constraints::Change::Add(c, _), .. }) = ds.first_mut() {
             unique_told(lake, &meta, c).await?;
@@ -4604,7 +4605,7 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
     let Some(stmt) = in_schemas_there(app, stmt).await? else { return Ok(j!({"exists": false})) };
     identity(&app.lake, &stmt).await?; // (every SQL write's identity, before the DDL and transaction splits: autocommit and transactions both meet it)
     let mut stmt = constants_told(&app.lake, stmt, by).await?;
-    if let Some(told) = target_told(&app.lake, &mut stmt) {
+    if let Some(told) = target_told(&app.lake, &mut stmt, &by.scope) {
         told.await?;
     }
     let stmt = entry_alone(app, stmt, job.as_deref()).await?; // (an ALTER of a type the entry carries alone is a DDL, kept by a transaction as one)
@@ -5059,7 +5060,7 @@ async fn by_leader_body(app: &crate::app::App, stmt: Stmt, sql: String, job: Str
         Err(e) if waits && crate::codes::of(&e) == "55P03" => {
             let again = async || {
                 let mut stmt = parse(&sql).context("not a write")?;
-                if let Some(told) = target_told(&app.lake, &mut stmt) {
+                if let Some(told) = target_told(&app.lake, &mut stmt, &by.scope) {
                     told.await?;
                 }
                 anyhow::Ok(stmt)
