@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
+
 use std::sync::{Arc, RwLock};
 
 use arrow_schema::{DataType, Fields, SchemaBuilder};
@@ -23,6 +25,7 @@ use crate::arrow::ProjectionMask;
 use crate::arrow::array_reader::byte_view_array::make_byte_view_array_reader;
 use crate::arrow::array_reader::cached_array_reader::CacheRole;
 use crate::arrow::array_reader::cached_array_reader::CachedArrayReader;
+use crate::arrow::array_reader::decimal_array::DecimalArrayReader;
 use crate::arrow::array_reader::empty_array::make_empty_array_reader;
 use crate::arrow::array_reader::fixed_len_byte_array::make_fixed_len_byte_array_reader;
 use crate::arrow::array_reader::row_group_cache::RowGroupCache;
@@ -493,6 +496,7 @@ impl<'a> ArrayReaderBuilder<'a> {
             return Ok(Some(reader));
         }
 
+        let wide = matches!(field.arrow_type, DataType::Decimal128(_, _));
         let reader = match physical_type {
             PhysicalType::BOOLEAN => Box::new(PrimitiveArrayReader::<BoolType>::new(
                 page_iterator,
@@ -501,6 +505,13 @@ impl<'a> ArrayReaderBuilder<'a> {
                 self.batch_size,
                 padding_threshold,
             )?) as _,
+            PhysicalType::INT32 if wide => Box::new(DecimalArrayReader::<Int32Type>::new(
+                page_iterator,
+                column_desc,
+                field.arrow_type.clone(),
+                self.batch_size,
+                padding_threshold,
+            )) as _,
             PhysicalType::INT32 => Box::new(PrimitiveArrayReader::<Int32Type>::new(
                 page_iterator,
                 column_desc,
@@ -508,6 +519,13 @@ impl<'a> ArrayReaderBuilder<'a> {
                 self.batch_size,
                 padding_threshold,
             )?) as _,
+            PhysicalType::INT64 if wide => Box::new(DecimalArrayReader::<Int64Type>::new(
+                page_iterator,
+                column_desc,
+                field.arrow_type.clone(),
+                self.batch_size,
+                padding_threshold,
+            )) as _,
             PhysicalType::INT64 => Box::new(PrimitiveArrayReader::<Int64Type>::new(
                 page_iterator,
                 column_desc,
