@@ -18988,7 +18988,7 @@ mod tests {
             std::fs::write(outside.join("r.csv"), format!("u,d,day\n{csv}")).unwrap();
             let append = async |t: &str, body: String| {
                 let w = crate::writer::Writer::open_load(&app, node.clone(), t).await.map_err(anyhow::Error::from).unwrap();
-                let (b, left_out) = w.read_sent(crate::writer::Sent::Json(body.into())).unwrap();
+                let (b, left_out) = w.read_sent(&mut crate::writer::Sent::Json(body.into()), false).unwrap();
                 w.put_sent(b, left_out, format!("doors-{t}"), 1, None).await.map_err(anyhow::Error::from).unwrap().ack.await.unwrap();
             };
             let mut kept = vec![];
@@ -19015,7 +19015,7 @@ mod tests {
             append("keyed", r#"{"u": "A0EEBC999C0B4EF8BB6D6BB9BD380A11", "_deleted": true}"#.to_string()).await;
             assert_eq!(run_sql(&app, &node, "SELECT u FROM keyed").await.unwrap(), "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12");
             let w = crate::writer::Writer::open_load(&app, node.clone(), "inserted").await.map_err(anyhow::Error::from).unwrap();
-            let refused = w.read_sent(crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"u": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a13", "day": "31 Feb 2024"}"#))).err().expect("no such day");
+            let refused = w.read_sent(&mut crate::writer::Sent::Json(bytes::Bytes::from_static(br#"{"u": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a13", "day": "31 Feb 2024"}"#)), false).err().expect("no such day");
             assert!(crate::codes::of(&refused) == "22P02" && format!("{refused:#}").contains("31 Feb 2024"), "{refused:#}");
             std::fs::remove_dir_all(&outside).ok();
             marks.abort();
