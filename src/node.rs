@@ -35024,6 +35024,51 @@ mod tests {
         .await
     }
 
+    /// A grant on a sequence itself lets its holder move it with no table's right: an application that takes a row's number first
+    /// (Hibernate's `SELECT nextval('orders_seq')`) needs it, since no table's DEFAULT says whose the sequence is.
+    #[tokio::test]
+    async fn a_grant_on_a_sequence_gives_its_numbers() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let boss = |sql: &'static str| { let (app, node) = (app.clone(), node.clone()); async move { run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) } };
+            for sql in ["CREATE SCHEMA other", "CREATE SEQUENCE orders_seq INCREMENT BY 50", "CREATE SEQUENCE other.q", "CREATE USER ann PASSWORD 'ann-password-1'"] {
+                boss(sql).await;
+            }
+            let ann = |sql: &'static str| {
+                let app = app.clone();
+                async move {
+                    let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+                    run_sql(&app, &ann, sql).await.map_err(|e| crate::codes::of(&e).to_string())
+                }
+            };
+            let (next, set) = ("SELECT nextval('orders_seq')", "SELECT setval('orders_seq', 100)");
+            let has = "SELECT has_sequence_privilege('orders_seq', 'usage'), has_sequence_privilege('orders_seq', 'update'), has_sequence_privilege('other.q', 'usage')";
+            assert_eq!(ann(next).await, Err("42501".into()));
+            assert_eq!(ann(has).await.unwrap(), "false false false");
+            boss("GRANT USAGE ON SEQUENCE orders_seq TO ann").await;
+            assert_eq!(ann(next).await.unwrap(), "1");
+            assert_eq!(ann(set).await, Err("42501".into()), "USAGE takes a number, and sets none");
+            assert_eq!(ann("SELECT nextval('other.q')").await, Err("42501".into()));
+            assert_eq!(ann(has).await.unwrap(), "true false false");
+            boss("GRANT UPDATE ON ALL SEQUENCES IN SCHEMA public TO ann").await;
+            boss("GRANT ALL ON ALL SEQUENCES IN SCHEMA other TO ann").await;
+            assert_eq!(ann(set).await.unwrap(), "100");
+            assert_eq!(ann(has).await.unwrap(), "true true true");
+            boss("CREATE SEQUENCE other.later").await;
+            assert_eq!(ann("SELECT nextval('other.later')").await.unwrap(), "1", "one made later too");
+            assert_eq!(ann("SELECT last_value FROM other.later").await.unwrap(), "1");
+            assert_eq!(ann("CREATE TABLE t (a INT)").await, Err("42501".into()), "and it gives nothing else");
+            assert_eq!(crate::users::principal(&app.lake, "ann").await.unwrap().role, crate::auth::Role::Read, "nor a writer's role");
+            boss("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM ann").await;
+            assert_eq!(ann(next).await.unwrap(), "150", "by its own name still");
+            boss("REVOKE ALL ON SEQUENCE orders_seq FROM ann").await;
+            assert_eq!(ann(next).await, Err("42501".into()));
+            marks.abort();
+        }
+        .await
+    }
+
     /// `lastval()` and `currval` in an INSERT's rows answer as Postgres works the rows out: a lone row's before a serial key's column
     /// are the parent's, and after it the row's own; several rows' are worked out one after another, each as written before the
     /// columns it leaves out; and a query's before its table's numbers. All the table's numbers were taken first, so a child

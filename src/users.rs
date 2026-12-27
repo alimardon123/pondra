@@ -687,6 +687,21 @@ fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Vec<Change>> 
         }
         return Ok(vec![if grant { Change::GrantRole { roles, to: users } } else { Change::RevokeRole { roles, from: users } }]);
     }
+    if let Some((privileges, sequences)) = crate::pg_roles::on_sequences(w, &list)? {
+        let who = crate::pg_roles::grantees(w, grant)?;
+        ensure!(columns.is_empty(), "columns are named for SELECT on a table: GRANT SELECT (a, b) ON t TO r");
+        if rows.is_some() {
+            return Err(a_tables());
+        }
+        // (what a right on a table still gives isn't taken back alone: looked at first)
+        let stands = (!grant).then(|| Change::Stands(crate::pg_roles::of_tables_too(&who, &sequences)));
+        let on = |name: String| On::Object { kind: crate::pg_roles::SEQUENCE.into(), name };
+        let change = |name: String| match grant {
+            true => Change::Grant { privileges: privileges.clone(), on: on(name), columns: vec![], to: who.clone(), database: None, rows: None },
+            false => Change::Revoke { privileges: privileges.clone(), on: on(name), columns: vec![], from: who.clone(), database: None, rows: None },
+        };
+        return Ok(stands.into_iter().chain(sequences.into_iter().map(change)).collect());
+    }
     if let Some(standing) = crate::pg_roles::standing(w, &list, grant)? {
         if rows.is_some() {
             return Err(a_tables());
@@ -1207,6 +1222,13 @@ pub(crate) async fn tables_renamed(lake: &Lake, followed: &[(&str, &str)]) -> Re
     .await
 }
 
+/// The grants on the sequence `name` as it is called `to` from here on, or gone (None).
+pub(crate) async fn sequence_followed(lake: &Lake, name: &str, to: Option<&str>) -> Result<Vec<(String, Vec<u8>)>> {
+    let on = |name: &str| On::Object { kind: crate::pg_roles::SEQUENCE.into(), name: name.into() };
+    let was = on(name);
+    regranted(lake, |_, g| Ok((g.on == was).then(|| to.map(|to| Grant { on: on(to), ..g.clone() }).into_iter().collect()))).await
+}
+
 /// Whom a grant goes to: a user, a role, or `public` (every user: made when first granted to).
 pub(crate) async fn grantee(lake: &Lake, name: &str) -> Result<User> {
     match lake.cat.get::<User>(&user_key(name)).await? {
@@ -1277,6 +1299,16 @@ async fn resolved(lake: &Lake, on: On) -> Result<On> {
         }
         On::Lake => On::Lake,
         On::Database(d) => On::Database(d), // (checked by `on_database`, where the grant comes in)
+        On::Object { kind, name } if kind == crate::pg_roles::SEQUENCE => {
+            let name = match name.strip_suffix(".*") {
+                Some(s) => {
+                    ensure!(crate::ddl::schemas(lake).await?.iter().any(|x| x == s), crate::codes::coded("3F000", format!("no schema {s}")));
+                    name
+                }
+                None => crate::seq::called(lake, &name).await?,
+            };
+            On::Object { kind, name }
+        }
         On::Object { kind, name } => {
             let k = granted_kind(&kind).ok_or_else(|| crate::codes::coded("42704", format!("{kind}: this node's build has no extension that adds it")))?;
             if lake.cat.get::<Value>(&format!("{}{name}", k.prefix)).await?.is_none() {
@@ -1941,7 +1973,16 @@ impl Access {
     pub fn applies(&self) -> bool { self.grants.iter().any(|g| g.privilege == Privilege::Apply && g.on == On::Lake) }
     /// Whether this user may approve a plan of this database (GRANT APPROVE ON DATABASE, E3): `apply::approve`.
     pub fn approves(&self) -> bool { self.grants.iter().any(|g| g.privilege == Privilege::Approve && g.on == On::Lake) }
-    fn writes(&self) -> bool { self.grants.iter().any(|g| matches!(g.privilege, Privilege::Insert | Privilege::Update | Privilege::Delete)) }
+    /// Whether this user was granted what `action` asks of the sequence `name`, by its name or with every one of its schema (`pg_roles::SEQUENCE`).
+    pub fn sequence(&self, name: &str, action: crate::rights::Action) -> bool {
+        let privilege = match action {
+            crate::rights::Action::Insert => Privilege::Usage, // (its next number)
+            crate::rights::Action::Update => Privilege::Update,
+            _ => Privilege::Select,
+        };
+        [name, &crate::pg_roles::sequences_of(crate::pg_roles::schema_of(name))].iter().any(|on| self.may_use(crate::pg_roles::SEQUENCE, on, &privilege))
+    }
+    fn writes(&self) -> bool { self.grants.iter().any(|g| matches!(g.privilege, Privilege::Insert | Privilege::Update | Privilege::Delete) && !matches!(g.on, On::Object { .. })) }
 }
 
 /// What this lake's sign-ins worked out goes at once (elsewhere, within `fresh`'s second): its users' access, whether anyone

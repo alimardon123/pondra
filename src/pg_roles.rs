@@ -1,8 +1,8 @@
 //! What Postgres's statements about roles say that is so here already, so that a script that sets a role up for Postgres runs, and is told
-//! what each came to (ADR-198). A user here never makes a table, a schema or a role (a superuser does); it sees a schema, and takes a
-//! sequence's numbers, by its rights on tables; it may always sign in and make temporary tables; and a grant on a schema is for its tables
-//! made later too. So `GRANT USAGE ON SCHEMA`, `GRANT CONNECT ON DATABASE`, `GRANT … ON ALL SEQUENCES`, `NOCREATEDB` and the like change
-//! nothing that is kept, and answer as Postgres does, with a notice. One that asks for what no user has here, or takes back what a
+//! what each came to (ADR-198). A user here never makes a table, a schema or a role (a superuser does); it sees a schema by its
+//! rights on tables; it may always sign in and make temporary tables; and a grant on a schema is for its tables made later too. So `GRANT
+//! USAGE ON SCHEMA`, `GRANT CONNECT ON DATABASE`, `NOCREATEDB` and the like change nothing that is kept, and answer as Postgres does, with
+//! a notice. A sequence gives its numbers to whoever may write a table that takes them, and to whom it is granted (ADR-202). One that asks for what no user has here, or takes back what a
 //! user still has another way, is refused with the statement that does it (`Standing::so`, invariant 676): never answered as if it had.
 use crate::codes::coded;
 use crate::rights::Privilege;
@@ -207,25 +207,45 @@ pub(crate) fn standing(w: &mut Words, list: &[String], grant: bool) -> Result<Op
         };
         return seen(Standing { database, said: said.map(str::to_string), ..Default::default() }, w);
     }
-    let every = w.begins(&["ALL", "SEQUENCES"]);
-    if every || of_kind(w, &["sequence"]) {
-        ensure!(list.iter().all(|p| ["usage", "select", "update", "all"].contains(&p.as_str())), "a sequence's privileges are USAGE, SELECT, UPDATE and ALL");
-        w.next();
-        let mut s = Standing { by_tables: !grant, said: grant.then(|| BY_TABLES.to_string()), ..Default::default() };
-        if every {
-            w.next();
-            w.expect_all(&["in", "schema"])?;
-            s.schemas = w.names()?;
-        } else {
-            s.sequences = w.names()?;
-        }
-        return seen(s, w);
-    }
     Ok(None)
 }
 
-/// What a grant on a sequence comes to.
-const BY_TABLES: &str = "a sequence's numbers are for whoever may INSERT or UPDATE a table that takes them, and it is read by whoever has a right on one: a grant on the sequence gives no more";
+/// The kind a grant on a sequence is on (`users::On::Object`), by the sequence's name or by `sequences_of` its schema.
+pub(crate) const SEQUENCE: &str = "sequence";
+
+/// What a grant on every sequence of `schema`, those made later too, is on.
+pub(crate) fn sequences_of(schema: &str) -> String { format!("{schema}.*") }
+
+/// A GRANT's or a REVOKE's `ON SEQUENCE a, b` or `ON ALL SEQUENCES IN SCHEMA s, …`: its privileges, and what they are on. None, with nothing
+/// read: it is on something else.
+pub(crate) fn on_sequences(w: &mut Words, list: &[String]) -> Result<Option<(Vec<Privilege>, Vec<String>)>> {
+    let every = w.begins(&["ALL", "SEQUENCES"]);
+    if !every && !of_kind(w, &["sequence"]) {
+        return Ok(None);
+    }
+    ensure!(list.iter().all(|p| ["usage", "select", "update", "all"].contains(&p.as_str())), "a sequence's privileges are USAGE, SELECT, UPDATE and ALL");
+    let privileges = match any(list, &["all"]) {
+        true => vec![Privilege::Usage, Privilege::Select, Privilege::Update],
+        false => list.iter().map(|p| Privilege::of(p)).collect(),
+    };
+    w.next();
+    if every {
+        w.next();
+        w.expect_all(&["in", "schema"])?;
+        return Ok(Some((privileges, w.names()?.iter().map(|s| sequences_of(s)).collect())));
+    }
+    Ok(Some((privileges, w.names()?)))
+}
+
+/// A REVOKE on `sequences` (as `on_sequences` names them): no right on a table may give `who` their numbers all the same.
+pub(crate) fn of_tables_too(who: &[String], sequences: &[String]) -> Standing {
+    let schemas = sequences.iter().filter_map(|s| s.strip_suffix(".*")).map(str::to_string).collect();
+    let sequences = sequences.iter().filter(|s| !s.ends_with(".*")).cloned().collect();
+    Standing { who: who.to_vec(), schemas, sequences, by_tables: true, ..Default::default() }
+}
+
+/// What a grant on the sequences made later comes to.
+const BY_TABLES: &str = "a sequence's numbers are for whoever may INSERT or UPDATE a table that takes them; those of one that no table takes from are given by GRANT USAGE ON ALL SEQUENCES IN SCHEMA s, for the ones made later too";
 
 /// `ALTER DEFAULT PRIVILEGES [FOR ROLE r, …] [IN SCHEMA s, …] GRANT | REVOKE … ON TABLES | SEQUENCES | … TO | FROM …`: rights on what is made
 /// later. A grant on a schema gives those here, so this one stands where its roles have it, and is refused with it where they don't. (Whoever makes
@@ -282,24 +302,25 @@ impl Standing {
         for s in &self.schemas {
             ensure!(made.contains(s), coded("3F000", format!("no schema {s}")));
         }
+        let mut tables = vec![]; // (a sequence's: those its numbers are for)
         for q in &self.sequences {
-            if !crate::seq::of_a_table(lake, q).await? && self.grant {
-                return refused(format!("sequence {q} is no table's, so no right on one gives its numbers: ALTER SEQUENCE {q} OWNED BY t.c makes it t's, for whoever may INSERT there"));
-            }
+            tables.extend(crate::seq::tables(lake, q).await?);
         }
         for f in &self.functions {
             let missing = || coded("42883", format!("function {f} does not exist"));
             let local = crate::ddl::local(lake, f).ok_or_else(missing)?;
             ensure!(crate::routines::listed(lake).await?.contains_key(&local), missing());
         }
-        let of_sequences: Vec<String> = self.sequences.iter().map(|q| schema_of(q).to_string()).collect();
-        let schemas = if self.sequences.is_empty() { &self.schemas } else { &of_sequences };
         let verb = if self.grant { ("GRANT", "TO") } else { ("REVOKE", "FROM") };
         let on = |schemas: &[String]| if schemas.is_empty() { "ALL TABLES".to_string() } else { format!("SCHEMA {}", schemas.join(", ")) };
         for who in &self.who {
             let u = crate::users::grantee(lake, who).await?;
-            if self.by_tables && held(&u, schemas) {
-                return refused(format!("{who} still has rights on tables there, and with them what this takes back: REVOKE ALL ON {} FROM {who} first, and REVOKE ALL ON t FROM {who} for a table it was granted by name", on(schemas)));
+            if let Some(t) = tables.iter().find(|t| held(&u, &On::Table(t.to_string()))) {
+                return refused(format!("{who} still has rights on {t}, and with them its sequence's numbers: REVOKE ALL ON {t} FROM {who} first, or on what gives them, its schema or all tables"));
+            }
+            let there = || if self.schemas.is_empty() { held(&u, &On::Lake) } else { self.schemas.iter().any(|s| held(&u, &On::Schema(s.clone()))) };
+            if self.by_tables && self.sequences.is_empty() && there() {
+                return refused(format!("{who} still has rights on tables there, and with them what this takes back: REVOKE ALL ON {} FROM {who} first, and REVOKE ALL ON t FROM {who} for a table it was granted by name", on(&self.schemas)));
             }
             let has = |p: &Privilege| later(&u, p, &self.schemas, self.grant);
             if if self.grant { !self.later.iter().all(has) } else { self.later.iter().any(has) } {
@@ -321,18 +342,20 @@ impl Standing {
 }
 
 /// The schema of a table or a sequence, as the catalog names it.
-fn schema_of(name: &str) -> &str { name.rsplit_once('.').map_or(crate::text::PUBLIC, |(s, _)| s) }
+pub(crate) fn schema_of(name: &str) -> &str { name.rsplit_once('.').map_or(crate::text::PUBLIC, |(s, _)| s) }
 
-/// Whether `u` itself has a right on a table of one of `schemas` (none: of any), whatever its rows and columns.
-fn held(u: &User, schemas: &[String]) -> bool {
-    let there = |s: &str| schemas.is_empty() || schemas.iter().any(|x| x == s);
-    u.grants.iter().filter(|g| g.privilege.of_tables()).any(|g| match &g.on {
-        On::Table(t) => there(schema_of(t)),
-        On::Schema(s) => there(s),
-        On::Lake => true,
+/// Whether a grant on `a` and one on `b` are of a table both are for: a table, a schema's tables or every table.
+fn meet(a: &On, b: &On) -> bool {
+    match (a, b) {
+        (On::Lake, On::Lake | On::Schema(_) | On::Table(_)) | (On::Schema(_) | On::Table(_), On::Lake) => true,
+        (On::Table(a), On::Table(b)) | (On::Schema(a), On::Schema(b)) => a == b,
+        (On::Table(t), On::Schema(s)) | (On::Schema(s), On::Table(t)) => schema_of(t) == s,
         _ => false,
-    })
+    }
 }
+
+/// Whether `u` itself has a right on a table that `on` is for, whatever its rows and columns.
+fn held(u: &User, on: &On) -> bool { u.grants.iter().any(|g| g.privilege.of_tables() && meet(&g.on, on)) }
 
 /// What a GRANT of ALL on a schema comes to, told with it: in Postgres it is USAGE and CREATE, and gives no row of a table.
 pub(crate) fn all_of_a_schema(who: &[String]) -> Standing {
@@ -343,18 +366,8 @@ pub(crate) fn all_of_a_schema(who: &[String]) -> Standing {
 /// What `who` still has of `privileges` where a REVOKE of them on `on` was, by a grant on a table of that schema, or on the schema or
 /// every table that this one is in: a grant is taken back as it was given.
 pub(crate) fn left(u: &User, who: &str, privileges: &[Privilege], on: &On) -> Option<String> {
-    let schema = |on: &On| match on {
-        On::Table(t) => Some(schema_of(t).to_string()),
-        On::Schema(s) => Some(s.clone()),
-        _ => None,
-    };
-    let meets = |g: &On| match (g, on) {
-        (On::Table(a), On::Table(b)) => a == b,
-        (On::Lake, _) | (_, On::Lake) => true,
-        _ => schema(g).is_some() && schema(g) == schema(on),
-    };
     let mut ons: Vec<&On> = vec![];
-    for g in u.grants.iter().filter(|g| g.privilege.of_tables() && privileges.contains(&g.privilege) && g.on != *on && meets(&g.on)) {
+    for g in u.grants.iter().filter(|g| g.privilege.of_tables() && privileges.contains(&g.privilege) && g.on != *on && meet(&g.on, on)) {
         if !ons.contains(&&g.on) {
             ons.push(&g.on);
         }
@@ -432,8 +445,6 @@ mod tests {
             ("GRANT USAGE ON SCHEMA public, s TO r", "a user sees a schema by its rights"),
             ("GRANT USAGE ON SCHEMA public TO GROUP r GRANTED BY pondra", "a user sees a schema by its rights"),
             (&format!("GRANT CONNECT, TEMPORARY ON DATABASE {db} TO r"), "every user may sign in"),
-            ("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO r", "a sequence's numbers are for whoever"),
-            ("GRANT ALL PRIVILEGES ON SEQUENCE q TO r", "a sequence's numbers are for whoever"),
             ("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO r", "a sequence's numbers are for whoever"),
             ("GRANT EXECUTE ON FUNCTION f(int, numeric(10, 2)), public.f TO r", "every user may call a function"),
             ("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO r", "every user may call a function"),
@@ -458,7 +469,9 @@ mod tests {
             ("GRANT SELECT ON t TO r WITH GRANT OPTION", "0A000: WITH GRANT OPTION"),
             ("REVOKE ALL ON FUNCTION f(int) FROM PUBLIC", "0A000: every user may call a function"),
             ("GRANT EXECUTE ON FUNCTION g(int) TO r", "42883: function g does not exist"),
-            ("GRANT USAGE ON SEQUENCE alone TO r", "0A000: sequence alone is no table's"),
+            ("GRANT USAGE ON SEQUENCE nowhere TO r", "42P01"),
+            ("GRANT USAGE ON ALL SEQUENCES IN SCHEMA nowhere TO r", "3F000: no schema nowhere"),
+            ("GRANT INSERT ON SEQUENCE q TO r", "42601: a sequence's privileges are USAGE, SELECT, UPDATE and ALL"),
             ("GRANT TRUNCATE ON t TO r", "0A000: TRUNCATE: whoever may DELETE"),
             ("GRANT SELECT, REFERENCES ON t TO r", "0A000: REFERENCES, TRIGGER, MAINTAIN: only a superuser"),
             ("GRANT r TO r2 WITH ADMIN OPTION", "0A000: WITH GRANT OPTION"),
@@ -476,10 +489,12 @@ mod tests {
         told(&lake, "REVOKE ALL ON SCHEMA s FROM r").await.map_err(anyhow::Error::msg)?;
         // A right on one table there: the schema is seen by it, and the sequence read, so neither is taken back while it stands.
         told(&lake, "GRANT SELECT ON t TO r").await.map_err(anyhow::Error::msg)?;
-        for sql in ["REVOKE USAGE ON SCHEMA public FROM r", "REVOKE ALL ON SEQUENCE q FROM r", "ALTER DEFAULT PRIVILEGES REVOKE ALL ON SEQUENCES FROM r"] {
+        for (sql, on) in [("REVOKE USAGE ON SCHEMA public FROM r", "tables there"), ("REVOKE ALL ON SEQUENCE q FROM r", "t, and with them its sequence's numbers"), ("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM r", "tables there"),
+            ("ALTER DEFAULT PRIVILEGES REVOKE ALL ON SEQUENCES FROM r", "tables there")] {
             let got = told(&lake, sql).await.expect_err(sql);
-            assert!(got.starts_with("0A000: r still has rights on tables there"), "{sql}: {got}");
+            assert!(got.starts_with(&format!("0A000: r still has rights on {on}")), "{sql}: {got}");
         }
+        assert_eq!(told(&lake, "REVOKE ALL ON SEQUENCE alone FROM r").await, Ok(String::new()), "no table of r's gives this one's");
         assert_eq!(told(&lake, "REVOKE USAGE ON SCHEMA s FROM r").await, Ok(String::new()), "it has none in s");
         // A grant on the schema is what default privileges ask for; taken back alone they'd still stand.
         told(&lake, "GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO r").await.map_err(anyhow::Error::msg)?;
@@ -500,6 +515,27 @@ mod tests {
         assert_eq!(told(&lake, "REVOKE ALL ON t FROM r").await, Ok(String::new()));
         assert!(grants(&lake, "r").await.is_empty());
         assert!(keeps_nothing("GRANT USAGE ON SCHEMA public TO r") && !keeps_nothing("GRANT SELECT ON t TO r") && !keeps_nothing("SELECT 1"));
+        crate::memory_lake::forget_memory(&lake.url);
+        Ok(())
+    }
+
+    /// A grant on a sequence is kept, by its name or for every one of a schema's, and follows the sequence: renamed, dropped, moved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_grant_on_a_sequence_is_kept_and_follows_it() -> Result<()> {
+        let lake = lake().await?;
+        let went = |sql: &'static str| { let lake = lake.clone(); async move { told(&lake, sql).await } };
+        let on = |p: &str, name: &str| format!("{p} Object {{ kind: \"sequence\", name: \"{name}\" }}");
+        for sql in ["GRANT USAGE, SELECT ON SEQUENCE alone, public.q TO r", "GRANT ALL ON ALL SEQUENCES IN SCHEMA s TO r"] {
+            assert_eq!(went(sql).await, Ok(String::new()), "{sql}");
+        }
+        assert_eq!(grants(&lake, "r").await, [on("USAGE", "alone"), on("SELECT", "alone"), on("USAGE", "q"), on("SELECT", "q"), on("USAGE", "s.*"), on("SELECT", "s.*"), on("UPDATE", "s.*")]);
+        went("ALTER SEQUENCE alone RENAME TO alone2").await.map_err(anyhow::Error::msg)?;
+        went("REVOKE SELECT ON SEQUENCE alone2, q FROM r").await.map_err(anyhow::Error::msg)?;
+        went("REVOKE ALL ON ALL SEQUENCES IN SCHEMA s FROM r").await.map_err(anyhow::Error::msg)?;
+        assert_eq!(grants(&lake, "r").await, [on("USAGE", "alone2"), on("USAGE", "q")]);
+        went("DROP SEQUENCE alone2").await.map_err(anyhow::Error::msg)?;
+        crate::seq::made(&lake, "alone2").await?;
+        assert_eq!(grants(&lake, "r").await, [on("USAGE", "q")], "a new sequence of an old one's name is no one's");
         crate::memory_lake::forget_memory(&lake.url);
         Ok(())
     }

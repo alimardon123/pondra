@@ -108,7 +108,7 @@ ALTER ROLE name MAX_ROWS n;
 DROP USER [IF EXISTS] name, …;
 DROP ROLE [IF EXISTS] name, …;
 
--- Gives a right on a table, a schema or a secret
+-- Gives a right on a table or a schema
 GRANT SELECT [(col, …)] | INSERT | UPDATE | DELETE | ALL [PRIVILEGES]
   ON [TABLE] t, … | SCHEMA s, … | ALL TABLES [IN SCHEMA s, …]
   TO name, …;
@@ -118,6 +118,11 @@ GRANT SELECT ON [TABLE] t TO name, … WHERE condition;
 
 -- Lets queries use a secret for the URLs its scope covers
 GRANT USAGE ON SECRET s TO name, …;
+
+-- Gives a sequence's numbers, where no table's right does
+GRANT USAGE | SELECT | UPDATE | ALL ON SEQUENCE s, … TO name, …;
+GRANT USAGE | SELECT | UPDATE | ALL ON ALL SEQUENCES IN SCHEMA s, …
+  TO name, …;
 
 -- Lets a user branch a database or a schema, apply a project, or approve its plans
 GRANT CLONE ON DATABASE d | SCHEMA s TO name, …;
@@ -156,6 +161,7 @@ Only a superuser, or the admin token, runs these.
 | [Grant some rows](#grant-some-rows) | Gives a right only on the rows where a condition holds. |
 | [Grant a schema's tables](#grant-a-schemas-tables) | Gives a right on every table of a schema, now and later. |
 | [Grant a secret](#grant-a-secret) | Lets queries use the secret for the URLs its `SCOPE` covers. |
+| [Grant a sequence](#grant-a-sequence) | Lets a user take a sequence's numbers without a right on a table. |
 | [Let someone branch](#let-someone-branch) | Lets a user make branches of a schema, or apply a project to a database. |
 | [Give a role to users](#give-a-role-to-users) | Gives every member of a role the rights it holds. `TO public` is every user. |
 | [Take a right back](#take-a-right-back) | Removes a grant, all of it or only the columns or rows named. |
@@ -615,6 +621,46 @@ this grant. Its values are never shown.
 +---------+-----------+---------+-----------+
 ```
 
+### Grant a sequence
+
+Whoever may `INSERT` or `UPDATE` a table already takes the numbers of its identity column, and of a sequence its
+`DEFAULT` names. A sequence that no table names needs a grant: `USAGE` gives `nextval`, `UPDATE` gives `setval`
+too, and `SELECT` reads its last value.
+
+**When to use it:** an application asks for a row's number first and then inserts the row, as Hibernate does.
+
+<Ways
+  sql={`-- A sequence that the application asks itself
+    CREATE SEQUENCE ticket_numbers INCREMENT BY 50;
+
+    -- Staff may take its numbers
+    GRANT USAGE ON SEQUENCE ticket_numbers TO staff;`}
+  python={`# A sequence that the application asks itself
+    db.sql("CREATE SEQUENCE ticket_numbers INCREMENT BY 50")
+
+    # Staff may take its numbers
+    db.grant("usage", on="sequence ticket_numbers", to="staff")`}
+  javascript={`// A sequence that the application asks itself
+    await db.sql("CREATE SEQUENCE ticket_numbers INCREMENT BY 50");
+
+    // Staff may take its numbers
+    await db.grant("usage", { on: "sequence ticket_numbers", to: "staff" });`}
+  ours
+  after={`SELECT grantee, privilege, on_kind, on_name
+    FROM pondra.grants
+    WHERE grantee = 'staff' AND on_kind = 'sequence'`}
+/>
+
+```text
++---------+-----------+----------+----------------+
+| grantee | privilege | on_kind  | on_name        |
++---------+-----------+----------+----------------+
+| staff   | USAGE     | sequence | ticket_numbers |
++---------+-----------+----------+----------------+
+```
+
+`GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO staff` gives every sequence of a schema, those made later too.
+
 ### Let someone branch
 
 `GRANT CLONE` lets a user make branches of a database or a schema, and it owns each one it makes. A branch brings the
@@ -755,7 +801,7 @@ GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO shop_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public
   GRANT SELECT, INSERT ON TABLES TO shop_app;
 
--- A sequence is for whoever may write the table that uses it
+-- Every sequence of the schema, and those made later
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO shop_app;
 
 -- What the role holds now
@@ -774,6 +820,7 @@ DROP ROLE shop_app;
 +----------+-----------+---------+---------+
 | shop_app | INSERT    | schema  | public  |
 | shop_app | SELECT    | schema  | public  |
+@@
 +----------+-----------+---------+---------+
 ```
 

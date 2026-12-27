@@ -318,6 +318,10 @@ fn user_places(c: &crate::users::Change) -> Vec<In> {
         Change::Grant { on, database: None, .. } | Change::Revoke { on, database: None, .. } => match on {
             On::Table(t) => In::Name(t.clone()),
             On::Schema(s) => In::Schema(s.clone()),
+            On::Object { kind, name } if kind == crate::pg_roles::SEQUENCE => match name.strip_suffix(".*") {
+                Some(s) => In::Schema(s.to_string()),
+                None => In::Name(name.clone()),
+            },
             On::Lake | On::Secret(_) | On::Database(_) | On::Object { .. } => In::Admin("who may use more than a table or a schema"),
         },
         Change::Grant { .. } | Change::Revoke { .. } | Change::Create { .. } | Change::Alter { .. } | Change::GrantRole { .. } | Change::RevokeRole { .. } | Change::CreateToken { .. }

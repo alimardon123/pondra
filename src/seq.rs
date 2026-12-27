@@ -216,6 +216,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 ensure!(!relation(lake, &to).await? && lake.cat.get::<Sequence>(&key(&to)).await?.is_none(), "relation \"{to}\" already exists");
                 let ack = submit(lake, Op::Rename { name: name.clone(), to: to.clone() }).await?;
                 followed(lake, &[(name.clone(), to.clone())], &[ack]).await;
+                regranted(lake, &name, Some(&to)).await?;
                 return Ok(j!({"sequence": name, "renamed": to}));
             }
             let all = [s.declared.clone(), declared.clone()].concat();
@@ -244,6 +245,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             // (each looked at before the first goes, as Postgres drops all of a list or none)
             for name in &dropped {
                 submit(lake, Op::Drop { name: name.clone() }).await?;
+                regranted(lake, name, None).await?;
             }
             let mut out = j!({"sequence": dropped.join(", "), "dropped": !dropped.is_empty()});
             if !missing.is_empty() {
@@ -570,7 +572,8 @@ pub async fn drop_owned(lake: &Lake, meta: &TableMeta, swaps: &[(String, String)
     }
     for name in owned {
         if !used.contains(&name) && lake.cat.get::<Sequence>(&key(&name)).await?.is_some_and(|s| s.owned.is_some()) {
-            submit(lake, Op::Drop { name }).await?;
+            submit(lake, Op::Drop { name: name.clone() }).await?;
+            regranted(lake, &name, None).await?;
         }
     }
     Ok(())
@@ -873,10 +876,23 @@ pub(crate) async fn made(lake: &Lake, name: &str) -> Result<()> {
     lake.cat.commit(vec![(key(name), crate::store::json(&s))], &[]).await.map(drop)
 }
 
-/// Is the sequence `name` a table's (`OWNED BY`, an identity's), or does a table's default take from it? Refused where there is none.
-pub(crate) async fn of_a_table(lake: &Lake, name: &str) -> Result<bool> {
-    let at = meant(lake, name).await?;
-    Ok(table_of(&at.s).is_some() || !takers(at.home(lake), &at.name).await?.is_empty())
+/// The grants on the sequence `name` go with it, or to the name `to` it has now.
+async fn regranted(lake: &Lake, name: &str, to: Option<&str>) -> Result<()> {
+    let puts = crate::users::sequence_followed(lake, name, to).await?;
+    if !puts.is_empty() {
+        lake.cat.commit(puts, &[]).await?;
+        crate::users::forget(lake);
+    }
+    Ok(())
+}
+
+/// The sequence `name` as the catalog calls it, of this database. Refused where there is none (42P01).
+pub(crate) async fn called(lake: &Lake, name: &str) -> Result<String> { Ok(ours(lake, name).await?.0) }
+
+/// The tables that the numbers of the sequence `name` are for: the one it belongs to, and each whose DEFAULT takes from it.
+pub(crate) async fn tables(lake: &Lake, name: &str) -> Result<Vec<String>> {
+    let (name, s) = ours(lake, name).await?;
+    Ok(table_of(&s).map(str::to_string).into_iter().chain(takers(lake, &name).await?).collect())
 }
 
 /// `n` values of `at` in order, out of this node's block of it, refilled at its leader as it runs out.
@@ -1363,8 +1379,8 @@ pub(crate) async fn row(lake: &Lake, name: &str, scope: &crate::rights::Scope) -
     let Some((name, s)) = there(lake, name).await? else { return Ok(None) }; // (one that went with its table)
     let s = crate::txn::own_counter(lake, &name, |own| own.clone())?.unwrap_or(s);
     let taking = if scope.whole() { vec![] } else { takers(lake, &name).await? };
-    ensure!(read_by(scope, None, table_of(&s).into_iter().chain(taking.iter().map(String::as_str))),
-        crate::codes::coded("42501", format!("permission denied for sequence {name}: it is read by whoever holds a privilege on a table that takes values from it")));
+    ensure!(read_by(scope, Some(&name), None, table_of(&s).into_iter().chain(taking.iter().map(String::as_str))),
+        crate::codes::coded("42501", format!("permission denied for sequence {name}: it is read by whoever holds a privilege on a table that takes values from it, or SELECT on it")));
     let number = |n: i64| Arc::new(Int64Array::from(vec![n])) as ArrayRef;
     let row = RecordBatch::try_from_iter([("last_value", number(s.last)), ("log_cnt", number(0)), ("is_called", Arc::new(BooleanArray::from(vec![s.called])) as ArrayRef)])?;
     Ok(Some(Arc::new(datafusion::datasource::MemTable::try_new(row.schema(), vec![vec![row]])?)))
@@ -1372,7 +1388,10 @@ pub(crate) async fn row(lake: &Lake, name: &str, scope: &crate::rights::Scope) -
 
 /// Do `scope`'s rights let it read where a sequence stands whose values go into `tables` (`row`): a scope that reads the whole
 /// lake, or one that holds any privilege on one of them? What `has_sequence_privilege` says of SELECT. `db`: as `moved_by`'s.
-pub(crate) fn read_by<'a>(scope: &crate::rights::Scope, db: Option<&str>, tables: impl IntoIterator<Item = &'a str>) -> bool {
+pub(crate) fn read_by<'a>(scope: &crate::rights::Scope, sequence: Option<&str>, db: Option<&str>, tables: impl IntoIterator<Item = &'a str>) -> bool {
+    if granted(scope, sequence, db, &[crate::rights::Action::Select]) {
+        return true;
+    }
     scope.whole() || tables.into_iter().any(|t| db.map_or_else(|| scope.knows(t), |db| scope.knows_named(&format!("{db}.{t}"))))
 }
 
@@ -1397,9 +1416,10 @@ async fn set(lake: &Lake, name: &str, value: i64, called: bool, scope: &crate::r
 
 /// A sequence moves for a writer only (11-09 audit H1): a token of role Write or more, a superuser, or a user who may
 /// INSERT or UPDATE a table that takes values from it (`takers`), and UPDATE one for `setval` (`set`), which can make
-/// later rows take values already taken, as Postgres asks UPDATE on the sequence for it. A user granted only SELECT, a
-/// read token, and a scope that asks for no one never move one. Nor does a caller at a door that reads only
-/// (`Principal::reading`, `Scope::reads_only_door`), whoever it is, nor a transaction that reads only (`txn::reads_only`).
+/// later rows take values already taken, as Postgres asks UPDATE on the sequence for it; or who was granted that on the
+/// sequence itself (`granted`: USAGE, UPDATE). A user granted only SELECT, a read token, and a scope that asks for no one
+/// never move one. Nor does a caller at a door that reads only (`Principal::reading`, `Scope::reads_only_door`), whoever
+/// it is, nor a transaction that reads only (`txn::reads_only`).
 /// The node's own work moves it too: its scope is a whole admin's (`defaults::Node::of_node`), which meets the READ ONLY
 /// transaction check like any other (a read-only transaction refuses the node's work too).
 ///
@@ -1433,33 +1453,43 @@ async fn may_move(lake: &Lake, at: &Meant, set: bool, scope: &crate::rights::Sco
             return Err(crate::backup::refused(Some(&home.url)));
         }
     }
-    if moved_by(scope, at.db(), set, table_of(&at.s)) {
+    if moved_by(scope, Some(&at.name), at.db(), set, table_of(&at.s)) {
         return Ok(());
     }
     if scope.whole() {
         return Err(refused("a writer's: this token reads only"));
     }
-    if moved_by(scope, at.db(), set, takers(at.home(lake), &at.name).await?.iter().map(String::as_str)) {
+    if moved_by(scope, None, at.db(), set, takers(at.home(lake), &at.name).await?.iter().map(String::as_str)) {
         return Ok(());
     }
-    let grant = if set { "UPDATE" } else { "INSERT or UPDATE" };
-    Err(refused(&format!("for whoever may {grant} a table that takes values from it")))
+    let (grant, own) = if set { ("UPDATE", "UPDATE") } else { ("INSERT or UPDATE", "USAGE") };
+    Err(refused(&format!("for whoever may {grant} a table that takes values from it, or was granted {own} on it")))
 }
 
 /// Do `scope`'s rights let it move a sequence whose values go into `tables` (the one it belongs to and its `takers`), by `setval`
 /// where `set`, else by `nextval`? What `may_move` asks, and what `has_sequence_privilege` says (UPDATE is `setval`'s). `db`: the
 /// tables are of the database attached here under this name, by whose tables' names here the grants are read (`Scope::holds`).
-pub(crate) fn moved_by<'a>(scope: &crate::rights::Scope, db: Option<&str>, set: bool, tables: impl IntoIterator<Item = &'a str>) -> bool {
+pub(crate) fn moved_by<'a>(scope: &crate::rights::Scope, sequence: Option<&str>, db: Option<&str>, set: bool, tables: impl IntoIterator<Item = &'a str>) -> bool {
     use crate::rights::{may_scoped, Action, Object};
     if scope.whole() {
         return scope.writer();
     }
     let asks: &[Action] = if set { &[Action::Update] } else { &[Action::Insert, Action::Update] };
+    if granted(scope, sequence, db, asks) {
+        return true;
+    }
     let may = |t: &str, a: Action| match db {
         None => may_scoped(scope, a, Object::Table(t)).is_ok(),
         Some(db) => a.privilege().is_some_and(|p| scope.holds(&p, &format!("{db}.{t}"), true).is_some()),
     };
     tables.into_iter().any(|t| asks.iter().any(|a| may(t, *a)))
+}
+
+/// Does a grant on `sequence` itself, or on its schema's sequences, let `scope`, a user's, do one of `asks` to it? A database attached
+/// here (`db`) has its own.
+fn granted(scope: &crate::rights::Scope, sequence: Option<&str>, db: Option<&str>, asks: &[crate::rights::Action]) -> bool {
+    let may = |s: &str| asks.iter().any(|a| crate::rights::may_scoped(scope, *a, crate::rights::Object::Sequence(s)).is_ok());
+    !scope.whole() && db.is_none() && sequence.is_some_and(may)
 }
 
 /// The table a sequence belongs to (`OWNED BY`, an identity column's), as the catalog names it.

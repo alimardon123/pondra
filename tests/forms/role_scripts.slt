@@ -38,8 +38,8 @@ GRANT USAGE ON SCHEMA public, rs_s TO rs_app
 statement ok
 GRANT USAGE, SELECT ON SEQUENCE rs_q TO rs_app
 
-# (no right on a table gives this one's numbers)
-statement error 0A000 ALTER SEQUENCE rs_alone OWNED BY t.c
+# (no table takes from this one: whoever numbers its rows itself, as Hibernate does, needs the grant)
+statement ok
 GRANT USAGE ON SEQUENCE rs_alone TO rs_app
 
 statement ok
@@ -72,11 +72,21 @@ GRANT SELECT, TRUNCATE ON rs_u TO rs_app
 statement ok
 REVOKE CREATE ON SCHEMA public FROM PUBLIC
 
-# none of them is a right to keep
-query I
-SELECT count(*) FROM pondra.grants WHERE grantee IN ('rs_app', 'public')
+# of them only those on the sequences are rights to keep
+query TTTT
+SELECT grantee, privilege, on_kind, on_name FROM pondra.grants WHERE grantee IN ('rs_app', 'public') ORDER BY 2, 3, 4
 ----
-0
+rs_app SELECT sequence public.*
+rs_app SELECT sequence rs_q
+rs_app USAGE sequence public.*
+rs_app USAGE sequence rs_alone
+rs_app USAGE sequence rs_q
+
+statement ok
+REVOKE ALL ON SEQUENCE rs_q, rs_alone FROM rs_app
+
+statement ok
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM rs_app
 
 # a grant for the tables made later alone: here it comes with a grant on those there now
 statement error 0A000 GRANT SELECT, INSERT ON SCHEMA rs_s TO rs_app gives rs_app both
