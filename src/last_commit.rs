@@ -238,7 +238,8 @@ mod tests {
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         let file = || vec![crate::store::DataFile { rows: 1, ..Default::default() }];
         let of = async |upto: u64, change: &dyn Fn(&mut TableMeta)| {
-            let mut meta = TableMeta { files: file(), ..Default::default() };
+            let mut meta = TableMeta::with_columns(vec![]);
+            meta.files = file();
             change(&mut meta);
             newest_of(&lake, "t", &meta, upto).await
         };
