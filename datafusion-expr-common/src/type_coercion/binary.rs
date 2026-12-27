@@ -1323,7 +1323,7 @@ fn alike(lhs_type: &DataType, rhs_type: &DataType) -> bool {
 
 /// Whether a struct is a ROW's, whose fields are c0, c1, … and have no names of their own.
 fn is_row(fields: &Fields) -> bool {
-    fields.iter().enumerate().all(|(i, f)| *f.name() == format!("c{i}"))
+    !fields.is_empty() && fields.iter().enumerate().all(|(i, f)| *f.name() == format!("c{i}"))
 }
 
 /// Two structs of other names as one with the fields of both, as DuckDB makes them one: the left one's, then those that only the
