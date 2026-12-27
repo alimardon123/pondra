@@ -909,6 +909,7 @@ async fn as_rows(state: &datafusion::execution::SessionState, sql: &str, mut stm
 
 /// `planned_in`, where a name may be a FROM item's row (`rows`), or is none.
 async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree: Option<&crate::context::Parsed>, again: bool, rows: bool) -> anyhow::Result<LogicalPlan> {
+    crate::spawns::long_step();
     // (a MATCH_RECOGNIZE's measure named like an input's column: DataFusion's duplicate field, said as the refusal: `Rewords`)
     // (and a query the front's looks parsed, planned from that parse, when the session parses as they did: `parsed_query`)
     let as_looks = parses_as_looks(state);
