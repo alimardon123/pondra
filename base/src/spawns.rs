@@ -786,4 +786,32 @@ mod tests {
         assert_eq!(live.load(SeqCst), 0, "none runs after the end");
         assert!(tasks.started.lists.iter().all(|l| l.lock().unwrap().tasks.is_empty()), "an ended list keeps none");
     }
+
+    /// A task that holds its thread is no reason for another's timer to wait, where a thread is free (`long_step`): in most of
+    /// nine rounds, as a machine under load may be late for one. (With no `long_step` the thread whose park ended for the long
+    /// task was the one that watched the timers, and every other's waited for it.)
+    #[test]
+    fn a_long_step_leaves_the_watch_to_another_thread() {
+        use std::time::{Duration, Instant};
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        let soon = rt.block_on(async {
+            let mut soon = 0;
+            for _ in 0..9 {
+                let other = tokio::spawn(async {
+                    let from = Instant::now();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    from.elapsed()
+                });
+                let long = tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    long_step();
+                    std::thread::sleep(Duration::from_millis(200));
+                });
+                soon += usize::from(other.await.unwrap() < Duration::from_millis(120));
+                long.await.unwrap();
+            }
+            soon
+        });
+        assert!(soon > 4, "{soon} of 9 timers fired while a task held its thread");
+    }
 }
