@@ -24696,7 +24696,7 @@ mod tests {
                 app.lake.backlog.passed(u64::MAX, 1 << 40);
                 tokio::join!(load(row, n), async {
                     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                    run_sql(&app, &node, "MERGE INTO t USING (VALUES (1), (2)) s(k) ON t.id = s.k WHEN MATCHED THEN UPDATE SET changed = t.changed + 1").await.unwrap();
+                    run_sql(&app, &node, "MERGE INTO t USING (SELECT id FROM t WHERE id < 3) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET changed = t.changed + 1").await.unwrap();
                     app.lake.backlog.passed(u64::MAX, 0);
                 }, async {
                     tokio::time::sleep(std::time::Duration::from_millis(20 + n as u64)).await;
