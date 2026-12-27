@@ -448,10 +448,14 @@ impl HashJoinExecBuilder {
 
         // Validate null_aware flag
         if exec.null_aware {
+            // (of a RightAnti each partition has to know a NULL of the whole build side, one that counts for all of its rows)
             let join_type = exec.join_type();
-            if !matches!(join_type, JoinType::LeftAnti) {
+            let whole = exec.mode == PartitionMode::CollectLeft && exec.filter.is_none();
+            if *join_type != JoinType::LeftAnti
+                && !(*join_type == JoinType::RightAnti && whole)
+            {
                 return plan_err!(
-                    "null_aware can only be true for LeftAnti joins, got {join_type}"
+                    "null_aware can only be true for LeftAnti joins, and RightAnti ones that collect their left side, got {join_type}"
                 );
             }
             let on = exec.on();
@@ -2327,7 +2331,8 @@ async fn collect_left_input(
     };
 
     // (what the join's other parts put their keys in too: asked for once this part's table has the memory it needs)
-    let bits = |reservation: &mut _| part_of.and_then(|join| join.bits(num_rows, reservation));
+    let bits =
+        |reservation: &mut _| part_of.and_then(|join| join.bits(num_rows, reservation));
 
     let (join_hash_map, batch, left_values) =
         if let Some((array_map, batch, left_value)) = try_create_array_map(
@@ -6321,16 +6326,22 @@ mod tests {
                 .iter()
                 .map(|n| some(n).then(|| format!("the name of {n}, long")))
                 .collect();
-            let numbers: Int64Array = keys.iter().map(|n| some(n).then_some(*n)).collect();
+            let numbers: Int64Array =
+                keys.iter().map(|n| some(n).then_some(*n)).collect();
             let days: Date32Array = keys.iter().map(|n| Some((n % 7) as i32)).collect();
             let column = |name| match name {
                 't' => ("t", Arc::new(texts.clone()) as ArrayRef, true),
                 'd' => ("d", Arc::new(days.clone()) as ArrayRef, true),
                 _ => ("n", Arc::new(numbers.clone()) as ArrayRef, true),
             };
-            Ok(RecordBatch::try_from_iter_with_nullable(by.chars().map(column))?)
+            Ok(RecordBatch::try_from_iter_with_nullable(
+                by.chars().map(column),
+            )?)
         };
-        let equalities = [NullEquality::NullEqualsNothing, NullEquality::NullEqualsNull];
+        let equalities = [
+            NullEquality::NullEqualsNothing,
+            NullEquality::NullEqualsNull,
+        ];
         for ((step, by), nulls) in [(3, "td"), (3, "t"), (3, "n"), (1_000_003, "n")]
             .into_iter()
             .flat_map(|of| equalities.map(|nulls| (of, nulls)))
@@ -6345,7 +6356,8 @@ mod tests {
                     true => {
                         nulls == NullEquality::NullEqualsNull
                             && (0..2_000).any(|b| {
-                                b * step % 100 == 99 && (by != "td" || b * step % 7 == n % 7)
+                                b * step % 100 == 99
+                                    && (by != "td" || b * step % 7 == n % 7)
                             })
                     }
                     false => n % step == 0 && n / step < 2_000,
@@ -6353,7 +6365,9 @@ mod tests {
             };
             let schema = build.schema();
             let keys = (0..schema.fields().len())
-                .map(|i| Arc::new(Column::new(schema.field(i).name(), i)) as PhysicalExprRef)
+                .map(|i| {
+                    Arc::new(Column::new(schema.field(i).name(), i)) as PhysicalExprRef
+                })
                 .collect::<Vec<_>>();
             let parts = |batch: &RecordBatch| -> Result<Arc<dyn ExecutionPlan>> {
                 let rows = TestMemoryExec::try_new_exec(
@@ -6364,7 +6378,10 @@ mod tests {
                 let by = Partitioning::Hash(keys.clone(), 4);
                 Ok(Arc::new(RepartitionExec::try_new(rows, by)?))
             };
-            let on = keys.iter().map(|k| (Arc::clone(k), Arc::clone(k))).collect();
+            let on = keys
+                .iter()
+                .map(|k| (Arc::clone(k), Arc::clone(k)))
+                .collect();
             let (mut join, filter) = hash_join_with_dynamic_filter_and_mode(
                 parts(&build)?,
                 parts(&probe)?,
@@ -6387,13 +6404,20 @@ mod tests {
             let kept = filter.evaluate(&probe)?.into_array(8_000)?;
             let kept = arrow::array::AsArray::as_boolean(&kept);
             assert!((0..8_000).all(|row| kept.value(row) || !meets(row)));
-            assert!(kept.true_count() < met + 500, "{} for {met}", kept.true_count());
+            assert!(
+                kept.true_count() < met + 500,
+                "{} for {met}",
+                kept.true_count()
+            );
             // (a NULL that equals nothing is no key of the join's, whatever its hash meets)
             let null = |row: usize| row as i64 * step / 3 % 100 == 99;
             let alone = nulls == NullEquality::NullEqualsNothing;
             assert!((0..8_000).all(|row| !(alone && null(row) && kept.value(row))));
             let said = filter.to_string();
-            assert!(said.contains("hash_lookup") && !said.contains("CASE"), "{said}");
+            assert!(
+                said.contains("hash_lookup") && !said.contains("CASE"),
+                "{said}"
+            );
             let range = match by {
                 "td" => "d@1 <= 1970-01-07",
                 "t" => "",
@@ -6412,8 +6436,11 @@ mod tests {
         let (left, one, other) = (rows(&vec![1, 2]), rows(&vec![1]), rows(&vec![2]));
         let schema = left.schema();
         let left = TestMemoryExec::try_new_exec(&[vec![left]], schema.clone(), None)?;
-        let right =
-            TestMemoryExec::try_new_exec(&[vec![one], vec![other]], schema.clone(), None)?;
+        let right = TestMemoryExec::try_new_exec(
+            &[vec![one], vec![other]],
+            schema.clone(),
+            None,
+        )?;
         let on = vec![(
             Arc::new(Column::new_with_schema("b", &schema)?) as _,
             Arc::new(Column::new_with_schema("b", &schema)?) as _,
@@ -7089,6 +7116,81 @@ mod tests {
             | 5  | 50    |
             +----+-------+
             ");
+        }
+        Ok(())
+    }
+
+    /// `c2 NOT IN (SELECT c1)` with the subquery's rows collected: none beside a NULL there, no
+    /// NULL of its own but beside no row, on each of two partitions.
+    #[apply(hash_join_exec_configs)]
+    #[tokio::test]
+    async fn a_not_in_that_collects_its_subquery(batch_size: usize) -> Result<()> {
+        type Keys<'a> = &'a [Option<i32>];
+        let some = [Some(1), Some(2), Some(3)];
+        let far = [Some(1), Some(2), Some(1 << 30)]; // (too far apart for an array of keys)
+        let asked: Vec<i32> = (0..300).map(|n| n % 5).collect();
+        let asked: Vec<_> = asked.iter().map(|n| (*n != 0).then_some(*n)).collect();
+        let cases: [(Keys, Keys); 6] = [
+            (&some, &[Some(4)]),
+            (&far, &[Some(3), Some(4)]),
+            (&[Some(1), None, Some(3)], &[]),
+            (&[None], &[]),
+            (&[Some(9)], &[Some(1), Some(2), Some(3), Some(4)]),
+            (&[], &[None, Some(1), Some(2), Some(3), Some(4)]),
+        ];
+        for (keys, left_over) in cases {
+            let task_ctx = prepare_task_ctx(batch_size, true);
+            let two = |name, keys: &[Option<i32>]| {
+                build_table_two_cols(
+                    (name, &keys.to_vec()),
+                    ("dummy", &vec![Some(7); keys.len()]),
+                )
+            };
+            let left = two("c1", keys);
+            let half = |half: &[Option<i32>]| {
+                let table = two("c2", half);
+                let rows = futures::executor::block_on(common::collect(
+                    table.execute(0, Arc::clone(&task_ctx)).unwrap(),
+                ));
+                (rows.unwrap(), table.schema())
+            };
+            let ((first, schema), (second, _)) =
+                (half(&asked[..150]), half(&asked[150..]));
+            let right = TestMemoryExec::try_new_exec(&[first, second], schema, None)?;
+            let on = vec![(
+                Arc::new(Column::new_with_schema("c1", &left.schema())?) as _,
+                Arc::new(Column::new_with_schema("c2", &right.schema())?) as _,
+            )];
+            let join = |mode, on| {
+                HashJoinExec::try_new(
+                    Arc::clone(&left),
+                    Arc::<TestMemoryExec>::clone(&right),
+                    on,
+                    None,
+                    &JoinType::RightAnti,
+                    None,
+                    mode,
+                    NullEquality::NullEqualsNothing,
+                    true,
+                )
+            };
+            assert!(join(PartitionMode::Partitioned, on.clone()).is_err());
+            let join = join(PartitionMode::CollectLeft, on)?;
+            let mut got = vec![];
+            for partition in 0..2 {
+                let rows = join.execute(partition, Arc::clone(&task_ctx))?;
+                for batch in common::collect(rows).await? {
+                    let found = batch.column(0);
+                    got.extend(arrow::array::AsArray::as_primitive::<
+                        arrow::datatypes::Int32Type,
+                    >(found));
+                }
+            }
+            got.sort_unstable();
+            let mut want = asked.clone();
+            want.retain(|n| left_over.contains(n));
+            want.sort_unstable();
+            assert_eq!(got, want, "NOT IN {keys:?}");
         }
         Ok(())
     }

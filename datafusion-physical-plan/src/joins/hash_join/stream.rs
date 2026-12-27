@@ -50,6 +50,7 @@ use crate::{
 
 use arrow::array::{Array, ArrayRef, UInt32Array, UInt64Array};
 use arrow::buffer::NullBuffer;
+use arrow::compute::{filter, filter_record_batch, is_not_null};
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion_common::{
@@ -697,6 +698,12 @@ impl HashJoinStream {
                 JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark
             )
             && self.build_side.try_as_ready()?.left_data.all_visited();
+        // `x NOT IN (the build side)` is true of no row beside a NULL there, and of no NULL x
+        // but beside no row at all
+        let asked = &self.build_side.try_as_ready()?.left_data;
+        let not_in = self.null_aware && self.join_type == JoinType::RightAnti;
+        let not_in = not_in && asked.batch().num_rows() > 0;
+        let answered = answered || not_in && asked.values()[0].null_count() > 0;
         let next = match answered {
             true => None,
             false => ready!(self.right.poll_next_unpin(cx)),
@@ -710,9 +717,15 @@ impl HashJoinStream {
                 self.right = Box::pin(EmptyRecordBatchStream::new(right_schema));
                 self.state = HashJoinStreamState::ExhaustedProbeSide;
             }
-            Some(Ok(batch)) => {
+            Some(Ok(mut batch)) => {
                 // Precalculate hash values for fetched batch
-                let keys_values = evaluate_expressions_to_arrays(&self.on_right, &batch)?;
+                let mut keys_values =
+                    evaluate_expressions_to_arrays(&self.on_right, &batch)?;
+                if not_in && keys_values[0].null_count() > 0 {
+                    let known = is_not_null(&keys_values[0])?;
+                    batch = filter_record_batch(&batch, &known)?;
+                    keys_values[0] = filter(&keys_values[0], &known)?;
+                }
 
                 let valid_keys = if let Map::HashMap(_) =
                     self.build_side.try_as_ready()?.left_data.map()
@@ -766,7 +779,7 @@ impl HashJoinStream {
         // For LeftAnti: output LEFT (build) rows where LEFT.key NOT IN RIGHT.key
         // 1. If RIGHT (probe) contains NULL in any batch, no LEFT rows should be output
         // 2. LEFT rows with NULL keys should not be output (handled in final stage)
-        if self.null_aware {
+        if self.null_aware && self.join_type == JoinType::LeftAnti {
             // Mark that we've seen a probe batch with actual rows (probe side is non-empty)
             // Only set this if batch has rows - empty batches don't count
             // Use shared atomic state so all partitions can see this global information

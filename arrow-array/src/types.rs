@@ -456,12 +456,40 @@ fn months_on(day: i64, months: i64) -> i64 {
     first(here + months) + of_month.min(first(here + months + 1) - first(here + months) - 1)
 }
 
+/// The day so many months and then days on from `day` (since 1970), in whole numbers: a calendar's date made of it and back takes
+/// 20 times as long. `None` far from any year in use, where chrono is to say it.
+#[inline]
+fn moved_day(day: i64, months: i64, days: i64) -> Option<i64> {
+    const FAR: i64 = 200_000 * 365; // (chrono's years end past 262,000)
+    let near = |day: i64| (-FAR..FAR).contains(&day).then_some(day);
+    let day = near(day)?;
+    near(
+        if months == 0 {
+            day
+        } else {
+            near(months_on(day, months))?
+        } + days,
+    )
+}
+
+/// A date's `add_month_day_nano_opt`, or `subtract_month_day_nano_opt` (`way` is -1), by `moved_day`.
+#[inline]
+fn moved_date(day: i64, delta: IntervalMonthDayNano, way: i64) -> Option<i64> {
+    let (months, days, nanos) = IntervalMonthDayNanoType::to_parts(delta);
+    let days = i64::from(days) + nanos / (DAY * 1_000_000_000); // (hours short of a day move no date)
+    moved_day(day, way * i64::from(months), way * days)
+}
+
 /// `add_month_day_nano`, or `subtract_month_day_nano` (`minus`), in whole numbers: for a zone that is so far from UTC at any time, a
 /// timestamp's own (it has no zone) among them. `None` where chrono is to say it: in a zone with rules, and far from any year in use.
 #[inline]
-fn moved<T: ArrowTimestampType>(timestamp: i64, delta: IntervalMonthDayNano, tz: &Tz, minus: bool) -> Option<i64> {
+fn moved<T: ArrowTimestampType>(
+    timestamp: i64,
+    delta: IntervalMonthDayNano,
+    tz: &Tz,
+    minus: bool,
+) -> Option<i64> {
     const NANOS: i64 = 1_000_000_000;
-    const FAR: i64 = 200_000 * 365; // (days: chrono's years end past 262,000)
     let each: i64 = match T::UNIT {
         TimeUnit::Second => 1,
         TimeUnit::Millisecond => 1_000,
@@ -472,20 +500,17 @@ fn moved<T: ArrowTimestampType>(timestamp: i64, delta: IntervalMonthDayNano, tz:
     let (months, days, nanos) = IntervalMonthDayNanoType::to_parts(delta);
     let way = if minus { -1 } else { 1 };
     let local = timestamp.div_euclid(each) + east;
-    let mut day = local.div_euclid(DAY);
-    if !(-FAR..FAR).contains(&day) {
-        return None;
-    }
-    if months != 0 {
-        day = months_on(day, way * i64::from(months));
-    }
-    day += way * i64::from(days);
-    if !(-FAR..FAR).contains(&day) {
-        return None;
-    }
-    let past = (timestamp.rem_euclid(each) * (NANOS / each)).checked_add(nanos.checked_mul(way)?)?;
+    let day = moved_day(
+        local.div_euclid(DAY),
+        way * i64::from(months),
+        way * i64::from(days),
+    )?;
+    let past =
+        (timestamp.rem_euclid(each) * (NANOS / each)).checked_add(nanos.checked_mul(way)?)?;
     let seconds = day * DAY + local.rem_euclid(DAY) - east + past.div_euclid(NANOS);
-    seconds.checked_mul(each)?.checked_add(past.rem_euclid(NANOS) / (NANOS / each))
+    seconds
+        .checked_mul(each)?
+        .checked_add(past.rem_euclid(NANOS) / (NANOS / each))
 }
 
 fn add_month_day_nano<T: ArrowTimestampType>(
@@ -1141,6 +1166,9 @@ impl Date32Type {
         date: <Date32Type as ArrowPrimitiveType>::Native,
         delta: <IntervalMonthDayNanoType as ArrowPrimitiveType>::Native,
     ) -> Option<<Date32Type as ArrowPrimitiveType>::Native> {
+        if let Some(day) = moved_date(i64::from(date), delta, 1) {
+            return i32::try_from(day).ok();
+        }
         let (months, days, nanos) = IntervalMonthDayNanoType::to_parts(delta);
         let res = Date32Type::to_naive_date_opt(date)?;
         let res = add_months_date(res, months)?;
@@ -1257,6 +1285,9 @@ impl Date32Type {
         date: <Date32Type as ArrowPrimitiveType>::Native,
         delta: <IntervalMonthDayNanoType as ArrowPrimitiveType>::Native,
     ) -> Option<<Date32Type as ArrowPrimitiveType>::Native> {
+        if let Some(day) = moved_date(i64::from(date), delta, -1) {
+            return i32::try_from(day).ok();
+        }
         let (months, days, nanos) = IntervalMonthDayNanoType::to_parts(delta);
         let res = Date32Type::to_naive_date_opt(date)?;
         let res = add_months_date(res, -months)?;
@@ -1341,6 +1372,9 @@ impl Date64Type {
         date: <Date64Type as ArrowPrimitiveType>::Native,
         delta: <IntervalMonthDayNanoType as ArrowPrimitiveType>::Native,
     ) -> Option<<Date64Type as ArrowPrimitiveType>::Native> {
+        if let Some(day) = moved_date(date / (DAY * 1_000), delta, 1) {
+            return Some(day * DAY * 1_000);
+        }
         let (months, days, nanos) = IntervalMonthDayNanoType::to_parts(delta);
         let res = Date64Type::to_naive_date_opt(date)?;
         let res = add_months_date(res, months)?;
@@ -1398,6 +1432,9 @@ impl Date64Type {
         date: <Date64Type as ArrowPrimitiveType>::Native,
         delta: <IntervalMonthDayNanoType as ArrowPrimitiveType>::Native,
     ) -> Option<<Date64Type as ArrowPrimitiveType>::Native> {
+        if let Some(day) = moved_date(date / (DAY * 1_000), delta, -1) {
+            return Some(day * DAY * 1_000);
+        }
         let (months, days, nanos) = IntervalMonthDayNanoType::to_parts(delta);
         let res = Date64Type::to_naive_date_opt(date)?;
         let res = add_months_date(res, -months)?;
@@ -1868,19 +1905,38 @@ mod tests {
     /// A timestamp moved in whole numbers is moved as chrono moves it, by any interval, in every unit, and where that is refused.
     #[test]
     fn a_timestamp_is_moved_as_chrono_moves_it() {
-        fn by_chrono<T: ArrowTimestampType>(at: i64, delta: IntervalMonthDayNano, tz: Tz, minus: bool) -> Option<i64> {
+        fn by_chrono<T: ArrowTimestampType>(
+            at: i64,
+            delta: IntervalMonthDayNano,
+            tz: Tz,
+            minus: bool,
+        ) -> Option<i64> {
             let (months, days, nanos) = IntervalMonthDayNanoType::to_parts(delta);
             let at = as_datetime_with_timezone::<T>(at, tz)?;
-            let at = if minus { sub_months_datetime(at, months)? } else { add_months_datetime(at, months)? };
-            let at = if minus { sub_days_datetime(at, days)? } else { add_days_datetime(at, days)? };
+            let at = if minus {
+                sub_months_datetime(at, months)?
+            } else {
+                add_months_datetime(at, months)?
+            };
+            let at = if minus {
+                sub_days_datetime(at, days)?
+            } else {
+                add_days_datetime(at, days)?
+            };
             let nanos = Duration::nanoseconds(nanos);
-            let at = if minus { at.checked_sub_signed(nanos)? } else { at.checked_add_signed(nanos)? };
+            let at = if minus {
+                at.checked_sub_signed(nanos)?
+            } else {
+                at.checked_add_signed(nanos)?
+            };
             T::from_naive_datetime(at.naive_utc(), None)
         }
         fn held<T: ArrowTimestampType>(each: i64) -> usize {
             let mut seed = 7u64;
             let mut next = |below: i64| {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 ((seed >> 20) as i64).rem_euclid(below)
             };
             let zones = ["+00:00", "-03:30", "+14:00"].map(|z| z.parse::<Tz>().unwrap());
@@ -1888,16 +1944,22 @@ mod tests {
             for i in 0..60_000 {
                 // (moments of a century about 1970, of 9,000 years, and of any year a number holds)
                 let span = [100 * 366 * DAY, 9_000 * 366 * DAY, i64::MAX / each][i % 3];
-                let at = ((next(span) - span / 2) * each.min(i64::MAX / span)).saturating_add(next(each));
+                let at = ((next(span) - span / 2) * each.min(i64::MAX / span))
+                    .saturating_add(next(each));
                 let months = [0, 1, 12, next(4_000) as i32 - 2_000, i32::MAX, i32::MIN + 1][i % 6];
                 let days = [0, 1, next(80_000) as i32 - 40_000, 0, i32::MIN + 1][i % 5];
-                let nanos = [0, 1, -1, next(1 << 43) - (1 << 42), i64::MAX, i64::MIN + 1][i / 6 % 6];
+                let nanos =
+                    [0, 1, -1, next(1 << 43) - (1 << 42), i64::MAX, i64::MIN + 1][i / 6 % 6];
                 let delta = IntervalMonthDayNanoType::make_value(months, days, nanos);
                 for (tz, minus) in zones.iter().flat_map(|tz| [(tz, false), (tz, true)]) {
                     let want = by_chrono::<T>(at, delta, *tz, minus);
                     if let Some(got) = moved::<T>(at, delta, tz, minus) {
                         short += 1;
-                        assert_eq!(Some(got), want, "{at} by {delta:?}, back {minus}, at {tz:?}");
+                        assert_eq!(
+                            Some(got),
+                            want,
+                            "{at} by {delta:?}, back {minus}, at {tz:?}"
+                        );
                     }
                 }
             }
@@ -1909,7 +1971,80 @@ mod tests {
         assert!(held::<TimestampNanosecondType>(1_000_000_000) > 100_000);
         // (a zone with rules is chrono's to read)
         #[cfg(feature = "chrono-tz")]
-        assert_eq!(moved::<TimestampSecondType>(0, IntervalMonthDayNanoType::make_value(1, 0, 0), &"Europe/Rome".parse().unwrap(), false), None);
+        assert_eq!(
+            moved::<TimestampSecondType>(
+                0,
+                IntervalMonthDayNanoType::make_value(1, 0, 0),
+                &"Europe/Rome".parse().unwrap(),
+                false
+            ),
+            None
+        );
+    }
+
+    /// So is a date, of both types.
+    #[test]
+    fn a_date_is_moved_as_chrono_moves_it() {
+        let by_chrono = |at: NaiveDate, delta: IntervalMonthDayNano, minus: bool| {
+            let (months, days, nanos) = IntervalMonthDayNanoType::to_parts(delta);
+            let (days, nanos) = (
+                Duration::try_days(days.into())?,
+                Duration::nanoseconds(nanos),
+            );
+            match minus {
+                true => add_months_date(at, -months)?
+                    .checked_sub_signed(days)?
+                    .checked_sub_signed(nanos),
+                false => add_months_date(at, months)?
+                    .checked_add_signed(days)?
+                    .checked_add_signed(nanos),
+            }
+        };
+        let mut seed = 7u64;
+        let mut next = |below: i64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 20) as i64).rem_euclid(below)
+        };
+        let mut short = 0;
+        for i in 0..200_000 {
+            // (days of a century about 1970, of 9,000 years, and of any year a number holds)
+            let span = [100 * 366, 9_000 * 366, 1 << 32][i % 3];
+            let day = (next(span) - span / 2) as i32;
+            let months = [0, 1, 12, next(4_000) as i32 - 2_000, i32::MAX, i32::MIN + 1][i % 6];
+            let days = [0, 1, next(80_000) as i32 - 40_000, 0, i32::MIN + 1][i % 5];
+            let nanos = [0, 1, -1, next(1 << 50) - (1 << 49), i64::MAX, i64::MIN + 1][i / 6 % 6];
+            let delta = IntervalMonthDayNanoType::make_value(months, days, nanos);
+            for minus in [false, true] {
+                let want =
+                    Date32Type::to_naive_date_opt(day).and_then(|at| by_chrono(at, delta, minus));
+                let ms = i64::from(day) * DAY * 1_000 + next(DAY * 1_000) * i64::from(day.signum());
+                let (got, got64) = match minus {
+                    false => (
+                        Date32Type::add_month_day_nano_opt(day, delta),
+                        Date64Type::add_month_day_nano_opt(ms, delta),
+                    ),
+                    true => (
+                        Date32Type::subtract_month_day_nano_opt(day, delta),
+                        Date64Type::subtract_month_day_nano_opt(ms, delta),
+                    ),
+                };
+                short +=
+                    moved_date(day.into(), delta, if minus { -1 } else { 1 }).is_some() as usize;
+                assert_eq!(
+                    got,
+                    want.map(Date32Type::from_naive_date),
+                    "{day} by {delta:?}, back {minus}"
+                );
+                assert_eq!(
+                    got64,
+                    want.map(Date64Type::from_naive_date),
+                    "{ms} ms by {delta:?}, back {minus}"
+                );
+            }
+        }
+        assert!(short > 100_000, "{short}");
     }
 
     #[test]

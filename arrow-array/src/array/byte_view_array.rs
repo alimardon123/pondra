@@ -1178,6 +1178,23 @@ impl StringViewArray {
         // (2) It is quite difficult to know the range of each buffer (unlike StringArray)
         // This means that this operation is quite expensive, shall we cache the result?
         //  i.e. track `is_ascii` in the builder.
+        // So the short texts are read in their views, and the longer ones' buffers whole, where these hold little else.
+        const HIGH_BITS: u128 = 0x8080_8080_8080_8080_8080_8080 << 32; // (a view's letters are behind its length)
+        if self.null_count() == 0 {
+            let (mut short, mut long) = (0, 0);
+            for view in self.views() {
+                let len = *view as u32;
+                short |= if len <= MAX_INLINE_VIEW_LEN { *view } else { 0 };
+                long += (len > MAX_INLINE_VIEW_LEN) as usize * len as usize;
+            }
+            if short & HIGH_BITS != 0 {
+                return false;
+            }
+            let held: usize = self.data_buffers().iter().map(|b| b.len()).sum();
+            if long == 0 || held / 2 <= long && self.data_buffers().iter().all(|b| b.is_ascii()) {
+                return true;
+            }
+        }
         self.iter().all(|v| match v {
             Some(v) => v.is_ascii(),
             None => true,
@@ -1224,6 +1241,47 @@ mod tests {
     use std::str::from_utf8;
 
     const BLOCK_SIZE: u32 = 8;
+
+    /// `is_ascii` says what each text says alone: short ones and long ones, of whole buffers and of parts of them, beside NULLs.
+    #[test]
+    fn ascii_as_each_text_says() {
+        let of = |text: &str, up_to: usize, nulls: bool| {
+            let text = |i| {
+                if i == 150 {
+                    text.into()
+                } else {
+                    "x".repeat(i % up_to)
+                }
+            };
+            let each = |i: usize| (!nulls || i % 7 > 0).then(|| text(i));
+            (0..200).map(each).collect::<StringViewArray>()
+        };
+        let arrays = [
+            of("e", 13, false),
+            of("e", 40, false),
+            of("e", 40, true),
+            of("é", 12, false),
+            of("ten letters é", 40, false),
+            of("ten letters é", 40, true),
+        ];
+        let parts = [
+            (0, 200),
+            (0, 0),
+            (0, 3),
+            (100, 50),
+            (100, 51),
+            (150, 1),
+            (151, 49),
+        ];
+        for a in &arrays {
+            for (at, len) in parts {
+                let a = a.slice(at, len);
+                let want = a.iter().flatten().all(|text| text.is_ascii());
+                assert_eq!(a.is_ascii(), want, "{at} {len} {a:?}");
+            }
+        }
+        assert!(!arrays[3].is_ascii() && !arrays[4].is_ascii() && arrays[1].is_ascii());
+    }
 
     #[test]
     fn try_new_string() {

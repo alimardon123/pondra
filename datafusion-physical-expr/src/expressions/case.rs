@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 mod literal_lookup_table;
+mod picked;
 
 use super::{Column, Literal};
 use crate::PhysicalExpr;
@@ -89,6 +91,9 @@ enum EvalMethod {
     ///
     /// See [`LiteralLookupTable`] for more details
     WithExprScalarLookupTable(LiteralLookupTable),
+    /// Conditions that compare columns and values, and results that are columns and values:
+    /// see [`picked`]
+    Picked,
 }
 
 /// Implementing hash so we can use `derive` on [`EvalMethod`].
@@ -700,6 +705,8 @@ impl CaseExpr {
                 && body.else_expr.as_ref().unwrap().is::<Literal>()
             {
                 EvalMethod::ScalarOrScalar
+            } else if picked::takes(body) {
+                EvalMethod::Picked
             } else if body.when_then_expr.len() == 1 {
                 EvalMethod::ExpressionOrExpression(body.project()?)
             } else {
@@ -1339,6 +1346,9 @@ impl PhysicalExpr for CaseExpr {
             }
             EvalMethod::ScalarOrScalar => self.scalar_or_scalar(batch),
             EvalMethod::ExpressionOrExpression(p) => self.expr_or_expr(batch, p),
+            EvalMethod::Picked => {
+                picked::picked(&self.body, batch, &self.data_type(&batch.schema())?)
+            }
             EvalMethod::WithExprScalarLookupTable(lookup_table) => {
                 self.with_lookup_table(batch, lookup_table)
             }
@@ -2455,10 +2465,8 @@ mod tests {
         let then = col("b", &schema)?;
         let else_expr = col("c", &schema)?;
         let expr = CaseExpr::try_new(None, vec![(when, then)], Some(else_expr))?;
-        assert!(matches!(
-            expr.eval_method,
-            EvalMethod::ExpressionOrExpression(_)
-        ));
+        // (Pondra's: two columns are picked from, not copied apart and merged)
+        assert!(matches!(expr.eval_method, EvalMethod::Picked));
         let result = expr
             .evaluate(&batch)?
             .into_array(batch.num_rows())

@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
@@ -22,8 +23,11 @@ use std::sync::Arc;
 
 use crate::physical_expr::PhysicalExpr;
 
+use arrow::array::{ArrayRef, AsArray};
 use arrow::compute::{CastOptions, can_cast_types};
-use arrow::datatypes::{DataType, DataType::*, Field, FieldRef, Schema};
+use arrow::datatypes::{
+    DataType, DataType::*, Decimal128Type, Field, FieldRef, Float64Type, Schema,
+};
 use arrow::record_batch::RecordBatch;
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_common::datatype::DataTypeExt;
@@ -312,6 +316,21 @@ impl fmt::Display for CastExpr {
     }
 }
 
+/// A column of decimals as the floats arrow's cast makes of it. (A number 64 bits hold becomes a float in one
+/// instruction, one of 128 bits by a call that takes three quarters of the cast.)
+fn floats_of(value: &ColumnarValue, to: &DataType) -> Option<ArrayRef> {
+    let ColumnarValue::Array(decimals) = value else {
+        return None;
+    };
+    let (Decimal128(_, scale), Float64) = (decimals.data_type(), to) else {
+        return None;
+    };
+    let by = 10_f64.powi((*scale).into());
+    let float = |x: i128| i64::try_from(x).map_or(x as f64, |x| x as f64) / by;
+    let decimals = decimals.as_primitive::<Decimal128Type>();
+    Some(Arc::new(decimals.unary::<_, Float64Type>(float)))
+}
+
 impl PhysicalExpr for CastExpr {
     fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
         Ok(self.cast_type().clone())
@@ -330,6 +349,9 @@ impl PhysicalExpr for CastExpr {
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
         let value = self.expr.evaluate(batch)?;
+        if let Some(floats) = floats_of(&value, self.cast_type()) {
+            return Ok(ColumnarValue::Array(floats));
+        }
         value.cast_to(self.cast_type(), Some(&self.cast_options))
     }
 
@@ -575,6 +597,32 @@ mod tests {
     use datafusion_physical_expr_common::physical_expr::fmt_sql;
     use insta::assert_snapshot;
     use std::collections::HashMap;
+
+    /// A decimal's float is the one arrow's cast makes, to the bit, in 64 bits and past them.
+    #[test]
+    fn a_decimal_is_the_float_arrow_makes() -> Result<()> {
+        let mut seed = 7u128;
+        let values = (0..20_000).map(|n| {
+            seed = seed.wrapping_mul(0x2360ed051fc65da44385df649fccf645)
+                + 0x5851f42d4c957f2d;
+            (n % 9 != 0).then_some((seed as i128) >> (n % 125 + 3))
+        });
+        let decimals = values.collect::<Decimal128Array>();
+        for scale in [0, 2, 9, 38, -3] {
+            let decimals = decimals.clone().with_data_type(Decimal128(38, scale));
+            let value = ColumnarValue::Array(Arc::new(decimals));
+            let got = floats_of(&value, &Float64).unwrap();
+            let want = value.cast_to(&Float64, None)?.into_array(1)?;
+            let bits = |a: &ArrayRef| {
+                a.as_primitive::<Float64Type>()
+                    .iter()
+                    .map(|f| f.map(f64::to_bits))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(bits(&got), bits(&want), "{scale}");
+        }
+        Ok(())
+    }
 
     fn make_struct_array(fields: Fields, arrays: Vec<ArrayRef>) -> StructArray {
         StructArray::new(fields, arrays, None)

@@ -734,6 +734,7 @@ mod tests {
     use arrow_buffer::ArrowNativeType;
 
     use super::*;
+    use crate::StringViewArray;
 
     #[test]
     fn test_string_max_deduplication_len() {
