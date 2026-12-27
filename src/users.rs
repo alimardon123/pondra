@@ -700,6 +700,7 @@ fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Change> {
         };
     }
     let kind = w.peek_word().and_then(|k| granted_kind(&k)); // (`ON CONNECTION shop`: its kind's privileges, below)
+    let list = if kind.is_none() { crate::pg_roles::of_a_table(list, grant)? } else { list };
     for p in list {
         match p.as_str() {
             "all" if kind.is_some() => privileges.extend(kind.iter().flat_map(|k| k.privileges.iter().map(|p| Privilege::of(p)))),

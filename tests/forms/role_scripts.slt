@@ -36,6 +36,30 @@ statement ok
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO GROUP rs_app
 
 statement ok
+CREATE FUNCTION rs_f(a INT) RETURNS INT RETURN a + 1
+
+statement ok
+GRANT EXECUTE ON FUNCTION rs_f(INT) TO rs_app
+
+statement ok
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO rs_app
+
+statement ok
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO rs_app
+
+statement ok
+GRANT USAGE ON LANGUAGE sql TO rs_app
+
+statement error 42883 function rs_none does not exist
+GRANT EXECUTE ON FUNCTION rs_none(INT) TO rs_app
+
+statement error 0A000 leave the statement out
+REVOKE EXECUTE ON FUNCTION rs_f(INT) FROM PUBLIC
+
+statement error 0A000 write DELETE
+GRANT SELECT, TRUNCATE ON rs_u TO rs_app
+
+statement ok
 REVOKE CREATE ON SCHEMA public FROM PUBLIC
 
 # none of them is a right to keep
@@ -113,6 +137,9 @@ DROP ROLE rs_app, rs_read
 
 statement error 42704
 DROP ROLE rs_app
+
+statement ok
+DROP FUNCTION rs_f
 
 statement ok
 DROP TABLE rs_t, rs_u

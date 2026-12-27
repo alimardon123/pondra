@@ -10,23 +10,26 @@ The others were syntax errors, though what most of them ask for is so here with 
 ## Rights here are on tables
 
 A user here signs in, sees a schema's tables by its rights on them, takes a sequence's numbers where it may write a table that uses them,
-and makes temporary tables. It never makes a table, a schema, a database or a role: a superuser does. A grant on a schema is for the
+calls any function, which reads and writes what its caller may, and makes temporary tables. It never makes a table, a schema, a database or a role: a superuser does. A grant on a schema is for the
 tables made there later too. That stays, since it is simpler than Postgres's four layers (the database, the schema, the table, the
 sequence), and nothing in it is less safe. So no new right is kept.
 
 ## What a statement of Postgres's comes to
 
 - **It is so here:** it answers as Postgres does, with a `NOTICE` that says what it comes to. `GRANT USAGE ON SCHEMA`, `GRANT CONNECT`
-  and `TEMPORARY ON DATABASE`, a `GRANT` on a sequence, and the words `INHERIT`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`,
-  `NOBYPASSRLS`, `ENCRYPTED`, `CONNECTION LIMIT -1`, `VALID UNTIL 'infinity'` of a role. What it names is looked up first: a schema or a
-  role that isn't there is the error it is in Postgres.
+  and `TEMPORARY ON DATABASE`, a `GRANT` on a sequence, a function, a type or a language, and the words `INHERIT`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`,
+  `NOBYPASSRLS`, `ENCRYPTED`, `CONNECTION LIMIT -1`, `VALID UNTIL 'infinity'` of a role. What it names is looked up first: a schema, a
+  sequence, a function or a role that isn't there is the error it is in Postgres.
 - **It isn't:** it is refused (`0A000`) with the statement that does it. `CREATE` on a schema and `ALL` on a database are a superuser's;
   `CREATEDB` and `CREATEROLE` too; `CONNECTION LIMIT 5` is `MAX_QUERIES`; a password's end is a token's.
 - **`ALTER DEFAULT PRIVILEGES … ON TABLES`** is so when the role has the same privileges on the schema, which a script's
   `GRANT … ON ALL TABLES IN SCHEMA` before it gave. Where it hasn't, it is refused with that grant: the tables there now would come with it,
   and the script didn't say so.
+- **A table's other privileges:** `TRUNCATE` is `DELETE`'s here, and `REFERENCES` and `TRIGGER` are a superuser's. All seven of Postgres's
+  together are `ALL`; otherwise the refusal says what to leave out.
 - **A `REVOKE`** of `USAGE` on a schema, or of a sequence, is so while the role has no right on a table there. Where it has one, the user would
-  still see the schema or read the sequence, so it is refused with what to take back.
+  still see the schema or read the sequence, so it is refused with what to take back. `REVOKE EXECUTE ON FUNCTION` is refused: every user may
+  still call it.
 
 It is never answered as if it had done what it didn't (invariant 676). A script that gives too little stops with a refusal, and one that
 means to take a right away never leaves it standing in silence.
