@@ -482,8 +482,8 @@ impl Key {
         let null = if order.nulls_first { FIRST } else { LAST };
         let place = |(i, v): (usize, i128)| match nulls.is_some_and(|n| n.is_null(i)) {
             true => null,
-            false if order.descending => !v, // (the order turned round, below 0 too)
-            false => v,
+            // (a key that a frame's offset moved past 38 digits is still not past the NULLs; `!` turns the order round, below 0 too)
+            false => (if order.descending { !v } else { v }).clamp(FIRST + 1, LAST - 1),
         };
         match self.told {
             Told::Decimal => Ok(values.as_primitive::<Decimal128Type>().values().iter().copied().enumerate().map(place).collect()),

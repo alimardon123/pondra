@@ -735,6 +735,24 @@ mod tests {
         }
     }
 
+    /// A frame that ends as far as 128 bits go, past every DECIMAL's 38 digits, still leaves out the NULLs beside them.
+    #[tokio::test]
+    async fn a_frame_past_38_digits_has_no_nulls() {
+        let (nines, room) = ("9".repeat(38), i128::MAX - (10i128.pow(38) - 1)); // (so far may a key of 38 nines go)
+        for far in [room - 2, room - 1, room, room + 1, 0] {
+            for order in ["", " DESC"] {
+                for nulls in ["FIRST", "LAST"] {
+                    let rows = format!("(VALUES (CAST('{nines}' AS DECIMAL(38, 0))), (CAST('-{nines}' AS DECIMAL(38, 0))), (NULL), (0)) v(d)");
+                    let over = |frame: &str| format!("OVER (ORDER BY d{order} NULLS {nulls} RANGE BETWEEN {frame})");
+                    let (after, before) = (over(&format!("CURRENT ROW AND {far} FOLLOWING")), over(&format!("{far} PRECEDING AND CURRENT ROW")));
+                    let sql = format!("SELECT d, count(*) {after}, max(d) {after}, count(*) {before}, min(d) {before} FROM {rows}");
+                    let (_, by_batch) = same(&sql, 1, 8192, 1, None).await;
+                    assert!(by_batch, "{sql}");
+                }
+            }
+        }
+    }
+
     /// Windows that stay DataFusion's: IGNORE NULLS, an aggregate with a FILTER or of so many GROUPS, and a `row_number` beside one.
     #[tokio::test]
     async fn stands_aside_where_it_must() {
