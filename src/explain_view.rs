@@ -374,6 +374,11 @@ mod tests {
         let ranked = said("CREATE MATERIALIZED VIEW ranked AS SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", false).await?;
         assert!(get(&ranked, "kept")[0].starts_with("run whole: ") && get(&ranked, "runs")[0] == "after a commit to orders", "{ranked:?}");
         assert!(get(&ranked, "node").iter().any(|n| n.starts_with("limit: first rows, ")) && get(&ranked, "node").iter().any(|n| n.starts_with("sort: first rows, ")), "{ranked:?}");
+        // (a series reads nothing, so no time passes for it; one counted from today does)
+        for (days, runs) in [("DATE '2026-01-01', DATE '2026-01-09'", "after a commit to orders"), ("current_date - 6, current_date", "after a commit to orders, and as time passes (now(), another lake's table)")] {
+            let daily = said(&format!("CREATE MATERIALIZED VIEW daily AS SELECT d.day, count(o.id) AS n FROM generate_series({days}, INTERVAL '1 day') AS d(day) LEFT JOIN orders o ON o.id = date_part('day', d.day) GROUP BY d.day"), false).await?;
+            assert!(get(&daily, "kept")[0].starts_with("run whole: ") && get(&daily, "runs") == [runs], "{daily:?}");
+        }
         // (one that moves at ticks or after tasks says so, not "after a commit" (M17); a lag's view still runs after a commit,
         // at most once a lag)
         let ticked = said("CREATE MATERIALIZED VIEW ranked SCHEDULE 'cron 0 2 * * * UTC' AS SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", false).await?;
