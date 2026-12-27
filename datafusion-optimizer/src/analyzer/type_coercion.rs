@@ -760,11 +760,20 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
             }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
                 if self.moves_a_date(&left, op, &right)? {
-                    let days = |e: Expr| e.cast_to(&DataType::Int32, self.schema);
-                    let (left, right) = (Box::new(days(*left)?), Box::new(days(*right)?));
+                    // (each cast's field is named `days`: it is told from one a query asks for by that)
+                    let counted = |e: Expr, to: DataType| -> Result<Expr> {
+                        Ok(match e.get_type(self.schema)? == to {
+                            true => e,
+                            false => Expr::Cast(Cast::new_from_field(
+                                Box::new(e),
+                                Arc::new(Field::new("days", to, true)),
+                            )),
+                        })
+                    };
+                    let left = Box::new(counted(*left, DataType::Int32)?);
+                    let right = Box::new(counted(*right, DataType::Int32)?);
                     let sum = Expr::BinaryExpr(BinaryExpr::new(left, op, right));
-                    let day = sum.cast_to(&DataType::Date32, self.schema)?;
-                    return Ok(Transformed::yes(day));
+                    return Ok(Transformed::yes(counted(sum, DataType::Date32)?));
                 }
                 let (left, right) =
                     self.coerce_binary_op(*left, self.schema, op, *right, self.schema)?;

@@ -14,6 +14,8 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+//
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use datafusion_common::{
     DFSchemaRef, Result, assert_or_internal_err, plan_err,
@@ -126,8 +128,11 @@ pub fn assert_expected_schema(schema: &DFSchemaRef, plan: &LogicalPlan) -> Resul
 /// Asserts that the subqueries are structured properly with valid node placement.
 ///
 /// Refer to [`check_subquery_expr`] for more details of the internal invariants.
+///
+/// Each subquery is looked at by the [`check_subquery_expr`] of the expression that holds it, and by nothing else: a walk
+/// that went into it too looked twice at each level, so at one of 20 levels a million times.
 fn assert_subqueries_are_valid(plan: &LogicalPlan) -> Result<()> {
-    plan.apply_with_subqueries(|plan: &LogicalPlan| {
+    plan.apply(|plan: &LogicalPlan| {
         plan.apply_expressions(|expr| {
             // recursively look for subqueries
             expr.apply(|expr| {

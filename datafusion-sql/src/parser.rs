@@ -14,6 +14,8 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+//
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! [`DFParser`]: DataFusion SQL Parser based on [`sqlparser`]
 //!
@@ -23,7 +25,7 @@
 use datafusion_common::DataFusionError;
 use datafusion_common::config::{ConfigNonZeroUsize, SqlParserOptions};
 use datafusion_common::format::{ExplainFormat, ExplainStatementOptions};
-use datafusion_common::{Diagnostic, Span, sql_err};
+use datafusion_common::{Diagnostic, Span, plan_err, sql_err};
 use sqlparser::ast::{ExprWithAlias, Ident, OrderByOptions};
 use sqlparser::tokenizer::TokenWithSpan;
 use sqlparser::{
@@ -836,7 +838,7 @@ impl<'a> DFParser<'a> {
         {
             let raw = self.parser.parse_utility_options()?;
             let options = ExplainStatementOptions::from_utility_options(&raw)?;
-            let statement = self.parse_statement()?;
+            let statement = self.parse_explained()?;
             return Ok(Statement::Explain(ExplainStatement {
                 statement: Box::new(statement),
                 options,
@@ -851,7 +853,7 @@ impl<'a> DFParser<'a> {
             .map(|s| ExplainFormat::from_str(&s))
             .transpose()?;
 
-        let statement = self.parse_statement()?;
+        let statement = self.parse_explained()?;
 
         let options = ExplainStatementOptions {
             analyze,
@@ -864,6 +866,15 @@ impl<'a> DFParser<'a> {
             statement: Box::new(statement),
             options,
         }))
+    }
+
+    /// The statement that an `EXPLAIN` is of. Another `EXPLAIN` is refused here, as the planner refuses it, for each would be read
+    /// inside the one before it, as deep as they are many.
+    fn parse_explained(&mut self) -> Result<Statement, DataFusionError> {
+        if self.parser.peek_keyword(Keyword::EXPLAIN) {
+            return plan_err!("Nested EXPLAINs are not supported");
+        }
+        self.parse_statement()
     }
 
     /// Parse a SQL `RESET`

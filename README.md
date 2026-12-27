@@ -18,7 +18,9 @@ its last commit under `[patch.crates-io]`.
   microseconds, not of nanoseconds, which end in 2262; the numbers of an EXCEPT or INTERSECT are of the type that a UNION's are; a NULL beside
   the pattern `.*` is NULL, and not false; a window's bound may be a text cast to an INTERVAL,
   and one below nothing is refused; an aggregate in a GROUP BY is refused as one; a UNION's STRUCT has the fields of every branch while it is planned;
-  and a CSV's comment ends as its lines do, or with the file. Each file changed says so in its header.
+  a CSV's comment ends as its lines do, or with the file; and a type, an INTERVAL or an EXPLAIN is nested in others of its kind no deeper than
+  an expression may be, where each level took more of the stack. A call by another name inside others such, and a subquery inside others, no longer
+  double the time to plan at each level. Each file changed says so in its header.
 
 Why, and how a new version is made: `docs/adr-099-datafusion-with-our-changes.md`, `docs/adr-102-the-parser-with-our-changes.md` and
 `docs/agents/raise-datafusion.md` on `main`.

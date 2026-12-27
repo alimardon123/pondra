@@ -3276,6 +3276,8 @@ impl<'a> Parser<'a> {
     ///
     /// Note that we do not currently attempt to parse the quoted value.
     pub fn parse_interval(&mut self) -> Result<Expr, ParserError> {
+        // (`INTERVAL INTERVAL …` reads each inside the one before it)
+        let _guard = self.recursion_counter.try_decrease()?;
         // The SQL standard allows an optional sign before the value string, but
         // it is not clear if any implementations support that syntax, so we
         // don't currently try to parse it. (The sign can instead be included
@@ -12301,6 +12303,8 @@ impl<'a> Parser<'a> {
     fn parse_data_type_helper(
         &mut self,
     ) -> Result<(DataType, MatchedTrailingBracket), ParserError> {
+        // (a type in a type, `ARRAY<ARRAY<…`, is as deep a tree as an expression in one, for whoever walks it)
+        let _guard = self.recursion_counter.try_decrease()?;
         let dialect = self.dialect;
         self.advance_token();
         let next_token = self.get_current_token();
@@ -12736,7 +12740,9 @@ impl<'a> Parser<'a> {
 
         // (after a `>>` read for this type and the one around it, brackets are the outer one's: `STRUCT<a STRUCT<b INT>>[]`)
         if self.dialect.supports_array_typedef_with_brackets() && !trailing_bracket.0 {
+            let mut deeper = vec![];
             while self.consume_token(&Token::LBracket) {
+                deeper.push(self.recursion_counter.try_decrease()?); // (an array of the type so far)
                 // Parse optional array data type size
                 let size = self.maybe_parse(|p| p.parse_literal_uint())?;
                 self.expect_token(&Token::RBracket)?;
