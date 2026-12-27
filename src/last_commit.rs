@@ -79,9 +79,9 @@ pub(crate) async fn fixed(lake: &Lake, ctx: &SessionContext, upto: u64, text: &s
 /// The newest commit at or before `upto` of the table that `text` names as SQL does, on the session's path.
 async fn of_table(lake: &Lake, text: &str, upto: u64, scope: &crate::rights::Scope) -> Result<Newest> {
     let said = crate::text::object_of(&crate::path::table(lake, text, scope).await?);
-    anyhow::ensure!(!crate::temp::tabled(&said), crate::codes::coded("0A000", format!("{said} is a temporary table: its rows are its session's, in no commit")));
+    anyhow::ensure!(!crate::temp::tabled(&said), crate::codes::coded("0A000", format!("{said} is a temporary table: its rows are its session's, in no commit. Make it a table of the lake to ask this of it")));
     let (other, name) = crate::ddl::resolve(lake, &said).await?;
-    anyhow::ensure!(other.is_none(), crate::codes::coded("0A000", format!("{said} is another lake's table: that lake numbers its commits, and not as this one does")));
+    anyhow::ensure!(other.is_none(), crate::codes::coded("0A000", format!("{said} is another lake's table, and that lake numbers its commits itself: open that lake to ask this of it")));
     let missing = || crate::codes::coded("42P01", format!("no table {name}"));
     anyhow::ensure!(scope.knows_named(&name), missing());
     anyhow::ensure!(scope.sees_named(&name), crate::codes::coded("42501", format!("permission denied for table {name}")));
