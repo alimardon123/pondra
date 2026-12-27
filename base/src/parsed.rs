@@ -170,7 +170,8 @@ pub fn read(sql: &str) -> Result<Vec<Statement>, ParserError> {
     }
     match theirs {
         Ok(stmts) => settled_parse(sql, stmts),
-        Err(e) if reached(&e) > reached(&refused) => Err(e),
+        // (one too deep is no typo: what it read is right, and its error says no place)
+        Err(e) if e.to_string().contains(crate::balanced::REFUSED) || reached(&e) > reached(&refused) => Err(e),
         Err(_) => Err(refused),
     }
 }
