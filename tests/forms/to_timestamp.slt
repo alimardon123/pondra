@@ -1,0 +1,186 @@
+# to_timestamp answers a TIMESTAMPTZ in every session, as Postgres's and DuckDB's does (invariant 140). The answers are Postgres 16's.
+statement ok
+CREATE TABLE tts (id INT, ts TIMESTAMP, tz TIMESTAMPTZ, n BIGINT, f DOUBLE PRECISION)
+
+statement ok
+INSERT INTO tts VALUES (1, '2024-01-31 10:15:30', '2024-01-31 10:15:30+00', 1706696130, 1706696130.25), (2, '1970-01-01 00:00:00', '1970-01-01 00:00:00+00', 0, -0.5), (3, NULL, NULL, NULL, NULL)
+
+# an instant, and AT TIME ZONE the clock of a place, whether the call is beside it or in a subquery
+query TT
+SELECT to_timestamp(n)::text, to_timestamp(f)::text FROM tts ORDER BY id
+----
+2024-01-31 10:15:30+00 2024-01-31 10:15:30.25+00
+1970-01-01 00:00:00+00 1969-12-31 23:59:59.5+00
+NULL NULL
+
+query T
+SELECT (to_timestamp(n) AT TIME ZONE 'America/New_York')::text FROM tts ORDER BY id
+----
+2024-01-31 05:15:30
+1969-12-31 19:00:00
+NULL
+
+query T
+SELECT (t AT TIME ZONE 'America/New_York')::text FROM (SELECT id, to_timestamp(n) AS t FROM tts) q ORDER BY id
+----
+2024-01-31 05:15:30
+1969-12-31 19:00:00
+NULL
+
+query TT
+WITH e AS (SELECT id, to_timestamp(n) AS t FROM tts) SELECT date_trunc('day', t AT TIME ZONE 'Asia/Tokyo')::text, (t AT TIME ZONE 'Asia/Tokyo')::date::text FROM e ORDER BY id
+----
+2024-01-31 00:00:00 2024-01-31
+1970-01-01 00:00:00 1970-01-01
+NULL NULL
+
+query TT
+SELECT max(to_timestamp(n) AT TIME ZONE 'Asia/Kolkata')::text, (max(to_timestamp(n)) AT TIME ZONE 'Asia/Kolkata')::text FROM tts
+----
+2024-01-31 15:45:30 2024-01-31 15:45:30
+
+query TTTTT
+SELECT pg_typeof(to_timestamp(0)), pg_typeof(to_timestamp('2024', 'YYYY')), pg_typeof(to_timestamp(0) + INTERVAL '1 day'), pg_typeof(date_trunc('day', to_timestamp(0))), pg_typeof(to_timestamp(0) AT TIME ZONE 'UTC')
+----
+timestamp with time zone timestamp with time zone timestamp with time zone timestamp with time zone timestamp without time zone
+
+# beside a TIMESTAMP and a TIMESTAMPTZ
+query TTTT
+SELECT to_timestamp(n) = ts, to_timestamp(n) = tz, (to_timestamp(n) - ts)::text, (tz - to_timestamp(n))::text FROM tts ORDER BY id
+----
+true true 00:00:00 00:00:00
+true true 00:00:00 00:00:00
+NULL NULL NULL NULL
+
+query I
+SELECT id FROM tts WHERE ts >= to_timestamp(5) ORDER BY id
+----
+1
+
+query I
+SELECT id FROM tts WHERE tz BETWEEN to_timestamp(0) AND to_timestamp(10) ORDER BY id
+----
+2
+
+query II
+SELECT a.id, b.id FROM tts a JOIN tts b ON a.ts = to_timestamp(b.n) ORDER BY 1, 2
+----
+1 1
+2 2
+
+query T
+SELECT ts::text FROM tts WHERE ts IS NOT NULL UNION ALL SELECT to_timestamp(7)::text ORDER BY 1
+----
+1970-01-01 00:00:00
+1970-01-01 00:00:07+00
+2024-01-31 10:15:30
+
+query TTT
+SELECT greatest(to_timestamp(5), '1970-01-01 00:00:09')::text, coalesce(to_timestamp(NULL), to_timestamp(9))::text, (CASE WHEN id = 1 THEN to_timestamp(5) ELSE ts END)::text FROM tts ORDER BY id
+----
+1970-01-01 00:00:09+00 1970-01-01 00:00:09+00 1970-01-01 00:00:05+00
+1970-01-01 00:00:09+00 1970-01-01 00:00:09+00 1970-01-01 00:00:00+00
+1970-01-01 00:00:09+00 1970-01-01 00:00:09+00 NULL
+
+# its parts, its text by a template, and what it makes
+query IITTT
+SELECT extract(epoch FROM to_timestamp(n))::bigint, extract(hour FROM to_timestamp(n))::int, to_timestamp(n)::date::text, to_timestamp(n)::time::text, to_timestamp(n)::timestamp::text FROM tts ORDER BY id
+----
+1706696130 10 2024-01-31 10:15:30 2024-01-31 10:15:30
+0 0 1970-01-01 00:00:00 1970-01-01 00:00:00
+NULL NULL NULL NULL NULL
+
+query T
+SELECT to_char(to_timestamp(n), 'YYYY-MM-DD HH24:MI:SS TZ OF') FROM tts ORDER BY id
+----
+2024-01-31 10:15:30 UTC +00
+1970-01-01 00:00:00 UTC +00
+NULL
+
+query TT
+SELECT to_timestamp('05 Dec 2000', 'DD Mon YYYY')::text, to_timestamp('2024-03-01 10:00 +05', 'YYYY-MM-DD HH24:MI TZH')::text
+----
+2000-12-05 00:00:00+00 2024-03-01 05:00:00+00
+
+query TTT
+SELECT to_timestamp(1284352323.000123)::text, to_timestamp(-1)::text, to_timestamp(1.5)::text
+----
+2010-09-13 04:32:03.000123+00 1969-12-31 23:59:59+00 1970-01-01 00:00:01.5+00
+
+query T
+SELECT array_agg(to_timestamp(n) ORDER BY id)::text FROM tts WHERE id < 3
+----
+{"2024-01-31 10:15:30+00","1970-01-01 00:00:00+00"}
+
+query T
+SELECT to_json(to_timestamp(0))::text
+----
+"1970-01-01T00:00:00+00:00"
+
+statement ok
+CREATE TABLE tts2 AS SELECT id, to_timestamp(n) AS at FROM tts
+
+query TT
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'tts2' ORDER BY ordinal_position
+----
+id integer
+at timestamp with time zone
+
+query ITT
+SELECT id, at::text, (at AT TIME ZONE 'America/New_York')::text FROM tts2 ORDER BY id
+----
+1 2024-01-31 10:15:30+00 2024-01-31 05:15:30
+2 1970-01-01 00:00:00+00 1969-12-31 19:00:00
+3 NULL NULL
+
+statement ok
+INSERT INTO tts (id, ts, tz) SELECT 4, to_timestamp(100), to_timestamp(100)
+
+statement ok
+UPDATE tts SET n = 200, ts = to_timestamp(id * 50), tz = to_timestamp(id * 50) WHERE id = 3
+
+query ITT
+SELECT id, ts::text, tz::text FROM tts WHERE id > 2 ORDER BY id
+----
+3 1970-01-01 00:02:30 1970-01-01 00:02:30+00
+4 1970-01-01 00:01:40 1970-01-01 00:01:40+00
+
+statement ok
+CREATE VIEW ttv AS SELECT id, to_timestamp(n) AS at FROM tts
+
+query IT
+SELECT id, (at AT TIME ZONE 'America/New_York')::text FROM ttv ORDER BY id
+----
+1 2024-01-31 05:15:30
+2 1969-12-31 19:00:00
+3 1969-12-31 19:03:20
+4 NULL
+
+# in a session elsewhere
+statement ok
+SET TIME ZONE 'America/New_York'
+
+query TTTT
+SELECT to_timestamp(0)::text, to_timestamp(0)::timestamp::text, (to_timestamp(0) AT TIME ZONE 'UTC')::text, to_timestamp('2024-07-01 10:00', 'YYYY-MM-DD HH24:MI')::text
+----
+1969-12-31 19:00:00-05 1969-12-31 19:00:00 1970-01-01 00:00:00 2024-07-01 10:00:00-04
+
+query IT
+SELECT id, at::text FROM ttv ORDER BY id
+----
+1 2024-01-31 05:15:30-05
+2 1969-12-31 19:00:00-05
+3 1969-12-31 19:03:20-05
+4 NULL
+
+statement ok
+RESET TIME ZONE
+
+statement ok
+DROP VIEW ttv
+
+statement ok
+DROP TABLE tts
+
+statement ok
+DROP TABLE tts2

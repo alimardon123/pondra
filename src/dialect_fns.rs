@@ -345,11 +345,14 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("curdate", 0) => "current_date".into(),
         ("unix_timestamp", 0) => "CAST(floor(date_part('epoch', now())) AS BIGINT)".into(),
         ("unix_timestamp" | "unix_seconds", 1) => format!("CAST(floor({}) AS BIGINT)", epoch(t[0].as_str())),
-        ("timestamp_seconds", 1) => format!("from_unixtime({})", t[0]), // (MySQL's FROM_UNIXTIME is Pondra's own)
+        ("timestamp_seconds", 1) => format!("to_timestamp({})", t[0]), // (BigQuery's TIMESTAMP is an instant)
         ("str_to_date", 2) => {
             let Some(f) = string(a[1]) else { return Ok(None) };
             let (chrono, time) = mysql_format(f)?;
-            format!("{}({}, {})", if time { "to_timestamp" } else { "to_date" }, t[0], quote(&chrono))
+            match time {
+                true => clock_of(&t[0], quote(&chrono)),
+                false => format!("to_date({}, {})", t[0], quote(&chrono)),
+            }
         }
         // (`date_format` is DataFusion's own name for `to_char`, with chrono's codes: a format with `%` is MySQL's only when
         // it holds MySQL's `%i` (minutes), which chrono hasn't; one with a code the two read apart is refused, and one with
@@ -544,7 +547,8 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         }
         ("format_date" | "format_timestamp" | "format_datetime", 2) => format!("to_char({}, {})", t[1], t[0]),
         ("parse_date", 2) => format!("to_date({}, {})", t[1], t[0]),
-        ("parse_timestamp" | "parse_datetime", 2) => format!("to_timestamp({}, {})", t[1], t[0]),
+        ("parse_timestamp", 2) => format!("to_timestamp({}, {})", t[1], t[0]),
+        ("parse_datetime", 2) => clock_of(&t[1], &t[0]),
         ("grouping_id", n) if n >= 1 => grouping_id(&list(a)),
         // (DuckDB's functions as Pondra's own texts, each checked against DuckDB 2.0: NULL in gives NULL out)
         ("strlen", 1) => format!("CAST(octet_length({}) AS BIGINT)", t[0]), // (bytes, as DuckDB counts them, a BIGINT as its answer)
@@ -599,6 +603,10 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         _ => return Ok(None),
     }))
 }
+
+/// `x` read by `format` as a clock with no zone, which DuckDB's `strptime`, MySQL's `str_to_date` and BigQuery's
+/// `parse_datetime` answer: Pondra's `to_timestamp` answers the instant it is in the session's zone, as Postgres's does.
+pub(crate) fn clock_of(x: impl std::fmt::Display, format: impl std::fmt::Display) -> String { format!("CAST(to_timestamp({x}, {format}) AS TIMESTAMP)") }
 
 /// `grouping_id(columns)`: a grouped row's bits, one a column it is not grouped by, the first column the highest (`grouping`'s),
 /// as a BIGINT, as DuckDB and Spark give it.
@@ -2108,7 +2116,7 @@ mod tests {
         assert_eq!(said("DATEPART(weekday, d)").unwrap(), "CAST(date_part('dow', d) + 1 AS INT)");
         assert_eq!(said("DATEPART(month, d)").unwrap(), "CAST(date_part('month', d) AS INT)");
         assert_eq!(said("STR_TO_DATE('03/01/2026', '%m/%d/%Y')").unwrap(), "to_date('03/01/2026', '%m/%d/%Y')");
-        assert_eq!(said("STR_TO_DATE(s, '%d.%m.%Y %H:%i:%s')").unwrap(), "to_timestamp(s, '%d.%m.%Y %H:%M:%S')");
+        assert_eq!(said("STR_TO_DATE(s, '%d.%m.%Y %H:%i:%s')").unwrap(), "CAST(to_timestamp(s, '%d.%m.%Y %H:%M:%S') AS TIMESTAMP)");
         assert_eq!(said("UNIX_TIMESTAMP()").unwrap(), "CAST(floor(date_part('epoch', now())) AS BIGINT)");
         assert_eq!(said("DATE_TRUNC(d, MONTH)").unwrap(), "CAST(date_trunc('month', d) AS DATE)");
         assert_eq!(said("date_trunc('month', d)"), None); // (Pondra's own)

@@ -358,7 +358,8 @@ class _Str:
         return self._f("to_date") if format is None else self._f("to_date", format)
 
     def to_datetime(self, format=None):
-        return self._f("to_timestamp") if format is None else self._f("to_timestamp", format)
+        at = self._f("to_timestamp") if format is None else self._f("to_timestamp", format)
+        return Expr(f"CAST({at.sql} AS TIMESTAMP)", self.e.name)  # (a clock with no zone, as Polars' is)
 
     # --- verbs from tools/frame_verbs.json (tools/frame_verbs.py --write): don't edit by hand ---
     def to_lowercase(self):

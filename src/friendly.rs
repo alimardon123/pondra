@@ -3792,7 +3792,7 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                     _ => format!("coalesce({})", tries.join(", ")),
                 }
             }
-            _ if name == "strptime" => format!("to_timestamp({}, {})", t[0], t[1]),
+            _ if name == "strptime" => crate::dialect_fns::clock_of(&t[0], &t[1]),
             _ => return Err(crate::codes::coded("0A000", "try_strptime(s, format): the format is a literal, as DuckDB's codes are read")),
         },
         ("epoch", 1) => format!("date_part('epoch', {})", t[0]),
@@ -6731,7 +6731,7 @@ mod tests {
         assert_eq!(call("strptime(s, ['%d/%m/%Y', '%Y-%m-%d'])").unwrap(), "coalesce(try_strptime(s, '%d/%m/%Y'), duck_strptime(s, '%Y-%m-%d'))");
         assert_eq!(call("try_strptime(s, ['%d/%m/%Y', '%Y-%m-%d'])").unwrap(), "coalesce(try_strptime(s, '%d/%m/%Y'), try_strptime(s, '%Y-%m-%d'))");
         assert_eq!(call("strptime(s, ['%Y-%m-%d'])").unwrap(), "duck_strptime(s, '%Y-%m-%d')");
-        assert_eq!(call("strptime(s, col)").unwrap(), "to_timestamp(s, col)"); // (a column of formats is Postgres's, as before)
+        assert_eq!(call("strptime(s, col)").unwrap(), "CAST(to_timestamp(s, col) AS TIMESTAMP)"); // (a column of formats is Postgres's, as before)
         assert_eq!(call("aggregate(l, 'sum')").unwrap(), "array_sum(l)");
         assert_eq!(call("date_part(NULL, d)").unwrap(), "CAST(NULL AS DOUBLE)");
         assert_eq!(call("datepart(NULL, d)").unwrap(), "CAST(NULL AS DOUBLE)");
