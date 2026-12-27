@@ -18185,7 +18185,7 @@ mod tests {
             run("INSERT INTO p VALUES (1, 1, '2026-01-01 00:05:00')").await; // (the first minute is over)
             // (the joined table's first: both were packed before the two writes above too, so each is packed again beside the cut alone)
             let early = [early, [packs(&order).await, packs(&paid).await]];
-            let kept = "2026-01-01 00:00:00 a 10\n2026-01-01 00:00:00 c 30";
+            let kept = "2026-01-01T00:00:00 a 10\n2026-01-01T00:00:00 c 30";
             emit_until(&app, &node, "SELECT * FROM w ORDER BY ALL", kept).await;
             for f in early.into_iter().flatten() {
                 assert!(matches!(seq.submit(f).await.unwrap(), Outcome::Retry(r) if r.is_empty()), "packed before the cut: packed again");
@@ -18222,10 +18222,10 @@ mod tests {
             run("INSERT INTO m VALUES ('a', 'q')").await;
             run("INSERT INTO e VALUES (3, 'a', 30, '2026-01-01 00:00:30')").await;
             run("INSERT INTO e VALUES (4, 'a', 1, '2026-01-01 00:01:05'), (5, 'a', 2, '2026-01-01 00:01:06')").await; // (the first minute is over)
-            emit_until(&app, &node, "SELECT * FROM alone ORDER BY ALL", "2026-01-01 00:00:00 3 60").await;
-            emit_until(&app, &node, "SELECT * FROM joined ORDER BY ALL", "2026-01-01 00:00:00 p 3 60\n2026-01-01 00:00:00 q 3 60").await;
+            emit_until(&app, &node, "SELECT * FROM alone ORDER BY ALL", "2026-01-01T00:00:00 3 60").await;
+            emit_until(&app, &node, "SELECT * FROM joined ORDER BY ALL", "2026-01-01T00:00:00 p 3 60\n2026-01-01T00:00:00 q 3 60").await;
             run("INSERT INTO e VALUES (6, 'a', 3, '2026-01-01 00:02:00')").await; // (and the second, all of it in the log)
-            emit_until(&app, &node, "SELECT * FROM alone ORDER BY ALL", "2026-01-01 00:00:00 3 60\n2026-01-01 00:01:00 2 3").await;
+            emit_until(&app, &node, "SELECT * FROM alone ORDER BY ALL", "2026-01-01T00:00:00 3 60\n2026-01-01T00:01:00 2 3").await;
             assert_eq!(run("SELECT sum(late_rows) FROM pondra.flows").await, "0");
             marks.abort();
         }
