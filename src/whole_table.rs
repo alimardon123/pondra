@@ -115,7 +115,6 @@ fn opens(tokens: &[Solid], last: usize, w: K) -> bool {
 /// call's `f(TABLE t)` are none.)
 fn is_query(tokens: &[Solid], i: usize) -> bool {
     let word = |i: usize| word(tokens, i);
-    let before = |i: usize, n: usize| i.checked_sub(n).and_then(word);
     // (DuckDB's `CREATE MACRO m() AS TABLE SELECT …` says that the macro gives a table)
     let named = matches!(tokens.get(i + 1).map(|t| t.token), Some(Token::Word(w)) if w.quote_style.is_some() || !matches!(w.keyword, K::SELECT | K::FROM | K::WITH | K::VALUES | K::TABLE | K::FUNCTION));
     if word(i) != Some(K::TABLE) || !named {
