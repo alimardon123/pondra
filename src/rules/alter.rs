@@ -323,8 +323,10 @@ pub fn relations_renamed(sql: &str, to: &dyn Fn(&str) -> Option<String>) -> Opti
     }
     // (one that changes its schema alone keeps its last part, and a qualifier of it is then written whole: `s.t.c`)
     let taken = |m: &Move| {
-        let (old, new) = (m.parts.last().map(ident), crate::text::split(&m.new).1);
-        facts.aliases.iter().any(|a| Some(a) == old.as_ref()) || old.as_deref() != Some(new) && facts.used.iter().any(|u| u == new)
+        let (old, (schema, new)) = (m.parts.last().map(ident), crate::text::split(&m.new));
+        // (nor may an alias be the new schema's name: `s.t.c` is a field of `x AS s`'s column `t` before it is a column of `s.t`)
+        let in_schema = !m.aliased && schema != m.schema() && facts.aliases.iter().any(|a| a == schema);
+        in_schema || facts.aliases.iter().any(|a| Some(a) == old.as_ref()) || old.as_deref() != Some(new) && facts.used.iter().any(|u| u == new)
     };
     if facts.moves.iter().any(taken) {
         return None;
@@ -349,6 +351,16 @@ struct Move {
     parts: Vec<ast::Ident>,
     aliased: bool,
     new: String,
+}
+
+impl Move {
+    /// Its schema as written: `public` for a bare name.
+    fn schema(&self) -> String {
+        match self.parts.len() {
+            1 => crate::text::PUBLIC.to_string(),
+            n => ident(&self.parts[n - 2]),
+        }
+    }
 }
 
 /// What `relations_renamed` walks a query for: its moving relations, every alias and CTE name (`aliases`, and with the other
@@ -444,15 +456,11 @@ fn ends_with(whole: &[ast::Ident], part: &[ast::Ident]) -> bool {
 }
 
 /// The edit that makes the name `parts` (as written: a table's, or a qualifier's) name `m`'s new name: its last part where the
-/// schema stays (`m`'s as written: the one before its last part, `public` for a bare name), else the whole name.
+/// schema stays, else the whole name.
 fn renamed_part(at: &crate::text::Offsets<'_>, parts: &[ast::Ident], m: &Move) -> Option<(usize, usize, String)> {
     let (schema, table) = crate::text::split(&m.new);
-    let was = match m.parts.len() {
-        1 => crate::text::PUBLIC.to_string(),
-        n => ident(&m.parts[n - 2]),
-    };
     let (first, last) = (parts.first()?.span, parts.last()?.span);
-    if schema == was {
+    if schema == m.schema() {
         let (a, b) = at.range(last)?;
         return Some((a, b, crate::objects::ident(table)));
     }
@@ -867,6 +875,8 @@ mod tests {
         assert_eq!(r("SELECT x.id FROM t AS x JOIN v ON x.id = v.id", &s).as_deref(), Some("SELECT x.id FROM s.t AS x JOIN v ON x.id = v.id"));
         assert_eq!(r("SELECT s.t.id FROM s.t", &[("s.t", "t")]).as_deref(), Some("SELECT public.t.id FROM public.t"));
         assert_eq!(r("SELECT t.id FROM t AS t", &s), None);
+        assert_eq!(r("SELECT t.id FROM t JOIN x AS s ON t.id = s.id", &s), None);
+        assert_eq!(r("SELECT y.id FROM t AS y JOIN x AS s ON y.id = s.id", &s).as_deref(), Some("SELECT y.id FROM s.t AS y JOIN x AS s ON y.id = s.id"));
         assert_eq!(r("WITH t AS (SELECT 1 AS id) SELECT id FROM t", &s), None);
         assert_eq!(r("SELECT x.id FROM t AS x", &t).as_deref(), Some("SELECT x.id FROM u AS x"));
         assert_eq!(r("SELECT t.c FROM t", &t).as_deref(), Some("SELECT u.c FROM u"));
