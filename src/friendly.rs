@@ -820,6 +820,19 @@ fn negated(not: bool, found: Expr) -> Expr {
     }
 }
 
+/// `x` of `x AT TIME ZONE z`, where a `to_timestamp(…)` is the moment it names, as in Postgres and DuckDB: in a session in UTC it
+/// answers a TIMESTAMP (invariant 140), which `AT TIME ZONE` would read as a time of day in `z`.
+pub(crate) fn instant(x: &Expr) -> Expr {
+    let mut bare = x;
+    while let Expr::Nested(e) = bare {
+        bare = e;
+    }
+    match bare {
+        Expr::Function(f) if crate::text::object(&f.name).starts_with("to_timestamp") || crate::text::object(&f.name) == "from_unixtime" => templated("CAST($_1 AS TIMESTAMPTZ)", &[x.clone()]),
+        _ => x.clone(),
+    }
+}
+
 /// DuckDB's `GLOB`, which binds as LIKE does: `Precedence::Like`, 19 (`prec_value` in dialect/mod.rs).
 const GLOB: u8 = 19;
 
@@ -4053,7 +4066,7 @@ fn expression(e: &mut Expr) -> Result<()> {
     }
     // (`x AT TIME ZONE z`, which DataFusion plans as a cast to x's zone and not as Postgres answers: `pondra_at_time_zone(x, z)`)
     if let Expr::AtTimeZone { timestamp, time_zone } = e {
-        *e = templated("pondra_at_time_zone($_1, $_2)", &[(**timestamp).clone(), (**time_zone).clone()]);
+        *e = templated("pondra_at_time_zone($_1, $_2)", &[instant(timestamp), (**time_zone).clone()]);
         return Ok(());
     }
     // (DuckDB's `a // b`: a whole number of two whole numbers, toward zero, and a plain division of any other two, which is
@@ -6839,6 +6852,7 @@ mod tests {
             ControlFlow::<()>::Continue(())
         });
         assert_eq!(e.to_string(), "pondra_at_time_zone(ts, 'UTC')");
+        assert_eq!(instant(&expr("(to_timestamp(0))").unwrap()).to_string(), "CAST((to_timestamp(0)) AS TIMESTAMPTZ)");
         assert!(wants_marked("SELECT ts AT TIME ZONE 'UTC' FROM t"));
         assert!(!wants_marked("SELECT zone FROM t"));
     }
