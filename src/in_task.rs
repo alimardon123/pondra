@@ -48,7 +48,18 @@ pub(crate) fn numbered(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>) -> 
     }
     let run = |p: usize| {
         let mut one = RecordBatchReceiverStream::builder(plan.schema(), 1);
-        one.run_input(plan.clone(), p, task.clone());
+        let (plan, task, to) = (plan.clone(), task.clone(), one.tx());
+        one.spawn(async move {
+            let mut rows = plan.execute(p, task)?;
+            drop(plan); // (held on, it would be let go later than what it reads)
+            while let Some(b) = rows.next().await {
+                let last = b.is_err();
+                if to.send(b).await.is_err() || last {
+                    break; // (no one asks for more, or the partition failed)
+                }
+            }
+            Ok(())
+        });
         one.build().map_ok(move |b| (p, b))
     };
     Ok(select_all((0..parts).map(run)).boxed())
