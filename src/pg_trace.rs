@@ -362,7 +362,7 @@ fn quoted(s: &str) -> ast::Ident { ast::Ident::with_quote('"', s) }
 /// the front reads it (`parsed::read`), so a form the fallback dialect's hooks read (a list comprehension, a lambda) is
 /// a statement here too, and RETURNING and a WITH that writes are found in it (11-09 audit L11).
 pub(crate) fn one(sql: &str) -> Option<Statement> {
-    let mut parsed = crate::parsed::read(&crate::grouping::text(sql)).ok()?;
+    let mut parsed = crate::parsed::read(&crate::passes::get().text(&crate::grouping::text(sql)).ok()?).ok()?;
     (parsed.len() == 1).then(|| parsed.pop()).flatten()
 }
 

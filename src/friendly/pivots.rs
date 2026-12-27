@@ -56,13 +56,14 @@ fn read(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError
     let r = Rest::of(p);
     let solid: Vec<Solid> = (0..r.len()).map(|i| Solid { token: r.token(i), start: i, end: i }).collect();
     // (from the last: one in another's table is written before it)
-    let edit = match (0..r.len()).rev().find(|&i| is_query(&r, &solid, i)) {
-        Some(i) => as_factor(&r, i),
-        None => (0..r.len()).rev().find_map(|i| in_one_for(&r, i))?,
+    let (at, edit) = match (0..r.len()).rev().find(|&i| is_query(&r, &solid, i)) {
+        Some(i) => (i, as_factor(&r, i)),
+        None => (0..r.len()).rev().find_map(|i| in_one_for(&r, i).map(|edit| (i, edit)))?,
     };
     match edit {
         Ok(edit) => spliced(d, p, vec![edit]),
-        Err(e) => Some(Err(ParserError::ParserError(e))),
+        // (at its last word: a refusal that reached further than generic's is the one that is told, `parsed::read`)
+        Err(e) => Some(Err(ParserError::ParserError(format!("{e}{}", r.ends_at(r.level_end(at + 1).max(1) - 1))))),
     }
 }
 
@@ -632,7 +633,7 @@ mod tests {
             assert_eq!(crate::parsed::read(sql).unwrap(), Parser::parse_sql(&GenericDialect {}, wrote).unwrap(), "{sql}");
         }
         for (sql, said) in [
-            ("PIVOT t", "PIVOT: ON names the column (PIVOT orders ON item USING sum(amount))"),
+            ("PIVOT t", "PIVOT: ON names the column (PIVOT orders ON item USING sum(amount)) at Line: 1, Column: 8"),
             ("PIVOT t ON (a, b)", "a row isn't one value; pivot on its columns (a, b)"),
             ("PIVOT t ON a, b IN (SELECT 1)", "lists a column's values one by one"),
             ("UNPIVOT t", "UNPIVOT: ON names the columns"),
@@ -647,7 +648,7 @@ mod tests {
     #[test]
     fn a_pivot_is_an_aggregation() {
         let written = |sql: &str, found: Vec<Option<Vec<Column>>>| {
-            let q = crate::parsed::query(sql).unwrap();
+            let Ok([Statement::Query(q)]) = crate::parsed::read(sql).map(|s| <[Statement; 1]>::try_from(s).unwrap()) else { panic!("a query: {sql}") };
             let SetExpr::Select(select) = *q.body else { panic!("a select") };
             match &select.from[0].relation {
                 t @ TableFactor::Pivot { .. } => pivot(t, found),
