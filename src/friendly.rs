@@ -3878,12 +3878,12 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                 },
             };
             // (a NULL pattern is a NULL answer, as a NULL text is)
-            let (pattern, given) = match string_of(a[1]) {
-                Some(p) => (quote(&format!("({p})")), format!("({}) IS NOT NULL", t[0])), // (the whole match is the first group: the pattern's own come after)
-                None => (format!("('(' || {} || ')')", t[1]), format!("({}) IS NOT NULL AND ({}) IS NOT NULL", t[0], t[1])), // (`||`, as concat would read a NULL as '')
+            let (pattern, flags) = crate::dialect_fns::duck_pattern(a[1], flags.copied())?;
+            let (pattern, given) = match pattern {
+                Ok(p) => (quote(&format!("({p})")), format!("({}) IS NOT NULL", t[0])), // (the whole match is the first group: the pattern's own come after)
+                Err(p) => (format!("('(' || {p} || ')')"), format!("({}) IS NOT NULL AND ({}) IS NOT NULL", t[0], t[1])), // (`||`, as concat would read a NULL as '')
             };
-            let flags = flags.map(|f| format!(", {}", Printed(f))).unwrap_or_default();
-            let at = |g: usize| format!("coalesce(regexp_match({s}, {pattern}{flags})[{g}], CASE WHEN {given} THEN '' END)", s = t[0]);
+            let at = |g: usize| format!("coalesce(regexp_match({s}, {pattern}, {flags})[{g}], CASE WHEN {given} THEN '' END)", s = t[0]);
             let Some(names) = names else { return Ok(Some(at(group as usize))) };
             // (a struct of the groups by those names, each `''` where nothing matches, NULL for a NULL text)
             if let Some(groups) = string_of(a[1]).and_then(|p| regex::Regex::new(p).ok()).map(|r| r.captures_len() - 1) {
@@ -5114,9 +5114,16 @@ fn name_holds(body: &Expr, param: &str, name: &str) -> Result<bool> {
                     ("starts_with" | "prefix" | "startswith", 2) => Held::Bool(t(0)?.starts_with(&t(1)?)),
                     ("ends_with" | "suffix" | "endswith", 2) => Held::Bool(t(0)?.ends_with(&t(1)?)),
                     ("contains", 2) => Held::Bool(t(0)?.contains(&t(1)?)),
-                    // (as written, or both as a regexp_like by the time they are read: `lambda_matches`, `dialect_fns::call`)
-                    ("regexp_matches" | "regexp_like", 2) => matched(a[0], t(1)?, false)?,
-                    ("regexp_full_match", 2) => matched(a[0], full_match(&t(1)?), false)?,
+                    // (as written, or both as a regexp_like by the time they are read, with options in Postgres's letters: `lambda_matches`,
+                    // `dialect_fns::call`)
+                    ("regexp_matches" | "regexp_like" | "regexp_full_match", 2 | 3) => {
+                        let options = if vals.len() == 3 { t(2)? } else { String::new() };
+                        let re = match n.as_str() {
+                            "regexp_full_match" => crate::pg_matches::regex(&full_match(&t(1)?), &crate::pg_matches::duck_flags(&options)?)?,
+                            _ => crate::pg_matches::regex(&t(1)?, &options)?,
+                        };
+                        Held::Bool(re.is_match(&t(0)?))
+                    }
                     _ => bail!(refused_body(e)),
                 }
             }
@@ -6345,6 +6352,8 @@ mod tests {
         assert_eq!(held("c -> c LIKE 'id\\_'"), Vec::<&str>::new());
         assert_eq!(held("c -> c LIKE 'i!d%' ESCAPE '!'"), ["id", "idx"]);
         assert_eq!(held("c -> regexp_full_match(c, 'i.*')"), ["id", "idx"]);
+        assert_eq!(held("c -> regexp_full_match(c, 'n.*', 'i')"), ["Name"]);
+        assert_eq!(held(r"c -> regexp_like(c, '\A(?:N.*)\z', 'pi')"), ["Name"]); // (the same, as `dialect_fns::call` writes it)
         assert_eq!(held("c -> starts_with(c, 'i') AND NOT ends_with(c, 'x')"), ["id"]);
         let (p, b) = body("c -> md5(c) = 'x'");
         assert!(name_holds(&b, &p, "id").unwrap_err().to_string().contains("reads md5"));
@@ -6685,7 +6694,7 @@ mod tests {
             "strptime('x''''y', f)",
             "epoch('x''''y')",
             "regexp_extract('x''''y', '(.)')",
-            "regexp_extract(s, '(.)', 'x''''y')",
+            "regexp_extract(s, 'x''''y', 0, 'i')",
             "date_diff('day', 'x''''y', b)",
             "dateadd(day, 1, 'x''''y')",
             "date_add('x''''y', 1)",
@@ -6883,8 +6892,8 @@ mod tests {
         assert_eq!(call("count_if(k = 1) OVER (ORDER BY j)").unwrap(), "count(CASE WHEN k = 1 THEN 1 END) OVER (ORDER BY j)");
         assert_eq!(call("countif(k)").unwrap(), "count(CASE WHEN k THEN 1 END)");
         assert_eq!(call("isodow(d)").unwrap(), "CAST((CAST(date_part('dow', d) AS BIGINT) + 6) % 7 + 1 AS BIGINT)");
-        assert_eq!(call("regexp_full_match(y, '[pq]')").unwrap(), "regexp_like(y, '\\A(?:[pq])\\z')");
-        assert_eq!(call("regexp_full_match(y, p, 'i')").unwrap(), "regexp_like(y, '\\A(?:' || (p) || ')\\z', 'i')");
+        assert_eq!(call("regexp_full_match(y, '[pq]')").unwrap(), "regexp_like(y, '\\A(?:[pq])\\z', 'p')");
+        assert_eq!(call("regexp_full_match(y, p, 'i')").unwrap(), "regexp_like(y, '\\A(?:' || (p) || ')\\z', 'pi')");
         assert_eq!(call("make_timestamp(1000000)").unwrap(), "to_timestamp_micros(1000000)");
         // (DuckDB's names: their answers are in `tests/forms/duck_names.slt`)
         assert_eq!(call("editdist3(a, b)").unwrap(), "levenshtein(a, b)");

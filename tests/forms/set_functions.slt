@@ -182,6 +182,11 @@ SELECT COLUMNS(c -> regexp_full_match(c, 'b.')) FROM (SELECT 1 AS ab, 2 AS ba, 3
 ----
 2
 
+query I
+SELECT COLUMNS(c -> regexp_full_match(c, 'B.', 'i')) FROM (SELECT 1 AS ab, 2 AS ba, 3 AS bcd) AS t
+----
+2
+
 # In an array of a query, which is how Postgres's own queries read one group of each match
 query T
 SELECT array_to_string(ARRAY(SELECT (regexp_matches('a1b2', '(\d)', 'g'))[1]), ',')

@@ -987,7 +987,7 @@ each letter on its own, so a letter never becomes two.
 | `s GLOB 'p*'` | a glob: `*` any run of characters, `?` one, `[…]` a class and `[!…]` none of its characters. Case counts | `'tea' GLOB 't*'` is `true` |
 | `like_escape(s, p, e)` | LIKE with `e` as the escape character. Its NOT and ILIKE forms too | `like_escape('50%', '50!%', '!')` is `true` |
 | `regexp_escape(s)` | the text with each regular expression character escaped | `regexp_escape('a.b')` is `a\.b` |
-| `regexp_extract(s, re[, group])` | the text of a group, or of the whole match when no group is named. `''` when nothing matches | `regexp_extract('order A12', '([A-Z])([0-9]+)', 2)` is `12` |
+| `regexp_extract(s, re[, group])` | the text of a group, or of the whole match when no group is named. `''` when nothing matches. `.` stops at a line's end, as in DuckDB: `regexp_extract(s, re, 0, 's')` lets it go on | `regexp_extract('order A12', '([A-Z])([0-9]+)', 2)` is `12` |
 | `regexp_extract(s, re, ['l', 'd'])` | a struct of the named groups | `regexp_extract('ab-12', '(?P<l>[a-z]+)-(?P<d>[0-9]+)', ['l', 'd'])` is `{l: ab, d: 12}` |
 | `regexp_extract_all(s, re[, group])` | a list of each match's group | `regexp_extract_all('a1b22', '[0-9]+')` is `[1, 22]` |
 | `regexp_matches(s, re)` | the groups of the first match, as a list. No row where nothing matches | `regexp_matches('a1b22', '[0-9]+')` is `[1]` |
