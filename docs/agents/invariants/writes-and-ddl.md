@@ -166,7 +166,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    INDEX` on columns is a UNIQUE constraint (invariant 236), on anything else refused.
    `harness.py registry`: an index through a column's rename, a table's rename and drops; refusals.
 236. **A UNIQUE holds because only the leader's check writes its table** (`constraints.rs`, ADR-057):
-   every SQL write to a table with an enforced UNIQUE goes to the change path (`write::changes`),
+   every SQL write that may give an enforced UNIQUE a value goes to the change path (`write::changes`; 664 for the others),
    whose `constraints::check` runs under the lake's lock against the table at `visible()`, and the
    sequencer takes that table's rows only from a flush the change path made (`Flush::checked`,
    never sent between nodes; the sequencer's check, `log::commit`). The other doors refuse the table by name. A
@@ -230,7 +230,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    retry, a second statement and a failover to one load; the record `ld/{folder}/{sha256(file)}` is
    written in the commit that records the file's rows, and the old version's job mark deleted there.
    Records follow the table's folder through renames, drops and clones, and go 64 days after their load
-   (`PONDRA_LOAD_RETENTION_SECS`). `harness.py loads`.
+   (`PONDRA_LOAD_RETENTION_SECS`). Small files that read alike land in one commit,
+   each with its own mark and record, all or none (invariant 630). `harness.py loads`.
 395. **RETURNING answers the rows the write worked out, never rows read back** (`returning.rs`: `wrote`
    from `write::run_listed`, `txn::autocommit_as`, `insert_as` and `txn::statement`). A change the
    leader would work out (`write::changes`) runs as a transaction of its own (`txn::alone`) in the
@@ -375,7 +376,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 561. **A keyed write's keys are looked up again when rows came in after they were** (`log::Looked`, `Src::keys`, `Ack::met`,
    `log::met`, `txn::insert_as`, `txn::Tried::Met`): an autocommitted INSERT, UPDATE or MERGE says the commit its keys were looked
    up as of; the leader refuses its rows, unwritten, when a row of the table came after that commit (one under a key lock meets only
-   the rows of an INSERT over `LOCK_MAX`, which takes none: a COMMIT and a change the leader carries out wait for it at the gate). So two writes of one new key are refused (23505) whichever comes first, and
+   the rows of an INSERT over `LOCK_MAX`, which takes none: a change the leader carries out waits for it at the gate, and a COMMIT too or is sent back for it, 657). So two writes of one new key are refused (23505) whichever comes first, and
    a big INSERT over `LOCK_MAX` that meets one is sent again, `alone` (`Looked::alone`):
    its leader looks the keys up again and lands the rows itself (`constraints::landed_alone`), under `Sequencer::alone`'s hold, which
    ordinary appends of the table wait for and a DDL's hold or a pause sends back. That takes no lake lock, which a tiering pass

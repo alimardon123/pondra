@@ -957,11 +957,11 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
     let whole = texts.then(|| crate::path::Whole::new(lake, &visible, functions, types.iter().filter(|t| public(&t.schema)).map(|t| t.name.clone()), scope)).flatten();
     let mut indexes = vec![];
     let mut made = vec![];
-    for (k, i) in lake.cat.scan::<crate::index::Index>("ix/", "ix0").await? {
+    for (k, i) in crate::index::every(lake).await? {
         let table = oid("r", &i.table);
         if rels.iter().any(|r| r.oid == table) {
-            let meta = lake.cat.meta(&crate::store::table_key(&i.table)).await?;
-            made.push((k[3..].to_string(), table, i, meta));
+            let meta = crate::write::entry_as_read(lake, None, &i.table).await?;
+            made.push((k, table, i, meta));
         }
     }
     made.extend(crate::temp::indexes().into_iter().map(|(name, i, meta)| (name, oid("tmp", crate::temp::bare(&i.table)), i, Some(meta)))); // (the session's own tables')
