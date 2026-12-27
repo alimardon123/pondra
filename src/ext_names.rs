@@ -1079,7 +1079,7 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
     // (a type said that is no number is read as the text the file writes, and cast as SQL casts it: a CSV's list too, and each value
     // inside a JSON list or object)
     let written = |f: &Field| match (spec.format.as_str(), f.data_type()) {
-        _ if guessed(f) || f.name().starts_with(crate::file_numbers::LACKS) => None, // (one the reader itself makes, for COPY INTO)
+        _ if guessed(f) => None,
         ("csv", t) if t.is_nested() || crate::leaves::worded(t) => Some(DataType::Utf8),
         ("json", t) => crate::leaves::in_texts(t),
         _ => None,
