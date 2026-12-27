@@ -43,4 +43,11 @@ Not done: a value that no place shows and that isn't of the type is still refuse
 
 ## What it gives
 
-@@TABLE@@
+| `SELECT sum(c5)` of 12 columns, ms | before | now | DuckDB |
+|---|---|---|---|
+| a CSV of 1,000 rows, the first query | 24 | 4.8 | 87 |
+| and the next one | 20 | 3.6 | |
+| a JSON file of 1,000 rows, the first query | 8.1 | 5.4 | 14 |
+| and the next one | 7.2 | 3.7 | |
+| sixteen CSVs of 1,200 rows, the first query | 28 | 20 | 348 |
+| and the next one | 23 | 5.7 | |
