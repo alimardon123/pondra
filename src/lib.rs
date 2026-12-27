@@ -238,6 +238,7 @@ mod windows_whole; // (a window whose functions read whole groups, answered many
 mod first_values; // (`first_value` and `last_value` of each group by packed keys: `arg_max`)
 mod windows_by_batch; // (a window over rows sorted by group, answered a batch at a time: DataFusion's stays for the rest)
 mod best_rows; // (each group's best few rows held before the sort of a `row_number() … <= 3`: beside `first_rows`)
+mod any_groups; // (the groups a LIMIT with no ORDER BY gives, picked before they are made)
 mod first_rows; // (each group's first row held before the sort of a `row_number() … = 1`)
 mod nans;
 mod true_orders;
@@ -261,6 +262,7 @@ mod keys_first;
 mod best_pages;
 #[cfg(feature = "lake")] mod word_lists; // (a scan of files asks their word lists what its filter asks: ADR-138)
 mod same_names;
+mod same_values; // (whether a plan whose select lists were moved still gives the values it gave)
 mod another_value;
 mod apart;
 mod late_rows;

@@ -521,6 +521,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    be kept so and the next not. A type whose equal values aren't equal bits (an interval) keeps DataFusion's; a float's come here as
    `pondra_order_key` made them. `create_group_accumulator` is the one place that says which accumulator an aggregate has.
    `cargo test --lib distinct::`
+674. **The groups a LIMIT picks before they are made are the same in every partition, and every row of theirs counts** (ADR-196,
+   `any_groups.rs`). One first batch picks them, for all partitions of one step, before any row is dropped; a step made anew (a recursive
+   query's next round) picks anew. Never in a spread query's slice: each node would pick its own, so the rule leaves those plans and `spmd::spread` refuses
+   the step. Where the first batch has fewer groups than the LIMIT asks for, no row is ever dropped, or fewer than there are would be given.
+   `a_limit_with_no_order_gives_whole_groups`, `every_row_counts_where_the_groups_are_few`, `a_query_that_says_which_groups_is_left_as_it_is`,
+   `few_groups_are_told_by_the_rows_that_bring_no_new_one`
 594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
    only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
    first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
