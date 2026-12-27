@@ -18424,7 +18424,7 @@ mod tests {
                 assert_eq!(got, "5 2024-01-02 77 x 1.25 true 2024-01-02T01:04:05Z [1, 2]", "{table}: the late row");
                 assert_eq!(run(format!("SELECT count(*), min(u), max(u) FROM {table} WHERE id = 1500")).await, format!("{files} 6b1e9a3e-1111-4222-8333-444455556666 6b1e9a3e-1111-4222-8333-444455556666"));
                 let others = run(format!("SELECT DISTINCT n, \"Day\", t, e, f, z, l FROM {table} WHERE id < 1500")).await;
-                assert_eq!(others, "7 2020-02-02 none 1.50 false 2020-02-02 00:00:00+00 [9]", "{table}: the rest");
+                assert_eq!(others, "7 2020-02-02 none 1.50 false 2020-02-02T00:00:00Z [9]", "{table}: the rest");
                 let each = run(format!("SELECT count(*), count(DISTINCT u), count(DISTINCT s), count(DISTINCT own) FROM {table}")).await;
                 assert_eq!(each, format!("{} {} {} {}", 1501 * files, 1500 * files + 1, 1500 * files + 1, 1501 * files), "{table}: a default is worked out for each row");
             }
