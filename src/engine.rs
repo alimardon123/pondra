@@ -281,7 +281,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::file_formats::FileFormats>().add(&crate::file_formats::parquet::PARQUET); // (a table's data files: Parquet, the default)
         #[cfg(feature = "vortex")]
         r.section_mut::<crate::file_formats::FileFormats>().add(&crate::file_formats::vortex::VORTEX); // (and Vortex's, in a build with its feature)
-        r.section_mut::<crate::answer::Shown>().set(crate::column_types::show_of, crate::column_types::marked); // (a JSON or CSV answer shows it as text, an Arrow one says its type)
+        r.section_mut::<crate::answer::Shown>().set(crate::column_types::show_of, crate::column_types::marked, crate::casts::texts); // (a JSON or CSV answer shows it as text, an Arrow one says its type)
         r.section_mut::<crate::answer::Agent>().set(crate::set::agent_budget); // (`?format=agent`: the session's byte budget)
         let passes = r.section_mut::<crate::passes::Passes>();
         for p in [crate::collations::pass(), crate::kept::pass(), crate::dialect_stmts::pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass(), crate::temp::pass(), crate::meant::pass(), crate::using::pass(), crate::sort_names::pass(), crate::headings::pass(), crate::folded::pass(), crate::dotted_keys::pass(), crate::twins::pass(), crate::whole_table::pass()].into_iter().chain(crate::friendly::passes()) {
@@ -405,16 +405,17 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
 
 /// `pondra.functions`' columns: a function's name, whether it is a `scalar`, `aggregate`, `window` or `table` function,
 /// and the set that gives it, its `source` (`datafusion` for DataFusion's own, else its extension's: `engine`, `spark`, `postgres`…);
-/// a name refused where it is called has what it says in `refused` and its SQLSTATE in `code`. `about` and `example` are
-/// its `documentation()`'s description and syntax example (null where it has none: a table function's, a refused name's).
+/// a name refused where it is called has what it says in `refused` and its SQLSTATE in `code`. `about`, `example` and `topic`
+/// are its line of `function_texts.tsv`, else what its `documentation()` says (null for a refused name).
 const FUNCTION_COLUMNS: &[(&str, crate::lists::Cell)] = {
     use crate::lists::Cell::Text;
-    &[("name", Text), ("kind", Text), ("source", Text), ("refused", Text), ("code", Text), ("about", Text), ("example", Text)]
+    &[("name", Text), ("kind", Text), ("source", Text), ("refused", Text), ("code", Text), ("about", Text), ("example", Text), ("topic", Text)]
 };
 
 /// One row per function a session has, made as `session` makes one: DataFusion's, then each set in turn, a name the
 /// set added or took over being its. A lake's own routines are `pondra.routines`'.
 fn functions(r: &crate::registry::Registry) -> Vec<serde_json::Value> {
+    use crate::function_texts::TEXTS;
     use std::collections::BTreeMap;
     fn names<T>(m: &std::collections::HashMap<String, Arc<T>>) -> impl Iterator<Item = (&String, usize)> {
         m.iter().map(|(n, f)| (n, Arc::as_ptr(f) as *const () as usize))
@@ -456,12 +457,16 @@ fn functions(r: &crate::registry::Registry) -> Vec<serde_json::Value> {
         _ => None, // (a table function has none)
     };
     let mut rows: Vec<serde_json::Value> = set.iter().map(|((name, kind), (set, _))| {
-        let d = documented(name, kind);
-        serde_json::json!({"name": name, "kind": kind, "source": set, "refused": null, "code": null, "about": d.map(|d| &d.description), "example": d.map(|d| &d.syntax_example)})
+        let own = documented(name, kind).map(|d| (d.description.as_str(), d.syntax_example.as_str())).unzip();
+        let (about, example) = crate::function_texts::said(name, own);
+        serde_json::json!({"name": name, "kind": kind, "source": set, "refused": null, "code": null, "about": about, "example": example, "topic": TEXTS.get(name.as_str()).map(|t| t.topic)})
     }).collect();
+    // (and the names Pondra writes as other functions, DuckDB's `arg_max`: they are only in the texts)
+    let has: std::collections::HashSet<&str> = set.keys().map(|(name, _)| name.as_str()).collect();
+    rows.extend(TEXTS.iter().filter(|(n, _)| !has.contains(*n)).map(|(n, t)| serde_json::json!({"name": n, "kind": t.kind(), "source": "names", "refused": null, "code": null, "about": t.about, "example": t.example, "topic": t.topic})));
     // (and the names refused where they are called, with what each says: none is a function, a test checks)
     let refused = r.find::<crate::refusals::Refusals>().into_iter().flat_map(|f| f.names()).filter(|n| n.kind == crate::refusals::Named::Function);
-    rows.extend(refused.map(|n| serde_json::json!({"name": n.name, "kind": null, "source": n.extension, "refused": n.said(), "code": n.code, "about": null, "example": null})));
+    rows.extend(refused.map(|n| serde_json::json!({"name": n.name, "kind": null, "source": n.extension, "refused": n.said(), "code": n.code, "about": null, "example": null, "topic": null})));
     rows.order_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     rows
 }
@@ -1439,12 +1444,14 @@ mod tests {
             [set("abs", "scalar"), set("pmod", "scalar"), set("pondra_json_text", "scalar"), set("quote_ident", "scalar"), set("ai_embed", "scalar"), set("pondra_match", "window"), set("sum", "aggregate"), set("generate_series", "table"), set("to_timestamp", "scalar")],
             [Some("datafusion"), Some("spark"), Some("engine"), Some("postgres"), Some("ai"), Some("match_recognize"), Some("engine"), Some("postgres"), Some("postgres")].map(|s| s.map(String::from))
         );
+        let arg_max = rows.iter().find(|r| r["name"] == "arg_max").expect("a name written as another function is listed");
+        assert_eq!((&arg_max["kind"], &arg_max["source"], &arg_max["topic"]), (&"aggregate".into(), &"names".into(), &"Aggregates".into()));
         for _ in 0..4 {
             assert_eq!(crate::lists::rows(list), rows, "the same list every time (`to_timestamp`'s set changed from run to run)");
         }
         let ctx = session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
         let state = ctx.state();
-        assert_eq!(rows.iter().filter(|r| r["kind"] == "scalar").count(), state.scalar_functions().len(), "every scalar function a session has, once");
+        assert_eq!(rows.iter().filter(|r| r["kind"] == "scalar" && r["source"] != "names").count(), state.scalar_functions().len(), "every scalar function a session has, once");
     }
 
     /// A session answers as a node's does: one value per query, from the functions the session has.

@@ -11,7 +11,7 @@ use crate::sorts::Sorts;
 use crate::passes::{Hook, Parse};
 use datafusion::sql::sqlparser::ast::{Expr, Statement};
 use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect, PostgreSqlDialect};
-use datafusion::sql::sqlparser::keywords::Keyword;
+use datafusion::sql::sqlparser::keywords::{Keyword, RESERVED_FOR_COLUMN_ALIAS};
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
 use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 use std::cell::RefCell;
@@ -319,6 +319,10 @@ macro_rules! generic_methods {
     };
 }
 
+/// Whether a select item may be called `kw` with no AS before it. GenericDialect takes ON too, a reserved word in Postgres and
+/// DuckDB, so `INSERT INTO t SELECT unnest($1) ON CONFLICT DO NOTHING`, a SELECT with no FROM, was refused at CONFLICT.
+fn names_an_item(kw: &Keyword) -> bool { *kw != Keyword::ON && !RESERVED_FOR_COLUMN_ALIAS.contains(kw) }
+
 impl Dialect for Fallback {
     fn dialect(&self) -> std::any::TypeId { std::any::TypeId::of::<GenericDialect>() }
 
@@ -326,6 +330,8 @@ impl Dialect for Fallback {
     fn supports_alter_column_type_using(&self) -> bool { true }
 
     fn supports_select_expr_star(&self) -> bool { true }
+
+    fn is_column_alias(&self, kw: &Keyword, _: &mut Parser) -> bool { names_an_item(kw) }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
         for (name, h) in &self.hooks {
@@ -388,6 +394,8 @@ impl Dialect for Generic {
 
     // (Postgres's `(s).*`, a STRUCT's fields: `friendly::value_fields`)
     fn supports_select_expr_star(&self) -> bool { true }
+
+    fn is_column_alias(&self, kw: &Keyword, _: &mut Parser) -> bool { names_an_item(kw) }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> { literal(parser) }
 
@@ -762,6 +770,24 @@ mod tests {
             let want = Parser::parse_sql(&GenericDialect {}, sql);
             assert_eq!(Parser::parse_sql(&Generic, sql), want, "{sql}");
             assert_eq!(Parser::parse_sql(&fallback, sql), want, "{sql}");
+        }
+    }
+
+    /// ON after a select item starts the INSERT's ON CONFLICT, in both dialects; a quoted `"on"`, or one after AS, is a name.
+    #[test]
+    fn on_after_a_select_item_is_no_name_of_it() {
+        use super::*;
+        let fallback = Fallback { hooks: vec![], used: RefCell::new(vec![]) };
+        for d in [&Generic as &dyn Dialect, &fallback] {
+            for sql in [
+                "INSERT INTO t (id) SELECT unnest($1) ON CONFLICT DO NOTHING",
+                "INSERT INTO t (id, v) SELECT 1, 'a' ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+                "INSERT INTO t SELECT 1 AS id, 'a' \"on\", 2 AS on ON CONFLICT DO NOTHING",
+            ] {
+                let printed = sql.replace("'a' \"on\"", "'a' AS \"on\"").replace("CONFLICT (", "CONFLICT(");
+                assert_eq!(Parser::parse_sql(d, sql).map(|s| s[0].to_string()).as_deref(), Ok(printed.as_str()));
+            }
+            assert!(Parser::parse_sql(d, "SELECT 1 on").is_err());
         }
     }
 

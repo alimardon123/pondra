@@ -435,11 +435,16 @@ enum Rows {
 impl Rows {
     /// A batch's bytes, `first` in its file or not.
     fn written(&self, b: &RecordBatch, first: bool) -> Result<Vec<u8>> {
+        use crate::answer::Written;
         let mut out = vec![];
         match self {
             Rows::Json => out = crate::answer::json_file(b)?,
             Rows::Csv { header, delimiter } => crate::answer::csv_rows(b, *delimiter, *header && first, &mut out)?,
-            Rows::Theirs(w) => (**w).clone().with_header(w.header() && first).build(&mut out).write(crate::answer::csv_columns(b)?.as_ref())?,
+            Rows::Theirs(w) => {
+                let formats = [w.date_format(), w.datetime_format(), w.timestamp_format(), w.timestamp_tz_format()];
+                let to = if formats.iter().any(|f| f.is_some()) { Written::Formatted } else { Written::Text };
+                (**w).clone().with_header(w.header() && first).build(&mut out).write(crate::answer::csv_columns(b, to)?.as_ref())?
+            }
         }
         Ok(out)
     }

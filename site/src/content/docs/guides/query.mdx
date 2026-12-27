@@ -72,11 +72,36 @@ SELECT * FROM users ORDER BY id;
 Write the query as you would in any SQL database. Pondra answers with the rows, and each client shows them in its
 own way. The example sums the items sold, and what they earned, by item:
 
-<Ways sql={`-- Items sold, and what they earned
+<Ways
+  sql={`-- Items sold, and what they earned
 SELECT item, sum(qty) AS items, sum(amount) AS total
 FROM orders
 GROUP BY item
-ORDER BY total DESC`} />
+ORDER BY total DESC`}
+  python={`# Items sold, and what they earned
+(
+    db.table("orders")
+    .group_by("item")
+    .agg(
+        col("qty").sum().alias("items"),
+        col("amount").sum().alias("total"),
+    )
+    .sort("total", descending=True)
+    .show()
+)`}
+  javascript={`// Items sold, and what they earned
+console.log(
+  await db
+    .table("orders")
+    .groupBy("item")
+    .agg(
+      col("qty").sum().alias("items"),
+      col("amount").sum().alias("total"),
+    )
+    .sort("total", { descending: true })
+    .rows(),
+);`}
+/>
 
 ```text
 +------+-------+-------+
@@ -99,7 +124,20 @@ alone reads every column. A clause can follow it directly:
 <Ways ours sql={`-- Orders of more than one item, in id order
 FROM orders
 WHERE qty > 1
-ORDER BY id`} />
+ORDER BY id`} python={`# Orders of more than one item, in id order
+(
+    db.table("orders")
+    .filter(col("qty") > 1)
+    .sort("id")
+    .show()
+)`} javascript={`// Orders of more than one item, in id order
+console.log(
+  await db
+    .table("orders")
+    .filter(col("qty").gt(1))
+    .sort("id")
+    .rows(),
+);`} />
 
 ```text
 +----+---------+------+-----+--------+---------------------+
@@ -245,7 +283,40 @@ SELECT u.name, o.item, o.amount,
   rank() OVER (PARTITION BY u.name ORDER BY o.amount DESC) AS rank
 FROM orders o
 JOIN users u ON u.id = o.user_id
-ORDER BY u.name, rank`} />
+ORDER BY u.name, rank`}
+  python={`# Each order with its user's name, and the rank of each order for that user
+(
+    db.table("orders")
+    .join(db.table("users"), left_on="user_id", right_on="id")
+    .select(
+        "name",
+        "item",
+        "amount",
+        col("amount")
+        .rank("min", descending=True)
+        .over("name")
+        .alias("rank"),
+    )
+    .sort("name", "rank")
+    .show()
+)`}
+  javascript={`// Each order with its user's name, and the rank of each order for that user
+console.log(
+  await db
+    .table("orders")
+    .join(db.table("users"), { leftOn: "user_id", rightOn: "id" })
+    .select(
+      "name",
+      "item",
+      "amount",
+      col("amount")
+        .rank("min", { descending: true })
+        .over("name")
+        .alias("rank"),
+    )
+    .sort("name", "rank")
+    .rows(),
+);`} />
 
 ```text
 +------+------+--------+------+

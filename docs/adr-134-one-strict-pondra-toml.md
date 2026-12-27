@@ -31,3 +31,15 @@ pondra.toml was read by two loose structs: the command line's (`envs.rs`) and th
 - Two projects that share a server and have pull requests of the same number get two databases.
 - The Python and JavaScript clients send an environment's secrets only when they name that environment (`plan(folder, env)`).
 - Tests: `envs` (every refusal above, `in_range`, `database_of`, the Acme file of the team design §3.2 with its unbuilt keys left out), `apply`, `applies` (the rebind), `branch`, `project`, `ci`, `git`; and the checks in `tools/project_check.py` (`apply prdo` refused, `protcted` refused by `plan` and by `POST /plan`), `environments_check.py` and `git_check.py`.
+
+## CI's names
+
+The users CI signs in as are `ci_pr_{p}`, `ci_test_{p}` and `ci_prod_{p}`, where `p` is the project's database name and
+the stage comes first, so two projects' users never meet. An empty `[project] name` is refused by `ci init`. A user with
+its token keeps it when `ci init` runs again; `--rotate` makes new ones. The GitHub names follow the project too: the
+environments are `{name}-test` and `{name}-prod`, the repository's secret is `PONDRA_DEV_TOKEN_{P}`, and the workflow is
+`pondra-{name}.yml` at the Git root, with a subfolder's jobs and paths. An approval in pondra.toml makes prod's step wait
+for `pondra approve` (exit 3) and GitHub asks nobody. The users of before (`ci`, `ci_test`, `ci_prod`) are named by
+`ci init` and kept until someone drops them.
+
+This section is brief 4a's part. What brief 4b adds to CI's names is not in it yet.

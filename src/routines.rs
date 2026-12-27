@@ -1437,7 +1437,8 @@ async fn one_in(app: &App, sent: &str, who: Who, job: Option<String>) -> Result<
     if let Some(word) = crate::text::control(sql) {
         // BEGIN, COMMIT, ROLLBACK: the session's transaction (ADR-036 §5)
         let answer = crate::audit::statement(app, by.as_ref(), sent, Box::pin(crate::txn::command(app, word, sql, job.as_deref()))).await; // (on the heap: procedures call procedures deep)
-        crate::cursors::sweep(); // (a COMMIT or ROLLBACK ends the cursors without HOLD: their answers go now, refused or not)
+        // (a COMMIT ends the cursors without HOLD and a ROLLBACK all of its own: their answers go now, refused or not)
+        crate::cursors::sweep(matches!(&answer, Ok((tag, _)) if *tag == "COMMIT"));
         let (tag, warning) = answer?;
         warning.into_iter().for_each(|w| heard(crate::rules::txn::warning(w)));
         let mut done = crate::answer::Whole::done(j!({"transaction": tag.to_lowercase()}));
@@ -2358,7 +2359,7 @@ impl OwnProcedures {
 /// `git::PROCEDURES`' (`OwnProcedure::names`, from here). A user's procedure takes none of them in a build without it either
 /// (`create`), so a build with it finds none of them taken (12-13 audit L10).
 pub const RUN_NAMES: &[&str] = &["run"];
-pub const PROJECT_NAMES: &[&str] = &["plan", "apply", "status", "capture"];
+pub const PROJECT_NAMES: &[&str] = &["plan", "apply", "status", "capture", "approve"];
 pub const GIT_NAMES: &[&str] = &["git_checkout", "git_status", "git_commit", "git_pull", "git_pull_request"];
 const KEPT: [&[&str]; 3] = [RUN_NAMES, PROJECT_NAMES, GIT_NAMES];
 
