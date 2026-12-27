@@ -2423,6 +2423,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.push(looked(Arc::new(crate::best_pages::BestPages))); // (after it: a scan it reads another way is left as it is)
     rules.push(looked(Arc::new(crate::word_lists::WordLists { step: false }))); // (after it too: a scan it reads another way is left as it is)
     rules.push(looked(Arc::new(crate::from_last::FromLast))); // (after best_pages, whose top-N looks for its scan through the steps between them: this one stands there, under the others)
+    rules.push(looked(Arc::new(crate::any_groups::AnyGroups))); // (after the rules that look for a grouping's scan right below it)
     rules.push(looked(Arc::new(crate::reuse::Onces))); // (last of all: a WITH query held for its uses is no other rule's to change)
     #[cfg(feature = "lake")]
     rules.insert(rules.iter().position(|r| r.name() == "SanityCheckPlan").unwrap_or(rules.len()), Arc::new(crate::slices::BySlices)); // (after the rest: the steps it runs over slices are the ones that run)
