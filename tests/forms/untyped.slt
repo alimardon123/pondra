@@ -162,6 +162,10 @@ VALUES (true), (DATE '2024-07-01'), ('t')
 query error 22P02 maybe
 VALUES (true), ('maybe')
 
+# (a UNION's branches the same)
+query error 42804 Boolean
+SELECT true UNION ALL SELECT 'f'::text
+
 # An INSERT's are of its table's columns' types, each row read alone
 statement ok
 CREATE TABLE un (k INT PRIMARY KEY, d DATE, z TIMESTAMPTZ, b BOOLEAN, s TEXT)
