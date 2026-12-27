@@ -521,7 +521,7 @@ fn text_of(e: &Expr) -> String { crate::text::as_said(crate::text::print(e)) }
 pub(crate) const GENERATOR: &str = "spark_generator";
 
 /// Is `e` a generator, or DuckDB's `COLUMNS(…)`, or an expression over one: as many columns as it finds.
-fn of_columns(e: &Expr) -> bool {
+pub(crate) fn of_columns(e: &Expr) -> bool {
     crate::walk::visit_expressions(e, |e| match e {
         Expr::Function(f) if called(f, "columns") || called(f, GENERATOR) => ControlFlow::Break(()),
         _ => ControlFlow::Continue(()),

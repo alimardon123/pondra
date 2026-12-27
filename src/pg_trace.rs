@@ -661,7 +661,7 @@ impl<'a> Trace<'a> {
     fn query(&self, q: &Query) -> Option<Cols> {
         let depth = self.ctes.borrow().len();
         for cte in q.with.iter().flat_map(|w| &w.cte_tables) {
-            let cols = self.query(&cte.query).map(|c| renamed(c, &cte.alias.columns));
+            let cols = self.query(&cte.query).and_then(|c| renamed(c, &cte.alias.columns));
             self.ctes.borrow_mut().push((ident(&cte.alias.name), cols));
         }
         let out = self.body(&q.body);
