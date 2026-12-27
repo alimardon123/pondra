@@ -3,9 +3,9 @@
 //!
 //! A CSV's and a JSON file's types are guesses, so theirs is what one file with the rows of them all would have been given
 //! (`guessed`): a DOUBLE for the first, a text for what nothing else holds, which any value there is read as. A Parquet and an Arrow
-//! file say their types, so only what keeps each value is made one (`stored`): numbers (a DOUBLE where any file has one), moments of one zone, texts, and lists and
-//! structs of such. A column that is a number here and a text there is refused, by the names of both files.
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
+//! file say their types, so only what keeps each value is made one (`stored`): numbers (a DOUBLE where any file has one), moments
+//! with a zone or without, times of day, texts, and lists and structs of such. A column that is a number here and a text there is refused, by the names of both files.
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit};
 use pondra_base::united::{items, united};
 use std::sync::Arc;
 
@@ -107,6 +107,12 @@ fn kept(a: &DataType, b: &DataType) -> Option<DataType> {
     match (a, b) {
         (Dictionary(_, v), t) | (t, Dictionary(_, v)) => both(v, t, &kept),
         (Timestamp(u, x), Timestamp(v, y)) if x == y => Some(Timestamp(*u.max(v), x.clone())),
+        // (instants, whichever zone each file's writer named; two times of day, in the finer unit)
+        (Timestamp(u, Some(_)), Timestamp(v, Some(_))) => Some(Timestamp(*u.max(v), Some("+00:00".into()))),
+        (Time32(u) | Time64(u), Time32(v) | Time64(v)) => Some(match *u.max(v) {
+            unit @ (TimeUnit::Second | TimeUnit::Millisecond) => Time32(unit),
+            unit => Time64(unit),
+        }),
         (Date32 | Date64, t @ Timestamp(_, None)) | (t @ Timestamp(_, None), Date32 | Date64) => Some(t.clone()),
         _ if a.is_floating() && b.is_floating() => Some(if a.primitive_width() > b.primitive_width() { a.clone() } else { b.clone() }),
         _ if a.is_numeric() && b.is_numeric() && (a.is_floating() || b.is_floating()) => Some(Float64),
@@ -186,6 +192,9 @@ mod tests {
             (Decimal128(10, 2), Int64, Decimal128(22, 2)),
             (Timestamp(Millisecond, None), Timestamp(Microsecond, None), Timestamp(Microsecond, None)),
             (Date32, Timestamp(Microsecond, None), Timestamp(Microsecond, None)),
+            (Timestamp(Millisecond, Some("Asia/Tokyo".into())), Timestamp(Microsecond, Some("UTC".into())), Timestamp(Microsecond, Some("+00:00".into()))),
+            (Time32(Millisecond), Time64(Microsecond), Time64(Microsecond)),
+            (Time32(Second), Time32(Millisecond), Time32(Millisecond)),
             (Utf8, Utf8View, Utf8View),
             (Dictionary(Box::new(Int8), Box::new(Utf8)), Dictionary(Box::new(Int32), Box::new(Utf8)), Utf8),
             (Dictionary(Box::new(Int8), Box::new(Utf8)), Utf8, Utf8),
