@@ -190,6 +190,6 @@ statement ok
 INSERT INTO nested_list VALUES ([{'a': 1, 'b': {'p': 2}}, {'a': 3, 'b': {'p': 4}}])
 
 query TI
-SELECT s, s[2].b.p FROM nested_list
+SELECT s, (s[2]).b.p FROM nested_list
 ----
 [{a: 1, b: {p: 2}}, {a: 3, b: {p: 4}}] 4
