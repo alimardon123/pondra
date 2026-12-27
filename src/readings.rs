@@ -218,7 +218,7 @@ mod tests {
         crate::write::create_table(&lake, "t", r#"{"columns": [["x", "Int64"]]}"#).await?;
         for x in [1, 2] {
             let ctx = lake.session();
-            let files = crate::write::write_rows(&lake, &ctx, "t", ctx.sql(&format!("SELECT CAST({x} AS BIGINT) AS x")).await?, None).await?.files;
+            let files = crate::write::write_rows(&lake, &ctx, "t", ctx.sql(&format!("SELECT CAST({x} AS BIGINT) AS x")).await?).await?.files;
             let mut meta = lake.cat.get::<TableMeta>(&table_key("t")).await?.unwrap();
             meta.files.extend(files);
             lake.cat.commit(vec![(table_key("t"), json(&meta))], &[]).await?;

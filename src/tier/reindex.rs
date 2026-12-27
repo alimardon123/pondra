@@ -57,7 +57,7 @@ impl Work {
         // (a file of another format, from before the table went back to Parquet, another engine's, or one whose size isn't known, is copied unread)
         let looked = new.map(|f| {
             let ctx = &ctx;
-            async move { anyhow::Ok((f.path.clone(), f.bytes == 0 || !f.format.is_empty() || f.lineage.is_some() || lacks(&*footer(lake, ctx, f).await?, want))) }
+            async move { anyhow::Ok((f.path.clone(), f.bytes == 0 || !f.format.is_empty() || !f.plain(false) || lacks(&*footer(lake, ctx, f).await?, want))) }
         });
         let looked: Vec<(String, bool)> = futures::stream::iter(looked.collect::<Vec<_>>()).buffer_unordered(FOOTERS).try_collect().await?;
         for (path, lacking) in looked {

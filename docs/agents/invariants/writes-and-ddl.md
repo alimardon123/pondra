@@ -393,8 +393,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `cargo test --lib an_extension_waits_for_what_it_requires`, `a_cascade_takes_the_objects_of_its_kinds`, `harness.py extensions`.
 626. **An `INSERT … SELECT` whose query ends within 8,192 rows and 1 MB goes into the log, by the way `VALUES` goes** (`few::came`,
    `write::rows_or_files`, `Writer::insert`; ADR-156): on a node, by `/insert`, and from a guest or into another database (`write::prepare`).
-   Its first rows are read, and many go on as they came, so nothing is planned, read or cast twice. Its commit number is reserved only
-   once files are written (`write::Stamp`): a reservation is a commit. Whichever way, the job's one mark is `job:{job}`: a resend whose
+   Its first rows are read, and many go on as they came, so nothing is planned, read or cast twice. Whichever way, the job's one mark is `job:{job}`: a resend whose
    rows are many by then is a duplicate still. A new way to write a query's rows asks `rows_or_files`, not `write_files`, where the
    table is there already. `cargo test --lib few::`, `a_small_insert_of_a_query_goes_into_the_log`.
 627. **A load's plan is run by `query::plan_parts`**, a task for each of its parts, never by `execute_stream_partitioned` alone: polled where

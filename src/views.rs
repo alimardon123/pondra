@@ -3641,7 +3641,7 @@ impl Streamed {
         }
         let job = v.fill.as_ref().map_or_else(|| name.clone(), |f| format!("fill-{}", f.id));
         let filled = Filled { rows: files.iter().map(|f| f.rows).sum(), files: files.len(), bytes: files.iter().map(|f| f.bytes).sum() };
-        let commit = crate::adopt::FileCommit { table: name, job, added: files, producer: Some(producer), began: Some(began), ..Default::default() };
+        let commit = crate::adopt::FileCommit { table: name, job, added: files, ours: true, producer: Some(producer), began: Some(began), ..Default::default() };
         crate::adopt::file(lake, seq, &[commit]).await?;
         Ok(Some(filled))
     }
@@ -3716,7 +3716,7 @@ async fn spread(app: &crate::app::App, name: &str, v: &View, upto: u64, node: &c
     // statement would)
     let over = crate::spmd::Over::of(&*app.members, &app.lake, &text, None).await?;
     // (not `write::settled`'s: a view's table has no links, so no self-reference to check over the nodes' rows)
-    let insert = crate::spmd::insert(&app.lake, &over, app.members.me(), &text, name, None, Some(upto), node);
+    let insert = crate::spmd::insert(&app.lake, &over, app.members.me(), &text, name, Some(upto), node);
     // (spread where it pays, as an INSERT … SELECT is; a test's however small: `harness.py fills`' `fill_spread`)
     let forced = crate::env::is_set("PONDRA_TEST_FILL_SPREAD");
     let out = if forced { crate::spmd::SPREAD.scope(true, insert).await } else { insert.await };

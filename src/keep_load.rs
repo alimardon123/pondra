@@ -6,11 +6,10 @@
 use crate::adopt::fits_as_written;
 use crate::answer;
 use crate::expander;
-use crate::keep_parquet::{self, Cut, Kept, Limits, Packing, Sys};
+use crate::keep_parquet::{self, Cut, Kept, Limits, Packing};
 use crate::manifest::Seen;
 use crate::sketch::Sketches;
 use crate::store::{DataFile, Lake, TableMeta};
-use crate::text::{NAMES, ROW_ID};
 use crate::tier;
 use crate::write::{recorded, Files, Written};
 use anyhow::{ensure, Context, Result};
@@ -22,7 +21,6 @@ use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
 use datafusion::common::ScalarValue;
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::parquet::arrow::arrow_reader::statistics::StatisticsConverter;
-use datafusion::parquet::arrow::ProjectionMask;
 use datafusion::parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use datafusion::parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use futures::{StreamExt, TryStreamExt};
@@ -42,10 +40,9 @@ pub trait Source: Sync {
 
 /// The files of a `CREATE TABLE … AS FROM 'f.parquet'`'s INSERT into `table` (`job` made the table, `stored` is it):
 /// Some when every check holds (`attempt`), else None and the INSERT is written as today. An error before the
-/// commit is None too, and says why. `stamp` is the INSERT's (`write::stamp`): the kept files carry their rows'
-/// system columns, as a written file does, so they are plain files of the table.
-pub async fn kept(source: &impl Source, target: &Lake, table: &str, sql: &str, job: &str, stored: Option<&Arc<TableMeta>>, stamp: &crate::write::Stamp<'_>) -> Option<Files> {
-    match attempt(source, target, table, sql, job, stored, stamp).await {
+/// commit is None too, and says why.
+pub async fn kept(source: &impl Source, target: &Lake, table: &str, sql: &str, job: &str, stored: Option<&Arc<TableMeta>>) -> Option<Files> {
+    match attempt(source, target, table, sql, job, stored).await {
         Ok(Ok(files)) => Some(files),
         Ok(Err(_reason)) => None,
         Err(e) => {
@@ -57,7 +54,7 @@ pub async fn kept(source: &impl Source, target: &Lake, table: &str, sql: &str, j
 
 /// Keeps the files, or says why not (`Err`, in words). Each check comes before anything is copied, except the
 /// file's own: every file is planned from its footer first, so a reason in the last one copies nothing.
-async fn attempt(source: &impl Source, target: &Lake, table: &str, sql: &str, job: &str, stored: Option<&Arc<TableMeta>>, stamp: &crate::write::Stamp<'_>) -> Result<Result<Files, String>> {
+async fn attempt(source: &impl Source, target: &Lake, table: &str, sql: &str, job: &str, stored: Option<&Arc<TableMeta>>) -> Result<Result<Files, String>> {
     if crate::env::get("PONDRA_KEEP_PARQUET").as_deref() == Some("0") {
         return Ok(Err("PONDRA_KEEP_PARQUET=0".into()));
     }
@@ -108,22 +105,10 @@ async fn attempt(source: &impl Source, target: &Lake, table: &str, sql: &str, jo
         };
         jobs.extend(cuts.into_iter().map(|cut| Job { store: store.clone(), location: location.clone(), md: md.clone(), cut }));
     }
-    // Each cut's rows take ids from the INSERT's block on, in order, as `sys::stamp_stream` gives them.
-    let rows: u64 = jobs.iter().map(|j| j.cut.groups.clone().map(|g| j.md.row_group(g).num_rows() as u64).sum::<u64>()).sum();
-    if rows > 1 << 32 {
-        return Ok(Err("more than 4,294,967,296 rows".into()));
-    }
-    let Some(stamp) = stamp.taken().await? else { return Ok(Err("no commit number reserved: the rows take a lineage".into())) };
-    let mut next = stamp.block << 32;
-    let sys: Vec<Sys> = jobs.iter().map(|j| {
-        let first = next as i64;
-        next += j.cut.groups.clone().map(|g| j.md.row_group(g).num_rows() as u64).sum::<u64>();
-        Sys { first, version: stamp.version as i64, at_us: (stamp.ms * 1000) as i64 }
-    }).collect();
     // Then each cut is copied, `at_once` at a time, in order; fewer cuts than that share the cores left over (`copy_one`).
     let folder = meta.folder(table).to_string();
     let cores = (jobs.len() < at_once.min(crate::env::cores())).then(|| Semaphore::new(at_once));
-    let files = futures::stream::iter(jobs.into_iter().zip(sys)).map(|(cut, sys)| copy_one(target, &folder, schema.clone(), cut, sys, cores.as_ref())).buffered(at_once).try_collect::<Vec<DataFile>>().await?;
+    let files = futures::stream::iter(jobs).map(|job| copy_one(target, &folder, schema.clone(), job, cores.as_ref())).buffered(at_once).try_collect::<Vec<DataFile>>().await?;
     let columns = meta.live().map(|(s, _, t)| Ok((s.to_string(), answer::dtype(t)?.to_string()))).collect::<Result<Vec<_>>>()?;
     Ok(Ok(Files::of(table, job, began, Written { columns, files, checked: crate::write::Checked::against(meta), of: Some(meta.itself(table)), loads: vec![] })))
 }
@@ -173,7 +158,7 @@ async fn on_a_core<T: Send + 'static>(cores: &Semaphore, work: impl FnOnce() -> 
 
 /// One cut read by range (never the whole file), copied, read back, and put as one of the table's files in `folder`. With `cores`,
 /// its chunks are packed and its row groups read back each on any of them; else all on one thread, each chunk packed as it is written.
-async fn copy_one(target: &Lake, folder: &str, schema: Arc<Schema>, job: Job, sys: Sys, cores: Option<&Semaphore>) -> Result<DataFile> {
+async fn copy_one(target: &Lake, folder: &str, schema: Arc<Schema>, job: Job, cores: Option<&Semaphore>) -> Result<DataFile> {
     let Job { store, location, md, cut } = job;
     // (its piece and the file kept of it, reserved while they are held, so the pool counts them as it admits other work:
     // 11-03 audit M11)
@@ -193,7 +178,7 @@ async fn copy_one(target: &Lake, folder: &str, schema: Arc<Schema>, job: Job, sy
             Some(futures::future::try_join_all(packs).await?)
         }
     };
-    let kept = tier::blocking(move || keep_parquet::copy(&md, &schema, &cut, piece, Some(sys), packing, packed)).await?;
+    let kept = tier::blocking(move || keep_parquet::copy(&md, &schema, &cut, piece, packing, packed)).await?;
     let (bytes, file) = entry(kept, typed, cores).await?;
     let path = format!("data/{folder}/{}.parquet", uuid::Uuid::new_v4());
     target.put(&path, bytes).await?;
@@ -236,20 +221,16 @@ async fn entry(kept: Kept, typed: bool, cores: Option<&Semaphore>) -> Result<(By
         bounds,
         nulls: Some(seen.nulls()),
         sketch: sketches.done(),
-        sys: schema.index_of(ROW_ID).is_ok(),
         ..Default::default()
     };
     Ok((kept.bytes, file))
 }
 
-/// Row groups `groups` of a kept file read back (`entry`): what their rows show, and how many they are. The system columns, the
-/// file's last, are the copy's own, of no NULL and no sketch, their ranges its footer's: they aren't read.
+/// Row groups `groups` of a kept file read back (`entry`): what their rows show, and how many they are.
 fn read_back(bytes: Bytes, md: ArrowReaderMetadata, groups: Range<usize>) -> Result<(Seen, Sketches, u64)> {
     let mut claims = Claims::new(md.metadata(), md.schema(), groups.clone())?;
-    let source = md.schema().fields().len() - if md.schema().index_of(ROW_ID).is_ok() { NAMES.len() } else { 0 };
     let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, md);
-    let read = ProjectionMask::roots(builder.parquet_schema(), 0..source);
-    let reader = builder.with_projection(read).with_row_groups(groups.collect()).with_batch_size(8192).build()?;
+    let reader = builder.with_row_groups(groups.collect()).with_batch_size(8192).build()?;
     let schema = reader.schema();
     let (mut seen, mut sketches, mut rows) = (Seen::new(schema.clone()), Sketches::new(&schema), 0u64);
     for batch in reader {
@@ -311,10 +292,6 @@ impl Claims {
         for (index, f) in schema.fields().iter().enumerate() {
             let at = |a: &ArrayRef, k: usize| ScalarValue::try_from_array(a, k).ok().filter(|v| !v.is_null());
             let counted = |n: &UInt64Array, k: usize| n.is_valid(k).then(|| n.value(k));
-            // (the system columns' claims are the copy's own, of the rows' ids, versions and times it wrote)
-            if NAMES.contains(&f.name().as_str()) {
-                continue;
-            }
             // (a column of no leaf of its own, a list or a struct, has no claims a reader goes by)
             let s = StatisticsConverter::try_new(f.name(), schema, parquet)?;
             let Some(leaf) = s.parquet_column_index() else { continue };

@@ -428,7 +428,7 @@ mod tests {
         let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
         crate::write::create_table(&lake, "o", r#"{"columns": [["id", "Int64"]]}"#).await?;
         let ctx = lake.session();
-        let files = crate::write::write_rows(&lake, &ctx, "o", ctx.sql("SELECT CAST(1 AS BIGINT) AS id UNION ALL SELECT CAST(2 AS BIGINT)").await?, None).await?.files;
+        let files = crate::write::write_rows(&lake, &ctx, "o", ctx.sql("SELECT CAST(1 AS BIGINT) AS id UNION ALL SELECT CAST(2 AS BIGINT)").await?).await?.files;
         let mut meta = lake.cat.get::<TableMeta>(&table_key("o")).await?.unwrap();
         meta.files.extend(files);
         lake.cat.commit(vec![(table_key("o"), json(&meta))], &[]).await?;

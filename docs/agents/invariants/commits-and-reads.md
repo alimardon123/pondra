@@ -403,3 +403,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    whoever waits for rows is woken). An answer reads the version and then the rows, and is kept by that version (`Catalog::seen`): with the rows last, one that began in between was kept without them until the table's next commit, and a repeated
    SELECT missed a row whose INSERT had been answered. Followers take a commit's changes under one lock (`Catalog::visible_n`).
    Test: `a_commits_rows_are_readable_before_the_version_says_it_is_there`.
+688. **A row's `_version` and times are those of the commit that landed it**, a bulk write's too (ADR-217): its files hold no system columns, and the leader
+   records them with a lineage that the commit completes (`adopt::with_ids`, `log::stamp_file`). So who has read up to a commit finds every row that came later by
+   `_version`, and none among those that were there. A writer never puts into a file a number it reserved before. A read that asks for no system column takes such a file
+   as any other (`DataFile::plain`, `Lineage::ours`): a new way to read files asks `plain`, not whether there is a lineage. A share of one by byte ranges counts its rows'
+   places in the whole file, so it is held in memory only without its system columns.
+   Tests: `a_bulk_writes_rows_are_of_the_commit_that_lands_them`, `a_members_share_of_a_bulk_writes_file_knows_its_rows_ids`.

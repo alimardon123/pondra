@@ -2505,7 +2505,7 @@ pub(crate) async fn prepare_as(lake: &Lake, name: &str, current: &Value, asked: 
         // (the table's own files, written here without system columns: they take a lineage)
         let written = async {
             let (ctx, query) = incoming(lake, &meta, &c.incoming).await?;
-            crate::write::write_files(lake, &ctx, name, &query, &c.job(), None).await
+            crate::write::write_files(lake, &ctx, name, &query, &c.job()).await
         };
         c.written = written.await.map_err(|e| bad(format!("{REFUSED}: {}", crate::ext::said(&e))))?;
     }
@@ -2868,7 +2868,7 @@ pub async fn record(lake: &Lake, seq: &crate::log::Sequencer, commits: Vec<Commi
             (Some(w), _) => (w.files.clone(), w.findings(&meta)?), // (copied through the table's checks: what they found, with them)
             (None, _) => (vec![], vec![]),
         };
-        files.push(crate::adopt::FileCommit { table: c.table.clone(), job: c.job(), added, removed: c.removed.clone(), deleted: c.deleted.clone(), name: Some((c.snapshot, c.summary.clone())), also, began: c.written.as_ref().and_then(|w| w.began), ..Default::default() });
+        files.push(crate::adopt::FileCommit { table: c.table.clone(), job: c.job(), added, ours: c.written.is_some() && !c.adopt, removed: c.removed.clone(), deleted: c.deleted.clone(), name: Some((c.snapshot, c.summary.clone())), also, began: c.written.as_ref().and_then(|w| w.began), ..Default::default() });
     }
     if !files.is_empty() {
         crate::adopt::file(lake, seq, &files).await?;

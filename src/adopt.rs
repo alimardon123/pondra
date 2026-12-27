@@ -351,6 +351,8 @@ pub struct FileCommit {
     pub table: String,
     pub job: String,
     pub added: Vec<DataFile>,
+    /// Whether this lake's own writer made `added` (`write::write_files`), all of whose rows are new (`with_ids`).
+    pub ours: bool,
     pub removed: Vec<String>,
     pub deleted: Vec<(String, crate::scan::Delete, u64)>,
     pub new: Option<TableMeta>,
@@ -440,7 +442,7 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
         if long_ago(lake, c.began) {
             still_there(lake, &c.table, c.added.iter().map(|f| f.path.clone()).collect()).await?;
         }
-        added.push(with_ids(lake, seq, &c.added).await?);
+        added.push(with_ids(lake, seq, &c.added, c.ours).await?);
     }
     // (as of which commits its rows' parents were read, and whether that was looked at again here)
     let (mut parents, mut met) = (commits.iter().map(|c| c.parents.clone()).collect::<Vec<_>>(), false);
@@ -782,12 +784,13 @@ pub async fn stale(lake: &Lake, table: &str) -> Result<bool> {
 
 /// Files that don't hold their rows' system columns, with the lineage that gives them: ids from
 /// this node's block (the commit that records them completes it: `log::stamp_file`). Another
-/// engine's files, and Pondra's own written without them (a table something follows, `pondra
-/// sql`, the inbox: `write::record`).
-async fn with_ids(lake: &Lake, seq: &crate::log::Sequencer, files: &[DataFile]) -> Result<Vec<DataFile>> {
+/// engine's files, and Pondra's own bulk writes' (`ours`): the commit that lands their rows is their `_version`, so a reader who
+/// has read up to a commit finds every later one's (invariant 688). One of those that holds them, a node's from before 0.91,
+/// which stamped its rows with a number it took as it began, has a lineage in their place.
+async fn with_ids(lake: &Lake, seq: &crate::log::Sequencer, files: &[DataFile], ours: bool) -> Result<Vec<DataFile>> {
     let mut out = vec![];
     for f in files {
-        if f.sys || f.lineage.is_some() {
+        if (f.sys && !ours) || f.lineage.is_some() {
             out.push(f.clone());
             continue;
         }
@@ -797,7 +800,7 @@ async fn with_ids(lake: &Lake, seq: &crate::log::Sequencer, files: &[DataFile]) 
             }
             lake.ids.refill(seq.block().await?);
         };
-        out.push(DataFile { lineage: Some(Lineage { first, version: 0, ms: 0 }), ..f.clone() });
+        out.push(DataFile { sys: false, lineage: Some(Lineage { first, version: 0, ms: 0, ours }), ..f.clone() });
     }
     Ok(out)
 }

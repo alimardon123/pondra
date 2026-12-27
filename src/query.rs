@@ -1050,7 +1050,8 @@ async fn files_once_body(lake: &Lake, ctx: &SessionContext, files: &[&DataFile],
         }
         return union_all(parts);
     }
-    let (adopted, own): (Vec<&DataFile>, Vec<&DataFile>) = files.iter().copied().partition(|f| f.lineage.is_some());
+    let sys = crate::row_stamps::asked(schema.fields());
+    let (adopted, own): (Vec<&DataFile>, Vec<&DataFile>) = files.iter().copied().partition(|f| !f.plain(sys));
     // (a keyed table's positions are the older versions its newer files hold: what others read; its own reads take the newest anyway)
     let (deleted, own): (Vec<&DataFile>, Vec<&DataFile>) = own.into_iter().partition(|f| !f.deletes.is_empty() && meta.key.is_empty());
     let mut parts = vec![];
@@ -1080,7 +1081,7 @@ async fn files_once_body(lake: &Lake, ctx: &SessionContext, files: &[&DataFile],
         parts.push(crate::lake_scan::with_deletes(lake, ctx, &deleted, schema).await?);
     }
     if !adopted.is_empty() {
-        parts.push(crate::lake_scan::adopted(lake, ctx, &adopted, meta, schema).await?);
+        parts.push(crate::lake_scan::adopted(lake, ctx, &adopted, meta, schema, cuts.as_ref().map(|c| &c.by)).await?);
     }
     union_all(parts)
 }
@@ -5158,7 +5159,7 @@ mod tests {
             let rest: String = (5..16).map(|i| format!(", {i} AS c{i}")).collect();
             let hidden = |then: &str, shown: &str| format!("CASE WHEN value < 100 THEN {then} ELSE {shown} END");
             let fill = format!("SELECT value AS k, {} AS x, {} AS s, {} AS dept, 'n' || value AS name{rest} FROM range(120)", hidden("5", "value"), hidden("'abc'", "CAST(value AS VARCHAR)"), hidden("'hr'", "'eng'"));
-            let files = crate::write::write_files(&lake, &lake.session(), "t", &fill, "fill", None).await?.expect("not yet recorded");
+            let files = crate::write::write_files(&lake, &lake.session(), "t", &fill, "fill").await?.expect("not yet recorded");
             crate::write::record(&lake, files, &seq).await?;
             // (a column renamed: the table is read through a view of its files (`named`), which works out the conditions
             // given its scan itself, on every row it reads)

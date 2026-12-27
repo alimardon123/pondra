@@ -21,7 +21,7 @@
 //! files a scan loaded and left the rest in Parquet for good (a 10M-row table of nine files kept five of
 //! them hot at 0.33 GB of query memory).
 //!
-//! A file with a lineage (another engine's, or written without a leader) gets its rows' system
+//! A file with a lineage (another engine's, or a bulk write's) gets its rows' system
 //! columns from it here, and an append table's file with rows deleted is held without them: both
 //! read as `query::files_once` reads them, cold or hot.
 //!
@@ -941,7 +941,7 @@ fn cut_key(f: &DataFile, cut: &[(u64, u64)]) -> String {
 /// took 248 MB to the cache and 519 MB to the process, at a 0.25 GB `PONDRA_MEMORY_GB`).
 async fn decode(lake: &Lake, file: &DataFile, fields: &[FieldRef], deletes: bool, fits: impl FnOnce(usize) -> bool + Send + 'static, cut: Option<Vec<(u64, u64)>>) -> Result<std::result::Result<Decoded, usize>> {
     let format = crate::file_formats::of(file)?;
-    anyhow::ensure!(cut.is_none() || (file.lineage.is_none() && (file.deletes.is_empty() || !deletes)), "{}: a share of a file by byte ranges is one with no lineage or deletes to read", file.path); // (`spmd::deal` cuts no other: their rows go by their place in the whole file)
+    anyhow::ensure!(cut.is_none() || plain_file(file, deletes, crate::row_stamps::asked(fields)), "{}: a share of a file by byte ranges is one with no lineage or deletes to read", file.path); // (`spmd::deal` cuts no other: their rows go by their place in the whole file)
     anyhow::ensure!(format.columns().is_some(), "{}: the hot tier decodes a file's columns, which the {} format's can't be", file.path, format.name()); // (before its bytes are read: it stays read from its file)
     let bytes = lake.object(&file.path).await?;
     let gone = if deletes && !file.deletes.is_empty() { crate::lake_scan::deleted_rows(lake, file).await? } else { vec![] };
@@ -1182,7 +1182,7 @@ impl TableProvider for HotFiles {
             }
         };
         let mut held: Vec<Held> = self.log.iter().map(|p| p.read(&schema)).collect::<Result<_>>().map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
-        let mut cold = vec![];
+        let (mut cold, sys) = (vec![], crate::row_stamps::asked(self.schema.fields()));
         let hot = of(&self.lake); // (once a scan, not once a file)
         let seen = state.config().get_extension::<Seen>();
         let waited = seen.as_ref().is_some_and(|s| s.waited);
@@ -1195,7 +1195,7 @@ impl TableProvider for HotFiles {
         for f in files {
             // A scan of no columns reads no data: a plain file is its rows, from the catalog (no lookup, no load). (A share
             // of one by byte ranges: its row groups' rows, from its footer.)
-            if schema.fields().is_empty() && plain_file(f, deletes) && cut(f).is_none() {
+            if schema.fields().is_empty() && plain_file(f, deletes, sys) && cut(f).is_none() {
                 held.push(Held::rows_only(f.rows));
                 continue;
             }
@@ -1205,7 +1205,7 @@ impl TableProvider for HotFiles {
             }
         }
         let mut plans: Vec<Arc<dyn ExecutionPlan>> = vec![];
-        let (plain, special): (Vec<&DataFile>, Vec<&DataFile>) = cold.iter().copied().partition(|f| plain_file(f, deletes));
+        let (plain, special): (Vec<&DataFile>, Vec<&DataFile>) = cold.iter().copied().partition(|f| plain_file(f, deletes, sys));
         // (a share by ranges is planned from its entry whatever its sizes: only that scan reads a file by ranges)
         let (planned, footed): (Vec<&DataFile>, Vec<&DataFile>) = plain.iter().copied().partition(|f| cut(f).is_some() || crate::scan::sized(f, &self.schema));
         // The loads this scan starts wait on this sender: the files of its plan carry it (`gated`), so they start when the
@@ -1236,6 +1236,9 @@ impl TableProvider for HotFiles {
         if !special.is_empty() {
             let state = state.as_any().downcast_ref::<datafusion::execution::SessionState>().ok_or_else(|| datafusion::error::DataFusionError::Internal("a session without its state".into()))?;
             let ctx = datafusion::prelude::SessionContext::new_with_state(state.clone());
+            if let Some(c) = &cuts {
+                ctx.state_ref().write().config_mut().set_extension(c.clone()); // (its share of them, where the session says none)
+            }
             let df = crate::query::files_once(&self.lake, &ctx, &special, &self.meta, &self.schema).await.map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
             let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
             plans.push(gated(df.select_columns(&names)?.create_physical_plan().await?, &holder)?);
@@ -1247,7 +1250,7 @@ impl TableProvider for HotFiles {
             true => 0,
             false => hot.room_for(&self.lake),
         };
-        for f in cold {
+        for f in cold.into_iter().filter(|f| cut(f).is_none() || plain_file(f, deletes, sys)) { // (a share's row ids go by its rows' places in the whole file: read from it each time)
             hot.load(self.lake.clone(), f.clone(), schema.fields().to_vec(), deletes, gate.clone(), cut(f).cloned(), room, waited); // (in the background: the next read has the file)
         }
         if !held.is_empty() {
@@ -1295,9 +1298,9 @@ pub(crate) fn open_gates(plan: &Arc<dyn ExecutionPlan>) {
     });
 }
 
-/// A file a scan reads as Parquet: no lineage, and no deleted rows to drop (`deletes`: the table's rows are read
+/// A file a scan reads as Parquet: no lineage to ask (`sys`: the scan's table has the system columns), and no deleted rows to drop (`deletes`: the table's rows are read
 /// without them, as a keyed table's are not).
-fn plain_file(f: &DataFile, deletes: bool) -> bool { f.lineage.is_none() && (f.deletes.is_empty() || !deletes) }
+fn plain_file(f: &DataFile, deletes: bool, sys: bool) -> bool { f.plain(sys) && (f.deletes.is_empty() || !deletes) }
 
 /// Each file's batches dealt to `n` partitions in turn: the i-th batch, in the order the files hold them, goes to
 /// partition `i % n`. Each batch is a (file, batch) pair; an empty partition is left out.
@@ -2387,7 +2390,7 @@ pub(crate) mod tests {
         let body = bytes::Bytes::from(body);
         let field = |name: &str, t: DataType| Arc::new(Field::new(name, t, true));
         let fields = [field("i", DataType::Int64), field("s", DataType::Utf8View), field("later", DataType::Int32), field(crate::text::ROW_ID, DataType::Int64), field(crate::text::VERSION, DataType::Int64)];
-        let lineage = Some(Lineage { first: 100, version: 7, ms: 5 });
+        let lineage = Some(Lineage { first: 100, version: 7, ms: 5, ours: true });
         let gone = [0u64, 5, 8_191, 8_192, 19_999];
 
         let (rows, columns) = read_columns(&crate::file_formats::parquet::PARQUET, body.clone(), &gone, &fields, lineage, |_| true, None).unwrap().unwrap();
@@ -2502,6 +2505,56 @@ pub(crate) mod tests {
         }
         all.sort_unstable();
         assert_eq!(all, (0..n).collect::<Vec<_>>(), "every row once over the members");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A member's share of a bulk write's file by byte ranges, asked for its rows' system columns (their lineage's): each row's
+    /// id goes by its place in the whole file, whatever ranges are read, every row is read once over the members, and the share
+    /// isn't loaded. Asked for none, it is read, and loaded, as any file's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_members_share_of_a_bulk_writes_file_knows_its_rows_ids() -> Result<()> {
+        use datafusion::parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
+        let n = 30_000i64;
+        let batch = RecordBatch::try_from_iter(vec![("i", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)])?;
+        let dir = std::env::temp_dir().join(format!("pondra-cut-ours-{}", uuid::Uuid::new_v4().simple()));
+        let path = "data/t/c.parquet";
+        std::fs::create_dir_all(dir.join("data/t"))?;
+        let small = WriterProperties::builder().set_max_row_group_row_count(Some(1_000)).build(); // (thirty row groups)
+        let mut w = ArrowWriter::try_new(std::fs::File::create(dir.join(path))?, batch.schema(), Some(small))?;
+        w.write(&batch)?;
+        w.close()?;
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let lineage = Some(Lineage { first: 7 << 32, version: 5, ms: 9, ours: true });
+        let file = DataFile { path: path.into(), rows: n as u64, bytes: std::fs::metadata(dir.join(path))?.len(), lineage, ..Default::default() };
+        let (k, members, size) = (12u64, 3usize, file.bytes);
+        let ranges: Vec<(u64, u64)> = (0..k).map(|i| (i * size / k, (i + 1) * size / k)).collect();
+        let meta = TableMeta::with_columns(vec![("i".into(), "Int64".into())]);
+        let (own, all) = (meta.schema()?, crate::sys::with_sys(&meta).schema()?);
+        let mut met = vec![];
+        for m in 0..members {
+            let mine: Vec<(u64, u64)> = ranges.iter().copied().skip(m).step_by(members).collect();
+            let cuts = Arc::new(crate::scan::Ranges { by: [(path.to_string(), mine.clone())].into(), read: Default::default() });
+            let read = async |schema: &SchemaRef| {
+                let table = HotFiles { lake: lake.arc(), files: vec![file.clone()], schema: schema.clone(), meta: meta.clone(), known: Default::default(), cuts: Some(cuts.clone()), log: vec![] };
+                lake.session().read_table(Arc::new(table))?.collect().await.map_err(anyhow::Error::from)
+            };
+            let long = |b: &RecordBatch, c: &str| b.column_by_name(c).unwrap().as_primitive::<Int64Type>().values().to_vec();
+            for turn in 0..2 {
+                let rows = read(&all).await?;
+                for b in &rows {
+                    let (i, ids) = (long(b, "i"), long(b, crate::text::ROW_ID));
+                    assert!(i.iter().zip(&ids).all(|(i, id)| *id == (7 << 32) + i), "member {m}: each row's id by its place in the file");
+                    assert!(long(b, crate::text::VERSION).iter().all(|v| *v == 5));
+                    met.extend(i.into_iter().filter(|_| turn == 0));
+                }
+            }
+            assert!(of(&lake).get(&cut_key(&file, &mine), &all, true).is_none(), "member {m}: a share with its rows' ids isn't held");
+            let plain: usize = read(&own).await?.iter().map(|b| b.num_rows()).sum();
+            assert!((8_000..=12_000).contains(&plain), "member {m}: about a third of the rows, {plain}");
+        }
+        met.sort_unstable();
+        assert_eq!(met, (0..n).collect::<Vec<_>>(), "every row once over the members");
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

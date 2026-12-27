@@ -11,10 +11,13 @@ use std::sync::Arc;
 /// field id (a stored column's place, as the table's Iceberg schema numbers them) or else by name;
 /// the system columns from each file's lineage: `_row_id` its first id plus the row's place in the
 /// file (Parquet's row number, right under skipped row groups and pages), `_version` and the times
-/// its commit's.
-pub async fn adopted(lake: &crate::store::Lake, ctx: &datafusion::prelude::SessionContext, files: &[&crate::store::DataFile], meta: &crate::store::TableMeta, schema: &SchemaRef) -> Result<datafusion::prelude::DataFrame> {
-    adopted_in(lake, ctx, files, meta, schema, Pick::All).await
+/// its commit's. A file `cuts` names is read by its byte ranges there (`scan::cut`).
+pub async fn adopted(lake: &crate::store::Lake, ctx: &datafusion::prelude::SessionContext, files: &[&crate::store::DataFile], meta: &crate::store::TableMeta, schema: &SchemaRef, cuts: Option<&Cuts>) -> Result<datafusion::prelude::DataFrame> {
+    adopted_in(lake, ctx, files, meta, schema, Pick::All, cuts).await
 }
+
+/// The byte ranges a spread query's member reads of some files, by path (`scan::Ranges`).
+type Cuts = std::collections::HashMap<String, Vec<(u64, u64)>>;
 
 /// Which of a file's rows a read takes: all (but those deleted), a range of them, or those at
 /// some places (by their place in the file, deleted or not).
@@ -36,7 +39,7 @@ impl Pick {
 }
 
 /// `adopted`, only the rows `pick` names of each file.
-async fn adopted_in(lake: &crate::store::Lake, ctx: &datafusion::prelude::SessionContext, files: &[&crate::store::DataFile], meta: &crate::store::TableMeta, schema: &SchemaRef, pick: Pick) -> Result<datafusion::prelude::DataFrame> {
+async fn adopted_in(lake: &crate::store::Lake, ctx: &datafusion::prelude::SessionContext, files: &[&crate::store::DataFile], meta: &crate::store::TableMeta, schema: &SchemaRef, pick: Pick, cuts: Option<&Cuts>) -> Result<datafusion::prelude::DataFrame> {
     use datafusion::arrow::datatypes::{DataType, TimeUnit};
     use datafusion::prelude::{cast, col, ident};
     let first = files.first().context("no files")?;
@@ -65,7 +68,12 @@ async fn adopted_in(lake: &crate::store::Lake, ctx: &datafusion::prelude::Sessio
     }
     let adapter = Some(Arc::new(ById { ids, mapping: crate::scan::Mapping { columns: mapping, ..Default::default() }, nested: Default::default() }) as _);
     let row = crate::file_formats::place("__row");
-    let df = ctx.read_table(Arc::new(Files { store, file_schema, partition, files: out, adapter, row: Some(row) }))?;
+    let out = Files { store, file_schema, partition, files: out, adapter, row: Some(row) };
+    let out = match cuts {
+        Some(cuts) => crate::scan::cut(out, files, cuts),
+        None => out,
+    };
+    let df = ctx.read_table(Arc::new(out))?;
     Ok(df.select(schema.fields().iter().map(|f| match f.name().as_str() {
         crate::text::ROW_ID => (col("__first") + col("__row")).alias(f.name()),
         crate::text::VERSION => col("__version").alias(f.name()),
@@ -129,7 +137,7 @@ pub fn file_rows<'a>(lake: &'a crate::store::Lake, ctx: &'a datafusion::prelude:
 async fn file_rows_body(lake: &crate::store::Lake, ctx: &datafusion::prelude::SessionContext, f: &crate::store::DataFile, meta: &crate::store::TableMeta, schema: &SchemaRef, pick: Pick) -> Result<datafusion::prelude::DataFrame> {
     let f = &crate::store::DataFile { deletes: vec![], ..f.clone() }; // (rows by their place: deleted since or not)
     if f.lineage.is_some() {
-        return adopted_in(lake, ctx, &[f], meta, schema, pick).await;
+        return adopted_in(lake, ctx, &[f], meta, schema, pick, None).await;
     }
     let url = url_of(&lake.full(&f.path))?;
     let store = ObjectStoreUrl::parse(&url[..url::Position::BeforePath])?;

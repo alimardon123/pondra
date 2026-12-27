@@ -220,7 +220,7 @@ pub fn staged_any(name: &str) -> bool { staged_for(name).is_some() || staged_vie
 pub fn staged_in_txn(name: &str, made_by: Option<&str>) -> bool { staged_for(name).is_some() && made_by.is_some_and(|m| m.starts_with("txn:")) }
 
 pub use crate::text::staged_for; // (the table a staged name is for: `text.rs`, where the catalog reads it too)
-pub use crate::row_stamps::{at_commit, columns, derive, holds, stamp, stamp_stream, time, with_sys};
+pub use crate::row_stamps::{at_commit, columns, derive, holds, stamp, time, with_sys};
 
 /// Is a staged table left behind (a node died between its define and its replace) and old enough to
 /// let go? `made_ms` is when it was made; a replace takes seconds, so `secs` (PONDRA_STAGED_SECS) is

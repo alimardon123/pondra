@@ -403,12 +403,10 @@ pub struct Shuffle {
     pub placed: Option<String>,
 }
 
-/// A shuffled `INSERT`'s last step, as one member's part writes it (`Shuffle::write`): the table, and the row ids its rows
-/// take, a block of the commit's reserved for this part (`shuffled_insert`).
+/// A shuffled `INSERT`'s last step, as one member's part writes it (`Shuffle::write`): the table (`shuffled_insert`).
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Write {
     pub table: String,
-    pub stamp: Option<crate::log::Reserved>,
 }
 
 /// What a shuffle's coordinator ends with (`run`): the answer's rows, or for a write (`Shuffle::write`), the columns and
@@ -822,9 +820,8 @@ pub async fn copy_share(lake: &Lake, s: &Slice, target: &crate::copy::Target, sc
 }
 
 /// `INSERT … SELECT` (and so `CREATE TABLE … AS`) across the nodes (`write.rs`), as `copy`: each
-/// writes its share's Parquet files into the table's folder, under the one commit `stamp` reserved
-/// and a block of row ids of its own, and the leader records them all in one commit. None: it is
-/// written from here.
+/// writes its share's Parquet files into the table's folder, and the leader records them all in one
+/// commit, which gives their rows their ids, `_version` and times. None: it is written from here.
 ///
 /// A query whose rows don't split so (a GROUP BY, a join of two big tables) is shuffled instead, where it pays or the
 /// statement asks to spread (`SPREAD`), and its members write its last step's rows (`shuffled_insert`, B1c).
@@ -834,19 +831,12 @@ pub async fn copy_share(lake: &Lake, s: &Slice, target: &crate::copy::Target, sc
 /// latest this node sees. Rows tiered into files after it are in them still: the query keeps them out itself (`WHERE
 /// _version <= …`), as a filling's does.
 #[allow(clippy::too_many_arguments)]
-pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<&crate::write::Stamp<'_>>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<crate::write::Written>> {
-    let Some(shares) = writers(lake, over, me, sql, as_of, scope).await? else { return shuffled_insert(lake, over, me, sql, table, stamp, as_of, scope).await };
-    let mut stamps = vec![];
-    for i in 0..shares.len() {
-        stamps.push(match stamp {
-            Some(stamp) => stamp.share(i).await?,
-            None => None,
-        });
-    }
-    let runs = shares.iter().zip(stamps).map(|((node, s), stamp)| async move {
+pub async fn insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<crate::write::Written>> {
+    let Some(shares) = writers(lake, over, me, sql, as_of, scope).await? else { return shuffled_insert(lake, over, me, sql, table, as_of, scope).await };
+    let runs = shares.iter().map(|(node, s)| async move {
         match *node == me {
-            true => insert_share(lake, s, table, stamp, scope).await,
-            false => ask(&lake.node, node, "insert", &(s, table, stamp)).await,
+            true => insert_share(lake, s, table, scope).await,
+            false => ask(&lake.node, node, "insert", &(s, table, None::<crate::log::Reserved>)).await, // (the number and ids a node from before 0.91 stamped its rows with)
         }
     });
     gathered(lake, table, futures::future::join_all(runs).await).map(Some)
@@ -898,7 +888,7 @@ fn forced() -> bool { SPREAD.try_with(|forced| *forced).unwrap_or(false) }
 /// wrote (a final ORDER BY, LIMIT or aggregate: `writable`), or it wouldn't pay (`guard`, as for a query) unless the
 /// statement asked to spread.
 #[allow(clippy::too_many_arguments)]
-async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, stamp: Option<&crate::write::Stamp<'_>>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<crate::write::Written>> {
+async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &str, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<crate::write::Written>> {
     if over.live < 2 {
         return Ok(None);
     }
@@ -918,7 +908,7 @@ async fn shuffled_insert(lake: &Lake, over: &Over, me: &str, sql: &str, table: &
             None => return Ok(refused(Why::LinkUnmeasured)),
         },
     };
-    match shuffle(lake, nodes, me, sql, None, false, &tables, &main, guard, Some((table, stamp)), as_of, scope).await? {
+    match shuffle(lake, nodes, me, sql, None, false, &tables, &main, guard, Some(table), as_of, scope).await? {
         Some(Out::Written(w)) => Ok(Some(w)),
         Some(Out::Rows(_)) => bail!("an INSERT's shuffle answered rows"),
         None => Ok(None),
@@ -933,7 +923,7 @@ fn writable(job: &Job) -> bool {
 }
 
 /// This node's share of an `INSERT`, written into the table's folder: its files.
-pub async fn insert_share(lake: &Lake, s: &Slice, table: &str, stamp: Option<crate::log::Reserved>, scope: &crate::rights::Scope) -> Result<crate::write::Written> {
+pub async fn insert_share(lake: &Lake, s: &Slice, table: &str, scope: &crate::rights::Scope) -> Result<crate::write::Written> {
     crate::learned::given(lake, &s.learned, crate::ext::scope(true, async {
         crate::ext::prime(lake, &s.ext, scope).await?;
         let (ctx, _) = shared(lake, s, scope).await?;
@@ -941,7 +931,7 @@ pub async fn insert_share(lake: &Lake, s: &Slice, table: &str, stamp: Option<cra
         crate::query::frugally(&lake.node, &ctx, |ctx| async move {
             crate::write::in_order(&ctx); // (planned again, its partitions writing in the order rows come)
             let df = crate::engine::sql(&ctx, &s.sql).await?;
-            crate::write::write_rows(lake, &ctx, table, df, stamp).await
+            crate::write::write_rows(lake, &ctx, table, df).await
         }).await
     }))
     .await
@@ -1216,8 +1206,8 @@ fn redealt(p: &Part, k: usize) -> Vec<Part> {
 /// about `least` bytes or more (the size DataFusion cuts a file at on one node) and at most `4 n` of them, when it is at
 /// least twice `least`, `n` is more than one and its table is read plain (`cuts`). Dealt whole, a big file sorted by a
 /// column a filter keeps a window of was one member's work: TPC-DS q72's inventory, 6 files of 120 MB by date, a year of
-/// which kept rows in 2, which went to 2 of 3 members (18.1 M rows, 9.0 M and none). A file with deleted rows or a
-/// lineage isn't cut (its rows go by their place in the whole file), nor one of a format that reads no file by ranges.
+/// which kept rows in 2, which went to 2 of 3 members (18.1 M rows, 9.0 M and none). A file with deleted rows or another
+/// engine's isn't cut (its rows go by their place in the whole file), nor one of a format that reads no file by ranges.
 ///
 /// A range reads the row groups whose first page starts in it (`parquet::groups_within`), so a range holds whole groups
 /// (`starts`) and none is cut finer than they are: in equal ranges of `least`, TPC-H's lineitem (123 MB files of four
@@ -1225,7 +1215,7 @@ fn redealt(p: &Part, k: usize) -> Vec<Part> {
 /// (GCP 12-02, 3 nodes: q19 2.5 s spread, 1.5 s with the files dealt whole).
 fn cut(f: DataFile, n: usize, least: u64, cuts: bool) -> Vec<crate::table_formats::Split> {
     let ranges = crate::file_formats::of(&f).is_ok_and(|ff| ff.ranges());
-    if !(cuts && ranges && n > 1 && least > 0 && f.lineage.is_none() && f.deletes.is_empty()) {
+    if !(cuts && ranges && n > 1 && least > 0 && f.plain(false) && f.deletes.is_empty()) {
         return vec![crate::table_formats::Split { file: f, range: None }];
     }
     let (starts, exact) = starts(&f);
@@ -1510,7 +1500,7 @@ fn hashed(p: &Arc<dyn ExecutionPlan>) -> bool { p.name() == "RepartitionExec" &&
 /// with too few nodes left for that, the query runs here instead. With `write`, its members write its rows into that
 /// table's folder (`shuffled_insert`).
 #[allow(clippy::too_many_arguments)]
-async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<&crate::write::Stamp<'_>>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
+async fn shuffle(lake: &Lake, nodes: &[String], me: &str, sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<&str>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
     let mut live: Vec<String> = nodes.to_vec();
     for _ in 0..3 {
         let mine = live.iter().position(|n| n == me).context("not a member")?;
@@ -1649,21 +1639,11 @@ pub async fn keeps_session(lake: &Lake) -> bool {
 /// One attempt, planned each way in turn (`How`) until one splits correctly — and pays (`guard`:
 /// the ways after it move more). Keyed tables, and tables of attached lakes, are always read whole.
 #[allow(clippy::too_many_arguments)]
-async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<&crate::write::Stamp<'_>>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
+async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<&str>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
     let mut began = crate::clock::Instant::now(); // (the slices' and the plan's times, in the statement's trace)
     let ext = crate::ext::of(lake, tables, scope).await?;
     let slice = Slice { analyze, own: scope.nodes_own(), upkeep: scope.is_upkeep(), tree: tree.cloned(), ..Slice::of(lake, sql, tables, &ext, 0) };
-    // (a write's: what each member's part writes, with a block of row ids of its own, as a split INSERT's shares take them)
-    let mut writes: Vec<Option<Write>> = vec![None; nodes.len()];
-    if let Some((table, stamp)) = write {
-        for (i, w) in writes.iter_mut().enumerate() {
-            let stamp = match stamp {
-                Some(stamp) => stamp.share(i).await?,
-                None => None,
-            };
-            *w = Some(Write { table: table.to_string(), stamp });
-        }
-    }
+    let writes: Vec<Option<Write>> = vec![write.map(|table| Write { table: table.to_string() }); nodes.len()]; // (what each member's part writes)
     for how in [How::Ranged, How::Broadcast, How::Partitioned, How::Sliced] {
         let upto = as_of.unwrap_or_else(|| lake.visible()); // (each try as of the latest, unless `insert` names a commit)
         // Its append tables (the biggest first), as of now.
@@ -3917,7 +3897,7 @@ async fn write_last(lake: &Lake, job: &Job, top: &Arc<dyn ExecutionPlan>, w: &Wr
     let rows = datafusion::catalog::streaming::StreamingTable::try_new(top.schema(), parts)?;
     let df = ctx.read_table(Arc::new(rows))?;
     let df = datafusion::prelude::DataFrame::new(crate::engine::state_of(&ctx), df.into_parts().1); // (its `now()` the statement's: a column's DEFAULT now())
-    crate::write::write_rows(lake, &ctx, &w.table, df, w.stamp).await
+    crate::write::write_rows(lake, &ctx, &w.table, df).await
 }
 
 /// Partition `p` of a stage's plan, run as the step runs it (`stage_ctx`): what a write's last step reads (`write_last`).
@@ -5138,8 +5118,10 @@ mod tests {
         assert_eq!(cut(file("x", 19 * mb), 3, 10 * mb, true).len(), 1, "under twice the least: whole");
         assert_eq!(cut(file("x", 120 * mb), 1, 10 * mb, true).len(), 1, "one member: whole");
         let deleted = DataFile { deletes: vec![crate::scan::Delete::Positions { path: "d".into(), file: "x".into(), rows: 1, bytes: 1 }], ..file("x", 120 * mb) };
-        let adopted = DataFile { lineage: Some(Lineage { first: 0, version: 1, ms: 0 }), ..file("x", 120 * mb) };
-        for (f, why) in [(deleted, "deleted rows"), (adopted, "a lineage")] {
+        let adopted = DataFile { lineage: Some(Lineage { first: 0, version: 1, ms: 0, ours: false }), ..file("x", 120 * mb) };
+        let ours = DataFile { lineage: Some(Lineage { first: 0, version: 1, ms: 0, ours: true }), ..file("x", 120 * mb) };
+        assert!(cut(ours, 3, 10 * mb, true).len() > 1, "a bulk write's, whose lineage a cut needs nothing of");
+        for (f, why) in [(deleted, "deleted rows"), (adopted, "another engine's")] {
             assert_eq!(cut(f, 3, 10 * mb, true).len(), 1, "{why}: whole");
         }
         assert!(dealt(vec![file("data/k/a.parquet", 120 * mb)], false).iter().all(|p| p.splits.is_empty()), "a keyed or changed table's: whole");

@@ -10,10 +10,10 @@
 //!
 //! Where they come from: the node that packs a row into the log stamps its `_row_id` from a block
 //! it reserved from the leader (`(block << 32) + n`: `Ids`; blocks count on their own, not with
-//! the commits: ADR-029 §11), and so does a bulk INSERT as it writes its files. `_version` and
-//! the times are the commit's: a log row's are its segment's, read off the catalog (`derive`);
-//! tiering writes all four into the Parquet files, and a bulk INSERT writes the commit number and
-//! time it reserved. Another engine's file has none: its lineage gives them (`store::Lineage`).
+//! the commits: ADR-029 §11). `_version` and the times are the commit's: a log row's are its
+//! segment's, read off the catalog (`derive`), and tiering writes all four into the Parquet files.
+//! A bulk write's file has none, nor has another engine's: its lineage gives them, which the commit
+//! that lands it completes (`store::Lineage`, ADR-217).
 use crate::store::{Lineage, TableMeta};
 use anyhow::Result;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, TimestampMicrosecondArray};
@@ -30,6 +30,9 @@ pub fn columns() -> Vec<(String, String)> {
     let ts = crate::answer::type_name(&time());
     vec![(ROW_ID.into(), "Int64".into()), (VERSION.into(), "Int64".into()), (CREATED.into(), ts.clone()), (UPDATED.into(), ts)]
 }
+
+/// Does a read of these columns ask for a system column?
+pub fn asked(fields: &[datafusion::arrow::datatypes::FieldRef]) -> bool { fields.iter().any(|f| crate::text::NAMES.contains(&f.name().as_str())) }
 
 /// The table with its system columns too. A merge table (a view's GROUP BY) combines them per
 /// key: its first row and first commit, its last commit.
@@ -57,35 +60,6 @@ pub fn holds(dead: &[(i64, i64)], ranged: &dyn crate::bounds::Ranged) -> bool {
 }
 
 // (A process's block of row ids is the catalog's, `store::Ids`: the log stamps a commit's rows with them.)
-
-/// A bulk INSERT's rows with their system columns: ids from `first` on, the commit number and
-/// time the writer reserved (`log::To::reserve`).
-pub fn stamp_new(b: &RecordBatch, first: i64, crate::log::Reserved { version: n, ms, .. }: crate::log::Reserved) -> Result<RecordBatch> {
-    let rows = b.num_rows();
-    let at = || -> ArrayRef { Arc::new(TimestampMicrosecondArray::from(vec![(ms * 1000) as i64; rows]).with_timezone("UTC")) };
-    let b = set(b, ROW_ID, Arc::new(Int64Array::from_iter_values(first..first + rows as i64)))?;
-    let b = set(&b, VERSION, Arc::new(Int64Array::from(vec![n as i64; rows])))?;
-    let b = set(&b, CREATED, at())?;
-    set(&b, UPDATED, at())
-}
-
-/// A stream of a bulk INSERT's rows, stamped (`stamp_new`); `next` counts the rows its streams
-/// have taken so far (they share the reservation).
-pub fn stamp_stream(rows: datafusion::execution::SendableRecordBatchStream, next: Arc<std::sync::atomic::AtomicU64>, reserved: crate::log::Reserved) -> Result<datafusion::execution::SendableRecordBatchStream> {
-    use futures::StreamExt;
-    let mut fields = rows.schema().fields().to_vec();
-    fields.extend(columns().iter().map(|(n, t)| Arc::new(Field::new(n, crate::answer::dtype(t).expect("a type"), true))));
-    let schema = Arc::new(Schema::new(fields));
-    let stamped = rows.map(move |b| {
-        let b = b?;
-        let at = next.fetch_add(b.num_rows() as u64, std::sync::atomic::Ordering::Relaxed);
-        if at + b.num_rows() as u64 > 1 << 32 {
-            return Err(datafusion::error::DataFusionError::Execution("an INSERT of more than 4,294,967,296 rows: split it in two".into()));
-        }
-        stamp_new(&b, ((reserved.block << 32) + at) as i64, reserved).map_err(|e| datafusion::error::DataFusionError::External(e.into()))
-    });
-    Ok(Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, stamped)))
-}
 
 /// `b` with a `_row_id` for every row: the ids it carries (an UPDATE's keep their row's), and new
 /// ones from `first` for the rest.

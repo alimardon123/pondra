@@ -4882,7 +4882,7 @@ mod tests {
                     "files" => {
                         // (files written apart and committed into m, as `/cluster/files` and Iceberg REST commits are: `adopt::file`)
                         filed += 1;
-                        let f = crate::write::write_files(&lake, &lake.session(), "m", "SELECT 'north' AS g, 'q' AS who UNION ALL SELECT 'west', 'p'", &format!("files-{filed}"), None).await.unwrap().expect("files to record");
+                        let f = crate::write::write_files(&lake, &lake.session(), "m", "SELECT 'north' AS g, 'q' AS who UNION ALL SELECT 'west', 'p'", &format!("files-{filed}")).await.unwrap().expect("files to record");
                         app.record_files(f).await.unwrap();
                     }
                     _ => run(sql.into()).await,
@@ -5027,7 +5027,7 @@ mod tests {
                     "files" => {
                         // (files written apart and committed into m, as `/cluster/files` and Iceberg REST commits are: `adopt::file`)
                         filed += 1;
-                        let f = crate::write::write_files(&lake, &lake.session(), "m", "SELECT 'south' AS g, 'q' AS who UNION ALL SELECT 'east', 'p'", &format!("files-{filed}"), None).await.unwrap().expect("files to record");
+                        let f = crate::write::write_files(&lake, &lake.session(), "m", "SELECT 'south' AS g, 'q' AS who UNION ALL SELECT 'east', 'p'", &format!("files-{filed}")).await.unwrap().expect("files to record");
                         app.record_files(f).await.unwrap();
                     }
                     s if s.starts_with("BEGIN") => _ = run_sql(&app, &node, s).await.unwrap(),
@@ -5132,7 +5132,7 @@ mod tests {
                     "files" => {
                         // (files written apart and committed into m, as `/cluster/files` and Iceberg REST commits are: `adopt::file`)
                         filed += 1;
-                        let f = crate::write::write_files(&lake, &lake.session(), "m", "SELECT 'south' AS g, 'r' AS who UNION ALL SELECT 'west', 'p'", &format!("files-{filed}"), None).await.unwrap().expect("files to record");
+                        let f = crate::write::write_files(&lake, &lake.session(), "m", "SELECT 'south' AS g, 'r' AS who UNION ALL SELECT 'west', 'p'", &format!("files-{filed}")).await.unwrap().expect("files to record");
                         app.record_files(f).await.unwrap();
                     }
                     _ => run(sql.into()).await,
@@ -16144,7 +16144,7 @@ mod tests {
             run("CREATE MATERIALIZED VIEW jf SCHEDULE '1 day' AS SELECT c.seg, count(*) AS n, sum(f.amt) AS s FROM f JOIN c ON f.c_id = c.c_id GROUP BY c.seg".into()).await;
             by_key_over_joins(&lake, "jf").await;
             refreshed_as_its_query(&app, "jf", "seg, n, s", "seg", "made").await;
-            let files = crate::write::write_files(&lake, &lake.session(), "f", "SELECT 150 AS c_id, 1 AS amt", "bulk-f", None).await.unwrap().expect("files to record");
+            let files = crate::write::write_files(&lake, &lake.session(), "f", "SELECT 150 AS c_id, 1 AS amt", "bulk-f").await.unwrap().expect("files to record");
             app.record_files(files).await.unwrap();
             let me = app.members.me().to_string();
             assert!(crate::tier::maintain(&lake, "f", std::slice::from_ref(&me), &me, true, None).await.unwrap(), "f's small files merged");
@@ -21002,7 +21002,7 @@ mod tests {
             let node = crate::auth::Principal::node();
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
             give_checks(&app, "t").await;
-            let f = crate::write::write_files(&app.lake, &app.lake.session(), "t", "SELECT value AS a FROM range(-2, 8) UNION ALL SELECT 500", "bulk-1", None).await.unwrap().expect("files to record");
+            let f = crate::write::write_files(&app.lake, &app.lake.session(), "t", "SELECT value AS a FROM range(-2, 8) UNION ALL SELECT 500", "bulk-1").await.unwrap().expect("files to record");
             app.record_files(f.clone()).await.unwrap();
             let again = app.record_files(f).await.unwrap();
             assert_eq!(again["duplicate"], true, "the same files sent again: {again}");
@@ -21214,7 +21214,7 @@ mod tests {
             // (a bulk write's files, written before the key went and recorded after it: looked at again under the lake's lock, so both go in)
             let seq = app.seq.clone().expect("the leader's sequencer");
             for (job, goes) in [("bulk-1", true), ("bulk-2", false)] {
-                let files = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(70000 AS BIGINT) AS id, CAST(1 AS BIGINT) AS pid", job, None).await.unwrap().expect("files");
+                let files = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(70000 AS BIGINT) AS id, CAST(1 AS BIGINT) AS pid", job).await.unwrap().expect("files");
                 if goes {
                     let_go("let-go-2").await;
                 }
@@ -23657,33 +23657,33 @@ mod tests {
             let node = crate::auth::Principal::node();
             parent_with_children(&app, &node).await;
             let seq = app.seq.clone().expect("the leader's sequencer");
-            let files = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(i AS BIGINT) AS id, CAST(1 + i % 2 AS BIGINT) AS pid FROM generate_series(1, 20000) AS s(i)", "b1", None).await.unwrap().expect("files");
+            let files = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(i AS BIGINT) AS id, CAST(1 + i % 2 AS BIGINT) AS pid FROM generate_series(1, 20000) AS s(i)", "b1").await.unwrap().expect("files");
             node_write(&app, &node, "DELETE FROM p WHERE id = 9", None).await.unwrap();
             crate::write::record(&app.lake, files, &seq).await.unwrap_or_else(|e| panic!("b1: {e:#}"));
             assert_eq!(count_of(&app, "a").await, "20000", "20,000 rows in");
             // (a key no parent holds, one row of many batches: refused as its files are written, once they are)
-            let gone = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(i AS BIGINT) AS id, CAST(CASE WHEN i = 19999 THEN 77 ELSE 1 END AS BIGINT) AS pid FROM generate_series(1, 20000) AS s(i)", "b0", None).await;
+            let gone = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(i AS BIGINT) AS id, CAST(CASE WHEN i = 19999 THEN 77 ELSE 1 END AS BIGINT) AS pid FROM generate_series(1, 20000) AS s(i)", "b0").await;
             let words = refused(gone.map(|_| ()), "23503");
             assert!(words.contains(r#"Key (pid)=(77) is not present in table "p""#), "{words}");
             // (a file naming 8 in one row, and 8 gone before it is recorded: refused with that key, and none of it lands)
-            let files = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(i AS BIGINT) AS id, CAST(CASE WHEN i = 777 THEN 8 ELSE 1 END AS BIGINT) AS pid FROM generate_series(1, 20000) AS s(i)", "b2", None).await.unwrap().expect("files");
+            let files = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(i AS BIGINT) AS id, CAST(CASE WHEN i = 777 THEN 8 ELSE 1 END AS BIGINT) AS pid FROM generate_series(1, 20000) AS s(i)", "b2").await.unwrap().expect("files");
             node_write(&app, &node, "DELETE FROM p WHERE id = 8", None).await.unwrap();
             let words = refused(crate::write::record(&app.lake, files, &seq).await.map(|_| ()), "23503");
             assert!(words.contains(r#"Key (pid)=(8) is not present in table "p""#), "{words}");
             assert_eq!(orphans(&app, "a", "pid", "p", "id").await, 0, "no row of it there");
             // (the same job written again with 1 alone is in: the refused one was never recorded, so it is no duplicate)
-            let files = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(777 AS BIGINT) AS id, CAST(1 AS BIGINT) AS pid", "b2", None).await.unwrap().expect("files");
+            let files = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(777 AS BIGINT) AS id, CAST(1 AS BIGINT) AS pid", "b2").await.unwrap().expect("files");
             crate::write::record(&app.lake, files, &seq).await.unwrap_or_else(|e| panic!("b2 again: {e:#}"));
             assert_eq!(count_of(&app, "a").await, "20001", "the same job with 1 alone is in");
             // (a file whose every pid is NULL is in)
-            let files = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(i AS BIGINT) AS id, CAST(NULL AS BIGINT) AS pid FROM generate_series(1, 5) AS s(i)", "b3", None).await.unwrap().expect("files");
+            let files = crate::write::write_files(&app.lake, &app.lake.session(), "a", "SELECT CAST(i AS BIGINT) AS id, CAST(NULL AS BIGINT) AS pid FROM generate_series(1, 5) AS s(i)", "b3").await.unwrap().expect("files");
             crate::write::record(&app.lake, files, &seq).await.unwrap_or_else(|e| panic!("b3: {e:#}"));
             assert_eq!(count_of(&app, "a").await, "20006", "NULL keys are in");
             // (a child of two columns that name q's key, a NULL in one of them in some rows: in)
             node_write(&app, &node, "CREATE TABLE q (x BIGINT, y BIGINT, PRIMARY KEY (x, y))", None).await.unwrap();
             node_write(&app, &node, "INSERT INTO q VALUES (1, 1), (2, 2)", None).await.unwrap();
             node_write(&app, &node, "CREATE TABLE d (id BIGINT, x BIGINT, y BIGINT, FOREIGN KEY (x, y) REFERENCES q (x, y))", None).await.unwrap();
-            let files = crate::write::write_files(&app.lake, &app.lake.session(), "d", "SELECT CAST(i AS BIGINT) AS id, CAST(1 AS BIGINT) AS x, CAST(CASE WHEN i % 2 = 0 THEN NULL ELSE 1 END AS BIGINT) AS y FROM generate_series(1, 4) AS s(i)", "b4", None).await.unwrap().expect("files");
+            let files = crate::write::write_files(&app.lake, &app.lake.session(), "d", "SELECT CAST(i AS BIGINT) AS id, CAST(1 AS BIGINT) AS x, CAST(CASE WHEN i % 2 = 0 THEN NULL ELSE 1 END AS BIGINT) AS y FROM generate_series(1, 4) AS s(i)", "b4").await.unwrap().expect("files");
             node_write(&app, &node, "DELETE FROM q WHERE x = 2", None).await.unwrap();
             crate::write::record(&app.lake, files, &seq).await.unwrap_or_else(|e| panic!("b4: {e:#}"));
             assert_eq!(count_of(&app, "d").await, "4", "a NULL in one of two columns is in");
@@ -27172,7 +27172,7 @@ mod tests {
             let node = crate::auth::Principal::node();
             crate::write::on_node(&app, crate::write::parse("CREATE TABLE t (a BIGINT)").unwrap(), None, &node).await.unwrap();
             give_checks(&app, "t").await;
-            let f = crate::write::write_files(&app.lake, &app.lake.session(), "t", "SELECT value AS a FROM range(-2, 8) UNION ALL SELECT 500", "bulk-2", None).await.unwrap().expect("files to record");
+            let f = crate::write::write_files(&app.lake, &app.lake.session(), "t", "SELECT value AS a FROM range(-2, 8) UNION ALL SELECT 500", "bulk-2").await.unwrap().expect("files to record");
             let key = crate::store::table_key("t");
             let mut meta = app.lake.cat.get::<crate::store::TableMeta>(&key).await.unwrap().unwrap();
             meta.expect[0].id = "k2".into();
@@ -28415,7 +28415,7 @@ mod tests {
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
-            let written = async |job: &str| crate::write::write_files(&app.lake, &app.lake.session(), "t", "SELECT CAST(7 AS BIGINT) AS a", job, None).await.unwrap().expect("files to record");
+            let written = async |job: &str| crate::write::write_files(&app.lake, &app.lake.session(), "t", "SELECT CAST(7 AS BIGINT) AS a", job).await.unwrap().expect("files to record");
             for (i, meanwhile) in [&["ALTER TABLE t SWAP WITH u"][..], &["DROP TABLE t"], &["ALTER TABLE t RENAME TO v"], &["DROP TABLE t", "CREATE TABLE t (a BIGINT)"], &["CREATE OR REPLACE TABLE t (a BIGINT)"]].into_iter().enumerate() {
                 for said in [true, false] {
                     for t in ["t", "u", "v"] {
@@ -28459,7 +28459,7 @@ mod tests {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             run_sql(&app, &node, "CREATE TABLE t (a BIGINT)").await.unwrap();
-            let written = async |job: &str| crate::write::write_files(&app.lake, &app.lake.session(), "t", "SELECT CAST(7 AS BIGINT) AS a", job, None).await.unwrap().expect("files to record");
+            let written = async |job: &str| crate::write::write_files(&app.lake, &app.lake.session(), "t", "SELECT CAST(7 AS BIGINT) AS a", job).await.unwrap().expect("files to record");
             let (whole, gone) = (written("whole").await, written("gone").await);
             app.lake.delete(&gone.paths()[0]).await;
             app.lake.node.read_clock(&app.lake.url, |r| r.ahead_ms = 13 * 3_600_000); // (thirteen hours on)
@@ -30802,11 +30802,61 @@ mod tests {
         .await
     }
 
-    /// A bulk INSERT whose table a materialized view began to follow while its files were written writes them again (`write::again`)
-    /// as the job it is: sent again it is the duplicate it is, by SQL and by `/insert`, and a COPY's file is noted as loaded. The
-    /// second try was once another job, and the client's resend put every row in twice.
+    /// Invariant 688: a bulk write's rows have the `_version` and times of the commit that lands them, however long before it
+    /// began. A reader who has read up to a commit finds them among the later ones, and the table as of a commit before has
+    /// none of them. Their files are read as any other's by what asks for no system column.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_insert_written_again_for_a_view_made_meanwhile_lands_once() {
+    async fn a_bulk_writes_rows_are_of_the_commit_that_lands_them() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let (app, node) = (&app, &node);
+            // (more than a few rows, so they are files, and one part of it slow)
+            const SLOW: &str = "SELECT value AS a FROM range(3, 9000) UNION ALL SELECT CAST(i AS BIGINT) FROM generate_series(1, 3) g(i) WHERE pg_sleep(1) IS NOT NULL";
+            let number = async |sql: &str| run_sql(app, node, sql).await.unwrap().parse::<i64>().unwrap();
+            for way in ["insert", "create"] {
+                run_sql(app, node, "CREATE TABLE beside (a BIGINT)").await.unwrap();
+                if way == "insert" {
+                    run_sql(app, node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+                }
+                let slow = match way {
+                    "insert" => format!("INSERT INTO t {SLOW}"),
+                    _ => format!("CREATE TABLE t AS {SLOW}"),
+                };
+                let others = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    for i in 0..3 {
+                        let into = if way == "insert" { "t" } else { "beside" };
+                        run_sql(app, node, &format!("INSERT INTO {into} VALUES ({})", -1 - i)).await.unwrap();
+                    }
+                    app.lake.visible() as i64
+                };
+                let (landed, seen) = tokio::join!(run_sql(app, node, &slow), others);
+                landed.unwrap_or_else(|e| panic!("{way}: {e:#}"));
+                assert_eq!(number("SELECT count(*) FROM t WHERE a > 0").await, 9000, "{way}");
+                assert!(number("SELECT min(_version) FROM t WHERE a > 0").await > seen, "{way}: the commit that landed them came after {seen}");
+                assert_eq!(number("SELECT count(DISTINCT _version) FROM t WHERE a > 0").await, 1, "{way}: one commit");
+                assert_eq!(number(&format!("SELECT count(*) FROM changes(t) WHERE _version > {seen}")).await, 9000, "{way}: who read up to {seen} finds them");
+                assert_eq!(number("SELECT count(DISTINCT _row_id) FROM t").await, number("SELECT count(*) FROM t").await, "{way}: an id each");
+                if way == "insert" {
+                    assert_eq!(number(&format!("SELECT count(*) FROM t AT (VERSION => {seen})")).await, 3, "as of {seen}: the others alone");
+                }
+                let t = app.lake.table_meta("t").await.unwrap();
+                assert!(!t.files.is_empty() && t.files.iter().all(|f| f.plain(false) && !f.plain(true)), "{way}: files of ours, their system columns from their lineage");
+                for sql in ["DROP TABLE t", "DROP TABLE beside"] {
+                    run_sql(app, node, sql).await.unwrap();
+                }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
+    /// A bulk INSERT whose table a materialized view began to follow while its files were written lands once, its rows the view's
+    /// too: sent again it is the duplicate it is, by SQL and by `/insert`, and a COPY's file is noted as loaded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_insert_with_a_view_made_meanwhile_lands_once() {
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
@@ -30833,7 +30883,8 @@ mod tests {
                 let (first, ()) = tokio::join!(send(), view);
                 assert_eq!(first.unwrap_or_else(|e| panic!("{way}: {e:#}"))["rows"], rows, "{way}");
                 let t = app.lake.table_meta("t").await.unwrap();
-                assert!(!t.files.is_empty() && t.files.iter().all(|f| !f.sys), "{way}: its files were written again, without system columns");
+                assert!(!t.files.is_empty() && t.files.iter().all(|f| !f.sys), "{way}: its files hold no system columns");
+                assert_eq!(run_sql(app, node, "SELECT n FROM v").await.unwrap(), rows.to_string(), "{way}: the view has its rows");
                 let again = send().await.unwrap_or_else(|e| panic!("{way}: {e:#}"));
                 assert!(again["duplicate"] == true || again["rows"] == 0, "{way}, sent again: {again}");
                 assert_eq!(run_sql(app, node, "SELECT count(*) FROM t").await.unwrap(), rows.to_string(), "{way}, sent again");

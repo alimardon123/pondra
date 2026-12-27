@@ -118,6 +118,10 @@ fn is_zero(n: &u64) -> bool { *n == 0 }
 fn is_zero_spec(n: &u32) -> bool { *n == 0 }
 
 impl DataFile {
+    /// Whether it is read as it is, its lineage unasked: it has none, or it is ours and the read asks for no system column
+    /// (`sys`: it does, `row_stamps::asked`).
+    pub fn plain(&self, sys: bool) -> bool { self.lineage.is_none_or(|l| l.ours && !sys) }
+
     /// The position-delete files that name it (paths in the lake).
     pub fn delete_files(&self) -> impl Iterator<Item = &String> {
         self.deletes.iter().filter_map(|d| match d {
@@ -136,4 +140,8 @@ pub struct Lineage {
     pub first: i64,
     pub version: u64,
     pub ms: u64,
+    /// The file is one of ours (`write::record`): it holds the table's columns under their stored names, so a read that asks for
+    /// no system column reads it as any other (`DataFile::plain`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ours: bool,
 }

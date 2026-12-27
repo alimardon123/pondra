@@ -480,8 +480,7 @@ pub struct Ack {
     pub block: u64, // a reservation's block of row ids
 }
 
-/// A reservation: a commit number of its own and its time (the `_version` and times of rows a
-/// writer stamps itself), and a block of row ids for them (`sys.rs`).
+/// A reservation: a commit number of its own and its time, and a block of row ids (`sys.rs`).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Reserved {
     pub version: u64,
@@ -671,9 +670,6 @@ pub enum To {
 impl To {
     /// The leader at `addr`, for lake `lake`'s flushes.
     pub fn leader(lake: &Lake, addr: String) -> To { To::Leader(addr, lake.log.untaken.clone(), lake.node.clone()) }
-
-    /// A commit number of its own, its time, and a block of row ids (`Sequencer::reserve`).
-    pub async fn reserve(&self) -> Result<Reserved> { self.ask(Flush { reserve: 1, block: true, ..Default::default() }).await }
 
     /// A block of row ids only.
     pub async fn block(&self) -> Result<u64> { Ok(self.ask(Flush { block: true, ..Default::default() }).await?.block) }
