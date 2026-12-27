@@ -149,7 +149,7 @@ pub async fn use_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<(String, St
     let now = current(lake, scope).unwrap_or_else(|| Path::plain(&lake_name(lake)));
     let (database, schema) = match (kw.as_deref(), second) {
         (_, Some(schema)) => {
-            schema_in(lake, &first, &schema).await?;
+            let schema = schema_in(lake, &first, &schema).await?;
             (first, schema)
         }
         (Some("database" | "catalog"), None) => {
@@ -157,18 +157,17 @@ pub async fn use_of(lake: &Lake, sql: &str, scope: &Scope) -> Result<(String, St
             (first, PUBLIC.into())
         }
         (Some(_), None) => {
-            schema_in(lake, now.database(), &first).await?;
-            (now.database().into(), first)
+            (now.database().into(), schema_in(lake, now.database(), &first).await?)
         }
         (None, None) => {
             let is_db = ddl::database(lake, &first).await?.is_some();
             let db = db_lake(lake, now.database()).await?;
-            let is_schema = ddl::has_schema(&db, &first).await?;
-            match (is_db, is_schema) {
-                (true, true) => return Err(coded("42P09", format!("{first} is both a database and a schema: USE DATABASE {first} or USE SCHEMA {first}"))),
-                (true, false) => (first, PUBLIC.into()),
-                (false, true) => (now.database().into(), first),
-                (false, false) => return Err(coded("3F000", format!("no database or schema {first}"))),
+            let schema = schema_as(&db, &first, crate::name_case::ignores(&db).await?).await?;
+            match (is_db, schema) {
+                (true, Some(_)) => return Err(coded("42P09", format!("{first} is both a database and a schema: USE DATABASE {first} or USE SCHEMA {first}"))),
+                (true, None) => (first, PUBLIC.into()),
+                (false, Some(schema)) => (now.database().into(), schema),
+                (false, None) => return Err(coded("3F000", format!("no database or schema {first}"))),
             }
         }
     };
@@ -627,11 +626,11 @@ async fn db_lake(lake: &Lake, name: &str) -> Result<Arc<Lake>> {
     ddl::database(lake, name).await?.ok_or_else(|| coded("3D000", format!("no database {name} (CREATE DATABASE {name})")))
 }
 
-/// Fails by name unless `s` is a schema of database `db`.
-async fn schema_in(lake: &Lake, db: &str, s: &str) -> Result<()> {
+/// The schema `s` of database `db`, as it is stored; fails by name where it has none.
+async fn schema_in(lake: &Lake, db: &str, s: &str) -> Result<String> {
     let found = db_lake(lake, db).await?;
-    if ddl::has_schema(&found, s).await? {
-        return Ok(());
+    if let Some(stored) = schema_as(&found, s, crate::name_case::ignores(&found).await?).await? {
+        return Ok(stored);
     }
     // (a kept schema, pondra or extensions, is no one's to make: its words are `ddl::no_schema`'s; any other schema says how to
     // make it, here)
@@ -849,14 +848,15 @@ fn world<'a>(lake: &'a Lake, path: &'a Path, wanted: &'a [(Fam, Vec<String>)], s
 /// `world`'s body, as its box polls it.
 async fn world_body(lake: &Lake, path: &Path, wanted: &[(Fam, Vec<String>)], scope: &Scope) -> Result<World> {
     let mut w = World::default();
+    let any = crate::name_case::any(lake).await?;
     if path.database() != path.here {
         let theirs = ddl::database(lake, path.database()).await?;
         for (fam, parts) in wanted {
             let place = match (parts.as_slice(), &theirs) {
                 ([_], Some(_)) => continue,
                 ([_], None) => return Err(unattached(path.database(), scope)), // (it would be placed in a database that isn't here)
-                ([s, _], Some(db)) if ddl::has_schema(db, s).await? => (path.database().to_string(), s.clone()),
-                ([s, _], _) if *fam == Fam::Relation && ddl::has_schema(lake, s).await? => (path.here.clone(), s.clone()),
+                ([s, _], Some(db)) if schema_as(db, s, any).await?.is_some() => (path.database().to_string(), s.clone()),
+                ([s, _], _) if *fam == Fam::Relation && schema_as(lake, s, any).await?.is_some() => (path.here.clone(), s.clone()),
                 _ => continue,
             };
             w.schemas.insert(place);
@@ -871,7 +871,7 @@ async fn world_body(lake: &Lake, path: &Path, wanted: &[(Fam, Vec<String>)], sco
                 continue;
             }
             let canon = join(schema, n);
-            if exists(&l, *fam, &canon).await? {
+            if exists(&l, *fam, &canon, any).await? {
                 w.names.insert((*fam, db.clone(), canon));
             }
         }
@@ -879,8 +879,20 @@ async fn world_body(lake: &Lake, path: &Path, wanted: &[(Fam, Vec<String>)], sco
     Ok(w)
 }
 
-/// Is a name of `fam` in lake `l` (in its own names: `s.t` for a table of schema `s`)?
-async fn exists(l: &Lake, fam: Fam, name: &str) -> Result<bool> {
+/// The schema `s` of lake `l` as it is stored, found in `any` letters or in its own; None where there is none.
+async fn schema_as(l: &Lake, s: &str, any: bool) -> Result<Option<String>> {
+    let s = match any {
+        true => crate::name_case::names(l).await?.schema(s).unwrap_or(s).to_string(),
+        false => s.to_string(),
+    };
+    Ok(ddl::has_schema(l, &s).await?.then_some(s))
+}
+
+/// Is a name of `fam` in lake `l` (in its own names: `s.t` for a table of schema `s`), a relation's in `any` letters?
+async fn exists(l: &Lake, fam: Fam, name: &str, any: bool) -> Result<bool> {
+    if any && fam == Fam::Relation && crate::name_case::names(l).await?.relation(name).is_some() {
+        return Ok(true);
+    }
     let keys = match fam {
         Fam::Relation => vec![table_key(name), ddl::query_key(name), crate::seq::key(name), crate::index::key(name)],
         Fam::Type => vec![crate::types::key(name)],
@@ -1202,10 +1214,14 @@ impl VisitorMut for Walk<'_> {
                 if !v.temporary {
                     self.name(&mut v.name, Fam::Relation, true);
                 }
-                crate::view_clauses::placed(v, |what, name| {
-                    let mut n = ObjectName(name_parts_dotted(name).iter().map(|p| self::part(p)).collect());
-                    self.name(&mut n, match what { crate::view_clauses::Named::Task => Fam::Task, crate::view_clauses::Named::Table => Fam::Relation }, false);
-                    crate::text::object(&n)
+                crate::view_clauses::placed(v, |said| {
+                    let mut place = |name: &mut String, fam| {
+                        let mut n = ObjectName(name_parts_dotted(name).iter().map(|p| self::part(p)).collect());
+                        self.name(&mut n, fam, false);
+                        *name = crate::text::object(&n);
+                    };
+                    said.after.iter_mut().for_each(|task| place(task, Fam::Task));
+                    said.facts.iter_mut().filter_map(|f| f.references.as_mut()).for_each(|(table, _)| place(table, Fam::Relation));
                 });
             }
             // (the index's own name isn't placed by the path: an index is made in its table's schema, `index::made`)

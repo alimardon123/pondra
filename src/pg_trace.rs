@@ -373,6 +373,12 @@ pub(crate) async fn known<H: Host + ?Sized>(host: &H, stmt: &Statement) -> Known
     found
 }
 
+/// The names of a relation's columns, as `host` answers them or its view's query traces; "" for one that has none. None: not known.
+pub(crate) async fn columns<H: Host + ?Sized>(host: &H, name: &str) -> Option<Vec<String>> {
+    let cols = traced(host, name, &mut Known::new(), 0).await?;
+    Some(cols.into_iter().map(|(c, ..)| if c.starts_with(UNNAMED) { String::new() } else { c }).collect())
+}
+
 /// The columns of each table and view `stmt` names that `known` lacks. A view's are its query's,
 /// traced the same way, four views deep at most; anything else (a CTE, a table function, a file) is
 /// unknown. Boxed, because a view's query is looked up here again.
@@ -412,7 +418,7 @@ async fn traced<H: Host + ?Sized>(host: &H, name: &str, known: &mut Known, depth
                 return None;
             }
             let stmt = one(&sql)?;
-            match lake {
+            let mut cols = match lake {
                 Some(other) => {
                     let mut theirs = Known::new();
                     look_up(&*other, &stmt, &mut theirs, depth + 1).await;
@@ -422,7 +428,13 @@ async fn traced<H: Host + ?Sized>(host: &H, name: &str, known: &mut Known, depth
                     look_up(host, &stmt, known, depth + 1).await;
                     Trace::new(known).statement(&stmt)
                 }
+            };
+            for (c, ..) in cols.iter_mut().flatten() {
+                if let Some(measure) = c.strip_prefix(crate::measure_views::MARK) {
+                    *c = measure.to_string(); // (a view with measures shows each under its own name)
+                }
             }
+            cols
         }
     }
 }
@@ -762,27 +774,53 @@ impl<'a> Trace<'a> {
     }
 
     fn items(&self, items: &[SelectItem], rels: &[Rel]) -> Option<Cols> {
-        let plain = |o: &WildcardAdditionalOptions| *o == WildcardAdditionalOptions::default();
         let mut out = vec![];
         for item in items {
             match item {
                 SelectItem::UnnamedExpr(e) => out.push((name_of(e), self.expr(e, rels), place(e, rels))),
                 SelectItem::ExprWithAlias { expr, alias } => out.push((ident(alias), self.expr(expr, rels), place(expr, rels))),
-                SelectItem::Wildcard(o) if plain(o) => {
+                SelectItem::Wildcard(o) => {
+                    let mut all = vec![];
                     for r in rels {
-                        out.extend(r.shown()?.cloned());
+                        all.extend(r.shown()?.cloned());
                     }
+                    out.extend(self.starred(o, all, rels)?);
                 }
                 // (`t.* EXCLUDE (k)` is what the front writes for a join's `*`: `using.rs`)
-                SelectItem::QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(n), o) if plain(&WildcardAdditionalOptions { opt_exclude: None, ..o.clone() }) => {
-                    let without = excluded(o);
-                    let cols = rels.iter().find(|r| r.names.contains(&object(n)))?.cols.as_ref()?;
-                    out.extend(cols.iter().filter(|(c, ..)| !without.contains(c)).cloned())
+                SelectItem::QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(n), o) => {
+                    let cols = rels.iter().find(|r| r.names.contains(&object(n)))?.cols.clone()?;
+                    out.extend(self.starred(o, cols, rels)?);
                 }
-                _ => return None, // (`* EXCLUDE …` and the like: its columns aren't counted here)
+                _ => return None, // (`(s).*`: a struct's fields aren't counted here)
             }
         }
         Some(out)
+    }
+
+    /// `cols` as a star's EXCLUDE, REPLACE and RENAME leave them; None for a star that says anything else (`* ILIKE 'a%'`).
+    fn starred(&self, o: &WildcardAdditionalOptions, mut cols: Cols, rels: &[Rel]) -> Option<Cols> {
+        if (&o.opt_ilike, &o.opt_except, &o.opt_alias) != (&None, &None, &None) {
+            return None;
+        }
+        let without = excluded(o);
+        cols.retain(|(c, ..)| !without.contains(c));
+        for with in o.opt_replace.iter().flat_map(|r| &r.items) {
+            let name = ident(&with.column_name);
+            if let Some(c) = cols.iter_mut().find(|c| c.0 == name) {
+                *c = (name, self.expr(&with.expr, rels), place(&with.expr, rels));
+            }
+        }
+        let renames = match &o.opt_rename {
+            Some(ast::RenameSelectItem::Single(one)) => std::slice::from_ref(one),
+            Some(ast::RenameSelectItem::Multiple(all)) => all,
+            None => &[],
+        };
+        for (name, ..) in &mut cols {
+            if let Some(r) = renames.iter().find(|r| ident(&r.ident) == *name) {
+                *name = ident(&r.alias);
+            }
+        }
+        Some(cols)
     }
 
     /// The type of `e` when it is a uuid, json or jsonb: a column of one, a cast to one, a function that
@@ -1521,6 +1559,9 @@ mod tests {
             ("SELECT * FROM t JOIN s.o USING (id) JOIN t u USING (id, name)", "id:1 name:1 parent:1 doc:1 ref:2 b:2 parent:1 doc:1"),
             ("SELECT * FROM t JOIN s.o USING (id) JOIN t u USING (name)", "name:1 id:1 parent:1 doc:1 ref:2 b:2 id:1 parent:1 doc:1"),
             ("SELECT o.* FROM t JOIN s.o USING (id)", "id:2 ref:2 b:2"),
+            // (a star's options: what is left out, an expression's column, another name)
+            ("SELECT * EXCLUDE (b) REPLACE (ref + 1 AS ref) RENAME (id AS n) FROM s.o", "n:2 ref:0"),
+            ("SELECT o.* RENAME (id AS b, b AS id) FROM s.o", "b:2 ref:2 id:2"),
             ("SELECT q.b, q.a FROM (SELECT * FROM s.o JOIN (SELECT name, id FROM t) t USING (id)) q(a, r, b, n)", "b:2 a:2"),
             // (a SEMI or ANTI join shows the one side it keeps, whose `id` is that side's own, first or not)
             ("SELECT * FROM t LEFT SEMI JOIN s.o USING (id)", "id:1 name:1 parent:1 doc:1"),

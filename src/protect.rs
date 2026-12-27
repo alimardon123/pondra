@@ -7,7 +7,7 @@
 use crate::ddl::{self, Ddl};
 use crate::store::{json, Lake};
 use crate::write::Stmt;
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json as j, Value};
 use std::collections::BTreeMap;
@@ -47,8 +47,7 @@ pub async fn protected(lake: &Lake) -> Result<bool> { Ok(of(lake).await?.is_some
 
 /// `ALTER DATABASE db SET (protected = on)`: run on db's own leader, under its lock (`ddl::carry_out`).
 pub async fn set(lake: &Lake, database: &str, on: bool, by: &str) -> Result<Value> {
-    let here = ddl::lake_name(lake);
-    ensure!(database == here, crate::codes::coded("0A000", format!("this is the database {here}: run ALTER DATABASE {database} SET (protected = …) on {database}")));
+    let database = ddl::at_hand(lake, database, "(protected = …)")?;
     if !on && !protected(lake).await? {
         return Ok(j!({"database": database, "protected": false, "unchanged": true})); // (nothing to lift)
     }

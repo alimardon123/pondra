@@ -50,6 +50,18 @@ pub trait Host: Send + Sync {
     /// What a name is to the host, for the front's traces (`pg_trace`): a relation's columns, or a stored view's query.
     /// None: not a relation here (a CTE, a file, a table function, an unknown name).
     fn relation(&self, name: &str) -> impl Future<Output = Option<Relation<Self>>> + Send;
+    /// Every schema, as stored, where the host's names ignore case (`name_case`); None where they are read as Postgres reads them.
+    fn schemas(&self) -> impl Future<Output = Result<Option<Vec<String>>>> + Send { async { Ok(None) } }
+    /// A relation's name as it is stored, its schema's and all, whatever case it is asked in (where `schemas` are told). None: none here.
+    fn stored(&self, name: &str) -> impl Future<Output = Option<Vec<String>>> + Send {
+        let _ = name;
+        async { None }
+    }
+    /// The names of a table's constraints, its key's first (where `schemas` are told).
+    fn rules(&self, name: &str) -> impl Future<Output = Vec<String>> + Send {
+        let _ = name;
+        async { vec![] }
+    }
     /// An enum type's labels, in order; None: no such type.
     fn enum_labels(&self, name: &str) -> impl Future<Output = Option<Vec<String>>> + Send;
     /// What a table's columns were declared as, by column, from the catalog: what DESCRIBE and SHOW COLUMNS say of them that
@@ -167,6 +179,9 @@ pub trait Front: Send + Sync {
     fn key_facts(&self, tables: BTreeSet<String>) -> BoxFuture<'_, Result<HashMap<String, Vec<crate::table_record::Constraint>>>>;
     fn relation<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Relation<dyn Front>>>;
     fn enum_labels<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>>;
+    fn schemas(&self) -> BoxFuture<'_, Result<Option<Vec<String>>>>;
+    fn stored<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>>;
+    fn rules<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Vec<String>>;
     fn declared<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, Declared>>;
     fn types<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>>;
     fn ask<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<DataFrame>>;
@@ -192,6 +207,9 @@ impl<H: Host + 'static> Front for H {
         })
     }
     fn enum_labels<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>> { Box::pin(Host::enum_labels(self, name)) }
+    fn schemas(&self) -> BoxFuture<'_, Result<Option<Vec<String>>>> { Box::pin(Host::schemas(self)) }
+    fn stored<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Option<Vec<String>>> { Box::pin(Host::stored(self, name)) }
+    fn rules<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Vec<String>> { Box::pin(Host::rules(self, name)) }
     fn declared<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, Declared>> { Box::pin(Host::declared(self, name)) }
     fn types<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HashMap<String, String>> { Box::pin(Host::types(self, name)) }
     fn ask<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<DataFrame>> { Box::pin(Host::ask(self, sql)) }
@@ -218,6 +236,9 @@ impl<'x> Host for dyn Front + 'x {
         }
     }
     fn enum_labels(&self, name: &str) -> impl Future<Output = Option<Vec<String>>> + Send { async move { Front::enum_labels(self, name).await } }
+    fn schemas(&self) -> impl Future<Output = Result<Option<Vec<String>>>> + Send { async move { Front::schemas(self).await } }
+    fn stored(&self, name: &str) -> impl Future<Output = Option<Vec<String>>> + Send { async move { Front::stored(self, name).await } }
+    fn rules(&self, name: &str) -> impl Future<Output = Vec<String>> + Send { async move { Front::rules(self, name).await } }
     fn declared(&self, name: &str) -> impl Future<Output = HashMap<String, Declared>> + Send { async move { Front::declared(self, name).await } }
     fn types(&self, name: &str) -> impl Future<Output = HashMap<String, String>> + Send { async move { Front::types(self, name).await } }
     fn ask(&self, sql: &str) -> impl Future<Output = Result<DataFrame>> + Send { async move { Front::ask(self, sql).await } }
@@ -252,6 +273,8 @@ pub struct Facts<'f> {
     pub reshaped: AtomicBool,
     /// The rollups of the tables the text names (`Host::rollups`).
     pub rollups: Arc<HashMap<String, Rolled>>,
+    /// The database's names ignore case (`Host::schemas`): each is written as it is stored (`as_stored`).
+    pub any_case: bool,
 }
 
 impl Facts<'_> {
@@ -378,6 +401,8 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     // to write (1.1's statements, `kept.rs`; another database's, `dialect_stmts.rs`; MATCH_RECOGNIZE's SUBSET, `pattern.rs`))
     let (given, sql) = (sql, &*crate::text::uncommented(sql)); // (a comment beside a SHOW or a DESCRIBE changes nothing; every place in it stays)
     let (passes, input) = (crate::passes::get(), sql);
+    let by_words = crate::as_stored::read_by_words(host, sql).await?; // (`COPY INTO t …`, where names ignore case: each as it is stored)
+    let sql = by_words.as_deref().unwrap_or(sql);
     let fired = passes.refuse(sql)?;
     let sql = &match Host::own(host, sql).await? {
         Own::Answer(q) => return Ok(Expanded::of_text(q)),
@@ -416,7 +441,9 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     let measured = crate::measure_views::Semantics::get().is_some_and(|s| (s.wanted)(sql, &measure_views)); // (a view with measures read, or a measure named)
     let rollups = Host::rollups(host, sql).await?; // (empty unless a table the text names has one: `rollups.rs`)
     let mut wants = passes.wants_from(sql, fired);
-    if !expands && !from_first && !measured && rollups.is_empty() && !wants.any()? { // (a tree pass's look: friendly's forms, MATCH_RECOGNIZE, a type of one's own)
+    let any_case = Host::schemas(host).await?.is_some(); // (its names are read off the tree, whatever the looks find)
+    let looked_at = expands || from_first || measured || !rollups.is_empty() || wants.any()?;
+    if !looked_at && !any_case { // (a tree pass's look: friendly's forms, MATCH_RECOGNIZE, a type of one's own)
         return as_written();
     }
     // (read as Pondra's SQL, the core's language, `parsed::pondra`: parsed once for the front's looks, a text generic refuses
@@ -428,10 +455,13 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
         Err(e) if !crate::layout::worded(sql) && crate::parsed::generic(sql).err().is_some_and(|g| g != e) => return Err(datafusion::error::DataFusionError::SQL(Box::new(e), None).into()),
         Err(_) => return if expands || from_first { Ok(Expanded::of_text(sql.to_string())) } else { as_written() },
     };
+    if !looked_at && !crate::as_stored::rewrite(host, &mut stmts.clone()).await? {
+        return as_written(); // (each name is written as it is stored)
+    }
     let headings = crate::headings::Headings::of(&stmts); // (before a pass writes an item otherwise)
     let keyed = crate::dotted_keys::wanted(sql) && crate::dotted_keys::read(&mut stmts); // (a key read by a dot as it is written)
     let text = keyed.then(|| crate::text::text(&stmts));
-    let folded = crate::folded::read(text.as_deref().unwrap_or(sql), &mut stmts) || keyed; // (a name without quotes in lower case, before a pass compares it)
+    let folded = (!any_case && crate::folded::read(text.as_deref().unwrap_or(sql), &mut stmts)) || keyed; // (a name without quotes in lower case, before a pass compares it; or as it is stored, `as_stored`)
     // (a tree only the fallback dialect read, or the FROM-first reading: printed, as nothing after the front reads the text)
     let read_apart = crate::parsed::refuses(sql);
     // (a table read at a moment that only the fallback's hook `at` read, `t AT /*…*/ (VERSION => 3)`: expanded, as written)
@@ -450,7 +480,7 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
         }
         false => false,
     };
-    let facts = Facts { name: Host::name(host), sql, views, routines, outside, formats, measure_views, measured, read_apart, expands: AtomicBool::new(expands), from_first, reshaped: AtomicBool::new(false), rollups };
+    let facts = Facts { name: Host::name(host), sql, views, routines, outside, formats, measure_views, measured, read_apart, expands: AtomicBool::new(expands), from_first, reshaped: AtomicBool::new(false), rollups, any_case };
     // (the registry's tree passes, in order (`Trees`): `spark_sql('…')` as Pondra's SQL, `pondra.diff`, the measures at the query's own grain (ADR-065 §3),
     // the expander, MATCH_RECOGNIZE as SQL around one window, Postgres's casts and JSON set functions, DuckDB's and
     // Snowflake's forms; each asks the host as a `Front`)
@@ -566,7 +596,7 @@ mod tests {
     #[test]
     fn the_builds_tree_passes_in_order() {
         let names: Vec<&str> = trees().all().iter().map(|p| p.name).collect();
-        assert_eq!(names, ["collations.read", "headings.made", "temp.placed", "sparksql.inline", "sparksql.schemas", "diff.calls", "about.placed", "agent_checks.check", "measures.calls", "measures.rewrite", "expander.expand", "twins.apart", "sparksql.rules", "sparksql.generators", "pattern.rewrite", "pg_casts.rewrite", "meant.rewrite", "sort_names.rewrite", "friendly.rewrite", "using.rewrite", "rollups.read", "beside_rows.split", "past_names.queries"]);
+        assert_eq!(names, ["collations.read", "headings.made", "temp.placed", "sparksql.inline", "sparksql.schemas", "as_stored.written", "diff.calls", "about.placed", "agent_checks.check", "measures.calls", "measures.rewrite", "expander.expand", "as_stored.expanded", "twins.apart", "sparksql.rules", "sparksql.generators", "pattern.rewrite", "pg_casts.rewrite", "meant.rewrite", "sort_names.rewrite", "friendly.rewrite", "using.rewrite", "rollups.read", "beside_rows.split", "past_names.queries"]);
         let mut t = Trees::default();
         t.add(TreePass { name: "b", order: 2, looks: &[], run: none });
         t.add(TreePass { name: "a", order: 1, looks: &[], run: none });

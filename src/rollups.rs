@@ -839,6 +839,7 @@ mod tests {
             from_first: false,
             reshaped: AtomicBool::new(false),
             rollups: Arc::new(rollups),
+            any_case: false,
         };
         let Statement::Query(q) = &stmts[0] else { panic!("a query") };
         rolled(q, &facts).map(|q| {

@@ -4267,6 +4267,10 @@ pub struct Touched {
     /// A commit noted since the last `log_from` put a segment that couldn't be read: the next `log_from` can't count on the
     /// segments streamed before it as noted.
     unread: bool,
+    /// The last commit that made or dropped a table, or was the first noted to change one's entry (it may have made it).
+    names: u64,
+    /// The tables dropped, until one is made again: its entry is then no change of one there was.
+    dropped: std::collections::HashSet<String>,
 }
 
 impl Touched {
@@ -4283,15 +4287,27 @@ impl Touched {
             None => self.rest = self.rest.max(id),
             Some(t) => {
                 for (name, entry) in t {
+                    let made = entry && self.dropped.remove(&name);
                     let e = self.tables.entry(name).or_default();
                     if !quiet {
                         e.1 = e.1.max(id);
                     }
                     if entry {
+                        if made || e.0 == 0 {
+                            self.names = self.names.max(id);
+                        }
                         e.0 = e.0.max(id);
                     }
                 }
             }
+        }
+    }
+
+    /// Notes that commit `id` dropped `tables` (deleted their entries).
+    fn dropped(&mut self, id: u64, tables: impl Iterator<Item = String>) {
+        for name in tables {
+            self.names = self.names.max(id);
+            self.dropped.insert(name);
         }
     }
 
@@ -4330,6 +4346,7 @@ impl Touched {
     fn forget(&mut self, names: Vec<String>) {
         for n in names {
             self.tables.remove(&n);
+            self.dropped.remove(&n);
         }
     }
 }
@@ -5139,6 +5156,7 @@ impl Catalog {
         {
             let mut touched = self.touched.lock().unwrap(); // (`tables` is None for a commit with other keys too: a replace's; the staged names go either way)
             touched.note(d.id, tables, quiet, segs.as_deref());
+            touched.dropped(d.id, d.deletes.iter().filter_map(|k| k.strip_prefix("t/")).map(String::from));
             touched.forget(staged_gone(d));
         }
         if !quiet {
@@ -5378,6 +5396,13 @@ impl Catalog {
     /// The last commit that changed anything other than tables' entries and rows (`Touched::rest`): a round that keeps what
     /// it read of other entries (the monitors' stored views with key facts) reads them again only once this moved.
     pub fn rest(&self) -> u64 { self.touched.lock().unwrap().rest }
+
+    /// The last commit that may have changed which schemas, tables and views there are: what is kept of their names holds while this
+    /// stands.
+    pub fn names(&self) -> u64 {
+        let t = self.touched.lock().unwrap();
+        t.names.max(t.rest)
+    }
 
     /// What an answer or plan made from the catalog as it was at `at` (`version()` read before anything it is made from) is
     /// kept by, if it reads only `tables`: the last commit that changed each (its rows, or only its entry: `part`), and
@@ -6899,6 +6924,24 @@ pub(crate) mod tests {
         assert!(t.tables.contains_key("e$new-0123abcd"), "a staged name no commit deleted stays");
         t.note(10, Some(BTreeMap::from([("c$new-0123abcd".to_string(), true)])), false, Some(&[]));
         assert_eq!(t.tables.get("c$new-0123abcd"), Some(&(10, 10, 0)), "a name made again is noted from its new commit");
+    }
+
+    /// `Touched::names` moves with each commit that makes or drops a table, one made again under its old name too, and with none
+    /// that changes the entry of one there is.
+    #[test]
+    fn a_table_made_again_moves_the_names() {
+        let entry = || Some(BTreeMap::from([("a".to_string(), true)]));
+        let mut t = Touched::default();
+        t.note(3, entry(), false, Some(&[]));
+        t.note(4, entry(), false, Some(&[]));
+        assert_eq!(t.names, 3, "made at 3, changed at 4");
+        t.note(5, entry(), false, Some(&[]));
+        t.dropped(5, ["a".to_string()].into_iter());
+        assert_eq!(t.names, 5, "dropped");
+        t.note(6, entry(), false, Some(&[]));
+        assert_eq!(t.names, 6, "made again");
+        t.note(7, entry(), false, Some(&[]));
+        assert_eq!(t.names, 6, "and changed");
     }
 
     /// Which tables a commit changed, and whether their entries (`tables_changed`): a segment names its tables' rows, a `t/`

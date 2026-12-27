@@ -85,6 +85,8 @@ static ENTRIES: &[Statement] = &[
     entry(&["CREATE", "TABLE", "IF", "NOT", "EXISTS", "*", "SHALLOW", "CLONE"], clone_table, "a clone of a table, unless one of its name is there").example(&["CREATE TABLE src_{n} (a BIGINT)", "INSERT INTO src_{n} VALUES (1), (2)", "CREATE TABLE IF NOT EXISTS copy_{n} SHALLOW CLONE src_{n}", "CREATE TABLE IF NOT EXISTS copy_{n} SHALLOW CLONE src_{n}", "SELECT count(*) AS n FROM copy_{n}"]),
     entry(&["CREATE", "DATABASE", "*", "CLONE"], create_database, "a branch of a database, copying none of its files (ADR-047)"),
     entry(&["CREATE", "DATABASE", "*", "LOCATION"], create_database, "a database in a folder of its own, or a branch there"),
+    entry(&["CREATE", "DATABASE", "*", "WITH"], create_database, "a database with settings of its own (ALTER DATABASE … SET's)"),
+    entry(&["CREATE", "DATABASE", "IF", "NOT", "EXISTS", "*", "WITH"], create_database, "a database with settings of its own, unless one of its name is there"),
     entry(&["CREATE", "DATABASE", "IF", "NOT", "EXISTS", "*", "CLONE"], create_database, "a branch, unless a database of its name is there"),
     entry(&["CREATE", "DATABASE", "IF", "NOT", "EXISTS", "*", "LOCATION"], create_database, "a database in a folder, unless one of its name is there"),
     entry(&["ALTER", "DATABASE"], alter_database, "a branch refreshed from its base, a lake in memory moved to a folder, a database's protection"),
@@ -300,18 +302,22 @@ fn clone_table(w: &mut Words) -> Result<Stmt> {
 }
 
 /// `CREATE DATABASE [IF NOT EXISTS] b [LOCATION 'dir'] CLONE a [WITH (schemas = (x, y))] [WITH NO DATA]`: a branch of a,
-/// copying none of its files (ADR-047); and `CREATE DATABASE b LOCATION 'dir'`, a database in that folder. (The parser
+/// copying none of its files (ADR-047); and `CREATE DATABASE b LOCATION 'dir'`, a database in that folder, or `… WITH
+/// (catalog_collation = 'case_insensitive')`, one with the defaults ALTER DATABASE … SET takes (`database_defaults`). (The parser
 /// takes `CLONE a` alone, and a CREATE DATABASE with neither word.)
 fn create_database(w: &mut Words) -> Result<Stmt> {
-    formed("CREATE DATABASE b [LOCATION 'dir'] [CLONE a [WITH (schemas = (x, y))] [WITH NO DATA]]", w, |w| {
+    formed("CREATE DATABASE b [LOCATION 'dir'] [WITH (catalog_collation = …, default_file_format = …)] [CLONE a [WITH (schemas = (x, y))] [WITH NO DATA]]", w, |w| {
         w.expect_all(&["create", "database"])?;
         let if_not_exists = if_not_exists(w)?;
         let name = database(w)?;
         let dir = if w.is("location") { Some(w.string()?) } else { None };
         if !w.is("clone") {
-            w.done()?;
+            let kept = if w.is("with") { database_defaults(w.rest())? } else { w.done().map(|_| Ok(Default::default()))? };
             // (as sqlparser's tree reads a CREATE DATABASE without CLONE: its name in lower case, quoted or not)
-            return Ok(Stmt::Ddl(vec![Ddl::CreateDatabase { name: name.to_lowercase(), if_not_exists, dir, clone: None }]));
+            return Ok(match kept {
+                Ok(set) => Stmt::Ddl(vec![Ddl::CreateDatabase { name: name.to_lowercase(), if_not_exists, dir, clone: None, set }]),
+                Err(e) => Stmt::of_error(&e, format!("{e:#}")),
+            });
         }
         let from = database(w)?;
         let (mut schemas, mut data) = (None, true);
@@ -339,10 +345,18 @@ fn create_database(w: &mut Words) -> Result<Stmt> {
         }
         w.done()?;
         let clone = crate::branch::CloneOf { from, schemas: schemas.unwrap_or_default(), data, owner: None, agent: None };
-        Ok(Stmt::Ddl(vec![Ddl::CreateDatabase { name, if_not_exists, dir, clone: Some(clone) }]))
+        Ok(Stmt::Ddl(vec![Ddl::CreateDatabase { name, if_not_exists, dir, clone: Some(clone), set: Default::default() }]))
     })
 }
 
+/// `(catalog_collation = 'case_insensitive', …)`: a database's defaults, each value checked as it is set; a value or a key it refuses is
+/// told apart, since `formed` would drop its SQLSTATE.
+fn database_defaults(list: &str) -> Result<Result<std::collections::BTreeMap<String, String>>> {
+    let given = crate::about::options(list)?.into_iter();
+    Ok(given.map(|(k, v)| crate::set::database_default(&k, &crate::write::option_text(&v)).map(|value| (k, value))).collect())
+}
+
+/// (`CURRENT` in the place of a name, SQL Server's, is the database the statement is run on, for SET (…) and RESET (…).)
 /// `ALTER DATABASE b REFRESH [t, …]`: a branch's tables (all it took from its base, or those named: a view stands for the
 /// tables it reads), and what follows them, as its base has them now (ADR-047). `ALTER DATABASE b SET LOCATION 'dir'`: a
 /// lake held in memory moves there, and goes on there (`memory.rs`). `ALTER DATABASE b SET (protected = true | false)`:
@@ -350,7 +364,9 @@ fn create_database(w: &mut Words) -> Result<Stmt> {
 fn alter_database(w: &mut Words) -> Result<Stmt> {
     formed("ALTER DATABASE b REFRESH [t, …], SET LOCATION 'dir', SET (protected = true | false), SET (binding = 'object' | 'name') or RESET (binding), SET (default_table_format = … | default_file_format = …) or RESET (default_table_format, default_file_format)", w, |w| {
         w.expect_all(&["alter", "database"])?;
-        let database = database(w)?;
+        let mut look = w.clone();
+        let current = matches!(look.next(), Some(W::Word(d, false)) if d.eq_ignore_ascii_case("current")) && (look.is("reset") || look.is("set") && !look.is("location"));
+        let database = if current { w.next().map(|_| String::new()).unwrap_or_default() } else { database(w)? };
         if w.is("refresh") {
             let tables = if w.0.is_empty() { vec![] } else { w.names()? };
             w.done()?;
@@ -367,7 +383,7 @@ fn alter_database(w: &mut Words) -> Result<Stmt> {
             let keys = w.names()?;
             w.expect_sym(')')?;
             w.done()?;
-            return Ok(match keys.iter().try_for_each(|k| crate::set::format_key(k)) {
+            return Ok(match keys.iter().try_for_each(|k| crate::set::database_key(k)) {
                 Ok(()) => Stmt::Ddl(vec![Ddl::DatabaseDefaults { database, set: Default::default(), reset: keys }]),
                 Err(e) => Stmt::of_error(&e, format!("{e:#}")),
             });
@@ -380,12 +396,8 @@ fn alter_database(w: &mut Words) -> Result<Stmt> {
         }
         // (a list whose first key is a format default: `about::options` reads it, each value checked as it is set)
         let mut look = w.clone();
-        if look.expect_sym('(').is_ok() && look.peek_word().is_some_and(|k| crate::set::is_format_default(&k)) {
-            let kept = crate::about::options(w.rest())?.into_iter().map(|(k, v)| {
-                let value = crate::write::option_text(&v);
-                crate::set::format_default(&k, &value).map(|value| (k, value))
-            }).collect::<Result<std::collections::BTreeMap<String, String>>>();
-            return Ok(match kept {
+        if look.expect_sym('(').is_ok() && look.peek_word().is_some_and(|k| crate::set::is_database_default(&k)) {
+            return Ok(match database_defaults(w.rest())? {
                 Ok(set) => Stmt::Ddl(vec![Ddl::DatabaseDefaults { database, set, reset: vec![] }]),
                 Err(e) => Stmt::of_error(&e, format!("{e:#}")),
             });
@@ -598,7 +610,7 @@ mod tests {
     #[test]
     fn the_core_entries_on_stand_ins_are_counted() {
         let s = crate::registry::get().section::<Statements>();
-        assert_eq!((ENTRIES.len(), s.stand_ins()), (136, 145), "the core's 136, the sharing extension's 6 and the identity providers' 3");
+        assert_eq!((ENTRIES.len(), s.stand_ins()), (138, 147), "the core's 138, the sharing extension's 6 and the identity providers' 3");
     }
 
     /// A statement refused by its words is refused 0A000 in them at every door (`statements::matched`), whatever its

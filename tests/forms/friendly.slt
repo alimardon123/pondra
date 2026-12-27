@@ -1177,6 +1177,11 @@ SELECT alias(x) AS n, upper(alias(x)) AS u FROM (VALUES (1)) v(x)
 ----
 n X
 
+query T
+SELECT concat(alias("X y"), '') FROM (VALUES (1)) v("X y")
+----
+X y
+
 # DuckDB's string_split (split, str_split): each character for '', the whole text for a NULL separator; its
 # string_split_regex cuts right after a match too, and keeps the whole text for a NULL pattern (Postgres's
 # regexp_split_to_array answers NULL)

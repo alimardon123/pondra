@@ -265,6 +265,8 @@ refusals engine
 lateral engine
 using engine
 scopes engine
+as_stored engine
+name_case engine
 dotted_keys engine
 folded engine
 tried engine

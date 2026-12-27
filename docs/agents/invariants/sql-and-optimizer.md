@@ -453,6 +453,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    0.0), a NULL meets nothing. A condition that may fail on a row the others settle isn't looked up by (`undecided`). Under 24
    held rows, or refused memory, it is the nested loop. A spread query's steps know it as that (`spmd`: its line says `join_type=`).
    `cargo test --lib range_join::`, tests/forms/range_joins.slt
+624. **Names are written as they are stored in one place** (`as_stored.rs`, `name_case.rs`, ADR-155). In a database whose
+   `catalog_collation` is `case_insensitive`, its front pass goes before all that compare names and writes each in double quotes
+   with its stored spelling, a new one as it was spelt. Everything after it compares names exactly, as in any other database: a
+   later step that folds a name, or looks for one in another case, is wrong in both. A statement read by words asks
+   `as_stored::words`, and a door that takes a table's name and no SQL `ddl::resolve`. The database the session is in decides
+   (`name_case::any`), for another database's names too.
+   `cargo test --lib as_stored:: name_case::`
 631. **A key's least and greatest value answer whether it has another one** (`another_value.rs`). A semi or an anti join on `y.k = x.k`
    whose filter is `y.v <> x.v` alone meets `y` grouped by its keys to `min(v)` and `max(v)`, and asks whether either isn't `x.v`.
    The rows are the same: a NULL on either side is neither, as in the pairs. Not for a float (its NaN and its zeros of two signs),

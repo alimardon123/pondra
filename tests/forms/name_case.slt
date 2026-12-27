@@ -1,0 +1,305 @@
+# The setting that finds names in any letters, whatever they are written in: catalog_collation = 'case_insensitive'.
+# It isn't turned on where two names differ in case alone
+statement ok
+CREATE TABLE "Low" (id INT)
+
+statement ok
+CREATE TABLE low (id INT)
+
+statement error 55000
+ALTER DATABASE CURRENT SET (catalog_collation = 'case_insensitive')
+
+statement ok
+DROP TABLE "Low"
+
+statement ok
+CREATE TABLE kept (CustomerID INT)
+
+statement error 22023
+ALTER DATABASE CURRENT SET (catalog_collation = 'sideways')
+
+statement error 0A000
+ALTER DATABASE CURRENT SET (collation = 'case_insensitive')
+
+statement ok
+ALTER DATABASE CURRENT SET (collation = 'case_sensitive')
+
+statement ok
+ALTER DATABASE CURRENT SET (catalog_collation = 'case_insensitive')
+
+query T
+SHOW catalog_collation
+----
+case_insensitive
+
+# what is made keeps the letters it is written in, and is found in any
+statement ok
+CREATE TABLE Orders (CustomerID INT PRIMARY KEY, Total INT, Note TEXT)
+
+statement error 42P07
+CREATE TABLE orders (x INT)
+
+statement error 42P07
+CREATE TABLE "ORDERS" (x INT)
+
+statement error 42701
+CREATE TABLE Twice (Id INT, ID INT)
+
+statement ok
+INSERT INTO orders (customerid, TOTAL) VALUES (1, 10), (2, 20)
+
+statement ok
+INSERT INTO "ORDERS" ("CUSTOMERID", total, NOTE) VALUES (3, 30, 'c')
+
+query IIT
+SELECT * FROM orders ORDER BY CUSTOMERID
+----
+1 10 NULL
+2 20 NULL
+3 30 c
+
+query IIT
+SELECT customerid, total AS Sum, note FROM ORDERS WHERE Total > 10 ORDER BY sum DESC
+----
+3 30 c
+2 20 NULL
+
+query I
+SELECT o.customerid FROM Orders O WHERE o.CustomerId = 1
+----
+1
+
+query T
+SELECT CUSTOMERID FROM kept
+----
+
+statement error 42703
+SELECT nope FROM orders
+
+statement error 42P01
+SELECT 1 FROM Nope
+
+query TI
+UPDATE orders SET NOTE = 'b' WHERE customerid = 2 RETURNING note, CUSTOMERID
+----
+b 2
+
+query I
+INSERT INTO orders VALUES (3, 1, 'z') ON CONFLICT (CUSTOMERID) DO UPDATE SET TOTAL = excluded.total + orders.TOTAL RETURNING total
+----
+31
+
+statement ok
+DELETE FROM ORDERS WHERE NOTE = 'b'
+
+statement ok
+CREATE TABLE Customers (CustomerId INT, "Full Name" TEXT)
+
+statement ok
+INSERT INTO customers VALUES (1, 'Ann'), (3, 'Cy')
+
+query IITT
+SELECT * FROM orders JOIN CUSTOMERS USING (customerid) ORDER BY 1
+----
+1 10 NULL Ann
+3 31 c Cy
+
+query TI
+SELECT "full name", c.CUSTOMERID FROM customers C NATURAL JOIN orders ORDER BY CUSTOMERID
+----
+Ann 1
+Cy 3
+
+statement ok
+MERGE INTO orders o USING customers c ON O.CUSTOMERID = C.customerid WHEN MATCHED THEN UPDATE SET note = C."FULL NAME"
+
+query IT
+SELECT customerid, note FROM orders ORDER BY customerid
+----
+1 Ann
+3 Cy
+
+statement ok
+CREATE VIEW Big AS SELECT customerid, sum(TOTAL) AS Total FROM orders GROUP BY CUSTOMERID
+
+query II
+SELECT * FROM BIG ORDER BY total
+----
+1 10
+3 31
+
+statement ok
+CREATE MACRO Twice(X) AS X * 2
+
+query I
+SELECT TWICE(total) AS T FROM big ORDER BY t
+----
+20
+62
+
+query I
+WITH Best AS (SELECT CUSTOMERID AS Who, total FROM big) SELECT WHO FROM best ORDER BY TOTAL DESC LIMIT 1
+----
+3
+
+# an item's own name in HAVING, QUALIFY and an expression of ORDER BY
+query TI
+SELECT note AS N, count(*) AS C FROM orders GROUP BY n HAVING c = 1 ORDER BY upper(n)
+----
+Ann 1
+Cy 1
+
+query II
+SELECT total, row_number() OVER (ORDER BY total) AS Rn FROM orders QUALIFY rn = 1
+----
+10 1
+
+# a view's measures
+statement ok
+CREATE VIEW Sold AS SELECT customerid, sum(total) AS MEASURE Revenue FROM orders
+
+query II
+SELECT customerid, measure(REVENUE) FROM SOLD GROUP BY customerid ORDER BY 1
+----
+1 10
+3 31
+
+query II
+SELECT CustomerID, revenue FROM sold ORDER BY 1
+----
+1 10
+3 31
+
+# a measure made of measures, one of them private, and a filter by an item's own name
+statement ok
+CREATE VIEW Margins AS SELECT customerid, sum(total) AS MEASURE Gross WITH (private = true), count(*) AS MEASURE Sales, gross + SALES AS MEASURE Mean FROM orders
+
+query II
+SELECT customerid, measure(MEAN) FROM margins GROUP BY customerid ORDER BY 1
+----
+1 11
+3 32
+
+statement error 42703
+SELECT measure(Gross) FROM margins
+
+query I
+SELECT total * 2 AS Twofold FROM orders WHERE twofold > 30
+----
+62
+
+# names in letters of their own on each side of a join by a column's name
+statement ok
+CREATE TABLE Lands (CustomerID INT, Land TEXT)
+
+statement ok
+INSERT INTO lands VALUES (1, 'NO'), (3, 'AZ')
+
+query ITT
+SELECT customerid, land, "full name" FROM customers JOIN lands USING (customerid) ORDER BY 1
+----
+1 NO Ann
+3 AZ Cy
+
+query ITT
+SELECT * FROM (customers NATURAL JOIN lands) ORDER BY LAND
+----
+3 Cy AZ
+1 Ann NO
+
+statement ok
+ALTER TABLE orders ADD COLUMN Paid BOOLEAN
+
+statement error 42701
+ALTER TABLE orders ADD COLUMN paid BOOLEAN
+
+statement ok
+ALTER TABLE orders RENAME COLUMN paid TO Settled
+
+statement ok
+ALTER TABLE ORDERS RENAME COLUMN SETTLED TO settled
+
+query TT
+SELECT table_name, column_name FROM information_schema.columns WHERE table_name IN ('Orders', 'Big', 'Customers') ORDER BY table_name, ordinal_position
+----
+Big CustomerID
+Big Total
+Customers CustomerId
+Customers Full Name
+Orders CustomerID
+Orders Total
+Orders Note
+Orders settled
+
+# a schema
+statement ok
+CREATE SCHEMA Sales
+
+statement ok
+CREATE TABLE SALES.Lines (LineNo INT)
+
+statement ok
+INSERT INTO sales.LINES VALUES (7)
+
+query I
+SELECT lineno FROM Sales.lines
+----
+7
+
+query I
+SELECT l.LineNo FROM sales.lines L
+----
+7
+
+statement ok
+ALTER TABLE sales.lines RENAME TO Rows
+
+query I
+SELECT * FROM SALES.ROWS
+----
+7
+
+# off again: a name with capitals needs its quotes, as Postgres reads it
+statement ok
+ALTER DATABASE CURRENT RESET (catalog_collation)
+
+query II
+SELECT * FROM "Big" ORDER BY "Total"
+----
+1 10
+3 31
+
+statement error 42P01
+SELECT * FROM Big
+
+query T
+SELECT customerid FROM kept
+----
+
+statement error 42P01
+DROP TABLE customers
+
+statement ok
+ALTER DATABASE CURRENT SET (catalog_collation = 'case_insensitive')
+
+statement ok
+DROP TABLE CUSTOMERS
+
+statement ok
+DROP SCHEMA sales CASCADE
+
+statement ok
+DROP VIEW big
+
+statement error 2BP01
+DROP TABLE orders
+
+query T
+SHOW TABLES
+----
+Lands
+Margins
+Orders
+Sold
+kept
+low

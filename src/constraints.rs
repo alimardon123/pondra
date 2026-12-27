@@ -1326,8 +1326,11 @@ fn is_key(table: &str, m: &TableMeta, n: &str) -> bool { !m.key.is_empty() && m.
 pub(crate) fn index_named(table: &str, m: &TableMeta, n: &str) -> bool { is_key(table, m, n) || m.constraints.iter().any(|c| c.name == n && c.is_checked_unique()) }
 
 /// Is `n` the name of one of a table's constraints or checks, its key's among them.
-pub(crate) fn taken(table: &str, m: &TableMeta, n: &str) -> bool {
-    is_key(table, m, n) || m.constraints.iter().any(|c| c.name == n) || m.checks.iter().any(|(c, _)| c == n) || m.expect.iter().any(|e| e.name == n)
+pub(crate) fn taken(table: &str, m: &TableMeta, n: &str) -> bool { is_key(table, m, n) || names(m).any(|c| c == n) }
+
+/// The names of a table's constraints and checks, but its key's (`TableMeta::key_called`).
+pub(crate) fn names(m: &TableMeta) -> impl Iterator<Item = &String> {
+    m.constraints.iter().map(|c| &c.name).chain(m.checks.iter().map(|(n, _)| n)).chain(m.expect.iter().map(|e| &e.name))
 }
 
 /// The name of `e`, a rule an ALTER adds to `table` (its entry `m`): its own, or the one a check given none gets (`rules::check_name`).

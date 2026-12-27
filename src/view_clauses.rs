@@ -77,27 +77,34 @@ pub(crate) fn emits_final(v: &ast::CreateView) -> bool {
     options.iter().find(|o| is_carried(o)).and_then(|o| decoded(o).ok()).is_some_and(|c| c.contains_key("emit"))
 }
 
-/// Each name `v`'s clauses give, as `place` has it: the tasks it follows (AFTER) and the tables its FOREIGN KEYs refer to.
-pub(crate) fn placed(v: &mut ast::CreateView, mut place: impl FnMut(Named, &str) -> String) {
+/// What `v`'s clauses name, for `change` to write otherwise.
+pub(crate) fn placed(v: &mut ast::CreateView, change: impl FnOnce(&mut Named)) {
     let (CreateTableOptions::With(options) | CreateTableOptions::Options(options)) = &mut v.options else { return };
     let Some(option) = options.iter_mut().find(|o| is_carried(o)) else { return };
     let Ok(mut clauses) = decoded(option) else { return };
-    if let Some(after) = clauses.get_mut("after") {
-        *after = crate::text::list_of(&crate::text::names(after).iter().map(|t| place(Named::Task, t)).collect::<Vec<_>>());
-    }
-    if let Some(Ok(mut facts)) = clauses.get("facts").map(|f| serde_json::from_str::<Vec<crate::constraints::Constraint>>(f)) {
-        for (table, _) in facts.iter_mut().filter_map(|f| f.references.as_mut()) {
-            *table = place(Named::Table, table);
-        }
-        clauses.insert("facts".into(), serde_json::to_string(&facts).unwrap_or_default());
+    let said = |clause: &str| clauses.get(clause).map_or("", String::as_str);
+    let mut named = Named {
+        after: crate::text::names(said("after")),
+        key: crate::text::names(said(crate::views::KEY)),
+        expect: serde_json::from_str(said("expect")).unwrap_or_default(),
+        facts: serde_json::from_str(said("facts")).unwrap_or_default(),
+    };
+    change(&mut named);
+    let json = |all: serde_json::Result<String>| all.unwrap_or_default();
+    let now = [("after", crate::text::list_of(&named.after)), (crate::views::KEY, crate::text::list_of(&named.key)), ("expect", json(serde_json::to_string(&named.expect))), ("facts", json(serde_json::to_string(&named.facts)))];
+    for (clause, now) in now {
+        clauses.entry(clause.into()).and_modify(|c| *c = now);
     }
     *option = SqlOption::KeyValue { key: ast::Ident::new(CARRIED), value: ast::Expr::value(ast::Value::SingleQuotedString(encoded(&clauses))) };
 }
 
-/// What a name in a view's clauses names (`placed`).
-pub(crate) enum Named {
-    Task,
-    Table,
+/// The names in a view's clauses (`placed`), none for a clause it hasn't: the tasks it follows (AFTER), its PRIMARY KEY's columns, its
+/// checks, and its key facts, whose FOREIGN KEYs refer to tables.
+pub(crate) struct Named {
+    pub after: Vec<String>,
+    pub key: Vec<String>,
+    pub expect: Vec<Expect>,
+    pub facts: Vec<crate::constraints::Constraint>,
 }
 
 fn is_carried(o: &SqlOption) -> bool { matches!(o, SqlOption::KeyValue { key, .. } if key.value.eq_ignore_ascii_case(CARRIED)) }

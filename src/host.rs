@@ -129,6 +129,26 @@ impl Host for Asking {
         })
     }
 
+    async fn schemas(&self) -> Result<Option<Vec<String>>> { Ok(crate::name_case::in_use(&self.lake).await?.map(|here| here.schemas())) }
+
+    async fn stored(&self, name: &str) -> Option<Vec<String>> {
+        if crate::temp::columns_of(name).is_some() || crate::temp::views(name).iter().any(|(n, _)| n == name) {
+            return Some(vec![name.to_string()]); // (a session's own, which hides the lake's of its name)
+        }
+        relation(&self.lake, name).await?; // (there is one)
+        let (other, local) = crate::ddl::resolve(&self.lake, name).await.ok()?;
+        let (schema, table) = crate::text::split(&local);
+        let lake = other.and_then(|_| name.split('.').next()).map(str::to_string);
+        Some(lake.into_iter().chain([schema.to_string(), table.to_string()]).collect())
+    }
+
+    async fn rules(&self, name: &str) -> Vec<String> {
+        let Ok((other, local)) = crate::ddl::resolve(&self.lake, name).await else { return vec![] };
+        let Ok(Some(m)) = other.as_deref().unwrap_or(&self.lake).cat.meta(&crate::store::table_key(&local)).await else { return vec![] };
+        let key = (!m.key.is_empty()).then(|| m.key_called(&local));
+        key.into_iter().chain(crate::constraints::names(&m).cloned()).collect()
+    }
+
     async fn enum_labels(&self, name: &str) -> Option<Vec<String>> { crate::types::labels(&self.lake, name).await }
 
     async fn declared(&self, name: &str) -> HashMap<String, crate::front::Declared> {
@@ -530,7 +550,12 @@ async fn relation(lake: &Lake, name: &str) -> Option<Relation<Lake>> {
     }
     let (other, local) = crate::ddl::resolve(lake, name).await.ok()?;
     let lake = other.as_deref().unwrap_or(lake);
-    if let Ok(Some(m)) = lake.cat.meta(&crate::store::table_key(&local)).await {
+    let own = crate::txn::own_in(lake, &local); // (made, altered or dropped by the session's open transaction)
+    let meta = match own {
+        Some(own) => own,
+        None => lake.cat.meta(&crate::store::table_key(&local)).await.ok()?,
+    };
+    if let Some(m) = meta {
         if m.finish.is_some() {
             // (a view that finishes its answers shows the columns it answers, SQL's names as `SELECT *` shows them, not its partial ones)
             let l = m.described();

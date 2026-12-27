@@ -795,9 +795,10 @@ fn json_as(table_type: &str, inferred: Option<&DataType>) -> Option<String> {
 /// The columns a JSON file is read with (`read_json`'s `types`): the sample's keys as `json_as` has them, and each column of the table that the
 /// sample didn't show, which `names`, the INSERT's columns, gets too. Not one with a DEFAULT or an identity: named, it would be NULL in every row without the key.
 fn json_columns(given: &[(String, DataType)], names: &mut Vec<String>, cols: &[String], meta: &TableMeta, table_types: &BTreeMap<String, String>) -> Vec<(String, String)> {
-    let mut types: Vec<(String, String)> = given.iter().filter_map(|(c, inferred)| Some((c.clone(), json_as(table_types.get(c)?, Some(inferred))?))).collect();
+    let mut types: Vec<(String, String)> = given.iter().zip(&*names).filter_map(|((c, inferred), name)| Some((c.clone(), json_as(table_types.get(name)?, Some(inferred))?))).collect();
     let plain = |c: &String| meta.list().columns.iter().any(|m| !m.dropped && m.name == *c && m.default.is_none() && m.identity.is_none());
-    for c in cols.iter().filter(|c| !given.iter().any(|(g, _)| g == *c) && plain(*c)) {
+    let unseen: Vec<&String> = cols.iter().filter(|c| !names.contains(c) && plain(*c)).collect();
+    for c in unseen {
         if let Some(t) = table_types.get(c).and_then(|t| json_as(t, None)) {
             types.push((c.clone(), t)); // (after the others: `read_json` gives the keys it adds in this order, last)
             names.push(c.clone());
@@ -1180,10 +1181,16 @@ async fn columns_of(lake: &Lake, query: &str, positional: bool, cols: &[String],
         let names = cols[..given.len()].to_vec();
         return Ok((given, names));
     }
-    if let Some((c, _)) = given.iter().find(|(c, _)| !cols.contains(c)) {
+    // (a file's `CustomerID` is the table's `customerid`, where the database's names ignore case)
+    let any_case = crate::name_case::any(lake).await?;
+    let of_table = |c: &String| cols.iter().find(|t| *t == c).or_else(|| cols.iter().find(|t| any_case && crate::as_stored::same(t, c))).cloned();
+    if let Some((c, _)) = given.iter().find(|(c, _)| of_table(c).is_none()) {
         bail!("{table} has no column {c} (in {}): COPY INTO {table} FROM (SELECT … FROM '…') to choose the columns, or ALTER TABLE {table} ADD COLUMN {c} …", shown_file(lake, url));
     }
-    let names: Vec<String> = given.iter().map(|(c, _)| c.clone()).collect();
+    let names: Vec<String> = given.iter().filter_map(|(c, _)| of_table(c)).collect();
+    if let Some(twice) = names.iter().enumerate().find_map(|(i, c)| names[..i].contains(c).then_some(c)) {
+        return Err(crate::codes::coded("42701", format!("column \"{twice}\" specified more than once: {} has it in two spellings", shown_file(lake, url))));
+    }
     Ok((given, names))
 }
 

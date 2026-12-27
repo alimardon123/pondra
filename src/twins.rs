@@ -523,10 +523,10 @@ impl Scopes for Walk<'_> {
     }
 
     /// A join's condition reads its own two sides.
-    fn join(&mut self, mut left: Vec<Item>, right: Vec<Item>, op: &mut JoinOperator) -> Vec<Item> {
+    fn join(&mut self, mut left: Vec<Item>, right: Vec<Item>, j: &mut Join) -> Vec<Item> {
         left.extend(right);
         self.state.scopes.push(left);
-        self.reads(op);
+        self.reads(&mut j.join_operator);
         self.state.scopes.pop().expect("its sides")
     }
 

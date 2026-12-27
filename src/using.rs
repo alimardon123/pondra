@@ -14,7 +14,7 @@
 //! l.k IN (SELECT l.k FROM l JOIN r USING (k))` lost `l.k`). So beside either of those a join says its key in an ON (`over`).
 use anyhow::Result;
 use datafusion::sql::sqlparser::ast::{
-    self, BinaryOperator, Distinct, ExcludeSelectItem, Expr, Ident, JoinConstraint, JoinOperator, ObjectName, OrderByExpr, Query, ReplaceSelectElement, ReplaceSelectItem, Select,
+    self, BinaryOperator, Distinct, ExcludeSelectItem, Expr, Ident, Join, JoinConstraint, JoinOperator, ObjectName, OrderByExpr, Query, ReplaceSelectElement, ReplaceSelectItem, Select,
     SelectItem, SelectItemQualifiedWildcardKind, Statement, TableAlias, TableFactor, TableWithJoins, Visitor, WildcardAdditionalOptions,
 };
 use std::collections::{HashMap, HashSet};
@@ -850,7 +850,8 @@ impl Scopes for Rewrite<'_> {
     fn nested(&mut self, alias: &TableAlias, shown: Vec<Shown>) -> Shown { relation(vec![], Some(alias), columns(&shown)) }
 
     /// What two sides show once joined: the columns the join shares, in its order, then the left's others and the right's.
-    fn join(&mut self, mut left: Vec<Shown>, mut right: Vec<Shown>, op: &mut JoinOperator) -> Vec<Shown> {
+    fn join(&mut self, mut left: Vec<Shown>, mut right: Vec<Shown>, j: &mut Join) -> Vec<Shown> {
+        let op = &mut j.join_operator;
         let apart = [&left[..], &right[..]].concat();
         let whose = whose(op);
         if let JoinOperator::AsOf { constraint, .. } = op {

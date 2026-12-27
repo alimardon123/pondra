@@ -152,6 +152,8 @@ mod dotted_keys; // (`payload.userId`: a key read by a dot kept as it is written
 mod folded; // (a name written without quotes read in lower case, before a pass compares it)
 mod using; // (the one column a join by names makes, `USING (k)`: the front's pass)
 mod scopes; // (the walk of a statement's scopes, a query at a time: `Scopes`, which `using` implements)
+mod as_stored; // (a statement's names written as they are stored: `Scopes` reads them, the front asks it)
+#[cfg(feature = "lake")] mod name_case; // (a database whose names ignore case: its setting, and its names whatever their case)
 mod untyped; // (texts of no type yet, where Postgres gives them one: a FROM's function's arguments, VALUES, CASE, UNION)
 mod quoted_numbers; // (a quoted number where a number belongs: a LIMIT's or a window's offset by a rule, a call's once refused)
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the front's rewrites, as friendly.rs calls them: a node's statements)

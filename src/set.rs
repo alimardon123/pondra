@@ -82,6 +82,7 @@ async fn there(lake: &Lake, tables: &[ast::ObjectName], scope: &crate::rights::S
     for name in tables {
         let probe = format!("SELECT 1 FROM {} WHERE false", crate::text::print(name));
         let probe = crate::path::door(lake, &probe, &Default::default(), scope).await?; // (an ANALYZE's names come here as they were sent)
+        let probe = crate::as_stored::query(&crate::host::Asking::of(lake, scope), probe).await?;
         let planned = async { crate::query::session_for(lake, &probe, "", None, scope).await?.state().create_logical_plan(&probe).await.map_err(anyhow::Error::from) };
         if let Err(e) = planned.await {
             if crate::codes::of(&e) == "42P01" {
@@ -735,7 +736,9 @@ pub fn register(r: &mut crate::registry::Registry) {
     let settings = r.section_mut::<crate::settings::Settings>();
     settings.add(SESSION);
     settings.now_by(|s| now(&s.name()));
-    r.section_mut::<crate::lists::Mores>().tell(crate::lists::Told { list: "settings", tell: own_told });
+    let lists = r.section_mut::<crate::lists::Mores>();
+    lists.tell(crate::lists::Told { list: "settings", tell: own_told });
+    lists.add(crate::lists::More { list: "settings", rows: crate::name_case::setting_rows }); // (a database's own two)
 }
 
 /// A row of `pondra.settings` with what a setting no session sets is on `lake`'s node, where its reader may examine it
@@ -869,6 +872,9 @@ pub fn known(n: &str) -> bool {
 /// one of a client's own is (42602), and one no setting has (42704), all as Postgres refuses each. A Spark setting says where
 /// Pondra's are.
 fn no_setting(n: &str) -> Option<(&'static str, String)> {
+    if crate::name_case::is_key(n) {
+        return Some(("55P02", format!("{n} is a database's, not a session's: ALTER DATABASE d SET ({n} = '…')")));
+    }
     let unknown = |more: &str| Some(("42704", format!("unrecognized configuration parameter \"{n}\"{more}")));
     if n.starts_with("datafusion.runtime.") {
         let how = |var| crate::settings::find(var).map(|s| s.how()).unwrap_or_default();
@@ -1002,11 +1008,22 @@ fn named(key: &str) -> Option<&'static FormatDefault> { [&TABLE, &FILE].into_ite
 
 /// The format default a key names, or refused (42601) naming both: what a schema's or a database's `defaults` take.
 fn named_or_refused(key: &str) -> Result<&'static FormatDefault> {
-    named(key).ok_or_else(|| crate::codes::coded("42601", format!("{key}: a schema's or a database's default is default_table_format or default_file_format")))
+    named(key).ok_or_else(|| crate::codes::coded("42601", format!("{key}: a schema's or a database's default is default_table_format or default_file_format, and a database's catalog_collation too")))
 }
 
 /// Is `key` one of the two format defaults (`default_table_format`, `default_file_format`)?
 pub(crate) fn is_format_default(key: &str) -> bool { named(key).is_some() }
+
+/// Is `key` a default of a database: a format's, or how its names' and texts' letters are read (`name_case`)?
+pub(crate) fn is_database_default(key: &str) -> bool { is_format_default(key) || crate::name_case::is_key(key) }
+
+/// `key` as a database's default takes it (`ALTER DATABASE … RESET`).
+pub(crate) fn database_key(key: &str) -> Result<()> { if crate::name_case::is_key(key) { Ok(()) } else { format_key(key) } }
+
+/// A database's default, as it is set (`ALTER DATABASE … SET`): `format_default`, or `name_case`'s.
+pub(crate) fn database_default(key: &str, value: &str) -> Result<String> {
+    if crate::name_case::is_key(key) { crate::name_case::value(key, value) } else { format_default(key, value) }
+}
 
 /// `key` as a schema's or a database's default takes it, or refused (`named_or_refused`).
 pub(crate) fn format_key(key: &str) -> Result<()> { named_or_refused(key).map(|_| ()) }
@@ -1437,6 +1454,9 @@ pub fn show(sql: &str) -> Option<String> {
     }
     if let Some(kept) = Some(name(&n)).filter(|k| k.contains('.')) {
         return (kept == "datafusion.execution.target_partitions").then(|| format!("SELECT CAST(value AS BIGINT) AS {n} FROM information_schema.df_settings WHERE name = '{kept}'"));
+    }
+    if crate::name_case::is_key(&n) {
+        return Some(format!("SELECT value AS {n} FROM pondra.settings WHERE name = '{n}'"));
     }
     if n == "ack" {
         return Some(ack()); // (the node's, now: `replica::Ack`, from `pondra.metrics`, which reads the lake)

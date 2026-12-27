@@ -249,7 +249,8 @@ async fn members(lake: &Lake, with: &[(String, String)], by: &crate::auth::Princ
 /// relation, a routine, a task, a type); as written for one that hasn't (a secret, a connection).
 pub async fn named(lake: &Lake, kind: &str, name: &str) -> Result<String> {
     match family(kind)? {
-        "relation" | "routine" | "task" | "type" => crate::ddl::new_name(lake, name).await,
+        "relation" => crate::name_case::undropped_as(lake, &format!("{PREFIX}relation/"), &crate::ddl::new_name(lake, name).await?).await,
+        "routine" | "task" | "type" => crate::ddl::new_name(lake, name).await,
         _ => Ok(name.to_string()),
     }
 }

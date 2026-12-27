@@ -126,7 +126,9 @@ fn marked(schema: &SchemaRef, marks: &[Option<Ty>]) -> SchemaRef {
 /// RETURNING; none when none is, or when it can't tell), the Postgres names of its columns, and which tables' they are. A
 /// catalog query gets names only, as before: its types are never traced. The statement is parsed once for all.
 pub async fn columns(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Shape {
-    let Some(stmt) = one(sql) else { return Shape::default() };
+    let Some(mut stmt) = one(sql) else { return Shape::default() };
+    // (in a database whose names ignore case, each as it is stored, as the statement runs: a refusal is that run's to say)
+    _ = crate::as_stored::rewrite(&crate::host::Asking::of(lake, scope), std::slice::from_mut(&mut stmt)).await;
     let names = pg_names::of(&stmt);
     if crate::pg_catalog::wanted(sql) {
         return Shape { names, ..Default::default() };

@@ -398,20 +398,28 @@ pub async fn has_schema(lake: &Lake, s: &str) -> Result<bool> {
 /// SQL resolves them (`text::object`): unquoted parts already lower-case.
 pub async fn resolve(lake: &Lake, name: &str) -> Result<(Option<Arc<Lake>>, String)> {
     let parts: Vec<&str> = name.split('.').collect();
-    Ok(match parts[..] {
+    let here = crate::name_case::here(lake).await?; // (names found in any letters: each as it is stored)
+    let schema = |s: &str| here.as_ref().and_then(|h| h.schema(s)).unwrap_or(s).to_string();
+    let (other, local) = match parts[..] {
         [t] => (None, t.to_string()),
-        [s, t] if has_schema(lake, s).await? => (None, join(s, t)),
+        [s, t] if has_schema(lake, &schema(s)).await? => (None, join(&schema(s), t)),
         [l, t] => match attached(lake, l).await? {
             Some(other) => (Some(other), t.to_string()),
             None => bail!("{}", no_schema(l)),
         },
         [l, s, t] if l == lake_name(lake) => {
-            ensure!(has_schema(lake, s).await?, "{}", no_schema(s));
-            (None, join(s, t))
+            ensure!(has_schema(lake, &schema(s)).await?, "{}", no_schema(s));
+            (None, join(&schema(s), t))
         }
         [l, s, t] => (Some(attached(lake, l).await?.ok_or_else(|| crate::codes::coded("3D000", format!("no lake {l}: this one is {}, and none is attached as {l}", lake_name(lake))))?), join(s, t)),
         _ => bail!(crate::codes::coded("42602", format!("{name}: a name is table, schema.table or lake.schema.table"))),
-    })
+    };
+    let there = match &other {
+        Some(other) if here.is_some() => Some(crate::name_case::names(other).await?),
+        _ => here.filter(|_| other.is_none()),
+    };
+    let stored = there.as_ref().and_then(|h| h.relation(&local)).map(str::to_string);
+    Ok((other, stored.unwrap_or(local)))
 }
 
 /// The lake attached as `l`. One the catalog lists that this node hasn't attached yet (made a
@@ -497,7 +505,7 @@ pub enum Ddl {
     Attach { name: String, dir: String, #[serde(default, skip_serializing_if = "std::ops::Not::not")] read_only: bool, #[serde(default, skip_serializing_if = "Option::is_none")] endpoint: Option<String> }, // (READ_ONLY and ENDPOINT: a lake on another server, ADR-058)
     AttachAt { name: String, of: String, at: String, expr: String }, // `ATTACH shop AS name AT (at => expr)`: shop as it was then, read-only (`attach_at.rs`)
     Detach { name: String, if_exists: bool },
-    CreateDatabase { name: String, if_not_exists: bool, dir: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] clone: Option<crate::branch::CloneOf> }, // a new lake (beside this one unless `dir`), attached; a branch of another (ADR-047)
+    CreateDatabase { name: String, if_not_exists: bool, dir: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] clone: Option<crate::branch::CloneOf>, #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")] set: std::collections::BTreeMap<String, String> }, // a new lake (beside this one unless `dir`), attached, with these defaults (`DatabaseDefaults`'); a branch of another (ADR-047)
     Branch(crate::branch::Make),            // the new lake's leader: make it its base as that is now (ADR-047)
     Pin { lake: String, ms: Option<u64>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] lease: bool, #[serde(default, skip_serializing_if = "Option::is_none")] release: Option<String>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] renewed: bool }, // a base's leader: keep the files a branch reads (lease: renewed by a branch on another server, let go when it isn't: `branch::lapse`; release: the asking server's, stamped where its call comes in, `branch::said_release`; renewed: kept on, nothing listed now, `Pin::listed_ms`)
     Unpin { lake: String },
@@ -964,7 +972,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
             })
         }
         Ddl::AttachAt { name, of, at, expr } => crate::attach_at::attach(lake, &name, &of, &at, &expr, &by.scope).await,
-        Ddl::CreateDatabase { name, if_not_exists, dir, clone: Some(of) } => crate::branch::create(lake, &name, if_not_exists, dir, of, by).await,
+        Ddl::CreateDatabase { name, if_not_exists, dir, clone: Some(of), .. } => crate::branch::create(lake, &name, if_not_exists, dir, of, by).await,
         Ddl::Branch(m) => crate::branch::make(lake, m, &by.scope).await,
         Ddl::Pin { lake: branch, ms, lease, release, renewed } => crate::branch::pin(lake, &branch, ms, lease, release, renewed, Some(by)).await,
         Ddl::Unpin { lake: branch } => crate::branch::unpin(lake, &branch).await,
@@ -978,16 +986,22 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         Ddl::SchemaDefaults { name, set, reset } => schema_defaults(lake, &name, set, reset).await,
         Ddl::DatabaseDefaults { database, set, reset } => database_defaults(lake, &database, set, reset).await,
         Ddl::Apply { claim, after, record } => crate::applies::keep(lake, claim, after, &record).await,
-        Ddl::CreateDatabase { name, if_not_exists, dir, clone: None } => {
+        Ddl::CreateDatabase { name, if_not_exists, dir, clone: None, set } => {
             database_name(&name)?;
             let dir = dir.unwrap_or_else(|| beside(&lake.url, &name));
             let gone = let_go(&full(&dir)?, &name, Some(&lake.node.reaches)).await?; // (a dropped one there, kept to be undropped: a new one takes its place)
             if has_catalog(&full(&dir)?, Some(&lake.node.reaches)).await? {
                 ensure!(if_not_exists, crate::codes::coded("42P04", format!("a lake is at {dir} already: ATTACH '{dir}' AS {name} (or CREATE DATABASE IF NOT EXISTS {name})")));
             }
-            let mut out = apply(lake, Ddl::Attach { name, dir, read_only: false, endpoint: None }, by).await?;
+            let mut out = apply(lake, Ddl::Attach { name: name.clone(), dir, read_only: false, endpoint: None }, by).await?;
             if let Some(n) = gone {
                 out["notice"] = n.into();
+            }
+            // (a new lake's own leader keeps its defaults; one that was there keeps those it has)
+            if let (false, Some(dir), Some(true)) = (set.is_empty(), out["dir"].as_str(), out["created"].as_bool()) {
+                let defaults = Ddl::DatabaseDefaults { database: String::new(), set, reset: vec![] };
+                Box::pin(crate::write::send(dir, crate::write::Request::Ddl(defaults, None, None), &lake.node)).await
+                    .with_context(|| format!("database {name} is made, without the settings its WITH says"))?;
             }
             Ok(out)
         }
@@ -1987,7 +2001,7 @@ pub const PREFIXES: &[crate::records::Prefix] = &[
     crate::records::Prefix { prefix: FOLDER_USES, owner: "ddl", holds: "a folder a table uses: its own, a clone's share, a dropped one's kept (fu/folder/entry)" },
     crate::records::Prefix { prefix: DEPENDS, owner: "ddl", holds: "an object another reads or calls, and who (dep/name/entry, dep/%fn/name/entry, dep/%task/name/entry)" },
     crate::records::Prefix { prefix: DEFAULT_KEY, owner: "ddl", holds: "a database's default setting for a rename's readers, 'object' or 'name' (ALTER DATABASE d SET (binding = …))" },
-    crate::records::Prefix { prefix: FORMAT_DEFAULTS_KEY, owner: "ddl", holds: "a database's default table and file format for a new table (ALTER DATABASE d SET (default_table_format = …))" },
+    crate::records::Prefix { prefix: FORMAT_DEFAULTS_KEY, owner: "ddl", holds: "a database's defaults: a new table's table and file format, and how its names are read (ALTER DATABASE d SET (default_table_format = …, catalog_collation = …))" },
     crate::records::Prefix { prefix: RELEASED, owner: "ddl", holds: "a registered table's folder its DROP handed back: its files are its engine's (rf/folder)" },
 ];
 
@@ -2415,6 +2429,7 @@ pub fn retention(text: &str) -> Result<u64> {
 /// its name). Refused while something else has the name: rename that first. An own table's drop past its time isn't brought back:
 /// its folder is being deleted (I9e).
 pub(crate) async fn undrop(lake: &Lake, name: &str, by: &crate::auth::Principal) -> Result<Value> {
+    let name = &*crate::name_case::undropped_as(lake, "dt/", name).await?;
     let taken = lake.cat.get::<TableMeta>(&table_key(name)).await?.is_some() || lake.cat.get::<StoredView>(&query_key(name)).await?.is_some()
         || lake.cat.get::<Value>(&crate::views::view_key(name)).await?.is_some();
     if taken {
@@ -4165,29 +4180,43 @@ async fn schema_defaults(lake: &Lake, name: &str, set: std::collections::BTreeMa
     Ok(j!({"schema": name, "defaults": s.defaults}))
 }
 
+/// This database's name, which an `ALTER DATABASE` that is run on it says, or doesn't (empty: `CURRENT`).
+pub(crate) fn at_hand(lake: &Lake, database: &str, set: &str) -> Result<String> {
+    let here = lake_name(lake);
+    ensure!(
+        database.is_empty() || database == here,
+        crate::codes::coded("0A000", format!("this is the database {here}: ALTER DATABASE {database} SET {set} is run on {database}, so connect to that one"))
+    );
+    Ok(here)
+}
+
 /// `ALTER DATABASE d SET (…)` and `RESET (…)` of a database's default format, run on d's own leader as `binding_default` is. A
 /// database with none left has no record.
 async fn database_defaults(lake: &Lake, database: &str, set: std::collections::BTreeMap<String, String>, reset: Vec<String>) -> Result<Value> {
-    let here = lake_name(lake);
-    ensure!(database == here, crate::codes::coded("0A000", format!("this is the database {here}: ALTER DATABASE {database} SET (…) is run on {database}")));
+    let database = at_hand(lake, database, "(…)")?;
     let mut defaults = lake.cat.get::<std::collections::BTreeMap<String, String>>(FORMAT_DEFAULTS_KEY).await?.unwrap_or_default();
     own_default(lake, &set).await?;
+    crate::name_case::settable(lake, &set).await?;
     defaults.extend(set);
     for k in &reset {
         defaults.remove(k);
     }
+    let notice = crate::name_case::taken_off(lake, &defaults).await?;
     let (puts, gone) = match defaults.is_empty() {
         true => (vec![], vec![FORMAT_DEFAULTS_KEY.to_string()]),
         false => (vec![(FORMAT_DEFAULTS_KEY.to_string(), json(&defaults))], vec![]),
     };
     lake.cat.commit(puts, &gone).await?;
-    Ok(j!({"database": database, "defaults": defaults}))
+    let mut out = j!({"database": database, "defaults": defaults});
+    if let Some(notice) = notice {
+        out["notice"] = notice.into();
+    }
+    Ok(out)
 }
 
 /// `ALTER DATABASE d SET (binding = …)` or `RESET (binding)`: run on d's own leader, as `protect::set` is (`database == here`).
 async fn binding_default(lake: &Lake, database: &str, binding: Option<Binding>) -> Result<Value> {
-    let here = lake_name(lake);
-    ensure!(database == here, crate::codes::coded("0A000", format!("this is the database {here}: ALTER DATABASE {database} SET (binding = …) is run on {database}")));
+    let database = at_hand(lake, database, "(binding = …)")?;
     if binding.is_some() {
         bindings_kept(lake).await?;
     }

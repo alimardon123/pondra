@@ -1306,7 +1306,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         }
         Statement::CreateDatabase { db_name, if_not_exists, location, clone, .. } => {
             let clone = clone.map(|c| crate::branch::CloneOf { from: object(&c).to_lowercase(), schemas: vec![], data: true, owner: None, agent: None });
-            Stmt::Ddl(vec![Ddl::CreateDatabase { name: object(&db_name).to_lowercase(), if_not_exists, dir: location, clone }])
+            Stmt::Ddl(vec![Ddl::CreateDatabase { name: object(&db_name).to_lowercase(), if_not_exists, dir: location, clone, set: Default::default() }])
         }
         Statement::DetachDuckDBDatabase { if_exists, database_alias, .. } => Stmt::Ddl(vec![Ddl::Detach { name: ident(&database_alias), if_exists }]),
         Statement::Merge(m) if crate::change::merge_refused(&m).is_some() => Stmt::Invalid(crate::change::merge_refused(&m).unwrap_or_default()),
@@ -6395,7 +6395,7 @@ mod section {
             ("ALTER MATERIALIZED VIEW m DETACH now", "unexpected words near now (ALTER MATERIALIZED VIEW v DETACH)"),
             ("CREATE TABLE c CLONE", "expected a name at the end (CREATE TABLE c [SHALLOW] CLONE t)"),
             ("ALTER TASK", "ALTER TASK name SUSPEND | RESUME"),
-            ("CREATE DATABASE b CLONE a WITH (schemas = s)", "expected ( near s (CREATE DATABASE b [LOCATION 'dir'] [CLONE a [WITH (schemas = (x, y))] [WITH NO DATA]])"),
+            ("CREATE DATABASE b CLONE a WITH (schemas = s)", "expected ( near s (CREATE DATABASE b [LOCATION 'dir'] [WITH (catalog_collation = …, default_file_format = …)] [CLONE a [WITH (schemas = (x, y))] [WITH NO DATA]])"),
         ] {
             assert_eq!(shown(&super::parse(sql)), format!("invalid {said}"), "{sql}");
         }

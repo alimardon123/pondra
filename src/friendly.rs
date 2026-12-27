@@ -2356,7 +2356,7 @@ pub(crate) fn names_twice(stmt: &Statement) -> Result<()> {
 /// Refused (42701) where `q`, which a table's or a view's columns are made of, gives a name twice.
 pub(crate) fn made_twice(q: &Query) -> Result<()> { twice_seen(q, &[]).first().map_or(Ok(()), |name| Err(given_twice(name))) }
 
-fn given_twice(name: &str) -> anyhow::Error { crate::codes::coded("42701", format!("column \"{name}\" specified more than once")).into() }
+pub(crate) fn given_twice(name: &str) -> anyhow::Error { crate::codes::coded("42701", format!("column \"{name}\" specified more than once")).into() }
 
 /// The name a SELECT's item is written with: its AS, or a bare column's name (the last part); a quoted name as written, any
 /// other in lower case.
@@ -4225,6 +4225,7 @@ fn expression(e: &mut Expr) -> Result<()> {
                     let text = match a[0] {
                         Expr::BinaryOp { .. } => format!("({})", a[0]),
                         Expr::CompoundIdentifier(parts) => parts.last().map(|p| p.value.clone()).unwrap_or_default(),
+                        Expr::Identifier(name) => name.value.clone(),
                         x => x.to_string(),
                     };
                     *e = grouped(expr(&quote(&text))?);
@@ -5621,6 +5622,8 @@ fn read_as(node: &mut impl VisitMut, is: &dyn Fn(&Ident) -> Option<Expr>) -> boo
 pub(crate) trait Names {
     fn means(&mut self, name: &Ident) -> Option<Expr>;
     fn query(&mut self, _: &mut Query) {}
+    /// The parts of a qualified name (`x.c`, `s.t.c`, `e.user`, `x.*` as an argument), to write in place. Whether it read them.
+    fn path(&mut self, _: &mut [Ident]) -> bool { false }
 }
 
 impl Names for &dyn Fn(&Ident) -> Option<Expr> {
@@ -5634,8 +5637,8 @@ pub(crate) fn read_names(node: &mut impl VisitMut, names: &mut dyn Names) -> boo
     walk.any
 }
 
-/// `read_names`'s walk. `own` holds the names of the lambdas it is in; `held` counts the higher-order calls it is in, whose
-/// arguments were done as it reached them.
+/// `read_names`'s walk. `own` holds the names of the lambdas it is in; `held` counts the higher-order calls and the fields'
+/// chains it is in, whose parts were done as it reached them (`apart`).
 struct ReadAs<'a> {
     names: &'a mut dyn Names,
     own: Vec<String>,
@@ -5661,32 +5664,17 @@ impl VisitorMut for ReadAs<'_> {
         ControlFlow::Continue(())
     }
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-        if !higher(e) {
-            return ControlFlow::Continue(());
+        if (self.depth, self.held) == (0, 0) {
+            self.parts(e);
         }
-        if let (0, 0, Expr::Function(f)) = (self.depth, self.held, &mut *e) {
-            if let FunctionArguments::List(l) = &mut f.args {
-                for (k, a) in l.args.iter_mut().enumerate() {
-                    let (FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(x), .. }) = a else { continue };
-                    // (its lambda may still be written as JSON's arrow)
-                    let mut own = self.own.clone();
-                    if let Expr::Lambda(l) = (k > 0).then(|| lambda(x)).flatten().as_ref().unwrap_or(x) {
-                        own.extend(lambda_params(l));
-                    }
-                    let mut within = ReadAs { names: &mut *self.names, own, depth: 0, held: 0, any: false };
-                    let _ = crate::walk::visit_mut(x, &mut within);
-                    self.any |= within.any;
-                }
-            }
-        }
-        self.held += 1;
+        self.held += by_parts(e) as usize;
         ControlFlow::Continue(())
     }
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-        if higher(e) {
+        if by_parts(e) {
             self.held -= 1;
         } else if let (0, 0, Expr::Identifier(i)) = (self.depth, self.held, &*e) {
-            if self.own.contains(&i.value.to_lowercase()) {
+            if self.owns(i) {
                 return ControlFlow::Continue(());
             }
             if let Some(x) = self.names.means(i) {
@@ -5694,6 +5682,80 @@ impl VisitorMut for ReadAs<'_> {
             }
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// Whether `e`'s parts are read one by one (`ReadAs::parts`): a higher-order call's, and a chain's of fields and subscripts.
+fn by_parts(e: &Expr) -> bool { matches!(e, Expr::CompoundFieldAccess { .. }) || higher(e) }
+
+impl ReadAs<'_> {
+    /// Whether `i` is a parameter of a lambda around it.
+    fn owns(&self, i: &Ident) -> bool { self.own.contains(&i.value.to_lowercase()) }
+
+    /// Reads `node`, where `more` are a lambda's names too.
+    fn within(&mut self, node: &mut impl VisitMut, more: Vec<String>) {
+        let mut within = ReadAs { names: &mut *self.names, own: [&self.own[..], &more].concat(), depth: 0, held: 0, any: false };
+        let _ = crate::walk::visit_mut(node, &mut within);
+        self.any |= within.any;
+    }
+
+    /// A name of several parts, where all of them are words.
+    fn path(&mut self, name: &mut ObjectName) {
+        if let Some(mut parts) = name.0.iter().map(|p| p.as_ident().cloned()).collect::<Option<Vec<_>>>() {
+            if self.names.path(&mut parts) {
+                *name = ObjectName::from(parts);
+            }
+        }
+    }
+
+    /// Reads what `e` says that isn't a bare name, and all of one whose parts are read one by one (`apart`).
+    fn parts(&mut self, e: &mut Expr) {
+        match e {
+            Expr::CompoundIdentifier(parts) if !self.owns(&parts[0]) => {
+                self.names.path(parts);
+            }
+            // (`x.c[1].f`: a name of two parts, a subscript, and a struct's field, which is no name)
+            Expr::CompoundFieldAccess { root, access_chain } => {
+                let read = match (&mut **root, access_chain.first_mut()) {
+                    (Expr::Identifier(x), Some(AccessExpr::Dot(Expr::Identifier(c)))) if !self.owns(x) => {
+                        let mut parts = [x.clone(), c.clone()];
+                        let read = self.names.path(&mut parts);
+                        [*x, *c] = parts;
+                        read
+                    }
+                    _ => false,
+                };
+                if !read {
+                    self.within(root, vec![]);
+                }
+                for a in access_chain.iter_mut().filter(|a| !matches!(a, AccessExpr::Dot(Expr::Identifier(_)))) {
+                    self.within(a, vec![]);
+                }
+            }
+            Expr::Function(f) => {
+                if matches!(f.args, FunctionArguments::None) && f.over.is_none() && f.name.0.len() > 1 {
+                    self.path(&mut f.name); // (`e.user`: a column, which parses as a call with no arguments)
+                }
+                let higher = crate::grouping::LAMBDAS.contains(&function_name(f).as_str());
+                let FunctionArguments::List(l) = &mut f.args else { return };
+                for (k, a) in l.args.iter_mut().enumerate() {
+                    let (FunctionArg::Unnamed(a) | FunctionArg::Named { arg: a, .. }) = a else { continue };
+                    match a {
+                        FunctionArgExpr::QualifiedWildcard(name) => self.path(name),
+                        FunctionArgExpr::Expr(x) if higher => {
+                            // (its lambda may still be written as JSON's arrow)
+                            let params = match (k > 0).then(|| lambda(x)).flatten().as_ref().unwrap_or(x) {
+                                Expr::Lambda(l) => lambda_params(l).into_iter().collect(),
+                                _ => vec![],
+                            };
+                            self.within(x, params);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 

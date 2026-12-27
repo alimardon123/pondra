@@ -343,6 +343,13 @@ pub const TEMP_FIRST: &str = "pg_temp, public";
 /// SQL may have (an extension's, a Flight server's), so that a call reads it as itself.
 pub fn plain(n: &str) -> bool { n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') }
 
+/// Whether `word`, in any letters, is one after an alias and none itself: in `x AS measure FROM t` the alias is `measure`, and names
+/// no measure.
+pub fn ends_a_name(word: &str) -> bool {
+    const ENDS: [&str; 16] = ["from", "where", "group", "having", "order", "limit", "offset", "union", "except", "intersect", "window", "qualify", "into", "as", "on", "join"];
+    ENDS.iter().any(|w| w.eq_ignore_ascii_case(word))
+}
+
 /// A table's schema, and its name within it.
 pub fn split(name: &str) -> (&str, &str) { name.split_once('.').unwrap_or((PUBLIC, name)) }
 

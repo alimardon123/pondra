@@ -25,8 +25,6 @@ use crate::text;
 const CALLS: &str = "measure agg aggregate";
 /// Aggregates BI tools put around a measure (`sum(m)`): what they mean is the measure itself.
 const PLAIN_USES: &str = "sum min max avg any_value";
-/// Words that end a name: in `x AS measure FROM t` the alias is `measure` and names no measure.
-const ENDS_A_NAME: &str = "from where group having order limit offset union except intersect window qualify into as on join";
 
 fn listed_in(list: &str, word: &str) -> bool {
     list.split_whitespace().any(|w| w == word)
@@ -116,7 +114,7 @@ fn measure_name(parser: &Parser) -> Option<String> {
     }
     match n {
         Token::Word(w) if w.quote_style.is_some() => Some(w.value.clone()),
-        Token::Word(w) if !listed_in(ENDS_A_NAME, &w.value.to_lowercase()) => Some(w.value.to_lowercase()),
+        Token::Word(w) if !crate::text::ends_a_name(&w.value) => Some(w.value.to_lowercase()),
         _ => None,
     }
 }

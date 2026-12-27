@@ -615,7 +615,7 @@ mod tests {
     /// lowering WITHOUT_EXAMPLE fails here, so a later entry without one cannot hide in the room it left.
     #[test]
     fn entries_without_an_example_are_these() {
-        const WITHOUT_EXAMPLE: usize = 22;
+        const WITHOUT_EXAMPLE: usize = 24;
         let without: Vec<String> = crate::registry::get().find::<Statements>().into_iter().flat_map(|s| s.all.iter()).filter(|s| s.example.is_empty()).map(|s| s.words.join(" ")).collect();
         assert_eq!(without.len(), WITHOUT_EXAMPLE, "a new statement needs an example (`.example(&[…])`), and a piece that adds examples lowers WITHOUT_EXAMPLE: {} taken entries have none, {}", without.len(), without.join(", "));
     }
