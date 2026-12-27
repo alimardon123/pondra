@@ -3963,11 +3963,11 @@ pub(crate) fn calls_written(e: &mut Expr) {
 /// One expression's own forms (a call's FILTER goes with what it is written as: `dropped_clauses`).
 fn expression(e: &mut Expr) -> Result<()> {
     let filtered = match e {
-        Expr::Function(f) if f.filter.is_some() => Some(crate::text::object(&f.name)),
+        Expr::Function(f) => f.filter.clone().map(|only| (crate::text::object(&f.name), only)),
         _ => None,
     };
     respelt(e)?;
-    filtered.map_or(Ok(()), |name| crate::dropped_clauses::kept(&name, e))
+    filtered.map_or(Ok(()), |(name, only)| crate::dropped_clauses::kept(&name, &only, e))
 }
 
 fn respelt(e: &mut Expr) -> Result<()> {
