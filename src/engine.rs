@@ -1082,9 +1082,22 @@ pub fn spot(e: &anyhow::Error) -> Option<(u64, u64)> {
 /// `sql` as `state`'s parser reads it, held as each parse of the front's is (`balanced`), for a text whose parse nothing
 /// handed on: an EXPLAIN, one the front keeps no parse of. A tree too deep to plan is refused here.
 pub(crate) fn statement_of(state: &datafusion::execution::SessionState, sql: &str) -> Result<datafusion::sql::parser::Statement> {
-    let mut stmt = state.sql_to_statement(sql, &state.config().options().sql_parser.dialect)?;
+    let mut stmt = theirs(state, sql)?;
     crate::balanced::settle_theirs(&mut stmt)?;
     Ok(stmt)
+}
+
+/// `sql` as DataFusion's parser reads it with the session's settings, in the front's own dialect where the session has not chosen another:
+/// the texts it takes that GenericDialect refuses (`SELECT id, sort FROM t`, `dialect::Generic`) read the same whoever parses them.
+fn theirs(state: &datafusion::execution::SessionState, sql: &str) -> Result<datafusion::sql::parser::Statement> {
+    let set = &state.config().options().sql_parser;
+    if set.dialect == datafusion::common::config::Dialect::Generic {
+        let mut all = datafusion::sql::parser::DFParserBuilder::new(sql).with_dialect(&crate::dialect::Generic).with_recursion_limit(set.recursion_limit.get()).build()?.parse_statements()?;
+        if all.len() == 1 {
+            return Ok(all.remove(0).expect("one"));
+        }
+    }
+    state.sql_to_statement(sql, &set.dialect) // (none, or several: refused in its words)
 }
 
 /// `kept`, the front's parse of `sql`, is the statement DataFusion parses `sql` to with the session's settings: an error
@@ -1092,7 +1105,7 @@ pub(crate) fn statement_of(state: &datafusion::execution::SessionState, sql: &st
 /// statements are compared, not their plans: DataFusion's planner gives one statement plans that differ run to run where
 /// no answer does (the columns an ORDER BY adds below its projection come out of a hash set, in either order).
 fn datafusions_parse(state: &datafusion::execution::SessionState, sql: &str, kept: &datafusion::sql::parser::Statement) -> anyhow::Result<()> {
-    let mut theirs = state.sql_to_statement(sql, &state.config().options().sql_parser.dialect);
+    let mut theirs = theirs(state, sql);
     if let Ok(datafusion::sql::parser::Statement::Statement(s)) = &mut theirs {
         crate::parsed::settle(std::slice::from_mut(s.as_mut()))?; // (as the front's parse has it)
     }
