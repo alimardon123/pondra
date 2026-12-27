@@ -310,12 +310,13 @@ fn matched_in(r: &Registry, sql: &str) -> Option<crate::write::Stmt> {
         return Some(said); // (what any other kind of object means, and its tags: one rule over the kinds, V7)
     }
     let section = r.find::<Statements>()?;
-    let Some((s, mut said)) = section.of(sql) else {
-        // (none takes it: refused by its words where the deciding entry is of an extension whose statements the section
-        // reads, the core's own among them, at every door; 1.1's and other databases' have the front's Refuse passes)
-        let (e, why) = crate::refusals::refusal_in(r, sql).filter(|(e, _)| section.all.iter().any(|s| s.extension == e.extension))?;
+    // (none takes it, or a refused entry's words are longer, `ALTER VIEW v RENAME COLUMN …`: refused by its words where that entry
+    // is of an extension whose statements the section reads, the core's own among them, at every door; 1.1's and other
+    // databases' have the front's Refuse passes)
+    if let Some((e, why)) = crate::refusals::refusal_in(r, sql).filter(|(e, _)| section.all.iter().any(|s| s.extension == e.extension)) {
         return Some(Stmt::Refused(e.code, why));
-    };
+    }
+    let (s, mut said) = section.of(sql)?;
     let words = s.words.join(" ");
     let read = match s.read {
         Read::Text(read) => read(sql).map(|Parsed { object, tree }| Stmt::Ddl(vec![crate::ddl::Ddl::Entry { words, object, tree }])),
