@@ -162,8 +162,9 @@ pub fn register(ctx: &SessionContext) {
 /// `generate_series(1, array_upper(…, 1))`: DataFusion's series take only BIGINT literals, and Postgres's
 /// clients pass INTEGER ones (pgjdbc's type cache, Grafana's schema lookups), so any integer literal is
 /// taken as a BIGINT (and a NULL of one as NULL: no rows, as in Postgres). Moments, and DATEs, whose series in a FROM is one of
-/// TIMESTAMPs where the list is of DATEs, are `series::Table`'s. What neither has is the list the function of the same name makes, a row an item (`listed`): numerics (`generate_series(1.1, 4, 1.3)`), and a step by an
-/// interval of parts both ways (`1 day -01:00`), which it took as one going back and gave no rows.
+/// TIMESTAMPs where the list is of DATEs, are `series::Table`'s. What neither has is the list the function of the same name
+/// makes, a row an item (`listed`): numerics (`generate_series(1.1, 4, 1.3)`), and a step by an interval of parts both ways
+/// (`1 day -01:00`), which it took as one going back and gave no rows.
 #[derive(Debug)]
 struct Series {
     name: &'static str,

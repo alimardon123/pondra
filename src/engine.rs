@@ -284,7 +284,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         r.section_mut::<crate::answer::Shown>().set(crate::column_types::show_of, crate::column_types::marked, crate::casts::texts); // (a JSON or CSV answer shows it as text, an Arrow one says its type)
         r.section_mut::<crate::answer::Agent>().set(crate::set::agent_budget); // (`?format=agent`: the session's byte budget)
         let passes = r.section_mut::<crate::passes::Passes>();
-        for p in [crate::collations::pass(), crate::kept::pass(), crate::dialect_stmts::pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass(), crate::temp::pass(), crate::meant::pass(), crate::using::pass(), crate::sort_names::pass(), crate::headings::pass(), crate::folded::pass(), crate::dotted_keys::pass(), crate::twins::pass(), crate::whole_table::pass()].into_iter().chain(crate::friendly::passes()) {
+        for p in [crate::collations::pass(), crate::kept::pass(), crate::dialect_stmts::pass(), crate::diff::pass(), crate::past_names::pass(), crate::view_clauses::pass(), crate::lateral::implicit_pass(), crate::grouping::pass(), crate::rules::create::toast_pass(), crate::about::pass(), crate::temp::pass(), crate::meant::pass(), crate::using::pass(), crate::sort_names::pass(), crate::headings::pass(), crate::folded::pass(), crate::dotted_keys::pass(), crate::brackets::pass(), crate::twins::pass(), crate::whole_table::pass()].into_iter().chain(crate::friendly::passes()) {
             passes.add(p);
         }
         let trees = r.section_mut::<crate::front::Trees>(); // (the core's tree passes: a made table's columns named, `pondra.diff`, inline meaning's place, the expander, two schemas' tables of one name, DuckDB's forms, a query wrapped whole keeping its order, an item beside rows with a column's name, a subquery AT (…))
@@ -305,7 +305,8 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         #[cfg(feature = "lake")] // (the functions of the lake a session queries: `Lake::session_on`)
         {
             let sets = r.section_mut::<Functions>();
-            sets.lake("files", crate::files::register); // files('…'), file_read(path)
+            sets.lake("files", crate::files::register); // files('…')
+            sets.session("file_read", crate::files::register_read); // file_read(path): what it may read is its caller's
             sets.session("sequences", crate::seq::register); // nextval, currval, lastval, setval: `currval` and `lastval` are the connection's
             sets.session("advisory_locks", crate::advisory::register); // pg_advisory_lock and its kin: the session's
             sets.lake("secrets", crate::ext::register_secrets); // secrets()
@@ -315,7 +316,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
         #[cfg(feature = "lake")] // (a lake's sessions, and the memory watch it tells of its caches: `store::EngineHooks`)
         {
             *r.section_mut::<crate::store::EngineHooks>() = crate::store::EngineHooks { session: Some(session), on_a_page: Some(crate::in_task::planned), roots: Some(crate::oom::roots), wake: Some(crate::oom::wake), sessions: Some(sessions) };
-            *r.section_mut::<crate::log::Checks>() = crate::log::Checks { rows: Some(crate::rules::logged), routed: Some(crate::constraints::routed), appends: Some(crate::locks::appends) };
+            *r.section_mut::<crate::log::Checks>() = crate::log::Checks { rows: Some(crate::rules::logged), routed: Some(crate::constraints::routed), lands: Some(crate::locks::lands), landed: Some(crate::locks::landed) };
         }
         #[cfg(feature = "lake")] // (what a lake keeps for the engine's modules, `lake_state.rs`: each says what its state holds, `LakeState::ABOUT`)
         {
@@ -323,6 +324,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             states.add_at_open::<crate::hot::Hot>(); // (caches every query reads: made as the lake opens, and charged in this order, `Lake::caches`)
             states.add_at_open::<crate::serve::Groups>();
             states.add_at_open::<crate::query::TailsCell>();
+            states.add::<crate::old_rows::Kept>();
             states.add::<crate::seq::Blocks>();
             states.add::<crate::seq::Takers>();
             states.add::<crate::pages::Pages>();
@@ -933,8 +935,8 @@ async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree
         if let (Ok(Some(stmt)), true) = (stmt.as_mut().map(crate::untyped::tree), crate::star_names::of_a_table(sql)) {
             crate::star_names::in_full(stmt, (&state.config_options().catalog.default_catalog, &|table| crate::temp::schema_naming(state, table)))?;
         }
-        if let (Ok(Some(stmt)), true) = (stmt.as_mut().map(crate::untyped::tree), crate::dropped_clauses::wanted(sql)) {
-            crate::dropped_clauses::refused(stmt, state)?;
+        if let (Ok(Some(stmt)), true) = (stmt.as_mut().map(crate::untyped::tree), crate::dropped_clauses::wanted(sql) && !crate::rights::Scope::of_session(state.config()).is_upkeep()) {
+            crate::dropped_clauses::refused(sql, stmt, state)?; // (not a kept view's upkeep: `Scope::upkeep`)
         }
         if let (Ok(stmt), true) = (&mut stmt, crate::quoted_numbers::may_quote_position(sql)) {
             crate::quoted_numbers::positions(stmt)?;
@@ -1384,7 +1386,7 @@ mod tests {
     async fn a_lakes_sessions_have_its_functions() -> anyhow::Result<()> {
         let sets = crate::registry::get().section::<Functions>();
         let tier = |t: &str| sets.names().filter(|(_, n)| *n == t).map(|(s, _)| s).collect::<Vec<_>>();
-        assert_eq!((tier("lake"), tier("session")), (vec!["files", "secrets", "extensions"], vec!["sequences", "advisory_locks"]));
+        assert_eq!((tier("lake"), tier("session")), (vec!["files", "secrets", "extensions"], vec!["file_read", "sequences", "advisory_locks"]));
         assert_eq!(tier("mentioned"), ["flight", "python", "installed"], "the functions a lake's users make, only where a statement names them");
         let url = format!("memory://lake-functions-{}", uuid::Uuid::new_v4().simple());
         let lake = crate::store::Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;

@@ -2,13 +2,14 @@
 //! it moved by the step, as Postgres and DuckDB count (a month from the 31st of January is the 29th of February, then the 29th
 //! of March), in the zone's own days where they have one, as `+` moves each (`zones::Shifted`): a time that the clock skips or
 //! has twice ends no series. They are counted in microseconds, as every moment here is. DataFusion counts nanoseconds, which
-//! end in the year 2262: its list past that was empty, and its table was refused.
-use crate::{duck_lists::no_step, zones::Shifted};
+//! end in the year 2262: its list past that was empty, and its table was refused; its `range` of dates by months could lack
+//! the last, and a step's hours over dates were left out.
+use crate::{codes::refused, duck_lists::no_step, zones::Shifted};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, ListArray, PrimitiveArray, RecordBatch};
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
-use datafusion::arrow::compute::SortOptions;
+use datafusion::arrow::compute::{cast, SortOptions};
 use datafusion::arrow::datatypes::{
-    DataType, Field, IntervalMonthDayNano, IntervalMonthDayNanoType, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType as Micros,
+    DataType, Field, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType as Micros,
 };
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{exec_err, Result, ScalarValue};
@@ -57,25 +58,34 @@ impl Moments {
 /// Moments as a column of them, in their zone.
 fn column(moments: Vec<i64>, zone: &Option<Arc<str>>) -> ArrayRef { Arc::new(PrimitiveArray::<Micros>::from(moments).with_timezone_opt(zone.clone())) }
 
-/// The list of the moments that `name` makes of each row's start, stop and step; NULL where one of them is. What the lists come
-/// to in all is looked at before (`duck_lists::fits`).
-pub(crate) fn listed(name: &str, args: &[ColumnarValue], n: usize) -> Result<ArrayRef> {
+/// The list of the moments, each `of` that type, that `name` makes of each row's start, stop and step; NULL where one of them
+/// is. Dates are counted as their midnights. What the lists come to in all is looked at before (`duck_lists::fits`).
+pub(crate) fn listed(name: &str, args: &[ColumnarValue], n: usize, of: &DataType) -> Result<ArrayRef> {
     let n = if args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_))) { 1 } else { n }; // (built once for them all)
     let a = args.iter().map(|a| a.to_array(n)).collect::<Result<Vec<_>>>()?;
     let [start, stop, step] = &a[..] else { return exec_err!("{name} of moments takes a start, a stop and a step") };
-    let DataType::Timestamp(TimeUnit::Microsecond, named) = start.data_type() else { return exec_err!("{name} counts no {}", start.data_type()) };
+    let named = match of {
+        DataType::Date32 => None,
+        DataType::Timestamp(TimeUnit::Microsecond, named) => named.clone(),
+        t => return exec_err!("{name} counts no {t}"),
+    };
+    let moment = DataType::Timestamp(TimeUnit::Microsecond, named.clone());
+    let (start, stop, step) = (cast(start, &moment)?, cast(stop, &moment)?, cast(step, &DataType::Interval(IntervalUnit::MonthDayNano))?);
     let (mut zone, start, stop, step) = (Shifted::in_zone(named.as_deref())?, start.as_primitive::<Micros>(), stop.as_primitive::<Micros>(), step.as_primitive::<IntervalMonthDayNanoType>());
     let valid = NullBuffer::union_many([start.nulls(), stop.nulls(), step.nulls()]);
     let (mut out, mut offsets) = (vec![], vec![0i32]);
     for row in 0..n {
         if valid.as_ref().is_none_or(|v| v.is_valid(row)) {
+            if *of == DataType::Date32 && step.value(row).nanoseconds != 0 {
+                return Err(refused("22023", format!("{name} of dates by a step of hours that a column gives: cast the first date to TIMESTAMP")));
+            }
             let mut moments = Moments::new(name, (start.value(row), stop.value(row)), step.value(row), &mut zone)?;
             out.extend(std::iter::from_fn(|| moments.next(&mut zone)));
         }
         offsets.push(out.len() as i32);
     }
-    let items = column(out, named);
-    let field = Arc::new(Field::new_list_field(items.data_type().clone(), true));
+    let items = cast(&column(out, &named), of)?;
+    let field = Arc::new(Field::new_list_field(of.clone(), true));
     Ok(Arc::new(ListArray::try_new(field, OffsetBuffer::new(offsets.into()), items, valid)?))
 }
 
