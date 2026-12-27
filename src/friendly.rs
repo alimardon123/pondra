@@ -6868,7 +6868,7 @@ mod tests {
         assert_eq!(call("countif(k)").unwrap(), "count(CASE WHEN k THEN 1 END)");
         assert_eq!(call("isodow(d)").unwrap(), "CAST((CAST(date_part('dow', d) AS BIGINT) + 6) % 7 + 1 AS BIGINT)");
         assert_eq!(call("regexp_full_match(y, '[pq]')").unwrap(), "regexp_like(y, '\\A(?:[pq])\\z', 'p')");
-        assert_eq!(call("regexp_full_match(y, p, 'i')").unwrap(), "regexp_like(y, '\\A(?:' || (p) || ')\\z', 'i')");
+        assert_eq!(call("regexp_full_match(y, p, 'i')").unwrap(), "regexp_like(y, '\\A(?:' || (p) || ')\\z', 'pi')");
         assert_eq!(call("make_timestamp(1000000)").unwrap(), "to_timestamp_micros(1000000)");
         // (DuckDB's names: their answers are in `tests/forms/duck_names.slt`)
         assert_eq!(call("editdist3(a, b)").unwrap(), "levenshtein(a, b)");
