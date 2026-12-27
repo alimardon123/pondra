@@ -967,6 +967,14 @@ async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree
         Err(e) => Err(e),
     };
     let planned = match planned {
+        // (Postgres's `ctid`: planned as `_row_id`; a table without one, a view, is refused by the name that was asked)
+        Err(refused) if crate::ctid::refused(sql, &refused.to_string()) => match crate::ctid::written(sql) {
+            Some(text) => match Box::pin(planned_as(state, &text, None, again, rows)).await {
+                Err(e) if e.to_string().contains(crate::text::ROW_ID) => Err(refused),
+                planned => return planned,
+            },
+            None => Err(refused),
+        },
         // (only once it is refused, so a VALUES whose rows agree costs nothing for it)
         Err(refused) if again && crate::untyped::mixed(&refused.to_string()) => match whole(read().0)? {
             Ok(stmt) => match Box::pin(crate::untyped::values(state, sql, stmt, refused)).await {
