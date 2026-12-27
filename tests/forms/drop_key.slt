@@ -268,3 +268,61 @@ query T
 SELECT count(*) FROM dk_e
 ----
 2
+
+statement ok
+CREATE TABLE dk_p (id INT PRIMARY KEY, code TEXT UNIQUE, n INT CHECK (n > 0))
+
+statement ok
+CREATE TABLE dk_c (id INT PRIMARY KEY, p INT REFERENCES dk_p, q TEXT REFERENCES dk_p (code))
+
+statement ok
+INSERT INTO dk_p VALUES (1, 'a', 1)
+
+statement error 2BP01
+ALTER TABLE dk_p DROP CONSTRAINT dk_p_pkey
+
+statement ok
+ALTER TABLE dk_p DROP CONSTRAINT dk_p_n_check CASCADE
+
+statement error 23503
+INSERT INTO dk_c VALUES (1, 99, NULL)
+
+statement ok
+ALTER TABLE dk_p DROP CONSTRAINT dk_p_pkey CASCADE
+
+statement ok
+INSERT INTO dk_c VALUES (1, 99, NULL)
+
+statement error 23503
+INSERT INTO dk_c VALUES (2, 1, 'nope')
+
+query T
+SELECT conname FROM pg_constraint WHERE conrelid = 'dk_c'::regclass AND contype = 'f'
+----
+dk_c_q_fkey
+
+statement ok
+ALTER TABLE dk_p DROP CONSTRAINT dk_p_code_key CASCADE, ADD PRIMARY KEY (id)
+
+statement ok
+INSERT INTO dk_c VALUES (2, 1, 'nope')
+
+query T
+SELECT count(*) FROM pg_constraint WHERE conrelid = 'dk_c'::regclass AND contype = 'f'
+----
+0
+
+query TTT
+SELECT id, p, q FROM dk_c ORDER BY id
+----
+1 99 NULL
+2 1 nope
+
+statement error 23505
+INSERT INTO dk_p VALUES (1, 'b', 2)
+
+statement ok
+DROP TABLE dk_c
+
+statement ok
+DROP TABLE dk_p

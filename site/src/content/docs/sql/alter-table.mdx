@@ -124,7 +124,7 @@ ALTER TABLE table ADD [CONSTRAINT name] FOREIGN KEY (column, …)
 ALTER TABLE table ADD [CONSTRAINT name] PRIMARY KEY (column, …);
 ALTER TABLE table VALIDATE CONSTRAINT name;
 ALTER TABLE table RENAME CONSTRAINT name TO new_name;
-ALTER TABLE table DROP CONSTRAINT [IF EXISTS] name;
+ALTER TABLE table DROP CONSTRAINT [IF EXISTS] name [CASCADE];
 
 -- Layout and options
 ALTER TABLE table CLUSTER BY (column, …);
@@ -674,8 +674,8 @@ counting.
 columns stay `NOT NULL`. With `ADD PRIMARY KEY` beside it, the table gets another key. Either way the rows are written
 again, once, as for a key that is added, and the same tables are refused.
 
-A key that a foreign key of another table points to is refused (`2BP01`). Drop the foreign key first, or put a `UNIQUE` on the
-same columns. So is a table with `SEQUENCE BY` or `MERGE` (`0A000`), whose rows mean something only by their key.
+A key that a foreign key of another table points to is refused (`2BP01`). Put a `UNIQUE` on the same columns first, or write
+`DROP CONSTRAINT … CASCADE`, which drops the foreign key too. So is a table with `SEQUENCE BY` or `MERGE` (`0A000`), whose rows mean something only by their key.
 
 **When to use it:** rows that need a second column to tell them apart.
 

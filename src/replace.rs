@@ -188,7 +188,7 @@ async fn without(lake: &Lake, name: &str, stored: &TableMeta, gone: &str) -> Res
     if keyed || m.constraints.iter().any(|c| c.name == gone && c.is_checked_unique()) {
         let uses = crate::links::rest_on(lake, name, stored, gone).await?;
         if !uses.is_empty() {
-            return Err(crate::ddl::still_used(&format!("constraint {gone} on table {name}"), "read", &uses, None));
+            return Err(crate::ddl::constraint_used(gone, name, &uses));
         }
     }
     if !keyed {

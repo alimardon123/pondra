@@ -1673,7 +1673,7 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
 /// first, then it). The parts run as one where they can (`run_steps`). None: `sql` is neither.
 async fn steps(app: &App, sql: &str, who: Who, job: Option<&str>) -> Result<Option<Vec<(String, Option<String>)>>> {
     let parts = match verb(sql) {
-        v if v.eq_ignore_ascii_case("alter") => alter_steps(sql),
+        v if v.eq_ignore_ascii_case("alter") => unrested(&app.lake, sql, alter_steps(sql)).await?,
         // (a DROP SCHEMA … CASCADE with nothing outside to drop is one step, its own DROP: that one goes to `write::parse`, not here again)
         v if v.eq_ignore_ascii_case("drop") => {
             // (sent again when some of its steps had run: what it names and isn't there went then)
@@ -1831,6 +1831,35 @@ fn alter_steps(sql: &str) -> Option<Vec<(String, Option<String>)>> {
         let one = ast::AlterTable { operations, ..a.clone() };
         (crate::text::sql(&Statement::AlterTable(one)), None) // (`sql`: a default of `- -3` would otherwise read back as a comment)
     }).collect())
+}
+
+/// `DROP CONSTRAINT k CASCADE` among the actions of an ALTER TABLE (`steps`, one each; None: `sql` is one action): the FOREIGN KEYs that
+/// rest on `k` go before it, each by its own table's ALTER, as a DROP TABLE … CASCADE drops those that name the table.
+async fn unrested(lake: &Lake, sql: &str, steps: Option<Vec<(String, Option<String>)>>) -> Result<Option<Vec<(String, Option<String>)>>> {
+    if !crate::text::contains_ci(sql, "cascade") {
+        return Ok(steps);
+    }
+    let mut out = vec![];
+    for (step, notice) in steps.unwrap_or_else(|| vec![(sql.to_string(), None)]) {
+        let mut stmts = crate::parsed::once(&step).unwrap_or_default();
+        let [Statement::AlterTable(a)] = &mut stmts[..] else {
+            out.push((step, notice));
+            continue;
+        };
+        let table = crate::ddl::local(lake, &object(&a.name)); // (None: another lake's, whose own path takes it)
+        for op in &mut a.operations {
+            let ast::AlterTableOperation::DropConstraint { name, drop_behavior: behavior @ Some(ast::DropBehavior::Cascade), .. } = op else { continue };
+            let Some(table) = &table else { continue };
+            let Some(m) = crate::links::entry(lake, table).await? else { continue };
+            let gone = crate::txn::unlinked(table);
+            let mut keys = crate::links::rest_on(lake, table, &m, &crate::text::ident(name)).await?;
+            keys.retain(|k| !gone.contains(k));
+            views_reading(lake, table, keys, "reads", 0, &mut out).await?;
+            *behavior = None;
+        }
+        out.push((crate::text::sql(&stmts[0]), notice));
+    }
+    Ok((out.len() > 1).then_some(out))
 }
 
 /// `DROP TABLE t CASCADE` / `DROP VIEW v CASCADE` / `DROP MATERIALIZED VIEW m CASCADE` / `DROP FUNCTION f CASCADE` (and

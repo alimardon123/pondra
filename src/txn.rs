@@ -1110,7 +1110,7 @@ impl Alter {
                 if m.constraints.iter().any(|c| c.name == *gone && c.is_checked_unique()) {
                     let uses = crate::links::rest_on(lake, name, m, gone).await?;
                     if !uses.is_empty() {
-                        return Err(crate::ddl::still_used(&format!("constraint {gone} on table {name}"), "read", &uses, None));
+                        return Err(crate::ddl::constraint_used(gone, name, &uses));
                     }
                 }
                 if crate::constraints::unruled(m, gone).is_none() {
@@ -2623,7 +2623,7 @@ async fn rule_dropped(lake: &Lake, name: &str, base: &TableMeta, constraint: &st
         let columns: BTreeSet<&str> = u.columns.iter().map(|s| base.name_of(s)).collect();
         let rests = |l: &Constraint| l.references.as_ref().is_some_and(|(_, keys)| keys.iter().map(String::as_str).collect::<BTreeSet<_>>() == columns);
         let readers: Vec<String> = with_txn(|t| t.kept.links_to(name).filter(|(_, l)| rests(l)).map(|(child, l)| crate::ddl::link_label(&l.name, child)).collect()).unwrap_or_default();
-        ensure!(readers.is_empty(), crate::ddl::still_used(&format!("constraint {constraint} on table {name}"), "read", &readers, None));
+        ensure!(readers.is_empty(), crate::ddl::constraint_used(constraint, name, &readers));
     }
     let forgotten = with_own(|t| {
         let a = t.kept.altered.iter_mut().find(|a| a.name == name)?;
@@ -2643,7 +2643,7 @@ async fn rule_dropped(lake: &Lake, name: &str, base: &TableMeta, constraint: &st
             let off = unlinked(name);
             let dropped = |t: &Txn, key: &str| crate::ddl::link_of(key).is_some_and(|(_, child)| t.kept.dropped.iter().any(|d| d.name == child));
             let stay: Vec<String> = with_txn(|t| rests.iter().filter(|key| !off.contains(*key) && !dropped(t, key)).cloned().collect()).unwrap_or_default();
-            ensure!(stay.is_empty(), crate::ddl::still_used(&format!("constraint {constraint} on table {name}"), "read", &stay, None));
+            ensure!(stay.is_empty(), crate::ddl::constraint_used(constraint, name, &stay));
             if !rests.is_empty() {
                 return Ok(None);
             }

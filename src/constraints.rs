@@ -1173,7 +1173,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             if m.constraints.iter().any(|c| c.name == name && c.is_checked_unique()) {
                 let uses = crate::links::rest_on(lake, table, &m, &name).await?;
                 if !uses.is_empty() {
-                    return Err(crate::ddl::still_used(&format!("constraint {name} on table {table}"), "read", &uses, None)); // (2BP01; DROP INDEX comes here too)
+                    return Err(crate::ddl::constraint_used(&name, table, &uses)); // (2BP01; DROP INDEX comes here too)
                 }
             }
             let Some(lost) = unruled(&mut m, &name) else {
