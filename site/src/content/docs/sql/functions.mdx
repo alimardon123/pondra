@@ -764,10 +764,18 @@ A commit's number says from where to go on. Every write of the lake has one, and
 A job that keeps `last_commit()` reads the next time what came after it, with [`changes`](/pondra/guides/follow-changes/):
 
 ```sql
+-- A table with its first rows
 CREATE TABLE stock (item TEXT PRIMARY KEY, n INT);
+
 INSERT INTO stock VALUES ('tea', 5), ('mint', 3);
+
+-- The commit up to which this reader has seen everything
 DECLARE $seen BIGINT = last_commit();
+
+-- A write it has not seen
 UPDATE stock SET n = 4 WHERE item = 'tea';
+
+-- What came after it
 SELECT item, n FROM changes(stock) WHERE _version > $seen;
 ```
 
