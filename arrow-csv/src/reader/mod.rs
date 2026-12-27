@@ -415,7 +415,12 @@ impl Format {
         reader: R,
         max_records: Option<usize>,
     ) -> Result<(Schema, usize), ArrowError> {
-        let mut csv_reader = self.build_reader(reader);
+        // (a comment that the file's end cuts would be a record of one field: `RecordDecoder::decode`)
+        let end: &[u8] = match (self.comment, self.terminator) {
+            (Some(_), None) => b"\n",
+            _ => b"",
+        };
+        let mut csv_reader = self.build_reader(reader.chain(end));
 
         // get or create header names
         // when has_header is false, creates default column names with column_ prefix
@@ -1416,7 +1421,8 @@ impl ReaderBuilder {
             self.format.plain(),
             self.schema.fields().len(),
             self.format.truncated_rows,
-        );
+        )
+        .with_comments(self.format.comment.is_some());
 
         let header = self.format.header as usize;
 
@@ -3061,6 +3067,38 @@ mod tests {
             result.err().unwrap().to_string(),
             "Csv error: Encountered unequal lengths between records on CSV file. Expected 3 records, found 2 records at line 3"
         );
+    }
+
+    #[test]
+    fn test_comment_cut_by_the_end() {
+        let format = Format::default().with_comment(b'#').with_header(true);
+        for (csv, rows) in [
+            ("a,b\n1,2\n3,4\n# the end", 2),
+            ("a,b\n1,2\n#", 1),
+            ("a,b\n1,2\n# one\n# two", 1),
+            ("a,b\n1,2\n3,4", 2),
+            ("a,b\n1,2\n3,", 2),
+            ("a,b\n# none", 0),
+        ] {
+            let (schema, seen) = format.infer_schema(csv.as_bytes(), None).unwrap();
+            assert_eq!((schema.fields().len(), seen), (2, rows), "{csv:?}");
+            for size in [1, 3, 100] {
+                let reader = ReaderBuilder::new(Arc::new(schema.clone()))
+                    .with_format(format.clone())
+                    .build_buffered(std::io::BufReader::with_capacity(size, csv.as_bytes()))
+                    .unwrap();
+                let read = reader.map(|b| b.unwrap().num_rows()).sum::<usize>();
+                assert_eq!(read, rows, "{csv:?} by {size}");
+            }
+        }
+        // (one column, whose last value is an empty text)
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Utf8, true)]));
+        let csv = "1\n\"\"";
+        let mut reader = ReaderBuilder::new(schema)
+            .with_comment(b'#')
+            .build(csv.as_bytes())
+            .unwrap();
+        assert_eq!(reader.next().unwrap().unwrap().num_rows(), 2);
     }
 
     #[test]

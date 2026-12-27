@@ -401,6 +401,18 @@ fn convert_frame_bound_to_scalar_value(
         // ... instead for RANGE it could be anything depending on the type of the ORDER BY clause,
         // so we use a ScalarValue::Utf8.
         ast::WindowFrameUnits::Range => Ok(ScalarValue::Utf8(Some(match v {
+            // `'1 day'::INTERVAL`, `CAST('1 day' AS INTERVAL)`: the interval of that text
+            ast::Expr::Cast {
+                expr,
+                data_type: ast::DataType::Interval { .. },
+                ..
+            } => match *expr {
+                ast::Expr::Value(ValueWithSpan {
+                    value: ast::Value::SingleQuotedString(item),
+                    span: _,
+                }) => item,
+                e => return exec_err!("INTERVAL expression cannot be {e:?}"),
+            },
             ast::Expr::Value(ValueWithSpan {
                 value: ast::Value::Number(value, false),
                 span: _,
@@ -595,6 +607,25 @@ mod tests {
             Range,
             number.clone(),
             ScalarValue::Utf8(Some("42".to_string()))
+        );
+
+        // A text cast to an interval
+        let cast = Some(Box::new(ast::Expr::Cast {
+            kind: ast::CastKind::DoubleColon,
+            expr: Box::new(ast::Expr::Value(
+                ast::Value::SingleQuotedString("30 days".to_string()).into(),
+            )),
+            data_type: ast::DataType::Interval {
+                fields: None,
+                precision: None,
+            },
+            array: false,
+            format: None,
+        }));
+        test_bound!(
+            Range,
+            cast.clone(),
+            ScalarValue::Utf8(Some("30 days".to_string()))
         );
 
         // Interval

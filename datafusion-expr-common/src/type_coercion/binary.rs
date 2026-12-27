@@ -2116,6 +2116,14 @@ fn temporal_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataTyp
             Some(Date64)
         }
         (Date64, Date32) | (Date32, Date64) => Some(Date64),
+        // (two times of day of different units, as a Parquet file's `TIME_MILLIS` or
+        // `TIME_MICROS` beside a literal's nanoseconds: the finer of the two)
+        (Time32(a) | Time64(a), Time32(b) | Time64(b)) => {
+            Some(match timeunit_coercion(a, b) {
+                unit @ (Second | Millisecond) => Time32(unit),
+                unit => Time64(unit),
+            })
+        }
         (Date32, Time32(_)) | (Time32(_), Date32) => Some(Timestamp(Nanosecond, None)),
         (Date32, Time64(_)) | (Time64(_), Date32) => Some(Timestamp(Nanosecond, None)),
         (Date64, Time32(_)) | (Time32(_), Date64) => Some(Timestamp(Nanosecond, None)),

@@ -908,6 +908,28 @@ fn test_type_union_coercion_prefers_finer_timestamp_unit() {
     );
 }
 
+/// Two times of day of different units meet in the finer of them: a Parquet file's
+/// `TIME_MILLIS` or `TIME_MICROS` beside a literal of nanoseconds, in a comparison, a UNION
+/// or a COALESCE.
+#[test]
+fn test_times_of_day_meet_in_the_finer_unit() {
+    let all = [
+        DataType::Time32(Second),
+        DataType::Time32(Millisecond),
+        DataType::Time64(Microsecond),
+        DataType::Time64(Nanosecond),
+    ];
+    for (i, a) in all.iter().enumerate() {
+        for (j, b) in all.iter().enumerate() {
+            let finer = Some(all[i.max(j)].clone());
+            assert_eq!(comparison_coercion(a, b), finer, "{a} = {b}");
+            assert_eq!(type_union_coercion(a, b), finer, "{a} UNION {b}");
+            assert_eq!(type_union_resolution(&[a.clone(), b.clone()]), finer);
+        }
+    }
+    assert_eq!(comparison_coercion(&all[0], &DataType::Int64), None);
+}
+
 /// Tests that `type_union_resolution` unifies Map types by recursing into the
 /// key/value types, so a Map whose value type is Null (e.g. `MAP {'k': NULL}`)
 /// unifies with a concretely-typed Map in a VALUES list.
