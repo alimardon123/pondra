@@ -114,13 +114,15 @@ pub(crate) fn by_places(plan: &LogicalPlan, keys: &[Expr]) -> bool {
 }
 
 /// How many rows `plan` gives, by the tables' counts, where they are many and their few groups by `keys` are found by their places.
-pub(crate) fn near(plan: &LogicalPlan, keys: &[Expr]) -> Option<u64> {
+/// Each of `parts` cores makes the groups of its own rows, so each needs the rows: TPC-DS q62's 144,000 rows of 3,000 groups were
+/// quicker joined first (22 ms, 23 grouped first), its 720,000 of 4,800 grouped first (50 ms, 43).
+pub(crate) fn near(plan: &LogicalPlan, keys: &[Expr], parts: usize) -> Option<u64> {
     if !by_places(plan, keys) {
         return None;
     }
     let all = crate::optimize::weighed(plan)?;
     let groups = all.groups(keys)?;
-    (groups <= MOST as u64 && all.rows >= MANY.max(groups * ROWS_A_GROUP as u64)).then_some(all.rows)
+    (groups <= MOST as u64 && all.rows >= MANY.max(groups * (ROWS_A_GROUP * parts) as u64)).then_some(all.rows)
 }
 
 /// The rows that are worth a plan of their own, at least.
@@ -794,6 +796,7 @@ mod tests {
             ("SELECT arrow_cast(s, 'BinaryView') x, l, approx_distinct(a), max(s) FROM t GROUP BY 1, 2 ORDER BY 1, 2", 1),
             ("SELECT a, s, count(*), sum(m) FROM t GROUP BY a, s ORDER BY a, s", 1),
             ("SELECT l, a % 300 k, count(*) FROM t WHERE n IS NOT NULL GROUP BY 1, 2 ORDER BY 1, 2", 1),
+            ("SELECT s, n, b, sum(a) FROM t WHERE n = 2 GROUP BY 1, 2, 3 ORDER BY 1, 2, 3", 1), // (one value of `n` in every row: no order)
             ("SELECT s, count(DISTINCT a) FROM t GROUP BY s ORDER BY s", 2),
             ("SELECT n, count(*) FROM t GROUP BY n ORDER BY n", 0),
             ("SELECT o, count(*) FROM t GROUP BY o ORDER BY o", 0),

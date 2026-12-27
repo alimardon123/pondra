@@ -134,6 +134,21 @@ pub(crate) async fn keys(lake: &Lake, table: &str, meta: &TableMeta, checks: &[C
     Ok(Some(rows))
 }
 
+/// The most rows whose values `holding` looks for: more are a plan's, which reads the table once for all of them.
+const GIVEN: usize = 32;
+
+/// The rows of `table` as this node has it now that hold in each column of `values` a value it has there, for a UNIQUE's check
+/// (`constraints::kept`): their key's columns and those. One that holds the values of two rows, each a part, is among them. None: a plan
+/// finds them.
+pub(crate) async fn holding(lake: &Lake, table: &str, meta: &TableMeta, values: &RecordBatch) -> Result<Option<RecordBatch>> {
+    let schema = values.schema();
+    if values.num_rows() > GIVEN || !schema.fields().iter().all(|f| super::compared(meta, f.name())) {
+        return Ok(None);
+    }
+    let checks: Vec<Check> = schema.fields().iter().zip(values.columns()).map(|(f, v)| Check::Any(f.name().clone(), v.clone())).collect();
+    keys(lake, table, meta, &checks, &Rest::default(), lake.visible()).await
+}
+
 /// A look for the rows of a table that meet `checks`, `most` of them at most: `named`, the columns it reads of them, those checked among
 /// them.
 struct Look<'a> { table: &'a str, meta: &'a TableMeta, named: Vec<&'a str>, checks: &'a [Check], most: usize, rest: &'a Rest }
