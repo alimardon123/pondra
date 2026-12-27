@@ -318,6 +318,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             (own.key, own.constraints, own.ttl, own.merge) = (key.clone(), constraints.clone(), ttl.clone(), merge.clone());
             for c in constraints.iter_mut() {
                 crate::constraints::link_to(lake, owner, &own, c).await.map_err(definition)?;
+                crate::over::planned(&own, c).map_err(definition)?; // (a table made again with a column of another type)
                 c.held.unproven = false; // (a new table's rows all meet it: nothing is NOT VALID in a CREATE)
                 // (a transaction's table names itself by its hidden name, so its link follows each name it is given: `ddl::follow`)
                 if let Some((parent, _)) = c.references.as_mut().filter(|(p, _)| p == owner && c.on.is_some() && crate::sys::staged_in_txn(name, made_by.as_deref())) {

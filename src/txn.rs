@@ -5100,7 +5100,7 @@ fn picked(b: &RecordBatch, columns: &[String], meta: &TableMeta) -> Result<Recor
 }
 
 /// The rows of `b` that are NULL in no column.
-fn valued(b: &RecordBatch) -> Result<RecordBatch> {
+pub(crate) fn valued(b: &RecordBatch) -> Result<RecordBatch> {
     if b.columns().iter().all(|c| c.null_count() == 0) {
         return Ok(b.clone());
     }
@@ -7999,9 +7999,11 @@ fn value_keys<'a>(meta: &TableMeta, rules: &crate::rules::Table, sets: impl Iter
 
 /// Each row of `b`'s values of `columns`, as a key's texts (`keys_of`); None where one of them is NULL, which meets no other row's.
 fn values_in(b: &RecordBatch, columns: &[String]) -> Result<Vec<Option<Vec<String>>>> {
-    let whole = |i: usize| columns.iter().all(|c| b.column_by_name(c).is_some_and(|c| c.is_valid(i)));
-    Ok(keys_of(b, columns)?.into_iter().enumerate().map(|(i, values)| whole(i).then_some(values)).collect())
+    Ok(keys_of(b, columns)?.into_iter().enumerate().map(|(i, values)| has_each(b, columns, i).then_some(values)).collect())
 }
+
+/// Has row `i` of `b` a value in each of `columns`? (`key_texts` and `keys_of` tell a NULL as an empty text, or as what lies under it.)
+pub(crate) fn has_each(b: &RecordBatch, columns: &[String], i: usize) -> bool { columns.iter().all(|c| b.column_by_name(c).is_some_and(|c| c.is_valid(i))) }
 
 /// The key of a value of `columns` (`value_keys`): what says that it is one, then each column, by its name, with its value.
 fn on_key(meta: &TableMeta, columns: &[String], values: &[String]) -> Vec<String> {

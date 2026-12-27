@@ -1042,7 +1042,16 @@ pub fn reads_no_clock(e: &Expr, schema: &DFSchema) -> bool {
 /// that it reads as one names its own.
 #[cfg(feature = "lake")]
 pub(crate) fn same_anywhere(e: &Expr, schema: &DFSchema) -> bool {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     let is = |e: &Expr| e.get_type(schema).is_ok_and(|t| zoned(leaf(&t)));
+    let takes = |e: &Expr| {
+        let mut any = false;
+        let _ = e.apply_children(|x| {
+            any |= is(x); // (what is below it is asked by itself)
+            Ok(TreeNodeRecursion::Continue)
+        });
+        any
+    };
     let reads = |e: &Expr| {
         let utc = Zone::Fixed(0);
         match e {
@@ -1059,7 +1068,7 @@ pub(crate) fn same_anywhere(e: &Expr, schema: &DFSchema) -> bool {
                 name if name.starts_with("to_timestamp") || name == "from_unixtime" => true,
                 _ => is(e) || f.args.iter().any(is),
             },
-            e => is(e) || crate::optimize::any_in(e, &mut |x| !std::ptr::eq(x, e) && is(x)),
+            e => is(e) || takes(e),
         }
     };
     !crate::optimize::any_in(e, &mut |e| reads(e))

@@ -24939,12 +24939,12 @@ def constraints():
     q('CREATE UNIQUE INDEX "User_email_key" ON "User"("email")')
     q('CREATE UNIQUE INDEX IF NOT EXISTS "User_email_key" ON "User"("email")')
     q('INSERT INTO "User" VALUES (1, \'p@x\')')
-    by_index = [err('INSERT INTO "User" VALUES (2, \'p@x\')'), err('CREATE UNIQUE INDEX ON "User" (lower(email))'), err('CREATE UNIQUE INDEX ON "User" (id) WHERE id > 0')]
-    q('DROP INDEX "User_email_key"')
+    by_index = [err('INSERT INTO "User" VALUES (2, \'p@x\')'), q('CREATE UNIQUE INDEX ON "User" (lower(email))'), q('CREATE UNIQUE INDEX ON "User" (id) WHERE id > 0'), err('INSERT INTO "User" VALUES (2, \'P@X\')'), err('INSERT INTO "User" VALUES (1, \'other\')')]
+    q('DROP INDEX "User_email_key", "User_lower_idx", "User_id_idx"')
     q('INSERT INTO "User" VALUES (2, \'p@x\')')
     info["index"] = by_index
-    checks["CREATE UNIQUE INDEX [IF NOT EXISTS] on columns is a UNIQUE (23505), DROP INDEX drops it; on an expression or with WHERE refused"] = \
-        by_index[0][1] == "23505" and "User_email_key" in by_index[0][2] and by_index[1][0] == by_index[2][0] == 400 and \
+    checks["CREATE UNIQUE INDEX [IF NOT EXISTS] on columns, on an expression and with WHERE is a UNIQUE (23505); DROP INDEX drops each"] = \
+        all(r[1] == "23505" and name in r[2] for r, name in zip(by_index[:1] + by_index[3:], ("User_email_key", "User_lower_idx", "User_id_idx"))) and \
         q('SELECT count(*) AS n FROM "User"')[0]["n"] == 2
     q("ALTER TABLE users RENAME COLUMN email TO mail")
     renamed = err("INSERT INTO users VALUES (600, 'a@x', 'renamed')")

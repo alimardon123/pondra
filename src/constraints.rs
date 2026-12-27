@@ -402,7 +402,6 @@ async fn kept(lake: &Lake, table: &str, stored: &TableMeta, columns: &[String], 
 /// query planned for each took longer than all else of an INSERT. `now`: the table as the lake has it. None: a query answers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn kept_at_hand(lake: &Lake, table: &str, now: &TableMeta, stored: &TableMeta, columns: &[String], old: Option<&RecordBatch>, new: &RecordBatch, plain: bool) -> Result<Option<Option<String>>> {
-    use datafusion::arrow::{array::{Array, BooleanArray}, compute::filter_record_batch};
     let (named, meta) = (now.logical_ref(), stored.logical_ref());
     let reads = meta.constraints.iter().find(|c| c.over.is_some() && c.columns == columns).map_or(columns, crate::over::reads);
     // (a table whose columns were renamed, or whose rows run out or are merged, is a query's to read too)
@@ -414,9 +413,7 @@ pub(crate) async fn kept_at_hand(lake: &Lake, table: &str, now: &TableMeta, stor
         return Ok(None);
     }
     let named = |b: &RecordBatch| RecordBatch::try_from_iter(columns.iter().map(|c| Ok((c.as_str(), b.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))?))).collect::<Result<Vec<_>>>()?).map_err(anyhow::Error::from);
-    let values = named(new)?;
-    let given: BooleanArray = (0..values.num_rows()).map(|i| Some(values.columns().iter().all(|c| c.is_valid(i)))).collect();
-    let values = filter_record_batch(&values, &given)?; // (NULLs are distinct)
+    let values = crate::txn::valued(&named(new)?)?; // (NULLs are distinct)
     if values.num_rows() == 0 {
         return Ok(Some(None));
     }
@@ -430,7 +427,9 @@ pub(crate) async fn kept_at_hand(lake: &Lake, table: &str, now: &TableMeta, stor
     for b in old.into_iter().chain((!plain).then_some(new)) {
         replaced.extend(texts(b, &meta.key)?);
     }
-    let held: std::collections::HashSet<String> = texts(&found, columns)?.into_iter().zip(texts(&found, &meta.key)?).filter(|(_, key)| !replaced.contains(key)).map(|(value, _)| value).collect();
+    // (a computed column that is NULL for a row found, whose WHERE it doesn't meet, holds no value: its text is another's)
+    let holds = |i: usize, key: &String| crate::txn::has_each(&found, columns, i) && !replaced.contains(key);
+    let held: std::collections::HashSet<String> = texts(&found, columns)?.into_iter().zip(texts(&found, &meta.key)?).enumerate().filter(|(i, (_, key))| holds(*i, key)).map(|(_, (value, _))| value).collect();
     let first = texts(&values, columns)?.iter().position(|value| held.contains(value)); // (the statement's first, as Postgres names it)
     Ok(Some(first.map(|i| shown(values.columns(), i))))
 }

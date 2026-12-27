@@ -1381,7 +1381,7 @@ pub fn rules_of(table: &str, columns: &[(String, String)], checks: &[(String, St
 /// The refusal a constraint meets when it names a column the table doesn't have (42703). `columns` are the planned columns
 /// (name, type), the delete marker among them, as `create_table` has them.
 pub fn constraint_columns(columns: &[(String, String)], constraints: &[Constraint]) -> Result<()> {
-    match constraints.iter().flat_map(|k| &k.columns).find(|c| !columns.iter().any(|(n, _)| n == *c)) {
+    match constraints.iter().flat_map(crate::over::reads).find(|c| !columns.iter().any(|(n, _)| n == *c)) {
         Some(c) => Err(crate::codes::coded("42703", format!("column \"{c}\" named in a constraint does not exist"))),
         None => Ok(()),
     }

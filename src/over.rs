@@ -80,7 +80,7 @@ pub(crate) fn unique(keys: &[ast::Expr], rows: Option<&ast::Expr>, table: &str) 
             e => e,
         };
         let text = crate::text::print(e);
-        let refused = crate::rules::who_asks(what, &text).map(|_| not_lasting());
+        let refused = crate::rules::who_asks(what, &text).map(|_| not_lasting(what));
         match refused.or_else(|| crate::rules::not_a_row_rule(&text, what)) {
             Some(refused) => Err(refused),
             None => said(&text, &|column| {
@@ -91,7 +91,7 @@ pub(crate) fn unique(keys: &[ast::Expr], rows: Option<&ast::Expr>, table: &str) 
             }),
         }
     };
-    let rows = rows.map(|e| text(e, "index predicate")).transpose()?;
+    let rows = rows.map(|e| text(e, PREDICATE)).transpose()?;
     let alone = |e: &ast::Expr| match e {
         ast::Expr::Identifier(i) => Some(crate::text::ident(i)),
         _ => None,
@@ -103,11 +103,11 @@ pub(crate) fn unique(keys: &[ast::Expr], rows: Option<&ast::Expr>, table: &str) 
         let asked = rows.as_ref().filter(|_| i == 0 || alone(key).is_none());
         columns.push(match (alone(key), asked) {
             (Some(column), None) => {
-                text(key, "index expression")?; // (read, as an expression's columns are)
+                text(key, EXPRESSION)?; // (read, as an expression's columns are)
                 column
             }
             (_, asked) => {
-                let key = text(key, "index expression")?;
+                let key = text(key, EXPRESSION)?;
                 let worked = asked.map_or_else(|| key.clone(), |rows| format!("CASE WHEN {rows} THEN {key} END"));
                 name(&crate::index::shown(&key), &worked)
             }
@@ -119,7 +119,11 @@ pub(crate) fn unique(keys: &[ast::Expr], rows: Option<&ast::Expr>, table: &str) 
 }
 
 /// Postgres's refusal of an index over what may change while its row doesn't: the time, who asks, a zone's clock.
-fn not_lasting() -> anyhow::Error { crate::codes::coded("42P17", "functions in index expression must be marked IMMUTABLE") }
+fn not_lasting(what: &str) -> anyhow::Error { crate::codes::coded("42P17", format!("functions in {what} must be marked IMMUTABLE")) }
+
+/// What Postgres calls an index's expression, and its WHERE, in a refusal.
+const EXPRESSION: &str = "index expression";
+const PREDICATE: &str = "index predicate";
 
 /// The computed columns of one UNIQUE as they are worked out: the columns they read, as its table types them, and each one's plan.
 struct Plans {
@@ -140,7 +144,7 @@ fn plans(meta: &TableMeta, c: &Constraint, over: &Over) -> Result<Plans> {
     let reads = read_of(meta, over)?;
     let each = c.columns.iter().filter_map(|n| Some((n, parts(n)?.1))).map(|(n, worked)| {
         let (plan, lasting) = crate::rules::fit::plan(crate::defaults::base(), &reads, worked)?;
-        ensure!(lasting, not_lasting());
+        ensure!(lasting, not_lasting(EXPRESSION));
         Ok((n.clone(), plan))
     }).collect::<Result<_>>()?;
     Ok(Plans { reads, each })
@@ -162,9 +166,9 @@ pub(crate) fn planned(meta: &TableMeta, c: &Constraint) -> Result<()> {
         plans(meta, c, over)?;
         let schema = datafusion::common::DFSchema::try_from(read_of(meta, over)?.as_ref().clone())?;
         let base = crate::defaults::base();
-        for text in c.columns.iter().filter_map(|n| Some(parts(n)?.0)).chain(over.rows.as_deref()) {
+        for (text, what) in c.columns.iter().filter_map(|n| Some((parts(n)?.0, EXPRESSION))).chain(over.rows.as_deref().map(|rows| (rows, PREDICATE))) {
             let e = crate::rules::fit::analyzed(base, base.parse_sql_expr(text, &schema)?, &schema)?;
-            ensure!(crate::zones::same_anywhere(&e, &schema), not_lasting());
+            ensure!(crate::zones::same_anywhere(&e, &schema), not_lasting(what));
             match crate::type_names::of_field(datafusion::logical_expr::ExprSchemable::to_field(&e, &schema)?.1.as_ref()).as_str() {
                 "json" => return Err(crate::codes::coded("42704", "data type json has no default operator class for access method \"btree\"")),
                 "jsonb" => return Err(crate::codes::coded("0A000", format!("a UNIQUE over {text}: a jsonb value has several texts here; make it over a text instead (data ->> 'id'), or over the whole column"))),

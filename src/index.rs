@@ -127,7 +127,7 @@ pub(crate) fn created(s: &ast::Statement) -> Result<Stmt> {
     Ok(match s {
         ast::Statement::CreateIndex(c) if c.unique => match crate::constraints::unique_index(c) {
             Ok(d) => Stmt::Ddl(vec![d]),
-            Err(e) => Stmt::Invalid(format!("{e:#}")),
+            Err(e) => Stmt::of_error(&e, format!("{e:#}")),
         },
         ast::Statement::CreateIndex(c) => match create(c.clone()) {
             Ok(c) => Stmt::Ddl(vec![crate::ddl::Ddl::Index(c)]),
