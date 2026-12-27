@@ -359,6 +359,15 @@ async fn record_of(lake: &Lake, folder: &str) -> Result<Option<(Record, String)>
     }
 }
 
+/// The commit a Git folder's files are of, with `-dirty` at its end when they changed since (as `project.rs`'s
+/// `commit()` marks an apply's): None when the folder isn't a Git folder. The commit is the folder's own record's, so
+/// an apply names what the folder was checked out at, not what a caller says.
+pub(crate) async fn commit_of(lake: &Lake, folder: &str) -> Result<Option<String>> {
+    let Some((record, _)) = record_of(lake, folder).await? else { return Ok(None) };
+    let dirty = !changes(&record.files, &ids_of(lake, folder).await?).is_empty();
+    Ok(Some(if dirty { format!("{}-dirty", record.commit) } else { record.commit }))
+}
+
 async fn need_record(lake: &Lake, folder: &str) -> Result<(Record, String)> {
     record_of(lake, folder).await?.ok_or_else(|| crate::codes::coded("55000", format!("{folder} is not a Git folder: CALL git_checkout('{}', repository => …, branch => …) first", short(folder))))
 }

@@ -258,6 +258,36 @@ CREATE DATABASE dev_ann CLONE prod;
   renewed for 14 days (`PONDRA_PIN_LEASE_SECS`). Such a branch can no longer read what production has
   deleted since. Drop it and clone again.
 
+## See every stage
+
+On main, `pondra status` with no environment named lists every stage that `pondra.toml` declares, one line each, in the
+order of `[project] release`, then the others by name. `pondra status --all` gives the same table from any branch.
+
+```text
+stage  database  applied                        behind  differs                       notes
+dev    dev       4f2a9c1 · 2 hours ago, ann     0       nothing                       a copy of prod from 3 days ago
+test   test      1b22e07 · 1 day ago, ci_test   3       2 to apply                    protected
+prod   sales     1b22e07 v1.4 · 5 days ago, ci  3       2 to apply, 1 changed there   protected, needs approval, 1 plan waits
+```
+
+- **stage**: the environment's name.
+- **database**: the database it is on.
+- **applied**: the last apply that made its files true, with its commit, its tag, how long ago, and who ran it. `never` when there is none.
+- **behind**: how many commits HEAD is ahead of that apply's commit. `?` when Git doesn't have that commit.
+- **differs**: what an apply would change, what changed there outside an apply, untracked objects, and refused lines. `nothing` when none.
+- **notes**: what else is true of it: the database it was copied from and how long ago, a binding, protection, an approval it needs, plans that wait, a failed apply, or an emergency apply in the last 30 days.
+
+When something is wrong in how the servers are set up, a `setup` part under the table names each fault and what to run. It names
+approvers, CI's user and its right to apply only where you sign in as an admin, and it never changes the exit code:
+
+```text
+setup
+  ✗ http://dev:8080 runs Pondra 0.90.6 and prod's server 0.91.0: upgrade it, as it may not open what a newer Pondra wrote
+  ✗ prod waits for an approval and nobody there holds APPROVE: GRANT APPROVE ON DATABASE sales TO …
+```
+
+It only reads. It makes no database: an environment never made says `not made yet`. A stage on this machine's lake is not opened, so it says `on this machine: pondra status NAME`. A server that does not answer gives its stages `-` and the error's first line, and the other stages still show.
+
 ## Related
 
 - [Keep a project in files](/pondra/guides/projects/): what each database holds, as files.

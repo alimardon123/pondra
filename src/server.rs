@@ -435,7 +435,12 @@ async fn whoami(State(app): State<App>, who: Option<axum::Extension<crate::auth:
         crate::auth::Role::Read => "read",
         crate::auth::Role::None => "none",
     };
-    Json(j!({"user": p.name, "role": role, "superuser": p.superuser(), "slug": crate::auth::slug(&p), "open": app.open().await}))
+    let mut body = j!({"user": p.name, "role": role, "superuser": p.superuser(), "slug": crate::auth::slug(&p), "open": app.open().await});
+    // (only to a signed-in caller: `pondra status` compares the servers' versions, and a stranger learns none)
+    if p.role != crate::auth::Role::None {
+        body["version"] = env!("CARGO_PKG_VERSION").into();
+    }
+    Json(body)
 }
 
 /// What only a leader does, asked by a node that says which term it follows (`calls::TERM`), is done by that term's leader

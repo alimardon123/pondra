@@ -220,10 +220,11 @@ pub async fn status(app: &App, ask: &apply::Ask, who: Who) -> Result<serde_json:
 /// `POST /capture` (`pondra capture NAME…`): the files that write the chosen changed and untracked objects
 /// into the project, as the database has them (the author's words kept where they still mean it). Nothing is
 /// written here: the answer holds each file's text (null: removed), and the command line writes them. A renamed
-/// table or column gets a migration, recorded as run in this database, where it already is.
+/// table or column gets a migration, recorded as run in this database, where it already is. A user who may
+/// see the objects' definitions (APPLY, or CLONE ON DATABASE) asks; a migration also needs APPLY's right to record it.
 pub async fn capture(app: &App, ask: &apply::Ask, who: Who) -> Result<serde_json::Value> {
     let applier = apply::applier(&who.scope);
-    apply::authorize(app, who.clone(), applier).await?;
+    ensure!(who.scope.shows_code(), crate::codes::coded("42501", "permission denied: capture writes each object's definition into the files, so it needs a user who may see them (APPLY, or CLONE ON DATABASE)"));
     let v = view(app, ask, who.clone()).await?;
     // A name chooses the lines it is the name of (a renamed table's old or new name).
     let named = |l: &Line, n: &str| l.name == n || l.to.as_deref() == Some(n);
@@ -250,6 +251,8 @@ pub async fn capture(app: &App, ask: &apply::Ask, who: Who) -> Result<serde_json
         captured.push(l);
     }
     if !migrations.is_empty() {
+        // (nothing is recorded, and an error returned, when the caller may not apply: naming the other objects captures those alone)
+        apply::authorize(app, who.clone(), applier).await.context("the change needs a migration recorded as run in this database, which an apply does: capture the other objects by name to leave it")?;
         // (as an apply's statements run: an APPLY holder below admin records them as an admin, under its own name)
         let by = &apply::admin_for(&who, applier).unwrap_or_else(|| who.asker());
         for file in &migrations {
