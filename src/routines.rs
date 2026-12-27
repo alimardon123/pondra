@@ -783,7 +783,7 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
         uses
     });
     let mut missing: Vec<String> = vec![];
-    let _ = crate::walk::visit_expressions_mut(&mut stmts, |e| {
+    let mut fill = |e: &mut Expr| {
         match e {
             Expr::Value(v) => {
                 if let ast::Value::Placeholder(p) = &v.value {
@@ -809,12 +809,25 @@ fn bind_as(sql: &str, params: &HashMap<String, Value>, numbered: bool) -> Result
             }
             _ => {}
         }
-        ControlFlow::<()>::Continue(())
-    });
+    };
+    let _ = crate::walk::visit_mut(&mut stmts, &mut Filled(&mut fill));
     if !missing.is_empty() {
         return Err(unbound(&missing, None));
     }
     Ok(crate::text::text_kept(stmts))
+}
+
+/// A text's values put in (`bind_as`): each expression, after its parts, and the place a call `changes(t, since => $1)` that the
+/// front has named a table asks for.
+struct Filled<'a>(&'a mut dyn FnMut(&mut Expr));
+
+impl VisitorMut for Filled<'_> {
+    type Break = ();
+    fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+        (self.0)(e);
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_relation(&mut self, name: &mut ast::ObjectName) -> ControlFlow<()> { crate::change_feed::filled(name, |x| crate::walk::visit_mut(x, self)) }
 }
 
 /// A value as it goes in a placeholder's place: a literal as it is, as a statement sent with its values written in has it

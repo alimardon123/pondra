@@ -13,6 +13,7 @@
 //! the caller needs SELECT on every column (as `/watch`, Kafka's and MCP's `changes` do).
 use anyhow::Result;
 use datafusion::sql::sqlparser::ast;
+use std::ops::ControlFlow;
 
 /// The name a call's table is read under: `"changes:shop.orders"`.
 const PREFIX: &str = "changes:";
@@ -69,6 +70,18 @@ pub fn table_factor(lake: &str, t: &mut ast::TableFactor) -> Result<bool> {
 pub(crate) fn asked(name: &str) -> Option<(&str, Option<&str>)> {
     let t = name.strip_prefix(PREFIX)?;
     Some(t.split_once(SINCE).map_or((t, None), |(t, since)| (t, Some(since))))
+}
+
+/// The place in a name `table_factor` wrote, where it holds a placeholder (`since => $1`): `put`, which puts the values in, gets
+/// it as an expression, and what it leaves is written back. The name is no expression, so whatever puts values into a text the
+/// front has read asks this of each of its relations (an EXECUTE's: `set::Arguments`; a request's: `routines::bind_as`).
+pub(crate) fn filled<B>(name: &mut ast::ObjectName, put: impl FnOnce(&mut ast::Expr) -> ControlFlow<B>) -> ControlFlow<B> {
+    let [ast::ObjectNamePart::Identifier(i)] = name.0.as_mut_slice() else { return ControlFlow::Continue(()) };
+    let Some((head, since)) = i.value.split_once(SINCE).filter(|(head, since)| head.starts_with(PREFIX) && since.contains('$')) else { return ControlFlow::Continue(()) };
+    let Ok(mut x) = crate::parsed::expression(since) else { return ControlFlow::Continue(()) };
+    put(&mut x)?;
+    i.value = format!("{head}{SINCE}{}", crate::text::print(&x));
+    ControlFlow::Continue(())
 }
 
 /// Does this (expanded) SQL read a table's changes? Such a query runs on its node alone, as one reading a past does.
@@ -223,7 +236,7 @@ mod node {
                 ColumnarValue::Scalar(v) => v,
                 ColumnarValue::Array(a) => ScalarValue::try_from_array(&a, 0)?,
             };
-            Since::of(&self.table, &v, &crate::zones::session_text(session.config_options())).map_err(|e| DataFusionError::External(e.into()))
+            Since::of(&self.table, &v, &crate::zones::session_text(session.config_options())).map_err(crate::codes::for_datafusion)
         }
     }
 
@@ -313,9 +326,9 @@ mod node {
                 let lake = Lake::of(&me.lake)?;
                 // (what the statement's memory goes through is this read's too)
                 let ctx = lake.session_on(task.session_config().target_partitions(), Some(&|_| task.runtime_env().memory_pool.clone()));
-                let rows = story::read(&lake, &ctx, &me.asked, &me.reader.0).await.map_err(|e| DataFusionError::External(e.into()))?;
+                let rows = story::read(&lake, &ctx, &me.asked, &me.reader.0).await.map_err(crate::codes::for_datafusion)?;
                 Ok::<_, DataFusionError>(rows.map(move |b| {
-                    let b = b.map_err(|e| DataFusionError::External(e.into()))?;
+                    let b = b.map_err(crate::codes::for_datafusion)?;
                     // (its columns are the table's now: `shape`)
                     let options = datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(b.num_rows()));
                     Ok(RecordBatch::try_new_with_options(projected.clone(), b.columns().to_vec(), &options)?)
@@ -389,6 +402,20 @@ mod tests {
         }
         assert_eq!(asked("changes:shop.orders"), Some(("shop.orders", None)));
         assert_eq!(asked("shop.orders"), None);
+        // (a value put where its placeholder stands, as an EXECUTE's is; a name that holds none is left as it is)
+        let given = |name: &str| {
+            let mut name = ast::ObjectName::from(vec![ast::Ident::with_quote('"', name)]);
+            let put = |e: &mut ast::Expr| {
+                if e.to_string() == "$1" {
+                    *e = crate::parsed::expression("'it''s'").unwrap();
+                }
+                ControlFlow::<()>::Continue(())
+            };
+            let _ = filled(&mut name, |x| crate::walk::visit_expressions_mut(x, put));
+            name.to_string()
+        };
+        assert_eq!(given("changes:shop.orders since coalesce($1, 0)"), "\"changes:shop.orders since coalesce('it''s', 0)\"");
+        assert_eq!([given("changes:shop.orders since 41"), given("changes:$1"), given("$1")], ["\"changes:shop.orders since 41\"", "\"changes:$1\"", "\"$1\""]);
         for (call, code, words) in [("t, name => 'n'", "0A000", "last_commit()"), ("t, net => true, since => 4", "0A000", "last_commit()"), ("t, upto => 4", "42601", "since =>"), ("since => 4", "42601", "since =>")] {
             let e = rewritten(&format!("SELECT * FROM changes({call})")).unwrap_err();
             assert_eq!((crate::codes::of(&e), format!("{e:#}").contains(words)), (code, true), "{call}: {e:#}");
