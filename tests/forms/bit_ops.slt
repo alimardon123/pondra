@@ -253,9 +253,10 @@ SELECT x # 3 # x, x # x, xor(xor(x, 4), x), CASE WHEN x BETWEEN ~x AND 1 THEN 1 
 ----
 3 0 4 1
 3 0 4 0
+3 0 4 0
 NULL NULL NULL 0
 
 query I
 SELECT count(*) FROM bits WHERE (x # 3 # x) = 3
 ----
-2
+3

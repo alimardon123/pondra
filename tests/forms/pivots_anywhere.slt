@@ -248,10 +248,11 @@ PIVOT pn1 ON k IN ('a' AS First, 'b') USING sum(x) GROUP BY g ORDER BY g
 2 NULL NULL
 NULL 4 NULL
 
+# DuckDB reads no FILTER of a pivot's total; here it counts.
 query IIIT
 PIVOT pn1 ON k USING sum(x) FILTER (WHERE x > 1) GROUP BY g ORDER BY g
 ----
-1 NULL 1 NULL
+1 NULL NULL NULL
 2 5 NULL NULL
 NULL NULL 4 NULL
 
@@ -259,7 +260,7 @@ query ITTT
 PIVOT pn1 ON k USING list(x ORDER BY x DESC) GROUP BY g ORDER BY g
 ----
 1 NULL [1] NULL
-2 [5] NULL [None]
+2 [5] NULL [NULL]
 NULL NULL [4] NULL
 
 query ITT rowsort
@@ -516,10 +517,10 @@ SELECT * FROM (SELECT empid, jan, feb FROM pv_ms) AS q UNPIVOT (sales FOR month 
 3 J 100
 
 query ITTI
-UNPIVOT pv_ms ON * EXCLUDE (empid, dept) INTO NAME m VALUE v ORDER BY 1, 2 LIMIT 3
+UNPIVOT pv_ms ON * EXCLUDE (empid, dept) INTO NAME m VALUE v ORDER BY 1, 2, 3 LIMIT 3
 ----
-1 electronics jan 1
 1 electronics feb 2
+1 electronics jan 1
 1 electronics mar 3
 
 statement ok

@@ -244,6 +244,13 @@ fn in_one_for(r: &Rest, i: usize) -> Option<Result<Splice, String>> {
     Some(in_list(r, &turned, by).map(|list| r.splice(from, close, list)))
 }
 
+/// `value`'s text in a row's, behind the values before it.
+fn put(row: &mut Vec<Piece>, later: bool, value: Piece) {
+    let text = |t: &str| Piece::Text(t.to_string());
+    row.push(text(if later { "|| ', '" } else { "" }));
+    row.extend([text("|| coalesce(CAST(("), value, text(") AS VARCHAR), 'NULL')")]);
+}
+
 /// `a IN (…)`, or `(a, b) IN (…)` in this module's calls, for what a PIVOT's rows are turned and grouped by.
 fn in_list(r: &Rest, turned: &[Said], by: Option<(usize, usize)>) -> Result<Vec<Piece>, String> {
     let text = |t: &str| Piece::Text(t.to_string());
@@ -252,7 +259,15 @@ fn in_list(r: &Rest, turned: &[Said], by: Option<(usize, usize)>) -> Result<Vec<
         let name = (a..b).all(|k| matches!(r.token(k), Token::Word(_) | Token::Period));
         let row = *r.token(a) == Token::LParen && r.close_of(a) == Some(b - 1) && items(r, a + 1, b - 1).len() > 1;
         match s.values {
-            None if row => Err(format!("PIVOT … ON {0}: a row isn't one value; pivot on its columns ({1}), or on one text of them (a || '_' || b)", r.text(a, b), r.text(a + 1, b - 1))),
+            // (`ON (a, b)`: the rows the data has, each by its text, `(NL, Amsterdam)`, as DuckDB makes its columns)
+            None if row => {
+                let mut one = vec![text(OF), text("('('")];
+                for (n, (a, b)) in items(r, a + 1, b - 1).into_iter().enumerate() {
+                    put(&mut one, n > 0, Piece::Same(a, b));
+                }
+                one.push(text("|| ')')"));
+                Ok(one)
+            }
             _ if name || row && turned.len() == 1 && by.is_none() => Ok(vec![Piece::Same(a, b)]),
             _ => Ok(vec![text(OF), text("("), Piece::Same(a, b), text(")")]),
         }
@@ -612,6 +627,7 @@ mod tests {
             ("PIVOT t ON g USING max(cardinality(list_filter(l, LAMBDA x: x > 1)))", "SELECT * FROM t PIVOT (max(cardinality(list_filter(l, x -> x > 1))) FOR g IN (ANY))"),
             ("pivot t on g using sum(x) as total, max(y) group by id, k order by id", "SELECT * FROM t PIVOT (sum(x) as total, max(y) FOR (g) IN (pondra_pivot_on(), pondra_pivot_by(id, k))) order by id"),
             ("PIVOT t ON a, b % 2 IN (0, 1 AS odd) USING coalesce(sum(x), 0) * 2 AS s, count(*)", "SELECT * FROM t PIVOT (pondra_pivot_total(coalesce(sum(x), 0) * 2) AS s, count(*) FOR (a, pondra_pivot_of(b % 2)) IN (pondra_pivot_on(), pondra_pivot_on(0, pondra_pivot_as(1, odd))))"),
+            ("PIVOT t ON (a, b)", "SELECT * FROM t PIVOT (count(*) FOR pondra_pivot_of('(' || coalesce(CAST((a) AS VARCHAR), 'NULL') || ', ' || coalesce(CAST((b) AS VARCHAR), 'NULL') || ')') IN (ANY))"),
             ("PIVOT t ON (a, b) IN ((1, 2), (3, 4) AS s)", "SELECT * FROM t PIVOT (count(*) FOR (a, b) IN ((1, 2), (3, 4) AS s))"),
             ("PIVOT t ON a IN (1) USING sum(x) FILTER (WHERE y > 0) AS s, sum(x) + 1", "SELECT * FROM t PIVOT (sum(x) FILTER (WHERE y > 0) AS s, pondra_pivot_total(sum(x) + 1) FOR a IN (1))"),
             ("PIVOT t USING sum(x) GROUP BY g ORDER BY g", "SELECT g, sum(x) FROM t GROUP BY g ORDER BY g"),
@@ -634,7 +650,6 @@ mod tests {
         }
         for (sql, said) in [
             ("PIVOT t", "PIVOT: ON names the column (PIVOT orders ON item USING sum(amount)) at Line: 1, Column: 8"),
-            ("PIVOT t ON (a, b)", "a row isn't one value; pivot on its columns (a, b)"),
             ("PIVOT t ON a, b IN (SELECT 1)", "lists a column's values one by one"),
             ("UNPIVOT t", "UNPIVOT: ON names the columns"),
             ("UNPIVOT t ON a INTO k v", "UNPIVOT … INTO NAME n VALUE v"),

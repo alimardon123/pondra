@@ -58,7 +58,7 @@ SELECT 5::bigint # 3, (5::smallint # 3::smallint), pg_typeof(5::bigint # 3), pg_
 
 # an absolute value, a square and a cube root
 query IIIII
-SELECT @a, @(-b), @(b - a), (|/r)::int, (||/r)::int FROM gl ORDER BY a
+SELECT @ a, @(-b), @(b - a), (|/r)::int, (||/r)::int FROM gl ORDER BY a
 ----
 7 2 5 8 4
 9 4 5 27 9
@@ -112,3 +112,10 @@ SELECT replace(E'a\\'
   'b\nc', chr(10), '|')
 ----
 a\b|c
+
+# `@a` is a variable of MySQL's and SQL Server's, not Postgres's absolute value of a: refused, so that no filter by one is always true.
+statement error 42703
+SELECT @a FROM gl
+
+statement error the absolute value of a column a is abs(a)
+SELECT a FROM gl WHERE a = @a

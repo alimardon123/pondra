@@ -94,6 +94,11 @@ pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterato
         let plain = DataFusionError::Plan(format!("column \"{column}\" must appear in the GROUP BY clause or be used in an aggregate function (any_value({column}) takes one row's value)"));
         return placed(plain);
     }
+    // (`@x`, a variable of MySQL's and SQL Server's; Postgres reads the absolute value of a column x)
+    if let Some((x, _)) = said.strip_prefix("variable [\"@").and_then(|r| r.split_once('"')) {
+        let x = x.trim_start_matches('@');
+        return placed(crate::codes::refused("42703", format!("@{x} names no variable: a script's is ${x} (DECLARE ${x} = value), and the absolute value of a column {x} is abs({x})")));
+    }
     let Some((name, _)) = said.strip_prefix("Invalid function '").and_then(|r| r.split_once('\'')) else { return e };
     let name = name.to_string();
     if matches!(name.as_str(), "hop" | "session") {
