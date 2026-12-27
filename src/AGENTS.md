@@ -84,6 +84,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           folded.rs (a name written without quotes is read in lower case, before a pass compares it: `text::folded`);
           by_name.rs (INSERT … BY NAME: its query's columns listed, wherever the statement stands);
           explain_writes.rs (EXPLAIN of a write: the query whose rows it takes in its place);
+          whole_table.rs (`TABLE t`, wherever a query may stand: `SELECT * FROM t`, written before a parse);
           star_names.rs (an item named as a column a `*` beside it gives: named apart once the planner refuses it);
           twins.rs (`orders` and `staging.orders` in one statement with no alias: each is given its own before a column's table is looked for);
           beside_rows.rs (an item beside an `unnest` that is named as a column: the query is said in two);

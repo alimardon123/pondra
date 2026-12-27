@@ -3,7 +3,8 @@
 // tabs and the checks can't disagree. An API with words of its own for the statement gives its code by the
 // tab's name in lower case (`python={`…`}`); the others send the SQL.
 // `ours` marks SQL that is Pondra's own: Spark SQL doesn't read it, so PySpark sends it past Spark's reader.
-// `without={`PySpark`}` leaves an API out that has no way to say it, and `after` is the checks' alone.
+// `without={`PySpark`}` leaves an API out that has no way to say it. `then` is the query a reader runs next, such
+// as the call of a function just made: every tab shows it too. `after` is the checks' alone.
 import { Tabs, TabItem, Code } from '@astrojs/starlight/components';
 import spec from '../ways.json';
 const given = Astro.props as Record<string, string> & { sql: string };
@@ -13,17 +14,23 @@ const dedent = (code: string) => {
   return [first, ...rest.map((l) => l.slice(cut))].join('\n').trim();
 };
 const ways = spec.ways.filter((way) => !given.without?.split(', ').includes(way.label));
-const text = dedent(given.sql).replace(/;\s*$/, '');
-const bare = text.replace(/'[^']*'|--[^\n]*/g, '');
-// (a write that answers with rows: `returning`, where an API reads those its own way)
-const returning = /\bRETURNING\b/.test(bare);
-const query = returning || (!/;\s*\S/.test(bare) && !/\b(INSERT INTO|DELETE FROM|MERGE INTO|UPDATE \w+ SET)\b/.test(bare)
-  && spec.query_words.includes((bare.trim().split(/\s+/)[0] ?? '').toLowerCase()));
+const statement = (sql: string) => dedent(sql).replace(/;\s*$/, '');
+const text = statement(given.sql);
+const then = given.then && statement(given.then);
+// One statement by an API's template: a query prints its rows, and so do a write with RETURNING and the `last` one.
+const fill = (way: (typeof spec.ways)[number], sql: string, last = false) => {
+  const bare = sql.replace(/'[^']*'|--[^\n]*/g, '');
+  const returning = /\bRETURNING\b/.test(bare);
+  const query = !/;\s*\S/.test(bare) && !/\b(INSERT INTO|DELETE FROM|MERGE INTO|UPDATE \w+ SET)\b/.test(bare)
+    && spec.query_words.includes((bare.trim().split(/\s+/)[0] ?? '').toLowerCase());
+  const template = ((returning || (last && !query)) && way.returning) || (query || returning || last ? way.query : way.statement);
+  return ('ours' in given ? template.replace('spark.sql', 'spark.con.sql') : template).replaceAll('{sql}', sql);
+};
 const code = (way: (typeof spec.ways)[number]) => {
-  const own = given[way.label.toLowerCase()];
-  if (own && way.label !== 'SQL') return dedent(own);
-  const template = (returning && way.returning) || (query ? way.query : way.statement);
-  return ('ours' in given ? template.replace('spark.sql', 'spark.con.sql') : template).replaceAll('{sql}', text);
+  const own = way.label !== 'SQL' && given[way.label.toLowerCase()];
+  // (SQL, the shell and HTTP take both statements at once; a client sends one, then the other)
+  if (then && !own && ['sql', 'bash'].includes(way.lang)) return fill(way, `${text};\n\n${then}`, true);
+  return (own ? dedent(own) : fill(way, text)) + (then ? `\n\n${fill(way, then, true)}` : '');
 };
 ---
 <Tabs syncKey="lang">

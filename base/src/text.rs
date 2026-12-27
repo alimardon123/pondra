@@ -394,7 +394,14 @@ pub fn join(schema: &str, table: &str) -> String {
 /// might be read: one too many costs nothing).
 pub fn mentions(sql: &str, t: &str) -> bool {
     let last = split(t).1.to_lowercase();
-    sql.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).any(|w| w == last)
+    each_word(&sql.to_lowercase()).any(|w| w == last)
+}
+
+/// Each word of `sql` a name may be, and, where one has a `-` in it, each side of it too: `"my-view"` is one name, and `10-f(x)` calls
+/// `f` (it was no function's name, in every release up to 0.90.2).
+fn each_word(sql: &str) -> impl Iterator<Item = &str> {
+    let whole = sql.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'));
+    whole.flat_map(|w| std::iter::once(w).chain(w.split('-').filter(move |side| side.len() < w.len()))).filter(|w| !w.is_empty())
 }
 
 /// Might `sql` read the table or view `t`: is it named where a name can be read, not as an alias after AS (`(SELECT …) AS t`)
@@ -413,7 +420,7 @@ pub fn reads(sql: &str, t: &str) -> bool {
 
 /// The words of `sql`, lower-cased, as `mentions` reads them: for asking of many names at once.
 pub fn words_of(sql: &str) -> std::collections::HashSet<String> {
-    sql.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).filter(|w| !w.is_empty()).map(str::to_string).collect()
+    each_word(&sql.to_lowercase()).map(str::to_string).collect()
 }
 
 /// The statement's first word, lowercased (`create` for `CREATE TABLE …`, past comments): what a
@@ -771,9 +778,22 @@ pub fn cast(value: ast::Expr, to: ast::DataType) -> ast::Expr {
 }
 
 /// `s` is a uuid as Postgres writes one, the only way a uuid column holds it: 36 characters, lower
-/// case, hyphens after the 8th, 12th, 16th and 20th digits.
+/// case, hyphens after the 8th, 12th, 16th and 20th digits. (Every byte is looked at, with no branch, so the compiler does
+/// sixteen at once: each write looks at every uuid it keeps.)
 pub fn is_uuid(s: &str) -> bool {
-    s.len() == 36 && s.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_digit() || (b'a'..=b'f').contains(&b) })
+    const HYPHENS: [bool; 36] = {
+        let mut at = [false; 36];
+        (at[8], at[13], at[18], at[23]) = (true, true, true, true);
+        at
+    };
+    let Ok(s) = <&[u8; 36]>::try_from(s.as_bytes()) else { return false };
+    let mut right = true;
+    for i in 0..36 {
+        let b = s[i];
+        let digit = (b.wrapping_sub(b'0') < 10) | (b.wrapping_sub(b'a') < 6);
+        right &= (HYPHENS[i] & (b == b'-')) | (!HYPHENS[i] & digit);
+    }
+    right
 }
 
 /// FNV-1a: a hash that is the same in every build and on every machine, so fingerprints, plan ids and folder names
@@ -1626,8 +1646,35 @@ pub fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// A name after a minus is a name, and one with a `-` in it is one name.
+    #[test]
+    fn a_name_is_found_beside_a_minus() {
+        for sql in ["SELECT 10-f(2)", "SELECT a-F(b)", "SELECT \"f\"-1", "SELECT f (1)-g(2)-h(3)", "SELECT 1 --f"] {
+            assert!(mentions(sql, "f") && mentions(sql, "s.f") && words_of(sql).contains("f"), "{sql}");
+        }
+        assert!(mentions("SELECT * FROM \"my-view\"", "my-view") && words_of("SELECT * FROM s.\"my-view\"").contains("my-view"));
+        assert!(!mentions("SELECT off-of(1)", "f") && !mentions("SELECT my_view", "my-view"));
+    }
+
     /// A `look` says yes wherever its pattern as written does, and in a text all ASCII only there; `calls_any` finds the calls that a regex
     /// of their names does.
+    #[test]
+    fn is_uuid_takes_the_one_way_alone() {
+        let right = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        assert!(is_uuid(right));
+        // (each byte wrong in turn: a hyphen's place holds a hyphen, a digit's a lower case digit)
+        for i in 0..36 {
+            for wrong in ['-', 'A', 'g', '/', ':', '`', ' '] {
+                let hyphen = matches!(i, 8 | 13 | 18 | 23);
+                let text: String = right.char_indices().map(|(at, c)| if at == i { wrong } else { c }).collect();
+                assert_eq!(is_uuid(&text), hyphen && wrong == '-', "{text}");
+            }
+        }
+        for text in ["", "a0eebc999c0b4ef8bb6d6bb9bd380a11", "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1é"] {
+            assert!(!is_uuid(text), "{text}");
+        }
+    }
+
     #[test]
     fn a_look_misses_nothing_its_pattern_finds() {
         let patterns = [r"(?i)\bfrom\s+[\w$]+\s*\.\s*\w+", r#"(?i)(?:^|[^\w)\]"])\["#, r#"(?:([^\W\d]\w*)|[\w"')\]])\s*\.\s*[^\W\d]\w*\s*\("#, r"(?s)\b(?i:from|using)\b.*[A-Z]\w*\s*\(", r"@@\w"];

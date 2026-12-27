@@ -1,53 +1,90 @@
 ---
-title: Share a table
-description: Share a table, some of its partitions or a materialized view with another company through the Delta Sharing protocol; they read it with pandas, Spark, Power BI or another Pondra, with their own compute, and no key to your bucket leaves.
+title: Share data with another company
+description: Give another company read access to chosen tables, with their own tools and without copies of the data.
+setup: |
+  DETACH IF EXISTS acme;
+  DROP RECIPIENT IF EXISTS acme_corp;
+  DROP SHARE IF EXISTS partners;
+  DROP SHARE IF EXISTS acme;
+  DROP MATERIALIZED VIEW IF EXISTS big_orders;
+  DROP TABLE IF EXISTS orders;
+  CREATE TABLE orders (id BIGINT, region VARCHAR, total DOUBLE) WITH (partition_by = 'region');
+  INSERT INTO orders VALUES (1, 'EU', 10.5), (2, 'US', 20.0), (3, 'EU', 7.25), (4, 'UK', 3.0)
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
-import Ways from '../../../components/Ways.astro';
+A **share** is a list of tables that a company may read. A **recipient** is that company. It gets a profile
+file, and with it reads the share's files straight from your bucket, with its own compute. Your node only
+says which files to read, and signs a link to each one. No key to your bucket leaves, and nothing else in
+the lake is reachable.
 
-To give another company one table, make a **share**, put the table in it, make a **recipient** for
-the company and grant it the share. The recipient gets a small profile file. With it, their pandas,
-Spark, Power BI, Tableau or Pondra reads the table's files straight from your bucket, with their own
-compute. Your node answers only which files to read, and signs a link to each that lasts 15 minutes.
-No key to the bucket leaves, and nothing else in the lake is reachable.
+The sharing follows [Delta Sharing](https://delta.io/sharing/), so every client that reads Delta Sharing
+reads a Pondra share.
 
-This is the [Delta Sharing](https://delta.io/sharing/) protocol, the one Databricks shares with, so
-every client that reads Delta Sharing reads Pondra's shares.
+| You want to share | Use |
+|---|---|
+| a whole table | [Make a share](#make-a-share) |
+| some partitions of a table | [Share part of a table](#share-part-of-a-table) |
+| some columns, or rows picked by a condition | [Share part of a table](#share-part-of-a-table), with a view |
 
-## Share a table
+The examples use `orders`, a table partitioned by its region. Its rows are:
 
 ```sql
--- A table of orders, partitioned by region
-CREATE TABLE orders (
-  id     BIGINT,
-  region VARCHAR,
-  total  DOUBLE
-)
-WITH (partition_by = 'region');
-
-INSERT INTO orders VALUES
-  (1, 'EU', 10.5),
-  (2, 'US', 20.0),
-  (3, 'EU', 7.25),
-  (4, 'UK', 3.0);
-
--- A share of the orders, for Acme
-CREATE SHARE acme COMMENT 'Orders for Acme';
-
--- Put the orders table in the share
-ALTER SHARE acme ADD TABLE orders;
-
--- Write the rows to files now, not at the next tiering round
-CHECKPOINT;
+-- The orders, with their region
+SELECT * FROM orders ORDER BY id;
 ```
 
-A share holds tables and materialized views. The recipient reads a table as Delta, made from the
-catalog when they ask, with nothing written (the files stay where they are). A keyed table publishes
-Delta from then on, as its older versions live only in that log. New rows reach the recipient once they are in files: at the next tiering round (every 10 seconds
-by default), or now with `CHECKPOINT`.
+```text
++----+--------+-------+
+| id | region | total |
++----+--------+-------+
+| 1  | EU     | 10.5  |
+| 2  | US     | 20.0  |
+| 3  | EU     | 7.25  |
+| 4  | UK     | 3.0   |
++----+--------+-------+
+```
 
-## Make a recipient and send the profile
+## Make a share
+
+Make a share with a comment that says who it is for, then add the table to it. The recipient reads the
+table under the table's own name.
+
+```sql
+-- A share for Acme, with a note of who it is for
+CREATE SHARE acme COMMENT 'Orders for Acme';
+
+-- The whole orders table goes in the share
+ALTER SHARE acme ADD TABLE orders;
+
+-- Write the rows to files now, so the recipient sees them at once
+CHECKPOINT;
+
+-- What the acme share holds
+SELECT share, table, history
+FROM pondra.shares
+ORDER BY table;
+```
+
+```text
++-------+--------+---------+
+| share | table  | history |
++-------+--------+---------+
+| acme  | orders | false   |
++-------+--------+---------+
+```
+
+New rows reach the recipient once they are in files: at the next tiering round, or at once with
+`CHECKPOINT`. Adding a table also turns on its Delta publishing, which other engines read
+([Other engines](/pondra/guides/other-engines/)).
+
+`GRANT SELECT ON TABLE orders TO SHARE acme` adds the same table, as Snowflake writes it. To let the
+recipient read older versions as well, add the table `WITH HISTORY`. See
+[Keep the history](/pondra/sql/create-share/#keep-the-history).
+
+## Add a recipient
+
+A recipient is the company, with a token. Make it with a token that ends in 90 days, and let it read the
+share. The answer is the profile. The node keeps only the hash of the token, so save the profile now.
 
 ```python
 import json
@@ -56,19 +93,19 @@ import pondra
 # Connect to the node on this machine
 db = pondra.connect("http://localhost:8080")
 
-# A recipient, whose profile expires in 90 days
+# A recipient, whose token ends in 90 days, and the profile that holds it
 profile = db.sql(
     "CREATE RECIPIENT acme_corp COMMENT 'Acme Corp' EXPIRES IN '90 days'"
 )["profile"]
 
-# The recipient may read the share
+# The recipient may read the acme share
 db.sql("GRANT SELECT ON SHARE acme TO RECIPIENT acme_corp")
 
-# Save the profile in a file for the recipient
+# Save the profile in a file, to send to the company
 with open("acme_corp.share", "w") as f:
     json.dump(profile, f)
 
-# The profile's keys
+# The keys of the profile
 sorted(profile)
 ```
 
@@ -76,40 +113,34 @@ sorted(profile)
 ['bearerToken', 'endpoint', 'expirationTime', 'shareCredentialsVersion']
 ```
 
-`CREATE RECIPIENT` answers the profile once: Pondra keeps only its token's hash. Send the file to
-the company by a safe way: whoever has it can read what is granted to it until it expires. In the
-console, a table's menu has **Share with another company…**, which builds the same statements and
-offers the profile to download.
+Send the file to the company by a safe way. Whoever holds it can read what is granted to the recipient until
+the token ends. In the console, a table's menu has **Share with another company…**, which makes the same
+statements and offers the profile to download ([Console](/pondra/start/console/)).
 
-The profile's `endpoint` is the node's address. Behind a load balancer or a public name, set
-`PONDRA_SHARING_URL` (say `https://data.example.com/delta-sharing`) on every node.
+The profile's `endpoint` is this node's address. Behind a load balancer, or under a public name, set
+[`PONDRA_SHARING_URL`](/pondra/reference/environment/) on every node.
 
 ## What they run
 
-<Tabs syncKey="lang">
-  <TabItem label="Python">
-    ```python norun
-    # pip install delta-sharing
-    import delta_sharing
+The company reads the share with a Delta Sharing client and the profile file, on its own machine.
 
-    # Read the shared orders as a pandas frame
-    delta_sharing.load_as_pandas("acme_corp.share#acme.public.orders")
-    ```
-  </TabItem>
-  <TabItem label="PySpark">
-    ```python norun
-    spark.read.format("deltaSharing").load("acme_corp.share#acme.public.orders")
-    ```
-  </TabItem>
-</Tabs>
+```python norun
+# pip install delta-sharing
+import delta_sharing
 
-A table outside `public` is listed under its schema (`acme.sales.orders`). Power BI and Tableau have
+# Read the shared orders as a pandas frame
+delta_sharing.load_as_pandas("acme_corp.share#acme.public.orders")
+```
+
+Spark reads the same table with `spark.read.format("deltaSharing").load("acme_corp.share#acme.public.orders")`.
+
+A table outside `public` is listed under its schema, as in `acme.sales.orders`. Power BI and Tableau have
 Delta Sharing connectors that take the same file.
 
-### Another Pondra
+### Attach it in another Pondra
 
-A profile is an invite, and attaching it accepts it. The other lake reads the share with its own
-compute, and joins it with its own tables:
+A profile is an invite, and attaching it accepts it. Another Pondra attaches the share as a database of its
+own, and joins the shared tables with its own. The token stays a sealed secret of the attachment.
 
 ```python
 # Attach the share as a database called acme
@@ -126,122 +157,93 @@ db.sql(
 [{'region': 'EU', 'total': 17.75}, {'region': 'UK', 'total': 3.0}, {'region': 'US', 'total': 20.0}]
 ```
 
-The token is kept as a sealed secret of the attachment (`share_acme`) and never shown; `DETACH acme`
-drops it. A share with more than one name is picked with `SHARE 'name'`; a server's address with
-its token works too: `ATTACH 'https://…/delta-sharing' AS acme (TYPE share, SHARE 'acme', TOKEN
-'…')`. A server of another product that speaks the Delta Sharing protocol attaches the same way. The
-tests run against Pondra's own server, read by Pondra and by the delta-sharing client.
-
-The provider says where its files are, so the reading lake checks each place before it goes there. A
-link on the provider's own address (its scheme, host and port) is read as the provider is, and a
-redirect is followed only on that address. A link anywhere else, and a redirect away from it, is read
-only on the public internet: never an address of your own network, and never through a proxy, which
-would look names up past that check. When the provider's files are in a bucket on your network, an
-admin names it with a secret whose scope covers it, such as
-`CREATE SECRET bucket (TYPE http, SCOPE 'http://minio.internal:9000/')`.
-
-## Share less than a table
-
-A share hands out whole files, so it can hold a table's partitions by its `partition_by` column, under
-a name of their own:
-
-<Ways sql={`ALTER SHARE acme ADD TABLE orders
-  PARTITION (region = 'EU'), (region = 'UK')
-  AS public.orders_europe;`} />
-
-Some columns, or rows picked any other way, are a materialized view: it is kept fresh as rows land,
-and the recipient reads its files.
-
 ```sql
--- A view of the bigger orders, shared as well
-CREATE MATERIALIZED VIEW acme_totals AS
-SELECT id, total
-FROM orders
-WHERE total > 5;
-
--- Add the view to the share
-ALTER SHARE acme ADD TABLE acme_totals;
+-- Let the attachment go, and its token with it
+DETACH acme;
 ```
 
-Snowflake's way of saying it works too: `GRANT SELECT ON TABLE orders TO SHARE acme`.
+## Share part of a table
 
-## Older versions
-
-`WITH HISTORY` lets the recipient read the table as it was at a version or a time
-(`load_as_pandas(…, version=…)`, `timestamp='…'`). Without it, only the current version is served.
-Each version of a table with no key is told from the table's own record in the catalog, with nothing extra written: its
-number is the catalog commit that made it, so versions rise but skip numbers, and a past version is
-read with the table's columns as they are now. Versions go back as far as the files they read are
-kept (the table's `retention`, 7 days by default) and to when the table was made.
-
-<Ways sql={`ALTER SHARE acme ADD TABLE orders AS public.orders_history WITH HISTORY;`} />
-
-Rows you update or delete reach the recipient at the next tiering round, old and new together, as Delta's deletion vectors, which pandas (from
-delta-sharing 1.1), Spark and Pondra read. A client that can't read them is refused that table by
-name, never given deleted rows.
-
-## See and take back
+A share hands out whole files. So it can hold some partitions of a table, under a name of its own. For the
+columns or rows a company needs, share a **materialized view**. It is kept current as rows land, and the
+recipient reads its files.
 
 ```sql
--- The shares
-SHOW SHARES;
+-- A share for the partners, with no tables yet
+CREATE SHARE partners;
 
--- What the acme share holds
-DESCRIBE SHARE acme;
+-- Only the UK orders go in it, under a name of their own
+ALTER SHARE partners
+  ADD TABLE orders PARTITION (region = 'UK') AS public.orders_uk;
 
--- The recipients
-SHOW RECIPIENTS;
+-- The bigger orders, from a view that is kept current as rows land
+CREATE MATERIALIZED VIEW big_orders AS
+  SELECT id, total
+  FROM orders
+  WHERE total > 5;
 
--- The statement that makes the share
-SHOW CREATE SHARE acme;
+-- The view goes in the share too
+ALTER SHARE partners ADD TABLE big_orders;
+
+-- What the partners share holds
+SELECT table, shared_as, partitions
+FROM pondra.shares
+WHERE share = 'partners'
+ORDER BY table;
 ```
 
-`pondra.shares` and `pondra.recipients` hold the same, for queries. Shares and recipients are
-objects like any other: `pondra.objects` lists them, `COMMENT ON SHARE acme IS '…'` describes one,
-and `SHOW CREATE SHARE` gives the statements that make it again, its tables and grants included.
+```text
++------------+-------------------+------------+
+| table      | shared_as         | partitions |
++------------+-------------------+------------+
+| big_orders | public.big_orders |            |
+| orders     | public.orders_uk  | UK         |
++------------+-------------------+------------+
+```
 
-A share follows a table you rename, still under the name it is shared as. A table you drop leaves
-every share, as in Snowflake, so a new table under its name is shared only once you add it. A materialized
-view that `CREATE OR REPLACE` or `pondra apply` changes stays in its shares, with its new rows. A tool
-that replaces a table by swapping names (dbt's table models) needs it added again after each full
-refresh.
+## Take it back
 
-To take access back:
+Access ends at once. A recipient that loses a share can't read it on its next request, and links it has
+already been given end within 15 minutes.
 
 ```sql
--- The recipient loses the share at once
+-- Acme's company may no longer read the acme share
 REVOKE SELECT ON SHARE acme FROM RECIPIENT acme_corp;
 
--- That table leaves the share, for everyone
-ALTER SHARE acme REMOVE TABLE orders_europe;
+-- The UK orders leave the partners share, for everyone
+ALTER SHARE partners REMOVE TABLE orders_uk;
+
+-- A token that may have leaked: the old one ends, and a new profile is answered
+ALTER RECIPIENT acme_corp ROTATE TOKEN EXPIRES IN '60 days';
 ```
 
-`ALTER RECIPIENT acme_corp ROTATE TOKEN` answers a new profile and ends the old token;
-`DROP RECIPIENT` and `DROP SHARE` end everything they held. Links already handed out end within 15
-minutes (`PONDRA_SHARE_URL_SECS`). While a lake has a share, it keeps replaced files until such a
-link to them has ended.
+`DROP RECIPIENT` ends a company's token and its grants. `DROP SHARE` ends a share and its grants. The tables
+stay in the lake, but no recipient reads them through the share. To see what each share holds, use
+[`DESCRIBE SHARE`](/pondra/sql/create-share/#describe-a-share). Every request at the sharing door is a row of
+the [audit log](/pondra/guides/audit-log/), refusals too.
 
-Every request at the sharing door is a row of `pondra.audit`, refusals too, with the recipient, the
-table and how it ended:
+## Good to know
 
-<Ways sql={`SELECT at, "user", statement, outcome
-FROM pondra.audit
-WHERE door = 'sharing'
-ORDER BY at DESC LIMIT 10;`} />
+- Each link to a file lasts 15 minutes (`PONDRA_SHARE_URL_SECS`). A lake with a share keeps the files it
+  replaced until the links to them have ended.
+- A recipient's reads are GETs on your bucket. On S3, GCS and Azure, the egress is yours to pay. On R2 it is
+  free. A recipient is held to 10,000 file links a minute on each node (`PONDRA_SHARE_FILES_PER_MINUTE`), and
+  more is `429`.
+- On a lake in a folder, the node serves the bytes itself, a range at a time, and no bucket is read.
+- A table you drop leaves every share. A table you rename keeps its share, under the name it is shared as.
+- Refused by name: an external table, a clone, a table of an attached lake, and a table with `merge` or
+  `order_by`, whose files hold more than its current rows. Share a materialized view of such a table instead.
+  See [What is not supported](/pondra/sql/not-supported/).
+- A share's changes as a feed (Delta Sharing's `changes`) are not served yet.
+- A lake that attaches a share reads its files from the provider's address, or from the public internet,
+  never from an address of its own network. For a bucket on your own network, an admin adds a
+  [secret](/pondra/guides/secrets/) whose scope covers it, such as
+  `CREATE SECRET bucket (TYPE http, SCOPE 'http://minio.internal:9000/')`.
 
-## Where the bytes go
+## Related
 
-| Lake | The recipient reads |
-|---|---|
-| S3, R2, GCS, Azure | the bucket, by URLs it signs with the lake's own credentials (they must be able to sign: an access key, a service account's key, an account key) |
-| a local disk | the node, by links it signs with the lake's key, a range at a time |
-
-Their reads are GETs on your bucket. On S3, GCS and Azure their egress is yours to pay; on R2 it is
-free. Each recipient is held to `PONDRA_SHARE_FILES_PER_MINUTE` links a minute on each node
-(10,000).
-
-<Aside type="caution">
-Refused by name: an external table, a clone, a table of an attached lake, and tables with `merge` or
-`order_by` (their files hold more than their current rows). Share a materialized view of them
-instead. A share's changes as a feed (Delta Sharing's `changes`) are not served yet.
-</Aside>
+- [Share tables with other engines](/pondra/guides/other-engines/): Spark, DuckDB and others read a table where it is, with no
+  profile.
+- [CREATE SHARE and RECIPIENT](/pondra/sql/create-share/): every option of the share and recipient statements.
+- [Keep a view current](/pondra/guides/views/): the materialized views a share can hold.
+- [Read the audit log](/pondra/guides/audit-log/): every request at the sharing door, and how it ended.

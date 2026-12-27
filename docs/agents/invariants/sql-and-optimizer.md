@@ -274,7 +274,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    where the memory pool refuses the table's growth, the groups so far go up as they are and the rest of the input, that
    batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
    physical rules, does so for a partial aggregate of one grouping set over input in no order, with no limit, no dynamic
-   filter and no DISTINCT or ordered aggregate, whose keys are fixed-width, boolean or view columns, two or more of
+   filter and no DISTINCT or ordered aggregate (a key that a filter gives one value in every row is no order: our DataFusion's
+   `AggregateExec` leaves it out, where the published one finds such input's groups a row at a time: TPC-DS q78 0.70 of the time, q39
+   0.76), whose keys are fixed-width, boolean or view columns, two or more of
    them or one string (one fixed-width key DataFusion finds about as fast); it stays that aggregate to everything that
    looks at a plan (`shown`, 480). TPC-H SF10 hot, both nodes up and
    interleaved in both orders: q1 0.89-0.92x with the rule on against off in one program (0.93x against main); q4, q5
@@ -283,16 +285,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    SF10, one node at a time, 0.973x over the 99, q01 0.955x. Against main, q5 read 1.05x where the rule on and off in
    one program read 0.99x: two programs differ by where their code lands, so a few percent is settled within one.
    `cargo test --lib few_groups::`
-520. **No part of a join waits for a part nobody reads** (`one_report.rs`). A hash join that builds one table for all its
-   parts tells its keys to its other side's scans (a dynamic filter), and in DataFusion each part waits until every one
-   has said the table is built. A part of an outer join with no rows to join drops its other side unread, and with it
-   one part of such a join within: the others waited for ever, with nothing running (12-22: `a JOIN (SELECT … FROM small
-   JOIN big …)` with both sides of the outer join hashed in parts). All parts share one table, so the first says all
-   there is. `OneReport`, last of the physical rules and of a spread step's (`spmd::filtered`), has such a join run over
-   an other side that says it is one part, so DataFusion waits for one report. LEFT, LEFT SEMI, LEFT ANTI and LEFT MARK
-   joins count their parts to put their first side's rows out too and stay as they are: an exchange that reads all their
-   parts always stands above them. The other kinds tell no keys. `cargo test --lib one_report::`,
-   tests/forms/joins_in_parts.slt
+520. **No part of a join waits for a part nobody reads** (our copy of `datafusion-physical-plan`, `hash_join/shared_bounds.rs`).
+   A hash join that builds one table for all its parts tells its keys to its other side's scans (a dynamic filter), and
+   DataFusion's has each part wait until every one has said the table is built. A part of an outer join with no rows to join
+   drops its other side unread, and with it one part of such a join within: the others waited for ever, with nothing running
+   (12-22: `a JOIN (SELECT … FROM small JOIN big …)` with both sides of the outer join hashed in parts). All parts share one
+   table, so the first says all there is, and ours waits for that one alone. A semi, an anti or a mark join drops its other side
+   sooner still: once each of its first side's rows has its match. The crate's `a_dropped_partition_holds_up_no_other` and
+   `a_join_of_marks_stops_once_all_are_matched`, tests/forms/joins_in_parts.slt
 521. **A key a plan says its rows have is one they have** (`true_keys.rs`). DataFusion drops a DISTINCT, a sort key and a
    grouping column that a key tells, and makes a join to a table by its key a look whether a row is there. Its nodes
    carry the keys up (`FunctionalDependencies`), and three of them say too much: an unnest (a row for each value of a
@@ -467,6 +467,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    literal, a widening cast, a sum or product of DECIMALs with room for every value (`safe`), and a sum's type is one whose sums
    can't pass their own (`exact`): a division, or a BIGINT's sum, would fail for a row its condition leaves out.
    `cargo test --lib pivoted::`, `tests/forms/pivots.slt`
+633. **A kept plan answers as the values' own would** (`kept_plans.rs`, ADR-131). A statement's optimised plan is kept by its form
+   only where, with its own values back in, it reads as the plan those values gave; and only for forms where no other value
+   could have decided more than what is compared: each value stands beside a column in a comparison that takes it by its type,
+   no two bounds on one column, none over the groups of a subquery that reads the row outside it. It is taken only where its
+   tables, their keys and constraints, and its functions are those it was made from; one that rests on its tables' counts (650) says
+   so where it is taken, and never by what nothing runs again. No rows, files or grants are in it.
+   `cargo test --lib a_statement_sent_again_takes_the_plan_kept`, `a_kept_plan_that_rests_on_counts_is_run_again_where_it_fails`
 636. **A place is no more than a remembered answer of the table's** (`places.rs`). Where every key of a grouping is a whole number, a
    boolean or a text (by its word's number among the column's) and the values lie close together, a row's group
    is read at its keys' places in their columns' ranges, put together, NULL the first of each. A place met for the first time is
@@ -481,6 +488,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    one of their own, are not kept: the rest of the input goes to DataFusion's partial aggregate, as all of it does whose groups aren't
    known to be few (481: TPC-DS q57 found 8,192 of its 76,000 first and was 4% slower).
    `cargo test --lib texts::`, `few_groups::`
+647. **Two rows have one packed number only where every key is the same** (ADR-167, `GroupValuesPacked` in our copy of
+   `datafusion-physical-plan`). Nothing is compared after the number, so a value outside its column's bits is never cut to fit: all the
+   batch's rows are looked at before one is grouped, and one outside has every column's bits worked out again from the groups held and the rows to
+   come. A group keeps its index through that, and through the change to DataFusion's table of several columns, which is given the groups as
+   they stand (`take_groups`): looked up, two of one hash would change places with those between them. The state of every aggregate stands at that index. A place's bits end no later than the greatest BIGINT, whose next number would come round to the least.
+   `a_rows_number_has_its_groups_index`, `the_greatest_number_is_not_before_the_least`, `groups_keep_their_indexes_apart`, `a_number_of_more_bits_is_not_cut`,
+   `many_texts_are_grouped_apart`, `the_first_row_of_each_new_group_stays` (the crate's), `tests/forms/recursive.slt`
 650. **A plan that rests on its tables' counts may fail, never answer wrong, and its statement is then run again without them**
    (`undecided::safe_early`, `frugal::rest`, `query::frugally`). A grouping put before the joins (478) works its arguments out for rows
    the joins drop, so none may fail on one: by the types, or, for `a - b` of two BIGINTs, by the least and greatest value the table's
@@ -492,6 +506,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    has it run again too. A second try for memory puts no grouping early. A page's staged INSERT goes by the types alone: what
    it has staged can't be taken back.
    `cargo test --lib a_number_past_its_type_early_has_the_statement_run_as_written`, `safe_early_by_counts_only_in_a_first_try`
+661. **A table read a second time for its keys has those the join meets** (`GroupOnlyJoined`, `optimize.rs`: a filtered table's keys
+   cut a grouping before its join). Its filter gives the same rows each time (`random() < 0.5` is another draw), and the keys
+   match as the join's do: under `IS NOT DISTINCT FROM` a NULL key's group is kept.
+   `cargo test --release --lib a_few_keys_cut_a_big_table_before_its_join`, and `tests/forms/distinct_from.slt`
 594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
    only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
    first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
@@ -520,3 +538,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    What would take a parent and leave its child is refused or checked (TRUNCATE, a TTL, SWAP, CREATE OR REPLACE: 0A000; RESTORE: 23503),
    and a child brought back by UNDROP has its key unproven.
    `cargo test --lib a_page_over_a_foreign_key` (both tests), tests/forms/page_linked.slt
+628. **An optimizer rule that changes the plan says so** (`Transformed::yes`), a rule of ours or of DataFusion's (ADR-157). The
+   optimizer passes over a rule that said it changed nothing until another one changes the plan, so a rule that did and didn't say
+   it leaves the others looking at a plan they never saw. A schema worked out again over the same steps is no change (`true_keys`
+   puts the keys right that way). A debug build stops at such a rule: every unit test that plans a query checks all of them.
+   `cargo test -p datafusion-optimizer --lib a_rule_is_asked_again_only_of_a_plan_it_has_not_seen`, in the
+   copy's own workspace (`docs/agents/raise-datafusion.md`, step 4)
