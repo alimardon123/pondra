@@ -175,6 +175,12 @@ impl SortPreservingMergeExec {
 
         let mut eq_properties = input.equivalence_properties().clone();
         eq_properties.clear_per_partition_constants();
+        // The merged rows are in the order they are merged by, and no other: one that
+        // the input's partitions had too (`b`, of partitions sorted by `a` and by `b`,
+        // or by `a, b`, that are merged by `a`) holds within each of them alone.
+        if input_partitions > 1 {
+            eq_properties.clear_orderings();
+        }
         eq_properties.add_ordering(ordering);
         PlanProperties::new(
             eq_properties,                        // Equivalence Properties
@@ -1776,6 +1782,78 @@ mod tests {
             "merge stream yielded data after returning an error"
         );
 
+        Ok(())
+    }
+
+    /// Of partitions that are sorted by `a` and by `b`, and by `a, c`, the merge by `a`
+    /// is sorted by `a` alone: `b` starts again with each partition's rows, and `c`
+    /// where two of them have the same `a`.
+    #[tokio::test]
+    async fn test_merged_rows_have_the_order_they_are_merged_by() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+            Field::new("c", DataType::Int32, false),
+        ]));
+        let part = |a: Vec<i32>, b: Vec<i32>, c: Vec<i32>| {
+            let columns = [a, b, c].map(|v| Arc::new(Int32Array::from(v)) as ArrayRef);
+            RecordBatch::try_new(Arc::clone(&schema), columns.to_vec()).unwrap()
+        };
+        let parts = [
+            vec![part(vec![1, 3], vec![5, 6], vec![2, 1])],
+            vec![part(vec![1, 2], vec![1, 9], vec![1, 7])],
+        ];
+        let by = |names: &[&str]| {
+            let keys = names
+                .iter()
+                .map(|n| PhysicalSortExpr::new_default(col(n, &schema).unwrap()));
+            LexOrdering::new(keys).unwrap()
+        };
+        let orders = vec![by(&["a", "c"]), by(&["b"])];
+        let source = |parts: &[Vec<RecordBatch>]| -> Result<Arc<dyn ExecutionPlan>> {
+            let exec = TestMemoryExec::try_new(parts, Arc::clone(&schema), None)?
+                .try_with_sort_information(orders.clone())?;
+            Ok(Arc::new(TestMemoryExec::update_cache(&Arc::new(exec))))
+        };
+        let says = |plan: &Arc<dyn ExecutionPlan>, names: &[&str]| {
+            plan.equivalence_properties().ordering_satisfy(by(names))
+        };
+
+        let merged: Arc<dyn ExecutionPlan> =
+            Arc::new(SortPreservingMergeExec::new(by(&["a"]), source(&parts)?));
+        assert!(says(&merged, &["a"])?);
+        assert!(!says(&merged, &["a", "c"])?);
+        assert!(!says(&merged, &["b"])?);
+        let rows = collect(merged, Arc::new(TaskContext::default())).await?;
+        assert_batches_eq!(
+            [
+                "+---+---+---+",
+                "| a | b | c |",
+                "+---+---+---+",
+                "| 1 | 5 | 2 |",
+                "| 1 | 1 | 1 |",
+                "| 2 | 9 | 7 |",
+                "| 3 | 6 | 1 |",
+                "+---+---+---+",
+            ],
+            &rows
+        );
+
+        // One partition's rows pass as they are, in each of its orders:
+        let one: Arc<dyn ExecutionPlan> =
+            Arc::new(SortPreservingMergeExec::new(by(&["a"]), source(&parts[..1])?));
+        assert!(says(&one, &["a", "c"])? && says(&one, &["b"])?);
+
+        // A repartitioning that keeps the order merges by all of it, one after another:
+        let spread = |parts: &[Vec<RecordBatch>]| -> Result<Arc<dyn ExecutionPlan>> {
+            let to = Partitioning::Hash(vec![col("a", &schema)?], 2);
+            let spread = RepartitionExec::try_new(source(parts)?, to)?;
+            Ok(Arc::new(spread.with_preserve_order()))
+        };
+        let spread_two = spread(&parts)?;
+        assert!(says(&spread_two, &["a", "c"])? && !says(&spread_two, &["b"])?);
+        let spread_one = spread(&parts[..1])?;
+        assert!(says(&spread_one, &["a", "c"])? && says(&spread_one, &["b"])?);
         Ok(())
     }
 }
