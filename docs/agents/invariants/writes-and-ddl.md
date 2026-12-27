@@ -166,7 +166,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    INDEX` on columns is a UNIQUE constraint (invariant 236), on anything else refused.
    `harness.py registry`: an index through a column's rename, a table's rename and drops; refusals.
 236. **A UNIQUE holds because only the leader's check writes its table** (`constraints.rs`, ADR-057):
-   every SQL write to a table with an enforced UNIQUE goes to the change path (`write::changes`),
+   every SQL write that may give an enforced UNIQUE a value goes to the change path (`write::changes`; 664 for the others),
    whose `constraints::check` runs under the lake's lock against the table at `visible()`, and the
    sequencer takes that table's rows only from a flush the change path made (`Flush::checked`,
    never sent between nodes; the sequencer's check, `log::commit`). The other doors refuse the table by name. A
@@ -365,8 +365,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `write::Checked`, `constraints::held_from_now`): EXPECT's and links' ids, and one number for the CHECKs, NOT NULLs and VARCHAR(n) lengths
    (`held_to`, a length as `name\x01varchar(n)`). The leader
    refuses rows that passed others (40001). A check is put in the entry first, and the rows there are counted once the flushes before
-   it are in; it comes off where they break it or the ALTER is stopped (`constraints::kept_while`).
-   `cargo test --lib a_part_checked_before_a_check`, `a_check_added_beside_a_load`, `a_check_whose_alter_is_stopped`.
+   it are in, as of a moment taken then, never one from before; it comes off where they break it or the ALTER is stopped (`constraints::kept_while`).
+   `cargo test --lib a_part_checked_before_a_check`, `a_check_added_beside_a_load`,
+   `a_row_that_lands_before_a_rule_is_kept_is_looked_at`, `a_check_whose_alter_is_stopped`.
 537. **No commit leaves a child row whose enforced key no parent row holds** (`Part::parents`, `Written::let_go`, `Flush::children`, `links`): each side says up to which commit it read the other, and the sequencer, which orders every flush, sends back the one whose other side moved. A key made in a transaction is in no entry before its COMMIT, which proves it over both tables and its own rows (`links::proved`), says it read them whole (`Flush::children`), and writes the key and its parent's mark in one flush: the rows sequenced after it are held to them while it is still on its way (`Acked::coming`), when the catalog doesn't say so yet. A key is made with its parents' appends held, and marks them (`links::marked`). A door's rows, a bulk write's files and a COMMIT are looked up again by the node itself (`writer::looked_again`, `links::files_met`, `links::again`), from the parents as they are then, never sent again as they were. A row a change leaves with the key it had is asked of no parent (`links::Had`, as in Postgres): its old version names the parent until the new one, in one commit, does.
    `cargo test --lib a_childs_insert_and_its_parents_delete_never_both_land`, `an_update_asks_a_parent_only_for_the_keys_it_changes`, `a_flush_that_looked_in_a_child_goes_back`, `a_key_made_while_its_parent_loses_rows`, `a_doors_rows_are_looked_up_again`, `a_childs_row_and_its_parents_delete_never_both_land`.
 538. **A statement and everything its FOREIGN KEYs' actions change are one commit** (`links::follow`, `txn::acted`): the actions run in the statement's own transaction, on whichever node runs it, never in `change::run`, and a write that can't run them is refused by name while a row needs one (`Kept::unrun`). A row that comes to the child after an action read it sends the statement round again (40001, `LetGo::ran`), never past it.
@@ -376,7 +377,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 561. **A keyed write's keys are looked up again when rows came in after they were** (`log::Looked`, `Src::keys`, `Ack::met`,
    `log::met`, `txn::insert_as`, `txn::Tried::Met`): an autocommitted INSERT, UPDATE or MERGE says the commit its keys were looked
    up as of; the leader refuses its rows, unwritten, when a row of the table came after that commit (one under a key lock meets only
-   the rows of an INSERT over `LOCK_MAX`, which takes none: a COMMIT and a change the leader carries out wait for it at the gate). So two writes of one new key are refused (23505) whichever comes first, and
+   the rows of an INSERT over `LOCK_MAX`, which takes none: a change the leader carries out waits for it at the gate, and a COMMIT too or is sent back for it, 657). So two writes of one new key are refused (23505) whichever comes first, and
    a big INSERT over `LOCK_MAX` that meets one is sent again, `alone` (`Looked::alone`):
    its leader looks the keys up again and lands the rows itself (`constraints::landed_alone`), under `Sequencer::alone`'s hold, which
    ordinary appends of the table wait for and a DDL's hold or a pause sends back. That takes no lake lock, which a tiering pass

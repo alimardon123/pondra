@@ -12,7 +12,8 @@ use std::sync::Arc;
 /// double, which arrow reads fast, and a double gives a whole number exactly below 2^52 (`exact_whole`). A batch with a
 /// value a double can't give exactly is read again with that column as text, and the column stays text from then on:
 /// `text_column` works its numbers out, rounded as SQL rounds them (invariant 293). A number or a boolean in a text
-/// column is its text, as SQL's `INSERT … VALUES (5)` makes it. Nested types (lists, structs) stay as they are.
+/// column is its text, as SQL's `INSERT … VALUES (5)` makes it. Every other value is the one INSERT makes of its text
+/// (`given_as`, invariant 663).
 /// A key `schema` has no column for (or no field, inside a STRUCT) is left out.
 pub fn from_json(body: &[u8], schema: &SchemaRef) -> Result<RecordBatch> {
     Ok(json_rows(body, schema, JSON_ROWS, false)?.0)
@@ -37,10 +38,13 @@ const JSON_ROWS: usize = 1024;
 
 /// `from_json` with `rows` rows to a batch, and the integer columns that ended up read as text (`true`). A batch that
 /// doesn't decode with its integer columns as doubles is read again with all of them as text: the text read says what
-/// each value is, or refuses it by its own words. `strict`: a key with no column or field is an error.
+/// each value is, or refuses it by its own words. One that still doesn't is read with every column that has its own
+/// spellings as text too (`given_as`: a DATE's `2 Jan 2024`, a BOOLEAN's `t`), which arrow's decoder knows few of.
+/// `strict`: a key with no column or field is an error.
 fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize, strict: bool) -> Result<(RecordBatch, Vec<bool>)> {
     let mut text = vec![false; schema.fields().len()];
-    let mut decoder = json_decoder(schema, &text, rows, strict)?;
+    let mut spelled = false;
+    let mut decoder = json_decoder(schema, &text, spelled, rows, strict)?;
     let mut batches = Vec::new();
     let mut at = 0;
     while at < body.len() {
@@ -52,7 +56,12 @@ fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize, strict: bool) -> Resu
                 for (t, f) in text.iter_mut().zip(schema.fields()) {
                     *t |= f.data_type().is_integer();
                 }
-                decoder = json_decoder(schema, &text, rows, strict)?;
+                decoder = json_decoder(schema, &text, spelled, rows, strict)?;
+                continue;
+            }
+            Err(_) if !spelled && schema.fields().iter().any(|f| given_as(f.data_type(), true) != given_as(f.data_type(), false)) => {
+                spelled = true;
+                decoder = json_decoder(schema, &text, spelled, rows, strict)?;
                 continue;
             }
             Err(e) => return Err(e.into()),
@@ -61,26 +70,26 @@ fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize, strict: bool) -> Resu
             at += used;
             continue;
         };
-        match whole_batch(&batch, schema, &mut text, &body[at..at + used])? {
+        match whole_batch(&batch, schema, &mut text, spelled, &body[at..at + used])? {
             Some(batch) => {
                 batches.push(batch);
                 at += used;
             }
             // (a column that a double can't hold is text now: the same rows are read again)
-            None => decoder = json_decoder(schema, &text, rows, strict)?,
+            None => decoder = json_decoder(schema, &text, spelled, rows, strict)?,
         }
     }
     Ok((datafusion::arrow::compute::concat_batches(schema, &batches)?, text))
 }
 
 /// A decoder for `schema`'s rows, `rows` to a batch, with each integer column read as text where `text` says so and as
-/// a double elsewhere.
-fn json_decoder(schema: &SchemaRef, text: &[bool], rows: usize, strict: bool) -> Result<datafusion::arrow::json::reader::Decoder> {
+/// a double elsewhere, and any other column as `given_as` says of it and `spelled`.
+fn json_decoder(schema: &SchemaRef, text: &[bool], spelled: bool, rows: usize, strict: bool) -> Result<datafusion::arrow::json::reader::Decoder> {
     let fields = schema.fields().iter().zip(text).map(|(f, &t)| match (f.data_type().is_integer(), t) {
         (true, true) => Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8View)),
         (true, false) => Arc::new(f.as_ref().clone().with_data_type(DataType::Float64)),
-        // (a TIMESTAMP's, an INTERVAL's or an INET's, as its text: `whole_batch` reads it as INSERT does)
-        (false, _) => given_as(f.data_type()).map_or_else(|| f.clone(), |t| Arc::new(f.as_ref().clone().with_data_type(t))),
+        // (a TIMESTAMP's, a DECIMAL's, a BYTEA's …, as its text: `whole_batch` reads it as INSERT does)
+        (false, _) => given_as(f.data_type(), spelled).map_or_else(|| f.clone(), |t| Arc::new(f.as_ref().clone().with_data_type(t))),
     });
     let read = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
     Ok(datafusion::arrow::json::ReaderBuilder::new(read).with_coerce_primitive(true).with_strict_mode(strict).with_batch_size(rows).build_decoder()?)
@@ -89,18 +98,18 @@ fn json_decoder(schema: &SchemaRef, text: &[bool], rows: usize, strict: bool) ->
 /// A batch of rows, read as `json_decoder` reads them, as `schema`'s columns with each integer column whole: the doubles'
 /// whole numbers or the text's. A double column with a value it can't give exactly, or a value that doesn't fit its
 /// type, is flagged as text in `text`, and None is returned: the batch is read again. `rows_json` is the JSON the batch was read from.
-fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool], rows_json: &[u8]) -> Result<Option<RecordBatch>> {
+fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool], spelled: bool, rows_json: &[u8]) -> Result<Option<RecordBatch>> {
     let mut columns = Vec::with_capacity(schema.fields().len());
     let mut flagged = false;
-    // (a TIMESTAMP column with an all-digit text: which rows gave it as a JSON string, every such column's in one pass)
+    // (a TIMESTAMP's column, or another whose numbers are counts, with an all-digit text: which rows gave it as a JSON string, every such column's in one pass)
     let digits: Vec<&str> = schema.fields().iter().zip(batch.columns())
-        .filter(|(f, c)| matches!(f.data_type(), DataType::Timestamp(_, None)) && c.data_type() == &DataType::Utf8 && c.as_string::<i32>().iter().flatten().any(|s| s.parse::<i64>().is_ok()))
+        .filter(|(f, c)| counted(f.data_type()) && c.data_type() == &DataType::Utf8 && c.as_string::<i32>().iter().flatten().any(|s| s.parse::<i64>().is_ok()))
         .map(|(f, _)| f.name().as_str()).collect();
     let strings = (!digits.is_empty()).then(|| strings_of(rows_json, &digits, batch.num_rows())).flatten();
     for (i, (f, c)) in schema.fields().iter().zip(batch.columns()).enumerate() {
         let t = f.data_type();
         let column = match (t.is_integer(), text[i]) {
-            (false, _) if given_as(t).is_some_and(|given| given == *c.data_type()) => inserted(c, f, strings.as_ref().and_then(|s| digits.iter().position(|n| n == f.name()).map(|i| &s[i])))?,
+            (false, _) if given_as(t, spelled).is_some_and(|given| given == *c.data_type()) => inserted(c, f, spelled, strings.as_ref().and_then(|s| digits.iter().position(|n| n == f.name()).map(|i| &s[i])))?,
             (false, _) => crate::column_types::parsed(c, f).transpose()?.unwrap_or_else(|| c.clone()), // (an INET's text: its bytes)
             (true, true) => text_column(c.as_string_view(), t)?,
             (true, false) => match doubles(c.as_primitive::<Float64Type>(), t) {
@@ -120,24 +129,44 @@ fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool], rows_
     Ok(Some(RecordBatch::try_new(schema.clone(), columns)?))
 }
 
-/// A column type whose text JSON gives is read as INSERT reads it (12-09 audit M5), not by arrow's rules: a TIMESTAMP with no
-/// zone, its text the wall-clock time it writes (arrow kept an offset's instant), an INTERVAL, as Postgres reads one, and an
-/// INET, those two inside a list, a struct or a map too. The type arrow reads its values as (text, or a list of texts); None for
-/// any other.
-fn given_as(t: &DataType) -> Option<DataType> {
+/// The type arrow reads a column's JSON values as, for `inserted` to make `t`'s of them: text, or a list of texts; None
+/// where arrow's own reading of a `t` is INSERT's. A TIMESTAMP with no zone is its text, the wall-clock time it writes
+/// (12-09 audit M5: arrow kept an offset's instant). So is an INTERVAL, as Postgres reads one, an INET, a DECIMAL, which
+/// arrow cuts where INSERT rounds, and a BYTEA, whose odd last digit arrow made a byte of: those inside a list, a struct or
+/// a map too. With `spelled`, so is every type whose texts arrow knows fewer of than INSERT does: a date, a time, a
+/// TIMESTAMPTZ, a boolean, a DOUBLE.
+fn given_as(t: &DataType, spelled: bool) -> Option<DataType> {
     use pondra_base::nested::{holds, retyped};
-    let text = |t: &DataType| (matches!(t, DataType::Interval(_)) || crate::column_types::own(t).is_some()).then_some(DataType::Utf8);
     match t {
         DataType::Timestamp(_, None) => Some(DataType::Utf8),
-        t => holds(t, &|t| text(t).is_some()).then(|| retyped(t, &text)),
+        t => holds(t, &|t| by_text(t, spelled)).then(|| retyped(t, &|t| by_text(t, spelled).then_some(DataType::Utf8))),
     }
 }
 
-/// Text JSON gave for a column `given_as` names, as INSERT reads it (`fit::strict_to`). A JSON number for a TIMESTAMP is the
-/// count of its unit since 1970, as arrow reads it (Kafka's rows: their microseconds). A JSON string is its text, as INSERT
-/// reads it, digits too (`'20240102'`, 12-10 audit L4): `strings` says which rows gave a string (`strings_of`; None: none did).
-fn inserted(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field, strings: Option<&Vec<bool>>) -> Result<ArrayRef> {
-    if !matches!(f.data_type(), DataType::Timestamp(..)) {
+/// Whether `given_as` has a value of type `t`, at any depth, as its text.
+fn by_text(t: &DataType, spelled: bool) -> bool {
+    let own = matches!(t, DataType::Interval(_)) || t.is_decimal() || is_bytes(t) || crate::column_types::own(t).is_some();
+    own || spelled && (t == &DataType::Boolean || t.is_temporal() || t.is_floating())
+}
+
+fn is_bytes(t: &DataType) -> bool { matches!(t, DataType::Binary | DataType::LargeBinary | DataType::BinaryView) }
+
+/// Whether a JSON number for a `t` is a count: a TIMESTAMP's of its unit since 1970, a DATE's of days, a TIME's of its unit
+/// since midnight (Kafka's rows).
+fn counted(t: &DataType) -> bool { matches!(t, DataType::Timestamp(..) | DataType::Date32 | DataType::Time64(_)) }
+
+/// Text JSON gave for a column `given_as` names, as INSERT reads it (`fit::strict_to`), but for a BYTEA's, which is its bytes'
+/// hexadecimal digits (`hexed`). A JSON number for a type `counted` holds of is its count, as arrow reads it (Kafka's rows:
+/// their microseconds). A JSON string is its text, as INSERT reads it, digits too (`'20240102'`, 12-10 audit L4): `strings`
+/// says which rows gave a string (`strings_of`; None: none did).
+fn inserted(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field, spelled: bool, strings: Option<&Vec<bool>>) -> Result<ArrayRef> {
+    let t = f.data_type();
+    if pondra_base::nested::holds(t, &is_bytes) {
+        // (the bytes first, everything beside them still the text it was)
+        let read = pondra_base::nested::retyped(t, &|t| if is_bytes(t) { Some(t.clone()) } else { by_text(t, spelled).then_some(DataType::Utf8) });
+        return crate::rules::fit::strict_to(&hexed(c, &read)?, f);
+    }
+    if !counted(t) {
         return crate::rules::fit::strict_to(c, f);
     }
     let texts = c.as_string::<i32>();
@@ -148,9 +177,28 @@ fn inserted(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field, strings: Opti
     let string = |i: usize| strings.is_some_and(|s| s[i]);
     let counts: ArrayRef = Arc::new(texts.iter().enumerate().map(|(i, s)| s.and_then(number).filter(|_| !string(i))).collect::<datafusion::arrow::array::Int64Array>());
     let rest: ArrayRef = Arc::new(texts.iter().enumerate().map(|(i, s)| s.filter(|s| string(i) || number(s).is_none())).collect::<datafusion::arrow::array::StringArray>());
-    let counts = datafusion::arrow::compute::cast(&counts, f.data_type())?;
+    let counts = match t {
+        DataType::Date32 => strict(&counts, &DataType::Int32)?, // (its days are an INT, which arrow's cast starts from)
+        _ => counts,
+    };
+    let counts = datafusion::arrow::compute::cast(&counts, t)?;
     let read = crate::rules::fit::strict_to(&rest, f)?;
     Ok(datafusion::arrow::compute::kernels::zip::zip(&datafusion::arrow::compute::is_not_null(&counts)?, &counts, &read)?)
+}
+
+/// `c`'s texts of bytes as the bytes `to` has in their places, at any depth: a BYTEA in JSON is its bytes in hexadecimal, as
+/// the clients send it and Kafka's rows hold it, with Postgres's `\x` before them or not.
+fn hexed(c: &ArrayRef, to: &DataType) -> datafusion::common::Result<ArrayRef> {
+    if !is_bytes(to) {
+        return pondra_base::nested::rebuilt(c, to, &hexed);
+    }
+    let texts = c.as_string::<i32>();
+    let mut bytes = datafusion::arrow::array::BinaryBuilder::with_capacity(texts.len(), texts.values().len() / 2);
+    for s in texts {
+        let read = s.map(|s| crate::pg_bytea::unhex(s.strip_prefix("\\x").unwrap_or(s))).transpose();
+        bytes.append_option(read.map_err(|e| datafusion::error::DataFusionError::Plan(format!("{e} (a BYTEA in JSON is its bytes in hexadecimal, as 616263 is abc)")))?);
+    }
+    Ok(datafusion::arrow::compute::cast(&(Arc::new(bytes.finish()) as ArrayRef), to)?)
 }
 
 /// For each of `names`, whether each row's value for it was a JSON string, in `rows_json`'s rows: one pass over the text that
@@ -451,6 +499,73 @@ mod tests {
         assert_eq!(b.column(1).as_ref(), crate::rules::fit::strict(&text, &iv).unwrap().as_ref(), "as INSERT reads them");
     }
 
+    /// Every type's values are the ones INSERT makes of their texts (invariant 663): a DECIMAL rounded, not cut, with an
+    /// exponent of any size read or refused; a date, a time, a boolean and an instant by every spelling, beside the counts
+    /// Kafka's rows give, whichever of them comes first; inside a list and a struct too.
+    #[test]
+    fn rows_sent_as_json_are_read_as_insert_reads_them() {
+        use datafusion::arrow::datatypes::TimeUnit;
+        let struct_of = |t: DataType| DataType::Struct(vec![Field::new("x", t, true)].into());
+        let list_of = |t: DataType| DataType::List(Arc::new(Field::new("item", t, true)));
+        let money = DataType::Decimal128(9, 2);
+        let instant = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let same = |t: &DataType, texts: &[&str]| {
+            let texts: ArrayRef = Arc::new(datafusion::arrow::array::StringArray::from(texts.to_vec()));
+            crate::rules::fit::strict(&texts, t).unwrap()
+        };
+        for (t, texts) in [
+            (&money, vec!["1.255", "1.256", "-0.005", "1.2549", "1e2", "7"]),
+            (&DataType::Decimal128(38, 2), vec!["1.255", "123456789012345678901234567890123456.789"]),
+            (&DataType::Date32, vec!["2024-01-02", "2 Jan 2024", "20240102", "January 2, 2024"]),
+            (&DataType::Time64(TimeUnit::Microsecond), vec!["10:00", "10:00:00.5", "3:04 PM"]),
+            (&DataType::Boolean, vec!["true", "t", "no", "off", "1"]),
+            (&instant, vec!["2024-01-02 10:00", "2024-01-02 10:00+02", "2024-01-02T10:00:00Z"]),
+            (&DataType::Float64, vec!["1.5", " 2.5 ", "NaN", "-Infinity"]),
+        ] {
+            let want = same(t, &texts);
+            let body = |texts: &[&str]| texts.iter().map(|v| format!("{{\"v\": \"{v}\"}}\n")).collect::<String>();
+            let read = from_json(body(&texts).as_bytes(), &table_of(&[("v", t.clone())])).unwrap();
+            assert_eq!(read.column(0), &want, "{t}");
+            let turned: Vec<&str> = texts.iter().rev().copied().collect();
+            assert_eq!(from_json(body(&turned).as_bytes(), &table_of(&[("v", t.clone())])).unwrap().column(0), &same(t, &turned), "{t}, last first");
+            // (inside a struct and a list: each value alone)
+            let one = |to: DataType, row: String| from_json(row.as_bytes(), &table_of(&[("v", to)])).unwrap().column(0).clone();
+            for (i, v) in texts.iter().enumerate() {
+                assert_eq!(one(struct_of(t.clone()), format!("{{\"v\": {{\"x\": \"{v}\"}}}}")).as_struct().column(0), &want.slice(i, 1), "{t} in a struct: {v}");
+                assert_eq!(&one(list_of(t.clone()), format!("{{\"v\": [\"{v}\"]}}")).as_list::<i32>().value(0), &want.slice(i, 1), "{t} in a list: {v}");
+            }
+        }
+        // Numbers: a decimal's own digits, a DATE's days and a TIME's microseconds beside texts, a boolean's 1.
+        let s = table_of(&[("d", money), ("day", DataType::Date32), ("at", DataType::Time64(TimeUnit::Microsecond)), ("b", DataType::Boolean)]);
+        let b = from_json(&lines(&[r#"{"d": 1.255, "day": 19724, "at": 36000000000, "b": true}"#, r#"{"d": -1.005, "day": "2 Jan 2024", "at": "10:00", "b": "t"}"#]), &s).unwrap();
+        for (i, texts) in [["1.26", "-1.01"], ["2024-01-02"; 2], ["10:00"; 2], ["t"; 2]].iter().enumerate() {
+            assert_eq!(b.column(i), &same(s.field(i).data_type(), texts), "column {i}");
+        }
+        // What INSERT refuses is refused: too large for its column, and an exponent arrow's own count of it came round from.
+        for (t, v) in [(DataType::Decimal128(3, 2), "10"), (DataType::Decimal128(38, 0), "1e65536"), (DataType::Date32, "\"2024-02-30\""), (DataType::Boolean, "\"maybe\"")] {
+            assert!(from_json(format!("{{\"v\": {v}}}").as_bytes(), &table_of(&[("v", t.clone())])).is_err(), "{v} as {t}");
+        }
+    }
+
+    /// A BYTEA is its bytes in hexadecimal, `\x` before them or not, in a list and beside an INTERVAL in a struct too; any
+    /// other text is refused, never cut into bytes.
+    #[test]
+    fn rows_sent_as_json_hold_bytes_in_hexadecimal() {
+        use datafusion::arrow::datatypes::IntervalUnit;
+        let bytes = || Field::new("x", DataType::Binary, true);
+        let both = DataType::Struct(vec![bytes(), Field::new("i", DataType::Interval(IntervalUnit::MonthDayNano), true)].into());
+        let s = table_of(&[("b", DataType::Binary), ("l", DataType::List(Arc::new(bytes()))), ("s", both)]);
+        let b = from_json(&lines(&[r#"{"b": "616263", "l": ["\\x00ff", null, ""], "s": {"x": "7A", "i": "1 day"}}"#, r#"{"b": "\\x616263"}"#, r#"{"b": null}"#]), &s).unwrap();
+        assert_eq!(b.column(0).as_binary::<i32>().iter().collect::<Vec<_>>(), [Some(&b"abc"[..]), Some(b"abc"), None]);
+        assert_eq!(b.column(1).as_list::<i32>().value(0).as_binary::<i32>().iter().collect::<Vec<_>>(), [Some(&[0, 255][..]), None, Some(b"")]);
+        assert_eq!(b.column(2).as_struct().column(0).as_binary::<i32>().value(0), b"z");
+        assert!(b.column(2).as_struct().column(1).is_valid(0));
+        for bad in ["abc", "hello", "6162 6"] {
+            let e = from_json(format!("{{\"b\": \"{bad}\"}}").as_bytes(), &table_of(&[("b", DataType::Binary)])).unwrap_err();
+            assert!(format!("{e:#}").contains("in hexadecimal"), "{bad}: {e:#}");
+        }
+    }
+
     /// Which rows gave each TIMESTAMP column a JSON string, every column's in the one pass, past nested values and other keys.
     #[test]
     fn each_columns_strings_are_told_in_one_pass() {
@@ -536,7 +651,7 @@ mod tests {
             for round in 1..=3 {
                 let (before, after) = (best_of_five(&old), best_of_five(&new));
                 let decode = best_of_five(&decoded);
-                let kernel = best_of_five(|| batches.iter().map(|b| whole_batch(b, &schema, &mut text.clone(), &[]).unwrap()).count());
+                let kernel = best_of_five(|| batches.iter().map(|b| whole_batch(b, &schema, &mut text.clone(), false, &[]).unwrap()).count());
                 let change = 100.0 * (after.as_secs_f64() / before.as_secs_f64() - 1.0);
                 println!("{name}, round {round}: main's path {before:?}, from_json {after:?} ({change:+.1}%), decode {decode:?}, kernel {kernel:?}");
             }
@@ -568,7 +683,7 @@ mod tests {
 
     /// The batches of `body` as `text` says its integer columns are read, with no conversion: the decoding alone.
     fn decode_all(body: &[u8], schema: &SchemaRef, text: &[bool]) -> Vec<RecordBatch> {
-        let mut decoder = json_decoder(schema, text, JSON_ROWS, false).unwrap();
+        let mut decoder = json_decoder(schema, text, false, JSON_ROWS, false).unwrap();
         let (mut at, mut batches) = (0, Vec::new());
         while at < body.len() {
             let used = decoder.decode(&body[at..]).unwrap();
