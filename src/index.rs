@@ -262,7 +262,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             Ok(j!({"index": name, "renamed": to}))
         }
         Change::Drop { names, if_exists } => {
-            let (mut gone, mut missing) = (vec![], vec![]);
+            let (mut gone, mut missing, mut uniques) = (vec![], vec![], vec![]);
             for n in names {
                 match find(lake, &n).await? {
                     Some((n, _)) => gone.push(n),
@@ -270,12 +270,15 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                         // (a unique index is its table's UNIQUE constraint: `constraints::unique_index`)
                         let (schema, short) = crate::text::split(&n);
                         match crate::constraints::index_of(lake, schema, short).await? {
-                            Some(t) => drop(crate::constraints::apply(lake, &t, crate::constraints::Change::Drop { name: short.into(), if_exists: false }).await?),
+                            Some(t) => uniques.push((t, short.to_string())),
                             None if if_exists => missing.push(n.clone()),
                             None => return Err(crate::codes::coded("42704", format!("index \"{n}\" does not exist"))),
                         }
                     }
                 }
+            }
+            for (t, name) in uniques {
+                crate::constraints::apply(lake, &t, crate::constraints::Change::Drop { name, if_exists: false }).await?;
             }
             lake.cat.commit(vec![], &gone.iter().map(|n| key(n)).collect::<Vec<_>>()).await?;
             let mut out = j!({"index": gone.first(), "dropped": gone});

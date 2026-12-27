@@ -235,12 +235,15 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                         if let Some((t, c)) = used_by(lake, &name).await? {
                             bail!(crate::codes::coded("2BP01", format!("cannot drop sequence {name}: {t}.{c} takes its DEFAULT from it")));
                         }
-                        submit(lake, Op::Drop { name: name.clone() }).await?;
                         dropped.push(name);
                     }
                     None if if_exists => missing.push(n),
                     None => bail!("relation \"{n}\" does not exist"),
                 }
+            }
+            // (each looked at before the first goes, as Postgres drops all of a list or none)
+            for name in &dropped {
+                submit(lake, Op::Drop { name: name.clone() }).await?;
             }
             let mut out = j!({"sequence": dropped.join(", "), "dropped": !dropped.is_empty()});
             if !missing.is_empty() {
