@@ -10229,8 +10229,12 @@ mod tests {
             ] {
                 run_sql(&app, &node, sql).await.unwrap();
             }
+            const NESTED: &str = "SELECT [1, NULL, 3] AS l, ['a', 'b, c', ''] AS t, {'x': 1, 'y': 'z'} AS s, MAP {'a': 1} AS m, [b] AS b, [iv] AS i, [ip] AS ip, NULL::INT[] AS n FROM c WHERE k = 1";
+            const NESTED_CSV: &str = "l,t,s,m,b,i,ip,n\n\"[1, NULL, 3]\",\"[a, 'b, c', '']\",\"{'x': 1, 'y': z}\",{a=1},['\\\\x00ff'],['1 mon 2 days 00:00:03'],[10.0.0.1],\n";
+            const FAR: &str = "SELECT '294276-12-31'::DATE AS d, ['294276-12-31'::DATE, '2024-01-02'::DATE] AS l, '12000-02-03'::DATE AS y, '0044-03-15 BC'::DATE AS b, '294000-01-01'::DATE::TIMESTAMP AS t \
+                               UNION ALL SELECT '2024-01-02', NULL, NULL, NULL, '2024-01-02 03:04:05.6' ORDER BY d DESC";
             // (the file's query, its name and its options, and the file's bytes)
-            let copies: [(&str, &str, &str, &str); 7] = [
+            let copies: [(&str, &str, &str, &str); 11] = [
                 ("SELECT k, s, b, ip FROM c ORDER BY k", "a.csv", "", "k,s,b,ip\n1,\"a,b\",\\x00ff,10.0.0.1\n2,\"\",\\x,::3\n3,,,\n"),
                 ("SELECT k, s, b, ip, d FROM c ORDER BY k", "a.json", "", "{\"k\":1,\"s\":\"a,b\",\"b\":\"\\\\x00ff\",\"ip\":\"10.0.0.1\",\"d\":\"NaN\"}\n{\"k\":2,\"s\":\"\",\"b\":\"\\\\x\",\"ip\":\"::3\",\"d\":\"-Infinity\"}\n{\"k\":3,\"d\":1.5}\n"),
                 ("SELECT MAP {1: 'x', 2: NULL} AS m", "m.json", "", "{\"m\":{\"1\":\"x\",\"2\":null}}\n"),
@@ -10238,6 +10242,12 @@ mod tests {
                 ("SELECT k, s FROM c WHERE k = 9", "n.csv", "", "k,s\n"),
                 ("SELECT s FROM c WHERE k = 3", "o.csv", "", "s\n\"\"\n"),
                 ("SELECT k, b, ip FROM c WHERE k = 1", "q.csv", "(QUOTE_STYLE 'Always')", "\"k\",\"b\",\"ip\"\n\"1\",\"\\x00ff\",\"10.0.0.1\"\n"),
+                // (a list, a struct and a map in a CSV are the text a cast makes of them)
+                (NESTED, "l.csv", "", NESTED_CSV),
+                (NESTED, "l2.csv", "(QUOTE_STYLE 'Necessary')", NESTED_CSV),
+                // (a day or a time outside the years 1 to 9999 is SQL's text of it, in a list too, never Arrow's error's words; one beside it is as ever)
+                (FAR, "f.csv", "", "d,l,y,b,t\n294276-12-31,\"[294276-12-31, 2024-01-02]\",12000-02-03,0044-03-15 BC,294000-01-01T00:00:00\n2024-01-02,,,,2024-01-02T03:04:05.600\n"),
+                (FAR, "f.json", "", "{\"d\":\"294276-12-31\",\"l\":[\"294276-12-31\",\"2024-01-02\"],\"y\":\"12000-02-03\",\"b\":\"0044-03-15 BC\",\"t\":\"294000-01-01T00:00:00\"}\n{\"d\":\"2024-01-02\",\"t\":\"2024-01-02T03:04:05.600\"}\n"),
             ];
             for (query, file, options, bytes) in copies {
                 let sql = format!("COPY ({query}) TO '{at}/{file}' {options}");
@@ -10252,15 +10262,22 @@ mod tests {
             let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
             let csv = answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat();
             assert_eq!(csv, std::fs::read(format!("{at}/a.csv")).unwrap(), "the CSV answer and a.csv");
+            // (a text table shows a list as a cast writes it: a NULL and an empty text told apart from nothing)
+            let req = crate::routines::Request { sql: "SELECT ['a', NULL, ''] AS l, {'x': 1, 'y': NULL} AS s".into(), ..Default::default() };
+            let who = crate::routines::Who::signed(node.clone(), node.role, false);
+            let takes = crate::answer::Takes::Format { format: Some("table"), rows: None };
+            let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
+            let table = String::from_utf8(answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat()).unwrap();
+            assert!(table.contains("| [a, NULL, ''] | {'x': 1, 'y': NULL} |"), "{table}");
             // (an INTERVAL and an INET are Parquet's text, and read back as their types; the parquet answer's bytes read back too)
             crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, ip, iv FROM c ORDER BY k) TO '{at}/a.parquet'"))).await.unwrap();
             assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT k, ip, iv FROM read_parquet('{at}/a.parquet') WHERE k = 1"))).await.unwrap(), "1 10.0.0.1 1 mon 2 days 00:00:03");
-            let req = crate::routines::Request { sql: "SELECT ip FROM c WHERE k = 1".into(), ..Default::default() };
+            let req = crate::routines::Request { sql: "SELECT ip, '294276-12-31'::DATE AS d FROM c WHERE k = 1".into(), ..Default::default() };
             let who = crate::routines::Who::signed(node.clone(), node.role, false);
             let takes = crate::answer::Takes::Format { format: Some("parquet"), rows: None };
             let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
             std::fs::write(format!("{at}/b.parquet"), answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat()).unwrap();
-            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT ip FROM read_parquet('{at}/b.parquet')"))).await.unwrap(), "10.0.0.1");
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT ip, d = '294276-12-31'::DATE, arrow_typeof(d) FROM read_parquet('{at}/b.parquet')"))).await.unwrap(), "10.0.0.1 true Date32");
             // (a name ending .tsv is written with tabs, unless the statement names another delimiter or a format; the bare name reads tabs)
             crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, s FROM c WHERE k = 1) TO '{at}/t.tsv'"))).await.unwrap();
             crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, s FROM c WHERE k = 1) TO '{at}/u.csv' (DELIMITER E'\\t')"))).await.unwrap();
@@ -10282,6 +10299,12 @@ mod tests {
                 crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO {table} FROM '{at}/back.{f}'"))).await.unwrap();
                 assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM {table} x JOIN c ON x.k = c.k WHERE x.b = c.b AND x.ip = c.ip")).await.unwrap(), "2", "{f}");
             }
+            // (and a CSV's lists read back as the lists, a far day as the day)
+            run_sql(&app, &node, "CREATE TABLE back_lists (l INT[], t TEXT[], d DATE)").await.unwrap();
+            let rows = "SELECT [1, NULL, 3]::INT[] AS l, ['a', 'b, c', '', NULL] AS t, '294276-12-31'::DATE AS d";
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY ({rows}) TO '{at}/lists.csv'"))).await.unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO back_lists FROM '{at}/lists.csv'"))).await.unwrap();
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM back_lists b JOIN ({rows}) r ON b.l = r.l AND b.t = r.t AND b.d = r.d")).await.unwrap(), "1");
             assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT d FROM read_json('{at}/a.json', columns => {{'k': 'INT', 'd': 'DOUBLE'}}) ORDER BY k"))).await.unwrap(), "NaN\n-inf\n1.5");
             std::fs::remove_dir_all(&at).ok();
             marks.abort();
@@ -25254,6 +25277,45 @@ mod tests {
             }
             assert_eq!(checks().await, 0);
             run_sql(&app, &node, "INSERT INTO t VALUES (-1), (1)").await.unwrap();
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A query that fails after its first rows were sent says why, whatever its format: in its body's last line for a client that looks
+    /// there, in its trailers for one that takes them, and before its body is cut for one that asks for nothing.
+    #[cfg(feature = "doors")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_query_that_fails_late_says_why() {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        async {
+            let (app, marks) = lake_app().await;
+            for format in ["json", "csv", "arrow"] {
+                for (header, asks) in [("x-pondra-late-error", "in-body"), ("te", "trailers"), ("accept", "*/*")] {
+                    let ask = |sql: &str| super::run::request("POST", &format!("/sql?format={format}"), &[(header.into(), asks.into())], sql.into(), None).unwrap();
+                    let answer = crate::server::router(app.clone()).oneshot(ask("SELECT 10 / (990000 - i) AS q FROM generate_series(1, 1000000) g(i)")).await.unwrap();
+                    assert_eq!(answer.status(), 200, "its first rows came");
+                    assert_eq!(answer.headers().contains_key("x-pondra-late-error"), asks == "in-body", "a client is told to look only where it asked");
+                    let (mut body, mut bytes, mut trailers, mut cut) = (answer.into_body(), vec![], None, false);
+                    while let (false, Some(frame)) = (cut, body.frame().await) {
+                        match frame.map(|f| f.into_data()) {
+                            Ok(Ok(data)) => bytes.extend_from_slice(&data),
+                            Ok(Err(last)) => trailers = last.into_trailers().ok(),
+                            Err(_) => cut = true,
+                        }
+                    }
+                    let line = bytes.strip_suffix(b"\n").and_then(|b| b.rsplit(|b| *b == b'\n').next()).and_then(|l| l.strip_prefix(b"x-pondra-error: "));
+                    let said = line.map(|l| serde_json::from_slice::<serde_json::Value>(l).unwrap());
+                    let want = serde_json::json!({"status": 400, "sqlstate": "22012", "error": "Divide by zero error"});
+                    match asks {
+                        "trailers" => assert_eq!((trailers.unwrap()["x-pondra-sqlstate"].to_str().unwrap(), said, cut), ("22012", None, false), "{format}"),
+                        _ => assert_eq!((said, cut), (Some(want), asks == "*/*"), "{format} {header}"),
+                    }
+                    let whole = crate::server::router(app.clone()).oneshot(ask("SELECT i FROM generate_series(1, 300000) g(i)")).await.unwrap().into_body().collect().await.unwrap().to_bytes();
+                    assert!(!whole.ends_with(b"}\n"), "{format}: a whole answer");
+                }
+            }
             marks.abort();
         }
         .await
