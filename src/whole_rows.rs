@@ -683,7 +683,7 @@ mod tests {
     const CASES: &[(&str, &[&str])] = &[
         ("SELECT a.k, count(b.*) FROM a LEFT JOIN b ON a.k = b.k GROUP BY 1 ORDER BY 1", &["1|1", "2|1", "3|0"]),
         ("SELECT price \"price\", \"price\u{1}\" FROM price WHERE price = 1", &["1|{price: 1}"]),
-        ("SELECT CAST(a AS VARCHAR) AS a FROM a WHERE k = 1", &["{k: 1, v: 10}"]),
+        ("SELECT CAST(a AS VARCHAR) AS a FROM a WHERE k = 1", &["{'k': 1, 'v': 10}"]),
         ("SELECT g + 1, \"g\u{1}\" FROM generate_series(1, 2) AS g(x)", &["2|1", "3|2"]),
         ("SELECT a.k, count(b) FROM a LEFT JOIN b ON a.k = b.k GROUP BY 1 ORDER BY 1", &["1|1", "2|1", "3|0"]),
         ("SELECT count(a.*), count(b.*), count(DISTINCT b.*) FROM a FULL JOIN b ON a.k = b.k", &["3|3|3"]),
