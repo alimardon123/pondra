@@ -271,8 +271,7 @@ fn in_one_for(r: &Rest, i: usize) -> Option<Result<Splice, String>> {
     }
     let by = (r.is(k, Keyword::GROUP) && r.is(k + 1, Keyword::BY)).then_some((k + 2, close));
     let totals = items(r, i + 2, from - 1);
-    let bare = |s: &Said| s.values.is_some_and(|(a, b)| items(r, a, b).into_iter().any(|(a, b)| alias(r, a, b).is_some_and(|(end, name)| end == name)));
-    let read = totals.iter().all(|&(a, b)| past_call(r, a, b)) && !turned.iter().any(bare);
+    let read = totals.iter().all(|&(a, b)| past_call(r, a, b));
     if k < close && by.is_none() || turned.len() == 1 && by.is_none() && read {
         return None;
     }
