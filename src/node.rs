@@ -15795,6 +15795,28 @@ mod tests {
         .await
     }
 
+    /// A `CHECKPOINT` publishes a load's files, which are no rows of the log, though it finds nothing to tier: another engine reads
+    /// them at once, not at the next round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkpoint_publishes_the_files_of_a_load() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE t (id BIGINT) WITH (publish = 'delta')").await;
+            for n in 1..=3 {
+                run("CHECKPOINT").await;
+                run("INSERT INTO t SELECT i FROM generate_series(1, 5) g(i)").await;
+                run("CHECKPOINT").await;
+                let root = format!("{}/data/t", lake.url.trim_end_matches('/'));
+                let log = crate::read_delta::replay(&crate::ext::Asking { lake: &lake, scope: &crate::rights::Scope::nothing() }, &root, None).await.unwrap();
+                let rows = |a: &serde_json::Value| serde_json::from_str::<serde_json::Value>(a["stats"].as_str().unwrap()).unwrap()["numRecords"].as_u64().unwrap();
+                assert_eq!(log.live().map(rows).sum::<u64>(), 5 * n);
+            }
+        }
+        .await
+    }
+
     /// Rows deleted from a table of many files, most of them sealed in manifests, are gone from its Delta log too once they
     /// are purged: `manifest::unseal` marks what a file that comes back had deleted, and the purge keeps the mark for the
     /// write's stamp (`stamps::stamp`). Without it the log showed them for good. And a log written so, whose newest commit
