@@ -104,8 +104,8 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         Pass {
             name: "friendly.text",
             order: 40,
-            words: vec![],
-            marks: vec![&["^"], &[":"], &["0x"], &["0o"], &["0b"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
+            words: vec!["quarters", "decades", "centuries", "millennia"],
+            marks: vec![&["interval", "("], &["^"], &[":"], &["0x"], &["0o"], &["0b"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
             literals: false,
             run: Run::Text(text),
         },
@@ -573,7 +573,7 @@ const ALIASED: &str = r#"(?:delete\s+from|update)\s+(?:"[^"]*"|[\w.])+\s+(as\s+)
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\^|\d_\d|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[^\W\d]\w*)\s*:[^:=]"#));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\binterval\s*\(|\b(?:quarters|decades|centuries|millennia)\b|\^|\d_\d|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[^\W\d]\w*)\s*:[^:=]"#));
     // (a radix number whole, its digits to a word's end: a uuid's `'0b4e…'` is none, and was tokenized for it, 12-15)
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
@@ -581,7 +581,7 @@ pub fn text(sql: &str) -> Result<Cow<'_, str>> {
     let mut s = sql.to_string();
     // (each pass reads the text as the passes before it left it, tokenized again only after one of them changed it: a
     // `top` that is only a word in a string costs one tokenize, audit 11-02 L13)
-    let passes = [prefix_aliases, carets, digit_groups, radix_numbers];
+    let passes = [prefix_aliases, carets, digit_groups, radix_numbers, units];
     let mut next = 0;
     while next < passes.len() {
         let Some(t) = Tokens::of(&s) else { break };
@@ -1431,6 +1431,78 @@ fn radix_numbers(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
         }
         if let Some(d) = crate::radix::decimal(&t.sql[start + 1..end]) {
             edits.push((start, end, d));
+        }
+    }
+    Ok(edits)
+}
+
+/// What the parser misreads of an INTERVAL: DuckDB's plurals (`INTERVAL 2 QUARTERS` was 2 seconds named "quarters"), its number in
+/// brackets (`INTERVAL (3) DAY` lost the 3), and Postgres's digits of a second before the text, `INTERVAL (2) '1.234'` (dropped).
+fn units(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    const UNITS: [&str; 20] = [
+        "year", "years", "quarter", "month", "months", "week", "weeks", "day", "days", "hour", "hours", "minute", "minutes", "second", "seconds", "millisecond", "milliseconds",
+        "microsecond", "microseconds", "decade",
+    ];
+    let word = |i: usize| match t.toks.get(i) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_ascii_lowercase()),
+        _ => None,
+    };
+    let one = |unit: &str| match unit {
+        "quarters" => Some("QUARTER"),
+        "decades" => Some("DECADE"),
+        "centuries" => Some("CENTURY"),
+        "millennia" => Some("MILLENNIUM"),
+        _ => None,
+    };
+    let is_unit = |i: usize| word(i).is_some_and(|w| UNITS.contains(&w.as_str()) || matches!(w.as_str(), "century" | "millennium") || one(&w).is_some());
+    let closed = |open: usize| {
+        let mut depth = 0;
+        (open..t.toks.len()).find(|&k| {
+            depth += i32::from(t.toks[k] == Token::LParen) - i32::from(t.toks[k] == Token::RParen);
+            depth == 0
+        })
+    };
+    let (mut edits, mut before) = (vec![], None);
+    for i in 0..t.toks.len() {
+        if matches!(t.toks[i], Token::Whitespace(_)) {
+            continue;
+        }
+        let named = before.replace(i).is_some_and(|b: usize| t.toks[b] == Token::DoubleColon || word(b).as_deref() == Some("as")); // (a type)
+        if named || word(i).as_deref() != Some("interval") {
+            continue;
+        }
+        let mut first = t.next(i);
+        if matches!(t.toks.get(first), Some(Token::Minus | Token::Plus)) {
+            first = t.next(first);
+        }
+        let mut last = match t.toks.get(first) {
+            Some(Token::LParen) => closed(first),
+            Some(Token::Word(w)) if w.keyword == Keyword::NoKeyword => Some(first),
+            Some(Token::Number(..) | Token::SingleQuotedString(_)) => Some(first),
+            _ => None,
+        };
+        // (a column with its table's name, or a call)
+        while let Some(l) = last {
+            let next = t.next(l);
+            last = match t.toks.get(next) {
+                Some(Token::Period) => Some(t.next(next)),
+                Some(Token::LParen) if matches!(t.toks[l], Token::Word(_)) => closed(next),
+                _ => break,
+            };
+        }
+        let Some(last) = last else { continue };
+        let (unit, inner) = (t.next(last), t.next(first));
+        if t.toks[first] == Token::LParen && matches!(t.toks.get(inner), Some(Token::Number(..))) && t.next(inner) == last {
+            let n = &t.sql[t.start[inner]..t.end(inner)];
+            if is_unit(unit) {
+                edits.push((t.start[first], t.end(last), format!(" {n} ")));
+            } else if matches!(t.toks.get(unit), Some(Token::SingleQuotedString(_))) && !is_unit(t.next(unit)) {
+                edits.push((t.start[first], t.end(last), " ".into()));
+                edits.push((t.end(unit), t.end(unit), format!(" SECOND({n})")));
+            }
+        }
+        if let Some(one) = word(unit).as_deref().and_then(one) {
+            edits.push((t.start[unit], t.end(unit), one.into()));
         }
     }
     Ok(edits)

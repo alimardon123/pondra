@@ -430,6 +430,7 @@ fn generic(s: &str, acc: &mut Acc, bare: Unit, clock: bool) -> Result<(), Fail> 
         match tok {
             Tok::Word(w) if w == "ago" && i + 1 == toks.len() && values > 0 => acc.negate()?,
             Tok::Word(_) => return Err(Fail::Syntax),
+            Tok::Time { nanos, short: true, .. } if clock && *nanos >= 60 * HOUR => return Err(Fail::Range), // (`'100:20' MINUTE TO SECOND`)
             Tok::Time { neg, nanos, short } => add(&mut acc.nanos, if clock && *short { *nanos / 60 } else { *nanos }, *neg)?,
             Tok::YearMonth { neg, months } => add(&mut acc.months, *months, *neg)?,
             Tok::Num { neg, int, frac } => {
@@ -491,7 +492,7 @@ fn classify(chunk: &str) -> Result<Tok, Fail> {
     }
     let (neg, rest) = strip_sign(chunk);
     if rest.contains(':') {
-        Ok(Tok::Time { neg, nanos: clock_nanos(rest)?, short: rest.matches(':').count() == 1 })
+        Ok(Tok::Time { neg, nanos: clock_nanos(rest)?, short: rest.matches(':').count() == 1 && !rest.contains('.') })
     } else if rest.contains('-') {
         year_month(neg, rest)
     } else {
@@ -526,9 +527,12 @@ fn number(neg: bool, rest: &str) -> Result<Tok, Fail> {
     Ok(Tok::Num { neg, int: digits_value(int)?, frac: frac.to_string() })
 }
 
-/// Reads `H:MM` or `H:MM:SS[.frac]`, without its sign. Minutes must be below 60 and seconds at most 60.
+/// Reads `H:MM`, `H:MM:SS[.frac]` or `MM:SS.frac`, without its sign. Minutes must be below 60 and seconds at most 60.
 fn clock_nanos(text: &str) -> Result<u128, Fail> {
-    let parts: Vec<&str> = text.split(':').collect();
+    let mut parts: Vec<&str> = text.split(':').collect();
+    if parts.len() == 2 && parts[1].contains('.') {
+        parts.insert(0, "0"); // (a fraction is a second's: `04:05.5`)
+    }
     if parts.len() < 2 || parts.len() > 3 || !digits_only(parts[0]) || parts[1].len() > 2 || !digits_only(parts[1]) {
         return Err(Fail::Syntax);
     }
