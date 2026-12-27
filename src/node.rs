@@ -21042,7 +21042,7 @@ mod tests {
                 w.write(&rows).unwrap();
                 let bytes = w.into_inner().unwrap();
                 (d.bytes, d.sys) = (bytes.len() as u64, true);
-                app.lake.put(&d.path, bytes.into()).await.unwrap();
+                app.lake.put(&d.path, bytes).await.unwrap();
             }
             run_sql(app, node, "INSERT INTO t VALUES (-1)").await.unwrap();
             let seen = app.lake.visible();
