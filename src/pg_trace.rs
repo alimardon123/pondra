@@ -203,7 +203,7 @@ fn rewritten(known: &Known, stmt: &mut Statement) -> anyhow::Result<bool> {
         return Ok(false);
     }
     // (`pg_typeof(id)` becomes 'uuid', whose own name would be `Utf8("uuid")`: `names_kept` names it as written)
-    Ok(names_kept(stmt, |stmt| {
+    let changed = names_kept(stmt, |stmt| {
         let mut changed = false;
         let _ = crate::walk::visit_expressions_mut(stmt, |e| {
             let place = at(e);
@@ -224,7 +224,11 @@ fn rewritten(known: &Known, stmt: &mut Statement) -> anyhow::Result<bool> {
             ControlFlow::<()>::Continue(())
         });
         changed
-    }))
+    });
+    if !concats.is_empty() {
+        crate::balanced::settle(stmt)?; // (a chain of `||` is calls in each other now, deeper than it was read)
+    }
+    Ok(changed)
 }
 
 /// The jsonb text each string noted at `places` reads as (`pg_json_make::jsonb_text`), by place: what Postgres reads

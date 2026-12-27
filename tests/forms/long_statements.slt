@@ -87,6 +87,12 @@ EXECUTE IMMEDIATE (SELECT 'SELECT ''{}''::JSONB' || repeat(' -> ''a''', 1500))
 statement error 54001 nests more than
 EXECUTE IMMEDIATE (SELECT 'SELECT now()' || repeat(' AT TIME ZONE ''UTC''', 990))
 
+statement error 54001 nests more than
+EXECUTE IMMEDIATE (SELECT 'SELECT ''{}''::JSONB' || repeat(' || ''{}''::JSONB', 1500))
+
+statement error 54001 nests more than
+EXECUTE IMMEDIATE (SELECT 'SELECT INTERVAL ''1 day''' || repeat(' * 1', 1500))
+
 statement ok
 EXECUTE IMMEDIATE (SELECT 'CREATE FUNCTION abs_40(x INT) RETURNS INT LANGUAGE sql AS $$ ' || repeat('abs(', 40) || 'x' || repeat(')', 40) || ' $$')
 
@@ -108,5 +114,28 @@ EXECUTE IMMEDIATE (SELECT 'SELECT ' || repeat('coalesce(', 40) || 'x' || repeat(
 1
 2
 
-statement error 54000 over 100000 expressions
-EXECUTE IMMEDIATE (SELECT 'SELECT ' || repeat('coalesce(abs(', 22) || 'x' || repeat('), 2)', 22) || ' FROM (VALUES (1), (NULL)) AS t(x)')
+query I
+EXECUTE IMMEDIATE (SELECT 'SELECT ' || repeat('coalesce(abs(', 6) || 'x' || repeat('), 2)', 6) || ' FROM (VALUES (-1), (NULL)) AS t(x) ORDER BY 1')
+----
+1
+2
+
+statement error 54001 more than 10 stand in each other
+EXECUTE IMMEDIATE (SELECT 'SELECT ' || repeat('coalesce(abs(', 11) || 'x' || repeat('), 2)', 11) || ' FROM (VALUES (1), (NULL)) AS t(x)')
+
+# A value that is other each time it is asked is asked once for a row: asked again, it could be the NULL the first wasn't
+query III
+SELECT count(DISTINCT x), min(x), max(x) FROM (SELECT coalesce(nullif(round(random()), 0), 5)::INT AS x FROM generate_series(1, 1000)) AS t
+----
+2 1 5
+
+# A list of lists is said once for each list put beside it
+query I
+EXECUTE IMMEDIATE (SELECT 'SELECT len(ARRAY[[1, 2]]' || repeat(' || ARRAY[3, 4]', 40) || ')')
+----
+41
+
+query T
+SELECT ARRAY[]::INT[] || ARRAY[[1, 2]] || NULL::INT[] || ARRAY[3, 4]
+----
+[[1, 2], [3, 4]]

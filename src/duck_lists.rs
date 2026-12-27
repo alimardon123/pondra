@@ -128,14 +128,15 @@ impl ExprPlanner for Operators {
             B::StringConcat if flat(&a) && !listed(&b) => self.append.call(vec![e.left, e.right]),
             B::StringConcat if flat(&b) && !listed(&a) => self.prepend.call(vec![e.left, e.right]),
             // (a flat list beside a list of lists takes the flat one as an item, and an empty or NULL one adds nothing: DataFusion's
-            // planner by the dimensions made `ARRAY[]::int[] || ARRAY[[1, 2]]` the list `[[], [1, 2]]`. Named as the call was.)
+            // planner by the dimensions made `ARRAY[]::int[] || ARRAY[[1, 2]]` the list `[[], [1, 2]]`. The list of lists is said
+            // once: said twice, 22 such `||` in a row took the memory. Named as the call was.)
             B::StringConcat if flat(&a) && item(&b).is_some_and(|f| flat(f.data_type())) => {
                 let name = array_prepend(e.left.clone(), e.right.clone()).schema_name().to_string();
-                when(array_empty(e.left.clone()).is_not_false(), e.right.clone()).otherwise(array_prepend(e.left, e.right))?.alias(name)
+                self.concat.call(vec![as_item(e.left, a)?, e.right]).alias(name)
             }
             B::StringConcat if flat(&b) && item(&a).is_some_and(|f| flat(f.data_type())) => {
                 let name = array_append(e.left.clone(), e.right.clone()).schema_name().to_string();
-                when(array_empty(e.right.clone()).is_not_false(), e.left.clone()).otherwise(array_append(e.left, e.right))?.alias(name)
+                self.concat.call(vec![e.left, as_item(e.right, b)?]).alias(name)
             }
             // (`ip || ' is up'`: an address beside a text is its text)
             B::StringConcat if own(&a).is_some() && texted(&b) || own(&b).is_some() && texted(&a) => {
@@ -145,6 +146,12 @@ impl ExprPlanner for Operators {
             _ => return Ok(PlannerResult::Original(e)),
         }))
     }
+}
+
+/// The list of `list` (a flat one, of type `t`) alone, or NULL where it is empty or NULL.
+fn as_item(list: Expr, t: DataType) -> Result<Expr> {
+    let none = Expr::Literal(ScalarValue::try_from(DataType::new_list(t, true))?, None);
+    when(array_empty(list.clone()).is_not_false(), none).otherwise(made().call(vec![list]))
 }
 
 /// `array_transform` with items that can be NULL whatever its lambda answers. DataFusion's marks them as its lambda is

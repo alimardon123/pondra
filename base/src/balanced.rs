@@ -74,12 +74,13 @@ struct Settle {
 impl Settle {
     fn to((deepest, most_sets): (usize, usize)) -> Self { Settle { deepest, most_sets, ..Default::default() } }
 
-    /// `e` is too deep in the tree, or the chain at its left, each level of `weight`.
+    /// `e` is too deep in the tree, or the chain at its left, each level of `weight`: said of the first one met.
     fn refuse(&mut self, e: &mut Expr, weight: usize) {
-        self.too_deep = Some((if weight == CALL { CALLS } else { "operators" }, self.deepest / weight.max(1)));
+        self.too_deep.get_or_insert((if weight == CALL { CALLS } else { "operators" }, self.deepest / weight.max(1)));
         while let Some(x) = left(e) {
             *e = std::mem::replace(x, Expr::value(Value::Null));
         }
+        *e = Expr::value(Value::Null); // (a call has no left side: what is in it isn't walked on)
     }
 
     /// The set operations of one query's body: a chain of more than `longest` UNIONs of one kind is regrouped as a balanced
@@ -235,14 +236,14 @@ fn left(e: &mut Expr) -> Option<&mut Expr> {
 const CALL: usize = 5;
 
 /// What a level takes of the stack as it is planned and run, in operators: `x + 1` one, a cast or a test two, an operator that is
-/// planned as a call (JSON's) three, a call, a CASE, a list or a subquery `CALL`, a name or a value none.
+/// planned as a call (JSON's, and `*` and `/` of an interval) three, a call, a CASE, a list or a subquery `CALL`, a name or a value none.
 fn weight(e: &mut Expr) -> usize {
     use BinaryOperator as O;
     use Expr as X;
     match &*e {
         // (`j - 'key'` is JSON's; which of the two `a - b` is, its columns say)
         X::BinaryOp { op: O::Minus, right, .. } => if matches!(&**right, X::Value(v) if matches!(v.value, Value::Number(..))) { 1 } else { 3 },
-        X::BinaryOp { op: O::Plus | O::Multiply | O::Divide | O::Modulo | O::StringConcat | O::And | O::Or | O::Xor | O::BitwiseAnd | O::BitwiseOr, .. } => 1,
+        X::BinaryOp { op: O::Plus | O::StringConcat | O::And | O::Or | O::Xor | O::BitwiseAnd | O::BitwiseOr, .. } => 1,
         X::BinaryOp { op: O::Eq | O::NotEq | O::Lt | O::LtEq | O::Gt | O::GtEq | O::Spaceship, .. } => 1,
         X::BinaryOp { .. } => 3,
         X::Identifier(_) | X::CompoundIdentifier(_) | X::Value(_) | X::TypedString(_) | X::Interval(_) | X::Wildcard(_) | X::QualifiedWildcard(..) => 0,
@@ -373,12 +374,14 @@ mod tests {
             // (what is planned as a call takes more of the stack, and a call, which only the front writes so deep, the most)
             assert_eq!(refused(&format!("SELECT j{}", " -> 'a'".repeat(600))), None);
             assert_eq!(refused(&format!("SELECT j{}", " - 'a'".repeat(700))).as_deref(), Some("54001"));
+            assert_eq!(refused(&format!("SELECT i{}", " * 2".repeat(700))).as_deref(), Some("54001"));
             let settled = |n: usize| {
                 let mut calls = (0..n).fold(Expr::value(Value::Null), |x, _| Expr::Extract { field: ast::DateTimeField::Day, syntax: ast::ExtractSyntax::From, expr: Box::new(x) });
                 settle(&mut calls).map_err(|e| e.to_string())
             };
             assert_eq!(settled(DEEPEST.0 / CALL), Ok(()));
-            assert!(settled(DEEPEST.0 / CALL + 1).is_err_and(|e| e.contains("more than 400 calls deep")));
+            assert!(settled(DEEPEST.0 / CALL + 1).is_err_and(|e| e.contains("more than 400 calls deep") && e.contains("in a WITH")));
+            assert!(settled(20_000).is_err_and(|e| e.contains("more than 400 calls deep"))); // (the first said, not what is in it)
             // (one chain at the end of another: the two add up)
             assert_eq!(refused(&format!("SELECT f({}) FROM t", many(1500, |_| "x".into(), " + ")).replace("f(x", &format!("f(({})", many(1500, |_| "y".into(), " + ")))).as_deref(), Some("54001"));
             assert_eq!(refused(&many(3000, |i| format!("SELECT {i}"), " EXCEPT ")).as_deref(), Some("54001"));

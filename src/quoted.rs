@@ -240,6 +240,9 @@ impl ScalarUDFImpl for Beside {
     /// The function itself, now that its arguments are of one type: DataFusion's rules know their own `make_array`.
     fn simplify(&self, args: Vec<Expr>, info: &SimplifyContext) -> Result<ExprSimplifyResult> {
         let args = if self.name() == "coalesce" { in_one(args)? } else { args };
+        if self.name() == "coalesce" && args.split_last().is_some_and(|(_, said_twice)| said_twice.iter().any(Expr::is_volatile)) {
+            return Ok(ExprSimplifyResult::Original(args)); // (`random()` said twice is two numbers: `first_there`)
+        }
         Ok(match self.inner.simplify(args, info)? {
             ExprSimplifyResult::Original(args) => ExprSimplifyResult::Simplified(self.inner.call(args)),
             simplified => simplified,
@@ -247,7 +250,12 @@ impl ScalarUDFImpl for Beside {
     }
     fn conditional_arguments<'a>(&self, args: &'a [Expr]) -> Option<(Vec<&'a Expr>, Vec<&'a Expr>)> { self.inner.conditional_arguments(args) }
     fn short_circuits(&self) -> bool { self.inner.short_circuits() }
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> { self.inner.invoke_with_args(args) }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        match self.name() {
+            "coalesce" => first_there(&args.args, args.number_rows),
+            _ => self.inner.invoke_with_args(args),
+        }
+    }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
         let fields: Vec<FieldRef> = types.iter().map(|t| Arc::new(Field::new("x", t.clone(), true))).collect();
         let made = fields_with_udf(&fields, self.inner.as_ref()).map(|fields| fields.iter().map(|f| f.data_type().clone()).collect());
@@ -262,29 +270,61 @@ impl ScalarUDFImpl for Beside {
     }
 }
 
+/// The first of its values that each row has: a `coalesce` with one that is other each time it is asked (`simplify`).
+fn first_there(args: &[ColumnarValue], rows: usize) -> Result<ColumnarValue> {
+    use datafusion::arrow::compute::{is_not_null, kernels::zip::zip};
+    let (first, more) = args.split_first().expect("`coalesce` has a value"); // (none is refused as it is planned)
+    let mut there = first.to_array(rows)?;
+    for next in more.iter().take_while(|_| rows > 0) {
+        if there.logical_null_count() > 0 {
+            there = zip(&is_not_null(&there)?, &there, &next.to_array(rows)?)?;
+        }
+    }
+    Ok(ColumnarValue::Array(there))
+}
+
+/// How many `coalesce`s may stand in each other with other calls between (`coalesce(abs(coalesce(abs(…), 0)), 0)`): ten take
+/// 3 seconds to plan, and each one more five times that.
+const IN_EACH_OTHER: usize = 10;
+
 /// The arguments of a `coalesce`, those of another that is one of them in its place: `coalesce(coalesce(a, b), c)` as
-/// `coalesce(a, b, c)`. It runs as a CASE that says each value twice (`WHEN a IS NOT NULL THEN a`), so what stood 20 deep in others
-/// was said a million times. One that still grows so, `coalesce(abs(coalesce(abs(…), 0)), 0)`, is refused before it takes the memory.
+/// `coalesce(a, b, c)`. It runs as a CASE that says each value but the last twice (`WHEN a IS NOT NULL THEN a`), so what stood 20
+/// deep in others was said a million times.
 fn in_one(args: Vec<Expr>) -> Result<Vec<Expr>> {
-    let another = |c: &Case| c.expr.is_none() && c.else_expr.is_some() && c.when_then_expr.iter().all(|(when, then)| matches!(&**when, Expr::IsNotNull(x) if x == then));
     let mut each = Vec::with_capacity(args.len());
     for arg in args {
         match arg {
-            Expr::Case(c) if another(&c) => each.extend(c.when_then_expr.into_iter().map(|(_, then)| *then).chain(c.else_expr.map(|e| *e))),
+            Expr::Case(c) if coalesced(&c) => each.extend(c.when_then_expr.into_iter().map(|(_, then)| *then).chain(c.else_expr.map(|e| *e))),
             arg => each.push(arg),
         }
     }
-    let (most, mut n) = (crate::expander::LARGEST, 0);
-    for e in &each {
-        e.apply(|_| {
-            n += 1;
-            Ok(if n > most { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-        })?;
+    let deepest = each.split_last().map_or(Ok(0), |(_, twice)| twice.iter().map(within).try_fold(0, |most, n| n.map(|n| most.max(n))))?;
+    match deepest < IN_EACH_OTHER {
+        true => Ok(each),
+        false => Err(crate::codes::refused("54001", format!("coalesce: more than {IN_EACH_OTHER} stand in each other, and each says its values twice; work the inner ones out in a WITH"))),
     }
-    match n > most {
-        true => Err(crate::codes::refused("54000", format!("coalesce: written out, it is over {most} expressions (it says each value twice, as do those inside it); work the inner ones out in a WITH"))),
-        false => Ok(each),
-    }
+}
+
+/// Whether a CASE is one that a `coalesce` runs as.
+fn coalesced(c: &Case) -> bool { c.expr.is_none() && c.else_expr.is_some() && c.when_then_expr.iter().all(|(when, then)| matches!(&**when, Expr::IsNotNull(x) if x == then)) }
+
+/// How many `coalesce`s stand in each other in `e`, by the values each says twice.
+fn within(e: &Expr) -> Result<usize> {
+    let mut most = 0;
+    e.apply(|x| {
+        let Expr::Case(c) = x else { return Ok(TreeNodeRecursion::Continue) };
+        if !coalesced(c) {
+            return Ok(TreeNodeRecursion::Continue);
+        }
+        for (_, then) in &c.when_then_expr {
+            most = most.max(1 + within(then)?); // (said in its WHEN too: walked once)
+        }
+        for last in &c.else_expr {
+            most = most.max(within(last)?);
+        }
+        Ok(TreeNodeRecursion::Jump)
+    })?;
+    Ok(most)
 }
 
 #[cfg(test)]
