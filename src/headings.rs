@@ -410,6 +410,9 @@ pub(crate) fn by_door(query: &Query) -> bool {
     crate::pg_catalog::speaks() && any
 }
 
+/// What the item `e` of a list is called where nothing names it: a column's name, else its text, or what a Postgres client expects of it.
+pub(crate) fn name(e: &Expr) -> String { column(e).unwrap_or_else(|| name_of(e, crate::text::print(e))) }
+
 /// The name of an expression `e` whose text is `text`: that, or what a Postgres client expects of it (`sum`, `?column?`).
 fn name_of(e: &Expr, text: String) -> String {
     #[cfg(feature = "lake")]
