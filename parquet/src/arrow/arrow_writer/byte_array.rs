@@ -30,7 +30,6 @@ use crate::geospatial::accumulator::{GeoStatsAccumulator, try_new_geo_stats_accu
 use crate::geospatial::statistics::GeospatialStatistics;
 use crate::schema::types::ColumnDescPtr;
 use crate::util::bit_util::num_required_bits;
-use crate::util::interner::Storage;
 use crate::util::seen::{Seen, Words, first_bytes, same, whole};
 use arrow_array::types::ByteArrayType;
 use arrow_array::{
@@ -300,48 +299,42 @@ impl FallbackEncoder {
     }
 }
 
-/// [`Storage`] for the [`Interner`] used by [`DictEncoder`]
+/// The texts of a dictionary under way.
 #[derive(Debug, Default)]
-struct ByteArrayStorage {
-    /// Encoded dictionary data
+struct Texts {
+    /// The dictionary's page: each text's length and bytes.
     page: Vec<u8>,
-
-    values: Vec<std::ops::Range<usize>>,
+    /// Where each text begins in it.
+    starts: Vec<usize>,
+    /// Each text's word (`Words`), which has its length too.
+    words: Vec<[u64; 2]>,
 }
 
-impl Storage for ByteArrayStorage {
-    type Key = u64;
-    type Value = [u8];
-
-    fn get(&self, idx: Self::Key) -> &Self::Value {
-        &self.page[self.values[idx as usize].clone()]
+impl Texts {
+    #[inline]
+    fn get(&self, place: usize) -> &[u8] {
+        let start = self.starts[place];
+        &self.page[start..start + self.words[place][0] as u32 as usize]
     }
 
-    fn push(&mut self, value: &Self::Value) -> Self::Key {
-        let key = self.values.len();
-
+    fn push(&mut self, value: &[u8], word: [u64; 2]) {
         self.page.reserve(4 + value.len());
         self.page.extend_from_slice((value.len() as u32).as_bytes());
-
-        let start = self.page.len();
+        self.starts.push(self.page.len());
         self.page.extend_from_slice(value);
-        self.values.push(start..self.page.len());
-
-        key as u64
+        self.words.push(word);
     }
 
-    #[allow(dead_code)] // not used in parquet_derive, so is dead there
-    fn estimated_memory_size(&self) -> usize {
-        self.page.capacity() * std::mem::size_of::<u8>()
-            + self.values.capacity() * std::mem::size_of::<std::ops::Range<usize>>()
+    fn bytes(&self) -> usize {
+        self.page.capacity() + self.starts.capacity() * std::mem::size_of::<usize>() + self.words.capacity() * std::mem::size_of::<[u64; 2]>()
     }
 }
 
 /// A dictionary encoder for byte array data
 #[derive(Debug, Default)]
 struct DictEncoder {
-    storage: ByteArrayStorage,
-    seen: Seen<[u64; 2]>,
+    texts: Texts,
+    seen: Seen,
     words: Words,
     indices: Vec<u64>,
     variable_length_bytes: i64,
@@ -368,11 +361,11 @@ impl DictEncoder {
 
     #[inline]
     fn put<V: AsRef<[u8]>>(&mut self, word: [u64; 2], value: impl Fn() -> V) {
-        let found = self.seen.find(word, |place| whole(word) || same(self.storage.get(place as u64), value().as_ref()));
-        let place = found.unwrap_or_else(|slot| {
-            let place = self.storage.push(value().as_ref()) as u32;
-            self.seen.add(slot, word, place);
-            place
+        let texts = &self.texts;
+        let is = |place| texts.words[place as usize] == word && (whole(word) || same(texts.get(place as usize), value().as_ref()));
+        let place = self.seen.find(word, is).unwrap_or_else(|slot| {
+            self.texts.push(value().as_ref(), word);
+            self.seen.add(slot, word, |place| self.texts.words[place as usize])
         });
         self.indices.push(place as u64);
         self.variable_length_bytes += word[0] as u32 as i64;
@@ -381,11 +374,11 @@ impl DictEncoder {
     /// The least and the greatest value of the page under way: of its places in the dictionary, each looked at once where the
     /// dictionary isn't many times the page.
     fn range(&self) -> Option<(ByteArray, ByteArray)> {
-        let of = |place: u64| self.storage.get(place);
-        let (min, max) = if self.indices.len() < self.storage.values.len() / 8 {
+        let of = |place: u64| self.texts.get(place as usize);
+        let (min, max) = if self.indices.len() < self.texts.words.len() / 8 {
             least_and_most(self.indices.iter().map(|i| of(*i)))
         } else {
-            let mut used = vec![false; self.storage.values.len()];
+            let mut used = vec![false; self.texts.words.len()];
             self.indices.iter().for_each(|i| used[*i as usize] = true);
             least_and_most(used.iter().enumerate().filter(|(_, used)| **used).map(|(place, _)| of(place as u64)))
         }?;
@@ -393,12 +386,12 @@ impl DictEncoder {
     }
 
     fn bit_width(&self) -> u8 {
-        let length = self.storage.values.len();
+        let length = self.texts.words.len();
         num_required_bits(length.saturating_sub(1) as u64)
     }
 
     fn estimated_memory_size(&self) -> usize {
-        self.storage.estimated_memory_size() + self.seen.bytes() + self.indices.capacity() * std::mem::size_of::<u64>()
+        self.texts.bytes() + self.seen.bytes() + self.indices.capacity() * std::mem::size_of::<u64>()
     }
 
     fn estimated_data_page_size(&self) -> usize {
@@ -407,13 +400,13 @@ impl DictEncoder {
     }
 
     fn estimated_dict_page_size(&self) -> usize {
-        self.storage.page.len()
+        self.texts.page.len()
     }
 
     fn flush_dict_page(self) -> DictionaryPage {
         DictionaryPage {
-            num_values: self.storage.values.len(),
-            buf: self.storage.page.into(),
+            num_values: self.texts.words.len(),
+            buf: self.texts.page.into(),
             is_sorted: false,
         }
     }
