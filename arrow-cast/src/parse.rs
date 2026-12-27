@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-160.
 
 //! [`Parser`] implementations for converting strings to Arrow types
 //!
@@ -555,12 +556,25 @@ impl Parser for TimestampSecondType {
     }
 }
 
+/// (Changed for Pondra) A time's nanoseconds since midnight, its digits alone read as Postgres reads them: `093000` is `09:30:00`, and
+/// `0930` too. Such a text was a count of the type's units, 93 milliseconds.
+fn time_of_day(string: &str) -> Option<i64> {
+    let (digits, part) = string.split_at(string.find('.').unwrap_or(string.len()));
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return string_to_time_nanoseconds(string).ok();
+    }
+    let time = match digits.len() {
+        4 if part.is_empty() => format!("{}:{}", &digits[..2], &digits[2..]),
+        6 => format!("{}:{}:{}{part}", &digits[..2], &digits[2..4], &digits[4..]),
+        _ => return None,
+    };
+    string_to_time_nanoseconds(&time).ok()
+}
+
 impl Parser for Time64NanosecondType {
     // Will truncate any fractions of a nanosecond
     fn parse(string: &str) -> Option<Self::Native> {
-        string_to_time_nanoseconds(string)
-            .ok()
-            .or_else(|| string.parse::<Self::Native>().ok())
+        time_of_day(string)
     }
 
     fn parse_formatted(string: &str, format: &str) -> Option<Self::Native> {
@@ -572,10 +586,8 @@ impl Parser for Time64NanosecondType {
 impl Parser for Time64MicrosecondType {
     // Will truncate any fractions of a microsecond
     fn parse(string: &str) -> Option<Self::Native> {
-        string_to_time_nanoseconds(string)
-            .ok()
+        time_of_day(string)
             .map(|nanos| nanos / 1_000)
-            .or_else(|| string.parse::<Self::Native>().ok())
     }
 
     fn parse_formatted(string: &str, format: &str) -> Option<Self::Native> {
@@ -587,10 +599,8 @@ impl Parser for Time64MicrosecondType {
 impl Parser for Time32MillisecondType {
     // Will truncate any fractions of a millisecond
     fn parse(string: &str) -> Option<Self::Native> {
-        string_to_time_nanoseconds(string)
-            .ok()
+        time_of_day(string)
             .map(|nanos| (nanos / 1_000_000) as i32)
-            .or_else(|| string.parse::<Self::Native>().ok())
     }
 
     fn parse_formatted(string: &str, format: &str) -> Option<Self::Native> {
@@ -602,10 +612,8 @@ impl Parser for Time32MillisecondType {
 impl Parser for Time32SecondType {
     // Will truncate any fractions of a second
     fn parse(string: &str) -> Option<Self::Native> {
-        string_to_time_nanoseconds(string)
-            .ok()
+        time_of_day(string)
             .map(|nanos| (nanos / 1_000_000_000) as i32)
-            .or_else(|| string.parse::<Self::Native>().ok())
     }
 
     fn parse_formatted(string: &str, format: &str) -> Option<Self::Native> {
@@ -1560,6 +1568,15 @@ mod tests {
     use super::*;
     use arrow_array::temporal_conversions::date32_to_datetime;
     use arrow_buffer::i256;
+
+    /// (Pondra's) Digits alone are a time as Postgres reads them, and no count.
+    #[test]
+    fn a_time_of_digits_is_one_as_written() {
+        for (text, second) in [("093000", Some(34_200)), ("0930", Some(34_200)), ("093000.5", Some(34_200)), ("235959", Some(86_399)), ("9:30 PM", Some(77_400)), ("930", None), ("1", None), ("34200000000", None), ("", None), ("250000", None)] {
+            assert_eq!(Time32SecondType::parse(text), second, "{text}");
+            assert_eq!(Time64MicrosecondType::parse(text).map(|us| us / 1_000_000), second.map(i64::from), "{text}");
+        }
+    }
 
     #[test]
     fn test_parse_nanos() {
