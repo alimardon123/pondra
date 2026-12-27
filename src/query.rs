@@ -2514,7 +2514,7 @@ async fn send_rest(out: Vec<RecordBatch>, mut stream: datafusion::physical_plan:
             Ok(vec![])
         }
         Err(e) => {
-            tell(&tx, &why, crate::codes::coded(crate::codes::of(&e), format!("{e:#}")));
+            tell(&tx, &why, crate::codes::coded(crate::codes::of(&e), crate::codes::words(&e))); // (as it would be refused before its first rows)
             Err(e)
         }
     }
@@ -3766,13 +3766,13 @@ pub async fn frugally<T, F: std::future::Future<Output = Result<T>>>(node: &crat
 
 /// `df` run, for a writer that takes its plan's parts side by side in one task: a stream for each, in its part's order, worked out in
 /// a task of its own, on the queries' runtime, as a SELECT's parts are. Polled where they are taken, all of them were worked out on
-/// one core. A stream let go ends its task, and one no part of which is asked for is a batch or two ahead, no more. On a page, or on
+/// one core. A stream let go ends its task, and one no part of which is asked for is a few batches ahead, no more. On a page, or on
 /// a runtime of one thread, they are polled where they are taken.
 pub async fn plan_parts(df: DataFrame) -> Result<Vec<datafusion::execution::SendableRecordBatchStream>> {
     let parts = df.execute_stream_partitioned().await?;
     Ok(match parts.len() {
         0 | 1 => parts,
-        _ => crate::spawns::starts_on_queries(|| parts.into_iter().map(|part| datafusion::physical_plan::common::spawn_buffered(part, 1)).collect()),
+        _ => crate::spawns::starts_on_queries(|| parts.into_iter().map(|part| datafusion::physical_plan::common::spawn_buffered(part, 2)).collect()),
     })
 }
 

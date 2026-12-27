@@ -1,0 +1,39 @@
+# A JSON field that is an object in one row and a list or a number in another is text: an object or a list is its JSON text there. The
+# same in a table's columns of text and of JSON, by any way in.
+put kinds.json from tests/fixtures/json/kinds.json
+
+query ITTT
+SELECT id, doc, n, "in".x FROM 'kinds.json' ORDER BY id
+----
+1 {"plan": "pro", "tags": ["a", "b\n"]} 1 1
+2 [1, 2.50, null] [1, 2] {"y": "z"}
+3 text NULL NULL
+4 7 {} NULL
+
+query IT
+SELECT id, doc ->> 'plan' FROM 'kinds.json' WHERE id < 3 ORDER BY id
+----
+1 pro
+2 NULL
+
+statement ok
+CREATE TABLE kinds (id BIGINT, doc VARCHAR, n JSON, "in" JSONB)
+
+statement ok
+COPY INTO kinds FROM 'kinds.json'
+
+query ITTT
+SELECT id, doc, n, "in" FROM kinds ORDER BY id
+----
+1 {"plan": "pro", "tags": ["a", "b\n"]} 1 {"x": 1}
+2 [1, 2.50, null] [1, 2] {"x": {"y": "z"}}
+3 text NULL {"x": null}
+4 7 {} NULL
+
+query T
+SELECT n -> 0 FROM kinds WHERE id = 2
+----
+1
+
+statement ok
+DROP TABLE kinds

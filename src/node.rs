@@ -2685,6 +2685,37 @@ mod tests {
         .await;
     }
 
+    /// COPY INTO reads a time, a boolean or a number past the rows a CSV's types are guessed from as it reads one among them: a zone is dropped where
+    /// the column has none, and a way only INSERT's cast reads is read by it. One that no cast reads is refused at its own line.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_value_late_in_a_file_is_loaded_as_an_early_one() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let outside = std::env::temp_dir().join(format!("pondra-late-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&outside).unwrap();
+            let as_guessed = "2024-03-01 10:00:00,2024-03-01T10:00:00Z,true,7,1.25\n".repeat(1_200);
+            let odd = ["2024-03-01 10:00:00+02,2024-03-01 10:00:00+02,t,0x1F,1_000.5\n", "2024-03-01 10:00:00 PM,2024-03-01 10:00,no,1_000,1.256\n"];
+            let mut kept = vec![];
+            for (name, rows) in [("early", odd.concat() + &as_guessed), ("late", as_guessed.clone() + &odd.concat())] {
+                let at = outside.join(format!("{name}.csv")).display().to_string();
+                std::fs::write(&at, format!("ts,tz,b,n,d\n{rows}")).unwrap();
+                run_sql(&app, &node, &format!("CREATE TABLE {name} (ts TIMESTAMP, tz TIMESTAMPTZ, b BOOLEAN, n INT, d DECIMAL(9,2))")).await.unwrap();
+                crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO {name} FROM '{at}'"))).await.unwrap_or_else(|e| panic!("{name}: {e:#}"));
+                kept.push(run_sql(&app, &node, &format!("SELECT ts::VARCHAR AS ts, tz::VARCHAR AS tz, b, n, d, count(*) AS rows FROM {name} GROUP BY ALL ORDER BY ALL")).await.unwrap());
+            }
+            assert_eq!(kept[0], kept[1]);
+            assert_eq!(kept[1], "2024-03-01 10:00:00 2024-03-01 08:00:00+00 true 31 1000.50 1\n2024-03-01 10:00:00 2024-03-01 10:00:00+00 true 7 1.25 1200\n2024-03-01 22:00:00 2024-03-01 10:00:00+00 false 1000 1.26 1");
+            let at = outside.join("wrong.csv").display().to_string();
+            std::fs::write(&at, format!("ts,tz,b,n,d\n{as_guessed}2024-03-01 10:00:00,2024-03-01T10:00:00Z,maybe,7,1\n")).unwrap();
+            let refused = crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO late FROM '{at}'"))).await.expect_err("no boolean");
+            assert!(format!("{refused:#}").contains("\"maybe\"") && format!("{refused:#}").contains("line 1202"), "{refused:#}");
+            std::fs::remove_dir_all(&outside).ok();
+            marks.abort();
+        }
+        .await;
+    }
+
     /// An answer whose plan calls a function that moves (`engine::moves`) is never remembered, however its text spells it:
     /// `statement_timestamp()` and `transaction_timestamp()` (planned as `now()`), `pg_sleep` (it waits each time), `random()`;
     /// one whose plan calls only immutable functions is (12-20 audit M2).
@@ -4174,6 +4205,10 @@ mod tests {
             assert!(shown_names.contains(&"tm".to_string()) && !shown_names.contains(&"noop".to_string()), "the lake's table macro, not its procedure");
             let one = shown_by("SHOW FUNCTIONS LIKE 'twi%'").await;
             assert_eq!(one.into_iter().collect::<Vec<_>>(), vec![vec!["twice", "bigint", "[x]", "[bigint]", "SCALAR", "", ""].into_iter().map(String::from).collect::<Vec<_>>()]);
+            // (a built-in says what `pondra.functions` says of it, not DataFusion's text)
+            let left = &crate::function_texts::TEXTS["left"];
+            let lefts = shown_by("SHOW FUNCTIONS LIKE 'left'").await;
+            assert!(!lefts.is_empty() && lefts.iter().all(|r| r[5] == left.about && Some(r[6].as_str()) == left.example), "{lefts:?}");
             // (the built-ins are kept for the lake (`pg_catalog::Listed`), its own functions read fresh: one made since is listed once)
             let sql = "CREATE FUNCTION thrice(x BIGINT) RETURNS BIGINT RETURN x * 3";
             let text = crate::routines::expand_front(&app.lake, sql, scope).await.unwrap().text;
@@ -10229,8 +10264,12 @@ mod tests {
             ] {
                 run_sql(&app, &node, sql).await.unwrap();
             }
+            const NESTED: &str = "SELECT [1, NULL, 3] AS l, ['a', 'b, c', ''] AS t, {'x': 1, 'y': 'z'} AS s, MAP {'a': 1} AS m, [b] AS b, [iv] AS i, [ip] AS ip, NULL::INT[] AS n FROM c WHERE k = 1";
+            const NESTED_CSV: &str = "l,t,s,m,b,i,ip,n\n\"[1, NULL, 3]\",\"[a, 'b, c', '']\",\"{'x': 1, 'y': z}\",{a=1},['\\\\x00ff'],['1 mon 2 days 00:00:03'],[10.0.0.1],\n";
+            const FAR: &str = "SELECT '294276-12-31'::DATE AS d, ['294276-12-31'::DATE, '2024-01-02'::DATE] AS l, '12000-02-03'::DATE AS y, '0044-03-15 BC'::DATE AS b, '294000-01-01'::DATE::TIMESTAMP AS t \
+                               UNION ALL SELECT '2024-01-02', NULL, NULL, NULL, '2024-01-02 03:04:05.6' ORDER BY d DESC";
             // (the file's query, its name and its options, and the file's bytes)
-            let copies: [(&str, &str, &str, &str); 7] = [
+            let copies: [(&str, &str, &str, &str); 11] = [
                 ("SELECT k, s, b, ip FROM c ORDER BY k", "a.csv", "", "k,s,b,ip\n1,\"a,b\",\\x00ff,10.0.0.1\n2,\"\",\\x,::3\n3,,,\n"),
                 ("SELECT k, s, b, ip, d FROM c ORDER BY k", "a.json", "", "{\"k\":1,\"s\":\"a,b\",\"b\":\"\\\\x00ff\",\"ip\":\"10.0.0.1\",\"d\":\"NaN\"}\n{\"k\":2,\"s\":\"\",\"b\":\"\\\\x\",\"ip\":\"::3\",\"d\":\"-Infinity\"}\n{\"k\":3,\"d\":1.5}\n"),
                 ("SELECT MAP {1: 'x', 2: NULL} AS m", "m.json", "", "{\"m\":{\"1\":\"x\",\"2\":null}}\n"),
@@ -10238,6 +10277,12 @@ mod tests {
                 ("SELECT k, s FROM c WHERE k = 9", "n.csv", "", "k,s\n"),
                 ("SELECT s FROM c WHERE k = 3", "o.csv", "", "s\n\"\"\n"),
                 ("SELECT k, b, ip FROM c WHERE k = 1", "q.csv", "(QUOTE_STYLE 'Always')", "\"k\",\"b\",\"ip\"\n\"1\",\"\\x00ff\",\"10.0.0.1\"\n"),
+                // (a list, a struct and a map in a CSV are the text a cast makes of them)
+                (NESTED, "l.csv", "", NESTED_CSV),
+                (NESTED, "l2.csv", "(QUOTE_STYLE 'Necessary')", NESTED_CSV),
+                // (a day or a time outside the years 1 to 9999 is SQL's text of it, in a list too, never Arrow's error's words; one beside it is as ever)
+                (FAR, "f.csv", "", "d,l,y,b,t\n294276-12-31,\"[294276-12-31, 2024-01-02]\",12000-02-03,0044-03-15 BC,294000-01-01T00:00:00\n2024-01-02,,,,2024-01-02T03:04:05.600\n"),
+                (FAR, "f.json", "", "{\"d\":\"294276-12-31\",\"l\":[\"294276-12-31\",\"2024-01-02\"],\"y\":\"12000-02-03\",\"b\":\"0044-03-15 BC\",\"t\":\"294000-01-01T00:00:00\"}\n{\"d\":\"2024-01-02\",\"t\":\"2024-01-02T03:04:05.600\"}\n"),
             ];
             for (query, file, options, bytes) in copies {
                 let sql = format!("COPY ({query}) TO '{at}/{file}' {options}");
@@ -10252,15 +10297,22 @@ mod tests {
             let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
             let csv = answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat();
             assert_eq!(csv, std::fs::read(format!("{at}/a.csv")).unwrap(), "the CSV answer and a.csv");
+            // (a text table shows a list as a cast writes it: a NULL and an empty text told apart from nothing)
+            let req = crate::routines::Request { sql: "SELECT ['a', NULL, ''] AS l, {'x': 1, 'y': NULL} AS s".into(), ..Default::default() };
+            let who = crate::routines::Who::signed(node.clone(), node.role, false);
+            let takes = crate::answer::Takes::Format { format: Some("table"), rows: None };
+            let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
+            let table = String::from_utf8(answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat()).unwrap();
+            assert!(table.contains("| [a, NULL, ''] | {'x': 1, 'y': NULL} |"), "{table}");
             // (an INTERVAL and an INET are Parquet's text, and read back as their types; the parquet answer's bytes read back too)
             crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, ip, iv FROM c ORDER BY k) TO '{at}/a.parquet'"))).await.unwrap();
             assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT k, ip, iv FROM read_parquet('{at}/a.parquet') WHERE k = 1"))).await.unwrap(), "1 10.0.0.1 1 mon 2 days 00:00:03");
-            let req = crate::routines::Request { sql: "SELECT ip FROM c WHERE k = 1".into(), ..Default::default() };
+            let req = crate::routines::Request { sql: "SELECT ip, '294276-12-31'::DATE AS d FROM c WHERE k = 1".into(), ..Default::default() };
             let who = crate::routines::Who::signed(node.clone(), node.role, false);
             let takes = crate::answer::Takes::Format { format: Some("parquet"), rows: None };
             let answer = crate::statement::run(&app, req, crate::statement::How::NONE, who, takes).await.unwrap().expect("an answer");
             std::fs::write(format!("{at}/b.parquet"), answer.encoded().try_collect::<Vec<bytes::Bytes>>().await.unwrap().concat()).unwrap();
-            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT ip FROM read_parquet('{at}/b.parquet')"))).await.unwrap(), "10.0.0.1");
+            assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT ip, d = '294276-12-31'::DATE, arrow_typeof(d) FROM read_parquet('{at}/b.parquet')"))).await.unwrap(), "10.0.0.1 true Date32");
             // (a name ending .tsv is written with tabs, unless the statement names another delimiter or a format; the bare name reads tabs)
             crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, s FROM c WHERE k = 1) TO '{at}/t.tsv'"))).await.unwrap();
             crate::ext::scope(true, run_sql(&app, &node, &format!("COPY (SELECT k, s FROM c WHERE k = 1) TO '{at}/u.csv' (DELIMITER E'\\t')"))).await.unwrap();
@@ -10282,6 +10334,12 @@ mod tests {
                 crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO {table} FROM '{at}/back.{f}'"))).await.unwrap();
                 assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM {table} x JOIN c ON x.k = c.k WHERE x.b = c.b AND x.ip = c.ip")).await.unwrap(), "2", "{f}");
             }
+            // (and a CSV's lists read back as the lists, a far day as the day)
+            run_sql(&app, &node, "CREATE TABLE back_lists (l INT[], t TEXT[], d DATE)").await.unwrap();
+            let rows = "SELECT [1, NULL, 3]::INT[] AS l, ['a', 'b, c', '', NULL] AS t, '294276-12-31'::DATE AS d";
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY ({rows}) TO '{at}/lists.csv'"))).await.unwrap();
+            crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO back_lists FROM '{at}/lists.csv'"))).await.unwrap();
+            assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM back_lists b JOIN ({rows}) r ON b.l = r.l AND b.t = r.t AND b.d = r.d")).await.unwrap(), "1");
             assert_eq!(crate::ext::scope(true, run_sql(&app, &node, &format!("SELECT d FROM read_json('{at}/a.json', columns => {{'k': 'INT', 'd': 'DOUBLE'}}) ORDER BY k"))).await.unwrap(), "NaN\n-inf\n1.5");
             std::fs::remove_dir_all(&at).ok();
             marks.abort();
@@ -17600,15 +17658,17 @@ mod tests {
             // they are let go of, so the next reads the table's files from the store, the path this is about)
             let cold = || cold(&app);
             let read = regex::Regex::new(r"files_ranges_pruned_statistics=(\d+) total → (\d+) matched").unwrap();
-            for (order, top) in [("DESC", [59999, 59998, 59997]), ("ASC", [0, 1, 2])] {
-                let sql = format!("SELECT at FROM t WHERE v >= 0 ORDER BY at {order} LIMIT 3");
+            // (few rows, a thousand, and more than the best are picked out of after each batch: the bound is told as soon as there are so many)
+            for (order, rows) in [("DESC", 3), ("ASC", 3), ("DESC", 1000), ("ASC", 1000), ("DESC", 5000), ("ASC", 5000)] {
+                let top: Vec<i64> = if order == "ASC" { (0..rows).collect() } else { (60000 - rows..60000).rev().collect() };
+                let sql = format!("SELECT at FROM t WHERE v >= 0 ORDER BY at {order} LIMIT {rows}");
                 cold().await;
                 let b = run(sql.clone()).await;
-                assert_eq!(b.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<_>>(), top, "{order}");
+                assert_eq!(b.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<_>>(), top, "{order} LIMIT {rows}");
                 cold().await;
                 let told = datafusion::arrow::util::pretty::pretty_format_batches(&run(format!("EXPLAIN ANALYZE {sql}")).await).unwrap().to_string();
                 let opened = read.captures(&told).map(|c| (c[1].parse::<usize>().unwrap(), c[2].parse::<usize>().unwrap()));
-                assert!(opened.is_some_and(|(all, read)| all == 6 && read <= 2), "{order}: the first file sets the bound, the others are pruned as they open: {told}");
+                assert!(opened.is_some_and(|(all, read)| all == 6 && read <= 2), "{order} LIMIT {rows}: the first file sets the bound, the others are pruned as they open: {told}");
             }
             // The top-N takes a few rows of its newest batch, handed up from its last (`from_last`), from files or from memory: not
             // each of 8,192 in the last one's place.
@@ -18076,6 +18136,72 @@ mod tests {
             let told = crate::ext::scope(true, run_sql(&app, &node, &format!("EXPLAIN ANALYZE {sql}"))).await.unwrap();
             std::fs::remove_file(at).ok();
             assert!(read.captures_iter(&told).all(|c| c[1].parse::<f64>().unwrap() * if c.get(2).is_some() { 1e3 } else { 1.0 } < 60_000.0), "{told}");
+        }
+        .await
+    }
+
+    /// Found by making every query of the forms' records a view (12-26): one whose HAVING, answers or ORDER BY ask a subquery was kept from
+    /// each change, and no read could finish it; and a sum, an average or a variance that met a NaN or an infinity stayed one when that row was
+    /// changed or deleted, in the view and in one that follows it. One that met a value beside which the others round away lost them with it.
+    /// And one whose GROUP BY names a key twice was kept a row a write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn views_beside_a_subquery_or_a_nan_answer_as_their_queries() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE t (g INT, x INT, y DOUBLE, z DOUBLE NOT NULL DEFAULT 0.75)").await;
+            run("CREATE TABLE lim (least INT)").await;
+            run("INSERT INTO lim VALUES (3)").await;
+            run("INSERT INTO t VALUES (1, 1, 1), (1, 5, 2.5), (2, 3, 'NaN'), (2, 7, 4), (3, NULL, 'inf'), (3, 2, 8), (4, 2, NULL)").await;
+            let views = [
+                ("having", "SELECT g, max(x) AS m FROM t GROUP BY g HAVING max(x) > (SELECT min(least) FROM lim)"),
+                ("among", "SELECT g, count(*) AS n FROM t GROUP BY g HAVING max(x) IN (SELECT x FROM t WHERE g = 2) OR EXISTS (SELECT 1 FROM lim WHERE least > 100)"),
+                ("beside", "SELECT g, sum(x) + (SELECT max(least) FROM lim) AS s FROM t GROUP BY g"),
+                ("floats", "SELECT g, count(*) AS n, sum(y) AS s, avg(y) AS a, stddev(y) AS d FROM t GROUP BY g"),
+                ("grown", "SELECT count(*) AS n, sum(s) AS s FROM floats"),
+                ("shown", "SELECT g, s * 2 AS twice FROM floats"),
+                ("mean", "SELECT g, count(*) AS n, avg(y) AS a FROM t GROUP BY g"),
+                ("spread", "SELECT g, count(*) AS n, var_pop(y) AS d FROM t GROUP BY g"),
+                ("total", "SELECT g, count(*) AS n, sum(z) AS s FROM t GROUP BY g"),
+            ];
+            for (name, query) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
+                filled(&app, name).await;
+            }
+            let queries = |name: &str, query: &str| match name {
+                "grown" | "shown" => query.replace("floats", &format!("({})", views[3].1)),
+                _ => query.to_string(),
+            };
+            for write in [
+                "UPDATE t SET y = 1 WHERE g = 2 AND x = 3",
+                "DELETE FROM t WHERE g = 3 AND x IS NULL",
+                "INSERT INTO t VALUES (4, 9, '-inf'), (4, 9, 'inf'), (5, 7, 'NaN')",
+                "UPDATE lim SET least = 6",
+                "DELETE FROM t WHERE g = 4 AND x = 9",
+                "INSERT INTO lim VALUES (200)",
+                "DELETE FROM t WHERE g = 5",
+                "INSERT INTO t VALUES (1, 9, 1e16, 1e16), (1, 9, 1e40, 1e40)",
+                "DELETE FROM t WHERE x = 9 AND y = 1e40",
+                "INSERT INTO t VALUES (2, 9, 1e200, 1), (2, 9, 3, 2)",
+                "DELETE FROM t WHERE x = 9",
+                "UPDATE t SET y = y + 1, x = x + 1",
+            ] {
+                run(write).await;
+                for (name, query) in views {
+                    let want = run(&format!("SELECT * FROM ({}) q ORDER BY ALL", queries(name, query))).await;
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    loop {
+                        app.run_tasks().await;
+                        let got = run(&format!("SELECT * FROM {name} ORDER BY ALL")).await;
+                        if got == want {
+                            break;
+                        }
+                        assert!(std::time::Instant::now() < until, "{name} after {write}: {got:?}, not {want:?}");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                }
+            }
         }
         .await
     }
@@ -21879,7 +22005,7 @@ mod tests {
                 node_write(&app, &node, &format!("INSERT INTO {t} VALUES (1, 1)"), None).await.unwrap();
                 in_session(&app, &s, "BEGIN").await.unwrap();
                 in_session(&app, &s, &format!("INSERT INTO {t} VALUES (2, 2)")).await.unwrap();
-                in_session(&app, &s, &format!("ALTER TABLE {t} {adds}")).await.unwrap();
+                in_session(&app, &s, &format!("ALTER TABLE {t} {}", adds.replace("once", &format!("once{r}")))).await.unwrap(); // (one name a schema: 42P07)
                 let breaking = format!("INSERT INTO {t} VALUES (3, {breaks})");
                 let (commit, bad) = tokio::join!(in_session(&app, &s, "COMMIT"), node_write(&app, &node, &breaking, None));
                 assert!(!(commit.is_ok() && bad.is_ok()), "round {r}, {adds}: a COMMIT that went in and a row that breaks its rule");
@@ -25182,6 +25308,45 @@ mod tests {
             }
             assert_eq!(checks().await, 0);
             run_sql(&app, &node, "INSERT INTO t VALUES (-1), (1)").await.unwrap();
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A query that fails after its first rows were sent says why, whatever its format: in its body's last line for a client that looks
+    /// there, in its trailers for one that takes them, and before its body is cut for one that asks for nothing.
+    #[cfg(feature = "doors")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_query_that_fails_late_says_why() {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+        async {
+            let (app, marks) = lake_app().await;
+            for format in ["json", "csv", "arrow"] {
+                for (header, asks) in [("x-pondra-late-error", "in-body"), ("te", "trailers"), ("accept", "*/*")] {
+                    let ask = |sql: &str| super::run::request("POST", &format!("/sql?format={format}"), &[(header.into(), asks.into())], sql.into(), None).unwrap();
+                    let answer = crate::server::router(app.clone()).oneshot(ask("SELECT 10 / (990000 - i) AS q FROM generate_series(1, 1000000) g(i)")).await.unwrap();
+                    assert_eq!(answer.status(), 200, "its first rows came");
+                    assert_eq!(answer.headers().contains_key("x-pondra-late-error"), asks == "in-body", "a client is told to look only where it asked");
+                    let (mut body, mut bytes, mut trailers, mut cut) = (answer.into_body(), vec![], None, false);
+                    while let (false, Some(frame)) = (cut, body.frame().await) {
+                        match frame.map(|f| f.into_data()) {
+                            Ok(Ok(data)) => bytes.extend_from_slice(&data),
+                            Ok(Err(last)) => trailers = last.into_trailers().ok(),
+                            Err(_) => cut = true,
+                        }
+                    }
+                    let line = bytes.strip_suffix(b"\n").and_then(|b| b.rsplit(|b| *b == b'\n').next()).and_then(|l| l.strip_prefix(b"x-pondra-error: "));
+                    let said = line.map(|l| serde_json::from_slice::<serde_json::Value>(l).unwrap());
+                    let want = serde_json::json!({"status": 400, "sqlstate": "22012", "error": "Divide by zero error"});
+                    match asks {
+                        "trailers" => assert_eq!((trailers.unwrap()["x-pondra-sqlstate"].to_str().unwrap(), said, cut), ("22012", None, false), "{format}"),
+                        _ => assert_eq!((said, cut), (Some(want), asks == "*/*"), "{format} {header}"),
+                    }
+                    let whole = crate::server::router(app.clone()).oneshot(ask("SELECT i FROM generate_series(1, 300000) g(i)")).await.unwrap().into_body().collect().await.unwrap().to_bytes();
+                    assert!(!whole.ends_with(b"}\n"), "{format}: a whole answer");
+                }
+            }
             marks.abort();
         }
         .await
@@ -29484,8 +29649,7 @@ mod tests {
         client.ask("BEGIN").await;
         for sql in ["CREATE TEMP TABLE d (a INT) ON COMMIT DROP", "CREATE TEMP TABLE e ON COMMIT DELETE ROWS AS SELECT 1 AS a", "CREATE TEMP TABLE p (a INT) ON COMMIT PRESERVE ROWS", "INSERT INTO d VALUES (1)", "INSERT INTO p VALUES (1)"] {
             let out = client.ask(sql).await;
-            let kept = sql.contains("ON COMMIT") && !sql.contains("ON COMMIT DROP"); // (its table outlives a ROLLBACK, and it says so)
-            assert!(out[0].starts_with(if kept { "N 00000 CREATE TEMP TABLE ran at once" } else { "C " }), "{sql}: {out:?}");
+            assert!(out[0].starts_with("C "), "{sql}: {out:?}"); // (a ROLLBACK would undo each, so none has a notice)
         }
         let counts = "SELECT (SELECT count(*) FROM d) AS d, (SELECT count(*) FROM e) AS e, (SELECT count(*) FROM p) AS p";
         assert_eq!(client.value(counts).await, "1|1|1", "until it ends");

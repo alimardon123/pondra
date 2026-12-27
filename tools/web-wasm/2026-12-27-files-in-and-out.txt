@@ -1,0 +1,4 @@
++303_000
+A page reads and writes files with the readers and writers that a node has since ADR-157, 158, 160, 161 and 168: CSV, JSON and
+Parquet with half the processor time, long sorted lists, compressed files read as they are unpacked. 302,673 bytes over main's
+module on CI on 12-27, most of it one copy of a value's reading loop for each type.
