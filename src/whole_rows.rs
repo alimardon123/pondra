@@ -95,8 +95,8 @@ fn word(t: &[Solid], i: usize) -> Option<K> {
 }
 
 /// Is the star of tokens `first` to `last`, which are `t.*` or that in brackets, a value: compared or cast, an argument of a call, an
-/// item of a list in brackets, a key to sort or partition by? Else it is an item of a SELECT's or a RETURNING's list, or none that a
-/// row may be (`GROUP BY t.*`, `count(t.*)`, `COLUMNS(t.*)`; `row(t.*)`, whose fields are the row's own, is refused).
+/// item of a list in brackets, a key to sort, group or partition by? Else it is an item of a SELECT's or a RETURNING's list, or none
+/// that a row may be (`count(t.*)`, `COLUMNS(t.*)`; `row(t.*)`, whose fields are the row's own, is refused).
 fn is_value(t: &[Solid], first: usize, last: usize) -> bool {
     let word = |i: usize| word(t, i);
     let signed = |i: usize| matches!(t.get(i).map(|t| t.token), Some(Token::Eq | Token::DoubleEq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq));
@@ -135,7 +135,7 @@ fn is_value(t: &[Solid], first: usize, last: usize) -> bool {
             _ if depth > 0 => {}
             _ => match word(j) {
                 Some(K::SELECT | K::RETURNING | K::VALUES | K::SET | K::FROM) => return false,
-                Some(K::BY) => return j > 0 && matches!(word(j - 1), Some(K::ORDER | K::PARTITION)),
+                Some(K::BY) => return j > 0 && matches!(word(j - 1), Some(K::ORDER | K::PARTITION | K::GROUP)),
                 _ => {}
             },
         }
@@ -558,6 +558,14 @@ impl Write {
     /// Whether a query open here reads an item of that name.
     fn knows(&self, name: &str) -> bool { self.open.iter().filter_map(|&(i, _)| self.scopes.get(i)).flat_map(|s| &s.items).any(|it| it.name == name) }
 
+    /// The columns of the item whose row the GROUP BY's key `key` is: the row tells them, and what the list makes of the row
+    /// (`to_json(a)`) may read them one by one.
+    fn told_by(&self, key: &ast::Expr) -> Vec<ast::Expr> {
+        let ast::Expr::Identifier(id) = bare(key) else { return vec![] };
+        let Some(item) = self.item(&text::ident(id)).filter(|it| !it.value) else { return vec![] };
+        item.columns.iter().flatten().filter_map(|c| parse(&column(item, c))).collect()
+    }
+
     /// Two rows are compared field by field in their order, whatever their columns are called: where every side of a comparison is
     /// one the statement says (a relation's row, `ROW(…)`, or a query of such a one), each has its fields named by their places.
     fn compared(&self, e: &mut ast::Expr) {
@@ -678,6 +686,10 @@ impl ast::VisitorMut for Write {
         let _ = crate::walk::visit_mut(&mut apart.from, self);
         let _ = crate::walk::visit_mut(&mut apart.selection, self);
         self.no_alias(false);
+        if let ast::GroupByExpr::Expressions(keys, _) = &mut s.group_by {
+            let told: Vec<_> = keys.iter().flat_map(|k| self.told_by(k)).collect();
+            keys.extend(told);
+        }
         self.apart.push(apart);
         ControlFlow::Continue(())
     }
@@ -827,6 +839,7 @@ mod tests {
         ("SELECT a.k, count(b.*) FROM a LEFT JOIN b ON a.k = b.k GROUP BY 1 ORDER BY 1", &["1|1", "2|1", "3|0"]),
         ("SELECT price \"price\", \"price\u{1}\" FROM price WHERE price = 1", &["1|{price: 1}"]),
         ("SELECT CAST(a AS VARCHAR) AS a FROM a WHERE k = 1", &["{'k': 1, 'v': 10}"]),
+        ("SELECT CAST(a AS VARCHAR) AS t, a.v + count(*) FROM a WHERE k < 3 GROUP BY a", &["{'k': 1, 'v': 10}|11", "{'k': 2, 'v': 20}|21"]),
         ("SELECT g + 1, \"g\u{1}\" FROM generate_series(1, 2) AS g(x)", &["2|1", "3|2"]),
         ("SELECT a.k, count(b) FROM a LEFT JOIN b ON a.k = b.k GROUP BY 1 ORDER BY 1", &["1|1", "2|1", "3|0"]),
         ("SELECT count(a.*), count(b.*), count(DISTINCT b.*) FROM a FULL JOIN b ON a.k = b.k", &["3|3|3"]),
@@ -899,6 +912,7 @@ mod tests {
             ("SELECT a.id FROM a JOIN b ON a.* = b.* WHERE a.* IS DISTINCT FROM b.* AND NOT (a.*) IS NULL", "SELECT a.id FROM a JOIN b ON <a> = <b> WHERE <a> IS DISTINCT FROM <b> AND NOT (<a>) IS NULL"),
             ("SELECT md5(T.*::text), (t.*)::text, ARRAY[t.*], {'r': t.*} FROM t", "SELECT md5(<t>::text), (<t>)::text, ARRAY[<t>], {'r': <t>} FROM t"),
             ("SELECT id FROM t ORDER BY t.* DESC", "SELECT id FROM t ORDER BY <t> DESC"),
+            ("SELECT count(*) FROM t GROUP BY t.*, ROLLUP (t.*)", "SELECT count(*) FROM t GROUP BY <t>, ROLLUP (<t>)"),
             ("SELECT rank() OVER (PARTITION BY a, t.* ORDER BY t.*) FROM t", "SELECT rank() OVER (PARTITION BY a, <t> ORDER BY <t>) FROM t"),
             ("SELECT CASE WHEN a THEN t.* ELSE t.* END FROM t WHERE t.* IN (SELECT u FROM u)", "SELECT CASE WHEN a THEN <t> ELSE <t> END FROM t WHERE <t> IN (SELECT u FROM u)"),
             ("MERGE INTO t USING s ON t.a = s.a WHEN MATCHED AND t.* IS DISTINCT FROM s.* THEN DELETE", "MERGE INTO t USING s ON t.a = s.a WHEN MATCHED AND <t> IS DISTINCT FROM <s> THEN DELETE"),
@@ -910,7 +924,7 @@ mod tests {
         for sql in [
             "SELECT t.* FROM t", "SELECT DISTINCT t.*, u.* FROM t, u", "SELECT DISTINCT ON (a) t.* FROM t", "SELECT (t.*) FROM t", "SELECT (SELECT t.* FROM t)", "SELECT a IN (SELECT t.* FROM t) FROM u",
             "SELECT count(t.*), count(DISTINCT t.*) FROM t", "SELECT t.* EXCLUDE (a), COLUMNS(t.*) FROM t", "DELETE FROM t USING u WHERE t.a = u.a RETURNING t.*, u.*", "SELECT t.* LIKE 'a%' FROM t",
-            "SELECT * FROM t GROUP BY t.*", "SELECT a.b * 2, (a.b) * (3), 't.* = 1', count(*) FROM a -- t.* = u.*", "SELECT (s).*, (f(x)).* FROM t", "SELECT row(t.*) FROM t", "INSERT INTO t VALUES (t.*)",
+            "SELECT a.b * 2, (a.b) * (3), 't.* = 1', count(*) FROM a -- t.* = u.*", "SELECT (s).*, (f(x)).* FROM t", "SELECT row(t.*) FROM t", "INSERT INTO t VALUES (t.*)",
         ] {
             assert_eq!(super::starred(sql).unwrap(), sql);
         }

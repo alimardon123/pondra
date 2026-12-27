@@ -1,4 +1,3 @@
-# x
 # Rows said by a star or a name, as Postgres 16 answers them: compared by their places, of the schema they say, under an alias's name
 statement ok
 CREATE TABLE rc_a (id INT, name TEXT)
@@ -116,6 +115,20 @@ SELECT to_json(a)::text AS j, count(*) FROM rc_a a GROUP BY a ORDER BY 1
 {"id":2,"name":"y"} 1
 {"id":3,"name":null} 1
 
+# (a key that is a row tells its columns too)
+query TITI
+SELECT upper(a.name) AS up, a.id, row_to_json(a)::text AS j, count(*) FROM rc_a a JOIN rc_b b ON b.k <= a.id GROUP BY a.* ORDER BY a.*
+----
+X 1 {"id":1,"name":"x"} 1
+Y 2 {"id":2,"name":"y"} 2
+NULL 3 {"id":3,"name":null} 3
+
+query IT
+SELECT a.id, to_json(a)::text AS j FROM rc_a a GROUP BY a.id, a HAVING count(a.name) > 0 ORDER BY 1
+----
+1 {"id":1,"name":"x"}
+2 {"id":2,"name":"y"}
+
 query IT
 SELECT a.id, row_to_json(a.*)::text AS j FROM rc_a a ORDER BY a.name DESC NULLS LAST, a.*
 ----
@@ -191,9 +204,9 @@ CREATE VIEW rc_v AS SELECT b.k, b.*::text AS t, b.* IS NOT NULL AS whole FROM rc
 query ITT
 SELECT k, t, whole FROM rc_v ORDER BY k
 ----
-1 (1,x) true
-2 (2,z) true
-3 (3,) false
+1 {'k': 1, 'label': x} true
+2 {'k': 2, 'label': z} true
+3 {'k': 3, 'label': NULL} false
 
 statement ok
 CREATE TABLE rc_c AS SELECT b.*::text FROM rc_b b WHERE k = 1
@@ -201,7 +214,7 @@ CREATE TABLE rc_c AS SELECT b.*::text FROM rc_b b WHERE k = 1
 query T
 SELECT * FROM rc_c
 ----
-(1,x)
+{'k': 1, 'label': x}
 
 # under a search path the row is of the path's table, and so is a write's
 statement ok
@@ -221,7 +234,7 @@ SELECT to_json(rc_s.rc_b.*)::text AS j FROM rc_s.rc_b
 query T
 SELECT rc_s.rc_b.*::text AS j FROM rc_s.rc_b JOIN rc_b x ON x.k = 1
 ----
-(9,nine)
+{'k': 9, 'label': nine}
 
 statement ok
 SET search_path = rc_s, public
@@ -229,7 +242,7 @@ SET search_path = rc_s, public
 query T
 SELECT b.*::text AS j FROM rc_b b WHERE b.* IS NOT NULL
 ----
-(9,nine)
+{'k': 9, 'label': nine}
 
 statement ok
 DELETE FROM rc_b WHERE rc_b.* IS NOT NULL
