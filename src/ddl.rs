@@ -1891,8 +1891,7 @@ pub(crate) async fn dropping(lake: &Lake, name: &str, meta: &TableMeta, purge: b
     // (kept or not: a rename or CREATE onto the name in the same commit takes it before the commit)
     let _held = match (kept, lake.to.get()) {
         (true, _) => Some(still(lake, &[name.to_string(), deleted.clone()]).await?),
-        (false, Some(crate::log::To::Local(seq))) => Some(seq.hold(&[name.to_string(), deleted.clone()]).await?),
-        (false, _) => None,
+        (false, _) => rows_held(lake, &[name.to_string(), deleted.clone()]).await?,
     };
     let meta = lake.cat.get::<TableMeta>(&table_key(name)).await?.ok_or_else(|| anyhow::anyhow!("no table {name}"))?; // (its rows in files now: the entry as it is)
     let (puts, from, _) = set_aside(lake, name, &meta, kept, false, purge, by).await?;
@@ -5476,7 +5475,26 @@ async fn made_again(lake: &Lake, name: &str, view: &crate::views::View) -> Resul
 }
 
 /// A materialized view's (or topic's view's) drop up to its commit: `drop_view` commits it, `create_view` with its own (L4).
-struct ViewDropping { puts: Vec<(String, Vec<u8>)>, gone: Vec<String>, copies: Vec<Copies>, producers: Vec<String>, out: Value, kind: Option<&'static str> }
+pub(crate) struct ViewDropping {
+    puts: Vec<(String, Vec<u8>)>,
+    gone: Vec<String>,
+    copies: Vec<Copies>,
+    producers: Vec<String>,
+    out: Value,
+    kind: Option<&'static str>,
+    // (`rows_held`, until the sequencer knows that the view is gone: `dropped`)
+    _held: Option<crate::log::Hold>,
+}
+
+/// `tables`, a view's that is being dropped, held at the sequencer: every flush with rows for one that was sequenced before is in, and none
+/// comes later. One on its way would land past where a view or table made next under the name starts (`TableMeta::starts_at`, the last
+/// commit seen), and its rows of the old view be read as the new one's, counted twice (12-27: 1 in 10 of DROP then CREATE under writes).
+async fn rows_held(lake: &Lake, tables: &[String]) -> Result<Option<crate::log::Hold>> {
+    match lake.to.get() {
+        Some(crate::log::To::Local(seq)) => Ok(Some(seq.hold(tables).await?)),
+        _ => Ok(None),
+    }
+}
 
 impl ViewDropping {
     /// Its commit is in: its copies' objects go, the log forgets its producers.
@@ -5492,7 +5510,7 @@ impl ViewDropping {
 
 /// `drop_view`'s work for materialized view (or topic's view) `name`, up to its commit; None for neither.
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
-fn view_dropping<'a>(lake: &'a Lake, name: &'a str, removal: Removal<'a>) -> futures::future::BoxFuture<'a, Result<Option<ViewDropping>>> {
+pub(crate) fn view_dropping<'a>(lake: &'a Lake, name: &'a str, removal: Removal<'a>) -> futures::future::BoxFuture<'a, Result<Option<ViewDropping>>> {
     Box::pin(view_dropping_body(lake, name, removal))
 }
 
@@ -5503,11 +5521,12 @@ async fn view_dropping_body(lake: &Lake, name: &str, removal: Removal<'_>) -> Re
         if removal.is_users() {
             ensure_unread(lake, name, "read", Some(format!("DROP VIEW {name} CASCADE"))).await?;
         }
+        let _held = rows_held(lake, &[name.to_string()]).await?;
         let offsets = feed_offsets(lake, name).await?;
         let gone: Vec<String> = [crate::views::feed_key(name), table_key(name)].into_iter().chain(offsets.iter().cloned()).collect();
         let (unshared, from) = crate::shares::tables_moved(lake, &[(name, None)]).await?;
         let producers = offsets.into_iter().map(|k| k[2..].to_string()).collect(); // (its offsets: made again, it starts over)
-        return Ok(Some(ViewDropping { puts: unshared, gone, copies: vec![], producers, out: left_shares(j!({"view": name, "dropped": true}), from), kind: None }));
+        return Ok(Some(ViewDropping { puts: unshared, gone, copies: vec![], producers, out: left_shares(j!({"view": name, "dropped": true}), from), kind: None, _held }));
     }
     let shown = name;
     let Some((entry, view)) = materialized_entry(lake, name).await? else { return Ok(None) }; // (EMIT FINAL's entry is `{name}$open`, with its partial rows)
@@ -5521,6 +5540,7 @@ async fn view_dropping_body(lake: &Lake, name: &str, removal: Removal<'_>) -> Re
     let mut gone: Vec<String> = [crate::views::view_key(name), crate::views::open_key(job)].into_iter().chain(producers.iter().map(|p| crate::store::producer_key(p))).collect();
     let mut tables: Vec<String> = view_tables(name, &view);
     tables.insert(1 + usize::from(kept.is_some()), crate::sys::deleted(name)); // (its table's old rows: after its kept table, before a MATCH_RECOGNIZE's)
+    let _held = rows_held(lake, &tables).await?;
     // (the lasting ids a kept copy keeps for UNDROP: the view's entry's, and its table's, read below)
     let mut ids: Vec<(String, String)> = vec![];
     if by.is_some() {
@@ -5548,7 +5568,7 @@ async fn view_dropping_body(lake: &Lake, name: &str, removal: Removal<'_>) -> Re
         let made = made_again(lake, shown, &view).await?;
         unshared.extend(crate::undrop::aside_made(lake, "materialized view", shown, made, ids, by).await?);
     }
-    Ok(Some(ViewDropping { puts: unshared, gone, copies, producers, out: left_shares(j!({"view": shown, "dropped": true}), from), kind: by.map(|_| "materialized view") }))
+    Ok(Some(ViewDropping { puts: unshared, gone, copies, producers, out: left_shares(j!({"view": shown, "dropped": true}), from), kind: by.map(|_| "materialized view"), _held }))
 }
 
 /// `DROP VIEW` or `DROP MATERIALIZED VIEW`: a stored view, or a live one with its tables and state
