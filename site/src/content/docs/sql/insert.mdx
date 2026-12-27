@@ -331,7 +331,7 @@ A [unique index](/pondra/sql/create-index/#unique-among-some-rows) may be over a
 
 **When to use it:** `Ann@…` and `ann@…` are one account, and a closed account may be opened again.
 
-<Ways
+<Ways ours
   sql={`-- accounts has CREATE UNIQUE INDEX … (lower(email)) WHERE NOT closed
     INSERT INTO accounts (email, name)
     VALUES ('ann@shop.example', 'Ann Lee'), ('bo@shop.example', 'Bo')
