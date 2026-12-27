@@ -884,8 +884,8 @@ def a_rider_taken_off_the_train_leaves_its_car_at_once(path):
 
 @case
 def one_labelled_first_goes_in_front(path):
-    """Six ride, or the half of them that a red run left, and a fix no run passes without is labelled `first`: the train is cut
-    again with it in front, whatever its number and however full it is; once, and a fix that conflicts takes no one along."""
+    """Six ride, and a fix no run passes without is labelled `first`: the train is cut again with it in front, whatever its
+    number and however full it is; once, and halving keeps it."""
     with Scenario(path) as sc:
         for n in range(1, 7):
             sc.open_pr(n, f"pr {n}", {f"f{n}.txt": f"{n}\n"})
@@ -903,9 +903,27 @@ def one_labelled_first_goes_in_front(path):
         sc.gh.jobs[10] = [{"id": 1000, "name": "tests", "conclusion": "failure", "steps": [{"name": "a check", "conclusion": "failure"}]}]
         sc.step()
         expect(sc.train_heads() == [7, 1, 2], f"halved: {sc.train_heads()}")
-        sc.open_pr(8, "a fix that conflicts", {"version.txt": "3\n"}, labels=("train", "first"))
+
+
+@case
+def one_labelled_first_rides_with_who_is_blamed(path):
+    """A red run's log names a rider's file: it is tested behind the fix labelled `first`, not without it; red again, the
+    fix is tested alone, and lands. And a run just ended green lands, whatever is labelled `first` by then."""
+    with Scenario(path) as sc:
+        sc.open_pr(9, "the fix", {"version.txt": "2\n"}, labels=("train", "first"))
+        sc.open_pr(1, "pr 1", {"src/m.rs": "1\n"})
+        sc.open_pr(2, "pr 2", {"f2.txt": "2\n"})
         sc.step()
-        expect(sc.train_heads()[:1] == [7] and sc.labels(8) == ["first"], f"train {sc.train_heads()}, #8 {sc.labels(8)}")
+        expect(sc.train_heads() == [9, 1, 2], f"train {sc.train_heads()}")
+        for run, train in ((10, [9, 1]), (11, [9])):
+            sc.add_run(run, sc.tip(), attempt=2, failed=("unit tests",), logs={"unit tests": UNIT_LOG})
+            sc.step()
+            expect(sc.train_heads() == train, f"after run {run}: {sc.train_heads()}, not {train}")
+            expect("first" not in sc.step().split("waiting")[0], "cut again with nothing new")
+        sc.add_run(12, sc.tip(), conclusion="success")
+        sc.open_pr(3, "another", {"other.txt": "3\n"}, labels=("train", "first"))
+        out = sc.step()
+        expect("landed #9" in out and sc.train_heads()[:1] == [3], out)
 
 
 @case

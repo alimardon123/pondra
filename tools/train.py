@@ -244,7 +244,12 @@ class Train:
         """Open PRs labelled train, the ones labelled `first` before the others, oldest first, at most six: the riders of the
         next train."""
         prs = self.open_prs() if prs is None else prs
-        return sorted((p for p in prs if "train" in p.labels), key=lambda p: ("first" not in p.labels, p.number))[:6]
+        return self.ordered(p for p in prs if "train" in p.labels)
+
+    @staticmethod
+    def ordered(prs):
+        """The six of `prs` that go ahead of the others, in the order a train takes them."""
+        return sorted(prs, key=lambda p: ("first" not in p.labels, p.number))[:6]
 
     def runs(self):
         return self.gh.api("GET", f"repos/{self.repo}/actions/workflows/build.yml/runs?per_page=100")["workflow_runs"]
@@ -374,7 +379,7 @@ class Train:
             if files & named and len(fixes) < 6:
                 fixes.append(p)
                 changes |= files & named
-        if not fixes or {p.number for p in fixes} == riding:
+        if not fixes or {p.number for p in fixes + self.ahead()} == riding:
             return say(f"waiting: main fails the same way: {', '.join(failed)}")
         one = len(fixes) == 1
         say(f"{' '.join(f'#{p.number}' for p in fixes)} change{'s' if one else ''} {', '.join(sorted(changes))}, which "
@@ -476,13 +481,8 @@ class Train:
         self.release()
         prs = self.open_prs()
         riding = [p for p in prs if "riding" in p.labels]
-        first = [p for p in prs if {"train", "first"} <= p.labels and "riding" not in p.labels]
-        if first:
-            # (a cut makes it ride, or takes its `train` off, so this happens once a label)
-            say(f"{' '.join(f'#{p.number}' for p in first)} first: cutting the train again")
-            self.cut(self.queue(prs))
-        elif riding:
-            self.follow(riding)
+        if riding:
+            self.follow(riding, [p for p in self.ahead(prs) if "riding" not in p.labels])
         else:
             self.cut(self.queue(prs))
         self.retry(prs)   # (last: the train takes a free slot before a PR's rerun does)
@@ -559,8 +559,9 @@ class Train:
         if not any(mark in c["body"] for c in self.gh.api("GET", f"repos/{self.repo}/issues/{n}/comments?per_page=100")):
             self.comment(n, f"{mark}\n{text}")
 
-    def follow(self, riding):
-        """Riders exist, so the cars' runs decide: the furthest green car lands; else the front car's run going waits
+    def follow(self, riding, ahead=()):
+        """Riders exist, so the cars' runs decide: the furthest green car lands; else, with a PR labelled `first` that doesn't
+        ride (`ahead`), the train is cut again with it (`cut` makes it ride or takes its `train` off: once a label); else the front car's run going waits
         (or is stopped, for a final failure; or a PR joins it, or rides a car stacked on it), and a red one is rerun
         once if it may have flaked, then judged against main's own run, then halved."""
         git("fetch", "origin", "main")
@@ -578,7 +579,7 @@ class Train:
                 self.unlabel(p, "riding")
             say(f"{' '.join(f'#{p.number}' for p in left)} left the train: cutting it again without "
                 f"{'it' if len(left) == 1 else 'them'}")
-            return self.cut(sorted((p for p in riding if p not in left), key=lambda p: p.number)[:6] or self.queue())
+            return self.cut(self.ordered(p for p in riding if p not in left) or self.queue())
         by_number = {p.number: p for p in riding}
         if base is None or not merges or {n for n, _, _ in merges} != set(by_number):
             return self.cut(self.queue())   # a broken state: start over
@@ -604,6 +605,9 @@ class Train:
             for i in ends[:ends.index(at)]:   # (their merges land with it: its run tested them too)
                 self.cancel(runs[merges[i][2]])
             return self.land(prs[:at + 1], heads, runs[merges[at][2]], merges[at][2], prs[at + 1:])
+        if ahead:
+            say(f"#{ahead[0].number} first: cutting the train again")
+            return self.cut(self.queue())
         self.waiting = True   # until the front car's run is judged below
         if not ends:
             return self.unlisted(tip)
@@ -687,7 +691,10 @@ class Train:
         jobs; of more, those whose changes the failure's log names (`blamed`) are cut and tested alone, or else the
         first half; the rest keep their train label and wait in the queue."""
         names = ", ".join(failed)
-        if len(prs) > 1 and (blamed := self.blamed(prs, heads, run)):
+        # (the one in front rides along, `cut`: where it and the blamed are all there is, it is tested alone, as the first half)
+        blamed = self.blamed(prs, heads, run) if len(prs) > 1 else []
+        kept = {p.number for p in blamed + self.ahead()}
+        if blamed and any(p.number not in kept for p in prs):
             say(f"{names} failed where {' '.join(f'#{p.number}' for p in blamed)} changed: testing "
                 f"{'it' if len(blamed) == 1 else 'them'} alone")
             return self.cut(blamed)
@@ -735,8 +742,14 @@ class Train:
             return say(f"{' '.join(f'#{p.number}' for p in rest)} ride on")
         return self.cut(self.queue())
 
+    def ahead(self, prs=None):
+        """The one PR that rides in every train that is cut, in front: the oldest labelled `first`. One alone, so that a red
+        train of nothing but such PRs can still be halved."""
+        return [p for p in self.queue(prs)[:1] if "first" in p.labels]
+
     def cut(self, prs):
-        """Cuts the train on main's head from `prs`, in order, and starts its run. A PR that changes a workflow,
+        """Cuts the train on main's head from `prs`, in order, behind the one labelled `first` (`ahead`: no run passes
+        without it, a halved train's neither), and starts its run. A PR that changes a workflow,
         conflicts or adds nothing loses its train label with a comment; the rest ride. The old train's runs still
         going stop: nothing lands from them now. It waits for no slot: ci-slots.yml gives each freed one to a waiting PR,
         so with few slots finished PRs would wait behind new ones (it counts in the slots, and the next PR waits)."""
@@ -744,6 +757,8 @@ class Train:
         for run in self.train_runs():
             if run["status"] != "completed":
                 self.cancel(run)
+        ahead = self.ahead()
+        prs = (ahead + [p for p in prs if p.number not in {a.number for a in ahead}])[:6]
         if not prs:
             return self.set_riding([])   # nothing queued: no PR may keep riding a train that isn't there
         git("checkout", "-B", "train", "origin/main")
