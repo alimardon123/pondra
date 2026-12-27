@@ -65,6 +65,18 @@ impl Drafting {
         Drafted { before: self.before.0.clone(), after: self.after.0.clone(), left: self.after.1.iter().map(left).collect(), was: self.was.clone() }
     }
 
+    /// Refused (40001) where another session made, changed or dropped a record it writes since it was drafted: what runs at once (`run`) would
+    /// replace or drop that session's.
+    pub(super) async fn stands(&self, app: &crate::app::App) -> Result<()> {
+        crate::write::seen_here(app).await; // (a follower reads what its leader has)
+        for (k, was) in &self.was {
+            if app.lake.cat.get_made(k).await?.as_deref().map(told) != *was {
+                return Err(meanwhile(k));
+            }
+        }
+        Ok(())
+    }
+
     /// Runs its statements of one side at once, in order (`kept_run`): a rename's readers stay on the name then, as those of any
     /// that runs at once do.
     pub(super) async fn run(&self, app: &crate::app::App, before: bool) -> Result<()> {
@@ -119,13 +131,16 @@ impl Drafting {
 fn told(record: &[u8]) -> String { crate::text::hex(&crate::text::sha256(record)) }
 
 /// The name of this lake that `d` gives a view (`CREATE VIEW`, and a view's new name), and the one a table's DDL does (`names_given`).
-fn given(d: &Ddl) -> Option<&String> {
-    match d {
-        Ddl::Unless { then, .. } => given(then),
-        Ddl::CreateView { name, .. } | Ddl::RenameTable { to: name, .. } => Some(name),
+async fn given(lake: &Lake, d: &Ddl) -> Result<Option<String>> {
+    Ok(match if let Ddl::Unless { then, .. } = d { then } else { d } {
+        Ddl::CreateView { name, .. } => here(lake, name).await?,
+        Ddl::RenameTable { name, to, .. } => crate::ddl::rename_names(lake, name, to).await.ok().map(|(_, to)| to), // (one it can't rename is its own to refuse)
         _ => None,
-    }
+    })
 }
+
+/// `name` as this lake has it. None: an attached lake's.
+async fn here(lake: &Lake, name: &str) -> Result<Option<String>> { Ok(Some(crate::ddl::resolve(lake, name).await?).filter(|(of, _)| of.is_none()).map(|(_, name)| name)) }
 
 /// The prefix of the tables' entries that `d` asks something of, whichever tables there are: those of the schema it drops, and
 /// each for the type it drops or changes, by whose name a table made later may be of that type.
@@ -142,17 +157,18 @@ fn every(d: &Ddl) -> Option<String> {
 
 /// The names that `stmt` gives a table or a view, as this lake has them.
 async fn names_given(lake: &Lake, stmt: &Stmt) -> Result<Vec<String>> {
-    let named: Vec<String> = match stmt {
-        Stmt::Create(c) => vec![crate::text::object(&c.name)],
-        Stmt::Define(name, _) => vec![name.clone()],
-        Stmt::Ddl(ds) => ds.iter().filter_map(given).cloned().collect(),
+    Ok(match stmt {
+        Stmt::Create(c) => here(lake, &crate::text::object(&c.name)).await?.into_iter().collect(),
+        Stmt::Define(name, _) => here(lake, name).await?.into_iter().collect(),
+        Stmt::Ddl(ds) => {
+            let mut names = vec![];
+            for d in ds {
+                names.extend(given(lake, d).await?);
+            }
+            names
+        }
         _ => vec![],
-    };
-    let mut names = vec![];
-    for n in named {
-        names.extend(match crate::ddl::resolve(lake, &n).await? { (None, name) => Some(name), _ => None });
-    }
-    Ok(names)
+    })
 }
 
 /// How many drafts the sessions of a node hold (`Sessions::drafts`): none, and no read of the catalog looks for one.
@@ -227,7 +243,7 @@ pub(super) async fn keep(app: &crate::app::App, stmt: &Stmt, by: &crate::auth::P
         return Ok(None);
     }
     writable("DDL")?;
-    let tables = with_txn(|t| tables(&t.kept)).context(NO_SESSION)?;
+    let tables = under(lake).await?;
     if follows(lake, &tables).await? {
         return Ok(None);
     }
@@ -283,6 +299,27 @@ async fn follows(lake: &Lake, tables: &Records) -> Result<bool> {
     Ok(false)
 }
 
+/// What this session's transaction has made of the lake's tables, for its drafted DDL to read: their records (`tables`), and the comments
+/// and indexes that go with those it renamed, dropped or took a column off, as its COMMIT moves them (`ddl::followers`). Left on a name
+/// that is gone, they would be swept with it (`objects::follow`).
+async fn under(lake: &Lake) -> Result<Records> {
+    let (mut all, moves, entries, before) = with_txn(|t| {
+        let k = &t.kept;
+        let gone = k.dropped.iter().map(|d| (d.name.clone(), None));
+        let moves: Vec<(String, Option<String>)> = gone.chain(k.renamed.iter().filter(|r| !r.made).map(|r| (r.from.clone(), Some(r.to.clone())))).collect();
+        let less = k.altered.iter().filter(|a| a.alters.iter().any(|x| matches!(x, super::Alter::Drop { .. })));
+        let entries: Vec<(String, Arc<crate::store::TableMeta>)> = less.map(|a| (a.name.clone(), a.meta.clone())).collect();
+        (tables(k), moves, entries, k.drafted.as_ref().map(|d| d.before.1.clone()).unwrap_or_default())
+    }).context(NO_SESSION)?;
+    if !moves.is_empty() || !entries.is_empty() {
+        let moves: Vec<(&str, Option<&str>)> = moves.iter().map(|(from, to)| (from.as_str(), to.as_deref())).collect();
+        let (puts, gone) = Draft::new(&lake.cat, before, None).reading(crate::ddl::followers(lake, &moves, &entries)).await?;
+        all.extend(gone.into_iter().map(|k| (k, None)));
+        all.extend(puts.into_iter().map(|(k, v)| (k, Some(v.into()))));
+    }
+    Ok(all)
+}
+
 /// The records of the tables and indexes a transaction made, changed, renamed and dropped, as its statements read them (`own_in`).
 fn tables(k: &Kept) -> Records {
     let gone = k.dropped.iter().map(|d| &d.name).chain(k.renamed.iter().map(|r| &r.from));
@@ -296,13 +333,19 @@ fn tables(k: &Kept) -> Records {
 /// Does a statement this transaction drafted, which COMMIT carries out after the tables' DDL, read the entry of a table that `stmt`
 /// drops, renames, makes, or takes a column of, or ask whether there is one? It would find another answer then.
 pub(super) async fn in_the_way(lake: &Lake, stmt: &Stmt) -> Result<bool> {
-    let Some(asked) = with_txn(|t| t.kept.drafted.as_ref().map(|d| d.asked.clone())).flatten().filter(|a| !a.is_empty() && !leaves_names(stmt)) else { return Ok(false) };
+    let Some(asked) = with_txn(|t| t.kept.drafted.as_ref().map(|d| d.asked.clone())).flatten().filter(|a| !a.is_empty()) else { return Ok(false) };
+    // (one that leaves the table's names is in the way of none that asked for the table; a column it adds may be of a type that another
+    // changed or dropped, which asked for every table)
+    let stays = leaves_names(stmt);
+    if stays && !matches!(stmt, Stmt::AddColumn(..) | Stmt::AddFilled(..)) {
+        return Ok(false);
+    }
     let mut names = names_given(lake, stmt).await?;
     for name in super::ddl_tables(stmt) {
         names.push(crate::ddl::resolve(lake, &name).await?.1);
     }
     // (a prefix ends as no table's entry does: `t/`, `t/s.`)
-    Ok(names.iter().map(|n| table_key(n)).any(|k| asked.contains(&k) || asked.iter().any(|p| p.ends_with(['/', '.']) && k.starts_with(p.as_str()))))
+    Ok(names.iter().map(|n| table_key(n)).any(|k| !stays && asked.contains(&k) || asked.iter().any(|p| p.ends_with(['/', '.']) && k.starts_with(p.as_str()))))
 }
 
 /// `stmt` is to give a table or a view a name: the readers of a view that this transaction renamed from it stay on the name
@@ -310,7 +353,7 @@ pub(super) async fn in_the_way(lake: &Lake, stmt: &Stmt) -> Result<bool> {
 pub(super) async fn name_taken(lake: &Lake, stmt: &Stmt) -> Result<()> {
     let Some(had) = with_txn(|t| t.kept.drafted.clone()).flatten() else { return Ok(()) };
     let names = names_given(lake, stmt).await?;
-    let tables = with_txn(|t| tables(&t.kept)).unwrap_or_default();
+    let tables = under(lake).await?;
     if let Some(now) = had.staying(lake, &names, &tables).await? {
         with_own(|t| t.kept.drafted = Some(Arc::new(now)))?.context(NO_SESSION)?;
     }
@@ -337,6 +380,12 @@ impl Carried {
         alone(&draft)?;
         let before = Draft::new(&lake.cat, draft.made(), None);
         Ok(Carried { of, before })
+    }
+
+    /// The commit's comments and indexes as its tables' DDL leaves them (`ddl::followers`), read as they are before what goes after it: that
+    /// is carried out over them.
+    pub(super) async fn followers(&self, lake: &Lake, moves: &[(&str, Option<&str>)], entries: &[(String, Arc<crate::store::TableMeta>)]) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
+        self.before.reading(crate::ddl::followers(lake, moves, entries)).await
     }
 
     /// What the checks of the tables' DDL read (`Drafted::left`).
@@ -388,11 +437,26 @@ fn meanwhile(key: &str) -> anyhow::Error {
     crate::codes::coded("40001", format!("could not serialize the transaction's DDL: {name} was made or changed by another session while it ran. Run it again"))
 }
 
+/// The object `d` makes, changes or drops, as a refusal names it.
+fn named(d: &Ddl) -> String {
+    match d {
+        Ddl::Unless { then, .. } => named(then),
+        Ddl::CreateView { name, .. } => name.clone(),
+        d => super::ddl_names(d).pop().unwrap_or_else(|| "an index it names".into()),
+    }
+}
+
 /// Carries out `asked`, in order, in `draft`: each as the leader does what another node asks of it (`write::handle`).
 async fn carry_out(lake: &Lake, asked: &[Asked], draft: &Arc<Draft>) -> Result<()> {
     for a in asked {
         let by = crate::write::asker(Some(a.by.clone()));
-        draft.writing(crate::ddl::apply(lake, a.ddl.clone(), &by)).await?;
+        draft.writing(async {
+            // (a name that is another session's materialized view by now, say, whose files would go as this is carried out)
+            if !drafts(lake, &a.ddl).await? {
+                return Err(meanwhile(&named(&a.ddl)));
+            }
+            crate::ddl::apply(lake, a.ddl.clone(), &by).await
+        }).await?;
     }
     Ok(())
 }

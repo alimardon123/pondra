@@ -4676,6 +4676,7 @@ async fn kept_run(app: &crate::app::App, making: &[String]) -> Result<Option<Str
     })
     .flatten();
     if let Some(d) = &drafted {
+        d.stands(app).await?;
         d.run(app, true).await?;
     }
     let (dropped, by) = with_txn(|t| (t.kept.dropped.clone(), user_of(t.kept.dropped_by.as_ref()).to_string())).unwrap_or_default();
@@ -8024,7 +8025,10 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
     }
     let (followed, followed_gone) = match moves.is_empty() && dropped_columns.is_empty() {
         true => Default::default(),
-        false => crate::ddl::followers(lake, &moves, &dropped_columns).await?,
+        false => match drafted {
+            Some(d) => d.followers(lake, &moves, &dropped_columns).await?,
+            None => crate::ddl::followers(lake, &moves, &dropped_columns).await?,
+        },
     };
     // (the drops' records, the renames' and the ALTERs', one put a key, the last (a `$deleted` each ALTER followed; a share the
     // renames changed, which the drops' change too); a key put, or a table's made again under a dropped or renamed name, isn't

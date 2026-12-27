@@ -26761,13 +26761,23 @@ mod tests {
                 (&["ALTER VIEW m RENAME TO m2"], &[("SELECT id FROM reads_m", "1"), ("SELECT id FROM m2", "1")]),
                 (&["CREATE VIEW m__tmp AS SELECT id + 7 AS id FROM a", "ALTER VIEW m RENAME TO m__old", "ALTER VIEW m__tmp RENAME TO m"], &[("SELECT id FROM reads_m", "8"), ("SELECT id FROM m__old", "1")]),
                 (&["ALTER VIEW m RENAME TO m__old", "CREATE TABLE m (id BIGINT)", "INSERT INTO m VALUES (6)"], &[("SELECT id FROM reads_m", "6"), ("SELECT id FROM m__old", "1")]),
+                (&["CREATE VIEW old.m__tmp AS SELECT id + 7 AS id FROM a", "ALTER VIEW old.m RENAME TO m__old", "ALTER VIEW old.m__tmp RENAME TO m"], &[("SELECT id FROM old.reads_m", "8"), ("SELECT id FROM old.m__old", "1")]),
+                (&["CREATE TABLE old.x (id BIGINT)", "ALTER VIEW m RENAME TO m2", "ALTER TABLE old.x RENAME TO m"], &[("SELECT id FROM reads_m", "1")]), // (another schema's name)
                 (&["ALTER TABLE a RENAME TO z", "ALTER VIEW m RENAME TO m2"], &[("SELECT id FROM m2", "1")]), // (at once)
+                // (a column of a type changed or made again before it, whose change asked for every table)
+                (&["CREATE TABLE c (x INT)", "ALTER TYPE had ADD VALUE 'ok'", "ALTER TABLE a ADD COLUMN m had", "UPDATE a SET m = 'ok'"], &[("SELECT m FROM a", "ok")]),
+                (&["CREATE TABLE c (x INT)", "DROP TYPE had", "CREATE TYPE had AS ENUM ('new')", "ALTER TABLE a ADD COLUMN m had", "UPDATE a SET m = 'new'"], &[("SELECT m FROM a", "new")]),
                 (&["ALTER TABLE a RENAME TO z", "CREATE VIEW n AS SELECT id + 1 AS id FROM m"], &[("SELECT id FROM n", "2")]),
             ] {
                 let (app, marks) = lake_app().await;
                 app.lake.cat.keep_records().await.unwrap(); // (as a server does)
                 let run = |sql: &'static str| Box::pin(in_session(&app, "t", sql));
-                let reader: &[&str] = if looks.iter().any(|(sql, _)| sql.contains("reads_m")) { &["CREATE VIEW reads_m AS SELECT id FROM m"] } else { &[] };
+                let reads = |name: &str| looks.iter().any(|(sql, _)| sql.contains(name));
+                let reader: &[&str] = match (reads("old.reads_m"), reads("reads_m")) {
+                    (true, _) => &["CREATE VIEW old.m AS SELECT id FROM a", "CREATE VIEW old.reads_m AS SELECT id FROM old.m"],
+                    (_, true) => &["CREATE VIEW reads_m AS SELECT id FROM m"],
+                    _ => &[],
+                };
                 for sql in ["CREATE TABLE a (id BIGINT)", "INSERT INTO a VALUES (1)", "CREATE TABLE b (id BIGINT)", "INSERT INTO b VALUES (9)", "CREATE VIEW m AS SELECT id FROM a", "CREATE TYPE had AS ENUM ('sad')", "CREATE SCHEMA old"].iter().chain(reader).chain(&["BEGIN"]).chain(steps) {
                     run(sql).await.unwrap_or_else(|e| panic!("{steps:?}: {e:#}"));
                 }
@@ -26814,6 +26824,82 @@ mod tests {
                 assert_eq!(records_of(&app).await, before, "{own}, {others}");
                 assert_eq!(in_session_rows(&app, "other", "SELECT count(*) FROM b").await.unwrap(), "0", "nor its rows");
                 marks.abort();
+            }
+        }
+        .await
+    }
+
+    /// A transaction's drafted DDL replaces and drops nothing another session made or changed since (ADR-185): not where a statement that
+    /// runs at once lands it before COMMIT, and not the published files of a materialized view that took the name of a view it replaces.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drafted_ddl_leaves_what_others_made_meanwhile() {
+        async {
+            for (own, others, stays) in [
+                ("DROP VIEW w", "CREATE OR REPLACE VIEW w AS SELECT 2 AS id", ("SELECT id FROM w", "2")),
+                ("CREATE OR REPLACE VIEW w AS SELECT 3 AS id", "CREATE OR REPLACE VIEW w AS SELECT 2 AS id", ("SELECT id FROM w", "2")),
+                ("CREATE OR REPLACE VIEW v AS SELECT id FROM a", "CREATE VIEW v AS SELECT 5 AS id", ("SELECT id FROM v", "5")),
+                ("CREATE OR REPLACE FUNCTION g(n) AS n + 2", "CREATE OR REPLACE FUNCTION g(n) AS n + 9", ("SELECT g(1)", "10")),
+                ("DROP TYPE mood", "ALTER TYPE mood ADD VALUE 'ok'", ("SELECT 'ok'::mood", "ok")),
+            ] {
+                let (app, marks) = lake_app().await;
+                app.lake.cat.keep_records().await.unwrap(); // (as a server does)
+                for sql in ["CREATE TABLE a (id BIGINT)", "CREATE VIEW w AS SELECT id FROM a", "CREATE TYPE mood AS ENUM ('sad')", "CREATE FUNCTION g(n) AS n + 1", "BEGIN", own] {
+                    in_session(&app, "t", sql).await.unwrap_or_else(|e| panic!("{own}: {e:#}"));
+                }
+                in_session(&app, "other", others).await.unwrap_or_else(|e| panic!("{own}: {e:#}"));
+                let e = in_session(&app, "t", "ALTER TABLE a SET (ttl = '1 day')").await.expect_err(own); // (at once)
+                assert_eq!(crate::codes::of(&e), "40001", "{own}: {e:#}");
+                in_session(&app, "t", "ROLLBACK").await.unwrap();
+                assert_eq!(in_session_rows(&app, "other", stays.0).await.unwrap(), stays.1, "{own}");
+                marks.abort();
+            }
+            let (app, marks) = lake_app().await;
+            app.lake.cat.keep_records().await.unwrap();
+            for sql in ["CREATE TABLE a (id BIGINT)", "INSERT INTO a VALUES (1)", "BEGIN", "CREATE OR REPLACE VIEW v AS SELECT id FROM a"] {
+                in_session(&app, "t", sql).await.unwrap();
+            }
+            for sql in ["CREATE MATERIALIZED VIEW v AS SELECT id FROM a", "ALTER TABLE v SET (publish = 'delta')"] {
+                in_session(&app, "other", sql).await.unwrap();
+            }
+            app.tier_all(0).await.unwrap();
+            let published = || {
+                use futures::TryStreamExt as _;
+                let store = app.lake.store.clone();
+                async move { store.list(None).map_ok(|o| o.location.to_string()).try_filter(|p| std::future::ready(p.contains("_delta_log"))).try_collect::<std::collections::BTreeSet<_>>().await.unwrap() }
+            };
+            let was = published().await;
+            assert!(!was.is_empty(), "the view is published");
+            let e = in_session(&app, "t", "COMMIT").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            assert!(published().await.is_superset(&was), "and stays so");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// The indexes and the comments of a table that a transaction renames, or takes a column off, go with it through a COMMIT that has
+    /// drafted DDL too, whose own sweep of what lost its table (`objects::follow`) finds them moved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_renamed_tables_indexes_and_comments_stay_beside_drafted_ddl() {
+        async {
+            for drafted in ["CREATE TYPE mood AS ENUM ('x')", "CREATE OR REPLACE VIEW v AS SELECT 2 AS id", "ALTER VIEW v RENAME TO v2", "DROP VIEW v", "DROP INDEX a_i", "ALTER INDEX b_i RENAME TO b_j", "COMMENT ON TABLE a IS 'one'"] {
+                for order in [[0, 1, 2], [2, 0, 1], [0, 2, 1]] {
+                    let (app, marks) = lake_app().await;
+                    app.lake.cat.keep_records().await.unwrap(); // (as a server does)
+                    for sql in ["CREATE TABLE a (id BIGINT)", "CREATE INDEX a_i ON a (id)", "CREATE VIEW v AS SELECT 1 AS id", "CREATE TABLE b (id BIGINT, x BIGINT)", "CREATE INDEX b_i ON b (id)", "CREATE INDEX b_x ON b (x)", "COMMENT ON TABLE b IS 'nine'", "COMMENT ON COLUMN b.id IS 'its id'", "BEGIN"] {
+                        in_session(&app, "t", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    }
+                    let steps = ["ALTER TABLE b RENAME TO c", "ALTER TABLE c DROP COLUMN x", drafted];
+                    for i in order {
+                        in_session(&app, "t", steps[i]).await.unwrap_or_else(|e| panic!("{drafted}, {order:?}, {}: {e:#}", steps[i]));
+                    }
+                    in_session(&app, "t", "COMMIT").await.unwrap_or_else(|e| panic!("{drafted}, {order:?}: {e:#}"));
+                    let on_c = if drafted.contains("b_j") { "b_j" } else { "b_i" };
+                    assert_eq!(in_session_rows(&app, "o", "SELECT string_agg(indexname, ',') FROM pg_indexes WHERE tablename IN ('b', 'c')").await.unwrap(), on_c, "{drafted}, {order:?}");
+                    let told = in_session_rows(&app, "o", "SELECT pg_catalog.obj_description('c'::regclass), pg_catalog.col_description('c'::regclass, 1)").await.unwrap();
+                    assert_eq!(told, "nine its id", "{drafted}, {order:?}");
+                    marks.abort();
+                }
             }
         }
         .await
