@@ -475,3 +475,36 @@ fn test_decimal_precision_overflow_cross_variant() -> Result<()> {
 
     Ok(())
 }
+
+/// The type told for two numbers is the one their kernels give, and that of two unlike ones what the rules after the
+/// kernels gave them.
+#[test]
+fn numbers_are_typed_as_their_kernels_type_them() -> Result<()> {
+    use DataType::*;
+    let numbers = [
+        Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float16, Float32, Float64,
+    ];
+    for op in [
+        Operator::Plus,
+        Operator::Minus,
+        Operator::Multiply,
+        Operator::Divide,
+        Operator::Modulo,
+    ] {
+        for (l, r) in numbers.iter().flat_map(|l| numbers.iter().map(move |r| (l, r))) {
+            let asked = BinaryTypeCoercer::new(l, &op, r);
+            let want = if l == r {
+                asked.get_result(l, r)?
+            } else {
+                assert!(asked.get_result(l, r).is_err());
+                assert_eq!(temporal_math_coercion(l, r), None);
+                assert_eq!(temporal_coercion_strict_timezone(l, r), None);
+                assert_eq!(math_decimal_coercion(l, r), None);
+                mathematics_numerical_coercion(l, r).expect("two numbers")
+            };
+            assert_eq!(asked.get_result_type()?, want, "{l} {op} {r}");
+            assert_eq!(asked.get_input_types()?, (want.clone(), want), "{l} {op} {r}");
+        }
+    }
+    Ok(())
+}
