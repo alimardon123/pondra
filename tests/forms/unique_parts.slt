@@ -231,3 +231,135 @@ DROP TABLE ux_addr
 
 statement ok
 DROP TABLE ux_users
+
+# An upsert on a UNIQUE's expressions and rows
+statement ok
+CREATE TABLE ux_up (id BIGINT PRIMARY KEY, org INT, email TEXT, n INT DEFAULT 0, gone TIMESTAMP)
+
+statement ok
+CREATE UNIQUE INDEX ux_up_email ON ux_up (lower(email))
+
+statement ok
+CREATE UNIQUE INDEX ux_up_org ON ux_up (org, n) WHERE gone IS NULL AND org IS NOT NULL
+
+statement ok
+INSERT INTO ux_up VALUES (1, 10, 'Ann@x.com', 1, NULL), (2, 20, 'bob@x.com', 2, NULL), (3, 10, 'old@x.com', 1, TIMESTAMP '2024-01-01 00:00:00')
+
+statement ok
+INSERT INTO ux_up (id, email) VALUES (4, 'ANN@X.COM') ON CONFLICT (lower(email)) DO NOTHING
+
+query TTT rowsort
+INSERT INTO ux_up (id, email, n) VALUES (4, 'ANN@X.COM', 9), (5, 'eve@x.com', 9) ON CONFLICT (lower(email)) DO UPDATE SET email = excluded.email, n = ux_up.n + excluded.n RETURNING id, email, n
+----
+1 ANN@X.COM 10
+5 eve@x.com 9
+
+query T
+INSERT INTO ux_up (id, email, n) VALUES (6, 'Eve@x.com', 1) ON CONFLICT (LOWER(Email)) DO UPDATE SET n = excluded.n WHERE ux_up.n > 100 RETURNING id
+----
+
+statement error 21000
+INSERT INTO ux_up (id, email) VALUES (7, 'f@x.com'), (8, 'F@x.com') ON CONFLICT (lower(email)) DO UPDATE SET n = 1
+
+statement ok
+INSERT INTO ux_up (id, email) VALUES (7, 'f@x.com'), (8, 'F@x.com') ON CONFLICT (lower(email)) DO NOTHING
+
+query TTTT
+SELECT id, org, email, n FROM ux_up ORDER BY id
+----
+1 10 ANN@X.COM 10
+2 20 bob@x.com 2
+3 10 old@x.com 1
+5 NULL eve@x.com 9
+7 NULL f@x.com 0
+
+query TT
+INSERT INTO ux_up (id, org, email, n) VALUES (9, 20, 'g@x.com', 2) ON CONFLICT (n, org) WHERE org IS NOT NULL AND gone IS NULL DO UPDATE SET email = 'was ' || ux_up.email RETURNING id, email
+----
+2 was bob@x.com
+
+query T
+INSERT INTO ux_up (id, org, email, n) VALUES (9, 20, 'g@x.com', 2) ON CONFLICT (org, n) WHERE gone IS NULL AND org IS NOT NULL AND n > 0 DO NOTHING RETURNING id
+----
+
+query TT
+INSERT INTO ux_up (id, org, email, n, gone) VALUES (9, 20, 'g@x.com', 2, TIMESTAMP '2024-01-01 00:00:00') ON CONFLICT (org, n) WHERE gone IS NULL AND org IS NOT NULL DO UPDATE SET email = 'no' RETURNING id, email
+----
+9 g@x.com
+
+statement error 42P10
+INSERT INTO ux_up (id, org, email, n) VALUES (11, 20, 'h@x.com', 2) ON CONFLICT (org, n) DO NOTHING
+
+statement error 42P10
+INSERT INTO ux_up (id, org, email, n) VALUES (11, 20, 'h@x.com', 2) ON CONFLICT (org, n) WHERE gone IS NULL DO NOTHING
+
+statement error 42P10
+INSERT INTO ux_up (id, org, email, n) VALUES (11, 20, 'h@x.com', 2) ON CONFLICT (upper(email)) DO NOTHING
+
+statement error 42P10
+INSERT INTO ux_up (id, org, email, n) VALUES (11, 20, 'h@x.com', 2) ON CONFLICT (email) DO NOTHING
+
+statement error 42703
+INSERT INTO ux_up (id, org, email, n) VALUES (11, 20, 'h@x.com', 2) ON CONFLICT (lower(nope)) DO NOTHING
+
+statement error 42704
+INSERT INTO ux_up (id, org, email, n) VALUES (11, 20, 'h@x.com', 2) ON CONFLICT ON CONSTRAINT ux_up_email DO NOTHING
+
+query TT
+INSERT INTO ux_up (id, org, email, n) VALUES (2, 20, 'h@x.com', 5) ON CONFLICT (id) WHERE org = 1 DO UPDATE SET n = excluded.n RETURNING id, n
+----
+2 5
+
+query TT
+INSERT INTO ux_up (id, org, email, n) VALUES (12, 20, 'WAS bob@x.com', 5) ON CONFLICT (org, n) WHERE gone IS NULL AND org IS NOT NULL DO UPDATE SET n = 7 RETURNING id, n
+----
+2 7
+
+query TT rowsort
+INSERT INTO ux_up (id, email, n) SELECT id + 100, upper(email), 50 FROM ux_up WHERE id < 3 ON CONFLICT (lower(email)) DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 50
+2 50
+
+query TT
+WITH up AS (INSERT INTO ux_up (id, email) VALUES (13, 'EVE@x.com') ON CONFLICT (lower(email)) DO UPDATE SET n = 77 RETURNING id, n) SELECT * FROM up
+----
+5 77
+
+query TTTT
+SELECT id, org, email, n FROM ux_up ORDER BY id
+----
+1 10 ANN@X.COM 50
+2 20 was bob@x.com 50
+3 10 old@x.com 1
+5 NULL eve@x.com 77
+7 NULL f@x.com 0
+9 20 g@x.com 2
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO ux_up (id, email) VALUES (14, 'New@x.com')
+
+query TTT
+INSERT INTO ux_up (id, email) VALUES (15, 'nEW@x.com') ON CONFLICT (lower(email)) DO UPDATE SET n = 5 RETURNING id, email, n
+----
+14 New@x.com 5
+
+query TTT
+INSERT INTO ux_up (id, email) VALUES (16, 'ann@x.com') ON CONFLICT (lower(email)) DO UPDATE SET n = 6 RETURNING id, email, n
+----
+1 ANN@X.COM 6
+
+statement ok
+COMMIT
+
+query TTT
+SELECT id, email, n FROM ux_up WHERE id IN (1, 14, 15, 16) ORDER BY id
+----
+1 ANN@X.COM 6
+14 New@x.com 5
+
+statement ok
+DROP TABLE ux_up
