@@ -1241,7 +1241,7 @@ impl TableProvider for HotFiles {
             }
             let df = crate::query::files_once(&self.lake, &ctx, &special, &self.meta, &self.schema).await.map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
             // (its filters over these rows too, though they are filtered above: the files' reader passes over what no row of can pass)
-            let df = match filters.iter().filter(|e| by_bounds(e)).cloned().reduce(Expr::and) {
+            let df = match filters.iter().filter(|e| by_bounds(e, df.schema())).cloned().reduce(Expr::and) {
                 Some(filter) => df.filter(filter)?,
                 None => df,
             };
@@ -1304,8 +1304,9 @@ pub(crate) fn open_gates(plan: &Arc<dyn ExecutionPlan>) {
 }
 
 /// Whether files' bounds may answer the filter `e`: it compares columns with values. One that calls a function, asks a subquery or
-/// matches a pattern lets no row be passed over, and costs more than to be worked out twice.
-fn by_bounds(e: &Expr) -> bool {
+/// matches a pattern lets no row be passed over, and costs more than to be worked out twice. One that may fail isn't asked beneath, where
+/// the deleted rows still are (`undecided::safe`).
+fn by_bounds(e: &Expr, schema: &datafusion::common::DFSchema) -> bool {
     use datafusion::common::tree_node::TreeNode;
     use datafusion::logical_expr::Operator::{And, Eq, Gt, GtEq, IsDistinctFrom, IsNotDistinctFrom, Lt, LtEq, NotEq, Or};
     let compares = |e: &Expr| match e {
@@ -1313,7 +1314,7 @@ fn by_bounds(e: &Expr) -> bool {
         Expr::BinaryExpr(b) => matches!(b.op, And | Or | Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom),
         _ => false,
     };
-    !e.exists(|e| Ok(!compares(e))).unwrap_or(true)
+    !e.exists(|e| Ok(!compares(e))).unwrap_or(true) && crate::undecided::safe(e, schema)
 }
 
 /// A file a scan reads as Parquet: no lineage to ask (`sys`: the scan's table has the system columns), and no deleted rows to drop (`deletes`: the table's rows are read
@@ -2448,13 +2449,16 @@ pub(crate) mod tests {
     fn a_filter_goes_beneath_where_bounds_can_answer_it() {
         use datafusion::prelude::{col, lit};
         let (a, b) = (col("a"), col("b"));
-        for e in [a.clone().gt(lit(5)), a.clone().is_null().or(b.clone().eq(lit("x"))), a.clone().in_list(vec![lit(1), lit(2)], true), a.clone().between(lit(1), b.clone())] {
+        let schema = datafusion::common::DFSchema::try_from(Schema::new(vec![Field::new("a", DataType::Int64, true), Field::new("b", DataType::Utf8, true)])).unwrap();
+        let by_bounds = |e: &Expr| super::by_bounds(e, &schema);
+        assert!(by_bounds(&datafusion::prelude::cast(a.clone(), DataType::Utf8).eq(lit("5"))) && !by_bounds(&datafusion::prelude::cast(b.clone(), DataType::Int64).eq(lit(5i64))), "a cast that fits every value");
+        for e in [a.clone().gt(lit(5i64)), a.clone().is_null().or(b.clone().eq(lit("x"))), a.clone().in_list(vec![lit(1i64), lit(2i64)], true), a.clone().between(lit(1i64), lit(9i64))] {
             assert!(by_bounds(&e), "{e}");
         }
         let upper = datafusion::functions::string::expr_fn::upper(b.clone());
         for e in [upper.eq(lit("X")), b.clone().like(lit("%x%")), Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(Box::new(b), datafusion::logical_expr::Operator::RegexMatch, Box::new(lit("x"))))] {
             assert!(!by_bounds(&e), "{e}");
-            assert!(!by_bounds(&a.clone().gt(lit(5)).or(e)));
+            assert!(!by_bounds(&a.clone().gt(lit(5i64)).or(e)));
         }
     }
 
