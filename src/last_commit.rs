@@ -81,19 +81,13 @@ async fn of_table(lake: &Lake, text: &str, upto: u64, scope: &crate::rights::Sco
     let said = crate::text::object_of(&crate::path::table(lake, text, scope).await?);
     anyhow::ensure!(!crate::temp::tabled(&said), crate::codes::coded("0A000", format!("{said} is a temporary table: its rows are its session's, in no commit")));
     let (other, name) = crate::ddl::resolve(lake, &said).await?;
-    let called = match &other {
-        Some(_) => said.clone(),
-        None => name.clone(),
-    };
-    let missing = || crate::codes::coded("42P01", format!("no table {called}"));
-    anyhow::ensure!(scope.knows_named(&called), missing());
-    anyhow::ensure!(scope.sees_named(&called), crate::codes::coded("42501", format!("permission denied for table {called}")));
-    match &other {
-        Some(there) => newest(there, &name, there.visible()).await?.ok_or_else(missing),
-        None => match crate::txn::own_in(lake, &name) {
-            Some(None) => Err(missing()), // (its transaction dropped it)
-            own => Ok(newest(lake, crate::txn::stored_as(lake, &name).as_deref().unwrap_or(&name), upto).await?.or(own.map(|_| (0, None))).ok_or_else(missing)?),
-        },
+    anyhow::ensure!(other.is_none(), crate::codes::coded("0A000", format!("{said} is another lake's table: that lake numbers its commits, and not as this one does")));
+    let missing = || crate::codes::coded("42P01", format!("no table {name}"));
+    anyhow::ensure!(scope.knows_named(&name), missing());
+    anyhow::ensure!(scope.sees_named(&name), crate::codes::coded("42501", format!("permission denied for table {name}")));
+    match crate::txn::own_in(lake, &name) {
+        Some(None) => Err(missing()), // (its transaction dropped it)
+        own => Ok(newest(lake, crate::txn::stored_as(lake, &name).as_deref().unwrap_or(&name), upto).await?.or(own.map(|_| (0, None))).ok_or_else(missing)?),
     }
 }
 
@@ -117,31 +111,33 @@ async fn newest(lake: &Lake, name: &str, upto: u64) -> Result<Option<Newest>> {
 }
 
 /// The newest commit at or before `upto` with rows of the one entry `name`, `meta`.
+///
+/// Where the lake can't tell it any more, it says a later one, and never an earlier: who goes on from there misses nothing, as the
+/// statement has read every commit up to `upto`.
 async fn newest_of(lake: &Lake, name: &str, meta: &TableMeta, upto: u64) -> Result<Newest> {
-    // (its files took rows of a commit after `upto`: those before are asked of the log, which keeps a commit as long as a reader may ask for it)
-    let filed = (meta.rows_at <= upto).then_some(meta.rows_at).filter(|n| *n > 0);
-    let after = if meta.rows_at <= upto { meta.tiered.max(meta.rows_at) } else { 0 }.max(meta.begins());
+    let filed = match meta.rows_at {
+        0 if !meta.files.is_empty() || meta.sealed.is_some() => meta.tiered, // (a release that didn't say it folded them)
+        n => n,
+    };
+    // (its files took rows of a commit after `upto`: those before are asked of the log, and may have left it)
+    let after = if filed <= upto { meta.tiered.max(filed) } else { 0 }.max(meta.begins());
     let logged = lake.cat.segments_naming(name, after, &seg_key(upto + 1)).await?;
     let holds = |s: &Segment| s.files.contains_key(name) || s.parts.get(name).is_some_and(|p| p.iter().any(|x| x.2 > 0));
     if let Some((key, s)) = logged.iter().rfind(|(_, s)| holds(s)) {
         return Ok((key[2..].parse()?, Some(s.ts_ms as i64 * 1000)));
     }
-    let Some(n) = filed else { return Ok((0, None)) };
-    Ok((n, match lake.cat.get::<Segment>(&seg_key(n)).await? {
-        Some(s) => Some(s.ts_ms as i64 * 1000),
-        None => written(lake, meta).await?, // (the log let it go: as its files' rows say)
-    }))
-}
-
-/// When the newest row of `meta`'s files was written, as their records say.
-async fn written(lake: &Lake, meta: &TableMeta) -> Result<Option<i64>> {
-    use crate::bounds::Ranged;
-    let of = |f: &dyn Ranged| match f.end(crate::text::UPDATED, &crate::row_stamps::time(), true) {
-        Some(ScalarValue::TimestampMicrosecond(t, _)) => t,
-        _ => None,
+    let n = filed.min(upto);
+    let ms = match n == meta.rows_at && meta.rows_ms > 0 {
+        true => Some(meta.rows_ms),
+        false if n == 0 => None,
+        false => lake.cat.get::<Segment>(&seg_key(n)).await?.map(|s| s.ts_ms),
     };
-    let sealed = crate::manifest::list(lake, meta).await?;
-    Ok(meta.files.iter().filter_map(|f| of(f)).chain(sealed.iter().filter_map(|m| of(m))).max())
+    // (a table made whole, by CREATE TABLE … AS or a clone, took its place after its rows' commit)
+    let (n, ms) = match meta.made {
+        Some((made, at)) if n > 0 && n < made && made <= upto => (made, Some(at)),
+        _ => (n, ms),
+    };
+    Ok((n, ms.map(|ms| ms as i64 * 1000)))
 }
 
 /// `last_commit`, or `last_commit_at` (`at`).
@@ -226,5 +222,35 @@ impl AnalyzerRule for Written {
             None => Transformed::no(e),
         });
         Ok(plans_typed(plan, &mut |p| named_exprs(p, &mut |e| expr_up(e, &mut one)))?.data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a table's entry says once the log let its commits go: its newest one and when it was; the statement's own end where its files
+    /// took rows of a later one meanwhile, or where a table was put in its place after its rows; what is folded, for an entry that didn't
+    /// say it. Never one before the newest change, which a reader would miss.
+    #[tokio::test]
+    async fn an_entry_says_no_commit_before_its_tables_newest() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pondra-last-commit-{}", uuid::Uuid::new_v4().simple()));
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
+        let file = || vec![crate::store::DataFile { rows: 1, ..Default::default() }];
+        let of = async |upto: u64, change: &dyn Fn(&mut TableMeta)| {
+            let mut meta = TableMeta { files: file(), ..Default::default() };
+            change(&mut meta);
+            newest_of(&lake, "t", &meta, upto).await
+        };
+        assert_eq!(of(9, &|m| m.files.clear()).await?, (0, None), "nothing written");
+        assert_eq!(of(9, &|m| _ = m.takes_rows(5, 70)).await?, (5, Some(70_000)));
+        assert_eq!(of(9, &|m| m.rows_at = 5).await?, (5, None), "written by a release that doesn't say when");
+        assert_eq!(of(9, &|m| m.tiered = 6).await?, (6, None), "or up to where");
+        assert_eq!(of(4, &|m| _ = m.takes_rows(5, 70)).await?, (4, None), "rows since the snapshot, those before no longer in the log");
+        let made = |m: &mut TableMeta| (m.made, _) = (Some((7, 90)), m.takes_rows(5, 70));
+        assert_eq!(of(9, &made).await?, (7, Some(90_000)), "filled at 5, in its place since 7");
+        assert_eq!(of(6, &made).await?, (5, Some(70_000)), "read before that");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

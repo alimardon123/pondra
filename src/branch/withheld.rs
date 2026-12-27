@@ -155,7 +155,7 @@ fn plain(name: &str) -> &str { name.split_once('$').map_or(name, |(t, _)| t) }
 
 /// `meta` with none of its base's rows, nor anything worked out from them, as of the log's segment `end`.
 pub(super) fn emptied(meta: &mut TableMeta, end: u64) {
-    (meta.files, meta.versions, meta.sealed, meta.tiered, meta.purges, meta.changed, meta.sketch, meta.rows_at, meta.folded_late) = (vec![], vec![], None, end, vec![], false, Default::default(), 0, 0);
+    (meta.files, meta.versions, meta.sealed, meta.tiered, meta.purges, meta.changed, meta.sketch, meta.rows_at, meta.rows_ms, meta.folded_late) = (vec![], vec![], None, end, vec![], false, Default::default(), 0, 0, 0);
     meta.past_from = (!crate::tier::upsert(meta)).then_some((end, crate::log::now_ms())); // (empty, its past is its own: a keyed one's begins at its first round, `tier::keeps_past`)
 }
 

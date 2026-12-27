@@ -757,9 +757,9 @@ A commit's number says from where to go on. Every write of the lake has one, and
 
 | Function | What it returns |
 |---|---|
-| `last_commit()` | the newest commit that the query reads: every change up to it is in the query's answer, and none after it. In a transaction it is the one the transaction reads |
+| `last_commit()` | the newest commit that the query reads: every change up to it is in the query's answer, and none after it. In a transaction it is the one the transaction reads, and the transaction's own writes come after it |
 | `last_commit('t')` | the newest commit of table `t`, or of a materialized view. A deletion counts, which `max(_version)` misses. It is 0 when nothing was written to the table yet |
-| `last_commit_at('t')` | when that commit was made, as a `TIMESTAMPTZ`, or NULL when nothing was written to the table yet |
+| `last_commit_at('t')` | when that commit was made, as a `TIMESTAMPTZ`. It is NULL when nothing was written to the table yet, or when a release before 0.91 wrote it last and the log no longer has that commit |
 
 A job that keeps `last_commit()` reads the next time what came after it, with [`changes`](/pondra/guides/follow-changes/):
 
@@ -788,7 +788,12 @@ SELECT item, n FROM changes(stock) WHERE _version > $seen;
 ```
 
 `last_commit('stock')` tells without reading the table whether anything was written to it. A plain view keeps no rows, so
-its name is refused (`42809`), and so is a table that another catalog keeps (`0A000`).
+its name is refused (`42809`). So is a table of another lake, or one that another catalog keeps (`0A000`): its commits have
+other numbers.
+
+`last_commit()` is about the lake as it is now, also in a query that reads a table [`AT`](/pondra/guides/past/) an
+earlier version. There, keep that version instead. And a table that `CREATE OR REPLACE` made again is another table: read it
+whole, and go on from there.
 
 ## Models
 

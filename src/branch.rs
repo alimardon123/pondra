@@ -1020,6 +1020,9 @@ pub async fn make(lake: &Lake, m: Make, scope: &crate::rights::Scope) -> Result<
                 // (what the base deletes, publishes and shares is the base's: never the branch's)
                 (meta.garbage, meta.garbage_deletes, meta.replaced, meta.shares, meta.publish) = Default::default();
                 if let Some(tail) = tail {
+                    if !tail.is_empty() {
+                        meta.takes_rows(end, crate::log::now_ms()); // (of commits up to there)
+                    }
                     meta.files.extend(tail);
                     meta.tiered = end;
                 }
@@ -1489,6 +1492,9 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
         };
         listed(&mut meta, &id);
         loose.extend(loosened(t, &mut meta, |p| took(&me.schemas, p), |p| rows.withholds(p)));
+        if !tail.is_empty() {
+            meta.takes_rows(end, crate::log::now_ms()); // (of commits up to there)
+        }
         meta.files.extend(tail);
         metas.push((t.clone(), meta));
     }

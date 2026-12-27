@@ -924,6 +924,9 @@ pub struct TableMeta {
     /// row of a commit past it, and is never past the lake's own last commit.
     #[serde(default)]
     pub rows_at: u64,
+    /// When commit `rows_at` was, in ms (`takes_rows`). 0: not known, a release from before moved it.
+    #[serde(default, skip_serializing_if = "is_zero_c")]
+    pub rows_ms: u64,
     /// Where the last fold ended that found `rows_at` as new, of a file commit that landed before it did (`tier::Fold::land`): its
     /// rows came too (`came`). 0: none did. A release from before drops it as it writes the entry again.
     #[serde(default, skip_serializing_if = "is_zero_c")]
@@ -1216,6 +1219,15 @@ impl TableMeta {
     /// purges, what tells a version that changed its rows from one that only rewrote its files (`stamps::stamp`; `iceberg::publish`: a
     /// `replace`, which writers' conflict checks pass over).
     pub fn came(&self) -> u64 { self.rows_at + self.folded_late }
+
+    /// Its files take rows of commit `at`, written at `ms`. False where they have a later one's already: `rows_at` never goes back.
+    pub fn takes_rows(&mut self, at: u64, ms: u64) -> bool {
+        let newer = at > self.rows_at;
+        if newer {
+            (self.rows_at, self.rows_ms) = (at, ms);
+        }
+        newer
+    }
 
     /// The changes whose old rows are out of the table's files: reads skip their `{t}$deleted` rows.
     pub fn purged(&self) -> u64 { self.purges.last().map_or(0, |p| p.0) }

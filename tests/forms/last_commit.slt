@@ -161,6 +161,54 @@ SELECT last_commit('lc') > n FROM seen
 ----
 true
 
+# A snapshot older than the table's files: never 0, nor an earlier one than its newest.
+statement ok
+UPDATE seen SET n = last_commit('lc'), whole = last_commit()
+
+statement ok
+BEGIN ISOLATION LEVEL REPEATABLE READ
+
+query TT
+SELECT last_commit('lc') = n, last_commit() >= n FROM seen
+----
+true true
+
+statement ok
+COMMIT
+
+# A table made again is as new as its place, whatever its rows say.
+statement ok
+CREATE OR REPLACE TABLE lc_log AS SELECT 'again' AS note
+
+query TT
+SELECT last_commit('lc_log') >= whole, last_commit_at('lc_log') >= ts FROM seen
+----
+true true
+
+# A keyed table's deletion goes on counting once its rows are in files, and when it was.
+statement ok
+CREATE TABLE lc_gone (id INT PRIMARY KEY)
+
+statement ok
+INSERT INTO lc_gone VALUES (1), (2)
+
+statement ok
+UPDATE seen SET n = last_commit('lc_gone'), ts = last_commit_at('lc_gone')
+
+statement ok
+DELETE FROM lc_gone WHERE id = 1
+
+statement ok
+CHECKPOINT
+
+query TT
+SELECT last_commit('lc_gone') > n, last_commit_at('lc_gone') > ts FROM seen
+----
+true true
+
+statement ok
+DROP TABLE lc_gone
+
 statement ok
 DROP TABLE lc_temp
 

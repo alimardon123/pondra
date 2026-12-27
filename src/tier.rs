@@ -146,7 +146,7 @@ fn folds_as(m: &TableMeta) -> Option<serde_json::Value> {
         fields.remove("files");
     }
     if m.key.is_empty() {
-        fields.remove("rows_at");
+        ["rows_at", "rows_ms"].iter().for_each(|f| drop(fields.remove(*f)));
     }
     Some(entry)
 }
@@ -159,7 +159,7 @@ struct Fold {
     past_from: Option<(u64, u64)>,
     shadows: bool,
     upto: u64,            // the last segment folded
-    newest: u64,          // the last of them with rows of this table
+    newest: (u64, u64),   // the last of them with rows of this table, and when it was
     rows: u64,            // the log's rows in it
     all: bool,            // that was all its log had, up to where the fold was asked
     written: Vec<String>, // every object it wrote: what goes when it can't land
@@ -178,10 +178,14 @@ async fn fold(lake: &Lake, table: &str, meta: &TableMeta, hwm: u64, nodes: &[Str
     }
     let most = FOLD_ROWS * if as_they_lie(meta) { folds_at_once(lake) * nodes.len() as u64 } else { 1 };
     let (mut segs, mut n, mut bytes, mut first_ms) = (vec![], 0, 0, None); // (segment, this table's rows in it), up to `most`
+    let mut newest = (0, 0);
     for (key, seg) in lake.cat.segments(&seg_key(meta.tiered + 1), &seg_key(hwm + 1)).await? {
         first_ms.get_or_insert(seg.ts_ms);
         let (len, rows) = seg.parts.get(table).map_or((0, 0), |p| p.iter().fold((0, 0), |(len, rows), p| (len + p.1, rows + p.2)));
         segs.push((key[2..].parse::<u64>()?, rows));
+        if rows > 0 {
+            newest = (segs[segs.len() - 1].0, seg.ts_ms);
+        }
         (n, bytes) = (n + rows, bytes + len);
         if n >= most {
             break;
@@ -193,7 +197,6 @@ async fn fold(lake: &Lake, table: &str, meta: &TableMeta, hwm: u64, nodes: &[Str
     // The log's rows as new files, one range of segments per node (or fewer, `FOLD_EACH`; or more, about `FOLD_ROWS` each).
     // Keyed tables keep one row per key per file; older files still hold older versions until a compaction folds them.
     let upto = segs.last().map_or(hwm, |s| s.0);
-    let newest = segs.iter().rfind(|s| s.1 > 0).map_or(upto, |s| s.0);
     let mut meta = meta.clone(); // (as it will be once this landed)
     // A keyed table's past (I2): kept while `PONDRA_KEYED_PAST` is on, nobody else reads the table and it has no ttl, in a
     // lake at `format::HISTORY`, which it moves to here, or stays below while a node of a release before runs (that node's
@@ -253,9 +256,8 @@ impl Fold {
         // (its rows may be older than those a bulk write put there meanwhile: `rows_at` never goes back, nor past the lake's commits)
         // (the last commit with rows of this table, not the round's end: `last_commit('t')` says it, and a REPEATABLE READ
         // snapshot after it reads the files on, whatever other tables took meanwhile)
-        match self.newest > meta.rows_at {
-            true => meta.rows_at = self.newest,
-            false => meta.folded_late = self.upto,
+        if !meta.takes_rows(self.newest.0, self.newest.1) {
+            meta.folded_late = self.upto;
         }
         // (Counted off before the commit is awaited: a round that fails on another table drops this
         // future while it waits, the commit lands all the same, and a count taken off after it was

@@ -2270,7 +2270,7 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
                 for Filing { table, mut meta, mut added, removed, deleted, also, gone, by } in filings {
                     added.iter_mut().for_each(|d| stamp_file(d, seg, ts));
                     meta.files.extend(added.iter().cloned());
-                    meta.rows_at = seg;
+                    meta.takes_rows(seg, ts);
                     puts.push((table_key(&table), json(&meta))); // (the leader's, under the lake's lock)
                     puts.extend(also); // (a COPY INTO file's record: in the commit that records its rows)
                     lost.extend(gone);
