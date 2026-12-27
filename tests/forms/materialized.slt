@@ -1018,6 +1018,7 @@ last
 # (one with no table to follow is refused, as it always was)
 statement error 0A000
 CREATE MATERIALIZED VIEW no_table AS SELECT s FROM generate_series(1, 3) AS g(s)
+
 # (one whose HAVING, answers or ORDER BY ask a subquery runs whole: kept from each change, no read of it could finish its rows, 42P01)
 statement ok
 CREATE TABLE asked (g INT, x INT, y DOUBLE)
