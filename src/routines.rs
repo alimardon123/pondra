@@ -1666,9 +1666,13 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
     }
     if let Some(r) = crate::returning::of(sql) {
         let kind = r.kind();
-        let rows = Box::pin(crate::returning::run(app, &r, who.files, &who.asker(), job)).await?; // (INSERT … RETURNING: the rows it wrote)
+        let cap = who.scope.max_rows();
+        let rows = match r.joined(app, &who.scope).await? {
+            Some(joined) => Box::pin(joined.run(app, who, job)).await?, // (UPDATE … FROM … RETURNING, with a column of the other table)
+            None => Box::pin(crate::returning::run(app, &r, who.files, &who.asker(), job)).await?, // (INSERT … RETURNING: the rows it wrote)
+        };
         let wrote = rows.num_rows() as u64; // (its tag's count, whatever `MAX_ROWS` sends: `pg::counted`)
-        let (rows, _) = crate::app::cut(vec![rows], who.scope.max_rows().filter(|_| door))?; // (`MAX_ROWS`: as a query's answer; the write ran whole)
+        let (rows, _) = crate::app::cut(vec![rows], cap.filter(|_| door))?; // (`MAX_ROWS`: as a query's answer; the write ran whole)
         return Ok(Answer::rows(rows).kinded(kind, Some(wrote)));
     }
     if let Some(stmt) = crate::write::parse(sql) {
@@ -3045,6 +3049,9 @@ mod tests {
         assert_eq!(named_apart("SELECT id + 1, id + 1, id + 1 FROM t").unwrap(), "SELECT id + 1, id + 1 AS \"id + 1\", id + 1 AS \"id + 1_1\" FROM t");
         assert_eq!(named_apart("INSERT INTO t SELECT value, NULL, NULL FROM r").unwrap(), "INSERT INTO t SELECT value, NULL, NULL AS \"NULL_1\" FROM r");
         assert_eq!(named_apart("SELECT count(*), count(*) FROM t").unwrap(), "SELECT count(*), count(*) AS \"count(*)_1\" FROM t");
+        // (a JSON operator's name says its column's table and its path as they are written)
+        assert_eq!(named_apart("SELECT p.j ->> 'k', max(p.j - 'k'), p.j ->> 'k', max(p.j - 'k'), p.n - 1, p.n - 1 FROM p").unwrap(),
+            "SELECT p.j ->> 'k', max(p.j - 'k'), p.j ->> 'k' AS \"p.j ->> 'k'_1\", max(p.j - 'k') AS \"max(p.j - 'k')_1\", p.n - 1, p.n - 1 AS \"p.n - 1\" FROM p");
     }
 
     /// A column beside a `*` that has it is named apart (`id_1`); one the `*`'s EXCLUDE takes out isn't there twice, and keeps
