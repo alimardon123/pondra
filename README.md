@@ -20,7 +20,8 @@ its last commit under `[patch.crates-io]`.
   and one below nothing is refused; an aggregate in a GROUP BY is refused as one; a UNION's STRUCT has the fields of every branch while it is planned;
   a CSV's comment ends as its lines do, or with the file; and a type, an INTERVAL or an EXPLAIN is nested in others of its kind no deeper than
   an expression may be, where each level took more of the stack. A call by another name inside others such, and a subquery inside others, no longer
-  double the time to plan at each level. Each file changed says so in its header.
+  double the time to plan at each level, nor does a mistake in a CAST or an ARRAY inside others double the time to parse. Each file changed says
+  so in its header.
 
 Why, and how a new version is made: `docs/adr-099-datafusion-with-our-changes.md`, `docs/adr-102-the-parser-with-our-changes.md` and
 `docs/agents/raise-datafusion.md` on `main`.
