@@ -25116,6 +25116,49 @@ mod tests {
         .await
     }
 
+    /// A locking read names a key as a write of its row does, where a cast of it to text is another text or none: a bytea that isn't
+    /// UTF-8 (its cast is NULL, which is nobody's to lock, so two workers took one job), an interval, a float's zero and a list of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_locking_read_names_a_key_as_a_write_does() {
+        async {
+            let (app, marks) = lake_app_from(1_000_000).await;
+            let ask = |session: &'static str, sql: String| {
+                let app = &app;
+                async move { in_session_rows(app, session, &sql).await.unwrap_or_else(|e| crate::codes::of(&e).to_string()) }
+            };
+            ask("b", "SET lock_timeout = '100ms'".into()).await;
+            // (a type, its first key as the table holds it and as another statement may write it, and its second)
+            let keys = [
+                ("BYTEA", r"'\xff01'", r"'\xff01'", r"'\xff02'"),
+                ("BYTEA", r"'\x61'", "'a'", r"'\x62'"),
+                ("INTERVAL", "'24 hours'", "'1 day'", "'3 days'"),
+                ("DOUBLE PRECISION", "'-0'", "0", "1.5"),
+                ("DOUBLE PRECISION[]", "'{-0,1}'", "'{0,1}'", "'{2}'"),
+            ];
+            let next = "SELECT v FROM q WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED";
+            for (of, first, again, second) in keys {
+                ask("a", format!("CREATE TABLE q (id {of} PRIMARY KEY, v INT, state TEXT)")).await;
+                ask("a", format!("INSERT INTO q VALUES ({first}, 1, 'new'), ({second}, 2, 'new')")).await;
+                ask("a", "BEGIN".into()).await;
+                assert_eq!(ask("a", next.into()).await, "1", "{of}");
+                assert_eq!(ask("b", next.into()).await, "2", "{of}: the first is held");
+                for key in [first, again] {
+                    assert_eq!(ask("b", format!("UPDATE q SET state = 'on' WHERE id = {key}")).await, "55P03", "{of}: {key} is held");
+                }
+                ask("a", "ROLLBACK".into()).await;
+                // (and a row that a write holds is passed over by the read)
+                ask("a", "BEGIN".into()).await;
+                ask("a", format!("UPDATE q SET state = 'on' WHERE id = {again}")).await;
+                assert_eq!(ask("b", next.into()).await, "2", "{of}: a write holds the first");
+                ask("a", "ROLLBACK".into()).await;
+                assert_eq!(ask("b", next.into()).await, "1", "{of}: free again");
+                ask("a", "DROP TABLE q".into()).await;
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// What a read that passes over held rows answers beside another transaction (ADR-166): the next free rows, however many are
     /// held before them, its OFFSET's rows locked too and left out, its own rows as its own, and a row that another commit
     /// changed as it is now, or not at all; REPEATABLE READ refuses one (40001).

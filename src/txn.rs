@@ -6162,20 +6162,22 @@ fn keys_of(b: &RecordBatch, key: &[String]) -> Result<Keys> {
     Ok((0..b.num_rows()).map(|i| cols.iter().map(|c| c.as_string::<i32>().value(i).to_string()).collect()).collect())
 }
 
-/// A batch's key columns as text, one key as `=` has it, -0.0 as 0.0 and a jsonb by its value (`sql_order::one_spelling`, by its own
-/// field), and a bytea in hex: a cast reads its bytes as UTF-8, and made one NULL of every key that isn't.
+/// A batch's key columns as text (`key_column`).
 fn key_columns(b: &RecordBatch, key: &[String]) -> Result<Vec<ArrayRef>> {
-    let text = |k: &String| -> Result<ArrayRef> {
-        let i = b.schema().index_of(k).with_context(|| format!("no key column {k}"))?;
-        let c = crate::sql_order::one_spelling(b.schema().field(i), b.column(i))?;
-        if !crate::engine::bytes(c.data_type()) {
-            return Ok(datafusion::arrow::compute::cast(&c, &DataType::Utf8)?);
-        }
-        let options = Default::default();
-        let hex = datafusion::arrow::util::display::ArrayFormatter::try_new(c.as_ref(), &options)?;
-        Ok(Arc::new((0..c.len()).map(|i| c.is_valid(i).then(|| hex.value(i).to_string())).collect::<datafusion::arrow::array::StringArray>()))
-    };
-    key.iter().map(text).collect()
+    let at = |k: &String| b.schema().index_of(k).with_context(|| format!("no key column {k}"));
+    key.iter().map(|k| key_column(b, at(k)?)).collect()
+}
+
+/// A batch's column `i`, one of a key, as text: one key as `=` has it, -0.0 as 0.0 and a jsonb by its value (`sql_order::one_spelling`,
+/// by its own field), and a bytea in hex: a cast reads its bytes as UTF-8, and made one NULL of every key that isn't.
+fn key_column(b: &RecordBatch, i: usize) -> Result<ArrayRef> {
+    let c = crate::sql_order::one_spelling(b.schema().field(i), b.column(i))?;
+    if !crate::engine::bytes(c.data_type()) {
+        return Ok(datafusion::arrow::compute::cast(&c, &DataType::Utf8)?);
+    }
+    let options = Default::default();
+    let hex = datafusion::arrow::util::display::ArrayFormatter::try_new(c.as_ref(), &options)?;
+    Ok(Arc::new((0..c.len()).map(|i| c.is_valid(i).then(|| hex.value(i).to_string())).collect::<datafusion::arrow::array::StringArray>()))
 }
 
 // ---------------------------------------------------------------- locking reads (SELECT … FOR UPDATE)
@@ -6683,12 +6685,12 @@ async fn run_at(lake: &Lake, text: &str, at: u64, scope: &crate::rights::Scope) 
     Ok((rows[0].schema().as_ref().clone(), rows))
 }
 
-/// Each row's key of one table, as text: its columns `at`. None: a temporary `_row_id`, the transaction's own row, or no row of the
-/// table's (an outer join's), nobody's to lock.
+/// Each row's key of one table, as a write of the row names it (`key_column`): its columns `at`. None: a temporary `_row_id`, the
+/// transaction's own row, or no row of the table's (an outer join's), nobody's to lock.
 fn keys_at(batches: &[RecordBatch], at: std::ops::Range<usize>, append: bool) -> Result<Vec<Option<Vec<String>>>> {
     let mut keys = vec![];
     for b in batches {
-        let text = at.clone().map(|i| datafusion::arrow::compute::cast(b.column(i), &DataType::Utf8)).collect::<Result<Vec<ArrayRef>, _>>()?;
+        let text = at.clone().map(|i| key_column(b, i)).collect::<Result<Vec<ArrayRef>>>()?;
         for i in 0..b.num_rows() {
             let key: Option<Vec<String>> = text.iter().map(|c| (!c.is_null(i)).then(|| c.as_string::<i32>().value(i).to_string())).collect();
             keys.push(key.filter(|k| !(append && k[0].starts_with('-'))));
