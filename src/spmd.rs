@@ -3340,9 +3340,10 @@ fn group_keys(p: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn datafusion::physical_pl
 /// broadcast of a result rather than of a table; without it both sides would be shuffled.
 fn collected(p: &Arc<dyn ExecutionPlan>, line: &str, kids: &[Spread], exchanges: &mut Vec<Exchange>) -> Option<Spread> {
     let c = p.children()[0];
-    if line.contains("null_aware") && kids[1] != Spread::Whole && !exchanges.iter().any(|x| Arc::ptr_eq(&x.plan, p.children()[1])) {
+    if line.contains("null_aware") && line.contains("LeftAnti") && kids[1] != Spread::Whole && !exchanges.iter().any(|x| Arc::ptr_eq(&x.plan, p.children()[1])) {
         // NOT IN: a NULL anywhere in the subquery empties the answer, so every node needs all of
-        // it — it is usually small — while each keeps its own share of the other side.
+        // it — it is usually small — while each keeps its own share of the other side. (Where the subquery is the
+        // side that is built on, `optimize::lists_its_subquery`, it is sent whole as any other is, below.)
         let out = join(line, kids[0], Spread::Whole, false)?;
         add(exchanges, Exchange { plan: p.children()[1].clone(), own: false, whole: true });
         return Some(out);
