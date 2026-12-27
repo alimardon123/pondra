@@ -118,21 +118,21 @@ put some/list.json
  {"id": 7, "n": null}]
 
 statement ok
-CREATE TABLE some_keys (id INT, n INT DEFAULT 7, name VARCHAR(3) DEFAULT 'abc', due DATE DEFAULT '2020-02-02', at TIMESTAMPTZ DEFAULT '2020-02-02 00:00:00+00', l BIGINT[] DEFAULT ARRAY[9], "Q" BOOLEAN DEFAULT false)
+CREATE TABLE some_keys (id INT, n INT DEFAULT 7, name VARCHAR(3) DEFAULT 'abc', due DATE DEFAULT '2020-02-02', at TIMESTAMPTZ DEFAULT '2020-02-02 00:00:00+00', l BIGINT[] DEFAULT ARRAY[9], "Q" BOOLEAN DEFAULT false, o JSON)
 
 statement ok
 COPY INTO some_keys FROM 'some/*.json'
 
-query IITTTTT
-SELECT id, n, name, due, at::varchar, l::varchar, "Q" FROM some_keys ORDER BY id
+query IITTTTTT
+SELECT id, n, name, due, at::varchar, l::varchar, "Q", o FROM some_keys ORDER BY id
 ----
-1 5 a 2024-01-02 2024-01-02 01:04:05+00 {1} t
-2 7 abc 2020-02-02 2020-02-02 00:00:00+00 {9} f
-3 NULL NULL NULL NULL NULL NULL
-4 7 "n" 2020-02-02 2020-02-02 00:00:00+00 {9} f
-5 7 abc 2020-02-02 2020-02-02 00:00:00+00 {9} f
-6 8 abc 2020-02-02 2020-02-02 00:00:00+00 {9} f
-7 NULL abc 2020-02-02 2020-02-02 00:00:00+00 {9} f
+1 5 a 2024-01-02 2024-01-02 01:04:05+00 [1] true NULL
+2 7 abc 2020-02-02 2020-02-02 00:00:00+00 [9] false NULL
+3 NULL NULL NULL NULL NULL NULL NULL
+4 7 "n" 2020-02-02 2020-02-02 00:00:00+00 [9] false {"n": 1}
+5 7 abc 2020-02-02 2020-02-02 00:00:00+00 [9] false NULL
+6 8 abc 2020-02-02 2020-02-02 00:00:00+00 [9] false NULL
+7 NULL abc 2020-02-02 2020-02-02 00:00:00+00 [9] false NULL
 
 # (a text too long for its column is refused, not cut)
 put long.json
