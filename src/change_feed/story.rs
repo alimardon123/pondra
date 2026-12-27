@@ -188,11 +188,12 @@ pub(crate) async fn watch(lake: Arc<Lake>, ctx: SessionContext, asked: Asked, sc
     if let Since::Commit(n) = asked.since {
         reached(&lake, &asked, n).await?;
     }
+    let (rights, moved) = (lake.cat.rights_version(), lake.cat.rights_changed()); // (before what they are of is read: a change meanwhile is seen)
     let (at, standing) = (lake.visible(), crate::users::standing(&lake, &scope).await?);
     let meta = there(&lake, &asked).await?;
     let first = read(&lake, &ctx, &Asked { upto: Some(at), ..asked.clone() }, &scope).await?;
     let (hwm, schema) = (lake.hwm.subscribe(), crate::change::feed_schema(&meta)?);
-    let (rights, moved, begins) = (lake.cat.rights_version(), lake.cat.rights_changed(), meta.begins());
+    let begins = meta.begins();
     let on = Watch { lake, ctx, asked, scope, standing, rights, hwm, moved, at, begins, schema, _took: Default::default() };
     let later = futures::stream::try_unfold(on, |mut on| async move { anyhow::Ok(Some((on.next().await?, on))) });
     Ok(first.chain(later.try_flatten()).boxed())

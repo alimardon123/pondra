@@ -18394,6 +18394,7 @@ def guarded():
             out["status"] = r.status
             while chunk := r.read1(65536):
                 out["bytes"] = out.get("bytes", 0) + len(chunk)
+                out["last"] = chunk[-400:].decode(errors="replace")
             out["ended"] = time.monotonic()
         except Exception as e:
             if not isinstance(e, socket.timeout):
@@ -18464,6 +18465,11 @@ def guarded():
     time.sleep(1)
     ask(P, "INSERT INTO stock VALUES (11, 1.0)", auth=boss)  # (a new row: /watch sends it, the live queries a new count)
     h3_flowing = until(lambda: all(s.get("status") == 200 and s.get("bytes", 0) > 0 for s in h3.values()), True, 20)
+    quiet = h3["WATCH"].get("bytes", 0)
+    ask(P, "CREATE USER kit PASSWORD 'kits-own-password'", auth=boss)
+    ask(P, "GRANT SELECT ON stock TO kit", auth=boss)
+    ask(P, "INSERT INTO stock VALUES (13, 1.0)", auth=boss)
+    checks["WATCH t goes on when someone else is given the table"] = until(lambda: h3["WATCH"].get("bytes", 0) > quiet and "ended" not in h3["WATCH"], True, 20) is True
     t0 = time.monotonic()
     h3_sent, h3_said = {}, []
     for q in ("REVOKE SELECT ON stock FROM hana", "DROP USER ivo", "ALTER USER jon NOSUPERUSER"):
@@ -18483,6 +18489,7 @@ def guarded():
     checks["/watch, a live query and a Kafka consumer end when their sign-in may no longer have them: REVOKE, DROP USER and NOSUPERUSER end each within 12 s, and the consumer's very next fetch is served nothing more (11-02 H3)"] = \
         h3_flowing is True and not any(str(x).startswith("ERROR") for x in h3_said) and set(h3_ended) == set(h3) \
         and all(v <= 12 for v in h3_ended.values()) and isinstance(kafka_before, int) and kafka_before >= 1 and kafka_at_once == kafka_after == 0  # (hana holds nothing on stock now: a topic that isn't there, served neither new row)
+    checks["WATCH t ends with the REVOKE and says how to go on: SINCE the last commit it sent"] = "WATCH stock SINCE " in h3["WATCH"].get("last", "")
     checks["Flight's follow stream ends when its sign-in may no longer read the table: REVOKE ends it within 12 s, telling the client to sign in again (11-03 H1)"] = \
         h3_flowing is True and h3_ended.get("flight follow", 99) <= 12 and "sign in again" in h3["flight follow"].get("error", "")
     # (each is asked again the moment the lake's rights move, a second at most, not every 5 s whether or not they did: 11-08 M7.
