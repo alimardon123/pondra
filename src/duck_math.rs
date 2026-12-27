@@ -546,6 +546,13 @@ impl ScalarUDFImpl for RoundEven {
                 Ok(ScalarValue::Decimal128(Some(round_decimal(*x, s, *n, out)?), p, out))
             });
         }
+        if ret.is_integer() {
+            // (a DOUBLE would hold 15 digits of it)
+            return per_row(args, &[DataType::Decimal128(38, 0), DataType::Int64], &ret, 2, |v| {
+                let (ScalarValue::Decimal128(Some(x), ..), ScalarValue::Int64(Some(n))) = (&v[0], &v[1]) else { return ScalarValue::try_from(&ret) };
+                ScalarValue::Decimal128(Some(round_decimal(*x, 0, *n, 0)?), 38, 0).cast_to(&ret)
+            });
+        }
         per_row(args, &[DataType::Float64, DataType::Int64], &ret, 2, |v| {
             let (ScalarValue::Float64(Some(x)), ScalarValue::Int64(Some(n))) = (&v[0], &v[1]) else { return ScalarValue::try_from(&ret) };
             ScalarValue::Float64(Some(round_float(*x, *n))).cast_to(&ret)
@@ -576,12 +583,12 @@ fn half_even(x: i128, drop: u32) -> i128 {
 }
 
 /// `x` rounded to `n` places as DuckDB rounds a DOUBLE: `x` times 10^`n`, rounded half to even, and divided back. A place
-/// past a DOUBLE's range keeps `x` on the right of the point, and rounds `x` to 0 on the left.
+/// past a DOUBLE's digits keeps `x` on the right of the point, and one past its range rounds `x` to 0 on the left.
 fn round_float(x: f64, n: i64) -> f64 {
     if n >= 0 {
         let p = 10f64.powi(n.min(400) as i32);
         let y = x * p;
-        if y.is_finite() { y.round_ties_even() / p } else { x }
+        if y.abs() < 9_007_199_254_740_992.0 { y.round_ties_even() / p } else { x } // (from 2^53 on it holds whole numbers alone)
     } else {
         let q = 10f64.powi(n.unsigned_abs().min(400) as i32);
         let r = (x / q).round_ties_even();
@@ -964,6 +971,9 @@ mod tests {
         let shown = datafusion::arrow::util::pretty::pretty_format_batches(&batches).unwrap().to_string();
         assert!(shown.contains("| -1 | -2 |") && shown.contains("| 2  | 1  |"), "{shown}");
         assert_eq!(row("SELECT round_even(24.5, 0) AS a, roundbankers(25.5, 0) AS b, round_even(2.345, 2) AS c, arrow_typeof(round_even(2.345, 2)) AS d, round_even(2.345::DOUBLE, 2) AS e, round_even(NULL::DOUBLE, 2) AS f").await.unwrap(), ok(&["24", "26", "2.34", "Decimal128(4, 2)", "2.35", "NULL"]));
+        // (a whole number stays one, however many places are asked for or digits it has)
+        assert_eq!(row("SELECT round_even(3, 64) AS a, round_even(9007199254740993, 2) AS b, round_even(9007199254740993, 0) AS c, round_even(25, -1) AS d, round_even(-15, -1) AS e, round_even(7, -400) AS f, round_even(0.1::DOUBLE, 300) AS g").await.unwrap(),
+            ok(&["3", "9007199254740993", "9007199254740993", "20", "-20", "0", "0.1"]));
     }
 
     #[tokio::test]
