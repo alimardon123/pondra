@@ -1042,7 +1042,8 @@ The number of rows changed in all, and how many of them were updated, deleted an
 
 - A table row that two source rows match is refused with `21000`, because it can change only once. Add the source's rows
   up first, as in [A query](#a-query).
-- It works on every table, with a key or without one, and in a [transaction](/pondra/guides/change-rows/).
+- It works on every table, with a key or without one, and in a [transaction](/pondra/guides/transactions/).
+- Each statement is one commit. A retry with the same job id is applied once, as in [A job id](/pondra/sql/insert/#a-job-id).
 - It needs the right to `SELECT` from the source, and to do to the table what its clauses do.
 - `MERGE` has no `RETURNING`, and it can't stand in a `WITH`.
 - In Python and JavaScript, `DO NOTHING`, `DEFAULT` and an update of rows the source lacks have no method of their own, so
@@ -1050,5 +1051,5 @@ The number of rows changed in all, and how many of them were updated, deleted an
 
 ## Related
 
-- [INSERT … ON CONFLICT](/pondra/guides/change-rows/): shorter, when the table has a key and nothing is deleted.
-- [Change data capture](/pondra/guides/change-data-capture/): keep a table equal to another database's.
+- [INSERT … ON CONFLICT](/pondra/sql/insert/#when-a-key-is-taken): shorter, when the table has a key and nothing is deleted.
+- [Copy changes from another database](/pondra/guides/change-data-capture/): keep a table equal to another database's.
