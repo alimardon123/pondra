@@ -174,13 +174,13 @@ statement ok
 DROP TASK dwo_t
 
 statement ok
-CREATE TABLE dwo_v (a INT, CHECK (a NOTNULL) ON VIOLATION DROP ROW)
+CREATE TABLE dwo_vk (a INT, CHECK (a NOTNULL) ON VIOLATION DROP ROW)
 
 statement ok
-INSERT INTO dwo_v VALUES (NULL), (1)
+INSERT INTO dwo_vk VALUES (NULL), (1)
 
 query I
-SELECT a FROM dwo_v
+SELECT a FROM dwo_vk
 ----
 1
 
