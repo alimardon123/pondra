@@ -208,7 +208,7 @@ impl Newest {
 /// it is not one SELECT of rows (a UNION, a GROUP BY, DISTINCT: each of its keys has one row, or no commit says which is
 /// newer) or names no table.
 pub fn with_changed(sql: &str, first: bool) -> Option<(String, usize)> {
-    use datafusion::sql::sqlparser::ast::{Expr as AstExpr, Ident, ObjectName, SelectItem, SetExpr, TableFactor};
+    use datafusion::sql::sqlparser::ast::{Expr as AstExpr, Ident, ObjectName, SelectItem, SetExpr, TableFactor, TableWithJoins};
     let mut stmts = crate::parsed::once(sql).ok()?;
     let [datafusion::sql::sqlparser::ast::Statement::Query(q)] = &mut stmts[..] else { return None };
     if q.with.is_some() || q.limit_clause.is_some() || q.fetch.is_some() {
@@ -220,17 +220,20 @@ pub fn with_changed(sql: &str, first: bool) -> Option<(String, usize)> {
         return None;
     }
     let mut named = vec![];
-    let mut add = |f: &TableFactor| {
-        if let TableFactor::Table { name, alias, args: None, .. } = f {
-            named.push(match alias {
-                Some(a) => ObjectName::from(vec![a.name.clone()]),
-                None => name.clone(),
-            });
+    let mut froms: Vec<&TableWithJoins> = s.from.iter().rev().collect();
+    while let Some(t) = froms.pop() {
+        for f in std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)) {
+            match f {
+                TableFactor::Table { name, alias, args: None, .. } => named.push(match alias {
+                    Some(a) => ObjectName::from(vec![a.name.clone()]),
+                    None => name.clone(),
+                }),
+                // (`(a JOIN b ON …) JOIN c ON …`; under a name of its own its tables' columns can't be asked for)
+                TableFactor::NestedJoin { table_with_joins, alias: None } => froms.push(table_with_joins),
+                TableFactor::NestedJoin { .. } => return None,
+                _ => {}
+            }
         }
-    };
-    for t in &s.from {
-        add(&t.relation);
-        t.joins.iter().for_each(|j| add(&j.relation));
     }
     let of = |n: &ObjectName, column: &str| {
         let mut parts: Vec<Ident> = n.0.iter().filter_map(|p| p.as_ident().cloned()).collect();
@@ -1446,11 +1449,23 @@ async fn of_here(lake: &Lake, walked: Option<ReadThrough>, source: &str) -> Resu
 /// once, as `ddl::resolve` gives it (another lake's with its lake), the views walked into and not listed themselves.
 pub(crate) struct ReadThrough {
     pub objects: Vec<(Option<Arc<Lake>>, String)>,
-    /// A name that resolves to nothing, a view whose names can't be read, or a table read other than as it is (`views::apart`).
+    /// A name that resolves to nothing, a view whose names can't be read, a table read other than as it is (`views::apart`), or rows
+    /// that are others as time passes (`moving_rows`).
     pub unread: bool,
     /// A stored view of this lake among them, walked into (a GROUP BY over joins kept by key can't read through one:
     /// `joins`).
     pub views: bool,
+}
+
+/// The first function that says which rows a FROM's function makes in `sql` and whose answer may change with nothing else changing
+/// (`changing`'s kind, which a plan holds no more: `query::made_in`).
+pub(crate) fn moving_rows(lake: &Lake, sql: &str) -> Option<String> {
+    let asked = crate::query::made_in(sql).1;
+    let ctx = (!asked.is_empty()).then(|| lake.session())?;
+    let state = ctx.state();
+    let other = |f: &String| state.aggregate_functions().contains_key(f) || state.higher_order_functions().contains_key(f);
+    let same = |f: &String| state.scalar_functions().get(f).map_or_else(|| other(f), |f| f.signature().volatility == Volatility::Immutable);
+    asked.into_iter().find(|f| !same(f))
 }
 
 /// `ReadThrough` of `sql`; None when its names can't be read. The one walk from a view to its tables: a view's reruns
@@ -1460,7 +1475,7 @@ pub(crate) async fn read_through(lake: &Lake, sql: &str) -> Result<Option<ReadTh
 /// `read_through`; `moving`: only what can change for a view made in this scope, so not what stands still (`stands_still`).
 async fn walk(lake: &Lake, sql: &str, moving: Option<&crate::rights::Scope>) -> Result<Option<ReadThrough>> {
     let Some(mut names) = crate::spmd::tables(sql) else { return Ok(None) };
-    let (mut objects, mut unread, mut views, mut seen) = (vec![], false, false, std::collections::BTreeSet::new());
+    let (mut objects, mut unread, mut views, mut seen) = (vec![], moving_rows(lake, sql).is_some(), false, std::collections::BTreeSet::new());
     while let Some(n) = names.pop() {
         if let Some(a) = crate::views::apart(&n) {
             if let Some(scope) = moving {
@@ -1481,8 +1496,13 @@ async fn walk(lake: &Lake, sql: &str, moving: Option<&crate::rights::Scope>) -> 
             continue;
         }
         if other.is_none() {
+            // (a FROM's `generate_series(1, 9)`: its rows are its arguments', which nothing changes but the clock, `moving_rows`)
+            if crate::pg_functions::SERIES.contains(&inner.as_str()) && lake.cat.get::<TableMeta>(&table_key(&inner)).await?.is_none() {
+                continue;
+            }
             if let Some(v) = lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&inner)).await? {
                 views = true;
+                unread |= moving_rows(lake, &v.sql).is_some();
                 match crate::spmd::tables(&v.sql) {
                     Some(t) => names.extend(t), // (a stored view: the tables it reads)
                     None => unread = true,
@@ -5747,7 +5767,9 @@ mod tests {
         assert_eq!(with_changed("SELECT u, page FROM clicks WHERE page <> 'x'", false).unwrap(), ("SELECT u, page, clicks.\"_version\" AS \"__changed\", clicks.\"_row_id\" AS \"__row_1\" FROM clicks WHERE page <> 'x'".to_string(), 1));
         assert_eq!(with_changed("SELECT c.id, a.city FROM s.customers c JOIN addresses AS a ON a.customer_id = c.id", false).unwrap(),
             ("SELECT c.id, a.city, greatest(c.\"_version\", a.\"_version\") AS \"__changed\", c.\"_row_id\" AS \"__row_1\", a.\"_row_id\" AS \"__row_2\" FROM s.customers c JOIN addresses AS a ON a.customer_id = c.id".to_string(), 2));
-        for none in ["SELECT g, count(*) FROM t GROUP BY g", "SELECT DISTINCT g FROM t", "SELECT 1 UNION ALL SELECT 2", "SELECT * FROM (SELECT 1 AS x) AS s", "SELECT * FROM t LIMIT 3"] {
+        assert_eq!(with_changed("SELECT a.k FROM (a JOIN b ON b.k = a.k) JOIN c ON c.id = a.cid", true).unwrap(), // (tables in brackets count too)
+            ("SELECT a.k, greatest(c.\"_created_at\", a.\"_created_at\", b.\"_created_at\") AS \"__changed\", c.\"_row_id\" AS \"__row_1\", a.\"_row_id\" AS \"__row_2\", b.\"_row_id\" AS \"__row_3\" FROM (a JOIN b ON b.k = a.k) JOIN c ON c.id = a.cid".to_string(), 3));
+        for none in ["SELECT * FROM (a JOIN b ON b.k = a.k) AS j", "SELECT g, count(*) FROM t GROUP BY g", "SELECT DISTINCT g FROM t", "SELECT 1 UNION ALL SELECT 2", "SELECT * FROM (SELECT 1 AS x) AS s", "SELECT * FROM t LIMIT 3"] {
             assert_eq!(with_changed(none, false), None, "{none}");
         }
         let n = Newest { key: vec!["u".into()], sequence_by: None, delete_when: Some("gone".into()) };

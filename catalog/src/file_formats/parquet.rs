@@ -25,7 +25,6 @@ use datafusion::physical_expr::expressions::{CastExpr, Column, IsNotNullExpr, Is
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_expr::{split_conjunction, PhysicalExpr, ScalarFunctionExpr};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, Result};
 use datafusion::arrow::array::{Array, Int64Array};
@@ -700,6 +699,10 @@ struct Placed {
 struct WordsKey {
     v: u64,
     columns: BTreeMap<String, Placed>,
+    /// The columns asked for that got no lists: of ids or hashes (`DENSE`), or with no text at all. A file that names one here
+    /// lacks nothing (`lacks`), so a REINDEX doesn't write it again (invariant 604).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    none: Vec<String>,
 }
 
 /// The footer's key that says where a file's word lists are.
@@ -798,7 +801,7 @@ impl File {
             let fields = self.schema.fields().clone();
             let cut = &cut;
             let bytes = self.bytes();
-            share(threads, self.group.iter_mut().zip(fields.iter().enumerate()), bytes, |(parts, (i, field))| {
+            crate::spawns::share(threads, self.group.iter_mut().zip(fields.iter().enumerate()), bytes, |(parts, (i, field))| {
                 for b in cut {
                     let leaves = compute_leaves(field.as_ref(), b.column(i))?;
                     for (w, leaf) in parts.iter_mut().zip(&leaves) {
@@ -822,7 +825,7 @@ impl File {
         let group = std::mem::take(&mut self.group);
         let bytes = self.bytes();
         let closed: Vec<Mutex<Vec<ArrowColumnChunk>>> = group.iter().map(|_| Mutex::new(vec![])).collect();
-        share(threads, group.into_iter().enumerate(), bytes, |(i, parts)| {
+        crate::spawns::share(threads, group.into_iter().enumerate(), bytes, |(i, parts)| {
             let chunks = parts.into_iter().map(|c| Ok(c.close()?)).collect::<Result<Vec<_>>>()?;
             *closed[i].lock().map_err(|_| anyhow!("a column's chunks were lost"))? = chunks; // (each slot is set once, by its own column)
             Ok(())
@@ -834,43 +837,6 @@ impl File {
         row_group.close()?;
         self.rows = 0;
         Ok(())
-    }
-}
-
-/// `work` on each of `items`, on this thread and on `threads - 1` others, each taking the next when it is done with one. All of them are over when it returns: the first error.
-fn share<T: Send>(threads: usize, items: impl Iterator<Item = T> + Send, bytes: usize, work: impl Fn(T) -> Result<()> + Sync) -> Result<()> {
-    if threads <= 1 {
-        return items.into_iter().try_for_each(work);
-    }
-    let items = Mutex::new(items);
-    let failed = AtomicBool::new(false);
-    let first: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-    let run = || {
-        while !failed.load(Ordering::Relaxed) {
-            let Some(item) = items.lock().ok().and_then(|mut items| items.next()) else { break };
-            if let Err(e) = work(item) {
-                failed.store(true, Ordering::Relaxed);
-                if let Ok(mut first) = first.lock() {
-                    first.get_or_insert(e);
-                }
-            }
-        }
-    };
-    std::thread::scope(|s| {
-        let helpers: Vec<_> = (1..threads).map(|_| s.spawn(|| crate::machine::own_work(bytes, run))).collect();
-        run();
-        for helper in helpers {
-            if helper.join().is_err() {
-                failed.store(true, Ordering::Relaxed);
-                if let Ok(mut first) = first.lock() {
-                    first.get_or_insert(anyhow!("a thread writing a file's columns panicked"));
-                }
-            }
-        }
-    });
-    match first.into_inner().ok().flatten() {
-        Some(e) => Err(e),
-        None => Ok(()),
     }
 }
 
@@ -907,17 +873,18 @@ impl Writer {
     fn end_lists(&mut self) -> Result<()> {
         let f = self.w.as_mut().expect("begun");
         f.end_group(1)?; // (the group under way first: `SerializedFileWriter::finish` doesn't)
-        let mut columns = BTreeMap::new();
+        let (mut columns, mut none) = (BTreeMap::new(), vec![]);
         for x in &mut self.words {
             let rest = std::mem::take(&mut x.lists).finish();
             x.put(rest, &mut f.w)?;
             let common = std::mem::take(&mut x.common).iter().map(|c| put(&mut f.w, c)).collect::<Result<_>>()?;
-            if !x.at.is_empty() {
-                columns.insert(x.name.clone(), Placed { segments: x.at.clone(), common });
+            match x.at.is_empty() {
+                true => none.push(x.name.clone()),
+                false => drop(columns.insert(x.name.clone(), Placed { segments: x.at.clone(), common })),
             }
         }
-        if !columns.is_empty() {
-            f.w.append_key_value_metadata(KeyValue::new(WORDS.into(), serde_json::to_string(&WordsKey { v: 1, columns })?));
+        if !columns.is_empty() || !none.is_empty() {
+            f.w.append_key_value_metadata(KeyValue::new(WORDS.into(), serde_json::to_string(&WordsKey { v: 1, columns, none })?));
         }
         Ok(())
     }
@@ -994,6 +961,19 @@ impl TableWriter for Writer {
         let footer = f.w.finish()?; // (its statistics: the file's min and max, without a second pass)
         Ok(Finished { bytes: std::mem::take(f.w.inner_mut()), stats: Box::new(footer), words })
     }
+}
+
+/// Does a file, whose footer is `md`, lack some of what `want` asks of a file written now? A Bloom filter that a row group hasn't,
+/// or word lists its key neither places nor says it has `none` of (`WordsKey`). A column the file doesn't hold (added to the
+/// table since) is no lack: its rows there are all alike.
+pub fn lacks(md: &ParquetMetaData, want: &super::Indexed) -> bool {
+    let schema = md.file_metadata().schema_descr();
+    let place = |name: &String| (0..schema.num_columns()).find(|i| schema.column(*i).path().parts() == [name.as_str()]);
+    let filtered = |i: usize| md.row_groups().iter().all(|g| g.column(i).bloom_filter_offset().is_some());
+    let key = md.file_metadata().key_value_metadata().and_then(|kvs| kvs.iter().find(|kv| kv.key == WORDS));
+    let key: Option<WordsKey> = key.and_then(|kv| serde_json::from_str(kv.value.as_deref()?).ok());
+    let listed = |name: &String| key.as_ref().is_some_and(|k| k.columns.contains_key(name) || k.none.contains(name));
+    want.blooms.iter().any(|b| place(b).is_some_and(|i| !filtered(i))) || want.words.iter().any(|w| place(w).is_some() && !listed(w))
 }
 
 /// Where column `column`'s word lists are in a file of `bytes` bytes, whose footer is `md`, as `end_lists` wrote it

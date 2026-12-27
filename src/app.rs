@@ -1044,6 +1044,83 @@ impl App {
         self.tier_all(0).await
     }
 
+    /// `REINDEX TABLE name`, or `REINDEX INDEX name` (`index`): the table's files from before the index are copied with what it
+    /// builds (`tier::reindex`), a round of them at a time, on every node and outside the lake's lock. Between two rounds the
+    /// table's own upkeep has its turn: a compaction step (they take turns at `merging`), a changed table's folds and purges,
+    /// and its publish. A second look finds what was written meanwhile without it (a file begun before the index, a node of
+    /// an older release), and copies that here.
+    /// (Boxed where it is made, as `tier_all` is: every DDL's future would hold it.)
+    pub(crate) fn reindex<'a>(&'a self, name: &'a str, index: bool) -> futures::future::BoxFuture<'a, anyhow::Result<Value>> { Box::pin(self.reindex_body(name, index)) }
+
+    /// `reindex`'s body, as its box polls it.
+    async fn reindex_body(&self, name: &str, index: bool) -> anyhow::Result<Value> {
+        let lake = &self.lake;
+        let of = match crate::index::rebuilt(lake, name, index).await? {
+            Ok(of) => of,
+            Err(notice) => return Ok(j!({"reindexed": name, "rewritten": 0, "notice": notice})),
+        };
+        let (table, me) = (of.table.as_str(), self.members.me().to_string());
+        let (mut work, mut rewritten) = (crate::tier::reindex::Work::default(), 0);
+        let mut turn = crate::clock::Instant::now();
+        for nodes in [self.workers(), vec![me.clone()]] {
+            let want = match of.asks(lake).await? {
+                Ok(want) => want,
+                Err(notice) => return Ok(j!({"reindexed": table, "rewritten": rewritten, "notice": notice})),
+            };
+            work.look(lake, table, &want).await?;
+            let mut idle = 0;
+            while !work.done() {
+                let landed = {
+                    let _merging = self.merging.lock().await;
+                    let made = work.copies(lake, table, &nodes, &me).await?;
+                    let _guard = self.lock.lock().await;
+                    work.land(lake, table, made).await
+                };
+                // (what a round landed is told before its error is: the files it let go are deleted in time)
+                if !matches!(landed, Ok(0)) {
+                    let (_upkeep, mut failed) = (self.upkeep().await, vec![]);
+                    self.publish(&mut failed).await; // (`publish_all` names a table it couldn't tell of, and the next step tries again)
+                }
+                let landed = landed?;
+                rewritten += landed;
+                idle = if landed > 0 { 0 } else { idle + 1 };
+                anyhow::ensure!(idle < 5, crate::codes::coded("40001", format!("REINDEX {name}: {table}'s files kept changing while they were copied; the {rewritten} it copied stay: run it again for the rest")));
+                self.between_rounds(table, &mut turn).await?;
+            }
+        }
+        let said = match rewritten {
+            0 => format!("nothing to do: {table}'s files have what its indexes build"),
+            n => format!("{n} of {table}'s files written again with what its indexes build"),
+        };
+        Ok(j!({"reindexed": table, "rewritten": rewritten, "notice": said}))
+    }
+
+    /// What a REINDEX leaves room for between two rounds: a tier step each ten seconds for a table with changes (`due` leaves
+    /// its folds and purges out while its files are copied), and the retention of the files it let go, of which an entry
+    /// names each: it waits while there are thousands.
+    async fn between_rounds(&self, table: &str, turn: &mut crate::clock::Instant) -> anyhow::Result<()> {
+        const NAMED: usize = 4096;
+        let key = crate::store::table_key(table);
+        let entry = || self.lake.cat.get::<crate::store::TableMeta>(&key);
+        let Some(meta) = entry().await? else { return Ok(()) };
+        if meta.changed && turn.elapsed() >= Duration::from_secs(10) {
+            if let Err(e) = self.tier(0, false).await {
+                eprintln!("tiering beside REINDEX {table}: {e:#}"); // (some table's: the paced round tells of it too, and this one's files are copied all the same)
+            }
+            *turn = crate::clock::Instant::now();
+        }
+        let from = crate::clock::Instant::now();
+        while entry().await?.is_some_and(|m| m.replaced.len() > NAMED) {
+            anyhow::ensure!(from.elapsed() < Duration::from_secs(600), crate::codes::coded("55006", format!("REINDEX {table}: a reader, a clone or a pin still holds the files it replaced; what it copied stays: run it again for the rest")));
+            {
+                let _upkeep = self.upkeep().await; // (it writes entries it read: under the lake's lock, as each round's does)
+                self.retain().await?;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        Ok(())
+    }
+
     /// The nodes a leader deals its tiering jobs out to (`tier::deal`): its members, or itself alone where it knows none.
     fn workers(&self) -> Vec<String> {
         if self.members.nodes().is_empty() { vec![self.members.me().to_string()] } else { self.members.nodes() }
