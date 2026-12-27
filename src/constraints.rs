@@ -404,6 +404,9 @@ pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Chang
         ast::AlterTableOperation::AddConstraint { constraint, not_valid } => match of(constraint, table, Some(&[])) {
             Ok(Some(mut c)) => {
                 c.held.unproven = *not_valid && c.enforced && c.kind == Kind::ForeignKey;
+                if c.is_checked_unique() && matches!(constraint, ast::TableConstraint::Unique(u) if u.name.is_none()) {
+                    c.name.clear(); // (named where the relations' names are known: `unique_named`)
+                }
                 Ok(Change::Add(c, false))
             }
             Ok(None) => Err(anyhow::anyhow!("ALTER TABLE … ADD {constraint}: tables take PRIMARY KEY, UNIQUE, CHECK and FOREIGN KEY")),
@@ -893,14 +896,11 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
     let mut puts = vec![]; // (with the entry: a link's findings tables)
     let out = match change {
         Change::Add(mut c, if_not_exists) => {
-            if if_not_exists && taken(table, &m, &c.name) {
+            let there = c.is_checked_unique() && unique_named(lake, table, &m, &mut c, if_not_exists, &Default::default()).await?;
+            if there || (if_not_exists && taken(table, &m, &c.name)) {
                 return Ok(there_already(table, &c.name));
             }
-            ensure!(!taken(table, &m, &c.name), name_taken(table, &c.name, c.is_checked_unique() && index_named(table, &m, &c.name)));
-            if c.is_checked_unique() {
-                let named = crate::text::join(crate::text::split(table).0, &c.name);
-                ensure!(!crate::index::taken(lake, &named).await?, name_taken(table, &c.name, true)); // (its index is a relation of the name)
-            }
+            ensure!(!taken(table, &m, &c.name), name_taken(table, &c.name, false));
             ensure!(c.kind != Kind::PrimaryKey || (m.key.is_empty() && !m.constraints.iter().any(|k| k.kind == Kind::PrimaryKey)), "multiple primary keys for table \"{table}\" are not allowed");
             stored_of(table, &m, &c.columns)?; // (a missing column is refused before a FOREIGN KEY's parent is looked up)
             link_to(lake, table, &m, &mut c).await?; // (a FOREIGN KEY: its parent found, an id given)
@@ -983,7 +983,9 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             if !taken(table, &m, &name) {
                 return Err(crate::codes::coded("42704", format!("constraint \"{name}\" for table \"{short}\" does not exist")));
             }
-            ensure!(!taken(table, &m, &to), name_taken(table, &to, index_named(table, &m, &name) && index_named(table, &m, &to)));
+            let index = index_named(table, &m, &name);
+            ensure!(!taken(table, &m, &to), name_taken(table, &to, index && index_named(table, &m, &to)));
+            ensure!(!index || !crate::index::Names::default().taken(lake, &crate::text::join(crate::text::split(table).0, &to)).await?, name_taken(table, &to, true));
             // (one takes the new name, the key first: a table from before CREATE TABLE refused a name given twice may have two of
             // one name, and this is how they are told apart)
             if is_key(table, &m, &name) {
@@ -1329,10 +1331,27 @@ fn is_key(table: &str, m: &TableMeta, n: &str) -> bool { !m.key.is_empty() && m.
 /// Is `n` the name of one that is an index in Postgres, whose name is a relation's: the key's, an enforced UNIQUE's.
 pub(crate) fn index_named(table: &str, m: &TableMeta, n: &str) -> bool { is_key(table, m, n) || m.constraints.iter().any(|c| c.name == n && c.is_checked_unique()) }
 
-/// The names of a table's own indexes: its key's, its enforced UNIQUEs'.
+/// The names a table's own indexes have in the lake: its key's, its enforced UNIQUEs'.
 pub(crate) fn index_names(table: &str, m: &TableMeta) -> Vec<String> {
     let key = (!m.key.is_empty()).then(|| m.key_called(table));
-    key.into_iter().chain(m.constraints.iter().filter(|c| c.is_checked_unique()).map(|c| c.name.clone())).collect()
+    let names = key.into_iter().chain(m.constraints.iter().filter(|c| c.is_checked_unique()).map(|c| c.name.clone()));
+    names.map(|n| crate::text::join(crate::text::split(table).0, &n)).collect()
+}
+
+/// `c`, a UNIQUE to be added to `table` (its entry `m`), by the name its index has among the relations' (`names`): given none, it
+/// takes Postgres's, numbered while that is taken. Whether a relation has its name already, for one said IF NOT EXISTS; without
+/// that it is refused.
+pub(crate) async fn unique_named(lake: &Lake, table: &str, m: &TableMeta, c: &mut Constraint, if_not_exists: bool, names: &crate::index::Names) -> Result<bool> {
+    let (schema, short) = crate::text::split(table);
+    if c.name.is_empty() {
+        let base = crate::text::join(schema, &format!("{short}_{}_{}", c.columns.join("_"), if c.index { "idx" } else { "key" }));
+        let free = names.free(lake, &base, &|n| taken(table, m, crate::text::split(n).1)).await?;
+        c.name = crate::text::split(&free).1.to_string();
+        return Ok(false);
+    }
+    let there = names.taken(lake, &crate::text::join(schema, &c.name)).await?;
+    ensure!(!there || if_not_exists, name_taken(table, &c.name, true));
+    Ok(there)
 }
 
 /// Is `n` the name of one of a table's constraints or checks, its key's among them.
@@ -1353,9 +1372,9 @@ pub(crate) fn there_already(table: &str, name: &str) -> serde_json::Value {
     serde_json::json!({"table": table, "constraint": name, "exists": true, "notice": format!("relation \"{name}\" already exists, skipping")})
 }
 
-/// A plain CHECK given no name (an `AddRule` that fails a write), named on the node that runs the ALTER, from its catalog
-/// (`rules::check_name`), as the `AddCheck` every leader reads, one from before step 9 too. A name taken meanwhile is the
-/// leader's to refuse (`apply`); an attached lake's table is named by its own leader.
+/// A plain CHECK (an `AddRule` that fails a write) or a UNIQUE given no name, named on the node that runs the ALTER, from its catalog
+/// (`rules::check_name`, `unique_named`), as the change every leader reads, one from before it could be nameless too. A name taken
+/// meanwhile is the leader's to refuse (`apply`); an attached lake's table is named by its own leader.
 pub async fn named_here(lake: &Lake, d: &mut crate::ddl::Ddl) -> Result<()> {
     // (a link added here asks the format first, as `create_spec` asks for a CREATE's: a leader from before would keep it unchecked)
     if let crate::ddl::Ddl::Constraint { change: Change::Add(k, _), .. } = &*d {
@@ -1372,6 +1391,7 @@ pub async fn named_here(lake: &Lake, d: &mut crate::ddl::Ddl) -> Result<()> {
     let nameless = match &*change {
         Change::AddRule(e) => e.on == crate::rules::OnViolation::Fail && e.name.is_empty(),
         Change::AddUnproven(name, _) => name.is_empty(),
+        Change::Add(c, _) => c.name.is_empty(),
         _ => false,
     };
     if !nameless {
@@ -1379,7 +1399,12 @@ pub async fn named_here(lake: &Lake, d: &mut crate::ddl::Ddl) -> Result<()> {
     }
     let (None, name) = crate::ddl::resolve(lake, table).await? else { return Ok(()) };
     let Some(m) = lake.cat.get::<TableMeta>(&crate::store::table_key(&name)).await? else { return Ok(()) };
-    *change = named_check(&name, &m, change.clone());
+    match change {
+        Change::Add(c, _) => {
+            unique_named(lake, &name, &m, c, false, &Default::default()).await?;
+        }
+        other => *other = named_check(&name, &m, other.clone()),
+    }
     Ok(())
 }
 
@@ -1420,8 +1445,7 @@ pub fn unique_index(c: &ast::CreateIndex) -> Result<crate::ddl::Ddl> {
         e => bail!("CREATE UNIQUE INDEX … ({e}): {what}"),
     }).collect::<Result<Vec<_>>>()?;
     let table = crate::text::object(&c.table_name);
-    let short = table.rsplit('.').next().unwrap_or(&table).to_string();
-    let name = c.name.as_ref().map(|n| crate::text::object(n).rsplit('.').next().unwrap_or_default().to_string()).unwrap_or_else(|| format!("{short}_{}_idx", columns.join("_")));
+    let name = c.name.as_ref().map(|n| crate::text::object(n).rsplit('.').next().unwrap_or_default().to_string()).unwrap_or_default(); // (none given: `unique_named`)
     let constraint = Constraint { name, kind: Kind::Unique, columns, references: None, enforced: true, on: None, full: false, index: true, id: String::new(), held: Default::default() };
     Ok(crate::ddl::Ddl::Constraint { table, change: Change::Add(constraint, c.if_not_exists) })
 }
