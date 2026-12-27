@@ -41,6 +41,11 @@ impl Steps {
             return None;
         }
         parts.iter().try_for_each(|part| add(part, &mut steps))?;
+        // (`(a){0}(b)`: the parser drops the first group and leaves the second its number)
+        let groups = hir.properties().explicit_captures_len();
+        if steps.iter().any(|step| matches!(step, Step::Opens(g) if *g > groups)) {
+            return None;
+        }
         // (from the last to the first: the bytes that what is behind a step may start with. Behind the last anything may be)
         let mut behind: Bytes = [true; 256];
         let mut out = vec![];
@@ -176,8 +181,13 @@ pub(crate) struct Pattern {
     builder: RegexBuilder,
     machine: Option<Regex>,
     steps: Option<Steps>,
+    /// Of the last texts (up to `ROUND`): how many the steps were asked of, and how many they said nothing of.
+    asked: (u32, u32),
     groups: Groups,
 }
+
+/// After this many texts the steps are looked at again.
+const ROUND: u32 = 64;
 
 /// What each group of the last match took: the match itself is group 0.
 pub(crate) struct Groups {
@@ -207,26 +217,19 @@ impl Pattern {
         };
         let groups = machine.as_ref().map(Regex::captures_len).or(hir.map(|hir| 1 + hir.properties().explicit_captures_len()));
         let groups = Groups { spans: vec![(0, 0); groups.unwrap_or(1)], read: false, locs: None };
-        Ok(Pattern { builder, machine, steps, groups })
+        Ok(Pattern { builder, machine, steps, asked: (0, 0), groups })
     }
 
     /// The first match from byte `from`; where `groups` are asked for, `self.groups` has them until the next.
     pub(crate) fn find(&mut self, text: &str, from: usize, groups: bool) -> Result<Option<(usize, usize)>, regex::Error> {
-        if let Some(steps) = &self.steps {
-            if from > 0 {
-                return Ok(None); // (it starts at the text's start)
-            }
-            let end = steps.read(text.as_bytes(), &mut self.groups.spans);
-            self.groups.read = end.is_some();
-            if let Some(end) = end {
-                self.groups.spans[0] = (0, end.unwrap_or(0));
-                return Ok(end.map(|end| (0, end)));
-            }
+        if self.steps.is_some() && from > 0 {
+            return Ok(None); // (it starts at the text's start)
         }
-        let re = match &mut self.machine {
-            Some(re) => re,
-            none => none.insert(self.builder.build()?),
-        };
+        if let Some(end) = self.read(text) {
+            self.groups.spans[0] = (0, end.unwrap_or(0));
+            return Ok(end.map(|end| (0, end)));
+        }
+        let re = made(&mut self.machine, &self.builder)?;
         let found = match groups {
             true => re.captures_read_at(self.groups.locs.get_or_insert_with(|| re.capture_locations()), text, from),
             false => re.find_at(text, from),
@@ -236,13 +239,37 @@ impl Pattern {
 
     /// Whether `text` has a match.
     pub(crate) fn is_in(&mut self, text: &str) -> Result<bool, regex::Error> {
-        match (&self.steps, &self.machine) {
-            (None, Some(re)) => Ok(re.is_match(text)), // (it needn't know where)
-            _ => Ok(self.find(text, 0, false)?.is_some()),
+        match self.read(text) {
+            Some(end) => Ok(end.is_some()),
+            None => Ok(made(&mut self.machine, &self.builder)?.is_match(text)), // (it needn't know where)
         }
     }
 
+    /// What the steps say of `text`; `None`: nothing. Where they say nothing of one text in four, reading them first costs more
+    /// than it saves, and the machine reads the rest alone.
+    fn read(&mut self, text: &str) -> Option<Option<usize>> {
+        self.groups.read = false;
+        let end = self.steps.as_ref()?.read(text.as_bytes(), &mut self.groups.spans);
+        self.groups.read = end.is_some();
+        self.asked = (self.asked.0 + 1, self.asked.1 + u32::from(end.is_none()));
+        if self.asked.0 == ROUND {
+            let (_, unsaid) = std::mem::take(&mut self.asked);
+            if unsaid > ROUND / 4 {
+                self.steps = None;
+            }
+        }
+        end
+    }
+
     pub(crate) fn groups(&self) -> &Groups { &self.groups }
+}
+
+/// The regex machine, made where it isn't yet.
+fn made<'a>(machine: &'a mut Option<Regex>, builder: &RegexBuilder) -> Result<&'a mut Regex, regex::Error> {
+    match machine {
+        Some(re) => Ok(re),
+        none => Ok(none.insert(builder.build()?)),
+    }
 }
 
 #[cfg(test)]
@@ -283,11 +310,23 @@ mod tests {
         }
     }
 
+    /// `.*` takes all there is, so where `the` is looked for behind it the machine is asked of every text, and soon alone.
+    #[test]
+    fn steps_that_say_nothing_are_left_out() {
+        let (mut never, mut always) = (pattern("^.*the"), pattern("^([a-z]+) of"));
+        for _ in 0..ROUND {
+            assert!(never.is_in("all of the lot").unwrap() && always.is_in("all of the lot").unwrap());
+        }
+        assert!(never.steps.is_none() && always.steps.is_some());
+        assert_eq!((never.find("of the lot", 0, true).unwrap(), never.groups().get(0)), (Some((0, 6)), Some((0, 6))));
+        assert_eq!((always.find("one of", 0, true).unwrap(), always.groups().get(1)), (Some((0, 6)), Some((0, 3))));
+    }
+
     /// 6,000 random patterns over 20 texts each: a match, its groups, and that there is none are the regex machine's.
     #[test]
     fn steps_and_the_machine_find_the_same() {
         let mut next = random();
-        let parts = ["a", "b", "ab", "é", "a?", "(?:ab)?", "(?:é)?", "[ab]", "[ab]+", "[^b]+", "[^a]*", "[^é]*", "a*", "[a-c]{1,2}", "[ab]{2}", "(?s:.)*", "(?s:.)+", "$", "(?i:a)", "(?i:b)+", "", "x{0}"];
+        let parts = ["a", "b", "ab", "é", "a?", "(?:ab)?", "(?:é)?", "[ab]", "[ab]+", "[^b]+", "[^a]*", "[^é]*", "a*", "[a-c]{1,2}", "[ab]{2}", "(?s:.)*", "(?s:.)+", "$", "(?i:a)", "(?i:b)+", "", "x{0}", "(?:(a){0})", "(b){0}"];
         let letters = ["a", "b", "c", "é", "\n", "ab", "A", "ß"];
         let (mut read, mut left, mut met) = (0, 0, 0);
         for _ in 0..6_000 {
