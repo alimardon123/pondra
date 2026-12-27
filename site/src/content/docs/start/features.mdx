@@ -27,14 +27,14 @@ db = pondra.connect("http://localhost:8080")
 The same binary runs on a laptop, on a server, and as a cluster on a bucket, with the same commands at each step.
 
 ### Install
-Install with one line, pip or npm, then check that the program runs with `pondra --version`. [Install](/pondra/start/install/)
+Install with one line, pip or npm, then check that the program runs with `pondra --version`. [Install Pondra](/pondra/start/install/)
 
 ```bash
 pondra --version
 ```
 
 ### The shell
-`pondra` on a folder opens a SQL shell on that lake, and piped input runs as a script, so the same commands work in a CI job. [The SQL shell](/pondra/start/shell/)
+`pondra` on a folder opens a SQL shell on that lake, and piped input runs as a script, so the same commands work in a CI job. [The shell](/pondra/start/shell/)
 
 ```bash
 # A shop with two products, then their names and prices
@@ -102,28 +102,28 @@ await db.close();
 ```
 
 ### A server
-`pondra serve` runs a node on a lake, with HTTP, the console and clients on `--addr`, and it stays up until you stop it. [Command line](/pondra/reference/cli/#pondra-serve)
+`pondra serve` runs a node on a lake, with HTTP, the console and clients on `--addr`, and it stays up until you stop it. [Run as a system service](/pondra/guides/service/), [Command line](/pondra/reference/cli/#pondra-serve)
 
 ```bash norun
 pondra serve lake --addr 127.0.0.1:8080
 ```
 
 ### Many databases on one server
-`pondra serve` on a folder serves each lake in it as a database, behind one HTTP port (and one Postgres port with `--pg`), and starts each database the first time it is used. [Many databases](/pondra/guides/server/)
+`pondra serve` on a folder serves each lake in it as a database, behind one HTTP port (and one Postgres port with `--pg`), and starts each database the first time it is used. [Run a server](/pondra/guides/server/)
 
 ```bash norun
 pondra serve data --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
 ```
 
 ### A cluster
-Nodes started on the same lake form a cluster: one leads the commits, the others take reads and writes, and any of them takes over if the leader stops. [Clusters](/pondra/guides/clusters/)
+Nodes started on the same lake form a cluster: one leads the commits, the others take reads and writes, and any of them takes over if the leader stops. [Add nodes: a cluster](/pondra/guides/clusters/)
 
 ```bash norun
 pondra serve s3://my-bucket/lake --addr 10.0.0.2:8080
 ```
 
 ### Any bucket
-A lake can live in S3, R2, MinIO, Google Cloud Storage or Azure: give its `s3://`, `gs://` or `az://` URL and read the credentials from the environment. [Object storage](/pondra/guides/object-storage/)
+A lake can live in S3, R2, MinIO, Google Cloud Storage or Azure: give its `s3://`, `gs://` or `az://` URL and read the credentials from the environment. [Keep the lake in a bucket](/pondra/guides/object-storage/)
 
 ```bash norun
 # Credentials come from the environment
@@ -134,28 +134,28 @@ pondra serve s3://my-bucket/lake --addr 10.0.0.1:8080
 ```
 
 ### Replicated acknowledgements
-`--ack replicated` acknowledges a write once two nodes hold it, in about 4 ms on any storage, and the bucket gets the write within about a second. [Clusters](/pondra/guides/clusters/#when-the-leader-stops)
+`--ack replicated` acknowledges a write once two nodes hold it, in about 4 ms on any storage, and the bucket gets the write within about a second. [Add nodes: a cluster](/pondra/guides/clusters/#when-the-leader-stops)
 
 ```bash norun
 pondra serve s3://my-bucket/lake --addr 10.0.0.1:8080 --ack replicated
 ```
 
 ### Read-only nodes for dashboards
-`--reader` makes a node that answers SQL and never leads, so it needs only read access to the bucket and can sit beside the writers. [Clusters](/pondra/guides/clusters/)
+`--reader` makes a node that answers SQL and never leads, so it needs only read access to the bucket and can sit beside the writers. [Add nodes: a cluster](/pondra/guides/clusters/)
 
 ```bash norun
 pondra serve s3://my-bucket/lake --addr 10.0.0.3:8080 --reader
 ```
 
 ### A node that runs only while used
-`--idle-exit` stops the node once nobody has used it for that many seconds, so a socket or an autoscaler can start it again for the next caller. [Service](/pondra/guides/service/#a-node-that-runs-only-while-used)
+`--idle-exit` stops the node once nobody has used it for that many seconds, so a socket or an autoscaler can start it again for the next caller. [Run as a system service](/pondra/guides/service/#a-node-that-runs-only-while-used)
 
 ```bash norun
 pondra serve lake --idle-exit 300
 ```
 
 ### In a web page, with no server
-The engine also builds for WebAssembly: a page runs SQL over dropped files, tables it keeps across reloads, and a lake's tables read over the web. [Pondra in a browser](/pondra/guides/browser/)
+The engine also builds for WebAssembly: a page runs SQL over dropped files, tables it keeps across reloads, and a lake's tables read over the web. [Run Pondra in a web page](/pondra/guides/browser/)
 
 ```js norun
 import init, { Page } from './pondra_web.js';
@@ -171,7 +171,7 @@ const answer = await page.request('POST', '/sql?format=csv', {}, 'SELECT 42 AS a
 ```
 
 ### Containers, Helm and system services
-`pondra server install` keeps a node running on a machine: systemd, launchd or the Windows service manager starts it at boot and stops it cleanly. The same guide covers the container image and the Helm chart. [Service](/pondra/guides/service/)
+`pondra server install` keeps a node running on a machine: systemd, launchd or the Windows service manager starts it at boot and stops it cleanly. The same guide covers the container image and the Helm chart. [Run as a system service](/pondra/guides/service/), [Run in Docker](/pondra/guides/docker/), [Run on Kubernetes](/pondra/guides/kubernetes/)
 
 ```bash norun
 sudo pondra server install --addr 0.0.0.0:8080 --pg 0.0.0.0:5432
@@ -190,7 +190,7 @@ until curl -sf localhost:8080/ready; do sleep 1; done
 ```
 
 ### Backups
-`BACKUP DATABASE TO 'place'` copies the whole database to another bucket, or a folder from the `pondra` shell or `pondra sql` (the node's owner), as of one moment, and run again copies only what changed; `RESTORE DATABASE` brings back any run it kept. [Backups](/pondra/guides/backups/)
+`BACKUP DATABASE TO 'place'` copies the whole database to another bucket, or a folder from the `pondra` shell or `pondra sql` (the node's owner), as of one moment, and run again copies only what changed; `RESTORE DATABASE` brings back any run it kept. [Back up and restore](/pondra/guides/backups/), [BACKUP and CHECKPOINT](/pondra/sql/backup/)
 
 ```sql owner
 CREATE TABLE pantry (item VARCHAR, qty INT); -- something to back up
@@ -202,7 +202,7 @@ BACKUP DATABASE TO 'backups/features';
 ```
 
 ### Health and metrics
-`/healthz` answers while the process runs, `/ready` while the node serves, `/metrics` in Prometheus format, and `/stats` in JSON says the node's role, term and leader. [HTTP API](/pondra/reference/http/#health-and-metrics)
+`/healthz` answers while the process runs, `/ready` while the node serves, `/metrics` in Prometheus format, and `/stats` in JSON says the node's role, term and leader. [HTTP API](/pondra/reference/http/#health-and-metrics), [Metrics](/pondra/reference/metrics/)
 
 ```bash
 # Liveness: the process is running
@@ -220,7 +220,7 @@ curl -s localhost:8080/metrics | head -3
 A table is Parquet files plus a log of the newest rows, and its options decide what kind of table it is, how its files are laid out, and what other engines see.
 
 ### Append table
-Without a key, every row you write is kept, and a query sees all of them. [Tables](/pondra/guides/tables/)
+Without a key, every row you write is kept, and a query sees all of them. [Make a table](/pondra/guides/tables/)
 
 ```sql
 -- An append table keeps every row
@@ -232,7 +232,7 @@ INSERT INTO events VALUES
 ```
 
 ### Keyed table
-With `PRIMARY KEY`, a plain `INSERT` of a key the table holds is refused (`23505`, as in Postgres); an upsert (`INSERT OR REPLACE`, `ON CONFLICT`) replaces the row, and `UPDATE` and `DELETE` find rows by key. `db.lookup` reads one key without planning a query. [Keyed tables](/pondra/concepts/keyed-tables/)
+With `PRIMARY KEY`, a plain `INSERT` of a key the table holds is refused (`23505`, as in Postgres); an upsert (`INSERT OR REPLACE`, `ON CONFLICT`) replaces the row, and `UPDATE` and `DELETE` find rows by key. `db.lookup` reads one key without planning a query. [Give rows a key](/pondra/guides/keys/), [How rows are kept by key](/pondra/concepts/keyed-tables/)
 
 ```sql
 -- One row per customer, keyed by id
@@ -251,7 +251,7 @@ INSERT OR REPLACE INTO customers VALUES (2, 'bob', 'pro');
 ```
 
 ### Latest row by event time
-`SEQUENCE BY` makes the row with the latest event time current, so a late row never replaces a newer one. [Table options](/pondra/sql/table-options/#keyed-table)
+`SEQUENCE BY` makes the row with the latest event time current, so a late row never replaces a newer one. [Give rows a key](/pondra/guides/keys/), [Table options](/pondra/sql/table-options/#keyed-table)
 
 ```sql
 -- One reading per sensor: the latest event time wins
@@ -290,7 +290,7 @@ SELECT * FROM inventory ORDER BY sku;
 ```
 
 ### Rows that expire
-On a keyed table, `TTL` hides a row once its timestamp is older than the interval, and a full compaction deletes it for good. [Table options](/pondra/sql/table-options/#keyed-table)
+On a keyed table, `TTL` hides a row once its timestamp is older than the interval, and a full compaction deletes it for good. [Let old rows expire](/pondra/guides/expire/)
 
 ```sql
 CREATE TABLE signups (
@@ -303,7 +303,7 @@ INSERT INTO signups VALUES ('ann@example.com', now());
 ```
 
 ### Partitions and clustering
-`PARTITION BY` keeps one partition in each file, and `CLUSTER BY` sorts each file, so a filter on those columns skips most of the files or rows. [Tables](/pondra/guides/layout/)
+`PARTITION BY` keeps one partition in each file, and `CLUSTER BY` sorts each file, so a filter on those columns skips most of the files or rows. [Speed up reads with partitions and clustering](/pondra/guides/layout/)
 
 ```sql
 -- One file per day, sorted by product
@@ -315,7 +315,7 @@ CREATE TABLE prices (
 ```
 
 ### Schemas and three-part names
-A table belongs to a schema, `public` unless you name one, and its full name is `lake.schema.table`. [Tables](/pondra/guides/schemas/#schemas)
+A table belongs to a schema, `public` unless you name one, and its full name is `lake.schema.table`. [Organize with schemas and databases](/pondra/guides/schemas/#schemas), [CREATE DATABASE, SCHEMA and ATTACH](/pondra/sql/create-database/)
 
 ```sql
 -- A schema for the CRM tables
@@ -331,7 +331,7 @@ SELECT * FROM lake.crm.customers;
 ```
 
 ### Changing columns
-`ALTER TABLE` adds, renames, drops and widens columns while rows keep arriving. No file is rewritten: old rows read a new column as its `DEFAULT`, or as null. `ALTER COLUMN … TYPE … USING` takes any other type and writes the rows again. [Tables](/pondra/guides/change-columns/)
+`ALTER TABLE` adds, renames, drops and widens columns while rows keep arriving. No file is rewritten: old rows read a new column as its `DEFAULT`, or as null. `ALTER COLUMN … TYPE … USING` takes any other type and writes the rows again. [Change a table's columns](/pondra/guides/change-columns/), [ALTER TABLE](/pondra/sql/alter-table/)
 
 ```sql
 -- A staging table, and then its columns change
@@ -365,7 +365,7 @@ CREATE OR ALTER TABLE products (
 ```
 
 ### NOT NULL, DEFAULT and CHECK
-`NOT NULL` refuses a row that gives no value, `DEFAULT` fills in a missing one, and `CHECK` refuses a row whose condition is false, on every door. [Tables](/pondra/guides/rules/)
+`NOT NULL` refuses a row that gives no value, `DEFAULT` fills in a missing one, and `CHECK` refuses a row whose condition is false, on every door. [Refuse bad rows](/pondra/guides/rules/)
 
 ```sql
 -- A price is never negative; a note defaults to 'new'
@@ -473,7 +473,7 @@ SHOW CREATE TABLE prices;
 ```
 
 ### Views
-`CREATE VIEW` stores a query that runs over the tables as they are when the view is read, and a view can read other views. [Tables](/pondra/sql/create-view/)
+`CREATE VIEW` stores a query that runs over the tables as they are when the view is read, and a view can read other views. [CREATE VIEW](/pondra/sql/create-view/)
 
 ```sql
 -- A view of the large events: it runs when read
@@ -484,7 +484,7 @@ SELECT * FROM big_events;
 ```
 
 ### Measures
-A view can say a number once, as `AS MEASURE`, and each query gets it right at its own grain with `MEASURE(name)`. `AT (ALL …)` gives it at another context, such as each person's share of the total. [Measures and key facts](/pondra/guides/measures/)
+A view can say a number once, as `AS MEASURE`, and each query gets it right at its own grain with `MEASURE(name)`. `AT (ALL …)` gives it at another context, such as each person's share of the total. [Define a measure once](/pondra/guides/measures/), [Measures and key facts](/pondra/sql/measures/)
 
 ```sql
 -- Each person's total, as a measure
@@ -514,7 +514,7 @@ print(db.sql("SELECT * FROM picked").rows())
 ```
 
 ### Rename a table
-`ALTER TABLE … RENAME TO` changes a table's name in place: no file is rewritten, and a published table stays readable by other engines under its new name. [Tables](/pondra/guides/tables/#rename-a-table)
+`ALTER TABLE … RENAME TO` changes a table's name in place: no file is rewritten, and a published table stays readable by other engines under its new name. [Make a table](/pondra/guides/tables/#rename-a-table), [ALTER TABLE](/pondra/sql/alter-table/)
 
 ```sql
 -- Give the table a new name
@@ -525,7 +525,7 @@ SELECT count(*) AS n FROM crm.staging;
 ```
 
 ### Swap two tables
-`ALTER TABLE … SWAP WITH` exchanges two tables in one commit, so a rebuilt table can be written beside the live one, checked, and then swapped in. [Tables](/pondra/guides/transactions/#check-a-table-before-people-read-it)
+`ALTER TABLE … SWAP WITH` exchanges two tables in one commit, so a rebuilt table can be written beside the live one, checked, and then swapped in. [Change several tables together](/pondra/guides/transactions/#check-a-table-before-people-read-it)
 
 ```sql
 -- A copy of prices, with one row added
@@ -541,7 +541,7 @@ SELECT count(*) AS n FROM prices;
 ```
 
 ### System columns
-Every row has `_row_id`, `_version`, `_created_at` and `_updated_at`. An `UPDATE` keeps the row's id and takes a new version, and a query names a system column to see it. [System columns](/pondra/sql/system-tables/#columns)
+Every row has `_row_id`, `_version`, `_created_at` and `_updated_at`. An `UPDATE` keeps the row's id and takes a new version, and a query names a system column to see it. [System columns and tables](/pondra/sql/system-tables/#columns)
 
 ```sql
 -- Ann's row gets a new version
@@ -554,7 +554,7 @@ ORDER BY _row_id;
 ```
 
 ### Published as Delta and Iceberg
-`publish` keeps a table as an Iceberg table, a Delta Lake table, or both, beside its Parquet files, so Spark, DuckDB and Polars read it without Pondra. [Other engines](/pondra/guides/other-engines/)
+`publish` keeps a table as an Iceberg table, a Delta Lake table, or both, beside its Parquet files, so Spark, DuckDB and Polars read it without Pondra. [Share tables with other engines](/pondra/guides/other-engines/)
 
 ```sql
 -- Publish the table as Iceberg
@@ -565,7 +565,7 @@ CHECKPOINT;
 ```
 
 ### Tables kept in Iceberg's own form
-`USING iceberg` keeps a table's truth in Iceberg metadata, for a table that other engines own as much as Pondra does. [Other engines](/pondra/guides/other-engines/)
+`USING iceberg` keeps a table's truth in Iceberg metadata, for a table that other engines own as much as Pondra does. [Share tables with other engines](/pondra/guides/other-engines/)
 
 ```sql
 -- A table whose truth is in Iceberg metadata
@@ -581,7 +581,7 @@ DROP TABLE shipments;
 ```
 
 ### Where a column comes from
-`pondra.lineage` says what each view is made of, down to the column, from the definitions themselves. [System tables](/pondra/sql/system-tables/)
+`pondra.lineage` says what each view is made of, down to the column, from the definitions themselves. [System columns and tables](/pondra/sql/system-tables/#where-data-comes-from)
 
 ```sql
 -- A table, and a view that sums it by zone
@@ -601,7 +601,7 @@ ORDER BY ALL;
 ```
 
 ### Is this table healthy?
-`pondra.health` puts what is known of a table now in one place, a row a fact: its size, its freshness, its checks. `pondra.anomalies` says what looks unusual. [System tables](/pondra/sql/system-tables/)
+`pondra.health` puts what is known of a table now in one place, a row a fact: its size, its freshness, its checks. `pondra.anomalies` says what looks unusual. [System columns and tables](/pondra/sql/system-tables/#how-each-table-is-now)
 
 ```sql
 -- What is known of the table now
@@ -634,7 +634,7 @@ FROM pondra.find('foreign key');
 ```
 
 ### Databases and attached lakes
-`CREATE DATABASE` makes a lake beside this one and attaches it, `ATTACH` attaches a lake that already exists, and `DETACH` lets go of it again. [Tables](/pondra/guides/schemas/#several-databases-on-one-server)
+`CREATE DATABASE` makes a lake beside this one and attaches it, `ATTACH` attaches a lake that already exists, and `DETACH` lets go of it again. [Organize with schemas and databases](/pondra/guides/schemas/#several-databases-on-one-server), [CREATE DATABASE, SCHEMA and ATTACH](/pondra/sql/create-database/)
 
 ```sql
 -- A lake beside this one
@@ -658,7 +658,7 @@ SELECT count(*) AS n FROM old.events;
 Put rows into a table with SQL, an append from code, a file, a DataFrame, Postgres's `COPY`, Kafka, Arrow Flight or another engine, and load each batch exactly once when a retry must not count twice.
 
 ### Insert rows with SQL
-`INSERT … VALUES` writes a few rows, and `INSERT … SELECT` writes as many as you have: a long answer straight into Parquet files, by the node that gets the statement, and a short one as quickly as `VALUES`. [Load data](/pondra/sql/insert/)
+`INSERT … VALUES` writes a few rows, and `INSERT … SELECT` writes as many as you have: a long answer straight into Parquet files, by the node that gets the statement, and a short one as quickly as `VALUES`. [INSERT](/pondra/sql/insert/)
 
 ```sql
 -- One row, written with VALUES
@@ -674,7 +674,7 @@ SELECT count(*) AS n FROM events;
 ```
 
 ### A table from a file
-`CREATE TABLE … AS SELECT * FROM 'file.csv'` makes a table from a file on your machine. Parquet and JSON lines work the same way, and `read_csv` takes options such as `header => true`. [Load data](/pondra/guides/load-data/)
+`CREATE TABLE … AS SELECT * FROM 'file.csv'` makes a table from a file on your machine. Parquet and JSON lines work the same way, and `read_csv` takes options such as `header => true`. [Load CSV, JSON and Parquet files](/pondra/guides/load-data/)
 
 ```bash
 # A small CSV file, with a header line
@@ -689,7 +689,7 @@ SQL
 ```
 
 ### A folder of files, each once
-`COPY INTO` loads each file of a folder once: run again, it loads only the files that are new or changed. [Load data](/pondra/guides/load-folder/)
+`COPY INTO` loads each file of a folder once: run again, it loads only the files that are new or changed. [Load a folder as files arrive](/pondra/guides/load-folder/)
 
 ```bash
 # A folder with one file in it
@@ -720,7 +720,7 @@ print(db.append("events", [
 ```
 
 ### Rows from pandas, Polars or Arrow
-`db.write_table` takes a pandas, Polars or Arrow table, or a query, and creates, appends to or overwrites a table with it (`mode="create"`, `"append"` or `"overwrite"`). [Python client](/pondra/reference/python/#writing-rows)
+`db.write_table` takes a pandas, Polars or Arrow table, or a query, and creates, appends to or overwrites a table with it (`mode="create"`, `"append"` or `"overwrite"`). [Load a DataFrame](/pondra/guides/load-dataframes/)
 
 ```python
 import pandas as pd
@@ -730,7 +730,7 @@ db.write_table("events", pd.DataFrame({"user": ["gus"], "amount": [9]}), mode="a
 ```
 
 ### A bulk INSERT with a job
-Give a write a job id, and a retry of it changes nothing: this is how a nightly load is made safe to run twice. Over HTTP the same is `POST /insert/{table}?job=ID`. [Load data](/pondra/guides/append/#load-a-batch-once-with-a-job)
+Give a write a job id, and a retry of it changes nothing: this is how a nightly load is made safe to run twice. Over HTTP the same is `POST /insert/{table}?job=ID`. [Append rows from your code, once](/pondra/guides/append/#load-a-batch-once-with-a-job)
 
 ```python
 # The load, as SQL: fifty rows from a series
@@ -758,7 +758,7 @@ printf 'cy,4,2026-09-29 12:20:00\n' | psql \
 ```
 
 ### Kafka producers
-A Kafka topic is a table: an existing Kafka producer writes JSON rows to it, and a table's `_key` and `_timestamp` columns take each record's key and time. [Kafka](/pondra/guides/kafka/)
+A Kafka topic is a table: an existing Kafka producer writes JSON rows to it, and a table's `_key` and `_timestamp` columns take each record's key and time. [Take rows from Kafka clients](/pondra/guides/kafka/)
 
 ```sql
 -- _key and _timestamp take each record's key and time
@@ -823,7 +823,7 @@ writer.close()
 ```
 
 ### Debezium change events
-Debezium change events become upserts and deletes on a table with a primary key: `after` is the new row, and a record with no value (a tombstone) deletes its key. This example reuses the `producer` from the Kafka example above. [Kafka](/pondra/guides/change-data-capture/)
+Debezium change events become upserts and deletes on a table with a primary key: `after` is the new row, and a record with no value (a tombstone) deletes its key. This example reuses the `producer` from the Kafka example above. [Copy changes from another database](/pondra/guides/change-data-capture/)
 
 ```python
 # A create event: the new row sits under after
@@ -845,7 +845,7 @@ producer.flush(10)
 ```
 
 ### Other engines appending through the Iceberg REST catalog
-Another engine, such as PyIceberg or Spark, attaches the node's Iceberg REST catalog by URL and appends to a published table with its own compute. The node records each file after checking it, and never copies the rows. [Other engines](/pondra/guides/other-engines/#let-another-engine-write)
+Another engine, such as PyIceberg or Spark, attaches the node's Iceberg REST catalog by URL and appends to a published table with its own compute. The node records each file after checking it, and never copies the rows. [Share tables with other engines](/pondra/guides/other-engines/#let-another-engine-write)
 
 ```python
 import datetime as dt
@@ -872,7 +872,7 @@ SQL with Postgres's forms and DuckDB's spellings, parameters and variables, tran
 
 ### SQL
 
-Postgres's forms on Apache DataFusion: joins, CTEs and window functions over the lake's tables, written as you would in Postgres. [Query](/pondra/guides/query/)
+Postgres's forms on Apache DataFusion: joins, CTEs and window functions over the lake's tables, written as you would in Postgres. [Query tables](/pondra/guides/query/)
 
 ```sql
 -- Sales, one row for each sale
@@ -913,9 +913,22 @@ GROUP BY item
 ORDER BY total DESC;
 ```
 
+### WITH
+`WITH` names a step of a query, so a long one reads as short ones, and `WITH RECURSIVE` repeats a step until it adds no rows. [WITH](/pondra/sql/with/)
+
+```sql
+-- Double a number until it passes 100
+WITH RECURSIVE doubled(n) AS (
+  SELECT 1
+  UNION ALL
+  SELECT n * 2 FROM doubled WHERE n < 100
+)
+SELECT max(n) AS largest FROM doubled;
+```
+
 ### PIVOT
 
-`PIVOT t ON col USING agg(x)` makes a column per value of `col`; without `IN (…)`, the values are found when the query runs. [Query](/pondra/guides/query/#short-forms)
+`PIVOT t ON col USING agg(x)` makes a column per value of `col`; without `IN (…)`, the values are found when the query runs. [PIVOT and UNPIVOT](/pondra/sql/pivot/)
 
 ```sql
 -- One column per item, one row per day
@@ -924,7 +937,7 @@ PIVOT sales ON item USING sum(amount) GROUP BY day;
 
 ### COLUMNS(…)
 
-`COLUMNS('regex')` or `COLUMNS(*)` picks columns by name, and the function around it runs once per column, so you get one maximum per column. [Query](/pondra/guides/query/#short-forms)
+`COLUMNS('regex')` or `COLUMNS(*)` picks columns by name, and the function around it runs once per column, so you get one maximum per column. [Query tables](/pondra/guides/query/#short-forms)
 
 ```sql
 -- The max of each matching column, and the top item
@@ -934,7 +947,7 @@ FROM sales;
 
 ### SUMMARIZE
 
-`SUMMARIZE t` gives a row per column: its type, min, max, distinct values, mean, quartiles, count and NULLs. [Query](/pondra/guides/query/#short-forms)
+`SUMMARIZE t` gives a row per column: its type, min, max, distinct values, mean, quartiles, count and NULLs. [Query tables](/pondra/guides/query/#short-forms)
 
 ```sql
 SUMMARIZE sales;
@@ -942,7 +955,7 @@ SUMMARIZE sales;
 
 ### Lambdas
 
-`x -> x + 1` and list comprehensions (`[q * 2 FOR q IN … IF …]`) work on lists in any query; `LAMBDA x: x + 1` is the same. [Query](/pondra/guides/query/#short-forms)
+`x -> x + 1` and list comprehensions (`[q * 2 FOR q IN … IF …]`) work on lists in any query; `LAMBDA x: x + 1` is the same. [Query tables](/pondra/guides/query/#short-forms)
 
 ```sql
 -- Lambdas and list comprehensions on each row
@@ -955,7 +968,7 @@ FROM sales;
 
 ### USING SAMPLE
 
-`FROM t USING SAMPLE 50%` keeps each row with that chance, and `n ROWS` keeps a fixed count. [Query](/pondra/guides/query/#short-forms)
+`FROM t USING SAMPLE 50%` keeps each row with that chance, and `n ROWS` keeps a fixed count. [Query tables](/pondra/guides/query/#short-forms)
 
 ```sql
 -- Each row is kept with a 10% chance
@@ -988,7 +1001,7 @@ FROM spark_sql('SELECT floor(-2.5) AS f, substring("Spark SQL", -3) AS s') s;
 
 ### ASOF JOIN
 
-Each row gets the other table's row as it was at that moment: here the latest quote at or before each trade. [JOIN](/pondra/sql/join/#asof-join)
+Each row gets the other table's row as it was at that moment: here the latest quote at or before each trade. [Join by nearest time](/pondra/guides/nearest-time/), [JOIN](/pondra/sql/join/#asof-join)
 
 ```sql
 -- Quotes, then trades
@@ -1019,7 +1032,7 @@ ORDER BY t.id;
 
 ### Patterns in rows
 
-`MATCH_RECOGNIZE` finds a pattern in ordered rows, such as a price that falls and then rises; as a materialized view it writes each match once. [Row patterns](/pondra/sql/row-patterns/)
+`MATCH_RECOGNIZE` finds a pattern in ordered rows, such as a price that falls and then rises; as a materialized view it writes each match once. [Find patterns in rows](/pondra/guides/patterns/), [Row patterns](/pondra/sql/row-patterns/)
 
 ```sql
 -- Each price rise, with the price before it
@@ -1032,7 +1045,7 @@ SELECT * FROM quotes MATCH_RECOGNIZE (
 
 ### Parameters
 
-Write `$name` in the SQL and pass its value with the call: the node binds the value and never pastes it into the text. [Query](/pondra/guides/query/#parameters)
+Write `$name` in the SQL and pass its value with the call: the node binds the value and never pastes it into the text. [Query tables](/pondra/guides/query/#parameters)
 
 ```python
 # The query, with its parameter named
@@ -1085,7 +1098,7 @@ SELECT count(*) AS n FROM bids;
 
 ### Transactions
 
-`BEGIN` … `COMMIT` makes several statements one commit, all or nothing. A transaction runs as `READ COMMITTED` with row locks, as in Postgres: a statement waits for a row another transaction is changing. `REPEATABLE READ` reads one snapshot and refuses a conflicting commit with `40001`. Savepoints work inside one, and so does DDL: a `CREATE` or an `ALTER` goes with a `ROLLBACK`. [Change rows](/pondra/guides/transactions/)
+`BEGIN` … `COMMIT` makes several statements one commit, all or nothing. A transaction runs as `READ COMMITTED` with row locks, as in Postgres: a statement waits for a row another transaction is changing. `REPEATABLE READ` reads one snapshot and refuses a conflicting commit with `40001`. Savepoints work inside one, and so does DDL: a `CREATE` or an `ALTER` goes with a `ROLLBACK`. [Change several tables together](/pondra/guides/transactions/), [BEGIN and COMMIT](/pondra/sql/begin/)
 
 ```sql
 -- Two accounts, and a transfer of 30 between them
@@ -1121,7 +1134,7 @@ curl -s http://localhost:8080/lookup/accounts/1
 
 ### Queries across nodes
 
-A query over a big table runs across the nodes when that pays, without asking; `?spread=1` spreads it anyway and `?spread=0` keeps it on one node. [Query](/pondra/guides/clusters/#when-a-query-uses-them-all)
+A query over a big table runs across the nodes when that pays, without asking; `?spread=1` spreads it anyway and `?spread=0` keeps it on one node. [Add nodes: a cluster](/pondra/guides/clusters/#when-a-query-uses-them-all)
 
 ```bash
 # Spread this query across the nodes
@@ -1129,9 +1142,18 @@ curl -s -X POST "http://localhost:8080/sql?spread=1" \
   -d "SELECT count(*) AS n FROM sales"
 ```
 
+### More data than memory
+A sort, a join or an aggregation that needs more memory than the node may use writes the rest to disk and goes on, with the same answer. [Set memory and disk](/pondra/guides/memory-and-disk/)
+
+```bash
+# Sort a million rows with 1 GB for the node
+PONDRA_MEMORY_GB=1 pondra sql --dir lake \
+  "SELECT x FROM generate_series(1, 1000000) t(x) ORDER BY -x LIMIT 1"
+```
+
 ### Remembered answers
 
-A node remembers an answer until the next commit to the tables it reads, and `stale_ms` accepts one up to that many milliseconds old. [Query](/pondra/guides/query/#ask-again-quickly)
+A node remembers an answer until the next commit to the tables it reads, and `stale_ms` accepts one up to that many milliseconds old. [Query tables](/pondra/guides/query/#ask-again-quickly)
 
 ```bash
 # Accept an answer up to five seconds old
@@ -1141,7 +1163,7 @@ curl -s -X POST "http://localhost:8080/sql?stale_ms=5000" \
 
 ### EXPLAIN and EXPLAIN ANALYZE
 
-`EXPLAIN` shows the plan with the rows each step expects; `EXPLAIN ANALYZE` runs the query and adds the rows each step really gave. [Query](/pondra/guides/slow-queries/)
+`EXPLAIN` shows the plan with the rows each step expects; `EXPLAIN ANALYZE` runs the query and adds the rows each step really gave. [See why a query is slow](/pondra/guides/slow-queries/), [EXPLAIN](/pondra/sql/explain/)
 
 ```sql
 -- The plan, with the rows each step expects
@@ -1165,7 +1187,7 @@ curl -s -X POST "http://localhost:8080/sql?format=csv" \
 
 ### Statement history
 
-Every statement is a row of `pondra.history`, with its fingerprint, duration, rows and the commit it read, so you can find the slow queries. [Observability](/pondra/guides/observability/)
+Every statement is a row of `pondra.history`, with its fingerprint, duration, rows and the commit it read, so you can find the slow queries. [Watch a node](/pondra/guides/observability/)
 
 ```sql
 -- The five slowest statements, by average time
@@ -1195,7 +1217,7 @@ Change rows in place, follow every change, and read, restore, clone, drop and br
 
 ### Update and delete rows
 
-`UPDATE` and `DELETE` change the rows that match; nothing is rewritten, and the old version is hidden from every read. [Change rows](/pondra/guides/change-rows/#change-the-rows-that-match)
+`UPDATE` and `DELETE` change the rows that match; nothing is rewritten, and the old version is hidden from every read. [Update, delete and merge](/pondra/guides/change-rows/#change-the-rows-that-match), [UPDATE](/pondra/sql/update/), [DELETE](/pondra/sql/delete/)
 
 ```sql
 -- Stock with a count for each sku
@@ -1229,7 +1251,7 @@ WHEN NOT MATCHED THEN INSERT VALUES (s.sku, s.qty, 'from a list');
 
 ### Update or delete with a join
 
-`UPDATE … FROM` and `DELETE … USING` join the table to another one, as in Postgres. An `UPDATE` that matches one row twice is refused. [Change rows](/pondra/guides/change-rows/#change-rows-from-another-table)
+`UPDATE … FROM` and `DELETE … USING` join the table to another one, as in Postgres. An `UPDATE` that matches one row twice is refused. [Update, delete and merge](/pondra/guides/change-rows/#change-rows-from-another-table)
 
 ```sql
 -- Apply each delta to its account
@@ -1246,7 +1268,7 @@ WHERE accounts.id = gone.id;
 
 ### Insert or update on a key
 
-`INSERT … ON CONFLICT (key)` decides what a row does when its key is already there: `DO UPDATE SET` changes the row that is there, and `DO NOTHING` skips the new one. [Change rows](/pondra/guides/change-rows/#add-a-row-or-change-the-one-that-is-there)
+`INSERT … ON CONFLICT (key)` decides what a row does when its key is already there: `DO UPDATE SET` changes the row that is there, and `DO NOTHING` skips the new one. [Update, delete and merge](/pondra/guides/change-rows/#add-a-row-or-change-the-one-that-is-there)
 
 ```sql
 -- Add 20 to account 3, or open it with 20
@@ -1275,7 +1297,7 @@ RETURNING id, balance;
 
 ### Empty a table
 
-`TRUNCATE` deletes every row and keeps the table, its columns and its options. [Change rows](/pondra/sql/delete/#truncate)
+`TRUNCATE` deletes every row and keeps the table, its columns and its options. [DELETE](/pondra/sql/delete/#truncate)
 
 ```sql
 -- Remove every row of trades
@@ -1287,7 +1309,7 @@ SELECT count(*) AS n FROM trades;
 
 ### Change rows once
 
-A job id makes a change safe to retry: a second statement with the same id changes nothing and answers `duplicate`. [Change rows](/pondra/guides/change-rows/#change-once-even-when-you-retry)
+A job id makes a change safe to retry: a second statement with the same id changes nothing and answers `duplicate`. [Update, delete and merge](/pondra/guides/change-rows/#change-once-even-when-you-retry)
 
 ```python
 # The change, as SQL
@@ -1302,7 +1324,7 @@ print(db.sql(bump, job="restock-2026-10-11"))
 
 ### Follow changes
 
-The change feed streams every change to a table as it commits, each row with `_change_type` (`insert`, `update_preimage`, `update_postimage`, `delete`); `changes=True` adds the updates and deletes. [Change rows](/pondra/guides/follow-changes/)
+The change feed streams every change to a table as it commits, each row with `_change_type` (`insert`, `update_preimage`, `update_postimage`, `delete`); `changes=True` adds the updates and deletes. [Follow every change](/pondra/guides/follow-changes/)
 
 ```python
 import itertools
@@ -1314,7 +1336,7 @@ for row in itertools.islice(db.watch("stock", after=0, changes=True), 3):
 
 ### A table as it was
 
-`t AT (VERSION => n)`, `AT (TIMESTAMP => '…')` or `AT (OFFSET => -3600)` reads a table as it was then, one with a primary key too, anywhere a table is read, joins included. A merge table has no past to read. [A table's past](/pondra/guides/past/#read-a-table-as-it-was)
+`t AT (VERSION => n)`, `AT (TIMESTAMP => '…')` or `AT (OFFSET => -3600)` reads a table as it was then, one with a primary key too, anywhere a table is read, joins included. A merge table has no past to read. [Read and restore the past](/pondra/guides/past/#read-a-table-as-it-was), [AT: a table's past](/pondra/sql/at/)
 
 ```sql
 -- Remember the newest version of stock
@@ -1332,7 +1354,7 @@ WHERE n.sku = 'tea';
 
 ### Restore a table
 
-`RESTORE TABLE t TO VERSION AS OF n` (or `TIMESTAMP AS OF '…'`) puts a table back as it was then, in one change that can itself be undone. [A table's past](/pondra/guides/past/#restore-it)
+`RESTORE TABLE t TO VERSION AS OF n` (or `TIMESTAMP AS OF '…'`) puts a table back as it was then, in one change that can itself be undone. [Read and restore the past](/pondra/guides/past/#restore-it), [RESTORE and CLONE](/pondra/sql/restore/)
 
 ```python
 # The newest version of stock
@@ -1350,7 +1372,7 @@ print(db.sql("SELECT qty FROM stock WHERE sku = 'pie'").rows())
 
 ### Clone a table
 
-`CREATE TABLE c CLONE t` makes `c` with `t`'s rows as they are, copying no file, and the two change apart from then on. [A table's past](/pondra/guides/past/#copy-without-copying-files)
+`CREATE TABLE c CLONE t` makes `c` with `t`'s rows as they are, copying no file, and the two change apart from then on. [Read and restore the past](/pondra/guides/past/#copy-without-copying-files)
 
 ```sql
 -- A copy of stock, with no files copied
@@ -1362,7 +1384,7 @@ SELECT count(*) AS n FROM ledger;
 
 ### Drop and undrop a table
 
-`DROP TABLE` keeps the table for 7 days, or for its `retention`, so `UNDROP TABLE` brings it back with every row and version. [A table's past](/pondra/guides/past/#bring-back-a-dropped-table)
+`DROP TABLE` keeps the table for 7 days, or for its `retention`, so `UNDROP TABLE` brings it back with every row and version. [Read and restore the past](/pondra/guides/past/#bring-back-a-dropped-table)
 
 ```sql
 -- Keep a dropped table for two hours
@@ -1376,7 +1398,7 @@ UNDROP TABLE ledger;
 ```
 
 ### Undrop anything else
-Views, functions, tasks, schemas with all they held and whole databases come back the same way, and `pondra.dropped` lists each with the statement that brings it back. [A table's past](/pondra/guides/past/#bring-back-a-dropped-table)
+Views, functions, tasks, schemas with all they held and whole databases come back the same way, and `pondra.dropped` lists each with the statement that brings it back. [Read and restore the past](/pondra/guides/past/#bring-back-a-dropped-table), [DROP and UNDROP](/pondra/sql/drop/)
 
 ```sql
 -- A schema, with a table in it
@@ -1401,7 +1423,7 @@ Views that stay current as rows arrive: any query, windows and sessions by event
 
 ### Views kept current
 
-A materialized view is any query the node keeps current as rows arrive. Most take each write in the same commit as the rows, so a read never lags the table; a few, such as this top two, catch up a moment after the commit. [Keep a view current](/pondra/guides/views/#make-a-view)
+A materialized view is any query the node keeps current as rows arrive. Most take each write in the same commit as the rows, so a read never lags the table; a few, such as this top two, catch up a moment after the commit. [Keep a view current](/pondra/guides/views/#make-a-view), [CREATE MATERIALIZED VIEW](/pondra/sql/create-materialized-view/)
 
 ```sql
 -- Clicks, and a view of the two biggest
@@ -1444,7 +1466,7 @@ SELECT * FROM spend ORDER BY user;
 
 ### Tumbling windows
 
-`EMIT FINAL` keeps each group of event-time buckets once the watermark (the newest event time less `lateness`) has passed its end, instead of keeping running totals. [Windows and sessions](/pondra/guides/windows/#fixed-windows)
+`EMIT FINAL` keeps each group of event-time buckets once the watermark (the newest event time less `lateness`) has passed its end, instead of keeping running totals. [Count in time windows](/pondra/guides/windows/#fixed-windows)
 
 ```sql
 -- Clicks per minute and user, kept once each is over
@@ -1457,7 +1479,7 @@ EMIT FINAL;
 
 ### Sliding windows
 
-`GROUP BY … HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes')` keeps a five-minute window every minute, and `EMIT FINAL` keeps each once it is over, with `window_start` and `window_end`; each row is added once, to its own minute. A window frame over the minutes a view keeps adds up the last five as you read them. [Windows and sessions](/pondra/guides/windows/#sliding-windows)
+`GROUP BY … HOP(ts, INTERVAL '1 minute', INTERVAL '5 minutes')` keeps a five-minute window every minute, and `EMIT FINAL` keeps each once it is over, with `window_start` and `window_end`; each row is added once, to its own minute. A window frame over the minutes a view keeps adds up the last five as you read them. [Count in time windows](/pondra/guides/windows/#sliding-windows)
 
 ```sql
 -- A five-minute window, kept every minute
@@ -1485,7 +1507,7 @@ ORDER BY minute, user;
 
 ### Session windows
 
-`GROUP BY … SESSION(ts, INTERVAL …)` keeps each key's rows with no gap longer than the interval as one session, and `EMIT FINAL` keeps each session once it is over, with `session_start` and `session_end`. [Windows and sessions](/pondra/guides/windows/#sessions)
+`GROUP BY … SESSION(ts, INTERVAL …)` keeps each key's rows with no gap longer than the interval as one session, and `EMIT FINAL` keeps each session once it is over, with `session_start` and `session_end`. [Count in time windows](/pondra/guides/windows/#sessions)
 
 ```sql
 -- A session per user, kept once it is over
@@ -1498,7 +1520,7 @@ EMIT FINAL;
 
 ### Join two streams
 
-`join = 'streams'` pairs each row with the other table's rows as they arrive, in whichever order they come, each pair once; `within_secs` bounds how far apart they may be. [Joins over streams](/pondra/guides/stream-joins/#join-on-a-key)
+`join = 'streams'` pairs each row with the other table's rows as they arrive, in whichever order they come, each pair once; `within_secs` bounds how far apart they may be. [Join two streams](/pondra/guides/stream-joins/#join-on-a-key)
 
 ```sql
 -- Bids, a table of their own
@@ -1589,7 +1611,7 @@ ORDER BY rule;
 
 ### History per key
 
-A history view keeps every version of each key, with `__start_at` and `__end_at` when you read it, put in order by `sequence_by` (Databricks' SCD type 2). [Flows](/pondra/guides/history/#keep-it-as-a-view)
+A history view keeps every version of each key, with `__start_at` and `__end_at` when you read it, put in order by `sequence_by` (Databricks' SCD type 2). [Keep each row's history](/pondra/guides/history/#keep-it-as-a-view), [One history from several systems](/pondra/guides/history-from-sources/)
 
 ```sql
 -- Each version of an order, with its start and end
@@ -1621,7 +1643,7 @@ ALTER MATERIALIZED VIEW eu_orders DETACH;
 
 ### Kafka topic feeds
 
-A materialized view over a Kafka topic is a feed: each record lands once, through restarts and leader changes, because its offset commits with its rows. [Kafka](/pondra/guides/kafka/#feed-a-table-from-another-kafka)
+A materialized view over a Kafka topic is a feed: each record lands once, through restarts and leader changes, because its offset commits with its rows. [Take rows from Kafka clients](/pondra/guides/kafka/#feed-a-table-from-another-kafka)
 
 ```sql
 -- A secret for the broker
@@ -1642,7 +1664,7 @@ FROM brokers.ledger;
 
 ### Live queries
 
-`db.live(query)` answers now, and again each time a commit changes what the query reads; it stops when you close it, and nothing runs on the node after that. [Views kept current](/pondra/guides/live-queries/)
+`db.live(query)` answers now, and again each time a commit changes what the query reads; it stops when you close it, and nothing runs on the node after that. [Watch a query live](/pondra/guides/live-queries/)
 
 ```python
 # A live count, printed now and after each change
@@ -1661,7 +1683,7 @@ live.close()
 
 ### Streaming tasks
 
-A task runs any SQL over each commit's new rows and appends its result to a target table, exactly once; here it keeps each user's running total in `daily`. [A task that follows a table](/pondra/sql/create-task/#a-task-that-follows-a-table)
+A task runs any SQL over each commit's new rows and appends its result to a target table, exactly once; here it keeps each user's running total in `daily`. [CREATE TASK](/pondra/sql/create-task/#a-task-that-follows-a-table)
 
 ```bash
 # A table for each user's running total
@@ -1711,7 +1733,7 @@ ORDER BY sensor
 
 ### Frames with Polars names
 
-Build a query step by step with Polars' method names; it runs as one SQL statement when you ask for its rows. [DataFrames](/pondra/guides/dataframes/)
+Build a query step by step with Polars' method names; it runs as one SQL statement when you ask for its rows. [Work with frames](/pondra/guides/dataframes/)
 
 ```python
 from pondra import col
@@ -1744,7 +1766,7 @@ db.table("measurements").delete(where=col("id") == 1)
 
 ### PySpark names
 
-Write PySpark's names over the same frames with `pondra.spark`, so a PySpark job moves here by changing its imports. [PySpark](/pondra/guides/pyspark/)
+Write PySpark's names over the same frames with `pondra.spark`, so a PySpark job moves here by changing its imports. [Run PySpark code](/pondra/guides/pyspark/), [PySpark names](/pondra/reference/pyspark/)
 
 ```python
 from pondra.spark import SparkSession, functions as F
@@ -1765,7 +1787,7 @@ print(
 
 ### SQL naming your Python data
 
-A name in a query that isn't a table is read from your Python variables, and a pandas table travels with that one query. [SQL and Python together](/pondra/guides/sql-and-python/#your-data-in-a-query)
+A name in a query that isn't a table is read from your Python variables, and a pandas table travels with that one query. [Use SQL and Python together](/pondra/guides/sql-and-python/#your-data-in-a-query)
 
 ```python
 import pandas as pd
@@ -1785,7 +1807,7 @@ ORDER BY m.sensor
 
 ### SQL functions
 
-A SQL function is an expression or a query whose body goes into the query where it is called, so it spreads over the nodes like any query. [Functions and procedures](/pondra/guides/functions-and-procedures/#a-sql-function)
+A SQL function is an expression or a query whose body goes into the query where it is called, so it spreads over the nodes like any query. [Write your own functions](/pondra/guides/functions-and-procedures/#a-sql-function)
 
 ```sql
 -- A function: is a reading at or above 25?
@@ -1816,7 +1838,7 @@ ORDER BY id;
 
 ### Python functions
 
-A function written in Python runs on each node's own rows, called once per row by default. [Functions and procedures](/pondra/guides/functions-and-procedures/#a-python-function-one-value-at-a-time)
+A function written in Python runs on each node's own rows, called once per row by default. [Write your own functions](/pondra/guides/functions-and-procedures/#a-python-function-one-value-at-a-time)
 
 ```sql
 -- A Python function, called once per row
@@ -1832,7 +1854,7 @@ ORDER BY id;
 
 ### Vectorized Python functions
 
-`WITH (vectorized = true)` calls the function once per batch with pyarrow arrays, the fast shape for arithmetic. [Functions and procedures](/pondra/guides/functions-and-procedures/#a-python-function-one-value-at-a-time)
+`WITH (vectorized = true)` calls the function once per batch with pyarrow arrays, the fast shape for arithmetic. [Write your own functions](/pondra/guides/functions-and-procedures/#a-python-function-one-value-at-a-time)
 
 ```sql
 -- The same, called once per batch of rows
@@ -1850,7 +1872,7 @@ ORDER BY id;
 
 ### Python table functions
 
-A Python function that returns rows (a list of tuples, a DataFrame or an Arrow table) is read in `FROM`. [Functions and procedures](/pondra/guides/functions-and-procedures/#a-python-function-one-value-at-a-time)
+A Python function that returns rows (a list of tuples, a DataFrame or an Arrow table) is read in `FROM`. [Write your own functions](/pondra/guides/functions-and-procedures/#a-python-function-one-value-at-a-time)
 
 ```sql
 -- A function that returns rows
@@ -1866,7 +1888,7 @@ SELECT * FROM countdown(3);
 
 ### Functions from a file
 
-`@db.function` turns a Python function in a `.py` file or a notebook into a lake function, with its imports and helpers. [Functions and procedures](/pondra/guides/functions-and-procedures/#a-function-from-a-notebook-or-a-file)
+`@db.function` turns a Python function in a `.py` file or a notebook into a lake function, with its imports and helpers. [Write your own functions](/pondra/guides/functions-and-procedures/#a-function-from-a-notebook-or-a-file)
 
 ```bash
 # Write the functions file, then run it
@@ -1892,7 +1914,7 @@ python3 feat_fns.py
 
 ### Extensions
 
-`INSTALL` adds an extension's SQL functions to every node: a WebAssembly file written in Rust, run in a sandbox that reaches only what the `INSTALL` grants it. A node takes one only when it was started with `PONDRA_ALLOW_UNSIGNED_EXTENSIONS=true`. [Write an extension](/pondra/guides/extensions/)
+`INSTALL` adds an extension to every node: functions, file formats, jobs or clauses of its own in SQL. It is a WebAssembly file written in Rust, run in a sandbox that reaches only what the `INSTALL` grants it. A node takes one only when it was started with `PONDRA_ALLOW_UNSIGNED_EXTENSIONS=true`. [Add an extension](/pondra/guides/extensions/), [Add a file format or a statement](/pondra/guides/extension-formats/), [Give an extension jobs](/pondra/guides/extension-jobs/), [INSTALL](/pondra/sql/install/)
 
 ```sql norun
 -- Add the extension to every node
@@ -1904,7 +1926,7 @@ SHOW EXTENSIONS;
 
 ### SQL procedures
 
-A procedure is a script you `CALL`, and it runs with its caller's rights. [Functions and procedures](/pondra/guides/procedures/)
+A procedure is a script you `CALL`, and it runs with its caller's rights. [Write procedures](/pondra/guides/procedures/), [CREATE PROCEDURE and CALL](/pondra/sql/create-procedure/)
 
 ```sql
 -- A jobs log, with an old and a new row
@@ -1928,7 +1950,7 @@ SELECT job FROM jobs_log;
 
 ### Python procedures
 
-A procedure written in Python runs on the node's workers, and what it prints comes back as notices; `db.call` runs it from Python. [Functions and procedures](/pondra/guides/procedures/#write-a-procedure-in-python)
+A procedure written in Python runs on the node's workers, and what it prints comes back as notices; `db.call` runs it from Python. [Write procedures](/pondra/guides/procedures/#write-a-procedure-in-python)
 
 ```sql
 -- A Python procedure: its prints come back as notices
@@ -1950,7 +1972,7 @@ CALL hottest(1);
 
 ### Secrets in procedures
 
-A procedure reads a secret with `pondra.secret`; SQL shows the secret's name and type, and its values come back as `***`. [Functions and procedures](/pondra/guides/procedures/#read-a-secret-in-a-procedure)
+A procedure reads a secret with `pondra.secret`; SQL shows the secret's name and type, and its values come back as `***`. [Write procedures](/pondra/guides/procedures/#read-a-secret-in-a-procedure)
 
 ```sql
 -- A secret for the mail server
@@ -1973,7 +1995,7 @@ CALL mail_host();
 
 ### DO blocks
 
-`DO` runs a block of code once, with no name to call later, and its last line comes back as the answer. [Functions and procedures](/pondra/guides/scripts/#run-code-once-do)
+`DO` runs a block of code once, with no name to call later, and its last line comes back as the answer. [Script in SQL](/pondra/guides/scripts/#run-code-once-do)
 
 ```sql
 -- A DO block: its last line is the answer
@@ -2011,7 +2033,7 @@ print("sensors:", len(by_sensor))
 
 ### Scripts: branch and loop
 
-A script branches with `IF` and loops with `FOR` over a query's rows, and it runs the same from every door. [Scripts and variables](/pondra/guides/scripts/)
+A script branches with `IF` and loops with `FOR` over a query's rows, and it runs the same from every door. [Script in SQL](/pondra/guides/scripts/)
 
 ```sql
 -- Add up the readings in a loop
@@ -2033,7 +2055,7 @@ SELECT $total AS total;
 
 ### Scripts: error handlers
 
-`BEGIN … EXCEPTION WHEN … THEN` catches an error by its name, and `$error` holds its message. [Scripts and variables](/pondra/guides/scripts/)
+`BEGIN … EXCEPTION WHEN … THEN` catches an error by its name, and `$error` holds its message. [Script in SQL](/pondra/guides/scripts/)
 
 ```sql
 -- Count the rows, then check there are over 100
@@ -2049,7 +2071,7 @@ END;
 
 ### Scripts: parallel and async
 
-`FOR … PARALLEL n` runs up to `n` passes at once, and `ASYNC` starts a statement that `AWAIT` waits for. [Scripts and variables](/pondra/guides/scripts/)
+`FOR … PARALLEL n` runs up to `n` passes at once, and `ASYNC` starts a statement that `AWAIT` waits for. [Script in SQL](/pondra/guides/scripts/)
 
 ```sql
 -- Six inserts, three at a time
@@ -2067,7 +2089,7 @@ SELECT count(*) AS n FROM jobs_log;
 
 ### Notebooks: SQL cells
 
-After `%load_ext pondra`, a `%%sql` cell runs its SQL on your connection and shows the answer as a frame. [SQL and Python together](/pondra/guides/sql-and-python/#sql-cells-in-a-notebook)
+After `%load_ext pondra`, a `%%sql` cell runs its SQL on your connection and shows the answer as a frame. [Use notebooks](/pondra/guides/notebooks/), [Use SQL and Python together](/pondra/guides/sql-and-python/#sql-cells-in-a-notebook)
 
 ```python norun
 %%sql
@@ -2129,7 +2151,7 @@ db.run("etl/measure.sql", id=8, sensor="east", celsius=8.0)
 
 ### Tasks on a schedule
 
-A task runs a statement on a schedule, and each tick runs once, even when the leader changes. [Tasks](/pondra/guides/tasks/#on-a-schedule)
+A task runs a statement on a schedule, and each tick runs once, even when the leader changes. [Run tasks on a schedule](/pondra/guides/tasks/#on-a-schedule)
 
 ```sql
 -- Run the cleanup every night at two
@@ -2144,7 +2166,7 @@ DROP TASK nightly;
 
 ### Task graphs
 
-A task can run `AFTER` other tasks, and `WHEN` with `pondra.result` decides whether it runs. [Tasks](/pondra/guides/tasks/#one-after-another)
+A task can run `AFTER` other tasks, and `WHEN` with `pondra.result` decides whether it runs. [Run tasks on a schedule](/pondra/guides/tasks/#one-after-another)
 
 ```sql
 -- A task that counts the readings every night at three
@@ -2165,7 +2187,7 @@ DROP TASK tally;
 
 ### The run log
 
-Every procedure call and file run is a row of `pondra.runs`, with its caller, status and notices, written a moment after the call so the call never waits for it. [Functions and procedures](/pondra/guides/procedures/#see-what-ran)
+Every procedure call and file run is a row of `pondra.runs`, with its caller, status and notices, written a moment after the call so the call never waits for it. [Write procedures](/pondra/guides/procedures/#see-what-ran)
 
 ```sql
 -- The three newest runs
@@ -2177,7 +2199,7 @@ LIMIT 3;
 
 ### Start a call without waiting
 
-`pondra.start` starts a procedure on the node and answers its run id at once. [Functions and procedures](/pondra/guides/procedures/#start-without-waiting)
+`pondra.start` starts a procedure on the node and answers its run id at once. [Write procedures](/pondra/guides/procedures/#start-without-waiting)
 
 ```sql
 -- Start the cleanup, and get back its run id
@@ -2190,7 +2212,7 @@ Files, folders, buckets and other engines' tables read as tables, and results go
 
 ### Read files in place
 
-`read_csv`, `read_json` and `read_parquet` name a file or a folder where SQL takes a table, and read it as it is now. [Files and other lakes](/pondra/guides/files-and-other-lakes/#name-a-file)
+`read_csv`, `read_json` and `read_parquet` name a file or a folder where SQL takes a table, and read it as it is now. [Query files and other lakes](/pondra/guides/files-and-other-lakes/#name-a-file)
 
 ```bash
 # Write the exports as CSV and JSON, then read
@@ -2219,7 +2241,7 @@ SQL
 
 ### Hive-style folders
 
-A folder written with `PARTITION_BY` reads back as one table, and its partition column comes from the `region=…` folder names. [Files and other lakes](/pondra/guides/files-and-other-lakes/#name-a-file)
+A folder written with `PARTITION_BY` reads back as one table, and its partition column comes from the `region=…` folder names. [Query files and other lakes](/pondra/guides/files-and-other-lakes/#name-a-file)
 
 ```bash
 # A folder per region, read back as one table
@@ -2256,7 +2278,7 @@ SQL
 
 ### Write files
 
-`COPY (query) TO 'path' (FORMAT …)` writes rows out as Parquet, CSV, JSON, Arrow, Delta or Iceberg, and a path ending in `/` is a folder. [Files and other lakes](/pondra/guides/write-files/)
+`COPY (query) TO 'path' (FORMAT …)` writes rows out as Parquet, CSV, JSON, Arrow, Delta or Iceberg, and a path ending in `/` is a folder. [Write results to files](/pondra/guides/write-files/)
 
 ```bash
 # Write the big exports to one Parquet file
@@ -2268,7 +2290,7 @@ SQL
 
 ### Secrets for buckets
 
-`CREATE SECRET` with a `SCOPE` lets nodes read the URLs under it, and SQL shows its name, type and scope but never its values. [Files and other lakes](/pondra/guides/files-and-other-lakes/#in-a-bucket)
+`CREATE SECRET` with a `SCOPE` lets nodes read the URLs under it, and SQL shows its name, type and scope but never its values. [Query files and other lakes](/pondra/guides/files-and-other-lakes/#in-a-bucket), [CREATE SECRET](/pondra/sql/create-secret/)
 
 ```sql
 -- A secret for the bucket's URLs
@@ -2287,9 +2309,20 @@ SELECT name, type, scope FROM secrets();
 DROP SECRET exports_s3;
 ```
 
+### Connections
+A connection names a place outside the lake once, with its address and its secret. Queries and `ATTACH` then use the name. [CREATE CONNECTION](/pondra/sql/create-connection/)
+
+```sql norun
+-- Name the folder where files arrive
+CREATE CONNECTION drop_zone TYPE folder WITH (url = '/data/drop');
+
+-- Read its files by that name
+SELECT * FROM '@drop_zone/incoming/*.csv';
+```
+
 ### Read from a bucket
 
-With a secret in place, a bucket's or a web address's files read the same way as local ones, in SQL and in every client. [Files and other lakes](/pondra/guides/files-and-other-lakes/#in-a-bucket)
+With a secret in place, a bucket's or a web address's files read the same way as local ones, in SQL and in every client. [Query files and other lakes](/pondra/guides/files-and-other-lakes/#in-a-bucket)
 
 ```sql norun
 -- Sum the bucket's files as if they were local
@@ -2300,7 +2333,7 @@ GROUP BY region;
 
 ### Delta tables: write and read
 
-`COPY … (FORMAT delta)` writes a Delta table, `APPEND` adds a commit to it, and `read_delta` reads it back. [Files and other lakes](/pondra/guides/files-and-other-lakes/#delta-tables)
+`COPY … (FORMAT delta)` writes a Delta table, `APPEND` adds a commit to it, and `read_delta` reads it back. [Query files and other lakes](/pondra/guides/files-and-other-lakes/#delta-tables)
 
 ```bash
 # Write a Delta table, append, then count rows
@@ -2318,7 +2351,7 @@ SQL
 
 ### Iceberg tables: write and read
 
-`COPY … (FORMAT iceberg)` writes an Iceberg table into a folder, and `read_iceberg` reads it back. [Files and other lakes](/pondra/guides/files-and-other-lakes/#delta-tables)
+`COPY … (FORMAT iceberg)` writes an Iceberg table into a folder, and `read_iceberg` reads it back. [Query files and other lakes](/pondra/guides/files-and-other-lakes/#delta-tables)
 
 ```bash
 # Write an Iceberg table, then count its rows
@@ -2332,7 +2365,7 @@ SQL
 
 ### DuckDB's names for files
 
-`delta_scan` and `parquet_scan` are DuckDB's names for the same readers, and they read the same files. [Names](/pondra/reference/names/)
+`delta_scan` and `parquet_scan` are DuckDB's names for the same readers, and they read the same files. [Names for reading and writing](/pondra/reference/names/)
 
 ```bash
 # DuckDB's names read the same files
@@ -2359,7 +2392,7 @@ print(catalog.load_table("default.events").scan().to_pandas())
 
 ### Attach a warehouse
 
-`ATTACH` a folder of Delta tables laid out as `schema/table`, and its tables join with yours; an `INSERT` commits to the table in its own format. [Files and other lakes](/pondra/guides/files-and-other-lakes/#delta-tables)
+`ATTACH` a folder of Delta tables laid out as `schema/table`, and its tables join with yours; an `INSERT` commits to the table in its own format. [Query files and other lakes](/pondra/guides/files-and-other-lakes/#delta-tables)
 
 ```bash
 # Write a Delta table, then attach the warehouse
@@ -2379,7 +2412,7 @@ SQL
 
 ### Attach an Iceberg REST catalog
 
-`ATTACH` a REST catalog by its URL and a secret, and join its tables with yours. [Files and other lakes](/pondra/guides/files-and-other-lakes/#delta-tables)
+`ATTACH` a REST catalog by its URL and a secret, and join its tables with yours. [Query files and other lakes](/pondra/guides/files-and-other-lakes/#delta-tables)
 
 ```sql norun
 -- Attach a REST catalog with a secret
@@ -2391,7 +2424,7 @@ SELECT * FROM pol.sales.pages;
 
 ### Kafka topics: write records
 
-`COPY … TO 'kafka://…'` writes rows as records to a topic, and a topic is a table, so each record also reads back as a row. [Kafka](/pondra/sql/copy/#write-a-topic)
+`COPY … TO 'kafka://…'` writes rows as records to a topic, and a topic is a table, so each record also reads back as a row. [COPY](/pondra/sql/copy/#write-a-topic)
 
 ```sql
 -- A table for the records, and their topic
@@ -2470,6 +2503,14 @@ console.log(await db.sql("SELECT count(*) AS n FROM notes"));
 pondra sql --dir shop "SELECT name, price FROM products ORDER BY name"
 ```
 
+### Inside a C program
+The C library runs the whole engine inside your program, with no server, and languages that call C can use it too. [C library](/pondra/reference/c/)
+
+```c norun
+// A lake in the folder ./lake, made if it isn't there
+uint64_t node = pondra_open("{\"lake\": \"lake\"}");
+```
+
 ### Postgres port: psql
 
 Any Postgres client connects to the node's Postgres port, and `psql` runs SQL on the lake named in its URL. [Postgres port](/pondra/reference/postgres/)
@@ -2496,7 +2537,7 @@ with psycopg.connect(
 ```
 
 ### SQLAlchemy
-`pip install pondra sqlalchemy` brings the `pondra` dialect: a lake in your program, or a node over HTTP or its Postgres port, with the ORM, pandas and Alembic. [BI tools](/pondra/guides/bi-tools/)
+`pip install pondra sqlalchemy` brings the `pondra` dialect: a lake in your program, or a node over HTTP or its Postgres port, with the ORM, pandas and Alembic. [Connect BI and SQL tools](/pondra/guides/bi-tools/)
 
 ```python norun
 import sqlalchemy as sa
@@ -2508,7 +2549,7 @@ with engine.connect() as c:
 ```
 
 ### dbt
-dbt runs through its Postgres adapter, or through Pondra's own, `dbt-pondra`, which keeps keys and layouts in model configs and leaves materialized views for Pondra to keep current. [dbt](/pondra/guides/dbt/)
+dbt runs through its Postgres adapter, or through Pondra's own, `dbt-pondra`, which keeps keys and layouts in model configs and leaves materialized views for Pondra to keep current. [Use dbt](/pondra/guides/dbt/)
 
 ```yaml
 # ~/.dbt/profiles.yml
@@ -2571,7 +2612,7 @@ curl -s http://localhost:8080/v1/namespaces/default/tables
 
 ### MCP for agents
 
-`POST /mcp` takes a JSON-RPC call; this one runs the `query` tool with a SQL text. [AI agents (MCP)](/pondra/guides/agents/)
+`POST /mcp` takes a JSON-RPC call; this one runs the `query` tool with a SQL text. [Connect an AI agent](/pondra/guides/agents/), [MCP](/pondra/reference/mcp/)
 
 ```bash
 # The query tool, called over JSON-RPC
@@ -2581,7 +2622,7 @@ curl -s -X POST http://localhost:8080/mcp \
 ```
 
 ### Answers made for agents
-`--format agent` (and the same over HTTP and MCP) names the columns once, keeps the answer within a size, and says how to go on. [AI agents](/pondra/guides/agents/)
+`--format agent` (and the same over HTTP and MCP) names the columns once, keeps the answer within a size, and says how to go on. [Connect an AI agent](/pondra/guides/agents/)
 
 ```bash
 # Names the columns once, and stays small
@@ -2589,9 +2630,26 @@ pondra sql --dir lake --format agent \
   "SELECT x AS id, x * 2 AS twice FROM generate_series(1, 3) t(x)"
 ```
 
+### Traces of what agents did
+Keep each step an agent took as a row, then ask what failed, what was slow and what it cost. [Keep AI agents' traces](/pondra/guides/agent-traces/)
+
+```sql
+-- One row for each step of a run
+CREATE TABLE agent_steps (run VARCHAR, step VARCHAR, status VARCHAR, cost DOUBLE);
+
+INSERT INTO agent_steps VALUES
+  ('t1', 'chat', 'OK', 0.0081),
+  ('t1', 'search', 'ERROR', 0.0);
+
+-- What each run cost, and how many of its steps failed
+SELECT run, sum(cost) AS cost, count(*) FILTER (WHERE status = 'ERROR') AS failed
+FROM agent_steps
+GROUP BY run;
+```
+
 ### The console
 
-The node serves its console at its own address, with SQL and Python cells, tables, and notebooks saved in the lake. [The console](/pondra/start/console/)
+The node serves its console at its own address, with SQL and Python cells, tables, and notebooks saved in the lake. [The console](/pondra/start/console/), [Console reference](/pondra/reference/console/)
 
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8080/
@@ -2599,7 +2657,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8080/
 
 ### One error code everywhere
 
-An error carries Postgres's SQLSTATE code on every door; over HTTP it comes in the `x-pondra-sqlstate` header. [Postgres port](/pondra/reference/errors/)
+An error carries Postgres's SQLSTATE code on every door; over HTTP it comes in the `x-pondra-sqlstate` header. [Error codes](/pondra/reference/errors/)
 
 ```bash
 # The error code comes back in a header
@@ -2609,7 +2667,7 @@ curl -s -D - -o /dev/null -X POST http://localhost:8080/sql \
 
 ### Notices from procedures
 
-What a procedure or a `DO` block prints comes back as notices on every door; over HTTP it is the `x-pondra-notices` header. [Functions and procedures](/pondra/guides/procedures/#write-a-procedure-in-python)
+What a procedure or a `DO` block prints comes back as notices on every door; over HTTP it is the `x-pondra-notices` header. [Write procedures](/pondra/guides/procedures/#write-a-procedure-in-python)
 
 ```bash
 # A DO block's notice comes back in a header
@@ -2625,7 +2683,7 @@ Branches, projects and the files that keep them: a database can be a zero-copy b
 
 ### Branches
 
-A branch is a whole database that starts as another one is now, with no data copied. [Branches and environments](/pondra/guides/environments/)
+A branch is a whole database that starts as another one is now, with no data copied. [Try changes on a branch](/pondra/guides/environments/)
 
 ```sql
 -- A table with three docs in it
@@ -2642,7 +2700,7 @@ CREATE DATABASE dev CLONE lake;
 
 ### Branch writes stay apart
 
-Writes to a branch stay in it, and its base carries on without them. [Branches and environments](/pondra/guides/environments/#change-it-apart)
+Writes to a branch stay in it, and its base carries on without them. [Try changes on a branch](/pondra/guides/environments/#change-it-apart)
 
 ```sql
 -- Writes to the branch
@@ -2659,7 +2717,7 @@ SELECT
 
 ### Comparing branches
 
-`pondra.diff` gives the rows that differ between two tables, in the change feed's words; the command line's `pondra diff` adds the objects that differ. [Branches and environments](/pondra/guides/environments/#compare)
+`pondra.diff` gives the rows that differ between two tables, in the change feed's words; the command line's `pondra diff` adds the objects that differ. [Try changes on a branch](/pondra/guides/environments/#compare)
 
 ```sql
 -- The rows that differ between the lake and the branch
@@ -2670,7 +2728,7 @@ ORDER BY id, _change_type;
 
 ### Refreshing a branch
 
-`ALTER DATABASE … REFRESH` brings tables up to their base's present, and the branch's own changes to them go. [Branches and environments](/pondra/guides/environments/#bring-tables-up-to-date)
+`ALTER DATABASE … REFRESH` brings tables up to their base's present, and the branch's own changes to them go. [Try changes on a branch](/pondra/guides/environments/#bring-tables-up-to-date)
 
 ```sql
 INSERT INTO docs VALUES (5, 'gifts', 40);
@@ -2684,7 +2742,7 @@ SELECT id, title FROM dev.docs ORDER BY id;
 
 ### Dropping a branch
 
-`DROP DATABASE` removes a branch: only what the branch wrote goes, and its base lets go of the files it kept for it. [Branches and environments](/pondra/guides/environments/#drop-it)
+`DROP DATABASE` removes a branch: only what the branch wrote goes, and its base lets go of the files it kept for it. [Try changes on a branch](/pondra/guides/environments/#drop-it)
 
 ```sql
 DROP DATABASE dev;
@@ -2692,7 +2750,7 @@ DROP DATABASE dev;
 
 ### Projects: plan, apply, test
 
-A project is a folder of files that says what every object is: `pondra plan` shows what an apply would change, `pondra apply` makes the database match it, and `pondra test` runs the queries in `tests/`. [Projects](/pondra/guides/projects/#apply-it)
+A project is a folder of files that says what every object is: `pondra plan` shows what an apply would change, `pondra apply` makes the database match it, and `pondra test` runs the queries in `tests/`. [Keep a project in files](/pondra/guides/projects/#apply-it)
 
 ```bash
 # Make a project, and go into it
@@ -2715,7 +2773,7 @@ pondra plan --url http://127.0.0.1:8080 \
 
 ### Migrations
 
-A migration is a one-off step, such as a backfill, that runs once in each database after the objects an apply adds. [Projects](/pondra/guides/projects/#apply-it)
+A migration is a one-off step, such as a backfill, that runs once in each database after the objects an apply adds. [Keep a project in files](/pondra/guides/projects/#apply-it)
 
 ```bash
 # Go into the project, and add the table
@@ -2732,7 +2790,7 @@ pondra apply --url http://127.0.0.1:8080
 
 ### Changes made by hand
 
-`pondra status` lists what differs from the files, and `pondra capture` writes the chosen changes into them. [Projects](/pondra/guides/projects/#someone-changed-it-by-hand)
+`pondra status` lists what differs from the files, and `pondra capture` writes the chosen changes into them. [Keep a project in files](/pondra/guides/projects/#someone-changed-it-by-hand)
 
 ```bash
 # Go into the project
@@ -2779,7 +2837,7 @@ pondra workspace push ws --url http://localhost:8080
 
 ### Protected databases
 
-On a protected database, a project's objects change only by an apply, and lifting the protection is an admin's audited statement. [Projects](/pondra/guides/deploy-from-ci/#protect-production)
+On a protected database, a project's objects change only by an apply, and lifting the protection is an admin's audited statement. [Deploy from CI](/pondra/guides/deploy-from-ci/#protect-production)
 
 ```sql norun
 -- Protect the qa database
@@ -2807,7 +2865,7 @@ CALL approve('3f9c2a7b1e4d8c05', note => 'checked the orders change');
 
 ### Git folders
 
-A project folder paired with a GitHub branch: the node commits, pulls and opens pull requests itself, with no `git` installed. [Git folders](/pondra/guides/git/)
+A project folder paired with a GitHub branch: the node commits, pulls and opens pull requests itself, with no `git` installed. [Use Git folders](/pondra/guides/git/)
 
 ```sql norun
 -- Pair the folder with a branch on GitHub
@@ -2826,7 +2884,7 @@ CALL git_pull_request('sales', title => 'Discounts by channel');
 
 ### CI in one command
 
-`pondra ci init` sets up CI for the project: a workflow that tests each pull request's database, protects prod and makes the users CI signs in as. [Projects](/pondra/guides/deploy-from-ci/#the-one-command)
+`pondra ci init` sets up CI for the project: a workflow that tests each pull request's database, protects prod and makes the users CI signs in as. [Deploy from CI](/pondra/guides/deploy-from-ci/#the-one-command)
 
 ```bash norun
 pondra ci init
@@ -2838,7 +2896,7 @@ Tokens, users and grants, quotas, the audit log, sealed secrets and sharing a ta
 
 ### Tokens on every door
 
-Once a token is set, a node refuses a request without one with 401, on every door; `GET /stats` stays open. [Security](/pondra/guides/security/#tokens)
+Once a token is set, a node refuses a request without one with 401, on every door; `GET /stats` stays open. [Turn on sign-in and TLS](/pondra/guides/security/#tokens)
 
 ```bash
 # Start a node with an admin token, in the background
@@ -2856,7 +2914,7 @@ curl -s -H 'Authorization: Bearer admin-demo' \
 
 ### Users, roles and grants
 
-A role is a set of grants, and a user who signs in gets the roles it is given, down to a table's columns and, with a `WHERE`, its rows. [Security](/pondra/guides/users/)
+A role is a set of grants, and a user who signs in gets the roles it is given, down to a table's columns and, with a `WHERE`, its rows. [Users, roles and grants](/pondra/guides/users/), [Limit which rows a user sees](/pondra/guides/row-limits/), [CREATE USER, ROLE and GRANT](/pondra/sql/grant/)
 
 ```sql
 -- A payroll table, and roles that see parts of it
@@ -2876,7 +2934,7 @@ GRANT SELECT ON payroll TO clerks WHERE pay < 5000;
 ```
 
 ### An agent held to a branch
-A role with `WRITES TO BRANCH` sends what its members write to a branch of their own, never to the lake; a superuser reviews and merges it. [Security](/pondra/guides/quotas/)
+A role with `WRITES TO BRANCH` sends what its members write to a branch of their own, never to the lake; a superuser reviews and merges it. [Limit what a user may use](/pondra/guides/quotas/)
 
 ```sql
 -- A role whose writes go to a branch first
@@ -2887,7 +2945,7 @@ CREATE ROLE careful WRITES TO BRANCH MAX_ROWS 1000;
 
 People sign in with the company's account (Okta, Entra ID, Google, Keycloak): the console's "Sign in with"
 button, `pondra login`, and every driver and client take its tokens, with IT's groups as roles. `GET /sso`
-lists the lake's providers. [Single sign-on](/pondra/guides/single-sign-on/)
+lists the lake's providers. [Single sign-on](/pondra/guides/single-sign-on/), [CREATE IDENTITY PROVIDER](/pondra/sql/create-identity-provider/)
 
 ```bash
 curl -s localhost:8080/sso; echo
@@ -2899,7 +2957,7 @@ curl -s localhost:8080/sso; echo
 
 ### Audit log
 
-`pondra.audit` says who did what, through which door, and what came of it, refusals included. [Security](/pondra/guides/audit-log/)
+`pondra.audit` says who did what, through which door, and what came of it, refusals included. [Read the audit log](/pondra/guides/audit-log/)
 
 ```sql
 -- The three newest audit rows
@@ -2911,7 +2969,7 @@ LIMIT 3;
 
 ### Sealed secrets
 
-A password or key for something else goes in a secret: kept encrypted, with its name and type listed but never its value. [Security](/pondra/guides/secrets/)
+A password or key for something else goes in a secret: kept encrypted, with its name and type listed but never its value. [Keep secrets](/pondra/guides/secrets/), [CREATE SECRET](/pondra/sql/create-secret/)
 
 ```sql
 -- A mail secret, whose password is never shown
@@ -2927,7 +2985,7 @@ SELECT name, type FROM secrets();
 
 ### Python only for admins
 
-A node without an admin token refuses `--python` unless it listens on 127.0.0.1, because a Python function or procedure runs code on the machine. [Security](/pondra/guides/functions-and-procedures/#who-it-runs-as)
+A node without an admin token refuses `--python` unless it listens on 127.0.0.1, because a Python function or procedure runs code on the machine. [Write your own functions](/pondra/guides/functions-and-procedures/#who-it-runs-as)
 
 ```bash
 # Without a token, --python is refused on this address
@@ -2936,7 +2994,7 @@ timeout 20 pondra serve open-lake --addr 0.0.0.0:8087 --python auto 2>&1 | head 
 
 ### Sharing a table
 
-A share hands a table to another company through Delta Sharing, so they read it with their own tools. [Share a table](/pondra/guides/sharing/)
+A share hands a table to another company through Delta Sharing, so they read it with their own tools. [Share data with another company](/pondra/guides/sharing/), [CREATE SHARE and RECIPIENT](/pondra/sql/create-share/)
 
 ```sql
 -- A share for partners
@@ -2951,7 +3009,7 @@ CHECKPOINT;
 
 ### Making a recipient
 
-A recipient is a company's profile: its token is answered once and kept only as a hash, and it reads what a share grants. [Share a table](/pondra/guides/sharing/#add-a-recipient)
+A recipient is a company's profile: its token is answered once and kept only as a hash, and it reads what a share grants. [Share data with another company](/pondra/guides/sharing/#add-a-recipient)
 
 ```python
 import json
@@ -2971,7 +3029,7 @@ with open("acme.share", "w") as f:
 
 ### Reading a share
 
-`ATTACH` a profile to read a share in another lake, and query it like your own tables. [Share a table](/pondra/guides/sharing/#attach-it-in-another-pondra)
+`ATTACH` a profile to read a share in another lake, and query it like your own tables. [Share data with another company](/pondra/guides/sharing/#attach-it-in-another-pondra)
 
 ```python
 # Attach the profile as a share in this lake
@@ -2983,7 +3041,7 @@ print(db.sql("SELECT id, title FROM acme.docs ORDER BY id").rows())
 
 ### Taking access back
 
-`REVOKE` ends a recipient's access to one share at once; `ALTER SHARE … REMOVE TABLE` takes one table out for everyone. [Share a table](/pondra/guides/sharing/#take-it-back)
+`REVOKE` ends a recipient's access to one share at once; `ALTER SHARE … REMOVE TABLE` takes one table out for everyone. [Share data with another company](/pondra/guides/sharing/#take-it-back)
 
 ```sql
 -- Take the access back from acme
@@ -2992,7 +3050,7 @@ REVOKE SELECT ON SHARE partners FROM RECIPIENT acme;
 
 ### Sharing audit
 
-Every request at the sharing door is a row of `pondra.audit`, refusals too, written a moment after the request so the door never waits for it. [Share a table](/pondra/guides/sharing/#take-it-back)
+Every request at the sharing door is a row of `pondra.audit`, refusals too, written a moment after the request so the door never waits for it. [Share data with another company](/pondra/guides/sharing/#take-it-back)
 
 ```sql
 -- The newest requests at the sharing door
@@ -3005,7 +3063,7 @@ LIMIT 10;
 
 ### Signing in as a user
 
-A user with a password signs in as itself, and once one exists a node refuses every request that doesn't sign in. [Security](/pondra/guides/users/)
+A user with a password signs in as itself, and once one exists a node refuses every request that doesn't sign in. [Users, roles and grants](/pondra/guides/users/)
 
 ```sql norun
 -- A user with a password, who signs in as itself
@@ -3017,7 +3075,7 @@ GRANT analysts TO ann;
 
 ### Quotas
 
-A user is held to a number of statements at once, and to a time each may run, on each node. `MAX_ROWS` and `MAX_MEMORY` bound its answers and its memory. [Security](/pondra/guides/quotas/)
+A user is held to a number of statements at once, and to a time each may run, on each node. `MAX_ROWS` and `MAX_MEMORY` bound its answers and its memory. [Limit what a user may use](/pondra/guides/quotas/)
 
 ```sql norun
 -- Two statements at once, each at most one second
@@ -3026,7 +3084,7 @@ ALTER USER ann MAX_QUERIES 2 STATEMENT_TIMEOUT '1 second';
 
 ### TLS on every door
 
-With a certificate, every door takes TLS on its own port, and a plain connection is taken only from the node's own machine. [Security](/pondra/guides/security/#tls)
+With a certificate, every door takes TLS on its own port, and a plain connection is taken only from the node's own machine. [Turn on sign-in and TLS](/pondra/guides/security/#tls)
 
 ```bash norun
 pondra serve tls-lake --addr 127.0.0.1:8096 --tls-cert node.pem --tls-key node.key
@@ -3034,7 +3092,7 @@ pondra serve tls-lake --addr 127.0.0.1:8096 --tls-cert node.pem --tls-key node.k
 
 ### Reading with Delta Sharing
 
-Any Delta Sharing client reads a share with its own compute, pandas and Spark among them. [Share a table](/pondra/guides/sharing/#what-they-run)
+Any Delta Sharing client reads a share with its own compute, pandas and Spark among them. [Share data with another company](/pondra/guides/sharing/#what-they-run)
 
 ```python norun
 import delta_sharing
@@ -3049,7 +3107,7 @@ Vectors you sort by distance, files kept beside the tables, your own functions o
 
 ### Vector columns and search
 
-A vector is a `REAL[]` column, and `cosine_similarity` says how close each one points to the one you have. There is no vector index yet, so a search reads every row. [Vectors, files and models](/pondra/guides/ai-and-files/#search)
+A vector is a `REAL[]` column, and `cosine_similarity` says how close each one points to the one you have. There is no vector index yet, so a search reads every row. [Search by meaning and call models](/pondra/guides/ai-and-files/#search)
 
 ```sql
 -- Three vectors, and the two closest to the first
@@ -3069,7 +3127,7 @@ LIMIT 2;
 
 ### Files kept in the lake
 
-`PUT` a file into the lake beside the tables, and list the files in SQL with `files()`. [Vectors, files and models](/pondra/guides/ai-and-files/#keep-files)
+`PUT` a file into the lake beside the tables, and list the files in SQL with `files()`. [Search by meaning and call models](/pondra/guides/ai-and-files/#keep-files)
 
 ```bash
 # Put a file beside the tables
@@ -3083,7 +3141,7 @@ curl -s -X POST localhost:8080/sql \
 
 ### Functions over Arrow Flight
 
-A function of your own runs in a process of your own: the node sends it a batch of rows over Arrow Flight and reads back one column. [Vectors, files and models](/pondra/guides/ai-and-files/#your-own-model)
+A function of your own runs in a process of your own: the node sends it a batch of rows over Arrow Flight and reads back one column. [Search by meaning and call models](/pondra/guides/ai-and-files/#your-own-model)
 
 ```python
 import threading
@@ -3136,7 +3194,7 @@ SELECT
 
 ### Model calls in SQL
 
-`ai_complete` and `ai_embed` call an OpenAI-compatible endpoint from SQL, and `ai_embed` fills a vector column. [Vectors, files and models](/pondra/guides/ai-and-files/#call-a-model)
+`ai_complete` and `ai_embed` call an OpenAI-compatible endpoint from SQL, and `ai_embed` fills a vector column. [Search by meaning and call models](/pondra/guides/ai-and-files/#call-a-model)
 
 ```sql norun
 -- Fill the empty vectors, with an embedding of each title
