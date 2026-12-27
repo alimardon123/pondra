@@ -1519,6 +1519,28 @@ impl PlanProperties {
         }
     }
 
+    /// Whether what is worked out from these properties is what comes of `other` too: the
+    /// same object, or one that says the same.
+    pub fn same_as(self: &Arc<Self>, other: &Arc<Self>) -> bool {
+        if Arc::ptr_eq(self, other) {
+            return true;
+        }
+        let partitioning = match (&self.partitioning, &other.partitioning) {
+            (
+                Partitioning::UnknownPartitioning(count),
+                Partitioning::UnknownPartitioning(others),
+            ) => count == others,
+            (partitioning, others) => partitioning == others,
+        };
+        partitioning
+            && self.emission_type == other.emission_type
+            && self.boundedness == other.boundedness
+            && self.evaluation_type == other.evaluation_type
+            && self.scheduling_type == other.scheduling_type
+            && self.output_ordering == other.output_ordering
+            && self.eq_properties.same_as(&other.eq_properties)
+    }
+
     /// Overwrite output partitioning with its new value.
     pub fn with_partitioning(mut self, partitioning: Partitioning) -> Self {
         self.partitioning = partitioning;
@@ -1996,7 +2018,7 @@ pub fn has_same_children_properties(
         "Wrong number of children"
     );
     for (lhs, rhs) in old_children.iter().zip(children.iter()) {
-        if !Arc::ptr_eq(lhs.properties(), rhs.properties()) {
+        if !lhs.properties().same_as(rhs.properties()) {
             return Ok(false);
         }
     }
@@ -2640,15 +2662,17 @@ mod tests {
             Arc::new(WithChildrenTestLeaf::new(Arc::clone(&leaf_props)));
         let leaf_b: Arc<dyn ExecutionPlan> =
             Arc::new(WithChildrenTestLeaf::new(Arc::clone(&leaf_props)));
-        // A third leaf with a *different* `PlanProperties` Arc — for layer 3.
-        let leaf_c_props = Arc::new(PlanProperties::new(
-            EquivalenceProperties::new(Arc::new(Schema::empty())),
-            Partitioning::UnknownPartitioning(1),
-            EmissionType::Final,
-            Boundedness::Bounded,
-        ));
-        let leaf_c: Arc<dyn ExecutionPlan> =
-            Arc::new(WithChildrenTestLeaf::new(leaf_c_props));
+        // Two more with properties of their own: one's say the same, for layer 2 too, the
+        // other's another count of partitions, for layer 3.
+        let leaf_of = |partitions| {
+            Arc::new(WithChildrenTestLeaf::new(Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(Arc::new(Schema::empty())),
+                Partitioning::UnknownPartitioning(partitions),
+                EmissionType::Final,
+                Boundedness::Bounded,
+            )))) as Arc<dyn ExecutionPlan>
+        };
+        let (leaf_same, leaf_c) = (leaf_of(1), leaf_of(2));
 
         let parent = Arc::new(WithChildrenTestParent::new(Arc::clone(&leaf_a)));
         let parent_dyn: Arc<dyn ExecutionPlan> = Arc::clone(&parent) as _;
@@ -2676,15 +2700,24 @@ mod tests {
         assert_eq!(parent.recompute_calls.load(Ordering::SeqCst), 0);
         assert_eq!(parent.fast_path_calls.load(Ordering::SeqCst), 1);
 
-        // Layer 3: child's `PlanProperties` Arc differs → full recompute.
-        assert!(!Arc::ptr_eq(leaf_a.properties(), leaf_c.properties()));
+        // Layer 2 again: the child's `PlanProperties` are another Arc that says the same.
+        assert!(!Arc::ptr_eq(leaf_a.properties(), leaf_same.properties()));
+        let out = replace_children_if_necessary(
+            Arc::clone(&parent_dyn),
+            vec![Arc::clone(&leaf_same)],
+        )?;
+        assert!(Arc::ptr_eq(out.properties(), &orig_props));
+        assert_eq!(parent.recompute_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(parent.fast_path_calls.load(Ordering::SeqCst), 2);
+
+        // Layer 3: the child's `PlanProperties` say another thing → full recompute.
         let out = replace_children_if_necessary(
             Arc::clone(&parent_dyn),
             vec![Arc::clone(&leaf_c)],
         )?;
         assert!(!Arc::ptr_eq(out.properties(), &orig_props));
         assert_eq!(parent.recompute_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(parent.fast_path_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(parent.fast_path_calls.load(Ordering::SeqCst), 2);
 
         Ok(())
     }
@@ -3072,6 +3105,50 @@ mod tests {
             result.err().unwrap().strip_backtrace(),
             "Execution error: Invalid batch column at '0' has null but schema specifies non-nullable",
         );
+        Ok(())
+    }
+
+    /// New inputs that say the same as the old ones, made anew, leave a step's own
+    /// properties as they are; ones that say another thing have them worked out again.
+    #[test]
+    fn inputs_that_say_the_same_keep_a_steps_properties() -> Result<()> {
+        use crate::{empty, filter::FilterExec, sorts::sort::SortExec};
+        use datafusion_physical_expr::{PhysicalSortExpr, expressions::col};
+
+        let input = |name: &str, desc: bool, partitions: usize| {
+            let schema = Schema::new(vec![Field::new(name, DataType::Int32, true)]);
+            let empty = empty::EmptyExec::new(Arc::new(schema.clone()));
+            let mut key = PhysicalSortExpr::new_default(col(name, &schema)?);
+            key.options.descending = desc;
+            let sorted =
+                SortExec::new([key].into(), Arc::new(empty.with_partitions(partitions)))
+                    .with_preserve_partitioning(true);
+            Ok::<_, DataFusionError>(Arc::new(sorted) as Arc<dyn ExecutionPlan>)
+        };
+        let step: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(lit(true), input("a", false, 2)?)?);
+        let over = |input| with_new_children_if_necessary(Arc::clone(&step), vec![input]);
+
+        let same = over(input("a", false, 2)?)?;
+        assert!(Arc::ptr_eq(step.properties(), same.properties()));
+        for (other, why) in [
+            (input("a", true, 2)?, "another order"),
+            (input("a", false, 3)?, "more partitions"),
+            (input("b", false, 2)?, "another column"),
+        ] {
+            let changed = over(Arc::clone(&other))?;
+            assert!(
+                !Arc::ptr_eq(step.properties(), changed.properties()),
+                "{why}"
+            );
+            assert_eq!(changed.output_ordering(), other.output_ordering(), "{why}");
+            assert_eq!(changed.schema(), other.schema(), "{why}");
+            assert_eq!(
+                changed.output_partitioning().partition_count(),
+                other.output_partitioning().partition_count(),
+                "{why}"
+            );
+        }
         Ok(())
     }
 }
