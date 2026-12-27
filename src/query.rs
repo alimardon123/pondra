@@ -860,15 +860,16 @@ async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, a
         true => vec![],
         false => raw(lake, ctx, &table, &dmeta, Some(dmeta.tiered), true, scope).await?.filter(within)?.select_columns(&[ROW_ID, "_old_version", VERSION])?.collect().await?,
     };
+    let of_files = runs.len();
     let (form, keyed, sys) = log_form(&dmeta)?;
     runs.extend(tail_bounded(lake, &table, &dmeta, Some(at), keyed, sys, &form, None, true).await?.map(|(rows, ..)| rows).unwrap_or_default()); // (as they lie: a plan of a few rows took longer than reading them)
     let (mut more, mut to) = (vec![], listed as i64);
-    for b in &runs {
+    for (i, b) in runs.iter().enumerate() {
         let column = |c: &str| anyhow::Ok(b.column_by_name(c).with_context(|| format!("{table} has no {c}"))?.as_primitive::<Int64Type>());
         let since = column(VERSION)?;
-        debug_assert!(since.null_count() > 0 || since.values().is_sorted(), "the log's rows of {table} lie by commit");
+        debug_assert!(i < of_files || since.null_count() > 0 || since.values().is_sorted(), "the log's rows of {table} lie by commit");
         if since.null_count() == 0 && since.values().last().is_none_or(|last| *last <= listed as i64) {
-            continue; // (the log's rows lie by commit: all of these are listed)
+            continue; // (the log's rows lie by commit: all of these are listed; a file's here are all past `listed`)
         }
         let (ids, versions) = (column(ROW_ID)?, column("_old_version")?);
         let ours = |v: i64| v > listed as i64 && v <= at as i64;
