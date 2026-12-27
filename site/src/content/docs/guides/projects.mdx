@@ -64,8 +64,8 @@ makes one.
 ```bash
 pondra branch add-discounts     # a Git branch, and its database, cloned from local
 pondra apply                    # the branch's objects, applied to its database
-pondra diff                     # what the branch changes against local: objects, and the rows
-pondra branch -d add-discounts  # dropped, and kept for 7 days as every dropped database is
+pondra diff                     # what the branch changes: its objects, and its rows
+pondra branch -d add-discounts  # dropped, and kept for 7 days
 ```
 
 A checkout with no `lake/` refuses a branch by name, and says to run `pondra apply local` first. `pondra branch -d`
