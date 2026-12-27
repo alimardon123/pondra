@@ -37923,8 +37923,8 @@ def withwrites():
     a WITH before a write (`WITH src AS (...) INSERT ...`, `WITH c AS (...) UPDATE ... FROM c`). Each write runs once, in
     WITH order; the parts after it read its rows by its name; the statement is one commit, or none. Through HTTP, the
     Postgres port (psycopg: plain, prepared, and in a transaction that rolls back or commits), Flight SQL (ADBC) and MCP.
-    Refusals come before anything runs, with Postgres's codes: a table one part writes while another reads or writes it
-    (0A000: each part must see the data as it was before the statement), two writes of one table, a CTE named like a view,
+    Each part reads the data as it was before the statement, a table that another part writes too. Refusals come before
+    anything runs, with Postgres's codes: a write that reads a table another part writes (0A000), a CTE named like a view,
     MERGE in a WITH, a write under a subquery or in a CTE's own WITH, a write into a temporary table, a named write with no
     RETURNING. A job sent again is refused 55000 and applied once; a read token's write is 42501, and MCP's query tool
     refuses a write as a write (25006)."""
@@ -38040,14 +38040,20 @@ def withwrites():
         check("all or nothing: the INSERT's duplicate of order 2 is refused 23505, and archive row 1 is still there",
               lambda: post("WITH d AS (DELETE FROM archive WHERE id = 1 RETURNING *) INSERT INTO orders VALUES (2,'dup',1)")[1] == "23505" and ids_in("archive", "id = 1") == [1])
 
-        # Refusals: each one is 0A000 and runs nothing, so orders and archive are as they were before the batch.
+        # A query sees the data as it was before the statement, a table that another part writes too, and a view over it.
         sql(A.port, "CREATE VIEW ov AS SELECT * FROM orders")
+        check("as it was: a query beside a DELETE of order 3 still counts it, by the table and by a view, and it is put in again",
+              lambda: sql(A.port, "WITH d AS (DELETE FROM orders WHERE id = 3 RETURNING *), i AS (INSERT INTO orders SELECT * FROM d) "
+                                  "SELECT (SELECT count(*) FROM orders WHERE id = 3) AS t, (SELECT count(*) FROM ov WHERE id = 3) AS v, (SELECT count(*) FROM d) AS d") == [{"t": 1, "v": 1, "d": 1}]
+              and ids_in("orders", "id = 3") == [3])
+
+        # Refusals: each one is 0A000 and writes nothing, so orders and archive are as they were before the batch.
         c.execute("CREATE TEMP TABLE tt (id BIGINT)")
         before = state()
         refusals = {
-            "the table it writes, read": "WITH d AS (DELETE FROM orders WHERE id = 3 RETURNING *) SELECT * FROM orders",
-            "the table it writes, read through a view": "WITH d AS (DELETE FROM orders WHERE id = 3 RETURNING *) SELECT * FROM ov",
-            "two writes of one table": "WITH d AS (DELETE FROM orders WHERE id = 3 RETURNING *), e AS (DELETE FROM orders WHERE id = 1 RETURNING *) SELECT 1 AS one",
+            "the table it writes, read by another write": "WITH d AS (DELETE FROM orders WHERE id = 3 RETURNING *) DELETE FROM archive WHERE id NOT IN (SELECT id FROM orders)",
+            "the table it writes, read by another write through a view": "WITH d AS (DELETE FROM orders WHERE id = 3 RETURNING *) DELETE FROM archive WHERE id NOT IN (SELECT id FROM ov)",
+            "two writes of one row": "WITH d AS (UPDATE orders SET amount = 0 WHERE id = 3 RETURNING *), e AS (DELETE FROM orders WHERE id = 3 RETURNING *) SELECT 1 AS one",
             "a named write with no RETURNING": "WITH d AS (DELETE FROM orders WHERE id = 3) SELECT * FROM d",
             "MERGE as a CTE": "WITH m AS (MERGE INTO orders USING (SELECT 3 AS id) s ON orders.id = s.id WHEN MATCHED THEN DELETE) SELECT 1 AS one",
             "a write under a subquery": "WITH x AS (SELECT 1 AS one) SELECT * FROM (WITH d AS (DELETE FROM orders WHERE id = 3 RETURNING *) SELECT * FROM d) AS s",
@@ -38059,7 +38065,7 @@ def withwrites():
             got = {label: post(text)[1] for label, text in refusals.items()}
             info["refused: SQLSTATE by case"] = got
             return all(v == "0A000" for v in got.values())
-        check("refused 0A000, before anything runs: a table read by another part, through a view, two writes of one table, a named write with no RETURNING, MERGE as a CTE, a write under a subquery or in a CTE's own WITH, a CTE named like a view", refused)
+        check("refused 0A000, with nothing written: a table read by another write, through a view, two writes of one row, a named write with no RETURNING, MERGE as a CTE, a write under a subquery or in a CTE's own WITH, a CTE named like a view", refused)
         check("...and orders and archive are as they were before those statements", lambda: state() == before)
         check("a write into the session's own table is taken, its row given and kept",
               lambda: c.execute("WITH d AS (INSERT INTO tt VALUES (1) RETURNING id) SELECT * FROM d").fetchall() == [(1,)] and c.execute("SELECT * FROM tt").fetchall() == [(1,)])
