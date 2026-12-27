@@ -189,7 +189,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             // (`CHAR VARYING`, `DEFAULT VALUES`, `ESCAPE '…'`, an array literal or
             // `ARRAY[`, a JSONPath after `->` or `->>`, a national string `N'…'`, DuckDB's `#n`)
             marks: vec![&["+0'"], &["+1'"], &["+2'"], &["+3'"], &["+4'"], &["+5'"], &["+6'"], &["+7'"], &["+8'"], &["+9'"], &["-0'"], &["-1'"], &["-2'"], &["-3'"], &["-4'"], &["-5'"], &["-6'"], &["-7'"], &["-8'"], &["-9'"],
-                &["0e"], &["1e"], &["2e"], &["3e"], &["4e"], &["5e"], &["6e"], &["7e"], &["8e"], &["9e"], &["char", "varying"], &["default", "values"], &["escape", "'"],
+                &["0e"], &["1e"], &["2e"], &["3e"], &["4e"], &["5e"], &["6e"], &["7e"], &["8e"], &["9e"], &["char", "varying"], &["default", "values"], &["with", "rollup"], &["with", "cube"], &["escape", "'"],
                 &["["], &["->", "'$"], &["->>", "'$"], &["n'"], &["~"], &["#"]],
             literals: true,
             run: Run::Wants(wants_marked),
@@ -401,12 +401,12 @@ fn wants_forms(sql: &str) -> bool {
 fn wants_marked(sql: &str) -> bool {
     // (the forms the rewrites below take: a timestamp's one-digit zone, a number with an exponent, a bytea
     // literal in either of its forms (matched by the word, since the escape form has no `\x` to match),
-    // a character type's Postgres name, DEFAULT VALUES, LIKE … ESCAPE, an array literal
+    // a character type's Postgres name, DEFAULT VALUES, GROUP BY … WITH ROLLUP, LIKE … ESCAPE, an array literal
     // `[…]` or `ARRAY[…]` (a `[` straight after a word, `)`, `]` or `"` is a subscript, `arr[1]`), and a JSONPath
     // after `->` or `->>` (`payload->>'$.a'`, DuckDB's and MySQL's), a national string `N'…'`, a bitwise NOT `~x`
     // (a `~` where an expression starts, not Postgres's `a ~ 'regex'`), DuckDB's `#n`, and `AT TIME ZONE`)
     static MORE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(\[{,:=<>+\-*/%|&^#]|\b(?:select|distinct|all|where|and|or|not|between|in|like|then|else|when|by|on|having|limit|offset|return|xor|div|mod))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#).expect("a regex")
+        Regex::new(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bwith\s+(?:rollup|cube)\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(\[{,:=<>+\-*/%|&^#]|\b(?:select|distinct|all|where|and|or|not|between|in|like|then|else|when|by|on|having|limit|offset|return|xor|div|mod))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#).expect("a regex")
     });
     MORE.is_match(sql)
 }
@@ -2629,6 +2629,75 @@ pub(crate) fn lambda_params(l: &LambdaFunction) -> Vec<String> {
     ps.iter().map(|p| p.name.value.to_lowercase()).collect()
 }
 
+/// The names `node`'s expressions read alone or before a dot, in lower case, added to `names`.
+pub(crate) fn names_read(node: &impl Visit, names: &mut HashSet<String>) {
+    let _ = crate::walk::visit_expressions(node, |e| {
+        if let Expr::Identifier(i) = e {
+            names.insert(i.value.to_lowercase());
+        } else if let Expr::CompoundIdentifier(ids) = e {
+            names.extend(ids.first().map(|i| i.value.to_lowercase()));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
+/// `node` with a name of its own for a lambda's parameter (`x_1`) before the names in `given` are put as their values, which read the
+/// names in `read`: the values go in the lambda's body and still mean what they meant outside, so `x -> x + b` with a column `x`
+/// for `b` is `x_1 -> x_1 + x`. A lambda that reads none of `given` keeps its text, which a GROUP BY may say again. One whose parameter
+/// is itself in `given` is told apart where `all`: what puts the values there doesn't see that the lambda hides it.
+pub(crate) fn lambdas_apart(node: &mut impl VisitMut, given: &HashSet<String>, read: &HashSet<String>, all: bool) {
+    // (from the inside out: once the lambdas in a lambda have names of their own, each `x` left in it is its own)
+    let _ = crate::walk::visit_expressions_mut(node, |e| {
+        let Expr::Function(f) = e else { return ControlFlow::<()>::Continue(()) };
+        let name = f.name.0.last().and_then(|p| p.as_ident()).map(ident).unwrap_or_default();
+        let (takes, may) = (crate::grouping::LAMBDAS.contains(&name.as_str()), crate::grouping::OTHER_LAMBDAS.contains(&name.as_str()));
+        let FunctionArguments::List(l) = &mut f.args else { return ControlFlow::Continue(()) };
+        for (k, a) in l.args.iter_mut().enumerate().filter(|_| takes || may) {
+            let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = a else { continue };
+            let Some(Expr::Lambda(l)) = lambda(x).or_else(|| matches!(x, Expr::Lambda(_)).then(|| x.clone())) else { continue };
+            let (mut params, mut body) = (lambda_params(&l), HashSet::new());
+            names_read(&*l.body, &mut body);
+            // (an arrow may be JSON's in a function of the user's, `apply('v', doc -> k)`, and in a call's first argument, which a dot
+            // call's lambda is)
+            let own = params.iter().any(|p| body.contains(p));
+            if !own && (k == 0 || !takes && params.iter().any(|p| given.contains(p))) {
+                continue;
+            }
+            let reads_one = body.iter().any(|n| given.contains(n) && !params.contains(n));
+            params.retain(|p| reads_one && read.contains(p) || all && given.contains(p));
+            if params.is_empty() {
+                continue;
+            }
+            let mut used: HashSet<String> = given.union(read).cloned().collect();
+            names_read(&*x, &mut used);
+            let own: HashMap<String, String> = params.into_iter().filter_map(|p| {
+                let name = (1..).map(|n| format!("{p}_{n}")).find(|n| !used.contains(n))?;
+                used.insert(name.clone());
+                Some((p, name))
+            }).collect();
+            let named = |i: &mut Ident| {
+                if let Some(name) = own.get(&i.value.to_lowercase()) {
+                    i.value.clone_from(name);
+                }
+            };
+            // (one still written as JSON's arrow holds its parameters as expressions too)
+            let _ = crate::walk::visit_expressions_mut(x, |e| {
+                match e {
+                    Expr::Identifier(i) => named(i),
+                    Expr::CompoundIdentifier(ids) => ids.first_mut().into_iter().for_each(named),
+                    Expr::Lambda(l) => match &mut l.params {
+                        OneOrManyWithParens::One(p) => named(&mut p.name),
+                        OneOrManyWithParens::Many(ps) => ps.iter_mut().for_each(|p| named(&mut p.name)),
+                    },
+                    _ => {}
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+        ControlFlow::Continue(())
+    });
+}
+
 impl Visitor for Reads<'_> {
     type Break = ();
 
@@ -4831,8 +4900,11 @@ fn unpivot(t: &TableFactor, cols: Option<Vec<Column>>) -> Result<TableFactor> {
 /// ignored (every column, a silent wrong answer): `COLUMNS('…')`, the columns whose names match, as DuckDB's `* LIKE`
 /// (the hook `friendly.spelled`'s, `respelled`). A `COLUMNS('…')` whose pattern is no regular expression is refused (2201B):
 /// a `* SIMILAR TO` the hook read among them.
+///
+/// And MySQL's `GROUP BY a, b WITH ROLLUP`, SQL Server's `WITH CUBE`: all its keys rolled up, `ROLLUP (a, b)` (`rolled`).
 fn select_forms(s: &mut Select) -> Result<()> {
     s.from.iter().try_for_each(no_positional_join)?;
+    rolled(&mut s.group_by);
     for item in s.projection.iter_mut() {
         if let SelectItem::Wildcard(WildcardAdditionalOptions { opt_ilike: Some(IlikeSelectItem { pattern }), opt_exclude: None, opt_except: None, opt_replace: None, opt_rename: None, opt_alias: None, .. }) = item {
             *item = SelectItem::UnnamedExpr(templated("COLUMNS($_1)", &[Expr::value(Value::SingleQuotedString(like_regex(pattern, true, None)?))]));
@@ -4854,6 +4926,16 @@ fn select_forms(s: &mut Select) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `GROUP BY a, b WITH ROLLUP` (or WITH CUBE) as `GROUP BY ROLLUP (a, b)`: the planner reads neither word, and gave no total.
+/// Beside a set of its own, and over GROUP BY ALL, it stays as written, and `dropped_clauses` refuses it.
+fn rolled(by: &mut GroupByExpr) {
+    let GroupByExpr::Expressions(keys, with) = by else { return };
+    let ([GroupByWithModifier::Rollup | GroupByWithModifier::Cube], false) = (&with[..], keys.iter().any(|k| matches!(k, Expr::Rollup(_) | Expr::Cube(_) | Expr::GroupingSets(_)))) else { return };
+    let keys = std::mem::take(keys).into_iter().map(|k| vec![k]).collect();
+    let set = if with[0] == GroupByWithModifier::Rollup { Expr::Rollup(keys) } else { Expr::Cube(keys) };
+    *by = GroupByExpr::Expressions(vec![set], vec![]);
 }
 
 /// The FROM items of an UPDATE's FROM and a DELETE's FROM and USING, with no POSITIONAL JOIN (12-10 audit L8).
@@ -5721,6 +5803,9 @@ fn with_aliases(s: &mut Select, cols: &[Column]) -> Result<()> {
 /// Each name of an alias in `named` read in an expression of the select's own (`lateral`, `with_aliases`) as the
 /// alias's expression.
 fn put(named: &HashMap<String, Expr>, e: &mut Expr) {
+    let (given, mut read) = (named.keys().map(|k| k.to_lowercase()).collect(), HashSet::new());
+    named.values().for_each(|x| names_read(x, &mut read));
+    lambdas_apart(e, &given, &read, false);
     read_as(e, &|i| meant(named, i).map(|(_, x)| Expr::Nested(Box::new(x.clone()))));
 }
 
@@ -6001,7 +6086,7 @@ pub fn lambdas(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<dataf
         Some(tree) => (**tree).as_ref().ok()?.clone(), // (its own copy of the parse handed down)
         None => crate::parsed::generic(sql).ok()?, // (the statement's kept parse, its own copy)
     };
-    let [stmt @ (Statement::Query(_) | Statement::Explain { .. } | Statement::Prepare { .. })] = stmts.as_mut_slice() else { return None };
+    let [stmt @ (Statement::Query(_) | Statement::Insert(_) | Statement::Explain { .. } | Statement::Prepare { .. })] = stmts.as_mut_slice() else { return None };
     let mut found = false;
     let _ = crate::walk::visit_expressions_mut(stmt, |e| {
         let mut with_index = None;
@@ -6483,6 +6568,11 @@ mod tests {
             "SELECT positional FROM t JOIN q ON true", "SELECT * FROM t \"positional\" JOIN q ON true", "SELECT * FROM t AS positional JOIN q ON true",
             "SELECT * FROM t positional LEFT JOIN q ON true", "SELECT * FROM t positional, q", "SELECT * EXCLUDE (a) FROM t", "SELECT COLUMNS('^i') FROM t",
         ] {
+            same(kept, kept);
+        }
+        same("SELECT a, b, sum(n) FROM t GROUP BY a, b WITH ROLLUP HAVING sum(n) > 1", "SELECT a, b, sum(n) FROM t GROUP BY ROLLUP (a, b) HAVING sum(n) > 1");
+        same("SELECT 1 AS k, sum(n) FROM t GROUP BY 1 WITH CUBE", "SELECT 1 AS k, sum(n) FROM t GROUP BY CUBE (1)");
+        for kept in ["SELECT a, sum(n) FROM t GROUP BY ROLLUP (a), b WITH CUBE", "SELECT a, sum(n) FROM t GROUP BY ALL WITH ROLLUP"] {
             same(kept, kept);
         }
         same("SELECT DISTINCT * ILIKE 'A_' FROM t", "SELECT DISTINCT COLUMNS('(?i)^(?s:A.)$') FROM t");

@@ -755,6 +755,29 @@ pub(crate) fn narrowed(rows: &RecordBatch, on: &[String], alias: &str) -> Option
     Some(each.join(" AND "))
 }
 
+/// An upsert's `new` rows in the order `proposed` gave them, by their values of `on`, its conflict columns, where a RETURNING answers
+/// them: a program takes each answer for the row it sent at that place, as Django's `bulk_create` takes its objects' keys, and Postgres
+/// answers so. A row whose DO UPDATE changed one of those values comes after them.
+fn as_proposed(new: Vec<RecordBatch>, proposed: &RecordBatch, on: &[String]) -> Result<Vec<RecordBatch>> {
+    use datafusion::arrow::{array::UInt32Array, compute::{cast, take_record_batch}, row::{RowConverter, SortField}};
+    use std::collections::{HashMap, VecDeque};
+    if !crate::returning::asked() || new.iter().map(RecordBatch::num_rows).sum::<usize>() < 2 {
+        return Ok(new);
+    }
+    let Some(all) = crate::rules::concat_conformed(&new)? else { return Ok(new) };
+    let of = |b: &RecordBatch| on.iter().map(|c| Ok(cast(b.column_by_name(c).with_context(|| format!("{c}?"))?, proposed.column_by_name(c).with_context(|| format!("{c}?"))?.data_type())?)).collect::<Result<Vec<_>>>();
+    let (given, had) = (of(proposed)?, of(&all)?);
+    let rows = RowConverter::new(given.iter().map(|c| SortField::new(c.data_type().clone())).collect())?;
+    let (given, had) = (rows.convert_columns(&given)?, rows.convert_columns(&had)?);
+    let mut places: HashMap<_, VecDeque<usize>> = HashMap::new(); // (several of one value: NULLs, which conflict with nothing)
+    for (i, row) in given.iter().enumerate() {
+        places.entry(row).or_default().push_back(i);
+    }
+    let mut order: Vec<(usize, u32)> = had.iter().zip(0..).map(|(row, at)| (places.get_mut(&row).and_then(VecDeque::pop_front).unwrap_or(usize::MAX), at)).collect();
+    order.sort_unstable();
+    Ok(vec![take_record_batch(&all, &UInt32Array::from_iter_values(order.into_iter().map(|(_, at)| at)))?])
+}
+
 /// `rows` keeping each conflict key's first row, in the rows' order, and every row NULL in a conflict column (NULLs never
 /// conflict): what DO NOTHING keeps of rows that give a key twice (`merge`). With several `sets` of columns a conflict may be on
 /// (`unheld`), a row stays when it gives none of them a value a row that stays gave.
@@ -1260,7 +1283,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
     let merge_stmt = m.sql.trim_start().get(..5).is_some_and(|w| w.eq_ignore_ascii_case("MERGE")); // (an UPDATE … FROM keeps its message)
     let mut built;
     let mut proposed = None;
-    let mut conflict = None; // (an upsert's conflict columns: `unseen` below)
+    let mut conflict = vec![]; // (an upsert's conflict columns: `unseen` and `as_proposed` below)
     let m = match &m.upsert {
         Some(u) => {
             let given = u.given(meta, &m.target)?; // (its width and conflict columns are checked before its rows are worked out)
@@ -1269,7 +1292,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
             let [on] = &sets[..] else {
                 return Ok((vec![], vec![unheld(lake, table, rows, &sets, upto).await?]));
             };
-            conflict = Some(on.clone());
+            conflict = on.clone();
             // (one row of VALUES, an ORM's upsert, can't repeat a key: its rows aren't looked at for one)
             if !crate::rules::rows::one_row(&u.parsed) && crate::rules::keys::twice(&rows, on, &[])?.is_some() {
                 // A DO UPDATE refuses a key a second time, as Postgres does; Postgres lets a second row through when the first
@@ -1303,7 +1326,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
     // refused 42501, as Postgres refuses a conflict's row its policy hides. (Postgres first tries the DO UPDATE's WHERE on that
     // row, and skips it if the WHERE doesn't hold; Pondra never runs a writer's expression on a row the writer can't read, so it
     // refuses whatever the WHERE.)
-    let unseen = conflict.filter(|_| scope.rows(&Privilege::Select, table).is_some());
+    let unseen = (!conflict.is_empty() && scope.rows(&Privilege::Select, table).is_some()).then_some(&conflict);
     let updates = m.clauses.iter().any(|c| matches!(c.action, Action::Update(_)));
     let clauses = async {
         if let Some(done) = one_pass(lake, table, meta, m, what, twice, upto, scope).await? {
@@ -1374,7 +1397,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
                 Writes::Delete => select_as(lake, meta, None, None, &rest, upto, &a, &scope.writing(&Privilege::Delete, table), None).await?,
                 Writes::Row(values) => {
                     let (o, n) = select_as(lake, meta, None, Some(&values), &rest, upto, &a, scope, None).await?;
-                    match &unseen {
+                    match unseen {
                         Some(on) => (o, not_unseen(lake, table, n, on, updates, upto).await?),
                         None => (o, n),
                     }
@@ -1386,7 +1409,11 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         Ok::<_, anyhow::Error>((old, new))
     };
     match proposed {
-        Some(rows) => PROPOSED.scope(Arc::new(meta.typed_rows(rows)?), clauses).await,
+        Some(rows) => {
+            let rows = Arc::new(meta.typed_rows(rows)?);
+            let (old, new) = PROPOSED.scope(rows.clone(), clauses).await?;
+            Ok((old, as_proposed(new, &rows, &conflict)?))
+        }
         None => clauses.await,
     }
 }

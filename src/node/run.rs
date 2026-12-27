@@ -1962,6 +1962,44 @@ mod tests {
         wire.close();
     }
 
+    /// A COPY … FROM STDIN in a transaction, into a table that keeps the greatest row of a key by its SEQUENCE BY, leaves a newer row
+    /// the table holds where it is: the transaction reads it, and what it then writes of it is there after the COMMIT.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_in_a_transaction_leaves_the_newer_rows_of_its_keys() {
+        let mut wire = Wire::open().await;
+        for sql in ["CREATE TABLE t (id INT PRIMARY KEY, seq INT, v TEXT UNIQUE) SEQUENCE BY seq", "INSERT INTO t VALUES (1, 10, 'new'), (2, 1, 'old')"] {
+            wire.sql(sql).await;
+        }
+        wire.sql("BEGIN").await;
+        let said = wire.ask(&[query("COPY t FROM STDIN"), data("1\t5\tolder\n2\t5\tnewer\n3\t5\tfirst\n"), DONE]).await;
+        assert_eq!(line(&said), "G, C COPY 3, Z T");
+        let rows = "SELECT id || ' ' || seq || ' ' || v FROM t ORDER BY id";
+        assert_eq!(wire.sql(rows).await, ["1 10 new", "2 5 newer", "3 5 first"]);
+        wire.sql("UPDATE t SET v = v || '!'").await;
+        wire.sql("COMMIT").await;
+        assert_eq!(wire.sql(rows).await, ["1 10 new!", "2 5 newer!", "3 5 first!"]);
+        wire.close();
+    }
+
+    /// A parameter is described by the place it stands in, in a lambda too, whatever statement holds it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lambdas_parameter_is_described_by_its_place() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TABLE t (id INT, l INT[], x INT)").await;
+        for sql in [
+            "SELECT list_transform(l, y -> y + $1) FROM t WHERE x = $2",
+            "INSERT INTO t (id, l) SELECT id, list_transform(l, y -> y + $1) FROM t WHERE x = $2",
+            "UPDATE t SET l = list_transform(l, y -> y + $1) WHERE x = $2",
+        ] {
+            let said = wire.ask(&[parse("", sql, &[]), ('D', b"S\0".to_vec()), SYNC]).await;
+            let types = said.iter().find(|(kind, _)| *kind == 't').map(|(_, body)| body[2..].chunks(4).map(|t| u32::from_be_bytes(t.try_into().unwrap())).collect::<Vec<_>>());
+            assert_eq!(types, Some(vec![23, 23]), "{sql}: {}", line(&said));
+        }
+        wire.close();
+    }
+
     /// A refused COPY … FROM STDIN says which line of its data was wrong, and which value, in its CONTEXT: each is Postgres
     /// 16's answer.
     #[cfg(unix)]

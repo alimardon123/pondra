@@ -1,7 +1,7 @@
 //! What a query says that DataFusion's planner leaves out without a word (55.1). It plans a function that adds no rows up from its
 //! arguments alone, so `round(sum(x), 2) FILTER (WHERE paid)` was the sum of every row, and `upper(DISTINCT city)`, `abs(x) OVER ()`
 //! and `lag(DISTINCT x) OVER w` gave what they give without the clause (12-26). Other databases' words that the parser reads and
-//! the planner never looks at are of the kind: `PREWHERE id = 1` gave every row, `GROUP BY k WITH ROLLUP` no total. Each is refused
+//! the planner never looks at are of the kind: `PREWHERE id = 1` gave every row, `GROUP BY k WITH TOTALS` no total. Each is refused
 //! before it is planned, a call's as Postgres refuses it, and the refusal says what to write. What Postgres does take is done: the
 //! ORDER BY and LIMIT of a WITH RECURSIVE's query that doesn't read itself (`whole_queries`).
 
@@ -92,8 +92,8 @@ impl Visitor for Unread<'_> {
         let (GroupByExpr::All(more) | GroupByExpr::Expressions(_, more)) = &s.group_by;
         match more.first() {
             None => ControlFlow::Continue(()),
-            Some(GroupByWithModifier::Rollup) => no("GROUP BY k WITH ROLLUP is MySQL's: write GROUP BY ROLLUP (k)"),
-            Some(GroupByWithModifier::Cube) => no("GROUP BY k WITH CUBE is SQL Server's: write GROUP BY CUBE (k)"),
+            Some(GroupByWithModifier::Rollup) => no("WITH ROLLUP rolls up the keys a GROUP BY names, none of them a set or ALL: write GROUP BY ROLLUP (k)"),
+            Some(GroupByWithModifier::Cube) => no("WITH CUBE takes the keys a GROUP BY names, none of them a set or ALL: write GROUP BY CUBE (k)"),
             Some(GroupByWithModifier::Totals) => no("GROUP BY k WITH TOTALS is ClickHouse's: write GROUP BY GROUPING SETS ((k), ())"),
             Some(GroupByWithModifier::GroupingSets(_)) => no("GROUP BY a, b GROUPING SETS (…) is Hive's: write GROUP BY GROUPING SETS (…)"),
         }

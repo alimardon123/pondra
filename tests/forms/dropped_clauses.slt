@@ -132,8 +132,30 @@ WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 100 LIM
 statement error 0A000
 WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 100 ORDER BY 1) SELECT count(*) FROM t
 
+statement error 0A000 write GROUP BY ROLLUP
+SELECT k, sum(n) FROM dc_t GROUP BY ALL WITH ROLLUP
+
 statement error 0A000
-SELECT k, sum(n) FROM dc_t GROUP BY k WITH ROLLUP
+SELECT k, sum(n) FROM dc_t GROUP BY k WITH TOTALS
+
+# MySQL's WITH ROLLUP and SQL Server's WITH CUBE are ROLLUP and CUBE of all the keys (they gave no total, without a word).
+query II
+SELECT v, sum(n) FROM (VALUES (1, 2), (1, 3), (4, 5)) AS w(v, n) GROUP BY v WITH ROLLUP ORDER BY v
+----
+1 5
+4 5
+NULL 10
+
+query III
+SELECT v, u, sum(n) FROM (VALUES (1, 7, 2), (1, 8, 3), (4, 7, 5)) AS w(v, u, n) GROUP BY v, u WITH CUBE HAVING sum(n) > 2 ORDER BY v, u, 3
+----
+1 8 3
+1 NULL 5
+4 7 5
+4 NULL 5
+NULL 7 7
+NULL 8 3
+NULL NULL 10
 
 statement error 0A000
 SELECT * FROM dc_t PREWHERE id = 1

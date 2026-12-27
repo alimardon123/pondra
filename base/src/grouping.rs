@@ -274,7 +274,7 @@ pub const LAMBDAS: &[&str] = &["array_transform", "list_transform", "array_filte
 
 /// Names a statement may also call them by, before the front respells them (`friendly.rs`), and `COLUMNS(c -> …)`: a user's
 /// own function may have one of these, so an arrow there is a lambda only when its body reads its name.
-const OTHER_LAMBDAS: &[&str] = &["apply", "list_apply", "array_apply", "transform", "filter", "columns"];
+pub const OTHER_LAMBDAS: &[&str] = &["apply", "list_apply", "array_apply", "transform", "filter", "columns"];
 
 /// Where `x`, an argument of a function that takes lambdas, is one written with an arrow (`e -> …`, `(e) -> …`, `(e, i) -> …`),
 /// its arrow, which is not JSON's. No other place has a lambda, so `doc -> 'a' = doc -> 'b'` is JSON's twice, though the
