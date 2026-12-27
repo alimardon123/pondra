@@ -1437,7 +1437,7 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind, seen }: Job, scope: &
             if alone {
                 // (one file for one, whatever its size: its rows, their order and its place in the table are its own, invariant 603)
                 let (now, whole) = (lake.cat.get::<TableMeta>(&table_key(&table)).await?, files[0].whole);
-                let copy = write_until(lake, &table, now.as_ref(), own_rows(rows).boxed(), (usize::MAX, usize::MAX), &keys, &Default::default(), false).await?;
+                let copy = write_until(lake, &table, now.as_ref(), own_rows(rows).boxed(), (usize::MAX, usize::MAX), &keys, &Default::default(), Default::default()).await?;
                 return Ok(copy.into_iter().map(|f| DataFile { ord, whole, part: part.clone(), spec, ..f }).collect());
             }
             // (files split by an earlier spec are split again by the table's own as they merge: ALTER TABLE … SET
