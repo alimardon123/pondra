@@ -185,6 +185,8 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
     let t: Vec<String> = a.iter().map(|e| crate::text::print(*e)).collect();
     let epoch = |x: &str| format!("date_part('epoch', {x})");
     let digits = |x: &str| matches!(x.as_bytes(), [b'0'..=b'6']); // (how many a TIMESTAMP keeps past the second)
+    // (a bare text beside a moment is one: `age(at, '2024-01-01')`)
+    let moment = |i: usize| if string(a[i]).is_some() { format!("CAST({} AS TIMESTAMPTZ)", t[i]) } else { t[i].clone() };
     // (BigQuery's WEEK is WEEK(SUNDAY): the Sunday on or before, at midnight)
     let sunday = |x: &str| format!("date_trunc('day', {x}) - CAST(date_part('dow', {x}) AS BIGINT) * INTERVAL '1 day'");
     Ok(Some(match (name, a.len()) {
@@ -515,7 +517,8 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             };
             grade_up(t[0].as_str(), desc, nulls_first)
         }
-        ("age", 1) => format!("age(CAST(current_date AS TIMESTAMP(6)), {})", t[0]), // (Postgres's: from today's midnight)
+        ("age", 1) => format!("age(CAST(current_date AS TIMESTAMP(6)), {})", moment(0)), // (Postgres's: from today's midnight)
+        ("age", 2) if a.iter().any(|e| string(e).is_some()) => format!("age({}, {})", moment(0), moment(1)),
         ("date", 1) => format!("CAST({} AS DATE)", t[0]),
         ("date", 3) => format!("make_date({}, {}, {})", t[0], t[1], t[2]),
         // (BigQuery's order, the part a word after the value; `date_trunc('month', d)` is Pondra's own)
