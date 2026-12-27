@@ -66,8 +66,12 @@ impl Headings {
         }).collect();
         let places = places(schema, &widths)?;
         let wanted: Vec<Option<&str>> = schema.fields().iter().zip(places).map(|(f, place)| match place.map(|i| &self.0[i]) {
-            // (a field, which the plan names by its whole path: `t.s[f]`, `(s).f`)
-            Some(Heading::Column(name)) => (f.name().ends_with(&format!("[{name}]")) || f.name().ends_with(&format!(".{name}"))).then_some(name.as_str()),
+            // (a field, which the plan names by its whole path, `t.s[f]`, `(s).F`, and a JSON value's by its function)
+            Some(Heading::Column(name)) => {
+                let (path, last) = (f.name().to_lowercase(), name.to_lowercase());
+                let field = path.ends_with(&format!("[{last}]")) || path.ends_with(&format!(".{last}")) || path.starts_with("json_object_field(");
+                field.then_some(name.as_str())
+            }
             Some(Heading::Text(text) | Heading::Unnest(text)) => Some(text.as_str()),
             Some(Heading::Plan | Heading::Spread) => None,
             // (a struct's, unnested by `recursive := true`: `pondra_unnest_deep(t.s).f`)
@@ -564,6 +568,7 @@ mod tests {
             ("SELECT a AS x, a + 1 FROM t", &["x", "t.a + Int64(1)"], &["x", "a + 1"]),
             ("SELECT a::text, t.a, (a) FROM t", &["a", "a_1", "a_2"], &["a", "a_1", "a_2"]), // (a column's cast has its name, and the plan tells three of one name apart)
             ("SELECT st.f, (st).g, st.h.i FROM t", &["t.st[f]", "(st).g", "t.st[h][i]"], &["f", "g", "i"]),
+            ("SELECT j.a, l[1].K, j.a FROM t", &["json_object_field(t.j,Utf8(\"a\"))", "l[1].K", "json_object_field(t.j,Utf8(\"a\"))_1"], &["a", "k", "a_1"]),
             ("SELECT t.user FROM t", &["user"], &["user"]), // (which the parser reads as a call of `user`)
             ("SELECT l[1], j->'k' FROM t", &["t.l[Int64(1)]", "j -> 'k'"], &["l[1]", "j -> 'k'"]),
             ("SELECT x::int, * FROM t", &["x::INT", "x"], &["x::INT", "x"]), // (named so beside a column of its name: `friendly`)

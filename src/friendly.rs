@@ -4171,9 +4171,12 @@ fn respelt(e: &mut Expr) -> Result<()> {
             };
             return Err(crate::codes::coded("0A000", format!("{value}{path} is Snowflake's path: Pondra's JSON is text, read with {value}->>'{first}' or json_extract_string({value}, '${steps}')")));
         }
-        // `({'a': 1}).a`, `f(x).a`: a field of a struct that isn't a column, as `…['a']`
-        Expr::CompoundFieldAccess { root, access_chain } if !matches!(**root, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => {
-            for a in access_chain.iter_mut() {
+        // `({'a': 1}).a`, `f(x).a`, `items[1].a`: a field of a struct that isn't a column, as `…['a']`. (The names of a column before its
+        // first bracket, `t.doc.items[1]`, are the planner's to tell apart)
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            let named = matches!(**root, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
+            let from = if named { access_chain.iter().take_while(|a| matches!(a, AccessExpr::Dot(_))).count() } else { 0 };
+            for a in access_chain.iter_mut().skip(from) {
                 if let AccessExpr::Dot(Expr::Identifier(i)) = a {
                     *a = AccessExpr::Subscript(Subscript::Index { index: expr(&quote(&i.value))? });
                 }
