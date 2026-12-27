@@ -202,3 +202,77 @@ query I
 WITH d AS (DESCRIBE wq) SELECT count(*) FROM d
 ----
 2
+
+# TABLE t is the search path's, as SELECT * FROM t is (12-27: public's was read; Postgres 16's answers)
+statement ok
+CREATE SCHEMA sw
+
+statement ok
+CREATE TABLE sw.wtt (a int, note text)
+
+statement ok
+CREATE TABLE wtt (a int, note text)
+
+statement ok
+INSERT INTO sw.wtt VALUES (1, 'sw')
+
+statement ok
+INSERT INTO wtt VALUES (99, 'public')
+
+statement ok
+SET search_path = sw, public
+
+query IT
+TABLE wtt
+----
+1 sw
+
+query IT
+(TABLE wtt) UNION ALL SELECT 2, 'two' ORDER BY a
+----
+1 sw
+2 two
+
+query T
+WITH q AS (TABLE wtt) SELECT note FROM q
+----
+sw
+
+statement ok
+CREATE TABLE wtt2 AS TABLE wtt
+
+query T
+SELECT note FROM sw.wtt2
+----
+sw
+
+statement ok
+INSERT INTO wtt TABLE public.wtt
+
+query I
+SELECT a FROM wtt ORDER BY a
+----
+1
+99
+
+query I
+SELECT a FROM wtt WHERE a IN (SELECT a FROM (TABLE wtt) AS x) ORDER BY a
+----
+1
+99
+
+statement ok
+CREATE VIEW wtv AS TABLE wtt
+
+statement ok
+RESET search_path
+
+query I
+SELECT count(*) FROM sw.wtv
+----
+2
+
+query IT
+TABLE wtt
+----
+99 public

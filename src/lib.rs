@@ -151,6 +151,7 @@ mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
+mod brackets; // (`(id)::text`: a name read without the brackets round it, before a pass looks for a column)
 mod dotted_keys; // (`payload.userId`: a key read by a dot kept as it is written, before a name is folded)
 mod folded; // (a name written without quotes read in lower case, before a pass compares it)
 mod by_name; // (INSERT … BY NAME: the query's columns listed, the front's pass)

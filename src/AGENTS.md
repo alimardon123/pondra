@@ -81,6 +81,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           collations.rs (COLLATE: taken where it names the order text has, else a notice or a refusal by name);
            range_join.rs (a join by a comparison, whose rows are looked up and not compared one by one);
           headings.rs (an answer's columns with no name, and those of a table made of a query, are headed as they were written);
+          brackets.rs (`(id)::text`: the brackets round a name taken off, before a pass looks for a column);
           dotted_keys.rs (`payload.userId`, a key of a JSON column or a STRUCT's field read by a dot: put in quotes as it is written, and what it is named by);
           folded.rs (a name written without quotes is read in lower case, before a pass compares it: `text::folded`);
           by_name.rs (INSERT … BY NAME: its query's columns listed, wherever the statement stands);

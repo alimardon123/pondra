@@ -274,6 +274,7 @@ lateral engine
 using engine
 by_name engine
 scopes engine
+brackets engine
 dotted_keys engine
 folded engine
 tried engine
