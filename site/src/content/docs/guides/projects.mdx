@@ -39,14 +39,13 @@ echo "INSERT INTO sales.orders VALUES (1, 10.0), (2, 20.0), (3, 30.0);" \
   > seeds/001-first-orders.sql
 echo "SELECT * FROM sales.orders WHERE amount < 0" > tests/no_negative.sql
 
-# Apply the project to this machine's database, in lake/, and run its tests
+# Apply the project to this machine's database, in lake/, which runs its tests too
 pondra apply
-pondra test
 ```
 
 ```text
 a project in shop: pondra.toml, objects/, migrations/, seeds/, tests/views_kept_from_the_change.sql, .gitignore
-local: first apply
+local: apply 1
   + schema     sales                 made
   + table      sales.orders          made
   + view       sales.big             made
@@ -61,7 +60,8 @@ branch is a clone of it, made in `lake.branches/` beside `lake/`. Both folders a
 and its database travel apart: a checkout of a branch has no database until `pondra branch NAME` or `pondra apply`
 makes one.
 
-```bash
+```bash norun
+# In the project's folder, a Git repository with one commit at least
 pondra branch add-discounts     # a Git branch, and its database, cloned from local
 pondra apply                    # the branch's objects, applied to its database
 pondra diff                     # what the branch changes: its objects, and its rows
@@ -118,7 +118,7 @@ CREATE VIEW sales.big AS SELECT * FROM sales.orders WHERE amount > 20;
 SQL
 
 # Show what an apply would change
-pondra plan --url http://127.0.0.1:8080
+pondra plan
 ```
 
 ```text
@@ -136,9 +136,9 @@ The steps are the ones the plan showed. If someone applied in between, the apply
 Each apply is recorded in `pondra.applies`, with the commit it was made from.
 
 ```bash
-# Apply the change to the local node
+# Apply the change to this machine's database
 cd shop
-pondra apply --url http://127.0.0.1:8080
+pondra apply
 ```
 
 - `--watch` applies again on every save of the project's files, until Ctrl-C. It never applies to production,
@@ -175,8 +175,8 @@ database, so one that writes or calls a procedure is refused. The tests run afte
 cd shop
 echo "SELECT * FROM sales.orders WHERE amount IS NULL" > tests/amount_known.sql
 
-# Run the tests on the local node
-pondra test --url http://127.0.0.1:8080
+# Run the tests
+pondra test
 ```
 
 ```text
@@ -206,14 +206,13 @@ echo "UPDATE sales.orders SET channel = 'web' WHERE channel IS NULL;" \
   > migrations/001-channel-web.sql
 
 # Apply it: the migration runs once here
-pondra apply --url http://127.0.0.1:8080
+pondra apply
 ```
 
 ```text
 local: apply 3
   ▶ migration  001-channel-web.sql  ran
   ✓ tests      3 passed
-  console: http://127.0.0.1:8080/
 ```
 
 ## Someone changed it by hand
@@ -226,20 +225,20 @@ after the apply above:
 cd shop
 
 # Change the database outside an apply: a view and a column
-curl -s -o /dev/null -X POST http://localhost:8080/sql \
-  -d "CREATE VIEW sales.scratch AS SELECT count(*) AS n FROM sales.orders;
-      ALTER TABLE sales.orders ADD COLUMN note VARCHAR"
+pondra sql --lake lake \
+  "CREATE VIEW sales.scratch AS SELECT count(*) AS n FROM sales.orders;
+  ALTER TABLE sales.orders ADD COLUMN note VARCHAR" > /dev/null
 
 # Show what differs from the files
-pondra status --url http://127.0.0.1:8080
+pondra status
 ```
 
 ```text
 local: after apply 3
 Changed outside an apply (pondra capture NAME writes it into the files, pondra apply puts it back):
-  ~ table      sales.orders   columns changed outside an apply: added note
+  ~ table      sales.orders   columns changed outside an apply: added note · admin, 2026-12-27 18:20:09
 Untracked (pondra capture NAME):
-  ? view       sales.scratch  made outside an apply: in no project's files
+  ? view       sales.scratch  made outside an apply: in no project's files · admin, 2026-12-27 18:20:09
 ```
 
 `pondra capture` writes what is listed into the files: each object's statement as the database has it, and a new
@@ -249,10 +248,10 @@ file for an untracked one. Name objects to write only those, as `pondra capture 
 cd shop
 
 # Write what changed outside an apply into the files
-pondra capture --url http://127.0.0.1:8080
+pondra capture
 
 # Check that the files match the database again
-pondra status --url http://127.0.0.1:8080
+pondra status
 ```
 
 ```text
