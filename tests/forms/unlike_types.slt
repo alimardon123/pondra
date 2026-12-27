@@ -82,7 +82,7 @@ SELECT 5 -> 'a'
 query error 42883 unnest
 SELECT unnest(5)
 
-query error 42883 requires 2 arguments
+query error 42883 function date_sub\(bigint, bigint, bigint\) does not exist
 SELECT date_sub(1, 2, 3)
 
 query error 42846 cannot cast type bigint\[\] to integer

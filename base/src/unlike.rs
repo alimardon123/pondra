@@ -187,9 +187,10 @@ fn function(said: &str) -> Option<String> {
         ("array_element", [a, _]) => return Some(format!("cannot subscript type {a}: it is no list, STRUCT or MAP")),
         _ => {}
     }
+    let f = f.trim_start_matches("pondra_"); // (what a function that is written another way is called within)
     let mut takes: Vec<String> = vec![];
     for one in rest.split_once("Candidate functions:").map_or("", |(_, l)| l).lines().map(str::trim) {
-        let one = one.replace("NullAry()", "").replace("Numeric(1)", "Numeric").replace("Numeric(2)", "Numeric, Numeric");
+        let one = one.trim_start_matches("pondra_").replace("NullAry()", "").replace("Numeric(1)", "Numeric").replace("Numeric(2)", "Numeric, Numeric");
         if one.starts_with(f) && !one.ends_with("(UserDefined)") && !takes.contains(&one) {
             takes.push(one);
         }
@@ -387,6 +388,7 @@ mod tests {
             (trail("coalesce", "Int64, Int64, Utf8View", "UserDefined"), "COALESCE types bigint and text cannot be matched", "42804"),
             (trail("nullif", "Int64, List(Int64)", "UserDefined"), "operator does not exist: bigint = bigint[]", "42883"),
             (trail("coalesce", "", "UserDefined"), "function coalesce() does not exist: no function of that name takes these types, so an argument may need a cast", "42883"),
+            (trail("pondra_date_sub", "Int64", "Any"), "function date_sub(bigint) does not exist: no function of that name takes these types, so an argument may need a cast. It takes date_sub(Any)", "42883"),
             (trail("sum", "Utf8View", "Decimal)\n\tsum(Int64)\n\tsum(Int64"),
                 "function sum(text) does not exist: no function of that name takes these types, so an argument may need a cast. It takes sum(Decimal), sum(Int64)", "42883"),
             ("Function 'array_append' user-defined coercion failed with: External error: types bigint and text cannot be matched. No function matches the given name and argument types 'array_append(List(Int64), Utf8)'. You might need to add explicit type casts.\n\tCandidate functions:\n\tarray_append(UserDefined)".into(),
