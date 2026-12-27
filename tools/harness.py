@@ -10346,6 +10346,7 @@ def followers():
     until(lambda: _try(lambda: cat.load_table("default.src")) is not None, True, 30)
     cat.load_table("default.src").append(pa.table({"id": pa.array([11, 12], pa.int64()), "v": ["iceberg", "iceberg"]}))
     task = until(lambda: q("SELECT count(*) AS n, sum(id) AS s FROM dst"), [{"n": 12, "s": 78}], 20)
+    q("CHECKPOINT")  # (as above: the bulk rows still in the log are in no file, so a DELETE of one of them changes nothing and is refused nothing)
     refused = _raises_text(lambda: cat.load_table("default.src").delete("id = 1"))
     checks["a streaming task takes a bulk INSERT's rows and PyIceberg's; a change it can't follow is refused by name"] = task == [{"n": 12, "s": 78}] \
         and "task copy_src" in refused and q("SELECT count(*) AS n FROM src") == [{"n": 12}]
