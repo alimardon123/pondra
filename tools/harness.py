@@ -10357,13 +10357,13 @@ def followers():
     q("INSERT INTO orders SELECT value, value * 1.0 FROM generate_series(51, 60)")
     pairs = until(lambda: q("SELECT count(*) AS n, min(id) AS lo, max(id) AS hi FROM paid"), [{"n": 35, "lo": 26, "hi": 60}], 20)
     checks["a stream join pairs the rows bulk INSERTs wrote on either side, each pair once"] = pairs == [{"n": 35, "lo": 26, "hi": 60}]
-    [x.kill() for x in (a, b)]
     ok = all(checks.values())
     print(json.dumps({"followers": checks, "ok": ok}, indent=1))
     if not ok:
-        print(json.dumps({"made": made, "plain": plain}, default=str))  # (before the next, whose `want()` asks a node killed above)
-        print(json.dumps({"appended": appended, "versions": versions, "files": files[:3], "deleted": deleted, "want": want(), "kinds": sorted(kinds), "state": len(state), "kafka": [len(got), got[:3], got[-3:]],
+        print(json.dumps({"made": made, "plain": plain, "appended": appended, "versions": versions, "files": files[:3], "deleted": deleted, "want": want(), "kinds": sorted(kinds), "state": len(state), "kafka": [len(got), got[:3], got[-3:]],
                           "task": task, "refused": refused[:300], "pairs": pairs}, default=str))
+    [x.kill() for x in (a, b)]
+    if not ok:
         sys.exit(1)
     return f"followers: file commits followed as the log's rows are (views, the change feed, Kafka, tasks, a stream join): all {len(checks)} checks pass"
 
@@ -21291,8 +21291,8 @@ def begin():
     def same_code(k):
         with psycopg.connect(f"host=127.0.0.1 port={pga} user=u dbname=lake") as c:
             try:
-                c.execute(f"INSERT INTO gc_unique VALUES ({k}, 'one')")
                 barrier.wait(timeout=60)
+                c.execute(f"INSERT INTO gc_unique VALUES ({k}, 'one')")  # (the value is one transaction's: the others wait for its end)
                 c.commit()
                 ends.append("ok")
             except psycopg.errors.UniqueViolation:
@@ -21301,7 +21301,7 @@ def begin():
                 c.rollback(); ends.append(str(e)[:200])
     ts = [threading.Thread(target=same_code, args=(k,)) for k in range(8)]
     [t.start() for t in ts]; [t.join() for t in ts]
-    checks["group commit: 8 transactions giving one UNIQUE value under 8 keys commit at once: one commits, 7 are 23505"] = \
+    checks["group commit: 8 transactions give one UNIQUE value under 8 keys at once: one commits, 7 are 23505"] = \
         sorted(ends) == ["23505"] * 7 + ["ok"] and q("SELECT count(*) AS n FROM gc_unique") == [{"n": 1}]
     # Python: with con.transaction().
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "python"))
@@ -23066,7 +23066,7 @@ def round7():
 
 def waits():
     """ADR-067 (transactions that wait): READ COMMITTED is the default, and a write locks the rows it
-    changes on the leader until its transaction ends. Checked: SHOW says what runs, and SERIALIZABLE is
+    changes on the leader until its transaction ends, whatever its table is (ADR-173). Checked: SHOW says what runs, and SERIALIZABLE is
     refused by name; a write waits for another transaction's keyed row and append row, and writers
     queued for one row are served first come, first served; a READ COMMITTED statement reads a commit
     made after BEGIN, a REPEATABLE READ one doesn't; two transactions each waiting for the other's row:
@@ -23192,6 +23192,61 @@ def waits():
     waiting = th.is_alive()
     c1.execute("COMMIT"); th.join(30); c2.execute("COMMIT")
     checks["an append row: the same wait, by its _row_id, and the balance left: 1000 + 5 + 5"] = waiting and w["code"] == "ok" and bal(4) == 1010
+
+    # A held row is waited for whatever its table is, in a transaction and outside one, through the leader and a follower (ADR-173):
+    # one with a UNIQUE, one with no key. The holder read it FOR UPDATE and writes what it worked out from that; the other's change
+    # comes after it, so neither is lost. All at once, a table each; a change under a lock_timeout is 55P03.
+    held_rows = {}
+    def beside(made, door, port, inside):
+        t, a, b = f"held_{len(made)}_{door}_{int(inside)}", pg(), pg(port)
+        a.execute(f"CREATE TABLE {t} ({made})"); a.execute(f"INSERT INTO {t} VALUES (1, 'a', 100), (2, 'b', 100)")
+        a.execute("BEGIN")
+        v = a.execute(f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE").fetchone()[0]
+        b.execute("SET lock_timeout = '200ms'"); timed = code(b, f"UPDATE {t} SET v = v - 50 WHERE id = 1"); b.execute("SET lock_timeout = 0")
+        free = code(b, f"UPDATE {t} SET v = v + 1 WHERE id = 2")
+        if inside:
+            b.execute("BEGIN")
+        th, w = in_thread(b, f"UPDATE {t} SET v = v - 50 WHERE id = 1")
+        time.sleep(0.5)
+        waiting = th.is_alive()
+        a.execute(f"UPDATE {t} SET v = {v - 10} WHERE id = 1"); ends = [code(a, "COMMIT")]
+        th.join(30)
+        ends += [code(b, "COMMIT")] if inside else []
+        held_rows[(made, door, inside)] = (timed, free, waiting, w.get("code"), set(ends), [r[0] for r in a.execute(f"SELECT v FROM {t} ORDER BY id").fetchall()])
+    ths = [threading.Thread(target=beside, args=(made, door, port, inside)) for made in ("id BIGINT PRIMARY KEY, u TEXT UNIQUE, v BIGINT", "id BIGINT, u TEXT UNIQUE, v BIGINT", "id BIGINT, u TEXT, v BIGINT")
+           for door, port in (("leader", pga), ("follower", pgb)) for inside in (False, True)]
+    [t.start() for t in ths]; [t.join(60) for t in ths]
+    info["held_rows"] = {" / ".join(map(str, k)): str(v) for k, v in held_rows.items()}
+    checks["a row held FOR UPDATE is waited for whatever its table is (a UNIQUE, no key), by an UPDATE in a transaction and outside one, on the leader and a follower: no update is lost, another row's goes in at once, and lock_timeout is 55P03"] = \
+        len(held_rows) == 12 and all(v == ("55P03", "ok", True, "ok", {"ok"}, [40, 101]) for v in held_rows.values())
+
+    # Two that give a UNIQUE one new value: the second waits at its INSERT, is refused there (23505, which a savepoint takes back:
+    # Django's get_or_create in one transaction) once the first commits, and goes in where that rolls back (ADR-174).
+    given = {}
+    def gives(made, door, port, inside, end):
+        t, a, b = f"given_{len(made)}_{door}_{int(inside)}_{end}".lower(), pg(), pg(port)
+        a.execute(f"CREATE TABLE {t} ({made})"); a.execute(f"INSERT INTO {t} (id, u) VALUES (1, 'there')")
+        a.execute("BEGIN"); a.execute(f"INSERT INTO {t} (id, u) VALUES (2, 'new')")
+        if inside:
+            b.execute("BEGIN"); b.execute("SAVEPOINT s")
+        there = code(b, f"INSERT INTO {t} (id, u) VALUES (3, 'there')")
+        if inside:
+            b.execute("ROLLBACK TO s")
+        th, w = in_thread(b, f"INSERT INTO {t} (id, u) VALUES (4, 'new')")
+        time.sleep(0.5)
+        waiting = th.is_alive()
+        a.execute(end)
+        th.join(30)
+        if inside and w.get("code") != "ok":
+            b.execute("ROLLBACK TO s")
+        found = [r[0] for r in b.execute(f"SELECT id FROM {t} WHERE u = 'new'").fetchall()]
+        given[(made, door, inside, end)] = (there, waiting, w.get("code"), found, code(b, "COMMIT") if inside else "ok")
+    ths = [threading.Thread(target=gives, args=(made, door, port, inside, end)) for made in ("id BIGINT PRIMARY KEY, u TEXT UNIQUE", "id BIGINT, u TEXT UNIQUE") for door, port in (("leader", pga), ("follower", pgb))
+           for inside in (False, True) for end in ("COMMIT", "ROLLBACK")]
+    [t.start() for t in ths]; [t.join(60) for t in ths]
+    info["given"] = {" / ".join(map(str, k)): str(v) for k, v in given.items()}
+    checks["a new value of a UNIQUE is waited for, on the leader and a follower, in a transaction and outside one: refused at its statement once the other commits (a savepoint takes it back and reads the row), in where that rolls back; a value that is there is refused at once"] = \
+        len(given) == 16 and all(v == ("23505", True, *(("23505", [2]) if k[3] == "COMMIT" else ("ok", [4])), "ok") for k, v in given.items())
 
     # What a statement reads: READ COMMITTED reads what committed after BEGIN; REPEATABLE READ doesn't.
     c1.execute("BEGIN")
