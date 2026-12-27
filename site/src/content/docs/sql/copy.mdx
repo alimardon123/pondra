@@ -577,7 +577,8 @@ why. `COPY … TO` answers how many rows it wrote and where.
 
 - A table made again starts with no files loaded: after `DROP TABLE` and `CREATE TABLE`, the same folder loads again.
 - A value the column refuses stops the whole file, with `22P02` for a value of the wrong type and `22003` for a number
-  too big for its column. The file loads nothing, and the error names the file and the line.
+  too big for its column. The file loads nothing, and the error names the file and the line. The files before it are in.
+- Small files with the same columns load together, in one commit.
 - `COPY … TO` writes a folder on a machine only for the node's owner. Over HTTP, a path on a machine is refused with
   `42501`, so the Python, JavaScript and PySpark clients that connect to a node are refused too. A Python connection
   that opens a folder, `pondra.connect("folder")`, is the owner. A `COPY … TO` into the lake's own folder is refused.
