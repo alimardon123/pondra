@@ -658,12 +658,20 @@ SELECT * FROM accounts ORDER BY id;
 If a step fails, `ROLLBACK` leaves nothing of the steps before it, so you can run the migration again:
 
 ```sql
+-- A migration that fails after its third step
 BEGIN;
 
--- A type, a table that uses it, and a view of the table
-CREATE TYPE ticket_state AS ENUM ('new', 'done');
-CREATE TABLE repairs (id BIGINT PRIMARY KEY, state ticket_state NOT NULL);
-CREATE VIEW open_repairs AS SELECT id FROM repairs WHERE state = 'new';
+-- A type
+CREATE TYPE repair_state AS ENUM ('new', 'done');
+
+-- A table that uses it
+CREATE TABLE repairs (id BIGINT PRIMARY KEY, state repair_state NOT NULL);
+
+-- A view of the table
+CREATE VIEW open_repairs AS
+SELECT id
+FROM repairs
+WHERE state = 'new';
 
 -- None of the three stays
 ROLLBACK;
