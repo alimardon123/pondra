@@ -1928,7 +1928,7 @@ mod tests {
     }
 
     /// A statement of several DDLs, sent again with its job, is done once, whether what it dropped is still gone or was made
-    /// again. `DROP TABLE a, b` is one commit (`txn::kept_whole`), under the job's one mark. `DROP VIEW v, w` can't be kept until a
+    /// again. `DROP TABLE a, b` is one commit (`txn::kept_whole`), under the job's one mark. `DROP MATERIALIZED VIEW v, w` can't be kept until a
     /// commit, so each of its DDLs leaves its own mark, and neither answers the other; so do an ALTER's actions where one of them
     /// can't. A statement whose client named no job leaves none.
     #[tokio::test]
@@ -1936,11 +1936,11 @@ mod tests {
         async {
             let (app, _marks) = lake_app().await;
             let node = crate::auth::Principal::node();
-            let made = ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)", "CREATE VIEW v AS SELECT 1 AS id", "CREATE VIEW w AS SELECT 2 AS id"];
-            for sql in made {
+            let made = ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)", "CREATE MATERIALIZED VIEW v AS SELECT id FROM src", "CREATE MATERIALIZED VIEW w AS SELECT id FROM src"];
+            for sql in ["CREATE TABLE src (id BIGINT)"].iter().chain(&made) {
                 run_sql(&app, &node, sql).await.unwrap();
             }
-            for (sql, job) in [("DROP TABLE a, b", "j-drop"), ("DROP VIEW v, w", "j-views")] {
+            for (sql, job) in [("DROP TABLE a, b", "j-drop"), ("DROP MATERIALIZED VIEW v, w", "j-views")] {
                 crate::write::on_node(&app, crate::write::parse(sql).unwrap(), Some(job.into()), &node).await.unwrap();
             }
             for gone in ["a", "b", "v", "w"] {
@@ -1948,7 +1948,7 @@ mod tests {
             }
             // (sent again at once, and late: made again by another client meanwhile, they are left there)
             let again = async || {
-                for (sql, job) in [("DROP TABLE a, b", "j-drop"), ("DROP VIEW v, w", "j-views")] {
+                for (sql, job) in [("DROP TABLE a, b", "j-drop"), ("DROP MATERIALIZED VIEW v, w", "j-views")] {
                     let out = crate::write::on_node(&app, crate::write::parse(sql).unwrap(), Some(job.into()), &node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
                     assert_eq!(out["duplicate"], true, "{sql}: {out}");
                 }
@@ -8563,7 +8563,7 @@ mod tests {
             let e = run_sql(&app, &node, "SELECT * FROM mine").await.expect_err("gone with its transaction");
             assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
             // (a savepoint from before the column went in at once: its rows are read again, and the column stays)
-            steps(&["BEGIN", "SELECT * FROM t WHERE id = 2 FOR UPDATE", "SAVEPOINT s", "ALTER TABLE t ADD COLUMN f INT DEFAULT 1", "CREATE VIEW seen AS SELECT f FROM t", "ROLLBACK TO s", "UPDATE t SET c = 71 WHERE id = 2", "COMMIT"]).await;
+            steps(&["BEGIN", "SELECT * FROM t WHERE id = 2 FOR UPDATE", "SAVEPOINT s", "ALTER TABLE t ADD COLUMN f INT DEFAULT 1", "CREATE SEQUENCE seen", "ROLLBACK TO s", "UPDATE t SET c = 71 WHERE id = 2", "COMMIT"]).await;
             assert_eq!(run("SELECT * FROM t").await, "2 71 8 11 1");
             // (a key whose parent's row is the transaction's own: a DDL that runs at once would leave it in the lake, and a ROLLBACK take the row)
             for sql in ["CREATE TABLE up (id BIGINT PRIMARY KEY)", "CREATE TABLE down (up BIGINT)", "INSERT INTO down VALUES (7)"] {
@@ -8575,7 +8575,7 @@ mod tests {
                     run("INSERT INTO up VALUES (7)").await;
                 }
                 steps(&["ALTER TABLE down ADD CONSTRAINT k FOREIGN KEY (up) REFERENCES up"]).await;
-                let ran = in_session(&app, "txn-1", "CREATE VIEW w AS SELECT 1 AS one").await;
+                let ran = in_session(&app, "txn-1", "CREATE SEQUENCE w").await;
                 assert_eq!(ran.as_ref().err().map(|e| crate::codes::of(e)), (!held).then_some("0A000"), "{own:?}: {ran:?}");
                 steps(&["ROLLBACK"]).await;
                 assert_eq!(run("SELECT count(*) FROM pg_constraint WHERE conname = 'k'").await, if held { "1" } else { "0" }, "{own:?}");
@@ -8585,7 +8585,7 @@ mod tests {
             run("INSERT INTO u VALUES (1)").await;
             steps(&["BEGIN", "ALTER TABLE t ADD COLUMN g INT DEFAULT 1", "SAVEPOINT s", "ALTER TABLE u ADD COLUMN g INT DEFAULT 1"]).await;
             run("INSERT INTO u VALUES (2)").await;
-            for (sql, code) in [("CREATE VIEW v AS SELECT 1 AS one", "40001"), ("ROLLBACK TO s", "3B001")] {
+            for (sql, code) in [("CREATE SEQUENCE v", "40001"), ("ROLLBACK TO s", "3B001")] {
                 let e = in_session(&app, "txn-1", sql).await.expect_err("a row came into u");
                 assert_eq!(crate::codes::of(&e), code, "{sql}: {e:#}");
             }
@@ -23688,7 +23688,7 @@ mod tests {
             run("INSERT INTO par VALUES (1, 7)").await.unwrap();
             run("INSERT INTO kid VALUES (1, NULL)").await.unwrap();
             let s = "ao-1";
-            for sql in ["BEGIN", "ALTER TABLE kid ADD COLUMN x BIGINT", "ALTER TABLE par ADD UNIQUE (code)", "ALTER TABLE kid ADD FOREIGN KEY (x) REFERENCES par (code)", "CREATE VIEW v AS SELECT code FROM par", "COMMIT"] {
+            for sql in ["BEGIN", "ALTER TABLE kid ADD COLUMN x BIGINT", "ALTER TABLE par ADD UNIQUE (code)", "ALTER TABLE kid ADD FOREIGN KEY (x) REFERENCES par (code)", "CREATE SEQUENCE v", "COMMIT"] {
                 in_session(&app, s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
             refused(run("INSERT INTO kid VALUES (2, 1, 8)").await, "23503");
@@ -23696,7 +23696,7 @@ mod tests {
             for sql in ["BEGIN", "ALTER TABLE par ADD COLUMN note TEXT", "UPDATE kid SET c = 0 WHERE c IS NULL", "ALTER TABLE kid ALTER COLUMN c SET NOT NULL"] {
                 in_session(&app, s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
-            refused(in_session(&app, s, "CREATE VIEW w AS SELECT c FROM kid").await, "0A000");
+            refused(in_session(&app, s, "CREATE SEQUENCE w").await, "0A000");
             in_session(&app, s, "ROLLBACK").await.unwrap();
             let m: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key("par")).await.unwrap().unwrap();
             assert!(m.stored("note").is_none(), "nothing of the transaction ran");
@@ -23773,12 +23773,12 @@ mod tests {
             for sql in ["BEGIN", "CREATE TABLE a (x BIGINT)", "SAVEPOINT s", "ALTER TABLE a RENAME TO b"] {
                 in_session(&app, s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
             }
-            refused(in_session(&app, s, "CREATE VIEW v AS SELECT 1 AS x").await, "0A000");
+            refused(in_session(&app, s, "CREATE SEQUENCE v").await, "0A000");
             in_session(&app, s, "ROLLBACK TO s").await.unwrap();
-            in_session(&app, s, "CREATE VIEW v AS SELECT 1 AS x").await.unwrap(); // (the table is what the savepoint has it as)
+            in_session(&app, s, "CREATE SEQUENCE v").await.unwrap(); // (the table is what the savepoint has it as)
             in_session(&app, s, "COMMIT").await.unwrap();
-            let tables = "SELECT string_agg(table_name, ' ' ORDER BY table_name) FROM information_schema.tables WHERE table_name IN ('a', 'b', 'v')";
-            assert_eq!(run_sql(&app, &node, tables).await.unwrap(), "a v");
+            let tables = "SELECT string_agg(table_name, ' ' ORDER BY table_name) FROM information_schema.tables WHERE table_name IN ('a', 'b')";
+            assert_eq!(run_sql(&app, &node, tables).await.unwrap(), "a");
             marks.abort();
         }
         .await
@@ -27619,6 +27619,366 @@ mod tests {
         panic!("a hidden table is left");
     }
 
+    /// The catalog's records, but for the commit's number, the log's next one, the next row ids, its format (a table of a newer kind raises it for good, were
+    /// it but staged), the marks of what was sent, and what the audit log writes beside them (the segments and its table).
+    async fn records_of(app: &crate::app::App) -> std::collections::BTreeMap<String, String> {
+        let all = app.lake.cat.scan_raw("", "~").await.unwrap().into_iter().filter(|(k, _)| !matches!(k.as_str(), "c" | "n" | "b" | "format") && !k.contains("pondra$audit") && !k.starts_with("p/") && !k.starts_with("g/~") && !k.starts_with("s/") && !k.contains("/txn:"));
+        all.map(|(k, v)| (k, String::from_utf8_lossy(&v).into_owned())).collect()
+    }
+
+    /// DDL a transaction drafts (ADR-185), kind by kind: its own statements read what it made, nobody else does, a savepoint and
+    /// ROLLBACK leave the catalog as it was to the byte, and COMMIT leaves the records that the same statement leaves outside one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transactions_other_ddl_is_its_own_until_commit() {
+        async {
+            const THERE: &[&str] = &[
+                "CREATE TABLE a (id BIGINT PRIMARY KEY, v TEXT)", "INSERT INTO a VALUES (1, 'x')", "CREATE INDEX a_v ON a (v)", "CREATE UNIQUE INDEX a_u ON a (v)", "CREATE VIEW w AS SELECT id FROM a", "CREATE VIEW x AS SELECT id FROM w",
+                "CREATE TYPE mood AS ENUM ('sad')", "CREATE FUNCTION g(n) AS n + 1", "CREATE SCHEMA old", "COMMENT ON VIEW w IS 'before'",
+            ];
+            // (the statement, what reads it, and that answer before it and after it: None is a refusal)
+            let cases: &[(&str, &str, Option<&str>, Option<&str>)] = &[
+                ("CREATE VIEW v AS SELECT id + 1 AS n FROM a", "SELECT n FROM v", None, Some("2")),
+                ("CREATE OR REPLACE VIEW w AS SELECT id + 10 AS id FROM a", "SELECT id FROM x", Some("1"), Some("11")),
+                ("DROP VIEW x", "SELECT id FROM x", Some("1"), None),
+                ("DROP VIEW x, w", "SELECT id FROM w", Some("1"), None),
+                ("ALTER VIEW w RENAME TO w2", "SELECT id FROM w2", None, Some("1")),
+                ("CREATE TYPE size AS ENUM ('s', 'm')", "SELECT 'm'::size", None, Some("m")),
+                ("ALTER TYPE mood ADD VALUE 'ok'", "SELECT 'ok'::mood", None, Some("ok")),
+                ("DROP TYPE mood", "SELECT 'sad'::mood", Some("sad"), None),
+                ("CREATE FUNCTION f(n) AS n * 2", "SELECT f(4)", None, Some("8")),
+                ("CREATE OR REPLACE FUNCTION g(n) AS n + 2", "SELECT g(1)", Some("2"), Some("3")),
+                ("DROP FUNCTION g", "SELECT g(1)", Some("2"), None),
+                ("COMMENT ON TABLE a IS 'rows'", "SELECT pg_catalog.obj_description('a'::regclass)", Some(""), Some("rows")),
+                ("COMMENT ON COLUMN a.v IS 'words'", "SELECT pg_catalog.col_description('a'::regclass, 2)", Some(""), Some("words")),
+                ("COMMENT ON VIEW w IS NULL", "SELECT pg_catalog.obj_description('w'::regclass)", Some("before"), Some("")),
+                ("CREATE SCHEMA s", "SELECT count(*) FROM information_schema.schemata WHERE schema_name = 's'", Some("0"), Some("1")),
+                ("DROP SCHEMA old", "SELECT count(*) FROM information_schema.schemata WHERE schema_name = 'old'", Some("1"), Some("0")),
+                ("DROP INDEX a_v", "SELECT count(*) FROM pg_indexes WHERE indexname = 'a_v'", Some("1"), Some("0")),
+                ("DROP INDEX a_u", "SELECT count(*) FROM pg_indexes WHERE indexname = 'a_u'", Some("1"), Some("0")),
+                ("ALTER INDEX a_v RENAME TO a_w", "SELECT count(*) FROM pg_indexes WHERE indexname = 'a_w'", Some("0"), Some("1")),
+            ];
+            for (ddl, look, was, is) in cases.iter().copied() {
+                let (app, marks) = lake_app().await;
+                app.lake.cat.keep_records().await.unwrap(); // (as a server does)
+                let run = |sql: &'static str| Box::pin(in_session(&app, "t", sql));
+                let said = |session: &'static str| Box::pin(in_session_rows(&app, session, look));
+                for sql in THERE {
+                    run(sql).await.unwrap();
+                }
+                assert_eq!(said("t").await.ok().as_deref().map(|s| s.replace("NULL", "")), was.map(str::to_string), "{ddl}: before");
+                let before = records_of(&app).await;
+                for undo in [&["ROLLBACK"][..], &["ROLLBACK TO p", "COMMIT"]] {
+                    for sql in ["BEGIN", "SAVEPOINT p", ddl] {
+                        run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+                    }
+                    assert_eq!(said("other").await.ok().as_deref().map(|s| s.replace("NULL", "")), was.map(str::to_string), "{ddl}: another session's");
+                    let own = said("t").await;
+                    assert_eq!(own.as_ref().ok().map(|s| s.replace("NULL", "")), is.map(str::to_string), "{ddl}: its own ({own:?})");
+                    assert_eq!(records_of(&app).await, before, "{ddl}: nothing is written");
+                    for sql in undo {
+                        run(sql).await.unwrap_or_else(|e| panic!("{ddl}: {e:#}"));
+                    }
+                    assert_eq!(records_of(&app).await, before, "{ddl}, {undo:?}");
+                    assert_eq!(said("t").await.ok().as_deref().map(|s| s.replace("NULL", "")), was.map(str::to_string), "{ddl}, {undo:?}");
+                }
+                for sql in ["BEGIN", ddl, "COMMIT"] {
+                    run(sql).await.unwrap_or_else(|e| panic!("{ddl}: {e:#}"));
+                }
+                for session in ["t", "other"] {
+                    assert_eq!(said(session).await.ok().as_deref().map(|s| s.replace("NULL", "")), is.map(str::to_string), "{ddl}: committed, to {session}");
+                }
+                let (outside, alone) = lake_app().await;
+                outside.lake.cat.keep_records().await.unwrap();
+                for sql in THERE.iter().copied().chain([ddl]) {
+                    in_session(&outside, "t", sql).await.unwrap();
+                }
+                // (each made at its own moment, and given its own lasting id)
+                let plain = |all: std::collections::BTreeMap<String, String>| -> Vec<(String, String)> {
+                    static OWN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r#"[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{32}|\d{6,}"#).expect("a pattern"));
+                    all.into_iter().map(|(k, v)| (OWN.replace_all(&k, "#").into_owned(), OWN.replace_all(&v, "#").into_owned())).collect()
+                };
+                assert_eq!(plain(records_of(&app).await), plain(records_of(&outside).await), "{ddl}: as outside a transaction");
+                (marks.abort(), alone.abort());
+            }
+            // (a list is dropped whole or not at all, sent by itself too)
+            let (app, marks) = lake_app().await;
+            for sql in ["CREATE VIEW v AS SELECT 1 AS n", "CREATE VIEW w AS SELECT 2 AS n"] {
+                in_session(&app, "t", sql).await.unwrap();
+            }
+            let refused = in_session(&app, "t", "DROP VIEW v, nosuch, w").await.unwrap_err();
+            assert_eq!(crate::codes::of(&refused), "42P01", "{refused:#}");
+            assert_eq!(in_session_rows(&app, "t", "SELECT v.n + w.n FROM v, w").await.unwrap(), "3");
+            in_session(&app, "t", "DROP VIEW IF EXISTS v, nosuch, w").await.unwrap();
+            assert!(in_session_rows(&app, "t", "SELECT n FROM v").await.is_err());
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A migration that fails halfway leaves nothing, and the same one runs again from its start (ADR-185): its schema, its enum
+    /// type, the tables that use them, their indexes, comments and views, and a function a default calls.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_migration_that_fails_halfway_can_be_run_again() {
+        async {
+            let (app, marks) = lake_app().await;
+                app.lake.cat.keep_records().await.unwrap(); // (as a server does)
+            let run = |sql: &'static str| Box::pin(in_session(&app, "t", sql));
+            for sql in ["CREATE TABLE old (id BIGINT PRIMARY KEY, a TEXT, b TEXT)", "INSERT INTO old VALUES (1, 'x', 'y')", "CREATE VIEW olds AS SELECT id, a, b FROM old", "COMMENT ON VIEW olds IS 'all of them'"] {
+                run(sql).await.unwrap();
+            }
+            const STEPS: &[&str] = &[
+                "CREATE SCHEMA app",
+                "CREATE TYPE app.state AS ENUM ('new', 'done')",
+                "CREATE FUNCTION app.twice(n) AS n * 2",
+                "CREATE TABLE app.users (id BIGINT PRIMARY KEY, name TEXT NOT NULL)",
+                "CREATE TABLE app.orders (id BIGINT PRIMARY KEY, who BIGINT REFERENCES app.users (id), state app.state NOT NULL DEFAULT 'new')",
+                "CREATE TABLE app.notes (n BIGINT, state app.state)",
+                "CREATE INDEX orders_who ON app.orders (who)",
+                "COMMENT ON TABLE app.orders IS 'what was bought'",
+                "COMMENT ON COLUMN app.orders.state IS 'how far it is'",
+                "INSERT INTO app.users VALUES (1, 'ann')",
+                "INSERT INTO app.orders (id, who) VALUES (7, 1)",
+                "CREATE VIEW app.open AS SELECT o.id, u.name, app.twice(o.id) AS n FROM app.orders o JOIN app.users u ON u.id = o.who WHERE o.state = 'new'",
+                // (a column goes from under a view that is made again without it)
+                "DROP VIEW olds",
+                "ALTER TABLE old DROP COLUMN b",
+                "CREATE VIEW olds AS SELECT id, a FROM old",
+                "INSERT INTO app.notes VALUES (1, 'done')",
+            ];
+            let before = records_of(&app).await;
+            for stop in [3, 6, 10, STEPS.len()] {
+                run("BEGIN").await.unwrap();
+                for sql in &STEPS[..stop] {
+                    run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+                }
+                run("SELECT 1 / 0 FROM old").await.unwrap_err();
+                run("COMMIT").await.unwrap(); // (a failed transaction's is a ROLLBACK)
+                no_staged_table(&app).await;
+                let left: Vec<_> = records_of(&app).await.into_iter().filter(|(k, v)| before.get(k) != Some(v)).collect();
+                assert!(left.is_empty(), "stopped after {stop}: {left:?}");
+            }
+            run("BEGIN").await.unwrap();
+            for sql in STEPS {
+                run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+            }
+            assert_eq!(in_session_rows(&app, "t", "SELECT id, name, n FROM app.open").await.unwrap(), "7 ann 14", "its own statements read it");
+            in_session_rows(&app, "other", "SELECT id FROM app.open").await.unwrap_err();
+            run("COMMIT").await.unwrap_or_else(|e| panic!("{e:#}"));
+            no_staged_table(&app).await;
+            for (sql, is) in [
+                ("SELECT id, name, n FROM app.open", "7 ann 14"), ("SELECT id, a FROM olds", "1 x"), ("SELECT state FROM app.notes", "done"), ("SELECT pg_catalog.obj_description('app.orders'::regclass)", "what was bought"),
+                ("SELECT count(*) FROM pg_indexes WHERE indexname = 'orders_who'", "1"),
+            ] {
+                assert_eq!(in_session_rows(&app, "other", sql).await.unwrap_or_else(|e| panic!("{e:#}")), is, "{sql}");
+            }
+            in_session(&app, "other", "INSERT INTO app.notes VALUES (2, 'lost')").await.unwrap_err(); // (no label of its type)
+            marks.abort();
+        }
+        .await
+    }
+
+    /// The order of what a transaction drafts and of its tables' DDL holds at COMMIT (ADR-185), as each statement read it: a view
+    /// made on a table made here, a table that takes a view's name and a view a table's, a table dropped once no view reads it, and
+    /// a table changed after a view was made on it here, which runs at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_a_transaction_drafts_keeps_its_place_among_its_tables() {
+        async {
+            for (steps, looks) in [
+                // (a model of dbt's that was a view and is a table now, and back)
+                (&["CREATE TABLE m__tmp AS SELECT id + 1 AS id FROM a", "ALTER VIEW m RENAME TO m__old", "ALTER TABLE m__tmp RENAME TO m", "DROP VIEW m__old CASCADE"][..], &[("SELECT id FROM m", "2"), ("SELECT count(*) FROM information_schema.views WHERE table_name LIKE 'm%'", "0")][..]),
+                (&["CREATE VIEW b__tmp AS SELECT id + 5 AS id FROM a", "ALTER TABLE b RENAME TO b__old", "ALTER VIEW b__tmp RENAME TO b"], &[("SELECT id FROM b", "6"), ("SELECT id FROM b__old", "9")]),
+                (&["DROP VIEW m", "DROP TABLE a", "CREATE TABLE a (id TEXT)", "INSERT INTO a VALUES ('new')", "CREATE VIEW m AS SELECT id FROM a"], &[("SELECT id FROM m", "new")]),
+                (&["ALTER TABLE a ADD COLUMN d INT NOT NULL DEFAULT 5", "CREATE VIEW v AS SELECT id, d FROM a"], &[("SELECT d FROM v", "5")]),
+                (&["ALTER TABLE a RENAME TO z", "CREATE VIEW v AS SELECT id + 3 AS id FROM z", "INSERT INTO z VALUES (2)"], &[("SELECT sum(id) FROM v", "9")]),
+                (&["CREATE VIEW n AS SELECT id FROM m", "DROP VIEW m CASCADE"], &[("SELECT count(*) FROM information_schema.tables WHERE table_name IN ('n', 'm')", "0")]),
+                (&["DROP TABLE a CASCADE"], &[("SELECT count(*) FROM information_schema.tables WHERE table_name IN ('a', 'm')", "0")]),
+                (&["CREATE OR REPLACE VIEW m AS SELECT 3 AS id", "DROP TABLE a"], &[("SELECT id FROM m", "3")]),
+                (&["CREATE TABLE c (id BIGINT, x BIGINT)", "CREATE VIEW v AS SELECT id FROM c", "ALTER TABLE c DROP COLUMN x", "ALTER TABLE c RENAME TO d", "INSERT INTO d VALUES (4)"], &[("SELECT id FROM v", "4"), ("SELECT * FROM d", "4")]),
+                (&["CREATE TABLE c (id BIGINT)", "COMMENT ON TABLE c IS 'one'", "ALTER TABLE c RENAME TO d", "COMMENT ON TABLE d IS 'two'"], &[("SELECT pg_catalog.obj_description('d'::regclass)", "two")]),
+                (&["COMMENT ON TABLE a IS 'one'", "ALTER TABLE b RENAME TO c", "COMMENT ON TABLE c IS 'two'"], &[("SELECT pg_catalog.obj_description('a'::regclass)", "one"), ("SELECT pg_catalog.obj_description('c'::regclass)", "two")]),
+                (&["CREATE INDEX i ON a (id)", "ALTER INDEX i RENAME TO j", "CREATE INDEX k ON a (id)", "DROP INDEX k"], &[("SELECT string_agg(indexname, ',') FROM pg_indexes WHERE indexname IN ('i', 'j', 'k')", "j")]),
+                (&["CREATE VIEW v AS SELECT id FROM a", "DROP VIEW v", "CREATE VIEW v AS SELECT id + 2 AS id FROM a"], &[("SELECT id FROM v", "3")]),
+                (&["CREATE TABLE c (id BIGINT PRIMARY KEY, x BIGINT)", "CREATE UNIQUE INDEX u ON c (x)", "ALTER TABLE c RENAME TO d", "DROP INDEX u", "INSERT INTO d VALUES (1, 5), (2, 5)"], &[("SELECT count(*) FROM d", "2"), ("SELECT count(*) FROM pg_indexes WHERE indexname = 'u'", "0")]),
+                // (a type changed, or put in another's place, and a table made of it, whose rows go in the same commit)
+                (&["CREATE TYPE mood AS ENUM ('sad')", "ALTER TYPE mood ADD VALUE 'ok'", "CREATE TABLE t (id BIGINT PRIMARY KEY, m mood)", "INSERT INTO t VALUES (1, 'ok')"], &[("SELECT id, m FROM t", "1 ok")]),
+                (&["ALTER TYPE had RENAME TO had_old", "CREATE TYPE had AS ENUM ('new')", "CREATE TABLE t (id BIGINT PRIMARY KEY, m had)", "INSERT INTO t VALUES (1, 'new')", "DROP TYPE had_old"], &[("SELECT m FROM t", "new"), ("SELECT data_type || udt_name FROM information_schema.columns WHERE table_name = 't' AND column_name = 'm'", "USER-DEFINEDhad")]),
+                (&["DROP TYPE had", "CREATE TYPE had AS ENUM ('new')", "CREATE TABLE t (id BIGINT PRIMARY KEY, m had)", "INSERT INTO t VALUES (1, 'new')"], &[("SELECT m FROM t", "new")]),
+                // (a schema or a type asked for by every table there is, then a table: at once where that would be another answer)
+                (&["CREATE TABLE c (x INT)", "DROP SCHEMA old", "CREATE SCHEMA old", "CREATE TABLE old.t (x INT)", "INSERT INTO old.t VALUES (3)"], &[("SELECT x FROM old.t", "3")]),
+                (&["CREATE TABLE t (m had)", "DROP TABLE t", "DROP TYPE had", "CREATE TYPE had AS ENUM ('new')", "CREATE TABLE t (m had)", "INSERT INTO t VALUES ('new')"], &[("SELECT m FROM t", "new")]),
+                // (a view's readers follow its rename, and stay on the name where another takes it: ADR-030)
+                (&["ALTER VIEW m RENAME TO m2"], &[("SELECT id FROM reads_m", "1"), ("SELECT id FROM m2", "1")]),
+                (&["CREATE VIEW m__tmp AS SELECT id + 7 AS id FROM a", "ALTER VIEW m RENAME TO m__old", "ALTER VIEW m__tmp RENAME TO m"], &[("SELECT id FROM reads_m", "8"), ("SELECT id FROM m__old", "1")]),
+                (&["ALTER VIEW m RENAME TO m__old", "CREATE TABLE m (id BIGINT)", "INSERT INTO m VALUES (6)"], &[("SELECT id FROM reads_m", "6"), ("SELECT id FROM m__old", "1")]),
+                (&["CREATE VIEW old.m__tmp AS SELECT id + 7 AS id FROM a", "ALTER VIEW old.m RENAME TO m__old", "ALTER VIEW old.m__tmp RENAME TO m"], &[("SELECT id FROM old.reads_m", "8"), ("SELECT id FROM old.m__old", "1")]),
+                (&["CREATE TABLE old.x (id BIGINT)", "ALTER VIEW m RENAME TO m2", "ALTER TABLE old.x RENAME TO m"], &[("SELECT id FROM reads_m", "1")]), // (another schema's name)
+                (&["ALTER TABLE a RENAME TO z", "ALTER VIEW m RENAME TO m2"], &[("SELECT id FROM m2", "1")]), // (at once)
+                // (a column of a type changed or made again before it, whose change asked for every table)
+                (&["CREATE TABLE c (x INT)", "ALTER TYPE had ADD VALUE 'ok'", "ALTER TABLE a ADD COLUMN m had", "UPDATE a SET m = 'ok'"], &[("SELECT m FROM a", "ok")]),
+                (&["CREATE TABLE c (x INT)", "DROP TYPE had", "CREATE TYPE had AS ENUM ('new')", "ALTER TABLE a ADD COLUMN m had", "UPDATE a SET m = 'new'"], &[("SELECT m FROM a", "new")]),
+                (&["ALTER TABLE a RENAME TO z", "CREATE VIEW n AS SELECT id + 1 AS id FROM m"], &[("SELECT id FROM n", "2")]),
+            ] {
+                let (app, marks) = lake_app().await;
+                app.lake.cat.keep_records().await.unwrap(); // (as a server does)
+                let run = |sql: &'static str| Box::pin(in_session(&app, "t", sql));
+                let reads = |name: &str| looks.iter().any(|(sql, _)| sql.contains(name));
+                let reader: &[&str] = match (reads("old.reads_m"), reads("reads_m")) {
+                    (true, _) => &["CREATE VIEW old.m AS SELECT id FROM a", "CREATE VIEW old.reads_m AS SELECT id FROM old.m"],
+                    (_, true) => &["CREATE VIEW reads_m AS SELECT id FROM m"],
+                    _ => &[],
+                };
+                for sql in ["CREATE TABLE a (id BIGINT)", "INSERT INTO a VALUES (1)", "CREATE TABLE b (id BIGINT)", "INSERT INTO b VALUES (9)", "CREATE VIEW m AS SELECT id FROM a", "CREATE TYPE had AS ENUM ('sad')", "CREATE SCHEMA old"].iter().chain(reader).chain(&["BEGIN"]).chain(steps) {
+                    run(sql).await.unwrap_or_else(|e| panic!("{steps:?}: {e:#}"));
+                }
+                for (sql, is) in looks {
+                    assert_eq!(in_session_rows(&app, "t", sql).await.unwrap_or_else(|e| panic!("{steps:?}: {e:#}")), *is, "{steps:?}: {sql}, before COMMIT");
+                }
+                run("COMMIT").await.unwrap_or_else(|e| panic!("{steps:?}: {e:#}"));
+                for (sql, is) in looks {
+                    assert_eq!(in_session_rows(&app, "other", sql).await.unwrap_or_else(|e| panic!("{steps:?}: {e:#}")), *is, "{steps:?}: {sql}");
+                }
+                marks.abort();
+            }
+        }
+        .await
+    }
+
+    /// A COMMIT whose drafted DDL no longer goes, for what another session committed meanwhile, writes nothing (ADR-185): a view whose
+    /// name or whose table was taken from it, a type someone's column uses, a view that someone reads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drafted_ddl_meets_what_others_did_meanwhile() {
+        async {
+            for (own, others, words) in [
+                ("CREATE VIEW v AS SELECT id FROM a", "CREATE VIEW v AS SELECT 1 AS one", "already exists"),
+                ("CREATE VIEW v AS SELECT id FROM a", "DROP TABLE a", "a"),
+                ("CREATE VIEW v AS SELECT id FROM a", "ALTER TABLE a RENAME COLUMN id TO k", "id"),
+                ("DROP TYPE mood", "CREATE TABLE c (m mood)", "c.m"),
+                ("DROP VIEW w", "CREATE VIEW x AS SELECT id FROM w", "x"),
+                ("DROP FUNCTION g", "CREATE VIEW x AS SELECT g(1) AS n", "x"),
+                ("CREATE SCHEMA s", "CREATE SCHEMA s", "s already exists"),
+                ("ALTER VIEW w RENAME TO w2", "DROP VIEW w", "w"),
+                // (the name has another object by now, or the type a table: what the transaction's statement was checked on is gone)
+                ("DROP VIEW w", "CREATE OR REPLACE VIEW w AS SELECT 2 AS id", "could not serialize"), ("CREATE TYPE IF NOT EXISTS size AS ENUM ('s')", "CREATE TYPE size AS ENUM ('x')", "could not serialize"),
+                ("CREATE OR REPLACE VIEW v AS SELECT id FROM a", "CREATE VIEW v AS SELECT 1 AS one", "could not serialize"), ("ALTER TYPE mood ADD VALUE 'ok'", "CREATE TABLE c (m mood)", "could not serialize"),
+            ] {
+                let (app, marks) = lake_app().await;
+                app.lake.cat.keep_records().await.unwrap(); // (as a server does)
+                for sql in ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)", "CREATE VIEW w AS SELECT id FROM b", "CREATE TYPE mood AS ENUM ('sad')", "CREATE FUNCTION g(n) AS n + 1", "BEGIN", "INSERT INTO b VALUES (1)", own] {
+                    in_session(&app, "t", sql).await.unwrap_or_else(|e| panic!("{own}: {e:#}"));
+                }
+                in_session(&app, "other", others).await.unwrap_or_else(|e| panic!("{own}: {e:#}"));
+                let before = records_of(&app).await;
+                let e = in_session(&app, "t", "COMMIT").await.expect_err(&format!("{own}, {others}"));
+                assert!(format!("{e:#}").contains(words), "{own}, {others}: {e:#}");
+                assert_eq!(records_of(&app).await, before, "{own}, {others}");
+                assert_eq!(in_session_rows(&app, "other", "SELECT count(*) FROM b").await.unwrap(), "0", "nor its rows");
+                marks.abort();
+            }
+        }
+        .await
+    }
+
+    /// A transaction's drafted DDL replaces and drops nothing another session made or changed since (ADR-185): not where a statement that
+    /// runs at once lands it before COMMIT, and not the published files of a materialized view that took the name of a view it replaces.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drafted_ddl_leaves_what_others_made_meanwhile() {
+        async {
+            for (own, others, stays) in [
+                ("DROP VIEW w", "CREATE OR REPLACE VIEW w AS SELECT 2 AS id", ("SELECT id FROM w", "2")),
+                ("CREATE OR REPLACE VIEW w AS SELECT 3 AS id", "CREATE OR REPLACE VIEW w AS SELECT 2 AS id", ("SELECT id FROM w", "2")),
+                ("CREATE OR REPLACE VIEW v AS SELECT id FROM a", "CREATE VIEW v AS SELECT 5 AS id", ("SELECT id FROM v", "5")),
+                ("CREATE OR REPLACE FUNCTION g(n) AS n + 2", "CREATE OR REPLACE FUNCTION g(n) AS n + 9", ("SELECT g(1)", "10")),
+                ("DROP TYPE mood", "ALTER TYPE mood ADD VALUE 'ok'", ("SELECT 'ok'::mood", "ok")),
+            ] {
+                let (app, marks) = lake_app().await;
+                app.lake.cat.keep_records().await.unwrap(); // (as a server does)
+                for sql in ["CREATE TABLE a (id BIGINT)", "CREATE VIEW w AS SELECT id FROM a", "CREATE TYPE mood AS ENUM ('sad')", "CREATE FUNCTION g(n) AS n + 1", "BEGIN", own] {
+                    in_session(&app, "t", sql).await.unwrap_or_else(|e| panic!("{own}: {e:#}"));
+                }
+                in_session(&app, "other", others).await.unwrap_or_else(|e| panic!("{own}: {e:#}"));
+                let e = in_session(&app, "t", "ALTER TABLE a SET (ttl = '1 day')").await.expect_err(own); // (at once)
+                assert_eq!(crate::codes::of(&e), "40001", "{own}: {e:#}");
+                in_session(&app, "t", "ROLLBACK").await.unwrap();
+                assert_eq!(in_session_rows(&app, "other", stays.0).await.unwrap(), stays.1, "{own}");
+                marks.abort();
+            }
+            let (app, marks) = lake_app().await;
+            app.lake.cat.keep_records().await.unwrap();
+            for sql in ["CREATE TABLE a (id BIGINT)", "INSERT INTO a VALUES (1)", "BEGIN", "CREATE OR REPLACE VIEW v AS SELECT id FROM a"] {
+                in_session(&app, "t", sql).await.unwrap();
+            }
+            for sql in ["CREATE MATERIALIZED VIEW v AS SELECT id FROM a", "ALTER TABLE v SET (publish = 'delta')"] {
+                in_session(&app, "other", sql).await.unwrap();
+            }
+            app.tier_all(0).await.unwrap();
+            let published = || {
+                use futures::TryStreamExt as _;
+                let store = app.lake.store.clone();
+                async move { store.list(None).map_ok(|o| o.location.to_string()).try_filter(|p| std::future::ready(p.contains("_delta_log"))).try_collect::<std::collections::BTreeSet<_>>().await.unwrap() }
+            };
+            let was = published().await;
+            assert!(!was.is_empty(), "the view is published");
+            let e = in_session(&app, "t", "COMMIT").await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            assert!(published().await.is_superset(&was), "and stays so");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// The indexes and the comments of a table that a transaction renames, or takes a column off, go with it through a COMMIT that has
+    /// drafted DDL too, whose own sweep of what lost its table (`objects::follow`) finds them moved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_renamed_tables_indexes_and_comments_stay_beside_drafted_ddl() {
+        async {
+            for drafted in ["CREATE TYPE mood AS ENUM ('x')", "CREATE OR REPLACE VIEW v AS SELECT 2 AS id", "ALTER VIEW v RENAME TO v2", "DROP VIEW v", "DROP INDEX a_i", "ALTER INDEX b_i RENAME TO b_j", "COMMENT ON TABLE a IS 'one'"] {
+                for order in [[0, 1, 2], [2, 0, 1], [0, 2, 1]] {
+                    let (app, marks) = lake_app().await;
+                    app.lake.cat.keep_records().await.unwrap(); // (as a server does)
+                    for sql in ["CREATE TABLE a (id BIGINT)", "CREATE INDEX a_i ON a (id)", "CREATE VIEW v AS SELECT 1 AS id", "CREATE TABLE b (id BIGINT, x BIGINT)", "CREATE INDEX b_i ON b (id)", "CREATE INDEX b_x ON b (x)", "COMMENT ON TABLE b IS 'nine'", "COMMENT ON COLUMN b.id IS 'its id'", "BEGIN"] {
+                        in_session(&app, "t", sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    }
+                    let steps = ["ALTER TABLE b RENAME TO c", "ALTER TABLE c DROP COLUMN x", drafted];
+                    for i in order {
+                        in_session(&app, "t", steps[i]).await.unwrap_or_else(|e| panic!("{drafted}, {order:?}, {}: {e:#}", steps[i]));
+                    }
+                    in_session(&app, "t", "COMMIT").await.unwrap_or_else(|e| panic!("{drafted}, {order:?}: {e:#}"));
+                    let on_c = if drafted.contains("b_j") { "b_j" } else { "b_i" };
+                    assert_eq!(in_session_rows(&app, "o", "SELECT string_agg(indexname, ',') FROM pg_indexes WHERE tablename IN ('b', 'c')").await.unwrap(), on_c, "{drafted}, {order:?}");
+                    let told = in_session_rows(&app, "o", "SELECT pg_catalog.obj_description('c'::regclass), pg_catalog.col_description('c'::regclass, 1)").await.unwrap();
+                    assert_eq!(told, "nine its id", "{drafted}, {order:?}");
+                    marks.abort();
+                }
+            }
+        }
+        .await
+    }
+
+    /// What isn't drafted runs at once in a transaction, with what was kept before it, in order, and says so; and a listing or an
+    /// EXPLAIN of what would be made reads what the transaction drafted, whichever of its tasks reads the catalog.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ddl_that_isnt_drafted_lands_what_was() {
+        async {
+            let (app, marks) = lake_app().await;
+            let run = |sql: &'static str| Box::pin(in_session(&app, "t", sql));
+            for sql in ["CREATE TABLE a (id BIGINT)", "CREATE TABLE b (id BIGINT)", "CREATE VIEW w AS SELECT id FROM b", "SET datafusion.execution.target_partitions = 4", "BEGIN", "CREATE VIEW v AS SELECT id FROM a", "DROP VIEW w", "DROP TABLE b"] {
+                run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
+            }
+            let listed = "SELECT string_agg(relname, ',' ORDER BY relname) FROM (SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE nspname = 'public') AS all_of_them";
+            assert_eq!(in_session_rows(&app, "t", listed).await.unwrap(), "a,v");
+            assert_eq!(in_session_rows(&app, "other", listed).await.unwrap(), "a,b,w");
+            assert_eq!(in_session_rows(&app, "t", "SELECT string_agg(table_name, ',' ORDER BY table_name) FROM information_schema.views WHERE table_schema = 'public'").await.unwrap(), "v");
+            in_session_rows(&app, "t", "EXPLAIN CREATE MATERIALIZED VIEW s AS SELECT id, count(*) AS n FROM v GROUP BY id").await.unwrap_or_else(|e| panic!("a view it drafted: {e:#}"));
+            assert_eq!(in_session_rows(&app, "other", listed).await.unwrap(), "a,b,w", "nothing is made by either");
+            run("CREATE SEQUENCE q").await.unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(in_session_rows(&app, "other", "SELECT string_agg(table_name, ',' ORDER BY table_name) FROM information_schema.tables WHERE table_schema = 'public'").await.unwrap(), "a,v", "what was kept went in before it");
+            run("ROLLBACK").await.unwrap();
+            assert_eq!(in_session_rows(&app, "other", "SELECT count(*) FROM v").await.unwrap(), "0");
+            marks.abort();
+        }
+        .await
+    }
+
     /// A FOREIGN KEY between tables of one transaction (`txn::Renamed::links`), whichever is made first and however it is said:
     /// its statements check rows against it and list it by its tables' names, a row whose parent went in before it is held and
     /// one with none is 23503 there, and once committed the entries are the ones the same statements make outside one.
@@ -27832,8 +28192,8 @@ mod tests {
             let e = run("CREATE TABLE c (a BIGINT, p BIGINT REFERENCES p2 NOT ENFORCED)").await.unwrap_err();
             assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
             run("ROLLBACK").await.unwrap();
-            // (DDL that runs at once, a view's, makes the tables first, with the key; ROLLBACK leaves them, as its notice says)
-            for sql in ["BEGIN", P, C, "CREATE VIEW v AS SELECT 1 AS a", "ROLLBACK"] {
+            // (DDL that runs at once, a sequence's, makes the tables first, with the key; ROLLBACK leaves them, as its notice says)
+            for sql in ["BEGIN", P, C, "CREATE SEQUENCE numbers", "ROLLBACK"] {
                 run(sql).await.unwrap_or_else(|e| panic!("{e:#}"));
             }
             assert_eq!(kept_constraints(&app, "c").await, Some(j!([link("c_p_fkey", "p")])), "made at once with its key");

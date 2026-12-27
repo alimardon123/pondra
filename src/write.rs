@@ -177,7 +177,7 @@ pub(crate) async fn entry_for(lake: &Lake, name: &str, spec: &str, dropped: bool
     if !deferrable(spec)? {
         return Ok(None);
     }
-    let name = new_table(lake, name).await?;
+    let name = new_table(lake, name, None).await?;
     if !dropped && lake.cat.get::<TableMeta>(&table_key(&name)).await?.is_some() {
         return Err(already(&name)); // (before `table_def`, which would take it as the same definition sent again)
     }
@@ -199,11 +199,12 @@ fn table_def_as<'a>(lake: &'a Lake, name: &'a str, spec: &'a str, defer: bool, d
 
 /// `table_def_as`'s body, as its box polls it.
 async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dropped: bool) -> Result<Def> {
-    let name = &new_table(lake, name).await?; // (its schema exists; `public.t` is `t`; a staged name is checked by its table)
+    let parsed: TableSpec = crate::codes::body(spec.as_bytes(), r#"[["id", "Int64"], …] or {"columns": [["id", "Int64"], …], "key": ["id"]}"#)?;
+    let job = match &parsed { TableSpec::Full { made_by, .. } => made_by.as_deref(), TableSpec::Columns(_) => None };
+    let name = &new_table(lake, name, job).await?; // (its schema exists; `public.t` is `t`; a staged name is checked by its table)
     let owner = crate::sys::staged_for(name.as_str()).unwrap_or(name.as_str()); // (a staged table takes its folder and sequences' names from the table it replaces)
     ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(name)).await?.is_none(), "{name} is a view");
     let mut kept: (Vec<(String, Vec<u8>)>, Vec<String>) = Default::default(); // (what reads it by position, kept reading it as it did: `shown_as_stored`)
-    let parsed: TableSpec = crate::codes::body(spec.as_bytes(), r#"[["id", "Int64"], …] or {"columns": [["id", "Int64"], …], "key": ["id"]}"#)?;
     // (a CREATE sent again, whose first try made the table: its answer says so, `ctas`)
     let made_before = |m: &TableMeta| Def::Made(j!({"table": name, "publish": m.publish, "duplicate": true}));
     if let TableSpec::Full { table_format: Some(f), .. } = &parsed {
@@ -1912,10 +1913,13 @@ pub async fn drop_now(app: &crate::app::App, name: &str, purge: bool, by: &str) 
 
 /// DDL carried out at once, as `drop_now` carries out a DROP TABLE: a transaction's ALTER that must land before a statement
 /// that runs at once (`txn::made_at_once`), or the node's own work (`agent`): `pondra`'s, here or at the leader (`auth::NODE_USER`).
-pub async fn ddl_now(app: &crate::app::App, d: crate::ddl::Ddl) -> Result<Value> {
+pub async fn ddl_now(app: &crate::app::App, d: crate::ddl::Ddl) -> Result<Value> { ddl_asked(app, d, crate::auth::NODE_USER).await }
+
+/// `ddl_now`, for user `by`'s own statement (`Principal::user`), kept until now.
+pub(crate) async fn ddl_asked(app: &crate::app::App, d: crate::ddl::Ddl, by: &str) -> Result<Value> {
     match &app.seq {
-        None => post(&app.lake.node, &app.members.leader().addr, &ddl_for(&app.lake, d, None, Some(crate::auth::NODE_USER)).await).await,
-        Some(seq) => handle(&app.lake, seq, &app.lock, Request::Ddl(d, None, None)).await, // (as the leader takes a follower's)
+        None => post(&app.lake.node, &app.members.leader().addr, &ddl_for(&app.lake, d, None, Some(by)).await).await,
+        Some(seq) => handle(&app.lake, seq, &app.lock, Request::Ddl(d, None, Some(by.into()))).await, // (as the leader takes a follower's)
     }
 }
 
@@ -2500,7 +2504,7 @@ async fn held_together(app: &crate::app::App, stmt: &Stmt, by: &crate::auth::Pri
                 ds if ds.iter().any(|d| matches!(d, Ddl::DropTable { made_by: Some(_), .. })) => None, // (a CREATE TABLE … AS's own, after it failed: `Undo`)
                 [Ddl::AlterColumn { table, .. }] | [Ddl::RenameTable { name: table, .. }] => Some(alter_held(lake, table).await?),
                 [_] => Some(true),
-                ds => Some(ds.iter().all(|d| matches!(d, Ddl::DropTable { .. }))),
+                ds => Some(ds.iter().all(|d| matches!(d, Ddl::DropTable { .. })) || ds.iter().all(|d| matches!(d, Ddl::DropView { .. }))), // (all of it or none)
             });
         }
         _ => return Ok(Some(false)),
@@ -3422,7 +3426,7 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
     let new = match made {
         Some(made) => {
             // (its rows were written while the lock wasn't held: nothing took the name, its schema or its folder meanwhile)
-            if new_table(lake, &f.table).await? != f.table || entry.is_some() {
+            if new_table(lake, &f.table, made.made_by.as_deref()).await? != f.table || entry.is_some() {
                 return Err(already(&f.table));
             }
             ensure!(lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&f.table)).await?.is_none(), crate::codes::coded("42809", format!("{} is a view", f.table)));
@@ -3624,10 +3628,15 @@ async fn new_folder(lake: &Lake, name: &str) -> Result<Option<String>> {
     Ok(crate::ddl::free_folder(lake, owner).await?.or_else(|| (owner != name).then(|| owner.to_string())))
 }
 
-/// A name a CREATE TABLE is made under: `ddl::new_name`'s, and a staged name's (`sys::staged`, which only a replace makes),
-/// checked by the table it is for.
-async fn new_table(lake: &Lake, name: &str) -> Result<String> {
+/// A name a CREATE TABLE is made under: `ddl::new_name`'s, and a staged name's (`sys::staged`), checked by the table it is for. One a
+/// transaction stages (`job`: `made_by`) may be in a schema of its own that nobody else has yet (`txn/drafted.rs`): its node found
+/// the schema, and its COMMIT asks for it again.
+async fn new_table(lake: &Lake, name: &str, job: Option<&str>) -> Result<String> {
     match crate::sys::staged_for(name) {
+        Some(table) if crate::sys::staged_in_txn(name, job) => {
+            crate::ddl::fine(table)?;
+            Ok(name.to_string())
+        }
         Some(table) => {
             crate::ddl::new_name(lake, table).await?;
             Ok(name.to_string())
@@ -5556,8 +5565,18 @@ impl Request {
     }
 }
 
+/// Whose rights the leader carries out what a node sent it with: the node's own, for user `name` where it says whose statement it is
+/// (the node they asked has checked theirs).
+pub(crate) fn asker(name: Option<String>) -> crate::auth::Principal {
+    let node = crate::auth::Principal::node();
+    match name {
+        Some(name) => node.for_user(name),
+        None => node,
+    }
+}
+
 /// Leader: record one request (from the inbox, or a `pondra sql` leading for a moment). What it plans is the node's own
-/// (`Principal::node()`): a guest's request through the inbox, which its own node planned for its asker, or the program's.
+/// (`asker`): a guest's request through the inbox, which its own node planned for its asker, or the program's.
 /// (Boxed where it is made: one copy of its body and its drop glue in the program, not one in each codegen unit that awaits it, step 16.)
 pub fn handle<'a>(lake: &'a Lake, seq: &'a Sequencer, lock: &'a crate::lake_lock::LakeLock, req: Request) -> futures::future::BoxFuture<'a, Result<Value>> {
     Box::pin(handle_body(lake, seq, lock, req))
@@ -5565,7 +5584,7 @@ pub fn handle<'a>(lake: &'a Lake, seq: &'a Sequencer, lock: &'a crate::lake_lock
 
 /// `handle`'s body, as its box polls it.
 async fn handle_body(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::LakeLock, req: Request) -> Result<Value> {
-    let by = &crate::auth::Principal::node();
+    let by = &asker(None);
     if crate::backup::frozen(lake) && !crate::backup::allowed(&req) {
         return Err(crate::backup::refused(Some(&lake.url))); // (a backup takes its runs and its clones' pins: ADR-070)
     }
@@ -5581,10 +5600,7 @@ async fn handle_body(lake: &Lake, seq: &Sequencer, lock: &crate::lake_lock::Lake
         }
         Request::Ddl(d, job, asked) => {
             // (whose statement it is, where it says so: whoever writes the bucket's inbox owns the lake, invariant 18)
-            let by = &match asked {
-                Some(name) => by.clone().for_user(name),
-                None => by.clone(),
-            };
+            let by = &asker(asked);
             ddl_here(lake, seq, lock, d, by, job.as_deref()).await
         }
         Request::Change(c) => {
@@ -5687,9 +5703,7 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
     }
     let mut out = j!({});
     for (i, mut d) in ddls.into_iter().enumerate() {
-        crate::attach_at::into(lake, &d).await?; // (`DROP TABLE nov1.t`, a database at a moment's: 25006, not "no table")
-        crate::branch::door(lake, &mut d, by).await?;
-        crate::constraints::named_here(lake, &mut d).await?; // (a plain CHECK given no name: an AddCheck any leader reads)
+        ddl_door(lake, &mut d, by).await?;
         let done = match &d {
             // (CREATE OR REPLACE MATERIALIZED VIEW: its new view is made, filled outside the lock, and swapped in, in steps)
             crate::ddl::Ddl::Replacing { then, .. } if matches!(**then, crate::ddl::Ddl::CreateMaterialized { .. }) => {
@@ -5705,6 +5719,13 @@ async fn ddl_listed(app: &crate::app::App, ddls: Vec<crate::ddl::Ddl>, job: &str
         told(&out);
     }
     Ok(out)
+}
+
+/// What a DDL statement passes before it is carried out or sent to the leader.
+pub(crate) async fn ddl_door(lake: &Lake, d: &mut crate::ddl::Ddl, by: &crate::auth::Principal) -> Result<()> {
+    crate::attach_at::into(lake, d).await?; // (`DROP TABLE nov1.t`, a database at a moment's: 25006, not "no table")
+    crate::branch::door(lake, d, by).await?;
+    crate::constraints::named_here(lake, d).await // (a plain CHECK given no name: an AddCheck any leader reads)
 }
 
 /// Refuses `DROP VIEW a, nosuch` before `a` goes: each view is a commit of its own, where Postgres drops all of a list or none.

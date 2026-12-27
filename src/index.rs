@@ -501,9 +501,9 @@ fn together(indexes: &[Index], meta: &TableMeta) -> Result<Indexed> {
 }
 
 /// The indexes on table `table`: by the records that name them (`ddl::indexes_on`), or, in a lake a guest leads (`pondra
-/// sql`), which keeps no records, from every index.
+/// sql`), which keeps no records, and for who reads a draft, whose indexes none names, from every index.
 async fn on(lake: &Lake, table: &str) -> Result<Vec<Index>> {
-    if lake.node.life.one_off() && !lake.cat.records_kept() {
+    if !lake.cat.records_kept() && (lake.node.life.one_off() || lake.cat.draft().is_some()) {
         return Ok(crate::records::Of::<Index>::new("ix/").all(&lake.cat).await?.into_iter().map(|(_, i)| i).filter(|i| i.table == table).collect());
     }
     let mut out = vec![];
@@ -560,7 +560,7 @@ pub(crate) async fn taken_but(lake: &Lake, name: &str, gone: &[String]) -> Resul
 }
 
 /// The index a name resolves to in this lake.
-async fn find(lake: &Lake, name: &str) -> Result<Option<(String, Index)>> {
+pub(crate) async fn find(lake: &Lake, name: &str) -> Result<Option<(String, Index)>> {
     let (other, local) = crate::ddl::resolve(lake, name).await?;
     ensure!(other.is_none(), crate::codes::coded("0A000", format!("{name} is an attached lake's index: change it from a node of that lake")));
     Ok(lake.cat.get::<Index>(&key(&local)).await?.map(|i| (local, i)))

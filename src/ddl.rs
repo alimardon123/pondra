@@ -463,12 +463,18 @@ pub fn local(lake: &Lake, name: &str) -> Option<String> { local_in(&lake_name(la
 /// A name for something new in this lake: its schema exists and its parts are fine. `public.t`
 /// is `t`.
 pub async fn new_name(lake: &Lake, name: &str) -> Result<String> {
+    let (s, t) = fine(name)?;
+    ensure!(has_schema(lake, s).await?, "{}", no_schema(s));
+    Ok(join(s, t))
+}
+
+/// The schema and the name in it that `name` says, each one a name may be.
+pub(crate) fn fine(name: &str) -> Result<(&str, &str)> {
     let (s, t) = split(name);
     check(s)?;
     check(t)?;
     ensure!(!t.contains('.'), crate::codes::coded("42602", format!("{name}: a name is table, schema.table or lake.schema.table")));
-    ensure!(has_schema(lake, s).await?, "{}", no_schema(s));
-    Ok(join(s, t))
+    Ok((s, t))
 }
 
 /// What a `DROP … IF EXISTS` says of each of `names` that isn't there, in the words of Postgres's notice.
@@ -5170,7 +5176,7 @@ pub(crate) async fn view_there(lake: &Lake, name: &str) -> Result<bool> {
     Ok(lake.cat.get::<StoredView>(&query_key(name)).await?.is_some() || feed_of(lake, name).await?.is_some() || materialized_entry(lake, name).await?.is_some())
 }
 
-/// A topic's view `name`: its table and feed, as CREATE makes it and a replace's trial (`explain_view::plans`, under `DRY`).
+/// A topic's view `name`: its table and feed, as CREATE makes it and a replace's trial (`explain_view::plans`, in a `Draft`).
 pub(crate) async fn feed_made(lake: &Lake, name: &str, sql: &str, topic: &str, options: &std::collections::BTreeMap<String, String>) -> Result<()> {
     (crate::views::feeder()?.create)(lake, name, sql, topic, options).await
 }
