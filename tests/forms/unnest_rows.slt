@@ -68,3 +68,12 @@ query TI rowsort
 SELECT unnest(ARRAY['01']::text[]) AS a, unnest(ARRAY['01']::int[]) AS b
 ----
 01 1
+
+statement error 42P10
+SELECT * FROM unnest(array[1,2]) AS u(x, y)
+
+statement error 42P10
+SELECT * FROM unnest(array[1,2]) WITH ORDINALITY AS u(x, y, z)
+
+statement error 42P10
+SELECT * FROM unnest(array[1,2], array['a']) AS u(x, y, z)

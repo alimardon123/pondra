@@ -445,6 +445,10 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
         _ => call.name.clone(),
     };
     let col = |i: usize| named(i).unwrap_or_else(|| if i == 0 { base.clone() } else { ast::Ident::new(format!("{}_{}", base.value, i + 1)) });
+    let width = n + usize::from(call.ordinality);
+    if let Some(a) = call.alias.as_ref().filter(|a| a.columns.len() > width) {
+        return Err(crate::codes::coded("42P10", format!("table {} has {width} columns available but {} columns specified", ast::Ident::with_quote('"', &a.name.value), a.columns.len())));
+    }
     let given = |i: usize| format!("__given{i}"); // (each list is put in as it is: a long one isn't written and read again)
     let body = if n == 1 && !call.ordinality {
         format!("SELECT unnest({}) AS {}", given(0), col(0))

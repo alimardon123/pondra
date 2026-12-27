@@ -241,7 +241,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         // (`pondra_at_time_zone`, not `AT TIME ZONE`: the text a rewrite writes is not read again, and Postgres's answer is its)
         ("make_timestamptz", 7) => format!("pondra_at_time_zone({}, {})", call("make_timestamp", &a[..6])?.unwrap_or_default(), t[6]),
         // (DuckDB's timezone(zone, x) is Postgres's `x AT TIME ZONE zone`; its one-argument form is duck_dates')
-        ("timezone", 2) => format!("pondra_at_time_zone({}, {})", crate::text::print(&crate::friendly::instant(a[1])), t[0]),
+        ("timezone", 2) => format!("pondra_at_time_zone({}, {})", t[1], t[0]),
         ("current_localtime" | "localtime" | "get_current_time", 0) => "current_time()".into(),
         ("current_localtimestamp" | "localtimestamp", 0) => "CAST(now() AS TIMESTAMP(6))".into(),
         // (Postgres's digits past the second: rounded to them as Postgres rounds a moment, not cut, `meant::ROUNDED`; a TIME too)

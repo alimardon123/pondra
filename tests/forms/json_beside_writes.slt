@@ -89,5 +89,77 @@ SELECT * FROM json_populate_recordset(NULL::jw_nosuch, '[]')
 statement error 42601
 UPDATE jw_t SET q = 1 FROM jsonb_to_recordset('[]') AS v WHERE true
 
+# (each column by its declared type)
+statement ok
+CREATE TYPE jp_mood AS ENUM ('sad', 'ok')
+
+statement ok
+CREATE TABLE jp (id INT, u UUID, n VARCHAR(3), m jp_mood, doc JSONB, raw JSON, d NUMERIC(6,2), l INT[])
+
+query TTTTTTTT
+SELECT * FROM json_populate_recordset(NULL::jp, '[{"id":1,"u":"A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11","n":"abc","m":"ok","doc":{"b":1, "a":[]},"raw":{"b":1, "a":[]},"d":"12.345"}]')
+----
+1 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 abc ok {"a": [], "b": 1} {"b":1, "a":[]} 12.35 NULL
+
+query TTTT
+SELECT doc = '{"a":2,"b":1}'::jsonb AS same, doc || '{"c":3}' AS more, pg_typeof(u)::text AS u, pg_typeof(doc)::text AS doc FROM jsonb_populate_record(NULL::jp, '{"doc":{"b":1,"a":2}}')
+----
+true {"a": 2, "b": 1, "c": 3} uuid jsonb
+
+statement error 22P02
+SELECT u FROM json_populate_recordset(NULL::jp, '[{"u":"nope"}]')
+
+statement error 22001
+INSERT INTO jp SELECT * FROM json_populate_recordset(NULL::jp, '[{"id":2,"n":"abcdef"}]')
+
+statement error 22P02
+INSERT INTO jp SELECT * FROM json_populate_recordset(NULL::jp, '[{"id":2,"m":"glad"}]')
+
+query T
+SELECT count(*) FROM jp
+----
+0
+
+statement ok
+DROP TABLE jp
+
+statement ok
+DROP TYPE jp_mood
+
+# (a bare name of a call's rows beside a derived table: its value, unless the table has a column of the name)
+statement ok
+CREATE TABLE jd (id INT, m TEXT)
+
+statement ok
+INSERT INTO jd VALUES (1, 'x'), (2, 'y')
+
+statement ok
+UPDATE jd SET m = (SELECT string_agg(e, ',') FROM jsonb_array_elements_text('["r","s"]'::jsonb) e) FROM (SELECT 1 AS id) d WHERE jd.id = d.id
+
+statement ok
+UPDATE jd SET m = d.v FROM (VALUES (2, 'z')) d(id, v) WHERE jd.id = d.id AND jd.id IN (SELECT x::int FROM jsonb_array_elements_text('["2","3"]'::jsonb) x)
+
+query TT
+SELECT * FROM jd ORDER BY id
+----
+1 r,s
+2 z
+
+query TT
+SELECT (SELECT string_agg(e, ',') FROM jsonb_array_elements_text('["r","s"]'::jsonb) e) AS all_of, d.id FROM (SELECT 1 AS id) d
+----
+r,s 1
+
+statement ok
+DELETE FROM jd USING (SELECT 1 AS id) d WHERE jd.id = d.id AND EXISTS (SELECT 1 FROM jsonb_array_elements_text('["1"]'::jsonb) e WHERE e = '1')
+
+query TT
+SELECT * FROM jd ORDER BY id
+----
+2 z
+
+statement ok
+DROP TABLE jd
+
 statement ok
 DROP TABLE jw_t

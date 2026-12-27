@@ -83,3 +83,16 @@ query T
 WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t WHERE n < 9), u AS (SELECT n FROM t WHERE n > 3) SELECT string_agg(n::text, ' > ') AS path FROM u
 ----
 4 > 5 > 6 > 7 > 8 > 9
+
+query T
+WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t WHERE n < 9) SELECT string_agg(d::text, ',') FROM (SELECT n * 2 AS d FROM t WHERE n > 2 LIMIT 4) q
+----
+6,8,10,12
+
+query T
+WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t WHERE n < 9) SELECT n * 2 AS d FROM t LIMIT 4 OFFSET 1
+----
+4
+6
+8
+10

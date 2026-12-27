@@ -445,7 +445,7 @@ fn windows_in_turn(e: &Expr) -> bool {
 /// An aggregate that takes its rows in turn, over a list's items, a series or a window's rows, takes them from one thread:
 /// `array_agg(x) FROM unnest(l) AS u(x)` is the list again, as in Postgres and DuckDB. DataFusion deals such rows out a batch at
 /// a time to as many threads as there are, and an array of more than 8,192 items came back in another order. So do a recursive
-/// CTE's rows, whose every step is a batch, and a statement answers them as they were made (`made_in_turn`). Just after the rule
+/// CTE's rows, whose every step is a batch, and a statement answers them as they were made (`recurs`). Just after the rule
 /// that puts those exchanges in (`EnsureRequirements`).
 #[derive(Debug)]
 pub struct Undealt;
@@ -455,57 +455,48 @@ pub(crate) fn exec_in_turn(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.downcast_ref::<AggregateExec>().is_some_and(|a| a.aggr_expr().iter().any(|f| f.order_bys().is_empty() && !f.is_distinct() && IN_TURN.contains(&f.fun().name())))
 }
 
-/// `plan` without the exchange that deals its rows out, through the steps that keep them in turn; None where it has none, or
-/// its rows were in no order before it.
-fn undealt(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    if let Some(r) = plan.downcast_ref::<RepartitionExec>() {
-        return Ok((matches!(r.partitioning(), Partitioning::RoundRobinBatch(_)) && comes_in_turn(r.input())).then(|| Arc::clone(r.input())));
-    }
-    match kept_in_turn(plan) {
-        Some(input) => undealt(input)?.map(|input| replace_children_if_necessary(Arc::clone(plan), vec![input])).transpose(),
-        None => Ok(None),
-    }
+/// `plan` without the exchanges that deal out the rows a step under it `made`, down through the steps that keep them in turn. None
+/// where its rows are another step's, or no exchange dealt them out.
+fn undealt(plan: &Arc<dyn ExecutionPlan>, made: fn(&Arc<dyn ExecutionPlan>) -> bool) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let now = in_turn(plan, made)?;
+    Ok(now.filter(|now| !Arc::ptr_eq(now, plan)))
 }
 
-/// A statement's `plan` that answers a recursive CTE's rows in the order they were made, as Postgres does and its programs count
-/// on: `WITH RECURSIVE t(n) AS (…) SELECT n FROM t WHERE n > 3 LIMIT 5` is the first five. None where no exchange dealt them out.
-fn made_in_turn(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    if let Some(r) = plan.downcast_ref::<RepartitionExec>() {
-        let mut from = r.input();
-        while let Some(input) = kept_in_turn(from) {
-            from = input;
-        }
-        return if from.is::<RecursiveQueryExec>() { undealt(plan) } else { Ok(None) };
+/// `undealt`, with `plan` itself where no exchange dealt the rows out.
+fn in_turn(plan: &Arc<dyn ExecutionPlan>, made: fn(&Arc<dyn ExecutionPlan>) -> bool) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if made(plan) {
+        return Ok(Some(Arc::clone(plan)));
     }
-    let gathers = plan.is::<CoalescePartitionsExec>() || plan.is::<GlobalLimitExec>() || plan.is::<LocalLimitExec>() || plan.is::<OutputRequirementExec>();
-    match kept_in_turn(plan).or_else(|| plan.children().first().copied().filter(|_| gathers)) {
-        Some(input) => made_in_turn(input)?.map(|input| replace_children_if_necessary(Arc::clone(plan), vec![input])).transpose(),
-        None => Ok(None),
-    }
+    let dealt = plan.downcast_ref::<RepartitionExec>().is_some_and(|r| matches!(r.partitioning(), Partitioning::RoundRobinBatch(_)));
+    let keeps = plan.is::<ProjectionExec>() || plan.is::<FilterExec>() || plan.is::<GlobalLimitExec>() || plan.is::<LocalLimitExec>() || plan.is::<CoalescePartitionsExec>() || plan.is::<OutputRequirementExec>();
+    let Some(input) = plan.children().first().copied().filter(|_| dealt || keeps) else { return Ok(None) };
+    let Some(now) = in_turn(input, made)? else { return Ok(None) };
+    Ok(Some(match dealt {
+        true => now,
+        false if Arc::ptr_eq(&now, input) => Arc::clone(plan),
+        false => replace_children_if_necessary(Arc::clone(plan), vec![now])?,
+    }))
 }
 
-/// The input of a step that hands its rows on in turn.
-fn kept_in_turn(plan: &Arc<dyn ExecutionPlan>) -> Option<&Arc<dyn ExecutionPlan>> {
-    plan.downcast_ref::<ProjectionExec>().map(|p| p.input()).or_else(|| plan.downcast_ref::<FilterExec>().map(|f| f.input()))
-}
-
+/// Whether a step makes its rows in an order an aggregate that takes them in turn goes by.
 fn comes_in_turn(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    match kept_in_turn(plan) {
-        Some(input) => comes_in_turn(input),
-        None => plan.is::<UnnestExec>() || plan.is::<LazyMemoryExec>() || plan.is::<BoundedWindowAggExec>() || plan.is::<WindowAggExec>() || plan.is::<RecursiveQueryExec>(),
-    }
+    plan.is::<UnnestExec>() || plan.is::<LazyMemoryExec>() || plan.is::<BoundedWindowAggExec>() || plan.is::<WindowAggExec>() || recurs(plan)
 }
+
+/// A recursive CTE's rows, which a statement answers in the order they were made, as Postgres does and its programs count on:
+/// `WITH RECURSIVE t(n) AS (…) SELECT n FROM t WHERE n > 3 LIMIT 5` is the first five.
+fn recurs(plan: &Arc<dyn ExecutionPlan>) -> bool { plan.is::<RecursiveQueryExec>() }
 
 impl PhysicalLooks for Undealt {
-    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool { any_exec(plan, &mut |p| exec_in_turn(p) || p.is::<RecursiveQueryExec>()) }
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool { any_exec(plan, &mut |p| exec_in_turn(p) || recurs(p)) }
 }
 
 impl PhysicalOptimizerRule for Undealt {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        let plan = made_in_turn(&plan)?.unwrap_or(plan);
+        let plan = undealt(&plan, recurs)?.unwrap_or(plan);
         crate::optimize::execs_up(plan, &mut |p| {
             let input = match p.children().first() {
-                Some(input) if exec_in_turn(&p) => undealt(input)?,
+                Some(input) if exec_in_turn(&p) => undealt(input, comes_in_turn)?,
                 _ => None,
             };
             Ok(match input {
@@ -604,6 +595,7 @@ mod tests {
             ("SELECT n FROM t WHERE n > 3", false),
             ("SELECT n * 2 FROM t WHERE n % 2 = 1 LIMIT 3", false),
             ("SELECT array_agg(n) FROM t WHERE n > 3", false),
+            ("SELECT string_agg(d::TEXT, ',') FROM (SELECT n * 2 AS d FROM t WHERE n > 2 LIMIT 4) q", false),
             ("SELECT n % 3, count(*) FROM t WHERE n > 3 GROUP BY 1", true),
         ] {
             let plan = crate::engine::sql(&ctx, &format!("{t} {sql}")).await.unwrap().create_physical_plan().await.unwrap();
