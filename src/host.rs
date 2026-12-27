@@ -25,14 +25,20 @@ pub struct Asking {
     /// hand form (`sum(list_price) AS MEASURE stock_value` over `products` alone), and under ERROR every read of the view,
     /// and `pondra.find`'s plan of it, was refused (12-18, the agent bench's meaning lane).
     stored: bool,
+    /// Running a prepared statement: its PREPARE told what the checks found in it as it was written, and kept it with its
+    /// measures written out, which read as sums made by hand.
+    prepared: bool,
 }
 
 impl Asking {
     /// `lake` as the host of a statement planned for `scope`.
-    pub fn of(lake: &Lake, scope: &Scope) -> Asking { Asking { lake: lake.arc(), scope: scope.clone(), stored: false } }
+    pub fn of(lake: &Lake, scope: &Scope) -> Asking { Asking { lake: lake.arc(), scope: scope.clone(), stored: false, prepared: false } }
 
     /// `of`, reading stored SQL for `scope` (`stored`).
     pub fn stored(lake: &Lake, scope: &Scope) -> Asking { Asking { stored: true, ..Asking::of(lake, scope) } }
+
+    /// `of`, for the statement that an EXECUTE runs (`prepared`).
+    pub fn prepared(lake: &Lake, scope: &Scope) -> Asking { Asking { prepared: true, ..Asking::of(lake, scope) } }
 }
 
 impl Asking {
@@ -102,7 +108,7 @@ impl Host for Asking {
 
     // (the checks the asker's role and this session set on measures: the strictest, `set::measure_checks`; none on stored SQL)
     fn measure_checks(&self) -> crate::users::Checks {
-        match self.stored {
+        match self.stored || self.prepared {
             true => crate::users::Checks::Off,
             false => crate::set::measure_checks(self.scope.limits().as_ref()),
         }
@@ -127,7 +133,7 @@ impl Host for Asking {
     async fn relation(&self, name: &str) -> Option<Relation<Self>> {
         Some(match relation(&self.lake, name).await? {
             Relation::Columns(c) => Relation::Columns(c),
-            Relation::View { sql, lake } => Relation::View { sql, lake: lake.map(|lake| Arc::new(Asking { lake, scope: self.scope.clone(), stored: self.stored })) }, // (another lake's view: traced there, for the same asker)
+            Relation::View { sql, lake } => Relation::View { sql, lake: lake.map(|lake| Arc::new(Asking { lake, scope: self.scope.clone(), stored: self.stored, prepared: self.prepared })) }, // (another lake's view: traced there, for the same asker)
         })
     }
 

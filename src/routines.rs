@@ -1090,14 +1090,20 @@ pub async fn expand(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> { O
 /// `expand`, with the front's tree where it wrote one and nothing after it changed the text (`front::Expanded`).
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
 pub(crate) fn expand_front<'a>(lake: &'a Lake, input: &'a str, scope: &'a Scope) -> futures::future::BoxFuture<'a, Result<crate::front::Expanded>> {
-    Box::pin(expand_front_body(lake, input, scope))
+    Box::pin(expand_front_body(lake, input, crate::host::Asking::of(lake, scope)))
+}
+
+/// `expand` for the statement that an EXECUTE runs (`host::Asking::prepared`).
+pub(crate) async fn expand_prepared(lake: &Lake, sql: &str, scope: &Scope) -> Result<String> {
+    let front: futures::future::BoxFuture<Result<crate::front::Expanded>> = Box::pin(expand_front_body(lake, sql, crate::host::Asking::prepared(lake, scope)));
+    Ok(front.await?.text)
 }
 
 /// `expand_front`'s body, as its box polls it.
-async fn expand_front_body(lake: &Lake, input: &str, scope: &Scope) -> Result<crate::front::Expanded> {
-    let (sql, door) = crate::path::door_placed(lake, input, &std::collections::HashSet::new(), scope).await?;
-    let front = crate::front::expand_front(&crate::host::Asking::of(lake, scope), &sql, &HashMap::new()).await?;
-    let text = crate::path::currents(lake, &front.text, scope); // (a macro's `current_*`: its caller's, as `prepare`)
+async fn expand_front_body(lake: &Lake, input: &str, asking: crate::host::Asking) -> Result<crate::front::Expanded> {
+    let (sql, door) = crate::path::door_placed(lake, input, &std::collections::HashSet::new(), &asking.scope).await?;
+    let front = crate::front::expand_front(&asking, &sql, &HashMap::new()).await?;
+    let text = crate::path::currents(lake, &front.text, &asking.scope); // (a macro's `current_*`: its caller's, as `prepare`)
     let tree = front.tree.filter(|_| text == front.text);
     let sent = door.and(front.sent).and(Places::of(&text, &front.text)); // (the path's places, then the front's, and no `current_*` written in)
     Ok(crate::front::Expanded { text, tree, sent, headings: front.headings })
@@ -1555,7 +1561,7 @@ async fn one_of_body(app: &App, sql: &str, who: Who, job: Option<String>, door: 
                 Ok(Answer::done(j!({"command": "SET CONSTRAINTS"})).kinded(crate::answer::Kind::new("SET CONSTRAINTS"), None))
             }
             crate::set::Done::Run(sql) => {
-                let sql = expand(&app.lake, &sql, &who.scope).await?; // (as if sent: a `pondra.diff_steps` call its PREPARE left is answered in this statement, `diff::rewrite`)
+                let sql = expand_prepared(&app.lake, &sql, &who.scope).await?; // (as if sent: a `pondra.diff_steps` call its PREPARE left is answered in this statement, `diff::rewrite`)
                 // (the statement it runs meets the transaction's gate as one sent does, which saw only the EXECUTE: READ
                 // COMMITTED's newest commit, and a write word refused under READ ONLY or `default_transaction_read_only`, 25006,
                 // as the Postgres door's chain gated it; and a prepared locking read locks, `one_or_locked`: DataFusion's plan
