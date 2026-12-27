@@ -3388,10 +3388,59 @@ mod tests {
             assert_eq!((refused(&answer), notices), (None, vec![said.to_string()]), "{sql}");
         }
         assert!(!wire.ask(&[query("DROP TABLE IF EXISTS t")]).await.iter().any(|(kind, _)| *kind == 'N'));
+        // (in a schema that isn't there nothing is: alone, in a transaction, and beside one that is there, which goes)
+        let gone = "schema \"nosuch\" does not exist, skipping";
+        for sql in [
+            "DROP TABLE IF EXISTS nosuch.t", "DROP TABLE IF EXISTS nosuch.t CASCADE", "DROP VIEW IF EXISTS nosuch.t", "DROP MATERIALIZED VIEW IF EXISTS nosuch.t", "DROP INDEX IF EXISTS nosuch.t",
+            "DROP SEQUENCE IF EXISTS nosuch.t", "DROP TYPE IF EXISTS nosuch.t", "ALTER INDEX IF EXISTS nosuch.t RENAME TO u", "ALTER SEQUENCE IF EXISTS nosuch.t RESTART", "DROP TABLE IF EXISTS there, nosuch.t",
+        ] {
+            wire.sql("CREATE TABLE IF NOT EXISTS there (a INT)").await;
+            for within in [false, true] {
+                if within {
+                    wire.sql("BEGIN").await;
+                }
+                let answer = wire.ask(&[query(sql)]).await;
+                let notices: Vec<String> = answer.iter().filter(|(kind, _)| *kind == 'N').map(|(_, notice)| field(notice, "M")).collect();
+                assert_eq!((refused(&answer), notices), (None, vec![gone.to_string()]), "{sql}");
+                if within {
+                    wire.sql("COMMIT").await;
+                }
+                assert_eq!(wire.sql("SELECT count(*) FROM pg_class WHERE relname = 'there'").await, [if sql.contains("there") { "0" } else { "1" }], "{sql}");
+                wire.sql("CREATE TABLE IF NOT EXISTS there (a INT)").await;
+            }
+        }
+        assert!(refused(&wire.ask(&[query("DROP TABLE nosuch.t")]).await).is_some());
         for sql in ["CREATE SCHEMA s", "SET search_path = s", "CREATE TABLE u (a INT)", "INSERT INTO u VALUES (7)", "CREATE UNLOGGED TABLE w AS SELECT a FROM u"] {
             wire.sql(sql).await;
         }
         assert_eq!(wire.sql("SELECT a FROM s.w").await, ["7"]);
+        wire.close();
+    }
+
+    /// A transaction's list of indexes has the ones it made, none of a table it dropped, and those of a table it renamed under the new
+    /// name: a migration that asks which index a column has (Django's) drops the right one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_transaction_lists_its_own_indexes() {
+        let mut wire = Wire::open().await;
+        for sql in ["CREATE TABLE a (id INT, k INT)", "CREATE INDEX a_k ON a (k)", "CREATE TABLE b (k INT)", "CREATE INDEX b_k ON b (k)"] {
+            wire.sql(sql).await;
+        }
+        let list = "SELECT tablename || '.' || indexname || ' ' || (indexdef LIKE '% ON public.' || tablename || ' %') FROM pg_indexes ORDER BY 1";
+        let named = "SELECT i.relname || ' ' || t.relname FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class t ON t.oid = x.indrelid ORDER BY 1";
+        for (steps, lists, names) in [
+            (vec!["CREATE INDEX a_id ON a (id, k)", "DROP TABLE b"], vec!["a.a_id true", "a.a_k true"], vec!["a_id a", "a_k a"]),
+            (vec!["ALTER TABLE a RENAME TO c"], vec!["b.b_k true", "c.a_k true"], vec!["a_k c", "b_k b"]),
+            (vec!["DROP TABLE b", "CREATE TABLE b (k INT)", "CREATE INDEX b_2 ON b (k)"], vec!["a.a_k true", "b.b_2 true"], vec!["a_k a", "b_2 b"]),
+        ] {
+            wire.sql("BEGIN").await;
+            for sql in &steps {
+                wire.sql(sql).await;
+            }
+            assert_eq!((wire.sql(list).await, wire.sql(named).await), (lists.iter().map(|s| s.to_string()).collect(), names.iter().map(|s| s.to_string()).collect()), "{steps:?}");
+            wire.sql("ROLLBACK").await;
+            assert_eq!(wire.sql(named).await, ["a_k a", "b_k b"], "{steps:?}");
+        }
         wire.close();
     }
 
