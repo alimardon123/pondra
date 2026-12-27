@@ -503,6 +503,10 @@ impl Remembered {
     }
 }
 
+/// Whether an answer in format `name` is read as it comes, its rows whole before its end: one that never ends may be sent in it
+/// (`WATCH`). JSON's is one array.
+pub fn goes_on(name: Option<&str>) -> bool { matches!(format(name).shape, Some(Shape::Lines | Shape::Csv(_) | Shape::Arrow)) }
+
 /// What a door takes of a statement's answer (`statement::run`): written in a format, by one rule for every door that
 /// asks for one (HTTP's `?format=`, the console's typed first page of `rows` rows, Flight's Arrow); or the rows, which
 /// its caller takes whole or writes itself (a runner inside the node, MCP's tools, Flight's writes and kept answers).

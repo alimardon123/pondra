@@ -16,8 +16,26 @@ use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Expr, JoinType, Operator};
 use datafusion::prelude::{col, ident, lit, when, DataFrame, SessionContext};
 use futures::stream::BoxStream;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use std::sync::Arc;
+
+/// How its reader asked, as a refusal says it: `changes(t, since => x)`, answered once, or `WATCH t SINCE x`, which goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Form {
+    Changes,
+    Watch,
+}
+
+impl Form {
+    pub(crate) fn said(self, table: &str, since: Option<impl std::fmt::Display>) -> String {
+        match (self, since) {
+            (Form::Changes, None) => format!("changes({table})"),
+            (Form::Changes, Some(x)) => format!("changes({table}, since => {x})"),
+            (Form::Watch, None) => format!("WATCH {table}"),
+            (Form::Watch, Some(x)) => format!("WATCH {table} SINCE {x}"),
+        }
+    }
+}
 
 /// What its reader has of a table already, as `since` says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,8 +53,8 @@ pub(crate) enum Since {
 impl Since {
     /// What `v` says: a commit's number, a time as a session in `zone` reads it, `'now'`, nothing. A text says what its words
     /// do (`'41'` is commit 41), as a client that binds every value as a text sends it.
-    pub(crate) fn of(table: &str, v: &ScalarValue, zone: &str) -> Result<Since> {
-        let refused = |why: &str| coded("22023", format!("changes({table}, since => {v}): {why}"));
+    pub(crate) fn of(form: Form, table: &str, v: &ScalarValue, zone: &str) -> Result<Since> {
+        let refused = |why: &str| coded("22023", format!("{}: {why}", form.said(table, Some(v))));
         let commit = |n: i64| match u64::try_from(n) {
             Ok(0) => Ok(Since::Nothing),
             Ok(n) => Ok(Since::Commit(n)),
@@ -58,7 +76,7 @@ impl Since {
             },
             ScalarValue::Utf8(Some(s)) | ScalarValue::Utf8View(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => match s.trim() {
                 w if w.eq_ignore_ascii_case("now") => Ok(Since::Now),
-                w if w.eq_ignore_ascii_case("last_run") => Err(coded("0A000", format!("changes({table}, since => 'last_run'): only a pipeline's step keeps its place by itself: give the place, a commit's number or a time"))),
+                w if w.eq_ignore_ascii_case("last_run") => Err(coded("0A000", format!("{}: only a pipeline's step keeps its place by itself: give the place, a commit's number or a time", form.said(table, Some("'last_run'"))))),
                 w => match w.parse::<i64>() {
                     Ok(n) => commit(n),
                     Err(_) => instant(&ScalarValue::from(w)),
@@ -71,7 +89,7 @@ impl Since {
 }
 
 /// What `since` takes, as its refusals say.
-const FORMS: &str = "since takes a commit's number (since => 41), a time (since => '2026-12-01 10:00', since => now() - INTERVAL '1 hour'), 'now', or 0 for every change";
+const FORMS: &str = "since takes a commit's number (41), a time ('2026-12-01 10:00', now() - INTERVAL '1 hour'), 'now', or 0 for all of it";
 
 /// The oldest segment still in the log (segments expire oldest first). Some numbers never hold
 /// one (a commit number reserved, a big segment's rows running on: `log::span`), so the search
@@ -107,6 +125,7 @@ pub(crate) async fn after_time(lake: &Lake, t_ms: i64) -> Result<u64> {
 /// keep (over the feed's columns; its reader applies each again) and of their columns those at `projection`.
 #[derive(Clone, Debug)]
 pub(crate) struct Asked {
+    pub(crate) form: Form,
     pub(crate) table: String,
     pub(crate) since: Since,
     pub(crate) after: u64,
@@ -122,20 +141,22 @@ pub(crate) async fn read(lake: &Lake, ctx: &SessionContext, asked: &Asked, scope
     let table = asked.table.as_str();
     let upto = asked.upto.unwrap_or_else(|| lake.visible());
     if let Since::Commit(n) = asked.since {
-        reached(lake, table, n).await?;
+        reached(lake, asked, n).await?;
     }
     // (the log goes on as this reads it: what it let go meanwhile is in the files by then, so it is looked at again)
     let (meta, plan, log) = loop {
-        let meta = lake.cat.meta(&table_key(table)).await?.ok_or_else(|| coded("42P01", format!("no table {table}")))?;
+        let meta = there(lake, asked).await?;
         let begins = first_segment(lake).await?.saturating_sub(1).max(meta.begins()); // (each change after this commit is in the log)
         let plan = match asked.since {
             Since::Now => Plan { files: None, log: upto },
+            // (a WATCH begins with the rows there are, not with how each came to be; a table with no past, with its files')
+            Since::Nothing if asked.form == Form::Watch && crate::past::as_of(&meta, upto) => Plan { files: Some(Kept::Whole(upto)), log: upto },
             // (a time the log goes back to: from the first commit after it)
             Since::Time(us) => match after_time(lake, us.div_euclid(1000) + 1).await?.saturating_sub(1) {
                 n if n > begins => Plan { files: None, log: n },
-                _ => planned(table, &meta, asked.since, asked.after, begins)?,
+                _ => planned(asked, &meta, begins)?,
             },
-            since => planned(table, &meta, since, asked.after, begins)?,
+            _ => planned(asked, &meta, begins)?,
         };
         let after = plan.log.max(asked.after);
         let log = match after < upto {
@@ -147,23 +168,156 @@ pub(crate) async fn read(lake: &Lake, ctx: &SessionContext, asked: &Asked, scope
         }
     };
     let projection = asked.projection.clone();
-    let log = futures::stream::iter(log).map(move |b| Ok(match &projection {
-        Some(p) => b.project(p)?,
-        None => b,
-    }));
+    let log = futures::stream::iter(log).map(move |b| projected(b, projection.as_deref()));
     let Some(from) = plan.files else { return Ok(log.boxed()) };
     let kept = from_files(lake, ctx, asked, &meta, from, plan.log.min(upto), scope).await?;
     Ok(kept.chain(log).boxed())
 }
 
+/// `asked`'s changes to now, and then each commit's as it is made, for as long as its reader takes them (`WATCH t`). It ends
+/// by an error alone, which says how to go on: its table gone, made anew or with other columns, its reader no longer let read
+/// it, its node stopping. What it waits for between commits is no work of its statement's: its turn is another's meanwhile.
+pub(crate) async fn watch(lake: Arc<Lake>, ctx: SessionContext, asked: Asked, scope: Scope) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+    if let Since::Commit(n) = asked.since {
+        reached(&lake, &asked, n).await?;
+    }
+    let (at, standing) = (lake.visible(), crate::users::standing(&lake, &scope).await?);
+    let meta = there(&lake, &asked).await?;
+    let first = read(&lake, &ctx, &Asked { upto: Some(at), ..asked.clone() }, &scope).await?;
+    let (hwm, schema) = (lake.hwm.subscribe(), crate::change::feed_schema(&meta)?);
+    let (rights, moved, begins) = (lake.cat.rights_version(), lake.cat.rights_changed(), meta.begins());
+    let on = Watch { lake, ctx, asked, scope, standing, rights, hwm, moved, at, begins, schema, _took: Default::default() };
+    let later = futures::stream::try_unfold(on, |mut on| async move { anyhow::Ok(Some((on.next().await?, on))) });
+    Ok(first.chain(later.try_flatten()).boxed())
+}
+
+/// The table `asked` reads, as it is now.
+async fn there(lake: &Lake, asked: &Asked) -> Result<Arc<TableMeta>> {
+    lake.cat.meta(&table_key(&asked.table)).await?.ok_or_else(|| coded("42P01", format!("no table {}", asked.table)))
+}
+
+/// A `WATCH` past its first part: every change up to commit `at` is sent.
+struct Watch {
+    lake: Arc<Lake>,
+    ctx: SessionContext,
+    asked: Asked,
+    scope: Scope,
+    standing: Option<std::collections::BTreeSet<String>>, // (what its reader's sign-in stands on, as it was at `rights`)
+    rights: u64,
+    hwm: tokio::sync::watch::Receiver<u64>,
+    moved: tokio::sync::watch::Receiver<u64>, // (`Catalog::rights_changed`)
+    at: u64,
+    begins: u64, // (`TableMeta::begins` as it began: the table is another once it moves)
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    _took: crate::follow::Held, // (the step it read last, held for the readers still to take it)
+}
+
+impl Watch {
+    /// The next commits' changes of the table, once there are any.
+    async fn next(&mut self) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+        loop {
+            self.hwm.borrow_and_update();
+            let now = self.lake.visible();
+            if now == self.at {
+                self.wait().await?;
+                continue;
+            }
+            self.goes_on().await?;
+            let upto = crate::follow::step_end(&self.lake, &self.asked.table, self.at, now).await?;
+            let (rows, took) = crate::follow::shared_read(&self.lake, &self.asked.table, self.at, upto, crate::follow::Kind::Changes).await?;
+            // (looked at once they are read, as the log lets go of its oldest meanwhile: a reader slower than it is kept
+            // reads the rest from the files, as one who comes back does)
+            if !holds_after(&self.lake, self.at).await? {
+                let asked = Asked { since: Since::Commit(self.at), upto: Some(now), ..self.asked.clone() };
+                self.at = now;
+                return read(&self.lake, &self.ctx, &asked, &self.scope).await;
+            }
+            (self.at, self._took) = (upto, took);
+            if rows.iter().any(|b| b.num_rows() > 0) {
+                let projection = self.asked.projection.clone();
+                return Ok(futures::stream::iter(rows).map(move |b| projected(b, projection.as_deref())).boxed());
+            }
+        }
+    }
+
+    /// Until the lake's next commit.
+    async fn wait(&mut self) -> Result<()> {
+        let node = self.lake.node.clone();
+        let more = crate::audit::rests(crate::app::rests(self.hwm.changed()));
+        let ends = self.scope.until().map(|at| std::time::Duration::from_millis((at + 1).saturating_sub(crate::clock::wall_ms())));
+        let ended = async {
+            match ends {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending().await,
+            }
+        };
+        let on = tokio::select! {
+            more = more => more.is_ok(),
+            // (a change of who may do what; its reader's credential ends: looked at now, with no change of a table to wait for)
+            moved = self.moved.changed() => {
+                moved?;
+                return self.goes_on().await;
+            }
+            () = ended => return self.goes_on().await,
+            () = node.drain.closing() => false,
+        };
+        match on {
+            true => Ok(()),
+            false => Err(coded("57P01", format!("this node is stopping: go on at another, {}", self.from_here()))),
+        }
+    }
+
+    /// Whether its reader may have the changes after `at`: the table is still the one it began with, its columns too, and
+    /// its reader still who it was.
+    async fn goes_on(&mut self) -> Result<()> {
+        let table = &self.asked.table;
+        let meta = there(&self.lake, &self.asked).await?;
+        if meta.begins() != self.begins {
+            return Err(coded("22023", format!("{table} is another table since commit {} (CREATE OR REPLACE, or a rename): read it from the start, {}", meta.begins(), self.asked.form.said(table, None::<u64>))));
+        }
+        if crate::change::feed_schema(&meta)? != self.schema {
+            return Err(coded("0A000", format!("{table}'s columns changed: go on with the new ones, {}", self.from_here())));
+        }
+        if self.scope.until().is_some_and(|at| at <= crate::clock::wall_ms()) {
+            return Err(coded("28000", format!("the sign-in of {} has ended: sign in again and go on, {}", self.scope.user(), self.from_here())));
+        }
+        let rights = self.lake.cat.rights_version();
+        if rights != self.rights {
+            let now = crate::users::standing(&self.lake, &self.scope).await?;
+            if !self.standing.as_ref().is_none_or(|was| now.is_some_and(|now| was.is_subset(&now))) {
+                return Err(coded("28000", format!("what {} may do here has changed: sign in again and go on, {}", self.scope.user(), self.from_here())));
+            }
+            self.rights = rights;
+        }
+        Ok(())
+    }
+
+    /// The statement that goes on where this one stops.
+    fn from_here(&self) -> String { self.asked.form.said(&self.asked.table, Some(self.at)) }
+}
+
+/// A feed's batch with the columns at `projection` (all of them without one).
+fn projected(b: RecordBatch, projection: Option<&[usize]>) -> Result<RecordBatch> {
+    Ok(match projection {
+        Some(p) => b.project(p)?,
+        None => b,
+    })
+}
+
+/// Whether the log holds every commit after `after`.
+async fn holds_after(lake: &Lake, after: u64) -> Result<bool> {
+    let next = lake.cat.scan_raw(&seg_key(after + 1), &seg_key(after + 2)).await?;
+    Ok(!next.is_empty() || first_segment(lake).await? <= after + 1)
+}
+
 /// A commit still to come is no place to go on from: an empty answer would hide that it is another database's, or a table's
 /// count of something else.
-async fn reached(lake: &Lake, table: &str, n: u64) -> Result<()> {
+async fn reached(lake: &Lake, asked: &Asked, n: u64) -> Result<()> {
     if n > lake.visible() {
         lake.cat.settle().await?; // (a node behind the leader: another node's commit)
     }
     match lake.visible() {
-        last if n > last => Err(coded("22023", format!("changes({table}, since => {n}): there is no commit {n} yet, the last is {last}: give one the database has made"))),
+        last if n > last => Err(coded("22023", format!("{}: there is no commit {n} yet, the last is {last}: give one the database has made", asked.form.said(&asked.table, Some(n))))),
         _ => Ok(()),
     }
 }
@@ -187,8 +341,9 @@ enum Kept {
 
 /// How the changes since `since`, of the commits after `after`, are read: the log is whole after commit `begins`, the files
 /// as far back as the table's past is kept (`past::kept_since`). A place before that is refused, as what came between is gone.
-fn planned(table: &str, meta: &TableMeta, since: Since, after: u64, begins: u64) -> Result<Plan> {
-    let since = match since {
+fn planned(asked: &Asked, meta: &TableMeta, begins: u64) -> Result<Plan> {
+    let (table, after) = (&asked.table, asked.after);
+    let since = match asked.since {
         Since::Commit(n) => Since::Commit(n.max(after)),
         since => since,
     };
@@ -198,10 +353,11 @@ fn planned(table: &str, meta: &TableMeta, since: Since, after: u64, begins: u64)
         _ if after >= begins => return Ok(log),
         _ => {}
     }
+    let whole_of = asked.form.said(table, None::<u64>);
     let said = || match since {
-        Since::Time(us) => format!("changes({table}, since => '{}')", crate::past::stamp(us.div_euclid(1000) as u64)),
-        Since::Commit(n) => format!("changes({table}, since => {n})"),
-        _ => format!("changes({table})"),
+        Since::Time(us) => asked.form.said(table, Some(format!("'{}'", crate::past::stamp(us.div_euclid(1000) as u64)))),
+        Since::Commit(n) => asked.form.said(table, Some(n)),
+        _ => whole_of.clone(),
     };
     let before = |(v, ms): (u64, u64)| match since {
         Since::Commit(n) => n < v,
@@ -211,7 +367,7 @@ fn planned(table: &str, meta: &TableMeta, since: Since, after: u64, begins: u64)
     let made = meta.made.unwrap_or_default();
     let whole = before(made); // (nothing of it was there yet: all of it came since)
     if whole && since != Since::Nothing && meta.in_place_of.is_some() {
-        return Err(coded("22023", format!("{}: CREATE OR REPLACE made {table} anew at commit {} ({}), and what changed before that was another table: read it whole, changes({table})", said(), made.0, crate::past::stamp(made.1))));
+        return Err(coded("22023", format!("{}: CREATE OR REPLACE made {table} anew at commit {} ({}), and what changed before that was another table: read it whole, {whole_of}", said(), made.0, crate::past::stamp(made.1))));
     }
     // (rows that add up by key (a MERGE table's), and a keyed table read by other engines or with a ttl, keep no old versions)
     if !meta.key.is_empty() && !crate::tier::keeps_past(meta) {
@@ -223,7 +379,7 @@ fn planned(table: &str, meta: &TableMeta, since: Since, after: u64, begins: u64)
     }
     let kept = crate::past::kept_since(meta);
     if let Some(kept) = kept.filter(|kept| !whole && before(*kept)) {
-        return Err(coded("22023", format!("{}: the changes before commit {} ({}) are no longer kept: read it whole, changes({table}), or ask for its past to be kept longer (retention)", said(), kept.0, crate::past::stamp(kept.1))));
+        return Err(coded("22023", format!("{}: the changes before commit {} ({}) are no longer kept: read it whole, {whole_of}, or ask for its past to be kept longer (retention)", said(), kept.0, crate::past::stamp(kept.1))));
     }
     if meta.files.is_empty() && meta.sealed.is_none() && meta.versions.is_empty() && !meta.changed {
         return Ok(log); // (all of it is in the log)
@@ -366,7 +522,7 @@ mod tests {
     /// What `since` says, whichever type a client binds it as: a commit, a time on the session's clock, `'now'`, nothing yet.
     #[test]
     fn a_place_is_a_commit_a_time_now_or_nothing() {
-        let of = |v: ScalarValue| Since::of("t", &v, "Asia/Karachi");
+        let of = |v: ScalarValue| Since::of(Form::Changes, "t", &v, "Asia/Karachi");
         let at = 1_796_104_800_000_000; // (2026-12-01 06:00 UTC, 11:00 in Karachi)
         for (v, want) in [
             (ScalarValue::from(41i64), Since::Commit(41)),

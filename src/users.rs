@@ -2115,6 +2115,38 @@ pub async fn any(lake: &Lake) -> bool {
     yes
 }
 
+/// What `scope`'s sign-in stands on, a line for each: its user's record and those of the roles it has (their passwords, tokens,
+/// grants and limits), the identity providers', and that nobody signs in here. An answer that goes on for as long as its reader
+/// stays (`WATCH`) ends once a line of it is gone; a line more, or what changes of anyone else's, takes nothing from it. (A stream
+/// that keeps its caller's credential signs in again instead: `rights::follow_until`.) None: one of the nodes' own, which no such
+/// change ends.
+pub(crate) async fn standing(lake: &Lake, scope: &crate::rights::Scope) -> Result<Option<std::collections::BTreeSet<String>>> {
+    if scope.operator() {
+        return Ok(None);
+    }
+    let mut lines: std::collections::BTreeSet<String> = providers(lake).await?.iter().map(|(name, p)| Ok(format!("provider {name} {}", serde_json::to_string(p)?))).collect::<Result<_>>()?;
+    if !any(lake).await {
+        lines.insert("open".into());
+    }
+    let (mut todo, mut seen) = (scope.names_held(), HashSet::new());
+    while let Some(name) = todo.pop() {
+        if seen.len() > 64 || !seen.insert(name.clone()) {
+            continue;
+        }
+        let Some(u) = lake.cat.get::<User>(&user_key(&name)).await? else { continue };
+        lines.insert(format!("{name} {} {} {} {}", u.login, u.superuser, serde_json::to_string(&u.verifier)?, serde_json::to_string(&u.limits)?));
+        for token in &u.tokens {
+            lines.insert(format!("{name} token {}", serde_json::to_string(token)?));
+        }
+        for grant in &u.grants {
+            lines.insert(format!("{name} may {}", serde_json::to_string(grant)?));
+        }
+        lines.extend(u.roles.iter().map(|r| format!("{name} is {r}")));
+        todo.extend(u.roles);
+    }
+    Ok(Some(lines))
+}
+
 /// Does an identity provider sign users in here (`providers`, as every sign-in by token reads them)? Err: the lake's
 /// providers can't be read, which `any` takes for yes, and MCP's 401 for no (HTTP's `challenge`, through
 /// `signin::provided`).

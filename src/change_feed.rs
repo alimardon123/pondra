@@ -11,11 +11,19 @@
 //! `story.rs`: from the log, and from the table's files what the log has let go), from its place, and from the commit after
 //! the one a `_version >` (or `>=`, `=`) in the WHERE gives, to the query's own commit. Every column of each row is read, so
 //! the caller needs SELECT on every column (as `/watch`, Kafka's and MCP's `changes` do).
+//!
+//! `WATCH t [SINCE x]` is the same read left open: the changes since `x` (`t`'s rows as they are now, where it doesn't say),
+//! and then each one as it commits, until its client goes. The front reads it as a query over `pondra_watch(t, since => x)`
+//! (`watch`), whose table's name begins `"watch:"`, and its rows go to the door as the plan makes them (`query::gather`).
 use anyhow::Result;
-use datafusion::sql::sqlparser::ast;
+use pondra_base::dialect::{spliced, Piece, Rest};
+use datafusion::sql::sqlparser::{ast, dialect::Dialect, parser::{Parser, ParserError}, tokenizer::Token};
 
 /// The name a call's table is read under: `"changes:shop.orders"`.
 const PREFIX: &str = "changes:";
+
+/// The name `WATCH t`'s table is read under: `"watch:shop.orders"`.
+const WATCHED: &str = "watch:";
 
 /// What stands between the table's name and its `since` there: a name holds no blank (`naming`).
 const SINCE: &str = " since ";
@@ -26,40 +34,81 @@ const SHAPE: &str = "changes(t) takes a table's name, written bare, and since =>
 pub(crate) fn mentioned(sql: &str) -> bool {
     static CALL: crate::text::Look = crate::text::Look::new(&["changes"], || regex::Regex::new(r"(?i)\bchanges\s*\(").expect("a regex"));
     crate::text::contains_any_ci(sql, &["changes", "change\u{17f}"]) && CALL.is_match(sql) // (the regex only on a text with the word: its Unicode `(?i)` reads `ſ` as `s`, so that spelling is looked for too)
+        || sql.contains(WATCH)
+}
+
+/// The function `WATCH t` is read as a call of (`watch`).
+const WATCH: &str = "pondra_watch(";
+
+const WATCH_SHAPE: &str = "WATCH takes a table's name, and SINCE the place to go on from: WATCH shop.orders, WATCH shop.orders SINCE 41";
+
+/// The front's pass of this module: `WATCH t [SINCE x]`, read by a hook of the fallback dialect.
+pub(crate) fn pass() -> crate::passes::Pass {
+    use crate::passes::{Hook, Parse, Pass, Run};
+    let reads = &["WATCH t", "WATCH s.t SINCE 41", "WATCH \"T\" SINCE now() - INTERVAL '1 hour'", "WATCH t SINCE $1"];
+    Pass { name: "change_feed.watch", order: 13, words: vec!["watch"], marks: vec![], literals: true, run: Run::Parse(Parse { claims: "watch", reads, hook: Hook::Statement(watch) }) }
+}
+
+/// `WATCH t` read as `SELECT * FROM pondra_watch(t)`, `WATCH t SINCE x` as `SELECT * FROM pondra_watch(t, since => x)`.
+fn watch(d: &dyn Dialect, p: &mut Parser) -> Option<Result<ast::Statement, ParserError>> {
+    let r = Rest::of(p);
+    if !r.named(0, "watch") {
+        return None;
+    }
+    let refused = |i: usize, why: &str| Some(Err(ParserError::ParserError(format!("{why}{}", r.ends_at(i)))));
+    let named = |i: usize| matches!(r.token(i), Token::Word(_));
+    if !named(1) {
+        return refused(1, WATCH_SHAPE);
+    }
+    let mut to = 2;
+    while matches!(r.token(to), Token::Period) && named(to + 1) {
+        to += 2;
+    }
+    let mut read = vec![Piece::Text(format!("SELECT * FROM {WATCH}")), Piece::Same(1, to)];
+    match () {
+        _ if to == r.len() => {}
+        _ if r.named(to, "since") && to + 1 < r.len() => read.extend([Piece::Text(", since =>".into()), Piece::Same(to + 1, r.len())]),
+        _ if r.named(to, "since") => return refused(to + 1, WATCH_SHAPE),
+        _ => return refused(to, &format!("{WATCH_SHAPE}. It sends a table's changes whole: to follow a query, make it a materialized view and WATCH that")),
+    }
+    read.push(Piece::Text(")".into()));
+    spliced(d, p, vec![r.splice(0, r.len(), read)])
 }
 
 /// `changes(t)` in a FROM: its table named `"changes:<t>"` (this lake's name for it), read as the function's name unless
 /// it has an alias, as Postgres reads a function in a FROM. Ok(false): not one.
 pub fn table_factor(lake: &str, t: &mut ast::TableFactor) -> Result<bool> {
     let ast::TableFactor::Table { name, args: Some(args), alias, .. } = t else { return Ok(false) };
-    if !crate::text::object(name).eq_ignore_ascii_case("changes") {
-        return Ok(false);
-    }
-    let a = crate::text::own_args("changes", &args.args).map_err(|_| crate::codes::coded("42601", SHAPE))?;
+    let (function, prefix, shape) = match crate::text::object(name) {
+        n if n.eq_ignore_ascii_case("changes") => ("changes", PREFIX, SHAPE),
+        n if n == WATCH[..WATCH.len() - 1] => ("watch", WATCHED, WATCH_SHAPE),
+        _ => return Ok(false),
+    };
+    let a = crate::text::own_args("changes", &args.args).map_err(|_| crate::codes::coded("42601", shape))?;
     let since = match a.named.as_slice() {
         [] => None,
         [(name, value)] if name == "since" => Some(crate::text::print(*value)),
         [(name, _), ..] if ["net", "name"].contains(&name.as_str()) => return Err(crate::codes::coded("0A000", format!("changes(t, {name} => …) isn't there yet: use changes(t, since => x) and keep the place yourself, last_commit()"))),
-        _ => return Err(crate::codes::coded("42601", SHAPE)),
+        _ => return Err(crate::codes::coded("42601", shape)),
     };
     let table = match a.given.as_slice() {
         [ast::Expr::Identifier(i)] => crate::text::ident(i),
         [ast::Expr::CompoundIdentifier(parts)] => parts.iter().map(crate::text::ident).collect::<Vec<_>>().join("."),
         [ast::Expr::Value(v)] => match &v.value {
             ast::Value::SingleQuotedString(s) => s.clone(), // (`changes('shop.orders')`, as `pondra.diff` takes a name)
-            _ => return Err(crate::codes::coded("42601", SHAPE)),
+            _ => return Err(crate::codes::coded("42601", shape)),
         },
-        _ => return Err(crate::codes::coded("42601", SHAPE)),
+        _ => return Err(crate::codes::coded("42601", shape)),
     };
     if table.contains('"') {
-        return Err(crate::codes::coded("42601", SHAPE));
+        return Err(crate::codes::coded("42601", shape));
     }
     let table = crate::text::local_in(lake, &table).unwrap_or(table); // (an attached lake's `l.s.t`: `table` refuses it)
     if alias.is_none() {
-        *alias = Some(ast::TableAlias { explicit: true, name: ast::Ident::new("changes"), columns: vec![], at: None });
+        *alias = Some(ast::TableAlias { explicit: true, name: ast::Ident::new(function), columns: vec![], at: None });
     }
     let ast::TableFactor::Table { name, args, .. } = t else { unreachable!() };
-    let asked = since.map_or_else(|| format!("{PREFIX}{table}"), |since| format!("{PREFIX}{table}{SINCE}{since}"));
+    let asked = since.map_or_else(|| format!("{prefix}{table}"), |since| format!("{prefix}{table}{SINCE}{since}"));
     (*name, *args) = (ast::ObjectName::from(vec![ast::Ident::with_quote('"', asked)]), None);
     Ok(true)
 }
@@ -67,18 +116,22 @@ pub fn table_factor(lake: &str, t: &mut ast::TableFactor) -> Result<bool> {
 /// The table a name `table_factor` wrote reads the changes of, and the place it asks for them since, as written.
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a node's: a page keeps no changes)
 pub(crate) fn asked(name: &str) -> Option<(&str, Option<&str>)> {
-    let t = name.strip_prefix(PREFIX)?;
+    let t = name.strip_prefix(PREFIX).or_else(|| name.strip_prefix(WATCHED))?;
     Some(t.split_once(SINCE).map_or((t, None), |(t, since)| (t, Some(since))))
 }
 
 /// Does this (expanded) SQL read a table's changes? Such a query runs on its node alone, as one reading a past does.
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a node's: a page keeps no changes)
-pub fn read(sql: &str) -> bool { sql.contains("\"changes:") || mentioned(sql) } // (expanded, or as sent)
+pub fn read(sql: &str) -> bool { sql.contains("\"changes:") || endless(sql) || mentioned(sql) } // (expanded, or as sent)
+
+/// Does this (expanded) SQL go on for as long as its client reads it (`WATCH t`)?
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a node's: a page keeps no changes)
+pub fn endless(sql: &str) -> bool { sql.contains("\"watch:") }
 
 /// The tables of changes `sql` (expanded) reads, by their names in it.
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a node's: a page keeps no changes)
 pub fn names(sql: &str) -> Vec<String> {
-    static NAMES: crate::text::Look = crate::text::Look::new(&["changes"], || regex::Regex::new(r#""(changes:(?:[^"]|"")+)""#).expect("a regex"));
+    static NAMES: crate::text::Look = crate::text::Look::new(&["changes", "watch"], || regex::Regex::new(r#""((?:changes|watch):(?:[^"]|"")+)""#).expect("a regex"));
     let mut out: Vec<String> = NAMES.captures_iter(sql).map(|c| c[1].replace("\"\"", "\"")).collect();
     out.sort();
     out.dedup();
@@ -96,7 +149,7 @@ pub(crate) use story::first_segment;
 
 #[cfg(feature = "lake")]
 mod node {
-    use super::story::{self, Asked, Since};
+    use super::story::{self, Asked, Form, Since};
     use crate::codes::coded;
     use crate::store::{table_key, Lake, TableMeta};
     use anyhow::{Context, Result};
@@ -118,41 +171,44 @@ mod node {
     /// of is refused (42501); a view has no changes kept (0A000), nor, yet, an attached lake's table.
     pub async fn table(lake: &Lake, name: &str, upto: Option<u64>, scope: &crate::rights::Scope) -> Result<Arc<dyn TableProvider>> {
         let (t, since) = super::asked(name).unwrap_or((name, None));
+        let form = if name.starts_with(super::WATCHED) { Form::Watch } else { Form::Changes };
+        let said = form.said(t, None::<&str>);
         let (other, local) = crate::ddl::resolve(lake, t).await?;
         if other.is_some() {
-            return Err(coded("0A000", format!("changes({t}): an attached lake's changes aren't read yet; read them where that lake is served")));
+            return Err(coded("0A000", format!("{said}: an attached lake's changes aren't read yet; read them where that lake is served")));
         }
         if !scope.knows(&local) {
             return Err(coded("42P01", format!("no table {t}")));
         }
         let Some(meta) = lake.cat.meta(&table_key(&local)).await? else {
             if lake.cat.get_raw(&crate::ddl::query_key(&local)).await?.is_some() {
-                return Err(coded("0A000", format!("changes({t}): {t} is a view, run over its tables as it is read, so it keeps no changes: read changes() of its tables")));
+                return Err(coded("0A000", format!("{said}: {t} is a view, run over its tables as it is read, so it keeps no changes: make it a MATERIALIZED VIEW, or read its tables' changes")));
             }
             return Err(coded("42P01", format!("no table {t}")));
         };
         if !scope.whole() && (crate::sys::hidden(&local) || !scope.reads_all(&local)) {
-            return Err(coded("42501", format!("permission denied: SELECT on every column of {t} (changes({t}) gives each row whole)")));
+            return Err(coded("42501", format!("permission denied: SELECT on every column of {t} ({said} gives each row whole)")));
         }
         if let Some(f) = meta.kept_by() {
-            return Err(TableMeta::kept_elsewhere(t, f, "its changes aren't in Pondra's log, so changes() can't read them"));
+            return Err(TableMeta::kept_elsewhere(t, f, "its changes aren't in Pondra's log, so there are none to read"));
         }
         crate::follow::refuse_grouped(lake, &local, &meta).await?; // (a GROUP BY view's partial rows: no changes of them to read)
-        let feed: Arc<dyn TableProvider> = Arc::new(Feed { lake: Arc::downgrade(&lake.arc()), table: local, upto, schema: shape(&meta)?, reader: Reader(scope.clone()) });
+        let feed: Arc<dyn TableProvider> = Arc::new(Feed { lake: Arc::downgrade(&lake.arc()), table: local, upto, schema: shape(&meta)?, reader: Reader(scope.clone()), form });
         let Some(since) = since else { return Ok(feed) };
         // (a filter over all of them that the feed's own read takes (`scan`), so the place is worked out as any value of the
         // statement is: with its parameters, at its moment, in its session's zone)
-        let since = SINCE.call(vec![datafusion::prelude::col(crate::text::VERSION), place(lake, t, since, scope).await?]);
+        let since = SINCE.call(vec![datafusion::prelude::col(crate::text::VERSION), place(lake, &form.said(t, Some(since)), since, scope).await?]);
         let read = LogicalPlanBuilder::scan("changes", provider_as_source(feed), None)?.filter(since)?.build()?;
         Ok(Arc::new(ViewTable::new(read, None)))
     }
 
     /// `since`'s value as the statement's plan holds it: an expression with no column, read as the rest of its query is.
-    async fn place(lake: &Lake, t: &str, since: &str, scope: &crate::rights::Scope) -> Result<Expr> {
-        let what = || format!("changes({t}, since => {since})");
+    /// (`said`: the call, or the WATCH, as its refusals name it.)
+    async fn place(lake: &Lake, said: &str, since: &str, scope: &crate::rights::Scope) -> Result<Expr> {
+        let what = || said.to_string();
         let sql = crate::front::expand(&crate::host::Asking::of(lake, scope), &format!("SELECT ({since})"), &std::collections::HashMap::new()).await.with_context(what)?;
         // (planned where no table is: a place that read one would move with it, unseen by what keeps an answer or a view)
-        let of_a_table = || coded("0A000", format!("{}: its value reads a table, which since doesn't: make it a variable first, SET VARIABLE v = (SELECT …), then since => $v", what()));
+        let of_a_table = || coded("0A000", format!("{}: its value reads a table, which since doesn't: make it a variable first, SET VARIABLE v = (SELECT …), and give $v", what()));
         let plan = lake.session().state().create_logical_plan(&sql).await.map_err(anyhow::Error::from).map_err(|e| match crate::codes::of(&e) {
             "42P01" => of_a_table(),
             _ => e.context(what()),
@@ -204,6 +260,7 @@ mod node {
         upto: Option<u64>,
         schema: SchemaRef,
         reader: Reader,
+        form: Form,
     }
 
     /// Whose read it is.
@@ -223,7 +280,7 @@ mod node {
                 ColumnarValue::Scalar(v) => v,
                 ColumnarValue::Array(a) => ScalarValue::try_from_array(&a, 0)?,
             };
-            Since::of(&self.table, &v, &crate::zones::session_text(session.config_options())).map_err(|e| DataFusionError::External(e.into()))
+            Since::of(self.form, &self.table, &v, &crate::zones::session_text(session.config_options())).map_err(|e| DataFusionError::External(e.into()))
         }
     }
 
@@ -280,8 +337,12 @@ mod node {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
-            let asked = Asked { table: self.table.clone(), since, after, upto, filters, projection: projection.cloned() };
-            let props = PlanProperties::new(datafusion::physical_expr::EquivalenceProperties::new(projected.clone()), Partitioning::UnknownPartitioning(1), EmissionType::Final, Boundedness::Bounded);
+            let asked = Asked { form: self.form, table: self.table.clone(), since, after, upto, filters, projection: projection.cloned() };
+            let (gives, ends) = match self.form == Form::Watch {
+                true => (EmissionType::Incremental, Boundedness::Unbounded { requires_infinite_memory: false }),
+                false => (EmissionType::Final, Boundedness::Bounded),
+            };
+            let props = PlanProperties::new(datafusion::physical_expr::EquivalenceProperties::new(projected.clone()), Partitioning::UnknownPartitioning(1), gives, ends);
             Ok(Arc::new(FeedExec { lake: self.lake.clone(), asked, projected, props: Arc::new(props), reader: self.reader.clone() }))
         }
     }
@@ -297,7 +358,8 @@ mod node {
 
     impl datafusion::physical_plan::DisplayAs for FeedExec {
         fn fmt_as(&self, _: datafusion::physical_plan::DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            write!(f, "ChangesExec: table={}, since={:?}, after={}, upto={:?}", self.asked.table, self.asked.since, self.asked.after, self.asked.upto)
+            let of = if self.asked.form == Form::Watch { "WatchExec" } else { "ChangesExec" };
+            write!(f, "{of}: table={}, since={:?}, after={}, upto={:?}", self.asked.table, self.asked.since, self.asked.after, self.asked.upto)
         }
     }
 
@@ -313,7 +375,11 @@ mod node {
                 let lake = Lake::of(&me.lake)?;
                 // (what the statement's memory goes through is this read's too)
                 let ctx = lake.session_on(task.session_config().target_partitions(), Some(&|_| task.runtime_env().memory_pool.clone()));
-                let rows = story::read(&lake, &ctx, &me.asked, &me.reader.0).await.map_err(|e| DataFusionError::External(e.into()))?;
+                let rows = match me.asked.form == Form::Watch {
+                    true => story::watch(lake, ctx, me.asked, me.reader.0).await,
+                    false => story::read(&lake, &ctx, &me.asked, &me.reader.0).await,
+                };
+                let rows = rows.map_err(|e| DataFusionError::External(e.into()))?;
                 Ok::<_, DataFusionError>(rows.map(move |b| {
                     let b = b.map_err(|e| DataFusionError::External(e.into()))?;
                     // (its columns are the table's now: `shape`)

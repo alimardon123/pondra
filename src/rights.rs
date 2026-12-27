@@ -470,6 +470,7 @@ struct Asker {
     roles: Vec<String>, // (its roles, direct and inherited, sorted: a filter's `current_roles()`, `row_filter::Reader`)
     operator: bool,     // (whoever runs the nodes: `Principal::operator`, `Scope::operator`)
     upkeep: bool,       // (what is kept already runs on: `Scope::upkeep`)
+    until: Option<u64>, // (when its credential ends: `Scope::until`)
 }
 
 /// Who asks, for a function its statement's session registers before the session is told (`seq::register`: a statement's
@@ -558,7 +559,7 @@ impl Scope {
     pub(crate) fn asked_by(&self, p: &Principal) -> Scope {
         let mut roles: Vec<String> = self.names().map_or(vec![], |n| n.iter().filter(|r| **r != p.name && *r != "public").cloned().collect());
         roles.sort();
-        let asker = Asker { name: p.name.clone(), role: p.role, door: p.door, reads: p.reads, roles, operator: p.operator, upkeep: false };
+        let asker = Asker { name: p.name.clone(), role: p.role, door: p.door, reads: p.reads, roles, operator: p.operator, upkeep: false, until: p.until };
         let reader = crate::row_filter::Reader { name: &asker.name, roles: &asker.roles };
         // (a filter that names its reader answers per reader: its filled-in text goes in the key, step 6 piece 5)
         let key = self.access.as_ref().filter(|a| a.filters().next().is_some()).map(|a| {
@@ -583,6 +584,15 @@ impl Scope {
 
     /// The name of whom it is for (its principal's: "" for nobody's), or None for a scope made without a principal.
     pub fn asker(&self) -> Option<&str> { self.asker.as_ref().map(|a| a.name.as_str()) }
+
+    /// The names whose grants it has: its principal's, its roles' and `public` (`users::standing`).
+    pub(crate) fn names_held(&self) -> Vec<String> {
+        let Some(a) = &self.asker else { return vec!["public".into()] };
+        a.roles.iter().chain([&a.name]).cloned().chain(["public".into()]).collect()
+    }
+
+    /// When its principal's credential ends, in milliseconds since 1970 (`Principal::until`); None: never.
+    pub(crate) fn until(&self) -> Option<u64> { self.asker.as_ref().and_then(|a| a.until) }
 
     /// Who asks, as `current_user` says it: its principal's name, or `pondra` for the node's own work, no one, or a scope
     /// made without a principal (`auth::user_named`, as a write's author is stamped).

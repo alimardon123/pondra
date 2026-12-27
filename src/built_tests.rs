@@ -798,6 +798,7 @@ mod passes {
                 (Phase::Parse, "pattern.spelled"),
                 (Phase::Parse, "friendly.only"),
                 (Phase::Parse, "friendly.comprehension"),
+                (Phase::Parse, "change_feed.watch"),
                 (Phase::Parse, "friendly.lambda"),
                 (Phase::Parse, "friendly.trim_from"),
                 (Phase::Parse, "friendly.pivot"),

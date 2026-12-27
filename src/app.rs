@@ -513,6 +513,9 @@ impl App {
         // first byte. Only a door's answer (`answering`): never a query inside another one, nor one a write or a script reads)
         let answering = ANSWERING.try_with(|headings| headings.clone()).ok().filter(|_| top);
         let cap = scope.max_rows().filter(|_| answering.is_some());
+        if let Some(most) = cap.filter(|_| crate::change_feed::endless(query)) {
+            return Err(crate::codes::coded("0A000", format!("WATCH goes on until you stop it, and your answers are cut at {most} rows (MAX_ROWS): read what has changed so far with changes(t, since => x)")));
+        }
         let headings = &answering.flatten().filter(|_| !explained);
         // (on the heap where it is made: the request scope and the planning that wrap it, and every caller's future, move
         // a pointer, not this future, which is big and which they copied four times a statement)

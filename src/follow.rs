@@ -261,7 +261,7 @@ impl crate::ledger::Charged for Watched {
 }
 
 /// `read`, once for every follower asking for the same step while one holds it (`Shared`).
-async fn shared_read(lake: &Lake, table: &str, after: u64, upto: u64, kind: Kind) -> anyhow::Result<(Vec<RecordBatch>, Held)> {
+pub(crate) async fn shared_read(lake: &Lake, table: &str, after: u64, upto: u64, kind: Kind) -> anyhow::Result<(Vec<RecordBatch>, Held)> {
     let size = |rows: &Arc<Vec<RecordBatch>>| rows.iter().map(RecordBatch::get_array_memory_size).sum();
     let (rows, held) = lake.state::<Reads>()?.0.once(lake, table, (after, upto, kind), size, || async { read(lake, table, after, upto, kind).await.map(Arc::new) }).await?;
     Ok((rows.as_ref().clone(), held)) // (each batch's columns are shared, not copied)
@@ -270,7 +270,7 @@ async fn shared_read(lake: &Lake, table: &str, after: u64, upto: u64, kind: Kind
 /// Where the step after `after` ends, the lake's newest commit being `now`: there when the follower is `NEAR` it, else at
 /// the commit where this table's rows since `after` reach `STEP_ROWS` (`Segment::rows_of`; at least one commit's), the
 /// segments listed `LISTED` commits at a time, so a follower far behind neither reads nor lists its whole backlog at once.
-async fn step_end(lake: &Lake, table: &str, after: u64, now: u64) -> anyhow::Result<u64> {
+pub(crate) async fn step_end(lake: &Lake, table: &str, after: u64, now: u64) -> anyhow::Result<u64> {
     if now - after <= NEAR { return Ok(now); }
     let (mut from, mut rows) = (after, 0u64);
     while from < now {

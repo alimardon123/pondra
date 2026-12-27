@@ -2409,8 +2409,16 @@ impl OwnCode {
 
 /// `collect`'s loop. `send`: the answer may go to its door in pieces, as its door takes them (`collect_or_send`).
 async fn gather(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>, send: Option<Takes>) -> Result<Vec<RecordBatch>> {
+    use datafusion::physical_plan::ExecutionPlanProperties;
     let pool = task.memory_pool().clone();
     let held = MemoryConsumer::new("an answer").register(&pool);
+    if plan.boundedness().is_unbounded() {
+        // (`WATCH t`: its rows go to the door as they come, from the first; a caller who waits for the last would wait for ever)
+        let takes = send.filter(|takes| may_hand() && !matches!(takes, Takes::Format(format) if !crate::answer::goes_on(format.as_deref())));
+        let takes = takes.ok_or_else(endless)?;
+        let stream = crate::spawns::starts_on_queries(|| datafusion::physical_plan::execute_stream(plan, task))?;
+        return send_rest(vec![], stream, held, &pool, Maker::of(&takes), true).await;
+    }
     let mut counted = RecordBatchMemoryCounter::new(); // (each buffer once: batches cut from one batch or page share theirs)
     // (its partition tasks start on the queries' runtime, with no wait for each on the node's: `spawns::starts_on_queries`)
     let mut stream = crate::spawns::starts_on_queries(|| datafusion::physical_plan::execute_stream(plan, task))?;
@@ -2425,12 +2433,17 @@ async fn gather(plan: Arc<dyn ExecutionPlan>, task: Arc<TaskContext>, send: Opti
         out.push(batch);
         if let Some(takes) = &send {
             if held.size() >= stream_bytes() && may_hand() {
-                return send_rest(out, stream, held, &pool, Maker::of(takes)).await;
+                return send_rest(out, stream, held, &pool, Maker::of(takes), false).await;
             }
         }
     }
     keep_held(held);
     Ok(out)
+}
+
+/// The refusal of an answer that never ends where it is wanted whole.
+fn endless() -> anyhow::Error {
+    crate::codes::coded("0A000", "WATCH goes on until you stop it, and this answer is given whole, at its end: ask for its rows as they come (over HTTP ?format=ndjson, csv or arrow), or read what has changed so far with changes(t, since => x)")
 }
 
 /// The memory an answer kept for a ticket to read back holds in `pool` (Flight's `kept`): its batches counted as `gather`
@@ -2512,8 +2525,8 @@ fn fed(schema: SchemaRef, rx: tokio::sync::mpsc::Receiver<Result<crate::answer::
 /// the door is handed anything, so a format that can't write these columns is refused as `render` refuses it. Then the
 /// door takes each part as its client reads it (two at a time), and each batch is counted only while it is written. The
 /// answer's `End` waits for its statement's end (`Pieces::end`). A door that takes rows (`Maker::Rows`) gets each piece
-/// as it is, and writes it itself.
-async fn send_rest(out: Vec<RecordBatch>, mut stream: datafusion::physical_plan::SendableRecordBatchStream, mut held: MemoryReservation, pool: &Arc<dyn MemoryPool>, mut maker: Maker) -> Result<Vec<RecordBatch>> {
+/// as it is, and writes it itself. `endless`: its rows come as they are made for as long as its client stays (`WATCH`).
+async fn send_rest(out: Vec<RecordBatch>, mut stream: datafusion::physical_plan::SendableRecordBatchStream, mut held: MemoryReservation, pool: &Arc<dyn MemoryPool>, mut maker: Maker, endless: bool) -> Result<Vec<RecordBatch>> {
     let schema = stream.schema();
     let out = out.into_iter().map(|b| maker.lean(b)).collect();
     let mut prefix: std::collections::VecDeque<RecordBatch> = maker.pieces(out).into();
@@ -2538,7 +2551,7 @@ async fn send_rest(out: Vec<RecordBatch>, mut stream: datafusion::physical_plan:
             }
             rows = n;
         }
-        pour(&mut maker, &tx, prefix, &mut stream, &mut held, pool).await
+        pour(&mut maker, &tx, prefix, &mut stream, &mut held, pool, endless).await
     };
     match poured.await {
         Ok(more) => {
@@ -2599,7 +2612,7 @@ async fn write_all(maker: &mut Maker, tx: &Feed, pieces: impl IntoIterator<Item 
 
 /// The pieces after the first: the prefix's, then each batch of the stream's, counted while it is written; then the
 /// end. Returns the rows written.
-async fn pour(maker: &mut Maker, tx: &Feed, prefix: std::collections::VecDeque<RecordBatch>, stream: &mut datafusion::physical_plan::SendableRecordBatchStream, held: &mut MemoryReservation, pool: &Arc<dyn MemoryPool>) -> Result<u64> {
+async fn pour(maker: &mut Maker, tx: &Feed, prefix: std::collections::VecDeque<RecordBatch>, stream: &mut datafusion::physical_plan::SendableRecordBatchStream, held: &mut MemoryReservation, pool: &Arc<dyn MemoryPool>, endless: bool) -> Result<u64> {
     let mut rows = write_all(maker, tx, prefix).await?;
     held.free(); // (the prefix's batches are written: their memory goes)
     loop {
@@ -2611,7 +2624,7 @@ async fn pour(maker: &mut Maker, tx: &Feed, prefix: std::collections::VecDeque<R
         // (with the batches the plan already has ready, up to a piece: a message for each of them would be one per 8,192 rows)
         let (mut ready, mut ended) = (vec![maker.lean(batch)], false);
         let mut size = crate::answer::size(&ready[0]);
-        while size < crate::answer::PIECE {
+        while size < crate::answer::PIECE && !endless {
             match futures::FutureExt::now_or_never(stream.try_next()) {
                 Some(Ok(Some(more))) => {
                     let more = maker.lean(more);
