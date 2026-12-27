@@ -12,7 +12,7 @@ Commands:
   branch     Start a branch: a Git branch and a database of the same name, prod's data with no file copied (pondra branch add-discounts). With no name, the branches; -d NAME drops one
   switch     Go to a branch that exists, as `git switch` does, and make its database if it isn't there (pondra switch add-discounts)
   plan       What an apply would change in an environment, and why anything is refused (pondra plan test)
-  status     What differs between the project's files and an environment, as `git status` does: what an apply would change, what was changed in the database outside an apply, and what no project declares (pondra status)
+  status     What differs between the project's files and an environment, as `git status` does: what an apply would change, what was changed in the database outside an apply, and what no project declares (pondra status). With no environment named on main (or with no branch), every stage, one line each (pondra status --all)
   capture    Write what was changed in the database outside an apply into the project's files: each object's statement, a migration for a renamed table or column (pondra capture sales.memos)
   approve    Accept a plan that waits for an approval: someone with APPROVE on the database, or whoever runs the nodes. Then `pondra apply` runs it, as it was made. With no ID, the plans that wait and what each would do
   apply      Make the project true in an environment: its plan, each step, then its tests (pondra apply test). On a database that waits for an approval it prints the plan and exits 3: `pondra approve ID`, then this again
