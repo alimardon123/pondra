@@ -381,6 +381,7 @@ fn kind_names(d: &Ddl) -> Vec<String> {
             crate::index::Change::Put { name, index } => vec![name.clone(), index.table.clone()],
             crate::index::Change::Rename { name, to, .. } => vec![name.clone(), to.clone()],
             crate::index::Change::Drop { names, .. } => names.clone(),
+            crate::index::Change::Rebuild { .. } => vec![], // (REINDEX: its files again, no definition)
         },
         Ddl::Type(c) => match c {
             crate::types::Change::Create { name, .. } | crate::types::Change::Add { name, .. } => vec![name.clone()],
