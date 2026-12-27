@@ -8,7 +8,7 @@ use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::preimage::PreimageResult;
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
-use datafusion::logical_expr::{ColumnarValue, Documentation, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature};
+use datafusion::logical_expr::{ColumnarValue, Documentation, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature};
 use datafusion::prelude::SessionContext;
 use pondra_base::columnar;
 use pondra_base::date_trunc::asked_of;
@@ -19,19 +19,8 @@ const NANOS_PER_DAY: i64 = 86_400_000_000_000;
 /// `date_bin` over DataFusion's, in a session.
 pub fn register(ctx: &SessionContext) {
     let inner = datafusion::functions::datetime::date_bin();
-    let signature = with_micros(inner.signature());
+    let signature = Signature::user_defined(inner.signature().volatility);
     ctx.register_udf(ScalarUDF::new_from_impl(DateBin { inner, signature }));
-}
-
-/// One signature of its own for a time and an origin of microseconds (`coerce_types`), and DataFusion's of `date_bin`, which
-/// cast every origin, a TIMESTAMPTZ's time and any time beside a stride in words to nanoseconds: one before 1677 or after 2262
-/// doesn't fit.
-fn with_micros(signature: &Signature) -> Signature {
-    let all = match signature.type_signature.clone() {
-        TypeSignature::OneOf(all) => all,
-        it => vec![it],
-    };
-    Signature::one_of([TypeSignature::UserDefined].into_iter().chain(all).collect(), signature.volatility)
 }
 
 /// `args` with an origin of microseconds as the nanoseconds DataFusion's `date_bin` takes.
@@ -55,18 +44,19 @@ impl ScalarUDFImpl for DateBin {
     fn name(&self) -> &str { self.inner.name() }
     fn signature(&self) -> &Signature { &self.signature }
     /// A time of microseconds or a day, beside a stride and an origin that may be texts, the origin a day too, are taken in
-    /// microseconds. Any other call is not this signature's: DataFusion's read it.
+    /// microseconds: DataFusion's own signatures cast every origin, a day, a TIMESTAMPTZ's time and any time beside a stride in
+    /// words to nanoseconds, which hold no time before 1677 or after 2262. Any other call is read as DataFusion's `date_bin` reads it.
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
         use DataType::{Date32, Interval, LargeUtf8, Null, Timestamp, Utf8, Utf8View};
         let text = |t: &DataType| matches!(t, Utf8 | Utf8View | LargeUtf8 | Null);
-        let [stride, time, origin @ ..] = types else { return datafusion::common::plan_err!("a stride and a time are asked for") };
-        let to = match time {
-            Timestamp(TimeUnit::Microsecond, _) => time.clone(),
-            Date32 => Timestamp(TimeUnit::Microsecond, None),
-            _ => return datafusion::common::plan_err!("not a time of microseconds"),
+        let to = match types.get(1) {
+            Some(Timestamp(TimeUnit::Microsecond, zone)) => Timestamp(TimeUnit::Microsecond, zone.clone()),
+            Some(Date32) => Timestamp(TimeUnit::Microsecond, None),
+            _ => return crate::duck_lists::coerced(&self.inner, types),
         };
-        if !(text(stride) || matches!(stride, Interval(_))) || origin.len() > 1 || !origin.iter().all(|o| *o == to || *o == Date32 || text(o)) {
-            return datafusion::common::plan_err!("not a stride and an origin of microseconds");
+        let ours = types.len() < 4 && (text(&types[0]) || matches!(types[0], Interval(_))) && types[2..].iter().all(|o| *o == to || *o == Date32 || text(o));
+        if !ours {
+            return crate::duck_lists::coerced(&self.inner, types);
         }
         Ok([Interval(IntervalUnit::MonthDayNano)].into_iter().chain(types[1..].iter().map(|_| to.clone())).collect())
     }
@@ -283,6 +273,17 @@ mod tests {
         for sql in ["SELECT date_bin(INTERVAL '0 seconds', TIMESTAMP '2000-01-01 00:00:00')", "SELECT date_bin(INTERVAL '-1 hour', TIMESTAMP '2000-01-01 00:00:00')", "SELECT date_bin(INTERVAL '-1 month', TIMESTAMP '2000-01-01 00:00:00')", "SELECT date_bin(INTERVAL '0 days', TIMESTAMP '1600-01-01 00:00:00')"] {
             let e = row(sql).await.unwrap_err();
             assert!(e.contains("stride must be greater than zero"), "{sql}: {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_day_and_texts_are_binned_in_any_year() {
+        assert_eq!(
+            row("SELECT date_bin('1 day', DATE '3000-01-01')::TEXT, date_bin('1 day', DATE '1500-01-02', DATE '2000-01-01')::TEXT, date_bin(INTERVAL '1 day', DATE '3000-01-01', '2000-01-01')::TEXT, date_bin('1 month', TIMESTAMP '3000-01-31')::TEXT").await.unwrap(),
+            ok(&["3000-01-01 00:00:00", "1500-01-02 00:00:00", "3000-01-01 00:00:00", "3000-01-01 00:00:00"])
+        );
+        for wrong in ["SELECT date_bin()", "SELECT date_bin(INTERVAL '1 day')", "SELECT date_bin(1, DATE '2024-01-01')", "SELECT date_bin('1 day', DATE '2024-01-01', NULL, NULL)"] {
+            assert!(row(wrong).await.unwrap_err().contains("date_bin"), "{wrong}");
         }
     }
 

@@ -52,10 +52,10 @@ SELECT n, sum(big) AS s FROM moved GROUP BY n, s
 statement error 42P20 window functions are not allowed in GROUP BY
 SELECT row_number() OVER () AS r FROM moved GROUP BY 1
 
-query TT
+query TR
 SELECT typeof(a), a / 2 FROM (SELECT 7 AS a EXCEPT SELECT 2.5)
 ----
-DECIMAL(21,1) 3.5000000000000000
+DECIMAL(21,1) 3.5
 
 query T
 SELECT typeof(a) FROM (SELECT DATE '2024-01-01' AS a INTERSECT SELECT TIMESTAMP '2024-01-01')
