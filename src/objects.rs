@@ -757,13 +757,14 @@ pub(crate) fn task_sql(name: &str, t: &crate::runs::Task) -> String {
 
 /// What the registry's statements ask the leader to do (`Ddl::Object`).
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(tag = "do", rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum Op {
     /// `COMMENT ON <kind> name IS '…' | NULL` (`kind` as written: `table`, `column`, …).
     Comment { kind: String, name: String, text: Option<String>, if_exists: bool },
     /// `CREATE OR ALTER TABLE`: `sql` is the statement as `CREATE TABLE`.
     OrAlterTable { name: String, sql: String },
 }
+pondra_base::kind_inside!(Op, "do");
 
 /// The kind words a statement names (`materialized view`, `column`, …), longest first.
 static KIND_WORDS: LazyLock<String> = LazyLock::new(|| {
