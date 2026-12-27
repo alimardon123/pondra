@@ -27775,8 +27775,8 @@ def uuids():
     INSERT … SELECT, UPDATE, POST /append, the Postgres port, `pondra sql`) refuses what isn't a uuid ('nope', a
     digit short) with 22P02, writing nothing, and takes a canonical value and reads it back. SQL reads the other
     spellings Postgres takes (upper case, braces, no hyphens) as it does: written into a uuid column, the canonical
-    form is kept, and compared with one, `id = 'A0EE…'` finds the row (a key lookup too); so does the Postgres port's
-    COPY, while POST /append, a loading door of Pondra's own, refuses them. CREATE TABLE … AS keeps a uuid column one. Casts normalize upper case and refuse 'nope' (CAST is 22P02, TRY_CAST NULL); uuidv7() is version
+    form is kept, and compared with one, `id = 'A0EE…'` finds the row (a key lookup too); so do the Postgres port's
+    COPY and POST /append. CREATE TABLE … AS keeps a uuid column one. Casts normalize upper case and refuse 'nope' (CAST is 22P02, TRY_CAST NULL); uuidv7() is version
     7, distinct and time-ordered (its first 48 bits are the Unix milliseconds); pg_typeof says 'uuid' over HTTP and
     the Postgres port. The Postgres port sends uuid columns as Postgres's uuid (oid 2950), so psycopg returns
     uuid.UUID (text, binary, RETURNING, DECLARE and named cursors) and takes them as parameters; asyncpg and
@@ -27899,17 +27899,12 @@ def uuids():
                 refused = attempt(b)
                 if not refused or snap() != before:
                     failed[f"{door} {b}"] = refused
-        for spell in SPELLED:  # (a loading door takes the column's own form only)
-            before = snap()
-            b = spell(fresh())
-            if not attempts["POST /append"](b) or snap() != before:
-                failed[f"POST /append {b}"] = False
         info["refusals that failed (door and value: refused)"] = failed
         return not failed
 
     def spelled_as_postgres():
         """Each SQL door writes another spelling as the canonical form, compares it as one, and leaves text alone."""
-        ids = {door: fresh() for door in ("INSERT", "INSERT … SELECT", "Postgres INSERT", "pondra sql INSERT", "UPDATE", "Postgres UPDATE", "pondra sql UPDATE")}
+        ids = {door: fresh() for door in ("INSERT", "INSERT … SELECT", "Postgres INSERT", "pondra sql INSERT", "UPDATE", "Postgres UPDATE", "pondra sql UPDATE", "POST /append")}
         sent = {}
         for i, (door, u) in enumerate(ids.items()):
             s = SPELLED[i % len(SPELLED)](u)
@@ -27922,6 +27917,8 @@ def uuids():
                 sent[door] = pg_write(f"INSERT INTO u (id, name) VALUES ('{s}', '{name}')") is None
             elif door == "pondra sql INSERT":
                 sent[door] = cli_ok(f"INSERT INTO u (id, name) VALUES ('{s}', '{name}')")
+            elif door == "POST /append":
+                sent[door] = err(f'{{"id": "{s}", "name": "{name}"}}\n', "/append/u")[0] == 200
             else:  # an UPDATE: a row of its own first, then its ref set the other way
                 q(f"INSERT INTO u (id, name) VALUES ('{fresh()}', '{name}')")
                 stmt = f"UPDATE u SET ref = '{s}' WHERE name = '{name}'"
@@ -28199,10 +28196,10 @@ def uuids():
         q("CREATE TABLE u (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), name VARCHAR, ref UUID)")
         check("DEFAULT gen_random_uuid() as PRIMARY KEY: two INSERTed rows get two distinct version-4 ids", default_ids)
         check("what isn't a uuid ('nope', a digit short) is refused 22P02 by every write door, and nothing is written: "
-              "INSERT, INSERT … SELECT, UPDATE, POST /append, Postgres, pondra sql; POST /append refuses the other spellings too", refused_everywhere)
+              "INSERT, INSERT … SELECT, UPDATE, POST /append, Postgres, pondra sql", refused_everywhere)
         check("every write door takes a canonical uuid and the rows read back with their ids and refs", accepted_everywhere)
-        check("SQL reads upper case, braces and no hyphens as Postgres does: written canonical by every SQL door (INSERT, "
-              "INSERT … SELECT, UPDATE, Postgres, pondra sql), found by id = 'A0EE…' (HTTP, Postgres) and by id = $1 sent so (HTTP's params; "
+        check("SQL reads upper case, braces and no hyphens as Postgres does: written canonical by every door (INSERT, "
+              "INSERT … SELECT, UPDATE, Postgres, pondra sql, POST /append), found by id = 'A0EE…' (HTTP, Postgres) and by id = $1 sent so (HTTP's params; "
               "'nope' finds no row, as written in), text left alone", spelled_as_postgres)
         check("COPY FROM STDIN reads them as Postgres's does ('nope' refused 22P02); CREATE TABLE … AS SELECT keeps its uuid columns "
               "(psycopg gets uuid.UUID, 'nope' refused, SHOW CREATE says UUID)", copy_and_ctas)
