@@ -271,3 +271,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    in the topic goes with its rows, never without them: a view that comes withheld or with no rows leaves its offsets behind, and a branch's
    REFRESH brings both or refuses. A feed that goes on from another place than its rows' reads records twice or misses some.
    `cargo test --lib a_feed_suspended_keeps_its_place_and_a_clones_waits`; `harness.py server`: "a clone's feed waits, suspended, with its rows".
+686. **A REFRESH of a protected database changes no definition: whoever may apply to it refreshes it, and a table whose definition
+   differs here is refused by name before a row moves; a branch keeps its own publishing through a REFRESH** (`branch::redefined`,
+   `protect::refresh`, `branch::refresh_as`, ADR-215). A REFRESH by a user with APPLY names only the database it runs on, and only a
+   protected one. `cargo test --lib redefined_is_a_definition_that_differs`; `tools/environments_check.py --refresh`: "a column and an
+   enum label refused by name, and no row moved".

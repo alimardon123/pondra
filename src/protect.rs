@@ -123,7 +123,8 @@ pub fn stamp(d: &mut Ddl, asker: &str) {
 /// Where a statement comes in (`write::on_node_listed`): refuses what is outside its asker's fence, stamps a protection change
 /// with who makes it (`by`, its sender) and a task with its fence, and refuses a change to a project's object in a protected
 /// database.
-pub async fn door(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal) -> Result<Stmt> {
+pub async fn door(app: &crate::app::App, mut stmt: Stmt, by: &crate::auth::Principal) -> Result<Stmt> {
+    let lake = &app.lake;
     if let Some(f) = by.scope.fence() {
         outside(lake, &stmt, f).await?;
     }
@@ -134,10 +135,45 @@ pub async fn door(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal) -> R
         });
     }
     for t in touched(&stmt) {
-        check(lake, t).await?;
+        match t {
+            Touch::Refresh(name) => refresh(app, name, by).await?,
+            t => check(lake, t).await?,
+        }
     }
     Ok(stmt)
 }
+
+/// Who may REFRESH a protected database: whoever may apply to it (`protected_right`), so a user with APPLY on it, whoever runs
+/// the nodes, or an open lake. A REFRESH brings rows and no definition (`branch::refresh_body`). A database attached here is
+/// asked the same way, but APPLY on this database is no right over it, and an open lake is none either: only the nodes pass.
+async fn refresh(app: &crate::app::App, name: Option<String>, by: &crate::auth::Principal) -> Result<()> {
+    if applying() {
+        return Ok(());
+    }
+    let lake = &app.lake;
+    let here = ddl::lake_name(lake);
+    let name = name.unwrap_or_else(|| here.clone());
+    let is_here = name == here;
+    let other = if is_here { None } else { attached_as(lake, &name) };
+    let db: &Lake = match (is_here, &other) {
+        (true, _) => lake,
+        (false, Some(o)) => o,
+        (false, None) => return Ok(()), // (not attached here: the statement says so)
+    };
+    if !protected(db).await? {
+        return Ok(());
+    }
+    // (the open lake is asked last, and only here: it stands for this database's own APPLY, not another's)
+    let holds = is_here && by.scope.applies();
+    let allowed = protected_right(holds, by.scope.operator(), false) || (is_here && app.open().await);
+    ensure!(allowed, crate::codes::coded("42501", format!("permission denied: {name} is protected: a REFRESH needs APPLY, run on {name} (GRANT APPLY ON DATABASE {name} TO a user who isn't a superuser), or an admin lifts the protection first (ALTER DATABASE {name} SET (protected = false))")));
+    Ok(())
+}
+
+/// The rule for a protected database's APPLY (`apply::authorize`), APPROVE (`apply::approve`) and REFRESH alike: a user holding the
+/// right, whoever runs the nodes (their tokens, their key, the program that started them), or an open lake. A superuser without the
+/// right is refused: on a protected database its own rights are the ones that count.
+pub(crate) fn protected_right(holds: bool, operator: bool, open: bool) -> bool { holds || operator || open }
 
 // ---------------------------------------------------------------- a project's fence
 
@@ -331,7 +367,7 @@ fn user_places(c: &crate::users::Change) -> Vec<In> {
 }
 
 /// A task keeps the fence it is made with (invariant 643), as its maker's scope has it: never as its request says.
-fn fence_tasks(d: &mut Ddl, fence: Option<&Fence>) {
+pub(crate) fn fence_tasks(d: &mut Ddl, fence: Option<&Fence>) {
     match d {
         Ddl::CreateTask { task, .. } => task.fence = fence.map(Fence::for_a_task),
         Ddl::Unless { then, .. } => fence_tasks(then, fence),
@@ -355,7 +391,8 @@ enum Touch {
     Object(String),                         // a table, view, routine, secret or attachment
     Schema(String),                         // DROP SCHEMA: the schema, and what is in it
     Roles(Vec<String>),                     // a role altered or dropped, or granted to or revoked from
-    Database(Option<String>, &'static str), // a database refreshed or dropped (None: this one)
+    Refresh(Option<String>),                // a database refreshed (None: this one): `door`'s rule, not `check`'s
+    Database(Option<String>, &'static str), // a database dropped or moved (None: this one)
 }
 
 /// The objects a statement changes, by the names `apply` keys them by (`status.rs` reads who changed what).
@@ -435,7 +472,7 @@ fn ddl_touches(d: &Ddl) -> Vec<Touch> {
         Ddl::Object(crate::objects::Op::Comment { .. }) | Ddl::About(_) | Ddl::Question(_) => vec![], // (a comment, what a column means, or a question it answers, changes no object's definition)
         Ddl::Uses { .. } => vec![], // (a workspace file's save: its uses are its text, no object's definition)
         Ddl::DropSchema { name, .. } => vec![Touch::Schema(name.clone())],
-        Ddl::Refresh { database, .. } => vec![Touch::Database(database.clone(), "refreshed")],
+        Ddl::Refresh { database, .. } => vec![Touch::Refresh(database.clone())],
         Ddl::SetLocation { database, .. } => vec![Touch::Database(Some(database.clone()), "moved")],
         Ddl::DropDatabase { name, .. } => vec![Touch::Database(Some(name.clone()), "dropped")],
         Ddl::Users(c) => users(c),
@@ -452,7 +489,7 @@ fn ddl_touches(d: &Ddl) -> Vec<Touch> {
 pub(crate) fn objects_named(d: &Ddl) -> Vec<String> {
     ddl_touches(d).into_iter().filter_map(|t| match t {
         Touch::Object(n) | Touch::Schema(n) => Some(n),
-        Touch::Roles(_) | Touch::Database(..) => None,
+        Touch::Roles(_) | Touch::Refresh(_) | Touch::Database(..) => None,
     }).collect()
 }
 
@@ -476,6 +513,7 @@ async fn check(lake: &Lake, t: Touch) -> Result<()> {
         Touch::Object(name) => check_object(lake, &name).await,
         Touch::Schema(name) => check_schema(lake, &name).await,
         Touch::Roles(roles) => check_roles(lake, &roles).await,
+        Touch::Refresh(name) => check_database(lake, name, "refreshed").await,
         Touch::Database(name, what) => check_database(lake, name, what).await,
     }
 }
@@ -521,7 +559,8 @@ async fn check_roles(lake: &Lake, roles: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// A protected database isn't refreshed or dropped. `name` None is this database.
+/// A protected database isn't dropped or moved, and `check_ddl` (the raw door: CASCADE's steps too) refuses a REFRESH of one as
+/// well; `door` lets a REFRESH through to whoever may apply (`refresh`). `name` None is this database.
 async fn check_database(lake: &Lake, name: Option<String>, what: &str) -> Result<()> {
     let here = ddl::lake_name(lake);
     let name = name.unwrap_or_else(|| here.clone());
@@ -571,6 +610,16 @@ fn refuse(owned: Option<(String, String)>, db: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rule for a protected database's APPLY, APPROVE and REFRESH: a superuser without the right is refused; whoever runs the
+    /// nodes, and an open lake, pass.
+    #[test]
+    fn a_protected_right_is_held_or_run_by_the_nodes_or_open() {
+        assert!(!protected_right(false, false, false), "a superuser without the grant is refused");
+        assert!(protected_right(true, false, false), "a user holding the right passes");
+        assert!(protected_right(false, true, false), "whoever runs the nodes passes");
+        assert!(protected_right(false, false, true), "an open lake passes");
+    }
 
     async fn lake() -> std::sync::Arc<Lake> { Lake::open(&format!("memory://protect-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap() }
 
@@ -733,34 +782,5 @@ mod tests {
         // A role of the project's whose name a user has is an admin's to drop.
         lake.cat.commit(vec![(crate::users::user_key("bi"), json(&crate::users::User { login: true, ..Default::default() }))], &[]).await.unwrap();
         assert!(said("DROP ROLE bi".to_string()).await.is_err());
-    }
-
-    /// The door: nothing changes without a fence, and a protection (which lets a swap and a comment through) doesn't stand in for one.
-    #[tokio::test]
-    async fn the_door_asks_the_fence_of_who_sends() {
-        let lake = lake().await;
-        let stmt = |sql: &str| crate::write::parse(sql).unwrap();
-        let admin = crate::auth::Principal::of(crate::auth::Role::Admin);
-        let fence = Fence { project: "sales".into(), schemas: vec!["sales".into()], own: BTreeSet::from(["role r".to_string()]) };
-        let fenced = crate::auth::Principal { scope: admin.scope.clone().fenced(fence.clone()), ..admin.clone() };
-        set(&lake, &ddl::lake_name(&lake), true, "ann").await.unwrap();
-        for sql in ["ALTER TABLE finance.t SWAP WITH finance.u", "COMMENT ON TABLE finance.t IS 'x'", "UPDATE finance.t SET a = 1"] {
-            assert!(door(&lake, stmt(sql), &admin).await.is_ok(), "{sql}");
-            assert!(door(&lake, stmt(sql), &fenced).await.is_err(), "{sql}");
-        }
-        // (a task takes its maker's fence, whatever its request says, and never `own`)
-        for sql in ["CREATE TASK sales.k SCHEDULE '1 hour' AS SELECT 1", "CREATE TASK IF NOT EXISTS sales.k SCHEDULE '1 hour' AS SELECT 1"] {
-            for (who, want) in [(&fenced, Some(fence.for_a_task())), (&admin, None)] {
-                let Stmt::Ddl(mut ds) = stmt(sql) else { panic!("{sql}") };
-                fence_tasks(&mut ds[0], Some(&Fence { project: "forged".into(), ..Default::default() }));
-                let Stmt::Ddl(ds) = door(&lake, Stmt::Ddl(ds), who).await.unwrap() else { panic!("{sql}") };
-                let made = match &ds[0] {
-                    Ddl::Unless { then, .. } => then,
-                    d => d,
-                };
-                let Ddl::CreateTask { task, .. } = made else { panic!("{sql}: no task") };
-                assert_eq!(task.fence, want, "{sql}");
-            }
-        }
     }
 }

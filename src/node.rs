@@ -1115,6 +1115,72 @@ mod tests {
     /// sweep would read every table inside a statement's count). The returned mark is aborted by the caller.
     async fn lake_app() -> (crate::app::App, tokio::task::JoinHandle<()>) { lake_app_on(super::native(true)).await } // (a guest's node: `node::start_app` starts no loops)
 
+    /// The door (ADR-163, invariant 643, E5): nothing changes without a fence, and a protection (which lets a swap and a comment
+    /// through) doesn't stand in for one. A protected database's REFRESH is let through to whoever may apply to it, and no other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_door_asks_the_fence_of_who_sends() {
+        let (app, _marks) = lake_app().await;
+        let lake = app.lake.clone();
+        let stmt = |sql: &str| crate::write::parse(sql).unwrap();
+        let admin = crate::auth::Principal::of(crate::auth::Role::Admin);
+        let fence = crate::protect::Fence { project: "sales".into(), schemas: vec!["sales".into()], own: std::collections::BTreeSet::from(["role r".to_string()]) };
+        let fenced = crate::auth::Principal { scope: admin.scope.clone().fenced(fence.clone()), ..admin.clone() };
+        crate::protect::set(&lake, &crate::ddl::lake_name(&lake), true, "ann").await.unwrap();
+        for sql in ["ALTER TABLE finance.t SWAP WITH finance.u", "COMMENT ON TABLE finance.t IS 'x'", "UPDATE finance.t SET a = 1"] {
+            assert!(crate::protect::door(&app, stmt(sql), &admin).await.is_ok(), "{sql}");
+            assert!(crate::protect::door(&app, stmt(sql), &fenced).await.is_err(), "{sql}");
+        }
+        // (a task takes its maker's fence, whatever its request says, and never `own`)
+        for sql in ["CREATE TASK sales.k SCHEDULE '1 hour' AS SELECT 1", "CREATE TASK IF NOT EXISTS sales.k SCHEDULE '1 hour' AS SELECT 1"] {
+            for (who, want) in [(&fenced, Some(fence.for_a_task())), (&admin, None)] {
+                let crate::write::Stmt::Ddl(mut ds) = stmt(sql) else { panic!("{sql}") };
+                crate::protect::fence_tasks(&mut ds[0], Some(&crate::protect::Fence { project: "forged".into(), ..Default::default() }));
+                let crate::write::Stmt::Ddl(ds) = crate::protect::door(&app, crate::write::Stmt::Ddl(ds), who).await.unwrap() else { panic!("{sql}") };
+                let made = match &ds[0] {
+                    crate::ddl::Ddl::Unless { then, .. } => then,
+                    d => d,
+                };
+                let crate::ddl::Ddl::CreateTask { task, .. } = made else { panic!("{sql}: no task") };
+                assert_eq!(task.fence, want, "{sql}");
+            }
+        }
+    }
+
+    /// A REFRESH of a protected database (E5): whoever may apply to it. A user with APPLY on it passes; a superuser, and a user
+    /// with SELECT alone, are refused by words that name APPLY; whoever runs the nodes passes; a name that isn't attached here is
+    /// the statement's to refuse, and an unprotected database is nobody's to refuse here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refresh_of_a_protected_database_is_let_to_whoever_may_apply() {
+        use crate::users::{Access, Grant, On};
+        let (app, _marks) = lake_app().await;
+        let lake = app.lake.clone();
+        let here = crate::ddl::lake_name(&lake);
+        let refresh = |database: Option<&str>| crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Refresh { database: database.map(str::to_string), tables: vec![], pinned: None, reads: None }]);
+        let user = |grants: Vec<Grant>| crate::auth::Principal { name: "ann".into(), scope: crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(grants))), ..crate::auth::Principal::of(crate::auth::Role::Read) };
+        let apply = Grant { privilege: crate::rights::Privilege::Apply, on: On::Lake, columns: vec![], rows: None };
+        let select = Grant { privilege: crate::rights::Privilege::Select, on: On::Table("t".into()), columns: vec![], rows: None };
+        let (ann, reader) = (user(vec![apply]), user(vec![select]));
+        // (unprotected: nobody's REFRESH is protect's to refuse)
+        assert!(crate::protect::door(&app, refresh(None), &crate::auth::Principal::of(crate::auth::Role::Admin)).await.is_ok());
+        // (a user is made first: a lake with none is open, and an open lake lets anyone through, which is not what this tests)
+        let token = crate::auth::Principal::token(crate::auth::Role::Admin).at("pg", None);
+        let Some(make) = crate::write::parse("CREATE USER root PASSWORD 'long enough' SUPERUSER") else { panic!("no statement") };
+        crate::write::on_node_as(&app, make, None, false, &token).await.unwrap();
+        crate::protect::set(&lake, &here, true, "ann").await.unwrap();
+        assert!(crate::protect::door(&app, refresh(None), &ann).await.is_ok(), "APPLY refreshes a protected database");
+        assert!(crate::protect::door(&app, refresh(Some(&here)), &ann).await.is_ok(), "named, it is this database");
+        assert!(crate::protect::door(&app, refresh(None), &token).await.is_ok(), "whoever runs the nodes");
+        let root = crate::auth::Principal { name: "root".into(), ..crate::auth::Principal::of(crate::auth::Role::Admin) };
+        for who in [root, reader] {
+            let told = crate::protect::door(&app, refresh(None), &who).await.err().expect("refused");
+            assert_eq!(crate::codes::of(&told), "42501");
+            assert!(told.to_string().contains("needs APPLY"), "{told}");
+        }
+        // (a database not attached here is no one's to protect at this door: the statement says so, and `branch::user_door` refuses
+        // a REFRESH of another database by name)
+        assert!(crate::protect::door(&app, refresh(Some("other")), &ann).await.is_ok());
+    }
+
     /// The first user to sign in at an open node is a superuser, whatever else its statement does: one that puts it in a role as it makes it too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_first_user_to_sign_in_is_a_superuser_in_a_role_too() {

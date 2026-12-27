@@ -724,8 +724,8 @@ async fn places(lake: &Lake, d: &Ddl, scope: &crate::rights::Scope) -> Result<()
     crate::ext::not_lent(lake, dir, covered).await
 }
 
-/// A user who isn't a superuser: its grants decide a branch or a drop (`rights::may_write` lets nothing
-/// else of its through).
+/// A user who isn't a superuser: its grants decide a branch, a drop or a REFRESH (`rights::may_write` lets nothing else of its
+/// through: a REFRESH only by APPLY, and `refresh_as` says which).
 async fn user_door(lake: &Lake, d: &mut Ddl, asker: &crate::auth::Principal) -> Result<()> {
     if let Ddl::CreateDatabase { clone: Some(of), dir, .. } = d {
         // (a branch's files go beside its base's, on its base's server: a folder or a URL named here would be opened with this node's own credentials)
@@ -735,7 +735,22 @@ async fn user_door(lake: &Lake, d: &mut Ddl, asker: &crate::auth::Principal) -> 
     if let Ddl::DropDatabase { name, if_exists, .. } = d {
         return drop_as(lake, name.as_str(), *if_exists, &asker.name).await;
     }
+    if let Ddl::Refresh { database, .. } = d {
+        return refresh_as(lake, database.as_deref()).await;
+    }
     may(lake, d, &asker.scope).await
+}
+
+/// A REFRESH by a user with APPLY (E5): of this database alone, and only one that is protected. Whoever may apply to a protected
+/// database may refresh it, and a REFRESH brings rows and no definition (`refresh_body`). A full clone copies its base's grants, so
+/// a developer's branch holds prod's CI user's APPLY too: that user must not throw the developer's rows away there.
+async fn refresh_as(lake: &Lake, database: Option<&str>) -> Result<()> {
+    let here = crate::ddl::lake_name(lake);
+    if let Some(db) = database.filter(|d| *d != here) {
+        bail!(crate::codes::coded("42501", format!("permission denied: {db} is refreshed on {db} itself, by whoever may apply there")));
+    }
+    ensure!(crate::protect::protected(lake).await?, crate::codes::coded("42501", format!("permission denied: {here} isn't protected, so its owner or an admin refreshes it")));
+    Ok(())
 }
 
 /// A branch of a database, made by a user with CLONE: on this database, as its grants let it (every
@@ -1336,7 +1351,8 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
 /// keyed file's `ord` is greater: invariant 5). A view of them that b defines otherwise than its
 /// base, or one keeping state of its own (a window, sessions, a stream join), is refused by name. What b's maker may not read
 /// whole in the base now is refused where it is named, else left as b has it, and a view of the rest comes with no rows
-/// (ADR-162). `ask`: what `Ddl::Refresh` says. `asker`: who asks.
+/// (ADR-162). A protected database is refreshed by whoever may apply to it, and brings rows and no definition (E5, `redefined`);
+/// a branch keeps its own publishing. `ask`: what `Ddl::Refresh` says. `asker`: who asks.
 /// (Boxed where it is made: one copy of its body in the program, not one in each codegen unit that awaits it, step 16.)
 pub fn refresh<'a>(lake: &'a Lake, seq: &'a crate::log::Sequencer, lock: &'a crate::lake_lock::LakeLock, ask: (Option<String>, Vec<String>, Option<u64>, Option<Reads>), asker: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> {
     Box::pin(refresh_body(lake, seq, lock, ask, asker))
@@ -1362,6 +1378,20 @@ fn loosened(name: &str, meta: &mut TableMeta, taken: impl Fn(&str) -> bool, empt
         said.push(format!("{name}'s constraint {} is NOT ENFORCED in the branch, which {why}", c.name));
     }
     said
+}
+
+/// Whether a REFRESH would change `name`'s definition here, in a protected database (E5): true where the table isn't here, or where
+/// `replace::definition` differs (its CREATE TABLE and properties; `publish` is this branch's, already kept), or where an enum column's
+/// labels differ (`table_sql` prints a type's name alone, and each table keeps its own copy of the labels). A name with a `$` is
+/// Pondra's own, which follows its table, so it is never refused. A materialized view's table is one of these (its key facts are in
+/// its entry). Invariant 686: a REFRESH of a protected database changes no definition.
+pub(crate) fn redefined(name: &str, own: Option<&TableMeta>, theirs: &TableMeta) -> bool {
+    if name.contains('$') {
+        return false;
+    }
+    let Some(own) = own else { return true };
+    let labels = |m: &TableMeta| -> Vec<Vec<String>> { m.logical_ref().star_cols().filter_map(|c| c.labels.as_ref().map(|e| e.labels.clone())).collect() };
+    crate::replace::definition(name, own) != crate::replace::definition(name, theirs) || labels(own) != labels(theirs)
 }
 
 /// `refresh`'s body, as its box polls it.
@@ -1451,7 +1481,7 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
     let views: Vec<&String> = set.iter().filter(|n| theirs.contains_key(*n) || ours.contains_key(*n)).collect();
     for v in &views {
         let Some(t) = theirs.get(*v) else { bail!(crate::codes::coded("55000", format!("{v} follows what REFRESH brings, and {} has no such view: drop it, REFRESH, then make it again", me.base))) };
-        ensure!(ours.get(*v).is_none_or(|o| serde_json::to_value(o).ok() == serde_json::to_value(t).ok()), crate::codes::coded("55000", format!("{v} is defined here otherwise than in {}: drop it, REFRESH, then make it again", me.base)));
+        ensure!(ours.get(*v).is_none_or(|o| crate::objects::materialized_sql(v, o, None) == crate::objects::materialized_sql(v, t, None)), crate::codes::coded("55000", format!("{v} is defined here otherwise than in {}: drop it, REFRESH, then make it again", me.base)));
         ensure!(t.emit.is_none() && t.sessions.is_none() && t.join.is_none(), crate::codes::coded("55000", format!("{v} keeps state of its own (a window, sessions or a stream join): drop it, REFRESH, then make it again")));
     }
     // (a topic's view: its rows and its place in the topic are of the topic and query it had there)
@@ -1499,12 +1529,39 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
     }
     let _guard = lock.lock().await;
     let _gate = crate::locks::close(lake, &all.iter().cloned().chain(all.iter().filter_map(hiding)).collect::<Vec<_>>()).await?; // (the tables it brings: no autocommitted write lands in them meanwhile, ADR-067 §7)
-    // (its rows would change whole, and nothing looks at the rows that name them, or that they name)
-    for (t, theirs) in &metas {
+    // (its rows would change whole, and nothing looks at the rows that name them, or that they name). A branch keeps its own
+    // publishing, which `listed` cleared with the base's: each table's copy is the base's, its publishing is this branch's own.
+    // A published keyed table keeps no past, as `SET (publish = …)` makes it (write.rs): its merges would let versions go unkept.
+    let protected = crate::protect::protected(lake).await?; // (read under the lock: a protection set meanwhile counts)
+    let mut differ = vec![];
+    for (t, theirs) in metas.iter_mut() {
         let here = lake.cat.get::<TableMeta>(&table_key(t)).await?;
-        for m in here.iter().chain([theirs]) {
+        if let Some(old) = &here {
+            theirs.publish = old.publish.clone();
+            if !theirs.publish.is_empty() && crate::tier::upsert(theirs) {
+                theirs.past_from = None;
+            }
+        }
+        for m in here.iter().chain([&*theirs]) {
             crate::links::in_no_key(lake, t, m, "refreshed").await?;
         }
+        if protected && redefined(t, here.as_ref(), theirs) {
+            differ.push(t.clone());
+        }
+    }
+    // (a protected database takes rows and no definition: a table whose definition differs here is refused by name, before any row
+    // moves. A refusal here leaves the files the folds wrote to the sweep of orphans, as any refusal after them does. A table's
+    // comments and tags (`about`) come with its rows, so they are not checked.)
+    if !differ.is_empty() {
+        differ.sort();
+        let is = if differ.len() == 1 { "is" } else { "are" };
+        bail!(crate::codes::coded("55000", format!("{} {is} defined here otherwise than in {from}, and {} is protected, so a REFRESH brings rows and no definition: apply the same project to both, then REFRESH, or name the other tables (REFRESH t, …)", differ.join(", "), crate::ddl::lake_name(lake))));
+    }
+    // (a view an apply changed since `ours` read it is not the one this REFRESH was made against: REFRESH again. A plain view has no
+    // record, so it is none of these, and a REFRESH leaves it)
+    for v in &views {
+        let now: Option<View> = lake.cat.get(&crate::views::view_key(v)).await?;
+        ensure!(serde_json::to_value(&now)? == serde_json::to_value(ours.get(*v))?, crate::codes::coded("40001", format!("an apply changed {v} meanwhile: REFRESH again")));
     }
     // This lake's counters past the base's, then a number of its own: every table here starts
     // after it (invariant 50), and its own rows of these tables before it are left behind.
@@ -1789,5 +1846,25 @@ mod share_tests {
         assert!(!mark("o/shop", r#"{"kind":"postgres","url":"u","connection":"crm"}"#, true).1, "an attachment over a connection waits with the connection");
         assert!(!mark("a/lake", r#"{"dir":"/x","read_only":false}"#, false).1, "an agent's branch keeps today's copies");
         assert!(!mark("s/orders", r#"{"sql":"x"}"#, true).1, "a kind that isn't outside is not marked");
+    }
+
+    /// `redefined` (E5): a protected database's REFRESH changes no definition, so a table is refused where its definition differs
+    /// here (a column more, an enum's label more, a table that isn't here). Equal tables pass, and Pondra's own `$` tables with them.
+    #[test]
+    fn redefined_is_a_definition_that_differs() {
+        let plain = TableMeta::with_columns(vec![("a".into(), "Int64".into())]);
+        assert!(!redefined("t", Some(&plain), &plain.clone()), "equal tables");
+        let more = TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Int64".into())]);
+        assert!(redefined("t", Some(&plain), &more), "a column more");
+        let enum_of = |labels: &[&str]| {
+            let mut m = TableMeta::default();
+            m.add_column("m", "Utf8", None, Some(crate::types::Enum { of: None, labels: labels.iter().map(|l| l.to_string()).collect() }));
+            m
+        };
+        let (mood, mood_more) = (enum_of(&["sad", "ok"]), enum_of(&["sad", "ok", "glad"]));
+        assert!(!redefined("t", Some(&mood), &mood.clone()), "the same labels");
+        assert!(redefined("t", Some(&mood), &mood_more), "an enum label more");
+        assert!(redefined("t", None, &plain), "a table not here");
+        assert!(!redefined("t$deleted", None, &plain), "Pondra's own follows its table");
     }
 }

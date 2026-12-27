@@ -4177,7 +4177,7 @@ fn on_node_listed<'a>(app: &'a crate::app::App, stmt: Stmt, job: Option<String>,
                 }
             }
         }
-        let stmt = crate::protect::door(&app.lake, stmt, by).await?; // (a project's objects in a protected database: an apply's only; a project's fence)
+        let stmt = crate::protect::door(app, stmt, by).await?; // (a project's objects in a protected database: an apply's only, and a REFRESH by whoever may apply; a project's fence)
         if let Some(out) = crate::temp::statement(app, &stmt, files, by).await? {
             return Ok(out); // (the session's own tables and views: on this node, in memory; a temporary table has no identity column)
         }

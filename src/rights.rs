@@ -442,9 +442,23 @@ pub fn may_write(who: &Principal, stmt: &Stmt) -> anyhow::Result<()> {
         outside_branch(&who.name, &who.scope, first, Object::Lake)?;
         return Ok(());
     }
+    // (APPLY is enough to REFRESH a database, as CLONE is to branch one: `branch::user_door` and `protect::door` say which one. A
+    // user who isn't a superuser needs no more than that, and a REFRESH of a database it may not apply to is refused there)
+    let refresh = matches!(stmt, Stmt::Ddl(ds) if ds.len() == 1 && matches!(ds[0], crate::ddl::Ddl::Refresh { .. }));
+    if !who.scope.whole() && refresh && who.scope.applies() {
+        reads_only(&who.name, &who.scope, first)?;
+        outside_branch(&who.name, &who.scope, first, Object::Lake)?;
+        return Ok(());
+    }
     let object = if table.is_empty() { Object::Lake } else { Object::Table(&table) };
     for action in actions {
-        may_in(&who.name, who.role, &who.scope, action, object, Via::Sql)?;
+        // (a REFRESH that a user without APPLY may not make says what it lacks; a branch's owner, who may define here, passes as before)
+        if let Err(r) = may_in(&who.name, who.role, &who.scope, action, object, Via::Sql) {
+            if refresh && !who.scope.whole() {
+                return Err(Refusal::new(format!("permission denied: a REFRESH needs APPLY on the database (GRANT APPLY ON DATABASE … TO {})", who.name)).into());
+            }
+            return Err(r.into());
+        }
     }
     Ok(())
 }
@@ -991,6 +1005,24 @@ mod tests {
     }
 
     fn said(r: Result<(), Refusal>) -> String { r.err().map(|r| r.text).unwrap_or_else(|| "ok".into()) }
+
+    /// A user with APPLY on a database may REFRESH it, and nothing else that defines it: DROP TABLE is still refused (E5).
+    #[test]
+    fn apply_lets_a_user_refresh_and_nothing_more() {
+        let apply = Grant { privilege: Privilege::Apply, on: On::Lake, columns: vec![], rows: None };
+        let ann = Principal { name: "ann".into(), scope: Scope::granted(Arc::new(Access::granted(vec![apply]))), ..Principal::of(Role::Read) };
+        let refresh = Stmt::Ddl(vec![crate::ddl::Ddl::Refresh { database: None, tables: vec![], pinned: None, reads: None }]);
+        assert!(may_write(&ann, &refresh).is_ok(), "APPLY refreshes");
+        let drop = Stmt::Ddl(vec![crate::ddl::Ddl::DropTable { name: "t".into(), if_exists: false, purge: false, made_by: None }]);
+        assert!(may_write(&ann, &drop).is_err(), "APPLY doesn't drop a table");
+        let mut reader = Access::granted(vec![Grant { privilege: Privilege::Apply, on: On::Lake, columns: vec![], rows: None }]);
+        reader.limits.read_only = Some(true);
+        let read_only = Principal { scope: Scope::granted(Arc::new(reader)), ..ann.clone() };
+        assert!(may_write(&read_only, &refresh).is_err(), "READ ONLY is refused, APPLY or not");
+        let select = Principal { name: "ann".into(), scope: Scope::granted(Arc::new(Access::granted(vec![Grant { privilege: Privilege::Select, on: On::Table("t".into()), columns: vec![], rows: None }]))), ..Principal::of(Role::Read) };
+        let told = format!("{:#}", may_write(&select, &refresh).expect_err("SELECT alone doesn't refresh"));
+        assert!(told.contains("APPLY"), "{told}");
+    }
 
     /// A project's fence stays on whatever is made of its scope, and a row door writes no table outside it (ADR-163).
     #[test]

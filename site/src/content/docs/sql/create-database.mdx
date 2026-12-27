@@ -309,6 +309,11 @@ A table whose rows the maker may not read whole in the base comes with no rows. 
 Copies the tables the base has changed into the branch, in one commit. Name the tables, or leave the
 list out to bring every table up to date. A materialized view that reads one of the tables is refreshed too.
 
+On a protected database, whoever may apply to it may refresh it: a user with `APPLY` on that database, or the node's
+own. A superuser without `APPLY` is refused. A refresh brings rows and no definition. A table whose definition differs
+there (a column, an enum label) is refused by name, before any row moves: apply the project to both, then refresh, or
+name the other tables. A branch keeps its own publishing through a refresh.
+
 **When to use it:** the lake got new rows, and the branch should see them too.
 
 A branch is made from the lake, then the lake changes, then the branch is refreshed. These statements

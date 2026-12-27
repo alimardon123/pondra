@@ -897,6 +897,115 @@ def protect_check(bin, work, port, root):
         prod.stop()
 
 
+def refresh_check(bin, work, port, root):
+    """A REFRESH of a protected database (E5): whoever may apply to it may refresh it, and a REFRESH brings rows and no definition.
+    `rbase` (a keyed table, a plain table with an enum, a ledger, a materialized view) and `rtest`, a CLONE of it made before the
+    project: one project applied to both (each side's apply makes the view; `sales.keyed` is published as delta), `rtest` protected."""
+    base = Node(bin, root + "/rbase", port + 30, work, token=False).start()
+    basic = {u: "Basic " + base64.b64encode(f"{u}:{u}-password-1".encode()).decode() for u in ["root", "ci", "viewer", "ro"]}
+
+    def as_(node_port, user, sql):
+        return raw(node_port, "POST", "/sql", sql, {"Authorization": basic[user]})
+
+    def denied(node_port, user, sql):
+        """What a statement is refused with, as `user` ('' when it runs)."""
+        status, text = as_(node_port, user, sql)
+        return "" if status == 200 else text
+
+    def rows_as(node_port, user, sql):
+        status, text = as_(node_port, user, sql)
+        if status != 200:
+            raise Failed(f"as {user}, {sql}: {status} {text[:800]}")
+        return [tuple(r.values()) for r in json.loads(text)]
+
+    def post(node_port, user, path, body):
+        return raw(node_port, "POST", path, json.dumps(body), {"Authorization": basic[user], "Content-Type": "application/json"})
+
+    project = {"pondra.toml": '[project]\nname = "refresh"\n\n[env.base]\n\n[env.test]\nprotected = true\n',
+               "objects/schemas.sql": "CREATE SCHEMA sales;\n",
+               "objects/sales/keyed.sql": "CREATE TABLE sales.keyed (id BIGINT PRIMARY KEY, amount DOUBLE) WITH (publish = 'delta');\n",
+               "objects/sales/ledger.sql": "CREATE TABLE sales.ledger (id BIGINT, amount DOUBLE);\n",
+               "objects/sales/mood.sql": "CREATE TYPE sales.mood AS ENUM ('sad', 'ok');\n",
+               "objects/sales/plain.sql": "CREATE TABLE sales.plain (id BIGINT, note VARCHAR, mood sales.mood);\n",
+               "objects/sales/big.sql": "CREATE MATERIALIZED VIEW sales.big AS SELECT id, amount FROM sales.keyed WHERE amount >= 0;\n",
+               "objects/access.sql": "CREATE ROLE analyst;\nGRANT SELECT ON TABLE sales.keyed TO analyst;\n"}
+    checks = {}
+    test = None
+    try:
+        base.q("CREATE USER root PASSWORD 'root-password-1' SUPERUSER")
+        base.q("CREATE USER ci PASSWORD 'ci-password-1'")
+        base.q("CREATE USER viewer PASSWORD 'viewer-password-1'")
+        base.q("CREATE USER ro PASSWORD 'ro-password-1'")
+        base.q("GRANT APPLY ON DATABASE rbase TO ci")
+        base.q("CREATE DATABASE rtest CLONE rbase")  # (made before the project: each side's apply makes the view)
+        test = Node(bin, root + "/rtest", port + 31, work, token=False).start()
+        test_port = port + 31
+        status, text = post(port + 30, "ci", "/apply", {"files": project, "env": "base"})
+        if status != 200:
+            raise Failed(f"ci's apply of the project to rbase: {status} {text[:800]}")
+        status, text = post(test_port, "ci", "/apply", {"files": project, "env": "test"})
+        if status != 200:
+            raise Failed(f"ci's apply of the project to rtest: {status} {text[:800]}")
+        test.q("GRANT analyst TO viewer")
+        test.q("GRANT APPLY ON DATABASE rtest TO ro")
+        test.q("ALTER ROLE ro READ ONLY")
+        base.q("INSERT INTO sales.keyed VALUES (1, 10.0), (2, 20.0), (3, 30.0)")
+        base.q("INSERT INTO sales.plain VALUES (1, 'a', 'ok')")
+        base.q("INSERT INTO sales.ledger VALUES (1, 5.0)")
+        protected = lambda: rows_as(test_port, "root", "SELECT protected FROM pondra.databases WHERE name = 'rtest'")
+        checks["the project's apply protects rtest, as its env says, and rbase stays unprotected"] = protected() == [(True,)] and rows_as(port + 30, "root", "SELECT protected FROM pondra.databases WHERE name = 'rbase'") == [(False,)]
+
+        refused = {u: denied(test_port, u, "ALTER DATABASE rtest REFRESH") for u in ["root", "viewer", "ro"]}
+        worded = "APPLY" in refused["root"] and "APPLY" in refused["viewer"] and "READ ONLY" in refused["ro"]
+        checks["a REFRESH of a protected database is refused to a superuser, a SELECT-only user and a READ ONLY user with APPLY, by words that name what they lack"] = \
+            True if worded else f"refused: {refused}"
+
+        shown = lambda node_port: [as_(node_port, "root", s)[1] for s in ["SHOW CREATE TABLE sales.keyed", "SHOW CREATE TABLE sales.plain", "SHOW CREATE TABLE sales.ledger", "SHOW CREATE MATERIALIZED VIEW sales.big"]]
+        grants = lambda: sorted(rows_as(test_port, "root", "SELECT * FROM pondra.grants"), key=str)
+        before_shown, before_grants = shown(test_port), grants()
+
+        status, text = as_(test_port, "ci", "ALTER DATABASE rtest REFRESH")
+        if status != 200:
+            raise Failed(f"ci's REFRESH of rtest: {status} {text[:800]}")
+        base_rows = rows_as(port + 30, "root", "SELECT id, amount FROM sales.keyed ORDER BY id")
+        numbered = "SELECT id, _row_id, _version FROM sales.plain ORDER BY id"
+        checks["…each row with the id and the version it has in the base"] = rows_as(test_port, "root", numbered) == rows_as(port + 30, "root", numbered) != []
+        checks["ci's REFRESH brings the base's rows, some still in its log, and ci still can't read them"] = \
+            rows_as(test_port, "root", "SELECT id, amount FROM sales.keyed ORDER BY id") == base_rows == [(1, 10.0), (2, 20.0), (3, 30.0)] and \
+            denied(test_port, "ci", "SELECT count(*) FROM sales.keyed") != ""
+        checks["a REFRESH changes no definition: SHOW CREATE of every table and view, the grants and the protection are as they were"] = \
+            shown(test_port) == before_shown and grants() == before_grants and protected() == [(True,)]
+        checks["a branch keeps its own publishing: sales.keyed is still published as delta after the REFRESH"] = "delta" in shown(test_port)[0]
+        plan = post(test_port, "ci", "/plan", {"files": project, "env": "test"})
+        steps = json.loads(plan[1]).get("steps", []) if plan[0] == 200 else None
+        checks["a plan of the project then shows nothing to change"] = steps is not None and all(st.get("change") == "keep" for st in steps)
+
+        # The base takes a column and an enum label: a REFRESH of all names those tables alone, and brings no row; another table comes.
+        base.q("ALTER TABLE sales.keyed ADD COLUMN extra INT")
+        base.q("ALTER TYPE sales.mood ADD VALUE 'glad'")
+        status, text = as_(test_port, "ci", "ALTER DATABASE rtest REFRESH")
+        counted = rows_as(test_port, "root", "SELECT count(*) AS n FROM sales.keyed")
+        checks["a REFRESH of all that differs in a definition is refused by name, and no row moves"] = \
+            status != 200 and "sales.keyed, sales.plain are defined here otherwise than in rbase" in text and counted == [(3,)]
+        checks["a REFRESH of another table works while those differ"] = as_(test_port, "ci", "ALTER DATABASE rtest REFRESH sales.ledger")[0] == 200
+
+        checks["DROP DATABASE and SET LOCATION of rtest are refused to ci, and a REFRESH asked from the base's node is refused"] = \
+            denied(test_port, "ci", "DROP DATABASE rtest") != "" and denied(test_port, "ci", "ALTER DATABASE rtest SET LOCATION '" + root + "/elsewhere'") != "" and \
+            denied(port + 30, "ci", "ALTER DATABASE rtest REFRESH") != ""
+
+        base.q("CREATE DATABASE rdev CLONE rbase")  # (not protected: its owner or an admin refreshes it, whoever has APPLY)
+        dev = Node(bin, root + "/rdev", port + 32, work, token=False).start()
+        try:
+            checks["ci on a branch that isn't protected is refused a REFRESH: its owner or an admin refreshes it"] = "isn't protected" in denied(port + 32, "ci", "ALTER DATABASE rdev REFRESH")
+        finally:
+            dev.stop()
+        return checks
+    finally:
+        base.stop()
+        if test:
+            test.stop()
+
+
 class Folder:
     """A `pondra serve --lakes` server on `port`: a folder of lakes, each a database, answering to its own admin
     token and reaching its bucket with its own settings (`env`). Stopped with the other nodes when the check ends."""
@@ -1510,14 +1619,15 @@ def main():
     ap.add_argument("--port", type=int, default=9780)
     ap.add_argument("--s3", action="store_true", help="the lakes on s3://$PONDRA_BUCKET")
     ap.add_argument("--across", action="store_true", help="branches across servers (ADR-058), alone: moto and two gates, no other check")
+    ap.add_argument("--refresh", action="store_true", help="a protected database's REFRESH (E5), alone: no other check")
     a = ap.parse_args()
     work = a.work or tempfile.mkdtemp(prefix="pondra-environments-")
     os.makedirs(work, exist_ok=True)
     root = f"s3://{os.environ['PONDRA_BUCKET']}/environments-{os.getpid()}-{int(time.time())}" if a.s3 else work
     new = os.path.abspath(a.new)
-    parts = [lambda: across_check(new, work, a.port)] if a.across else [
+    parts = [lambda: across_check(new, work, a.port)] if a.across else [lambda: refresh_check(new, work, a.port, root)] if a.refresh else [
         lambda: environments_check(new, work, a.port, root), lambda: signed_in_check(new, work, a.port, root),
-        lambda: protect_check(new, work, a.port, root), lambda: layout_b_check(new, work, a.port), lambda: owners_check(new, work, a.port, root),
+        lambda: protect_check(new, work, a.port, root), lambda: refresh_check(new, work, a.port, root), lambda: layout_b_check(new, work, a.port), lambda: owners_check(new, work, a.port, root),
         lambda: sealed_later_check(new, work, a.port, root), lambda: limited_clone_check(new, work, a.port, root), lambda: withheld_check(new, work, a.port, root),
         lambda: waiting_check(new, work, a.port, root)]
     checks = {}

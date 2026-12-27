@@ -174,6 +174,15 @@ SELECT id, amount FROM dev.orders ORDER BY id;
 A view or state that the branch has of its own is not refreshed for you: drop it, refresh, and make it again.
 [ALTER DATABASE](/pondra/sql/create-database/#bring-a-branch-up-to-date) names these cases.
 
+On a protected database, a REFRESH is for whoever may apply to it: a user with `APPLY` on it, or the node's own. It brings rows,
+and no definition. A table that is defined differently there, with another column or an enum label, is refused by name, and no
+row moves. Apply the same project to both databases, then refresh.
+
+```sql
+-- On the protected test database, as the CI user that holds APPLY on it
+ALTER DATABASE test REFRESH;
+```
+
 ## Drop it
 
 ```sql
