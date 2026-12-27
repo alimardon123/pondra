@@ -1239,7 +1239,8 @@ A URL is a path, a glob (`sales/*.csv`), a list (`['a.csv', 'b.csv']`) or an `s3
   position, JSON's and Parquet's by name.
 - `types => {'zip': 'VARCHAR'}` (`read_csv`, `read_json`) reads the named columns as those types; the others are still
   inferred. The names are the file's columns. In JSON it may also name a key that comes later than the sample. It takes
-  any type a text can be cast to, and the key of a `key=value` folder. It takes this struct form only, and not with
+  any type a text can be cast to, and the key of a `key=value` folder. A value is read as that cast reads it: `yes` is a
+  BOOLEAN and `2 Jan 2024` a DATE. It takes this struct form only, and not with
   `columns` or with `all_varchar => true`.
 - `hive_types => {'day': 'DATE'}` names the keys of the `key=value` folders and their types. It turns on
   `hive_partitioning`.

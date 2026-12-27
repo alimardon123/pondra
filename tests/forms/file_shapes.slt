@@ -243,3 +243,32 @@ SELECT id, size FROM 'inch.csv' ORDER BY id
 ----
 1 5" pipe
 2 3
+
+# (a type said is read as SQL casts a text to it, in a CSV and in a JSON file alike)
+put said.csv
+id,d,t,at,z,ok,s,b
+1,2 Jan 2024,9:30 PM,2024-01-02 03:04 PM,2024-01-02 03:04:05+02,yes,1 day 2 hours,\x6162
+2,20240102,093000,2024-01-02,2024-01-02 03:04:05,f,PT1H,abc
+
+put said.json
+{"id": 1, "d": "2 Jan 2024", "t": "9:30 PM", "at": "2024-01-02 03:04 PM", "z": "2024-01-02 03:04:05+02", "ok": "yes", "s": "1 day 2 hours", "b": "\\x6162"}
+{"id": 2, "d": "20240102", "t": "093000", "at": "2024-01-02", "z": "2024-01-02 03:04:05", "ok": false, "s": "PT1H", "b": "abc"}
+
+query ITTTTTTT
+SELECT id, d::TEXT, t::TEXT, at::TEXT, z::TEXT, ok::TEXT, s::TEXT, b::TEXT FROM read_csv('said.csv', types => {'d': 'DATE', 't': 'TIME', 'at': 'TIMESTAMP', 'z': 'TIMESTAMPTZ', 'ok': 'BOOLEAN', 's': 'INTERVAL', 'b': 'BYTEA'}) ORDER BY id
+----
+1 2024-01-02 21:30:00 2024-01-02 15:04:00 2024-01-02 01:04:05+00 true 1 day 02:00:00 \x6162
+2 2024-01-02 09:30:00 2024-01-02 00:00:00 2024-01-02 03:04:05+00 false 01:00:00 \x616263
+
+query ITTTTTTT
+SELECT id, d::TEXT, t::TEXT, at::TEXT, z::TEXT, ok::TEXT, s::TEXT, b::TEXT FROM read_json('said.json', columns => {'id': 'INT', 'd': 'DATE', 't': 'TIME', 'at': 'TIMESTAMP', 'z': 'TIMESTAMPTZ', 'ok': 'BOOLEAN', 's': 'INTERVAL', 'b': 'BYTEA'}) ORDER BY id
+----
+1 2024-01-02 21:30:00 2024-01-02 15:04:00 2024-01-02 01:04:05+00 true 1 day 02:00:00 \x6162
+2 2024-01-02 09:30:00 2024-01-02 00:00:00 2024-01-02 03:04:05+00 false 01:00:00 \x616263
+
+put unsaid.json
+{"at": 1700000000}
+
+# (a number is no moment: it was 28 minutes past midnight in 1970)
+statement error 22007
+SELECT at FROM read_json('unsaid.json', columns => {'at': 'TIMESTAMP'})

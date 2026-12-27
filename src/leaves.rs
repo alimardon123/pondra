@@ -356,7 +356,10 @@ pub(crate) fn to_nested(e: &Expr) -> bool {
     matches!(e, Expr::Cast(Cast { field, .. }) | Expr::TryCast(TryCast { field, .. }) if field.data_type().is_nested())
 }
 
-/// A text's value of type `to`, a bytea's or a list's: as `CAST(text AS to)` reads it.
+/// Whether a text's value of type `t`, no list and no number, is read in SQL's own way: a moment, an INTERVAL, a BOOLEAN, a bytea.
+pub(crate) fn worded(t: &DataType) -> bool { spelling(t).is_some() || is_bytes(t) || *t == DataType::Boolean }
+
+/// A text's value of type `to`: as `CAST(text AS to)` reads it.
 pub(crate) fn of_text(text: Expr, to: &DataType) -> Result<Expr> {
     Ok(LEAVES[0][0].call(vec![text, Expr::Literal(ScalarValue::try_from(to)?, None)]))
 }
