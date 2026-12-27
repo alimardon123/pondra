@@ -60,7 +60,7 @@ export default defineConfig({
           { label: 'Look after', collapsed: true, items: ['guides/observability', 'guides/backups', 'guides/upgrades'] },
         ] },
         { label: 'Reference', items: [
-          { label: 'SQL', collapsed: true, items: ['sql', 'sql/statements', 'sql/types', 'sql/functions', 'sql/row-patterns', 'sql/table-options', 'sql/system-tables', 'sql/differences', 'sql/not-supported'] },
+          { label: 'SQL', collapsed: true, items: ['sql', 'sql/statements', 'sql/types', 'sql/functions', 'sql/function-list', 'sql/row-patterns', 'sql/table-options', 'sql/system-tables', 'sql/differences', 'sql/not-supported'] },
           { label: 'Statements', collapsed: true, items: [
             { label: 'Read', items: ['sql/select', 'sql/join', 'sql/with', 'sql/pivot', 'sql/at', 'sql/explain'] },
             { label: 'Change rows', items: ['sql/insert', 'sql/update', 'sql/delete', 'sql/merge', 'sql/copy', 'sql/begin'] },
@@ -70,7 +70,7 @@ export default defineConfig({
           ] },
           { label: 'Clients', collapsed: true, items: ['reference/python', 'reference/frames', 'reference/pyspark', 'reference/javascript', 'reference/c', 'reference/names', 'reference/cli'] },
           { label: 'Protocols', collapsed: true, items: ['reference', 'reference/http', 'reference/http-requests', 'reference/postgres', 'reference/flight', 'reference/kafka-protocol', 'reference/iceberg-rest', 'reference/mcp', 'reference/agent-guide'] },
-          { label: 'Look up', collapsed: true, items: ['reference/errors', 'reference/metrics', 'reference/environment', 'reference/console', 'sql/glossary', 'reference/stability', 'reference/releases'] },
+          { label: 'Look up', collapsed: true, items: ['reference/errors', 'reference/metrics', 'reference/environment', 'reference/helm-values', 'reference/console', 'sql/glossary', 'reference/stability', 'reference/releases'] },
         ] },
       ],
     }),
