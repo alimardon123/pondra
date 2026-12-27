@@ -2790,7 +2790,7 @@ const TAKEN_BACK: f64 = (1u64 << 50) as f64;
 
 /// Has one of `rows`, a view's partial rows of a change's old rows, parts too large to take back: past `TAKEN_BACK`, scaled
 /// as the sums of 1e150 are, or a NaN or an infinity, which stays one whatever is taken from it?
-fn too_large(rows: &[RecordBatch], meta: &TableMeta) -> bool {
+pub(crate) fn too_large(rows: &[RecordBatch], meta: &TableMeta) -> bool {
     use datafusion::arrow::array::{Array, AsArray};
     use datafusion::arrow::datatypes::{DataType, Float64Type};
     let part = |c: &datafusion::arrow::array::ArrayRef| match c.data_type() {
@@ -2921,6 +2921,7 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
         if rows.is_empty() && gone.is_empty() && looked.is_empty() {
             continue;
         }
+        let apart = looked.is_empty(); // (no write to a table it joins came with these)
         if !v.looks_up.is_empty() {
             crate::rerun::note_reads(lake, &v, None, &own_work(lake).1).await; // (the files written meanwhile keep those columns)
         }
@@ -2996,7 +2997,17 @@ async fn derive(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, runs: &BT
             // (M18a, M18b). The views that follow it take those groups' rows as they were and as they are now: a change of its rows.
             let run = by_run(rows.iter().flatten().cloned().collect(), false).into_iter().map(|(r, _)| r).collect::<Vec<_>>().join(", ");
             let new: Vec<RecordBatch> = rows.into_iter().flatten().map(|(b, _)| b).filter(|b| b.num_rows() > 0).collect();
-            let (marks, now, was) = rework(lake, &target, &v, &meta, &old, &new, joined, followed.contains(&target)).await?;
+            // (by its difference, where that and the view's own rows show what stays: not for a view that another follows, which takes
+            // the groups as they were and as they are; nor where a table it joins changed with it)
+            let (part, parts) = match apart && !subtracts(&meta) && !followed.contains(&target) {
+                true => crate::by_difference::rows(lake, &target, &v, &meta, &old, &new).await?,
+                false => (None, vec![]),
+            };
+            if let Some(part) = part {
+                out.push((target.clone(), part));
+                continue;
+            }
+            let (marks, now, was) = rework(lake, &target, &v, &meta, &old, &new, parts, joined, followed.contains(&target)).await?;
             if let Some(o) = &v.once {
                 // (its source's rows for groups kept already, or, in a commit with none, the groups kept that this write changes)
                 let late = match crate::once::late(lake, &target, &v, o, &new).await? {
@@ -3066,13 +3077,13 @@ pub(crate) static REWORKED: std::sync::Mutex<std::collections::BTreeSet<String>>
 
 /// A change a GROUP BY view can't take from its rows alone (`subtracts`), worked out again in the change's commit (M18a):
 /// the groups its source's old and new rows touch, from the source as of now without the old rows and with the new
-/// (`rerun::after_change`). A view of the tables it joins (`View::looks_up`, M18b) takes the writes to them (`joined`:
+/// (`rerun::after_change`; `parts`: the partial rows of the old rows and of the new, where `by_difference` made them). A view of the tables it joins (`View::looks_up`, M18b) takes the writes to them (`joined`:
 /// each's old rows and new) and its source's alike (`rerun::after_writes`). Returns its table's markers, one a group (`_reset`, that commit: the group's rows up to it
 /// are gone, `query::latest_sql`; rows that land past it stay, being past it), with the table's other columns NULL; the
 /// groups' rows now, one a group that still has rows; and, when a view follows it (`followed`), the groups' rows as they
 /// were.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-async fn rework(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], joined: Vec<(String, Vec<RecordBatch>, Vec<RecordBatch>)>, followed: bool) -> Result<(RecordBatch, RecordBatch, Option<RecordBatch>)> {
+async fn rework(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch], parts: Vec<RecordBatch>, joined: Vec<(String, Vec<RecordBatch>, Vec<RecordBatch>)>, followed: bool) -> Result<(RecordBatch, RecordBatch, Option<RecordBatch>)> {
     use datafusion::arrow::array::{new_null_array, Int64Array};
     use datafusion::arrow::compute::{concat_batches, filter_record_batch, not};
     #[cfg(test)]
@@ -3085,9 +3096,11 @@ async fn rework(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[Re
     let (keys, now) = match v.looks_up.is_empty() {
         true => {
             // (the groups, as the view's table keys them: its rows of the old rows and of the new)
-            let mut touched = vec![];
-            for rows in [old, new].into_iter().filter(|r| r.iter().any(|b| b.num_rows() > 0)) {
-                touched.push(view_rows(lake, v, meta, rows, false).await?);
+            let mut touched = parts;
+            if touched.is_empty() {
+                for rows in [old, new].into_iter().filter(|r| r.iter().any(|b| b.num_rows() > 0)) {
+                    touched.push(view_rows(lake, v, meta, rows, false).await?);
+                }
             }
             let keys = concat_batches(&schema, &touched)?.project(&key_at)?;
             let rows = crate::rerun::after_change(lake, v, &src, old, new, at, &node).await?;
@@ -3120,20 +3133,10 @@ async fn rework(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[Re
     let now = among(&now)?;
     // (each group once: a group the old and the new rows both touch is one marker)
     let marks = {
-        let converter = datafusion::arrow::row::RowConverter::new(keys.columns().iter().map(|c| datafusion::arrow::row::SortField::new(c.data_type().clone())).collect())?;
-        let rows = converter.convert_columns(&keys.columns().iter().zip(keys.schema().fields().iter()).map(|(c, f)| crate::sql_order::one_spelling(f, c)).collect::<datafusion::common::Result<Vec<_>>>()?)?; // (-0.0 and 0.0 are one group, and 24 hours and a day)
         let mut seen = std::collections::HashSet::new();
-        let once = datafusion::arrow::array::BooleanArray::from((0..keys.num_rows()).map(|i| Some(seen.insert(rows.row(i).as_ref().to_vec()))).collect::<Vec<_>>());
-        filter_record_batch(&keys, &once)?
+        let once = datafusion::arrow::array::BooleanArray::from(group_bytes(&keys)?.into_iter().map(|k| Some(seen.insert(k))).collect::<Vec<_>>());
+        markers(meta, &filter_record_batch(&keys, &once)?, at)?
     };
-    let reading = meta.reading();
-    let marked = reading.schema()?;
-    let columns = marked.fields().iter().map(|f| Ok(match f.name().as_str() {
-        RESET => std::sync::Arc::new(Int64Array::from(vec![at as i64; marks.num_rows()])) as datafusion::arrow::array::ArrayRef,
-        c if meta.key.iter().any(|k| k == c) => marks.column_by_name(c).with_context(|| format!("no key column {c}"))?.clone(),
-        _ => new_null_array(f.data_type(), marks.num_rows()),
-    })).collect::<Result<Vec<_>>>()?;
-    let marks = RecordBatch::try_new(marked, columns)?;
     let was = match followed {
         true => Some(among(&cast_rows(lake, target, meta, at, &node).await?)?),
         false => None,
@@ -3141,9 +3144,29 @@ async fn rework(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[Re
     Ok((marks, now, was))
 }
 
+/// The groups of `keys` (a view's key columns, marked as its table holds them, `TableMeta::typed_rows`), each as bytes that only its
+/// equals share: -0.0 and 0.0 are one group, and 24 hours and a day.
+pub(crate) fn group_bytes(keys: &RecordBatch) -> Result<Vec<Vec<u8>>> {
+    let converter = datafusion::arrow::row::RowConverter::new(keys.columns().iter().map(|c| datafusion::arrow::row::SortField::new(c.data_type().clone())).collect())?;
+    let rows = converter.convert_columns(&keys.columns().iter().zip(keys.schema().fields().iter()).map(|(c, f)| crate::sql_order::one_spelling(f, c)).collect::<datafusion::common::Result<Vec<_>>>()?)?;
+    Ok((0..keys.num_rows()).map(|i| rows.row(i).as_ref().to_vec()).collect())
+}
+
+/// A marker for each group of `keys` (each once), as `meta`'s table takes them (`_reset`): the group's rows up to commit `at` are gone.
+pub(crate) fn markers(meta: &TableMeta, keys: &RecordBatch, at: u64) -> Result<RecordBatch> {
+    use datafusion::arrow::array::{new_null_array, Int64Array};
+    let marked = meta.reading().schema()?;
+    let columns = marked.fields().iter().map(|f| Ok(match f.name().as_str() {
+        RESET => std::sync::Arc::new(Int64Array::from(vec![at as i64; keys.num_rows()])) as datafusion::arrow::array::ArrayRef,
+        c if meta.key.iter().any(|k| k == c) => keys.column_by_name(c).with_context(|| format!("no key column {c}"))?.clone(),
+        _ => new_null_array(f.data_type(), keys.num_rows()),
+    })).collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(marked, columns)?)
+}
+
 /// A rework's commit and scope: as of what the lake holds now (under its lock), read as the view's own work, whoever
 /// wrote (the node's scope, as its definition reads).
-fn own_work(lake: &Lake) -> (u64, crate::rights::Scope) { (lake.visible(), crate::auth::Principal::node().scope.upkeep()) }
+pub(crate) fn own_work(lake: &Lake) -> (u64, crate::rights::Scope) { (lake.visible(), crate::auth::Principal::node().scope.upkeep()) }
 
 /// A row view of the tables it joins (`by_source`, M18c), after a change under its source or a write to a table it joins
 /// (`joined`: each's old rows and new): the source rows it touches worked out again in the write's commit. Those are the
@@ -3833,7 +3856,7 @@ fn spread_text(sql: &str, source: &str, upto: u64) -> Option<String> {
 /// A view's rows of `rows`, in its table's columns; a row-by-row view's with their source rows'
 /// `_row_id` and `_created_at` after them (and `old`: `_old_version`, as `{view}$deleted` holds;
 /// rows that have a `_version`, as a view's filling reads them: that too, which the log keeps).
-async fn view_rows(lake: &Lake, v: &View, meta: &TableMeta, rows: &[RecordBatch], old: bool) -> Result<RecordBatch> {
+pub(crate) async fn view_rows(lake: &Lake, v: &View, meta: &TableMeta, rows: &[RecordBatch], old: bool) -> Result<RecordBatch> {
     use crate::query::cast_as;
     use crate::answer::schema;
     if !v.ids && !by_source(v, meta) {

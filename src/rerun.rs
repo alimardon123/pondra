@@ -4453,6 +4453,20 @@ async fn kept_rows(lake: &Lake, view: &str, keys: &[String], touched: Option<&To
     Ok((ctx, plan))
 }
 
+/// The rows of GROUP BY view `view` (its table `meta`) of the groups `keys`, a batch of its key's columns, as of commit `at`: its
+/// partial rows merged as a read merges them, and not finished (`finish::PARTS`), in its table's columns.
+pub(crate) async fn parts_of(lake: &Lake, view: &str, meta: &TableMeta, keys: RecordBatch, at: u64, scope: &crate::rights::Scope) -> Result<RecordBatch> {
+    let sql = format!("SELECT * FROM {}", crate::text::quoted(&format!("{}{view}", crate::finish::PARTS)));
+    let ctx = session_for(lake, &sql, "", Some(at), scope).await?;
+    kept_as_written(&ctx);
+    let plan = crate::engine::sql(&ctx, &sql).await?.into_unoptimized_plan();
+    let by: Vec<Expr> = meta.key.iter().map(|k| ident(k)).collect();
+    let schema = meta.schema()?;
+    let keys = scan(vec![as_keys(&meta.key, &meta.typed_rows(keys)?)?])?;
+    let rows = collected(&lake.node, &ctx, semi(&plan, &by, &keys)?).await?;
+    Ok(datafusion::arrow::compute::concat_batches(&schema, &rows.iter().map(|b| crate::query::conform(b, &schema)).collect::<Result<Vec<_>>>()?)?)
+}
+
 /// The view's rows `old` as a run reads them (`old_rows`), in one batch of its table's columns, then `_row_id`,
 /// `_created_at` and `_version`.
 pub(crate) fn conformed(meta: &TableMeta, old: &[RecordBatch]) -> Result<RecordBatch> {

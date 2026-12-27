@@ -4828,6 +4828,141 @@ mod tests {
         .await
     }
 
+    /// A view that keeps a min, a max or a sum of what may be NULL, or no `count(*)`, takes an UPDATE or a DELETE by its difference
+    /// where the change or the view's own rows show what stays (`by_difference`, invariant 682), and is worked out from its table
+    /// where they don't: after each statement it is its query, and only the views named were worked out from the table.
+    #[tokio::test]
+    async fn a_change_is_taken_by_its_difference_where_it_shows_what_stays() {
+        async {
+            let (app, marks) = lake_app().await;
+            let (lake, node) = (app.lake.clone(), crate::auth::Principal::node());
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            let mine = format!("{}/", lake.url);
+            let taken = || -> Vec<String> {
+                let mut set = crate::views::REWORKED.lock().unwrap();
+                let got = set.iter().filter_map(|k| k.strip_prefix(mine.as_str())).map(str::to_string).collect();
+                set.retain(|k| !k.starts_with(mine.as_str()));
+                got
+            };
+            run("CREATE TABLE o (id BIGINT PRIMARY KEY, k VARCHAR, v BIGINT, note VARCHAR)").await;
+            let views = [
+                ("alone", "SELECT k, sum(v) AS s FROM o GROUP BY k"),
+                ("counted", "SELECT k, count(*) AS n, sum(v) AS s, count(v) AS nv FROM o GROUP BY k"),
+                ("ends", "SELECT k, count(*) AS n, min(v) AS lo, max(v) AS hi FROM o GROUP BY k"),
+                ("least", "SELECT k, min(v) AS lo FROM o GROUP BY k"),
+            ];
+            for (name, query) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
+            }
+            run("INSERT INTO o SELECT i, CASE WHEN i < 10 THEN 'a' WHEN i < 20 THEN 'b' ELSE 'c' END, i, '' FROM generate_series(1, 22) g(i)").await;
+            taken();
+            let steps: [(&str, &[&str]); 19] = [
+                ("UPDATE o SET note = 'x' WHERE id IN (1, 9)", &[]),             // (the least and the greatest value given again)
+                ("UPDATE o SET v = v + 1 WHERE id IN (3, 13)", &[]),             // (neither of them: the view says so)
+                ("UPDATE o SET v = 0 WHERE id = 1", &[]),                        // (a lower least value)
+                ("DELETE FROM o WHERE id IN (4, 14)", &[]),                      // (a sum is left, and both ends)
+                ("tier", &[]),
+                ("DELETE FROM o WHERE id = 1", &["ends", "least"]),              // (the least value goes: 0, so the sum says nothing either way)
+                ("UPDATE o SET v = NULL WHERE id = 5", &[]),
+                ("UPDATE o SET v = 100 WHERE id = 5", &[]),                      // (it had none)
+                ("UPDATE o SET k = 'b' WHERE id = 6", &[]),                      // (from one group to another)
+                ("DELETE FROM o WHERE k = 'c'", &["alone", "least"]),            // (a group gone: only a count says so)
+                ("INSERT INTO o VALUES (30, 'c', 50, '')", &[]),                 // (and back: nothing of it stayed)
+                ("UPDATE o SET v = NULL WHERE id = 30", &["alone", "counted", "ends", "least"]), // (its only value)
+                ("INSERT INTO o VALUES (30, 'c', 7, '') ON CONFLICT (id) DO UPDATE SET v = excluded.v", &[]),
+                ("INSERT INTO o VALUES (31, 'c', -7, '')", &[]),
+                ("DELETE FROM o WHERE id = 30", &["ends"]),                      // (-7 is left, which the least value shows, and the greatest doesn't)
+                ("BEGIN; UPDATE o SET v = -5 WHERE id = 6; UPDATE o SET v = 9 WHERE id = 6; COMMIT", &["ends", "least"]), // (what it was before, and after)
+                ("INSERT INTO o VALUES (40, 'd', -9223372036854775808, '')", &[]),
+                ("UPDATE o SET v = 1 WHERE id = 40", &["alone", "counted", "ends", "least"]), // (a number with no negative; and the least)
+                ("tier", &[]),
+            ];
+            for (sql, reworked) in steps {
+                match sql {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    _ => _ = run(sql).await,
+                }
+                for (name, query) in views {
+                    assert_eq!(run(&format!("SELECT * FROM {name} ORDER BY k")).await, run(&format!("{query} ORDER BY k")).await, "{name}, after {sql}");
+                }
+                assert_eq!(taken(), reworked, "worked out from the table by {sql}");
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        }
+        .await
+    }
+
+    /// The same of random writes to few keys and few values, NULLs, zeros and NaNs among them, in transactions too, with a view of a join and
+    /// one whose filter leaves rows out: each view is its query after every one of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn views_taken_by_their_difference_are_their_queries() {
+        async {
+            let (app, marks) = lake_app().await;
+            let (lake, node) = (app.lake.clone(), crate::auth::Principal::node());
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE o (id BIGINT, k BIGINT, v BIGINT, d DECIMAL(9, 2), f DOUBLE, w VARCHAR)").await;
+            run("CREATE TABLE m (k BIGINT, who VARCHAR)").await;
+            run("INSERT INTO m VALUES (0, 'p'), (1, 'q'), (2, 'q')").await;
+            let views = [
+                ("va", "SELECT k, sum(v) AS s FROM o GROUP BY k"),
+                ("vb", "SELECT k, count(*) AS n, sum(v) AS s, sum(d) AS ds, count(d) AS nd, avg(v) AS a FROM o GROUP BY k"),
+                ("vc", "SELECT k, min(v) AS lo, max(d) AS hi, min(w) AS w, max(f) AS f, min(f) AS g FROM o GROUP BY k"),
+                ("vd", "SELECT k, count(*) AS n, max(v) AS hi, sum(d) AS ds FROM o WHERE v IS DISTINCT FROM 2 GROUP BY k"),
+                ("ve", "SELECT m.who, sum(o.v) AS s, min(o.v) AS lo FROM o JOIN m ON o.k = m.k GROUP BY m.who"),
+                ("vf", "SELECT k, sum(f) AS s, count(*) AS n FROM o GROUP BY k"),
+            ];
+            for (name, query) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
+            }
+            let mut seed = 7u64;
+            let mut rnd = |n: u64| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 33) % n
+            };
+            let mut id = 0;
+            for step in 0..90 {
+                let mut one = || {
+                    let mut value = |kind: u64| match (rnd(6), kind) {
+                        (0, _) => "NULL".to_string(),
+                        (n, 0) => (n as i64 - 3).to_string(),
+                        (n, 1) => format!("{}.5", n as i64 - 3),
+                        (1, 2) => "'NaN'::DOUBLE".to_string(),
+                        (2, 2) => "-0.0::DOUBLE".to_string(),
+                        (n, 2) => format!("{}.25::DOUBLE", n as i64 - 3),
+                        (n, _) => format!("'w{n}'"),
+                    };
+                    let (v, d, f, w) = (value(0), value(1), value(2), value(3));
+                    match rnd(8) {
+                        0..=2 => {
+                            id += 1;
+                            format!("INSERT INTO o VALUES ({id}, {}, {v}, {d}, {f}, {w})", rnd(4))
+                        }
+                        3 => format!("UPDATE o SET v = {v} WHERE id = {}", rnd(id + 1)),
+                        4 => format!("UPDATE o SET d = {d}, f = {f} WHERE k = {} AND id % 2 = {}", rnd(4), rnd(2)),
+                        5 => format!("UPDATE o SET k = {}, w = {w} WHERE id = {}", rnd(4), rnd(id + 1)),
+                        6 => format!("DELETE FROM o WHERE id = {}", rnd(id + 1)),
+                        _ => format!("DELETE FROM o WHERE k = {} AND id % 3 = {}", rnd(4), rnd(3)),
+                    }
+                };
+                let sql = match step % 9 {
+                    8 => format!("BEGIN; {}; {}; {}; COMMIT", one(), one(), one()),
+                    _ => one(),
+                };
+                run(&sql).await;
+                if step % 20 == 19 {
+                    app.tier_all(0).await.unwrap();
+                }
+                for (name, query) in views {
+                    assert_eq!(run(&format!("SELECT * FROM {name} ORDER BY 1")).await, run(&format!("{query} ORDER BY 1")).await, "{name}, after step {step}: {sql}");
+                }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        }
+        .await
+    }
+
     /// A GROUP BY view of tables it joins (M18b): an INSERT, UPDATE or DELETE of a table it joins (an append one, a keyed
     /// one), as a change of its source, works the groups it touches out again in its commit. Views of sums and counts, of a
     /// max and min, of two joined tables, and of a LEFT JOIN each hold their query after every write and

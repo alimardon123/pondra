@@ -260,3 +260,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    table's is refused by name. A window is cut in a commit of its own, then read as of it: a write sequenced before it is in the window, one
    packed before it and sequenced after goes back (`log::Owes::marked`) and is late. `windows_kept_once_take_the_writes_to_the_tables_they_join`,
    `a_write_beside_a_windows_cut_is_in_it_or_late`, `a_cut_window_has_its_rows_of_the_log`.
+682. **A change is taken by its difference only where the change or the view's own rows show what stays** (`by_difference`, ADR-208): a sum of
+   what may be NULL needs a value left in its group, a min or a max one at least as low or as high, and a view with no `count(*)` a row; a group with
+   no row left gets a marker, so that nothing of it comes back with the next row of its key. Else the groups are worked out from the table
+   (`rework`). Never a sum of DOUBLEs, nor a view that another follows. `a_change_is_taken_by_its_difference_where_it_shows_what_stays`,
+   `views_taken_by_their_difference_are_their_queries`.

@@ -220,16 +220,16 @@ EXPLAIN CREATE MATERIALIZED VIEW top_pages AS
 ```
 
 ```text
-+-----------+---------------------------------------------------------------------------------------------+
-| plan_type | plan                                                                                        |
-+-----------+---------------------------------------------------------------------------------------------+
-| kept      | from each change: a write's rows are worked into it in the write's own commit               |
-| key       | page: one row each, most (max) combined as they are read                                    |
-| node      | projection: row by row; per changed row, that row alone                                     |
-| node      | aggregate: adds up; per changed row, one merge into its group's row                         |
-| node      | scan of its source: row by row; per changed row, that row alone                             |
-| changes   | an UPDATE or DELETE of clicks: the groups it touches are worked out again in its own commit |
-+-----------+---------------------------------------------------------------------------------------------+
++-----------+-----------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type | plan                                                                                                                                          |
++-----------+-----------------------------------------------------------------------------------------------------------------------------------------------+
+| kept      | from each change: a write's rows are worked into it in the write's own commit                                                                 |
+| key       | page: one row each, most (max) combined as they are read                                                                                      |
+| node      | projection: row by row; per changed row, that row alone                                                                                       |
+| node      | aggregate: adds up; per changed row, one merge into its group's row                                                                           |
+| node      | scan of its source: row by row; per changed row, that row alone                                                                               |
+| changes   | an UPDATE or DELETE of clicks: by its difference in its own commit; groups that lose their only, least or greatest value are worked out again |
++-----------+-----------------------------------------------------------------------------------------------------------------------------------------------+
 ```
 
 | Row | What it says |
@@ -271,9 +271,10 @@ as its `CREATE` says before `AS`:
 
 ## When rows change
 
-A view of totals takes the old row back and adds the new one, in the change's own commit. Give it a `count(*)`, so it
-knows when a group has no rows left. Without one, or with a `min` or a `max`, the groups that the change touches are
-worked out again from the table, still in the same commit:
+A view of totals takes the old row back and adds the new one, in the change's own commit. Its table is read only when
+those rows and the view's own don't show what is left in a group: the row that held the `min` or the `max` went, or the
+only value of a `sum`. Then the groups that the change touches are worked out again from the table, still in the same
+commit. Give a view of totals a `count(*)`: it tells the view at once that a group has no rows left.
 
 ```sql
 -- The biggest amount on each page
@@ -297,7 +298,7 @@ SELECT * FROM most_per_page ORDER BY page;
 +----------+------+
 ```
 
-An `INSERT` costs no more for it. Only a change that takes rows back works its groups out again. In a view of a join,
+An `INSERT` costs no more for it. Only a change that takes such a row back works its groups out again. In a view of a join,
 that holds for each table it joins, so an `INSERT` into a table other than the first runs on the leader, as a change does.
 
 ### What it can't follow
