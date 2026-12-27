@@ -1186,13 +1186,17 @@ impl Backend {
         (QueryResponse::new(info, rows), ended)
     }
 
-    /// `fields`, an interval's text in this session's `IntervalStyle` (Rails sets `iso_8601` on every connection): read only
-    /// for an answer that has one.
+    /// `fields`, an interval's text in this session's `IntervalStyle` (Rails sets `iso_8601` on every connection) and an instant's
+    /// on its time zone's clock, as Postgres shows them: read only for an answer that has one.
     fn columns(&self, schema: &Schema, places: &[Option<Place>], format: &dyn Fn(usize) -> FieldFormat) -> (Arc<Vec<FieldInfo>>, Vec<DataType>) {
-        let (info, types) = fields(schema, places, format);
+        let (info, mut types) = fields(schema, places, format);
         let interval = |f: &FieldInfo| matches!(*f.datatype(), Type::INTERVAL | Type::INTERVAL_ARRAY);
-        let session = if info.iter().any(interval) { self.named() } else { None };
-        let Some(style) = session.and_then(|s| crate::set::shown_by(&s.at, &s.name, "intervalstyle")) else { return (info, types) };
+        let instant = info.iter().any(|f| matches!(*f.datatype(), Type::TIMESTAMPTZ | Type::TIMESTAMPTZ_ARRAY));
+        let Some(session) = (instant || info.iter().any(interval)).then(|| self.named()).flatten() else { return (info, types) };
+        if let Some(zone) = instant.then(|| crate::set::clock_by(&session.at, &session.name)).flatten() {
+            types = types.iter().map(|t| crate::zones::relabelled(t, "+00:00", &zone)).collect();
+        }
+        let Some(style) = info.iter().any(interval).then(|| crate::set::shown_by(&session.at, &session.name, "intervalstyle")).flatten() else { return (info, types) };
         let mut options = pgwire::types::format::FormatOptions::default();
         options.interval_style = style;
         let options = Arc::new(options);
@@ -1993,7 +1997,7 @@ fn sent_from(t: &DataType) -> DataType {
         DataType::Date32 | DataType::Date64 => DataType::Date32,
         DataType::Time32(_) | DataType::Time64(_) => DataType::Time64(TimeUnit::Microsecond), // (`time`, as `micros_time` gives it)
         DataType::Interval(_) | DataType::Duration(_) => DataType::Interval(IntervalUnit::MonthDayNano), // (`PgInterval`: Postgres's text and binary)
-        DataType::Timestamp(_, Some(_)) => DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())), // (an instant: sent in UTC)
+        DataType::Timestamp(_, Some(_)) => DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())), // (an instant: shown on its session's clock, `columns`)
         DataType::Timestamp(..) => DataType::Timestamp(TimeUnit::Microsecond, None),
         DataType::FixedSizeBinary(crate::type_names::INET_BYTES) => t.clone(), // (an INET: `PgInet`)
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) => DataType::Binary,
@@ -2040,7 +2044,10 @@ fn encode<E: Encoder>(row: &mut E, c: &ArrayRef, at: std::ops::Range<usize>, t: 
         DataType::Date32 => each!(c.as_primitive::<Date32Type>(), |a, i| PgDay(a.value(i))),
         DataType::Time64(_) => each!(c.as_primitive::<Time64MicrosecondType>(), |a, i| PgTime(a.value(i))),
         DataType::Interval(_) => each!(c.as_primitive::<IntervalMonthDayNanoType>(), |a, i| PgInterval::of(a.value(i))),
-        DataType::Timestamp(_, zone) => each!(c.as_primitive::<TimestampMicrosecondType>(), |a, i| PgStamp { micros: a.value(i), zoned: zone.is_some() }),
+        DataType::Timestamp(_, zone) => {
+            let clock = Clock::of(zone.as_deref()).map_err(|e| plain(e.into()))?;
+            each!(c.as_primitive::<TimestampMicrosecondType>(), |a, i| PgStamp { micros: a.value(i), clock })
+        }
         DataType::Binary => each!(c.as_binary::<i32>(), |a, i| a.value(i)),
         DataType::FixedSizeBinary(_) => each!(c.as_fixed_size_binary(), |a, i| PgInet(a.value(i).to_vec())), // (an INET's: any other goes as Binary)
         DataType::Decimal128(..) => each!(c.as_primitive::<datafusion::arrow::datatypes::Decimal128Type>(), |a, i| Numeric(a.value_as_string(i))),
@@ -2337,12 +2344,32 @@ impl pgwire::types::ToSqlText for PgDay {
 }
 
 /// A TIMESTAMP or TIMESTAMPTZ (microseconds since 1970) as Postgres sends it: in ISO text with as few fraction digits as the value
-/// needs (`2026-01-01 00:00:00`, where pgwire writes `…00.000000`), an instant with `+00`; in binary as its microseconds since
-/// 2000. Another DateStyle is pgwire's.
+/// needs (`2026-01-01 00:00:00`, where pgwire writes `…00.000000`), an instant on its session's clock (`…00+00`, `…00+05:30`); in
+/// binary as its microseconds since 2000. Another DateStyle is pgwire's.
 #[derive(Debug)]
 struct PgStamp {
     micros: i64,
-    zoned: bool,
+    clock: Clock,
+}
+
+/// The clock a moment is shown on.
+#[derive(Debug, Clone, Copy)]
+enum Clock {
+    /// A TIMESTAMP's own.
+    Plain,
+    Utc,
+    In(datafusion::arrow::array::timezone::Tz),
+}
+
+impl Clock {
+    /// A column's, by the zone of its Arrow type.
+    fn of(zone: Option<&str>) -> Result<Clock, datafusion::arrow::error::ArrowError> {
+        Ok(match zone {
+            None => Clock::Plain,
+            Some("+00:00") => Clock::Utc,
+            Some(zone) => Clock::In(zone.parse()?),
+        })
+    }
 }
 
 impl postgres_types::ToSql for PgStamp {
@@ -2357,12 +2384,18 @@ impl postgres_types::ToSql for PgStamp {
 
 impl pgwire::types::ToSqlText for PgStamp {
     fn to_sql_text(&self, ty: &Type, out: &mut bytes::BytesMut, o: &pgwire::types::format::FormatOptions) -> Result<postgres_types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
-        let fraction = (self.micros.rem_euclid(1_000_000), 6);
-        match chrono::DateTime::from_timestamp_micros(self.micros).filter(|_| !iso(o)) {
-            Some(at) if self.zoned => at.to_sql_text(ty, out, o),
-            Some(at) => at.naive_utc().to_sql_text(ty, out, o),
-            None => written(out, |text| crate::moment_text::stamp(text, self.micros.div_euclid(1_000_000), fraction, ' ', if self.zoned { "+00" } else { "" })),
-        }
+        let (seconds, fraction) = (self.micros.div_euclid(1_000_000), (self.micros.rem_euclid(1_000_000), 6));
+        let elsewhere = match (chrono::DateTime::from_timestamp_micros(self.micros).filter(|_| !iso(o)), &self.clock) {
+            (Some(at), Clock::Plain) => return at.naive_utc().to_sql_text(ty, out, o),
+            (Some(at), _) => return at.to_sql_text(ty, out, o),
+            (None, Clock::In(zone)) => crate::moment_text::east(zone, seconds),
+            (None, _) => None,
+        };
+        written(out, |text| match (elsewhere, &self.clock) {
+            (Some((east, offset)), _) => crate::moment_text::stamp(text, seconds + east, fraction, ' ', &offset),
+            (None, Clock::Plain) => crate::moment_text::stamp(text, seconds, fraction, ' ', ""),
+            (None, _) => crate::moment_text::stamp(text, seconds, fraction, ' ', "+00"), // (one past chrono's calendar too)
+        })
     }
 }
 
