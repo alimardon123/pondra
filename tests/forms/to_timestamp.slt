@@ -210,6 +210,17 @@ SELECT to_char(TIMESTAMPTZ '2024-07-01 10:00+02', 'HH24 TZ tz OF'), to_char(TIME
 ----
 08 UTC utc +00 10|| 00|UTC|
 
+# a NUMERIC's too
+query TTTT
+SELECT to_timestamp(1706696130.9999999)::text, to_timestamp(86399.9999999)::date, to_timestamp(0.9999995) = to_timestamp(1), to_timestamp(5::smallint)::text
+----
+2024-01-31 10:15:31+00 1970-01-02 true 1970-01-01 00:00:05+00
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT to_timestamp(n) FROM (VALUES (1.0000001), (1.0000002), (1.0000003)) v(n)) d
+----
+1
+
 statement ok
 DROP TABLE tts
 

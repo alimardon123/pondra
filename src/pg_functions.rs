@@ -619,26 +619,35 @@ fn span_to_char(values: &ArrayRef, templates: &Formats<Read>) -> Result<ArrayRef
     Ok(texts_out(rows.collect::<Result<Vec<_>>>()?))
 }
 
-/// `to_timestamp(n)` over DOUBLEs, in `want`: the nearest microsecond, counted from the year 2000 as Postgres counts it (None:
-/// `value` holds no floats). DataFusion counted nanoseconds, more digits than a DOUBLE has (`1706696130.25` was
-/// `.249999872`), and took a NaN as 1970 and a count past the year 2262 as that year's last moment: both are refused.
+/// `to_timestamp(n)`, in `want` (None: `value` holds no numbers): whole seconds as they are, any other number the nearest microsecond,
+/// counted as a DOUBLE from the year 2000, as Postgres counts it. DataFusion counted nanoseconds, more digits than a DOUBLE has
+/// (`1706696130.25::float8` was `.249999872`), cut a NUMERIC's further digits (`0.9999999` was no whole second), and took a NaN as
+/// 1970 and a DOUBLE past the year 2262 as that year's last moment: both are refused, as every other number past it is.
 fn moments(value: &ColumnarValue, want: &DataType) -> Result<Option<ColumnarValue>> {
-    use datafusion::arrow::datatypes::{Float64Type, TimestampNanosecondType};
-    let (DataType::Float16 | DataType::Float32 | DataType::Float64, DataType::Timestamp(TimeUnit::Nanosecond, zone)) = (value.data_type(), want) else { return Ok(None) };
-    const LAST: f64 = i64::MAX as f64 / 1e9;
-    const Y2000: i64 = 946_684_800;
-    let one = matches!(value, ColumnarValue::Scalar(_));
-    let ColumnarValue::Array(seconds) = value.cast_to(&DataType::Float64, None).and_then(|v| if one { v.to_array(1).map(ColumnarValue::Array) } else { Ok(v) })? else { return Ok(None) };
-    let seconds = seconds.as_primitive::<Float64Type>();
-    if let Some(s) = seconds.iter().flatten().find(|s| !(s.abs() < LAST)) {
-        return Err(match s.is_nan() {
-            true => refused("22008", "timestamp cannot be NaN"),
-            false => refused("22008", format!("timestamp out of range: {s} seconds after 1970 are outside the years to_timestamp holds here (1677 to 2262)")),
-        });
+    use datafusion::arrow::datatypes::{Float64Type, Int64Type, TimestampNanosecondType};
+    let DataType::Timestamp(TimeUnit::Nanosecond, zone) = want else { return Ok(None) };
+    let number = value.data_type();
+    if !number.is_numeric() {
+        return Ok(None);
     }
-    let moments = seconds.unary::<_, TimestampNanosecondType>(|s| (((s - Y2000 as f64) * 1e6).round_ties_even() as i64).saturating_add(Y2000 * 1_000_000).saturating_mul(1000));
+    const Y2000: i64 = 946_684_800;
+    let far = |s: &dyn std::fmt::Display| refused("22008", format!("timestamp out of range: {s} seconds after 1970 are outside the years to_timestamp holds here (1677 to 2262)"));
+    let numbers = value.to_array(1)?;
+    let moments = match number.is_integer() {
+        true => cast(&numbers, &DataType::Int64)?.as_primitive::<Int64Type>().try_unary::<_, TimestampNanosecondType, _>(|s| s.checked_mul(1_000_000_000).ok_or_else(|| far(&s)))?,
+        false => cast(&numbers, &DataType::Float64)?.as_primitive::<Float64Type>().try_unary::<_, TimestampNanosecondType, _>(|s| {
+            if s.is_nan() {
+                return Err(refused("22008", "timestamp cannot be NaN"));
+            }
+            let micros = ((s - Y2000 as f64) * 1e6).round_ties_even() as i64;
+            micros.checked_add(Y2000 * 1_000_000).and_then(|m| m.checked_mul(1000)).ok_or_else(|| far(&s))
+        })?,
+    };
     let moments: ArrayRef = Arc::new(moments.with_timezone_opt(zone.clone()));
-    Ok(Some(if one { ColumnarValue::Scalar(ScalarValue::try_from_array(&moments, 0)?) } else { ColumnarValue::Array(moments) }))
+    Ok(Some(match value {
+        ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&moments, 0)?),
+        ColumnarValue::Array(_) => ColumnarValue::Array(moments),
+    }))
 }
 
 /// `to_date` and `to_timestamp`: each text as `f` reads it by its template, of type `want`.
