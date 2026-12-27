@@ -3073,8 +3073,10 @@ impl PhysicalOptimizerRule for HavingBuilds {
 /// Is it a NOT IN's join that builds on the table where its subquery has fewer rows? DataFusion never turns one: its joins
 /// knew a NULL among the subquery's rows only as they probed. Ours do as they build too (`null_aware` of a RightAnti), so
 /// that the table's rows go by the subquery's: 6 million lineitems beside 1,500 suppliers took 287 ms, and their keys' memory.
+/// A side that a HAVING keeps few rows of stays the one built on: its estimate is all of the groups' (`having`).
 fn lists_its_subquery(j: &HashJoinExec) -> bool {
-    j.null_aware && *j.join_type() == JoinType::LeftAnti && j.filter().is_none() && rows(j.right()).zip(rows(j.left())).is_some_and(|(asked, all)| asked < all)
+    let turns = j.null_aware && *j.join_type() == JoinType::LeftAnti && j.filter().is_none();
+    turns && !having(j.left()) && !few(j.left()) && rows(j.right()).zip(rows(j.left())).is_some_and(|(asked, all)| asked < all)
 }
 
 /// Does `p` give only the rows a HAVING's semi join let through (`having`), joined to no more than
@@ -4400,6 +4402,10 @@ pub(crate) mod tests {
             assert_eq!(answer(&ctx, &sql).await, answer(&plain, &sql).await, "{asked}");
         }
         assert_eq!(answer(&ctx, "SELECT count(*) FROM t WHERE x NOT IN (SELECT y FROM k WHERE z < 90)").await.1, [[Some("500".to_string())]]);
+        // (what a HAVING keeps is few, whatever its estimate: it stays the side built on)
+        let kept = "SELECT count(*) FROM (SELECT id, max(x) AS x FROM t GROUP BY id HAVING max(id) > 4990) h WHERE x NOT IN (SELECT y FROM k WHERE z < 90)";
+        let text = plan_text(&ctx, kept).await;
+        assert!(text.contains("join_type=LeftAnti") && text.contains("null_aware"), "{text}");
     }
 
     /// TPC-DS q38's slip, in small (`most` = 4,000 rows): 2,000 sales of a customer and a day, narrow, joined to

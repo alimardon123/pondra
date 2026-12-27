@@ -527,6 +527,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the step. Where the first batch has fewer groups than the LIMIT asks for, no row is ever dropped, or fewer than there are would be given.
    `a_limit_with_no_order_gives_whole_groups`, `every_row_counts_where_the_groups_are_few`, `a_query_that_says_which_groups_is_left_as_it_is`,
    `few_groups_are_told_by_the_rows_that_bring_no_new_one`
+681. **A NOT IN's join that builds on its subquery knows every NULL there before it answers** (ADR-205, `optimize::lists_its_subquery`;
+   the crates' `null_aware` RightAnti). One NULL and no row passes; else none whose own key is NULL, but where the subquery has no row. So its
+   build side is collected whole on every node, never hashed apart, and a join with a further condition isn't turned: a NULL there
+   counts only for the rows the condition holds for.
+   `cargo test --lib a_not_in_builds_on_its_subquery_of_fewer_rows`, and the crates' `a_not_in_that_collects_its_subquery`
 594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
    only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
    first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
