@@ -866,7 +866,7 @@ mod tests {
             for round in 1..=3 {
                 let (before, after) = (best_of_five(&old), best_of_five(&new));
                 let decode = best_of_five(&decoded);
-                let kernel = best_of_five(|| batches.iter().map(|b| whole_batch(b, &schema, &mut text.clone(), false, &[]).unwrap()).count());
+                let kernel = best_of_five(|| batches.iter().map(|b| whole_batch(b, &schema, &mut text.clone(), Spelled::Own, &[]).unwrap()).count());
                 let change = 100.0 * (after.as_secs_f64() / before.as_secs_f64() - 1.0);
                 println!("{name}, round {round}: main's path {before:?}, from_json {after:?} ({change:+.1}%), decode {decode:?}, kernel {kernel:?}");
             }
@@ -898,7 +898,7 @@ mod tests {
 
     /// The batches of `body` as `text` says its integer columns are read, with no conversion: the decoding alone.
     fn decode_all(body: &[u8], schema: &SchemaRef, text: &[bool]) -> Vec<RecordBatch> {
-        let mut decoder = json_decoder(schema, text, false, JSON_ROWS, false).unwrap();
+        let mut decoder = json_decoder(schema, text, Spelled::Own, JSON_ROWS, false).unwrap();
         let (mut at, mut batches) = (0, Vec::new());
         while at < body.len() {
             let used = decoder.decode(&body[at..]).unwrap();
