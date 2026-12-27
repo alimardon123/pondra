@@ -1,0 +1,270 @@
+---
+title: Keep each row's history
+description: Keep one row for each version of a key, with the time span it was true, from a view or a feed of changes.
+setup: |
+  DROP MATERIALIZED VIEW IF EXISTS customers;
+  DROP MATERIALIZED VIEW IF EXISTS last_click;
+  DROP MATERIALIZED VIEW IF EXISTS member_moves;
+  DROP MATERIALIZED VIEW IF EXISTS accounts;
+  DROP TABLE IF EXISTS customer_changes;
+  DROP TABLE IF EXISTS clicks;
+  DROP TABLE IF EXISTS members;
+  DROP TABLE IF EXISTS lb_accounts_history;
+  CREATE TABLE customer_changes (id BIGINT, name VARCHAR, city VARCHAR, op VARCHAR, at BIGINT);
+  INSERT INTO customer_changes VALUES
+    (1, 'ann', 'paris', 'U', 1),
+    (1, 'ann', 'rome', 'U', 3),
+    (2, 'bob', 'nyc', 'U', 1)
+---
+
+A history keeps every version of a row, each with the time it started and the time it ended. Pondra keeps the
+versions in a materialized view, which takes in each change as it is written. Use one when a question asks what a
+row said at some time, such as which city a customer lived in on a given day.
+
+| You have | Use |
+|---|---|
+| changes to rows, one at a time, and the time of each | [Keep it as a view](#keep-it-as-a-view) |
+| a table that you change in place, and you want each change kept | [Versions from commits](#versions-from-commits) |
+| a log of changes copied from another system | [From a feed of changes](#from-a-feed-of-changes) |
+| only the newest row of each key, and no past | [Keep only the newest row per key](#keep-only-the-newest-row-per-key) |
+
+The examples start from three changes to two customers. Ann moved from Paris to Rome.
+
+```sql
+-- The changes to each customer, with the time of each
+SELECT * FROM customer_changes ORDER BY id, at;
+```
+
+```text
++----+------+-------+----+----+
+| id | name | city  | op | at |
++----+------+-------+----+----+
+| 1  | ann  | paris | U  | 1  |
+| 1  | ann  | rome  | U  | 3  |
+| 2  | bob  | nyc   | U  | 1  |
++----+------+-------+----+----+
+```
+
+## Keep only the newest row per key
+
+A materialized view with a key, and no `scd`, keeps each key's newest row of its query. The newest is the one with the
+greatest `sequence_by` value, or else the last one changed. A late row stays behind a newer one. This is the latest
+state, with no past. [Give rows a key](/pondra/guides/keys/) covers keys in general.
+
+```sql
+-- Clicks, each with a time
+CREATE TABLE clicks (u VARCHAR, page VARCHAR, ts BIGINT);
+
+-- The latest click per user, by ts
+CREATE MATERIALIZED VIEW last_click (PRIMARY KEY (u)) WITH (sequence_by = ts) AS
+  SELECT u, page, ts
+  FROM clicks;
+
+INSERT INTO clicks VALUES ('ann', 'home', 10), ('ann', 'cart', 20), ('bo', 'home', 5);
+
+-- An older click than 'cart': ann stays at 'cart'
+INSERT INTO clicks VALUES ('ann', 'late', 15);
+
+-- Work the view out now, so it has the late click
+REFRESH MATERIALIZED VIEW last_click;
+
+-- Ann at cart, 20; bo at home, 5
+SELECT * FROM last_click ORDER BY u;
+```
+
+```text
++-----+------+----+
+| u   | page | ts |
++-----+------+----+
+| ann | cart | 20 |
+| bo  | home | 5  |
++-----+------+----+
+```
+
+A key that leaves the answer, by a `DELETE` or a filter, leaves the view, and the row before it comes back if there is one.
+`delete_when` names a column, or a condition, that ends a key when its newest row holds it. That column isn't kept.
+
+## Keep it as a view
+
+A materialized view with `scd = 2` keeps every version of each key as the changes arrive. Each version gets its
+`__start_at` and `__end_at` when you read it. The key goes before `AS` as `(PRIMARY KEY (id))`. This is what Databricks
+calls `APPLY CHANGES … STORED AS SCD TYPE 2`, or a slowly changing dimension of type 2.
+
+`sequence_by` puts the versions in order, so one that arrives late still lands in its place. A version that `delete_when`
+holds for ends its key's history, and isn't shown.
+
+```sql
+-- Each customer's versions, with the time span each one held
+CREATE MATERIALIZED VIEW customers (PRIMARY KEY (id)) WITH (
+  scd = 2,
+  sequence_by = at,
+  delete_when = 'op = ''D'''
+) AS
+  SELECT id, name, city, op, at
+  FROM customer_changes;
+
+-- Ann moves to oslo, and bob leaves
+INSERT INTO customer_changes VALUES
+  (1, 'ann', 'oslo', 'U', 2),
+  (2, 'bob', NULL, 'D', 5);
+
+-- Work the view out now, so it has both changes
+REFRESH MATERIALIZED VIEW customers;
+
+-- Every version, with the time it started and ended
+SELECT id, city, __start_at, __end_at
+FROM customers
+ORDER BY id, __start_at;
+```
+
+```text
++----+-------+------------+----------+
+| id | city  | __start_at | __end_at |
++----+-------+------------+----------+
+| 1  | paris | 1          | 2        |
+| 1  | oslo  | 2          | 3        |
+| 1  | rome  | 3          |          |
+| 2  | nyc   | 1          | 5        |
++----+-------+------------+----------+
+```
+
+The current version of each key is the one with no `__end_at`: `WHERE __end_at IS NULL`. Bob's history ended with his
+delete, so he has none.
+
+### Versions from commits
+
+Without `sequence_by`, the view keeps a version of each key's row from each commit that changed it, with the commits'
+times as its span. A commit that changes nothing the view shows opens no version, and a key that leaves the answer ends its
+version.
+
+`track` names the columns whose change opens a version. A change to any other column updates the current version in
+place. `scd = 0` keeps each key's first row instead, until the key leaves.
+
+```sql
+-- Members, with two rows
+CREATE TABLE members (id BIGINT, name VARCHAR, city VARCHAR);
+
+INSERT INTO members VALUES (1, 'ann', 'paris'), (2, 'bob', 'nyc');
+
+-- A new version for each move: a change of city opens one
+CREATE MATERIALIZED VIEW member_moves (PRIMARY KEY (id))
+WITH (scd = 2, track = (city)) AS
+  SELECT id, name, city
+  FROM members;
+
+-- ann's paris version ends, and oslo begins
+UPDATE members SET city = 'oslo' WHERE id = 1;
+
+-- Not tracked: bob's version changes in place
+UPDATE members SET name = 'bobby' WHERE id = 2;
+
+-- ann's oslo version ends
+DELETE FROM members WHERE id = 1;
+
+-- Work the view out now, so it has all three changes
+REFRESH MATERIALIZED VIEW member_moves;
+
+-- Each version, and whether it is the current one
+SELECT id, name, city, __end_at IS NULL AS current
+FROM member_moves
+ORDER BY id, __start_at;
+```
+
+```text
++----+-------+-------+---------+
+| id | name  | city  | current |
++----+-------+-------+---------+
+| 1  | ann   | paris | false   |
+| 1  | ann   | oslo  | false   |
+| 2  | bobby | nyc   | true    |
++----+-------+-------+---------+
+```
+
+## From a feed of changes
+
+A change log copied out of another system has one row per change to a key, not one row per key. Lakebase's
+`lb_<table>_history`, an OLake history mode and Debezium's events written to files have this shape. A history view turns
+it into versions: it leaves out the before images, orders the versions by the log's sequence, and ends a key at its delete.
+
+```sql
+-- A history of account changes, with the change type of each row
+CREATE TABLE lb_accounts_history (
+  id              BIGINT,
+  plan            VARCHAR,
+  _pg_change_type VARCHAR,
+  _sort_by        BIGINT
+);
+
+INSERT INTO lb_accounts_history VALUES
+  (1, 'basic', 'insert', 1),
+  (2, 'basic', 'insert', 1),
+  (1, 'basic', 'update_preimage', 2),
+  (1, 'pro', 'update_postimage', 2),
+  (2, 'basic', 'delete', 3);
+
+-- Accounts as versions: an update's pre-image is left out
+CREATE MATERIALIZED VIEW accounts (PRIMARY KEY (id))
+WITH (
+  scd = 2,
+  sequence_by = _sort_by,
+  delete_when = '_pg_change_type = ''delete'''
+) AS
+  SELECT id, plan, _pg_change_type, _sort_by
+  FROM lb_accounts_history
+  WHERE _pg_change_type <> 'update_preimage';
+
+-- Work the view out now, so it has every change
+REFRESH MATERIALIZED VIEW accounts;
+
+-- The accounts there now
+SELECT id, plan
+FROM accounts
+WHERE __end_at IS NULL
+ORDER BY id;
+```
+
+```text
++----+------+
+| id | plan |
++----+------+
+| 1  | pro  |
++----+------+
+```
+
+The log holds five rows, and one account is there now. Say in the log's [comment](/pondra/sql/comment/) that a row is a change, so
+that nobody, an AI agent included, counts changes as accounts.
+
+## Ask what was true then
+
+A version holds from its `__start_at` up to its `__end_at`, and is still true while `__end_at` is empty.
+
+```sql
+-- The customers as they were at time 2
+SELECT id, city
+FROM customers
+WHERE 2 >= __start_at AND (2 < __end_at OR __end_at IS NULL)
+ORDER BY id;
+```
+
+```text
++----+-------+
+| id | city  |
++----+-------+
+| 1  | oslo  |
+| 2  | nyc   |
++----+-------+
+```
+
+## Good to know
+
+- A stored view can read a history view, and its rows are worked out as it is read. A materialized view on top of one is
+  allowed, and it runs its whole query again at each change. `EXPLAIN CREATE MATERIALIZED VIEW` shows how each step is kept.
+- A view with a key can take a moment to catch up with a write. `REFRESH MATERIALIZED VIEW` works it out now, so the next
+  read has the change. [Keep a view current](/pondra/guides/views/#know-when-a-view-may-be-behind) says when a view may be behind.
+
+## Related
+
+- [Give rows a key](/pondra/guides/keys/): keys, and the newest row by time.
+- [Follow every change](/pondra/guides/follow-changes/): the rows that went in and out of a view, as they happen.
+- [Read and restore the past](/pondra/guides/past/): the versions a table keeps for itself, with each change.
+- [Keep a view current](/pondra/guides/views/): materialized views, and how they follow their tables.
