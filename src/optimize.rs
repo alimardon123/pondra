@@ -121,6 +121,9 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     for r in rules.iter_mut().filter(|r| matches!(r.name(), "single_distinct_aggregation_to_group_by" | "decorrelate_lateral_join")) {
         *r = Arc::new(KeepTypes(r.clone()));
     }
+    for r in rules.iter_mut().filter(|r| r.name() == "single_distinct_aggregation_to_group_by") {
+        *r = Arc::new(crate::few_values::FewValues(r.clone()));
+    }
     for r in rules.iter_mut().filter(|r| r.name() == "propagate_empty_relation") {
         *r = Arc::new(crate::apart::Sides(r.clone())); // (a union's one side left, by its columns' places)
     }
@@ -3717,6 +3720,22 @@ impl Size {
         cut
     }
 
+    /// The same rows as `p` names their columns: one under another's name has its own values, not the other's.
+    fn named(self, p: &Projection) -> Size {
+        fn column(e: &Expr) -> Option<&Column> {
+            match e {
+                Expr::Column(c) => Some(c),
+                Expr::Alias(a) => column(&a.expr),
+                _ => None,
+            }
+        }
+        if p.expr.iter().all(|e| matches!(e, Expr::Column(_))) {
+            return self;
+        }
+        let columns = p.expr.iter().zip(p.schema.fields()).filter_map(|(e, f)| Some((f.name().as_str().into(), *self.columns.get(column(e)?.name.as_str())?)));
+        Size { columns: columns.collect(), ..self }
+    }
+
     /// The part of its rows a set of `keys` rows keeps, matched on `columns`: what the keys are of a column's values, the one
     /// with the most, for a key's rows match one value of each. `None` where no column's values are known.
     fn share_in<'a>(&self, keys: u64, columns: impl Iterator<Item = &'a Expr>) -> Option<f64> {
@@ -4263,6 +4282,7 @@ fn sized(plan: &LogicalPlan, weighed: bool) -> Option<Size> {
             }
             input.cut((input.rows as f64 * kept(&input, &split_conjunction(&f.predicate))).ceil() as u64)
         }
+        LogicalPlan::Projection(p) if weighed => size(&p.input)?.named(p),
         LogicalPlan::Projection(p) => size(&p.input)?,
         LogicalPlan::Window(w) if weighed => size(&w.input)?,
         LogicalPlan::SubqueryAlias(a) => size(&a.input)?,
@@ -4308,7 +4328,7 @@ fn sized(plan: &LogicalPlan, weighed: bool) -> Option<Size> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use datafusion::arrow::datatypes::Schema;
     use datafusion::prelude::{col, lit};
@@ -5191,7 +5211,7 @@ mod tests {
 
     /// A table as the lake counts one, with no rows: its rows, and each column's distinct values and range (`size`).
     #[derive(Debug)]
-    struct Counted(datafusion::arrow::datatypes::SchemaRef, datafusion::common::Statistics);
+    pub(crate) struct Counted(datafusion::arrow::datatypes::SchemaRef, datafusion::common::Statistics);
 
     #[async_trait::async_trait]
     impl datafusion::catalog::TableProvider for Counted {
@@ -5214,7 +5234,7 @@ mod tests {
     }
 
     /// A `Counted` of so many rows, each column's name, distinct values and greatest value given.
-    fn counted(rows: usize, columns: &[(&str, usize, i64)]) -> Arc<Counted> {
+    pub(crate) fn counted(rows: usize, columns: &[(&str, usize, i64)]) -> Arc<Counted> {
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
         use datafusion::common::{stats::Precision, ColumnStatistics, ScalarValue, Statistics};
         let schema = Arc::new(Schema::new(columns.iter().map(|c| Field::new(c.0, DataType::Int64, false)).collect::<Vec<_>>()));

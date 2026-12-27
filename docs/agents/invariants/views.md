@@ -239,6 +239,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    plain or materialized, …) is dropped first and made again whole (`remade`), as the plan says, or the apply's answer where only
    making it tells (`dropped_first`). What a stopped leader left goes together (`replace::drop_stale_staged`). `cargo test --lib a_view_set_`
    A query planned before the swap and scanned after it reads the old views whole (invariant 639).
+   A write that asks what follows its table takes the list of views and each one's table in two reads: where a table is gone by the
+   second, the list is read again (`views::tabled`), and the write isn't refused.
 611. **Counts of distinct values are kept from a change only on rows that are exactly their table's as of the last run** (`counted`,
    `rerun::exact_mark`, ADR-145). Such a view's every run, by key and whole too, reads its table as of its commit (`session_as_of`) and
    marks that commit with its own; a run whose last mark isn't its last run's works its groups out from the table. What came and what went
