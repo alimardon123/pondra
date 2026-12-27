@@ -157,3 +157,35 @@ SELECT id, v FROM rb_m WHERE id > 10 ORDER BY id
 ----
 11 NULL
 12 3
+
+# An UPDATE that takes no value of its FROM's rows changes a row once, however many of them match it
+statement ok
+CREATE TABLE rb_o (id INT PRIMARY KEY, shipped BOOLEAN, n INT)
+
+statement ok
+CREATE TABLE rb_i (o INT, what TEXT, q INT)
+
+statement ok
+INSERT INTO rb_o VALUES (1, false, 1), (2, false, 1), (3, false, 1)
+
+statement ok
+INSERT INTO rb_i VALUES (1, 'a', 2), (1, 'b', 3), (2, 'c', 4), (2, 'd', 4)
+
+query III rowsort
+UPDATE rb_o SET shipped = true, n = n + 1 FROM rb_i WHERE rb_i.o = rb_o.id RETURNING rb_o.id, rb_o.n, rb_o.shipped::int
+----
+1 2 1
+2 2 1
+
+statement error 21000 one row for each
+UPDATE rb_o SET n = n + q FROM rb_i WHERE rb_i.o = rb_o.id
+
+statement ok
+UPDATE rb_o AS x SET n = x.n + 10 FROM rb_i i JOIN rb_i j ON i.o = j.o WHERE i.o = x.id
+
+query III
+SELECT id, n, shipped::int FROM rb_o ORDER BY id
+----
+1 12 1
+2 12 1
+3 1 0

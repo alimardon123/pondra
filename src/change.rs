@@ -1443,11 +1443,11 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
     steady(lake, m, what, upto, scope).await?;
     let (t, a, s, on) = (format!("{} AS {}", crate::query::TARGET_NAME, q(&m.alias)), q(&m.alias), &m.source, &m.on); // (`query::TARGET`)
     // Each target row takes at most one source row (else which one's values?). A DELETE … USING deletes a row once
-    // however many match it, as Postgres does. An upsert's keys are unique by now (`first_of_each`, or refused above).
+    // however many match it, as Postgres does, and so does an UPDATE … FROM that takes no value of theirs (`sets_alone`). An upsert's keys are unique by now (`first_of_each`, or refused above).
     let twice = !m.semi && !upsert;
     let matched_twice = || match merge_stmt {
         true => crate::codes::coded("21000", "MERGE command cannot affect row a second time: ensure that not more than one source row matches any one target row"),
-        false => crate::codes::coded("21000", format!("{what}: a row of {table} matches more than one source row")),
+        false => crate::codes::coded("21000", format!("a row of {table} matches more than one source row, and the UPDATE takes its values from them: make its FROM give one row for each (add them up, or DISTINCT ON)")),
     };
     // An upsert whose writer a filter on the table's rows holds matched only the rows it reads. A key a row it doesn't read holds
     // conflicts all the same, as Postgres's does (its unique index sees every row): DO NOTHING skips that row, and DO UPDATE is
@@ -1458,7 +1458,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
     let unseen = (!conflict.is_empty() && scope.rows(&Privilege::Select, table).is_some()).then_some(&conflict);
     let updates = m.clauses.iter().any(|c| matches!(c.action, Action::Update(_)));
     let clauses = async {
-        if let Some(done) = one_pass(lake, table, meta, m, what, twice, upto, scope, &beside).await? {
+        if let Some(done) = one_pass(lake, table, meta, m, (what, merge_stmt), twice, upto, scope, &beside).await? {
             return done.ok_or_else(&matched_twice);
         }
         // (a target row a WHEN MATCHED takes for two source rows: one no clause takes changes nothing, as in `one_pass`. The CASE
@@ -1471,6 +1471,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         // NOT MATCHED clause reads each source row once; pondra.spark's insertInto(overwrite=True): 12-02 audit M5)
         let once = m.on.trim().eq_ignore_ascii_case("false") && m.clauses.iter().filter(|c| c.kind == Kind::NotMatched).count() <= 1;
         let drawn_here = || crate::codes::coded("0A000", format!("{what}: a source with a volatile function (random()) isn't taken here: its clauses read it one by one, so a row could be drawn differently for each and take two clauses or none. Work it out into a table first (CREATE TEMPORARY TABLE … AS SELECT …, random() AS r) and merge from that"));
+        let mut several = false;
         if twice && !takes.is_empty() {
             let twice = format!("SELECT {a}.{} FROM {t} JOIN {s} ON {on} WHERE CASE WHEN NOT coalesce(({on}), false) THEN 0 {} END > 0 GROUP BY 1 HAVING count(*) > 1 LIMIT 1", q(ROW_ID), takes.join(" "));
             let ctx = session(lake, &twice, upto, scope).await?;
@@ -1481,7 +1482,12 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
                 return Err(drawn_here());
             }
             if check.count().await? > 0 {
-                return Err(matched_twice());
+                let Writes::Set(set) = writes(meta, what, &m.clauses[0])? else { return Err(matched_twice()) };
+                let sql = chosen(meta, Some(set), None, &format!("FROM {t} JOIN {s} ON {on}"), &a, &[]);
+                several = !merge_stmt && sets_alone(crate::engine::sql(&session(lake, &sql, upto, scope).await?, &crate::asof::as_of(&sql)?).await?.logical_plan(), &m.alias);
+                if !several {
+                    return Err(matched_twice());
+                }
             }
         } else if m.clauses.len() > 1 && !upsert && !once {
             // (an upsert's source is its proposed rows, worked out once: `proposed_rows`)
@@ -1534,9 +1540,9 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
                     }
                 }
             };
-            // (a DELETE … USING joined for its RETURNING: a row deleted once, however many rows match it)
-            old.extend(if m.semi && !beside.is_empty() { first_matches(o)? } else { o });
-            new.extend(n);
+            // (a DELETE … USING joined for its RETURNING: a row deleted once, however many rows match it; an UPDATE's changed once)
+            old.extend(if several || m.semi && !beside.is_empty() { first_matches(o)? } else { o });
+            new.extend(if several { first_matches(n)? } else { n });
             others.extend(b);
         }
         if !beside.is_empty() {
@@ -1674,12 +1680,12 @@ fn writes<'c>(meta: &TableMeta, what: &str, c: &'c Clause) -> Result<Writes<'c>>
 
 /// A MERGE's clauses in one join, its source read once (zip1128/M1): `FROM s LEFT JOIN t` (`t JOIN s` when every clause
 /// is MATCHED), each row taking the first clause of its kind whose condition holds, as `merge`'s loop reads them, and
-/// (`twice`) the target rows matched twice found in the same answer: `Some(None)` then. Its rows split by clause into old
-/// and new as `select_as` gives them. None where it saves no join, or where the clauses read with different scopes (a
+/// (`twice`) the target rows matched twice found in the same answer: `Some(None)` then, but for an UPDATE … FROM that changes
+/// each of them alike (`sets_alone`). Its rows split by clause into old and new as `select_as` gives them. None where it saves no join, or where the clauses read with different scopes (a
 /// filter on the table's rows in a grant: UPDATE's, DELETE's and INSERT's differ), or for WHEN NOT MATCHED BY SOURCE and
 /// DELETE … USING: `merge` runs a join for each clause there.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &str, twice: bool, upto: u64, scope: &crate::rights::Scope, beside: &[(String, String)]) -> Result<Option<Option<(Vec<RecordBatch>, Vec<RecordBatch>)>>> {
+async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, (what, merge_stmt): (&str, bool), twice: bool, upto: u64, scope: &crate::rights::Scope, beside: &[(String, String)]) -> Result<Option<Option<(Vec<RecordBatch>, Vec<RecordBatch>)>>> {
     use datafusion::arrow::array::AsArray;
     use datafusion::arrow::datatypes::Int64Type;
     // (a NOT MATCHED clause's bare name is the source's, read as such only where it sees the source alone: `sourced` left one)
@@ -1786,10 +1792,11 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
         return Err(unsteady(what, "a WHEN"));
     }
     draws_apart(planned.logical_plan())?;
+    let alone = !merge_stmt && sets_alone(planned.logical_plan(), &m.alias);
     let mut answer = planned.execute_stream().await?;
     let zone = crate::write::zone_of(&ctx);
     let (mut old, mut new_rows, mut others) = (vec![vec![]; writes.len()], vec![vec![]; writes.len()], vec![vec![]; writes.len()]);
-    let mut seen = std::collections::HashSet::new();
+    let (mut seen, mut several) = (std::collections::HashSet::new(), false);
     while let Some(b) = answer.next().await {
         let b = b?;
         let clause = b.column_by_name("__clause").context("__clause?")?;
@@ -1801,9 +1808,10 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
             let rows = datafusion::arrow::compute::filter_record_batch(&b, &take)?;
             // A target row changed twice, by a WHEN MATCHED that takes a second source row's match, is refused, as Postgres
             // refuses it; a match no clause takes, or one only NOT MATCHED clauses look at, changes nothing (11-29 audit L1).
-            if twice && m.clauses[i].kind == Kind::Matched {
+            if twice && !several && m.clauses[i].kind == Kind::Matched {
                 let ids = rows.column_by_name(&format!("__s{ROW_ID}")).and_then(|c| c.as_primitive_opt::<Int64Type>()).context("__s_row_id?")?;
-                if ids.iter().flatten().any(|id| !seen.insert(id)) {
+                several = ids.iter().flatten().any(|id| !seen.insert(id));
+                if several && !alone {
                     return Ok(Some(None));
                 }
             }
@@ -1820,7 +1828,25 @@ async fn one_pass(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, what: &
     if !beside.is_empty() {
         crate::returning::read_beside(others.concat());
     }
-    Ok(Some(Some((old.concat(), new_rows.concat()))))
+    let (old, new) = (old.concat(), new_rows.concat());
+    Ok(Some(Some(if several { (first_matches(old)?, first_matches(new)?) } else { (old, new) })))
+}
+
+/// Does an UPDATE … FROM work its new values (`__n…`) out of the table's own row alone, so that they are the same whichever row of
+/// its FROM matches, and a row that several match is changed once, as a DELETE … USING's is deleted once (`UPDATE orders SET
+/// shipped = true FROM items WHERE items.order_id = orders.id`)? `plan`: the change's query; `alias`: the table's name in it.
+fn sets_alone(plan: &datafusion::logical_expr::LogicalPlan, alias: &str) -> bool {
+    use datafusion::logical_expr::{Expr, LogicalPlan};
+    let LogicalPlan::Projection(p) = plan else { return false };
+    let own = |c: &datafusion::common::Column| c.relation.as_ref().is_some_and(|r| r.table() == alias);
+    p.expr.iter().filter(|e| matches!(e, Expr::Alias(a) if a.name.starts_with("__n"))).all(|e| {
+        !e.is_volatile()
+            && !crate::optimize::any_in(e, &mut |e| match e {
+                Expr::Column(c) | Expr::OuterReferenceColumn(_, c) => !own(c),
+                Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) => true, // (what of its outer rows it reads isn't looked at)
+                _ => false,
+            })
+    })
 }
 
 /// Clause `i`'s rows of a one-pass MERGE (`one_pass`) under the names `part` reads (`__n_{c}`): the clause's own value for a

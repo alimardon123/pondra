@@ -3177,6 +3177,14 @@ impl VisitorMut for Aliased {
             self.params.truncate(self.params.len().saturating_sub(n));
             return ControlFlow::Continue(());
         }
+        // (`rb_t.tags[1]`: as the parser reads it again)
+        if let Expr::CompoundFieldAccess { root, access_chain } = e {
+            if let Expr::CompoundIdentifier(ids) = root.as_mut() {
+                let after = ids.split_off(1);
+                access_chain.splice(0..0, after.into_iter().map(|i| AccessExpr::Dot(Expr::Identifier(i))));
+                **root = Expr::Identifier(ids.remove(0));
+            }
+        }
         or_break(self.refer(e))
     }
 }

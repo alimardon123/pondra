@@ -506,8 +506,9 @@ zeros.
   name that two of the tables have needs its table before it (`42702` without).
 - A change is one commit made from one snapshot. Two changes to the same rows, from different nodes at once, don't
   lose either.
-- A row of the table that matches two rows of the `FROM` table is refused, and nothing changes. Add the rows up first
-  in a query, so that each row matches once.
+- A row of the table that matches two rows of the `FROM` table is refused (`21000`) when the `SET` reads that table, and
+  nothing changes. Add the rows up first in a query, so that each row matches once. When the `SET` reads the changed
+  table alone, as in `SET shipped = true`, the row is changed once, however many rows it matches.
 - A column the table doesn't have is refused (`42703`).
 - A retry can't change a row twice if you give the statement a job id. See [A job id](/pondra/sql/insert/#a-job-id).
 - Python, JavaScript and PySpark have a method for setting columns to values and for a `WHERE`. A `FROM`

@@ -18927,7 +18927,7 @@ mod tests {
                 assert_eq!(rows(t).await, ["2:4:b", "3:4:c", "4:40:d", "5:-:none", "6:9:new"], "{t}");
                 for (twice, code, words) in [
                     (format!("MERGE INTO {t} USING (VALUES (2), (2)) AS s(id) ON {t}.id = s.id WHEN MATCHED THEN UPDATE SET v = 0 WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)"), "21000", "MERGE command cannot affect row a second time"),
-                    (format!("UPDATE {t} SET v = 0 FROM (VALUES (4), (4)) AS s(id) WHERE {t}.id = s.id"), "", "matches more than one source row"),
+                    (format!("UPDATE {t} SET v = s.id FROM (VALUES (4), (4)) AS s(id) WHERE {t}.id = s.id"), "21000", "matches more than one source row"),
                     // (a NOT MATCHED clause sees the source alone: the target's columns aren't NULL there, they aren't in scope)
                     (format!("MERGE INTO {t} USING (VALUES (8, 1)) AS s(id, x) ON {t}.id = s.id WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.id, {t}.v, 'z')"), "", "No field named"),
                 ] {
@@ -18935,6 +18935,10 @@ mod tests {
                     assert!(why.contains(words) && (code.is_empty() || got == code), "{twice}: {got} {why}");
                 }
                 assert_eq!(rows(t).await, ["2:4:b", "3:4:c", "4:40:d", "5:-:none", "6:9:new"], "{t}: nothing written");
+                // (an UPDATE that takes no value of the rows that match changes a row once, as a DELETE … USING deletes it once)
+                run(format!("UPDATE {t} SET v = {t}.v + 1 FROM (VALUES (4), (4), (4)) AS s(id) WHERE {t}.id = s.id")).await.unwrap_or_else(|e| panic!("{t}: {e:?}"));
+                assert_eq!(rows(t).await, ["2:4:b", "3:4:c", "4:41:d", "5:-:none", "6:9:new"], "{t}: changed once");
+                run(format!("UPDATE {t} SET v = 40 FROM (VALUES (4), (4)) AS s(id) WHERE {t}.id = s.id")).await.unwrap_or_else(|e| panic!("{t}: {e:?}"));
                 // (dbt's MERGE: a NOT MATCHED clause's bare names are the source's, the one table it sees, though the target has them too)
                 let dbt = format!("merge into {t} as DBT_INTERNAL_DEST using (VALUES (6, 60, 'six'), (9, 90, 'nine')) as DBT_INTERNAL_SOURCE(id, v, s) \
                     on (DBT_INTERNAL_SOURCE.id = DBT_INTERNAL_DEST.id) when matched then update set v = DBT_INTERNAL_SOURCE.v \
