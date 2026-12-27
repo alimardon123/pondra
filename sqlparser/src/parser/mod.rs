@@ -1406,6 +1406,11 @@ impl<'a> Parser<'a> {
         debug!("parsing expr");
         let mut expr = self.parse_prefix()?;
 
+        // (nothing follows on a value of a list: it is whole)
+        if matches!(self.peek_token_ref().token, Token::Comma | Token::RParen) {
+            return Ok(expr);
+        }
+
         expr = self.parse_compound_expr(expr, vec![])?;
 
         // Parse an optional collation cast operator following `expr`.
@@ -1721,6 +1726,27 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Whether the expression that begins here can be a text of a named type (`DATE '2020-05-20'`), told by its tokens. A
+    /// type begins with a word, and a word that is no keyword names a custom type, which a typed text has only as an array
+    /// (`mood[] '{}'`) or as `xml`. Most expressions are a literal, a column or a call: reading each as a type first fails,
+    /// and writes a message that nobody reads.
+    fn may_begin_with_a_type(&self) -> bool {
+        let mut tokens = self.tokens.iter().skip(self.index).map(|t| &t.token).filter(|t| !matches!(t, Token::Whitespace(_)));
+        match tokens.next() {
+            Some(Token::Word(w)) if w.keyword == Keyword::NoKeyword && !w.value.eq_ignore_ascii_case("xml") => {}
+            first => return matches!(first, Some(Token::Word(_))),
+        }
+        loop {
+            match tokens.next() {
+                Some(Token::Period) if matches!(tokens.next(), Some(Token::Word(_))) => {}
+                Some(Token::LParen) => break, // (its modifiers: words, numbers and texts)
+                after => return matches!(after, Some(Token::Period | Token::LBracket)),
+            }
+        }
+        let closed = tokens.find(|t| !matches!(t, Token::Word(_) | Token::Number(..) | Token::SingleQuotedString(_) | Token::Comma));
+        closed == Some(&Token::RParen) && tokens.next() == Some(&Token::LBracket)
+    }
+
     /// Parse an expression prefix.
     pub fn parse_prefix(&mut self) -> Result<Expr, ParserError> {
         // allow the dialect to override prefix parsing
@@ -1745,7 +1771,11 @@ impl<'a> Parser<'a> {
         // name is not followed by a string literal, but in fact in PostgreSQL it is a valid
         // expression that should parse as the column name "date".
         let loc = self.peek_token_ref().span.start;
+        let typed = self.may_begin_with_a_type();
         let opt_expr = self.maybe_parse(|parser| {
+            if !typed {
+                return Err(ParserError::ParserError(String::new()));
+            }
             match parser.parse_data_type()? {
                 DataType::Interval { .. } => parser.parse_interval(),
                 // PostgreSQL allows almost any identifier to be used as custom data type name,
@@ -21438,5 +21468,41 @@ mod tests {
         // (a word read as a name inside others that are)
         let names = format!("SELECT {}interval{}", "INTERVAL(".repeat(20), ")".repeat(20));
         assert!(Parser::parse_sql(&PostgreSqlDialect {}, &names).is_ok());
+    }
+
+    /// `may_begin_with_a_type` leaves out no text of a named type: of every row of five of these tokens, the ones that read
+    /// as one begin with what it lets by. A value of a list that ends at a comma or a bracket is read as it was.
+    #[test]
+    fn a_typed_text_begins_with_a_type() {
+        let words = [
+            "mood", "\"Mood\"", "xml", "int", "interval", ".", "(", ")", "[", "]", "1", "'x'", ",",
+        ];
+        let dialects = [&GenericDialect {} as &dyn Dialect, &PostgreSqlDialect {}];
+        let (mut read, mut let_by) = (0, 0);
+        for n in 0..words.len().pow(5) {
+            let row = (0..5u32).map(|at| words[n / words.len().pow(at) % words.len()]);
+            let sql = row.collect::<Vec<_>>().join(" ");
+            let dialect = dialects[n % 2];
+            let mut parser = Parser::new(dialect).try_with_sql(&sql).unwrap();
+            let may = parser.may_begin_with_a_type();
+            let typed = parser.maybe_parse(|parser| match parser.parse_data_type()? {
+                DataType::Interval { .. } => parser.parse_interval(),
+                DataType::Custom(name, modifiers)
+                    if !modifiers.is_empty() || !Parser::is_simple_unquoted_object_name(&name, "xml") =>
+                {
+                    parser.expected_ref("a type of ours", parser.peek_token_ref())
+                }
+                _ => Ok(Expr::Value(parser.parse_value()?)),
+            });
+            let typed = typed.unwrap().is_some();
+            assert!(may || !typed, "{sql}");
+            read += typed as usize;
+            let_by += may as usize;
+        }
+        assert!(read > 10_000 && let_by < words.len().pow(5) / 2, "{read} {let_by}");
+        for sql in ["mood[] '{}'", "a.mood[] '{}'", "mood(3)[] '{}'", "xml '<a/>'", "DATE '2020-05-20'"] {
+            let read = Parser::new(&GenericDialect {}).try_with_sql(sql).unwrap().parse_expr();
+            assert!(matches!(read, Ok(Expr::TypedString(_))), "{sql}: {read:?}");
+        }
     }
 }

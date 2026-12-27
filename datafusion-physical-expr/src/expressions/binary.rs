@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
+
 mod kernels;
 
 use crate::PhysicalExpr;
@@ -517,8 +519,37 @@ where
     }
 }
 
+/// Whether an operator gives a BOOLEAN whatever it is given (`BinaryTypeCoercer`'s own rules say so of each of these).
+fn gives_boolean(op: Operator) -> bool {
+    use Operator::*;
+    matches!(
+        op,
+        And | Or
+            | Eq
+            | NotEq
+            | Lt
+            | LtEq
+            | Gt
+            | GtEq
+            | IsDistinctFrom
+            | IsNotDistinctFrom
+            | LikeMatch
+            | ILikeMatch
+            | NotLikeMatch
+            | NotILikeMatch
+            | RegexMatch
+            | RegexIMatch
+            | RegexNotMatch
+            | RegexNotIMatch
+    )
+}
+
 impl PhysicalExpr for BinaryExpr {
     fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
+        // (whatever is below it: a chain of ANDs asks each level for its type, on every batch)
+        if gives_boolean(self.op) {
+            return Ok(DataType::Boolean);
+        }
         BinaryTypeCoercer::new(
             &self.left.data_type(input_schema)?,
             &self.op,
@@ -1387,6 +1418,25 @@ mod tests {
     use arrow::array::BooleanArray;
     use arrow::compute::SortOptions;
     use datafusion_expr::col as logical_col;
+
+    /// The operators whose type is told as BOOLEAN without their parts are the ones that the rules say give one.
+    #[test]
+    fn the_operators_that_give_a_boolean() {
+        use Operator::*;
+        let every = [
+            Eq, NotEq, Lt, LtEq, Gt, GtEq, Plus, Minus, Multiply, Divide, Modulo, And, Or,
+            IsDistinctFrom, IsNotDistinctFrom, RegexMatch, RegexIMatch, RegexNotMatch,
+            RegexNotIMatch, LikeMatch, ILikeMatch, NotLikeMatch, NotILikeMatch, BitwiseAnd,
+            BitwiseOr, BitwiseXor, BitwiseShiftRight, BitwiseShiftLeft, StringConcat,
+        ];
+        for op in every {
+            let types = [DataType::Boolean, DataType::Int32, DataType::Utf8, DataType::Null];
+            let mut given = types.iter().filter_map(|t| {
+                BinaryTypeCoercer::new(t, &op, t).get_result_type().ok()
+            });
+            assert_eq!(given.all(|t| t == DataType::Boolean), gives_boolean(op), "{op}");
+        }
+    }
 
     #[test]
     fn test_arithmetic_ordering_overflow() -> Result<()> {

@@ -287,6 +287,9 @@ impl<'a> BinaryTypeCoercer<'a> {
             return Ok(Signature { lhs, rhs, ret });
         }
         Plus | Minus | Multiply | Divide | Modulo  =>  {
+            if let Some(number) = of_numbers(lhs, rhs) {
+                return Ok(Signature::uniform(number));
+            }
             if let Ok(ret) = self.get_result(lhs, rhs) {
 
                 // Temporal arithmetic, e.g. Date32 + Interval
@@ -395,6 +398,18 @@ fn is_time_interval_arithmetic(lhs: &DataType, rhs: &DataType, op: &Operator) ->
         // `interval - time` is not meaningful, so only `time - interval` is accepted.
         Operator::Minus => matches!((lhs, rhs), (Time32(_) | Time64(_), Interval(_))),
         _ => false,
+    }
+}
+
+/// The type that arithmetic on two whole numbers or floats is worked out in, and gives. The kernels give the type they
+/// take, so it is told without them: `get_result` runs one on two arrays made for it, and an expression's type is asked
+/// for at each of its levels, by each step of a plan, so that a sum of 800 terms took seconds to plan.
+fn of_numbers(lhs: &DataType, rhs: &DataType) -> Option<DataType> {
+    let plain = |t: &DataType| t.is_integer() || t.is_floating();
+    match plain(lhs) && plain(rhs) {
+        true if lhs == rhs => Some(lhs.clone()),
+        true => mathematics_numerical_coercion(lhs, rhs),
+        false => None,
     }
 }
 
