@@ -21,7 +21,7 @@ use crate::app::App;
 use crate::write::Stmt;
 use anyhow::{bail, Context, Result};
 use crate::text::{quoted, ROW_ID};
-use datafusion::arrow::array::{ArrayRef, AsArray, StringArray, UInt32Array};
+use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, StringArray, UInt32Array};
 use datafusion::arrow::compute::{concat_batches, filter_record_batch};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Int64Type, Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
@@ -38,6 +38,11 @@ const ROWS: &str = "__returning";
 const BESIDE: &str = "__beside";
 /// What was done with a MERGE's row, as `merge_action()` says it, in those rows.
 const ACTION: &str = "__beside_merge_action";
+
+/// Postgres's column of who last locked a row: 0 in one an INSERT adds and in an UPDATE's new row, and no 0 in one its ON CONFLICT DO
+/// UPDATE changes or a DELETE takes, so `RETURNING (xmax = 0) AS inserted` tells an upsert's two outcomes apart. RETURNING alone
+/// has it here.
+const XMAX: &str = "xmax";
 
 /// A write with RETURNING, taken apart.
 pub struct Returning {
@@ -106,6 +111,8 @@ struct Read {
     beside: Vec<(String, FieldRef)>,
     /// Is `merge_action()` asked?
     action: bool,
+    /// Is `xmax` (`XMAX`)?
+    xmax: bool,
     /// How many tables stand beside, a FULL JOIN's merged columns among them (`heading`, `Shown::merged`).
     tables: usize,
 }
@@ -113,7 +120,8 @@ struct Read {
 impl Read {
     fn schema(&self) -> SchemaRef {
         let action = self.action.then(|| Arc::new(Field::new(ACTION, DataType::Utf8, false)));
-        Arc::new(Schema::new(self.own.fields().iter().chain(self.beside.iter().map(|(_, f)| f)).cloned().chain(action).collect::<Vec<_>>()))
+        let xmax = self.xmax.then(|| Arc::new(Field::new(XMAX, DataType::Int64, false)));
+        Arc::new(Schema::new(self.own.fields().iter().chain(self.beside.iter().map(|(_, f)| f)).cloned().chain(action).chain(xmax).collect::<Vec<_>>()))
     }
 }
 
@@ -187,7 +195,7 @@ impl Waiting {
         };
         let own = written.iter().flat_map(|(rows, _)| *rows).map(|b| crate::query::conform(b, &self.read.own)).collect::<Result<Vec<_>>>()?;
         let own = concat_batches(&self.read.own, &own)?;
-        if self.read.beside.is_empty() && !self.read.action {
+        if self.read.beside.is_empty() && !self.read.action && !self.read.xmax {
             return Ok(own);
         }
         // (each written row's id, and whether it was deleted: a new row without one is a row the MERGE inserted)
@@ -200,6 +208,11 @@ impl Waiting {
                 (Some(_), _) => "UPDATE",
                 (None, _) => "INSERT",
             }))));
+        }
+        if self.read.xmax {
+            // (a row an INSERT adds has no id yet, one it changes its own: `txn::tally` counts them so)
+            let locked = |(id, gone): &(Option<i64>, bool)| *gone || self.kind == Kind::Insert && id.is_some();
+            columns.push(Arc::new(Int64Array::from_iter_values(each.iter().map(|row| i64::from(locked(row))))));
         }
         Ok(RecordBatch::try_new_with_options(self.read.schema(), columns, &RecordBatchOptions::new().with_row_count(Some(each.len())))?)
     }
@@ -389,7 +402,7 @@ impl Returning {
             Kind::Merge => seen.iter().cloned().chain(ours()).collect(),
             _ => ours().chain(seen.iter().cloned()).collect(),
         };
-        let mut names = Names { r: self, own: &own, shown: &shown, seen: &seen, used: vec![], action: false, inner: vec![], lambdas: 0, chains: vec![], refused: None };
+        let mut names = Names { r: self, own: &own, shown: &shown, seen: &seen, used: vec![], action: false, inner: vec![], lambdas: 0, chains: vec![], xmax: false, refused: None };
         let mut items = vec![];
         for item in &self.items {
             let (o, columns) = match item {
@@ -432,15 +445,28 @@ impl Returning {
                 }
             }
         }
+        let (action, xmax) = (names.action, names.xmax);
         if let Some(e) = names.refused {
             return Err(e);
+        }
+        // (a `*` leaves it out, as Postgres's does)
+        for item in items.iter_mut().filter(|_| xmax) {
+            if let SelectItem::Wildcard(o) = item {
+                let mut out = match o.opt_exclude.take() {
+                    None => vec![],
+                    Some(ast::ExcludeSelectItem::Single(one)) => vec![one],
+                    Some(ast::ExcludeSelectItem::Multiple(all)) => all,
+                };
+                out.push(ast::ObjectName::from(vec![ast::Ident::new(XMAX)]));
+                o.opt_exclude = Some(ast::ExcludeSelectItem::Multiple(out));
+            }
         }
         let read = names.used.iter().map(|(table, c, plain)| {
             let (sql, field) = shown.column(*table, c).with_context(|| format!("no column {c}"))?;
             let name = if *plain { c.clone() } else { under(table - 1, c) };
             Ok((sql, Arc::new(field.as_ref().clone().with_name(name).with_nullable(true))))
         }).collect::<Result<_>>()?;
-        Ok(Read { items, own: own.clone(), beside: read, action: names.action, tables: beside.len() + shown.merged.len() })
+        Ok(Read { items, own: own.clone(), beside: read, action, xmax, tables: beside.len() + shown.merged.len() })
     }
 
     /// The table a qualifier names: 0 the write's own, 1 the first beside it, and so on.
@@ -478,6 +504,8 @@ struct Names<'a> {
     lambdas: usize,
     /// What follows each value the walk is in (`t.list[1].name`), read as its own (`pre_visit_expr`).
     chains: Vec<Vec<ast::AccessExpr>>,
+    /// Is `xmax` asked, which is no column of the table?
+    xmax: bool,
     refused: Option<anyhow::Error>,
 }
 
@@ -490,7 +518,10 @@ impl Names<'_> {
     /// The column `c` of a table (`Returning::table`), as the rows have it.
     fn column(&mut self, table: usize, c: &str) -> Expr {
         let name = match table {
-            0 => c.to_string(),
+            0 => {
+                self.xmax |= c == XMAX && self.own.field_with_name(c).is_err();
+                c.to_string()
+            }
             table => {
                 if self.shown.column(table, c).is_none() {
                     let of = self.r.beside[table - 1].names.last().map_or(String::new(), |n| n.join("."));
@@ -522,6 +553,7 @@ impl Names<'_> {
         let c = crate::text::ident(i);
         match self.having(&c)[..] {
             [table] if table > 0 => self.takes(table, &c, true),
+            [] if c == XMAX => self.xmax = true,
             _ => {}
         }
     }
@@ -534,6 +566,7 @@ impl Names<'_> {
         let c = crate::text::ident(i);
         match self.having(&c)[..] {
             [] if self.r.kind == Kind::Merge && c == "merge_action" => Some(self.done()), // (DuckDB's: a column, not a call)
+            [] if c == XMAX => Some(self.column(0, &c)),
             [] | [0] => None,
             [table] => Some(self.column(table, &c)),
             _ => {
@@ -761,8 +794,8 @@ async fn write(app: &App, r: &Returning, table: &str, stmt: Stmt, job: Option<St
     crate::txn::alone(app, &r.write, stmt, job, files, by).await
 }
 
-/// The table a write changes, as the lake names it, and its columns as RETURNING sees them: as SQL names them, with no
-/// system columns and no `_deleted`, as `*` reads them. What it can't answer for is refused by name.
+/// A write's table and its columns as SQL names them, with no system columns and no `_deleted`, as `*` reads them. What it can't
+/// answer for is refused by name.
 async fn target(app: &App, r: &Returning, stmt: &Stmt) -> Result<(String, SchemaRef)> {
     let table = stmt.table();
     // (SQL's order)

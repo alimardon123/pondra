@@ -1439,12 +1439,9 @@ impl Backend {
         let placed = crate::text::object_of(&placed); // (by its name, not as SQL writes it: `"Vv"` is Vv, `"public"."vv"` is public.vv)
         if let Ok(rules) = crate::temp::rules_of(&placed) {
             // (this session's temporary table shadows a lake's of the name, and takes a COPY as it takes an INSERT: with no right
-            // asked, at once in a transaction too)
-            crate::txn::gate(&self.app.lake, &format!("COPY {} FROM STDIN", c.table)).map_err(self.err())?;
+            // asked, in a READ ONLY transaction too, which a word that writes nothing goes through)
+            crate::txn::gate(&self.app.lake, "SELECT").map_err(self.err())?;
             let n = c.fills(&placed, &rules, &self.scope()).map_err(self.err())?.len();
-            if crate::temp::outlives_rollback(&placed) {
-                let _ = client.feed(notice(crate::answer::Notice::notice(COPIED_AT_ONCE))).await; // (as below)
-            }
             return Ok((Copy { table: placed, temporary: true, ..c }, n, None));
         }
         crate::writer::may(&self.who(), &crate::auth::catalog_name(&placed), None, deletes(&c)).map_err(self.err())?; // (the caller's rights before anything else: the row doors' one check)
