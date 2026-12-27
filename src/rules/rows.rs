@@ -53,21 +53,22 @@ pub(crate) fn plain_values(query: &str) -> Option<ast::Values> {
 /// A query that is one row of `VALUES`: its rows can't hold a key twice (`change::merge` asks nothing more of them).
 pub(crate) fn one_row(q: &ast::Query) -> bool { values_of(q).is_some_and(|v| v.rows.len() == 1) }
 
-/// The width of a query that is one row of `VALUES` whose values read nothing but themselves: no subquery, and no
-/// function but the statement's time (`now()`, `current_date`, …), where a function may be a routine that reads a table.
-/// A one-row upsert's row is worked out once, before its key's lock (`txn::upsert_point`), so a value that read a table
-/// would read it before the lock, where the planned MERGE reads it after: such a row stays with the planned MERGE.
-/// None for any other query. `write::parse` asks it once, of the statement it parsed (`change::Upsert::row`).
-pub(crate) fn constant_width(q: &ast::Query) -> Option<usize> {
+/// The width of the rows of a query that is `VALUES` whose values read nothing but themselves, and how many they are: no subquery, and
+/// no function but the statement's time (`now()`, `current_date`, …), where a function may be a routine that reads a table.
+/// An upsert's rows are worked out once, before their keys' locks (`txn::upsert_point`), so a value that read a table
+/// would read it before the lock, where the planned MERGE reads it after: such rows stay with the planned MERGE.
+/// None for any other query, and for more rows than are looked up at once. `write::parse` asks it once, of the statement it parsed
+/// (`change::Upsert::rows`).
+pub(crate) fn constant_rows(q: &ast::Query) -> Option<(usize, usize)> {
     const TIME: [&str; 6] = ["now", "current_timestamp", "current_date", "current_time", "localtimestamp", "localtime"];
-    let v = values_of(q)?;
-    let [row] = v.rows.as_slice() else { return None };
+    let v = values_of(q).filter(|v| v.rows.len() <= crate::serve::BATCH)?;
+    let width = v.rows.first()?.len();
     let reads = crate::walk::visit_expressions(v, |e| match e {
         ast::Expr::Subquery(_) | ast::Expr::Exists { .. } | ast::Expr::InSubquery { .. } => std::ops::ControlFlow::Break(()),
         ast::Expr::Function(f) if !TIME.iter().any(|t| f.name.to_string().eq_ignore_ascii_case(t)) => std::ops::ControlFlow::Break(()),
         _ => std::ops::ControlFlow::Continue(()),
     });
-    reads.is_continue().then_some(row.len())
+    (reads.is_continue() && v.rows.iter().all(|r| r.len() == width)).then_some((width, v.rows.len()))
 }
 
 /// The width of a parsed query's rows, when the query fixes it: a plain `VALUES` whose rows share one width, or a query
@@ -386,12 +387,14 @@ mod tests {
         assert_eq!(rows_width("VALUES (1) ORDER BY 1"), None);
         assert!(one_row(&parsed("VALUES (1, 'a')")) && !one_row(&parsed("VALUES (1), (2)")) && !one_row(&parsed("SELECT 1")) && !one_row(&parsed("VALUES (1) ORDER BY 1")));
         assert!(defaulted(&parsed("VALUES (1, DEFAULT), (2, DEFAULT)"), 1) && !defaulted(&parsed("VALUES (1, DEFAULT), (2, 3)"), 1));
-        assert_eq!(constant_width(&parsed("VALUES (1, 'a', -2.5, CAST('3' AS INT), DATE '2026-10-25', now(), CURRENT_DATE, $1)")), Some(8));
-        assert_eq!(constant_width(&parsed("VALUES (1, (SELECT n FROM c WHERE id = 1) + 1)")), None);
-        assert_eq!(constant_width(&parsed("VALUES ((SELECT max(id) + 1 FROM t), 'x')")), None);
-        assert_eq!(constant_width(&parsed("VALUES (1, lookup(2))")), None);
-        assert_eq!(constant_width(&parsed("VALUES (1, EXISTS (SELECT 1))")), None);
-        assert_eq!(constant_width(&parsed("VALUES (1), (2)")), None);
+        assert_eq!(constant_rows(&parsed("VALUES (1, 'a', -2.5, CAST('3' AS INT), DATE '2026-10-25', now(), CURRENT_DATE, $1)")), Some((8, 1)));
+        assert_eq!(constant_rows(&parsed("VALUES (1, (SELECT n FROM c WHERE id = 1) + 1)")), None);
+        assert_eq!(constant_rows(&parsed("VALUES ((SELECT max(id) + 1 FROM t), 'x')")), None);
+        assert_eq!(constant_rows(&parsed("VALUES (1, lookup(2))")), None);
+        assert_eq!(constant_rows(&parsed("VALUES (1, EXISTS (SELECT 1))")), None);
+        assert_eq!(constant_rows(&parsed("VALUES (1, 2), (2, 3), (4, 5)")), Some((2, 3)));
+        assert_eq!(constant_rows(&parsed("VALUES (1, 2), (2)")), None);
+        assert_eq!(constant_rows(&parsed("VALUES (1, 2), (2, (SELECT 1))")), None);
         let names: Vec<String> = ["a", "b", "c"].iter().map(|n| n.to_string()).collect();
         assert_eq!(implicit(&names, Some(1)), ["a"]);
         assert_eq!(implicit(&names, Some(2)), ["a", "b"]);

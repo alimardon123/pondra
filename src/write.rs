@@ -1119,7 +1119,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                 (ast::SqliteOnConflict::Replace, None) => Some((vec![], None)), // (an empty SET: every column the rows give, `Upsert::merge`)
                 (other, None) => return Some(Stmt::Invalid(format!("INSERT {other}: Pondra takes INSERT OR IGNORE and INSERT OR REPLACE, or ON CONFLICT (…) DO …"))),
             };
-            let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: crate::text::print(&*q), on: vec![], constraint: None, update, parsed: q };
+            let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), rows: crate::rules::rows::constant_rows(&q), query: crate::text::print(&*q), on: vec![], constraint: None, update, parsed: q };
             Stmt::Merge(Box::new(crate::change::upsert_of(object(&t), upsert, printed(text))))
         }
         Statement::Insert(ast::Insert { table: ast::TableObject::TableName(t), source: Some(q), columns, on: Some(on), .. }) => match on {
@@ -1136,7 +1136,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
                         _ => None,
                     }).collect::<Option<Vec<_>>>()?, u.selection.map(|w| crate::text::print(&w)))),
                 };
-                let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), row: crate::rules::rows::constant_width(&q), query: crate::text::print(&*q), on, constraint, update, parsed: q };
+                let upsert = crate::change::Upsert { columns: columns.iter().map(object).collect(), rows: crate::rules::rows::constant_rows(&q), query: crate::text::print(&*q), on, constraint, update, parsed: q };
                 Stmt::Merge(Box::new(crate::change::upsert_of(object(&t), upsert, printed(text))))
             }
             _ => Stmt::Invalid("ON DUPLICATE KEY UPDATE is MySQL's: write INSERT … ON CONFLICT (…) DO UPDATE SET …, or MERGE".into()),
@@ -2126,8 +2126,8 @@ pub async fn whole_rows(lake: &Lake, table: &str, names: &[String], query: &str,
 }
 
 /// `whole_rows` for a table whose stored meta the caller holds (`meta`, as `lake` stores it, under the name `table` the
-/// statement gives, or as a statement of `lake` names an attached database's: `seq::attached`): a one-row upsert's proposed row
-/// is worked out here once, before its locks (`txn::upsert_point`).
+/// statement gives, or as a statement of `lake` names an attached database's: `seq::attached`): an upsert's proposed rows
+/// are worked out here once, before their locks (`txn::upsert_point`).
 /// `parsed`: `query`'s parse when the caller holds it (an upsert's, `change::Upsert::parsed`), else `query` is parsed here once.
 pub(crate) async fn whole_rows_of(lake: &Lake, table: &str, meta: &TableMeta, names: &[String], query: &str, parsed: Option<&ast::Query>, scope: &crate::rights::Scope) -> Result<String> {
     // (one parse of the rows for every look below: the caller's, or this one; a text that doesn't parse is refused by
@@ -4816,8 +4816,8 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
     }
     // A keyed table's UPDATE or DELETE outside a transaction is a transaction of its own (ADR-067 §7): it locks the keys
     // it changes, so a change worked out from a snapshot can't overwrite a commit that landed meanwhile. Its producer is
-    // the job, so a retry of it is a duplicate. A MERGE gets here only when `changes` took it as a one-row upsert of one
-    // key (`point_upsert`, which asked the same question): the other MERGEs and the UNIQUE tables never do.
+    // the job, so a retry of it is a duplicate. A MERGE gets here only when `changes` took it as an upsert by its
+    // keys (`point_upsert`, which asked the same question): the other MERGEs and the UNIQUE tables never do.
     // A plain INSERT into a table whose key is checked (`TableMeta::key_checked`) is one too: its key must be new, and its
     // locks make two nodes' INSERTs of one new key wait for each other (`txn::autocommit_as`).
     let keyed = meta.as_ref().is_some_and(|m| !m.key.is_empty());
@@ -5253,8 +5253,8 @@ pub(crate) async fn identity(lake: &Lake, stmt: &Stmt) -> Result<()> {
 }
 
 /// The statement as the leader's to carry out (`change.rs`), if it is one: an UPDATE or DELETE of
-/// an append table, or a MERGE. None for a MERGE that is a one-row upsert of one key this database holds, which the node
-/// works out from the key's row (`txn::autocommit`, as `point_upsert` says).
+/// an append table, or a MERGE. None for a MERGE that is an upsert by its keys of a table this database holds, which the node
+/// works out from the keys' rows (`txn::autocommit`, as `point_upsert` says).
 pub(crate) async fn changes(lake: &Lake, stmt: &Stmt, scope: &crate::rights::Scope) -> Result<Option<String>> {
     let (Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) | Stmt::Insert(..)) = stmt else { return Ok(None) };
     let (other, table) = match crate::ddl::resolve(lake, &stmt.table()).await {

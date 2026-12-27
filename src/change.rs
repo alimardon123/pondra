@@ -44,7 +44,7 @@ pub struct Upsert {
     pub columns: Vec<String>,                               // none: the table's, in order
     pub query: String,                                      // the rows
     pub parsed: Box<ast::Query>,                            // `query` as parsed (`write::parse`'s tree): every look takes it, none parses `query` again
-    pub row: Option<usize>, // its one row's width, when `query` is one row of VALUES that reads nothing but itself (`rules::rows::constant_width`)
+    pub rows: Option<(usize, usize)>, // its rows' width and how many, when `query` is VALUES that read nothing but themselves (`rules::rows::constant_rows`)
     pub on: Vec<String>,                                    // none: the constraint's, else the table's key (`Upsert::on`)
     pub constraint: Option<String>,                         // the constraint a conflict is on, by its name
     pub update: Option<(Vec<(String, String)>, Option<String>)>, // DO UPDATE's column = expression, WHERE (None: DO NOTHING)
@@ -429,11 +429,17 @@ impl Merge {
     }
 }
 
-/// A one-row `INSERT … ON CONFLICT` of one key, which `txn` works out from the key's row (`Merge::point_upsert`): the columns
-/// its row gives, as written or implied (`write::implicit`), and the SET pairs as written (`update`; None: DO NOTHING).
+/// An `INSERT … ON CONFLICT` of a few keys' rows, which `txn` works out from those rows (`Merge::point_upsert`): the columns
+/// its rows give, as written or implied (`write::implicit`), and what it does to a row that is there (None: DO NOTHING).
 pub struct PointUpsert {
     pub given: Vec<String>,
-    pub update: Option<Vec<(String, String)>>,
+    pub update: Option<PointUpdate>,
+}
+
+/// A DO UPDATE's SET pairs and WHERE, as written.
+pub struct PointUpdate {
+    pub set: Vec<(String, String)>,
+    pub only: Option<String>,
 }
 
 impl Merge {
@@ -446,13 +452,14 @@ impl Merge {
     /// Is it an `INSERT … ON CONFLICT DO NOTHING` (or `INSERT OR IGNORE`)?
     pub fn skips(&self) -> bool { self.upsert.as_ref().is_some_and(|u| u.update.is_none()) }
 
-    /// Is this a one-row upsert of one key that `txn` works out from the key's row (ADR-036 §6), and with what: the columns
-    /// its row gives (`given`) and its SET (`update`). `name` is the table as its lake names it (`ddl::resolve`), `stored` its
+    /// Is this an upsert of a few keys' rows that `txn` works out from those rows (ADR-036 §6, ADR-190), and with what: the columns
+    /// its rows give (`given`), its SET and WHERE (`update`). `name` is the table as its lake names it (`ddl::resolve`), `stored` its
     /// stored meta; the statement's database being this one is the caller's to say. None: the planned MERGE answers it, as
     /// it always has. Its conditions: a table `txn::point_table` takes, no ttl (a table with a TTL takes no key fast path: SQL
     /// answers its upsert), with the ids a change keeps, no enforced UNIQUE, no bytea, interval or list in its key, and no sign-in with limited access (a
-    /// point read gives up for those too); a conflict target that is the key; one row of values that read no table
-    /// (`Upsert::row`, from `rules::rows::constant_width`: the row is worked out before the key's lock); a row the table's columns and no system
+    /// point read gives up for those too); a conflict target that is the key; rows of values that read no table
+    /// (`Upsert::rows`, from `rules::rows::constant_rows`: they are worked out before their keys' locks), one, or as many as are looked up
+    /// at once (`serve::batched`); each row the table's columns and no system
     /// name, with the key in it, as wide as the statement's columns; and a SET of columns the table has, but not the key,
     /// `_deleted` or a system name. INSERT OR REPLACE's empty SET is every given column but the key's, as its rows give
     /// them; a SET that is empty then is DO NOTHING.
@@ -466,12 +473,12 @@ impl Merge {
         if !crate::txn::point_table(name, stored) || stored.ttl.is_some() || !stored.ids || stored.enforced() || !scope.whole() {
             return None;
         }
-        let width = u.row?;
+        let (width, rows) = u.rows.filter(|&(_, rows)| rows == 1 || crate::serve::batched(stored, rows))?;
         // (SQL finds the row of a key that its text doesn't: a bytea, whose text a lookup reads as the text's own bytes; an interval, one
         // key however it is written, `30 days` or `1 month`, where a lookup finds the one it is given; and a list or a struct)
         let sought = |t: DataType| crate::engine::bytes(&t) || t.is_nested() || matches!(t, DataType::Interval(_));
         let by_sql = |k: &String| stored.columns().any(|(n, t)| n == k && crate::answer::dtype(t).is_ok_and(sought));
-        if !self.on_key(stored) || stored.key.iter().any(by_sql) {
+        if rows == 0 || !self.on_key(stored) || stored.key.iter().any(by_sql) {
             return None;
         }
         let given: Vec<String> = match u.columns.is_empty() {
@@ -486,17 +493,16 @@ impl Merge {
         }
         let update = match &u.update {
             None => None,
-            Some((_, Some(_))) => return None, // (a DO UPDATE … WHERE: the planned MERGE's)
-            Some((set, None)) if set.is_empty() => {
-                let pairs: Vec<(String, String)> = given.iter().filter(|c| !stored.key.contains(c)).map(|c| (c.clone(), format!("excluded.{}", q(c)))).collect();
-                (!pairs.is_empty()).then_some(pairs)
+            Some((set, _)) if set.is_empty() => {
+                let set: Vec<(String, String)> = given.iter().filter(|c| !stored.key.contains(c)).map(|c| (c.clone(), format!("excluded.{}", q(c)))).collect();
+                (!set.is_empty()).then_some(PointUpdate { set, only: None })
             }
-            Some((set, None)) => {
+            Some((set, only)) => {
                 let names: Vec<String> = set.iter().map(|(c, _)| c.clone()).collect();
                 if !set.iter().all(|(c, _)| plain(c.as_str()) && !stored.key.contains(c)) || !distinct(&names) {
                     return None;
                 }
-                Some(set.clone())
+                Some(PointUpdate { set: set.clone(), only: only.clone() })
             }
         };
         Some(PointUpsert { given, update })
@@ -753,10 +759,38 @@ pub(crate) fn narrowed(rows: &RecordBatch, on: &[String], alias: &str) -> Option
     Some(each.join(" AND "))
 }
 
+/// 21000: a DO UPDATE whose rows give a key twice, as Postgres refuses it.
+pub(crate) fn upserts_twice() -> anyhow::Error {
+    crate::codes::coded("21000", "ON CONFLICT DO UPDATE command cannot affect row a second time: ensure that no rows proposed for insertion within the same command have duplicate constrained values")
+}
+
+/// An upsert's `new` rows in the order `proposed` gave them, by their values of `on`, its conflict columns, where a RETURNING answers
+/// them: a program takes each answer for the row it sent at that place, as Django's `bulk_create` takes its objects' keys, and Postgres
+/// answers so. A row whose DO UPDATE changed one of those values comes after them.
+pub(crate) fn as_proposed(new: Vec<RecordBatch>, proposed: &RecordBatch, on: &[String]) -> Result<Vec<RecordBatch>> {
+    use datafusion::arrow::{array::UInt32Array, compute::{cast, take_record_batch}, row::{RowConverter, SortField}};
+    use std::collections::{HashMap, VecDeque};
+    if !crate::returning::asked() || new.iter().map(RecordBatch::num_rows).sum::<usize>() < 2 {
+        return Ok(new);
+    }
+    let Some(all) = crate::rules::concat_conformed(&new)? else { return Ok(new) };
+    let of = |b: &RecordBatch| on.iter().map(|c| Ok(cast(b.column_by_name(c).with_context(|| format!("{c}?"))?, proposed.column_by_name(c).with_context(|| format!("{c}?"))?.data_type())?)).collect::<Result<Vec<_>>>();
+    let (given, had) = (of(proposed)?, of(&all)?);
+    let rows = RowConverter::new(given.iter().map(|c| SortField::new(c.data_type().clone())).collect())?;
+    let (given, had) = (rows.convert_columns(&given)?, rows.convert_columns(&had)?);
+    let mut places: HashMap<_, VecDeque<usize>> = HashMap::new(); // (several of one value: NULLs, which conflict with nothing)
+    for (i, row) in given.iter().enumerate() {
+        places.entry(row).or_default().push_back(i);
+    }
+    let mut order: Vec<(usize, u32)> = had.iter().zip(0..).map(|(row, at)| (places.get_mut(&row).and_then(VecDeque::pop_front).unwrap_or(usize::MAX), at)).collect();
+    order.sort_unstable();
+    Ok(vec![take_record_batch(&all, &UInt32Array::from_iter_values(order.into_iter().map(|(_, at)| at)))?])
+}
+
 /// `rows` keeping each conflict key's first row, in the rows' order, and every row NULL in a conflict column (NULLs never
 /// conflict): what DO NOTHING keeps of rows that give a key twice (`merge`). With several `sets` of columns a conflict may be on
 /// (`unheld`), a row stays when it gives none of them a value a row that stays gave.
-fn first_of_each(rows: &RecordBatch, sets: &[Vec<String>]) -> Result<RecordBatch> {
+pub(crate) fn first_of_each(rows: &RecordBatch, sets: &[Vec<String>]) -> Result<RecordBatch> {
     use datafusion::arrow::row::{RowConverter, SortField};
     let mut keys = vec![];
     for on in sets {
@@ -890,7 +924,7 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     let upto = lake.visible(); // (one snapshot for every query below: the lock keeps its files)
     // (one key's row, or a few keys': no planning, ADR-036 §6)
     let point = match crate::txn::point_change(lake, &table, &stored, &stmt, scope) {
-        Some(c) => crate::txn::change_keys(lake, &table, &stored, &c, None, None).await?,
+        Some(c) => crate::txn::change_keys(lake, &table, &stored, &c, None).await?,
         None => None,
     };
     let insert = matches!(stmt, crate::write::Stmt::Insert(..) | crate::write::Stmt::InsertInto(..));
@@ -1265,7 +1299,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
     let merge_stmt = m.sql.trim_start().get(..5).is_some_and(|w| w.eq_ignore_ascii_case("MERGE")); // (an UPDATE … FROM keeps its message)
     let mut built;
     let mut proposed = None;
-    let mut conflict = None; // (an upsert's conflict columns: `unseen` below)
+    let mut conflict = vec![]; // (an upsert's conflict columns: `unseen` and `as_proposed` below)
     let m = match &m.upsert {
         Some(u) => {
             let given = u.given(meta, &m.target)?; // (its width and conflict columns are checked before its rows are worked out)
@@ -1274,13 +1308,13 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
             let [on] = &sets[..] else {
                 return Ok((vec![], vec![unheld(lake, table, rows, &sets, upto).await?]));
             };
-            conflict = Some(on.clone());
+            conflict = on.clone();
             // (one row of VALUES, an ORM's upsert, can't repeat a key: its rows aren't looked at for one)
             if !crate::rules::rows::one_row(&u.parsed) && crate::rules::keys::twice(&rows, on, &[])?.is_some() {
                 // A DO UPDATE refuses a key a second time, as Postgres does; Postgres lets a second row through when the first
                 // one's DO UPDATE WHERE failed on the existing key, and so is this refusal too.
                 if u.update.is_some() {
-                    return Err(crate::codes::coded("21000", "ON CONFLICT DO UPDATE command cannot affect row a second time: ensure that no rows proposed for insertion within the same command have duplicate constrained values"));
+                    return Err(upserts_twice());
                 }
                 rows = first_of_each(&rows, &sets)?;
             }
@@ -1308,7 +1342,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
     // refused 42501, as Postgres refuses a conflict's row its policy hides. (Postgres first tries the DO UPDATE's WHERE on that
     // row, and skips it if the WHERE doesn't hold; Pondra never runs a writer's expression on a row the writer can't read, so it
     // refuses whatever the WHERE.)
-    let unseen = conflict.filter(|_| scope.rows(&Privilege::Select, table).is_some());
+    let unseen = (!conflict.is_empty() && scope.rows(&Privilege::Select, table).is_some()).then_some(&conflict);
     let updates = m.clauses.iter().any(|c| matches!(c.action, Action::Update(_)));
     let clauses = async {
         if let Some(done) = one_pass(lake, table, meta, m, what, twice, upto, scope).await? {
@@ -1379,7 +1413,7 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
                 Writes::Delete => select_as(lake, meta, None, None, &rest, upto, &a, &scope.writing(&Privilege::Delete, table), None).await?,
                 Writes::Row(values) => {
                     let (o, n) = select_as(lake, meta, None, Some(&values), &rest, upto, &a, scope, None).await?;
-                    match &unseen {
+                    match unseen {
                         Some(on) => (o, not_unseen(lake, table, n, on, updates, upto).await?),
                         None => (o, n),
                     }
@@ -1391,7 +1425,10 @@ async fn merge(lake: &Lake, table: &str, meta: &TableMeta, rules: &Arc<crate::ru
         Ok::<_, anyhow::Error>((old, new))
     };
     match proposed {
-        Some(rows) => PROPOSED.scope(Arc::new(meta.typed_rows(rows)?), clauses).await,
+        Some(rows) => {
+            let (old, new) = PROPOSED.scope(Arc::new(meta.typed_rows(rows.clone())?), clauses).await?;
+            Ok((old, as_proposed(new, &rows, &conflict)?))
+        }
         None => clauses.await,
     }
 }
@@ -2385,7 +2422,7 @@ mod tests {
                 Action::Delete => "delete".into(),
                 Action::Insert(cols, vals) => format!("insert {cols:?} {vals:?}"),
             })).collect();
-            let upsert = m.upsert.as_ref().map(|u| format!("{:?} | {} | {:?} | {:?} | {:?} | {:?} | {}", u.columns, u.query, u.row, u.on, u.constraint, u.update, u.parsed));
+            let upsert = m.upsert.as_ref().map(|u| format!("{:?} | {} | {:?} | {:?} | {:?} | {:?} | {}", u.columns, u.query, u.rows, u.on, u.constraint, u.update, u.parsed));
             format!("{} | {} | {} | {} | {} | {} | {clauses:?} | {upsert:?}", m.sql, m.target, m.alias, m.source, m.on, m.semi)
         };
         for sql in [
