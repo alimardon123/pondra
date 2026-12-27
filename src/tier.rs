@@ -871,7 +871,9 @@ async fn purge_body(lake: &Lake, table: &str, nodes: &[String], me: &str, retain
         let jobs = groups.into_iter().map(|files| Job::new(table, &meta, Kind::Positions { files, gone: gone.clone(), after, upto })).collect();
         for f in crate::pace::slice(&lake.node, "positions", deal(lake, jobs, nodes, me)).await? { // (timed, never held back: a change's purge)
             if let Some(mine) = meta.files.iter_mut().find(|m| m.path == f.path) {
-                *mine = f; // (the same file, with the positions deleted from it)
+                // (the same file, with the positions deleted from it. What its record here says of the deletes it had stays: a
+                // file back from a manifest is marked with them, `manifest::unseal`, for `stamps::stamp` to see it took more)
+                *mine = DataFile { since: mine.since, deletes_added: std::mem::take(&mut mine.deletes_added), ..f };
             }
         }
         // (sealed again by `maintain`, once it has rewritten the files mostly deleted)

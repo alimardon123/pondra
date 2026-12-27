@@ -33,8 +33,9 @@ const HISTORY: u64 = 100; // versions of the log kept (the files older ones name
 /// 14e-3c; `x/{table}` before): the version of ours whose files it published (`stamps::newest`), the Delta table id and
 /// the table it stands for (`made`: one made in place of it, CREATE OR REPLACE, goes on in the same log under an id of its
 /// own, as Delta's own replace keeps its history, so a reader knows the versions before for another table's,
-/// `read_delta::shared_version`), its schema (a hash: `said`) and protocol, and whether its files may carry deletion
-/// vectors.
+/// `read_delta::shared_version`), its schema (a hash: `said`) and protocol, whether its files may carry deletion
+/// vectors, and that no row deleted from a sealed file is missing in it (`purged`: a purge used to leave them
+/// unstamped, `tier::purge`, so the log showed them on. A log that doesn't say it is replayed once, and put right).
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 struct Said {
     c: u64,
@@ -45,6 +46,8 @@ struct Said {
     protocol: Value,
     #[serde(default)]
     vectors: bool,
+    #[serde(default)]
+    purged: bool,
 }
 
 /// A table's log as its newest commit left it: that commit's version and what it said (None: one written before 14e-3c).
@@ -248,7 +251,7 @@ async fn replayed(lake: &Lake, parts: &Parts, dir: &str, made: Option<(u64, u64)
     let protocol = json!({"protocol": log.protocol});
     let vectors = log.protocol["readerFeatures"].as_array().is_some_and(|f| f.iter().any(|x| x == "deletionVectors"));
     let schema = said(log.metadata["schemaString"].as_str().unwrap_or_default());
-    Ok((change, Said { c: 0, id: log.metadata["id"].as_str().unwrap_or_default().to_string(), made, schema, protocol, vectors }))
+    Ok((change, Said { c: 0, id: log.metadata["id"].as_str().unwrap_or_default().to_string(), made, schema, protocol, vectors, purged: false }))
 }
 
 /// A schema's hash, as a commit says it (`Said::schema`).
@@ -259,7 +262,7 @@ fn said(schema: &str) -> String { crate::text::hex(&crate::manifest::named_by(sc
 /// one there already is another node's (`Taken`).
 async fn commit(lake: &Lake, table: &str, meta: &TableMeta, parts: &Parts, dir: &str, head: Option<Head>, kept: &Heads) -> Result<Option<Head>> {
     let before = head.as_ref().and_then(|h| h.said.clone());
-    let told = before.as_ref().filter(|s| s.c > 0 && s.made == meta.made && crate::stamps::files_at(meta, s.c).is_some());
+    let told = before.as_ref().filter(|s| s.c > 0 && s.made == meta.made && (s.purged || !meta.changed) && crate::stamps::files_at(meta, s.c).is_some());
     let (change, was) = match (&head, told) {
         (None, _) => {
             let mut all = load(lake, parts.manifests.clone()).await?;
@@ -289,9 +292,10 @@ async fn commit(lake: &Lake, table: &str, meta: &TableMeta, parts: &Parts, dir: 
         schema: said(&schema),
         protocol: protocol(&schema, vectors),
         vectors,
+        purged: true,
     };
     if head.is_some() && change.adds.is_empty() && change.removes.is_empty() && was.schema == now.schema && was.protocol == now.protocol && was.vectors == vectors && !anew {
-        return Ok(head);
+        return Ok(head.map(|h| Head { said: Some(now), ..h })); // (the log is right as it stands: not replayed again by this node)
     }
     change.adds.iter().try_for_each(|(_, _, f)| crate::file_formats::published(f))?; // (other engines read Parquet: a file kept from another format holds the commit back)
     // (only rewrote files: every version of ours since moved rows between files, `TableMeta::moved`, which a stream
