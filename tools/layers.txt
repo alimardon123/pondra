@@ -246,6 +246,7 @@ series_rows engine
 pg_arrays engine
 pg_matches engine
 pg_patterns engine
+pg_steps engine
 date_trunc engine
 zone_clock engine
 date_diff engine

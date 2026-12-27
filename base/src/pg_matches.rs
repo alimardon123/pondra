@@ -10,13 +10,14 @@ use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{DataType, Int64Type};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{ScalarUDF, Signature, TypeSignature, Volatility};
-use regex::{CaptureLocations, Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::codes::refused;
 use crate::columnar;
 use crate::pg_patterns;
+use crate::pg_steps::{Groups, Pattern};
 
 /// `regexp_like`, `regexp_match`, `regexp_count`, `regexp_instr`, `regexp_substr`, `regexp_replace`, `regexp_split_to_array` and
 /// `pondra_regexp_matches`, as Postgres answers them.
@@ -106,26 +107,39 @@ pub fn regex(pattern: &str, flags: &str) -> Result<Regex> {
     compile(pattern, parse(flags)?)
 }
 
-/// A pattern compiled as Postgres reads it: translated by `pg_patterns` unless it is a literal (`q`), which is the crate's.
-fn compile(pattern: &str, f: Flags) -> Result<Regex> {
+/// A pattern compiled as Postgres reads it.
+fn compile(pattern: &str, f: Flags) -> Result<Regex> { builder(&source(pattern, f)?, f).build().map_err(invalid) }
+
+/// The same to look for in many texts (`pg_steps`).
+fn looked_for(pattern: &str, f: Flags) -> Result<Pattern> {
+    let src = source(pattern, f)?;
+    let (lines, dot) = newlines(f);
+    let hir = regex_syntax::ParserBuilder::new().case_insensitive(f.icase).multi_line(lines).dot_matches_new_line(dot).ignore_whitespace(f.expanded).build().parse(&src);
+    Pattern::new(builder(&src, f), hir.ok().as_ref()).map_err(invalid)
+}
+
+/// A pattern in the `regex` crate's words: translated by `pg_patterns` unless it is a literal (`q`), which is the crate's.
+fn source(pattern: &str, f: Flags) -> Result<String> {
     // (Postgres's regex refuses a literal text that is also expanded, `q` with `x`)
     if f.literal && f.expanded {
         return Err(refused("2201B", "invalid regular expression: invalid argument to regex function"));
     }
-    let src = if f.literal { regex::escape(pattern) } else { pg_patterns::translated(pattern).unwrap_or_else(|| pattern.to_string()) };
-    RegexBuilder::new(&src)
-        .case_insensitive(f.icase)
-        .multi_line(matches!(f.newline, Newline::Lines | Newline::Anchors))
-        .dot_matches_new_line(matches!(f.newline, Newline::Text | Newline::Anchors))
-        .ignore_whitespace(f.expanded)
-        .build()
-        .map_err(invalid)
+    Ok(if f.literal { regex::escape(pattern) } else { pg_patterns::translated(pattern).unwrap_or_else(|| pattern.to_string()) })
 }
 
-/// One compiled pattern, with the groups its matches are read into (one `CaptureLocations` for the whole call).
+/// Whether `^ $` are at a text's lines, and whether `.` is a newline too.
+fn newlines(f: Flags) -> (bool, bool) { (matches!(f.newline, Newline::Lines | Newline::Anchors), matches!(f.newline, Newline::Text | Newline::Anchors)) }
+
+fn builder(src: &str, f: Flags) -> RegexBuilder {
+    let mut builder = RegexBuilder::new(src);
+    let (lines, dot) = newlines(f);
+    builder.case_insensitive(f.icase).multi_line(lines).dot_matches_new_line(dot).ignore_whitespace(f.expanded);
+    builder
+}
+
+/// One pattern of a call.
 struct Entry {
-    re: Regex,
-    locs: CaptureLocations,
+    pattern: Pattern,
     glob: bool,
 }
 
@@ -147,9 +161,7 @@ impl<'a> Patterns<'a> {
                     Some(&i) => i,
                     None => {
                         let f = parse(flags)?;
-                        let re = compile(pattern, f)?;
-                        let locs = re.capture_locations();
-                        self.list.push(Entry { re, locs, glob: f.glob });
+                        self.list.push(Entry { pattern: looked_for(pattern, f)?, glob: f.glob });
                         let i = self.list.len() - 1;
                         self.keys.insert((pattern, flags), i);
                         i
@@ -163,60 +175,43 @@ impl<'a> Patterns<'a> {
     }
 }
 
-/// The matches of `re` in `text` from byte `from`, as Postgres walks them. After an empty match the search steps one
+/// The matches of `pattern` in `text` from byte `from`, as Postgres walks them. After an empty match the search steps one
 /// character on, and a match right after another still counts. `each` gets each match's span, and with `groups` the
-/// groups' spans in `locs`; it says whether to go on.
-fn walk(
-    re: &Regex,
-    locs: &mut CaptureLocations,
-    text: &str,
-    from: usize,
-    groups: bool,
-    mut each: impl FnMut(&CaptureLocations, usize, usize) -> bool,
-) {
+/// groups' spans; it says whether to go on.
+fn walk(pattern: &mut Pattern, text: &str, from: usize, groups: bool, mut each: impl FnMut(&Groups, usize, usize) -> bool) -> Result<()> {
     let mut at = from;
     while at <= text.len() {
-        let span = if groups {
-            re.captures_read_at(locs, text, at).map(|m| (m.start(), m.end()))
-        } else {
-            re.find_at(text, at).map(|m| (m.start(), m.end()))
-        };
-        let Some((s, e)) = span else { return };
-        if !each(&*locs, s, e) {
-            return;
+        let Some((s, e)) = pattern.find(text, at, groups).map_err(invalid)? else { break };
+        if !each(pattern.groups(), s, e) {
+            break;
         }
         at = if s < e {
             e
         } else {
             match text.get(e..).and_then(|t| t.chars().next()) {
                 Some(c) => e + c.len_utf8(),
-                None => return,
+                None => break,
             }
         };
     }
+    Ok(())
 }
 
-/// The `n`-th match (from 1) of `re` in `text` from `from`: the span of its group `sub` (0 is the whole match, and so is 1
+/// The `n`-th match (from 1) of `pattern` in `text` from `from`: the span of its group `sub` (0 is the whole match, and so is 1
 /// where the pattern has no group), None when there is no such match, or the group took no part, or the pattern has no
 /// such group.
-fn nth_span(re: &Regex, locs: &mut CaptureLocations, text: &str, from: usize, n: usize, sub: usize) -> Option<(usize, usize)> {
+fn nth_span(pattern: &mut Pattern, text: &str, from: usize, n: usize, sub: usize) -> Result<Option<(usize, usize)>> {
     let mut seen = 0usize;
     let mut out = None;
-    walk(re, locs, text, from, sub > 0, |locs, s, e| {
+    walk(pattern, text, from, sub > 0, |groups, s, e| {
         seen += 1;
         if seen == n {
-            out = if sub == 0 || (sub == 1 && locs.len() == 1) {
-                Some((s, e))
-            } else if sub < locs.len() {
-                locs.get(sub)
-            } else {
-                None
-            };
+            out = if sub == 0 || (sub == 1 && groups.len() == 1) { Some((s, e)) } else { groups.get(sub) };
             return false;
         }
         true
-    });
-    out
+    })?;
+    Ok(out)
 }
 
 /// The byte where character `start` (from 1) begins; None past the text's characters plus one (where `start` is past the end).
@@ -295,10 +290,10 @@ fn arg(a: &[ArrayRef], k: usize) -> Result<&ArrayRef> {
 }
 
 /// Groups of a match into a list of text: the groups (NULL for one that took no part), or the whole match when there is none.
-fn push_groups(b: &mut StringBuilder, text: &str, locs: &CaptureLocations) {
-    let (from, to) = if locs.len() > 1 { (1, locs.len()) } else { (0, 1) };
+fn push_groups(b: &mut StringBuilder, text: &str, groups: &Groups) {
+    let (from, to) = if groups.len() > 1 { (1, groups.len()) } else { (0, 1) };
     for g in from..to {
-        match locs.get(g).and_then(|(s, e)| text.get(s..e)) {
+        match groups.get(g).and_then(|(s, e)| text.get(s..e)) {
             Some(t) => b.append_value(t),
             None => b.append_null(),
         }
@@ -323,7 +318,7 @@ fn like(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
         if e.glob {
             return Err(no_global("regexp_like"));
         }
-        out.append_value(e.re.is_match(t));
+        out.append_value(e.pattern.is_in(t).map_err(invalid)?);
     }
     Ok(Arc::new(out.finish()))
 }
@@ -346,8 +341,8 @@ fn matched(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
         if e.glob {
             return Err(refused("22023", "regexp_match() does not support the \"global\" option\nHINT:  Use the regexp_matches function instead."));
         }
-        if e.re.captures_read_at(&mut e.locs, t, 0).is_some() {
-            push_groups(out.values(), t, &e.locs);
+        if e.pattern.find(t, 0, true).map_err(invalid)?.is_some() {
+            push_groups(out.values(), t, e.pattern.groups());
             out.append(true);
         } else {
             out.append_null();
@@ -370,13 +365,12 @@ fn all_matches(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
             out.append_null();
             continue;
         };
-        let Entry { re, locs, glob } = pats.get(pat, fl)?;
-        let glob = *glob;
-        walk(re, locs, t, 0, true, |locs, _, _| {
-            push_groups(out.values().values(), t, locs);
+        let Entry { pattern, glob } = pats.get(pat, fl)?;
+        walk(pattern, t, 0, true, |groups, _, _| {
+            push_groups(out.values().values(), t, groups);
             out.values().append(true);
-            glob
-        });
+            *glob
+        })?;
         out.append(true);
     }
     Ok(Arc::new(out.finish()))
@@ -409,10 +403,10 @@ fn count(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
             continue;
         };
         let mut k = 0i32;
-        walk(&e.re, &mut e.locs, t, from, false, |_, _, _| {
+        walk(&mut e.pattern, t, from, false, |_, _, _| {
             k = k.saturating_add(1);
             true
-        });
+        })?;
         out.append_value(k);
     }
     Ok(Arc::new(out.finish()))
@@ -465,7 +459,7 @@ fn instr(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
             out.append_value(0);
             continue;
         };
-        let at_byte = nth_span(&e.re, &mut e.locs, t, from, uz(k), uz(sb));
+        let at_byte = nth_span(&mut e.pattern, t, from, uz(k), uz(sb))?;
         out.append_value(match at_byte {
             Some((b, z)) => char_at(t, if en == 1 { z } else { b }),
             None => 0,
@@ -511,7 +505,10 @@ fn substr(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
         if e.glob {
             return Err(no_global("regexp_substr"));
         }
-        let found = from_char(t, st).and_then(|from| nth_span(&e.re, &mut e.locs, t, from, uz(k), uz(sb)));
+        let found = match from_char(t, st) {
+            Some(from) => nth_span(&mut e.pattern, t, from, uz(k), uz(sb))?,
+            None => None,
+        };
         out.append_option(found.and_then(|(b, z)| t.get(b..z)));
     }
     Ok(Arc::new(out.finish()))
@@ -555,13 +552,13 @@ fn pieces<'r>(r: &'r str, out: &mut Vec<Piece<'r>>) {
 }
 
 /// The replacement of one match, into `buf`: the groups' text (nothing for one that took no part or doesn't exist).
-fn expand(pieces: &[Piece<'_>], text: &str, locs: &CaptureLocations, (s, e): (usize, usize), buf: &mut String) {
+fn expand(pieces: &[Piece<'_>], text: &str, groups: &Groups, (s, e): (usize, usize), buf: &mut String) {
     for p in pieces {
         match p {
             Piece::Text(t) => buf.push_str(t),
             Piece::Whole => buf.push_str(text.get(s..e).unwrap_or("")),
             Piece::Group(g) => {
-                if let Some((a, z)) = if *g < locs.len() { locs.get(*g) } else { None } {
+                if let Some((a, z)) = groups.get(*g) {
                     buf.push_str(text.get(a..z).unwrap_or(""));
                 }
             }
@@ -670,12 +667,11 @@ fn replace(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
         };
         pieces(rep, &mut parts);
         let groups = parts.iter().any(|p| matches!(p, Piece::Group(_)));
-        let Entry { re, locs, .. } = e;
         buf.clear();
         buf.push_str(t.get(..from).unwrap_or(""));
         let mut copied = from;
         let mut seen = 0usize;
-        walk(re, locs, t, from, groups, |locs, s, e| {
+        walk(&mut e.pattern, t, from, groups, |groups, s, e| {
             seen += 1;
             let hit = match mode {
                 Mode::All => true,
@@ -683,7 +679,7 @@ fn replace(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
             };
             if hit {
                 buf.push_str(t.get(copied..s).unwrap_or(""));
-                expand(&parts, t, locs, (s, e), &mut buf);
+                expand(&parts, t, groups, (s, e), &mut buf);
                 copied = e;
             }
             match mode {
@@ -717,13 +713,13 @@ fn split(a: &[ArrayRef], n: usize) -> Result<ArrayRef> {
             return Err(no_global("regexp_split_to_array"));
         }
         let mut prev = 0usize;
-        walk(&e.re, &mut e.locs, t, 0, false, |_, s_, e_| {
+        walk(&mut e.pattern, t, 0, false, |_, s_, e_| {
             if s_ < t.len() && e_ > prev {
                 out.values().append_value(t.get(prev..s_).unwrap_or(""));
                 prev = e_;
             }
             true
-        });
+        })?;
         out.values().append_value(t.get(prev..).unwrap_or(""));
         out.append(true);
     }
