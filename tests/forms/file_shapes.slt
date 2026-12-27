@@ -283,3 +283,56 @@ SELECT id, s::TEXT, l::TEXT FROM read_json('within.json', columns => {'id': 'INT
 ----
 1 {'at': '2024-03-01 00:00:00', 'b': '\\x616263', 'n': 1.26, 'ok': true} [2024-01-02, NULL]
 2 {'at': NULL, 'b': NULL, 'n': 2.50, 'ok': NULL} []
+
+# (a column that types or columns says is a UUID or a document is one, its values checked: each came out as text)
+put kinds.csv
+u,j
+8D8F1B2A-1111-4222-8333-444455556666,"{""a"": 1}"
+,"[1, 2]"
+
+query TTTT
+SELECT u, pg_typeof(u)::TEXT, j ->> 'a', pg_typeof(j)::TEXT FROM read_csv('kinds.csv', types => {'u': 'UUID', 'j': 'JSONB'}) ORDER BY u NULLS LAST
+----
+8d8f1b2a-1111-4222-8333-444455556666 uuid 1 jsonb
+NULL uuid NULL jsonb
+
+query I
+SELECT count(*) FROM read_csv('kinds.csv', columns => {'u': 'UUID', 'j': 'JSON'}) WHERE u = '8D8F1B2A-1111-4222-8333-444455556666'
+----
+1
+
+statement ok
+CREATE TABLE kinds AS SELECT * FROM read_csv('kinds.csv', types => {'u': 'UUID'})
+
+query TT
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'kinds' ORDER BY 1
+----
+j text
+u uuid
+
+put unkind.csv
+u,j
+8d8f1b2a-1111-4222-8333-444455556666,{a
+not one,{}
+
+statement error 22P02
+SELECT * FROM read_csv('unkind.csv', types => {'u': 'UUID'})
+
+statement error 22P02
+SELECT * FROM read_csv('unkind.csv', types => {'j': 'JSON'})
+
+put kinds.json
+{"u": "8D8F1B2A-1111-4222-8333-444455556666", "j": {"a": 1}}
+{"u": null, "j": "[1, 2]"}
+
+query TTTT
+SELECT u, pg_typeof(u)::TEXT, j ->> 'a', pg_typeof(j)::TEXT FROM read_json('kinds.json', types => {'u': 'UUID', 'j': 'JSONB'}) ORDER BY u NULLS LAST
+----
+8d8f1b2a-1111-4222-8333-444455556666 uuid 1 jsonb
+NULL uuid NULL jsonb
+
+put unkind.json
+{"u": "not one"}
+
+statement error 22P02
+SELECT * FROM read_json('unkind.json', columns => {'u': 'UUID'})

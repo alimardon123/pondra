@@ -589,7 +589,13 @@ async fn retyped_meta(spec: &Spec) -> Result<Option<TableMeta>> {
     let schema = crate::ext_names::retyped(&schema, &types, spec.format == "json")?;
     // (with the options the plain listing found in the files, `file_shape::settled`, and the types)
     let options = listed.ext.iter().flat_map(|e| &e.options).chain(&spec.options).map(|(k, v)| (k.clone(), v.clone())).collect();
-    Ok(Some({ let mut entry = TableMeta::with_columns(crate::ext_names::named(schema.fields())); entry.files = listed.files; entry.ext = Some(Spec { options, ..spec.clone() }); entry }))
+    Ok(Some({ let mut entry = with_types(crate::ext_names::named(schema.fields()), spec); entry.files = listed.files; entry.ext = Some(Spec { options, ..spec.clone() }); entry }))
+}
+
+/// The entry of a spec's files, whose columns are `columns`: a UUID, a JSON or a JSONB that the spec says is one (`ext_names::held`), as a
+/// table's column of that type is.
+fn with_types(columns: Vec<(String, String)>, spec: &Spec) -> TableMeta {
+    TableMeta::made(crate::store::Made { columns, sql_types: crate::ext_names::held(spec), ..Default::default() })
 }
 
 /// What an `ext:` table reads that is neither files nor another engine's table, under its connection type's name: a Kafka
@@ -678,7 +684,7 @@ async fn resolve(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Resu
     }
     let undeclared = declared.is_none();
     let (columns, files, settled) = crate::ext_names::files_table(&state, spec, declared, &hive_types, types_of(spec).await?.as_deref(), &lake_places(lake), |u| undeclared.then(|| crate::codes::coded("42P01", format!("no file matches {}", shown(lake, u))))).await?; // (declared: none yet is an empty table)
-    Ok({ let mut entry = TableMeta::with_columns(columns); entry.files = files; entry.ext = Some(settled); entry }) // (what the files show: the rows are read with it)
+    Ok({ let mut entry = with_types(columns, spec); entry.files = files; entry.ext = Some(settled); entry }) // (what the files show: the rows are read with it)
 }
 
 /// The files a spec's path names, as `resolve` lists them (a glob, or a folder's files of the

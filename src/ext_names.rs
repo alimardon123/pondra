@@ -18,7 +18,7 @@ use datafusion::prelude::{DataFrame, SessionContext};
 use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::datatypes::{Date32Type, Date64Type};
 use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
-use datafusion::sql::sqlparser::ast::{Expr, TableFactor, Value};
+use datafusion::sql::sqlparser::ast::{ColumnDef, Expr, Statement, TableFactor, Value};
 use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1082,7 +1082,7 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
     let stored = crate::answer::schema(&fields.iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect::<Vec<_>>())?; // (as the files hold it)
     let mut in_files = if spec.format == "parquet" { Arc::new(datafusion::arrow::datatypes::Schema::new(fields)) } else { stored };
     // (`columns` declares them all, `types` those it names, `"at" TIMESTAMP`, COPY INTO's among them)
-    let said = Said::of(&spec.options);
+    let (said, kinds) = (Said::of(&spec.options), held(spec));
     let guessed = |f: &Field| said.guessed(f.name());
     // (a type said that is no number is read as the text the file writes, and cast as SQL casts it: a CSV's list too, and each value
     // inside a JSON list or object)
@@ -1156,6 +1156,11 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
                 (true, _) => ident(f.name()),
                 (false, true) => lit(datafusion::common::ScalarValue::Null),
                 (false, false) => return Err(crate::codes::coded("42703", format!("{file} has no column {}, which the files beside it have: union_by_name => true gives NULL there", f.name()))),
+            };
+            // (a UUID's or a document's text is read as a cast to that type reads it: refused where it is none)
+            let value = match kinds.get(f.name()).filter(|_| there) {
+                Some(t) => state.scalar_functions().get(&format!("pondra_{t}")).with_context(|| format!("no cast to {t}"))?.call(vec![value]),
+                None => value,
             };
             Ok(cast(value, f.data_type().clone()).alias(f.name()))
         }).collect::<Result<Vec<_>>>()?;
@@ -1274,6 +1279,26 @@ pub async fn data_files(state: &SessionState, format: &Arc<dyn FileFormat>, sche
 pub async fn declared(ctx: SessionContext, cols: &str) -> Result<Vec<FieldRef>> {
     ctx.sql(&format!("CREATE TABLE t ({cols})")).await.with_context(|| format!("the columns ({cols})"))?;
     Ok(ctx.table("t").await?.schema().fields().iter().cloned().collect::<Vec<_>>())
+}
+
+/// The columns that a list of them declares, as parsed (`"id" BIGINT, "name" VARCHAR`); None for text that is no such list.
+pub(crate) fn listed_columns(cols: &str) -> Option<Vec<ColumnDef>> {
+    match &mut crate::parsed::read(&format!("CREATE TABLE t ({cols})")).ok()?[..] {
+        [Statement::CreateTable(c)] => Some(std::mem::take(&mut c.columns)),
+        _ => None,
+    }
+}
+
+/// The columns of a spec's CSV or JSON files that `columns` or `types` says are a UUID, a JSON or a JSONB, each with that type as a
+/// table keeps it beside the text (`Col::held`). A Parquet file says its columns' types itself, and its texts are read as they are.
+pub(crate) fn held(spec: &Spec) -> BTreeMap<String, String> {
+    let said = ["columns", "types"].iter().find_map(|k| spec.options.get(*k)).filter(|_| matches!(spec.format.as_str(), "csv" | "json"));
+    let of = |c: ColumnDef| {
+        let t = crate::rules::create::sql_type(&c.data_type).ok()??;
+        crate::column_types::named(&t).filter(|t| t.parse.is_none())?;
+        Some((crate::text::ident(&c.name), t))
+    };
+    said.and_then(|cols| listed_columns(cols)).into_iter().flatten().filter_map(of).collect()
 }
 
 /// The columns of a Parquet file whose footer has statistics of them without a count of their NULLs, which its reader takes for none.

@@ -1454,10 +1454,9 @@ pub async fn declared(cols: &str) -> Result<Vec<datafusion::arrow::datatypes::Fi
 /// as written). The name and the options (`NOT NULL`) are as parsed. Text that is not exactly one column list goes on as it is.
 /// Only the outer type is read: `STRUCT(x UBIGINT)` and `UBIGINT[]` are refused as before.
 fn spelled_columns(cols: &str) -> Result<String> {
-    let Ok(stmts) = crate::parsed::read(&format!("CREATE TABLE t ({cols})")) else { return Ok(cols.to_string()) };
-    let [Statement::CreateTable(c)] = &stmts[..] else { return Ok(cols.to_string()) };
+    let Some(columns) = crate::ext_names::listed_columns(cols) else { return Ok(cols.to_string()) };
     let mut out = vec![];
-    for col in &c.columns {
+    for col in &columns {
         let written = crate::text::print(&col.data_type);
         let ty = sql_type(&col.data_type);
         let ty = if ty == written { crate::friendly::spelled(&ty)? } else { ty };
