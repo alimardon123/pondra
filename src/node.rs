@@ -10172,6 +10172,51 @@ mod tests {
         .await
     }
 
+    /// A statement whose values are planned as one list (`long_lists`, `long_cases`), sent again with others, answers for its own: with
+    /// the values in its text, apart from it, and as a prepared statement. No plan kept for its form holds the values it was made with.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_statement_with_a_long_list_answers_for_its_own_values() {
+        let (app, marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        run_sql(&app, &node, "CREATE TABLE plain (id BIGINT, v TEXT)").await.unwrap();
+        run_sql(&app, &node, "INSERT INTO plain SELECT i, 'v' || i FROM generate_series(1, 400) g(i)").await.unwrap();
+        let list = |n: usize, one: &dyn Fn(usize) -> String| (0..n).map(one).collect::<Vec<_>>().join(", ");
+        let statements: [(&str, usize, String); 4] = [
+            ("a list", 17, format!("SELECT p.id, p.v AS s FROM plain p JOIN unnest(ARRAY[{}]) AS u (id) ON u.id = p.id ORDER BY p.id", list(17, &|i| format!("${}", i + 1)))),
+            ("a VALUES", 101, format!("SELECT p.id, u.s FROM plain p JOIN (VALUES {}) AS u (id, s) ON u.id = p.id ORDER BY p.id", list(101, &|i| format!("(${0}, ${0})", i + 1)))),
+            ("a CASE", 33, format!("SELECT id, s FROM (SELECT id, CASE {} END AS s FROM plain) c WHERE s IS NOT NULL ORDER BY id", (1..=33).map(|i| format!("WHEN id = ${i} THEN 'w{i}'")).collect::<Vec<_>>().join(" "))),
+            ("a CASE of its column", 33, format!("SELECT id, s FROM (SELECT id, CASE id {} ELSE NULL END AS s FROM plain) c WHERE s IS NOT NULL ORDER BY id", (1..=33).map(|i| format!("WHEN ${i} THEN 'w{i}'")).collect::<Vec<_>>().join(" "))),
+        ];
+        for (what, n, sql) in statements {
+            // (each run's keys: some in the table, some past it, in no order)
+            let keys = |run: usize| (0..n).map(|i| ((i * 37 + run * 11) % 430 + 1) as i64).collect::<Vec<_>>();
+            let want = |keys: &[i64]| {
+                let mut rows: Vec<_> = keys.iter().enumerate().filter(|(_, k)| **k <= 400).map(|(i, k)| (*k, match what {
+                    "a list" => format!("v{k}"),
+                    "a VALUES" => k.to_string(),
+                    _ => format!("w{}", i + 1),
+                })).collect();
+                rows.sort();
+                rows.into_iter().map(|(k, s)| format!("{k} {s}")).collect::<Vec<_>>()
+            };
+            let written = |keys: &[i64]| keys.iter().enumerate().rev().fold(sql.clone(), |s, (i, k)| s.replace(&format!("${}", i + 1), &k.to_string()));
+            let ask = async |sql: &str, params: Vec<(String, datafusion::scalar::ScalarValue)>| {
+                let front = crate::routines::expand_front(&app.lake, sql, &node.scope).await.unwrap();
+                texts(app.query_front(&front, &params, Some("0"), &node.scope).await.unwrap_or_else(|e| panic!("{what}: {e:#}")))
+            };
+            in_session(&app, what, &format!("PREPARE q AS {sql}")).await.unwrap();
+            for run in [0, 1, 2, 0, 3, 4, 3] {
+                let keys = keys(run);
+                let apart = keys.iter().enumerate().map(|(i, k)| ((i + 1).to_string(), datafusion::scalar::ScalarValue::Int64(Some(*k)))).collect();
+                assert_eq!(ask(&written(&keys), vec![]).await, want(&keys), "{what}, run {run}: written in the text");
+                assert_eq!(ask(&sql, apart).await, want(&keys), "{what}, run {run}: apart from it");
+                let values = keys.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+                assert_eq!(in_session_rows(&app, what, &format!("EXECUTE q ({values})")).await.unwrap(), want(&keys).join("\n"), "{what}, run {run}: prepared");
+            }
+        }
+        marks.abort();
+    }
+
     /// A statement sent again with other values takes the plan kept for its form (`kept_plans`) and answers as one planned for its
     /// own values does: over rows in the log, in files and in both, with a LIMIT of its own, a value its column's type can't
     /// hold, and once its table is another one of the name. One where a value says more than what is compared is planned each time.
