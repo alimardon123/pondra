@@ -459,6 +459,7 @@ mod tests {
         // (what a function says as it runs, and what is the engine's own)
         for (said, code) in [("date_add function requires 2 arguments, got 3", "42883"), ("to_date function unsupported data type at index 1: Int64", "42883"), ("round_even takes a number, not Boolean", "42883"), ("t has UNIQUE (id): it takes rows through SQL's INSERT", "XX000"), ("InTaskExec takes one child", "XX000"), ("json_tuple requires at least 2 arguments (json_string, field1), got 1", "42883"),
             ("mask's upperChar is one character, not 'ab'", "22023"), ("Failed to decode value using base64pad: Invalid symbol 123, offset 0.", "22023"), ("spark_instant: '-5' isn't a time zone (a region's name, or an offset)", "22023"),
+            ("step can't be 0 for function range(start [, stop, step])", "22023"), ("the second parameter of array_sort expects DESC or ASC", "22023"), ("hex got an unexpected argument type: Null", "42883"),
             ("Spill file schema mismatch: expected 2, got 3", "XX000"), ("UnionExec requires at least one input", "XX000"), ("Unsupported TopK aggregate value type: Binary", "XX000")] {
             assert_eq!(crate::codes::of(&datafusion::error::DataFusionError::Execution(said.to_string()).into()), code, "{said}");
         }
