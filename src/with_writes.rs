@@ -411,7 +411,6 @@ pub async fn run(app: &App, w: &WithWrites, who: Who, job: Option<String>) -> Re
     if w.steps.is_empty() && !w.rest_locks {
         return routines::one_of(app, &w.rest, who, job, false).await; // (a lone write: its own checks, and its job's; cut by its caller)
     }
-    temps(w)?;
     clash(&w.parts, &reads_with_views(app, w, &who.scope).await?)?;
     crate::txn::apart(app).await?; // (sent with others and no BEGIN: its parts land together, whatever each of them writes)
     if let (Some(j), false) = (&job, crate::txn::open()) {
@@ -589,15 +588,6 @@ async fn names(app: &App, w: &WithWrites, scope: &crate::rights::Scope) -> Resul
         }
     }
     Ok(())
-}
-
-/// A write into a temporary table lands at once, outside the transaction the steps share: refused, before anything runs.
-fn temps(w: &WithWrites) -> Result<()> {
-    let (tables, _) = crate::temp::listed();
-    match w.parts.iter().filter_map(|p| p.write.as_ref()).find(|wr| tables.iter().any(|(t, _)| *t == wr.table)) {
-        Some(wr) => Err(crate::codes::coded("0A000", format!("WITH … {}: it writes a temporary table, which would land at once, outside the transaction: write it in a statement of its own", wr.said))),
-        None => Ok(()),
-    }
 }
 
 /// What each part reads, as `clash` checks it: its own names, and those of the views it names (stored or temporary, and the views

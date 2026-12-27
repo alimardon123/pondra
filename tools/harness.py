@@ -38032,11 +38032,12 @@ def withwrites():
 
         def refused():
             got = {label: post(text)[1] for label, text in refusals.items()}
-            got["a write into a temporary table"] = sqlstate_of(lambda: c.execute("WITH d AS (INSERT INTO tt VALUES (1) RETURNING id) SELECT * FROM d"))
             info["refused: SQLSTATE by case"] = got
             return all(v == "0A000" for v in got.values())
-        check("refused 0A000, before anything runs: a table read by another part, through a view, two writes of one table, a named write with no RETURNING, MERGE as a CTE, a write under a subquery or in a CTE's own WITH, a CTE named like a view, a write into a temporary table", refused)
+        check("refused 0A000, before anything runs: a table read by another part, through a view, two writes of one table, a named write with no RETURNING, MERGE as a CTE, a write under a subquery or in a CTE's own WITH, a CTE named like a view", refused)
         check("...and orders and archive are as they were before those statements", lambda: state() == before)
+        check("a write into the session's own table is taken, its row given and kept",
+              lambda: c.execute("WITH d AS (INSERT INTO tt VALUES (1) RETURNING id) SELECT * FROM d").fetchall() == [(1,)] and c.execute("SELECT * FROM tt").fetchall() == [(1,)])
 
         # A job sent again is refused 55000 before anything runs: order 3 moved once, and archive holds one row of it.
         job_sql = "WITH d AS (DELETE FROM orders WHERE id = 3 RETURNING *) INSERT INTO archive SELECT * FROM d"
@@ -40499,7 +40500,9 @@ def matches():
                 rows.append((f"s{s:04d}", day, price[s]))
         _mx_put(q, "ticks", rows)
         settled = _mx_settled(lake, "dips", _mx_us(f"2026-10-01 00:{2 * c + 2:02d}:00"))
-        want, got = _mx_decided(q, "ticks", MX_TICKER), q("SELECT * FROM dips ORDER BY symbol, start_day")
+        # (`_mx_settled` reads the mark in storage, which a busy node shows its readers a moment later)
+        want = _mx_decided(q, "ticks", MX_TICKER)
+        got = until(lambda: q("SELECT * FROM dips ORDER BY symbol, start_day"), want, 10)
         stream.append({"settled": settled, "same": got == want, "once": len(got) == len({(r["symbol"], r["start_day"]) for r in got}),
                        "decided": len(want), "written": len(got)})
     time.sleep(3)  # idle (2 s): the watermark moves with the clock, and no run commits anything
