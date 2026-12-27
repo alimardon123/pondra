@@ -483,8 +483,18 @@ pub async fn check_urls(lake: &Lake, urls: &[&str], scope: &crate::rights::Scope
     asked.into_iter().try_for_each(|u| allowed(&secrets, u, scope))
 }
 
+/// Refuses a URL with a `..` in its path: the url crate collapses it, which would leave the folder that a secret's SCOPE, a
+/// connection or a lake names, each compared by its letters (`within`).
+pub(crate) fn in_its_folder(u: &str) -> Result<()> {
+    ensure!(!crate::lake_files::leaves(u), crate::codes::coded("42501", format!("{u}: write the path as it is, with no `.` or `..` in it")));
+    Ok(())
+}
+
 fn allowed(secrets: &[(String, Secret)], u: &str, scope: &crate::rights::Scope) -> Result<()> {
     off_page(u)?;
+    if scheme(u).is_some_and(|s| s != "file") {
+        in_its_folder(u)?;
+    }
     if crate::connections::named_in(u).is_some() {
         return through(u, "READ", scope);
     }
@@ -1953,9 +1963,10 @@ fn scoped<'a>(secrets: impl Iterator<Item = &'a (String, Secret)>, url: &str) ->
 }
 
 /// Is `url` inside `scope`? The scope whole, or followed by a path, a query or a fragment: so
-/// `http://127.0.0.1:979` doesn't cover port 9790, nor `s3://data` the bucket `data-other` (S7).
+/// `http://127.0.0.1:979` doesn't cover port 9790, nor `s3://data` the bucket `data-other` (S7), nor `s3://data/a` what
+/// `s3://data/a/../b` reads (`in_its_folder`).
 fn within(url: &str, scope: &str) -> bool {
-    url.strip_prefix(scope).is_some_and(|rest| scope.ends_with('/') || rest.is_empty() || rest.starts_with(['/', '?', '#']))
+    url.strip_prefix(scope).is_some_and(|rest| (scope.ends_with('/') || rest.is_empty() || rest.starts_with(['/', '?', '#'])) && !crate::lake_files::leaves(rest))
 }
 
 /// A secret's values by its name, for a procedure's code (`auth::lent_secret`): its settings, and
@@ -2425,6 +2436,10 @@ mod tests {
         assert!(!within("http://127.0.0.1:9790/x.csv", "http://127.0.0.1:979"), "another port");
         assert!(!within("s3://data-other/x", "s3://data") && !within("https://prod.example.com.evil.net/", "https://prod.example.com"), "another bucket, another host");
         assert!(!within("s3://data/ab/x", "s3://data/a"), "another folder");
+        for left in ["s3://data/a/../b/x", "s3://data/a/%2e%2E/b/x", "s3://data/a/.\t./b/x", "s3://data/a/.. "] {
+            assert!(!within(left, "s3://data/a") && !within(left, "s3://data/a/"), "{left:?}: another folder, once its `..` is read");
+            assert_eq!(crate::codes::of(&in_its_folder(left).unwrap_err()), "42501");
+        }
     }
 
     #[test]
@@ -2529,6 +2544,7 @@ mod tests {
         let files = format!("{}/files", lake.url.trim_end_matches('/'));
         assert!(own_file(&lake, &format!("{files}/orders.csv")));
         assert!(!own_file(&lake, &format!("{files}/%2E%2E/catalog")), "an escaped .. reaches past files/");
+        assert!(!own_file(&lake, &format!("file://{files}/.\t./catalog")), "a tab in it is nothing to a URL's parser");
         assert!(own_file(&lake, &format!("file://{files}/orders.csv")), "a file listed in the lake, as COPY INTO reads it, is the lake's too");
         assert!(!own_file(&lake, &format!("file://{files}/%2E%2E/catalog")));
         assert!(!own_file(&lake, "file:///elsewhere/files/x"));

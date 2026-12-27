@@ -30,10 +30,11 @@ pub fn hidden(path: &str, folder: &str) -> bool {
 
 /// Does a name leave the folder it is read from? A `.` or `..` segment does, and so does its escaped form (`%2e`, in
 /// either case): the url crate and DataFusion collapse both, so a name with either reaches outside `files/`. A backslash
-/// separates segments too, as a Windows path writes them, and a tab or a line's end is nothing: the url crate drops them, so
-/// `.<tab>.` is `..` to it.
+/// separates segments too, as a Windows path writes them. A tab and a line's end are nothing, and so are the blanks and control
+/// characters around a name: the url crate drops them, so `.<tab>.` is `..` to it.
 pub fn leaves(path: &str) -> bool {
-    path.replace(['\t', '\n', '\r'], "").replace("%2e", ".").replace("%2E", ".").split(['/', '\\']).any(|p| p == "." || p == "..")
+    let read = path.replace(['\t', '\n', '\r'], "").replace("%2e", ".").replace("%2E", ".");
+    read.split(['/', '\\']).any(|p| matches!(p.trim_matches(|c| c <= ' '), "." | ".."))
 }
 
 /// A name a client or a page writes in SQL (`'orders.csv'`, `'./d/*.parquet'`), as a URL in a folder's own files: `root`
@@ -162,7 +163,7 @@ mod tests {
         for (name, want) in [("orders.csv", "mem:///files/orders.csv"), ("./d/*.parquet", "mem:///files/d/*.parquet"), ("files/x.csv", "mem:///files/x.csv"), ("d/**/*.parquet", "mem:///files/d/**/*.parquet")] {
             assert_eq!(super::relative(root, name).unwrap().unwrap(), want, "{name}");
         }
-        for name in ["../t", ".%2e/t", "d\\..\\t", ".\t./t", ".\n%2\re/t", "~/x", "../x#.csv", "a#/../../x.csv"] {
+        for name in ["../t", ".%2e/t", "d\\..\\t", ".\t./t", ".\n%2\re/t", "d/.. ", "..\u{1}", "~/x", "../x#.csv", "a#/../../x.csv"] {
             let err = super::relative(root, name).unwrap().unwrap_err();
             assert_eq!(crate::codes::of(&err), "0A000", "{name}");
         }
