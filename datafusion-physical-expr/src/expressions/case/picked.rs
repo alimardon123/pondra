@@ -22,16 +22,16 @@
 //! DataFusion works out a condition for the rows that no one before it took, so that `CASE
 //! WHEN b <> 0 THEN a / b END` divides by no zero: it copies those rows of each column, once
 //! a condition, and merges the results from pieces of a row or two. Nothing here can fail, and
-//! comparing all the rows of a column costs less than copying some of them.
+//! comparing all the rows of a column costs less than copying most of them.
 
-use super::CaseBody;
+use super::{CaseBody, WhenThen};
 use crate::PhysicalExpr;
 use crate::expressions::{
     BinaryExpr, Column, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
 };
-use arrow::array::{Array, ArrayRef, RecordBatch, UInt32Array};
+use arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array};
 use arrow::buffer::BooleanBuffer;
-use arrow::compute::{concat, interleave, take};
+use arrow::compute::{concat, filter_record_batch, interleave, take};
 use arrow::datatypes::DataType;
 use datafusion_common::cast::as_boolean_array;
 use datafusion_common::{Result, ScalarValue};
@@ -82,9 +82,12 @@ pub(super) fn picked(
     batch: &RecordBatch,
     data_type: &DataType,
 ) -> Result<ColumnarValue> {
-    let picks = picks(body, batch)?;
+    let picks = picks(&body.when_then_expr, batch)?;
     let mut results = results(body)
-        .map(|result| result.evaluate(batch))
+        .map(|result| match result.evaluate(batch)? {
+            value if value.data_type() == *data_type => Ok(value),
+            value => value.cast_to(data_type, None),
+        })
         .collect::<Result<Vec<_>>>()?;
     if body.else_expr.is_none() {
         results.push(ColumnarValue::Scalar(ScalarValue::try_new_null(data_type)?));
@@ -117,10 +120,10 @@ pub(super) fn picked(
 }
 
 /// The first of the conditions that is true for each row; how many there are where none is.
-fn picks(body: &CaseBody, batch: &RecordBatch) -> Result<Vec<u32>> {
+fn picks(whens: &[WhenThen], batch: &RecordBatch) -> Result<Vec<u32>> {
     let rows = batch.num_rows();
     let (mut picks, mut left) = (vec![0; rows], BooleanBuffer::new_set(rows));
-    for (when, _) in &body.when_then_expr {
+    for (n, (when, _)) in whens.iter().enumerate() {
         match when.evaluate(batch)? {
             ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => break,
             ColumnarValue::Scalar(_) => {}
@@ -140,8 +143,18 @@ fn picks(body: &CaseBody, batch: &RecordBatch) -> Result<Vec<u32>> {
                 *pick += (word >> row & 1) as u32;
             }
         }
-        if left.count_set_bits() == 0 {
+        let (few, rest) = (left.count_set_bits(), &whens[n + 1..]);
+        if few == 0 {
             break;
+        }
+        // (where few rows are left for more than one condition, those are copied after all)
+        if few < rows / 8 && rest.len() > 1 {
+            let left = BooleanArray::from(left);
+            let of_left = self::picks(rest, &filter_record_batch(batch, &left)?)?;
+            for (row, pick) in left.values().set_indices().zip(of_left) {
+                picks[row] += pick;
+            }
+            return Ok(picks);
         }
     }
     Ok(picks)
@@ -199,6 +212,13 @@ mod tests {
             vec![under(3)],
             vec![under(3), under(6), under(9)],
             vec![under(100), under(3)],
+            // (a tenth of the rows is left behind the second)
+            vec![
+                not(under(1))?,
+                is_null(column("a"))?,
+                is_null(column("b"))?,
+                is(&column("i"), Operator::Lt, &lit(500i32)),
+            ],
             vec![under(-1), under(-2)],
             vec![null(), under(5), lit(false), lit(true), under(9)],
             vec![is(
@@ -261,7 +281,7 @@ mod tests {
             None,
         )?;
         assert!(
-            matches!(made.eval_method, EvalMethod::Picked),
+            matches!(made.eval_method, EvalMethod::Picked(_)),
             "{:?}",
             made.eval_method
         );

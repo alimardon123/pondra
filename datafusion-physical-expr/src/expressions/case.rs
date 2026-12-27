@@ -93,7 +93,7 @@ enum EvalMethod {
     WithExprScalarLookupTable(LiteralLookupTable),
     /// Conditions that compare columns and values, and results that are columns and values:
     /// see [`picked`]
-    Picked,
+    Picked(ProjectedCaseBody),
 }
 
 /// Implementing hash so we can use `derive` on [`EvalMethod`].
@@ -706,7 +706,7 @@ impl CaseExpr {
             {
                 EvalMethod::ScalarOrScalar
             } else if picked::takes(body) {
-                EvalMethod::Picked
+                EvalMethod::Picked(body.project()?)
             } else if body.when_then_expr.len() == 1 {
                 EvalMethod::ExpressionOrExpression(body.project()?)
             } else {
@@ -1346,8 +1346,9 @@ impl PhysicalExpr for CaseExpr {
             }
             EvalMethod::ScalarOrScalar => self.scalar_or_scalar(batch),
             EvalMethod::ExpressionOrExpression(p) => self.expr_or_expr(batch, p),
-            EvalMethod::Picked => {
-                picked::picked(&self.body, batch, &self.data_type(&batch.schema())?)
+            EvalMethod::Picked(p) => {
+                let data_type = self.data_type(&batch.schema())?;
+                picked::picked(&p.body, &batch.project(&p.projection)?, &data_type)
             }
             EvalMethod::WithExprScalarLookupTable(lookup_table) => {
                 self.with_lookup_table(batch, lookup_table)
@@ -2466,7 +2467,7 @@ mod tests {
         let else_expr = col("c", &schema)?;
         let expr = CaseExpr::try_new(None, vec![(when, then)], Some(else_expr))?;
         // (Pondra's: two columns are picked from, not copied apart and merged)
-        assert!(matches!(expr.eval_method, EvalMethod::Picked));
+        assert!(matches!(expr.eval_method, EvalMethod::Picked(_)));
         let result = expr
             .evaluate(&batch)?
             .into_array(batch.num_rows())

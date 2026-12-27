@@ -1182,13 +1182,15 @@ impl StringViewArray {
         const HIGH_BITS: u128 = 0x8080_8080_8080_8080_8080_8080 << 32; // (a view's letters are behind its length)
         if self.null_count() == 0 {
             let (mut short, mut long) = (0, 0);
-            for view in self.views() {
-                let len = *view as u32;
-                short |= if len <= MAX_INLINE_VIEW_LEN { *view } else { 0 };
-                long += (len > MAX_INLINE_VIEW_LEN) as usize * len as usize;
-            }
-            if short & HIGH_BITS != 0 {
-                return false;
+            for views in self.views().chunks(1024) {
+                for view in views {
+                    let len = *view as u32;
+                    short |= if len <= MAX_INLINE_VIEW_LEN { *view } else { 0 };
+                    long += (len > MAX_INLINE_VIEW_LEN) as usize * len as usize;
+                }
+                if short & HIGH_BITS != 0 {
+                    return false;
+                }
             }
             let held: usize = self.data_buffers().iter().map(|b| b.len()).sum();
             if long == 0 || held / 2 <= long && self.data_buffers().iter().all(|b| b.is_ascii()) {
