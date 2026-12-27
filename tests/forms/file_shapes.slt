@@ -270,7 +270,7 @@ put unsaid.json
 {"at": 1700000000}
 
 # (a number is no moment: it was 28 minutes past midnight in 1970)
-statement error 22007
+statement error 22008
 SELECT at FROM read_json('unsaid.json', columns => {'at': 'TIMESTAMP'})
 
 put within.json
