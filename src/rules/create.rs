@@ -1040,6 +1040,9 @@ pub(crate) fn rule_at(w: &Words, k: usize) -> Result<Option<Rule>> {
     let close = w.close(at + 1).with_context(|| format!("{said} (…): the condition in parentheses"))?;
     ensure!(close > at + 2, "{said} (…): a condition");
     let check = crate::grouping::expression(w.text(at + 2, close - 1)).into_owned(); // (grouped once, here: every write runs it)
+    if let Ok(e) = crate::parsed::expression(&check) {
+        crate::dropped_clauses::refused_in(&e)?;
+    }
     if !(w.word(close + 1) == "ON" && w.word(close + 2) == "VIOLATION") {
         return Ok(Some(Rule { name, on, check, span: (k, close), open: at, said: false }));
     }

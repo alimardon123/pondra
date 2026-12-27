@@ -6589,7 +6589,23 @@ mod tests {
         assert_eq!(text("SELECT t1_000 FROM t").unwrap(), "SELECT t1_000 FROM t");
         assert_eq!(text("SELECT '1_000'").unwrap(), "SELECT '1_000'");
         assert_eq!(text("CREATE TASK k SCHEDULE '1 day' AS DELETE FROM t WHERE x ISNULL AND (y)notnull").unwrap(), "CREATE TASK k SCHEDULE '1 day' AS DELETE FROM t WHERE x IS NULL AND (y)IS NOT NULL");
-        for kept in ["SELECT x AS isnull, isnull, t.isnull FROM t", "SELECT isnull(a, b)", "SELECT x \"isnull\", 'x ISNULL' FROM t"] {
+        assert_eq!(text("SELECT f(a, (b)) ISNULL, {'a': 1} NOTNULL, E'x' ISNULL FROM t WHERE key ISNULL OR a IS DISTINCT FROM (b) ISNULL").unwrap(), "SELECT f(a, (b)) IS NULL, {'a': 1} IS NOT NULL, E'x' IS NULL FROM t WHERE key IS NULL OR a IS DISTINCT FROM (b) IS NULL");
+        for kept in [
+            "SELECT x AS isnull, isnull, t.isnull FROM t",
+            "SELECT isnull(a, b)",
+            "SELECT x \"isnull\", 'x ISNULL' FROM t",
+            "SELECT DISTINCT ON (k, f(j)) isnull FROM t",
+            "SELECT TOP 1 isnull FROM t",
+            "SELECT * EXCLUDE isnull FROM t",
+            "SELECT * FROM (SELECT (1) a) isnull JOIN s.d notnull ON true",
+            "SELECT * FROM range(3) isnull WINDOW notnull AS (ORDER BY s)",
+            "WITH isnull AS (SELECT 1 a) SELECT [notnull + 1 FOR notnull IN [1, 2]] FROM isnull",
+            "INSERT INTO isnull SELECT 1",
+            "UPDATE notnull SET isnull = 3",
+            "ALTER TABLE t DROP COLUMN IF EXISTS isnull",
+            "CREATE OR REPLACE VIEW notnull AS SELECT 1",
+            "DROP TABLE isnull",
+        ] {
             assert_eq!(text(kept).unwrap(), kept);
         }
         assert_eq!(text("SELECT 10 % 3").unwrap(), "SELECT 10 % 3");

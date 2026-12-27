@@ -2316,7 +2316,7 @@ async fn due(lake: &Lake, view: &str, v: &View) -> Result<Option<(i64, u64)>> {
         (Some(e), _) => {
             let time = match &e.time {
                 Some(t) => t.clone(),
-                None => event_time(crate::engine::sql(&session_for(lake, &v.sql, "", None, &crate::auth::Principal::node().scope).await?, &crate::sys::planned(&v.sql)?).await?.logical_plan(), &e.window).context("a window view whose window has no event-time column")?,
+                None => event_time(crate::engine::sql(&session_for(lake, &v.sql, "", None, &crate::auth::Principal::node().scope.upkeep()).await?, &crate::sys::planned(&v.sql)?).await?.logical_plan(), &e.window).context("a window view whose window has no event-time column")?,
             };
             watermark(lake, &v.source, &time, e.size_secs + e.lateness_secs, None).await?
         }
@@ -2449,7 +2449,7 @@ async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, job: &str, e: &Emi
                     cols.collect::<Vec<_>>().join(", "), crate::text::quoted(view))
         }
     };
-    let rows = crate::engine::sql(&session_for(lake, &sql, "", None, &crate::auth::Principal::node().scope).await?, &sql).await?.collect().await?;
+    let rows = crate::engine::sql(&session_for(lake, &sql, "", None, &crate::auth::Principal::node().scope.upkeep()).await?, &sql).await?.collect().await?;
     let n = rows.iter().map(RecordBatch::num_rows).sum();
     append(lake, log, &final_table, crate::log::Src { producer, seq: upto as u64, prev: Some(done), door: false, for_table: None, by: None, keys: None }, rows).await?;
     Ok(n)
@@ -2756,7 +2756,7 @@ pub async fn row_views(lake: &Lake, table: &str) -> Result<Vec<(String, TableMet
 /// own scope), so the lake's tables, whatever the session that changes one has under a name of theirs (`set::of_node`).
 async fn plan(lake: &Lake, v: &View) -> Result<LogicalPlan> {
     let src: TableMeta = lake.cat.get(&table_key(&v.source)).await?.with_context(|| format!("no table {}", v.source))?;
-    crate::set::of_node(Box::pin(over_plain(lake, &v.sql, &v.source, &src, &crate::auth::Principal::node().scope))).await
+    crate::set::of_node(Box::pin(over_plain(lake, &v.sql, &v.source, &src, &crate::auth::Principal::node().scope.upkeep()))).await
 }
 
 /// Query `sql` planned over its source `source` (`src`) read as a plain table of its columns, the other tables it reads as
@@ -3029,7 +3029,7 @@ async fn rework(lake: &Lake, target: &str, v: &View, meta: &TableMeta, old: &[Re
 
 /// A rework's commit and scope: as of what the lake holds now (under its lock), read as the view's own work, whoever
 /// wrote (the node's scope, as its definition reads).
-fn own_work(lake: &Lake) -> (u64, crate::rights::Scope) { (lake.visible(), crate::auth::Principal::node().scope) }
+fn own_work(lake: &Lake) -> (u64, crate::rights::Scope) { (lake.visible(), crate::auth::Principal::node().scope.upkeep()) }
 
 /// A row view of the tables it joins (`by_source`, M18c), after a change under its source or a write to a table it joins
 /// (`joined`: each's old rows and new): the source rows it touches worked out again in the write's commit. Those are the
@@ -3452,7 +3452,7 @@ async fn fill_one(lake: &Lake, log: &crate::log::Log, name: &str, v: &View, upto
     }
     let sql = format!("SELECT *, \"{}\", \"{}\", \"{v2}\" FROM {} WHERE \"{v2}\" <= {upto}", crate::text::ROW_ID, crate::text::CREATED, crate::write::sql_name(&v.source), v2 = crate::text::VERSION);
     let meta: TableMeta = lake.cat.get(&table_key(name)).await?.context("view without table")?;
-    let node = crate::auth::Principal::node().scope; // (the view's own work: its source read whoever wrote it)
+    let node = crate::auth::Principal::node().scope.upkeep(); // (the view's own work: its source read whoever wrote it)
     if streams(lake, name, v, &meta).await? {
         return Ok(Filling::Streams(Streamed { name: name.to_string(), v: v.clone(), meta, sql, upto, producer, node }));
     }
@@ -4014,7 +4014,7 @@ async fn join(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, j: &Join
     if now <= done {
         return Ok(crate::runs::Did::Nothing);
     }
-    let (a, b, node) = (&j.tables[0], &j.tables[1], crate::auth::Principal::node().scope); // (the view's own work)
+    let (a, b, node) = (&j.tables[0], &j.tables[1], crate::auth::Principal::node().scope.upkeep()); // (the view's own work)
     let rows = session_for(lake, &format!("SELECT {VERSION} FROM {a}, {b}"), "", Some(now), &node).await?; // (with their system columns)
     let (new_a, new_b) = (versions(&rows, a, Some(done), now).await?.collect().await?, versions(&rows, b, Some(done), now).await?.collect().await?);
     if new_a.iter().chain(&new_b).all(|b| b.num_rows() == 0) {

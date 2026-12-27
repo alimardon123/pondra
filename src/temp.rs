@@ -55,7 +55,7 @@ pub async fn stored<T>(f: impl std::future::Future<Output = T>) -> T { STORED.sc
 pub async fn aside<T>(f: impl std::future::Future<Output = T>) -> T { ASIDE.scope(true, f).await }
 
 /// Is a stored view's query being read (`stored`)?
-pub fn reads_stored() -> bool { STORED.try_with(|s| *s).unwrap_or(false) }
+fn reads_stored() -> bool { STORED.try_with(|s| *s).unwrap_or(false) }
 
 fn put_aside() -> bool { ASIDE.try_with(|s| *s).unwrap_or(false) }
 

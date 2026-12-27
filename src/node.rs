@@ -1071,6 +1071,22 @@ mod tests {
         assert_eq!(alone.move_lake(to("/tmp/d")).unwrap_err().to_string(), NO_MOVE);
     }
 
+    /// What runs as the node's own work (a task's statement, a rule's check over every row) is asked as a caller's query is; only a
+    /// kept view's upkeep, whose query was taken by an older release, goes on.
+    #[tokio::test]
+    async fn only_a_kept_views_upkeep_goes_on_unasked() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node().scope;
+        assert!(node.nodes_own() && !node.is_upkeep());
+        let upkeep = node.clone().upkeep();
+        assert!(upkeep.nodes_own() && upkeep.is_upkeep() && !node.is_upkeep());
+        let sql = "SELECT round(sum(x), 2) FILTER (WHERE x > 1) AS s FROM (VALUES (1), (2)) t(x)";
+        for (scope, goes_on) in [(node, false), (upkeep, true)] {
+            let ctx = crate::query::session_for(&app.lake, sql, "", None, &scope).await.unwrap();
+            assert_eq!(crate::engine::sql(&ctx, sql).await.is_ok(), goes_on);
+        }
+    }
+
     /// A lake of its own, with its own node, led alone and run as a guest's (`pondra sql`'s) is: its statements go through
     /// `on_node`, as the leader's doors send them, and no loop of the leader's runs beside them (a tiering round's minute
     /// sweep would read every table inside a statement's count). The returned mark is aborted by the caller.

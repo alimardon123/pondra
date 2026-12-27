@@ -338,7 +338,7 @@ async fn step(lake: &Lake, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::La
     // S: the source's rows in (W0, W], as they are at `at`, with their ids and versions. The run decides up to the cut.
     let names: Vec<String> = src.columns().map(|(c, _)| c.to_string()).collect();
     let read = format!("SELECT {}, {ROW_ID}, {VERSION} FROM {}", crate::objects::list_sql(&names), crate::write::sql_name(&v.source));
-    let sctx = session_for(lake, &read, "", Some(at), &crate::auth::Principal::node().scope).await?;
+    let sctx = session_for(lake, &read, "", Some(at), &crate::auth::Principal::node().scope.upkeep()).await?;
     let table = sctx.table(table_ref(&v.source)).await?;
     let w_mark = w;
     let mut points = memo.cuts.lock().unwrap().remove(&dkey).unwrap_or_default();
@@ -416,7 +416,7 @@ async fn step(lake: &Lake, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::La
     let input = input_of(&in_schema, cols, &parts, &ids_in, &kid_in, &counts, &stamp(&time_type, w)?)?;
 
     // The matcher in open mode: the matches, and the markers that say what stays held.
-    let ictx = over_ctx(lake, &v.source, in_schema.clone(), input.clone(), &m.inner, &crate::auth::Principal::node().scope).await?;
+    let ictx = over_ctx(lake, &v.source, in_schema.clone(), input.clone(), &m.inner, &crate::auth::Principal::node().scope.upkeep()).await?;
     let inner = crate::engine::sql(&ictx, &m.inner).await?;
     let inner_schema: SchemaRef = Arc::new(inner.schema().as_arrow().clone());
     let out: Vec<RecordBatch> = inner.collect().await?;
@@ -448,7 +448,7 @@ async fn step(lake: &Lake, seq: &Arc<Sequencer>, lock: &Arc<crate::lake_lock::La
     let view_schema = view_meta.schema()?;
     let view_rows = match &m.outer {
         Some(outer) => {
-            let octx = session_for(lake, outer, "__matches", None, &crate::auth::Principal::node().scope).await?;
+            let octx = session_for(lake, outer, "__matches", None, &crate::auth::Principal::node().scope.upkeep()).await?;
             octx.register_table("__matches", Arc::new(MemTable::try_new(match_schema.clone(), vec![vec![all_matches]])?))?;
             let rows: Vec<RecordBatch> = crate::engine::sql(&octx, outer).await?.collect().await?;
             rows_as(&view_schema, &rows)?
@@ -540,7 +540,7 @@ fn held_schema_of(cols: &[FieldRef]) -> SchemaRef { Arc::new(Schema::new(fields_
 /// them, or with `keys`, only the rows of those keys.
 async fn read_state(lake: &Lake, name: &str, at: u64, keys: Option<&RecordBatch>) -> Result<Vec<RecordBatch>> {
     let meta: Arc<TableMeta> = Arc::new(table_meta(lake, name).await?);
-    let node = crate::auth::Principal::node().scope; // (the node's own work)
+    let node = crate::auth::Principal::node().scope.upkeep(); // (the node's own work)
     let ctx = session_for(lake, "", "", None, &node).await?;
     let provider = crate::query::table_view_once(lake, &ctx, name, meta.clone(), Some(at), &node).await?;
     ctx.register_table("__state", crate::query::named(&ctx, provider, &meta, false)?)?;

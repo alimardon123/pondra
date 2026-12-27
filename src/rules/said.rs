@@ -111,7 +111,11 @@ pub fn unread(s: &Statement) -> Result<()> {
         Statement::AlterTable(ast::AlterTable { name, if_exists: _, only: _, operations, location, on_cluster, table_type: _, end_token: _ }) => {
             ensure!(on_cluster.is_none(), no(format!("ALTER TABLE {name} ON CLUSTER … is ClickHouse's: a table is every node's; leave it out")));
             ensure!(location.is_none(), no(format!("ALTER TABLE {name} … SET LOCATION is Hive's: a lake's tables keep their files in the lake; leave it out")));
-            operations.iter().try_for_each(|o| if let ast::AlterTableOperation::AddColumn { column_def, .. } = o { said_once(column_def, name) } else { Ok(()) })
+            operations.iter().try_for_each(|o| match o {
+                ast::AlterTableOperation::AddColumn { column_def, .. } => said_once(column_def, name),
+                ast::AlterTableOperation::AlterColumn { op: ast::AlterColumnOperation::SetDefault { value }, .. } => crate::dropped_clauses::refused_in(value),
+                _ => Ok(()),
+            })
         }
         Statement::CreateView(v) => viewed(v),
         Statement::CreateSchema { schema_name, if_not_exists: _, with: _, options, default_collate_spec, clone } => {
