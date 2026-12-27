@@ -524,7 +524,7 @@ pub fn create_physical_expr(
                         );
                     }
                     let dt = schema.field(0).data_type().clone();
-                    let nullable = schema.field(0).is_nullable();
+                    let nullable = true; // (NULL where the subquery has no rows)
                     Ok(Arc::new(ScalarSubqueryExpr::new(
                         dt,
                         nullable,

@@ -154,6 +154,13 @@ impl SqlToRel<'_> {
             match search_result {
                 // Found matching field with spare identifier(s) for nested field(s) in structure
                 Some((field, qualifier, nested_names)) if !nested_names.is_empty() => {
+                    // `b.i` is column `i` of an outer query's relation `b` before it is field
+                    // `i` of a column `b` found here, as in PostgreSQL
+                    if nested_names.len() + 1 == ids.len()
+                        && let Some(column) = outer_column(&ids, planner_context)
+                    {
+                        return Ok(column);
+                    }
                     // Found matching field with spare identifier(s) for nested field(s) in structure
                     for planner in self.context_provider.get_expr_planners() {
                         if let Ok(planner_result) = planner.plan_compound_identifier(
@@ -306,6 +313,19 @@ fn form_identifier(idents: &[String]) -> Result<(Option<TableReference>, &String
         )),
         _ => internal_err!("Incorrect number of identifiers: {}", idents.len()),
     }
+}
+
+/// The column that `ids` names whole, its relation too, in the nearest outer query that has it.
+fn outer_column(ids: &[String], planner_context: &PlannerContext) -> Option<Expr> {
+    planner_context.outer_schemas_iter().find_map(|outer| {
+        let (field, qualifier, nested_names) = search_dfschema(ids, outer)?;
+        (qualifier.is_some() && nested_names.is_empty()).then(|| {
+            Expr::OuterReferenceColumn(
+                Arc::clone(field),
+                Column::from((qualifier, field)),
+            )
+        })
+    })
 }
 
 fn search_dfschema<'ids, 'schema>(

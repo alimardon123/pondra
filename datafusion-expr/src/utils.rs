@@ -377,8 +377,17 @@ fn get_excluded_columns(
     let mut result = vec![];
     for ident in unique_idents.into_iter() {
         let col_name = ident.value.as_str();
-        let (qualifier, field) = schema.qualified_field_with_name(qualifier, col_name)?;
-        result.push(Column::from((qualifier, field)));
+        // `* EXCLUDE (id)` leaves out every table's `id`, not one the name would be
+        // ambiguous between
+        let all = match qualifier {
+            None => schema.qualified_fields_with_unqualified_name(col_name),
+            Some(_) => vec![],
+        };
+        if all.is_empty() {
+            let field = schema.qualified_field_with_name(qualifier, col_name)?;
+            result.push(Column::from(field));
+        }
+        result.extend(all.into_iter().map(Column::from));
     }
     Ok(result)
 }

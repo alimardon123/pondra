@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ops::ControlFlow;
 
 use datafusion_common::{DataFusionError, Result};
@@ -54,11 +54,19 @@ struct RelationVisitor {
     all_ctes: BTreeSet<TableReference>,
     ctes_in_scope: Vec<TableReference>,
     enable_ident_normalization: bool,
+    /// The queries of CTEs read before the query they are in: the walk of that query meets each again, and passes it over (read
+    /// twice at every level, a CTE 25 levels deep was read 2^25 times).
+    ctes_read: HashSet<*const Query>,
+    /// How many queries deep the walk is in one it has read.
+    passing: usize,
 }
 
 impl RelationVisitor {
     /// Record the reference to `relation`, if it's not a CTE reference.
     fn insert_relation(&mut self, relation: &ObjectName) -> ControlFlow<DataFusionError> {
+        if self.passing > 0 {
+            return ControlFlow::Continue(());
+        }
         match object_name_to_table_reference(
             relation.clone(),
             self.enable_ident_normalization,
@@ -84,6 +92,10 @@ impl Visitor for RelationVisitor {
     }
 
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<Self::Break> {
+        if self.passing > 0 || self.ctes_read.contains(&std::ptr::from_ref(q)) {
+            self.passing += 1;
+            return ControlFlow::Continue(());
+        }
         if let Some(with) = &q.with {
             for cte in &with.cte_tables {
                 // The non-recursive CTE name is not in scope when evaluating the CTE itself, so this is valid:
@@ -91,9 +103,9 @@ impl Visitor for RelationVisitor {
                 // Where the first `t` refers to a predefined table. So we are careful here
                 // to visit the CTE first, before putting it in scope.
                 if !with.recursive {
-                    // This is a bit hackish as the CTE will be visited again as part of visiting `q`,
-                    // but thankfully `insert_relation` is idempotent.
+                    // The walk of `q` comes by the CTE again, and passes it over.
                     cte.visit(self)?;
+                    self.ctes_read.insert(std::ptr::from_ref(cte.query.as_ref()));
                 }
                 let cte_name = ObjectName::from(vec![cte.alias.name.clone()]);
                 match object_name_to_table_reference(
@@ -109,6 +121,10 @@ impl Visitor for RelationVisitor {
     }
 
     fn post_visit_query(&mut self, q: &Query) -> ControlFlow<Self::Break> {
+        if self.passing > 0 {
+            self.passing -= 1;
+            return ControlFlow::Continue(());
+        }
         if let Some(with) = &q.with {
             for _ in &with.cte_tables {
                 // Unwrap: We just pushed these in `pre_visit_query`
@@ -233,6 +249,8 @@ pub fn resolve_table_references(
         all_ctes: BTreeSet::new(),
         ctes_in_scope: vec![],
         enable_ident_normalization,
+        ctes_read: HashSet::new(),
+        passing: 0,
     };
 
     visit_statement(statement, &mut visitor)?;
@@ -281,6 +299,16 @@ mod tests {
         assert_eq!(ctes[0].to_string(), "t");
         assert_eq!(ctes[1].to_string(), "u");
         assert_eq!(table_refs[0].to_string(), "u");
+    }
+
+    #[test]
+    fn resolve_table_references_reads_a_nested_cte_once() {
+        let nested = (0..60).fold("SELECT * FROM base".to_string(), |q, i| {
+            format!("WITH c{i} AS ({q}) SELECT * FROM c{i} JOIN t{i} ON true")
+        });
+        let statement = DFParser::parse_sql(&nested).unwrap().pop_back().unwrap();
+        let (table_refs, ctes) = resolve_table_references(&statement, true).unwrap();
+        assert_eq!((table_refs.len(), ctes.len()), (61, 60));
     }
 
     #[test]
