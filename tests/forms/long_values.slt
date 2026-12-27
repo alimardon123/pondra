@@ -113,3 +113,113 @@ SELECT count(*) FROM (VALUES ('2024-01-01'::date), ('2024-01-01'::date), ('2024-
 
 statement ok
 DROP TABLE lv
+
+# (texts with a bracket first, and with spaces of their own that aren't ASCII's)
+statement ok
+CREATE TABLE odd_texts (id INT PRIMARY KEY, s TEXT)
+
+statement ok
+INSERT INTO odd_texts SELECT i, v FROM unnest(ARRAY['[draft] one', 'a[1]', ' b ', '　c', ' d ', '{e}', 'null', '', 'x ', '[draft] one', 'a[1]', ' b ', '　c', ' d ', '{e}', 'null', '', 'x ', '[draft] one', 'a[1]', ' b ', '　c', ' d ', '{e}', 'null', '', 'x ']) WITH ORDINALITY AS u(v, i)
+
+query TTTT
+SELECT '<' || s || '>', count(*), min(length(s)), min(id) FROM odd_texts GROUP BY s ORDER BY 4
+----
+<[draft] one> 3 11 1
+<a[1]> 3 4 2
+< b > 3 3 3
+<　c> 3 2 4
+< d > 3 3 5
+<{e}> 3 3 6
+<null> 3 4 7
+<> 3 0 8
+<x > 3 2 9
+
+query T
+SELECT count(*) FROM odd_texts WHERE s = ANY (ARRAY['[draft] one', 'k1', 'k2', 'k3', 'k4', 'k5', 'k6', 'k7', 'k8', 'k9', 'k10', 'k11', 'k12', 'k13', 'k14', 'k15', 'k16', 'k17', 'k18', 'k19'])
+----
+3
+
+statement ok
+UPDATE odd_texts SET s = v.s FROM (VALUES (1, 'a[1]'), (2, ' b '), (3, '　c'), (4, ' d '), (5, '{e}'), (6, 'null'), (7, ''), (8, 'x '), (9, '[draft] one'), (10, 'a[1]'), (11, ' b '), (12, '　c'), (13, ' d '), (14, '{e}'), (15, 'null'), (16, ''), (17, 'x '), (18, '[draft] one'), (19, 'a[1]'), (20, ' b '), (21, '　c'), (22, ' d '), (23, '{e}'), (24, 'null'), (25, ''), (26, 'x '), (27, '[draft] one'), (28, 'a[1]'), (29, ' b '), (30, '　c'), (31, ' d '), (32, '{e}'), (33, 'null'), (34, ''), (35, 'x '), (36, '[draft] one'), (37, 'a[1]'), (38, ' b '), (39, '　c'), (40, ' d '), (41, '{e}'), (42, 'null'), (43, ''), (44, 'x '), (45, '[draft] one'), (46, 'a[1]'), (47, ' b '), (48, '　c'), (49, ' d '), (50, '{e}'), (51, 'null'), (52, ''), (53, 'x '), (54, '[draft] one'), (55, 'a[1]'), (56, ' b '), (57, '　c'), (58, ' d '), (59, '{e}'), (60, 'null'), (61, ''), (62, 'x '), (63, '[draft] one'), (64, 'a[1]'), (65, ' b '), (66, '　c'), (67, ' d '), (68, '{e}'), (69, 'null'), (70, ''), (71, 'x '), (72, '[draft] one'), (73, 'a[1]'), (74, ' b '), (75, '　c'), (76, ' d '), (77, '{e}'), (78, 'null'), (79, ''), (80, 'x '), (81, '[draft] one'), (82, 'a[1]'), (83, ' b '), (84, '　c'), (85, ' d '), (86, '{e}'), (87, 'null'), (88, ''), (89, 'x '), (90, '[draft] one'), (91, 'a[1]'), (92, ' b '), (93, '　c'), (94, ' d '), (95, '{e}'), (96, 'null'), (97, ''), (98, 'x '), (99, '[draft] one'), (100, 'a[1]'), (101, ' b '), (102, '　c'), (103, ' d '), (104, '{e}'), (105, 'null'), (106, ''), (107, 'x '), (108, '[draft] one'), (109, 'a[1]'), (110, ' b '), (111, '　c'), (112, ' d '), (113, '{e}'), (114, 'null'), (115, ''), (116, 'x '), (117, '[draft] one'), (118, 'a[1]'), (119, ' b '), (120, '　c')) AS v (id, s) WHERE odd_texts.id = v.id
+
+query TTTT
+SELECT '<' || s || '>', count(*), min(length(s)), min(id) FROM odd_texts GROUP BY s ORDER BY 4
+----
+<a[1]> 3 4 1
+< b > 3 3 2
+<　c> 3 2 3
+< d > 3 3 4
+<{e}> 3 3 5
+<null> 3 4 6
+<> 3 0 7
+<x > 3 2 8
+<[draft] one> 3 11 9
+
+query T rowsort
+SELECT unnest('{[a],b [2],[}'::text[])
+----
+[
+[a]
+b [2]
+
+# (a VALUES with an ORDER BY of its own works with each row's values)
+query TT
+SELECT * FROM (VALUES (0, 'x0'), (37, 'x1'), (74, 'x2'), (111, 'x3'), (27, 'x4'), (64, 'x5'), (101, 'x6'), (17, 'x0'), (54, 'x1'), (91, 'x2'), (7, 'x3'), (44, 'x4'), (81, 'x5'), (118, 'x6'), (34, 'x0'), (71, 'x1'), (108, 'x2'), (24, 'x3'), (61, 'x4'), (98, 'x5'), (14, 'x6'), (51, 'x0'), (88, 'x1'), (4, 'x2'), (41, 'x3'), (78, 'x4'), (115, 'x5'), (31, 'x6'), (68, 'x0'), (105, 'x1'), (21, 'x2'), (58, 'x3'), (95, 'x4'), (11, 'x5'), (48, 'x6'), (85, 'x0'), (1, 'x1'), (38, 'x2'), (75, 'x3'), (112, 'x4'), (28, 'x5'), (65, 'x6'), (102, 'x0'), (18, 'x1'), (55, 'x2'), (92, 'x3'), (8, 'x4'), (45, 'x5'), (82, 'x6'), (119, 'x0'), (35, 'x1'), (72, 'x2'), (109, 'x3'), (25, 'x4'), (62, 'x5'), (99, 'x6'), (15, 'x0'), (52, 'x1'), (89, 'x2'), (5, 'x3'), (42, 'x4'), (79, 'x5'), (116, 'x6'), (32, 'x0'), (69, 'x1'), (106, 'x2'), (22, 'x3'), (59, 'x4'), (96, 'x5'), (12, 'x6'), (49, 'x0'), (86, 'x1'), (2, 'x2'), (39, 'x3'), (76, 'x4'), (113, 'x5'), (29, 'x6'), (66, 'x0'), (103, 'x1'), (19, 'x2'), (56, 'x3'), (93, 'x4'), (9, 'x5'), (46, 'x6'), (83, 'x0'), (120, 'x1'), (36, 'x2'), (73, 'x3'), (110, 'x4'), (26, 'x5'), (63, 'x6'), (100, 'x0'), (16, 'x1'), (53, 'x2'), (90, 'x3'), (6, 'x4'), (43, 'x5'), (80, 'x6'), (117, 'x0'), (33, 'x1'), (70, 'x2'), (107, 'x3'), (23, 'x4'), (60, 'x5'), (97, 'x6'), (13, 'x0'), (50, 'x1'), (87, 'x2'), (3, 'x3'), (40, 'x4'), (77, 'x5'), (114, 'x6'), (30, 'x0'), (67, 'x1'), (104, 'x2'), (20, 'x3'), (57, 'x4'), (94, 'x5'), (10, 'x6'), (47, 'x0'), (84, 'x1') ORDER BY -column1 LIMIT 3) AS v (id, s) ORDER BY id
+----
+118 x6
+119 x0
+120 x1
+
+query T
+SELECT array_agg(id) FROM (SELECT id FROM (VALUES (0, 'x0'), (37, 'x1'), (74, 'x2'), (111, 'x3'), (27, 'x4'), (64, 'x5'), (101, 'x6'), (17, 'x0'), (54, 'x1'), (91, 'x2'), (7, 'x3'), (44, 'x4'), (81, 'x5'), (118, 'x6'), (34, 'x0'), (71, 'x1'), (108, 'x2'), (24, 'x3'), (61, 'x4'), (98, 'x5'), (14, 'x6'), (51, 'x0'), (88, 'x1'), (4, 'x2'), (41, 'x3'), (78, 'x4'), (115, 'x5'), (31, 'x6'), (68, 'x0'), (105, 'x1'), (21, 'x2'), (58, 'x3'), (95, 'x4'), (11, 'x5'), (48, 'x6'), (85, 'x0'), (1, 'x1'), (38, 'x2'), (75, 'x3'), (112, 'x4'), (28, 'x5'), (65, 'x6'), (102, 'x0'), (18, 'x1'), (55, 'x2'), (92, 'x3'), (8, 'x4'), (45, 'x5'), (82, 'x6'), (119, 'x0'), (35, 'x1'), (72, 'x2'), (109, 'x3'), (25, 'x4'), (62, 'x5'), (99, 'x6'), (15, 'x0'), (52, 'x1'), (89, 'x2'), (5, 'x3'), (42, 'x4'), (79, 'x5'), (116, 'x6'), (32, 'x0'), (69, 'x1'), (106, 'x2'), (22, 'x3'), (59, 'x4'), (96, 'x5'), (12, 'x6'), (49, 'x0'), (86, 'x1'), (2, 'x2'), (39, 'x3'), (76, 'x4'), (113, 'x5'), (29, 'x6'), (66, 'x0'), (103, 'x1'), (19, 'x2'), (56, 'x3'), (93, 'x4'), (9, 'x5'), (46, 'x6'), (83, 'x0'), (120, 'x1'), (36, 'x2'), (73, 'x3'), (110, 'x4'), (26, 'x5'), (63, 'x6'), (100, 'x0'), (16, 'x1'), (53, 'x2'), (90, 'x3'), (6, 'x4'), (43, 'x5'), (80, 'x6'), (117, 'x0'), (33, 'x1'), (70, 'x2'), (107, 'x3'), (23, 'x4'), (60, 'x5'), (97, 'x6'), (13, 'x0'), (50, 'x1'), (87, 'x2'), (3, 'x3'), (40, 'x4'), (77, 'x5'), (114, 'x6'), (30, 'x0'), (67, 'x1'), (104, 'x2'), (20, 'x3'), (57, 'x4'), (94, 'x5'), (10, 'x6'), (47, 'x0'), (84, 'x1') ORDER BY column2 || 'z', column1 LIMIT 4) AS v (id, s)) AS q
+----
+[0, 13, 15, 17]
+
+query TT
+SELECT count(*), sum(id) FROM (VALUES (0, 'x'), (1, 'x'), (2, 'x'), (3, 'x'), (4, 'x'), (5, 'x'), (6, 'x'), (7, 'x'), (8, 'x'), (9, 'x'), (10, 'x'), (11, 'x'), (12, 'x'), (13, 'x'), (14, 'x'), (15, 'x'), (16, 'x'), (17, 'x'), (18, 'x'), (19, 'x'), (20, 'x'), (21, 'x'), (22, 'x'), (23, 'x'), (24, 'x'), (25, 'x'), (26, 'x'), (27, 'x'), (28, 'x'), (29, 'x'), (30, 'x'), (31, 'x'), (32, 'x'), (33, 'x'), (34, 'x'), (35, 'x'), (36, 'x'), (37, 'x'), (38, 'x'), (39, 'x'), (40, 'x'), (41, 'x'), (42, 'x'), (43, 'x'), (44, 'x'), (45, 'x'), (46, 'x'), (47, 'x'), (48, 'x'), (49, 'x'), (50, 'x'), (51, 'x'), (52, 'x'), (53, 'x'), (54, 'x'), (55, 'x'), (56, 'x'), (57, 'x'), (58, 'x'), (59, 'x'), (60, 'x'), (61, 'x'), (62, 'x'), (63, 'x'), (64, 'x'), (65, 'x'), (66, 'x'), (67, 'x'), (68, 'x'), (69, 'x'), (70, 'x'), (71, 'x'), (72, 'x'), (73, 'x'), (74, 'x'), (75, 'x'), (76, 'x'), (77, 'x'), (78, 'x'), (79, 'x'), (80, 'x'), (81, 'x'), (82, 'x'), (83, 'x'), (84, 'x'), (85, 'x'), (86, 'x'), (87, 'x'), (88, 'x'), (89, 'x'), (90, 'x'), (91, 'x'), (92, 'x'), (93, 'x'), (94, 'x'), (95, 'x'), (96, 'x'), (97, 'x'), (98, 'x'), (99, 'x'), (100, 'x'), (101, 'x'), (102, 'x'), (103, 'x'), (104, 'x'), (105, 'x'), (106, 'x'), (107, 'x'), (108, 'x'), (109, 'x'), (110, 'x'), (111, 'x'), (112, 'x'), (113, 'x'), (114, 'x'), (115, 'x'), (116, 'x'), (117, 'x'), (118, 'x'), (119, 'x'), (120, 'x') LIMIT 100) AS v (id, s)
+----
+100 4950
+
+# (a value past its own cast's type is refused, whatever the others' are)
+statement error 22003
+SELECT count(*) FROM unnest(ARRAY[70000::smallint, 0::int, 1::int, 2::int, 3::int, 4::int, 5::int, 6::int, 7::int, 8::int, 9::int, 10::int, 11::int, 12::int, 13::int, 14::int, 15::int, 16::int, 17::int, 18::int, 19::int]) AS u(x)
+
+query T
+SELECT max(x) FROM unnest(ARRAY[32767::smallint, (-32768)::smallint, 0::int, 1::int, 2::int, 3::int, 4::int, 5::int, 6::int, 7::int, 8::int, 9::int, 10::int, 11::int, 12::int, 13::int, 14::int, 15::int, 16::int, 17::int, 18::int, 19::int]) AS u(x)
+----
+32767
+
+# (a long CASE: over a column that unites two types, past a BIGINT's keys, with a JSON or a UUID column for its ELSE)
+query TT
+SELECT x, CASE WHEN x = 1 THEN 'n1' WHEN x = 2 THEN 'n2' WHEN x = 3 THEN 'n3' WHEN x = 4 THEN 'n4' WHEN x = 5 THEN 'n5' WHEN x = 6 THEN 'n6' WHEN x = 7 THEN 'n7' WHEN x = 8 THEN 'n8' WHEN x = 9 THEN 'n9' WHEN x = 10 THEN 'n10' WHEN x = 11 THEN 'n11' WHEN x = 12 THEN 'n12' WHEN x = 13 THEN 'n13' WHEN x = 14 THEN 'n14' WHEN x = 15 THEN 'n15' WHEN x = 16 THEN 'n16' WHEN x = 17 THEN 'n17' WHEN x = 18 THEN 'n18' WHEN x = 19 THEN 'n19' WHEN x = 20 THEN 'n20' WHEN x = 21 THEN 'n21' WHEN x = 22 THEN 'n22' WHEN x = 23 THEN 'n23' WHEN x = 24 THEN 'n24' WHEN x = 25 THEN 'n25' WHEN x = 26 THEN 'n26' WHEN x = 27 THEN 'n27' WHEN x = 28 THEN 'n28' WHEN x = 29 THEN 'n29' WHEN x = 30 THEN 'n30' WHEN x = 31 THEN 'n31' WHEN x = 32 THEN 'n32' WHEN x = 33 THEN 'n33' WHEN x = 34 THEN 'n34' WHEN x = 35 THEN 'n35' WHEN x = 36 THEN 'n36' WHEN x = 37 THEN 'n37' WHEN x = 38 THEN 'n38' WHEN x = 39 THEN 'n39' WHEN x = 40 THEN 'n40' END AS v FROM (SELECT 1::int AS x UNION ALL SELECT 2.5) AS u ORDER BY x
+----
+1 n1
+2.5 NULL
+
+query TT
+SELECT id, CASE WHEN id = 1 THEN 'n1' WHEN id = 2 THEN 'n2' WHEN id = 3 THEN 'n3' WHEN id = 4 THEN 'n4' WHEN id = 5 THEN 'n5' WHEN id = 6 THEN 'n6' WHEN id = 7 THEN 'n7' WHEN id = 8 THEN 'n8' WHEN id = 9 THEN 'n9' WHEN id = 10 THEN 'n10' WHEN id = 11 THEN 'n11' WHEN id = 12 THEN 'n12' WHEN id = 13 THEN 'n13' WHEN id = 14 THEN 'n14' WHEN id = 15 THEN 'n15' WHEN id = 16 THEN 'n16' WHEN id = 17 THEN 'n17' WHEN id = 18 THEN 'n18' WHEN id = 19 THEN 'n19' WHEN id = 20 THEN 'n20' WHEN id = 21 THEN 'n21' WHEN id = 22 THEN 'n22' WHEN id = 23 THEN 'n23' WHEN id = 24 THEN 'n24' WHEN id = 25 THEN 'n25' WHEN id = 26 THEN 'n26' WHEN id = 27 THEN 'n27' WHEN id = 28 THEN 'n28' WHEN id = 29 THEN 'n29' WHEN id = 30 THEN 'n30' WHEN id = 31 THEN 'n31' WHEN id = 32 THEN 'n32' WHEN id = 33 THEN 'n33' WHEN id = 34 THEN 'n34' WHEN id = 35 THEN 'n35' WHEN id = 36 THEN 'n36' WHEN id = 37 THEN 'n37' WHEN id = 38 THEN 'n38' WHEN id = 39 THEN 'n39' WHEN id = 40 THEN 'n40' WHEN id = 99999999999999999999 THEN 'far' END AS v FROM odd_texts WHERE id < 4 ORDER BY id
+----
+1 n1
+2 n2
+3 n3
+
+statement ok
+CREATE TABLE typed (id INT PRIMARY KEY, j JSONB, u UUID, s TEXT)
+
+statement ok
+INSERT INTO typed VALUES (1, '{"b": 1, "a": 2}', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'one'), (50, '[1, 2]', 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'fifty')
+
+statement ok
+UPDATE typed SET j = CASE WHEN id = 1 THEN '{"b":1,  "a":[]}' WHEN id = 2 THEN '{"b":2,  "a":[]}' WHEN id = 3 THEN '{"b":3,  "a":[]}' WHEN id = 4 THEN '{"b":4,  "a":[]}' WHEN id = 5 THEN '{"b":5,  "a":[]}' WHEN id = 6 THEN '{"b":6,  "a":[]}' WHEN id = 7 THEN '{"b":7,  "a":[]}' WHEN id = 8 THEN '{"b":8,  "a":[]}' WHEN id = 9 THEN '{"b":9,  "a":[]}' WHEN id = 10 THEN '{"b":10,  "a":[]}' WHEN id = 11 THEN '{"b":11,  "a":[]}' WHEN id = 12 THEN '{"b":12,  "a":[]}' WHEN id = 13 THEN '{"b":13,  "a":[]}' WHEN id = 14 THEN '{"b":14,  "a":[]}' WHEN id = 15 THEN '{"b":15,  "a":[]}' WHEN id = 16 THEN '{"b":16,  "a":[]}' WHEN id = 17 THEN '{"b":17,  "a":[]}' WHEN id = 18 THEN '{"b":18,  "a":[]}' WHEN id = 19 THEN '{"b":19,  "a":[]}' WHEN id = 20 THEN '{"b":20,  "a":[]}' WHEN id = 21 THEN '{"b":21,  "a":[]}' WHEN id = 22 THEN '{"b":22,  "a":[]}' WHEN id = 23 THEN '{"b":23,  "a":[]}' WHEN id = 24 THEN '{"b":24,  "a":[]}' WHEN id = 25 THEN '{"b":25,  "a":[]}' WHEN id = 26 THEN '{"b":26,  "a":[]}' WHEN id = 27 THEN '{"b":27,  "a":[]}' WHEN id = 28 THEN '{"b":28,  "a":[]}' WHEN id = 29 THEN '{"b":29,  "a":[]}' WHEN id = 30 THEN '{"b":30,  "a":[]}' WHEN id = 31 THEN '{"b":31,  "a":[]}' WHEN id = 32 THEN '{"b":32,  "a":[]}' WHEN id = 33 THEN '{"b":33,  "a":[]}' WHEN id = 34 THEN '{"b":34,  "a":[]}' WHEN id = 35 THEN '{"b":35,  "a":[]}' WHEN id = 36 THEN '{"b":36,  "a":[]}' WHEN id = 37 THEN '{"b":37,  "a":[]}' WHEN id = 38 THEN '{"b":38,  "a":[]}' WHEN id = 39 THEN '{"b":39,  "a":[]}' WHEN id = 40 THEN '{"b":40,  "a":[]}' ELSE j END, s = CASE WHEN id = 1 THEN 's1' WHEN id = 2 THEN 's2' WHEN id = 3 THEN 's3' WHEN id = 4 THEN 's4' WHEN id = 5 THEN 's5' WHEN id = 6 THEN 's6' WHEN id = 7 THEN 's7' WHEN id = 8 THEN 's8' WHEN id = 9 THEN 's9' WHEN id = 10 THEN 's10' WHEN id = 11 THEN 's11' WHEN id = 12 THEN 's12' WHEN id = 13 THEN 's13' WHEN id = 14 THEN 's14' WHEN id = 15 THEN 's15' WHEN id = 16 THEN 's16' WHEN id = 17 THEN 's17' WHEN id = 18 THEN 's18' WHEN id = 19 THEN 's19' WHEN id = 20 THEN 's20' WHEN id = 21 THEN 's21' WHEN id = 22 THEN 's22' WHEN id = 23 THEN 's23' WHEN id = 24 THEN 's24' WHEN id = 25 THEN 's25' WHEN id = 26 THEN 's26' WHEN id = 27 THEN 's27' WHEN id = 28 THEN 's28' WHEN id = 29 THEN 's29' WHEN id = 30 THEN 's30' WHEN id = 31 THEN 's31' WHEN id = 32 THEN 's32' WHEN id = 33 THEN 's33' WHEN id = 34 THEN 's34' WHEN id = 35 THEN 's35' WHEN id = 36 THEN 's36' WHEN id = 37 THEN 's37' WHEN id = 38 THEN 's38' WHEN id = 39 THEN 's39' WHEN id = 40 THEN 's40' ELSE s END
+
+query TTT
+SELECT id, j, s FROM typed ORDER BY id
+----
+1 {"a": [], "b": 1} s1
+50 [1, 2] fifty
+
+query TTT
+SELECT id, (CASE WHEN id = 1 THEN '{"b": 2}' WHEN id = 2 THEN '{"b": 3}' WHEN id = 3 THEN '{"b": 4}' WHEN id = 4 THEN '{"b": 5}' WHEN id = 5 THEN '{"b": 6}' WHEN id = 6 THEN '{"b": 7}' WHEN id = 7 THEN '{"b": 8}' WHEN id = 8 THEN '{"b": 9}' WHEN id = 9 THEN '{"b": 10}' WHEN id = 10 THEN '{"b": 11}' WHEN id = 11 THEN '{"b": 12}' WHEN id = 12 THEN '{"b": 13}' WHEN id = 13 THEN '{"b": 14}' WHEN id = 14 THEN '{"b": 15}' WHEN id = 15 THEN '{"b": 16}' WHEN id = 16 THEN '{"b": 17}' WHEN id = 17 THEN '{"b": 18}' WHEN id = 18 THEN '{"b": 19}' WHEN id = 19 THEN '{"b": 20}' WHEN id = 20 THEN '{"b": 21}' WHEN id = 21 THEN '{"b": 22}' WHEN id = 22 THEN '{"b": 23}' WHEN id = 23 THEN '{"b": 24}' WHEN id = 24 THEN '{"b": 25}' WHEN id = 25 THEN '{"b": 26}' WHEN id = 26 THEN '{"b": 27}' WHEN id = 27 THEN '{"b": 28}' WHEN id = 28 THEN '{"b": 29}' WHEN id = 29 THEN '{"b": 30}' WHEN id = 30 THEN '{"b": 31}' WHEN id = 31 THEN '{"b": 32}' WHEN id = 32 THEN '{"b": 33}' WHEN id = 33 THEN '{"b": 34}' WHEN id = 34 THEN '{"b": 35}' WHEN id = 35 THEN '{"b": 36}' WHEN id = 36 THEN '{"b": 37}' WHEN id = 37 THEN '{"b": 38}' WHEN id = 38 THEN '{"b": 39}' WHEN id = 39 THEN '{"b": 40}' WHEN id = 40 THEN '{"b": 41}' ELSE j END) -> 'b' AS b, pg_typeof(CASE WHEN id = 1 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 2 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 3 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 4 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 5 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 6 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 7 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 8 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 9 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 10 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 11 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 12 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 13 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 14 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 15 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 16 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 17 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 18 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 19 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 20 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 21 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 22 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 23 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 24 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 25 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 26 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 27 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 28 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 29 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 30 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 31 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 32 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 33 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 34 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 35 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 36 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 37 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 38 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 39 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' WHEN id = 40 THEN 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11' ELSE u END) AS t FROM typed ORDER BY id
+----
+1 2 uuid
+50 NULL uuid

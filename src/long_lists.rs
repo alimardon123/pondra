@@ -13,10 +13,12 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::logical_expr::{self, LogicalPlan};
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::unnest::UnnestExec;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use datafusion::sql::sqlparser::ast::{self, Expr, Value, VisitorMut};
 use futures::{FutureExt, TryStreamExt};
 use std::fmt::Write;
@@ -25,8 +27,10 @@ use std::sync::Arc;
 
 /// The longest list whose items are planned each: in a shorter one they are few, and what reads a statement's tree sees them.
 const FEW: usize = 16;
-/// The most values a VALUES has that is planned as it is: one with no more may have its plan kept (`kept_plans::LONGEST`).
+/// The most values a VALUES has that is planned as it is: one with no more may have its plan kept.
 const CELLS: usize = 200;
+/// The most items a constant list has that is made rows while its statement is planned (`Made`).
+const MOST: usize = 100_000;
 
 /// The list of `items`, where it is a long one of plain values, all of one kind (numbers, booleans, dates, NULLs …). None for any
 /// other, and for one of strings, whose items a value beside the list may read as its type (`quoted::Beside`): `alone`.
@@ -85,7 +89,8 @@ impl VisitorMut for Values {
     }
 
     fn post_visit_query(&mut self, q: &mut ast::Query) -> ControlFlow<()> {
-        if !self.stay.contains(&(std::ptr::from_ref(&*q) as usize)) {
+        // (an ORDER BY of its own may work with a row's values, which the lists' SELECT has as whole lists)
+        if q.order_by.is_none() && !self.stay.contains(&(std::ptr::from_ref(&*q) as usize)) {
             of_rows(&mut q.body);
         }
         ControlFlow::Continue(())
@@ -261,11 +266,16 @@ fn item(e: &Expr, negative: bool, text: &mut String) -> Option<Option<Kind>> {
             crate::casts::array_quoted(crate::untyped::text_of(&typed.value.value)?, text);
             Kind::Named(typed.data_type.clone())
         }
-        Expr::Cast { kind: ast::CastKind::Cast | ast::CastKind::DoubleColon, expr, data_type, format: None, .. } => match (item(expr, false, text)?, data_type) {
-            // (a whole number as the Postgres door writes a parameter's, `pg_values::exact`)
-            (Some(Kind::Named(T::BigInt(None))), T::Decimal(ast::ExactNumberInfo::PrecisionAndScale(p, 0))) => Kind::Decimal(*p, 0),
-            (of, t) => read_alike(of, t)?,
-        },
+        Expr::Cast { kind: ast::CastKind::Cast | ast::CastKind::DoubleColon, expr, data_type, format: None, .. } => {
+            let from = text.len();
+            match (item(expr, false, text)?, data_type) {
+                // (a whole number as the Postgres door writes a parameter's, `pg_values::exact`)
+                (Some(Kind::Named(T::BigInt(None))), T::Decimal(ast::ExactNumberInfo::PrecisionAndScale(p, 0))) => Kind::Decimal(*p, 0),
+                // (one its own type doesn't hold is refused by its cast, though a wider item's type would hold it)
+                (Some(_), t) if width(t).is_some_and(|bytes| !text[from..].parse::<i64>().is_ok_and(|n| (n >> (8 * bytes - 1)) == n >> 63)) => return None,
+                (of, t) => read_alike(of, t)?,
+            }
+        }
         _ => return None,
     }))
 }
@@ -283,32 +293,58 @@ pub(crate) fn rows_made(u: &logical_expr::Unnest) -> Option<u64> {
     u.list_type_columns.iter().map(|(i, _)| length(*i)).collect::<Option<Vec<_>>>()?.into_iter().max()
 }
 
-/// The rows of an `unnest` of constant lists beside a join, made as the statement is planned: which side of the join is hashed
+/// The rows of an `unnest` of constant lists that a join reads, made as the statement is planned: which side of the join is hashed
 /// goes by how many each has, and DataFusion's step says of its own that it doesn't know. (A VALUES' are known the same way.)
 #[derive(Debug)]
 pub(crate) struct Made;
 
+/// `p`, or what it projects or filters, as `Made` makes its rows: whether it is such an `unnest`.
 fn constant(p: &Arc<dyn ExecutionPlan>) -> bool {
-    let Some(mut from) = p.downcast_ref::<UnnestExec>().map(|u| u.input()) else { return false };
-    while let Some(p) = from.downcast_ref::<ProjectionExec>().filter(|p| p.expr().iter().all(|e| e.expr.is::<Literal>() || e.expr.is::<Column>())) {
-        from = p.input();
+    if let Some(u) = p.downcast_ref::<UnnestExec>() {
+        let mut from = u.input();
+        while let Some(p) = from.downcast_ref::<ProjectionExec>().filter(|p| p.expr().iter().all(|e| few(&e.expr))) {
+            from = p.input();
+        }
+        return from.is::<PlaceholderRowExec>();
     }
-    from.is::<PlaceholderRowExec>()
+    (p.is::<ProjectionExec>() || p.is::<FilterExec>()) && constant(p.children()[0])
+}
+
+/// Whether `e` is a column, or a value that is no list of more than `MOST`.
+fn few(e: &Arc<dyn PhysicalExpr>) -> bool {
+    match e.downcast_ref::<Literal>().map(|l| l.value()) {
+        Some(ScalarValue::List(l)) => l.values().len() <= MOST,
+        Some(_) => true,
+        None => e.is::<Column>(),
+    }
+}
+
+fn joins(p: &Arc<dyn ExecutionPlan>) -> bool { p.name().contains("Join") && p.children().into_iter().any(constant) }
+
+fn rows_of(p: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    if !constant(p) {
+        return Ok(Arc::clone(p));
+    }
+    if !p.is::<UnnestExec>() {
+        return replace_children_if_necessary(Arc::clone(p), vec![rows_of(p.children()[0])?]);
+    }
+    // (nothing in it waits)
+    let Some(rows) = p.execute(0, Default::default())?.try_collect::<Vec<_>>().now_or_never() else { return Ok(Arc::clone(p)) };
+    Ok(MemorySourceConfig::try_new_exec(&[rows?], p.schema(), None)?)
 }
 
 impl PhysicalLooks for Made {
-    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool { any_exec(plan, &mut |p| p.name().contains("Join")) && any_exec(plan, &mut constant) }
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool { any_exec(plan, &mut joins) }
 }
 
 impl PhysicalOptimizerRule for Made {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         execs_up(plan, &mut |p| {
-            if !constant(&p) {
+            if !joins(&p) {
                 return Ok(Transformed::no(p));
             }
-            // (nothing in it waits)
-            let Some(rows) = p.execute(0, Default::default())?.try_collect::<Vec<_>>().now_or_never() else { return Ok(Transformed::no(p)) };
-            Ok(Transformed::yes(MemorySourceConfig::try_new_exec(&[rows?], p.schema(), None)?))
+            let read = p.children().into_iter().map(rows_of).collect::<Result<Vec<_>>>()?;
+            Ok(Transformed::yes(replace_children_if_necessary(p, read)?))
         })
         .data()
     }
@@ -354,7 +390,7 @@ mod tests {
 
     #[test]
     fn any_other_list_is_left_as_it_is() {
-        for items in ["1, 2.5", "1, 'a'", "a", "1 + 1", "NULL", "9223372036854775808", "DATE '2024-01-02', 5", "[1]", "1e3", "1.5::int", "1::text", "'a'::uuid", "'a'::varchar(3)", "99999999999999999999999999999999999999.5, 0.25"] {
+        for items in ["1, 2.5", "1, 'a'", "a", "1 + 1", "NULL", "9223372036854775808", "DATE '2024-01-02', 5", "[1]", "1e3", "1.5::int", "1::text", "'a'::uuid", "'a'::varchar(3)", "99999999999999999999999999999999999999.5, 0.25", "1::int, 70000::smallint"] {
             let (text, any) = long(items);
             assert!(!text.starts_with("CAST('{") && !any, "{items}: {text}");
         }
@@ -399,6 +435,14 @@ mod tests {
         assert!(!join.contains("DataSourceExec") && below.find("rows=150").or(below.find("partition_sizes=[1]")).is_some(), "{text}");
         let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await.unwrap();
         assert_eq!(datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string().lines().nth(3), Some("| 150      | 22650    | a1       |"));
+        // (none is made whose rows no join reads as they come, nor one of very many)
+        for sql in [
+            "SELECT t.id, q.l FROM t JOIN (SELECT array_agg(x) AS l FROM unnest([1, 2, 3]) AS u(x)) AS q ON t.id = array_length(q.l, 1)".to_string(),
+            format!("SELECT count(*) FROM t JOIN unnest(generate_series(1, {})) AS u(x) ON t.id = u.x", MOST + 1),
+        ] {
+            let plan = crate::engine::sql(&ctx, &sql).await.unwrap().create_physical_plan().await.unwrap();
+            assert!(any_exec(&plan, &mut |p| p.is::<UnnestExec>()), "{sql}");
+        }
     }
 
     /// A long VALUES that is read as a table is lists, a column each; an INSERT's own rows and a statement's stay a VALUES. One
@@ -420,6 +464,7 @@ mod tests {
             ("WITH a AS (INSERT INTO t @ RETURNING id) SELECT * FROM a", true),
             ("INSERT INTO t SELECT * FROM (@) AS __pondra_v(id, s)", true),
             ("@", true),
+            ("SELECT * FROM (@ ORDER BY -column1) AS v", true),
         ] {
             assert_eq!(write(sql, 101).contains("VALUES"), stays, "{sql}");
         }

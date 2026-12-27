@@ -23,7 +23,7 @@ use std::sync::{Arc, LazyLock};
 /// The most branches a CASE has that stays one: DataFusion works a short one out by its own means.
 const FEW: usize = 32;
 
-/// The analyzer rule, first of all: the others then have one call to read.
+/// The analyzer rule, just after the last that types a CASE's column (`mixed::Mixed`): the others then have one call to read.
 #[derive(Debug)]
 pub(crate) struct LongCases;
 
@@ -71,7 +71,8 @@ fn looked_up(c: &Case, schema: &DFSchema) -> Result<Option<Expr>> {
         if !(key.data_type().is_integer() || key.data_type().is_null()) {
             return Ok(None);
         }
-        keys.push(key.cast_to(&DataType::Int64)?);
+        let Ok(key) = key.cast_to(&DataType::Int64) else { return Ok(None) }; // (past a BIGINT)
+        keys.push(key);
         values.push(value.clone());
     }
     let Some(of @ Expr::Column(_)) = of else { return Ok(None) };
@@ -79,13 +80,20 @@ fn looked_up(c: &Case, schema: &DFSchema) -> Result<Option<Expr>> {
     if !of.get_type(schema)?.is_integer() || !matches!(otherwise, None | Some(Expr::Column(_) | Expr::Literal(_, None))) {
         return Ok(None);
     }
-    // (whole numbers of two widths are the wider's, as a CASE's are; no two other types here)
+    // (a json's, a uuid's or an enum's column gives its type to the texts beside it, which is the CASE's to say)
+    if let Some(Expr::Column(c)) = otherwise {
+        if !schema.field_from_column(c)?.metadata().is_empty() {
+            return Ok(None);
+        }
+    }
+    // (whole numbers of two widths are the wider's and texts of two forms a view's, as a CASE's are; no two other types here)
     let mut types: Vec<_> = values.iter().map(|v| v.data_type()).filter(|t| !t.is_null()).collect();
     types.extend(otherwise.map(|e| e.get_type(schema)).transpose()?);
     let Some(first) = types.first().cloned() else { return Ok(None) };
     let to = match types.iter().all(|t| *t == first) {
         true => first,
         false if types.iter().all(DataType::is_signed_integer) => DataType::Int64,
+        false if types.iter().all(DataType::is_string) => DataType::Utf8View,
         false => return Ok(None),
     };
     let values = values.into_iter().map(|v| v.cast_to(&to)).collect::<Result<Vec<_>>>()?;
@@ -107,8 +115,8 @@ impl ScalarUDFImpl for CaseOf {
 
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
         match types {
-            [_, _, DataType::List(item), ..] => Ok(item.data_type().clone()),
-            _ => exec_err!("pondra_case_of takes a value and two lists"),
+            [x, _, DataType::List(item), ..] if x.is_integer() => Ok(item.data_type().clone()),
+            _ => exec_err!("pondra_case_of takes a whole number and two lists"),
         }
     }
 
@@ -153,13 +161,22 @@ mod tests {
             ("CASE", "WHEN id = 2 THEN 5 WHEN n = 10 THEN 6", "END", false),
             ("CASE", "WHEN id = 2 THEN 5 WHEN id > 1 THEN 6", "END", false),
             ("CASE", "WHEN id = 2 THEN 5 WHEN id = 1 THEN 1.5", "END", false),
+            ("CASE", "WHEN id = 2 THEN 5 WHEN id = 99999999999999999999 THEN 6", "END", false),
         ] {
             let sql = |more: &str| format!("SELECT id, {head} {near} {more} {last} AS v FROM t ORDER BY n");
             let long = sql(&far(&|i| if head == "CASE" { format!("WHEN id = {i} THEN {i}") } else { format!("WHEN {i} THEN {i}") }));
             answers_alike(&ctx, &sql(""), &long, lookup).await;
         }
         let texts = far(&|i| format!("WHEN id = {i} THEN 'a{i}'"));
-        answers_alike(&ctx, "SELECT CASE WHEN id = 2 THEN 'x' ELSE s END FROM t ORDER BY n", &format!("SELECT CASE WHEN id = 2 THEN 'x' {texts} ELSE s END FROM t ORDER BY n"), true).await;
+        for (sql, lookup) in [
+            ("SELECT CASE WHEN id = 2 THEN 'x' @ ELSE s END FROM t ORDER BY n", true),
+            ("SELECT CASE WHEN id = 2 THEN 'x' @ ELSE arrow_cast(s, 'Utf8View') END FROM (SELECT id, n, arrow_cast(s, 'Utf8View') AS s FROM t) AS t ORDER BY n", false),
+            ("SELECT CASE WHEN id = 2 THEN 'x' @ ELSE v END FROM (SELECT id, n, arrow_cast(s, 'Utf8View') AS v FROM t) AS t ORDER BY n", true),
+            // (a column that unites two types is no whole number's)
+            ("SELECT CASE WHEN id = 2 THEN 'x' WHEN id = 1 THEN 'y' @ END FROM (SELECT id, n FROM t UNION ALL SELECT 1.5, 60) AS t ORDER BY n", false),
+        ] {
+            answers_alike(&ctx, &sql.replace('@', ""), &sql.replace('@', &texts), lookup).await;
+        }
     }
 
     async fn answers_alike(ctx: &datafusion::prelude::SessionContext, short: &str, long: &str, lookup: bool) {

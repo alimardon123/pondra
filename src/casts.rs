@@ -821,6 +821,9 @@ fn postgres_float(a: &dyn Array, text: String) -> String {
     }
 }
 
+/// The spaces that array text may have around its items, ASCII's: any other space is the item's own.
+const SPACE: [char; 6] = [' ', '\t', '\n', '\r', '\x0B', '\x0C'];
+
 /// Does an item's text read back the same as a bare word in Postgres's array text: it is not empty, not NULL (any case), and
 /// holds no quote, backslash, brace, comma or ASCII white space (a vertical tab too).
 pub(crate) fn array_bare(t: &[u8]) -> bool {
@@ -872,16 +875,16 @@ fn quoted(t: &str, s: &mut String) {
 /// for now.
 pub fn list_literal(s: &str) -> anyhow::Result<Vec<Option<String>>> {
     let malformed = || crate::codes::coded("22P02", format!("malformed array literal: \"{s}\""));
-    let t = s.trim();
+    let t = s.trim_matches(SPACE);
     let bracketed = t.strip_prefix('[').and_then(|b| b.strip_suffix(']'));
     let body = t.strip_prefix('{').and_then(|b| b.strip_suffix('}')).or(bracketed).ok_or_else(malformed)?;
-    let mut rest = body.trim_start();
+    let mut rest = body.trim_start_matches(SPACE);
     let mut items = Vec::new();
     if rest.is_empty() {
         return Ok(items);
     }
     loop {
-        if rest.starts_with('{') || rest.starts_with('[') {
+        if rest.starts_with('{') || (bracketed.is_some() && rest.starts_with('[')) {
             return Err(crate::codes::coded("0A000", format!("nested array literals are not supported yet: \"{s}\"; write it as ARRAY[ARRAY[…], ARRAY[…]]")));
         }
         let (item, after) = match rest.chars().next() {
@@ -890,11 +893,11 @@ pub fn list_literal(s: &str) -> anyhow::Result<Vec<Option<String>>> {
             _ => bare_item(rest),
         }.ok_or_else(malformed)?;
         items.push(item);
-        let after = after.trim_start();
+        let after = after.trim_start_matches(SPACE);
         if after.is_empty() {
             return Ok(items);
         }
-        rest = after.strip_prefix(',').ok_or_else(malformed)?.trim_start();
+        rest = after.strip_prefix(',').ok_or_else(malformed)?.trim_start_matches(SPACE);
     }
 }
 
@@ -929,7 +932,7 @@ fn bare_item(s: &str) -> Option<(Option<String>, &str)> {
             _ => {}
         }
     }
-    let raw = s[..end].trim();
+    let raw = s[..end].trim_matches(SPACE);
     if raw.is_empty() {
         return None;
     }
@@ -1879,6 +1882,23 @@ mod tests {
             let c = batches[0].column(0);
             let got = if c.is_null(0) { "NULL".to_string() } else { array_value_to_string(c, 0).unwrap() };
             assert_eq!(got, answer, "{sql}");
+        }
+    }
+
+    /// A text put in array text is read back as it was, whatever it begins with and whatever spaces it has.
+    #[test]
+    fn a_text_comes_back_from_array_text() {
+        let items = ["a", "[draft] one", "[", "a[1]", "\u{a0}b\u{a0}", "\u{3000}c", " d ", "{e}", "null", "", "f,\"g\\", "h\u{85}"];
+        let mut text = String::from("{");
+        for item in items {
+            array_quoted(item, &mut text);
+            text.push(',');
+        }
+        text.push_str(" NULL , bare }");
+        let want: Vec<_> = items.iter().map(|i| Some(i.to_string())).chain([None, Some("bare".into())]).collect();
+        assert_eq!(list_literal(&text).unwrap(), want, "{text}");
+        for nested in ["{{1},{2}}", "[[1], [2]]", "[{1}]"] {
+            assert_eq!(crate::codes::of(&list_literal(nested).unwrap_err()), "0A000", "{nested}");
         }
     }
 
