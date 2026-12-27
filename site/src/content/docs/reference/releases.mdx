@@ -20,6 +20,17 @@ What follows is what you may have to change when you come from 0.90.
   refused** (`42809`). `round(sum(x), 2) FILTER (WHERE paid)` gave the sum of every row. Put the clause inside, with
   the total: `round(sum(x) FILTER (WHERE paid), 2)`.
 - **`count(DISTINCT *)` is refused** (`42601`). `count(DISTINCT t.*)` counts the different rows of a table `t`.
+- **A cast between a number and a date or a time is refused** (`42846`), as in Postgres and DuckDB. `5::TIMESTAMP` was a
+  count of nanoseconds. Write `to_timestamp(5)`, `DATE '1970-01-01' + 5` or `extract(epoch FROM ts)`: the error names the
+  one to write.
+- **`to_timestamp` answers a `TIMESTAMPTZ` in every session.** In one in UTC it answered a `TIMESTAMP`, so
+  `to_timestamp(n) AT TIME ZONE 'America/New_York'` went the wrong way. A table made from it has a `TIMESTAMPTZ` column, and
+  JSON shows its times with a `Z`. For the old answer, write `to_timestamp(n)::TIMESTAMP`.
+- **An interval's unit cuts what is smaller**, as in Postgres: `INTERVAL '1.5' DAY` is one day, where it was a day and a half.
+- **A list of dates goes by whole months.** `range(DATE '2024-01-31', DATE '2024-06-30', INTERVAL 1 MONTH)` has the last day
+  of February, and each step starts from the one before it.
+- **A `ROLLBACK` undoes what its transaction did to its session's temporary tables**, views, functions and secrets. It kept
+  them before. `CREATE TEMP TABLE` in a transaction no longer says that it ran at once.
 - **A key of `pondra.toml` that isn't known is refused**, and the error names the one it means. `[branch]` describes
   every branch, in place of `[env.dev]`.
 - **A migration is known by what it says.** One that was edited after it ran is refused by name, and so is a new one that

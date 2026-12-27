@@ -140,11 +140,19 @@ CREATE [OR REPLACE] TEMP TABLE [IF NOT EXISTS] table AS SELECT …
 -- An empty table with another table's columns
 CREATE TABLE [IF NOT EXISTS] table LIKE other;
 
+-- The same with more of it copied, and columns of its own
+CREATE TABLE [IF NOT EXISTS] table (
+  LIKE other [{ INCLUDING | EXCLUDING }
+    { ALL | DEFAULTS | IDENTITY | CONSTRAINTS | INDEXES }] …,
+  column type …
+);
+
 -- A copy of another table, with its rows
 CREATE TABLE [IF NOT EXISTS] table [SHALLOW] CLONE other;
 
 -- A table made from a query's columns and rows
-CREATE [OR REPLACE] TABLE [IF NOT EXISTS] table [(column, …)] AS SELECT …;
+CREATE [OR REPLACE] TABLE [IF NOT EXISTS] table [(column, …)] AS SELECT …
+  [WITH [NO] DATA];
 ```
 
 The layout clauses can come in any order. `TRANSIENT` and `UNLOGGED` may stand after `CREATE`, as in
@@ -753,7 +761,8 @@ column that moves, a column that narrows, and a changed `DEFAULT`, `NOT NULL` or
 ### AS a query
 
 `AS SELECT` makes the table from a query. Its columns and rows are the query's, copied as they are at that moment.
-Later changes to the source don't reach it. `SELECT … INTO t FROM …` does the same.
+Later changes to the source don't reach it. `SELECT … INTO t FROM …` does the same. A list of names after the table,
+`big_sales (id, buyer)`, names the query's first columns, and `WITH NO DATA` at the end makes the table with no rows.
 
 **When to use it:** keep a filtered copy of a table, such as the sales above a set amount.
 
@@ -825,6 +834,10 @@ It may have the name of one of the lake's tables, as in Postgres. The bare name 
 `public.orders` is the lake's. `pg_temp.orders` always means the temporary one. The lake's own views, functions and tasks
 go on reading the lake's.
 
+A transaction covers the session's temporary tables, views, functions and secrets as it covers the lake's tables.
+`ROLLBACK` undoes what it did to them, the making of one too, and `COMMIT` keeps it. `BEGIN READ ONLY` takes rows into a
+temporary table, but refuses to make or drop one (`25006`).
+
 **When to use it:** the middle step of a script, read several times and then forgotten.
 
 ```sql
@@ -845,7 +858,7 @@ rent  900.0
 
 ### LIKE
 
-`LIKE` makes an empty table with another table's columns and their types. It copies no rows.
+`LIKE` makes an empty table with another table's columns, their types and which of them are `NOT NULL`. It copies no rows.
 
 **When to use it:** a table to load a new batch into, shaped like one you already have.
 
@@ -868,6 +881,43 @@ rent  900.0
 | amount      | double precision            |
 | ts          | timestamp without time zone |
 +-------------+-----------------------------+
+```
+
+In brackets, as Postgres writes it, `INCLUDING` says what else to copy, and more columns may stand beside it:
+
+| You write | What it copies |
+|---|---|
+| `INCLUDING DEFAULTS` | each column's `DEFAULT` |
+| `INCLUDING IDENTITY` | the identity columns, each with a count of its own |
+| `INCLUDING CONSTRAINTS` | each `CHECK`, by its name |
+| `INCLUDING INDEXES` | the primary key and each `UNIQUE` |
+| `INCLUDING ALL` | all of these. `EXCLUDING` after it leaves one out |
+
+A foreign key is never copied. The names of Postgres's other parts, such as `COMMENTS`, are taken and copy nothing.
+
+```sql
+-- Start over, so the example runs again
+DROP TABLE IF EXISTS new_guests PURGE;
+DROP TABLE IF EXISTS guests PURGE;
+
+-- Guests, with a key, a default and a rule
+CREATE TABLE guests (
+  id    BIGINT PRIMARY KEY,
+  name  VARCHAR NOT NULL,
+  seats INT DEFAULT 1 CHECK (seats > 0)
+);
+
+-- A table to load the new ones into: the same rules, and the file each came from
+CREATE TABLE new_guests (LIKE guests INCLUDING ALL, file VARCHAR);
+
+INSERT INTO new_guests (id, name, file) VALUES (1, 'ann', 'monday.csv');
+
+SELECT * FROM new_guests;
+```
+
+```text
+id  name  seats  file
+1   ann   1      monday.csv
 ```
 
 ### CLONE
