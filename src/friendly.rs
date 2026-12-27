@@ -42,6 +42,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
+mod overriding;
+
 fn expr(sql: &str) -> Result<Expr> { Ok(crate::parsed::expression(sql)?) }
 /// The literal `n`, made without a parse: `ORDER BY ALL` writes one for each column of its answer.
 pub(crate) fn number(n: impl std::fmt::Display) -> Expr { Expr::value(Value::Number(n.to_string(), false)) }
@@ -202,6 +204,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         Pass { name: "friendly.aliases", order: 30, words: vec!["where", "delete", "update", "as"], marks: vec![], literals: false, run: Run::Wants(wants_aliases) },
         // (DuckDB's dot call, `y.upper()`: a dot, then a name and `(`)
         Pass { name: "friendly.methods", order: 35, words: vec![], marks: vec![&["."]], literals: false, run: Run::Wants(wants_methods) },
+        overriding::pass(),
         Pass {
             name: "friendly.comprehension",
             order: 10,

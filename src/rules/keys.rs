@@ -1,6 +1,7 @@
 //! A write's rows may not give one key twice, and may not give an ALWAYS identity a value. The checks against rows a table
 //! already keeps stay with the host, which holds those rows.
 use super::Table;
+use datafusion::sql::sqlparser::ast;
 use anyhow::{bail, ensure, Result};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::DataType;
@@ -204,6 +205,22 @@ pub fn given(t: &Table, table: &str, columns: &[String], said: Said) -> Result<(
     }
 }
 
+/// The hint a statement carries for `INSERT … OVERRIDING SYSTEM VALUE` (`friendly::overriding`): its rows give a GENERATED
+/// ALWAYS identity their own values.
+pub const OVERRIDING: &str = " overriding system value ";
+
+/// The query of an INSERT with these `hints`, as its rules read it: the rows', and behind them the hint, where it has it.
+pub fn rows_said(query: &ast::Query, hints: &[ast::OptimizerHint]) -> String {
+    let mut text = crate::text::print(query);
+    if hints.iter().any(|h| h.text == OVERRIDING) {
+        text.push_str(&format!(" /*+{OVERRIDING}*/"));
+    }
+    text
+}
+
+/// Whether the rows of `query`, an INSERT's text (`rows_said`), give a GENERATED ALWAYS identity their own values.
+pub fn overrides(query: &str) -> bool { query.strip_suffix("*/").and_then(|q| q.strip_suffix(OVERRIDING)).is_some_and(|q| q.ends_with("/*+")) }
+
 /// An INSERT into `table` of `query`'s rows, as the rules of its ALWAYS identity give it (428C9). `names` are the columns the
 /// statement names (empty when it names none). With no names and no DEFAULT in its VALUES, the rows give the table's first
 /// columns, in order (`Said::Positional`). Otherwise the columns named (or, naming none, the first the rows give) are given
@@ -211,6 +228,9 @@ pub fn given(t: &Table, table: &str, columns: &[String], said: Said) -> Result<(
 pub fn inserted(t: &Table, table: &str, names: &[String], query: &str) -> Result<()> {
     use super::fit::implicit;
     use super::rows::{defaulted, query_width, says_default};
+    if overrides(query) {
+        return Ok(());
+    }
     let columns: Vec<String> = t.order.iter().filter(|c| *c != "_deleted").cloned().collect(); // (SQL's order)
     let parsed = super::rows::query(query).ok(); // (the rows, parsed once for each look below; one that doesn't parse says no DEFAULT)
     let width = parsed.as_deref().and_then(query_width);
@@ -423,5 +443,13 @@ mod tests {
         inserted(&t, "s.t", &named(&["v"]), "SELECT 'c'").unwrap();
         // a query that doesn't parse is the planner's to answer, not this rule's
         inserted(&t, "s.t", &[], "VALUES (").unwrap();
+        // INSERT … OVERRIDING SYSTEM VALUE: the rows give the identity its values
+        let rows = crate::rules::rows::query("VALUES (5, 'x')").unwrap();
+        let hint = |text: &str| vec![ast::OptimizerHint { prefix: String::new(), text: text.into(), style: ast::OptimizerHintStyle::MultiLine }];
+        assert!(!overrides(&rows_said(&rows, &hint(" parallel "))) && !overrides("VALUES ('/*+ overriding system value */')"));
+        let said = rows_said(&rows, &hint(OVERRIDING));
+        assert_eq!(said, "VALUES (5, 'x') /*+ overriding system value */");
+        inserted(&t, "s.t", &[], &said).unwrap();
+        inserted(&t, "s.t", &named(&["id", "v"]), &said).unwrap();
     }
 }
