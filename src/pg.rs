@@ -1143,6 +1143,10 @@ impl Backend {
             // (each with its own severity and code: a WARNING is a WARNING, a cut answer's among them, `answer::cut_said`)
             let _ = client.feed(notice(n)).await; // (a client gone: the answer fails too)
         }
+        if ended.is_err() && crate::change_feed::watches(sql) {
+            // (psql shows a query's rows at its end, and this one has none: said now, before the first)
+            let _ = client.send(notice(crate::answer::Notice::notice(crate::change_feed::ON_AND_ON))).await;
+        }
         let out = match ended {
             Ok(done) => done.unwrap_or_else(|m| Err(self.err()(anyhow::anyhow!(m)))),
             Err(answer) => {
@@ -2709,8 +2713,10 @@ where
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
     client.feed(PgWireBackendMessage::CopyOutResponse(CopyOutResponse::new(out.format, out.columns as i16, out.column_formats()))).await?;
-    while let Some(row) = futures::StreamExt::next(out.data_stream()).await {
+    let mut unsent = false;
+    while let Some(row) = paced(client, out.data_stream(), &mut unsent).await? {
         client.feed(PgWireBackendMessage::CopyData(row?)).await?;
+        unsent = true;
     }
     client.feed(PgWireBackendMessage::CopyDone(CopyDone::new())).await?;
     let status = ended.and_then(|e| e.lock().unwrap_or_else(|e| e.into_inner()).take()).unwrap_or_default();
@@ -2722,14 +2728,15 @@ where
 /// BindComplete, a portal's RowDescription and CommandComplete on its own: a prepared key lookup took four writes to the
 /// socket where a simple query takes one, and the client as many wake-ups (2,000 lookups: 8,004 `sendto` to 2,002). A
 /// COPY's start is written at once, since the client answers it before it sends a Sync; a full buffer is written anyway
-/// (the codec's own limit), so a long answer still streams.
+/// (the codec's own limit), so a long answer still streams, and so are the rows of one whose next takes its time (`paced`).
 struct Corked<'a, C> {
     c: &'a mut C,
     now: bool, // (a COPY began: write as asked from here)
+    row: bool, // (a row was the last written: pgwire asks for no write after one, `paced` does)
 }
 
 impl<'a, C> Corked<'a, C> {
-    fn new(c: &'a mut C) -> Self { Corked { c, now: false } }
+    fn new(c: &'a mut C) -> Self { Corked { c, now: false, row: false } }
 }
 
 impl<C: Sink<PgWireBackendMessage> + Unpin> Sink<PgWireBackendMessage> for Corked<'_, C> {
@@ -2741,10 +2748,11 @@ impl<C: Sink<PgWireBackendMessage> + Unpin> Sink<PgWireBackendMessage> for Corke
         if matches!(item, PgWireBackendMessage::CopyInResponse(_) | PgWireBackendMessage::CopyOutResponse(_) | PgWireBackendMessage::CopyBothResponse(_)) {
             self.now = true;
         }
+        self.row = matches!(item, PgWireBackendMessage::DataRow(_));
         std::pin::Pin::new(&mut *self.c).start_send(item)
     }
     fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
-        match self.now {
+        match self.now || self.row {
             true => std::pin::Pin::new(&mut *self.c).poll_flush(cx),
             false => std::task::Poll::Ready(Ok(())),
         }
@@ -3104,6 +3112,31 @@ fn bound(sql: &str, values: &Values) -> anyhow::Result<String> {
     }
 }
 
+/// How long rows already written wait for the next one before they go to the client.
+const PACE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The next of an answer's rows. What is written and not sent yet (`unsent`) goes to the client when the next takes its time: it
+/// may be an hour away (`WATCH t`), or a slow plan's. A row that is there already costs nothing more, and rows that come one
+/// after another leave together, as before.
+async fn paced<C, S>(client: &mut C, rows: &mut S, unsent: &mut bool) -> PgWireResult<Option<S::Item>>
+where
+    C: Sink<PgWireBackendMessage> + Unpin + Send,
+    S: futures::Stream + Unpin + ?Sized,
+    PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+{
+    if let Some(row) = futures::FutureExt::now_or_never(futures::StreamExt::next(rows)) {
+        return Ok(row);
+    }
+    if *unsent {
+        tokio::select! {
+            row = futures::StreamExt::next(rows) => return Ok(row),
+            () = tokio::time::sleep(PACE) => client.flush().await?,
+        }
+        *unsent = false;
+    }
+    Ok(futures::StreamExt::next(rows).await)
+}
+
 /// Writes an answer's rows as its plan makes them, then what its statement said after them (`ended`: its End's
 /// `answer::Status::notices`, in order), and returns the count its tag carries (`counted`). None once it has written `most`
 /// (0: any number), what is left of them in `rows`. The rows before an error reach the client, then the error, as in Postgres.
@@ -3112,10 +3145,10 @@ where
     C: Sink<PgWireBackendMessage> + Unpin + Send,
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
-    let mut n = 0;
-    while let Some(row) = futures::StreamExt::next(rows.data_rows()).await {
+    let (mut n, mut unsent) = (0, false);
+    while let Some(row) = paced(client, rows.data_rows(), &mut unsent).await? {
         client.feed(PgWireBackendMessage::DataRow(row?)).await?;
-        n += 1;
+        (n, unsent) = (n + 1, true);
         if n == most {
             return Ok(None);
         }

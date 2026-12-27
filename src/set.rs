@@ -1578,6 +1578,7 @@ struct Arguments {
 
 impl VisitorMut for Arguments {
     type Break = ();
+    fn pre_visit_relation(&mut self, name: &mut ast::ObjectName) -> ControlFlow<()> { crate::change_feed::filled(name, |x| crate::walk::visit_mut(x, self)) }
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
         let Expr::Value(v) = e else { return ControlFlow::Continue(()) };
         let Value::Placeholder(p) = &v.value else { return ControlFlow::Continue(()) };

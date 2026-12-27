@@ -54,7 +54,11 @@ impl Since {
     /// What `v` says: a commit's number, a time as a session in `zone` reads it, `'now'`, nothing. A text says what its words
     /// do (`'41'` is commit 41), as a client that binds every value as a text sends it.
     pub(crate) fn of(form: Form, table: &str, v: &ScalarValue, zone: &str) -> Result<Since> {
-        let refused = |why: &str| coded("22023", format!("{}: {why}", form.said(table, Some(v))));
+        let said = match v.try_as_str() {
+            Some(Some(s)) => crate::text::plain_lit(s),
+            _ => v.to_string(),
+        };
+        let refused = |why: &str| coded("22023", format!("{}: {why}", form.said(table, Some(&said))));
         let commit = |n: i64| match u64::try_from(n) {
             Ok(0) => Ok(Since::Nothing),
             Ok(n) => Ok(Since::Commit(n)),
