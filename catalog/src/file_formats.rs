@@ -379,8 +379,9 @@ pub fn recorded(format: &dyn TableFileFormat) -> String {
 }
 
 /// The column of each row's place in its file: a scan's (`place`), or the file's own, last, in a bulk write's file of a format that
-/// doesn't `numbers` its rows (`tier::Encoding`).
-pub const PLACE: &str = "__row";
+/// doesn't `numbers` its rows (`tier::Encoding`). Like the names `lake_scan` gives what a file's lineage says, one that no column of
+/// a table has: SQL takes `__row` for a name.
+pub const PLACE: &str = "\u{1}row";
 
 /// The column of each row's place in its file, under `name`: a scan's virtual column, last (`Files::row`), which an entry
 /// that `numbers` its rows fills. It is marked as Parquet's row number, the one mark DataFusion's readers know.

@@ -21080,17 +21080,17 @@ mod tests {
     }
 
     /// A bulk write's files in a format that can't say a row's place hold it (`file_formats::PLACE`, as the template's do here): its
-    /// rows have their ids and commit, and are changed, deleted and merged by them, beside Parquet files too.
+    /// rows have their ids and commit, and are changed, deleted and merged by them, beside Parquet files too, whatever a column is called.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_bulk_writes_rows_have_ids_in_a_format_that_doesnt_number_them() {
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
             let (app, node) = (&app, &node);
-            run_sql(app, node, "CREATE TABLE t (a BIGINT, b VARCHAR) WITH (file_format = 'template')").await.unwrap();
+            run_sql(app, node, "CREATE TABLE t (a BIGINT, __row VARCHAR, __version BIGINT) WITH (file_format = 'template')").await.unwrap();
             // (written to files whatever their number: five of a thousand rows in the template's format, then five in Parquet)
             let fill = |n: i64| async move {
-                let rows = format!("SELECT CAST(i AS BIGINT) AS a, 'b' || i AS b FROM generate_series({}, {}) AS s(i)", n * 1000 + 1, n * 1000 + 1000);
+                let rows = format!("SELECT CAST(i AS BIGINT) AS a, 'b' || i AS __row, CAST(i AS BIGINT) AS __version FROM generate_series({}, {}) AS s(i)", n * 1000 + 1, n * 1000 + 1000);
                 let f = crate::write::write_files(&app.lake, &app.lake.session(), "t", &rows, &format!("bulk-{n}")).await.unwrap().expect("files to record");
                 app.record_files(f).await.unwrap();
             };
@@ -21105,11 +21105,11 @@ mod tests {
             let meta: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key("t")).await.unwrap().unwrap();
             let formats: std::collections::BTreeSet<&str> = meta.files.iter().map(|f| f.format.as_str()).collect();
             assert_eq!(formats, ["", "template"].into(), "files of both formats");
-            assert_eq!(run_sql(app, node, "SELECT count(*) || ' ' || count(DISTINCT _row_id) || ' ' || sum(a) || ' ' || count(b) FROM t").await.unwrap(), "10000 10000 50005000 10000");
+            assert_eq!(run_sql(app, node, "SELECT count(*) || ' ' || count(DISTINCT _row_id) || ' ' || sum(a) || ' ' || count(__row) FROM t").await.unwrap(), "10000 10000 50005000 10000");
             assert_eq!(run_sql(app, node, &format!("SELECT count(*) || ' ' || min(a) FROM t WHERE _version > {seen}")).await.unwrap(), "5000 5001", "by their commits");
-            run_sql(app, node, "UPDATE t SET b = 'x' WHERE a IN (5, 1005, 6005)").await.unwrap();
+            run_sql(app, node, "UPDATE t SET __row = 'x' WHERE __version IN (5, 1005, 6005)").await.unwrap();
             run_sql(app, node, "DELETE FROM t WHERE a IN (7, 1007, 6007)").await.unwrap();
-            let changed = "SELECT count(*) || ' ' || count(DISTINCT _row_id) || ' ' || count(*) FILTER (WHERE b = 'x') || ' ' || sum(a) FROM t";
+            let changed = "SELECT count(*) || ' ' || count(DISTINCT _row_id) || ' ' || count(*) FILTER (WHERE __row = 'x') || ' ' || sum(a) FROM t";
             let answer = (10_000 * 10_001 / 2 - 7 - 1007 - 6007).to_string();
             assert_eq!(run_sql(app, node, changed).await.unwrap(), format!("9997 9997 3 {answer}"));
             assert!(crate::tier::maintain(&app.lake, "t", &["me".to_string()], "me", true, Some(&app.lock)).await.unwrap(), "ten small files are merged");

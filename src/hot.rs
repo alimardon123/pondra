@@ -1240,9 +1240,8 @@ impl TableProvider for HotFiles {
                 ctx.state_ref().write().config_mut().set_extension(c.clone()); // (its share of them, where the session says none)
             }
             let df = crate::query::files_once(&self.lake, &ctx, &special, &self.meta, &self.schema).await.map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
-            // (its filters over these rows too, though they are filtered above: the files' reader passes over what no row of can pass. Not
-            // one with a subquery, which would run here again)
-            let df = match filters.iter().filter(|e| !crate::linked::subqueried(e).unwrap_or(true)).cloned().reduce(Expr::and) {
+            // (its filters over these rows too, though they are filtered above: the files' reader passes over what no row of can pass)
+            let df = match filters.iter().filter(|e| by_bounds(e)).cloned().reduce(Expr::and) {
                 Some(filter) => df.filter(filter)?,
                 None => df,
             };
@@ -1302,6 +1301,19 @@ pub(crate) fn open_gates(plan: &Arc<dyn ExecutionPlan>) {
         }
         Ok(TreeNodeRecursion::Continue)
     });
+}
+
+/// Whether files' bounds may answer the filter `e`: it compares columns with values. One that calls a function, asks a subquery or
+/// matches a pattern lets no row be passed over, and costs more than to be worked out twice.
+fn by_bounds(e: &Expr) -> bool {
+    use datafusion::common::tree_node::TreeNode;
+    use datafusion::logical_expr::Operator::{And, Eq, Gt, GtEq, IsDistinctFrom, IsNotDistinctFrom, Lt, LtEq, NotEq, Or};
+    let compares = |e: &Expr| match e {
+        Expr::Column(_) | Expr::Literal(..) | Expr::Cast(_) | Expr::Not(_) | Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::Between(_) | Expr::InList(_) => true,
+        Expr::BinaryExpr(b) => matches!(b.op, And | Or | Eq | NotEq | Lt | LtEq | Gt | GtEq | IsDistinctFrom | IsNotDistinctFrom),
+        _ => false,
+    };
+    !e.exists(|e| Ok(!compares(e))).unwrap_or(true)
 }
 
 /// A file a scan reads as Parquet: no lineage to ask (`sys`: the scan's table has the system columns), and no deleted rows to drop (`deletes`: the table's rows are read
@@ -2419,6 +2431,21 @@ pub(crate) mod tests {
         match read_columns(&crate::file_formats::parquet::PARQUET, body, &gone, &fields, lineage, |_| false, None).unwrap() {
             Err(estimate) => assert!(estimate > 0 && estimate <= guess, "{estimate} of {guess}"),
             Ok(_) => panic!("read though it doesn't fit"),
+        }
+    }
+
+    /// Only what a file's bounds can answer is worked out twice, beneath the scan and above it.
+    #[test]
+    fn a_filter_goes_beneath_where_bounds_can_answer_it() {
+        use datafusion::prelude::{col, lit};
+        let (a, b) = (col("a"), col("b"));
+        for e in [a.clone().gt(lit(5)), a.clone().is_null().or(b.clone().eq(lit("x"))), a.clone().in_list(vec![lit(1), lit(2)], true), a.clone().between(lit(1), b.clone())] {
+            assert!(by_bounds(&e), "{e}");
+        }
+        let upper = datafusion::functions::string::expr_fn::upper(b.clone());
+        for e in [upper.eq(lit("X")), b.clone().like(lit("%x%")), Expr::BinaryExpr(datafusion::logical_expr::BinaryExpr::new(Box::new(b), datafusion::logical_expr::Operator::RegexMatch, Box::new(lit("x"))))] {
+            assert!(!by_bounds(&e), "{e}");
+            assert!(!by_bounds(&a.clone().gt(lit(5)).or(e)));
         }
     }
 

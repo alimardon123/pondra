@@ -615,14 +615,14 @@ async fn shadow_body(lake: &Lake, table: &str, meta: &mut TableMeta, new: &[Stri
         let df = crate::lake_scan::placed(lake, &ctx, f, &schema).await?;
         fresh.push((f.ord, df.clone().select(meta.key.iter().map(|k| ident(k).alias(format!("__k_{k}"))).collect::<Vec<_>>())?));
         if marked {
-            hit.push((f.path.clone(), places(df.filter(col("_deleted").is_true())?.select_columns(&["__row"])?.collect().await?)));
+            hit.push((f.path.clone(), places(df.filter(col("_deleted").is_true())?.select_columns(&[crate::file_formats::PLACE])?.collect().await?)));
         }
     }
     for f in meta.files.iter().filter(|_| older) {
         let Some(newer) = fresh.iter().filter(|(ord, _)| *ord > f.ord).map(|(_, k)| k.clone()).reduce(|a, b| a.union(b).expect("the same columns")) else { continue };
         let on = crate::engine::alike(meta.key.iter().map(|k| (k.clone(), format!("__k_{k}"))));
         let df = crate::lake_scan::placed(lake, &ctx, f, &schema).await?.join_on(newer, datafusion::common::JoinType::LeftSemi, on)?;
-        hit.push((f.path.clone(), places(df.select_columns(&["__row"])?.collect().await?)));
+        hit.push((f.path.clone(), places(df.select_columns(&[crate::file_formats::PLACE])?.collect().await?)));
     }
     let folder = meta.folder(table).to_string();
     for (path, at) in hit.into_iter().filter(|(_, at)| !at.is_empty()) {

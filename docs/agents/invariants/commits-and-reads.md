@@ -407,5 +407,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    records them with a lineage that the commit completes (`adopt::with_ids`, `log::stamp_file`). So who has read up to a commit finds every row that came later by
    `_version`, and none among those that were there. A writer never puts into a file a number it reserved before. A read that asks for no system column takes such a file
    as any other (`DataFile::plain`, `Lineage::ours`): a new way to read files asks `plain`, not whether there is a lineage. A share of one by byte ranges counts its rows'
-   places in the whole file, so it is held in memory only without its system columns.
+   places in the whole file, so it is held in memory only without its system columns. A table that `CREATE OR REPLACE` made again is another table: its rows are of the
+   commit that filled it, before the one that put it in place, so who followed the old one reads the new one whole.
    Tests: `a_bulk_writes_rows_are_of_the_commit_that_lands_them`, `a_members_share_of_a_bulk_writes_file_knows_its_rows_ids`.

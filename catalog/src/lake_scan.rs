@@ -49,7 +49,7 @@ impl Pick {
 /// `adopted`, only the rows `pick` names of each file.
 async fn adopted_in(lake: &crate::store::Lake, ctx: &datafusion::prelude::SessionContext, files: &[&crate::store::DataFile], meta: &crate::store::TableMeta, schema: &SchemaRef, pick: Pick, cuts: Option<&Cuts>) -> Result<datafusion::prelude::DataFrame> {
     use datafusion::arrow::datatypes::{DataType, TimeUnit};
-    use datafusion::prelude::{cast, col, ident};
+    use datafusion::prelude::{cast, ident};
     let first = files.first().context("no files")?;
     let url = url_of(&lake.full(&first.path))?;
     let store = ObjectStoreUrl::parse(&url[..url::Position::BeforePath])?;
@@ -67,7 +67,9 @@ async fn adopted_in(lake: &crate::store::Lake, ctx: &datafusion::prelude::Sessio
     let row = held.is_none().then(|| crate::file_formats::place(crate::file_formats::PLACE));
     let file_schema = Arc::new(Schema::new(schema.fields().iter().filter(|f| ids.contains_key(f.name())).cloned().chain(held).collect::<Vec<_>>())); // (the ids go to `ById`)
     let time = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
-    let partition = vec![field("__first", DataType::Int64), field("__version", DataType::Int64), field("__at", time.clone())];
+    const SAID: [&str; 3] = ["\u{1}first", "\u{1}version", "\u{1}at"]; // (what its lineage says, by names as `PLACE`'s)
+    let [first_id, version, at] = SAID;
+    let partition = vec![field(first_id, DataType::Int64), field(version, DataType::Int64), field(at, time.clone())];
     let mut out = vec![];
     for (f, deleted) in files.iter().zip(lake_gone(lake, ctx, files).await?) {
         let l = f.lineage.context("a file without lineage")?;
@@ -84,15 +86,15 @@ async fn adopted_in(lake: &crate::store::Lake, ctx: &datafusion::prelude::Sessio
     };
     let df = ctx.read_table(Arc::new(out))?;
     Ok(df.select(schema.fields().iter().map(|f| match f.name().as_str() {
-        crate::text::ROW_ID => (col("__first") + col("__row")).alias(f.name()),
-        crate::text::VERSION => col("__version").alias(f.name()),
-        crate::text::CREATED | crate::text::UPDATED => col("__at").alias(f.name()),
+        crate::text::ROW_ID => (ident(first_id) + ident(crate::file_formats::PLACE)).alias(f.name()),
+        crate::text::VERSION => ident(version).alias(f.name()),
+        crate::text::CREATED | crate::text::UPDATED => ident(at).alias(f.name()),
         n => cast(ident(n), f.data_type().clone()).alias(n),
     }).collect::<Vec<_>>())?)
 }
 
 /// One of a lake's own files as `schema` (stored names), each row with its place in the file
-/// (`__row`), the rows deleted by position skipped unread.
+/// (`file_formats::PLACE`), the rows deleted by position skipped unread.
 pub async fn placed(lake: &crate::store::Lake, ctx: &datafusion::prelude::SessionContext, f: &crate::store::DataFile, schema: &SchemaRef) -> Result<datafusion::prelude::DataFrame> {
     let url = url_of(&lake.full(&f.path))?;
     let store = ObjectStoreUrl::parse(&url[..url::Position::BeforePath])?;

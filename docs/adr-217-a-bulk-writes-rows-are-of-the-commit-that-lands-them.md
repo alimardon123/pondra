@@ -32,10 +32,12 @@ Files written before keep the numbers they have.
 
 A row's id then goes by its place in its file, which a file format may not give (`TableFileFormat::numbers`): Parquet's reader does, Vortex's
 doesn't. A bulk write's file in such a format holds each row's place as a column of its own (`file_formats::PLACE`).
+A stamped file of such a format from an older node has none, so its rows' ids can't be read while a cluster is upgraded: no build we ship has one.
 
 A row view's files keep the ids they have: its filling writes its source rows' own, by which each later change of the source finds its row.
 
 `CREATE OR REPLACE TABLE … AS` fills a table aside and puts it in place by a second commit: its rows are of the first, as they were.
+Who read up to a commit between the two finds none of them by `_version`: the table is another one, to be read whole (`made` says since when).
 
 ## What it gives
 
