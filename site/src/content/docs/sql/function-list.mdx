@@ -315,7 +315,7 @@ A time without a zone is read in the session's zone, UTC unless you set another.
 | `to_quarters` | An interval of the given number of quarters, so 2 quarters is 6 months.<br/>`to_quarters(2)` is `6 mons` |
 | `to_seconds` | An interval of the given number of seconds, shown as a clock time.<br/>`to_seconds(5)` is `00:00:05` |
 | `to_time` | A time of day read from text such as '10:37' (seconds set to zero if missing), or taken from a timestamp.<br/>`to_time('10:37')` is `10:37:00` |
-| `to_timestamp` | A timestamp read from text. A zone in the text is converted to UTC, and a plain number is not accepted.<br/>`to_timestamp('2026-03-01T10:00:00+02:00')` is `2026-03-01T08:00:00` |
+| `to_timestamp` | The moment that a text, or a number of seconds since 1 January 1970, names, with a time zone.<br/>`to_timestamp('2026-03-01T10:00:00+02:00')` is `2026-03-01T08:00:00Z` |
 | `to_timestamp_micros` | A timestamp from a count of microseconds since 1 January 1970, or from text such as '2026-03-01'.<br/>`to_timestamp_micros(1772323200123456)` is `2026-03-01T00:00:00.123456` |
 | `to_timestamp_millis` | A timestamp from a count of milliseconds since 1 January 1970, or from text such as '2026-03-01'.<br/>`to_timestamp_millis(1772323200123)` is `2026-03-01T00:00:00.123` |
 | `to_timestamp_nanos` | A timestamp from a count of nanoseconds since 1 January 1970, or from text such as '2026-03-01'.<br/>`to_timestamp_nanos(1772323200123456789)` is `2026-03-01T00:00:00.123456789` |
@@ -523,7 +523,7 @@ JSON is text here, so these take a `JSON` column or any text. [JSON](/pondra/sql
 | `json_type` | The SQL type a JSON value reads as, such as UBIGINT for 1, VARCHAR for text, or ARRAY for an array.<br/>`json_type('[1,2]')` is `ARRAY` |
 | `json_typeof`, `jsonb_typeof` | The JSON kind of a value in lowercase: object, array, string, number, boolean or null.<br/>`json_typeof('[1,2]')` is `array` |
 | `json_valid` | Whether the text is well-formed JSON. Broken text gives false, not an error.<br/>`json_valid('{bad')` is `false` |
-| `json_value` | The value at a JSON path as text: a string without its quotes, a number as its digits, an array as JSON.<br/>`json_value('{"a":"x"}', '$.a')` is `x` |
+| `json_value` | The text, number or boolean at a JSON path, as text without quotes, and NULL for an array or an object.<br/>`json_value('{"a":"x"}', '$.a')` is `x` |
 | `jsonb_array_element_text` | The item at a position in a JSON array as text, counted from 0, or NULL when that item is null.<br/>`jsonb_array_element_text('["tea",1]', 0)` is `tea` |
 | `jsonb_build_array` | A JSON array built from the values given, with a NULL written as the JSON null.<br/>`jsonb_build_array(1, 'tea', NULL)` is `[1, "tea", null]` |
 | `jsonb_build_object` | A JSON object built from alternating key and value arguments, with a space after each colon and comma.<br/>`jsonb_build_object('city', 'London', 'pounds', 4.5)` is `{"city": "London", "pounds": 4.5}` |
@@ -798,7 +798,7 @@ FROM (VALUES
 | `skewness` | The skew of the values: 0 when symmetric, above 0 when the long tail is on the high side.<br/>`skewness(price)` is `1.0964048893736855` |
 | `stddev`, `stddev_samp` | The sample standard deviation: how far the values spread from their average.<br/>`stddev(price)` is `1.6583123951777` |
 | `stddev_pop` | The population standard deviation, dividing by the row count rather than one less.<br/>`stddev_pop(price)` is `1.4361406616345072` |
-| `string_agg`, `listagg` | Joins the values into one text with the separator between them, in ORDER BY order when one is given.<br/>`string_agg(item, ', ')` is `tea, coffee, tea, cake` |
+| `string_agg`, `listagg` | Joins the values into one text with the separator, or a comma, between them, in ORDER BY order when one is given.<br/>`string_agg(item, ', ')` is `tea, coffee, tea, cake` |
 | `sum`, `sum_no_overflow` | The total of the non-NULL values, and an error when an integer total is too big for a bigint.<br/>`sum(price * qty)` is `39.0` |
 | `try_sum` | The total of the non-NULL values, or NULL instead of an error when an integer total overflows.<br/>`try_sum(qty)` is `13` |
 | `var_pop`, `var_population` | The population variance, dividing by the row count rather than one less.<br/>`var_pop(qty)` is `3.6875` |

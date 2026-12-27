@@ -75,12 +75,13 @@ fn tree<'a, 'f>(front: &'a (dyn Front + 'static), stmts: &'a mut [Statement], fa
 }
 
 /// The statements whose queries the checks read: a query, and the query an INSERT or a CREATE TABLE … AS runs, which an
-/// agent's answer reaches as well (12-06 audit M11).
+/// agent's answer reaches as well (12-06 audit M11); of a PREPARE its statement, which its EXECUTE isn't read again for.
 fn checked(s: &Statement) -> bool {
     match s {
         Statement::Query(_) => true,
         Statement::Insert(i) => i.source.is_some(),
         Statement::CreateTable(c) => c.query.is_some(),
+        Statement::Prepare { statement, .. } => checked(statement),
         _ => false,
     }
 }
