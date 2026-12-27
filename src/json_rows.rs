@@ -136,7 +136,8 @@ const JSON_ROWS: usize = 1024;
 /// `sent`'s rows, `rows` to a batch, and the integer columns that ended up read as text (`true`). A batch that
 /// doesn't decode with its integer columns as doubles is read again with all of them as text: the text read says what
 /// each value is, or refuses it by its own words. One that still doesn't is read with every column that has its own
-/// spellings as text too (`given_as`: a DATE's `2 Jan 2024`, a BOOLEAN's `t`), which arrow's decoder knows few of.
+/// spellings as text too (`given_as`: a DATE's `2 Jan 2024`, a BOOLEAN's `t`), which arrow's decoder knows few of. So is one that gave an
+/// Infinity, which arrow makes of `1e400` too.
 /// `strict`: a key with no column or field is an error.
 fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize, strict: bool) -> Result<(Vec<RecordBatch>, Vec<bool>)> {
     let mut text = vec![false; schema.fields().len()];
@@ -167,6 +168,11 @@ fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize, strict: bool) -> Resu
             at += used;
             continue;
         };
+        if !spelled && batch.columns().iter().any(|c| pondra_base::nested::holds(c.data_type(), &DataType::is_floating) && infinite(&c.to_data())) {
+            spelled = true; // (a number past a DOUBLE's range, which INSERT refuses, or an Infinity by name: their texts say which)
+            decoder = json_decoder(schema, &text, spelled, rows, strict)?;
+            continue;
+        }
         match whole_batch(&batch, schema, &mut text, spelled, &body[at..at + used])? {
             Some(batch) => {
                 batches.push(batch);
@@ -177,6 +183,15 @@ fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize, strict: bool) -> Resu
         }
     }
     Ok((batches, text))
+}
+
+/// Is there an Infinity among the numbers of `of`, at any depth?
+fn infinite(of: &datafusion::arrow::array::ArrayData) -> bool {
+    match of.data_type() {
+        DataType::Float32 => of.buffer::<f32>(0)[..of.len()].iter().any(|v| v.is_infinite()),
+        DataType::Float64 => of.buffer::<f64>(0)[..of.len()].iter().any(|v| v.is_infinite()),
+        _ => of.child_data().iter().any(infinite),
+    }
 }
 
 /// A decoder for `schema`'s rows, `rows` to a batch, with each integer column read as text where `text` says so and as
@@ -724,6 +739,18 @@ mod tests {
         }
         let (all, _) = sent((body + "{\"id\": 1, \"misspelt\": 1}\n").as_bytes(), &s, &names, false).unwrap();
         assert_eq!(all.num_rows(), 80_001);
+    }
+
+    /// A number past a REAL's or a DOUBLE's range is refused as INSERT refuses it, not kept as an Infinity, which is one by its name.
+    #[test]
+    fn a_number_past_its_types_range_is_no_infinity() {
+        let list = DataType::List(Arc::new(datafusion::arrow::datatypes::Field::new_list_field(DataType::Float64, true)));
+        for (t, v) in [(DataType::Float64, "1e400"), (DataType::Float64, "\"-1e400\""), (DataType::Float32, "1e39"), (list, "[1, 1e400]")] {
+            let e = from_json(format!("{{}}\n{{\"v\": {v}}}\n").as_bytes(), &table_of(&[("v", t.clone())])).unwrap_err();
+            assert_eq!(crate::codes::of(&e), "22003", "{v} as {t}: {e}");
+        }
+        let b = from_json(b"{\"v\": \"Infinity\"}\n{\"v\": \"-inf\"}\n{\"v\": 1.5}\n{}\n", &table_of(&[("v", DataType::Float64)])).unwrap();
+        assert_eq!(b.column(0).as_primitive::<Float64Type>().iter().collect::<Vec<_>>(), [Some(f64::INFINITY), Some(f64::NEG_INFINITY), Some(1.5), None]);
     }
 
     /// What each row gives a column, a JSON string, another value or nothing, every column's in the one pass, past nested values and other keys.
