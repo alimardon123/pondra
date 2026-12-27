@@ -1498,6 +1498,11 @@ fn ended_in(at: &crate::temp::Sessions, s: &str) -> Option<Idle> { at.book.lock(
 /// The session's open transaction's snapshot, if it has one: every read in it is as of then.
 pub fn snapshot() -> Option<u64> { with_txn(|t| t.snapshot) }
 
+/// The commit a write's checks read the lake as of: its transaction's snapshot. None, as of now, for one that runs at once (`at_once`), whose
+/// rows are in as it writes them: what it made before them, a table whose FOREIGN KEY marks its parent, came after the snapshot, so the
+/// log would send rows checked as of then back each time (`log::let_go`).
+pub(crate) fn checks_at() -> Option<u64> { snapshot().filter(|_| !unowned()) }
+
 /// The snapshot of this session's REPEATABLE READ transaction, if one is open: each of its statements reads every table as
 /// it was then, whatever was tiered since (`query::table_read`).
 pub fn repeatable() -> Option<u64> { with_txn(|t| (t.level == Level::Repeatable).then_some(t.snapshot)).flatten() }
