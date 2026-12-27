@@ -63,6 +63,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    on its own port; a plain connection only from the node's own machine (unless
    `PONDRA_TLS=optional`); a call to another node is `tls::url(…)`, never `format!("http://…")`;
    with `PONDRA_TLS_CA`, the nodes' key only over a connection with the authority's certificate.
+676. **A statement about rights says what it comes to** (`pg_roles.rs`, ADR-198): one of Postgres's that changes no kept right
+   (`GRANT USAGE ON SCHEMA`, `ALTER DEFAULT PRIVILEGES`) is a `Standing` its leader looks up, answered with a notice where it is so
+   and refused with the statement that does it where it isn't; a `REVOKE` of what a right on a table still gives is refused, and one that leaves another grant there says which (`pg_roles::left`). Never
+   read past in silence. `pg_roles::tests::a_grant_that_gives_nothing_says_so_and_a_revoke_of_what_stands_is_refused`.
 185. **Every error has Postgres's code** (`codes.rs`, ADR-036 §4): a new kind of error a client
    should tell apart gets a typed `Coded` or words `codes::by_words` knows, and a test in
    `codes::tests`. Postgres sends it, HTTP's `x-pondra-sqlstate`, Flight's metadata, the clients'
@@ -164,7 +168,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    lake with no user yet…".
 377. **A grant on another database needs format 4** (`users::ACROSS`, `On::Database`): a node from
    0.33 can't read a user holding one, so it waits until every node knows format 4. A new kind of grant
-   is stored as one an older node reads (a sequence's as `On::Table`), or waits for its format.
+   is stored as one an older node reads, or waits for its format (a sequence's, `users::ON_OBJECTS`).
    `upgrade_check.py format`: "…a grant on another database, to 4; and Pondra 0.33.0 then refuses it by
    name". And `terms::alive` asks for `cluster/left` too: a leader's last mark, in flight as it stepped
    down, can land after `release` deleted it (`environments_check.py --s3`'s teardown).

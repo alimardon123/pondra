@@ -181,12 +181,15 @@ impl Kind {
         }
     }
 
-    /// The statement that takes one away (`--prune`).
-    fn drop(self, name: &str) -> String {
+    /// What takes one away (`--prune`): a statement, or none.
+    fn drop(self, name: &str) -> Vec<String> {
         match self {
-            Kind::Grant => revoke(&format!("GRANT {name}")),
-            Kind::Attach => format!("DETACH {}", quoted(name)),
-            Kind::Object(_) => format!("DROP {} {}", self.word().to_uppercase(), quoted(name)),
+            Kind::Grant => {
+                let grant = format!("GRANT {name}");
+                if crate::pg_roles::keeps_nothing(&grant) { vec![] } else { vec![revoke(&grant)] } // (`GRANT CONNECT ON DATABASE d`: nothing to take back)
+            }
+            Kind::Attach => vec![format!("DETACH {}", quoted(name))],
+            Kind::Object(_) => vec![format!("DROP {} {}", self.word().to_uppercase(), quoted(name))],
         }
     }
 }
@@ -681,9 +684,13 @@ fn grantees(name: &str) -> Vec<String> {
 /// What takes a pruned grant away: its REVOKE, then again each grant the project still gives the same user. Two grants may share a
 /// right (`GRANT SELECT ON t`, edited to `GRANT SELECT, INSERT ON t`), and the REVOKE of one takes the other's share with it.
 fn ungranted(name: &str, objects: &[Declared]) -> Vec<String> {
+    let taken = Kind::Grant.drop(name);
+    if taken.is_empty() {
+        return taken; // (one that keeps nothing here: nobody loses a share with it)
+    }
     let whose = grantees(name);
     let kept = objects.iter().filter(|d| d.kind.is("grant") && grantees(&d.name).iter().any(|g| whose.contains(g)));
-    std::iter::once(revoke(&format!("GRANT {name}"))).chain(kept.map(|d| d.sql.clone())).collect()
+    taken.into_iter().chain(kept.map(|d| d.sql.clone())).collect()
 }
 
 // ---------------------------------------------------------------- the database as files
@@ -744,6 +751,7 @@ pub(crate) async fn grants(lake: &Lake) -> Result<Vec<String>> {
                 On::Lake => "ALL TABLES".into(),
                 On::Secret(s) => format!("SECRET {}", ident(s)),
                 On::Database(d) => format!("DATABASE {}", ident(d)), // (CLONE on a database attached here: the project's attachments are exported too)
+                On::Object { kind, name } if kind == crate::pg_roles::SEQUENCE => crate::pg_roles::sequence_said(name),
                 On::Object { kind, name } => format!("{} {}", kind.to_uppercase(), ident(name)), // (an extension's kind: `GRANT READ ON CONNECTION shop`)
             };
             let rows = g.rows.as_ref().map_or(String::new(), |r| format!(" WHERE {r}")); // (its filter on rows, as kept)
@@ -1122,7 +1130,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
                     continue;
                 }
                 ("attach", Some(_)) if attachments.contains_key(&d.name) => {
-                    steps.push(step("~", "replaced", vec![d.kind.drop(&d.name), d.sql.clone()])); // (changed, or waiting to be bound)
+                    steps.push(step("~", "replaced", [d.kind.drop(&d.name), vec![d.sql.clone()]].concat())); // (changed, or waiting to be bound)
                     continue;
                 }
                 _ => {}
@@ -1187,7 +1195,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
                     }
                 }
             }
-            "attach" => steps.push(step("~", what, vec![d.kind.drop(&d.name), d.sql.clone()])),
+            "attach" => steps.push(step("~", what, [d.kind.drop(&d.name), vec![d.sql.clone()]].concat())),
             "sequence" => {
                 // ALTER SEQUENCE keeps its next value, and changes or adds options: one taken away would stay.
                 let (had, want) = (crate::seq::declared(&cur.sql).unwrap_or_default(), crate::seq::declared(&d.sql).unwrap_or_default());
@@ -1199,7 +1207,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
                     false => refused.push(format!("sequence {}: an apply changes a sequence's options or adds some, keeping its next value, but can't take one away: keep it, or make the sequence again in a migration", d.name)),
                 }
             }
-            "index" => steps.push(step("~", &action("made again (each file written from then on carries what it builds)"), vec![d.kind.drop(&d.name), d.sql.clone()])),
+            "index" => steps.push(step("~", &action("made again (each file written from then on carries what it builds)"), [d.kind.drop(&d.name), vec![d.sql.clone()]].concat())),
             "type" => {
                 // A label can only be added at the end: a file keeps the labels it was written with.
                 let (had, want) = (labels(&cur.sql), labels(&d.sql));
@@ -1265,7 +1273,7 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
             continue; // (not in the database's secrets: a DROP SECRET of it would fail)
         }
         gone.push(match prune {
-            true => Step { mark: "-", change: "drop", kind: word.into(), name: name.into(), what: "dropped: no longer in the project".into(), drift: false, replaced: None, was: None, hand: false, sql: if word == "grant" { ungranted(name, &p.objects) } else { vec![kind.drop(name)] } },
+            true => Step { mark: "-", change: "drop", kind: word.into(), name: name.into(), what: "dropped: no longer in the project".into(), drift: false, replaced: None, was: None, hand: false, sql: if word == "grant" { ungranted(name, &p.objects) } else { kind.drop(name) } },
             false => Step { mark: "!", change: "keep", kind: word.into(), name: name.into(), what: "no longer in the project: kept (prune drops it)".into(), drift: false, replaced: None, was: None, hand: false, sql: vec![] },
         });
     }

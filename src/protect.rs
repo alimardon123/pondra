@@ -289,6 +289,7 @@ fn ddl_places(d: &Ddl) -> Vec<In> {
         Ddl::Attach { name, .. } | Ddl::AttachOutside { name, .. } | Ddl::AttachAt { name, .. } | Ddl::Detach { name, .. } => kept("attach", name),
         Ddl::CreateSecret { name, .. } | Ddl::DropSecret { name, .. } => kept("secret", name),
         Ddl::Users(c) => user_places(c),
+        Ddl::UsersEach(all) => all.iter().flat_map(user_places).collect(),
         Ddl::Shares(_) => vec![In::Admin("a share")],
         Ddl::FetchExtension { .. } | Ddl::InstallExtension { .. } | Ddl::UninstallExtension { .. } | Ddl::Entry { .. } => vec![In::Admin("an extension or what one adds")],
         Ddl::CreateDatabase { .. } | Ddl::DropDatabase { .. } | Ddl::Branch(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Refresh { .. } | Ddl::SetLocation { .. } | Ddl::BackupDatabase { .. }
@@ -313,10 +314,15 @@ fn of_kind(kind: &str, name: &str) -> Vec<In> {
 fn user_places(c: &crate::users::Change) -> Vec<In> {
     use crate::users::{Change, On};
     vec![match c {
+        Change::Stands(_) => return vec![], // (it changes no right: the leader answers whether it stands already)
         Change::Create { name, login: false, superuser: false, .. } | Change::Drop { name, .. } => In::Role(name.clone()),
         Change::Grant { on, database: None, .. } | Change::Revoke { on, database: None, .. } => match on {
             On::Table(t) => In::Name(t.clone()),
             On::Schema(s) => In::Schema(s.clone()),
+            On::Object { kind, name } if kind == crate::pg_roles::SEQUENCE => match name.strip_suffix(".*") {
+                Some(s) => In::Schema(s.to_string()),
+                None => In::Name(name.clone()),
+            },
             On::Lake | On::Secret(_) | On::Database(_) | On::Object { .. } => In::Admin("who may use more than a table or a schema"),
         },
         Change::Grant { .. } | Change::Revoke { .. } | Change::Create { .. } | Change::Alter { .. } | Change::GrantRole { .. } | Change::RevokeRole { .. } | Change::CreateToken { .. }
@@ -432,6 +438,7 @@ fn ddl_touches(d: &Ddl) -> Vec<Touch> {
         Ddl::SetLocation { database, .. } => vec![Touch::Database(Some(database.clone()), "moved")],
         Ddl::DropDatabase { name, .. } => vec![Touch::Database(Some(name.clone()), "dropped")],
         Ddl::Users(c) => users(c),
+        Ddl::UsersEach(all) => all.iter().flat_map(users).collect(),
         // (none of these is a project's: `apply::head` refuses the kinds a project can't declare)
         Ddl::CreateSchema { .. } | Ddl::CreateDatabase { .. } | Ddl::Branch(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Apply { .. } | Ddl::ExecuteTask { .. } | Ddl::RefreshView { .. }
         | Ddl::RunLog | Ddl::AuditLog | Ddl::HistoryLog | Ddl::MonitorsLog | Ddl::Fed { .. } | Ddl::Shares(_) | Ddl::Sequence(_) | Ddl::Index(_) | Ddl::Type(_) | Ddl::Protect { .. } | Ddl::Binding { .. }
@@ -454,7 +461,7 @@ fn users(c: &crate::users::Change) -> Vec<Touch> {
     match c {
         Change::Alter { name, .. } | Change::Drop { name, .. } => vec![Touch::Roles(vec![name.clone()])],
         Change::Grant { to: roles, .. } | Change::Revoke { from: roles, .. } => vec![Touch::Roles(roles.clone())],
-        Change::Create { .. } | Change::GrantRole { .. } | Change::RevokeRole { .. } | Change::CreateToken { .. } | Change::DropToken { .. }
+        Change::Stands(_) | Change::Create { .. } | Change::GrantRole { .. } | Change::RevokeRole { .. } | Change::CreateToken { .. } | Change::DropToken { .. }
         | Change::CreateProvider { .. } | Change::DropProvider { .. } => vec![],
     }
 }
@@ -669,6 +676,7 @@ mod tests {
             "GRANT SELECT ON S.t TO ann",
             "REVOKE SELECT ON S.t FROM ann",
             "GRANT SELECT ON SCHEMA S TO ann",
+            "GRANT SELECT ON sales.u, S.t TO ann",
         ] {
             let of = |s: &str| sql.replace("S.", &format!("{s}.")).replace("SCHEMA S", &format!("SCHEMA {s}"));
             assert_eq!(said(of("sales")).await, Ok(()), "{sql}");
@@ -687,6 +695,9 @@ mod tests {
             ("CREATE ROLE bi SUPERUSER", false),
             ("ALTER USER bi SUPERUSER", false),
             ("GRANT bi TO ann", false),
+            ("DROP ROLE bi, other", false),
+            ("CREATE ROLE bi IN ROLE other", false),
+            ("GRANT USAGE ON SCHEMA finance TO ann", true), // (it changes no right: `users::Change::Stands`)
             ("CREATE SECRET s3 (TYPE s3, KEY_ID 'a', SECRET 'b')", true),
             ("DROP SECRET s3", true),
             ("DROP SECRET gcs", false),
