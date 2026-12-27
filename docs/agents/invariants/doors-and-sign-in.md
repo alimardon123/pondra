@@ -74,6 +74,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (`write::definition`); a request's body or rows that can't be read are 22P02 (`Request::read`,
    `server::append_rows`). `cargo test --lib a_callers_mistake`. A refusal a follower forwards from its leader keeps the
    leader's code (`write::post_as`, `codes::received`). `harness.py constraints`, `ddlgaps`.
+   DataFusion's planner refuses types and arguments in its own words, some as "a bug in DataFusion's code": `unlike.rs` puts them
+   in Postgres's, with the types' names in SQL, as the error is answered, and what it refuses in words nobody knows yet is 42000
+   (`codes::planned_wrong`), never XX000. A new version of DataFusion with other words shows in `tests/forms/unlike_types.slt`.
 232. **A door boxes a statement's future before wrapping it** (`server::sql`: `sql_as`; `pg::told`
    and `caught`): a statement's future is hundreds of KB, and every layer around it (scopes,
    `door`, `work`) copied it whole on each statement. Boxed, a point lookup takes 0.16 ms over
