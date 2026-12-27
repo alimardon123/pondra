@@ -102,7 +102,7 @@ The statement after the `WITH` can be a `SELECT`, `INSERT`, `UPDATE`, `DELETE` o
 | [Several names](#several-names) | Gives more names, separated by commas, and each can read the ones before it. |
 | [Name the columns](#name-the-columns) | Gives the columns of a name new names, in order. |
 | [WITH RECURSIVE](#with-recursive) | Repeats a query, each pass reading the rows of the last, and stops when a pass adds nothing. |
-| [A write in WITH](#a-write-in-with) | Runs an `INSERT`, `UPDATE` or `DELETE` inside the statement, and reads its `RETURNING` rows by name. |
+| [A write in WITH](#a-write-in-with) | Runs an `INSERT`, `UPDATE`, `DELETE` or `MERGE` inside the statement, and reads its `RETURNING` rows by name. |
 
 ## Name queries
 
@@ -236,7 +236,7 @@ added. It stops when a pass adds nothing.
 
 ### A write in WITH
 
-A `WITH` can hold an `INSERT`, an `UPDATE` or a `DELETE`, and can come before one. Each write runs once, even when
+A `WITH` can hold an `INSERT`, an `UPDATE`, a `DELETE` or a `MERGE`, and can come before one. Each write runs once, even when
 no other part names it. A later part reads the rows the write returns with `RETURNING` by the write's name, and a
 column list after the name gives those rows new names: `moved (k, name) AS (DELETE … RETURNING id, item)`. A write
 with no `RETURNING` still runs, but nothing can name its rows. The statement is one commit, in the open transaction
@@ -370,8 +370,8 @@ ORDER BY name;
 - `UNION` in a recursive query stops a pass that adds no new row, so a cycle of rows ends. `UNION ALL` stops
   only when a pass adds no row at all.
 - A part can't read or write a table that a write before it in the same `WITH` changes. A part before the write can. The statement is refused before
-  anything runs. Also refused: a write inside a subquery or another `WITH`, a write or a `FOR UPDATE`
-  in a `WITH RECURSIVE`, and a `MERGE` as a name (write the `MERGE` as the statement itself). Each is `0A000`.
+  anything runs. Also refused: a write inside a subquery or another `WITH`, and a write or a `FOR UPDATE`
+  in a `WITH RECURSIVE`. Each is `0A000`.
 
 ## Related
 

@@ -53,7 +53,6 @@ Each part of the statement sees the tables as they were before it, so these are 
 | You write | Code | What to do instead |
 |---|---|---|
 | a table that one part changes, and another part reads or changes | `0A000` | Read or change it in a statement after this one. |
-| `WITH m AS (MERGE …)` | `0A000` | Make the `MERGE` the main statement. |
 | a write in `WITH RECURSIVE`, in a subquery, or in the `WITH` of another part | `0A000` | Put the write in the first `WITH`. |
 | a part that reads a write with no `RETURNING` | `0A000` | Add `RETURNING *` to the write. |
 | a write into a temporary table | `0A000` | Write to it in a statement of its own. |

@@ -371,7 +371,7 @@ A `WHERE` can hold a query. `IN (SELECT …)` takes the rows whose value is in t
 ### RETURNING
 
 `RETURNING` answers with the rows the statement changed, with their new values. Its items are columns, expressions
-or `*`, as in a `SELECT`.
+or `*`, as in a `SELECT`. They can read the columns of the tables in `FROM` too (`RETURNING stock.item, c.qty`).
 
 **When to use it:** you need the new values straight after the change, such as a count to show a customer.
 
@@ -483,8 +483,8 @@ zeros.
 - An `UPDATE` that sets a key column moves the row to its new key. The row keeps its `_row_id` and `_created_at`. Two
   rows given one key are refused (`23505`) and nothing changes. The key is checked when the statement is done, so
   `SET id = id + 1` and a swap of two keys work in one statement.
-- With a `FROM`, `RETURNING *` is refused (`0A000`), since it would mean the other table's columns too. Write
-  `RETURNING users.*` for the changed table's own columns, or name them one by one.
+- With a `FROM`, `RETURNING *` is the changed table's columns, then the other tables'. `RETURNING users.*` is one table's. A
+  name that two of the tables have needs its table before it (`42702` without).
 - A change is one commit made from one snapshot. Two changes to the same rows, from different nodes at once, don't
   lose either.
 - A row of the table that matches two rows of the `FROM` table is refused, and nothing changes. Add the rows up first

@@ -1285,7 +1285,7 @@ SELECT * FROM accounts ORDER BY id;
 
 ### Rows a write gives back
 
-`INSERT`, `UPDATE` and `DELETE` take `RETURNING`, which answers with the rows they wrote or took out, at every door. [INSERT](/pondra/sql/insert/#returning)
+`INSERT`, `UPDATE`, `DELETE` and `MERGE` take `RETURNING`, which answers with the rows they wrote or took out, at every door. [INSERT](/pondra/sql/insert/#returning)
 
 ```sql
 -- Add 1, and return the row as it was written

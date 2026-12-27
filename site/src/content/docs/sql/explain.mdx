@@ -60,6 +60,9 @@ EXPLAIN [VERBOSE] [FORMAT tree | pgjson | indent | graphviz] query;
 -- The plan, run once, with the rows and the time of each step
 EXPLAIN ANALYZE [VERBOSE] query;
 
+-- The rows a write would take, writing nothing
+EXPLAIN { INSERT … | UPDATE … | DELETE … | MERGE … | CREATE TABLE t AS query };
+
 -- How a materialized view would be kept, making nothing
 EXPLAIN [ANALYZE] CREATE [OR REPLACE] MATERIALIZED VIEW v AS query;
 
@@ -267,7 +270,10 @@ SELECT item, total FROM busy ORDER BY item;
 ## Good to know
 
 - `EXPLAIN` runs nothing, and `EXPLAIN ANALYZE` runs its query. A write can't be analyzed: `EXPLAIN ANALYZE INSERT`
-  is refused with `DML not supported`, and nothing is written.
+  is refused (`0A000`), as it would write.
+- `EXPLAIN` of a write shows the plan of the rows it would take, and writes nothing. An `INSERT`'s is its query's, an
+  `UPDATE`'s reads the rows with their new values, and a `MERGE`'s joins the source to the table. Over Postgres the plan
+  stands under the write's own line, such as `Update on orders`.
 - Spark's words are refused, with a line that says what to write instead: `EXPLAIN EXTENDED`, `EXPLAIN CODEGEN` and
   `EXPLAIN COST` are `0A000`. Write `EXPLAIN VERBOSE`, or `EXPLAIN ANALYZE` to see the numbers.
 - MySQL's `EXPLAIN FORMAT=JSON` is refused (`0A000`). Write `EXPLAIN FORMAT pgjson` for JSON.
