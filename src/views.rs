@@ -4112,15 +4112,19 @@ pub(crate) async fn sums_nullable(lake: &Lake, table: &str) -> Result<Vec<(Strin
 
 /// `plan` with each scan's columns that its table declares NOT NULL read as never NULL, and every node above worked out again
 /// (an outer join's NULL side may still be): a table's provider says each column may be NULL, NOT NULL being the catalog's
-/// rule, checked as rows are written. For what the plan's nodes may give (`null_sums`), never to run it. A scan of no table
-/// of this lake is left as it is.
+/// rule, checked as rows are written. A keyed table, or one with a column renamed, is read so where its own plan stands inlined
+/// under its name (`rules_of_change::inlined`), over a scan of no name. For what the plan's nodes may give (`null_sums`), never to
+/// run it. A scan of no table of this lake is left as it is.
 async fn not_null_read(lake: &Lake, plan: &LogicalPlan) -> Result<LogicalPlan> {
-    use datafusion::common::tree_node::{Transformed, TreeNodeRecursion};
+    use datafusion::common::{tree_node::{Transformed, TreeNodeRecursion}, DFSchema};
+    let table = |p: &LogicalPlan| match p {
+        LogicalPlan::TableScan(s) => Some(s.table_name.to_string()),
+        LogicalPlan::SubqueryAlias(s) if crate::rules_of_change::inlined(p) => Some(s.alias.to_string()),
+        _ => None,
+    };
     let mut names = std::collections::BTreeSet::new();
     crate::optimize::own_steps_seen(plan, &mut |p| {
-        if let LogicalPlan::TableScan(s) = p {
-            names.insert(s.table_name.to_string());
-        }
+        names.extend(table(p));
         Ok(TreeNodeRecursion::Continue)
     })?;
     let mut held: std::collections::HashMap<String, std::collections::HashSet<String>> = std::collections::HashMap::new(); // (each table's NOT NULL columns, by SQL name)
@@ -4130,16 +4134,20 @@ async fn not_null_read(lake: &Lake, plan: &LogicalPlan) -> Result<LogicalPlan> {
             held.insert(name, not_null);
         }
     }
+    let read_so = |schema: &DFSchema, not_null: &std::collections::HashSet<String>| -> datafusion::common::Result<Arc<DFSchema>> {
+        let fields = schema.iter().map(|(q, f)| (q.cloned(), Arc::new(f.as_ref().clone().with_nullable(f.is_nullable() && !not_null.contains(f.name()))))).collect();
+        Ok(Arc::new(DFSchema::new_with_metadata(fields, schema.metadata().clone())?))
+    };
     let mut read = |p: LogicalPlan| -> datafusion::common::Result<Transformed<LogicalPlan>> {
-        match p {
-            LogicalPlan::TableScan(mut s) => {
-                let Some(not_null) = held.get(&s.table_name.to_string()).filter(|n| !n.is_empty()) else { return Ok(Transformed::no(LogicalPlan::TableScan(s))) };
-                let fields = s.projected_schema.iter().map(|(q, f)| (q.cloned(), Arc::new(f.as_ref().clone().with_nullable(f.is_nullable() && !not_null.contains(f.name()))))).collect();
-                s.projected_schema = Arc::new(datafusion::common::DFSchema::new_with_metadata(fields, s.projected_schema.metadata().clone())?);
-                Ok(Transformed::yes(LogicalPlan::TableScan(s)))
-            }
-            p => Ok(Transformed::yes(p.recompute_schema()?)), // (a node above a scan read so: its schema worked out again)
+        let not_null = table(&p).and_then(|name| held.get(&name)).filter(|n| !n.is_empty());
+        // (a node above a scan read so: its schema worked out again)
+        let mut p = if matches!(p, LogicalPlan::TableScan(_)) { p } else { p.recompute_schema()? };
+        match (&mut p, not_null) {
+            (LogicalPlan::TableScan(s), Some(not_null)) => s.projected_schema = read_so(&s.projected_schema, not_null)?,
+            (LogicalPlan::SubqueryAlias(s), Some(not_null)) => s.schema = read_so(&s.schema, not_null)?,
+            _ => {}
         }
+        Ok(Transformed::yes(p))
     };
     Ok(crate::optimize::own_plans_up(plan.clone(), &mut read)?.data)
 }

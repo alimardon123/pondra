@@ -300,7 +300,7 @@ pub struct Node {
 
 /// Is `n` a step of a table's own plan inlined under its name (`query::named`: its columns as SQL has them, a keyed table's delete
 /// markers left out), over its scan of no name? Its name's alias is one too: the scan alone says the table.
-fn inlined(n: &LogicalPlan) -> bool {
+pub(crate) fn inlined(n: &LogicalPlan) -> bool {
     let unnamed = |p: &LogicalPlan| p.schema().iter().any(|(q, _)| q.is_some_and(|q| q.table() == datafusion::logical_expr::UNNAMED_TABLE));
     match n {
         LogicalPlan::SubqueryAlias(_) | LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => {

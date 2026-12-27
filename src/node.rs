@@ -4818,6 +4818,24 @@ mod tests {
             assert!(null_sums("sums2").await, "set in the transaction's commit");
             run("DELETE FROM p2 WHERE id = 2".into()).await;
             assert_eq!(rows("SELECT k, n, s FROM sums2 ORDER BY k".into()).await, rows(format!("{sums2} ORDER BY k")).await, "a sum NULL again after the transaction's DROP NOT NULL");
+            // (a keyed table's own plan stands inlined under its name, over a scan of no name: its NOT NULL is read there too)
+            run("CREATE TABLE kp (id BIGINT PRIMARY KEY, k VARCHAR, amount BIGINT NOT NULL)".into()).await;
+            run("CREATE TABLE kk (id VARCHAR PRIMARY KEY, name VARCHAR, worth BIGINT NOT NULL)".into()).await;
+            let of = |join: &str| format!("SELECT kk.name, count(*) AS n, sum(kp.amount) AS s, sum(kk.worth) AS w FROM kp {join} kk ON kk.id = kp.k GROUP BY kk.name");
+            for (view, join) in [("kj", "JOIN"), ("kl", "LEFT JOIN")] {
+                run(format!("CREATE MATERIALIZED VIEW {view} AS {}", of(join))).await;
+            }
+            assert!(!null_sums("kj").await && null_sums("kl").await, "a padded row's worth is NULL");
+            for sql in [
+                "INSERT INTO kk VALUES ('a', 'first', 10), ('b', 'second', 20)", "INSERT INTO kp VALUES (1, 'a', 5), (2, 'a', 9), (3, 'b', 4), (4, 'c', 7)", "UPDATE kp SET amount = 1 WHERE id = 2",
+                "DELETE FROM kp WHERE id = 1", "UPDATE kk SET name = 'first' WHERE id = 'b'", "ALTER TABLE kk ALTER COLUMN worth DROP NOT NULL", "UPDATE kk SET worth = NULL WHERE id = 'a'", "DELETE FROM kp WHERE id = 3",
+            ] {
+                run(sql.into()).await;
+                for (view, join) in [("kj", "JOIN"), ("kl", "LEFT JOIN")] {
+                    assert_eq!(rows(format!("SELECT name, n, s, w FROM {view} ORDER BY name")).await, rows(format!("{} ORDER BY kk.name", of(join))).await, "{view}, after {sql}");
+                }
+            }
+            assert!(null_sums("kj").await, "a DROP NOT NULL of the joined table's column");
             let meta = lake.cat.meta(&crate::store::table_key("hi")).await.unwrap().unwrap();
             assert!(meta.resets && !meta.columns().any(|(c, _)| c == crate::store::RESET), "resets: {}", meta.resets);
             // (a change under the view goes through: nothing is refused for it; one that only adds marks nothing)
