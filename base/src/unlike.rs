@@ -276,6 +276,11 @@ const POSTGRES_TYPES: &[&str] = &["point", "line", "lseg", "box", "path", "polyg
 
 /// What else the planner says by its own names, or as an error of its own, of a call that is the statement's to change.
 fn other(said: &str) -> Option<String> {
+    // (`Function 'f' user-defined coercion failed with: Error during planning: f(x): x is a number, not text`)
+    if let Some((_, why)) = said.rsplit_once(" user-defined coercion failed with: ").filter(|_| said.starts_with("Function '")) {
+        let why = ["Error during planning: ", "Execution error: ", "External error: "].iter().find_map(|label| why.strip_prefix(label)).unwrap_or(why);
+        return Some(given(why.to_string()));
+    }
     if let Some((before, after)) = around(said, "Cannot cast LIST to non-list data type ") {
         return Some(format!("{before}cannot cast a list to type {}", typed(after)?.0));
     }
@@ -423,6 +428,7 @@ mod tests {
             (trail("pondra_date_sub", "Int64", "Any"), "function date_sub(bigint) does not exist: no function of that name takes these types, so an argument may need a cast. It takes date_sub(any)", "42883"),
             (trail("sum", "Utf8View", "Decimal)\n\tsum(Int64)\n\tsum(Int64"),
                 "function sum(text) does not exist: no function of that name takes these types, so an argument may need a cast. It takes sum(numeric), sum(bigint)", "42883"),
+            ("Function 'kurtosis_pop' user-defined coercion failed with: Error during planning: kurtosis_pop(x): x is a number, not List(Int64)".to_string(), "kurtosis_pop(x): x is a number, not bigint[]", "42883"),
             (trail("ntile", "", "UInt64/Int8"), "function ntile() does not exist: no function of that name takes these types, so an argument may need a cast. It takes ntile(integer)", "42883"),
             (trail("left", "Utf8", "Utf8View, Int64)\n\tleft(String, Int64"), "function left(text) does not exist: no function of that name takes these types, so an argument may need a cast. It takes left(text, bigint)", "42883"),
             ("No field named \"ID\". Did you mean 'id'? Column names are case sensitive. You can use double quotes to refer to the id column or disable the datafusion.sql_parser.enable_ident_normalization configuration. Valid fields are id, name.".to_string(),
@@ -504,7 +510,7 @@ mod tests {
         for (said, code) in [("date_add function requires 2 arguments, got 3", "42883"), ("to_date function unsupported data type at index 1: Int64", "42883"), ("round_even takes a number, not Boolean", "42883"), ("t has UNIQUE (id): it takes rows through SQL's INSERT", "XX000"), ("InTaskExec takes one child", "XX000"), ("json_tuple requires at least 2 arguments (json_string, field1), got 1", "42883"),
             ("mask's upperChar is one character, not 'ab'", "22023"), ("Failed to decode value using base64pad: Invalid symbol 123, offset 0.", "22023"), ("spark_instant: '-5' isn't a time zone (a region's name, or an offset)", "22023"),
             ("step can't be 0 for function range(start [, stop, step])", "22023"), ("the second parameter of array_sort expects DESC or ASC", "22023"), ("hex got an unexpected argument type: Null", "42883"),
-            ("NTILE requires a positive integer", "22014"),
+            ("NTILE requires a positive integer", "22014"), ("to_binary: unknown format 'x'; it takes 'hex', 'utf-8' or 'base64'", "22023"), ("`factorial` got an unexpected scalar type: NULL", "42883"),
             ("Spill file schema mismatch: expected 2, got 3", "XX000"), ("UnionExec requires at least one input", "XX000"), ("Unsupported TopK aggregate value type: Binary", "XX000")] {
             assert_eq!(crate::codes::of(&datafusion::error::DataFusionError::Execution(said.to_string()).into()), code, "{said}");
         }
