@@ -6,7 +6,7 @@
 use crate::log_rows::{bounds_of, Lazy, LogRows, Ranges};
 use crate::store::*;
 use anyhow::{bail, Context, Result};
-use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray, UInt64Array};
+use datafusion::arrow::array::{ArrayRef, StringArray, UInt64Array};
 use datafusion::logical_expr::Expr;
 use datafusion::arrow::compute::BatchCoalescer;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -808,60 +808,83 @@ pub async fn raw(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta
 
 /// An append table whose rows have changed (`change.rs`): its rows but the old versions that
 /// `{t}$deleted` holds (every (`_row_id`, `_version`) in it) from the changes not yet purged out
-/// of its files (`tier::purge`). Those are few next to the table's rows, so they are held as a list;
-/// only the files whose ranges can hold one of them, and the log, go through the anti-join, and
-/// with none waiting the table reads as if it never changed.
+/// of its files (`tier::purge`). Those are few next to the table's rows, so they are held as a list
+/// that a filter asks (`old_rows.rs`); only the files whose ranges can hold one of them, and the
+/// log, go through it, and with none waiting the table reads as if it never changed.
 /// `at`: the commit the whole query reads as of, up to which `{t}$deleted` is read — a slice of a
 /// spread query may read none of the table's log itself (`upto` 0), but its files hold rows
 /// changed since. `deleted`: its `{t}$deleted`, as it was planned (`stands`).
 async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, upto: Option<u64>, at: Option<u64>, deleted: &TableMeta, scope: &crate::rights::Scope) -> Result<DataFrame> {
     use crate::sys::with_sys;
-    use crate::text::{ROW_ID, VERSION};
-    let upto = upto.or(Some(lake.visible()));
-    let at = at.or(upto); // (as of one commit: a change writes both. `at.or` of the `upto` given, None,
+    let upto = upto.unwrap_or_else(|| lake.visible());
+    let at = at.unwrap_or(upto); // (as of one commit: a change writes both. The `upto` given, None, in its place
     // read every old row while the table's own were read to `visible`: a reader whose view is behind
     // its catalog's entries lost a changed row, `harness.py attached`)
     let dead = dead(lake, ctx, name, meta, at, deleted, scope).await?;
-    if dead.is_empty() {
-        return raw(lake, ctx, name, meta, upto, true, scope).await;
+    if dead.rows.is_empty() {
+        return raw(lake, ctx, name, meta, Some(upto), true, scope).await;
     }
-    let (touched, clean): (Vec<DataFile>, Vec<DataFile>) = meta.files.iter().cloned().partition(|f| crate::sys::holds(&dead, f));
+    let of = format!("{name} {}..{at}", meta.purged());
+    let (touched, clean): (Vec<DataFile>, Vec<DataFile>) = meta.files.iter().cloned().partition(|f| crate::sys::holds(&dead.rows, f));
     let meta = with_sys(meta);
     let clean = match clean.is_empty() {
         true => None, // (not a read of no rows: a union with one knows nothing of its columns)
         false => Some(raw(lake, ctx, name, &{ let mut entry = meta.clone(); entry.files = clean; entry }, Some(meta.tiered), true, scope).await?), // (the log goes with the touched files)
     };
-    let touched = raw(lake, ctx, name, &{ let mut entry = meta; entry.files = touched; entry }, upto, true, scope).await?;
-    let (ids, versions): (Vec<i64>, Vec<i64>) = dead.into_iter().unzip();
-    let s = Arc::new(Schema::new(vec![Field::new("__id", DataType::Int64, false), Field::new("__v", DataType::Int64, false)]));
-    let gone = ctx.read_batch(RecordBatch::try_new(s, vec![Arc::new(Int64Array::from(ids)), Arc::new(Int64Array::from(versions))])?)?;
-    let live = gone.join(touched, JoinType::RightAnti, &["__id", "__v"], &[ROW_ID, VERSION], None)?;
+    let touched = raw(lake, ctx, name, &{ let mut entry = meta; entry.files = touched; entry }, Some(upto), true, scope).await?;
+    let live = touched.filter(crate::old_rows::stands(dead, of))?;
     Ok(match clean {
         Some(clean) => clean.union(live)?,
         None => live,
     })
 }
 
-/// A changed table's old rows (`_row_id`, `_version`), sorted, from the changes after its last
-/// purge up to commit `at` (`{t}$deleted`'s files may be newer than the query's snapshot).
-async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, at: Option<u64>, deleted: &TableMeta, scope: &crate::rights::Scope) -> Result<Vec<(i64, i64)>> {
+/// A changed table's old rows (`_row_id`, `_version`) from the changes after its last purge up to commit `at` (`{t}$deleted`'s
+/// files may be newer than the query's snapshot): those its last reads listed (`old_rows::Kept`), and what has come since.
+async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, at: u64, deleted: &TableMeta, scope: &crate::rights::Scope) -> Result<Arc<crate::old_rows::OldRows>> {
     use crate::sys::with_sys;
     use crate::text::{ROW_ID, VERSION};
-    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::datatypes::Int64Type;
     if deleted.columns().next().is_none() {
-        return Ok(vec![]); // (an empty one: none kept)
+        return Ok(Default::default()); // (an empty one: none kept)
     }
-    let within = col(VERSION).gt(lit(meta.purged() as i64)).and(col(VERSION).lt_eq(lit(at.unwrap_or(u64::MAX >> 1) as i64)));
+    let (after, table) = (meta.purged(), crate::sys::deleted(name));
+    let (kept, which) = (lake.state::<crate::old_rows::Kept>()?, (meta.itself(name), meta.begins()));
+    let (listed, old) = kept.upto(&table, &which, after, at).unwrap_or((after, Default::default()));
+    let within = col(VERSION).gt(lit(listed as i64)).and(col(VERSION).lt_eq(lit(at as i64)));
     let dmeta = with_sys(deleted);
     let files = crate::manifest::pruned(lake, &dmeta, None, &[within.clone()], &dmeta.schema()?).await?;
     let dmeta = { let mut entry = dmeta; entry.files = files; entry.sealed = None; entry };
-    let mut out = vec![];
-    for b in raw(lake, ctx, &crate::sys::deleted(name), &dmeta, at, true, scope).await?.filter(within)?.select(vec![col(ROW_ID), col("_old_version")])?.collect().await? {
-        let (ids, versions) = (b.column(0).as_primitive::<datafusion::arrow::datatypes::Int64Type>(), b.column(1).as_primitive::<datafusion::arrow::datatypes::Int64Type>());
-        out.extend(ids.iter().zip(versions.iter()).filter_map(|(i, v)| Some((i?, v?))));
+    let mut runs = match dmeta.files.is_empty() {
+        true => vec![],
+        false => raw(lake, ctx, &table, &dmeta, Some(dmeta.tiered), true, scope).await?.filter(within)?.select_columns(&[ROW_ID, "_old_version", VERSION])?.collect().await?,
+    };
+    let of_files = runs.len();
+    let (form, keyed, sys) = log_form(&dmeta)?;
+    runs.extend(tail_bounded(lake, &table, &dmeta, Some(at), keyed, sys, &form, None, true).await?.map(|(rows, ..)| rows).unwrap_or_default()); // (as they lie: a plan of a few rows took longer than reading them)
+    let (mut more, mut to) = (vec![], listed as i64);
+    for (i, b) in runs.iter().enumerate() {
+        let column = |c: &str| anyhow::Ok(b.column_by_name(c).with_context(|| format!("{table} has no {c}"))?.as_primitive::<Int64Type>());
+        let since = column(VERSION)?;
+        debug_assert!(i < of_files || since.null_count() > 0 || since.values().is_sorted(), "the log's rows of {table} lie by commit");
+        if since.null_count() == 0 && since.values().last().is_none_or(|last| *last <= listed as i64) {
+            continue; // (the log's rows lie by commit: all of these are listed; a file's here are all past `listed`)
+        }
+        let (ids, versions) = (column(ROW_ID)?, column("_old_version")?);
+        let ours = |v: i64| v > listed as i64 && v <= at as i64;
+        match ids.null_count() + versions.null_count() == 0 && since.values().iter().all(|v| ours(*v)) {
+            true => more.extend(ids.values().iter().copied().zip(versions.values().iter().copied())),
+            false => more.extend(ids.iter().zip(versions).zip(since).filter_map(|((i, v), s)| Some((i?, v?)).filter(|_| s.is_some_and(ours)))),
+        }
+        to = to.max(since.iter().flatten().filter(|v| ours(*v)).max().unwrap_or(to));
     }
-    out.sort_unstable();
-    Ok(out)
+    if more.is_empty() {
+        return Ok(old);
+    }
+    let old = Arc::new(old.and(&more));
+    kept.put(&table, which, after, to as u64, &old);
+    Ok(old)
 }
 
 /// A table's rows as separate reads: the log tail up to `upto` (if any rows), and the files.
@@ -1896,11 +1919,6 @@ impl Pruned {
         }
         if let Some(files) = asked.get_extension::<crate::file_parts::Apart>() {
             crate::file_parts::apart(&ctx, *files);
-        }
-        if self.deleted.is_some() {
-            // (the query this scan is part of may still swap the anti-join's sides: DataFusion
-            // refuses once a join has built its dynamic filter)
-            ctx.state_ref().write().config_mut().options_mut().set("datafusion.optimizer.enable_dynamic_filter_pushdown", "false").map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
         }
         let df = match &self.deleted {
             Some(deleted) => current(&self.lake, &ctx, &self.name, meta, upto, self.at, deleted, scope).await.map_err(e)?,

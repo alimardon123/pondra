@@ -675,7 +675,10 @@ why. `COPY … TO` answers how many rows it wrote and where.
 
 ## Good to know
 
-- A table made again starts with no files loaded: after `DROP TABLE` and `CREATE TABLE`, the same folder loads again.
+- A table made again starts with no files loaded: after `CREATE OR REPLACE TABLE`, or `DROP TABLE` and `CREATE TABLE`,
+  the same folder loads again. One made from its own rows (`CREATE OR REPLACE TABLE t AS SELECT … FROM t`) keeps them.
+- A load is remembered for 64 days. A file that last changed before then goes into a table younger than that. An older
+  table may have loaded it already, so the file is left out and the answer says so: `FORCE true` loads it.
 - A value the column refuses stops the whole file, with `22P02` for a value of the wrong type and `22003` for a number
   too big for its column. The file loads nothing, and the error names the file and the line. The files before it are in.
 - Small files with the same columns load together, in one commit.
