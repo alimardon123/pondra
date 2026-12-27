@@ -1,13 +1,14 @@
 //! Every setting a node reads, through one function from one table (ADR-061 §8; the table is `settings.rs`). A setting is what
 //! the process was given (`open`'s options, the command line's flags), else what the Pondra process that started it handed
 //! it (`settings::Line`), else its environment, and an empty value is no value. Nothing here sets the environment: in a library the host runs threads of
-//! its own (Jupyter, any Python), and `set_var` beside them is a data race. The browser has no
+//! its own (Jupyter, any Python), and `set_var` beside them is a data race. So is a read beside the host's own: a library's threads read what
+//! the host's thread took (`take`, ADR-182), and everything a node reads of its environment while it runs goes through here. The browser has no
 //! environment and reads the same table. `tools/per_node_check.py` fails a `PONDRA_*` name read
 //! anywhere else, and a name read that isn't in the table.
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::str::FromStr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 pub use crate::settings::Who;
@@ -19,6 +20,57 @@ static GIVEN: OnceLock<BTreeMap<String, String>> = OnceLock::new();
 /// What the Pondra process that started this one handed it (`settings::Line`), by full names: where its environment's
 /// would be, since that process left none of them there.
 static HANDED: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+
+/// The environment's names and their values.
+type Vars = Arc<[(OsString, OsString)]>;
+
+/// The environment of the program a library's nodes are in, as its own thread last took it. None: this process is Pondra's own, and
+/// nothing changes its environment.
+static TAKEN: RwLock<Option<Vars>> = RwLock::new(None);
+
+fn taken() -> Option<Vars> { TAKEN.read().unwrap_or_else(PoisonError::into_inner).clone() }
+
+/// Takes the environment as it is now, for every thread of the library to read. The host calls this on a thread that nothing changes the
+/// environment beside (Python's, holding its lock; Node's main one), before it opens a node and before each request: what it changed since is
+/// seen from then on. A C library's `setenv` frees the list that another thread may be reading.
+pub fn take() {
+    let now: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    if taken().is_none_or(|was| *was != *now) {
+        *TAKEN.write().unwrap_or_else(PoisonError::into_inner) = Some(now.into());
+    }
+}
+
+/// `take`, for a host that never says when: the environment as it was at its first node.
+pub fn take_once() {
+    if taken().is_none() {
+        take();
+    }
+}
+
+/// The environment, each name with its value.
+pub fn vars() -> Vars { taken().unwrap_or_else(|| std::env::vars_os().collect()) }
+
+/// The environment's own value of `name`, as `std::env::var_os` says it: of another program's variable, never of a setting (`get`).
+pub fn var_os(name: &str) -> Option<OsString> {
+    let Some(vars) = taken() else { return std::env::var_os(name) };
+    // (Windows' names are the same in any case)
+    vars.iter().find(|(k, _)| if cfg!(windows) { k.eq_ignore_ascii_case(name) } else { k == name }).map(|(_, v)| v.clone())
+}
+
+/// `var_os` as text. None where it isn't UTF-8 too.
+pub fn var(name: &str) -> Option<String> { var_os(name)?.into_string().ok() }
+
+/// This user's home folder.
+pub fn home() -> Option<std::path::PathBuf> { var_os("HOME").or_else(|| var_os("USERPROFILE")).map(Into::into) }
+
+/// The command that starts `program` with this process's environment. A library hands it the one it took: std would copy the process's.
+pub fn program(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    if let Some(vars) = taken() {
+        command.env_clear().envs(vars.iter().map(|(k, v)| (k, v)));
+    }
+    command
+}
 
 /// Who a full name is for, or None for a name nothing reads.
 pub fn who(name: &str) -> Option<Who> {
@@ -70,7 +122,7 @@ pub fn refuse_unknown() -> anyhow::Result<()> {
 /// one given: read by nothing now, a value set under it would be dropped unseen. Run as a command or a library starts,
 /// before anything reads a setting.
 pub fn refuse_renamed() -> anyhow::Result<()> {
-    renamed_in(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()))
+    renamed_in(vars().iter().filter_map(|(k, _)| k.to_str().map(String::from)))
 }
 
 fn renamed_in(names: impl Iterator<Item = String>) -> anyhow::Result<()> {
@@ -97,7 +149,7 @@ pub fn get(name: &str) -> Option<String> {
     debug_assert!(who(name).is_some(), "{name} isn't in settings.rs");
     match held(name) {
         Some(v) => Some(v.clone()),
-        None => std::env::var(name).ok(),
+        None => var(name),
     }
     .filter(|v| !v.is_empty())
 }
@@ -107,7 +159,7 @@ pub fn os(name: &str) -> Option<OsString> {
     debug_assert!(who(name).is_some(), "{name} isn't in settings.rs");
     match held(name) {
         Some(v) => Some(OsString::from(v)),
-        None => std::env::var_os(name),
+        None => var_os(name),
     }
     .filter(|v| !v.is_empty())
 }
@@ -295,7 +347,7 @@ fn nearest(key: &str) -> Option<String> {
 
 /// This machine's folder for Pondra's settings (the console's, the Python chosen).
 pub fn settings_dir() -> Option<std::path::PathBuf> {
-    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let var = |k: &str| var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
     os("PONDRA_CONFIG_DIR").map(std::path::PathBuf::from).or_else(|| match () {
         _ if cfg!(windows) => var("APPDATA").map(|d| d.join("pondra")),
         _ if cfg!(target_os = "macos") => var("HOME").map(|d| d.join("Library/Application Support/pondra")),
@@ -333,6 +385,23 @@ mod tests {
         assert!(refuse_unknown().is_ok());
         std::env::remove_var("PONDRA_GIVEN");
         assert!(refuse_unknown().is_ok(), "started by hand: nothing was given");
+
+        // Once a host's thread took the environment, it is what it was then, for a read and for a program started, until it takes it again.
+        std::env::set_var("PONDRA_BROWSER", "one");
+        take_once();
+        std::env::set_var("PONDRA_BROWSER", "two");
+        take_once();
+        assert_eq!((get("PONDRA_BROWSER").as_deref(), var("A_NAME_NOBODY_SET")), (Some("one"), None));
+        #[cfg(unix)]
+        {
+            let said = String::from_utf8(program("env").output().unwrap().stdout).unwrap();
+            assert_eq!(said.lines().filter(|l| l.starts_with("PONDRA_BROWSER=")).collect::<Vec<_>>(), ["PONDRA_BROWSER=one"]);
+        }
+        take();
+        assert_eq!((get("PONDRA_BROWSER").as_deref(), vars().to_vec()), (Some("two"), std::env::vars_os().collect::<Vec<_>>()));
+        *TAKEN.write().unwrap() = None;
+        std::env::remove_var("PONDRA_BROWSER");
+        assert!(get("PONDRA_BROWSER").is_none(), "the program reads its own as it is");
 
         // Given wins over the environment, and given empty is unset (the environment unread).
         std::env::set_var("PONDRA_SKEW_MB", "9");

@@ -24561,6 +24561,39 @@ mod tests {
         .await
     }
 
+    /// Every row that lands beside an ALTER is looked at by it or refused (invariant 553): a door's rows, one after another, each breaking
+    /// the CHECK, and the look counts as many as landed. It read them as of a moment from before the rule was kept, so a row that landed
+    /// between the two was checked by nobody, and a CHECK, a NOT NULL and a UNIQUE were answered as holding with a row that breaks them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_row_that_lands_before_a_rule_is_kept_is_looked_at() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+            let mut ruled = (*app.lake.cat.meta(&crate::store::table_key("t")).await.unwrap().unwrap()).clone();
+            ruled.checks.push(("pos".into(), "a > 0".into()));
+            let door = tokio::spawn({
+                let app = app.clone();
+                async move {
+                    let row = datafusion::arrow::array::RecordBatch::try_from_iter([("a", std::sync::Arc::new(datafusion::arrow::array::Int64Array::from(vec![-1])) as _)]).unwrap();
+                    let src = |seq: u64| crate::log::Src { producer: "loader".into(), seq, prev: None, door: true, for_table: None, by: None, keys: None };
+                    let mut landed = 0;
+                    while landed < 1_000_000 && app.log().unwrap().append("t".into(), src(landed + 1), row.clone()).await.is_ok() {
+                        landed += 1;
+                    }
+                    landed
+                }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let _alter = app.lock.lock().await; // (as the leader runs one)
+            // (its rule was there before, as this says: it stays on though rows break it, so the door's rows end with it)
+            let looked = crate::constraints::held_from_now(&app.lake, "t", (&ruled, &ruled), |_| {}, "SELECT count(*) AS n FROM t WHERE NOT (a > 0)").await.unwrap();
+            assert_eq!(looked, door.await.unwrap(), "the rows that landed, each looked at");
+            marks.abort();
+        }
+        .await
+    }
+
     /// A text column taken to a shorter VARCHAR(n), or to a first length, looks at its rows first (`ddl::rows_fit`, invariant 298):
     /// fitting rows let it go and a longer value after is refused 22001; a row too long refuses it with the count, the column keeps
     /// its length and a value that fits still goes in; TEXT and VARCHAR(n) go both ways; inside BEGIN … COMMIT it looks at its rows too.
