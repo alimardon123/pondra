@@ -281,7 +281,7 @@ Beside PostgreSQL's statements (`SELECT`, `INSERT`, `CREATE TABLE`, `CREATE VIEW
 | `ALTER MATERIALIZED VIEW … ALTER COLUMN … SET TAG`, `ALTER MATERIALIZED VIEW … ALTER COLUMN … SET TAGS`, `ALTER MATERIALIZED VIEW … ALTER COLUMN … UNSET`, `ALTER MATERIALIZED VIEW … ALTER … SET TAG`, `ALTER MATERIALIZED VIEW … ALTER … SET TAGS`, `ALTER MATERIALIZED VIEW … ALTER … UNSET`, `ALTER MATERIALIZED VIEW … SET TAG`, `ALTER MATERIALIZED VIEW … SET TAGS`, `ALTER MATERIALIZED VIEW … UNSET` | tags a materialized view or one of its columns: SET TAG name [= 'value'], … and UNSET TAG name, … (Databricks' SET TAGS (…) and UNSET TAGS (…) too) |
 | `ALTER MATERIALIZED VIEW … DETACH` | a materialized view's rows stop following, and stay as a table of its name |
 | `ALTER MATERIALIZED VIEW … RESET (` | takes keys of what a materialized view means off, or its lateness or idle |
-| `ALTER MATERIALIZED VIEW … RESUME` | a suspended view moves again |
+| `ALTER MATERIALIZED VIEW … RESUME` | a suspended view moves again, and one of a topic reads on from where it was, or FROM EARLIEST or LATEST |
 | `ALTER MATERIALIZED VIEW … SET (` | what a materialized view means (its label, synonyms, instructions and hierarchy: semantic layer), or how it is kept (lateness, idle) |
 | `ALTER MATERIALIZED VIEW … SUSPEND` | a view that runs its query again holds still, as a task does |
 | `ALTER RECIPIENT` | a recipient's token, rotated |
