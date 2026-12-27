@@ -2374,7 +2374,7 @@ async fn held_together(app: &crate::app::App, stmt: &Stmt, by: &crate::auth::Pri
                 ds if ds.iter().any(|d| matches!(d, Ddl::DropTable { made_by: Some(_), .. })) => None, // (a CREATE TABLE … AS's own, after it failed: `Undo`)
                 [Ddl::AlterColumn { table, .. }] | [Ddl::RenameTable { name: table, .. }] => Some(alter_held(lake, table).await?),
                 [_] => Some(true),
-                ds => Some(ds.iter().all(|d| matches!(d, Ddl::DropTable { .. }))),
+                ds => Some(ds.iter().all(|d| matches!(d, Ddl::DropTable { .. })) || ds.iter().all(|d| matches!(d, Ddl::DropView { .. }))), // (all of it or none)
             });
         }
         _ => return Ok(Some(false)),

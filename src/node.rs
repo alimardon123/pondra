@@ -25136,6 +25136,7 @@ mod tests {
                 ("CREATE VIEW v AS SELECT id + 1 AS n FROM a", "SELECT n FROM v", None, Some("2")),
                 ("CREATE OR REPLACE VIEW w AS SELECT id + 10 AS id FROM a", "SELECT id FROM x", Some("1"), Some("11")),
                 ("DROP VIEW x", "SELECT id FROM x", Some("1"), None),
+                ("DROP VIEW x, w", "SELECT id FROM w", Some("1"), None),
                 ("ALTER VIEW w RENAME TO w2", "SELECT id FROM w2", None, Some("1")),
                 ("CREATE TYPE size AS ENUM ('s', 'm')", "SELECT 'm'::size", None, Some("m")),
                 ("ALTER TYPE mood ADD VALUE 'ok'", "SELECT 'ok'::mood", None, Some("ok")),
@@ -25194,6 +25195,17 @@ mod tests {
                 assert_eq!(plain(records_of(&app).await), plain(records_of(&outside).await), "{ddl}: as outside a transaction");
                 (marks.abort(), alone.abort());
             }
+            // (a list is dropped whole or not at all, sent by itself too)
+            let (app, marks) = lake_app().await;
+            for sql in ["CREATE VIEW v AS SELECT 1 AS n", "CREATE VIEW w AS SELECT 2 AS n"] {
+                in_session(&app, "t", sql).await.unwrap();
+            }
+            let refused = in_session(&app, "t", "DROP VIEW v, nosuch, w").await.unwrap_err();
+            assert_eq!(crate::codes::of(&refused), "42P01", "{refused:#}");
+            assert_eq!(in_session_rows(&app, "t", "SELECT v.n + w.n FROM v, w").await.unwrap(), "3");
+            in_session(&app, "t", "DROP VIEW IF EXISTS v, nosuch, w").await.unwrap();
+            assert!(in_session_rows(&app, "t", "SELECT n FROM v").await.is_err());
+            marks.abort();
         }
         .await
     }

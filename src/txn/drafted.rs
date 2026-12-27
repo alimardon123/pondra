@@ -175,6 +175,13 @@ fn draft() -> Option<Arc<Draft>> {
     any.then(|| with_txn(|t| t.kept.drafted.as_ref().map(|d| d.seen.clone()))).flatten().flatten()
 }
 
+/// Is there no relation `name` in this lake?
+async fn none_of(lake: &Lake, name: &str) -> Result<bool> {
+    let (None, name) = crate::ddl::resolve(lake, name).await? else { return Ok(false) };
+    let view = lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&name)).await?.is_some();
+    Ok(!view && !crate::ddl::is_materialized(lake, &name).await? && lake.cat.meta(&table_key(&name)).await?.is_none())
+}
+
 /// Might `d` be drafted: does carrying it out change the catalog alone (no table's rows, files or appends)? What it writes there says
 /// the rest (`WRITES`).
 async fn drafts(lake: &Lake, d: &Ddl) -> Result<bool> {
@@ -197,7 +204,8 @@ async fn drafts(lake: &Lake, d: &Ddl) -> Result<bool> {
             (None, name) => !crate::ddl::is_materialized(lake, &name).await?, // (one it would replace goes with its rows)
             _ => false,
         },
-        // (a plain view's, not a materialized view's, whose rows and files go with it)
+        // (a plain view's, not a materialized view's, whose rows and files go with it; of a name that is none, refused with the list it is in)
+        Ddl::DropView { name, .. } if none_of(lake, name).await? => true,
         Ddl::DropView { name, .. } | Ddl::RenameTable { name, .. } => match crate::ddl::resolve(lake, name).await? {
             (None, name) => lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&name)).await?.is_some_and(|v| !v.external),
             _ => false, // (an attached lake's: its own leader's)
