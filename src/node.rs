@@ -18085,6 +18085,37 @@ mod tests {
         .await
     }
 
+    /// A window that is over has its rows wherever they lie as it is cut: in the files its view was filled into, and in the log. (A cut's
+    /// commit writes no rows, and was answered with no number: read as of it, the log had none. `random_views.py`, 12-27.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cut_window_has_its_rows_of_the_log() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE e (id BIGINT, g VARCHAR, x BIGINT, ts TIMESTAMP)").await;
+            run("CREATE TABLE m (g VARCHAR, who VARCHAR)").await;
+            run("INSERT INTO m VALUES ('a', 'p')").await;
+            run("INSERT INTO e VALUES (1, 'a', 10, '2026-01-01 00:00:10')").await;
+            let (bin, sums) = ("date_bin(INTERVAL '1 minute', e.ts) AS w", "count(*) AS n, sum(e.x) AS s");
+            run(&format!("CREATE MATERIALIZED VIEW alone AS SELECT {bin}, {sums} FROM e GROUP BY 1 EMIT FINAL")).await;
+            run(&format!("CREATE MATERIALIZED VIEW joined AS SELECT {bin}, m.who, {sums} FROM e JOIN m ON m.g = e.g GROUP BY 1, 2 EMIT FINAL")).await;
+            filled(&app, "alone").await;
+            filled(&app, "joined").await;
+            run("INSERT INTO e VALUES (2, 'a', 20, '2026-01-01 00:00:20')").await;
+            run("INSERT INTO m VALUES ('a', 'q')").await;
+            run("INSERT INTO e VALUES (3, 'a', 30, '2026-01-01 00:00:30')").await;
+            run("INSERT INTO e VALUES (4, 'a', 1, '2026-01-01 00:01:05'), (5, 'a', 2, '2026-01-01 00:01:06')").await; // (the first minute is over)
+            emit_until(&app, &node, "SELECT * FROM alone ORDER BY ALL", "2026-01-01 00:00:00 3 60").await;
+            emit_until(&app, &node, "SELECT * FROM joined ORDER BY ALL", "2026-01-01 00:00:00 p 3 60\n2026-01-01 00:00:00 q 3 60").await;
+            run("INSERT INTO e VALUES (6, 'a', 3, '2026-01-01 00:02:00')").await; // (and the second, all of it in the log)
+            emit_until(&app, &node, "SELECT * FROM alone ORDER BY ALL", "2026-01-01 00:00:00 3 60\n2026-01-01 00:01:00 2 3").await;
+            assert_eq!(run("SELECT sum(late_rows) FROM pondra.flows").await, "0");
+            marks.abort();
+        }
+        .await
+    }
+
     /// Windows kept once over a join: a write to a table they join counts in the groups that are open, however late after the rows it
     /// joins, and once as late for each group kept already, which stays; of an append table, a keyed one, the far side of an outer
     /// join, under a sliding window, and where the view was made over rows. (They were joined as the first table's rows came, and

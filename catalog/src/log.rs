@@ -2217,6 +2217,8 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
             lake.backlog.add(*next, p.rows);
         }
         let seg = match (parts.is_empty() && filings.is_empty(), inlined) {
+            // (a mark alone, `Owes::marked`: its commit's last number, set below, so a read as of it has every row before it)
+            (true, _) if f.parts.iter().enumerate().any(|(i, p)| writes(p) && !bad.contains(&i)) => u64::MAX,
             (true, _) => 0,
             (false, true) => {
                 inline.data.extend_from_slice(&f.data);
@@ -2249,10 +2251,16 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         replies.push((reply, Outcome::Acks(acks)));
     }
     inline.seal(next, &mut puts, &mut replies);
-    written.tables.extend(touched.into_iter().map(|t| (t, *next - 1))); // (this commit's last number: `since`)
-    written.loaded.extend(loaded.into_iter().map(|t| (t, *next - 1)));
-    written.let_go.extend(let_go.into_iter().map(|t| (t, *next - 1)));
-    written.wide.extend(wide.into_iter().map(|t| (t, *next - 1)));
+    let last = *next - 1; // (this commit's)
+    for (_, o) in replies.iter_mut() {
+        if let Outcome::Acks(acks) = o {
+            acks.iter_mut().filter(|a| a.seg == u64::MAX).for_each(|a| a.seg = last);
+        }
+    }
+    written.tables.extend(touched.into_iter().map(|t| (t, last))); // (`since`)
+    written.loaded.extend(loaded.into_iter().map(|t| (t, last)));
+    written.let_go.extend(let_go.into_iter().map(|t| (t, last)));
+    written.wide.extend(wide.into_iter().map(|t| (t, last)));
     // 5. One catalog write for everything; acks once it's committed (see `Lake::commits`).
     puts.extend(producers.keyed(&seqs)); // (the marks' expiries: those due go in an upkeep commit, `tend`)
     puts.extend(seqs.iter().map(|(p, s)| (producer_key(p), json(s))));
