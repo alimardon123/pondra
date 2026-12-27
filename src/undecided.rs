@@ -401,6 +401,22 @@ mod tests {
         Ok(e.evaluate(batch)?.into_array(batch.num_rows())?.as_boolean().iter().collect())
     }
 
+    /// A filter that two became one in, one part of which may fail: it is asked of the rows the other leaves, and is then left as it is.
+    #[test]
+    fn filters_that_came_together_are_one_and() -> Result<()> {
+        let schema = rows().schema();
+        let number = || cast(col("s", &schema).unwrap(), &schema, DataType::Int64).unwrap();
+        let (fails, keeps) = (op(number(), Operator::Gt, lit(10_i64)), op(col("d", &schema)?, Operator::Gt, lit(0_i64)));
+        let kept = |plan: &Arc<dyn ExecutionPlan>| said(plan.downcast_ref::<FilterExec>().unwrap().predicate(), &rows());
+        let filter = |e| Ok::<_, datafusion::error::DataFusionError>(Arc::new(FilterExec::try_new(e, Arc::new(datafusion::physical_plan::empty::EmptyExec::new(schema.clone())))?) as Arc<dyn ExecutionPlan>);
+        let (alone, together) = (filter(Arc::clone(&fails))?, filter(op(fails, Operator::And, keeps))?);
+        assert!(kept(&together).is_err(), "'no' is no number, though its row isn't kept");
+        let told = Together.optimize(Arc::clone(&together), &ConfigOptions::new())?;
+        assert_eq!(kept(&told)?.iter().map(|k| *k == Some(true)).collect::<Vec<_>>(), [true, false, false, false, false]);
+        assert!(joined(&together).is_some() && joined(&told).is_none() && joined(&alone).is_none());
+        Ok(())
+    }
+
     /// `x > (SELECT max(y) FROM t)` beside a part that may fail stays as it is: a scan skips files by it. Nor does one fail that a
     /// function says may be NULL (`one_row`).
     #[test]
