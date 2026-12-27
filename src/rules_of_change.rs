@@ -294,6 +294,20 @@ pub struct Node {
     pub words: String,
     /// It reads the view's source: a scan of it, itself or under it, or a scan of no name its nearest alias names (`walk`).
     pub reads: bool,
+    /// It is a step of a table's own plan, which no query wrote (`inlined`).
+    pub inlined: bool,
+}
+
+/// Is `n` a step of a table's own plan inlined under its name (`query::named`: its columns as SQL has them, a keyed table's delete
+/// markers left out), over its scan of no name? Its name's alias is one too: the scan alone says the table.
+pub(crate) fn inlined(n: &LogicalPlan) -> bool {
+    let unnamed = |p: &LogicalPlan| p.schema().iter().any(|(q, _)| q.is_some_and(|q| q.table() == datafusion::logical_expr::UNNAMED_TABLE));
+    match n {
+        LogicalPlan::SubqueryAlias(_) | LogicalPlan::Projection(_) | LogicalPlan::Filter(_) => {
+            n.inputs().iter().any(|i| unnamed(i) || (!matches!(i, LogicalPlan::SubqueryAlias(_)) && inlined(i)))
+        }
+        _ => false,
+    }
 }
 
 impl Node {
@@ -331,7 +345,7 @@ fn ruled(n: &LogicalPlan, rules: &ChangeRules, of: &TableReference) -> Node {
         LogicalPlan::Aggregate(a) => rules.needs_every_row(a),
         _ => None,
     };
-    Node { rule: if why.is_some() { Rule::ByKey } else { rule }, why, words, reads: reads(n, of), kind }
+    Node { rule: if why.is_some() { Rule::ByKey } else { rule }, why, words, reads: reads(n, of), inlined: inlined(n), kind }
 }
 
 /// What makes a view look across rows of its source `of` that each write's rows alone can't answer (`chosen` asks
@@ -416,6 +430,9 @@ pub struct Source {
     /// Why no write's rows say what its query gives next, if they don't: it reads a table's changes, or a table as it was
     /// (`views::reads_apart`).
     pub apart: Option<String>,
+    /// Whether the tables it joins to a keyed source take each write's rows to it in the write's commit (`views::looks_up_of`, over
+    /// joins that say which rows those change, `plain_joins`): then such a view is kept as one of a table with no key is.
+    pub looked: bool,
     /// Why a table the view reads beside its source can't be followed, if one can't: a subquery over it, or a view or a table
     /// no write's rows are matched in (`views::unfollowed`). Asked last in `chosen`, so only a view that no other rule runs
     /// whole runs whole for it.
@@ -483,8 +500,11 @@ pub fn way(plan: &LogicalPlan, source: &Source) -> Way {
 /// Each node of a view's plan with its kind's rule (no way chosen, so no first rows: `topped`), as `how` says them: a view
 /// kept from each change that moves at ticks (`SCHEDULE`, `AFTER`) runs by key or whole, whatever its way (`views::made`).
 pub fn said(plan: &LogicalPlan, source: &str) -> Vec<String> {
-    walk(crate::registry::get().section::<ChangeRules>(), plan, &crate::query::table_ref(source)).iter().map(Node::said).collect()
+    told(&walk(crate::registry::get().section::<ChangeRules>(), plan, &crate::query::table_ref(source)))
 }
+
+/// The lines that say each of `nodes` with its rule, but a table's own steps (`Node::inlined`).
+pub fn told(nodes: &[Node]) -> Vec<String> { nodes.iter().filter(|n| !n.inlined).map(Node::said).collect() }
 
 /// `way` by the rules in `rules` (the registry's, or a test's own: an extension's node with its entry or without).
 pub fn way_in(rules: &ChangeRules, plan: &LogicalPlan, source: &Source) -> Way {
@@ -554,10 +574,10 @@ fn chosen(rules: &ChangeRules, plan: &LogicalPlan, kept: &LogicalPlan, source: &
         let why = format!("{name} is a history view, whose __start_at and __end_at are worked out as it is read");
         return whole(why.clone(), Step::Source, why);
     }
-    // (a keyed table's change hands its views the rows it replaces (`change::appends`): only a view of its rows alone, row by
-    // row or one GROUP BY, takes them back as it does an append table's; any other view of it runs whole)
-    if source.upstream.is_none() && matches!(crate::rerun::unfollow(src), Some(crate::rerun::Unfollow::Keyed)) && !crate::views::alone(kept, true) {
-        let why = format!("{name} is keyed: a view of it takes back the rows its changes replace only row by row or as one GROUP BY of its rows alone");
+    // (a keyed table's change hands its views the rows it replaces (`change::appends`): a view row by row or of one GROUP BY, of its
+    // rows alone or of tables joined to them, takes them back as it does an append table's; any other view of it runs whole)
+    if source.upstream.is_none() && matches!(crate::rerun::unfollow(src), Some(crate::rerun::Unfollow::Keyed)) && !source.looked && !crate::views::alone(kept, true) {
+        let why = format!("{name} is keyed: a view of it takes back the rows its changes replace only row by row or as one GROUP BY, over it alone or over tables it joins");
         return whole(why.clone(), Step::Keyed, why);
     }
     // (what `rerun::create` takes by key: else the query runs whole)
@@ -1120,7 +1140,7 @@ mod tests {
         let doubling = BuiltIn { name: "doubling", requires: &["engine"], register: |r| r.section_mut::<ChangeRules>().add_node(&NodeRule { kind: "Doubled", rule: Rule::OnChange, words: "doubled rows", extension: "doubling" }) };
         let (bare, with) = (Registry::build(&[&engine]), Registry::build(&[&engine, &doubling]));
         let plan = LogicalPlan::Extension(datafusion::logical_expr::Extension { node: Arc::new(Doubled { input: planned("SELECT id, g FROM o").await? }) });
-        let source = Source { name: "o".into(), meta: TableMeta::default(), upstream: None, replaced_by: None, joins: Ok(()), ticks: false, apart: None, unfollowed: None, kept: Ok((plan.clone(), BTreeMap::new())) };
+        let source = Source { name: "o".into(), meta: TableMeta::default(), upstream: None, replaced_by: None, joins: Ok(()), ticks: false, apart: None, looked: false, unfollowed: None, kept: Ok((plan.clone(), BTreeMap::new())) };
 
         let way = way_in(bare.section::<ChangeRules>(), &plan, &source);
         assert_eq!((way.refresh(), way.reason.as_deref()), ("full", Some("Doubled over o looks across its rows: the whole query is run again")));
@@ -1160,7 +1180,10 @@ mod tests {
         }.await.map_err(|e| e.to_string());
         // (made's own `can` and `checks`: the test shapes carry no options, so only what the lake says stops one)
         let can = !partial && meta.finish.is_none() && meta.history.is_none() && replaced_by.is_none() && upstream.as_ref().is_none_or(|u| u.ids);
-        let mut source = Source { name, meta, upstream, replaced_by, joins, ticks: false, apart: None, unfollowed: None, kept: kept.as_ref().map(|(k, _, m)| (k.clone(), m.clone())).map_err(Clone::clone) };
+        let mut source = Source { name, meta, upstream, replaced_by, joins, ticks: false, apart: None, looked: false, unfollowed: None, kept: kept.as_ref().map(|(k, _, m)| (k.clone(), m.clone())).map_err(Clone::clone) };
+        if let (Ok((k, planned, merge)), None) = (&kept, &source.upstream) {
+            source.looked = crate::views::looked(lake, None, &sql, planned, &source.name, &source.meta, k, merge, can, false, scope).await?;
+        }
         // (made fills `unfollowed` the same way, for a view that `way` keeps from each change: its plain shape, no schedule)
         if way(&plan, &source).step.is_none() {
             if let Ok((_, planned, merge)) = &kept {
@@ -1267,7 +1290,13 @@ mod tests {
             // (a keyed table's changes hand its views the rows they replace: taken back row by row or by one GROUP BY alone)
             ("keyed_sum", "SELECT g, sum(v) AS s, count(*) AS n FROM k GROUP BY g", "incremental", None),
             ("keyed_rows", "SELECT id, v FROM k WHERE v > 0", "incremental", None),
-            ("keyed_run", "SELECT id, v, sum(v) OVER (ORDER BY id) AS run FROM k", "full", w("k is keyed: a view of it takes back the rows its changes replace only row by row or as one GROUP BY of its rows alone")),
+            ("keyed_run", "SELECT id, v, sum(v) OVER (ORDER BY id) AS run FROM k", "full", w("k is keyed: a view of it takes back the rows its changes replace only row by row or as one GROUP BY, over it alone or over tables it joins")),
+            // (and joined to other tables, as an append table's are; but where a write's rows don't say which rows of it change)
+            ("keyed_join", "SELECT k.id, k.v, m.who FROM k JOIN m ON k.g = m.g", "incremental", None),
+            ("keyed_join_sums", "SELECT m.who, sum(k.v) AS s, max(k.v) AS hi FROM k JOIN m ON k.g = m.g GROUP BY m.who", "incremental", None),
+            ("keyed_left", "SELECT k.id, m.who FROM k LEFT JOIN m ON k.g = m.g", "incremental", None),
+            ("keyed_right", "SELECT k.id, m.who FROM k RIGHT JOIN m ON k.g = m.g", "full", w("k is keyed: a view of it takes back the rows its changes replace only row by row or as one GROUP BY, over it alone or over tables it joins")),
+            ("keyed_exists", "SELECT id, v FROM k WHERE EXISTS (SELECT 1 FROM m WHERE m.g = k.g)", "full", w("k is keyed: a view of it takes back the rows its changes replace only row by row or as one GROUP BY, over it alone or over tables it joins")),
             ("med_rows", "SELECT g, med FROM med_o WHERE med > 5", "incremental", None),
             ("med_top", "SELECT g, max(med) AS top FROM med_o GROUP BY g", "by key", k("med_o runs its query again, replacing its rows, and only a view row by row or of sums and counts takes them back: the groups a change touches are worked out again")),
             ("med_sums", "SELECT g, count(*) AS n, sum(med) AS s FROM med_o GROUP BY g", "incremental", None),

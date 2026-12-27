@@ -4838,6 +4838,24 @@ mod tests {
             assert!(null_sums("sums2").await, "set in the transaction's commit");
             run("DELETE FROM p2 WHERE id = 2".into()).await;
             assert_eq!(rows("SELECT k, n, s FROM sums2 ORDER BY k".into()).await, rows(format!("{sums2} ORDER BY k")).await, "a sum NULL again after the transaction's DROP NOT NULL");
+            // (a keyed table's own plan stands inlined under its name, over a scan of no name: its NOT NULL is read there too)
+            run("CREATE TABLE kp (id BIGINT PRIMARY KEY, k VARCHAR, amount BIGINT NOT NULL)".into()).await;
+            run("CREATE TABLE kk (id VARCHAR PRIMARY KEY, name VARCHAR, worth BIGINT NOT NULL)".into()).await;
+            let of = |join: &str| format!("SELECT kk.name, count(*) AS n, sum(kp.amount) AS s, sum(kk.worth) AS w FROM kp {join} kk ON kk.id = kp.k GROUP BY kk.name");
+            for (view, join) in [("kj", "JOIN"), ("kl", "LEFT JOIN")] {
+                run(format!("CREATE MATERIALIZED VIEW {view} AS {}", of(join))).await;
+            }
+            assert!(!null_sums("kj").await && null_sums("kl").await, "a padded row's worth is NULL");
+            for sql in [
+                "INSERT INTO kk VALUES ('a', 'first', 10), ('b', 'second', 20)", "INSERT INTO kp VALUES (1, 'a', 5), (2, 'a', 9), (3, 'b', 4), (4, 'c', 7)", "UPDATE kp SET amount = 1 WHERE id = 2",
+                "DELETE FROM kp WHERE id = 1", "UPDATE kk SET name = 'first' WHERE id = 'b'", "ALTER TABLE kk ALTER COLUMN worth DROP NOT NULL", "UPDATE kk SET worth = NULL WHERE id = 'a'", "DELETE FROM kp WHERE id = 3",
+            ] {
+                run(sql.into()).await;
+                for (view, join) in [("kj", "JOIN"), ("kl", "LEFT JOIN")] {
+                    assert_eq!(rows(format!("SELECT name, n, s, w FROM {view} ORDER BY name")).await, rows(format!("{} ORDER BY kk.name", of(join))).await, "{view}, after {sql}");
+                }
+            }
+            assert!(null_sums("kj").await, "a DROP NOT NULL of the joined table's column");
             let meta = lake.cat.meta(&crate::store::table_key("hi")).await.unwrap().unwrap();
             assert!(meta.resets && !meta.columns().any(|(c, _)| c == crate::store::RESET), "resets: {}", meta.resets);
             // (a change under the view goes through: nothing is refused for it; one that only adds marks nothing)
@@ -4981,6 +4999,72 @@ mod tests {
             crate::memory_lake::forget_memory(&lake.url);
         }
         .await
+    }
+
+    /// Views of two tables joined are their queries after every one of many random writes to either, in transactions of both too: rows,
+    /// groups with a count and without, ends, a LEFT JOIN, and a view over a view, with both tables keyed and with neither (a row of one
+    /// then meets several of the other).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn views_of_joined_tables_are_their_queries() {
+        let with = async |key: &'static str, mut seed: u64| {
+            let (app, marks) = lake_app().await;
+            let (lake, node) = (app.lake.clone(), crate::auth::Principal::node());
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run(&format!("CREATE TABLE o (id BIGINT{key}, k BIGINT, v BIGINT)")).await;
+            run(&format!("CREATE TABLE m (k BIGINT{key}, who VARCHAR, n BIGINT)")).await;
+            let views = [
+                ("wa", "SELECT o.id, o.v, m.who FROM o JOIN m ON o.k = m.k"),
+                ("wb", "SELECT o.id, m.who, m.n FROM o LEFT JOIN m ON o.k = m.k"),
+                ("wc", "SELECT m.who, count(*) AS c, sum(o.v) AS s, min(m.n) AS lo FROM o JOIN m ON o.k = m.k GROUP BY m.who"),
+                ("wd", "SELECT o.k, sum(o.v * m.n) AS s, max(o.v) AS hi FROM o JOIN m ON o.k = m.k AND m.n IS DISTINCT FROM 1 GROUP BY o.k"),
+                ("we", "SELECT m.who, count(*) AS c, sum(o.v) AS s FROM o LEFT JOIN m ON o.k = m.k GROUP BY m.who"),
+                ("wf", "SELECT who, count(*) AS c, max(v) AS hi FROM wa GROUP BY who"),
+                ("wg", "SELECT id, who FROM wb WHERE id > 1"),
+                ("wh", "SELECT who, id + 1 AS next FROM wg"),
+            ];
+            for (name, query) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert!(v.rerun.is_none(), "{name}: kept from each change, not {:?}", v.rerun.map(|r| r.reason));
+            }
+            let mut rnd = |n: u64| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 33) % n
+            };
+            for step in 0..60 {
+                let mut one = || {
+                    let (id, k, other, half) = (rnd(9), rnd(4), rnd(4), rnd(2));
+                    let v = match rnd(5) { 0 => "NULL".to_string(), n => (n as i64 - 2).to_string() };
+                    let who = match rnd(4) { 0 => "NULL".to_string(), n => format!("'p{n}'") };
+                    let upsert = |on: &str, set: &str| match key.is_empty() { true => String::new(), false => format!(" ON CONFLICT ({on}) DO UPDATE SET {set}") };
+                    match rnd(10) {
+                        0..=2 => format!("INSERT INTO o VALUES ({id}, {k}, {v}){}", upsert("id", "k = excluded.k, v = excluded.v")),
+                        3 => format!("UPDATE o SET v = {v} WHERE id = {id}"),
+                        4 => format!("UPDATE o SET k = {k} WHERE k = {other} AND id % 2 = {half}"),
+                        5 => format!("DELETE FROM o WHERE id = {id}"),
+                        6 => format!("INSERT INTO m VALUES ({k}, {who}, {v}){}", upsert("k", "who = excluded.who, n = excluded.n")),
+                        7 => format!("UPDATE m SET who = {who} WHERE k = {k}"),
+                        8 => format!("UPDATE m SET n = {v} WHERE k <> {k}"),
+                        _ => format!("DELETE FROM m WHERE k = {k}"),
+                    }
+                };
+                let sql = match step % 7 {
+                    6 => format!("BEGIN; {}; {}; {}; COMMIT", one(), one(), one()),
+                    _ => one(),
+                };
+                run(&sql).await;
+                if step % 20 == 19 {
+                    app.tier_all(0).await.unwrap();
+                }
+                for (name, query) in views {
+                    let by = (1..=query.split(" FROM ").next().unwrap().matches(", ").count() + 1).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+                    assert_eq!(run(&format!("SELECT * FROM {name} ORDER BY {by}")).await, run(&format!("{query} ORDER BY {by}")).await, "{name} ({key}), after step {step}: {sql}");
+                }
+            }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        };
+        futures::join!(Box::pin(with(" PRIMARY KEY", 7)), Box::pin(with("", 11)));
     }
 
     /// A GROUP BY view of tables it joins (M18b): an INSERT, UPDATE or DELETE of a table it joins (an append one, a keyed
@@ -5197,15 +5281,20 @@ mod tests {
                 }
                 same(sql.to_string()).await;
             }
-            // Phase 2: a keyed INSERT replacing a key, and a DELETE from m: both work their groups out again.
+            // Phase 2: a keyed INSERT replacing a key, and a DELETE from m, are each taken by their difference (ADR-210); one that takes
+            // the greatest value of a group away works its groups out again.
             taken();
             run("INSERT OR REPLACE INTO r VALUES ('p', 3)".into()).await;
-            assert!(taken().contains("three"), "three: r is keyed, its INSERT works three's groups out again");
+            assert!(!taken().contains("three"), "three: r's row as it was is taken back and the new one added");
             same("INSERT INTO r replacing p".to_string()).await;
             taken();
             run("DELETE FROM m WHERE g = 'east'".into()).await;
-            assert!(taken().contains("n"), "n: a delete from m works its groups out again");
+            assert!(!taken().contains("n"), "n: the rows m's deleted ones joined are taken back");
             same("DELETE FROM m WHERE g = 'east'".to_string()).await;
+            taken();
+            run("DELETE FROM m WHERE g = 'west'".into()).await;
+            assert!(taken().contains("hi"), "hi: a delete that takes a group's greatest value works its groups out again");
+            same("DELETE FROM m WHERE g = 'west'".to_string()).await;
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         }
@@ -5423,6 +5512,102 @@ mod tests {
             for name in ["jn", "jr"] {
                 run(format!("DROP MATERIALIZED VIEW {name}")).await;
             }
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        }
+        .await
+    }
+
+    /// Views of a keyed table joined to other tables are kept as those of a table with no key are (`Source::looked`): rows, groups that
+    /// add up and that don't, a LEFT JOIN, three tables, and a view over such a view. Each equals its query right after an INSERT, UPDATEs of a
+    /// value, of the join's column and of the key, a DELETE, upserts, a MERGE, a key deleted and given again, and transactions, on
+    /// either table, beside flushes to files: no refresh between, none of them run whole, and few groups worked out from the tables.
+    #[tokio::test]
+    async fn views_that_join_keyed_tables_take_each_change() {
+        async {
+            let (app, marks) = lake_app().await;
+            let (lake, node) = (app.lake.clone(), crate::auth::Principal::node());
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            let mine = format!("{}/", lake.url);
+            let taken = || -> Vec<String> {
+                let mut set = crate::views::REWORKED.lock().unwrap();
+                let got = set.iter().filter_map(|k| k.strip_prefix(mine.as_str())).map(str::to_string).collect();
+                set.retain(|k| !k.starts_with(mine.as_str()));
+                got
+            };
+            run("CREATE TABLE kt (id BIGINT PRIMARY KEY, g VARCHAR, v BIGINT)").await;
+            run("CREATE TABLE mt (g VARCHAR PRIMARY KEY, who VARCHAR)").await;
+            run("CREATE TABLE nt (id BIGINT, who VARCHAR, w BIGINT)").await;
+            run("INSERT INTO mt VALUES ('p', 'ann'), ('q', 'bo')").await;
+            run("INSERT INTO kt VALUES (1, 'p', 1), (2, 'p', 2), (3, 'q', 3)").await;
+            run("INSERT INTO nt VALUES (1, 'ann', 5), (2, 'bo', 6), (3, 'ann', 7)").await;
+            let views = [
+                ("jr", "SELECT kt.id, kt.v, mt.who FROM kt JOIN mt ON kt.g = mt.g WHERE kt.v <> 4"),
+                ("jl", "SELECT kt.id, kt.g, mt.who FROM kt LEFT JOIN mt ON kt.g = mt.g"),
+                ("jm", "SELECT mt.g, kt.id AS k, kt.v + 1 AS v FROM mt JOIN kt ON kt.g = mt.g"),
+                ("jg", "SELECT mt.who, count(*) AS n, sum(kt.v) AS s, max(kt.v) AS hi FROM kt JOIN mt ON kt.g = mt.g GROUP BY mt.who"),
+                ("j3", "SELECT nt.w, sum(kt.v) AS s, count(*) AS n FROM kt JOIN mt ON kt.g = mt.g JOIN nt ON nt.who = mt.who GROUP BY nt.w"),
+                ("jo", "SELECT id, who, v FROM jr WHERE v > 1"),
+                ("jp", "SELECT id, who FROM jo"), // (two steps above the join: its rows are taken back too)
+                ("jt", "SELECT who, count(*) AS n, sum(v) AS s FROM jr GROUP BY who"),
+            ];
+            for (name, query) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key(name)).await.unwrap().unwrap();
+                assert!(v.rerun.is_none(), "{name}: kept from each change, not {:?}", v.rerun.map(|r| r.reason));
+            }
+            // (and those that aren't still run whole: each key's newest row, a system column of the table's, a table whose rows expire)
+            run("CREATE TABLE xt (g VARCHAR PRIMARY KEY, who VARCHAR, ts TIMESTAMP) WITH (ttl = 'ts:3153600000')").await;
+            for query in ["(PRIMARY KEY (id)) AS SELECT id, v FROM kt", "AS SELECT id, row_number() OVER (ORDER BY _row_id) AS n FROM kt", "AS SELECT kt.id, xt.who FROM kt JOIN xt ON kt.g = xt.g", "AS SELECT xt.who, nt.w FROM xt JOIN nt ON nt.who = xt.who"] {
+                run(&format!("CREATE MATERIALIZED VIEW whole {query}")).await;
+                let v: crate::views::View = lake.cat.get(&crate::views::view_key("whole")).await.unwrap().unwrap();
+                assert!(v.rerun.is_some_and(|r| r.full.is_some()), "{query}: run whole");
+                run("DROP MATERIALIZED VIEW whole").await;
+            }
+            let steps = [
+                "INSERT INTO kt VALUES (6, 'q', 6), (7, 'z', 1)", // (z: who comes later)
+                "INSERT INTO mt VALUES ('z', 'cy')",
+                "UPDATE kt SET v = 10 WHERE id = 2",
+                "UPDATE kt SET g = 'q' WHERE id = 1",
+                "UPDATE mt SET who = 'dee' WHERE g = 'q'",
+                "tier",
+                "UPDATE kt SET v = 4 WHERE id = 6", // (out of jr's WHERE)
+                "DELETE FROM kt WHERE id = 3",
+                "DELETE FROM mt WHERE g = 'z'",
+                "INSERT INTO mt VALUES ('z', 'ann'), ('p', 'bo') ON CONFLICT (g) DO UPDATE SET who = excluded.who",
+                "INSERT INTO kt VALUES (2, 'q', 5), (4, 'q', 7) ON CONFLICT (id) DO UPDATE SET g = excluded.g, v = excluded.v",
+                "UPDATE kt SET id = 9 WHERE id = 4",
+                "UPDATE mt SET g = 'y' WHERE g = 'q'",
+                "tier",
+                "MERGE INTO kt USING (SELECT 2 AS id, 'p' AS g, 20 AS v UNION ALL SELECT 8, 'y', 8) AS s ON kt.id = s.id WHEN MATCHED THEN UPDATE SET g = s.g, v = s.v WHEN NOT MATCHED THEN INSERT (id, g, v) VALUES (s.id, s.g, s.v)",
+                "BEGIN; UPDATE kt SET v = 11 WHERE id = 2; DELETE FROM kt WHERE id = 8; INSERT INTO kt VALUES (8, 'p', 2); COMMIT",
+                "BEGIN; UPDATE kt SET g = 'z' WHERE id = 2; UPDATE mt SET who = 'eve' WHERE g IN ('z', 'p'); COMMIT", // (both tables at once)
+                "DELETE FROM kt WHERE id = 9",
+                "INSERT INTO kt VALUES (9, 'z', 1)", // (a key deleted, then given again)
+                "UPDATE nt SET w = 5 WHERE id = 2",
+                "DELETE FROM mt",
+            ];
+            let mut again = vec![];
+            for at in steps {
+                match at {
+                    "tier" => _ = app.tier_all(0).await.unwrap(),
+                    _ => _ = run(at).await,
+                }
+                for (name, query) in views {
+                    let columns = query["SELECT ".len()..query.find(" FROM ").unwrap()].split(", ").count();
+                    let by = (1..=columns).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+                    assert_eq!(run(&format!("SELECT * FROM {name} ORDER BY {by}")).await, run(&format!("{query} ORDER BY {by}")).await, "{name}, right after {at}");
+                }
+                again.extend(Some((at, taken())).filter(|(_, t)| !t.is_empty()));
+            }
+            // (all others by their difference: what a write to either table gives and takes says it, or the view's own rows do)
+            let ends: Vec<(&str, &[&str])> = vec![
+                (steps[6], &["jg"]),        // (a group's greatest value went)
+                (steps[9], &["jg"]),        // (and another's, with the joined table's row)
+                (steps[15], &["jg"]),       // (and fell)
+                (steps[16], &["j3", "jg"]), // (both tables written at once)
+            ];
+            assert_eq!(again.iter().map(|(at, t)| (*at, t.iter().map(String::as_str).collect())).collect::<Vec<(&str, Vec<&str>)>>(), ends.iter().map(|(at, t)| (*at, t.to_vec())).collect::<Vec<_>>());
             marks.abort();
             crate::memory_lake::forget_memory(&lake.url);
         }
@@ -6164,7 +6349,9 @@ mod tests {
     /// (`log::routed`), which looks the batch's keys up once and hands the views the rows they replace (`constraints::append`):
     /// new keys, replaced ones, a key twice in one batch (the row the table keeps), delete markers (one of a key the table doesn't
     /// hold), and, by `order_by`, a late row the table doesn't keep and a tie the later row wins. Each view equals its query after
-    /// each batch. Another engine's change to such a table is refused, naming the views (`views::not_taken_back`).
+    /// each batch, one that joins the table to another too, and one that joins it to a table of its own (ADR-210), which takes the same
+    /// batches as a table no view follows (`rerun::Written::change`). Another engine's change to such a table is refused, naming the
+    /// views (`views::not_taken_back`).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_loaders_batches_hand_a_keyed_tables_views_the_rows_they_replace() {
         use datafusion::arrow::array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
@@ -6173,7 +6360,7 @@ mod tests {
         async {
             let (app, marks) = lake_app().await;
             let node = crate::auth::Principal::node();
-            for (t, with) in [("lt", ""), ("lo", " WITH (order_by = 'ts')")] {
+            for (t, with) in [("lt", ""), ("lo", " WITH (order_by = 'ts')"), ("jt", ""), ("jo", " WITH (order_by = 'ts')")] {
                 run_sql(&app, &node, &format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, g VARCHAR, v BIGINT, ts BIGINT){with}")).await.unwrap();
             }
             let views = [
@@ -6182,7 +6369,18 @@ mod tests {
                 ("log", "g, s, n", "SELECT g, sum(v) AS s, count(*) AS n FROM lo GROUP BY g"),
                 ("lor", "id, g, v, ts", "SELECT id, g, v, ts FROM lo WHERE v > 0"),
             ];
-            for (name, _, sql) in &views {
+            for sql in ["CREATE TABLE e (id BIGINT, k BIGINT)", "INSERT INTO e VALUES (1, 10), (2, 20), (2, 21), (3, 30), (4, 40), (5, 50)"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let joins = [
+                ("ltj", "id, g, k", "SELECT lt.id, lt.g, e.k FROM lt JOIN e ON e.id = lt.id"),
+                ("loj", "g, s, n", "SELECT lo.g, sum(lo.v) AS s, count(*) AS n FROM lo JOIN e ON e.id = lo.id GROUP BY lo.g"),
+                ("jtr", "k, g, v", "SELECT e.k, jt.g, jt.v FROM e LEFT JOIN jt ON e.id = jt.id"),
+                ("jtg", "g, s, n", "SELECT jt.g, sum(jt.v) AS s, count(*) AS n FROM e JOIN jt ON e.id = jt.id GROUP BY jt.g"),
+                ("jor", "k, g, v", "SELECT e.k, jo.g, jo.v FROM e JOIN jo ON e.id = jo.id"),
+                ("jog", "g, s, n", "SELECT jo.g, sum(jo.v) AS s, count(*) AS n FROM e JOIN jo ON e.id = jo.id GROUP BY jo.g"),
+            ];
+            for (name, _, sql) in views.iter().chain(&joins) {
                 run_sql(&app, &node, &format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await.unwrap();
             }
             let mut seq = 0;
@@ -6217,8 +6415,13 @@ mod tests {
                 ("lo", "2 deleted at a later ts", vec![(2, None, None, 25, true)]),
             ];
             for (t, at, rows) in batches {
+                send(if t == "lt" { "jt" } else { "jo" }, rows.clone()).await;
                 send(t, rows).await;
                 same(&app, &node, &views, &format!("{t}: {at}")).await;
+                same(&app, &node, &joins, &format!("{t}: {at}")).await;
+            }
+            for (name, ..) in &joins {
+                run_sql(&app, &node, &format!("DROP MATERIALIZED VIEW {name}")).await.unwrap();
             }
             assert_eq!(answer(&app, &node, "SELECT id, g, v FROM lo ORDER BY id").await, answer(&app, &node, "SELECT 1 AS id, 'c' AS g, 9 AS v").await, "lo keeps 1's row at ts 10, the later");
             // (B4: what keys found before the lock, brought up to now from the log since, is what they find now, `txn::replaced_since`:

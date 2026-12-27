@@ -22,6 +22,7 @@ from random_sql import bag, pondra
 KNOWN = {}  # (none: outer joins follow writes to either side since F2)
 
 GROUPS, CODES = ["east", "west", "north", "south"], ["a", "b", "c", "d", "e"]
+KEYS = {"o": "id", "m": "g", "w": "who"}  # (each table's PRIMARY KEY, in the lakes whose tables have one: views follow both kinds alike, ADR-210)
 TABLES = ("CREATE TABLE o (id BIGINT, g VARCHAR, c VARCHAR, amount DECIMAL(10,2), ts TIMESTAMP, d JSONB)",
           "CREATE TABLE m (g VARCHAR, who VARCHAR, d JSONB)",
           "CREATE TABLE w (who VARCHAR, n INT)",
@@ -93,7 +94,18 @@ ONCE = [
 class Gen:
     def __init__(self, rnd):
         self.rnd, self.id, self.minute = rnd, 0, 0
+        self.keyed = {t for t in KEYS if rnd.random() < 0.4}
         self.calm = rnd.random() < 0.5  # (most writes only add rows, in time's order: what is kept from the rows that came is, for more than a round)
+
+    def tables(self):
+        """The CREATEs, each keyed table's with its PRIMARY KEY."""
+        for t, create in zip("omwe", TABLES):
+            yield create[:-1] + f", PRIMARY KEY ({KEYS[t]}))" if t in self.keyed else create
+
+    def put(self, table, **row):
+        """One row put into `m` or `w`: another of its key in a table without one, and its row replaced in a keyed one."""
+        new = "" if table not in self.keyed else f" ON CONFLICT ({KEYS[table]}) DO UPDATE SET " + ", ".join(f"{c} = excluded.{c}" for c in row if c != KEYS[table])
+        return f"INSERT INTO {table} VALUES ({', '.join(row.values())}){new}"
 
     def rows(self, n, late=0.0, to="o"):
         out = []
@@ -137,8 +149,9 @@ class Gen:
             lambda: f"UPDATE o SET g = '{r.choice(GROUPS)}' WHERE id % 7 = {r.randint(0, 6)}",  # (rows move between keys)
             lambda: f"UPDATE o SET d = {self.doc()} WHERE id % 11 = {r.randint(0, 10)}",
             lambda: f"DELETE FROM o WHERE c = '{r.choice(CODES)}' AND amount < {r.randint(5, 60)}",
-            lambda: f"INSERT INTO m VALUES ('{r.choice(GROUPS)}', '{r.choice('pqrst')}', {self.doc()})",
-            lambda: f"INSERT INTO w VALUES ('{r.choice('pqrst')}', {r.randint(0, 9)})",
+            lambda: self.put("m", g=f"'{r.choice(GROUPS)}'", who=f"'{r.choice('pqrst')}'", d=self.doc()),
+            lambda: self.put("w", who=f"'{r.choice('pqrst')}'", n=str(r.randint(0, 9))),
+            lambda: f"UPDATE w SET n = {r.randint(0, 9)} WHERE who = '{r.choice('pqrst')}'",
             lambda: f"DELETE FROM w WHERE n > {r.randint(3, 9)}",
             lambda: f"DELETE FROM m WHERE who = '{r.choice('pqrst')}'",
             lambda: f"UPDATE m SET who = '{r.choice('pqrst')}' WHERE g = '{r.choice(GROUPS)}'",
@@ -168,7 +181,7 @@ def main():
         q = lambda s: harness.call(A.port, "POST", "/sql", s.encode())
         made = []
         try:
-            for s in TABLES + (g.rows(200, late=0.1), g.rows(40, late=0.1, to="e"), "INSERT INTO m VALUES ('east', 'p', NULL), ('west', 'q', '{\"u\": \"p\"}'), ('north', 'r', '{\"n\": 1}')", "INSERT INTO w VALUES ('p', 1), ('q', 2)"):
+            for s in (*g.tables(), g.rows(200, late=0.1), g.rows(40, late=0.1, to="e"), "INSERT INTO m VALUES ('east', 'p', NULL), ('west', 'q', '{\"u\": \"p\"}'), ('north', 'r', '{\"n\": 1}')", "INSERT INTO w VALUES ('p', 1), ('q', 2)"):
                 q(s)
             views = {}
             for i in range(rnd.randint(4, 8)):
@@ -201,7 +214,7 @@ def main():
                     ok, mine, whole = same(name, sql, A.wait)
                     stats["checked"] += 1
                     if not ok:
-                        found.append({"kind": "wrong", "view": name, "way": kept.get(name), "sql": sql, "view_rows": str(mine[:5])[:400], "query_rows": str(whole[:5])[:400], "writes": made[-30:]})
+                        found.append({"kind": "wrong", "view": name, "way": kept.get(name), "sql": sql, "view_rows": str(mine[:5])[:400], "query_rows": str(whole[:5])[:400], "keyed": sorted(g.keyed), "writes": made[-30:]})
                 failing = pondra(A.port, "SELECT name, error FROM pondra.flows WHERE error IS NOT NULL")
                 found += [{"kind": "failing", "view": n, "way": kept.get(n), "error": str(e)[:300]} for n, e in failing]
                 if any(f["kind"] in ("wrong", "failing") for f in found):

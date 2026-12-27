@@ -4633,6 +4633,53 @@ pub(crate) struct Written {
     pub new: Vec<RecordBatch>,
 }
 
+impl Written {
+    /// What a row of the table is known by: its key, else its id. (SQL's names, as the rows have them)
+    fn by(&self) -> Vec<String> {
+        match self.meta.key.is_empty() {
+            true => vec![ROW_ID.to_string()],
+            false => self.meta.key.iter().map(|c| self.meta.name_of(c).to_string()).collect(),
+        }
+    }
+
+    /// `rows` by what they are known by alone, by name (a write's batches may differ in their other columns), marked as the table
+    /// holds them, so a jsonb key matches the table's rows by value.
+    fn named(&self, rows: &[RecordBatch]) -> Result<Vec<RecordBatch>> {
+        let by = self.by();
+        rows.iter().filter(|b| b.num_rows() > 0).map(|b| {
+            let at = by.iter().map(|c| b.schema().index_of(c)).collect::<std::result::Result<Vec<_>, _>>()?;
+            self.meta.typed_rows(b.project(&at)?)
+        }).collect()
+    }
+
+    /// The table as of commit `at`, named `__then`, with its system columns (the ids its old rows are matched by), and the
+    /// session that reads it.
+    async fn then(&self, lake: &Lake, at: u64, scope: &crate::rights::Scope) -> Result<(SessionContext, DataFrame)> {
+        let sys = session_for(lake, &format!("SELECT {ROW_ID} FROM {}", crate::write::sql_name(&self.table)), "", Some(at), scope).await?;
+        let then = sys.table(table_ref(&self.table)).await?.alias("__then")?;
+        Ok((sys, then))
+    }
+
+    /// The rows the write takes from its table as of commit `at` and those it gives it: an append table's as they came; a keyed
+    /// table's new ones are its upserts the table keeps, one a key and none of a key they delete, and its old ones the rows of those
+    /// keys they replace (`change::kept_and_replaced`: a row with an older `order_by` than its key's replaces nothing), found as a
+    /// load's are (`txn::replaced_by`: by the key, where a join would read the whole table).
+    pub(crate) async fn rows(&self, lake: &Lake, at: u64) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
+        let some = |b: &[RecordBatch]| b.iter().filter(|b| b.num_rows() > 0).cloned().collect::<Vec<_>>();
+        if self.meta.key.is_empty() {
+            return Ok((some(&self.old), some(&self.new)));
+        }
+        let keys = [self.named(&self.new)?, self.named(&self.old)?].concat();
+        let Some(keys) = crate::rules::concat_conformed(&keys)? else { return Ok((vec![], vec![])) };
+        let meta = self.meta.logical_ref();
+        let had = crate::rules::concat_conformed(&crate::txn::replaced_by(lake, &self.table, &meta, &keys, at).await?)?;
+        let columns = crate::change::with_ids(&crate::answer::schema(&self.meta.logical_columns())?);
+        let new = datafusion::arrow::compute::concat_batches(&columns, &self.new.iter().map(|b| crate::query::conform(b, &columns)).collect::<Result<Vec<_>>>()?)?;
+        let (kept, replaced) = crate::change::kept_and_replaced(&meta, &new, had.as_ref())?;
+        Ok((some(&Vec::from_iter(replaced)), some(&[kept])))
+    }
+}
+
 /// How a step of a change taken one table a step reads a table (F3, J8 piece 2): as it is after the change (`Now`), as
 /// its change (`Change`), or as it was before (`Done`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4731,47 +4778,15 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
     let mut after = vec![]; // (each written table: as it is after the write (`kept`), as it was (`was`, as of `at`); its old rows and new)
     for w in writes {
         let schema = columns(w)?;
-        // (the table as of `at`, with its system columns: the ids its old rows are matched by)
-        let sys = session_for(lake, &format!("SELECT {ROW_ID} FROM {}", crate::write::sql_name(&w.table)), "", Some(at), scope).await?;
-        let then = sys.table(table_ref(&w.table)).await?.alias("__then")?;
-        let on = |by: &[String], other: &str| -> Vec<Expr> { by.iter().map(|c| same(Expr::Column(Column::new(Some("__then"), c)), Expr::Column(Column::new(Some(other), c)))).collect() };
-        // (batches' columns `by`, by name: a write's batches may differ in their other columns; marked as the table holds them, so a
-        // jsonb key matches the table's rows by value)
-        let cols = |bs: &[RecordBatch], by: &[String]| -> Result<Vec<RecordBatch>> {
-            bs.iter().map(|b| w.meta.typed_rows(b.project(&by.iter().map(|c| b.schema().index_of(c)).collect::<std::result::Result<Vec<_>, _>>()?)?)).collect()
-        };
-        // (an append table's old rows are its write's, matched by id; a keyed table's write is its upserts, rows of its keys
-        // with `_deleted` set on a key it deleted: its old rows are its rows of those keys as of `at`, matched by key)
-        let (by, old, new) = match w.meta.key.is_empty() {
-            true => (vec![ROW_ID.to_string()], some(&w.old), some(&w.new)),
-            false => {
-                let by: Vec<String> = w.meta.key.iter().map(|c| w.meta.name_of(c).to_string()).collect(); // (SQL's names, as the rows have them)
-                let written = some(&w.new).into_iter().chain(some(&w.old)).collect::<Vec<_>>();
-                let old = match written.is_empty() {
-                    true => vec![],
-                    false => {
-                        let keys = sys.read_batches(cols(&written, &by)?)?.alias("__keys")?;
-                        frame_rows(&lake.node, then.clone().join_on(keys, JoinType::LeftSemi, on(&by, "__keys"))?).await?
-                    }
-                };
-                (by, some(&old), some(&w.new).iter().map(live).collect::<Result<Vec<_>>>()?)
-            }
-        };
+        let (sys, then) = w.then(lake, at, scope).await?;
+        let (old, new) = w.rows(lake, at).await?;
         let new_plan = match new.iter().map(|b| crate::query::conform(b, &schema)).collect::<Result<Vec<_>>>()? {
             n if n.is_empty() => None,
             n => Some(shaped(sys.read_batches(n)?.into_unoptimized_plan(), &schema)?),
         };
-        // (the rows it replaces or deletes: an append table's old rows, a keyed table's written keys)
-        let gone: Vec<RecordBatch> = match w.meta.key.is_empty() {
-            true => old.clone(),
-            false => some(&w.new).into_iter().chain(some(&w.old)).collect(),
-        };
-        let kept = match gone.is_empty() {
+        let kept = match old.is_empty() {
             true => then.clone(),
-            false => {
-                let ids = sys.read_batches(cols(&gone, &by)?)?.alias("__old")?;
-                without(then.clone(), ids, &by)?
-            }
+            false => without(then.clone(), sys.read_batches(w.named(&old)?)?.alias("__old")?, &w.by())?,
         };
         let was = shaped(then.into_unoptimized_plan(), &schema)?;
         let kept = union(shaped(kept.into_unoptimized_plan(), &schema)?, new_plan)?;
@@ -4866,15 +4881,6 @@ pub(crate) async fn after_writes(lake: &Lake, target: &str, v: &View, keys: &[St
         }
     };
     Ok((touched, rows))
-}
-
-/// A keyed table's upserts without the keys they delete (`_deleted` set: `change::upserts`).
-fn live(b: &RecordBatch) -> Result<RecordBatch> {
-    use datafusion::arrow::array::{Array, AsArray, BooleanArray};
-    let Ok(i) = b.schema().index_of("_deleted") else { return Ok(b.clone()) };
-    let gone = b.column(i).as_boolean();
-    let keep = BooleanArray::from((0..b.num_rows()).map(|r| Some(!(gone.is_valid(r) && gone.value(r)))).collect::<Vec<_>>());
-    Ok(datafusion::arrow::compute::filter_record_batch(b, &keep)?)
 }
 
 /// Does `plan` read table `table`: a scan of it, or a view of it the plan inlined (DataFusion names it as the table)?
