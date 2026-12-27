@@ -312,6 +312,7 @@ mod tests {
             ("SELECT regexp_extract_all('ABC', 'b', 0, 'ci')", "[B]"),
             ("SELECT regexp_extract_all('ABC', 'b', 0, 'ic')", "[]"),
             ("SELECT regexp_extract_all('xyz', '\\d')", "[]"),
+            ("SELECT regexp_extract_all('a1\na2', 'a.*')", "[a1, a2]"),
             ("SELECT regexp_extract_all('xyz', '\\d', 5)", "[]"),
             ("SELECT regexp_extract_all('a.c', '.', 0, 'l')", "[.]"),
             ("SELECT regexp_extract_all('héllo', '.')", "[h, é, l, l, o]"),

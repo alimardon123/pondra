@@ -999,10 +999,30 @@ mod tests {
         let same = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![Some(v); 4])) };
         let a = call("regexp_replace", vec![texts, same(" *"), same("-"), same("g")]).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((0..4).map(|i| json_at(&a, i)).collect::<Vec<_>>(), [Value::from("-a--b-"), Value::Null, Value::from("-"), Value::from("-日-本-")]);
+        // (the flags a column's own, held as a table holds a text: they are no number of where to start)
+        let flags = [Some("g"), Some("i"), None, Some("")];
+        let views: ArrayRef = Arc::new(datafusion::arrow::array::StringViewArray::from(flags.to_vec()));
+        let large: ArrayRef = Arc::new(datafusion::arrow::array::LargeStringArray::from(flags.to_vec()));
+        for f in [views, large] {
+            let a = call("regexp_replace", vec![same("abab"), same("a"), same("x"), f]).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!((0..4).map(|i| json_at(&a, i)).collect::<Vec<_>>(), [Value::from("xbxb"), Value::from("xbab"), Value::Null, Value::from("xbab")]);
+        }
         let empty: ArrayRef = Arc::new(StringArray::from(Vec::<Option<&str>>::new()));
         for name in ["regexp_like", "regexp_match", "pondra_regexp_matches", "regexp_count", "regexp_instr", "regexp_substr", "regexp_replace", "regexp_split_to_array"] {
             let out = call(name, vec![empty.clone(), empty.clone(), empty.clone()]).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(out.len(), 0, "{name}");
+        }
+    }
+
+    /// DuckDB's options in Postgres's letters: `.` stops at a line's end unless the last word on it is `s`.
+    #[test]
+    fn duckdb_s_options_are_postgres_s_flags() {
+        for (options, flags) in [("", "p"), ("i", "pi"), ("s", "ps"), ("sm", "psp"), ("cl", "pcq")] {
+            assert_eq!(duck_flags(options).unwrap(), flags);
+        }
+        assert!(duck_flags("g").is_err() && duck_flags("e").is_err());
+        for (options, whole) in [("", false), ("s", true), ("sn", false)] {
+            assert_eq!(regex("^a.b$", &duck_flags(options).unwrap()).unwrap().is_match("a\nb"), whole, "{options}");
         }
     }
 
