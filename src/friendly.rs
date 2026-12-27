@@ -6762,6 +6762,23 @@ mod tests {
         assert_eq!(text("SELECT a, :p FROM t").unwrap(), "SELECT a, :p FROM t");
     }
 
+    /// DuckDB's units in the plural and a number in brackets; Postgres's digits of a second before the text.
+    #[test]
+    fn an_intervals_unit_brackets_and_digits() {
+        for (sql, read) in [
+            ("SELECT d + INTERVAL 2 QUARTERS FROM t", "SELECT d + INTERVAL 2 QUARTER FROM t"),
+            ("SELECT INTERVAL '2' DECADES AS d", "SELECT INTERVAL '2' DECADE AS d"),
+            ("SELECT INTERVAL (t.n + 1) centuries, INTERVAL -f(n) MILLENNIA", "SELECT INTERVAL (t.n + 1) CENTURY, INTERVAL -f(n) MILLENNIUM"),
+            ("SELECT INTERVAL (3) DAY", "SELECT INTERVAL  3  DAY"),
+            ("SELECT INTERVAL (2) '1.234'", "SELECT INTERVAL   '1.234' SECOND(2)"),
+            ("SELECT x::interval AS quarters", "SELECT x::interval AS quarters"),
+            ("SELECT CAST(x AS interval(3)) FROM t", "SELECT CAST(x AS interval(3)) FROM t"),
+            ("SELECT interval, quarters FROM t", "SELECT interval, quarters FROM t"),
+        ] {
+            assert_eq!(text(sql).unwrap(), read);
+        }
+    }
+
     /// DuckDB's digit groups and GLOB's pattern as a regex (TABLESAMPLE n% is the hook `friendly.spelled`'s: `built_tests::dialect`).
     #[test]
     fn digit_groups_and_glob() {

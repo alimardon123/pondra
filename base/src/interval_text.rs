@@ -699,6 +699,9 @@ mod tests {
             ("3 04:05", "minute", false, None, "3 days 04:05:00"),
             ("04:05", "second", true, None, "00:04:05"),
             ("04:05", "second", false, None, "04:05:00"),
+            ("4:05.5", "second", true, None, "00:04:05.5"),
+            ("1 day 4:05.25", "second", false, None, "1 day 00:04:05.25"),
+            ("59:20", "second", true, None, "00:59:20"),
             ("3 4", "hour", false, None, "3 days 04:00:00"),
             ("1.23456", "second", false, Some(2), "00:00:01.23"),
             ("-1.235", "second", false, Some(2), "-00:00:01.24"),
@@ -713,6 +716,7 @@ mod tests {
         assert_eq!(counted("3 4", "day", false, None).unwrap_err(), "invalid input syntax for type interval: \"3 4\"");
         assert_eq!(code(&counted("99999999999", "year", false, None).unwrap_err()), "22015");
         assert!(counted("1 day", "week", false, None).is_err());
+        assert_eq!(code(&counted("60:20", "second", true, None).unwrap_err()), "22015"); // (a MINUTE TO SECOND's minutes)
     }
 
     /// Postgres 16's text of each (checked 12-06), and nanoseconds past its microseconds.
