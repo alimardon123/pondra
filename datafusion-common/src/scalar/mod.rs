@@ -70,12 +70,12 @@ use arrow::array::{
     GenericListViewArray, Int8Array, Int16Array, Int32Array, Int64Array,
     IntervalDayTimeArray, IntervalMonthDayNanoArray, IntervalYearMonthArray,
     LargeBinaryArray, LargeListArray, LargeListViewArray, LargeStringArray, ListArray,
-    ListViewArray, MapArray, MutableArrayData, PrimitiveArray, RunArray, Scalar,
-    StringArray, StringViewArray, StringViewBuilder, StructArray, Time32MillisecondArray,
-    Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array, UnionArray,
-    downcast_run_array, new_empty_array, new_null_array,
+    ListViewArray, MAX_INLINE_VIEW_LEN, MapArray, MutableArrayData, PrimitiveArray,
+    RunArray, Scalar, StringArray, StringViewArray, StringViewBuilder, StructArray,
+    Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+    Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array, UnionArray, downcast_run_array, new_empty_array, new_null_array,
 };
 use arrow::buffer::{BooleanBuffer, ScalarBuffer};
 use arrow::compute::kernels::cast::{CastOptions, cast_with_options};
@@ -2936,10 +2936,16 @@ impl ScalarValue {
             DataType::UInt16 => build_array_primitive!(UInt16Array, UInt16),
             DataType::UInt32 => build_array_primitive!(UInt32Array, UInt32),
             DataType::UInt64 => build_array_primitive!(UInt64Array, UInt64),
-            DataType::Utf8View => build_array_string!(StringViewArray, Utf8View),
+            DataType::Utf8View => ScalarValue::with_few_buffers(build_array_string!(
+                StringViewArray,
+                Utf8View
+            )),
             DataType::Utf8 => build_array_string!(StringArray, Utf8),
             DataType::LargeUtf8 => build_array_string!(LargeStringArray, LargeUtf8),
-            DataType::BinaryView => build_array_string!(BinaryViewArray, BinaryView),
+            DataType::BinaryView => ScalarValue::with_few_buffers(build_array_string!(
+                BinaryViewArray,
+                BinaryView
+            )),
             DataType::Binary => build_array_string!(BinaryArray, Binary),
             DataType::LargeBinary => build_array_string!(LargeBinaryArray, LargeBinary),
             DataType::Date32 => build_array_primitive!(Date32Array, Date32),
@@ -3023,7 +3029,7 @@ impl ScalarValue {
                     }
                 }
                 let arrays = arrays.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
-                arrow::compute::concat(arrays.as_slice())?
+                ScalarValue::with_few_buffers(arrow::compute::concat(arrays.as_slice())?)
             }
             DataType::List(_)
             | DataType::LargeList(_)
@@ -3034,7 +3040,7 @@ impl ScalarValue {
             | DataType::Union(_, _) => {
                 let arrays = scalars.map(|s| s.to_array()).collect::<Result<Vec<_>>>()?;
                 let arrays = arrays.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
-                arrow::compute::concat(arrays.as_slice())?
+                ScalarValue::with_few_buffers(arrow::compute::concat(arrays.as_slice())?)
             }
             DataType::Dictionary(key_type, value_type) => {
                 // create the values array
@@ -5097,6 +5103,41 @@ impl ScalarValue {
         }
     }
 
+    /// `array`, put together of many scalars, with its texts in few buffers and in little more room than they need. A
+    /// list or a struct of texts may bring a buffer of its own, so that the array would hold as many as it has rows:
+    /// each slice of it holds them all, and a grouping that takes a slice for each group would take time by the square
+    /// of the groups.
+    fn with_few_buffers(array: ArrayRef) -> ArrayRef {
+        /// (the views' buffers, their bytes, the room these take, the bytes the views name), of all texts in `data`
+        fn texts(data: &ArrayData) -> [usize; 4] {
+            if !matches!(data.data_type(), DataType::Utf8View | DataType::BinaryView) {
+                let children = data.child_data().iter().map(texts);
+                return children
+                    .fold([0; 4], |a, b| std::array::from_fn(|i| a[i] + b[i]));
+            }
+            let (views, buffers) =
+                data.buffers().split_first().expect("views come first");
+            let views = &views.typed_data::<u128>()[data.offset()..][..data.len()];
+            let named = views
+                .iter()
+                .map(|v| *v as u32)
+                .filter(|len| *len > MAX_INLINE_VIEW_LEN);
+            [
+                buffers.len(),
+                buffers.iter().map(|b| b.len()).sum(),
+                buffers.iter().map(|b| b.capacity()).sum(),
+                named.map(|len| len as usize).sum(),
+            ]
+        }
+        const FEW: usize = 16;
+        let [buffers, held, room, named] = texts(&array.to_data());
+        // (texts that many rows share stay shared: copied out they would take more than they are held in)
+        if named <= held && (buffers > FEW || room > 2 * named) {
+            return ScalarValue::compact_view_buffers(array);
+        }
+        array
+    }
+
     /// Returns the minimum value for the given numeric `DataType`.
     ///
     /// This function returns the smallest representable value for numeric
@@ -6600,6 +6641,71 @@ mod tests {
             Some(vec![Some(4), Some(5)]),
         ]);
         assert_eq!(large_list_view_array, &expected);
+    }
+
+    /// Lists and structs of texts, each with a buffer of its own, become an array that holds few; rows that share their
+    /// texts still share them.
+    #[test]
+    fn iter_to_array_few_buffers() {
+        let text = |i: usize| format!("a text that is not inline {i}");
+        let list = |values: ArrayRef| {
+            ScalarValue::List(Arc::new(
+                SingleRowListArrayBuilder::new(values).build_list_array(),
+            ))
+        };
+        let views =
+            |array: &ArrayRef| array.as_list::<i32>().values().as_string_view().clone();
+
+        let own = (0..200)
+            .map(|i| list(Arc::new(StringViewArray::from(vec![text(i), text(i + 1)]))));
+        let array = ScalarValue::iter_to_array(own).unwrap();
+        assert_eq!(views(&array).data_buffers().len(), 1);
+        for i in 0..200 {
+            let row = array.as_list::<i32>().value(i);
+            assert_eq!(
+                row.as_string_view(),
+                &StringViewArray::from(vec![text(i), text(i + 1)])
+            );
+        }
+
+        // a running list: 200 rows of up to 200 texts, all in the one buffer they came in
+        let all: ArrayRef =
+            Arc::new(StringViewArray::from_iter_values((0..200).map(text)));
+        let running = (0..200).map(|i| list(all.slice(0, i + 1)));
+        let array = ScalarValue::iter_to_array(running).unwrap();
+        let held = views(&array);
+        assert_eq!((held.len(), held.data_buffers().len()), (200 * 201 / 2, 1));
+        assert_eq!(
+            held.data_buffers()[0].as_ptr(),
+            all.as_string_view().data_buffers()[0].as_ptr()
+        );
+
+        // one text to a struct, and short ones need no buffer
+        let field = Arc::new(Field::new("t", DataType::Utf8View, true));
+        let one = |t: String| {
+            let t: ArrayRef = Arc::new(StringViewArray::from(vec![t]));
+            ScalarValue::Struct(Arc::new(StructArray::from(vec![(
+                Arc::clone(&field),
+                t,
+            )])))
+        };
+        let array = ScalarValue::iter_to_array((0..200).map(|i| one(text(i)))).unwrap();
+        let column = array.as_struct().column(0).as_string_view().clone();
+        assert_eq!(
+            (column.data_buffers().len(), column.value(150)),
+            (1, text(150).as_str())
+        );
+        let array =
+            ScalarValue::iter_to_array((0..200).map(|i| one(i.to_string()))).unwrap();
+        assert_eq!(
+            array
+                .as_struct()
+                .column(0)
+                .as_string_view()
+                .data_buffers()
+                .len(),
+            0
+        );
     }
 
     #[test]
