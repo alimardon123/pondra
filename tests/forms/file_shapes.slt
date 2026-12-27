@@ -272,3 +272,14 @@ put unsaid.json
 # (a number is no moment: it was 28 minutes past midnight in 1970)
 statement error 22007
 SELECT at FROM read_json('unsaid.json', columns => {'at': 'TIMESTAMP'})
+
+put within.json
+{"id": 1, "s": {"at": "2024-03-01 00:00:00+02", "b": "abc", "n": 1.255, "ok": "yes"}, "l": ["2 Jan 2024", null]}
+{"id": 2, "s": {"n": "2.5"}, "l": []}
+
+# (and inside an object or a list)
+query ITT
+SELECT id, s::TEXT, l::TEXT FROM read_json('within.json', columns => {'id': 'INT', 's': 'STRUCT("at" TIMESTAMP, b BYTEA, n DECIMAL(10,2), ok BOOLEAN)', 'l': 'DATE[]'}) ORDER BY id
+----
+1 {'at': '2024-03-01 00:00:00', 'b': '\\x616263', 'n': 1.26, 'ok': true} [2024-01-02, NULL]
+2 {'at': NULL, 'b': NULL, 'n': 2.50, 'ok': NULL} []

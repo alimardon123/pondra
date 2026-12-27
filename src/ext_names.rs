@@ -1076,19 +1076,20 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
     // (`columns` declares them all, `types` those it names, `"at" TIMESTAMP`, COPY INTO's among them)
     let said = Said::of(&spec.options);
     let guessed = |f: &Field| said.guessed(f.name());
-    // (a type said that is no number is read as the text the file writes, and cast as SQL casts it; a CSV's list too)
-    let written = |f: &Field| match spec.format.as_str() {
-        "csv" => !guessed(f) && (f.data_type().is_nested() || crate::leaves::worded(f.data_type())),
-        "json" => !guessed(f) && crate::leaves::worded(f.data_type()),
-        _ => false,
+    // (a type said that is no number is read as the text the file writes, and cast as SQL casts it: a CSV's list too, and each value
+    // inside a JSON list or object)
+    let written = |f: &Field| match (spec.format.as_str(), f.data_type()) {
+        _ if guessed(f) => None,
+        ("csv", t) if t.is_nested() || crate::leaves::worded(t) => Some(DataType::Utf8),
+        ("json", t) => crate::leaves::in_texts(t),
+        _ => None,
     };
-    let read_as = |f: &Field| match (spec.format.as_str(), f.data_type()) {
-        _ if written(f) => DataType::Utf8,
+    let read_as = |f: &Field| written(f).unwrap_or_else(|| match (spec.format.as_str(), f.data_type()) {
         ("csv", DataType::Date32) if guessed(f) => DataType::Date64, // (a DATE that the sample guessed is read with its time, which `Days` refuses: Arrow's reader drops it without a word)
         ("csv" | "json", t) if t.is_decimal() => DataType::Utf8, // (its number's text, for `file_numbers::Number`)
         ("json", t) if t.is_integer() && !guessed(f) => DataType::Utf8, // (1.9 is 2, as a cast rounds it: Arrow's reader refuses it)
         (_, t) => t.clone(),
-    };
+    });
     if in_files.fields().iter().any(|f| read_as(f) != *f.data_type()) {
         in_files = Arc::new(Schema::new(in_files.fields().iter().map(|f| f.as_ref().clone().with_data_type(read_as(f))).collect::<Vec<_>>()));
     }
@@ -1143,7 +1144,7 @@ pub async fn read_files(ctx: &SessionContext, files: &[(&str, &str, &[String])],
             let value = match (there, union) {
                 (true, _) if spec.format == "csv" && read == Some(&DataType::Date64) => ScalarUDF::from(Days::of(f.name())).call(vec![ident(f.name())]),
                 (true, _) if read == Some(&DataType::Utf8) && (f.data_type().is_decimal() || f.data_type().is_integer()) => ScalarUDF::from(crate::file_numbers::Number::of(f.name(), f.data_type())).call(vec![ident(f.name())]),
-                (true, _) if read.is_some() && written(f) => crate::leaves::of_text(ident(f.name()), f.data_type())?,
+                (true, _) if read.is_some() && written(f).is_some() => crate::leaves::of_text(ident(f.name()), f.data_type())?,
                 (true, _) => ident(f.name()),
                 (false, true) => lit(datafusion::common::ScalarValue::Null),
                 (false, false) => return Err(crate::codes::coded("42703", format!("{file} has no column {}, which the files beside it have: union_by_name => true gives NULL there", f.name()))),
