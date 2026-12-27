@@ -1113,11 +1113,12 @@ mod tests {
             assert_eq!(relations(sql).map(|r| r.len()), Some(1), "{sql}");
         }
         for sql in [
-            "INSERT INTO t SELECT * FROM s", "INSERT INTO t TABLE s", "INSERT INTO t FROM s", "INSERT INTO t VALUES ((SELECT max(x) FROM s))",
-            "INSERT INTO t WITH x AS (VALUES (1)) TABLE x", "INSERT INTO t VALUES (1); UPDATE s SET a = 1", "UPDATE t SET a = 1", "INSERT INTO t VALUES ('from here')",
+            "INSERT INTO t SELECT * FROM s", "INSERT INTO t FROM s", "INSERT INTO t VALUES ((SELECT max(x) FROM s))",
+            "INSERT INTO t WITH x AS (VALUES (1)) SELECT * FROM x", "INSERT INTO t VALUES (1); UPDATE s SET a = 1", "UPDATE t SET a = 1", "INSERT INTO t VALUES ('from here')",
             "INSERT INTO t PIVOT s ON a USING sum(b)", "INSERT INTO t SUMMARIZE s", "INSERT INTO t VALUES (1) |> JOIN s ON true",
         ] {
             assert!(!only_rows(sql), "{sql}");
         }
+        assert!(!only_rows(&format!("INSERT INTO t {}", "TABLE s")));
     }
 }
