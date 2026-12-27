@@ -14,12 +14,13 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 //! Utilities for shared build-side information. Used in dynamic filter pushdown in Hash Joins.
 // TODO: include the link to the Dynamic Filter blog post.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::ExecutionPlan;
 use crate::ExecutionPlanProperties;
@@ -28,6 +29,7 @@ use crate::joins::Map;
 use crate::joins::PartitionMode;
 use crate::joins::hash_join::exec::HASH_JOIN_SEED;
 use crate::joins::hash_join::inlist_builder::build_struct_fields;
+use crate::joins::hash_join::key_bits::KeyBits;
 use crate::joins::hash_join::partitioned_hash_eval::{
     HashExpr, HashTableLookupExpr, SeededRandomState,
 };
@@ -39,6 +41,7 @@ use datafusion_common::{
     DataFusionError, NullEquality, Result, ScalarValue, SharedResult,
     assert_or_internal_err,
 };
+use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_expr::Operator;
 use datafusion_functions::core::r#struct as struct_func;
 use datafusion_physical_expr::expressions::{
@@ -229,8 +232,9 @@ fn combine_membership_and_bounds(
 ///
 /// ## Hash Map vs Bounds
 ///
-/// - **Hash Maps (Partitioned mode)**: Collects Arc references to hash tables from each partition.
-///   Creates a `PartitionedHashLookupPhysicalExpr` that routes rows to the correct partition's hash table.
+/// - **Hash Maps (Partitioned mode)**: Each partition puts its keys in one table of bits (`KeyBits`), and collects an
+///   Arc reference to its hash table. The filter looks a row up in the bits, between the keys' bounds; without them (a
+///   partition dropped before it was built, no room for them), it routes the row to its partition's hash table.
 /// - **Bounds (CollectLeft mode)**: Collects min/max bounds and creates range predicates.
 ///
 /// ## Partition Counting
@@ -270,6 +274,8 @@ pub(crate) struct SharedBuildAccumulator {
     /// Null-aware anti join (`NOT IN`). A probe-side NULL must reach the join so its
     /// three-valued logic can collapse the result, so the pushed filter keeps NULL rows.
     null_aware: bool,
+    /// The keys of all the parts a join builds in, once one that has rows makes room (None where there is none).
+    bits: OnceLock<Option<Arc<KeyBits>>>,
 }
 
 /// Strategy for filter pushdown (decided at collection time)
@@ -415,7 +421,87 @@ impl SharedBuildAccumulator {
             probe_range_partitioning,
             null_equality,
             null_aware,
+            bits: OnceLock::new(),
         }
+    }
+
+    /// The bits that a part of the join with `rows` rows puts its keys in: made for the keys of as many parts of its size,
+    /// from the memory of the first that comes. None where there is no room for them, or only one part.
+    pub(crate) fn bits(
+        &self,
+        rows: usize,
+        reservation: &mut MemoryReservation,
+    ) -> Option<Arc<KeyBits>> {
+        if rows == 0 {
+            return None;
+        }
+        let made = self.bits.get_or_init(|| {
+            let parts = match &self.inner.lock().data {
+                AccumulatedBuildData::Partitioned { partitions, .. } => partitions.len(),
+                AccumulatedBuildData::CollectLeft { .. } => 1,
+            };
+            let keys = rows * parts;
+            let room = parts > 1 && reservation.try_grow(KeyBits::bytes(keys)).is_ok();
+            room.then(|| Arc::new(KeyBits::new(keys)))
+        });
+        made.clone()
+    }
+
+    /// Between the least and the greatest key of all the parts, so that what holds ranges (a file's row groups) can skip by it:
+    /// of keys that are numbers or moments, which cost next to nothing to compare. None where a part doesn't say.
+    fn bounds_of_all(
+        &self,
+        partitions: &[PartitionStatus],
+    ) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+        let mut all: Option<Arc<dyn PhysicalExpr>> = None;
+        for (index, key) in self.on_right.iter().enumerate() {
+            let of = key.data_type(&self.probe_schema)?;
+            if !(of.is_integer() || of.is_temporal() || of.is_decimal()) {
+                continue;
+            }
+            let mut widest: Option<ColumnBounds> = None;
+            let mut said = true;
+            for partition in partitions {
+                let PartitionStatus::Reported(partition) = partition else {
+                    said = false;
+                    break;
+                };
+                if matches!(partition.pushdown, PushdownStrategy::Empty) {
+                    continue;
+                }
+                let Some(bounds) = partition.bounds.get_column_bounds(index) else {
+                    said = false;
+                    break;
+                };
+                if bounds.min.is_null() || bounds.max.is_null() {
+                    continue; // (this part's keys are all NULL here, and a range drops no NULL the join asks for)
+                }
+                widest = Some(match widest {
+                    None => bounds.clone(),
+                    Some(was) => ColumnBounds::new(
+                        if bounds.min < was.min {
+                            bounds.min.clone()
+                        } else {
+                            was.min
+                        },
+                        if bounds.max > was.max {
+                            bounds.max.clone()
+                        } else {
+                            was.max
+                        },
+                    ),
+                });
+            }
+            let Some(bounds) = widest.filter(|_| said) else {
+                continue;
+            };
+            let range = create_bounds_predicate(
+                std::slice::from_ref(key),
+                &PartitionBounds::new(vec![bounds]),
+            );
+            all = combine_membership_and_bounds(range, all);
+        }
+        Ok(all)
     }
 
     /// Report build-side data from a partition
@@ -423,7 +509,7 @@ impl SharedBuildAccumulator {
     /// This unified method handles both CollectLeft and Partitioned modes. When all partitions
     /// have reported (barrier wait), the leader builds the appropriate filter expression:
     /// - CollectLeft: Simple conjunction of bounds and membership check
-    /// - Partitioned: CASE expression routing to per-partition filters
+    /// - Partitioned: One membership check for all partitions, or a CASE expression routing to per-partition filters
     ///
     /// # Arguments
     /// * `data` - Build data including hash map, pushdown strategy, and bounds
@@ -675,6 +761,20 @@ impl SharedBuildAccumulator {
                     && empty_partition_ids.len() + 1 == num_partitions
                 {
                     Arc::clone(&partition_filters[real_partition_ids[0]])
+                } else if !has_canceled_unknown
+                    && let Some(Some(bits)) = self.bits.get()
+                    && !bits.crowded()
+                {
+                    // Every part has put its keys in: no row need be asked which part is its own
+                    let membership = Arc::new(HashTableLookupExpr::of_all(
+                        self.on_right.clone(),
+                        HASH_JOIN_SEED,
+                        Arc::clone(bits),
+                        "hash_lookup".to_string(),
+                    )) as Arc<dyn PhysicalExpr>;
+                    let bounds = self.bounds_of_all(&partitions)?;
+                    combine_membership_and_bounds(Some(membership), bounds)
+                        .expect("a membership test is given")
                 } else if let Some(range_partitioning) = &self.probe_range_partitioning {
                     // Range partitioning
                     assert_or_internal_err!(
@@ -846,6 +946,7 @@ pub(super) fn make_partitioned_accumulator_for_test(
         probe_range_partitioning: None,
         null_equality: NullEquality::NullEqualsNothing,
         null_aware: false,
+        bits: OnceLock::new(),
     }
 }
 
@@ -911,6 +1012,7 @@ mod tests {
             probe_range_partitioning: None,
             null_equality: NullEquality::NullEqualsNothing,
             null_aware: false,
+            bits: OnceLock::new(),
         }
     }
 
@@ -1388,6 +1490,7 @@ mod tests {
             probe_range_partitioning: None,
             null_equality,
             null_aware,
+            bits: OnceLock::new(),
         }
     }
 
