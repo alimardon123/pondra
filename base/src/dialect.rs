@@ -365,7 +365,13 @@ impl Dialect for Fallback {
 
     fn parse_infix(&self, parser: &mut Parser, expr: &Expr, _precedence: u8) -> Option<Result<Expr, ParserError>> {
         for (name, h) in &self.hooks {
-            let Hook::Infix { read, .. } = h.hook else { continue };
+            let Hook::Infix { next, read, .. } = h.hook else { continue };
+            if next(parser).is_none() {
+                continue;
+            }
+            if let Err(e) = crate::balanced::copied(expr) {
+                return Some(Err(e)); // (each `^` of a chain copies the ones before it)
+            }
             if let Some(read) = read(parser, expr) {
                 self.used.borrow_mut().push(name);
                 return Some(read);

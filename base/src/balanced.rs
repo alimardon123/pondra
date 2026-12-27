@@ -33,14 +33,38 @@ pub(crate) fn rechain<V: ast::VisitMut>(tree: &mut V) { let _ = crate::walk::vis
 
 /// A tree as the front holds it (above); an error for one too deep to run.
 pub fn settle<V: ast::VisitMut>(tree: &mut V) -> Result<(), ParserError> {
-    let mut settle = Settle::to(if crate::machine::process().one_loop() { DEEPEST_ON_A_LOOP } else { DEEPEST });
+    let mut settle = Settle::to(deepest());
     let _ = crate::walk::visit_mut(tree, &mut settle);
-    match settle.too_deep {
-        None => Ok(()),
-        Some((what, most)) => {
-            let write = if what == CALLS { "name the inner ones in a WITH" } else { "write a long list as IN (…) or VALUES" };
-            Err(ParserError::ParserError(format!("{REFUSED}: a statement nests more than {most} {what} deep; {write}")))
+    settle.too_deep.map_or(Ok(()), |(what, most)| Err(refusal(what, most)))
+}
+
+fn deepest() -> (usize, usize) { if crate::machine::process().one_loop() { DEEPEST_ON_A_LOOP } else { DEEPEST } }
+
+fn refusal(what: &str, most: usize) -> ParserError {
+    let write = if what == CALLS { "name the inner ones in a WITH" } else { "write a long list as IN (…) or VALUES" };
+    ParserError::ParserError(format!("{REFUSED}: a statement nests more than {most} {what} deep; {write}"))
+}
+
+/// An error for a left side too deep to be copied, which is what a hook of the parser does with it at each `^` or `#`
+/// (`dialect::Fallback`), before `settle` has the whole.
+pub(crate) fn copied(left: &Expr) -> Result<(), ParserError> {
+    struct Deep(usize, usize);
+    fn level(e: &Expr) -> usize { if matches!(e, Expr::Function(_)) { CALL } else { 1 } }
+    impl ast::Visitor for Deep {
+        type Break = ();
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            self.0 += level(e);
+            if self.0 > self.1 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
         }
+        fn post_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            self.0 -= level(e);
+            ControlFlow::Continue(())
+        }
+    }
+    let most = deepest().0;
+    match crate::walk::visit(left, &mut Deep(0, most)).is_break() {
+        true => Err(refusal(CALLS, most / CALL)),
+        false => Ok(()),
     }
 }
 

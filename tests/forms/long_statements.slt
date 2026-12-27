@@ -81,6 +81,13 @@ EXECUTE IMMEDIATE (SELECT 'SELECT ' || repeat('(', 400) || '1' || repeat(')', 40
 statement error 54001 nests more than
 EXECUTE IMMEDIATE (SELECT 'SELECT 2' || repeat(' ^ 1', 1500))
 
+# (each `^` and `#` copies what stands before it as it is read)
+statement error 54001 nests more than
+EXECUTE IMMEDIATE (SELECT 'SELECT 2' || repeat(' ** 1', 3000))
+
+statement error 54001 nests more than
+EXECUTE IMMEDIATE (SELECT 'SELECT 2' || repeat(' # 1', 12000))
+
 statement error 54001 nests more than
 EXECUTE IMMEDIATE (SELECT 'SELECT ''{}''::JSONB' || repeat(' -> ''a''', 1500))
 
