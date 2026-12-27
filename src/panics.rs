@@ -102,7 +102,7 @@ async fn worked<T: Send + 'static>(busy: crate::node_state::Busy, depth: usize, 
         }
     }
     let id = NEXT.fetch_add(1, Relaxed);
-    let stoppable = stoppable && crate::oom::line().is_some(); // (nothing could stop it otherwise)
+    let stoppable = stoppable && crate::oom::stops(); // (nothing could stop it otherwise)
     let f = REQUEST.scope(id, f); // (a first try in it finds its entry: `first_try`)
     // A request the node may stop is charged the memory its polls allocate (`oom::charge`): the watch stops the one that grew it.
     let used = stoppable.then(|| std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)));
