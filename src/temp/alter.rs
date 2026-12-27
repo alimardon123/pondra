@@ -74,7 +74,7 @@ async fn one(app: &App, s: &str, d: &Ddl, scope: &crate::rights::Scope) -> Resul
             let name = name.as_ref().map(|n| bare(n).to_string());
             let c = Indexed::Create { name, table: crate::text::join(TEMP, table), keys: keys.clone(), using: using.clone(), include: include.clone(), predicate: predicate.clone(), with: options.clone(), if_not_exists: *if_not_exists };
             // (kept so that its name is taken and a DROP INDEX finds it: a table in memory is read whole either way)
-            Ok(match crate::index::made(&app.lake, &meta, c, &held, &Default::default()).await? {
+            Ok(match crate::index::made(&app.lake, &meta, c, &crate::index::Names { held, freed: Default::default() }).await? {
                 Ok((name, index)) => {
                     let name = bare(&name).to_string();
                     changed_in(s, table, |t| t.indexes.push((name.clone(), index)))?;
