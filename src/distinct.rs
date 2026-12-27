@@ -516,10 +516,10 @@ mod tests {
     async fn a_groups_values_are_counted_once_for_every_type() -> anyhow::Result<()> {
         let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(4).with_batch_size(512), Arc::new(RuntimeEnv::default()));
         ctx.sql(
-            "CREATE TABLE t AS SELECT v % 700 AS k, v % 3 AS g, CASE WHEN v % 11 > 0 THEN 'text ' || v * 31 % 1900 END AS short, \
-             'a text of more than twelve bytes ' || v * 17 % 1300 AS long, DATE '2020-01-01' + CAST(v * 13 % 900 AS INT) AS day, \
+            "CREATE TABLE t AS SELECT v % 700 AS k, v % 3 AS g, CASE WHEN v % 11 > 0 THEN 'text ' || (v * 31 % 1900) END AS short, \
+             'a text of more than twelve bytes ' || (v * 17 % 1300) AS long, DATE '2020-01-01' + CAST(v * 13 % 900 AS INT) AS day, \
              CAST(v * 7 % 1100 AS DOUBLE) / 4 AS f, CAST(v * 19 % 800 AS DECIMAL(12, 2)) AS money, CAST(v * 23 % 600 AS TIMESTAMP) AS at, \
-             CAST('b' || v * 29 % 750 AS BYTEA) AS bytes FROM generate_series(0, 11999) s(v)",
+             CAST('b' || (v * 29 % 750) AS BYTEA) AS bytes FROM generate_series(0, 11999) s(v)",
         )
         .await?
         .collect()
@@ -558,7 +558,7 @@ mod tests {
             .with_disk_manager_builder(DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled))
             .build_arc()?;
         let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(2), rt);
-        let sql = "SELECT sum(a), sum(b) FROM (SELECT v % 20000 AS k, count(DISTINCT 'x' || v % 7) AS a, count(DISTINCT DATE '2020-01-01' + CAST(v % 5 AS INT)) AS b \
+        let sql = "SELECT sum(a), sum(b) FROM (SELECT v % 20000 AS k, count(DISTINCT 'x' || (v % 7)) AS a, count(DISTINCT DATE '2020-01-01' + CAST(v % 5 AS INT)) AS b \
                    FROM generate_series(0, 99999) s(v) GROUP BY 1)";
         assert_eq!(cells(&ctx, sql).await?, vec!["100000", "20000"]);
         Ok(())
