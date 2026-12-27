@@ -322,16 +322,16 @@ fn indexes<'a>(lake: &'a Lake, scope: &'a Scope, form: Form) -> BoxFuture<'a, Re
         let here = crate::naming::lake_name(lake);
         let mut all = vec![];
         for (name, l) in lakes_for(lake, scope, form).await {
-            for (k, i) in l.cat.scan::<crate::index::Index>("ix/", "ix0").await? {
+            for (k, i) in crate::index::every(&l).await? {
                 let (schema, table) = crate::text::split(&i.table);
                 let Some(seen) = crate::ddl::seen(scope, (name != here).then_some(name.as_str()), schema, table) else { continue };
-                let meta = l.cat.meta(&table_key(&i.table)).await?;
+                let meta = crate::write::entry_as_read(&l, None, &i.table).await?;
                 if seen.shown.is_some_and(|these| i.names_hidden(meta.as_deref(), |c| !these.contains(c))) {
                     continue;
                 }
                 let lake_part = if name == here { String::new() } else { format!("{}.", ident(&name)) };
-                let def = crate::index::create_sql(&ident(crate::text::split(&k[3..]).1), &format!("{lake_part}{}", name_sql(&i.table)), &i, meta.as_deref());
-                all.push(Object::new("index", &name, &k[3..], Some(def)));
+                let def = crate::index::create_sql(&ident(crate::text::split(&k).1), &format!("{lake_part}{}", name_sql(&i.table)), &i, meta.as_deref());
+                all.push(Object::new("index", &name, &k, Some(def)));
             }
         }
         Ok(all)

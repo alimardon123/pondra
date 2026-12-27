@@ -1,6 +1,6 @@
 ---
 title: C library
-description: Run Pondra inside a program in C, or in any language that can call C, with nine functions.
+description: Run Pondra inside a program in C, or in any language that can call C, with ten functions.
 ---
 
 import { FileTree } from '@astrojs/starlight/components';
@@ -110,6 +110,7 @@ typedef struct {
   size_t len;
 } PondraPiece;
 
+void pondra_environment(void);
 uint64_t pondra_open(const char *options_json);
 PondraAnswer *pondra_request(uint64_t node, const char *method, const char *path,
                              const char *headers_json, const uint8_t *body, size_t len);
@@ -221,6 +222,7 @@ There are two kinds of failure, and each has its own place:
 
 | Function | What it does |
 |---|---|
+| `pondra_environment()` | Reads the program's environment variables again. |
 | `pondra_open(options)` | Opens a lake, and gives its number, or 0. |
 | `pondra_request(node, method, path, headers, body, len)` | Sends a request, and gives its answer, or `NULL`. |
 | `pondra_request_rows(…, tables, n)` | The same, with `n` Arrow streams the request reads as tables. |
@@ -235,6 +237,8 @@ There are two kinds of failure, and each has its own place:
 
 - Any thread may send requests at the same time. One answer belongs to one thread at a time.
 - A lake that is closed, or a number that was never one, is refused with a message, and the program goes on.
+- The first `pondra_open` reads the program's environment variables, once. After a change of them, call
+  `pondra_environment` while no other thread changes them.
 - The library stays loaded until the program ends. It handles no signals, and reads nothing from the keyboard.
 - Every text you give is UTF-8 and ends with a zero byte. The body has its length beside it, so it can hold any bytes.
 

@@ -546,8 +546,7 @@ fn home() -> Result<PathBuf> {
     if let Some(h) = crate::env::os("PONDRA_HOME") {
         return Ok(PathBuf::from(h));
     }
-    let h = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).context("no home folder: set PONDRA_HOME")?;
-    Ok(PathBuf::from(h).join(".pondra"))
+    Ok(crate::env::home().context("no home folder: set PONDRA_HOME")?.join(".pondra"))
 }
 
 fn logins() -> BTreeMap<String, String> {
@@ -810,7 +809,7 @@ pub(crate) fn files(dir: &Path) -> Result<BTreeMap<String, String>> {
 fn secrets(toml: &Toml, env: &str) -> Result<BTreeMap<String, String>> {
     section_of(toml, env).into_iter().flat_map(|s| s.secrets.iter()).map(|(name, from)| {
         let var = from.strip_prefix("env:").with_context(|| format!("[env.{env}.secrets] {name} = \"env:VARIABLE\": its value comes from this machine's environment"))?;
-        Ok((name.clone(), std::env::var(var).with_context(|| format!("secret {name}: set {var}"))?))
+        Ok((name.clone(), crate::env::var(var).with_context(|| format!("secret {name}: set {var}"))?))
     }).collect()
 }
 

@@ -328,7 +328,7 @@ fn region(warehouse: &str, keys: &BTreeMap<String, String>) -> Result<String> {
     if let Some(r) = warehouse.strip_prefix("arn:").and_then(|a| a.split(':').nth(2)).filter(|r| !r.is_empty()) {
         return Ok(r.to_string());
     }
-    keys.get("region").cloned().or_else(|| std::env::var("AWS_REGION").ok()).or_else(|| std::env::var("AWS_DEFAULT_REGION").ok())
+    keys.get("region").cloned().or_else(|| crate::env::var("AWS_REGION")).or_else(|| crate::env::var("AWS_DEFAULT_REGION"))
         .ok_or_else(|| crate::codes::coded("22023", "which AWS region? give the secret one (CREATE SECRET … (TYPE s3, …, REGION 'us-east-1'))"))
 }
 
@@ -367,7 +367,7 @@ async fn credential(keys: &BTreeMap<String, String>) -> Result<AwsCredential> {
     }
     ensure!(crate::ext::lends_node(keys), crate::codes::coded("22023", "the AWS catalog's secret has no KEY_ID and SECRET (or PROVIDER credential_chain)"));
     crate::ext::has_keys("PROVIDER credential_chain")?;
-    let s3 = object_store::aws::AmazonS3Builder::from_env().with_bucket_name("pondra").with_region(keys.get("region").cloned().unwrap_or_else(|| "us-east-1".into())).build()?;
+    let s3 = crate::own_keys::amazon().with_bucket_name("pondra").with_region(keys.get("region").cloned().unwrap_or_else(|| "us-east-1".into())).build()?;
     let c = s3.credentials().get_credential().await?; // (AwsCredential isn't Clone: its three fields are copied)
     Ok(AwsCredential { key_id: c.key_id.clone(), secret_key: c.secret_key.clone(), token: c.token.clone() })
 }
