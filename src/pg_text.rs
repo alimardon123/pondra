@@ -393,8 +393,8 @@ impl ast::VisitorMut for ArrayLiterals {
     type Break = anyhow::Error;
 
     fn post_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<anyhow::Error> {
-        // (a long one stays a text cast, which reads it whole as the statement's constants are worked out, `long_lists`)
-        let Some((text, data_type)) = array_text(e).filter(|(text, _)| text.len() <= LONG) else { return ControlFlow::Continue(()) };
+        // (a long one stays a text cast, which reads it whole as the statement's constants are worked out, `long_lists`; not one of moments)
+        let Some((text, data_type)) = array_text(e).filter(|(text, t)| text.len() <= LONG || of_moments(t)) else { return ControlFlow::Continue(()) };
         match array_of(&text, &data_type) {
             Ok(made) => {
                 *e = made;
@@ -416,6 +416,14 @@ fn array_text(e: &ast::Expr) -> Option<(String, ast::DataType)> {
 }
 
 /// An array type, or `VECTOR(n)` (spelled `REAL[n]` after this pass, by `friendly::vector`).
+/// Is `t` a list of TIMESTAMPTZ, each of whose texts the session's zone reads (`long_lists::zoned`)?
+fn of_moments(t: &ast::DataType) -> bool {
+    match t {
+        ast::DataType::Array(ast::ArrayElemTypeDef::SquareBracket(t, _) | ast::ArrayElemTypeDef::AngleBracket(t) | ast::ArrayElemTypeDef::Parenthesis(t)) => crate::long_lists::zoned(t) || of_moments(t),
+        _ => false,
+    }
+}
+
 fn is_array(t: &ast::DataType) -> bool {
     match t {
         ast::DataType::Array(_) => true,

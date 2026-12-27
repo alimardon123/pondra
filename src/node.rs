@@ -2676,6 +2676,32 @@ mod tests {
         .await;
     }
 
+    /// A long list of moments means those a short one does (`long_lists::zoned`): a view keeps them by the clock of the session that
+    /// makes it, whoever reads it, and an hour that a clock change repeats or skips is read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_long_list_of_moments_is_read_by_the_sessions_clock() {
+        async {
+            let (app, marks) = lake_app().await;
+            in_session(&app, "ny", "SET TIME ZONE 'America/New_York'").await.unwrap();
+            let many = |one: &str, n: usize| vec![one; n].join(", ");
+            for (short, long) in [
+                (format!("SELECT DISTINCT x AS t FROM (VALUES {}) v (x)", many("(TIMESTAMPTZ '2024-07-01 10:00')", 2)), format!("SELECT DISTINCT x AS t FROM (VALUES {}) v (x)", many("(TIMESTAMPTZ '2024-07-01 10:00')", 201))),
+                (format!("SELECT (ARRAY[{}])[1] AS t", many("TIMESTAMPTZ '2024-11-03 01:30'", 2)), format!("SELECT (ARRAY[{}])[1] AS t", many("TIMESTAMPTZ '2024-11-03 01:30'", 17))),
+                (format!("SELECT (ARRAY[{}])[1] AS t", many("'2024-03-10 02:30'::timestamptz", 2)), format!("SELECT (ARRAY[{}])[1] AS t", many("'2024-03-10 02:30'::timestamptz", 17))),
+                (format!("SELECT ('{{{}}}'::timestamptz[])[1] AS t", many("\"2024-11-03 01:30\"", 2)), format!("SELECT ('{{{}}}'::timestamptz[])[1] AS t", many("\"2024-11-03 01:30\"", 40))),
+                (format!("SELECT (ARRAY[{}]::timestamptz[])[1] AS t", many("'2024-07-01 10:00'", 2)), format!("SELECT (ARRAY[{}]::timestamptz[])[1] AS t", many("'2024-07-01 10:00'", 17))),
+            ] {
+                in_session(&app, "ny", &format!("CREATE OR REPLACE VIEW s AS {short}")).await.unwrap();
+                in_session(&app, "ny", &format!("CREATE OR REPLACE VIEW l AS {long}")).await.unwrap_or_else(|e| panic!("{short}: {e:#}"));
+                let utc = in_session_rows(&app, "utc", "SELECT t::TEXT FROM s").await.unwrap();
+                assert_eq!(in_session_rows(&app, "utc", "SELECT t::TEXT FROM l").await.unwrap(), utc, "{short}");
+                assert!(utc.contains("14:00") || utc.contains(":30"), "{short}: {utc}");
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// A materialized view's rows are the node's, in its time zone, whoever's write brings them: a session in another zone
     /// inserts and changes rows, and the view reads as its query does with no session.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

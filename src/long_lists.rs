@@ -245,6 +245,10 @@ fn read_alike(of: Option<Kind>, t: &ast::DataType) -> Option<Kind> {
     }))
 }
 
+/// Is `t` TIMESTAMPTZ? Its text means a moment by the session's zone, which is said beside each constant of its own (`zones.rs`): a view
+/// keeps it with the text, and an hour that a clock change repeats or skips has Postgres's moment.
+pub(crate) fn zoned(t: &ast::DataType) -> bool { matches!(t, ast::DataType::Timestamp(_, ast::TimezoneInfo::Tz | ast::TimezoneInfo::WithTimeZone)) }
+
 /// `e`'s text as an item of the list, put at the end of `text`, and its type: none for a NULL. None where `e` is no plain value.
 fn item(e: &Expr, negative: bool, text: &mut String) -> Option<Option<Kind>> {
     use ast::DataType as T;
@@ -279,15 +283,18 @@ fn item(e: &Expr, negative: bool, text: &mut String) -> Option<Option<Kind>> {
             }
             _ => return None,
         },
-        Expr::TypedString(typed) if matches!(typed.data_type, T::Date | T::Time(..) | T::Timestamp(..)) => {
+        Expr::TypedString(typed) if matches!(typed.data_type, T::Date | T::Time(..) | T::Timestamp(..)) && !zoned(&typed.data_type) => {
             crate::casts::array_quoted(crate::untyped::text_of(&typed.value.value)?, text);
             Kind::Named(typed.data_type.clone())
         }
-        Expr::Cast { kind: ast::CastKind::Cast | ast::CastKind::DoubleColon, expr, data_type, format: None, .. } => {
+        Expr::Cast { kind: ast::CastKind::Cast | ast::CastKind::DoubleColon, expr, data_type, format: None, .. } if !zoned(data_type) => {
             let from = text.len();
             match (item(expr, false, text)?, data_type) {
-                // (a whole number as the Postgres door writes a parameter's, `pg_values::exact`)
-                (Some(Kind::Named(T::BigInt(None))), T::Decimal(ast::ExactNumberInfo::PrecisionAndScale(p, 0))) => Kind::Decimal(*p, 0),
+                // (a whole number as the Postgres door writes a parameter's, `pg_values::exact`; one of more digits its cast refuses)
+                (Some(Kind::Named(T::BigInt(None))), T::Decimal(ast::ExactNumberInfo::PrecisionAndScale(p, 0))) => match text[from..].trim_start_matches(['-', '0']).len() as u64 <= *p {
+                    true => Kind::Decimal(*p, 0),
+                    false => return None,
+                },
                 // (one its own type doesn't hold is refused by its cast, though a wider item's type would hold it)
                 (Some(_), t) if width(t).is_some_and(|bytes| !text[from..].parse::<i64>().is_ok_and(|n| (n >> (8 * bytes - 1)) == n >> 63)) => return None,
                 (of, t) => read_alike(of, t)?,
@@ -407,7 +414,7 @@ mod tests {
 
     #[test]
     fn any_other_list_is_left_as_it_is() {
-        for items in ["1, 2.5", "1, 'a'", "a", "1 + 1", "NULL", "9223372036854775808", "DATE '2024-01-02', 5", "[1]", "1e3", "1.5::int", "1::text", "'a'::uuid", "'a'::varchar(3)", "99999999999999999999999999999999999999.5, 0.25", "1::int, 70000::smallint"] {
+        for items in ["TIMESTAMPTZ '2024-01-02 03:04:05'", "'2024-01-02 03:04:05'::timestamptz", "CAST(1000 AS DECIMAL(3, 0))", "1, 2.5", "1, 'a'", "a", "1 + 1", "NULL", "9223372036854775808", "DATE '2024-01-02', 5", "[1]", "1e3", "1.5::int", "1::text", "'a'::uuid", "'a'::varchar(3)", "99999999999999999999999999999999999999.5, 0.25", "1::int, 70000::smallint"] {
             let (text, any) = long(items);
             assert!(!text.starts_with("CAST('{") && !any, "{items}: {text}");
         }
