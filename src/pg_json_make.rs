@@ -94,7 +94,8 @@ pub(crate) fn told(call: &ScalarFunctionExpr, schema: &Schema) -> Result<Option<
     }
     let fun = ScalarUDF::new_from_impl(Make { name: make.name, signature: make.signature.clone(), mark: make.mark, body: make.body.clone(), json });
     let field = call.return_field(schema)?;
-    Ok(Some(Arc::new(ScalarFunctionExpr::new(call.name(), Arc::new(fun), call.args().to_vec(), field, Default::default()))))
+    let config = Arc::new(call.config_options().clone()); // (its session's zone, which a moment is written in)
+    Ok(Some(Arc::new(ScalarFunctionExpr::new(call.name(), Arc::new(fun), call.args().to_vec(), field, config))))
 }
 
 impl std::fmt::Debug for Make {
@@ -124,7 +125,10 @@ impl ScalarUDFImpl for Make {
             .iter()
             .zip(&args.arg_fields)
             .enumerate()
-            .map(|(i, (v, f))| -> Result<Arg> { Ok(Arg { values: v.to_array(n)?, json: is_json_field(f) || self.json.get(i) == Some(&true) }) })
+            .map(|(i, (v, f))| -> Result<Arg> {
+                let values = crate::zones::on_clock(&v.to_array(n)?, &args.config_options)?;
+                Ok(Arg { values, json: is_json_field(f) || self.json.get(i) == Some(&true) })
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(ColumnarValue::Array((self.body)(&items, n)?))
     }
@@ -369,7 +373,7 @@ fn value(out: &mut String, a: &ArrayRef, i: usize, json: bool) -> Result<()> {
         }
         DataType::Date32 => date(out, a.as_primitive::<Date32Type>().value(i).into()),
         DataType::Date64 => date(out, a.as_primitive::<Date64Type>().value(i).div_euclid(86_400_000)),
-        DataType::Timestamp(_, zone) => stamp(out, a, i, zone.is_some()),
+        DataType::Timestamp(_, zone) => stamp(out, a, i, zone.as_deref())?,
         DataType::Time32(_) | DataType::Time64(_) => clock(out, a, i),
         DataType::Binary => bytea(out, a.as_binary::<i32>().value(i)),
         DataType::LargeBinary => bytea(out, a.as_binary::<i64>().value(i)),
@@ -477,11 +481,20 @@ pub(crate) fn json_string(out: &mut String, s: &str) {
 /// The day `days` after 1970-01-01 as a cast to text writes it.
 fn date(out: &mut String, days: i64) { json_string(out, &moment_text::text(|text| moment_text::day(text, days, |_| ()))); }
 
-/// A timestamp as JSON writes it: `2024-01-02T03:04:05.5`, to the microsecond, in UTC with `+00:00` when it has a zone.
-fn stamp(out: &mut String, a: &ArrayRef, i: usize, zoned: bool) {
-    let Some((seconds, (fraction, places))) = moment_text::moment(a, i) else { return out.push_str("null") };
+/// A timestamp as JSON writes it: `2024-01-02T03:04:05.5`, to the microsecond, with `+05:30` after it where it has a zone (`+00:00` in
+/// UTC: always its minutes), on that zone's clock, which is the session's (`zones::on_clock`).
+fn stamp(out: &mut String, a: &ArrayRef, i: usize, zone: Option<&str>) -> Result<()> {
+    let Some((seconds, (fraction, places))) = moment_text::moment(a, i) else {
+        out.push_str("null");
+        return Ok(());
+    };
     let fraction = if places == 9 { (fraction / 1_000, 6) } else { (fraction, places) };
-    json_string(out, &moment_text::text(|text| moment_text::stamp(text, seconds, fraction, 'T', if zoned { "+00:00" } else { "" })));
+    let (east, mut offset) = moment_text::clock_of(zone, seconds)?.unwrap_or_else(|| (0, "+00".to_string()));
+    if offset.len() == 3 {
+        offset.push_str(":00");
+    }
+    json_string(out, &moment_text::text(|text| moment_text::stamp(text, seconds + east, fraction, 'T', &offset)));
+    Ok(())
 }
 
 fn clock(out: &mut String, a: &ArrayRef, i: usize) {
@@ -1239,6 +1252,28 @@ mod tests {
         assert_eq!(one("SELECT to_json(CAST(1e15 AS DOUBLE))").await, "1e+15");
         assert_eq!(one("SELECT to_json(named_struct('a', 1, 'b', 'x'))").await, r#"{"a":1,"b":"x"}"#);
         assert_eq!(one("SELECT to_jsonb(1.5)").await, "1.5");
+    }
+
+    /// An instant is written on the session's clock, at any depth, and with its zone's minutes; a clock with no zone as it stands.
+    #[tokio::test]
+    async fn an_instant_is_written_on_the_sessions_clock() -> anyhow::Result<()> {
+        for (zone, there) in [(None, "2024-01-01T00:00:00.5+00:00"), (Some("UTC"), "2024-01-01T00:00:00.5+00:00"), (Some("Asia/Kolkata"), "2024-01-01T05:30:00.5+05:30"), (Some("America/New_York"), "2023-12-31T19:00:00.5-05:00")] {
+            let mut config = datafusion::prelude::SessionConfig::new();
+            config.options_mut().execution.time_zone = zone.map(str::to_string);
+            let ctx = crate::engine::session(config, Arc::new(Default::default()));
+            let at = "arrow_cast(1704067200500, 'Timestamp(Millisecond, Some(\"+00:00\"))')";
+            for (made, wanted) in [
+                (format!("to_json({at})"), format!("\"{there}\"")),
+                (format!("to_json(make_array({at}, NULL))"), format!("[\"{there}\",null]")),
+                (format!("json_build_object('a', named_struct('b', make_array({at})))"), format!("{{\"a\" : {{\"b\":[\"{there}\"]}}}}")),
+                (format!("to_json(arrow_cast({at}, 'Timestamp(Second, None)'))"), "\"2024-01-01T00:00:00\"".to_string()),
+            ] {
+                let made = format!("SELECT arrow_cast({made}, 'Utf8') AS j");
+                let rows = ctx.sql(&made).await?.collect().await?;
+                assert_eq!(text_at(rows[0].column(0), 0), wanted, "{made} in {zone:?}");
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
