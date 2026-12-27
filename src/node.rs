@@ -12819,6 +12819,133 @@ mod tests {
         .await
     }
 
+    /// A page over a JOIN by a FOREIGN KEY that is enforced is one over a LEFT JOIN, with the rows in the log and in files, where each row
+    /// the join is given meets one of the whole parent (`linked`); its rows are the JOIN's. Not over another version of the child, whose
+    /// parents may have gone since, nor for a reader who sees some of the parent's rows.
+    #[tokio::test]
+    async fn a_page_over_a_foreign_key_is_taken_before_its_join() {
+        use crate::rights::Privilege;
+        use crate::users::{Access, Grant, On};
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let (app, node) = (&app, &node);
+            let run = |sql: String| async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) };
+            for sql in [
+                "CREATE TABLE c (id INT PRIMARY KEY, name TEXT)",
+                "CREATE TABLE o (id INT PRIMARY KEY, c INT REFERENCES c, d INT, day INT)",
+                "INSERT INTO c SELECT i, 'c' || i FROM generate_series(1, 9) g(i)",
+                "INSERT INTO o SELECT i, CASE WHEN i % 5 <> 0 THEN i % 8 + 1 END, i % 12, i % 7 FROM generate_series(1, 200) g(i)",
+            ] {
+                run(sql.into()).await;
+            }
+            let all = [
+                ("o JOIN c ON c.id = o.c ORDER BY o.id DESC", true),
+                ("c JOIN o ON o.c = c.id WHERE o.day > 2 ORDER BY o.day, o.id", true),
+                ("(SELECT id AS n, c AS m, id, d FROM o WHERE d > 1) o JOIN c ON o.m = c.id ORDER BY o.n", true),
+                ("o JOIN c ON c.id = o.d ORDER BY o.id", false),
+                ("o JOIN c ON c.id = o.c AND c.name > 'c3' ORDER BY o.id", false),
+                ("o JOIN (SELECT * FROM c WHERE name > 'c3') c ON c.id = o.c ORDER BY o.id", false),
+                ("o JOIN c ON c.id = o.c ORDER BY c.name, o.id", false),
+                ("o JOIN c ON c.id = o.c WHERE c.name > 'c3' ORDER BY o.id", false),
+            ];
+            for in_files in [false, true] {
+                if in_files {
+                    run("CHECKPOINT".into()).await;
+                }
+                for (from, outer) in all {
+                    let plan = run(format!("EXPLAIN SELECT o.id, c.name FROM {from} LIMIT 5")).await;
+                    assert_eq!(!plan.contains("join_type=Inner"), outer, "{from}, in files: {in_files}\n{plan}");
+                    let (page, every) = (run(format!("SELECT o.id, c.name FROM {from} LIMIT 5")).await, run(format!("SELECT o.id, c.name FROM {from}")).await);
+                    assert_eq!(page.lines().collect::<Vec<_>>(), every.lines().take(5).collect::<Vec<_>>(), "{from}, in files: {in_files}");
+                }
+            }
+            // (the child as it was before its parents went)
+            let then = app.lake.visible();
+            run("DELETE FROM o WHERE id > 190 OR c = 3".into()).await;
+            run("DELETE FROM c WHERE id = 3".into()).await;
+            let was = run(format!("SELECT o.id, c.name FROM o AT (VERSION => {then}) o JOIN c ON c.id = o.c WHERE o.id IN (2, 10, 3) ORDER BY o.id LIMIT 5")).await;
+            assert_eq!(was, "3 c4");
+            // (a reader of some of the parent's rows)
+            let some = |rows: Option<&str>| Grant { privilege: Privilege::Select, on: On::Table("c".into()), columns: vec![], rows: rows.map(String::from) };
+            let whole = Grant { privilege: Privilege::Select, on: On::Table("o".into()), columns: vec![], rows: None };
+            for (rows, outer) in [(None, true), (Some("id > 4"), false)] {
+                let ann = crate::rights::Scope::granted(std::sync::Arc::new(Access::granted(vec![whole.clone(), some(rows)])));
+                let sql = "SELECT o.id, c.name FROM o JOIN c ON c.id = o.c ORDER BY o.id LIMIT 5";
+                let ctx = crate::query::session_for(&app.lake, sql, "", None, &ann).await.unwrap();
+                let df = crate::engine::sql(&ctx, sql).await.unwrap();
+                assert_eq!(df.logical_plan().display_indent().to_string().contains("Left Join"), outer, "{rows:?}");
+                let names = texts(df.collect().await.unwrap());
+                assert!(names.len() == 5 && names.iter().all(|n| n.contains(" c")), "{rows:?}: {names:?}"); // (each has its parent)
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// What goes round a FOREIGN KEY leaves a page over its JOIN the JOIN's first rows (invariant 625): a RESTORE of either table is
+    /// checked, a child brought back by UNDROP has its key unproven, and a table of the parent's name that isn't the one the key
+    /// names (a session's own, another schema's) is joined whole. (TRUNCATE, a TTL, SWAP and CREATE OR REPLACE are
+    /// refused: `every_way_rows_enter_a_child_or_leave_a_parent_is_checked_or_refused`.)
+    #[tokio::test]
+    async fn a_page_over_a_foreign_key_is_right_whatever_went_round_the_key() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let (app, node) = (&app, &node);
+            let run = |sql: String| async move { run_sql(app, node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) };
+            let same = |of: &'static str, child: &'static str, parent: &'static str| async move {
+                let sql = format!("SELECT c.id, p.name FROM {child} c JOIN {parent} p ON p.id = c.pid ORDER BY c.id DESC");
+                let (page, every) = (run(format!("{sql} LIMIT 3")).await, run(sql).await);
+                assert_eq!(page.lines().collect::<Vec<_>>(), every.lines().take(3).collect::<Vec<_>>(), "{of}");
+            };
+            let made = |at: &'static str| async move {
+                for sql in ["CREATE TABLE @p (id INT PRIMARY KEY, name TEXT)", "CREATE TABLE @c (id INT PRIMARY KEY, pid INT REFERENCES @p)", "INSERT INTO @p SELECT i, 'n' || i FROM generate_series(1, 9) g(i)",
+                    "INSERT INTO @c SELECT i, i FROM generate_series(1, 6) g(i)"] {
+                    run(sql.replace('@', at)).await;
+                }
+            };
+            made("").await;
+            let then = app.lake.visible();
+            for sql in ["INSERT INTO p VALUES (11, 'n11')", "INSERT INTO c VALUES (7, 11)"] {
+                run(sql.into()).await;
+            }
+            refused(run_sql(app, node, &format!("RESTORE TABLE p TO VERSION AS OF {then}")).await, "23503");
+            for sql in ["DELETE FROM c WHERE id < 3", "DELETE FROM p WHERE id < 3"] {
+                run(sql.into()).await;
+            }
+            refused(run_sql(app, node, &format!("RESTORE TABLE c TO VERSION AS OF {then}")).await, "23503");
+            same("restored", "c", "p").await;
+            // (other tables of the parent's and the child's names)
+            run("CREATE SCHEMA s".into()).await;
+            made("s.").await;
+            for sql in ["DELETE FROM s.c WHERE id = 6", "DELETE FROM s.p WHERE id = 6"] {
+                run(sql.into()).await;
+            }
+            for (child, parent) in [("c", "s.p"), ("s.c", "p"), ("s.c", "s.p")] {
+                same("another of the name", child, parent).await;
+            }
+            let Some(named) = crate::temp::named(&app.lake, Some("own".into())) else { panic!("a session") };
+            crate::temp::SESSION
+                .scope(Some(named), async {
+                    run("CREATE TEMP TABLE p (id INT PRIMARY KEY, name TEXT)".into()).await;
+                    run("INSERT INTO p VALUES (4, 'mine')".into()).await;
+                    same("a temporary table of the parent's name", "c", "p").await;
+                    assert_eq!(run("SELECT c.id, p.name FROM c JOIN p ON p.id = c.pid ORDER BY c.id DESC LIMIT 3".into()).await, "4 mine");
+                    same("the parent by its schema", "c", "public.p").await;
+                })
+                .await;
+            // (brought back: its key is there and unproven, as its parent's rows may have gone since)
+            for sql in ["DROP TABLE c", "DELETE FROM p WHERE id > 5", "UNDROP TABLE c"] {
+                run(sql.into()).await;
+            }
+            same("brought back", "c", "p").await;
+            assert_eq!(run("SELECT c.id, p.name FROM c JOIN p ON p.id = c.pid ORDER BY c.id DESC LIMIT 1".into()).await, "5 n5");
+            marks.abort();
+        }
+        .await
+    }
+
     /// Each statement that reads tables and writes one says in its record the version it read (`pondra.history`, `pondra.lineage`):
     /// a commit there when it began or since, so `t AT (VERSION => n)` shows what it read.
     #[tokio::test]
