@@ -530,13 +530,16 @@ const LOAD_KNOWN: &[&str] = &["format", "header", "delim", "sep", "delimiter", "
 pub(crate) use crate::store::retention_ms;
 
 /// A file loaded into a table, as its job names it (`load:` and this JSON). The folder, not the
-/// table's name, so that renames, swaps and UNDROP keep the loads with the rows they made; `run` is
-/// set by FORCE, so that the job's mark doesn't dedupe the load.
+/// table's name, so that renames, swaps and UNDROP keep the loads with the rows they made; `since` says
+/// which of the tables the folder has had (`TableMeta::loads_since`: a CREATE OR REPLACE TABLE's is another);
+/// `run` is set by FORCE, so that the job's mark doesn't dedupe the load.
 #[derive(Serialize, Deserialize)]
 pub struct Load {
     pub folder: String,
     pub file: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
 }
@@ -559,7 +562,8 @@ pub struct Entry {
 /// Its record is written in the commit that records its rows (`adopt::file`, `entries`).
 ///
 /// A file loaded is skipped when its record has the same version, or when it was last changed
-/// before the retention window (its record may be gone); FORCE true loads every file again. A file
+/// before the retention window and the table is older than that too (its record may be gone: the
+/// answer's notice says so); FORCE true loads every file again. A file
 /// column the table lacks is refused by name; a table column the file lacks is NULL or its DEFAULT,
 /// as INSERT does it. Refused: a view, a keyed table, a table of another lake.
 ///
@@ -606,9 +610,13 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
     }
     let run = force.then(|| uuid::Uuid::new_v4().to_string());
     let now = now_ms();
+    let had: std::collections::HashSet<(&str, &str)> = known.values().filter(|e| own(meta.loads_since, e)).map(|e| (e.file.as_str(), e.version.as_str())).collect();
+    let gone = |ms: u64| ms.saturating_add(retention_ms()) < now; // (a record of then may be)
+    let (all, mut unsure) = (pieces.len(), 0);
     let left: Vec<Piece> = pieces.into_iter().filter(|p| {
-        let done = known.get(&ld_key(&folder, &p.url)).is_some_and(|e| e.version == p.version);
-        force || !(done || p.modified.saturating_add(retention_ms()) < now)
+        let (done, old) = (had.contains(&(&p.url, &p.version)), gone(p.modified) && meta.loads_since.is_none_or(gone));
+        unsure += usize::from(!force && !done && old);
+        force || !(done || old)
     }).collect();
     let into = Loading { app, table, cols: meta.sql_order(), table_types: meta.logical_columns().into_iter().collect(), name, meta, folder, positional, run, by };
     let (mut left, mut loaded, mut joined) = (&left[..], vec![], into.plain().await?);
@@ -631,7 +639,10 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
     }
     let rows: u64 = loaded.iter().map(|l| l["rows"].as_u64().unwrap_or(0)).sum();
     let mut out = serde_json::json!({"rows": rows, "loaded": loaded});
-    if out["loaded"].as_array().is_some_and(|l| l.is_empty()) {
+    if unsure > 0 {
+        let days = retention_ms() / (24 * 60 * 60 * 1000);
+        out["notice"] = format!("{unsure} of the {all} files under '{shown}' last changed more than {days} days ago, longer than a load is remembered, and may be loaded already: they were left out. FORCE true loads every file").into();
+    } else if out["loaded"].as_array().is_some_and(|l| l.is_empty()) {
         out["notice"] = format!("every file under '{shown}' was loaded before; FORCE true loads them again").into();
     }
     Ok(out)
@@ -678,7 +689,7 @@ impl Reading {
 }
 
 impl Loading<'_> {
-    fn job(&self, p: &Piece) -> String { job_of(&Load { folder: self.folder.clone(), file: p.url.clone(), version: p.version.clone(), run: self.run.clone() }) }
+    fn job(&self, p: &Piece) -> String { job_of(&Load { folder: self.folder.clone(), file: p.url.clone(), version: p.version.clone(), since: self.meta.loads_since, run: self.run.clone() }) }
 
     /// (a headerless CSV's columns fill the table's by this node's order, which the leader checks: a node that hadn't seen a
     /// move yet would fill the old one, as an INSERT without a column list would, `log::placed_for`: 11-07 audit M1)
@@ -1370,9 +1381,9 @@ fn columns_of(lake: &Lake, given: &[(String, DataType)], positional: bool, cols:
 /// COPY's records in the catalog (`records`).
 pub const PREFIXES: &[crate::records::Prefix] = &[crate::records::Prefix { prefix: "ld/", owner: "copy", holds: "each file a COPY INTO loaded, by its folder, so it loads once (ld_key)" }];
 
-fn ld_key(folder: &str, file: &str) -> String {
-    let hash = crate::crypto::sha256(file.as_bytes());
-    format!("ld/{folder}/{}", crate::text::hex(&hash))
+fn ld_key(folder: &str, since: Option<u64>, file: &str) -> String {
+    let named = since.map_or_else(|| file.to_string(), |s| format!("{s} {file}"));
+    format!("ld/{folder}/{}", crate::text::hex(&crate::crypto::sha256(named.as_bytes())))
 }
 
 fn job_of(load: &Load) -> String { format!("load:{}", serde_json::to_string(load).expect("a load")) }
@@ -1380,11 +1391,14 @@ fn job_of(load: &Load) -> String { format!("load:{}", serde_json::to_string(load
 /// The load a job names, if it is one (`adopt::file` records it).
 pub fn load_of(job: &str) -> Option<Load> { crate::from_json::read(job.strip_prefix("load:")?).ok() }
 
+/// Is `e`, a record of its folder, a load of the table whose loads are remembered since `since` (`TableMeta::loads_since`)?
+fn own(since: Option<u64>, e: &Entry) -> bool { since.is_none() || load_of(&e.job).is_some_and(|l| l.since == since) }
+
 /// Leader, for the commit that records a file's rows (`adopt::file` puts these into its `Filing`):
 /// the file's record, and the job mark of the version it replaces, which goes with it. A retry of
 /// the same job is answered "loaded already" before the commit, so nothing is written twice.
 pub async fn entries(lake: &Lake, load: &Load, job: &str, rows: u64) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>)> {
-    let key = ld_key(&load.folder, &load.file);
+    let key = ld_key(&load.folder, load.since, &load.file);
     let old = lake.cat.get::<Entry>(&key).await?.filter(|e| e.job != job);
     let entry = Entry { file: load.file.clone(), version: load.version.clone(), rows, at: now_ms(), job: job.to_string() };
     let marks: Vec<String> = old.iter().map(|e| producer_key(&format!("job:{}", e.job))).collect();
@@ -1430,17 +1444,17 @@ pub async fn tables(lake: &Lake, text: &str, scope: &crate::rights::Scope) -> Re
     if !text.to_lowercase().contains("pondra.loads") {
         return Ok(vec![]);
     }
-    let mut by_folder: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut by_folder: BTreeMap<String, Vec<(String, String, Option<u64>)>> = BTreeMap::new();
     for (name, m) in crate::store::TABLES.all(&lake.cat).await? {
         let folder = m.folder(&name).to_string();
         let (schema, table) = crate::text::split(&name);
-        by_folder.entry(folder).or_default().push((schema.to_string(), table.to_string()));
+        by_folder.entry(folder).or_default().push((schema.to_string(), table.to_string(), m.loads_since));
     }
     let (mut schema, mut table, mut file, mut version, mut rows, mut at) = (vec![], vec![], vec![], vec![], vec![], vec![]);
     for (key, e) in lake.cat.scan::<Entry>("ld/", "ld0").await? {
         let folder = key[3..].rsplit_once('/').map_or("", |(f, _)| f);
-        for (s, t) in by_folder.get(folder).into_iter().flatten() {
-            if !scope.sees(crate::rights::Object::Table(&crate::text::join(s, t))) {
+        for (s, t, since) in by_folder.get(folder).into_iter().flatten() {
+            if !own(*since, &e) || !scope.sees(crate::rights::Object::Table(&crate::text::join(s, t))) {
                 continue;
             }
             schema.push(s.clone());
