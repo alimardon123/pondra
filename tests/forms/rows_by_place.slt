@@ -272,3 +272,18 @@ SELECT to_json(l)::text AS j, count(*) FROM (VALUES (ARRAY['{"a": 1}'::jsonb], 1
 ----
 [{"a": 1}] 2
 NULL 2
+
+# A written '{}' beside a list of rows is the empty list, as beside any other
+query IT
+SELECT d.k, coalesce(array_agg(p) FILTER (WHERE p.id > 5), '{}')::text FROM rc_a p JOIN (VALUES (1), (2)) d(k) ON true GROUP BY d.k ORDER BY 1
+----
+1 []
+2 []
+
+query I
+SELECT len(coalesce(array_agg(p), '{}')) FROM rc_a p
+----
+3
+
+statement error 42804 a text and a
+SELECT coalesce(array_agg(p), max(p.name)) FROM rc_a p

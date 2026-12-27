@@ -219,6 +219,9 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     }
 }
 
+/// Whether no cast of Arrow's reads a text as a `t`: a type `own` names, or a list of STRUCTs (`coalesce(array_agg(p), '{}')`).
+fn read_alone(t: &DataType) -> bool { own(t).is_some() || matches!(t, DataType::List(_) | DataType::LargeList(_)) && !datafusion::arrow::compute::can_cast_types(&DataType::Utf8, t) }
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Beside {
     inner: Arc<ScalarUDF>,
@@ -232,7 +235,12 @@ impl ScalarUDFImpl for Beside {
     fn documentation(&self) -> Option<&Documentation> { self.inner.documentation() }
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let Some(typed) = args.arg_fields.iter().find(|f| own(f.data_type()).is_some()) else { return self.inner.return_field_from_args(args) };
+        let Some(typed) = args.arg_fields.iter().find(|f| read_alone(f.data_type())) else { return self.inner.return_field_from_args(args) };
+        // (a written text is read as a list of STRUCTs, `read`; a column of texts is none, as in Postgres)
+        let column = args.arg_fields.iter().zip(args.scalar_arguments).any(|(f, written)| is_text(f.data_type()) && written.is_none());
+        if column && own(typed.data_type()).is_none() {
+            return Err(crate::codes::refused("42804", format!("{} takes values of one type: these are a text and a {}", self.name(), crate::type_names::name(typed.data_type()))));
+        }
         let read = |f: &FieldRef| if is_text(f.data_type()) { Arc::new(f.as_ref().clone().with_data_type(typed.data_type().clone())) } else { f.clone() };
         let arg_fields: Vec<FieldRef> = args.arg_fields.iter().map(read).collect();
         self.inner.return_field_from_args(ReturnFieldArgs { arg_fields: &arg_fields, ..args })
@@ -253,8 +261,8 @@ impl ScalarUDFImpl for Beside {
         made.or_else(|refusal| {
             let others: Vec<DataType> = types.iter().filter(|t| !t.is_null() && !is_text(t)).cloned().collect();
             match crate::united::united(&others) {
-                // (a text beside a type `own` names stays one: `column_sql::Casts` reads it, which no cast of DataFusion's does)
-                Some(t) if others.len() < types.len() => Ok(types.iter().map(|given| if own(&t).is_some() && is_text(given) { given } else { &t }).cloned().collect()),
+                // (a text beside such a type stays one: `column_sql::Casts` reads it, or `read`)
+                Some(t) if others.len() < types.len() => Ok(types.iter().map(|given| if read_alone(&t) && is_text(given) { given } else { &t }).cloned().collect()),
                 _ => Err(refusal),
             }
         })
