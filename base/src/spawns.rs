@@ -228,6 +228,9 @@ pub fn runtime() -> tokio::runtime::Builder {
     let mut b = tokio::runtime::Builder::new_multi_thread();
     let stack = if cfg!(debug_assertions) { 64 << 20 } else { 8 << 20 };
     b.enable_all().thread_stack_size(stack).thread_keep_alive(std::time::Duration::from_secs(1)).max_blocking_threads(most);
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() == 1) {
+        b.worker_threads(2); // (on one core too a second thread answers while the first plans, `long_step`: the system shares the core)
+    }
     b
 }
 
