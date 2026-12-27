@@ -161,6 +161,9 @@ files name. `pondra ci init` prints them, and names a view that reads a schema o
 - **On a server started with `--python`**, a pull request's code runs as the node's own user, and can read what that
   user can. Give branches a server of their own there.
 
+- **Production on another server**: the changed rows are counted against production as it was when the copy was made,
+  which the copy holds. A changed view's rows aren't compared there, and the report says so.
+
 ## Apply on merge
 
 A merge applies `main` to test, so test always holds the project as it was merged. Test is kept between applies,

@@ -1055,6 +1055,12 @@ def layout_b_check(bin, work, port):
         diff_code, diffed = cli("diff", "pr-1", token=dev_tok, ok=None)
         checks["pondra diff pr-1 with ci's token on dev: the new view, against prod's objects read through its attachment there (exit 0)"] = \
             diff_code == 0 and "- `+` `objects/sales/big.sql`" in diffed and "Objects: prod can't" not in diffed or diffed[-800:]
+        checks["…and its rows compared, with those it was made with: dev's server holds no right on the copy's own"] = \
+            "Rows: the same in every table both have." in diffed and "- Not compared: `sales.orders`" not in diffed or diffed[-800:]
+        dev.q("INSERT INTO sales.orders VALUES (9, 90.0)", "sales_pr_1")
+        _, diffed = cli("diff", "pr-1", token=dev_tok, ok=None)
+        checks["…a row added in the copy is counted, against prod as it was then"] = \
+            "| `sales.orders` | 1 | 0 | 0 |" in diffed and "as it was when the copy was made" in diffed or diffed[-800:]
 
         # prod: ci_prod applies the merged files; the dev token is refused there.
         prod_tok = gh_given(gh_log, "secret", "set", "PONDRA_PROD_TOKEN", "--env", "sales-prod")

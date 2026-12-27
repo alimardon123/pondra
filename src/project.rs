@@ -1862,17 +1862,35 @@ struct Rows {
     lines: Vec<String>,
     compared: usize,
     failed: Vec<(String, String)>,
+    made: Option<String>, // (compared with the rows the copy was made with, at this time: `rows_since_made`)
 }
 
 /// The rows each table or view has changed against `against`, asked of `node` as `pondra.diff('{against}.t', '{mine}t')`. A plain
-/// view (flagged) runs both definitions over the copy's tables (`data =>`): only the code moves its rows. One that can't be compared
-/// is named and the others go on; `stop` (the other side's objects couldn't be read) ends it at the first, with its error.
+/// view (flagged) runs both definitions over the copy's tables (`data =>`): only the code moves its rows.
 async fn row_diffs(node: &Node, against: &str, mine: &str, copy: &str, tables: &[(String, bool)], stop: bool) -> Result<Rows> {
-    let mut rows = Rows::default();
-    for (t, plain) in tables {
+    let calls = tables.iter().map(|(t, plain)| {
         let data = if *plain { format!(", data => {}", crate::objects::literal(copy)) } else { String::new() };
-        let sql = format!("SELECT _change_type AS c, count(*) AS n FROM pondra.diff({}, {}{data}) GROUP BY 1", crate::objects::literal(&format!("{against}.{t}")), crate::objects::literal(&format!("{mine}{t}")));
-        let found = match node.sql(&sql).await {
+        (t.clone(), format!("{}, {}{data}", crate::objects::literal(&format!("{against}.{t}")), crate::objects::literal(&format!("{mine}{t}"))))
+    });
+    rows_of(node, calls.collect(), stop).await
+}
+
+/// The rows each of the copy's tables has changed since the copy was made, asked of the copy's own node (`mine`): it holds its base's
+/// rows as they were then, so this needs no right on the base, which is on another server. None where it is no copy.
+async fn rows_since_made(mine: &Node, tables: &[String]) -> Option<Rows> {
+    let Ok(Value::Array(found)) = mine.sql("SELECT CAST(branched_at AS VARCHAR) AS at FROM pondra.databases WHERE name = current_database()").await else { return None };
+    let at = found.first()?["at"].as_str()?.to_string();
+    let calls = tables.iter().map(|t| (t.clone(), format!("(SELECT * FROM {} AT (TIMESTAMP => TIMESTAMPTZ {})), {}", crate::objects::name_sql(t), crate::objects::literal(&at), crate::objects::literal(t))));
+    let rows = rows_of(mine, calls.collect(), false).await.ok()?;
+    Some(Rows { made: Some(at.replace('T', " ").chars().take(16).collect()), ..rows })
+}
+
+/// What each `pondra.diff` call (a table's name, the call's arguments) finds on `node`. One that can't be compared is named and the
+/// others go on; `stop` (the other side's objects couldn't be read) ends it at the first, with its error.
+async fn rows_of(node: &Node, calls: Vec<(String, String)>, stop: bool) -> Result<Rows> {
+    let mut rows = Rows::default();
+    for (t, call) in &calls {
+        let found = match node.sql(&format!("SELECT _change_type AS c, count(*) AS n FROM pondra.diff({call}) GROUP BY 1")).await {
             Ok(Value::Array(found)) => found,
             Ok(_) => continue,
             Err(e) if stop => return Err(e),
@@ -1891,6 +1909,14 @@ async fn row_diffs(node: &Node, against: &str, mine: &str, copy: &str, tables: &
     Ok(rows)
 }
 
+/// Which rows of `against` a comparison read: those it has now, or those the copy was made with.
+fn when(against: &str, rows: &Rows) -> String {
+    match &rows.made {
+        None => format!("{} as it is now", code(against)),
+        Some(at) => format!("{} as it was when the copy was made ({at} UTC)", code(against)),
+    }
+}
+
 /// `diff`'s rows part: the table of what changed, a line for what is the same, then each table or view that isn't compared with why
 /// (`Not compared`, at most 20 then a count). Rows that can't be read from here at all (`rows` an error) are the one line.
 fn rows_said(against: &str, rows: Result<Rows>, without: &[String], left: &[(String, String)]) -> String {
@@ -1901,7 +1927,7 @@ fn rows_said(against: &str, rows: Result<Rows>, without: &[String], left: &[(Str
     let quiet = rows.failed.is_empty() && left.is_empty() && without.is_empty();
     let mut out = String::new();
     if !rows.lines.is_empty() {
-        out.push_str(&format!("Rows, against {} as it is now:\n\n| table | inserted | changed | deleted |\n|---|---:|---:|---:|\n{}\n", code(against), rows.lines.concat()));
+        out.push_str(&format!("Rows, against {}:\n\n| table | inserted | changed | deleted |\n|---|---:|---:|---:|\n{}\n", when(against, &rows), rows.lines.concat()));
     } else if quiet {
         out.push_str("Rows: the same in every table both have.\n");
     } else if rows.compared > 0 {
@@ -1982,7 +2008,7 @@ pub(crate) async fn diff(at: &Where, against: Option<String>) -> Result<(String,
     }
     drop(direct); // (against's own node, a lake's started for the command, stops before the rows are read through this one)
     let without = without_rows(&mine).await;
-    let (tables, left) = compared(&b, theirs.as_ref().ok(), &without, &edges);
+    let (tables, mut left) = compared(&b, theirs.as_ref().ok(), &without, &edges);
     // (a local branch's rows are read where it is attached: local's node, whatever `--against` is)
     let local_node = match local_branch(&toml, &env) {
         true => Some(node(at, &toml, LOCAL).await?),
@@ -1991,6 +2017,21 @@ pub(crate) async fn diff(at: &Where, against: Option<String>) -> Result<(String,
     let rows = match (&local_node, &there) {
         (Some(n), _) | (None, Some(n)) => row_diffs(n, &other, &format!("{copy}."), &copy, &tables, theirs.is_err()).await,
         (None, None) => row_diffs(&mine, &other, "", &copy, &tables, theirs.is_err()).await,
+    };
+    // (a copy with users of its own can't be read through the server it is on: nothing was compared, so it is asked itself)
+    let none = rows.as_ref().map_or(true, |r| r.compared == 0 && !r.failed.is_empty());
+    let own: Vec<String> = tables.iter().filter(|(t, _)| b.iter().any(|(p, text)| kind_of(text) == "table" && table_of(p).as_ref() == Some(t))).map(|(t, _)| t.clone()).collect();
+    let since = match &there {
+        Some(_) if none => rows_since_made(&mine, &own).await,
+        _ => None,
+    };
+    let rows = match since {
+        Some(since) => {
+            let other_server = "a view's rows aren't compared with another server's";
+            left.extend(tables.iter().filter(|(t, _)| !own.contains(t)).map(|(t, _)| (t.clone(), other_server.to_string())));
+            Ok(since)
+        }
+        None => rows,
     };
     out.push_str(&rows_said(&other, rows, &without, &left));
     Ok((out, true))
