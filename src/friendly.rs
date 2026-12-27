@@ -803,13 +803,23 @@ fn in_subquery_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserEr
     }))
 }
 
-/// The VALUES of `= ANY (VALUES (1), (2))`, as the SELECT of it, which generic reads back.
+/// The VALUES of `= ANY (VALUES (1), (2))`, as the SELECT of it, which generic reads back. One row alone generic reads, as a
+/// function's arguments: `long_lists::made` writes that.
 fn values_query(p: &mut Parser) -> Option<Result<Expr, ParserError>> {
     let [values, open] = p.peek_tokens_ref::<2>();
-    let mut before = (0..p.index()).rev().map(|i| p.token_at(i)).filter(|t| !matches!(t.token, Token::Whitespace(_)));
+    let said = |t: &Token| !matches!(t, Token::Whitespace(_));
+    let mut before = (0..p.index()).rev().map(|i| p.token_at(i)).filter(|t| said(&t.token));
     let compared = before.next().is_some_and(|t| t.token == Token::LParen) && before.next().is_some_and(|t| ["any", "some", "all"].iter().any(|w| word_is(t, w)));
-    (compared && word_is(values, "values") && open.token == Token::LParen)
-        .then(|| p.parse_query().map(|q| Expr::Subquery(Box::new(crate::text::rows_of(*q)))))
+    if !compared || !word_is(values, "values") || open.token != Token::LParen {
+        return None;
+    }
+    let mut depth = 0;
+    let mut after = (p.index()..).map(|i| &p.token_at(i).token).filter(|t| said(t)).skip(1).skip_while(|t| {
+        depth += i32::from(**t == Token::LParen) - i32::from(**t == Token::RParen);
+        depth > 0 && **t != Token::EOF
+    });
+    let more = after.nth(1).is_some_and(|t| *t != Token::RParen); // (past the first row)
+    more.then(|| p.parse_query().map(|q| Expr::Subquery(Box::new(crate::text::rows_of(*q)))))
 }
 
 /// `found`, under NOT when `not` (`Expr::Nested`, as NOT's own is read): `[NOT] IN [list]`'s and `[NOT] GLOB`'s.
