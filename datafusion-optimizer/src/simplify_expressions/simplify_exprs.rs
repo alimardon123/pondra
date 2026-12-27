@@ -420,6 +420,52 @@ mod tests {
         Ok(())
     }
 
+    /// Sums that a pass before gave names, and a plain one beside a sum with a constant;
+    /// a DECIMAL's keep their type, and are left where their own sum may pass 38 digits.
+    #[test]
+    fn test_simplify_common_sum_arg_aliased() -> Result<()> {
+        let plan = |a: DataType, exprs: Vec<Expr>| -> Result<LogicalPlan> {
+            let schema = Schema::new(vec![Field::new("a", a, false)]);
+            LogicalPlanBuilder::from(table_scan(Some("test"), &schema, None)?.build()?)
+                .aggregate(Vec::<Expr>::new(), exprs)?
+                .build()
+        };
+
+        assert_optimized_plan_equal!(
+            plan(
+                DataType::Int64,
+                vec![
+                    sum(col("a")),
+                    sum(col("a") + lit(2i64)).alias("two"),
+                    sum(col("a") + lit(3i64)).alias("three"),
+                ],
+            )?,
+            @r"
+        Projection: sum(test.a), sum(test.a) + Int64(2) * CAST(count(test.a) AS Int64) AS two, sum(test.a) + Int64(3) * CAST(count(test.a) AS Int64) AS three
+          Aggregate: groupBy=[[]], aggr=[[sum(test.a), count(test.a)]]
+            TableScan: test
+        "
+        )?;
+        let five = || lit(ScalarValue::Decimal128(Some(5), 3, 1));
+        let sums = || vec![sum(col("a")), sum(col("a") + five())];
+        assert_optimized_plan_equal!(
+            plan(DataType::Decimal128(15, 2), sums())?,
+            @r"
+        Projection: sum(test.a), sum(test.a) + Decimal128(0.5,3,1) * CAST(count(test.a) AS Decimal128(3, 1)) AS sum(test.a + Decimal128(0.5,3,1))
+          Aggregate: groupBy=[[]], aggr=[[sum(test.a), count(test.a)]]
+            TableScan: test
+        "
+        )?;
+        assert_optimized_plan_equal!(
+            plan(DataType::Decimal128(30, 2), sums())?,
+            @r"
+        Aggregate: groupBy=[[]], aggr=[[sum(test.a), sum(test.a + Decimal128(0.5,3,1))]]
+          TableScan: test
+        "
+        )?;
+        Ok(())
+    }
+
     #[test]
     fn test_simplify_optimized_plan_with_or() -> Result<()> {
         let table_scan = test_table_scan();

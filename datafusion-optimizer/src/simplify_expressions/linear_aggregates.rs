@@ -16,9 +16,11 @@
 // under the License.
 
 // Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
+
 //! Simplification to refactor multiple aggregate functions to use the same aggregate function
 
-use datafusion_common::{DFSchema, HashMap};
+use arrow::datatypes::DataType;
+use datafusion_common::{DFSchema, HashMap, Result};
 use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams};
 use datafusion_expr::{BinaryExpr, Expr, ExprSchemable, cast};
 use datafusion_expr_common::operator::Operator;
@@ -56,7 +58,7 @@ const DUPLICATE_THRESHOLD: usize = 2;
 pub(super) fn rewrite_multiple_linear_aggregates(
     agg_expr: &mut [Expr],
     input: &DFSchema,
-) -> datafusion_common::Result<bool> {
+) -> Result<bool> {
     // map <expr>: count of expressions that have a common argument
     let mut common_args = HashMap::new();
 
@@ -98,7 +100,9 @@ pub(super) fn rewrite_multiple_linear_aggregates(
 
         // Not enough common expressions to make it worth rewriting
         let common = (&agg_function.func, expr_literal.expr());
-        if common_args.get(&common).unwrap_or(&0) < &DUPLICATE_THRESHOLD {
+        if common_args.get(&common).unwrap_or(&0) < &DUPLICATE_THRESHOLD
+            || !sums_alone(&expr_literal, input)?
+        {
             continue;
         }
 
@@ -148,6 +152,19 @@ fn aggregate(expr: &Expr) -> Option<&AggregateFunction> {
         Expr::Alias(alias) => aggregate(&alias.expr),
         _ => None,
     }
+}
+
+/// Whether a DECIMAL argument's own sum stays within 38 digits, however many rows it is
+/// of: `sum(x - c)` may where `sum(x)`, written with as many places, doesn't.
+fn sums_alone(of: &ExprLiteral, input: &DFSchema) -> Result<bool> {
+    let DataType::Decimal128(digits, places) = of.expr().get_type(input)? else {
+        return Ok(true);
+    };
+    let more = match of.lit().get_type(input)? {
+        DataType::Decimal128(_, wanted) => (wanted as i16 - places as i16).max(0),
+        _ => 0,
+    };
+    Ok(digits as i16 + more <= 20) // (and 10^18 rows)
 }
 
 /// Returns Some(&Expr) with the single argument if this is a suitable candidate
