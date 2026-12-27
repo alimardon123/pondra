@@ -126,6 +126,15 @@ SELECT (SELECT 1, 2)
 query error 42P20 window functions are not allowed here
 SELECT x FROM (VALUES (1)) t(x) WHERE row_number() OVER () = 1
 
+query error 42P20 window function row_number requires an OVER clause
+SELECT row_number() FROM (VALUES (1)) t(x)
+
+query error 42883 function nth_value takes a value and which row's
+SELECT nth_value(x) OVER () FROM (VALUES (1)) t(x)
+
+query error 22014 argument of ntile must be greater than zero
+SELECT ntile(0) OVER () FROM (VALUES (1)) t(x)
+
 query error 42P20 Invalid window frame
 SELECT sum(x) OVER (ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING) FROM (VALUES (1)) t(x)
 
@@ -149,3 +158,9 @@ SELECT 'ſ', 'K', length('ſK')
 
 query error P0001 Cannot coerce arithmetic expression, got Null
 SELECT error('Cannot coerce arithmetic expression, got Null')
+
+# (a whole number's rounding keeps its digits, and cast_to_type rounds as the cast it stands for)
+query IIIT
+SELECT round_even(9007199254740993, 0), round_even(25, -1), cast_to_type(1.5::DOUBLE, 5), cast_to_type(TIMESTAMP '2024-01-02 03:04:05.120', 'x')
+----
+9007199254740993 20 2 2024-01-02 03:04:05.12

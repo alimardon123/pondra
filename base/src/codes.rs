@@ -753,6 +753,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("already has a column") => "42701",                                           // duplicate_column (ALTER TABLE … ADD or RENAME COLUMN)
         _ if has("already exists") || has("exists already") => "42P07",                        // duplicate_table
         _ if has("multiple primary keys") => "42P16",                                          // invalid_table_definition
+        _ if has("ntile requires a positive integer") || has("argument of ntile must be greater") => "22014",
         _ if has("divide by zero") || has("division by zero") => "22012",                       // division_by_zero
         _ if has("field position must not be zero") => "22023",                                // invalid_parameter_value (split_part's field 0, Postgres's code)
         _ if has("unsupported date_trunc granularity") => "22023", // invalid_parameter_value (a unit date_trunc doesn't know; before the words a unit's own quoted text may carry)

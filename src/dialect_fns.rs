@@ -99,6 +99,11 @@ pub fn hinted<'a>(e: datafusion::error::DataFusionError, names: impl IntoIterato
     if matches!(name.as_str(), "hop" | "session") {
         return placed(windows_place("0A000", format!("{}(…) isn't taken here.", name.to_uppercase())));
     }
+    // (Postgres's words for a window function that is given no window)
+    if matches!(name.as_str(), "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" | "ntile" | "lag" | "lead") {
+        let said = format!("window function {name} requires an OVER clause: {name}(…) OVER (ORDER BY …)");
+        return crate::codes::for_datafusion(crate::codes::coded("42P20", said));
+    }
     // (a function the spark set adds, in a build without it: refused by name, not hinted; `kept::spark_function`)
     if let Some(why) = crate::kept::spark_function(&name, cfg!(feature = "spark")) {
         return crate::codes::for_datafusion(crate::codes::coded("0A000", why));
@@ -1938,6 +1943,7 @@ mod tests {
         let said = |n: &str| hinted(unknown(n), names).to_string();
         assert!(said("len").ends_with("Invalid function 'len'.\nDid you mean 'length'?"), "{}", said("len"));
         assert!(said("nope").ends_with("Invalid function 'nope'."), "{}", said("nope"));
+        assert!(said("row_number").contains("window function row_number requires an OVER clause"), "{}", said("row_number"));
         assert_eq!(hinted(unknown("len"), names).diagnostic().and_then(|d| d.span), span, "where it stood");
         let field = |r: Option<&str>, n: &str| match r { Some(r) => Column::new(Some(datafusion::common::TableReference::bare(r)), n), None => Column::new_unqualified(n) };
         let missing = |r: &str, f: Column| DataFusionError::SchemaError(Box::new(SchemaError::FieldNotFound { field: Box::new(f), valid_fields: vec![field(Some(r), "id"), field(Some(r), "category")] }), Box::new(None));
