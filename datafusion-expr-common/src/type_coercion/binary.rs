@@ -2045,24 +2045,13 @@ fn temporal_math_coercion(
             Some((Interval(MonthDayNano), Date64))
         }
         // Coerce Date + time -> timestamp + Duration
-        (Date32, Time32(_)) => Some((Timestamp(Nanosecond, None), Duration(Nanosecond))),
-        (Time32(_), Date32) => Some((Duration(Nanosecond), Timestamp(Nanosecond, None))),
-
-        // (in the unit the time has: a moment of nanoseconds ends in 2262)
-        (Date32, Time64(Microsecond)) => {
+        // (of microseconds, whatever the time's unit: a moment of nanoseconds ends in 2262)
+        (Date32 | Date64, Time32(_) | Time64(_)) => {
             Some((Timestamp(Microsecond, None), Duration(Microsecond)))
         }
-        (Time64(Microsecond), Date32) => {
+        (Time32(_) | Time64(_), Date32 | Date64) => {
             Some((Duration(Microsecond), Timestamp(Microsecond, None)))
         }
-        (Date32, Time64(_)) => Some((Timestamp(Nanosecond, None), Duration(Nanosecond))),
-        (Time64(_), Date32) => Some((Duration(Nanosecond), Timestamp(Nanosecond, None))),
-
-        (Date64, Time32(_)) => Some((Timestamp(Nanosecond, None), Duration(Nanosecond))),
-        (Time32(_), Date64) => Some((Duration(Nanosecond), Timestamp(Nanosecond, None))),
-
-        (Date64, Time64(_)) => Some((Timestamp(Nanosecond, None), Duration(Nanosecond))),
-        (Time64(_), Date64) => Some((Duration(Nanosecond), Timestamp(Nanosecond, None))),
 
         // Coerce Duration to match Timestamp's unit,
         // e.g. Timestamp(ms) + Duration(s) → Timestamp(ms) + Duration(ms)

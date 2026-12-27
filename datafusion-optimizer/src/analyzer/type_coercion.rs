@@ -486,31 +486,31 @@ impl<'a> TypeCoercionRewriter<'a> {
                 cast(expr, Interval(IntervalUnit::MonthDayNano))
             }
             // These might seem to be a bit convoluted, however for arrow to do date + time arithmetic
-            // date must be cast to Timestamp(Nanosecond) and time cast to Duration(Nanosecond)
+            // date must be cast to Timestamp(Microsecond) and time cast to Duration(Microsecond)
             // (they must be the same timeunit).
             //
-            // For Time32/64 we first need to cast to an Int64, convert that to nanoseconds based
+            // For Time32/64 we first need to cast to an Int64, convert that to microseconds based
             // on the time unit, then cast that to duration.
             //
             // Time + date -> timestamp or
             (
                 Operator::Plus | Operator::Minus,
                 Time32(_) | Time64(_),
-                Duration(TimeUnit::Nanosecond),
-                Timestamp(TimeUnit::Nanosecond, None),
-            ) => {
-                // cast to int64, convert to nanoseconds
-                let expr = time_to_nanos(expr, left_current_type)?;
-                // cast to duration
-                cast(expr, Duration(TimeUnit::Nanosecond))
-            }
-            // The same in microseconds, which a time of day is a count of
-            (
-                Operator::Plus | Operator::Minus,
-                Time64(TimeUnit::Microsecond),
-                to @ Duration(TimeUnit::Microsecond),
+                Duration(TimeUnit::Microsecond),
                 Timestamp(TimeUnit::Microsecond, None),
-            ) => cast(cast(expr, Int64), (*to).clone()),
+            ) => {
+                // cast to int64, convert to microseconds
+                let expr = match left_current_type {
+                    Time32(TimeUnit::Second) => {
+                        cast(cast(expr, Int32), Int64) * lit(1_000_000_i64)
+                    }
+                    Time32(_) => cast(cast(expr, Int32), Int64) * lit(1_000_i64),
+                    Time64(TimeUnit::Microsecond) => cast(expr, Int64),
+                    _ => cast(expr, Int64) / lit(1_000_i64),
+                };
+                // cast to duration
+                cast(expr, Duration(TimeUnit::Microsecond))
+            }
             // Similar to above, for arrow to do time - time we need to convert to an interval.
             // To do that we first need to cast to an Int64, convert that to nanoseconds based
             // on the time unit, then cast that to duration, then finally cast to an interval.
@@ -2223,7 +2223,7 @@ mod test {
         Ok(())
     }
 
-    /// A DATE and a time of day are a moment of the time's own unit.
+    /// A DATE and a time of day are a moment of microseconds, whatever the time's unit.
     #[test]
     fn binary_op_date32_op_time() -> Result<()> {
         let day = || lit(ScalarValue::Date32(Some(400_000)));
@@ -2237,6 +2237,18 @@ mod test {
             (
                 time() + day(),
                 "CAST(CAST(Time64Microsecond(\"36000000001\") AS Int64) AS Duration(µs)) + CAST(Date32(\"3065-03-01\") AS Timestamp(µs))",
+            ),
+            (
+                day() - lit(ScalarValue::Time64Nanosecond(Some(36_000_000_001_999))),
+                "CAST(Date32(\"3065-03-01\") AS Timestamp(µs)) - CAST(CAST(Time64Nanosecond(\"36000000001999\") AS Int64) / Int64(1000) AS Duration(µs))",
+            ),
+            (
+                day() + lit(ScalarValue::Time32Second(Some(36_000))),
+                "CAST(Date32(\"3065-03-01\") AS Timestamp(µs)) + CAST(CAST(CAST(Time32Second(\"36000\") AS Int32) AS Int64) * Int64(1000000) AS Duration(µs))",
+            ),
+            (
+                day() + lit(ScalarValue::Time32Millisecond(Some(36_000_001))),
+                "CAST(Date32(\"3065-03-01\") AS Timestamp(µs)) + CAST(CAST(CAST(Time32Millisecond(\"36000001\") AS Int32) AS Int64) * Int64(1000) AS Duration(µs))",
             ),
         ] {
             let done = expr.rewrite(&mut TypeCoercionRewriter::new(&schema)).data()?;
