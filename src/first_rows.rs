@@ -232,7 +232,7 @@ impl ExecutionPlan for FirstRowsExec {
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> { vec![&self.input] }
 
     fn required_input_distribution(&self) -> Vec<Distribution> {
-        vec![if self.whole { Distribution::HashPartitioned(self.of.by.clone()) } else { Distribution::UnspecifiedDistribution }]
+        vec![if self.whole { Distribution::KeyPartitioned(self.of.by.clone()) } else { Distribution::UnspecifiedDistribution }]
     }
 
     fn apply_expressions(&self, f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
