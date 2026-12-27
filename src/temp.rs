@@ -1439,7 +1439,7 @@ fn once<'a>(name: &str, meta: &'a TableMeta) -> Vec<(String, &'a [String])> {
 /// Rows put in a temporary table together, and the values they hold of what it gives once (`once`), by hash: a row more is looked for
 /// there, and the rows themselves aren't read again.
 #[derive(Clone)]
-struct Part {
+pub(crate) struct Part {
     rows: RecordBatch,            // the table's columns, then its system columns (`sys.rs`)
     held: Arc<[Vec<(u64, i64)>]>, // for each of `once`: a value's hash and its row's id, by hash (one that is NULL holds nothing)
     bytes: usize,
