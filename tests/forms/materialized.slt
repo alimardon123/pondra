@@ -985,3 +985,132 @@ up_to full
 # (one with no table to follow is refused, as it always was)
 statement error 0A000
 CREATE MATERIALIZED VIEW no_table AS SELECT s FROM generate_series(1, 3) AS g(s)
+# (one whose HAVING, answers or ORDER BY ask a subquery runs whole: kept from each change, no read of it could finish its rows, 42P01)
+statement ok
+CREATE TABLE asked (g INT, x INT, y DOUBLE)
+
+statement ok
+INSERT INTO asked VALUES (1, 1, 1), (1, 5, 2.5), (2, 3, 'NaN'), (2, 7, 4), (3, NULL, 'Infinity'), (3, 2, 8), (4, 2, NULL)
+
+statement ok
+CREATE MATERIALIZED VIEW above AS SELECT g, max(x) AS m FROM asked GROUP BY g HAVING max(x) > (SELECT min(x) FROM asked WHERE g = 2)
+
+statement ok
+CREATE MATERIALIZED VIEW among AS SELECT g, max(x) AS m, (SELECT count(*) FROM asked) AS n FROM asked GROUP BY g HAVING max(x) IN (SELECT x FROM asked WHERE g = 2)
+
+query II
+SELECT g, m FROM above ORDER BY g
+----
+1 5
+2 7
+
+query III
+SELECT g, m, n FROM among ORDER BY g
+----
+2 7 7
+
+# (a sum, an average or a variance that met a NaN or an infinity stays one whatever is taken back: the group is worked out again)
+statement ok
+CREATE MATERIALIZED VIEW measured AS SELECT g, count(*) AS n, sum(y) AS s, avg(y) AS a, stddev_pop(y) AS d FROM asked GROUP BY g
+
+statement ok
+CREATE MATERIALIZED VIEW doubled AS SELECT g, s * 2 AS twice FROM measured
+
+query IIRRR
+SELECT g, n, s, a, d FROM measured ORDER BY g
+----
+1 2 3.5 1.75 0.75
+2 2 NaN NaN NaN
+3 2 Infinity Infinity NaN
+4 1 NULL NULL NULL
+
+statement ok
+UPDATE asked SET y = 2 WHERE g = 2 AND x = 3
+
+statement ok
+DELETE FROM asked WHERE g = 3 AND x IS NULL
+
+query IIRRR
+SELECT g, n, s, a, d FROM measured ORDER BY g
+----
+1 2 3.5 1.75 0.75
+2 2 6 3 1
+3 1 8 8 0
+4 1 NULL NULL NULL
+
+statement ok
+REFRESH MATERIALIZED VIEW doubled
+
+query IR
+SELECT g, twice FROM doubled ORDER BY g
+----
+1 7
+2 12
+3 16
+4 NULL
+
+statement ok
+REFRESH MATERIALIZED VIEW above
+
+statement ok
+REFRESH MATERIALIZED VIEW among
+
+query III
+SELECT g, m, n FROM among ORDER BY g
+----
+2 7 6
+
+query TTT
+SELECT name, refresh, split_part(reason, ':', 1) FROM pondra.flows WHERE name IN ('above', 'among') ORDER BY name
+----
+above full a subquery among its answers, in its HAVING or its ORDER BY reads other rows than its groups'
+among full a subquery among its answers, in its HAVING or its ORDER BY reads other rows than its groups'
+
+query T
+SELECT refresh FROM pondra.flows WHERE name = 'measured'
+----
+incremental
+
+# The first rows of a JSONB key kept from the change: `1.0` and `1` are one key, however each is written
+statement ok
+CREATE TABLE jt (id BIGINT, j JSONB)
+
+statement ok
+INSERT INTO jt VALUES (1,'1.0')
+
+statement ok
+CREATE MATERIALIZED VIEW jt_one AS SELECT id, j FROM (SELECT id, j, row_number() OVER (PARTITION BY j ORDER BY id DESC) AS r FROM jt) WHERE r <= 1
+
+statement ok
+CREATE MATERIALIZED VIEW jt_last AS SELECT DISTINCT ON (j) j, id FROM jt ORDER BY j, id DESC
+
+statement ok
+CREATE MATERIALIZED VIEW jt_two AS SELECT id, j, r FROM (SELECT id, j, rank() OVER (PARTITION BY j ORDER BY id DESC) AS r FROM jt) WHERE r <= 2
+
+statement ok
+INSERT INTO jt VALUES (2,'1')
+
+statement ok
+REFRESH MATERIALIZED VIEW jt_one
+
+statement ok
+REFRESH MATERIALIZED VIEW jt_last
+
+statement ok
+REFRESH MATERIALIZED VIEW jt_two
+
+query IT
+SELECT * FROM jt_one ORDER BY id
+----
+2 1
+
+query TI
+SELECT * FROM jt_last ORDER BY id
+----
+1 2
+
+query ITI
+SELECT * FROM jt_two ORDER BY id
+----
+1 1.0 2
+2 1 1
