@@ -1,5 +1,5 @@
 {
-  "query_words": ["select", "from", "with", "values", "table", "show", "describe", "summarize", "explain", "pivot"],
+  "query_words": ["select", "from", "with", "values", "table", "show", "describe", "summarize", "explain", "pivot", "unpivot"],
   "ways": [
     {"label": "SQL", "lang": "sql", "query": "{sql};", "statement": "{sql};"},
     {"label": "Python", "lang": "python", "first": "import pondra\nfrom pondra import col, lit\n\ndb = pondra.connect(\"http://localhost:8080\")",
