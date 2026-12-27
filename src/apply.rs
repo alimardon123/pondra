@@ -1787,6 +1787,13 @@ fn step_json(s: &Step) -> Value {
     v
 }
 
+/// A step as an apply's record has it once it ran: with the milliseconds it took.
+fn step_ran(s: &Step, began: crate::clock::Instant) -> Value {
+    let mut step = step_json(s);
+    step["ms"] = j!(began.elapsed().as_millis() as u64);
+    step
+}
+
 /// The apply's statements, then its record of what it left declared, then the tests.
 async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, who: Who, test: bool, secrets: &BTreeMap<String, String>) -> Result<()> {
     let mut values: HashMap<String, Value> = p.values.clone();
@@ -1798,14 +1805,16 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
     let ran = plan.steps.iter().position(|s| s.mark == "▶");
     let added: Vec<&Step> = plan.steps.iter().take(ran.unwrap_or(0)).collect();
     for (i, s) in added.iter().enumerate() {
+        let began = crate::clock::Instant::now();
         for (j, sql) in s.sql.iter().enumerate() {
             script(app, sql, &values, who.clone(), Some(format!("{job}:a{i}.{j}"))).await.with_context(|| format!("{} {}: {}", s.kind, s.name, first_line(sql)))?;
         }
-        record.steps.push(step_json(s));
+        record.steps.push(step_ran(s, began));
     }
     let mut steps = plan.steps.clone();
     let once: Vec<Step> = steps.iter().filter(|s| s.mark == "▶").cloned().collect();
     for m in &once {
+        let began = crate::clock::Instant::now();
         // (each under a job of its own, so one run again writes once)
         if let Some(sql) = m.sql.first() {
             script(app, sql, &values, who.clone(), Some(format!("{}:{}:{}", m.kind, p.name, m.name))).await.with_context(|| format!("{} {}", m.kind, m.name))?;
@@ -1821,7 +1830,7 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
             let entry = j!({"migration": migration_key(&p.name, &m.name), "print": print, "was": m.was});
             crate::write::on_node_as(app, crate::write::Stmt::Ddl(vec![crate::ddl::Ddl::Apply { claim: false, after: record.n, record: json(&entry) }]), None, false, &who.asker()).await?;
         }
-        record.steps.push(j!({"mark": m.mark, "kind": m.kind, "name": m.name, "what": what}));
+        record.steps.push(j!({"mark": m.mark, "kind": m.kind, "name": m.name, "what": what, "ms": began.elapsed().as_millis() as u64}));
     }
     if !once.is_empty() {
         let branch = crate::branch::is_clone(&app.lake).await?;
@@ -1830,7 +1839,7 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
         steps = again.steps;
     }
     for (i, s) in steps.iter().filter(|s| s.mark != "▶" && s.mark != "!").enumerate() {
-        let mut what = None;
+        let (mut what, began) = (None, crate::clock::Instant::now());
         if s.sql.len() > 1 && matches!(s.kind.as_str(), "view" | "materialized view") {
             let made = together(app, &s.sql, &values, &who, format!("{job}:b{i}")).await.with_context(|| format!("{} {}", s.kind, s.name))?;
             // (told only once the first of them was made, where the plan couldn't)
@@ -1849,7 +1858,7 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
                 }
             }
         }
-        record.steps.push(step_json(&what.map_or_else(|| s.clone(), |what| Step { what, ..s.clone() })));
+        record.steps.push(step_ran(&what.map_or_else(|| s.clone(), |what| Step { what, ..s.clone() }), began));
     }
     let now = current(&app.lake).await?;
     let print = |sql: &str| fingerprint(sql, &HashMap::new(), &BTreeMap::new());

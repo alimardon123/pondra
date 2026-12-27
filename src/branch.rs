@@ -1267,6 +1267,7 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
     let mut lifts = vec![]; // (protected, lifted_at in µs, lifted_by), per row: a lifted protection shows until it is set again
     let mut bindings = vec![]; // (the database's default setting for a rename's readers, if it has one)
     let mut approvals = vec![]; // (whether its plans wait for an approval: `approval`)
+    let mut without = vec![]; // (the tables a branch's maker may not read, which came with no rows: `without_rows`)
     let mut waits = vec![]; // (a branch's attachment not yet bound here: `waiting`, listed with the folder it names)
     // (why this lake's last move out of memory failed, as it stayed in memory; NULL otherwise)
     let failed = lake.node.move_failed.get().cloned();
@@ -1274,6 +1275,7 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
         let b = l.cat.get::<Bases>(BASES).await.ok().flatten();
         let branches = l.cat.scan::<Pin>("pn/", "pn0").await.map(|p| p.len()).unwrap_or(0);
         let owner = b.as_ref().and_then(|b| b.owner.clone());
+        without.push(b.as_ref().filter(|b| !b.withheld.is_empty()).map(|b| b.withheld.join(", ")));
         rows.push((name.clone(), l.url.clone(), b.as_ref().map(|b| named(&b.base)), b.map(|b| b.at_ms as i64 * 1000), branches as i64, owner));
         bindings.push(l.cat.get::<crate::ddl::Binding>(crate::ddl::DEFAULT_KEY).await.ok().flatten().map(|b| b.word()));
         // (a lifted protection is one `ALTER … SET (protected = false)` stamped; an approval has its own stamp, so it never reads as lifted)
@@ -1288,6 +1290,7 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
     for (name, a) in crate::ddl::ATTACHMENTS.all(&lake.cat).await?.into_iter().filter(|(_, a)| a.waiting) {
         rows.push((name, a.dir, None, None, 0, None));
         bindings.push(None);
+        without.push(None);
         lifts.push((false, None, None));
         approvals.push(false);
         waits.push(true);
@@ -1306,6 +1309,7 @@ pub async fn databases(lake: &Lake, scope: &crate::rights::Scope) -> Result<data
         ("lifted_by", Arc::new(lifts.iter().map(|l| l.2.clone()).collect::<StringArray>()) as ArrayRef),
         ("binding", Arc::new(bindings.into_iter().collect::<StringArray>()) as ArrayRef),
         ("waiting", Arc::new(waits.into_iter().map(Some).collect::<BooleanArray>()) as ArrayRef), // (a branch's copy not yet bound here)
+        ("without_rows", Arc::new(without.into_iter().collect::<StringArray>()) as ArrayRef),
         // (row 0 is this lake, the only one a move out of memory is about)
         ("move_failed", Arc::new(std::iter::once(failed).chain(std::iter::repeat(None)).take(rows.len()).collect::<StringArray>()) as ArrayRef),
     ])?)
