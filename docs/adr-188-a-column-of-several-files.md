@@ -6,7 +6,8 @@
 
 `SELECT … FROM 'sales/*.csv'` was refused as soon as two files gave a column two types: `Fail to merge schema field 'amount' because the from data_type =
 Float64 does not equal Int64`. January's amounts are whole and February's aren't; one export writes `10:00:00` and the next `10:00:00.25`. It was so for CSV,
-JSON, Parquet and Arrow files, with `types` that said what the column is, too. DuckDB reads all of these.
+JSON, Parquet and Arrow files, with `types` that said what the column is, too. DuckDB reads all of these. Where the first file alone had the 1,000 rows
+that a guess looks at, the second one was never looked at, and its first `2.5` was refused as no whole number.
 
 And the guess of a small file's types was most of a query over it. A CSV's cells each went through nine regular expressions, which are compiled
 anew for every file; a JSON object was made in full, and a set of types for each of its values. Of the 21 ms of a sum over a CSV of 1,000 rows and
@@ -25,12 +26,13 @@ anew for every file; a JSON object was made in full, and a set of types for each
    can be cast to as well: a list, a UUID, a BYTEA, an INTERVAL, and the key of a folder (`n=01`).
 4. **A file's own figures count only where its type is the table's.** A Parquet file's smallest and largest values of such a column are of the
    file's type, so they are left out of the plan, and its rows are read.
-5. **The types are guessed in one pass** (`csv_guess.rs`, `json_guess.rs`): a cell or a value adds what it can be to its column's few bits, and nothing is made of
+5. **Each file is looked at**, the first sixteen, by its own first 1,000 records, all at the same time: a folder of sixteen in a bucket takes one round trip.
+6. **The types are guessed in one pass** (`csv_guess.rs`, `json_guess.rs`): a cell or a value adds what it can be to its column's few bits, and nothing is made of
    it. They are Arrow's types by test: every pair of some fifty texts is compared with Arrow's own inference, and what the pass can't read
    (a broken quote, a line that is no object) goes to Arrow's, which words the refusal.
 
-Not done: a later file is known by its first 1,000 records, as the first one is, so a value past them that isn't of the type is refused, with the column, the
-file, and what to write.
+Not done: a value past a file's first 1,000 records, or in the seventeenth file, that isn't of the type is still refused, with the column, the file, and
+what to write.
 
 ## What it gives
 

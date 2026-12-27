@@ -757,40 +757,40 @@ async fn noted(format: &dyn FileFormat, state: &dyn datafusion::catalog::Session
     Ok(crate::file_types::stored(&each))
 }
 
-/// A CSV's columns, as the first records of its files show them (`csv_guess`): of the first file, and of those after it while there are
-/// fewer of them than a guess asks. What `csv_guess` doesn't read is DataFusion's to refuse, in its own words.
+/// The columns of CSV files, as the first records of each show them.
 async fn csv_schema(csv: &CsvFormat, state: &dyn datafusion::catalog::Session, store: &Arc<dyn ObjectStore>, files: &[ObjectMeta]) -> datafusion::error::Result<SchemaRef> {
+    let mut each = vec![];
+    for f in files {
+        each.push(csv_file_schema(csv, state, store, f));
+    }
+    Ok(Arc::new(crate::file_types::guessed(futures::future::try_join_all(each).await?)))
+}
+
+/// One CSV's columns (`csv_guess`). What `csv_guess` doesn't read is DataFusion's to refuse, in its own words.
+async fn csv_file_schema(csv: &CsvFormat, state: &dyn datafusion::catalog::Session, store: &Arc<dyn ObjectStore>, f: &ObjectMeta) -> datafusion::error::Result<Schema> {
     use datafusion::datasource::file_format::DEFAULT_SCHEMA_INFER_MAX_RECORD;
     use datafusion::object_store::ObjectStoreExt;
     let most = csv.options().schema_infer_max_rec.unwrap_or(DEFAULT_SCHEMA_INFER_MAX_RECORD);
     let header = csv.options().has_header.unwrap_or(true);
-    let (mut each, mut left) = (vec![], most);
-    for f in files {
-        let named = |e: DataFusionError| e.context(format!("Error when processing CSV file {}", f.location));
-        let read = store.get(&f.location).await.map_err(|e| named(DataFusionError::ObjectStore(Box::new(e))))?;
-        let mut pieces = crate::file_shape::pieces_of(read.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e))).boxed(), csv).map_err(named)?;
-        let (mut guess, mut seen) = (crate::csv_guess::Guess::new(csv.options()), vec![]);
-        while let Some(g) = &mut guess {
-            let piece = pieces.try_next().await.map_err(named)?;
-            let done = g.feed(piece.as_deref().unwrap_or_default(), piece.is_none(), left, header);
-            seen.extend(piece);
-            match done {
-                Some(true) => break,
-                Some(false) => {}
-                None => guess = None,
-            }
-        }
-        let (schema, records) = match guess {
-            Some(g) => (g.columns(header, most > 0), g.records(header)),
-            None => csv.infer_schema_from_stream(state, left, futures::stream::iter(seen).map(Ok).chain(pieces)).await.map_err(named)?,
-        };
-        each.push(renamed(schema, header));
-        left -= records.min(left);
-        if left == 0 {
-            break;
+    let named = |e: DataFusionError| e.context(format!("Error when processing CSV file {}", f.location));
+    let read = store.get(&f.location).await.map_err(|e| named(DataFusionError::ObjectStore(Box::new(e))))?;
+    let mut pieces = crate::file_shape::pieces_of(read.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e))).boxed(), csv).map_err(named)?;
+    let (mut guess, mut seen) = (crate::csv_guess::Guess::new(csv.options()), vec![]);
+    while let Some(g) = &mut guess {
+        let piece = pieces.try_next().await.map_err(named)?;
+        let done = g.feed(piece.as_deref().unwrap_or_default(), piece.is_none(), most, header);
+        seen.extend(piece);
+        match done {
+            Some(true) => break,
+            Some(false) => {}
+            None => guess = None,
         }
     }
-    Ok(Arc::new(crate::file_types::guessed(each)))
+    let schema = match guess {
+        Some(g) => g.columns(header, most > 0),
+        None => csv.infer_schema_from_stream(state, most, futures::stream::iter(seen).map(Ok).chain(pieces)).await.map_err(named)?.0,
+    };
+    Ok(renamed(schema, header))
 }
 
 /// `schema` with its columns named as `csv_names` names a CSV's (`header`: its first line is a header).
@@ -1415,6 +1415,26 @@ mod tests {
                 seen.extend((0..late.len()).filter(|&i| late.is_valid(i)).map(|i| late.value(i).to_string()));
             }
             assert_eq!(seen, ["zz"], "{name}");
+        }
+    }
+
+    /// Each file's own first rows are looked at, however many the file before it has: whole numbers there, a number with a point here.
+    #[tokio::test]
+    async fn a_file_after_a_long_one_is_looked_at_too() {
+        use datafusion::arrow::array::Float64Array;
+        let ctx = SessionContext::new();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let csv: String = std::iter::once("n\n".to_string()).chain((0..1500).map(|i| format!("{i}\n"))).collect();
+        let json: String = (0..1500).map(|i| format!("{{\"n\": {i}}}\n")).collect();
+        for (name, text) in [("1.csv", csv.as_str()), ("2.csv", "n\n0.5\n"), ("1.json", json.as_str()), ("2.json", "{\"n\": 0.5}\n")] {
+            store.put(&Path::from(format!("l/{name}")), PutPayload::from(bytes::Bytes::from(text.to_string()))).await.unwrap();
+        }
+        ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
+        for format in ["csv", "json"] {
+            let spec = Spec { urls: vec![format!("mem:///l/*.{format}")], format: format.to_string(), options: BTreeMap::new() };
+            let read = read_all(&ctx, &spec).await.unwrap();
+            let sum: f64 = read.iter().flat_map(|b| b.column(0).as_any().downcast_ref::<Float64Array>().unwrap().values().to_vec()).sum();
+            assert_eq!(sum, 1_124_250.5, "{format}");
         }
     }
 

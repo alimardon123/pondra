@@ -47,10 +47,9 @@ impl Shape {
     }
 }
 
-/// The columns of the first `most` objects of `text`, one a line, and how many it holds of them. None where a line isn't one, which is
-/// Arrow's to refuse, in its words.
-pub(crate) fn guess(text: &[u8], most: usize) -> Option<(Schema, usize)> {
-    let (mut all, mut read) = (Shape::Object(vec![]), 0);
+/// The columns of the first `most` objects of `text`, one a line. None where a line isn't one, which is Arrow's to refuse, in its words.
+pub(crate) fn guess(text: &[u8], most: usize) -> Option<Schema> {
+    let mut all = Shape::Object(vec![]);
     for line in text.split(|b| *b == b'\n').map(<[u8]>::trim_ascii).filter(|l| !l.is_empty()).take(most) {
         if line[0] != b'{' {
             return None;
@@ -58,10 +57,9 @@ pub(crate) fn guess(text: &[u8], most: usize) -> Option<(Schema, usize)> {
         let mut json = serde_json::Deserializer::from_slice(line);
         Seen(&mut all).deserialize(&mut json).ok()?;
         json.end().ok()?;
-        read += 1;
     }
     let Shape::Object(fields) = all else { return None };
-    Some((Schema::new(fields.iter().map(|(name, f)| Field::new(name, f.data_type(), true)).collect::<Vec<_>>()), read))
+    Some(Schema::new(fields.iter().map(|(name, f)| Field::new(name, f.data_type(), true)).collect::<Vec<_>>()))
 }
 
 /// Reads one value into what its place has held.
@@ -185,22 +183,22 @@ mod tests {
                 let text = format!("{{\"k\": 1, \"v\": {a}}}\n\n  {{\"w\": {b}, \"v\": {b}, \"k\": 2}}  \n{{\"k\": {a}, \"v\": null}}");
                 let ours = guess(text.as_bytes(), 1000).unwrap();
                 // (it refuses, or gives text for, a list or an object beside another value: this gives text)
-                let theirs = infer_json_schema(text.as_bytes(), Some(1000));
+                let theirs = infer_json_schema(text.as_bytes(), Some(1000)).map(|(columns, _)| columns);
                 let nested = |v: &str| v.starts_with(['[', '{']);
                 if nested(a) == nested(b) && a.starts_with('[') == b.starts_with('[') && !nested(a) {
                     assert_eq!(ours, theirs.unwrap(), "{text}");
                     same += 1;
                 } else if let Ok(theirs) = theirs {
-                    let kept = theirs.0.field(1).data_type() == ours.0.field(1).data_type();
-                    assert!(kept || *ours.0.field(1).data_type() == DataType::Utf8, "{text}: {:?} for {:?}", ours.0.field(1), theirs.0.field(1));
+                    let kept = theirs.field(1).data_type() == ours.field(1).data_type();
+                    assert!(kept || *ours.field(1).data_type() == DataType::Utf8, "{text}: {:?} for {:?}", ours.field(1), theirs.field(1));
                 }
             }
         }
         assert_eq!(same, 121);
-        assert_eq!(guess(b"{\"a\": 1}\n{\"a\": 2.5}\n", 1).unwrap().0.field(0).data_type(), &DataType::Int64, "no more objects than asked");
+        assert_eq!(guess(b"{\"a\": 1}\n{\"a\": 2.5}\n", 1).unwrap().field(0).data_type(), &DataType::Int64, "no more objects than asked");
         for bad in ["{\"a\": 1", "{\"a\": 1} {\"a\": 2}", "[1]", "5", "{\"a\": \"\\q\"}", "{\"a\": 1}\n{a: 2}"] {
             assert!(guess(bad.as_bytes(), 1000).is_none(), "{bad}");
         }
-        assert_eq!(guess(b"\n \n", 1000).unwrap(), (Schema::empty(), 0));
+        assert_eq!(guess(b"\n \n", 1000).unwrap(), Schema::empty());
     }
 }
