@@ -13,6 +13,8 @@
 //! can be returned, and still land in one commit. A job sent again writes nothing, and its first answer's rows aren't kept,
 //! so it is refused by name (55000) rather than answered with no rows.
 
+pub(crate) mod joined;
+
 use crate::app::App;
 use crate::write::Stmt;
 use anyhow::{bail, Context, Result};
@@ -136,6 +138,14 @@ impl Returning {
         })
     }
 
+    /// The WITH that answers it, where it shows a column of a table beside its own (`joined.rs`).
+    pub async fn joined(&self, app: &App, scope: &crate::rights::Scope) -> Result<Option<joined::Joined>> {
+        if !self.joined {
+            return Ok(None);
+        }
+        Box::pin(joined::of(app, self, scope)).await
+    }
+
     fn word(&self) -> &'static str {
         match self.kind {
             Kind::Insert => "INSERT",
@@ -207,6 +217,9 @@ pub async fn run(app: &App, r: &Returning, files: bool, by: &crate::auth::Princi
 
 /// The columns the answer will have, worked out without writing (a Postgres Describe).
 pub async fn columns(app: &App, r: &Returning, scope: &crate::rights::Scope) -> Result<SchemaRef> {
+    if let Some(joined) = r.joined(app, scope).await? {
+        return Box::pin(joined.columns(app, scope)).await;
+    }
     let stmt = parsed(r)?;
     let (_, shown) = target(app, r, &stmt).await?;
     Ok(answer(app, &r.items(), RecordBatch::new_empty(shown), scope).await?.schema())
@@ -254,9 +267,16 @@ async fn write(app: &App, r: &Returning, table: &str, stmt: Stmt, job: Option<St
 async fn target(app: &App, r: &Returning, stmt: &Stmt) -> Result<(String, SchemaRef)> {
     let table = stmt.table();
     if r.joined && r.items.iter().any(|i| matches!(i, SelectItem::Wildcard(_))) {
-        // (Postgres's `*` is both tables' columns, and the rows a write hands over (`wrote`) are its own table's alone)
+        // (Postgres's `*` is both tables' columns, and the rows a write hands over (`wrote`) are its own table's alone: `joined` answers
+        // the others, but not of a statement it doesn't take apart)
         return Err(crate::codes::coded("0A000", format!("{} … RETURNING * answers the other table's columns too, which isn't supported yet: write RETURNING {table}.* for {table}'s own", r.word())));
     }
+    target_of(app, r, stmt).await
+}
+
+/// `target`, whatever its items ask of the tables beside it.
+async fn target_of(app: &App, r: &Returning, stmt: &Stmt) -> Result<(String, SchemaRef)> {
+    let table = stmt.table();
     // (SQL's order)
     let shown = |meta: &crate::store::TableMeta| -> Result<SchemaRef> { Ok(Arc::new(Schema::new(meta.sql_schema()?.fields().iter().filter(|f| f.name().as_str() != "_deleted").cloned().collect::<Vec<_>>()))) };
     if crate::temp::own(stmt) {

@@ -417,9 +417,10 @@ ORDER BY name;
   eventually adds none.
 - `UNION` in a recursive query stops a pass that adds no new row, so a cycle of rows ends. `UNION ALL` stops
   only when a pass adds no row at all.
-- A part can't read or write a table that a write before it in the same `WITH` changes. A part before the write can. The statement is refused before
-  anything runs. Also refused: a write inside a subquery or another `WITH`, a write or a `FOR UPDATE`
-  in a `WITH RECURSIVE`, and a `MERGE` as a name (write the `MERGE` as the statement itself). Each is `0A000`.
+- An `UPDATE`, a `DELETE` or an upsert can change a table that a write before it in the same `WITH` changes, but not
+  the same rows, and it can't also read that table in a subquery or a join. A query and an `INSERT … SELECT` can.
+- Refused too: a write inside a subquery or another `WITH`, a write or a `FOR UPDATE` in a `WITH RECURSIVE`, and a
+  `MERGE` as a name (write the `MERGE` as the statement itself). Each is `0A000`, and nothing is written.
 
 ## Related
 

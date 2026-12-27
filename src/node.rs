@@ -29026,6 +29026,43 @@ mod tests {
         crate::memory_lake::forget_memory(&app.lake.url);
     }
 
+    /// A RETURNING that shows a table beside the one written: as Postgres counts, names and tells its columns, prepared too, and what
+    /// it isn't answered for is refused by name with nothing written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_returning_shows_the_tables_beside_the_one_written() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut c, _) = Client::open(&door, &[("user", "ann")]).await;
+        for sql in ["CREATE TABLE o(id INT PRIMARY KEY, who INT, n INT)", "CREATE TABLE u(id INT, name TEXT)", "CREATE TABLE bare(id INT, n INT)", "INSERT INTO o VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 5, 40)", "INSERT INTO u VALUES (1, 'ann'), (2, 'bo'), (5, 'x'), (5, 'y')", "INSERT INTO bare VALUES (1, 1)"] {
+            c.ask(sql).await;
+        }
+        let answers: [(&str, &[&str]); 10] = [
+            ("UPDATE o SET n = n + 1 FROM u WHERE u.id = o.who AND o.who < 5 RETURNING o.id, n, name", &["D 1|11|ann", "D 2|21|ann", "D 3|31|bo", "C UPDATE 3"]),
+            ("UPDATE o SET n = 0 FROM u WHERE u.id = o.who AND o.id = 1 RETURNING *", &["D 1|1|0|1|ann", "C UPDATE 1"]),
+            ("DELETE FROM o USING u WHERE u.id = o.who AND o.id = 2 RETURNING u.*, o.n", &["D 1|ann|21", "C DELETE 1"]),
+            // (a row removed answers once, though two rows beside it match)
+            ("DELETE FROM o USING u WHERE u.id = o.who AND o.id = 4 RETURNING o.id, u.id", &["D 4|5", "C DELETE 1"]),
+            ("DELETE FROM o USING u WHERE u.id = o.who AND o.id = 99 RETURNING o.id, u.id", &["C DELETE 0"]),
+            ("UPDATE bare SET n = 2 FROM u WHERE u.id = bare.id RETURNING u.name", &["E 0A000"]),
+            ("UPDATE o SET id = 9 FROM u WHERE u.id = o.who RETURNING u.name", &["E 0A000"]),
+            ("UPDATE o SET n = 5 FROM u WHERE u.id = o.who RETURNING u.nope", &["E 42703"]),
+            ("SELECT n FROM bare", &["D 1", "C SELECT 1"]),
+            ("SELECT * FROM o ORDER BY id", &["D 1|1|0", "D 3|2|31", "C SELECT 2"]),
+        ];
+        for (sql, answer) in answers {
+            let mut told: Vec<String> = c.ask(sql).await.iter().map(|m| if m.starts_with("E ") { m[..7].to_string() } else { m.clone() }).collect();
+            assert_eq!(told.pop().as_deref(), Some("Z I"), "{sql}");
+            told.sort_by_key(|m| (!m.starts_with("D "), m.clone()));
+            assert_eq!(told, answer, "{sql}");
+        }
+        assert_eq!(c.prepared("UPDATE o SET n = 7 FROM u WHERE u.id = o.who AND o.id = 3 RETURNING o.id, u.name, upper(u.name)").await, ["D 3|bo|BO", "C UPDATE 1", "Z I"]);
+        let r = crate::returning::of("UPDATE o SET n = 8 FROM u WHERE u.id = o.who RETURNING o.id, u.name, u.name AS other, u.id").unwrap();
+        let told = crate::returning::columns(&app, &r, &crate::rights::Scope::all()).await.unwrap();
+        assert_eq!(told.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["id", "name", "other", "id"]);
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
     /// Each parameter a Postgres client sends as it connects is its session's setting from its first statement, said back to it
     /// as the connection opens by the one spelling Postgres has, and what a RESET goes back to; one that is no setting, or has
     /// a value none takes, ends the connection by name, and a protocol option is said to be one this server hasn't.

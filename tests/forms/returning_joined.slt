@@ -1,0 +1,220 @@
+# UPDATE … FROM and DELETE … USING whose RETURNING shows a column of a table beside the one written (src/returning/joined.rs).
+# The answers are Postgres 16's.
+
+statement ok
+CREATE TABLE rju (id BIGINT PRIMARY KEY, name TEXT, city TEXT)
+
+statement ok
+CREATE TABLE rjo (id BIGINT PRIMARY KEY, user_id BIGINT, qty BIGINT, note TEXT)
+
+statement ok
+CREATE TABLE rjs (region TEXT, item TEXT, qty BIGINT, PRIMARY KEY (region, item))
+
+statement ok
+CREATE TABLE rjp (item TEXT PRIMARY KEY, price BIGINT, name TEXT)
+
+statement ok
+INSERT INTO rju VALUES (1, 'ann', 'Oslo'), (2, 'bo', 'Rome'), (3, 'cy', NULL)
+
+statement ok
+INSERT INTO rjo VALUES (10, 1, 1, 'a'), (11, 1, 2, 'b'), (12, 2, 3, 'c'), (13, 9, 4, 'd')
+
+statement ok
+INSERT INTO rjs VALUES ('n', 'pie', 5), ('s', 'pie', 6), ('n', 'tea', 7)
+
+statement ok
+INSERT INTO rjp VALUES ('pie', 3, 'Pie'), ('tea', 1, 'Tea')
+
+# another table's column beside the row's own
+query TTT rowsort
+UPDATE rjo SET qty = qty + 10 FROM rju WHERE rju.id = rjo.user_id RETURNING rjo.id, rjo.qty, rju.name
+----
+10 11 ann
+11 12 ann
+12 13 bo
+
+query TTTT
+SELECT * FROM rjo ORDER BY id
+----
+10 1 11 a
+11 1 12 b
+12 2 13 c
+13 9 4 d
+
+# aliases, bare names of either table, expressions of both, a name given
+query TTTTT rowsort
+UPDATE rjo AS o SET qty = o.qty - 10, note = u.city FROM rju u WHERE u.id = o.user_id AND u.id = 1 RETURNING o.id, qty, city, name, upper(u.name) || ' ' || o.note AS said
+----
+10 1 Oslo ann ANN Oslo
+11 2 Oslo ann ANN Oslo
+
+# the new values of the table written, the values read of the other
+query TTT
+UPDATE rjo SET note = rju.name FROM rju WHERE rju.id = rjo.user_id AND rjo.id = 12 RETURNING rjo.note, rju.name, rjo.note = rju.name AS same
+----
+bo bo true
+
+# every column: the table's own, then the others'
+query TTTTTTT
+UPDATE rjo SET qty = 0 FROM rju WHERE rju.id = rjo.user_id AND rjo.id = 12 RETURNING *
+----
+12 2 0 bo 2 bo Rome
+
+query TTT
+UPDATE rjo SET qty = 1 FROM rju u WHERE u.id = rjo.user_id AND rjo.id = 12 RETURNING u.*
+----
+2 bo Rome
+
+query TTTTTT
+UPDATE rjo SET qty = 2 FROM rju u WHERE u.id = rjo.user_id AND rjo.id = 12 RETURNING u.name, rjo.*, u.id
+----
+bo 12 2 2 bo 2
+
+# a subquery beside it, a list of values, a function's rows
+query TTT rowsort
+UPDATE rjo SET qty = s.n FROM (SELECT id, id * 100 AS n FROM rju) s WHERE s.id = rjo.user_id RETURNING rjo.id, s.n, rjo.qty
+----
+10 100 100
+11 100 100
+12 200 200
+
+query TTT rowsort
+UPDATE rjo SET note = v.t FROM (VALUES (10, 'x'), (11, 'y'), (99, 'z')) AS v(i, t) WHERE v.i = rjo.id RETURNING v.i, v.t, rjo.note
+----
+10 x x
+11 y y
+
+query TTT rowsort
+UPDATE rjo SET qty = g FROM generate_series(10, 11) AS g WHERE g = rjo.id RETURNING rjo.id, g, rjo.qty
+----
+10 10 10
+11 11 11
+
+# joins beside it, an outer one's NULLs
+query TTT rowsort
+UPDATE rjo SET note = 'j' FROM rju u LEFT JOIN rjp p ON p.item = u.city WHERE u.id = rjo.user_id AND rjo.id < 12 RETURNING rjo.id, u.name, p.price
+----
+10 ann NULL
+11 ann NULL
+
+query TTTT
+UPDATE rjo SET note = 'k' FROM rju u, rjp p WHERE u.id = rjo.user_id AND p.item = 'tea' AND rjo.id = 10 RETURNING rjo.id, u.name, p.name, p.price
+----
+10 ann Tea 1
+
+# a key of two columns
+query TTTTT rowsort
+UPDATE rjs SET qty = rjs.qty * p.price FROM rjp p WHERE p.item = rjs.item RETURNING rjs.region, rjs.item, rjs.qty, p.price, p.name
+----
+n pie 15 3 Pie
+n tea 7 1 Tea
+s pie 18 3 Pie
+
+query TTT
+SELECT * FROM rjs ORDER BY region, item
+----
+n pie 15
+n tea 7
+s pie 18
+
+# none written
+query TT
+UPDATE rjo SET qty = 7 FROM rju WHERE rju.id = rjo.user_id AND rjo.id = 999 RETURNING rjo.id, rju.name
+----
+
+# rows removed, as they were
+query TTT
+DELETE FROM rjo USING rju WHERE rju.id = rjo.user_id AND rju.name = 'bo' RETURNING rjo.id, rjo.qty, rju.name
+----
+12 200 bo
+
+query TTTTTTT
+DELETE FROM rjo o USING rju u WHERE u.id = o.user_id AND o.id = 11 RETURNING *
+----
+11 1 11 j 1 ann Oslo
+
+query TTTT
+SELECT * FROM rjo ORDER BY id
+----
+10 1 10 k
+13 9 4 d
+
+# a table beside itself
+statement ok
+INSERT INTO rjo VALUES (20, 1, 5, 'p'), (21, 1, 6, 'q')
+
+query TTTT
+UPDATE rjo a SET qty = b.qty FROM rjo b WHERE b.id = a.id + 1 AND a.id = 20 RETURNING a.id, a.qty, b.id, b.qty
+----
+20 6 21 6
+
+# a subquery in a SET and in an item, of the other table's row
+query TTTT
+UPDATE rjo SET note = (SELECT max(p.name) FROM rjp p WHERE p.price < u.id + 2) FROM rju u WHERE u.id = rjo.user_id AND rjo.id = 21 RETURNING rjo.id, note, u.name, (SELECT count(*) FROM rjp p WHERE p.price > u.id) AS n
+----
+21 Tea ann 1
+
+# a CASE, a cast, a function: named as in a SELECT
+query TTTT
+UPDATE rjo SET qty = 8 FROM rju u WHERE u.id = rjo.user_id AND rjo.id = 21 RETURNING rjo.id::text, u.id::text, coalesce(u.city, 'none'), CASE WHEN u.id = 1 THEN 'one' END
+----
+21 1 Oslo one
+
+# in a transaction, whose reads see it and whose ROLLBACK takes it back
+statement ok
+BEGIN
+
+query TT
+UPDATE rjo SET qty = 77 FROM rju u WHERE u.id = rjo.user_id AND rjo.id = 21 RETURNING rjo.qty, u.name
+----
+77 ann
+
+query T
+SELECT qty FROM rjo WHERE id = 21
+----
+77
+
+query TT
+DELETE FROM rjo USING rju u WHERE u.id = rjo.user_id AND rjo.id = 21 RETURNING rjo.id, u.city
+----
+21 Oslo
+
+query T
+SELECT count(*) FROM rjo
+----
+3
+
+statement ok
+ROLLBACK
+
+query TT
+SELECT id, qty FROM rjo ORDER BY id
+----
+10 10
+13 4
+20 6
+21 8
+
+# in a WITH, whose next part reads it
+query TT
+WITH u AS (UPDATE rjo SET qty = 9 FROM rju WHERE rju.id = rjo.user_id AND rjo.id = 20 RETURNING rjo.id, rju.name) SELECT id, name FROM u
+----
+20 ann
+
+# refused: a column neither has, one both have
+statement error 42703
+UPDATE rjo SET qty = 1 FROM rju WHERE rju.id = rjo.user_id RETURNING rju.nope
+
+statement error 42703
+UPDATE rjo SET qty = 1 FROM rju WHERE rju.id = rjo.user_id RETURNING nope
+
+query TT
+SELECT id, qty FROM rjo ORDER BY id
+----
+10 10
+13 4
+20 9
+21 8
+
+statement ok
+DROP TABLE rjo, rju, rjs, rjp
