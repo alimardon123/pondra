@@ -60,7 +60,20 @@ pub fn joined(given: &SchemaRef, batches: Vec<RecordBatch>, s: &SchemaRef, bytes
 
 /// A column as type `t`, or an error saying which value wouldn't go (never a quiet NULL), each value and each part of a
 /// list, a struct or a map read as a query's cast reads it (`leaves::cast_as`, 12-08 audit H1).
-pub fn strict(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> { Ok(crate::leaves::cast_as(c, t, false)?) }
+pub fn strict(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> {
+    taken(c, t, || "a column".into())?;
+    Ok(crate::leaves::cast_as(c, t, false)?)
+}
+
+/// Refuses values whose type no cast takes to the column's (`casts::apart`: a number for a DATE, a TIME or a timestamp, or one of
+/// those for a number), in Postgres's words. NULLs of any type go into every column.
+fn taken(c: &ArrayRef, t: &DataType, column: impl Fn() -> String) -> Result<()> {
+    if c.null_count() == c.len() || !crate::casts::apart(c.data_type(), t) {
+        return Ok(());
+    }
+    let (of, given) = (crate::type_names::name(t), crate::type_names::name(c.data_type()));
+    Err(crate::codes::coded("42804", format!("{} is of type {of} but expression is of type {given}: {}", column(), crate::casts::instead(c.data_type(), t))))
+}
 
 /// `strict`, into a column of `f`: text given for a column type whose storage isn't text (INET, its field marked) is read as
 /// that type, or refused in its words (`column_types::parsed`). No session gave the rows: their times are UTC's (`zones::in_utc`).
@@ -69,7 +82,10 @@ pub fn strict_to(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field) -> Resul
 fn parsed_or_cast(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field) -> Result<ArrayRef> {
     match crate::column_types::parsed(c, f) {
         Some(read) => read,
-        None => strict(c, f.data_type()),
+        None => {
+            taken(c, f.data_type(), || format!("column \"{}\"", f.name()))?;
+            strict(c, f.data_type())
+        }
     }
 }
 
@@ -194,6 +210,9 @@ pub fn evaluate_in(base: &SessionContext, rows: &RecordBatch, schema: &datafusio
 
 /// `evaluate_in`'s plan of `expr` over rows `schema` names, `now()` in it `at`. None where it doesn't plan over them.
 pub(crate) fn planned(base: &SessionContext, schema: &datafusion::common::DFSchema, expr: &str, at: chrono::DateTime<chrono::Utc>) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    if crate::dropped_clauses::has(expr, &base.state_ref().read()) {
+        return Ok(None); // (`abs(x) FILTER (WHERE …)`: SQL refuses it)
+    }
     let Ok(e) = base.parse_sql_expr(expr, schema) else { return Ok(None) };
     let Ok(e) = (match crate::optimize::analyzed_alone(&e, schema) {
         true => Ok(e),

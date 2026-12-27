@@ -269,12 +269,14 @@ keys_first engine
 best_pages engine
 word_lists engine
 same_names engine
+same_values engine
 kept engine
 kept_order engine
 refusals engine
 lateral engine
 using engine
 scopes engine
+brackets engine
 dotted_keys engine
 folded engine
 tried engine
@@ -310,6 +312,7 @@ morsels engine
 multiply engine
 one_set engine
 once engine
+old_rows engine
 one_row engine
 short_lists engine
 true_keys engine
@@ -328,6 +331,7 @@ oom engine
 checked engine
 best_rows engine
 first_rows engine
+any_groups engine
 keys_once engine
 packed_sort engine
 range_join engine
