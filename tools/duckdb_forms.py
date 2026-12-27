@@ -212,7 +212,7 @@ FORMS = {
     "DESCRIBE a list and a struct": ["CREATE TABLE dsc (a INTEGER, l INTEGER[])", "DESCRIBE SELECT a, l, {'x': a} AS s FROM dsc"],
     "list slice, a bound left out, a negative index": "SELECT l[1:1] AS a, [1,2,3,4][2:3] AS b, [1,2,3,4][:2] AS c, [1,2,3,4][-1] AS d, [1,2,3,4][2:] AS e, [1,2,3,4][-2:] AS f FROM t",
     "string slice and index": "SELECT 'hello'[2:3] AS a, 'hello'[1] AS b, 'hello'[-1] AS c, 'hello'[:2] AS d, 'hello'[4:] AS e, y[1] AS f FROM u",
-    "INTERVAL of a number in brackets": "SELECT DATE '2024-01-31' + INTERVAL (id) MONTH AS a, TIMESTAMP '2024-01-01' + INTERVAL (id * 37) MINUTE AS b FROM u",
+    "INTERVAL of a number in brackets": "SELECT TIMESTAMP '2024-01-31' + INTERVAL (id) MONTH AS a, TIMESTAMP '2024-01-01' + INTERVAL (id * 37) MINUTE AS b FROM u",
     "x IN a list by its name": "SELECT id, 2 IN l AS a, 9 NOT IN l AS b FROM t WHERE 1 IN l",
     "dot calls of trim, substring and ceil": "SELECT ' a '.trim() AS a, y.substring(1, 1) AS b, id.ceil() AS c FROM u",
     "CREATE TABLE … AS … WITH NO DATA": ["CREATE TABLE wnd AS SELECT * FROM u WITH NO DATA", "SELECT count(*) AS n FROM wnd"],

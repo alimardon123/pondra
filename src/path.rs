@@ -1140,6 +1140,10 @@ impl VisitorMut for Walk<'_> {
                 }
                 Some(a) if name.0.len() == 1 && crate::text::object(name) == "pondra_at" => self.at(a),
                 Some(a) => {
+                    // (`json_populate_recordset(NULL::t, x)`: a table's columns)
+                    if let Some((table, _)) = crate::pg_json_sets::row_of(name, &mut a.args) {
+                        self.name(table, Fam::Relation, false);
+                    }
                     // (`FROM f(3)`: a function of the lake's, where the path has one; else `changes(t)` is the engine's, of the path's `t`)
                     if !self.name(name, Fam::Routine, false) {
                         match crate::text::object(name).as_str() {
@@ -1157,6 +1161,10 @@ impl VisitorMut for Walk<'_> {
                     }
                 }
             }
+        }
+        // (`json_to_recordset(x) AS r (m mood)`: a column's type)
+        if let TableFactor::Table { alias: Some(a), .. } | TableFactor::Function { alias: Some(a), .. } = t {
+            a.columns.iter_mut().filter_map(|c| c.data_type.as_mut()).for_each(|t| self.ty(t));
         }
         ControlFlow::Continue(())
     }

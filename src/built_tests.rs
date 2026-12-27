@@ -110,8 +110,9 @@ mod dialect {
         let star = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: .")) && sql.contains(").*");
         // (`s.trim()` and `s.substr(1, 2)`, which GenericDialect refuses or reads as `substr` of a text and a place: `dot_call`)
         let dot = |sql: &str| [".trim", ".substr", ".ceil", ".floor", ".overlay"].iter().any(|f| crate::text::contains_ci(sql, f));
-        // (a clause behind a select list with no FROM: `is_select_item_alias`)
-        let clause = |want: &Result<Vec<Statement>, ParserError>| matches!(want, Err(ParserError::ParserError(e)) if ["CONFLICT", "UPDATE", "w "].iter().any(|w| e.contains(&format!("found: {w}"))));
+        // (a clause behind a select list with no FROM, and `SELECT 1 on` alone, where GenericDialect calls the item ON:
+        // `dialect::names_an_item`, `is_select_item_alias`)
+        let on = |read: &Result<Vec<Statement>, ParserError>, found: &[&str]| matches!(read, Err(ParserError::ParserError(e)) if found.iter().any(|f| e.to_ascii_uppercase().contains(&format!("FOUND: {f}"))));
         // (`CREATE TABLE a (LIKE b INCLUDING ALL)`: `like_table`)
         let like = |sql: &str| crate::text::contains_ci(sql, "CREATE ") && crate::text::contains_ci(sql, " TABLE ") && ["(LIKE ", ", LIKE "].iter().any(|l| crate::text::contains_ci(sql, l));
         // (a query's `WITH [NO] DATA`: `with_data`)
@@ -119,10 +120,10 @@ mod dialect {
         // (`CREATE TABLE t (a, b) AS query`, a list of names alone: `names_alone`)
         let named = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("a data type name, found: ")) && crate::text::contains_ci(sql, " AS ");
         for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
-            let want = generic(sql);
+            let (want, ours) = (generic(sql), Parser::parse_sql(&Generic, sql));
             // (`x ISNULL`, which GenericDialect reads as x's name: `null_test`)
-            if !using(&want, sql) && !star(&want, sql) && !dot(sql) && !clause(&want) && !data(&want, sql) && !named(&want, sql) && !like(sql) && !crate::dialect::tests_null(crate::text::shape(sql).as_str()) {
-                assert_eq!(Parser::parse_sql(&Generic, sql), want, "Generic reads otherwise: {sql}");
+            if !using(&want, sql) && !star(&want, sql) && !dot(sql) && !on(&want, &["CONFLICT", "UPDATE", "W "]) && !on(&ours, &["ON "]) && !data(&want, sql) && !named(&want, sql) && !like(sql) && !crate::dialect::tests_null(crate::text::shape(sql).as_str()) {
+                assert_eq!(ours, want, "Generic reads otherwise: {sql}");
             }
         }
         assert!(corpus.len() > 4000, "the corpus: {}", corpus.len());

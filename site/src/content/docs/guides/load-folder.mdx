@@ -163,7 +163,9 @@ ORDER BY loaded_at;
 
 - A table that is dropped and made again starts with no files loaded, so the same folder loads into it again.
 - A value the column refuses stops the whole file: `22P02` for a value of the wrong type, and `22003` for a number too
-  big for its column. None of that file loads, and the error names the file and the line.
+  big for its column. None of that file loads, and the error names the file and the line. The files before it are in.
+- Small files with the same columns load together, in one commit, so a folder of many small files loads quickly.
+- A JSON file whose rows name none of the table's columns is refused, and the error says how to name them.
 - A `VARCHAR` column keeps `007` as written. An integer column reads ` 3 ` and `+1` as 3 and 1, and refuses `2.5`,
   `1.0` and `1e3`. A `DATE` column takes a day in each form an `INSERT` takes, and drops a time and its zone. A
   `DECIMAL` keeps every digit and rounds to its scale.
