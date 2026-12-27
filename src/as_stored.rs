@@ -1244,7 +1244,7 @@ mod tests {
             ("WITH RECURSIVE Nums(N) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 3) SELECT N FROM Nums", r#"WITH RECURSIVE nums ("N") AS (SELECT 1 UNION ALL SELECT "N" + 1 FROM nums WHERE "N" < 3) SELECT "N" FROM nums"#),
             ("SELECT A FROM generate_series(1, 3) AS G(A)", r#"SELECT "A" FROM generate_series(1, 3) AS g ("A")"#),
             ("SELECT 1 FROM Orders, generate_series(1, Total) AS g(v)", r#"SELECT 1 FROM "Orders", generate_series(1, "Total") AS g (v)"#),
-            ("SELECT * FROM Orders WHERE EXISTS (SELECT 1 FROM read_csv('f.csv') WHERE total > 5)", r#"SELECT * FROM "Orders" WHERE EXISTS (SELECT 1 FROM read_csv('f.csv') WHERE total > 5)"#),
+            ("SELECT * FROM Orders WHERE EXISTS (SELECT 1 FROM read_csv('f.csv') WHERE amount > 5)", r#"SELECT * FROM "Orders" WHERE EXISTS (SELECT 1 FROM read_csv('f.csv') WHERE amount > 5)"#),
             ("SELECT Name FROM Customers AS c WHERE EXISTS (SELECT 1 FROM orders WHERE customerid = c.customerid)", r#"SELECT "Name" FROM "Customers" AS c WHERE EXISTS (SELECT 1 FROM "Orders" WHERE "CustomerID" = c."CustomerID")"#),
             ("SELECT Total FROM Orders AS o, LATERAL (SELECT Name FROM Customers WHERE CustomerID = o.customerid) AS c", r#"SELECT "Total" FROM "Orders" AS o, LATERAL (SELECT "Name" FROM "Customers" WHERE "CustomerID" = o."CustomerID") AS c"#),
             ("SELECT K FROM Generate_Series(1, 3) AS k", "SELECT k FROM generate_series(1, 3) AS k"),
@@ -1361,6 +1361,7 @@ mod tests {
             (r#"SELECT p AS "Low", q AS "low" FROM lower ORDER BY "LOW""#, "42702"),
             // a relation whose columns nobody knows: a name that a query around it has too, and a join by all names
             ("SELECT n FROM x WHERE n IN (SELECT N FROM read_csv('f.csv'))", "42702"),
+            ("SELECT * FROM Orders WHERE EXISTS (SELECT 1 FROM read_csv('f.csv') WHERE total > 5)", "42702"),
             ("SELECT * FROM x NATURAL JOIN read_csv('f.csv')", "0A000"),
             // two relations that one name names
             ("SELECT orders.total FROM public.orders, sales.orders", "42P09"),

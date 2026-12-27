@@ -271,7 +271,7 @@ mod tests {
             // another table's columns and rules, beside its own, in whose scope its options and constraints are
             (
                 "CREATE TABLE Later (LIKE orders INCLUDING ALL, Extra INT, CHECK (total > 0), UNIQUE (extra))",
-                r#"CREATE TABLE "Later" (like "Orders"(including, all), "Extra" INT, CHECK ("Total" > 0), UNIQUE ("Extra"))"#,
+                r#"CREATE TABLE "Later" (LIKE "Orders"(including, all), "Extra" INT, CHECK ("Total" > 0), UNIQUE ("Extra"))"#,
             ),
             // a view: its columns, and its query's names under them
             (
