@@ -408,6 +408,7 @@
  },
  "sql_only": {
   "CREATE": "`CREATE OR ALTER` is `CREATE OR REPLACE` in another product's words",
+  "DROP": "`DROP TEMPORARY TABLE` is refused by name: `drop_table` drops the session's own table of a name before the lake's",
   "COMMENT ON DASHBOARD": "refused by name: it comes in 1.1, and its method with it",
   "COMMENT ON PIPELINE": "refused by name: it comes in 1.1, and its method with it",
   "CREATE DASHBOARD": "refused by name: it comes in 1.1, and its method with it",

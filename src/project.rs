@@ -465,8 +465,11 @@ async fn made(at: &Where, toml: &Toml, env: &str, fresh: bool, named: bool) -> R
     if answer.get("attached").is_some() && !fresh {
         return Ok(None);
     }
-    Ok(Some(format!("{env}: made from {src}, no file copied\n")))
+    Ok(Some(format!("{env}: made from {src}, no file copied\n{}", noticed(&answer))))
 }
+
+/// What a clone's answer has to say besides (`branch::create`: the tables that came without rows), as a line.
+fn noticed(answer: &Value) -> String { answer["notice"].as_str().map(|n| format!("  {n}\n")).unwrap_or_default() }
 
 /// A branch the person named makes no database unless something says it is one: a Git branch of that name (local or
 /// remote-tracking), a pull request's name, or a database that is there already, asked of its own node (`pondra.databases`
@@ -978,7 +981,9 @@ async fn start_branch(at: &Where, name: &str, from: Option<String>) -> Result<St
     if !in_git {
         out.push_str(" (a database only: no git repository here)");
     }
-    out.push_str("\n  next: pondra apply (or pondra apply --watch to apply on every save)\n");
+    out.push('\n');
+    out.push_str(&noticed(&answer));
+    out.push_str("  next: pondra apply (or pondra apply --watch to apply on every save)\n");
     if let Some(base) = address(at, &toml, &db) {
         out.push_str(&format!("  console: {base}/\n"));
     }
