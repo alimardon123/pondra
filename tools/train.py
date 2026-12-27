@@ -10,7 +10,9 @@ with no rerun. A red run whose failures can flake (the suites that run nodes) is
 job stopped at its time limit, when the program built and nothing failed: stopped twice, it is a failure. Then the train
 is halved (its first half is tested alone), so one PR can't hold the others for long. A train red only where
 main's own latest run is red waits for main's fix, and a PR labelled train that changes a file main's failure names
-is cut alone ahead of it, so main's fix never waits behind a train that waits for it. A PR labelled in the
+is cut alone ahead of it, so main's fix never waits behind a train that waits for it. A PR labelled `first` too goes in front:
+the train is cut again at once with it and the queue, for what no run passes without (a release published on 12-27 failed two
+checks of every run; its fix had the highest number, and two cars of six left it behind). A PR labelled in the
 first minutes of a train's run (JOIN), or while the run still waits for runners to build on, joins it: its
 merge goes on the train's tip, whose run replaces the one stopped. One labelled later rides a car stacked on the train: its merges go on the train's tip and get a
 run of their own, so it lands one run after the train instead of two; one labelled after that joins the stacked car
@@ -239,9 +241,10 @@ class Train:
                 if not r["draft"] and (r["head"].get("repo") or {}).get("full_name") == self.repo]
 
     def queue(self, prs=None):
-        """Open PRs labelled train, oldest first, at most six: the riders of the next train."""
+        """Open PRs labelled train, the ones labelled `first` before the others, oldest first, at most six: the riders of the
+        next train."""
         prs = self.open_prs() if prs is None else prs
-        return sorted((p for p in prs if "train" in p.labels), key=lambda p: p.number)[:6]
+        return sorted((p for p in prs if "train" in p.labels), key=lambda p: ("first" not in p.labels, p.number))[:6]
 
     def runs(self):
         return self.gh.api("GET", f"repos/{self.repo}/actions/workflows/build.yml/runs?per_page=100")["workflow_runs"]
@@ -473,7 +476,12 @@ class Train:
         self.release()
         prs = self.open_prs()
         riding = [p for p in prs if "riding" in p.labels]
-        if riding:
+        first = [p for p in prs if {"train", "first"} <= p.labels and "riding" not in p.labels]
+        if first:
+            # (a cut makes it ride, or takes its `train` off, so this happens once a label)
+            say(f"{' '.join(f'#{p.number}' for p in first)} first: cutting the train again")
+            self.cut(self.queue(prs))
+        elif riding:
             self.follow(riding)
         else:
             self.cut(self.queue(prs))

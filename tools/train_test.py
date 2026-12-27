@@ -883,6 +883,32 @@ def a_rider_taken_off_the_train_leaves_its_car_at_once(path):
 
 
 @case
+def one_labelled_first_goes_in_front(path):
+    """Six ride, or the half of them that a red run left, and a fix no run passes without is labelled `first`: the train is cut
+    again with it in front, whatever its number and however full it is; once, and a fix that conflicts takes no one along."""
+    with Scenario(path) as sc:
+        for n in range(1, 7):
+            sc.open_pr(n, f"pr {n}", {f"f{n}.txt": f"{n}\n"})
+        sc.step()
+        sc.add_run(9, sc.tip(), status="in_progress", conclusion=None)
+        sc.open_pr(7, "the fix", {"version.txt": "2\n"}, labels=("train", "first"))
+        out = sc.step()
+        expect("#7 first: cutting the train again" in out, out)
+        expect(sc.train_heads() == [7, 1, 2, 3, 4, 5] and sc.gh.cancels == [9], f"train {sc.train_heads()}, cancels {sc.gh.cancels}")
+        expect(sc.labels(7) == ["first", "riding", "train"] and sc.labels(6) == ["train"], f"labels {sc.labels(7)} {sc.labels(6)}")
+        sc.add_run(10, sc.tip(), status="in_progress", conclusion=None)
+        out = sc.step()
+        expect("first" not in out and sc.train_heads()[:1] == [7], out)
+        sc.gh.runs[0].update(status="completed", conclusion="failure", run_attempt=2)
+        sc.gh.jobs[10] = [{"id": 1000, "name": "tests", "conclusion": "failure", "steps": [{"name": "a check", "conclusion": "failure"}]}]
+        sc.step()
+        expect(sc.train_heads() == [7, 1, 2], f"halved: {sc.train_heads()}")
+        sc.open_pr(8, "a fix that conflicts", {"version.txt": "3\n"}, labels=("train", "first"))
+        sc.step()
+        expect(sc.train_heads()[:1] == [7] and sc.labels(8) == ["first"], f"train {sc.train_heads()}, #8 {sc.labels(8)}")
+
+
+@case
 def red_attempt_2_halves(path):
     """Red run, attempt 2, three riding: a new train of the first two; the third keeps train without riding."""
     with Scenario(path) as sc:
