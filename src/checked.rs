@@ -997,7 +997,8 @@ impl AggregateUDFImpl for CheckedSum {
     fn simplify_expr_op_literal(&self, agg: &AggregateFunction, arg: &Expr, op: Operator, lit: &Expr, arg_is_left: bool) -> Result<Option<Expr>> {
         match (&self.half, lit) {
             (Some(_), _) => Ok(None),
-            (None, Expr::Literal(ScalarValue::Decimal128(Some(_), ..), _)) => Ok(of_its_sum(agg, arg, op, lit, arg_is_left)),
+            (None, Expr::Literal(ScalarValue::Decimal128(Some(v), ..), _)) if v.unsigned_abs() < 10u128.pow(18) => Ok(of_its_sum(agg, arg, op, lit, arg_is_left)),
+            (None, Expr::Literal(ScalarValue::Decimal128(..), _)) => Ok(None),
             _ => self.sum.inner().simplify_expr_op_literal(agg, arg, op, lit, arg_is_left),
         }
     }
@@ -1010,7 +1011,7 @@ impl AggregateUDFImpl for CheckedSum {
 }
 
 /// A sum of `arg` and a DECIMAL constant, `arg <op> lit` (`lit <op> arg` where `arg` isn't on the left), as one made of `sum(arg)`: DECIMALs
-/// add up exactly in any order. (Not a BIGINT's `sum(x - c)`: that may be asked just because `sum(x)` is past a BIGINT.)
+/// add up exactly in any order, and 18 digits by a count stay within 38. (Not a BIGINT's `sum(x - c)`: that may be asked just because `sum(x)` is past a BIGINT.)
 fn of_its_sum(agg: &AggregateFunction, arg: &Expr, op: Operator, lit: &Expr, arg_is_left: bool) -> Option<Expr> {
     let mut sum = agg.clone();
     sum.params.args = vec![arg.clone()];
