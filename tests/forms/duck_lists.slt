@@ -335,7 +335,7 @@ true true
 statement error 22004 must not be null
 SELECT array_position(ARRAY[1, 2], 1, NULL)
 
-statement error 42883 multidimensional
+statement error 0A000 searching for elements in multidimensional arrays is not supported
 SELECT array_position(ARRAY[[1, 2], [3, 4]], 1)
 
 # A place is any whole number, a text of one too, and past the list there is nothing.
