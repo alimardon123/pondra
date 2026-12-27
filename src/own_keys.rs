@@ -8,6 +8,7 @@ use object_store::azure::{AzureConfigKey as Azure, MicrosoftAzureBuilder};
 use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey as Google};
 use object_store::{ClientOptions, RetryConfig};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -17,6 +18,27 @@ use std::time::Duration;
 const REACHED: Duration = Duration::from_millis(500);
 const ANSWERS: Duration = Duration::from_secs(1);
 const AGAIN: Duration = Duration::from_secs(60);
+
+/// Each name of `env` that begins with `prefix` and that object_store's builders know, with its value.
+fn said<K: std::str::FromStr>(env: &[(OsString, OsString)], prefix: &str) -> Vec<(K, String)> {
+    let read = |(k, v): &(OsString, OsString)| Some((k.to_str().filter(|k| k.starts_with(prefix))?.to_ascii_lowercase().parse().ok()?, v.to_str()?.to_string()));
+    env.iter().filter_map(read).collect()
+}
+
+/// A builder of an S3 store with what the environment says: object_store's own `from_env`, which reads the process's while a host may
+/// be changing it (`env::take`), over what the node knows of it. So `google` and `azure`.
+pub(crate) fn amazon() -> AmazonS3Builder { said(&crate::env::vars(), "AWS_").into_iter().fold(AmazonS3Builder::new(), |b, (k, v)| b.with_config(k, v)) }
+
+pub(crate) fn google() -> GoogleCloudStorageBuilder {
+    let b = GoogleCloudStorageBuilder::new();
+    let b = match crate::env::var("SERVICE_ACCOUNT") { Some(path) => b.with_service_account_path(path), None => b };
+    said(&crate::env::vars(), "GOOGLE_").into_iter().fold(b, |b, (k, v)| b.with_config(k, v))
+}
+
+pub(crate) fn azure() -> MicrosoftAzureBuilder {
+    let b = said(&crate::env::vars(), "AZURE_").into_iter().fold(MicrosoftAzureBuilder::new(), |b, (k, v)| b.with_config(k, v));
+    match crate::env::var("IDENTITY_ENDPOINT") { Some(at) => b.with_msi_endpoint(at), None => b }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Cloud {
@@ -59,8 +81,8 @@ pub(crate) fn region(name: &str) -> Option<String> { found(|f| f.regions.get(nam
 pub(crate) fn made_with(scheme: Option<&str>) -> String {
     use std::hash::{Hash, Hasher};
     let Some(scheme) = scheme.filter(|s| cfg!(feature = "doors") && Cloud::of(s).is_some()) else { return "the node's own".into() };
-    let mut said: Vec<_> = std::env::vars_os().collect();
-    said.retain(|(k, _)| k.to_str().is_some_and(|k| ["AWS_", "GOOGLE_", "AZURE_"].iter().any(|p| k.starts_with(p))));
+    let env = crate::env::vars();
+    let mut said: Vec<_> = env.iter().filter(|(k, _)| k.to_str().is_some_and(|k| ["AWS_", "GOOGLE_", "AZURE_"].iter().any(|p| k.starts_with(p)))).collect();
     said.sort_unstable();
     let mut h = std::hash::DefaultHasher::new();
     said.hash(&mut h);
@@ -85,7 +107,7 @@ pub(crate) async fn look(url: &str, params: Option<&BTreeMap<String, String>>) {
         found(|f| f.none.insert(cloud, none));
     }
     let said = params.is_some_and(|p| p.contains_key("region") || p.contains_key("endpoint")) || own && {
-        let env = AmazonS3Builder::from_env();
+        let env = amazon();
         [Aws::Region, Aws::Endpoint].iter().any(|k| env.get_config_value(k).is_some())
     };
     let Some(name) = url.host_str().filter(|_| url.scheme() == "s3" && !said) else { return };
@@ -109,14 +131,14 @@ pub(crate) async fn look_at(dir: &str, reaches: &crate::reaches::Reaches) { look
 fn named(cloud: Cloud) -> bool {
     macro_rules! any { ($env:expr, $($key:expr),+) => {{ let env = $env; [$($key),+].iter().any(|k| env.get_config_value(k).is_some_and(|v| v != "false")) }} }
     match cloud {
-        Cloud::Amazon => any!(AmazonS3Builder::from_env(), Aws::AccessKeyId, Aws::WebIdentityTokenFile, Aws::ContainerCredentialsRelativeUri, Aws::ContainerCredentialsFullUri, Aws::SkipSignature),
+        Cloud::Amazon => any!(amazon(), Aws::AccessKeyId, Aws::WebIdentityTokenFile, Aws::ContainerCredentialsRelativeUri, Aws::ContainerCredentialsFullUri, Aws::SkipSignature),
         Cloud::Google => {
             // (`gcloud auth application-default login` leaves a file, which the builder reads)
             let (home, file) = if cfg!(windows) { ("APPDATA", "gcloud/application_default_credentials.json") } else { ("HOME", ".config/gcloud/application_default_credentials.json") };
-            std::env::var_os(home).is_some_and(|h| std::path::Path::new(&h).join(file).exists())
-                || any!(GoogleCloudStorageBuilder::from_env(), Google::ServiceAccount, Google::ServiceAccountKey, Google::ApplicationCredentials, Google::BearerToken, Google::SkipSignature)
+            crate::env::var_os(home).is_some_and(|h| std::path::Path::new(&h).join(file).exists())
+                || any!(google(), Google::ServiceAccount, Google::ServiceAccountKey, Google::ApplicationCredentials, Google::BearerToken, Google::SkipSignature)
         }
-        Cloud::Azure => any!(MicrosoftAzureBuilder::from_env(), Azure::AccessKey, Azure::SasKey, Azure::Token, Azure::ClientSecret, Azure::FederatedTokenFile, Azure::MsiEndpoint, Azure::UseAzureCli, Azure::UseEmulator, Azure::SkipSignature),
+        Cloud::Azure => any!(azure(), Azure::AccessKey, Azure::SasKey, Azure::Token, Azure::ClientSecret, Azure::FederatedTokenFile, Azure::MsiEndpoint, Azure::UseAzureCli, Azure::UseEmulator, Azure::SkipSignature),
     }
 }
 
@@ -127,10 +149,27 @@ async fn learn(cloud: Cloud) -> bool {
     let retry = RetryConfig { max_retries: 1, retry_timeout: 3 * ANSWERS, ..Default::default() };
     macro_rules! gives { ($b:expr) => { match $b.with_client_options(options).with_retry(retry).build() { Ok(store) => store.credentials().get_credential().await.is_ok(), Err(_) => true } } }
     let lent = match cloud {
-        Cloud::Amazon => gives!(AmazonS3Builder::from_env().with_bucket_name("any")),
-        Cloud::Google => gives!(GoogleCloudStorageBuilder::from_env().with_bucket_name("any")),
-        Cloud::Azure => gives!(MicrosoftAzureBuilder::from_env().with_account("any").with_container_name("any")),
+        Cloud::Amazon => gives!(amazon().with_bucket_name("any")),
+        Cloud::Google => gives!(google().with_bucket_name("any")),
+        Cloud::Azure => gives!(azure().with_account("any").with_container_name("any")),
     };
     found(|f| f.lent.insert(cloud, (Instant::now(), lent)));
     lent
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A store's builder is told what the environment says of its cloud, as `from_env` tells it: names it knows, in capitals.
+    #[test]
+    fn a_store_is_made_with_what_the_environment_says_of_its_cloud() {
+        let env: Vec<(OsString, OsString)> = [("AWS_ACCESS_KEY_ID", "k"), ("AWS_ENDPOINT_URL", "http://here"), ("AWS_PROFILE_OF_NOBODY", "x"), ("aws_region", "low"), ("GOOGLE_BUCKET", "b"), ("AZURE_STORAGE_ACCOUNT_NAME", "a")]
+            .map(|(k, v)| (k.into(), v.into())).into();
+        let mut amazon = said::<Aws>(&env, "AWS_");
+        amazon.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(amazon, [(Aws::Endpoint, "http://here".to_string()), (Aws::AccessKeyId, "k".to_string())]);
+        assert_eq!(said::<Google>(&env, "GOOGLE_"), [(Google::Bucket, "b".to_string())]);
+        assert_eq!(said::<Azure>(&env, "AZURE_"), [(Azure::AccountName, "a".to_string())]);
+    }
 }
