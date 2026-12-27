@@ -1165,6 +1165,8 @@ fn interval_unit(word: &str) -> bool {
 fn interval(e: &Expr) -> Result<Option<Expr>> {
     let Expr::Interval(i) = e else { return Ok(None) };
     let (minus, text) = match &*i.value {
+        // (`INTERVAL (3) DAY`, whose print in brackets reads as the type INTERVAL(3))
+        Expr::Nested(x) if matches!(**x, Expr::Value(_)) => return Ok(Some(Expr::Interval(ast::Interval { value: x.clone(), ..i.clone() }))),
         Expr::Value(v) => match &v.value {
             ast::Value::SingleQuotedString(s) => (false, s.as_str()),
             _ => return Ok(None),
@@ -1852,6 +1854,7 @@ mod tests {
         assert_eq!(q("SELECT INTERVAL '2021-11' YEAR TO MONTH AS m FROM t"), "SELECT INTERVAL '2021 years 11 months' AS m FROM t");
         assert_eq!(q("SELECT interval '0-1' year to month AS m FROM t"), "SELECT INTERVAL '0 years 1 months' AS m FROM t");
         assert_eq!(q("SELECT INTERVAL -'1-1' YEAR TO MONTH AS m FROM t"), "SELECT INTERVAL '-1 years -1 months' AS m FROM t");
+        assert_eq!(q("SELECT INTERVAL (3) DAY AS d FROM t"), "SELECT INTERVAL 3 DAY AS d FROM t"); // (its own print reads as the type INTERVAL(3))
         assert_eq!(q("SELECT INTERVAL '123 23:55:59.002001' DAY TO SECOND AS s FROM t"), "SELECT INTERVAL '123 days 23 hours 55 minutes 59.002001 seconds' AS s FROM t");
         assert!(q("SELECT sign(INTERVAL -'100' YEAR) AS s FROM t").contains("(INTERVAL '-100' YEAR) AS s FROM t"), "{}", q("SELECT sign(INTERVAL -'100' YEAR) AS s FROM t"));
     }
