@@ -494,7 +494,7 @@ def main():
     def known_as(e):  # (the entry a refusal is, if it is a known one)
         return next((k["id"] for k in KNOWN if re.search(k["match"], str(e))), None)
     found, t0 = [], time.time()
-    over = lambda: stats["queries"] >= A.queries or (A.secs and time.time() - t0 >= A.secs)
+    over = lambda: stats["queries"] >= A.queries or (A.secs and time.time() - t0 >= A.secs) or (A.first and any(f["kind"] != "refused" for f in found))
     while not over():
         lake = harness.new_lake()
         # (by a node of its own on the lake's folder: one that is served reads no path of its disk for a client)
@@ -606,6 +606,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--queries", type=int, default=1000)
     ap.add_argument("--secs", type=float, default=0, help="stop once this long has passed (0: run every query)")
+    ap.add_argument("--first", action="store_true", help="stop at the first wrong answer (`planted_bugs.py`)")
     ap.add_argument("--every", type=int, default=500, help="queries a set of tables")
     ap.add_argument("--spread-every", type=int, default=10, help="every n-th query also spread over the nodes")
     ap.add_argument("--seed", type=int, default=1)
