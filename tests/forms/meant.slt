@@ -533,7 +533,7 @@ SELECT a, count(*) FROM rv GROUP BY a ORDER BY 5
 statement error 42P10 table "d" has 2 columns available but 3 columns specified
 SELECT * FROM (SELECT a, b FROM rv) AS d(x, y, z)
 
-statement error 2201B Invalid regex
+statement error 2201B invalid regular expression: unclosed group
 SELECT id FROM rv WHERE 'a' ~ '('
 
 statement error 22023 Unsupported date_trunc granularity
