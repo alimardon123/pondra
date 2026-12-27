@@ -181,3 +181,59 @@ query I
 SELECT c['a\b'] FROM dsq3
 ----
 5
+
+# A field of a list's item by a dot after the bracket, as in DuckDB and Postgres: of a list of STRUCTs, of a list in a STRUCT, with the
+# table's name before it, wherever an expression stands; and a key of a JSON list's item.
+statement ok
+CREATE TABLE dsl (id INT, ls STRUCT(a INT, b STRUCT(p INT, "Q" TEXT))[], s STRUCT(l STRUCT(p INT)[]), j JSON)
+
+statement ok
+INSERT INTO dsl VALUES (1, [{'a': 1, 'b': {'p': 2, 'Q': 'x'}}, {'a': 3, 'b': NULL}], {'l': [{'p': 4}]}, '{"tags": [{"key": 5}, {"Key": 6}]}'), (2, [], NULL, '{}')
+
+query IIIITI
+SELECT id, ls[1].a, dsl.ls[2].a, ls[1].b.p, ls[1].b."Q", s.l[1].p FROM dsl ORDER BY id
+----
+1 1 3 2 x 4
+2 NULL NULL NULL NULL NULL
+
+query III
+SELECT id, j.tags[0].key, dsl.j.tags[1].Key FROM dsl ORDER BY id
+----
+1 5 6
+2 NULL NULL
+
+query II
+SELECT sum(ls[1].a + 1), count(*) FROM dsl WHERE s.l[1].p = 4 GROUP BY ls[1].b.p HAVING max(ls[2].a) = 3
+----
+2 1
+
+query I
+SELECT a FROM (SELECT ls[2].a FROM dsl WHERE id = 1) q
+----
+3
+
+query I
+UPDATE dsl SET id = id + ls[1].b.p WHERE ls[1].a = 1 RETURNING id
+----
+3
+
+statement error zz
+SELECT ls[1].zz FROM dsl
+
+# (a STRUCT written out, with no parentheses around it)
+query II
+SELECT {'a': 1, 'b': {'c': 2}}.b.c, {'a': 1}.a + 1
+----
+2 2
+
+# a field has its own name in a subquery and in a WITH, for the query around it
+query IIII
+WITH t AS (SELECT {'a': 5, 'b': {'c': 6}} AS s, [{'d': 7}] AS l, 8 AS k), w AS (SELECT s.a, k FROM t) SELECT q.a, c, d, w.a + w.k FROM (SELECT s.a, s.b.c, l[1].d FROM t) q, w
+----
+5 6 7 13
+
+# (two of one name keep the plan's)
+query II
+SELECT k, count(*) FROM (SELECT t.k, u.k FROM (SELECT 1 AS k) t, (SELECT 1 AS k) u) q GROUP BY k
+----
+1 1

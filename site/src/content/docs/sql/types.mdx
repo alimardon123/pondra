@@ -194,6 +194,9 @@ ORDER BY who;
 +-----+-------------+------+-----+
 ```
 
+A field of a struct in a list is read by a dot after the brackets: `items[1].price` is the first item's price. The same
+reads a key of an item of a JSON list, where the first item is number 0: `payload.tags[0].key`.
+
 ## JSON
 
 | Type | Also written | Holds |

@@ -15,7 +15,7 @@ use anyhow::Result;
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::physical_plan::{expressions::Column, projection::ProjectionExec, ExecutionPlan, PhysicalExpr};
-use datafusion::sql::sqlparser::ast::{AccessExpr, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, OrderByKind, Query, SelectItem, SetExpr, SetQuantifier, Statement, TableFactor, VisitorMut};
+use datafusion::sql::sqlparser::ast::{AccessExpr, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, OrderByKind, Query, SelectItem, SetExpr, SetQuantifier, Statement, TableFactor, Visitor, VisitorMut};
 
 use crate::text::ident;
 
@@ -66,8 +66,12 @@ impl Headings {
         }).collect();
         let places = places(schema, &widths)?;
         let wanted: Vec<Option<&str>> = schema.fields().iter().zip(places).map(|(f, place)| match place.map(|i| &self.0[i]) {
-            // (a field, which the plan names by its whole path: `t.s[f]`, `(s).f`)
-            Some(Heading::Column(name)) => (f.name().ends_with(&format!("[{name}]")) || f.name().ends_with(&format!(".{name}"))).then_some(name.as_str()),
+            // (a field, which the plan names by its whole path, `t.s[f]`, `(s).F`, and a JSON value's by its function)
+            Some(Heading::Column(name)) => {
+                let (path, last) = (f.name().to_lowercase(), name.to_lowercase());
+                let field = path.ends_with(&format!("[{last}]")) || path.ends_with(&format!(".{last}")) || path.starts_with("json_object_field(");
+                field.then_some(name.as_str())
+            }
             Some(Heading::Text(text) | Heading::Unnest(text)) => Some(text.as_str()),
             Some(Heading::Plan | Heading::Spread) => None,
             // (a struct's, unnested by `recursive := true`: `pondra_unnest_deep(t.s).f`)
@@ -249,8 +253,21 @@ pub(crate) fn made(stmts: &mut [Statement]) -> bool {
 /// The columns named that a query of `stmt` may call by a name: those of its subqueries in a FROM and of its WITHs, and those that a
 /// key of theirs calls by their function. Whether any was.
 pub(crate) fn within(stmt: &mut Statement) -> bool {
+    struct Tables(HashSet<String>);
+    impl Visitor for Tables {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
+            self.0.extend(crate::lateral::names(t));
+            ControlFlow::Continue(())
+        }
+    }
+    let mut tables = Tables(HashSet::new());
+    let _ = crate::walk::visit(&*stmt, &mut tables);
     let mut changed = false;
-    each_within(stmt, &mut |list| changed |= named(list, true));
+    each_within(stmt, &mut |list| {
+        changed |= fields_named(list, &tables.0);
+        changed |= named(list, true);
+    });
     struct Queries(bool);
     impl VisitorMut for Queries {
         type Break = ();
@@ -455,6 +472,33 @@ fn unnamed(sql: &str) -> Option<String> {
     Some(crate::text::print(&stmts[0]))
 }
 
+/// Gives each field of a STRUCT in a list its own name, where no other item has it: `s.a`, `items[1].price`, `(s).a`, which the plan
+/// names by its whole path (`t.s[a]`). Two names may be a table's column: a field where no table of the statement (`tables`) has the first.
+fn fields_named(items: &mut [SelectItem], tables: &HashSet<String>) -> bool {
+    let names: Vec<(Heading, Option<String>)> = items.iter().map(|item| match (heading(item), item) {
+        (h, SelectItem::ExprWithAlias { alias, .. }) => (h, Some(ident(alias))),
+        (Heading::Column(name), _) => (Heading::Column(name.clone()), Some(name)),
+        (h, _) => (h, None),
+    }).collect();
+    if names.iter().any(|(h, _)| matches!(h, Heading::Spread | Heading::Unnest(_))) {
+        return false; // (its columns may have the name too)
+    }
+    let mut changed = false;
+    for (item, (h, name)) in items.iter_mut().zip(&names) {
+        let (SelectItem::UnnamedExpr(e), Heading::Column(_), Some(name)) = (&*item, h, name) else { continue };
+        let field = match crate::sort_names::bare_key(e) {
+            Expr::CompoundFieldAccess { .. } => true,
+            Expr::CompoundIdentifier(path) => path.len() == 2 && !tables.contains(&ident(&path[0])),
+            _ => false,
+        };
+        if field && names.iter().filter(|(_, other)| other.as_ref() == Some(name)).count() == 1 {
+            *item = SelectItem::ExprWithAlias { expr: e.clone(), alias: Ident::with_quote('"', name) };
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Gives each item its heading with an AS, where the plan would name it otherwise: an expression by its text, no two alike.
 /// `within`: a subquery's, whose items of one name are each its text, as a query that says the name means neither.
 fn named(items: &mut [SelectItem], within: bool) -> bool {
@@ -564,6 +608,7 @@ mod tests {
             ("SELECT a AS x, a + 1 FROM t", &["x", "t.a + Int64(1)"], &["x", "a + 1"]),
             ("SELECT a::text, t.a, (a) FROM t", &["a", "a_1", "a_2"], &["a", "a_1", "a_2"]), // (a column's cast has its name, and the plan tells three of one name apart)
             ("SELECT st.f, (st).g, st.h.i FROM t", &["t.st[f]", "(st).g", "t.st[h][i]"], &["f", "g", "i"]),
+            ("SELECT j.a, l[1].K, j.a FROM t", &["json_object_field(t.j,Utf8(\"a\"))", "l[1].K", "json_object_field(t.j,Utf8(\"a\"))_1"], &["a", "k", "a_1"]),
             ("SELECT t.user FROM t", &["user"], &["user"]), // (which the parser reads as a call of `user`)
             ("SELECT l[1], j->'k' FROM t", &["t.l[Int64(1)]", "j -> 'k'"], &["l[1]", "j -> 'k'"]),
             ("SELECT x::int, * FROM t", &["x::INT", "x"], &["x::INT", "x"]), // (named so beside a column of its name: `friendly`)
@@ -615,6 +660,9 @@ mod tests {
             ("WITH q AS (SELECT upper('a') UNION ALL SELECT 'b') SELECT * FROM q", "WITH q AS (SELECT upper('a') AS \"upper('a')\" UNION ALL SELECT 'b') SELECT * FROM q"),
             ("SELECT * FROM t JOIN LATERAL ((SELECT 1, 1)) q ON true", "SELECT * FROM t JOIN LATERAL ((SELECT 1 AS \"1\", 1 AS \"1_1\")) q ON true"),
             ("DELETE FROM t USING (SELECT min(b) FROM u) q", "DELETE FROM t USING (SELECT min(b) AS \"min(b)\" FROM u) q"),
+            // (a STRUCT's field: of a column that no table is named as, once, and beside no star)
+            ("SELECT price FROM (SELECT o.id, item.price, l[1].Qty, (s).f FROM o) q", "SELECT price FROM (SELECT o.id, item.price AS \"price\", l[1].Qty AS \"qty\", (s).f AS \"f\" FROM o) q"),
+            ("SELECT * FROM (SELECT o.a, s.a FROM o) q, (SELECT *, s.a FROM o) r, LATERAL (SELECT q.a) z", ""),
             // (a list of names of its own, a subquery that is no table, a star, a pipe)
             ("SELECT * FROM (SELECT max(b) FROM t) q(m), (SELECT * FROM t) r", ""),
             ("SELECT a FROM t WHERE a = (SELECT max(b) FROM t) AND EXISTS (SELECT max(b) FROM t)", ""),
