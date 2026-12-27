@@ -262,6 +262,40 @@ mod tests {
         assert!(Http.unreached(&refused) && Http.unsent(&refused), "{refused:#}");
     }
 
+    /// A call goes out while another answer of the same member is still read, as a node reads its leader's stream of commits
+    /// (`/cluster/log`) for as long as it lives. hyper before 1.12 now and then gave the stream's connection back to the pool
+    /// as it began, and the next call waited behind it for good: a `pondra sql --dir` beside a server hung before its statement
+    /// was sent (12-27, twice in CI). Of these rounds, each on a client of its own, about one in a hundred did.
+    #[cfg(feature = "doors")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_never_waits_behind_a_stream_that_goes_on() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut asked, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut head = [0; 4096];
+                    while let Ok(n @ 1..) = asked.read(&mut head).await {
+                        let answer: &[u8] = match head[..n].starts_with(b"GET /log") {
+                            true => b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhi\r\n", // (and no end: it goes on)
+                            false => b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok",
+                        };
+                        asked.write_all(answer).await.unwrap();
+                    }
+                });
+            }
+        });
+        for round in 0..1500 {
+            let c = reqwest::Client::builder().tls_certs_only([]).build().unwrap(); // (its connections its own; no certificates read)
+            c.get(format!("{to}/committed")).send().await.unwrap().bytes().await.unwrap();
+            let mut log = c.get(format!("{to}/log")).send().await.unwrap();
+            log.chunk().await.unwrap();
+            let call = async { c.get(format!("{to}/ddl")).send().await.unwrap().bytes().await.unwrap() };
+            tokio::time::timeout(Duration::from_secs(10), call).await.unwrap_or_else(|_| panic!("round {round}: the call waits behind the stream"));
+        }
+    }
+
     /// A member whose host doesn't answer a connect (blackholed: here a listener whose queue is full, so the system drops
     /// the next connect's SYN) is passed in seconds, as not reached, not after the system's ~2 min of SYN retries.
     #[cfg(feature = "doors")]
