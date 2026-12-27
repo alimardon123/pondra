@@ -749,7 +749,7 @@ async fn noted(format: &dyn FileFormat, state: &dyn datafusion::catalog::Session
         async move {
             let read = async {
                 let schema = if arrow { arrow_file_schema(store, &f).await? } else { None };
-                Ok(match schema {
+                anyhow::Ok(match schema {
                     Some(schema) => schema,
                     None => format.infer_schema(state, store, std::slice::from_ref(&f)).await?.as_ref().clone(), // (an Arrow stream too)
                 })
