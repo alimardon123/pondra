@@ -13,6 +13,9 @@ open which lake format.
 
 What follows is what you may have to change when you come from 0.90.
 
+- **A table's `DEFAULT current_user` gives each row its writer's name.** 0.90 refuses it, and a table made in 0.33 holds its
+  maker's name there: `ALTER TABLE t ALTER COLUMN created_by SET DEFAULT current_user` mends it. A `CHECK` that says it is
+  refused still.
 - **Rows appended with a name the table lacks are refused** (`42703`), and nothing of the batch is written. 0.90 left
   the value out in silence. A feed that sends more than its table keeps says so with `ignore_unknown=true`, as
   [Append rows](/pondra/guides/append/#rows-with-more-names-than-the-table-has) shows.
