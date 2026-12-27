@@ -206,6 +206,13 @@ SELECT last_commit('lc_gone') > n, last_commit_at('lc_gone') > ts FROM seen
 ----
 true true
 
+# The listing of functions names both, though a statement's session has them only where it calls one.
+query T
+SELECT DISTINCT routine_name FROM information_schema.routines WHERE routine_name LIKE 'last_commit%' ORDER BY routine_name
+----
+last_commit
+last_commit_at
+
 statement ok
 DROP TABLE lc_gone
 

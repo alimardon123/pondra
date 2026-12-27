@@ -3090,7 +3090,7 @@ fn register_signals(ctx: &SessionContext, lake: &Lake, scope: crate::rights::Sco
     }
 }
 
-const PG_INFO: &str = "pg_information_schema"; // (DataFusion keeps `information_schema` to itself)
+pub(crate) const PG_INFO: &str = "pg_information_schema"; // (DataFusion keeps `information_schema` to itself)
 
 /// The catalog's tables, `information_schema`'s and the functions that show a stored text: a view's query, a DEFAULT, a CHECK, an index's
 /// key, a function's body or its parameters' defaults.

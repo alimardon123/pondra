@@ -3212,8 +3212,11 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     // one there is refused by name, 0A000, not as unknown)
     let matching = crate::views::Matchings::get();
     let matched = matching.is_some_and(|m| (m.wanted)(&text)) || calls("pondra_match") || calls("pondra_open");
-    // (and Postgres's `pg_proc`, which lists them too: `pg_catalog::Functions`)
-    let lists = |t: &datafusion::common::TableReference| t.schema().is_some_and(|s| s.eq_ignore_ascii_case("information_schema")) || t.table().eq_ignore_ascii_case("pg_proc");
+    // (and Postgres's `pg_proc`, and the doors' own `routines` and `parameters`, which list them too: `pg_catalog::Functions`)
+    let lists = |t: &datafusion::common::TableReference| {
+        let (schema, table) = (t.schema().unwrap_or_default(), t.table());
+        schema.eq_ignore_ascii_case("information_schema") || table.eq_ignore_ascii_case("pg_proc") || (schema == crate::pg_catalog::PG_INFO && matches!(table, "routines" | "parameters"))
+    };
     let every = listing || matched || !lake.attached.read().unwrap().is_empty() || mentioned.as_ref().is_none_or(|m| !m.reads || m.tables.iter().any(lists));
     let wanted = crate::engine::Calls { named: &calls, every };
     for add in crate::registry::get().section::<crate::engine::Functions>().of_mentioned() {
