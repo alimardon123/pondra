@@ -2617,10 +2617,8 @@ fn follows<'a>(lake: &'a Lake, table: &'a str, append: bool, old: bool, read: &'
 /// `follows`'s body, as its box polls it.
 async fn follows_body(lake: &Lake, table: &str, append: bool, old: bool, read: &mut Vec<String>) -> Result<(Vec<String>, Vec<String>)> {
     let (mut not, mut reworked) = (vec![], vec![]);
-    for (view, v) in VIEWS.all(&lake.cat).await?.into_iter().filter(|(_, v)| v.follows(table)) {
+    for (view, v, meta) in tabled(lake, &|v| v.follows(table), read).await? {
         let name = view.as_str();
-        read.push(name.to_string());
-        let meta: TableMeta = lake.cat.get(&table_key(name)).await?.context("view without table")?;
         match unfollowable(lake, &v, &meta, append).await? {
             Some(w) => not.push(format!("view {} ({w})", v.shown(name))),
             None => {
@@ -2738,15 +2736,36 @@ pub(crate) async fn unfollowable(lake: &Lake, v: &View, meta: &TableMeta, append
 /// The row-by-row views of `table` (`View::ids`), and theirs, with their tables: a change of its
 /// rows changes theirs.
 pub async fn row_views(lake: &Lake, table: &str) -> Result<Vec<(String, TableMeta)>> {
-    let all = VIEWS.all(&lake.cat).await?;
     let (mut out, mut next) = (vec![], vec![table.to_string()]);
     while let Some(t) = next.pop() {
-        for (name, _) in all.iter().filter(|(_, v)| v.source == t && v.ids) {
-            out.push((name.clone(), lake.cat.get(&table_key(name)).await?.context("view without table")?));
+        for (name, _, meta) in tabled(lake, &|v| v.source == t && v.ids, &mut vec![]).await? {
             next.push(name.clone());
+            out.push((name, meta));
         }
     }
     Ok(out)
+}
+
+/// The views that `wanted` takes, each with its table; their names join `read`. A swap of views in one commit (`Ddl::Remade`) or a
+/// DROP between the list's read and a table's takes that table away: what the list says of the others is as old then, so it is read
+/// again. A view with no table in three lists has none to change.
+pub(crate) async fn tabled(lake: &Lake, wanted: &(dyn Fn(&View) -> bool + Send + Sync), read: &mut Vec<String>) -> Result<Vec<(String, View, TableMeta)>> {
+    let mut found = vec![];
+    for _ in 0..3 {
+        let (views, mut gone) = (VIEWS.all(&lake.cat).await?, false);
+        found.clear();
+        for (name, v) in views.into_iter().filter(|(_, v)| wanted(v)) {
+            read.push(name.clone());
+            match lake.cat.get(&table_key(&name)).await? {
+                Some(meta) => found.push((name, v, meta)),
+                None => gone = true,
+            }
+        }
+        if !gone {
+            break;
+        }
+    }
+    Ok(found)
 }
 
 /// The view's query as planned, its source read as a plain table (how the source keeps its rows, a GROUP BY view's

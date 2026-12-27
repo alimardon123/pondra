@@ -31324,6 +31324,34 @@ mod tests {
         }
     }
 
+    /// A list of views can name one whose table is gone when it is asked for (a set's staged name, swapped in between the two reads): the
+    /// list is read again, and no change of the source is refused for it.
+    #[tokio::test]
+    async fn a_view_whose_table_is_gone_refuses_no_change_of_its_source() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE o (k BIGINT, n BIGINT)", "CREATE MATERIALIZED VIEW late AS SELECT k, n + 1 AS e FROM o", "CREATE MATERIALIZED VIEW twice AS SELECT k, n * 2 AS d FROM o"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let lists = std::sync::atomic::AtomicUsize::new(0);
+            let counted = |v: &crate::views::View| lists.fetch_add(v.sql.contains("* 2") as usize, std::sync::atomic::Ordering::Relaxed) < usize::MAX;
+            assert_eq!(crate::views::tabled(&app.lake, &counted, &mut vec![]).await.unwrap().len(), 2);
+            assert_eq!(lists.swap(0, std::sync::atomic::Ordering::Relaxed), 1, "one list, where each view has its table");
+            app.lake.cat.commit(vec![], &[crate::store::table_key("late")]).await.unwrap();
+            let mut read = vec![];
+            let found = crate::views::tabled(&app.lake, &counted, &mut read).await.unwrap();
+            assert_eq!(found.iter().map(|(name, ..)| name.as_str()).collect::<Vec<_>>(), ["twice"]);
+            assert_eq!(lists.into_inner(), 3, "read again while one has none");
+            assert!(read.iter().any(|name| name == "late"), "what was read holds the name whose table was gone: {read:?}");
+            assert_eq!(crate::views::row_views(&app.lake, "o").await.unwrap().len(), 1);
+            assert!(crate::views::cannot_follow(&app.lake, "o").await.unwrap().is_empty());
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// A set of views that follow each other is swapped in in one commit (invariant 599): beside rows that go on coming, a reader never
     /// misses a view, never finds one's new rows over another's old ones, and never sees a count fall. What each entry says afterwards is
     /// what its statement said, with no staged name; its comment, grant and share stay.

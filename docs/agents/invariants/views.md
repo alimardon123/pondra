@@ -233,6 +233,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    plain or materialized, …) is dropped first and made again whole (`remade`), as the plan says, or the apply's answer where only
    making it tells (`dropped_first`). What a stopped leader left goes together (`replace::drop_stale_staged`). `cargo test --lib a_view_set_`
    A query planned before the swap and scanned after it reads the old views whole (invariant 639).
+   A write that asks what follows its table takes the list of views and each one's table in two reads: where a table is gone by the
+   second, the list is read again (`views::tabled`), and the write isn't refused.
 616. **First rows are worked out exactly as of their run's commit** (`rerun::work_plan`): the next run adds to them the rows of the
    commits since (`rerun::added`), so a row of a later commit read already, from a file a load or a tier round put there between the
    run's number and its read, stood there twice (12-26: 21 looks of 251 beside loads and updates).
