@@ -367,4 +367,21 @@ mod tests {
         assert_eq!(names("SELECT * FROM \"changes:t\" AS changes JOIN \"changes:s.u\" ON true, \"changes:t\""), ["changes:s.u", "changes:t"]);
         assert!(mentioned("select * from CHANGES (t)") && !mentioned("SELECT changes_count FROM t"));
     }
+
+    /// `since` goes with the name, as written, and is read back from it; what isn't there yet is refused by its name.
+    #[test]
+    fn a_calls_place_goes_with_its_name() {
+        let said = |since: &str| rewritten(&format!("SELECT * FROM changes(shop.orders, since => {since}) AS c"));
+        for since in ["41", "'now'", "$1", "now() - INTERVAL '1 hour'", "'2026-12-01 10:00'::TIMESTAMP", "coalesce(NULL, \"a since b\")"] {
+            let name = said(since).unwrap();
+            let [read] = names(&format!("SELECT * FROM {name}")).try_into().unwrap();
+            assert_eq!(asked(&read), Some(("shop.orders", Some(since))), "{name}");
+        }
+        assert_eq!(asked("changes:shop.orders"), Some(("shop.orders", None)));
+        assert_eq!(asked("shop.orders"), None);
+        for (call, code, words) in [("t, name => 'n'", "0A000", "last_commit()"), ("t, net => true, since => 4", "0A000", "last_commit()"), ("t, upto => 4", "42601", "since =>"), ("since => 4", "42601", "since =>")] {
+            let e = rewritten(&format!("SELECT * FROM changes({call})")).unwrap_err();
+            assert_eq!((crate::codes::of(&e), format!("{e:#}").contains(words)), (code, true), "{call}: {e:#}");
+        }
+    }
 }

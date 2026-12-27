@@ -39,6 +39,9 @@ What follows is what you may have to change when you come from 0.90.
   every branch, in place of `[env.dev]`.
 - **A migration is known by what it says.** One that was edited after it ran is refused by name, and so is a new one that
   sorts before a migration already run.
+- **`changes(t)` gives all of a table's changes that are kept**, not only those of the last minute or so. It starts with the
+  rows the table had. A job that reads what is new says where it stopped: `changes(t, since => 41)`, or
+  `since => now() - INTERVAL '1 minute'`. `WHERE _version > 41` works as before.
 - **A project's test that writes is refused** (`25006`), and so is one that calls a procedure. Put the procedure's query
   in the test.
 

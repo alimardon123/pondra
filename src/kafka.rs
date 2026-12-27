@@ -24,7 +24,7 @@ use crate::log::{Ack, Src};
 use crate::answer::schema;
 use crate::app::App;
 use crate::tls::{Conn, Peer};
-use crate::store::{seg_key, table_key, Segment, TableMeta};
+use crate::store::{seg_key, table_key, TableMeta};
 use crate::kafka_wire::{MOST, decompress, Rd, put_str, put_nstr, put_len, put_varint, crc32c};
 use anyhow::{anyhow, bail, ensure, Result};
 use bytes::{BufMut, Bytes};

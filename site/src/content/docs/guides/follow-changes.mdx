@@ -67,16 +67,18 @@ It has the row's [system columns](/pondra/sql/system-tables/) too: `_version` is
 
 ### Read only what is new
 
-Keep the last `_version` you have seen, and ask for what came after it.
+Keep the last `_version` you have seen, and give it as `since` the next time. You get what came after it.
 
-**When to use it:** a job that runs every few minutes and takes on where it stopped.
+**When to use it:** a job that runs every few minutes and goes on where it stopped.
 
-<Ways ours sql={`-- The changes after the commit that added the orders
-SELECT _change_type, id, qty
-FROM changes(orders)
-WHERE _version > (
+<Ways ours sql={`-- Remember the commit that added the orders
+SET VARIABLE seen = (
   SELECT min(_version) FROM changes(orders)
-)
+);
+
+-- What happened after it
+SELECT _change_type, id, qty
+FROM changes(orders, since => $seen)
 ORDER BY _version, _change_type DESC`} />
 
 ```text
@@ -88,6 +90,17 @@ ORDER BY _version, _change_type DESC`} />
 | delete           | 1  | 2   |
 +------------------+----+-----+
 ```
+
+`since` takes a commit or a time:
+
+| `since =>` | What you get |
+|---|---|
+| left out, or `0` | everything: the table's rows as the oldest commit kept had them, then each change after it |
+| `41` | what happened after commit 41 |
+| `'2026-12-01 10:00'` or `now() - INTERVAL '1 hour'` | what happened after that time |
+| `'now'` | nothing yet |
+
+So a job's first run and its next ones are the same statement. It starts with 0, and keeps the last `_version` it has read.
 
 ## Listen from a program
 
@@ -185,8 +198,10 @@ A node keeps its log for a minute. To let a program be away for longer, start th
 pondra serve lake --changelog-secs 86400
 ```
 
-A program that asks for a place that is gone gets an error, and doesn't miss rows in silence. Read the whole table then, and listen from there. In SQL, `changes(t)` goes
-back as far as the [table's past](/pondra/guides/past/#how-long-the-past-is-kept) is kept.
+A program that asks for a place that is gone gets an error, and doesn't miss rows in silence. Read the whole table then, and listen from there.
+
+In SQL, `changes(t)` doesn't need the log. It goes back as far as the [table's past](/pondra/guides/past/#how-long-the-past-is-kept) is kept, 7 days if you
+don't change it, and a `since` before that is an error that names the oldest commit you can ask for. Changes read from that far back don't say `_changed_by`.
 
 ## Other ways to listen
 

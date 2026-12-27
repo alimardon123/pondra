@@ -356,3 +356,38 @@ fn simple(e: &Expr) -> bool {
     });
     only
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `since` says, whichever type a client binds it as: a commit, a time on the session's clock, `'now'`, nothing yet.
+    #[test]
+    fn a_place_is_a_commit_a_time_now_or_nothing() {
+        let of = |v: ScalarValue| Since::of("t", &v, "Asia/Karachi");
+        let at = 1_796_104_800_000_000; // (2026-12-01 06:00 UTC, 11:00 in Karachi)
+        for (v, want) in [
+            (ScalarValue::from(41i64), Since::Commit(41)),
+            (ScalarValue::from(41i32), Since::Commit(41)),
+            (ScalarValue::from("41"), Since::Commit(41)),
+            (ScalarValue::from(0i64), Since::Nothing),
+            (ScalarValue::from("0"), Since::Nothing),
+            (ScalarValue::Null, Since::Nothing),
+            (ScalarValue::Utf8(None), Since::Nothing),
+            (ScalarValue::from("Now"), Since::Now),
+            (ScalarValue::from("2026-12-01 11:00"), Since::Time(at)),
+            (ScalarValue::from("2026-12-01 06:00+00"), Since::Time(at)),
+            (ScalarValue::TimestampMicrosecond(Some(at), Some("+00:00".into())), Since::Time(at)),
+            (ScalarValue::TimestampMicrosecond(Some(at + 5 * 3_600_000_000), None), Since::Time(at)),
+            (ScalarValue::TimestampNanosecond(Some((at + 5 * 3_600_000_000) * 1000), None), Since::Time(at)),
+            (ScalarValue::Date32(Some(20_788)), Since::Time(at - 11 * 3_600_000_000)),
+        ] {
+            assert_eq!(of(v.clone()).unwrap_or_else(|e| panic!("{v:?}: {e:#}")), want, "{v:?}");
+        }
+        for v in [ScalarValue::from(-1i64), ScalarValue::from("-1"), ScalarValue::from(2.5f64), ScalarValue::from(true), ScalarValue::from("yesterday"), ScalarValue::from("4.5"), ScalarValue::new_interval_dt(1, 0)] {
+            let e = of(v.clone()).expect_err("no place");
+            assert_eq!(crate::codes::of(&e), "22023", "{v:?}: {e:#}");
+        }
+        assert_eq!(crate::codes::of(&of(ScalarValue::from("last_run")).unwrap_err()), "0A000");
+    }
+}
