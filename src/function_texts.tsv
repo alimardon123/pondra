@@ -555,6 +555,8 @@ current_database	The name of the database that the query runs in.	current_databa
 current_role	The name of the role that the session runs as.	current_role
 current_schema	The schema where names without one are looked up: public, unless the session sets another.	current_schema()
 getvariable	The value of the variable with the name given, or NULL when no variable has that name.	getvariable('tea')
+last_commit	The number of the newest commit that the query reads. With a table's name, that table's newest commit, where a deletion counts too.	last_commit()	a commit's number
+last_commit_at	When a table's newest commit was made, where a deletion counts too, or NULL when nothing was written to it yet.	last_commit_at('orders')	a moment
 pg_sleep	Pauses the session for that many seconds, then gives back nothing.	pg_sleep(0)
 version	The version of the SQL engine inside Pondra, Apache DataFusion, and the kind of machine it runs on.	version()	the version and the machine
 # Tables

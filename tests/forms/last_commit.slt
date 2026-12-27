@@ -1,0 +1,180 @@
+# The commit a statement reads as of, and a table's newest one (last_commit.rs): from where a reader goes on.
+query II
+SELECT last_commit() >= 0, last_commit() IS NULL
+----
+true false
+
+statement ok
+CREATE TABLE lc (id INT PRIMARY KEY, v INT)
+
+statement ok
+CREATE TABLE lc_log (note TEXT)
+
+# Nothing was written to it: a reader from 0 on reads it whole.
+query TT
+SELECT last_commit('lc'), last_commit_at('lc')
+----
+0 NULL
+
+statement ok
+INSERT INTO lc VALUES (1, 10), (2, 20)
+
+statement ok
+CREATE TABLE seen AS SELECT last_commit('lc') AS n, last_commit() AS whole, last_commit_at('lc') AS ts
+
+query TTT
+SELECT n > 0, whole >= n, ts <= now() AND ts > now() - INTERVAL '1 hour' FROM seen
+----
+true true true
+
+query T
+SELECT n = (SELECT max(_version) FROM lc) FROM seen
+----
+true
+
+# Another table's writes move the lake on, and not this table.
+statement ok
+INSERT INTO lc_log VALUES ('a')
+
+query TT
+SELECT last_commit('lc') = n, last_commit() > whole FROM seen
+----
+true true
+
+# A deletion counts, which max(_version) misses.
+statement ok
+DELETE FROM lc WHERE id = 2
+
+query TT
+SELECT last_commit('lc') > n, last_commit('lc') > (SELECT max(_version) FROM lc) FROM seen
+----
+true true
+
+statement ok
+INSERT INTO lc_log VALUES ('b'), ('c')
+
+statement ok
+UPDATE seen SET n = last_commit('lc_log')
+
+statement ok
+DELETE FROM lc_log WHERE note = 'a'
+
+query TT
+SELECT last_commit('lc_log') > n, last_commit_at('lc_log') >= ts FROM seen
+----
+true true
+
+# The rows and their deletions in files: the same answers.
+statement ok
+UPDATE seen SET n = last_commit('lc'), whole = last_commit('lc_log')
+
+statement ok
+CHECKPOINT
+
+query TTTT
+SELECT last_commit('lc') = n, last_commit('lc_log') = whole, last_commit_at('lc') IS NOT NULL, last_commit_at('lc') <= last_commit_at('lc_log') FROM seen
+----
+true true true true
+
+# What came after an earlier statement's commit, no more and no less.
+statement ok
+UPDATE seen SET n = last_commit()
+
+statement ok
+INSERT INTO lc VALUES (3, 30)
+
+query II
+SELECT id, v FROM changes(lc) WHERE _version > (SELECT n FROM seen)
+----
+3 30
+
+# A name in another case, quoted, with its schema, and worked out for each row.
+query TTT
+SELECT last_commit('LC') = last_commit('lc'), last_commit('"lc"') = last_commit('lc'), last_commit('public.lc') = last_commit('lc')
+----
+true true true
+
+query TT
+SELECT t, last_commit(t) = CASE t WHEN 'lc' THEN last_commit('lc') ELSE last_commit('lc_log') END FROM (VALUES ('lc'), ('lc_log'), (NULL)) AS x(t) ORDER BY t
+----
+lc true
+lc_log true
+NULL NULL
+
+query I
+SELECT count(*) FROM lc WHERE _version <= last_commit('lc') AND _version <= last_commit()
+----
+2
+
+query T
+SELECT max(last_commit()) = last_commit() FROM lc
+----
+true
+
+# A materialized view has commits of its own; a view keeps no rows.
+statement ok
+CREATE MATERIALIZED VIEW lc_sum AS SELECT count(*) AS n, sum(v) AS v FROM lc
+
+statement ok
+CREATE VIEW lc_plain AS SELECT * FROM lc
+
+query T
+SELECT last_commit('lc_sum') > 0
+----
+true
+
+statement error 42809
+SELECT last_commit('lc_plain')
+
+statement error 42P01
+SELECT last_commit('no_such_table')
+
+statement error 42P01
+SELECT last_commit(t) FROM (VALUES ('no_such_table')) AS x(t)
+
+statement ok
+CREATE TEMPORARY TABLE lc_temp AS SELECT 1 AS a
+
+statement error 0A000
+SELECT last_commit('lc_temp')
+
+# In a transaction both are of its snapshot; its own writes are no commit yet.
+statement ok
+UPDATE seen SET n = last_commit('lc')
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO lc VALUES (4, 40)
+
+query T
+SELECT last_commit('lc') = n FROM seen
+----
+true
+
+statement ok
+COMMIT
+
+query T
+SELECT last_commit('lc') > n FROM seen
+----
+true
+
+statement ok
+DROP TABLE lc_temp
+
+statement ok
+DROP VIEW lc_plain
+
+statement ok
+DROP MATERIALIZED VIEW lc_sum
+
+statement ok
+DROP TABLE lc
+
+statement ok
+DROP TABLE lc_log
+
+statement ok
+DROP TABLE seen

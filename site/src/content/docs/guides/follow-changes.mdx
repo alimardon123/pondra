@@ -89,6 +89,8 @@ ORDER BY _version, _change_type DESC`} />
 +------------------+----+-----+
 ```
 
+A job that reads the whole table first keeps [`last_commit()`](/pondra/sql/functions/#commits), the newest commit that its query read. The next time it asks for what came after that one.
+
 ## Listen from a program
 
 `watch` waits, and gives your program each row as it commits. With `changes` it gives the updates and deletes too. `after=0` starts from the oldest one still kept, and

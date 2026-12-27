@@ -310,6 +310,7 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
             sets.session("sequences", crate::seq::register); // nextval, currval, lastval, setval: `currval` and `lastval` are the connection's
             sets.session("advisory_locks", crate::advisory::register); // pg_advisory_lock and its kin: the session's
             sets.lake("secrets", crate::ext::register_secrets); // secrets()
+            sets.mentioned("commits", |lake, ctx, calls| Box::pin(async move { Ok(crate::last_commit::add(lake, ctx, calls)) })); // last_commit(), last_commit('t'), last_commit_at('t')
         }
         #[cfg(feature = "lake")] // (what a lake does as it opens: `store::OpenHooks`)
         r.section_mut::<crate::store::OpenHooks>().add("branch bases", |lake| Box::pin(crate::branch::load(lake)));

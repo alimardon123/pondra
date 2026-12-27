@@ -3267,6 +3267,9 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     };
     lake.cat.settle().await?; // (the log read as far as these entries: `Catalog::settle`)
     let upto = upto.or_else(|| Some(lake.visible())); // (one end for every table it reads, fixed once their entries are read: a table read twice, or two a transaction wrote, read one commit)
+    if crate::last_commit::asked(&ctx) {
+        Box::pin(crate::last_commit::fixed(lake, &ctx, upto.unwrap_or_else(|| lake.visible()), &text, scope)).await;
+    }
     let mut unlisted = vec![]; // (tables a listing leaves out, which the views over them still plan against: below)
     for (key, raw) in entries {
         let name = &key[2..];

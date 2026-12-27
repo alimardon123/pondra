@@ -305,6 +305,7 @@ type_names base
 literals engine
 locks engine
 advisory engine
+last_commit engine
 median engine
 morsels engine
 multiply engine
