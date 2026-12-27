@@ -2,27 +2,28 @@
 //!
 //! DataFusion makes every group, 1.8 million of them, and gives the first ten that come out. So where a LIMIT stands right above a
 //! GROUP BY, and more rows are expected than a look at them costs, the groups are picked first (`AnyGroupsExec`, below the
-//! grouping's first step): of the first batch any partition reads, the `n` groups met last. Every row of those goes up, and no
-//! row of another, so each group's aggregates are whole, and the grouping holds `n` groups. (Met last, as those met first are
-//! the ones with the most rows: of a column that is mostly empty texts, the empty text.)
+//! grouping's first step): of the first batch any partition reads, the `n` groups whose last row there is the longest ago. Every
+//! row of those goes up, and no row of another, so each group's aggregates are whole, and the grouping holds `n` groups. (The ones
+//! left behind, as a group with many rows still to come was mostly just met: the empty text of a column that is mostly empty, a
+//! tenant that has just come.)
 //!
 //! Where the groups are few, looking each row up would cost what the grouping does, so every row goes up as before. The batch tells:
 //! its second half brings hardly a group that its first hadn't (`coming`: its first 1,024 rows say so already, where they are very
 //! few), or it has fewer than `n`, or more than one row in `SHARE` of it is of the `n`. All it cost then is that one look.
 //!
 //! One node's plan alone: over a spread query's slices each node would pick its own (`optimize::spread`; and `spmd::spread` refuses
-//! an `AnyGroupsExec`). A key a row isn't told apart by at its bytes (a float, jsonb: `row_keys::tells_apart`) stays as it was.
+//! an `AnyGroupsExec`). A key a row isn't told apart by at its bytes (a float, jsonb: `row_keys::tells_apart`) or that is another when
+//! asked again (`random()`) stays as it was.
 use crate::optimize::{any_exec, execs_down, expected, PhysicalLooks};
 use crate::row_keys::{met_by, tells_apart, RowKeys};
-use datafusion::arrow::array::{ArrayRef, BooleanArray, RecordBatch};
-use datafusion::arrow::compute::filter_record_batch;
+use datafusion::arrow::array::{ArrayRef, BooleanArray, RecordBatch, UInt32Array};
+use datafusion::arrow::compute::{filter_record_batch, take_arrays};
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{Result, Statistics};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::EmitTo;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::aggregates::group_values::new_group_values;
 use datafusion::physical_plan::aggregates::order::GroupOrdering;
@@ -101,17 +102,19 @@ fn reads(plan: &Arc<dyn ExecutionPlan>, whole: bool) -> Option<&AggregateExec> {
     }
 }
 
-/// The columns that `n` groups of the GROUP BY under `plan` are picked by, where that pays.
-fn picked(plan: &Arc<dyn ExecutionPlan>, n: usize) -> Option<Vec<usize>> {
+/// The keys that `n` groups of the GROUP BY under `plan` are picked by, where that pays.
+fn picked(plan: &Arc<dyn ExecutionPlan>, n: usize) -> Option<Keys> {
     let a = reads(plan, false).filter(|a| !a.input().is::<AnyGroupsExec>())?;
     let schema = a.input().schema();
-    let by = a.group_expr().expr().iter().map(|(e, _)| Some(e.downcast_ref::<Column>()?.index()).filter(|c| tells_apart(schema.field(*c)))).collect::<Option<Vec<_>>>()?;
+    // (asked here and by the grouping: the same answer twice)
+    let told = |e: &Arc<dyn PhysicalExpr>| !is_volatile(e) && e.return_field(&schema).is_ok_and(|f| tells_apart(&f));
+    let by = a.group_expr().expr().iter().map(|(e, _)| Some(e.clone()).filter(told)).collect::<Option<_>>()?;
     let pays = expected(a.input().as_ref())? >= ROWS && expected(a)? >= n * SHARE;
     pays.then_some(by)
 }
 
 /// `plan` with `n` groups picked below the step that reads the rows (`reads`).
-fn over(plan: &Arc<dyn ExecutionPlan>, n: usize, by: Vec<usize>) -> Result<Arc<dyn ExecutionPlan>> {
+fn over(plan: &Arc<dyn ExecutionPlan>, n: usize, by: Keys) -> Result<Arc<dyn ExecutionPlan>> {
     let a = plan.downcast_ref::<AggregateExec>();
     let below = match a.filter(|a| !matches!(a.mode(), AggregateMode::Final | AggregateMode::FinalPartitioned)) {
         Some(a) => Arc::new(AnyGroupsExec::new(a.input().clone(), n, by)),
@@ -120,20 +123,23 @@ fn over(plan: &Arc<dyn ExecutionPlan>, n: usize, by: Vec<usize>) -> Result<Arc<d
     replace_children_if_necessary(plan.clone(), vec![below])
 }
 
+/// What a row is grouped by.
+type Keys = Arc<[Arc<dyn PhysicalExpr>]>;
+
 /// The rows of `n` groups of its input, the same ones in every partition, picked as the first rows come; or all rows, where
 /// the groups are few.
 #[derive(Debug)]
 struct AnyGroupsExec {
     input: Arc<dyn ExecutionPlan>,
     n: usize,
-    by: Arc<[usize]>,
+    by: Keys,
     /// (None: every row; made anew with each copy of the step, as a recursive query runs its step again)
     picked: Arc<OnceLock<Option<RowKeys>>>,
     metrics: ExecutionPlanMetricsSet,
 }
 
 impl AnyGroupsExec {
-    fn new(input: Arc<dyn ExecutionPlan>, n: usize, by: Vec<usize>) -> Self { AnyGroupsExec { input, n, by: by.into(), picked: Arc::default(), metrics: ExecutionPlanMetricsSet::new() } }
+    fn new(input: Arc<dyn ExecutionPlan>, n: usize, by: Keys) -> Self { AnyGroupsExec { input, n, by, picked: Arc::default(), metrics: ExecutionPlanMetricsSet::new() } }
 }
 
 /// Do rows of these groups, each group's number the more the later it was met, still meet new ones: does their second half bring
@@ -144,7 +150,7 @@ fn coming(at: &[usize]) -> bool {
     (all - half) * SHARE > all
 }
 
-/// The last `n` groups that rows of these keys meet; None where the groups are few, or the rows of those are many.
+/// The `n` groups that rows of these keys left the longest ago; None where the groups are few, or the rows of those are many.
 fn pick(key: &[ArrayRef], schema: SchemaRef, n: usize) -> Result<Option<RowKeys>> {
     let (mut groups, mut at, mut rest) = (new_group_values(schema, &GroupOrdering::None)?, vec![], vec![]);
     let (rows, first) = (key[0].len(), key[0].len().min(LOOK));
@@ -155,29 +161,35 @@ fn pick(key: &[ArrayRef], schema: SchemaRef, n: usize) -> Result<Option<RowKeys>
     }
     groups.intern(&part(first, rows - first), &mut rest)?;
     at.append(&mut rest);
-    let Some(before) = groups.len().checked_sub(n).filter(|_| coming(&at)) else { return Ok(None) };
-    if at.iter().filter(|g| **g >= before).count() * SHARE > at.len() {
+    if groups.len() < n || !coming(&at) {
         return Ok(None);
     }
-    if before > 0 {
-        groups.emit(EmitTo::First(before))?;
+    let mut last = vec![0; groups.len()]; // (the last row of each)
+    at.iter().enumerate().for_each(|(row, g)| last[*g] = row as u32);
+    let mut left = last.clone();
+    left.sort_unstable();
+    left.truncate(n);
+    if at.iter().filter(|g| last[**g] <= left[n - 1]).count() * SHARE > rows {
+        return Ok(None);
     }
-    RowKeys::of(vec![groups.emit(EmitTo::All)?], None).map(Some)
+    RowKeys::of(vec![take_arrays(key, &UInt32Array::from(left), None)?], None).map(Some)
 }
 
 /// The rows of `batch` that count.
-fn counted(batch: RecordBatch, n: usize, by: &[usize], picked: &OnceLock<Option<RowKeys>>) -> Result<RecordBatch> {
-    let key: Vec<ArrayRef> = by.iter().map(|c| batch.column(*c).clone()).collect();
-    let first = || pick(&key, Arc::new(batch.schema().project(by)?), n);
-    // (a key that isn't grouped here is the GROUP BY's to refuse)
+fn counted(batch: RecordBatch, n: usize, by: &[Arc<dyn PhysicalExpr>], picked: &OnceLock<Option<RowKeys>>) -> Result<RecordBatch> {
+    let key = || by.iter().map(|e| e.evaluate(&batch)?.into_array(batch.num_rows())).collect::<Result<Vec<_>>>();
+    let first = || {
+        let fields = by.iter().map(|e| e.return_field(batch.schema_ref())).collect::<Result<Vec<_>>>()?;
+        pick(&key()?, Arc::new(Schema::new(fields)), n)
+    };
+    // (a key that can't be made, or isn't grouped here, is the GROUP BY's to refuse)
     let Some(keys) = picked.get_or_init(|| first().unwrap_or(None)) else { return Ok(batch) };
-    Ok(filter_record_batch(&batch, &BooleanArray::new(met_by(&[keys], &key, true)?, None))?)
+    Ok(filter_record_batch(&batch, &BooleanArray::new(met_by(&[keys], &key()?, true)?, None))?)
 }
 
 impl DisplayAs for AnyGroupsExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let schema = self.input.schema();
-        write!(f, "AnyGroupsExec: groups={}, by=[{}]", self.n, self.by.iter().map(|c| schema.field(*c).name().as_str()).collect::<Vec<_>>().join(", "))
+        write!(f, "AnyGroupsExec: groups={}, by=[{}]", self.n, self.by.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(", "))
     }
 }
 
@@ -195,7 +207,7 @@ impl ExecutionPlan for AnyGroupsExec {
     fn apply_expressions(&self, _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> { Ok(TreeNodeRecursion::Continue) }
 
     fn with_new_children(self: Arc<Self>, mut children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(AnyGroupsExec::new(children.swap_remove(0), self.n, self.by.to_vec())))
+        Ok(Arc::new(AnyGroupsExec::new(children.swap_remove(0), self.n, self.by.clone())))
     }
 
     fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> { vec![ChildStats::At(partition)] }
@@ -247,8 +259,8 @@ mod tests {
 
     fn picks(plan: &Arc<dyn ExecutionPlan>) -> bool { any_exec(plan, &mut |p| p.is::<AnyGroupsExec>()) }
 
-    /// The table's lines of a printed answer.
-    fn lines(rows: &str) -> HashSet<&str> { rows.lines().filter(|l| l.starts_with("| ")).collect() }
+    /// The table's lines of a printed answer, without the padding that follows its widest value.
+    fn lines(rows: &str) -> HashSet<String> { rows.lines().filter(|l| l.starts_with("| ")).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect() }
 
     #[tokio::test]
     async fn a_limit_with_no_order_gives_whole_groups() {
@@ -258,7 +270,7 @@ mod tests {
             ("SELECT u, s, count(*) AS n, count(DISTINCT v) AS v FROM t GROUP BY u, s", " LIMIT 10 OFFSET 7", 10),
             ("SELECT s, sum(v) * 2 AS v, count(*) FILTER (WHERE few = 1) AS n FROM t GROUP BY s", " LIMIT 3", 3),
             ("SELECT u, s, sum(v) AS v FROM t GROUP BY s, u", " LIMIT 200", 200),
-            ("SELECT u, count(*) AS n FROM t WHERE few <> 3 GROUP BY u", " LIMIT 10", 10),
+            ("SELECT u % 30000 AS u, coalesce(s, '-') AS s, count(*) AS n FROM t GROUP BY u % 30000, coalesce(s, '-')", " LIMIT 10", 10),
         ] {
             let (plan, some) = ran(&ctx, &format!("{sql}{limit}")).await;
             assert!(picks(&plan), "{sql}: {}", displayable(plan.as_ref()).indent(true));
@@ -292,7 +304,7 @@ mod tests {
         let at = |of: fn(usize) -> usize, rows: usize| (0..rows).map(of).collect::<Vec<_>>();
         assert!(coming(&at(|i| i, 1024)) && coming(&at(|i| i / 10, 1024)) && coming(&[0, 1]));
         assert!(!coming(&at(|i| i % 500, 1024)) && !coming(&at(|_| 0, 1024)) && !coming(&[]));
-        // (picked: the last ones met; none where they are few, or most rows are theirs)
+        // (picked: the ones left longest ago; none where they are few, or most rows are theirs)
         let key = |of: fn(usize) -> i64| vec![Arc::new((0..8192).map(of).map(Some).collect::<Int64Array>()) as ArrayRef];
         let picked = |of, n| {
             let key = key(of);
@@ -300,7 +312,8 @@ mod tests {
             pick(&key, schema, n).unwrap().map(|keys| met_by(&[&keys], &key, true).unwrap().count_set_bits())
         };
         assert_eq!(picked(|i| i as i64 / 2, 10), Some(20));
-        assert_eq!(picked(|i| i as i64 / 100, 10), Some(992), "82 groups, still coming");
+        assert_eq!(picked(|i| i as i64 / 100, 10), Some(1000), "82 groups, still coming");
+        assert_eq!(picked(|i| if i % 9 == 0 { -1 } else { i as i64 }, 10), Some(10), "not the one that comes again and again");
         assert_eq!(picked(|i| i as i64 / 100, 20), None, "one row in four");
         assert_eq!(picked(|i| i as i64 % 700, 10), None, "all met by the half");
         assert_eq!(picked(|i| i as i64, 9000), None, "fewer than asked for");
@@ -316,8 +329,9 @@ mod tests {
             "SELECT u, count(*) AS n FROM t GROUP BY u LIMIT 5000",
             "SELECT u, s, count(*) AS n FROM t GROUP BY ROLLUP (u, s) LIMIT 10",
             "SELECT f, count(*) AS n FROM t GROUP BY f LIMIT 10", // (-0.0 is 0.0)
+            "SELECT (random() * 1000000)::BIGINT AS u, count(*) AS n FROM t GROUP BY 1 LIMIT 10", // (another key when asked again)
             "SELECT count(*) AS n FROM t LIMIT 10",
-            "SELECT u, count(*) AS n FROM t WHERE v < 1000 GROUP BY u LIMIT 10", // (few rows: known from the statistics)
+            "SELECT u, count(*) AS n FROM (SELECT * FROM t LIMIT 1000) AS t GROUP BY u LIMIT 10", // (few rows)
         ] {
             let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
             assert!(!picks(&plan), "{sql}: {}", displayable(plan.as_ref()).indent(true));
