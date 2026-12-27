@@ -1,0 +1,82 @@
+# DuckDB's functions of a regular expression, where `.` stops at a line's end unless the option `s` says otherwise. Postgres's (`~`, `regexp_match`,
+# `regexp_replace`) read on over it, as Postgres does. Every answer here is DuckDB's.
+
+query TTTT
+SELECT regexp_extract(E'to: Ann\nfrom: Bo', 'to: (.*)'), regexp_extract(E'to: Ann\nfrom: Bo', 'to: (.*)', 1), regexp_extract(E'a@b\nc@d', '@(.*)$', 1), regexp_extract(E'a\nb', 'a.b')
+----
+to: Ann Ann d (empty)
+
+query TTT
+SELECT regexp_extract(E'A\nb', 'a.*', 0, 'i'), length(regexp_extract(E'a\nb', 'a.*', 0, 's')), length(regexp_extract(E'a\nb', 'a[^x]*', 0))
+----
+A 3 3
+
+query TT
+SELECT regexp_extract('a.b(c', '.b(', 0, 'l'), regexp_extract('axb', '.b', 0, 'l')
+----
+.b( (empty)
+
+query T
+SELECT regexp_extract(E'k: 1\nj: 2', '(\w): (.*)', ['k', 'v'])
+----
+{k: k, v: 1}
+
+query TI
+SELECT regexp_extract_all(E'a1\na2', 'a.*'), len(regexp_extract_all(E'a1\na2', 'a.*', 0, 's'))
+----
+[a1, a2] 1
+
+query BBBBB
+SELECT regexp_full_match(E'a\nb', 'a.b'), regexp_full_match(E'a\nb', 'a.b', 's'), regexp_full_match('axb', 'a.b'), regexp_full_match('a.b', 'a.b', 'l'), regexp_full_match('axb', 'a.b', 'l')
+----
+false true true true false
+
+query I
+SELECT len(string_split_regex(E'a1\nb1', '.1'))
+----
+3
+
+# (a pattern in a column, and one that is a literal text there)
+statement ok
+CREATE TABLE re_lines (id INT, s TEXT, p TEXT, f TEXT)
+
+statement ok
+INSERT INTO re_lines VALUES (1, E'to: Ann\nfrom: Bo', 'to: .*', 'g'), (2, 'a.b.', '.', 'i'), (3, NULL, '.', 'g'), (4, 'abab', 'a', NULL)
+
+query ITT
+SELECT id, regexp_extract(s, p), regexp_extract(s, p, 0, 'l') FROM re_lines ORDER BY id
+----
+1 to: Ann (empty)
+2 a .
+3 NULL NULL
+4 a a
+
+# (Postgres's go on over the line's end; and the flags may be a column's too)
+query BI
+SELECT E'a\nb' ~ 'a.b', length((regexp_match(E'a\nb', 'a.*'))[1])
+----
+true 3
+
+query IT
+SELECT id, regexp_replace(s, '[ab]', 'x', f) FROM re_lines WHERE id > 1 ORDER BY id
+----
+2 x.b.
+3 NULL
+4 NULL
+
+query T
+SELECT regexp_replace(s, 'a', 'x', p) FROM (VALUES ('abab', 'g')) v(s, p)
+----
+xbxb
+
+# (the long s and the Kelvin sign are letters as any other, though a case-blind pattern reads them as an s and a k)
+query TTI
+SELECT 'ſ', 'K', length('ſK')
+----
+ſ K 2
+
+statement ok
+DROP TABLE re_lines
+
+query error 22023 Option 'g' \(global replace\) is only valid for regexp_replace
+SELECT regexp_extract('a', 'a', 0, 'g')

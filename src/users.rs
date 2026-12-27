@@ -233,6 +233,8 @@ pub enum Change {
     // (single sign-on, ADR-074: `sso.rs`)
     CreateProvider { name: String, provider: Provider, replace: bool, if_not_exists: bool },
     DropProvider { name: String, if_exists: bool },
+    // (Postgres's words for what is so here already: `pg_roles.rs`)
+    Stands(crate::pg_roles::Standing),
 }
 pondra_base::kind_inside!(Change, "do");
 
@@ -431,11 +433,16 @@ pub fn statement(sql: &str) -> Option<crate::write::Stmt> {
 /// CREATE, ALTER and DROP USER, ROLE and TOKEN, by their words: the statements section's entries' reader.
 pub(crate) fn read(w: &mut Words) -> Result<crate::write::Stmt> { Ok(said(std::mem::take(w), None)) }
 
-fn said(words: Words, rows: Option<&str>) -> crate::write::Stmt {
+fn said(words: Words, rows: Option<&str>) -> crate::write::Stmt { answered(parse(words, rows)) }
+
+/// A statement about users as it was read: its changes (several, `GRANT SELECT ON a, b TO r`, are one of the leader's work), or its refusal, with the code it gives (`0LP01` for a privilege its kind lacks), or
+/// a syntax error's.
+pub(crate) fn answered(changes: Result<Vec<Change>>) -> crate::write::Stmt {
+    use crate::ddl::Ddl;
     use crate::write::Stmt;
-    match parse(words, rows) {
-        Ok(change) => Stmt::Ddl(vec![crate::ddl::Ddl::Users(change)]),
-        Err(e) => Stmt::of_error(&e, e.to_string()), // (a coded refusal keeps its code: `0LP01` for a privilege its kind lacks)
+    match changes {
+        Ok(mut all) => Stmt::Ddl(vec![if all.len() == 1 { Ddl::Users(all.remove(0)) } else { Ddl::UsersEach(all) }]),
+        Err(e) => Stmt::of_error(&e, e.to_string()),
     }
 }
 
@@ -454,10 +461,10 @@ pub(crate) fn rows_of(sql: &str) -> Option<(&str, &str)> {
     Some((&sql[..solid[at].start], sql.get(solid[at].end..end).unwrap_or_default().trim()))
 }
 
-fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
+fn parse(mut w: Words, rows: Option<&str>) -> Result<Vec<Change>> {
     let verb = w.next().map(|x| x.word()).unwrap_or_default();
     if verb != "grant" && verb != "revoke" && w.is("token") {
-        return token(&mut w, verb == "create");
+        return Ok(vec![token(&mut w, verb == "create")?]);
     }
     match verb.as_str() {
         "create" | "alter" => {
@@ -469,6 +476,7 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
             let name = plain(&w.name()?)?;
             w.is("with");
             let (mut verifier, mut superuser, mut login2, mut limits) = (None, None, None, Limits::default());
+            let (mut roles, mut so) = (vec![], false); // (`IN ROLE r`; whether a word that says what is so here anyway was read)
             let mut said: Vec<&str> = vec![]; // (each option once: a second is a mistake, not a change of mind)
             while !w.0.is_empty() {
                 let no_branch = w.peek_word().as_deref() == Some("no") && w.0.iter().rev().nth(1).is_some_and(|x| x.word() == "writes"); // (NO WRITES TO BRANCH: `no` is this only before `writes`)
@@ -489,7 +497,10 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
                     if let Some(t) = TOKEN_PREFIXES.iter().find(|t| p.starts_with(*t)) {
                         bail!(crate::codes::coded("22023", format!("a password can't begin {t}, the form of Pondra's tokens: choose another")));
                     }
-                    verifier = Some(Verifier::of(&p));
+                    verifier = Some(match Verifier::kept(&p)? {
+                        Some(v) => v,
+                        None => Verifier::of(&p),
+                    });
                 } else if w.is("superuser") {
                     superuser = Some(true);
                 } else if w.is("nosuperuser") {
@@ -531,7 +542,7 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
                     } else if w.is("write") {
                         false
                     } else {
-                        bail!("READ ONLY (it reads, and writes nothing to the lake, whatever it is granted) or READ WRITE {}", w.near())
+                        return Err(crate::codes::coded("42601", format!("READ ONLY (it reads, and writes nothing to the lake, whatever it is granted) or READ WRITE {}", w.near()))); // (its words alone are a read-only transaction's, 25006)
                     });
                 } else if no_branch {
                     w.expect_all(&["no", "writes", "to", "branch"])?;
@@ -564,27 +575,40 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
                         },
                         _ => bail!("STATEMENT_TIMEOUT '5 minutes' (or seconds, hours; 0: none)"),
                     });
+                } else if verb == "create" && w.is("in") {
+                    ensure!(w.is("role") || w.is("group"), "expected ROLE {}", w.near());
+                    roles = w.names()?.iter().map(|r| plain(r)).collect::<Result<_>>()?;
+                } else if crate::pg_roles::attribute(&mut w)? {
+                    so = true;
                 } else {
-                    bail!("expected PASSWORD '…', SUPERUSER, NOSUPERUSER, LOGIN, NOLOGIN, MAX_QUERIES n, STATEMENT_TIMEOUT '…', MAX_ROWS n, MAX_MEMORY '…', MEASURE_CHECKS ERROR|NOTICE|OFF, READ ONLY, READ WRITE, WRITES TO BRANCH [EXPIRING '…'] or NO WRITES TO BRANCH {}", w.near());
+                    return Err(crate::codes::coded("42601", format!("expected PASSWORD '…', SUPERUSER, NOSUPERUSER, LOGIN, NOLOGIN, MAX_QUERIES n, STATEMENT_TIMEOUT '…', MAX_ROWS n, MAX_MEMORY '…', MEASURE_CHECKS ERROR|NOTICE|OFF, READ ONLY, READ WRITE, WRITES TO BRANCH [EXPIRING '…'] or NO WRITES TO BRANCH {}", w.near())));
                 }
             }
             Ok(match verb.as_str() {
-                "create" => Change::Create { name, login: login2.unwrap_or(login), if_not_exists, verifier, superuser: superuser.unwrap_or(false), limits },
+                "create" => {
+                    let made = Change::Create { name: name.clone(), login: login2.unwrap_or(login), if_not_exists, verifier, superuser: superuser.unwrap_or(false), limits };
+                    match roles.is_empty() {
+                        true => vec![made],
+                        false => vec![made, Change::GrantRole { roles, to: vec![name] }],
+                    }
+                }
                 _ => {
                     // (a usage error, 42601, as Postgres's syntax errors are: 11-08 audit M12)
-                    if verifier.is_none() && superuser.is_none() && login2.is_none() && limits == Limits::default() {
+                    if verifier.is_none() && superuser.is_none() && login2.is_none() && limits == Limits::default() && !so {
                         return Err(crate::codes::coded("42601", format!("ALTER USER {name} PASSWORD '…' | SUPERUSER | NOSUPERUSER | LOGIN | NOLOGIN | MAX_QUERIES n | STATEMENT_TIMEOUT '…' | MAX_ROWS n | MAX_MEMORY '…' | MEASURE_CHECKS ERROR|NOTICE|OFF | READ ONLY | READ WRITE | WRITES TO BRANCH [EXPIRING '…'] | NO WRITES TO BRANCH")));
                     }
-                    Change::Alter { name, verifier, superuser, limits, login: login2 }
+                    vec![Change::Alter { name, verifier, superuser, limits, login: login2 }]
                 }
             })
         }
         "drop" => {
             w.next(); // (USER or ROLE)
             let if_exists = w.is("if") && { w.expect("exists")?; true };
-            let name = plain(&w.name()?)?;
+            let mut names = w.names()?;
             w.done()?;
-            Ok(Change::Drop { name, if_exists })
+            let mut seen = std::collections::HashSet::new();
+            names.retain(|n| seen.insert(n.clone())); // (`DROP ROLE a, a` drops one, as Postgres does)
+            names.iter().map(|n| Ok(Change::Drop { name: plain(n)?, if_exists })).collect()
         }
         "grant" | "revoke" => grant(&mut w, verb == "grant", rows),
         _ => bail!("not a statement about users"),
@@ -614,23 +638,29 @@ fn token(w: &mut Words, create: bool) -> Result<Change> {
     Ok(Change::CreateToken { name, user, expires_secs, hash: None })
 }
 
-/// Snowflake's `TO ROLE r` (and `FROM ROLE r`): the word ROLE before the grantee is dropped, when a name follows it (a user
-/// named role is still one).
-fn role_word(w: &mut Words) {
-    if w.0.len() > 1 {
-        w.is("role");
+/// The privileges on tables a GRANT names: `ALL`, or some of its four.
+pub(crate) fn of_tables(list: &[String]) -> Result<Vec<Privilege>> {
+    let mut all = vec![];
+    for p in list {
+        match p.as_str() {
+            "all" => all.extend(Privilege::TABLE),
+            p if Privilege::of(p).of_tables() => all.push(Privilege::of(p)),
+            p => bail!("{p}: a table's privileges are SELECT, INSERT, UPDATE, DELETE and ALL"),
+        }
     }
+    Ok(all)
 }
 
 /// `GRANT privileges [(columns)] ON [TABLE] t | SCHEMA s | ALL TABLES IN SCHEMA s | ALL TABLES |
 /// SECRET s TO grantees [WHERE condition]`, `GRANT roles TO users`, and REVOKE's of each, `FROM`. `rows`: the condition
 /// after `WHERE` (`filter`), a filter on a table's rows, SELECT's (step 6 piece 5: the writes' come with piece 5c).
-fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Change> {
+fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Vec<Change>> {
     let a_tables = || crate::codes::coded("0A000", "a filter on rows is a table's: GRANT SELECT ON t TO r WHERE …");
     let rows = rows.map(crate::row_filter::kept).transpose()?;
     let mut privileges = vec![];
     let mut columns = vec![];
     let mut database = None; // (ON DATABASE: CLONE's alone, and the statement's own database)
+    let mut of_a_schema = false; // (GRANT ALL ON SCHEMA s)
     // (a list of privileges, or of roles: told apart by ON)
     let mut list = vec![];
     loop {
@@ -647,19 +677,39 @@ fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Change> {
             break;
         }
     }
-    let to = if grant { "to" } else { "from" };
     if !w.is("on") {
-        w.expect(to)?;
-        role_word(w);
-        let users = w.names()?.iter().map(|n| plain(n)).collect::<Result<Vec<_>>>()?;
-        w.done()?;
+        let users = crate::pg_roles::grantees(w, grant)?;
         let roles = list.iter().map(|n| plain(n)).collect::<Result<Vec<_>>>()?;
         if rows.is_some() {
             return Err(a_tables());
         }
-        return Ok(if grant { Change::GrantRole { roles, to: users } } else { Change::RevokeRole { roles, from: users } });
+        return Ok(vec![if grant { Change::GrantRole { roles, to: users } } else { Change::RevokeRole { roles, from: users } }]);
+    }
+    if let Some((privileges, sequences)) = crate::pg_roles::on_sequences(w, &list)? {
+        let who = crate::pg_roles::grantees(w, grant)?;
+        ensure!(columns.is_empty(), "columns are named for SELECT on a table: GRANT SELECT (a, b) ON t TO r");
+        if rows.is_some() {
+            return Err(a_tables());
+        }
+        let on = |name: String| On::Object { kind: crate::pg_roles::SEQUENCE.into(), name };
+        let change = |name: String| match grant {
+            true => Change::Grant { privileges: privileges.clone(), on: on(name), columns: vec![], to: who.clone(), database: None, rows: None },
+            false => Change::Revoke { privileges: privileges.clone(), on: on(name), columns: vec![], from: who.clone(), database: None, rows: None },
+        };
+        return Ok(sequences.into_iter().map(change).collect());
+    }
+    if let Some(standing) = crate::pg_roles::standing(w, &list, grant)? {
+        if rows.is_some() {
+            return Err(a_tables());
+        }
+        // (a REVOKE of ALL on a database takes back the rights on it that are kept, too)
+        let kept = (!grant && standing.database.is_some() && list.iter().any(|p| p == "all")).then(|| Change::Revoke {
+            privileges: vec![Privilege::Clone, Privilege::Apply, Privilege::Approve], on: On::Lake, columns: vec![], from: standing.who.clone(), database: standing.database.clone(), rows: None,
+        });
+        return Ok([Change::Stands(standing)].into_iter().chain(kept).collect());
     }
     let kind = w.peek_word().and_then(|k| granted_kind(&k)); // (`ON CONNECTION shop`: its kind's privileges, below)
+    let list = if kind.is_none() { crate::pg_roles::of_a_table(list, grant)? } else { list };
     for p in list {
         match p.as_str() {
             "all" if kind.is_some() => privileges.extend(kind.iter().flat_map(|k| k.privileges.iter().map(|p| Privilege::of(p)))),
@@ -669,7 +719,7 @@ fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Change> {
             p => bail!("{p}: the privileges are SELECT, INSERT, UPDATE, DELETE, ALL (on tables), USAGE (on secrets), CLONE (on a database or a schema) and APPLY (on a database)"),
         }
     }
-    let on = if let Some(k) = kind {
+    let ons: Vec<On> = if let Some(k) = kind {
         w.next(); // (its kind's word)
         let name = w.name()?;
         let given: Vec<Privilege> = k.privileges.iter().map(|p| Privilege::of(p)).collect();
@@ -677,35 +727,33 @@ fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Change> {
             return Err(crate::codes::coded("0LP01", format!("{p}: a {}'s privileges are {}", k.name, k.privileges.join(" and "))));
         }
         ensure!(columns.is_empty(), "columns are named for SELECT on a table: GRANT SELECT (a, b) ON t TO r");
-        let to = if grant { "to" } else { "from" };
-        w.expect(to)?;
-        role_word(w);
-        let who = w.names()?.iter().map(|n| plain(n)).collect::<Result<Vec<_>>>()?;
-        w.done()?;
+        let who = crate::pg_roles::grantees(w, grant)?;
         let on = On::Object { kind: k.name.to_string(), name };
         if rows.is_some() {
             return Err(a_tables());
         }
-        return Ok(if grant { Change::Grant { privileges, on, columns, to: who, database, rows } } else { Change::Revoke { privileges, on, columns, from: who, database, rows } });
+        return Ok(vec![if grant { Change::Grant { privileges, on, columns, to: who, database, rows } } else { Change::Revoke { privileges, on, columns, from: who, database, rows } }]);
     } else if w.is("schema") {
-        On::Schema(w.name()?)
+        of_a_schema = grant && privileges == Privilege::TABLE;
+        w.names()?.into_iter().map(On::Schema).collect()
     } else if w.is("secret") {
-        On::Secret(w.name()?)
+        vec![On::Secret(w.name()?)]
     } else if w.is("database") {
         database = Some(crate::text::database(&w.name()?)); // (checked to be this one where it runs: `apply`)
-        On::Lake
+        vec![On::Lake]
     } else if w.is("all") {
         w.expect("tables")?;
         if w.is("in") {
             w.expect("schema")?;
-            On::Schema(w.name()?)
+            w.names()?.into_iter().map(On::Schema).collect()
         } else {
-            On::Lake
+            vec![On::Lake]
         }
     } else {
         w.is("table");
-        On::Table(w.name()?)
+        w.names()?.into_iter().map(On::Table).collect()
     };
+    let on = &ons[0]; // (all of one kind)
     ensure!(columns.is_empty() || privileges == [Privilege::Select] && matches!(on, On::Table(_)), "columns are named for SELECT on a table: GRANT SELECT (a, b) ON t TO r");
     let usage = matches!(on, On::Secret(_));
     ensure!(privileges.iter().all(|p| (*p == Privilege::Usage) == usage), "{}", if usage { "a secret's privilege is USAGE" } else { "USAGE is a secret's" });
@@ -713,11 +761,11 @@ fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Change> {
     ensure!(!privileges.contains(&Privilege::Apply) || database.is_some(), "APPLY is a database's: GRANT APPLY ON DATABASE prod TO ci");
     ensure!(!privileges.contains(&Privilege::Approve) || database.is_some(), "APPROVE is a database's: GRANT APPROVE ON DATABASE prod TO leads");
     ensure!(database.is_none() || privileges.iter().all(|p| matches!(p, Privilege::Clone | Privilege::Apply | Privilege::Approve)), "ON DATABASE is for CLONE, APPLY and APPROVE alone: a database's tables are ON ALL TABLES");
-    w.expect(to)?;
-    role_word(w);
-    let who = w.names()?.iter().map(|n| plain(n)).collect::<Result<Vec<_>>>()?;
-    w.done()?;
+    let who = crate::pg_roles::grantees(w, grant)?;
     if rows.is_some() {
+        if ons.len() > 1 {
+            return Err(crate::codes::coded("0A000", "a filter on rows is one table's: give each table its own GRANT … WHERE"));
+        }
         if database.is_some() || !matches!(on, On::Table(_)) {
             return Err(a_tables());
         }
@@ -727,7 +775,12 @@ fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Change> {
             return Err(crate::codes::coded("0A000", "a filter on rows is a table's privileges', SELECT, INSERT, UPDATE and DELETE: GRANT INSERT ON t TO r WHERE …"));
         }
     }
-    Ok(if grant { Change::Grant { privileges, on, columns, to: who, database, rows } } else { Change::Revoke { privileges, on, columns, from: who, database, rows } })
+    let change = |on: On| {
+        let (privileges, columns, who, database, rows) = (privileges.clone(), columns.clone(), who.clone(), database.clone(), rows.clone());
+        if grant { Change::Grant { privileges, on, columns, to: who, database, rows } } else { Change::Revoke { privileges, on, columns, from: who, database, rows } }
+    };
+    let told = of_a_schema.then(|| Change::Stands(crate::pg_roles::all_of_a_schema(&who)));
+    Ok(told.into_iter().chain(ons.into_iter().map(change)).collect())
 }
 
 /// What a grant's `ON DATABASE d` is on. This database's own (as it always was), or CLONE on a
@@ -746,7 +799,7 @@ fn on_database(lake: &Lake, on: On, database: Option<&str>, privileges: &[Privil
 
 /// A user's or role's name: a plain one, or an address quoted (`"ana@acme.com"`, as an identity provider
 /// names its users: ADR-074); not the tokens' (`admin`, `writer`, `reader`).
-fn plain(name: &str) -> Result<String> {
+pub(crate) fn plain(name: &str) -> Result<String> {
     let word = name.len() <= 63 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit());
     let address = name.len() <= 128 && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.@+-|".contains(c)) && name.starts_with(|c: char| c.is_ascii_alphanumeric());
     ensure!(!name.is_empty() && (word || address), crate::codes::coded("42602", format!("{name}: a user's or role's name is letters, digits and _ (at most 63), or an address quoted (\"ana@acme.com\", at most 128)")));
@@ -756,6 +809,27 @@ fn plain(name: &str) -> Result<String> {
 }
 
 // ---------------------------------------------------------------- the leader carries them out
+
+/// Leader: carry out one statement's changes (`ddl::Ddl::UsersEach`), every name in them looked up before the first.
+pub async fn apply_each(lake: &Lake, all: Vec<Change>) -> Result<Value> {
+    for c in &all {
+        named(lake, c).await?;
+    }
+    let mut out = j!({});
+    for c in all {
+        if out["unchanged"] == true {
+            break; // (CREATE USER IF NOT EXISTS … IN ROLE r, of a user who is there: left as they are)
+        }
+        let mut next = apply(lake, c).await?;
+        match (out["notice"].as_str(), next["notice"].as_str()) {
+            (Some(first), None) => next["notice"] = first.into(),
+            (Some(first), Some(then)) if first != then => next["notice"] = format!("{first}; {then}").into(),
+            _ => {}
+        }
+        out = next;
+    }
+    Ok(out)
+}
 
 /// Leader: carry out a change (under the lake's lock).
 pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
@@ -768,7 +842,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
     };
     let get = |n: &str| { let k = user_key(n); async move { lake.cat.get::<User>(&k).await } };
     let put = |n: &str, u: &User| (user_key(n), json(u));
-    let must = |n: &str, u: Option<User>| u.ok_or_else(|| crate::codes::coded("42704", format!("no user or role {n} (CREATE USER {n}, CREATE ROLE {n})")));
+    let must = |n: &str, u: Option<User>| u.ok_or_else(|| none(n));
     let mut out = match c {
         Change::Create { name, login, if_not_exists, verifier, superuser, limits } => {
             if get(&name).await?.is_some() {
@@ -838,6 +912,9 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             if matches!(on, On::Database(_)) {
                 crate::format::require(lake, ACROSS, "a grant on another database").await?;
             }
+            if matches!(&on, On::Object { kind, .. } if kind == crate::pg_roles::SEQUENCE) {
+                crate::format::require(lake, ON_OBJECTS, "a grant on a sequence").await?;
+            }
             let on = resolved(lake, on).await?;
             let rows = match (&on, rows) {
                 (On::Table(n), Some(text)) => Some(crate::row_filter::check(&lake.session_with(1), n, &*columns_of(lake, n).await?, &text)?),
@@ -861,7 +938,8 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
         Change::Revoke { privileges, on, columns, from, database, rows } => {
             let on = on_database(lake, on, database.as_deref(), &privileges)?;
             let on = resolved(lake, on).await?;
-            let mut puts = vec![];
+            let (mut puts, mut left) = (vec![], vec![]);
+            let gives = crate::pg_roles::gives(lake, &on).await?;
             for n in &from {
                 let mut u = grantee(lake, n).await?;
                 if let Some(rows) = &rows {
@@ -876,16 +954,18 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                         true => x.without_columns(&columns),
                     });
                 }
+                left.extend(crate::pg_roles::left(&u, n, &privileges, &on, &gives));
                 puts.push(put(n, &u));
             }
             lake.cat.commit(puts, &[]).await?;
-            j!({"revoked": privileges, "from": from})
+            let mut out = j!({"revoked": privileges, "from": from});
+            if !left.is_empty() {
+                out["notice"] = left.join("; ").into();
+            }
+            out
         }
         Change::GrantRole { roles, to } => {
-            for r in &roles {
-                let role = must(r, get(r).await?)?;
-                ensure!(!role.login, crate::codes::coded("42809", format!("{r} is a user: a user is granted roles, not other users")));
-            }
+            granted_roles(lake, &roles).await?;
             let mut puts = vec![];
             for n in &to {
                 let mut u = grantee(lake, n).await?; // (public: made when first granted to, a role as a privilege)
@@ -945,6 +1025,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
         }
         Change::CreateProvider { name, provider, replace, if_not_exists } => (Ssos::get().ok_or_else(|| no_sso("CREATE IDENTITY PROVIDER"))?.create)(lake, name, provider, replace, if_not_exists).await?,
         Change::DropProvider { name, if_exists } => drop_provider(lake, &name, if_exists).await?,
+        Change::Stands(standing) => return standing.so(lake).await,
     };
     forget(lake);
     if gives_access && exposed(lake).await {
@@ -954,11 +1035,38 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
     Ok(out)
 }
 
+fn none(name: &str) -> anyhow::Error { crate::codes::coded("42704", format!("no user or role {name} (CREATE USER {name}, CREATE ROLE {name})")) }
+
+/// Refused where one of `roles` isn't there, or is a user.
+async fn granted_roles(lake: &Lake, roles: &[String]) -> Result<()> {
+    for r in roles {
+        let role = lake.cat.get::<User>(&user_key(r)).await?.ok_or_else(|| none(r))?;
+        ensure!(!role.login, crate::codes::coded("42809", format!("{r} is a user: a user is granted roles, not other users")));
+    }
+    Ok(())
+}
+
+/// Refused where what `c`, one of a statement's several changes, names isn't there: before any of them is made.
+async fn named(lake: &Lake, c: &Change) -> Result<()> {
+    match c {
+        Change::Grant { privileges, on, database, .. } | Change::Revoke { privileges, on, database, .. } => resolved(lake, on_database(lake, on.clone(), database.as_deref(), privileges)?).await.map(drop),
+        Change::Drop { name, if_exists: false } if lake.cat.get::<User>(&user_key(name)).await?.is_none() => Err(crate::codes::coded("42704", format!("no user or role {name}"))),
+        Change::Drop { name, .. } => refuse_job_role(lake, name).await,
+        Change::GrantRole { roles, .. } => granted_roles(lake, roles).await,
+        _ => Ok(()),
+    }
+}
+
 /// Refuses the first user who signs in at an open node, where they are no superuser: from then on the node answers nobody else (`any`), and
 /// this one could grant nothing, not even to themself. The node's own work, and the command line on its machine (`pondra token`), may.
 pub(crate) async fn may_lock(app: &crate::app::App, ddls: &[crate::ddl::Ddl], by: &crate::auth::Principal) -> Result<()> {
-    for d in ddls {
-        let crate::ddl::Ddl::Users(c) = d else { continue };
+    // (gathered first: a future that holds the closure over its awaits is no `Send` one to the compiler)
+    let changes = ddls.iter().flat_map(|d| match d {
+        crate::ddl::Ddl::Users(c) => std::slice::from_ref(c),
+        crate::ddl::Ddl::UsersEach(all) => all.as_slice(),
+        _ => &[],
+    });
+    for c in changes.collect::<Vec<_>>() {
         let (Change::Create { name, .. } | Change::Alter { name, .. } | Change::CreateToken { user: name, .. }) = c else { continue };
         if by.door == "node" || !app.open().await {
             return Ok(());
@@ -1114,8 +1222,15 @@ pub(crate) async fn tables_renamed(lake: &Lake, followed: &[(&str, &str)]) -> Re
     .await
 }
 
+/// The grants on the sequence `name` as it is called `to` from here on, or gone (None).
+pub(crate) async fn sequence_followed(lake: &Lake, name: &str, to: Option<&str>) -> Result<Vec<(String, Vec<u8>)>> {
+    let on = |name: &str| On::Object { kind: crate::pg_roles::SEQUENCE.into(), name: name.into() };
+    let was = on(name);
+    regranted(lake, |_, g| Ok((g.on == was).then(|| to.map(|to| Grant { on: on(to), ..g.clone() }).into_iter().collect()))).await
+}
+
 /// Whom a grant goes to: a user, a role, or `public` (every user: made when first granted to).
-async fn grantee(lake: &Lake, name: &str) -> Result<User> {
+pub(crate) async fn grantee(lake: &Lake, name: &str) -> Result<User> {
     match lake.cat.get::<User>(&user_key(name)).await? {
         Some(u) => Ok(u),
         None if name == "public" => Ok(User::default()),
@@ -1184,6 +1299,16 @@ async fn resolved(lake: &Lake, on: On) -> Result<On> {
         }
         On::Lake => On::Lake,
         On::Database(d) => On::Database(d), // (checked by `on_database`, where the grant comes in)
+        On::Object { kind, name } if kind == crate::pg_roles::SEQUENCE => {
+            let name = match name.strip_suffix(".*") {
+                Some(s) => {
+                    ensure!(crate::ddl::schemas(lake).await?.iter().any(|x| x == s), crate::codes::coded("3F000", format!("no schema {s}")));
+                    name
+                }
+                None => crate::seq::called(lake, &name).await?,
+            };
+            On::Object { kind, name }
+        }
         On::Object { kind, name } => {
             let k = granted_kind(&kind).ok_or_else(|| crate::codes::coded("42704", format!("{kind}: this node's build has no extension that adds it")))?;
             if lake.cat.get::<Value>(&format!("{}{name}", k.prefix)).await?.is_none() {
@@ -1229,6 +1354,22 @@ impl Verifier {
             stored_key: B64.encode(crate::crypto::sha256(&client_key)),
             server_key: B64.encode(hmac256(&salted, b"Server Key")),
         }
+    }
+    /// The verifier `given` is, as Postgres keeps a password and `pg_dumpall` writes one: `SCRAM-SHA-256$4096:salt$stored:server`. So a user
+    /// comes with the password it has. None: a password. MD5's has nothing SCRAM could check: refused.
+    fn kept(given: &str) -> Result<Option<Verifier>> {
+        if given.len() == 35 && given.strip_prefix("md5").is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err(crate::codes::coded("0A000", "an MD5 password's hash checks no sign-in here: give the password itself, or its SCRAM-SHA-256 verifier"));
+        }
+        let Some(rest) = given.strip_prefix("SCRAM-SHA-256$") else { return Ok(None) };
+        let read = || {
+            let (salted, keys) = rest.split_once('$')?;
+            let ((iterations, salt), (stored, server)) = (salted.split_once(':')?, keys.split_once(':')?);
+            let bytes = |b: &str| B64.decode(b).ok().map(|b| b.len());
+            let iterations = iterations.parse::<u32>().ok().filter(|n| (1..=10_000_000).contains(n))?;
+            (bytes(salt)? > 0 && bytes(stored)? == 32 && bytes(server)? == 32).then(|| Verifier { salt: salt.into(), iterations, stored_key: stored.into(), server_key: server.into() })
+        };
+        read().map(Some).ok_or_else(|| crate::codes::coded("22023", "a SCRAM-SHA-256 verifier is SCRAM-SHA-256$iterations:salt$stored key:server key, as Postgres keeps it"))
     }
     /// Is this the password? (Computed as a client would, compared in constant time.)
     pub fn matches(&self, password: &str) -> bool {
@@ -1312,6 +1453,9 @@ pub const SEALED: u32 = 3;
 /// The format a grant on another database needs (`On::Database`): a node from before reads none of
 /// the users once one is there (`any`).
 pub const ACROSS: u32 = 4;
+
+/// The lake format whose nodes all read a grant on an object by its kind (`On::Object`): one from before can't read a user that holds it.
+pub const ON_OBJECTS: u32 = 11;
 
 fn sealed(k: &Keys) -> Result<Kept> {
     let (sealed, key) = crate::ext::seal(&serde_json::to_vec(k)?)?;
@@ -1832,7 +1976,16 @@ impl Access {
     pub fn applies(&self) -> bool { self.grants.iter().any(|g| g.privilege == Privilege::Apply && g.on == On::Lake) }
     /// Whether this user may approve a plan of this database (GRANT APPROVE ON DATABASE, E3): `apply::approve`.
     pub fn approves(&self) -> bool { self.grants.iter().any(|g| g.privilege == Privilege::Approve && g.on == On::Lake) }
-    fn writes(&self) -> bool { self.grants.iter().any(|g| matches!(g.privilege, Privilege::Insert | Privilege::Update | Privilege::Delete)) }
+    /// Whether this user was granted what `action` asks of the sequence `name`, by its name or with every one of its schema (`pg_roles::SEQUENCE`).
+    pub fn sequence(&self, name: &str, action: crate::rights::Action) -> bool {
+        let privilege = match action {
+            crate::rights::Action::Insert => Privilege::Usage, // (its next number)
+            crate::rights::Action::Update => Privilege::Update,
+            _ => Privilege::Select,
+        };
+        [name, &crate::pg_roles::sequences_of(crate::pg_roles::schema_of(name))].iter().any(|on| self.may_use(crate::pg_roles::SEQUENCE, on, &privilege))
+    }
+    fn writes(&self) -> bool { self.grants.iter().any(|g| matches!(g.privilege, Privilege::Insert | Privilege::Update | Privilege::Delete) && !matches!(g.on, On::Object { .. })) }
 }
 
 /// What this lake's sign-ins worked out goes at once (elsewhere, within `fresh`'s second): its users' access, whether anyone
