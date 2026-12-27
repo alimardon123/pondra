@@ -1258,9 +1258,10 @@ mod tests {
     #[tokio::test]
     async fn an_instant_is_written_on_the_sessions_clock() -> anyhow::Result<()> {
         for (zone, there) in [(None, "2024-01-01T00:00:00.5+00:00"), (Some("UTC"), "2024-01-01T00:00:00.5+00:00"), (Some("Asia/Kolkata"), "2024-01-01T05:30:00.5+05:30"), (Some("America/New_York"), "2023-12-31T19:00:00.5-05:00")] {
-            let mut config = datafusion::prelude::SessionConfig::new();
-            config.options_mut().execution.time_zone = zone.map(str::to_string);
-            let ctx = crate::engine::session(config, Arc::new(Default::default()));
+            let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), Arc::new(Default::default()));
+            if let Some(zone) = zone {
+                ctx.sql(&format!("SET datafusion.execution.time_zone = '{zone}'")).await?.collect().await?;
+            }
             let at = "arrow_cast(1704067200500, 'Timestamp(Millisecond, Some(\"+00:00\"))')";
             for (made, wanted) in [
                 (format!("to_json({at})"), format!("\"{there}\"")),
