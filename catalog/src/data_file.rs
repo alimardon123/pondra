@@ -8,15 +8,16 @@ use std::collections::BTreeMap;
 /// Column -> (min, max), as text parsed with the column's type.
 pub type Stats = BTreeMap<String, (String, String)>;
 
-/// A value as text that casts back to it exactly (timestamps as ISO 8601), or None for a null
-/// or a string too long to keep.
+/// A value as text that casts back to it exactly (timestamps as ISO 8601), or None for a null,
+/// a string too long to keep, or bytes that aren't text.
 pub fn text(v: &ScalarValue) -> Option<String> {
     use datafusion::arrow::array::AsArray;
     if v.is_null() {
         return None;
     }
     let s = datafusion::arrow::compute::cast(&v.to_array().ok()?, &DataType::Utf8).ok()?;
-    Some(s.as_string::<i32>().value(0).to_string()).filter(|s| s.len() <= 64)
+    let s = s.as_string::<i32>().iter().next()??; // (bytes that aren't UTF-8 have no text: null)
+    (s.len() <= 64).then(|| s.to_string())
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -132,4 +133,23 @@ pub struct Lineage {
     pub first: i64,
     pub version: u64,
     pub ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bytes that aren't text have none: read as an empty text, a file's greatest bytes left every filter on them nothing.
+    #[test]
+    fn a_bound_with_no_text_is_left_out() {
+        for bytes in [vec![5], b"abc".to_vec(), vec![0x7f]] {
+            let told = text(&ScalarValue::BinaryView(Some(bytes.clone()))).unwrap();
+            assert_eq!(ScalarValue::try_from_string(told, &DataType::BinaryView).unwrap(), ScalarValue::BinaryView(Some(bytes)));
+        }
+        for v in [ScalarValue::BinaryView(Some(vec![0x80])), ScalarValue::Binary(Some(vec![0xff, 0])), ScalarValue::LargeBinary(Some(vec![b'a', 0xff])), ScalarValue::BinaryView(None)] {
+            assert_eq!(text(&v), None, "{v}");
+        }
+        assert_eq!(text(&ScalarValue::Utf8(Some(String::new()))).as_deref(), Some(""));
+        assert_eq!(text(&ScalarValue::Utf8(Some("a".repeat(65)))), None);
+    }
 }
