@@ -113,7 +113,7 @@ mod dialect {
         // (a clause behind a select list with no FROM: `is_select_item_alias`)
         let clause = |want: &Result<Vec<Statement>, ParserError>| matches!(want, Err(ParserError::ParserError(e)) if ["CONFLICT", "UPDATE", "w "].iter().any(|w| e.contains(&format!("found: {w}"))));
         // (`CREATE TABLE a (LIKE b INCLUDING ALL)`: `like_table`)
-        let like = |sql: &str| crate::text::contains_ci(sql, "CREATE TABLE") && ["(LIKE ", ", LIKE "].iter().any(|l| crate::text::contains_ci(sql, l));
+        let like = |sql: &str| crate::text::contains_ci(sql, "CREATE ") && crate::text::contains_ci(sql, " TABLE ") && ["(LIKE ", ", LIKE "].iter().any(|l| crate::text::contains_ci(sql, l));
         // (a query's `WITH [NO] DATA`: `with_data`)
         let data = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if ["NO", "DATA", "WITH"].iter().any(|w| e.contains(&format!("found: {w} ")))) && ["WITH DATA", "WITH NO DATA"].iter().any(|w| crate::text::contains_ci(sql, w));
         // (`CREATE TABLE t (a, b) AS query`, a list of names alone: `names_alone`)
