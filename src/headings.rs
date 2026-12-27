@@ -237,10 +237,14 @@ fn keyed(sql: &str) -> bool {
     })
 }
 
-/// The front's tree pass of this module (`front::Trees`), before any that writes an item otherwise.
+/// The front's tree pass of this module (`front::Trees`), before any that writes an item otherwise. (A stored view's query was named
+/// as it was made: an earlier build's has the plan's names, which its own text and its readers may say.)
 pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "headings.made", order: 1, looks: &["headings.made"], run: tree } }
 
-fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
+fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
+    if front.is_stored() {
+        return Box::pin(std::future::ready(Ok(false)));
+    }
     let inner = stmts.iter_mut().fold(false, |changed, stmt| within(stmt) || changed);
     Box::pin(std::future::ready(Ok(made(stmts) || inner)))
 }
@@ -263,22 +267,21 @@ pub(crate) fn within(stmt: &mut Statement) -> bool {
     }
     let mut tables = Tables(HashSet::new());
     let _ = crate::walk::visit(&*stmt, &mut tables);
-    let mut changed = false;
-    each_within(stmt, &mut |list| {
-        changed |= fields_named(list, &tables.0);
-        changed |= named(list, true);
-    });
-    struct Queries(bool);
+    struct Queries(Keys, bool);
     impl VisitorMut for Queries {
         type Break = ();
         fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
-            self.0 |= keys_named(q);
+            self.1 |= keys_named(q, self.0);
             ControlFlow::Continue(())
         }
     }
-    let mut queries = Queries(changed);
+    let mut queries = Queries(Keys::Group, false);
+    each_within(stmt, &mut |list| queries.1 |= fields_named(list, &tables.0));
     let _ = crate::walk::visit_mut(stmt, &mut queries);
-    queries.0
+    each_within(stmt, &mut |list| queries.1 |= named(list, true));
+    queries.0 = Keys::Order;
+    let _ = crate::walk::visit_mut(stmt, &mut queries);
+    queries.1
 }
 
 /// Does `f` with the SELECT list of each subquery of `node` in a FROM, and of each WITH's, that has no list of names of its own.
@@ -304,22 +307,40 @@ fn each_within<N: datafusion::sql::sqlparser::ast::VisitMut>(node: &mut N, f: &m
     let _ = crate::walk::visit_mut(node, &mut Within(f));
 }
 
+/// Which keys `keys_named` reads.
+#[derive(Clone, Copy, PartialEq)]
+enum Keys {
+    /// A GROUP BY's, whose name is a column of the FROM first: the item has the function's name, and the key stays as it is.
+    Group,
+    /// An ORDER BY's and a DISTINCT ON's, whose name is an item of the list first: the key may take the name the item has.
+    Order,
+}
+
 /// Names each item of `q`'s list that a key of it calls by its function, where no other item has the name: `count(*)` of `ORDER BY
-/// count`. In Postgres an ORDER BY's name is the list's first, and a GROUP BY's the FROM's: so are an alias's here.
-fn keys_named(q: &mut Query) -> bool {
+/// count`.
+fn keys_named(q: &mut Query, of: Keys) -> bool {
     fn key(e: &Expr) -> Option<String> { if let Expr::Identifier(i) = e { Some(ident(i)) } else { None } }
-    let mut keys: Vec<String> = match q.order_by.as_ref().map(|o| &o.kind) {
-        Some(OrderByKind::Expressions(keys)) => keys.iter().filter_map(|k| key(&k.expr)).collect(),
-        _ => vec![],
+    let keys: Vec<String> = match (of, &*q.body) {
+        (Keys::Group, SetExpr::Select(s)) => match &s.group_by {
+            GroupByExpr::Expressions(by, _) => by.iter().filter_map(key).collect(),
+            _ => vec![],
+        },
+        (Keys::Group, _) => vec![],
+        (Keys::Order, body) => {
+            let by = match q.order_by.as_ref().map(|o| &o.kind) {
+                Some(OrderByKind::Expressions(keys)) => keys.as_slice(),
+                _ => &[],
+            };
+            let on = match body {
+                SetExpr::Select(s) => match &s.distinct {
+                    Some(Distinct::On(on)) => on.as_slice(),
+                    _ => &[],
+                },
+                _ => &[],
+            };
+            by.iter().map(|k| &k.expr).chain(on).filter_map(key).collect()
+        }
     };
-    if let SetExpr::Select(s) = &*q.body {
-        if let GroupByExpr::Expressions(by, _) = &s.group_by {
-            keys.extend(by.iter().filter_map(key));
-        }
-        if let Some(Distinct::On(on)) = &s.distinct {
-            keys.extend(on.iter().filter_map(key));
-        }
-    }
     if keys.is_empty() {
         return false;
     }
@@ -346,7 +367,7 @@ fn keys_named(q: &mut Query) -> bool {
             _ => {}
         }
     }
-    if called.is_empty() {
+    if called.is_empty() || of == Keys::Group {
         return changed;
     }
     let to = |e: &mut Expr| if let Some((_, name)) = key(e).and_then(|k| called.iter().find(|(n, _)| *n == k)) { *e = Expr::Identifier(name.clone()) };
@@ -354,9 +375,6 @@ fn keys_named(q: &mut Query) -> bool {
         keys.iter_mut().for_each(|k| to(&mut k.expr));
     }
     if let SetExpr::Select(s) = &mut *q.body {
-        if let GroupByExpr::Expressions(by, _) = &mut s.group_by {
-            by.iter_mut().for_each(to);
-        }
         if let Some(Distinct::On(on)) = &mut s.distinct {
             on.iter_mut().for_each(to);
         }
@@ -364,10 +382,11 @@ fn keys_named(q: &mut Query) -> bool {
     true
 }
 
-/// The function that an item is called by though it is named: by its own text, as `within` names it (`upper(name) AS "upper(name)"`).
+/// The function that an item is called by though it is named: by its own text, as `within` names it (`upper(name) AS "upper(name)"`),
+/// in the letters it was written with (`folded`).
 fn as_text(e: &Expr, alias: &Ident) -> Option<String> {
     match heading(&SelectItem::UnnamedExpr(e.clone())) {
-        Heading::Text(text) if text == alias.value => function(e),
+        Heading::Text(text) if text.eq_ignore_ascii_case(&alias.value) => function(e),
         _ => None,
     }
 }
@@ -676,6 +695,10 @@ mod tests {
             ("SELECT date_trunc('day', d), sum(b) FROM t GROUP BY date_trunc", "SELECT date_trunc('day', d) AS \"date_trunc\", sum(b) FROM t GROUP BY date_trunc"),
             ("SELECT DISTINCT ON (lower) lower(a)::text, b FROM t", "SELECT DISTINCT ON (lower) lower(a)::text AS \"lower\", b FROM t"),
             ("SELECT max(a) FROM t UNION SELECT 1 ORDER BY max", "SELECT max(a) AS \"max\" FROM t UNION SELECT 1 ORDER BY max"),
+            // (a GROUP BY's is a column first, so it stays, and its item has the name: an ORDER BY's is an item's)
+            ("SELECT * FROM (SELECT upper(name), sum(b) FROM t GROUP BY name, upper) q", "SELECT * FROM (SELECT upper(name) AS \"upper\", sum(b) AS \"sum(b)\" FROM t GROUP BY name, upper) q"),
+            ("SELECT lower(a) AS \"lower(a)\" FROM t GROUP BY lower", ""),
+            ("SELECT lower(a) AS \"LOWER(A)\" FROM t ORDER BY lower", "SELECT lower(a) AS \"LOWER(A)\" FROM t ORDER BY \"LOWER(A)\""),
             // (two of the name, a column of it, a star that may have one, a key of more than the name)
             ("SELECT sum(a), sum(b) FROM t ORDER BY sum", ""),
             ("SELECT length(a), length FROM t ORDER BY length", ""),

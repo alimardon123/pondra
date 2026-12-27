@@ -215,8 +215,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    reason. Its body comes a piece at a time as the node writes it (`pondra_read`, one or two pieces
    ahead), so the library never holds a second copy of an answer. Tables beside a request, and an Arrow answer's
    batches, cross as they lie in memory (`capi/src/handed.rs`, `pondra_request_rows`, ADR-128): **nothing of the host's
-   outlives its request**, so a statement that may keep rows reads a copy (`statement::ran_body`, the one place), and an answer
-   to a request that brought tables is copied on its way out. Answers that stream for ever (`/live`,
+   outlives its request**, so a statement that may keep rows reads a copy (`statement::ran_body`, the one place), an append's
+   rows are copied as they are read (`writer::Sent::handed`), and an answer to a request that brought tables is copied on its way out. Answers that stream for ever (`/live`,
    `/watch`) go to the loopback door. Every C entry
    catches a panic (unwinding across `extern "C"` is undefined) and says why through
    `pondra_last_error`. A child forked after `open` is refused by name, the request and an open
@@ -275,3 +275,9 @@ log takes nothing more before the new node's `replica::recover` reads it, and th
 one read it (`ReplicaLog::serve` raises the term `hold` checks, under one lock), so a change the followers' copies
 acknowledged is committed exactly once. Either guard alone holds it; the test fails without both. Test:
 `sim::tests::an_acked_replica_change_is_committed_once_through_a_lead_beside`.
+678. **A node isn't stopped for being idle while its lake has something that runs only while a node does** (ADR-200,
+   `idle::waits`): a task on a schedule, a view fed by a topic, a view its maker put on the clock (not a branch's), none of them suspended. `--idle-exit`
+   and the server of a folder of lakes (`dbserver::reap`) ask the one question (`idle::Work::left`), and that server starts such a
+   database itself (`Server::wakes`): stopped, a task never ran again until a client happened to name its database. What is added that
+   runs by the clock or from outside joins `waits`. Tests: `what_runs_only_while_a_node_does_keeps_it_up`; `harness.py server`: "a database
+   with a task on a schedule isn't stopped when idle, and starts with the server".

@@ -78,6 +78,9 @@ CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON table [USING method]
   (column | (expression) [ASC | DESC] [NULLS FIRST | LAST], …)
   [INCLUDE (column, …)] [WHERE condition];
 
+-- Build an index, or all of a table's, for the files the table already has
+REINDEX [(VERBOSE | CONCURRENTLY)] {TABLE | INDEX} [CONCURRENTLY] name;
+
 -- Rename an index
 ALTER INDEX [IF EXISTS] name RENAME TO new_name;
 
@@ -123,6 +126,7 @@ DROP TYPE [IF EXISTS] name [, …] [CASCADE | RESTRICT];
 | [An expression](#an-expression) | A column is replaced by an expression in brackets. |
 | [INCLUDE](#include-columns) | Columns the index carries along, without keying on them. |
 | [WHERE](#a-partial-index) | Indexes only the rows the condition holds for. |
+| [Reindex](#reindex) | `REINDEX` builds an index for the files the table already has. |
 | [Rename an index](#rename-an-index) | `ALTER INDEX … RENAME TO` gives it a new name. |
 | [Drop indexes](#drop-indexes) | `DROP INDEX` removes one or more, `IF EXISTS` takes none. |
 
@@ -318,6 +322,36 @@ A key may be an expression, written in brackets, instead of a column.
 | open_status | CREATE INDEX open_status ON tickets (status) WHERE (status = 'open') |
 +-------------+----------------------------------------------------------------------+
 ```
+
+### Reindex
+
+An index is built into each file as it is written, so the files from before it have none. `REINDEX TABLE t` builds what all of
+a table's indexes ask for in the files it already has, and `REINDEX INDEX i` what one asks for. Reads and writes go on
+meanwhile, and every node of a cluster takes a share.
+
+**When to use it:** you add an index to a big table that is already loaded, and want its old rows found as fast as its new ones.
+
+<Ways
+  sql={`-- The words of the titles there already
+    REINDEX TABLE tickets;`}
+  after={`-- The same search, over every file
+    SELECT id, title
+    FROM tickets
+    WHERE title LIKE '%lamp%'`}
+/>
+
+```text
++----+----------+
+| id | title    |
++----+----------+
+| 4  | lamp out |
++----+----------+
+```
+
+It answers when it is done, with how many files it wrote again. Run once more, it does only what is left, so one that was
+stopped goes on from there. The old files stay until the table's retention has passed: leave room for a second copy of it.
+`CONCURRENTLY` and `VERBOSE` are taken and change nothing. `REINDEX SCHEMA`, `DATABASE` and `SYSTEM` are refused: name one
+table at a time.
 
 ### Rename an index
 
@@ -696,7 +730,7 @@ what is built for each column, or why nothing is.
   that may lie anywhere in the table, such as an order's id or a customer's name.
 - Dates, times, floats and booleans get no filter, because every file already keeps each column's range and skips by it.
   An expression and a JSON column build nothing either. The statement's notice names the reason.
-- Files written before the index are read as they were. They get their filter when a merge writes them again.
+- Files written before the index are read as they were, until [REINDEX](#reindex) or a merge writes them again.
 - A filter takes about two bytes for each distinct value. Leave it out for a column the rows are already ordered by, such as
   one in `CLUSTER BY`, where the ranges do the same work.
 - A list of words serves words that few rows have. A word most rows have is searched as before, and a column of ids or hashes
