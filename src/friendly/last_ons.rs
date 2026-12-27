@@ -2,6 +2,7 @@
 //! right side, `a JOIN (b JOIN c ON b.id = c.id) ON a.id = b.id`, as Postgres and DuckDB read it (tools write chains so). Generic
 //! reads the brackets alone, so they are written; an outer join's NULLs go by them.
 use super::*;
+use crate::passes::{Hook, Parse, Pass, Run};
 
 /// The front's parse pass (`passes::Hook::Statement`).
 pub(super) fn pass() -> Pass {

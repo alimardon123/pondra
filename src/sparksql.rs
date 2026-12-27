@@ -438,6 +438,12 @@ impl VisitorMut for Turn<'_> {
         // (a select's `(a, 1)` is Spark's struct, its fields named as `struct(a, 1)` names them, `a` and `col2`: DataFusion's tuple
         // names them `c0`, `c1`, and takes names and literals alone, so `(DATE('2022-02-22'), 1)` was refused)
         let _ = selects(&mut q.body, &mut |s| {
+            // (Spark's `a JOIN b` with no condition is its CROSS JOIN; Pondra's SQL refuses one, `meant::joined`)
+            for j in s.from.iter_mut().flat_map(|t| t.joins.iter_mut()) {
+                if let ast::JoinOperator::Join(none @ ast::JoinConstraint::None) | ast::JoinOperator::Inner(none @ ast::JoinConstraint::None) = &j.join_operator {
+                    j.join_operator = ast::JoinOperator::CrossJoin(none.clone());
+                }
+            }
             for item in s.projection.iter_mut() {
                 if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = item {
                     if let Expr::Tuple(values) = e {

@@ -8,7 +8,7 @@
 //! `TIMESTAMP(p)` or a `TIME(p)`, which rounds its moment to `p` digits past the second. And a DISTINCT ON by an item's place
 //! (`distinct_by_places`). A join that says no condition is refused (`joined`).
 use anyhow::Result;
-use datafusion::sql::sqlparser::ast::{ArrayElemTypeDef, DataType, Distinct, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, ObjectName, OrderBy, OrderByExpr, OrderByKind, Query, Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, TimezoneInfo, TypedString, UnaryOperator, Value, ValueWithSpan, Visitor, VisitorMut};
+use datafusion::sql::sqlparser::ast::{ArrayElemTypeDef, DataType, Delete, Distinct, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectName, OrderBy, OrderByExpr, OrderByKind, Query, Select, SelectItem, SetExpr, Statement, TableAlias, TableFactor, TableWithJoins, TimezoneInfo, TypedString, UnaryOperator, Update, UpdateTableFromKind, Value, ValueWithSpan, Visitor, VisitorMut};
 use regex::Regex;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
@@ -119,6 +119,14 @@ impl VisitorMut for Placed {
         ControlFlow::Continue(())
     }
 
+    fn pre_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<anyhow::Error> {
+        let from = match s {
+            Statement::Update(Update { from: Some(UpdateTableFromKind::BeforeSet(from) | UpdateTableFromKind::AfterSet(from)), .. }) | Statement::Delete(Delete { using: Some(from), .. }) => from,
+            _ => return ControlFlow::Continue(()),
+        };
+        from.iter().try_for_each(joined).map_or_else(ControlFlow::Break, ControlFlow::Continue)
+    }
+
     fn pre_visit_table_factor(&mut self, f: &mut TableFactor) -> ControlFlow<anyhow::Error> {
         match f {
             TableFactor::NestedJoin { table_with_joins: t, .. } => joined(t).map_or_else(ControlFlow::Break, ControlFlow::Continue),
@@ -171,15 +179,22 @@ impl VisitorMut for Placed {
 /// ClickHouse's `a ANY JOIN b`, which was read as a table `a` called `any`, joined as if the word weren't there.
 fn joined(t: &TableWithJoins) -> Result<()> {
     let mut left = &t.relation;
-    for Join { relation, join_operator, .. } in &t.joins {
+    for j in &t.joins {
+        let (relation, join_operator) = (&j.relation, &j.join_operator);
         if let TableFactor::Table { alias: Some(TableAlias { explicit: false, name, .. }), .. } | TableFactor::Derived { alias: Some(TableAlias { explicit: false, name, .. }), .. } = left {
             if name.quote_style.is_none() && ["any", "all"].iter().any(|w| name.value.eq_ignore_ascii_case(w)) {
                 let word = name.value.to_uppercase();
                 anyhow::bail!(crate::codes::coded("42601", format!("{word} JOIN is ClickHouse's: for one match a row use a subquery with DISTINCT ON, or write AS \"{}\" where it is the table's name", name.value)));
             }
         }
+        use JoinOperator::*;
         let each = matches!(relation, TableFactor::UNNEST { .. } | TableFactor::Function { .. } | TableFactor::TableFunction { .. } | TableFactor::Table { args: Some(_), .. } | TableFactor::Derived { lateral: true, .. });
-        if let (JoinOperator::Join(JoinConstraint::None) | JoinOperator::Inner(JoinConstraint::None), false) = (join_operator, each) {
+        let unsaid = match join_operator {
+            Join(on) | Inner(on) if !each => matches!(on, JoinConstraint::None),
+            Left(on) | LeftOuter(on) | Right(on) | RightOuter(on) | FullOuter(on) => matches!(on, JoinConstraint::None),
+            _ => false,
+        };
+        if unsaid {
             let of = crate::text::print(relation);
             anyhow::bail!(crate::codes::coded("42601", format!("JOIN {of} says no condition: write ON … or USING (…) after it, or CROSS JOIN {of} for each row beside each")));
         }
@@ -541,7 +556,7 @@ mod tests {
             assert!(wants(sql), "{sql}");
             rewrite(&mut stmts[0]).map_err(|e| (crate::codes::of(&e), e.to_string()))
         };
-        for sql in ["SELECT * FROM a JOIN b", "SELECT * FROM a INNER JOIN b JOIN c ON b.x = c.x", "SELECT * FROM (a JOIN b) CROSS JOIN c", "SELECT x IN (SELECT 1 FROM a JOIN (SELECT 1) AS s) FROM c"] {
+        for sql in ["SELECT * FROM a JOIN b", "SELECT * FROM a INNER JOIN b JOIN c ON b.x = c.x", "SELECT * FROM (a JOIN b) CROSS JOIN c", "SELECT * FROM a LEFT JOIN b", "DELETE FROM c USING a JOIN b WHERE c.x = a.x", "UPDATE c SET y = 1 FROM a JOIN b WHERE c.x = a.x", "SELECT x IN (SELECT 1 FROM a JOIN (SELECT 1) AS s) FROM c"] {
             let (code, words) = read(sql).unwrap_err();
             assert!(code == "42601" && words.contains("CROSS JOIN"), "{sql}: {code} {words}");
         }
