@@ -6,8 +6,9 @@
 //! row of another, so each group's aggregates are whole, and the grouping holds `n` groups. (Met last, as those met first are
 //! the ones with the most rows: of a column that is mostly empty texts, the empty text.)
 //!
-//! Where that batch has fewer than `n` groups, or theirs are more than one row in `SHARE` of it, the groups are few: looking
-//! each row up would cost what the grouping does, so every row goes up as before, and all it cost is the one look.
+//! Where the groups are few, looking each row up would cost what the grouping does, so every row goes up as before. The batch tells:
+//! its second half brings hardly a group that its first hadn't (`coming`: its first 1,024 rows say so already, where they are very
+//! few), or it has fewer than `n`, or more than one row in `SHARE` of it is of the `n`. All it cost then is that one look.
 //!
 //! One node's plan alone: over a spread query's slices each node would pick its own (`optimize::spread`; and `spmd::spread` refuses
 //! an `AnyGroupsExec`). A key a row isn't told apart by at its bytes (a float, jsonb: `row_keys::tells_apart`) stays as it was.
@@ -40,6 +41,9 @@ const MOST: usize = 1024;
 const ROWS: usize = 1 << 17;
 /// The groups there must be for each one picked, by the planner's estimate; and the rows of the first batch for each of a picked group.
 const SHARE: usize = 8;
+
+/// The rows of the first batch that tell first whether the groups are few.
+const LOOK: usize = 1024;
 
 /// Picks the groups a LIMIT gives before they are made (the module's doc). After the rules that place the grouping's steps.
 #[derive(Debug)]
@@ -132,11 +136,26 @@ impl AnyGroupsExec {
     fn new(input: Arc<dyn ExecutionPlan>, n: usize, by: Vec<usize>) -> Self { AnyGroupsExec { input, n, by: by.into(), picked: Arc::default(), metrics: ExecutionPlanMetricsSet::new() } }
 }
 
-/// The last `n` groups that rows of these keys meet; None where there are fewer, or their rows are many.
+/// Do rows of these groups, each group's number the more the later it was met, still meet new ones: does their second half bring
+/// one in `SHARE` of them all?
+fn coming(at: &[usize]) -> bool {
+    let met = |at: &[usize]| at.iter().max().map_or(0, |g| g + 1);
+    let (all, half) = (met(at), met(&at[..at.len() / 2]));
+    (all - half) * SHARE > all
+}
+
+/// The last `n` groups that rows of these keys meet; None where the groups are few, or the rows of those are many.
 fn pick(key: &[ArrayRef], schema: SchemaRef, n: usize) -> Result<Option<RowKeys>> {
-    let (mut groups, mut at) = (new_group_values(schema, &GroupOrdering::None)?, vec![]);
-    groups.intern(key, &mut at)?;
-    let Some(before) = groups.len().checked_sub(n) else { return Ok(None) };
+    let (mut groups, mut at, mut rest) = (new_group_values(schema, &GroupOrdering::None)?, vec![], vec![]);
+    let (rows, first) = (key[0].len(), key[0].len().min(LOOK));
+    let part = |from, len| key.iter().map(|c| c.slice(from, len)).collect::<Vec<_>>();
+    groups.intern(&part(0, first), &mut at)?;
+    if !coming(&at) {
+        return Ok(None);
+    }
+    groups.intern(&part(first, rows - first), &mut rest)?;
+    at.append(&mut rest);
+    let Some(before) = groups.len().checked_sub(n).filter(|_| coming(&at)) else { return Ok(None) };
     if at.iter().filter(|g| **g >= before).count() * SHARE > at.len() {
         return Ok(None);
     }
@@ -257,7 +276,7 @@ mod tests {
     #[tokio::test]
     async fn every_row_counts_where_the_groups_are_few() {
         let (ctx, plain) = (table(""), table("any_groups"));
-        for (sql, groups) in [("SELECT few, count(*) AS n, sum(v) AS v FROM t GROUP BY few", 20), ("SELECT few, count(s) AS n FROM t GROUP BY few", 20)] {
+        for (sql, groups) in [("SELECT few, count(*) AS n, sum(v) AS v FROM t GROUP BY few", 20), ("SELECT s, few, count(u) AS n FROM t GROUP BY s, few", 436)] {
             for limit in [1, 15, 30] {
                 let (plan, some) = ran(&ctx, &format!("{sql} LIMIT {limit}")).await;
                 assert!(picks(&plan), "no estimate says they are few");
@@ -266,6 +285,25 @@ mod tests {
                 assert_eq!(lines(&some).len(), groups.min(limit) + 1, "{sql} LIMIT {limit}");
             }
         }
+    }
+
+    #[test]
+    fn few_groups_are_told_by_the_rows_that_bring_no_new_one() {
+        let at = |of: fn(usize) -> usize, rows: usize| (0..rows).map(of).collect::<Vec<_>>();
+        assert!(coming(&at(|i| i, 1024)) && coming(&at(|i| i / 10, 1024)) && coming(&[0, 1]));
+        assert!(!coming(&at(|i| i % 500, 1024)) && !coming(&at(|_| 0, 1024)) && !coming(&[]));
+        // (picked: the last ones met; none where they are few, or most rows are theirs)
+        let key = |of: fn(usize) -> i64| vec![Arc::new((0..8192).map(of).map(Some).collect::<Int64Array>()) as ArrayRef];
+        let picked = |of, n| {
+            let key = key(of);
+            let schema = Arc::new(Schema::new(vec![datafusion::arrow::datatypes::Field::new("k", key[0].data_type().clone(), true)]));
+            pick(&key, schema, n).unwrap().map(|keys| met_by(&[&keys], &key, true).unwrap().count_set_bits())
+        };
+        assert_eq!(picked(|i| i as i64 / 2, 10), Some(20));
+        assert_eq!(picked(|i| i as i64 / 100, 10), Some(992), "82 groups, still coming");
+        assert_eq!(picked(|i| i as i64 / 100, 20), None, "one row in four");
+        assert_eq!(picked(|i| i as i64 % 700, 10), None, "all met by the half");
+        assert_eq!(picked(|i| i as i64, 9000), None, "fewer than asked for");
     }
 
     #[tokio::test]
