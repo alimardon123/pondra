@@ -9,6 +9,8 @@
 use futures::FutureExt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 /// `work`, a statement's work on the CPU that others of its kind go on beside, in a task of its own: as a plan's partition
 /// tasks run (`oom`'s tracer), so on the queries' runtime and its memory the statement's. In place on a page, which has one
@@ -243,6 +245,44 @@ pub fn helpers(most: usize) -> Helpers {
     match pool.try_acquire_many(count as u32) {
         Ok(held) if count > 0 => Helpers { count, _held: Some(held) },
         _ => Helpers { count: 0, _held: None }, // (a race lost to another load: none)
+    }
+}
+
+/// `work` on each of `items`, on this thread and on `threads - 1` others, each taking the next when it is done with one. The others' memory is a
+/// load's, of `bytes` of rows (`machine::own_work`). All of them are over when it returns: the first error.
+pub fn share<T: Send>(threads: usize, items: impl Iterator<Item = T> + Send, bytes: usize, work: impl Fn(T) -> anyhow::Result<()> + Sync) -> anyhow::Result<()> {
+    if threads <= 1 {
+        return items.into_iter().try_for_each(work);
+    }
+    let items = Mutex::new(items);
+    let failed = AtomicBool::new(false);
+    let first: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let run = || {
+        while !failed.load(Ordering::Relaxed) {
+            let Some(item) = items.lock().ok().and_then(|mut items| items.next()) else { break };
+            if let Err(e) = work(item) {
+                failed.store(true, Ordering::Relaxed);
+                if let Ok(mut first) = first.lock() {
+                    first.get_or_insert(e);
+                }
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        let helpers: Vec<_> = (1..threads).map(|_| s.spawn(|| crate::machine::own_work(bytes, run))).collect();
+        run();
+        for helper in helpers {
+            if helper.join().is_err() {
+                failed.store(true, Ordering::Relaxed);
+                if let Ok(mut first) = first.lock() {
+                    first.get_or_insert(anyhow::anyhow!("a thread of a step panicked"));
+                }
+            }
+        }
+    });
+    match first.into_inner().ok().flatten() {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 

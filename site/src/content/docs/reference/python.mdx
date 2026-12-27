@@ -291,7 +291,7 @@ here.close()
 
 | Method | Meaning |
 |---|---|
-| `db.append(table, data, ignore_unknown=False)` | append rows exactly once: a list of dicts, or a pandas, Polars or Arrow table. A name the table has no column for is refused (`42703`), and `ignore_unknown=True` leaves it out instead. A retry after a lost answer is recognised and not applied twice. Each connection numbers its appends (`db.seq`); from several threads at once, each append under way has a name of its own (`db.producer`, then `~2`, `~3`…) |
+| `db.append(table, data, ignore_unknown=False)` | append rows exactly once: a list of dicts, or a pandas, Polars or Arrow table. A dict's values may be dates, times, decimals, UUIDs, bytes and NaN, so what `rows()` gives can be appended. A name the table has no column for is refused (`42703`), and `ignore_unknown=True` leaves it out instead. A retry after a lost answer is recognised and not applied twice. Each connection numbers its appends (`db.seq`); from several threads at once, each append under way has a name of its own (`db.producer`, then `~2`, `~3`…) |
 | `db.write_table(name, data, mode="create")` | rows into a table: `data` is a frame, SQL text, or pandas, Polars or Arrow data (or a list of dicts). `mode` is `"create"`, `"append"`, `"overwrite"` or `"upsert"`. `"append"` is a plain `INSERT … SELECT`: each column goes into the table's of its name, in any order, and one left out takes its default. Into a keyed table, a key it holds is refused (`23505`), so use `db.append` (which replaces the whole row) or `"upsert"` (which changes the columns the data has, and adds the rows that are new) |
 | `db.lookup(table, key)` | the current row of one key of a keyed table, or `None`. A composite key is its values, comma-separated, in the key's column order |
 
@@ -800,8 +800,8 @@ for rows in db.live("SELECT count(*) AS n FROM orders"):
 | `result.to_pandas()`, `result.to_polars()` | a pandas or Polars DataFrame |
 | `result.show(n=20)` | prints its first `n` rows as a text table, as a frame's `show` does |
 
-Without pyarrow installed, rows come as the node's JSON, with dates and times as text. A `Result`
-has `rows()`, and so does a frame, which also has `item()` and `show()`. Tables (`collect()`,
+Rows need no pyarrow, and are the same values with it and without: a `date`, a `Decimal`, a list, a dict for a struct
+or a map. A `Result` has `rows()`, and so does a frame, which also has `item()` and `show()`. Tables (`collect()`,
 `to_arrow()`, `to_pandas()`, `to_polars()`) need `pip install pyarrow`.
 
 ## Transactions and errors

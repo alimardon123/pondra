@@ -124,12 +124,22 @@ fn is_query(tokens: &[Solid], i: usize) -> bool {
     let Some(last) = i.checked_sub(1) else { return true };
     let after_set = |w: Option<K>| matches!(w, Some(K::UNION | K::EXCEPT | K::INTERSECT));
     match (tokens[last].token, word(last)) {
-        (Token::SemiColon | Token::RParen, _) => true,
+        (Token::SemiColon, _) => true,
+        // (`REINDEX (VERBOSE) TABLE t`: the options end there, and TABLE says what is named)
+        (Token::RParen, _) => {
+            let first = (0..last).rev().take_while(|&j| !matches!(tokens[j].token, Token::SemiColon)).last();
+            !first.is_some_and(|j| matches!(tokens[j].token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("reindex")))
+        }
         (Token::LParen, _) => last == 0 || !matches!(tokens[last - 1].token, Token::Word(_)) || before(last, 1).is_some_and(|w| {
             after_set(Some(w)) || matches!(w, K::IN | K::EXISTS | K::ANY | K::SOME | K::ALL | K::DISTINCT | K::FROM | K::JOIN | K::LATERAL | K::AS | K::MATERIALIZED | K::ARRAY | K::COPY
                 | K::NOT | K::SELECT | K::WHERE | K::AND | K::OR | K::ON | K::USING | K::WHEN | K::THEN | K::ELSE | K::EXPLAIN)
         }),
-        (_, Some(K::AS)) => !(0..last).rev().take_while(|&j| !matches!(tokens[j].token, Token::SemiColon)).any(|j| matches!(word(j), Some(K::MACRO | K::FUNCTION))),
+        // (what a statement makes, `CREATE TABLE a AS TABLE t`, `PREPARE q AS TABLE t`: `SELECT 1 AS table ORDER BY 1` names a column)
+        (_, Some(K::AS)) => {
+            let told = |w: &K| matches!(w, K::CREATE | K::PREPARE | K::SELECT | K::FROM | K::UPDATE | K::DELETE | K::MERGE | K::INTO | K::MACRO | K::FUNCTION);
+            let before = (0..last).rev().take_while(|&j| !matches!(tokens[j].token, Token::SemiColon));
+            matches!(before.filter_map(word).find(told), Some(K::CREATE | K::PREPARE))
+        }
         (_, Some(w @ (K::EXPLAIN | K::ANALYZE | K::VERBOSE | K::FOR))) => opens(tokens, last, w),
         (_, Some(K::ALL | K::DISTINCT)) => after_set(before(last, 1)),
         (_, Some(K::NAME)) if before(last, 1) == Some(K::BY) => true,
@@ -158,6 +168,10 @@ mod tests {
             ("(TABLE t) INTERSECT (TABLE u)", "(SELECT * FROM t) INTERSECT (SELECT * FROM u)"),
             ("SELECT * FROM (TABLE t) x WHERE a IN (TABLE u) AND NOT EXISTS (TABLE v)", "SELECT * FROM (SELECT * FROM t) x WHERE a IN (SELECT * FROM u) AND NOT EXISTS (SELECT * FROM v)"),
             ("CREATE TABLE a AS TABLE b", "CREATE TABLE a AS SELECT * FROM b"),
+            ("PREPARE q (INT) AS TABLE b", "PREPARE q (INT) AS SELECT * FROM b"),
+            ("SELECT 1 AS table ORDER BY 1", "SELECT 1 AS table ORDER BY 1"),
+            ("CREATE TABLE a AS SELECT 1 AS table LIMIT 1", "CREATE TABLE a AS SELECT 1 AS table LIMIT 1"),
+            ("UPDATE t AS table SET a = 1", "UPDATE t AS table SET a = 1"),
             ("INSERT INTO a.b TABLE c", "INSERT INTO a.b SELECT * FROM c"),
             ("INSERT INTO b (x) TABLE c; TABLE b", "INSERT INTO b (x) SELECT * FROM c; SELECT * FROM b"),
             ("INSERT INTO b BY NAME TABLE c", "INSERT INTO b BY NAME SELECT * FROM c"),
@@ -180,7 +194,7 @@ mod tests {
             "WITH w AS (SELECT 1) DELETE FROM t USING w", "WITH w AS (SELECT count(*) FROM t) SELECT 1", "EXPLAIN SELECT max(a) FROM t",
             "CREATE TABLE t (a INT)", "DROP TABLE t", "ALTER TABLE t ADD COLUMN a INT", "COMMENT ON TABLE t IS 'x'", "INSERT INTO TABLE t SELECT 1", "ANALYZE TABLE t", "GRANT SELECT ON TABLE t TO ann",
             "CREATE FUNCTION f() RETURNS TABLE (a INT) RETURN SELECT 1", "CREATE MACRO m() AS TABLE SELECT 1", "CREATE MACRO m() AS TABLE pivot t ON a", "SELECT * FROM f(TABLE t)", "SELECT \"table\" t FROM x",
-            "SELECT 'x' AS a, 'UNION TABLE t'", "DESCRIBE TABLE t", "TRUNCATE TABLE t", "MERGE INTO TABLE t USING s ON true WHEN MATCHED THEN DELETE",
+            "SELECT 'x' AS a, 'UNION TABLE t'", "DESCRIBE TABLE t", "TRUNCATE TABLE t", "SELECT 1; REINDEX (VERBOSE) TABLE t", "MERGE INTO TABLE t USING s ON true WHEN MATCHED THEN DELETE",
         ] {
             assert_eq!(crate::passes::get().text(kept).unwrap(), kept);
         }

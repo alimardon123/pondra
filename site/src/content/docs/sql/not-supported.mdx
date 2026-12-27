@@ -56,7 +56,6 @@ Each part of the statement sees the tables as they were before it, so these are 
 | `WITH m AS (MERGE …)` | `0A000` | Make the `MERGE` the main statement. |
 | a write in `WITH RECURSIVE`, in a subquery, or in the `WITH` of another part | `0A000` | Put the write in the first `WITH`. |
 | a part that reads a write with no `RETURNING` | `0A000` | Add `RETURNING *` to the write. |
-| a write into a temporary table | `0A000` | Write to it in a statement of its own. |
 | a part named as a temporary table or a view, or in quotes with a capital letter | `0A000` | Give the part another name, in small letters. |
 | `FOR UPDATE` or `FOR SHARE` in a `WITH RECURSIVE`, a view, a cursor or a `COPY` | `0A000` | Lock the rows in a statement before this one, in the same transaction. |
 | in a transaction, `FOR UPDATE` over a view or a subquery in `FROM` | `0A000` | Lock the view's table, or name the tables beside the subquery with `FOR UPDATE OF`. |
