@@ -59,7 +59,8 @@ impl ExprPlanner for Operators {
         if !planned {
             return Ok(PlannerResult::Original(e));
         }
-        // The column's title is what functions-json gives it (`doc #>> '{b,0}'`), so a default name doesn't change.
+        // (its name says the column's table: two tables' `j ->> 'k'` are two keys of a GROUP BY, or two aggregates, which were refused as one
+        // name twice. A select list's column is named by its own words, `headings.rs`)
         let alias = format!("{} {} {}", as_title(&e.left), e.op, as_title(&e.right));
         let call = Expr::ScalarFunction(ScalarFunction::new_udf(named(name), vec![e.left, e.right]));
         Ok(PlannerResult::Planned(Expr::Alias(Alias::new(call, None::<&str>, alias))))
@@ -101,6 +102,7 @@ fn step(doc: Expr, key: Expr) -> Expr { Expr::ScalarFunction(ScalarFunction::new
 fn operator(op: &BinaryOperator) -> Option<(&'static str, bool)> {
     Some(match op {
         BinaryOperator::Arrow => ("json_object_field", false),
+        BinaryOperator::LongArrow => ("json_as_text", false), // (functions-json's own)
         BinaryOperator::HashArrow => ("pondra_json_path", false),
         BinaryOperator::HashLongArrow => ("pondra_json_path_text", false),
         BinaryOperator::AtArrow => ("jsonb_contains", true),
@@ -209,10 +211,10 @@ pub(crate) fn type_word(t: &DataType) -> &'static str {
     }
 }
 
-/// An operand as functions-json writes it in a column's title: a column's name, a string in quotes.
+/// An operand as an operator's name has it: a column by its table and name, a string in quotes.
 fn as_title(e: &Expr) -> String {
     match e {
-        Expr::Column(c) => c.name.clone(),
+        Expr::Column(c) => c.flat_name(),
         Expr::Alias(a) => a.name.clone(),
         Expr::Cast(c) => as_title(&c.expr),
         Expr::Literal(ScalarValue::Utf8(Some(s)) | ScalarValue::Utf8View(Some(s)) | ScalarValue::LargeUtf8(Some(s)), _) => format!("'{s}'"),
@@ -255,6 +257,9 @@ static FUNCTIONS: LazyLock<Vec<Arc<ScalarUDF>>> = LazyLock::new(|| {
 
 /// The function called `name` (one of the ones above, or an alias of one).
 fn named(name: &str) -> Arc<ScalarUDF> {
+    if name == "json_as_text" {
+        return datafusion_functions_json::udfs::json_as_text_udf();
+    }
     FUNCTIONS.iter().chain(crate::pg_json_edit::FUNCTIONS.iter()).find(|f| f.name() == name).cloned().expect("pg_json.rs calls only the functions it makes")
 }
 
