@@ -658,3 +658,24 @@ true
 
 statement ok
 SET TIME ZONE 'UTC'
+
+
+# a bare text in age is a moment, on the session's clock
+statement ok
+SET TIME ZONE 'UTC'
+
+query TTTT
+SELECT CAST(age(TIMESTAMPTZ '2024-03-10 02:00+00', '2024-01-01') AS VARCHAR), CAST(age(TIMESTAMP '2024-03-10 02:00', '2024-01-01') AS VARCHAR), CAST(age('2024-03-10', '2023-12-31') AS VARCHAR), CAST(age(DATE '2024-03-10', '2024-03-11') AS VARCHAR)
+----
+2 mons 9 days 02:00:00 2 mons 9 days 02:00:00 2 mons 10 days -1 days
+
+statement ok
+SET TIME ZONE 'America/New_York'
+
+query TTTT
+SELECT CAST(age(TIMESTAMPTZ '2024-03-10 02:00+00', '2024-01-01') AS VARCHAR), CAST(age(TIMESTAMP '2024-03-10 02:00', '2024-01-01') AS VARCHAR), CAST(age('2024-03-10', '2023-12-31') AS VARCHAR), CAST(age(DATE '2024-03-10', '2024-03-11') AS VARCHAR)
+----
+2 mons 8 days 21:00:00 2 mons 9 days 02:00:00 2 mons 10 days -1 days
+
+statement ok
+SET TIME ZONE 'UTC'
