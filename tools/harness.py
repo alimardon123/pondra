@@ -2440,7 +2440,8 @@ def upkeep_reads():
     generation: its seven are of sizes that never form a run of 4, as `compacting`'s) and merges the append table's files, and they are read again: no median slower than before by 20%, or 1 ms
     (the lookups' 0.5 ms took 2.1 after compaction until a lookup kept the rows around the one it read in a block too big
     to keep whole: `serve::SLAB`). Tiering only when asked (`tier_secs` 0), so nothing merges while they load or are
-    timed. The checks, and what each read took."""
+    timed. A table of one file, which nothing merges, is read whole beside them: as much slower as that read is, the machine
+    is, and every other may be (all six reads took longer after, one 3.0 ms for 2.0: 12-27). The checks, and what each read took."""
     sizes, timed = [500_000, 10_000, 10_000, 220_000, 10_000, 10_000, 80_000], {}  # (each third one past twice the run after it)
     N = sum(sizes)
     lake = new_lake()
@@ -2448,6 +2449,7 @@ def upkeep_reads():
     q = lambda s: call(A.port, "POST", "/sql", s.encode(), timeout=600)
     q("CREATE TABLE pk (k BIGINT PRIMARY KEY, a BIGINT, s VARCHAR)")
     q("CREATE TABLE pa (id BIGINT, a BIGINT, s VARCHAR)")
+    q("CREATE TABLE still AS SELECT value AS id, (value * 7919) % 1000000 AS a, 'a row that stays where it is' AS s FROM generate_series(1, 800000)")
     for g in range(7):  # (seven generations, no run of 4 among them: the eighth compacts all of them, `tier::merge`)
         q(f"INSERT INTO pk SELECT value + {sum(sizes[:g])}, (value * 7919) % 1000000, 'a row of a keyed table, a few dozen bytes wide' FROM generate_series(1, {sizes[g]})")
         call(A.port, "POST", "/tier", timeout=600)
@@ -2460,6 +2462,7 @@ def upkeep_reads():
         "pa by id": lambda: f"SELECT a FROM pa WHERE id = {random.randrange(1, 400000)} -- {uuid.uuid4()}",
         "pa by another column": lambda: f"SELECT count(*) AS n FROM pa WHERE a BETWEEN {(x := random.randrange(0, 990000))} AND {x + 2000} -- {uuid.uuid4()}",
         "pa whole": lambda: f"SELECT sum(a) AS s, count(s) AS n FROM pa -- {uuid.uuid4()}",
+        "still": lambda: f"SELECT sum(a) AS s, count(s) AS n FROM still -- {uuid.uuid4()}",
     }
 
     def measure(when):
@@ -2474,7 +2477,8 @@ def upkeep_reads():
                 ms.append((time.time() - t) * 1000)
             timed[(kind, when)] = min(statistics.median(ms), timed.get((kind, when), math.inf))
 
-    slower = lambda: [k for k in kinds if timed[(k, "after")] > max(1.2 * timed[(k, "before")], timed[(k, "before")] + 1)]
+    machine = lambda: max(1, timed[("still", "after")] / timed[("still", "before")])
+    slower = lambda: [k for k in kinds if timed[(k, "after")] > machine() * max(1.2 * timed[(k, "before")], timed[(k, "before")] + 1)]
     files = lambda: (lambda m: (table_files(m, "pk"), table_files(m, "pa")))(metrics_of(A.port, path="/metrics/tables"))
     measure("before")
     before = files()
@@ -2490,7 +2494,7 @@ def upkeep_reads():
     said = f"files pk {before[0]:.0f} -> {after[0]:.0f}, pa {before[1]:.0f} -> {after[1]:.0f}; " + ", ".join(f"{k} {timed[(k, 'before')]:.1f}/{timed[(k, 'after')]:.1f}" for k in kinds)
     return {
         "one big compaction and the merges ran (fewer files), and the tables read right after them": after[0] < before[0] and after[1] < before[1] and want,
-        "no read is slower after them: by key, by another column and whole, each median within 20% (or 1 ms) of before": not slower(),
+        "no read is slower after them: by key, by another column and whole, each median within 20% (or 1 ms) of before, and what the machine itself is slower by": not slower(),
     }, said
 
 
