@@ -235,18 +235,6 @@ pub enum Change {
     DropProvider { name: String, if_exists: bool },
     // (Postgres's words for what is so here already: `pg_roles.rs`)
     Stands(crate::pg_roles::Standing),
-    // (one statement's, `GRANT SELECT ON a, b TO r`, `DROP ROLE a, b`: every name in it looked up before the first is changed)
-    Each { all: Vec<Change> },
-}
-
-impl Change {
-    /// The changes it makes, one by one.
-    pub(crate) fn each(&self) -> &[Change] {
-        match self {
-            Change::Each { all } => all,
-            one => std::slice::from_ref(one),
-        }
-    }
 }
 
 
@@ -446,12 +434,13 @@ pub(crate) fn read(w: &mut Words) -> Result<crate::write::Stmt> { Ok(said(std::m
 
 fn said(words: Words, rows: Option<&str>) -> crate::write::Stmt { answered(parse(words, rows)) }
 
-/// A statement about users as it was read: what it changes, or its refusal, with the code it gives (`0LP01` for a privilege its kind lacks), or
+/// A statement about users as it was read: its changes (several, `GRANT SELECT ON a, b TO r`, are one of the leader's work), or its refusal, with the code it gives (`0LP01` for a privilege its kind lacks), or
 /// a syntax error's. (By its words alone, the list of options, READ ONLY among them, was a read-only transaction's, 25006.)
-pub(crate) fn answered(change: Result<Change>) -> crate::write::Stmt {
+pub(crate) fn answered(changes: Result<Vec<Change>>) -> crate::write::Stmt {
+    use crate::ddl::Ddl;
     use crate::write::Stmt;
-    match change {
-        Ok(change) => Stmt::Ddl(vec![crate::ddl::Ddl::Users(change)]),
+    match changes {
+        Ok(mut all) => Stmt::Ddl(vec![if all.len() == 1 { Ddl::Users(all.remove(0)) } else { Ddl::UsersEach(all) }]),
         Err(e) => match Stmt::of_error(&e, e.to_string()) {
             Stmt::Invalid(why) => Stmt::Refused("42601", why),
             coded => coded,
@@ -474,10 +463,10 @@ pub(crate) fn rows_of(sql: &str) -> Option<(&str, &str)> {
     Some((&sql[..solid[at].start], sql.get(solid[at].end..end).unwrap_or_default().trim()))
 }
 
-fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
+fn parse(mut w: Words, rows: Option<&str>) -> Result<Vec<Change>> {
     let verb = w.next().map(|x| x.word()).unwrap_or_default();
     if verb != "grant" && verb != "revoke" && w.is("token") {
-        return token(&mut w, verb == "create");
+        return Ok(vec![token(&mut w, verb == "create")?]);
     }
     match verb.as_str() {
         "create" | "alter" => {
@@ -601,8 +590,8 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
                 "create" => {
                     let made = Change::Create { name: name.clone(), login: login2.unwrap_or(login), if_not_exists, verifier, superuser: superuser.unwrap_or(false), limits };
                     match roles.is_empty() {
-                        true => made,
-                        false => Change::Each { all: vec![made, Change::GrantRole { roles, to: vec![name] }] },
+                        true => vec![made],
+                        false => vec![made, Change::GrantRole { roles, to: vec![name] }],
                     }
                 }
                 _ => {
@@ -610,7 +599,7 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
                     if verifier.is_none() && superuser.is_none() && login2.is_none() && limits == Limits::default() && !so {
                         return Err(crate::codes::coded("42601", format!("ALTER USER {name} PASSWORD '…' | SUPERUSER | NOSUPERUSER | LOGIN | NOLOGIN | MAX_QUERIES n | STATEMENT_TIMEOUT '…' | MAX_ROWS n | MAX_MEMORY '…' | MEASURE_CHECKS ERROR|NOTICE|OFF | READ ONLY | READ WRITE | WRITES TO BRANCH [EXPIRING '…'] | NO WRITES TO BRANCH")));
                     }
-                    Change::Alter { name, verifier, superuser, limits, login: login2 }
+                    vec![Change::Alter { name, verifier, superuser, limits, login: login2 }]
                 }
             })
         }
@@ -619,7 +608,7 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Change> {
             let if_exists = w.is("if") && { w.expect("exists")?; true };
             let names = w.names()?;
             w.done()?;
-            one_or_each(names.iter().map(|n| Ok(Change::Drop { name: plain(n)?, if_exists })).collect::<Result<_>>()?)
+            names.iter().map(|n| Ok(Change::Drop { name: plain(n)?, if_exists })).collect()
         }
         "grant" | "revoke" => grant(&mut w, verb == "grant", rows),
         _ => bail!("not a statement about users"),
@@ -649,14 +638,6 @@ fn token(w: &mut Words, create: bool) -> Result<Change> {
     Ok(Change::CreateToken { name, user, expires_secs, hash: None })
 }
 
-/// A statement's changes as one.
-fn one_or_each(mut all: Vec<Change>) -> Result<Change> {
-    match all.len() {
-        1 => Ok(all.remove(0)),
-        _ => Ok(Change::Each { all }),
-    }
-}
-
 /// The privileges on tables a GRANT names: `ALL`, or some of its four.
 pub(crate) fn of_tables(list: &[String]) -> Result<Vec<Privilege>> {
     let mut all = vec![];
@@ -673,7 +654,7 @@ pub(crate) fn of_tables(list: &[String]) -> Result<Vec<Privilege>> {
 /// `GRANT privileges [(columns)] ON [TABLE] t | SCHEMA s | ALL TABLES IN SCHEMA s | ALL TABLES |
 /// SECRET s TO grantees [WHERE condition]`, `GRANT roles TO users`, and REVOKE's of each, `FROM`. `rows`: the condition
 /// after `WHERE` (`filter`), a filter on a table's rows, SELECT's (step 6 piece 5: the writes' come with piece 5c).
-fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Change> {
+fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Vec<Change>> {
     let a_tables = || crate::codes::coded("0A000", "a filter on rows is a table's: GRANT SELECT ON t TO r WHERE …");
     let rows = rows.map(crate::row_filter::kept).transpose()?;
     let mut privileges = vec![];
@@ -701,12 +682,12 @@ fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Change> {
         if rows.is_some() {
             return Err(a_tables());
         }
-        return Ok(if grant { Change::GrantRole { roles, to: users } } else { Change::RevokeRole { roles, from: users } });
+        return Ok(vec![if grant { Change::GrantRole { roles, to: users } } else { Change::RevokeRole { roles, from: users } }]);
     }
     if let Some(standing) = crate::pg_roles::standing(w, &list, grant)? {
         return match rows {
             Some(_) => Err(a_tables()),
-            None => Ok(Change::Stands(standing)),
+            None => Ok(vec![Change::Stands(standing)]),
         };
     }
     let kind = w.peek_word().and_then(|k| granted_kind(&k)); // (`ON CONNECTION shop`: its kind's privileges, below)
@@ -733,7 +714,7 @@ fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Change> {
         if rows.is_some() {
             return Err(a_tables());
         }
-        return Ok(if grant { Change::Grant { privileges, on, columns, to: who, database, rows } } else { Change::Revoke { privileges, on, columns, from: who, database, rows } });
+        return Ok(vec![if grant { Change::Grant { privileges, on, columns, to: who, database, rows } } else { Change::Revoke { privileges, on, columns, from: who, database, rows } }]);
     } else if w.is("schema") {
         w.names()?.into_iter().map(On::Schema).collect()
     } else if w.is("secret") {
@@ -779,7 +760,7 @@ fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Change> {
         let (privileges, columns, who, database, rows) = (privileges.clone(), columns.clone(), who.clone(), database.clone(), rows.clone());
         if grant { Change::Grant { privileges, on, columns, to: who, database, rows } } else { Change::Revoke { privileges, on, columns, from: who, database, rows } }
     };
-    one_or_each(ons.into_iter().map(change).collect())
+    Ok(ons.into_iter().map(change).collect())
 }
 
 /// What a grant's `ON DATABASE d` is on. This database's own (as it always was), or CLONE on a
@@ -808,6 +789,22 @@ pub(crate) fn plain(name: &str) -> Result<String> {
 }
 
 // ---------------------------------------------------------------- the leader carries them out
+
+/// Leader: carry out one statement's changes (`ddl::Ddl::UsersEach`), every name in them looked up before the first.
+pub async fn apply_each(lake: &Lake, all: Vec<Change>) -> Result<Value> {
+    for c in &all {
+        named(lake, c).await?;
+    }
+    let mut out = j!({});
+    for c in all {
+        let mut next = apply(lake, c).await?;
+        if let (Some(notice), None) = (out.get("notice"), next.get("notice")) {
+            next["notice"] = notice.clone();
+        }
+        out = next;
+    }
+    Ok(out)
+}
 
 /// Leader: carry out a change (under the lake's lock).
 pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
@@ -995,20 +992,6 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
         Change::CreateProvider { name, provider, replace, if_not_exists } => (Ssos::get().ok_or_else(|| no_sso("CREATE IDENTITY PROVIDER"))?.create)(lake, name, provider, replace, if_not_exists).await?,
         Change::DropProvider { name, if_exists } => drop_provider(lake, &name, if_exists).await?,
         Change::Stands(standing) => return standing.so(lake).await,
-        Change::Each { all } => {
-            for c in &all {
-                named(lake, c).await?;
-            }
-            let mut out = j!({});
-            for c in all {
-                let mut next = Box::pin(apply(lake, c)).await?;
-                if let (Some(notice), None) = (out.get("notice"), next.get("notice")) {
-                    next["notice"] = notice.clone();
-                }
-                out = next;
-            }
-            return Ok(out);
-        }
     };
     forget(lake);
     if gives_access && exposed(lake).await {
@@ -1043,11 +1026,13 @@ async fn named(lake: &Lake, c: &Change) -> Result<()> {
 /// Refuses the first user who signs in at an open node, where they are no superuser: from then on the node answers nobody else (`any`), and
 /// this one could grant nothing, not even to themself. The node's own work, and the command line on its machine (`pondra token`), may.
 pub(crate) async fn may_lock(app: &crate::app::App, ddls: &[crate::ddl::Ddl], by: &crate::auth::Principal) -> Result<()> {
-    let users = ddls.iter().filter_map(|d| match d {
-        crate::ddl::Ddl::Users(c) => Some(c.each()),
-        _ => None,
+    // (gathered first: a future that holds the closure over its awaits is no `Send` one to the compiler)
+    let changes = ddls.iter().flat_map(|d| match d {
+        crate::ddl::Ddl::Users(c) => std::slice::from_ref(c),
+        crate::ddl::Ddl::UsersEach(all) => all.as_slice(),
+        _ => &[],
     });
-    for c in users.flatten() {
+    for c in changes.collect::<Vec<_>>() {
         let (Change::Create { name, .. } | Change::Alter { name, .. } | Change::CreateToken { user: name, .. }) = c else { continue };
         if by.door == "node" || !app.open().await {
             return Ok(());

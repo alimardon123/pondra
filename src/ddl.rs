@@ -567,6 +567,7 @@ pub enum Ddl {
     HistoryLog, // the query history's (`pondra.history`, `history.rs`)
     MonitorsLog, // the monitors' sweep's (`pondra$monitors`, `monitors.rs`)
     Fed { table: String, columns: std::collections::BTreeMap<String, crate::column_lineage::Sources> }, // what a write's columns come from (`column_lineage.rs`)
+    UsersEach(Vec<crate::users::Change>), // one statement's several, `GRANT SELECT ON a, b TO r`, `DROP ROLE a, b`
     Users(crate::users::Change), // CREATE USER and ROLE, GRANT, REVOKE, CREATE TOKEN (ADR-035: `users.rs`)
     Shares(crate::shares::Change), // CREATE SHARE and RECIPIENT, GRANT SELECT ON SHARE (ADR-046: `shares.rs`)
     Unless { name: String, kind: String, then: Box<Ddl> }, // CREATE … IF NOT EXISTS: nothing if a `kind` ("relation", "routine", "task") of that name is there
@@ -1093,6 +1094,7 @@ async fn carry_out_body(lake: &Lake, d: Ddl, by: &crate::auth::Principal) -> Res
         Ddl::MonitorsLog => crate::monitors::create_log(lake).await,
         Ddl::Fed { table, columns } => crate::column_lineage::keep(lake, &table, columns).await,
         Ddl::Users(c) => crate::users::apply(lake, c).await,
+        Ddl::UsersEach(all) => crate::users::apply_each(lake, all).await,
         Ddl::Shares(c) => crate::shares::apply(lake, c).await,
         Ddl::AttachOutside { name, url, kind, options, connection } => {
             not_system(&name, "attach it under another name")?;

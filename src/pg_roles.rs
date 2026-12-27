@@ -230,7 +230,7 @@ const BY_TABLES: &str = "a sequence's numbers are for whoever may INSERT or UPDA
 /// `ALTER DEFAULT PRIVILEGES [FOR ROLE r, …] [IN SCHEMA s, …] GRANT | REVOKE … ON TABLES | SEQUENCES | … TO | FROM …`: rights on what is made
 /// later. A grant on a schema gives those here, so this one stands where its roles have it, and is refused with it where they don't. (Whoever makes
 /// a table is a superuser: `FOR ROLE` tells nothing apart.)
-pub(crate) fn defaults(w: &mut Words) -> Result<crate::write::Stmt> { Ok(crate::users::answered(default_rights(w).map(Change::Stands))) }
+pub(crate) fn defaults(w: &mut Words) -> Result<crate::write::Stmt> { Ok(crate::users::answered(default_rights(w).map(|standing| vec![Change::Stands(standing)]))) }
 
 fn default_rights(w: &mut Words) -> Result<Standing> {
     w.expect_all(&["alter", "default", "privileges"])?;

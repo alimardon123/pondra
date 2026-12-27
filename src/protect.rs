@@ -288,6 +288,7 @@ fn ddl_places(d: &Ddl) -> Vec<In> {
         Ddl::Attach { name, .. } | Ddl::AttachOutside { name, .. } | Ddl::AttachAt { name, .. } | Ddl::Detach { name, .. } => kept("attach", name),
         Ddl::CreateSecret { name, .. } | Ddl::DropSecret { name, .. } => kept("secret", name),
         Ddl::Users(c) => user_places(c),
+        Ddl::UsersEach(all) => all.iter().flat_map(user_places).collect(),
         Ddl::Shares(_) => vec![In::Admin("a share")],
         Ddl::FetchExtension { .. } | Ddl::InstallExtension { .. } | Ddl::UninstallExtension { .. } | Ddl::Entry { .. } => vec![In::Admin("an extension or what one adds")],
         Ddl::CreateDatabase { .. } | Ddl::DropDatabase { .. } | Ddl::Branch(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Refresh { .. } | Ddl::SetLocation { .. } | Ddl::BackupDatabase { .. }
@@ -312,7 +313,6 @@ fn of_kind(kind: &str, name: &str) -> Vec<In> {
 fn user_places(c: &crate::users::Change) -> Vec<In> {
     use crate::users::{Change, On};
     vec![match c {
-        Change::Each { all } => return all.iter().flat_map(user_places).collect(),
         Change::Stands(_) => return vec![], // (it changes no right: the leader answers whether it stands already)
         Change::Create { name, login: false, superuser: false, .. } | Change::Drop { name, .. } => In::Role(name.clone()),
         Change::Grant { on, database: None, .. } | Change::Revoke { on, database: None, .. } => match on {
@@ -406,6 +406,7 @@ fn ddl_touches(d: &Ddl) -> Vec<Touch> {
         Ddl::SetLocation { database, .. } => vec![Touch::Database(Some(database.clone()), "moved")],
         Ddl::DropDatabase { name, .. } => vec![Touch::Database(Some(name.clone()), "dropped")],
         Ddl::Users(c) => users(c),
+        Ddl::UsersEach(all) => all.iter().flat_map(users).collect(),
         // (none of these is a project's: `apply::head` refuses the kinds a project can't declare)
         Ddl::CreateSchema { .. } | Ddl::CreateDatabase { .. } | Ddl::Branch(_) | Ddl::Pin { .. } | Ddl::Unpin { .. } | Ddl::Apply { .. } | Ddl::ExecuteTask { .. } | Ddl::RefreshView { .. }
         | Ddl::RunLog | Ddl::AuditLog | Ddl::HistoryLog | Ddl::MonitorsLog | Ddl::Fed { .. } | Ddl::Shares(_) | Ddl::Sequence(_) | Ddl::Index(_) | Ddl::Type(_) | Ddl::Protect { .. } | Ddl::Binding { .. }
@@ -428,7 +429,6 @@ fn users(c: &crate::users::Change) -> Vec<Touch> {
     match c {
         Change::Alter { name, .. } | Change::Drop { name, .. } => vec![Touch::Roles(vec![name.clone()])],
         Change::Grant { to: roles, .. } | Change::Revoke { from: roles, .. } => vec![Touch::Roles(roles.clone())],
-        Change::Each { all } => all.iter().flat_map(users).collect(),
         Change::Stands(_) | Change::Create { .. } | Change::GrantRole { .. } | Change::RevokeRole { .. } | Change::CreateToken { .. } | Change::DropToken { .. }
         | Change::CreateProvider { .. } | Change::DropProvider { .. } => vec![],
     }
