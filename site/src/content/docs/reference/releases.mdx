@@ -9,6 +9,24 @@ Each release's changes are listed here, newest first. When you upgrade, read the
 pass. [Upgrade without stopping](/pondra/guides/upgrades/) gives the steps, and the table of which release can
 open which lake format.
 
+## 0.91
+
+What follows is what you may have to change when you come from 0.90.
+
+- **Rows appended with a name the table lacks are refused** (`42703`), and nothing of the batch is written. 0.90 left
+  the value out in silence. A feed that sends more than its table keeps says so with `ignore_unknown=true`, as
+  [Append rows](/pondra/guides/append/#rows-with-more-names-than-the-table-has) shows.
+- **A `FILTER`, `DISTINCT`, `ORDER BY`, `WITHIN GROUP`, `OVER` or `IGNORE NULLS` beside a function that takes none is
+  refused** (`42809`). `round(sum(x), 2) FILTER (WHERE paid)` gave the sum of every row. Put the clause inside, with
+  the total: `round(sum(x) FILTER (WHERE paid), 2)`.
+- **`count(DISTINCT *)` is refused** (`42601`). `count(DISTINCT t.*)` counts the different rows of a table `t`.
+- **A key of `pondra.toml` that isn't known is refused**, and the error names the one it means. `[branch]` describes
+  every branch, in place of `[env.dev]`.
+- **A migration is known by what it says.** One that was edited after it ran is refused by name, and so is a new one that
+  sorts before a migration already run.
+- **A project's test that writes is refused** (`25006`), and so is one that calls a procedure. Put the procedure's query
+  in the test.
+
 ## 0.90
 
 0.90 is the release after 0.33: 0.34 and 0.80 were never published, so what they changed comes with 0.90. Its tests

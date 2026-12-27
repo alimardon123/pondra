@@ -23,6 +23,10 @@ Make a clone of the prices, which copies no file:
 <Ways
   sql={`-- A second table with the prices as they are now
     CREATE TABLE prices_test CLONE prices;`}
+  python={`# A second table with the prices as they are now
+    db.clone_table("prices_test", "prices")`}
+  javascript={`// A second table with the prices as they are now
+    await db.cloneTable("prices_test", "prices");`}
   ours
 />
 
@@ -230,6 +234,10 @@ ORDER BY p.item;
 <Ways
   sql={`-- The same clone, in Delta's words
     CREATE TABLE prices_test SHALLOW CLONE prices;`}
+  python={`# The same clone, in Delta's words
+    db.clone_table("prices_test", "prices", shallow=True)`}
+  javascript={`// The same clone, in Delta's words
+    await db.cloneTable("prices_test", "prices", { shallow: true });`}
   ours
 />
 
@@ -253,6 +261,10 @@ changes nothing.
 <Ways
   sql={`-- Make the test copy, unless a table of that name is there
     CREATE TABLE IF NOT EXISTS prices_test CLONE prices;`}
+  python={`# Make the test copy, unless a table of that name is there
+    db.clone_table("prices_test", "prices", if_not_exists=True)`}
+  javascript={`// Make the test copy, unless a table of that name is there
+    await db.cloneTable("prices_test", "prices", { ifNotExists: true });`}
   ours
 />
 
