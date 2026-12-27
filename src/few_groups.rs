@@ -17,10 +17,14 @@
 //! values alone make, as DataFusion's partial aggregate sends them up after its first 100,000 rows. TPC-DS q97 grouped
 //! 840,000 sales by customer and item, no two of them alike, and then did it again.
 //!
+//! Where most rows follow one of their group, as a log's do, a visitor at a time (`runs.rs` in our copy of DataFusion), it is the
+//! runs that are looked at so, and a run goes up as one row: the state its rows make. ClickBench's 4 million rows are of 890,000
+//! users in 910,000 runs, which each partition held in a table and handed on nearly whole.
+//!
 //! `FewGroups` has each partial aggregate of one grouping set run so, of input in no order, with no limit, no dynamic
-//! filter and no DISTINCT or ordered aggregate, whose keys are of the types `Kind` takes and are two or more columns or a
-//! string one (one fixed-width key DataFusion finds about as fast); last of the physical rules. To everything that looks
-//! at a plan it stays the partial aggregate it was (`shown`).
+//! filter and no DISTINCT or ordered aggregate, whose keys are of the types `Kind` takes; last of the physical rules. The
+//! groups of one fixed-width key DataFusion finds about as fast: past the rows or runs that are groups of their own it has
+//! them all. To everything that looks at a plan it stays the partial aggregate it was (`shown`).
 
 use datafusion::arrow::array::{Array, ArrayData, ArrayRef, AsArray, BooleanArray, RecordBatch};
 use datafusion::arrow::buffer::{BooleanBuffer, MutableBuffer, NullBuffer};
@@ -37,6 +41,7 @@ use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+use datafusion::physical_plan::aggregates::group_values::runs::{first_rows, run_numbers, RunStarts};
 use datafusion::physical_plan::aggregates::{aggregate_expressions, create_group_accumulator, evaluate_group_by, AggregateExec, AggregateMode};
 use datafusion::physical_plan::metrics::{BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, RecordOutput};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -301,11 +306,13 @@ struct Alone {
     rows: usize,
     /// They are those whose hash begins with so many zeros.
     zeros: u32,
+    runs: RunStarts,
 }
 
 impl Alone {
     const KEYS: usize = 1024;
-    /// The rows of a batch looked at first: that they are of a few groups costs little to see.
+    /// The rows of the first batch looked at before the others: that they are of a few groups costs little to see. (Of a later batch the
+    /// rows close together say little: the keys counted so far say more.)
     const FIRST: usize = 256;
 
     /// Whether they still are, with the rows whose key columns are `keys`.
@@ -315,13 +322,15 @@ impl Alone {
             create_hashes(keys, &RandomState::with_seed(97), &mut hashes)?;
             Ok(hashes)
         };
-        let first: Vec<ArrayRef> = keys.iter().map(|k| k.slice(0, k.len().min(Self::FIRST))).collect();
-        let mut first = hashed(&first)?;
-        let rows = first.len();
-        first.sort_unstable();
-        first.dedup();
-        if first.len() * 10 < rows * 9 {
-            return Ok(false);
+        if self.rows == 0 {
+            let first: Vec<ArrayRef> = keys.iter().map(|k| k.slice(0, k.len().min(Self::FIRST))).collect();
+            let mut first = hashed(&first)?;
+            let rows = first.len();
+            first.sort_unstable();
+            first.dedup();
+            if first.len() * 10 < rows * 9 {
+                return Ok(false);
+            }
         }
         for hash in hashed(keys)? {
             if hash.leading_zeros() < self.zeros {
@@ -371,16 +380,30 @@ impl Run {
         }
     }
 
-    /// The rows of `batch` as they go up where each is a group: its keys, and the state its values alone make of each aggregate.
-    /// None where they are not (`Alone`).
-    fn alone(&self, batch: &RecordBatch, so_far: &mut Alone) -> Result<Option<RecordBatch>> {
+    /// The rows of `batch`, or its runs, as they go up where each is a group: its keys, and the state its values alone make of each
+    /// aggregate. None where they are not (`Alone`).
+    fn alone(&mut self, batch: &RecordBatch, so_far: &mut Alone) -> Result<Option<RecordBatch>> {
         let mut columns = self.keys(batch)?;
+        let starts = so_far.runs.of(&columns);
+        if let Some(starts) = &starts {
+            columns = first_rows(starts, &columns)?;
+            self.groups.clear();
+            self.groups.extend(run_numbers(starts));
+        }
         if !so_far.still(&columns)? {
             return Ok(None);
         }
-        for acc in &self.accs {
+        let groups = columns[0].len();
+        for acc in &mut self.accs {
             let (args, filter) = acc.given(batch)?;
-            columns.extend(acc.groups.convert_to_state(&args, filter.as_ref().map(|f| f.as_boolean()))?);
+            let filter = filter.as_ref().map(|f| f.as_boolean());
+            columns.extend(match starts {
+                Some(_) => {
+                    acc.groups.update_batch(&args, &self.groups, filter, groups)?;
+                    acc.groups.state(EmitTo::All)?
+                }
+                None => acc.groups.convert_to_state(&args, filter)?,
+            });
         }
         Ok(Some(RecordBatch::try_new(self.shown.schema(), columns)?))
     }
@@ -593,7 +616,7 @@ pub(crate) struct Few {
 
 impl Few {
     /// `plan` (a partial `AggregateExec` the module's doc names) with groups found here while there are `most` or
-    /// fewer; None for any other plan, or one by a number alone, whose groups DataFusion's finds as fast.
+    /// fewer (none by a number alone: DataFusion's finds those as fast); None for any other plan.
     pub(crate) fn of(plan: &Arc<dyn ExecutionPlan>, most: usize) -> Result<Option<Few>> {
         let Some(a) = plan.downcast_ref::<AggregateExec>() else { return Ok(None) };
         let g = a.group_expr();
@@ -609,8 +632,8 @@ impl Few {
         }
         let schema = g.group_schema(&a.input_schema())?;
         let Some(kinds) = schema.fields().iter().map(|f| Kind::of(f.data_type())).collect::<Option<Vec<_>>>() else { return Ok(None) };
-        let few = kinds.len() > 1 || kinds == [Kind::View];
-        Ok(few.then(|| Few { kinds, most, named: Default::default(), metrics: ExecutionPlanMetricsSet::new(), handed: Default::default() }))
+        let most = if kinds.len() > 1 || kinds == [Kind::View] { most } else { 0 };
+        Ok(Some(Few { kinds, most, named: Default::default(), metrics: ExecutionPlanMetricsSet::new(), handed: Default::default() }))
     }
 
     fn run(&self, shown: &Arc<dyn ExecutionPlan>, partition: usize, ctx: &Arc<TaskContext>) -> Result<Run> {
@@ -679,7 +702,7 @@ impl Going {
         let (plan, mut seen, mut rest) = (run.shown.clone(), 0, None);
         while let Some(batch) = next {
             let timer = elapsed.timer();
-            let took = run.take(&batch)?;
+            let took = most > 0 && run.take(&batch)?;
             seen += batch.num_rows();
             // (past `most` groups, or a sign there will be: once half as many rows have come, more than half of them
             // began a group of their own, so TPC-DS q01's customers by store go on after a batch, not after two)
@@ -826,7 +849,10 @@ mod tests {
     }
 
     /// A session as the engine's, in 100-row batches, with `FewGroups` keeping `most` groups, or without it.
-    fn session(most: Option<usize>) -> SessionContext {
+    fn session(most: Option<usize>) -> SessionContext { session_by(most, 100) }
+
+    /// The same in batches of `batch` rows.
+    fn session_by(most: Option<usize>, batch: usize) -> SessionContext {
         let rules = crate::optimize::physical_rules()
             .into_iter()
             .filter_map(|r| match (r.name() == "few_groups", most) {
@@ -836,7 +862,7 @@ mod tests {
             })
             .collect();
         let state = SessionStateBuilder::new()
-            .with_config(crate::optimize::config(SessionConfig::new().with_target_partitions(2).with_batch_size(100)))
+            .with_config(crate::optimize::config(SessionConfig::new().with_target_partitions(2).with_batch_size(batch)))
             .with_default_features()
             .with_analyzer_rules(crate::optimize::analyzer_rules())
             .with_optimizer_rules(crate::optimize::rules())
@@ -880,8 +906,8 @@ mod tests {
     /// are DataFusion's: keys of every kind (strings short, empty, of 12 bytes, NULL; booleans, dates, DECIMALs,
     /// integers), one to five of them, aggregates with FILTERs and others; texts longer than 12 bytes from some
     /// batch on; the same past the groups it keeps (here 50), where the rest goes to DataFusion's; a COUNT(DISTINCT)
-    /// as the two groupings DataFusion makes of it. One integer key, strings by offsets, and a median
-    /// (`held::HeldValues` keeps its values) are left as they were.
+    /// as the two groupings DataFusion makes of it; one integer key, whose groups DataFusion's finds. Strings by offsets, and a
+    /// median (`held::HeldValues` keeps its values) are left as they were.
     /// A few-groups aggregate's statistics are the aggregate's it wraps, by DataFusion 55's walk (`StatisticsContext::compute`,
     /// which calls `statistics_from_inputs` with its children's), whole and per partition, so a join above it sizes its
     /// sides as above the aggregate: none are lost to the deprecated `partition_statistics` answering unknown (L2's #1616
@@ -920,7 +946,7 @@ mod tests {
             ("SELECT l, a % 300 k, count(*) FROM t WHERE n IS NOT NULL GROUP BY 1, 2 ORDER BY 1, 2", 1),
             ("SELECT s, n, b, sum(a) FROM t WHERE n = 2 GROUP BY 1, 2, 3 ORDER BY 1, 2, 3", 1), // (one value of `n` in every row: no order)
             ("SELECT s, count(DISTINCT a) FROM t GROUP BY s ORDER BY s", 2),
-            ("SELECT n, count(*) FROM t GROUP BY n ORDER BY n", 0),
+            ("SELECT n, count(*) FROM t GROUP BY n ORDER BY n", 1),
             ("SELECT o, count(*) FROM t GROUP BY o ORDER BY o", 0),
             ("SELECT s, b, median(a) FROM t GROUP BY 1, 2 ORDER BY 1, 2", 0),
         ] {
@@ -955,12 +981,15 @@ mod tests {
 
     /// How many rows the few-groups aggregates of `sql` sent up as groups of their own, how many groups they found, and its answer
     /// without them beside its answer with them.
-    async fn passed(sql: &str) -> (usize, usize) {
-        let ctx = session(Some(MOST));
+    async fn passed(sql: &str) -> (usize, usize) { passed_by(sql, 100).await }
+
+    /// The same of batches of `batch` rows.
+    async fn passed_by(sql: &str, batch: usize) -> (usize, usize) {
+        let ctx = session_by(Some(MOST), batch);
         let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
         let rows = datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx()).await.unwrap();
         let shown = |rows: &[RecordBatch]| datafusion::arrow::util::pretty::pretty_format_batches(rows).unwrap().to_string();
-        assert_eq!(shown(&rows), shown(&session(None).sql(sql).await.unwrap().collect().await.unwrap()), "{sql}");
+        assert_eq!(shown(&rows), shown(&session_by(None, batch).sql(sql).await.unwrap().collect().await.unwrap()), "{sql}");
         let (mut alone, mut groups) = (0, 0);
         plan.apply(|p| {
             let of = |name: &str| p.metrics().and_then(|m| m.sum_by_name(name)).map_or(0, |v| v.as_usize());
@@ -983,6 +1012,20 @@ mod tests {
         assert!((20_000..40_000).contains(&alone), "{alone} of 200,000 rows, 20,000 groups");
         let (alone, _) = passed(&round(200)).await;
         assert!(alone < 1_000, "{alone} of 200,000 rows, 200 groups (a batch here is 100 rows: each by itself looks so)");
+    }
+
+    /// Runs of five rows of a group go up as one row each, with the state the five make, whatever the key; until the groups come
+    /// round again.
+    #[tokio::test]
+    async fn a_run_of_a_groups_rows_goes_up_as_one() {
+        let all = "count(*), count(nullif(v % 7, 3)), count(*) FILTER (WHERE v % 3 = 1), sum(v), sum(nullif(v % 7, 3)) FILTER (WHERE v % 2 = 1), avg(v / 4.0), min(v), max(v % 11), stddev(v % 5), approx_distinct(v)";
+        for key in ["v / 5", "v / 5 k, v / 5 % 3", "nullif(v / 5 % 20000, 77)", "arrow_cast('a user of a long name ' || (v / 5), 'Utf8View')", "v / 5 k, arrow_cast(nullif('u' || (v / 5), 'u99'), 'Utf8View')", "CAST(v / 5 AS DOUBLE)"] {
+            let by = if key.starts_with("v / 5 k,") { "1, 2" } else { "1" };
+            let sql = format!("SELECT {key} b, {all} FROM generate_series(0, 99999) g(v) GROUP BY {by} ORDER BY {by}");
+            assert_eq!(passed_by(&sql, 1000).await, (20_000, 0), "{key}");
+        }
+        let (runs, _) = passed_by(&format!("SELECT v / 5 % 2000 k, v % 5 < 9 b, {all} FROM generate_series(0, 99999) g(v) GROUP BY 1, 2 ORDER BY 1, 2"), 1000).await;
+        assert!(runs < 10_000, "{runs} of 20,000 runs of 2,000 groups");
     }
 
     /// `Alone` lets all of a million rows by where each is one, none where they are of a few hundred groups or a few thousand, and few
