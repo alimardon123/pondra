@@ -1401,7 +1401,7 @@ mod tests {
         let sets = crate::registry::get().section::<Functions>();
         let tier = |t: &str| sets.names().filter(|(_, n)| *n == t).map(|(s, _)| s).collect::<Vec<_>>();
         assert_eq!((tier("lake"), tier("session")), (vec!["files", "secrets", "extensions"], vec!["file_read", "sequences", "advisory_locks"]));
-        assert_eq!(tier("mentioned"), ["flight", "python", "installed"], "the functions a lake's users make, only where a statement names them");
+        assert_eq!(tier("mentioned"), ["commits", "flight", "python", "installed"], "last_commit() and the functions a lake's users make, only where a statement names them");
         let url = format!("memory://lake-functions-{}", uuid::Uuid::new_v4().simple());
         let lake = crate::store::Lake::open(&url, true, false, crate::node_state::NodeState::unhosted()).await?;
         use datafusion::execution::FunctionRegistry;
