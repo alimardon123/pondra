@@ -33,9 +33,22 @@ can be limited to some columns, or to the rows that match a condition.
 Let a role read the orders, and only the columns it needs:
 
 <Ways
-  ours
   sql={`-- Staff may read the order's region and amount, not the id
     GRANT SELECT (region, amount) ON orders TO staff;`}
+  python={`# Staff may read the order's region and amount, not the id
+    db.grant(
+        "select",
+        on="orders",
+        to="staff",
+        columns=["region", "amount"],
+    )`}
+  javascript={`// Staff may read the order's region and amount, not the id
+    await db.grant("select", {
+      on: "orders",
+      to: "staff",
+      columns: ["region", "amount"],
+    });`}
+  ours
   after={`SELECT grantee, privilege, on_name, columns
     FROM pondra.grants
     WHERE grantee = 'staff'
@@ -158,9 +171,13 @@ Starts a role with no rights, to give rights to.
 **When to use it:** several analysts need the same reads.
 
 <Ways
-  ours
   sql={`-- A role for analysts, with no rights yet
     CREATE ROLE analysts;`}
+  python={`# A role for analysts, with no rights yet
+    db.create_role("analysts")`}
+  javascript={`// A role for analysts, with no rights yet
+    await db.createRole("analysts");`}
+  ours
   after={`SELECT name FROM pondra.users
     WHERE kind = 'role' AND name IN ('analysts', 'staff', 'temps')
     ORDER BY name`}
@@ -183,9 +200,13 @@ Removes a role. Its grants go with it, and so does its place in any user's roles
 **When to use it:** a group of users no longer exists.
 
 <Ways
-  ours
   sql={`-- The temporary staff role goes, with its grants
     DROP ROLE temps;`}
+  python={`# The temporary staff role goes, with its grants
+    db.drop_role("temps")`}
+  javascript={`// The temporary staff role goes, with its grants
+    await db.dropRole("temps");`}
+  ours
   after={`SELECT name FROM pondra.users
     WHERE kind = 'role' AND name IN ('analysts', 'staff', 'temps')
     ORDER BY name`}
@@ -342,9 +363,16 @@ memory the statements may use together.
 **When to use it:** an analyst's query should never fill the node's memory.
 
 <Ways
-  ours
   sql={`-- A row limit and a time limit for staff
     ALTER ROLE staff MAX_ROWS 1000 STATEMENT_TIMEOUT '5 minutes';`}
+  python={`# A row limit and a time limit for staff
+    db.alter_role("staff", max_rows=1000, statement_timeout="5 minutes")`}
+  javascript={`// A row limit and a time limit for staff
+    await db.alterRole("staff", {
+      maxRows: 1000,
+      statementTimeout: "5 minutes",
+    });`}
+  ours
   after={`SELECT name, max_rows, statement_timeout
     FROM pondra.users
     WHERE name = 'staff'`}
@@ -373,9 +401,13 @@ Keeps a user or a role from writing. The role can still be granted reads.
 **When to use it:** a report tool signs in with a role that must never change a row.
 
 <Ways
-  ours
   sql={`-- A role for reports, that may read but never write
     CREATE ROLE readers READ ONLY;`}
+  python={`# A role for reports, that may read but never write
+    db.create_role("readers", read_only=True)`}
+  javascript={`// A role for reports, that may read but never write
+    await db.createRole("readers", { readOnly: true });`}
+  ours
   after={`SELECT name, read_only FROM pondra.users
     WHERE kind = 'role' AND name IN ('readers', 'staff', 'temps')
     ORDER BY name`}
@@ -400,9 +432,13 @@ rule off.
 **When to use it:** a script or an agent should write, but its changes should be checked before they reach the tables.
 
 <Ways
-  ours
   sql={`-- Staff's writes go to a branch of their own, kept one day unused
     ALTER ROLE staff WRITES TO BRANCH EXPIRING '1 day';`}
+  python={`# Staff's writes go to a branch of their own, kept one day unused
+    db.alter_role("staff", writes_to_branch="1 day")`}
+  javascript={`// Staff's writes go to a branch of their own, kept one day unused
+    await db.alterRole("staff", { writesToBranch: "1 day" });`}
+  ours
   after={`SELECT name, writes_to_branch, branch_expiring
     FROM pondra.users
     WHERE name = 'staff'`}
@@ -428,9 +464,13 @@ gives all four. `TO ROLE name` names the role the same way as `TO name`, as Snow
 **When to use it:** a role loads rows into a table, and only reads the rest.
 
 <Ways
-  ours
   sql={`-- Staff may add orders, as well as read them
     GRANT INSERT ON TABLE orders TO staff;`}
+  python={`# Staff may add orders, as well as read them
+    db.grant("insert", on="orders", to="staff")`}
+  javascript={`// Staff may add orders, as well as read them
+    await db.grant("insert", { on: "orders", to: "staff" });`}
+  ours
   after={`SELECT grantee, privilege, on_name
     FROM pondra.grants
     WHERE grantee = 'staff'
@@ -455,9 +495,17 @@ refused.
 **When to use it:** a role may see a customer's region, but not the amount.
 
 <Ways
-  ours
   sql={`-- Staff may read the region, and nothing else of the orders
     GRANT SELECT (region) ON orders TO staff;`}
+  python={`# Staff may read the region, and nothing else of the orders
+    db.grant("select", on="orders", to="staff", columns=["region"])`}
+  javascript={`// Staff may read the region, and nothing else of the orders
+    await db.grant("select", {
+      on: "orders",
+      to: "staff",
+      columns: ["region"],
+    });`}
+  ours
   after={`SELECT grantee, privilege, on_name, columns
     FROM pondra.grants
     WHERE grantee = 'staff'`}
@@ -479,9 +527,17 @@ literals, `current_user`, and `current_roles()`, the roles the reader holds.
 **When to use it:** a regional team reads its own region's orders, and no other.
 
 <Ways
-  ours
   sql={`-- Staff read the European orders only
     GRANT SELECT ON orders TO staff WHERE region = 'eu';`}
+  python={`# Staff read the European orders only
+    db.grant("select", on="orders", to="staff", where="region = 'eu'")`}
+  javascript={`// Staff read the European orders only
+    await db.grant("select", {
+      on: "orders",
+      to: "staff",
+      where: "region = 'eu'",
+    });`}
+  ours
   after={`SELECT grantee, privilege, on_name, rows
     FROM pondra.grants
     WHERE grantee = 'staff'`}
@@ -506,9 +562,16 @@ Gives a right on every table of a schema, both the ones there now and the ones m
 **When to use it:** a team reads everything in its schema, and new tables should be covered too.
 
 <Ways
-  ours
   sql={`-- Reporters read every table in the sales schema, including later ones
     GRANT SELECT ON ALL TABLES IN SCHEMA sales TO reporters;`}
+  python={`# Reporters read every table in the sales schema, including later ones
+    db.grant("select", on="all tables in schema sales", to="reporters")`}
+  javascript={`// Reporters read every table in the sales schema, including later ones
+    await db.grant("select", {
+      on: "all tables in schema sales",
+      to: "reporters",
+    });`}
+  ours
   after={`SELECT grantee, privilege, on_kind, on_name
     FROM pondra.grants
     WHERE grantee = 'reporters'
@@ -531,9 +594,13 @@ this grant. Its values are never shown.
 **When to use it:** a team reads files from one bucket, with a key it does not hold.
 
 <Ways
-  ours
   sql={`-- Staff may read the warehouse bucket with its key
     GRANT USAGE ON SECRET warehouse TO staff;`}
+  python={`# Staff may read the warehouse bucket with its key
+    db.grant("usage", on="secret warehouse", to="staff")`}
+  javascript={`// Staff may read the warehouse bucket with its key
+    await db.grant("usage", { on: "secret warehouse", to: "staff" });`}
+  ours
   after={`SELECT grantee, privilege, on_kind, on_name
     FROM pondra.grants
     WHERE grantee = 'staff'`}
@@ -557,9 +624,13 @@ lets a user apply a project to a database, without being an admin. `GRANT APPROV
 **When to use it:** a developer makes a branch of the sales schema to try a change in.
 
 <Ways
-  ours
   sql={`-- Staff may make branches of the sales schema
     GRANT CLONE ON SCHEMA sales TO staff;`}
+  python={`# Staff may make branches of the sales schema
+    db.grant("clone", on="schema sales", to="staff")`}
+  javascript={`// Staff may make branches of the sales schema
+    await db.grant("clone", { on: "schema sales", to: "staff" });`}
+  ours
   after={`SELECT grantee, privilege, on_kind, on_name
     FROM pondra.grants
     WHERE grantee = 'staff'
@@ -581,9 +652,13 @@ Gives every member of a role the rights the role holds. `TO public` gives the ro
 **When to use it:** every user should get a set of rights, and no one should have to be added by hand.
 
 <Ways
-  ours
   sql={`-- Every user is a member of staff
     GRANT staff TO public;`}
+  python={`# Every user is a member of staff
+    db.grant_role("staff", to="public")`}
+  javascript={`// Every user is a member of staff
+    await db.grantRole("staff", { to: "public" });`}
+  ours
   after={`SELECT name, member_of FROM pondra.users
     WHERE name = 'public'`}
 />
@@ -608,9 +683,13 @@ Removes a grant from a role. The rights the role keeps stay.
 **When to use it:** a role no longer needs to read a table.
 
 <Ways
-  ours
   sql={`-- Temps no longer read the orders
     REVOKE SELECT ON orders FROM temps;`}
+  python={`# Temps no longer read the orders
+    db.revoke("select", on="orders", from_="temps")`}
+  javascript={`// Temps no longer read the orders
+    await db.revoke("select", { on: "orders", from: "temps" });`}
+  ours
   after={`SELECT grantee, privilege, on_kind, on_name
     FROM pondra.grants
     ORDER BY grantee`}
