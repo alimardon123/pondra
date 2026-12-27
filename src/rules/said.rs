@@ -306,7 +306,8 @@ pub(crate) fn width_refused(names: usize, given: usize) -> datafusion::error::Da
 
 /// Column `i` of the `n` that query `q` gives, as a query of it alone. A plain SELECT gives its `i`th item, so that a query of
 /// the row being changed (`WHERE u.id = t.id`) stays one; any other is read whole, and its `i`th column picked. Cut to some
-/// rows (LIMIT), it is put in the order of all its columns last, so that every column is of the same row. Its column is named
+/// rows (LIMIT), it is put in the order of all its columns last, so that every column is of the same row. An item beside a
+/// total, `(SELECT max(v), 'k' FROM u)`, stays one of the one row that the total makes of them all. Its column is named
 /// `ONE_OF`, by which its plan refuses a value drawn anew for each (`change::draws_apart`).
 fn column(q: &ast::Query, i: usize, n: usize) -> Result<ast::Query> {
     let mut q = q.clone();
@@ -325,7 +326,12 @@ fn column(q: &ast::Query, i: usize, n: usize) -> Result<ast::Query> {
         let grouped = matches!(&s.group_by, ast::GroupByExpr::Expressions(g, m) if m.is_empty() && !g.iter().any(place));
         if let (Some(items), true) = (items, grouped && s.distinct.is_none() && s.top.is_none() && s.exclude.is_none()) {
             ensure!(items.len() == n, width_refused(n, items.len()));
-            s.projection = vec![ast::SelectItem::ExprWithAlias { expr: items[i].clone(), alias: ast::Ident::new(ONE_OF) }];
+            let total = |e: &Expr| crate::meant::holds(e, &|f| f.over.is_none() && crate::engine::own_aggregate(&object(&f.name)));
+            let expr = match items.iter().any(total) && !total(&items[i]) {
+                true => crate::parsed::expression(&format!("CASE WHEN count(*) >= 0 THEN {} END", print(&items[i])))?, // (true of no rows too)
+                false => items[i].clone(),
+            };
+            s.projection = vec![ast::SelectItem::ExprWithAlias { expr, alias: ast::Ident::new(ONE_OF) }];
             if cut {
                 let last = items.into_iter().filter(|e| !place(e)).map(|expr| ast::OrderByExpr { expr, options: ast::OrderByOptions::default(), with_fill: None });
                 let first = q.order_by.take().map(|o| o.kind);
@@ -425,7 +431,9 @@ mod tests {
             ("UPDATE t SET x = 9, (v, w) = (1, 2) WHERE id = 5", "UPDATE t SET x = 9, v = 1, w = 2 WHERE id = 5"),
             ("UPDATE t SET (v, w) = ROW(1, w + 1)", "UPDATE t SET v = 1, w = w + 1"),
             ("UPDATE t SET (v) = (1)", "UPDATE t SET v = 1"),
-            ("UPDATE t SET (v, w) = (SELECT u.v, max(u.w) FROM u WHERE u.id = t.id)", "UPDATE t SET v = (SELECT u.v AS __one_of FROM u WHERE u.id = t.id), w = (SELECT max(u.w) AS __one_of FROM u WHERE u.id = t.id)"),
+            ("UPDATE t SET (v, w) = (SELECT u.v, max(u.w) FROM u WHERE u.id = t.id)", "UPDATE t SET v = (SELECT CASE WHEN count(*) >= 0 THEN u.v END AS __one_of FROM u WHERE u.id = t.id), w = (SELECT max(u.w) AS __one_of FROM u WHERE u.id = t.id)"),
+            ("UPDATE t SET (v, w) = (SELECT u.v, max(u.w) FROM u GROUP BY u.v)", "UPDATE t SET v = (SELECT CASE WHEN count(*) >= 0 THEN u.v END AS __one_of FROM u GROUP BY u.v), w = (SELECT max(u.w) AS __one_of FROM u GROUP BY u.v)"),
+            ("UPDATE t SET (v, w) = (SELECT (SELECT max(w) FROM u), 'k')", "UPDATE t SET v = (SELECT (SELECT max(w) FROM u) AS __one_of), w = (SELECT 'k' AS __one_of)"),
             ("UPDATE t SET (v, w) = (SELECT * FROM u)", "UPDATE t SET v = (SELECT c0 AS __one_of FROM (SELECT * FROM u) AS __pondra_row (c0, c1)), w = (SELECT c1 AS __one_of FROM (SELECT * FROM u) AS __pondra_row (c0, c1))"),
             (
                 "UPDATE t SET (v, w) = (SELECT u.a, u.b FROM u WHERE u.id = t.id ORDER BY u.z DESC LIMIT 1)",
