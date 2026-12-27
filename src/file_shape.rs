@@ -79,7 +79,7 @@ pub async fn read_at(store: &Arc<dyn ObjectStore>, at: &Path, places: &[Range<u6
     }
     match store.get_ranges(at, places).await {
         Ok(read) => Ok(places.iter().cloned().zip(read).collect()),
-        Err(datafusion::object_store::Error::NotSupported { .. }) => Ok(vec![]),
+        Err(e) if crate::store_says::sends_whole(&e.to_string()) => Ok(vec![]),
         Err(e) => Err(e),
     }
 }
