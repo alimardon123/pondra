@@ -471,7 +471,7 @@ pub(crate) async fn acts(lake: &Lake, stmt: &Stmt) -> Result<bool> {
     let deletes = matches!(stmt, Stmt::Delete(..)) || matches!(stmt, Stmt::Merge(m) if m.upsert().is_none());
     // (an UPDATE of columns no key can name asks no child's entry)
     let logical = p.logical_ref();
-    let nameable = logical.key.iter().chain(logical.constraints.iter().filter(|c| c.is_checked_unique()).flat_map(|c| &c.columns)).cloned().collect::<Vec<_>>();
+    let nameable = logical.key.iter().chain(logical.constraints.iter().filter(|c| c.is_plain_unique()).flat_map(|c| &c.columns)).cloned().collect::<Vec<_>>();
     if !deletes && !crate::txn::sets_one(stmt, &nameable) {
         return Ok(false);
     }
@@ -963,7 +963,7 @@ pub(crate) fn enforces(stmt: &Stmt) -> bool {
 
 /// `enforces`, of a CREATE TABLE's own words (one whose constraints don't read is left to its own refusal, later).
 pub(crate) fn enforced_in(c: &datafusion::sql::sqlparser::ast::CreateTable) -> bool {
-    let read = crate::rules::create::carried(c).and_then(|(_, links)| crate::rules::create::constraints_of(c, &crate::text::object(&c.name), &links));
+    let read = crate::rules::create::carried(c).and_then(|what| crate::rules::create::constraints_of(c, &crate::text::object(&c.name), &what.links));
     read.is_ok_and(|all| all.iter().any(|k| k.is_held_link()))
 }
 
@@ -1070,7 +1070,7 @@ pub(crate) async fn left_by(lake: &Lake, name: &str, m: &TableMeta, then: &Table
     }
     let l = then.logical_ref();
     let same = |a: &[String], keys: &[String]| a.len() == keys.len() && a.iter().all(|c| keys.contains(c));
-    let kept = |keys: &[String]| same(&l.key, keys) || l.constraints.iter().any(|c| c.is_checked_unique() && same(&c.columns, keys));
+    let kept = |keys: &[String]| same(&l.key, keys) || l.constraints.iter().any(|c| c.is_plain_unique() && same(&c.columns, keys));
     for k in children(lake, name, &Arc::new(m.clone())).await? {
         if !kept(&k.link.keys) {
             left.entry(k.child).or_default().push(k.link.rule.name.clone());

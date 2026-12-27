@@ -23096,9 +23096,9 @@ def round7():
     checks["N2: an UPDATE of a materialized view's table, and an UPDATE or DELETE of a merge table: refused by name (0A000), in a transaction and outside one"] = \
         all(v == ["0A000", "0A000"] for v in refused.values())
 
-    # N7: two transactions insert id 5 into an append table with ON CONFLICT (id) DO NOTHING. The second waits for the
+    # N7: two transactions insert id 5 into a table with a UNIQUE (id) and no key, ON CONFLICT (id) DO NOTHING. The second waits for the
     # first's lock (its conflict target), and after the first COMMITs it reads that row and does nothing: one row.
-    q("CREATE TABLE onc (id BIGINT, v VARCHAR)")
+    q("CREATE TABLE onc (id BIGINT UNIQUE, v VARCHAR)")
     t1, t2 = "round7-n7-first", "round7-n7-second"
     http(A.port, "BEGIN", t1)
     first = http(A.port, "INSERT INTO onc (id, v) VALUES (5, 'a') ON CONFLICT (id) DO NOTHING", t1)
@@ -23113,7 +23113,7 @@ def round7():
     committed2 = http(A.port, "COMMIT", t2)
     onc_rows = q("SELECT count(*) AS n FROM onc WHERE id = 5")[0]["n"]
     info["n7"] = {"first": first[:2], "second_waited": waited, "second": second.get("r", ("none",))[:2], "commit1": committed1[:2], "commit2": committed2[:2], "rows": onc_rows}
-    checks["N7: two transactions insert id 5 into an append table with ON CONFLICT (id) DO NOTHING: the second waits for the first's lock, and one row is there after both COMMIT"] = \
+    checks["N7: two transactions insert id 5 into a table with a UNIQUE (id) and no key, ON CONFLICT (id) DO NOTHING: the second waits for the first's lock, and one row is there after both COMMIT"] = \
         first[0] == 200 and waited and second.get("r", (0,))[0] == 200 and committed1[0] == 200 and committed2[0] == 200 and onc_rows == 1
 
     # N3: a locking read in REPEATABLE READ keeps the snapshot BEGIN saw: a row another transaction changed after it is still
@@ -25023,12 +25023,12 @@ def constraints():
     q('CREATE UNIQUE INDEX "User_email_key" ON "User"("email")')
     q('CREATE UNIQUE INDEX IF NOT EXISTS "User_email_key" ON "User"("email")')
     q('INSERT INTO "User" VALUES (1, \'p@x\')')
-    by_index = [err('INSERT INTO "User" VALUES (2, \'p@x\')'), err('CREATE UNIQUE INDEX ON "User" (lower(email))'), err('CREATE UNIQUE INDEX ON "User" (id) WHERE id > 0')]
-    q('DROP INDEX "User_email_key"')
+    by_index = [err('INSERT INTO "User" VALUES (2, \'p@x\')'), q('CREATE UNIQUE INDEX ON "User" (lower(email))'), q('CREATE UNIQUE INDEX ON "User" (id) WHERE id > 0'), err('INSERT INTO "User" VALUES (2, \'P@X\')'), err('INSERT INTO "User" VALUES (1, \'other\')')]
+    q('DROP INDEX "User_email_key", "User_lower_idx", "User_id_idx"')
     q('INSERT INTO "User" VALUES (2, \'p@x\')')
     info["index"] = by_index
-    checks["CREATE UNIQUE INDEX [IF NOT EXISTS] on columns is a UNIQUE (23505), DROP INDEX drops it; on an expression or with WHERE refused"] = \
-        by_index[0][1] == "23505" and "User_email_key" in by_index[0][2] and by_index[1][0] == by_index[2][0] == 400 and \
+    checks["CREATE UNIQUE INDEX [IF NOT EXISTS] on columns, on an expression and with WHERE is a UNIQUE (23505); DROP INDEX drops each"] = \
+        all(r[1] == "23505" and name in r[2] for r, name in zip(by_index[:1] + by_index[3:], ("User_email_key", "User_lower_idx", "User_id_idx"))) and \
         q('SELECT count(*) AS n FROM "User"')[0]["n"] == 2
     q("ALTER TABLE users RENAME COLUMN email TO mail")
     renamed = err("INSERT INTO users VALUES (600, 'a@x', 'renamed')")
@@ -30499,7 +30499,7 @@ def registry():
     indexes = lambda: [r["name"] for r in q("SELECT name FROM pondra.objects WHERE kind = 'index' ORDER BY name")]
     renamed = indexes()
     refused_ix = [http(s) for s in ("CREATE INDEX v_idx ON eu_orders (id)", "CREATE INDEX ON visits (nothing)", "CREATE INDEX ON visits USING hnsw (path)",
-                                    "CREATE UNIQUE INDEX ON visits (lower(path))", "CREATE TABLE visits_path (x INT)", "CREATE INDEX visits ON totals (region)")]
+                                    "CREATE UNIQUE INDEX ON visits ((path || now()::text))", "CREATE TABLE visits_path (x INT)", "CREATE INDEX visits ON totals (region)")]
     q("ALTER TABLE visits DROP COLUMN path")
     after_column = indexes()
     q("CREATE INDEX ON totals (region)")

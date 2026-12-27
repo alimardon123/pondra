@@ -386,8 +386,9 @@ pub async fn key_facts_in(lake: &Lake, local: &str) -> Result<Option<Vec<crate::
     if let Some(meta) = lake.cat.meta(&table_key(local)).await? {
         let meta = meta.logical_ref();
         let mut facts = meta.constraints.clone();
+        facts.retain(|c| c.over.is_none()); // (a UNIQUE over expressions says nothing of the columns)
         if !meta.key.is_empty() && !facts.iter().any(|c| c.kind == Kind::PrimaryKey && c.columns == meta.key) {
-            facts.insert(0, crate::table_record::Constraint { name: meta.key_called(local), kind: Kind::PrimaryKey, columns: meta.key.clone(), references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Default::default() });
+            facts.insert(0, crate::table_record::Constraint { name: meta.key_called(local), kind: Kind::PrimaryKey, columns: meta.key.clone(), references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Default::default(), over: None });
         }
         return Ok(Some(facts));
     }
@@ -415,7 +416,7 @@ mod tests {
     }
 
     fn key_fact(name: &str, kind: Kind, columns: &[&str]) -> Constraint {
-        Constraint { name: name.into(), kind, columns: columns.iter().map(|c| c.to_string()).collect(), references: None, enforced: false, on: None, full: false, index: false, id: String::new(), held: Default::default() }
+        Constraint { name: name.into(), kind, columns: columns.iter().map(|c| c.to_string()).collect(), references: None, enforced: false, on: None, full: false, index: false, id: String::new(), held: Default::default(), over: None }
     }
 
     #[test]

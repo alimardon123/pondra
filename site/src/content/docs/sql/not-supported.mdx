@@ -26,7 +26,8 @@ something else still depends on the object.
 | `UNIQUE NULLS NOT DISTINCT` | `0A000` | Write `UNIQUE`: such a column holds any number of NULLs. |
 | `DEFERRABLE` on a `UNIQUE`, a `PRIMARY KEY` or a key said `NOT ENFORCED` | `0A000` | Leave it out. Only a `FOREIGN KEY` that is enforced can wait for `COMMIT`. |
 | `ON DELETE SET NULL (a)`, a list of columns after a key's action | `0A000` | Leave the list out: the action sets every column of the key. |
-| `CREATE UNIQUE INDEX` on an expression, or with `WHERE` or `INCLUDE` | `42601` | Make it on plain columns. |
+| `CREATE UNIQUE INDEX … INCLUDE (…)` | `42601` | Leave `INCLUDE` out. |
+| `CREATE UNIQUE INDEX` on a `JSONB` value worked out, `(data -> 'id')` | `0A000` | Take its text: `(data ->> 'id')`. |
 | `CREATE INDEX … USING hnsw`, `ivfflat` or `bm25` | `0A000` | Search without an index: [vector and text functions](/pondra/sql/functions/) read the table itself. |
 | `CREATE TEMPORARY SEQUENCE` | `0A000` | Use `CREATE SEQUENCE`: a sequence belongs to the lake. |
 | `CREATE SEQUENCE … OWNED BY t.c` | `42601` | Use an [identity column](/pondra/sql/create-table/#identity-columns), which owns its sequence. |

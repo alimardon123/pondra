@@ -317,7 +317,12 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             let mut own = TableMeta::made(crate::store::Made { columns: columns.clone(), enums: enums.clone(), sql_types: sql_types.clone(), ..Default::default() });
             (own.key, own.constraints, own.ttl, own.merge) = (key.clone(), constraints.clone(), ttl.clone(), merge.clone());
             for c in constraints.iter_mut() {
+                if c.name.is_empty() {
+                    crate::constraints::unique_named(lake, owner, &own, c, false, &Default::default()).await?; // (one of a table it is LIKE: `Carried::unique`)
+                    own.constraints.push(c.clone());
+                }
                 crate::constraints::link_to(lake, owner, &own, c).await.map_err(definition)?;
+                crate::over::planned(&own, c).map_err(definition)?; // (a table made again with a column of another type)
                 c.held.unproven = false; // (a new table's rows all meet it: nothing is NOT VALID in a CREATE)
                 // (a transaction's table names itself by its hidden name, so its link follows each name it is given: `ddl::follow`)
                 if let Some((parent, _)) = c.references.as_mut().filter(|(p, _)| p == owner && c.on.is_some() && crate::sys::staged_in_txn(name, made_by.as_deref())) {
@@ -327,6 +332,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
             if constraints.iter().any(|c| c.on.is_some()) {
                 crate::constraints::links_format(lake, constraints.iter().any(|c| c.is_held_link())).await?; // (an older node would write past them)
             }
+            crate::over::format(lake, &constraints).await?;
             // (a renamed table may still have this name's folder; a staged table's folder is its table's name, unless taken)
             // (a staged table replacing a live one takes that table's folder: its new files go beside the old one's (uuid
             // names), so the published copies stay where other engines read them)
@@ -1008,7 +1014,7 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Ok(Some(Listed::Text(rest, expect, links))) => {
             return Some(match parse(&rest) {
                 Some(Stmt::Create(mut c)) => {
-                    crate::rules::create::carry(&mut c, &expect, &links);
+                    crate::rules::create::carry(&mut c, &crate::rules::create::Carried { expect, links, ..Default::default() });
                     Stmt::Create(c)
                 }
                 // (ALTER TABLE … ADD … FOREIGN KEY … ON VIOLATION …: the one constraint the change adds, told what it does)
@@ -1552,8 +1558,7 @@ pub(crate) async fn liked(c: &ast::CreateTable, from: &Lake, scope: &crate::righ
     }
     ensure!(c.query.is_none(), crate::codes::coded("42601", format!("CREATE TABLE {} (LIKE …) AS …: a query gives a table its columns, or LIKE does, not both", c.name)));
     let mut out = ast::CreateTable { columns: vec![], like: None, ..c.clone() };
-    let (mut expect, links) = carried(c)?;
-    let own = expect.len();
+    let mut what = carried(c)?;
     let listed = c.columns.iter().map(|col| Ok((like(col)?, Some(col)))).collect::<Result<Vec<_>>>()?;
     for (table, col) in whole.map(|l| (Some((l.clone(), Taken::default())), None)).into_iter().chain(listed) {
         let (Some((table, taken)), _) = (table, col) else {
@@ -1561,19 +1566,18 @@ pub(crate) async fn liked(c: &ast::CreateTable, from: &Lake, scope: &crate::righ
             continue;
         };
         let (of, serials) = definition_of(from, &table, taken, scope).await?;
+        let mut its = carried(&of)?;
         if taken.constraints {
-            expect.append(&mut carried(&of)?.0);
+            what.expect.append(&mut its.expect);
+        }
+        if taken.indexes {
+            what.unique.append(&mut its.unique);
         }
         let (columns, constraints) = like_that(of, taken, &|c| crate::parsed::expression(&crate::table_record::identity_default(serials.get(c)?)).ok());
         out.columns.extend(columns);
         out.constraints.extend(constraints);
     }
-    if expect.len() > own {
-        if let ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o) = &mut out.table_options {
-            o.retain(|o| !matches!(o, ast::SqlOption::KeyValue { key, .. } if key.value == crate::rules::create::CARRIED));
-        }
-        carry(&mut out, &expect, &links);
-    }
+    carry(&mut out, &what);
     Ok(Some(out))
 }
 
@@ -1597,6 +1601,10 @@ async fn definition_of(from: &Lake, table: &ast::ObjectName, taken: crate::rules
                 return Err(crate::codes::coded("0A000", format!("LIKE {name} INCLUDING INDEXES: {name} adds up the rows of a key as they come; use SHOW CREATE TABLE {name}, or EXCLUDING INDEXES")));
             }
             let mut c = read(&crate::objects::table_sql("t", &m))?;
+            // (a UNIQUE over expressions, or for some rows, has no words in a CREATE TABLE: carried)
+            let mut what = crate::rules::create::carried(&c)?;
+            what.unique = m.logical_ref().constraints.iter().filter(|k| k.over.is_some()).map(|k| crate::constraints::Constraint { name: String::new(), id: String::new(), ..k.clone() }).collect();
+            crate::rules::create::carry(&mut c, &what);
             let live = || m.list().columns.iter().filter(|c| !c.dropped);
             if other.is_none() {
                 return Ok((c, live().filter_map(|c| Some((c.name.clone(), c.identity.as_ref().filter(|i| i.serial)?.sequence.clone()))).collect()));
@@ -4477,7 +4485,7 @@ async fn started_again(app: &crate::app::App, out: &Value, counters: Vec<String>
 
 /// `stmt` with each time it keeps for others to read as the instant this session reads it at, as Postgres keeps a constant: one
 /// an ALTER … SET DEFAULT writes for a TIMESTAMPTZ column (as a CREATE TABLE's, `create_spec`), and those in a view's query, a
-/// CHECK, a grant's filter and a partial index's condition (`zones::Constants`). What keeps them, the leader or this transaction, isn't told the session's
+/// CHECK, a grant's filter, a partial index's condition and a UNIQUE's expressions (`zones::Constants`). What keeps them, the leader or this transaction, isn't told the session's
 /// zone, and who reads them is in another. (A routine's and a task's text is a program, read in the zone of whoever runs it.)
 async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal) -> Result<Stmt> {
     use crate::constraints::Change as Rule;
@@ -4498,7 +4506,17 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
     }
     let Stmt::Ddl(ds) = &mut stmt else { return Ok(stmt) };
     for d in ds {
-        let Some(zone) = crate::set::clock() else { break };
+        let zone = crate::set::clock();
+        if let Ddl::Constraint { table, change: Rule::Add(c, _) } = innermost(d) {
+            if c.over.is_none() {
+                continue;
+            }
+            let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue };
+            let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { continue };
+            unique_told(lake, &meta, c).await?;
+            continue;
+        }
+        let Some(zone) = zone else { break };
         match innermost(d) {
             Ddl::AlterColumn { table, column, change: Change::Default(Some(text)) } => {
                 let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue }; // (the ALTER says why)
@@ -4513,8 +4531,7 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
             | Ddl::Users(Right::Grant { on: On::Table(table), rows: Some(check), .. } | Right::Revoke { on: On::Table(table), rows: Some(check), .. }) => {
                 let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue };
                 let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { continue };
-                let columns = crate::answer::schema_of(meta.star().iter().map(|(c, t)| (c.as_str(), t.as_str())))?;
-                let columns = datafusion::common::DFSchema::try_from(columns.as_ref().clone())?;
+                let columns = columns_as_read(&meta)?;
                 if let Some(told) = Box::pin(condition_told(lake, &columns, check, &zone)).await {
                     *check = told;
                 }
@@ -4525,6 +4542,57 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
         }
     }
     Ok(stmt)
+}
+
+/// `c`, a UNIQUE over expressions of `meta`'s rows, with its times as the instants this session reads.
+async fn unique_told(lake: &Lake, meta: &TableMeta, c: &mut crate::table_record::Constraint) -> Result<()> {
+    let columns = columns_as_read(meta)?;
+    // (each in UTC's session too, under a name of its clock's that a plan reads as any other zone: a query of the table in another
+    // session says the same value, `zones::same_anywhere`)
+    let zone = crate::set::clock();
+    let zone = zone.as_deref().unwrap_or("Africa/Abidjan");
+    let mut told = BTreeMap::new();
+    for text in crate::over::texts(c) {
+        if let Some(t) = Box::pin(condition_told(lake, &columns, &text, zone)).await {
+            told.insert(text, t);
+        }
+    }
+    crate::over::said_by(c, &|text| told.get(text).cloned().unwrap_or_else(|| text.to_string()));
+    Ok(())
+}
+
+/// `stmt`, an upsert whose conflict is over expressions or some rows (`over::as_index`), with it said as its table's UNIQUE says it. None: any
+/// other statement. (Asked of a statement wherever it is parsed to be run: its text says what its client wrote.)
+pub(crate) fn target_told<'a>(lake: &'a Lake, stmt: &'a mut Stmt, scope: &'a crate::rights::Scope) -> Option<futures::future::BoxFuture<'a, Result<()>>> {
+    let Stmt::Merge(m) = stmt else { return None };
+    let table = m.target.clone();
+    let on = m.conflict_target()?;
+    let index = crate::over::as_index(on, &table)?;
+    Some(Box::pin(index_told(lake, on, table, index, scope)))
+}
+
+/// `on`, the target that asks for `index` of `table`: read by the passes that read a CREATE UNIQUE INDEX, its times this session's, and found
+/// by what it means (`over::meant`).
+async fn index_told(lake: &Lake, on: &mut Vec<String>, table: String, index: String, scope: &crate::rights::Scope) -> Result<()> {
+    let (other, name) = crate::ddl::resolve(lake, &table).await?;
+    let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { return Ok(()) }; // (none: its run says)
+    if crate::over::matched(on, &meta.logical_ref(), &table).is_ok() {
+        return Ok(());
+    }
+    let index = crate::front::expand(&crate::host::Asking::of(lake, scope), &crate::grouping::text(&index), &std::collections::HashMap::new()).await?;
+    if let Some(Stmt::Ddl(mut ds)) = parse(&index) {
+        if let Some(crate::ddl::Ddl::Constraint { change: crate::constraints::Change::Add(c, _), .. }) = ds.first_mut() {
+            unique_told(lake, &meta, c).await?;
+            *on = crate::over::meant(&meta.logical_ref(), c)?;
+        }
+    }
+    Ok(())
+}
+
+/// The columns of a table's entry as a condition over its rows reads them.
+fn columns_as_read(meta: &TableMeta) -> Result<datafusion::common::DFSchema> {
+    let columns = crate::answer::schema_of(meta.star().iter().map(|(c, t)| (c.as_str(), t.as_str())))?;
+    Ok(datafusion::common::DFSchema::try_from(columns.as_ref().clone())?)
 }
 
 /// `condition` (a CHECK's, a grant's filter) over a table's `columns`, its times as the instants a session in `zone` reads
@@ -4644,7 +4712,10 @@ async fn schema_there(lake: &Lake, name: &str) -> Result<bool> {
 async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let Some(stmt) = in_schemas_there(app, stmt).await? else { return Ok(j!({"exists": false})) };
     identity(&app.lake, &stmt).await?; // (every SQL write's identity, before the DDL and transaction splits: autocommit and transactions both meet it)
-    let stmt = constants_told(&app.lake, stmt, by).await?;
+    let mut stmt = constants_told(&app.lake, stmt, by).await?;
+    if let Some(told) = target_told(&app.lake, &mut stmt, &by.scope) {
+        told.await?;
+    }
     let stmt = entry_alone(app, stmt, job.as_deref()).await?; // (an ALTER of a type the entry carries alone is a DDL, kept by a transaction as one)
     let stmt = key_dropped(app, stmt, job.as_deref()).await?;
     // DDL in an open transaction runs at once, as a commit of its own (ADR-067 §7); the notice follows its success. A
@@ -5096,10 +5167,16 @@ async fn by_leader_body(app: &crate::app::App, stmt: Stmt, sql: String, job: Str
     let waits = !crate::txn::open() && crate::txn::leader_needed(app).is_ok();
     match WAITS.scope(waits, at_its_leader(app, stmt, &sql, &job, files, by)).await {
         Err(e) if waits && crate::codes::of(&e) == "55P03" => {
-            let again = || parse(&sql).context("not a write");
-            match Box::pin(crate::txn::narrow(crate::txn::placed(app, &again()?, Some(job.clone()), files, by))).await {
+            let again = async || {
+                let mut stmt = parse(&sql).context("not a write")?;
+                if let Some(told) = target_told(&app.lake, &mut stmt, &by.scope) {
+                    told.await?;
+                }
+                anyhow::Ok(stmt)
+            };
+            match Box::pin(crate::txn::narrow(crate::txn::placed(app, &again().await?, Some(job.clone()), files, by))).await {
                 // (or one that a transaction can't hold: its rows pass what one keeps in memory. Nothing of it was written)
-                Err(e) if e.is::<crate::locks::Wide>() || matches!(crate::codes::of(&e), "0A000" | "53200") => at_its_leader(app, again()?, &sql, &job, files, by).await,
+                Err(e) if e.is::<crate::locks::Wide>() || matches!(crate::codes::of(&e), "0A000" | "53200") => at_its_leader(app, again().await?, &sql, &job, files, by).await,
                 out => out,
             }
         }
@@ -6851,7 +6928,7 @@ mod tests {
         let key = table_key("t");
         let mut m = lake.cat.get::<TableMeta>(&key).await?.context("no t")?;
         let references = Some(("t".to_string(), vec!["id".to_string()]));
-        m.constraints = vec![crate::table_record::Constraint { name: "up".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["Boss".into()], references, full: false, index: false, enforced: false, on: Some(on), id: "up1".into(), held: Default::default() }];
+        m.constraints = vec![crate::table_record::Constraint { name: "up".into(), kind: crate::table_record::Kind::ForeignKey, columns: vec!["Boss".into()], references, full: false, index: false, enforced: false, on: Some(on), id: "up1".into(), held: Default::default(), over: None }];
         lake.cat.commit(vec![(key, json(&m))], &[]).await?;
         Ok(())
     }

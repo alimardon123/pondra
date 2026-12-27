@@ -1214,6 +1214,9 @@ pub fn in_zone<F: std::future::Future>(zone: Option<String>, work: F) -> impl st
 /// views alone (`temp::aside`): a view's rows, whoever's write brings them.
 pub fn of_node<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> { OF_NODE.scope((), crate::temp::aside(in_zone(None, work))) }
 
+/// `of_node`, for work that waits for nothing and reads no table.
+pub(crate) fn by_node<T>(work: impl FnOnce() -> T) -> T { OF_NODE.sync_scope((), || IN_ZONE.sync_scope(None, work)) }
+
 /// The time zone the current session's queries are planned in, where it isn't the node's own (`zone_of`). What an answer is
 /// kept under and a query's parts carry; None in no session.
 pub fn zone() -> Option<String> {

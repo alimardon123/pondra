@@ -3921,7 +3921,7 @@ mod tests {
                 meta.purges.extend((left > 0).then_some((upto + 1, 0)));
                 p.meta = std::sync::Arc::new(meta);
                 let read = crate::serve::by_column::rows(&app.lake, &p, &checks, (0, None), upto, None).await.unwrap();
-                let keys = crate::serve::by_column::keys(&app.lake, "o", &p.meta, &checks, &Default::default(), upto).await.unwrap();
+                let keys = crate::serve::by_column::keys(&app.lake, "o", &p.meta, &checks, &[], &Default::default(), upto).await.unwrap();
                 assert_eq!((read.is_some(), keys.is_some()), (came + left == 0, came + left == 0), "files of a later commit: {came} {left}");
             }
             // (inside a transaction: REPEATABLE READ is the plan's; READ COMMITTED is the point's until it alters the table)
@@ -26268,6 +26268,136 @@ mod tests {
         .await
     }
 
+    /// A UNIQUE INDEX over expressions, or for some rows, is of what its table is made of (`objects::definition`, ADR-189): a rewrite sees that one
+    /// was made beside it, and a swap refuses two tables that differ in one. (Its CREATE TABLE alone says nothing of it.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_unique_index_is_of_its_tables_definition() {
+        async {
+            let (app, marks) = lake_app().await;
+            let app = &app;
+            let ask = |sql: &'static str| async move { in_session(app, "a", sql).await.map(drop).map_err(|e| crate::codes::of(&e).to_string()) };
+            let made = |name: &'static str| async move { crate::objects::definition(name, app.lake.cat.meta(&crate::store::table_key(name)).await.unwrap().unwrap().as_ref()) };
+            ask("CREATE TABLE t (id BIGINT PRIMARY KEY, u TEXT)").await.unwrap();
+            ask("INSERT INTO t VALUES (1, 'Ann')").await.unwrap();
+            ask("CREATE TABLE s CLONE t").await.unwrap();
+            let mut was = made("t").await;
+            for (index, shown) in [("CREATE UNIQUE INDEX t_u ON t (lower(u))", "(lower(u))"), ("CREATE UNIQUE INDEX t_some ON t (u) WHERE id > 0", "(u) WHERE (id > 0)")] {
+                ask(index).await.unwrap();
+                let now = made("t").await;
+                assert!(now.starts_with(&was) && now.ends_with(shown), "{index}: {now}");
+                was = now;
+            }
+            assert_eq!(ask("ALTER TABLE t SWAP WITH s").await, Err("42809".into()));
+            assert_eq!(ask("INSERT INTO t VALUES (2, 'ANN')").await, Err("23505".into()));
+            ask("CREATE TABLE r CLONE t").await.unwrap();
+            assert_eq!(made("r").await.replace(" r ", " t "), was, "a clone has them");
+            ask("ALTER TABLE t SWAP WITH r").await.unwrap();
+            assert_eq!((ask("INSERT INTO t VALUES (2, 'ANN')").await, ask("INSERT INTO r VALUES (2, 'ANN')").await), (Err("23505".into()), Err("23505".into())));
+            // (a table LIKE it has them where it says so, one made in a transaction too)
+            for sql in ["BEGIN", "CREATE TABLE l (LIKE t INCLUDING ALL)", "INSERT INTO l VALUES (1, 'Ann')", "COMMIT", "CREATE TABLE bare (LIKE t INCLUDING ALL EXCLUDING INDEXES)", "INSERT INTO bare VALUES (1, 'Ann'), (1, 'ANN')"] {
+                ask(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+            assert_eq!(ask("INSERT INTO l VALUES (2, 'ANN')").await, Err("23505".into()));
+            assert_eq!(in_session_rows(app, "a", "SELECT string_agg(indexname, ' ' ORDER BY indexname) FROM pg_indexes WHERE tablename = 'l'").await.unwrap(), "l_lower_idx l_pkey l_u_idx");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// An upsert whose target says its UNIQUE in other words waits for the transaction that holds its row, and is worked out again as the row is
+    /// then: the statement is parsed again for that, and its target told again (`write::target_told`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upsert_by_a_target_in_other_words_waits_for_its_row() {
+        async {
+            let (app, marks) = lake_app().await;
+            let app = &app;
+            let ask = |session: &'static str, sql: &'static str| async move { in_session(app, session, sql).await.map(drop).map_err(|e| crate::codes::of(&e).to_string()) };
+            ask("a", "CREATE TABLE t (id BIGINT PRIMARY KEY, u TEXT, n BIGINT)").await.unwrap();
+            ask("a", "CREATE UNIQUE INDEX t_u ON t (lower(u)) WHERE n > 0").await.unwrap();
+            ask("a", "INSERT INTO t VALUES (1, 'Ann', 1)").await.unwrap();
+            ask("a", "BEGIN").await.unwrap();
+            ask("a", "UPDATE t SET n = n + 1 WHERE id = 1").await.unwrap();
+            let upsert = ask("b", "INSERT INTO t VALUES (2, 'ANN', 5) ON CONFLICT ((lower((u)))) WHERE (n) > 0 DO UPDATE SET n = t.n + 10");
+            let (upserted, _) = tokio::join!(upsert, async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                ask("a", "COMMIT").await.unwrap();
+            });
+            assert_eq!(upserted, Ok(()));
+            assert_eq!(in_session_rows(app, "a", "SELECT id, n FROM t").await.unwrap(), "1 12");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A UNIQUE over an expression and for some rows (ADR-189, invariant 668) holds whichever way a row comes, and lets by what it isn't
+    /// over: another row's value, a row out of its WHERE.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_unique_over_expressions_holds_whichever_way_a_row_comes() {
+        async {
+            let (app, marks) = lake_app_from(1_000_000).await;
+            let app = &app;
+            let ask = |sql: String| async move { in_session_rows(app, "a", &sql).await.unwrap_or_else(|e| format!("!{}", crate::codes::of(&e))) };
+            for key in ["id BIGINT PRIMARY KEY", "id BIGINT"] {
+                ask(format!("CREATE TABLE t ({key}, u TEXT, gone BOOLEAN)")).await;
+                ask("INSERT INTO t VALUES (1, 'Ann', false), (2, 'ANN', true), (3, NULL, false), (4, 'dee', NULL)".into()).await;
+                assert_eq!(ask("CREATE UNIQUE INDEX t_all ON t (lower(u))".into()).await, "!23505", "{key}: two rows have it");
+                ask("CREATE UNIQUE INDEX t_live ON t (lower(u)) WHERE gone IS NOT TRUE".into()).await;
+                // (each meets the same rows, alone and in a transaction after another row)
+                for (sql, refused) in [
+                    ("INSERT INTO t VALUES (5, 'aNN', false)", true),
+                    ("INSERT INTO t VALUES (5, 'aNN', true), (6, 'bob', false), (7, 'BOB', true), (8, NULL, false)", false),
+                    ("INSERT INTO t VALUES (5, 'bob', false), (6, 'BOB', false)", true),
+                    ("INSERT INTO t SELECT id + 10, upper(u), gone FROM t WHERE id = 4", true),
+                    ("INSERT INTO t SELECT id + 10, upper(u), true FROM t WHERE id = 4", false),
+                    ("UPDATE t SET gone = false WHERE id = 2", true),
+                    ("UPDATE t SET u = 'aNN' WHERE id = 1", false),
+                    ("UPDATE t SET gone = NOT gone WHERE lower(u) = 'ann'", false), // (the two change places)
+                    ("UPDATE t SET u = 'DEE' WHERE id = 1", true),
+                    ("MERGE INTO t USING (SELECT 9 AS id, 'Dee' AS u) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, u) VALUES (s.id, s.u)", true),
+                ] {
+                    for inside in [false, true] {
+                        ask("DELETE FROM t".into()).await;
+                        ask("INSERT INTO t VALUES (1, 'Ann', false), (2, 'ANN', true), (3, NULL, false), (4, 'dee', NULL)".into()).await;
+                        if inside {
+                            ask("BEGIN".into()).await;
+                            ask("INSERT INTO t VALUES (20, 'other', false)".into()).await;
+                        }
+                        let said = ask(sql.into()).await;
+                        assert!(if refused { said == "!23505" } else { !said.starts_with('!') }, "{key}: {sql}, inside {inside}: {said}");
+                        if inside {
+                            ask("ROLLBACK".into()).await;
+                        }
+                    }
+                }
+                ask("DELETE FROM t WHERE id > 4".into()).await;
+                // (rows sent to a table, and one that a DELETE before it in the same transaction makes room for)
+                let door = crate::writer::Writer::open_load(app, crate::auth::Principal::node(), "t").await.map_err(anyhow::Error::from).unwrap();
+                for (i, (body, lands)) in [(&br#"{"id": 11, "u": "ANN", "gone": false}"#[..], false), (&br#"{"id": 11, "u": "ANN", "gone": true}"#[..], true)].into_iter().enumerate() {
+                    let (row, _) = door.read_sent(&mut crate::writer::Sent::Json(bytes::Bytes::from_static(body)), false).unwrap();
+                    let shaped = door.shape(crate::rules::Rows::Named(row, crate::rules::LeftOut::None)).await.map_err(anyhow::Error::from).unwrap();
+                    let said = match queue(&door, shaped, door_at(&format!("over-{i}"), 1, None)).await {
+                        Ok(queued) => queued.ack.await.map(|_| ()).map_err(anyhow::Error::from),
+                        Err(e) => Err(e),
+                    };
+                    assert_eq!(said.is_ok(), lands, "{key}: a row sent, {said:?}");
+                }
+                for sql in ["BEGIN", "DELETE FROM t WHERE id = 1", "INSERT INTO t VALUES (12, 'ANN', false)", "COMMIT"] {
+                    ask(sql.into()).await;
+                }
+                assert_eq!(ask("SELECT id FROM t WHERE lower(u) = 'ann' AND gone IS NOT TRUE".into()).await, "12", "{key}");
+                // (a column it reads is called something else, and has another type; then it goes, and the UNIQUE with it)
+                ask("ALTER TABLE t RENAME COLUMN gone TO \"Left at\"".into()).await;
+                assert_eq!(ask("INSERT INTO t VALUES (13, 'ann', false)".into()).await, "!23505", "{key}: renamed");
+                ask("ALTER TABLE t DROP COLUMN \"Left at\"".into()).await;
+                assert!(!ask("INSERT INTO t VALUES (13, 'ann')".into()).await.starts_with('!'), "{key}: dropped");
+                assert_eq!(ask("SELECT count(*) FROM t WHERE lower(u) = 'ann'".into()).await, "4", "{key}: with nothing over it");
+                ask("DROP TABLE t".into()).await;
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// Two writers that give one new value to a UNIQUE wait for each other, as Postgres's do: the second is refused at its statement once
     /// the first commits, and goes on where that rolls back. A value a committed row has is refused at once, even one that another
     /// transaction asked for before and was refused (ADR-174, invariant 651).
@@ -26278,8 +26408,11 @@ mod tests {
             let app = &app;
             // (what a write says: "ok", or its SQLSTATE)
             let ask = |session: &'static str, sql: &'static str| async move { in_session_rows(app, session, sql).await.map_or_else(|e| crate::codes::of(&e), |_| "ok") };
-            for made in ["id BIGINT PRIMARY KEY, u TEXT, v BIGINT, UNIQUE (u)", "id BIGINT, u TEXT UNIQUE, v BIGINT", "id BIGINT PRIMARY KEY, v BIGINT, u TEXT, UNIQUE (v, u)"] {
-                in_session_rows(app, "a", &format!("CREATE TABLE t ({made})")).await.unwrap();
+            let over = "id BIGINT PRIMARY KEY, u TEXT, v BIGINT); CREATE UNIQUE INDEX ON t (lower(u)) WHERE (v IS NOT NULL"; // (ADR-189)
+            for made in ["id BIGINT PRIMARY KEY, u TEXT, v BIGINT, UNIQUE (u)", "id BIGINT, u TEXT UNIQUE, v BIGINT", "id BIGINT PRIMARY KEY, v BIGINT, u TEXT, UNIQUE (v, u)", over] {
+                for statement in format!("CREATE TABLE t ({made})").split(';') {
+                    in_session_rows(app, "a", statement).await.unwrap();
+                }
                 // (what gives the value; how it ends; the one that waits, and its answer; the rows with it then)
                 for (first, end, second, answer, then) in [
                     ("INSERT INTO t (id, u, v) VALUES (5, 'n', 0)", "COMMIT", "INSERT INTO t (id, u, v) VALUES (6, 'n', 0)", "23505", "5 0"),
@@ -28705,6 +28838,7 @@ mod tests {
                 on: Some(crate::rules::OnViolation::Keep),
                 id: String::new(),
                 held: Default::default(),
+            over: None,
             };
             run("CREATE TABLE customers (id BIGINT PRIMARY KEY)").await.unwrap();
             run("INSERT INTO customers VALUES (1), (2)").await.unwrap();
@@ -28727,7 +28861,7 @@ mod tests {
             assert_eq!(violations(&app.lake, "emp", &fk(&["boss"], "emp", &["id"], false), app.lake.visible()).await.unwrap(), Some(1), "a self-reference");
 
             // (K1: a UNIQUE's rows past each key's first, a key with a NULL passed over; a PRIMARY KEY's those and its NULL keys)
-            let unique = |columns: &[&str]| Constraint { name: "u".into(), kind: Kind::Unique, columns: columns.iter().map(|c| c.to_string()).collect(), references: None, full: false, index: false, enforced: false, on: None, id: String::new(), held: Default::default() };
+            let unique = |columns: &[&str]| Constraint { name: "u".into(), kind: Kind::Unique, columns: columns.iter().map(|c| c.to_string()).collect(), references: None, full: false, index: false, enforced: false, on: None, id: String::new(), held: Default::default(), over: None };
             let key = |columns: &[&str]| Constraint { kind: Kind::PrimaryKey, ..unique(columns) };
             let lake = &app.lake;
             let count = move |object: &'static str, c: Constraint| async move { violations(lake, object, &c, lake.visible()).await.unwrap() };
