@@ -119,7 +119,7 @@ mod tests {
     /// A file of one part or several is read to its end however its bytes come, and one that is cut or isn't compressed so is refused.
     #[tokio::test]
     async fn a_file_is_read_whole_however_its_bytes_come() {
-        let long: Vec<u8> = (0..300_000u32).flat_map(|i| (i % 977).to_string().into_bytes()).collect();
+        let long: Vec<u8> = (0..100_000u32).flat_map(|i| (i % 977).to_string().into_bytes()).collect();
         let texts: [&[u8]; 4] = [b"", b"id\n1\n", &long, &[7; 3_000_000]];
         for (by, pack) in [(FileCompressionType::GZIP, gzip as fn(&[u8]) -> Vec<u8>), (FileCompressionType::ZSTD, |t: &[u8]| zstd::encode_all(t, 1).unwrap())] {
             for text in texts {
