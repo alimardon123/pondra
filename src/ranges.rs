@@ -16,9 +16,9 @@ use pondra_base::sorts::Sorts;
 use crate::bounds::Ranged;
 use crate::manifest::Manifest;
 use crate::spmd::Part;
-use crate::store::{DataFile, Lake, TableMeta};
+use crate::store::{Col, DataFile, Lake, TableMeta};
 use anyhow::{Context, Result};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Expr;
 use datafusion::prelude::{ident, lit};
@@ -234,14 +234,22 @@ fn overlaps(s: &Span, cuts: &[ScalarValue], i: usize) -> bool {
     (after_lo && before_hi) || (i == 0 && s.nulls)
 }
 
-/// The columns of `meta` a query can be sliced by: named in its text (by SQL's names), with an
-/// order. Their stored names: files' ranges and a slice's scan know them so (ADR-022).
+/// The columns of `meta` a query can be sliced by: named in its text (by SQL's names), with an order that is their files'
+/// too (`text_in_order`). Their stored names: files' ranges and a slice's scan know them so (ADR-022).
 fn named(meta: &TableMeta, words: &HashSet<String>) -> Result<Vec<(String, DataType)>> {
     let schema = meta.read_schema()?;
-    let key = |t: &DataType| t.is_integer() || matches!(t, DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Decimal128(..) | DataType::Utf8);
-    let live = |c: &String| meta.col(c).is_some_and(|c| !c.dropped && words.contains(&c.name.to_lowercase()));
-    Ok(schema.fields().iter().filter(|f| live(f.name()) && key(f.data_type())).map(|f| (f.name().clone(), f.data_type().clone())).collect())
+    let key = |t: &DataType, c: &Col| match t {
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Decimal128(..) => true,
+        DataType::Utf8 | DataType::Utf8View => text_in_order(c),
+        t => t.is_integer(),
+    };
+    let live = |f: &Field| meta.col(f.name()).is_some_and(|c| !c.dropped && words.contains(&c.name.to_lowercase()) && key(f.data_type(), c));
+    Ok(schema.fields().iter().filter(|f| live(f)).map(|f| (f.name().clone(), f.data_type().clone())).collect())
 }
+
+/// Does SQL order a text column as its files do, by its bytes: a text, a VARCHAR(n) and a UUID. (An enum's labels have an
+/// order of their own, and so has a jsonb: 10 is after 9 there.)
+fn text_in_order(c: &Col) -> bool { c.labels.is_none() && c.held.as_deref().is_none_or(|t| t == "uuid" || t.starts_with("varchar")) }
 
 /// How to slice a query's big tables by ranges (the biggest one first in `tables`), or None
 /// when its biggest table has no column whose files hold narrow ranges of it. Every other table
@@ -352,6 +360,18 @@ mod tests {
     fn ranged(lo: Option<&str>, hi: Option<&str>, t: DataType, files: Vec<DataFile>) -> Part {
         let range = Range { column: "k".into(), lo: lo.map(String::from), hi: hi.map(String::from), t: Some(t) };
         Part { table: "t".into(), files, range: Some(range), ..Default::default() }
+    }
+
+    /// A table is sliced by whole numbers and by texts whose files are in SQL's order, never by a jsonb or an enum.
+    #[test]
+    fn a_text_slices_a_table_where_its_bytes_are_in_order() {
+        let text = |c: &str| (c.to_string(), "Utf8".to_string());
+        let columns = vec![("n".to_string(), "Int64".to_string()), text("k"), text("u"), text("v"), text("doc"), text("mood")];
+        let sql_types = [("u", "uuid"), ("v", "varchar(9)"), ("doc", "jsonb")].map(|(c, t)| (c.to_string(), t.to_string())).into();
+        let enums = [("mood".to_string(), crate::store::Enum { of: None, labels: vec!["sad".into(), "ok".into()] })].into();
+        let meta = TableMeta::made(crate::store::Made { columns, sql_types, enums, ..Default::default() });
+        let words = ["n", "k", "u", "v", "doc", "mood"].map(String::from).into();
+        assert_eq!(named(&meta, &words).unwrap().into_iter().map(|(c, _)| c).collect::<Vec<_>>(), ["n", "k", "u", "v"]);
     }
 
     /// A range cut again covers it once: its shares meet end to end, the first `lo` and the last `hi` are the range's own,
