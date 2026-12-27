@@ -818,12 +818,6 @@ impl<'a> Trace<'a> {
                 "json_object_field" | "jsonb_object_field" | "json_array_element" | "jsonb_array_element" | "pondra_json_path" | "pondra_jsonb_subscript" => first_arg(f).and_then(|a| self.document(a, rels)),
                 "nullif" => first_arg(f).and_then(|a| self.expr(a, rels)),
                 "coalesce" => args(f).and_then(|a| same_taking_literals(a.iter().filter(|a| !null(a)).map(|a| (string(a).is_some(), self.expr(a, rels))))),
-                "pg_typeof" => {
-                    if let Some(t) = first_arg(f).and_then(|a| self.expr(a, rels)) {
-                        self.typeof_.borrow_mut().push((at(e), t));
-                    }
-                    None
-                }
                 name => json_type(name),
             },
             Expr::Case { conditions, else_result, .. } => same_taking_literals(conditions.iter().map(|w| &w.result).chain(else_result.as_deref()).filter(|e| !null(e)).map(|e| (string(e).is_some(), self.expr(e, rels)))),
@@ -866,6 +860,17 @@ impl<'a> Trace<'a> {
             Some(t @ (Ty::Json | Ty::Jsonb)) => Side::Document(t),
             Some(Ty::Uuid) => Side::Other("uuid"),
             Some(Ty::Varchar(_) | Ty::Enum(_)) | None => Side::Unknown, // (text's operator, as for a text column)
+        }
+    }
+
+    /// Notes a `pg_typeof(x)` whose `x` is a uuid, json or jsonb, by place, wherever it stands (`pg_typeof(id)::text`).
+    fn asked(&self, e: &Expr, rels: &[Rel]) {
+        let Expr::Function(f) = e else { return };
+        if object(&f.name) != "pg_typeof" {
+            return;
+        }
+        if let Some(t) = first_arg(f).and_then(|a| self.expr(a, rels)) {
+            self.typeof_.borrow_mut().push((at(e), t));
         }
     }
 
@@ -1026,7 +1031,7 @@ impl<'a> Trace<'a> {
     }
 
     /// Notes what the trace reads in `e`, where it is: the JSON makers (`maker`, which `change_makers` changes), the `||`s
-    /// (`concat`) and the comparisons (`comparison`). A query nested in `e` is traced with its own relations, which note their
+    /// (`concat`), the `pg_typeof`s (`asked`) and the comparisons (`comparison`). A query nested in `e` is traced with its own relations, which note their
     /// own: this walk leaves its expressions alone (`Walk`).
     fn walk(&self, e: &Expr, rels: &[Rel]) {
         let _ = crate::walk::visit(e, &mut Walk { trace: self, rels, depth: 0 });
@@ -1165,6 +1170,7 @@ impl ast::Visitor for Walk<'_, '_> {
         if self.depth == 0 {
             self.trace.maker(e, self.rels);
             self.trace.concat(e, self.rels);
+            self.trace.asked(e, self.rels);
             self.trace.comparison(e, self.rels);
         }
         ControlFlow::Continue(())
@@ -1698,6 +1704,10 @@ mod tests {
         let mut s = one("SELECT pg_typeof(b) FROM s.o").unwrap();
         assert!(rewritten(&k, &mut s).unwrap());
         assert_eq!(s.to_string(), "SELECT 'jsonb' AS \"pg_typeof(b)\" FROM s.o");
+        // (wherever it stands in an expression, and in a WHERE)
+        let mut s = one("SELECT pg_typeof(b)::text AS a, upper(pg_typeof(ref)) AS r FROM s.o WHERE pg_typeof(b) = 'jsonb'").unwrap();
+        assert!(rewritten(&k, &mut s).unwrap());
+        assert_eq!(s.to_string(), "SELECT 'jsonb'::TEXT AS a, upper('uuid') AS r FROM s.o WHERE 'jsonb' = 'jsonb'");
         let mut s = one(&format!("INSERT INTO t (name, id) VALUES ('{u}', '{u}'), ('x', 'nope')")).unwrap();
         assert!(rewritten(&k, &mut s).unwrap());
         assert_eq!(s.to_string(), format!("INSERT INTO t (name, id) VALUES ('{u}', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), ('x', 'nope')"));
