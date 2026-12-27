@@ -229,7 +229,7 @@ mod tests {
             "INSERT INTO t VALUES (1), (2), ('select (a)')",
             "WITH q (a) AS (SELECT 1) SELECT * FROM q AS r (b) -- (a)",
         ] {
-            assert!(!super::wanted(crate::text::shape(sql).as_str()), "{sql}");
+            assert!(!super::wanted(crate::text::shape_always(sql).as_str()), "{sql}");
         }
         for (body, want) in [("(x)::int + 1", Some("x::int + 1")), ("SELECT (x)::int", Some("SELECT x::int")), ("(x).a", None), ("(x + 1) * 2", None), ("SELECT (n + 1) FROM t", None)] {
             assert_eq!(super::body(body).map(|b| b.to_lowercase()).as_deref(), want.map(|w| if w.starts_with("SELECT") { w.to_lowercase() } else { w.to_string() }).as_deref(), "{body}");
