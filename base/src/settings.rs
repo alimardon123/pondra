@@ -432,7 +432,7 @@ pub const CORE: &[Setting] = &[
         .on(Topic::Memory, r#"the memory a node's Postgres cursors (`DECLARE … CURSOR`) share, each answer kept whole until it is closed. A `DECLARE` that would pass it is refused (53200); a cursor already held is never dropped to make room"#)
         .says_default(r#"the smaller of `1024` and a quarter of the node's memory"#),
     node("PONDRA_DATABASE_IDLE_SECS", Secs, Is("600"))
-        .on(Topic::Memory, r#"serving a [folder of lakes](/pondra/guides/server/): a database's node with no connection open and no request on its way, that nothing has used for this long, and that has nothing left to tier, stops. The next query starts it again. One with a task or view on a schedule, or a view fed by a topic, doesn't stop"#),
+        .on(Topic::Memory, r#"serving a [folder of lakes](/pondra/guides/server/): a database's node with no connection, no request on its way and nothing left to tier stops once unused for this long. The next query starts it again. One with a task or view on a schedule, or a view fed by a topic, stays up"#),
     node("PONDRA_IDLE_EXIT_SECS", Secs, Is("0"))
         .on(Topic::Memory, r#"`pondra serve --idle-exit`: the node stops, as on SIGTERM, once nobody has used it for this long and it has nothing left to tier ([a node that runs only while used](/pondra/guides/service/#a-node-that-runs-only-while-used))"#)
         .says_default(r#"off"#),
