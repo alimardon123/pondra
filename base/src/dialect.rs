@@ -487,10 +487,9 @@ fn columns_named(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Pa
         if *r.token(at) != Token::LParen {
             return None;
         }
-        match names_alone(&r, at) {
-            Ok(named) if named.is_empty() => {}
-            Ok(named) => return spliced(d, p, named),
-            Err(e) => return Some(Err(e)),
+        let named = names_alone(&r, at);
+        if !named.is_empty() {
+            return spliced(d, p, named);
         }
         at += 1;
     }
@@ -521,23 +520,26 @@ fn columns_named(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Pa
 /// The list at `open` of a `CREATE TABLE t (a, b) AS query`, where it is of names alone: they are those of the query's columns, as
 /// a WITH's list says them, `CREATE TABLE t AS WITH __named (a, b) AS (query) SELECT * FROM __named`. (One that ends before the
 /// query's does leaves the others their names.)
-fn names_alone(r: &Rest, open: usize) -> Result<Vec<Splice>, ParserError> {
-    let Some(close) = r.close_of(open) else { return Ok(vec![]) };
-    let Some(query) = r.level(close + 1).find(|&i| r.is(i, Keyword::AS)) else { return Ok(vec![]) };
+fn names_alone(r: &Rest, open: usize) -> Vec<Splice> {
+    let Some(close) = r.close_of(open) else { return vec![] };
+    let Some(query) = r.level(close + 1).find(|&i| r.is(i, Keyword::AS)) else { return vec![] };
     let mut names = Vec::new();
     for i in open + 1..close {
         match r.token(i) {
             Token::Word(w) if (i - open) % 2 == 1 => names.push(if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() }),
             Token::Comma if (i - open) % 2 == 0 => {}
-            _ => return Ok(vec![]),
+            _ => return vec![],
         }
     }
-    if let Some(twice) = names.iter().enumerate().find_map(|(i, n)| names[..i].contains(n).then_some(n)) {
-        return Err(ParserError::ParserError(format!("column \"{twice}\" specified more than once{}", r.ends_at(close))));
+    if names.iter().enumerate().any(|(i, n)| names[..i].contains(n)) {
+        // (a name twice is refused as any CREATE TABLE's is, by its list: a hook's own refusal would be said only where a look of the
+        // front's found something in the text)
+        let typed = (open + 1..close).step_by(2).map(|i| r.splice(i + 1, i + 1, vec![Piece::Text(" INT".into())]));
+        return typed.chain([r.splice(query, r.len(), vec![])]).collect();
     }
     let list = vec![Piece::Text("WITH __named".into()), Piece::Same(open, close + 1), Piece::Text("AS (".into())];
     let end = vec![Piece::Text(") SELECT * FROM __named".into())];
-    Ok(vec![r.splice(open, close + 1, vec![]), r.splice(query + 1, query + 1, list), r.splice(r.len(), r.len(), end)])
+    vec![r.splice(open, close + 1, vec![]), r.splice(query + 1, query + 1, list), r.splice(r.len(), r.len(), end)]
 }
 
 /// Postgres's `LIKE t [INCLUDING … | EXCLUDING …]` at `i` of a CREATE TABLE's list, as a column that GenericDialect reads: one
