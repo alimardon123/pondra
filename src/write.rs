@@ -4405,17 +4405,7 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
             }
             let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue };
             let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { continue };
-            let columns = columns_as_read(&meta)?;
-            // (each in UTC's session too, under a name of its clock's that a plan reads as any other zone: a query of the table in another
-            // session says the same value, `zones::same_anywhere`)
-            let zone = zone.as_deref().unwrap_or("Africa/Abidjan");
-            let mut told = BTreeMap::new();
-            for text in crate::over::texts(c) {
-                if let Some(t) = Box::pin(condition_told(lake, &columns, &text, zone)).await {
-                    told.insert(text, t);
-                }
-            }
-            crate::over::said_by(c, &|text| told.get(text).cloned().unwrap_or_else(|| text.to_string()));
+            unique_told(lake, &meta, c).await?;
             continue;
         }
         let Some(zone) = zone else { break };
@@ -4444,6 +4434,50 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
         }
     }
     Ok(stmt)
+}
+
+/// `c`, a UNIQUE over expressions of `meta`'s rows, with its times as the instants this session reads.
+async fn unique_told(lake: &Lake, meta: &TableMeta, c: &mut crate::table_record::Constraint) -> Result<()> {
+    let columns = columns_as_read(meta)?;
+    // (each in UTC's session too, under a name of its clock's that a plan reads as any other zone: a query of the table in another
+    // session says the same value, `zones::same_anywhere`)
+    let zone = crate::set::clock();
+    let zone = zone.as_deref().unwrap_or("Africa/Abidjan");
+    let mut told = BTreeMap::new();
+    for text in crate::over::texts(c) {
+        if let Some(t) = Box::pin(condition_told(lake, &columns, &text, zone)).await {
+            told.insert(text, t);
+        }
+    }
+    crate::over::said_by(c, &|text| told.get(text).cloned().unwrap_or_else(|| text.to_string()));
+    Ok(())
+}
+
+/// The CREATE UNIQUE INDEX that the conflict of `stmt`, an upsert, asks for, where it is over expressions or some rows (`over::as_index`).
+pub(crate) fn target_index(stmt: &mut Stmt) -> Option<String> {
+    let Stmt::Merge(m) = stmt else { return None };
+    let table = m.target.clone();
+    crate::over::as_index(m.conflict_target()?, &table)
+}
+
+/// `stmt`, an upsert whose conflict asks for `index` (`target_index`), with it said as its table's UNIQUE says it: read by the passes that read
+/// a CREATE UNIQUE INDEX, its times this session's, and found by what it means (`over::meant`).
+pub(crate) async fn target_told(lake: &Lake, stmt: &mut Stmt, index: &str) -> Result<()> {
+    let Stmt::Merge(m) = stmt else { return Ok(()) };
+    let target = m.target.clone();
+    let Some(on) = m.conflict_target() else { return Ok(()) };
+    let (other, name) = crate::ddl::resolve(lake, &target).await?;
+    let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { return Ok(()) }; // (none: its run says)
+    if crate::over::matched(on, &meta.logical_ref(), &target).is_ok() {
+        return Ok(());
+    }
+    if let Stmt::Ddl(mut ds) = parse(index)? {
+        if let Some(crate::ddl::Ddl::Constraint { change: crate::constraints::Change::Add(c, _), .. }) = ds.first_mut() {
+            unique_told(lake, &meta, c).await?;
+            *on = crate::over::meant(&meta.logical_ref(), c)?;
+        }
+    }
+    Ok(())
 }
 
 /// The columns of a table's entry as a condition over its rows reads them.
@@ -4569,7 +4603,10 @@ async fn schema_there(lake: &Lake, name: &str) -> Result<bool> {
 async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let Some(stmt) = in_schemas_there(app, stmt).await? else { return Ok(j!({"exists": false})) };
     identity(&app.lake, &stmt).await?; // (every SQL write's identity, before the DDL and transaction splits: autocommit and transactions both meet it)
-    let stmt = constants_told(&app.lake, stmt, by).await?;
+    let mut stmt = constants_told(&app.lake, stmt, by).await?;
+    if let Some(index) = target_index(&mut stmt) {
+        Box::pin(target_told(&app.lake, &mut stmt, &index)).await?;
+    }
     let stmt = entry_alone(app, stmt, job.as_deref()).await?; // (an ALTER of a type the entry carries alone is a DDL, kept by a transaction as one)
     // DDL in an open transaction runs at once, as a commit of its own (ADR-067 §7); the notice follows its success. A
     // CREATE TABLE … AS's steps run at once too (`at_once`), so they are not kept.

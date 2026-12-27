@@ -3178,7 +3178,7 @@ async fn alike(lake: &Lake, a: &str, b: &str) -> Result<()> {
     let ma = lake.cat.get::<TableMeta>(&table_key(a)).await?.ok_or_else(|| anyhow::anyhow!("no table {a}"))?;
     let mb = lake.cat.get::<TableMeta>(&table_key(b)).await?.ok_or_else(|| anyhow::anyhow!("no table {b}"))?;
     fn stored(m: &TableMeta) -> Vec<(u32, &str, &str, &str, bool)> { m.list().columns.iter().map(|c| (c.id, c.stored_name(), c.name.as_str(), c.dtype.as_str(), c.dropped)).collect() }
-    let same = crate::objects::table_sql("t", &ma) == crate::objects::table_sql("t", &mb) && stored(&ma) == stored(&mb);
+    let same = crate::objects::definition("t", &ma) == crate::objects::definition("t", &mb) && stored(&ma) == stored(&mb);
     ensure!(same, crate::codes::coded("42809", format!("{a} and {b} differ in more than their rows: a swap exchanges two tables alike (CREATE TABLE {b} CLONE {a} makes one)")));
     Ok(())
 }

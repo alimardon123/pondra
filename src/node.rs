@@ -24607,6 +24607,36 @@ mod tests {
         .await
     }
 
+    /// A UNIQUE INDEX over expressions, or for some rows, is of what its table is made of (`objects::definition`, ADR-189): a rewrite sees that one
+    /// was made beside it, and a swap refuses two tables that differ in one. (Its CREATE TABLE alone says nothing of it.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_unique_index_is_of_its_tables_definition() {
+        async {
+            let (app, marks) = lake_app().await;
+            let app = &app;
+            let ask = |sql: &'static str| async move { in_session(app, "a", sql).await.map(drop).map_err(|e| crate::codes::of(&e).to_string()) };
+            let made = |name: &'static str| async move { crate::objects::definition(name, app.lake.cat.meta(&table_key(name)).await.unwrap().unwrap().as_ref()) };
+            ask("CREATE TABLE t (id BIGINT PRIMARY KEY, u TEXT)").await.unwrap();
+            ask("INSERT INTO t VALUES (1, 'Ann')").await.unwrap();
+            ask("CREATE TABLE s CLONE t").await.unwrap();
+            let mut was = made("t").await;
+            for (index, shown) in [("CREATE UNIQUE INDEX t_u ON t (lower(u))", "(lower(u))"), ("CREATE UNIQUE INDEX t_some ON t (u) WHERE id > 0", "(u) WHERE (id > 0)")] {
+                ask(index).await.unwrap();
+                let now = made("t").await;
+                assert!(now.starts_with(&was) && now.ends_with(shown), "{index}: {now}");
+                was = now;
+            }
+            assert_eq!(ask("ALTER TABLE t SWAP WITH s").await, Err("42809".into()));
+            assert_eq!(ask("INSERT INTO t VALUES (2, 'ANN')").await, Err("23505".into()));
+            ask("CREATE TABLE r CLONE t").await.unwrap();
+            assert_eq!(made("r").await.replace(" r ", " t "), was.replace(" r ", " t "), "a clone has them");
+            ask("ALTER TABLE t SWAP WITH r").await.unwrap();
+            assert_eq!((ask("INSERT INTO t VALUES (2, 'ANN')").await, ask("INSERT INTO r VALUES (2, 'ANN')").await), (Err("23505".into()), Err("23505".into())));
+            marks.abort();
+        }
+        .await
+    }
+
     /// A UNIQUE over an expression and for some rows (ADR-189, invariant 668) holds whichever way a row comes, and lets by what it isn't
     /// over: another row's value, a row out of its WHERE.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

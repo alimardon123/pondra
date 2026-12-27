@@ -565,7 +565,7 @@ pub(crate) fn not_null_columns(m: &TableMeta) -> Vec<&str> { m.list().columns.it
 pub(crate) fn column_defaults(m: &TableMeta) -> BTreeMap<&str, &str> { m.list().columns.iter().filter_map(|c| Some((c.stored_name(), c.default.as_deref()?))).collect() }
 
 /// `CREATE TABLE`, its layout as clauses (`layout.rs`): what makes the table again, without rows. Under SQL's names, for
-/// an entry as stored too (`ddl::alike` compares two).
+/// an entry as stored too.
 pub(crate) fn table_sql(name: &str, m: &TableMeta) -> String {
     let m = &*m.logical_ref();
     let mut parts: Vec<String> = m.star_cols().map(|col| { // (SQL's order; a keyed table's `_deleted` is its own)
@@ -618,6 +618,14 @@ pub(crate) fn table_sql(name: &str, m: &TableMeta) -> String {
         s += &format!("\nWITH ({})", with.join(", "));
     }
     s
+}
+
+/// All that makes a table again, without rows: `table_sql`, and its UNIQUE INDEXes that their index alone says, over expressions or for some
+/// rows. Two tables of one definition hold their rows to the same rules.
+pub(crate) fn definition(name: &str, m: &TableMeta) -> String {
+    let m = &*m.logical_ref();
+    let indexes = m.constraints.iter().filter(|c| c.over.is_some());
+    indexes.fold(table_sql(name, m), |sql, c| sql + ";\n" + &crate::over::create_sql(&ident(&c.name), name, &c.columns, c.over.as_ref()))
 }
 
 /// A check as a view's `CREATE` writes it, after its name: `CHECK` must hold (its write fails, or with `ON VIOLATION DROP

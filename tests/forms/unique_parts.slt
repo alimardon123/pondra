@@ -650,3 +650,233 @@ INSERT INTO docs VALUES (5, '{"id": "7"}')
 
 statement ok
 DROP TABLE docs
+
+# A target's expressions and WHERE are found by what they mean, as Postgres compares them once read: a time as an instant, a cast or a parenthesis that changes nothing, a value's type written beside it.
+statement ok
+CREATE TABLE ux_tg (id INT PRIMARY KEY, email TEXT, n INT, at TIMESTAMPTZ, gone TIMESTAMP, d DATE, j JSONB, arr TEXT[], ok BOOLEAN DEFAULT true)
+
+statement ok
+SET TIME ZONE 'America/New_York'
+
+statement ok
+INSERT INTO ux_tg (id, email, n, at, d, j, arr) VALUES (1, 'a@x', 1, '2024-05-01 23:30:00', '2024-05-01', '{"id": "k1"}', '{a,b}')
+
+statement ok
+CREATE UNIQUE INDEX ux_tg_1 ON ux_tg (email) WHERE at >= '2024-01-01'
+
+query TT
+INSERT INTO ux_tg (id, email, n, at) VALUES (2, 'a@x', 5, '2024-06-01') ON CONFLICT (email) WHERE at >= '2024-01-01' DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 5
+
+query TT
+INSERT INTO ux_tg (id, email, n, at) VALUES (2, 'a@x', 6, '2024-06-01') ON CONFLICT (email) WHERE at >= TIMESTAMPTZ '2024-01-01 05:00:00+00' DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 6
+
+statement error 42P10
+INSERT INTO ux_tg (id, email, n, at) VALUES (2, 'a@x', 7, '2024-06-01') ON CONFLICT (email) WHERE at >= '2024-01-01 00:00:00+00' DO NOTHING
+
+statement ok
+SET TIME ZONE 'UTC'
+
+statement error 42P10
+INSERT INTO ux_tg (id, email, n, at) VALUES (2, 'a@x', 7, '2024-06-01') ON CONFLICT (email) WHERE at >= '2024-01-01' DO NOTHING
+
+query TT
+INSERT INTO ux_tg (id, email, n, at) VALUES (2, 'a@x', 7, '2024-06-01') ON CONFLICT (email) WHERE at >= '2024-01-01 05:00' DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 7
+
+statement ok
+DROP INDEX ux_tg_1
+
+statement ok
+CREATE UNIQUE INDEX ux_tg_2 ON ux_tg (email, coalesce(gone, '1970-01-01'))
+
+query TT
+INSERT INTO ux_tg (id, email, n) VALUES (3, 'a@x', 8) ON CONFLICT (email, coalesce(gone, '1970-01-01')) DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 8
+
+query TT
+INSERT INTO ux_tg (id, email, n) VALUES (3, 'a@x', 9) ON CONFLICT (coalesce(gone, TIMESTAMP '1970-01-01 00:00:00'), email) DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 9
+
+statement ok
+DROP INDEX ux_tg_2
+
+statement ok
+CREATE UNIQUE INDEX ux_tg_3 ON ux_tg (((at AT TIME ZONE 'UTC')::date))
+
+query TT
+INSERT INTO ux_tg (id, email, n, at) VALUES (4, 'b@x', 10, '2024-05-02 01:00:00+00') ON CONFLICT (((at AT TIME ZONE 'UTC')::date)) DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 10
+
+query TT
+INSERT INTO ux_tg (id, email, n, at) VALUES (4, 'b@x', 11, '2024-05-02 01:00:00+00') ON CONFLICT ((CAST(at AT TIME ZONE 'UTC' AS date))) DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 11
+
+statement error 42P10
+INSERT INTO ux_tg (id, email, n, at) VALUES (4, 'b@x', 11, '2024-05-02 01:00:00+00') ON CONFLICT (((at AT TIME ZONE 'CET')::date)) DO NOTHING
+
+statement ok
+DROP INDEX ux_tg_3
+
+statement ok
+CREATE UNIQUE INDEX ux_tg_4 ON ux_tg (date_trunc('day', at AT TIME ZONE 'UTC'), ok)
+
+query TT
+INSERT INTO ux_tg (id, email, n, at) VALUES (4, 'b@x', 12, '2024-05-02 01:00:00+00') ON CONFLICT (date_trunc('day', at AT TIME ZONE 'UTC'), ok) DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 12
+
+statement ok
+DROP INDEX ux_tg_4
+
+statement ok
+CREATE UNIQUE INDEX ux_tg_5 ON ux_tg (lower(email)) WHERE n > 0
+
+query TT
+INSERT INTO ux_tg (id, email, n) VALUES (5, 'A@X', 13) ON CONFLICT (lower(email::text)) WHERE n > 0 DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 13
+
+query TT
+INSERT INTO ux_tg (id, email, n) VALUES (5, 'A@X', 14) ON CONFLICT (lower((email))) WHERE (n) > (0) DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 14
+
+query TT
+INSERT INTO ux_tg (id, email, n) VALUES (5, 'A@X', 15) ON CONFLICT (lower(email)) WHERE n > 0::INTEGER AND id = 5 DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 15
+
+query TT
+INSERT INTO ux_tg (id, email, n) VALUES (5, 'A@X', 16) ON CONFLICT (lower(email)) WHERE n > CAST(0 AS INTEGER) DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 16
+
+statement error 42P10
+INSERT INTO ux_tg (id, email, n) VALUES (5, 'A@X', 17) ON CONFLICT (lower(email)) WHERE n > -1 DO NOTHING
+
+statement error 42P10
+INSERT INTO ux_tg (id, email, n) VALUES (5, 'A@X', 17) ON CONFLICT (upper(email)) WHERE n > 0 DO NOTHING
+
+statement ok
+DROP INDEX ux_tg_5
+
+statement ok
+CREATE UNIQUE INDEX ux_tg_6 ON ux_tg (email) WHERE email <> E'\t' AND 'a' = ANY (arr)
+
+query TT
+INSERT INTO ux_tg (id, email, n, arr) VALUES (6, 'a@x', 18, '{a}') ON CONFLICT (email) WHERE email <> E'\t' AND 'a' = ANY (arr) DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 18
+
+query TT
+INSERT INTO ux_tg (id, email, n, arr) VALUES (6, 'a@x', 19, '{a}') ON CONFLICT (email) WHERE 'a'::text = ANY (arr) AND email <> E'\t'::text DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 19
+
+statement ok
+DROP INDEX ux_tg_6
+
+statement ok
+CREATE UNIQUE INDEX ux_tg_7 ON ux_tg ((j ->> 'id')) WHERE j ? 'id'
+
+query TT
+INSERT INTO ux_tg (id, n, j) VALUES (7, 20, '{"id": "k1"}') ON CONFLICT ((j ->> 'id')) WHERE j ? 'id' DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 20
+
+query TT
+INSERT INTO ux_tg (id, n, j) VALUES (7, 21, '{"id": "k1"}') ON CONFLICT ((j->>'id'::text)) WHERE (j ? 'id'::text) DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 21
+
+statement ok
+PREPARE tg (INT, TEXT, INT) AS INSERT INTO ux_tg (id, j, n) VALUES ($1, $2::jsonb, $3) ON CONFLICT ((j ->> 'id')) WHERE j ? 'id' DO UPDATE SET n = excluded.n RETURNING id, n
+
+query TT
+EXECUTE tg (8, '{"id": "k1"}', 22)
+----
+1 22
+
+statement ok
+BEGIN
+
+query TT
+INSERT INTO ux_tg (id, n, j) VALUES (7, 23, '{"id": "k1"}') ON CONFLICT ((j->>'id'::text)) WHERE (j ? 'id'::text) DO UPDATE SET n = excluded.n RETURNING id, n
+----
+1 23
+
+query TT
+WITH up AS (INSERT INTO ux_tg (id, n, j) VALUES (7, 24, '{"id": "k1"}') ON CONFLICT ((j->>'id'::text)) WHERE (j ? 'id'::text) DO UPDATE SET n = excluded.n RETURNING id, n) SELECT * FROM up
+----
+1 24
+
+statement ok
+COMMIT
+
+statement ok
+DROP INDEX ux_tg_7
+
+statement ok
+CREATE UNIQUE INDEX ux_tg_8 ON ux_tg ((n / 2), (n % 2)) WHERE n IS NOT NULL
+
+query TT
+INSERT INTO ux_tg (id, n) VALUES (9, 24) ON CONFLICT ((n % 2), (n / 2)) WHERE n IS NOT NULL AND id > 0 DO UPDATE SET n = 30 RETURNING id, n
+----
+1 30
+
+statement error 42P10
+INSERT INTO ux_tg (id, n) VALUES (9, 30) ON CONFLICT ((n / 2)) WHERE n IS NOT NULL DO NOTHING
+
+statement error 42P10
+INSERT INTO ux_tg (id, n) VALUES (9, 30) ON CONFLICT ((n % 2), (n / 2)) DO NOTHING
+
+statement error 42703
+INSERT INTO ux_tg (id, n) VALUES (9, 30) ON CONFLICT ((n / 2), (n + nope)) DO NOTHING
+
+statement ok
+DROP TABLE ux_tg
+
+# A key given twice says no more than once; another table's name in an index, and a WHERE that is no condition, are refused.
+statement ok
+CREATE TABLE ux_odd (a INT, t TEXT)
+
+statement ok
+CREATE UNIQUE INDEX ux_odd_2 ON ux_odd (a, a)
+
+statement ok
+INSERT INTO ux_odd VALUES (1, 'x')
+
+statement error 23505
+INSERT INTO ux_odd VALUES (1, 'y')
+
+query T
+INSERT INTO ux_odd VALUES (1, 'y') ON CONFLICT (a, a) DO UPDATE SET t = excluded.t RETURNING t
+----
+y
+
+statement error 42P01
+CREATE UNIQUE INDEX ux_odd_3 ON ux_odd ((x.a + 1))
+
+statement ok
+CREATE UNIQUE INDEX ux_odd_3 ON ux_odd ((ux_odd.a + 1))
+
+statement error 42804
+CREATE UNIQUE INDEX ux_odd_4 ON ux_odd (t) WHERE a
+
+statement error 42P01
+CREATE UNIQUE INDEX ux_odd_5 ON ux_odd (t) WHERE x.a > 1
+
+statement ok
+INSERT INTO ux_odd VALUES (0, 'z') ON CONFLICT ((ux_odd.a + 1)) DO NOTHING
+
+statement ok
+DROP TABLE ux_odd

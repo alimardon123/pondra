@@ -16,10 +16,11 @@ use datafusion::sql::sqlparser::ast;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 mod target;
-pub(crate) use target::{matched, pass};
+pub(crate) use target::{as_index, matched, meant, pass};
 
 /// What stands before a computed column's name, and between its two parts: a sign that no name in SQL has.
 const MARK: char = '\u{1}';
@@ -114,8 +115,27 @@ pub(crate) fn unique(keys: &[ast::Expr], rows: Option<&ast::Expr>, table: &str) 
         });
     }
     ensure!(!columns.is_empty(), "CREATE UNIQUE INDEX on {table}: it is over no column");
+    let mut each = BTreeSet::new();
+    columns.retain(|c| each.insert(c.clone())); // (a key given twice says no more than once)
     let over = (!plain || rows.is_some()).then(|| Over { rows, reads: reads.into_inner(), planned: Default::default() });
     Ok((columns, over))
+}
+
+/// Refuses `e`, over `table`'s rows, where it names another table's column.
+pub(crate) fn of_table(e: &ast::Expr, table: &str) -> Result<()> {
+    let own = table.rsplit('.').next().unwrap_or(table);
+    let mut other = None;
+    let _ = crate::walk::visit_expressions(e, |x| match x {
+        ast::Expr::CompoundIdentifier(p) if p.len() > 1 && crate::text::ident(&p[p.len() - 2]) != own => {
+            other = Some(crate::text::ident(&p[p.len() - 2]));
+            ControlFlow::Break(())
+        }
+        _ => ControlFlow::Continue(()),
+    });
+    match other {
+        Some(other) => Err(crate::codes::coded("42P01", format!("missing FROM-clause entry for table \"{other}\""))),
+        None => Ok(()),
+    }
 }
 
 /// Postgres's refusal of an index over what may change while its row doesn't: the time, who asks, a zone's clock.
@@ -169,7 +189,9 @@ pub(crate) fn planned(meta: &TableMeta, c: &Constraint) -> Result<()> {
         for (text, what) in c.columns.iter().filter_map(|n| Some((parts(n)?.0, EXPRESSION))).chain(over.rows.as_deref().map(|rows| (rows, PREDICATE))) {
             let e = crate::rules::fit::analyzed(base, base.parse_sql_expr(text, &schema)?, &schema)?;
             ensure!(crate::zones::same_anywhere(&e, &schema), not_lasting(what));
-            match crate::type_names::of_field(datafusion::logical_expr::ExprSchemable::to_field(&e, &schema)?.1.as_ref()).as_str() {
+            let of = crate::type_names::of_field(datafusion::logical_expr::ExprSchemable::to_field(&e, &schema)?.1.as_ref());
+            match of.as_str() {
+                of if what == PREDICATE && of != "boolean" => return Err(crate::codes::coded("42804", format!("argument of WHERE must be type boolean, not type {of}"))),
                 "json" => return Err(crate::codes::coded("42704", "data type json has no default operator class for access method \"btree\"")),
                 "jsonb" => return Err(crate::codes::coded("0A000", format!("a UNIQUE over {text}: a jsonb value has several texts here; make it over a text instead (data ->> 'id'), or over the whole column"))),
                 _ => {}

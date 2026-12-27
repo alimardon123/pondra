@@ -1533,6 +1533,7 @@ pub fn unique_index(c: &ast::CreateIndex) -> Result<crate::ddl::Ddl> {
         None => Ok(k.column.expr.clone()),
         Some(_) => bail!("CREATE UNIQUE INDEX … ({}): {what}, and no operator class", k.column.expr),
     }).collect::<Result<Vec<_>>>()?;
+    keys.iter().chain(&c.predicate).try_for_each(|e| crate::over::of_table(e, &table))?;
     let (columns, over) = crate::over::unique(&keys, c.predicate.as_ref(), &table)?;
     let name = c.name.as_ref().map(|n| crate::text::object(n).rsplit('.').next().unwrap_or_default().to_string()).unwrap_or_default(); // (none given: `unique_named`)
     let constraint = Constraint { name, kind: Kind::Unique, columns, references: None, enforced: true, on: None, full: false, index: true, id: String::new(), held: Default::default(), over };

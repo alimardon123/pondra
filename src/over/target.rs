@@ -1,7 +1,7 @@
 //! What a conflict is on, where it isn't columns alone: `INSERT … ON CONFLICT (org, lower(email)) WHERE deleted_at IS NULL DO …`
 //! (ADR-189). The parser takes names there, so a hook of the dialect gives it names: one that isn't a column alone as a computed column is
 //! called (`super::name`), with its text alone, and the WHERE as one with no key. `matched` reads them back beside the table's UNIQUEs.
-use super::{alone, name, parts, shown, unique, MARK};
+use super::{alone, is_computed, name, parts, shown, unique, MARK};
 use crate::dialect::{spliced, Piece, Rest};
 use crate::passes::{Hook, Parse, Pass, Run, NAMES};
 use crate::store::TableMeta;
@@ -87,6 +87,50 @@ pub(crate) fn matched<'a>(on: &'a [String], meta: &'a TableMeta, target: &str) -
         .min_by_key(|(_, rows)| rows.len()) // (one for every row before one for some)
         .map(|(columns, _)| &columns[..])
         .ok_or_else(|| crate::codes::coded("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification"))
+}
+
+/// The CREATE UNIQUE INDEX of `table` over what the target `on` says. None: its keys are columns alone, for every row.
+pub(crate) fn as_index(on: &[String], table: &str) -> Option<String> {
+    if !on.iter().any(|c| is_computed(c)) {
+        return None;
+    }
+    let keys: Vec<String> = on.iter().filter_map(|c| match parts(c) {
+        Some(("", _)) => None,
+        Some((key, _)) => Some(key.to_string()),
+        None => Some(crate::objects::ident(c)),
+    }).collect();
+    let rows = on.iter().filter_map(|c| parts(c)).find(|(key, _)| key.is_empty()).map(|(_, rows)| format!(" WHERE {rows}")).unwrap_or_default();
+    Some(format!("CREATE UNIQUE INDEX ON {} ({}){rows}", crate::text::sql_name(table), keys.join(", ")))
+}
+
+/// A target's words for the UNIQUE `columns` over `over`, which `matched` finds it by.
+fn words(columns: &[String], over: Option<&crate::table_record::Over>) -> Vec<String> {
+    let keys = columns.iter().map(|c| alone(c).unwrap_or_else(|| name(&shown(c), "")));
+    keys.chain(over.and_then(|over| over.rows.as_deref()).map(|rows| name("", rows))).collect()
+}
+
+/// The target that `asked` is, a UNIQUE made of it (`as_index`), in the words of the UNIQUE of `meta`'s that it means: a time as an instant, a
+/// cast or a parenthesis that changes nothing, a value's type written beside it are no other expression, as in Postgres, which compares what it
+/// read. None has these keys, for rows that the target's are among: in its own words, for `matched` to refuse.
+pub(crate) fn meant(meta: &TableMeta, asked: &crate::table_record::Constraint) -> Result<Vec<String>> {
+    let typed = meta.to_rules()?.typed;
+    let plan = |text: &str| crate::rules::fit::plan(crate::defaults::base(), &typed, text).ok().map(|(plan, _)| plan);
+    let is = |a: &str, b: &str| a == b || plan(a).is_some_and(|a| plan(b).is_some_and(|b| a == b));
+    let key = |a: &String, b: &String| match (alone(a), alone(b)) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => is(&shown(a), &shown(b)),
+        _ => false,
+    };
+    let terms = |c: &crate::table_record::Constraint| terms(c.over.as_ref().and_then(|over| over.rows.as_deref()));
+    Ok(crate::set::by_node(|| {
+        let said = terms(asked);
+        let found = meta.constraints.iter().filter(|c| c.is_checked_unique()).map(|c| (c, terms(c)))
+            .filter(|(c, _)| c.columns.iter().all(|a| asked.columns.iter().any(|b| key(a, b))) && asked.columns.iter().all(|b| c.columns.iter().any(|a| key(a, b))))
+            .filter(|(_, rows)| rows.iter().all(|a| said.iter().any(|b| is(a, b))))
+            .min_by_key(|(_, rows)| rows.len());
+        let c = found.map_or(asked, |(c, _)| c);
+        words(&c.columns, c.over.as_ref())
+    }))
 }
 
 /// A UNIQUE's keys as they are compared with a target's: a column alone by its name (after a sign no expression has), whichever way a

@@ -107,7 +107,7 @@ impl Rewrite {
 
 /// What a rewrite reads the table as: its CREATE TABLE (`objects::table_sql`) and its other engines' properties. Its columns'
 /// comments and tags are taken over at the replace itself, as they are then.
-fn definition(name: &str, m: &TableMeta) -> String { format!("{}\n{}", crate::objects::table_sql(name, m), serde_json::to_string(&m.properties).unwrap_or_default()) }
+fn definition(name: &str, m: &TableMeta) -> String { format!("{}\n{}", crate::objects::definition(name, m), serde_json::to_string(&m.properties).unwrap_or_default()) }
 
 /// `ALTER TABLE t ADD [CONSTRAINT n] PRIMARY KEY (…)` (step 10, his pick 12-01 21:18): the table is made again as a keyed table,
 /// as `CREATE TABLE t (…, PRIMARY KEY (…))` makes one, with its rows. Postgres builds a unique index beside the rows; here a

@@ -443,6 +443,9 @@ impl Merge {
     /// The rows an `INSERT … ON CONFLICT` (or `INSERT OR …`) gives, as written and as parsed; None for a MERGE.
     pub fn upsert(&self) -> Option<&Upsert> { self.upsert.as_ref() }
 
+    /// The columns, and the expressions, that its ON CONFLICT names, for the table's UNIQUE to be found by them (`write::target_told`).
+    pub(crate) fn conflict_target(&mut self) -> Option<&mut Vec<String>> { self.upsert.as_mut().filter(|u| u.constraint.is_none()).map(|u| &mut u.on) }
+
     /// Is it an `INSERT … ON CONFLICT DO NOTHING` (or `INSERT OR IGNORE`)?
     pub fn skips(&self) -> bool { self.upsert.as_ref().is_some_and(|u| u.update.is_none()) }
 
@@ -874,10 +877,13 @@ impl std::error::Error for Overtaken {}
 #[allow(clippy::too_many_arguments)]
 async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>, closed: bool) -> Result<Value> {
     // (`write::parse` reads the text alone, no lake: a parse made before the lock is the one made under it)
-    let stmt = match parsed {
+    let mut stmt = match parsed {
         Some(stmt) => stmt,
         None => crate::write::parse(sql).context("not an UPDATE, DELETE or MERGE")?,
     };
+    if let Some(index) = crate::write::target_index(&mut stmt) {
+        Box::pin(crate::write::target_told(lake, &mut stmt, &index)).await?;
+    }
     // (a retried job is answered before anything is read: its own change is in, so a DELETE sent again would find no row and
     // say 0, an INSERT meet its own keys, and a table changed since refuse what is done)
     // (by a transaction of its own too, where it waited for a row: `write::by_leader`; its mark is its table's where no client named the job)
