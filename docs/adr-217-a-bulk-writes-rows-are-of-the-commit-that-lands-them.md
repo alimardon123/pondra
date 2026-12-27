@@ -35,6 +35,8 @@ doesn't. A bulk write's file in such a format holds each row's place as a column
 
 A row view's files keep the ids they have: its filling writes its source rows' own, by which each later change of the source finds its row.
 
+`CREATE OR REPLACE TABLE … AS` fills a table aside and puts it in place by a second commit: its rows are of the first, as they were.
+
 ## What it gives
 
 @@TABLE@@
