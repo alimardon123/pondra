@@ -49,14 +49,17 @@ by itself when the `origin` remote isn't on GitHub.
 ### Each server by hand
 
 A company with production on its own server runs `pondra ci init` once, and it prints what to run on each other
-server. By hand, the statements are these. On production, a user that may only clone, and a token for it:
+server. By hand, the statements are these. On production, a user that may only clone and read, and a token for it:
 
 ```sql norun
--- On production: a user that may only clone
+-- On production: a user that may only clone, and read what it clones
 CREATE USER ci_link;
 
 -- Let the user clone the production database
 GRANT CLONE ON DATABASE prod TO ci_link;  -- or ON SCHEMA sales: only those
+
+-- The tables whose rows the branches have: the others come empty
+GRANT SELECT ON ALL TABLES TO ci_link;  -- or ON SCHEMA sales: only those
 
 -- A token that answers the clone, shown once
 CREATE TOKEN clone FOR USER ci_link;
@@ -109,6 +112,10 @@ pondra diff pr-12 --against test
 A pull request's job runs the workflow file from the pull request's own branch, with the repository's secrets.
 So a pull request can reach only `ci_pr_sales`'s token, and with it neither test nor prod. Test's and prod's tokens
 are secrets of GitHub environments named `sales-test` and `sales-prod`, and those take jobs from `main` only.
+
+Two projects in one repository share its secrets, so a pull request of one can also reach the other's
+`ci_pr_` token, and read what that one may clone. Give a project a repository of its own when its data is not for
+everyone who works on the other.
 
 ### What a pull request can read
 

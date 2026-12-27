@@ -65,7 +65,7 @@ pub async fn ready(app: &crate::app::App, user: &str, expiring: Option<u64>) -> 
         name: name.clone(),
         if_not_exists: true,
         dir: Some(dir),
-        clone: Some(crate::branch::CloneOf { from: here.clone(), schemas: vec![], data: true, owner: None, agent: Some(agent) }),
+        clone: Some(crate::branch::CloneOf { from: here.clone(), schemas: vec![], data: true, owner: None, agent: Some(agent), reads: crate::branch::Reads::All }), // (the node's own: its user reads it by its grants here, `Scope::own`)
         set: Default::default(),
     };
     Box::pin(crate::write::ddl_now(app, d.clone())).await?;

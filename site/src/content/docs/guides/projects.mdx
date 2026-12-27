@@ -248,6 +248,28 @@ and `pondra capture` writes a migration that renames it in the databases that st
 `pondra export DIR` writes a database's objects as a project's files, so a database built by hand becomes a project.
 The [command line](/pondra/reference/cli/#pondra-plan-apply-and-the-projects-commands) has it.
 
+## Several projects in one database
+
+When projects share a database, `schemas` names the only ones that this project changes:
+
+```toml
+[project]
+name = "sales"
+schemas = ["sales", "sales_raw"]
+```
+
+Its objects, migrations, seeds and tasks, and the procedures they call, may read the whole database. They change only
+what is in those schemas, `public` too only when it is listed. Anything else is refused, whoever applies:
+
+```text other
+permission denied: project sales works in sales, sales_raw ([project] schemas), so it may not change finance.t
+```
+
+- **A plan refuses** an object declared outside, and a schema that another project lists, before anything runs.
+- **A project may still make** the roles, secrets and attachments it declares, and grant what is in its schemas. Users,
+  shares, extensions and the database's own settings are an admin's.
+- **Tasks made before you add the key** are made again by the next apply.
+
 ## Good to know
 
 - **Python files in `objects/` are not read yet.** A renamed or dropped column is refused, with its migration named.

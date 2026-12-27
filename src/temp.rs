@@ -54,6 +54,9 @@ pub async fn stored<T>(f: impl std::future::Future<Output = T>) -> T { STORED.sc
 /// of a table's rows, or a rewrite's copy of them, would else read the session's rows for the table's (`constraints::every_row`).
 pub async fn aside<T>(f: impl std::future::Future<Output = T>) -> T { ASIDE.scope(true, f).await }
 
+/// Is a stored view's query being read (`stored`)?
+fn reads_stored() -> bool { STORED.try_with(|s| *s).unwrap_or(false) }
+
 fn put_aside() -> bool { ASIDE.try_with(|s| *s).unwrap_or(false) }
 
 /// The session a request names (`x-pondra-session`), or that of the caller whose procedure sent it. A name
@@ -553,7 +556,7 @@ pub fn discard_temporary(session: &str) -> Result<()> {
 /// statement's own text (`host.rs`; a lake function's body calls the lake's, `front::Routines`). Without any, or
 /// while a stored view is read (`stored`), the lake's as they are.
 pub fn routines(all: Arc<HashMap<String, crate::expander::Routine>>) -> Arc<HashMap<String, crate::expander::Routine>> {
-    if STORED.try_with(|s| *s).unwrap_or(false) {
+    if reads_stored() {
         return all;
     }
     let Some(own) = current().and_then(|s| peek(&s, |x| (!x.routines.is_empty()).then(|| x.routines.clone()))) else { return all };
@@ -616,7 +619,7 @@ pub fn own(stmt: &Stmt) -> bool {
             Ddl::DropTable { name, made_by: None, .. } => has(&s, name, true), // (a failed CREATE TABLE … AS's drop is the lake's table, never a session's)
             Ddl::DropView { name, .. } => has(&s, name, false),
             Ddl::DropSecret { name, .. } => n.at.all.lock().unwrap().get(&s).is_some_and(|x| x.secrets.contains_key(name)),
-            Ddl::DropRoutine { name, .. } => n.at.all.lock().unwrap().get(&s).is_some_and(|x| x.routines.contains_key(name)), // (the session's, over the lake's of the name)
+            Ddl::DropRoutine { name, takes, .. } => n.at.all.lock().unwrap().get(&s).is_some_and(|x| x.routines.get(name).is_some_and(|r| takes.as_ref().is_none_or(|t| crate::routines::takes(r, t)))), // (the session's, over the lake's of the name)
             _ => false,
         }),
         Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::Update(t, ..) | Stmt::Delete(t, _) => has(&s, t, true),

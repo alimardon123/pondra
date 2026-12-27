@@ -107,7 +107,8 @@ pub(crate) struct Named {
     pub facts: Vec<crate::constraints::Constraint>,
 }
 
-fn is_carried(o: &SqlOption) -> bool { matches!(o, SqlOption::KeyValue { key, .. } if key.value.eq_ignore_ascii_case(CARRIED)) }
+/// Whether `o` is the option Pondra's own clauses are carried in, no option of the statement's.
+pub(crate) fn is_carried(o: &SqlOption) -> bool { matches!(o, SqlOption::KeyValue { key, .. } if key.value.eq_ignore_ascii_case(CARRIED)) }
 
 fn encoded(clauses: &BTreeMap<String, String>) -> String { B64.encode(serde_json::to_vec(clauses).unwrap_or_default()) }
 

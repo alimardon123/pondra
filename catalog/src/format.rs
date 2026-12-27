@@ -94,9 +94,10 @@ use std::time::Duration;
 /// takes a parent's row without asking its children (`ENFORCED`).
 /// 38: a logged batch's numbers kept packed, which a node from before would read as the numbers (`PACKED`, ADR-108).
 /// 39: a database's approval (`protect::Protection::approval`, E3), which a node from before reads the protection without, and
-/// would let a project's plan through unapproved (`APPROVAL`). 40: a database whose names ignore case
-/// (`catalog_collation = 'case_insensitive'`): a node from before finds no `customerid` where the table has `CustomerID`, and makes
-/// `orders` beside `Orders` (`ANY_CASE`).
+/// would let a project's plan through unapproved (`APPROVAL`).
+/// 40: a task's fence (`runs::Task::fence`, ADR-163), which a node from before would run the task without (`FENCED`).
+/// 41: a database whose names ignore case (`catalog_collation = 'case_insensitive'`): a node from before finds no `customerid` where
+/// the table has `CustomerID`, and makes `orders` beside `Orders` (`ANY_CASE`).
 pub const FORMAT: u32 = ANY_CASE;
 
 /// The format whose tables keep their columns as one list (`store::Stored`). A lake moves to it by itself: its leader raises
@@ -299,10 +300,14 @@ pub const PACKED: u32 = 38;
 /// `require`, when an approval is first set (`protect::set_approval`); a new lake starts at `PACKED`, as it did.
 pub const APPROVAL: u32 = 39;
 
+/// The format whose tasks may hold a project's fence (ADR-163): what each run may change. A node from before would skip it and
+/// run the task unfenced. A lake moves to it only by `require`, when such a task is first made (`runs::create_task`).
+pub const FENCED: u32 = 40;
+
 /// The format of a database whose names ignore case (`name_case`), which a node from before reads as Postgres does: it would find no
 /// `customerid` where the table has `CustomerID`, and make `orders` beside `Orders`. A lake moves to it only by `require`, as the
 /// setting is made. (Main's FORMAT + 1 when it rides: this one number, with tools/upgrade_check.py's ANY_CASE.)
-pub const ANY_CASE: u32 = 40;
+pub const ANY_CASE: u32 = 41;
 
 /// Does a table made in this lake now keep a fixed-size list's size (`FIXED`)? A lake this process made does from its first
 /// statement: no release before has read it, and it starts at `FIXED` (`first`), which `raise` or `alone` commits as it
