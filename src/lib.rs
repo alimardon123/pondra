@@ -205,8 +205,10 @@ mod one_row;
 mod short_lists; // (an alias's or a WITH's list of names, shorter than what it names)
 mod true_keys;
 mod whole_groups; // (a GROUP BY's plain keys beside ROLLUP and its like, a set of their own before DataFusion plans it)
+mod dropped_clauses; // (a FILTER, DISTINCT or OVER beside a function that takes none, refused before DataFusion plans it without)
 mod whole_windows; // (each window call's whole window, written out before DataFusion plans it)
 mod whole_rows; // (a FROM item's name as its row, where the planner refuses it: Postgres's; `planned_in`)
+mod whole_table; // (`TABLE t`, a query of all a table's rows: `SELECT * FROM t` before a parse)
 mod unnest_rows; // (a volatile item beside an unnest drawn for each row it makes, as Postgres draws it: `optimize::analyzer_rules_with`)
 #[cfg(feature = "lake")] mod numbers_in_turn;
 #[cfg(feature = "lake")] mod numbers_in_order;
@@ -234,7 +236,6 @@ mod windows_by_batch; // (a window over rows sorted by group, answered a batch a
 mod best_rows; // (each group's best few rows held before the sort of a `row_number() … <= 3`: beside `first_rows`)
 mod first_rows; // (each group's first row held before the sort of a `row_number() … = 1`)
 mod nans;
-mod one_report;
 mod true_orders;
 mod cut_first; // (a LIMIT's and an OFFSET's rows are cut before another order sorts them: where `true_orders` has the sorts placed)
 mod merge_joins; // (a sort-merge join's condition reads the columns it names: a query run again when memory ran out has them)
@@ -340,6 +341,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod facts;
 #[cfg(feature = "lake")] mod feeds;
 #[cfg(feature = "lake")] mod few;
+#[cfg(feature = "lake")] mod file_parts;
 #[cfg(feature = "lake")] mod files;
 #[cfg(feature = "lake")] use pondra_catalog::format;
 #[cfg(feature = "doors")] mod flight;

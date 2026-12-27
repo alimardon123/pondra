@@ -1,6 +1,6 @@
 # A join within a join, both sides of the outer one hashed in parts, where only one part of the outer join has rows to
 # look for. DataFusion's inner join waited for every one of its parts to say its table was built, and the outer join
-# drops the parts nobody looks in, so the query ended or hung by chance (`one_report.rs`). The answer is Postgres 16's.
+# drops the parts nobody looks in, so the query ended or hung by chance (invariant 520). The answer is Postgres 16's.
 
 statement ok
 CREATE TABLE a (k INT, j INT)
