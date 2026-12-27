@@ -1203,7 +1203,7 @@ struct Cells {
     line: u64,          // the line the next byte is on
     cr: bool,           // the last byte counted was a CR, so a LF after it is the same break
     record_start: bool, // no byte of the record yet but its blank and comment lines
-    comment: bool,      // in a comment line, to its LF
+    comment: bool,      // in a comment line, to its end
     field: usize,       // the record's field the next field is
     records: u64,       // the records ended so far (the header is the first)
     fresh: bool,        // no byte of the field read yet
@@ -1298,7 +1298,7 @@ impl Cells {
             i += 1;
             if self.comment {
                 self.count_byte(b);
-                self.comment = b != b'\n'; // (a comment runs to its LF, as csv-core has it)
+                self.comment = !self.is_term(b);
             } else if Some(b) == self.dialect.comment {
                 self.comment = true;
             } else if self.is_term(b) {

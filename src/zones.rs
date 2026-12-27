@@ -605,7 +605,8 @@ impl Shifted {
             us = self.rows.instant(day.checked_mul(MICROS_PER_DAY).and_then(|us| us.checked_add(wall.rem_euclid(MICROS_PER_DAY))).ok_or_else(out_of_range)?)?;
         }
         if by.days != 0 {
-            let wall = self.rows.wall(us)?.checked_add(way * i64::from(by.days) * MICROS_PER_DAY).ok_or_else(out_of_range)?;
+            let days = (way * i64::from(by.days)).checked_mul(MICROS_PER_DAY).ok_or_else(out_of_range)?;
+            let wall = self.rows.wall(us)?.checked_add(days).ok_or_else(out_of_range)?;
             us = self.rows.instant(wall)?;
         }
         let past = past + way * by.nanoseconds.rem_euclid(1_000);

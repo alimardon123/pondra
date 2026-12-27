@@ -176,6 +176,12 @@ SELECT count(*), max(t)::TEXT FROM generate_series(TIMESTAMPTZ '2000-01-31 02:30
 ----
 300 2024-12-28 03:30:00+01
 
+# (a step past the calendar's end ends it too, however many days it has)
+query I
+SELECT count(*) FROM generate_series(TIMESTAMPTZ '2024-01-15', TIMESTAMPTZ '2024-02-01', INTERVAL '200000000 days')
+----
+1
+
 # (an origin with no zone is one of the session's beside a TIMESTAMPTZ, in any year)
 query T
 SELECT date_bin('1 day', TIMESTAMPTZ '2300-06-01 12:00+00', TIMESTAMP '2024-01-01 06:00')::TEXT
