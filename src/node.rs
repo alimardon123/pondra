@@ -21020,6 +21020,41 @@ mod tests {
         .await
     }
 
+    /// Files that a node from before 0.91 stamped with a number it took as it began (`sys`) are recorded with a lineage, in a
+    /// cluster upgraded a node at a time: their rows are of the commit that lands them (invariant 688), and what the files say is passed over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_nodes_stamped_files_are_of_the_commit_that_lands_them() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array, TimestampMicrosecondArray};
+        use crate::text::{CREATED, ROW_ID, UPDATED, VERSION};
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let (app, node) = (&app, &node);
+            run_sql(app, node, "CREATE TABLE t (a BIGINT)").await.unwrap();
+            let mut f = crate::write::write_files(&app.lake, &app.lake.session(), "t", "SELECT CAST(i AS BIGINT) AS a FROM generate_series(1, 9000) AS s(i)", "bulk-old").await.unwrap().expect("files to record");
+            for d in &mut f.files {
+                let n = d.rows as i64;
+                let long = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as ArrayRef;
+                let at = || Arc::new(TimestampMicrosecondArray::from(vec![9; n as usize]).with_timezone("UTC")) as ArrayRef;
+                let rows = datafusion::arrow::record_batch::RecordBatch::try_from_iter(vec![("a", long((1..=n).collect())), (ROW_ID, long(vec![3; n as usize])), (VERSION, long(vec![1; n as usize])), (CREATED, at()), (UPDATED, at())]).unwrap();
+                let mut w = crate::file_formats::parquet::writer(rows.schema(), &[], &[]).unwrap();
+                w.write(&rows).unwrap();
+                let bytes = w.into_inner().unwrap();
+                (d.bytes, d.sys) = (bytes.len() as u64, true);
+                app.lake.put(&d.path, bytes.into()).await.unwrap();
+            }
+            run_sql(app, node, "INSERT INTO t VALUES (-1)").await.unwrap();
+            let seen = app.lake.visible();
+            app.record_files(f).await.unwrap();
+            assert_eq!(run_sql(app, node, "SELECT count(*) FROM t WHERE a > 0").await.unwrap(), "9000");
+            assert_eq!(run_sql(app, node, &format!("SELECT count(*) FROM t WHERE a > 0 AND _version > {seen}")).await.unwrap(), "9000", "of a commit after {seen}");
+            assert_eq!(run_sql(app, node, "SELECT count(DISTINCT _row_id) FROM t").await.unwrap(), "9001", "an id each");
+            assert_eq!(run_sql(app, node, "SELECT count(*) FROM t WHERE extract(year FROM _created_at) < 2020").await.unwrap(), "0", "the commit's time");
+            marks.abort();
+        }
+        .await
+    }
+
     /// A table made with checks that keep or leave out a row (a definition that has them, as a project file's or another
     /// door's spec): the lake moves to the format that knows them, the tables their findings go to are made with it, each check
     /// gets its own id; its writes meet them; `pondra.checks` and SHOW CREATE TABLE show them; RENAME COLUMN rewrites them,
