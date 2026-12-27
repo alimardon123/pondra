@@ -110,7 +110,7 @@ fn second(unit: &TimeUnit) -> (i64, usize) {
 fn utc(zone: &str) -> bool { matches!(zone, "UTC" | "+00:00") }
 
 /// How many seconds east of UTC `zone` is `seconds` after 1970, and its text: `+05:30`, `+05:53:28`. None past chrono's calendar.
-fn east(zone: &Tz, seconds: i64) -> Option<(i64, String)> {
+pub(crate) fn east(zone: &Tz, seconds: i64) -> Option<(i64, String)> {
     let at = chrono::DateTime::from_timestamp(seconds, 0)?.naive_utc();
     let east = zone.offset_from_utc_datetime(&at).fix().local_minus_utc();
     let more = if east % 60 == 0 { String::new() } else { format!(":{:02}", east.unsigned_abs() % 60) };
