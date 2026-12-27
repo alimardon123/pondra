@@ -8,12 +8,11 @@
 //! The corpus test holds the two to one reading of every text generic reads. Both read a column named `index` or `key`
 //! as a column, where generic reads MySQL's index, and `RENAME CONSTRAINT` and `CREATE TABLE t (a, b) AS`, which it refuses
 //! (`columns_named`).
-//! Both read the clause behind a select list with no FROM (`is_select_item_alias`), Postgres's `x ISNULL` and `x NOTNULL`
-//! (`null_test`), and DuckDB's `s.trim()` (`dot_call`).
+//! Both read the clause behind a select list with no FROM (`is_select_item_alias`) and DuckDB's `s.trim()` (`dot_call`).
 use crate::sorts::Sorts;
 use crate::passes::{Hook, Parse};
 use datafusion::sql::sqlparser::ast::{Expr, ObjectName, Statement};
-use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect, PostgreSqlDialect, Precedence};
+use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect, PostgreSqlDialect};
 use datafusion::sql::sqlparser::keywords::{Keyword, RESERVED_FOR_COLUMN_ALIAS};
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
 use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
@@ -361,7 +360,7 @@ impl Dialect for Fallback {
         self.hooks.iter().find_map(|(_, h)| match h.hook {
             Hook::Infix { next, .. } => next(parser).map(Ok),
             _ => None,
-        }).or_else(|| infix_next(parser))
+        })
     }
 
     fn parse_infix(&self, parser: &mut Parser, expr: &Expr, _precedence: u8) -> Option<Result<Expr, ParserError>> {
@@ -372,7 +371,7 @@ impl Dialect for Fallback {
                 return Some(read);
             }
         }
-        infix_read(parser, expr)
+        None
     }
 
     fn parse_statement(&self, parser: &mut Parser) -> Option<Result<Statement, ParserError>> {
@@ -395,7 +394,7 @@ impl Dialect for Fallback {
 /// GenericDialect, with sqlparser's literal arm of `parse_prefix` taken before the type it tries first (`literal`): the front's
 /// own parse of a text (`parsed::made`). Written against sqlparser 0.62.0, every method GenericDialect answers itself copied
 /// (`generic_methods!`, `the_generic_list_is_sqlparsers_own`); its trees are GenericDialect's, held so over the corpus
-/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`), but for `columns_named`, `is_select_item_alias`, `infix_next`, `(s).*`, and an
+/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`), but for `columns_named`, `is_select_item_alias`, `(s).*`, and an
 /// ALTER COLUMN … TYPE's USING, which GenericDialect refuses: its expression is Pondra's to plan, as the copy of the rows reads it.
 #[derive(Debug, Default)]
 pub struct Generic;
@@ -412,23 +411,9 @@ impl Dialect for Generic {
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> { literal(parser).or_else(|| dot_call(parser)) }
 
-    fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> { infix_next(parser) }
-
-    fn parse_infix(&self, parser: &mut Parser, expr: &Expr, _precedence: u8) -> Option<Result<Expr, ParserError>> { infix_read(parser, expr) }
-
     fn parse_statement(&self, parser: &mut Parser) -> Option<Result<Statement, ParserError>> { columns_named(self, parser) }
 
     generic_methods!();
-}
-
-/// What both dialects read behind an expression that GenericDialect doesn't (`null_test`), at its precedence.
-fn infix_next(p: &Parser) -> Option<Result<u8, ParserError>> { null_test(p).map(|(at, _)| Ok(at)) }
-
-fn infix_read(p: &mut Parser, x: &Expr) -> Option<Result<Expr, ParserError>> {
-    let (_, null) = null_test(p)?;
-    p.next_token();
-    let x = Box::new(x.clone());
-    Some(Ok(if null { Expr::IsNull(x) } else { Expr::IsNotNull(x) }))
 }
 
 /// A call behind a dot of a function that sqlparser reads in a grammar of its own (`trim(BOTH …)`): DuckDB's `s.trim()` and
@@ -449,18 +434,6 @@ fn dot_call(p: &mut Parser) -> Option<Result<Expr, ParserError>> {
     p.next_token();
     Some(p.parse_function(ObjectName::from(vec![name])))
 }
-
-/// Postgres's and DuckDB's `x ISNULL` and `x NOTNULL` at `p`'s place behind an expression: at which precedence, IS's own, and
-/// whether NULL is what it asks for. Generic reads the word as the item's name (`SELECT id ISNULL` was `id`), or refuses it.
-fn null_test(p: &Parser) -> Option<(u8, bool)> {
-    let Token::Word(w) = &p.peek_token_ref().token else { return None };
-    let null = w.value.eq_ignore_ascii_case("isnull");
-    (w.quote_style.is_none() && (null || w.value.eq_ignore_ascii_case("notnull"))).then(|| (GenericDialect {}.prec_value(Precedence::Is), null))
-}
-
-/// Whether a text's shape (`text::shape`) may hold a test only these dialects read (`null_test`): its tree is printed, as
-/// nothing after the front reads the text.
-pub fn tests_null(shape: &str) -> bool { crate::text::contains_any_ci(shape, &["isnull", "notnull"]) }
 
 /// A CREATE TABLE or ALTER TABLE at `p`'s place whose column is named `index`, `key`, `fulltext` or `spatial`, read with the
 /// word quoted: None when it has none. The words are MySQL's, and a name like any other in Postgres, whose tables pandas and
@@ -874,23 +847,6 @@ mod tests {
             let want = Parser::parse_sql(&GenericDialect {}, sql);
             assert_eq!(Parser::parse_sql(&Generic, sql), want, "Generic reads otherwise: {sql}");
             assert_eq!(Parser::parse_sql(&fallback, sql), want, "the fallback reads otherwise: {sql}");
-        }
-    }
-
-    /// `x ISNULL` and `x NOTNULL` read as `x IS NULL` and `x IS NOT NULL`, no item's name: behind AS, quoted or as a function
-    /// the word is a name.
-    #[test]
-    fn a_word_tests_for_null() {
-        use super::*;
-        let fallback = Fallback { hooks: vec![], used: RefCell::new(vec![]) };
-        for (sql, read) in [
-            ("SELECT a ISNULL, b + 1 notnull AS n FROM t WHERE a NOTNULL AND NOT b isnull", "SELECT a IS NULL, b + 1 IS NOT NULL AS n FROM t WHERE a IS NOT NULL AND NOT b IS NULL"),
-            ("SELECT CASE WHEN a = 1 ISNULL THEN 1 END", "SELECT CASE WHEN a = 1 IS NULL THEN 1 END"),
-            ("SELECT isnull, a AS notnull, a \"isnull\", isnull(a, 1), t.notnull FROM t", "SELECT isnull, a AS notnull, a AS \"isnull\", isnull(a, 1), t.notnull FROM t"),
-        ] {
-            for d in [&Generic as &dyn Dialect, &fallback] {
-                assert_eq!(Parser::parse_sql(d, sql), Parser::parse_sql(&GenericDialect {}, read), "{sql}");
-            }
         }
     }
 

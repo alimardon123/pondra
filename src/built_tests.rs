@@ -79,8 +79,8 @@ mod dialect {
         let mut read = 0;
         for sql in &corpus {
             let Ok(want) = generic(sql) else { continue };
-            if names_a_column(sql) || crate::parsed::refuses(sql) || crate::dialect::tests_null(crate::text::shape(sql).as_str()) {
-                continue; // (which generic reads as an index; `FROM ONLY t`, which the front's parse leaves to the hook `friendly.only`; `x ISNULL`)
+            if names_a_column(sql) || crate::parsed::refuses(sql) {
+                continue; // (which generic reads as an index; `FROM ONLY t`, which the front's parse leaves to the hook `friendly.only`)
             }
             let (theirs, used) = parse(sql);
             assert_eq!(theirs.as_ref(), Ok(&want), "the fallback reads otherwise: {sql}");
@@ -121,8 +121,7 @@ mod dialect {
         let named = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("a data type name, found: ")) && crate::text::contains_ci(sql, " AS ");
         for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
             let (want, ours) = (generic(sql), Parser::parse_sql(&Generic, sql));
-            // (`x ISNULL`, which GenericDialect reads as x's name: `null_test`)
-            if !using(&want, sql) && !star(&want, sql) && !dot(sql) && !on(&want, &["CONFLICT", "UPDATE", "W "]) && !on(&ours, &["ON "]) && !data(&want, sql) && !named(&want, sql) && !like(sql) && !crate::dialect::tests_null(crate::text::shape(sql).as_str()) {
+            if !using(&want, sql) && !star(&want, sql) && !dot(sql) && !on(&want, &["CONFLICT", "UPDATE", "W "]) && !on(&ours, &["ON "]) && !data(&want, sql) && !named(&want, sql) && !like(sql) {
                 assert_eq!(ours, want, "Generic reads otherwise: {sql}");
             }
         }
