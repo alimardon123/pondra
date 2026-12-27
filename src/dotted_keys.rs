@@ -21,7 +21,7 @@ pub(crate) fn pass() -> crate::passes::Pass {
 
 /// Whether a name of two parts or more may have a key: its first part isn't seen to be a table's name or an alias.
 pub fn wanted(sql: &str) -> bool {
-    static DOTTED: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r#"[\w"]\s*\.\s*[A-Za-z_"]"#));
+    static DOTTED: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r#"[\w"]\s*\.\s*[\p{L}_"]"#));
     if !DOTTED.is_match(sql) || !crate::text::has_word_ci(sql, &["from", "set"]) {
         return false;
     }
@@ -32,23 +32,45 @@ pub fn wanted(sql: &str) -> bool {
         _ => None,
     };
     let named = |w: &datafusion::sql::sqlparser::tokenizer::Word| if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() };
+    let keyword = |i: usize| word(i).filter(|w| w.quote_style.is_none()).map(|w| w.keyword);
     let (mut heads, mut tables) = (vec![], BTreeSet::new());
+    // Of the statement, and of each bracket open around the word: whether it is a query, whose FROM names tables (the one of
+    // `extract(year FROM payload.madeAt)` names none), and whether the word is in its list, where an alias is a column's.
+    let mut around = vec![(true, false)];
+    let mut table_from = None;
     let mut i = 0;
     while i < solid.len() {
+        let (query, listed) = *around.last().expect("the statement");
         let Some(first) = word(i) else {
+            match solid[i] {
+                Token::LParen => around.push((matches!(keyword(i + 1), Some(Keyword::SELECT | Keyword::FROM | Keyword::WITH)), listed)),
+                Token::RParen if around.len() > 1 => drop(around.pop()),
+                _ => {}
+            }
             i += 1;
             continue;
         };
+        match keyword(i) {
+            Some(Keyword::SELECT | Keyword::RETURNING) => around.last_mut().expect("the statement").1 = true,
+            // (`a IS DISTINCT FROM payload.userId`)
+            Some(Keyword::FROM) if query && i.checked_sub(1).and_then(keyword) != Some(Keyword::DISTINCT) => {
+                around.last_mut().expect("the statement").1 = false;
+                table_from = Some(i + 1);
+            }
+            _ => {}
+        }
         let from = i;
         while matches!(solid.get(i + 1), Some(Token::Period)) && word(i + 2).is_some() {
             i += 2;
         }
         let before = from.checked_sub(1).map(|b| solid[b]);
         let table = match before {
-            Some(Token::Word(b)) if b.quote_style.is_none() => {
-                b.keyword == Keyword::NoKeyword || matches!(b.keyword, Keyword::FROM | Keyword::JOIN | Keyword::UPDATE | Keyword::INTO | Keyword::USING | Keyword::AS)
-            }
-            Some(Token::Word(_) | Token::RParen) => true,
+            Some(Token::Word(b)) if b.quote_style.is_none() => match b.keyword {
+                Keyword::FROM => table_from == Some(from),
+                Keyword::NoKeyword | Keyword::AS => !listed,
+                k => matches!(k, Keyword::JOIN | Keyword::UPDATE | Keyword::INTO | Keyword::USING),
+            },
+            Some(Token::Word(_) | Token::RParen) => !listed,
             _ => false,
         };
         if table && first.keyword == Keyword::NoKeyword {
@@ -318,6 +340,14 @@ mod tests {
         ("SELECT doc.userId FROM ev ORDER BY userId", "SELECT doc.\"userId\" AS \"userid\" FROM ev ORDER BY userId"),
         ("CREATE TABLE t AS SELECT doc.low FROM ev", "CREATE TABLE t AS SELECT doc.low AS \"low\" FROM ev"),
         ("CREATE VIEW v AS SELECT doc.Low, ev.id FROM ev", "CREATE VIEW v AS SELECT doc.\"Low\" AS \"low\", ev.id FROM ev"),
+        // (a column named by an alias, the FROM of a function or of a comparison, a key's first letter outside ASCII)
+        ("WITH e AS (SELECT body AS doc FROM raw) SELECT doc.userId FROM e", "WITH e AS (SELECT body AS doc FROM raw) SELECT doc.\"userId\" FROM e"),
+        ("SELECT doc.userId FROM (SELECT v::jsonb AS doc FROM raw) q", "SELECT doc.\"userId\" FROM (SELECT v::jsonb AS doc FROM raw) q"),
+        ("SELECT doc.userId FROM (SELECT coalesce(v, w) doc FROM raw) q", "SELECT doc.\"userId\" FROM (SELECT coalesce(v, w) doc FROM raw) q"),
+        ("SELECT doc.userId FROM (SELECT v doc, \"W\" x FROM raw) q", "SELECT doc.\"userId\" FROM (SELECT v doc, \"W\" x FROM raw) q"),
+        ("SELECT extract(year FROM doc.madeAt) FROM ev", "SELECT extract(year FROM doc.\"madeAt\") FROM ev"),
+        ("SELECT id FROM ev WHERE id IS DISTINCT FROM doc.userId", "SELECT id FROM ev WHERE id IS DISTINCT FROM doc.\"userId\""),
+        ("SELECT doc.ÖdemeNo FROM ev", "SELECT doc.\"ÖdemeNo\" FROM ev"),
         // (two of a name, a star, a table's own column)
         ("SELECT * FROM (SELECT doc.id, id FROM ev) q", ""),
         ("SELECT * FROM (SELECT doc.id, * FROM ev) q", ""),
@@ -346,6 +376,9 @@ mod tests {
             "SELECT o.Id, c.Name FROM Orders o JOIN \"C\" AS c ON o.CustomerId = c.Id WHERE o.Total > 1.5",
             "SELECT orders.Id FROM orders JOIN sales.items USING (id) WHERE items.N > 1",
             "UPDATE orders SET n = orders.n + 1",
+            "SELECT o.Id AS n, count(*) c FROM (SELECT Id FROM orders) AS o GROUP BY o.Id HAVING count(o.Id) > 1",
+            "WITH a AS (SELECT x.Id AS i FROM x) SELECT a.I, b.N FROM a, (SELECT * FROM y) b WHERE extract(year FROM b.At) = 2026",
+            "DELETE FROM orders USING c WHERE orders.Id = c.Id RETURNING orders.Id AS gone",
             "SELECT 'a.B', x FROM t",
         ] {
             assert!(!super::wanted(sql), "{sql}");

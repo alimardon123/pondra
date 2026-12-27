@@ -236,8 +236,9 @@ pub async fn door_placed(lake: &Lake, input: &str, skip: &HashSet<String>, scope
         return Ok((format!("{} WHERE {rows}", Box::pin(door(lake, grant, skip, scope)).await?), Places::Lost));
     }
     let inlined = crate::languages::inline(sql)?; // (`spark_sql('…')` first: its text is placed like any SQL's)
-    let places = printed(&inlined, sql, places);
-    let sql = inlined.as_str();
+    let whole = crate::whole_table::select(&inlined)?; // (and `TABLE t`, whose name the parse gives no walk: it was public's t)
+    let places = printed(&whole, sql, places);
+    let sql = whole.as_ref();
     if let Some(out) = head(lake, &path, sql, &HEADS, scope).await? {
         return Ok((out, Places::Lost));
     }
@@ -1012,7 +1013,10 @@ impl<'a> Walk<'a> {
 
     /// A column a table is made with, or is given: its type, and the table it REFERENCES.
     fn column(&mut self, col: &mut ast::ColumnDef) {
-        self.ty(&mut col.data_type);
+        match crate::rules::create::like_mut(col) {
+            Some(table) => drop(self.name(table, Fam::Relation, false)), // (`LIKE t` names a table, not a type)
+            None => self.ty(&mut col.data_type),
+        }
         for o in col.options.iter_mut() {
             if let ast::ColumnOption::ForeignKey(f) = &mut o.option {
                 self.name(&mut f.foreign_table, Fam::Relation, false); // (the parent is placed as a table's name is)
