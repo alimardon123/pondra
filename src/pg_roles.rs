@@ -283,7 +283,9 @@ impl Standing {
             ensure!(made.contains(s), coded("3F000", format!("no schema {s}")));
         }
         for q in &self.sequences {
-            crate::seq::exists(lake, q).await?;
+            if !crate::seq::of_a_table(lake, q).await? && self.grant {
+                return refused(format!("sequence {q} is no table's, so no right on one gives its numbers: ALTER SEQUENCE {q} OWNED BY t.c makes it t's, for whoever may INSERT there"));
+            }
         }
         for f in &self.functions {
             let missing = || coded("42883", format!("function {f} does not exist"));
@@ -332,6 +334,46 @@ fn held(u: &User, schemas: &[String]) -> bool {
     })
 }
 
+/// What a GRANT of ALL on a schema comes to, told with it: in Postgres it is USAGE and CREATE, and gives no row of a table.
+pub(crate) fn all_of_a_schema(who: &[String]) -> Standing {
+    let said = "ALL on a schema is SELECT, INSERT, UPDATE and DELETE on its tables, those made later too (in Postgres it is USAGE and CREATE)";
+    Standing { grant: true, who: who.to_vec(), said: Some(said.into()), ..Default::default() }
+}
+
+/// What `who` still has of `privileges` where a REVOKE of them on `on` was, by a grant on a table of that schema, or on the schema or
+/// every table that this one is in: a grant is taken back as it was given.
+pub(crate) fn left(u: &User, who: &str, privileges: &[Privilege], on: &On) -> Option<String> {
+    let schema = |on: &On| match on {
+        On::Table(t) => Some(schema_of(t).to_string()),
+        On::Schema(s) => Some(s.clone()),
+        _ => None,
+    };
+    let meets = |g: &On| match (g, on) {
+        (On::Table(a), On::Table(b)) => a == b,
+        (On::Lake, _) | (_, On::Lake) => true,
+        _ => schema(g).is_some() && schema(g) == schema(on),
+    };
+    let mut ons: Vec<&On> = vec![];
+    for g in u.grants.iter().filter(|g| g.privilege.of_tables() && privileges.contains(&g.privilege) && g.on != *on && meets(&g.on)) {
+        if !ons.contains(&&g.on) {
+            ons.push(&g.on);
+        }
+    }
+    let said = |on: &&On| match on {
+        On::Table(t) => format!("ON {t}"),
+        On::Schema(s) => format!("ON SCHEMA {s}"),
+        _ => "ON ALL TABLES".into(),
+    };
+    let first = ons.iter().take(3).map(said).collect::<Vec<_>>().join(", ");
+    let more = if ons.len() > 3 { format!(" and {} more", ons.len() - 3) } else { String::new() };
+    (!ons.is_empty()).then(|| format!("{who} still has rights there by a grant {first}{more}: a REVOKE takes back a grant on what it was given on"))
+}
+
+/// Is `sql`, a GRANT or a REVOKE, one that changes nothing that is kept (`Standing`)? A project that no longer says one has nothing to take back.
+pub(crate) fn keeps_nothing(sql: &str) -> bool {
+    matches!(crate::write::parse(sql), Some(crate::write::Stmt::Ddl(all)) if all.iter().all(|d| matches!(d, crate::ddl::Ddl::Users(Change::Stands(_)))))
+}
+
 /// Whether `u` itself has `p` on every table that will be made: in the lake, or in `schemas`, each of them (`all`) or one.
 fn later(u: &User, p: &Privilege, schemas: &[String], all: bool) -> bool {
     let has = |on: &On| u.grants.iter().any(|g| g.privilege == *p && g.rows.is_none() && g.columns.is_empty() && g.on == *on);
@@ -369,7 +411,10 @@ mod tests {
         for sql in ["CREATE SCHEMA s", "CREATE FUNCTION f(a INT) RETURNS INT RETURN a + 1", "CREATE ROLE r", "CREATE ROLE r2"] {
             told(&lake, sql).await.map_err(anyhow::Error::msg)?;
         }
-        crate::seq::made(&lake, "q").await?;
+        for q in ["q", "alone"] {
+            crate::seq::made(&lake, q).await?;
+        }
+        told(&lake, "ALTER SEQUENCE q OWNED BY t.k").await.map_err(anyhow::Error::msg)?;
         Ok(lake)
     }
 
@@ -413,6 +458,7 @@ mod tests {
             ("GRANT SELECT ON t TO r WITH GRANT OPTION", "0A000: WITH GRANT OPTION"),
             ("REVOKE ALL ON FUNCTION f(int) FROM PUBLIC", "0A000: every user may call a function"),
             ("GRANT EXECUTE ON FUNCTION g(int) TO r", "42883: function g does not exist"),
+            ("GRANT USAGE ON SEQUENCE alone TO r", "0A000: sequence alone is no table's"),
             ("GRANT TRUNCATE ON t TO r", "0A000: TRUNCATE: whoever may DELETE"),
             ("GRANT SELECT, REFERENCES ON t TO r", "0A000: REFERENCES, TRIGGER, MAINTAIN: only a superuser"),
             ("GRANT r TO r2 WITH ADMIN OPTION", "0A000: WITH GRANT OPTION"),
@@ -421,6 +467,13 @@ mod tests {
             let got = told(&lake, sql).await.expect_err(sql);
             assert!(got.starts_with(said), "{sql}: {got}");
         }
+        // All of a database takes back what is kept of it, and all of a schema says what it gives.
+        told(&lake, &format!("GRANT CLONE, APPLY ON DATABASE {db} TO r")).await.map_err(anyhow::Error::msg)?;
+        assert!(told(&lake, &format!("REVOKE ALL PRIVILEGES ON DATABASE {db} FROM r")).await.is_ok_and(|s| s.starts_with("every user may still sign in")));
+        assert!(grants(&lake, "r").await.is_empty());
+        assert!(told(&lake, "GRANT ALL ON SCHEMA s TO r").await.is_ok_and(|s| s.starts_with("ALL on a schema is SELECT, INSERT, UPDATE and DELETE")));
+        assert_eq!(grants(&lake, "r").await.len(), 4);
+        told(&lake, "REVOKE ALL ON SCHEMA s FROM r").await.map_err(anyhow::Error::msg)?;
         // A right on one table there: the schema is seen by it, and the sequence read, so neither is taken back while it stands.
         told(&lake, "GRANT SELECT ON t TO r").await.map_err(anyhow::Error::msg)?;
         for sql in ["REVOKE USAGE ON SCHEMA public FROM r", "REVOKE ALL ON SEQUENCE q FROM r", "ALTER DEFAULT PRIVILEGES REVOKE ALL ON SEQUENCES FROM r"] {
@@ -439,6 +492,14 @@ mod tests {
         }
         assert_eq!(told(&lake, "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE DELETE ON TABLES FROM r").await, Ok(String::new()));
         assert_eq!(grants(&lake, "r").await, held, "none of them changed a right");
+        // A REVOKE takes back a grant on what it was given on, and says which others still stand.
+        let still = told(&lake, "REVOKE SELECT ON ALL TABLES IN SCHEMA public FROM r").await;
+        assert_eq!(still, Ok("r still has rights there by a grant ON t: a REVOKE takes back a grant on what it was given on".into()));
+        assert!(told(&lake, "REVOKE INSERT ON t, u FROM r").await.is_ok_and(|s| s.matches("by a grant ON SCHEMA public").count() == 1));
+        told(&lake, "REVOKE INSERT ON SCHEMA public FROM r").await.map_err(anyhow::Error::msg)?;
+        assert_eq!(told(&lake, "REVOKE ALL ON t FROM r").await, Ok(String::new()));
+        assert!(grants(&lake, "r").await.is_empty());
+        assert!(keeps_nothing("GRANT USAGE ON SCHEMA public TO r") && !keeps_nothing("GRANT SELECT ON t TO r") && !keeps_nothing("SELECT 1"));
         crate::memory_lake::forget_memory(&lake.url);
         Ok(())
     }
@@ -465,7 +526,11 @@ mod tests {
         assert_eq!(went("DROP ROLE r2, r3").await, Err("42704: no user or role r3".into()), "r3 wasn't made");
         went("CREATE ROLE r3 IN ROLE r, r2").await.map_err(anyhow::Error::msg)?;
         assert_eq!(lake.cat.get::<User>("u/r3").await?.expect("r3").roles, ["r", "r2"]);
-        went("DROP ROLE r2, r3").await.map_err(anyhow::Error::msg)?;
+        // (a role that is there is left as it is, its memberships too)
+        went("CREATE ROLE r3").await.expect_err("made already");
+        went("CREATE ROLE IF NOT EXISTS r2 IN ROLE r").await.map_err(anyhow::Error::msg)?;
+        assert!(lake.cat.get::<User>("u/r2").await?.expect("r2").roles.is_empty());
+        went("DROP ROLE r2, r3, r2").await.map_err(anyhow::Error::msg)?;
         assert!(lake.cat.get::<User>("u/r2").await?.is_none() && lake.cat.get::<User>("u/r").await?.is_some());
         crate::memory_lake::forget_memory(&lake.url);
         Ok(())
@@ -493,6 +558,7 @@ mod tests {
             ("CREATE USER x PASSWORD 'md5a3556571e93b0d20722ba62be61e8c2d'", "0A000: an MD5"),
             ("CREATE USER x PASSWORD 'SCRAM-SHA-256$4096:abcd'", "22023: a SCRAM-SHA-256 verifier"),
             ("CREATE ROLE x FLIES", "42601: expected PASSWORD"),
+            ("CREATE ROLE x ENCRYPTED 'hunter2secret'", "42601: expected PASSWORD near a text in quotes"), // (never which: errors are logged)
             ("GRANT SELECT ON t TO", "42601"),
         ] {
             let got = went(sql.into()).await.expect_err(sql);

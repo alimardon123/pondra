@@ -1024,12 +1024,18 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// `GRANT … ON TABLE t` and the sequences, which are relations too.
+    /// `GRANT … ON TABLE t`, the sequences, which are relations too, and `GRANT EXECUTE ON FUNCTION f(INT)`.
     fn grants(&mut self, objects: Option<&mut GrantObjects>) {
-        if let Some(GrantObjects::Tables(names) | GrantObjects::Sequences(names)) = objects {
-            for n in names.iter_mut() {
-                self.name(n, Fam::Relation, false);
+        match objects {
+            Some(GrantObjects::Tables(names) | GrantObjects::Sequences(names)) => {
+                for n in names.iter_mut() {
+                    self.name(n, Fam::Relation, false);
+                }
             }
+            Some(GrantObjects::Function { name, .. } | GrantObjects::Procedure { name, .. }) => {
+                self.name(name, Fam::Routine, false);
+            }
+            _ => {}
         }
     }
 

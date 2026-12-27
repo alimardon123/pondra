@@ -606,8 +606,10 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Vec<Change>> {
         "drop" => {
             w.next(); // (USER or ROLE)
             let if_exists = w.is("if") && { w.expect("exists")?; true };
-            let names = w.names()?;
+            let mut names = w.names()?;
             w.done()?;
+            let mut seen = std::collections::HashSet::new();
+            names.retain(|n| seen.insert(n.clone())); // (`DROP ROLE a, a` drops one, as Postgres does)
             names.iter().map(|n| Ok(Change::Drop { name: plain(n)?, if_exists })).collect()
         }
         "grant" | "revoke" => grant(&mut w, verb == "grant", rows),
@@ -660,6 +662,7 @@ fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Vec<Change>> 
     let mut privileges = vec![];
     let mut columns = vec![];
     let mut database = None; // (ON DATABASE: CLONE's alone, and the statement's own database)
+    let mut of_a_schema = false; // (GRANT ALL ON SCHEMA s)
     // (a list of privileges, or of roles: told apart by ON)
     let mut list = vec![];
     loop {
@@ -685,10 +688,14 @@ fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Vec<Change>> 
         return Ok(vec![if grant { Change::GrantRole { roles, to: users } } else { Change::RevokeRole { roles, from: users } }]);
     }
     if let Some(standing) = crate::pg_roles::standing(w, &list, grant)? {
-        return match rows {
-            Some(_) => Err(a_tables()),
-            None => Ok(vec![Change::Stands(standing)]),
-        };
+        if rows.is_some() {
+            return Err(a_tables());
+        }
+        // (a REVOKE of ALL on a database takes back the rights on it that are kept, too)
+        let kept = (!grant && standing.database.is_some() && list.iter().any(|p| p == "all")).then(|| Change::Revoke {
+            privileges: vec![Privilege::Clone, Privilege::Apply, Privilege::Approve], on: On::Lake, columns: vec![], from: standing.who.clone(), database: standing.database.clone(), rows: None,
+        });
+        return Ok([Change::Stands(standing)].into_iter().chain(kept).collect());
     }
     let kind = w.peek_word().and_then(|k| granted_kind(&k)); // (`ON CONNECTION shop`: its kind's privileges, below)
     let list = if kind.is_none() { crate::pg_roles::of_a_table(list, grant)? } else { list };
@@ -716,6 +723,7 @@ fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Vec<Change>> 
         }
         return Ok(vec![if grant { Change::Grant { privileges, on, columns, to: who, database, rows } } else { Change::Revoke { privileges, on, columns, from: who, database, rows } }]);
     } else if w.is("schema") {
+        of_a_schema = grant && privileges == Privilege::TABLE;
         w.names()?.into_iter().map(On::Schema).collect()
     } else if w.is("secret") {
         vec![On::Secret(w.name()?)]
@@ -760,7 +768,8 @@ fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Vec<Change>> 
         let (privileges, columns, who, database, rows) = (privileges.clone(), columns.clone(), who.clone(), database.clone(), rows.clone());
         if grant { Change::Grant { privileges, on, columns, to: who, database, rows } } else { Change::Revoke { privileges, on, columns, from: who, database, rows } }
     };
-    Ok(ons.into_iter().map(change).collect())
+    let told = of_a_schema.then(|| Change::Stands(crate::pg_roles::all_of_a_schema(&who)));
+    Ok(told.into_iter().chain(ons.into_iter().map(change)).collect())
 }
 
 /// What a grant's `ON DATABASE d` is on. This database's own (as it always was), or CLONE on a
@@ -797,9 +806,14 @@ pub async fn apply_each(lake: &Lake, all: Vec<Change>) -> Result<Value> {
     }
     let mut out = j!({});
     for c in all {
+        if out["unchanged"] == true {
+            break; // (CREATE USER IF NOT EXISTS … IN ROLE r, of a user who is there: left as they are)
+        }
         let mut next = apply(lake, c).await?;
-        if let (Some(notice), None) = (out.get("notice"), next.get("notice")) {
-            next["notice"] = notice.clone();
+        match (out["notice"].as_str(), next["notice"].as_str()) {
+            (Some(first), None) => next["notice"] = first.into(),
+            (Some(first), Some(then)) if first != then => next["notice"] = format!("{first}; {then}").into(),
+            _ => {}
         }
         out = next;
     }
@@ -910,7 +924,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
         Change::Revoke { privileges, on, columns, from, database, rows } => {
             let on = on_database(lake, on, database.as_deref(), &privileges)?;
             let on = resolved(lake, on).await?;
-            let mut puts = vec![];
+            let (mut puts, mut left) = (vec![], vec![]);
             for n in &from {
                 let mut u = grantee(lake, n).await?;
                 if let Some(rows) = &rows {
@@ -925,10 +939,15 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                         true => x.without_columns(&columns),
                     });
                 }
+                left.extend(crate::pg_roles::left(&u, n, &privileges, &on));
                 puts.push(put(n, &u));
             }
             lake.cat.commit(puts, &[]).await?;
-            j!({"revoked": privileges, "from": from})
+            let mut out = j!({"revoked": privileges, "from": from});
+            if !left.is_empty() {
+                out["notice"] = left.join("; ").into();
+            }
+            out
         }
         Change::GrantRole { roles, to } => {
             granted_roles(lake, &roles).await?;

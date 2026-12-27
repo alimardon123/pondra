@@ -31,6 +31,12 @@ sequence), and nothing in it is less safe. So no new right is kept.
   still see the schema or read the sequence, so it is refused with what to take back. `REVOKE EXECUTE ON FUNCTION` is refused: every user may
   still call it.
 
+- **A sequence that is no table's** gives its numbers to nobody but a superuser, so a grant on it is refused, with the `ALTER SEQUENCE …
+  OWNED BY` that makes it a table's.
+- **`REVOKE ALL ON DATABASE`** also takes back `CLONE`, `APPLY` and `APPROVE`, the rights on a database that are kept. A `REVOKE` on a table
+  or a schema takes back a grant on what it was given on, as before, and a `NOTICE` now says which others still give the role a right there.
+- **`GRANT ALL ON SCHEMA`** gives the rows of every table there, as before; in Postgres it is `USAGE` and `CREATE`. A `NOTICE` says so.
+
 It is never answered as if it had done what it didn't (invariant 676). A script that gives too little stops with a refusal, and one that
 means to take a right away never leaves it standing in silence.
 

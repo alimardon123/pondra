@@ -860,6 +860,8 @@ A statement that changes something answers with a JSON line over HTTP:
   `permission denied`, and so is a filter on a column it may not read.
 - A `GRANT` of Postgres's that asks for more than a user has here, as `CREATE` on a schema, is refused with the
   statement to use. So is a `REVOKE` of `USAGE` on a schema while the role still has rights on tables there.
+- A `REVOKE` takes back a grant on what it was given on: one on a schema leaves a grant on a table there. A notice
+  says which grants still stand.
 - A password may be the text `pg_dumpall` writes, `SCRAM-SHA-256$…`: the user keeps the password it had.
 - `DROP ROLE` takes its grants and its members with it, at once, on every node.
 - A grant that says `WHERE` is a filter on the rows, and its `REVOKE` must name the same condition to take

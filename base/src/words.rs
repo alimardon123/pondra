@@ -138,7 +138,8 @@ impl Words {
     pub fn near(&self) -> String {
         match self.0.last() {
             None => "at the end".into(),
-            Some(W::Word(w, _)) | Some(W::Str(w)) | Some(W::Num(w)) => format!("near {w}"),
+            Some(W::Str(_)) => "near a text in quotes".into(), // (never which: it may be a password, and an error is logged)
+            Some(W::Word(w, _)) | Some(W::Num(w)) => format!("near {w}"),
             Some(W::Sym(c)) => format!("near {c}"),
         }
     }

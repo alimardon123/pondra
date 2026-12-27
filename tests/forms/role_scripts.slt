@@ -13,6 +13,12 @@ statement ok
 CREATE SEQUENCE rs_q
 
 statement ok
+ALTER SEQUENCE rs_q OWNED BY rs_u.id
+
+statement ok
+CREATE SEQUENCE rs_alone
+
+statement ok
 CREATE ROLE rs_read NOLOGIN
 
 statement ok
@@ -31,6 +37,10 @@ GRANT USAGE ON SCHEMA public, rs_s TO rs_app
 
 statement ok
 GRANT USAGE, SELECT ON SEQUENCE rs_q TO rs_app
+
+# (no right on a table gives this one's numbers)
+statement error 0A000 ALTER SEQUENCE rs_alone OWNED BY t.c
+GRANT USAGE ON SEQUENCE rs_alone TO rs_app
 
 statement ok
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO GROUP rs_app
@@ -133,7 +143,7 @@ statement error 42601
 GRANT SELECT ON rs_t TO
 
 statement ok
-DROP ROLE rs_app, rs_read
+DROP ROLE rs_app, rs_app, rs_read
 
 statement error 42704
 DROP ROLE rs_app
@@ -145,7 +155,7 @@ statement ok
 DROP TABLE rs_t, rs_u
 
 statement ok
-DROP SEQUENCE rs_q
+DROP SEQUENCE rs_alone
 
 statement ok
 DROP SCHEMA rs_s

@@ -873,8 +873,11 @@ pub(crate) async fn made(lake: &Lake, name: &str) -> Result<()> {
     lake.cat.commit(vec![(key(name), crate::store::json(&s))], &[]).await.map(drop)
 }
 
-/// Refused where there is no sequence `name`, as a statement that uses one is.
-pub(crate) async fn exists(lake: &Lake, name: &str) -> Result<()> { meant(lake, name).await.map(drop) }
+/// Is the sequence `name` a table's (`OWNED BY`, an identity's), or does a table's default take from it? Refused where there is none.
+pub(crate) async fn of_a_table(lake: &Lake, name: &str) -> Result<bool> {
+    let at = meant(lake, name).await?;
+    Ok(table_of(&at.s).is_some() || !takers(at.home(lake), &at.name).await?.is_empty())
+}
 
 /// `n` values of `at` in order, out of this node's block of it, refilled at its leader as it runs out.
 async fn reserved(lake: &Lake, at: &Meant, n: usize) -> Result<Vec<i64>> {
