@@ -236,9 +236,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    of counts (0 for none), a least of least values and a greatest of greatest by the query's own functions (DataFusion's
    lose a NaN), an integer's average as its sum over its count. A BIGINT's first sums are kept in 128 bits, whatever rows
    the joins drop, and the second is refused past its range as the query's own (`checked::in_two`): DataFusion's wraps
-   round, and answered -9223372036854750810 (12-26). A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
+   round, and answered -9223372036854750810 (12-26). No argument may fail on a row the joins drop (650). A grouping with no aggregate (a DISTINCT, which would be grouped again and again), DISTINCT, FILTER or ORDER BY
    inside an aggregate, any other aggregate, a filtered dimension, and one text column alone (TPC-DS q05 was 8% slower)
    leave the plan as it was. Where the rest's groups are found by their keys' places (`few_groups::near`: whole numbers,
+   8,192 groups or fewer, 16 rows each on each core) it is grouped first by any number of keys, whatever the dimensions give the
+   grouping, and they may be filtered, as long as the joins keep half of its rows: TPC-DS q99 at SF5 57 -> 41 ms, q70
+   93 -> 49. It looks through a projection of columns as they are (the join order puts one over the joins it reorders)
    8,192 groups or fewer, 16 rows each) it is grouped first by any number of keys, whatever the dimensions give the
    grouping, and they may be filtered, as long as the joins keep half of its rows and half a
    million rows' joins are saved (q77's 300,000 were 7% slower): TPC-DS q99 at SF5 57 -> 41 ms, q70 93 -> 49. It looks through a projection of columns as they are (the join order puts one over the joins it reorders)
@@ -312,6 +315,21 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    them say it once more before the check, since a rule that makes such a step anew takes it back. A plan that misses a
    sort gets it at the check (`Met`), where it was refused. An operator of ours that puts out NULLs or repeats rows says
    so in its own properties. `cargo test --lib true_orders::`, tests/forms/true_orders.slt
+655. **The rows of a LIMIT and an OFFSET are cut by their own order, and then sorted by another** (`cut_first.rs`).
+   `EnsureRequirements` hands a sort down through every step that keeps its input's order, a limit too, which then cuts
+   other rows: `SELECT * FROM (SELECT * FROM t ORDER BY a OFFSET 6) q ORDER BY b` left out the first six by `b`. `Placed`
+   (522) places the sorts of a limit below an order that is asked for by itself, and hands the rule one step with nothing
+   below it. A step of ours that leaves rows out by the order they come in asks for that order (`required_input_ordering`),
+   or is held so too. Nor does the rule see the steps over a sort that the answer or a limit takes the rows of: `SELECT
+   upper(name) FROM (SELECT * FROM t ORDER BY a) q` dealt them out to every core, and gave them as they came. A test of an
+   order needs more rows than one batch, or batches of two. `cargo test --lib cut_first::`, tests/forms/cut_first.slt
+656. **A merge join's condition reads the columns it names** (`merge_joins.rs`). A query run again because memory ran out
+   (`query::frugal`) joins by sort-merge joins, which nothing else plans, so what is wrong in one is a wrong answer only under
+   load: DataFusion's moved a projection below such a join and left its condition reading the old places (a sum of 830 for 3,240
+   under 16 MB), read a turned join's columns side for side, and passed over a condition that names no column. No rule goes
+   through one that asks a condition (`around`), and `Conditions` puts each as the join reads it. A new way to run a query again
+   passes every record that way too: `PONDRA_SQL_OPTIONS=datafusion.optimizer.prefer_hash_join=false` and `tools/forms_check.py`.
+   `cargo test --lib merge_joins::`, tests/forms/merge_joins.slt
 486. **A subquery's ORDER BY holds for what reads its rows in turn** (`kept_order.rs`). DataFusion's planner drops it
    (`enable_subquery_sort_elimination`, off in `optimize::config`), and nothing below asks for an order nobody said. `kept`
    reads each statement's and each view's plan as it is made (`engine::planned_in`): the statement's own answer through
@@ -463,6 +481,17 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    one of their own, are not kept: the rest of the input goes to DataFusion's partial aggregate, as all of it does whose groups aren't
    known to be few (481: TPC-DS q57 found 8,192 of its 76,000 first and was 4% slower).
    `cargo test --lib texts::`, `few_groups::`
+650. **A plan that rests on its tables' counts may fail, never answer wrong, and its statement is then run again without them**
+   (`undecided::safe_early`, `frugal::rest`, `query::frugally`). A grouping put before the joins (478) works its arguments out for rows
+   the joins drop, so none may fail on one: by the types, or, for `a - b` of two BIGINTs, by the least and greatest value the table's
+   counts give each column. A row in the log may lie outside those. The arithmetic is checked as everywhere, so such a row fits all the
+   same or is refused (22003); and a first try that rests on counts and is refused is planned again by the types alone, and answers, or
+   fails, as it is written. Only a first try goes by counts (`frugal::trying`, which `frugally` alone says): nothing runs a member's step,
+   a change's rows or a kept plan again, and members must plan alike. Such an answer is handed to its door in pieces only where its first row
+   waits for every grouping put early to end (`eager::settled`: not a UNION ALL's other half), and a refusal for memory or a spill's room
+   has it run again too. A second try for memory puts no grouping early. A page's staged INSERT goes by the types alone: what
+   it has staged can't be taken back.
+   `cargo test --lib a_number_past_its_type_early_has_the_statement_run_as_written`, `safe_early_by_counts_only_in_a_first_try`
 594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
    only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
    first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
@@ -483,3 +512,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `WITH RECURSIVE … UNION` keeps the rows whose numbers go up: with entries of half a hash, a row that shared one was numbered
    after its batch, and the rows between were lost. An entry holds the whole hash, or what its equality is decided by.
    `cargo test -p datafusion-physical-plan --lib groups_are_numbered_in_the_order_they_are_met`
+625. **A JOIN is a page's LEFT JOIN only by a FOREIGN KEY that holds for every row read** (`linked.rs`). `ORDER BY o.id DESC LIMIT 20`
+   over `JOIN customers c ON c.id = o.customer` takes its twenty orders before the join, so none of them may be one the join drops:
+   the key is enforced and proven (not NOT VALID), its ON holds each of its columns to its own of the parent's and says nothing else, the
+   parent is the whole table and both are read as of one commit (`query::links_of`: another version, a row filter, a transaction
+   that wrote say none), and the orders that name no customer are left out by a filter.
+   What would take a parent and leave its child is refused or checked (TRUNCATE, a TTL, SWAP, CREATE OR REPLACE: 0A000; RESTORE: 23503),
+   and a child brought back by UNDROP has its key unproven.
+   `cargo test --lib a_page_over_a_foreign_key` (both tests), tests/forms/page_linked.slt
