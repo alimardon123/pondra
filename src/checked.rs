@@ -995,9 +995,10 @@ impl AggregateUDFImpl for CheckedSum {
     }
     // (`sum(x + 1)` as `sum(x) + count(x)`, and a sum read from a file's statistics, as DataFusion's: ClickBench's 90 sums)
     fn simplify_expr_op_literal(&self, agg: &AggregateFunction, arg: &Expr, op: Operator, lit: &Expr, arg_is_left: bool) -> Result<Option<Expr>> {
-        match self.half {
-            Some(_) => Ok(None),
-            None => self.sum.inner().simplify_expr_op_literal(agg, arg, op, lit, arg_is_left),
+        match (&self.half, lit) {
+            (Some(_), _) => Ok(None),
+            (None, Expr::Literal(ScalarValue::Decimal128(Some(_), ..), _)) => Ok(of_its_sum(agg, arg, op, lit, arg_is_left)),
+            _ => self.sum.inner().simplify_expr_op_literal(agg, arg, op, lit, arg_is_left),
         }
     }
     fn value_from_stats(&self, args: &StatisticsArgs) -> Option<ScalarValue> {
@@ -1005,6 +1006,22 @@ impl AggregateUDFImpl for CheckedSum {
     }
     fn documentation(&self) -> Option<&Documentation> {
         self.sum.inner().documentation()
+    }
+}
+
+/// A sum of `arg` and a DECIMAL constant, `arg <op> lit` (`lit <op> arg` where `arg` isn't on the left), as one made of `sum(arg)`: DECIMALs
+/// add up exactly in any order. (Not a BIGINT's `sum(x - c)`: that may be asked just because `sum(x)` is past a BIGINT.)
+fn of_its_sum(agg: &AggregateFunction, arg: &Expr, op: Operator, lit: &Expr, arg_is_left: bool) -> Option<Expr> {
+    let mut sum = agg.clone();
+    sum.params.args = vec![arg.clone()];
+    let sum = Expr::AggregateFunction(sum);
+    let each = || lit.clone() * datafusion::logical_expr::cast(datafusion::functions_aggregate::count::count(arg.clone()), DataType::Decimal128(20, 0));
+    match op {
+        Operator::Plus => Some(sum + each()),
+        Operator::Minus if arg_is_left => Some(sum - each()),
+        Operator::Minus => Some(each() - sum),
+        Operator::Multiply => Some(sum * lit.clone()),
+        _ => None,
     }
 }
 
@@ -1382,6 +1399,30 @@ pub(crate) mod tests {
         ] {
             assert_eq!(super::settled(&e), may, "{e}");
             assert_eq!(super::arithmetic(&(e.clone() + lit(1i64))), may, "{e} + 1");
+        }
+    }
+
+    /// Sums of one DECIMAL column and constants are made of the column's one sum (`of_its_sum`), and each has the value and the type it
+    /// has alone: with NULLs, of no row, of groups with neither.
+    #[tokio::test]
+    async fn sums_of_a_column_and_constants_are_made_of_its_sum() {
+        let ctx = session();
+        ctx.sql("CREATE TABLE t AS SELECT x % 7 k, CASE WHEN x % 7 > 1 OR x % 7 = 1 AND x % 2 = 0 THEN CAST(x % 1000 AS DECIMAL(15, 2)) / 8 - 50 END::DECIMAL(15, 3) q FROM generate_series(1, 5000) s(x)").await.unwrap().collect().await.unwrap();
+        let sums = ["sum(q)", "sum(q + 1)", "sum(2 + q)", "sum(q - 2.5)", "sum(0.0001 - q)", "sum(q * 1.25)", "sum(-3 * q)", "sum(q * 0)"];
+        for from in ["FROM t", "FROM t WHERE k > 7", "FROM t WHERE k = 0", "FROM t GROUP BY k ORDER BY k", "FROM t WHERE k > 7 GROUP BY k ORDER BY k"] {
+            let of = async |list: &str| {
+                let df = ctx.sql(&format!("SELECT {list} {from}")).await.unwrap();
+                let (types, plan) = (df.schema().fields().iter().map(|f| f.data_type().clone()).collect::<Vec<_>>(), format!("{}", df.clone().into_optimized_plan().unwrap().display_indent()));
+                let schema = df.schema().inner().clone();
+                (types, plan, datafusion::arrow::compute::concat_batches(&schema, &df.collect().await.unwrap()).unwrap())
+            };
+            let (types, plan, all) = of(&sums.join(", ")).await;
+            let aggregate = plan.lines().find(|l| l.trim_start().starts_with("Aggregate:")).unwrap();
+            assert_eq!(aggregate.matches("sum(").count(), 1, "{plan}");
+            for (i, sum) in sums.iter().enumerate() {
+                let (alone, _, one) = of(sum).await;
+                assert_eq!((&types[i], all.column(i)), (&alone[0], one.column(0)), "{sum} {from}");
+            }
         }
     }
 
