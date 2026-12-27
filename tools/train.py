@@ -151,12 +151,19 @@ def final(job):
     return not job["name"].startswith(FLAKY) and any(s.get("conclusion") in RED for s in job.get("steps") or [])
 
 
+def sections(log):
+    """The harness's sections that failed, as its last line says them (`harness all: failed: upkeep, spill`)."""
+    said = re.search(r"harness \w+: failed: ([\w ,]+)", log)
+    return set(said[1].strip().split(", ")) if said else set()
+
+
 def pointed(log):
     """The files a job's log blames: where a compile error or a lint that failed points (`--> src/x.rs:3:5`, not a
     warning's), where a failed unit test panicked (`panicked at src/x.rs:3:5`), the files that hold that test's
-    module (`x::y::tests::name`: src/x/y.rs, src/x/y/mod.rs, src/x.rs), and a file a check's error names in
-    brackets (size_check.py's `over its budget of 167,000,000 (tools/size-budget.txt)`)."""
-    files, block, test = set(), None, None
+    module (`x::y::tests::name`: src/x/y.rs, src/x/y/mod.rs, src/x.rs), a file a check's error names in
+    brackets (size_check.py's `over its budget of 167,000,000 (tools/size-budget.txt)`), and the harness's own where a
+    section of it failed."""
+    files, block, test = {"tools/harness.py"} if sections(log) else set(), None, None
     for line in re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines():
         line = re.sub(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ", "", line)   # (GitHub's timestamp on each line)
         if m := re.match(r"(error|warning)\b", line):
@@ -312,9 +319,22 @@ class Train:
                 return True
         return False
 
-    def as_main(self, failed, tip):
-        """Main's latest run that ran, when it failed every one of these jobs too (else None): then they aren't the
-        train's, and it waits for main's next run. A job that fails in the train alone is the train's, judged now.
+    def sections(self, run_id, names):
+        """The harness's sections that failed in these jobs of a run; none where no log says."""
+        found = set()
+        for j in self.jobs(run_id):
+            if j["name"] in names and "harness" in j["name"] and j["conclusion"] in RED:
+                try:
+                    found |= sections(self.gh.log(j["id"]))
+                except GitHubError as e:
+                    say(f"no log of {j['name']}: {e}")
+        return found
+
+    def as_main(self, run, failed, tip):
+        """Main's latest run that ran, when it failed every one of these jobs of the train's `run` too (else None): then
+        they aren't the train's, and it waits for main's next run. A job that fails in the train alone is the train's,
+        judged now, and so is a section of the harness (on 12-27 main's `upkeep` failed, and in the same job the train's
+        `compacting`, a bound in milliseconds: ten PRs waited an hour for a main that was fine there).
         Main's next run comes with a landing, and none comes while the train waits, so a red run of main's older than
         the cut is started again, once: green, the train is judged; red again, main needs a fix of its own (`mend`)."""
         # (not the night's, which builds macOS and Windows alone and tests nothing the train did)
@@ -322,6 +342,9 @@ class Train:
         ran = next((r for r in runs if self.ours(r) and r["head_branch"] == "main" and r["status"] == "completed"
                     and r["conclusion"] not in ("cancelled", "skipped")), None)
         if ran is None or not set(failed) <= set(self.failed_jobs(ran["id"])):
+            return None
+        ours, mains = self.sections(run["id"], failed), self.sections(ran["id"], failed)
+        if mains and not ours <= mains:
             return None
         newest = next(r for r in runs if self.ours(r) and r["head_branch"] == "main")
         if newest["status"] == "completed" and stamp(newest["created_at"]) < int(git("log", "-1", "--format=%ct", tip)):
@@ -584,7 +607,7 @@ class Train:
         if run["status"] != "completed":
             if not final:
                 return self.going(merges, runs, ends, by_number, first, tip)
-            if red := self.as_main(final, tip):
+            if red := self.as_main(run, final, tip):
                 return self.mend(red, final, set(by_number))
             # A check that can't flake failed: the rest of the run changes nothing, so it stops and is judged now.
             self.cancel(run)
@@ -602,7 +625,7 @@ class Train:
             self.write("POST", f"repos/{self.repo}/actions/runs/{run['id']}/rerun-failed-jobs")
             self.waiting = True
             return say(f"rerun the train's failed jobs: {', '.join(failed)}")
-        if red := self.as_main(failed, tip):
+        if red := self.as_main(run, failed, tip):
             # Not a wait on the train's own run: main's next run, a landing's or as_main's, steps again when it ends.
             return self.mend(red, failed, set(by_number))
         return self.halve(prs, run, failed, heads)
