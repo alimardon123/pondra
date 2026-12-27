@@ -62,7 +62,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `Utf8View` slice otherwise carries every string of the batch it was cut from.
 36. **A key range holds its NULLs once.** The first range holds every NULL of the key: a piece
    that may hold one (`DataFile::nulls` lists the column, or doesn't say) is read by the first
-   node too, and every node filters to its range (`ranges::overlaps`, `Range::expr`). A tiered
+   node too, and every node filters to its range (`ranges::overlaps`, `Range::expr`), but for a file whose
+   values, and NULLs, all lie in it (`Range::holds`). A tiered
    file holding NULL keys went only to the node owning its range, and the NULLs were lost.
 37. **`Ranged` means co-located by value, and only a column traced unchanged from its slice is a
    range key** (`spmd::ranged`): through projections, filters, aggregations' groups and joins — but

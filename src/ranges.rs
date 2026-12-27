@@ -376,7 +376,7 @@ mod tests {
         let text = |c: &str| (c.to_string(), "Utf8".to_string());
         let columns = vec![("n".to_string(), "Int64".to_string()), text("k"), text("u"), text("v"), text("doc"), text("mood")];
         let sql_types = [("u", "uuid"), ("v", "varchar(9)"), ("doc", "jsonb")].map(|(c, t)| (c.to_string(), t.to_string())).into();
-        let enums = [("mood".to_string(), crate::store::Enum { of: None, labels: vec!["sad".into(), "ok".into()] })].into();
+        let enums = [("mood".to_string(), crate::types::Enum { of: None, labels: vec!["sad".into(), "ok".into()] })].into();
         let meta = TableMeta::made(crate::store::Made { columns, sql_types, enums, ..Default::default() });
         let words = ["n", "k", "u", "v", "doc", "mood"].map(String::from).into();
         assert_eq!(named(&meta, &words).unwrap().into_iter().map(|(c, _)| c).collect::<Vec<_>>(), ["n", "k", "u", "v"]);
