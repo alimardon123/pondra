@@ -344,7 +344,7 @@ pub(crate) async fn run(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::
     let meta = lake.cat.meta(&table_key(view)).await?.context("view without table")?;
     let stands = meta.columns().eq(before.columns()) && !rerun::moved_since(lake, seen, lake.visible(), &[view.to_string()]).await?;
     ensure!(stands, "materialized view {view}: its rows moved while its run worked out their versions; the next run works them out again");
-    let did = rerun::commit(lake, seq, view, crate::views::job_id(view, v), &meta, vec![old], vec![new], done, upto, waited, tick).await?;
+    let did = rerun::commit(lake, seq, view, crate::views::job_id(view, v), &meta, vec![old], vec![new], done, upto, waited, tick, false).await?;
     Ok(Some((upto, did)))
 }
 
