@@ -9940,6 +9940,12 @@ def rewrites():
     cat.load_table("default.t").overwrite(pa.table({"id": pa.array([150], pa.int64()), "v": ["replaced"]}), overwrite_filter="id >= 150")
     checks["an overwrite with a filter (a delete's snapshot and an append's, one commit)"] = \
         q("SELECT count(*) AS n, max(id) AS hi, count(*) FILTER (WHERE v = 'replaced') AS r FROM t") == [{"n": 50, "hi": 150, "r": 1}]
+    # (a DELETE takes a file whole whose every row its bounds match, so a manifest says which columns hold a NULL)
+    q("CREATE TABLE gaps (n BIGINT, region VARCHAR) WITH (publish = 'iceberg', partition_by = 'region')")
+    q("INSERT INTO gaps VALUES (1, 'eu'), (NULL, 'eu'), (30, 'eu'), (2, 'us'), (NULL, 'us')")
+    q("CHECKPOINT")
+    cat.load_table("default.gaps").delete("n <= 22")
+    checks["PyIceberg's DELETE leaves the rows whose value is NULL"] = q("SELECT n, region FROM gaps ORDER BY n NULLS LAST, region") == [{"n": 30, "region": "eu"}, {"n": None, "region": "eu"}, {"n": None, "region": "us"}]
     cat.load_table("default.t").append(pa.table({"id": pa.array([5001], pa.int64()), "v": ["published"]}))
     stale = cat.load_table("default.t")  # (read before the next row)
     q("INSERT INTO t VALUES (5000, 'in the log')")  # (tiering far off: in the log, not in any file)
