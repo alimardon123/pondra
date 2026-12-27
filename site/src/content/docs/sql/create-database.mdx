@@ -99,7 +99,8 @@ UNDROP SCHEMA name;
 
 -- A database beside this lake, or a branch of it
 CREATE DATABASE [IF NOT EXISTS] name [LOCATION 'dir']
-  [CLONE base [WITH (schemas = (s, …))] [WITH NO DATA]];
+  [CLONE base [WITH (schemas = (s, …))] [WITH NO DATA]]
+  [WITH (catalog_collation = 'postgres' | 'case_insensitive', …)];
 
 -- Copies the tables the base changed into a branch
 ALTER DATABASE name REFRESH [t, …];
@@ -110,6 +111,11 @@ ALTER DATABASE name SET (approval = true | false);
 ALTER DATABASE name SET (self_approval = true | false);
 ALTER DATABASE name SET (binding = 'object' | 'name');
 ALTER DATABASE name RESET (binding);
+
+-- Says how names are found: CURRENT is the database you are in
+ALTER DATABASE name | CURRENT
+  SET (catalog_collation = 'postgres' | 'case_insensitive')
+  | RESET (catalog_collation);
 
 -- Moves a lake that is held in memory
 ALTER DATABASE name SET LOCATION 'folder' | 's3://…';
@@ -148,6 +154,7 @@ Each statement changes one thing. A name is letters, digits, `_` and `-`.
 | [Bring a branch up to date](#bring-a-branch-up-to-date) | Copies a table the base changed into the branch. |
 | [Protect a database](#protect-a-database) | Stops a project's objects changing except by an apply. |
 | [Choose how renames are followed](#choose-how-renames-are-followed) | Sets whether readers of a renamed table follow the object or its name. |
+| [Find names in any letters](#find-names-in-any-letters) | Sets whether `customerid` finds a column made as `CustomerID`. |
 | [Move a lake in memory](#move-a-lake-in-memory) | Moves a lake that is held in memory to a folder or a bucket. |
 | [Drop a database](#drop-a-database) | Drops a branch, and keeps it for 7 days. `PURGE` deletes it at once. |
 | [Bring back a database](#bring-back-a-database) | Brings a dropped branch back, while it is kept. |
@@ -372,6 +379,72 @@ ALTER DATABASE prod SET (binding = 'name');
 -- Put back the default
 ALTER DATABASE prod RESET (binding);
 ```
+
+### Find names in any letters
+
+Sets `catalog_collation` to `'postgres'` or `'case_insensitive'`. It decides whether a name finds a table
+or a column that was made in other letters.
+
+- `postgres` is what you get when nothing is said. A name with no double quotes is read in lower case,
+  and one in double quotes as it is written. A column made as `"CustomerID"` needs its quotes each time.
+- `case_insensitive` finds a name in any letters, as SQL Server and Azure SQL do. A name keeps the
+  letters it was made with, and an answer is headed by them.
+
+**When to use it:** your tables come from a system that writes names like `CustomerID`, and nobody
+wants to put them in quotes.
+
+```sql
+-- A database whose names are found in any letters
+CREATE DATABASE shop WITH (catalog_collation = 'case_insensitive');
+
+-- Make it the database a plain name means
+USE shop;
+
+-- A table keeps the letters it is made with
+CREATE TABLE Orders (CustomerID INT PRIMARY KEY, Total DECIMAL(10, 2));
+
+INSERT INTO orders (customerid, TOTAL) VALUES (1, 10), (2, 20.5);
+
+-- Every name here is in other letters
+SELECT customerid, total FROM ORDERS WHERE CUSTOMERID = 2;
+
+-- Let go of the database again
+DETACH shop;
+```
+
+```text
++------------+-------+
+| CustomerID | Total |
++------------+-------+
+| 2          | 20.50 |
++------------+-------+
+```
+
+The setting can also be turned on where tables are already. `CURRENT` is the database the statement is
+run on.
+
+```sql norun
+-- Names are found in any letters from here on
+ALTER DATABASE CURRENT SET (catalog_collation = 'case_insensitive');
+
+-- Read names as Postgres does again
+ALTER DATABASE CURRENT RESET (catalog_collation);
+```
+
+- Tables that were there keep their names, in lower case unless they were made in quotes.
+- The setting is for the names of schemas, tables, views, columns, measures and constraints. The name of
+  a function, a user or a connection is read as Postgres reads it.
+- Two names that differ by case alone are one name, so a second is refused: `42P07` for a table and
+  `42701` for a column.
+- Turning it on is refused (`55000`) while two names in the database differ by case alone. The message
+  names each pair to rename.
+- `RESET (catalog_collation)` turns it off, with a notice of the names that need their double quotes from
+  then on. Nothing is rewritten either way.
+- A statement reads every name as the database it is run on does, another database's too.
+- Text is compared as before: `'Ann' = 'ann'` is false. Its own setting is `collation`, which takes only
+  `case_sensitive` so far, so compare `lower(name)`.
+- `SHOW catalog_collation` answers the database's value, and so does
+  [`pondra.settings`](/pondra/sql/system-tables/).
 
 ### Move a lake in memory
 

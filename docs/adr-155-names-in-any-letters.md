@@ -32,8 +32,8 @@ only way.
 7. **A name that can't be told is asked of the planner, and refused where it can't tell either.** The columns of a file, a table function or a
    PIVOT are the planner's to say; it is asked only where a name needs them. One that a query around has, beside a relation whose columns
    nobody knows, is refused (42702) and wants its table's name before it: read as the outer one, it could be another column without a word.
-8. **It moves the lake to a format of its own** (`format::ANY_CASE`), by that statement alone: a node from before would find no `customerid`, and would make `orders` beside
-   `Orders`.
+8. **It moves the lake to a format of its own** (`format::ANY_CASE`), by that statement alone: a node from before would find no `customerid`,
+   and would make `orders` beside `Orders`.
 
 ## What was weighed
 
@@ -47,4 +47,7 @@ only way.
 - With the setting on, 8,868 of the 8,876 records of `tests/forms` answer the same; the other eight state what differs by design (`"Id"` beside
   `id`). With every name's letters changed at random, those that differ show the letters or compare a name as text.
 - A function's, a type's, a user's, a connection's and a database's name, a setting's and a struct's field are read as before.
+- The keys of a row that is sent as JSON (`/append`, a Kafka message) are data, matched as they are written: `customerid` is refused beside
+  `CustomerID`, as a key no column has. An unknown name in a batch is refused by name, so nothing goes missing.
+- A task's, a function's and a procedure's text made under the setting has its names in quotes, as a view's has: turned off, they go on.
 - Tests: `as_stored::tests`, `name_case::tests`, `tests/forms/name_case.slt`, `tools/upgrade_check.py` (the format).

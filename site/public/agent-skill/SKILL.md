@@ -320,8 +320,10 @@ Beside PostgreSQL's statements (`SELECT`, `INSERT`, `CREATE TABLE`, `CREATE VIEW
 | `CREATE CONNECTION`, `CREATE OR REPLACE CONNECTION` | makes a connection: CREATE [OR REPLACE] CONNECTION [IF NOT EXISTS] name TYPE t [WITH (option = value, …)] |
 | `CREATE DATABASE IF NOT EXISTS … CLONE` | a branch, unless a database of its name is there |
 | `CREATE DATABASE IF NOT EXISTS … LOCATION` | a database in a folder, unless one of its name is there |
+| `CREATE DATABASE IF NOT EXISTS … WITH` | a database with settings of its own, unless one of its name is there |
 | `CREATE DATABASE … CLONE` | a branch of a database, copying none of its files (ADR-047) |
 | `CREATE DATABASE … LOCATION` | a database in a folder of its own, or a branch there |
+| `CREATE DATABASE … WITH` | a database with settings of its own (ALTER DATABASE … SET's) |
 | `CREATE EXTERNAL TABLE` | a stored view of files (DataFusion's words) |
 | `CREATE FUNCTION` | a function: SQL, or Python (LANGUAGE python) |
 | `CREATE IDENTITY PROVIDER` | an identity provider whose tokens sign users in (ADR-062) |
