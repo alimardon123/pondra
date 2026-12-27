@@ -14,7 +14,11 @@ pub mod function;
 #[cfg(feature = "lake")]
 pub mod statement;
 
-/// The templates' extension: its register lines, as their owning extensions hold them, one each.
+/// The file format's register line, in every unit test's build (`lib.rs`, `built_in`): a table there may be of a format that numbers no
+/// rows, as Vortex's doesn't.
+pub static FORMAT: BuiltIn = BuiltIn { name: "entry_templates_format", requires: &[], register: |r| r.section_mut::<crate::file_formats::FileFormats>().add(&file_format::TEMPLATE) };
+
+/// The templates' extension: its other register lines, as their owning extensions hold them, one each.
 pub static TEMPLATES: BuiltIn = BuiltIn {
     name: "entry_templates",
     #[cfg(feature = "lake")]
@@ -26,7 +30,6 @@ pub static TEMPLATES: BuiltIn = BuiltIn {
             function::register(&ctx);
             ctx
         });
-        r.section_mut::<crate::file_formats::FileFormats>().add(&file_format::TEMPLATE);
         #[cfg(feature = "lake")]
         r.section_mut::<crate::statements::Statements>().add(&statement::TEMPLATE);
     },

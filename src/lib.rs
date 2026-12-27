@@ -612,6 +612,8 @@ pub(crate) fn built_in() -> &'static registry::Built {
         &sharing::SHARING_DOOR,
         #[cfg(feature = "doors")]
         &origins::WEB_ORIGINS,
+        #[cfg(test)]
+        &entry_templates::FORMAT,
     ] };
     &BUILT_IN
 }

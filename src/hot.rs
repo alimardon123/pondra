@@ -1246,7 +1246,7 @@ impl TableProvider for HotFiles {
                 None => df,
             };
             let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-            plans.push(gated(df.select_columns(&names)?.create_physical_plan().await?, &holder)?);
+            plans.push(gated(told(df.select_columns(&names)?.create_physical_plan().await?, &self.known)?, &holder)?);
         }
         drop(holder); // (its copies are in the plan's files: the loads wait for them; with no file to carry it, they start now)
         // (queries come first: what they hold now is off the cache's budget, so a node under load keeps its memory for them,
@@ -1378,11 +1378,20 @@ pub fn known(stats: &datafusion::common::Statistics, schema: &Schema) -> HashMap
 /// batches are told. The footers hold no distinct counts, so a GROUP BY over a table read cold was sized
 /// at every input row, and a join built the big side instead of the groups.
 fn told(plan: Arc<dyn ExecutionPlan>, known: &HashMap<String, Known>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-    let Some(scan) = plan.downcast_ref::<DataSourceExec>() else { return Ok(plan) };
-    let Some(config) = scan.data_source().downcast_ref::<FileScanConfig>() else { return Ok(plan) };
     if known.values().all(|k| k.distinct.is_none()) {
         return Ok(plan);
     }
+    Ok(crate::optimize::execs_up(plan, &mut |node| {
+        Ok(match told_one(&node, known) {
+            Some(told) => Transformed::yes(told),
+            None => Transformed::no(node),
+        })
+    })?.data)
+}
+
+/// `told` of the one scan `plan`: None where it is another step.
+fn told_one(plan: &Arc<dyn ExecutionPlan>, known: &HashMap<String, Known>) -> Option<Arc<dyn ExecutionPlan>> {
+    let config = plan.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref::<FileScanConfig>()?;
     // (the statistics are the whole table's columns, unprojected: the file groups' and the config's alike)
     let names: Vec<String> = config.file_source.table_schema().table_schema().fields().iter().map(|f| f.name().clone()).collect();
     let fill = |stats: &Statistics| {
@@ -1400,7 +1409,7 @@ fn told(plan: Arc<dyn ExecutionPlan>, known: &HashMap<String, Known>) -> datafus
         None => g.clone(),
     }).collect();
     let built = FileScanConfigBuilder::from(config.clone()).with_file_groups(groups).with_statistics(fill(&config.statistics())).build();
-    Ok(DataSourceExec::from_data_source(built))
+    Some(DataSourceExec::from_data_source(built))
 }
 
 /// A scan's plan with each file it reads holding the scan's gate (`Gate`), as a typed extension of the file: the loads the
