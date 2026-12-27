@@ -1514,7 +1514,7 @@ impl Zoned {
     /// The type said where the function's own is `t`.
     fn said(&self, t: DataType) -> DataType {
         match t {
-            DataType::Timestamp(unit, None) if self.zone.is_some() || self.name() == "to_timestamp" => DataType::Timestamp(unit, Some("+00:00".into())),
+            DataType::Timestamp(unit, None) if self.zone.is_some() || self.inner.name() == "to_timestamp" => DataType::Timestamp(unit, Some("+00:00".into())),
             t => t, // (`from_unixtime(n, zone)` names its own)
         }
     }
