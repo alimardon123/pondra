@@ -169,3 +169,9 @@ query I
 SELECT nb.id FROM nb WHERE (SELECT 5 FROM nj WHERE nj.id = nb.id) IS NULL ORDER BY nb.id
 ----
 3
+
+# `* EXCLUDE (id)` leaves out every table's `id`, as in DuckDB
+query II
+SELECT * EXCLUDE (id) FROM (VALUES (1, 2)) a(id, n) JOIN (VALUES (1, 3)) b(id, m) ON a.id = b.id
+----
+2 3
