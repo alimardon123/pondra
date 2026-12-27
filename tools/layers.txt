@@ -426,6 +426,7 @@ outer_totals engine
 users engine
 vars engine
 versions engine
+view_changes engine
 views engine
 view_clauses engine
 with_writes engine

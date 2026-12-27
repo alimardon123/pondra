@@ -521,6 +521,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod vend;
 #[cfg(feature = "lake")] mod vars;
 #[cfg(feature = "lake")] mod views;
+#[cfg(feature = "lake")] mod view_changes; // (what changed in a live view of totals: each group once, as its newest row, ADR-213)
 #[cfg(feature = "lake")] mod rejects; // (the rows views' expectations drop, kept for review: `pondra.rejects`)
 #[cfg(feature = "lake")] mod write;
 // The registry's statements section: a statement an extension adds, read by `write::parse` at one place.

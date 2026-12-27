@@ -270,3 +270,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    that comes out NULL, and nothing else written with it. Its old rows are whole: a keyed table's are read by its written keys as of the commit
    before (`rerun::Written::rows`), under the lake's lock, the first table's appends held (`views::holding`). Else the groups or rows it touches are
    worked out again. `views_that_join_keyed_tables_take_each_change`, `views_of_joined_tables_are_their_queries`.
+684. **The changes of a live view of totals are read from which groups its log says a commit touched, and each group's row from the view at one commit**
+   (`view_changes`, ADR-213): a group whose newest touch is past that commit is left for the next read, never given with a row it doesn't have yet, and a
+   fold that passes meanwhile has it read again. So whoever applies each row by its key, an `upsert` or a `delete`, and goes on from the last commit it read has the
+   view's answer. Refused where one group's touch doesn't say which rows change: a LIMIT, a window over the groups, an answer without its keys.
+   `a_reader_of_a_live_views_changes_has_its_answer`.

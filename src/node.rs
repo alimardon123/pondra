@@ -6029,6 +6029,111 @@ mod tests {
         .await
     }
 
+    /// The changes of a live view of totals (ADR-213, invariant 684): a reader that takes them from the last commit it read, and
+    /// puts each `upsert` in its group's place and takes each `delete` out, has the view's own answer after every write, whatever
+    /// the write did to its groups, a fold of its log between two reads, and a read of several commits at once. Each group comes once.
+    #[test]
+    fn a_reader_of_a_live_views_changes_has_its_answer() {
+        on_big_stack(view_changes_steps);
+    }
+
+    async fn view_changes_steps() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE t (id BIGINT PRIMARY KEY, k VARCHAR, r DOUBLE, x INT, at TIMESTAMP)").await;
+            run("INSERT INTO t VALUES (1, 'a', 0.0, 1, '2026-01-01 10:00:00'), (2, 'b', 1.5, 2, '2026-01-01 11:00:00'), (3, NULL, -0.0, 3, NULL)").await;
+            run("CREATE TABLE names (k VARCHAR PRIMARY KEY, name VARCHAR)").await;
+            run("INSERT INTO names VALUES ('a', 'Ann'), ('b', 'Bob')").await;
+            // (each view, its columns that are its group, and the rest)
+            let views = [
+                ("plain", "k", "n, s", "SELECT k, count(*) AS n, sum(x) AS s FROM t GROUP BY k"),
+                ("named", "place", "u, a, m", "SELECT upper(k) AS u, k AS place, round(avg(x), 2) AS a, max(x) AS m FROM t GROUP BY k HAVING count(*) > 1"),
+                ("hours", "h", "n", "SELECT date_trunc('hour', at) AS h, count(x) AS n FROM t GROUP BY 1"),
+                ("floats", "r, k", "lo", "SELECT r, k, min(x) AS lo FROM t GROUP BY r, k"),
+                ("small", "d", "n", "SELECT CAST(x AS SMALLINT) AS d, count(*) AS n FROM t GROUP BY CAST(x AS SMALLINT)"),
+                ("each", "k", "k", "SELECT DISTINCT k FROM t"),
+                ("joined", "name", "s", "SELECT names.name, sum(t.x) AS s FROM t JOIN names ON t.k = names.k GROUP BY names.name"),
+            ];
+            for (name, .., query) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
+            }
+            let shown = |columns: &str| columns.split(", ").map(|c| format!("coalesce({c}::VARCHAR, '-')")).collect::<Vec<_>>().join(" || '|' || ");
+            let mut read: Vec<(u64, std::collections::BTreeMap<String, String>)> = views.iter().map(|_| (0, Default::default())).collect();
+            let writes = [
+                "SELECT 1", // (what the views were made with)
+                "INSERT INTO t VALUES (4, 'a', 0.0, 10, '2026-01-01 10:30:00'), (5, 'c', 2.5, 5, '2026-01-02 00:00:00')",
+                "UPDATE t SET x = 7 WHERE id = 1",
+                "UPDATE t SET k = 'c' WHERE id = 2", // (a group of one row moves: b is gone)
+                "DELETE FROM t WHERE k = 'c'",
+                "CHECKPOINT",
+                "INSERT INTO t VALUES (6, 'b', NULL, 1, NULL)",
+                "INSERT OR REPLACE INTO t VALUES (6, 'd', -0.0, 1, NULL), (7, 'a', 1.0, NULL, NULL)",
+                "UPDATE names SET name = 'Anna' WHERE k = 'a'",
+                "BEGIN; INSERT INTO t VALUES (8, 'e', 9, 9, NULL); DELETE FROM t WHERE id = 8; COMMIT",
+                "CHECKPOINT",
+                "UPDATE t SET x = x + 1",
+                "INSERT INTO t SELECT n, 'g' || n % 7, n % 3, n, NULL FROM generate_series(100, 400) g(n)",
+                "DELETE FROM t WHERE id > 100",
+                "REFRESH MATERIALIZED VIEW plain",
+                "DELETE FROM t",
+                "INSERT INTO t VALUES (1, 'a', 0, 4, NULL)",
+            ];
+            for (n, write) in writes.iter().enumerate() {
+                run(write).await;
+                for ((name, key, rest, _), (after, mirror)) in views.iter().zip(&mut read) {
+                    if n % 3 == 1 && *name != "plain" {
+                        continue; // (these read two commits and more at once, now and then)
+                    }
+                    let changes = run(&format!("SELECT _change_type || '~' || _version || '~' || {} || '~' || coalesce({}, '-') FROM changes({name}) WHERE _version > {after} ORDER BY _version", shown(key), shown(rest))).await;
+                    let mut groups = std::collections::BTreeSet::new();
+                    for line in changes.lines().filter(|l| !l.is_empty()) {
+                        let [kind, version, group, row] = line.split('~').collect::<Vec<_>>()[..] else { panic!("{line}") };
+                        assert!(groups.insert(group.to_string()), "{name} after {write}: {group} twice\n{changes}");
+                        *after = (*after).max(version.parse().unwrap());
+                        match kind {
+                            "upsert" => _ = mirror.insert(group.to_string(), row.to_string()),
+                            "delete" => _ = mirror.remove(group),
+                            other => panic!("{other}"),
+                        }
+                    }
+                    let want: std::collections::BTreeMap<String, String> = run(&format!("SELECT {} || '~' || {} FROM {name}", shown(key), shown(rest))).await
+                        .lines().filter(|l| !l.is_empty()).map(|l| l.split_once('~').map(|(k, r)| (k.to_string(), r.to_string())).unwrap()).collect();
+                    assert_eq!(*mirror, want, "{name} after {write}");
+                }
+            }
+            // A bound on `_version` keeps the groups whose newest change is in it, and a statement's rows are its own commit's.
+            let last: u64 = run("SELECT max(_version) FROM changes(plain)").await.parse().unwrap();
+            assert_eq!(run(&format!("SELECT k, n, _change_type FROM changes(plain) WHERE _version = {last}")).await, "a 1 upsert");
+            assert_eq!(run(&format!("SELECT count(*) FROM changes(plain) WHERE _version > {last}")).await, "0");
+            assert_eq!(run(&format!("SELECT count(*) FROM changes(plain) WHERE _version < {last} AND k = 'a'")).await, "0", "its newest change is past the bound");
+            // The followers read the same, a step to the head however far behind.
+            let lake = app.lake.clone();
+            let mut steps = Box::pin(crate::follow::steps(lake.clone(), "plain".into(), 0, crate::follow::Kind::Changes));
+            let step = futures::StreamExt::next(&mut steps).await.unwrap().unwrap();
+            assert_eq!(step.to, lake.visible());
+            assert_eq!(step.rows.iter().map(|b| b.num_rows()).sum::<usize>().to_string(), run("SELECT count(*) FROM changes(plain)").await);
+            // What can't be told a group at a time is refused, saying what to write; so are its new rows, which it has none of.
+            for (name, query, says) in [
+                ("ranks", "SELECT k, sum(x) AS s, rank() OVER (ORDER BY sum(x) DESC) AS place FROM t GROUP BY k", "other groups than its own"),
+                ("top2", "SELECT k, sum(x) AS s FROM t GROUP BY k ORDER BY s DESC LIMIT 2", "other groups than its own"),
+                ("counts", "SELECT count(*) AS n FROM t GROUP BY k", "leaves out k, by which it groups"),
+            ] {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
+                let e = run_sql(&app, &node, &format!("SELECT * FROM changes({name})")).await.expect_err(name);
+                assert!(crate::codes::of(&e) == "0A000" && format!("{e:#}").contains(says) && format!("{e:#}").contains("SCHEDULE"), "{name}: {e:#}");
+                assert!(crate::follow::watchable(&lake, name, crate::follow::Kind::Changes).await.is_err(), "{name}");
+            }
+            let e = crate::follow::watchable(&lake, "plain", crate::follow::Kind::Rows).await.unwrap_err();
+            assert!(format!("{e:#}").contains("changes(plain)"), "{e:#}");
+            crate::follow::watchable(&lake, "plain", crate::follow::Kind::Changes).await.unwrap();
+            marks.abort();
+            crate::memory_lake::forget_memory(&lake.url);
+        }
+        .await
+    }
+
     /// A table's own `_changed_by` or `_change_type` shadows the feed's column of that name (ADR-080): its changes read,
     /// through `changes()` and as `/watch` and MCP's `changes` take them (`change::feed`), with one column of each name,
     /// holding the table's values. (Two of one name was a scan schema DataFusion refuses.) Once renamed or dropped, the name is

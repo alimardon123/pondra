@@ -175,6 +175,13 @@ pub(crate) async fn tail_by(lake: &Lake, table: &str, after: u64, upto: Option<u
     Ok(tail_segments(lake, table, after, upto, false, true, filed, by).await?.0.into_iter().flat_map(|(_, rows)| rows).collect())
 }
 
+/// `tail_by` of `meta`'s table in (after, upto], with who made each row, in `only`'s columns alone (its own by their stored
+/// names, and system ones): what a view's changes read of its log (`view_changes`).
+pub(crate) async fn tail_in(lake: &Lake, table: &str, meta: &TableMeta, (after, upto): (u64, u64), only: &SchemaRef) -> Result<Vec<RecordBatch>> {
+    let listed = listed(lake, table, Some(meta), after, Some(upto), true).await?;
+    Ok(segments_read(lake, table, &listed, false, true, true, true, Some(only)).await?.into_iter().flat_map(|(_, rows)| rows).collect())
+}
+
 /// `b` with one more column at its end: `c`, one value a row.
 fn with_column(b: &RecordBatch, f: Field, c: ArrayRef) -> Result<RecordBatch> {
     let mut fields = b.schema().fields().to_vec();
