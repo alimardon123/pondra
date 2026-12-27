@@ -7,14 +7,22 @@ put late.json.gz from tests/fixtures/json/late.json.gz
 
 put nested.json.gz from tests/fixtures/json/nested.json.gz
 
-# (the same file as it is: its last row is looked at too)
 put late.json from tests/fixtures/json/late.json
 
+# (the same file as it is: its last row is looked at too)
 query II
 SELECT count(*), count(late) FROM 'late.json'
 ----
 1001 1
 
+# A load leaves out a key with no column that wasn't seen (below), and tells one that was.
+statement ok
+CREATE TABLE late_copy (id BIGINT, v VARCHAR)
+
+statement error 42703 late_copy has no column late
+COPY INTO late_copy FROM 'late.json'
+
+# (a page reads no compressed text: its part ends here, docs/forms.json)
 statement error 22P02 late: a key the first rows don't have
 SELECT * FROM 'late.json.gz'
 
@@ -86,9 +94,6 @@ SELECT max(id), count(v) FROM late_ext
 
 # A load leaves out a key with no column, and a column with a DEFAULT keeps its default: neither is refused.
 statement ok
-CREATE TABLE late_copy (id BIGINT, v VARCHAR)
-
-statement ok
 COPY INTO late_copy FROM 'late.json.gz'
 
 query I
@@ -106,10 +111,6 @@ query IT
 SELECT count(*), max(late) FROM late_default
 ----
 1001 d
-
-# (a key that was seen and has no column is told, not left out)
-statement error 42703 late_copy has no column late
-COPY INTO late_copy FROM 'late.json'
 
 # A read that inserts every column is refused with the same words as a SELECT.
 statement ok
