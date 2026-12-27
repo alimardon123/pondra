@@ -21,6 +21,7 @@ use datafusion::object_store::{CopyOptions, GetOptions, GetResult, GetResultPayl
 use futures::stream::BoxStream;
 use futures::{stream, StreamExt, TryStreamExt};
 use std::collections::HashMap;
+use std::future::Future;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
