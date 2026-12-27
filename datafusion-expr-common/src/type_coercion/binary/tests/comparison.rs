@@ -1093,3 +1093,43 @@ fn test_string_concat_coercion() -> Result<()> {
 
     Ok(())
 }
+
+/// Two structs are one with the fields of both, by name; a ROW's (c0, c1, …) go by position, where they are as many.
+#[test]
+fn test_struct_coercion_to_the_names_of_both() {
+    use crate::type_coercion::binary::type_union_coercion;
+    let of = |fields: &[(&str, DataType, bool)]| {
+        DataType::Struct(fields.iter().map(|(n, t, null)| Field::new(*n, t.clone(), *null)).collect())
+    };
+    let (int, wide, text) = (DataType::Int32, DataType::Int64, DataType::Utf8);
+    let ab = of(&[("a", int.clone(), false), ("b", int.clone(), false)]);
+    let bc = of(&[("b", wide.clone(), false), ("c", text.clone(), false)]);
+    let abc = of(&[("a", int.clone(), true), ("b", wide.clone(), false), ("c", text.clone(), true)]);
+    assert_eq!(type_union_coercion(&ab, &bc), Some(abc.clone()));
+    assert_eq!(comparison_coercion(&ab, &bc), Some(abc));
+    let row = of(&[("c0", wide.clone(), true), ("c1", text.clone(), true)]);
+    let named = of(&[("a", wide.clone(), true), ("b", text.clone(), true)]);
+    assert_eq!(type_union_coercion(&row, &named), Some(named.clone()));
+    assert_eq!(type_union_coercion(&named, &row), Some(named.clone()));
+    assert_eq!(type_union_coercion(&row, &of(&[("a", int.clone(), true)])), None);
+    let (upper, lower) = (of(&[("A", int.clone(), true)]), of(&[("a", int.clone(), true)]));
+    assert_eq!(type_union_coercion(&upper, &lower), Some(upper));
+
+    // (of the same types, and many at once: the first one's fields first)
+    let (xy, yz) = (of(&[("x", int.clone(), true), ("y", int.clone(), true)]), of(&[("y", int.clone(), true), ("z", int.clone(), true)]));
+    let xyz = of(&[("x", int.clone(), true), ("y", int.clone(), true), ("z", int.clone(), true)]);
+    assert_eq!(type_union_coercion(&xy, &yz), Some(xyz.clone()));
+    assert_eq!(type_union_resolution(&[xy.clone(), DataType::Null, yz.clone()]), Some(xyz.clone()));
+    let list = |t: &DataType| DataType::new_list(t.clone(), true);
+    assert_eq!(type_union_resolution(&[list(&xy), list(&yz)]), Some(list(&xyz)));
+    assert_eq!(type_union_coercion(&list(&xy), &list(&yz)), Some(list(&xyz)));
+
+    let map = |key: &str, value: DataType| {
+        let entries = of(&[(key, text.clone(), false), ("value", value, true)]);
+        DataType::Map(Arc::new(Field::new("entries", entries, false)), false)
+    };
+    assert_eq!(type_union_coercion(&map("key", lower.clone()), &map("keys", bc.clone())), {
+        let both = of(&[("a", int.clone(), true), ("b", wide.clone(), true), ("c", text.clone(), true)]);
+        Some(map("key", both))
+    });
+}

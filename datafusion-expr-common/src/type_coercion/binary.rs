@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for Pondra: https://github.com/alimardon123/pondra. Two STRUCTs of other fields are one with the fields of both.
+
 //! Coercion rules for matching argument types for binary operators
 
 use std::collections::HashMap;
@@ -762,43 +764,9 @@ fn type_union_resolution_coercion(
                 Arc::new(val.as_ref().clone().with_data_type(new_val)),
             ))
         }
-        (DataType::Struct(lhs), DataType::Struct(rhs)) => {
-            if lhs.len() != rhs.len() {
-                return None;
-            }
-
-            // Search the field in the right hand side with the SAME field name
-            fn search_corresponding_coerced_type(
-                lhs_field: &FieldRef,
-                rhs: &Fields,
-            ) -> Option<DataType> {
-                for rhs_field in rhs.iter() {
-                    if lhs_field.name() == rhs_field.name() {
-                        let t = type_union_resolution_coercion(
-                            lhs_field.data_type(),
-                            rhs_field.data_type(),
-                        )?;
-                        return Some(t);
-                    }
-                }
-
-                None
-            }
-
-            let coerced_types = lhs
-                .iter()
-                .map(|lhs_field| search_corresponding_coerced_type(lhs_field, rhs))
-                .collect::<Option<Vec<_>>>()?;
-
-            // preserve the field name and nullability
-            let orig_fields = std::iter::zip(lhs.iter(), rhs.iter());
-
-            let fields: Vec<FieldRef> = coerced_types
-                .into_iter()
-                .zip(orig_fields)
-                .map(|(datatype, (lhs, rhs))| coerce_fields(datatype, lhs, rhs))
-                .collect();
-            Some(DataType::Struct(fields.into()))
+        // (the types come last first here: `type_union_resolution`)
+        (DataType::Struct(_), DataType::Struct(_)) => {
+            struct_coercion(rhs_type, lhs_type, |first, next| type_union_resolution_coercion(next, first))
         }
         _ => binary_numeric_coercion(lhs_type, rhs_type)
             .or_else(|| list_coercion(lhs_type, rhs_type, type_union_resolution_coercion))
@@ -913,7 +881,7 @@ pub fn try_type_union_resolution_with_struct(
 /// [`comparison_coercion`], which prefers numeric types so that ordering and
 /// equality follow numeric semantics.
 pub fn type_union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    if lhs_type.equals_datatype(rhs_type) {
+    if alike(lhs_type, rhs_type) {
         return Some(lhs_type.clone());
     }
     binary_numeric_coercion(lhs_type, rhs_type)
@@ -951,7 +919,7 @@ pub fn type_union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<D
 /// For type unification contexts (UNION, CASE THEN/ELSE), use
 /// [`type_union_coercion`] instead.
 pub fn comparison_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    if lhs_type.equals_datatype(rhs_type) {
+    if alike(lhs_type, rhs_type) {
         // same type => equality is possible
         return Some(lhs_type.clone());
     }
@@ -1301,14 +1269,8 @@ fn struct_coercion(
 
     match (lhs_type, rhs_type) {
         (Struct(lhs_fields), Struct(rhs_fields)) => {
-            // Field count must match for coercion
-            if lhs_fields.len() != rhs_fields.len() {
-                return None;
-            }
-
             // If the two structs have exactly the same set of field names (possibly in
-            // different order), prefer name-based coercion. Otherwise fall back to
-            // positional coercion which preserves backward compatibility.
+            // different order), prefer name-based coercion.
             //
             // Name-based coercion is used in:
             // 1. Array construction: [s1, s2] where s1 and s2 have reordered fields
@@ -1319,14 +1281,77 @@ fn struct_coercion(
             // 6. Aggregate functions: collecting structs with reordered fields
             //
             // See docs/source/user-guide/sql/struct_coercion.md for detailed examples.
-            if fields_have_same_names(lhs_fields, rhs_fields) {
+            if lhs_fields.len() == rhs_fields.len() && fields_have_same_names(lhs_fields, rhs_fields) {
                 return coerce_struct_by_name(lhs_fields, rhs_fields, coerce_fn);
             }
-
-            coerce_struct_by_position(lhs_fields, rhs_fields, coerce_fn)
+            // (a ROW's fields go by position, and take the names the other has)
+            let as_many = lhs_fields.len() == rhs_fields.len();
+            match (is_row(lhs_fields), is_row(rhs_fields)) {
+                (false, false) => coerce_struct_to_all_names(lhs_fields, rhs_fields, coerce_fn),
+                (true, false) if as_many => {
+                    coerce_struct_by_position(rhs_fields, lhs_fields, coerce_fn)
+                }
+                _ if as_many => coerce_struct_by_position(lhs_fields, rhs_fields, coerce_fn),
+                _ => None,
+            }
         }
         _ => None,
     }
+}
+
+/// Whether two types are one but for the metadata, the names of a list's items and those of a map's entries. (`equals_datatype`
+/// passes over the names of a struct's fields too.)
+fn alike(lhs_type: &DataType, rhs_type: &DataType) -> bool {
+    use arrow::datatypes::DataType::*;
+    fn named_alike(lhs_type: &DataType, rhs_type: &DataType) -> bool {
+        match (lhs_type, rhs_type) {
+            (Struct(l), Struct(r)) => l.iter().zip(r).all(|(l, r)| {
+                l.name() == r.name() && named_alike(l.data_type(), r.data_type())
+            }),
+            (List(l), List(r))
+            | (LargeList(l), LargeList(r))
+            | (FixedSizeList(l, _), FixedSizeList(r, _)) => named_alike(l.data_type(), r.data_type()),
+            (Map(l, _), Map(r, _)) => match (l.data_type(), r.data_type()) {
+                (Struct(l), Struct(r)) => l.iter().zip(r).all(|(l, r)| named_alike(l.data_type(), r.data_type())),
+                _ => true,
+            },
+            _ => true,
+        }
+    }
+    lhs_type.equals_datatype(rhs_type) && named_alike(lhs_type, rhs_type)
+}
+
+/// Whether a struct is a ROW's, whose fields are c0, c1, … and have no names of their own.
+fn is_row(fields: &Fields) -> bool {
+    fields.iter().enumerate().all(|(i, f)| *f.name() == format!("c{i}"))
+}
+
+/// Two structs of other names as one with the fields of both, as DuckDB makes them one: the left one's, then those that only the
+/// right one has. A field that one of them lacks is NULL there. (A name is the other's in any letters' case, where neither has both.)
+fn coerce_struct_to_all_names(
+    lhs_fields: &Fields,
+    rhs_fields: &Fields,
+    coerce_fn: fn(&DataType, &DataType) -> Option<DataType>,
+) -> Option<DataType> {
+    let mut taken = vec![false; rhs_fields.len()];
+    let mut fields: Vec<FieldRef> = Vec::with_capacity(lhs_fields.len() + rhs_fields.len());
+    for lhs in lhs_fields {
+        let place = |is: &dyn Fn(&str) -> bool| rhs_fields.iter().zip(&taken).position(|(f, taken)| !taken && is(f.name()));
+        let same = place(&|f| f == lhs.name()).or_else(|| {
+            place(&|f| f.eq_ignore_ascii_case(lhs.name()) && !lhs_fields.iter().any(|l| l.name() == f))
+        });
+        fields.push(match same {
+            Some(at) => {
+                taken[at] = true;
+                let rhs = &rhs_fields[at];
+                coerce_fields(coerce_fn(lhs.data_type(), rhs.data_type())?, lhs, rhs)
+            }
+            None => Arc::new(Field::new(lhs.name(), lhs.data_type().clone(), true)),
+        });
+    }
+    let rest = rhs_fields.iter().zip(&taken).filter(|(_, taken)| !**taken);
+    fields.extend(rest.map(|(rhs, _)| Arc::new(Field::new(rhs.name(), rhs.data_type().clone(), true))));
+    Some(DataType::Struct(fields.into()))
 }
 
 /// Return true if every left-field name exists in the right fields (and lengths are equal).
@@ -1438,14 +1463,16 @@ fn map_coercion(
     use arrow::datatypes::DataType::*;
     match (lhs_type, rhs_type) {
         (Map(lhs_field, lhs_ordered), Map(rhs_field, rhs_ordered)) => {
-            struct_coercion(lhs_field.data_type(), rhs_field.data_type(), coerce_fn).map(
-                |key_value_type| {
-                    Map(
-                        Arc::new((**lhs_field).clone().with_data_type(key_value_type)),
-                        *lhs_ordered && *rhs_ordered,
-                    )
-                },
-            )
+            // (a key and a value, whatever each side calls them)
+            let (Struct(lhs), Struct(rhs)) = (lhs_field.data_type(), rhs_field.data_type()) else {
+                return None;
+            };
+            coerce_struct_by_position(lhs, rhs, coerce_fn).map(|key_value_type| {
+                Map(
+                    Arc::new((**lhs_field).clone().with_data_type(key_value_type)),
+                    *lhs_ordered && *rhs_ordered,
+                )
+            })
         }
         _ => None,
     }
