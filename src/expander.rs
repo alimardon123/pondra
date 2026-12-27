@@ -528,10 +528,11 @@ fn casts_apart(q: &mut ast::Query) -> bool {
         let alone = |f: &ast::Function| matches!(&f.args, FunctionArguments::List(l) if l.args.len() == 1) && f.name.to_string().eq_ignore_ascii_case("coalesce");
         level(q, |_| false, |e| if let Expr::Function(f) = e { if !alone(f) { each(f) } });
     }
-    // (an argument that casts a column: a cast of a value alone may be one a function needs as written)
-    fn casts(a: &FunctionArg) -> bool {
+    // (an argument that casts a column: a cast of a value alone may be one a function needs as written, but `unnest` needs none:
+    // `unnest('{01}'::int[]), unnest('{01}'::text[])` gave the first list twice)
+    fn casts(a: &FunctionArg, any: bool) -> bool {
         let (FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(e), .. }) = a else { return false };
-        let (mut cast, mut column) = (false, false);
+        let (mut cast, mut column) = (false, any);
         let _ = crate::walk::visit_expressions(e, |x| {
             cast |= matches!(x, Expr::Cast { .. });
             column |= matches!(x, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
@@ -539,7 +540,8 @@ fn casts_apart(q: &mut ast::Query) -> bool {
         });
         cast && column
     }
-    let cast = |f: &ast::Function| matches!(&f.args, FunctionArguments::List(l) if l.args.iter().any(casts));
+    fn lists(f: &ast::Function) -> bool { f.name.to_string().eq_ignore_ascii_case("unnest") }
+    let cast = |f: &ast::Function| matches!(&f.args, FunctionArguments::List(l) if l.args.iter().any(|a| casts(a, lists(f))));
     // (most queries cast no column in a call: nothing to tell apart, and nothing written out)
     let mut any = false;
     calls(q, |f| any |= cast(f));
@@ -566,8 +568,9 @@ fn casts_apart(q: &mut ast::Query) -> bool {
     let mut n = 0;
     let times: Vec<usize> = met.iter().map(|(w, ..)| times.get(w.as_str()).copied().unwrap_or(0)).collect();
     renamed(q, |q| calls(q, |f| {
+        let any = lists(f);
         if let FunctionArguments::List(l) = &mut f.args {
-            for a in l.args.iter_mut().filter(|a| casts(a)) {
+            for a in l.args.iter_mut().filter(|a| casts(a, any)) {
                 if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(e), .. } = a {
                     *e = wrapped(e, times[n]);
                 }
