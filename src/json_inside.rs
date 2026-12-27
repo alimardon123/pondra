@@ -98,8 +98,16 @@ fn told(mut e: Expr, from: &From<'_>) -> Transformed<Expr> {
             f.func = Arc::new(with_fields(&f.func, fields).expect("a function that makes JSON"));
         }
         // (`json_group_array(x)` reads its rows by their field alone: it is given each value as JSON)
-        Expr::AggregateFunction(a) => return Transformed::new_transformed(quoted(&mut a.params.args, from), e),
-        Expr::WindowFunction(w) => return Transformed::new_transformed(quoted(&mut w.params.args, from), e),
+        Expr::AggregateFunction(a) => {
+            if !quoted(&mut a.params.args, from) {
+                return Transformed::no(e);
+            }
+        }
+        Expr::WindowFunction(w) => {
+            if !quoted(&mut w.params.args, from) {
+                return Transformed::no(e);
+            }
+        }
         _ => return Transformed::no(e),
     }
     Transformed::yes(e)
