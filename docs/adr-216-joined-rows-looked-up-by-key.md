@@ -29,6 +29,9 @@ A `SELECT … WHERE id = 1` doesn't plan either: its row is looked up by the key
 5. **Read as before** otherwise: a joined table with no key, one met by part of its key, by an expression or by a column of another type; a table the query reads twice; a write
    of more than 8,192 rows, beside which a plan costs little; a query that calls `now()` or `random()`.
 
+6. **A view of the join's rows reads its own rows by their ids,** those it holds of an UPDATE's or a DELETE's rows: its files that can hold them and its log, asked in one
+   plan (`query::rows_by_id`), where a statement's read of the view was a join, and the view's scan planned inside it. More than 256 ids are joined as before.
+
 ## Consequences
 
 - One new module, `src/looked_up.rs`; `fresh::run_in` stays the one place where a view's, a streaming task's and a served query's new rows are run, so all of them have it.
