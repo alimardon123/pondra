@@ -66,7 +66,13 @@ WHERE item = 'cake'`} python={`# Three of the cakes were sold
 db.table("stock").update(
     where=col("item") == "cake",
     set={"qty": col("qty") - 3, "note": lit("fresh today")},
-)`} pyspark={`# Three of the cakes were sold
+)`}
+  javascript={`// Three of the cakes were sold
+    await db.table("stock").update(
+      { qty: col("qty").sub(3), note: lit("fresh today") },
+      col("item").eq("cake"),
+    );`}
+  pyspark={`# Three of the cakes were sold
 DeltaTable.forName(spark, "stock").update(
     condition=F.col("item") == "cake",
     set={"qty": F.col("qty") - 3, "note": F.lit("fresh today")},
@@ -93,7 +99,13 @@ WHERE item = 'pie' AND qty >= 1`} python={`# Sell one pie, only if there is one 
 db.table("stock").update(
     where=(col("item") == "pie") & (col("qty") >= 1),
     set={"qty": col("qty") - 1},
-)`} pyspark={`# Sell one pie, only if there is one left
+)`}
+  javascript={`// Sell one pie, only if there is one left
+    await db.table("stock").update(
+      { qty: col("qty").sub(1) },
+      col("item").eq("pie").and(col("qty").gtEq(1)),
+    );`}
+  pyspark={`# Sell one pie, only if there is one left
 DeltaTable.forName(spark, "stock").update(
     condition=(F.col("item") == "pie") & (F.col("qty") >= 1),
     set={"qty": F.col("qty") - 1},
@@ -116,7 +128,10 @@ DeltaTable.forName(spark, "stock").update(
 
 <Ways sql={`-- Stop selling what is nearly gone
 DELETE FROM stock WHERE qty < 6`} python={`# Stop selling what is nearly gone
-db.table("stock").delete(where=col("qty") < 6)`} pyspark={`# Stop selling what is nearly gone
+db.table("stock").delete(where=col("qty") < 6)`}
+  javascript={`// Stop selling what is nearly gone
+    await db.table("stock").delete(col("qty").lt(6));`}
+  pyspark={`# Stop selling what is nearly gone
 DeltaTable.forName(spark, "stock").delete(F.col("qty") < 6)`} />
 
 ```text
@@ -196,7 +211,31 @@ WHEN MATCHED THEN
 WHEN NOT MATCHED THEN
   INSERT (item, qty, note) VALUES (s.item, s.qty, 'new')
 WHEN NOT MATCHED BY SOURCE THEN
-  UPDATE SET note = 'no delivery'`} />
+  UPDATE SET note = 'no delivery'`}
+  python={`# Take in the delivery, add what is new, and mark what didn't come
+    (
+        db.table("stock")
+        .merge(db.table("deliveries"), on="item")
+        .when_matched_update({"qty": "t.qty + s.qty"})
+        .when_not_matched_insert(
+            {"item": "s.item", "qty": "s.qty", "note": lit("new")}
+        )
+        .when_not_matched_by_source_update({"note": lit("no delivery")})
+        .run()
+    )`}
+  javascript={`// Take in the delivery, add what is new, and mark what didn't come
+    await db
+      .table("stock")
+      .merge(db.table("deliveries"), "item")
+      .whenMatchedUpdate({ qty: "t.qty + s.qty" })
+      .whenNotMatchedInsert({
+        item: "s.item",
+        qty: "s.qty",
+        note: lit("new"),
+      })
+      .whenNotMatchedBySourceUpdate({ note: lit("no delivery") })
+      .run();`}
+/>
 
 ```text
 +------+-----+-------------+
