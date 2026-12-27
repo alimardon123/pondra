@@ -16,9 +16,9 @@ use pondra_base::sorts::Sorts;
 use crate::bounds::Ranged;
 use crate::manifest::Manifest;
 use crate::spmd::Part;
-use crate::store::{DataFile, Lake, TableMeta};
+use crate::store::{Col, DataFile, Lake, TableMeta};
 use anyhow::{Context, Result};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Expr;
 use datafusion::prelude::{ident, lit};
@@ -49,6 +49,14 @@ impl Range {
             (Some(lo), None) => c().gt_eq(value(lo)?),
             (Some(lo), Some(hi)) => c().gt_eq(value(lo)?).and(c().lt(value(hi)?)),
         })
+    }
+
+    /// Are all the rows of file `f` in this range, by the values the catalog keeps of it? Such a file is read as it is, nothing sifted out.
+    pub fn holds(&self, f: &DataFile, t: &DataType) -> bool {
+        let at = |s: &Option<String>| s.as_ref().map(|s| ScalarValue::try_from_string(s.clone(), t)).transpose();
+        let span = spans(&[Piece::File(f.clone())], &self.column, t).and_then(|mut spans| spans.pop());
+        let (Some(s), Ok(lo), Ok(hi)) = (span, at(&self.lo), at(&self.hi)) else { return false };
+        (lo.is_none() || !s.nulls) && lo.is_none_or(|lo| s.lo >= lo) && hi.is_none_or(|hi| s.hi < hi) // (the first range holds the NULLs)
     }
 
     /// Share `j` of the `cuts.len() + 1` the cuts make of this range: from its own `lo` (or the cut before), to its own
@@ -234,14 +242,22 @@ fn overlaps(s: &Span, cuts: &[ScalarValue], i: usize) -> bool {
     (after_lo && before_hi) || (i == 0 && s.nulls)
 }
 
-/// The columns of `meta` a query can be sliced by: named in its text (by SQL's names), with an
-/// order. Their stored names: files' ranges and a slice's scan know them so (ADR-022).
+/// The columns of `meta` a query can be sliced by: named in its text (by SQL's names), with an order that is their files'
+/// too (`text_in_order`). Their stored names: files' ranges and a slice's scan know them so (ADR-022).
 fn named(meta: &TableMeta, words: &HashSet<String>) -> Result<Vec<(String, DataType)>> {
     let schema = meta.read_schema()?;
-    let key = |t: &DataType| t.is_integer() || matches!(t, DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Decimal128(..) | DataType::Utf8);
-    let live = |c: &String| meta.col(c).is_some_and(|c| !c.dropped && words.contains(&c.name.to_lowercase()));
-    Ok(schema.fields().iter().filter(|f| live(f.name()) && key(f.data_type())).map(|f| (f.name().clone(), f.data_type().clone())).collect())
+    let key = |t: &DataType, c: &Col| match t {
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Decimal128(..) => true,
+        DataType::Utf8 | DataType::Utf8View => text_in_order(c),
+        t => t.is_integer(),
+    };
+    let live = |f: &Field| meta.col(f.name()).is_some_and(|c| !c.dropped && words.contains(&c.name.to_lowercase()) && key(f.data_type(), c));
+    Ok(schema.fields().iter().filter(|f| live(f)).map(|f| (f.name().clone(), f.data_type().clone())).collect())
 }
+
+/// Does SQL order a text column as its files do, by its bytes: a text, a VARCHAR(n) and a UUID. (An enum's labels have an
+/// order of their own, and so has a jsonb: 10 is after 9 there.)
+fn text_in_order(c: &Col) -> bool { c.labels.is_none() && c.held.as_deref().is_none_or(|t| t == "uuid" || t.starts_with("varchar")) }
 
 /// How to slice a query's big tables by ranges (the biggest one first in `tables`), or None
 /// when its biggest table has no column whose files hold narrow ranges of it. Every other table
@@ -352,6 +368,32 @@ mod tests {
     fn ranged(lo: Option<&str>, hi: Option<&str>, t: DataType, files: Vec<DataFile>) -> Part {
         let range = Range { column: "k".into(), lo: lo.map(String::from), hi: hi.map(String::from), t: Some(t) };
         Part { table: "t".into(), files, range: Some(range), ..Default::default() }
+    }
+
+    /// A table is sliced by whole numbers and by texts whose files are in SQL's order, never by a jsonb or an enum.
+    #[test]
+    fn a_text_slices_a_table_where_its_bytes_are_in_order() {
+        let text = |c: &str| (c.to_string(), "Utf8".to_string());
+        let columns = vec![("n".to_string(), "Int64".to_string()), text("k"), text("u"), text("v"), text("doc"), text("mood")];
+        let sql_types = [("u", "uuid"), ("v", "varchar(9)"), ("doc", "jsonb")].map(|(c, t)| (c.to_string(), t.to_string())).into();
+        let enums = [("mood".to_string(), crate::types::Enum { of: None, labels: vec!["sad".into(), "ok".into()] })].into();
+        let meta = TableMeta::made(crate::store::Made { columns, sql_types, enums, ..Default::default() });
+        let words = ["n", "k", "u", "v", "doc", "mood"].map(String::from).into();
+        assert_eq!(named(&meta, &words).unwrap().into_iter().map(|(c, _)| c).collect::<Vec<_>>(), ["n", "k", "u", "v"]);
+    }
+
+    /// Only a file whose rows are all in the range is read with nothing sifted out: not one that a cut goes through, one that may hold
+    /// NULLs in a range after the first, nor one that doesn't say what it holds.
+    #[test]
+    fn a_file_within_a_range_is_held_whole() {
+        let range = |lo: Option<&str>, hi: Option<&str>| Range { column: "k".into(), lo: lo.map(Into::into), hi: hi.map(Into::into), t: None };
+        let held = |r: &Range, lo, hi, nulls| r.holds(&file(lo, hi, 9, nulls), &DataType::Int64);
+        let (first, second, last) = (range(None, Some("10")), range(Some("10"), Some("20")), range(Some("20"), None));
+        assert!(held(&first, "1", "9", false) && held(&first, "1", "9", true) && !held(&first, "1", "10", false), "the first holds the NULLs, and no cut's own key");
+        assert!(held(&second, "10", "19", false) && !held(&second, "10", "20", false) && !held(&second, "9", "19", false) && !held(&second, "10", "19", true));
+        assert!(held(&last, "20", "99", false) && !held(&last, "19", "99", false));
+        assert!(second.holds(&file("100", "2", 9, false), &DataType::Utf8View) && !second.holds(&file("10", "3", 9, false), &DataType::Utf8View), "texts by their bytes: '100' is after '10', '2' before '20'");
+        assert!(!second.holds(&DataFile { stats: Default::default(), ..file("10", "19", 9, false) }, &DataType::Int64), "one that says nothing");
     }
 
     /// A range cut again covers it once: its shares meet end to end, the first `lo` and the last `hi` are the range's own,
