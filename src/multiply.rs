@@ -45,6 +45,9 @@ fn fits<const BITS: u32>(rows: impl ExactSizeIterator<Item = (i128, i128)>, out:
 
 /// One product, as arrow's checked multiply has it.
 fn times(a: i128, b: i128) -> Result<i128, ArrowError> {
+    if past::<64>(a) | past::<64>(b) == 0 {
+        return Ok(i128::from(a as i64) * i128::from(b as i64));
+    }
     let v = a.mul_checked(b)?; // (arrow's own check and error, left operand first)
     if v.unsigned_abs() < 10u128.pow(38) { Ok(v) } else { Err(ArrowError::ArithmeticOverflow(crate::checked::TOO_WIDE.into())) }
 }
@@ -76,18 +79,18 @@ impl<'a> Side<'a> {
     }
 }
 
-/// The products of `rows` rows, NULL where `nulls` says: a run at a time, and row by row where a value is past 64 bits.
+/// The products of `rows` rows, NULL where `nulls` says: a run at a time, and from a run with a value past 64 bits on row by row
+/// (where one is, more are: a column of long DECIMALs is looked at once a batch, not once a run).
 fn products(a: &Side<'_>, b: &Side<'_>, rows: usize, nulls: Option<NullBuffer>) -> Result<Decimal128Array, ArrowError> {
-    let mut out = Vec::with_capacity(rows);
-    while out.len() < rows {
+    let (mut out, mut fit) = (Vec::with_capacity(rows), true);
+    while fit && out.len() < rows {
         let run = out.len()..(out.len() + RUN).min(rows);
         // (32 bits first where a product of 64 is a call: WebAssembly has none of 128)
-        if !(cfg!(target_family = "wasm") && of_run::<32>(a, b, run.clone(), &mut out)) && !of_run::<64>(a, b, run.clone(), &mut out) {
-            for row in run {
-                let null = nulls.as_ref().is_some_and(|n| n.is_null(row)); // (what a NULL's place holds may be anything)
-                out.push(if null { 0 } else { times(a.at(row), b.at(row))? });
-            }
-        }
+        fit = cfg!(target_family = "wasm") && of_run::<32>(a, b, run.clone(), &mut out) || of_run::<64>(a, b, run, &mut out);
+    }
+    for row in out.len()..rows {
+        let null = nulls.as_ref().is_some_and(|n| n.is_null(row)); // (what a NULL's place holds may be anything)
+        out.push(if null { 0 } else { times(a.at(row), b.at(row))? });
     }
     Ok(Decimal128Array::new(out.into(), nulls))
 }
