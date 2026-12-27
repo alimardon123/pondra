@@ -3575,7 +3575,7 @@ pub async fn land(app: &crate::app::App) -> Result<bool> {
     if wrote {
         crate::statement::durably(app, None).await?; // (as each would have asked it, sent alone)
     }
-    crate::cursors::sweep(); // (as after a COMMIT)
+    crate::cursors::sweep(true); // (as after a COMMIT)
     Ok(wrote)
 }
 
