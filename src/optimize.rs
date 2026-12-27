@@ -3675,6 +3675,22 @@ impl Size {
         cut
     }
 
+    /// The same rows as `p` names their columns: one under another's name has its own values, not the other's.
+    fn named(self, p: &Projection) -> Size {
+        fn column(e: &Expr) -> Option<&Column> {
+            match e {
+                Expr::Column(c) => Some(c),
+                Expr::Alias(a) => column(&a.expr),
+                _ => None,
+            }
+        }
+        if p.expr.iter().all(|e| matches!(e, Expr::Column(_))) {
+            return self;
+        }
+        let columns = p.expr.iter().zip(p.schema.fields()).filter_map(|(e, f)| Some((f.name().as_str().into(), *self.columns.get(column(e)?.name.as_str())?)));
+        Size { columns: columns.collect(), ..self }
+    }
+
     /// The part of its rows a set of `keys` rows keeps, matched on `columns`: what the keys are of a column's values, the one
     /// with the most, for a key's rows match one value of each. `None` where no column's values are known.
     fn share_in<'a>(&self, keys: u64, columns: impl Iterator<Item = &'a Expr>) -> Option<f64> {
@@ -4219,6 +4235,7 @@ fn sized(plan: &LogicalPlan, weighed: bool) -> Option<Size> {
             }
             input.cut((input.rows as f64 * kept(&input, &split_conjunction(&f.predicate))).ceil() as u64)
         }
+        LogicalPlan::Projection(p) if weighed => size(&p.input)?.named(p),
         LogicalPlan::Projection(p) => size(&p.input)?,
         LogicalPlan::Window(w) if weighed => size(&w.input)?,
         LogicalPlan::SubqueryAlias(a) => size(&a.input)?,

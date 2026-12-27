@@ -7,6 +7,7 @@
 use crate::optimize::weighed;
 use datafusion::common::tree_node::Transformed;
 use datafusion::common::Result;
+use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan};
 use datafusion::optimizer::optimizer::ApplyOrder;
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
@@ -38,14 +39,21 @@ impl OptimizerRule for FewValues {
     }
 }
 
-/// Whether `a` counts few values DISTINCT beside a key, and nothing else DISTINCT, so that each of `cores` meets most pairs of a key
-/// and a value more than once, and one key's values from all of them are fewer than the rows a core reads: they meet on one core.
-fn few(a: &Aggregate, cores: u64) -> bool {
-    let distinct = || a.aggr_expr.iter().filter_map(|e| match e.clone().unalias() {
+/// The DISTINCT call that `e` is, if it is one.
+fn call(e: &Expr) -> Option<&AggregateFunction> {
+    match e {
+        Expr::Alias(a) => call(&a.expr),
         Expr::AggregateFunction(f) if f.params.distinct => Some(f),
         _ => None,
-    });
-    if a.group_expr.is_empty() || distinct().next().is_none() || distinct().any(|f| f.func.name() != "count" || f.params.args.len() != 1) {
+    }
+}
+
+/// Whether `a` counts few values DISTINCT beside a key, and nothing else DISTINCT, so that each of `cores` meets most pairs of a key
+/// and a value more than once, and one key's values from all of them are fewer than the rows a core reads: they meet on one core.
+/// (Of columns: the ones whose values the catalog counts are numbers, texts and dates, whose counts have one table for all groups.)
+fn few(a: &Aggregate, cores: u64) -> bool {
+    let distinct = || a.aggr_expr.iter().filter_map(call);
+    if a.group_expr.is_empty() || distinct().next().is_none() || distinct().any(|f| f.func.name() != "count" || !matches!(f.params.args[..], [Expr::Column(_)])) {
         return false;
     }
     weighed(&a.input).is_some_and(|input| {
@@ -82,7 +90,10 @@ mod tests {
             ("SELECT few AS f, count(DISTINCT k) FROM t WHERE many = 7 GROUP BY few", 2), // (a handful of rows)
             ("SELECT few, count(DISTINCT few) FROM t GROUP BY few", 2), // (2,500 pairs)
             ("SELECT k, count(DISTINCT few + many) FROM t GROUP BY k", 2), // (nothing says how many)
+            ("SELECT k, count(DISTINCT CAST(few AS BOOLEAN)) FROM t GROUP BY k", 2), // (a hash table for each group)
             ("SELECT k, sum(DISTINCT few) FROM t GROUP BY k", 2),
+            ("SELECT k, count(DISTINCT few) FROM (SELECT k, many AS few FROM t WHERE k <> 3) GROUP BY k", 2), // (many, by another name)
+            ("SELECT k, count(DISTINCT many) FROM (SELECT k, few AS many FROM t WHERE k <> 3) GROUP BY k", 1),
             ("SELECT count(DISTINCT few) FROM t", 2),
             ("SELECT DISTINCT k, few FROM t", 1),
         ] {
