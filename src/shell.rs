@@ -172,11 +172,19 @@ async fn session(dir: &str, base: &str, key: &str, node: &mut Child, log: &Path)
         sql = if rest.is_empty() && !end { commented(&sql) } else { rest };
         for statement in statements.iter().filter(|s| !s.trim().is_empty()) {
             let at = Instant::now();
-            let mut request = http.post(format!("{base}/sql?format=table")).header("x-pondra-owner", key).header("x-pondra-session", &session).body(statement.trim().to_string());
+            let (goes_on, format) = asked_as(statement, "table");
+            let mut request = http.post(format!("{base}/sql?format={format}")).header("x-pondra-owner", key).header("x-pondra-session", &session).body(statement.trim().to_string());
             if held {
                 request = request.header(crate::statement::WAS_HELD, "1"); // (its node must still hold the session: else it refuses, 08006)
             }
             let answer = match request.send().await {
+                Ok(r) if goes_on && r.status().is_success() => {
+                    if let Err(e) = as_it_comes(r.bytes_stream()).await {
+                        eprintln!("Error: {e:#}");
+                        failed = true;
+                    }
+                    continue;
+                }
                 Ok(r) => {
                     let position = r.headers().get("x-pondra-position").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
                     held = held_after(held, &r);
@@ -213,6 +221,40 @@ async fn session(dir: &str, base: &str, key: &str, node: &mut Child, log: &Path)
         }
     }
     Ok(failed && !tty)
+}
+
+/// Whether `sql` goes on for as long as its answer is read (`WATCH t`), and the format to ask for it in: a line for each row, where a
+/// table would be drawn once the last one came.
+pub(crate) fn asked_as<'a>(sql: &str, format: &'a str) -> (bool, &'a str) {
+    match crate::change_feed::watches(sql) {
+        true if format == "table" => (true, "ndjson"),
+        goes_on => (goes_on, format),
+    }
+}
+
+/// Writes an answer that goes on (`asked_as`) to stdout as it comes. It ends by an error, which is the last of it
+/// (`server::last_words`), or once nobody reads stdout any more (`pondra sql "WATCH t" | head -3`).
+pub(crate) async fn as_it_comes<E: Into<anyhow::Error>>(answer: impl futures::Stream<Item = Result<bytes::Bytes, E>>) -> Result<()> {
+    use futures::StreamExt;
+    const LAST: &[u8] = b"\nx-pondra-error: ";
+    let mut answer = std::pin::pin!(answer);
+    while let Some(piece) = answer.next().await {
+        let piece = piece.map_err(Into::into)?;
+        let (rows, last) = match piece.windows(LAST.len()).position(|w| w == LAST) {
+            Some(at) => (&piece[..at], Some(&piece[at + LAST.len()..])),
+            None => (&piece[..], None),
+        };
+        let mut out = std::io::stdout().lock();
+        match out.write_all(rows).and_then(|()| out.flush()) {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+            wrote => wrote?,
+        }
+        if let Some(last) = last {
+            let why: serde_json::Value = serde_json::from_slice(last)?;
+            return Err(crate::write::refusal(why["sqlstate"].as_str(), why["error"].as_str().unwrap_or_default().to_string()));
+        }
+    }
+    Ok(())
 }
 
 /// Whether a `/sql` answer leaves the shell's session held by its node (`was`, as it stood): true when the answer says so

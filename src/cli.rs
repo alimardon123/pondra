@@ -770,6 +770,7 @@ async fn sql_on_guest(dir: &str, query: &str, attached: &[String], format: &str)
     // DuckDB's INSTALL and LOAD answer a row naming what happened, as a page answers them (`extension.rs`).
     let query = match extension::row(query).or_else(|| crate::built_in_already::row(query)) { Some(row) => row?, None => query.to_string() };
     let guest = statement::guest_for(&query);
+    let (goes_on, format) = shell::asked_as(&query, format);
     let life = node::native(true).life.clone(); // (a guest's, as its node's: a run again gives up after five)
     let node = match node::Node::open(node::Options::guest(dir, attached.to_vec(), guest)).await {
         Ok(node) => node,
@@ -782,6 +783,10 @@ async fn sql_on_guest(dir: &str, query: &str, attached: &[String], format: &str)
     let answer = async {
         let res = node.ask("POST", &format!("/sql?format={format}&job={job}"), query.clone().into_bytes()).await?;
         let (ok, headers, sqlstate) = (res.status().is_success(), res.headers().clone(), res.headers().get("x-pondra-sqlstate").cloned());
+        if goes_on && ok {
+            shell::as_it_comes(res.into_body().into_data_stream()).await?; // (what is left to say after it is nothing)
+            return Ok((ok, String::new(), None, None, bytes::Bytes::new()));
+        }
         let position = res.headers().get("x-pondra-position").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
         let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
         anyhow::Ok((ok, shell::notices(&headers, &body), sqlstate, position, body))
@@ -810,6 +815,9 @@ async fn sql_on_guest(dir: &str, query: &str, attached: &[String], format: &str)
         write::start_over("fenced while finishing", write::job(), &*life);
     }
     finished?;
+    if goes_on {
+        return Ok(()); // (written as it came)
+    }
     // (a table is read with what was printed before it; a program's format is the answer alone, its bytes as sent: a
     // Parquet file's last bytes are its footer, so nothing follows a binary one, and a text one ends in one newline)
     match format {
