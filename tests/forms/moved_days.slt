@@ -88,7 +88,7 @@ SELECT day, sum(small) OVER (ORDER BY day RANGE BETWEEN '30 days'::INTERVAL PREC
 query TTT
 SELECT date_bin('1 hour', TIMESTAMP '3000-01-01 10:30', '2000-01-01')::TEXT, date_bin('15 days', TIMESTAMP '1500-03-01', TIMESTAMP '2000-01-01')::TEXT, date_bin('1 day', DATE '3000-01-01', DATE '2000-01-01')::DATE
 ----
-3000-01-01 10:00:00 1500-02-23 00:00:00 3000-01-01
+3000-01-01 10:00:00 1500-02-26 00:00:00 3000-01-01
 
 query TTT
 SELECT typeof(date_bin('1 day', DATE '2020-01-01')), typeof(date_bin('1 day', TIMESTAMP '2020-01-01')), date_bin(NULL, TIMESTAMP '2020-01-01')
