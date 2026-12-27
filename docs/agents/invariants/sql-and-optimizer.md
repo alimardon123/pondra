@@ -511,6 +511,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    cut a grouping before its join). Its filter gives the same rows each time (`random() < 0.5` is another draw), and the keys
    match as the join's do: under `IS NOT DISTINCT FROM` a NULL key's group is kept.
    `cargo test --release --lib a_few_keys_cut_a_big_table_before_its_join`, and `tests/forms/distinct_from.slt`
+671. **What each group counts once is kept in one table** (the crates' `distinct_counts.rs`). A `count(DISTINCT x)` beside other
+   aggregates holds (group, value) once for all groups, as a GROUP BY of both would, not a table a group: 20,000 groups that each met
+   five texts took 25 KB each. What a step hands on is the list a group's values make, as DataFusion's own state is, so one step may
+   be kept so and the next not. A type whose equal values aren't equal bits (an interval) keeps DataFusion's; a float's come here as
+   `pondra_order_key` made them. `create_group_accumulator` is the one place that says which accumulator an aggregate has.
+   `cargo test --lib distinct::`
 594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
    only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
    first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan

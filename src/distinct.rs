@@ -510,6 +510,60 @@ mod tests {
         Ok(())
     }
 
+    /// Each group's count(DISTINCT x) counts what a DISTINCT of the group and `x` gives, for every type whose values all groups
+    /// keep in one table (the crates' `distinct_counts.rs`): beside other aggregates, under a FILTER, and by grouping sets.
+    #[tokio::test]
+    async fn a_groups_values_are_counted_once_for_every_type() -> anyhow::Result<()> {
+        let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(4).with_batch_size(512), Arc::new(RuntimeEnv::default()));
+        ctx.sql(
+            "CREATE TABLE t AS SELECT v % 700 AS k, v % 3 AS g, CASE WHEN v % 11 > 0 THEN 'text ' || v * 31 % 1900 END AS short, \
+             'a text of more than twelve bytes ' || v * 17 % 1300 AS long, DATE '2020-01-01' + CAST(v * 13 % 900 AS INT) AS day, \
+             CAST(v * 7 % 1100 AS DOUBLE) / 4 AS f, CAST(v * 19 % 800 AS DECIMAL(12, 2)) AS money, CAST(v * 23 % 600 AS TIMESTAMP) AS at, \
+             CAST('b' || v * 29 % 750 AS BYTEA) AS bytes FROM generate_series(0, 11999) s(v)",
+        )
+        .await?
+        .collect()
+        .await?;
+        for x in ["short", "long", "day", "f", "money", "at", "bytes"] {
+            let other = if x == "day" { "money" } else { "day" }; // (one DISTINCT alone is made a GROUP BY)
+            let got = format!("SELECT k, count(DISTINCT {x}), count(DISTINCT {x}) FILTER (WHERE g = 1), count(DISTINCT {other}), sum(k) FROM t GROUP BY k ORDER BY k");
+            let plan = crate::engine::sql(&ctx, &got).await?.into_optimized_plan()?.display_indent().to_string();
+            assert!(plan.contains("count(DISTINCT "), "{plan}");
+            let count = |x: &str, of: &str| format!("(SELECT k, count({x}) AS n FROM (SELECT DISTINCT k, {x} FROM t WHERE {of}) GROUP BY k)");
+            let want = format!(
+                "SELECT t.k, a.n, coalesce(b.n, 0), c.n, sum(t.k) FROM t JOIN {} a ON a.k = t.k LEFT JOIN {} b ON b.k = t.k JOIN {} c ON c.k = t.k \
+                 GROUP BY t.k, a.n, b.n, c.n ORDER BY t.k",
+                count(x, "true"), count(x, "g = 1"), count(other, "true")
+            );
+            assert_eq!(cells(&ctx, &got).await?, cells(&ctx, &want).await?, "{x}");
+            let got = format!("SELECT g, k, count(DISTINCT {x}), count(DISTINCT {other}) FROM t GROUP BY ROLLUP (g, k) ORDER BY g NULLS LAST, k NULLS LAST");
+            let sets = ["g, k", "g, NULL", "NULL, NULL"].map(|set| {
+                let by = set.replace(", NULL", "").replace("NULL", "true");
+                format!("SELECT {set}, count(DISTINCT {x}), count(DISTINCT {other}) FROM t GROUP BY {by}")
+            });
+            let want = format!("SELECT * FROM ({}) s(g, k, a, b) ORDER BY g NULLS LAST, k NULLS LAST", sets.join(" UNION ALL "));
+            assert_eq!(cells(&ctx, &got).await?, cells(&ctx, &want).await?, "{x}");
+        }
+        Ok(())
+    }
+
+    /// The values that 20,000 groups met take what they weigh, a few MB, and not a table for each group (25 KB of a text's, 500 MB).
+    #[tokio::test]
+    async fn the_counts_of_many_groups_fit_in_little_memory() -> anyhow::Result<()> {
+        use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        let rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(64 << 20)))
+            .with_disk_manager_builder(DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled))
+            .build_arc()?;
+        let ctx = crate::engine::session(SessionConfig::new().with_target_partitions(2), rt);
+        let sql = "SELECT sum(a), sum(b) FROM (SELECT v % 20000 AS k, count(DISTINCT 'x' || v % 7) AS a, count(DISTINCT DATE '2020-01-01' + CAST(v % 5 AS INT)) AS b \
+                   FROM generate_series(0, 99999) s(v) GROUP BY 1)";
+        assert_eq!(cells(&ctx, sql).await?, vec!["100000", "20000"]);
+        Ok(())
+    }
+
     /// A DISTINCT list is in order, NULL last; with an ORDER BY it is in that order, as Postgres puts NULLs (first when descending).
     #[tokio::test]
     async fn a_distinct_json_array_is_in_order() -> anyhow::Result<()> {
