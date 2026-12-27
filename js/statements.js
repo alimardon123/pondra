@@ -324,8 +324,8 @@ export class Statements {
   }
 
   /** Lets a user or a role do something, on some `columns` only or on the rows where `where` holds. `on` is a table, or says its
-   * kind: `schema sales`, `all tables in schema sales`, `sequence s`, `share acme`, `secret shop`, `connection incoming`. `to` is a name or a list
-   * of them, `public`, or for a share `recipient acme`.
+   * kind: `schema sales`, `all tables in schema sales`, `sequence s`, `share acme`, `secret shop`, `connection incoming`. `to` is a
+   * name or a list of them, `public`, or for a share `recipient acme`.
    * `db.grant("select", { on: "orders", to: "ana", where: "region = 'EU'" })` */
   async grant(privileges, given = {}) {
     const { on, to, columns, where } = keywords(given, ["on", "to", "columns", "where"]);
