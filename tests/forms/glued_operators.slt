@@ -1,0 +1,114 @@
+# What a statement's text says at its smallest: operators written beside a name, and a string over several lines. The answers are Postgres 16's.
+statement ok
+CREATE TABLE gl (a INT, b INT, t TEXT, l INT[], j JSONB, r DOUBLE PRECISION, n INT)
+
+statement ok
+INSERT INTO gl VALUES (7, 2, 'abc', ARRAY[1,2], '{"a":{"b":[1,2]},"k":"v"}', 64, NULL), (9, 4, 'xbz', ARRAY[3], '{"k":null}', 729, NULL)
+
+# an operator written beside a name with no blank, whose first sign our tokenizer takes for the name's last
+query TTT
+SELECT (j#>'{a,b}')::text, j#>>'{a,b,0}', (j#-'{a,b}')::text FROM gl ORDER BY a
+----
+[1, 2] 1 {"a": {}, "k": "v"}
+NULL NULL {"k": null}
+
+query I
+SELECT a FROM gl WHERE j@>'{"k":"v"}' AND l@>ARRAY[1] AND l@>'{2}'
+----
+7
+
+query TTTT
+SELECT ("j"#>'{a}')::text, "l"@>ARRAY[3], gl.j#>>'{k}', gl.l@>gl.l FROM gl ORDER BY a
+----
+{"b": [1, 2]} false v true
+NULL true NULL true
+
+query I
+SELECT a FROM gl WHERE j#>>'{k}'='v'
+----
+7
+
+query TI
+SELECT t^@'a', (j->'a'->'b'->>0)::int + 1 FROM gl ORDER BY a
+----
+true 2
+false NULL
+
+# XOR, however it is spaced
+query IIIIIIII
+SELECT a#b, a #b, a # b, (a)#(b), a#2, 7#2, 7 #2, a|b#1 FROM gl ORDER BY a
+----
+5 5 5 5 5 5 5 6
+13 13 13 13 11 5 5 12
+
+query TTIIT
+SELECT a # n, n # n, a # a, a # b # a, n # a # n FROM gl ORDER BY a
+----
+NULL NULL 0 2 NULL
+NULL NULL 0 4 NULL
+
+query T
+SELECT a FROM gl WHERE n # n = 0
+----
+
+query IITT
+SELECT 5::bigint # 3, (5::smallint # 3::smallint), pg_typeof(5::bigint # 3), pg_typeof(5::smallint # 3::smallint)
+----
+6 6 bigint smallint
+
+# an absolute value, a square and a cube root
+query IIIII
+SELECT @a, @(-b), @(b - a), (|/r)::int, (||/r)::int FROM gl ORDER BY a
+----
+7 2 5 8 4
+9 4 5 27 9
+
+# a value's bits turned round behind a word
+query TITI
+SELECT a BETWEEN ~b AND 8, 1 # ~b, a IN (~b, 7), CASE WHEN a > 0 THEN ~a END FROM gl ORDER BY a
+----
+true -4 true -8
+false -6 false -10
+
+# a pattern that matches anything, beside a NULL
+query TTTTT
+SELECT t ~ '.*', NULL::text ~ '.*', NULL::text !~ '.*', NULL::text ~* '.*', nullif(t, 'abc') ~ '.*' FROM gl ORDER BY a
+----
+true NULL NULL NULL NULL
+true NULL NULL NULL true
+
+query I
+SELECT count(*) FROM gl WHERE NOT nullif(t, 'abc') ~ '.*'
+----
+0
+
+# strings: one after another over a line's end are one
+query TTTTT
+SELECT 'a' || 'b' c, E'a\tb', U&'\0041b', $$a'b$$, 'it''s'
+----
+ab a	b Ab a'b it's
+
+query TT
+SELECT'x','y'WHERE'x'='x'
+----
+x y
+
+query T
+SELECT 'x'
+'y'
+----
+xy
+
+query T
+SELECT 'one, ' -- the first half
+  'two, '
+  'three'
+----
+one, two, three
+
+# (what goes on from an E'…' keeps its escapes)
+query T
+SELECT replace(E'a\\'
+  'b\nc', chr(10), '|')
+----
+a\b|c

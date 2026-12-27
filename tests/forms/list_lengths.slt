@@ -1,0 +1,147 @@
+# Lengths and digits inside a list's type, format's next argument, position. The answers are Postgres 16's.
+# A length or a moment's digits inside a list's type: each item is cut or rounded, as a value by itself is
+query T
+SELECT array_to_string(ARRAY['abc', 'd', NULL, 'éàü']::VARCHAR(2)[], '|', '-')
+----
+ab|d|-|éà
+
+query T
+SELECT array_to_string(CAST(ARRAY['abc', 'd'] AS CHARACTER VARYING(1)[]), '|')
+----
+a|d
+
+query T
+SELECT array_to_string(ARRAY[ARRAY['abc', 'd'], ARRAY['xyz', 'uvw']]::VARCHAR(2)[][], '|')
+----
+ab|d|xy|uv
+
+query T
+SELECT array_to_string('{abcd,"x y z"}'::VARCHAR(3)[], '|')
+----
+abc|x y
+
+query T
+SELECT array_to_string(ARRAY[123, 45]::VARCHAR(2)[], '|')
+----
+12|45
+
+query T
+SELECT (ARRAY['abc', 'd']::VARCHAR(2)[])[1]
+----
+ab
+
+query TT
+SELECT array_length(ARRAY[]::VARCHAR(2)[], 1), NULL::VARCHAR(2)[] IS NULL
+----
+NULL true
+
+query T
+SELECT 'abc' = ANY (ARRAY['abcd']::VARCHAR(3)[])
+----
+true
+
+query T
+SELECT array_to_string(ARRAY[TIMESTAMP '2024-01-01 00:00:00.6', NULL]::TIMESTAMP(0)[], '|', '-')
+----
+2024-01-01 00:00:01|-
+
+query T
+SELECT array_to_string(ARRAY[TIMESTAMP '2024-01-01 00:00:00.26']::TIMESTAMP(1)[], '|')
+----
+2024-01-01 00:00:00.3
+
+query T
+SELECT array_to_string('{2024-01-01 00:00:00.1239,1999-12-31 23:59:59.9999}'::TIMESTAMP(3)[], '|')
+----
+2024-01-01 00:00:00.124|2000-01-01 00:00:00
+
+query T
+SELECT array_to_string(ARRAY[TIME '00:00:00.6', TIME '10:11:12.4']::TIME(0)[], '|')
+----
+00:00:01|10:11:12
+
+query T
+SELECT (ARRAY[TIMESTAMP '2024-01-01 00:00:00.6']::TIMESTAMP(0)[])[1] = TIMESTAMP '2024-01-01 00:00:01'
+----
+true
+
+statement ok
+CREATE TABLE ll2 (id INT, l TEXT[], t TIMESTAMP[])
+
+statement ok
+INSERT INTO ll2 VALUES (1, ARRAY['abc', 'de'], ARRAY[TIMESTAMP '2024-01-01 00:00:00.6']), (2, NULL, NULL), (3, ARRAY[]::TEXT[], ARRAY[]::TIMESTAMP[]), (4, ARRAY[NULL, 'xyz'], ARRAY[NULL, TIMESTAMP '2024-01-01 00:00:00.4']::TIMESTAMP[])
+
+query ITT
+SELECT id, array_to_string(l::VARCHAR(1)[], '|', '-'), array_to_string(t::TIMESTAMP(0)[], '|', '-') FROM ll2 ORDER BY id
+----
+1 a|d 2024-01-01 00:00:01
+2 NULL NULL
+3 (empty) (empty)
+4 -|x -|2024-01-01 00:00:00
+
+query IT
+SELECT id, array_to_string(l::VARCHAR(1)[], '|', '-') FROM ll2 WHERE id > 1 AND l::VARCHAR(2)[] = ARRAY[NULL, 'xy']::VARCHAR[] ORDER BY id
+----
+4 -|x
+
+statement ok
+CREATE VIEW ll2v AS SELECT id, l::VARCHAR(2)[] AS l, t::TIMESTAMP(0)[] AS t FROM ll2
+
+query ITT
+SELECT id, array_to_string(l, '|', '-'), array_to_string(t, '|', '-') FROM ll2v ORDER BY id
+----
+1 ab|de 2024-01-01 00:00:01
+2 NULL NULL
+3 (empty) (empty)
+4 -|xy -|2024-01-01 00:00:00
+
+statement error 22023
+SELECT ARRAY['a']::VARCHAR(0)[]
+
+# format's next argument is the one after the last it took, by its place too
+query T
+SELECT format('%2$s %1$s %s', 'a', 'b', 'c')
+----
+b a b
+
+query T
+SELECT format('%1$s %s %s', 'a', 'b', 'c')
+----
+a b c
+
+query T
+SELECT format('%s %1$s %s', 'a', 'b', 'c')
+----
+a a b
+
+query T
+SELECT format('%2$L %1$I %s', 'a', 'b', 'c')
+----
+'b' a b
+
+statement error 22023
+SELECT format('%s %3$s %s', 'a', 'b', 'c')
+
+query T
+SELECT format('%2$s|%*s|%s', '5', 'x', '3', 'y', 'z')
+----
+x|  y|z
+
+query T
+SELECT format('%*1$s|%s', '3', 'x', 'y')
+----
+  x|y
+
+query T
+SELECT format('%3$s %*1$s|%s', '5', 'x', 'y')
+----
+y     x|y
+
+# position's argument stands before IN; with a comma it is refused, as the two are told apart by nothing
+query I
+SELECT position('b' IN 'abcb')
+----
+2
+
+statement error 42601
+SELECT position('b', 'abcb')

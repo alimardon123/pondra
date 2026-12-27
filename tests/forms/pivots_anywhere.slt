@@ -1,0 +1,631 @@
+# The answers are DuckDB 2.0's.
+# PIVOT by several columns, by an expression, by a row, and wherever a query may stand
+statement ok
+CREATE TABLE pv_cities (country VARCHAR, name VARCHAR, year INT, population INT)
+
+statement ok
+INSERT INTO pv_cities VALUES ('NL','Amsterdam',2000,1005),('NL','Amsterdam',2010,1065),('NL','Amsterdam',2020,1158),('US','Seattle',2000,564),('US','Seattle',2010,608),('US','Seattle',2020,738),('US','New York City',2000,8015),('US','New York City',2010,8175),('US','New York City',2020,8772)
+
+query IITTTII rowsort
+PIVOT pv_cities ON country, name USING sum(population)
+----
+2000 1005 NULL NULL NULL 8015 564
+2010 1065 NULL NULL NULL 8175 608
+2020 1158 NULL NULL NULL 8772 738
+
+query IIITTTTTTIIII
+PIVOT pv_cities ON country, name USING sum(population), max(year) GROUP BY year ORDER BY ALL
+----
+2000 1005 2000 NULL NULL NULL NULL NULL NULL 8015 2000 564 2000
+2010 1065 2010 NULL NULL NULL NULL NULL NULL 8175 2010 608 2010
+2020 1158 2020 NULL NULL NULL NULL NULL NULL 8772 2020 738 2020
+
+query IIII rowsort
+PIVOT pv_cities ON country || '_' || name USING sum(population)
+----
+2000 1005 8015 564
+2010 1065 8175 608
+2020 1158 8772 738
+
+query IIII rowsort
+PIVOT pv_cities ON (country, name) USING sum(population)
+----
+2000 1005 8015 564
+2010 1065 8175 608
+2020 1158 8772 738
+
+query TIII
+PIVOT pv_cities ON year % 100 USING sum(population) GROUP BY country ORDER BY country
+----
+NL 1005 1065 1158
+US 8579 8783 9510
+
+query TIII
+PIVOT pv_cities ON upper(name) USING sum(population) GROUP BY country ORDER BY country
+----
+NL 3228 NULL NULL
+US NULL 24962 1910
+
+query TIIIIII
+PIVOT pv_cities ON year IN (2000, 2010), name USING sum(population) GROUP BY country ORDER BY country
+----
+NL 1005 NULL NULL 1065 NULL NULL
+US NULL 8015 564 NULL 8175 608
+
+query TIIII
+PIVOT pv_cities ON year IN (2000, 2010) USING sum(population) AS total, max(population) AS m GROUP BY country ORDER BY country
+----
+NL 1005 1005 1065 1065
+US 8579 8015 8783 8175
+
+query TIIIIIIIII
+PIVOT pv_cities ON year, name USING count(*) GROUP BY country ORDER BY country
+----
+NL 1 0 0 1 0 0 1 0 0
+US 0 1 1 0 1 1 0 1 1
+
+query TIII
+SELECT * FROM pv_cities PIVOT (sum(population) FOR year IN (2000, 2010, 2020) GROUP BY country) ORDER BY 1
+----
+NL 1005 1065 1158
+US 8579 8783 9510
+
+query TIIII
+SELECT * FROM pv_cities PIVOT (sum(population) FOR year IN (2000, 2010) name IN ('Amsterdam', 'Seattle') GROUP BY country) ORDER BY 1
+----
+NL 1005 NULL 1065 NULL
+US NULL 564 NULL 608
+
+query TIIII
+SELECT * FROM pv_cities PIVOT (sum(population) AS t, max(population) FOR year IN (2000 AS y0, 2010) name IN ('Amsterdam') GROUP BY country) ORDER BY 1
+----
+NL 1005 1005 1065 1065
+US NULL NULL NULL NULL
+
+query III
+SELECT * FROM pv_cities PIVOT (sum(population) FOR (country, name) IN (('NL','Amsterdam'), ('US','Seattle') AS s)) ORDER BY 1
+----
+2000 1005 564
+2010 1065 608
+2020 1158 738
+
+query TIII
+SELECT * FROM (PIVOT pv_cities ON year USING sum(population) GROUP BY country) AS p ORDER BY country
+----
+NL 1005 1065 1158
+US 8579 8783 9510
+
+query TI
+WITH p AS (PIVOT pv_cities ON year USING sum(population) GROUP BY country) SELECT country, "2000" FROM p ORDER BY country
+----
+NL 1005
+US 8579
+
+query TII
+WITH c AS (SELECT * FROM pv_cities WHERE year > 2000) PIVOT c ON year USING sum(population) GROUP BY country ORDER BY country
+----
+NL 1065 1158
+US 8783 9510
+
+statement ok
+CREATE TABLE pv_t AS PIVOT pv_cities ON year USING sum(population) GROUP BY country
+
+query TIII
+SELECT * FROM pv_t ORDER BY 1
+----
+NL 1005 1065 1158
+US 8579 8783 9510
+
+statement ok
+CREATE VIEW pv_v AS PIVOT pv_cities ON year IN (2000, 2020) USING sum(population) GROUP BY country
+
+query TII
+SELECT * FROM pv_v ORDER BY 1
+----
+NL 1005 1158
+US 8579 9510
+
+query TIII
+PIVOT pv_cities ON year USING sum(population) GROUP BY country UNION ALL PIVOT pv_cities ON year USING sum(population) GROUP BY country ORDER BY 1
+----
+NL 1005 1065 1158
+NL 1005 1065 1158
+US 8579 8783 9510
+US 8579 8783 9510
+
+query I
+SELECT count(*) FROM (PIVOT pv_cities ON year)
+----
+9
+
+query TI
+FROM (PIVOT pv_cities ON year USING sum(population) GROUP BY name) SELECT name, "2010" ORDER BY name
+----
+Amsterdam 1065
+New York City 8175
+Seattle 608
+
+query TIII
+PIVOT (SELECT * FROM pv_cities WHERE name <> 'Seattle') ON year USING sum(population) GROUP BY country ORDER BY country
+----
+NL 1005 1065 1158
+US 8015 8175 8772
+
+query TTIII rowsort
+PIVOT pv_cities ON year USING sum(population) * 2
+----
+NL Amsterdam 2010 2130 2316
+US New York City 16030 16350 17544
+US Seattle 1128 1216 1476
+
+query TIIIT
+SELECT * FROM (PIVOT pv_cities ON year USING first(population) GROUP BY name) JOIN (SELECT DISTINCT name, country FROM pv_cities) USING (name) ORDER BY name
+----
+Amsterdam 1005 1065 1158 NL
+New York City 8015 8175 8772 US
+Seattle 564 608 738 US
+
+query TIITT
+PIVOT pv_cities ON name USING sum(population) GROUP BY country, year ORDER BY country, year LIMIT 2
+----
+NL 2000 1005 NULL NULL
+NL 2010 1065 NULL NULL
+
+statement ok
+INSERT INTO pv_t PIVOT pv_cities ON year USING sum(population) GROUP BY country
+
+query I
+SELECT count(*) FROM pv_t
+----
+4
+
+# what a PIVOT adds up, and what it groups by
+statement ok
+CREATE OR REPLACE TABLE pn1 (g INT, k VARCHAR, x INT)
+
+statement ok
+INSERT INTO pn1 VALUES (1,'a',1),(1,NULL,2),(2,'b',NULL),(NULL,'a',4),(2,'A',5)
+
+query IIIT
+PIVOT pn1 ON k USING sum(x) ORDER BY g
+----
+1 NULL 1 NULL
+2 5 NULL NULL
+NULL NULL 4 NULL
+
+query IIII
+PIVOT pn1 ON k USING coalesce(sum(x), 0) GROUP BY g ORDER BY g
+----
+1 0 1 0
+2 5 0 0
+NULL 0 4 0
+
+query IRIRITI
+PIVOT pn1 ON k USING round(avg(x), 1) AS m, count(*) AS n GROUP BY g ORDER BY g
+----
+1 NULL 0 1 1 NULL 0
+2 5 1 NULL 0 NULL 1
+NULL NULL 0 4 1 NULL 0
+
+query IIIT
+PIVOT pn1 ON k USING sum(x) + 1 GROUP BY g ORDER BY g
+----
+1 NULL 2 NULL
+2 6 NULL NULL
+NULL NULL 5 NULL
+
+query IIIIITT
+PIVOT pn1 ON k USING sum(x), sum(x) + 1 GROUP BY g ORDER BY g
+----
+1 NULL NULL 1 2 NULL NULL
+2 5 6 NULL NULL NULL NULL
+NULL NULL NULL 4 5 NULL NULL
+
+query TIITTT
+PIVOT pn1 ON k, g USING sum(x)
+----
+NULL 5 1 NULL NULL NULL
+
+query TII
+PIVOT pn1 ON x > 1 USING count(*) GROUP BY k ORDER BY k
+----
+A 0 1
+a 1 1
+b 0 0
+NULL 0 1
+
+query IIT
+PIVOT pn1 ON k IN ('a', 'zz') USING sum(x) GROUP BY g ORDER BY g
+----
+1 1 NULL
+2 NULL NULL
+NULL 4 NULL
+
+query IIT
+PIVOT pn1 ON k IN ('a' AS First, 'b') USING sum(x) GROUP BY g ORDER BY g
+----
+1 1 NULL
+2 NULL NULL
+NULL 4 NULL
+
+query IIIT
+PIVOT pn1 ON k USING sum(x) FILTER (WHERE x > 1) GROUP BY g ORDER BY g
+----
+1 NULL 1 NULL
+2 5 NULL NULL
+NULL NULL 4 NULL
+
+query ITTT
+PIVOT pn1 ON k USING list(x ORDER BY x DESC) GROUP BY g ORDER BY g
+----
+1 NULL [1] NULL
+2 [5] NULL [None]
+NULL NULL [4] NULL
+
+query ITT rowsort
+PIVOT pn1 ON g USING max(k)
+----
+1 a NULL
+2 NULL NULL
+4 NULL NULL
+5 NULL A
+NULL NULL b
+
+query IIII
+PIVOT pn1 ON k GROUP BY g ORDER BY g
+----
+1 0 1 0
+2 1 0 1
+NULL 0 1 0
+
+query II
+PIVOT pn1 USING sum(x) GROUP BY g ORDER BY g
+----
+1 3
+2 5
+NULL 4
+
+query I
+PIVOT pn1 GROUP BY g ORDER BY g
+----
+1
+2
+NULL
+
+query I
+PIVOT pn1 USING sum(x)
+----
+12
+
+query IIIIIIT rowsort
+PIVOT pn1 ON k USING count(DISTINCT x), sum(x) AS s
+----
+1 0 NULL 1 1 0 NULL
+2 1 5 0 NULL 0 NULL
+NULL 0 NULL 1 4 0 NULL
+
+query TII
+PIVOT (SELECT * FROM pn1 JOIN (VALUES (1, 'one'), (2, 'two')) n(g, name) USING (g)) ON name USING sum(x) GROUP BY k ORDER BY k
+----
+A NULL 5
+a 1 NULL
+b NULL NULL
+NULL 2 NULL
+
+query TII
+PIVOT pn1 JOIN (VALUES (1, 'one'), (2, 'two')) n(g2, name) ON g = g2 ON name USING sum(x) GROUP BY k ORDER BY k
+----
+A NULL 5
+a 1 NULL
+b NULL NULL
+NULL 2 NULL
+
+query II
+PIVOT range(5) t(i) ON i % 2 USING sum(i)
+----
+6 4
+
+query IIT
+SELECT p.* FROM pn1 PIVOT (sum(x) FOR k IN ('a', 'b')) AS p WHERE p.g = 1
+----
+1 1 NULL
+
+query IIITI
+SELECT * FROM pn1 PIVOT (sum(x) AS s, count(*) AS c FOR k IN ('a' AS aa, 'b' AS bb)) AS p ORDER BY g
+----
+1 1 1 NULL 0
+2 NULL 0 NULL 1
+NULL 4 1 NULL 0
+
+# UNPIVOT by groups, by expressions, by stars, and wherever a query may stand
+statement ok
+CREATE TABLE pv_ms (empid INT, dept VARCHAR, jan INT, feb INT, mar INT, apr INT, may INT, jun INT)
+
+statement ok
+INSERT INTO pv_ms VALUES (1,'electronics',1,2,3,4,5,6),(2,'clothes',10,20,30,40,50,60),(3,'cars',100,200,300,400,500,NULL)
+
+query ITIIITI rowsort
+UNPIVOT pv_ms ON jan, feb, mar INTO NAME month VALUE sales
+----
+1 electronics 4 5 6 feb 2
+1 electronics 4 5 6 jan 1
+1 electronics 4 5 6 mar 3
+2 clothes 40 50 60 feb 20
+2 clothes 40 50 60 jan 10
+2 clothes 40 50 60 mar 30
+3 cars 400 500 NULL feb 200
+3 cars 400 500 NULL jan 100
+3 cars 400 500 NULL mar 300
+
+query ITTI
+UNPIVOT pv_ms ON COLUMNS(* EXCLUDE (empid, dept)) INTO NAME month VALUE sales ORDER BY empid, month LIMIT 4
+----
+1 electronics apr 4
+1 electronics feb 2
+1 electronics jan 1
+1 electronics jun 6
+
+query ITTIII rowsort
+UNPIVOT pv_ms ON (jan, feb, mar) AS q1, (apr, may, jun) AS q2 INTO NAME quarter VALUE m1, m2, m3
+----
+1 electronics q1 1 2 3
+1 electronics q2 4 5 6
+2 clothes q1 10 20 30
+2 clothes q2 40 50 60
+3 cars q1 100 200 300
+
+query ITTIII rowsort
+UNPIVOT pv_ms ON (jan, feb, mar), (apr, may, jun) INTO NAME quarter VALUE m1, m2, m3
+----
+1 electronics apr_may_jun 4 5 6
+1 electronics jan_feb_mar 1 2 3
+2 clothes apr_may_jun 40 50 60
+2 clothes jan_feb_mar 10 20 30
+3 cars jan_feb_mar 100 200 300
+
+query ITTIII rowsort
+FROM pv_ms UNPIVOT ((m1, m2, m3) FOR quarter IN ((jan, feb, mar) AS q1, (apr, may, jun) AS q2))
+----
+1 electronics q1 1 2 3
+1 electronics q2 4 5 6
+2 clothes q1 10 20 30
+2 clothes q2 40 50 60
+3 cars q1 100 200 300
+
+query ITTIII rowsort
+FROM pv_ms UNPIVOT INCLUDE NULLS ((m1, m2, m3) FOR quarter IN ((jan, feb, mar) AS 'q1', (apr, may, jun) AS 'q2'))
+----
+1 electronics q1 1 2 3
+1 electronics q2 4 5 6
+2 clothes q1 10 20 30
+2 clothes q2 40 50 60
+3 cars q1 100 200 300
+3 cars q2 400 500 NULL
+
+query ITIIIITI
+UNPIVOT pv_ms ON jan AS January, feb INTO NAME month VALUE sales ORDER BY 1, 3
+----
+1 electronics 3 4 5 6 January 1
+1 electronics 3 4 5 6 feb 2
+2 clothes 30 40 50 60 January 10
+2 clothes 30 40 50 60 feb 20
+3 cars 300 400 500 NULL January 100
+3 cars 300 400 500 NULL feb 200
+
+query ITIIIITI rowsort
+UNPIVOT pv_ms ON may, jun
+----
+1 electronics 1 2 3 4 jun 6
+1 electronics 1 2 3 4 may 5
+2 clothes 10 20 30 40 jun 60
+2 clothes 10 20 30 40 may 50
+3 cars 100 200 300 400 may 500
+
+query ITI rowsort
+UNPIVOT (SELECT empid, jan, feb FROM pv_ms) ON jan, feb
+----
+1 feb 2
+1 jan 1
+2 feb 20
+2 jan 10
+3 feb 200
+3 jan 100
+
+query TI
+WITH u AS (UNPIVOT pv_ms ON jan, feb INTO NAME m VALUE v) SELECT m, sum(v) FROM u GROUP BY m ORDER BY m
+----
+feb 222
+jan 111
+
+query TI
+SELECT m, max(v) FROM (UNPIVOT pv_ms ON jan, feb INTO NAME m VALUE v) GROUP BY m ORDER BY m
+----
+feb 200
+jan 100
+
+query ITIIIITI
+FROM (UNPIVOT pv_ms ON jan, feb INTO NAME m VALUE v) WHERE v > 10 ORDER BY v
+----
+2 clothes 30 40 50 60 feb 20
+3 cars 300 400 500 NULL jan 100
+3 cars 300 400 500 NULL feb 200
+
+statement ok
+CREATE TABLE pv_up AS UNPIVOT pv_ms ON jan, feb INTO NAME m VALUE v
+
+query I
+SELECT count(*) FROM pv_up
+----
+6
+
+statement ok
+CREATE VIEW pv_uv AS UNPIVOT pv_ms ON jan, feb INTO NAME m VALUE v
+
+query I
+SELECT sum(v) FROM pv_uv
+----
+333
+
+query ITIIIITI rowsort
+UNPIVOT pv_ms ON jan + 1, feb INTO NAME m VALUE v
+----
+1 electronics 3 4 5 6 feb 2
+1 electronics 3 4 5 6 jan 2
+2 clothes 30 40 50 60 feb 20
+2 clothes 30 40 50 60 jan 11
+3 cars 300 400 500 NULL feb 200
+3 cars 300 400 500 NULL jan 101
+
+query IIIIIITT
+UNPIVOT pv_ms ON jan::VARCHAR, dept INTO NAME m VALUE v ORDER BY 1, 7 LIMIT 3
+----
+1 2 3 4 5 6 dept electronics
+1 2 3 4 5 6 jan 1
+2 20 30 40 50 60 dept clothes
+
+query TT rowsort
+UNPIVOT (SELECT 42 AS a, 'woot' AS b) ON COLUMNS(*)::VARCHAR
+----
+a 42
+b woot
+
+query ITIIIITI
+SELECT * FROM pv_ms UNPIVOT (sales FOR month IN (jan, feb)) AS u(e, d, a, b, c, dd, mm, ss) ORDER BY 1, 7
+----
+1 electronics 3 4 5 6 feb 2
+1 electronics 3 4 5 6 jan 1
+2 clothes 30 40 50 60 feb 20
+2 clothes 30 40 50 60 jan 10
+3 cars 300 400 500 NULL feb 200
+3 cars 300 400 500 NULL jan 100
+
+query T rowsort
+SELECT u.month FROM pv_ms UNPIVOT (sales FOR month IN (jan, feb)) AS u WHERE u.empid = 1
+----
+feb
+jan
+
+query ITI
+SELECT * FROM (SELECT empid, jan, feb FROM pv_ms) AS q UNPIVOT (sales FOR month IN (jan AS 'J', feb AS 'F')) ORDER BY 1, 2
+----
+1 F 2
+1 J 1
+2 F 20
+2 J 10
+3 F 200
+3 J 100
+
+query ITTI
+UNPIVOT pv_ms ON * EXCLUDE (empid, dept) INTO NAME m VALUE v ORDER BY 1, 2 LIMIT 3
+----
+1 electronics jan 1
+1 electronics feb 2
+1 electronics mar 3
+
+statement ok
+CREATE OR REPLACE TABLE pn2 (id INT, a INT, b INT, c INT, d INT)
+
+statement ok
+INSERT INTO pn2 VALUES (1, 1, 2, 3, 4), (2, NULL, 2, 3, NULL), (3, NULL, NULL, 3, 4), (4, NULL, NULL, NULL, NULL)
+
+query ITII
+FROM pn2 UNPIVOT ((x, y) FOR n IN ((a, b) AS ab, (c, d) AS cd)) ORDER BY id, n
+----
+1 ab 1 2
+1 cd 3 4
+3 cd 3 4
+
+query ITII
+FROM pn2 UNPIVOT INCLUDE NULLS ((x, y) FOR n IN ((a, b), (c, d))) ORDER BY id, n
+----
+1 a_b 1 2
+1 c_d 3 4
+2 a_b NULL 2
+2 c_d 3 NULL
+3 a_b NULL NULL
+3 c_d 3 4
+4 a_b NULL NULL
+4 c_d NULL NULL
+
+query IIITI
+UNPIVOT pn2 ON a, b INTO NAME n VALUE x ORDER BY id, n
+----
+1 3 4 a 1
+1 3 4 b 2
+2 3 NULL b 2
+
+query IIITI
+UNPIVOT pn2 ON a + 1, b * 2 AS twice INTO NAME n VALUE x ORDER BY id, n
+----
+1 3 4 a 2
+1 3 4 twice 4
+2 3 NULL twice 4
+
+query IIITI
+UNPIVOT pn2 ON COLUMNS('a|b') INTO NAME n VALUE x ORDER BY id, n
+----
+1 3 4 a 1
+1 3 4 b 2
+2 3 NULL b 2
+
+query ITR
+UNPIVOT pn2 ON COLUMNS(* EXCLUDE id)::DOUBLE INTO NAME n VALUE x ORDER BY id, n
+----
+1 a 1
+1 b 2
+1 c 3
+1 d 4
+2 b 2
+2 c 3
+3 c 3
+3 d 4
+
+query TI
+UNPIVOT pn2 ON * INTO NAME n VALUE x ORDER BY n, x LIMIT 4
+----
+a 1
+b 2
+b 2
+c 3
+
+query TI
+UNPIVOT (SELECT a, b FROM pn2) ON a, b ORDER BY ALL
+----
+a 1
+b 2
+b 2
+
+query IIITI
+UNPIVOT pn2 ON a, b ORDER BY id DESC, name LIMIT 2 OFFSET 1
+----
+1 3 4 a 1
+1 3 4 b 2
+
+query IIITI
+UNPIVOT pn2 AS q ON q.a, q.b ORDER BY id, name
+----
+1 3 4 a 1
+1 3 4 b 2
+2 3 NULL b 2
+
+query TIII
+PIVOT (UNPIVOT pn2 ON a, b, c, d INTO NAME n VALUE x) ON id USING sum(x) GROUP BY n ORDER BY n
+----
+a 1 NULL NULL
+b 2 2 NULL
+c 3 3 3
+d 4 NULL 4
+
+query TI
+SELECT n, sum(x) FROM pn2 UNPIVOT (x FOR n IN (a, b, c)) WHERE id < 3 GROUP BY n ORDER BY n
+----
+a 1
+b 4
+c 6
+
+query IIT
+SELECT * FROM (SELECT g, k, x FROM pn1) PIVOT (sum(x) FOR k IN ('a', 'b')) ORDER BY g
+----
+1 1 NULL
+2 NULL NULL
+NULL 4 NULL

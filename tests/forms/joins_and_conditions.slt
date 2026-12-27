@@ -1,0 +1,190 @@
+# A chain of joins whose conditions come last, and a join that says none. The answers are Postgres 16's.
+# A join whose condition comes after another join's: that one is its right side, as if in brackets
+statement ok
+CREATE TABLE lo_a (x INT, y TEXT)
+
+statement ok
+CREATE TABLE lo_b (x INT, z TEXT)
+
+statement ok
+CREATE TABLE lo_c (x INT, w TEXT)
+
+statement ok
+INSERT INTO lo_a VALUES (1, 'a'), (2, 'b'), (4, 'd')
+
+statement ok
+INSERT INTO lo_b VALUES (1, 'p'), (1, 'q'), (3, 'r'), (4, 's')
+
+statement ok
+INSERT INTO lo_c VALUES (1, 'm'), (3, 'n')
+
+query ITT
+SELECT a.x, z, w FROM lo_a a JOIN lo_b b JOIN lo_c c ON b.x = c.x ON a.x = b.x ORDER BY 1, 2, 3
+----
+1 p m
+1 q m
+
+query ITT
+SELECT a.x, z, w FROM lo_a a LEFT JOIN lo_b b JOIN lo_c c ON b.x = c.x ON a.x = b.x ORDER BY 1, 2, 3
+----
+1 p m
+1 q m
+2 NULL NULL
+4 NULL NULL
+
+query ITT
+SELECT a.x, z, w FROM lo_a a LEFT JOIN lo_b b LEFT JOIN lo_c c ON b.x = c.x ON a.x = b.x ORDER BY 1, 2, 3
+----
+1 p m
+1 q m
+2 NULL NULL
+4 s NULL
+
+query IITT
+SELECT a.x, b.x, z, w FROM lo_a a FULL OUTER JOIN lo_b b LEFT OUTER JOIN lo_c c ON b.x = c.x ON a.x = b.x ORDER BY 1, 2, 3, 4
+----
+1 1 p m
+1 1 q m
+2 NULL NULL NULL
+4 4 s NULL
+NULL 3 r n
+
+query IITT
+SELECT a.x, b.x, z, w FROM lo_a a RIGHT JOIN lo_b b FULL JOIN lo_c c ON b.x = c.x ON a.x = c.x ORDER BY 1, 2, 3, 4
+----
+1 1 p m
+1 1 q m
+NULL 3 r n
+NULL 4 s NULL
+
+query ITT
+SELECT x, z, w FROM lo_a LEFT JOIN lo_b JOIN lo_c USING (x) USING (x) ORDER BY 1, 2, 3
+----
+1 p m
+1 q m
+2 NULL NULL
+4 NULL NULL
+
+query ITT
+SELECT a.x, z, w FROM lo_a a LEFT JOIN lo_b b CROSS JOIN lo_c c ON a.x = b.x AND w = 'm' ORDER BY 1, 2, 3
+----
+1 p m
+1 q m
+2 NULL NULL
+4 s m
+
+query ITT
+SELECT a.x, z, w FROM lo_a a LEFT JOIN lo_b b NATURAL JOIN lo_c c ON a.x = b.x ORDER BY 1, 2, 3
+----
+1 p m
+1 q m
+2 NULL NULL
+4 NULL NULL
+
+query ITT
+SELECT a.x, b.z, d.z FROM lo_a a JOIN lo_b b JOIN lo_c c JOIN lo_b d ON c.x = d.x ON b.x = c.x ON a.x = b.x ORDER BY 1, 2, 3
+----
+1 p p
+1 p q
+1 q p
+1 q q
+
+query ITT
+SELECT a.x, b.z, d.z FROM lo_a a LEFT JOIN lo_b b JOIN lo_c c ON b.x = c.x LEFT JOIN lo_b d ON c.x = d.x AND d.z > 'p' ON a.x = b.x ORDER BY 1, 2, 3
+----
+1 p q
+1 q q
+2 NULL NULL
+4 NULL NULL
+
+query ITTT
+SELECT a.x, z, w, e.y FROM lo_a a JOIN lo_b b LEFT JOIN lo_c c ON b.x = c.x ON a.x = b.x JOIN lo_a e ON e.x = a.x ORDER BY 1, 2, 3
+----
+1 p m a
+1 q m a
+4 s NULL d
+
+query I
+SELECT count(*) FROM lo_a a CROSS JOIN lo_b b JOIN lo_c c ON b.x = c.x
+----
+9
+
+query I
+SELECT count(*) FROM lo_a NATURAL JOIN lo_b b JOIN lo_c c ON b.x = c.x
+----
+2
+
+query IT
+SELECT q.x, q.w FROM (SELECT a.x, w FROM lo_a a LEFT JOIN lo_b b JOIN lo_c c ON b.x = c.x ON a.x = b.x) q WHERE q.x IN (SELECT a.x FROM lo_a a JOIN lo_b b JOIN lo_c c ON b.x = c.x ON a.x = b.x) ORDER BY 1, 2
+----
+1 m
+1 m
+
+query I
+WITH q AS (SELECT a.x FROM lo_a a JOIN (lo_b b JOIN lo_c c ON b.x = c.x) ON a.x = b.x) SELECT count(*) FROM q
+----
+2
+
+query I
+SELECT count(*) FROM lo_a a, lo_a d JOIN lo_b b JOIN lo_c c ON b.x = c.x ON d.x = b.x
+----
+6
+
+statement ok
+CREATE VIEW lo_v AS SELECT a.x, z, w FROM lo_a a LEFT JOIN lo_b b JOIN lo_c c ON b.x = c.x ON a.x = b.x
+
+query ITT
+SELECT * FROM lo_v ORDER BY 1, 2, 3
+----
+1 p m
+1 q m
+2 NULL NULL
+4 NULL NULL
+
+statement ok
+CREATE TABLE lo_t AS SELECT a.x, z, w FROM lo_a a LEFT JOIN lo_b b JOIN lo_c c ON b.x = c.x ON a.x = b.x
+
+query II
+SELECT count(*), count(w) FROM lo_t
+----
+4 2
+
+statement ok
+DELETE FROM lo_t USING lo_a a JOIN lo_b b JOIN lo_c c ON b.x = c.x ON a.x = b.x WHERE lo_t.x = a.x
+
+query II
+SELECT count(*), count(w) FROM lo_t
+----
+2 0
+
+# A join that says no condition is no CROSS JOIN
+statement error 42601
+SELECT count(*) FROM lo_a JOIN lo_b
+
+statement error 42601
+SELECT count(*) FROM lo_a INNER JOIN lo_b
+
+statement error 42601
+SELECT count(*) FROM lo_a LEFT JOIN lo_b
+
+statement error 42601
+SELECT count(*) FROM lo_a JOIN lo_b JOIN lo_c ON lo_b.x = lo_c.x
+
+statement error 42601
+SELECT count(*) FROM (lo_a JOIN lo_b)
+
+statement error 42601
+SELECT count(*) FROM lo_a WHERE x IN (SELECT lo_b.x FROM lo_b JOIN lo_c)
+
+query I
+SELECT count(*) FROM lo_a CROSS JOIN lo_b
+----
+12
+
+query I
+SELECT count(*) FROM lo_a JOIN lo_b ON true
+----
+12
+
+statement error 42601
+SELECT count(*) FROM lo_a ANY INNER JOIN lo_b ON y = z
