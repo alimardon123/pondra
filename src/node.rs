@@ -21102,7 +21102,7 @@ mod tests {
             for n in 5..10 {
                 fill(n).await;
             }
-            let meta: TableMeta = app.lake.cat.get(&table_key("t")).await.unwrap().unwrap();
+            let meta: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key("t")).await.unwrap().unwrap();
             let formats: std::collections::BTreeSet<&str> = meta.files.iter().map(|f| f.format.as_str()).collect();
             assert_eq!(formats, ["", "template"].into(), "files of both formats");
             assert_eq!(run_sql(app, node, "SELECT count(*) || ' ' || count(DISTINCT _row_id) || ' ' || sum(a) || ' ' || count(b) FROM t").await.unwrap(), "10000 10000 50005000 10000");
@@ -21113,7 +21113,7 @@ mod tests {
             let answer = (10_000 * 10_001 / 2 - 7 - 1007 - 6007).to_string();
             assert_eq!(run_sql(app, node, changed).await.unwrap(), format!("9997 9997 3 {answer}"));
             assert!(crate::tier::maintain(&app.lake, "t", &["me".to_string()], "me", true, Some(&app.lock)).await.unwrap(), "ten small files are merged");
-            let merged: TableMeta = app.lake.cat.get(&table_key("t")).await.unwrap().unwrap();
+            let merged: crate::store::TableMeta = app.lake.cat.get(&crate::store::table_key("t")).await.unwrap().unwrap();
             assert!(merged.files.len() < meta.files.len() && merged.files.iter().all(|f| f.format.is_empty()), "{:?}", merged.files.iter().map(|f| f.rows).collect::<Vec<_>>());
             assert_eq!(run_sql(app, node, changed).await.unwrap(), format!("9997 9997 3 {answer}"), "merged");
             marks.abort();
