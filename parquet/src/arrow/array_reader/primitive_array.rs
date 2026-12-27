@@ -240,12 +240,13 @@ fn one_nan<T: ArrowPrimitiveType>(array: PrimitiveArray<T>) -> PrimitiveArray<T>
 where
     T::Native: num_traits::Float,
 {
+    use num_traits::Float;
     // (some hundred looked at in one go, so that the scan has no branch inside)
     let any = |part: &[T::Native]| part.iter().fold(false, |any, v| any | v.is_nan());
     if !array.values().chunks(256).any(any) {
         return array;
     }
-    let one = |v: T::Native| if v.is_nan() { T::Native::nan() } else { v };
+    let one = |v: T::Native| if v.is_nan() { <T::Native as Float>::nan() } else { v };
     array.unary_mut(one).unwrap_or_else(|array| array.unary(one))
 }
 

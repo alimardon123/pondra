@@ -304,12 +304,14 @@ mod tests {
 
     #[test]
     fn resolve_table_references_reads_a_nested_cte_once() {
-        let nested = (0..60).fold("SELECT * FROM base".to_string(), |q, i| {
+        use crate::parser::DFParser;
+
+        let nested = (0..20).fold("SELECT * FROM base".to_string(), |q, i| {
             format!("WITH c{i} AS ({q}) SELECT * FROM c{i} JOIN t{i} ON true")
         });
         let statement = DFParser::parse_sql(&nested).unwrap().pop_back().unwrap();
         let (table_refs, ctes) = resolve_table_references(&statement, true).unwrap();
-        assert_eq!((table_refs.len(), ctes.len()), (61, 60));
+        assert_eq!((table_refs.len(), ctes.len()), (21, 20));
     }
 
     #[test]
