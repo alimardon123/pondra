@@ -223,12 +223,8 @@ what to write instead. A statement another database has and Pondra doesn't is re
 | `CREATE OR REPLACE SHARE` | `replacing one would drop its tables and grants; CREATE SHARE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
 | `CREATE OR REPLACE STREAM orders_stream ON TABLE orders`, `CREATE STREAM orders_stream ON TABLE orders` | `CREATE STREAM … ON TABLE is Snowflake's: here GET /watch/orders?changes=true follows a table's changes as they commit (db.watch('orders', changes=True) in Python)` (`0A000`) |
 | `CREATE OR REPLACE TEMP EXTERNAL TABLE`, `CREATE OR REPLACE TEMPORARY EXTERNAL TABLE`, `CREATE TEMP EXTERNAL TABLE`, `CREATE TEMPORARY EXTERNAL TABLE` | `make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
-| `CREATE OR REPLACE TEMP SEQUENCE` | `CREATE OR REPLACE TEMP SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
-| `CREATE OR REPLACE TEMPORARY SEQUENCE` | `CREATE OR REPLACE TEMPORARY SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
 | `CREATE OR REPLACE TYPE` | `a type's columns keep their labels (ALTER TYPE … ADD VALUE adds one)` (`0A000`) |
 | `CREATE OR REPLACE USER` | `replacing one would drop the rights given to it; CREATE USER IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
-| `CREATE TEMP SEQUENCE` | `CREATE TEMP SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
-| `CREATE TEMPORARY SEQUENCE` | `CREATE TEMPORARY SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
 | `DECLARE @n INT = 5` | `DECLARE @n is SQL Server's: write DECLARE $n = value, then $n` (`0A000`) |
 | `DESC TABLE customers`, `DESCRIBE TABLE customers` | `DESCRIBE TABLE is Snowflake's and Spark's: write DESCRIBE customers` (`0A000`) |
 | `DROP OWNED`, `REASSIGN OWNED` | `Pondra keeps no owners: use DROP ROLE, which takes a role's grants along` (`0A000`) |
@@ -248,6 +244,7 @@ what to write instead. A statement another database has and Pondra doesn't is re
 | `PRAGMA table_info('orders')` | `PRAGMA table_info is DuckDB's and SQLite's: write DESCRIBE orders` (`0A000`) |
 | `PREPARE by_status FROM 'SELECT id FROM orders WHERE status = ?'` | `PREPARE … FROM is MySQL's: write PREPARE by_status AS statement, with $1, $2 … for its ? marks` (`0A000`) |
 | `REPLACE INTO orders (id, note) VALUES (1, 'refund')` | `REPLACE INTO is MySQL's: write INSERT OR REPLACE INTO orders …, or INSERT INTO orders … ON CONFLICT (key) DO UPDATE SET …` (`0A000`) |
+| `REVOKE EXECUTE ON PIPELINE` | `GRANT EXECUTE comes in 1.1, with pipelines; until then a task runs with its owner's rights, so grant the tables it reads and writes` (`0A000`) |
 | `REVOKE SELECT ON DASHBOARD sales FROM analyst` | `REVOKE ON DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `ROLLBACK PREPARED 'order-5'` | `ROLLBACK PREPARED ends a transaction that PREPARE TRANSACTION kept, which isn't built here: write ROLLBACK in the session that began it` (`0A000`) |
 | `SECURITY LABEL` | `use COMMENT ON, or ALTER … SET TAG name = 'value', to say something of an object` (`0A000`) |
@@ -271,6 +268,7 @@ Beside PostgreSQL's statements (`SELECT`, `INSERT`, `CREATE TABLE`, `CREATE VIEW
 |---|---|
 | `ALTER CONNECTION` | changes a connection: ALTER CONNECTION [IF EXISTS] name SET (option = value, …) \| RESET (option, …) \| RENAME TO new_name |
 | `ALTER DATABASE` | a branch refreshed from its base, a lake in memory moved to a folder, a database's protection |
+| `ALTER DEFAULT PRIVILEGES` | Postgres's rights on tables made later, which a grant on a schema gives |
 | `ALTER INDEX` | renames an index |
 | `ALTER MATERIALIZED VIEW IF EXISTS … RENAME`, `ALTER MATERIALIZED VIEW … RENAME` | renames a materialized view: its rows, state and readers go with it |
 | `ALTER MATERIALIZED VIEW IF EXISTS … SET SCHEMA`, `ALTER MATERIALIZED VIEW … SET SCHEMA` | moves a materialized view into another schema, its rows and its name kept (Postgres's) |

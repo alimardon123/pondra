@@ -169,7 +169,7 @@
   {"py": "grant",
    "sql": "GRANT {privileges}[ ({columns})] ON {on} TO {to}[ WHERE {where}]",
    "args": ["privileges:words", "on:object!", "to:grantee!", "columns:names?", "where:sql?"],
-   "about": "Lets a user or a role do something, on some `columns` only or on the rows where `where` holds. `on` is a table, or says its kind: `schema sales`, `all tables in schema sales`, `share acme`, `secret shop`, `connection incoming`. `to` is a name or a list of them, `public`, or for a share `recipient acme`.",
+   "about": "Lets a user or a role do something, on some `columns` only or on the rows where `where` holds. `on` is a table, or says its kind: `schema sales`, `all tables in schema sales`, `sequence s`, `share acme`, `secret shop`, `connection incoming`. `to` is a name or a list of them, `public`, or for a share `recipient acme`.",
    "covers": ["GRANT"],
    "example": ["grant(\"select\", on=\"orders\", to=\"ana\", where=\"region = 'EU'\")", "grant(\"select\", { on: \"orders\", to: \"ana\", where: \"region = 'EU'\" })"]},
   {"py": "revoke",
@@ -408,6 +408,7 @@
  },
  "sql_only": {
   "CREATE": "`CREATE OR ALTER` is `CREATE OR REPLACE` in another product's words",
+  "ALTER DEFAULT PRIVILEGES": "Postgres's way to say what a grant on a schema says: `grant(\"select\", on=\"all tables in schema s\", to=\"ana\")` takes in the tables made later",
   "ALTER DATABASE": "rare work of whoever runs the lake, written once: db.sql() is as short",
   "RESTORE DATABASE": "rare work of whoever runs the lake, written once: db.sql() is as short",
   "CREATE INDEX": "rare work of whoever runs the lake, written once: db.sql() is as short",
