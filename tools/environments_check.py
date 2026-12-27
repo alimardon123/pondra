@@ -26,7 +26,7 @@ key of prod's bucket and prod's URL, clones a schema of it into its own bucket a
 Two gates in front of moto (`Gate`) refuse what dev's own key may not reach and what the read-only key
 may not write, and count it: the check asserts the counts.
 """
-import argparse, base64, glob, http.client, http.server, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import argparse, base64, concurrent.futures, glob, http.client, http.server, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -48,12 +48,24 @@ def keys(lake):
 
 
 def bodies(lake):
-    """Every object of a lake with its bytes, as they are stored."""
+    """Every object of a lake with its bytes, as they are stored. One that a running node deletes between the list and its read is left out."""
     if not lake.startswith("s3://"):
-        yield from ((k, open(k, "rb").read()) for k in keys(lake) if os.path.isfile(k))
-        return
-    s3, bucket, _ = bucket_of(lake)
-    yield from ((k, s3.get_object(Bucket=bucket, Key=k)["Body"].read()) for k in keys(lake))
+        def read(k):
+            try:
+                return open(k, "rb").read()
+            except (FileNotFoundError, IsADirectoryError):
+                return None
+    else:
+        s3, bucket, _ = bucket_of(lake)
+
+        def read(k):
+            try:
+                return s3.get_object(Bucket=bucket, Key=k)["Body"].read()
+            except s3.exceptions.NoSuchKey:
+                return None
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        names = keys(lake)
+        yield from ((k, data) for k, data in zip(names, pool.map(read, names)) if data is not None)
 
 
 def parquet(lake):
