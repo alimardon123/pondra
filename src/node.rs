@@ -18062,8 +18062,9 @@ mod tests {
                 }
             }
             let told = async |sql: &str| datafusion::physical_plan::displayable(plan(sql, false).await.0.as_ref()).indent(false).to_string();
-            for (name, marked, apart) in [("adds", false, true), ("tops", true, true), ("days", true, false), ("names", true, true), ("pairs", true, true)] { // (`days` has few rows; an average's parts are DOUBLEs)
-                assert_eq!(app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().unwrap().resets, marked, "{name}");
+            // (`days` has few rows; `pairs` has an average, whose parts are DOUBLEs: it may be marked, and no group of it was worked out again)
+            for (name, may, marked, apart) in [("adds", false, false, true), ("tops", true, true, true), ("days", true, true, false), ("names", true, true, true), ("pairs", true, false, true)] {
+                assert_eq!(app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().unwrap().resets, may, "{name}");
                 let shown = told(&format!("SELECT sum(s) FROM {name}")).await;
                 assert!(shown.contains("newer=") == apart && shown.contains("shared=") == apart && shown.contains("past its markers") == marked, "{name}: {shown}");
             }
