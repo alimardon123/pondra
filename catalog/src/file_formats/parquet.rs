@@ -700,6 +700,10 @@ struct Placed {
 struct WordsKey {
     v: u64,
     columns: BTreeMap<String, Placed>,
+    /// The columns asked for that got no lists: of ids or hashes (`DENSE`), or with no text at all. A file that names one here
+    /// lacks nothing (`lacks`), so a REINDEX doesn't write it again (invariant 604).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    none: Vec<String>,
 }
 
 /// The footer's key that says where a file's word lists are.
@@ -907,17 +911,18 @@ impl Writer {
     fn end_lists(&mut self) -> Result<()> {
         let f = self.w.as_mut().expect("begun");
         f.end_group(1)?; // (the group under way first: `SerializedFileWriter::finish` doesn't)
-        let mut columns = BTreeMap::new();
+        let (mut columns, mut none) = (BTreeMap::new(), vec![]);
         for x in &mut self.words {
             let rest = std::mem::take(&mut x.lists).finish();
             x.put(rest, &mut f.w)?;
             let common = std::mem::take(&mut x.common).iter().map(|c| put(&mut f.w, c)).collect::<Result<_>>()?;
-            if !x.at.is_empty() {
-                columns.insert(x.name.clone(), Placed { segments: x.at.clone(), common });
+            match x.at.is_empty() {
+                true => none.push(x.name.clone()),
+                false => drop(columns.insert(x.name.clone(), Placed { segments: x.at.clone(), common })),
             }
         }
-        if !columns.is_empty() {
-            f.w.append_key_value_metadata(KeyValue::new(WORDS.into(), serde_json::to_string(&WordsKey { v: 1, columns })?));
+        if !columns.is_empty() || !none.is_empty() {
+            f.w.append_key_value_metadata(KeyValue::new(WORDS.into(), serde_json::to_string(&WordsKey { v: 1, columns, none })?));
         }
         Ok(())
     }
@@ -994,6 +999,19 @@ impl TableWriter for Writer {
         let footer = f.w.finish()?; // (its statistics: the file's min and max, without a second pass)
         Ok(Finished { bytes: std::mem::take(f.w.inner_mut()), stats: Box::new(footer), words })
     }
+}
+
+/// Does a file, whose footer is `md`, lack some of what `want` asks of a file written now? A Bloom filter that a row group hasn't,
+/// or word lists its key neither places nor says it has `none` of (`WordsKey`). A column the file doesn't hold (added to the
+/// table since) is no lack: its rows there are all alike.
+pub fn lacks(md: &ParquetMetaData, want: &super::Indexed) -> bool {
+    let schema = md.file_metadata().schema_descr();
+    let place = |name: &String| (0..schema.num_columns()).find(|i| schema.column(*i).path().parts() == [name.as_str()]);
+    let filtered = |i: usize| md.row_groups().iter().all(|g| g.column(i).bloom_filter_offset().is_some());
+    let key = md.file_metadata().key_value_metadata().and_then(|kvs| kvs.iter().find(|kv| kv.key == WORDS));
+    let key: Option<WordsKey> = key.and_then(|kv| serde_json::from_str(kv.value.as_deref()?).ok());
+    let listed = |name: &String| key.as_ref().is_some_and(|k| k.columns.contains_key(name) || k.none.contains(name));
+    want.blooms.iter().any(|b| place(b).is_some_and(|i| !filtered(i))) || want.words.iter().any(|w| place(w).is_some() && !listed(w))
 }
 
 /// Where column `column`'s word lists are in a file of `bytes` bytes, whose footer is `md`, as `end_lists` wrote it

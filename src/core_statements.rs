@@ -108,6 +108,7 @@ static ENTRIES: &[Statement] = &[
     tree(&["CREATE", "INDEX"], crate::index::created, "an index, kept as it is written; each file written from then on carries what it builds (a Bloom filter for a column, its words for `LIKE`)").example(&["CREATE TABLE t_{n} (a BIGINT, b VARCHAR)", "CREATE INDEX i_{n} ON t_{n} (b)", "SELECT count(*) AS n FROM pondra.objects WHERE kind = 'index' AND name = 'i_{n}'"]),
     tree(&["CREATE", "UNIQUE", "INDEX"], crate::index::created, "a UNIQUE constraint on a table's columns, written as an index").example(&["CREATE TABLE t_{n} (a BIGINT)", "CREATE UNIQUE INDEX u_{n} ON t_{n} (a)", "INSERT INTO t_{n} VALUES (1), (2)", "SELECT count(*) AS n FROM t_{n}"]),
     entry(&["ALTER", "INDEX"], crate::index::read, "renames an index").example(&["CREATE TABLE t_{n} (a BIGINT)", "CREATE INDEX i_{n} ON t_{n} (a)", "ALTER INDEX i_{n} RENAME TO j_{n}", "SELECT count(*) AS n FROM pondra.objects WHERE kind = 'index' AND name = 'j_{n}'"]),
+    entry(&["REINDEX"], crate::index::rebuild, "builds a table's indexes for the files it has already (Postgres's)").example(&["CREATE TABLE t_{n} (a BIGINT, b VARCHAR)", "INSERT INTO t_{n} VALUES (1, 'x'), (2, 'y')", "CREATE INDEX i_{n} ON t_{n} (b)", "REINDEX TABLE t_{n}", "REINDEX INDEX i_{n}", "SELECT count(*) AS n FROM t_{n} WHERE b = 'y'"]),
     entry(&["DROP", "INDEX"], crate::index::read, "drops indexes").example(&["CREATE TABLE t_{n} (a BIGINT)", "CREATE INDEX i_{n} ON t_{n} (a)", "DROP INDEX i_{n}", "SELECT count(*) AS n FROM pondra.objects WHERE kind = 'index' AND name = 'i_{n}'"]),
     entry(&["CREATE", "TYPE"], crate::types::read, "an enum type (CREATE TYPE mood AS ENUM ('sad', 'ok'))").example(&["CREATE TYPE m_{n} AS ENUM ('sad', 'ok', 'happy')", "CREATE TABLE t_{n} (f m_{n})", "INSERT INTO t_{n} VALUES ('ok'), ('happy')", "SELECT count(*) AS n FROM t_{n} WHERE f = 'happy'"]),
     entry(&["ALTER", "TYPE"], crate::types::read, "an enum's new label (ADD VALUE) or its name").example(&["CREATE TYPE m_{n} AS ENUM ('sad', 'ok')", "ALTER TYPE m_{n} ADD VALUE 'happy'", "CREATE TABLE t_{n} (f m_{n})", "INSERT INTO t_{n} VALUES ('happy')", "SELECT count(*) AS n FROM t_{n} WHERE f = 'happy'"]),
@@ -613,7 +614,7 @@ mod tests {
     #[test]
     fn the_core_entries_on_stand_ins_are_counted() {
         let s = crate::registry::get().section::<Statements>();
-        assert_eq!((ENTRIES.len(), s.stand_ins()), (136, 145), "the core's 136, the sharing extension's 6 and the identity providers' 3");
+        assert_eq!((ENTRIES.len(), s.stand_ins()), (137, 146), "the core's 137, the sharing extension's 6 and the identity providers' 3");
     }
 
     /// A statement refused by its words is refused 0A000 in them at every door (`statements::matched`), whatever its

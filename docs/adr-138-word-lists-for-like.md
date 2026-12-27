@@ -59,6 +59,6 @@ every byte of the text is read once more, so it is asked for by name and never m
 
 ## Not done
 
-- **Files written before the index**: they are read whole until a merge writes them again. A statement that does is a proposal of its own.
+- **Files written before the index**: they are read whole until a merge writes them again, or REINDEX (ADR-139).
 - **Words of one or two letters, other scripts' words apart from their separators, JSON**: read as before.
 - **Ranking** (`bm25`) stays refused by name.

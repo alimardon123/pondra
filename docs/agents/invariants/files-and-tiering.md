@@ -247,3 +247,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 602. **A common word costs no more than its few KB of list** (`words::Encoded::common`, ADR-138): a file's common words are asked first, in one short
    read, and where they alone leave more than 3/4 of its rows the whole lists aren't read; after four files that kept so many, no
    more are asked. Where another condition leaves the scan few of a file's rows, the lists of the others aren't read. `cargo test --lib a_common_word_reads_no_whole_list`
+603. **REINDEX swaps a file only for one of the same rows in the same place** (`tier::reindex`, `Kind::Merge`'s `alone`, ADR-139): the copy holds the
+   file's rows in their order, without those deleted by position, and takes its `ord`, `whole`, part and spec. A copy lands under the lake's lock only
+   if the file's record is still what was copied (`Swap::fits`); another file's change doesn't stop it. A keyed table that others read is
+   compacted whole, as its positions name rows by file and place. What came out of a manifest goes back into one, without `unseal`'s mark.
+   `cargo test --lib reindex_gives_the_files_there_already`, `reindex_copies_sealed_files`, `tests/forms/reindex.slt`
+604. **A file says which lists it was asked for and hasn't** (`parquet::WordsKey::none`, ADR-139), so REINDEX never writes it again for them.
+   `cargo test --lib reindex_gives_the_files_there_already`
