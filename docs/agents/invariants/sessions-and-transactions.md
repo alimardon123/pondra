@@ -51,7 +51,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    lake's lock** (`txn::autocommit`, `locks::take`, `locks::close`, ADR-067 §7): it registers as
    appending to its table in the request that grants its locks, and every writer that changes rows
    under the lake's lock (`txn::commit_here`, `change::run`, `iceberg::record`, `branch::refresh`)
-   closes the table's gate first, waiting for the appends in flight. Its locks go once its append is
+   closes the table's gate first, waiting for the appends in flight (but for a COMMIT that holds each of its rows' locks: 657). Its locks go once its append is
    answered; an answer lost in transit, or a server error from the leader (`log::Refusal::lost`:
    only a 4xx is the leader's own refusal), keeps them to the lease, since the append may still
    land. A closer waits at most 5 s (`GATE_WAIT`) for the appends in flight, then refuses with
@@ -62,7 +62,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    autocommitted** (`txn.rs`, ADR-067 §8–10): a DDL statement commits on its own with a notice that
    ROLLBACK won't undo it (refused on a table the transaction wrote, and under REPEATABLE READ); a
    savepoint keeps the transaction's kept writes and reads (`Mark`), and the row locks taken after
-   it stay to the end; after `PONDRA_TXN_IDLE_SECS` (600) without a statement (or the session's shorter
+   it go back with them (660); after `PONDRA_TXN_IDLE_SECS` (600) without a statement (or the session's shorter
    `idle_in_transaction_session_timeout`, by SET or startup option) the kept writes and the locks go, and every statement but BEGIN, COMMIT and ROLLBACK is refused 25P03 (a COMMIT too,
    saying nothing was committed). `harness.py begin`, `waits`.
 508. **Statements sent as one to the Postgres door are written together or not at all, and one sent alone opens no
@@ -128,3 +128,18 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    back. Where another holds it, the table is asked first: a value a committed row has is refused at once and never waited for, or two
    transactions that each took such a refusal back would wait in a loop. The locks are a schedule: COMMIT checks every value (236).
    `cargo test --lib two_that_give_a_unique_one_new_value_wait_for_each_other`.
+664. **Rows of a table with an enforced UNIQUE go in unchecked only where they give it no value, and say so** (`txn::gives_unique`,
+   `Looked::uniques`, ADR-187): an UPDATE that sets neither the key nor a UNIQUE's column, or a DELETE, under its rows' locks. The log
+   takes them while the table has the UNIQUEs they name (`Src::keeps_uniques`), and their leader carries out any other. They bring
+   their row's old value back, so a writer under the lake's lock that may take a value from a row closes the table's gate before it
+   reads, a loading door's rows too (`constraints::append`). `cargo test --lib a_change_that_gives_no_unique_a_value`.
+657. **A `COMMIT` leaves its tables open only where it holds the lock of every row it writes** (`txn::holds_its_rows`, `locks::holds`,
+   ADR-183), as its leader finds in its own book, and keeps them until it has landed (`locks::kept`). Rows outside a transaction go in
+   beside it: they were changed under their own rows' locks and say so (`Part::locked`), so the log sends no `COMMIT` back for them. The
+   leader believes that only of an owner it has as appending to the table now (`locks::appends`), not of one that an earlier leader let
+   in. `cargo test --lib a_commit_that_holds_its_rows_locks`.
+660. **A lock is let go of before its transaction ends only where no kept row was changed under it** (`locks::Table::back_to`, ADR-184).
+   Each is of the part of its transaction that first took it (`Txn::part`, a savepoint begins one), and `ROLLBACK TO` lets go of
+   those of the parts it undoes, whose writes are gone. One taken before the savepoint stays, asked for again since or not. A `DO
+   NOTHING` waits for who holds the row it finds and keeps no lock on it (`txn::looked_past`). A request to let go of a part is one an
+   older leader reads as asking for nothing, never as a release of all. `cargo test --lib a_transaction_keeps_no_lock_it_has_no_use_for`.

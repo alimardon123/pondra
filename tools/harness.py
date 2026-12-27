@@ -23249,6 +23249,28 @@ def waits():
     checks["a new value of a UNIQUE is waited for, on the leader and a follower, in a transaction and outside one: refused at its statement once the other commits (a savepoint takes it back and reads the row), in where that rolls back; a value that is there is refused at once"] = \
         len(given) == 16 and all(v == ("23505", True, *(("23505", [2]) if k[3] == "COMMIT" else ("ok", [4])), "ok") for k, v in given.items())
 
+    # A lock no kept row was changed under is let go of before its transaction ends, on the leader and through a follower (ADR-184): of
+    # a row that a DO NOTHING finds there, and of what was locked since a savepoint that ROLLBACK TO goes back to.
+    c1.execute("CREATE TABLE kept (id BIGINT PRIMARY KEY, v BIGINT)")
+    c1.execute("INSERT INTO kept VALUES (1, 0), (2, 0), (3, 0)")
+    locked = lambda c: [code(c, f"SELECT v FROM kept WHERE id = {i} FOR UPDATE NOWAIT") for i in (1, 2, 3)]
+    went = {}
+    for door, port, other in (("leader", pga, pgb), ("follower", pgb, pga)):
+        with pg(port) as h, pg(other) as o:
+            h.execute("BEGIN")
+            h.execute("INSERT INTO kept VALUES (1, 9) ON CONFLICT DO NOTHING")
+            h.execute("UPDATE kept SET v = v + 1 WHERE id = 2")
+            h.execute("SAVEPOINT p")
+            h.execute("UPDATE kept SET v = v + 1 WHERE id IN (2, 3)")
+            before = locked(o)
+            refused = code(h, "INSERT INTO kept VALUES (1, 9)")
+            h.execute("ROLLBACK TO p")
+            went[door] = (before, refused, locked(o))
+            h.execute("COMMIT")
+    checks["ROLLBACK TO a savepoint lets go of the rows locked since, a refused INSERT's too, and a DO NOTHING keeps no lock on a row that is there, on the leader and a follower"] = \
+        set(map(str, went.values())) == {str((["ok", "55P03", "55P03"], "23505", ["ok", "55P03", "ok"]))} and q("SELECT sum(v) AS n FROM kept")[0]["n"] == 2
+    info["let go"] = went
+
     # What a statement reads: READ COMMITTED reads what committed after BEGIN; REPEATABLE READ doesn't.
     c1.execute("BEGIN")
     rc_before = c1.execute("SELECT balance FROM accounts WHERE id = 7").fetchone()[0]
