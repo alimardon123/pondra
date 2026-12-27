@@ -671,7 +671,12 @@ impl Going {
     /// all the rows left.
     async fn next(mut self, partition: usize, ctx: Arc<TaskContext>) -> Result<(BoxStream<'static, Result<RecordBatch>>, Option<Going>)> {
         let elapsed = self.run.baseline.elapsed_compute().clone();
-        let mut next = self.input.next().await.transpose()?;
+        let mut next = loop {
+            match self.input.next().await.transpose()? {
+                Some(none) if none.num_rows() == 0 => {}
+                next => break next,
+            }
+        };
         if let Some((batch, alone)) = next.as_ref().zip(self.alone.as_mut()) {
             let _timer = elapsed.timer();
             if let Some(up) = self.run.alone(batch, alone)? {
@@ -715,7 +720,8 @@ impl Runs for Few {
         let going = Going {
             input: shown.children()[0].execute(partition, ctx.clone())?,
             run: self.run(shown, partition, &ctx)?,
-            alone: Some(Alone::default()),
+            // (a session may ask that all rows are grouped first, however many groups they are)
+            alone: (ctx.session_config().options().execution.skip_partial_aggregation_probe_ratio_threshold < 1.0).then(Alone::default),
             most: self.most,
             passed: MetricBuilder::new(&self.metrics).counter("alone", partition),
             groups: MetricBuilder::new(&self.metrics).counter("groups", partition),
@@ -989,8 +995,8 @@ mod tests {
         assert!(alone < 1_000, "{alone} of 200,000 rows, 200 groups (a batch here is 100 rows: each by itself looks so)");
     }
 
-    /// `Alone` lets all of a million rows by where each is one, none where they are of a few hundred groups, and few more than one round
-    /// of 5,000 devices that each say something in turn.
+    /// `Alone` lets all of a million rows by where each is one, none where they are of a few hundred groups or a few thousand, and few
+    /// more than one round of 30,000 devices that each say something in turn.
     #[test]
     fn groups_that_come_round_again_are_told_from_rows_of_their_own() {
         let let_by = |key: &dyn Fn(i64) -> i64| {
@@ -1004,7 +1010,7 @@ mod tests {
         let mut alone = Alone::default();
         let one: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![7]))];
         assert_eq!((0..9).take_while(|_| alone.still(&one).unwrap()).count(), 1, "a batch of one row, and the same again");
-        assert!((1..=2).contains(&let_by(&|v| v % 5000)));
+        assert_eq!(let_by(&|v| v % 5000), 0);
         assert!((3..=6).contains(&let_by(&|v| v % 30_000)));
     }
 
