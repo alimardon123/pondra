@@ -24,7 +24,8 @@ its last commit under `[patch.crates-io]`.
   double the time to plan at each level, nor does a mistake in a CAST or an ARRAY inside others double the time to parse. A number, a text or a name
   is not read as a type first; and the type of a sum of numbers is told without adding two empty arrays, and that of a comparison or an AND without
   its parts' types, where each level of a long one asked for them again; and a function's signatures that can't take a call's arguments are left out before a
-  message of why is written. Each file changed says so in its header.
+  message of why is written; and whether an expression is in a class of equal ones is told without hashing it where the classes hold columns alone.
+  Each file changed says so in its header.
 
 Why, and how a new version is made: `docs/adr-099-datafusion-with-our-changes.md`, `docs/adr-102-the-parser-with-our-changes.md` and
 `docs/agents/raise-datafusion.md` on `main`.

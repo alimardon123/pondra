@@ -300,12 +300,41 @@ type AugmentedMapping<'a> = IndexMap<
     (&'a ProjectionTargets, Option<&'a EquivalenceClass>),
 >;
 
+/// A mapping from expressions to their equivalence class key. A lookup hashes
+/// everything inside an expression, and a plan asks it of each subexpression of
+/// each expression, so while only columns are kept (the usual case) an expression
+/// that is none is answered without one.
+#[derive(Clone, Debug, Default)]
+struct ClassKeys {
+    map: IndexMap<Arc<dyn PhysicalExpr>, usize>,
+    /// Whether an expression that is no column was ever kept.
+    beyond_columns: bool,
+}
+
+impl ClassKeys {
+    fn get(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<&usize> {
+        if !self.beyond_columns && expr.downcast_ref::<Column>().is_none() {
+            return None;
+        }
+        self.map.get(expr)
+    }
+
+    fn insert(&mut self, expr: Arc<dyn PhysicalExpr>, idx: usize) {
+        self.beyond_columns |= expr.downcast_ref::<Column>().is_none();
+        self.map.insert(expr, idx);
+    }
+
+    fn remove(&mut self, expr: &Arc<dyn PhysicalExpr>) {
+        self.map.swap_remove(expr);
+    }
+}
+
 /// A collection of distinct `EquivalenceClass`es. This object supports fast
 /// lookups of expressions and their equivalence classes.
 #[derive(Clone, Debug, Default)]
 pub struct EquivalenceGroup {
     /// A mapping from expressions to their equivalence class key.
-    map: IndexMap<Arc<dyn PhysicalExpr>, usize>,
+    map: ClassKeys,
     /// The equivalence classes in this group.
     classes: Vec<EquivalenceClass>,
 }
@@ -438,7 +467,7 @@ impl EquivalenceGroup {
         let cls = self.classes.swap_remove(idx);
         // Remove its entries from the lookup table:
         for expr in cls.iter() {
-            self.map.swap_remove(expr);
+            self.map.remove(expr);
         }
         // Update the lookup table for the moved class:
         if idx < self.classes.len() {
@@ -450,7 +479,7 @@ impl EquivalenceGroup {
     /// Updates the entry in lookup table for the given equivalence class with
     /// the given index.
     fn update_lookup_table(
-        map: &mut IndexMap<Arc<dyn PhysicalExpr>, usize>,
+        map: &mut ClassKeys,
         cls: &EquivalenceClass,
         idx: usize,
     ) {
@@ -913,16 +942,11 @@ impl Display for EquivalenceGroup {
 
 impl From<Vec<EquivalenceClass>> for EquivalenceGroup {
     fn from(classes: Vec<EquivalenceClass>) -> Self {
-        let mut result = Self {
-            map: classes
-                .iter()
-                .enumerate()
-                .flat_map(|(idx, cls)| {
-                    cls.iter().map(move |expr| (Arc::clone(expr), idx))
-                })
-                .collect(),
-            classes,
-        };
+        let mut map = ClassKeys::default();
+        for (idx, cls) in classes.iter().enumerate() {
+            Self::update_lookup_table(&mut map, cls, idx);
+        }
+        let mut result = Self { map, classes };
         result.remove_redundant_entries();
         result
     }
@@ -936,6 +960,32 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
 
     use datafusion_expr::Operator;
+
+    /// A group of columns alone, and one that holds a sum too, find each expression
+    /// that is in a class, by any copy of it, and no other.
+    #[test]
+    fn expressions_beyond_columns_are_found_where_one_is_kept() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+            Field::new("c", DataType::Int32, true),
+        ]);
+        let (a, b, c) = (col("a", &schema)?, col("b", &schema)?, col("c", &schema)?);
+        let sum = || binary(Arc::clone(&a), Operator::Plus, Arc::clone(&b), &schema);
+        let mut group = EquivalenceGroup::default();
+        group.add_equal_conditions(Arc::clone(&a), Arc::clone(&b));
+        assert!(group.get_equivalence_class(&col("b", &schema)?).is_some());
+        assert!(group.get_equivalence_class(&c).is_none());
+        assert!(group.get_equivalence_class(&sum()?).is_none());
+        group.add_equal_conditions(sum()?, Arc::clone(&c));
+        assert!(group.get_equivalence_class(&sum()?).is_some());
+        assert!(group.get_equivalence_class(&lit(5)).is_none());
+        group.add_constant(ConstExpr::from(lit(5)));
+        assert!(group.get_equivalence_class(&lit(5)).is_some());
+        let copy = EquivalenceGroup::new(group.iter().cloned());
+        assert!(copy.get_equivalence_class(&sum()?).is_some());
+        Ok(())
+    }
 
     #[test]
     fn test_bridge_groups() -> Result<()> {
