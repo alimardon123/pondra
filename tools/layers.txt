@@ -308,6 +308,7 @@ morsels engine
 multiply engine
 one_set engine
 once engine
+old_rows engine
 one_row engine
 short_lists engine
 true_keys engine

@@ -911,25 +911,18 @@ fn settle(meta: &mut TableMeta, dmeta: &mut TableMeta, now: u64, retain_ms: u64)
     true
 }
 
-/// The places in file `f` of the rows `dead` names (sorted (`_row_id`, `_version`) pairs): from its
+/// The places in file `f` of the rows `dead` names: from its
 /// lineage (a row's id is its first plus its place), else from its rows' own system columns, read
 /// in order, every row (the ones deleted before too, whose places count).
-async fn positions_of(lake: &Lake, meta: &TableMeta, f: &DataFile, dead: &[(i64, i64)]) -> Result<Vec<u64>> {
-    use datafusion::arrow::{array::AsArray, datatypes::Int64Type};
+async fn positions_of(lake: &Lake, meta: &TableMeta, f: &DataFile, dead: &crate::old_rows::OldRows) -> Result<Vec<u64>> {
     if let Some(l) = f.lineage {
-        let ids = l.first..l.first + f.rows as i64;
-        return Ok(dead.iter().filter(|(id, v)| *v == l.version as i64 && ids.contains(id)).map(|(id, _)| (id - l.first) as u64).collect());
+        return Ok(dead.of_ids(l.first..l.first + f.rows as i64).filter(|(_, v)| *v == l.version as i64).map(|(id, _)| (id - l.first) as u64).collect());
     }
     let s = schema(&[(crate::text::ROW_ID.into(), "Int64".into()), (crate::text::VERSION.into(), "Int64".into())])?;
     let every = DataFile { deletes: vec![], ..f.clone() };
     let (mut out, mut at) = (vec![], 0u64);
     for b in crate::query::files_once(lake, &lake.session_with(1), &[&every], meta, &s).await?.collect().await? {
-        let (ids, versions) = (b.column(0).as_primitive::<Int64Type>(), b.column(1).as_primitive::<Int64Type>());
-        for i in 0..b.num_rows() {
-            if dead.binary_search(&(ids.value(i), versions.value(i))).is_ok() {
-                out.push(at + i as u64);
-            }
-        }
+        dead.each(b.column(0), b.column(1), |i| out.push(at + i as u64));
         at += b.num_rows() as u64;
     }
     Ok(out)
@@ -1365,6 +1358,7 @@ pub async fn run_job(lake: &Lake, Job { table, meta, kind }: Job, scope: &crate:
         Kind::Positions { files, gone, after, upto } => {
             let mut dead = dead(lake, &gone, after, upto).await?;
             dead.sort_unstable();
+            let dead = crate::old_rows::OldRows::of(dead);
             let (mut rows, mut found) = (vec![], vec![]);
             for f in files {
                 let at = positions_of(lake, &meta, &f, &dead).await?;
