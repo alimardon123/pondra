@@ -323,6 +323,21 @@ macro_rules! generic_methods {
 /// DuckDB, so `INSERT INTO t SELECT unnest($1) ON CONFLICT DO NOTHING`, a SELECT with no FROM, was refused at CONFLICT.
 fn names_an_item(kw: &Keyword) -> bool { *kw != Keyword::ON && !RESERVED_FOR_COLUMN_ALIAS.contains(kw) }
 
+/// Whether `kw`, past a comma of a SELECT list, starts an item, with the parser past it: a list may end in a comma, and
+/// GenericDialect ends one at each word of sqlparser's list, so `SELECT id, sort FROM t` was refused at a column whose name
+/// `SELECT sort, id FROM t` reads. Postgres has a name in each of these (`view`, `top`, `cluster`), and a clause goes on past it.
+fn starts_an_item(kw: &Keyword, p: &Parser) -> bool {
+    let next = |is: &[Keyword]| matches!(&p.peek_token_ref().token, Token::Word(w) if is.contains(&w.keyword));
+    let opens = p.peek_token_ref().token == Token::LParen;
+    match kw {
+        Keyword::VIEW | Keyword::TOP | Keyword::EXPLAIN | Keyword::EXCLUDE => true,
+        Keyword::SORT | Keyword::CLUSTER | Keyword::DISTRIBUTE => !next(&[Keyword::BY]),
+        Keyword::MINUS => !opens && !next(&[Keyword::SELECT, Keyword::WITH, Keyword::VALUES, Keyword::ALL, Keyword::DISTINCT]),
+        Keyword::VALUES => !opens,
+        kw => names_an_item(kw),
+    }
+}
+
 impl Dialect for Fallback {
     fn dialect(&self) -> std::any::TypeId { std::any::TypeId::of::<GenericDialect>() }
 
@@ -331,7 +346,9 @@ impl Dialect for Fallback {
 
     fn supports_select_expr_star(&self) -> bool { true }
 
-    fn is_column_alias(&self, kw: &Keyword, _: &mut Parser) -> bool { names_an_item(kw) }
+    fn is_column_alias(&self, kw: &Keyword, p: &mut Parser) -> bool { starts_an_item(kw, p) }
+
+    fn is_select_item_alias(&self, explicit: bool, kw: &Keyword, _: &mut Parser) -> bool { explicit || names_an_item(kw) }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
         for (name, h) in &self.hooks {
@@ -382,7 +399,7 @@ impl Dialect for Fallback {
 /// GenericDialect, with sqlparser's literal arm of `parse_prefix` taken before the type it tries first (`literal`): the front's
 /// own parse of a text (`parsed::made`). Written against sqlparser 0.62.0, every method GenericDialect answers itself copied
 /// (`generic_methods!`, `the_generic_list_is_sqlparsers_own`); its trees are GenericDialect's, held so over the corpus
-/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`), but for `columns_named`, `(s).*`, and an
+/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`), but for `columns_named`, `starts_an_item`, `(s).*`, and an
 /// ALTER COLUMN … TYPE's USING, which GenericDialect refuses: its expression is Pondra's to plan, as the copy of the rows reads it.
 #[derive(Debug, Default)]
 pub struct Generic;
@@ -395,7 +412,9 @@ impl Dialect for Generic {
     // (Postgres's `(s).*`, a STRUCT's fields: `friendly::value_fields`)
     fn supports_select_expr_star(&self) -> bool { true }
 
-    fn is_column_alias(&self, kw: &Keyword, _: &mut Parser) -> bool { names_an_item(kw) }
+    fn is_column_alias(&self, kw: &Keyword, p: &mut Parser) -> bool { starts_an_item(kw, p) }
+
+    fn is_select_item_alias(&self, explicit: bool, kw: &Keyword, _: &mut Parser) -> bool { explicit || names_an_item(kw) }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> { literal(parser) }
 
@@ -719,6 +738,30 @@ mod tests {
                 assert_eq!(Parser::parse_sql(d, sql).map(|s| s[0].to_string()).as_deref(), Ok(printed.as_str()));
             }
             assert!(Parser::parse_sql(d, "SELECT 1 on").is_err());
+        }
+    }
+
+    /// A column named `sort`, `view` or `cluster` is one wherever it stands in a SELECT list, in both dialects; a list may still end in
+    /// a comma, and a clause that starts with the word stays the clause.
+    #[test]
+    fn a_word_past_a_comma_is_an_item() {
+        use super::*;
+        let fallback = Fallback { hooks: vec![], used: RefCell::new(vec![]) };
+        for d in [&Generic as &dyn Dialect, &fallback] {
+            let read = |sql: &str| Parser::parse_sql(d, sql).map(|s| s[0].to_string());
+            for word in ["sort", "view", "top", "cluster", "distribute", "exclude", "explain", "minus", "values", "Sort"] {
+                for sql in [format!("SELECT id, {word} FROM t"), format!("SELECT id, {word}, x FROM t"), format!("SELECT * FROM (SELECT id, {word}) AS q"), format!("SELECT id, {word} + 1 AS n, {word} AS m FROM t ORDER BY id, {word}")] {
+                    assert_eq!(read(&sql).as_deref(), Ok(sql.as_str()));
+                }
+            }
+            assert_eq!(read("SELECT id, FROM t").as_deref(), Ok("SELECT id FROM t"));
+            assert_eq!(read("SELECT a, b, EXCEPT SELECT 1, 2").as_deref(), Ok("SELECT a, b EXCEPT SELECT 1, 2"));
+            assert_eq!(read("SELECT a, MINUS SELECT b").as_deref(), Ok("SELECT a MINUS SELECT b"));
+            assert_eq!(read("SELECT * EXCLUDE (a), b FROM t").as_deref(), Ok("SELECT * EXCLUDE (a), b FROM t"));
+            assert_eq!(read("SELECT a FROM t SORT BY a").as_deref(), Ok("SELECT a FROM t SORT BY a"));
+            for sql in ["SELECT a, WHERE", "SELECT id, end FROM t", "SELECT id, group FROM t", "SELECT id sort FROM t"] {
+                assert!(read(sql).is_err(), "{sql}");
+            }
         }
     }
 

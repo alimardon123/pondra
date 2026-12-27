@@ -1,0 +1,161 @@
+# A column named as a clause's first word (sort, view, top, cluster) is read wherever it stands in a SELECT list, with
+# Postgres 16's answers (`dialect::starts_an_item`).
+
+statement ok
+CREATE TABLE pages (id INT PRIMARY KEY, sort INT, view TEXT, top INT, cluster TEXT, exclude BOOLEAN, minus INT, distribute INT, "values" INT)
+
+statement ok
+INSERT INTO pages (id, sort, view, top, cluster, exclude, minus, distribute, values) VALUES (1, 30, 'list', 5, 'eu', true, 1, 7, 70), (2, 10, 'grid', 6, 'us', false, 2, 8, 80), (3, 20, 'list', 7, 'eu', NULL, 3, 9, 90)
+
+query TT
+SELECT id, sort FROM pages ORDER BY sort
+----
+2 10
+3 20
+1 30
+
+query TTTTTTTT
+SELECT id, view, top, cluster, exclude, minus, distribute, values FROM pages ORDER BY id
+----
+1 list 5 eu true 1 7 70
+2 grid 6 us false 2 8 80
+3 list 7 eu NULL 3 9 90
+
+query TTT
+SELECT id, Sort, SORT + 1 AS next FROM pages ORDER BY sort DESC
+----
+1 30 31
+3 20 21
+2 10 11
+
+query TTT
+SELECT id, sort AS place, view kind FROM pages WHERE sort > 10 ORDER BY id
+----
+1 30 list
+3 20 list
+
+query TT
+SELECT id, sort FROM pages WHERE id = 2
+----
+2 10
+
+query TTT
+SELECT view, sort, count(*) FROM pages GROUP BY view, sort ORDER BY view, sort
+----
+grid 10 1
+list 20 1
+list 30 1
+
+query TTT
+SELECT cluster, max(sort), sort % 10 AS r FROM pages GROUP BY cluster, sort % 10 ORDER BY cluster
+----
+eu 30 0
+us 10 0
+
+query TT
+SELECT q.id, q.sort FROM (SELECT id, sort FROM pages) q ORDER BY q.id
+----
+1 30
+2 10
+3 20
+
+query TT
+WITH q AS (SELECT id, view FROM pages) SELECT q.id, view FROM q ORDER BY q.id
+----
+1 list
+2 grid
+3 list
+
+query TT
+SELECT id, sort FROM pages UNION ALL SELECT id, top FROM pages ORDER BY 1, 2
+----
+1 5
+1 30
+2 6
+2 10
+3 7
+3 20
+
+query TT
+SELECT id, (SELECT count(*) FROM pages p WHERE p.sort < pages.sort) AS before FROM pages ORDER BY id
+----
+1 2
+2 0
+3 1
+
+query TT
+SELECT DISTINCT cluster, view FROM pages ORDER BY cluster, view
+----
+eu list
+us grid
+
+query TT
+SELECT id, view || '!' FROM pages ORDER BY id
+----
+1 list!
+2 grid!
+3 list!
+
+query TT
+SELECT id, sort::TEXT FROM pages ORDER BY id
+----
+1 30
+2 10
+3 20
+
+query TTT
+SELECT id, sort IS NULL, exclude FROM pages ORDER BY id
+----
+1 false true
+2 false false
+3 false NULL
+
+statement ok
+CREATE VIEW sorted AS SELECT id, sort FROM pages
+
+query TT
+SELECT * FROM sorted ORDER BY id
+----
+1 30
+2 10
+3 20
+
+query TTT
+INSERT INTO pages (id, sort, view) SELECT id + 10, sort, view FROM pages WHERE id = 1 RETURNING id, sort, view
+----
+11 30 list
+
+query TT
+UPDATE pages SET sort = x.sort FROM (SELECT id, sort FROM pages WHERE id = 2) x WHERE pages.id = x.id + 1 RETURNING pages.id, pages.sort
+----
+3 10
+
+statement ok
+CREATE TABLE kept AS SELECT id, cluster FROM pages WHERE id < 10
+
+query TT
+SELECT id, cluster FROM kept ORDER BY id
+----
+1 eu
+2 us
+3 eu
+
+statement ok
+CREATE FUNCTION place(n INT) RETURNS BIGINT LANGUAGE SQL AS 'SELECT max(q.s) FROM (SELECT id, sort AS s FROM pages WHERE id = n) q'
+
+query T
+SELECT place(2)
+----
+10
+
+statement error 42601
+SELECT id, end FROM pages
+
+statement error 42601
+SELECT id, group FROM pages
+
+statement ok
+DROP VIEW sorted
+
+statement ok
+DROP TABLE kept

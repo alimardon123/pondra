@@ -1425,8 +1425,8 @@ pub(crate) fn read_attach(sql: &str) -> Result<crate::write::Stmt> {
 /// internal error (XX000), is refused here by its form.
 pub(crate) fn copy(sql: &str) -> Result<crate::write::Stmt> {
     use datafusion::sql::parser::{CopyToSource, DFParserBuilder, Statement as DF};
-    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser};
-    if let Some(s) = Parser::new(&GenericDialect {}).try_with_sql(sql).ok().and_then(|mut p| copy_statement(&mut p)) {
+    use datafusion::sql::sqlparser::parser::Parser;
+    if let Some(s) = Parser::new(&crate::dialect::Generic).try_with_sql(sql).ok().and_then(|mut p| copy_statement(&mut p)) {
         return Ok(s);
     }
     let parsed = DFParserBuilder::new(sql).build().and_then(|mut p| p.parse_statements()).ok();

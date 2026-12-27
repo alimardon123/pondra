@@ -636,7 +636,7 @@ fn routine_body(sql: &str, toks: &[Tok], procedure: bool) -> Option<(usize, usiz
 /// (`statement::carried`): a function's or a procedure's body, or a task's WHEN condition and its statement. None: a body
 /// that can't be placed. `Some(vec![])`: none to read, as a body in another LANGUAGE (Python). Its parts are in order.
 pub(crate) fn carried(sql: &str) -> Option<Vec<crate::statement::Carried>> {
-    let mut p = Parser::new(&GenericDialect {}).try_with_sql(sql).ok()?;
+    let mut p = Parser::new(&crate::dialect::Generic).try_with_sql(sql).ok()?;
     if !p.parse_keyword(Keyword::CREATE) {
         return None;
     }
