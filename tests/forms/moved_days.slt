@@ -1,4 +1,5 @@
-# A date moved by a number of days, EXCEPT of two types, a pattern that everything meets and what a GROUP BY refuses: Postgres 16's answers
+# A date moved by a number of days, EXCEPT of two types, a pattern that everything meets, what a GROUP BY refuses
+# and a series of days: Postgres 16's answers
 
 statement ok
 CREATE TABLE moved (day DATE, n INT, big BIGINT, small SMALLINT)
@@ -99,6 +100,62 @@ query T
 SELECT date_bin('1 hour', TIMESTAMPTZ '3000-01-01 10:30+00', '2000-01-01') = TIMESTAMPTZ '3000-01-01 10:00+00'
 ----
 true
+
+# a series of days or moments goes on in any year (past 2262 its list was empty and a FROM's refused), a column of moments
+query T
+SELECT generate_series(TIMESTAMP '1500-02-27', TIMESTAMP '1500-03-02', INTERVAL '1 day')::TEXT
+----
+1500-02-27 00:00:00
+1500-02-28 00:00:00
+1500-03-01 00:00:00
+1500-03-02 00:00:00
+
+query T
+SELECT t::TEXT FROM generate_series(TIMESTAMP '2262-04-10', TIMESTAMP '2262-04-14', '1 day') g(t) ORDER BY t DESC
+----
+2262-04-14 00:00:00
+2262-04-13 00:00:00
+2262-04-12 00:00:00
+2262-04-11 00:00:00
+2262-04-10 00:00:00
+
+query ITT
+SELECT count(*), min(t)::TEXT, max(t)::TEXT FROM generate_series(DATE '3000-01-01', DATE '3000-12-31', INTERVAL '1 month') g(t)
+----
+12 3000-01-01 00:00:00 3000-12-01 00:00:00
+
+query T
+SELECT t::TEXT FROM generate_series(TIMESTAMP '2024-01-02', TIMESTAMP '2024-01-01', INTERVAL '-6 hours') g(t) ORDER BY t LIMIT 2
+----
+2024-01-01 00:00:00
+2024-01-01 06:00:00
+
+query TT
+SELECT typeof(t), typeof(range(t, t, INTERVAL '1 day')) FROM generate_series(TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-01', INTERVAL '1 day') g(t)
+----
+TIMESTAMP TIMESTAMP[]
+
+query IT
+SELECT count(*), max(t)::TEXT FROM generate_series(TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-02', INTERVAL '1 second') g(t)
+----
+86401 2024-01-02 00:00:00
+
+# (a day of a zone is its own, and one that a table holds past 2262 meets its place in a series)
+query I
+SELECT count(*) FROM generate_series(TIMESTAMP '3095-02-27', TIMESTAMP '3095-03-01', INTERVAL '1 day') g(t) JOIN moved m ON (m.day - m.n)::TIMESTAMP = g.t
+----
+1
+
+query I
+SELECT count(*) FROM generate_series(TIMESTAMPTZ '2024-03-09 12:00', NULL, INTERVAL '1 day')
+----
+0
+
+query error 22023 step size cannot equal zero
+SELECT * FROM generate_series(TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-02', INTERVAL '0 days')
+
+query error 22023 step size cannot equal zero
+SELECT generate_series(TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-02', INTERVAL '0 days')
 
 statement ok
 DROP TABLE moved

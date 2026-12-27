@@ -122,6 +122,7 @@ bytes.workspace = true
 uuid.workspace = true
 clap = { version = "4", features = ["derive", "string"], optional = true } # (`string`: flags named at run time, from the settings table)
 futures.workspace = true
+parking_lot = "0.12" # (the lock around rows made as they are read, as datafusion has it: `series.rs`; already built for it)
 hashbrown = { version = "0.17", default-features = false } # (a hash table whose entries a set updates in place: `one_set.rs`; already built for datafusion)
 async-trait.workspace = true
 lru.workspace = true

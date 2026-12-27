@@ -4362,6 +4362,7 @@ dependencies = [
  "mimalloc",
  "object_store 0.13.2",
  "object_store 0.14.2",
+ "parking_lot",
  "parquet",
  "percent-encoding",
  "pgwire",

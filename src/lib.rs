@@ -132,6 +132,7 @@ mod duck_aggs;
 mod duck_names;
 mod duck_scalars;
 mod duck_lists;
+mod series; // (a series' moments, counted in microseconds)
 mod duck_list_aggs;
 mod duck_misc;
 mod dialect_stmts;

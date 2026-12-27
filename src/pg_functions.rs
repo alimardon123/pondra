@@ -161,9 +161,8 @@ pub fn register(ctx: &SessionContext) {
 
 /// `generate_series(1, array_upper(…, 1))`: DataFusion's series take only BIGINT literals, and Postgres's
 /// clients pass INTEGER ones (pgjdbc's type cache, Grafana's schema lookups), so any integer literal is
-/// taken as a BIGINT (and a NULL of one as NULL: no rows, as in Postgres). Its timestamps take only nanoseconds,
-/// so a timestamp literal of any other unit is taken as a nanosecond one of the same zone. What it hasn't is the list the
-/// function of the same name makes, a row an item (`listed`): numerics (`generate_series(1.1, 4, 1.3)`), and a step by an
+/// taken as a BIGINT (and a NULL of one as NULL: no rows, as in Postgres). Moments, and DATEs, whose series in a FROM is one of
+/// TIMESTAMPs where the list is of DATEs, are `series::Table`'s. What neither has is the list the function of the same name makes, a row an item (`listed`): numerics (`generate_series(1.1, 4, 1.3)`), and a step by an
 /// interval of parts both ways (`1 day -01:00`), which it took as one going back and gave no rows.
 #[derive(Debug)]
 struct Series {
@@ -187,10 +186,7 @@ impl TableFunctionImpl for Series {
             Expr::Literal(v, _) if v.data_type().is_integer() && (v.is_null() || v.data_type() != DataType::Int64) => {
                 Ok(Expr::Literal(if v.is_null() { ScalarValue::Null } else { v.cast_to(&DataType::Int64)? }, None))
             }
-            Expr::Literal(v, _) if matches!(v.data_type(), DataType::Timestamp(unit, _) if unit != TimeUnit::Nanosecond) => {
-                let DataType::Timestamp(_, zone) = v.data_type() else { unreachable!("a timestamp, by the guard") };
-                Ok(Expr::Literal(v.cast_to(&DataType::Timestamp(TimeUnit::Nanosecond, zone))?, None))
-            }
+            Expr::Literal(v, _) if v.data_type() == DataType::Date32 => Ok(Expr::Literal(v.cast_to(&DataType::Timestamp(TimeUnit::Microsecond, None))?, None)),
             e => Ok(e.clone()),
         }).collect::<Result<Vec<_>>>()?;
         let step = match widened.get(2) {
@@ -203,12 +199,10 @@ impl TableFunctionImpl for Series {
         }
         let both_ways = step.iter().any(|n| *n < 0) && step.iter().any(|n| *n > 0);
         if both_ways || widened.iter().any(|e| matches!(e, Expr::Literal(v, _) if v.data_type().is_decimal())) {
-            // (a FROM's series over DATEs is of TIMESTAMPs, where the list is of DATEs)
-            let dated = widened.into_iter().map(|e| match e {
-                Expr::Literal(v, _) if v.data_type() == DataType::Date32 => Ok(Expr::Literal(v.cast_to(&DataType::Timestamp(TimeUnit::Nanosecond, None))?, None)),
-                e => Ok(e),
-            });
-            return self.listed(dated.collect::<Result<Vec<_>>>()?, args.session());
+            return self.listed(widened, args.session());
+        }
+        if let Some(moments) = crate::series::Table::of(self.name, &widened)? {
+            return Ok(moments);
         }
         self.inner.call_with_args(TableFunctionArgs::new(&widened, args.session()))
     }
