@@ -221,14 +221,18 @@ impl Pattern {
     }
 
     /// The first match from byte `from`; where `groups` are asked for, `self.groups` has them until the next.
+    #[inline] // (a text may have dozens of matches)
     pub(crate) fn find(&mut self, text: &str, from: usize, groups: bool) -> Result<Option<(usize, usize)>, regex::Error> {
-        if self.steps.is_some() && from > 0 {
-            return Ok(None); // (it starts at the text's start)
+        if self.steps.is_some() {
+            if from > 0 {
+                return Ok(None); // (it starts at the text's start)
+            }
+            if let Some(end) = self.read(text) {
+                self.groups.spans[0] = (0, end.unwrap_or(0));
+                return Ok(end.map(|end| (0, end)));
+            }
         }
-        if let Some(end) = self.read(text) {
-            self.groups.spans[0] = (0, end.unwrap_or(0));
-            return Ok(end.map(|end| (0, end)));
-        }
+        self.groups.read = false;
         let re = made(&mut self.machine, &self.builder)?;
         let found = match groups {
             true => re.captures_read_at(self.groups.locs.get_or_insert_with(|| re.capture_locations()), text, from),
@@ -247,8 +251,8 @@ impl Pattern {
 
     /// What the steps say of `text`; `None`: nothing. Where they say nothing of one text in four, reading them first costs more
     /// than it saves, and the machine reads the rest alone.
+    #[inline]
     fn read(&mut self, text: &str) -> Option<Option<usize>> {
-        self.groups.read = false;
         let end = self.steps.as_ref()?.read(text.as_bytes(), &mut self.groups.spans);
         self.groups.read = end.is_some();
         self.asked = (self.asked.0 + 1, self.asked.1 + u32::from(end.is_none()));
@@ -265,6 +269,7 @@ impl Pattern {
 }
 
 /// The regex machine, made where it isn't yet.
+#[inline]
 fn made<'a>(machine: &'a mut Option<Regex>, builder: &RegexBuilder) -> Result<&'a mut Regex, regex::Error> {
     match machine {
         Some(re) => Ok(re),
