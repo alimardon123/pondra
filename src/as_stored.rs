@@ -852,7 +852,7 @@ impl Scopes for Names<'_> {
         // (as written: what the planner is asked for the columns of, where a name needs them)
         let written = match f {
             TableFactor::Table { args: None, .. } => String::new(),
-            other => crate::text::print(&*other),
+            ref other => crate::text::print(&**other),
         };
         match f {
             TableFactor::Table { name, alias, args: None, .. } => {

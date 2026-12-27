@@ -2971,7 +2971,7 @@ async fn renaming(lake: &Lake, moves: &[Moving], said: &[(&str, Binding)], stayi
         for new in new_tables.iter().flat_map(|t| [t.clone(), crate::sys::deleted(t)]) {
             let freed_here = freed.iter().any(|f| *f == new || crate::sys::deleted(f) == new);
             ensure!(freed_here || !taken(lake, &new).await?, "{name}'s rename would take {new}, which exists already");
-            let leaving: Vec<&str> = tables.iter().chain(&freed).map(|t| t.as_str()).collect();
+            let leaving: Vec<&str> = tables.iter().chain(freed).map(|t| t.as_str()).collect();
             unclaimed_but(lake, &new, &leaving).await?;
         }
         for (old, new) in tables.iter().zip(new_tables) {

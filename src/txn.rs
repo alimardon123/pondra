@@ -2151,7 +2151,9 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
                     false => Err(crate::write::already(&name)),
                 };
             }
-            let Some((name, meta, out)) = crate::write::entry_for(lake, &name, &spec, if dropped { &[&name] } else { &[] }).await? else { return Ok(None) };
+            let own = [name.as_str()];
+            let leaving = if dropped { &own[..] } else { &[] };
+            let Some((name, meta, out)) = crate::write::entry_for(lake, &name, &spec, leaving).await? else { return Ok(None) };
             with_own(|t| t.kept.made.push(Made { name, spec, meta: Arc::new(meta) }))?.context(NO_SESSION)?;
             Ok(Some(out))
         }
