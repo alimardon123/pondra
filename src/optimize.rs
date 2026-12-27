@@ -3135,11 +3135,7 @@ fn unbounded(p: &Arc<dyn ExecutionPlan>) -> bool {
 /// Is `p` the groups a HAVING filter kept (under projections and repartitioning)?
 fn having(p: &Arc<dyn ExecutionPlan>) -> bool {
     if let Some(f) = p.downcast_ref::<FilterExec>() {
-        let mut groups = f.input(); // (`HAVING max(x) > 9`, whose max is no column of the answer, has a projection under it)
-        while let Some(columns) = groups.downcast_ref::<ProjectionExec>() {
-            groups = columns.input();
-        }
-        if groups.is::<AggregateExec>() {
+        if f.input().downcast_ref::<AggregateExec>().is_some() {
             return true;
         }
     }
