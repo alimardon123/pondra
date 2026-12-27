@@ -55,7 +55,7 @@ function sqlStrings(code, from, to) {
   });
 }
 
-/** `palettes` is one `{ ink, quiet, word, text, call }` a theme, in the themes' order. */
+/** `palettes` is one `{ ink, quiet, word, text, call }` a theme (and `strong` for bold words), in the themes' order. */
 export const sqlWords = (palettes) => definePlugin({
   name: 'Colours SQL by its capitals',
   hooks: {
@@ -72,7 +72,7 @@ export const sqlWords = (palettes) => definePlugin({
         for (const old of here.length ? [...line.getAnnotations()] : []) cut(line, old, here[0][0], here.at(-1)[1]);
         for (const [columnStart, columnEnd, colour] of here) {
           palettes.forEach((p, styleVariantIndex) => line.addAnnotation(new InlineStyleAnnotation({
-            styleVariantIndex, color: p[colour], inlineRange: { columnStart, columnEnd }, renderPhase: 'earliest',
+            styleVariantIndex, color: p[colour], bold: !!p.strong && colour === 'word', inlineRange: { columnStart, columnEnd }, renderPhase: 'earliest',
           })));
         }
         start = end + 1;
