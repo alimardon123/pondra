@@ -1,0 +1,384 @@
+# A column named `interval`, `trim`, `exists` or `struct`, words that begin a form of their own (`INTERVAL '1 day'`, `EXISTS (…)`), read
+# wherever a column stands. The answers are Postgres 16's.
+statement ok
+CREATE TABLE f_interval (id INT PRIMARY KEY, interval INT, day TEXT)
+
+statement ok
+INSERT INTO f_interval (id, interval, day) VALUES (1, 7, 'a'), (2, NULL, 'b'), (3, 9, 'c')
+
+query I
+SELECT interval FROM f_interval ORDER BY id
+----
+7
+NULL
+9
+
+query IIT
+SELECT id, interval, day FROM f_interval WHERE interval > 7 OR interval IS NULL ORDER BY interval, id
+----
+3 9 c
+2 NULL b
+
+query IIII
+SELECT max(interval), count(interval), sum(interval - 1), sum(interval + id) FROM f_interval
+----
+9 2 14 20
+
+query TIII
+SELECT interval::text || 'x', coalesce(interval, 0), CASE interval WHEN 7 THEN interval ELSE interval END, CASE WHEN interval IN (7, 9) THEN interval * 2 END FROM f_interval ORDER BY id
+----
+7x 7 7 14
+NULL 0 NULL NULL
+9x 9 9 18
+
+query I
+SELECT row_number() OVER (PARTITION BY interval IS NULL ORDER BY interval DESC) FROM f_interval ORDER BY id
+----
+2
+1
+1
+
+query II
+SELECT interval AS step, count(*) FROM f_interval GROUP BY interval HAVING interval IS NOT NULL ORDER BY interval DESC
+----
+9 1
+7 1
+
+query I
+SELECT a.id FROM f_interval a JOIN f_interval b ON a.interval = b.interval AND a.id = b.id ORDER BY 1
+----
+1
+3
+
+query I
+UPDATE f_interval SET interval = CASE WHEN interval IS NULL THEN 1 ELSE interval + 1 END WHERE interval IS NULL OR interval = 7 RETURNING id
+----
+1
+2
+
+query I
+SELECT q.interval FROM (SELECT interval FROM f_interval) q ORDER BY interval
+----
+1
+8
+9
+
+statement ok
+CREATE VIEW v_interval AS SELECT id, interval - id AS less, interval FROM f_interval WHERE interval <> 9
+
+query III
+SELECT * FROM v_interval ORDER BY id
+----
+1 7 8
+2 -1 1
+
+query I
+WITH w (interval) AS (SELECT interval FROM f_interval) SELECT interval FROM w WHERE interval BETWEEN 1 AND 8 ORDER BY interval
+----
+1
+8
+
+statement ok
+DELETE FROM f_interval WHERE interval = 9
+
+statement ok
+INSERT INTO f_interval SELECT id + 10, interval, day FROM f_interval
+
+query T
+SELECT array_agg(interval ORDER BY id) FROM f_interval
+----
+[8, 1, 8, 1]
+
+statement ok
+CREATE TABLE f_trim (id INT PRIMARY KEY, trim INT, day TEXT)
+
+statement ok
+INSERT INTO f_trim (id, trim, day) VALUES (1, 7, 'a'), (2, NULL, 'b'), (3, 9, 'c')
+
+query I
+SELECT trim FROM f_trim ORDER BY id
+----
+7
+NULL
+9
+
+query IIT
+SELECT id, trim, day FROM f_trim WHERE trim > 7 OR trim IS NULL ORDER BY trim, id
+----
+3 9 c
+2 NULL b
+
+query IIII
+SELECT max(trim), count(trim), sum(trim - 1), sum(trim + id) FROM f_trim
+----
+9 2 14 20
+
+query TIII
+SELECT trim::text || 'x', coalesce(trim, 0), CASE trim WHEN 7 THEN trim ELSE trim END, CASE WHEN trim IN (7, 9) THEN trim * 2 END FROM f_trim ORDER BY id
+----
+7x 7 7 14
+NULL 0 NULL NULL
+9x 9 9 18
+
+query I
+SELECT row_number() OVER (PARTITION BY trim IS NULL ORDER BY trim DESC) FROM f_trim ORDER BY id
+----
+2
+1
+1
+
+query II
+SELECT trim AS step, count(*) FROM f_trim GROUP BY trim HAVING trim IS NOT NULL ORDER BY trim DESC
+----
+9 1
+7 1
+
+query I
+SELECT a.id FROM f_trim a JOIN f_trim b ON a.trim = b.trim AND a.id = b.id ORDER BY 1
+----
+1
+3
+
+query I
+UPDATE f_trim SET trim = CASE WHEN trim IS NULL THEN 1 ELSE trim + 1 END WHERE trim IS NULL OR trim = 7 RETURNING id
+----
+1
+2
+
+query I
+SELECT q.trim FROM (SELECT trim FROM f_trim) q ORDER BY trim
+----
+1
+8
+9
+
+statement ok
+CREATE VIEW v_trim AS SELECT id, trim - id AS less, trim FROM f_trim WHERE trim <> 9
+
+query III
+SELECT * FROM v_trim ORDER BY id
+----
+1 7 8
+2 -1 1
+
+query I
+WITH w (trim) AS (SELECT trim FROM f_trim) SELECT trim FROM w WHERE trim BETWEEN 1 AND 8 ORDER BY trim
+----
+1
+8
+
+statement ok
+DELETE FROM f_trim WHERE trim = 9
+
+statement ok
+INSERT INTO f_trim SELECT id + 10, trim, day FROM f_trim
+
+query T
+SELECT array_agg(trim ORDER BY id) FROM f_trim
+----
+[8, 1, 8, 1]
+
+statement ok
+CREATE TABLE f_exists (id INT PRIMARY KEY, exists INT, day TEXT)
+
+statement ok
+INSERT INTO f_exists (id, exists, day) VALUES (1, 7, 'a'), (2, NULL, 'b'), (3, 9, 'c')
+
+query I
+SELECT exists FROM f_exists ORDER BY id
+----
+7
+NULL
+9
+
+query IIT
+SELECT id, exists, day FROM f_exists WHERE exists > 7 OR exists IS NULL ORDER BY exists, id
+----
+3 9 c
+2 NULL b
+
+query IIII
+SELECT max(exists), count(exists), sum(exists - 1), sum(exists + id) FROM f_exists
+----
+9 2 14 20
+
+query TIII
+SELECT exists::text || 'x', coalesce(exists, 0), CASE exists WHEN 7 THEN exists ELSE exists END, CASE WHEN exists IN (7, 9) THEN exists * 2 END FROM f_exists ORDER BY id
+----
+7x 7 7 14
+NULL 0 NULL NULL
+9x 9 9 18
+
+query I
+SELECT row_number() OVER (PARTITION BY exists IS NULL ORDER BY exists DESC) FROM f_exists ORDER BY id
+----
+2
+1
+1
+
+query II
+SELECT exists AS step, count(*) FROM f_exists GROUP BY exists HAVING exists IS NOT NULL ORDER BY exists DESC
+----
+9 1
+7 1
+
+query I
+SELECT a.id FROM f_exists a JOIN f_exists b ON a.exists = b.exists AND a.id = b.id ORDER BY 1
+----
+1
+3
+
+query I
+UPDATE f_exists SET exists = CASE WHEN exists IS NULL THEN 1 ELSE exists + 1 END WHERE exists IS NULL OR exists = 7 RETURNING id
+----
+1
+2
+
+query I
+SELECT q.exists FROM (SELECT exists FROM f_exists) q ORDER BY exists
+----
+1
+8
+9
+
+statement ok
+CREATE VIEW v_exists AS SELECT id, exists - id AS less, exists FROM f_exists WHERE exists <> 9
+
+query III
+SELECT * FROM v_exists ORDER BY id
+----
+1 7 8
+2 -1 1
+
+query I
+WITH w (exists) AS (SELECT exists FROM f_exists) SELECT exists FROM w WHERE exists BETWEEN 1 AND 8 ORDER BY exists
+----
+1
+8
+
+statement ok
+DELETE FROM f_exists WHERE exists = 9
+
+statement ok
+INSERT INTO f_exists SELECT id + 10, exists, day FROM f_exists
+
+query T
+SELECT array_agg(exists ORDER BY id) FROM f_exists
+----
+[8, 1, 8, 1]
+
+statement ok
+CREATE TABLE f_struct (id INT PRIMARY KEY, struct INT, day TEXT)
+
+statement ok
+INSERT INTO f_struct (id, struct, day) VALUES (1, 7, 'a'), (2, NULL, 'b'), (3, 9, 'c')
+
+query I
+SELECT struct FROM f_struct ORDER BY id
+----
+7
+NULL
+9
+
+query IIT
+SELECT id, struct, day FROM f_struct WHERE struct > 7 OR struct IS NULL ORDER BY struct, id
+----
+3 9 c
+2 NULL b
+
+query IIII
+SELECT max(struct), count(struct), sum(struct - 1), sum(struct + id) FROM f_struct
+----
+9 2 14 20
+
+query TIII
+SELECT struct::text || 'x', coalesce(struct, 0), CASE struct WHEN 7 THEN struct ELSE struct END, CASE WHEN struct IN (7, 9) THEN struct * 2 END FROM f_struct ORDER BY id
+----
+7x 7 7 14
+NULL 0 NULL NULL
+9x 9 9 18
+
+query I
+SELECT row_number() OVER (PARTITION BY struct IS NULL ORDER BY struct DESC) FROM f_struct ORDER BY id
+----
+2
+1
+1
+
+query II
+SELECT struct AS step, count(*) FROM f_struct GROUP BY struct HAVING struct IS NOT NULL ORDER BY struct DESC
+----
+9 1
+7 1
+
+query I
+SELECT a.id FROM f_struct a JOIN f_struct b ON a.struct = b.struct AND a.id = b.id ORDER BY 1
+----
+1
+3
+
+query I
+UPDATE f_struct SET struct = CASE WHEN struct IS NULL THEN 1 ELSE struct + 1 END WHERE struct IS NULL OR struct = 7 RETURNING id
+----
+1
+2
+
+query I
+SELECT q.struct FROM (SELECT struct FROM f_struct) q ORDER BY struct
+----
+1
+8
+9
+
+statement ok
+CREATE VIEW v_struct AS SELECT id, struct - id AS less, struct FROM f_struct WHERE struct <> 9
+
+query III
+SELECT * FROM v_struct ORDER BY id
+----
+1 7 8
+2 -1 1
+
+query I
+WITH w (struct) AS (SELECT struct FROM f_struct) SELECT struct FROM w WHERE struct BETWEEN 1 AND 8 ORDER BY struct
+----
+1
+8
+
+statement ok
+DELETE FROM f_struct WHERE struct = 9
+
+statement ok
+INSERT INTO f_struct SELECT id + 10, struct, day FROM f_struct
+
+query T
+SELECT array_agg(struct ORDER BY id) FROM f_struct
+----
+[8, 1, 8, 1]
+
+query IIIII
+SELECT i.interval - 1, interval - (1), interval - id, interval step, interval "day" FROM f_interval i WHERE id = 1
+----
+7 7 7 8 8
+
+query TTT
+SELECT (DATE '2024-01-31' + interval '1 day')::date, (TIMESTAMP '2024-01-31' + interval '1 month')::text, (interval '1' day)::text
+----
+2024-02-01 2024-02-29 00:00:00 1 day
+
+query I
+SELECT x.id FROM f_interval x JOIN f_trim day ON x.interval = trim ORDER BY 1
+----
+1
+1
+2
+2
+11
+11
+12
+12
+
+query TTTT
+SELECT trim('  a '), trim(BOTH 'x' FROM 'xax'), (SELECT exists(SELECT 1 FROM f_exists WHERE exists = 8)), NOT exists(SELECT 1)
+----
+a a true false

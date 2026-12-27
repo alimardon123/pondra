@@ -8,10 +8,11 @@
 //! The corpus test holds the two to one reading of every text generic reads. Both read a column named `index` or `key`
 //! as a column, where generic reads MySQL's index, and `RENAME CONSTRAINT` and `CREATE TABLE t (a, b) AS`, which it refuses
 //! (`columns_named`).
-//! Both read the clause behind a select list with no FROM (`is_select_item_alias`) and DuckDB's `s.trim()` (`dot_call`).
+//! Both read the clause behind a select list with no FROM (`is_select_item_alias`), DuckDB's `s.trim()` (`dot_call`) and a column
+//! named `interval` (`form_word`).
 use crate::sorts::Sorts;
 use crate::passes::{Hook, Parse};
-use datafusion::sql::sqlparser::ast::{Expr, ObjectName, Statement};
+use datafusion::sql::sqlparser::ast::{Expr, Ident, ObjectName, Statement};
 use datafusion::sql::sqlparser::dialect::{Dialect, GenericDialect, PostgreSqlDialect};
 use datafusion::sql::sqlparser::keywords::{Keyword, RESERVED_FOR_COLUMN_ALIAS};
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
@@ -369,7 +370,7 @@ impl Dialect for Fallback {
                 return Some(read);
             }
         }
-        literal(parser).or_else(|| dot_call(parser))
+        own_prefix(parser)
     }
 
     fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> {
@@ -410,7 +411,7 @@ impl Dialect for Fallback {
 /// GenericDialect, with sqlparser's literal arm of `parse_prefix` taken before the type it tries first (`literal`): the front's
 /// own parse of a text (`parsed::made`). Written against sqlparser 0.62.0, every method GenericDialect answers itself copied
 /// (`generic_methods!`, `the_generic_list_is_sqlparsers_own`); its trees are GenericDialect's, held so over the corpus
-/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`), but for `columns_named`, `starts_an_item`, `is_select_item_alias`, `(s).*`, and an
+/// (`built_tests::dialect::the_fronts_generic_reads_every_text_as_generic_does`), but for `columns_named`, `starts_an_item`, `is_select_item_alias`, `form_word`, `(s).*`, and an
 /// ALTER COLUMN … TYPE's USING, which GenericDialect refuses: its expression is Pondra's to plan, as the copy of the rows reads it.
 #[derive(Debug, Default)]
 pub struct Generic;
@@ -425,11 +426,76 @@ impl Dialect for Generic {
 
     fn is_column_alias(&self, kw: &Keyword, p: &mut Parser) -> bool { starts_an_item(kw, p) }
 
-    fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> { literal(parser).or_else(|| dot_call(parser)) }
+    fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> { own_prefix(parser) }
 
     fn parse_statement(&self, parser: &mut Parser) -> Option<Result<Statement, ParserError>> { columns_named(self, parser) }
 
     generic_methods!();
+}
+
+/// What `Generic` and `Fallback` read of an expression's start themselves.
+fn own_prefix(p: &mut Parser) -> Option<Result<Expr, ParserError>> { literal(p).or_else(|| dot_call(p)).or_else(|| form_word(p)) }
+
+/// A column named `interval`, `trim`, `exists` or `struct`, names like any other in Postgres and DuckDB, read with the word quoted.
+/// sqlparser keeps the four for the forms they begin (`INTERVAL '1 day'`, `trim(BOTH …)`, `EXISTS (…)`, `STRUCT(…)`): it refused
+/// `SELECT exists FROM t`, and read `SELECT interval FROM t` as an interval of a column named `from`.
+fn form_word(p: &mut Parser) -> Option<Result<Expr, ParserError>> {
+    let at = p.peek_token_ref();
+    let Token::Word(w) = &at.token else { return None };
+    if w.quote_style.is_some() || !matches!(w.keyword, Keyword::INTERVAL | Keyword::TRIM | Keyword::EXISTS | Keyword::STRUCT) {
+        return None;
+    }
+    let word = w.keyword;
+    let name = Ident { value: w.value.to_ascii_lowercase(), quote_style: Some('"'), span: at.span };
+    let mut form = false;
+    // (looked at past the word, and the parser put back: `maybe_parse` does so after an error)
+    let _ = p.maybe_parse(|p| -> Result<(), ParserError> {
+        p.next_token();
+        form = match word {
+            Keyword::INTERVAL => is_interval(p),
+            Keyword::STRUCT => matches!(p.peek_token_ref().token, Token::LParen | Token::Lt),
+            _ => p.peek_token_ref().token == Token::LParen,
+        };
+        Err(ParserError::ParserError(String::new()))
+    });
+    if form {
+        return None;
+    }
+    p.next_token();
+    Some(Ok(Expr::Identifier(name)))
+}
+
+/// Whether what `p` stands before, behind the word INTERVAL, makes an interval of it: a text, a number, a parameter or a bracket, or a
+/// sign or a name with a unit after it (`INTERVAL -1 DAY`, `INTERVAL f(x) DAY`). `interval - 1` counts from a column, and
+/// `interval x` calls it `x`.
+fn is_interval(p: &mut Parser) -> bool {
+    use Keyword::*;
+    let signed = p.consume_token(&Token::Minus) || p.consume_token(&Token::Plus);
+    let open = match p.next_token().token {
+        // (words that go on past a value, before what may be named as a unit is: `ON a.x = interval JOIN day`)
+        Token::Word(w) if w.quote_style.is_none() && (RESERVED_FOR_COLUMN_ALIAS.contains(&w.keyword) || matches!(w.keyword, AS | IS | IN | NOT | LIKE | ILIKE | BETWEEN | AND | OR | XOR | DIV | THEN | WHEN | ELSE | ON | USING | JOIN | SET)) => return false,
+        Token::Word(w) if w.quote_style.is_none() && w.keyword == CASE => return true,
+        Token::Word(_) => {
+            while p.consume_token(&Token::Period) {
+                p.next_token();
+            }
+            p.consume_token(&Token::LParen)
+        }
+        Token::LParen if signed => true,
+        Token::Number(..) | Token::SingleQuotedString(_) if signed => false,
+        // (E'…' and U&'…' beside the literals: `:x` and `@x` are parameters too)
+        t => return !signed && (is_literal(&t) || matches!(t, Token::LParen | Token::EscapedStringLiteral(_) | Token::UnicodeStringLiteral(_) | Token::Colon | Token::AtSign)),
+    };
+    let mut depth = u32::from(open);
+    while depth > 0 {
+        match p.next_token().token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::EOF => return true, // (sqlparser's to refuse)
+            _ => {}
+        }
+    }
+    p.next_token_is_temporal_unit()
 }
 
 /// A call behind a dot of a function that sqlparser reads in a grammar of its own (`trim(BOTH …)`): DuckDB's `s.trim()` and
@@ -797,9 +863,12 @@ fn word(t: &[&Token], i: usize) -> Keyword {
 /// tree, as what may follow a prefix (`.` and `[` access, COLLATE, `::`, operators) is `parse_subexpr`'s, after the prefix
 /// returns, and adjacent strings are `parse_value`'s. E'…' and U&'…', whose arms ask the dialect, stay sqlparser's. On a
 /// sqlparser upgrade (`the_generic_list_is_sqlparsers_own`), compare its `parse_prefix` with this.
-fn literal(parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
-    let literal = matches!(
-        parser.peek_token_ref().token,
+fn literal(parser: &mut Parser) -> Option<Result<Expr, ParserError>> { is_literal(&parser.peek_token_ref().token).then(|| parser.parse_value().map(Expr::Value)) }
+
+/// Whether `t` is a literal by itself, as `literal` reads one.
+fn is_literal(t: &Token) -> bool {
+    matches!(
+        t,
         Token::Number(..)
         | Token::SingleQuotedString(_)
         | Token::DoubleQuotedString(_)
@@ -819,8 +888,7 @@ fn literal(parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
         | Token::NationalQuoteDelimitedStringLiteral(_)
         | Token::HexStringLiteral(_)
         | Token::Placeholder(_)
-    );
-    literal.then(|| parser.parse_value().map(Expr::Value))
+    )
 }
 
 #[cfg(test)]
@@ -962,6 +1030,53 @@ mod tests {
             "ALTER TABLE t RENAME constraint TO b",
         ] {
             let want = Parser::parse_sql(&GenericDialect {}, sql);
+            assert_eq!(Parser::parse_sql(&Generic, sql), want, "{sql}");
+            assert_eq!(Parser::parse_sql(&fallback, sql), want, "{sql}");
+        }
+    }
+
+    /// A column named as a word that sqlparser keeps for a form of its own is a column wherever the form doesn't begin, in both dialects;
+    /// the forms are as GenericDialect reads them.
+    #[test]
+    fn a_column_named_as_a_forms_word_is_a_column() {
+        use super::*;
+        let fallback = Fallback { hooks: vec![], used: RefCell::new(vec![]) };
+        let both = |sql: &str| {
+            let read = Parser::parse_sql(&Generic, sql);
+            assert_eq!(read, Parser::parse_sql(&fallback, sql), "{sql}");
+            read.unwrap_or_else(|e| panic!("{sql}: {e}")).iter().map(|s| s.to_string()).collect::<Vec<_>>().join("; ")
+        };
+        for word in ["interval", "trim", "exists", "struct"] {
+            for sql in [
+                "SELECT § FROM t",
+                "SELECT §, a FROM day",
+                "SELECT max(§), f(§, 1), (§), [§], §::TEXT FROM t",
+                "SELECT § AS day FROM t ORDER BY § DESC, §",
+                "SELECT CASE § WHEN § THEN § ELSE § END FROM t",
+                "SELECT a FROM t JOIN day ON a = § WHERE § = 'x' AND § IS NULL OR § IN (1) AND § LIKE 'a' OR § BETWEEN § AND §",
+                "SELECT § || 'x', § + 1, 1 - §, § * 2, § <> 3 FROM t GROUP BY § HAVING § > 1",
+                "SELECT row_number() OVER (PARTITION BY § ORDER BY §) FROM t",
+                "UPDATE t SET a = § WHERE § = 1",
+            ] {
+                assert_eq!(both(&sql.replace('§', word)), sql.replace('§', &format!("\"{word}\"")), "{sql}: {word}");
+            }
+        }
+        for (sql, reads) in [
+            ("SELECT Interval - 1, interval - (a + b), interval - a - b FROM t", r#"SELECT "interval" - 1, "interval" - (a + b), "interval" - a - b FROM t"#),
+            ("SELECT a.x FROM a JOIN b ON a.x = interval JOIN day ON true", r#"SELECT a.x FROM a JOIN b ON a.x = "interval" JOIN day ON true"#),
+            ("SELECT interval['a'], struct.a FROM t", r#"SELECT "interval"['a'], "struct".a FROM t"#),
+            ("SELECT interval /* the step */ , 1", r#"SELECT "interval", 1"#),
+        ] {
+            assert_eq!(both(sql), reads, "{sql}");
+        }
+        for sql in [
+            "SELECT INTERVAL '1 day', INTERVAL 1 DAY, INTERVAL (a) DAY, INTERVAL a DAY, INTERVAL a.b DAY, INTERVAL f(a, (b)) HOUR, INTERVAL E'1 day', INTERVAL $1 DAY",
+            "SELECT INTERVAL -1 DAY, INTERVAL -'1' DAY, INTERVAL - (a) DAY, INTERVAL CASE WHEN a THEN 1 END DAY, INTERVAL '1-2' YEAR TO MONTH",
+            "SELECT trim(a), trim(BOTH 'x' FROM a), struct(1, 2), struct<a int>(1) FROM t WHERE EXISTS (SELECT 1) AND NOT EXISTS (SELECT 1)",
+            r#"SELECT "interval", t.interval, a AS interval, a::interval FROM t"#,
+        ] {
+            let want = Parser::parse_sql(&GenericDialect {}, sql);
+            assert!(want.is_ok(), "{sql}");
             assert_eq!(Parser::parse_sql(&Generic, sql), want, "{sql}");
             assert_eq!(Parser::parse_sql(&fallback, sql), want, "{sql}");
         }
