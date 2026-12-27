@@ -238,7 +238,7 @@ fn keyed(sql: &str) -> bool {
 pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "headings.made", order: 1, looks: &["headings.made"], run: tree } }
 
 fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
-    if front.stored() {
+    if front.is_stored() {
         return Box::pin(std::future::ready(Ok(false)));
     }
     let inner = stmts.iter_mut().fold(false, |changed, stmt| within(stmt) || changed);
