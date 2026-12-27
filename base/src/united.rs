@@ -28,15 +28,17 @@ pub fn won(types: &[DataType]) -> Option<DataType> {
 }
 
 /// The type `types`, a column's values', unite as where they aren't one already: the planner says the first one's of it. None
-/// where a text is among others, which type coercion reads as it does.
+/// where a text is among others, which type coercion reads as it does: a number beside one is its text, and so it is inside a
+/// list, a STRUCT or a MAP.
 pub fn mixed(types: &[DataType]) -> Option<DataType> {
     let known = || types.iter().filter(|t| !t.is_null());
-    let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    let text = |t: &DataType| t.is_string();
     let first = types.first()?;
     if types.iter().all(|t| t == first) || known().any(text) && !known().all(text) {
         return None;
     }
-    united(types)
+    let beside = |t: &DataType, types: &[&DataType]| types.iter().find(|of| t.is_numeric() && text(of)).map(|of| (*of).clone());
+    united(types).map(|t| each(&t, &types.iter().collect::<Vec<_>>(), &beside))
 }
 
 /// What a value of each type is cast to where it is compared with values of the others among `types`, or added to one: a
@@ -79,20 +81,28 @@ pub fn items(t: &DataType) -> Option<&FieldRef> {
 /// `united`, the type DataFusion unites `types` as, with each DECIMAL where a float is among `types` (or at the same place inside
 /// their lists, structs or maps) the widest of those floats, and each TIMESTAMP where a DATE is among them their `moment`.
 pub fn widest(united: &DataType, types: &[&DataType]) -> DataType {
-    let part = |f: &FieldRef, types: Vec<&DataType>| -> FieldRef { Arc::new(f.as_ref().clone().with_data_type(widest(f.data_type(), &types))) };
+    each(united, types, &|t, types| match t {
+        t if t.is_decimal() => types.iter().filter(|t| t.is_floating()).max_by_key(|t| t.primitive_width()).map(|f| (*f).clone()),
+        DataType::Timestamp(..) => moment(types.iter().copied()),
+        _ => None,
+    })
+}
+
+/// `united`, the type `types` unite as, with what `other` gives for each type in it that holds no more of them, and for the types
+/// that `types` have at the same place.
+fn each(united: &DataType, types: &[&DataType], other: &dyn Fn(&DataType, &[&DataType]) -> Option<DataType>) -> DataType {
+    let part = |f: &FieldRef, types: Vec<&DataType>| -> FieldRef { Arc::new(f.as_ref().clone().with_data_type(each(f.data_type(), &types, other))) };
     let list = |f: &FieldRef| part(f, types.iter().filter_map(|t| items(t)).map(|f| f.data_type()).collect());
     match united {
-        t if t.is_decimal() => types.iter().filter(|t| t.is_floating()).max_by_key(|t| t.primitive_width()).map_or_else(|| t.clone(), |f| (*f).clone()),
-        DataType::Timestamp(..) => moment(types.iter().copied()).unwrap_or_else(|| united.clone()),
         DataType::List(f) => DataType::List(list(f)),
         DataType::LargeList(f) => DataType::LargeList(list(f)),
         DataType::FixedSizeList(f, n) => DataType::FixedSizeList(list(f), *n),
         DataType::Struct(fields) => {
             let structs: Vec<&Fields> = types.iter().filter_map(|t| match t { DataType::Struct(fs) => Some(fs), _ => None }).collect();
-            DataType::Struct(fields.iter().enumerate().map(|(i, f)| part(f, structs.iter().filter_map(|fs| placed(fs, f, i)).collect())).collect::<Fields>())
+            DataType::Struct(fields.iter().enumerate().map(|(i, f)| part(f, structs.iter().filter_map(|fs| placed(fs, fields, i)).collect())).collect::<Fields>())
         }
         DataType::Map(entries, sorted) => DataType::Map(part(entries, types.iter().filter_map(|t| match t { DataType::Map(e, _) => Some(e.data_type()), _ => None }).collect()), *sorted),
-        t => t.clone(),
+        t => other(t, types).unwrap_or_else(|| t.clone()),
     }
 }
 
@@ -108,9 +118,11 @@ fn moment<'a>(types: impl Iterator<Item = &'a DataType> + Clone) -> Option<DataT
 /// Is `t` a type whose values are read as a moment beside one: a DATE, or a text that says it?
 fn said(t: &DataType) -> bool { matches!(t, DataType::Date32 | DataType::Date64) || t.is_string() }
 
-/// The type of the field of `fields` that goes with `f`, the one at `i`: the one of its name, or at its place.
-fn placed<'a>(fields: &'a Fields, f: &Field, i: usize) -> Option<&'a DataType> {
-    fields.iter().find(|g| g.name() == f.name()).or_else(|| fields.get(i)).map(|g| g.data_type())
+/// The type of the field of `fields` that goes with the one at `i` of `united`: the one of its name, or at its place, where that is a
+/// ROW's (its name is none of `united`'s).
+fn placed<'a>(fields: &'a Fields, united: &Fields, i: usize) -> Option<&'a DataType> {
+    let own = |g: &FieldRef| united.iter().any(|f| f.name() == g.name());
+    fields.iter().find(|g| g.name() == united[i].name()).or_else(|| fields.get(i).filter(|g| !own(g))).map(|g| g.data_type())
 }
 
 #[cfg(test)]
@@ -158,6 +170,15 @@ mod tests {
         ] {
             assert_eq!(mixed(types), want, "{types:?}");
         }
+        // (a number beside a text is its text inside a value too: of the text's own type)
+        let row = |a: &DataType, b: &DataType| DataType::Struct(Fields::from(vec![Field::new("a", a.clone(), true), Field::new("b", b.clone(), true)]));
+        let list = |t: &DataType| DataType::new_list(t.clone(), true);
+        assert_eq!(mixed(&[row(&Int32, &Int32), row(&DataType::Utf8View, &Int64)]), Some(row(&DataType::Utf8View, &Int64)));
+        // (a field that one of them lacks has the other's type, whatever stands at its place)
+        let one = |name: &str, t: &DataType| DataType::Struct(Fields::from(vec![Field::new("a", Int32, true), Field::new(name, t.clone(), true)]));
+        let all = Fields::from(vec![Field::new("a", Int32, true), Field::new("b", Int32, true), Field::new("c", Utf8, true)]);
+        assert_eq!(mixed(&[one("b", &Int32), one("c", &Utf8)]), Some(DataType::Struct(all)));
+        assert_eq!(mixed(&[list(&row(&Utf8, &Int64)), Null, list(&row(&Float64, &Int32))]), Some(list(&row(&Utf8, &Int64))));
     }
 
     #[test]
