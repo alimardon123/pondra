@@ -18151,6 +18151,8 @@ mod tests {
                 assert_eq!(cut.contains(&format!("{}/{name}", app.lake.url)), at_groups, "{name}");
             }
         }
+        .await
+    }
 
     /// A window kept once is cut in a commit of its own, then read as of it: a write packed before that commit and sequenced after goes back
     /// to be packed again and counts late, one to a joined table and one of the first table's own rows alike, and one sequenced before it is
