@@ -172,7 +172,6 @@ impl std::task::Wake for HandsOver {
 /// the sockets are watched. On a page or a runtime of one thread there is no other to wake, and a program's own thread that waits
 /// for its answer (in process, no task) watches nothing.
 pub fn long_step() {
-    #[cfg(not(target_arch = "wasm32"))]
     if tokio::task::try_id().is_some() && tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread) {
         tokio::spawn(std::future::ready(()));
         tokio::spawn(std::future::ready(()));
