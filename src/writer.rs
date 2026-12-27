@@ -60,11 +60,27 @@ pub use crate::sent::Unpacked;
 pub enum Sent {
     /// An Arrow IPC stream's schema and batches, or why it isn't one.
     Arrow(Result<(datafusion::arrow::datatypes::SchemaRef, Vec<datafusion::arrow::record_batch::RecordBatch>)>),
-    /// NDJSON's text.
+    /// NDJSON's text, or a list of rows' (`json_lines::listed`).
     Json(bytes::Bytes),
 }
 
+/// A body of `len` bytes, refused past `BODY`.
+fn within(len: usize) -> Result<()> {
+    match len > BODY {
+        true => Err(crate::codes::coded("54000", "a request's body is at most 1 GiB: send the rows in several")),
+        false => Ok(()),
+    }
+}
+
 impl Sent {
+    /// Rows that lie in the memory of the program this node is in (`answer::Handed`), copied: it may change or free them once it is
+    /// answered, and the lake keeps an append's rows.
+    pub fn handed(rows: &[datafusion::arrow::record_batch::RecordBatch]) -> Result<Self> {
+        within(rows.iter().map(crate::answer::size).sum())?;
+        let schema = rows.first().map_or_else(|| Arc::new(datafusion::arrow::datatypes::Schema::empty()), |b| b.schema());
+        Ok(Self::Arrow(crate::answer::all_owned(rows).map(|rows| (schema, rows))))
+    }
+
     /// Reads `body` as its pieces come, `size` bytes in all as far as its sender says. A big Arrow stream's rows are read as they are
     /// here, never the stream beside them (`sent::SentReader`); a small one's once it is, from where they lie, which copies less.
     /// One that isn't one is read to its end all the same, so a sender still sending hears why. Past `BODY` bytes it is refused.
@@ -75,9 +91,7 @@ impl Sent {
         while let Some(piece) = futures::StreamExt::next(&mut body).await {
             let piece = piece.map_err(|e| crate::codes::coded("08006", format!("the request's body broke off: {e}")))?;
             len += piece.len();
-            if len > BODY {
-                return Err(crate::codes::coded("54000", "a request's body is at most 1 GiB: send the rows in several"));
-            }
+            within(len)?;
             if whole {
                 all.reserve(if all.is_empty() { (size as usize).clamp(piece.len(), BODY) } else { piece.len() });
                 all.extend_from_slice(&piece);
@@ -776,7 +790,7 @@ impl Writer {
     }
 
     /// What a door was sent (`/append`'s body) as the table's rows: an Arrow stream's columns by name, cast to the table's types
-    /// (pandas, Polars and Arrow differ in string types), or NDJSON (integers round as SQL writes them: invariant 293); and the
+    /// (pandas, Polars and Arrow differ in string types), or NDJSON or a JSON list (integers round as SQL writes them: invariant 293); and the
     /// columns it leaves out, which take their DEFAULT, or are null (as in JSON), e.g. `_deleted`, or one added since: an Arrow
     /// batch's by its columns (`left_out`), a JSON row's key by row. Rows that can't be read as the table's are the sender's:
     /// 22P02, never the node's 500. A name the table has no column for is refused, so a misspelt one never loses its values:
@@ -795,9 +809,10 @@ impl Writer {
                 };
                 let (given, batches) = std::mem::replace(read, Err(anyhow::anyhow!("rows read once"))).map_err(refused)?;
                 let bytes = batches.iter().map(crate::answer::size).sum();
-                (crate::machine::own_work(bytes, || crate::rules::fit::joined(&given, batches, schema)).map_err(refused)?, left_out)
+                (crate::machine::own_work(bytes, || crate::rules::fit::joined(&given, batches, schema, bytes)).map_err(refused)?, left_out)
             }
             Sent::Json(text) => {
+                *text = crate::json_lines::listed(std::mem::take(text)).map_err(|e| refused(anyhow::anyhow!(e)))?;
                 let batch = match ignore_unknown {
                     true => crate::json_rows::from_json(text, schema),
                     false => crate::json_rows::from_json_known(text, schema),
@@ -971,5 +986,17 @@ mod tests {
         }
         let piece = bytes::Bytes::from(vec![0u8; 64 << 20]);
         assert_eq!(code(read(vec![Ok(piece); 17], 0, true).await), "54000");
+    }
+
+    /// Rows handed over in process are the lake's own: none of their memory is the program's.
+    #[test]
+    fn rows_handed_over_are_copied() {
+        use datafusion::arrow::array::{Array, ArrayRef, Int64Array};
+        let given: ArrayRef = Arc::new(Int64Array::from_iter_values(0..9));
+        let rows = datafusion::arrow::record_batch::RecordBatch::try_from_iter([("x", given.slice(2, 5))]).expect("a batch");
+        let Ok(Sent::Arrow(Ok((schema, kept)))) = Sent::handed(std::slice::from_ref(&rows)) else { panic!("rows") };
+        assert_eq!((schema, &kept[..]), (rows.schema(), std::slice::from_ref(&rows)));
+        let at = |c: &ArrayRef| c.to_data().buffers()[0].as_ptr();
+        assert_ne!(at(kept[0].column(0)), at(rows.column(0)));
     }
 }
