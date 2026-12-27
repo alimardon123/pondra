@@ -204,7 +204,7 @@ pub async fn table(ctx: &datafusion::prelude::SessionContext, history: Arc<dyn d
         let (at, text) = (b.column(0).as_primitive::<TimestampMicrosecondType>(), datafusion::arrow::compute::cast(b.column(1), &DataType::Utf8)?);
         let text = text.as_string::<i32>();
         for i in (0..b.num_rows()).filter(|&i| text.is_valid(i)) {
-            for f in serde_json::from_str::<Vec<Fact>>(text.value(i)).unwrap_or_default() {
+            for f in crate::from_json::read::<Vec<Fact>>(text.value(i)).unwrap_or_default() {
                 let e = last.entry((f.object, f.kind, f.about)).or_insert((i64::MIN, 0.0, 0.0, 0));
                 e.3 += 1;
                 if at.value(i) >= e.0 {
@@ -268,7 +268,7 @@ impl Kept {
 
 /// Whether the planner uses this node's facts (`PONDRA_LEARN=on`; by default they are learned and
 /// kept, not used).
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| crate::env::flag("PONDRA_LEARN"));
     *ON
 }
@@ -510,7 +510,7 @@ async fn read(lake: &crate::store::Lake, since: i64) -> anyhow::Result<Vec<(i64,
         let (at, text) = (b.column(0).as_primitive::<TimestampMicrosecondType>(), datafusion::arrow::compute::cast(b.column(1), &DataType::Utf8)?);
         let text = text.as_string::<i32>();
         for i in (0..b.num_rows()).filter(|&i| text.is_valid(i) && at.is_valid(i)) {
-            out.extend(serde_json::from_str::<Vec<Fact>>(text.value(i)).unwrap_or_default().into_iter().map(|f| (at.value(i), f)));
+            out.extend(crate::from_json::read::<Vec<Fact>>(text.value(i)).unwrap_or_default().into_iter().map(|f| (at.value(i), f)));
         }
     }
     Ok(out)
