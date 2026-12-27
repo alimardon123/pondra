@@ -83,6 +83,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           brackets.rs (`(id)::text`: the brackets round a name taken off, before a pass looks for a column);
           dotted_keys.rs (`payload.userId`, a key of a JSON column or a STRUCT's field read by a dot: put in quotes as it is written, and what it is named by);
           folded.rs (a name written without quotes is read in lower case, before a pass compares it: `text::folded`);
+          whole_table.rs (`TABLE t`, wherever a query may stand: `SELECT * FROM t`, written before a parse);
           star_names.rs (an item named as a column a `*` beside it gives: named apart once the planner refuses it);
           twins.rs (`orders` and `staging.orders` in one statement with no alias: each is given its own before a column's table is looked for);
           beside_rows.rs (an item beside an `unnest` that is named as a column: the query is said in two);
