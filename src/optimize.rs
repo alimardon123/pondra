@@ -2901,6 +2901,11 @@ impl PhysicalOptimizerRule for SharedBuilds {
     }
 }
 
+/// The fewest rows a join's built side has for the join to be hashed so that the GROUP BY above it needn't be (`grouped`). Fewer are one
+/// table in a moment, and its other side, thought to be as few, may be most of a big table: a view's one changed group was a row beside
+/// 50,000 by an estimate of a few, and each of them went through an exchange that held them.
+const SMALL_BUILD: usize = 1_000;
+
 /// `p` with the join it reads (through projections and filters) hashed by its keys, when `columns` of
 /// `p`'s rows are those keys and nothing else, and its sides aren't too far apart (`SharedBuilds`).
 fn grouped(p: &Arc<dyn ExecutionPlan>, columns: &[usize]) -> Result<Option<Arc<dyn ExecutionPlan>>> {
@@ -2909,7 +2914,7 @@ fn grouped(p: &Arc<dyn ExecutionPlan>, columns: &[usize]) -> Result<Option<Arc<d
         None => columns.to_vec(),
     };
     if let Some(j) = p.downcast_ref::<HashJoinExec>() {
-        let near = matches!((rows(j.left()), rows(j.right())), (Some(build), Some(probe)) if build >= probe / 16);
+        let near = matches!((rows(j.left()), rows(j.right())), (Some(build), Some(probe)) if build >= SMALL_BUILD && build >= probe / 16);
         return Ok(match hashable(j) && near && keyed(j, &through(&j.projection)) {
             true => Some(partitioned(j)?),
             false => None,
