@@ -10,6 +10,7 @@ setup: |
   DROP ROLE IF EXISTS readers;
   DROP ROLE IF EXISTS auditors;
   DROP ROLE IF EXISTS reporters;
+  DROP SEQUENCE IF EXISTS ticket_numbers;
   CREATE ROLE staff;
   CREATE ROLE temps;
   CREATE ROLE auditors;
@@ -815,13 +816,13 @@ DROP ROLE shop_app;
 ```
 
 ```text
-+----------+-----------+---------+---------+
-| grantee  | privilege | on_kind | on_name |
-+----------+-----------+---------+---------+
-| shop_app | INSERT    | schema  | public  |
-| shop_app | SELECT    | schema  | public  |
-@@
-+----------+-----------+---------+---------+
++----------+-----------+----------+----------+
+| grantee  | privilege | on_kind  | on_name  |
++----------+-----------+----------+----------+
+| shop_app | INSERT    | schema   | public   |
+| shop_app | SELECT    | schema   | public   |
+| shop_app | USAGE     | sequence | public.* |
++----------+-----------+----------+----------+
 ```
 
 ### Retire a role
