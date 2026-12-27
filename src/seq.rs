@@ -207,10 +207,14 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             };
             if let Some(to) = rename {
                 ensure!(s.owned.is_none(), crate::codes::coded("42809", format!("sequence {name} numbers {}: it is named with its table", s.owned.unwrap_or_default())));
+                let said = to;
+                let (_, to) = crate::ddl::rename_names(lake, &name, &said).await?; // (a bare name stays in the sequence's schema, as a table's does)
+                if crate::ddl::in_place(&name, &said, &to) {
+                    return Ok(j!({"sequence": name, "renamed": to}));
+                }
                 if let Some((t, c)) = used_by(lake, &name).await? {
                     bail!(crate::codes::coded("2BP01", format!("cannot rename sequence {name}: {t}.{c} takes its DEFAULT from it by name")));
                 }
-                let (_, to) = crate::ddl::rename_names(lake, &name, &to).await?; // (a bare name stays in the sequence's schema, as a table's does)
                 ensure!(!relation(lake, &to).await? && lake.cat.get::<Sequence>(&key(&to)).await?.is_none(), "relation \"{to}\" already exists");
                 let ack = submit(lake, Op::Rename { name: name.clone(), to: to.clone() }).await?;
                 followed(lake, &[(name.clone(), to.clone())], &[ack]).await;

@@ -910,7 +910,8 @@ the table follows it to the new name, and so do its grants. `WITH (binding = 'na
 ### Move a table to another schema
 
 `SET SCHEMA` keeps a table's name and moves it to another schema. No file is rewritten, and its views and grants follow, as
-they do after `RENAME TO`. `ALTER TABLE t RENAME TO schema.name` moves a table and renames it in one step.
+they do after `RENAME TO`. A table that is in the schema already stays as it is. `ALTER TABLE t RENAME TO schema.name` moves
+a table and renames it in one step.
 
 **When to use it:** a table that began in `public` belongs with others of its kind.
 
@@ -918,9 +919,9 @@ they do after `RENAME TO`. `ALTER TABLE t RENAME TO schema.name` moves a table a
   sql={`-- The shifts belong with the club's other tables
     ALTER TABLE shifts SET SCHEMA club;`}
   python={`# The shifts belong with the club's other tables
-    db.alter_table("shifts", rename_to="club.shifts")`}
+    db.alter_table("shifts", set_schema="club")`}
   javascript={`// The shifts belong with the club's other tables
-    await db.alterTable("shifts", { renameTo: "club.shifts" });`}
+    await db.alterTable("shifts", { setSchema: "club" });`}
   then={`-- The same rows, read from the table's new schema
     SELECT *
     FROM club.shifts

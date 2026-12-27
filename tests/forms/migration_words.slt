@@ -139,6 +139,45 @@ INSERT INTO mw_s.mw_moved VALUES (1, 11)
 statement ok
 ALTER TABLE IF EXISTS mw_none SET SCHEMA mw_s
 
+# To the schema it is in, each is done as it is; a rename to its own name is refused
+statement ok
+ALTER TABLE mw_s.mw_moved SET SCHEMA mw_s
+
+statement ok
+ALTER VIEW mw_s.mw_seen SET SCHEMA mw_s
+
+statement ok
+ALTER SEQUENCE mw_s.mw_seq SET SCHEMA mw_s
+
+statement error 42P01
+ALTER TABLE mw_none SET SCHEMA public
+
+statement error 42P07
+ALTER TABLE mw_s.mw_moved RENAME TO mw_moved
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE mw_s.mw_moved SET SCHEMA mw_s
+
+statement ok
+CREATE TABLE mw_young (a INT)
+
+statement ok
+ALTER TABLE mw_young SET SCHEMA public
+
+statement ok
+INSERT INTO mw_young VALUES (1)
+
+statement ok
+COMMIT
+
+query II
+SELECT (SELECT count(*) FROM mw_s.mw_moved), (SELECT count(*) FROM mw_young)
+----
+2 1
+
 # What a view reads with is its reader's rights, so the option that says so changes nothing
 statement ok
 ALTER VIEW mw_s.mw_seen SET (security_invoker = on)
