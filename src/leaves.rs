@@ -41,16 +41,22 @@ fn misread(from: &DataType, to: &DataType) -> bool {
 }
 
 /// Which of a STRUCT's fields `from` each of `to`'s is: the one of its name (of its letters, where none is written the same), or
-/// none, which is NULL. By position where no name is in both and they are as many (`ROW(1, 2)`'s are c0 and c1); None where
-/// they aren't: there is no such cast, as in DuckDB.
+/// none, which is NULL. By position where no name is in both, or `from` is a ROW's (its fields are c0, c1, … inside, no names of
+/// their own), and they are as many. None: there is no such cast, as in DuckDB.
 fn places(from: &Fields, to: &Fields) -> Option<Vec<Option<usize>>> {
-    let at = |t: &FieldRef| from.iter().position(|f| f.name() == t.name()).or_else(|| {
-        from.iter().position(|f| f.name().eq_ignore_ascii_case(t.name()) && !to.iter().any(|t| t.name() == f.name()))
+    let mut taken = vec![false; from.len()]; // (two fields may have one name: the second goes to the second)
+    let named = to.iter().map(|t| {
+        let first = |is: &dyn Fn(&str) -> bool| from.iter().zip(&taken).position(|(f, taken)| !taken && is(f.name()));
+        let at = first(&|f| f == t.name()).or_else(|| first(&|f| f.eq_ignore_ascii_case(t.name()) && !to.iter().any(|t| t.name() == f)))?;
+        taken[at] = true;
+        Some(at)
     });
-    let named = to.iter().map(at).collect::<Vec<_>>();
-    match from.is_empty() || named.iter().any(Option::is_some) {
+    let named = named.collect::<Vec<_>>();
+    let (found, as_many) = (named.iter().flatten().count(), from.len() == to.len());
+    let row = as_many && from.iter().enumerate().all(|(i, f)| *f.name() == format!("c{i}"));
+    match found == to.len() || from.is_empty() || found > 0 && !row {
         true => Some(named),
-        false => (from.len() == to.len()).then(|| (0..to.len()).map(Some).collect()),
+        false => as_many.then(|| (0..to.len()).map(Some).collect()),
     }
 }
 
@@ -161,7 +167,7 @@ pub fn cast_as(c: &ArrayRef, to: &DataType, lenient: bool) -> Result<ArrayRef> {
 /// `c` with its STRUCTs' fields where `to` has them (`placed`), and each leaf inside it that Arrow's cast to `to` would misread
 /// as `to` has it (`towards`): `c` itself where there is nothing to do.
 fn parts(c: &ArrayRef, to: &DataType, lenient: bool) -> Result<ArrayRef> {
-    if misread(c.data_type(), to) || !to.is_nested() {
+    if misread(c.data_type(), to) || !to.is_nested() || c.data_type() == to {
         return Ok(c.clone());
     }
     let placed = placed(c.data_type(), to).ok_or_else(|| unplaced(c.data_type(), to))?;
@@ -436,6 +442,10 @@ mod tests {
         assert_eq!(read(&of(&["a", "A"], None), &["A", "a"]), [vec![Some(2), Some(11)], vec![Some(0), Some(10)]], "unless both are there");
         assert_eq!(read(&of(&["a"], None), &["A", "a"]), [vec![None, None], vec![Some(0), Some(10)]], "a value goes to one field");
         assert_eq!(read(&of(&["c0", "c1"], None), &["a", "b"]), [vec![Some(0), Some(10)], vec![Some(2), Some(11)]], "a ROW's");
+        assert_eq!(read(&of(&["c0", "c1"], None), &["c1", "c2"]), [vec![Some(0), Some(10)], vec![Some(2), Some(11)]], "a ROW's into fields of such names");
+        assert_eq!(read(&of(&["c0", "c1"], None), &["c1", "c0"]), [vec![Some(2), Some(11)], vec![Some(0), Some(10)]], "each of them named");
+        assert_eq!(read(&of(&["c0"], None), &["c0", "c1"]), [vec![Some(0), Some(10)], vec![None, None]]);
+        assert_eq!(read(&of(&["a", "a"], None), &["a", "a"]), [vec![Some(0), Some(10)], vec![Some(2), Some(11)]], "two of one name");
         assert_eq!(read(&of(&[], None), &["a", "b"]), [vec![None, None], vec![None, None]]);
         let whole = cast_as(&of(&["b"], Some(vec![true, false])), &to(&["a", "b"]), false).unwrap();
         assert_eq!((whole.is_null(0), whole.is_null(1)), (false, true), "its own NULLs stay");
