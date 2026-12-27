@@ -55,7 +55,7 @@ impl Packed {
     fn end(&mut self) -> Decoded<Vec<u8>> {
         match self {
             Packed::Gzip(decoder) => {
-                decoder.try_finish()?;
+                decoder.try_finish().map_err(|_| Error::other("it ends too early, or its end is damaged"))?;
                 Ok(std::mem::take(decoder.get_mut()))
             }
             Packed::Zstd(_, true) => Err(ErrorKind::UnexpectedEof.into()),
