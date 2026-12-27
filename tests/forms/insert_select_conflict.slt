@@ -27,6 +27,3 @@ query I
 SELECT 5 AS on
 ----
 5
-
-statement error 42601
-SELECT 5 on

@@ -3575,7 +3575,7 @@ pub async fn land(app: &crate::app::App) -> Result<bool> {
     if wrote {
         crate::statement::durably(app, None).await?; // (as each would have asked it, sent alone)
     }
-    crate::cursors::sweep(); // (as after a COMMIT)
+    crate::cursors::sweep(true); // (as after a COMMIT)
     Ok(wrote)
 }
 
@@ -5213,7 +5213,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
         _ => return Err(crate::codes::coded("0A000", format!("{}: not in a transaction (yet): run it outside one", stmt.table()))),
     };
     let (other, name) = crate::ddl::resolve(lake, &table).await?;
-    ensure!(other.is_none(), crate::codes::coded("0A000", format!("{table} is an attached lake's: a transaction writes this lake's tables")));
+    ensure!(other.is_none(), crate::codes::coded("0A000", format!("{table} is an attached lake's: a transaction writes this lake's tables; write it after COMMIT")));
     if let Some(note) = renamed_first(app, &name).await? {
         crate::routines::heard(crate::answer::Notice::notice(note));
         snapshot = with_own(|t| t.snapshot)?.unwrap_or(snapshot); // (`caught_up`)

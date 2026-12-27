@@ -1,0 +1,93 @@
+# Rows of JSON beside a write: an UPDATE's FROM, a DELETE's USING and a MERGE's source take the JSON functions a SELECT's FROM does, and
+# json_populate_recordset(NULL::t, x) gives a document's rows as rows of t. The answers are Postgres's.
+
+statement ok
+CREATE TABLE jw_t (id INT PRIMARY KEY, q INT, s TEXT, at DATE, doc JSONB)
+
+statement ok
+INSERT INTO jw_t VALUES (1, 1, 'a', '2026-01-01', '{"x": 1}'), (2, 2, 'b', NULL, NULL), (3, 3, 'c', NULL, NULL), (4, 4, 'd', NULL, NULL)
+
+statement ok
+UPDATE jw_t SET q = v.q FROM json_to_recordset('[{"id":1,"q":10},{"id":2,"q":20}]') AS v (id int, q int) WHERE jw_t.id = v.id
+
+statement ok
+UPDATE jw_t AS t SET q = t.q + v.q, doc = v.doc FROM jsonb_to_recordset('[{"id":1,"q":1,"doc":{"y":[1,2]}},{"id":9}]') AS v (id int, q int, doc jsonb) WHERE t.id = v.id
+
+statement ok
+UPDATE jw_t SET s = e.value->>'s' FROM jsonb_array_elements('[{"id":2,"s":"two"}]'::jsonb) AS e WHERE jw_t.id = (e.value->>'id')::int
+
+statement ok
+UPDATE jw_t SET s = e->>'s' FROM jsonb_array_elements('[{"id":3,"s":"three"}]'::jsonb) AS e WHERE jw_t.id = (e->>'id')::int
+
+statement ok
+UPDATE jw_t SET s = v.value || v.key FROM jsonb_each_text('{"1": "one"}'::jsonb) AS v WHERE jw_t.id = v.key::int
+
+statement ok
+UPDATE jw_t SET s = v.w FROM string_to_table('p,q', ',') WITH ORDINALITY AS v (w, n) WHERE jw_t.id = v.n + 2
+
+query IITTT
+SELECT * FROM jw_t ORDER BY id
+----
+1 11 one1 2026-01-01 {"y": [1, 2]}
+2 20 two NULL NULL
+3 3 p NULL NULL
+4 4 q NULL NULL
+
+statement ok
+DELETE FROM jw_t USING jsonb_to_recordset('[{"id":4}]') AS v (id int) WHERE jw_t.id = v.id
+
+statement ok
+DELETE FROM jw_t USING jsonb_array_elements_text('["3"]') AS x WHERE jw_t.id = x::int
+
+statement ok
+MERGE INTO jw_t USING jsonb_to_recordset('[{"id":2,"q":33},{"id":5,"q":50}]') AS v (id int, q int) ON jw_t.id = v.id WHEN MATCHED THEN UPDATE SET q = v.q WHEN NOT MATCHED THEN INSERT (id, q) VALUES (v.id, v.q)
+
+query I
+WITH moved AS (UPDATE jw_t SET q = v.q FROM jsonb_to_recordset('[{"id":5,"q":51}]') AS v (id int, q int) WHERE jw_t.id = v.id RETURNING jw_t.q) SELECT q FROM moved
+----
+51
+
+query IITTT
+SELECT * FROM jw_t ORDER BY id
+----
+1 11 one1 2026-01-01 {"y": [1, 2]}
+2 33 two NULL NULL
+5 51 NULL NULL NULL
+
+query IITTT
+SELECT * FROM json_populate_recordset(NULL::jw_t, '[{"id":7,"q":"70","at":"2026-02-03","doc":{"z":null},"more":1},{"id":8}]') ORDER BY id
+----
+7 70 NULL 2026-02-03 {"z": null}
+8 NULL NULL NULL NULL
+
+query IT
+SELECT r.id, r.doc->'z' FROM jsonb_populate_record(NULL::jw_t, '{"id":7,"doc":{"z":[1]}}') AS r
+----
+7 [1]
+
+statement ok
+INSERT INTO jw_t SELECT * FROM json_populate_recordset(NULL::jw_t, '[{"id":7,"q":70,"s":"seven"}]')
+
+statement ok
+INSERT INTO jw_t (id, q) SELECT id, q FROM jsonb_populate_recordset(NULL::jw_t, '[{"id":7,"q":71},{"id":8,"q":80}]') ON CONFLICT (id) DO UPDATE SET q = excluded.q
+
+statement ok
+UPDATE jw_t SET s = p.s FROM jsonb_populate_recordset(NULL::jw_t, '[{"id":8,"s":"eight"}]') AS p WHERE p.id = jw_t.id
+
+query IIT
+SELECT id, q, s FROM jw_t ORDER BY id
+----
+1 11 one1
+2 33 two
+5 51 NULL
+7 71 seven
+8 80 eight
+
+statement error 42704
+SELECT * FROM json_populate_recordset(NULL::jw_nosuch, '[]')
+
+statement error 42601
+UPDATE jw_t SET q = 1 FROM jsonb_to_recordset('[]') AS v WHERE true
+
+statement ok
+DROP TABLE jw_t

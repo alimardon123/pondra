@@ -16,7 +16,7 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields};
 use datafusion::execution::FunctionRegistry;
 use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::prelude::SessionContext;
-use datafusion::sql::sqlparser::ast::{self, Expr, FunctionArg, LimitClause, Query, Select, SetExpr, Statement, TableAlias, TableAliasColumnDef, TableFactor};
+use datafusion::sql::sqlparser::ast::{self, Expr, FunctionArg, LimitClause, Query, Select, SetExpr, Statement, TableAlias, TableAliasColumnDef, TableFactor, TableWithJoins};
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 use jiter::Peek;
@@ -319,8 +319,74 @@ fn from_call(factor: &TableFactor) -> Option<(&'static Set, &Vec<FunctionArg>, O
 /// Whether `name` is one of these set-returning functions: a FROM item of that name is a call, not a relation.
 pub fn is_set_name(name: &str) -> bool { SETS.iter().any(|set| set.name.eq_ignore_ascii_case(name)) }
 
-/// These set-returning functions' names.
-pub(crate) fn set_names() -> impl Iterator<Item = &'static str> { SETS.iter().map(|set| set.name) }
+/// These set-returning functions' names, and of those that are written as one of them (`POPULATE`).
+pub(crate) fn set_names() -> impl Iterator<Item = &'static str> { SETS.iter().map(|set| set.name).chain(POPULATE.iter().map(|(name, _)| *name)) }
+
+/// The functions that give a document's rows as rows of a table (`json_populate_recordset(NULL::t, x)`), and the ones that give
+/// them as a list of columns says.
+const POPULATE: [(&str, &str); 4] = [
+    ("json_populate_recordset", "json_to_recordset"),
+    ("jsonb_populate_recordset", "jsonb_to_recordset"),
+    ("json_populate_record", "json_to_record"),
+    ("jsonb_populate_record", "jsonb_to_record"),
+];
+
+/// Each of `POPULATE` in a FROM as the function beside it, `t`'s own columns listed after it: `sets`, next, writes that. Whether
+/// there was one. A row in the place of the NULL, whose values stand where `x` has no key, isn't taken yet.
+pub(crate) async fn populated<H: crate::front::Host + ?Sized>(host: &H, stmt: &mut Statement) -> anyhow::Result<bool> {
+    let mut find = Populate::default();
+    let _ = crate::walk::visit_mut(stmt, &mut find);
+    if find.tables.is_empty() {
+        return Ok(false);
+    }
+    for (name, columns) in find.tables.iter_mut() {
+        let types = host.types(name).await;
+        let Some(crate::front::Relation::Columns(all)) = host.relation(name).await else {
+            return Err(coded("42704", format!("type \"{name}\" does not exist")));
+        };
+        for (column, ..) in all {
+            if let Some(t) = types.get(&column) {
+                columns.push(TableAliasColumnDef { name: ast::Ident::with_quote('"', column), data_type: Some(crate::routines::data_type(t)?) });
+            }
+        }
+    }
+    find.listed = true;
+    let _ = crate::walk::visit_mut(stmt, &mut find);
+    Ok(true)
+}
+
+/// `populated`'s two walks: the tables asked for, then each call written with its table's columns.
+#[derive(Default)]
+struct Populate {
+    tables: BTreeMap<String, Vec<TableAliasColumnDef>>,
+    listed: bool,
+}
+
+impl ast::VisitorMut for Populate {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        let (name, args, alias) = match factor {
+            TableFactor::Table { name, args: Some(args), alias, .. } => (name, &mut args.args, alias),
+            TableFactor::Function { name, args, alias, .. } => (name, args, alias),
+            _ => return ControlFlow::Continue(()),
+        };
+        let called = crate::text::object(name);
+        let Some((_, writes)) = POPULATE.iter().find(|(populate, _)| *populate == called) else { return ControlFlow::Continue(()) };
+        let [FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(Expr::Cast { expr, data_type: ast::DataType::Custom(table, _), .. })), _] = &args[..] else { return ControlFlow::Continue(()) };
+        if !matches!(&**expr, Expr::Value(v) if v.value == ast::Value::Null) || alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+            return ControlFlow::Continue(()); // (nor are names of its own for the columns, which are the document's keys)
+        }
+        let columns = self.tables.entry(crate::text::object(table)).or_default();
+        if self.listed {
+            let name_of = alias.take().map_or_else(|| ast::Ident::new(called), |a| a.name);
+            *alias = Some(TableAlias { explicit: true, name: name_of, columns: columns.clone(), at: None });
+            args.remove(0);
+            *name = ast::ObjectName::from(vec![ast::Ident::new(*writes)]);
+        }
+        ControlFlow::Continue(())
+    }
+}
 
 /// The set call `e` is with its arguments, if it is one.
 fn call_of(e: &Expr) -> Option<(&'static Set, Vec<Expr>)> {
@@ -471,6 +537,8 @@ impl ast::Visitor for Scan {
 
     fn pre_visit_select(&mut self, s: &Select) -> ControlFlow<anyhow::Error> { flow(self.select(s)) }
 
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<anyhow::Error> { flow(self.factor(factor)) }
+
     fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<anyhow::Error> { flow(self.expr(e)) }
 
     fn post_visit_expr(&mut self, e: &Expr) -> ControlFlow<anyhow::Error> {
@@ -538,20 +606,11 @@ impl Scan {
                 refuse(&join.join_operator, "JOIN conditions")?;
             }
         }
-        self.from(s)
-    }
-
-    /// The FROM calls: a record's columns must be named (42601). A call that reads a column of the FROM is written as a
-    /// LATERAL subquery by `Rewrite::table`, as Postgres takes it.
-    fn from(&mut self, s: &Select) -> anyhow::Result<()> {
-        for twj in &s.from {
-            for factor in std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation)) {
-                self.factor(factor)?;
-            }
-        }
         Ok(())
     }
 
+    /// A FROM call: a record's columns must be named (42601). A call that reads a column of the FROM is written as a
+    /// LATERAL subquery by `Rewrite::table`, as Postgres takes it.
     fn factor(&mut self, factor: &TableFactor) -> anyhow::Result<()> {
         let Some((set, _, alias, with_ordinality)) = from_call(factor) else { return Ok(()) };
         self.found = true;
@@ -605,13 +664,9 @@ impl ast::VisitorMut for Rewrite {
         ControlFlow::Continue(())
     }
 
-    fn post_visit_select(&mut self, s: &mut Select) -> ControlFlow<()> {
-        for twj in s.from.iter_mut() {
-            self.table(&mut twj.relation);
-            for join in twj.joins.iter_mut() {
-                self.table(&mut join.relation);
-            }
-        }
+    // (a SELECT's FROM, an UPDATE's, a DELETE's USING, a MERGE's source)
+    fn post_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+        self.table(factor);
         ControlFlow::Continue(())
     }
 }
@@ -734,12 +789,22 @@ fn value_alias(factor: &TableFactor) -> Option<String> {
     }
 }
 
-/// The value names of a SELECT's FROM.
-fn value_aliases(s: &Select) -> Vec<String> { from_items(s).filter_map(value_alias).collect() }
+/// The items of a FROM: each relation and the ones joined to it.
+fn items(from: &[TableWithJoins]) -> impl Iterator<Item = &TableFactor> + Clone {
+    from.iter().flat_map(|twj| std::iter::once(&twj.relation).chain(twj.joins.iter().map(|join| &join.relation)))
+}
 
-/// The FROM items of a SELECT: its first relation and the ones joined to it.
-fn from_items(s: &Select) -> impl Iterator<Item = &TableFactor> {
-    s.from.iter().flat_map(|twj| std::iter::once(&twj.relation).chain(twj.joins.iter().map(|join| &join.relation)))
+/// What a statement that changes a table reads beside it: an UPDATE's FROM, a DELETE's USING, a MERGE's source. None for any other.
+fn beside(s: &Statement) -> Option<Vec<&TableFactor>> {
+    match s {
+        Statement::Update(u) => Some(u.from.as_ref().map_or_else(Vec::new, |f| {
+            let (ast::UpdateTableFromKind::BeforeSet(f) | ast::UpdateTableFromKind::AfterSet(f)) = f;
+            items(f).collect()
+        })),
+        Statement::Delete(d) => Some(d.using.as_deref().map_or_else(Vec::new, |f| items(f).collect())),
+        Statement::Merge(m) => Some(vec![&m.source]),
+        _ => None,
+    }
 }
 
 /// Whether a FROM item's columns are unknown here: a derived table, or anything but a table or view and one of these calls. Such
@@ -751,9 +816,6 @@ fn unknown_columns(factor: &TableFactor) -> bool {
     }
 }
 
-/// How many of a SELECT's FROM items have unknown columns (`unknown_columns`).
-fn unknown_in(s: &Select) -> usize { from_items(s).filter(|factor| unknown_columns(factor)).count() }
-
 /// A query or a SELECT in scope, as a walk stands in it: its value names, whether an item with unknown columns is in scope
 /// from an enclosing level (`outer`), and how many of its own FROM items have unknown columns (`unknown`).
 #[derive(Default)]
@@ -764,6 +826,11 @@ struct Level {
 }
 
 impl Level {
+    /// The level whose FROM has these items: its value names, and how many have unknown columns.
+    fn of<'a>(items: impl Iterator<Item = &'a TableFactor> + Clone, outer: bool) -> Level {
+        Level { names: items.clone().filter_map(value_alias).collect(), outer, unknown: items.filter(|factor| unknown_columns(factor)).count() }
+    }
+
     /// A bare name here may be a column of an item whose columns aren't known, so it is not a value.
     fn blocked(&self) -> bool { self.outer || self.unknown > 0 }
 }
@@ -794,17 +861,30 @@ impl Scopes {
             (Some(parent), true) => parent.outer || parent.unknown > 1,
             (Some(parent), false) => parent.blocked(),
         };
-        let (names, unknown) = match &*q.body {
-            SetExpr::Select(s) => (value_aliases(s), unknown_in(s)),
-            _ => (vec![], 0),
-        };
-        self.levels.push(Level { names, outer, unknown });
+        self.levels.push(match &*q.body {
+            SetExpr::Select(s) => Level::of(items(&s.from), outer),
+            _ => Level { outer, ..Default::default() },
+        });
     }
 
     /// Enters a SELECT: the value names and unknown items of its FROM. It is in its query's scope.
     fn enter_select(&mut self, s: &Select) {
         let outer = self.levels.last().is_some_and(|query| query.outer);
-        self.levels.push(Level { names: value_aliases(s), outer, unknown: unknown_in(s) });
+        self.levels.push(Level::of(items(&s.from), outer));
+    }
+
+    /// Enters a statement that changes a table (`beside`): what it reads beside it is in scope in all of its clauses.
+    fn enter_statement(&mut self, s: &Statement) {
+        if let Some(beside) = beside(s) {
+            self.levels.push(Level::of(beside.into_iter(), false));
+        }
+    }
+
+    /// Leaves the statement entered last.
+    fn leave_statement(&mut self, s: &Statement) {
+        if beside(s).is_some() {
+            self.leave();
+        }
     }
 
     /// Leaves the query or SELECT entered last.
@@ -834,6 +914,16 @@ impl Bare<'_> {
 
 impl ast::VisitorMut for Bare<'_> {
     type Break = ();
+
+    fn pre_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<()> {
+        self.scopes.enter_statement(s);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<()> {
+        self.scopes.leave_statement(s);
+        ControlFlow::Continue(())
+    }
 
     fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
         self.scopes.enter_query(q);
@@ -876,6 +966,16 @@ struct Found {
 
 impl ast::Visitor for Found {
     type Break = ();
+
+    fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<()> {
+        self.scopes.enter_statement(s);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_statement(&mut self, s: &Statement) -> ControlFlow<()> {
+        self.scopes.leave_statement(s);
+        ControlFlow::Continue(())
+    }
 
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
         self.scopes.enter_query(q);
