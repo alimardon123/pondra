@@ -895,13 +895,13 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
 
 /// The plan of `stmt`, `refused` for a name that no column has, with the FROM items of such a name written as their rows
 /// (`whole_rows`). What is written may be refused for what a query's other readings mend (a VALUES of two types, two columns of one
-/// name); the first refusal is the one given.
+/// name); the first refusal is the one given, but where a row stands beside a value of another type (42804).
 async fn as_rows(state: &datafusion::execution::SessionState, sql: &str, mut stmt: datafusion::sql::parser::Statement, refused: datafusion::error::DataFusionError) -> datafusion::error::Result<LogicalPlan> {
     if !crate::whole_rows::written(state, &mut stmt, &refused.to_string()).await {
         return Err(refused);
     }
     match crate::whole_groups::planned(state, sql, stmt.clone()).await {
-        Err(e) if !crate::whole_groups::refused(&e) => probed(state, &stmt.to_string()).await.map_err(|_| refused),
+        Err(e) if !crate::whole_groups::refused(&e) => probed(state, &stmt.to_string()).await.map_err(|e| if crate::codes::of(&e) == "42804" { datafusion::error::DataFusionError::External(e.into()) } else { refused }),
         planned => planned, // (or the refusal that says what to write)
     }
 }

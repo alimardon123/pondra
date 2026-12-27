@@ -7401,10 +7401,10 @@ mod tests {
         };
         let mut s = select("SELECT id + 1 AS a, a * 10 AS b, b - a AS c, (SELECT a FROM w) AS d, \"a\" AS e, \"A\" AS f FROM u");
         assert!(later_aliases(&s));
-        lateral(&mut s, &[col("id"), col("y")]);
+        lateral(&mut s, &[col("id"), col("y")], &[]);
         assert_eq!(s.to_string(), "SELECT id + 1 AS a, (id + 1) * 10 AS b, ((id + 1) * 10) - (id + 1) AS c, (SELECT a FROM w) AS d, (id + 1) AS e, \"A\" AS f FROM u");
         let mut s = select("SELECT id + 1 AS y, y * 2 AS z FROM u");
-        lateral(&mut s, &[col("id"), col("y")]);
+        lateral(&mut s, &[col("id"), col("y")], &[]);
         assert_eq!(s.to_string(), "SELECT id + 1 AS y, y * 2 AS z FROM u"); // (u's y wins, as in DuckDB)
         assert!(!later_aliases(&select("SELECT id AS a, y FROM u ORDER BY a")));
         assert!(wants_aliases("SELECT id + 1 AS a, a * 10 AS b FROM u") && !wants_aliases("SELECT id AS a FROM u ORDER BY a"));
@@ -7553,7 +7553,7 @@ mod tests {
             _ => unreachable!(),
         };
         let mut s = select("SELECT 1 AS total, total + 1 AS n");
-        lateral(&mut s, &[col("total")]);
+        lateral(&mut s, &[col("total")], &[]);
         assert_eq!(s.to_string(), "SELECT 1 AS total, total + 1 AS n");
         let inner = "SELECT 1 AS total, total + 1 AS n";
         let lateral_from = [("t".to_string(), false), (format!("LATERAL ({inner}) x"), true)];

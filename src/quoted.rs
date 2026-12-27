@@ -53,6 +53,8 @@ fn meant(op: &BinaryOperator, text: &str, t: &DataType, text_first: bool) -> Opt
     let span = || as_type(&DataType::Interval(IntervalUnit::MonthDayNano));
     match op {
         B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq => match t {
+            // (`coalesce(array_agg(p), '{}')`: the one list of rows that a text says)
+            DataType::List(_) | DataType::LargeList(_) if matches!(text.trim(), "{}" | "[]") && own(t).is_none() && read_alone(t) => ScalarValue::new_default(t).ok().map(|none| Expr::Literal(none, None)),
             DataType::Boolean | DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) => as_type(t),
             DataType::Interval(_) | DataType::Duration(_) => span(),
             t => finer(text, t),

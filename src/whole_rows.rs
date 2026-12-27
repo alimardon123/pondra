@@ -905,9 +905,10 @@ mod tests {
     /// A star that is a value is a name of its own, and one of a list, a count's or of another's form stays.
     #[test]
     fn a_star_where_a_value_stands_is_a_row() {
+        let said = regex::Regex::new("\"([^\"]*)\u{1}\"").unwrap();
         for (sql, want) in [
             ("SELECT row_to_json(t.*) FROM t", "SELECT row_to_json(<t>) FROM t"),
-            ("SELECT json_agg(DISTINCT s.\"T\".*), f(1, t.*), f(t . *, 1) FROM t", "SELECT json_agg(DISTINCT <T>), f(1, <t>), f(<t>, 1) FROM t"),
+            ("SELECT json_agg(DISTINCT s.\"T\".*), f(1, t.*), f(t . *, 1) FROM t", "SELECT json_agg(DISTINCT <s.T>), f(1, <t>), f(<t>, 1) FROM t"),
             ("SELECT a.*, json_agg(a.* ORDER BY a.id) FROM a", "SELECT a.*, json_agg(<a> ORDER BY a.id) FROM a"),
             ("SELECT a.id FROM a JOIN b ON a.* = b.* WHERE a.* IS DISTINCT FROM b.* AND NOT (a.*) IS NULL", "SELECT a.id FROM a JOIN b ON <a> = <b> WHERE <a> IS DISTINCT FROM <b> AND NOT (<a>) IS NULL"),
             ("SELECT md5(T.*::text), (t.*)::text, ARRAY[t.*], {'r': t.*} FROM t", "SELECT md5(<t>::text), (<t>)::text, ARRAY[<t>], {'r': <t>} FROM t"),
@@ -918,7 +919,7 @@ mod tests {
             ("MERGE INTO t USING s ON t.a = s.a WHEN MATCHED AND t.* IS DISTINCT FROM s.* THEN DELETE", "MERGE INTO t USING s ON t.a = s.a WHEN MATCHED AND <t> IS DISTINCT FROM <s> THEN DELETE"),
         ] {
             let written = super::starred(sql).unwrap();
-            assert_eq!(super::NAMED.replace_all(&written, "<$1>"), want, "{sql}");
+            assert_eq!(said.replace_all(&written, "<$1>").replace('\u{1}', "."), want, "{sql}");
             assert!(crate::parsed::read(&written).is_ok(), "{written}");
         }
         for sql in [

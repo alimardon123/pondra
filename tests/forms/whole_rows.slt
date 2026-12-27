@@ -222,15 +222,26 @@ WITH x AS (SELECT unnest(ARRAY[1,2,3]) AS u, random() AS id), y AS (SELECT * FRO
 ----
 3
 
-# An item that is several columns, under names that the alias gives: how many isn't counted, so none is left out silently.
-statement error 0A000 name them
-SELECT to_json(q) FROM (SELECT COLUMNS('k|v'), k + 1 FROM a) q(x, y, z)
+# An item that is several columns, under names that the alias gives; a column past them is called as it is written.
+query T
+SELECT to_json(q)::text FROM (SELECT COLUMNS('k|v'), k + 1 FROM a WHERE k = 1) q(x, y, z)
+----
+{"x":1,"y":10,"z":2}
 
-statement error 0A000 name them
-SELECT to_json(q) FROM (SELECT COLUMNS('k|v'), k + 1 FROM a) q(x, y)
+query T
+SELECT to_json(q)::text FROM (SELECT COLUMNS('k|v'), k + 1 FROM a WHERE k = 1) q(x, y)
+----
+{"x":1,"y":10,"k + 1":2}
 
-statement error 0A000 name them
-SELECT to_json(q) FROM (SELECT unnest({'a': 1, 'b': 2}), 5) q(x, y, z)
+query T
+SELECT to_json(q)::text FROM (SELECT unnest({'a': 1, 'b': 2}), 5) q(x, y, z)
+----
+{"x":1,"y":2,"z":5}
+
+query T
+SELECT to_json(q)::text FROM (SELECT k, k + 1 FROM a WHERE k = 1) q(x)
+----
+{"x":1,"k + 1":2}
 
 query T
 SELECT to_json(q)::text FROM (SELECT *, k + 1 FROM a WHERE k = 1) q(x, y, z)

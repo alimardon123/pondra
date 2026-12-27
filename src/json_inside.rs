@@ -311,7 +311,7 @@ fn call(name: &str, args: &[Expr], own: &Field, from: &From<'_>) -> Option<Field
         }
         "list_zip" | "arrays_zip" => Some(list_of(&row(args.iter().filter(|a| a.get_type(&*from.schema).is_ok_and(|t| item(&t).is_some())).map(items).collect())?)),
         "coalesce" => shared(args.iter(), from),
-        "nullif" => shared(args.iter().take(1), from),
+        "nullif" | "pondra_nulls_pushed" => shared(args.iter().take(1), from),
         "if" | "nvl2" => shared(args.iter().skip(1), from),
         // (an item of a list, a field of a struct, a value of a map)
         "array_element" | "array_first" | "array_any_value" => items(args.first()?),

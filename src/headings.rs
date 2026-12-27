@@ -264,22 +264,34 @@ pub(crate) fn within(stmt: &mut Statement) -> bool {
     queries.0
 }
 
-/// Does `f` with the SELECT list of each subquery of `node` in a FROM, and of each WITH's, that has no list of names of its own.
+/// Whether a list of `names` names gives each column of a SELECT list `items` one. A star, or an unnest of a STRUCT, may give more
+/// columns than it is items.
+fn cover(names: usize, items: &[SelectItem]) -> bool {
+    let one = |item: &SelectItem| match item {
+        SelectItem::UnnamedExpr(e) => !of_columns(e) && !unnests(e),
+        SelectItem::ExprWithAlias { .. } => true,
+        _ => false,
+    };
+    names >= items.len() && items.iter().all(one)
+}
+
+/// Does `f` with the SELECT list of each subquery of `node` in a FROM, and of each WITH's, whose own list of names, if any, leaves
+/// columns of it out (`(SELECT a, max(b) FROM t) q(x)`).
 fn each_within<N: datafusion::sql::sqlparser::ast::VisitMut>(node: &mut N, f: &mut dyn FnMut(&mut Vec<SelectItem>)) {
     struct Within<'f>(&'f mut dyn FnMut(&mut Vec<SelectItem>));
     impl VisitorMut for Within<'_> {
         type Break = ();
         fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
-            for cte in q.with.iter_mut().flat_map(|w| &mut w.cte_tables).filter(|c| c.alias.columns.is_empty()) {
-                list_mut(&mut cte.query).into_iter().for_each(&mut *self.0);
+            for cte in q.with.iter_mut().flat_map(|w| &mut w.cte_tables) {
+                let names = cte.alias.columns.len();
+                list_mut(&mut cte.query).into_iter().filter(|items| !cover(names, items)).for_each(&mut *self.0);
             }
             ControlFlow::Continue(())
         }
         fn pre_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<()> {
             if let TableFactor::Derived { subquery, alias, .. } = t {
-                if alias.as_ref().is_none_or(|a| a.columns.is_empty()) {
-                    list_mut(subquery).into_iter().for_each(&mut *self.0);
-                }
+                let names = alias.as_ref().map_or(0, |a| a.columns.len());
+                list_mut(subquery).into_iter().filter(|items| !cover(names, items)).for_each(&mut *self.0);
             }
             ControlFlow::Continue(())
         }
@@ -370,14 +382,14 @@ fn function(e: &Expr) -> Option<String> {
     }
 }
 
-/// The SELECT list that names the columns of a table or a view that `stmt` makes of a query with no list of its own.
+/// The SELECT list that names the columns of a table or a view that `stmt` makes of a query, where no list of its own names them all.
 fn items_made(stmt: &mut Statement) -> Option<&mut Vec<SelectItem>> {
-    let query = match stmt {
-        Statement::CreateTable(c) if c.columns.is_empty() => c.query.as_deref_mut(),
-        Statement::CreateView(v) if v.columns.is_empty() => Some(&mut *v.query),
-        _ => None,
+    let (names, query) = match stmt {
+        Statement::CreateTable(c) => (c.columns.len(), c.query.as_deref_mut()?),
+        Statement::CreateView(v) => (v.columns.len(), &mut *v.query),
+        _ => return None,
     };
-    query.and_then(list_mut)
+    list_mut(query).filter(|items| !cover(names, items))
 }
 
 /// The names `made` gave the columns of `stmt`, given to those of `again`, the same statement read with its names in lower case.
@@ -621,6 +633,10 @@ mod tests {
             ("WITH q AS (SELECT upper('a') UNION ALL SELECT 'b') SELECT * FROM q", "WITH q AS (SELECT upper('a') AS \"upper('a')\" UNION ALL SELECT 'b') SELECT * FROM q"),
             ("SELECT * FROM t JOIN LATERAL ((SELECT 1, 1)) q ON true", "SELECT * FROM t JOIN LATERAL ((SELECT 1 AS \"1\", 1 AS \"1_1\")) q ON true"),
             ("DELETE FROM t USING (SELECT min(b) FROM u) q", "DELETE FROM t USING (SELECT min(b) AS \"min(b)\" FROM u) q"),
+            // (a list of names that says fewer than there are, or who knows)
+            ("SELECT * FROM (SELECT a, max(b), a + 1 FROM t) q(x)", "SELECT * FROM (SELECT a, max(b) AS \"max(b)\", a + 1 AS \"a + 1\" FROM t) q(x)"),
+            ("SELECT * FROM (SELECT *, a + 1 FROM t) q(x, y)", "SELECT * FROM (SELECT *, a + 1 AS \"a + 1\" FROM t) q(x, y)"),
+            ("WITH q (x) AS (SELECT a, a + 1 FROM t) SELECT * FROM q", "WITH q (x) AS (SELECT a, a + 1 AS \"a + 1\" FROM t) SELECT * FROM q"),
             // (a list of names of its own, a subquery that is no table, a star, a pipe)
             ("SELECT * FROM (SELECT max(b) FROM t) q(m), (SELECT * FROM t) r", ""),
             ("SELECT a FROM t WHERE a = (SELECT max(b) FROM t) AND EXISTS (SELECT max(b) FROM t)", ""),
