@@ -1537,7 +1537,7 @@ async fn land_once(lake: &Lake, seq: &Sequencer, table: &str, src: Src, batch: R
         at = now;
         set_looked_at(&mut f.parts, at);
         // (the flush is sent again as it is: its upload is not made twice)
-        let sent = crate::log::Flush { path: f.path.clone(), parts: f.parts.clone(), data: f.data.clone(), packed: f.packed, alone: true, ..Default::default() };
+        let sent = crate::log::Flush { path: f.path.clone(), parts: f.parts.clone(), data: f.data.clone(), packed: f.packed, made_by: f.made_by.clone(), alone: true, ..Default::default() };
         let ack = match seq.submit(sent).await? {
             Outcome::Acks(acks) => acks.first().copied().ok_or_else(|| anyhow::anyhow!("no answer from the sequencer for {table}"))?,
             Outcome::Retry(list) if list.is_empty() => return Ok(None),
