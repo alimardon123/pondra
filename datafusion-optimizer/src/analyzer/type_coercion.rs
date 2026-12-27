@@ -409,6 +409,21 @@ impl<'a> TypeCoercionRewriter<'a> {
         Ok((left_expr, right_expr))
     }
 
+    /// Whether this is a DATE and a whole number of days, added or taken away. It is
+    /// worked out as the sum of two whole numbers, as a DATE is a count of days: an
+    /// interval of the days' nanoseconds holds 292 years, and was four casts a row.
+    fn moves_a_date(&self, left: &Expr, op: Operator, right: &Expr) -> Result<bool> {
+        if !matches!(op, Operator::Plus | Operator::Minus) {
+            return Ok(false);
+        }
+        let types = (left.get_type(self.schema)?, right.get_type(self.schema)?);
+        Ok(match types {
+            (DataType::Date32, days) => days.is_integer(),
+            (days, DataType::Date32) => op == Operator::Plus && days.is_integer(),
+            _ => false,
+        })
+    }
+
     fn coerce_date_time_math_op(
         expr: Expr,
         op: &Operator,
@@ -737,6 +752,13 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
                 ))))
             }
             Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+                if self.moves_a_date(&left, op, &right)? {
+                    let days = |e: Expr| e.cast_to(&DataType::Int32, self.schema);
+                    let (left, right) = (Box::new(days(*left)?), Box::new(days(*right)?));
+                    let sum = Expr::BinaryExpr(BinaryExpr::new(left, op, right));
+                    let day = sum.cast_to(&DataType::Date32, self.schema)?;
+                    return Ok(Transformed::yes(day));
+                }
                 let (left, right) =
                     self.coerce_binary_op(*left, self.schema, op, *right, self.schema)?;
                 Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
@@ -2191,6 +2213,34 @@ mod test {
             err.contains("Function 'avg' failed to match any signature"),
             "Err: {err:?}"
         );
+        Ok(())
+    }
+
+    /// A DATE moved by a whole number of days is the sum of two whole numbers.
+    #[test]
+    fn binary_op_date32_op_days() -> Result<()> {
+        let day = || cast(lit("1998-03-18"), DataType::Date32);
+        let schema = DFSchema::empty();
+        let mut rewriter = TypeCoercionRewriter::new(&schema);
+        for (expr, want) in [
+            (
+                day() + lit(7_i32),
+                "CAST(CAST(CAST(Utf8(\"1998-03-18\") AS Date32) AS Int32) + Int32(7) AS Date32)",
+            ),
+            (
+                day() - lit(200_000_i64),
+                "CAST(CAST(CAST(Utf8(\"1998-03-18\") AS Date32) AS Int32) - CAST(Int64(200000) AS Int32) AS Date32)",
+            ),
+            (
+                lit(1_u8) + day(),
+                "CAST(CAST(UInt8(1) AS Int32) + CAST(CAST(Utf8(\"1998-03-18\") AS Date32) AS Int32) AS Date32)",
+            ),
+        ] {
+            let done = expr.rewrite(&mut rewriter).data()?;
+            assert_eq!(done.to_string(), want);
+            assert_eq!(done.get_type(&schema)?, DataType::Date32);
+        }
+        assert!((lit(1_i32) - day()).rewrite(&mut rewriter).is_err());
         Ok(())
     }
 
