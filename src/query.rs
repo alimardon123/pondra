@@ -1245,6 +1245,18 @@ struct Guarded {
     rows: Option<crate::row_scan::Rows>, // (its grant's filter on its rows: step 6 piece 5b, `row_scan`)
 }
 
+/// What the source of a scan's rows is to the statement's planning (`kept_plans`): its kind, and whether a grant filters its
+/// rows, which decides the filters it takes (`Guarded`). None for one whose asker may not read each of its columns, or which is
+/// neither a lake's table nor what one is read by.
+pub(crate) fn planned_as(p: &dyn TableProvider) -> Option<(std::any::TypeId, bool)> {
+    let of = |p: &dyn TableProvider| (p as &dyn std::any::Any).type_id();
+    match p.downcast_ref::<Guarded>() {
+        Some(g) if g.why.is_none() && !g.shown && g.columns == Some(None) => Some((of(g.inner.as_ref()), g.rows.is_some())),
+        Some(_) => None,
+        None => Some((of(p), false)),
+    }
+}
+
 /// The table `scan` reads, where its asker may read only some of its columns, or none: what `told_of` asks. None: every column.
 pub fn in_part(scan: &datafusion::logical_expr::TableScan) -> Option<Arc<dyn TableProvider>> {
     let p = datafusion::datasource::source_as_provider(&scan.source).ok()?;
@@ -1838,8 +1850,9 @@ impl Pruned {
         }
     }
 
-    /// Any other table's rows, planned as a query of their own: the statement's still, by what its scans found held (`seen`).
-    async fn planned(&self, meta: &TableMeta, range: Option<Expr>, projection: &[usize], upto: Option<u64>, scope: &crate::rights::Scope, seen: Option<Arc<crate::hot::Seen>>) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+    /// Any other table's rows, planned as a query of their own: the statement's still (`asked`, its session's), by what its scans found
+    /// held (`hot::Seen`), and with a part for each of its files where it wants them apart (`file_parts::Apart`).
+    async fn planned(&self, meta: &TableMeta, range: Option<Expr>, projection: &[usize], upto: Option<u64>, scope: &crate::rights::Scope, asked: &datafusion::prelude::SessionConfig) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         let e = |e: anyhow::Error| datafusion::error::DataFusionError::External(e.into());
         let ctx = self.lake.session();
         // (a share of its files by range: given to the reader of its files, `scan::Ranges`)
@@ -1848,8 +1861,11 @@ impl Pruned {
             ctx.state_ref().write().config_mut().set_extension(r.clone());
         }
         ctx.state_ref().write().config_mut().set_extension(self.sized().1); // (`known_in`)
-        if let Some(seen) = seen {
+        if let Some(seen) = asked.get_extension::<crate::hot::Seen>() {
             ctx.state_ref().write().config_mut().set_extension(seen);
+        }
+        if let Some(files) = asked.get_extension::<crate::file_parts::Apart>() {
+            crate::file_parts::apart(&ctx, *files);
         }
         if self.deleted.is_some() {
             // (the query this scan is part of may still swap the anti-join's sides: DataFusion
@@ -1912,7 +1928,7 @@ impl TableProvider for Pruned {
             }
             false => {
                 let meta = { let mut entry = (*self.meta).clone(); entry.files = files; entry.sealed = None; entry };
-                self.planned(&meta, range, projection.unwrap_or(&all), self.upto, &self.scope, state.config().get_extension::<crate::hot::Seen>()).await?
+                self.planned(&meta, range, projection.unwrap_or(&all), self.upto, &self.scope, state.config()).await?
             }
         };
         let Some((rows, _)) = self.share else { return Ok(plan) };
@@ -2468,7 +2484,7 @@ async fn send_rest(out: Vec<RecordBatch>, mut stream: datafusion::physical_plan:
             Ok(vec![])
         }
         Err(e) => {
-            tell(&tx, &why, crate::codes::coded(crate::codes::of(&e), format!("{e:#}")));
+            tell(&tx, &why, crate::codes::coded(crate::codes::of(&e), crate::codes::words(&e))); // (as it would be refused before its first rows)
             Err(e)
         }
     }

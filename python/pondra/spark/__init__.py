@@ -742,7 +742,7 @@ class SparkSession:
         """From pandas, Polars or Arrow data, or rows (tuples, dicts, `Row`s) with a schema: column
         names, `"a int, b string"`, or a `StructType`."""
         names, types = _schema(schema)
-        if isinstance(data, collections.abc.Iterator):  # (zip(…), a generator: its rows, as PySpark reads them)
+        if isinstance(data, collections.abc.Iterator) and not hasattr(data, "__arrow_c_stream__"):  # (zip(…), a generator: its rows, as PySpark reads them)
             data = list(data)
         if types and any(_nests(t) for t in types) and isinstance(data, (list, tuple)):  # (structs, maps, lists of them: typed in Arrow)
             return DataFrame(self, _nested_frame(self.con, data, names, types))
@@ -970,7 +970,7 @@ class UserDefinedFunction:
 
 def _sql_from(con, query, caller, names, params):
     """`con.sql` as if called where `spark.sql` was (its Python names are the caller's)."""
-    return eval("__con.sql(__q, **__kw)", caller.f_globals, {**caller.f_locals, "__con": con, "__q": query, "__kw": {**names, **params}})
+    return eval("__con.sql(__q, **__kw)", caller.f_globals, {**_client._locals(caller), "__con": con, "__q": query, "__kw": {**names, **params}})
 
 
 # A global temporary view's name, `global_temp.people` (the schema in any case, either part in backticks)
@@ -2291,6 +2291,9 @@ class DataFrame:
         self._gather()
         return _client._shown(self._shown().collect())  # (Spark has no type for an address: its text)
 
+    def __arrow_c_stream__(self, requested_schema=None):  # (another library takes it as Arrow data: `polars.DataFrame(df)`)
+        return self.toArrow().__arrow_c_stream__(requested_schema)
+
     def _shown(self):
         """The frame as its rows leave it: in a session zone that isn't UTC, each TIMESTAMP column as its wall-clock time
         there (`spark_wall`), as Spark shows and collects them; a timestamp inside a struct, an array or a map is walled in
@@ -2316,17 +2319,18 @@ class DataFrame:
             t.columns = list(self._names_shown)
         return t
 
-    def collect(self):
-        t = self.toArrow()
+    def _rows(self, t):
+        """An Arrow table's rows as PySpark's."""
         names = self._names_shown or t.column_names
         convert = [_converts(f.type) for f in t.schema]
-        out = []
         columns = [[_py(v, f.type) for v in c] if converts else c for c, f, converts in zip(Answer(table=t).columns(), t.schema, convert)]
         for vals in zip(*columns) if columns else [()] * t.num_rows:
             row = Row(*vals)
             row.__fields__ = list(names)  # (two of one name kept, as PySpark's Row keeps them)
-            out.append(row)
-        return out
+            yield row
+
+    def collect(self):
+        return list(self._rows(self.toArrow()))
 
     def count(self):
         return self._new(self._settled()).select(Column("count(*)", "count")).collect()[0][0]
@@ -2416,8 +2420,13 @@ class DataFrame:
     def rdd(self):
         raise NotImplementedError("RDDs: use DataFrame methods, or spark.sql")
 
-    def toLocalIterator(self):
-        return iter(self.collect())
+    def toLocalIterator(self, prefetchPartitions=False):
+        """The rows one at a time, read a batch at a time as they are taken, so an answer larger than memory goes through a program."""
+        import pyarrow as pa
+        self._gather()
+        with self._shown().to_arrow_reader() as batches:
+            for batch in batches:
+                yield from self._rows(_client._shown(pa.Table.from_batches([batch])))
 
     def to_view(self, name, **kw):
         """Pondra's own: this DataFrame as a view (materialized=True: kept up to date as rows arrive)."""
