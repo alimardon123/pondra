@@ -14,7 +14,7 @@
 use crate::optimize::{expr_up, named_exprs, plans_typed};
 use crate::store::{seg_key, table_key, Lake, Segment, TableMeta};
 use anyhow::Result;
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, TimestampMicrosecondArray};
+use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, TimestampMicrosecondArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::Transformed;
