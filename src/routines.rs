@@ -1816,10 +1816,19 @@ fn alter_steps(sql: &str) -> Option<Vec<(String, Option<String>)>> {
     if a.operations.len() < 2 && !a.operations.iter().any(adds_reference) {
         return None;
     }
-    let ops = std::mem::take(&mut a.operations);
-    Some(ops.into_iter().flat_map(split_reference).map(|op| {
-        let mut one = a.clone();
-        one.operations = vec![op];
+    let mut steps: Vec<Vec<ast::AlterTableOperation>> = vec![];
+    for op in std::mem::take(&mut a.operations).into_iter().flat_map(split_reference) {
+        // (`DROP CONSTRAINT t_pkey, ADD PRIMARY KEY (…)`: one step, whose copy of the rows makes both)
+        match (&op, steps.last_mut()) {
+            (ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::PrimaryKey(p), .. }, Some(last)) if crate::write::key_added(last, p).is_some() => last.push(op),
+            _ => steps.push(vec![op]),
+        }
+    }
+    if steps.len() < 2 {
+        return None;
+    }
+    Some(steps.into_iter().map(|operations| {
+        let one = ast::AlterTable { operations, ..a.clone() };
         (crate::text::sql(&Statement::AlterTable(one)), None) // (`sql`: a default of `- -3` would otherwise read back as a comment)
     }).collect())
 }

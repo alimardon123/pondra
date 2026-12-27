@@ -1769,8 +1769,8 @@ mod tests {
                 crate::write::on_node(&app, s, Some("job".into()), &node).await
             })
         };
-        assert!(crate::replace::add_key(&run, &app, "t", (&key, ""), "job", &mut |_: &str| {}, &node).await.is_err());
-        crate::write::on_node(&app, crate::write::Stmt::AddKey("t".into(), key.clone(), String::new()), Some("job".into()), &node).await.unwrap();
+        assert!(crate::replace::add_key(&run, &app, "t", (&key, "", None), "job", &mut |_: &str| {}, &node).await.is_err());
+        crate::write::on_node(&app, crate::write::Stmt::AddKey("t".into(), key.clone(), String::new(), None), Some("job".into()), &node).await.unwrap();
         let m = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
         assert_eq!(m.key, key);
         assert!(run_sql(&app, &node, "SELECT 'rows: ' || count(*) AS n FROM t").await.unwrap().contains("rows: 3"));
@@ -8606,7 +8606,7 @@ mod tests {
                 };
                 let mut armed = |_: &str| {};
                 let out = match &stmt {
-                    Stmt::AddKey(table, key, named) => Box::pin(crate::replace::add_key(&refusing, &app, table, (key, named), &first, &mut armed, &node)).await,
+                    Stmt::AddKey(table, key, named, gone) => Box::pin(crate::replace::add_key(&refusing, &app, table, (key, named, gone.as_deref()), &first, &mut armed, &node)).await,
                     Stmt::AddFilled(table, f, identity, if_not_exists) => Box::pin(crate::replace::add_filled(&refusing, &app, table, f, identity.as_ref(), *if_not_exists, &first, &mut armed, &node)).await,
                     Stmt::Retype(table, r) => Box::pin(crate::replace::retyped(&refusing, &app, table, r, &first, &mut armed, &node)).await,
                     _ => unreachable!("{sql}"),
@@ -8655,7 +8655,7 @@ mod tests {
                 let mut armed = |_: &str| {};
                 let job = crate::replace::run_of(sql);
                 let out = match &crate::write::parse(sql).unwrap() {
-                    Stmt::AddKey(table, key, named) => Box::pin(crate::replace::add_key(&run, &app, table, (key, named), &job, &mut armed, &node)).await,
+                    Stmt::AddKey(table, key, named, gone) => Box::pin(crate::replace::add_key(&run, &app, table, (key, named, gone.as_deref()), &job, &mut armed, &node)).await,
                     Stmt::AddFilled(table, f, identity, if_not_exists) => Box::pin(crate::replace::add_filled(&run, &app, table, f, identity.as_ref(), *if_not_exists, &job, &mut armed, &node)).await,
                     Stmt::Retype(table, r) => Box::pin(crate::replace::retyped(&run, &app, table, r, &job, &mut armed, &node)).await,
                     _ => unreachable!("{sql}"),
@@ -8664,6 +8664,46 @@ mod tests {
                 assert_eq!(crate::codes::of(&e), "40001", "{sql}: {e:#}");
                 assert_eq!(run_sql(&app, &node, &format!("SELECT count(*) FROM {table}")).await.unwrap(), "0", "{sql}: the rows before the replace stay gone");
             }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A PRIMARY KEY that an ALTER takes off stays where a FOREIGN KEY that rests on it was made while the rows were copied (40001), and
+    /// is refused then as it always is (2BP01). Sent again under its job, the DROP that went in is answered as done.
+    #[test]
+    fn a_key_dropped_while_a_foreign_key_is_made_stays() {
+        on_a_deep_stack(key_dropped_meanwhile_steps)
+    }
+
+    async fn key_dropped_meanwhile_steps() {
+        use crate::write::Stmt;
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE p (n BIGINT PRIMARY KEY)", "INSERT INTO p VALUES (1), (2)"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let (on, by) = (app.clone(), node.clone());
+            let run = move |s: Stmt| -> futures::future::BoxFuture<'static, anyhow::Result<serde_json::Value>> {
+                let (on, by) = (on.clone(), by.clone());
+                Box::pin(async move {
+                    if matches!(&s, Stmt::Ddl(ds) if matches!(&ds[..], [crate::ddl::Ddl::ReplaceTable { .. }])) {
+                        run_sql(&on, &by, "CREATE TABLE kid (p BIGINT REFERENCES p)").await?;
+                    }
+                    crate::write::on_node(&on, s, None, &by).await
+                })
+            };
+            let out = Box::pin(crate::replace::add_key(&run, &app, "p", (&[], "", Some("p_pkey")), &crate::replace::run_of("drop"), &mut |_: &str| {}, &node)).await;
+            let e = out.expect_err("a key rests on it now");
+            assert_eq!(crate::codes::of(&e), "40001", "{e:#}");
+            let drop_it = || crate::write::on_node(&app, crate::write::parse("ALTER TABLE p DROP CONSTRAINT p_pkey").unwrap(), Some("dropping".into()), &node);
+            assert_eq!(crate::codes::of(&drop_it().await.unwrap_err()), "2BP01");
+            run_sql(&app, &node, "DROP TABLE kid").await.unwrap();
+            assert_eq!(drop_it().await.unwrap()["dropped"], true);
+            assert_eq!(drop_it().await.unwrap()["duplicate"], true, "sent again");
+            run_sql(&app, &node, "INSERT INTO p VALUES (2)").await.unwrap();
+            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM p").await.unwrap(), "3", "a table with no key, whose rows stayed");
             marks.abort();
         }
         .await

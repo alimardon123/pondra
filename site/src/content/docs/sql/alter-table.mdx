@@ -155,6 +155,7 @@ Several of these can go in one statement, as in [Several actions](#several-actio
 | [Add a CHECK](#add-a-check) | Refuses a row that makes a condition false. |
 | [Add a foreign key](#add-a-foreign-key) | Refuses a row whose value another table lacks. |
 | [Add a key](#add-a-key) | Makes the table keyed, with `PRIMARY KEY`. |
+| [Drop or change a key](#drop-or-change-a-key) | Takes the `PRIMARY KEY` off, or puts another in its place. |
 | [Rename a constraint](#rename-a-constraint) | Gives a rule a new name. |
 | [Drop a constraint](#drop-a-constraint) | Removes a rule. |
 | [Change the clustering](#change-the-clustering) | Changes how new files are sorted. |
@@ -667,6 +668,37 @@ counting.
 +-----------------+-----------------+
 ```
 
+### Drop or change a key
+
+`DROP CONSTRAINT` with the key's name makes the table one without a key, which keeps every row it is given. The key's
+columns stay `NOT NULL`. With `ADD PRIMARY KEY` beside it, the table gets another key. Either way the rows are written
+again, once, as for a key that is added, and the same tables are refused.
+
+A key that a foreign key of another table points to is refused (`2BP01`). Drop the foreign key first, or put a `UNIQUE` on the
+same columns. So is a table with `SEQUENCE BY` or `MERGE` (`0A000`), whose rows mean something only by their key.
+
+**When to use it:** rows that need a second column to tell them apart.
+
+<Ways
+  sql={`-- A member may be in the table once for each plan now
+    ALTER TABLE members
+      DROP CONSTRAINT members_pkey,
+      ADD PRIMARY KEY (id, plan);`}
+  after={`SELECT column_name
+    FROM information_schema.key_column_usage
+    WHERE table_name = 'members'
+    ORDER BY ordinal_position`}
+/>
+
+```text
++-------------+
+| column_name |
++-------------+
+| id          |
+| plan        |
++-------------+
+```
+
 ### Rename a constraint
 
 `RENAME CONSTRAINT` gives a rule a new name. A key can be renamed this way too.
@@ -702,8 +734,8 @@ counting.
 
 ### Drop a constraint
 
-`DROP CONSTRAINT` removes a rule, and `IF EXISTS` does nothing when it isn't there. A key is not dropped this way
-(`0A000`): `CREATE TABLE u AS SELECT * FROM t` makes a table without one.
+`DROP CONSTRAINT` removes a rule, and `IF EXISTS` does nothing when it isn't there. A key goes this way too, with the rows
+[written again](#drop-or-change-a-key).
 
 **When to use it:** a rule that no longer applies to the data.
 
@@ -1086,7 +1118,7 @@ Over HTTP, an `ALTER TABLE` answers with the table's name and the formats it pub
 ### Columns and rules
 
 - A change that writes every row again is one commit. `ADD COLUMN` with a `DEFAULT`, a type change that doesn't widen,
-  and `ADD PRIMARY KEY` do it. A write to the table meanwhile refuses the `ALTER` (`40001`): run it again.
+  and a key that is added, dropped or changed do it. A write to the table meanwhile refuses the `ALTER` (`40001`): run it again.
 - `ADD COLUMN … NOT NULL` with no `DEFAULT` is refused (`23502`) while the table has rows, and so is `SET NOT NULL` while
   a row has `NULL`.
 - In a transaction, the new column and its values are the transaction's: a `ROLLBACK` undoes both, so a migration that
@@ -1098,7 +1130,6 @@ Over HTTP, an `ALTER TABLE` answers with the table's name and the formats it pub
 - No reader stops a column move. The answer's `readers` says what each reader did.
 - An `ALTER` that writes every row again checks each of them, so it refuses a row that breaks a `CHECK` said `NOT VALID`. One
   that ends leaves the `CHECK` proved.
-- A key can't be dropped in place (`0A000`). [CREATE TABLE](/pondra/sql/create-table/#from-another-table-or-query) makes a table without one.
 - A keyed table's `PARTITION BY` can't change at all, and its `SEQUENCE BY` changes only while the table has no rows.
 
 ### Names and constraints

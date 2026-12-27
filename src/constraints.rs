@@ -1429,7 +1429,7 @@ fn stored_of(table: &str, m: &TableMeta, names: &[String]) -> Result<Vec<String>
 }
 
 /// Is `n` what the key of `table` is called.
-fn is_key(table: &str, m: &TableMeta, n: &str) -> bool { !m.key.is_empty() && m.key_called(table) == n }
+pub(crate) fn is_key(table: &str, m: &TableMeta, n: &str) -> bool { !m.key.is_empty() && m.key_called(table) == n }
 
 /// Is `n` the name of one that is an index in Postgres, whose name is a relation's: the key's, an enforced UNIQUE's.
 pub(crate) fn index_named(table: &str, m: &TableMeta, n: &str) -> bool { is_key(table, m, n) || m.constraints.iter().any(|c| c.name == n && c.is_checked_unique()) }

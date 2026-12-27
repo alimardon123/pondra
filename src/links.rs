@@ -1049,7 +1049,7 @@ pub(crate) async fn in_no_key(lake: &Lake, name: &str, m: &TableMeta, what: &str
     Err(coded("0A000", format!("{name} can't be {what} while {} is enforced: ALTER TABLE {table} DROP CONSTRAINT {constraint}, and ADD it again after", crate::ddl::link_label(&constraint, &table))))
 }
 
-/// The enforced keys that name table `name` (its entry `m`) by what its UNIQUE constraint `unique` alone keeps, as a refusal names
+/// The enforced keys that name table `name` (its entry `m`) by what its UNIQUE or PRIMARY KEY `unique` alone keeps, as a refusal names
 /// them: it can't go while there are any.
 pub(crate) async fn rest_on(lake: &Lake, name: &str, m: &TableMeta, unique: &str) -> Result<Vec<String>> {
     if m.kept_for.is_none() {
@@ -1058,7 +1058,8 @@ pub(crate) async fn rest_on(lake: &Lake, name: &str, m: &TableMeta, unique: &str
     let kept = children(lake, name, &Arc::new(m.clone())).await?;
     let l = m.logical_ref();
     let same = |a: &[String], keys: &[String]| a.len() == keys.len() && a.iter().all(|c| keys.contains(c));
-    let others = |keys: &[String]| same(&l.key, keys) || l.constraints.iter().any(|c| c.name != unique && c.is_checked_unique() && same(&c.columns, keys));
+    let by_key = !crate::constraints::is_key(name, m, unique);
+    let others = |keys: &[String]| by_key && same(&l.key, keys) || l.constraints.iter().any(|c| c.name != unique && c.is_checked_unique() && same(&c.columns, keys));
     Ok(kept.iter().filter(|k| !others(k.link.keys.as_slice())).map(|k| crate::ddl::link_label(&k.link.rule.name, &k.child)).collect())
 }
 

@@ -680,7 +680,7 @@ pub enum Stmt {
     Truncate(Vec<String>, Emptied),                      // TRUNCATE a, b, … [RESTART IDENTITY] [CASCADE]: each one's every row, as its DELETE (`truncate_each`)
     AddColumn(String, String, String, bool, Option<crate::ddl::Place>), // table, column, SQL type, IF NOT EXISTS, FIRST | AFTER b
     SetOptions(String, Vec<(String, String)>, bool),     // table, ALTER TABLE … SET (publish = 'delta', cluster_by = 'user', ttl = 'ts:3600'); the bool: TBLPROPERTIES (a key that isn't Pondra's is another engine's, kept)
-    AddKey(String, Vec<String>, String),                  // table, ALTER TABLE … ADD [CONSTRAINT n] PRIMARY KEY (its columns), n (empty: none given): made again as a keyed table (`replace::add_key`)
+    AddKey(String, Vec<String>, String, Option<String>), // table, ALTER TABLE … ADD [CONSTRAINT n] PRIMARY KEY (its columns), n (empty: none given), and the constraint dropped with it (`DROP CONSTRAINT m, ADD …`; no column: the table's own key, dropped alone): made again so (`replace::add_key`)
     AddFilled(String, Box<crate::ddl::Filled>, Option<crate::seq::Identity>, bool), // table, ADD COLUMN with a value for the rows there: NOT NULL, a DEFAULT, or an identity; IF NOT EXISTS (`replace::add_filled`)
     Retype(String, Box<crate::ddl::Retyped>),            // table, ALTER COLUMN … TYPE [USING expr] whose rows are written again (`replace::retyped`); the entry alone is `Ddl`, `entry_alone`
     Ddl(Vec<crate::ddl::Ddl>),                            // schemas, views, drops: the leader's (`ddl.rs`)
@@ -795,7 +795,7 @@ impl Stmt {
         match self {
             Stmt::Insert(_, q) => Stmt::Insert(table, q),
             Stmt::InsertInto(_, c, q) => Stmt::InsertInto(table, c, q),
-            Stmt::AddKey(_, key, named) => Stmt::AddKey(table, key, named),
+            Stmt::AddKey(_, key, named, gone) => Stmt::AddKey(table, key, named, gone),
             Stmt::AddFilled(_, f, identity, i) => Stmt::AddFilled(table, f, identity, i),
             Stmt::Retype(_, r) => Stmt::Retype(table, r),
             Stmt::Update(_, set, w) => Stmt::Update(table, set, w),
@@ -1193,13 +1193,14 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             [ast::AlterTableOperation::SwapWith { table_name }] => Stmt::Ddl(vec![Ddl::Swap { name: object(&a.name), with: object(table_name) }]),
             // Snowflake's and Databricks' `ALTER TABLE t CLUSTER BY (a, b)`: `SET (cluster_by = 'a, b')`.
             [ast::AlterTableOperation::ClusterBy { exprs }] => Stmt::SetOptions(object(&a.name), vec![("cluster_by".into(), crate::text::list_of(&exprs.iter().flat_map(cluster_names).collect::<Vec<_>>()))], false),
-            // (an enforced PRIMARY KEY is how a table keeps its rows: the table is made again under it, `replace::add_key`)
-            [ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::PrimaryKey(p), .. }] if !crate::constraints::informational(&p.characteristics) => {
+            // (an enforced PRIMARY KEY is how a table keeps its rows: the table is made again under it, `replace::add_key`, without the
+            // constraint dropped beside it, `routines::alter_steps`)
+            [gone @ .., ast::AlterTableOperation::AddConstraint { constraint: ast::TableConstraint::PrimaryKey(p), .. }] if key_added(gone, p).is_some() => {
                 if let Err(e) = crate::rules::create::deferred(&p.characteristics) {
                     return Some(Stmt::of_error(&e, format!("{e:#}")));
                 }
                 match p.columns.iter().map(|i| match &i.column.expr { ast::Expr::Identifier(c) => Some(ident(c)), _ => None }).collect::<Option<Vec<_>>>() {
-                    Some(key) if !key.is_empty() => Stmt::AddKey(object(&a.name), key, p.name.as_ref().map(ident).unwrap_or_default()),
+                    Some(key) if !key.is_empty() => Stmt::AddKey(object(&a.name), key, p.name.as_ref().map(ident).unwrap_or_default(), key_added(gone, p).flatten()),
                     _ => Stmt::Invalid("ADD PRIMARY KEY: a key is on columns, named".into()),
                 }
             }
@@ -1323,6 +1324,41 @@ pub fn parse(sql: &str) -> Option<Stmt> {
             Stmt::Ddl(names.iter().map(|f| Ddl::DropRoutine { name: object(&f.name), if_exists, takes: takes(f) }).collect())
         }
         _ => return None,
+    })
+}
+
+/// Is an ALTER TABLE's action, with `beside` before it, the ADD of an enforced PRIMARY KEY `p` alone, or beside the DROP of the constraint
+/// it takes the place of? Then that one's name, if there is one. None: another statement (one said NOT ENFORCED is a fact, a constraint's
+/// own ADD). Asked too where an ALTER's actions are taken apart, which leaves these two together (`routines::alter_steps`).
+pub(crate) fn key_added(beside: &[ast::AlterTableOperation], p: &ast::PrimaryKeyConstraint) -> Option<Option<String>> {
+    if crate::constraints::informational(&p.characteristics) {
+        return None;
+    }
+    match beside {
+        [] => Some(None),
+        [ast::AlterTableOperation::DropConstraint { if_exists: false, name, .. }] => Some(Some(ident(name))),
+        _ => None,
+    }
+}
+
+/// A DROP CONSTRAINT of the table's PRIMARY KEY, by which its rows are kept, is the table made again without one (`replace::add_key`, no
+/// column); of any other, and of a table this node doesn't see once it has read what its leader has (`seen_here`), the DDL it is.
+/// One sent again under the `job` that took the key off is that ALTER still, answered as a duplicate.
+async fn key_dropped(app: &crate::app::App, stmt: Stmt, job: Option<&str>) -> Result<Stmt> {
+    let Stmt::Ddl(ds) = &stmt else { return Ok(stmt) };
+    let [crate::ddl::Ddl::Constraint { table, change: crate::constraints::Change::Drop { name, .. } }] = &ds[..] else { return Ok(stmt) };
+    let (other, local) = crate::ddl::resolve(&app.lake, table).await?;
+    if other.is_some() {
+        return Ok(stmt);
+    }
+    let mut entry = crate::links::entry(&app.lake, &local).await?;
+    if !entry.as_ref().is_some_and(|m| crate::constraints::taken(&local, m, name)) {
+        seen_here(app).await; // (a node behind the leader: its table may be newer than this node has read)
+        entry = crate::links::entry(&app.lake, &local).await?;
+    }
+    Ok(match entry {
+        Some(m) if crate::constraints::is_key(&local, &m, name) || job.is_some_and(|j| crate::replace::made_again(&m, j)) => Stmt::AddKey(table.clone(), vec![], String::new(), Some(name.clone())),
+        _ => stmt,
     })
 }
 
@@ -3828,7 +3864,7 @@ async fn rewritten_on_node(app: &crate::app::App, stmt: &Stmt, job: &str, by: &c
     let mut undo = Undo(None);
     let mut armed = |staged: &str| undo.0 = Some((app.clone(), staged.to_string(), job.to_string(), by.clone()));
     let out = match stmt {
-        Stmt::AddKey(table, key, named) => Box::pin(crate::replace::add_key(&run, app, table, (key, named), job, &mut armed, by)).await,
+        Stmt::AddKey(table, key, named, gone) => Box::pin(crate::replace::add_key(&run, app, table, (key, named, gone.as_deref()), job, &mut armed, by)).await,
         Stmt::AddFilled(table, f, identity, if_not_exists) => Box::pin(crate::replace::add_filled(&run, app, table, f, identity.as_ref(), *if_not_exists, job, &mut armed, by)).await,
         Stmt::Retype(table, r) => Box::pin(crate::replace::retyped(&run, app, table, r, job, &mut armed, by)).await,
         _ => unreachable!("an ALTER that makes its table again"),
@@ -4610,6 +4646,7 @@ async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>,
     identity(&app.lake, &stmt).await?; // (every SQL write's identity, before the DDL and transaction splits: autocommit and transactions both meet it)
     let stmt = constants_told(&app.lake, stmt, by).await?;
     let stmt = entry_alone(app, stmt, job.as_deref()).await?; // (an ALTER of a type the entry carries alone is a DDL, kept by a transaction as one)
+    let stmt = key_dropped(app, stmt, job.as_deref()).await?;
     // DDL in an open transaction runs at once, as a commit of its own (ADR-067 §7); the notice follows its success. A
     // CREATE TABLE … AS's steps run at once too (`at_once`), so they are not kept.
     // (a CREATE TABLE in a transaction, and the DROP TABLE of one it made: the transaction's own until COMMIT)
@@ -5632,6 +5669,7 @@ fn not_by_inbox(stmt: &Stmt) -> Result<()> {
         return Err(crate::codes::coded("0A000", "COPY INTO needs the lake's leader, which is alive but doesn't answer from here: load the files with INSERT INTO … SELECT … FROM '…' instead"));
     }
     let rewrites = match stmt {
+        Stmt::AddKey(_, key, ..) if key.is_empty() => Some("DROP CONSTRAINT of a PRIMARY KEY"),
         Stmt::AddKey(..) => Some("ADD PRIMARY KEY"),
         Stmt::AddFilled(..) => Some("ADD COLUMN with NOT NULL, a DEFAULT or an identity"),
         Stmt::Retype(..) => Some("ALTER COLUMN … TYPE, whose rows are written again,"),
@@ -6555,7 +6593,7 @@ mod section {
             }
             Some(Stmt::AddColumn(t, c, ty, quiet, at)) => format!("add column {t} {c} {ty} {quiet} {}", serde_json::to_string(at).unwrap_or_default()),
             Some(Stmt::SetOptions(t, o, _)) => format!("set options {t} {o:?}"),
-            Some(Stmt::AddKey(t, key, named)) => format!("add key {t} {key:?} {named}"),
+            Some(Stmt::AddKey(t, key, named, gone)) => format!("add key {t} {key:?} {named}{}", gone.map_or(String::new(), |g| format!(" in place of {g}"))),
             Some(Stmt::AddFilled(t, f, identity, quiet)) => format!("add filled {t} {} {identity:?} {quiet}", serde_json::to_string(f).unwrap_or_default()),
             Some(Stmt::Retype(t, r)) => format!("retype {t} {}", serde_json::to_string(r).unwrap_or_default()),
             Some(Stmt::Ddl(d)) => format!("ddl {}", serde_json::to_string(d).unwrap_or_default()),
