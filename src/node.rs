@@ -19775,6 +19775,72 @@ mod tests {
         .await
     }
 
+    /// An `UPDATE … FROM`, a `DELETE … USING` or a MERGE whose rows come with it (`change::Merge::brings`) goes by their keys, and leaves
+    /// and answers what the same change does whose rows are a table's, which SQL matches; alone and in a transaction.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_by_rows_it_brings_answers_as_a_join_with_a_table_does() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { crate::write::on_node(&app, crate::write::parse(&sql).unwrap(), None, &node).await }
+            };
+            run("CREATE TABLE src (k BIGINT, s TEXT, v TEXT, n INT)".into()).await.unwrap();
+            for t in ["a", "b"] {
+                run(format!("CREATE TABLE {t} (k BIGINT, s TEXT, v TEXT NOT NULL CHECK (v <> 'bad'), n INT DEFAULT 7, PRIMARY KEY (k, s))")).await.unwrap();
+                run(format!("INSERT INTO {t} SELECT i, chr(97 + (i % 3)::int), 'v' || i, i FROM range(1, 13) AS r(i)")).await.unwrap();
+            }
+            let held = |t: &'static str| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { format!("{:?}", app.query(&format!("SELECT k, s, v, n FROM {t} ORDER BY k, s"), Some("0"), &node.scope).await.unwrap()) }
+            };
+            let on = "@.k = x.k AND x.s = @.s";
+            let mut by_keys = vec![];
+            for (n, (rows, what)) in [
+                ("(1, 'b', 'one', 10), (2, 'c', 'two', 20), (99, 'a', 'none', 0)", format!("UPDATE @ SET v = x.v, n = @.n + x.n FROM # WHERE {on}")),
+                ("(3, 'a', 'w', 1), (4, 'b', 'w', 5), (5, 'c', 'w', NULL)", format!("UPDATE @ SET n = coalesce(x.n, @.n * 100) FROM # WHERE {on} AND @.n > 3")),
+                ("(3, 'a', 'w', 1), (4, 'b', 'w', 5), (NULL, 'c', 'w', 9)", format!("UPDATE @ SET v = upper(x.v || @.v) FROM # WHERE {on} AND x.n IS DISTINCT FROM 5")),
+                ("(6, 'a', 'w', 1), (4, 'b', 'bad', 5)", format!("UPDATE @ SET v = x.v FROM # WHERE {on}")), // (a CHECK refuses it whole)
+                ("(6, 'a', 'w', 1), (6, 'a', 'z', 2)", format!("UPDATE @ SET v = x.v FROM # WHERE {on}")), // (two rows for one: 21000)
+                ("(6, 'a', 'w', 1)", format!("UPDATE @ SET v = x.nope FROM # WHERE {on}")),
+                ("(6, 'a', 'w', 1), (7, 'b', 'w', 2)", "UPDATE @ SET v = x.v FROM # WHERE @.k = x.k".into()), // (not on the whole key: SQL matches it)
+                ("(7, 'b', 'w', 1), (8, 'c', 'w', 2), (98, 'a', 'w', 3)", format!("DELETE FROM @ USING # WHERE {on}")),
+                ("(9, 'a', 'w', 100), (10, 'b', 'w', 1)", format!("DELETE FROM @ USING # WHERE {on} AND @.n < x.n")),
+                ("(1, 'b', 'm', 1), (11, 'c', 'm', 2)", format!("MERGE INTO @ USING # ON {on} WHEN MATCHED THEN UPDATE SET v = x.v || @.n")),
+                ("(1, 'b', 'm', 1), (11, 'c', 'm', 2)", format!("MERGE INTO @ USING # ON {on} WHEN MATCHED AND @.k > 1 THEN DELETE")),
+                ("(1, 'b', 'm', 1), (50, 'c', 'm', 2)", format!("MERGE INTO @ USING # ON {on} WHEN MATCHED THEN UPDATE SET n = 0 WHEN NOT MATCHED THEN INSERT VALUES (x.k, x.s, x.v, x.n)")),
+            ].into_iter().enumerate() {
+                run("DELETE FROM src".into()).await.unwrap();
+                run(format!("INSERT INTO src VALUES {rows}")).await.unwrap();
+                for whole in [false, true] {
+                    let mut told = vec![];
+                    for (t, source) in [("a", format!("(VALUES {rows}) AS x (k, s, v, n)")), ("b", "src AS x".to_string())] {
+                        let sql = what.replace('@', t).replace('#', &source);
+                        if !whole && t == "a" && crate::write::changes(&app.lake, &crate::write::parse(&sql).unwrap(), &node.scope).await.unwrap().is_none() {
+                            by_keys.push(n);
+                        }
+                        let done = match whole {
+                            false => run(sql).await.map(|v| v["rows"].to_string()),
+                            true => {
+                                in_session(&app, t, "BEGIN").await.unwrap();
+                                let done = in_session(&app, t, &sql).await.map(|()| String::new());
+                                in_session(&app, t, "COMMIT").await.unwrap();
+                                done
+                            }
+                        };
+                        told.push(done.map_err(|e| crate::codes::of(&e)));
+                    }
+                    assert_eq!(told[0], told[1], "statement {n}, in a transaction: {whole}");
+                    assert_eq!(held("a").await, held("b").await, "statement {n}, in a transaction: {whole}");
+                }
+            }
+            assert_eq!(by_keys, [0, 1, 2, 3, 4, 5, 7, 8, 9, 10], "which go by their rows' keys");
+            marks.abort();
+        }
+        .await
+    }
+
     /// A transaction's change left out keeps the old rows, and its findings commit with it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transactions_change_left_out_keeps_its_old_row() {

@@ -1,0 +1,170 @@
+# The writes that bring their rows go by their keys, and answer as Postgres 16 does (ADR-190).
+
+# An UPDATE … FROM, a DELETE … USING or a MERGE whose rows come with it (ADR-190), by keys of one and two columns.
+statement ok
+CREATE TABLE cb (id INT PRIMARY KEY, q INT, s TEXT, at TIMESTAMP DEFAULT '2026-01-01')
+
+statement ok
+INSERT INTO cb SELECT i, i * 10, 'r' || i FROM generate_series(1, 8) AS g(i)
+
+statement ok
+UPDATE cb SET q = v.q FROM (VALUES (1, 11), (3, 33), (99, 0)) AS v (id, q) WHERE cb.id = v.id
+
+query TTT rowsort
+UPDATE cb AS t SET q = v.q + t.q, s = v.s FROM (VALUES (1, 1, 'a'), (2, 2, 'b')) AS v (id, q, s) WHERE v.id = t.id RETURNING t.id, t.q, t.s
+----
+1 12 a
+2 22 b
+
+statement ok
+UPDATE cb SET s = v.s FROM unnest(ARRAY[4, 5, 6], ARRAY['four', 'five', NULL]) AS v (id, s) WHERE cb.id = v.id
+
+statement ok
+UPDATE cb SET q = v.q FROM json_to_recordset('[{"id": 7, "q": 70}, {"id": 8}]') AS v (id INT, q INT) WHERE cb.id = v.id
+
+statement ok
+UPDATE cb SET q = c.n * 5 FROM (SELECT g AS n FROM generate_series(1, 2) AS g) AS c WHERE cb.id = c.n
+
+query TTTT
+SELECT * FROM cb ORDER BY id
+----
+1 5 a 2026-01-01 00:00:00
+2 10 b 2026-01-01 00:00:00
+3 33 r3 2026-01-01 00:00:00
+4 40 four 2026-01-01 00:00:00
+5 50 five 2026-01-01 00:00:00
+6 60 NULL 2026-01-01 00:00:00
+7 70 r7 2026-01-01 00:00:00
+8 NULL r8 2026-01-01 00:00:00
+
+# What else the WHERE asks, of either row.
+statement ok
+UPDATE cb SET q = 0 FROM (VALUES (1, 100), (2, 1)) AS v (id, least) WHERE cb.id = v.id AND cb.q > v.least
+
+statement ok
+UPDATE cb SET at = v.at FROM (VALUES (3, TIMESTAMP '2026-05-05 05:05:05'), (4, NULL)) AS v (id, at) WHERE cb.id = v.id AND v.at IS NOT NULL
+
+statement ok
+UPDATE cb SET q = DEFAULT, s = upper(cb.s || v.s) FROM (VALUES (5, 'x'), (6, 'y')) AS v (id, s) WHERE cb.id = v.id
+
+query TTTT
+SELECT * FROM cb ORDER BY id
+----
+1 5 a 2026-01-01 00:00:00
+2 0 b 2026-01-01 00:00:00
+3 33 r3 2026-05-05 05:05:05
+4 40 four 2026-01-01 00:00:00
+5 NULL FIVEX 2026-01-01 00:00:00
+6 NULL NULL 2026-01-01 00:00:00
+7 70 r7 2026-01-01 00:00:00
+8 NULL r8 2026-01-01 00:00:00
+
+statement ok
+DELETE FROM cb USING (VALUES (1), (2), (77)) AS v (id) WHERE cb.id = v.id
+
+query TT
+DELETE FROM cb AS t USING unnest(ARRAY[3, 4]) AS v (id) WHERE t.id = v.id AND t.q IS DISTINCT FROM 33 RETURNING t.id, t.s
+----
+4 four
+
+query TT
+SELECT id, q FROM cb ORDER BY id
+----
+3 33
+5 NULL
+6 NULL
+7 70
+8 NULL
+
+statement ok
+MERGE INTO cb USING (VALUES (5, 'm'), (90, 'n')) AS v (id, s) ON cb.id = v.id WHEN MATCHED THEN UPDATE SET s = v.s
+
+statement ok
+MERGE INTO cb USING (VALUES (6)) AS v (id) ON cb.id = v.id WHEN MATCHED THEN DELETE
+
+query TT
+SELECT id, s FROM cb ORDER BY id
+----
+3 r3
+5 m
+7 r7
+8 r8
+
+# A key of two columns, in either order, and one that is no row's.
+statement ok
+CREATE TABLE cb2 (shop TEXT, item INT, n INT NOT NULL CHECK (n >= 0), PRIMARY KEY (shop, item))
+
+statement ok
+INSERT INTO cb2 VALUES ('a', 1, 1), ('a', 2, 2), ('b', 1, 3), ('b', 2, 4)
+
+statement ok
+UPDATE cb2 SET n = cb2.n + v.n FROM (VALUES (1, 'a', 10), (2, 'b', 20), (3, 'b', 30), (NULL, 'a', 40)) AS v (item, shop, n) WHERE cb2.shop = v.shop AND cb2.item = v.item
+
+statement ok
+UPDATE cb2 SET n = v.n FROM (VALUES ('a', 5), ('b', 6)) AS v (shop, n) WHERE cb2.shop = v.shop AND cb2.item = 2
+
+query TTT
+SELECT * FROM cb2 ORDER BY shop, item
+----
+a 1 11
+a 2 5
+b 1 3
+b 2 6
+
+statement error 23514
+UPDATE cb2 SET n = v.n FROM (VALUES ('a', 1, 7), ('b', 1, -7)) AS v (shop, item, n) WHERE cb2.shop = v.shop AND cb2.item = v.item
+
+statement error 42703
+UPDATE cb2 SET n = v.nope FROM (VALUES ('a', 1)) AS v (shop, item) WHERE cb2.shop = v.shop AND cb2.item = v.item
+
+statement error 42702
+UPDATE cb2 SET n = n + 1 FROM (VALUES ('a', 1, 7)) AS v (shop, item, n) WHERE cb2.shop = v.shop AND cb2.item = v.item
+
+statement error 23502
+UPDATE cb2 SET n = v.n FROM (VALUES ('a', 1, NULL::INT)) AS v (shop, item, n) WHERE cb2.shop = v.shop AND cb2.item = v.item
+
+query TTT
+SELECT * FROM cb2 ORDER BY shop, item
+----
+a 1 11
+a 2 5
+b 1 3
+b 2 6
+
+# In a transaction: its own rows, and a savepoint.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO cb2 VALUES ('c', 1, 9)
+
+statement ok
+UPDATE cb2 SET n = v.n FROM (VALUES ('c', 1, 90), ('a', 1, 91)) AS v (shop, item, n) WHERE cb2.shop = v.shop AND cb2.item = v.item
+
+statement ok
+SAVEPOINT s
+
+statement ok
+DELETE FROM cb2 USING (VALUES ('c', 1), ('b', 1)) AS v (shop, item) WHERE cb2.shop = v.shop AND cb2.item = v.item
+
+query TTT
+SELECT * FROM cb2 ORDER BY shop, item
+----
+a 1 91
+a 2 5
+b 2 6
+
+statement ok
+ROLLBACK TO s
+
+statement ok
+COMMIT
+
+query TTT
+SELECT * FROM cb2 ORDER BY shop, item
+----
+a 1 91
+a 2 5
+b 1 3
+b 2 6
+c 1 90
