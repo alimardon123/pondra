@@ -16,6 +16,7 @@ use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{lit, ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_expr::create_physical_expr;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use crate::text::{items, listed, unquoted};
@@ -159,19 +160,37 @@ fn width_at(w: u32, p: u8, s: i8) -> Result<Expr> {
     Ok(Expr::Literal(ScalarValue::Decimal128(Some(w as i128), p, s), None))
 }
 
-/// A file's part: its fields' values as text, several joined by `/` with `%` and `/` escaped.
-fn part(values: &[&str]) -> String {
-    match values {
-        [one] => one.to_string(),
-        _ => values.iter().map(|v| v.replace('%', "%25").replace('/', "%2F")).collect::<Vec<_>>().join("/"),
+/// What a part says for a NULL.
+const NULL: &str = "null";
+
+/// A value's text as its part has it: the text itself, but one that reads as a NULL's (`null`, whatever backslashes stand
+/// before it) has a backslash more.
+fn named(v: Option<&str>) -> Cow<'_, str> {
+    match v {
+        None => NULL.into(),
+        Some(v) if v.trim_start_matches('\\') == NULL => format!("\\{v}").into(),
+        Some(v) => v.into(),
     }
 }
 
-/// A part's values, one a field of a spec of `n`: `part` read back.
-pub fn values(part: &str, n: usize) -> Vec<String> {
+/// A file's part: its fields' values as text (`named`), several joined by `/` with `%` and `/` escaped.
+fn part(values: &[Option<&str>]) -> String {
+    match values {
+        [one] => named(*one).into_owned(),
+        _ => values.iter().map(|v| named(*v).replace('%', "%25").replace('/', "%2F")).collect::<Vec<_>>().join("/"),
+    }
+}
+
+/// A part's values, one a field of a spec of `n`, None for a NULL: `part` read back. (A file written before a text of `null` had
+/// a name of its own, 0.91, may hold both under a NULL's.)
+pub fn values(part: &str, n: usize) -> Vec<Option<String>> {
+    let read = |v: &str| match v.strip_prefix('\\') {
+        Some(rest) if rest.trim_start_matches('\\') == NULL => Some(rest.to_string()),
+        _ => (v != NULL).then(|| v.to_string()),
+    };
     match n {
-        1 => vec![part.to_string()],
-        _ => part.split('/').map(|v| v.replace("%2F", "/").replace("%25", "%")).collect(),
+        1 => vec![read(part)],
+        _ => part.split('/').map(|v| read(&v.replace("%2F", "/").replace("%25", "%"))).collect(),
     }
 }
 
@@ -209,7 +228,7 @@ fn group(spec: &Spec, all: &RecordBatch, values: &[ArrayRef]) -> Result<Vec<(Str
     }).collect::<Result<Vec<_>>>()?;
     let mut groups: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     for row in 0..all.num_rows() {
-        let each: Vec<&str> = texts.iter().map(|t| { let t = t.as_string::<i32>(); if t.is_null(row) { "null" } else { t.value(row) } }).collect();
+        let each: Vec<Option<&str>> = texts.iter().map(|t| { let t = t.as_string::<i32>(); t.is_valid(row).then(|| t.value(row)) }).collect();
         groups.entry(part(&each)).or_default().push(row as u32);
     }
     groups.into_iter().map(|(p, rows)| Ok((p, vec![take_record_batch(all, &UInt32Array::from(rows))?]))).collect()
@@ -234,7 +253,7 @@ pub fn wanted(spec: &str, filters: &[Expr], name: impl Fn(&str) -> Option<String
     (!need.is_empty()).then(move || -> Box<dyn Fn(&str) -> bool + Send + Sync> {
         Box::new(move |part: &str| {
             let values = values(part, n);
-            need.iter().all(|(i, set)| values.get(*i).is_none_or(|v| set.contains(v)))
+            need.iter().all(|(i, set)| values.get(*i).is_none_or(|v| v.as_ref().is_some_and(|v| set.contains(v))))
         })
     })
 }
@@ -373,6 +392,15 @@ mod tests {
         assert_eq!(parts("truncate(10, id), truncate(1, s)"), [("-10/a".into(), 1), ("0/a".into(), 1), ("10/a".into(), 1), ("null/x".into(), 1)]);
         assert_eq!(parts("s"), [("a%c".into(), 1), ("a/b".into(), 1), ("ab".into(), 1), ("x".into(), 1)]);
         assert_eq!(parts("s, id")[..2], [("a%25c/-1".into(), 1), ("a%2Fb/1".into(), 1)]);
+        // (a text of `null` is no NULL's part, nor is one that a backslash was put before)
+        let words = [Some("null"), None, Some("\\null"), Some("\\nul"), Some("Null"), Some("")];
+        let b = RecordBatch::try_new(Arc::new(Schema::new(vec![F::new("s", DataType::Utf8, true), F::new("n", DataType::Int64, true)])), vec![Arc::new(StringArray::from(words.to_vec())), Arc::new(Int64Array::from(vec![None; 6]))]).unwrap();
+        for (spec, n) in [("s", 1), ("s, n", 2)] {
+            let read = |p: &str| values(p, n)[0].clone();
+            let got = split(spec, vec![b.clone()]).unwrap().into_iter().map(|(p, r)| (read(&p), r[0].column(0).as_string::<i32>().iter().map(|v| v.map(String::from)).collect::<Vec<_>>())).collect::<Vec<_>>();
+            assert_eq!(got.len(), 6, "{got:?}");
+            assert!(got.iter().all(|(value, rows)| rows == std::slice::from_ref(value)), "{got:?}");
+        }
         let p = parts("bucket(4, id)");
         assert_eq!(p.iter().map(|(_, n)| n).sum::<usize>(), 4);
         assert!(p.iter().all(|(b, _)| b == "null" || b.parse::<i32>().is_ok_and(|b| (0..4).contains(&b))));

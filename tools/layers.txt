@@ -165,6 +165,7 @@ date_bins engine
 days engine
 duck_aggs engine
 duck_lists engine
+series engine
 duck_list_aggs engine
 duck_misc engine
 duck_types engine
@@ -199,6 +200,9 @@ ext_names engine
 file_shape engine
 file_numbers engine
 file_refusals engine
+file_types engine
+csv_guess engine
+json_guess engine
 json_lines engine
 extension engine
 ext_requires engine
@@ -421,6 +425,7 @@ types engine
 undrop engine
 unnest_deep engine
 unnest_rows engine
+unpacked engine
 untyped engine
 quoted_numbers engine
 outer_totals engine

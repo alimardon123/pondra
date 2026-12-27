@@ -67,9 +67,12 @@ pub mod extension;
 pub mod built_in_already; // (Postgres's built-in extensions and OWNER TO notices: set.rs asks it, as it asks `extension`)
 pub mod ext_names;
 mod file_shape;
+mod file_types;
 mod file_numbers;
 mod file_refusals;
+mod json_guess;
 mod json_lines;
+mod unpacked;
 use pondra_base::ext_spec;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (its entries are the lake's extensions')
 mod table_formats;
@@ -134,6 +137,7 @@ mod duck_aggs;
 mod duck_names;
 mod duck_scalars;
 mod duck_lists;
+mod series; // (a series' moments, counted in microseconds)
 mod duck_list_aggs;
 mod duck_misc;
 mod dialect_stmts;
@@ -245,6 +249,7 @@ mod any_groups; // (the groups a LIMIT with no ORDER BY gives, picked before the
 mod first_rows; // (each group's first row held before the sort of a `row_number() … = 1`)
 mod nans;
 mod true_orders;
+mod csv_guess;
 mod cut_first; // (a LIMIT's and an OFFSET's rows are cut before another order sorts them: where `true_orders` has the sorts placed)
 mod merge_joins; // (a sort-merge join's condition reads the columns it names: a query run again when memory ran out has them)
 mod struct_nulls;

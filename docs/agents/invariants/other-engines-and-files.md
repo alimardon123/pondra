@@ -203,3 +203,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    which file, line and value it was, so a new refusal needs no words here; an answer lost is the statement's error. What a load does beside its rows, says by
    its job, or asks of the rows of one load, belongs in `plain`'s list. A leader
    from before never gets one (`/cluster/files/together`): it would keep the rows and lose the marks. `small_files_are_loaded_in_one_commit_as_one_by_one`.
+666. **A column of several files has one type that every value of theirs fits** (ADR-188, `file_types.rs`): a guess (CSV, JSON) gives way,
+   to a DOUBLE or at last to text (`guessed`); a type that a file says (Parquet, Arrow) is only made one that changes no value
+   (`stored`; beside a DOUBLE a number is the nearest DOUBLE, as in a UNION ALL), or the files are refused by name (`Columns::apart`), unless the caller declared the columns. Never add a pair to
+   `kept` that rounds, cuts or moves a value. A column whose type isn't every file's own (`Columns::differ`) has no statistics from
+   the files. And the types are guessed as Arrow's inference would (`csv_guess.rs`, `json_guess.rs`): a new spelling there comes
+   with its comparison, `a_columns_type_is_the_one_arrow_infers` and
+   `a_files_columns_are_those_arrow_infers`. What is looked at is `file_shape::look`'s alone: the first 1,000 records, and past them
+   whole lines at places all over the file, which may only add to what a column can be. Never refuse a file for what a place shows:
+   its first line may be cut, and what is wrong there is the scan's to say. `a_column_s_type_is_guessed_from_all_over_a_file`.
