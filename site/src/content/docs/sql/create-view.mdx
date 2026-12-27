@@ -7,6 +7,8 @@ setup: |
   DROP VIEW IF EXISTS tea_now;
   DROP VIEW IF EXISTS item_sales;
   DROP VIEW IF EXISTS scratch;
+  DROP VIEW IF EXISTS paid_orders;
+  DROP VIEW IF EXISTS reordered;
   CREATE OR REPLACE TABLE orders (
     id BIGINT, item VARCHAR, qty INT, amount DECIMAL(8,2)
   );
@@ -90,16 +92,17 @@ Only the name and `AS SELECT` are needed. Everything else is optional.
 | [Column names](#name-the-columns) | Names the view's columns, in the order given. |
 | [TEMP or TEMPORARY](#a-temporary-view) | A view that only this connection can read, and that ends with it. |
 | [AS MEASURE](#a-measure) | A named measure in the select list, worked out at each group's grain. |
-| [Labels](/pondra/guides/measures/#say-what-it-means) | `WITH (label = '…')` after a column says what it means. |
-| [Key facts](/pondra/guides/measures/#key-facts-on-views) | `ALTER VIEW … ADD PRIMARY KEY`, `UNIQUE` or `FOREIGN KEY`: facts about the rows, never checked. |
-| [Rename](/pondra/sql/statements/#views) | `ALTER VIEW … RENAME TO`: the view keeps its query under the new name. |
+| [Labels](/pondra/sql/measures/#say-what-it-means) | `WITH (label = '…')` after a column says what it means. |
+| [Key facts](/pondra/sql/measures/#key-facts-on-views) | `CREATE VIEW v (PRIMARY KEY (…) NOT ENFORCED) AS …`, or `ALTER VIEW … ADD PRIMARY KEY`, `UNIQUE` or `FOREIGN KEY` later, and `DROP CONSTRAINT` removes one: facts about the rows, never checked. |
+| [Rename](#rename-the-view) | `ALTER VIEW … RENAME TO`: the view keeps its query under the new name. |
+| [Move a column](#move-a-column) | `ALTER VIEW … ALTER COLUMN … FIRST` or `AFTER`: puts a column in another place in the view. |
 | [DROP VIEW](#drop-the-view) | Removes the view. Its query goes with it, and no rows are lost, since it holds none. |
 
 ## Make it
 
 ### A query
 
-Any `SELECT` can be named. Readers then use the view's name where they would put the query.
+Any `SELECT` can be named. Readers then use the view's name where they would put the query. The query is kept as you wrote it, with its comments and line breaks, and `SHOW CREATE VIEW` gives it back that way.
 
 **When to use it:** a query is written in many places, and you want one place to change it.
 
@@ -119,7 +122,10 @@ Any `SELECT` can be named. Readers then use the view's name where they would put
       "tea_orders",
       "SELECT id, item, amount FROM orders WHERE item = 'tea'"
     );`}
-  after={`SELECT id, item, amount FROM tea_orders ORDER BY id`}
+  then={`-- Read the view
+    SELECT id, item, amount
+    FROM tea_orders
+    ORDER BY id`}
 />
 
 ```text
@@ -158,7 +164,10 @@ answer. The Python and JavaScript methods replace an existing view by default.
       "SELECT id, item, amount FROM orders "
         + "WHERE item = 'tea' AND qty > 1"
     );`}
-  after={`SELECT id, item, amount FROM tea_orders ORDER BY id`}
+  then={`-- Read the view
+    SELECT id, item, amount
+    FROM tea_orders
+    ORDER BY id`}
 />
 
 ```text
@@ -182,7 +191,10 @@ first view as it is.
       SELECT id, item, amount
       FROM orders
       WHERE item = 'tea';`}
-  after={`SELECT id, item, amount FROM tea_orders ORDER BY id`}
+  then={`-- Read the view
+    SELECT id, item, amount
+    FROM tea_orders
+    ORDER BY id`}
 />
 
 ```text
@@ -197,7 +209,7 @@ first view as it is.
 ### Name the columns
 
 A list of names after the view's name gives its columns their own names, in the order given. The query's own
-names are not used for them.
+names are not used for them. Then the view's comments are not kept, and the answer's notice says so.
 
 **When to use it:** a report reads columns by names that its readers understand, not the table's.
 
@@ -206,7 +218,10 @@ names are not used for them.
     CREATE VIEW named_orders (order_id, product, paid) AS
       SELECT id, item, amount
       FROM orders;`}
-  after={`SELECT order_id, product, paid FROM named_orders ORDER BY order_id`}
+  then={`-- Read the view
+    SELECT order_id, product, paid
+    FROM named_orders
+    ORDER BY order_id`}
 />
 
 ```text
@@ -337,6 +352,68 @@ ORDER BY item;
 The [measures guide](/pondra/guides/measures/) has the full set: several measures in one view, measures over a
 join, and how a measure reads at each grain.
 
+## Change it
+
+### Rename the view
+
+`ALTER VIEW … RENAME TO` gives a view a new name. Its query is kept as it was.
+
+**When to use it:** a view's name no longer says what it shows.
+
+```sql
+-- A view of what was sold, with its name to change
+CREATE OR REPLACE VIEW scratch AS
+  SELECT id, item
+  FROM orders;
+
+-- Give the view its new name, and read it under that name
+ALTER VIEW scratch RENAME TO paid_orders;
+
+-- Read the view under its new name
+SELECT id, item FROM paid_orders ORDER BY id;
+```
+
+```text
++----+------+
+| id | item |
++----+------+
+| 1  | tea  |
+| 2  | cake |
+| 3  | tea  |
+| 4  | pie  |
++----+------+
+```
+
+### Move a column
+
+`ALTER VIEW … ALTER COLUMN … FIRST` puts a column first, and `AFTER` puts it after another column. The view's query is written again with its columns in the new order.
+
+**When to use it:** a report reads its columns in a new order, and the view should match.
+
+```sql
+-- A view of each sale's id and item
+CREATE OR REPLACE VIEW reordered AS
+  SELECT id, item
+  FROM orders;
+
+-- Put item first
+ALTER VIEW reordered ALTER COLUMN item FIRST;
+
+-- The view's columns, in their new order
+SELECT * FROM reordered ORDER BY id;
+```
+
+```text
++------+----+
+| item | id |
++------+----+
+| tea  | 1  |
+| cake | 2  |
+| tea  | 3  |
+| pie  | 4  |
++------+----+
+```
+
 ## Drop
 
 ### Drop the view
@@ -402,15 +479,18 @@ The view is made, and the answer names it:
 
 - A view keeps no rows. Each read runs its query over the tables as they are, so a row written now is in the
   next read. To keep the rows, use a [materialized view](/pondra/sql/create-materialized-view/).
+- A view can read other views, and a big one is read by every node of a cluster, as any query is.
 - `ALTER VIEW … AS SELECT` is refused. Change a view's query with `CREATE OR REPLACE VIEW`.
+- `current_user` in a view, a function or a procedure is whoever reads or calls it, not who made it.
 - A name a table has is refused: a view can't take a table's name, and a table can't take a view's.
+- `ALTER VIEW … ALTER COLUMN` is refused for a view whose `*` lists the columns of the table it reads. Write its columns out with `CREATE OR REPLACE VIEW` instead.
 - A temporary view ends with its connection, and no other session sees it. Make it again on the next one.
 - Key facts, such as `ALTER VIEW … ADD PRIMARY KEY`, describe the rows for readers and tools. They are never
-  checked, so a row that breaks one is not refused. See [measures and key facts](/pondra/guides/measures/#key-facts-on-views).
+  checked, so a row that breaks one is not refused. See [measures and key facts](/pondra/sql/measures/#key-facts-on-views).
 
 ## Related
 
 - [CREATE MATERIALIZED VIEW](/pondra/sql/create-materialized-view/): the same query, with its rows kept up to date.
-- [Views kept current](/pondra/guides/views/): how each kind of view is kept, and when it moves.
-- [Measures](/pondra/guides/measures/): measures in a view, by name and at any grain.
-- [Statements](/pondra/sql/statements/#views): every view statement, with its errors.
+- [Keep a view current](/pondra/guides/views/): a view that keeps its rows.
+- [Define a measure once](/pondra/guides/measures/): measures in a view, by name and at any grain.
+- [EXPLAIN](/pondra/sql/explain/): how a materialized view would be kept, before it is made.
