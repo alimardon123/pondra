@@ -641,7 +641,7 @@ pub fn tabled(name: &str) -> bool { !put_aside() && current().is_some_and(|s| ha
 pub fn own(stmt: &Stmt) -> bool {
     let Some(n) = here() else { return false };
     let s = n.name.clone();
-    match stmt {
+    let own = match stmt {
         Stmt::Create(c) => c.temporary,
         Stmt::TempView(..) | Stmt::TempSecret(..) | Stmt::TempRoutine(..) => true,
         Stmt::Ddl(d) => !d.is_empty() && d.iter().all(|d| match d {
@@ -659,7 +659,8 @@ pub fn own(stmt: &Stmt) -> bool {
         Stmt::Insert(t, _) | Stmt::InsertInto(t, ..) | Stmt::Update(t, ..) | Stmt::Delete(t, _) => has(&s, t, true),
         Stmt::Merge(m) => has(&s, &m.target, true),
         _ => false,
-    } || alter::own(&s, stmt)
+    };
+    own || alter::own(&s, stmt)
 }
 
 /// Is `name` one of the current session's own: a temporary table or view, or a table that its request sent?
@@ -1106,7 +1107,7 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
         return Ok(j!({"table": name, "temporary": true, "unchanged": true}));
     }
     let spec: Value = serde_json::from_str(&crate::write::create_spec(c, &app.lake, files, scope).await?)?;
-    ensure!(has(s, &name, true) || !peek(s, |x| x.names().any(|n| n == name)).unwrap_or(false), crate::codes::coded("42P07", format!("relation \"{name}\" already exists")));
+    ensure!(has(s, &name, true) || !peek(s, |x| Some(x.names().any(|n| n == name))).unwrap_or(false), crate::codes::coded("42P07", format!("relation \"{name}\" already exists")));
     let (meta, rules, counters) = defined(app, s, &name, &spec, true).await?;
     let on_commit = c.on_commit.filter(|o| *o != ast::OnCommit::PreserveRows); // (PRESERVE ROWS is what a table without one does)
     // (its rows before it is there: in `CREATE TEMP TABLE t AS SELECT … FROM t` t is the lake's, and with OR REPLACE the one it replaces)

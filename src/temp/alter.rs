@@ -26,7 +26,7 @@ pub(super) fn own(s: &str, stmt: &Stmt) -> bool {
 /// The table of session `s`'s that has the index `name`: one made by CREATE INDEX, or a UNIQUE's.
 fn of_index(s: &str, name: &str) -> Option<String> {
     let of = |t: &Table| t.indexes.iter().any(|(n, _)| n == bare(name)) || t.meta.constraints.iter().any(|c| c.name == bare(name));
-    peek(s, |x| x.tables.iter().find(|(_, t)| of(t)).map(|(n, _)| n.clone())).flatten()
+    peek(s, |x| x.tables.iter().find(|(_, t)| of(t)).map(|(n, _)| n.clone()))
 }
 
 /// The indexes of the current session's own tables, each as the lake keeps one: `pg_temp`'s names, and its table's entry.
@@ -37,7 +37,7 @@ pub(crate) fn indexes() -> Vec<(String, Index, Arc<TableMeta>)> {
 /// Carries `stmt` out (`own` says it is one). One of several columns (`DROP COLUMN a, b`) changes them all or none.
 pub(super) async fn run(app: &App, s: &str, stmt: &Stmt, scope: &crate::rights::Scope) -> Result<Value> {
     let Stmt::Ddl(d) = stmt else { return altered(app, s, &stmt.table(), stmt, scope).await };
-    let was = d.first().and_then(|d| match d { Ddl::AlterColumn { table, .. } => peek(s, |x| x.tables.get(table).cloned()).flatten().map(|t| (table.clone(), t)), _ => None });
+    let was = d.first().and_then(|d| match d { Ddl::AlterColumn { table, .. } => peek(s, |x| x.tables.get(table).cloned()).map(|t| (table.clone(), t)), _ => None });
     let mut out = Value::Null;
     for d in d {
         match one(app, s, d, scope).await {
@@ -58,7 +58,7 @@ async fn one(app: &App, s: &str, d: &Ddl, scope: &crate::rights::Scope) -> Resul
         Ddl::AlterColumn { table, .. } | Ddl::Constraint { table, .. } => altered(app, s, table, &Stmt::Ddl(vec![d.clone()]), scope).await,
         Ddl::RenameTable { name, to, .. } => with(s, true, |x| renamed(x, name, crate::text::split(to).1)),
         Ddl::Index(Indexed::Create { name, keys, using, include, predicate, with: options, if_not_exists, table }) => {
-            let (meta, held) = peek(s, |x| Some((x.tables.get(table)?.meta.clone(), x.names().map(|n| crate::text::join(TEMP, n)).collect()))).flatten().context(NO_SESSION)?;
+            let (meta, held) = peek(s, |x| Some((x.tables.get(table)?.meta.clone(), x.names().map(|n| crate::text::join(TEMP, n)).collect()))).context(NO_SESSION)?;
             let name = name.as_ref().map(|n| bare(n).to_string());
             let c = Indexed::Create { name, table: crate::text::join(TEMP, table), keys: keys.clone(), using: using.clone(), include: include.clone(), predicate: predicate.clone(), with: options.clone(), if_not_exists: *if_not_exists };
             // (kept so that its name is taken and a DROP INDEX finds it: a table in memory is read whole either way)
@@ -83,7 +83,7 @@ async fn one(app: &App, s: &str, d: &Ddl, scope: &crate::rights::Scope) -> Resul
         }
         Ddl::Index(Indexed::Rename { name, to, .. }) => {
             let (table, to) = (of_index(s, name).with_context(|| format!("relation \"{name}\" does not exist"))?, crate::text::split(to).1.to_string());
-            ensure!(!peek(s, |x| x.names().any(|n| n == to)).unwrap_or(false), exists(&to));
+            ensure!(!peek(s, |x| Some(x.names().any(|n| n == to))).unwrap_or(false), exists(&to));
             changed_in(s, &table, |t| {
                 t.indexes.iter_mut().filter(|(n, _)| n == bare(name)).for_each(|(n, _)| *n = to.clone());
                 Arc::make_mut(&mut t.meta).constraints.iter_mut().filter(|c| c.name == bare(name)).for_each(|c| c.name = to.clone());
@@ -130,7 +130,7 @@ fn renamed(x: &mut Session, name: &str, to: &str) -> Result<Value> {
 /// One change of the session's table `name`'s columns or constraints.
 async fn altered(app: &App, s: &str, name: &str, stmt: &Stmt, scope: &crate::rights::Scope) -> Result<Value> {
     let lake = &app.lake;
-    let was = peek(s, |x| x.tables.get(name).cloned()).flatten().with_context(|| format!("no temporary table {name}"))?;
+    let was = peek(s, |x| x.tables.get(name).cloned()).with_context(|| format!("no temporary table {name}"))?;
     let mut m = (*was.meta).clone();
     let mut worked = None; // (a column whose values aren't those it had, and what gives them)
     let unchanged = || Ok(j!({"table": name, "temporary": true, "unchanged": true}));

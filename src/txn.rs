@@ -987,7 +987,7 @@ impl Alter {
 
     /// A column's ALTER as a transaction keeps it, for the kinds it keeps, looked at as of `at` (not ADD GENERATED … AS IDENTITY,
     /// whose sequence is made at once, as CREATE SEQUENCE's; an ADD COLUMN is a statement of its own: `kept_ddl`).
-    fn of(column: &str, change: &crate::ddl::Change, at: u64) -> Option<Alter> {
+    pub(crate) fn of(column: &str, change: &crate::ddl::Change, at: u64) -> Option<Alter> {
         use crate::ddl::Change;
         let column = column.to_string();
         Some(match change {
