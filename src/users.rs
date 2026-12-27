@@ -435,16 +435,13 @@ pub(crate) fn read(w: &mut Words) -> Result<crate::write::Stmt> { Ok(said(std::m
 fn said(words: Words, rows: Option<&str>) -> crate::write::Stmt { answered(parse(words, rows)) }
 
 /// A statement about users as it was read: its changes (several, `GRANT SELECT ON a, b TO r`, are one of the leader's work), or its refusal, with the code it gives (`0LP01` for a privilege its kind lacks), or
-/// a syntax error's. (By its words alone, the list of options, READ ONLY among them, was a read-only transaction's, 25006.)
+/// a syntax error's.
 pub(crate) fn answered(changes: Result<Vec<Change>>) -> crate::write::Stmt {
     use crate::ddl::Ddl;
     use crate::write::Stmt;
     match changes {
         Ok(mut all) => Stmt::Ddl(vec![if all.len() == 1 { Ddl::Users(all.remove(0)) } else { Ddl::UsersEach(all) }]),
-        Err(e) => match Stmt::of_error(&e, e.to_string()) {
-            Stmt::Invalid(why) => Stmt::Refused("42601", why),
-            coded => coded,
-        },
+        Err(e) => Stmt::of_error(&e, e.to_string()),
     }
 }
 
@@ -544,7 +541,7 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Vec<Change>> {
                     } else if w.is("write") {
                         false
                     } else {
-                        bail!("READ ONLY (it reads, and writes nothing to the lake, whatever it is granted) or READ WRITE {}", w.near())
+                        return Err(crate::codes::coded("42601", format!("READ ONLY (it reads, and writes nothing to the lake, whatever it is granted) or READ WRITE {}", w.near()))); // (its words alone are a read-only transaction's, 25006)
                     });
                 } else if no_branch {
                     w.expect_all(&["no", "writes", "to", "branch"])?;
@@ -583,7 +580,7 @@ fn parse(mut w: Words, rows: Option<&str>) -> Result<Vec<Change>> {
                 } else if crate::pg_roles::attribute(&mut w)? {
                     so = true;
                 } else {
-                    bail!("expected PASSWORD '…', SUPERUSER, NOSUPERUSER, LOGIN, NOLOGIN, MAX_QUERIES n, STATEMENT_TIMEOUT '…', MAX_ROWS n, MAX_MEMORY '…', MEASURE_CHECKS ERROR|NOTICE|OFF, READ ONLY, READ WRITE, WRITES TO BRANCH [EXPIRING '…'] or NO WRITES TO BRANCH {}", w.near());
+                    return Err(crate::codes::coded("42601", format!("expected PASSWORD '…', SUPERUSER, NOSUPERUSER, LOGIN, NOLOGIN, MAX_QUERIES n, STATEMENT_TIMEOUT '…', MAX_ROWS n, MAX_MEMORY '…', MEASURE_CHECKS ERROR|NOTICE|OFF, READ ONLY, READ WRITE, WRITES TO BRANCH [EXPIRING '…'] or NO WRITES TO BRANCH {}", w.near())));
                 }
             }
             Ok(match verb.as_str() {

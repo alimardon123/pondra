@@ -35162,7 +35162,7 @@ mod tests {
             let mut wrong = vec![];
             for (code, all) in [
                 // (what a name names isn't there)
-                ("42704", &["DROP TASK nope", "DROP SECRET nope", "DROP SHARE nope", "DROP RECIPIENT nope", "ALTER SHARE nope ADD TABLE b", "DETACH nope",
+                ("42704", &["GRANT USAGE ON SCHEMA public TO nobody_here", "DROP TASK nope", "DROP SECRET nope", "DROP SHARE nope", "DROP RECIPIENT nope", "ALTER SHARE nope ADD TABLE b", "DETACH nope",
                             "COMMENT ON SEQUENCE nope IS 'x'", "CREATE TASK t2 AFTER nope AS SELECT 1", "GRANT SELECT ON SHARE sh TO RECIPIENT nope", "AWAIT 'nope'"][..]),
                 ("42703", &["SELECT COLUMNS('zz') FROM a", "CREATE MATERIALIZED VIEW m2 (PRIMARY KEY (zz)) AS SELECT id, v FROM b"]),
                 ("42883", &["SELECT dbl()", "SELECT dbl(1, 2)", "SELECT dbl(y => 1)", "COMMENT ON FUNCTION nope IS 'x'", "CALL run()"]),
@@ -35175,7 +35175,7 @@ mod tests {
                 // (words that don't read)
                 ("42P01", &["COMMENT ON TABLE nope IS 'x'", "COMMENT ON VIEW nope IS 'x'"]),
                 ("3F000", &["COMMENT ON SCHEMA nope IS 'x'"]),
-                ("42601", &["ALTER TASK tk", "GRANT USAGE ON SCHEMA public TO rl", "COMMENT ON TABLE a IS 5", "CREATE TASK t2 AS SELECT 1",
+                ("42601", &["ALTER TASK tk", "GRANT FLY ON SCHEMA public TO rl", "COMMENT ON TABLE a IS 5", "CREATE TASK t2 AS SELECT 1",
                             "CREATE USER u PASSWORD", "ALTER SEQUENCE sq", "BACKUP DATABASE", "IF true THEN SELECT 1", "PRINT", "LEAVE", "CREATE TYPE m AS ENUM ()", "CREATE OR REPLACE TABLE IF NOT EXISTS c (id INT)",
                             "INSERT INTO b VALUES (1, 'x', NULL) ON CONFLICT DO UPDATE SET v = 'x'", "SELECT * FROM a ASOF JOIN b ON a.id = b.id", "REFRESH MATERIALIZED VIEW"]),
                 ("42P02", &["DECLARE PARAMETER $q INT; SELECT $q", "SELECT $1"]),
