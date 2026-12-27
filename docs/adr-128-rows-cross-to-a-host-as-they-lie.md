@@ -48,5 +48,6 @@ are. The last line is a mend on the way: a batch cut from a bigger one was weigh
 
 ## Not covered
 
-A pandas table is made Arrow whole before it is asked, columns the statement doesn't name included. `db.append` still writes its rows as a stream.
+A pandas table is made Arrow whole before it is asked, columns the statement doesn't name included. `db.append` wrote its rows as a
+stream; since 0.91.0 they come beside its request too, and the lake takes its copy as it reads them (`writer::Sent::handed`).
 The order of a table's rows is ADR-132's.

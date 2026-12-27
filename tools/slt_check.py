@@ -336,6 +336,7 @@ EXCEPTIONS = {
     "IN outside a WHERE": "`x IN (SELECT …)` and `EXISTS (…)` in a SELECT list, a CASE or an aggregate, which DataFusion can't run and Pondra answers with SQL's NULLs",
     "avg rounded": "`avg` over a DECIMAL answers as sum / count does: in the quotient's type (15 places for a DECIMAL(15, 2)), its last place rounded, as Postgres's is; DataFusion keeps the input's places and 4 more, cut off",
     "a DECIMAL quotient": "a quotient of DECIMALs keeps 16 places, rounded, as Postgres's does (71/3.0 is 23.6666666666666667); DataFusion keeps the dividend's places and 4 more, cut off, so the type it names and the places it shows differ",
+    "to_timestamp's zone": "`to_timestamp` answers a TIMESTAMPTZ, as Postgres's and DuckDB's does (ADR-086); DataFusion's answers a TIMESTAMP with no zone",
     "Postgres's base64": "`encode(…, 'base64')` writes its padding, as Postgres does (DataFusion leaves it off), and `decode(…, 'base64')` reads as Postgres does, refusing a short last group or padding inside a group, which DataFusion takes",
 }
 # Postgres 16's base64 refusals, by their words (src/pg_bytea.rs's unbase64).
@@ -378,8 +379,10 @@ def exception(sql, why, made, pattern="", answer=None):
         return "microseconds"
     if why.startswith("answer differs (in another order)") and not re.search(r"\border\s+by\b", outermost(sql), re.I):
         return "an order not asked for"
-    if re.search(r"'base64", sql, re.I) and (why.startswith("answer differs") and only_padding(why) or any(w in why for w in BASE64_WORDS)):
+    if re.search(r"'base64", sql, re.I) and (why.startswith("answer differs") and only_by(why, "=") or any(w in why for w in BASE64_WORDS)):
         return "Postgres's base64"
+    if why.startswith("answer differs") and re.search(r"\bto_timestamp\s*\(", sql, re.I) and only_by(why, 'Z|, "\\+00:00"'):
+        return "to_timestamp's zone"
     if why.startswith("answer differs") and "/" in re.sub(r"'[^']*'", "''", sql) and quotient_places(*answer or ((), (), ())):
         return "a DECIMAL quotient"
     return None
@@ -417,12 +420,12 @@ def quotient_places(rows, expected, header, typed=lambda g: g.endswith(", 16)"))
     return all(close(g, w) for gs, ws in zip(got, want) for g, w in zip(gs, ws))
 
 
-def only_padding(why):
-    """Whether an answer differs from the one wanted only in its `=` characters: the two sides are equal once every
-    `=` is taken out of both, but not before (`encode(…, 'base64')`'s padding)."""
+def only_by(why, parts):
+    """Whether an answer differs from the one wanted only in what the pattern `parts` finds: the two sides are equal once
+    every such part is taken out of both, but not before (`=`: `encode(…, 'base64')`'s padding)."""
     got, _, want = why.partition(", want ")
     got = got.partition("got ")[2]
-    return bool(got) and bool(want) and got != want and got.replace("=", "") == want.replace("=", "")
+    return bool(got) and bool(want) and got != want and re.sub(parts, "", got) == re.sub(parts, "", want)
 
 
 def twice(sql):
