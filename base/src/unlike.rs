@@ -229,9 +229,13 @@ fn other(said: &str) -> Option<String> {
     if said.contains("Physical plan does not support logical expression WindowFunction(") {
         return Some("window functions are not allowed here, as in a WHERE, which runs before them: write QUALIFY in its place, or name the column in a subquery".into());
     }
-    if let Some((before, after)) = around(said, "Argument #") {
-        let (what, t) = after.rsplit_once(", got ")?;
-        return Some(format!("{before}argument #{what}, not {}", typed(t)?.0));
+    if let Some((before, after)) = said.split_once("Encountered unequal lengths between records on CSV file. Expected ") {
+        let (want, after) = after.split_once(" records, found ")?;
+        let (got, line) = after.split_once(" records at line ")?;
+        return Some(format!("{before}line {line} has {got} fields, not {want} as the lines before it"));
+    }
+    if let Some((before, after)) = said.split_once("variable [\"") {
+        return Some(format!("{before}there is no variable {} ($name = … makes one, and $name is its value)", after.split_once("\"] has no type information")?.0));
     }
     // (a name that no table has, and the ones there are: each once)
     if let Some((before, after)) = said.split_once("Valid fields are ").filter(|(_, after)| !after.contains('"')) {
@@ -267,6 +271,12 @@ fn other(said: &str) -> Option<String> {
         let (wanted, got) = rest.split_once(", got ")?;
         let not = typed(got.trim_end_matches('.')).map_or(String::new(), |(t, _)| format!(", not {t}")); // (a type written as Rust's Debug writes it says nothing)
         return Some(format!("{before}function {f} takes {wanted} as argument {at}{not}"));
+    }
+    // (what was given, said last: `round_even takes a number, not Boolean`, `requires array on right side, not Int64`)
+    if let Some(at) = [", got ", ", not ", ", not of "].iter().filter_map(|w| said.rfind(w).map(|at| at + w.len())).max() {
+        if let Some((t, "" | ".")) = typed(&said[at..]) {
+            return Some(format!("{}{t}", &said[..at]));
+        }
     }
     // (an error a function's own words call internal is about what it was given)
     said.strip_prefix("Internal error: ").filter(|s| s.contains(" function requires ") && s.contains(" arguments, got ")).map(|s| s.trim_end_matches('.').to_string())
@@ -357,11 +367,16 @@ mod tests {
             ("Schema error: No field named t.car.", "No field named t.car.", "42703"),
             ("Schema error: Ambiguous reference to unqualified field id", "Ambiguous reference to unqualified field id", "42702"),
             ("Too many columns! The subquery should only return one column: Int64(1), Int64(2)", "subquery must return only one column", "42601"),
-            ("Argument #1 must be an INTEGER, TIMESTAMP, DATE or NULL, got Utf8", "argument #1 must be an INTEGER, TIMESTAMP, DATE or NULL, not text", "42804"),
+            ("Argument #1 must be an INTEGER, TIMESTAMP, DATE or NULL, got Utf8", "Argument #1 must be an INTEGER, TIMESTAMP, DATE or NULL, got text", "42804"),
             ("Invalid window frame: start bound (1 FOLLOWING) cannot be larger than end bound (1 PRECEDING)", "Invalid window frame: start bound (1 FOLLOWING) cannot be larger than end bound (1 PRECEDING)", "42P20"),
             ("negative count not allowed: -1", "negative count not allowed: -1", "22011"),
             ("invalid Unicode scalar value: -1", "invalid Unicode scalar value: -1", "22023"),
             ("Date part 'nope' not supported", "Date part 'nope' not supported", "22023"),
+            ("round_even takes a number, not Boolean", "round_even takes a number, not boolean", "42883"),
+            ("list_sum takes a list of numbers, not of Utf8", "list_sum takes a list of numbers, not of text", "42883"),
+            ("Csv error: Encountered unequal lengths between records on CSV file. Expected 2 records, found 3 records at line 3", "Csv error: line 3 has 3 fields, not 2 as the lines before it", "22P04"),
+            ("Json error: Not valid JSON: expected ident at line 1 column 2", "Json error: Not valid JSON: expected ident at line 1 column 2", "22P04"),
+            ("variable [\"@x\"] has no type information", "there is no variable @x ($name = … makes one, and $name is its value)", "42704"),
             ("LIMIT must be >= 0, '-1' was provided", "LIMIT must be >= 0, '-1' was provided", "2201W"),
             ("OFFSET must be >=0, '-1' was provided", "OFFSET must be >=0, '-1' was provided", "2201X"),
             ("something the planner refuses in words nobody has read yet", "something the planner refuses in words nobody has read yet", "42000"),

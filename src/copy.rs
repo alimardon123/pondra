@@ -347,7 +347,7 @@ async fn write_body(mut df: DataFrame, t: &Target) -> Result<u64> {
             let mut csv = own(datafusion::common::config::CsvOptions::default(), "csv", options)?.with_has_header(header);
             csv.compression = compression_in(options)?;
             if let Some(d) = options.get("delimiter").or(options.get("delim")).or(options.get("sep")) {
-                csv = csv.with_delimiter(d.bytes().next().filter(|_| d.len() == 1).context("DELIMITER is one character")?);
+                csv = csv.with_delimiter(d.bytes().next().filter(|_| d.len() == 1).ok_or_else(|| crate::codes::coded("22023", "DELIMITER is one character"))?);
             }
             // (the rows as an answer's are written, unless the statement gives DataFusion's CSV options: those are arrow-csv's)
             let ours = options.keys().all(|k| KNOWN.contains(&k.as_str()) || k == "compression_level");

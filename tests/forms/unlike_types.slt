@@ -132,6 +132,9 @@ SELECT sum(x) OVER (ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING) FROM (VALUES (1)) 
 query error 22011 negative count not allowed
 SELECT substring('abc', 1, -1)
 
+query error 42704 there is no variable @x
+SELECT @x
+
 # (and what goes together still does)
 query TTT
 SELECT 1 = 1.0, coalesce(NULL, 'a'), CASE WHEN false THEN 1 ELSE 2.5 END

@@ -158,7 +158,7 @@ pub fn words(e: &anyhow::Error) -> String {
 fn uncontexted(c: &str) -> &str {
     let label = |l: &str| {
         let named = !l.is_empty() && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        named || (l.starts_with("Optimizer rule '") && l.ends_with("' failed")) || l == "Invalid input plan passed to Analyzer"
+        named || (l.starts_with("Optimizer rule '") && l.ends_with("' failed")) || l == "Invalid input plan passed to Analyzer" || l.starts_with("Error when processing CSV file ")
     };
     let mut c = c;
     while let Some((l, cause)) = c.split_once("\ncaused by\n") {
@@ -252,6 +252,8 @@ fn dimensions(out: String) -> String {
 
 const POSTGRES_SAYS: &[(&str, &str)] = &[
     ("Scalar subquery returned more than one row", "more than one row returned by a subquery used as an expression"),
+    ("table \"pondra_view\" has ", "the query has "), // (`CREATE VIEW v (a, b) AS SELECT 1`, whose text gives its names so)
+    ("table \"__in\" has ", "the subquery has "), // (`(a, b) IN (SELECT 1)`)
     ("pg_temp, public.", "public."), // (`text::TEMP_FIRST`: a table that isn't there, beside one of the session's own)
 ];
 
@@ -689,6 +691,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("more than one row returned by a subquery") || has("scalar subquery returned more than one row") => "21000", // cardinality_violation (`one_row::MANY`; DataFusion's and spmd's words for one that reads no outer row)
         _ if has("nextval: reached") => "2200H",                                                // sequence_generator_limit_exceeded
         _ if has("is not yet defined in this session") => "55000",                              // object_not_in_prerequisite_state
+        _ if has("there is no variable ") => "42704",                                            // undefined_object (`SELECT @x`)
         _ if has("is not a variable which can be viewed with 'show'") || has("unrecognized configuration parameter") => "42704", // undefined_object (DataFusion's words, and Postgres's, which `SHOW my.setting` raises in SQL)
         _ if has("is a session's:") => "55000",                                                 // (a SET, BEGIN or TEMP table sent with no session: send x-pondra-session)
         _ if has("violates check constraint") => "23514",                                       // check_violation
@@ -739,7 +742,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("invalid regex") || has("invalid regular expression") || has("did not compile") => "2201B", // invalid_regular_expression (a pattern the regex engine can't read: `~`, SIMILAR TO, regexp_*)
         _ if has("overflow") || has("out of range") || has("is out of bounds for sequence") => "22003", // numeric_value_out_of_range
         _ if has("can't cast value") || has("too large to store in a decimal") || int_overflow_text(&t) => "22003", // (Arrow's words for a number that doesn't fit: a value cast to a narrower integer, a decimal's precision, digits that overflow an integer)
-        _ if has("csv error") => "22P04", // bad_copy_file_format (a file read as CSV is malformed: Arrow's words, e.g. a line with more fields than the schema has)
+        _ if has("csv error") || has("json error") => "22P04", // bad_copy_file_format (a file read as CSV or JSON is malformed: Arrow's words, e.g. a line with more fields than the schema has)
         _ if nan_into_decimal(&t) => "0A000", // feature_not_supported (NaN into a decimal: the planner's own cast, as `casts::into` refuses it)
         _ if has("error parsing timestamp from") => "22007", // invalid_datetime_format (to_date, to_timestamp and their other names: text their format doesn't read)
         _ if has("cast error") || has("cannot cast") || has("can't cast") || has("invalid input syntax") || has("could not parse") || has("invalid input value for enum") => "22P02", // invalid_text_representation
