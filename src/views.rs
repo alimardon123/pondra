@@ -3073,7 +3073,7 @@ pub struct Inline {
     pub tables: std::collections::HashSet<String>,                  // the views' tables (and `$deleted`s)
     pub unbounded: Vec<(String, View)>,                             // views whose filling doesn't end yet
     pub joins: std::collections::HashMap<String, (String, Vec<String>)>, // a GROUP BY view's table -> its source, the tables it joins and their `$deleted`s (M18b)
-    pub print: u64,                                                 // what tells these views from others of the same names (`print`)
+    pub ids: std::collections::HashMap<String, String>,             // each view's id (`own_id`)
 }
 
 /// Is a view still being filled from its source's rows (`fill`, no `fill:{id}` mark yet)? A fill reads its source by name
@@ -3141,13 +3141,12 @@ pub async fn inline(lake: &Lake) -> Result<std::sync::Arc<Inline>> {
     let mut i = Inline::default();
     // (a table's checks' counts and the rows they leave out come with its appends, as parts no producer names: `Append::also`)
     i.tables.extend([EXPECTED.to_string(), crate::rejects::TABLE.to_string()]);
-    let views = VIEWS.all(&lake.cat).await?;
-    i.print = print(&views);
-    for (name, v) in views {
+    for (name, v) in VIEWS.all(&lake.cat).await? {
         if !v.inline() {
             continue;
         }
         let t = name.clone();
+        i.ids.insert(t.clone(), own_id(&v).to_string());
         for read in std::iter::once(&v.source).chain(&v.looks_up) {
             i.by_source.entry(read.clone()).or_default().push(t.clone()); // (a GROUP BY view is owed the rows of the tables it joins too: M18b)
         }
@@ -3190,7 +3189,7 @@ fn bound(lake: &Lake, inline: &Inline, next: u64) -> Vec<(String, Change<'static
         let mut cache = k.inline.lock().unwrap();
         if cache.as_ref().is_some_and(|c| std::ptr::eq(c.as_ref(), inline)) {
             // (unless a view was made or dropped meanwhile: then the next commit reads them all again)
-            let bounded = Inline { by_source: inline.by_source.clone(), tables: inline.tables.clone(), unbounded: vec![], joins: inline.joins.clone(), print: inline.print };
+            let bounded = Inline { by_source: inline.by_source.clone(), tables: inline.tables.clone(), unbounded: vec![], joins: inline.joins.clone(), ids: inline.ids.clone() };
             *cache = Some(std::sync::Arc::new(bounded));
         }
     }
@@ -3209,34 +3208,41 @@ pub fn hook() -> crate::log::CommitHook {
 /// its days in the view, and in the plans kept for the next writer (`fresh::Plans`).
 ///
 /// A view replaced while its rows are worked out has them read one's query and the other's columns: they are worked out again by the views
-/// as they are now. Replaced once they are made: the sequencer sends the flush back, by their print (`Inline::print`).
-fn derive_hook<'a>(lake: &'a Lake, new: &'a BTreeMap<String, Vec<RecordBatch>>, by: &'a BTreeMap<String, Vec<String>>) -> futures::future::BoxFuture<'a, Result<(Vec<(String, RecordBatch)>, u64)>> {
+/// as they are now. Replaced once they are made: the sequencer sends the flush back, by what made them (`Flush::made_by`).
+fn derive_hook<'a>(lake: &'a Lake, new: &'a BTreeMap<String, Vec<RecordBatch>>, by: &'a BTreeMap<String, Vec<String>>) -> futures::future::BoxFuture<'a, Result<(Vec<(String, RecordBatch)>, crate::log::MadeBy)>> {
     Box::pin(async move {
-        let fed = |t: &String| new.contains_key(t) || new.contains_key(&crate::sys::deleted(t));
-        let mut views = VIEWS.all(&lake.cat).await?;
+        let mut views = in_order(VIEWS.all(&lake.cat).await?);
         loop {
-            let print = print(&views);
-            if !views.iter().any(|(_, v)| v.inline() && std::iter::once(&v.source).chain(&v.looks_up).any(&fed)) {
-                return Ok((vec![], print));
+            let feeds = fed(&views, new);
+            if feeds.is_empty() {
+                return Ok((vec![], feeds));
             }
-            let made = crate::set::of_node(Box::pin(derive(lake, new, by, in_order(views)))).await;
+            let made = crate::set::of_node(Box::pin(derive(lake, new, by, views))).await;
             if made.is_err() {
-                views = VIEWS.all(&lake.cat).await?;
-                if self::print(&views) != print {
+                views = in_order(VIEWS.all(&lake.cat).await?);
+                if fed(&views, new) != feeds {
                     continue;
                 }
             }
-            return Ok((made?, print));
+            return Ok((made?, feeds));
         }
     })
 }
 
-/// The inline ones of `views` (in their names' order) as one number: each one's name, and the id no other view has, one made again
-/// under its name neither (its query, for one made before ids were kept).
-fn print(views: &[(String, View)]) -> u64 {
-    let parts = views.iter().filter(|(_, v)| v.inline()).flat_map(|(n, v)| [n.as_str(), "\0", v.id.as_deref().unwrap_or(&v.sql), "\0"]);
-    crate::text::fnv_of(parts.flat_map(str::bytes))
+/// The inline ones of `views` (`in_order`) that a flush of `new` feeds, itself or through others of them, each with its id.
+fn fed(views: &[(String, View)], new: &BTreeMap<String, Vec<RecordBatch>>) -> crate::log::MadeBy {
+    let mut feeds: crate::log::MadeBy = vec![];
+    for (name, v) in views.iter().filter(|(_, v)| v.inline()) {
+        let feeds_it = |t: &String| new.contains_key(t) || new.contains_key(&crate::sys::deleted(t)) || feeds.iter().any(|(f, _)| f == t);
+        if std::iter::once(&v.source).chain(&v.looks_up).any(feeds_it) {
+            feeds.push((name.clone(), own_id(v).to_string()));
+        }
+    }
+    feeds
 }
+
+/// The id no other view has, one made again under the name neither (its query, for a view made before ids were kept).
+fn own_id(v: &View) -> &str { v.id.as_deref().unwrap_or(&v.sql) }
 
 fn commit_hook(lake: &Lake, next: u64) -> futures::future::BoxFuture<'_, Result<(Arc<dyn crate::log::Owes>, Vec<(String, Vec<u8>)>, Vec<(String, Change<'static>)>)>> {
     Box::pin(async move {
@@ -3247,7 +3253,7 @@ fn commit_hook(lake: &Lake, next: u64) -> futures::future::BoxFuture<'_, Result<
 }
 
 impl crate::log::Owes for Inline {
-    fn print(&self) -> u64 { self.print }
+    fn id(&self, name: &str) -> Option<&str> { self.ids.get(name).map(String::as_str) }
     fn owed(&self, table: &str) -> &[String] {
         self.by_source.get(table).map_or(&[], |v| v.as_slice())
     }

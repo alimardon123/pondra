@@ -44,9 +44,9 @@ const COMMITS_IN_FLIGHT: usize = 4; // leader: catalog writes not yet committed
 #[derive(Clone, Copy)]
 pub struct CommitHook {
     pub name: &'static str,
-    /// The rows it adds to a flush, from the rows the flush carries by table (`new`) and each batch's producer (`by`), and the
-    /// print of what it made them by (`Owes::print`).
-    pub derive: for<'a> fn(&'a Lake, &'a BTreeMap<String, Vec<RecordBatch>>, &'a BTreeMap<String, Vec<String>>) -> futures::future::BoxFuture<'a, Result<(Vec<(String, RecordBatch)>, u64)>>,
+    /// The rows it adds to a flush, from the rows the flush carries by table (`new`) and each batch's producer (`by`), and what
+    /// it made them by (`MadeBy`).
+    pub derive: for<'a> fn(&'a Lake, &'a BTreeMap<String, Vec<RecordBatch>>, &'a BTreeMap<String, Vec<String>>) -> futures::future::BoxFuture<'a, Result<(Vec<(String, RecordBatch)>, MadeBy)>>,
     /// Whether an error from `derive` refuses the rows it was given: a producer's write packed with others then fails
     /// alone, and the others go again without it.
     pub refused: fn(&anyhow::Error) -> bool,
@@ -64,9 +64,9 @@ pub trait Owes: Send + Sync {
     fn owed(&self, table: &str) -> &[String];
     /// Whether the hook derives rows for `table`: a flush's derived rows are each for one a hook derives.
     fn derives(&self, table: &str) -> bool;
-    /// What the hook derives rows by (its views, each by its name and id), as one number that no other set of them has: rows made
-    /// by others go back to be packed again (`commit`, 0).
-    fn print(&self) -> u64;
+    /// The id of what the hook derives rows for under `name` (a view's), which no other has, nor one made again under the name:
+    /// rows made by another go back to be packed again (`commit`, 0).
+    fn id(&self, name: &str) -> Option<&str>;
     /// The tables the rows it derives for `table` read besides the flush's own (a GROUP BY view's joins and the rows taken
     /// back from them, M18b2), and the table they follow: a flush packed before one of those was written goes back to be
     /// packed again (`commit`, 0).
@@ -98,15 +98,18 @@ pub fn hooks() -> &'static [CommitHook] {
     crate::registry::get().find::<CommitHooks>().map_or(&[], |h| &h.0)
 }
 
-/// Every hook's rows for a flush carrying `new` (by `by`), and the prints of what each made them by, in hook order.
-async fn derived(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, by: &BTreeMap<String, Vec<String>>) -> Result<(Vec<(String, RecordBatch)>, Vec<u64>)> {
-    let (mut out, mut prints) = (vec![], vec![]);
+/// What a flush's rows were derived by: every view its rows feed, also one they gave no row, by its name and id (`Owes::id`).
+pub type MadeBy = Vec<(String, String)>;
+
+/// Every hook's rows for a flush carrying `new` (by `by`), and what made them, in hook order.
+async fn derived(lake: &Lake, new: &BTreeMap<String, Vec<RecordBatch>>, by: &BTreeMap<String, Vec<String>>) -> Result<(Vec<(String, RecordBatch)>, MadeBy)> {
+    let (mut out, mut made_by) = (vec![], vec![]);
     for h in hooks() {
-        let (rows, print) = (h.derive)(lake, new, by).await?;
+        let (rows, views) = (h.derive)(lake, new, by).await?;
         out.extend(rows);
-        prints.push(print);
+        made_by.extend(views);
     }
-    Ok((out, prints))
+    Ok((out, made_by))
 }
 
 /// Whether a hook refuses the rows behind `e`.
@@ -371,9 +374,9 @@ pub struct Flush {
     /// joins is that commit's (M18b2). 0: not said (a node from before).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub packed: u64,
-    /// What its views' rows were made by, a print a hook (`CommitHook::derive`). Empty: not said (a node from before).
+    /// The views its views' rows were made by. Empty: it feeds none, or doesn't say (a node from before).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub made_by: Vec<u64>,
+    pub made_by: MadeBy,
     /// The appends to these tables held while it is sequenced (`views::holding`: the sources of the GROUP BY views that join
     /// a table it writes, M18b2). Never sent.
     #[serde(skip)]
@@ -2035,8 +2038,8 @@ pub async fn commit(lake: &Arc<Lake>, next: &mut u64, block: &mut u64, producers
         // (a view's own rows are owed to the views that follow it: a flow, ADR-036 §1)
         let mut stale = derived.iter().any(|t| !owes.iter().any(|o| o.derives(t)));
         // (made by the views as they are, not by one dropped and made again or swapped since: the new one has the name, maybe the
-        // columns, and other rows)
-        stale |= !derived.is_empty() && !f.made_by.is_empty() && !f.made_by.iter().copied().eq(owes.iter().map(|o| o.print()));
+        // columns, and other rows. Only the views its rows feed: others come and go while a big flush is packed)
+        stale |= f.made_by.iter().any(|(view, id)| !owes.iter().any(|o| o.id(view) == Some(id.as_str())));
         let writes: std::collections::HashSet<&str> = f.parts.iter().filter(|p| p.rows > 0).map(|p| p.table.as_str()).chain(filed).collect();
         for t in &writes {
             for o in &owes {
