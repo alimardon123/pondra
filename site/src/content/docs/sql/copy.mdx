@@ -31,6 +31,10 @@ curl -s -T drop/day2.csv localhost:8080/files/drop/day2.csv
 <Ways
   sql={`-- Load each file in the folder, once
     COPY INTO sales FROM 'drop/' (FORMAT csv, HEADER true);`}
+  python={`# Load each file in the folder, once
+    db.copy_into("sales", "drop/", format="csv", header=True)`}
+  javascript={`// Load each file in the folder, once
+    await db.copyInto("sales", "drop/", { format: "csv", header: true });`}
   ours
 />
 
@@ -113,6 +117,13 @@ table has taken before is skipped.
 <Ways
   sql={`-- Only the files that match the pattern
     COPY INTO sales FROM 'drop/day*.csv' (FORMAT csv, HEADER true);`}
+  python={`# Only the files that match the pattern
+    db.copy_into("sales", "drop/day*.csv", format="csv", header=True)`}
+  javascript={`// Only the files that match the pattern
+    await db.copyInto("sales", "drop/day*.csv", {
+      format: "csv",
+      header: true,
+    });`}
   ours
 />
 
@@ -170,6 +181,12 @@ curl -s -T parquet/day4.parquet localhost:8080/files/parquet/day4.parquet
 <Ways
   sql={`-- A Parquet file of one more sale
     COPY INTO sales FROM 'parquet/day4.parquet' (FORMAT parquet);`}
+  python={`# A Parquet file of one more sale
+    db.copy_into("sales", "parquet/day4.parquet", format="parquet")`}
+  javascript={`// A Parquet file of one more sale
+    await db.copyInto("sales", "parquet/day4.parquet", {
+      format: "parquet",
+    });`}
   ours
 />
 
@@ -199,6 +216,18 @@ curl -s -T noheader/day5.csv localhost:8080/files/noheader/day5.csv
 <Ways
   sql={`-- No names in the file: its columns go by their place
     COPY INTO sales FROM 'noheader/day5.csv' (FORMAT csv, HEADER false);`}
+  python={`# No names in the file: its columns go by their place
+    db.copy_into(
+        "sales",
+        "noheader/day5.csv",
+        format="csv",
+        header=False,
+    )`}
+  javascript={`// No names in the file: its columns go by their place
+    await db.copyInto("sales", "noheader/day5.csv", {
+      format: "csv",
+      header: false,
+    });`}
   ours
 />
 
@@ -226,6 +255,20 @@ curl -s -T semi/day6.csv localhost:8080/files/semi/day6.csv
 <Ways
   sql={`-- The values are split by semicolons
     COPY INTO sales FROM 'semi/day6.csv' (FORMAT csv, HEADER true, DELIMITER ';');`}
+  python={`# The values are split by semicolons
+    db.copy_into(
+        "sales",
+        "semi/day6.csv",
+        format="csv",
+        header=True,
+        delimiter=";",
+    )`}
+  javascript={`// The values are split by semicolons
+    await db.copyInto("sales", "semi/day6.csv", {
+      format: "csv",
+      header: true,
+      delimiter: ";",
+    });`}
   ours
 />
 
@@ -254,6 +297,20 @@ curl -s -T quoted/day7.csv localhost:8080/files/quoted/day7.csv
 <Ways
   sql={`-- Single quotes keep the comma inside the item name
     COPY INTO sales FROM 'quoted/day7.csv' (FORMAT csv, HEADER true, QUOTE '''');`}
+  python={`# Single quotes keep the comma inside the item name
+    db.copy_into(
+        "sales",
+        "quoted/day7.csv",
+        format="csv",
+        header=True,
+        quote="'",
+    )`}
+  javascript={`// Single quotes keep the comma inside the item name
+    await db.copyInto("sales", "quoted/day7.csv", {
+      format: "csv",
+      header: true,
+      quote: "'",
+    });`}
   ours
 />
 
@@ -281,6 +338,20 @@ curl -s -T comment/day8.csv localhost:8080/files/comment/day8.csv
 <Ways
   sql={`-- The first line is a note, not a row
     COPY INTO sales FROM 'comment/day8.csv' (FORMAT csv, HEADER true, COMMENT '#');`}
+  python={`# The first line is a note, not a row
+    db.copy_into(
+        "sales",
+        "comment/day8.csv",
+        format="csv",
+        header=True,
+        comment="#",
+    )`}
+  javascript={`// The first line is a note, not a row
+    await db.copyInto("sales", "comment/day8.csv", {
+      format: "csv",
+      header: true,
+      comment: "#",
+    });`}
   ours
 />
 
@@ -308,6 +379,20 @@ curl -s -T gz/day9.csv.gz localhost:8080/files/gz/day9.csv.gz
 <Ways
   sql={`-- A gzipped file, read as a CSV
     COPY INTO sales FROM 'gz/day9.csv.gz' (FORMAT csv, HEADER true, COMPRESSION gzip);`}
+  python={`# A gzipped file, read as a CSV
+    db.copy_into(
+        "sales",
+        "gz/day9.csv.gz",
+        format="csv",
+        header=True,
+        compression="gzip",
+    )`}
+  javascript={`// A gzipped file, read as a CSV
+    await db.copyInto("sales", "gz/day9.csv.gz", {
+      format: "csv",
+      header: true,
+      compression: "gzip",
+    });`}
   ours
 />
 
@@ -329,6 +414,20 @@ that changed under its name loads again on its own.
 <Ways
   sql={`-- Load the first day again, though it was loaded before
     COPY INTO sales FROM 'drop/day1.csv' (FORMAT csv, HEADER true, FORCE true);`}
+  python={`# Load the first day again, though it was loaded before
+    db.copy_into(
+        "sales",
+        "drop/day1.csv",
+        format="csv",
+        header=True,
+        force=True,
+    )`}
+  javascript={`// Load the first day again, though it was loaded before
+    await db.copyInto("sales", "drop/day1.csv", {
+      format: "csv",
+      header: true,
+      force: true,
+    });`}
   ours
 />
 
@@ -416,7 +515,8 @@ pondra sql --dir lake "SELECT id, item, region, qty
 ### Header and delimiter of a CSV
 
 `HEADER` writes the column names as the first line, and it is on by default. `DELIMITER` is the character between the
-values, one character long.
+values, one character long. A list, a struct or a map is written as its text, as a cast to `VARCHAR` gives it: `[1, NULL, 3]`,
+`{'x': 1}`. `COPY INTO` reads a list back.
 
 **When to use it:** a spreadsheet program reads the file, and it wants `;` between the values.
 
@@ -577,7 +677,8 @@ why. `COPY … TO` answers how many rows it wrote and where.
 
 - A table made again starts with no files loaded: after `DROP TABLE` and `CREATE TABLE`, the same folder loads again.
 - A value the column refuses stops the whole file, with `22P02` for a value of the wrong type and `22003` for a number
-  too big for its column. The file loads nothing, and the error names the file and the line.
+  too big for its column. The file loads nothing, and the error names the file and the line. The files before it are in.
+- Small files with the same columns load together, in one commit.
 - `COPY … TO` writes a folder on a machine only for the node's owner. Over HTTP, a path on a machine is refused with
   `42501`, so the Python, JavaScript and PySpark clients that connect to a node are refused too. A Python connection
   that opens a folder, `pondra.connect("folder")`, is the owner. A `COPY … TO` into the lake's own folder is refused.

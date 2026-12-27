@@ -1,0 +1,29 @@
+# INSERT … SELECT … ON CONFLICT where the SELECT has no FROM: ON is no name of its last item, so programs that send a list as one
+# value (`SELECT unnest($1::int[]) ON CONFLICT DO NOTHING`) write their rows. Each answer is Postgres 16's (form-parity).
+statement ok
+CREATE TABLE isc (k INT PRIMARY KEY, v TEXT)
+
+statement count 2
+INSERT INTO isc (k) SELECT unnest(ARRAY[1, 2]) ON CONFLICT DO NOTHING
+
+statement count 1
+INSERT INTO isc (k, v) SELECT unnest(ARRAY[2, 3]), 'x' ON CONFLICT (k) DO NOTHING
+
+statement count 1
+INSERT INTO isc (k, v) SELECT 1, 'one' ON CONFLICT (k) DO UPDATE SET v = excluded.v
+
+statement count 2
+INSERT INTO isc (k, v) SELECT unnest(ARRAY[3, 4]) AS k, 'y' AS "on" ON CONFLICT (k) DO UPDATE SET v = isc.v || excluded.v
+
+query IT
+SELECT k, v FROM isc ORDER BY k
+----
+1 one
+2 NULL
+3 xy
+4 y
+
+query I
+SELECT 5 AS on
+----
+5

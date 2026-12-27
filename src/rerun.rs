@@ -2935,7 +2935,8 @@ pub(crate) async fn as_scan(work: &Work) -> Result<(Option<Touched>, bool)> {
         // (no key is there twice: 2 million of them were made distinct at every step beside a load, 0.2 to 2 s)
         Work::Top(t, added) if t.one_a_key() => added.iter().map(|b| {
             let b = b.project(&t.by.iter().map(|k| b.schema().index_of(k)).collect::<Result<Vec<_>, _>>()?)?;
-            let named = |(i, f): (usize, &Arc<Field>)| Field::new(format!("__k{i}"), f.data_type().clone(), true);
+            // (with its mark: a JSONB's keys `1.0` and `1` are one)
+            let named = |(i, f): (usize, &Arc<Field>)| f.as_ref().clone().with_name(format!("__k{i}")).with_nullable(true);
             Ok(RecordBatch::try_new(Arc::new(Schema::new(b.schema().fields().iter().enumerate().map(named).collect::<Vec<_>>())), b.columns().to_vec())?)
         }).collect::<Result<Vec<_>>>()?,
         Work::Top(t, added) => {
