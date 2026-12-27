@@ -813,7 +813,7 @@ async fn worked_out(lake: &Lake, sql: &str) -> Result<Option<Plan>> {
     if !reads(sql) {
         return Ok(None); // (most statements: no parse)
     }
-    let Some(now) = lake.cat.version() else { return plan_of(lake, sql).await };
+    let Some(now) = lake.cat.version() else { return Box::pin(plan_of(lake, sql)).await };
     let plans = lake.state::<PointPlans>()?;
     if let Some((kept, p)) = plans.0.lock().unwrap().get(sql) {
         if kept.holds(&lake.cat, now) {
@@ -828,7 +828,8 @@ async fn worked_out(lake: &Lake, sql: &str) -> Result<Option<Plan>> {
             return Ok(Some(p));
         }
     }
-    let p = plan_of(lake, sql).await?;
+    // (boxed: its trees and its reads of the catalog would be in the future of every lookup, which finds its plan kept)
+    let p = Box::pin(plan_of(lake, sql)).await?;
     // (a plan holds its table's columns and files, which its entry says: the rows are read live, so only the entry keeps it)
     let kept = match &p {
         Some(p) => lake.cat.seen(p.tables(), crate::store::Part::Entries, now).map(crate::store::KeptBy::Seen).unwrap_or(crate::store::KeptBy::At(now)),
