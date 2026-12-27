@@ -1,271 +1,324 @@
 ---
-title: DataFrames
-description: Query a lake with Polars-style frames in Python, mix them with SQL, and save them as views and tables.
+title: Work with frames
+description: Build a query with Python or JavaScript methods, by Polars' names. Nothing runs until you ask for rows.
+setup: |
+  DROP TABLE IF EXISTS orders;
+  DROP TABLE IF EXISTS people;
+  CREATE TABLE orders (
+    id    BIGINT,
+    user  VARCHAR,
+    item  VARCHAR,
+    qty   INT,
+    price DOUBLE,
+    ts    TIMESTAMP
+  );
+  INSERT INTO orders VALUES
+    (1, 'ann', 'tea', 2, 3.5, TIMESTAMP '2026-09-01 09:00:00'),
+    (2, 'bob', 'cake', 1, 4.5, TIMESTAMP '2026-09-01 10:30:00'),
+    (3, 'ann', 'tea', 1, 3.5, TIMESTAMP '2026-09-02 08:15:00'),
+    (4, 'cy', 'coffee', 3, 3.0, TIMESTAMP '2026-09-02 12:00:00'),
+    (5, 'bob', 'tea', 4, 3.5, TIMESTAMP '2026-09-03 16:45:00');
+  CREATE TABLE people (user VARCHAR, city VARCHAR);
+  INSERT INTO people VALUES ('ann', 'Oslo'), ('bob', 'Lima')
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+A frame is a query that you build with method calls, in Python or JavaScript. Each method adds a
+step, and the whole chain becomes one SQL statement that the node runs. So a frame is as fast as the
+SQL it stands for, and it spreads over the nodes the same way.
 
-A **frame** is a query written as method calls, with Polars' names. Nothing runs until you ask
-for rows. Each step becomes a step of one SQL statement, so a frame runs, spreads over the nodes
-and is remembered exactly as its SQL would be. These are Python's frames; JavaScript has
-[its own](/pondra/reference/javascript/#frames), with nodejs-polars' names.
+The methods use Polars' names in Python and nodejs-polars' names in JavaScript. Use a frame when you
+would rather build a query from method calls than write SQL text, or when your program chooses the
+parts of the query.
+
+**When to use it:** the query is built step by step, or its pieces come from your code.
+
+The examples read two tables. Here is what each one holds:
+
+```sql
+-- Orders, with the price and the time of each
+SELECT * FROM orders ORDER BY id;
+```
+
+```text
++----+------+--------+-----+-------+---------------------+
+| id | user | item   | qty | price | ts                  |
++----+------+--------+-----+-------+---------------------+
+| 1  | ann  | tea    | 2   | 3.5   | 2026-09-01 09:00:00 |
+| 2  | bob  | cake   | 1   | 4.5   | 2026-09-01 10:30:00 |
+| 3  | ann  | tea    | 1   | 3.5   | 2026-09-02 08:15:00 |
+| 4  | cy   | coffee | 3   | 3.0   | 2026-09-02 12:00:00 |
+| 5  | bob  | tea    | 4   | 3.5   | 2026-09-03 16:45:00 |
++----+------+--------+-----+-------+---------------------+
+```
+
+```sql
+-- Who lives in which city
+SELECT * FROM people ORDER BY user;
+```
+
+```text
++------+------+
+| user | city |
++------+------+
+| ann  | Oslo |
+| bob  | Lima |
++------+------+
+```
 
 ## Make a frame
 
-Start with a table:
-
-```sql
--- Five orders, with the price and the time of each
-CREATE TABLE orders (
-  id    BIGINT,
-  user  VARCHAR,
-  item  VARCHAR,
-  qty   INT,
-  price DOUBLE,
-  ts    TIMESTAMP
-);
-
-INSERT INTO orders VALUES
-  (1, 'ann', 'tea',    2, 3.5, '2026-09-01 09:00:00'),
-  (2, 'bob', 'cake',   1, 4.5, '2026-09-01 10:30:00'),
-  (3, 'ann', 'tea',    1, 3.5, '2026-09-02 08:15:00'),
-  (4, 'cy',  'coffee', 3, 3.0, '2026-09-02 12:00:00'),
-  (5, 'bob', 'tea',    4, 3.5, '2026-09-03 16:45:00');
-```
-
-`db.table` gives a frame. `filter`, `with_columns`, `group_by(…).agg(…)` and `sort` each return a
-new one:
-
-<Tabs syncKey="lang">
-  <TabItem label="SQL">
-    ```sql
-    -- Spend per user, on orders with more than one
-    SELECT user, sum(qty * price) AS spent, count(*) AS n
-    FROM orders
-    WHERE qty > 1
-    GROUP BY user
-    ORDER BY spent DESC;
-    ```
-  </TabItem>
-  <TabItem label="Frames">
-    ```python
-    import pondra
-    from pondra import col
-
-    # Connect to the node on this machine
-    db = pondra.connect("http://localhost:8080")
-
-    # The biggest spenders, on orders with a quantity above 1
-    top = (
-        db.table("orders")
-        .filter(col("qty") > 1)
-        .with_columns((col("qty") * col("price")).alias("total"))
-        .group_by("user")
-        .agg(col("total").sum().alias("spent"), pondra.len().alias("n"))
-        .sort("spent", descending=True)
-    )
-
-    # Show the result as a pandas frame
-    top.to_pandas()
-    ```
-  </TabItem>
-  <TabItem label="PySpark">
-    ```python
-    from pondra.spark import SparkSession, functions as F
-
-    # Connect Spark to the node on this machine
-    spark = SparkSession.builder.remote("pondra://localhost:8080").getOrCreate()
-
-    # The same totals, in Spark's words
-    (
-        spark.table("orders")
-        .where(F.col("qty") > 1)
-        .groupBy("user")
-        .agg(
-            F.sum(F.col("qty") * F.col("price")).alias("spent"),
-            F.count("*").alias("n"),
-        )
-        .orderBy(F.desc("spent"))
-        .show()
-    )
-    ```
-  </TabItem>
-</Tabs>
-
-```text
-user  spent  n
-bob   14.0   1
-cy     9.0   1
-ann    7.0   1
-```
-
-(The `pondra.spark` tab is [PySpark's names](/pondra/guides/pyspark/) over the same frames.)
-
-## Get the rows
-
-A frame is lazy. These ask for its rows, and each runs the statement again:
-
-| Call | Gives |
-|---|---|
-| `top.to_pandas()` | a pandas DataFrame |
-| `top.to_polars()` | a Polars DataFrame |
-| `top.collect()` | a pyarrow Table |
-| `top.rows()` | a list of dicts |
-| `top.item()` | the one value of a one-row, one-column frame |
-| `top.show()` | prints the first rows as a table |
-
-`top.sql` is the statement a frame becomes. It's readable and you can paste it into any SQL client:
+`db.table` makes a frame of a table, and `db.sql` makes one of a query. Neither runs anything yet.
+The first Python block connects, and the blocks after it share that connection. Each JavaScript block
+connects on its own.
 
 ```python
-print(top.sql)
+import pondra
+from pondra import col, lit, when
+
+# Connect to the node on this machine
+db = pondra.connect("http://localhost:8080")
+
+# A frame of the orders table: nothing has run yet
+orders = db.table("orders")
+
+# The first two orders, by id
+orders.sort("id").limit(2).show()
 ```
 
 ```text
-WITH _2 AS (SELECT * FROM orders WHERE ("qty" > 1)),
-     _3 AS (SELECT *, ("qty" * "price") AS "total" FROM _2),
-     _4 AS (SELECT "user", sum("total") AS "spent", count(*) AS "n" FROM _3 GROUP BY 1)
-SELECT * FROM _4 ORDER BY "spent" DESC NULLS FIRST
++----+------+------+-----+-------+---------------------+
+| id | user | item | qty | price | ts                  |
++----+------+------+-----+-------+---------------------+
+| 1  | ann  | tea  | 2   | 3.5   | 2026-09-01 09:00:00 |
+| 2  | bob  | cake | 1   | 4.5   | 2026-09-01 10:30:00 |
++----+------+------+-----+-------+---------------------+
 ```
 
-To see the plan, call `top.explain()`. It works on a frame of any number of steps, and says whether the
-query would spread over the nodes.
+```js
+import { connect } from "pondra";
 
-## Expressions
+// Connect to the node on this machine
+const db = connect("http://localhost:8080");
 
-`col`, `lit`, arithmetic, comparisons, `&`, `|` and `~` build expressions. Strings, dates, windows
-and `when` work as in Polars:
+// A frame of the orders table: nothing has run yet
+const orders = db.table("orders");
+
+// The first two orders, by id
+console.log(await orders.sort("id").limit(2).rows());
+```
+
+```text
+[
+  { id: 1, user: 'ann', item: 'tea', qty: 2, price: 3.5, ts: '2026-09-01T09:00:00' },
+  { id: 2, user: 'bob', item: 'cake', qty: 1, price: 4.5, ts: '2026-09-01T10:30:00' }
+]
+```
+
+## Choose and compute
+
+`filter` keeps the rows that match. `with_columns` adds columns, or replaces those with the same name.
+`select` picks the columns to keep, and `sort` orders the rows. `when`, `str`, `dt` and the other
+expression functions work as they do in Polars. A string is SQL where that is shorter, such as
+`filter("qty > 1 AND item LIKE 't%'")`.
 
 ```python
-from pondra import lit, when
-
-# Labels, names in capitals, and a running total per user
-labels = db.table("orders").with_columns(
-    size=when(col("qty") > 2).then(lit("big")).otherwise(lit("small")),
-    name=col("user").str.to_uppercase(),
-    day=col("ts").dt.date(),
-    spent_so_far=(col("qty") * col("price")).cum_sum().over("user", order_by="ts"),
+# Keep orders of more than one, with a size, a total and the name in capitals
+shaped = (
+    db.table("orders")
+    .filter(col("qty") > 1)
+    .with_columns(
+        size=when(col("qty") > 2).then(lit("big")).otherwise(lit("small")),
+        total=col("qty") * col("price"),
+        name=col("user").str.to_uppercase(),
+    )
 )
 
-# Keep a few columns, in id order
-labels.select("id", "name", "size", "day", "spent_so_far").sort("id").rows()
+# Keep a few columns, biggest total first
+shaped.select("id", "name", "size", "total").sort(
+    "total", descending=True
+).show()
 ```
 
 ```text
-[{'id': 1, 'name': 'ANN', 'size': 'small', 'day': datetime.date(2026, 9, 1), 'spent_so_far': 7.0},
- {'id': 2, 'name': 'BOB', 'size': 'small', 'day': datetime.date(2026, 9, 1), 'spent_so_far': 4.5},
- {'id': 3, 'name': 'ANN', 'size': 'small', 'day': datetime.date(2026, 9, 2), 'spent_so_far': 10.5},
- {'id': 4, 'name': 'CY', 'size': 'big', 'day': datetime.date(2026, 9, 2), 'spent_so_far': 9.0},
- {'id': 5, 'name': 'BOB', 'size': 'big', 'day': datetime.date(2026, 9, 3), 'spent_so_far': 18.5}]
++----+------+-------+-------+
+| id | name | size  | total |
++----+------+-------+-------+
+| 5  | BOB  | big   | 14.0  |
+| 4  | CY   | big   | 9.0   |
+| 1  | ANN  | small | 7.0   |
++----+------+-------+-------+
 ```
 
-Joins take `on=` (or `left_on` and `right_on`) and `how` (`inner`, `left`, `right`, `full`, `semi`,
-`anti`, `cross`). `join_asof` is an [as-of join](/pondra/guides/stream-joins/#as-of-joins).
-`pondra.concat([a, b])` stacks frames; `union`, `intersect` and `except_` are SQL's set operations;
-`unique`, `limit`, `drop_nulls`, `fill_null`, `rename`, `cast` and `drop` are there too.
+```js
+import { col, connect, lit, when } from "pondra";
 
-```sql
--- Each user's city
-CREATE TABLE people (user VARCHAR, city VARCHAR);
+// Connect to the node on this machine
+const db = connect("http://localhost:8080");
 
-INSERT INTO people VALUES ('ann', 'Oslo'), ('bob', 'Lima');
+// Keep orders of more than one, with a size, a total and the name in capitals
+const shaped = db
+  .table("orders")
+  .filter(col("qty").gt(1))
+  .withColumns({
+    size: when(col("qty").gt(2)).then(lit("big")).otherwise(lit("small")),
+    total: col("qty").mul(col("price")),
+    name: col("user").str.toUpperCase(),
+  });
+
+// Keep a few columns, biggest total first
+console.log(
+  await shaped
+    .select("id", "name", "size", "total")
+    .sort("total", { descending: true })
+    .rows(),
+);
 ```
+
+```text
+[
+  { id: 5, name: 'BOB', size: 'big', total: 14 },
+  { id: 4, name: 'CY', size: 'big', total: 9 },
+  { id: 1, name: 'ANN', size: 'small', total: 7 }
+]
+```
+
+Window functions, such as `cum_sum().over("user", order_by="ts")`, and the other expressions are on
+the [frames reference](/pondra/reference/frames/#expressions).
+
+## Group and join
+
+`group_by` with `agg` gives one row for each key. `join` takes `on` when both tables name the key the
+same way, and `left_on` and `right_on` when they don't. `how` sets the kind of join. `inner` is the
+default, and `left` keeps every row of the frame you call it on.
 
 ```python
-# Each order joined to its user's city
-joined = db.table("orders").join(db.table("people"), on="user", how="left")
+# Spend per user, on orders of more than one, biggest first
+spend = (
+    db.table("orders")
+    .filter(col("qty") > 1)
+    .group_by("user")
+    .agg(
+        (col("qty") * col("price")).sum().alias("spent"),
+        pondra.len().alias("n"),
+    )
+    .sort("spent", descending=True)
+)
+spend.show()
 
-# Items per city, biggest first
+# Items per city: each order with its user's city, and no city for cy
 by_city = (
-    joined.group_by("city")
+    db.table("orders")
+    .join(db.table("people"), on="user", how="left")
+    .group_by("city")
     .agg(col("qty").sum().alias("items"))
     .sort("items", descending=True)
 )
-by_city.rows()
+print(by_city.rows())
 ```
 
 ```text
++------+-------+---+
+| user | spent | n |
++------+-------+---+
+| bob  | 14.0  | 1 |
+| cy   | 9.0   | 1 |
+| ann  | 7.0   | 1 |
++------+-------+---+
 [{'city': 'Lima', 'items': 5}, {'city': None, 'items': 3}, {'city': 'Oslo', 'items': 3}]
 ```
 
-## SQL wherever it's shorter
+```js
+import { col, connect, len } from "pondra";
 
-Any method takes SQL text in place of an expression, so a `CASE` or a date function needn't be
-rewritten as calls:
+// Connect to the node on this machine
+const db = connect("http://localhost:8080");
 
-```python
-# Filter, then add columns
-shaped = (
-    db.table("orders")
-    .filter("qty > 1 AND item LIKE 't%'")
-    .with_columns(
-        "qty * price AS total",
-        size="CASE WHEN qty > 2 THEN 'big' ELSE 'small' END",
-    )
-)
+// Spend per user, on orders of more than one, biggest first
+const spend = db
+  .table("orders")
+  .filter(col("qty").gt(1))
+  .groupBy("user")
+  .agg(col("qty").mul(col("price")).sum().alias("spent"), len().alias("n"))
+  .sort("spent", { descending: true });
 
-# Group and aggregate
-shaped.group_by("item").agg("sum(total) AS revenue", "count(*) AS n").rows()
+// Items per city: each order with its user's city, and no city for cy
+const byCity = db
+  .table("orders")
+  .join(db.table("people"), { on: "user", how: "left" })
+  .groupBy("city")
+  .agg(col("qty").sum().alias("items"))
+  .sort("items", { descending: true });
+
+console.log(await spend.rows());
+console.log(await byCity.rows());
 ```
 
-`pondra.sql_expr("…")` makes an expression from a snippet to use in the calls above.
+```text
+[
+  { user: 'bob', spent: 14, n: 1 },
+  { user: 'cy', spent: 9, n: 1 },
+  { user: 'ann', spent: 7, n: 1 }
+]
+[
+  { city: 'Lima', items: 5 },
+  { items: 3 },
+  { city: 'Oslo', items: 3 }
+]
+```
 
-## Use SQL and frames together
+## Get the rows
 
-A frame and a SQL query are interchangeable: `db.sql` gives a frame, and SQL reads your frames by their
-Python names. The rules and examples are on [SQL and Python together](/pondra/guides/sql-and-python/).
+A frame runs when you ask for its rows, and each call runs its statement again. Python's frames have
+`to_pandas()`, `to_polars()`, `collect()`, `rows()`, `item()` and `show()`. JavaScript's have `rows()`,
+`item()`, `show()` and `toArrow()`. The [frames reference](/pondra/reference/frames/#results) says what
+each one returns. A Python frame's `sql` is the statement it runs, so you can read what a chain of methods became.
 
-## Save a frame
+```python
+# The spend as a pandas DataFrame
+print(spend.to_pandas())
 
-<Tabs syncKey="lang">
-  <TabItem label="Frames">
-    ```python
-    # A view, then a table from the same query, then rows appended to it
-    recent = db.table("orders").filter(col("qty") > 1)
-    recent.to_view("recent_orders")  # CREATE OR REPLACE VIEW
-    recent.write_table("big_orders")  # CREATE TABLE … AS SELECT
-    db.table("orders").filter(col("qty") == 1).write_table("big_orders", mode="append")
+# How many orders there are: the one value of a one-row answer
+print(db.table("orders").select(pondra.len().alias("n")).item())
+```
 
-    # Count the rows in each
-    db.sql(
-        """
-        SELECT
-          (SELECT count(*) FROM recent_orders) AS in_view,
-          (SELECT count(*) FROM big_orders) AS in_table
-        """
-    ).rows()
-    ```
-  </TabItem>
-  <TabItem label="SQL">
-    ```sql
-    CREATE OR REPLACE VIEW recent_orders AS
-SELECT *
-FROM orders
-WHERE qty > 1;
-    ```
-  </TabItem>
-</Tabs>
+```text
+  user  spent  n
+0  bob   14.0  1
+1   cy    9.0  1
+2  ann    7.0  1
+5
+```
 
-A view made from a frame is a view like any other: SQL files, psql and BI tools read it by name.
-`to_view(name, temporary=True)` keeps it to your connection, `materialized=True` keeps it up to
-date as rows arrive (see [views](/pondra/guides/views/)), and `write_table` takes
-`mode="create"`, `"append"` or `"overwrite"`. A frame of data that lives only in Python
-(`db.from_arrow(...)`) can't become a view; write it to a table first.
+```js
+import { col, connect, len } from "pondra";
 
-`write_parquet`, `write_csv`, `write_json`, `write_delta` and `write_iceberg` write files and
-other engines' tables, and `db.read_parquet(url)` and its kin read them:
-see [files and other lakes](/pondra/guides/files-and-other-lakes/).
+// Connect to the node on this machine
+const db = connect("http://localhost:8080");
 
-## Change rows
+// How many orders there are: the one value of a one-row answer
+console.log(await db.table("orders").select(len().alias("n")).item());
+```
 
-A frame of a table can also change it, with the same guarantees as `UPDATE`, `DELETE` and `MERGE`.
-Values in `update` are expressions, so wrap a string in `lit`:
+```text
+5
+```
+
+## Change a table
+
+`update`, `delete` and `merge` change the table that a frame of `db.table(name)` reads. Each one is a
+single commit, as the statement it stands for is. The new cities below come from a query, so they
+need no file.
 
 ```python
 people = db.table("people")
 
-# Change one city, then merge the new cities in
+# Ann moves to Bergen
 people.update({"city": lit("Bergen")}, where=col("user") == "ann")
-new = db.from_arrow([{"user": "cy", "city": "Rome"}, {"user": "bob", "city": "Lima"}])
+
+# Bob's city is matched, and cy is added with Rome
+new = db.sql(
+    "SELECT * FROM (VALUES ('bob', 'Lima'), ('cy', 'Rome')) AS t(user, city)"
+)
 (
     people.merge(new, on="user")
     .when_matched_update({"city": col("s.city")})
@@ -273,34 +326,65 @@ new = db.from_arrow([{"user": "cy", "city": "Rome"}, {"user": "bob", "city": "Li
     .run()
 )
 
-# Delete bob, then read the rest
+# Bob leaves, then read the rest
 people.delete(where=col("user") == "bob")
-people.sort("user").rows()
+print(people.sort("user").rows())
 ```
 
 ```text
 [{'user': 'ann', 'city': 'Bergen'}, {'user': 'cy', 'city': 'Rome'}]
 ```
 
-`merge` takes Delta Lake's builder names (`when_matched_update`, `when_matched_delete`,
-`when_not_matched_insert`, `when_not_matched_by_source_delete`); `s` is the source and `t` the
-target. See [changing rows](/pondra/guides/change-rows/).
+```js
+import { col, connect, lit } from "pondra";
 
-## In a notebook
+// Connect to the node on this machine
+const db = connect("http://localhost:8080");
+const people = db.table("people");
 
-With `%load_ext pondra`, a cell can be SQL that names your frames and returns a frame. See
-[notebooks](/pondra/guides/notebooks/).
+// The same steps, on the rows the Python block left: Ann moves to Bergen
+await people.update({ city: lit("Bergen") }, col("user").eq("ann"));
 
-## Where frames differ from Polars
+// Bob comes back with Lima, and cy keeps Rome
+const updates = db.sql(
+  "SELECT * FROM (VALUES ('bob', 'Lima'), ('cy', 'Rome')) AS t(user, city)",
+);
+await people
+  .merge(updates, "user")
+  .whenMatchedUpdate({ city: col("s.city") })
+  .whenNotMatchedInsert()
+  .run();
 
-Frames give Polars' answers where SQL would give another, by writing the difference into the SQL:
-nulls sort first in a sort unless you pass `nulls_last=True`, `/` is a float division, `round`
-rounds halves to even, and `n_unique` counts null as a value.
+// Bob leaves, then read the rest
+await people.delete(col("user").eq("bob"));
+console.log(await people.sort("user").rows());
+```
 
-<Aside type="caution">
+```text
+[ { user: 'ann', city: 'Bergen' }, { user: 'cy', city: 'Rome' } ]
+```
 
-- A frame that has a sort keeps it through the steps after it, until a step groups, joins or drops
-  the sort column, as in Polars.
-- `sample(n)` picks different rows each time. Give `seed=` and it picks the same ones every time.
+The `merge` builder takes Delta Lake's names. `s` is the source and `t` the target.
+[Update, delete and merge](/pondra/guides/change-rows/) shows the same changes in SQL.
 
-</Aside>
+## Good to know
+
+- `first()` and `last()` take the first and last row the node reads, and a `sort` before them doesn't set
+  that order. Use `min` or `max`, or name the order in SQL: `first_value(x ORDER BY y)`.
+- A sort holds through the steps after it that keep the rows in order. A join or a group drops it, as
+  it does in Polars.
+- Frames give Polars' answers where SQL would differ: `/` is a true division, `round` rounds halves to
+  even, and `n_unique` counts null as a value. Nulls sort first unless you pass `nulls_last=True`.
+  The [reference](/pondra/reference/frames/#expressions) lists each one.
+- `sample(n)` picks different rows each time. Pass `seed=` and it picks the same rows every time.
+- JavaScript leaves a null out of its row: cy's row above has no `city` key. Read it as
+  `row.city ?? null`. [JavaScript's rows](/pondra/reference/javascript/#queries) say so too.
+
+## Related
+
+- [Use SQL and Python together](/pondra/guides/sql-and-python/): a query as a frame, a Python table in
+  SQL, and saving a frame as a table or a view.
+- [Frames](/pondra/reference/frames/): every method and expression, with Polars' names.
+- [Frames in JavaScript](/pondra/reference/javascript/#frames): the same pipeline with nodejs-polars'
+  names.
+- [Run PySpark code](/pondra/guides/pyspark/): the same frames under PySpark's names.

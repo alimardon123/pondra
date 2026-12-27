@@ -130,7 +130,10 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     // (the rules that mix up steps they shouldn't: joins whose NULLs match with others, a union's sides, `apart`)
     for r in rules.iter_mut() {
         match r.name() {
-            "push_down_filter" => *r = Arc::new(crate::named_once::Filters(Arc::new(crate::stays::Stays(r.clone())))), // (not into a `Once`: `named_once`; nor those that stay: `stays`)
+            #[cfg(feature = "lake")]
+            "push_down_filter" => *r = Arc::new(crate::named_once::Filters(Arc::new(crate::stays::Stays(Arc::new(crate::kept_plans::Pushed(r.clone())))))), // (not into a `Once`: `named_once`; nor those that stay: `stays`; a parameter's comparison as a value's)
+            #[cfg(not(feature = "lake"))]
+            "push_down_filter" => *r = Arc::new(crate::named_once::Filters(Arc::new(crate::stays::Stays(r.clone())))),
             "optimize_projections" => *r = Arc::new(crate::named_once::Columns(r.clone())), // (a `Once` cut for all its uses together)
             "eliminate_cross_join" => *r = Arc::new(crate::apart::CrossJoins(r.clone())),
             "extract_equijoin_predicate" => *r = Arc::new(crate::apart::Equals(r.clone())),
@@ -2270,7 +2273,7 @@ fn cost(e: &Expr, schema: &DFSchema) -> usize {
                 Ok(t) if t.is_nested() => 8,
                 _ => 1,
             },
-            Expr::Literal(..) | Expr::Alias(_) => 0,
+            Expr::Literal(..) | Expr::Placeholder(_) | Expr::Alias(_) => 0,
             Expr::InList(l) => l.list.len(),
             Expr::ScalarFunction(f) if f.func.name() == crate::multiply::NAME => 1, // (a product, as the `*` it replaces)
             Expr::ScalarFunction(f) if matches!(f.func.name(), crate::divide::NAME | crate::days::NAME) => 1, // (a quotient, as the `/` it replaces; days, as the `-`)
