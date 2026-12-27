@@ -279,6 +279,7 @@ layout engine
 learned engine
 log_rows engine
 long_lists engine
+long_cases engine
 links engine
 lineage engine
 column_lineage engine

@@ -355,7 +355,8 @@ fn analyzer_rules_with(check: bool) -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> 
     let at = rules.iter().position(|r| r.name() == "type_coercion").unwrap_or(0);
     let readers = std::iter::once(crate::quoted::IN_LISTS).chain(crate::registry::get().find::<crate::casts::CastReaders>().into_iter().flat_map(|r| r.0.iter().copied())).collect();
     let before: Vec<Arc<dyn Looks>> = vec![
-        Arc::new(WholeLiterals), // (first: WiderWins and type coercion see whole decimals)
+        Arc::new(crate::long_cases::LongCases), // (first: the rest then read one call)
+        Arc::new(WholeLiterals), // (before the rest: WiderWins and type coercion see whole decimals)
         Arc::new(crate::lateral::Lateral), // (before type coercion, as the analyzer's own: a function's rows of a column, one pass)
         Arc::new(crate::unnest_rows::UnnestRows), // (beside Lateral: a volatile item beside an unnest is drawn for each row the unnest makes)
         Arc::new(crate::quoted_numbers::Quoted), // (before type coercion: a LIMIT's or a window's offset written as text)

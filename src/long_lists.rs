@@ -5,6 +5,7 @@
 //! cast is one constant, read whole. Both are the same list: its items' type is the one `make_array` finds.
 
 use crate::optimize::{any_exec, execs_up, PhysicalLooks};
+use datafusion::arrow::array::Array;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::common::{Result, ScalarValue};
@@ -76,8 +77,9 @@ impl VisitorMut for Values {
     }
 
     fn pre_visit_table_factor(&mut self, f: &mut ast::TableFactor) -> ControlFlow<()> {
-        if let ast::TableFactor::Derived { subquery, alias: Some(alias), .. } = f && alias.name.value == crate::rules::rows::LISTED {
-            self.stays(subquery);
+        match f {
+            ast::TableFactor::Derived { subquery, alias: Some(alias), .. } if alias.name.value == crate::rules::rows::LISTED => self.stays(subquery),
+            _ => {}
         }
         ControlFlow::Continue(())
     }
@@ -90,10 +92,13 @@ impl VisitorMut for Values {
     }
 
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-        if let Expr::InSubquery { subquery: q, .. } | Expr::Subquery(q) = e && matches!(*q.body, ast::SetExpr::Values(_)) {
-            let from = crate::text::derived(crate::text::query_of(std::mem::replace(&mut *q.body, crate::text::select_of(vec![], vec![], None))), "__l", vec![]);
-            let all = ast::SelectItem::Wildcard(ast::WildcardAdditionalOptions::default());
-            *q.body = crate::text::select_of(vec![all], vec![from], None);
+        match e {
+            Expr::InSubquery { subquery: q, .. } | Expr::Subquery(q) if matches!(*q.body, ast::SetExpr::Values(_)) => {
+                let values = std::mem::replace(&mut *q.body, crate::text::select_of(vec![], vec![], None));
+                let all = ast::SelectItem::Wildcard(ast::WildcardAdditionalOptions::default());
+                *q.body = crate::text::select_of(vec![all], vec![crate::text::derived(crate::text::query_of(values), "__l", vec![])], None);
+            }
+            _ => {}
         }
         ControlFlow::Continue(())
     }
@@ -115,8 +120,8 @@ pub(crate) fn of_rows(body: &mut ast::SetExpr) {
     let Ok(mut made) = crate::parsed::query(&sql) else { return };
     let mut columns = columns.into_iter();
     let _ = crate::walk::visit_expressions_mut(&mut made, |e| {
-        if matches!(e, Expr::Value(_)) && let Some((text, of)) = columns.next() {
-            *e = cast(text, of);
+        if matches!(e, Expr::Value(_)) {
+            columns.next().into_iter().for_each(|(text, of)| *e = cast(text, of));
         }
         ControlFlow::<()>::Continue(())
     });
