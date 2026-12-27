@@ -43,22 +43,23 @@ const plainTables = definePlugin({
   },
 });
 
-const theme = (type, { ink, quiet, word, text, call }) => new ExpressiveCodeTheme({
+const theme = (type, { ink, quiet, word, text, call, strong }) => new ExpressiveCodeTheme({
   name: `pondra-${type}`,
   type,
-  colors: { 'editor.background': type === 'dark' ? '#0F1A17' : '#F1F7F4', 'editor.foreground': ink },
+  colors: { 'editor.background': type === 'dark' ? '#0F1A17' : '#FFFFFF', 'editor.foreground': ink },
   settings: [
     { settings: { foreground: ink } },
     { scope: ['comment', 'punctuation.definition.comment'], settings: { foreground: quiet } },
-    { scope: ['keyword', 'storage', 'constant.language', 'keyword.operator.word', 'entity.name.tag', 'support.type.property-name'], settings: { foreground: word } },
+    { scope: ['keyword', 'storage', 'constant.language', 'keyword.operator.word', 'entity.name.tag', 'support.type.property-name'], settings: { foreground: word, ...(strong && { fontStyle: 'bold' }) } },
     { scope: ['keyword.operator', 'keyword.operator.assignment'], settings: { foreground: ink } },
     { scope: ['string', 'punctuation.definition.string', 'string.unquoted.heredoc'], settings: { foreground: text } },
     { scope: ['entity.name.function', 'support.function', 'meta.function-call.generic', 'constant.numeric'], settings: { foreground: call } },
   ],
 });
 
+// (`strong`: the words that make a statement are bold, where dark letters on a light page need the weight)
 const DARK = { ink: '#E4EEEB', quiet: '#9DB0AA', word: '#7CC7DD', text: '#E0B96A', call: '#4FD0B2' };
-const LIGHT = { ink: '#1B4238', quiet: '#587067', word: '#0A6B58', text: '#666000', call: '#1A6675' };
+const LIGHT = { ink: '#0B2A22', quiet: '#4B6158', word: '#00604B', text: '#A03C00', call: '#005C86', strong: true };
 
 export default defineEcConfig({
   themes: [theme('dark', DARK), theme('light', LIGHT)],
