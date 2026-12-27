@@ -1501,7 +1501,7 @@ fn spec_planned<'a>(c: &'a ast::CreateTable, from: &'a Lake, files: bool, scope:
 /// `c` with each table it is LIKE written out as the columns it stands for (None: it is LIKE none): `CREATE TABLE t LIKE s`,
 /// and Postgres's `(LIKE s [INCLUDING … | EXCLUDING …], …)` among columns of its own, at their place. A table's are its own
 /// definition's, read back (`objects::table_sql`, `rules::create::like_that`), a view's or a file's those a SELECT of it gives.
-async fn liked(c: &ast::CreateTable, from: &Lake, scope: &crate::rights::Scope) -> Result<Option<ast::CreateTable>> {
+pub(crate) async fn liked(c: &ast::CreateTable, from: &Lake, scope: &crate::rights::Scope) -> Result<Option<ast::CreateTable>> {
     use crate::rules::create::{carried, carry, like, like_that, Taken};
     let whole = match &c.like {
         Some(ast::CreateTableLikeKind::Plain(l) | ast::CreateTableLikeKind::Parenthesized(l)) => Some(&l.name),
@@ -1554,13 +1554,8 @@ async fn definition_of(from: &Lake, table: &ast::ObjectName, taken: crate::rules
         return Ok((read(&sql)?, BTreeMap::new()));
     }
     if let Ok((other, local)) = crate::ddl::resolve(from, &name).await {
-        let lake = other.as_deref().unwrap_or(from);
-        // (as the open transaction has it: one it made or altered; one it dropped, the SELECT above refused)
-        let meta = match crate::txn::own_in(lake, &local) {
-            Some(own) => own,
-            None => lake.cat.get::<TableMeta>(&table_key(&local)).await?.map(Arc::new),
-        };
-        if let Some(m) = meta {
+        // (as the open transaction has it: one it made or altered)
+        if let Some(m) = entry_as_read(from, other.as_deref(), &local).await? {
             if taken.indexes && !m.merge.is_empty() {
                 return Err(crate::codes::coded("0A000", format!("LIKE {name} INCLUDING INDEXES: {name} adds up the rows of a key as they come; use SHOW CREATE TABLE {name}, or EXCLUDING INDEXES")));
             }

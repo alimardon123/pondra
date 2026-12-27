@@ -115,7 +115,7 @@ mod dialect {
         // (`CREATE TABLE a (LIKE b INCLUDING ALL)`: `like_table`)
         let like = |sql: &str| crate::text::contains_ci(sql, "CREATE TABLE") && ["(LIKE ", ", LIKE "].iter().any(|l| crate::text::contains_ci(sql, l));
         // (a query's `WITH [NO] DATA`: `with_data`)
-        let data = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: NO ") || e.contains("found: DATA ")) && crate::text::contains_ci(sql, "DATA");
+        let data = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if ["NO", "DATA", "WITH"].iter().any(|w| e.contains(&format!("found: {w} ")))) && ["WITH DATA", "WITH NO DATA"].iter().any(|w| crate::text::contains_ci(sql, w));
         // (`CREATE TABLE t (a, b) AS query`, a list of names alone: `names_alone`)
         let named = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("a data type name, found: ")) && crate::text::contains_ci(sql, " AS ");
         for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
