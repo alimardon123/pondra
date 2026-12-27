@@ -4,8 +4,6 @@ description: Every path of a Pondra node's HTTP API, with its options, the role 
 tableOfContents: { maxHeadingLevel: 2 }
 ---
 
-import { Aside } from '@astrojs/starlight/components';
-
 A node answers HTTP on port 8080. The Python and JavaScript clients, the shell and the console all use these paths, so
 `curl` can do whatever they do. Any node of a cluster takes any request.
 
@@ -88,7 +86,9 @@ The `typed` and `agent` forms give the id, in `pages`. [Read a long answer in pa
 ### `POST /append/{table}`
 
 The body is a JSON object on each line, or an Arrow stream with the header `Content-Type: application/vnd.apache.arrow.stream`.
-A column you leave out takes its default, or null.
+A column you leave out takes its default, or null. A value is read as `INSERT` reads its text, so `1.256` in a
+`DECIMAL(9,2)` column is `1.26` and `"2 Jan 2024"` is a day. A `BYTEA` is its bytes in hexadecimal, `"616263"`, and a
+number in a `TIMESTAMP` column counts microseconds since 1970.
 
 **When to use it:** a program or a device that sends rows as they happen.
 
@@ -97,6 +97,7 @@ A column you leave out takes its default, or null.
 | `producer` | a name for the writer. Without it, rows sent twice are added twice |
 | `seq` | the writer's count of its appends to this table, from 1. The same number sent again changes nothing |
 | `prev` | appends only if the writer's last `seq` was this one |
+| `ignore_unknown` | `true` leaves out a name the table has no column for. Without it, such a name is an error |
 
 ```bash
 # Two rows, then the same request again
@@ -123,9 +124,8 @@ curl -s 'localhost:8080/append/events?producer=till&seq=1' \
 | `row` | where the rows start among the table's rows in `seg` |
 | `ms`, `block` | the commit time and the row ids that a reservation took, or 0 |
 
-<Aside type="caution">
-A name in the row that the table doesn't have is left out, with no error. Write each name just as the table has it.
-</Aside>
+A name that the table has no column for is an error with the code `42703`, and nothing is written, so a misspelt name
+never loses its values.
 
 A value that breaks a `UNIQUE` rule is an error: `409`, with the code `23505`.
 
