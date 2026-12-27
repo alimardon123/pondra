@@ -163,7 +163,8 @@ reads the clock in that zone.
 | `MAP(K, V)` | | values of type `V` under keys of type `K`, never NULL |
 
 A key a map does not have reads as NULL. `map(keys, values)` makes a map from two lists. A cast to a list, a struct
-or a map casts each value inside it: `[2.5, 3.5]::INT[]` is `[3, 4]`, since a number cast to an integer is rounded.
+or a map casts each value inside it: `[2.5, 3.5]::INT[]` is `[3, 4]`, since a number cast to an integer is rounded, and
+`['north', 'south']::VARCHAR(2)[]` is `['no', 'so']`.
 
 ```sql
 -- A list of scores, a struct and a map, each in its own column
@@ -310,6 +311,7 @@ A plain number is a `BIGINT` and a number with a point is a `DECIMAL`, as above.
 - `0x1F`, `0o17` and `0b101` are whole numbers in hexadecimal, octal and binary (31, 15 and 5).
 - `1_000_000` is a number with its digits grouped. A text such as `'0x1F'` or `'1_000'` reads as a number too.
 - `X'1F20'` is bytes, and `N'gift'` is the text `gift`.
+- A text goes on in the next line's: `'a'`, a line end and `'b'` are `'ab'`. `U&'d\0061t'` is `dat`, by the letters' numbers.
 - `DATE '2024-01-05'`, `TIME '10:30'`, `TIMESTAMP '2024-01-05 10:30'` and `TIMESTAMPTZ '2024-01-05 10:30+02'` are
   dates and times. `INTERVAL '1 hour'` is a span, and a bare `INTERVAL '5'` is 5 seconds.
 - A text reads as an interval too: `'3 days 04:05:06'` is 3 days and a clock, and `'1.5 days'` is a day and 12 hours.

@@ -20,6 +20,9 @@ What follows is what you may have to change when you come from 0.90.
   refused** (`42809`). `round(sum(x), 2) FILTER (WHERE paid)` gave the sum of every row. Put the clause inside, with
   the total: `round(sum(x) FILTER (WHERE paid), 2)`.
 - **`count(DISTINCT *)` is refused** (`42601`). `count(DISTINCT t.*)` counts the different rows of a table `t`.
+- **A `JOIN` with neither `ON` nor `USING` is refused** (`42601`). It gave every pair of rows. Write the key, or `CROSS JOIN`.
+- **`position(a, b)` with a comma is refused** (`42601`), as it reads either way round. Write `position(a IN b)`, or
+  `strpos(text, what)`.
 - **A key of `pondra.toml` that isn't known is refused**, and the error names the one it means. `[branch]` describes
   every branch, in place of `[env.dev]`.
 - **A migration is known by what it says.** One that was edited after it ran is refused by name, and so is a new one that

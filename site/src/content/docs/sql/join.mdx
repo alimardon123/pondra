@@ -888,8 +888,9 @@ ORDER BY u.name;
 - A condition on the right table in `WHERE` also drops the rows with no match, since NULL is not true. In
   `LEFT JOIN users u … WHERE u.name <> 'bob'`, the order with no user goes too. Put the condition in `ON`
   to keep those rows.
-- A `JOIN` with neither `ON` nor `USING` is a cross join: every pair of rows. Give the key, or write `CROSS
-  JOIN` so the reader sees it.
+- A `JOIN` with neither `ON` nor `USING` is refused (`42601`), as Postgres refuses it. Give the key, or write `CROSS JOIN` for
+  every pair of rows. A join to `unnest(…)`, a table function or a `LATERAL` subquery needs none. In
+  [Spark SQL](/pondra/guides/pyspark/), a `JOIN` alone stays Spark's cross join.
 - `NATURAL JOIN` joins on every column the two tables share. A column added later with a name that matches
   changes the answer, so write `USING` for the key you mean.
 - Two tables of one name in two schemas, as `FROM orders JOIN staging.orders`, are two tables: say the schema of each

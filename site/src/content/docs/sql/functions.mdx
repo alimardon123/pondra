@@ -1039,7 +1039,7 @@ of them round or divide differently, the table says which is which.
 | `bar(x, min, max[, width])` | a bar of blocks, as long as `x` is between `min` and `max` | `bar(5, 0, 10, 10)` is `█████` |
 | `xor(a, b)`, `a # b` | bitwise XOR, as Postgres writes `#` | `6 # 3` is `5` |
 | `~x` | bitwise NOT, in the type of `x` | `~5` is `-6` |
-| `\|/ x`, `\|\|/ x`, `@ x` | square root, cube root and absolute value | `\|/ 16` is `4.0`; `@ -4` is `4` |
+| `\|/ x`, `\|\|/ x`, `@ x` | square root, cube root and absolute value. A name needs a blank or brackets after the `@` | `\|/ 16` is `4.0`; `@ -4` is `4` |
 | `x BETWEEN SYMMETRIC a AND b` | `x` between the two bounds, whichever is the greater | `5 BETWEEN SYMMETRIC 9 AND 2` is `true` |
 | `md5_number_lower(s)`, `md5_number_upper(s)` | the two halves of an md5 as `UBIGINT`s | `md5_number_lower('a')` is `7000413967451013937` |
 | `parse_formatted_bytes(s)` | a size written with a unit, as bytes | `parse_formatted_bytes('1.5 GB')` is `1500000000` |

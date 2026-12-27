@@ -110,7 +110,7 @@ SELECT * FROM grid ORDER BY shop;
 
 ```sql norun
 -- One column for each value, one row for each group
-PIVOT table ON column [IN (value, …)] [USING aggregate [AS name], …]
+PIVOT table ON column [IN (value, …)], … [USING aggregate [AS name], …]
   [GROUP BY column, …] [ORDER BY …] [LIMIT n];
 
 -- The same, in the standard form
@@ -120,12 +120,16 @@ FROM table PIVOT (aggregate [AS name], … FOR column IN (value, …));
 UNPIVOT table ON column, … [INTO NAME name VALUE name]
   [ORDER BY …] [LIMIT n];
 
+-- One row for each group of columns, with a value column for each of the group
+UNPIVOT table ON (column, …) [AS label], … INTO NAME name VALUE (name, …);
+
 -- The same, in the standard form, with NULLs kept or left out
 FROM table UNPIVOT [INCLUDE NULLS | EXCLUDE NULLS]
   (value FOR name IN (column, …));
 ```
 
-A `PIVOT` takes one column after `ON`. An `UNPIVOT` takes the columns it turns into rows.
+A `PIVOT` takes the columns whose values become columns. An `UNPIVOT` takes the columns it turns into rows. Both stand
+wherever a query may.
 
 | Option | What it does |
 |---|---|
@@ -249,6 +253,38 @@ Each aggregate in `USING` makes a column for each value. Its column is named for
 +-------+------------+--------+-----------+-------+
 ```
 
+### Several columns
+
+With several columns after `ON`, each value of the first makes a column with each value of the next. Its column is named for
+both, such as `north_tea`.
+
+**When to use it:** a report that compares each item in each shop, side by side.
+
+<Ways
+  ours
+  sql={`-- Each shop's cake and tea, side by side
+    PIVOT (SELECT shop, item, amount FROM sales)
+      ON shop IN ('north', 'south'), item IN ('cake', 'tea')
+      USING sum(amount);`}
+/>
+
+```text
+filled
+```
+
+In brackets, the columns are read together: only the pairs that the rows hold make a column.
+
+```sql
+-- One column for each pair of shop and item sold
+PIVOT (SELECT shop, item, qty FROM sales)
+  ON (shop, item)
+  USING sum(qty);
+```
+
+```text
+filled
+```
+
 ### Group the rows
 
 `GROUP BY` names the columns that make one row. The aggregates work out each group.
@@ -313,8 +349,8 @@ Each aggregate in `USING` makes a column for each value. Its column is named for
 
 ### Values the query finds
 
-Leave out `IN` and the query finds the values in the data when it runs. The columns then follow the data, in
-alphabetical order.
+Leave out `IN` and the query finds the values in the data when it runs. The columns then follow the data, in the order
+of the values: texts by the alphabet, and numbers by size, so `2` comes before `10`.
 
 **When to use it:** you look at data whose items you don't know yet.
 
@@ -367,6 +403,28 @@ alphabetical order.
 | north | 4.5  |     | 10.5 |
 | south |      | 9.0 | 3.5  |
 +-------+------+-----+------+
+```
+
+### A pivot inside a query
+
+A `PIVOT` stands wherever a query may: in brackets, in a `WITH`, after `CREATE TABLE … AS` and in an `INSERT`.
+
+**When to use it:** the grid is a step, and you filter it or join it next.
+
+<Ways
+  ours
+  sql={`-- The shops that sold more tea than cake
+    WITH wide AS (
+      PIVOT sales ON item USING sum(amount) GROUP BY shop
+    )
+    SELECT shop, tea, cake
+    FROM wide
+    WHERE tea > coalesce(cake, 0)
+    ORDER BY shop;`}
+/>
+
+```text
+filled
 ```
 
 ### The standard form of PIVOT
@@ -646,6 +704,56 @@ name them.
 +-------+------+-------+
 ```
 
+### Every column but some
+
+`*` is every column, and `EXCLUDE` leaves some out. A pattern takes the columns it matches: `ON COLUMNS('t.*')`.
+
+**When to use it:** the grid has many columns, or gets new ones.
+
+<Ways
+  sql={`-- Every column but the shop's name
+    UNPIVOT grid ON * EXCLUDE (shop)
+      INTO NAME item VALUE total
+    ORDER BY shop, item;`}
+/>
+
+```text
+filled
+```
+
+### Several values in a row
+
+Columns in brackets go into one row together. `VALUE (…)` names one new column for each of them, and `AS` the group.
+
+**When to use it:** a sheet that repeats the same few columns for each month or quarter.
+
+```sql
+-- Sales and costs, two columns for each quarter
+CREATE OR REPLACE TABLE quarters (
+  shop     VARCHAR,
+  q1_sales INT,
+  q1_cost  INT,
+  q2_sales INT,
+  q2_cost  INT
+);
+
+INSERT INTO quarters VALUES
+  ('north', 100, 60, 120, 70),
+  ('south', 80, 50, 90, 40);
+
+-- One row for each shop and quarter
+UNPIVOT quarters
+  ON (q1_sales, q1_cost) AS q1, (q2_sales, q2_cost) AS q2
+  INTO NAME quarter VALUE (sales, cost)
+ORDER BY shop, quarter;
+```
+
+```text
+filled
+```
+
+A row goes when any of its values is NULL. `UNPIVOT … INCLUDE NULLS` in the standard form keeps it.
+
 ### The standard form of UNPIVOT
 
 `FROM … UNPIVOT (…)` is the form the SQL standard writes. It takes the value column and the name column
@@ -740,9 +848,10 @@ ORDER BY shop, item;
 ## Good to know
 
 - Without `IN (…)`, a `PIVOT` first runs a query to find the values. Name them when the columns must stay the same.
-- `PIVOT … ON` takes one column. `ON item, qty` is a syntax error.
-- The `ON` form is a statement of its own. `CREATE VIEW … AS PIVOT` is a syntax error too: in a view or a table,
-  write the standard `FROM … PIVOT (…)` form.
+- A view over a `PIVOT` without `IN (…)` finds its values each time it is read. A materialized view needs them named, and is
+  refused without (`0A000`).
+- `PIVOT t USING sum(x) GROUP BY g`, with no `ON`, is the plain totals of each group.
+- A `PIVOT` makes at most 10,000 columns, one for each value and aggregate. Past that it is refused (`54011`).
 - Without `GROUP BY`, every column the pivot doesn't turn into a column makes its own rows. A `qty` column in the
   source splits each shop into one row for each quantity.
 - A cell with no row in the group is NULL. A `count(*)` shows `0` there instead.

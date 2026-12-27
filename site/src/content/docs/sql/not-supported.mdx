@@ -109,6 +109,8 @@ These are the clauses of other databases that people write most, with the same t
 | `UPDATE t JOIN u … SET …` | MySQL | `UPDATE t SET … FROM u WHERE …` |
 | `DELETE t FROM t JOIN u …` | MySQL | `DELETE FROM t USING u WHERE …` |
 | `ALTER TABLE t CHANGE …` | MySQL | `RENAME COLUMN`, then `ALTER COLUMN … TYPE` |
+| `position(text, what)` | MySQL | `position(what IN text)` or `strpos(text, what)` |
+| `t ANY JOIN u ON …` | ClickHouse | `t JOIN (SELECT DISTINCT ON (key) * FROM u) AS u ON …` |
 | `INDEX (a)` or `KEY k (a)` in the list of columns | MySQL | `CREATE INDEX k ON t (a)` after it |
 | `DATABASE()`, `USER()` | MySQL | `current_database()`, `current_user` |
 | `CROSS APPLY (…)`, `OUTER APPLY (…)` | SQL Server | `CROSS JOIN LATERAL (…) AS x`, `LEFT JOIN LATERAL (…) AS x ON true` |
