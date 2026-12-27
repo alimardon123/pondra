@@ -2628,6 +2628,75 @@ pub(crate) fn lambda_params(l: &LambdaFunction) -> Vec<String> {
     ps.iter().map(|p| p.name.value.to_lowercase()).collect()
 }
 
+/// The names `node`'s expressions read alone or before a dot, in lower case, added to `names`.
+pub(crate) fn names_read(node: &impl Visit, names: &mut HashSet<String>) {
+    let _ = crate::walk::visit_expressions(node, |e| {
+        if let Expr::Identifier(i) = e {
+            names.insert(i.value.to_lowercase());
+        } else if let Expr::CompoundIdentifier(ids) = e {
+            names.extend(ids.first().map(|i| i.value.to_lowercase()));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
+/// `node` with a name of its own for a lambda's parameter (`x_1`) before the names in `given` are put as their values, which read the
+/// names in `read`: the values go in the lambda's body and still mean what they meant outside, so `x -> x + b` with a column `x`
+/// for `b` is `x_1 -> x_1 + x`. A lambda that reads none of `given` keeps its text, which a GROUP BY may say again. One whose parameter
+/// is itself in `given` is told apart where `all`: what puts the values there doesn't see that the lambda hides it.
+pub(crate) fn lambdas_apart(node: &mut impl VisitMut, given: &HashSet<String>, read: &HashSet<String>, all: bool) {
+    // (from the inside out: once the lambdas in a lambda have names of their own, each `x` left in it is its own)
+    let _ = crate::walk::visit_expressions_mut(node, |e| {
+        let Expr::Function(f) = e else { return ControlFlow::<()>::Continue(()) };
+        let name = f.name.0.last().and_then(|p| p.as_ident()).map(ident).unwrap_or_default();
+        let (takes, may) = (crate::grouping::LAMBDAS.contains(&name.as_str()), crate::grouping::OTHER_LAMBDAS.contains(&name.as_str()));
+        let FunctionArguments::List(l) = &mut f.args else { return ControlFlow::Continue(()) };
+        for (k, a) in l.args.iter_mut().enumerate().filter(|_| takes || may) {
+            let FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) = a else { continue };
+            let Some(Expr::Lambda(l)) = lambda(x).or_else(|| matches!(x, Expr::Lambda(_)).then(|| x.clone())) else { continue };
+            let (mut params, mut body) = (lambda_params(&l), HashSet::new());
+            names_read(&*l.body, &mut body);
+            // (an arrow may be JSON's in a function of the user's, `apply('v', doc -> k)`, and in a call's first argument, which a dot
+            // call's lambda is)
+            let own = params.iter().any(|p| body.contains(p));
+            if !own && (k == 0 || !takes && params.iter().any(|p| given.contains(p))) {
+                continue;
+            }
+            let reads_one = body.iter().any(|n| given.contains(n) && !params.contains(n));
+            params.retain(|p| reads_one && read.contains(p) || all && given.contains(p));
+            if params.is_empty() {
+                continue;
+            }
+            let mut used: HashSet<String> = given.union(read).cloned().collect();
+            names_read(&*x, &mut used);
+            let own: HashMap<String, String> = params.into_iter().filter_map(|p| {
+                let name = (1..).map(|n| format!("{p}_{n}")).find(|n| !used.contains(n))?;
+                used.insert(name.clone());
+                Some((p, name))
+            }).collect();
+            let named = |i: &mut Ident| {
+                if let Some(name) = own.get(&i.value.to_lowercase()) {
+                    i.value.clone_from(name);
+                }
+            };
+            // (one still written as JSON's arrow holds its parameters as expressions too)
+            let _ = crate::walk::visit_expressions_mut(x, |e| {
+                match e {
+                    Expr::Identifier(i) => named(i),
+                    Expr::CompoundIdentifier(ids) => ids.first_mut().into_iter().for_each(named),
+                    Expr::Lambda(l) => match &mut l.params {
+                        OneOrManyWithParens::One(p) => named(&mut p.name),
+                        OneOrManyWithParens::Many(ps) => ps.iter_mut().for_each(|p| named(&mut p.name)),
+                    },
+                    _ => {}
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+        ControlFlow::Continue(())
+    });
+}
+
 impl Visitor for Reads<'_> {
     type Break = ();
 
@@ -5715,6 +5784,9 @@ fn with_aliases(s: &mut Select, cols: &[Column]) -> Result<()> {
 /// Each name of an alias in `named` read in an expression of the select's own (`lateral`, `with_aliases`) as the
 /// alias's expression.
 fn put(named: &HashMap<String, Expr>, e: &mut Expr) {
+    let (given, mut read) = (named.keys().map(|k| k.to_lowercase()).collect(), HashSet::new());
+    named.values().for_each(|x| names_read(x, &mut read));
+    lambdas_apart(e, &given, &read, false);
     read_as(e, &|i| meant(named, i).map(|(_, x)| Expr::Nested(Box::new(x.clone()))));
 }
 
@@ -5995,7 +6067,7 @@ pub fn lambdas(sql: &str, tree: Option<&crate::context::Parsed>) -> Option<dataf
         Some(tree) => (**tree).as_ref().ok()?.clone(), // (its own copy of the parse handed down)
         None => crate::parsed::generic(sql).ok()?, // (the statement's kept parse, its own copy)
     };
-    let [stmt @ (Statement::Query(_) | Statement::Explain { .. } | Statement::Prepare { .. })] = stmts.as_mut_slice() else { return None };
+    let [stmt @ (Statement::Query(_) | Statement::Insert(_) | Statement::Explain { .. } | Statement::Prepare { .. })] = stmts.as_mut_slice() else { return None };
     let mut found = false;
     let _ = crate::walk::visit_expressions_mut(stmt, |e| {
         let mut with_index = None;

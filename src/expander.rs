@@ -926,6 +926,10 @@ impl<'a> Expander<'a> {
             }
         }
         let values = typed(r, values)?;
+        // (a lambda's parameter hides one of the function's, and takes no name that an argument reads)
+        let (given, mut read) = (values.keys().map(|k| k.to_lowercase()).collect(), std::collections::HashSet::new());
+        values.values().for_each(|v| crate::friendly::names_read(v, &mut read));
+        crate::friendly::lambdas_apart(&mut body, &given, &read, true);
         let param = |e: &Expr| match e {
             Expr::Identifier(i) => values.get_key_value(&ident(i)),
             Expr::Value(v) => match &v.value {

@@ -11,6 +11,7 @@ use datafusion::arrow::compute::kernels::numeric;
 use datafusion::arrow::datatypes::{i256, DataType, Decimal128Type, Field, FieldRef, Int64Type, Schema, UInt64Type};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::config::ConfigOptions;
+use datafusion::common::metadata::FieldMetadata;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
 use datafusion::common::{DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::{AggregateFunction, ScalarFunction};
@@ -724,14 +725,15 @@ fn column(e: &Expr) -> bool {
 /// A value written down, and no NULL.
 fn known(e: &Expr) -> bool { matches!(e, Expr::Literal(v, _) if !v.is_null()) }
 
-/// `e` as the call that refuses, where it is a constant's arithmetic past its type; None otherwise.
+/// `e` as the call that refuses, where it is a constant's arithmetic past its type, or a lambda's call over constants as its answer
+/// (`over_constants`); None otherwise.
 pub(crate) fn overflowed(e: &Expr, schema: &DFSchema) -> Option<Expr> {
     if !arithmetic(e) {
         return None; // (every expression of a plan that has one comes here: a `/` of two constants is no overflow)
     }
     let t = e.get_type(schema).ok()?;
     if matches!(e, Expr::HigherOrderFunction(_)) {
-        return refusal(over_constants(e)?, &t);
+        return over_constants(e, schema);
     }
     let value = |x: &Expr| crate::optimize::constant_over(x, schema);
     if let (DataType::Decimal128(38, _), Expr::BinaryExpr(b)) = (&t, e) {
@@ -767,16 +769,27 @@ pub(crate) fn overflowed(e: &Expr, schema: &DFSchema) -> Option<Expr> {
     refusal(format!("{} out of range: {text}", crate::type_names::name(&t)), &t)
 }
 
-/// Why `e`, a call whose lambda is worked out over constants, is refused for a number past its type; None where it isn't.
-fn over_constants(e: &Expr) -> Option<String> {
+/// `e`, a call whose lambda is worked out over constants, as its answer, or as the call that refuses a number past its type: worked out
+/// here, as DataFusion's own folding of it wraps such a number, inside a TRY too. None where it can't be: volatile, or refused otherwise.
+fn over_constants(e: &Expr, schema: &DFSchema) -> Option<Expr> {
     if e.is_volatile() {
         return None;
     }
     let none = DFSchema::empty();
+    let field = e.to_field(schema).ok()?.1;
     let e = create_physical_expr(e, &none, &Default::default(), &Default::default()).ok()?; // (one inside another's lambda, which reads that one's item, has no such plan: the outer one is asked)
     let row = RecordBatch::try_new_with_options(Arc::clone(none.inner()), vec![], &RecordBatchOptions::new().with_row_count(Some(1))).ok()?;
-    let said = anyhow::Error::from(checked(&e, none.as_arrow(), false).ok()?.data.evaluate(&row).err()?);
-    (crate::codes::of(&said) == "22003").then(|| crate::codes::words(&said))
+    match checked(&e, none.as_arrow(), false).ok()?.data.evaluate(&row) {
+        Ok(value) => {
+            let value = ScalarValue::try_from_array(&value.into_array(1).ok()?, 0).ok()?;
+            let mark = (!field.metadata().is_empty()).then(|| FieldMetadata::from(field.as_ref()));
+            (value.data_type() == *field.data_type()).then_some(Expr::Literal(value, mark))
+        }
+        Err(refused) => {
+            let refused = anyhow::Error::from(refused);
+            (crate::codes::of(&refused) == "22003").then(|| refusal(crate::codes::words(&refused), field.data_type()))?
+        }
+    }
 }
 
 /// The call that refuses with `why` in the place of a value of type `t`.

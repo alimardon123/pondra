@@ -2404,7 +2404,7 @@ const PRIVILEGE_CALLS: [(&str, &str, usize); 10] = [("has_table_privilege", "tab
 /// The roles `sql` asks of by them, where it writes each as a string; None where one is anything else (a column, an oid, a
 /// parameter), which may be any role.
 fn roles_asked(sql: &str) -> Option<BTreeSet<String>> {
-    let stmts = parsed(sql)?;
+    let (stmts, _) = parsed(sql)?;
     let mut roles = BTreeSet::new();
     let all_written = crate::walk::visit_expressions(&stmts, |e| {
         let ast::Expr::Function(ast::Function { name, args: ast::FunctionArguments::List(given), .. }) = e else { return ControlFlow::Continue(()) };
@@ -3270,9 +3270,17 @@ pub(crate) fn driver_query(sql: &str) -> Option<String> {
 
 /// A catalog query's text parsed as Postgres's, and one that dialect refuses as Pondra's own: a `t.* EXCLUDE (k)`, which a user
 /// may write, and which the front writes for the `*` of a join by names (`using.rs`) before a door but the port reads the text.
-fn parsed(sql: &str) -> Option<Vec<ast::Statement>> {
+/// With whether Postgres's dialect read it.
+fn parsed(sql: &str) -> Option<(Vec<ast::Statement>, bool)> {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    Parser::parse_sql(&PostgreSqlDialect {}, sql).and_then(crate::parsed::settled).or_else(|_| crate::parsed::generic(&crate::grouping::text(sql))).ok()
+    let generic = || crate::parsed::generic(&crate::grouping::text(sql)).ok();
+    // (Postgres has no lambdas: its dialect reads `list_transform(l, x -> x + 1)` with JSON's arrow, `(x -> x) + 1`)
+    let lambdas = sql.contains("->") && crate::text::contains_any_ci(sql, crate::grouping::LAMBDAS);
+    let postgres = || Parser::parse_sql(&PostgreSqlDialect {}, sql).and_then(crate::parsed::settled).ok();
+    match lambdas.then(generic).flatten() {
+        Some(stmts) => Some((stmts, false)),
+        None => postgres().map(|stmts| (stmts, true)).or_else(|| Some((generic()?, false))),
+    }
 }
 
 /// `sql` with what only Postgres says said so DataFusion takes it: catalog tables by their
@@ -3280,7 +3288,7 @@ fn parsed(sql: &str) -> Option<Vec<ast::Statement>> {
 /// `current_user` as the user, but in what the statement stores for others to read (`path::keeps`). Unchanged if it doesn't
 /// parse (`parsed`).
 pub fn rewrite(sql: &str, user: &str, schema: &str) -> String {
-    let Some(mut stmts) = parsed(&plain_any(sql)) else { return sql.to_string() };
+    let Some((mut stmts, postgres)) = parsed(&plain_any(sql)) else { return sql.to_string() };
     let mut r = Rewriter { user: if user.is_empty() { "pondra" } else { user }, schema, aliases: Aliases::default(), tableoids: crate::text::contains_ci(sql, "tableoid"), keeps: Default::default() };
     for s in stmts.iter_mut() {
         let _ = crate::walk::visit(&*s, &mut r.aliases);
@@ -3295,7 +3303,9 @@ pub fn rewrite(sql: &str, user: &str, schema: &str) -> String {
             *t = name;
         }
     }
-    crate::grouping::printable(&mut stmts); // (read in Postgres's dialect, and the print is read in Pondra's own)
+    if postgres {
+        crate::grouping::printable(&mut stmts); // (the print is read in Pondra's own)
+    }
     stmts.iter().map(crate::text::sql).collect::<Vec<_>>().join("; ")
 }
 
@@ -3814,7 +3824,7 @@ fn split_and(e: ast::Expr, out: &mut Vec<ast::Expr>) {
 /// A query whose FROM gives no row (`reads_nothing`: psql's policies, publications…), whose SQL
 /// DataFusion may not plan: its columns' names, for an empty answer.
 pub fn empty_answer(sql: &str) -> Option<Vec<String>> {
-    let stmts = parsed(sql)?;
+    let (stmts, _) = parsed(sql)?;
     let [ast::Statement::Query(q)] = &stmts[..] else { return None };
     fn over_empty(body: &ast::SetExpr) -> Option<&ast::Select> {
         match body {

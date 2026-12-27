@@ -405,6 +405,10 @@ pub async fn statement(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> 
             }
             Done::Said(Kind::new("RESET"))
         }
+        Statement::Prepare { name, statement, .. } if runs_another(&statement).is_some() => {
+            let word = runs_another(&statement).unwrap_or_default();
+            return Err(crate::codes::coded("42601", format!("PREPARE {name} takes a query, or an INSERT, UPDATE, DELETE or MERGE, not {word}: run the {word} by itself")));
+        }
         Statement::Prepare { name, data_types, statement } => {
             // (nor one over Postgres's catalog: its tables are in the session that answers it, `pg_catalog::answer`, which an EXECUTE makes)
             let catalog = crate::pg_catalog::asked(&crate::text::sql(&statement));
@@ -1471,6 +1475,17 @@ fn ack() -> String {
 
 /// What `SHOW ack` adds to the durable promise in a session that asked for it.
 pub const SESSION_DURABLE: &str = " (this session: SET ack = 'durable'; RESET ack for the node's)";
+
+/// The word of `s`, a PREPARE's statement, that runs or makes another prepared one: refused, as in Postgres (`PREPARE a AS EXECUTE a`
+/// ran itself until the node's stack was gone).
+fn runs_another(s: &Statement) -> Option<&'static str> {
+    match s {
+        Statement::Execute { .. } => Some("EXECUTE"),
+        Statement::Prepare { .. } => Some("PREPARE"),
+        Statement::Explain { statement, .. } => runs_another(statement),
+        _ => None,
+    }
+}
 
 /// The statement `sql` runs when it is an `EXECUTE name(…)` of a statement this session prepared (its PREPARE's, its
 /// parameters not bound: what it does is what counts, `statement::acked`); None for any other text.

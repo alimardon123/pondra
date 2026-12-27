@@ -153,3 +153,169 @@ DROP TABLE lam_t
 
 statement ok
 DROP TABLE lam_k
+
+# Inside a TRY a number past its type is NULL, over a constant list too (DuckDB's).
+query T
+SELECT list_transform([1, 9223372036854775807], x -> TRY(x + 1))::text
+----
+[2, NULL]
+
+query T
+SELECT list_filter([1, 9223372036854775807], x -> TRY(x + 1) IS NULL)::text
+----
+[9223372036854775807]
+
+query I
+SELECT list_reduce([1, 9223372036854775807], (x, y) -> TRY(x + y))
+----
+NULL
+
+query T
+SELECT list_transform([[1, 9223372036854775807]], l -> list_transform(l, x -> TRY(x * 2)))::text
+----
+[[2, NULL]]
+
+query I
+SELECT coalesce(TRY(list_reduce([1, 9223372036854775807], (x, y) -> x + y)), -1)
+----
+-1
+
+# What a macro is given means the same in its lambda: a column named as the lambda's own variable is the column (it was read as the variable).
+statement ok
+CREATE TABLE lam_m (l INT[], x INT)
+
+statement ok
+INSERT INTO lam_m VALUES ([1, 2], 10)
+
+statement ok
+CREATE MACRO lam_plus(a, b) AS list_transform(a, x -> x + b)
+
+query TTT
+SELECT lam_plus(l, x)::text, lam_plus(l, x + 1)::text, lam_plus(l, lam_m.x)::text FROM lam_m
+----
+[11, 12] [12, 13] [11, 12]
+
+# (DuckDB answers [[2]]: its macro's own x takes the x it was given)
+query T
+SELECT list_transform([5], x -> lam_plus([1], x))::text
+----
+[[6]]
+
+statement ok
+CREATE MACRO lam_in(a, b) AS list_transform(a, x -> list_transform([1], y -> x + y + b))
+
+query T
+SELECT lam_in(l, x)::text FROM lam_m
+----
+[[12], [13]]
+
+statement ok
+CREATE MACRO lam_at(a, b) AS list_transform(a, (x, i) -> x + i + b)
+
+query T
+SELECT lam_at(l, x)::text FROM lam_m
+----
+[12, 14]
+
+statement ok
+CREATE MACRO lam_of(a, f) AS list_transform(a, x -> lam_plus([x], f))
+
+query T
+SELECT lam_of(l, x)::text FROM lam_m
+----
+[[11], [12]]
+
+statement ok
+CREATE MACRO lam_field(a, b) AS list_transform(a, x -> x.v + b)
+
+query T
+SELECT lam_field([{'v': 1}], x)::text FROM lam_m
+----
+[11]
+
+statement ok
+CREATE MACRO lam_if(l, b) AS [x + b for x in l if x > b]
+
+query T
+SELECT lam_if([1, 20], x)::text FROM lam_m
+----
+[30]
+
+statement ok
+CREATE MACRO lam_apply(a, b) AS list_apply(a, x -> b)
+
+query T
+SELECT lam_apply(l, x)::text FROM lam_m
+----
+[10, 10]
+
+# A lambda's variable hides a macro's parameter of its name.
+statement ok
+CREATE MACRO lam_own(x) AS list_transform([x, 2], x -> x + 1)
+
+query T
+SELECT lam_own(100)::text
+----
+[101, 3]
+
+# So does an alias read in a later item's lambda.
+query IT
+SELECT x + 1 AS b, list_transform(l, x -> x + b)::text AS c FROM lam_m
+----
+11 [12, 13]
+
+query I
+SELECT x + 1 AS b FROM lam_m WHERE list_contains(list_transform(l, x -> x + b), 13)
+----
+11
+
+statement ok
+DROP MACRO lam_plus
+
+statement ok
+DROP TABLE lam_m
+
+# A query that asks for a type's name, or reads Postgres's catalog, may hold a lambda.
+query T
+SELECT pg_typeof(list_transform([1], x -> x + 1))
+----
+bigint[]
+
+query T
+SELECT list_transform([1, 2], x -> x + 1)::text FROM pg_class LIMIT 1
+----
+[2, 3]
+
+# A PREPARE takes a query or a row write, never another PREPARE or an EXECUTE (Postgres's; `PREPARE a AS EXECUTE a` ran itself without an end).
+statement error 42601
+PREPARE lam_a AS EXECUTE lam_a
+
+statement error 42601
+PREPARE lam_a AS PREPARE lam_b AS SELECT 1
+
+statement error 42601
+PREPARE lam_a AS EXPLAIN EXECUTE lam_a
+
+# (a select's own alias reads a column named as another item's lambda's parameter; the GROUP BY says the lambda again)
+statement ok
+CREATE TABLE lam_twice (x INT, l INT[]);
+
+statement ok
+INSERT INTO lam_twice VALUES (10, [1, 2]), (10, [1, 2]), (3, [5]);
+
+query ITI
+SELECT x AS b, list_transform(l, x -> x + 1)::text AS m, count(*) FROM lam_twice WHERE b = 10 GROUP BY x, list_transform(l, x -> x + 1)
+----
+10 [2, 3] 2
+
+# (JSON's arrow in a user's function named as one of the lists' is no lambda)
+statement ok
+CREATE FUNCTION lam_beside(a, b) AS concat(a, b);
+
+statement ok
+CREATE FUNCTION lam_arrow(doc, k) AS lam_beside('v', doc -> k);
+
+query T
+SELECT lam_arrow('{"a": 5}'::json, 'a')
+----
+v5
