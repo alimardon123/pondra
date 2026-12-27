@@ -116,10 +116,12 @@ mod dialect {
         let like = |sql: &str| crate::text::contains_ci(sql, "CREATE TABLE") && crate::text::contains_ci(sql, "(LIKE ");
         // (a query's `WITH [NO] DATA`: `with_data`)
         let data = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: NO ") || e.contains("found: DATA ")) && crate::text::contains_ci(sql, "DATA");
+        // (`CREATE TABLE t (a, b) AS query`, a list of names alone: `names_alone`)
+        let named = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("a data type name, found: ")) && crate::text::contains_ci(sql, " AS ");
         for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
             let want = generic(sql);
             // (`x ISNULL`, which GenericDialect reads as x's name: `null_test`)
-            if !using(&want, sql) && !star(&want, sql) && !dot(sql) && !clause(&want) && !data(&want, sql) && !like(sql) && !crate::dialect::tests_null(crate::text::shape(sql).as_str()) {
+            if !using(&want, sql) && !star(&want, sql) && !dot(sql) && !clause(&want) && !data(&want, sql) && !named(&want, sql) && !like(sql) && !crate::dialect::tests_null(crate::text::shape(sql).as_str()) {
                 assert_eq!(Parser::parse_sql(&Generic, sql), want, "Generic reads otherwise: {sql}");
             }
         }
