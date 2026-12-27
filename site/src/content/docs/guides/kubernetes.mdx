@@ -1,0 +1,250 @@
+---
+title: Run on Kubernetes
+description: Install the Helm chart for nodes on one bucket, with tokens, TLS, readers, scaling and upgrades.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+The chart runs the nodes of [Run a server](/pondra/guides/server/) as a StatefulSet. Each node keeps its
+name, so a restarted node is the same member of the cluster. A leader whose pod comes back quickly leads
+again. If it stays down, another node takes over within seconds. The chart needs Kubernetes 1.25 or newer.
+
+**When to use it:** you run Kubernetes, and want nodes that restart themselves, take over a lost leader
+and scale their readers.
+
+<Aside type="caution">
+A release publishes the chart to GitHub's registry only once the project turns that on. Until then,
+install it from the folder `deploy/helm/pondra` of a checkout, with `--set image.repository=pondra` and
+your own registry. [Run in Docker](/pondra/guides/docker/) builds the image.
+</Aside>
+
+## Install the chart
+
+Install it from the registry, with a lake in a bucket:
+
+```bash norun
+helm install pondra oci://ghcr.io/alimardon123/charts/pondra \
+  --set lake=s3://my-bucket/lake \
+  --set bucket.existingSecret=my-bucket-keys
+```
+
+`my-bucket-keys` is a Secret whose keys are the bucket's variables (`AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AWS_REGION` and so on). With nothing set, the same command makes one node that
+keeps its lake on its own volume. The install prints how to open the console.
+
+**Names.** The chart adds `-pondra` to the release's name, unless the name holds `pondra`. So a release
+called `lake` makes `lake-pondra`. This page uses a release called `pondra`.
+
+### Open the doors
+
+HTTP, with the console and API, is always on at 8080. The others are set in values:
+
+| Value | Default | Door |
+|---|---|---|
+| `postgres.enabled` | `true` | Postgres, 5432 |
+| `flight.enabled` | `false` | Arrow Flight, 8815 |
+| `kafka.enabled` | `false` | Kafka, 9092. Each node tells clients its own name in the cluster, so Kafka works inside it only |
+
+The service `pondra` reaches any node. Its `service.type` is `ClusterIP` unless you change it, and
+`ingress.enabled` with `ingress.hosts` publishes HTTP and the console. Behind an ingress, add
+`PONDRA_TRUSTED_PROXIES` to `extraEnv`, so failed sign-ins count per client. Postgres from your machine:
+
+```bash norun
+# Forward the Postgres port, then connect with the admin token
+kubectl port-forward svc/pondra 5432
+
+PGPASSWORD="$(kubectl get secret pondra-tokens \
+  -o jsonpath='{.data.PONDRA_ADMIN_TOKEN}' | base64 -d)" \
+  psql "host=localhost user=admin dbname=lake"
+```
+
+### Check it
+
+```bash norun
+# Run the chart's own checks
+helm test pondra
+
+# Forward the HTTP port, then read the stats
+kubectl port-forward svc/pondra 8080
+curl -s localhost:8080/stats
+```
+
+`helm test` asks every node for its `/stats`, and fails unless they agree on one leader. With
+`podMonitor.enabled`, the Prometheus Operator scrapes each pod's `GET /metrics` with the read token.
+
+### More values
+
+| Value | Default | Does |
+|---|---|---|
+| `image.repository`, `image.tag`, `image.pullPolicy` | `ghcr.io/alimardon123/pondra`, the chart's `appVersion`, `IfNotPresent` | the image. `imagePullSecrets` is for a private registry |
+| `python.enabled` | `false` | the `-python` image and `--python auto`. Needs `auth.enabled` |
+| `ack`, `ackReplicas` | `auto`, `2` | when a write is acknowledged. [Clusters](/pondra/guides/clusters/#when-the-leader-stops) has each one |
+| `persistence.enabled`, `.size`, `.storageClass`, `.accessModes` | `true`, `20Gi`, the cluster's default, `[ReadWriteOnce]` | each node's `/data` |
+| `resources` | `{}` | CPU and memory of a node |
+| `podDisruptionBudget.enabled`, `.maxUnavailable` | `true`, `1` | one node away at a time, with more than one node |
+| `terminationGracePeriodSeconds` | `60` | the time a stopping node has to hand the lead on |
+| `nodeSelector`, `tolerations`, `affinity`, `priorityClassName` | empty | where the nodes run. Readers too, unless their own value is given |
+| `antiAffinity` | `preferred` | [Scale](#scale) says what each setting does |
+| `extraArgs`, `extraEnv`, `extraEnvFrom`, `extraVolumes`, `extraVolumeMounts` | `[]` | more `pondra serve` flags, variables and volumes, such as `[--tier-secs, "5", --publish, "delta,iceberg"]` |
+
+The pods run as user 65532, with a read-only root filesystem and every capability dropped.
+
+## Use a bucket
+
+The lake decides how many nodes write, and where they keep their data:
+
+| You set | The lake is | Nodes by default |
+|---|---|---|
+| nothing | a folder, `/data/lake`, on the node's own volume | 1 |
+| `lake` | a bucket: `s3://bucket/prefix`, `gs://bucket/prefix` or `az://container/prefix` | 3 |
+| `sharedStorage.existingClaim` | a folder on a ReadWriteMany claim (NFS, EFS, Filestore, Azure Files), whose file system takes file locks (NFS 4, or NFS 3 with its lock service, not mounted `nolock`). Each node mounts its `sharedStorage.subPath` (default `lake`) at `/data/lake` | 3 |
+
+On a shared folder, one node leads and writes the catalog, and the writes take turns through a lock on
+a file in it. A share without locks makes the node say so in its log, and then only one node should write.
+
+`replicas` sets the number of nodes that write and lead. The chart refuses a combination that can't work.
+
+The bucket's credentials come from `bucket.existingSecret`, used as the node's environment, and from
+`bucket.env` for plain variables such as the endpoint and region of R2. A bucket can take its identity
+from the service account instead, with `serviceAccount.annotations` such as
+`eks.amazonaws.com/role-arn` or `iam.gke.io/gcp-service-account`:
+
+```yaml norun
+lake: s3://my-bucket/lake
+bucket:
+  existingSecret: my-bucket-keys
+  env:
+    AWS_REGION: auto
+    AWS_ENDPOINT: "https://<account>.r2.cloudflarestorage.com"
+resources: {limits: {memory: 8Gi}}
+```
+
+A node's queries and caches share 72% of its memory limit, so set one in production.
+
+## Tokens and TLS
+
+### Tokens and the key
+
+`auth.enabled` is on by default. On the first install the chart makes the admin, write and read tokens,
+and keeps them in a Secret named after the release. For a release called `pondra`, that is
+`pondra-tokens`, which an upgrade leaves as it is. Read the admin token from it:
+
+```bash norun
+kubectl get secret pondra-tokens -o jsonpath='{.data.PONDRA_ADMIN_TOKEN}' | base64 -d
+```
+
+It is the console's Sign in, the `Bearer` token for HTTP and the password of the Postgres user `admin`.
+`PONDRA_WRITE_TOKEN` and `PONDRA_READ_TOKEN` are in the same Secret. Add `-n <namespace>` if the release
+isn't in your current one.
+
+A second Secret, `pondra-key`, holds `PONDRA_SECRET_KEY`. It seals the lake's secrets (`CREATE SECRET`),
+and every node has the same one. `helm uninstall` leaves it in place, and **losing it loses the secrets
+sealed with it**, so back it up. The tokens' Secret goes with the release.
+
+To bring your own, set `auth.existingSecret` (keys `PONDRA_ADMIN_TOKEN`, `PONDRA_WRITE_TOKEN` and
+`PONDRA_READ_TOKEN`) and `secretKey.existingSecret` (key `PONDRA_SECRET_KEY`). Argo CD and Flux need this
+too, since they render the chart without the cluster and can't see the chart's Secrets.
+
+### TLS
+
+Give `tls.existingSecret` a `kubernetes.io/tls` Secret, as cert-manager makes, with `tls.crt`, `tls.key`
+and `ca.crt`. Every door then takes TLS, the nodes call each other over HTTPS, and the probes use it. The
+certificate's names must cover how the nodes reach each other: `*.pondra-nodes.<namespace>.svc` and
+`*.pondra-nodes.<namespace>.svc.cluster.local`, for a release called `pondra`. With `tls.mutual: true` the
+nodes also show certificates to each other, signed by `ca.crt`. [Security](/pondra/guides/security/#tls)
+has what each setting means.
+
+## Readers
+
+A reader answers SQL and never leads, so reads can scale apart from writes. Readers need the lake shared,
+in a bucket or on `sharedStorage`:
+
+```yaml norun
+readers:
+  replicas: 2
+  resources: {requests: {cpu: "1", memory: 4Gi}, limits: {memory: 4Gi}}
+```
+
+Or let an autoscaler choose, with `readers.replicas` left out. It scales on the CPU request, so give
+`readers.resources` one:
+
+```yaml norun
+readers:
+  autoscaling:
+    enabled: true
+    minReplicas: 1
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+```
+
+While there are readers, a second service, `pondra-read`, reaches the nodes and the readers together.
+Point dashboards and BI tools at it. A reader refuses writes, so writers keep to `pondra`.
+
+Readers can run on other machines than the nodes, through `readers.nodeSelector`, `readers.tolerations`,
+`readers.affinity` and `readers.priorityClassName`. A reader never leads or votes, and a reader taken back
+fails only its own queries, so readers can go on Spot machines while the nodes stay on on-demand ones.
+
+```yaml norun
+nodeSelector: {karpenter.sh/capacity-type: on-demand}
+readers:
+  autoscaling: {enabled: true}
+  nodeSelector: {karpenter.sh/capacity-type: spot}
+```
+
+## Scale
+
+**Where the nodes go.** By default the nodes go on different machines where they can
+(`antiAffinity: preferred`), so a cluster on one machine, such as kind, still starts. With
+`antiAffinity: required`, two nodes never share a machine. Losing one machine then never loses two of a
+write's `ackReplicas` copies, and a node waits for a machine of its own. An `affinity` you give replaces
+this rule.
+
+**Karpenter.** Consolidation that moves busy pods would move a node too, which costs a change of leader.
+Keep it off the nodes, and leave readers free to move:
+
+```yaml norun
+podAnnotations:
+  karpenter.sh/do-not-disrupt: "true"     # the nodes stay where they are
+readers:
+  podAnnotations:
+    karpenter.sh/do-not-disrupt: "false"  # readers may be moved
+```
+
+`readers.podAnnotations` go over the top-level `podAnnotations`, and a key in both takes the readers' value.
+The PodDisruptionBudget (`maxUnavailable: 1`) still lets a drain take one node at a time.
+
+**YuniKorn.** Where YuniKorn's admission controller hands every pod to YuniKorn, three settings keep
+Pondra safe beside batch jobs:
+
+- Set `antiAffinity: required`. YuniKorn enforces required rules but may not honour a preferred one, and
+  its `binpacking` order would put two nodes on one machine.
+- Give Pondra a queue of its own, through `podLabels` or `podAnnotations`, with `guaranteed` at least its
+  pods' requests and `preemption.policy: fence`. A PodDisruptionBudget does not hold a scheduler's
+  preemption back.
+- Make the queue's `max` cover the nodes' and readers' requests, plus one node for a rolling update.
+
+**Network after a pause.** Set `net.ipv4.tcp_slow_start_after_idle` in the pod's `securityContext.sysctls`,
+which the kubelet must allow (`--allowed-unsafe-sysctls`). [Run a server](/pondra/guides/server/#linuxs-network-after-a-pause) says why.
+
+## Upgrade
+
+The chart's version and the image's version come from the release, so an upgrade moves both, unless you
+set `image.tag`. An upgrade keeps the tokens and the key, which are made once. A change to a token or to
+the key restarts the nodes, so they read it.
+
+### Remove the chart
+
+Uninstalling keeps each node's volume, as the StatefulSet retains them. Delete them yourself when you mean
+to. `pondra-key` stays too.
+
+## Good to know
+
+- Readers refuse writes. Send writers to `pondra`, and only readers to `pondra-read`.
+- A stop drains a node first, so give it `terminationGracePeriodSeconds` of 40 seconds at least. Readers
+  take 45.
+
+## Related
+
+- [Run in Docker](/pondra/guides/docker/): the image, and Compose for three nodes on one machine.
+- [Add nodes: a cluster](/pondra/guides/clusters/): what the nodes do together, and when one leads.
+- [Turn on sign-in and TLS](/pondra/guides/security/): tokens, the key and every door's TLS.

@@ -147,6 +147,8 @@ ASOF [LEFT] JOIN right_table
 | [LEFT SEMI JOIN](#left-semi-join) | Keeps the left rows that have a match, with the left table's columns only. |
 | [LEFT ANTI JOIN](#left-anti-join) | Keeps the left rows that have no match. |
 | [LATERAL](#lateral) | A subquery or a function that reads the row of the table before it. |
+| [LATERAL with a function](#lateral-with-a-function) | A function such as `unnest` that makes rows from the row's own columns. |
+| [LATERAL with no FROM](#lateral-with-no-from) | A subquery that gives one row of computed columns, which the rest of the query reads by name. |
 | [ASOF JOIN](#asof-join) | Joins each row to the nearest earlier row of the other table, by time. |
 | [NATURAL JOIN](#good-to-know) | Joins on every column the two tables share, so it is listed in [Good to know](#good-to-know). |
 
@@ -721,6 +723,69 @@ the subquery runs with that row's values, so it can take that user's own last or
 `LEFT JOIN LATERAL … ON true` keeps `dee`, who has no orders, with NULLs. A `CROSS JOIN LATERAL` would leave
 `dee` out. `RIGHT JOIN` and `FULL JOIN` can't take a `LATERAL`.
 
+### LATERAL with a function
+
+A function in the `FROM` that takes a column of the same row, such as `unnest` of a list, reads that row's own
+value, so each row makes its own rows. `generate_series` works the same way. `WITH ORDINALITY` numbers each row's
+items from 1, and `LEFT JOIN LATERAL unnest(…) ON true` keeps a row whose list is NULL or empty, with NULL in the
+function's column.
+
+**When to use it:** a row holds a list, and you want one row for each item in it.
+
+<Ways
+  sql={`-- Each user's name and city, one row each, numbered from 1
+    SELECT u.name, p.item, p.n
+    FROM users u
+    CROSS JOIN LATERAL unnest([u.name, u.city])
+      WITH ORDINALITY AS p(item, n)
+    ORDER BY u.user_id, p.n;`}
+/>
+
+```text
++------+----------+---+
+| name | item     | n |
++------+----------+---+
+| ann  | ann      | 1 |
+| ann  | Tashkent | 2 |
+| bob  | bob      | 1 |
+| bob  | Paris    | 2 |
+| cy   | cy       | 1 |
+| cy   | Rome     | 2 |
+| dee  | dee      | 1 |
+| dee  | Oslo     | 2 |
++------+----------+---+
+```
+
+### LATERAL with no FROM
+
+`LATERAL (SELECT …)` with no `FROM` makes one row from each row before it. Its columns are named once, and the rest
+of the query reads them by name, in the `SELECT`, the `WHERE` and the `ORDER BY`. A second one can read the first.
+As in DuckDB, a subquery in a `FROM` that reads an earlier item needs no `LATERAL` word: `FROM orders o, (SELECT
+o.amount * 100 AS cents) c` works as it is.
+
+**When to use it:** a value is worked out once, and then used in several places.
+
+<Ways
+  sql={`-- Orders of 5.00 or more, with the amount in cents
+    SELECT o.id, c.cents
+    FROM orders o
+    CROSS JOIN LATERAL (
+      SELECT CAST(o.amount * 100 AS BIGINT) AS cents
+    ) c
+    WHERE c.cents >= 500
+    ORDER BY c.cents;`}
+/>
+
+```text
++----+-------+
+| id | cents |
++----+-------+
+| 5  | 600   |
+| 1  | 700   |
+| 4  | 900   |
++----+-------+
+```
+
 ### ASOF JOIN
 
 Joins each row to the nearest earlier row of the other table, by time, with the same key. Each trade gets the
@@ -831,12 +896,12 @@ ORDER BY u.name;
   column (`public.orders.id = staging.orders.id`), or give each table an alias. `orders.id` alone is refused then
   (`table reference "orders" is ambiguous`, 42P09), as Postgres refuses it.
 - A join gives its rows in no set order. Add an `ORDER BY` to any join whose rows you show.
-- `ASOF JOIN` keeps only the rows that have an earlier match, and `ASOF LEFT JOIN` keeps the rest with NULLs.
-  The `MATCH_CONDITION` form and the `ON a.k = b.k AND a.ts >= b.ts` form give the same answer.
+- `ASOF JOIN … MATCH_CONDITION` keeps a row that has no match, with NULLs, as Snowflake does. With the time in `ON`, as
+  DuckDB writes it (`ON a.k = b.k AND a.ts >= b.ts`), `ASOF JOIN` drops such a row, and `ASOF LEFT JOIN` keeps it.
 
 ## Related
 
 - [SELECT](/pondra/sql/select/): the clauses that go with a join, such as `WHERE`, `GROUP BY` and `ORDER BY`.
 - [WITH](/pondra/sql/with/): give a join a name, and read it in later steps.
 - [Python's frames](/pondra/reference/frames/#joins): `join` and `join_asof`, and the `how` each one takes.
-- [Every query form](/pondra/sql/statements/#queries): the other forms a `FROM` takes, and their refusals.
+- [PIVOT and UNPIVOT](/pondra/sql/pivot/) and [AT](/pondra/sql/at/): two more forms a `FROM` takes, each with its own page.
