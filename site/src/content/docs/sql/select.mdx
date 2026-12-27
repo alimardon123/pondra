@@ -121,12 +121,21 @@ Only the list of columns is needed. The clauses in brackets are optional, and go
 | [GROUPING SETS](#grouping-sets) | Groups by each set of columns you list. |
 | [HAVING](#having) | Keeps the groups whose aggregate meets the condition. |
 | [QUALIFY](#qualify) | Keeps the rows whose window function meets the condition. |
+| [OVER](#over) | Works a value out from the rows around each row, and keeps every row. |
+| [A frame](#a-frame) | `ROWS BETWEEN …`: which of those rows count. |
+| [EXCLUDE in a frame](#exclude-in-a-frame) | Leaves the row itself, or the rows that tie with it, out of its frame. |
 | [ORDER BY](#order-by) | Sorts the rows by one or more expressions, each `ASC` or `DESC`. |
 | [ORDER BY ALL](#order-by-all) | Sorts by every column of the result, from left to right. |
 | [NULLS FIRST and NULLS LAST](#nulls-first-and-nulls-last) | Says where the empty values go in the order. |
 | [LIMIT](#limit) | Returns the first `n` rows of the order, and no more. |
 | [OFFSET](#offset) | Skips the first `m` rows of the order. |
 | [USING SAMPLE](#using-sample) | Takes random rows of a table. |
+| [A subquery as a value](#a-subquery-as-a-value) | A query in brackets that gives one value, used where a value goes. |
+| [IN](#in) | Keeps the rows whose value is one the query gives. |
+| [EXISTS](#exists) | Keeps the rows for which the query gives any row. |
+| [ANY and ALL](#any-and-all) | Compares a value with the values a query gives: one of them, or every one. |
+| [Read the outer row](#read-the-outer-row) | A subquery that reads a column of the row around it. |
+| [A subquery's ORDER BY](#a-subquerys-order-by) | Keeps the order a subquery gives its rows, for the aggregate or query that reads them. |
 
 ## Choose columns
 
@@ -326,7 +335,7 @@ Gives columns new names, and keeps the rest of `*`.
 ```
 
 `* LIKE`, `* ILIKE`, `* NOT LIKE` and `* SIMILAR TO` pick the columns of `*` whose names match, and
-`COLUMNS(c -> c LIKE 'i%')` does the same with a lambda. More on them is in [the functions page](/pondra/sql/functions/).
+`COLUMNS(c -> c LIKE 'i%')` does the same with a lambda. `t.* LIKE 'i%'` does it for one table of a join. More on them is in [the functions page](/pondra/sql/functions/).
 
 ### Start with FROM
 
@@ -735,6 +744,100 @@ Keeps the rows whose window function meets the condition. A window function is w
 +----+---------+--------+
 ```
 
+## Window functions
+
+A window function gives each row a value worked out from the rows around it. The rows stay as they are: nothing is
+grouped. [Functions](/pondra/sql/functions/#windows) lists them.
+
+### OVER
+
+`PARTITION BY` says which rows belong together, and `ORDER BY` says in what order they are read. Both are optional.
+Any aggregate, such as `sum`, works with `OVER` too.
+
+**When to use it:** a running total, a rank inside each group, or a row compared with the one before it.
+
+<Ways
+  sql={`-- Each order, with what its user had bought up to then
+    SELECT id, user_id, qty,
+      sum(qty) OVER (PARTITION BY user_id ORDER BY id) AS so_far
+    FROM orders
+    ORDER BY id;`}
+/>
+
+```text
++----+---------+-----+--------+
+| id | user_id | qty | so_far |
++----+---------+-----+--------+
+| 1  | 1       | 2   | 2      |
+| 2  | 1       | 1   | 3      |
+| 3  | 2       | 1   | 1      |
+| 4  | 3       | 3   | 3      |
+| 5  | 2       | 2   | 3      |
++----+---------+-----+--------+
+```
+
+### A frame
+
+A frame says how far around the row the function looks. `ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING` is the row, the
+one before it and the one after it. `RANGE` counts by the value of the `ORDER BY` instead of by rows.
+
+**When to use it:** a moving average, over the last few rows or the last few days.
+
+<Ways
+  sql={`-- Each quantity, with the total of it and its neighbours
+    SELECT id, qty,
+      sum(qty) OVER (
+        ORDER BY id
+        ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING
+      ) AS around
+    FROM orders
+    ORDER BY id;`}
+/>
+
+```text
++----+-----+--------+
+| id | qty | around |
++----+-----+--------+
+| 1  | 2   | 3      |
+| 2  | 1   | 4      |
+| 3  | 1   | 5      |
+| 4  | 3   | 6      |
+| 5  | 2   | 5      |
++----+-----+--------+
+```
+
+### EXCLUDE in a frame
+
+`EXCLUDE CURRENT ROW` leaves the row itself out of its frame. `EXCLUDE GROUP` leaves out the row and the rows that
+sort beside it, `EXCLUDE TIES` those rows but not the row itself, and `EXCLUDE NO OTHERS` nothing. It goes after the
+frame in the `OVER (…)`, not in a `WINDOW` clause. Each row's frame is worked out on its own, so a long frame costs more.
+
+**When to use it:** a row is compared with its neighbours, and must not be counted among them.
+
+<Ways
+  ours
+  sql={`-- Each quantity, with the total of its neighbours alone
+    SELECT id, qty,
+      sum(qty) OVER (
+        ORDER BY id
+        ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW
+      ) AS neighbours
+    FROM orders
+    ORDER BY id;`}
+/>
+
+```text
++----+-----+------------+
+| id | qty | neighbours |
++----+-----+------------+
+| 1  | 2   | 1          |
+| 2  | 1   | 3          |
+| 3  | 1   | 4          |
+| 4  | 3   | 3          |
+| 5  | 2   | 3          |
++----+-----+------------+
+```
+
 ## Order and count rows
 
 ### ORDER BY
@@ -948,6 +1051,181 @@ keeps two rows picked at random. `TABLESAMPLE` is the same clause under another 
 The rows change from one run to the next, so this page shows none for it. Python's `sample(n=2, seed=7)` and
 PySpark's `sample(fraction, seed)` pick the same rows for the same seed, so use those when a test must repeat.
 
+## Subqueries
+
+A subquery is a `SELECT` in brackets. It stands where a value, a list or a test goes, and its answer takes the
+brackets' place. Use one when the answer depends on another query's rows, or on the row around it.
+
+### A subquery as a value
+
+A subquery in brackets gives one value, which is used like a column or a number. It may give one row at most.
+More than one is an error (`21000`), so take one value with an aggregate, such as `max`, or with `ORDER BY … LIMIT 1`.
+
+**When to use it:** each row needs one figure from the whole table, such as the biggest amount.
+
+<Ways
+  sql={`-- Each order, with the biggest amount in the table beside it
+    SELECT id, amount, (SELECT max(amount) FROM orders) AS biggest
+    FROM orders
+    ORDER BY id;`}
+/>
+
+```text
++----+--------+---------+
+| id | amount | biggest |
++----+--------+---------+
+| 1  | 7.0    | 9.0     |
+| 2  | 4.5    | 9.0     |
+| 3  | 3.5    | 9.0     |
+| 4  | 9.0    | 9.0     |
+| 5  |        | 9.0     |
++----+--------+---------+
+```
+
+### IN
+
+`x IN (SELECT …)` keeps the rows whose value is one the query gives. `NOT IN` keeps the rows whose value is none
+of them.
+
+**When to use it:** the rows to keep are the ones whose key appears in another query's answer.
+
+<Ways
+  sql={`-- Orders by the users who once bought three or more in one order
+    SELECT id, item
+    FROM orders
+    WHERE user_id IN (SELECT user_id FROM orders WHERE qty >= 3)
+    ORDER BY id;`}
+/>
+
+```text
++----+--------+
+| id | item   |
++----+--------+
+| 4  | coffee |
++----+--------+
+```
+
+### EXISTS
+
+`EXISTS (SELECT …)` keeps the rows for which the query gives at least one row. The query's own columns do not
+matter. `NOT EXISTS` keeps the rows for which it gives none.
+
+**When to use it:** you want the rows that have a match, and not the match's own columns.
+
+<Ways
+  sql={`-- Orders by users who have another order too
+    SELECT o.id, o.item
+    FROM orders o
+    WHERE EXISTS (
+      SELECT 1
+      FROM orders p
+      WHERE p.user_id = o.user_id AND p.id <> o.id
+    )
+    ORDER BY o.id;`}
+/>
+
+```text
++----+------+
+| id | item |
++----+------+
+| 1  | tea  |
+| 2  | cake |
+| 3  | tea  |
+| 5  | cake |
++----+------+
+```
+
+### ANY and ALL
+
+`x > ANY (SELECT …)` is true when `x` passes the test for at least one value the query gives. `x > ALL (SELECT …)`
+is true when it passes for every one. Any comparison works: `=`, `<>`, `<`, `>=` and the others. Over no values,
+`ANY` is false and `ALL` is true.
+
+**When to use it:** you compare a row with a set of values, such as the orders bigger than every cake.
+
+<Ways
+  sql={`-- Orders bigger than every cake that has an amount
+    SELECT id, amount
+    FROM orders
+    WHERE amount > ALL (
+      SELECT amount
+      FROM orders
+      WHERE item = 'cake' AND amount IS NOT NULL
+    )
+    ORDER BY id;`}
+/>
+
+```text
++----+--------+
+| id | amount |
++----+--------+
+| 1  | 7.0    |
+| 4  | 9.0    |
++----+--------+
+```
+
+### Read the outer row
+
+A subquery can read the row around it. In the example, `o.item` is the item of the order on each row, so the
+count is worked out for each order.
+
+It can read that row in a `WHERE`, a select list, a join's `ON`, a `HAVING`, a `GROUP BY`, an `ORDER BY`, a window
+function, a `DISTINCT`, a `UNION`, a `VALUES`, a function's rows, a `LIMIT` or an `OFFSET`. It can stand as a value,
+after `EXISTS`, `IN`, `ANY` or `ALL`, or in a `FROM` as [`LATERAL`](/pondra/sql/join/#lateral).
+
+**When to use it:** each row needs a figure of its own, such as how many orders of its item came before it.
+
+<Ways
+  sql={`-- Each order, with how many orders of its item came before it
+    SELECT o.id, o.item,
+      (
+        SELECT count(*)
+        FROM orders p
+        WHERE p.item = o.item AND p.id < o.id
+      ) AS earlier
+    FROM orders o
+    ORDER BY o.id;`}
+/>
+
+```text
++----+--------+---------+
+| id | item   | earlier |
++----+--------+---------+
+| 1  | tea    | 0       |
+| 2  | cake   | 0       |
+| 3  | tea    | 1       |
+| 4  | coffee | 0       |
+| 5  | cake   | 1       |
++----+--------+---------+
+```
+
+### A subquery's ORDER BY
+
+An `ORDER BY` in a subquery holds for whatever reads its rows in turn: `string_agg`, `array_agg`, `json_agg`,
+`first`, `last`, a `LIMIT`, a window function with `OVER ()`, a `UNION ALL`, a `DISTINCT ON` and an
+`INSERT … SELECT`. An order that the function names itself, as in `string_agg(x, ', ' ORDER BY y)`, comes first.
+A join gives its rows in no order, so add an `ORDER BY` after a join when you show its rows.
+
+**When to use it:** you want a list of names, or the first few rows, in an order you chose.
+
+<Ways
+  sql={`-- The order ids, biggest amount first, as one text
+    SELECT string_agg(id::VARCHAR, ',') AS ids
+    FROM (
+      SELECT id
+      FROM orders
+      ORDER BY amount DESC NULLS LAST
+    ) s;`}
+/>
+
+```text
++-----------+
+| ids       |
++-----------+
+| 4,1,2,3,5 |
++-----------+
+```
+
 ## Whole jobs
 
 Several clauses together. Each job below is one statement, with its rows under it.
@@ -996,24 +1274,42 @@ ORDER BY item NULLS LAST;
 +--------+-------+-------+
 ```
 
+## What the columns are called
+
+A column you name with `AS` has that name. The others are named as DuckDB names them:
+
+| In the `SELECT` | The answer's column |
+|---|---|
+| `amount` | `amount` |
+| `sum(amount)`, `1 + 1` | `sum(amount)`, `1 + 1`: as it was written |
+| `ts::DATE` | `ts`, or `ts::DATE` beside another column that is called `ts` |
+| `id, id` or `id, *` | `id` and `id_1` |
+
+A Postgres client gets Postgres's names instead: `sum` and `?column?`. A table or a view made from a query keeps the
+names of its columns, so give each a name of its own: one name for two columns is refused there (`42701`).
+
 ## Good to know
 
 - Without an `ORDER BY`, the rows come in no set order, and `LIMIT` takes whichever rows come first. Sort any
   query whose rows you show.
 - An empty value (NULL) sorts above every value, so `DESC` puts NULLs first, as Postgres does. Add
   `NULLS LAST` to put them at the end.
-- `WHERE` can read a name from the list, such as `WHERE tens > 15` when `tens` is an alias. A column of that
-  name wins.
+- `WHERE` can read a name from the list, such as `WHERE tens > 15` when `tens` is an alias, or `WHERE "Total" > 1`
+  for a quoted one. A column of that name wins.
 - A column that is neither grouped nor summed is refused, and so is a misspelled column. The error names the
   column it may have meant.
-- `FETCH FIRST n ROWS ONLY` is `LIMIT n`. `LIMIT 25%` gives a quarter of the rows, rounded down, and a share
-  over 100% is refused (`22003`).
+- `FETCH FIRST n ROWS ONLY` is `LIMIT n`, and so is `OFFSET m ROWS FETCH NEXT n ROWS ONLY` with an `OFFSET`. `LIMIT 25%` gives a quarter of the rows, rounded down, and a share
+  over 100% is refused (`22003`). `FETCH` takes no `PERCENT` and no `WITH TIES`.
 - `* LIKE 'i%'`, `* ILIKE`, `* NOT LIKE`, `* SIMILAR TO` and DuckDB's `#1` for the first column are also
   accepted.
+- A name that two columns of a subquery share can't be read from outside it (`42702`): name each with `AS`.
+- `NOT IN` keeps no row when the query it reads gives a NULL, as SQL does. Filter the NULLs out in that query.
+- A subquery that reads the row around it can't be recursive (`WITH RECURSIVE`), and can't sit in the `ON` of an
+  outer join while reading both sides of it. Both are refused (`0A000`): write them as a join.
 
 ## Related
 
 - [JOIN](/pondra/sql/join/): put the rows of two tables into one `SELECT`.
 - [WITH](/pondra/sql/with/): give a query a name, and select from it.
-- [Functions](/pondra/sql/functions/): the expressions that go in the list and the conditions.
-- [Query guide](/pondra/guides/query/): run a `SELECT` from SQL, Python, JavaScript or psql.
+- [SQL functions](/pondra/sql/functions/): the expressions that go in the list and the conditions.
+- [Query tables](/pondra/guides/query/): run a `SELECT` from SQL, Python, JavaScript or psql.
