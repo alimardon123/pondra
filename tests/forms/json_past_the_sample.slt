@@ -1,63 +1,79 @@
-# A JSON file's columns are guessed from its first 1,000 rows, so a key first seen at row 1,001 has no column. Read every column, it is
-# refused by name (22P02); read some, or declare the columns, it is left out as before. Each file has one fault, after row 1,000.
-put plain.json from tests/fixtures/json/plain.json
+# A JSON file's columns are guessed from the rows that are looked at: all of a small file's, places all over a larger one's, and a compressed file's
+# first 1,000. So a key first seen at row 1,001 of a compressed file has no column. Read every column, it is refused by name (22P02); read
+# some, or declare the columns, it is left out as before. Each file has one fault, after row 1,000.
+put plain.json.gz from tests/fixtures/json/plain.json.gz
+
+put late.json.gz from tests/fixtures/json/late.json.gz
+
+put nested.json.gz from tests/fixtures/json/nested.json.gz
 
 put late.json from tests/fixtures/json/late.json
 
-put nested.json from tests/fixtures/json/nested.json
+# (the same file as it is: its last row is looked at too)
+query II
+SELECT count(*), count(late) FROM 'late.json'
+----
+1001 1
+
+# A load leaves out a key with no column that wasn't seen (below), and tells one that was.
+statement ok
+CREATE TABLE late_copy (id BIGINT, v VARCHAR)
+
+statement error 42703 late_copy has no column late
+COPY INTO late_copy FROM 'late.json'
 
 statement error 22P02 late: a key the first rows don't have
-SELECT * FROM 'late.json'
+SELECT * FROM 'late.json.gz'
 
 query I
-SELECT id FROM 'late.json' WHERE id = 1001
+SELECT id FROM 'late.json.gz' WHERE id = 1001
 ----
 1001
 
 query I
-SELECT count(*) FROM 'late.json'
+SELECT count(*) FROM 'late.json.gz'
 ----
 1001
 
 statement error 22P02 o.b: a key the first rows don't have
-SELECT * FROM 'nested.json'
+SELECT * FROM 'nested.json.gz'
 
 statement error 22P02 late: a key the first rows don't have
-SELECT * FROM read_json(['plain.json', 'late.json'])
+SELECT * FROM read_json(['plain.json.gz', 'late.json.gz'])
 
 query I
-SELECT count(*) FROM read_json(['plain.json', 'late.json'])
+SELECT count(*) FROM read_json(['plain.json.gz', 'late.json.gz'])
 ----
 2002
 
 # (every column read, so each of these would be refused were it a guess: columns declared, a STRUCT that names some of its fields, a
 # read that says to leave such keys out)
 query II
-SELECT max(id), count(v) FROM read_json('late.json', columns => {'id': 'BIGINT', 'v': 'VARCHAR'})
+SELECT max(id), count(v) FROM read_json('late.json.gz', columns => {'id': 'BIGINT', 'v': 'VARCHAR'})
 ----
 1001 1001
 
 query II
-SELECT max(id), count(v) FROM read_json('late.json', union_by_name => true)
+SELECT max(id), count(v) FROM read_json('late.json.gz', union_by_name => true)
 ----
 1001 1001
 
 query IT
-SELECT id, late FROM read_json('late.json', types => {'late': 'VARCHAR'}) WHERE late IS NOT NULL
+SELECT id, late FROM read_json('late.json.gz', types => {'late': 'VARCHAR'}) WHERE late IS NOT NULL
 ----
 1001 zz
 
 query II
-SELECT max(id), max(o.a) FROM read_json('nested.json', types => {'o': 'STRUCT(a INT)'})
+SELECT max(id), max(o.a) FROM read_json('nested.json.gz', types => {'o': 'STRUCT(a INT)'})
 ----
 1001 1
 
 # (a column whose name has the word is no STRUCT)
 statement error 22P02 late: a key the first rows don't have
-SELECT * FROM read_json('late.json', types => {'v': 'VARCHAR', 'structure': 'VARCHAR'})
+SELECT * FROM read_json('late.json.gz', types => {'v': 'VARCHAR', 'structure': 'VARCHAR'})
 
 statement ok
-CREATE VIEW late_view AS SELECT * FROM 'late.json'
+CREATE VIEW late_view AS SELECT * FROM 'late.json.gz'
 
 statement error 22P02 late: a key the first rows don't have
 SELECT * FROM late_view
@@ -68,7 +84,7 @@ SELECT id FROM late_view WHERE id = 1001
 1001
 
 statement ok
-CREATE EXTERNAL TABLE late_ext (id BIGINT, v VARCHAR) STORED AS JSON LOCATION 'late.json'
+CREATE EXTERNAL TABLE late_ext (id BIGINT, v VARCHAR) STORED AS JSON LOCATION 'late.json.gz'
 
 query II
 SELECT max(id), count(v) FROM late_ext
@@ -77,10 +93,7 @@ SELECT max(id), count(v) FROM late_ext
 
 # A load leaves out a key with no column. A column with a DEFAULT takes the values its key has, first rows or not, and its default in the rows without it.
 statement ok
-CREATE TABLE late_copy (id BIGINT, v VARCHAR)
-
-statement ok
-COPY INTO late_copy FROM 'late.json'
+COPY INTO late_copy FROM 'late.json.gz'
 
 query I
 SELECT count(*) FROM late_copy
@@ -91,7 +104,7 @@ statement ok
 CREATE TABLE late_default (id BIGINT, v VARCHAR, late VARCHAR DEFAULT 'd')
 
 statement ok
-COPY INTO late_default FROM 'late.json'
+COPY INTO late_default FROM 'late.json.gz'
 
 query ITT
 SELECT count(*), min(late), max(late) FROM late_default
@@ -103,4 +116,4 @@ statement ok
 CREATE TABLE late_insert (id BIGINT, v VARCHAR)
 
 statement error 22P02 late: a key the first rows don't have
-INSERT INTO late_insert SELECT * FROM 'late.json'
+INSERT INTO late_insert SELECT * FROM 'late.json.gz'

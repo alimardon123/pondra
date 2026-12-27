@@ -2005,11 +2005,18 @@ pub fn list_item(t: &str) -> Option<String> {
 }
 
 /// How a SQL type is kept: strings as Utf8; timestamps in microseconds, as Iceberg, Delta, Spark
-/// and Postgres keep them.
+/// and Postgres keep them. A type that only a file or a frame gives is the one a declaration of its name gives (a DATE in
+/// milliseconds, a TIME in micro- or milliseconds, a half float shown as REAL, a decimal of 32 or 64 bits), so a table made
+/// from it takes and compares the values that name stands for.
 pub fn stored(t: &DataType) -> DataType {
     match t {
         DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
+        DataType::LargeBinary => DataType::Binary,
         DataType::Timestamp(_, tz) => DataType::Timestamp(TimeUnit::Microsecond, tz.clone()),
+        DataType::Time32(_) | DataType::Time64(_) => DataType::Time64(TimeUnit::Nanosecond),
+        DataType::Date64 => DataType::Date32,
+        DataType::Float16 => DataType::Float32,
+        DataType::Decimal32(p, s) | DataType::Decimal64(p, s) => DataType::Decimal128(*p, *s),
         t => t.clone(),
     }
 }
@@ -2595,6 +2602,21 @@ mod tests {
         assert_eq!(Status { said: said(4), rows: Some(10), ..Default::default() }.written(), Some(4), "a write's count first");
         assert_eq!(Status { said: Some(j!({"job": "x"})), ..Default::default() }.written(), None, "said, but no rows");
         assert_eq!(Status::default().written(), None, "a query, a CALL");
+    }
+
+    /// A type only a file or a frame gives is recorded as the one its name declares, in a list too.
+    #[test]
+    fn a_files_own_type_is_kept_as_the_one_its_name_declares() {
+        use TimeUnit::*;
+        for (t, kept) in [
+            (DataType::Time32(Second), "Time64(ns)"), (DataType::Time32(Millisecond), "Time64(ns)"), (DataType::Time64(Microsecond), "Time64(ns)"), (DataType::Date64, "Date32"),
+            (DataType::Float16, "Float32"), (DataType::Decimal32(9, 2), "Decimal128(9, 2)"), (DataType::Decimal64(18, 0), "Decimal128(18, 0)"), (DataType::LargeBinary, "Binary"),
+            (DataType::LargeUtf8, "Utf8"), (DataType::Timestamp(Nanosecond, None), "Timestamp(µs)"),
+        ] {
+            assert_eq!(type_name(&t), kept, "{t}");
+            assert_eq!(type_name(&DataType::List(Arc::new(Field::new_list_field(t.clone(), true)))), format!("{kept}[]"), "{t}");
+            assert_eq!(dtype(kept).unwrap(), stored(&t), "{t}");
+        }
     }
 
     /// A field's name with a quote or a backslash in it reads back as it was (`escaped`): Arrow writes the name with Rust's

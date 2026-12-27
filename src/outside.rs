@@ -350,6 +350,21 @@ pub fn left_out(name: &str, meta: &TableMeta) -> Option<String> {
     (!formats.is_empty()).then(|| format!("{name} isn't published as {}, though --publish asks for it: {}", formats.join(" or "), whys.join("; ")))
 }
 
+/// A stored type as its Parquet files hold it, whichever way it lies in memory: a text or bytes read as views, or with long
+/// offsets, and a dictionary's values (a table made from a file takes the type its reader gives). What a format's own names
+/// for types are asked of (`delta::schema_string`, `iceberg::fields`).
+pub(crate) fn held_as(t: &str) -> std::borrow::Cow<'_, str> {
+    match t {
+        "LargeUtf8" | "Utf8View" => "Utf8".into(),
+        "LargeBinary" | "BinaryView" => "Binary".into(),
+        t if t.starts_with("Dictionary(") => match t.parse() {
+            Ok(datafusion::arrow::datatypes::DataType::Dictionary(_, v)) => held_as(&v.to_string()).into_owned().into(),
+            _ => t.into(),
+        },
+        t => t.into(),
+    }
+}
+
 /// A Decimal128(p, s) column's precision and scale.
 pub(crate) fn decimal(t: &str) -> Option<(u8, i8)> {
     let (p, s) = t.strip_prefix("Decimal128(")?.strip_suffix(')')?.split_once(',')?;
@@ -400,6 +415,18 @@ mod tests {
     use serde_json::json;
 
     fn none<'a>(_: &'a Lake, _: &'a str, _: &'a TableMeta, _: Option<&'a Named<'a>>, _: u64) -> BoxFuture<'a, Result<Option<(String, Vec<u8>)>>> { Box::pin(async { Ok(None) }) }
+
+    /// A column's type is Delta's and Iceberg's whichever way a file's reader or a frame laid it out in memory.
+    #[test]
+    fn a_type_is_published_as_its_files_hold_it() {
+        let delta = |t: &str| crate::delta::schema_string(&[("x".into(), t.into())]).map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap()["fields"][0]["type"].clone());
+        for (t, one) in [("BinaryView", "binary"), ("LargeBinary", "binary"), ("Utf8View", "string"), ("Dictionary(Int32, Utf8)", "string"), ("Dictionary(Int8, LargeBinary)", "binary"), ("Dictionary(Int32, Int64)", "long")] {
+            assert_eq!(delta(t), Some(one.into()), "{t}");
+            assert_eq!(crate::iceberg::primitive(t).as_deref(), Some(one), "{t}");
+        }
+        assert_eq!(delta("BinaryView[]").unwrap()["elementType"], "binary");
+        assert_eq!((delta("Dictionary(Int32, UInt64)"), crate::iceberg::primitive("Dictionary(Int32, UInt64)")), (None, None));
+    }
 
     /// Delta and Iceberg are the built-in outside formats; two entries of one name, a name not lower case, or two formats in
     /// one folder are refused as the registry is built.

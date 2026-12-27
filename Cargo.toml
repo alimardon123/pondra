@@ -10,8 +10,8 @@ publish = false # (not on crates.io yet: pip and npm carry the binary)
 [features]
 default = ["server", "wasm-host", "spark"]
 # A node: the lake and its doors. Without it the library is the parts a browser build shares (`src/lib.rs`).
-# DataFusion's decoders and encoders for compressed CSV and JSON (gzip, zstd, bzip2, xz) are a node's: a page has none,
-# and refuses a compressed file by name (`ext_names::compression`).
+# DataFusion's encoders and decoders for compressed CSV and JSON are a node's: a page reads gzip and zstd (`unpacked`), and refuses
+# bzip2 and xz by name (`ext_names::compression`).
 server = ["lake", "doors", "datafusion/compression"]
 # What answers a statement: the store, catalog, log, writes, DDL, transactions, queries, views and the rest
 # (designs/page-same-core.md §1). A page is to build it too: the deps here that a page can't build (SlateDB, moka,

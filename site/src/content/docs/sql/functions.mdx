@@ -1239,9 +1239,13 @@ A URL is a path, a glob (`sales/*.csv`), a list (`['a.csv', 'b.csv']`) or an `s3
   position, JSON's and Parquet's by name.
 - `types => {'zip': 'VARCHAR'}` (`read_csv`, `read_json`) reads the named columns as those types; the others are still
   inferred. The names are the file's columns. In JSON it may also name a key that comes later than the sample. It takes
-  this struct form only, and not with `columns` or with `all_varchar => true`.
+  any type a text can be cast to, and the key of a `key=value` folder. A value is read as that cast reads it: `yes` is a
+  BOOLEAN and `2 Jan 2024` a DATE. It takes this struct form only, and not with
+  `columns` or with `all_varchar => true`.
 - `hive_types => {'day': 'DATE'}` names the keys of the `key=value` folders and their types. It turns on
   `hive_partitioning`.
+- `compression => 'gzip'` (`read_csv`, `read_json`) says how the file is compressed, where its name doesn't: `.gz`, `.zst`,
+  `.bz2` and `.xz` do. A page in a browser reads gzip and zstd.
 - `comment => '#'` (`read_csv`) skips the lines that start with it.
 - A CSV's options that aren't given are found from its first file, as DuckDB finds them: the delimiter (`,`, `|`, `;` or a tab, the
   one that reads the most columns), a `#` that starts comment lines, and whether the first line is a header. It is one when its cells
@@ -1260,15 +1264,22 @@ A URL is a path, a glob (`sales/*.csv`), a list (`['a.csv', 'b.csv']`) or an `s3
 - A Delta or Iceberg table is read with its deletion vectors, column mapping, checkpoints and position and equality
   deletes. A feature Pondra doesn't read is refused by name.
 
-A CSV column's type is inferred from the first 1,000 lines: `BOOLEAN`, `BIGINT`, `DOUBLE`, `DATE`, `TIMESTAMP`,
+A CSV column's type is inferred from the file's first 1,000 lines and from places all over the rest of it, the end
+included (a file of up to 128 KB is looked at whole, a compressed one by its first 1,000 lines): `BOOLEAN`, `BIGINT`, `DOUBLE`, `DATE`, `TIMESTAMP`,
 `TIMESTAMPTZ`, or `VARCHAR` for anything else. Times that name their zone (`2024-03-01T00:00:00Z`,
 `2024-03-01 00:00:00+02`) are a `TIMESTAMPTZ`, the same instants whatever the session's time zone. Times that name none
 are a `TIMESTAMP`. A column with some of each is `VARCHAR`: name its type with `types`, or cast it. A Parquet file's
 `INT96` times, as Spark writes them, are a `TIMESTAMP` in UTC: write `at AT TIME ZONE 'UTC'` for the instant.
 
-A JSON column's type is inferred from the first 1,000 rows. A field that is an object in one row and a list or a number
-in another is text: an object or a list comes as its JSON text, which `->` and `->>` read. In both kinds of file a later
+A JSON file's columns are inferred the same way. A field that is an object in one row and a list or a number in
+another is text: an object or a list comes as its JSON text, which `->` and `->>` read. In both kinds of file a later
 value that doesn't fit its column is refused, and the error names the file and the column.
+
+Files read together may give a column different types. In CSV and JSON files the types are inferred, from up to 16
+of the files, the first and the last among them, and the column is what one file with all their rows would have: whole numbers in one file and `2.5` in the next
+are `DOUBLE`, a date and a time are `TIMESTAMP`, and anything else that differs is `VARCHAR`. Parquet and Arrow files
+say their types, so the column has the one type that holds every value unchanged (`INTEGER` and `BIGINT` are `BIGINT`).
+Files that no type holds, a number here and a text there, are refused by their names: say the columns with `columns`.
 
 An option Pondra doesn't know is an error that lists the ones it does. A bare quoted name in
 `FROM` (`FROM 'sales.csv'`) picks the reader from the file's extension.

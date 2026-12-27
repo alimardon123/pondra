@@ -341,9 +341,7 @@ fn values_of(parts: &[Part], part: &str) -> Result<Vec<Pv>> {
     let values = crate::partition::values(part, parts.len());
     anyhow::ensure!(values.len() == parts.len(), "a file's part {part} holds {} values, its spec {} fields", values.len(), parts.len());
     parts.iter().zip(&values).map(|(p, v)| {
-        if v == "null" {
-            return Ok(Pv::Null);
-        }
+        let Some(v) = v else { return Ok(Pv::Null) };
         let text: datafusion::arrow::array::ArrayRef = std::sync::Arc::new(StringArray::from(vec![v.as_str()]));
         let micros = |a: datafusion::arrow::array::ArrayRef| a.as_primitive::<TimestampMicrosecondType>().value(0);
         let whole = || -> Result<i64> { v.parse::<i64>().with_context(|| format!("a part's value {v} is not a whole number")) };
@@ -968,15 +966,15 @@ pub fn carries(t: &str) -> bool {
 fn fields(meta: &TableMeta) -> Option<Vec<Value>> {
     let list = meta.column_list();
     let iceberg = |t: &str| -> Option<String> {
-        Some(match t {
+        Some(match &*crate::outside::held_as(t) {
             "Int64" => "long".into(),
             "Int32" => "int".into(),
             "Float64" => "double".into(),
             "Float32" => "float".into(),
-            "Utf8" | "LargeUtf8" | "Utf8View" => "string".into(),
+            "Utf8" => "string".into(),
             "Boolean" => "boolean".into(),
             "Date32" => "date".into(),
-            "Binary" | "LargeBinary" => "binary".into(),
+            "Binary" => "binary".into(),
             t => match t.parse() {
                 Ok(DataType::Timestamp(TimeUnit::Microsecond, tz)) => if tz.is_some() { "timestamptz" } else { "timestamp" }.into(),
                 Ok(DataType::FixedSizeBinary(n)) => format!("fixed[{n}]"), // (an INET's bytes, as its Parquet holds them)

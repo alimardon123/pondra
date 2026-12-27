@@ -1425,7 +1425,7 @@ pub fn sql_type(t: &ast::DataType) -> String {
     use ast::DataType as T;
     match t {
         T::Binary(_) | T::Varbinary(_) | T::Blob(_) | T::Bytes(_) => "BYTEA".into(),
-        T::JSON | T::JSONB => "VARCHAR".into(),
+        T::JSON | T::JSONB | T::Uuid => "VARCHAR".into(),
         T::Custom(name, args) if args.is_empty() && name.to_string().eq_ignore_ascii_case("variant") => "VARCHAR".into(),
         t if crate::seq::serial_type(t).is_some() => crate::seq::serial_type(t).unwrap_or_default().into(), // (an identity column: `create_spec`)
         t => t.to_string(),
@@ -3187,9 +3187,9 @@ impl<'a> Load<'a> {
                 (columns, df.select(picks)?, Some((m.rules()?, names)))
             }
             None => {
-                // (a new table takes the types the query gives as it runs, as `create_spec` does, its text as plain Utf8)
+                // (a new table takes the types the query gives as it runs, as `create_spec` does)
                 let fields = crate::zones::kept(crate::query::run_schema(ctx, df.logical_plan())?.fields().to_vec(), zone_of(ctx).as_deref());
-                let target: Vec<(String, DataType)> = fields.iter().map(|f| (f.name().clone(), if *f.data_type() == DataType::Utf8View { DataType::Utf8 } else { f.data_type().clone() })).collect();
+                let target: Vec<(String, DataType)> = fields.iter().map(|f| (f.name().clone(), crate::answer::stored(f.data_type()))).collect();
                 let picks = given.iter().zip(&target).map(|(c, (n, t))| cast_to(Expr::Column(c.clone()), t.clone()).alias(n)).collect::<Vec<_>>();
                 (target.iter().map(|(n, t)| (n.clone(), t.to_string())).collect(), df.select(picks)?, None)
             }
