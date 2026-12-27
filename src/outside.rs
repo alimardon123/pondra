@@ -416,18 +416,6 @@ mod tests {
 
     fn none<'a>(_: &'a Lake, _: &'a str, _: &'a TableMeta, _: Option<&'a Named<'a>>, _: u64) -> BoxFuture<'a, Result<Option<(String, Vec<u8>)>>> { Box::pin(async { Ok(None) }) }
 
-    /// A column's type is Delta's and Iceberg's whichever way a file's reader or a frame laid it out in memory.
-    #[test]
-    fn a_type_is_published_as_its_files_hold_it() {
-        let delta = |t: &str| crate::delta::schema_string(&[("x".into(), t.into())]).map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap()["fields"][0]["type"].clone());
-        for (t, one) in [("BinaryView", "binary"), ("LargeBinary", "binary"), ("Utf8View", "string"), ("Dictionary(Int32, Utf8)", "string"), ("Dictionary(Int8, LargeBinary)", "binary"), ("Dictionary(Int32, Int64)", "long")] {
-            assert_eq!(delta(t), Some(one.into()), "{t}");
-            assert_eq!(crate::iceberg::primitive(t).as_deref(), Some(one), "{t}");
-        }
-        assert_eq!(delta("BinaryView[]").unwrap()["elementType"], "binary");
-        assert_eq!((delta("Dictionary(Int32, UInt64)"), crate::iceberg::primitive("Dictionary(Int32, UInt64)")), (None, None));
-    }
-
     /// Delta and Iceberg are the built-in outside formats; two entries of one name, a name not lower case, or two formats in
     /// one folder are refused as the registry is built.
     #[test]

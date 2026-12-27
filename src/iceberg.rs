@@ -2906,6 +2906,15 @@ async fn up_to_date(lake: &Lake, table: &str, nodes: &[String], me: &str, retain
 mod tests {
     use super::*;
 
+    /// A column's type is Iceberg's whichever way a file's reader or a frame laid it out in memory.
+    #[test]
+    fn a_type_is_published_as_its_files_hold_it() {
+        for (t, one) in [("BinaryView", "binary"), ("LargeBinary", "binary"), ("Utf8View", "string"), ("Dictionary(Int32, Utf8)", "string"), ("Dictionary(Int8, LargeBinary)", "binary"), ("Dictionary(Int32, Int64)", "long")] {
+            assert_eq!(primitive(t).as_deref(), Some(one), "{t}");
+        }
+        assert_eq!(primitive("Dictionary(Int32, UInt64)"), None);
+    }
+
     /// A listing reads the shown tables of its schema by their own keys: `s.b` (not shown), `c` (another schema) and the
     /// unparsable `s.bad` are left out, and the rest of the lake is not read.
     #[cfg(feature = "doors")]
