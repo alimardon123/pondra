@@ -734,3 +734,9 @@ query IT
 SELECT * FROM kept_seen
 ----
 1 l1
+
+# A word that is a name after AS, before ORDER BY too
+query I
+SELECT 1 AS table ORDER BY 1
+----
+1
