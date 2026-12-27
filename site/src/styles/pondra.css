@@ -212,6 +212,21 @@ starlight-tabs > [role='tabpanel'] > .expressive-code:first-child { margin-top: 
 /* Tables: quiet header, numbers lined up. */
 .sl-markdown-content table { font-variant-numeric: tabular-nums; }
 .sl-markdown-content :is(th, td) { border-bottom-color: var(--site-line); }
+/* A long name or answer in the last column breaks, so the table stays on the page. */
+@media (min-width: 50rem) {
+  .sl-markdown-content td:last-child:not(:first-child), .sl-markdown-content td:last-child:not(:first-child) code { overflow-wrap: anywhere; }
+}
+/* On a phone a row of up to three columns folds: its last cell, the longest, goes under the others. */
+@media (max-width: 49.99rem) {
+  .sl-markdown-content table:not(:has(th:nth-child(4))) {
+    & :is(thead, tbody) { display: block; }
+    & tr { display: flex; flex-wrap: wrap; column-gap: 1.25rem; padding-block: 0.6rem; border-bottom: 1px solid var(--site-line); }
+    & :is(tr, th, td) { margin: 0; }
+    & :is(th, td) { padding: 0; border: 0; }
+    & :is(th, td):last-child:not(:first-child) { flex: 1 0 100%; min-width: 0; padding-top: 0.15rem; }
+    & code { overflow-wrap: anywhere; }
+  }
+}
 .sl-markdown-content th { font-weight: 500; color: var(--sl-color-gray-3); }
 
 /* The not-found page; the start page has a sheet of its own (home.css). */
