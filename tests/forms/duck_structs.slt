@@ -219,3 +219,9 @@ UPDATE dsl SET id = id + ls[1].b.p WHERE ls[1].a = 1 RETURNING id
 
 statement error zz
 SELECT ls[1].zz FROM dsl
+
+# (a STRUCT written out, with no parentheses around it)
+query II
+SELECT {'a': 1, 'b': {'c': 2}}.b.c, {'a': 1}.a + 1
+----
+2 2
