@@ -275,10 +275,11 @@ fn first_there(args: &[ColumnarValue], rows: usize) -> Result<ColumnarValue> {
     use datafusion::arrow::compute::{is_not_null, kernels::zip::zip};
     let (first, more) = args.split_first().expect("`coalesce` has a value"); // (none is refused as it is planned)
     let mut there = first.to_array(rows)?;
-    for next in more.iter().take_while(|_| rows > 0) {
-        if there.logical_null_count() > 0 {
-            there = zip(&is_not_null(&there)?, &there, &next.to_array(rows)?)?;
+    for next in more {
+        if there.logical_null_count() == 0 {
+            break;
         }
+        there = zip(&is_not_null(&there)?, &there, &next.to_array(rows)?)?;
     }
     Ok(ColumnarValue::Array(there))
 }
