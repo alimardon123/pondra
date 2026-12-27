@@ -544,7 +544,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    puts the keys right that way). A debug build stops at such a rule: every unit test that plans a query checks all of them.
    `cargo test -p datafusion-optimizer --lib a_rule_is_asked_again_only_of_a_plan_it_has_not_seen`, in the
    copy's own workspace (`docs/agents/raise-datafusion.md`, step 4)
-671. **An answer that is gathered whole has its rows in the order of its plan's partitions** (`query::gather`, `in_task::numbered`), whichever
+672. **An answer that is gathered whole has its rows in the order of its plan's partitions** (`query::gather`, `in_task::numbered`), whichever
    ends first: a UNION ALL's sides come as they are written, in every form, as in Postgres and DuckDB. SQL promises no order without an
    ORDER BY, but a report made of such sides is read in it. Nothing waits for it: the batches are put in order once all are there, so an
    answer sent in pieces (past `PONDRA_STREAM_MB`) has none, and neither has a LIMIT without an ORDER BY.
