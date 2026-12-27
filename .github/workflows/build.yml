@@ -24,7 +24,7 @@ name: build
 # 2026-10-16): a third waits, holding no runner, until ci-slots.yml starts it. Each run runs only
 # what its change touches (`plan`), and main builds only its newest commit (`concurrency`).
 # A release branch (`release/0.80`: cut from main for a release, its fixes and candidates land there while the redesign
-# goes on on main; the owner, 2026-11-03) builds as main does, each on its own: its pushes every platform, its pull
+# goes on on main; the owner, 2026-11-03) builds as main does, each on its own: its pushes as a release, every platform tuned, its pull
 # requests' `ci` and `full-ci` as main's. The train cuts trains on main alone: a release branch's pull request labelled
 # `ci` and `train` is merged by the conductor (tools/train.py) once its own run is green on the branch's head, and its
 # tags (release.yml) take that branch's packages.
@@ -192,6 +192,9 @@ jobs:
           # run after it, measured against the same last passed one, did the same)
           version() { git show "$1:Cargo.toml" 2>/dev/null | sed -n 's/^version = "\([^"]*\)".*/\1/p' | head -1; }
           if [ "$event" = workflow_dispatch ] || { [ "$event" = push ] && [ "$(version "$since")" != "$(version HEAD)" ]; }; then release=true; fi
+          # (and every push to a release branch, whatever it changes: each may be the one that is tagged. 0.90.4's last commit, its
+          # version the one of the green run before, was built plain, and small queries took a fifth longer in it, 12-27)
+          if [ "$event" = push ] && [[ "$GITHUB_REF" = refs/heads/release/* ]]; then release=true; fi
           # (linux-x64 apart: the suite and the tests after the build start once it is built, and
           # never wait for the slowest platform)
           echo "linux=$(jq -c '{include: [.[] | select(.platform == "linux-x64")]}' <<< "$platforms")" >> "$GITHUB_OUTPUT"
@@ -608,6 +611,7 @@ jobs:
           # doesn't fit, by memory or time, with thin from then on; the run says so)
           dist() {
             $profiled "$@" && return
+            tuned=false
             if [ -n "$profiled" ]; then
               [ "${{ needs.plan.outputs.event }}" != pull_request ] || return 1 # (it tries the profile)
               echo "::warning::the build from the profile failed on ${{ matrix.platform }}: its packages are built without one"
@@ -620,8 +624,9 @@ jobs:
             "$@"
           }
           profiled=
-          if [ "$PROFILED" = true ]; then
-            if [ -f ${{ matrix.target }}.profdata ]; then profiled="tools/pgo/build.sh use ${{ matrix.target }}.profdata"; else echo "::warning::no profile: ${{ matrix.platform }}'s packages are built without one"; fi
+          tuned=$PROFILED
+          if [ "$PROFILED" = true ] && [ "${{ matrix.platform }}" != windows-x64 ]; then # (Windows's has none, ADR-133)
+            if [ -f ${{ matrix.target }}.profdata ]; then profiled="tools/pgo/build.sh use ${{ matrix.target }}.profdata"; else tuned=false; echo "::warning::no profile: ${{ matrix.platform }}'s packages are built without one"; fi
           fi
           if [ "${{ needs.plan.outputs.profile }}" = release ]; then
             # (without setup-python's PKG_CONFIG_PATH, as the host job that saves this cache builds: aws-lc-sys's build
@@ -639,6 +644,8 @@ jobs:
             dist cargo build --profile dist --target ${{ matrix.target }} --workspace --lib
             dist cargo build --profile dist --target ${{ matrix.target }} --workspace
           fi
+          # (what release.yml asks of each platform: a program made as a release's is, nothing given up on the way)
+          if [ "$tuned" = true ]; then mkdir -p dist && touch dist/tuned-${{ matrix.platform }}; fi
       - if: ${{ !cancelled() && needs.plan.outputs.profile == 'release' && matrix.platform == 'linux-x64' }}
         uses: ./.github/actions/crate-cache/save
         with:
@@ -679,6 +686,7 @@ jobs:
             dist/*.whl
             dist/pondra-${{ matrix.platform }}-*.tgz
             dist/pondra-${{ matrix.platform }}.*
+            dist/tuned-${{ matrix.platform }}
       - uses: actions/upload-artifact@v6 # (`pondra` itself, the same from every platform: published from one)
         if: matrix.platform == 'linux-x64'
         with:

@@ -655,7 +655,7 @@ impl<'a> Trace<'a> {
     fn query(&self, q: &Query) -> Option<Cols> {
         let depth = self.ctes.borrow().len();
         for cte in q.with.iter().flat_map(|w| &w.cte_tables) {
-            let cols = self.query(&cte.query).map(|c| renamed(c, &cte.alias.columns));
+            let cols = self.query(&cte.query).and_then(|c| renamed(c, &cte.alias.columns));
             self.ctes.borrow_mut().push((ident(&cte.alias.name), cols));
         }
         let out = self.body(&q.body);
@@ -774,7 +774,7 @@ impl<'a> Trace<'a> {
             _ => (vec![], None, &None),
         };
         rels.push(match alias {
-            Some(a) => Rel { names: vec![ident(&a.name)], cols: cols.map(|c| renamed(c, &a.columns)), padded, shared: vec![], hidden: false },
+            Some(a) => Rel { names: vec![ident(&a.name)], cols: cols.and_then(|c| renamed(c, &a.columns)), padded, shared: vec![], hidden: false },
             None => Rel { names, cols, padded, shared: vec![], hidden: false },
         });
     }
@@ -793,6 +793,8 @@ impl<'a> Trace<'a> {
         let mut out = vec![];
         for item in items {
             match item {
+                // (`COLUMNS('a|b')`, or an expression over one: as many columns as it finds, which aren't counted here)
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } if crate::headings::of_columns(e) => return None,
                 SelectItem::UnnamedExpr(e) => out.push((name_of(e), self.expr(e, rels), place(e, rels))),
                 SelectItem::ExprWithAlias { expr, alias } => out.push((ident(alias), self.expr(expr, rels), place(expr, rels))),
                 SelectItem::Wildcard(o) if plain(o) => {
@@ -1495,9 +1497,11 @@ fn place(e: &Expr, rels: &[Rel]) -> Option<Place> {
     all.iter().find(|(r, _)| all.len() == 1 || !r.padded).and_then(|(_, (.., at))| *at)
 }
 
-/// `cols` under the names an alias gives them (`AS x(a, b)`), by place.
-fn renamed(cols: Cols, aliases: &[ast::TableAliasColumnDef]) -> Cols {
-    cols.into_iter().enumerate().map(|(i, (n, u, at))| (aliases.get(i).map_or(n, |a| ident(&a.name)), u, at)).collect()
+/// `cols` under the names an alias gives them (`AS x(a, b)`), by place. None where it names more than are counted here: an item
+/// is several columns then (`unnest` of a struct).
+fn renamed(cols: Cols, aliases: &[ast::TableAliasColumnDef]) -> Option<Cols> {
+    let known = aliases.len() <= cols.len();
+    known.then(|| cols.into_iter().enumerate().map(|(i, (n, u, at))| (aliases.get(i).map_or(n, |a| ident(&a.name)), u, at)).collect())
 }
 
 #[cfg(test)]
@@ -1884,6 +1888,10 @@ mod tests {
     fn whole_row_refused_by_name() {
         assert_eq!(refusal("SELECT json_agg(t) FROM (SELECT upper(name) FROM t) t"), ("0A000", "json_agg(t) of a whole row needs a name for each of t's columns: give upper(name) an alias".to_string()));
         assert_eq!(refusal("SELECT json_agg(f) FROM f"), ("0A000", "json_agg(f) of a whole row needs f's columns: name them, as json_build_object('a', f.a, …)".to_string()));
+        // (an item that is several columns: how many isn't known here, so none is left out)
+        for q in ["SELECT COLUMNS('id|name'), parent FROM t) f(a, b, c", "SELECT COLUMNS('id|name'), parent FROM t) f(a, b", "SELECT sum(COLUMNS(*)) FROM t) f(a", "SELECT unnest(named_struct('a', 1, 'b', 2)), 5) f(a, b, c"] {
+            assert_eq!(refusal(&format!("SELECT to_json(f) FROM ({q})")).0, "0A000", "{q}");
+        }
         assert_eq!(refusal("SELECT json_agg(DISTINCT doc) FROM t"), ("42883", "could not identify an equality operator for type json".to_string()));
         assert_eq!(refusal("SELECT json_object_agg(doc, name) FROM t"), ("22023", "key value must be scalar, not array, composite, or json".to_string()));
     }
