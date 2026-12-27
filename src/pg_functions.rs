@@ -85,8 +85,11 @@ pub static POSTGRES: crate::registry::BuiltIn = crate::registry::BuiltIn {
     },
 };
 
+/// The functions whose rows are counted from their arguments (`Series`): a FROM over one reads nothing.
+pub(crate) const SERIES: &[&str] = &["generate_series", "range"];
+
 pub fn register(ctx: &SessionContext) {
-    for name in ["generate_series", "range"] {
+    for &name in SERIES {
         if let Ok(f) = ctx.table_function(name) {
             ctx.register_udtf(name, Arc::new(Series { name, inner: f.function().clone() }));
         }
