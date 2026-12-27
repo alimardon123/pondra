@@ -62,6 +62,8 @@ pub struct GroupValuesPacked {
     /// a column grows and the others leave it little room, the numbers are wider ones, or
     /// the groups go on apart
     rewritten: usize,
+    /// Whether a NULL came in each column
+    nulls: Vec<bool>,
     groups: Groups,
 }
 
@@ -121,6 +123,8 @@ trait Number:
     /// Every bit
     const ALL: Self;
     fn of(value: u64) -> Self;
+    /// Every bit where `all` has them, none where it is 0
+    fn spread(all: u64) -> Self;
     fn low(self) -> u64;
     fn plus(self, one: Self) -> Self;
     fn up(self, bits: u32) -> Self;
@@ -139,6 +143,10 @@ macro_rules! number {
             #[inline(always)]
             fn of(value: u64) -> Self {
                 value as Self
+            }
+            #[inline(always)]
+            fn spread(all: u64) -> Self {
+                all as i64 as Self
             }
             #[inline(always)]
             fn low(self) -> u64 {
@@ -275,10 +283,11 @@ impl GroupValuesPacked {
                 .iter()
                 .map(|f| text(f.data_type()))
                 .collect(),
-            schema,
             seen: 0,
             widened: 0,
             rewritten: 0,
+            nulls: vec![false; schema.fields().len()],
+            schema,
             groups: Groups::Narrow(Numbered::new()),
         }
     }
@@ -288,6 +297,9 @@ impl GroupValuesPacked {
         let keys = columns.iter().zip(self.schema.fields());
         for (is, key) in keys.map(|(c, f)| (c.data_type(), f.data_type())) {
             assert!(alike(is, key), "a key of type {key} in a column of {is}");
+        }
+        for (null, column) in self.nulls.iter_mut().zip(columns) {
+            *null |= column.null_count() > 0;
         }
         let (places, words) = (&self.places, &mut self.words);
         match &mut self.groups {
@@ -416,10 +428,15 @@ impl GroupValuesPacked {
     fn columns<N: Number>(&mut self, rows: &[N]) -> Result<Vec<ArrayRef>> {
         let fields = self.schema.fields().iter().zip(&self.places);
         fields
-            .zip(&mut self.words)
-            .map(|((field, place), words)| match words {
-                Some(words) => Ok(words.column(rows, *place, field.data_type())),
-                None => column(rows, *place, field.data_type()),
+            .zip(self.words.iter_mut().zip(&self.nulls))
+            .map(|((field, place), (words, null))| {
+                let nulls = if *null { nulls(rows, *place) } else { None };
+                match words {
+                    Some(words) => {
+                        Ok(words.column(rows, *place, nulls, field.data_type()))
+                    }
+                    None => column(rows, *place, nulls, field.data_type()),
+                }
             })
             .collect()
     }
@@ -505,19 +522,19 @@ fn put<T: Whole, N: Number>(
     place: Place,
     rows: &mut [N],
 ) -> bool {
-    let mut outside = N::default();
-    let mut add = |row: &mut N, value: T, there: N| {
-        let after = N::of(value.wide().wrapping_sub(place.least) as u64);
-        let at = after.plus(N::of(1));
-        let odd = if value.fits() { N::default() } else { N::ALL };
-        outside |= (after | at | odd) & there;
-        *row |= (at & there).up(place.shift);
+    // (the bits of every place asked for, and whether one is of a value that has none)
+    let (mut asked, mut odd) = (0, false);
+    let mut add = |row: &mut N, value: T, there: u64| {
+        let after = value.wide().wrapping_sub(place.least) as u64;
+        asked |= (after | after.wrapping_add(1)) & there;
+        odd |= !value.fits() & (there != 0);
+        *row |= (N::of(after).plus(N::of(1)) & N::spread(there)).up(place.shift);
     };
     match nulls {
         None => rows
             .iter_mut()
             .zip(values)
-            .for_each(|(row, value)| add(row, *value, N::ALL)),
+            .for_each(|(row, value)| add(row, *value, u64::MAX)),
         Some(nulls) => {
             let there = nulls.inner().bit_chunks();
             for ((rows, values), there) in rows
@@ -526,13 +543,12 @@ fn put<T: Whole, N: Number>(
                 .zip(there.iter_padded())
             {
                 for (i, (row, value)) in rows.iter_mut().zip(values).enumerate() {
-                    let there = there >> i & 1 == 1;
-                    add(row, *value, if there { N::ALL } else { N::default() });
+                    add(row, *value, (there >> i & 1).wrapping_neg());
                 }
             }
         }
     }
-    outside | N::first(place.bits) == N::first(place.bits)
+    !odd && asked.checked_shr(place.bits).unwrap_or(0) == 0
 }
 
 /// The least and the greatest of the values that are there.
@@ -556,7 +572,12 @@ fn ends<T: Whole>(values: &[T], nulls: Option<&NullBuffer>) -> Ends {
 }
 
 /// The column of whole numbers of type `data_type` that stand at `place` in `rows`.
-fn column<N: Number>(rows: &[N], place: Place, data_type: &DataType) -> Result<ArrayRef> {
+fn column<N: Number>(
+    rows: &[N],
+    place: Place,
+    nulls: Option<NullBuffer>,
+    data_type: &DataType,
+) -> Result<ArrayRef> {
     let value = |row: &N| place.of(*row).unwrap_or(0);
     let values: Buffer = match data_type.primitive_width() {
         Some(1) => rows
@@ -584,7 +605,7 @@ fn column<N: Number>(rows: &[N], place: Place, data_type: &DataType) -> Result<A
     let data = ArrayData::builder(data_type.clone())
         .len(rows.len())
         .add_buffer(values)
-        .nulls(nulls(rows, place))
+        .nulls(nulls)
         .build()?;
     Ok(make_array(data))
 }
@@ -628,6 +649,9 @@ struct Words {
     near: Vec<Near>,
     /// How many times `put` ran
     puts: u64,
+    /// How many rows had a text that wasn't among those: the batches' before, and this one's
+    /// (which may be put again, at other places)
+    far: (usize, usize),
 }
 
 /// A view that came in the batch of `put`: within one batch, the same view is the same text.
@@ -655,13 +679,17 @@ impl Words {
     /// its own (customers' names, pages' addresses): among n of them a text is met again
     /// some n²/2T times, with T texts to choose from (and five times more or less by
     /// chance, among as few as [`LOOK`]).
+    ///
+    /// Only the rows that look a text up count for that: where most have one of the few
+    /// met just before (no phrase, on most pages), 16 times as many texts are few.
     fn many(&self, seen: usize, most: u32) -> bool {
-        let met = self.views.len();
+        let (met, far) = (self.views.len(), self.far.0 + self.far.1);
+        let most = most + if far * 4 <= seen { 4 } else { 0 };
         met > 1 << most
             || self.open.len() + self.kept.iter().map(Buffer::len).sum::<usize>()
                 > 1 << (most + 8)
             || (LOOK..1 << 15).contains(&seen)
-                && seen * seen > (seen - met.min(seen) + 5) << most
+                && far * far > (far - met.min(far) + 5) << most
     }
 
     fn ends(&self) -> Ends {
@@ -690,6 +718,7 @@ impl Words {
         let (views, buffers) = (data.buffer::<u128>(0), &data.buffers()[1..]);
         self.near.resize(1 << Self::NEAR, Near::default());
         self.puts += 1;
+        self.far.1 = 0;
         match data.nulls() {
             None => {
                 for (row, view) in rows.iter_mut().zip(views) {
@@ -701,7 +730,7 @@ impl Words {
             }),
         }
         let after = (self.views.len() as i64).wrapping_sub(place.least) as u64;
-        after >> place.bits == 0
+        after.checked_shr(place.bits).unwrap_or(0) == 0
     }
 
     /// A text's number: a look at one view, where the batch had it before.
@@ -714,6 +743,7 @@ impl Words {
         if near.view == view && near.put == self.puts {
             return near.number;
         }
+        self.far.1 += 1;
         let (put, number) = (self.puts, self.number(view, buffers));
         self.near[at] = Near { view, put, number };
         number
@@ -765,6 +795,7 @@ impl Words {
         &mut self,
         rows: &[N],
         place: Place,
+        nulls: Option<NullBuffer>,
         data_type: &DataType,
     ) -> ArrayRef {
         if !self.open.is_empty() {
@@ -776,7 +807,7 @@ impl Words {
             .len(rows.len())
             .buffers(vec![views.into()])
             .add_buffers(self.kept.iter().cloned())
-            .nulls(nulls(rows, place));
+            .nulls(nulls);
         // SAFETY: a short text's view is as it came in a column of this type, and a longer
         // one's names, in `kept`, the bytes that such a column had for it
         make_array(unsafe { data.build_unchecked() })
@@ -786,6 +817,9 @@ impl Words {
 impl GroupValues for GroupValuesPacked {
     fn intern(&mut self, columns: &[ArrayRef], groups: &mut Vec<usize>) -> Result<()> {
         if !self.apart() {
+            for words in self.words.iter_mut().flatten() {
+                words.far = (words.far.0 + words.far.1, 0);
+            }
             let (before, told) = (self.seen, self.told(columns));
             if !told {
                 self.seen = before + columns[0].len();
@@ -1191,6 +1225,40 @@ mod tests {
             }
             assert!(packed.apart());
             assert_eq!(packed.widened > 1, rows > 1 << 13);
+            assert_eq!(packed.emit(EmitTo::All)?, plain.emit(EmitTo::All)?);
+        }
+        Ok(())
+    }
+
+    /// 100,000 texts beside a number stay numbered where seven rows in eight have none, and go
+    /// apart where each row has one.
+    #[test]
+    fn many_texts_stay_numbered_where_few_rows_look_one_up() -> Result<()> {
+        let fields = [("a", DataType::Utf8View), ("b", DataType::Int64)];
+        let field = |(name, t)| Field::new(name, t, true);
+        let schema = Arc::new(Schema::new(fields.map(field).to_vec()));
+        for (one_in, rows) in [(8, 1 << 20), (1, 1 << 17)] {
+            let mut packed = GroupValuesPacked::new(schema.clone());
+            let mut plain = GroupValuesColumn::<false>::try_new(schema.clone())?;
+            let (mut got, mut want) = (vec![], vec![]);
+            for at in (0..rows).step_by(8_192) {
+                let batch = at..at + 8_192;
+                let of = |r: i64| {
+                    if r % one_in > 0 {
+                        String::new()
+                    } else {
+                        name(r)
+                    }
+                };
+                let columns: Vec<ArrayRef> = vec![
+                    Arc::new(StringViewArray::from_iter_values(batch.clone().map(of))),
+                    Arc::new(Int64Array::from_iter_values(batch.map(|r| r % 2 << 62))),
+                ];
+                packed.intern(&columns, &mut got)?;
+                plain.intern(&columns, &mut want)?;
+                assert_eq!(got, want, "row {at} of {rows}");
+            }
+            assert_eq!(packed.apart(), one_in == 1);
             assert_eq!(packed.emit(EmitTo::All)?, plain.emit(EmitTo::All)?);
         }
         Ok(())

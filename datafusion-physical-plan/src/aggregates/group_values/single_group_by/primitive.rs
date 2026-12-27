@@ -153,6 +153,11 @@ halves!(f64: |v| (v.to_bits() >> 32) as u32, |v, half| {
     Self::from_bits((half as u64) << 32 | v.to_bits() as u32 as u64)
 });
 
+/// The groups from which on wide values are looked up in two steps: fewer are in a core's cache.
+const APART: usize = 1 << 15;
+/// How many rows take each of those steps at once
+const AT_ONCE: usize = 64;
+
 /// A [`GroupValues`] storing a single column of primitive values
 ///
 /// This specialization is significantly faster than using the more general
@@ -251,8 +256,38 @@ where
     ) -> Result<()> {
         groups.clear();
         groups.reserve(values.len());
+        let wide = size_of::<T::Native>() > size_of::<u64>();
+        if wide && self.rest.is_none() && self.values.len() > APART {
+            return self.intern_apart(values, groups);
+        }
         for value in values {
             groups.push(self.group(*value)?);
+        }
+        Ok(())
+    }
+
+    /// `intern_values` of wide values among many groups, whose entries and values no core's
+    /// cache holds: a step for the entries of [`AT_ONCE`] rows and one for their groups'
+    /// values, so that a row's wait for memory is every row's, and not one after another's.
+    fn intern_apart(
+        &mut self,
+        values: &[T::Native],
+        groups: &mut Vec<usize>,
+    ) -> Result<()> {
+        let mut at = [None; AT_ONCE];
+        for values in values.chunks(AT_ONCE) {
+            for (at, value) in at.iter_mut().zip(values) {
+                let hash = hash_half(value.canonicalize().hash(&self.random_state));
+                let entry = self.map.find(spread(hash), |(other, _)| hash == *other);
+                *at = entry.map(|(_, group)| *group as usize);
+            }
+            for (at, value) in at.iter().zip(values) {
+                let known = at.filter(|at| self.values[*at].is_eq(value.canonicalize()));
+                groups.push(match known {
+                    Some(group) => group,
+                    None => self.group(*value)?,
+                });
+            }
         }
         Ok(())
     }
@@ -405,6 +440,29 @@ mod tests {
             capacity_before,
         );
 
+        Ok(())
+    }
+
+    /// Wide values of more groups than a core's cache holds find their groups again, those met
+    /// twice in one step's rows too.
+    #[test]
+    fn wide_values_of_many_groups_find_their_groups_in_steps() -> Result<()> {
+        use arrow::array::types::Decimal128Type;
+        let mut groups =
+            GroupValuesPrimitive::<Decimal128Type>::new(DataType::Decimal128(38, 0));
+        let of = |r: i64| (r as i128) << 64 | (r % 7) as i128;
+        let (rows, many) = (4 * APART as i64, 2 * APART as i64);
+        let mut got = vec![];
+        for at in (0..rows).step_by(1_000) {
+            let values = (at..at + 1_000).flat_map(|r| [of(r % many), of(r / 2 % many)]);
+            groups.intern_values(&values.collect::<Vec<_>>(), &mut got)?;
+            for (i, group) in got.iter().enumerate() {
+                let r = at + i as i64 / 2;
+                let value = if i % 2 == 0 { r % many } else { r / 2 % many };
+                assert_eq!(groups.values[*group], of(value), "row {r}");
+            }
+        }
+        assert_eq!(groups.len(), many as usize);
         Ok(())
     }
 
