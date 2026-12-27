@@ -1,672 +1,234 @@
 ---
-title: Tables
-description: Create tables with CREATE TABLE and its options, group them in schemas and databases, change their columns, and drop them.
+title: Make a table
+description: Make a table from a list of columns, a query, a file or another table, then rename it or drop it.
+setup: |
+  DROP TABLE IF EXISTS orders, refunds, tea_orders, orders_batch, sales PURGE;
+  CREATE TABLE orders (
+    id     BIGINT,
+    item   VARCHAR,
+    qty    INT,
+    amount DOUBLE,
+    ts     TIMESTAMP
+  );
+  INSERT INTO orders VALUES
+    (1, 'tea', 2, 7.0, TIMESTAMP '2026-09-27 10:00:00'),
+    (2, 'cake', 1, 4.5, TIMESTAMP '2026-09-27 11:00:00'),
+    (3, 'tea', 1, 3.5, TIMESTAMP '2026-09-27 12:30:00')
+after:
 ---
 
-import { Aside } from '@astrojs/starlight/components';
+import Connect from '../../../components/Connect.astro';
 import Ways from '../../../components/Ways.astro';
 
-A table is Parquet files plus a log of the newest rows, in your lake. You make one with `CREATE
-TABLE`, and its options decide what kind of table it is: rows that pile up, rows that replace each
-other by key, or rows that add up per key.
+A table holds rows, and every row has the same named columns, each with a type. You make one with `CREATE TABLE`:
+from a list of columns, from a query, from a file or from another table. You can rename a table, or drop it and bring it back.
 
-## Create a table
-
-<Ways sql={`CREATE TABLE orders (
-  id     BIGINT,
-  item   VARCHAR,
-  qty    INT,
-  amount DOUBLE,
-  ts     TIMESTAMP
-);`} />
-
-Every statement on this page runs the same way from SQL, Python (`db.sql(...)`), JavaScript
-(`await db.sql(...)`), the [shell](/pondra/start/shell/) and Postgres clients.
-
-The column types are:
-
-| Kind | Types |
+| You have | Use |
 |---|---|
-| Whole numbers | `TINYINT`, `SMALLINT`, `INT`, `BIGINT` (and each with no sign, `UINTEGER`) |
-| Decimals | `REAL`, `DOUBLE` (or `FLOAT`), `DECIMAL(10, 2)` |
-| Text | `VARCHAR` (or `TEXT`, `STRING`); `VARCHAR(10)` refuses a longer one |
-| Ids and labels | `UUID`, and an [enum](/pondra/sql/statements/#enum-types) |
-| True and false | `BOOLEAN` |
-| Dates and times | `DATE`, `TIME`, `TIMESTAMP` (a wall-clock time), `TIMESTAMPTZ` (an instant, shown in UTC; cast to text, in the session's time zone), `INTERVAL` |
-| Bytes | `BYTEA` (or `BINARY`, `VARBINARY`, `BLOB`) |
-| JSON | `JSON` (or `VARIANT`), kept as text, and `JSONB`, compared by value; both read with `json_get` and `->` |
-| Lists | `DOUBLE[]`, `INT[]`, `VARCHAR[]` (a list of one type; `REAL[]` holds embeddings) |
-| Nested | `MAP(VARCHAR, INT)`, `STRUCT(city VARCHAR, zip INT)` |
+| the columns you want | [From a list of columns](#from-a-list-of-columns) |
+| rows that a query gives | [From a query](#from-a-query) |
+| a CSV, JSON or Parquet file | [From a file](#from-a-file) |
+| a table whose shape you want | [Copy another table's shape](#copy-another-tables-shape) |
 
-`CREATE TABLE IF NOT EXISTS` does nothing when the table is already there, whatever its columns. To
-make a table from a query, use `CREATE TABLE … AS SELECT`; the columns are the query's:
+The examples start from a shop's orders. Each one leaves `orders` as it is, except [Rename a table](#rename-a-table).
 
 ```sql
-INSERT INTO orders VALUES
-  (1, 'tea', 2, 7.0, TIMESTAMP '2026-09-27 10:00:00'),
-  (2, 'cake', 1, 4.5, TIMESTAMP '2026-09-27 11:00:00');
+-- Orders, one row per sale
+SELECT * FROM orders ORDER BY id;
+```
 
--- Copy the tea orders into a table of their own
+```text
++----+------+-----+--------+---------------------+
+| id | item | qty | amount | ts                  |
++----+------+-----+--------+---------------------+
+| 1  | tea  | 2   | 7.0    | 2026-09-27T10:00:00 |
+| 2  | cake | 1   | 4.5    | 2026-09-27T11:00:00 |
+| 3  | tea  | 1   | 3.5    | 2026-09-27T12:30:00 |
++----+------+-----+--------+---------------------+
+```
+
+<Connect />
+
+## From a list of columns
+
+Name each column and give it a type. A value that doesn't fit its type is refused, and is never turned into a `NULL`.
+[Data types](/pondra/sql/types/) lists every type and how it is written.
+
+<Ways sql={`-- Refunds: the amount back, the reason and the day
+CREATE TABLE refunds (
+  id      BIGINT,
+  amount  DECIMAL(10, 2),
+  reason  VARCHAR(40),
+  paid_on DATE
+)`} then={`-- The type of each column, in the order they were listed
+SELECT column_name, data_type
+FROM information_schema.columns
+WHERE table_name = 'refunds'
+ORDER BY ordinal_position`} />
+
+```text
++-------------+-------------------+
+| column_name | data_type         |
++-------------+-------------------+
+| id          | bigint            |
+| amount      | numeric           |
+| reason      | character varying |
+| paid_on     | date              |
++-------------+-------------------+
+```
+
+Postgres names the types in `information_schema`: `DECIMAL(10, 2)` shows as `numeric`, and `VARCHAR` as
+`character varying`. The rules a column can have, such as `NOT NULL` and `DEFAULT`, are in
+[Refuse bad rows](/pondra/guides/rules/).
+
+## From a query
+
+`CREATE TABLE … AS SELECT` makes the table from a query. It takes the query's columns, and the rows the query
+returns at that moment. Later changes to `orders` don't reach it.
+
+**When to use it:** you want a copy of some rows to keep, or to work on without touching the source.
+
+<Ways sql={`-- The tea orders, copied into a table of their own
 CREATE TABLE tea_orders AS
-SELECT * FROM orders WHERE item = 'tea';
-```
-
-A value that doesn't fit its column is refused, and the error names the value: `'abc'` into a
-`BIGINT` is an error, never a `NULL`. Types are in [SQL statements](/pondra/sql/statements/#types).
-
-### Require a value: `NOT NULL` and `DEFAULT`
-
-`NOT NULL` refuses a row that gives the column no value. `DEFAULT` fills in a column a row leaves out.
-Both hold on every door: `INSERT`, `POST /append`, `COPY`, Arrow Flight, Kafka, and `INSERT … SELECT`.
-
-```sql
--- An email is required, and a plan defaults to free
-CREATE TABLE accounts (
-  id    BIGINT PRIMARY KEY,
-  email VARCHAR NOT NULL,
-  plan  VARCHAR DEFAULT 'free',
-  made  TIMESTAMP DEFAULT now()
-);
-
-INSERT INTO accounts (id, email) VALUES
-  (1, 'ann@example.com'),
-  (2, 'bo@example.com');
-
--- Who has which plan
-SELECT id, email, plan FROM accounts ORDER BY id;
-```
+SELECT id, qty, amount
+FROM orders
+WHERE item = 'tea'`} then={`-- The rows the copy holds
+SELECT *
+FROM tea_orders
+ORDER BY id`} />
 
 ```text
-+----+-----------------+------+
-| id | email           | plan |
-+----+-----------------+------+
-| 1  | ann@example.com | free |
-| 2  | bo@example.com  | free |
-+----+-----------------+------+
++----+-----+--------+
+| id | qty | amount |
++----+-----+--------+
+| 1  | 2   | 7.0    |
+| 3  | 1   | 3.5    |
++----+-----+--------+
 ```
 
-A row that breaks a rule is refused, and the error names the column:
+A query that must follow the rows as they change is a [view](/pondra/guides/views/), not a table.
 
-```python
-import pondra
+## From a file
 
-# Connect to the node on this machine
-db = pondra.connect("http://localhost:8080")
-
-# A row with no email is refused
-try:
-    db.sql("INSERT INTO accounts (id) VALUES (3)")
-except RuntimeError as e:
-    print(e)
-```
-
-```text
-400: accounts.email is NOT NULL, and a row gives it no value
-```
-
-- Each row gets its own default, so `DEFAULT now()` is the time of that row.
-- A key's columns are `NOT NULL` too. A table made by an older release keeps its old rules.
-- A JSON row sent to `/append` or Kafka without the column takes the default. A row with an explicit
-  `null` keeps the null (and is refused if the column is `NOT NULL`).
-- A `DEFAULT` that can't be cast to the column's type is refused when you create the table.
-
-`CHECK`, `UNIQUE` and `FOREIGN KEY` are enforced too, as Postgres enforces them: see
-[SQL statements](/pondra/sql/statements/#tables).
-
-## Choose what kind of table it is
-
-Without options, a table is an **append table**: every row you write stays, and a query sees them
-all. Three options change that. An option name Pondra doesn't know is refused, and the error names
-it, so a misspelt `cluser_by` never quietly does nothing.
-
-### A keyed table: `PRIMARY KEY`
-
-With a key, a plain `INSERT` of a key the table holds is refused (`23505`, as in Postgres). To replace
-the row, use `INSERT OR REPLACE` or `INSERT … ON CONFLICT`; a load (`append`, `COPY`, Kafka) replaces it
-too. `UPDATE` and `DELETE` find rows by key.
-
-```sql
--- Each user has one row, keyed by id
-CREATE TABLE users (
-  id    BIGINT PRIMARY KEY,
-  name  VARCHAR,
-  plan  VARCHAR
-);
-
-INSERT INTO users VALUES
-  (1, 'ann', 'free'),
-  (2, 'bob', 'free');
-
--- Bob upgrades: his row is replaced
-INSERT OR REPLACE INTO users VALUES (2, 'bob', 'pro');
-
--- Ann leaves the table
-DELETE FROM users WHERE id = 1;
-
--- Who is left
-SELECT * FROM users;
-```
-
-```text
-+----+------+------+
-| id | name | plan |
-+----+------+------+
-| 2  | bob  | pro  |
-+----+------+------+
-```
-
-Keyed tables answer a lookup of one key without planning a query: `db.lookup("users", 2)` in Python and
-JavaScript, `GET /lookup/users/2` over HTTP. `WITH (key = 'id')` is refused: write `PRIMARY KEY`.
-
-### A merge table: `merge`
-
-A merge table has a key and combines the rows that share it, with `MERGE sum`, `count`, `min` or
-`max` on each column. Every column except the key needs one: `CREATE` refuses a table that leaves one out.
-You only `INSERT` into it: `UPDATE` and `DELETE` are refused with SQLSTATE `0A000`, since its rows
-combine as they are read.
-
-```sql
--- Each user's count and total add up
-CREATE TABLE totals (
-  user  VARCHAR PRIMARY KEY,
-  n     BIGINT MERGE sum,
-  total DOUBLE MERGE sum
-);
-
-INSERT INTO totals VALUES
-  ('ann', 1, 5.0),
-  ('bob', 1, 2.0);
-
--- A second order from ann adds to her total
-INSERT INTO totals VALUES ('ann', 1, 7.0);
-
--- Each user's sums
-SELECT * FROM totals ORDER BY user;
-```
-
-```text
-+------+---+-------+
-| user | n | total |
-+------+---+-------+
-| ann  | 2 | 12.0  |
-| bob  | 1 | 2.0   |
-+------+---+-------+
-```
-
-### Latest by event time: `SEQUENCE BY`
-
-On a keyed table, `SEQUENCE BY` makes the row with the latest event time current, not the last one to
-arrive. A late row doesn't replace a newer one.
-
-```sql
--- Each vehicle has one current position
-CREATE TABLE positions (
-  vehicle VARCHAR PRIMARY KEY,
-  ts      TIMESTAMP,
-  lat     DOUBLE,
-  lon     DOUBLE
-) SEQUENCE BY ts;
-
-INSERT INTO positions VALUES ('v1', TIMESTAMP '2026-09-27 10:05:00', 41.30, 69.28);
-
--- A late row does not replace the newer one
-INSERT OR REPLACE INTO positions VALUES
-  ('v1', TIMESTAMP '2026-09-27 10:01:00', 41.20, 69.20);
-
--- The position with the latest event time
-SELECT * FROM positions;
-```
-
-```text
-+---------+---------------------+------+-------+
-| vehicle | ts                  | lat  | lon   |
-+---------+---------------------+------+-------+
-| v1      | 2026-09-27T10:05:00 | 41.3 | 69.28 |
-+---------+---------------------+------+-------+
-```
-
-### Expire old rows: `TTL`
-
-On a keyed table, `TTL column + INTERVAL '…'` hides the rows whose timestamp column is older than
-that, and a full compaction of the table deletes them.
-
-```sql
-CREATE TABLE sessions (
-  sid       VARCHAR PRIMARY KEY,
-  last_seen TIMESTAMP,
-  page      VARCHAR
-)
--- Sessions older than a day are hidden
-TTL last_seen + INTERVAL '1 day';
-```
-
-## Lay out the files
-
-Two clauses decide how a table's files are written, and they combine with a key.
-
-- **`PARTITION BY`** keeps one partition in each file: a column (`region`), the year, month, day or
-  hour of a timestamp (`day(ts)`), or Iceberg's `bucket(16, id)` and `truncate(4, code)`, and several
-  of these at once (`PARTITION BY (day(ts), region)`). A filter on a column or a time skips every other
-  partition's files.
-- **`CLUSTER BY`** sorts each file by one or more columns, so a filter on them skips most of a file.
-  With two or more columns the rows follow a Hilbert curve, so a filter on any one of them still skips
-  most of a file.
-
-<Ways ours sql={`CREATE TABLE events (
-  id     BIGINT,
-  user   VARCHAR,
-  amount DOUBLE,
-  ts     TIMESTAMP
-)
-PARTITION BY day(ts)
-CLUSTER BY (user);`} />
-
-A filter on a time cut to its day or month skips files as a range of the time does:
-`date_trunc('month', ts) = '2026-04-01'`, `CAST(ts AS DATE) = '2026-04-09'`, `year(ts) = 2026`.
-
-Both can change later, for the files written from then on (see `ALTER TABLE` below); a keyed table's
-`PARTITION BY` can't.
-
-## Publish a table for other engines
-
-`publish` also keeps a table as a Delta Lake and/or an Iceberg table, so Spark, DuckDB, Polars and
-others read it without going through Pondra:
-
-```sql
--- Keep it as Parquet, and as Delta and Iceberg too
-CREATE TABLE shipments (
-  id   BIGINT,
-  city VARCHAR
-) WITH (publish = 'delta,iceberg');
-
-INSERT INTO shipments VALUES (1, 'Tashkent');
-
--- Write the newest rows to Parquet now
-CHECKPOINT;
-```
+A file makes a table the same way. Pondra reads the file's columns and their types from it, and `header => true` takes
+the names from the file's first row.
 
 ```bash
-ls lake/data/shipments | grep -v parquet
+# A CSV file of parcels, with a header row
+printf 'id,city,weight\n1,Oslo,2.5\n2,Lima,4.0\n' > parcels.csv
+
+# A table from the file, with the columns and types it has
+pondra sql --dir lake \
+  "CREATE TABLE parcels AS SELECT * FROM read_csv('parcels.csv', header => true)"
+
+# The rows of the new table
+pondra sql --dir lake "SELECT * FROM parcels ORDER BY id"
 ```
 
 ```text
-_delta_log
-metadata
+{"rows":2}
++----+------+--------+
+| id | city | weight |
++----+------+--------+
+| 1  | Oslo | 2.5    |
+| 2  | Lima | 4.0    |
++----+------+--------+
 ```
 
-The table's folder, `lake/data/shipments`, is the Delta table (its `_delta_log`) and the Iceberg
-table (its `metadata`), beside the Parquet files they both point at. `CHECKPOINT` tiers every table's newest rows into Parquet now; otherwise it happens
-within `--tier-secs` (10 seconds by default). [Other engines](/pondra/guides/other-engines/) shows how to read them.
+[Load CSV, JSON and Parquet files](/pondra/guides/load-data/) covers each format and its options, and how to add a
+file's rows to a table that is there.
 
-## Group tables in schemas
+## Copy another table's shape
 
-A table belongs to a schema, `public` unless you name one. Its full name is `lake.schema.table`,
-where the lake's name is its folder's (`./lake` is `lake`).
+`CREATE TABLE … LIKE` makes an empty table with another table's columns and their types. It copies no rows.
 
-```sql
--- A schema groups tables under one name
-CREATE SCHEMA sales;
+**When to use it:** a table to load a new batch into, shaped like one you already have.
 
--- The orders, in the sales schema
-CREATE TABLE sales.orders (id BIGINT, region VARCHAR, amount DOUBLE);
-
-INSERT INTO sales.orders VALUES
-  (1, 'eu', 5.0),
-  (2, 'us', 7.5);
-
--- The orders from the eu region
-SELECT * FROM lake.sales.orders WHERE region = 'eu';
-```
-
-`orders` alone means `public.orders`. Names may hold letters, digits, `_` and `-`. Postgres clients,
-Flight SQL, the Iceberg catalog and MCP all list the schemas.
-
-## Use other lakes as databases
-
-A lake is a database, and other lakes can be databases next to it. On a plain node, `CREATE DATABASE`
-makes a new lake in a folder beside this one and attaches it:
-
-```sql
--- A new lake next to this one, attached as archive
-CREATE DATABASE archive;
-
--- Copy the sales orders into it
-CREATE TABLE archive.public.old_orders AS SELECT * FROM sales.orders;
-
--- Join the two lakes on id
-SELECT o.id, o.amount
-FROM archive.old_orders o
-JOIN sales.orders s USING (id)
-ORDER BY o.id;
-```
-
-To attach a lake that already exists, give its folder or bucket URL. `DETACH` lets go of it again:
-
-```bash
-echo "CREATE TABLE customers (id BIGINT, name VARCHAR);
-INSERT INTO customers VALUES (1, 'ann')" \
-  | pondra crm
-```
-
-```sql
--- Attach the crm lake under its name
-ATTACH 'crm' AS crm;
-
--- Add a customer
-INSERT INTO crm.customers VALUES (2, 'bob');
-
--- The customers, by id
-SELECT * FROM crm.customers ORDER BY id;
-
--- Let go of the lake again
-DETACH crm;
-```
-
-On a node that serves a [folder of lakes](/pondra/guides/server/), `CREATE DATABASE` makes a new
-served database instead, and `DROP DATABASE` drops one, its folder and all.
-
-An attachment is kept in the lake, so every node of a cluster sees it and a restarted node attaches it
-again. Reads join across lakes as one query. `INSERT`, `UPDATE`, `DELETE` and `MERGE` on an attached
-lake go to that lake's own leader. A statement that writes to two lakes is two commits, not one
-transaction. A lake in a bucket is attached the same way: `ATTACH 's3://my-bucket/sales' AS sales`.
-
-## Change a table's columns
-
-`ALTER TABLE` changes columns while rows keep arriving. No file is rewritten: the lake remembers each
-column's stored name, old rows read a new column as `NULL`, and Delta and Iceberg readers follow. (A new
-column with a `DEFAULT` and a type that doesn't widen write the rows again, as said below.)
-
-```sql
--- Each reading has a sensor, a value and a note
-CREATE TABLE readings (sensor VARCHAR, value INT, note VARCHAR);
-
-INSERT INTO readings VALUES
-  ('s1', 20, 'first'),
-  ('s2', 21, 'second');
-
--- Add a unit column
-ALTER TABLE readings ADD COLUMN unit VARCHAR;
-
--- Rename value to celsius
-ALTER TABLE readings RENAME COLUMN value TO celsius;
-
--- Widen celsius to BIGINT
-ALTER TABLE readings ALTER COLUMN celsius TYPE BIGINT;
-
--- Drop the note column
-ALTER TABLE readings DROP COLUMN note;
-
--- A value past the INT range fits now
-INSERT INTO readings VALUES ('s3', 5000000000, 'C');
-
--- Every reading, by sensor
-SELECT * FROM readings ORDER BY sensor;
-```
-
-```text
-+--------+------------+------+
-| sensor | celsius    | unit |
-+--------+------------+------+
-| s1     | 20         |      |
-| s2     | 21         |      |
-| s3     | 5000000000 | C    |
-+--------+------------+------+
-```
-
-A column can go anywhere among the others. `ADD COLUMN … FIRST` or `AFTER b` adds one there, and
-`ALTER COLUMN c FIRST` or `AFTER b` moves one. Only the order SQL lists the columns in changes, so the rows
-stay as they are, and `SELECT *`, `SHOW CREATE`, an `INSERT` without a column list, `COPY` and Delta and
-Iceberg readers all list the new order.
-
-```sql
--- Move unit to sit after sensor
-ALTER TABLE readings ALTER COLUMN unit AFTER sensor;
-
--- Add a site column at the front
-ALTER TABLE readings ADD COLUMN site VARCHAR FIRST;
-
--- Values in the new column order
-INSERT INTO readings VALUES ('north', 's4', 'C', 22);
-
--- The new reading
-SELECT * FROM readings WHERE sensor = 's4';
-```
-
-```text
-+-------+--------+------+---------+
-| site  | sensor | unit | celsius |
-+-------+--------+------+---------+
-| north | s4     | C    | 22      |
-+-------+--------+------+---------+
-```
-
-Nothing that reads the table stops a move. A view or materialized view that reads it with a `*` lists
-the new order too, in the same step, and a materialized view keeps its rows. `SHOW CREATE` still gives
-its query as you wrote it. A task that reads the table with a `*`, or writes into it by position, does
-just what it did before: the move writes out the columns it uses, in their old order.
-
-Views take the same words. `ALTER VIEW v ALTER COLUMN c FIRST` writes the view's query with its columns
-in the new order, and `ALTER MATERIALIZED VIEW` does the same and keeps the view's rows. Each column
-takes its comments along, and `SHOW CREATE` gives the query as it now reads:
-
-```sql
--- The mean and the count per site
-CREATE MATERIALIZED VIEW per_site AS
--- each site's readings
-SELECT site,
-       avg(celsius) AS mean, -- in °C
-       count(*) AS n
-FROM readings
-GROUP BY site;
-
--- Put the count right after site
-ALTER MATERIALIZED VIEW per_site ALTER COLUMN n AFTER site;
-
--- The view as it reads now
-SHOW CREATE MATERIALIZED VIEW per_site;
-```
-
-```text
-CREATE MATERIALIZED VIEW per_site AS
--- each site's readings
-SELECT site,
-       count(*) AS n,
-       avg(celsius) AS mean -- in °C
-FROM readings
-GROUP BY site;
-```
-
-`CLUSTER BY` changes how files are sorted, `SET` changes a table's options (`publish`, `retention`, `partition_by`),
-and on keyed tables `TTL` and `SEQUENCE BY` change too. Files written from then on follow them.
-
-```sql
--- Sort new files by user and amount
-ALTER TABLE events CLUSTER BY (user, amount);
-
--- Publish new files as Delta
-ALTER TABLE events SET (publish = delta);
-```
-
-Some changes aren't possible, and the error says what to do instead:
-
-- A column takes any type. One that widens (a smaller integer to a bigger one, `REAL` to `DOUBLE`, a `DECIMAL` to more digits)
-  writes no row. Any other writes the table's rows again, each value cast to the type, or worked out by a `USING`:
-  `ALTER TABLE t ALTER COLUMN c TYPE INT USING nullif(c, '')::INT`. The rows are read while they are written again, and the
-  table stays as it was where a value doesn't cast, a check, a key or an enum refuses one, or a write lands meanwhile (`40001`:
-  run it again).
-- `partition_by` can't change on a keyed table, since its newer rows shadow older ones file by file (an append table's can).
-- `ADD COLUMN … NOT NULL` with no `DEFAULT` is refused while the table has rows, which would have no value for it. With a
-  `DEFAULT` it is taken, and [the rows are written again with it](/pondra/sql/statements/#a-column-with-a-value-for-the-rows-there).
-
-## Rename a table
-
-`ALTER TABLE … RENAME TO` changes a table's name in place. No file is rewritten, and rows still in the
-log stay the table's.
-
-```sql
--- A trips table with two rows
-CREATE TABLE trips (id BIGINT, city VARCHAR);
-
-INSERT INTO trips VALUES
-  (1, 'Tashkent'),
-  (2, 'Samarkand');
-
--- Rename it to journeys
-ALTER TABLE trips RENAME TO journeys;
-
--- Count the rows under the new name
-SELECT count(*) AS n FROM journeys;
-```
+<Ways sql={`-- An empty table, with the columns of orders
+CREATE TABLE orders_batch LIKE orders`} then={`-- Count its rows: there are none yet
+SELECT count(*) AS n
+FROM orders_batch`} />
 
 ```text
 +---+
 | n |
 +---+
-| 2 |
+| 0 |
 +---+
 ```
 
-- A table published as Delta or Iceberg stays readable by other engines, under its new name in the
-  Iceberg catalog.
-- A [stored view](#views) that reads the table follows the rename: it reads the table under its new
-  name, and the grants on the table move with it. Three settings say otherwise, the most specific
-  first: the view's own, `ALTER VIEW v SET (binding = 'name')` (`'object'` makes it follow, and
-  `RESET (binding)` takes it away); the RENAME's, `ALTER TABLE t RENAME TO u WITH (binding = 'name')`;
-  and the database's default, `ALTER DATABASE d SET (binding = 'name')`, which `RESET (binding)` takes
-  away. With none of them, a view and a grant follow, unless the name is one another table takes in
-  the same transaction. A view's own setting doesn't move grants. Scheduled tasks and functions that
-  name the old name keep it.
-- `'object'` follows dbt's swap: after `BEGIN; ALTER TABLE t RENAME TO t_old; ALTER TABLE t_new RENAME
-  TO t; COMMIT`, a view set to `'object'` reads `t_old`, and `DROP TABLE t_old CASCADE` drops it. Leave
-  such a view unset, or `'name'`, to keep it on `t`.
-- To swap a table in, do it in one transaction: `BEGIN; ALTER TABLE t RENAME TO t_old; CREATE TABLE t …;
-  COMMIT`. Inside it, a view of `t` keeps reading the name, so it reads the new table (or
-  `ALTER TABLE a SWAP WITH b` exchanges two tables in one step).
-- A materialized view that follows the table moves with it, as a plain view does. The rename is refused,
-  with the name, when the new name is taken, when a materialized view or a streaming task that follows the table
-  would stay on the name (`binding = 'name'`), when a materialized view that follows it is still being filled, and when a view reads
-  the name in a way the rename can't rewrite (an alias named as the new name). Drop or change those first. A view kept
-  by key with changes still to run is carried, and works every key out on its next run. A streaming task that reads or
-  writes the table is carried too: it reads and writes the new name from the rename on, with no row read twice or missed.
-  If it reads the table, it must have read the table's newest rows first: the rename waits a moment for it (a second at
-  most, holding the table's writes), and is refused (`55006`, "rename it again in a moment") if it still hasn't. A task whose SQL joins a renamed table is not found by the rename, and breaks after it, as before.
+`CREATE TABLE … CLONE` copies the rows as well, and no files: see [Copy a table without copying its files](/pondra/guides/past/#copy-without-copying-files).
 
-`ALTER VIEW old_name RENAME TO new_name` renames a stored view, and takes the same `WITH (binding = …)`.
-`ALTER MATERIALIZED VIEW old_name RENAME TO new_name` renames a materialized view in place, as
-[Views](/pondra/guides/views/) says.
+## Rename a table
 
-## Views
+`ALTER TABLE … RENAME TO` gives a table a new name. No file is rewritten, and the rows stay the same.
 
-`CREATE VIEW` stores a query. It runs over the tables as they are when the view is read, and it
-spreads over a cluster like any query. A view can read other views.
+**When to use it:** the name no longer says what the table holds.
 
-```sql
--- A view over the bigger orders
-CREATE VIEW big_orders AS SELECT * FROM orders WHERE amount > 5;
+<Ways sql={`-- Orders are the shop's sales
+ALTER TABLE orders RENAME TO sales`} then={`-- The same rows, under the new name
+SELECT id, item, qty
+FROM sales
+ORDER BY id`} />
 
--- Read the view
-SELECT * FROM big_orders;
+```text
++----+------+-----+
+| id | item | qty |
++----+------+-----+
+| 1  | tea  | 2   |
+| 2  | cake | 1   |
+| 3  | tea  | 1   |
++----+------+-----+
 ```
 
-A view keeps its query as you wrote it, with its comments and line breaks, so notes written in it stay
-with it: `SHOW CREATE VIEW` gives them back, and so does `SHOW CREATE MATERIALIZED VIEW`. Comments are
-`-- to the end of the line` or `/* … */`, which may span lines.
+- A view that reads the table follows it to the new name, and so do its grants.
+  [ALTER TABLE](/pondra/sql/alter-table/#rename-a-table) says how to keep a view on the old name.
+- The new name must be free, or the rename is refused.
+- Writers aren't paused. A write that still names the old table is refused with `no table`.
 
-`CREATE OR REPLACE VIEW` changes a view, and `ALTER VIEW … RENAME TO` renames it. A materialized view,
-which is kept up to date as rows arrive, is in [Views kept current](/pondra/guides/views/).
+## Drop it, and bring it back
 
-## Drop things
-
-```sql
--- Empty the journeys table, keeping it
-TRUNCATE journeys;
-
--- Remove the view
-DROP VIEW big_orders;
-
--- Remove the tea table
-DROP TABLE tea_orders;
-
--- Remove the sessions table if it is there
-DROP TABLE IF EXISTS sessions;
-
--- Remove the sales schema with its tables and views
-DROP SCHEMA sales CASCADE;
-```
-
-`TRUNCATE` empties a table and keeps it. `DROP TABLE` removes it.
-
-- `DROP TABLE` is refused while a view or a streaming task reads the table. `DROP TABLE … CASCADE` drops the
-  views too; drop the task first.
-- `DROP SCHEMA` is refused for a schema that holds anything, unless you add `CASCADE`, which drops its
-  views and then its tables. `public` can't be dropped.
-- A dropped table can come back with `UNDROP TABLE` until its past runs out, and so can a view or a schema. How long that is, and how to
-  bring it back, is in [A table's past](/pondra/guides/past/#bring-back-a-dropped-table).
-
-List what you have with the shell's `.tables`, or with SQL: `pondra.tables` gives each one's kind
-(`table`, `view`, `materialized view` or `external table`), and `information_schema.tables` is there
-for the tools that read it (to it, a materialized view is a `BASE TABLE`).
+`DROP TABLE` removes a table and its rows. `UNDROP TABLE` brings it back as it was, with its rows and their ids, if the
+name is still free. A dropped table is kept for 7 days, or for the `retention` it was made with.
 
 ```sql
--- Each table, view and materialized view
-SELECT schema, name, kind
-FROM pondra.tables
-WHERE lake = 'lake'
-ORDER BY 1, 2;
+-- An empty table shaped like orders, with one row
+CREATE TABLE orders_batch LIKE orders;
 
--- The same, for the tools that read information_schema
-SELECT table_name
-FROM information_schema.tables
-WHERE table_catalog = 'lake'
-  AND table_schema = 'public'
-ORDER BY 1;
-```
+INSERT INTO orders_batch VALUES
+  (4, 'pie', 1, 5.0, TIMESTAMP '2026-09-27 13:00:00');
 
-## Write, audit, publish
+-- Drop the table, and its row goes with it
+DROP TABLE orders_batch;
 
-Write a rebuilt table's new rows somewhere readers don't look, check them, then make them the table
-in one step. Write them to a clone, which copies no file (see [A table's past](/pondra/guides/past/#copy-a-table-without-copying-its-files)). Then
-`ALTER TABLE orders SWAP WITH orders_wap` exchanges the two tables in one commit. Readers of `orders`
-see the new rows at once, and the old rows are under `orders_wap`, so putting them back is one more
-swap.
+-- Bring it back as it was
+UNDROP TABLE orders_batch;
 
-A swap moves each table's rows, files, row ids and past. Comments, indexes, grants and views stay with
-the names, so a view of `orders` reads the new rows. The two tables must differ in nothing but their
-rows, which a clone always does. A swap is refused for a published or shared table, for a table that a
-materialized view or a task follows, and for tables that differ in more than their rows.
-
-```sql
--- Clone the table, which copies no file
-CREATE TABLE orders_wap CLONE orders;
-
--- Add the new rows to the clone
-INSERT INTO orders_wap VALUES (3, 'tea', 1, 3.5, TIMESTAMP '2026-09-27 12:00:00');
-
--- Swap the two tables in one commit
-ALTER TABLE orders SWAP WITH orders_wap;
-
--- Orders has the new rows
-SELECT count(*) FROM orders;
-
--- Swap back: the old rows return
-ALTER TABLE orders SWAP WITH orders_wap;
-
--- Orders has the old rows again
-SELECT count(*) FROM orders;
+-- Its row is there again
+SELECT id, item FROM orders_batch ORDER BY id;
 ```
 
 ```text
-+----------+
-| count(*) |
-+----------+
-| 3        |
-+----------+
-+----------+
-| count(*) |
-+----------+
-| 2        |
-+----------+
++----+------+
+| id | item |
++----+------+
+| 4  | pie  |
++----+------+
 ```
 
-After a publish you are happy with, `DROP TABLE orders_wap` removes the old rows. Like any dropped
-table, they can come back with `UNDROP TABLE` until their past runs out.
+`DROP TABLE` is refused while a view reads the table, and the error names the view. `DROP TABLE … CASCADE` drops
+those views too. [DROP and UNDROP](/pondra/sql/drop/) lists what each kind of object keeps, and for how long.
+
+## Good to know
+
+- `CREATE OR REPLACE TABLE` drops the table of that name and makes an empty one. The old rows go with it.
+- `CREATE TABLE IF NOT EXISTS` does nothing when the table is there, whatever its columns are.
+- A value that doesn't fit its column is refused with `22P02`: `'abc'` into a `BIGINT` is an error, never a `NULL`.
+- `UNDROP` is refused while another table has the name. Rename that table first.
+
+## Related
+
+- [Refuse bad rows](/pondra/guides/rules/): `NOT NULL`, `DEFAULT`, `CHECK`, `UNIQUE` and foreign keys, on every way of writing.
+- [Give rows a key](/pondra/guides/keys/): a table that keeps one current row for each key.
+- [Change a table's columns](/pondra/guides/change-columns/): add, move, rename, retype and drop a column while rows keep arriving.
+- [CREATE TABLE](/pondra/sql/create-table/): every clause a table can have, with its layout, options and external tables.
