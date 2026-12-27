@@ -404,6 +404,8 @@ async fn expand_front_body<H: Host + 'static>(host: &H, sql: &str, views: &HashM
     let by_words = crate::as_stored::read_by_words(host, sql).await?; // (`COPY INTO t …`, where names ignore case: each as it is stored)
     let sql = by_words.as_deref().unwrap_or(sql);
     let fired = passes.refuse(sql)?;
+    let told = crate::friendly::told_within(host, sql).await?; // (DuckDB's `FROM (DESCRIBE t)`)
+    let sql = told.as_deref().unwrap_or(sql);
     let sql = &match Host::own(host, sql).await? {
         Own::Answer(q) => return Ok(Expanded::of_text(q)),
         Own::Go(sql) => sql,
