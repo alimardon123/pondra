@@ -3055,7 +3055,7 @@ def serverless_idle(port):
     plain.p.wait(timeout=60)
     node = idle()
     up = ended(node, 6) is None
-    said = "tasks on a schedule (task hourly)" in open(node.log).read()
+    said = "stays up for task hourly" in open(node.log).read()
     sql(port, "ALTER TASK hourly SUSPEND")
     checks["c a task on a schedule keeps it up, said; suspended, it ends"] = up and said and ended(node, 30) == 0
     # d. an open Postgres connection keeps it up, though it sends nothing; closed, the node ends
@@ -4020,7 +4020,9 @@ def outbox():
     last = commits(10)[-1]
     group = consumer(group_id="away")
     group.subscribe(["order_events"])
-    read(group, lambda g: any(i == last for _, i in g), 20)
+    t0 = time.time()
+    seen = read(group, lambda g: any(i == last for _, i in g), 60)  # (joining the group is part of it, and slow on a busy machine)
+    assert any(i == last for _, i in seen), f"a group read {len(seen)} events in {time.time() - t0:.0f} s, not the last: it holds {group.assignment()}"
     group.commit()
     at = group.position(tp)
     group.close()
@@ -10645,6 +10647,15 @@ def temps():
     idled = _raised(lambda: idle.sql("SELECT * FROM soon").rows())  # (the node says the session is gone: 08006, the client's sqlstate)
     checks["close() ends a session; so does idleness (PONDRA_SESSION_IDLE_SECS)"] = "picked" in closed and getattr(idled, "sqlstate", None) == "08006"
     _temps_typed(checks, A.port)  # (typed columns and checks, temporary views' rewrites, a Postgres connection's uuids: Postgres 16's answers)
+    call(A.port, "POST", "/sql", b"CREATE USER root PASSWORD 'root-password-1' SUPERUSER")  # (last: from here on everyone signs in)
+    signed = lambda who: psycopg.connect(f"host=127.0.0.1 port={A.port + 10} user={who} password={who}-password-1 dbname=lake", autocommit=True)
+    with signed("root") as pg:
+        pg.execute("CREATE USER ann PASSWORD 'ann-password-1'")
+    with signed("ann") as pg:
+        for s in ("CREATE TEMP TABLE hers (a INT)", "INSERT INTO hers VALUES (5)", "CREATE TEMP VIEW orders AS SELECT a FROM hers", "CREATE TEMP VIEW over_it AS SELECT a + 1 AS b FROM orders"):
+            pg.execute(s)
+        ann = [pg.execute("SELECT a FROM orders").fetchall(), pg.execute("SELECT b FROM over_it").fetchall(), _raises_text(lambda: pg.execute("SELECT * FROM public.orders"))]
+    checks["a user's temporary view over another, named as a lake's table the user may not read, reads the user's own; the lake's stays unseen"] = ann[:2] == [[(5,)], [(6,)]] and "public.orders" in ann[2]
     _temps_held(checks)  # (the clients against a session its node holds: stub nodes, no node of ours)
     [n.kill() for n in nodes]
     ok = all(checks.values())
@@ -12544,11 +12555,11 @@ def found():
     checks["format=typed: 10,000 rows of a bigger answer, and an id its other pages, and every row as a file, are read with (the same rows, not run again); 410 once not kept"] = \
         (len(big["rows"]), big["total"], big["rows"][-1]) == (10000, 25000, [9999]) and len(page3.get("rows", [])) == 5000 and page3["rows"][0] == [20000] \
         and gone == "410" and whole.decode().split("\n")[:2] == ["n", "0"] and len(whole.decode().split()) == 25001 and small.decode().split() == ["d,big,small", "1.50,9007199254740993,7"]
-    # to_timestamp over a column of text answers in its type's zone (UTC), as over a literal.
+    # to_timestamp over a column of text answers in its type's zone (UTC), as over a literal: an instant, as Postgres's and DuckDB's.
     zoned = q("SELECT to_timestamp(v) AS a, to_timestamp(d, '%Y-%m-%d') AS b, to_timestamp_millis(d, '%Y-%m-%d') AS c FROM (VALUES ('2020-09-09T00:00:00+02:00', '2020-09-08')) AS x(v, d)")
-    checks["to_timestamp(column) and to_timestamp_millis(column, format): TIMESTAMP (no zone; UTC's time for text with one), as over a literal"] = zoned == [{"a": "2020-09-08T22:00:00", "b": "2020-09-08T00:00:00", "c": "2020-09-08T00:00:00"}]
+    checks["to_timestamp(column) answers TIMESTAMPTZ and to_timestamp_millis(column, format) TIMESTAMP (no zone; UTC's time for text with one), as over a literal"] = zoned == [{"a": "2020-09-08T22:00:00Z", "b": "2020-09-08T00:00:00Z", "c": "2020-09-08T00:00:00"}]
     kinds = q("SELECT arrow_typeof(to_timestamp('2020-09-08 13:42:29')) AS a, arrow_typeof(to_timestamp_millis(d)) AS b, arrow_typeof(now()) AS c FROM (VALUES ('2020-09-08')) AS x(d)")
-    checks["to_timestamp answers TIMESTAMP (DataFusion's, Spark's), now() TIMESTAMPTZ in UTC, to the microsecond as Postgres's"] = kinds == [{"a": "Timestamp(ns)", "b": "Timestamp(ms)", "c": 'Timestamp(µs, "+00:00")'}] or kinds == [{"a": "Timestamp(Nanosecond, None)", "b": "Timestamp(Millisecond, None)", "c": 'Timestamp(Microsecond, Some("+00:00"))'}]
+    checks["to_timestamp answers TIMESTAMPTZ (Postgres's, DuckDB's), to_timestamp_millis TIMESTAMP (DataFusion's), now() TIMESTAMPTZ in UTC, to the microsecond as Postgres's"] = kinds == [{"a": 'Timestamp(µs, "+00:00")', "b": "Timestamp(ms)", "c": 'Timestamp(µs, "+00:00")'}]
     listing = lambda: [r["path"] for r in q("SELECT path FROM files('listed/')")]
     first = listing()
     call(port, "PUT", "/files/listed/a.txt", b"a")
@@ -14119,6 +14130,39 @@ def server():
     until(lambda: _try(lambda: sql(port, "SELECT 1")) is None, True, 10)
     srv = start(["--lakes", folder])  # (named so, nothing guessed: for services)
     checks["killed and started again, the server serves the same databases"] = sorted(running()) == ["hr", "lake", "sales"] and pq("sales", "SELECT count(*) FROM orders") == [(3,)]
+    # (a task on a schedule runs only while its database's node does: the node outlives the idle time, and starts with the
+    # server, with no client asking; suspended, it stops like the others. Invariant 678)
+    pq("hr", "CREATE TASK hourly SCHEDULE '1 hour' AS SELECT 1")
+    only = {"hr": True, "lake": False, "sales": False}
+    stays = until(running, only, 40) == only and (time.sleep(12) or running()) == only
+    srv.send_signal(signal.SIGTERM)
+    srv.wait()
+    srv = start()
+    woken = until(running, only, 40)
+    pq("hr", "ALTER TASK hourly SUSPEND")
+    ends = until(lambda: running().get("hr"), False, 40)
+    checks["a database with a task on a schedule isn't stopped when idle, and starts with the server; its task suspended, it stops"] = \
+        stays and woken == only and ends is False or (stays, woken, ends)
+    # (a view fed by a topic, here the default database's own table over the server's Kafka port: a clone has it with its rows
+    # and its place in the topic, and reads nothing until it is resumed. ADR-200)
+    fed = lambda db: [r[0] for r in pq(db, "SELECT text FROM noted ORDER BY text")]
+    pq("lake", "CREATE TABLE heard (text VARCHAR)")
+    pq("lake", "INSERT INTO heard VALUES ('hi')")
+    pq("sales", f"CREATE MATERIALIZED VIEW noted AS SELECT value->>'text' AS text FROM 'kafka://127.0.0.1:{port + 1}/heard'")
+    first = until(lambda: fed("sales"), ["hi"], 30)
+    pq("sales", "CREATE DATABASE dev CLONE sales")
+    pq("lake", "INSERT INTO heard VALUES ('two'), ('three')")
+    whole = ["hi", "three", "two"]
+    base = until(lambda: fed("sales"), whole, 30)
+    time.sleep(6)  # (longer than a feed's look, every 5 s)
+    waits = fed("dev"), pq("dev", "SELECT kind, suspended FROM pondra.flows WHERE name = 'noted'")
+    pq("dev", "ALTER MATERIALIZED VIEW noted RESUME")
+    goes_on = until(lambda: fed("dev"), whole, 30)
+    checks["a clone's feed waits, suspended, with its rows; resumed, it goes on from its base's place in the topic"] = \
+        (first, base, waits, goes_on) == (["hi"], whole, (["hi"], [("topic", True)]), whole) or [first, base, waits, goes_on]
+    pq("sales", "DROP DATABASE dev PURGE")
+    pq("sales", "DROP MATERIALIZED VIEW noted")
+    pq("lake", "DROP TABLE heard")
     # A cancel request names no database, only its connection: the server finds whose it is.
     with psycopg.connect(dsn("sales"), autocommit=True) as c:
         threading.Timer(0.5, c.cancel).start()
@@ -23085,7 +23129,9 @@ def round7():
         slow = Node(new_lake(), sp, env={"PONDRA_TEST_AUTOCOMMIT_PAUSE_MS": "7000"}).start()
         sql(sp, "CREATE TABLE acct (id BIGINT PRIMARY KEY, bal BIGINT)")
         sql(sp, "INSERT INTO acct VALUES (1, 10)")
-        merge = "MERGE INTO acct t USING (SELECT 1 AS id, 100 AS bal) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET bal = s.bal"
+        # (its rows from a table: one whose rows come with it goes by their row locks, as an UPDATE does, and closes no gate, ADR-190)
+        sql(sp, "CREATE TABLE given AS SELECT 1 AS id, 100 AS bal")
+        merge = "MERGE INTO acct t USING given AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET bal = s.bal"
         late = {}
         th = threading.Thread(target=lambda: late.update(r=http(sp, "UPDATE acct SET bal = bal + 10 WHERE id = 1")))
         th.start()
@@ -38770,10 +38816,10 @@ def friendly():
         "BigQuery's DATE(ts), DATE(y, m, d), DATE_TRUNC(d, MONTH), TIMESTAMP_TRUNC, TIMESTAMP_DIFF (whole parts, either way), FORMAT_DATE, PARSE_DATE, UNIX_SECONDS, TIMESTAMP_SECONDS": (
             "SELECT id, DATE(ts) AS a, DATE(2026, 3, k + 1) AS b, DATE_TRUNC(d, MONTH) AS c, TIMESTAMP_TRUNC(ts, HOUR) AS h, TIMESTAMP_DIFF(ts, TIMESTAMP '2026-01-01 00:00:00', HOUR) AS dh, "
             "TIMESTAMP_DIFF(TIMESTAMP '2026-01-01 00:10:30', ts, MINUTE) AS dm, FORMAT_DATE('%Y/%m', d) AS f, PARSE_DATE('%Y%m%d', '20260301') AS p, UNIX_SECONDS(ts) AS u, "
-            "TIMESTAMP_SECONDS(1700000000 + id) AS s FROM (SELECT *, make_date(2024, 1 + id % 12, 1 + id % 28) AS d FROM t WHERE id < 60 OR id % 97 = 0) sub",
+            "TIMESTAMP_SECONDS(1700000000 + id)::TEXT AS s FROM (SELECT *, make_date(2024, 1 + id % 12, 1 + id % 28) AS d FROM t WHERE id < 60 OR id % 97 = 0) sub",
             "SELECT id, CAST(ts AS DATE) AS a, make_date(2026, 3, k + 1) AS b, CAST(date_trunc('month', d) AS DATE) AS c, date_trunc('hour', ts) AS h, date_sub('hour', TIMESTAMP '2026-01-01 00:00:00', ts) AS dh, "
             "date_sub('minute', ts, TIMESTAMP '2026-01-01 00:10:30') AS dm, strftime(d, '%Y/%m') AS f, CAST(strptime('20260301', '%Y%m%d') AS DATE) AS p, CAST(floor(epoch(ts)) AS BIGINT) AS u, "
-            "make_timestamp(CAST(1700000000 + id AS BIGINT) * 1000000) AS s FROM (SELECT *, make_date(2024, 1 + id % 12, 1 + id % 28) AS d FROM t WHERE id < 60 OR id % 97 = 0) sub"),
+            "strftime(make_timestamp(CAST(1700000000 + id AS BIGINT) * 1000000), '%Y-%m-%d %H:%M:%S+00') AS s FROM (SELECT *, make_date(2024, 1 + id % 12, 1 + id % 28) AS d FROM t WHERE id < 60 OR id % 97 = 0) sub"),
         # (audit 11-02 H4-H6: integers, sub-second steps and Sunday weeks, where the first pairs agreed either way)
         "BigQuery's SAFE_DIVIDE of integers (a FLOAT64), TIMESTAMP_DIFF in exact milliseconds and microseconds, DATETIME_DIFF (boundaries), DATE_TRUNC(d, WEEK) (Sunday)": (
             "SELECT id, SAFE_DIVIDE(id, k) AS r, TIMESTAMP_DIFF(ts + INTERVAL '7 milliseconds', ts, MILLISECOND) AS ms, TIMESTAMP_DIFF(ts + INTERVAL '123457 microseconds', ts, MICROSECOND) AS us, "
@@ -42828,7 +42874,7 @@ def memorylake():
 SECS = {"memory": 240, "patterns": 185, "scale": 201, "idle_cost": 141, "doors": 186, "upkeep": 102, "matches": 99,
         "sso": 89, "telemetry": 107, "stopped": 77, "guesses": 76, "hot": 72, "serverless": 72, "refreshed": 66,
         "every_table": 65, "files_asked": 61, "waits": 59, "agents": 31, "kafkas": 51, "agent_branch": 41, "served": 43,
-        "guarded": 39, "answers_big": 55, "crash": 44, "kafka": 38, "outbox": 70, "functions": 36, "server": 36, "backpressure": 15,
+        "guarded": 39, "answers_big": 55, "crash": 44, "kafka": 38, "outbox": 70, "functions": 36, "server": 80, "backpressure": 15,
         "compacting": 38, "behind": 31, "copies": 31, "finals": 35, "users": 29, "pace": 26, "found": 24, "writes": 24,
         "begin": 35, "flows": 21, "tails": 21, "fence": 10, "load": 20, "objects": 20, "history": 18, "live": 17,
         "fills": 15, "secrets": 15, "extensions": 14, "workspace": 14, "listings": 13, "reader": 13, "clients": 17,
