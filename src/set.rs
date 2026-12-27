@@ -1241,6 +1241,12 @@ pub fn zone() -> Option<String> {
 /// in where it becomes a TIMESTAMPTZ outside any plan (a write's row, a key looked up: `zones`).
 pub fn clock() -> Option<String> { zone().or_else(|| node_option(ZONE)).filter(|z| !crate::zones::is_utc(Some(z))) }
 
+/// `clock`, for session `s` of `at`, read where it isn't the current one (what a door shows its client: `pg.rs`).
+#[cfg(feature = "doors")]
+pub fn clock_by(at: &crate::temp::Sessions, s: &str) -> Option<String> {
+    at.peek(s, |x| x.zone.clone()).or_else(|| node_option(ZONE)).filter(|z| !crate::zones::is_utc(Some(z)))
+}
+
 /// A query's session with the current session's settings of DataFusion's, where they change anything (`any`), and the time
 /// zone it is planned in (`zone`), before anything is planned there. (Spark SQL's meaning is in the statement itself, its
 /// functions and casts turned as it arrives: `sparksql.rs`, `statement::in_language`.)

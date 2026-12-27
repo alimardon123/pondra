@@ -2161,6 +2161,28 @@ mod tests {
         wire.close();
     }
 
+    /// A TIMESTAMPTZ is shown on its session's clock, in an array and a COPY too: Postgres 16's answers. A TIMESTAMP has none.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_instant_is_shown_on_its_sessions_clock() {
+        let mut wire = Wire::open().await;
+        let [summer, old] = ["TIMESTAMPTZ '2024-07-01 12:00:00.5+00'", "TIMESTAMPTZ '1883-01-01 00:00:00+00'"];
+        for (zone, shown) in [
+            ("America/New_York", ["2024-07-01 08:00:00.5-04", "1882-12-31 19:03:58-04:56:02"]),
+            ("Asia/Kolkata", ["2024-07-01 17:30:00.5+05:30", "1883-01-01 05:21:10+05:21:10"]),
+            ("UTC", ["2024-07-01 12:00:00.5+00", "1883-01-01 00:00:00+00"]),
+        ] {
+            wire.sql(&format!("SET TIME ZONE '{zone}'")).await;
+            assert_eq!([wire.sql(&format!("SELECT {summer}")).await, wire.sql(&format!("SELECT {old}")).await].concat(), shown, "{zone}");
+            assert_eq!(wire.sql(&format!("SELECT ({summer})::text")).await, [shown[0]], "{zone}: as its text");
+            assert_eq!(wire.sql(&format!("SELECT ARRAY[{summer}, NULL]")).await, [format!("{{\"{}\",NULL}}", shown[0])], "{zone}");
+            assert_eq!(wire.sql("SELECT TIMESTAMP '2024-07-01 12:00:00.5'").await, ["2024-07-01 12:00:00.5"], "{zone}");
+            let copied = wire.ask(&[query(&format!("COPY (SELECT {summer}) TO STDOUT"))]).await;
+            assert_eq!(copied.iter().find(|(kind, _)| *kind == 'd').map(|(_, row)| String::from_utf8_lossy(row).into_owned()), Some(format!("{}\n", shown[0])), "{zone}");
+        }
+        wire.close();
+    }
+
     /// A column that a COPY's FORCE_ option names is one of its table's, or its query's (else 42703), and one the COPY copies
     /// (else 42P10): Postgres 16's answers.
     #[cfg(unix)]
