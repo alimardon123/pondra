@@ -31643,6 +31643,12 @@ mod tests {
             let e = run_sql(&app, &node, "UNDROP TABLE ice").await.expect_err("purged");
             assert_eq!(crate::codes::of(&e), "42P01", "{e:#}");
             crate::tier::expire(&app.lake, 0).await.unwrap();
+            for _ in 0..200 {
+                if under(&app, &folder).await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await; // (a hint the INSERT left to a task, written late, is taken away by it: `put_hint`)
+            }
             assert!(under(&app, &folder).await.is_empty(), "its folder goes at the next round: {:?}", under(&app, &folder).await);
             let dropped: Vec<String> = crate::ddl::dropped(&app.lake).await.unwrap().into_iter().map(|(n, _)| n).collect();
             assert!(!dropped.iter().any(|n| n == "ice"), "{dropped:?}");
