@@ -215,6 +215,9 @@ SELECT dwo_tot(n) FILTER (WHERE id < 2) FROM dwo
 query I rowsort
 SELECT dwo_tot(n) OVER (ORDER BY id) FROM dwo
 ----
+35
+5
+5
 
 statement error 42809 DISTINCT specified, but dwo_tot
 SELECT dwo_tot(DISTINCT n) FROM dwo
