@@ -94,6 +94,7 @@ static ENTRIES: &[Statement] = &[
     entry(&["CREATE", "ROLE"], crate::users::read, "a role: a user who can't sign in, whose grants its members have").example(&["CREATE ROLE r_{n}", "SELECT kind FROM pondra.users WHERE name = 'r_{n}'"]),
     entry(&["ALTER", "USER"], crate::users::read, "a user's password, superuser, sign-in and limits"),
     entry(&["ALTER", "ROLE"], crate::users::read, "a role's superuser, sign-in and limits").example(&["CREATE ROLE r_{n}", "ALTER ROLE r_{n} SUPERUSER", "SELECT CASE WHEN superuser THEN 'yes' ELSE 'no' END AS admin FROM pondra.users WHERE name = 'r_{n}'"]),
+    entry(&["ALTER", "DEFAULT", "PRIVILEGES"], crate::pg_roles::defaults, "Postgres's rights on tables made later, which a grant on a schema gives"),
     entry(&["DROP", "USER"], crate::users::read, "drops a user"),
     entry(&["DROP", "ROLE"], crate::users::read, "drops a role").example(&["CREATE ROLE r_{n}", "DROP ROLE r_{n}", "SELECT count(*) AS n FROM pondra.users WHERE name = 'r_{n}'"]),
     entry(&["CREATE", "TOKEN"], crate::users::read, "a token a user signs in with"),

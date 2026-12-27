@@ -92,7 +92,7 @@ CREATE USER [IF NOT EXISTS] name [WITH] [PASSWORD 'at least 8'] [SUPERUSER]
   [WRITES TO BRANCH [EXPIRING '1 day']];
 
 -- A role, which users are given together; the same options, but no password
-CREATE ROLE name [WITH] [READ ONLY] [MAX_QUERIES n] [STATEMENT_TIMEOUT '5 minutes']
+CREATE ROLE name [WITH] [IN ROLE role, …] [READ ONLY] [MAX_QUERIES n] [STATEMENT_TIMEOUT '5 minutes']
   [MAX_ROWS n] [MAX_MEMORY '2 GB'] [MEASURE_CHECKS ERROR | NOTICE | OFF]
   [WRITES TO BRANCH [EXPIRING '1 day']];
 
@@ -104,12 +104,12 @@ ALTER USER name PASSWORD '…' | SUPERUSER | NOSUPERUSER | READ ONLY | READ WRIT
 ALTER ROLE name MAX_ROWS n;
 
 -- Removes a user or a role, and what it held
-DROP USER [IF EXISTS] name;
-DROP ROLE [IF EXISTS] name;
+DROP USER [IF EXISTS] name, …;
+DROP ROLE [IF EXISTS] name, …;
 
 -- Gives a right on a table, a schema or a secret
 GRANT SELECT [(col, …)] | INSERT | UPDATE | DELETE | ALL [PRIVILEGES]
-  ON [TABLE] t | SCHEMA s | ALL TABLES [IN SCHEMA s]
+  ON [TABLE] t, … | SCHEMA s, … | ALL TABLES [IN SCHEMA s, …]
   TO name, …;
 
 -- Gives SELECT on the rows where a condition holds
@@ -734,6 +734,44 @@ WHERE grantee = 'analyst';
 +---------+-----------+---------+----------------+
 ```
 
+### Run a script written for Postgres
+
+Sets a role up with the statements that scripts for Postgres use. Rights here are on tables, so some of them
+change nothing: those answer with a notice that says why.
+
+```sql
+-- A role for the shop's application
+CREATE ROLE shop_app NOSUPERUSER INHERIT NOCREATEDB NOCREATEROLE;
+
+-- It sees a schema by its rights on the tables there: this only answers with a notice
+GRANT USAGE ON SCHEMA public TO shop_app;
+
+-- Every table of the schema, and those made later
+GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO shop_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+  GRANT SELECT, INSERT ON TABLES TO shop_app;
+
+-- A sequence is for whoever may write the table that uses it
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO shop_app;
+
+-- What the role holds now
+SELECT grantee, privilege, on_kind, on_name
+FROM pondra.grants
+WHERE grantee = 'shop_app'
+ORDER BY privilege;
+
+DROP ROLE shop_app;
+```
+
+```text
++----------+-----------+---------+---------+
+| grantee  | privilege | on_kind | on_name |
++----------+-----------+---------+---------+
+| shop_app | INSERT    | schema  | public  |
+| shop_app | SELECT    | schema  | public  |
++----------+-----------+---------+---------+
+```
+
 ### Retire a role
 
 Takes its rights back, then removes it, so no grant is left behind.
@@ -815,6 +853,9 @@ A statement that changes something answers with a JSON line over HTTP:
 - A request with no token, or a wrong one, is refused with `401`.
 - A table a user isn't granted reads as not found. A column or a write it isn't granted is refused with
   `permission denied`, and so is a filter on a column it may not read.
+- A `GRANT` of Postgres's that asks for more than a user has here, as `CREATE` on a schema, is refused with the
+  statement to use. So is a `REVOKE` of `USAGE` on a schema while the role still has rights on tables there.
+- A password may be the text `pg_dumpall` writes, `SCRAM-SHA-256$…`: the user keeps the password it had.
 - `DROP ROLE` takes its grants and its members with it, at once, on every node.
 - A grant that says `WHERE` is a filter on the rows, and its `REVOKE` must name the same condition to take
   only that part back.

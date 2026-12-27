@@ -840,6 +840,9 @@ pub async fn next(lake: &Lake, name: &str, n: usize, scope: &crate::rights::Scop
     Ok(out)
 }
 
+/// Refused where there is no sequence `name`, as a statement that uses one is.
+pub(crate) async fn exists(lake: &Lake, name: &str) -> Result<()> { meant(lake, name).await.map(drop) }
+
 /// `n` values of `at` in order, out of this node's block of it, refilled at its leader as it runs out.
 async fn reserved(lake: &Lake, at: &Meant, n: usize) -> Result<Vec<i64>> {
     let base = (shape(&at.s.declared)?.cache as u64).max(if lake.to.get().is_some() { FIRST } else { 1 }); // (a node keeps what it doesn't use for its next statement)

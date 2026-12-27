@@ -1,0 +1,124 @@
+# Postgres's statements that set a role up, as frameworks' pages, pgAdmin and pg_dumpall write them (ADR-198): what is so here already answers
+# as in Postgres, with a notice, and what isn't is refused with the statement that does it. (Roles without a login: a user who signs in locks an open node.)
+statement ok
+CREATE TABLE rs_t (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v TEXT)
+
+statement ok
+CREATE TABLE rs_u (id INT)
+
+statement ok
+CREATE SCHEMA rs_s
+
+statement ok
+CREATE SEQUENCE rs_q
+
+statement ok
+CREATE ROLE rs_read NOLOGIN
+
+statement ok
+CREATE ROLE rs_app WITH NOLOGIN NOSUPERUSER INHERIT NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT -1 VALID UNTIL 'infinity' IN ROLE rs_read
+
+statement ok
+ALTER ROLE rs_app WITH NOSUPERUSER INHERIT NOCREATEROLE NOCREATEDB
+
+query T
+SELECT name || ' ' || kind || ' ' || member_of FROM pondra.users WHERE name = 'rs_app'
+----
+rs_app role rs_read
+
+statement ok
+GRANT USAGE ON SCHEMA public, rs_s TO rs_app
+
+statement ok
+GRANT USAGE, SELECT ON SEQUENCE rs_q TO rs_app
+
+statement ok
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO GROUP rs_app
+
+statement ok
+REVOKE CREATE ON SCHEMA public FROM PUBLIC
+
+# none of them is a right to keep
+query I
+SELECT count(*) FROM pondra.grants WHERE grantee IN ('rs_app', 'public')
+----
+0
+
+# a grant for the tables made later alone: here it comes with a grant on those there now
+statement error 0A000 GRANT SELECT, INSERT ON SCHEMA rs_s TO rs_app gives rs_app both
+ALTER DEFAULT PRIVILEGES IN SCHEMA rs_s GRANT SELECT, INSERT ON TABLES TO rs_app
+
+statement ok
+GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA rs_s TO rs_app
+
+statement ok
+ALTER DEFAULT PRIVILEGES IN SCHEMA rs_s GRANT SELECT, INSERT ON TABLES TO rs_app
+
+statement ok
+GRANT SELECT ON rs_t, rs_u TO rs_app, rs_read
+
+query TTTT
+SELECT grantee, privilege, on_kind, on_name FROM pondra.grants WHERE grantee LIKE 'rs_%' ORDER BY 1, 2, 3, 4
+----
+rs_app INSERT schema rs_s
+rs_app SELECT schema rs_s
+rs_app SELECT table rs_t
+rs_app SELECT table rs_u
+rs_read SELECT table rs_t
+rs_read SELECT table rs_u
+
+# all of a statement's tables, or none
+statement error 42P01
+GRANT INSERT ON rs_u, rs_nowhere TO rs_app
+
+query I
+SELECT count(*) FROM pondra.grants WHERE grantee = 'rs_app' AND privilege = 'INSERT' AND on_name = 'rs_u'
+----
+0
+
+# what a right on a table there still gives isn't taken back alone
+statement error 0A000 REVOKE ALL ON SCHEMA rs_s FROM rs_app first
+REVOKE USAGE ON SCHEMA rs_s FROM rs_app
+
+statement ok
+REVOKE ALL ON SCHEMA rs_s FROM rs_app
+
+statement ok
+REVOKE USAGE ON SCHEMA rs_s FROM rs_app CASCADE
+
+statement error 0A000 only a superuser makes tables
+GRANT USAGE, CREATE ON SCHEMA public TO rs_app
+
+statement error 3F000
+GRANT USAGE ON SCHEMA rs_nowhere TO rs_app
+
+statement error 42704
+GRANT USAGE ON SCHEMA public TO rs_nobody
+
+statement error 0A000 leave it out
+GRANT SELECT ON rs_t TO rs_app WITH GRANT OPTION
+
+statement error 0A000 write SUPERUSER
+CREATE ROLE rs_x CREATEDB
+
+# a mistake in a statement about roles is a syntax error
+statement error 42601
+CREATE ROLE rs_x FLIES
+
+statement error 42601
+GRANT SELECT ON rs_t TO
+
+statement ok
+DROP ROLE rs_app, rs_read
+
+statement error 42704
+DROP ROLE rs_app
+
+statement ok
+DROP TABLE rs_t, rs_u
+
+statement ok
+DROP SEQUENCE rs_q
+
+statement ok
+DROP SCHEMA rs_s

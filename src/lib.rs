@@ -450,6 +450,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod path;
 #[cfg(feature = "lake")] mod pg_catalog;
 #[cfg(feature = "lake")] mod pg_names;
+#[cfg(feature = "lake")] mod pg_roles; // (Postgres's statements about roles that say what is so here already)
 #[cfg(feature = "lake")] mod pg_types;
 #[cfg(all(feature = "doors", test))] mod pg_tools_tests;
 #[cfg(feature = "doors")] mod pg_params;
