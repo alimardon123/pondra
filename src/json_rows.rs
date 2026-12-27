@@ -581,11 +581,14 @@ fn text_column(text: &StringViewArray, t: &DataType) -> Result<ArrayRef> {
     let tenths = text
         .iter()
         .map(|v| -> Result<Option<i128>> {
-            let Some(v) = v else { return Ok(None) };
+            let Some(v) = v.map(str::trim) else { return Ok(None) };
             Ok(Some(match v.parse::<i64>() {
                 Ok(n) => i128::from(n) * 10,
                 Err(_) if too_long(v) => bail!("{v} is too long, or has too large an exponent, to read as {t}"),
-                Err(_) => parse_decimal::<Decimal128Type>(v, 38, 1)?,
+                Err(_) => match parse_decimal::<Decimal128Type>(v, 38, 1) {
+                    Ok(n) => n,
+                    Err(e) => return Err(strict(&(Arc::new(StringViewArray::from(vec![v])) as ArrayRef), t).err().unwrap_or(e.into())), // (in INSERT's words)
+                },
             }))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -641,6 +644,12 @@ mod tests {
 
     #[test]
     fn json_integers_from_2_52_up_are_exact() {
+        // (a number in a string may have spaces about it, whatever the rows beside it, and a text that is none is refused as INSERT refuses it)
+        let one = table_of(&[("b", DataType::Int64)]);
+        let read = from_json(&lines(&[r#"{"b": " 8 "}"#, r#"{"b": 2.5}"#]), &one).unwrap();
+        assert_eq!(read.column(0).as_primitive::<Int64Type>().values(), &[8, 3]);
+        let refused = from_json(&lines(&[r#"{"b": "abc"}"#]), &one).unwrap_err();
+        assert_eq!(crate::codes::of(&refused), "22P02", "{refused:#}");
         // A double holds no fraction from 2^52 up, so these are read as text: 9007199254740993 is not 9007199254740992.
         let s = table_of(&[("b", DataType::Int64), ("u", DataType::UInt64)]);
         let body = lines(&[r#"{"b": 9007199254740993, "u": 18446744073709551615}"#, r#"{"b": 4503599627370496, "u": 9007199254740993}"#,
