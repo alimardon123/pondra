@@ -292,8 +292,11 @@ SELECT (SELECT a FROM dwo_s.dwo_i), (SELECT a FROM dwo_s.dwo_j)
 2 1
 
 # (a type's USING, a new default and an expectation are asked as a CHECK is)
+statement ok
+CREATE TABLE dwo_y (a INT)
+
 statement error 42809 FILTER specified, but abs is not an aggregate function
-ALTER TABLE dwo_vk ALTER COLUMN a TYPE BIGINT USING abs(a) FILTER (WHERE false)
+ALTER TABLE dwo_y ALTER COLUMN a TYPE BIGINT USING abs(a) FILTER (WHERE false)
 
 statement error 42809 OVER specified, but abs is not a window function
 ALTER TABLE dwo_vk ALTER COLUMN a SET DEFAULT abs(3) OVER ()
@@ -344,3 +347,23 @@ ALTER TABLE notnull DROP COLUMN IF EXISTS isnull
 
 statement ok
 DROP TABLE notnull
+
+# (a string goes on in the next one where a line ends between them, as in the standard: the second was the first's name)
+query T
+SELECT 'to be '
+  'continued' AS t
+----
+to be continued
+
+statement ok
+CREATE TABLE dwo_s (a TEXT)
+
+statement ok
+INSERT INTO dwo_s VALUES ('one, ' -- and
+  'two'), ('three')
+
+query I
+SELECT count(*) FROM dwo_s WHERE a = 'one, '
+  'two'
+----
+1

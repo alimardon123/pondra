@@ -1071,6 +1071,26 @@ mod tests {
         assert_eq!(alone.move_lake(to("/tmp/d")).unwrap_err().to_string(), NO_MOVE);
     }
 
+    /// A plain view kept from before whose text is refused now is told by its name where it is read, and a listing goes on without it.
+    #[tokio::test]
+    async fn a_kept_view_that_is_refused_now_is_named_and_no_listing_fails() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        for sql in ["CREATE TABLE t (id INT, x INT)", "INSERT INTO t VALUES (1, 5), (2, 6)", "CREATE FUNCTION tot(a) AS sum(a)", "CREATE VIEW vt AS SELECT tot(x) AS s FROM t", "CREATE VIEW ok AS SELECT id FROM t"] {
+            run_sql(&app, &node, sql).await.unwrap();
+        }
+        let (key, lake) = (crate::ddl::query_key("vt"), &app.lake);
+        let kept: crate::ddl::StoredView = lake.cat.get(&key).await.unwrap().unwrap();
+        let sql = kept.sql.replace("tot(x)", "tot(x) FILTER (WHERE id = 1)");
+        assert_ne!(sql, kept.sql);
+        lake.cat.commit(vec![(key, crate::store::json(&crate::ddl::StoredView { sql, ..kept }))], &[]).await.unwrap();
+        for read in ["SELECT * FROM vt", "SELECT count(*) FROM (SELECT s FROM vt) q", "ALTER TABLE t RENAME COLUMN x TO y"] {
+            let e = format!("{:#}", run_sql(&app, &node, read).await.unwrap_err());
+            assert!(e.contains("view vt: FILTER specified, but tot is not an aggregate function"), "{read}: {e}");
+        }
+        assert_eq!(run_sql(&app, &node, "SELECT DISTINCT table_name FROM information_schema.columns WHERE table_name IN ('t', 'ok') ORDER BY 1").await.unwrap(), "ok\nt");
+    }
+
     /// What runs as the node's own work (a task's statement, a rule's check over every row) is asked as a caller's query is; only a
     /// kept view's upkeep, whose query was taken by an older release, goes on.
     #[tokio::test]
@@ -26411,8 +26431,7 @@ mod tests {
         client.ask("BEGIN").await;
         for sql in ["CREATE TEMP TABLE d (a INT) ON COMMIT DROP", "CREATE TEMP TABLE e ON COMMIT DELETE ROWS AS SELECT 1 AS a", "CREATE TEMP TABLE p (a INT) ON COMMIT PRESERVE ROWS", "INSERT INTO d VALUES (1)", "INSERT INTO p VALUES (1)"] {
             let out = client.ask(sql).await;
-            let kept = sql.contains("ON COMMIT") && !sql.contains("ON COMMIT DROP"); // (its table outlives a ROLLBACK, and it says so)
-            assert!(out[0].starts_with(if kept { "N 00000 CREATE TEMP TABLE ran at once" } else { "C " }), "{sql}: {out:?}");
+            assert!(out[0].starts_with("C "), "{sql}: {out:?}"); // (a ROLLBACK would undo each, so none has a notice)
         }
         let counts = "SELECT (SELECT count(*) FROM d) AS d, (SELECT count(*) FROM e) AS e, (SELECT count(*) FROM p) AS p";
         assert_eq!(client.value(counts).await, "1|1|1", "until it ends");

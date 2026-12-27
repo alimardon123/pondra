@@ -224,3 +224,9 @@ query T
 SELECT CAST(CAST('2024-01-02 03:04:05+02' AS TIMESTAMPTZ) AS VARCHAR)
 ----
 2024-01-02 01:04:05+00
+
+# (a letter that is another's in lower case alone, `ſ` (s) and the Kelvin sign (k): each was an internal error in any text)
+query T
+SELECT 'Waſſer 300 K'
+----
+Waſſer 300 K

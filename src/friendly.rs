@@ -105,7 +105,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             name: "friendly.text",
             order: 40,
             words: vec!["isnull", "notnull"],
-            marks: vec![&["^"], &[":"], &["0x"], &["0o"], &["0b"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
+            marks: vec![&["u&'"], &["'\n"], &["'\r"], &["'\t"], &["' "], &["'--"], &["^"], &[":"], &["0x"], &["0o"], &["0b"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
             literals: false,
             run: Run::Text(text),
         },
@@ -567,7 +567,7 @@ const ALIASED: &str = r#"(?:delete\s+from|update)\s+(?:"[^"]*"|[\w.])+\s+(as\s+)
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\^|\b(?:is|not)null\b|\d_\d|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[^\W\d]\w*)\s*:[^:=]"#));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\^|\b(?:is|not)null\b|\d_\d|\bu&'|'[ \t\r]*(?:--[^\n]*)?\n(?:\s|--[^\n]*\n)*'|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[^\W\d]\w*)\s*:[^:=]"#));
     // (a radix number whole, its digits to a word's end: a uuid's `'0b4e…'` is none, and was tokenized for it, 12-15)
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
@@ -575,7 +575,7 @@ pub fn text(sql: &str) -> Result<Cow<'_, str>> {
     let mut s = sql.to_string();
     // (each pass reads the text as the passes before it left it, tokenized again only after one of them changed it: a
     // `top` that is only a word in a string costs one tokenize, audit 11-02 L13)
-    let passes = [prefix_aliases, carets, digit_groups, radix_numbers, null_tests];
+    let passes = [prefix_aliases, carets, digit_groups, radix_numbers, null_tests, strings];
     let mut next = 0;
     while next < passes.len() {
         let Some(t) = Tokens::of(&s) else { break };
@@ -1420,6 +1420,34 @@ fn radix_numbers(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
         }
         if let Some(d) = crate::radix::decimal(&t.sql[start + 1..end]) {
             edits.push((start, end, d));
+        }
+    }
+    Ok(edits)
+}
+
+/// The standard's string over several lines, `'to be ' ⏎ 'continued'` (a `-- …` may stand between): one string, as Postgres
+/// and DuckDB read it, where the parser read the second as the first one's name. The second goes on as the first began, so an
+/// `E'…'` keeps its escapes. And Postgres's `U&'d\0061ta'`, a string by its characters' numbers, as the string it is.
+fn strings(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    use datafusion::sql::sqlparser::tokenizer::Whitespace;
+    let mut edits = Vec::new();
+    let mut before = None; // (the string that the tokens since only go on from, and whether a line ended since)
+    for (i, token) in t.toks.iter().enumerate() {
+        match token {
+            Token::Whitespace(Whitespace::Space | Whitespace::Tab) => {}
+            Token::Whitespace(Whitespace::Newline | Whitespace::SingleLineComment { .. }) => before = before.map(|(end, _)| (end, true)),
+            Token::SingleQuotedString(_) if t.sql[t.start[i]..].starts_with('\'') => {
+                if let Some((end, true)) = before {
+                    edits.push((end - 1, t.start[i] + 1, String::new()));
+                }
+                before = Some((t.end(i), false));
+            }
+            Token::EscapedStringLiteral(_) | Token::NationalStringLiteral(_) => before = Some((t.end(i), false)),
+            Token::UnicodeStringLiteral(s) => {
+                edits.push((t.start[i], t.end(i), quote(s)));
+                before = None;
+            }
+            _ => before = None,
         }
     }
     Ok(edits)
@@ -6578,6 +6606,21 @@ mod tests {
         assert_eq!(text("SELECT list_transform(l, LAMBDA x: x + 1) FROM t").unwrap(), "SELECT list_transform(l, LAMBDA x: x + 1) FROM t");
         assert_eq!(text("SELECT 'a: b' AS s").unwrap(), "SELECT 'a: b' AS s");
         assert_eq!(text("SELECT a, :p FROM t").unwrap(), "SELECT a, :p FROM t");
+    }
+
+    /// A string over several lines is one string.
+    #[test]
+    fn strings_over_lines() {
+        for (sql, want) in [
+            ("SELECT 'to be '\n  'continued'", "SELECT 'to be continued'"),
+            ("SELECT 'a' -- it's one\r\n\t'b'\n'' \n 'c''d', 'e' 'f'", "SELECT 'abc''d', 'e' 'f'"),
+            ("SELECT E'a\\n'\n'b\\t'", "SELECT E'a\\nb\\t'"),
+            ("SELECT 'a' /* no */ \n 'b'", "SELECT 'a' /* no */ \n 'b'"),
+            ("SELECT 'a',\n'b'", "SELECT 'a',\n'b'"),
+            (r"SELECT U&'d\0061t''a'", "SELECT 'dat''a'"),
+        ] {
+            assert_eq!(text(sql).unwrap(), want, "{sql}");
+        }
     }
 
     /// DuckDB's digit groups and GLOB's pattern as a regex (TABLESAMPLE n% is the hook `friendly.spelled`'s: `built_tests::dialect`).

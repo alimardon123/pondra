@@ -432,7 +432,7 @@ impl Automaton {
         // (a look's `(?i)` folds case as Unicode does, where `ſ` is an `s` and `K` (the Kelvin sign) a `k`: a text with
         // either fires every pass, so a trigger stays a superset of its look)
         if !sql.is_ascii() && sql.contains(['\u{17F}', '\u{212A}']) {
-            return u128::MAX;
+            return self.what.iter().fold(0, |all, (_, _, bits)| all | bits);
         }
         let b = sql.as_bytes();
         let word = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');

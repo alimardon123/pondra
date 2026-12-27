@@ -4412,7 +4412,8 @@ async fn rewritten_view(lake: &Lake, key: &str, v: StoredView, edit: &(dyn Fn(&s
         // (but a materialized view made from it that is carried in the same commit reads the renamed tables itself: `carried`)
         made_from(lake, key.strip_prefix("q/").unwrap_or(key), "rename", carried).await?;
     }
-    let (was, now) = (outputs_over(lake, &v.sql, &[]).await?, outputs_over(lake, &sql, over).await);
+    let was = outputs_over(lake, &v.sql, &[]).await.with_context(|| format!("view {}", key.strip_prefix("q/").unwrap_or(key)))?;
+    let now = outputs_over(lake, &sql, over).await;
     if !now.is_ok_and(|now| now == was) {
         return Ok(None);
     }
@@ -4577,7 +4578,7 @@ async fn place_view_column(lake: &Lake, name: &str, column: &str, place: &Place)
         });
     };
     ensure!(!before.external, crate::codes::coded("0A000", format!("{name} is an external table: its columns are its files' own, in their order")));
-    let was = view_outputs(lake, &before.sql).await?;
+    let was = view_outputs(lake, &before.sql).await.with_context(|| format!("view {name}"))?;
     let names: Vec<String> = was.iter().map(|(c, ..)| c.clone()).collect();
     let Some(order) = view_places(name, &names, column, place)? else { return Ok(j!({"view": name, "unchanged": true})) };
     if crate::views::shown(&before.sql) != before.sql {
@@ -4702,7 +4703,7 @@ async fn movable(lake: &Lake, name: &str, column: &str) -> Result<(crate::views:
     if let Some(why) = other {
         return Err(crate::rules::alter::cant_move(name, column, why, MATERIALIZED));
     }
-    let was = view_outputs(lake, v.query()).await?;
+    let was = view_outputs(lake, v.query()).await.with_context(|| format!("materialized view {name}"))?;
     let listed: Vec<String> = m.described().into_columns().into_iter().map(|(c, _)| c).filter(|c| !m.marker(c)).collect();
     ensure!(was.iter().map(|(c, ..)| c).eq(listed.iter()), crate::rules::alter::cant_move(name, column, "its columns aren't its query's as SHOW CREATE gives it", MATERIALIZED));
     Ok((v, m, was))
@@ -4903,7 +4904,7 @@ async fn keep_readers_body(lake: &Lake, name: &str, column: &str, was: Vec<(Stri
             let written = v.written.is_some();
             if let Some(f) = crate::rules::alter::frozen(&v.sql, &is, &listed) {
                 // (proved: read as it was, after the move, its query gives what it gives now, before it, the columns it writes)
-                let ran = outputs_over(lake, &v.sql, &[]).await?;
+                let ran = outputs_over(lake, &v.sql, &[]).await.with_context(|| who.clone())?;
                 let out = outputs_over(lake, &f, &over).await.map_err(|e| cant(&who, &x, format!("read as it was, its query doesn't plan ({e:#})")))?;
                 ensure!(out == ran, cant(&who, &x, format!("read as it was, its query gives {} where it gives {}", out.join(", "), ran.join(", "))));
                 if crate::rules::alter::natural(v.query()) || unread(lake, v.query(), &over).await {
