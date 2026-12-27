@@ -9877,7 +9877,7 @@ mod tests {
             }
             app.checkpoint().await.unwrap(); // (its files' counts are what the plan rests on)
             let plans = app.lake.state::<crate::kept_plans::KeptPlans>().unwrap();
-            let sums = |from: i64| run(format!("SELECT name, sum(ship * sold) AS s, count(ship - sold) AS n FROM sent, places WHERE place = id GROUP BY name HAVING count(ship - sold) > {from} ORDER BY name"));
+            let sums = |from: i64| run(format!("SELECT name, sum(ship * sold) AS s, count(ship - sold) AS n FROM sent, places WHERE place = id AND name <> 'place x{from}' GROUP BY name ORDER BY name"));
             let all = sums(1).await;
             for from in 2..5 {
                 assert_eq!(sums(from).await, all, "from {from}");
