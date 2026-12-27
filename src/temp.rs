@@ -824,9 +824,26 @@ pub fn views(sql: &str) -> Vec<(String, String)> {
     }
 }
 
+/// The name by which `stmt` changes the definition of one of the session's own (or loads files into it), which the name says before
+/// the lake's.
+fn altered(stmt: &Stmt) -> Option<&str> {
+    let name = match stmt {
+        Stmt::AddColumn(t, ..) | Stmt::SetOptions(t, ..) | Stmt::AddKey(t, ..) | Stmt::AddFilled(t, ..) | Stmt::Retype(t, ..) | Stmt::CopyInto(t, ..) => t,
+        Stmt::Ddl(d) => d.iter().find_map(|d| match d {
+            Ddl::AlterColumn { table: t, .. } | Ddl::Constraint { table: t, .. } | Ddl::RenameTable { name: t, .. } | Ddl::Swap { name: t, .. } | Ddl::GiveOut { name: t, .. } => Some(t),
+            _ => None,
+        })?,
+        _ => return None,
+    };
+    Some(bare(name)).filter(|n| holds(n))
+}
+
 /// A statement about the session's temporary tables or views, carried out here (None: not one).
 pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Principal) -> Result<Option<Value>> {
     let session = current();
+    if let Some(t) = altered(stmt) {
+        bail!(crate::codes::coded("0A000", format!("{t} is a temporary table or view here, and ALTER and COPY INTO don't take one yet: make it again (CREATE OR REPLACE TEMP TABLE {t} AS SELECT …), or say public.{t} for the lake's")));
+    }
     match stmt {
         Stmt::Create(c) if c.temporary => {
             return Ok(Some(create(app, &session.context(NO_SESSION)?, c, files, &by.scope).await?));

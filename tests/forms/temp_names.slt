@@ -699,3 +699,44 @@ query I
 SELECT count(*) FROM txv
 ----
 3
+
+# An ALTER by the bare name would be the temporary table's, never the lake's behind it
+statement error 0A000 is a temporary table or view here
+ALTER TABLE people DROP COLUMN x
+
+statement error 0A000 public.people
+ALTER TABLE people RENAME TO folk
+
+# A temporary view may have the name of the table it reads, by itself or through another
+statement ok
+CREATE TABLE seen (a INT, b TEXT)
+
+statement ok
+INSERT INTO seen VALUES (1, 'l1'), (2, 'l2')
+
+statement ok
+CREATE TEMP VIEW seen AS SELECT * FROM seen WHERE a = 1
+
+query IT
+SELECT * FROM seen
+----
+1 l1
+
+query I
+SELECT count(*) FROM seen JOIN public.seen AS all_seen ON all_seen.a >= seen.a
+----
+2
+
+statement ok
+CREATE TABLE kept_seen AS SELECT * FROM seen
+
+query IT
+SELECT * FROM kept_seen
+----
+1 l1
+
+# A word that is a name after AS, before ORDER BY too
+query I
+SELECT 1 AS table ORDER BY 1
+----
+1

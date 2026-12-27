@@ -2900,7 +2900,8 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], pa
                 if mine {
                     named.own.extend(m.tables.iter().filter_map(crate::temp::meant).map(str::to_string)); // (the session's: the lake isn't asked)
                 }
-                names.extend(local(&catalog, m.tables.iter().filter(|r| !mine || crate::temp::meant(r).is_none())).filter(|n| asked.insert(n.clone())));
+                // (a temporary view's text asks for the lake's too: `CREATE TEMP VIEW t AS SELECT … FROM t` reads the table that was `t` before it)
+                names.extend(local(&catalog, m.tables.iter().filter(|r| !own || crate::temp::meant(r).is_none())).filter(|n| asked.insert(n.clone())));
                 match std::mem::take(&mut own) { // (the statement's own, then each text it reads)
                     true => named.mentioned = m,
                     false => named.mentioned.union(m),

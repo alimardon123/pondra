@@ -108,6 +108,8 @@ impl Host for Asking {
         }
     }
 
+    fn stored(&self) -> bool { self.stored }
+
     async fn key_facts(&self, tables: BTreeSet<String>) -> Result<HashMap<String, Vec<crate::table_record::Constraint>>> {
         let (mut out, sees) = (HashMap::new(), self.sees());
         // (a name the asker may not read has none here: a refusal naming its keys would show them, M20)
