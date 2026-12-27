@@ -5029,6 +5029,73 @@ mod tests {
         futures::join!(Box::pin(with(" PRIMARY KEY", 7)), Box::pin(with("", 11)));
     }
 
+    /// A write's rows meet the tables its views join by those tables' keys, and the plans kept for the views run over what is found
+    /// (invariant 687): after the first write of a kind the next plans nothing, whether its rows meet a row, none, or hold a NULL,
+    /// beside a composite key, a chain of two tables and a LEFT JOIN. A table with another shape, a write of more rows than
+    /// are looked up, and a key of another type are read as they were before.
+    #[tokio::test]
+    async fn a_joined_tables_rows_are_looked_up_by_a_kept_plan() {
+        let (app, marks) = lake_app().await;
+        let (lake, node) = (app.lake.clone(), crate::auth::Principal::node());
+        let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+        let planned = || crate::fresh::PLANNED.lock().unwrap().iter().filter(|p| p.starts_with(&format!("{}/", lake.url))).count();
+        run("CREATE TABLE o (id BIGINT PRIMARY KEY, a INT, b VARCHAR, v BIGINT)").await;
+        run("CREATE TABLE m (a INT, b VARCHAR, who VARCHAR, r BIGINT, PRIMARY KEY (b, a))").await;
+        run("CREATE TABLE r (r BIGINT PRIMARY KEY, name VARCHAR)").await;
+        run("INSERT INTO r VALUES (1, 'north'), (2, NULL)").await;
+        run("INSERT INTO m VALUES (1, 'x', 'ada', 1), (2, 'x', 'bob', 2), (2, 'y', 'cy', NULL), (3, 'z', NULL, 7)").await;
+        let views = [
+            ("va", "SELECT o.id, m.who, r.name FROM o JOIN m ON o.a = m.a AND o.b = m.b JOIN r ON r.r = m.r"),
+            ("vb", "SELECT o.id, o.v, m.who, r.name FROM o LEFT JOIN m ON o.a = m.a AND m.b = o.b LEFT JOIN r ON m.r = r.r"),
+            ("vc", "SELECT m.who, count(*) AS c, sum(o.v) AS s FROM o LEFT JOIN m ON o.a = m.a AND o.b = m.b GROUP BY m.who"),
+            ("vd", "SELECT r.name, count(m.who) AS c, max(o.v) AS hi FROM o JOIN m ON o.a = m.a AND o.b = m.b JOIN r ON r.r = m.r WHERE o.v > 0 GROUP BY r.name"),
+        ];
+        for (name, query) in views {
+            run(&format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
+        }
+        let right = async |after: &str| {
+            for (name, query) in views {
+                let by = (1..=query.split(" FROM ").next().unwrap().matches(", ").count() + 1).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+                assert_eq!(run(&format!("SELECT * FROM {name} ORDER BY {by}")).await, run(&format!("{query} ORDER BY {by}")).await, "{name}, after {after}");
+            }
+        };
+        run("INSERT INTO o VALUES (1, 1, 'x', 10)").await;
+        run("UPDATE o SET v = 11 WHERE id = 1").await;
+        right("the first writes").await;
+        let first = planned();
+        for sql in [
+            "INSERT INTO o VALUES (2, 2, 'x', 20), (3, 2, 'y', 30), (4, 2, 'x', 40)",
+            "INSERT INTO o VALUES (5, 9, 'x', 50), (6, NULL, 'x', 60), (7, 1, NULL, 70)", // (none is met)
+            "INSERT INTO o VALUES (8, 3, 'z', 80)",                                      // (a row of m, none of r)
+            "UPDATE o SET v = 21 WHERE id = 2",
+            "UPDATE o SET a = 1 WHERE id = 4",
+        ] {
+            run(sql).await;
+            right(sql).await;
+        }
+        assert_eq!(planned(), first, "each write after the first of its kind takes the plans it kept");
+        // (a row written to a joined table is found by the next write, from the log and from its files)
+        run("INSERT INTO m VALUES (9, 'x', 'dee', 2)").await;
+        run("INSERT INTO o VALUES (9, 9, 'x', 90)").await;
+        right("a row of m written before").await;
+        app.tier_all(0).await.unwrap();
+        run("INSERT INTO o VALUES (10, 9, 'x', 100)").await;
+        right("m tiered").await;
+        // (another shape, more rows than are looked up, a key of another type)
+        run("ALTER TABLE m ADD COLUMN more BIGINT DEFAULT 5").await;
+        run("INSERT INTO o VALUES (11, 1, 'x', 110)").await;
+        right("a column added to m").await;
+        run("INSERT INTO o SELECT 100 + n, n % 4, CASE n % 3 WHEN 0 THEN 'x' WHEN 1 THEN 'y' ELSE 'z' END, n % 100 FROM generate_series(1, 9000) AS g(n)").await;
+        right("9,000 rows").await;
+        run("CREATE TABLE w (id BIGINT PRIMARY KEY, r INT)").await;
+        run("CREATE MATERIALIZED VIEW vw AS SELECT w.id, r.name FROM w JOIN r ON w.r = r.r").await;
+        run("INSERT INTO w VALUES (1, 1)").await;
+        run("INSERT INTO w VALUES (2, 2), (3, 3)").await;
+        assert_eq!(run("SELECT * FROM vw ORDER BY id").await, run("SELECT w.id, r.name FROM w JOIN r ON w.r = r.r ORDER BY 1").await);
+        marks.abort();
+        crate::memory_lake::forget_memory(&lake.url);
+    }
+
     /// A GROUP BY view of tables it joins (M18b): an INSERT, UPDATE or DELETE of a table it joins (an append one, a keyed
     /// one), as a change of its source, works the groups it touches out again in its commit. Views of sums and counts, of a
     /// max and min, of two joined tables, and of a LEFT JOIN each hold their query after every write and

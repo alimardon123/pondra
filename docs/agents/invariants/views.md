@@ -68,7 +68,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    (23514), tables' CHECKs included (`defaults::check`).
 200. **A view's plan is kept from one write to the next only when nothing of that write stays in it**
    (`fresh.rs`): a view or streaming task whose SQL reads the new rows alone (its session registered
-   no other table) and calls no function that may answer otherwise next time (`now()` is folded as
+   no other table, or only ones whose rows are looked up: 687) and calls no function that may answer otherwise next time (`now()` is folded as
    it is planned) keeps its physical plan, keyed by its SQL, the rows' columns, the partitions and
    the lake's functions (`f/`). The rows are a table with no statistics (DataFusion answers a
    `count(*)` from exact ones), and each write resets every operator's state, as DataFusion runs a
@@ -270,3 +270,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    that comes out NULL, and nothing else written with it. Its old rows are whole: a keyed table's are read by its written keys as of the commit
    before (`rerun::Written::rows`), under the lake's lock, the first table's appends held (`views::holding`). Else the groups or rows it touches are
    worked out again. `views_that_join_keyed_tables_take_each_change`, `views_of_joined_tables_are_their_queries`.
+687. **A joined table's rows are looked up for a change only where one left out can be in no row of the answer** (`looked_up::met`, ADR-216): each table by its
+   whole key, through equalities that every row of the answer holds, or an outer join's ON from the side it keeps to the side it pads; the change's own rows on no
+   padded side. The plan kept over them is for the tables' shapes then (`looked_up::now`), holds no row of any write (invariant 200), and is told no row count.
+   `a_joined_tables_rows_are_looked_up_by_a_kept_plan`.

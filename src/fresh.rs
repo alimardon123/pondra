@@ -1,7 +1,8 @@
 //! A view's plan over a flush's new rows, made once (`run`). Every flush runs each inline view over
 //! the rows it brings, and planning that query was most of what a view cost (a GROUP BY of a
 //! flush's 4,000 rows: 0.9 ms planning, 0.4 ms running). So a view that reads nothing but those
-//! rows keeps its physical plan, and each flush puts its rows in it (invariant 200).
+//! rows keeps its physical plan, and each flush puts its rows in it (invariant 200). So does one that
+//! meets other tables by their keys: their rows are found by those and put in it too (`looked_up`).
 use crate::store::Lake;
 use anyhow::Result;
 use datafusion::arrow::{array::ArrayRef, datatypes::{Fields, Schema, SchemaRef}, record_batch::{RecordBatch, RecordBatchOptions}};
@@ -13,6 +14,7 @@ use datafusion::logical_expr::{Expr, LogicalPlan, Volatility};
 use datafusion::physical_plan::{execution_plan::*, memory::MemoryStream, ExecutionPlan, Partitioning, PlanProperties, PhysicalExpr};
 use datafusion::prelude::SessionContext;
 use crate::ledger::{ByteLru, Charged};
+use crate::looked_up::{beside, found, met, now, Met, Table};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -24,7 +26,15 @@ type Plan = (Arc<dyn ExecutionPlan>, Arc<TaskContext>, usize); // (and about the
 pub struct Plans(Kept);
 
 /// Plans kept to run again, by `Key`.
-pub(crate) type Kept = Mutex<ByteLru<Key, Vec<Plan>>>;
+pub(crate) type Kept = Mutex<ByteLru<Key, Planned>>;
+
+/// What is kept of a key: the tables its query reads beside the new rows and how their rows are found (None: they aren't, and it
+/// reads the tables, by a plan made at each run), and its plans, each free to run.
+pub(crate) struct Planned {
+    beside: Arc<Vec<Table>>,
+    met: Option<Arc<Vec<Met>>>,
+    plans: Vec<Plan>,
+}
 
 /// None kept yet, and at most 512 keys and `MOST` bytes ever.
 pub(crate) fn kept() -> Kept { Mutex::new(ByteLru::new(MOST).with_count(512)) }
@@ -56,7 +66,8 @@ impl Charged for Plans {
 
 /// `sql` with table `source` standing for just `rows` (as columns `s`), `prepare` given its logical
 /// plan first (a row-by-row view carries its ids through it; `kind` names what it does). Another
-/// table it reads, or a function that may answer otherwise next time (`now()`), plans it afresh.
+/// table it reads other than by its key (`looked_up`), or a function that may answer otherwise next
+/// time (`now()`), plans it afresh.
 pub async fn run(lake: &Lake, source: &str, s: SchemaRef, rows: &[RecordBatch], sql: &str, kind: &str, prepare: impl FnOnce(LogicalPlan) -> Result<LogicalPlan>) -> Result<(SchemaRef, Vec<RecordBatch>)> {
     run_in(&lake.state::<Plans>()?.0, lake, source, (s, rows), sql, kind, prepare).await
 }
@@ -68,58 +79,127 @@ pub(crate) async fn run_in(plans: &Kept, lake: &Lake, source: &str, (s, rows): (
     let parts = if rows.iter().map(|b| b.num_rows()).sum::<usize>() < 1 << 17 { 1 } else { lake.partitions() }; // (a flush's rows: one; a view's filling: every core)
     let functions = lake.cat.scan_raw("f/", "f0").await?; // (a function replaced is planned again)
     let key = (format!("{kind}\0{sql}\0{parts}\0{:x}", fingerprint(&functions)), s.fields().clone());
-    // (a kept plan is taken out while it runs, so two runs at once never share its operators' state, a window's held
-    // rows among it: a run that finds none plans afresh. Taken out here, not cloned: the lock is not held while it runs)
-    let taken = plans.lock().unwrap().get_mut(&key).and_then(Vec::pop);
-    if let Some((plan, task, bytes)) = taken {
-        let renewed = renew(&plan, rows)?;
-        let schema = renewed.schema();
-        let out = datafusion::physical_plan::collect(renewed, task.clone()).await?;
-        keep(plans, key, (plan, task, bytes)); // (the plan taken out, not the copy that ran: that one holds these rows; a run that failed keeps none)
-        return Ok((schema, out));
+    // (how its query reads the tables beside the rows, from the last time, unless one of them has another shape now)
+    let known = plans.lock().unwrap().get(&key).map(|p| (p.beside.clone(), p.met.clone()));
+    let (known, mut metas) = match known {
+        Some(k) => match now(lake, &k.0).await? {
+            Some(metas) => (Some(k), metas),
+            None => {
+                let gone = plans.lock().unwrap().pop(&key);
+                drop(gone); // (after the lock)
+                (None, vec![])
+            }
+        },
+        None => (None, vec![]),
+    };
+    // (each table's rows: the new ones, and those they meet. None: too many to look up, or not found so)
+    let mut given = match &known {
+        Some((beside, Some(met))) => found(lake, beside, &metas, met, rows).await?,
+        _ => None,
+    };
+    if let (Some((beside, met)), Some(given)) = (&known, &given) {
+        // (a kept plan is taken out while it runs, so two runs at once never share its operators' state, a window's held
+        // rows among it: a run that finds none plans afresh. Taken out here, not cloned: the lock is not held while it runs)
+        let taken = plans.lock().unwrap().get_mut(&key).and_then(|p| p.plans.pop());
+        if let Some((plan, task, bytes)) = taken {
+            let renewed = renew(&plan, given)?;
+            let schema = renewed.schema();
+            let out = datafusion::physical_plan::collect(renewed, task.clone()).await?;
+            keep(plans, key, beside, met, Some((plan, task, bytes))); // (the plan taken out, not the copy that ran: that one holds these rows; a run that failed keeps none)
+            return Ok((schema, out));
+        }
     }
+    #[cfg(test)]
+    PLANNED.lock().unwrap().push(format!("{}/{sql}", lake.url));
     // (planned as the node's own work: a view's, a task's or a feed's rows, which read what its definition reads, whoever
     // wrote them; and a plan kept here is taken by every run, so it is one scope's)
-    let ctx = crate::query::session_for(lake, sql, source, None, &crate::auth::Principal::node().scope.upkeep()).await?;
-    let alone = registered_none(&ctx);
-    let table: Arc<dyn TableProvider> = match alone {
-        true => {
+    let scope = crate::auth::Principal::node().scope.upkeep();
+    let mut ctx = crate::query::session_for(lake, sql, source, None, &scope).await?;
+    let tables = match &known {
+        Some((beside, _)) => given.is_some().then(|| beside.clone()),
+        None if registered(&ctx) == 0 => Some(Default::default()),
+        None => beside(lake, sql, source).await?.filter(|t| registered(&ctx) == t.len() && t.iter().all(|t| ctx.table_exist(crate::query::table_ref(&t.name)).unwrap_or(false))).map(Arc::new),
+    };
+    if let Some(tables) = tables {
+        {
             let state = ctx.state_ref();
             let mut state = state.write();
             state.config_mut().options_mut().execution.target_partitions = parts;
-            Arc::new(Fresh { schema: s.clone(), rows: rows.to_vec() })
         }
-        false => changed(s.clone(), rows.to_vec()),
-    };
-    ctx.register_table(crate::query::table_ref(source), table)?;
+        ctx.register_table(crate::query::table_ref(source), Arc::new(Fresh { table: 0, schema: s.clone() }))?;
+        for (i, t) in tables.iter().enumerate() {
+            ctx.deregister_table(crate::query::table_ref(&t.name))?;
+            ctx.register_table(crate::query::table_ref(&t.name), Arc::new(Fresh { table: i + 1, schema: Arc::new(Schema::new(t.columns.clone())) }))?;
+        }
+        let plan = crate::engine::sql(&ctx, sql).await?.into_unoptimized_plan();
+        let (alone, steady) = (tables.is_empty(), steady(&plan));
+        let met = match &known {
+            Some((_, met)) => met.clone(),
+            None if alone => Some(Default::default()),
+            None => met(&plan, &tables, &place).filter(|_| steady).map(Arc::new),
+        };
+        if let (None, Some(met)) = (&given, &met) {
+            if let Some(entries) = now(lake, &tables).await? {
+                metas = entries;
+                given = found(lake, &tables, &metas, met, rows).await?;
+            }
+        }
+        if let (Some(met), Some(given)) = (&met, &given) {
+            let physical = ctx.state().create_physical_plan(&prepare(plan)?).await?;
+            let (task, ran) = (ctx.task_ctx(), renew(&physical, given)?);
+            let out = datafusion::physical_plan::collect(ran.clone(), task.clone()).await?;
+            traced(source, &ran);
+            // (a held copy keeps the rows of its first run, which a kept plan would give again: `named_once`)
+            if steady && !crate::reuse::holds(&physical) {
+                let task = kept_task(&task); // (kept only now that its run succeeded: it holds none of these rows, nor its lake)
+                let bytes = bytes_of(&physical, &task);
+                keep(plans, key, &tables, &Some(met.clone()), Some((physical, task, bytes)));
+            }
+            return Ok((ran.schema(), out));
+        }
+        keep(plans, key.clone(), &tables, &met, None);
+        ctx = crate::query::session_for(lake, sql, source, None, &scope).await?; // (its tables as the lake has them)
+    }
+    if known.is_none() {
+        keep(plans, key, &Default::default(), &None, None); // (what it reads is told once)
+    }
+    ctx.register_table(crate::query::table_ref(source), changed(s.clone(), rows.to_vec()))?;
     let plan = prepare(crate::engine::sql(&ctx, sql).await?.into_unoptimized_plan())?;
     let physical = ctx.state().create_physical_plan(&plan).await?;
-    let task = ctx.task_ctx();
-    let out = datafusion::physical_plan::collect(physical.clone(), task.clone()).await?;
-    if crate::env::is_set("PONDRA_TRACE_RERUN") {
-        eprintln!("fresh: {source}\n{}", datafusion::physical_plan::display::DisplayableExecutionPlan::with_metrics(physical.as_ref()).indent(true));
-    }
-    // (a held copy keeps the rows of its first run, which a kept plan would give again: `named_once`)
-    if alone && steady(&plan) && !crate::reuse::holds(&physical) {
-        // (kept only now that its run succeeded: the copy kept shares the windows' state with `physical`, which ran)
-        let (plan, task) = (renew(&physical, &[])?, kept_task(&task)); // (holding none of these rows, nor its lake)
-        let bytes = bytes_of(&plan, &task);
-        keep(plans, key, (plan, task, bytes));
-    }
+    let out = datafusion::physical_plan::collect(physical.clone(), ctx.task_ctx()).await?;
+    traced(source, &physical);
     Ok((physical.schema(), out))
 }
 
-/// Keeps a plan for the next run of its key, at most 8 a key (writes packed side by side each find one, and plan
+/// The queries planned here, each `{lake.url}/{sql}`, for the tests that a plan is kept.
+#[cfg(test)]
+pub(crate) static PLANNED: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+/// Prints a run's operators, where they are asked for (`PONDRA_TRACE_RERUN`).
+fn traced(source: &str, plan: &Arc<dyn ExecutionPlan>) {
+    if crate::env::is_set("PONDRA_TRACE_RERUN") {
+        eprintln!("fresh: {source}\n{}", datafusion::physical_plan::display::DisplayableExecutionPlan::with_metrics(plan.as_ref()).indent(true));
+    }
+}
+
+/// The table, by its place among a query's (0: the new rows), that `p` scans.
+fn place(p: &LogicalPlan) -> Option<usize> {
+    let LogicalPlan::TableScan(s) = p else { return None };
+    datafusion::datasource::source_as_provider(&s.source).ok()?.downcast_ref::<Fresh>().map(|f| f.table)
+}
+
+/// Keeps how a key's query reads `beside` (`met`), and a plan for its next run, at most 8 a key (writes packed side by side each find one, and plan
 /// nothing), charged what its plans hold. (A plan taken out to run leaves its key's charge as it was until it is kept
 /// again: a moment's count too high, never too low.)
-fn keep(plans: &Kept, key: Key, kept: Plan) {
+fn keep(plans: &Kept, key: Key, beside: &Arc<Vec<Table>>, met: &Option<Arc<Vec<Met>>>, plan: Option<Plan>) {
     let gone = {
         let mut plans = plans.lock().unwrap();
-        let mut of_key = plans.pop(&key).unwrap_or_default();
-        if of_key.len() < 8 {
-            of_key.push(kept);
+        let had = plans.pop(&key).filter(|p| p.beside == *beside);
+        let mut of_key = had.unwrap_or_else(|| Planned { beside: beside.clone(), met: met.clone(), plans: vec![] });
+        if of_key.plans.len() < 8 {
+            of_key.plans.extend(plan);
         }
-        let bytes = key.0.len() + of_key.iter().map(|(_, _, b)| b).sum::<usize>();
+        let bytes = key.0.len() + beside.iter().map(|t| 128 * (1 + t.columns.len())).sum::<usize>() + of_key.plans.iter().map(|(_, _, b)| b).sum::<usize>();
         plans.put(key, of_key, bytes)
     };
     drop(gone); // (the plans that left, let go of after the lock is)
@@ -158,13 +238,12 @@ fn fingerprint(raw: &BTreeMap<String, bytes::Bytes>) -> u64 {
     h.finish()
 }
 
-/// The session registered no table of the lake, file or attached lake: the SQL reads the new rows
-/// alone (a word that only looks like a table's name plans it afresh every time, which is merely
-/// slower).
-fn registered_none(ctx: &SessionContext) -> bool {
-    ctx.catalog_names().iter().filter_map(|c| ctx.catalog(c)).all(|c| {
-        c.schema_names().iter().filter(|s| *s != "information_schema").filter_map(|s| c.schema(s)).all(|s| s.table_names().is_empty())
-    })
+/// How many tables of the lake, files and attached lakes' tables the session registered. None: the SQL reads the new rows
+/// alone (a word that only looks like a table's name plans it afresh every time, which is merely slower).
+fn registered(ctx: &SessionContext) -> usize {
+    ctx.catalog_names().iter().filter_map(|c| ctx.catalog(c)).map(|c| {
+        c.schema_names().iter().filter(|s| *s != "information_schema").filter_map(|s| c.schema(s)).map(|s| s.table_names().len()).sum::<usize>()
+    }).sum()
 }
 
 /// Every function in it gives the same answer for the same rows: `now()` is folded into the plan
@@ -174,24 +253,24 @@ fn steady(plan: &LogicalPlan) -> bool {
     !crate::optimize::any_step(plan, &mut |p| crate::optimize::any_expr(p, &mut changing))
 }
 
-/// `plan` over `rows`: its leaf holding them, every other operator's state reset, as DataFusion
-/// runs a recursive query's plan again (`reset_plan_states`).
-fn renew(plan: &Arc<dyn ExecutionPlan>, rows: &[RecordBatch]) -> Result<Arc<dyn ExecutionPlan>> {
+/// `plan` over `rows`, each table's: its leaves holding them, every other operator's state reset, as
+/// DataFusion runs a recursive query's plan again (`reset_plan_states`).
+fn renew(plan: &Arc<dyn ExecutionPlan>, rows: &[Vec<RecordBatch>]) -> Result<Arc<dyn ExecutionPlan>> {
     let renewed = crate::optimize::execs_up(plan.clone(), &mut |p| {
         Ok(Transformed::yes(match p.downcast_ref::<FreshExec>() {
-            Some(f) => Arc::new(FreshExec { rows: rows.to_vec(), ..f.clone() }),
+            Some(f) => Arc::new(FreshExec { rows: rows[f.table].clone(), ..f.clone() }),
             None => p.reset_state()?,
         }))
     })?;
     Ok(renewed.data)
 }
 
-/// The new rows, as a table that reports no statistics: a plan kept for the next flush must not
-/// have been made from these rows' count (DataFusion answers `count(*)` from exact statistics).
+/// The new rows (0), or those of a table beside them, as a table that holds none yet (`renew`) and reports no statistics: a
+/// plan kept for the next flush must not have been made from a count of rows (DataFusion answers `count(*)` from exact ones).
 #[derive(Debug)]
 struct Fresh {
+    table: usize,
     schema: SchemaRef,
-    rows: Vec<RecordBatch>,
 }
 
 #[async_trait::async_trait]
@@ -202,7 +281,7 @@ impl TableProvider for Fresh {
         let all: Vec<usize> = (0..self.schema.fields().len()).collect();
         let projected = Arc::new(self.schema.project(projection.unwrap_or(&all))?);
         let props = PlanProperties::new(datafusion::physical_expr::EquivalenceProperties::new(projected), Partitioning::UnknownPartitioning(1), EmissionType::Incremental, Boundedness::Bounded);
-        Ok(Arc::new(FreshExec { rows: self.rows.clone(), props: Arc::new(props) }))
+        Ok(Arc::new(FreshExec { table: self.table, rows: vec![], props: Arc::new(props) }))
     }
 }
 
@@ -269,6 +348,7 @@ fn external(e: anyhow::Error) -> datafusion::error::DataFusionError { datafusion
 
 #[derive(Debug, Clone)]
 struct FreshExec {
+    table: usize,
     rows: Vec<RecordBatch>,
     props: Arc<PlanProperties>,
 }
@@ -345,7 +425,7 @@ mod tests {
             assert_eq!(got, vec![(key, n)], "the run whose filtered key is {key}");
         }
         let plans = lake.state::<Plans>()?;
-        let kept = plans.0.lock().unwrap().iter().flat_map(|(_, p)| p.iter().map(|(plan, _, _)| datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string())).collect::<Vec<_>>();
+        let kept = plans.0.lock().unwrap().iter().flat_map(|(_, p)| p.plans.iter().map(|(plan, _, _)| datafusion::physical_plan::displayable(plan.as_ref()).indent(true).to_string())).collect::<Vec<_>>();
         assert!(kept.iter().any(|p| p.contains("KeysExec")), "the kept plan has the join's keys filter the grouped rows: {kept:?}");
         lake.cat.close().await?;
         drop(lake);
