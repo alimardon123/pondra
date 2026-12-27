@@ -210,17 +210,13 @@ what to write instead. A statement another database has and Pondra doesn't is re
 | `CREATE OR REPLACE SHARE` | `CREATE OR REPLACE SHARE: replacing one would drop its tables and grants; CREATE SHARE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
 | `CREATE OR REPLACE STREAM orders_stream ON TABLE orders` | `CREATE STREAM … ON TABLE is Snowflake's: here GET /watch/orders?changes=true follows a table's changes as they commit (db.watch('orders', changes=True) in Python)` (`0A000`) |
 | `CREATE OR REPLACE TEMP EXTERNAL TABLE` | `CREATE OR REPLACE TEMP EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
-| `CREATE OR REPLACE TEMP SEQUENCE` | `CREATE OR REPLACE TEMP SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
 | `CREATE OR REPLACE TEMPORARY EXTERNAL TABLE` | `CREATE OR REPLACE TEMPORARY EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
-| `CREATE OR REPLACE TEMPORARY SEQUENCE` | `CREATE OR REPLACE TEMPORARY SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
 | `CREATE OR REPLACE TYPE` | `CREATE OR REPLACE TYPE: a type's columns keep their labels (ALTER TYPE … ADD VALUE adds one)` (`0A000`) |
 | `CREATE OR REPLACE USER` | `CREATE OR REPLACE USER: replacing one would drop the rights given to it; CREATE USER IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
 | `CREATE PIPELINE` | `CREATE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
 | `CREATE STREAM orders_stream ON TABLE orders` | `CREATE STREAM … ON TABLE is Snowflake's: here GET /watch/orders?changes=true follows a table's changes as they commit (db.watch('orders', changes=True) in Python)` (`0A000`) |
 | `CREATE TEMP EXTERNAL TABLE` | `CREATE TEMP EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
-| `CREATE TEMP SEQUENCE` | `CREATE TEMP SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
 | `CREATE TEMPORARY EXTERNAL TABLE` | `CREATE TEMPORARY EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
-| `CREATE TEMPORARY SEQUENCE` | `CREATE TEMPORARY SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
 | `CREATE UNIQUE CLUSTERED INDEX ix ON orders (id)` | `CLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
 | `CREATE UNIQUE NONCLUSTERED INDEX ix ON orders (code)` | `NONCLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
 | `DECLARE @n INT = 5` | `DECLARE @n is SQL Server's: write DECLARE $n = value, then $n` (`0A000`) |
