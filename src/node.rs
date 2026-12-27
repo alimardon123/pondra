@@ -1115,6 +1115,26 @@ mod tests {
     /// sweep would read every table inside a statement's count). The returned mark is aborted by the caller.
     async fn lake_app() -> (crate::app::App, tokio::task::JoinHandle<()>) { lake_app_on(super::native(true)).await } // (a guest's node: `node::start_app` starts no loops)
 
+    /// The first user to sign in at an open node is a superuser, whatever else its statement does: one that puts it in a role as it makes it too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_user_to_sign_in_is_a_superuser_in_a_role_too() {
+        let (app, marks) = lake_app().await;
+        let by = crate::auth::Principal::token(crate::auth::Role::Admin).at("pg", None); // (at a door: the node's own work may)
+        for (sql, taken) in [
+            ("CREATE USER ann PASSWORD 'long enough'", false),
+            ("CREATE USER ann PASSWORD 'long enough' IN ROLE r", false),
+            ("CREATE USER ann PASSWORD 'long enough' SUPERUSER IN ROLE r", true),
+            ("CREATE ROLE ann IN ROLE r", true), // (it doesn't sign in)
+        ] {
+            let Some(crate::write::Stmt::Ddl(ddls)) = crate::write::parse(sql) else { panic!("{sql}") };
+            let said = crate::users::may_lock(&app, &ddls, &by).await;
+            assert_eq!(said.is_ok(), taken, "{sql}");
+            assert!(said.err().is_none_or(|e| crate::codes::of(&e) == "55000"), "{sql}");
+        }
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
     /// Lets go of the columns `app`'s lake holds in memory, once those that a last query's reads started to load are in: the next read is of
     /// the files.
     async fn cold(app: &crate::app::App) {
@@ -17473,6 +17493,28 @@ mod tests {
         .await
     }
 
+    /// A `CHECKPOINT` publishes a load's files, which are no rows of the log, though it finds nothing to tier: another engine reads
+    /// them at once, not at the next round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkpoint_publishes_the_files_of_a_load() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE t (id BIGINT) WITH (publish = 'delta')").await;
+            for n in 1..=3 {
+                run("CHECKPOINT").await;
+                run("INSERT INTO t SELECT i FROM generate_series(1, 5) g(i)").await;
+                run("CHECKPOINT").await;
+                let root = format!("{}/data/t", lake.url.trim_end_matches('/'));
+                let log = crate::read_delta::replay(&crate::ext::Asking { lake: &lake, scope: &crate::rights::Scope::nothing() }, &root, None).await.unwrap();
+                let rows = |a: &serde_json::Value| serde_json::from_str::<serde_json::Value>(a["stats"].as_str().unwrap()).unwrap()["numRecords"].as_u64().unwrap();
+                assert_eq!(log.live().map(rows).sum::<u64>(), 5 * n);
+            }
+        }
+        .await
+    }
+
     /// Rows deleted from a table of many files, most of them sealed in manifests, are gone from its Delta log too once they
     /// are purged: `manifest::unseal` marks what a file that comes back had deleted, and the purge keeps the mark for the
     /// write's stamp (`stamps::stamp`). Without it the log showed them for good. And a log written so, whose newest commit
@@ -32118,6 +32160,34 @@ mod tests {
         }
     }
 
+    /// A list of views can name one whose table is gone when it is asked for (a set's staged name, swapped in between the two reads): the
+    /// list is read again, and no change of the source is refused for it.
+    #[tokio::test]
+    async fn a_view_whose_table_is_gone_refuses_no_change_of_its_source() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE o (k BIGINT, n BIGINT)", "CREATE MATERIALIZED VIEW late AS SELECT k, n + 1 AS e FROM o", "CREATE MATERIALIZED VIEW twice AS SELECT k, n * 2 AS d FROM o"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let lists = std::sync::atomic::AtomicUsize::new(0);
+            let counted = |v: &crate::views::View| lists.fetch_add(v.sql.contains("* 2") as usize, std::sync::atomic::Ordering::Relaxed) < usize::MAX;
+            assert_eq!(crate::views::tabled(&app.lake, &counted, &mut vec![]).await.unwrap().len(), 2);
+            assert_eq!(lists.swap(0, std::sync::atomic::Ordering::Relaxed), 1, "one list, where each view has its table");
+            app.lake.cat.commit(vec![], &[crate::store::table_key("late")]).await.unwrap();
+            let mut read = vec![];
+            let found = crate::views::tabled(&app.lake, &counted, &mut read).await.unwrap();
+            assert_eq!(found.iter().map(|(name, ..)| name.as_str()).collect::<Vec<_>>(), ["twice"]);
+            assert_eq!(lists.into_inner(), 3, "read again while one has none");
+            assert!(read.iter().any(|name| name == "late"), "what was read holds the name whose table was gone: {read:?}");
+            assert_eq!(crate::views::row_views(&app.lake, "o").await.unwrap().len(), 1);
+            assert!(crate::views::cannot_follow(&app.lake, "o").await.unwrap().is_empty());
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// A set of views that follow each other is swapped in in one commit (invariant 599): beside rows that go on coming, a reader never
     /// misses a view, never finds one's new rows over another's old ones, and never sees a count fall. What each entry says afterwards is
     /// what its statement said, with no staged name; its comment, grant and share stay.
@@ -32379,6 +32449,39 @@ mod tests {
                 assert_eq!(run_sql(&app, &node, "SELECT sum(n) FROM b").await.unwrap(), "3", "{write} went in after");
                 marks.abort();
             }
+        }
+        .await
+    }
+
+    /// A load puts its rows in the table's files and its view's in the log, in one commit: a statement of both sees the two of them
+    /// alike, however many loads land while it reads (invariant 680). The end of the log was read after the entries: about one reading
+    /// in fifty had the view a load ahead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_table_and_its_view_are_read_as_of_one_commit() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE t (k BIGINT, v BIGINT)", "INSERT INTO t SELECT g % 5, g FROM generate_series(1, 1000) AS x(g)", "CREATE MATERIALIZED VIEW m AS SELECT k, count(*) AS n FROM t GROUP BY k"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let writers: Vec<_> = (0..4).map(|_| tokio::spawn({
+                let (app, node, stop) = (app.clone(), node.clone(), stop.clone());
+                async move {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        run_sql(&app, &node, "INSERT INTO t SELECT g % 5, g FROM generate_series(1, 20) AS x(g)").await.unwrap();
+                    }
+                }
+            })).collect();
+            for i in 0..300 {
+                let both = run_sql(&app, &node, &format!("SELECT (SELECT sum(n) FROM m) - (SELECT count(*) FROM t) AS apart, {i} AS i")).await.unwrap();
+                assert!(both.starts_with('0'), "the view and its table, {both} (rows apart, reading)");
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            for w in writers {
+                w.await.unwrap();
+            }
+            marks.abort();
         }
         .await
     }
@@ -35747,6 +35850,71 @@ mod tests {
         .await
     }
 
+    /// A grant on a sequence itself lets its holder move it with no table's right: an application that takes a row's number first
+    /// (Hibernate's `SELECT nextval('orders_seq')`) needs it, since no table's DEFAULT says whose the sequence is.
+    #[tokio::test]
+    async fn a_grant_on_a_sequence_gives_its_numbers() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let boss = |sql: &'static str| { let (app, node) = (app.clone(), node.clone()); async move { run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) } };
+            for sql in ["CREATE SCHEMA other", "CREATE SEQUENCE orders_seq INCREMENT BY 50", "CREATE SEQUENCE other.q", "CREATE USER ann PASSWORD 'ann-password-1'"] {
+                boss(sql).await;
+            }
+            let ann = |sql: &'static str| {
+                let app = app.clone();
+                async move {
+                    let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+                    run_sql(&app, &ann, sql).await.map_err(|e| crate::codes::of(&e).to_string())
+                }
+            };
+            let (next, set) = ("SELECT nextval('orders_seq')", "SELECT setval('orders_seq', 100)");
+            // (as a client of Postgres's asks it)
+            let may = "SELECT has_sequence_privilege('orders_seq', 'usage'), has_sequence_privilege('orders_seq', 'update'), has_sequence_privilege('other.q', 'usage')";
+            let has = || async {
+                let ann = crate::users::principal(&app.lake, "ann").await.unwrap();
+                texts(crate::pg_catalog::over_http(&app.lake, may, &ann.scope).await.unwrap()).join("|")
+            };
+            assert_eq!(ann(next).await, Err("42501".into()));
+            assert_eq!(has().await, "false false false");
+            boss("GRANT USAGE ON SEQUENCE orders_seq TO ann").await;
+            assert_eq!(ann(next).await.unwrap(), "1");
+            assert_eq!(ann(set).await, Err("42501".into()), "USAGE takes a number, and sets none");
+            assert_eq!(ann("SELECT nextval('other.q')").await, Err("42501".into()));
+            assert_eq!(has().await, "true false false");
+            boss("GRANT UPDATE ON ALL SEQUENCES IN SCHEMA public TO ann").await;
+            boss("GRANT ALL ON ALL SEQUENCES IN SCHEMA other TO ann").await;
+            assert_eq!(ann(set).await.unwrap(), "100");
+            assert_eq!(has().await, "true true true");
+            boss("CREATE SEQUENCE other.later").await;
+            assert_eq!(ann("SELECT nextval('other.later')").await.unwrap(), "1", "one made later too");
+            assert!(ann("SELECT last_value FROM other.later").await.is_ok(), "ALL gives a look at it as well");
+            assert_eq!(ann("CREATE TABLE t (a INT)").await, Err("42501".into()), "and it gives nothing else");
+            assert_eq!(crate::users::principal(&app.lake, "ann").await.unwrap().role, crate::auth::Role::Read, "nor a writer's role");
+            boss("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM ann").await;
+            assert_eq!(ann(next).await.unwrap(), "150", "by its own name still");
+            boss("REVOKE ALL ON SEQUENCE orders_seq FROM ann").await;
+            assert_eq!(ann(next).await, Err("42501".into()));
+            // It follows the sequence: to its new name, and out with it, so one made later under the name is no one's.
+            for sql in ["GRANT USAGE ON SEQUENCE orders_seq TO ann", "ALTER SEQUENCE orders_seq RENAME TO orders_ids", "CREATE SEQUENCE orders_seq"] {
+                boss(sql).await;
+            }
+            assert_eq!(ann("SELECT nextval('orders_ids')").await.unwrap(), "200");
+            assert_eq!(ann(next).await, Err("42501".into()));
+            boss("DROP SEQUENCE orders_ids").await;
+            boss("CREATE SEQUENCE orders_ids").await;
+            assert_eq!(ann("SELECT nextval('orders_ids')").await, Err("42501".into()));
+            // (a dropped table's, kept for UNDROP, makes way for one of its name with its grants)
+            for sql in ["CREATE TABLE t (id BIGINT GENERATED ALWAYS AS IDENTITY, a INT)", "GRANT USAGE ON SEQUENCE t_id_seq TO ann", "DROP TABLE t", "CREATE SEQUENCE t_id_seq"] {
+                boss(sql).await;
+            }
+            assert_eq!(ann("SELECT nextval('t_id_seq')").await, Err("42501".into()));
+            assert_eq!(boss("SELECT on_name FROM pondra.grants WHERE grantee = 'ann' AND on_kind = 'sequence' ORDER BY 1").await, "other.*\nother.*\nother.*\nt_id_seq1");
+            marks.abort();
+        }
+        .await
+    }
+
     /// `lastval()` and `currval` in an INSERT's rows answer as Postgres works the rows out: a lone row's before a serial key's column
     /// are the parent's, and after it the row's own; several rows' are worked out one after another, each as written before the
     /// columns it leaves out; and a query's before its table's numbers. All the table's numbers were taken first, so a child
@@ -35820,7 +35988,7 @@ mod tests {
             let mut wrong = vec![];
             for (code, all) in [
                 // (what a name names isn't there)
-                ("42704", &["DROP TASK nope", "DROP SECRET nope", "DROP SHARE nope", "DROP RECIPIENT nope", "ALTER SHARE nope ADD TABLE b", "DETACH nope",
+                ("42704", &["GRANT USAGE ON SCHEMA public TO nobody_here", "DROP TASK nope", "DROP SECRET nope", "DROP SHARE nope", "DROP RECIPIENT nope", "ALTER SHARE nope ADD TABLE b", "DETACH nope",
                             "COMMENT ON SEQUENCE nope IS 'x'", "CREATE TASK t2 AFTER nope AS SELECT 1", "GRANT SELECT ON SHARE sh TO RECIPIENT nope", "AWAIT 'nope'"][..]),
                 ("42703", &["SELECT COLUMNS('zz') FROM a", "CREATE MATERIALIZED VIEW m2 (PRIMARY KEY (zz)) AS SELECT id, v FROM b"]),
                 ("42883", &["SELECT dbl()", "SELECT dbl(1, 2)", "SELECT dbl(y => 1)", "COMMENT ON FUNCTION nope IS 'x'", "CALL run()"]),
@@ -35833,7 +36001,7 @@ mod tests {
                 // (words that don't read)
                 ("42P01", &["COMMENT ON TABLE nope IS 'x'", "COMMENT ON VIEW nope IS 'x'"]),
                 ("3F000", &["COMMENT ON SCHEMA nope IS 'x'"]),
-                ("42601", &["ALTER TASK tk", "GRANT USAGE ON SCHEMA public TO rl", "COMMENT ON TABLE a IS 5", "CREATE TASK t2 AS SELECT 1",
+                ("42601", &["ALTER TASK tk", "GRANT FLY ON SCHEMA public TO rl", "COMMENT ON TABLE a IS 5", "CREATE TASK t2 AS SELECT 1",
                             "CREATE USER u PASSWORD", "ALTER SEQUENCE sq", "BACKUP DATABASE", "IF true THEN SELECT 1", "PRINT", "LEAVE", "CREATE TYPE m AS ENUM ()", "CREATE OR REPLACE TABLE IF NOT EXISTS c (id INT)",
                             "INSERT INTO b VALUES (1, 'x', NULL) ON CONFLICT DO UPDATE SET v = 'x'", "SELECT * FROM a ASOF JOIN b ON a.id = b.id", "REFRESH MATERIALIZED VIEW"]),
                 ("42P02", &["DECLARE PARAMETER $q INT; SELECT $q", "SELECT $1"]),

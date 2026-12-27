@@ -34,11 +34,10 @@ use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{EmitTo, Expr, ExprSchemable, GroupsAccumulator, LogicalPlan};
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
-use datafusion::physical_expr::GroupsAccumulatorAdapter;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
-use datafusion::physical_plan::aggregates::{aggregate_expressions, evaluate_group_by, AggregateExec, AggregateMode};
+use datafusion::physical_plan::aggregates::{aggregate_expressions, create_group_accumulator, evaluate_group_by, AggregateExec, AggregateMode};
 use datafusion::physical_plan::metrics::{BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, RecordOutput};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -279,15 +278,6 @@ impl Acc {
         let over = |e: &Arc<dyn PhysicalExpr>| e.evaluate(batch).and_then(|v| v.into_array(batch.num_rows()));
         Ok((self.args.iter().map(over).collect::<Result<_>>()?, self.filter.as_ref().map(over).transpose()?))
     }
-}
-
-/// An aggregate's accumulator of all groups, as DataFusion makes it (its `create_group_accumulator`).
-pub(crate) fn accumulator(a: &Arc<AggregateFunctionExpr>) -> Result<Box<dyn GroupsAccumulator>> {
-    if a.groups_accumulator_supported() {
-        return a.create_groups_accumulator();
-    }
-    let a = a.clone();
-    Ok(Box::new(GroupsAccumulatorAdapter::new(move || a.create_accumulator())))
 }
 
 /// How many rows the tables' counts expect `plan` to give, in one partition or all.
@@ -631,7 +621,7 @@ impl Few {
             .iter()
             .zip(args)
             .zip(a.filter_expr())
-            .map(|((e, args), filter)| Ok(Acc { args, filter: filter.clone(), groups: accumulator(e)? }))
+            .map(|((e, args), filter)| Ok(Acc { args, filter: filter.clone(), groups: create_group_accumulator(e)? }))
             .collect::<Result<Vec<_>>>()?;
         let most = self.most;
         let input = a.input().clone();

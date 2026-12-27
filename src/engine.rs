@@ -926,6 +926,9 @@ async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree
     // (the parse in hand, or DataFusion's; a window over all its rows as its aggregate says it)
     let whole = |stmt: Option<datafusion::sql::parser::Statement>| -> anyhow::Result<Result<datafusion::sql::parser::Statement>> {
         let mut stmt = stmt.map_or_else(|| statement_of(state, sql), Ok);
+        if let (Ok(stmt), true) = (&mut stmt, crate::balanced::may_be_long(sql)) {
+            crate::balanced::settle_theirs(stmt)?; // (as the front has written it: `balanced`)
+        }
         if let (Ok(stmt), true) = (&mut stmt, crate::whole_windows::wanted(sql)) {
             crate::whole_windows::made(stmt)?;
         }
