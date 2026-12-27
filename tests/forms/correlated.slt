@@ -2469,6 +2469,7 @@ NULL 1
 
 statement ok
 DROP TABLE hvt
+
 # A NOT IN that reads the outer row beside a term that is false whatever the row, as `OR 1 = 2`: whole once that is folded, and
 # a NULL counts among the outer row's values alone (it was refused, as a join of two keys).
 statement ok
