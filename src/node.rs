@@ -1074,6 +1074,26 @@ mod tests {
         assert_eq!(alone.move_lake(to("/tmp/d")).unwrap_err().to_string(), NO_MOVE);
     }
 
+    /// A plain view kept from before whose text is refused now is told by its name where it is read, and a listing goes on without it.
+    #[tokio::test]
+    async fn a_kept_view_that_is_refused_now_is_named_and_no_listing_fails() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        for sql in ["CREATE TABLE t (id INT, x INT)", "INSERT INTO t VALUES (1, 5), (2, 6)", "CREATE FUNCTION tot(a) AS sum(a)", "CREATE VIEW vt AS SELECT tot(x) AS s FROM t", "CREATE VIEW ok AS SELECT id FROM t"] {
+            run_sql(&app, &node, sql).await.unwrap();
+        }
+        let (key, lake) = (crate::ddl::query_key("vt"), &app.lake);
+        let kept: crate::ddl::StoredView = lake.cat.get(&key).await.unwrap().unwrap();
+        let sql = kept.sql.replace("tot(x)", "tot(x) FILTER (WHERE id = 1)");
+        assert_ne!(sql, kept.sql);
+        lake.cat.commit(vec![(key, crate::store::json(&crate::ddl::StoredView { sql, ..kept }))], &[]).await.unwrap();
+        for read in ["SELECT * FROM vt", "SELECT count(*) FROM (SELECT s FROM vt) q", "ALTER TABLE t RENAME COLUMN x TO y"] {
+            let e = format!("{:#}", run_sql(&app, &node, read).await.unwrap_err());
+            assert!(e.contains("view vt: FILTER specified, but tot is not an aggregate function"), "{read}: {e}");
+        }
+        assert_eq!(run_sql(&app, &node, "SELECT DISTINCT table_name FROM information_schema.columns WHERE table_name IN ('t', 'ok') ORDER BY 1").await.unwrap(), "ok\nt");
+    }
+
     /// What runs as the node's own work (a task's statement, a rule's check over every row) is asked as a caller's query is; only a
     /// kept view's upkeep, whose query was taken by an older release, goes on.
     #[tokio::test]
