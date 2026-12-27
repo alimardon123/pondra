@@ -108,7 +108,7 @@ impl Host for Asking {
         }
     }
 
-    fn stored(&self) -> bool { self.stored }
+    fn is_stored(&self) -> bool { self.stored }
 
     async fn key_facts(&self, tables: BTreeSet<String>) -> Result<HashMap<String, Vec<crate::table_record::Constraint>>> {
         let (mut out, sees) = (HashMap::new(), self.sees());
