@@ -882,6 +882,7 @@ def values():
         checks["a year Python has no date for is refused"] = False
     except (OverflowError, ValueError):
         checks["a year Python has no date for is refused"] = True
+    return checks
 
 
 def streams(con):
