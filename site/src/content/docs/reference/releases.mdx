@@ -9,6 +9,16 @@ Each release's changes are listed here, newest first. When you upgrade, read the
 pass. [Upgrade without stopping](/pondra/guides/upgrades/) gives the steps, and the table of which release can
 open which lake format.
 
+## 0.92
+
+What follows is what you may have to change when you come from 0.91.
+
+- **A Spark session with no place given is in memory.** `SparkSession.builder.getOrCreate()` made or opened the folder
+  `./lake`. It now keeps its tables in memory, as `pondra.connect()` does, and says so at the first one. To open the
+  folder you have, write `.config("spark.sql.warehouse.dir", "lake")`. That setting did nothing in 0.91, so a job that
+  sets it now keeps its tables there, and one that names a place Pondra can't use, such as `hdfs://`, is refused
+  ([Open a session](/pondra/guides/pyspark/#open-a-session)).
+
 ## 0.91
 
 What follows is what you may have to change when you come from 0.90.
