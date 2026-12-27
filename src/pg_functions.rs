@@ -85,8 +85,11 @@ pub static POSTGRES: crate::registry::BuiltIn = crate::registry::BuiltIn {
     },
 };
 
+/// The functions whose rows are counted from their arguments (`Series`): a FROM over one reads nothing.
+pub(crate) const SERIES: &[&str] = &["generate_series", "range"];
+
 pub fn register(ctx: &SessionContext) {
-    for name in ["generate_series", "range"] {
+    for &name in SERIES {
         if let Ok(f) = ctx.table_function(name) {
             ctx.register_udtf(name, Arc::new(Series { name, inner: f.function().clone() }));
         }
@@ -499,7 +502,9 @@ impl ScalarUDFImpl for Templated {
         let templates = match args.args.as_slice() {
             [value, f] if is_text(&f.data_type()) && if self.kind == Kind::Char { is_moment(&value.data_type()) || is_span(&value.data_type()) } else { is_text(&value.data_type()) } => Formats::of(f, Read::of)?,
             [value] | [value, _] if self.kind == Kind::Timestamp => {
-                seconds_fit(value, args.number_rows)?;
+                if let Some(moments) = moments(value, args.return_field.data_type())? {
+                    return Ok(moments);
+                }
                 None
             }
             _ => None,
@@ -591,9 +596,10 @@ fn to_char(values: &ArrayRef, templates: &Formats<Read>, zone: Option<&str>) -> 
     };
     let micros = crate::zones::clock(there.as_ref().map_or(values, |(at, _)| at), zone)?;
     let counts = micros.as_primitive::<TimestampMicrosecondType>();
+    let utc = if matches!(values.data_type(), DataType::Timestamp(_, None)) { "" } else { "UTC" }; // (a TIMESTAMP has no zone to name)
     let text = |i: usize, t: &Read| {
         let Some(at) = chrono::DateTime::from_timestamp_micros(counts.value(i)) else { return exec_err!("to_char: a time out of range") };
-        let offset = || there.as_ref().map_or((0, String::new()), |(at, offset)| offset(at.as_primitive::<TimestampMicrosecondType>().value(i)));
+        let offset = || there.as_ref().map_or_else(|| (0, utc.to_string()), |(at, offset)| offset(at.as_primitive::<TimestampMicrosecondType>().value(i)));
         pg_formats::to_char(at.naive_utc(), &t.template, &offset).or_else(|e| exec_err!("to_char: {e}"))
     };
     if let Some((t, plain)) = templates.one().and_then(|t| Some((t, t.plain.as_ref()?))) {
@@ -624,19 +630,37 @@ fn span_to_char(values: &ArrayRef, templates: &Formats<Read>) -> Result<ArrayRef
     Ok(texts_out(rows.collect::<Result<Vec<_>>>()?))
 }
 
-/// `to_timestamp(n)` over DOUBLEs: DataFusion took a NaN as 1970 and a count past the year 2262 as that year's last moment, a
-/// wrong answer without a word. Refused, as Postgres refuses a NaN and DataFusion every other type's count.
-fn seconds_fit(value: &ColumnarValue, rows: usize) -> Result<()> {
-    if !matches!(value.data_type(), DataType::Float16 | DataType::Float32 | DataType::Float64) {
-        return Ok(());
+/// `to_timestamp(n)`, in `want` (None: `value` holds no numbers): whole seconds as they are, any other number the nearest microsecond,
+/// counted as a DOUBLE from the year 2000, as Postgres counts it. DataFusion counted nanoseconds, more digits than a DOUBLE has
+/// (`1706696130.25::float8` was `.249999872`), cut a NUMERIC's further digits (`0.9999999` was no whole second), and took a NaN as
+/// 1970 and a DOUBLE past the year 2262 as that year's last moment: a NaN is refused, and so is a count past the years there are.
+fn moments(value: &ColumnarValue, want: &DataType) -> Result<Option<ColumnarValue>> {
+    use datafusion::arrow::datatypes::{Float64Type, Int64Type, TimestampMicrosecondType};
+    let DataType::Timestamp(TimeUnit::Microsecond, zone) = want else { return Ok(None) };
+    let number = value.data_type();
+    if !number.is_numeric() {
+        return Ok(None);
     }
-    const LAST: f64 = i64::MAX as f64 / 1e9;
-    let seconds = cast(&value.to_array(if matches!(value, ColumnarValue::Scalar(_)) { 1 } else { rows })?, &DataType::Float64)?;
-    match seconds.as_primitive::<datafusion::arrow::datatypes::Float64Type>().iter().flatten().find(|s| !(s.abs() < LAST)) {
-        Some(s) if s.is_nan() => Err(refused("22008", "timestamp cannot be NaN")),
-        Some(s) => Err(refused("22008", format!("timestamp out of range: {s} seconds after 1970 are outside the years to_timestamp holds here (1677 to 2262)"))),
-        None => Ok(()),
-    }
+    const Y2000: i64 = 946_684_800;
+    let far = |s: &dyn std::fmt::Display| refused("22008", format!("timestamp out of range: {s} seconds after 1970 are past the years a timestamp has"));
+    let years = chrono::DateTime::<chrono::Utc>::MIN_UTC.timestamp_micros()..=chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp_micros();
+    let held = |micros: &i64| years.contains(micros);
+    let numbers = value.to_array(1)?;
+    let moments = match number.is_integer() {
+        true => cast(&numbers, &DataType::Int64)?.as_primitive::<Int64Type>().try_unary::<_, TimestampMicrosecondType, _>(|s| s.checked_mul(1_000_000).filter(held).ok_or_else(|| far(&s)))?,
+        false => cast(&numbers, &DataType::Float64)?.as_primitive::<Float64Type>().try_unary::<_, TimestampMicrosecondType, _>(|s| {
+            if s.is_nan() {
+                return Err(refused("22008", "timestamp cannot be NaN"));
+            }
+            let micros = ((s - Y2000 as f64) * 1e6).round_ties_even() as i64;
+            micros.checked_add(Y2000 * 1_000_000).filter(held).ok_or_else(|| far(&s))
+        })?,
+    };
+    let moments: ArrayRef = Arc::new(moments.with_timezone_opt(zone.clone()));
+    Ok(Some(match value {
+        ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&moments, 0)?),
+        ColumnarValue::Array(_) => ColumnarValue::Array(moments),
+    }))
 }
 
 /// `to_date` and `to_timestamp`: each text as `f` reads it by its template, of type `want`.
@@ -649,7 +673,7 @@ fn read(values: &ArrayRef, templates: &Formats<Read>, f: impl Fn(&str, &pg_forma
                 Some(at) => Ok(at.naive_utc()),
                 None => f(s, &t.template),
             };
-            at.and_then(|at| stamp(at, &want)).map(Some).map_err(|e| refused(pg_formats::code(&e), e))
+            at.map(|at| Some(stamp(at, &want))).map_err(|e| refused(pg_formats::code(&e), e))
         }
         _ => Ok(None),
     });
@@ -658,18 +682,12 @@ fn read(values: &ArrayRef, templates: &Formats<Read>, f: impl Fn(&str, &pg_forma
     Ok(cast(&numbers, &want)?)
 }
 
-/// A timestamp as a number of the unit `want` counts in, or why it doesn't fit (a nanosecond count holds
-/// the years 1677 to 2262; Postgres's year 1, a template's default, doesn't).
-fn stamp(t: chrono::NaiveDateTime, want: &DataType) -> Result<i64, String> {
-    let t = t.and_utc();
-    let n = match want {
-        DataType::Date32 => Some(t.timestamp().div_euclid(86_400)),
-        DataType::Timestamp(TimeUnit::Second, _) => Some(t.timestamp()),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => Some(t.timestamp_millis()),
-        DataType::Timestamp(TimeUnit::Microsecond, _) => Some(t.timestamp_micros()),
-        _ => t.timestamp_nanos_opt(),
-    };
-    n.ok_or_else(|| format!("timestamp out of range: {} is outside the years to_timestamp holds here (1677 to 2262)", t.naive_utc()))
+/// What a template read, as `want` counts it: a DATE's days (`to_date`), a TIMESTAMPTZ's microseconds (`to_timestamp`).
+fn stamp(t: chrono::NaiveDateTime, want: &DataType) -> i64 {
+    match (t.and_utc(), want) {
+        (t, DataType::Date32) => t.timestamp().div_euclid(86_400),
+        (t, _) => t.timestamp_micros(),
+    }
 }
 
 /// `pondra_options(opts, 'name')` and `pondra_options(opts, 'value')`: the two columns of `pg_options_to_table(opts)` (a `text[]`

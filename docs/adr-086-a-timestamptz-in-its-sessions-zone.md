@@ -22,7 +22,8 @@ missing exactly where a `TIMESTAMPTZ` meets what has none: a text, a `TIMESTAMP`
    session's zone; a day or a month is added on the wall clock. Each expression keeps its type. `zones::Paired` goes before
    coercion for the two pairs coercion would match in UTC: a `DATE` beside a `TIMESTAMPTZ`, and a difference. The arguments of
    a `FROM`'s function are worked out before any rule runs, so a zoned session reads them by the same two as it plans the
-   `FROM` (`zones::Arguments`).
+   `FROM` (`zones::Arguments`). What makes JSON writes each instant in a value, at any depth, on the session's clock with its
+   offset (`zones::on_clock`): `"2024-01-01T05:30:00+05:30"`, as Postgres does. It said `+00:00` in every session until 2026-12-27.
 2. **A statement's rows carry the zone.** They are cast to the columns' types outside any plan, so their fields are marked
    (`zones::given`) and `fit::strict_from` reads them by the same functions. A batch with no mark is in UTC: an append's, a
    log's.
@@ -37,9 +38,12 @@ missing exactly where a `TIMESTAMPTZ` meets what has none: a text, a `TIMESTAMP`
    session in UTC keeps its text as it is, so its reader's zone reads a time in it that names none; `…Z` says it there. A
    function's, a task's and a verified question's text is a program, read in the zone of whoever runs it, as Postgres reads
    a function's body. A rollup answers no query of a zoned session that reads a clock.
-5. **`to_timestamp` and its kind answer a `TIMESTAMPTZ` in a zoned session**, as Postgres's does. A `TIMESTAMP` on UTC's
-   clock would be another instant as soon as it met a `TIMESTAMPTZ` there. In a session in UTC they answer a `TIMESTAMP`,
-   as they did.
+5. **`to_timestamp` answers a `TIMESTAMPTZ` in every session**, as Postgres's and DuckDB's does, and its kind
+   (`to_timestamp_millis`, `from_unixtime`: DataFusion's own names) in a zoned one. A `TIMESTAMP` on UTC's clock would be
+   another instant as soon as it met a `TIMESTAMPTZ` there. In a session in UTC the kind answer a `TIMESTAMP`, as they did.
+   (Until 2026-12-27 `to_timestamp` did too, for DataFusion's own tests: `to_timestamp(n) AT TIME ZONE 'America/New_York'`,
+   Postgres's way to a local time, then went the other way round, ten hours off, without a word. Its unit was DataFusion's
+   too, a nanosecond, so the year 3000 was refused; it is Postgres's now, a microsecond.)
 6. **A session in UTC pays nothing:** neither rule looks at its plans, and its rows carry no mark.
 7. **A file's type is the file's, whoever reads it.** Arrow's CSV reader typed `2024-03-01T00:00:00Z` a `TIMESTAMP` and moved
    it to UTC's clock, which a session elsewhere then read as its own. A column whose sampled texts name their zone is a
@@ -62,7 +66,9 @@ missing exactly where a `TIMESTAMPTZ` meets what has none: a text, a `TIMESTAMP`
 
 ## Consequences
 
-- `CREATE TABLE … AS SELECT to_timestamp(n)` makes a `TIMESTAMPTZ` column in a zoned session and a `TIMESTAMP` in UTC.
+- `CREATE TABLE … AS SELECT to_timestamp(n)` makes a `TIMESTAMPTZ` column in every session. What reads a text as a clock
+  with no zone says so (`dialect_fns::clock_of`: DuckDB's `strptime` by a column of formats, MySQL's `str_to_date`,
+  BigQuery's `parse_datetime`, the frames' `to_datetime`).
 - A client's text of a `TIMESTAMPTZ` is still written with `+00`: the same instant, which every driver reads. `to_char`'s
   `OF`, `TZH`, `TZM` and `TZ` are the session's, as the clock beside them is.
 - Invariants 140 and 507. `tests/forms/zones.slt` holds the answers, each asked of Postgres 16.15.
