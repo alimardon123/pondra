@@ -2539,7 +2539,16 @@ impl Encoding {
         let sketches = meta.is_none_or(|m| m.key.is_empty()).then(|| crate::sketch::Sketches::new(&first.schema()));
         let schema = first.schema();
         let format = meta.map_or(Ok(crate::file_formats::default()), |m| crate::file_formats::table(&m.file_format))?;
-        Ok(Encoding { w: format.writer(ids.clone(), keys, indexed)?, format, ids, rows: 0, sys: schema.index_of(crate::text::ROW_ID).is_ok(), noted: Noted { seen, sketches, hot }, sending: None, apart: false })
+        let sys = schema.index_of(crate::text::ROW_ID).is_ok();
+        // (its rows' ids go by their places, which a format that can't give them has written: `stored`)
+        let ids = match sys || format.numbers() {
+            true => ids,
+            false => {
+                let place = crate::scan::field(crate::file_formats::PLACE, datafusion::arrow::datatypes::DataType::Int64);
+                Arc::new(datafusion::arrow::datatypes::Schema::new_with_metadata(ids.fields().iter().cloned().chain([place]).collect::<Vec<_>>(), ids.metadata().clone()))
+            }
+        };
+        Ok(Encoding { w: format.writer(ids.clone(), keys, indexed)?, format, ids, rows: 0, sys, noted: Noted { seen, sketches, hot }, sending: None, apart: false })
     }
 
     /// `rows` written in order, on the memory of the node's own work (`own_work`). With `apart` (fewer streams still run
@@ -2554,7 +2563,8 @@ impl Encoding {
     fn add(&mut self, rows: &[RecordBatch], size: usize, apart: bool) -> Result<()> {
         match apart.then(|| crate::spawns::helpers(crate::env::cores() - 1)).filter(|h| h.count > 0) {
             Some(h) => {
-                let stored = rows.iter().map(|b| Ok(storable(b)?.with_schema(self.ids.clone())?)).collect::<Result<Vec<_>>>()?;
+                let mut at = self.rows;
+                let stored = rows.iter().map(|b| stored(b, &self.ids, std::mem::replace(&mut at, at + b.num_rows()))).collect::<Result<Vec<_>>>()?;
                 let (noted, w) = (&mut self.noted, &mut self.w);
                 // (one helper notes the rows, this thread and the others encode their columns: both are over before an error is returned)
                 let (noting, written) = std::thread::scope(|s| {
@@ -2565,9 +2575,11 @@ impl Encoding {
                 noting.and(written)?;
             }
             None => {
+                let mut at = self.rows;
                 for b in rows {
                     self.noted.add(b)?;
-                    self.w.write(&storable(b)?.with_schema(self.ids.clone())?)?;
+                    self.w.write(&stored(b, &self.ids, at)?)?;
+                    at += b.num_rows();
                 }
             }
         }
@@ -2636,6 +2648,17 @@ impl Encoding {
         }
         Ok(DataFile { path, bytes, ..file })
     }
+}
+
+/// `b` as its file holds it: its columns as stored, under `ids`, and its rows' places in the file from `at` on where `ids` has a column more
+/// (`file_formats::PLACE`).
+fn stored(b: &RecordBatch, ids: &datafusion::arrow::datatypes::SchemaRef, at: usize) -> Result<RecordBatch> {
+    let b = storable(b)?;
+    if ids.fields().len() == b.num_columns() {
+        return Ok(b.with_schema(ids.clone())?);
+    }
+    let places = datafusion::arrow::array::Int64Array::from_iter_values(at as i64..(at + b.num_rows()) as i64);
+    Ok(RecordBatch::try_new(ids.clone(), b.columns().iter().cloned().chain([Arc::new(places) as _]).collect())?)
 }
 
 /// The columns as Iceberg knows them (`iceberg.rs`), each with its field id: a column's place

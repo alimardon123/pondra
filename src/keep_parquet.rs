@@ -10,14 +10,12 @@
 
 use crate::adopt::same;
 use crate::file_formats::parquet;
-use crate::text::{CREATED, NAMES, ROW_ID, UPDATED};
 use anyhow::{ensure, Context, Result};
 use bytes::{Buf, Bytes};
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::parquet::arrow::parquet_to_arrow_schema;
-use datafusion::parquet::basic::{ColumnOrder, Compression, Encoding, EncodingMask, LogicalType, Repetition, SortOrder, TimeUnit, Type as Physical};
+use datafusion::parquet::basic::{ColumnOrder, Compression, Encoding, EncodingMask, Repetition, SortOrder, Type as Physical};
 use datafusion::parquet::data_type::{DataType as Number, Int32Type, Int64Type};
-use datafusion::parquet::schema::types::ColumnPath;
 use datafusion::parquet::column::page::{CompressedPage, Page, PageReader, PageWriter};
 use datafusion::parquet::column::writer::ColumnCloseResult;
 use datafusion::parquet::errors::ParquetError;

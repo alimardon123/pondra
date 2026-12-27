@@ -80,7 +80,8 @@ pub trait TableFileFormat: Sync + std::fmt::Debug {
     /// None: its files aren't kept there (`hot.rs`).
     fn columns(&self) -> Option<&dyn Columns> { None }
     /// Whether a scan of its files gives each row's place in its file (`place`: what a lake's own row ids are read by,
-    /// `lake_scan.rs`). false: such a scan of its files is refused, naming it.
+    /// `lake_scan.rs`). false: such a scan of its files is refused, naming it, but for a bulk write's of the lake, which hold
+    /// each row's place as a column (`PLACE`).
     fn numbers(&self) -> bool { false }
     /// Whether a part of one of its files is read by a range of its bytes (`PartitionedFile::range`: Parquet's reader takes
     /// the row groups whose middle falls in it), so one big file is shared out among members by ranges
@@ -376,6 +377,10 @@ pub fn recorded(format: &dyn TableFileFormat) -> String {
         false => format.name().to_string(),
     }
 }
+
+/// The column of each row's place in its file: a scan's (`place`), or the file's own, last, in a bulk write's file of a format that
+/// doesn't `numbers` its rows (`tier::Encoding`).
+pub const PLACE: &str = "__row";
 
 /// The column of each row's place in its file, under `name`: a scan's virtual column, last (`Files::row`), which an entry
 /// that `numbers` its rows fills. It is marked as Parquet's row number, the one mark DataFusion's readers know.

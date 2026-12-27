@@ -755,7 +755,7 @@ impl App {
         Ok(entry.map(Arc::new))
     }
 
-    /// Where this node gets commit numbers (`log::To::reserve`): its own sequencer, or the leader's.
+    /// Where this node sends what it commits, and gets its blocks of row ids: its own sequencer, or the leader's.
     pub fn to(&self) -> crate::log::To {
         match &self.seq {
             Some(seq) => crate::log::To::Local(seq.clone()),

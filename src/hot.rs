@@ -1182,7 +1182,7 @@ impl TableProvider for HotFiles {
             }
         };
         let mut held: Vec<Held> = self.log.iter().map(|p| p.read(&schema)).collect::<Result<_>>().map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
-        let (mut cold, sys) = (vec![], crate::row_stamps::asked(self.schema.fields()));
+        let (mut cold, sys) = (vec![], crate::row_stamps::asked(schema.fields())); // (what it reads: a filter's columns are among them)
         let hot = of(&self.lake); // (once a scan, not once a file)
         let seen = state.config().get_extension::<Seen>();
         let waited = seen.as_ref().is_some_and(|s| s.waited);
@@ -1240,6 +1240,11 @@ impl TableProvider for HotFiles {
                 ctx.state_ref().write().config_mut().set_extension(c.clone()); // (its share of them, where the session says none)
             }
             let df = crate::query::files_once(&self.lake, &ctx, &special, &self.meta, &self.schema).await.map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
+            // (its filters again over these rows, though they are filtered above: the files' reader passes over what no row of can pass)
+            let df = match filters.iter().cloned().reduce(Expr::and) {
+                Some(filter) => df.filter(filter)?,
+                None => df,
+            };
             let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
             plans.push(gated(df.select_columns(&names)?.create_physical_plan().await?, &holder)?);
         }

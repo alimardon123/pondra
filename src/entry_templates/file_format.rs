@@ -41,6 +41,6 @@ impl TableFileFormat for TemplateFormat {
     fn applies(&self, filter: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool { PARQUET.applies(filter, schema) }
     fn blocks(&self) -> Option<&dyn Blocks> { PARQUET.blocks() }
     fn columns(&self) -> Option<&dyn Columns> { PARQUET.columns() }
-    fn numbers(&self) -> bool { PARQUET.numbers() }
+    fn numbers(&self) -> bool { false } // (Parquet's reader does: here to show what a format does without)
     fn ranges(&self) -> bool { PARQUET.ranges() }
 }

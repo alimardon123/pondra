@@ -3641,7 +3641,9 @@ impl Streamed {
         }
         let job = v.fill.as_ref().map_or_else(|| name.clone(), |f| format!("fill-{}", f.id));
         let filled = Filled { rows: files.iter().map(|f| f.rows).sum(), files: files.len(), bytes: files.iter().map(|f| f.bytes).sum() };
-        let commit = crate::adopt::FileCommit { table: name, job, added: files, ours: true, producer: Some(producer), began: Some(began), ..Default::default() };
+        // (a row view's files hold their source rows' ids, which its later changes name: they are kept)
+        let ours = files.iter().all(|f| !f.sys);
+        let commit = crate::adopt::FileCommit { table: name, job, added: files, ours, producer: Some(producer), began: Some(began), ..Default::default() };
         crate::adopt::file(lake, seq, &[commit]).await?;
         Ok(Some(filled))
     }

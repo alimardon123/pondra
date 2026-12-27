@@ -21056,6 +21056,71 @@ mod tests {
         .await
     }
 
+    /// A view filled from rows that are there keeps their ids, as each later write gives it its rows' (a filling's files are not a
+    /// bulk write's, whose ids the commit gives): a row changed or deleted at the source is the view's row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_filled_views_rows_are_found_by_their_sources_ids() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let (app, node) = (&app, &node);
+            run_sql(app, node, "CREATE TABLE t AS SELECT CAST(i AS BIGINT) AS a, CAST(i AS BIGINT) AS b FROM generate_series(1, 9000) AS s(i)").await.unwrap();
+            run_sql(app, node, "CREATE MATERIALIZED VIEW v AS SELECT a, b * 2 AS twice FROM t WHERE b > 0").await.unwrap();
+            assert_eq!(run_sql(app, node, "SELECT count(*) FROM v").await.unwrap(), "9000");
+            run_sql(app, node, "UPDATE t SET b = 1000000 WHERE a = 5").await.unwrap();
+            run_sql(app, node, "DELETE FROM t WHERE a = 7").await.unwrap();
+            for _ in 0..2 {
+                assert_eq!(run_sql(app, node, "SELECT count(*) FROM v").await.unwrap(), "8999");
+                assert_eq!(run_sql(app, node, "SELECT string_agg(a || ':' || twice, ',' ORDER BY a) FROM v WHERE a BETWEEN 4 AND 8").await.unwrap(), "4:8,5:2000000,6:12,8:16");
+                run_sql(app, node, "REFRESH MATERIALIZED VIEW v").await.unwrap(); // (filled again: no other rows)
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A bulk write's files in a format that can't say a row's place hold it (`file_formats::PLACE`, as the template's do here): its
+    /// rows have their ids and commit, and are changed, deleted and merged by them, beside Parquet files too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bulk_writes_rows_have_ids_in_a_format_that_doesnt_number_them() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let (app, node) = (&app, &node);
+            run_sql(app, node, "CREATE TABLE t (a BIGINT, b VARCHAR) WITH (file_format = 'template')").await.unwrap();
+            // (written to files whatever their number: five of a thousand rows in the template's format, then five in Parquet)
+            let fill = |n: i64| async move {
+                let rows = format!("SELECT CAST(i AS BIGINT) AS a, 'b' || i AS b FROM generate_series({}, {}) AS s(i)", n * 1000 + 1, n * 1000 + 1000);
+                let f = crate::write::write_files(&app.lake, &app.lake.session(), "t", &rows, &format!("bulk-{n}")).await.unwrap().expect("files to record");
+                app.record_files(f).await.unwrap();
+            };
+            for n in 0..5 {
+                fill(n).await;
+            }
+            let seen = app.lake.visible();
+            run_sql(app, node, "ALTER TABLE t SET (file_format = 'parquet')").await.unwrap();
+            for n in 5..10 {
+                fill(n).await;
+            }
+            let meta: TableMeta = app.lake.cat.get(&table_key("t")).await.unwrap().unwrap();
+            let formats: std::collections::BTreeSet<&str> = meta.files.iter().map(|f| f.format.as_str()).collect();
+            assert_eq!(formats, ["", "template"].into(), "files of both formats");
+            assert_eq!(run_sql(app, node, "SELECT count(*) || ' ' || count(DISTINCT _row_id) || ' ' || sum(a) || ' ' || count(b) FROM t").await.unwrap(), "10000 10000 50005000 10000");
+            assert_eq!(run_sql(app, node, &format!("SELECT count(*) || ' ' || min(a) FROM t WHERE _version > {seen}")).await.unwrap(), "5000 5001", "by their commits");
+            run_sql(app, node, "UPDATE t SET b = 'x' WHERE a IN (5, 1005, 6005)").await.unwrap();
+            run_sql(app, node, "DELETE FROM t WHERE a IN (7, 1007, 6007)").await.unwrap();
+            let changed = "SELECT count(*) || ' ' || count(DISTINCT _row_id) || ' ' || count(*) FILTER (WHERE b = 'x') || ' ' || sum(a) FROM t";
+            let answer = (10_000 * 10_001 / 2 - 7 - 1007 - 6007).to_string();
+            assert_eq!(run_sql(app, node, changed).await.unwrap(), format!("9997 9997 3 {answer}"));
+            assert!(crate::tier::maintain(&app.lake, "t", &["me".to_string()], "me", true, Some(&app.lock)).await.unwrap(), "ten small files are merged");
+            let merged: TableMeta = app.lake.cat.get(&table_key("t")).await.unwrap().unwrap();
+            assert!(merged.files.len() < meta.files.len() && merged.files.iter().all(|f| f.format.is_empty()), "{:?}", merged.files.iter().map(|f| f.rows).collect::<Vec<_>>());
+            assert_eq!(run_sql(app, node, changed).await.unwrap(), format!("9997 9997 3 {answer}"), "merged");
+            marks.abort();
+        }
+        .await
+    }
+
     /// A table made with checks that keep or leave out a row (a definition that has them, as a project file's or another
     /// door's spec): the lake moves to the format that knows them, the tables their findings go to are made with it, each check
     /// gets its own id; its writes meet them; `pondra.checks` and SHOW CREATE TABLE show them; RENAME COLUMN rewrites them,

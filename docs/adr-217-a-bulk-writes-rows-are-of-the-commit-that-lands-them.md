@@ -30,8 +30,10 @@ The reservation is also a commit of its own, a round trip to the bucket, and fou
 
 Files written before keep the numbers they have.
 
-A row's id then goes by its place in its file, which a file format may not give (`TableFileFormat::numbers`). Parquet's files do. Vortex's, in the
-builds that have it, don't: `_row_id`, and so an UPDATE or a DELETE, is refused on a bulk write's rows there until a merge writes them again.
+A row's id then goes by its place in its file, which a file format may not give (`TableFileFormat::numbers`): Parquet's reader does, Vortex's
+doesn't. A bulk write's file in such a format holds each row's place as a column of its own (`file_formats::PLACE`).
+
+A row view's files keep the ids they have: its filling writes its source rows' own, by which each later change of the source finds its row.
 
 ## What it gives
 

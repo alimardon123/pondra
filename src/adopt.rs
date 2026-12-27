@@ -351,7 +351,7 @@ pub struct FileCommit {
     pub table: String,
     pub job: String,
     pub added: Vec<DataFile>,
-    /// Whether this lake's own writer made `added` (`write::write_files`), all of whose rows are new (`with_ids`).
+    /// Whether `added` are a bulk write's of this lake (`write::write_files`), whose rows are all new: any ids they hold are let go (`with_ids`).
     pub ours: bool,
     pub removed: Vec<String>,
     pub deleted: Vec<(String, crate::scan::Delete, u64)>,

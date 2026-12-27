@@ -13,8 +13,16 @@ use std::sync::Arc;
 /// file (Parquet's row number, right under skipped row groups and pages), `_version` and the times
 /// its commit's. A file `cuts` names is read by its byte ranges there (`scan::cut`).
 pub async fn adopted(lake: &crate::store::Lake, ctx: &datafusion::prelude::SessionContext, files: &[&crate::store::DataFile], meta: &crate::store::TableMeta, schema: &SchemaRef, cuts: Option<&Cuts>) -> Result<datafusion::prelude::DataFrame> {
-    adopted_in(lake, ctx, files, meta, schema, Pick::All, cuts).await
+    // (files that hold their rows' places beside files that are asked for them, in a table whose format was altered: read apart)
+    let (held, asked): (Vec<_>, Vec<_>) = files.iter().copied().partition(|f| holds_places(f));
+    match held.is_empty() || asked.is_empty() {
+        true => adopted_in(lake, ctx, files, meta, schema, Pick::All, cuts).await,
+        false => Ok(adopted_in(lake, ctx, &held, meta, schema, Pick::All, cuts).await?.union(adopted_in(lake, ctx, &asked, meta, schema, Pick::All, cuts).await?)?),
+    }
 }
+
+/// Whether `f` holds its rows' places as a column (`file_formats::PLACE`): a bulk write's, in a format that doesn't number its rows.
+fn holds_places(f: &crate::store::DataFile) -> bool { f.lineage.is_some_and(|l| l.ours) && crate::file_formats::of(f).is_ok_and(|format| !format.numbers()) }
 
 /// The byte ranges a spread query's member reads of some files, by path (`scan::Ranges`).
 type Cuts = std::collections::HashMap<String, Vec<(u64, u64)>>;
@@ -55,7 +63,9 @@ async fn adopted_in(lake: &crate::store::Lake, ctx: &datafusion::prelude::Sessio
     for c in own {
         mapping.insert(c.name.clone(), c.id as i64); // (…others' the name SQL knows, which wins)
     }
-    let file_schema = Arc::new(Schema::new(schema.fields().iter().filter(|f| ids.contains_key(f.name())).cloned().collect::<Vec<_>>())); // (the ids go to `ById`)
+    let held = holds_places(first).then(|| field(crate::file_formats::PLACE, DataType::Int64));
+    let row = held.is_none().then(|| crate::file_formats::place(crate::file_formats::PLACE));
+    let file_schema = Arc::new(Schema::new(schema.fields().iter().filter(|f| ids.contains_key(f.name())).cloned().chain(held).collect::<Vec<_>>())); // (the ids go to `ById`)
     let time = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
     let partition = vec![field("__first", DataType::Int64), field("__version", DataType::Int64), field("__at", time.clone())];
     let mut out = vec![];
@@ -67,8 +77,7 @@ async fn adopted_in(lake: &crate::store::Lake, ctx: &datafusion::prelude::Sessio
         out.push(File { key: key_of(&lake.full(&f.path), &url)?, size: f.bytes, rows: f.rows, partition: values, deleted, range, only, bytes: None, stats, modified: None, format: crate::file_formats::of(f)?, groups: f.split_offsets.clone(), words: f.words.clone() });
     }
     let adapter = Some(Arc::new(ById { ids, mapping: crate::scan::Mapping { columns: mapping, ..Default::default() }, nested: Default::default() }) as _);
-    let row = crate::file_formats::place("__row");
-    let out = Files { store, file_schema, partition, files: out, adapter, row: Some(row) };
+    let out = Files { store, file_schema, partition, files: out, adapter, row };
     let out = match cuts {
         Some(cuts) => crate::scan::cut(out, files, cuts),
         None => out,
@@ -90,7 +99,7 @@ pub async fn placed(lake: &crate::store::Lake, ctx: &datafusion::prelude::Sessio
     let deleted = lake_gone(lake, ctx, &[f]).await?.pop().flatten();
     let stats = Arc::new(statistics(f, f.rows, true, deleted.as_ref().map_or(0, |d| d.len()), true, schema));
     let file = File { key: key_of(&lake.full(&f.path), &url)?, size: f.bytes, rows: f.rows, partition: vec![], deleted, range: None, only: None, bytes: None, stats, modified: None, format: crate::file_formats::of(f)?, groups: f.split_offsets.clone(), words: f.words.clone() };
-    let row = crate::file_formats::place("__row"); // (its places: a format that doesn't number its rows is refused, naming it)
+    let row = crate::file_formats::place(crate::file_formats::PLACE); // (its places: a format that doesn't number its rows is refused, naming it)
     Ok(ctx.read_table(Arc::new(Files { store, file_schema: schema.clone(), partition: vec![], files: vec![file], adapter: None, row: Some(row) }))?)
 }
 
