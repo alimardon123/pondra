@@ -832,7 +832,8 @@ fn given_wrong(t: &str) -> bool {
 /// Whether `said` says what a function `takes` (`round_even takes a number, not boolean`), and not what a table, a sequence, a step of the engine's or a
 /// statement does (`CREATE OR ALTER TABLE takes the table's columns`: a function's name is in small letters).
 pub(crate) fn takes(said: &str) -> bool {
-    let by = said.split_once(" takes ").and_then(|(before, _)| before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next());
+    let before = said.split_once(" takes ").map(|(before, _)| before.strip_suffix(')').and_then(|call| call.split_once('(')).map_or(before, |(name, _)| name)); // (`to_csv(struct) takes`)
+    let by = before.and_then(|b| b.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next());
     by.is_some_and(|by| !["", "it", "It", "sequence", "pondra"].contains(&by) && !by.bytes().any(|b| b.is_ascii_uppercase()))
 }
 
