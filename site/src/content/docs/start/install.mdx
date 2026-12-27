@@ -92,9 +92,10 @@ pandas, Polars and Arrow results need [pyarrow](https://arrow.apache.org/docs/py
 pip install "pondra[arrow]"      # the same as: pip install pondra pyarrow
 ```
 
-Without pyarrow the client still runs SQL and returns rows as Python dicts. `.rows()`, `.item()` and `.show()`
-work, and dates and times come as text. `.collect()`, `.to_arrow()`, `.to_pandas()` and `.to_polars()` raise an
-`ImportError` that says so. The [Python reference](/pondra/reference/python/) lists every method.
+Without pyarrow the client still runs SQL and returns rows as Python dicts. `.rows()`, `.item()` and `.show()` work,
+with the same values as with it: a `date`, a `Decimal`, a list, a dict for a struct or a map. `.collect()`,
+`.to_arrow()`, `.to_pandas()` and `.to_polars()` raise an `ImportError` that says so. The [Python
+reference](/pondra/reference/python/) lists every method.
 
 Python functions and procedures run on pyarrow too, so a node that runs them needs it. A node started with
 `--python auto` looks for a Python that has both the `pondra` package and pyarrow. `--python <python>` names
