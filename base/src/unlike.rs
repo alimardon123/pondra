@@ -18,7 +18,7 @@ pub fn told(said: String) -> String {
     let said = written(if said.contains("Schema error: ") { said.replace("Schema error: ", "") } else { said }); // (a label that says nothing)
     match function(&said).or_else(|| operator(&said)).or_else(|| matched(&said)).or_else(|| value(&said)).or_else(|| other(&said)) {
         Some(told) => told,
-        None => said,
+        None => given(said),
     }
 }
 
@@ -332,6 +332,10 @@ fn other(said: &str) -> Option<String> {
         all.split(", ").for_each(|f| if !each.contains(&f) { each.push(f) });
         return Some(format!("{before}Valid fields are {}.{rest}", each.join(", "))).filter(|_| each.len() < all.split(", ").count());
     }
+    // (a pattern that is no regular expression, drawn with its fault pointed at: the last line says what it is)
+    if let Some((before, after)) = said.split_once("Invalid regex caused by ") {
+        return Some(format!("{before}invalid regular expression: {}", after.rsplit_once("error: ")?.1.trim_end()));
+    }
     if let Some((before, _)) = around(said, "Substring without for/from is not valid ") {
         return Some(format!("{before}function substring takes where to begin too: substring(name, 2), or substring(name, 2, 5) for five characters"));
     }
@@ -452,6 +456,9 @@ mod tests {
             ("Argument Int64(0) to grouping function is not in grouping columns a, b", "arguments to GROUPING must be grouping expressions of the associated query level", "42803"),
             ("Cannot access field at argument 1: type Int64 is not Struct, Map, or Null", "column notation applied to type bigint, which is not a composite type", "42809"),
             ("Cannot create filter with non-boolean predicate 'Utf8(\"it's\")' returning Utf8", "argument of WHERE, HAVING or FILTER must be type boolean, not type text", "42804"),
+            ("op ANY/ALL (array) requires array on right side, not Int64", "op ANY/ALL (array) requires array on right side, not bigint", "42809"),
+            ("array_filter lambda must return boolean, got Int64", "array_filter lambda must return boolean, got bigint", "42804"),
+            ("Invalid regex caused by External error: regex parse error:\n    (\n    ^\nerror: unclosed group", "invalid regular expression: unclosed group", "2201B"),
             ("Join condition must be boolean type, but got Int64", "argument of JOIN/ON must be type boolean, not type bigint", "42804"),
             // (a value that its type doesn't hold)
             ("Cast error: Cannot cast string 'it's' to value of Int32 type", "invalid input syntax for type integer: \"it's\"", "22P02"),

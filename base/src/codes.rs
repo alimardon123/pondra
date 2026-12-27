@@ -764,6 +764,8 @@ fn by_words(text: &str) -> &'static str {
         _ if has("offset must be >=") => "2201X", // invalid_row_count_in_result_offset_clause
         _ if has("negative count not allowed") => "22011", // substring_error
         _ if has("invalid escape character in similar to") => "22025", // invalid_escape_sequence (`SIMILAR TO … ESCAPE` with more than one character)
+        _ if has("op any/all (array) requires array on right side") => "42809", // wrong_object_type (Postgres's own words and code)
+        _ if has(" lambda must return boolean, got ") => "42804", // datatype_mismatch (`list_filter(l, x -> x + 1)`)
         _ if has("invalid regex") || has("invalid regular expression") || has("did not compile") => "2201B", // invalid_regular_expression (a pattern the regex engine can't read: `~`, SIMILAR TO, regexp_*)
         _ if has("overflow") || has("out of range") || has("is out of bounds for sequence") => "22003", // numeric_value_out_of_range
         _ if has("can't cast value") || has("too large to store in a decimal") || has("too small to store in a decimal") || int_overflow_text(&t) => "22003", // (Arrow's words for a number that doesn't fit: a value cast to a narrower integer, a decimal's precision, digits that overflow an integer)

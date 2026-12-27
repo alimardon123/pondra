@@ -167,3 +167,13 @@ query IIIT
 SELECT round_even(9007199254740993, 0), round_even(25, -1), cast_to_type(1.5::DOUBLE, 5), cast_to_type(TIMESTAMP '2024-01-02 03:04:05.120', 'x')
 ----
 9007199254740993 20 2 2024-01-02 03:04:05.12
+
+# (a pattern that can't be read, an ANY of no list, a condition that is none)
+statement error 2201B invalid regular expression: unclosed group
+SELECT 'x' ~ '('
+
+statement error 42809 op ANY/ALL (array) requires array on right side, not bigint
+SELECT 1 = ANY(5)
+
+statement error 42804 lambda must return boolean, got bigint
+SELECT list_filter([1], x -> x + 1)

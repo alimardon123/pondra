@@ -42,7 +42,7 @@ impl ScalarUDFImpl for Of {
             DataType::Null => x.clone(),
             t => match items(t) {
                 Some(f) => f.data_type().clone(),
-                None => return Err(refused(&format!("op ANY/ALL (array) requires array on right side, not {t}"))),
+                None => return Err(datafusion::common::DataFusionError::External(coded("42809", format!("op ANY/ALL (array) requires array on right side, not {t}")).into())),
             },
         };
         let of = |t: &DataType| vec![t.clone(), DataType::new_list(t.clone(), true), DataType::Utf8];
