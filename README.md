@@ -14,7 +14,7 @@ its last commit under `[patch.crates-io]`.
   time that names its zone; a JSON number that is not whole where whole numbers or moments are read is refused, and not cut; a time of digits alone is a time, as in Postgres, and no count; `WITH RECURSIVE … UNION` over three
   or more columns keeps each new row, where it lost some whose NULLs stood in other columns; `GROUP BY k, k` groups by one key, where a query around it
   was refused; two STRUCTs of other fields are one with the fields of both; partitions merged by one order are in no other, where a sort asked for
-  above them was left out; a date moves by any number of days, where 292 years were the most, and a date and a time of day are a moment of
+  above them was left out; a date moves by any number of days, where 292 years were the most (its casts are named `days`; a cast's name alone says nothing of its value), and a date and a time of day are a moment of
   microseconds, not of nanoseconds, which end in 2262; the numbers of an EXCEPT or INTERSECT are of the type that a UNION's are; a NULL beside
   the pattern `.*` is NULL, and not false; a window's bound may be a text cast to an INTERVAL,
   and one below nothing is refused; an aggregate in a GROUP BY is refused as one; a UNION's STRUCT has the fields of every branch while it is planned;

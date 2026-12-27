@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -490,9 +491,9 @@ pub fn cast_with_target_field(
     // Check if this is a "default" target field (type-only cast with no explicit
     // metadata or nullability constraints). This is the field created by
     // `into_nullable_field_ref()` when only a DataType is known.
-    let is_type_only = target_field.name().is_empty()
-        && target_field.is_nullable()
-        && target_field.metadata().is_empty();
+    // (its name says nothing of the value: the cast keeps its source's, and with it whether
+    // it may be NULL, as the logical cast does)
+    let is_type_only = target_field.is_nullable() && target_field.metadata().is_empty();
 
     // For same-type casts, we can skip creating a CastExpr only if:
     // 1. The target is type-only (no explicit metadata)
