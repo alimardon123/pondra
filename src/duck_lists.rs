@@ -8,17 +8,18 @@
 //! (`arrays_overlap` and `array_intersect` stay DataFusion's). Their positions and lengths are INTEGER and BIGINT,
 //! `array_extract` of a text is its n-th character, `contains` and `repeat` take lists (and `repeat` bytes), and `to_hex`
 //! of a text or bytes is its bytes as uppercase hex. `generate_series` and `range` take a text or a NULL as the type
-//! Postgres gives it beside the others (`series_types`), and numerics (`numbers`).
+//! Postgres gives it beside the others (`series_types`), numerics (`numbers`), and dates and times by the calendar (`moments`).
 //!
 //! A session built from another (`SessionStateBuilder::new_from_existing`) registers each function again under all its
 //! names, in no set order, so a function under a name another took from it would take it back in some sessions: here
 //! `array_distinct` is made again without its alias `list_distinct`, and `character_length` is made under each of its
 //! names, so none is left to DataFusion's (`pg_bytea` makes `length` again, Postgres's). A test checks that every name
 //! is one function's; `alone` makes a function again under one of its names only.
-use datafusion::arrow::array::{make_array, new_null_array, Array, ArrayData, ArrayRef, AsArray, BinaryArray, BooleanArray, BooleanBufferBuilder, Decimal128Array, Int64Array, ListArray, MutableArrayData, StringArray, UInt32Array};
+use datafusion::arrow::array::timezone::Tz;
+use datafusion::arrow::array::{make_array, new_null_array, Array, ArrayData, ArrayRef, AsArray, BinaryArray, BooleanArray, BooleanBufferBuilder, Decimal128Array, Int64Array, ListArray, MutableArrayData, PrimitiveArray, StringArray, UInt32Array};
 use datafusion::arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::{cast, filter, interleave, is_not_null, take};
-use datafusion::arrow::datatypes::{i256, ArrowNativeType, DataType, Decimal128Type, Field, FieldRef, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit};
+use datafusion::arrow::datatypes::{i256, ArrowNativeType, ArrowPrimitiveType, DataType, Date32Type, Decimal128Type, Field, FieldRef, Int64Type, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimestampMicrosecondType, TimestampNanosecondType, TimeUnit};
 use datafusion::common::{exec_err, DFSchema, DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawBinaryExpr, RawFieldAccessExpr};
@@ -353,7 +354,7 @@ impl Lists {
             Kind::Repeated => types.first().is_some_and(|t| listed(t) || matches!(t, DataType::Binary)),
             Kind::Hex => types.first().is_some_and(|t| texted(t) || t.is_integer() || matches!(t, DataType::Binary)),
             Kind::Cat => types.iter().any(|t| t.is_null()) && types.iter().any(listed),
-            Kind::Series => types.iter().any(DataType::is_decimal),
+            Kind::Series => types.iter().any(DataType::is_decimal) || types.len() == 3 && matches!(types[0], DataType::Date32 | DataType::Timestamp(..)),
             Kind::NoNulls | Kind::Same | Kind::Written | Kind::Sized | Kind::Has | Kind::Slice | Kind::Made => false,
         }
     }
@@ -556,6 +557,75 @@ pub(crate) fn series_types(types: &[DataType]) -> Option<Vec<DataType>> {
     Some(vec![end(start), end(stop), DataType::Interval(IntervalUnit::MonthDayNano)])
 }
 
+/// The dates or the times, `of` that type, of a `generate_series` (or `range`, which ends before its stop) for each row, each a
+/// step after the one before by the calendar, as Postgres and DuckDB take them. DataFusion's `range` of dates ended a step before
+/// the stop, so one of months could lack its last (`range(DATE '2024-01-15', DATE '2024-05-01', INTERVAL 1 MONTH)` had no
+/// April), it left a step's hours out over dates, and a time past 2262 made the list NULL.
+fn moments(name: &str, args: &[ColumnarValue], n: usize, of: &DataType) -> Result<ArrayRef> {
+    let n = if args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_))) { 1 } else { n }; // (built once for them all)
+    let arrays = args.iter().map(|a| a.to_array(n)).collect::<Result<Vec<_>>>()?;
+    let day = 86_400_000_000i64;
+    match of {
+        DataType::Date32 => stepped::<Date32Type>(name, &arrays, of, |at, by| Date32Type::add_month_day_nano_opt(at, by)),
+        DataType::Timestamp(unit, zone) => {
+            let tz: Tz = zone.as_deref().unwrap_or("+00:00").parse()?;
+            // (a step of a set length, a day too where no zone's clock changes, is a sum)
+            let even = |by: IntervalMonthDayNano| (by.months == 0 && (by.days == 0 || zone.is_none())).then_some((i64::from(by.days) * day, by.nanoseconds));
+            match unit {
+                TimeUnit::Nanosecond => stepped::<TimestampNanosecondType>(name, &arrays, of, |at, by| match even(by) {
+                    Some((micros, nanos)) => at.checked_add(micros.checked_mul(1000)?)?.checked_add(nanos),
+                    None => TimestampNanosecondType::add_month_day_nano(at, by, tz),
+                }),
+                _ => stepped::<TimestampMicrosecondType>(name, &arrays, of, |at, by| match even(by) {
+                    Some((micros, nanos)) => at.checked_add(micros)?.checked_add(nanos / 1000),
+                    None => TimestampMicrosecondType::add_month_day_nano(at, by, tz),
+                }),
+            }
+        }
+        t => exec_err!("{name} takes dates or times, not {t}"),
+    }
+}
+
+/// `moments`, `next` the one a step after another (None: past what the type holds, so past every stop). A step that goes both
+/// ways is refused before (`steps`).
+fn stepped<T: ArrowPrimitiveType>(name: &str, a: &[ArrayRef], of: &DataType, next: impl Fn(T::Native, IntervalMonthDayNano) -> Option<T::Native>) -> Result<ArrayRef> {
+    // (a time is an instant whatever zone it is shown in)
+    let typed = |x: &ArrayRef| match (of, x.data_type()) {
+        (DataType::Timestamp(unit, _), DataType::Timestamp(_, zone)) => cast(x, &DataType::Timestamp(*unit, zone.clone())),
+        _ => cast(x, of),
+    };
+    let (start, stop, by) = (typed(&a[0])?, typed(&a[1])?, cast(&a[2], &DataType::Interval(IntervalUnit::MonthDayNano))?);
+    let (start, stop, by) = (start.as_primitive::<T>(), stop.as_primitive::<T>(), by.as_primitive::<IntervalMonthDayNanoType>());
+    let (mut values, mut offsets, mut valid) = (Vec::<T::Native>::new(), vec![0i32], Vec::with_capacity(start.len()));
+    for row in 0..start.len() {
+        let live = start.is_valid(row) && stop.is_valid(row) && by.is_valid(row);
+        if live {
+            let (mut at, stop, by) = (start.value(row), stop.value(row), by.value(row));
+            if *of == DataType::Date32 && by.nanoseconds != 0 {
+                return Err(refused("22023", format!("{name} of dates by a step of hours that a column gives: cast the first date to TIMESTAMP")));
+            }
+            let day = 86_400_000_000_000i128;
+            let far = i128::from(by.months) * 30 * day + i128::from(by.days) * day + i128::from(by.nanoseconds);
+            if far == 0 {
+                return Err(no_step());
+            }
+            let back = far < 0;
+            while at == stop && name != "range" || at != stop && (at < stop) != back {
+                values.push(at);
+                match next(at, by) {
+                    Some(then) if then == at => return Err(no_step()), // (less than its type can tell)
+                    Some(then) => at = then,
+                    None => break,
+                }
+            }
+        }
+        offsets.push(values.len() as i32);
+        valid.push(live);
+    }
+    let items = PrimitiveArray::<T>::from_iter_values(values).with_data_type(of.clone());
+    Ok(Arc::new(ListArray::try_new(Arc::new(Field::new_list_field(of.clone(), true)), OffsetBuffer::new(offsets.into()), Arc::new(items), Some(valid.into()))?))
+}
+
 /// The numbers of a numeric `generate_series` (or `range`, which ends before its stop) for each row, a list of them with the
 /// places of the start and the step, as Postgres's have (`1.1, 2.4, 3.7`): NULL where an argument is, refused for a step of 0,
 /// and for more than `MOST` bytes in all, before any is built.
@@ -659,16 +729,20 @@ fn widths(x: &ArrayRef) -> Result<Vec<u64>> {
 fn steps(a: &[ArrayRef]) -> Result<Vec<u64>> {
     let (start, stop) = match a { [stop] => (None, stop), [start, stop, ..] => (Some(start), stop), [] => return Ok(vec![]) };
     let hour = 3_600_000_000_000i128;
-    // (a day at its shortest and at its longest)
-    let (day, unit) = match stop.data_type() {
-        DataType::Date32 | DataType::Date64 => ((1, 1), DataType::Date32),
-        DataType::Timestamp(_, None) => ((24 * hour, 24 * hour), DataType::Timestamp(TimeUnit::Nanosecond, None)),
-        DataType::Timestamp(_, tz) => ((23 * hour, 25 * hour), DataType::Timestamp(TimeUnit::Nanosecond, tz.clone())),
-        _ => ((0, 0), DataType::Int64),
+    // (a day at its shortest and at its longest, in nanoseconds, as each time is counted)
+    let day = match stop.data_type() {
+        DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, None) => (24 * hour, 24 * hour),
+        DataType::Timestamp(..) => (23 * hour, 25 * hour),
+        _ => (0, 0),
     };
     let units = |x: &ArrayRef| -> Result<Vec<i128>> {
-        let x = cast(&cast(x, &unit)?, &DataType::Int64)?;
-        Ok(x.as_primitive::<Int64Type>().iter().map(|v| i128::from(v.unwrap_or(0))).collect())
+        let (x, unit) = match x.data_type() {
+            DataType::Date32 | DataType::Date64 => (cast(x, &DataType::Date32)?, 24 * hour),
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => (x.clone(), 1),
+            DataType::Timestamp(_, zone) => (cast(x, &DataType::Timestamp(TimeUnit::Microsecond, zone.clone()))?, 1000),
+            _ => (x.clone(), 1),
+        };
+        Ok(cast(&x, &DataType::Int64)?.as_primitive::<Int64Type>().iter().map(|v| i128::from(v.unwrap_or(0)) * unit).collect())
     };
     let (from, to) = (start.map_or_else(|| Ok(vec![0; stop.len()]), units)?, units(stop)?);
     let (step, signed) = match a.get(2) {
@@ -679,7 +753,7 @@ fn steps(a: &[ArrayRef]) -> Result<Vec<u64>> {
                 // (each part's least and most: a part that goes back is least at its longest)
                 let part = |n: i32, (short, long): (i128, i128)| if n < 0 { (i128::from(n) * long, i128::from(n) * short) } else { (i128::from(n) * short, i128::from(n) * long) };
                 let (months, days) = (part(v.months, (28 * day.0, 31 * day.1)), part(v.days, day));
-                let time = if day.0 > 1 { i128::from(v.nanoseconds) } else { 0 };
+                let time = i128::from(v.nanoseconds);
                 let (least, most) = (months.0 + days.0 + time, months.1 + days.1 + time);
                 match (least, most) {
                     (0, 0) => Ok(0),
@@ -745,7 +819,13 @@ impl ScalarUDFImpl for Lists {
     }
     fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
         if self.kind == Kind::Series {
-            return series_types(types).map_or_else(|| self.inner_types(types), Ok);
+            let met = series_types(types).map_or_else(|| self.inner_types(types), Ok)?;
+            // (DataFusion's takes every time as one of nanoseconds, which end in 2262)
+            let fine = types.iter().any(|t| matches!(t, DataType::Timestamp(TimeUnit::Nanosecond, _)));
+            return Ok(met.into_iter().map(|t| match t {
+                DataType::Timestamp(TimeUnit::Nanosecond, zone) if !fine => DataType::Timestamp(TimeUnit::Microsecond, zone),
+                t => t,
+            }).collect());
         }
         if !self.ours(types) {
             return self.inner_types(types);
@@ -818,7 +898,12 @@ impl ScalarUDFImpl for Lists {
         }
     }
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let types: Vec<DataType> = args.arg_fields.iter().map(|f| f.data_type().clone()).collect();
+        let mut types: Vec<DataType> = args.arg_fields.iter().map(|f| f.data_type().clone()).collect();
+        // (dates by a step of hours are times)
+        let hours = matches!(args.scalar_arguments.get(2), Some(Some(ScalarValue::IntervalMonthDayNano(Some(v)))) if v.nanoseconds != 0);
+        if self.kind == Kind::Series && hours && types[0] == DataType::Date32 {
+            types[0] = DataType::Timestamp(TimeUnit::Microsecond, None);
+        }
         match self.ours(&types) {
             true => Ok(Arc::new(Field::new(self.name(), self.return_type(&types)?, true))),
             false => self.inner.return_field_from_args(args),
@@ -874,6 +959,10 @@ impl ScalarUDFImpl for Lists {
                     Arc::new((0..l.len()).map(|i| l.is_valid(i).then(|| l.value_length(i) as i64)).collect::<Int64Array>())
                 }
                 Kind::Joined if self.ours(&types) => joined(&args.args, args.number_rows)?,
+                Kind::Series if self.ours(&types) && !types.iter().any(DataType::is_decimal) => {
+                    fits(&self.name, &args.args, args.number_rows)?;
+                    moments(&self.name, &args.args, args.number_rows, item(args.return_field.data_type()).expect("a list").data_type())?
+                }
                 Kind::Series if self.ours(&types) => numbers(&self.name, &args.args, args.number_rows)?,
                 Kind::Sized | Kind::Repeated | Kind::Series => {
                     fits(&self.name, &args.args, args.number_rows)?;
@@ -1346,6 +1435,18 @@ mod tests {
             ("range(1.1, 3.7, 1.3)", "[1.1, 2.4]"),
             ("range(1.1, 3.71, 1.3)", "[1.1, 2.4, 3.7]"),
             ("generate_series(1.5, NULL)", "NULL"),
+            // (dates and times by the calendar, DuckDB's: a month's last too, a step both forward and back in its parts, hours over
+            // dates, and past the years a time of nanoseconds holds)
+            ("range(DATE '2024-01-15', DATE '2024-05-01', INTERVAL '1 month')", "[2024-01-15, 2024-02-15, 2024-03-15, 2024-04-15]"),
+            ("range(DATE '2024-01-31', DATE '2024-05-01', INTERVAL '1 month')", "[2024-01-31, 2024-02-29, 2024-03-29, 2024-04-29]"),
+            ("range(DATE '2024-05-31', DATE '2024-01-01', INTERVAL '-1 month')", "[2024-05-31, 2024-04-30, 2024-03-30, 2024-02-29, 2024-01-29]"),
+            ("range(DATE '2024-01-01', DATE '2024-01-05', INTERVAL '2 days')", "[2024-01-01, 2024-01-03]"),
+            ("generate_series(DATE '2024-01-01', DATE '2024-01-05', INTERVAL '2 days')", "[2024-01-01, 2024-01-03, 2024-01-05]"),
+            ("generate_series(DATE '2024-01-01', DATE '2024-03-01', INTERVAL '1 month -1 day')", "[2024-01-01, 2024-01-31, 2024-02-28]"),
+            ("range(DATE '2024-01-05', DATE '2024-01-01', INTERVAL '1 day')", "[]"),
+            ("range(DATE '2024-01-01', DATE '2024-01-02', INTERVAL '12 hours')", "['2024-01-01 00:00:00', '2024-01-01 12:00:00']"),
+            ("range('2300-01-01'::TIMESTAMP(6), '2300-01-03'::TIMESTAMP(6), INTERVAL '1 day')", "['2300-01-01 00:00:00', '2300-01-02 00:00:00']"),
+            ("range('1500-01-31'::TIMESTAMP(6), '1500-03-01'::TIMESTAMP(6), INTERVAL '1 month')", "['1500-01-31 00:00:00', '1500-02-28 00:00:00']"),
         ] {
             assert_eq!(row(&format!("SELECT CAST({sql} AS VARCHAR)")).await.unwrap_or_else(|e| panic!("{sql}: {e}")), ok(&[wanted]), "{sql}");
         }
@@ -1353,6 +1454,7 @@ mod tests {
         assert_eq!(row("SELECT CAST(array_agg(CAST(generate_series(n, 3, 1.5) AS VARCHAR) ORDER BY n) AS VARCHAR) FROM (VALUES (0.0), (2.5), (3.5)) AS v(n)").await.unwrap(), ok(&["['[0.0, 1.5, 3.0]', '[2.5]', '[]']"]));
         for (sql, said) in [
             ("generate_series(1.5, 4, 0)", "step size cannot equal zero"),
+            ("range(DATE '2024-01-01', DATE '2023-02-01', INTERVAL '0 days')", "step size cannot equal zero"),
             ("generate_series(DATE '2024-01-01', DATE '2024-02-01', INTERVAL '1 month -30 days')", "forward or back"),
         ] {
             assert!(row(&format!("SELECT {sql}")).await.is_err_and(|e| e.contains(said)), "{sql}");

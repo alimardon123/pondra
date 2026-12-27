@@ -358,21 +358,28 @@ fn is_subquery(e: &Expr) -> bool { matches!(e, Expr::Subquery(_) | Expr::InSubqu
 fn any_part(e: &Expr, f: fn(&Expr) -> bool) -> bool { crate::walk::visit_expressions(e, |x| if f(x) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break() }
 
 /// An expression's text as DataFusion names it, near enough to compare: without its casts (`CAST(c AS
-/// DOUBLE) * 2` is named as `c * 2` is), its subqueries' own texts and the brackets around it, lower-cased, unquoted.
+/// DOUBLE) * 2` is named as `c * 2` is), its subqueries' own texts and its brackets (`(a + 1)::text` is named as `a + 1` is),
+/// lower-cased, unquoted.
 fn said(e: &Expr) -> String {
-    let mut at = e;
-    while let Expr::Nested(inner) | Expr::Cast { expr: inner, .. } = at {
-        at = inner;
-    }
-    let mut e = at.clone();
+    let mut e = e.clone();
     let _ = crate::walk::visit_expressions_mut(&mut e, |x| {
+        while let Expr::Nested(inner) | Expr::Cast { expr: inner, .. } = x {
+            *x = std::mem::replace(inner, Expr::Value(ast::Value::Null.into()));
+        }
         let not = |negated: &bool| if *negated { "not " } else { "" };
         *x = match x {
-            Expr::Cast { expr, .. } => (**expr).clone(),
             Expr::TypedString(t) => Expr::Value(t.value.clone()),
             Expr::Subquery(_) => Expr::Identifier(ast::Ident::new("(<subquery>)")),
             Expr::InSubquery { expr, negated, .. } => Expr::Identifier(ast::Ident::new(format!("{expr} {}in (<subquery>)", not(negated)))),
             Expr::Exists { negated, .. } => Expr::Identifier(ast::Ident::new(format!("{}exists (<subquery>)", not(negated)))),
+            // (`s['y']` is the field `s.y`)
+            Expr::CompoundFieldAccess { root, access_chain } => {
+                let field = |a: &ast::AccessExpr| match a {
+                    ast::AccessExpr::Subscript(ast::Subscript::Index { index }) => crate::untyped::quoted(index).map(|k| format!(".{k}")),
+                    _ => None,
+                };
+                Expr::Identifier(ast::Ident::new(access_chain.iter().fold(root.to_string(), |t, a| t + &field(a).unwrap_or_else(|| a.to_string()))))
+            }
             _ => return ControlFlow::<()>::Continue(()),
         };
         ControlFlow::<()>::Continue(())
@@ -670,10 +677,10 @@ fn select_names(body: &mut ast::SetExpr, sorted: &[String]) -> bool {
             let first = keys.clone();
             for k in 0..s.projection.len() {
                 let (UnnamedExpr(e), None, Some(key)) = (&s.projection[k], &names[k], keys[k].clone()) else { continue };
-                // (every subquery of a name as written; of an expression written again, the later ones)
+                // (every subquery of a name as written; of an expression written again, the later ones; and `s['y']` beside a later `s.y`)
                 let again = match key.0 {
                     true => (0..first.len()).any(|j| j != k && first[j].as_ref().is_some_and(|o| same(o, &key))),
-                    false => (0..k).any(|j| keys[j].as_ref().is_some_and(|o| same(o, &key))),
+                    false => (0..keys.len()).any(|j| (j < k || j > k && names[j].is_some()) && keys[j].as_ref().is_some_and(|o| same(o, &key))),
                 };
                 if !again {
                     continue;
