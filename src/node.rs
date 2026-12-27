@@ -20195,6 +20195,7 @@ mod tests {
                     }
                     assert_eq!(told[0], told[1], "statement {n}, in a transaction: {whole}");
                     assert_eq!(held("a").await, held("b").await, "statement {n}, in a transaction: {whole}");
+                    assert!(told[0].is_ok() || !what.contains("SELECT"), "its SET may read its own table: {:?}", told[0]);
                 }
             }
             assert_eq!(by_keys, 13, "none was planned from the start");
