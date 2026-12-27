@@ -8703,7 +8703,47 @@ mod tests {
             assert_eq!(drop_it().await.unwrap()["dropped"], true);
             assert_eq!(drop_it().await.unwrap()["duplicate"], true, "sent again");
             run_sql(&app, &node, "INSERT INTO p VALUES (2)").await.unwrap();
-            assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM p").await.unwrap(), "3", "a table with no key, whose rows stayed");
+            assert_eq!(run_sql(&app, &node, "SELECT * FROM p ORDER BY n").await.unwrap(), "1\n2\n2", "a table with no key, whose rows stayed, and no column of deletes");
+            for sql in ["DELETE FROM p WHERE n = 2", "ALTER TABLE p ADD PRIMARY KEY (n)", "ALTER TABLE p ADD COLUMN m BIGINT", "ALTER TABLE p DROP CONSTRAINT p_pkey, ADD PRIMARY KEY (n, m)"] {
+                assert_eq!(run_sql(&app, &node, sql).await.err().map(|e| crate::codes::of(&e)), sql.ends_with("(n, m)").then_some("23502"), "{sql}");
+            }
+            marks.abort();
+        }
+        .await
+    }
+
+    /// A child that a transaction made, whose key names a table with rows of the same transaction, and then a DDL that runs at once, which
+    /// makes that child: the rows go in at COMMIT (they were refused with 40001 each time it ran). A DROP CONSTRAINT of none is told at once.
+    #[test]
+    fn a_parents_rows_go_in_with_a_child_made_at_once() {
+        on_a_deep_stack(child_made_at_once_steps)
+    }
+
+    async fn child_made_at_once_steps() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            run_sql(&app, &node, "CREATE TABLE p (id BIGINT PRIMARY KEY)").await.unwrap();
+            run_sql(&app, &node, "CREATE TABLE there (p BIGINT)").await.unwrap();
+            let made = "CREATE TABLE kid (id BIGINT PRIMARY KEY, p BIGINT REFERENCES p)";
+            for (i, ddl) in ["ALTER TABLE kid ADD COLUMN s SERIAL", "CREATE MATERIALIZED VIEW mv AS SELECT count(*) AS n FROM kid", "ALTER TABLE kid DROP CONSTRAINT IF EXISTS none"].into_iter().enumerate() {
+                for sql in ["BEGIN".to_string(), format!("INSERT INTO p VALUES ({i})"), made.into(), "ALTER TABLE there ADD CONSTRAINT k FOREIGN KEY (p) REFERENCES p".into(), ddl.into(), format!("INSERT INTO kid (id, p) VALUES (1, {i})"), "COMMIT".into()] {
+                    in_session(&app, "txn-1", &sql).await.unwrap_or_else(|e| panic!("{ddl}: {sql}: {e:#}"));
+                }
+                assert_eq!(run_sql(&app, &node, "SELECT count(*) FROM p JOIN kid ON kid.p = p.id").await.unwrap(), "1", "{ddl}");
+                let e = run_sql(&app, &node, &format!("DELETE FROM p WHERE id = {i}")).await.expect_err("a row names it");
+                assert_eq!(crate::codes::of(&e), "23503", "{ddl}");
+                for sql in ["DROP TABLE kid CASCADE", "ALTER TABLE there DROP CONSTRAINT k"] {
+                    run_sql(&app, &node, sql).await.unwrap();
+                }
+            }
+            for sql in ["BEGIN", made] {
+                in_session(&app, "txn-1", sql).await.unwrap();
+            }
+            let e = in_session(&app, "txn-1", "ALTER TABLE kid DROP CONSTRAINT none").await.expect_err("it has none");
+            assert_eq!(crate::codes::of(&e), "42704");
+            in_session(&app, "txn-1", "ROLLBACK").await.unwrap();
+            assert_eq!(crate::codes::of(&run_sql(&app, &node, "SELECT * FROM kid").await.unwrap_err()), "42P01", "it was not made at once");
             marks.abort();
         }
         .await

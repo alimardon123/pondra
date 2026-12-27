@@ -326,3 +326,128 @@ DROP TABLE dk_c
 
 statement ok
 DROP TABLE dk_p
+
+statement ok
+CREATE TABLE dk_t (id INT PRIMARY KEY, n INT)
+
+statement ok
+CREATE TABLE dk_x (id INT PRIMARY KEY, t INT)
+
+# (a DDL that runs at once in a transaction makes the child it made, whose key names a table with rows of the same transaction)
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO dk_t VALUES (1, 1)
+
+statement ok
+CREATE TABLE dk_u (id INT PRIMARY KEY, t INT REFERENCES dk_t)
+
+statement ok
+ALTER TABLE dk_u DROP CONSTRAINT IF EXISTS dk_none
+
+statement ok
+ALTER TABLE dk_t DROP CONSTRAINT IF EXISTS dk_none
+
+statement ok
+SAVEPOINT s
+
+statement error 42704
+ALTER TABLE dk_u DROP CONSTRAINT dk_none
+
+statement ok
+ROLLBACK TO s
+
+statement ok
+COMMIT
+
+query TT
+SELECT * FROM dk_t
+----
+1 1
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO dk_t VALUES (2, 2)
+
+statement ok
+CREATE TABLE dk_w (id INT PRIMARY KEY, t INT REFERENCES dk_t)
+
+statement ok
+ALTER TABLE dk_w DROP CONSTRAINT dk_w_pkey
+
+statement ok
+UPDATE dk_t SET n = 3 WHERE id = 2
+
+statement ok
+INSERT INTO dk_t VALUES (4, 4)
+
+statement ok
+COMMIT
+
+query TT
+SELECT * FROM dk_t ORDER BY id
+----
+1 1
+2 3
+4 4
+
+statement ok
+INSERT INTO dk_w VALUES (1, 2), (1, 1)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO dk_t VALUES (5, 5)
+
+statement ok
+DELETE FROM dk_t WHERE id = 4
+
+statement ok
+ALTER TABLE dk_x ADD CONSTRAINT dk_x_t FOREIGN KEY (t) REFERENCES dk_t
+
+statement ok
+ALTER TABLE dk_w ADD PRIMARY KEY (id, t)
+
+statement ok
+COMMIT
+
+query TT
+SELECT * FROM dk_t ORDER BY id
+----
+1 1
+2 3
+5 5
+
+statement error 23503
+INSERT INTO dk_x VALUES (1, 4)
+
+statement ok
+INSERT INTO dk_x VALUES (1, 5)
+
+statement error 23503
+DELETE FROM dk_t WHERE id = 5
+
+statement error 23503
+DELETE FROM dk_t WHERE id = 2
+
+query TT
+SELECT * FROM dk_w ORDER BY id, t
+----
+1 1
+1 2
+
+statement ok
+DROP TABLE dk_x
+
+statement ok
+DROP TABLE dk_w
+
+statement ok
+DROP TABLE dk_u
+
+statement ok
+DROP TABLE dk_t

@@ -194,7 +194,7 @@ async fn without(lake: &Lake, name: &str, stored: &TableMeta, gone: &str) -> Res
     if !keyed {
         return match crate::constraints::unruled(&mut m, gone) {
             Some(_) => Ok(m),
-            None => Err(crate::codes::coded("42704", format!("constraint \"{gone}\" of relation \"{name}\" does not exist"))),
+            None => Err(crate::constraints::no_constraint(name, gone)),
         };
     }
     if !m.merge.is_empty() || m.order.is_some() {
@@ -205,6 +205,7 @@ async fn without(lake: &Lake, name: &str, stored: &TableMeta, gone: &str) -> Res
         m.set_not_null(&stored, true);
     }
     m.key_name.clear();
+    m.drop_column("_deleted"); // (the mark of a keyed table's deletes: a plain one shows every column it has)
     Ok(m)
 }
 

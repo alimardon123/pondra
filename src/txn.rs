@@ -2256,7 +2256,7 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
             let [crate::ddl::Ddl::Constraint { table, change }] = &ds[..] else { return Ok(None) };
             match change {
                 Change::Add(link, false) if link.on.is_some() => Box::pin(link_added(app, table, link, by)).await,
-                Change::Drop { name, .. } => link_dropped(lake, table, name).await,
+                Change::Drop { name, if_exists } => link_dropped(lake, table, name, *if_exists).await,
                 _ => rule_added(app, table, change).await,
             }
         }
@@ -3123,6 +3123,13 @@ async fn key_kept(lake: &Lake, name: &str, mut alter: Alter) -> Result<Option<()
     Ok(Some(()))
 }
 
+/// The rows transaction `t` kept of the table an enforced `link` names meet it: `kept_for`, which is one of that table's `rule_ids`.
+fn parent_meets(t: &mut Txn, link: &Constraint) {
+    if let (true, Some((parent, _))) = (link.enforced, &link.references) {
+        t.tables.get_mut(parent).into_iter().for_each(|c| c.made_for.meets(&link.id));
+    }
+}
+
 /// The rows this transaction kept of table `name` have met `link` as of `at` (`Changes::made_for`), and an enforced one's parent's
 /// rows meet it too: `links::proved` looks at both again at COMMIT, and a row that took no look of it is what `kept_found` says of
 /// the parent it read at `at`.
@@ -3135,9 +3142,7 @@ fn met_now(name: &str, link: &Constraint, at: u64) -> Result<()> {
         if let Some(c) = t.tables.get_mut(name) {
             c.made_for.meets(&link.id);
         }
-        if let (true, Some(c)) = (link.enforced, t.tables.get_mut(&parent)) {
-            c.made_for.meets(&link.id); // (`kept_for` is one of its `rule_ids`)
-        }
+        parent_meets(t, link);
     })?
     .context(NO_SESSION)?;
     // (never inside `with_own`: `kept_found` takes the same lock)
@@ -3150,7 +3155,7 @@ fn met_now(name: &str, link: &Constraint, at: u64) -> Result<()> {
 /// An ALTER TABLE … DROP CONSTRAINT of a FOREIGN KEY: one this transaction keeps (`link_kept`) is forgotten; one the table has, a
 /// table that was there or was made plain here, is taken off at COMMIT (`Alter::Unlink`). None: there is none of that name (a
 /// UNIQUE, a CHECK), at once.
-async fn link_dropped(lake: &Lake, table: &str, constraint: &str) -> Result<Option<Value>> {
+async fn link_dropped(lake: &Lake, table: &str, constraint: &str, if_exists: bool) -> Result<Option<Value>> {
     let (other, name) = crate::ddl::resolve(lake, table).await?;
     if other.is_some() {
         return Ok(None);
@@ -3176,6 +3181,9 @@ async fn link_dropped(lake: &Lake, table: &str, constraint: &str) -> Result<Opti
         return Ok(None); // (a table it renamed)
     }
     let Some((base, _)) = read_kept(lake, &name).await? else { return Ok(None) };
+    if !crate::constraints::taken(&name, &base, constraint) {
+        return crate::constraints::none_dropped(&name, constraint, if_exists).map(Some); // (nothing to do, so nothing to run at once)
+    }
     let Some(link) = base.links().find(|c| c.name == constraint).cloned() else { return rule_dropped(lake, &name, &base, constraint).await };
     if with_txn(|t| t.kept.renamed.iter().any(|r| r.to == name)).unwrap_or(false) {
         return Ok(None); // (one its CREATE TABLE made with the table, under its hidden name: `link_kept`'s are forgotten above)
@@ -4713,12 +4721,16 @@ async fn kept_run(app: &crate::app::App, making: &[String]) -> Result<Option<Str
             // (looked at out of the session, whose reads have the transaction's own rows)
             Box::pin(crate::temp::SESSION.scope(None, alter.now(app, &a.name, &a.meta))).await?;
             crate::write::seen_there(&app.lake, Some(table_key(&a.name))).await;
+            if let Alter::Link { link } = alter {
+                with_txn(|t| parent_meets(t, link));
+            }
         }
         with_txn(|t| t.ran(|k| k.altered.retain(|x| x.name != a.name)));
     }
     for (name, link) in linked {
-        Box::pin(at_once(crate::write::ddl_now(app, crate::ddl::Ddl::Constraint { table: name.clone(), change: crate::constraints::Change::Add(link, false) }))).await?;
+        Box::pin(at_once(crate::write::ddl_now(app, crate::ddl::Ddl::Constraint { table: name.clone(), change: crate::constraints::Change::Add(link.clone(), false) }))).await?;
         crate::write::seen_there(&app.lake, Some(table_key(&name))).await; // (a follower reads its new entry before what follows)
+        with_txn(|t| parent_meets(t, &link)); // (a child of this transaction's: its rows were looked up over the parent's kept ones)
     }
     // (the indexes it kept, last: they are on the tables above, and what runs at once after this moves them, `follow`)
     let indexes = with_txn(|t| t.kept.indexes.clone()).unwrap_or_default();
