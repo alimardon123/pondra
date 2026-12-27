@@ -278,6 +278,7 @@ fn ddl_places(d: &Ddl) -> Vec<In> {
             crate::index::Change::Put { name, index } => two(&index.table, name),
             crate::index::Change::Rename { name, to, .. } => two(name, &beside(name, to)),
             crate::index::Change::Drop { names, .. } => names.iter().cloned().map(In::Name).collect(),
+            crate::index::Change::Rebuild { name, .. } => one(name), // (an index is in its table's schema, by its own name as by its table's)
         },
         Ddl::Type(c) => match c {
             crate::types::Change::Create { name, .. } | crate::types::Change::Add { name, .. } => one(name),
@@ -629,6 +630,8 @@ mod tests {
             "DROP SEQUENCE S.s",
             "CREATE INDEX i ON S.t (a)",
             "DROP INDEX S.i",
+            "REINDEX TABLE S.t",
+            "REINDEX INDEX CONCURRENTLY S.i",
             "CREATE TYPE S.mood AS ENUM ('a')",
             "DROP TYPE S.mood",
             "CREATE SCHEMA S",
