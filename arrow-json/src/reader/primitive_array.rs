@@ -43,7 +43,7 @@ trait ParseJsonNumber: Sized {
 
 /// The whole number a JSON number is, also one written as `7.0` or `2e3`. None where it isn't one. (Pondra: such a number was read as
 /// a float and cut, so `7.5` was 7, and `9007199254740993.0` the number before it.)
-fn whole(s: &[u8]) -> Option<i128> {
+pub(super) fn whole(s: &[u8]) -> Option<i128> {
     let s = std::str::from_utf8(s).ok()?;
     let (number, exponent) = match s.find(['e', 'E']) {
         Some(at) => (&s[..at], Some(&s[at + 1..])),

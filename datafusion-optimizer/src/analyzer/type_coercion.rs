@@ -1091,14 +1091,14 @@ fn coerce_frame_bound(
 ) -> Result<WindowFrameBound> {
     let offset = |v: ScalarValue| {
         let v = coerce_scalar_range_aware(target_type, &v)?;
-        // (an offset below nothing would turn the frame's side round)
+        // (an offset below nothing would turn the frame's side round; NULL is no offset, but UNBOUNDED)
         let below = match &v {
             ScalarValue::IntervalMonthDayNano(Some(by)) => {
                 let days = i128::from(by.months) * 30 + i128::from(by.days);
                 let nanos = days * i128::from(SECONDS_IN_DAY) * 1_000_000_000;
                 nanos + i128::from(by.nanoseconds) < 0
             }
-            v if v.data_type().is_numeric() => {
+            v if !v.is_null() && v.data_type().is_numeric() => {
                 matches!(ScalarValue::new_zero(&v.data_type()), Ok(zero) if *v < zero)
             }
             _ => false,
@@ -1483,7 +1483,7 @@ mod test {
 
     use crate::analyzer::Analyzer;
     use crate::analyzer::type_coercion::{
-        TypeCoercion, TypeCoercionRewriter, coerce_case_expression,
+        TypeCoercion, TypeCoercionRewriter, coerce_case_expression, coerce_frame_bound,
     };
     use crate::assert_analyzed_plan_with_config_eq_snapshot;
     use datafusion_common::config::ConfigOptions;
@@ -1501,6 +1501,32 @@ mod test {
         col, create_udaf, is_true, lit,
     };
     use datafusion_functions_aggregate::average::AvgAccumulator;
+
+    /// (Pondra's) UNBOUNDED is a NULL here, which compares as less than nothing.
+    #[test]
+    fn a_window_bound_below_nothing_is_refused_and_unbounded_is_none() {
+        use datafusion_expr::WindowFrameBound::{Following, Preceding};
+        let interval = DataType::Interval(arrow::datatypes::IntervalUnit::MonthDayNano);
+        let days = |n| ScalarValue::new_interval_mdn(0, n, 0);
+        for (t, v, taken) in [
+            (DataType::UInt64, ScalarValue::UInt64(None), true),
+            (DataType::Int64, ScalarValue::Int64(None), true),
+            (DataType::Float64, ScalarValue::Null, true),
+            (interval.clone(), ScalarValue::Null, true),
+            (DataType::Int8, ScalarValue::Int64(Some(300)), true),
+            (DataType::Int64, ScalarValue::Int64(Some(0)), true),
+            (DataType::Int64, ScalarValue::Int64(Some(-1)), false),
+            (DataType::Float64, ScalarValue::Float64(Some(-0.5)), false),
+            (interval.clone(), days(1), true),
+            (interval.clone(), days(-1), false),
+            (interval, ScalarValue::new_interval_mdn(1, -31, 0), false),
+        ] {
+            for bound in [Preceding(v.clone()), Following(v.clone())] {
+                let got = coerce_frame_bound(&t, bound);
+                assert_eq!(got.is_ok(), taken, "{v:?} for {t}: {got:?}");
+            }
+        }
+    }
 
     fn empty() -> Arc<LogicalPlan> {
         Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
