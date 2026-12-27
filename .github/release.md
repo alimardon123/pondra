@@ -60,6 +60,7 @@ The full guide, with each step: [Upgrading to 0.90](https://alimardon123.github.
 - A row with more values than the table has columns (42601). A keyed table's delete marker, `_deleted`, is given only by name.
 - An `UPDATE` that moves a row to another key of a table with `SEQUENCE BY`, where that key's last row has a greater value in that column (0A000): the moved row was shown nowhere. Set that column in the same `UPDATE`.
 - An `INSERT INTO` a name no table has (42P01; `CREATE TABLE … AS SELECT` makes one), rows for a table dropped or renamed away (42P01), and a table with two primary keys (42P16).
+- A URL with a `.` or `..` in its path (also as `%2e%2e`, or with a tab between), of a client (42501): it could read outside the folder that a secret's `SCOPE` names, and outside the lake's own files.
 - A database, an attached lake or a catalog named `pondra` (42939).
 - `--pg`, `--kafka` or `--flight` on a port another program holds: the node doesn't start, where 0.33.0 started without that door.
 
