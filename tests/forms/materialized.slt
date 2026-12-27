@@ -987,13 +987,13 @@ statement ok
 CREATE TABLE told (k INT, who INT, said TEXT)
 
 statement ok
-CREATE TABLE asked (k INT)
+CREATE TABLE askers (k INT)
 
 statement ok
 CREATE TABLE people (id INT)
 
 statement ok
-INSERT INTO asked VALUES (1)
+INSERT INTO askers VALUES (1)
 
 statement ok
 INSERT INTO people VALUES (1)
@@ -1008,7 +1008,7 @@ statement ok
 INSERT INTO told VALUES (1, 1, 'last')
 
 statement ok
-CREATE MATERIALIZED VIEW last_told (PRIMARY KEY (k)) AS SELECT t.k, t.said FROM (told t JOIN asked a ON a.k = t.k) JOIN people p ON p.id = t.who
+CREATE MATERIALIZED VIEW last_told (PRIMARY KEY (k)) AS SELECT t.k, t.said FROM (told t JOIN askers a ON a.k = t.k) JOIN people p ON p.id = t.who
 
 query T
 SELECT said FROM last_told
