@@ -131,11 +131,14 @@ pub fn words(e: &anyhow::Error) -> String {
         // Unwrap DataFusion's and Arrow's wrappers, repeatedly, so the inner message — the part a
         // user can act on — leads, not an engine-internal label.
         let mut c = uncontexted(&c).to_string();
-        while let Some(inner) = ["External error: ", "Error during planning: ", "Arrow error: ", "Execution error: "]
+        while let Some(inner) = ["External error: ", "Error during planning: ", "Arrow error: ", "Execution error: ", "Schema error: "]
             .iter()
             .find_map(|p| c.strip_prefix(p))
         {
             c = inner.to_string();
+        }
+        if let Some(once) = c.strip_prefix("Parquet error: ").filter(|r| r.starts_with("Parquet error: ")) {
+            c = once.to_string(); // (DataFusion's label and Parquet's own, one word)
         }
         let c = parser_said(&c).unwrap_or(c);
         if !out.contains(c.trim()) {
@@ -150,12 +153,12 @@ pub fn words(e: &anyhow::Error) -> String {
 }
 
 /// An error's text without the labels DataFusion puts before its cause (a rule's name for an analyzer rule's error,
-/// `Optimizer rule '…' failed` for an optimizer rule's), each a line before "caused by": what Pondra's own rules refuse
+/// `Optimizer rule '…' failed` for an optimizer rule's, the analyzer's check of what it is given), each a line before "caused by": what Pondra's own rules refuse
 /// (`pondra_rules_before_coercion`, `pondra_lateral`) leads with its own words, not the rules' names.
 fn uncontexted(c: &str) -> &str {
     let label = |l: &str| {
         let named = !l.is_empty() && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        named || (l.starts_with("Optimizer rule '") && l.ends_with("' failed"))
+        named || (l.starts_with("Optimizer rule '") && l.ends_with("' failed")) || l == "Invalid input plan passed to Analyzer"
     };
     let mut c = c;
     while let Some((l, cause)) = c.split_once("\ncaused by\n") {
@@ -706,7 +709,13 @@ fn by_words(text: &str) -> &'static str {
         _ if has("ambiguous reference to unqualified field") => "42702",                        // ambiguous_column (DataFusion's words: `age` that both sides of a join have)
         _ if has("no field named") || has("not found in struct") || has("column") && has("not found") || has("no column ") || has("column \"") && has("\" of relation \"") && has("does not exist") => "42703", // undefined_column
         _ if has("constraint \"") && has("\" of relation \"") && has("does not exist") => "42704", // undefined_object (Postgres's code for a constraint that isn't there)
-        _ if has("cannot cast type ") => "42846",                                               // cannot_coerce (`[1]::INT`)
+        _ if has("window functions are not allowed") || has("invalid window frame") => "42P20", // windowing_error
+        _ if has("subquery must return only one column") => "42601",                            // syntax_error (`SELECT (SELECT 1, 2)`, `1 IN (SELECT 1, 2)`: Postgres's own code)
+        _ if has("negative count not allowed") => "22011",                                      // substring_error (`substring('abc', 1, -1)`)
+        _ if has("invalid unicode scalar value") || has("date part '") && has("not supported") => "22023", // invalid_parameter_value (`chr(-1)`, `extract(nope FROM d)`)
+        _ if has("table name ") && has(" is given more than once") => "42712",                 // duplicate_alias (`FROM a, a`)
+        _ if has("column ") && has(" is given more than once") => "42701",                     // duplicate_column (`CREATE TABLE t (a INT, a INT)`)
+        _ if has("cannot cast type ") || has("cannot cast a list to type ") => "42846",                                               // cannot_coerce (`[1]::INT`)
         _ if has("limit must be >=") => "2201W",                                               // invalid_row_count_in_limit_clause
         _ if has("offset must be >=") => "2201X",                                              // invalid_row_count_in_result_offset_clause
         _ if has("which is not a composite type") => "42809",                                   // wrong_object_type (`(1).a`)

@@ -103,6 +103,35 @@ SELECT * FROM (SELECT 1) a JOIN (SELECT 2) b ON 1
 query error 2201W LIMIT must be
 SELECT 1 LIMIT -1
 
+# a value that its new type doesn't hold
+query error 22P02 invalid input syntax for type integer: "abc"
+SELECT 'abc'::INT
+
+query error 22P02 invalid input syntax for type boolean: "abc"
+SELECT x::BOOLEAN FROM (VALUES ('abc')) t(x)
+
+query error 22003 value 99999 is out of range for type smallint
+SELECT x::SMALLINT FROM (VALUES (99999)) t(x)
+
+query error 22003 numeric field overflow: 1000.50
+SELECT 1000.5::DECIMAL(4, 2)
+
+# names given twice, and what goes where
+query error 42712 table name t is given more than once
+SELECT * FROM (SELECT 1 AS a) t JOIN (SELECT 1 AS a) t ON true
+
+query error 42601 subquery must return only one column
+SELECT (SELECT 1, 2)
+
+query error 42P20 window functions are not allowed here
+SELECT x FROM (VALUES (1)) t(x) WHERE row_number() OVER () = 1
+
+query error 42P20 Invalid window frame
+SELECT sum(x) OVER (ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING) FROM (VALUES (1)) t(x)
+
+query error 22011 negative count not allowed
+SELECT substring('abc', 1, -1)
+
 # (and what goes together still does)
 query TTT
 SELECT 1 = 1.0, coalesce(NULL, 'a'), CASE WHEN false THEN 1 ELSE 2.5 END

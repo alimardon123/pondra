@@ -1611,7 +1611,7 @@ mod tests {
         let s: ArrayRef = Arc::new(StringArray::from(vec!["7"]));
         assert_eq!(into(&s, &DataType::Int64).unwrap().as_primitive::<Int64Type>().values().to_vec(), vec![7]);
         let big: ArrayRef = Arc::new(Int64Array::from(vec![300]));
-        assert!(refusal(&big, &DataType::Int8).1.contains("Can't cast value 300 to type Int8"));
+        assert!(refusal(&big, &DataType::Int8).1.contains("value 300 is out of range for type tinyint"));
     }
 
     /// The SQLSTATE and words of a refused cast, as a door gets them.
@@ -1693,7 +1693,7 @@ mod tests {
         assert_eq!(refusal(&small, &DataType::Int16), ("22003", "smallint out of range".to_string()));
         assert_eq!(refusal(&int, &DataType::Decimal128(3, 1)), ("22003", "numeric field overflow".to_string()));
         assert_eq!(refusal(&int, &DataType::UInt8).0, "22003");
-        assert!(refusal(&int, &DataType::UInt8).1.contains("Can't cast value 99999999999 to type UInt8"));
+        assert!(refusal(&int, &DataType::UInt8).1.contains("value 99999999999 is out of range for type utinyint"));
     }
 
     /// A value the CSV reader refuses as its column's type is refused as the cast refuses it, from the reader's text: Postgres's

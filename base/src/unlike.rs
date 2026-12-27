@@ -13,7 +13,7 @@ const THEIR_BUG: &str = "\nThis issue was likely caused by a bug in DataFusion's
 /// `said`, an error's words, with the planner's of types that don't go together put in Postgres's, and everything else as it is.
 pub fn told(said: String) -> String {
     let said = if said.contains(THEIR_BUG) { said.replace(THEIR_BUG, "") } else { said };
-    match function(&said).or_else(|| operator(&said)).or_else(|| matched(&said)).or_else(|| other(&said)) {
+    match function(&said).or_else(|| operator(&said)).or_else(|| matched(&said)).or_else(|| value(&said)).or_else(|| other(&said)) {
         Some(told) => told,
         None => said,
     }
@@ -57,10 +57,11 @@ fn unlike(all: &[String]) -> Option<(&String, &String)> {
     Some((first, all.iter().find(|t| *t != first).unwrap_or(first)))
 }
 
-/// The words before `phrase` in `said`, without DataFusion's mark of an error of its own, and those after it.
+/// The words before `phrase` in `said`, without DataFusion's or Arrow's label of the error, and those after it.
 fn around<'a>(said: &'a str, phrase: &str) -> Option<(&'a str, &'a str)> {
     let (before, after) = said.split_once(phrase)?;
-    Some((before.strip_suffix("Internal error: ").unwrap_or(before), after))
+    let label = ["Internal error: ", "Cast error: ", "Schema error: ", "Invalid argument error: "].iter().find_map(|l| before.strip_suffix(l));
+    Some((label.unwrap_or(before), after))
 }
 
 /// Two types that no operator takes: "operator does not exist", and an AND, OR or NOT of what is no BOOLEAN.
@@ -171,8 +172,74 @@ fn function(said: &str) -> Option<String> {
     Some(format!("function {f}({}) does not exist: no function of that name takes these types, so an argument may need a cast{takes}", all.join(", ")))
 }
 
+/// A value that its new type doesn't hold, which Arrow says by its own names of the types: "invalid input syntax for type integer: \"abc\"", or that it is out of
+/// range.
+fn value(said: &str) -> Option<String> {
+    if let Some((before, after)) = around(said, "Cannot cast string '").or_else(|| around(said, "Cannot cast value '")) {
+        let (text, after) = after.rsplit_once("' to value of ")?;
+        let (t, rest) = typed(after)?;
+        let (t, rest) = (t.split('(').next()?.to_string(), rest.strip_prefix(" type").unwrap_or(rest));
+        if t == "numeric" && text.eq_ignore_ascii_case("nan") {
+            return None; // (what isn't supported, `codes::nan_into_decimal`)
+        }
+        let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+        let whole = ["smallint", "integer", "bigint", "utinyint", "usmallint", "uinteger", "ubigint", "tinyint"].contains(&t.as_str());
+        return Some(match whole && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            true => format!("{before}value \"{text}\" is out of range for type {t}{rest}"),
+            false => format!("{before}invalid input syntax for type {t}: \"{text}\"{rest}"),
+        });
+    }
+    let (before, n, t) = if let Some((before, after)) = around(said, "Can't cast value ") {
+        let (n, t) = after.split_once(" to type ")?;
+        (before, n, t)
+    } else if let Some((before, after)) = around(said, "value of ") {
+        let (n, t) = after.split_once(" is out of range ")?;
+        (before, n, t)
+    } else {
+        // (`1000.50 is too large to store in a Decimal128 of precision 4. Max is 99.99`)
+        let (before, after) = around(said, " store in a Decimal")?;
+        let (before, n) = before.strip_suffix(" is too large to").or_else(|| before.strip_suffix(" is too small to"))?.rsplit_once(' ').unwrap_or(("", before));
+        let (digits, most) = after.split_once(" of precision ")?.1.split_once(". ")?;
+        let most = most.strip_prefix("Max is ").or_else(|| most.strip_prefix("Min is "))?;
+        let before = before.strip_suffix("Invalid argument error:").unwrap_or(before);
+        return Some(format!("{before}numeric field overflow: {n} has more digits than a DECIMAL of {digits} holds, whose {} is {most}", if n.starts_with('-') { "least" } else { "greatest" }));
+    };
+    let (t, rest) = typed(t)?;
+    Some(format!("{before}value {n} is out of range for type {t}{rest}"))
+}
+
 /// What else the planner says by its own names, or as an error of its own, of a call that is the statement's to change.
 fn other(said: &str) -> Option<String> {
+    if let Some((before, after)) = around(said, "Cannot cast LIST to non-list data type ") {
+        return Some(format!("{before}cannot cast a list to type {}", typed(after)?.0));
+    }
+    if let Some((before, after)) = around(said, "This feature is not implemented: Unsupported SQL type ") {
+        return Some(format!("{before}type \"{}\" does not exist", after.to_lowercase()));
+    }
+    if let Some((before, after)) = around(said, "Schema contains duplicate unqualified field name ") {
+        return Some(format!("{before}column {after} is given more than once"));
+    }
+    if let Some((before, after)) = around(said, "Schema contains duplicate qualified field name ") {
+        let of = after.rfind(".\"").or_else(|| after.rfind('.')).map_or(after, |at| &after[..at]);
+        return Some(format!("{before}table name {of} is given more than once: name one of the two otherwise ({of} AS other)"));
+    }
+    if let Some((before, _)) = around(said, "Too many columns! The subquery should only return one column: ") {
+        return Some(format!("{before}subquery must return only one column"));
+    }
+    if said.contains("Physical plan does not support logical expression WindowFunction(") {
+        return Some("window functions are not allowed here, as in a WHERE, which runs before them: write QUALIFY in its place, or name the column in a subquery".into());
+    }
+    if let Some((before, after)) = around(said, "Argument #") {
+        let (what, t) = after.rsplit_once(", got ")?;
+        return Some(format!("{before}argument #{what}, not {}", typed(t)?.0));
+    }
+    // (a name that no table has, and the ones there are: each once)
+    if let Some((before, after)) = said.split_once("Valid fields are ").filter(|(_, after)| !after.contains('"')) {
+        let (all, rest) = after.split_once(".\n").or_else(|| after.strip_suffix('.').map(|a| (a, "")))?;
+        let mut each: Vec<&str> = vec![];
+        all.split(", ").for_each(|f| if !each.contains(&f) { each.push(f) });
+        return Some(format!("{before}Valid fields are {}.{rest}", each.join(", "))).filter(|_| each.len() < all.split(", ").count());
+    }
     if let Some((before, _)) = around(said, "Substring without for/from is not valid ") {
         return Some(format!("{before}function substring takes where to begin too: substring(name, 2), or substring(name, 2, 5) for five characters"));
     }
@@ -272,6 +339,29 @@ mod tests {
             ("Cannot access field at argument 1: type Int64 is not Struct, Map, or Null", "column notation applied to type bigint, which is not a composite type", "42809"),
             ("Cannot create filter with non-boolean predicate 'Utf8(\"it's\")' returning Utf8", "argument of WHERE must be type boolean, not type text", "42804"),
             ("Join condition must be boolean type, but got Int64", "argument of JOIN/ON must be type boolean, not type bigint", "42804"),
+            // (a value that its type doesn't hold)
+            ("Cast error: Cannot cast string 'it's' to value of Int32 type", "invalid input syntax for type integer: \"it's\"", "22P02"),
+            ("Cast error: Cannot cast string '-99999999999' to value of Int32 type", "value \"-99999999999\" is out of range for type integer", "22003"),
+            ("Cast error: Cannot cast string '4.4.5' to value of Decimal128(38, 10) type", "invalid input syntax for type numeric: \"4.4.5\"", "22P02"),
+            ("Cast error: Cannot cast value 'abc' to value of Boolean type", "invalid input syntax for type boolean: \"abc\"", "22P02"),
+            ("Cast error: Can't cast value 99999 to type Int16", "value 99999 is out of range for type smallint", "22003"),
+            ("Cast error: value of 1000000000000000000000000000000 is out of range Int64", "value 1000000000000000000000000000000 is out of range for type bigint", "22003"),
+            ("Invalid argument error: 1000.50 is too large to store in a Decimal128 of precision 4. Max is 99.99", "numeric field overflow: 1000.50 has more digits than a DECIMAL of 4 holds, whose greatest is 99.99", "22003"),
+            ("Invalid argument error: -1000.50 is too small to store in a Decimal128 of precision 4. Min is -99.99", "numeric field overflow: -1000.50 has more digits than a DECIMAL of 4 holds, whose least is -99.99", "22003"),
+            // (names, and what goes where)
+            ("Cast error: Cannot cast LIST to non-list data type Int64", "cannot cast a list to type bigint", "42846"),
+            ("This feature is not implemented: Unsupported SQL type INTT", "type \"intt\" does not exist", "42704"),
+            ("Schema error: Schema contains duplicate unqualified field name x", "column x is given more than once", "42701"),
+            ("Schema error: Schema contains duplicate qualified field name t.id", "table name t is given more than once: name one of the two otherwise (t AS other)", "42712"),
+            ("Schema error: No field named nope. Did you mean 't.name'? Valid fields are t.id, t.name, t.id, t.name.", "No field named nope. Did you mean 't.name'? Valid fields are t.id, t.name.", "42703"),
+            ("Schema error: No field named t.car.", "No field named t.car.", "42703"),
+            ("Schema error: Ambiguous reference to unqualified field id", "Ambiguous reference to unqualified field id", "42702"),
+            ("Too many columns! The subquery should only return one column: Int64(1), Int64(2)", "subquery must return only one column", "42601"),
+            ("Argument #1 must be an INTEGER, TIMESTAMP, DATE or NULL, got Utf8", "argument #1 must be an INTEGER, TIMESTAMP, DATE or NULL, not text", "42804"),
+            ("Invalid window frame: start bound (1 FOLLOWING) cannot be larger than end bound (1 PRECEDING)", "Invalid window frame: start bound (1 FOLLOWING) cannot be larger than end bound (1 PRECEDING)", "42P20"),
+            ("negative count not allowed: -1", "negative count not allowed: -1", "22011"),
+            ("invalid Unicode scalar value: -1", "invalid Unicode scalar value: -1", "22023"),
+            ("Date part 'nope' not supported", "Date part 'nope' not supported", "22023"),
             ("LIMIT must be >= 0, '-1' was provided", "LIMIT must be >= 0, '-1' was provided", "2201W"),
             ("OFFSET must be >=0, '-1' was provided", "OFFSET must be >=0, '-1' was provided", "2201X"),
             ("something the planner refuses in words nobody has read yet", "something the planner refuses in words nobody has read yet", "42000"),
@@ -283,6 +373,8 @@ mod tests {
             let e = anyhow::Error::from(datafusion::error::DataFusionError::NotImplemented(said.to_string()));
             assert_eq!((crate::codes::words(&e).as_str(), crate::codes::of(&e)), (want, "42846"), "{said}");
         }
+        let twice = datafusion::error::DataFusionError::Plan("Schema contains duplicate unqualified field name x".into()).context("Invalid input plan passed to Analyzer");
+        assert_eq!(crate::codes::words(&anyhow::Error::from(twice)), "column x is given more than once");
         let e = anyhow::Error::from(datafusion::error::DataFusionError::Plan(trail("pondra_uuid", "Int64", "UserDefined")));
         assert_eq!((crate::codes::words(&e).as_str(), crate::codes::of(&e)), ("cannot cast type bigint to uuid", "42846"));
         // (what a function says as it runs, and what is the engine's own)
