@@ -440,6 +440,8 @@ ALTER DATABASE CURRENT RESET (catalog_collation);
   names each pair to rename.
 - `RESET (catalog_collation)` turns it off, with a notice of the names that need their double quotes from
   then on. Nothing is rewritten either way.
+  Views go on as they were. A function, a procedure or a task that writes a name in other letters is
+  refused from then on (`42P01`), so make it again with the name as it is.
 - A statement reads every name as the database it is run on does, another database's too.
 - Text is compared as before: `'Ann' = 'ann'` is false. Its own setting is `collation`, which takes only
   `case_sensitive` so far, so compare `lower(name)`.
