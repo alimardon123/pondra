@@ -1875,7 +1875,7 @@ async fn run(lake: &Lake, nodes: &[String], mine: usize, slices: &[Slice], job: 
 /// The columns and files a write's members wrote (`write_last`), from their last step's replies (`exchange_step`): every
 /// member's columns alike, as a split INSERT's (`insert`).
 fn written(lake: &Lake, last: Last, table: &str) -> Result<crate::write::Written> {
-    gathered(lake, table, last.iter().map(|(reply, _)| Ok(serde_json::from_str::<crate::write::Written>(answered(reply).1)?)).collect())
+    gathered(lake, table, last.iter().map(|(reply, _)| Ok(crate::from_json::read::<crate::write::Written>(answered(reply).1)?)).collect())
 }
 
 /// What step `step`'s joins make of what the steps below sent them (`skew::adapt`), counted: joins gone broadcast after
@@ -1909,7 +1909,7 @@ fn merged_keys<'a>(job: &Job, f: &crate::join_filters::Join, keys: impl Iterator
     let cap = job.ctx.state().config_options().optimizer.hash_join_inlist_pushdown_max_size;
     let mut merged: Option<crate::join_filters::Keys> = None;
     for k in keys {
-        let Some(sent) = serde_json::from_str::<Option<crate::join_filters::Sent>>(k).ok().flatten() else { return Ok(None) };
+        let Some(sent) = crate::from_json::read::<Option<crate::join_filters::Sent>>(k).ok().flatten() else { return Ok(None) };
         let Some(one) = crate::join_filters::Keys::from_sent(&sent, &types, cap)? else { return Ok(None) };
         match merged.as_mut() {
             Some(m) => m.merge(one)?,
@@ -3556,8 +3556,8 @@ async fn step(lake: &Lake, s: &Slice, sh: &Shuffle, scope: &crate::rights::Scope
 /// (`StepFilters`): a step's plan stops at its exchanges, leaves here (`received`), so no filter reaches an earlier step's.
 /// Around that pushdown, as one node runs them around its own, a join's keys cut the rows an aggregate or a costly filter
 /// on its probe side works on (`KeysBelow::in_step` just before, `KeysUnused` just after; step 11.8c): they cut only rows
-/// the step itself reads. And as there, last, a scan looks a join's keys
-/// up before it hands its rows on (`KeysInScan::in_step`), or finds its rows by them (`KeysFirst::in_step`).
+/// the step itself reads. And as there, last, a scan looks a join's keys up before it hands its rows on (`KeysInScan::in_step`),
+/// or finds its rows by them (`KeysFirst::in_step`), or leaves them out (`LeavesOut::in_step`).
 fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     use datafusion::physical_optimizer::PhysicalOptimizerRule;
     let state = job.ctx.state();
@@ -3579,6 +3579,7 @@ fn filtered(job: &Job, sh: &Shuffle, top: Arc<dyn ExecutionPlan>) -> Result<Arc<
     let top = crate::keys_below::KeysUnused.optimize(top, &config)?;
     let top = crate::kept_keys::KeysInScan::in_step().optimize(top, &config)?;
     let top = crate::keys_first::KeysFirst::in_step().optimize(top, &config)?;
+    let top = crate::left_out::LeavesOut::in_step().optimize(top, &config)?;
     Ok(crate::word_lists::WordLists::in_step().optimize(top, &config)?)
 }
 

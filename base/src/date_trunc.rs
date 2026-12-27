@@ -126,8 +126,7 @@ impl Part {
         let zone: Tz = zone.parse().ok()?;
         let local = zone.from_utc_datetime(&DateTime::from_timestamp(at.div_euclid(each), 0)?.naive_utc()).naive_local();
         let first = self.cut(local.and_utc().timestamp(), 1);
-        let moment = |local: i64| zone.from_local_datetime(&DateTime::from_timestamp(local, 0)?.naive_utc()).single()?.timestamp().checked_mul(each);
-        Some((moment(first)?, moment(next(first, 1)?)?))
+        Some((shown(first, each, zone)?, shown(next(first, 1)?, each, zone)?))
     }
 
     fn cut_interval(self, i: IntervalMonthDayNano) -> IntervalMonthDayNano {
@@ -139,6 +138,22 @@ impl Part {
             Part::Months(n) => IntervalMonthDayNano::new(whole(i.months, n), 0, 0),
             Part::Years(n, _) => IntervalMonthDayNano::new(whole(i.months, 12 * n), 0, 0),
         }
+    }
+}
+
+/// The moment, in a unit that a second has `each` of, when `zone`'s clock shows `local` (in seconds): None when it does twice, or never.
+fn shown(local: i64, each: i64, zone: Tz) -> Option<i64> {
+    use chrono::{DateTime, TimeZone};
+    zone.from_local_datetime(&DateTime::from_timestamp(local, 0)?.naive_utc()).single()?.timestamp().checked_mul(each)
+}
+
+/// How many of `unit` a second has.
+fn each_of(unit: &TimeUnit) -> i64 {
+    match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 1_000,
+        TimeUnit::Microsecond => 1_000_000,
+        TimeUnit::Nanosecond => NANOS,
     }
 }
 
@@ -219,12 +234,7 @@ pub fn asked_of(x: &Expr, to: &Expr, info: &SimplifyContext, around: &dyn Fn(i64
     let (Expr::Column(_), DataType::Timestamp(unit, zone), Some(to)) = (column, &moment, to.as_literal().filter(|to| to.data_type() == moment)) else {
         return Ok(PreimageResult::None);
     };
-    let each = match unit {
-        TimeUnit::Second => 1,
-        TimeUnit::Millisecond => 1_000,
-        TimeUnit::Microsecond => 1_000_000,
-        TimeUnit::Nanosecond => NANOS,
-    };
+    let each = each_of(unit);
     let ScalarValue::Int64(Some(to)) = to.cast_to(&DataType::Int64)? else { return Ok(PreimageResult::None) };
     let Some((first, next)) = around(to, each).filter(|(first, next)| (*first..*next).contains(&to)) else { return Ok(PreimageResult::None) };
     let (first, day) = (if to == first { first } else { next }, DAY * each);
@@ -234,6 +244,21 @@ pub fn asked_of(x: &Expr, to: &Expr, info: &SimplifyContext, around: &dyn Fn(i64
         false => ScalarValue::Int64(Some(at)).cast_to(&moment),
     };
     Ok(PreimageResult::Range { expr: if dated { column } else { x }.clone(), interval: Box::new(Interval::try_new(bound(first)?, bound(next)?)?) })
+}
+
+/// What a filter `x::DATE` between the days `first` and `last` asks of `x` itself: from the first one's midnight to before the midnight after
+/// the last, by the clock of `x`'s zone. None where that clock shows one of them twice, or never.
+pub fn days_asked_of(x: &Expr, first: i32, last: i32, info: &SimplifyContext) -> Result<PreimageResult> {
+    let moment = info.get_data_type(x)?;
+    let DataType::Timestamp(unit, zone) = &moment else { return Ok(PreimageResult::None) };
+    let each = each_of(unit);
+    let midnight = |day: i64| match zone.as_deref().filter(|z| !is_utc(z)) {
+        Some(zone) => shown(day * DAY, each, zone.parse().ok()?),
+        None => (day * DAY).checked_mul(each),
+    };
+    let (Some(from), Some(to)) = (midnight(first.into()), midnight(last as i64 + 1)) else { return Ok(PreimageResult::None) };
+    let at = Expr::Literal(ScalarValue::Int64(Some(from)).cast_to(&moment)?, None);
+    asked_of(x, &at, info, &|_, _| Some((from, to)))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]

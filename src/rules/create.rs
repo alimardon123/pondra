@@ -914,7 +914,7 @@ pub fn carried(c: &ast::CreateTable) -> Result<(Vec<crate::rules::Expect>, Vec<(
         _ => None,
     }) {
         Some(j) => {
-            let c: Carried = serde_json::from_str(&j).context("a CREATE TABLE's checks")?;
+            let c: Carried = crate::from_json::read(&j).context("a CREATE TABLE's checks")?;
             Ok((c.expect, c.links))
         }
         None => Ok((vec![], vec![])),

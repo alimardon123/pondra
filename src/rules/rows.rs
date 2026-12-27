@@ -40,22 +40,51 @@ pub(crate) fn values_of(q: &ast::Query) -> Option<&ast::Values> {
 }
 
 /// Is a query its body alone: no WITH, ORDER BY, LIMIT, FETCH, pipe (`|>`) or the like?
-pub(crate) fn only_body(q: &ast::Query) -> bool {
+fn only_body(q: &ast::Query) -> bool {
     let ast::Query { with, body: _, order_by, limit_clause, fetch, locks, for_clause, settings, format_clause, pipe_operators } = q;
     with.is_none() && order_by.is_none() && limit_clause.is_none() && fetch.is_none() && locks.is_empty() && for_clause.is_none() && settings.is_none() && format_clause.is_none() && pipe_operators.is_empty()
 }
 
-/// A query's text, parsed as every look at an INSERT's rows reads it: sqlparser's generic dialect, one query. A caller that
-/// holds the tree passes it on instead (`change::Upsert::parsed`), so a statement's rows are parsed once.
-pub(crate) fn query(text: &str) -> Result<Box<ast::Query>> {
-    Ok(crate::parsed::query(text)?)
+/// A query's text, parsed as every look at an INSERT's rows reads it: sqlparser's generic dialect, one query. The tree is
+/// the one the statement keeps of the text (`write::rows_text`), else made here. A caller that holds it passes it on
+/// instead (`change::Upsert::parsed`), so a statement's rows are parsed once.
+pub(crate) fn query(text: &str) -> Result<Tree> {
+    let kept = crate::parsed::already(text).filter(|p| one(p).is_some());
+    Ok(match kept {
+        Some(p) => Tree::Kept(p),
+        None => Tree::Made(crate::parsed::query(text)?),
+    })
 }
 
-/// The rows of a query's text that is only `VALUES`: the text is parsed, then `values_of` asks the parse.
-pub(crate) fn plain_values(query: &str) -> Option<ast::Values> {
-    let q = self::query(query).ok()?;
-    values_of(&q).cloned()
+/// A query's tree (`query`): the statement's own of its text, or one made for the look.
+pub(crate) enum Tree {
+    Kept(crate::context::Parsed),
+    Made(Box<ast::Query>),
 }
+
+impl std::ops::Deref for Tree {
+    type Target = ast::Query;
+    fn deref(&self) -> &ast::Query {
+        match self {
+            Tree::Kept(p) => one(p).expect("`query` keeps a parse of one query"),
+            Tree::Made(q) => q,
+        }
+    }
+}
+
+/// The query a text's parse is, when it is one query.
+fn one(p: &crate::context::Parsed) -> Option<&ast::Query> {
+    match p.as_ref() {
+        Ok(stmts) => match stmts.as_slice() {
+            [ast::Statement::Query(q)] => Some(q),
+            _ => None,
+        },
+        Err(_) => None,
+    }
+}
+
+/// Is a query's text only `VALUES` (`values_of`)?
+pub(crate) fn plain_values(text: &str) -> bool { query(text).is_ok_and(|q| values_of(&q).is_some()) }
 
 /// A query that is one row of `VALUES`: its rows can't hold a key twice (`change::merge` asks nothing more of them).
 pub(crate) fn one_row(q: &ast::Query) -> bool { values_of(q).is_some_and(|v| v.rows.len() == 1) }
@@ -165,6 +194,14 @@ pub(crate) enum Whole<'q> {
 }
 
 impl Whole<'_> {
+    /// How many values the rows of a `VALUES` hold; none for a query's text.
+    pub(crate) fn cells(&self) -> usize {
+        match self {
+            Whole::Values(columns, rows) => columns.len() * rows.len(),
+            Whole::Sql(_) => 0,
+        }
+    }
+
     /// The rows' text, as `rows_for` gives it (`VALUES (…), (…)`, wrapped when the columns name the delete marker).
     pub(crate) fn sql(&self) -> String {
         match self {
@@ -393,7 +430,7 @@ mod tests {
         assert_eq!(rows_width("VALUES (1) ORDER BY 1"), None);
         // (nor are the rows a LIMIT, an OFFSET, a pipe or a WITH takes some of, or makes: an INSERT that names its columns stored them all)
         for rest in ["VALUES (1), (2) LIMIT 1", "VALUES (1), (2) OFFSET 1", "VALUES (1), (2) FETCH FIRST 1 ROW ONLY", "VALUES (1), (2) |> LIMIT 1", "WITH x AS (SELECT 1) VALUES (1)"] {
-            assert!(values_of(&parsed(rest)).is_none() && rows_width(rest).is_none() && plain_values(rest).is_none(), "{rest}");
+            assert!(values_of(&parsed(rest)).is_none() && rows_width(rest).is_none() && !plain_values(rest), "{rest}");
         }
         assert!(one_row(&parsed("VALUES (1, 'a')")) && !one_row(&parsed("VALUES (1), (2)")) && !one_row(&parsed("SELECT 1")) && !one_row(&parsed("VALUES (1) ORDER BY 1")));
         assert!(defaulted(&parsed("VALUES (1, DEFAULT), (2, DEFAULT)"), 1) && !defaulted(&parsed("VALUES (1, DEFAULT), (2, 3)"), 1));
