@@ -27,8 +27,9 @@ the lists of kept rows, not of the rows, and only in a statement whose WITH writ
 This holds for all that a write changed, and not only for the table it names. A `DELETE` whose `ON DELETE CASCADE` took other rows was
 seen by a later part that read those.
 
-What another statement of the same transaction wrote meanwhile would be lost, so none runs: it is refused (55006). A client sends one
-statement at a time, so this meets only a program that shares one session between two requests.
+What another statement of the same transaction wrote meanwhile would be lost, and a `COMMIT` would leave the statement's rows out, so both
+wait until they are back (`txn::all_there`). A client sends one statement at a time, so this meets only a program that shares one session
+between two requests.
 
 ## A write after a write
 

@@ -19877,21 +19877,29 @@ mod tests {
             assert!(rows("WITH d AS (DELETE FROM t WHERE id = 1 RETURNING id) SELECT 1 / (n - n) FROM t").await.is_err());
             rows("ROLLBACK TO a").await.unwrap();
             assert_eq!(rows("SELECT sum(n) FROM t").await.unwrap(), "615");
-            // a part dropped midway: out of sight meanwhile, when another statement is refused (55006), and back after
-            in_named(&app, "s", async {
-                let began = crate::txn::as_began().unwrap();
-                in_session(&app, "s", "DELETE FROM t WHERE id > 1").await.unwrap();
-                let read = crate::txn::reading_as(&began, async {
-                    assert_eq!(in_session_rows(&app, "other", "SELECT count(*) FROM t").await.unwrap(), "3");
-                    let e = in_session(&app, "s", "INSERT INTO t VALUES (9, 9)").await.unwrap_err();
-                    assert_eq!(crate::codes::of(&e), "55006", "{e:#}");
-                    std::future::pending::<()>().await
-                });
-                assert!(tokio::time::timeout(std::time::Duration::from_secs(2), read).await.is_err());
-            }).await;
-            assert_eq!(rows("SELECT id, n FROM t").await.unwrap(), "1 210");
-            rows("COMMIT").await.unwrap();
-            assert_eq!(rows("SELECT id, n FROM t").await.unwrap(), "1 210");
+            // a part dropped midway: out of sight meanwhile, and back after. Another statement of the session waits for that, and so does its COMMIT
+            for (wrote, then, answer) in [("DELETE FROM t WHERE id > 1", "UPDATE t SET n = n + 0 WHERE id = 1 RETURNING n", "210"), ("UPDATE t SET n = 220 WHERE id = 1", "COMMIT", "")] {
+                in_named(&app, "s", async {
+                    let began = crate::txn::as_began().unwrap();
+                    in_session(&app, "s", wrote).await.unwrap();
+                    let aside = tokio::sync::Notify::new();
+                    let read = crate::txn::reading_as(&began, async {
+                        assert_eq!(in_session_rows(&app, "other", "SELECT count(*) FROM t").await.unwrap(), "3");
+                        aside.notify_one();
+                        std::future::pending::<()>().await
+                    });
+                    let after = async {
+                        aside.notified().await;
+                        let started = std::time::Instant::now();
+                        assert_eq!(in_session_rows(&app, "s", then).await.unwrap(), answer, "{then}");
+                        assert!(started.elapsed().as_millis() > 500, "{then} waited for the read to end");
+                    };
+                    let (read, ()) = tokio::join!(tokio::time::timeout(std::time::Duration::from_secs(1), read), after);
+                    assert!(read.is_err());
+                }).await;
+            }
+            assert_eq!(rows("SELECT id, n FROM t").await.unwrap(), "1 220");
+            rows("BEGIN").await.unwrap();
             // two parts that change one row, added or changed by the first: refused, with nothing written
             for sql in [
                 "WITH a AS (UPDATE t SET n = 1 WHERE id = 1) DELETE FROM t WHERE id = 1",
@@ -19901,7 +19909,8 @@ mod tests {
                 let e = in_session(&app, "s", sql).await.unwrap_err();
                 assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
             }
-            assert_eq!(rows("SELECT id, n FROM t").await.unwrap(), "1 210");
+            assert_eq!(rows("SELECT id, n FROM t").await.unwrap(), "1 220");
+            rows("ROLLBACK").await.unwrap();
             // a table the transaction made, whose rows go in files of its own
             rows("BEGIN").await.unwrap();
             rows("CREATE TABLE mine AS SELECT 1 AS id").await.unwrap();
