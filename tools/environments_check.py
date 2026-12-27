@@ -1054,7 +1054,7 @@ def layout_b_check(bin, work, port):
             made_code == 0 and rows(dev, "SELECT id FROM sales.big ORDER BY id", "sales_pr_1") == [(2,)] or made[-600:]
         diff_code, diffed = cli("diff", "pr-1", token=dev_tok, ok=None)
         checks["pondra diff pr-1 with ci's token on dev: the new view, against prod's objects read through its attachment there (exit 0)"] = \
-            diff_code == 0 and "- `+` objects/sales/big.sql" in diffed and "Objects: prod can't" not in diffed or diffed[-800:]
+            diff_code == 0 and "- `+` `objects/sales/big.sql`" in diffed and "Objects: prod can't" not in diffed or diffed[-800:]
 
         # prod: ci_prod applies the merged files; the dev token is refused there.
         prod_tok = gh_given(gh_log, "secret", "set", "PONDRA_PROD_TOKEN", "--env", "sales-prod")
@@ -1448,7 +1448,7 @@ def withheld_check(bin, work, port, root):
         for u in users:
             got = counts(u + "_b")
             checks[f"{u}'s branch has the rows of what {u} reads whole in prod, and no other: {got}"] = got == want[u]
-        named = dict(rows(prod, "SELECT name, without_rows FROM pondra.databases"))
+        named = {r["name"]: r.get("without_rows") for r in prod.q("SELECT name, without_rows FROM pondra.databases")}  # (a null is left out of its row)
         checks["pondra.databases names the tables a branch has no rows of (`pondra diff` leaves them out): %s" % named] = \
             named["ann_b"] == "hr.by_note, hr.pay, hr.people" and named["cat_b"] is None and named["wprod"] is None
         folder = lambda u: rows(prod, f"SELECT location FROM pondra.databases WHERE name = '{u}_b'")[0][0]

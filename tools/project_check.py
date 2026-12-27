@@ -629,7 +629,7 @@ def project_check(bin, work, port, checks):
     q("orders_by_channel", "INSERT INTO sales.orders VALUES (100, 5.0, 'web')")
     q("orders_by_channel", "DELETE FROM sales.orders WHERE id = 1")
     diff = pondra("diff")
-    checks["pondra diff: the branch's new object and its rows apart from prod's"] = "`+` objects/sales/by_channel.sql" in diff and "| sales.orders | 1 | 0 | 1 |" in diff
+    checks["pondra diff: the branch's new object and its rows apart from prod's"] = "`+` `objects/sales/by_channel.sql`" in diff and "| `sales.orders` | 1 | 0 | 1 |" in diff
     if not checks["pondra diff: the branch's new object and its rows apart from prod's"]:
         checks["(diff)"] = diff
     # Changes made in the database outside an apply (ADR-060 §7): a table renamed, a column renamed in it, a view made,
@@ -643,7 +643,7 @@ def project_check(bin, work, port, checks):
     q("orders_by_channel", "CREATE OR REPLACE VIEW sales.big AS SELECT * FROM sales.orders WHERE total > 60")
     changed = pondra("diff")
     checks["pondra diff after the branch changed sales.big: prod's skill that says it uses sales.big is listed"] = \
-        "Files that use what changed:" in changed and "- `files/skills/big/SKILL.md` uses sales.big" in changed
+        "Files that use what changed:" in changed and "- `files/skills/big/SKILL.md` uses `sales.big`" in changed
     if not checks["pondra diff after the branch changed sales.big: prod's skill that says it uses sales.big is listed"]:
         checks["(diff files)"] = changed
     deadline = time.time() + 20
@@ -1035,7 +1035,7 @@ def project_check(bin, work, port, checks):
     # its rows are compared; the file is put back after the checks.
     views = os.path.join(proj, "objects/sales/views.sql")
     views_before = open(views).read()
-    write("objects/sales/views.sql", re.sub(r"CREATE VIEW sales\.big AS .*?;", "CREATE VIEW sales.big AS SELECT * FROM sales.orders WHERE amount > 150;",
+    write("objects/sales/views.sql", re.sub(r"CREATE VIEW sales\.big AS .*?;", "CREATE VIEW sales.big AS SELECT * FROM sales.orders WHERE total > 150;",
                                             views_before, count=1, flags=re.S))
     first = job(dev_now, "ci", "pull-request", "12")
     body = ours()[0]["body"] if ours() else ""
@@ -1091,6 +1091,7 @@ def project_check(bin, work, port, checks):
     if not checks["pondra ci release prod, where a plan waits for an approval: exit 0, the notice and `pondra approve` said; approved, the next run applies it (exit 0) and sales.ci_waits is made"]:
         checks["(ci release)"] = [waits.returncode, said[-600:], released.returncode, released.stdout[-300:] + released.stderr[-300:]]
     q("prod", "ALTER DATABASE prod SET (approval = false)")
+    q("prod", "REVOKE APPROVE ON DATABASE prod FROM ci_approver")  # (`pondra status --all`, below, says that nobody holds it)
 
     # A second project in a folder of this repository (finance: its own pondra.toml, prod approved in Pondra, so the
     # approval is asked in GitHub never). Its users are its own; its workflow is written at the repository's root beside
