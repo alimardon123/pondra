@@ -57,7 +57,7 @@ statement error where its body holds one aggregate
 SELECT mc_two(x) OVER () FROM mc_t
 
 statement error 42809
-SELECT mc_sub(x) OVER () FROM mc_t
+SELECT mc_sub(x) OVER () FROM mc_t AS q
 
 statement ok
 CREATE FUNCTION mc_f(v INT) RETURNS INT LANGUAGE sql AS $$ SELECT v + 1 $$

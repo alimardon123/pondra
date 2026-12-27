@@ -349,6 +349,20 @@ pub(crate) async fn answer<H: crate::front::Host + ?Sized>(host: &H, ask: Ask) -
     }
 }
 
+/// `SELECT DISTINCT i FROM t ORDER BY 1`, a pivot's question, as `SELECT DISTINCT CAST(i AS VARCHAR), i FROM t ORDER BY 1`: values
+/// that compare as equal and are written apart (a month and 30 days) are a column each, as DuckDB's, in their texts' order.
+fn beside_its_text(sql: &str) -> Option<String> {
+    let mut q = crate::parsed::query(sql).ok()?;
+    let SetExpr::Select(s) = &mut *q.body else { return None };
+    let [SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }] = &s.projection[..] else { return None };
+    if !matches!(s.distinct, Some(Distinct::Distinct)) {
+        return None;
+    }
+    let text = crate::text::cast(e.clone(), DataType::Varchar(None));
+    s.projection.insert(0, SelectItem::UnnamedExpr(text));
+    Some(crate::text::print(&q))
+}
+
 async fn answered<H: crate::front::Host + ?Sized>(host: &H, sql: &str, values: bool) -> Result<Vec<Column>> {
     let df = host.ask(sql).await?;
     if !values {
@@ -365,8 +379,12 @@ async fn answered<H: crate::front::Host + ?Sized>(host: &H, sql: &str, values: b
     let of = field.data_type();
     let by_text = of.is_nested() || crate::engine::bytes(of) || matches!(of, DataType::Interval(_) | DataType::Duration(_));
     let text = datafusion::logical_expr::cast(datafusion::logical_expr::ident(field.name()), DataType::Utf8).alias("value");
-    let df = if of.is_string() { df } else { df.select(vec![text])? };
-    let mut out = Vec::new();
+    let df = match beside_its_text(sql).filter(|_| by_text) {
+        Some(sql) => host.ask(&sql).await?,
+        None if of.is_string() => df,
+        None => df.select(vec![text])?,
+    };
+    let mut out: Vec<Column> = Vec::new();
     for b in host.collect(df).await? {
         let col = datafusion::arrow::compute::cast(b.column(0), &DataType::Utf8)?;
         let col = col.as_any().downcast_ref::<datafusion::arrow::array::StringArray>().context("a pivot's values as text")?;
@@ -391,6 +409,15 @@ mod tests {
         let SetExpr::Select(s) = &*q.body else { panic!("{sql}") };
         let Some(Ask::Names { said, tables, .. }) = asks.names(&s.from, false) else { return None };
         Some([said.join(" "), tables.join(" ")].join("; "))
+    }
+
+    #[test]
+    fn a_pivots_values_are_asked_beside_their_texts() {
+        let asked = |sql: &str| beside_its_text(sql);
+        assert_eq!(asked("SELECT DISTINCT i FROM t ORDER BY 1").as_deref(), Some("SELECT DISTINCT CAST(i AS VARCHAR), i FROM t ORDER BY 1"));
+        assert_eq!(asked("WITH a AS (SELECT 1 AS i) SELECT DISTINCT a.i AS v FROM a ORDER BY v DESC").as_deref(),
+            Some("WITH a AS (SELECT 1 AS i) SELECT DISTINCT CAST(a.i AS VARCHAR), a.i AS v FROM a ORDER BY v DESC"));
+        assert_eq!(asked("SELECT i FROM t"), None);
     }
 
     #[test]

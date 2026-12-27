@@ -44,7 +44,7 @@ PIVOT pv_pe ON x IS NULL, i > 1 USING count(*)
 NULL 1 1
 
 statement ok
-CREATE TABLE pv_un (name VARCHAR, value INT, a INT, b INT)
+CREATE TABLE pv_un (n VARCHAR, v INT, a INT, b INT)
 
 statement ok
 INSERT INTO pv_un VALUES ('n', 5, 1, 2)
