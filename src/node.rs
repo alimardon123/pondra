@@ -1814,6 +1814,62 @@ mod tests {
         }
     }
 
+    /// A table of files is what the statement before found it to be only while their listing says the same of each of them (invariant
+    /// 691): a file written anew, with as many bytes or with other columns, one more in the folder and one gone are the next statement's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_of_files_is_found_anew_once_one_of_them_changes() {
+        use crate::ledger::Charged;
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        let dir = std::env::temp_dir().join(format!("pondra-seen-files-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = dir.display().to_string();
+        let run = |sql: String| { let (app, node) = (&app, &node); async move { crate::ext::scope(true, run_sql(app, node, &sql)).await.unwrap() } };
+        let kept = || app.lake.state::<crate::seen_files::Kept>().unwrap().held();
+        // (a file as one written a minute ago is, and later each time)
+        let ago = std::cell::Cell::new(60);
+        let settle = |name: &str| {
+            ago.set(ago.get() - 1);
+            let then = std::time::SystemTime::now() - std::time::Duration::from_secs(ago.get());
+            std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(then).unwrap();
+        };
+        let write = |name: &str, query: &str| run(format!("COPY ({query}) TO '{at}/{name}'"));
+        let sum = || run(format!("SELECT count(*), sum(n) FROM '{at}/*.parquet'"));
+        write("a.parquet", "SELECT i AS n FROM generate_series(1, 10) g(i)").await;
+        assert_eq!(sum().await, "10 55");
+        assert_eq!(kept(), 0, "just written: another write may give it the same time");
+        settle("a.parquet");
+        assert_eq!(sum().await, "10 55");
+        let one = kept();
+        assert!(one > 0, "it stands still now");
+        assert_eq!(sum().await, "10 55");
+        assert_eq!(kept(), one, "found once");
+        write("a.parquet", "SELECT i + 1 AS n FROM generate_series(1, 10) g(i)").await;
+        assert_eq!(sum().await, "10 65", "written anew");
+        settle("a.parquet");
+        assert_eq!(sum().await, "10 65");
+        write("b.parquet", "SELECT i AS n FROM generate_series(1, 5) g(i)").await;
+        settle("b.parquet");
+        assert_eq!((sum().await, sum().await), ("15 80".to_string(), "15 80".to_string()), "one more file");
+        std::fs::remove_file(dir.join("a.parquet")).unwrap();
+        assert_eq!(sum().await, "5 15", "and one less");
+        write("b.parquet", "SELECT 'x' AS t, 2 AS u").await;
+        settle("b.parquet");
+        assert_eq!(run(format!("SELECT * FROM '{at}/*.parquet'")).await, "x 2", "other columns");
+        // (what a CSV's bytes show of it, its delimiter and its types, is kept with it)
+        for (text, sum) in [("a;b\n1;2\n", "3"), ("a,b\n3,4\n", "7"), ("a|b\n1.5|2\n", "3.5")] {
+            std::fs::write(dir.join("c.csv"), text).unwrap();
+            settle("c.csv");
+            for _ in 0..2 {
+                assert_eq!(run(format!("SELECT a + b FROM '{at}/c.csv'")).await, sum, "{text}");
+            }
+        }
+        // (a table over files, its columns declared; a caller's own types of the same file are another table)
+        let typed = |t: &str| run(format!("SELECT arrow_typeof(a) FROM read_csv('{at}/c.csv', types => {{'a': '{t}'}})"));
+        assert_eq!((typed("DOUBLE").await, typed("VARCHAR").await, typed("DOUBLE").await), ("Float64".to_string(), "Utf8View".to_string(), "Float64".to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A changed table's old rows are listed once for the reads that find the same ones (invariant 658): the list is another's after a
     /// further change, a purge, or another table made under the name, and a read of an earlier moment never takes a later one's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

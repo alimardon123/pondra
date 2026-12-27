@@ -1331,8 +1331,16 @@ pub(crate) fn named(fields: &[FieldRef]) -> Vec<(String, String)> { fields.iter(
 /// gives None when columns are declared, as the caller's words for it). `places` is `listed`'s. The spec returned is
 /// `spec` with what its files show (`file_shape::settled`: a CSV's delimiter, comment mark and header line, when not given):
 /// the one the rows are read with.
-pub async fn files_table(state: &SessionState, spec: &Spec, declared: Option<Vec<FieldRef>>, hive_types: &[FieldRef], types: Option<&[(String, DataType)]>, places: &(dyn Fn(&str) -> Vec<Path> + Sync), none: impl Fn(&str) -> Option<anyhow::Error>) -> Result<(Vec<(String, String)>, Vec<DataFile>, Spec)> {
-    let mut found = listed(state, spec, places, &none).await?; // (declared: none yet is an empty table)
+pub async fn files_table(state: &SessionState, spec: &Spec, declared: Option<Vec<FieldRef>>, hive_types: &[FieldRef], types: Option<&[(String, DataType)]>, places: &(dyn Fn(&str) -> Vec<Path> + Sync), none: impl Fn(&str) -> Option<anyhow::Error>) -> Result<Table> {
+    let found = listed(state, spec, places, none).await?; // (declared: none yet is an empty table)
+    table_of(state, spec, found, declared, hive_types, types).await
+}
+
+/// What a table of files is found to be: its columns, its data files, and its spec with what the files show.
+pub type Table = (Vec<(String, String)>, Vec<DataFile>, Spec);
+
+/// `files_table` of the files `listed` gave.
+pub(crate) async fn table_of(state: &SessionState, spec: &Spec, mut found: Vec<Found>, declared: Option<Vec<FieldRef>>, hive_types: &[FieldRef], types: Option<&[(String, DataType)]>) -> Result<Table> {
     if found.is_empty() {
         return Ok(([named(declared.as_deref().unwrap_or_default()), named(hive_types)].concat(), vec![], spec.clone()));
     }

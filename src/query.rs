@@ -1942,6 +1942,34 @@ impl Pruned {
         }
         Ok(plan)
     }
+
+    /// A table of files outside the lake, scanned in the statement's own plan as `plain_scan` does an own table's; None: `planned`
+    /// reads it (deleted rows, a format with a reader of its own, no file left). A query of its own for each such table was a
+    /// quarter of the time before the first row of TPC-H's queries over files.
+    async fn outside(&self, state: &dyn datafusion::catalog::Session, spec: &crate::ext_spec::Spec, files: &[DataFile], asked: &[usize]) -> datafusion::error::Result<Option<Arc<dyn datafusion::physical_plan::ExecutionPlan>>> {
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let schema = &self.facts.schema;
+        let table = crate::ext::plain(&files.iter().collect::<Vec<_>>(), schema, spec, self.meta.outside.as_ref(), self.cuts().as_deref()).map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
+        let Some(table) = table else { return Ok(None) };
+        let read = table.schema(); // (its partition's columns last; a column with its table's id, which the plan above doesn't know, isn't `schema`'s)
+        let places: Option<Vec<usize>> = asked.iter().map(|&i| read.index_of(schema.field(i).name()).ok().filter(|&j| read.field(j) == schema.field(i))).collect();
+        match places {
+            Some(places) => Ok(Some(table.scan(state, Some(&places), &[], None).await?)),
+            None => Ok(None),
+        }
+    }
+
+    /// `plan` as this scan's share of the table, where the query is spread.
+    fn shared(&self, plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>, asked: &[usize]) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        let Some((rows, _)) = self.share else { return Ok(plan) };
+        // (with each column's distinct values and range, from the catalog: an aggregate over a
+        // slice then knows it puts out a few groups, not a row per row — `guard.rs` weighs that)
+        let stats = self.sized().0;
+        let columns = Some(asked.iter().map(|&i| stats.column_statistics[i].clone()).collect());
+        Ok(Arc::new(crate::spmd::ShareExec::new(plan, &self.name, rows, self.range.as_ref().map(|r| r.column.clone()), columns)?))
+    }
 }
 
 #[async_trait::async_trait]
@@ -1977,6 +2005,11 @@ impl TableProvider for Pruned {
         let asked = projection.unwrap_or(&all);
         let entry = |files| { let mut entry = (*self.meta).clone(); entry.files = files; entry.sealed = None; entry };
         let plain = async |files, upto| plain_scan(&self.lake, state, &self.name, &self.meta, files, upto, projection, &filters, self.sized().1, self.cuts()).await.map_err(e);
+        if let (Some(spec), None, None) = (&self.meta.ext, &self.deleted, &range) {
+            if let Some(plan) = self.outside(state, spec, &files, asked).await? {
+                return self.shared(plan, asked);
+            }
+        }
         let plan = match (self.deleted.is_none() && self.meta.key.is_empty() && self.meta.ext.is_none() && crate::hot::of(&self.lake).on(), range) {
             (true, None) => plain(files, self.upto).await?,
             // (nothing is sifted out of the files that are all its own: only out of those a cut goes through, and of the log)
@@ -1994,12 +2027,7 @@ impl TableProvider for Pruned {
             }
             (false, range) => self.planned(&entry(files), range, asked, self.upto, &self.scope, state.config()).await?,
         };
-        let Some((rows, _)) = self.share else { return Ok(plan) };
-        // (with each column's distinct values and range, from the catalog: an aggregate over a
-        // slice then knows it puts out a few groups, not a row per row — `guard.rs` weighs that)
-        let stats = self.sized().0;
-        let columns = Some(asked.iter().map(|&i| stats.column_statistics[i].clone()).collect());
-        Ok(Arc::new(crate::spmd::ShareExec::new(plan, &self.name, rows, self.range.as_ref().map(|r| r.column.clone()), columns)?))
+        self.shared(plan, asked)
     }
 }
 

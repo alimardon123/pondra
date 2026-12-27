@@ -662,6 +662,28 @@ async fn resolve(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Resu
     crate::ext_names::formats_into(lake, &ctx, &spec.format).await?; // (a format an installed extension adds: its part, step 15-6)
     let state = ctx.state();
     file_format(spec, &state)?; // (a format or an option no file is read by is refused before anything is registered)
+    for u in &spec.urls {
+        register(lake, u, scope).await?;
+    }
+    let undeclared = !spec.options.contains_key("columns");
+    let found = crate::ext_names::listed(&state, spec, &lake_places(lake), |u| undeclared.then(|| crate::codes::coded("42P01", format!("no file matches {}", shown(lake, u))))).await?;
+    // (an extension's format may read the same bytes another way from its next version on)
+    let kept = (state.config().get_extension::<crate::ext_names::Formats>().is_none()).then(|| lake.state::<crate::seen_files::Kept>()).transpose()?;
+    let name = crate::ext_names::name(spec);
+    let (columns, files, settled) = match kept.as_ref().and_then(|k| k.of(&name, &found)) {
+        Some(table) => table,
+        None => {
+            let listed = found.iter().map(|f| f.object.clone()).collect();
+            let table = found_to_be(&state, spec, found).await?;
+            kept.inspect(|k| k.put(name, listed, &table));
+            table
+        }
+    };
+    Ok({ let mut entry = TableMeta::with_columns(columns); entry.files = files; entry.ext = Some(settled); entry }) // (what the files show: the rows are read with it)
+}
+
+/// The table that a spec's files, listed as `found`, are read as.
+async fn found_to_be(state: &datafusion::execution::SessionState, spec: &Spec, found: Vec<crate::ext_names::Found>) -> Result<crate::ext_names::Table> {
     // Columns declared (`columns => {'id': 'BIGINT', …}`, CREATE EXTERNAL TABLE's): the table's.
     let declared = match spec.options.get("columns") {
         Some(c) => Some(crate::write::declared(c).await?),
@@ -673,12 +695,7 @@ async fn resolve(lake: &Lake, spec: &Spec, scope: &crate::rights::Scope) -> Resu
         Some(c) => crate::write::declared(c).await?,
         None => vec![],
     };
-    for u in &spec.urls {
-        register(lake, u, scope).await?;
-    }
-    let undeclared = declared.is_none();
-    let (columns, files, settled) = crate::ext_names::files_table(&state, spec, declared, &hive_types, types_of(spec).await?.as_deref(), &lake_places(lake), |u| undeclared.then(|| crate::codes::coded("42P01", format!("no file matches {}", shown(lake, u))))).await?; // (declared: none yet is an empty table)
-    Ok({ let mut entry = TableMeta::with_columns(columns); entry.files = files; entry.ext = Some(settled); entry }) // (what the files show: the rows are read with it)
+    crate::ext_names::table_of(state, spec, found, declared, &hive_types, types_of(spec).await?.as_deref()).await
 }
 
 /// The files a spec's path names, as `resolve` lists them (a glob, or a folder's files of the
@@ -698,6 +715,14 @@ pub(crate) async fn objects(lake: &Lake, spec: &Spec, scope: &crate::rights::Sco
 /// Whether `read` reads a spec's files with `scan::read`, which reads a member's splits of them by byte ranges
 /// (`scan::Ranges`, step 11.9): another engine's table, a share, a Parquet file table. Other readers read files whole.
 pub fn ranged(spec: &Spec) -> bool { crate::table_formats::is(&spec.format) || matches!(spec.format.as_str(), "share" | "parquet") }
+
+/// `files` of an `ext:` table as a table that the statement's own plan scans (`scan::plain`); None: `read` plans their rows.
+pub fn plain(files: &[&DataFile], schema: &datafusion::arrow::datatypes::SchemaRef, spec: &Spec, table: Option<&crate::scan::Table>, cuts: Option<&crate::scan::Ranges>) -> Result<Option<crate::scan::Files>> {
+    match ranged(spec) && source(&spec.format).is_none_or(|s| s.read.is_none()) {
+        true => crate::scan::plain(files, schema, table, cuts),
+        false => Ok(None),
+    }
+}
 
 /// The rows of `files` of an `ext:` table, as `schema`: DataFusion's own readers, without the hot
 /// columns (outside the lake, a file may change under the same name). Parquet and the other files

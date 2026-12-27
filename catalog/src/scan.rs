@@ -331,6 +331,51 @@ pub fn read<'a>(ctx: &'a datafusion::prelude::SessionContext, files: &'a [&'a cr
 /// `read`'s body, as its box polls it.
 async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::data_file::DataFile], schema: &SchemaRef, table: Option<&Table>) -> Result<datafusion::prelude::DataFrame> {
     use datafusion::prelude::{cast, coalesce, ident, when};
+    let url = url_of(&files.first().context("no files")?.path)?;
+    let store = ObjectStoreUrl::parse(&url[..url::Position::BeforePath])?;
+    let lists: Vec<Vec<Delete>> = files.iter().map(|f| f.outside.as_ref().map(|o| o.deletes.clone()).unwrap_or_default()).collect();
+    let mut left = vec![];
+    for (f, gone) in files.iter().zip(gone(ctx, &lists).await?) {
+        let counted = match gone.is_some() && f.outside.as_ref().is_none_or(|o| o.rows.is_none()) {
+            true => Some(footer_rows(ctx, &store, &key_of(&f.path, &url)?, f.bytes).await?),
+            false => None,
+        };
+        left.push((gone, counted));
+    }
+    let cuts = ctx.state_ref().read().config().get_extension::<Ranges>(); // (a spread query's member: its splits, `query::Pruned`)
+    let df = ctx.read_table(Arc::new(laid(files, schema, table, left, cuts.as_deref())?))?;
+    let df = if by_value(files) { without_equal(ctx, df, files, table).await? } else { df };
+    let columns = schema.fields().iter().map(|f| {
+        let read = match lineage(f, table) {
+            // (NULL in a file whose table gave its rows no ids, whatever its columns say)
+            Some(i) => when(ident(FIRST).is_not_null(), coalesce(vec![ident(f.name()), if i == 0 { ident(FIRST) + ident(ROW) } else { ident(SEQ) }])).end()?,
+            None => ident(f.name()),
+        };
+        Ok(cast(read, f.data_type().clone()).alias(f.name()))
+    }).collect::<Result<Vec<_>>>()?;
+    Ok(df.select(columns)?)
+}
+
+/// `read`'s files as a table that a plan scans itself, with no query of their own; None: their rows take more than a scan
+/// (deleted rows, row ids). The scan has `schema`'s columns, its partition's last.
+pub fn plain(files: &[&crate::data_file::DataFile], schema: &SchemaRef, table: Option<&Table>, cuts: Option<&Ranges>) -> Result<Option<Files>> {
+    let deletes = files.iter().any(|f| f.outside.as_ref().is_some_and(|o| !o.deletes.is_empty()));
+    if deletes || schema.fields().iter().any(|f| lineage(f, table).is_some()) {
+        return Ok(None);
+    }
+    laid(files, schema, table, vec![(None, None); files.len()], cuts).map(Some)
+}
+
+/// Do rows deleted by their values apply to `files`?
+fn by_value(files: &[&crate::data_file::DataFile]) -> bool { files.iter().any(|f| f.outside.iter().flat_map(|o| o.deletes.iter()).any(|d| matches!(d, Delete::Equality { .. }))) }
+
+/// Which of Iceberg v3's row lineage columns (`LINEAGE_IDS`) `f` is: a row's `_row_id` as stored, or where it
+/// stores none its file's first id plus its place there; its last update's sequence number as stored, or its file's. A
+/// file with no first id (from before the table was v3) has neither.
+fn lineage(f: &Field, table: Option<&Table>) -> Option<usize> { table?.field_ids.get(f.name()).and_then(|id| LINEAGE_IDS.iter().position(|l| l == id)) }
+
+/// `files` as a scan of them: `left` is each one's deleted rows, and its count of rows where neither its entry nor its table has one.
+fn laid(files: &[&crate::data_file::DataFile], schema: &SchemaRef, table: Option<&Table>, left: Vec<(Option<Arc<Vec<u64>>>, Option<u64>)>, cuts: Option<&Ranges>) -> Result<Files> {
     let first = files.first().context("no files")?;
     let url = url_of(&first.path)?;
     let store = ObjectStoreUrl::parse(&url[..url::Position::BeforePath])?;
@@ -343,13 +388,9 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
     };
     let file_schema = Arc::new(Schema::new(schema.fields().iter().filter(|f| !partition.contains(f.name())).map(with_id).collect::<Vec<_>>()));
     let mut partition_fields = partition.iter().map(|p| field(p)).collect::<Result<Vec<_>>>()?;
-    let equality = files.iter().any(|f| f.outside.iter().flat_map(|o| o.deletes.iter()).any(|d| matches!(d, Delete::Equality { .. })));
+    let equality = by_value(files);
     let parted = equality && files.iter().any(|f| part_of(f).is_some());
-    // Iceberg v3's row lineage, where `schema` has its columns (`LINEAGE_IDS`): a row's `_row_id` as stored, or where it
-    // stores none its file's first id plus its place there; its last update's sequence number as stored, or its file's. A
-    // file with no first id (from before the table was v3) has neither.
-    let lineage = |f: &FieldRef| ids.get(f.name()).and_then(|id| LINEAGE_IDS.iter().position(|l| l == id));
-    let lineaged = schema.fields().iter().any(|f| lineage(f).is_some());
+    let lineaged = schema.fields().iter().any(|f| lineage(f, table).is_some());
     if equality || lineaged {
         partition_fields.push(crate::scan::field(SEQ, DataType::Int64)); // (each file's data sequence number)
     }
@@ -359,11 +400,8 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
     if parted {
         partition_fields.push(crate::scan::field(PART, DataType::Utf8));
     }
-    let lists: Vec<Vec<Delete>> = files.iter().map(|f| f.outside.as_ref().map(|o| o.deletes.clone()).unwrap_or_default()).collect();
-    let gone = gone(ctx, &lists).await?;
-    let cuts = ctx.state_ref().read().config().get_extension::<Ranges>(); // (a spread query's member: its splits, `query::Pruned`)
     let mut out = vec![];
-    for (f, gone) in files.iter().zip(gone) {
+    for (f, (gone, footer)) in files.iter().zip(left) {
         let key = key_of(&f.path, &url)?;
         let values = f.outside.as_ref().map(|o| o.values.clone()).unwrap_or_default();
         let mut partition = values.iter().zip(&partition_fields).map(|((_, v), p)| Ok(ScalarValue::Utf8(v.clone()).cast_to(p.data_type())?)).collect::<Result<Vec<_>>>()?;
@@ -376,10 +414,9 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
         if parted {
             partition.push(ScalarValue::Utf8(Some(part_of(f).cloned().unwrap_or_default()))); // ("" never NULL: see `Files::plan`)
         }
-        let (rows, counted) = match (&gone, f.outside.as_ref().and_then(|o| o.rows)) {
-            (Some(_), None) => (footer_rows(ctx, &store, &key, f.bytes).await?, true),
-            (_, Some(n)) => (n, true),
-            (_, None) => (f.rows, !f.outside.as_ref().is_some_and(|o| o.guessed)),
+        let (rows, counted) = match f.outside.as_ref().and_then(|o| o.rows).or(footer) {
+            Some(n) => (n, true),
+            None => (f.rows, !f.outside.as_ref().is_some_and(|o| o.guessed)),
         };
         if counted && rows <= gone.as_ref().map_or(0, |g| g.len()) as u64 {
             continue; // (it has no row left: its partition's value would count as a min and a max)
@@ -394,29 +431,19 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
         }
         let stats = Arc::new(with_constants(statistics(f, rows, counted, gone.as_ref().map_or(0, |g| g.len()), table.is_none(), &file_schema), &constants));
         let whole = File { key, size: f.bytes, rows, partition, deleted: gone, range: None, only: None, bytes: None, stats, modified: f.modified, format: crate::file_formats::parquet(), groups: f.split_offsets.clone(), words: f.words.clone() };
-        match cuts.as_ref().and_then(|c| c.by.get(&f.path)) {
+        match cuts.and_then(|c| c.by.get(&f.path)) {
             // (a split of it: its share of the rows, and no count of them a statistic could answer for the whole file)
             Some(cut) => out.extend(cut.iter().map(|&(from, to)| File { bytes: Some((from, to)), stats: Arc::new(with_constants(share(&whole.stats, to - from, f.bytes), &constants)), ..whole.clone() })),
             None => out.push(whole),
         }
     }
-    if let Some(c) = &cuts {
+    if let Some(c) = cuts {
         c.read.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     let nested = table.map(|t| t.nested_ids.clone()).unwrap_or_default();
     let adapter = Some(Arc::new(ById { ids: ids.clone(), mapping: table.and_then(|t| t.name_mapping.as_deref()).map(name_mapping).unwrap_or_default(), nested }) as _); // (without ids too: a NULL struct's required field reads NULL, `loosened`)
     let row = lineaged.then(|| crate::file_formats::place(ROW));
-    let df = ctx.read_table(Arc::new(Files { store, file_schema, partition: partition_fields, files: out, adapter, row }))?;
-    let df = if equality { without_equal(ctx, df, files, table).await? } else { df };
-    let columns = schema.fields().iter().map(|f| {
-        let read = match lineage(f) {
-            // (NULL in a file whose table gave its rows no ids, whatever its columns say)
-            Some(i) => when(ident(FIRST).is_not_null(), coalesce(vec![ident(f.name()), if i == 0 { ident(FIRST) + ident(ROW) } else { ident(SEQ) }])).end()?,
-            None => ident(f.name()),
-        };
-        Ok(cast(read, f.data_type().clone()).alias(f.name()))
-    }).collect::<Result<Vec<_>>>()?;
-    Ok(df.select(columns)?)
+    Ok(Files { store, file_schema, partition: partition_fields, files: out, adapter, row })
 }
 
 const SEQ: &str = "__pondra_seq";

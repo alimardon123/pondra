@@ -203,3 +203,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    which file, line and value it was, so a new refusal needs no words here; an answer lost is the statement's error. What a load does beside its rows, says by
    its job, or asks of the rows of one load, belongs in `plain`'s list. A leader
    from before never gets one (`/cluster/files/together`): it would keep the rows and lose the marks. `small_files_are_loaded_in_one_commit_as_one_by_one`.
+691. **What files were found to be is believed only while a listing says they are the same** (`seen_files::Kept`, ADR-221): every statement lists the files it names,
+   and takes the columns, rows, ranges and options kept for them only where each one's name, size, time and e-tag are what they were, none more and none less. A file
+   without an e-tag, or changed less than two seconds before its listing, is never kept, nor what an extension's format reads. Who may read a file is asked before,
+   each time (`ext::check`). `cargo test --lib a_table_of_files_is_found_anew_once_one_of_them_changes`, `a_table_is_kept_for_the_listing_it_was_found_from`

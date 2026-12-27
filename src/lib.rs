@@ -485,6 +485,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod routines;
 #[cfg(feature = "lake")] mod host;
 #[cfg(feature = "lake")] mod script;
+#[cfg(feature = "lake")] mod seen_files; // (what a table of files was found to be, while its files stay the same)
 #[cfg(feature = "lake")] mod seq;
 #[cfg(feature = "lake")] use pondra_catalog::sequencer;
 #[cfg(feature = "doors")] mod server;
