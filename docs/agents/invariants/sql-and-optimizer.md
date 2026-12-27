@@ -167,8 +167,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    answers are the same (`logs/round36/keys-below-2026-11-02.txt`). Not on a spread query's slices as they are
    planned; `KeysBelow::in_step` takes a shuffled query's step's own plan, whose exchanges are its leaves.
    A join built in parts from a whole table, with no `KeysExec` on its probe side, is given a filter that holds nothing
-   (`idle_keys.rs`, the next rule): its own would be a `CASE` over the partitions, which no scan can skip by, and every
-   partition would wait for the others to make it (TPC-H q9: 157 ms with it, 124 without, from memory). A build side with
+   (`idle_keys.rs`, the next rule): its own would be a range of all its keys, which few scans can skip by where that is a whole table's, and a look in
+   one table of their bits (ADR-192: a key that is in is always found, whatever part built it; the crate's
+   `a_filter_of_all_parts_keeps_what_meets_one`), and every partition would wait for the others to make it (TPC-H q9: 157 ms with it, 124 without, from memory). A build side with
    a filter, or one collected whole, keeps its own.
    `cargo test --lib keys_below::`, `cargo test --lib idle_keys::`
 438. **An OR of ranges of one column that meet is one range** (`or_ranges.rs`): `(q >= 1 AND q <= 11) OR (q >= 10 AND
@@ -514,6 +515,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    cut a grouping before its join). Its filter gives the same rows each time (`random() < 0.5` is another draw), and the keys
    match as the join's do: under `IS NOT DISTINCT FROM` a NULL key's group is kept.
    `cargo test --release --lib a_few_keys_cut_a_big_table_before_its_join`, and `tests/forms/distinct_from.slt`
+674. **The groups a LIMIT picks before they are made are the same in every partition, and every row of theirs counts** (ADR-196,
+   `any_groups.rs`). One first batch picks them, for all partitions of one step, before any row is dropped; a step made anew (a recursive
+   query's next round) picks anew. Never in a spread query's slice: each node would pick its own, so the rule leaves those plans and `spmd::spread` refuses
+   the step. Where the first batch has fewer groups than the LIMIT asks for, no row is ever dropped, or fewer than there are would be given.
+   `a_limit_with_no_order_gives_whole_groups`, `every_row_counts_where_the_groups_are_few`, `a_query_that_says_which_groups_is_left_as_it_is`,
+   `few_groups_are_told_by_the_rows_that_bring_no_new_one`
 594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
    only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
    first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
