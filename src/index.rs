@@ -192,7 +192,7 @@ pub(crate) fn rebuild(w: &mut crate::words::Words) -> Result<Stmt> {
             loop {
                 match w.next().map(|o| o.word()).unwrap_or_default().as_str() {
                     "concurrently" | "verbose" => {}
-                    "tablespace" => return Err(crate::codes::coded("0A000", "REINDEX (TABLESPACE …): a lake has no tablespaces, its files are in its folder")),
+                    "tablespace" => return Err(crate::codes::coded("0A000", "REINDEX (TABLESPACE …): a lake has no tablespaces, leave it out")),
                     other => return Err(crate::codes::coded("42601", format!("unrecognized REINDEX option \"{other}\""))),
                 }
                 while w.0.last().is_some_and(|v| !matches!(v, crate::words::W::Sym(',' | ')'))) {
@@ -207,7 +207,7 @@ pub(crate) fn rebuild(w: &mut crate::words::Words) -> Result<Stmt> {
         let index = match w.next().map(|k| k.word()).unwrap_or_default().as_str() {
             "table" => false,
             "index" => true,
-            k @ ("schema" | "database" | "system") => return Err(crate::codes::coded("0A000", format!("REINDEX {}: REINDEX TABLE t or REINDEX INDEX i, one at a time", k.to_uppercase()))),
+            k @ ("schema" | "database" | "system") => return Err(crate::codes::coded("0A000", format!("REINDEX {}: write REINDEX TABLE t or REINDEX INDEX i, one at a time", k.to_uppercase()))),
             _ => bail!("expected TABLE or INDEX"),
         };
         let _ = w.is("concurrently");
