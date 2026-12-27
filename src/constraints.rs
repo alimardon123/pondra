@@ -897,6 +897,10 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
                 return Ok(there_already(table, &c.name));
             }
             ensure!(!taken(table, &m, &c.name), name_taken(table, &c.name, c.is_checked_unique() && index_named(table, &m, &c.name)));
+            if c.is_checked_unique() {
+                let named = crate::text::join(crate::text::split(table).0, &c.name);
+                ensure!(!crate::index::taken(lake, &named).await?, name_taken(table, &c.name, true)); // (its index is a relation of the name)
+            }
             ensure!(c.kind != Kind::PrimaryKey || (m.key.is_empty() && !m.constraints.iter().any(|k| k.kind == Kind::PrimaryKey)), "multiple primary keys for table \"{table}\" are not allowed");
             stored_of(table, &m, &c.columns)?; // (a missing column is refused before a FOREIGN KEY's parent is looked up)
             link_to(lake, table, &m, &mut c).await?; // (a FOREIGN KEY: its parent found, an id given)
@@ -1324,6 +1328,12 @@ fn is_key(table: &str, m: &TableMeta, n: &str) -> bool { !m.key.is_empty() && m.
 
 /// Is `n` the name of one that is an index in Postgres, whose name is a relation's: the key's, an enforced UNIQUE's.
 pub(crate) fn index_named(table: &str, m: &TableMeta, n: &str) -> bool { is_key(table, m, n) || m.constraints.iter().any(|c| c.name == n && c.is_checked_unique()) }
+
+/// The names of a table's own indexes: its key's, its enforced UNIQUEs'.
+pub(crate) fn index_names(table: &str, m: &TableMeta) -> Vec<String> {
+    let key = (!m.key.is_empty()).then(|| m.key_called(table));
+    key.into_iter().chain(m.constraints.iter().filter(|c| c.is_checked_unique()).map(|c| c.name.clone())).collect()
+}
 
 /// Is `n` the name of one of a table's constraints or checks, its key's among them.
 pub(crate) fn taken(table: &str, m: &TableMeta, n: &str) -> bool {

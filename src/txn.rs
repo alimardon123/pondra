@@ -2512,11 +2512,16 @@ async fn index_kept(lake: &Lake, c: crate::index::Change) -> Result<Option<Value
         (held, t.kept.dropped.iter().map(|d| d.name.clone()).collect::<Vec<String>>())
     })
     .context(NO_SESSION)?;
-    // (the lake's index names on the tables it dropped: free for it, as the drops are at COMMIT)
-    let freed: BTreeSet<String> = match dropped.is_empty() {
+    // (the lake's index names on the tables it dropped, their keys' too: free for it, as the drops are at COMMIT)
+    let mut freed: BTreeSet<String> = match dropped.is_empty() {
         true => BTreeSet::new(),
         false => lake.cat.scan::<crate::index::Index>("ix/", "ix0").await?.into_iter().filter(|(_, i)| dropped.contains(&i.table)).map(|(k, _)| k.strip_prefix("ix/").unwrap_or(k.as_str()).to_string()).collect(),
     };
+    for d in &dropped {
+        if let Some(m) = lake.cat.get::<TableMeta>(&table_key(d)).await? {
+            freed.extend(crate::constraints::index_names(d, &m).iter().map(|n| crate::text::join(crate::text::split(d).0, n)));
+        }
+    }
     let id = with_txn(|t| t.job.clone().unwrap_or_else(|| t.id.clone())).context(NO_SESSION)?;
     let c = crate::index::Change::Create { name: written, table: name.clone(), keys, using, include, predicate, with, if_not_exists };
     match crate::index::made(lake, &meta, c, &held, &freed).await? {
@@ -5208,7 +5213,7 @@ async fn statement_body(app: &crate::app::App, stmt: &Stmt, files: bool, by: &cr
         _ => return Err(crate::codes::coded("0A000", format!("{}: not in a transaction (yet): run it outside one", stmt.table()))),
     };
     let (other, name) = crate::ddl::resolve(lake, &table).await?;
-    ensure!(other.is_none(), "{table} is an attached lake's: a transaction writes this lake's tables");
+    ensure!(other.is_none(), crate::codes::coded("0A000", format!("{table} is an attached lake's: a transaction writes this lake's tables")));
     if let Some(note) = renamed_first(app, &name).await? {
         crate::routines::heard(crate::answer::Notice::notice(note));
         snapshot = with_own(|t| t.snapshot)?.unwrap_or(snapshot); // (`caught_up`)

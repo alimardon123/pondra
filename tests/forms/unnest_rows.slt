@@ -40,3 +40,31 @@ query I
 SELECT count(*) FROM (SELECT unnest(ARRAY[random(), random()]) AS u FROM ur_t) s
 ----
 4
+
+# (two lists of one text are two columns: equal values, two empty lists, one list under two casts)
+query II rowsort
+SELECT * FROM unnest('{1,2}'::int[], '{1,2}'::int[]) AS u(a, b)
+----
+1 1
+2 2
+
+query IT
+SELECT * FROM unnest('{}'::int[], '{}'::text[]) AS u(a, b)
+----
+
+query IT rowsort
+SELECT a, b FROM unnest('{01,2}'::int[], '{01,2}'::text[]) AS u(a, b)
+----
+1 01
+2 2
+
+query IT rowsort
+SELECT unnest('{01,2}'::int[]) AS a, unnest('{01,2}'::text[]) AS b
+----
+1 01
+2 2
+
+query TI rowsort
+SELECT unnest(ARRAY['01']::text[]) AS a, unnest(ARRAY['01']::int[]) AS b
+----
+01 1

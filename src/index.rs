@@ -250,7 +250,8 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             };
             ensure!(crate::text::split(&to).0 == crate::text::split(&name).0, crate::codes::coded("0A000", "an index stays in its table's schema: give its new name alone"));
             let to = crate::ddl::new_name(lake, &to).await?;
-            ensure!(!taken(lake, &to).await?, "relation \"{to}\" already exists");
+            let (schema, short) = crate::text::split(&to);
+            ensure!(!taken(lake, &to).await? && crate::constraints::index_of(lake, schema, short).await?.is_none(), "relation \"{to}\" already exists");
             lake.cat.commit(vec![(key(&to), json(&index))], &[key(&name)]).await?;
             Ok(j!({"index": name, "renamed": to}))
         }
@@ -317,7 +318,7 @@ pub(crate) async fn made(lake: &Lake, meta: &TableMeta, c: Change, held: &BTreeS
             let mut i = 0;
             loop {
                 let n = if i == 0 { base.clone() } else { format!("{base}{i}") };
-                let clash = held.contains(&n) || (taken(lake, &n).await? && !freed.contains(&n));
+                let clash = held.contains(&n) || (!freed.contains(&n) && (taken(lake, &n).await? || a_keys(lake, &table, meta, &n).await?));
                 if !clash {
                     break n;
                 }
@@ -326,12 +327,11 @@ pub(crate) async fn made(lake: &Lake, meta: &TableMeta, c: Change, held: &BTreeS
         }
     };
     crate::ddl::new_name(lake, &name).await?;
-    let there = held.contains(&name) || (lake.cat.get::<Value>(&key(&name)).await?.is_some() && !freed.contains(&name));
+    let there = held.contains(&name) || (!freed.contains(&name) && (lake.cat.get::<Value>(&key(&name)).await?.is_some() || a_keys(lake, &table, meta, &name).await?));
     if if_not_exists && there {
         return Ok(Err(name));
     }
-    let clash = held.contains(&name) || (taken(lake, &name).await? && !freed.contains(&name));
-    ensure!(!clash, "relation \"{name}\" already exists");
+    ensure!(!there && (freed.contains(&name) || !taken(lake, &name).await?), "relation \"{name}\" already exists");
     Ok(Ok((name, Index { object_id: Default::default(), table, keys: kept, using, include, predicate, with, made_by: None })))
 }
 
@@ -409,6 +409,12 @@ async fn on(lake: &Lake, table: &str) -> Result<Vec<Index>> {
 /// What a `CREATE INDEX IF NOT EXISTS` answers for a name an index has.
 pub(crate) fn answer_exists(name: &str) -> Value {
     j!({"index": name, "exists": true, "notice": format!("relation \"{name}\" already exists, skipping")})
+}
+
+/// Is `name` that of a key or a UNIQUE, whose index is the constraint itself: of `table`, as its entry `meta` says, or of another.
+async fn a_keys(lake: &Lake, table: &str, meta: &TableMeta, name: &str) -> Result<bool> {
+    let (schema, short) = crate::text::split(name);
+    Ok(crate::constraints::index_named(table, meta, short) || crate::constraints::index_of(lake, schema, short).await?.is_some_and(|t| t != table))
 }
 
 /// Does a relation of the lake (a table, a view, a sequence, an index) have this name?
