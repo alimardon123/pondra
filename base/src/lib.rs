@@ -26,6 +26,7 @@ pub mod settings;
 // A section read as a table: every `pondra.*` list the registry gives (`pondra.settings`, `pondra.kinds`, …).
 pub mod lists;
 pub mod answer;
+pub mod from_json;
 // Nested arrays rebuilt child by child: a struct's NULLs pushed into its fields (the engine's rule, the Iceberg scan), nested fields renamed.
 pub mod nested;
 // One name for each type at every door, Postgres's as the base: one table, `NAMES`, and Postgres's own (`TYPES`).
@@ -50,6 +51,8 @@ pub mod lake_state;
 pub mod column;
 // The moment a statement runs at, and the clock's (`now()`, `clock_timestamp()`), in microseconds.
 pub mod moment;
+// What a zone's rules and the calendar answer for each row of a column, asked once for the rows that share the answer.
+pub mod zone_clock;
 // A value made once beside what it is made from (a table entry's rules and column list).
 pub mod memo;
 // The one walk of the SQL tree (every module's walks go through it: `walk.rs`).

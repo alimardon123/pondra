@@ -267,7 +267,7 @@ class Answer:
         import pyarrow as pa
         if self._table is None:
             if self._batches:
-                self._table = pa.Table.from_batches([pa.RecordBatch._import_from_c(*b.places()) for b in self._batches])
+                self._table = pa.Table.from_batches([b.imported() for b in self._batches])
             else:
                 self._table = pa.ipc.open_stream(self._stream).read_all() if self._stream else pa.table({})
             self._batches = self._read = None  # (the memory is the table's from here)

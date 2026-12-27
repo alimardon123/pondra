@@ -199,11 +199,12 @@ class _Body(io.RawIOBase):
     def reader(self):
         """The same as a pyarrow reader: each batch is asked of the node as it is taken, and the query ends as the reader is let go."""
         import pyarrow as pa
-        first = self._next(_batch)
+        given = (b.imported() for b in iter(lambda: self._next(_batch), None))
+        first = next(given, None)
 
         def batches():
             try:
-                yield from itertools.chain([first], iter(lambda: self._next(_batch), None))
+                yield from itertools.chain([first], given)
             finally:
                 self.close()
 

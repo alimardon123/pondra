@@ -30,9 +30,10 @@ class Batch:
             ctypes.memmove(ctypes.byref(mine), at, ctypes.sizeof(mine))
             ctypes.c_void_p.from_address(at + type(mine).release.offset).value = None  # (moved: its first place lets nothing go)
 
-    def places(self):
-        """Where its two structures lie: who imports them moves them from here."""
-        return ctypes.addressof(self.array), ctypes.addressof(self.schema)
+    def imported(self):
+        """It as pyarrow's batch, whose memory it is from here."""
+        import pyarrow as pa
+        return pa.RecordBatch._import_from_c(ctypes.addressof(self.array), ctypes.addressof(self.schema))
 
     def __del__(self):
         for mine in (self.array, self.schema):

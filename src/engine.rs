@@ -405,16 +405,17 @@ pub static ENGINE: crate::registry::BuiltIn = crate::registry::BuiltIn {
 
 /// `pondra.functions`' columns: a function's name, whether it is a `scalar`, `aggregate`, `window` or `table` function,
 /// and the set that gives it, its `source` (`datafusion` for DataFusion's own, else its extension's: `engine`, `spark`, `postgres`…);
-/// a name refused where it is called has what it says in `refused` and its SQLSTATE in `code`. `about` and `example` are
-/// its `documentation()`'s description and syntax example (null where it has none: a table function's, a refused name's).
+/// a name refused where it is called has what it says in `refused` and its SQLSTATE in `code`. `about`, `example` and `topic`
+/// are its line of `function_texts.tsv`, else what its `documentation()` says (null for a refused name).
 const FUNCTION_COLUMNS: &[(&str, crate::lists::Cell)] = {
     use crate::lists::Cell::Text;
-    &[("name", Text), ("kind", Text), ("source", Text), ("refused", Text), ("code", Text), ("about", Text), ("example", Text)]
+    &[("name", Text), ("kind", Text), ("source", Text), ("refused", Text), ("code", Text), ("about", Text), ("example", Text), ("topic", Text)]
 };
 
 /// One row per function a session has, made as `session` makes one: DataFusion's, then each set in turn, a name the
 /// set added or took over being its. A lake's own routines are `pondra.routines`'.
 fn functions(r: &crate::registry::Registry) -> Vec<serde_json::Value> {
+    use crate::function_texts::TEXTS;
     use std::collections::BTreeMap;
     fn names<T>(m: &std::collections::HashMap<String, Arc<T>>) -> impl Iterator<Item = (&String, usize)> {
         m.iter().map(|(n, f)| (n, Arc::as_ptr(f) as *const () as usize))
@@ -456,12 +457,16 @@ fn functions(r: &crate::registry::Registry) -> Vec<serde_json::Value> {
         _ => None, // (a table function has none)
     };
     let mut rows: Vec<serde_json::Value> = set.iter().map(|((name, kind), (set, _))| {
-        let d = documented(name, kind);
-        serde_json::json!({"name": name, "kind": kind, "source": set, "refused": null, "code": null, "about": d.map(|d| &d.description), "example": d.map(|d| &d.syntax_example)})
+        let own = documented(name, kind).map(|d| (d.description.as_str(), d.syntax_example.as_str())).unzip();
+        let (about, example) = crate::function_texts::said(name, own);
+        serde_json::json!({"name": name, "kind": kind, "source": set, "refused": null, "code": null, "about": about, "example": example, "topic": TEXTS.get(name.as_str()).map(|t| t.topic)})
     }).collect();
+    // (and the names Pondra writes as other functions, DuckDB's `arg_max`: they are only in the texts)
+    let has: std::collections::HashSet<&str> = set.keys().map(|(name, _)| name.as_str()).collect();
+    rows.extend(TEXTS.iter().filter(|(n, _)| !has.contains(*n)).map(|(n, t)| serde_json::json!({"name": n, "kind": t.kind(), "source": "names", "refused": null, "code": null, "about": t.about, "example": t.example, "topic": t.topic})));
     // (and the names refused where they are called, with what each says: none is a function, a test checks)
     let refused = r.find::<crate::refusals::Refusals>().into_iter().flat_map(|f| f.names()).filter(|n| n.kind == crate::refusals::Named::Function);
-    rows.extend(refused.map(|n| serde_json::json!({"name": n.name, "kind": null, "source": n.extension, "refused": n.said(), "code": n.code, "about": null, "example": null})));
+    rows.extend(refused.map(|n| serde_json::json!({"name": n.name, "kind": null, "source": n.extension, "refused": n.said(), "code": n.code, "about": null, "example": null, "topic": null})));
     rows.order_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     rows
 }
@@ -890,13 +895,13 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
 /// The plan of `stmt`, `refused` for a name that no column has, with the FROM items of such a name written as their rows
 /// (`whole_rows`). What is written may be refused for what a query's other readings mend (a VALUES of two types, two columns of one
 /// name); the first refusal is the one given.
-async fn as_rows(state: &datafusion::execution::SessionState, mut stmt: datafusion::sql::parser::Statement, refused: datafusion::error::DataFusionError) -> datafusion::error::Result<LogicalPlan> {
+async fn as_rows(state: &datafusion::execution::SessionState, sql: &str, mut stmt: datafusion::sql::parser::Statement, refused: datafusion::error::DataFusionError) -> datafusion::error::Result<LogicalPlan> {
     if !crate::whole_rows::written(state, &mut stmt, &refused.to_string()).await {
         return Err(refused);
     }
-    match state.statement_to_plan(stmt.clone()).await {
-        Ok(plan) => Ok(plan),
-        Err(_) => probed(state, &stmt.to_string()).await.map_err(|_| refused),
+    match crate::whole_groups::planned(state, sql, stmt.clone()).await {
+        Err(e) if !crate::whole_groups::refused(&e) => probed(state, &stmt.to_string()).await.map_err(|_| refused),
+        planned => planned, // (or the refusal that says what to write)
     }
 }
 
@@ -944,34 +949,43 @@ async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree
     let asked = stmt.as_ref().ok().filter(|_| crate::outer_totals::wanted(sql)).and_then(|s| {
         crate::outer_totals::asked(s, &|name: &str| state.aggregate_functions().get(name).map(|f| f.name().to_string()))
     });
-    let grouped = stmt.as_ref().ok().filter(|_| crate::whole_groups::wanted(sql)).and_then(crate::whole_groups::whole);
-    let planned = match (stmt, grouped) {
-        (Ok(stmt), Some(grouped)) => Box::pin(grouped.planned(state, stmt)).await,
-        (Ok(stmt), None) => state.statement_to_plan(stmt).await,
-        (Err(e), _) => Err(e),
+    let plan_of = |stmt| crate::whole_groups::planned(state, sql, stmt);
+    // (of two refusals the first is the one given, but where the second says what to write)
+    let given = |refused, e| if crate::whole_groups::refused(&e) { e } else { refused };
+    // (a column beside a GROUP BY that a table's key tells: planned with each table's key told)
+    let with_keys = |stmt| {
+        let mut told = state.clone();
+        async move {
+            told.register_relation_planner(Arc::new(crate::true_keys::Keyed::of(sql)))?;
+            crate::whole_groups::planned(&told, sql, stmt).await
+        }
+    };
+    let planned = match stmt {
+        Ok(stmt) => plan_of(stmt).await,
+        Err(e) => Err(e),
     };
     let planned = match planned {
         // (only once it is refused, so a VALUES whose rows agree costs nothing for it)
         Err(refused) if again && crate::untyped::mixed(&refused.to_string()) => match whole(read().0)? {
-            Ok(stmt) => match Box::pin(crate::untyped::values(state, stmt, refused)).await {
-                Err(refused) if rows && crate::whole_rows::refused(&refused.to_string()) => Box::pin(as_rows(state, whole(read().0)??, refused)).await,
+            Ok(stmt) => match Box::pin(crate::untyped::values(state, sql, stmt, refused)).await {
+                Err(refused) if rows && crate::whole_rows::refused(&refused.to_string()) => Box::pin(as_rows(state, sql, whole(read().0)??, refused)).await,
                 planned => planned,
             },
             Err(_) => Err(refused), // (it parsed before)
         },
         // (a name the planner reads as a column, which a FROM item of that name is as a row: Postgres's, `whole_rows`)
-        Err(refused) if rows && crate::whole_rows::refused(&refused.to_string()) => Box::pin(as_rows(state, whole(read().0)??, refused)).await,
+        Err(refused) if rows && crate::whole_rows::refused(&refused.to_string()) => Box::pin(as_rows(state, sql, whole(read().0)??, refused)).await,
         // (two columns of one name, one given with no AS: both answered, as Postgres does, their names apart in the plan)
         Err(refused) if crate::friendly::alike(&refused.to_string()) => {
             let mut stmt = whole(read().0)??;
             let mut planned = match crate::untyped::tree(&mut stmt).map(crate::friendly::named_apart).transpose()? {
-                Some(true) => Box::pin(state.statement_to_plan(stmt.clone())).await,
+                Some(true) => plan_of(stmt.clone()).await,
                 _ => Err(refused),
             };
             // (or an item and a column a `*` gives, one name a refusal: `star_names`)
             while let Err(refused) = &planned {
                 match crate::untyped::tree(&mut stmt).map(|s| crate::star_names::apart(s, refused)).transpose()? {
-                    Some(true) => planned = Box::pin(state.statement_to_plan(stmt.clone())).await,
+                    Some(true) => planned = plan_of(stmt.clone()).await,
                     _ => break,
                 }
             }
@@ -981,16 +995,11 @@ async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree
         Err(refused) if crate::whole_groups::names_twice(&refused.to_string()) => {
             let mut stmt = whole(read().0)??;
             match crate::whole_groups::once(&mut stmt) {
-                true => Box::pin(state.statement_to_plan(stmt)).await,
+                true => plan_of(stmt).await,
                 false => Err(crate::codes::refused("0A000", "GROUP BY names one key twice: name it once")),
             }
         }
-        // (a column beside a GROUP BY that a table's key tells: planned once more with each table's key told)
-        Err(refused) if crate::true_keys::ungrouped(&refused.to_string()) => {
-            let mut told = state.clone();
-            told.register_relation_planner(Arc::new(crate::true_keys::Keyed::of(sql)))?;
-            Box::pin(told.statement_to_plan(whole(read().0)??)).await.map_err(|_| refused) // (the first refusal is the one given)
-        }
+        Err(refused) if crate::true_keys::ungrouped(&refused.to_string()) => with_keys(whole(read().0)??).await.map_err(|e| given(refused, e)),
         // (a quoted number where a number belongs, `round(x, '2')`: written as a number, and planned once more: `quoted_numbers`)
         Err(refused) if crate::quoted_numbers::wanted(sql) => {
             let mut stmt = whole(read().0)??;
@@ -999,7 +1008,11 @@ async fn planned_as(state: &datafusion::execution::SessionState, sql: &str, tree
                     // (a rewrite that gives two columns one name, `abs('2'), abs(2)` written `abs(2), abs(2)`, names them apart as
                     // the alike case above does)
                     crate::untyped::tree(&mut stmt).map(crate::friendly::named_apart).transpose()?;
-                    Box::pin(state.statement_to_plan(stmt)).await.map_err(|_| refused) // (the first refusal is the one given)
+                    let planned = match plan_of(stmt.clone()).await {
+                        Err(e) if crate::true_keys::ungrouped(&e.to_string()) => with_keys(stmt).await,
+                        planned => planned,
+                    };
+                    planned.map_err(|e| given(refused, e))
                 }
                 false => Err(refused),
             }
@@ -1431,12 +1444,14 @@ mod tests {
             [set("abs", "scalar"), set("pmod", "scalar"), set("pondra_json_text", "scalar"), set("quote_ident", "scalar"), set("ai_embed", "scalar"), set("pondra_match", "window"), set("sum", "aggregate"), set("generate_series", "table"), set("to_timestamp", "scalar")],
             [Some("datafusion"), Some("spark"), Some("engine"), Some("postgres"), Some("ai"), Some("match_recognize"), Some("engine"), Some("postgres"), Some("postgres")].map(|s| s.map(String::from))
         );
+        let arg_max = rows.iter().find(|r| r["name"] == "arg_max").expect("a name written as another function is listed");
+        assert_eq!((&arg_max["kind"], &arg_max["source"], &arg_max["topic"]), (&"aggregate".into(), &"names".into(), &"Aggregates".into()));
         for _ in 0..4 {
             assert_eq!(crate::lists::rows(list), rows, "the same list every time (`to_timestamp`'s set changed from run to run)");
         }
         let ctx = session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
         let state = ctx.state();
-        assert_eq!(rows.iter().filter(|r| r["kind"] == "scalar").count(), state.scalar_functions().len(), "every scalar function a session has, once");
+        assert_eq!(rows.iter().filter(|r| r["kind"] == "scalar" && r["source"] != "names").count(), state.scalar_functions().len(), "every scalar function a session has, once");
     }
 
     /// A session answers as a node's does: one value per query, from the functions the session has.

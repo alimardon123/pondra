@@ -917,7 +917,7 @@ impl Page {
         let done = Box::pin(async move {
             match method {
                 "PUT" => crate::files::put(lake, name, if_match, body, &lake_principal()).await,
-                "GET" => crate::files::get(lake, name, &q).await,
+                "GET" => crate::files::get(lake, name, &q, &lake_principal().scope).await, // (the page's own admin token: its scope is whole)
                 "POST" => crate::files::restore(lake, name, &q, &lake_principal()).await,
                 _ => crate::files::remove(lake, name, &lake_principal().name).await, // (DELETE)
             }
@@ -1095,7 +1095,7 @@ impl Page {
     /// imported all the same.
     async fn restored(&mut self, at: &object_store::path::Path, name: &str, kept: &Schema, plain: bool) -> anyhow::Result<()> {
         let counted: BTreeMap<String, counters::Counter> = match kept.metadata().get(COUNTERS_KEY) {
-            Some(json) => serde_json::from_str(json).with_context(|| format!("its {COUNTERS_KEY} note is not a table's counters"))?,
+            Some(json) => crate::from_json::read(json).with_context(|| format!("its {COUNTERS_KEY} note is not a table's counters"))?,
             None => BTreeMap::new(),
         };
         for field in kept.fields() {

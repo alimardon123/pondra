@@ -5,8 +5,66 @@ description: The columns every row has, the change feed's change types, and the 
 
 import { Aside } from '@astrojs/starlight/components';
 
-Every row carries its identity and its history in system columns, and the `pondra` schema holds
-what procedures did and what is on a schedule. You read both with ordinary SQL.
+Every row carries its identity and its history in system columns, and the tables of the `pondra` schema say what the
+lake holds and what happened in it. You read both with ordinary SQL.
+
+## Every system table
+
+| Table | What it lists |
+|---|---|
+| **What the lake holds** | |
+| [`pondra.objects`](#every-object) | every object, of every kind |
+| [`pondra.tables`](#tables-and-views) | tables and views |
+| [`pondra.parts`](#parts-and-finding-things) | what is inside each object: columns, keys, measures, parameters |
+| [`pondra.tags`](#parts-and-finding-things) | the tags put on objects and their parts |
+| [`pondra.routines`](#routines-and-tasks) | functions and procedures |
+| [`pondra.tasks`](#routines-and-tasks) | tasks, with their schedules |
+| [`pondra.databases`](/pondra/sql/create-database/#databases-and-branches) | databases and branches |
+| [`pondra.shares`, `pondra.recipients`](/pondra/sql/create-share/) | shares, and who reads them |
+| [`pondra.dropped`](#dropped-objects-and-deleted-files) | what was dropped and can come back |
+| **How it fits together** | |
+| [`pondra.depends`](#what-reads-what) | what reads what |
+| [`pondra.lineage`](#where-data-comes-from) | where data comes from and goes to |
+| [`pondra.flows`](#flows-and-checks) | each materialized view, and how it keeps up |
+| [`pondra.checks`](#flows-and-checks) | the checks on tables and views, and the rows that failed |
+| [`pondra.rejects`](#flows-and-checks) | the rows a check kept out |
+| **What happened** | |
+| [`pondra.history`](#the-statements-that-ran) | the statements that ran |
+| [`pondra.runs`](#the-run-log) | each run of a procedure or task |
+| [`pondra.loads`](/pondra/guides/load-folder/) | the files `COPY INTO` has loaded |
+| [`pondra.applies`](/pondra/guides/projects/) | each `pondra apply` of a project, with its commit, tag, tests and who approved it |
+| [`pondra.plans`](/pondra/guides/projects/) | each plan that waited for an approval, with its steps and who approved it |
+| [`pondra.audit`](/pondra/guides/security/) | who did what, through which door |
+| **How tables do** | |
+| [`pondra.usage`](#how-much-each-object-is-used) | how much each table and view is read |
+| [`pondra.table_metrics`](#how-each-table-changed) | how each table changed, version by version |
+| [`pondra.anomalies`](#what-looks-unusual) | what looks unusual |
+| [`pondra.health`](#how-each-table-is-now) | how each table is now, a row for each fact |
+| [`pondra.learned`](/pondra/guides/slow-queries/) | what past queries taught the planner |
+| **Who may do what** | |
+| [`pondra.users`, `pondra.grants`](/pondra/sql/grant/#see-who-has-what) | users, roles and what each may do |
+| **What this program knows** | |
+| [`pondra.functions`](#functions) | every function |
+| [`pondra.statements`](#statements) | every statement |
+| [`pondra.settings`](#settings) | every setting, with its value |
+| [`pondra.variables`](/pondra/sql/set/#script-values) | the session's variables |
+| [`pondra.file_formats`](#file-formats) | the file formats a table can use |
+| [`pondra.kinds`](/pondra/sql/glossary/) | the kinds of object, and what each is for |
+| [`pondra.about_options`](/pondra/sql/measures/) | what `WITH (…)` can say about a column or measure |
+| [`pondra.metrics`](#metrics), [`pondra.span_kinds`](/pondra/reference/metrics/) | the node's metrics, and the spans it traces |
+| `pondra.prefixes` | the catalog's key prefixes, and what each holds |
+
+These answer with a table too, and take arguments:
+
+| Call | What it answers |
+|---|---|
+| [`pondra.describe('sales')`](#describing-a-name) | what a name is |
+| [`pondra.find('words')`](#parts-and-finding-things) | the objects and parts that match some words |
+| [`pondra.diff('a', 'b')`](/pondra/guides/environments/) | the rows that differ between two tables, views or queries |
+| `pondra.diff_steps('a', 'b')` | two views or queries, a step of their `WITH` a row: its rows on each side, and what changed |
+| [`view_check('v')`](/pondra/sql/create-materialized-view/#check-it-against-its-query) | the rows where a materialized view and its query differ |
+| [`pondra.measures('v', …)`](/pondra/sql/measures/) | a view's measures, by name |
+| [`pondra.rows_behind(v.m)`](/pondra/sql/measures/) | the rows a measure is computed from |
 
 ## Columns
 
@@ -988,24 +1046,28 @@ WHERE name = 'sold_by_item';
 
 ## Functions
 
-`pondra.functions` lists the functions a query can call, one row each (not `read_csv` and the other readers, nor a few that Pondra writes as others, such as `nextval`): `name`, `kind` (`scalar`,
-`aggregate`, `window` or `table`) and `source`, which part of Pondra gives it: `datafusion` for the
-engine's built-in functions, `engine` for Pondra's own, `spark`, `postgres`, `pgcrypto`, `match_recognize`,
-`ai`, or `kept` for a name kept free.
-`about` says what it does and `example` shows a call, where the function documents itself (null where
-it doesn't, and for a table function).
-Where two parts name one function, the later one's is the function, as `source` says. Your own
-functions are in [`pondra.routines`](#routines-and-tasks). It lists the names refused where they
-are called too, each with what it says in `refused` and its SQLSTATE in `code` (both null for the
-rest), and its `kind` null: other databases' (`PARSE_JSON`, `MONTHS_BETWEEN`) and the ones kept free
-for 1.1 (`ai_agent`).
+`pondra.functions` has a row for each function a query can call. [Every function](/pondra/sql/function-list/)
+is the same list as a page, with each example's answer.
+
+| Column | Meaning |
+|---|---|
+| `name` | the function's name |
+| `kind` | `scalar`, `aggregate`, `window` or `table` |
+| `source` | which part of Pondra gives it: `datafusion`, `engine`, `spark`, `postgres`, `pgcrypto`, `match_recognize` or `ai`. `names` is another database's name, which Pondra writes as its own function |
+| `topic` | the part of the page it is on, such as `Text` or `Dates and times` |
+| `about` | what it gives, in a sentence |
+| `example` | a call that works after `SELECT`. The aggregates and window functions use the page's table `sales` |
+| `refused`, `code` | for a name that is refused: what to write instead, and the error's code |
+
+A refused name is another database's, such as `PARSE_JSON`, or one kept free for later, such as `ai_agent`.
+`read_csv` and the other readers are not in the list, nor are the functions you make: those are in
+[`pondra.routines`](#routines-and-tasks).
 
 ```sql
--- Postgres functions, by name
-SELECT name, kind
+-- What works on the last day of something
+SELECT name, about
 FROM pondra.functions
-WHERE source = 'postgres'
-ORDER BY name;
+WHERE about ILIKE '%last day%';
 
 -- Functions that are refused, and why
 SELECT name, refused
