@@ -85,6 +85,9 @@ def pipelines():
                                                    col("qty").count().alias("c"), col("item").n_unique().alias("items"), pondra.len()),
         lambda o, u, q: o.group_by("user").agg(pl.col("qty").sum().alias("s"), pl.col("price").mean().alias("m"), pl.col("price").min().alias("lo"), pl.col("price").max().alias("hi"),
                                                 pl.col("qty").count().alias("c"), pl.col("item").n_unique().alias("items"), pl.len()))
+    add("select: count n_unique len, of no rows",
+        lambda c, o, u, q: o.filter(col("qty") > 1000).select(col("qty").count().alias("c"), col("item").n_unique().alias("items"), pondra.len()),
+        lambda o, u, q: o.filter(pl.col("qty") > 1000).select(pl.col("qty").count().alias("c"), pl.col("item").n_unique().alias("items"), pl.len()))
     add("group_by two keys, std and var", lambda c, o, u, q: o.group_by("user", "item").agg(col("price").std().alias("sd"), col("price").var().alias("v")),
         lambda o, u, q: o.group_by("user", "item").agg(pl.col("price").std().alias("sd"), pl.col("price").var().alias("v")))
     add("sort desc (nulls first) + limit", lambda c, o, u, q: o.sort("price", "id", descending=[True, False]).limit(15),

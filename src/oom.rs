@@ -109,6 +109,8 @@ struct Watch {
     wake: tokio::sync::Notify,
     /// The loop started (`start`): once a process.
     started: std::sync::Once,
+    /// Whether it has a line to stop a request at, from its start on (`stops`).
+    stops: std::sync::OnceLock<bool>,
 }
 
 static WATCH: Watch = Watch {
@@ -117,6 +119,7 @@ static WATCH: Watch = Watch {
     watching: AtomicBool::new(false),
     wake: tokio::sync::Notify::const_new(),
     started: std::sync::Once::new(),
+    stops: std::sync::OnceLock::new(),
 };
 
 /// The process's memory line in bytes: `PONDRA_MEMORY_MAX_GB`, else 85% of the machine's or container's memory, in every
@@ -134,6 +137,10 @@ pub fn line() -> Option<usize> {
     }
     crate::env::memory_line(machine.ram().map(|ram| (ram as f64 * 0.85) as usize))
 }
+
+/// Could the watch stop a request: is there a line (`line`)? Every request asks, so the watch's own is kept once it runs: the
+/// environment is read a name at a time.
+pub fn stops() -> bool { WATCH.stops.get().copied().unwrap_or_else(|| line().is_some()) }
 
 /// The memory line on a page's device, which gives the module `device` bytes (its machine's line, `Machine::line`): the
 /// device's, else `env::PAGE_LINE`, through `PONDRA_MEMORY_MAX_GB` as `env::memory_line` takes it.
@@ -271,6 +278,7 @@ fn watch() {
         return;
     }
     let line = line(); // (None when it is off: the watch then only gives the caches back)
+    let _ = WATCH.stops.set(line.is_some());
     WATCH.watching.store(true, Relaxed);
     crate::spawns::alone(async move {
         let mut stops = Stops::default();

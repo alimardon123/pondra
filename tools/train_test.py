@@ -994,6 +994,26 @@ def red_partly_as_main(path):
 
 
 @case
+def red_in_another_section_than_main(path):
+    """The harness's job fails on both, main's in one section and the train's in another: the train is judged. In
+    main's own section, or with a log that names none, it waits; and a PR that changes the harness is cut alone."""
+    job, upkeep = "suite (harness, 2 of 3)", "2026-12-27T11:07:58.9Z harness all: failed: upkeep\n"
+    for i, (ours, waits) in enumerate(((upkeep.replace("upkeep", "compacting"), False), (upkeep.replace("upkeep", "compacting, upkeep"), False), (upkeep, True), ("", True))):
+        with Scenario(f"{path}-{i}") as sc:
+            for n in (1, 2, 3):
+                sc.open_pr(n, f"pr {n}", {f"f{n}.txt": f"{n}\n"})
+            sc.step()
+            sc.add_run(9, sc.tip(), attempt=2, failed=(job,), logs={job: ours})
+            sc.add_run(3, sc.main_sha(), branch="main", failed=(job,), logs={job: upkeep})
+            out = sc.step()
+            expect((f"waiting: main fails the same way: {job}" in out) == waits and ("halved the train: 3 to 2" in out) != waits, out)
+            if waits:
+                sc.open_pr(4, "a mended section", {"tools/harness.py": "four\n"})
+                out = sc.step()
+                expect("#4 changes tools/harness.py" in out and sc.train_heads() == [4], f"train {sc.train_heads()}: {out}")
+
+
+@case
 def red_as_main_from_before_the_cut(path):
     """Red only where main's run from before the cut was: main's run is started again, once, and the train waits."""
     with Scenario(path) as sc:
