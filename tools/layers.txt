@@ -295,6 +295,8 @@ late_rows engine
 layout engine
 learned engine
 log_rows engine
+long_lists engine
+long_cases engine
 newest engine
 combined engine
 counted engine

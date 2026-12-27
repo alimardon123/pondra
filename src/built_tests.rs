@@ -816,6 +816,7 @@ mod passes {
                 (Phase::Parse, "friendly.between"),
                 (Phase::Parse, "friendly.roots"),
                 (Phase::Parse, "friendly.nulls"), // (`x ISNULL`, `x NOTNULL`)
+                (Phase::Parse, "friendly.any_values"),
             ]
         );
     }

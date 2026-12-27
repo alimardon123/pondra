@@ -421,7 +421,7 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
     let lower = call.name.value.to_lowercase();
     // (the lists the rows are made of: each of unnest's arguments, or a set function's one call)
     let reads = call.args.iter().any(reads_column);
-    let lists: Vec<ast::Expr> = match lower.as_str() {
+    let mut lists: Vec<ast::Expr> = match lower.as_str() {
         "unnest" => call.args,
         _ if SET_FUNCTIONS.contains(&lower.as_str()) => vec![crate::text::function(&lower, call.args)],
         _ => vec![],
@@ -434,6 +434,7 @@ fn written(f: &ast::TableFactor) -> anyhow::Result<Option<ast::TableFactor>> {
         }
         return Ok(None);
     }
+    lists.iter_mut().for_each(crate::long_lists::alone);
     // Each list's column is named as Postgres names it: the alias's column, else for one list the alias's name or the
     // function's, for several the function's, the others after the first with their place (`unnest_2`), where Postgres
     // would name them alike.

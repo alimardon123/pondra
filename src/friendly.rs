@@ -327,6 +327,19 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                 hook: Hook::Infix { next: in_subquery_next, read: in_subquery_read, settle: |_| {} },
             }),
         },
+        // (`x = ANY (VALUES (1), (2))`: sqlparser looks for a SELECT or a WITH there, and reads VALUES as a function's name)
+        Pass {
+            name: "friendly.any_values",
+            order: 62,
+            words: vec![],
+            marks: vec![&["any", "(", "values"], &["some", "(", "values"], &["all", "(", "values"]],
+            literals: false,
+            run: Run::Parse(Parse {
+                claims: "values",
+                reads: &["SELECT * FROM t WHERE x = ANY (VALUES (1), (2))", "SELECT 1 <> ALL (VALUES (2), (3) LIMIT 1), x > SOME (VALUES (1), (NULL)) FROM t"],
+                hook: Hook::Prefix(values_query),
+            }),
+        },
         // (`x [NOT] BETWEEN SYMMETRIC a AND b`, and ASYMMETRIC, which is BETWEEN's own: GenericDialect reads SYMMETRIC as a name,
         // so `dialect::names_only` sends a BETWEEN that one follows to this hook. The words are not marks: a string's words fire nothing)
         Pass {
@@ -822,6 +835,25 @@ fn in_subquery_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserEr
         list.insert(0, crate::text::function("coalesce", vec![first]));
         Expr::InList { expr: Box::new(left.clone()), list, negated }
     }))
+}
+
+/// The VALUES of `= ANY (VALUES (1), (2))`, as the SELECT of it, which generic reads back. One row alone generic reads, as a
+/// function's arguments: `long_lists::made` writes that.
+fn values_query(p: &mut Parser) -> Option<Result<Expr, ParserError>> {
+    let [values, open] = p.peek_tokens_ref::<2>();
+    let said = |t: &Token| !matches!(t, Token::Whitespace(_));
+    let mut before = (0..p.index()).rev().map(|i| p.token_at(i)).filter(|t| said(&t.token));
+    let compared = before.next().is_some_and(|t| t.token == Token::LParen) && before.next().is_some_and(|t| ["any", "some", "all"].iter().any(|w| word_is(t, w)));
+    if !compared || !word_is(values, "values") || open.token != Token::LParen {
+        return None;
+    }
+    let mut depth = 0;
+    let mut after = (p.index()..).map(|i| &p.token_at(i).token).filter(|t| said(t)).skip(1).skip_while(|t| {
+        depth += i32::from(**t == Token::LParen) - i32::from(**t == Token::RParen);
+        depth > 0 && **t != Token::EOF
+    });
+    let more = after.nth(1).is_some_and(|t| *t != Token::RParen); // (past the first row)
+    more.then(|| p.parse_query().map(|q| Expr::Subquery(Box::new(crate::text::rows_of(*q)))))
 }
 
 /// `found`, under NOT when `not` (`Expr::Nested`, as NOT's own is read): `[NOT] IN [list]`'s and `[NOT] GLOB`'s.
@@ -4228,7 +4260,7 @@ fn over_a_list(e: &Expr) -> Option<Expr> {
         while let Expr::Nested(inner) = list {
             list = inner;
         }
-        matches!(list, Expr::Subquery(_))
+        matches!(list, Expr::Subquery(_)) || crate::long_lists::one_row(list)
     };
     let call = |name: &str, x: &Expr, list: Expr, op: &str| templated(&format!("{name}($_1, $_2, '{op}')"), &[x.clone(), list]);
     if let Some(it) = as_an_in(e) {
@@ -4683,14 +4715,25 @@ fn respelt(e: &mut Expr) -> Result<()> {
     Ok(())
 }
 
-/// Every array literal in `s` as the call it stands for: `[…]` and `ARRAY[…]` are `make_array(…)`. Run
+/// Every array literal in `s` as the call it stands for: `[…]` and `ARRAY[…]` are `make_array(…)`, a long one one text (`long_lists`). Run
 /// once the statement's COLUMNS lists are expanded (`expand_columns` reads a list as it is written, and
 /// a select's names keep its text). DataFusion plans a literal's elements with no outer columns, CTEs or
 /// parameter types (`sql_array_literal`); a call with them is planned with the query's own, as any call is.
 fn arrays(s: &mut Statement) {
     let _ = crate::walk::visit_expressions_mut(s, |e| {
-        if let Expr::Array(Array { elem, .. }) = e {
-            *e = make_array(std::mem::take(elem)); // (post-order: a nested literal is already a call)
+        match e {
+            Expr::Array(Array { elem, .. }) => *e = crate::long_lists::one_text(elem).unwrap_or_else(|| make_array(std::mem::take(elem))), // (post-order: a nested literal is already a call)
+            Expr::Cast { expr, data_type: DataType::Array(_), .. } => crate::long_lists::alone(expr),
+            Expr::Function(f) if function_name(f) == "unnest" => {
+                if let FunctionArguments::List(l) = &mut f.args {
+                    for arg in l.args.iter_mut() {
+                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(list)) = arg {
+                            crate::long_lists::alone(list);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
         ControlFlow::<()>::Continue(())
     });
