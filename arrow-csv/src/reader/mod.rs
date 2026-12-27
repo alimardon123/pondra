@@ -404,6 +404,11 @@ impl Format {
         self
     }
 
+    /// What ends a line, if some lines are comments
+    fn comment_end(&self) -> Option<u8> {
+        self.comment.map(|_| self.terminator.unwrap_or(b'\n'))
+    }
+
     /// Infer schema of CSV records from the provided `reader`
     ///
     /// If `max_records` is `None`, all records will be read, otherwise up to `max_records`
@@ -416,11 +421,8 @@ impl Format {
         max_records: Option<usize>,
     ) -> Result<(Schema, usize), ArrowError> {
         // (a comment that the file's end cuts would be a record of one field: `RecordDecoder::decode`)
-        let end: &[u8] = match (self.comment, self.terminator) {
-            (Some(_), None) => b"\n",
-            _ => b"",
-        };
-        let mut csv_reader = self.build_reader(reader.chain(end));
+        let end = self.comment_end();
+        let mut csv_reader = self.build_reader(reader.chain(end.as_slice()));
 
         // get or create header names
         // when has_header is false, creates default column names with column_ prefix
@@ -1422,7 +1424,7 @@ impl ReaderBuilder {
             self.schema.fields().len(),
             self.format.truncated_rows,
         )
-        .with_comments(self.format.comment.is_some());
+        .with_comments(self.format.comment_end());
 
         let header = self.format.header as usize;
 
@@ -3091,6 +3093,22 @@ mod tests {
                 assert_eq!(read, rows, "{csv:?} by {size}");
             }
         }
+        // (lines that end in another byte, which the end of a comment cut short is too)
+        let format = format.with_terminator(b'\r');
+        for (csv, columns, rows) in [
+            ("a,b\r1,2\r3,4\r", 2, 2),
+            ("a,b\r1,2\r3,4", 2, 2),
+            ("a\r1\r2\r", 1, 2),
+            ("a,b\r1,2\r# end", 2, 1),
+        ] {
+            let (schema, seen) = format.infer_schema(csv.as_bytes(), None).unwrap();
+            assert_eq!((schema.fields().len(), seen), (columns, rows), "{csv:?}");
+            assert_eq!(schema.field(0).data_type(), &DataType::Int64, "{csv:?}");
+            let reader = ReaderBuilder::new(Arc::new(schema)).with_format(format.clone());
+            let read = reader.build(csv.as_bytes()).unwrap();
+            let read = read.map(|b| b.unwrap().num_rows()).sum::<usize>();
+            assert_eq!(read, rows, "{csv:?}");
+        }
         // (one column, whose last value is an empty text)
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Utf8, true)]));
         let csv = "1\n\"\"";
@@ -3099,6 +3117,14 @@ mod tests {
             .build(csv.as_bytes())
             .unwrap();
         assert_eq!(reader.next().unwrap().unwrap().num_rows(), 2);
+        // (a quote left open as the last byte)
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Utf8, true)]));
+        let mut reader = ReaderBuilder::new(schema)
+            .with_comment(b'#')
+            .build("x\n\"".as_bytes())
+            .unwrap();
+        let last = reader.next().unwrap().unwrap();
+        assert!(last.num_rows() == 2 && last.column(0).is_null(1));
     }
 
     #[test]

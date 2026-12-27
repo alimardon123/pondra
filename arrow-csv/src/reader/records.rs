@@ -40,8 +40,8 @@ pub struct RecordDecoder {
     /// Whether `delimiter` may be part way through a record
     within: bool,
 
-    /// Whether `delimiter` passes over lines of comment, and the input's end isn't seen yet
-    comments: bool,
+    /// What ends a line, if `delimiter` passes over lines of comment and the input's end isn't seen yet
+    comments: Option<u8>,
 
     /// Whether the spans are of records given already
     flushed: bool,
@@ -99,7 +99,7 @@ impl RecordDecoder {
             flushed: false,
             joined: false,
             within: true, // The first record goes to `delimiter`, which takes a byte order mark off
-            comments: false,
+            comments: None,
             num_columns,
             line_number: 1,
             spans: vec![],
@@ -113,8 +113,8 @@ impl RecordDecoder {
         }
     }
 
-    /// Whether `delimiter` takes some lines for comments
-    pub fn with_comments(mut self, comments: bool) -> Self {
+    /// What ends a line, where `delimiter` takes some lines for comments
+    pub fn with_comments(mut self, comments: Option<u8>) -> Self {
         self.comments = comments;
         self
     }
@@ -129,15 +129,14 @@ impl RecordDecoder {
 
         // A comment that the input's end cuts is a record of one empty field to csv-core, and none
         // where its line ends. (Nothing of a record is decoded yet, so an end of line adds nothing.)
-        if input.is_empty()
-            && self.current_field == 0
-            && self.data_len == self.record_start
-            && std::mem::take(&mut self.comments)
-        {
-            let (read, _) = self.decode(b"\n", to_read)?;
+        let between = self.current_field == 0 && self.data_len == self.record_start;
+        if let (true, true, Some(end)) = (input.is_empty(), between, self.comments) {
+            self.comments = None;
+            let (read, _) = self.decode(&[end], to_read)?;
             if read > 0 {
                 return Ok((read, 0));
             }
+            self.data_len = self.record_start; // (the end of line went into a quote left open)
         }
 
         if std::mem::take(&mut self.flushed) {

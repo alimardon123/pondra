@@ -1089,14 +1089,29 @@ fn coerce_frame_bound(
     target_type: &DataType,
     bound: WindowFrameBound,
 ) -> Result<WindowFrameBound> {
+    let offset = |v: ScalarValue| {
+        let v = coerce_scalar_range_aware(target_type, &v)?;
+        // (an offset below nothing would turn the frame's side round)
+        let below = match &v {
+            ScalarValue::IntervalMonthDayNano(Some(by)) => {
+                let days = i128::from(by.months) * 30 + i128::from(by.days);
+                let nanos = days * i128::from(SECONDS_IN_DAY) * 1_000_000_000;
+                nanos + i128::from(by.nanoseconds) < 0
+            }
+            v if v.data_type().is_numeric() => {
+                matches!(ScalarValue::new_zero(&v.data_type()), Ok(zero) if *v < zero)
+            }
+            _ => false,
+        };
+        if below {
+            return plan_err!("invalid preceding or following size in window function");
+        }
+        Ok(v)
+    };
     match bound {
-        WindowFrameBound::Preceding(v) => {
-            coerce_scalar_range_aware(target_type, &v).map(WindowFrameBound::Preceding)
-        }
+        WindowFrameBound::Preceding(v) => offset(v).map(WindowFrameBound::Preceding),
         WindowFrameBound::CurrentRow => Ok(WindowFrameBound::CurrentRow),
-        WindowFrameBound::Following(v) => {
-            coerce_scalar_range_aware(target_type, &v).map(WindowFrameBound::Following)
-        }
+        WindowFrameBound::Following(v) => offset(v).map(WindowFrameBound::Following),
     }
 }
 
