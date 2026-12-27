@@ -1400,12 +1400,13 @@ pub(crate) struct ReadThrough {
 }
 
 /// The first function that says which rows a FROM's function makes in `sql` and whose answer may change with nothing else changing
-/// (`changing`'s kind, which a plan holds no more: `query::asked_for_rows`).
+/// (`changing`'s kind, which a plan holds no more: `query::made_in`).
 pub(crate) fn moving_rows(lake: &Lake, sql: &str) -> Option<String> {
-    let asked = crate::query::asked_for_rows(sql);
+    let asked = crate::query::made_in(sql).1;
     let ctx = (!asked.is_empty()).then(|| lake.session())?;
     let state = ctx.state();
-    let same = |f: &String| state.scalar_functions().get(f).map_or_else(|| state.aggregate_functions().contains_key(f), |f| f.signature().volatility == Volatility::Immutable);
+    let other = |f: &String| state.aggregate_functions().contains_key(f) || state.higher_order_functions().contains_key(f);
+    let same = |f: &String| state.scalar_functions().get(f).map_or_else(|| other(f), |f| f.signature().volatility == Volatility::Immutable);
     asked.into_iter().find(|f| !same(f))
 }
 

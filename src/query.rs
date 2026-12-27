@@ -4098,7 +4098,8 @@ pub fn first_read(sql: &str) -> Result<(String, Option<Through>)> {
             // (a query with no table at all: nothing for its changes to come from, so it is refused whole)
             let table = first.query(q).or_else(|| {
                 first.through = Some(Through::Made); // (its FROM has none: `SELECT d, (SELECT count(*) FROM t …) FROM range(7) d`)
-                crate::spmd::tables(sql)?.into_iter().next()
+                let made = made_in(sql).0;
+                crate::spmd::tables(sql)?.into_iter().find(|t| !made.contains(t))
             });
             let table = table.ok_or_else(|| crate::codes::coded("0A000", "a materialized view follows a table: its query reads none (CREATE TABLE … AS keeps an answer once)"))?;
             Ok((table, first.through))
@@ -4107,33 +4108,37 @@ pub fn first_read(sql: &str) -> Result<(String, Option<Through>)> {
     }
 }
 
-/// The functions that `sql` calls to say which rows a function in a FROM makes (`generate_series(current_date - 6, current_date)`): a
-/// plan has their answers alone.
-pub(crate) fn asked_for_rows(sql: &str) -> Vec<String> {
+/// The functions whose rows `sql` reads in a FROM, and those it calls to say which (`generate_series(current_date - 6, current_date)`):
+/// a plan has their answers alone.
+pub(crate) fn made_in(sql: &str) -> (Vec<String>, Vec<String>) {
     use datafusion::sql::sqlparser::ast::*;
     #[derive(Default)]
-    struct Asked(Vec<String>);
-    impl Visitor for Asked {
+    struct Made(Vec<String>, Vec<String>);
+    impl Visitor for Made {
         type Break = ();
         fn pre_visit_table_factor(&mut self, f: &TableFactor) -> std::ops::ControlFlow<()> {
             let mut calls = |e: &Expr| {
                 if let Expr::Function(f) = e {
-                    self.0.push(crate::text::object(&f.name));
+                    self.1.push(crate::text::object(&f.name));
                 }
                 std::ops::ControlFlow::<()>::Continue(())
             };
-            match f {
+            let _ = match f {
                 TableFactor::Table { args: Some(args), .. } => crate::walk::visit_expressions(args, &mut calls),
                 TableFactor::Function { args, .. } => crate::walk::visit_expressions(args, &mut calls),
-                _ => std::ops::ControlFlow::Continue(()),
+                _ => return std::ops::ControlFlow::Continue(()),
+            };
+            if let TableFactor::Table { name, .. } | TableFactor::Function { name, .. } = f {
+                self.0.push(crate::text::object(name));
             }
+            std::ops::ControlFlow::Continue(())
         }
     }
-    let mut asked = Asked::default();
+    let mut made = Made::default();
     if let Ok(stmts) = crate::parsed::once(sql) {
-        let _ = stmts.iter().try_for_each(|s| crate::walk::visit(s, &mut asked));
+        let _ = stmts.iter().try_for_each(|s| crate::walk::visit(s, &mut made));
     }
-    asked.0
+    (made.0, made.1)
 }
 
 /// What a query reads its first table through (`first_read`).

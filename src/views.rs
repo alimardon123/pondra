@@ -4518,6 +4518,7 @@ mod tests {
             ("SELECT a.x FROM (a JOIN b ON a.x = b.x) JOIN c ON c.x = a.x", ("a", None)),
             ("SELECT s FROM (generate_series(1, 3) AS g(s) LEFT JOIN a ON a.x = g.s)", ("a", Some(Through::Made))),
             ("SELECT s, (SELECT count(*) FROM a WHERE a.x = g.s) FROM generate_series(1, 3) AS g(s)", ("a", Some(Through::Made))),
+            ("SELECT s FROM generate_series(1, 3) AS g(s) WHERE EXISTS (SELECT 1 FROM a WHERE a.x = g.s)", ("a", Some(Through::Made))),
         ] {
             let (table, through) = first_read(sql)?;
             assert_eq!((table.as_str(), through), read, "{sql}");
