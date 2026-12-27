@@ -93,3 +93,53 @@ INSERT INTO xk VALUES (3, 'b@x', 1), (4, 'c@x', 1) ON CONFLICT (email) DO UPDATE
 
 statement ok
 DROP TABLE xm, xu, xk
+
+# (a key renamed, its old name another column's; a change that moves the key it was found by; a DELETE's rows)
+statement ok
+CREATE TABLE xr (id INT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO xr VALUES (1, 7)
+
+statement ok
+ALTER TABLE xr RENAME COLUMN id TO uid
+
+statement ok
+ALTER TABLE xr RENAME COLUMN v TO id
+
+query TTT rowsort
+INSERT INTO xr (uid, id) VALUES (1, 8), (5, 7) ON CONFLICT (uid) DO UPDATE SET id = excluded.id RETURNING uid, id, (xmax = 0) AS inserted
+----
+1 8 false
+5 7 true
+
+statement ok
+CREATE TABLE xv (id INT PRIMARY KEY, u TEXT UNIQUE, v INT)
+
+statement ok
+INSERT INTO xv VALUES (1, 'a', 0)
+
+query TTT rowsort
+INSERT INTO xv VALUES (9, 'a', 1), (1, 'b', 1) ON CONFLICT (u) DO UPDATE SET id = 5 RETURNING id, u, (xmax = 0) AS inserted
+----
+1 b true
+5 a false
+
+query TTT rowsort
+INSERT INTO xv VALUES (7, 'a', 1), (8, 'c', 1) ON CONFLICT (u) DO UPDATE SET id = excluded.id RETURNING id, u, (xmax = 0) AS inserted
+----
+7 a false
+8 c true
+
+query TT
+UPDATE xv SET v = 3 WHERE u = 'b' RETURNING id, xmax = 0 AS fresh
+----
+1 true
+
+query TT
+DELETE FROM xv WHERE u = 'b' RETURNING id, xmax = 0 AS fresh
+----
+1 false
+
+statement ok
+DROP TABLE xr, xv

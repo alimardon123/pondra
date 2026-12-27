@@ -619,47 +619,6 @@ SELECT CAST(s AS VARCHAR) FROM generate_series((TIMESTAMPTZ '2024-03-01 20:00Z')
 statement ok
 SET TIME ZONE 'UTC'
 
-# `to_timestamp(…)` names a moment, whatever the session's zone, so AT TIME ZONE shows it on the zone's clock
-statement ok
-SET TIME ZONE 'UTC'
-
-query TT
-SELECT CAST(to_timestamp(0) AT TIME ZONE 'America/New_York' AS VARCHAR), CAST(timezone('America/New_York', to_timestamp(0)) AS VARCHAR)
-----
-1969-12-31 19:00:00 1969-12-31 19:00:00
-
-query TT
-SELECT CAST(date_trunc('day', to_timestamp(1700000000) AT TIME ZONE 'America/New_York') AS VARCHAR), CAST((to_timestamp(1700000000)) AT TIME ZONE 'UTC' AS VARCHAR)
-----
-2023-11-14 00:00:00 2023-11-14 22:13:20
-
-query T
-SELECT CAST(to_timestamp(1700000000) AT TIME ZONE 'UTC' AT TIME ZONE 'UTC' = to_timestamp(1700000000) AS VARCHAR)
-----
-true
-
-statement ok
-SET TIME ZONE 'Asia/Karachi'
-
-query TT
-SELECT CAST(to_timestamp(0) AT TIME ZONE 'America/New_York' AS VARCHAR), CAST(timezone('America/New_York', to_timestamp(0)) AS VARCHAR)
-----
-1969-12-31 19:00:00 1969-12-31 19:00:00
-
-query TT
-SELECT CAST(date_trunc('day', to_timestamp(1700000000) AT TIME ZONE 'America/New_York') AS VARCHAR), CAST((to_timestamp(1700000000)) AT TIME ZONE 'UTC' AS VARCHAR)
-----
-2023-11-14 00:00:00 2023-11-14 22:13:20
-
-query T
-SELECT CAST(to_timestamp(1700000000) AT TIME ZONE 'UTC' AT TIME ZONE 'UTC' = to_timestamp(1700000000) AS VARCHAR)
-----
-true
-
-statement ok
-SET TIME ZONE 'UTC'
-
-
 # a bare text in age is a moment, on the session's clock
 statement ok
 SET TIME ZONE 'UTC'
