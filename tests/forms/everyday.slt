@@ -1,0 +1,61 @@
+# Forms of everyday statements that Postgres answers so: EXISTS over a select list of nothing, a TIME beside a timestamp or a
+# DATE, age() of quoted moments, and a list made of a WITH RECURSIVE's rows, which come in the order its steps made them.
+statement ok
+CREATE TABLE ev (id INT PRIMARY KEY, g TEXT, at TIMESTAMP, n INT)
+
+statement ok
+INSERT INTO ev VALUES (1, 'a', '2024-01-02 03:04:05', 10), (2, 'b', '2024-02-03 04:05:06', 20), (3, 'a', NULL, NULL)
+
+query IT
+SELECT id, EXISTS (SELECT FROM ev e WHERE e.g = o.g AND e.id <> o.id) AS twin FROM ev o ORDER BY id
+----
+1 true
+2 false
+3 true
+
+query IT
+SELECT id, CASE WHEN EXISTS (SELECT FROM ev e WHERE e.n > o.n) THEN 'more' ELSE 'none' END AS c FROM ev o ORDER BY id
+----
+1 more
+2 none
+3 none
+
+query TT
+SELECT EXISTS (SELECT FROM ev WHERE id > 5) AS a, NOT EXISTS (SELECT FROM ev WHERE id > 5) AS b
+----
+false true
+
+query I
+SELECT id FROM ev o WHERE NOT EXISTS (SELECT FROM ev e WHERE e.id = o.id + 1) ORDER BY id
+----
+3
+
+query ITT
+SELECT id, (at + TIME '01:30')::text AS a, (at - TIME '04:00')::text AS b FROM ev ORDER BY id
+----
+1 2024-01-02 04:34:05 2024-01-01 23:04:05
+2 2024-02-03 05:35:06 2024-02-03 00:05:06
+3 NULL NULL
+
+query TTT
+SELECT (DATE '2024-01-02' + TIME '03:04:05')::text AS a, (TIME '03:04:05' + DATE '2024-01-02')::text AS b, (DATE '2024-01-02' - TIME '01:00')::text AS c
+----
+2024-01-02 03:04:05 2024-01-02 03:04:05 2024-01-01 23:00:00
+
+query TT
+SELECT age(TIMESTAMP '2024-03-01', '2024-01-15')::text AS a, age('2024-03-01', '2024-01-15')::text AS b
+----
+1 mon 17 days 1 mon 17 days
+
+query TT
+SELECT array_agg(n) AS a, string_agg(n::text, ',') AS s FROM (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 6) SELECT n FROM r) q
+----
+[1, 2, 3, 4, 5, 6] 1,2,3,4,5,6
+
+query TTI
+WITH RECURSIVE t(id, up, path) AS (SELECT id, 0, ARRAY[id] FROM ev WHERE id = 1 UNION ALL SELECT e.id, t.id, t.path || e.id FROM ev e JOIN t ON e.id = t.id + 1) SELECT json_agg(id) AS j, array_agg(up) AS u, max(array_length(path, 1)) AS d FROM t
+----
+[1, 2, 3] [0, 1, 2] 3
+
+statement ok
+DROP TABLE ev
