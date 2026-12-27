@@ -176,6 +176,11 @@ fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize, strict: bool) -> Resu
             decoder = json_decoder(schema, &text, spelled, rows, strict)?;
             continue;
         }
+        if spelled != Spelled::All && batch.columns().iter().any(|c| pondra_base::nested::holds(c.data_type(), &|t| matches!(t, DataType::Time64(_))) && past_a_day(&c.to_data())) {
+            spelled = Spelled::All; // (their texts refuse them)
+            decoder = json_decoder(schema, &text, spelled, rows, strict)?;
+            continue;
+        }
         match whole_batch(&batch, schema, &mut text, spelled, &body[at..at + used])? {
             Some(batch) => {
                 batches.push(batch);
@@ -218,7 +223,7 @@ fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool], spell
     let mut flagged = false;
     // (a TIMESTAMP's column, or another whose numbers are counts, with an all-digit text: which rows gave it as a JSON string, every such column's in one pass)
     let digits: Vec<&str> = schema.fields().iter().zip(batch.columns())
-        .filter(|(f, c)| counted(f.data_type()) && c.data_type() == &DataType::Utf8 && c.as_string::<i32>().iter().flatten().any(|s| count(s).is_some()))
+        .filter(|(f, c)| counted(f.data_type()) && c.data_type() == &DataType::Utf8 && c.as_string::<i32>().iter().flatten().any(|s| count(s, f.data_type()).is_some()))
         .map(|(f, _)| f.name().as_str()).collect();
     let strings = (!digits.is_empty()).then(|| keys_of(rows_json, &digits));
     let inside = |t: &DataType| t.is_nested() && pondra_base::nested::holds(t, &|t| counted(t) && by_text(t, spelled));
@@ -286,10 +291,32 @@ fn is_bytes(t: &DataType) -> bool { matches!(t, DataType::Binary | DataType::Lar
 /// since midnight (Kafka's rows).
 fn counted(t: &DataType) -> bool { matches!(t, DataType::Timestamp(..) | DataType::Date32 | DataType::Time64(_)) }
 
-/// The count a JSON number is, read as arrow reads one for a moment (`1.7e15` too).
-fn count(number: &str) -> Option<i64> {
+/// The count of a `t` that a JSON number is, `1.7e15` too: a whole one, of an INT's range for a DATE and of one day for a TIME. Any
+/// other is no moment, and refused as INSERT refuses its text.
+fn count(number: &str, t: &DataType) -> Option<i64> {
     let number = Some(number).filter(|s| s.starts_with(|c: char| c == '-' || c.is_ascii_digit()))?;
-    number.parse().ok().or_else(|| number.parse::<f64>().ok().map(|n| n as i64))
+    let whole = |n: f64| (n.fract() == 0.0 && n.abs() < i64::MAX as f64).then_some(n as i64);
+    let n = number.parse().ok().or_else(|| number.parse().ok().and_then(whole))?;
+    let takes = match t {
+        DataType::Date32 => i32::try_from(n).is_ok(),
+        DataType::Time64(u) => in_a_day(n, *u),
+        _ => true,
+    };
+    takes.then_some(n)
+}
+
+/// Whether `n` of `u` since midnight is a time of the day, midnight at its end too.
+fn in_a_day(n: i64, u: datafusion::arrow::datatypes::TimeUnit) -> bool {
+    use datafusion::arrow::datatypes::TimeUnit::Nanosecond;
+    (0..=86_400_000_000 * if u == Nanosecond { 1_000 } else { 1 }).contains(&n)
+}
+
+/// Is there a count that is no time of a day among the TIMEs of `of`, at any depth? (arrow takes any)
+fn past_a_day(of: &datafusion::arrow::array::ArrayData) -> bool {
+    match of.data_type() {
+        DataType::Time64(u) => of.buffer::<i64>(0)[..of.len()].iter().any(|&n| !in_a_day(n, *u)),
+        _ => of.child_data().iter().any(past_a_day),
+    }
 }
 
 /// `f`'s values in the `rows` rows of `rows_json`, read as `spelled` says, for a list, a STRUCT or a MAP that holds moments: a number
@@ -315,7 +342,7 @@ fn told(rows_json: &[u8], f: &datafusion::arrow::datatypes::Field, rows: usize, 
 
 /// Puts a JSON value for a `t` after `out`, each count of a moment in it as that moment's text.
 fn tell(value: &[u8], t: &DataType, out: &mut Vec<u8>) -> Result<()> {
-    let number = || std::str::from_utf8(value).ok().and_then(count);
+    let number = || std::str::from_utf8(value).ok().and_then(|s| count(s, t));
     let of = |key: &[u8]| match t {
         DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => Some(f.data_type()),
         DataType::Struct(fields) => fields.iter().find(|f| *f.name().as_bytes() == *spoken(key)).map(|f| f.data_type()),
@@ -327,8 +354,7 @@ fn tell(value: &[u8], t: &DataType, out: &mut Vec<u8>) -> Result<()> {
     };
     match (value[0], if counted(t) { number() } else { None }) {
         (_, Some(count)) => {
-            let days = i32::try_from(count).ok().filter(|_| t == &DataType::Date32);
-            let count: ScalarValue = days.map_or(count.into(), |days| days.into());
+            let count: ScalarValue = if t == &DataType::Date32 { (count as i32).into() } else { count.into() }; // (its days are an INT)
             write!(out, "\"{}\"", count.cast_to(t)?.cast_to(&DataType::Utf8)?)?;
         }
         (open @ (b'[' | b'{'), _) if t.is_nested() => {
@@ -366,12 +392,12 @@ fn inserted(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field, spelled: Spel
         return crate::rules::fit::strict_to(c, f);
     }
     let texts = c.as_string::<i32>();
-    if !texts.iter().flatten().any(|s| count(s).is_some()) {
+    if !texts.iter().flatten().any(|s| count(s, t).is_some()) {
         return crate::rules::fit::strict_to(c, f);
     }
     let string = |i: usize| strings.is_some_and(|s| s[i] == Key::String);
-    let counts: ArrayRef = Arc::new(texts.iter().enumerate().map(|(i, s)| s.and_then(count).filter(|_| !string(i))).collect::<datafusion::arrow::array::Int64Array>());
-    let rest: ArrayRef = Arc::new(texts.iter().enumerate().map(|(i, s)| s.filter(|s| string(i) || count(s).is_none())).collect::<datafusion::arrow::array::StringArray>());
+    let counts: ArrayRef = Arc::new(texts.iter().enumerate().map(|(i, s)| s.and_then(|s| count(s, t)).filter(|_| !string(i))).collect::<datafusion::arrow::array::Int64Array>());
+    let rest: ArrayRef = Arc::new(texts.iter().enumerate().map(|(i, s)| s.filter(|s| string(i) || count(s, t).is_none())).collect::<datafusion::arrow::array::StringArray>());
     let counts = match t {
         DataType::Date32 => strict(&counts, &DataType::Int32)?, // (its days are an INT, which arrow's cast starts from)
         _ => counts,
@@ -434,7 +460,8 @@ impl<'a> Held<'a> {
 
     fn of(value: &'a [u8]) -> Held<'a> { Held { text: value, at: 1, keyed: value.first() == Some(&b'{') } }
 
-    /// The key or the value that comes next.
+    /// The key or the value that comes next. (A number, true, false or null ends where another value or a key starts, as arrow reads
+    /// `{"a": 1"b": 2}`.)
     fn next_text(&mut self) -> Option<&'a [u8]> {
         let ends = |b: u8| b.is_ascii_whitespace() || matches!(b, b',' | b':');
         self.at += self.text[self.at..].iter().take_while(|b| ends(**b)).count();
@@ -442,7 +469,7 @@ impl<'a> Held<'a> {
         while let Some(&b) = self.text.get(self.at) {
             match b {
                 b'}' | b']' if depth == 0 => break, // (of the object or the list itself)
-                b if depth == 0 && ends(b) => break,
+                b if depth == 0 && (ends(b) || self.at > from && matches!(b, b'"' | b'{' | b'[')) => break,
                 b'"' => self.at = string_end(self.text, self.at),
                 b'{' | b'[' => depth += 1,
                 b'}' | b']' => depth -= 1,
@@ -479,8 +506,11 @@ fn string_end(text: &[u8], mut at: usize) -> usize {
 
 /// A JSON string's own text.
 fn spoken(string: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    match string.contains(&b'\\').then(|| serde_json::from_slice::<String>(string)) {
-        Some(Ok(text)) => text.into_bytes().into(),
+    // (a control character as itself, which arrow takes in a string, as its escape)
+    let escaped = |out: String, c: char| if c.is_ascii_control() { out + &format!("\\u{:04x}", c as u32) } else { out + c.encode_utf8(&mut [0; 4]) };
+    let read = |s: &[u8]| serde_json::from_str::<String>(&std::str::from_utf8(s).ok()?.chars().fold(String::new(), escaped)).ok();
+    match string.contains(&b'\\').then(|| read(string)) {
+        Some(Some(text)) => text.into_bytes().into(),
         _ => string.get(1..string.len() - 1).unwrap_or_default().into(),
     }
 }
@@ -876,6 +906,12 @@ mod tests {
         let beside = from_json(&lines(&[row, none, r#"{"day": "2 Jan 2024", "days": ["2 Jan 2024"]}"#]), &s).unwrap();
         assert_eq!(beside.slice(0, 2), alone);
         assert_eq!((beside.column(0).null_count(), alone.column(3).as_list::<i32>().value(0).null_count()), (1, 0));
+        // (a number that counts no moment is refused, alone and beside a row that has the others read as texts: 1e30 was a TIME that no query could show)
+        for odd in [r#"{"day": 19723.7}"#, r#"{"day": 99999999999}"#, r#"{"t": 1.5}"#, r#"{"t": 1e30}"#, r#"{"t": 86400000001}"#, r#"{"t": -1}"#, r#"{"s": {"at": 1e400}}"#, r#"{"days": [1.5]}"#] {
+            assert!(from_json(&lines(&[odd]), &s).is_err(), "{odd}");
+            assert!(from_json(&lines(&[odd, r#"{"day": "2 Jan 2024", "days": ["2 Jan 2024"]}"#]), &s).is_err(), "{odd} beside");
+        }
+        assert!(from_json(&lines(&[r#"{"t": 86400000000}"#]), &s).is_ok(), "midnight at a day's end");
     }
 
     /// What each row gives a column, a JSON string, another value or nothing, every column's in the one pass, past nested values and other keys.
@@ -889,6 +925,8 @@ mod tests {
         // (as loosely as arrow reads: a tab in a string, zeros before a number, a comma after the last; and a key's escapes)
         let loose = b"{\"a\": \"x\ty\", \"b\": 007,}{\"\\u0061\" : [\"}\", {\"b\": \"\\\\\"}] ,\"b\":\"\\\"\"}\n{}";
         assert_eq!(keys_of(loose, &["a", "b"]), vec![vec![string, other, no], vec![other, string, no]]);
+        let joined = b"{\"x\": 1\"a\": \"2\", \"y\": null\"b\": 3}{\"x\": \"s\"\"a\": [1]\"\t\\u0062\": 1}";
+        assert_eq!(keys_of(joined, &["a", "b", "\tb"]), vec![vec![string, no], vec![other, no], vec![no, other]]);
         // (each of many names, which are looked for in one pass, gives what it gives alone)
         let many: Vec<String> = (0..LOOKED_FOR + 4).rev().map(|i| format!("c{i}")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
