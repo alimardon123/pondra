@@ -326,7 +326,8 @@ fn rewrite_internal(join: Join) -> Result<Transformed<LogicalPlan>> {
         new_plan
     };
 
-    Ok(Transformed::new(new_plan, true, TreeNodeRecursion::Jump))
+    // (its inputs are looked at too: a lateral join may stand in one of them)
+    Ok(Transformed::yes(new_plan))
 }
 
 /// Extract the Subquery and optional alias from a lateral join's right side.

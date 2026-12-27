@@ -16,12 +16,11 @@
 // under the License.
 // Added for Pondra: https://github.com/alimardon123/pondra, ADR-168.
 
-//! Which value of a dictionary under way a value is, told in one look: a number lies in its slot whole, and so does a text of up to 12
-//! bytes. (A table of places alone takes two more looks, at the place and at the value there, each a miss of the cache once a
-//! dictionary has thousands of values.)
+//! Which value of a dictionary under way a value is: a slot holds half of its word's mixed bits beside its place, so all but the value
+//! itself are passed over by the slots alone, and a slot is 8 bytes whatever the values are.
 
-/// What a slot holds of its value.
-pub(crate) trait Word: Copy + Eq + Default {
+/// What tells a value from others: a number's bits, a text's `Words`.
+pub(crate) trait Word: Copy + Eq {
     /// Its bits mixed, the top ones best.
     fn mixed(self, by: [u64; 2]) -> u64;
 }
@@ -47,20 +46,20 @@ impl Word for [u64; 2] {
 }
 
 /// The slot of no value: a dictionary is let go long before it has as many.
-const NONE: u32 = u32::MAX;
+const NONE: u64 = u64::MAX;
 
-/// The words of a dictionary's values and the place of each, by an open table.
+/// The place of each value of a dictionary, by an open table. The values are numbered from 0, as they come.
 #[derive(Debug)]
-pub(crate) struct Seen<W> {
-    slots: Vec<(W, u32)>,
-    held: usize,
+pub(crate) struct Seen {
+    slots: Vec<u64>, // (the low half of the value's mixed bits, then its place)
+    held: u32,
     shift: u32,
     by: [u64; 2], // (another pair for each table, so nobody can choose values that meet in it)
 }
 
-impl<W: Word> Default for Seen<W> {
+impl Default for Seen {
     fn default() -> Self {
-        Self { slots: vec![(W::default(), NONE); 64], held: 0, shift: u64::BITS - 6, by: two_random() } // (a wide table has many columns)
+        Self { slots: vec![NONE; 64], held: 0, shift: u64::BITS - 6, by: two_random() } // (a wide table has many columns)
     }
 }
 
@@ -69,50 +68,54 @@ fn two_random() -> [u64; 2] {
     [random.hash_one(0), random.hash_one(1) | 1]
 }
 
-impl<W: Word> Seen<W> {
-    /// The place of the value of `word`, where `same` says whether it is the one at a place of that word, or the slot to add it at.
+impl Seen {
+    /// The place of the value of `word`, where `same` says whether it is the one at a place, or the slot to add it at.
     #[inline]
-    pub fn find(&self, word: W, same: impl Fn(u32) -> bool) -> Result<u32, usize> {
-        let mut at = (word.mixed(self.by) >> self.shift) as usize;
+    pub fn find(&self, word: impl Word, same: impl Fn(u32) -> bool) -> Result<u32, usize> {
+        let mixed = word.mixed(self.by);
+        let mut at = (mixed >> self.shift) as usize;
         loop {
-            let (there, place) = self.slots[at];
-            if place == NONE {
-                return Err(at);
+            let slot = self.slots[at];
+            if slot >> 32 == mixed as u32 as u64 && slot != NONE && same(slot as u32) {
+                return Ok(slot as u32);
             }
-            if there == word && same(place) {
-                return Ok(place);
+            if slot == NONE {
+                return Err(at);
             }
             at = (at + 1) & (self.slots.len() - 1);
         }
     }
 
-    /// Puts a value in the slot that `find` gave for it.
+    /// Puts the next value in the slot that `find` gave for it, and gives its place. `word_at`: the word of the value at a place.
     #[inline]
-    pub fn add(&mut self, slot: usize, word: W, place: u32) {
-        self.slots[slot] = (word, place);
+    pub fn add<W: Word>(&mut self, slot: usize, word: W, word_at: impl Fn(u32) -> W) -> u32 {
+        let place = self.held;
+        self.slots[slot] = (word.mixed(self.by) << 32) | place as u64;
         self.held += 1;
-        if self.held * 4 > self.slots.len() * 3 {
-            self.grow();
+        if self.held as usize * 4 > self.slots.len() * 3 {
+            self.grow(word_at);
         }
+        place
     }
 
     #[cold]
-    fn grow(&mut self) {
+    fn grow<W: Word>(&mut self, word_at: impl Fn(u32) -> W) {
         let slots = self.slots.len() * 2;
         self.shift -= 1;
-        for (word, place) in std::mem::replace(&mut self.slots, vec![(W::default(), NONE); slots]) {
-            if place != NONE {
-                let mut at = (word.mixed(self.by) >> self.shift) as usize;
-                while self.slots[at].1 != NONE {
-                    at = (at + 1) & (slots - 1);
-                }
-                self.slots[at] = (word, place);
+        self.slots = vec![]; // (let go before the next is made)
+        self.slots = vec![NONE; slots];
+        for place in 0..self.held {
+            let mixed = word_at(place).mixed(self.by);
+            let mut at = (mixed >> self.shift) as usize;
+            while self.slots[at] != NONE {
+                at = (at + 1) & (slots - 1);
             }
+            self.slots[at] = (mixed << 32) | place as u64;
         }
     }
 
     pub fn bytes(&self) -> usize {
-        self.slots.capacity() * std::mem::size_of::<(W, u32)>()
+        self.slots.capacity() * std::mem::size_of::<u64>()
     }
 }
 
@@ -251,15 +254,13 @@ mod tests {
 
     #[test]
     fn each_value_has_one_place() {
-        let (mut seen, mut values) = (Seen::<u64>::default(), vec![]);
+        let (mut seen, mut values) = (Seen::default(), vec![]);
         for round in 0..2 {
             for i in 0..100_000u64 {
                 let v = i << (i % 5 * 9);
-                let n = values.len() as u32;
-                let place = seen.find(v, |_| true).unwrap_or_else(|slot| {
-                    seen.add(slot, v, n);
+                let place = seen.find(v, |place| values[place as usize] == v).unwrap_or_else(|slot| {
                     values.push(v);
-                    n
+                    seen.add(slot, v, |place| values[place as usize])
                 });
                 assert_eq!(values[place as usize], v);
             }
@@ -267,11 +268,11 @@ mod tests {
             assert_eq!(values.len(), distinct, "{round}");
         }
         // (two long texts of one word: the text at the place tells)
-        let mut seen = Seen::<[u64; 2]>::default();
+        let (mut seen, word) = (Seen::default(), [1u64, 99]);
         for place in 0..2 {
-            let slot = seen.find([1, 99], |p| p == place).unwrap_err();
-            seen.add(slot, [1, 99], place);
+            let slot = seen.find(word, |p| p == place).unwrap_err();
+            assert_eq!(seen.add(slot, word, |_| word), place);
         }
-        assert_eq!([0, 1].map(|place| seen.find([1, 99], |p| p == place)), [Ok(0), Ok(1)]);
+        assert_eq!([0, 1].map(|place| seen.find(word, |p| p == place)), [Ok(0), Ok(1)]);
     }
 }

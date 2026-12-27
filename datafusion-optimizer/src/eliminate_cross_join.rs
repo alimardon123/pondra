@@ -166,6 +166,15 @@ impl OptimizerRule for EliminateCrossJoin {
             }
         };
 
+        // The rule goes on below the joins, not to the joins made here: each of
+        // them is a chain in the order it would be given again, and a chain of
+        // `n` made anew `n` times over took a tenth of the planning of an
+        // 18-table query.
+        let mut all_inputs = all_inputs
+            .into_iter()
+            .map(|input| self.rewrite(input, config).map(|t| t.data))
+            .collect::<Result<Vec<_>>>()?;
+
         // Join keys are handled locally:
         let mut all_join_keys = JoinKeySet::new();
         let mut left = all_inputs.remove(0);
@@ -176,10 +185,11 @@ impl OptimizerRule for EliminateCrossJoin {
                 &possible_join_keys,
                 &mut all_join_keys,
                 null_equality,
-            )?;
+            )?
+            // (a key may hold a subquery)
+            .map_uncorrelated_subqueries(|plan| self.rewrite(plan, config))?
+            .data;
         }
-
-        left = rewrite_children(self, left, config)?.data;
 
         if &plan_schema != left.schema() {
             left = LogicalPlan::Projection(Projection::new_from_schema(
@@ -251,6 +261,10 @@ fn rewrite_children(
     plan: LogicalPlan,
     config: &dyn OptimizerConfig,
 ) -> Result<Transformed<LogicalPlan>> {
+    let schemas: Vec<_> = (plan.inputs().iter())
+        .map(|input| Arc::clone(input.schema()))
+        .collect();
+
     // Process uncorrelated subqueries in expressions, then direct children.
     let transformed_plan = plan
         .map_uncorrelated_subqueries(|input| optimizer.rewrite(input, config))?
@@ -258,11 +272,15 @@ fn rewrite_children(
             plan.map_children(|input| optimizer.rewrite(input, config))
         })?;
 
-    // recompute schema if the plan was transformed
-    if transformed_plan.transformed {
-        transformed_plan.map_data(|plan| plan.recompute_schema())
-    } else {
+    // recompute schema if an input's is another one now (a chain of joins made
+    // anew gives the columns it gave)
+    let same = (transformed_plan.data.inputs().iter())
+        .zip(&schemas)
+        .all(|(input, schema)| input.schema() == schema);
+    if same {
         Ok(transformed_plan)
+    } else {
+        transformed_plan.map_data(|plan| plan.recompute_schema())
     }
 }
 
@@ -369,6 +387,10 @@ fn find_inner_join(
         // Found one or more matching join keys
         if !join_keys.is_empty() {
             all_join_keys.insert_all(join_keys.iter());
+            // (the simplifier may have given a key a name)
+            let on = (join_keys.into_iter())
+                .map(|(l, r)| (l.unalias(), r.unalias()))
+                .collect();
             let right_input = rights.remove(i);
             let join_schema = Arc::new(build_join_schema(
                 left_input.schema(),
@@ -381,7 +403,7 @@ fn find_inner_join(
                 right: Arc::new(right_input),
                 join_type: JoinType::Inner,
                 join_constraint: JoinConstraint::On,
-                on: join_keys,
+                on,
                 filter: None,
                 schema: join_schema,
                 null_equality,
