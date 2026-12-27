@@ -30,6 +30,9 @@ What follows is what you may have to change when you come from 0.90.
 - **JSON shows a `TIMESTAMPTZ` on the session's clock.** `to_json`, `row_to_json`, `json_agg` and the others wrote it in
   UTC in every session. Where a session has set its time zone, `"2024-03-01T00:00:00+00:00"` is now
   `"2024-03-01T05:30:00+05:30"`: the same instant.
+- **A type that you name for a file's column reads its values as a cast does.** With `types` or `columns`, a number in a JSON
+  file is refused for a `TIMESTAMP`, where `1700000000` was a moment in January 1970, and a `TIME` written `093000` is
+  09:30. Read the number as a `BIGINT` and write `to_timestamp(n)`.
 - **An interval's unit cuts what is smaller**, as in Postgres: `INTERVAL '1.5' DAY` is one day, where it was a day and a half.
 - **A list of dates goes by whole months.** `range(DATE '2024-01-31', DATE '2024-06-30', INTERVAL 1 MONTH)` has the last day
   of February, and each step starts from the one before it.
