@@ -31589,6 +31589,39 @@ mod tests {
         .await
     }
 
+    /// A load puts its rows in the table's files and its view's in the log, in one commit: a statement of both sees the two of them
+    /// alike, however many loads land while it reads (invariant 680). The end of the log was read after the entries: about one reading
+    /// in fifty had the view a load ahead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_table_and_its_view_are_read_as_of_one_commit() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE t (k BIGINT, v BIGINT)", "INSERT INTO t SELECT g % 5, g FROM generate_series(1, 1000) AS x(g)", "CREATE MATERIALIZED VIEW m AS SELECT k, count(*) AS n FROM t GROUP BY k"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let writers: Vec<_> = (0..4).map(|_| tokio::spawn({
+                let (app, node, stop) = (app.clone(), node.clone(), stop.clone());
+                async move {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        run_sql(&app, &node, "INSERT INTO t SELECT g % 5, g FROM generate_series(1, 20) AS x(g)").await.unwrap();
+                    }
+                }
+            })).collect();
+            for i in 0..300 {
+                let both = run_sql(&app, &node, &format!("SELECT (SELECT sum(n) FROM m) - (SELECT count(*) FROM t) AS apart, {i} AS i")).await.unwrap();
+                assert!(both.starts_with('0'), "the view and its table, {both} (rows apart, reading)");
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            for w in writers {
+                w.await.unwrap();
+            }
+            marks.abort();
+        }
+        .await
+    }
+
     /// Views over a table that is written without a stop are swapped in all the same: the last try has the writes wait, for a few
     /// seconds at most (`ddl::swapped_together`), and the new views' runs need no write that waits. The old one is kept in each write's
     /// commit and the new ones run after it, so they are behind at every other try; a reader never sees a count fall.

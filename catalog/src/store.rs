@@ -3530,6 +3530,48 @@ impl Lake {
         }
     }
 
+    /// The records at `keys` and the log's end, both of one commit (`Records::end`): what a statement reads its tables' rows up to.
+    /// (Three tries where this node's own view answers, `end_of`; then the end as it is.)
+    pub async fn get_ended(&self, keys: &[String]) -> Result<(Vec<Option<Bytes>>, u64)> {
+        let mut left = 3;
+        loop {
+            left -= 1;
+            let Records { found, at, end } = self.cat.get_many(keys).await?;
+            let end = match end {
+                Some(end) => Some(end),
+                None => self.end_of(at, |k| keys.iter().any(|m| m == k)).await?,
+            };
+            if let Some(end) = end.or_else(|| (left == 0).then(|| self.visible())) {
+                return Ok((found, end));
+            }
+        }
+    }
+
+    /// `get_ended`, of every record in [from, to).
+    pub async fn scan_ended(&self, from: &str, to: &str) -> Result<(BTreeMap<String, Bytes>, u64)> {
+        if let Some(got) = self.cat.scan_ended(from, to) {
+            return Ok(got);
+        }
+        let mut left = 3;
+        loop {
+            left -= 1;
+            let (all, at) = self.cat.scan_raw_at(from, to).await?;
+            if let Some(end) = self.end_of(at, |k| from <= k && k < to).await?.or_else(|| (left == 0).then(|| self.visible())) {
+                return Ok((all, end));
+            }
+        }
+    }
+
+    /// The log's end for records read from this node's own view as of commit `at` (an attached lake's, a follower's between seeds,
+    /// a leader's as it opens: `Records::end` says none), once the view's marks are where its reader is (`Catalog::settle`). None
+    /// where a commit since changed one that `among` names: they are read again.
+    pub async fn end_of(&self, at: u64, among: impl Fn(&str) -> bool) -> Result<Option<u64>> {
+        self.cat.settle().await?;
+        let end = self.visible();
+        let now = self.cat.commit_now().await?;
+        Ok((!self.cat.moved_since("", "\u{10ffff}", at, now, among)).then_some(end))
+    }
+
     /// Leader: commit `d` is readable here. Its rows are, in the log (`visible`), before the version says it is there
     /// (`Catalog::version`): an answer begun at a version has read every commit up to it, and is kept by that. Whoever waits
     /// for rows is woken after both.
@@ -4158,6 +4200,9 @@ impl Overlay {
         self.expiries -= expiries;
     }
 
+    /// The newest log segment as of the commit it is as of, where it is the whole catalog: its "n" is the next one's number.
+    fn log_end(&self) -> u64 { self.map.get("n").and_then(|(_, v)| serde_json::from_slice::<u64>(v.as_ref()?).ok()).map_or(0, |n| n.saturating_sub(1)) }
+
     /// Lets go of the changes that wait past a gap.
     fn forget_past(&mut self) { (self.past, self.past_bytes) = Default::default(); }
 
@@ -4352,6 +4397,15 @@ fn next_in(puts: &[(String, Bytes)]) -> Option<u64> { puts.iter().find(|(k, _)| 
 fn staged_gone(d: &Delta) -> Vec<String> {
     let put = |n: &str| d.puts.iter().any(|(k, _)| k.strip_prefix("t/") == Some(n));
     d.deletes.iter().filter_map(|k| k.strip_prefix("t/")).filter(|n| crate::text::staged_for(n).is_some() && !put(n)).map(str::to_string).collect()
+}
+
+/// What `Catalog::get_many` read: each key's record, the commit they are as of, and the log's end as of that commit, where the whole
+/// catalog is in memory. A statement reads its tables' rows up to that end: a commit may add rows to one table's files and to another's
+/// log (a load, and the view kept over its table), so an end read apart from the entries showed the one without the other.
+pub struct Records {
+    pub found: Vec<Option<Bytes>>,
+    pub at: u64,
+    pub end: Option<u64>,
 }
 
 /// Which part of a table a kept answer or plan reads: its rows (the log's segments), or only its entry (`t/…`).
@@ -5674,28 +5728,35 @@ impl Catalog {
         }
     }
 
-    /// The records at `keys` as of one commit, and that commit: a statement's tables and views, which it reads together
+    /// The records at `keys` as of one commit (`Records`): a statement's tables and views, which it reads together
     /// (`query::named_records`). With the whole catalog in memory, under one hold of its lock; otherwise each read and the
     /// reads checked to be of one commit (`moved_since`), and read again if they aren't (three tries; then 40001, as a
     /// statement whose reads raced a commit says it).
-    pub async fn get_many(&self, keys: &[String]) -> Result<(Vec<Option<Bytes>>, u64)> {
+    pub async fn get_many(&self, keys: &[String]) -> Result<Records> {
         crate::metrics::add(&self.metrics.catalog_reads, keys.len() as u64); // (each record looked up, there or not)
-        if let Some(got) = self.from_memory(|o, at| (keys.iter().map(|k| o.get(k).and_then(|(_, v)| v.clone())).collect(), at)) {
+        if let Some(got) = self.from_memory(|o, at| Records { found: keys.iter().map(|k| o.get(k).and_then(|(_, v)| v.clone())).collect(), at, end: Some(o.log_end()) }) {
             return Ok(got);
         }
         let wanted: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
         for _ in 0..3 {
             let since = self.commit_now().await?;
-            let mut got = Vec::with_capacity(keys.len());
+            let mut found = Vec::with_capacity(keys.len());
             for k in keys {
-                got.push(self.get_raw_uncounted(k).await?);
+                found.push(self.get_raw_uncounted(k).await?);
             }
             let at = self.commit_now().await?;
             if !self.moved_since("", "\u{10ffff}", since, at, |k| wanted.contains(k)) {
-                return Ok((got, at));
+                return Ok(Records { found, at, end: None });
             }
         }
         Err(crate::codes::coded("40001", "could not serialize access: the catalog changed while the statement read its tables three times: run it again"))
+    }
+
+    /// `scan_raw` with the log's end as of the same commit, where the whole catalog is in memory (`Records::end`; `Lake::scan_ended`).
+    pub fn scan_ended(&self, from: &str, to: &str) -> Option<(BTreeMap<String, Bytes>, u64)> {
+        let got = self.from_memory(|o, _| (o.range(from.to_string()..to.to_string()).filter_map(|(k, (_, v))| Some((k.clone(), v.clone()?))).collect::<BTreeMap<_, _>>(), o.log_end()))?;
+        crate::metrics::add(&self.metrics.catalog_reads, got.0.len() as u64); // (as `scan_raw_at`'s)
+        Some(got)
     }
 
     /// The commit this node's catalog reads are as of now: the leader's last committed one (its whole catalog in
@@ -7142,7 +7203,8 @@ pub(crate) mod tests {
     async fn reads_go_forward_through_every_gap() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("pondra-gaps-{}", uuid::Uuid::new_v4()));
         let writer = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await?;
-        let puts = |i: u64| vec![("t/x".to_string(), json(&i)), ("t/y".to_string(), json(&i)), (format!("k/{i}"), json(&i))];
+        // (and the log's next segment, "n": the entries and the log's end read with them say one commit too, `Records::end`, `end_of`)
+        let puts = |i: u64| vec![("t/x".to_string(), json(&i)), ("t/y".to_string(), json(&i)), (format!("k/{i}"), json(&i)), ("n".to_string(), json(&(i + 1)))];
         writer.cat.commit(puts(1), &[]).await?;
         writer.cat.checkpoint().await?; // (a reader's view sees only what is flushed)
         let reader = Lake::open(dir.to_str().unwrap(), false, true, crate::node_state::NodeState::unhosted()).await?;
@@ -7154,7 +7216,15 @@ pub(crate) mod tests {
                 while !ended.load(Relaxed) {
                     let one = reader.cat.get::<u64>("t/x").await?.context("t/x is missing")?;
                     let both = match reader.cat.get_many(&["t/x".into(), "t/y".into()]).await {
-                        Ok((got, _)) => got.iter().map(|v| v.as_deref().and_then(|v| serde_json::from_slice(v).ok())).collect::<Option<Vec<u64>>>().context("an entry is missing")?,
+                        Ok(got) => {
+                            let both = got.found.iter().map(|v| v.as_deref().and_then(|v| serde_json::from_slice(v).ok())).collect::<Option<Vec<u64>>>().context("an entry is missing")?;
+                            let end = match got.end {
+                                Some(end) => Some(end),
+                                None => reader.end_of(got.at, |k| k.starts_with("t/")).await?,
+                            };
+                            anyhow::ensure!(end.is_none_or(|end| end == both[0]), "entries of {both:?}, and a log that ends at {end:?}");
+                            both
+                        }
                         Err(e) if crate::codes::of(&e) == "40001" => vec![one, one], // (three tries, each with a commit in the middle)
                         Err(e) => return Err(e),
                     };

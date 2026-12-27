@@ -779,7 +779,7 @@ pub(crate) async fn stands(lake: &Lake, name: &str, meta: &TableMeta) -> Result<
         }
     }
     let keys = [key, table_key(&crate::sys::deleted(name))]; // (both of one commit)
-    let (got, _) = lake.cat.get_many(&keys).await?;
+    let got = lake.cat.get_many(&keys).await?.found;
     let entry = |i: usize| got[i].as_ref().map(|raw| lake.cat.parsed(&keys[i], raw)).transpose();
     same(lake, name, meta, entry(0)?.as_deref())?;
     entry(1)
@@ -2885,7 +2885,7 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], pa
     };
     // (the tables this session's transaction made: its own entries, `txn::made_in`; and the ones it dropped: none to it)
     let (made, dropped) = crate::txn::own_tables_in(lake);
-    'tries: for _ in 0..3 {
+    'tries: for left in (0..3).rev() {
         let (mut named, mut asked) = (Named::default(), std::collections::BTreeSet::new());
         let mut pending: Vec<String> = texts.iter().map(|t| t.to_string()).collect();
         let (mut first, mut keys, mut own) = (None, vec![], true);
@@ -2914,7 +2914,8 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], pa
             if own_round {
                 named.direct = names.iter().cloned().collect();
             }
-            let (got, at) = lake.cat.get_many(&round).await?;
+            let Records { found: got, at, end } = lake.cat.get_many(&round).await?;
+            named.end = end;
             let since = *first.get_or_insert(at);
             if at != since && lake.cat.moved_since("", "\u{10ffff}", since, at, |k| keys.iter().any(|m: &String| m == k)) {
                 continue 'tries; // (a commit between the rounds changed what an earlier one read)
@@ -2948,6 +2949,12 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], pa
             }
             keys.extend(round);
         }
+        if let (Some(since), None) = (first, named.end) {
+            named.end = lake.end_of(since, |k| keys.iter().any(|m| m == k)).await?;
+            if named.end.is_none() && left > 0 {
+                continue 'tries;
+            }
+        }
         named.asked = keys;
         return Ok(Some(named));
     }
@@ -2970,6 +2977,9 @@ pub struct Named {
     pub(crate) told: Vec<String>,
     /// Every record looked up for them, there or not: a table's and a view's for each name.
     pub(crate) asked: Vec<String>,
+    /// The log's end as of the commit the records are of: how far the statement reads their rows (`Records::end`). None: it names no
+    /// table, or this node's own view moved each time they were read (the log's end as it is then).
+    pub(crate) end: Option<u64>,
 }
 
 /// The names in a lake attached as `ns` of what `tables` names there (`ns.t`, a public table, and `ns.s.t`), as that lake
@@ -3142,9 +3152,9 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         Some(n) => n.mentioned.every,
         None => ["information_schema", "show tables", "show columns"].iter().any(|w| sql.to_lowercase().contains(w)),
     };
-    let (found, mentioned, (own_names, mut told, own)) = match records {
-        Some(n) if !listing => (Some((n.tables, n.views)), Some(n.mentioned), (n.direct, n.told, n.own)),
-        _ => (None, None, Default::default()),
+    let (found, mentioned, (own_names, mut told, own), end) = match records {
+        Some(n) if !listing => (Some((n.tables, n.views)), Some(n.mentioned), (n.direct, n.told, n.own), n.end),
+        _ => (None, None, Default::default(), None),
     };
     let checks = crate::set::measure_checks(scope.limits().as_ref()); // (how it is told of an object tagged deprecated: semantic S3-7)
     // (one of the session's own that only a word of the text is, `SELECT 'v'`, a catalog's listing `WHERE relname = 'v'`: none is
@@ -3222,17 +3232,18 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     };
     let (mut read, mut ttl) = (std::collections::BTreeSet::new(), false); // (what `reading` notes: the tables read, and one whose rows age out without a commit)
     let (made, dropped) = crate::txn::own_tables_in(lake); // (the tables this session's transaction made: its own, `txn::made_in`; and dropped)
-    let entries = match found {
-        Some((tables, _)) => tables,
+    let (entries, end) = match found {
+        Some((tables, _)) => (tables, end),
         None => {
-            let mut every = lake.cat.scan_raw("t/", "t0").await?;
+            let (mut every, end) = lake.scan_ended("t/", "t0").await?;
             every.retain(|k, _| !dropped.iter().chain(&made).any(|d| k[2..] == **d)); // (a table it made again under the name: its own, below)
             every.extend(made.iter().map(|t| (table_key(t), bytes::Bytes::new())));
-            every
+            (every, Some(end))
         }
     };
-    lake.cat.settle().await?; // (the log read as far as these entries: `Catalog::settle`)
-    let upto = upto.or_else(|| Some(lake.visible())); // (one end for every table it reads, fixed once their entries are read: a table read twice, or two a transaction wrote, read one commit)
+    // (one end for every table it reads, the log's as of the commit their entries are of (`Named::end`): a table read twice, two a
+    // transaction wrote, or a table and a view kept over it, read one commit)
+    let upto = upto.or(end).or_else(|| Some(lake.visible()));
     let mut unlisted = vec![]; // (tables a listing leaves out, which the views over them still plan against: below)
     for (key, raw) in entries {
         let name = &key[2..];
@@ -3355,9 +3366,8 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
         if old {
             default.register_schema(&ns, Arc::new(MemorySchemaProvider::new()))?;
         }
-        let entries = other.cat.scan_raw("t/", "t0").await?;
-        other.cat.settle().await?; // (as this lake's own, above)
-        let upto = Some(other.visible()); // (one end for its tables too, as this lake's above)
+        let (entries, end) = other.scan_ended("t/", "t0").await?;
+        let upto = Some(end); // (one end for its tables too, as this lake's above)
         // (its views the statement names: the tables they read are named then, below)
         let theirs = their_views(&other, &ns, &|n| there.as_ref().map_or_else(|| mentions(&text, n), |t| t.contains(&n.to_lowercase())), listing, scope, named_here.is_some().then_some(&mut told)).await?;
         let read = theirs.iter().fold(text.clone(), |t, (_, s)| format!("{t} {s}"));

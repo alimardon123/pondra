@@ -403,3 +403,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    whoever waits for rows is woken). An answer reads the version and then the rows, and is kept by that version (`Catalog::seen`): with the rows last, one that began in between was kept without them until the table's next commit, and a repeated
    SELECT missed a row whose INSERT had been answered. Followers take a commit's changes under one lock (`Catalog::visible_n`).
    Test: `a_commits_rows_are_readable_before_the_version_says_it_is_there`.
+680. **A statement's tables and how far it reads the log are of one commit** (`store::Records::end`, `Lake::get_ended`, `query::Named::end`,
+   `ext::metas`). One commit may add rows to a table's files, which its entry names, and to its view's log rows: a statement that read
+   the entries and only then asked how far the log goes showed the view a commit ahead of the table. With the whole catalog in memory
+   the end is the "n" beside the entries, under one hold of the lock; a node that reads its own view checks that no commit between
+   changed them (`Lake::end_of`) and reads them again. The nodes of a spread query get both from its coordinator.
+   `cargo test --lib a_table_and_its_view_are_read_as_of_one_commit`, `reads_go_forward_through_every_gap` (catalog).
