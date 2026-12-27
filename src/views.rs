@@ -96,7 +96,7 @@ pub struct View {
     /// `format::JOB_IDS`), whose entry's name stands in until its first rename writes it here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    /// How it is kept, node by node, top down, as made found its way (G1f, `rules_of_change::Node::said`):
+    /// How it is kept, node by node, top down, as made found its way (G1f, `rules_of_change::told`):
     /// `pondra.flows.how` and EXPLAIN CREATE's `node` rows. Empty for a view of sessions, a stream join, EMIT FINAL or
     /// `MATCH_RECOGNIZE` (kept by their own rules), and for one an older Pondra made.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1283,7 +1283,7 @@ async fn made_body(lake: &Lake, name: &str, sql: &str, as_written: &str, o: Opti
             }
         }
     }
-    let how: Vec<String> = way.nodes.iter().map(crate::rules_of_change::Node::said).collect(); // (G1f: its nodes' rules, as pondra.flows and EXPLAIN say them)
+    let how = crate::rules_of_change::told(&way.nodes); // (G1f: its nodes' rules, as pondra.flows and EXPLAIN say them)
     // (a schedule on a view kept from each change: by key where it can be, else whole; made asks for it below, before `plan` is shadowed)
     let scheduled = moves.words(lag_secs).filter(|_| way.step.is_none()).map(|w| (w, crate::rules_of_change::fits_by_key(&plan, &seen), crate::rules_of_change::said(&plan, &source)));
     let cause = way.cause.clone().unwrap_or_default();

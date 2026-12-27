@@ -500,8 +500,11 @@ pub fn way(plan: &LogicalPlan, source: &Source) -> Way {
 /// Each node of a view's plan with its kind's rule (no way chosen, so no first rows: `topped`), as `how` says them: a view
 /// kept from each change that moves at ticks (`SCHEDULE`, `AFTER`) runs by key or whole, whatever its way (`views::made`).
 pub fn said(plan: &LogicalPlan, source: &str) -> Vec<String> {
-    walk(crate::registry::get().section::<ChangeRules>(), plan, &crate::query::table_ref(source)).iter().filter(|n| !n.inlined).map(Node::said).collect()
+    told(&walk(crate::registry::get().section::<ChangeRules>(), plan, &crate::query::table_ref(source)))
 }
+
+/// The lines that say each of `nodes` with its rule, but a table's own steps (`Node::inlined`).
+pub fn told(nodes: &[Node]) -> Vec<String> { nodes.iter().filter(|n| !n.inlined).map(Node::said).collect() }
 
 /// `way` by the rules in `rules` (the registry's, or a test's own: an extension's node with its entry or without).
 pub fn way_in(rules: &ChangeRules, plan: &LogicalPlan, source: &Source) -> Way {

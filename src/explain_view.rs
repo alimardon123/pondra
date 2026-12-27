@@ -436,8 +436,9 @@ mod tests {
             crate::ddl::apply(&lake, d.into_iter().next().unwrap(), &node).await?;
         }
         let renamed = said("CREATE MATERIALIZED VIEW crews AS SELECT p.crew, max(m.total) AS most FROM moved m JOIN places p ON m.region = p.region GROUP BY p.crew", false).await?;
-        let scans: Vec<String> = get(&renamed, "node").into_iter().filter(|n| n.starts_with("scan")).collect();
-        assert_eq!(scans, [format!("scan of its source: {row}"), format!("scan of another table: {row}")], "{renamed:?}");
+        let scans: Vec<String> = get(&renamed, "node").into_iter().filter(|n| ["scan", "alias"].iter().any(|w| n.starts_with(w))).collect();
+        let alias = format!("alias: {row}"); // (`m` and `p`, as written: the steps of a table's own plan aren't said)
+        assert_eq!(scans, [alias.clone(), format!("scan of its source: {row}"), alias, format!("scan of another table: {row}")], "{renamed:?}");
         let again = said("CREATE OR REPLACE MATERIALIZED VIEW by_region AS SELECT region, min(amount) AS least FROM orders GROUP BY region", false).await?;
         assert!(get(&again, "changes")[0].starts_with("an UPDATE or DELETE of orders") && get(&again, "note")[0].starts_with("by_region exists") && !format!("{again:?}").contains("explained_"), "{again:?}");
         let e = said("CREATE MATERIALIZED VIEW orders AS SELECT nope FROM orders", false).await.unwrap_err();
