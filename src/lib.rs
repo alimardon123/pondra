@@ -419,6 +419,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] pub use pondra_catalog::members;
 #[cfg(feature = "lake")] pub mod node;
 #[cfg(feature = "lake")] mod objects;
+#[cfg(feature = "lake")] mod old_rows; // (a changed table's old rows, left out by a filter where it is read)
 #[cfg(feature = "lake")] mod own_keys; // (what this machine signs its requests to a cloud with, found out before a bucket's store is made)
 #[cfg(feature = "lake")] use pondra_catalog::kinds; // (the catalog's kinds table: what each kind of object is, as the registry lists it)
 #[cfg(feature = "lake")] mod oom;
