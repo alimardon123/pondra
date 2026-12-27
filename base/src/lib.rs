@@ -12,6 +12,8 @@ pub mod lifecycle;
 pub mod machine;
 // The one clock: what time it is and how long since, which a test's paused time moves too (the sim, redesign step 3).
 pub mod clock;
+// The calendar: a day as its year, month and day, and back.
+pub mod calendar;
 // AES for Spark SQL's aes_encrypt: a base word the platform installs at a node's start (`crypto::Aes`).
 pub mod cipher;
 // How a node's calls out reach the network: one client factory, with the policy named by whom a call goes to.

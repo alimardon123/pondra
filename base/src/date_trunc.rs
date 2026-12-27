@@ -8,6 +8,7 @@
 //! A filter on a cut column is asked of the column itself (`asked_of`): `date_trunc('day', ts) = '2026-04-09'` is from that day's first
 //! moment to before the next one's, so files, pages and batches are passed over by it, as they are by a range of `ts` written by hand.
 
+use crate::calendar::{civil, days_from_civil};
 use crate::codes::refused;
 use crate::columnar;
 use crate::zone_clock::{Clock, Kept};
@@ -77,13 +78,14 @@ impl Part {
         match self {
             Part::Even(_) | Part::Day => day,
             Part::Week => day - (day + 3).rem_euclid(7),
+            Part::Months(1) => day - civil(day).2 + 1,
             Part::Months(n) => {
-                let (year, month) = year_and_month(day);
-                first_of(year, month - (month - 1) % n)
+                let (year, month, _) = civil(day);
+                days_from_civil(year, month - (month - 1) % n, 1)
             }
             Part::Years(n, from) => {
-                let (year, _) = year_and_month(day);
-                first_of(year - (year - from).rem_euclid(n), 1)
+                let year = civil(day).0;
+                days_from_civil(year - (year - from).rem_euclid(n), 1, 1)
             }
         }
     }
@@ -157,34 +159,14 @@ fn shown(local: i64, each: i64, zone: Tz) -> Option<i64> {
     zone.from_local_datetime(&DateTime::from_timestamp(local, 0)?.naive_utc()).single()?.timestamp().checked_mul(each)
 }
 
-/// The year and the month (from 1) of a day counted from 1970-01-01, in the Gregorian calendar before it was there too, a year
-/// before 1 being 0 or less (Howard Hinnant's `civil_from_days`: years from a March 1st, in eras of 400).
-pub(crate) fn year_and_month(day: i64) -> (i64, i64) {
-    let from = day + 719_468;
-    let (era, of_era) = (from.div_euclid(146_097), from.rem_euclid(146_097));
-    let year = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
-    let of_year = of_era - (365 * year + year / 4 - year / 100);
-    let march = (5 * of_year + 2) / 153;
-    let month = if march < 10 { march + 3 } else { march - 9 };
-    (year + era * 400 + i64::from(month <= 2), month)
-}
-
-/// The day, counted from 1970-01-01, that a month begins with (his `days_from_civil`).
-pub(crate) fn first_of(year: i64, month: i64) -> i64 {
-    let year = year - i64::from(month <= 2);
-    let (era, of_era) = (year.div_euclid(400), year.rem_euclid(400));
-    let of_year = (153 * ((month + 9) % 12) + 2) / 5;
-    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
-}
-
 /// The day that a month begins with, months counted from January of the year 0.
-pub(crate) fn begins(month: i64) -> i64 { first_of(month.div_euclid(12), month.rem_euclid(12) + 1) }
+pub(crate) fn begins(month: i64) -> i64 { days_from_civil(month.div_euclid(12), month.rem_euclid(12) + 1, 1) }
 
 /// The day so many months on from `day`, the last of its month where that is shorter (31 January and a month: 28 February).
 pub fn months_on(day: i64, months: i64) -> i64 {
-    let (year, month) = year_and_month(day);
+    let (year, month, place) = civil(day);
     let to = year * 12 + month - 1 + months;
-    begins(to) + (day - first_of(year, month)).min(begins(to + 1) - begins(to) - 1)
+    begins(to) + place.min(begins(to + 1) - begins(to)) - 1
 }
 
 /// `at` cut to `part` by `zone`'s local time. A local time the zone skips is the one 3 hours before it, 3 hours later, and of
@@ -547,7 +529,7 @@ mod tests {
             ("millennium", (2000, 5, 5), (1001, 1, 1)),
             ("millennia", (2001, 1, 1), (2001, 1, 1)),
         ] {
-            let micros = |(y, m, d): (i64, i64, i64), more: i64| Arc::new(TimestampMicrosecondArray::from(vec![(first_of(y, m) + d - 1) * DAY * 1_000_000 + more])) as ArrayRef;
+            let micros = |(y, m, d): (i64, i64, i64), more: i64| Arc::new(TimestampMicrosecondArray::from(vec![days_from_civil(y, m, d) * DAY * 1_000_000 + more])) as ArrayRef;
             assert_eq!(&call(&ours(), part, micros(at, 37_000_000_001)).unwrap(), &micros(want, 0), "{part} of {at:?}");
         }
     }
@@ -614,7 +596,7 @@ mod tests {
     }
 
     /// Microseconds since 1970 of a UTC wall clock.
-    fn utc_us(y: i64, m: i64, d: i64, h: i64, mi: i64, s: i64) -> i64 { ((first_of(y, m) + d - 1) * DAY + h * 3_600 + mi * 60 + s) * 1_000_000 }
+    fn utc_us(y: i64, m: i64, d: i64, h: i64, mi: i64, s: i64) -> i64 { (days_from_civil(y, m, d) * DAY + h * 3_600 + mi * 60 + s) * 1_000_000 }
 
     #[test]
     fn a_zone_cuts_by_its_local_time_on_both_sides_of_the_change() {

@@ -6,12 +6,12 @@
 //! that isn't digit for digit what the format writes (`2024-1-2` for `%Y-%m-%d`): the caller reads and writes those its own way.
 use crate::moment_text::{pair, texts};
 use crate::pg_formats::{Piece, Suffix, Template, DAYS, MONTHS};
-use crate::stamp_text::{civil, days_from_civil, days_in};
 use datafusion::arrow::array::{ArrayRef, AsArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::Result;
 use datafusion::logical_expr::ColumnarValue;
+use pondra_base::calendar::{civil, days_from_civil, days_in};
 use std::collections::HashMap;
 
 /// A format read, as `chrono` or `template` reads it.

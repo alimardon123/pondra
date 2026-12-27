@@ -6,7 +6,8 @@
 
 use crate::codes::refused;
 use crate::columnar;
-use crate::date_trunc::{begins, first_of, is_utc, year_and_month, Cuts, Part as Cut};
+use crate::calendar::civil;
+use crate::date_trunc::{begins, is_utc, Cuts, Part as Cut};
 use crate::zone_clock::Clock;
 use datafusion::arrow::array::timezone::Tz;
 use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, Int64Array, StructArray};
@@ -93,13 +94,13 @@ impl Part {
     /// as DuckDB counts them; a century from its year 00).
     #[inline]
     fn days_apart(self, a: i64, b: i64) -> i64 {
-        let month = |day: i64| { let (year, month) = year_and_month(day); year * 12 + month - 1 };
+        let month = |day: i64| { let (year, month, _) = civil(day); year * 12 + month - 1 };
         match self {
             Part::Even(_) => b - a,
             Part::Week => (b - a) / 7,
             Part::Months(1) => month(b) - month(a),
             Part::Months(n) => month(b).div_euclid(n) - month(a).div_euclid(n),
-            Part::Years(n) => year_and_month(b).0 / n - year_and_month(a).0 / n,
+            Part::Years(n) => civil(b).0 / n - civil(a).0 / n,
         }
     }
 
@@ -122,8 +123,8 @@ impl Part {
 fn whole_months(a: i64, b: i64, each: i64) -> i64 {
     let at = |x: i64| {
         let day = x.div_euclid(each);
-        let (year, month) = year_and_month(day);
-        (year * 12 + month - 1, day - first_of(year, month), x.rem_euclid(each))
+        let (year, month, place) = civil(day);
+        (year * 12 + month - 1, place - 1, x.rem_euclid(each))
     };
     let ((from, day, time), (to, last_day, last_time)) = (at(a), at(b));
     let (there, held) = ((last_day, last_time), (day.min(begins(to + 1) - begins(to) - 1), time));
