@@ -880,3 +880,74 @@ INSERT INTO ux_odd VALUES (0, 'z') ON CONFLICT ((ux_odd.a + 1)) DO NOTHING
 
 statement ok
 DROP TABLE ux_odd
+
+# A target's WHERE that says the index's list another way: `= ANY` of a list is IN of its values, in the index's order.
+statement ok
+CREATE TABLE ux_any (id INT PRIMARY KEY, st TEXT, n INT, k INT)
+
+statement ok
+CREATE UNIQUE INDEX ux_any_1 ON ux_any (n) WHERE st = ANY (ARRAY['open', 'new'])
+
+statement ok
+INSERT INTO ux_any VALUES (1, 'open', 1, 0), (2, 'done', 1, 0)
+
+statement error 23505
+INSERT INTO ux_any VALUES (3, 'new', 1, 0)
+
+query TT
+INSERT INTO ux_any VALUES (3, 'new', 1, 5) ON CONFLICT (n) WHERE st IN ('open', 'new') DO UPDATE SET k = excluded.k RETURNING id, k
+----
+1 5
+
+query TT
+INSERT INTO ux_any VALUES (3, 'new', 1, 6) ON CONFLICT (n) WHERE st = ANY (ARRAY['open'::text, 'new'::text]) DO UPDATE SET k = excluded.k RETURNING id, k
+----
+1 6
+
+query TT
+INSERT INTO ux_any VALUES (3, 'new', 1, 7) ON CONFLICT (n) WHERE st = ANY ('{open,new}'::text[]) DO UPDATE SET k = excluded.k RETURNING id, k
+----
+1 7
+
+statement error 42P10
+INSERT INTO ux_any VALUES (3, 'new', 1, 8) ON CONFLICT (n) WHERE st IN ('open', 'closed') DO NOTHING
+
+statement ok
+DROP INDEX ux_any_1
+
+statement ok
+CREATE UNIQUE INDEX ux_any_2 ON ux_any (n) WHERE st IN ('open', 'new') AND k BETWEEN 0 AND 100
+
+query TT
+INSERT INTO ux_any VALUES (3, 'new', 1, 9) ON CONFLICT (n) WHERE st = ANY (ARRAY['open', 'new']) AND k >= 0 AND k <= 100 DO UPDATE SET k = excluded.k RETURNING id, k
+----
+1 9
+
+query TT
+INSERT INTO ux_any VALUES (3, 'new', 1, 10) ON CONFLICT (n) WHERE k BETWEEN 0 AND 100 AND st IN ('open', 'new') DO UPDATE SET k = excluded.k RETURNING id, k
+----
+1 10
+
+statement ok
+DROP INDEX ux_any_2
+
+statement ok
+CREATE UNIQUE INDEX ux_any_3 ON ux_any (n) WHERE st <> 'done'
+
+query TT
+INSERT INTO ux_any VALUES (3, 'new', 1, 11) ON CONFLICT (n) WHERE st != 'done' DO UPDATE SET k = excluded.k RETURNING id, k
+----
+1 11
+
+query TT
+INSERT INTO ux_any VALUES (3, 'new', 1, 12) ON CONFLICT (n) WHERE 'done' <> st DO UPDATE SET k = excluded.k RETURNING id, k
+----
+1 12
+
+query TT
+INSERT INTO ux_any VALUES (3, 'new', 1, 13) ON CONFLICT (n) WHERE NOT (st = 'done') DO UPDATE SET k = excluded.k RETURNING id, k
+----
+1 13
+
+statement ok
+DROP TABLE ux_any

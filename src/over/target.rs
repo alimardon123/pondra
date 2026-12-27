@@ -3,9 +3,14 @@
 //! called (`super::name`), with its text alone, and the WHERE as one with no key. `matched` reads them back beside the table's UNIQUEs.
 use super::{alone, is_computed, name, parts, shown, unique, MARK};
 use crate::dialect::{spliced, Piece, Rest};
+use crate::leaves::is_text;
 use crate::passes::{Hook, Parse, Pass, Run, NAMES};
 use crate::store::TableMeta;
+use crate::text::print;
 use anyhow::Result;
+use datafusion::common::tree_node::Transformed;
+use datafusion::common::DFSchema;
+use datafusion::logical_expr::{Cast, Expr, ExprSchemable};
 use datafusion::sql::sqlparser::ast;
 use datafusion::sql::sqlparser::dialect::Dialect;
 use datafusion::sql::sqlparser::keywords::Keyword;
@@ -113,9 +118,9 @@ fn words(columns: &[String], over: Option<&crate::table_record::Over>) -> Vec<St
 /// cast or a parenthesis that changes nothing, a value's type written beside it are no other expression, as in Postgres, which compares what it
 /// read. None has these keys, for rows that the target's are among: in its own words, for `matched` to refuse.
 pub(crate) fn meant(meta: &TableMeta, asked: &crate::table_record::Constraint) -> Result<Vec<String>> {
-    let typed = meta.to_rules()?.typed;
-    let plan = |text: &str| crate::rules::fit::plan(crate::defaults::base(), &typed, text).ok().map(|(plan, _)| plan);
-    let is = |a: &str, b: &str| a == b || plan(a).is_some_and(|a| plan(b).is_some_and(|b| a == b));
+    let columns = DFSchema::try_from(meta.to_rules()?.typed.as_ref().clone())?;
+    let read = |text: &str| crate::rules::fit::read(crate::defaults::base(), &columns, text).ok().and_then(|(e, _)| bare(e, &columns));
+    let is = |a: &str, b: &str| a == b || read(a).is_some_and(|a| read(b).is_some_and(|b| a == b));
     let key = |a: &String, b: &String| match (alone(a), alone(b)) {
         (Some(a), Some(b)) => a == b,
         (None, None) => is(&shown(a), &shown(b)),
@@ -133,18 +138,31 @@ pub(crate) fn meant(meta: &TableMeta, asked: &crate::table_record::Constraint) -
     }))
 }
 
+/// `e` without the casts that change nothing of its rows: a text's to another of its forms, a value's to its own type (`lower(email::text)`).
+fn bare(e: Expr, columns: &DFSchema) -> Option<Expr> {
+    let idle = |c: &Cast| c.expr.get_type(columns).is_ok_and(|from| from == *c.field.data_type() || is_text(&from) && is_text(c.field.data_type()));
+    let read = crate::optimize::expr_up(e, &mut |e| Ok(match e {
+        Expr::Cast(c) if idle(&c) => Transformed::yes(*c.expr),
+        e => Transformed::no(e),
+    }));
+    read.ok().map(|e| e.data)
+}
+
 /// A UNIQUE's keys as they are compared with a target's: a column alone by its name (after a sign no expression has), whichever way a
 /// WHERE is asked before it.
 fn set(columns: &[String]) -> BTreeSet<String> {
     columns.iter().map(|c| alone(c).map_or_else(|| shown(c).into_owned(), |c| format!("{MARK}{c}"))).collect()
 }
 
-/// The conditions a WHERE's text joins with AND.
+/// The conditions a WHERE's text joins with AND, a BETWEEN's two among them.
 fn terms(rows: Option<&str>) -> BTreeSet<String> {
     let Some(rows) = rows.and_then(|rows| crate::parsed::expression(rows).ok()) else { return BTreeSet::new() };
     let mut each = vec![];
     crate::change::conjuncts(&rows, &mut each);
-    each.into_iter().map(crate::text::print).collect()
+    each.into_iter().flat_map(|e| match e {
+        ast::Expr::Between { expr, negated: false, low, high } => vec![format!("{} >= {}", print(expr), print(low)), format!("{} <= {}", print(expr), print(high))],
+        e => vec![print(e)],
+    }).collect()
 }
 
 #[cfg(test)]

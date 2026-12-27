@@ -274,28 +274,32 @@ pub fn breaking(base: &SessionContext, rows: &RecordBatch, check: &str) -> Resul
 }
 
 /// `check` planned in `base` for rows of `schema`, and whether that plan holds for later rows: not when the condition calls a
-/// function whose answer can change (`now()`, `random()`), which planning fixes at one value. It is analyzed as a query's
-/// WHERE is (`analyzed`: a DECIMAL quotient's places, SIMILAR TO, a text's '0x1F' read as a number, 12-07 audit H3) and its
-/// arithmetic checked (`checked::physical`), so a row a SELECT of the condition refuses or keeps, the CHECK does too. `now()`
+/// function whose answer can change (`now()`, `random()`), which planning fixes at one value (`read`). Its arithmetic is checked
+/// (`checked::physical`), so a row a SELECT of the condition refuses or keeps, the CHECK does too.
+pub fn plan(base: &SessionContext, schema: &SchemaRef, check: &str) -> Result<(Arc<dyn PhysicalExpr>, bool)> {
+    let schema = datafusion::common::DFSchema::try_from(schema.as_ref().clone())?;
+    let (expr, lasting) = read(base, &schema, check)?;
+    Ok((crate::checked::physical(&*base.state_ref().read(), expr, &schema)?, lasting))
+}
+
+/// What `text` says of rows of `schema`, as `plan` reads it in `base`, and whether that holds for later rows. It is analyzed as a
+/// query's WHERE is (`analyzed`: a DECIMAL quotient's places, SIMILAR TO, a text's '0x1F' read as a number, 12-07 audit H3). `now()`
 /// is the time of the planning, as a query's is its start (planned without it, a CHECK calling `now()` was refused at CREATE
 /// with an internal error).
-pub fn plan(base: &SessionContext, schema: &SchemaRef, check: &str) -> Result<(Arc<dyn PhysicalExpr>, bool)> {
-    use datafusion::common::DFSchema;
+pub(crate) fn read(base: &SessionContext, schema: &datafusion::common::DFSchema, text: &str) -> Result<(datafusion::logical_expr::Expr, bool)> {
     use datafusion::logical_expr::{simplify::SimplifyContext, Expr, Volatility};
     use datafusion::optimizer::simplify_expressions::ExprSimplifier;
-    let schema = Arc::new(DFSchema::try_from(schema.as_ref().clone())?);
-    let expr = base.parse_sql_expr(check, &schema)?;
+    let expr = base.parse_sql_expr(text, schema)?;
     let changing = crate::optimize::any_in(&expr, &mut |e| matches!(e, Expr::ScalarFunction(f) if f.func.signature().volatility != Volatility::Immutable));
-    let expr = match crate::optimize::analyzed_alone(&expr, &schema) {
+    let expr = match crate::optimize::analyzed_alone(&expr, schema) {
         true => expr,
-        false => analyzed(base, expr, &schema)?,
+        false => analyzed(base, expr, schema)?,
     };
     let options = Arc::new(datafusion::config::ConfigOptions::clone(base.state_ref().read().config_options()));
-    let now = ExprSimplifier::new(SimplifyContext::builder().with_schema(schema.clone()).with_config_options(options).with_current_time().build());
-    let expr = crate::optimize::simplified(now.coerce(expr, &schema)?, &schema, &now)?;
+    let now = ExprSimplifier::new(SimplifyContext::builder().with_schema(Arc::new(schema.clone())).with_config_options(options).with_current_time().build());
+    let expr = crate::optimize::simplified(now.coerce(expr, schema)?, schema, &now)?;
     // (as a query's WHERE has it after the simplifier: a float IN list's zero is an `=`, which takes -0.0 too, 11-06 audit M5)
-    let expr = crate::zeros_in::alone(expr, &schema)?;
-    Ok((crate::checked::physical(&*base.state_ref().read(), expr, &schema)?, !changing))
+    Ok((crate::zeros_in::alone(expr, schema)?, !changing))
 }
 
 /// Which of `rows` break a CHECK planned for their schema (`plan`): as `breaking`.

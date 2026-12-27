@@ -4471,7 +4471,7 @@ async fn index_told(lake: &Lake, on: &mut Vec<String>, table: String, index: Str
     if crate::over::matched(on, &meta.logical_ref(), &table).is_ok() {
         return Ok(());
     }
-    let index = crate::front::expand(&crate::host::Asking::of(lake, scope), &index, &std::collections::HashMap::new()).await?;
+    let index = crate::front::expand(&crate::host::Asking::of(lake, scope), &crate::grouping::text(&index), &std::collections::HashMap::new()).await?;
     if let Some(Stmt::Ddl(mut ds)) = parse(&index) {
         if let Some(crate::ddl::Ddl::Constraint { change: crate::constraints::Change::Add(c, _), .. }) = ds.first_mut() {
             unique_told(lake, &meta, c).await?;
