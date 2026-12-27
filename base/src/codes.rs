@@ -713,6 +713,9 @@ fn by_words(text: &str) -> &'static str {
         _ if has("no field named") || has("not found in struct") || has("column") && has("not found") || has("no column ") || has("column \"") && has("\" of relation \"") && has("does not exist") => "42703", // undefined_column
         _ if has("constraint \"") && has("\" of relation \"") && has("does not exist") => "42704", // undefined_object (Postgres's code for a constraint that isn't there)
         _ if has("window functions are not allowed") || has("invalid window frame") => "42P20", // windowing_error
+        _ if has("set-returning functions are not allowed") => "0A000",                         // feature_not_supported (`WHERE unnest(l)`: Postgres's own code)
+        _ if has("only count takes a *") => "42883",                                            // undefined_function (`max(*)`)
+        _ if has(" lists to have the same length") => "22023",                                  // invalid_parameter_value (`map([1], [1, 2])`)
         _ if has("subquery must return only one column") => "42601",                            // syntax_error (`SELECT (SELECT 1, 2)`, `1 IN (SELECT 1, 2)`: Postgres's own code)
         _ if has("negative count not allowed") => "22011",                                      // substring_error (`substring('abc', 1, -1)`)
         _ if has("invalid unicode scalar value") || has("date part '") && has("not supported") => "22023", // invalid_parameter_value (`chr(-1)`, `extract(nope FROM d)`)
@@ -772,7 +775,7 @@ fn by_words(text: &str) -> &'static str {
         _ if has("queries have different number of columns") || has("requires a table name") => "42601", // syntax_error (a UNION's sides, `SHOW COLUMNS` of nothing)
         _ if has("cannot find column with position") => "42P10",                                // invalid_column_reference (`GROUP BY 9`)
         _ if has("was not provided a value") || has("no value found for placeholder") => "42P02", // undefined_parameter (`$1` sent with no value)
-        _ if has("non-boolean predicate") || (has("argument #") && has("must be a")) => "42804", // datatype_mismatch (`WHERE 1`, `generate_series('a', 'b')`)
+        _ if has("non-boolean predicate") || (has("argument #") || has(" argument must be a")) && has("must be a") => "42804", // datatype_mismatch (`WHERE 1`, `generate_series('a', 'b')`)
         _ if has("arguments to grouping must be") => "42803",                                   // grouping_error (`GROUPING(x)` of what the GROUP BY hasn't: Postgres's words)
         _ if given_wrong(&t) => "42883",                                                        // undefined_function (a function's own words for arguments it doesn't take)
         _ if has("unsupported function argument type") => "42883",                              // undefined_function (a table function this build doesn't have, given arguments by name)
@@ -786,7 +789,7 @@ fn given_wrong(t: &str) -> bool {
     let has = |w: &str| t.contains(w);
     let of = |said: &[&str]| said.iter().any(|w| has(w));
     has("function") && of(&[" requires ", "unsupported data type", " expects ", " only accepts ", "unexpected scalar type"])
-        || of(&["unexpected argument type to ", "unexpected first argument type", "unsupported data type ", "unsupported type for ", " takes ", " is needed, not ", " only support unions", " expects array arguments", " must be a union", "unnest() can only be applied to "])
+        || of(&["unexpected argument type to ", "unexpected first argument type", "unsupported data type ", "unsupported type for ", " takes ", " is needed, not ", " only support unions", " expects array arguments", "expected a signed integer literal", "expected array<", " must be a union", "unnest() can only be applied to "])
         || has(" requires ") && of(&[" arguments, got ", " argument, got ", " second argument to be ", " to be a non-empty constant string"])
 }
 

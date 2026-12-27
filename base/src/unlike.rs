@@ -6,6 +6,8 @@
 
 use crate::type_names::name;
 use datafusion::arrow::datatypes::DataType;
+use regex::Regex;
+use std::sync::LazyLock;
 
 /// What DataFusion ends an error of its own with: no door sends a user to its issue tracker.
 const THEIR_BUG: &str = "\nThis issue was likely caused by a bug in DataFusion's code. Please help us to resolve this by filing a bug report in our issue tracker: https://github.com/apache/datafusion/issues";
@@ -13,10 +15,27 @@ const THEIR_BUG: &str = "\nThis issue was likely caused by a bug in DataFusion's
 /// `said`, an error's words, with the planner's of types that don't go together put in Postgres's, and everything else as it is.
 pub fn told(said: String) -> String {
     let said = if said.contains(THEIR_BUG) { said.replace(THEIR_BUG, "") } else { said };
+    let said = written(said);
     match function(&said).or_else(|| operator(&said)).or_else(|| matched(&said)).or_else(|| value(&said)).or_else(|| other(&said)) {
         Some(told) => told,
         None => said,
     }
+}
+
+/// `said` with each literal the planner wrote (`Int64(1)`, `Utf8("a")`, `Literal(Boolean(true), None)`) as the statement has it.
+fn written(said: String) -> String {
+    static LITERAL: LazyLock<Regex> = LazyLock::new(|| {
+        let typed = r#"(?:(?:U?Int(?:8|16|32|64)|Float(?:32|64))\((?<n>-?[\d.]+(?:e-?\d+)?)\)|Boolean\((?<b>true|false)\)|(?:Utf8|LargeUtf8|Utf8View)\("(?<s>[^"\\]*)"\))"#;
+        Regex::new(&format!(r"\bLiteral\({typed}, None\)|\b{}", typed.replace("<n>", "<m>").replace("<b>", "<c>").replace("<s>", "<t>"))).expect("a regex")
+    });
+    if !said.contains("(") || !LITERAL.is_match(&said) {
+        return said;
+    }
+    let one = |c: &regex::Captures| match c.name("s").or(c.name("t")) {
+        Some(s) => format!("'{}'", s.as_str()),
+        None => ["n", "b", "m", "c"].iter().find_map(|g| c.name(g)).map_or(String::new(), |v| v.as_str().to_string()),
+    };
+    LITERAL.replace_all(&said, one).into_owned()
 }
 
 /// The type that `text` begins with, as Arrow writes one, by its name in SQL, and what follows it.
@@ -141,7 +160,10 @@ fn matched(said: &str) -> Option<String> {
 fn function(said: &str) -> Option<String> {
     let (why, after) = said.split_once("No function matches the given name and argument types '")?;
     if let Some((_, ours)) = why.rsplit_once(" failed with: External error: ") {
-        return Some(ours.trim_end().trim_end_matches('.').to_string());
+        let ours = ours.trim_end().trim_end_matches('.');
+        // (`function array_length(Int64) does not exist`)
+        let named = ours.split_once('(').and_then(|(f, after)| types(after).map(|(all, rest)| format!("{f}({}{rest}", all.join(", "))));
+        return Some(named.unwrap_or_else(|| ours.to_string()));
     }
     let (f, after) = after.split_once('(')?;
     let (all, rest) = if after.starts_with(')') { (vec![], after) } else { types(after)? };
@@ -233,6 +255,12 @@ fn other(said: &str) -> Option<String> {
         let (want, after) = after.split_once(" records, found ")?;
         let (got, line) = after.split_once(" records at line ")?;
         return Some(format!("{before}line {line} has {got} fields, not {want} as the lines before it"));
+    }
+    if said.contains("Physical plan does not support logical expression Wildcard ") {
+        return Some("only count takes a *: name the column".into());
+    }
+    if said.contains("Unnest should be rewritten to LogicalPlan::Unnest before type coercion") {
+        return Some("set-returning functions are not allowed here, as in a WHERE or in an aggregate: unnest in a subquery of the FROM first".into());
     }
     if let Some((before, after)) = said.split_once("variable [\"") {
         return Some(format!("{before}there is no variable {} ($name = … makes one, and $name is its value)", after.split_once("\"] has no type information")?.0));
@@ -372,6 +400,14 @@ mod tests {
             ("negative count not allowed: -1", "negative count not allowed: -1", "22011"),
             ("invalid Unicode scalar value: -1", "invalid Unicode scalar value: -1", "22023"),
             ("Date part 'nope' not supported", "Date part 'nope' not supported", "22023"),
+            ("Third argument must be an interval or NULL, got Literal(Int64(1), None)", "Third argument must be an interval or NULL, got 1", "42804"),
+            ("HAVING clause references: t.id > Int64(1) AND t.name = Utf8(\"a\") must appear in the GROUP BY clause or be used in an aggregate function",
+                "HAVING clause references: t.id > 1 AND t.name = 'a' must appear in the GROUP BY clause or be used in an aggregate function", "42803"),
+            ("Function 'array_length' user-defined coercion failed with: External error: function array_length(Int64, Utf8) does not exist. No function matches the given name and argument types 'array_length(Int64, Utf8)'.",
+                "function array_length(bigint, text) does not exist", "42883"),
+            ("Unnest should be rewritten to LogicalPlan::Unnest before type coercion",
+                "set-returning functions are not allowed here, as in a WHERE or in an aggregate: unnest in a subquery of the FROM first", "0A000"),
+            ("map requires key and value lists to have the same length", "map requires key and value lists to have the same length", "22023"),
             ("round_even takes a number, not Boolean", "round_even takes a number, not boolean", "42883"),
             ("list_sum takes a list of numbers, not of Utf8", "list_sum takes a list of numbers, not of text", "42883"),
             ("Csv error: Encountered unequal lengths between records on CSV file. Expected 2 records, found 3 records at line 3", "Csv error: line 3 has 3 fields, not 2 as the lines before it", "22P04"),
