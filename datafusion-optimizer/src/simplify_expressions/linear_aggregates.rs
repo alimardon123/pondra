@@ -15,11 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
 //! Simplification to refactor multiple aggregate functions to use the same aggregate function
 
-use datafusion_common::HashMap;
-use datafusion_expr::expr::AggregateFunctionParams;
-use datafusion_expr::{BinaryExpr, Expr};
+use datafusion_common::{DFSchema, HashMap};
+use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams};
+use datafusion_expr::{BinaryExpr, Expr, ExprSchemable, cast};
 use datafusion_expr_common::operator::Operator;
 
 /// Threshold of the number of aggregates that share similar arguments before
@@ -54,6 +55,7 @@ const DUPLICATE_THRESHOLD: usize = 2;
 /// [`AggregateUDFImpl::simplify_expr_op_literal`]: datafusion_expr::AggregateUDFImpl::simplify_expr_op_literal
 pub(super) fn rewrite_multiple_linear_aggregates(
     agg_expr: &mut [Expr],
+    input: &DFSchema,
 ) -> datafusion_common::Result<bool> {
     // map <expr>: count of expressions that have a common argument
     let mut common_args = HashMap::new();
@@ -61,7 +63,7 @@ pub(super) fn rewrite_multiple_linear_aggregates(
     // First pass -- figure out any aggregates that can be split and have common
     // expressions.
     for agg in agg_expr.iter() {
-        let Expr::AggregateFunction(agg_function) = agg else {
+        let Some(agg_function) = aggregate(agg) else {
             continue;
         };
 
@@ -69,11 +71,10 @@ pub(super) fn rewrite_multiple_linear_aggregates(
             continue;
         };
 
-        let Some(expr_literal) = ExprLiteral::try_new(arg) else {
-            continue;
-        };
-
-        let counter = common_args.entry(expr_literal.expr()).or_insert(0);
+        // (`sum(x)` beside `sum(x + 1)` has the sum already)
+        let arg =
+            ExprLiteral::try_new(arg).map_or(arg, |expr_literal| expr_literal.expr());
+        let counter = common_args.entry((&agg_function.func, arg)).or_insert(0);
         *counter += 1;
     }
 
@@ -83,7 +84,7 @@ pub(super) fn rewrite_multiple_linear_aggregates(
     // Second pass, actually rewrite any aggregates that have a common
     // expression and enough duplicates.
     for (idx, agg) in agg_expr.iter().enumerate() {
-        let Expr::AggregateFunction(agg_function) = agg else {
+        let Some(agg_function) = aggregate(agg) else {
             continue;
         };
 
@@ -96,7 +97,8 @@ pub(super) fn rewrite_multiple_linear_aggregates(
         };
 
         // Not enough common expressions to make it worth rewriting
-        if common_args.get(expr_literal.expr()).unwrap_or(&0) < &DUPLICATE_THRESHOLD {
+        let common = (&agg_function.func, expr_literal.expr());
+        if common_args.get(&common).unwrap_or(&0) < &DUPLICATE_THRESHOLD {
             continue;
         }
 
@@ -107,7 +109,16 @@ pub(super) fn rewrite_multiple_linear_aggregates(
             expr_literal.lit(),
             expr_literal.arg_is_left(),
         )? {
-            new_aggs.push((idx, new_agg_function));
+            // (a DECIMAL's sum put together of its parts may have more digits)
+            let (was, now) = (agg.get_type(input)?, new_agg_function.get_type(input)?);
+            new_aggs.push((
+                idx,
+                if was == now {
+                    new_agg_function
+                } else {
+                    cast(new_agg_function, was)
+                },
+            ));
         }
     }
 
@@ -118,11 +129,25 @@ pub(super) fn rewrite_multiple_linear_aggregates(
     // Otherwise replace the aggregate expressions
     drop(common_args); // release borrow
     for (idx, new_agg) in new_aggs {
+        if let Expr::Alias(alias) = &mut agg_expr[idx] {
+            *alias.expr = new_agg;
+            continue;
+        }
         let orig_name = agg_expr[idx].name_for_alias()?;
         agg_expr[idx] = new_agg.alias_if_changed(orig_name)?
     }
 
     Ok(true)
+}
+
+/// The aggregate that `expr` is, under whatever name: a pass before gives one whose
+/// argument it wrote anew its old name.
+fn aggregate(expr: &Expr) -> Option<&AggregateFunction> {
+    match expr {
+        Expr::AggregateFunction(function) => Some(function),
+        Expr::Alias(alias) => aggregate(&alias.expr),
+        _ => None,
+    }
 }
 
 /// Returns Some(&Expr) with the single argument if this is a suitable candidate
