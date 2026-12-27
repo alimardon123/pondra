@@ -300,6 +300,10 @@ branch do not reach the lake, and the lake's writes do not reach the branch.
 their rows. Rows that the base hasn't written to files yet, and the workspace's files, are copied. The base's other files
 are read where they are.
 
+A table whose rows the maker may not read whole in the base comes with no rows. `pondra.databases` names those tables in
+`without_rows`, joined with commas, and is NULL when every table came with its rows. A `GRANT SELECT`, then
+`ALTER DATABASE … REFRESH`, brings them.
+
 ### Bring a branch up to date
 
 Copies the tables the base has changed into the branch, in one commit. Name the tables, or leave the

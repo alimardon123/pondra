@@ -668,7 +668,7 @@ SELECT * FROM accounts ORDER BY id;
 | `CREATE INDEX`, `CREATE UNIQUE INDEX` | yes |
 | `COPY … FROM STDIN` | yes, up to a quarter of the node's memory for queries (`53200` past it) |
 | `CREATE OR REPLACE TABLE`, `LIKE`, `CLONE`, a table published as Delta or Iceberg | runs at once |
-| `ADD PRIMARY KEY`, a table's options, an added identity column, a type that doesn't widen | runs at once |
+| `ADD PRIMARY KEY`, `DROP CONSTRAINT` of a key, a table's options, an added identity column, a type that doesn't widen | runs at once |
 | views, `DROP INDEX`, `ALTER INDEX` and the rest | runs at once |
 
 A statement that runs at once is a commit of its own, and `ROLLBACK` doesn't undo it. It takes the tables that the

@@ -473,7 +473,9 @@ pub enum Change {
     /// `TableMeta::unproven`). Its own variant so that a leader from before refuses it by name, rather than looking at the rows as an
     /// `AddCheck` would. An empty name: named as an `AddRule` is (`named_check`).
     AddUnproven(String, String),
-    Drop { name: String, if_exists: bool },
+    /// `cascade`: with the FOREIGN KEYs that rest on it. A PRIMARY KEY's is read (`write::key_dropped`); any other's is taken apart before
+    /// (`routines::unrested`).
+    Drop { name: String, if_exists: bool, #[serde(default, skip_serializing_if = "std::ops::Not::not")] cascade: bool },
     /// A check named or not (an empty name: named here, among the table's, `rules::check_name`): a plain CHECK given no
     /// name, or one that keeps (EXPECT) or leaves out (ON VIOLATION DROP ROW) a row, which `rules::create::listed` reads.
     AddRule(crate::rules::Expect),
@@ -516,7 +518,7 @@ pub fn change(op: &ast::AlterTableOperation, table: &str) -> Option<Result<Chang
         },
         ast::AlterTableOperation::ValidateConstraint { name } => Ok(Change::Validate { name: crate::text::ident(name), met: None }),
         ast::AlterTableOperation::RenameConstraint { old_name, new_name } => Ok(Change::Rename { name: crate::text::ident(old_name), to: crate::text::ident(new_name) }),
-        ast::AlterTableOperation::DropConstraint { if_exists, name, .. } => Ok(Change::Drop { name: crate::text::ident(name), if_exists: *if_exists }),
+        ast::AlterTableOperation::DropConstraint { if_exists, name, drop_behavior } => Ok(Change::Drop { name: crate::text::ident(name), if_exists: *if_exists, cascade: *drop_behavior == Some(ast::DropBehavior::Cascade) }),
         _ => return None,
     })
 }
@@ -1104,7 +1106,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
         Change::Validate { name, met } => {
             let short = table.rsplit('.').next().unwrap_or(table);
             if !taken(table, &m, &name) {
-                return Err(crate::codes::coded("42704", format!("constraint \"{name}\" of relation \"{short}\" does not exist")));
+                return Err(no_constraint(table, &name));
             }
             let not_fk = || crate::codes::coded("42809", format!("constraint \"{name}\" of relation \"{short}\" is not a foreign key, check, or not-null constraint"));
             let found = m.constraints.iter().find(|c| c.name == name).cloned();
@@ -1137,7 +1139,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
         Change::Alter { name, defer, enforced } => {
             let short = table.rsplit('.').next().unwrap_or(table);
             if !taken(table, &m, &name) {
-                return Err(crate::codes::coded("42704", format!("constraint \"{name}\" of relation \"{short}\" does not exist")));
+                return Err(no_constraint(table, &name));
             }
             if enforced == Some(false) {
                 was = Some(m.clone()); // (a key let go of: its parent is let off, as `let_off` does for a DROP)
@@ -1165,7 +1167,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             }
             serde_json::json!({"table": table, "constraint": name})
         }
-        Change::Drop { name, if_exists } => {
+        Change::Drop { name, if_exists, .. } => {
             if is_key(table, &m, &name) {
                 return Err(crate::codes::coded("0A000", format!("constraint \"{name}\" of relation \"{table}\" is its PRIMARY KEY, which is how a table keeps its rows, so it isn't dropped in place: a table without one is made of its rows (CREATE TABLE … AS SELECT * FROM {})", crate::write::sql_name(table))));
             }
@@ -1173,16 +1175,10 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             if m.constraints.iter().any(|c| c.name == name && c.is_checked_unique()) {
                 let uses = crate::links::rest_on(lake, table, &m, &name).await?;
                 if !uses.is_empty() {
-                    return Err(crate::ddl::still_used(&format!("constraint {name} on table {table}"), "read", &uses, None)); // (2BP01; DROP INDEX comes here too)
+                    return Err(crate::ddl::constraint_used(&name, table, &uses)); // (2BP01; DROP INDEX comes here too)
                 }
             }
-            let Some(lost) = unruled(&mut m, &name) else {
-                if !if_exists {
-                    return Err(crate::codes::coded("42704", format!("constraint \"{name}\" of relation \"{table}\" does not exist")));
-                }
-                let notice = format!("constraint \"{name}\" of relation \"{table}\" does not exist, skipping");
-                return Ok(serde_json::json!({"table": table, "constraint": name, "exists": false, "notice": notice}));
-            };
+            let Some(lost) = unruled(&mut m, &name) else { return none_dropped(table, &name, if_exists) };
             gone = lost; // (a whole-table rule's running totals go with it)
             serde_json::json!({"table": table, "constraint": name, "dropped": true})
         }
@@ -1429,7 +1425,7 @@ fn stored_of(table: &str, m: &TableMeta, names: &[String]) -> Result<Vec<String>
 }
 
 /// Is `n` what the key of `table` is called.
-fn is_key(table: &str, m: &TableMeta, n: &str) -> bool { !m.key.is_empty() && m.key_called(table) == n }
+pub(crate) fn is_key(table: &str, m: &TableMeta, n: &str) -> bool { !m.key.is_empty() && m.key_called(table) == n }
 
 /// Is `n` the name of one that is an index in Postgres, whose name is a relation's: the key's, an enforced UNIQUE's.
 pub(crate) fn index_named(table: &str, m: &TableMeta, n: &str) -> bool { is_key(table, m, n) || m.constraints.iter().any(|c| c.name == n && c.is_checked_unique()) }
@@ -1455,6 +1451,20 @@ pub(crate) async fn unique_named(lake: &Lake, table: &str, m: &TableMeta, c: &mu
     let there = names.taken(lake, &crate::text::join(schema, &c.name)).await?;
     ensure!(!there || if_not_exists, name_taken(table, &c.name, true));
     Ok(there)
+}
+
+/// The refusal (42704) of an ALTER of a constraint `name` that `table` has none of.
+pub(crate) fn no_constraint(table: &str, name: &str) -> anyhow::Error {
+    crate::codes::coded("42704", format!("constraint \"{name}\" of relation \"{}\" does not exist", table.rsplit('.').next().unwrap_or(table)))
+}
+
+/// A DROP CONSTRAINT of a name that `table` has no constraint of: a notice under IF EXISTS, else refused.
+pub(crate) fn none_dropped(table: &str, name: &str, if_exists: bool) -> Result<serde_json::Value> {
+    let none = no_constraint(table, name);
+    match if_exists {
+        true => Ok(serde_json::json!({"table": table, "constraint": name, "exists": false, "notice": format!("{}, skipping", crate::codes::words(&none))})),
+        false => Err(none),
+    }
 }
 
 /// Is `n` the name of one of a table's constraints or checks, its key's among them.
