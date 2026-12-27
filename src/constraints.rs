@@ -981,7 +981,6 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
     let mut puts = vec![]; // (with the entry: a link's findings tables)
     let out = match change {
         Change::Add(mut c, if_not_exists) => {
-            crate::over::format(lake, std::slice::from_ref(&c)).await?;
             let there = c.is_checked_unique() && unique_named(lake, table, &m, &mut c, if_not_exists, &Default::default()).await?;
             if there || (if_not_exists && taken(table, &m, &c.name)) {
                 return Ok(there_already(table, &c.name));
@@ -994,6 +993,7 @@ pub async fn apply(lake: &Lake, table: &str, change: Change) -> Result<serde_jso
             // (the link an ALTER made enforced, as it was: what a refusal or a cancelled ALTER puts back, `unnamed_or`)
             let back = before.constraints.iter().find(|k| k.name == name).cloned();
             ruled(table, &mut m, &Rule::Key(c.clone()))?;
+            crate::over::format(lake, std::slice::from_ref(&c)).await?;
             if let (true, Some(k)) = (c.is_held_link(), m.constraints.last_mut()) {
                 k.held.unproven = true; // (until its rows are looked at, below: a leader that dies meanwhile leaves a NOT VALID key, never one that says what it isn't)
             }
@@ -1370,7 +1370,7 @@ pub(crate) fn rules_new(m: &TableMeta, now: &TableMeta) -> Vec<Rule> {
     let stored = |t: &TableMeta, e: &str| crate::rules::alter::check_by_stored(e, t.live().map(|(s, n, _)| (n, s)));
     // (a NOT VALID CHECK is no rule whose rows are looked at here: VALIDATE looks at them. One `now` has unproven is not there already)
     let checks = m.checks.iter().filter(|(n, _)| m.check_unproven(n).is_none()).filter(|(n, e)| !now.checks.iter().any(|(on, oe)| on == n && stored(now, oe) == stored(m, e) && now.check_unproven(n).is_none())).map(|(n, e)| Rule::Check(n.clone(), e.clone()));
-    let uniques = m.constraints.iter().filter(|c| c.is_checked_unique() && !now.constraints.iter().any(|o| o.is_checked_unique() && o.name == c.name && o.columns == c.columns)).map(|c| {
+    let uniques = m.constraints.iter().filter(|c| c.is_checked_unique() && !now.constraints.iter().any(|o| o.is_checked_unique() && o.name == c.name && crate::over::by_stored(o, now) == crate::over::by_stored(c, m))).map(|c| {
         let columns = c.columns.iter().map(|s| m.name_of(s).to_string()).collect();
         Rule::Key(Constraint { columns, ..c.clone() })
     });
@@ -1386,7 +1386,7 @@ pub(crate) async fn rules_met(lake: &Lake, name: &str, now: Option<&TableMeta>, 
         let (cols, unique) = match rule {
             Rule::NotNull(c) => (vec![c.clone()], false),
             Rule::Check(_, cond) => (then.live().filter(|(_, n, _)| crate::rules::alter::check_reads(cond, n)).map(|(_, n, _)| n.to_string()).collect::<Vec<String>>(), false),
-            Rule::Key(c) => (c.columns.clone(), true),
+            Rule::Key(c) => (crate::over::reads(c).to_vec(), true),
         };
         // (a CHECK that reads no column still needs one to be looked at: its first)
         let cols: Vec<String> = match cols.is_empty() {

@@ -433,3 +433,220 @@ INSERT INTO ux_kind VALUES (4, 1, 0)
 
 statement ok
 DROP TABLE ux_kind
+
+# (an index over what a zone's clock says of a time is refused, as Postgres refuses it: a session elsewhere would look for another value)
+statement ok
+CREATE TABLE seen (id BIGINT PRIMARY KEY, who TEXT, at TIMESTAMPTZ, gone TIMESTAMPTZ, day DATE, ts TIMESTAMP)
+
+statement error 42P17
+CREATE UNIQUE INDEX ON seen (who, (at::date))
+
+statement error 42P17
+CREATE UNIQUE INDEX ON seen ((at::text))
+
+statement error 42P17
+CREATE UNIQUE INDEX ON seen (date_trunc('day', at))
+
+statement error 42P17
+CREATE UNIQUE INDEX ON seen (to_char(at, 'YYYY'))
+
+statement error 42P17
+CREATE UNIQUE INDEX ON seen (who) WHERE at + INTERVAL '1 day' > gone
+
+statement error 42P17
+CREATE UNIQUE INDEX ON seen (who) WHERE at > day
+
+statement error 42P17
+CREATE UNIQUE INDEX ON seen (who) WHERE who = current_user
+
+statement error 42P17
+CREATE UNIQUE INDEX ON seen (who) WHERE at < now()
+
+statement ok
+CREATE UNIQUE INDEX seen_day ON seen (who, ((at AT TIME ZONE 'UTC')::date))
+
+statement ok
+CREATE UNIQUE INDEX seen_ts ON seen (who, (ts::date), (day - 1))
+
+statement ok
+CREATE UNIQUE INDEX seen_gone ON seen (who, coalesce(gone, '1970-01-01'))
+
+statement ok
+CREATE UNIQUE INDEX seen_late ON seen (id) WHERE at >= '2024-06-01' AND gone > at
+
+statement ok
+INSERT INTO seen (id, who, at, ts, day) VALUES (1, 'a', '2024-01-01 23:30+00', '2024-01-01', '2024-01-02')
+
+statement error 23505
+INSERT INTO seen (id, who, at, ts, day) VALUES (2, 'a', '2024-01-01 01:30+00', '2024-01-05', '2024-01-05')
+
+statement error 23505
+INSERT INTO seen (id, who, at, gone, ts, day) VALUES (2, 'a', '2024-01-02 01:30+00', '1970-01-01 00:00+00', '2024-01-05', '2024-01-05')
+
+statement ok
+SET TIME ZONE 'Asia/Karachi'
+
+statement error 23505
+INSERT INTO seen (id, who, at, ts, day) VALUES (2, 'a', '2024-01-02 04:59', '2024-01-05', '2024-01-05')
+
+statement ok
+INSERT INTO seen (id, who, at, gone, ts, day) VALUES (2, 'a', '2024-01-02 05:01', '2024-02-01', '2024-01-05', '2024-01-05')
+
+statement error 23505
+UPDATE seen SET gone = NULL WHERE id = 2
+
+statement ok
+RESET TIME ZONE
+
+query TT
+SELECT id, who FROM seen ORDER BY id
+----
+1 a
+2 a
+
+statement ok
+DROP TABLE seen
+
+# (made, and a column of it renamed, in a transaction that wrote its rows)
+statement ok
+CREATE TABLE people (id BIGINT PRIMARY KEY, email TEXT, team BIGINT, gone BOOLEAN)
+
+statement ok
+INSERT INTO people VALUES (1, 'Ann@x.org', 1, false), (2, 'bob@x.org', 1, false)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO people VALUES (3, 'cy@x.org', 1, false)
+
+statement ok
+CREATE UNIQUE INDEX people_mail ON people (lower(email)) WHERE NOT gone
+
+statement ok
+ALTER TABLE people RENAME COLUMN email TO mail
+
+statement ok
+INSERT INTO people VALUES (4, 'di@x.org', 1, false)
+
+statement ok
+SAVEPOINT a
+
+statement error 23505
+INSERT INTO people VALUES (5, 'CY@x.org', 1, false)
+
+statement ok
+ROLLBACK TO a
+
+statement ok
+INSERT INTO people VALUES (5, 'ANN@x.org', 1, true)
+
+statement ok
+COMMIT
+
+statement error 23505
+INSERT INTO people VALUES (6, 'DI@x.org', 1, false)
+
+query TTT
+INSERT INTO people VALUES (6, 'DI@x.org', 2, false) ON CONFLICT (lower(mail)) WHERE NOT gone DO UPDATE SET team = excluded.team RETURNING id, mail, team
+----
+4 di@x.org 2
+
+query TTTT
+SELECT * FROM people ORDER BY id
+----
+1 Ann@x.org 1 false
+2 bob@x.org 1 false
+3 cy@x.org 1 false
+4 di@x.org 2 false
+5 ANN@x.org 1 true
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE people RENAME COLUMN mail TO email
+
+statement ok
+ALTER TABLE people RENAME COLUMN gone TO away
+
+statement ok
+INSERT INTO people VALUES (7, 'Bob@x.org', 1, true)
+
+statement ok
+COMMIT
+
+query T
+SELECT indexdef FROM pg_indexes WHERE indexname = 'people_mail'
+----
+CREATE UNIQUE INDEX people_mail ON public.people USING btree (lower(email)) WHERE (NOT away)
+
+statement error 23505
+INSERT INTO people VALUES (8, 'Bob@x.org', 1, false)
+
+statement ok
+DROP TABLE people
+
+# (a key and a UNIQUE worked out of it: an upsert on the key gives the UNIQUE a value, which is met at its statement in a transaction too)
+statement ok
+CREATE TABLE mails (email TEXT PRIMARY KEY, n BIGINT)
+
+statement ok
+CREATE UNIQUE INDEX ON mails (lower(email))
+
+statement ok
+INSERT INTO mails VALUES ('a@x', 1)
+
+statement error 23505
+INSERT INTO mails VALUES ('A@x', 2) ON CONFLICT (email) DO UPDATE SET n = 5
+
+statement ok
+BEGIN
+
+statement error 23505
+INSERT INTO mails VALUES ('A@x', 2) ON CONFLICT (email) DO UPDATE SET n = 5
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO mails VALUES ('a@x', 2) ON CONFLICT (email) DO UPDATE SET n = 5
+
+statement ok
+INSERT INTO mails VALUES ('A@x', 2) ON CONFLICT DO NOTHING
+
+statement ok
+COMMIT
+
+query TT
+SELECT * FROM mails ORDER BY email
+----
+a@x 5
+
+statement ok
+DROP TABLE mails
+
+# (a jsonb value has several texts here, so a UNIQUE isn't over one that is worked out; a text of it is)
+statement ok
+CREATE TABLE docs (id BIGINT PRIMARY KEY, data JSONB)
+
+statement error 0A000 ->>
+CREATE UNIQUE INDEX ON docs ((data -> 'id'))
+
+statement error 0A000 ->>
+CREATE UNIQUE INDEX ON docs (data) WHERE id > 1
+
+statement ok
+CREATE UNIQUE INDEX ON docs ((data ->> 'id'))
+
+statement ok
+INSERT INTO docs VALUES (1, '{"id": 7}'), (2, '{"id": 8}'), (3, '{}'), (4, '{}')
+
+statement error 23505
+INSERT INTO docs VALUES (5, '{"id": "7"}')
+
+statement ok
+DROP TABLE docs

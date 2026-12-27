@@ -2351,7 +2351,6 @@ async fn rule_added(app: &crate::app::App, table: &str, change: &crate::constrai
     // (a nameless CHECK, a NOT VALID one too, is named as the leader names it: `constraints::named_check`)
     let mut change = crate::constraints::named_check(&name, &base, change.clone());
     if let Change::Add(c, if_not_exists) = &mut change {
-        crate::over::format(lake, std::slice::from_ref(c)).await?;
         if crate::constraints::unique_named(lake, &name, &base, c, *if_not_exists, &names_kept(lake).await?).await? {
             return Ok(Some(crate::constraints::there_already(&name, &c.name)));
         }
@@ -2370,6 +2369,9 @@ async fn rule_added(app: &crate::app::App, table: &str, change: &crate::constrai
         _ => return Ok(None),
     };
     ruled(&name, &mut (*base).clone(), &rule)?; // (a name taken, or no such column: said before the rows are looked at)
+    if let Rule::Key(c) = &rule {
+        crate::over::format(lake, std::slice::from_ref(c)).await?;
+    }
     match &alter {
         // (a NOT VALID CHECK is planned, its rows not looked at: VALIDATE CONSTRAINT looks, as for a FOREIGN KEY said NOT VALID)
         Alter::Check { unproven: Some(_), .. } => crate::constraints::planned_check(lake, &name, &rule).await?,
@@ -5020,12 +5022,13 @@ pub(crate) fn sets_one(stmt: &Stmt, columns: &[String]) -> bool {
     }
 }
 
-/// May the statement give `columns`, a UNIQUE's of its table `meta`, a value that a row holds already?
-fn gives(meta: &TableMeta, stmt: &Stmt, columns: &[String]) -> bool {
+/// May the statement give `columns`, a UNIQUE's of its table `meta`, a value that a row holds already? `reads`: the table's columns they
+/// are worked out from (`over::reads`), which are the key's own.
+fn gives(meta: &TableMeta, stmt: &Stmt, columns: &[String], reads: &[String]) -> bool {
     match stmt {
         Stmt::Insert(..) | Stmt::InsertInto(..) => true,
-        Stmt::Merge(m) => m.may_meet(meta, columns) || sets_one(stmt, columns),
-        _ => sets_one(stmt, columns),
+        Stmt::Merge(m) => m.may_meet(meta, columns) || sets_one(stmt, reads),
+        _ => sets_one(stmt, reads),
     }
 }
 
@@ -5210,7 +5213,7 @@ impl Unique {
 /// may give each.
 async fn unique_values(lake: &Lake, name: &str, stored: &TableMeta, stmt: Option<&Stmt>, old: &[RecordBatch], new: &[RecordBatch]) -> Result<()> {
     let meta = stored.logical_ref();
-    for c in meta.constraints.iter().filter(|c| c.is_checked_unique() && stmt.is_none_or(|s| gives(&meta, s, crate::over::reads(c)))) {
+    for c in meta.constraints.iter().filter(|c| c.is_checked_unique() && stmt.is_none_or(|s| gives(&meta, s, &c.columns, crate::over::reads(c)))) {
         let values = |b: &RecordBatch| picked(b, &c.columns, &meta).and_then(|b| valued(&b));
         let parts = new.iter().map(values).collect::<Result<Vec<_>>>()?;
         let Some(schema) = parts.iter().find(|b| b.num_rows() > 0).map(|b| b.schema()) else { continue }; // (NULL in each)
@@ -7522,6 +7525,10 @@ async fn write_changes_in_body(lake: &Lake, seq: &crate::log::Sequencer, mut c: 
             None => altered.push((a.name.clone(), Arc::new(m))),
         }
     }
+    // (the lake's format keeps a UNIQUE over more than columns; its node, a follower, only asked whether every node knows it)
+    for (_, m) in defined.iter().chain(&altered) {
+        crate::over::format(lake, &m.constraints).await?;
+    }
     // The enforced FOREIGN KEYs it makes, each in its child's entry and marked in its parent's, in the commit below: one that fails
     // leaves no mark. Proved after the rows are worked out (`links::proved`).
     let mut keys = new_keys(&c, &defined, &altered);
@@ -7949,11 +7956,11 @@ fn lock_keys(meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Resu
 /// May `stmt` give the key of a table (`meta`, by SQL's names) or a UNIQUE of its a value? If not, its rows' locks are all that
 /// orders it, and it goes the way of a table with a key alone (ADR-187). A row that runs out (its table's TTL) frees its values without
 /// a write, and an UPDATE that read it before brings them back: the leader's too.
-pub(crate) fn gives_unique(meta: &TableMeta, stmt: &Stmt) -> bool { meta.enforced() && (meta.ttl.is_some() || gives(meta, stmt, &meta.key) || given(meta, stmt).next().is_some()) }
+pub(crate) fn gives_unique(meta: &TableMeta, stmt: &Stmt) -> bool { meta.enforced() && (meta.ttl.is_some() || gives(meta, stmt, &meta.key, &meta.key) || given(meta, stmt).next().is_some()) }
 
 /// The UNIQUEs of a table that `stmt` may give a value to: their columns.
 fn given<'a>(meta: &'a TableMeta, stmt: &'a Stmt) -> impl Iterator<Item = &'a Vec<String>> {
-    meta.constraints.iter().filter(move |c| c.is_checked_unique() && gives(meta, stmt, crate::over::reads(c))).map(|c| &c.columns)
+    meta.constraints.iter().filter(move |c| c.is_checked_unique() && gives(meta, stmt, &c.columns, crate::over::reads(c))).map(|c| &c.columns)
 }
 
 /// What a change its leader works out holds as it is written (`locks::writing`): its rows, and the values it gives.
@@ -7973,7 +7980,13 @@ pub(crate) fn held_keys(meta: &TableMeta, rules: &crate::rules::Table, stmt: &St
 fn value_keys<'a>(meta: &TableMeta, rules: &crate::rules::Table, sets: impl Iterator<Item = &'a Vec<String>>, old: &[RecordBatch], new: &[RecordBatch]) -> Keys {
     let mut keys: Keys = vec![];
     for columns in sets {
-        let of = |b: &RecordBatch| values_in(&crate::rules::typed::as_held(rules, picked(&meta.to_logical(b).unwrap_or_else(|_| b.clone()), columns, meta)?, true)?, columns);
+        // (a computed column is worked out of the row as the table holds it)
+        let computed = columns.iter().any(|c| crate::over::is_computed(c));
+        let of = |b: &RecordBatch| {
+            let b = meta.to_logical(b).unwrap_or_else(|_| b.clone());
+            let b = if computed { crate::rules::typed::as_held(rules, b, true)? } else { b };
+            values_in(&crate::rules::typed::as_held(rules, picked(&b, columns, meta)?, true)?, columns)
+        };
         let of = |rows: &[RecordBatch]| rows.iter().filter(|b| b.num_rows() > 0).map(of).collect::<Result<Vec<_>>>().map(|k| k.into_iter().flatten().flatten().collect::<Keys>());
         let (Ok(had), Ok(give)) = (of(old), of(new)) else { continue };
         let had: HashSet<_> = had.into_iter().collect();
@@ -8028,7 +8041,7 @@ pub(crate) async fn conflicts(lake: &Lake, table: &str, meta: &TableMeta, reads:
         }
         // (an INSERT … ON CONFLICT's conflict targets: the log rows that hold one, each as the commit that wrote it)
         for columns in &targets {
-            changed.extend(values_in(b, columns)?.iter().zip(commits(b, false)?).filter_map(|(values, n)| Some((on_key(meta, columns, values.as_ref()?), n))));
+            changed.extend(values_in(&picked(b, columns, meta)?, columns)?.iter().zip(commits(b, false)?).filter_map(|(values, n)| Some((on_key(meta, columns, values.as_ref()?), n))));
         }
     }
     for (row, n) in changed {
@@ -8107,8 +8120,7 @@ async fn forgotten_body(lake: &Lake, table: &str, meta: &TableMeta, reads: &Read
     }
     // (an ON CONFLICT's targets: the rows written since that hold one)
     for columns in targets(meta, mine) {
-        let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
-        let cols = columns.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
+        let cols = crate::over::in_table(&columns).iter().zip(&columns).map(|(said, c)| format!("{said} AS {}", crate::text::quoted(c))).collect::<Vec<_>>().join(", ");
         let sql = format!("SELECT {cols}, {v} FROM {} WHERE {v} > {from}", crate::write::sql_name(table), v = crate::text::VERSION);
         for b in crate::engine::sql(&crate::constraints::every_row(lake, &sql, at).await?, &sql).await?.collect().await? {
             now.extend(values_in(&b, &columns)?.iter().zip(commits(&b, true)?).filter_map(|(values, n)| Some((on_key(meta, &columns, values.as_ref()?), n))));

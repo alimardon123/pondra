@@ -1037,6 +1037,34 @@ pub fn reads_no_clock(e: &Expr, schema: &DFSchema) -> bool {
     matches!(e, Expr::Column(_)) || !crate::optimize::any_in(e, &mut |e| clocked(e))
 }
 
+/// Whether `e`, an index's over `schema`'s columns, analyzed in UTC, is what it is in any session's zone, as Postgres asks of one
+/// (IMMUTABLE): a TIMESTAMPTZ in it is only compared with others, chosen among them, or read on the clock of a zone it names, and a text
+/// that it reads as one names its own.
+#[cfg(feature = "lake")]
+pub(crate) fn same_anywhere(e: &Expr, schema: &DFSchema) -> bool {
+    let is = |e: &Expr| e.get_type(schema).is_ok_and(|t| zoned(leaf(&t)));
+    let reads = |e: &Expr| {
+        let utc = Zone::Fixed(0);
+        match e {
+            Expr::Column(_) | Expr::Literal(..) | Expr::Alias(_) | Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::Case(_) | Expr::Between(_) | Expr::InList(_) => false,
+            Expr::BinaryExpr(b) if compares(&b.op) => false,
+            Expr::BinaryExpr(b) if b.op == Operator::Minus => is(&b.left) != is(&b.right),
+            Expr::Cast(Cast { expr, .. }) | Expr::TryCast(TryCast { expr, .. }) if is(e) => match expr.as_ref() {
+                Expr::Literal(v, _) => v.try_as_str().flatten().is_some_and(|s| instant_text(s, utc).is_some()),
+                from => !is(from),
+            },
+            Expr::ScalarFunction(f) => match f.func.name() {
+                "coalesce" | "nullif" | "greatest" | "least" => false,
+                "pondra_at_time_zone" => !matches!(f.args.as_slice(), [_, Expr::Literal(..)]),
+                name if name.starts_with("to_timestamp") || name == "from_unixtime" => true,
+                _ => is(e) || f.args.iter().any(is),
+            },
+            e => is(e) || crate::optimize::any_in(e, &mut |x| !std::ptr::eq(x, e) && is(x)),
+        }
+    };
+    !crate::optimize::any_in(e, &mut |e| reads(e))
+}
+
 /// `fields`, a query's or a CREATE TABLE's as they are planned in a session whose zone is `zone` (`elsewhere`; None: one in
 /// UTC, nothing), as a table keeps them: a TIMESTAMPTZ labelled with that zone (`TIMESTAMPTZ '…'`'s, a declared column's)
 /// is `+00:00`'s, at any depth, so a table's types don't say who made it.

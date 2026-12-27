@@ -15,6 +15,7 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::sql::sqlparser::ast;
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 mod target;
@@ -79,7 +80,8 @@ pub(crate) fn unique(keys: &[ast::Expr], rows: Option<&ast::Expr>, table: &str) 
             e => e,
         };
         let text = crate::text::print(e);
-        match crate::rules::not_a_row_rule(&text, what) {
+        let refused = crate::rules::who_asks(what, &text).map(|_| not_lasting());
+        match refused.or_else(|| crate::rules::not_a_row_rule(&text, what)) {
             Some(refused) => Err(refused),
             None => said(&text, &|column| {
                 if !reads.borrow().iter().any(|c| c == column) {
@@ -116,21 +118,29 @@ pub(crate) fn unique(keys: &[ast::Expr], rows: Option<&ast::Expr>, table: &str) 
     Ok((columns, over))
 }
 
+/// Postgres's refusal of an index over what may change while its row doesn't: the time, who asks, a zone's clock.
+fn not_lasting() -> anyhow::Error { crate::codes::coded("42P17", "functions in index expression must be marked IMMUTABLE") }
+
 /// The computed columns of one UNIQUE as they are worked out: the columns they read, as its table types them, and each one's plan.
 struct Plans {
     reads: SchemaRef,
     each: Vec<(String, Arc<dyn PhysicalExpr>)>,
 }
 
+/// The columns that `over` reads, as `meta`'s table types them.
+fn read_of(meta: &TableMeta, over: &Over) -> Result<SchemaRef> {
+    let typed = meta.to_rules()?.typed;
+    let read = |n: &String| typed.field_with_name(n).cloned().map_err(|_| crate::codes::coded("42703", format!("column \"{n}\" does not exist")));
+    Ok(Arc::new(Schema::new(over.reads.iter().map(read).collect::<Result<Vec<Field>>>()?)))
+}
+
 /// `c`'s computed columns planned for `meta`'s rows (under SQL's names), and refused where Postgres refuses an index over them: a column
 /// that isn't there, a function whose answer may change (42P17).
 fn plans(meta: &TableMeta, c: &Constraint, over: &Over) -> Result<Plans> {
-    let typed = meta.to_rules()?.typed;
-    let read = |n: &String| typed.field_with_name(n).cloned().map_err(|_| crate::codes::coded("42703", format!("column \"{n}\" does not exist")));
-    let reads: SchemaRef = Arc::new(Schema::new(over.reads.iter().map(read).collect::<Result<Vec<Field>>>()?));
+    let reads = read_of(meta, over)?;
     let each = c.columns.iter().filter_map(|n| Some((n, parts(n)?.1))).map(|(n, worked)| {
         let (plan, lasting) = crate::rules::fit::plan(crate::defaults::base(), &reads, worked)?;
-        ensure!(lasting, crate::codes::coded("42P17", "functions in index expression must be marked IMMUTABLE"));
+        ensure!(lasting, not_lasting());
         Ok((n.clone(), plan))
     }).collect::<Result<_>>()?;
     Ok(Plans { reads, each })
@@ -144,12 +154,25 @@ pub(crate) async fn format(lake: &crate::store::Lake, constraints: &[Constraint]
     }
 }
 
-/// Refuses a UNIQUE that `meta`'s table can't have (`plans`).
+/// Refuses a UNIQUE that `meta`'s table can't have: `plans`; one whose value is another in another zone, where a query of the table
+/// would look for it (42P17, as Postgres); and one over a JSON value, whose texts aren't what says that two are one.
 pub(crate) fn planned(meta: &TableMeta, c: &Constraint) -> Result<()> {
-    match &c.over {
-        Some(over) => crate::set::by_node(|| plans(&meta.logical_ref(), c, over)).map(|_| ()),
-        None => Ok(()),
-    }
+    let (Some(over), meta) = (&c.over, &meta.logical_ref()) else { return Ok(()) };
+    crate::set::by_node(|| {
+        plans(meta, c, over)?;
+        let schema = datafusion::common::DFSchema::try_from(read_of(meta, over)?.as_ref().clone())?;
+        let base = crate::defaults::base();
+        for text in c.columns.iter().filter_map(|n| Some(parts(n)?.0)).chain(over.rows.as_deref()) {
+            let e = crate::rules::fit::analyzed(base, base.parse_sql_expr(text, &schema)?, &schema)?;
+            ensure!(crate::zones::same_anywhere(&e, &schema), not_lasting());
+            match crate::type_names::of_field(datafusion::logical_expr::ExprSchemable::to_field(&e, &schema)?.1.as_ref()).as_str() {
+                "json" => return Err(crate::codes::coded("42704", "data type json has no default operator class for access method \"btree\"")),
+                "jsonb" => return Err(crate::codes::coded("0A000", format!("a UNIQUE over {text}: a jsonb value has several texts here; make it over a text instead (data ->> 'id'), or over the whole column"))),
+                _ => {}
+            }
+        }
+        Ok(())
+    })
 }
 
 /// The column `name` of `rows` (under SQL's names): theirs, or else a computed one of a UNIQUE of `meta`'s, worked out of them in the
@@ -255,19 +278,40 @@ pub(crate) fn in_table(columns: &[String]) -> Vec<String> {
     of_row(columns, &to).ok().flatten().unwrap_or_else(|| columns.iter().map(|c| crate::text::quoted(c)).collect())
 }
 
+/// `c`'s columns, those that its computed ones read said by their stored names in `m`, whose UNIQUE it is: the same before a rename and after.
+pub(crate) fn by_stored<'a>(c: &'a Constraint, m: &TableMeta) -> Vec<Cow<'a, str>> {
+    let of = |n: &'a String| match parts(n) {
+        Some((_, worked)) => Cow::Owned(crate::rules::alter::check_by_stored(worked, m.live().map(|(s, n, _)| (n, s)))),
+        None => Cow::Borrowed(n.as_str()),
+    };
+    c.columns.iter().map(of).collect()
+}
+
 /// The table's columns (under the names `c` has them by) whose change may change the value a row has in `c`.
 pub(crate) fn reads(c: &Constraint) -> &[String] { c.over.as_ref().map_or(&c.columns, |over| &over.reads) }
 
 /// `c` once the table's column `from` is called `to`.
 pub(crate) fn renamed(c: &mut Constraint, from: &str, to: &str) {
+    said_by(c, &|text| crate::rules::alter::check_renamed(text, from, to));
+    if let Some(over) = &mut c.over {
+        over.reads.iter_mut().filter(|c| *c == from).for_each(|c| *c = to.to_string());
+    }
+}
+
+/// The expressions of `c`, each once: how its computed columns are shown and worked out, and its WHERE.
+pub(crate) fn texts(c: &Constraint) -> BTreeSet<String> {
+    let rows = c.over.as_ref().and_then(|over| over.rows.as_deref());
+    c.columns.iter().filter_map(|n| parts(n)).flat_map(|(shown, worked)| [shown, worked]).chain(rows).map(str::to_string).collect()
+}
+
+/// `c` with each of its expressions (`texts`) said as `to` says it.
+pub(crate) fn said_by(c: &mut Constraint, to: &dyn Fn(&str) -> String) {
     let Some(over) = &mut c.over else { return };
-    let follow = |text: &str| crate::rules::alter::check_renamed(text, from, to);
     for column in &mut c.columns {
         if let Some((shown, worked)) = parts(column) {
-            *column = name(&follow(shown), &follow(worked));
+            *column = name(&to(shown), &to(worked));
         }
     }
-    over.rows = over.rows.as_deref().map(follow);
-    over.reads.iter_mut().filter(|c| *c == from).for_each(|c| *c = to.to_string());
+    over.rows = over.rows.as_deref().map(to);
     over.planned = Default::default();
 }

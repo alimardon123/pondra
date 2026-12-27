@@ -428,7 +428,7 @@ pub(crate) enum Keeps {
     /// None: they are of now, and are written in as this session has them.
     #[default]
     None,
-    /// Who asks (`WHO`), in a table's DEFAULTs and CHECKs, which refuse them by name (`rules::who_asks`): the maker's name
+    /// Who asks (`WHO`), in a table's DEFAULTs, CHECKs and UNIQUE indexes, which refuse them by name (`rules::who_asks`): the maker's name
     /// written in would be given to every user's rows.
     Who,
     /// All: a view's query (not a materialized or a temporary one's, whose rows are its maker's), a function's, a macro's or a procedure's body.
@@ -443,6 +443,8 @@ pub(crate) fn keeps(s: &Statement) -> Keeps {
         Statement::CreateView(v) if !v.materialized && !v.temporary => Keeps::All,
         Statement::AlterView { .. } | Statement::CreateFunction(_) | Statement::CreateMacro { .. } | Statement::CreateProcedure { .. } => Keeps::All,
         Statement::CreateTable(c) if c.query.is_none() && !c.temporary => Keeps::Who,
+        // (a UNIQUE index's expressions are asked of every user's rows, as a CHECK is)
+        Statement::CreateIndex(i) if i.unique => Keeps::Who,
         // (`ALTER COLUMN c TYPE t USING e` works its value out now)
         Statement::AlterTable(a) if a.operations.iter().any(|o| !matches!(o, AlterTableOperation::AlterColumn { op: AlterColumnOperation::SetDataType { .. }, .. })) => Keeps::Who,
         _ => Keeps::None,
@@ -1803,7 +1805,7 @@ mod tests {
     fn what_is_stored_keeps_who_asks() {
         let (crm, none) = (parse("lake", "crm"), world(&[], &[]));
         for sql in ["CREATE TABLE t (id INT, who TEXT DEFAULT current_user)", "CREATE TABLE t (id INT, who TEXT, CHECK (who = session_user))", "ALTER TABLE t ADD COLUMN who TEXT DEFAULT current_role",
-            "ALTER TABLE t ALTER COLUMN who SET DEFAULT current_user", "ALTER TABLE t ADD CONSTRAINT c CHECK (who = current_user)", "CREATE MACRO me() AS current_user", "CREATE FUNCTION me() RETURNS TEXT RETURN current_user",
+            "ALTER TABLE t ALTER COLUMN who SET DEFAULT current_user", "ALTER TABLE t ADD CONSTRAINT c CHECK (who = current_user)", "CREATE UNIQUE INDEX i ON t (id) WHERE who = current_user", "CREATE MACRO me() AS current_user", "CREATE FUNCTION me() RETURNS TEXT RETURN current_user",
             "CREATE PROCEDURE note AS BEGIN INSERT INTO log VALUES (current_user); DELETE FROM log WHERE who <> current_user; END"] {
             let kept = rewrite(&crm, &none, sql);
             assert!(!kept.contains("'pondra'") && WHO.iter().any(|w| kept.contains(w)), "{kept}");

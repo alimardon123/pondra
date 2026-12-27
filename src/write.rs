@@ -4357,7 +4357,7 @@ async fn started_again(app: &crate::app::App, out: &Value, counters: Vec<String>
 
 /// `stmt` with each time it keeps for others to read as the instant this session reads it at, as Postgres keeps a constant: one
 /// an ALTER … SET DEFAULT writes for a TIMESTAMPTZ column (as a CREATE TABLE's, `create_spec`), and those in a view's query, a
-/// CHECK, a grant's filter and a partial index's condition (`zones::Constants`). What keeps them, the leader or this transaction, isn't told the session's
+/// CHECK, a grant's filter, a partial index's condition and a UNIQUE's expressions (`zones::Constants`). What keeps them, the leader or this transaction, isn't told the session's
 /// zone, and who reads them is in another. (A routine's and a task's text is a program, read in the zone of whoever runs it.)
 async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal) -> Result<Stmt> {
     use crate::constraints::Change as Rule;
@@ -4378,7 +4378,27 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
     }
     let Stmt::Ddl(ds) = &mut stmt else { return Ok(stmt) };
     for d in ds {
-        let Some(zone) = crate::set::clock() else { break };
+        let zone = crate::set::clock();
+        if let Ddl::Constraint { table, change: Rule::Add(c, _) } = innermost(d) {
+            if c.over.is_none() {
+                continue;
+            }
+            let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue };
+            let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { continue };
+            let columns = columns_as_read(&meta)?;
+            // (each in UTC's session too, under a name of its clock's that a plan reads as any other zone: a query of the table in another
+            // session says the same value, `zones::same_anywhere`)
+            let zone = zone.as_deref().unwrap_or("Africa/Abidjan");
+            let mut told = BTreeMap::new();
+            for text in crate::over::texts(c) {
+                if let Some(t) = Box::pin(condition_told(lake, &columns, &text, zone)).await {
+                    told.insert(text, t);
+                }
+            }
+            crate::over::said_by(c, &|text| told.get(text).cloned().unwrap_or_else(|| text.to_string()));
+            continue;
+        }
+        let Some(zone) = zone else { break };
         match innermost(d) {
             Ddl::AlterColumn { table, column, change: Change::Default(Some(text)) } => {
                 let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue }; // (the ALTER says why)
@@ -4393,8 +4413,7 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
             | Ddl::Users(Right::Grant { on: On::Table(table), rows: Some(check), .. } | Right::Revoke { on: On::Table(table), rows: Some(check), .. }) => {
                 let Ok((other, name)) = crate::ddl::resolve(lake, table).await else { continue };
                 let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { continue };
-                let columns = crate::answer::schema_of(meta.star().iter().map(|(c, t)| (c.as_str(), t.as_str())))?;
-                let columns = datafusion::common::DFSchema::try_from(columns.as_ref().clone())?;
+                let columns = columns_as_read(&meta)?;
                 if let Some(told) = Box::pin(condition_told(lake, &columns, check, &zone)).await {
                     *check = told;
                 }
@@ -4405,6 +4424,12 @@ async fn constants_told(lake: &Lake, mut stmt: Stmt, by: &crate::auth::Principal
         }
     }
     Ok(stmt)
+}
+
+/// The columns of a table's entry as a condition over its rows reads them.
+fn columns_as_read(meta: &TableMeta) -> Result<datafusion::common::DFSchema> {
+    let columns = crate::answer::schema_of(meta.star().iter().map(|(c, t)| (c.as_str(), t.as_str())))?;
+    Ok(datafusion::common::DFSchema::try_from(columns.as_ref().clone())?)
 }
 
 /// `condition` (a CHECK's, a grant's filter) over a table's `columns`, its times as the instants a session in `zone` reads

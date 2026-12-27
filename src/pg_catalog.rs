@@ -908,7 +908,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
                 if r.key.iter().any(|k| gone.contains(k)) {
                     r.key.clear();
                 }
-                r.constraints.retain(|c| !c.columns.iter().any(|k| gone.contains(k)));
+                r.constraints.retain(|c| !crate::over::reads(c).iter().any(|k| gone.contains(k)));
                 r.checks.retain(|(_, cond)| !names_any(cond, &gone));
                 r.unproven.retain(|n| r.checks.iter().any(|(c, _)| c == n));
                 r.comments.retain(|c, _| these.contains(c));

@@ -18,7 +18,9 @@ so did the load of its `pg_dump`.
   there already all hold for some of the rows as they did for all.
 - **A look for who holds a value goes by the columns it can.** Where a part holds a column's value (`email` above), rows are found by that column
   and the expression is asked of those found. A UNIQUE over expressions alone reads the table's columns that it is over, once a statement.
-- **Its functions must answer the same each time** (42P17 otherwise), and may read no other rows, as Postgres has it.
+- **Its functions must answer the same each time** (42P17 otherwise), and may read no other rows, as Postgres has it. What is worked out on a
+  zone's clock is refused so too (`at::date` of a TIMESTAMPTZ), since a query in another session's zone would look for another value; the clock
+  of a zone it names is taken (`(at AT TIME ZONE 'UTC')::date`), and a time it writes with no zone is kept as the instant its maker's session reads.
 - `ON CONFLICT (lower(email)) WHERE deleted_at IS NULL DO …` finds its UNIQUE as Postgres does: the same keys in any order, and a WHERE that says
   each condition of the index's. No such UNIQUE is 42P10. A hook of the dialect writes such a target in names, since the parser takes names alone there.
 - A `RENAME COLUMN` rewrites its texts, `DROP COLUMN` takes the UNIQUE along, and `ALTER COLUMN … TYPE` proves it again.
@@ -28,7 +30,9 @@ A table with such a UNIQUE needs lake format 39 (`format::COMPUTED_KEYS`): a nod
 
 ## What stays
 
-- `NULLS NOT DISTINCT`, `INCLUDE` and operator classes are refused by name.
+- `NULLS NOT DISTINCT`, `INCLUDE` and operator classes are refused by name. So is a UNIQUE over a jsonb value that is worked out
+  (`data -> 'id'`) or that a WHERE is asked before: it is kept as text, and one value has several. `data ->> 'id'` is taken.
+- Where two UNIQUEs for some rows both fit a target, a conflict on the second is refused (23505), where Postgres takes either.
 - Postgres also infers an index whose WHERE *follows* from the target's (`n > 5` from `n > 10`); here the target says each condition as the index does.
 - A project's table says its UNIQUEs over columns alone.
 

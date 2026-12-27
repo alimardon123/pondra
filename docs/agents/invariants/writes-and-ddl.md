@@ -180,8 +180,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    ADR-189). A part that is no column alone stands among its columns under a name no column has, which says how it is worked out, and is
    NULL in a row out of its WHERE. What trusts a UNIQUE's columns asks `is_plain_unique` (a FOREIGN KEY's parent, a fact of the table). What
    looks for who holds a value takes each column by its name (`over::column`, `over::rows`) or says it over the table's row (`over::on`),
-   and narrows by one of the table's only where a part holds its value (`over::alone`).
-   `cargo test --lib a_unique_over_expressions_holds_whichever_way_a_row_comes`, `tests/forms/unique_parts.slt`.
+   and narrows by one of the table's only where a part holds its value (`over::alone`). Its value is the same in any session's zone, and
+   says when two are one: what isn't so is refused (`over::planned`). `cargo test --lib a_unique_over_expressions_holds_whichever_way_a_row_comes`, `tests/forms/unique_parts.slt`.
 281. **A swap exchanges two tables alike but for their rows, in one commit, and leaves no row of
    either under the other's name** (`ddl::swap`, `exchange`): both tables' log rows go to files
    first; every moved entry, its `$deleted` too, takes the largest of the four `tiered` marks (the
