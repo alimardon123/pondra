@@ -3,7 +3,9 @@
 //! node of its own, in this process (`node::Options::database`, invariant 301), kept by a supervisor of
 //! its own (`node::kept`), started the first time a connection or request names it and
 //! stopped once nothing has used it for `PONDRA_DATABASE_IDLE_SECS` (600) and it has nothing
-//! left to tier. A database's node binds no port: the server reaches it here.
+//! left to do (`idle::Work::left`, invariant 678): no rows to tier, and nothing of its lake that runs only
+//! while a node does (a task or view on a schedule, a view fed by a topic). A database with such a thing is
+//! started with the server (`Server::wakes`). A database's node binds no port: the server reaches it here.
 //!
 //! * Postgres (`--pg`): by the startup message's `database`, then the connection is its node's
 //!   (handed to its Postgres door, `pg::Door`);
@@ -19,6 +21,7 @@
 //! Every database sees the others as `name.schema.table` (its node attaches the folder's lakes).
 //! Its node advertises `host:port/db/name`, so another node can join its cluster through here.
 use crate::auth::{Auth, Role};
+use crate::idle::Left;
 use anyhow::{bail, Context, Result};
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
@@ -112,6 +115,8 @@ struct Server {
     nodes: Mutex<HashMap<String, Node>>,
     listed: std::sync::Mutex<Vec<String>>, // (the folder's databases when it was last listed: at its start, or by `databases`)
     starting: Mutex<()>, // (one database's node started at a time: two requests don't start two)
+    awake: std::sync::Mutex<std::collections::BTreeMap<String, String>>, // (the databases that stay up for what runs in them, and those `wake` couldn't tell of)
+    look: tokio::sync::Notify, // (one was undropped: `wakes` looks at it now)
     leaving: std::sync::Mutex<std::collections::HashSet<String>>, // (the databases being dropped or undropped now: `leave`)
     tasks: crate::spawns::Tasks, // (the server's own loops and connections, ended as it stops; a database's node has its own)
 }
@@ -241,16 +246,22 @@ impl Server {
         Ok((doors, busy))
     }
 
-    /// Stop the nodes nobody used lately, once they have nothing left to tier.
+    /// Stop the nodes nobody used lately, once they have nothing left to do.
     async fn reap(&self) {
-        let idle: Vec<(String, Option<axum::Router>)> = self.nodes.lock().await.iter().filter(|(_, n)| n.activity.idle()).map(|(k, n)| (k.clone(), n.doors().ok().map(|d| d.router))).collect();
-        for (name, router) in idle {
-            let untiered = match router {
-                Some(router) => untiered_rows(router).await,
-                None => 0, // (failed, or starting again: nothing of it to wait for)
-            };
-            if untiered > 0 {
-                continue; // (it tiers first: another look next time)
+        let idle: Vec<(String, Option<crate::idle::Work>, bool)> = self.nodes.lock().await.iter().filter(|(_, n)| n.activity.idle()).map(|(k, n)| (k.clone(), n.doors().ok().map(|d| d.work), n.serves())).collect();
+        for (name, work, serves) in idle {
+            match work {
+                Some(work) => match work.left().await {
+                    Left::Nothing => _ = self.awakes().remove(&name),
+                    Left::Rows => continue, // (it tiers first: another look next time)
+                    Left::Waits(_) if self.start.reader => {} // (a reader runs none of it)
+                    Left::Waits(what) => {
+                        self.stays(&name, what);
+                        continue;
+                    }
+                },
+                None if serves => continue, // (starting again in place: another look once it has)
+                None => _ = self.awakes().entry(name.clone()).or_default(), // (failed for good, whatever it had to do: `wake` looks)
             }
             let mut nodes = self.nodes.lock().await;
             if !nodes.get(&name).is_some_and(|n| n.activity.idle()) {
@@ -260,6 +271,65 @@ impl Server {
                 drop(nodes);
                 n.close().await;
             }
+        }
+    }
+
+    /// The databases to look at again, each with what it was last said to stay up for (`Server::awake`).
+    fn awakes(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, String>> { self.awake.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+
+    /// Database `name` stays up for `what`, said once.
+    fn stays(&self, name: &str, what: String) {
+        let mut awake = self.awakes();
+        if awake.get(name) != Some(&what) {
+            eprintln!("database {name} stays up for {what}, which runs only while its node does");
+            awake.insert(name.into(), what);
+        }
+    }
+
+    /// Start the databases that something waits for (`idle::waits`) and that aren't running: all of the folder's looked at as
+    /// the server starts, then, every ten minutes and as one is undropped, those to look at again (`awake`). So no catalog is
+    /// read on a schedule for a database nothing waits for. A server of readers starts none: they run none of it.
+    async fn wakes(&self) {
+        if self.start.reader {
+            return;
+        }
+        let mut names = self.databases().await;
+        loop {
+            for name in names {
+                self.wake(&name).await;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(600), self.look.notified()).await;
+            names = self.awakes().keys().cloned().collect();
+        }
+    }
+
+    /// Start database `name` if something waits for it, by a read of its catalog.
+    async fn wake(&self, name: &str) {
+        if self.nodes.lock().await.get(name).is_some_and(Node::serves) {
+            return;
+        }
+        let dir = place(&self.folder, name);
+        let looked = async {
+            if !is_lake(&dir).await? || crate::undrop::lake_kept(&dir, None).await?.is_some() {
+                return Ok(None); // (dropped since)
+            }
+            let lake = crate::store::Lake::open(&dir, false, false, crate::node::native(false)).await?;
+            crate::idle::waits(&lake).await
+        };
+        let started = match looked.await {
+            Ok(Some(what)) => {
+                self.stays(name, what);
+                self.node(name, false).await.map(|_| ())
+            }
+            Ok(None) => {
+                self.awakes().remove(name);
+                return;
+            }
+            Err(e) => Err(e.context("looking for what runs in it")),
+        };
+        if let Err(e) = started {
+            eprintln!("database {name}: {e:#}");
+            self.awakes().entry(name.into()).or_default(); // (another look in ten minutes)
         }
     }
 
@@ -278,6 +348,7 @@ impl Server {
         if let Some(n) = running {
             n.close().await;
         }
+        self.awakes().remove(name);
         if purge {
             crate::ddl::delete_lake(&dir, None).await.with_context(|| format!("database {name}"))?; // (a bucket's prefix: every object under it)
             return Ok(j!({"database": name, "dropped": true}));
@@ -298,15 +369,18 @@ impl Server {
     }
 
     /// `UNDROP DATABASE name`: the mark taken off its folder, a database again as it was dropped; its node starts as
-    /// the next request for it comes.
+    /// the next request for it comes, or by itself if something in it waits for one (`wake`).
     async fn undrop_db(&self, name: &str) -> Result<Value> {
         crate::ddl::check(name)?;
-        let _leaves = self.leave(name).await?;
+        let leaves = self.leave(name).await?;
         let dir = place(&self.folder, name);
         if crate::undrop::lake_kept(&dir, None).await?.is_none() {
             return Err(crate::codes::coded("3D000", format!("no dropped database {name} is kept (pondra.dropped lists those that are)")));
         }
         crate::undrop::unkeep_lake(&dir, None).await?;
+        drop(leaves);
+        self.awakes().entry(name.into()).or_default();
+        self.look.notify_one();
         Ok(j!({"database": name, "undropped": true, "dir": dir}))
     }
 }
@@ -320,15 +394,6 @@ impl Drop for Leaves<'_> {
 
 /// What a request for a database is told while it is dropped, or undropped (`object_in_use`).
 fn being_dropped(name: &str) -> anyhow::Error { crate::codes::coded("55006", format!("database \"{name}\" is being dropped, or brought back: ask again in a moment")) }
-
-/// How many of a database's rows aren't tiered yet, as its `/stats` says (asked in this process, from this machine).
-async fn untiered_rows(router: axum::Router) -> u64 {
-    use tower::ServiceExt;
-    let Ok(req) = crate::node::request("GET", "/stats", &[], vec![], None) else { return 0 };
-    let res = router.oneshot(req).await.unwrap_or_else(|never| match never {});
-    let body = axum::body::to_bytes(res.into_body(), 16 << 20).await.unwrap_or_default();
-    serde_json::from_slice::<Value>(&body).ok().and_then(|s| s["untiered_rows"].as_u64()).unwrap_or(0)
-}
 
 /// Run the server until stopped. Each database's node starts with `start` (`pondra serve`'s flags for a lake). `flight` is
 /// the Flight address to listen on, if it serves Flight; `kafka_addr` the Kafka address, if it serves Kafka, and
@@ -344,16 +409,19 @@ pub async fn serve(folder: String, addr: String, pg: Option<String>, flight: Opt
     };
     let tasks = crate::spawns::Tasks::new(crate::node::native(false).life.clone()); // (a panic in a loop of its own stops the process, as a node's)
     let listed = std::sync::Mutex::new(names(&folder).await?); // (not listed, it doesn't start: it would say its databases aren't there)
-    let server: Shared = Arc::new(Server { folder: folder.clone(), addr: addr.clone(), default, start, auth, kafka: kafka_at, nodes: Default::default(), listed, starting: Default::default(), leaving: Default::default(), tasks });
+    let server: Shared = Arc::new(Server { folder: folder.clone(), addr: addr.clone(), default, start, auth, kafka: kafka_at, nodes: Default::default(), listed, starting: Default::default(), awake: Default::default(), look: Default::default(), leaving: Default::default(), tasks });
     let s = server.clone();
     server.tasks.spawn_node(crate::spawns::Vital::Stop, async move {
-        for round in 0u64.. {
-            if round % 60 == 0 {
-                crate::undrop::sweep_lakes(&s.folder, crate::log::now_ms()).await; // (every ten minutes: the dropped databases whose time is up)
+        let stops = async {
+            for round in 0u64.. {
+                if round % 60 == 0 {
+                    crate::undrop::sweep_lakes(&s.folder, crate::log::now_ms()).await; // (every ten minutes: the dropped databases whose time is up)
+                }
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                s.reap().await;
             }
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            s.reap().await;
-        }
+        };
+        futures::join!(stops, s.wakes()); // (side by side: one database's slow start holds no other's stop)
     });
     // (the Postgres, Kafka and Flight doors' loops are one task, each doing nothing when its port isn't given: a port taken fails the start)
     let pg_listener = match &pg {

@@ -169,8 +169,8 @@ procedure or task. A cluster's own calls between nodes and the health checks (`/
 `/stats`, `/metrics`) don't count. A leader also waits until its log is tiered, so other engines see every
 row once it has stopped.
 
-A lake with a task on a schedule keeps its leader up, since tasks run only while a node does. The node says
-so once in its log. Suspend the task (`ALTER TASK … SUSPEND`) and run it from the platform's own scheduler
+A lake with a task on a schedule, a materialized view on a cron schedule or a view fed by a Kafka topic keeps
+its leader up, since those run only while a node does. The node says so once in its log. Suspend a task (`ALTER TASK … SUSPEND`) and run it from the platform's own scheduler
 with `pondra sql --lake LAKE "EXECUTE TASK name"`, or keep a node running.
 
 Don't give `--idle-exit` to a node that `pondra server`, Compose or the chart runs. They start a node that

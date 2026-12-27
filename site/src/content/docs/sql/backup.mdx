@@ -163,7 +163,8 @@ SELECT id, item, qty FROM shop_restored.orders ORDER BY id;
 ```
 
 The restored database's tasks are suspended, so a copy never sends mail or writes elsewhere on its own. Resume
-each one with `ALTER TASK name RESUME` once the copy should run it.
+each one with `ALTER TASK name RESUME` once the copy should run it. Its views fed by a Kafka topic are suspended
+too, until `ALTER MATERIALIZED VIEW name RESUME`.
 
 ### Restore a run at a time
 
