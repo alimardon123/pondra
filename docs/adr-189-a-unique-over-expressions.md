@@ -28,7 +28,7 @@ so did the load of its `pg_dump`.
 - A `RENAME COLUMN` rewrites its texts, `DROP COLUMN` takes the UNIQUE along, and `ALTER COLUMN … TYPE` proves it again.
 - `pg_index`, `pg_indexes`, `pg_get_indexdef`, `SHOW CREATE INDEX` and `information_schema` say it as Postgres does.
 
-A table with such a UNIQUE needs lake format 39 (`format::COMPUTED_KEYS`): a node from before can't check it, so it doesn't write there.
+A table with such a UNIQUE needs lake format 40 (`format::COMPUTED_KEYS`): a node from before can't check it, so it doesn't write there.
 
 ## What stays
 
