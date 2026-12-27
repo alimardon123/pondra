@@ -445,6 +445,7 @@ pub struct Scope {
 /// Who a scope is for, as planning asks it (`pondra.history`'s rows, `pondra.audit`): its principal's name, whether that
 /// principal is an admin, and whether it runs the nodes. Set only from a principal (`Scope::asked_by`), never made of loose
 /// values.
+#[derive(Clone)]
 struct Asker {
     name: String,
     role: Role,         // (its role: Admin with a whole scope is a superuser's, `Scope::superuser`; `Scope::writer`)
@@ -452,6 +453,7 @@ struct Asker {
     reads: bool,        // (it asked at a door that reads only: `Scope::reads_only_door`, `Principal::reading`)
     roles: Vec<String>, // (its roles, direct and inherited, sorted: a filter's `current_roles()`, `row_filter::Reader`)
     operator: bool,     // (whoever runs the nodes: `Principal::operator`, `Scope::operator`)
+    upkeep: bool,       // (what is kept already runs on: `Scope::upkeep`)
 }
 
 /// Who asks, for a function its statement's session registers before the session is told (`seq::register`: a statement's
@@ -540,7 +542,7 @@ impl Scope {
     pub(crate) fn asked_by(&self, p: &Principal) -> Scope {
         let mut roles: Vec<String> = self.names().map_or(vec![], |n| n.iter().filter(|r| **r != p.name && *r != "public").cloned().collect());
         roles.sort();
-        let asker = Asker { name: p.name.clone(), role: p.role, door: p.door, reads: p.reads, roles, operator: p.operator };
+        let asker = Asker { name: p.name.clone(), role: p.role, door: p.door, reads: p.reads, roles, operator: p.operator, upkeep: false };
         let reader = crate::row_filter::Reader { name: &asker.name, roles: &asker.roles };
         // (a filter that names its reader answers per reader: its filled-in text goes in the key, step 6 piece 5)
         let key = self.access.as_ref().filter(|a| a.filters().next().is_some()).map(|a| {
@@ -576,6 +578,18 @@ impl Scope {
 
     /// Is it the node's own work's (`Principal::node`: a view kept current, a merge, a task's look), which nobody waits for?
     pub fn nodes_own(&self) -> bool { self.asker.as_ref().is_some_and(|a| a.door == "node" && !a.operator) }
+
+    /// The same scope for the upkeep of what is kept already: a materialized view's rows, a feed's. A view kept from before its query
+    /// was refused goes on as it was (`dropped_clauses`), and holds no write up. (A task's statement and a rule's check are asked.)
+    pub fn upkeep(mut self) -> Scope {
+        if let Some(a) = &mut self.asker {
+            std::sync::Arc::make_mut(a).upkeep = true;
+        }
+        self
+    }
+
+    /// Is it such upkeep's (`upkeep`)?
+    pub fn is_upkeep(&self) -> bool { self.asker.as_ref().is_some_and(|a| a.upkeep) }
 
     /// Did whom it is for come in by Postgres's door? False without an asker.
     pub fn on_postgres(&self) -> bool { self.asker.as_ref().is_some_and(|a| a.door == "postgres") }

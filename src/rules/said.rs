@@ -15,6 +15,15 @@ fn joined<'a>(tables: &'a [ast::TableWithJoins], named: &[ast::ObjectName], what
 
 fn no(said: String) -> anyhow::Error { crate::codes::coded("0A000", said) }
 
+/// The table a write is of says no more than its name and its alias's: `DELETE FROM t PARTITION (p)` deleted every row of t.
+fn whole(what: &str, table: &ast::TableFactor) -> Result<()> {
+    let ast::TableFactor::Table { name, alias, partitions, with_ordinality, .. } = table else { return Ok(()) };
+    ensure!(partitions.is_empty(), no(format!("{what} {name} PARTITION (…) is MySQL's: name the partition's values in the WHERE")));
+    ensure!(!with_ordinality, no(format!("{what} {name} WITH ORDINALITY: only a function's rows are numbered so")));
+    ensure!(alias.as_ref().is_none_or(|a| a.columns.is_empty()), crate::codes::coded("42601", format!("{what} {name} AS a(…): the alias of the table that is written names no columns")));
+    Ok(())
+}
+
 /// `what … LIMIT n`: MySQL's and SQLite's batches. Which rows it means, written so that each is changed once.
 fn cut(what: &str, table: &ast::TableFactor, order_by: &[ast::OrderByExpr], limit: &Option<Expr>) -> Result<()> {
     if order_by.is_empty() && limit.is_none() {
@@ -58,6 +67,7 @@ pub fn unread(s: &Statement) -> Result<()> {
                 Some(_) => &table.relation, // (its joins are refused with its FROM, `write::parse`)
                 None => joined(std::slice::from_ref(table), &[], "UPDATE", "SET … FROM")?,
             };
+            whole("UPDATE", t)?;
             ensure!(or.is_none(), no(format!("UPDATE OR … is SQLite's: write UPDATE {t} SET … (a row that breaks a rule refuses the statement)")));
             output("UPDATE", o)?;
             cut("UPDATE", t, order_by, limit)?;
@@ -66,6 +76,7 @@ pub fn unread(s: &Statement) -> Result<()> {
         Statement::Delete(ast::Delete { delete_token: _, optimizer_hints: _, tables, from, using: _, selection: _, returning: _, output: o, order_by, limit }) => {
             let (ast::FromTable::WithFromKeyword(from) | ast::FromTable::WithoutKeyword(from)) = from;
             let t = joined(from, tables, "DELETE", "USING")?;
+            whole("DELETE FROM", t)?;
             output("DELETE", o)?;
             cut("DELETE", t, order_by, limit)
         }
@@ -97,11 +108,66 @@ pub fn unread(s: &Statement) -> Result<()> {
             }
         }
         Statement::CreateTable(c) => made(c),
-        Statement::CreateSchema { schema_name, clone: Some(from), .. } => {
+        Statement::AlterTable(ast::AlterTable { name, if_exists: _, only: _, operations, location, on_cluster, table_type: _, end_token: _ }) => {
+            ensure!(on_cluster.is_none(), no(format!("ALTER TABLE {name} ON CLUSTER … is ClickHouse's: a table is every node's; leave it out")));
+            ensure!(location.is_none(), no(format!("ALTER TABLE {name} … SET LOCATION is Hive's: a lake's tables keep their files in the lake; leave it out")));
+            operations.iter().try_for_each(|o| match o {
+                ast::AlterTableOperation::AddColumn { column_def, .. } => said_once(column_def, name),
+                ast::AlterTableOperation::AlterColumn { op: ast::AlterColumnOperation::SetDefault { value }, .. } => crate::dropped_clauses::refused_in(value),
+                _ => Ok(()),
+            })
+        }
+        Statement::CreateView(v) => viewed(v),
+        Statement::CreateSchema { schema_name, if_not_exists: _, with: _, options, default_collate_spec, clone } => {
+            ensure!(options.is_none(), no(format!("CREATE SCHEMA {schema_name} OPTIONS (…) is BigQuery's: run COMMENT ON SCHEMA {schema_name} IS '…' for its description, and leave the rest out")));
+            ensure!(default_collate_spec.is_none(), no(format!("CREATE SCHEMA {schema_name} DEFAULT COLLATE …: every text is compared byte by byte; leave it out")));
+            let Some(from) = clone else { return Ok(()) };
             Err(no(format!("CREATE SCHEMA {schema_name} CLONE {from}: a schema isn't cloned by itself; write CREATE DATABASE dev CLONE prod WITH (schemas = ({from})), or a CREATE TABLE … CLONE for each table")))
         }
-        Statement::Merge(ast::Merge { merge_token: _, optimizer_hints: _, into: _, table: _, source: _, on: _, clauses: _, output: o }) => output("MERGE", o),
+        Statement::Merge(ast::Merge { merge_token: _, optimizer_hints: _, into: _, table, source: _, on: _, clauses: _, output: o }) => {
+            whole("MERGE INTO", table)?;
+            output("MERGE", o)
+        }
         _ => Ok(()),
+    }
+}
+
+/// A CREATE [MATERIALIZED] VIEW's clauses: `CREATE MATERIALIZED VIEW m TO dest AS …` left `dest` empty. (What Pondra's own words say
+/// comes in the options: `view_clauses::carried`.)
+fn viewed(v: &ast::CreateView) -> Result<()> {
+    let ast::CreateView {
+        // (read by `write::parse`; OR ALTER by `core_statements`)
+        or_alter: _, or_replace: _, materialized, name, name_before_not_exists: _, columns, query: _, options, if_not_exists: _, temporary: _, secure, cluster_by, comment, with_no_schema_binding, copy_grants, to, params,
+    } = v;
+    let kind = if *materialized { "MATERIALIZED VIEW" } else { "VIEW" };
+    if let Some(to) = to {
+        return Err(no(format!("CREATE {kind} {name} TO {to} is ClickHouse's: a view keeps its own rows; write CREATE MATERIALIZED VIEW {to} AS …")));
+    }
+    ensure!(comment.is_none(), no(format!("CREATE {kind} {name} COMMENT …: run COMMENT ON {kind} {name} IS '…' after it")));
+    ensure!(cluster_by.is_empty(), no(format!("CREATE {kind} {name} CLUSTER BY …: a view's rows are kept by its groups or its key; leave it out")));
+    ensure!(params.is_none(), no(format!("CREATE {kind} {name} with ALGORITHM, DEFINER or SQL SECURITY is MySQL's: a view reads with its reader's rights; leave them out")));
+    ensure!(!secure && !copy_grants && !with_no_schema_binding, no(format!("CREATE {kind} {name} with SECURE, COPY GRANTS or NO SCHEMA BINDING isn't taken: leave them out")));
+    for c in columns {
+        ensure!(c.options.is_none(), no(format!("CREATE {kind} {name} ({} …): run COMMENT ON COLUMN {name}.{} IS '…' after it, and leave the rest out", c.name, c.name)));
+        ensure!(c.data_type.is_none(), no(format!("CREATE {kind} {name} ({} type): a view's columns have its query's types; cast them there", c.name)));
+    }
+    let options = match options {
+        ast::CreateTableOptions::None => return Ok(()),
+        ast::CreateTableOptions::With(_) | ast::CreateTableOptions::Options(_) if *materialized => return Ok(()), // (each is read, or refused by its name: `views::create`)
+        ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o) | ast::CreateTableOptions::Plain(o) | ast::CreateTableOptions::TableProperties(o) => o,
+    };
+    // (Postgres's two that say what a view here is anyway)
+    let is = |o: &ast::SqlOption| match o {
+        ast::SqlOption::Ident(name) => name.value.eq_ignore_ascii_case("security_invoker"),
+        ast::SqlOption::KeyValue { key, value } => {
+            let on = ["true", "on", "1"].contains(&value.to_string().trim_matches('\'').to_lowercase().as_str());
+            key.value.eq_ignore_ascii_case("security_invoker") && on || key.value.eq_ignore_ascii_case("security_barrier") && !on
+        }
+        _ => false,
+    };
+    match options.iter().find(|o| !crate::view_clauses::is_carried(o) && !is(o)) {
+        Some(o) => Err(no(format!("CREATE {kind} {name} WITH ({o}): a view takes no such option; leave it out (a view reads with its reader's rights)"))),
+        None => Ok(()),
     }
 }
 
@@ -133,6 +199,7 @@ fn made(c: &ast::CreateTable) -> Result<()> {
     ensure!(order_by.is_none(), no(format!("CREATE TABLE {name} (…) ORDER BY … is ClickHouse's: write CLUSTER BY (column)")));
     ensure!(on_cluster.is_none(), no(format!("CREATE TABLE {name} ON CLUSTER … is ClickHouse's: a table is every node's; leave it out")));
     ensure!(clustered_by.is_none() && matches!(hive_distribution, ast::HiveDistributionStyle::NONE), no(format!("CREATE TABLE {name} … CLUSTERED BY … INTO n BUCKETS is Hive's: write PARTITION BY (bucket(n, column))")));
+    columns.iter().try_for_each(|c| said_once(c, name))?;
     for (column, o) in columns.iter().flat_map(|c| c.options.iter().map(|o| (&c.name, &o.option))) {
         use ast::ColumnOption as O;
         let instead = match o {
@@ -164,6 +231,17 @@ pub fn set_apart(s: &mut Statement) -> Result<()> {
         }),
         _ => Ok(()),
     }
+}
+
+/// A column of `table`, made or added, says each thing once: one DEFAULT, NULL or NOT NULL, in Postgres's words. (Its DEFAULT has no
+/// clause that its functions don't take, either.)
+pub(super) fn said_once(c: &ast::ColumnDef, table: &ast::ObjectName) -> Result<()> {
+    use ast::ColumnOption as O;
+    let many = |is: fn(&O) -> bool| c.options.iter().filter(|o| is(&o.option)).count();
+    let twice = |said: &str| crate::codes::coded("42601", format!("{said} for column \"{}\" of table \"{table}\"", ident(&c.name)));
+    ensure!(many(|o| matches!(o, O::Default(_))) <= 1, twice("multiple default values specified"));
+    ensure!(many(|o| matches!(o, O::Null)) == 0 || many(|o| matches!(o, O::NotNull)) == 0, twice("conflicting NULL/NOT NULL declarations"));
+    c.options.iter().try_for_each(|o| if let O::Default(e) = &o.option { crate::dropped_clauses::refused_in(e) } else { Ok(()) })
 }
 
 /// One SET's columns apart (`apart`), and each set once: a column set twice is refused (42601), as Postgres refuses it.

@@ -1074,6 +1074,42 @@ mod tests {
         assert_eq!(alone.move_lake(to("/tmp/d")).unwrap_err().to_string(), NO_MOVE);
     }
 
+    /// A plain view kept from before whose text is refused now is told by its name where it is read, and a listing goes on without it.
+    #[tokio::test]
+    async fn a_kept_view_that_is_refused_now_is_named_and_no_listing_fails() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        for sql in ["CREATE TABLE t (id INT, x INT)", "INSERT INTO t VALUES (1, 5), (2, 6)", "CREATE FUNCTION tot(a) AS sum(a)", "CREATE VIEW vt AS SELECT tot(x) AS s FROM t", "CREATE VIEW ok AS SELECT id FROM t"] {
+            run_sql(&app, &node, sql).await.unwrap();
+        }
+        let (key, lake) = (crate::ddl::query_key("vt"), &app.lake);
+        let kept: crate::ddl::StoredView = lake.cat.get(&key).await.unwrap().unwrap();
+        let sql = kept.sql.replace("tot(x)", "tot(x) FILTER (WHERE id = 1)");
+        assert_ne!(sql, kept.sql);
+        lake.cat.commit(vec![(key, crate::store::json(&crate::ddl::StoredView { sql, ..kept }))], &[]).await.unwrap();
+        for read in ["SELECT * FROM vt", "SELECT count(*) FROM (SELECT s FROM vt) q", "ALTER TABLE t RENAME COLUMN x TO y"] {
+            let e = format!("{:#}", run_sql(&app, &node, read).await.unwrap_err());
+            assert!(e.contains("view vt: FILTER specified, but tot is not an aggregate function"), "{read}: {e}");
+        }
+        assert_eq!(run_sql(&app, &node, "SELECT DISTINCT table_name FROM information_schema.columns WHERE table_name IN ('t', 'ok') ORDER BY 1").await.unwrap(), "ok\nt");
+    }
+
+    /// What runs as the node's own work (a task's statement, a rule's check over every row) is asked as a caller's query is; only a
+    /// kept view's upkeep, whose query was taken by an older release, goes on.
+    #[tokio::test]
+    async fn only_a_kept_views_upkeep_goes_on_unasked() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node().scope;
+        assert!(node.nodes_own() && !node.is_upkeep());
+        let upkeep = node.clone().upkeep();
+        assert!(upkeep.nodes_own() && upkeep.is_upkeep() && !node.is_upkeep());
+        let sql = "SELECT round(sum(x), 2) FILTER (WHERE x > 1) AS s FROM (VALUES (1), (2)) t(x)";
+        for (scope, goes_on) in [(node, false), (upkeep, true)] {
+            let ctx = crate::query::session_for(&app.lake, sql, "", None, &scope).await.unwrap();
+            assert_eq!(crate::engine::sql(&ctx, sql).await.is_ok(), goes_on);
+        }
+    }
+
     /// A lake of its own, with its own node, led alone and run as a guest's (`pondra sql`'s) is: its statements go through
     /// `on_node`, as the leader's doors send them, and no loop of the leader's runs beside them (a tiering round's minute
     /// sweep would read every table inside a statement's count). The returned mark is aborted by the caller.
@@ -4174,6 +4210,10 @@ mod tests {
             assert!(shown_names.contains(&"tm".to_string()) && !shown_names.contains(&"noop".to_string()), "the lake's table macro, not its procedure");
             let one = shown_by("SHOW FUNCTIONS LIKE 'twi%'").await;
             assert_eq!(one.into_iter().collect::<Vec<_>>(), vec![vec!["twice", "bigint", "[x]", "[bigint]", "SCALAR", "", ""].into_iter().map(String::from).collect::<Vec<_>>()]);
+            // (a built-in says what `pondra.functions` says of it, not DataFusion's text)
+            let left = &crate::function_texts::TEXTS["left"];
+            let lefts = shown_by("SHOW FUNCTIONS LIKE 'left'").await;
+            assert!(!lefts.is_empty() && lefts.iter().all(|r| r[5] == left.about && Some(r[6].as_str()) == left.example), "{lefts:?}");
             // (the built-ins are kept for the lake (`pg_catalog::Listed`), its own functions read fresh: one made since is listed once)
             let sql = "CREATE FUNCTION thrice(x BIGINT) RETURNS BIGINT RETURN x * 3";
             let text = crate::routines::expand_front(&app.lake, sql, scope).await.unwrap().text;
