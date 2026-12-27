@@ -11,7 +11,7 @@ the bucket is the only state.
 [Releases](https://github.com/alimardon123/pondra/releases) · MIT OR Apache-2.0
 
 This package installs the `pondra` binary for your platform and a small JavaScript client (no
-dependencies; Node 18+). The client also runs in browsers, Deno and Bun, wherever `fetch` does; a lake
+dependencies; Node 20.16+). The client also runs in browsers, Deno and Bun, wherever `fetch` does; a lake
 (`connect` on a folder or bucket) needs Node, Bun or Deno, `binary` needs Node, and `ca` (the authority that signs an `https`
 node's certificate) needs Node 22.19 or later.
 
