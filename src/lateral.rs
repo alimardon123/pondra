@@ -329,7 +329,7 @@ fn implicit(s: &mut ast::Select, enclosing: &[Vec<String>]) -> bool {
 }
 
 /// The names a FROM item gives its columns: its alias, else its table's name; a join in parentheses, each of its items'.
-fn names(f: &ast::TableFactor) -> Vec<String> {
+pub(crate) fn names(f: &ast::TableFactor) -> Vec<String> {
     use ast::TableFactor as F;
     match f {
         F::NestedJoin { table_with_joins: t, alias: None } => std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)).flat_map(names).collect(),

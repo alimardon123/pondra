@@ -225,3 +225,15 @@ query II
 SELECT {'a': 1, 'b': {'c': 2}}.b.c, {'a': 1}.a + 1
 ----
 2 2
+
+# a field has its own name in a subquery and in a WITH, for the query around it
+query IIII
+WITH t AS (SELECT {'a': 5, 'b': {'c': 6}} AS s, [{'d': 7}] AS l, 8 AS k), w AS (SELECT s.a, k FROM t) SELECT q.a, c, d, w.a + w.k FROM (SELECT s.a, s.b.c, l[1].d FROM t) q, w
+----
+5 6 7 13
+
+# (two of one name keep the plan's)
+query II
+SELECT k, count(*) FROM (SELECT t.k, u.k FROM (SELECT 1 AS k) t, (SELECT 1 AS k) u) q GROUP BY k
+----
+1 1
