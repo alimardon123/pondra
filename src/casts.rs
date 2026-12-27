@@ -41,6 +41,7 @@ use datafusion::prelude::SessionContext;
 use crate::codes::Violation;
 use crate::type_names::INET_BYTES;
 use crate::united::items;
+use pondra_base::date_trunc;
 use pondra_base::pg_numbers::past_range;
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
@@ -89,8 +90,8 @@ pub fn truncated(c: &ArrayRef) -> Result<ArrayRef> {
 /// A column as type `t`, or the refusal of the first value that won't go (never a quiet NULL), with Postgres's words
 /// and SQLSTATE (`refused`). A value with a fraction going into an integer type is rounded first, as every other cast
 /// into an integer rounds it (`whole`, invariant 293); a float going into a decimal is what its text shows and a decimal going into
-/// a float the one nearest to it (`narrowed::told`); the rest is Arrow's cast with `safe` off. Rows written into tables, setval's
-/// value, COPY's text and a constant folded at planning all come this way.
+/// a float the one nearest to it (`narrowed::told`); a moment's day is its zone's (`date_trunc::days`); the rest is Arrow's cast
+/// with `safe` off. Rows written into tables, setval's value, COPY's text and a constant folded at planning all come this way.
 pub fn into(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> {
     if c.data_type() == t {
         return Ok(c.clone());
@@ -103,6 +104,9 @@ pub fn into(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> {
         }
         in_range(c, &out)?;
         return Ok(out);
+    }
+    if date_trunc::is_day_of(c.data_type(), t) {
+        return date_trunc::days(c);
     }
     let c = if t.is_integer() && fractional(c.data_type()) { whole(c)? } else { c.clone() };
     let out = cast_with_options(&c, t, &CastOptions { safe: false, ..Default::default() }).map_err(|e| refused(&c, t, e))?;
