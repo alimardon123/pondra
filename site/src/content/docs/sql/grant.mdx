@@ -120,8 +120,8 @@ GRANT SELECT ON [TABLE] t TO name, … WHERE condition;
 GRANT USAGE ON SECRET s TO name, …;
 
 -- Gives a sequence's numbers, where no table's right does
-GRANT USAGE | SELECT | UPDATE | ALL ON SEQUENCE s, … TO name, …;
-GRANT USAGE | SELECT | UPDATE | ALL ON ALL SEQUENCES IN SCHEMA s, …
+GRANT USAGE | SELECT | UPDATE | ALL
+  ON SEQUENCE q, … | ALL SEQUENCES IN SCHEMA s, …
   TO name, …;
 
 -- Lets a user branch a database or a schema, apply a project, or approve its plans
