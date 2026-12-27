@@ -17,16 +17,20 @@ use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::cast::as_boolean_array;
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::{DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, Operator};
 use datafusion::physical_expr::create_physical_expr;
 use datafusion::physical_expr::expressions::{BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LikeExpr, Literal, NotExpr, TryCastExpr};
 use datafusion::physical_expr::scalar_subquery::ScalarSubqueryExpr;
+use datafusion::physical_expr::split_conjunction;
 use datafusion::physical_expr_common::physical_expr::is_volatile;
-use datafusion::physical_plan::PhysicalExpr;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::filter::{FilterExec, FilterExecBuilder};
+use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use crate::balanced;
 use crate::in_turn::trues;
-use crate::optimize::{any_value, number, Size};
+use crate::optimize::{any_exec, any_value, execs_up, number, PhysicalLooks, Size};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -72,6 +76,46 @@ fn written(e: Arc<dyn PhysicalExpr>, schema: &Schema, keeps: bool, each: usize) 
         }
     };
     Ok(Transformed::yes(all(told, op)))
+}
+
+/// Filters that came to be one as DataFusion pushed them down to each other: a query's, its view's, and the one that leaves a changed
+/// table's old rows out (`old_rows.rs`). `checked.rs` wrote each while it stood alone, so a part that may fail knew none of the
+/// others': `WHERE a::int = 5` failed on the text of a row that was deleted, or updated since. Written again as the one AND they are.
+#[derive(Debug)]
+pub(crate) struct Together;
+
+/// The filter `p` whose conditions `Together` writes again: its AND, each part as it was. None where no part may fail, or each that may
+/// knows of all the others.
+fn joined(p: &Arc<dyn ExecutionPlan>) -> Option<(&FilterExec, Exprs)> {
+    let f = p.downcast_ref::<FilterExec>()?;
+    let all = split_conjunction(f.predicate());
+    if all.len() < 2 {
+        return None;
+    }
+    let schema = f.input().schema();
+    let others = std::cell::LazyCell::new(|| all.iter().filter(|e| !is_volatile(e)).count() - 1);
+    let told = |e: &Arc<dyn PhysicalExpr>| e.downcast_ref::<Undecided>().is_some_and(|u| u.op == Operator::And && u.beside.len() == *others);
+    let alone = all.iter().any(|e| !told(e) && may_fail(e, &schema) && !is_volatile(e));
+    alone.then(|| (f, all.into_iter().map(|e| Arc::clone(tried(e))).collect()))
+}
+
+impl PhysicalLooks for Together {
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool { any_exec(plan, &mut |p| joined(p).is_some()) }
+}
+
+impl PhysicalOptimizerRule for Together {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        execs_up(plan, &mut |p| {
+            let Some((f, parts)) = joined(&p) else { return Ok(Transformed::no(p)) };
+            let told = in_turn(all(parts, Operator::And), &f.input().schema(), true)?.data;
+            Ok(Transformed::yes(Arc::new(FilterExecBuilder::from(f).with_predicate(told).build()?) as Arc<dyn ExecutionPlan>))
+        })
+        .data()
+    }
+
+    fn name(&self) -> &str { "filters_together" }
+
+    fn schema_check(&self) -> bool { true }
 }
 
 /// What a condition works out first, and nearly always alone: an `Undecided`'s parts, joined; any other itself. What reads a
@@ -355,6 +399,22 @@ mod tests {
 
     fn said(e: &Arc<dyn PhysicalExpr>, batch: &RecordBatch) -> Result<Vec<Option<bool>>> {
         Ok(e.evaluate(batch)?.into_array(batch.num_rows())?.as_boolean().iter().collect())
+    }
+
+    /// A filter that two became one in, one part of which may fail: it is asked of the rows the other leaves, and is then left as it is.
+    #[test]
+    fn filters_that_came_together_are_one_and() -> Result<()> {
+        let schema = rows().schema();
+        let number = || cast(col("s", &schema).unwrap(), &schema, DataType::Int64).unwrap();
+        let (fails, keeps) = (op(number(), Operator::Gt, lit(10_i64)), op(col("d", &schema)?, Operator::Gt, lit(0_i64)));
+        let kept = |plan: &Arc<dyn ExecutionPlan>| said(plan.downcast_ref::<FilterExec>().unwrap().predicate(), &rows());
+        let filter = |e| Ok::<_, datafusion::error::DataFusionError>(Arc::new(FilterExec::try_new(e, Arc::new(datafusion::physical_plan::empty::EmptyExec::new(schema.clone())))?) as Arc<dyn ExecutionPlan>);
+        let (alone, together) = (filter(Arc::clone(&fails))?, filter(op(fails, Operator::And, keeps))?);
+        assert!(kept(&together).is_err(), "'no' is no number, though its row isn't kept");
+        let told = Together.optimize(Arc::clone(&together), &ConfigOptions::new())?;
+        assert_eq!(kept(&told)?.iter().map(|k| *k == Some(true)).collect::<Vec<_>>(), [true, false, false, false, false]);
+        assert!(joined(&together).is_some() && joined(&told).is_none() && joined(&alone).is_none());
+        Ok(())
     }
 
     /// `x > (SELECT max(y) FROM t)` beside a part that may fail stays as it is: a scan skips files by it. Nor does one fail that a

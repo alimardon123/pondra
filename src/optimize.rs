@@ -2404,6 +2404,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(end, looked(Arc::new(crate::in_turn::Turns))); // (last: the filters are where they will run)
     rules.insert(end, looked(Arc::new(crate::unread::Sifts))); // (just before: those right above a scan held narrow run as one step with it)
     rules.insert(end, Arc::new(crate::or_ranges::RangesOnce)); // (before both: a range's comparisons are plain conditions)
+    rules.insert(end, looked(Arc::new(crate::undecided::Together))); // (before them: they take a filter's conditions as they are written)
     // (the hot columns are the node's)
     #[cfg(feature = "lake")]
     rules.insert(end, Arc::new(crate::hot::TopFirst)); // (after DataFusion's own sort pushdown)
@@ -2757,6 +2758,9 @@ impl PhysicalOptimizerRule for WideTopN {
                 let one: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(input));
                 return Ok(Transformed::yes(Arc::new(GlobalLimitExec::new(one, 0, Some(rows)))));
             }
+            if fails_on_old_rows(p.children()[0]) {
+                return Ok(Transformed::no(p));
+            }
             let child = late(p.children()[0].clone(), self.kept)?;
             if Arc::ptr_eq(&child, p.children()[0]) {
                 return Ok(Transformed::no(p));
@@ -2775,6 +2779,27 @@ impl PhysicalOptimizerRule for WideTopN {
     }
 }
 
+/// Whether a condition over `p`'s scans may fail where another leaves a changed table's old rows out (`stands`): a file's reader asks each
+/// by itself, so the first would fail on a row that was deleted. The plan's filter asks them as one (`undecided::Together`).
+fn fails_on_old_rows(p: &Arc<dyn ExecutionPlan>) -> bool {
+    let (mut fails, mut old, mut left) = (false, false, vec![p]);
+    while let Some(p) = left.pop().filter(|_| !(fails && old)) {
+        if let Some(f) = p.downcast_ref::<FilterExec>() {
+            for e in datafusion::physical_expr::split_conjunction(f.predicate()) {
+                old |= stands(e);
+                fails |= crate::undecided::may_fail(e, &f.input().schema());
+            }
+        }
+        if keeps_rows(p) {
+            left.extend(p.children());
+        }
+    }
+    fails && old
+}
+
+/// A step that hands its input's rows on as they are, or fewer of them.
+fn keeps_rows(p: &Arc<dyn ExecutionPlan>) -> bool { p.is::<ProjectionExec>() || p.is::<FilterExec>() || p.is::<RepartitionExec>() || p.is::<CoalescePartitionsExec>() || p.is::<UnionExec>() }
+
 /// `p` with its wide scans filtering as they decode, through nodes that keep rows as they are.
 fn late(p: Arc<dyn ExecutionPlan>, kept: bool) -> Result<Arc<dyn ExecutionPlan>> {
     if let Some(scan) = p.downcast_ref::<DataSourceExec>() {
@@ -2787,7 +2812,7 @@ fn late(p: Arc<dyn ExecutionPlan>, kept: bool) -> Result<Arc<dyn ExecutionPlan>>
     if !kept && p.downcast_ref::<FilterExec>().is_some_and(|f| !crate::file_formats::all().all(|x| x.applies(f.predicate(), &f.input().schema()))) {
         return Ok(p);
     }
-    if !(p.is::<ProjectionExec>() || p.is::<FilterExec>() || p.is::<RepartitionExec>() || p.is::<CoalescePartitionsExec>() || p.is::<UnionExec>()) {
+    if !keeps_rows(&p) {
         return Ok(p);
     }
     let children = p.children().into_iter().map(|c| late(c.clone(), kept)).collect::<Result<Vec<_>>>()?;
