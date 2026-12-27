@@ -645,9 +645,12 @@ def statement_page(statement):
 GENERATED = {  # name: (its page, the rows' query, the table's head, a row's cells)
     "refused:statements": (
         os.path.join(DOCS, "sql", "not-supported.mdx"),
-        "SELECT coalesce(example, statement) AS name, refused, code FROM pondra.statements WHERE refused IS NOT NULL ORDER BY name",
+        # (the statements that say the same after their own words stand in one row)
+        "SELECT string_agg(name, '; ' ORDER BY name) AS names, said, code FROM (SELECT coalesce(example, statement) AS name, code, "
+        "CASE WHEN starts_with(refused, coalesce(example, statement) || ': ') THEN substr(refused, length(coalesce(example, statement)) + 3) ELSE refused END AS said "
+        "FROM pondra.statements WHERE refused IS NOT NULL) GROUP BY said, code ORDER BY min(name)",
         ("Statement", "What it says"),
-        lambda r: (code_span(r["name"]), f"{code_span(r['refused'])} (`{r['code']}`)"),
+        lambda r: (", ".join(code_span(n) for n in r["names"].split("; ")), f"{code_span(r['said'])} (`{r['code']}`)"),
     ),
     "refused:functions": (
         os.path.join(DOCS, "sql", "not-supported.mdx"),

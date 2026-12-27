@@ -182,48 +182,48 @@ what to write instead. A statement another database has and Pondra doesn't is re
 
 | Statement | What it says |
 |---|---|
-| `ALTER DASHBOARD` | `ALTER DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `ALTER AGGREGATE`, `CREATE AGGREGATE`, `CREATE OR REPLACE AGGREGATE`, `DROP AGGREGATE` | `use CREATE FUNCTION for one of a list, and call it on array_agg(x)` (`0A000`) |
+| `ALTER COLLATION`, `CREATE COLLATION`, `CREATE CONVERSION`, `DROP COLLATION` | `text is compared by its bytes, as COLLATE "C" is: use lower(x) to compare without regard to letter case` (`0A000`) |
+| `ALTER DASHBOARD`, `COMMENT ON DASHBOARD`, `CREATE DASHBOARD`, `CREATE OR REPLACE DASHBOARD`, `DROP DASHBOARD`, `SHOW CREATE DASHBOARD`, `SHOW DASHBOARDS` | `dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `ALTER DOMAIN`, `CREATE DOMAIN`, `DROP DOMAIN` | `Pondra has no domains: use the domain's type and its CHECK on each column, or CREATE TYPE … AS ENUM for a list of values` (`0A000`) |
+| `ALTER EVENT TRIGGER`, `CREATE EVENT TRIGGER`, `DROP EVENT TRIGGER` | `Pondra has no triggers: use SELECT * FROM pondra.audit to read who changed what` (`0A000`) |
 | `ALTER IDENTITY PROVIDER` | `ALTER IDENTITY PROVIDER isn't supported: CREATE OR REPLACE IDENTITY PROVIDER name (…) changes one` (`0A000`) |
-| `ALTER PIPELINE` | `ALTER PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
-| `ALTER TABLE IF EXISTS t SET ACCESS METHOD lance` | `ALTER TABLE … SET ACCESS METHOD lance: tables kept in another format come with extensions (1.2); Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)` (`0A000`) |
-| `ALTER TABLE IF EXISTS t SET USING iceberg LOCATION '@lake2'` | `ALTER TABLE … SET USING … LOCATION …: moving a table's files to another place comes in 1.1 (MOVE FILES, a background job). Without LOCATION the files stay where they are` (`0A000`) |
-| `ALTER TABLE t SET ACCESS METHOD lance` | `ALTER TABLE … SET ACCESS METHOD lance: tables kept in another format come with extensions (1.2); Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)` (`0A000`) |
-| `ALTER TABLE t SET USING iceberg LOCATION DEFAULT` | `ALTER TABLE … SET USING … LOCATION …: moving a table's files to another place comes in 1.1 (MOVE FILES, a background job). Without LOCATION the files stay where they are` (`0A000`) |
+| `ALTER OPERATOR`, `CREATE CAST`, `CREATE OPERATOR`, `DROP CAST`, `DROP OPERATOR` | `Pondra has no operators or casts of your own: use CREATE FUNCTION, and call it` (`0A000`) |
+| `ALTER PIPELINE`, `COMMENT ON PIPELINE`, `CREATE OR REPLACE PIPELINE`, `CREATE PIPELINE`, `DROP PIPELINE`, `EXPLAIN PIPELINE`, `SHOW CREATE PIPELINE`, `SHOW PIPELINES` | `pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `ALTER PUBLICATION`, `ALTER SUBSCRIPTION`, `CREATE PUBLICATION`, `CREATE SUBSCRIPTION`, `DROP PUBLICATION`, `DROP SUBSCRIPTION` | `Pondra doesn't speak Postgres's replication: use GET /watch/{table} to read a table's rows as they commit` (`0A000`) |
+| `ALTER RULE`, `CREATE OR REPLACE RULE`, `CREATE RULE`, `DROP RULE` | `Pondra has no rewrite rules: use CREATE VIEW, or CREATE TASK … SCHEDULE to act on new rows` (`0A000`) |
+| `ALTER SERVER`, `CREATE FOREIGN DATA WRAPPER`, `CREATE FOREIGN TABLE`, `CREATE SERVER`, `DROP FOREIGN TABLE`, `DROP SERVER`, `IMPORT FOREIGN SCHEMA` | `use ATTACH … (TYPE iceberg) for another catalog's tables, or CREATE EXTERNAL TABLE for files` (`0A000`) |
+| `ALTER STATISTICS`, `CREATE STATISTICS`, `DROP STATISTICS` | `statistics are kept with every write: leave the statement out` (`0A000`) |
+| `ALTER SYSTEM` | `use SET name = value for a session, and the PONDRA_… environment variables for a node` (`0A000`) |
+| `ALTER TABLE IF EXISTS t SET ACCESS METHOD lance`, `ALTER TABLE t SET ACCESS METHOD lance` | `ALTER TABLE … SET ACCESS METHOD lance: tables kept in another format come with extensions (1.2); Pondra keeps its tables in its own lake, published as Delta or Iceberg with WITH (publish = …)` (`0A000`) |
+| `ALTER TABLE IF EXISTS t SET USING iceberg LOCATION '@lake2'`, `ALTER TABLE t SET USING iceberg LOCATION DEFAULT` | `ALTER TABLE … SET USING … LOCATION …: moving a table's files to another place comes in 1.1 (MOVE FILES, a background job). Without LOCATION the files stay where they are` (`0A000`) |
+| `ALTER TABLE ONLY … ATTACH`, `ALTER TABLE ONLY … INHERIT`, `ALTER TABLE … ATTACH`, `ALTER TABLE … DETACH PARTITION`, `ALTER TABLE … INHERIT`, `ALTER TABLE … NO INHERIT` | `a table's partitions are files of its own: use PARTITION BY (columns) in CREATE TABLE, and one table for all the rows` (`0A000`) |
+| `ALTER TABLESPACE`, `CREATE TABLESPACE`, `DROP TABLESPACE` | `Pondra has no tablespaces: use CREATE DATABASE … LOCATION to keep a database somewhere else` (`0A000`) |
+| `ALTER TEXT SEARCH`, `CREATE TEXT SEARCH`, `DROP TEXT SEARCH` | `text search is written as functions here: use contains(x, 'word'), x ILIKE '%word%' or regexp_matches(x, 'pattern')` (`0A000`) |
 | `ALTER TOKEN` | `ALTER TOKEN isn't supported: a token is never changed; CREATE TOKEN name FOR u makes a new one, and DROP TOKEN name FOR u ends the old` (`0A000`) |
-| `COMMENT ON DASHBOARD` | `COMMENT ON DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
-| `COMMENT ON PIPELINE` | `COMMENT ON PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `ALTER TRIGGER`, `CREATE CONSTRAINT TRIGGER`, `CREATE OR REPLACE TRIGGER`, `CREATE TRIGGER`, `DROP TRIGGER` | `Pondra has no triggers: use CREATE MATERIALIZED VIEW to keep what follows from a table's rows, a DEFAULT for a value each new row takes, or CREATE TASK … SCHEDULE to act on new rows` (`0A000`) |
+| `CLUSTER` | `use CLUSTER BY (columns) in CREATE TABLE or ALTER TABLE, which keeps a table's files in that order as they are written` (`0A000`) |
 | `COMMIT PREPARED 'order-5'` | `COMMIT PREPARED ends a transaction that PREPARE TRANSACTION kept, which isn't built here: write COMMIT in the session that began it` (`0A000`) |
-| `CREATE CLUSTERED INDEX ix ON orders (id)` | `CLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
-| `CREATE DASHBOARD` | `CREATE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
+| `CREATE CLUSTERED INDEX ix ON orders (id)`, `CREATE UNIQUE CLUSTERED INDEX ix ON orders (id)` | `CLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
 | `CREATE EXTENSION IF NOT EXISTS pg_trgm` | `CREATE EXTENSION pg_trgm is Postgres's: a Pondra extension is installed from its file, INSTALL pg_trgm FROM 'path or URL', then LOAD pg_trgm` (`0A000`) |
-| `CREATE NONCLUSTERED INDEX ix ON orders (customer_id)` | `NONCLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
-| `CREATE OR REPLACE DASHBOARD` | `CREATE OR REPLACE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
-| `CREATE OR REPLACE DATABASE` | `CREATE OR REPLACE DATABASE: replacing one would drop everything in it; CREATE DATABASE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
-| `CREATE OR REPLACE PIPELINE` | `CREATE OR REPLACE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
-| `CREATE OR REPLACE RECIPIENT` | `CREATE OR REPLACE RECIPIENT: replacing one would drop its token and the shares granted to it; CREATE RECIPIENT IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
-| `CREATE OR REPLACE ROLE` | `CREATE OR REPLACE ROLE: replacing one would drop the rights given to it; CREATE ROLE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
-| `CREATE OR REPLACE SCHEMA` | `CREATE OR REPLACE SCHEMA: replacing one would drop everything in it; CREATE SCHEMA IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
-| `CREATE OR REPLACE SHARE` | `CREATE OR REPLACE SHARE: replacing one would drop its tables and grants; CREATE SHARE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
-| `CREATE OR REPLACE STREAM orders_stream ON TABLE orders` | `CREATE STREAM … ON TABLE is Snowflake's: here GET /watch/orders?changes=true follows a table's changes as they commit (db.watch('orders', changes=True) in Python)` (`0A000`) |
-| `CREATE OR REPLACE TEMP EXTERNAL TABLE` | `CREATE OR REPLACE TEMP EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
+| `CREATE LANGUAGE`, `CREATE OR REPLACE LANGUAGE`, `CREATE PROCEDURAL LANGUAGE`, `CREATE TRUSTED LANGUAGE`, `DROP LANGUAGE` | `a function's body is written in SQL or Python: use LANGUAGE sql or LANGUAGE python` (`0A000`) |
+| `CREATE NONCLUSTERED INDEX ix ON orders (customer_id)`, `CREATE UNIQUE NONCLUSTERED INDEX ix ON orders (code)` | `NONCLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
+| `CREATE OR REPLACE DATABASE` | `replacing one would drop everything in it; CREATE DATABASE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE OR REPLACE RECIPIENT` | `replacing one would drop its token and the shares granted to it; CREATE RECIPIENT IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE OR REPLACE ROLE` | `replacing one would drop the rights given to it; CREATE ROLE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE OR REPLACE SCHEMA` | `replacing one would drop everything in it; CREATE SCHEMA IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE OR REPLACE SHARE` | `replacing one would drop its tables and grants; CREATE SHARE IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
+| `CREATE OR REPLACE STREAM orders_stream ON TABLE orders`, `CREATE STREAM orders_stream ON TABLE orders` | `CREATE STREAM … ON TABLE is Snowflake's: here GET /watch/orders?changes=true follows a table's changes as they commit (db.watch('orders', changes=True) in Python)` (`0A000`) |
+| `CREATE OR REPLACE TEMP EXTERNAL TABLE`, `CREATE OR REPLACE TEMPORARY EXTERNAL TABLE`, `CREATE TEMP EXTERNAL TABLE`, `CREATE TEMPORARY EXTERNAL TABLE` | `make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
 | `CREATE OR REPLACE TEMP SEQUENCE` | `CREATE OR REPLACE TEMP SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
-| `CREATE OR REPLACE TEMPORARY EXTERNAL TABLE` | `CREATE OR REPLACE TEMPORARY EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
 | `CREATE OR REPLACE TEMPORARY SEQUENCE` | `CREATE OR REPLACE TEMPORARY SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
-| `CREATE OR REPLACE TYPE` | `CREATE OR REPLACE TYPE: a type's columns keep their labels (ALTER TYPE … ADD VALUE adds one)` (`0A000`) |
-| `CREATE OR REPLACE USER` | `CREATE OR REPLACE USER: replacing one would drop the rights given to it; CREATE USER IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
-| `CREATE PIPELINE` | `CREATE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
-| `CREATE STREAM orders_stream ON TABLE orders` | `CREATE STREAM … ON TABLE is Snowflake's: here GET /watch/orders?changes=true follows a table's changes as they commit (db.watch('orders', changes=True) in Python)` (`0A000`) |
-| `CREATE TEMP EXTERNAL TABLE` | `CREATE TEMP EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
+| `CREATE OR REPLACE TYPE` | `a type's columns keep their labels (ALTER TYPE … ADD VALUE adds one)` (`0A000`) |
+| `CREATE OR REPLACE USER` | `replacing one would drop the rights given to it; CREATE USER IF NOT EXISTS leaves one that is there as it is` (`0A000`) |
 | `CREATE TEMP SEQUENCE` | `CREATE TEMP SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
-| `CREATE TEMPORARY EXTERNAL TABLE` | `CREATE TEMPORARY EXTERNAL TABLE: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))` (`0A000`) |
 | `CREATE TEMPORARY SEQUENCE` | `CREATE TEMPORARY SEQUENCE isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)` (`0A000`) |
-| `CREATE UNIQUE CLUSTERED INDEX ix ON orders (id)` | `CLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
-| `CREATE UNIQUE NONCLUSTERED INDEX ix ON orders (code)` | `NONCLUSTERED INDEX is SQL Server's: write CREATE INDEX name ON t (columns); CLUSTER BY orders a table's rows` (`0A000`) |
 | `DECLARE @n INT = 5` | `DECLARE @n is SQL Server's: write DECLARE $n = value, then $n` (`0A000`) |
-| `DESC TABLE customers` | `DESCRIBE TABLE is Snowflake's and Spark's: write DESCRIBE customers` (`0A000`) |
-| `DESCRIBE TABLE customers` | `DESCRIBE TABLE is Snowflake's and Spark's: write DESCRIBE customers` (`0A000`) |
-| `DROP DASHBOARD` | `DROP DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
-| `DROP PIPELINE` | `DROP PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `DESC TABLE customers`, `DESCRIBE TABLE customers` | `DESCRIBE TABLE is Snowflake's and Spark's: write DESCRIBE customers` (`0A000`) |
+| `DROP OWNED`, `REASSIGN OWNED` | `Pondra keeps no owners: use DROP ROLE, which takes a role's grants along` (`0A000`) |
 | `DROP TEMP FUNCTION price` | `DROP TEMP FUNCTION is MySQL's and Spark's: write DROP FUNCTION, which drops the session's own before the lake's of the name` (`0A000`) |
 | `DROP TEMPORARY TABLE orders` | `DROP TEMPORARY TABLE is MySQL's and Spark's: write DROP TABLE, which drops the session's own before the lake's of the name` (`0A000`) |
 | `EXECUTE PIPELINE nightly` | `EXECUTE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
@@ -232,32 +232,23 @@ what to write instead. A statement another database has and Pondra doesn't is re
 | `EXPLAIN EXTENDED SELECT 1` | `EXPLAIN EXTENDED is Spark's: write EXPLAIN VERBOSE query, or EXPLAIN ANALYZE query to run it and see its numbers` (`0A000`) |
 | `EXPLAIN FORMAT=JSON SELECT 1` | `EXPLAIN FORMAT=JSON is MySQL's: write EXPLAIN FORMAT pgjson query for JSON, or EXPLAIN FORMAT tree query` (`0A000`) |
 | `EXPLAIN FORMATTED SELECT 1` | `EXPLAIN FORMATTED is Spark's: write EXPLAIN VERBOSE query, or EXPLAIN ANALYZE query to run it and see its numbers` (`0A000`) |
-| `EXPLAIN PIPELINE` | `EXPLAIN PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
 | `EXPLAIN USING TEXT SELECT 1` | `EXPLAIN USING TEXT is Snowflake's: write EXPLAIN query, or EXPLAIN FORMAT pgjson query for JSON` (`0A000`) |
-| `EXPORT DATABASE` | `EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows` (`0A000`) |
-| `GRANT EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines; until then a task runs with its owner's rights, so grant the tables it reads and writes` (`0A000`) |
+| `EXPORT DATABASE`, `IMPORT DATABASE` | `EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows` (`0A000`) |
+| `GRANT EXECUTE ON`, `REVOKE EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines; until then a task runs with its owner's rights, so grant the tables it reads and writes` (`0A000`) |
 | `GRANT SELECT ON PIPELINE nightly TO analyst` | `GRANT ON PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
-| `IMPORT DATABASE` | `EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows` (`0A000`) |
-| `LISTEN` | `LISTEN: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
-| `NOTIFY` | `NOTIFY: LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
+| `LISTEN`, `NOTIFY` | `LISTEN and NOTIFY aren't built yet (planned for 1.1); until then, GET /watch/{table} streams a table's rows as they commit` (`0A000`) |
 | `PRAGMA table_info('orders')` | `PRAGMA table_info is DuckDB's and SQLite's: write DESCRIBE orders` (`0A000`) |
 | `PREPARE by_status FROM 'SELECT id FROM orders WHERE status = ?'` | `PREPARE … FROM is MySQL's: write PREPARE by_status AS statement, with $1, $2 … for its ? marks` (`0A000`) |
 | `REPLACE INTO orders (id, note) VALUES (1, 'refund')` | `REPLACE INTO is MySQL's: write INSERT OR REPLACE INTO orders …, or INSERT INTO orders … ON CONFLICT (key) DO UPDATE SET …` (`0A000`) |
-| `REVOKE EXECUTE ON` | `GRANT EXECUTE comes in 1.1, with pipelines; until then a task runs with its owner's rights, so grant the tables it reads and writes` (`0A000`) |
 | `REVOKE SELECT ON DASHBOARD sales FROM analyst` | `REVOKE ON DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
 | `ROLLBACK PREPARED 'order-5'` | `ROLLBACK PREPARED ends a transaction that PREPARE TRANSACTION kept, which isn't built here: write ROLLBACK in the session that began it` (`0A000`) |
+| `SECURITY LABEL` | `use COMMENT ON, or ALTER … SET TAG name = 'value', to say something of an object` (`0A000`) |
 | `SET @min_amount = 50` | `SET @min_amount is MySQL's for a variable: here a variable is $min_amount = …, and $min_amount reads it` (`0A000`) |
-| `SHOW CREATE DASHBOARD` | `SHOW CREATE DASHBOARD: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
-| `SHOW CREATE PIPELINE` | `SHOW CREATE PIPELINE: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
-| `SHOW DASHBOARDS` | `SHOW DASHBOARDS: dashboards come in 1.1; until then, a SQL file's Chart tab in the console draws an answer` (`0A000`) |
-| `SHOW FULL TABLES LIKE 'ord%'` | `SHOW TABLES LIKE … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists the current schema's tables, SHOW ALL TABLES every schema's, and SELECT name FROM pondra.tables WHERE schema = 'public' AND name LIKE 'ord%' picks` (`0A000`) |
-| `SHOW PIPELINES` | `SHOW PIPELINES: pipelines come in 1.1; until then, tasks that follow others run statements in order (CREATE TASK … AFTER …)` (`0A000`) |
+| `SHOW FULL TABLES LIKE 'ord%'`, `SHOW TABLES LIKE 'ord%'` | `SHOW TABLES LIKE … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists the current schema's tables, SHOW ALL TABLES every schema's, and SELECT name FROM pondra.tables WHERE schema = 'public' AND name LIKE 'ord%' picks` (`0A000`) |
 | `SHOW TABLES DROPPED` | `SHOW TABLES DROPPED is Databricks': SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back` (`0A000`) |
 | `SHOW TABLES FROM sales` | `SHOW TABLES FROM … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists the current schema's tables, SHOW ALL TABLES every schema's, and SELECT name FROM pondra.tables WHERE schema = 'public' AND name LIKE 'ord%' picks` (`0A000`) |
-| `SHOW TABLES HISTORY` | `SHOW TABLES HISTORY is Snowflake's: SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back` (`0A000`) |
+| `SHOW TABLES HISTORY`, `SHOW TERSE TABLES HISTORY` | `SHOW TABLES HISTORY is Snowflake's: SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back` (`0A000`) |
 | `SHOW TABLES IN sales` | `SHOW TABLES IN … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists the current schema's tables, SHOW ALL TABLES every schema's, and SELECT name FROM pondra.tables WHERE schema = 'public' AND name LIKE 'ord%' picks` (`0A000`) |
-| `SHOW TABLES LIKE 'ord%'` | `SHOW TABLES LIKE … is MySQL's, Snowflake's and Spark's: SHOW TABLES lists the current schema's tables, SHOW ALL TABLES every schema's, and SELECT name FROM pondra.tables WHERE schema = 'public' AND name LIKE 'ord%' picks` (`0A000`) |
-| `SHOW TERSE TABLES HISTORY` | `SHOW TABLES HISTORY is Snowflake's: SELECT * FROM pondra.dropped lists what a DROP keeps, with the UNDROP that brings each back` (`0A000`) |
 | `SHOW VOLUMES IN main.raw` | `SHOW VOLUMES is Databricks': here a volume's files are the lake's own (files/), SELECT * FROM files() lists them, and SELECT * FROM pondra.dropped WHERE kind = 'file' those deleted, with the UNDROP FILE that brings each back` (`0A000`) |
 | `UPSERT INTO orders VALUES (1, 'new')` | `UPSERT is CockroachDB's: write INSERT OR REPLACE INTO orders …, or INSERT INTO orders … ON CONFLICT (key) DO UPDATE SET …` (`0A000`) |
 
