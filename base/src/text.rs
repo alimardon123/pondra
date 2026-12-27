@@ -726,6 +726,11 @@ pub fn derived(q: Query, name: &str, columns: Vec<ast::Ident>) -> ast::TableWith
     ast::TableWithJoins { relation: ast::TableFactor::Derived { lateral: false, subquery: Box::new(q), alias, sample: None }, joins: vec![] }
 }
 
+/// `SELECT * FROM (q) AS __l`: a VALUES as a query that generic reads anywhere, and whose columns DataFusion finds.
+pub fn rows_of(q: Query) -> Query {
+    query_of(select_of(vec![SelectItem::Wildcard(ast::WildcardAdditionalOptions::default())], vec![derived(q, "__l", vec![])], None))
+}
+
 /// `CAST(value AS to)`.
 pub fn cast(value: ast::Expr, to: ast::DataType) -> ast::Expr {
     ast::Expr::Cast { kind: ast::CastKind::Cast, expr: Box::new(value), data_type: to, array: false, format: None }

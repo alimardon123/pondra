@@ -803,10 +803,13 @@ fn in_subquery_read(p: &mut Parser, left: &Expr) -> Option<Result<Expr, ParserEr
     }))
 }
 
-/// A VALUES where an expression starts, `= ANY (VALUES (1), (2))`'s: a query.
+/// The VALUES of `= ANY (VALUES (1), (2))`, as the SELECT of it, which generic reads back.
 fn values_query(p: &mut Parser) -> Option<Result<Expr, ParserError>> {
     let [values, open] = p.peek_tokens_ref::<2>();
-    (word_is(values, "values") && open.token == Token::LParen).then(|| p.parse_query().map(Expr::Subquery))
+    let mut before = (0..p.index()).rev().map(|i| p.token_at(i)).filter(|t| !matches!(t.token, Token::Whitespace(_)));
+    let compared = before.next().is_some_and(|t| t.token == Token::LParen) && before.next().is_some_and(|t| ["any", "some", "all"].iter().any(|w| word_is(t, w)));
+    (compared && word_is(values, "values") && open.token == Token::LParen)
+        .then(|| p.parse_query().map(|q| Expr::Subquery(Box::new(crate::text::rows_of(*q)))))
 }
 
 /// `found`, under NOT when `not` (`Expr::Nested`, as NOT's own is read): `[NOT] IN [list]`'s and `[NOT] GLOB`'s.

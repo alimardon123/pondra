@@ -2498,7 +2498,7 @@ mod tests {
         assert!(sql.starts_with(&format!("INSERT INTO t SELECT * FROM unnest((CAST('{{{}}}' AS BIGINT[]))::int[], (CAST('{{", ids.join(","))), "{sql}");
         let words = r#""it''s, \\ \"q\"""#; // (the text's own quotes and backslash, inside the statement's)
         assert!(sql.contains(&format!("(CAST('{{{}}}' AS TEXT[]))::text[]", [words; 20].join(","))), "{sql}");
-        assert!(sql.ends_with(&format!(" WHERE x <> ALL((ARRAY[{}]))", ids.join(", "))), "{sql}");
+        assert!(sql.ends_with(&format!(" WHERE x <> ALL(([{}]))", ids.join(", "))), "{sql}");
     }
 
     /// Every own procedure an extension adds keeps its names in one of `KEPT`'s lists, so a build without its part refuses a

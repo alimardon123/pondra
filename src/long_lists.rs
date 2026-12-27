@@ -94,9 +94,14 @@ impl VisitorMut for Values {
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
         match e {
             Expr::InSubquery { subquery: q, .. } | Expr::Subquery(q) if matches!(*q.body, ast::SetExpr::Values(_)) => {
-                let values = std::mem::replace(&mut *q.body, crate::text::select_of(vec![], vec![], None));
-                let all = ast::SelectItem::Wildcard(ast::WildcardAdditionalOptions::default());
-                *q.body = crate::text::select_of(vec![all], vec![crate::text::derived(crate::text::query_of(values), "__l", vec![])], None);
+                let values = std::mem::replace(&mut **q, crate::text::query_of(crate::text::select_of(vec![], vec![], None)));
+                **q = crate::text::rows_of(values);
+            }
+            // (`x = (VALUES (2))`, whose one row sqlparser reads as a function's arguments)
+            Expr::Function(f) if matches!(&f.name.0[..], [n] if n.as_ident().is_some_and(|n| n.quote_style.is_none() && n.value.eq_ignore_ascii_case("values"))) => {
+                if let Ok(q) = crate::parsed::query(&format!("SELECT * FROM ({}) AS __l", crate::text::print(&*f))) {
+                    *e = Expr::Subquery(q);
+                }
             }
             _ => {}
         }
@@ -381,7 +386,7 @@ mod tests {
     #[tokio::test]
     async fn a_join_knows_how_many_rows_a_long_values_has() {
         let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), Default::default());
-        crate::engine::sql(&ctx, "CREATE TABLE t AS SELECT value AS id, value * 2 AS v FROM generate_series(1, 20000)").await.unwrap().collect().await.unwrap();
+        ctx.sql("CREATE TABLE t AS SELECT value AS id, value * 2 AS v FROM generate_series(1, 20000)").await.unwrap().collect().await.unwrap();
         let rows = |n: usize| (1..=n).map(|i| format!("({i}, 'a{i}')")).collect::<Vec<_>>().join(", ");
         let sql = format!("SELECT count(*), sum(t.v), min(x.s) FROM t JOIN (VALUES {}) AS x (id, s) ON t.id = x.id", rows(150));
         let plan = crate::engine::sql(&ctx, &sql).await.unwrap().create_physical_plan().await.unwrap();

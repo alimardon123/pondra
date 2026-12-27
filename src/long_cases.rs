@@ -142,7 +142,7 @@ mod tests {
     #[tokio::test]
     async fn a_long_case_is_a_lookup_and_answers_the_same() {
         let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), Default::default());
-        crate::engine::sql(&ctx, "CREATE TABLE t AS SELECT * FROM (VALUES (1::int, 10::int, 'one'), (2, 20, 'two'), (39, 30, NULL), (77, 40, 'none'), (NULL, 50, 'null')) AS v (id, n, s)").await.unwrap().collect().await.unwrap();
+        ctx.sql("CREATE TABLE t AS SELECT * FROM (VALUES (1::int, 10::int, 'one'), (2, 20, 'two'), (39, 30, NULL), (77, 40, 'none'), (NULL, 50, 'null')) AS v (id, n, s)").await.unwrap().collect().await.unwrap();
         let far = |branch: &dyn Fn(usize) -> String| (100..140).map(|i| branch(i)).collect::<Vec<_>>().join(" ");
         for (head, near, last, lookup) in [
             ("CASE", "WHEN id = 1 THEN 5 WHEN 39 = id THEN -6 WHEN id = 1 THEN 7", "END", true),
