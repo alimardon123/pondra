@@ -178,7 +178,7 @@ On a protected database, a REFRESH is for whoever may apply to it: a user with `
 and no definition. A table that is defined differently there, with another column or an enum label, is refused by name, and no
 row moves. Apply the same project to both databases, then refresh.
 
-```sql
+```sql norun
 -- On the protected test database, as the CI user that holds APPLY on it
 ALTER DATABASE test REFRESH;
 ```
