@@ -95,6 +95,7 @@ fn body_width(body: &ast::SetExpr) -> Option<usize> {
         ast::SetExpr::Select(s) if s.flavor == ast::SelectFlavor::FromFirstNoSelect => None, // (DuckDB's `FROM t`, which is its `*`)
         ast::SetExpr::Select(s) => (!s.projection.iter().any(is_wildcard)).then_some(s.projection.len()),
         ast::SetExpr::Query(q) => body_width(&q.body),
+        ast::SetExpr::SetOperation { set_quantifier: ast::SetQuantifier::ByName | ast::SetQuantifier::AllByName | ast::SetQuantifier::DistinctByName, .. } => None, // (every name of its sides)
         ast::SetExpr::SetOperation { left, .. } => body_width(left),
         _ => None,
     }

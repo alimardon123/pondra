@@ -34,10 +34,7 @@ pub enum Item {
 pub fn of(stmt: &Statement) -> Option<Vec<Item>> {
     match stmt {
         Statement::Query(q) => query(q),
-        Statement::Insert(i) => list(i.returning.as_deref()?),
-        Statement::Update(u) => list(u.returning.as_deref()?),
-        Statement::Delete(d) => list(d.returning.as_deref()?),
-        _ => None,
+        write => list(crate::headings::returned(write)?),
     }
 }
 

@@ -1626,8 +1626,12 @@ fn insert_alias(r: &Rest, from: usize) -> Vec<Splice> {
 
 /// What a write says in a word and the parser wants written out: a MERGE's `DO NOTHING`, and its columns or an INSERT's (`by_name.rs`).
 fn write_words(r: &Rest) -> Vec<Splice> {
-    let mut edits = nothing_done(r);
-    edits.extend(crate::by_name::merged(r));
+    let mut edits = vec![];
+    // (each MERGE: one in a WITH too)
+    for merge in (0..r.len()).filter(|&i| r.is(i, Keyword::MERGE) && (r.is(i + 1, Keyword::INTO) || i == 0)) {
+        edits.extend(nothing_done(r, merge));
+        edits.extend(crate::by_name::merged(r, merge));
+    }
     edits.extend((0..r.len()).filter(|&i| r.is(i, Keyword::INTO)).filter_map(|i| crate::by_name::marked(r, i + 1)));
     edits
 }
@@ -1643,12 +1647,12 @@ pub(crate) fn write_read(d: &dyn Dialect, p: &mut Parser) -> Option<Result<State
     spliced(d, p, edits)
 }
 
-/// A `MERGE`'s clauses that do nothing, written with the clauses that do something: the parser takes UPDATE, DELETE and INSERT
+/// The clauses that do nothing of the MERGE that stands at `merge`, written with the clauses that do something: the parser takes UPDATE, DELETE and INSERT
 /// alone. `WHEN MATCHED AND p THEN DO NOTHING` keeps the rows of `p` from each clause of its kind after it, so it goes, and
 /// each of those is asked `AND p IS NOT TRUE` first. A MERGE left with no clause changes no row: one that never holds stands
 /// in for it. After a clause that does nothing on every row of its kind, another of that kind could never run: both databases
 /// refuse it (42601), and so does the parser, for the statement stays as it is.
-fn nothing_done(r: &Rest) -> Vec<Splice> {
+fn nothing_done(r: &Rest, merge: usize) -> Vec<Splice> {
     use Keyword as K;
     struct When {
         from: usize,
@@ -1657,7 +1661,6 @@ fn nothing_done(r: &Rest) -> Vec<Splice> {
         when: Option<(usize, usize)>,
         then: usize,
     }
-    let Some(merge) = r.level(0).find(|&i| r.is(i, K::MERGE)) else { return vec![] };
     let mut whens: Vec<When> = Vec::new();
     let mut cases = 0usize; // (a CASE's own WHEN and THEN aren't the statement's)
     for i in r.level(merge) {
@@ -5477,7 +5480,7 @@ fn unknown_options(s: &Select, cols: &[Column], apart: &[Column]) -> Result<()> 
 }
 
 /// A star's EXCLUDE, EXCEPT, REPLACE and RENAME each name one of `held`, or are refused as DataFusion refuses an EXCLUDE's.
-fn options_known(o: &WildcardAdditionalOptions, held: &[&str]) -> Result<()> {
+pub(crate) fn options_known(o: &WildcardAdditionalOptions, held: &[&str]) -> Result<()> {
     let of_name = |n: &ObjectName| n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone());
     let mut written: Vec<String> = Vec::new();
     match &o.opt_exclude {

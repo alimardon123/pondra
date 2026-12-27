@@ -591,8 +591,10 @@ impl<'a> Trace<'a> {
             Statement::CreateView(v) if v.materialized => self.query(&v.query),
             Statement::CreateTable(t) => self.query(t.query.as_deref()?),
             Statement::Merge(m) => {
-                self.merge(m);
-                None
+                let rels = self.merge(m);
+                let items = crate::headings::returned(stmt)?;
+                self.walk_items(items, &rels);
+                self.items(items, &rels)
             }
             // (and a statement that holds another)
             Statement::Explain { statement, .. } | Statement::Prepare { statement, .. } => self.statement(statement),
@@ -602,8 +604,9 @@ impl<'a> Trace<'a> {
         }
     }
 
-    /// A MERGE: its source, what it finds its rows by, and what each clause writes.
-    fn merge(&self, m: &ast::Merge) {
+    /// A MERGE: its source, what it finds its rows by, and what each clause writes. What its RETURNING reads: its source and then its
+    /// target, as Postgres's `*` does.
+    fn merge(&self, m: &ast::Merge) -> Vec<Rel> {
         let mut rels = vec![];
         self.factor(&m.table, false, &mut rels);
         let own = rels.len();
@@ -626,6 +629,8 @@ impl<'a> Trace<'a> {
                 _ => {}
             }
         }
+        rels.rotate_left(own);
+        rels
     }
 
     /// The JSON makers and comparisons in SELECT items or a write's RETURNING items, over their relations.

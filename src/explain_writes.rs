@@ -52,8 +52,10 @@ impl VisitorMut for Explained {
     type Break = anyhow::Error;
 
     fn pre_visit_statement(&mut self, s: &mut Statement) -> ControlFlow<anyhow::Error> {
-        let Statement::Explain { describe_alias: DescribeAlias::Explain, analyze, statement, .. } = s else { return ControlFlow::Continue(()) };
-        match self.explained(*analyze, statement) {
+        let Statement::Explain { describe_alias: DescribeAlias::Explain, analyze, statement, options, .. } = s else { return ControlFlow::Continue(()) };
+        // (`EXPLAIN (ANALYZE) …`: an option, on unless it says off)
+        let asked = |o: &ast::UtilityOption| o.name.value.eq_ignore_ascii_case("analyze") && !o.arg.as_ref().is_some_and(|a| ["false", "off", "0"].contains(&a.to_string().trim_matches('\'').to_lowercase().as_str()));
+        match self.explained(*analyze || options.iter().flatten().any(asked), statement) {
             Ok(()) => ControlFlow::Continue(()),
             Err(e) => ControlFlow::Break(e),
         }

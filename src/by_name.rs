@@ -84,9 +84,9 @@ pub(crate) fn marked(r: &Rest, from: usize) -> Option<Splice> {
     Some(r.splice(by, by + 2, list))
 }
 
-/// The splices for a MERGE's actions with no columns of their own, and for the USING that stands for its ON.
-pub(crate) fn merged(r: &Rest) -> Vec<Splice> {
-    let Some(merge) = r.level(0).find(|&i| r.is(i, K::MERGE) && r.is(i + 1, K::INTO)) else { return vec![] };
+/// The splices for the actions with no columns of their own of the MERGE that stands at `merge`, and for the USING that stands for its
+/// ON.
+pub(crate) fn merged(r: &Rest, merge: usize) -> Vec<Splice> {
     let mut edits = vec![];
     let at = |i: usize| match r.token(i) {
         Token::Mul => Some((i + 1, By::All)),
@@ -175,8 +175,14 @@ impl Listed {
     fn merge(&mut self, m: &mut Merge) -> Result<()> {
         let (table, source) = (called(&m.table), called(&m.source));
         let named = |side: &Option<Ident>| side.clone().ok_or_else(|| crate::codes::coded("42601", "MERGE: the source has no name to read its columns by: USING (…) AS s"));
+        // (a source whose name is the target's in another schema: each by its whole name)
+        let twins = table.is_some() && table.as_ref().map(crate::text::ident) == source.as_ref().map(crate::text::ident);
+        let whole = |side: &TableFactor, last: Ident| match side {
+            TableFactor::Table { name, alias: None, .. } if twins => name.0.iter().filter_map(|p| p.as_ident().cloned()).collect(),
+            _ => vec![last],
+        };
         if let Some(keys) = shared(&m.on) {
-            let (t, s) = (named(&table)?, named(&source)?);
+            let (t, s) = (whole(&m.table, named(&table)?), whole(&m.source, named(&source)?));
             let on = |k: Ident| Expr::BinaryOp { left: Box::new(of(&t, k.clone())), op: BinaryOperator::Eq, right: Box::new(of(&s, k)) };
             m.on = Box::new(keys.into_iter().map(on).reduce(|a, b| Expr::BinaryOp { left: Box::new(a), op: BinaryOperator::And, right: Box::new(b) }).expect("a column"));
             self.any = true;
@@ -190,18 +196,22 @@ impl Listed {
         let (Some(theirs), Some(ours)) = (theirs, ours) else { return Ok(()) };
         let names = |cols: Vec<crate::asks::Column>| cols.into_iter().map(|c| c.name).collect::<Vec<_>>();
         let (theirs, ours, s) = (names(theirs), names(ours), named(&source)?);
+        let from = whole(&m.source, s.clone());
+        if let Some(c) = theirs.iter().enumerate().find_map(|(i, c)| theirs[..i].contains(c).then_some(c)) {
+            return Err(crate::codes::coded("42702", format!("column reference \"{}.{c}\" is ambiguous: the MERGE's source gives {c} twice", s.value)));
+        }
         for c in &mut m.clauses {
             let Some(by) = by_of(&c.action) else { continue };
             let pairs = pairs(by, &ours, &theirs, &table, &s)?;
             match &mut c.action {
                 MergeAction::Update(u) => {
-                    let set = |(t, c): &(String, String)| Assignment { target: AssignmentTarget::ColumnName(ObjectName::from(exact(t))), value: of(&s, exact(c)) };
+                    let set = |(t, c): &(String, String)| Assignment { target: AssignmentTarget::ColumnName(ObjectName::from(exact(t))), value: of(&from, exact(c)) };
                     u.assignments = pairs.iter().map(set).collect();
                 }
                 MergeAction::Insert(i) => {
                     i.columns = pairs.iter().map(|(t, _)| ObjectName::from(exact(t))).collect();
                     if let MergeInsertKind::Values(v) = &mut i.kind {
-                        v.rows[0].content = pairs.iter().map(|(_, c)| of(&s, exact(c))).collect();
+                        v.rows[0].content = pairs.iter().map(|(_, c)| of(&from, exact(c))).collect();
                     }
                 }
                 MergeAction::Delete { .. } => {}
@@ -239,7 +249,7 @@ fn pairs(by: By, ours: &[String], theirs: &[String], table: &Option<Ident>, sour
 /// A column by its exact name.
 fn exact(name: &str) -> Ident { Ident::with_quote('"', name) }
 
-fn of(side: &Ident, column: Ident) -> Expr { Expr::CompoundIdentifier(vec![side.clone(), column]) }
+fn of(side: &[Ident], column: Ident) -> Expr { Expr::CompoundIdentifier(side.iter().cloned().chain([column]).collect()) }
 
 /// Is `names`, an INSERT's list read before its columns are known, a mark's?
 pub(crate) fn unlisted(names: &[String]) -> bool { matches!(names, [n] if MARKS.iter().any(|(m, _)| m == n)) }

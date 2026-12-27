@@ -533,10 +533,8 @@ async fn rows_of(app: &App, sql: &str, who: Who) -> Result<Vec<RecordBatch>> {
 
 /// The rows of a write whose CTE has a column list (`m(a, b) AS (DELETE … RETURNING x, y)`), with those names: as Postgres renames
 /// them, the first columns get the names and the rest keep theirs. More names than columns is refused (42601), as Postgres refuses it.
+/// Two of one name are told apart as a query's are (`id`, `id_1`).
 fn renamed(rows: Vec<RecordBatch>, name: &str, names: &[String]) -> Result<Vec<RecordBatch>> {
-    if names.is_empty() {
-        return Ok(rows);
-    }
     rows.into_iter()
         .map(|b| {
             let schema = b.schema();
@@ -547,7 +545,9 @@ fn renamed(rows: Vec<RecordBatch>, name: &str, names: &[String]) -> Result<Vec<R
                 Some(n) => f.as_ref().clone().with_name(n),
                 None => f.as_ref().clone(),
             }).collect();
-            Ok(RecordBatch::try_new(Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())), b.columns().to_vec())?)
+            let named = crate::headings::apart(&Schema::new_with_metadata(fields, schema.metadata().clone()));
+            let count = datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(b.num_rows()));
+            Ok(RecordBatch::try_new_with_options(Arc::new(named), b.columns().to_vec(), &count)?)
         })
         .collect()
 }

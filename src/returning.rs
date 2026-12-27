@@ -47,7 +47,8 @@ pub struct Returning {
     /// What its items may call the table: its name's last parts as written (`t`, `public.t`), and its alias.
     names: Vec<Vec<String>>,
     kind: Kind,
-    /// What it reads beside its table: an UPDATE's FROM, a DELETE's and a MERGE's USING.
+    /// What it reads beside its table, as written: an UPDATE's FROM, a DELETE's and a MERGE's USING; and each table of it.
+    from: Vec<ast::TableWithJoins>,
     beside: Vec<Beside>,
 }
 
@@ -57,6 +58,34 @@ struct Beside {
     sql: String,
     /// What its columns are named with (`s`, `public.s`): its alias, or its name's last parts. None: by their names alone.
     names: Vec<Vec<String>>,
+    /// The table's name as written; none of a query and a function.
+    table: Option<String>,
+}
+
+impl Beside {
+    /// Its column `c`, as the change's query reads it: by its last name.
+    fn column(&self, c: &str) -> String {
+        let of = self.names.last().and_then(|n| n.last()).map_or(String::new(), |n| format!("{}.", quoted(n)));
+        format!("{of}{}", quoted(c))
+    }
+}
+
+/// The columns of a table beside, as the planner tells them (`tables_beside`), and why they aren't all, where the caller may read
+/// only some.
+struct Told {
+    schema: SchemaRef,
+    refused: Option<anyhow::Error>,
+}
+
+/// A FROM's columns, as a `*` reads them and a bare name means them (`Shown::of`).
+struct Shown<'a> {
+    tables: &'a [Beside],
+    told: &'a [Told],
+    /// How many of its tables were met.
+    met: usize,
+    /// The columns that a FULL JOIN by names makes of its sides' (`coalesce(a.k, b.k)`), each numbered as a table of its own after
+    /// the tables: as the change's query reads it, and its field.
+    merged: Vec<(String, FieldRef)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -77,7 +106,7 @@ struct Read {
     beside: Vec<(String, FieldRef)>,
     /// Is `merge_action()` asked?
     action: bool,
-    /// How many tables stand beside (`heading`).
+    /// How many tables stand beside, a FULL JOIN's merged columns among them (`heading`, `Shown::merged`).
     tables: usize,
 }
 
@@ -217,7 +246,7 @@ pub fn of(sql: &str) -> Option<Returning> {
         ast::TableFactor::Table { name, alias, args: None, .. } => Some((name.clone(), alias.clone())),
         _ => None,
     };
-    let mut beside = vec![];
+    let mut read = vec![];
     let (kind, items, (name, alias)) = match &mut statement {
         Statement::Insert(i) => {
             let ast::TableObject::TableName(n) = &i.table else { return None };
@@ -226,25 +255,27 @@ pub fn of(sql: &str) -> Option<Returning> {
         }
         Statement::Update(u) => {
             if let Some(ast::UpdateTableFromKind::BeforeSet(from) | ast::UpdateTableFromKind::AfterSet(from)) = &u.from {
-                from.iter().for_each(|t| relations(t, &mut beside));
+                read.clone_from(from);
             }
             (Kind::Update, u.returning.take()?, named(&u.table.relation)?)
         }
         Statement::Delete(d) => {
             let (ast::FromTable::WithFromKeyword(t) | ast::FromTable::WithoutKeyword(t)) = &d.from;
-            d.using.iter().flatten().for_each(|t| relations(t, &mut beside));
+            read.extend(d.using.iter().flatten().cloned());
             (Kind::Delete, d.returning.take()?, named(&t.first()?.relation)?)
         }
         Statement::Merge(m) => {
             let Some(ast::OutputClause::Returning { select_items, .. }) = m.output.take_if(|o| matches!(o, ast::OutputClause::Returning { .. })) else { return None };
-            relations(&ast::TableWithJoins { relation: m.source.clone(), joins: vec![] }, &mut beside);
+            read.push(ast::TableWithJoins { relation: m.source.clone(), joins: vec![] });
             (Kind::Merge, select_items, named(&m.table)?)
         }
         _ => return None,
     };
     let mut names = suffixes(&name);
     names.extend(alias.map(|a| vec![crate::text::ident(&a.name)]));
-    Some(Returning { write: crate::text::sql(&statement), items, names, kind, beside })
+    let mut beside = vec![];
+    read.iter().for_each(|t| relations(t, &mut beside));
+    Some(Returning { write: crate::text::sql(&statement), items, names, kind, from: read, beside })
 }
 
 /// What a table's columns may be named with: its name's last parts, `t` and `public.t`.
@@ -264,7 +295,60 @@ fn relations(t: &ast::TableWithJoins, out: &mut Vec<Beside>) {
             ast::TableFactor::Table { name, alias: None, .. } => suffixes(name),
             r => called(r).map(|a| vec![a]).into_iter().collect(),
         };
-        out.push(Beside { sql: crate::text::print(r), names });
+        let table = if let ast::TableFactor::Table { name, args: None, .. } = r { Some(crate::text::object(name)) } else { None };
+        out.push(Beside { sql: crate::text::print(r), names, table });
+    }
+}
+
+impl Shown<'_> {
+    /// The columns of a FROM's item, each by its table (from 1; those of `relations`, in their order) and its name: a join by names
+    /// gives a shared column once and first, as its left side has it, a RIGHT JOIN's right, and a FULL JOIN whichever does (Postgres).
+    fn of(&mut self, t: &ast::TableWithJoins) -> Vec<(usize, String)> {
+        let mut left = self.one(&t.relation);
+        for j in &t.joins {
+            use ast::{JoinConstraint as C, JoinOperator as O};
+            let right = self.one(&j.relation);
+            let constraint = match &j.join_operator {
+                O::Join(c) | O::Inner(c) | O::Left(c) | O::LeftOuter(c) | O::Right(c) | O::RightOuter(c) | O::FullOuter(c) => c,
+                _ => &C::None,
+            };
+            let has = |side: &[(usize, String)], name: &str| side.iter().find(|(_, c)| c == name).cloned();
+            let shared: Vec<String> = match constraint {
+                C::Using(names) => names.iter().filter_map(|n| n.0.last()?.as_ident().map(crate::text::ident)).collect(),
+                C::Natural => left.iter().filter(|(_, c)| has(&right, c).is_some()).map(|(_, c)| c.clone()).collect(),
+                _ => vec![],
+            };
+            let first: Vec<_> = shared.iter().filter_map(|c| match (&j.join_operator, has(&left, c)?, has(&right, c)?) {
+                (O::Right(_) | O::RightOuter(_), _, right) => Some(right),
+                (O::FullOuter(_), left, right) => self.merge(c, left.0, right.0),
+                (_, left, _) => Some(left),
+            }).collect();
+            left = first.into_iter().chain(left.into_iter().chain(right).filter(|(_, c)| !shared.contains(c))).collect();
+        }
+        left
+    }
+
+    fn one(&mut self, f: &ast::TableFactor) -> Vec<(usize, String)> {
+        if let ast::TableFactor::NestedJoin { table_with_joins, alias: None } = f {
+            return self.of(table_with_joins);
+        }
+        self.met += 1;
+        self.told[self.met - 1].schema.fields().iter().map(|f| (self.met, f.name().clone())).collect()
+    }
+
+    /// The column `c` of a table, as the change's query reads it, and its field.
+    fn column(&self, table: usize, c: &str) -> Option<(String, FieldRef)> {
+        match self.told.get(table - 1) {
+            Some(told) => Some((self.tables[table - 1].column(c), Arc::new(told.schema.field_with_name(c).ok()?.clone()))),
+            None => self.merged.get(table - 1 - self.told.len()).cloned(),
+        }
+    }
+
+    fn merge(&mut self, c: &str, left: usize, right: usize) -> Option<(usize, String)> {
+        let ((a, left), (b, right)) = (self.column(left, c)?, self.column(right, c)?);
+        let both = datafusion::logical_expr::type_coercion::binary::type_union_resolution(&[left.data_type().clone(), right.data_type().clone()])?;
+        self.merged.push((format!("coalesce({a}, {b})"), Arc::new(left.as_ref().clone().with_data_type(both))));
+        Some((self.told.len() + self.merged.len(), c.to_string()))
     }
 }
 
@@ -296,53 +380,67 @@ impl Returning {
     /// read from the rows instead: `t.id` is `__returning.id`, `s.id` `__returning.__beside0_id` (headed `id` in the answer,
     /// `heading`), `merge_action()` what was done with the row, and `*` every table's columns, in Postgres's order. A
     /// subquery that reads a table of that name itself keeps its names.
-    fn read(&self, own: SchemaRef, beside: &[SchemaRef]) -> Result<Read> {
-        let mut names = Names { r: self, own: &own, tables: beside, used: vec![], action: false, inner: vec![], lambdas: 0, refused: None };
-        let (mut items, plain) = (vec![], ast::WildcardAdditionalOptions::default());
+    fn read(&self, own: SchemaRef, beside: &[Told]) -> Result<Read> {
+        let mut shown = Shown { tables: &self.beside, told: beside, met: 0, merged: vec![] };
+        let seen: Vec<(usize, String)> = self.from.iter().flat_map(|t| shown.of(t)).collect();
+        let ours = || own.fields().iter().map(|f| (0, f.name().clone()));
+        let all: Vec<(usize, String)> = match self.kind {
+            // (a MERGE's `*` is its source's columns and then its target's, an UPDATE's and a DELETE's their own first: Postgres's)
+            Kind::Merge => seen.iter().cloned().chain(ours()).collect(),
+            _ => ours().chain(seen.iter().cloned()).collect(),
+        };
+        let mut names = Names { r: self, own: &own, shown: &shown, seen: &seen, used: vec![], action: false, inner: vec![], lambdas: 0, chains: vec![], refused: None };
+        let mut items = vec![];
         for item in &self.items {
-            let mut stars: Vec<(Option<usize>, &ast::WildcardAdditionalOptions)> = match item {
-                SelectItem::Wildcard(o) if beside.is_empty() => {
-                    items.push(SelectItem::Wildcard(o.clone()));
-                    continue;
-                }
-                SelectItem::Wildcard(o) => (0..=beside.len()).map(Some).zip(std::iter::repeat(o)).collect(),
+            let (o, columns) = match item {
+                SelectItem::Wildcard(o) => (o, all.clone()),
                 SelectItem::QualifiedWildcard(ast::SelectItemQualifiedWildcardKind::ObjectName(n), o) => {
                     let q: Option<Vec<ast::Ident>> = n.0.iter().map(|p| p.as_ident().cloned()).collect();
                     match q.and_then(|q| self.table(&q)) {
-                        Some(0) if beside.is_empty() => {
-                            items.push(SelectItem::Wildcard(o.clone()));
+                        Some(0) => (o, ours().collect()),
+                        Some(table) => (o, beside[table - 1].schema.fields().iter().map(|f| (table, f.name().clone())).collect()),
+                        None => {
+                            items.push(names.item(item.clone()));
                             continue;
                         }
-                        table => vec![(table, o)],
                     }
                 }
-                _ => vec![(None, &plain)],
-            };
-            // (a MERGE's `*` is its source's columns and then its target's, an UPDATE's and a DELETE's their own first: Postgres's)
-            if self.kind == Kind::Merge && stars.len() > 1 {
-                stars.rotate_left(1);
-            }
-            for (table, o) in stars {
-                let Some(table) = table else {
+                _ => {
                     items.push(names.item(item.clone()));
                     continue;
-                };
-                if !o.to_string().trim().is_empty() {
-                    return Err(crate::codes::coded("0A000", format!("{} … RETURNING {item} isn't supported where another table is read beside: name the columns", self.word())));
                 }
-                let columns = if table == 0 { &own } else { &beside[table - 1] };
-                items.extend(columns.fields().iter().map(|f| SelectItem::UnnamedExpr(names.column(table, f.name()))));
+            };
+            if beside.is_empty() {
+                items.push(SelectItem::Wildcard(o.clone()));
+                continue;
+            }
+            // (a table whose columns the caller may read some of alone)
+            for told in columns.iter().filter_map(|(table, _)| beside.get(table.checked_sub(1)?)) {
+                if let Some(e) = &told.refused {
+                    return Err(crate::codes::coded("42501", format!("{e:#}")));
+                }
+            }
+            let given: Vec<(String, Expr)> = columns.into_iter().map(|(table, c)| (c.clone(), names.column(table, &c))).collect();
+            match o.to_string().trim().is_empty() {
+                true => items.extend(given.into_iter().map(|(_, e)| SelectItem::UnnamedExpr(e))),
+                false => {
+                    crate::friendly::options_known(o, &given.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>())?;
+                    // (a REPLACE's expression reads the tables' columns too)
+                    let mut o = o.clone();
+                    let _ = crate::walk::visit_mut(&mut o, &mut names);
+                    items.extend(crate::friendly::star(&o, given)?);
+                }
             }
         }
         if let Some(e) = names.refused {
             return Err(e);
         }
-        let read = names.used.iter().map(|(table, c)| {
-            let field = beside[table - 1].field_with_name(c)?.clone().with_name(under(table - 1, c)).with_nullable(true);
-            let from = self.beside[table - 1].names.last().map_or(String::new(), |n| format!("{}.", quoted(&n[n.len() - 1]))); // (as the change's query reads it: by its last name)
-            Ok((format!("{from}{}", quoted(c)), Arc::new(field)))
+        let read = names.used.iter().map(|(table, c, plain)| {
+            let (sql, field) = shown.column(*table, c).with_context(|| format!("no column {c}"))?;
+            let name = if *plain { c.clone() } else { under(table - 1, c) };
+            Ok((sql, Arc::new(field.as_ref().clone().with_name(name).with_nullable(true))))
         }).collect::<Result<_>>()?;
-        Ok(Read { items, own: own.clone(), beside: read, action: names.action, tables: beside.len() })
+        Ok(Read { items, own: own.clone(), beside: read, action: names.action, tables: beside.len() + shown.merged.len() })
     }
 
     /// The table a qualifier names: 0 the write's own, 1 the first beside it, and so on.
@@ -368,13 +466,18 @@ fn heading(name: &str, tables: usize) -> String {
 struct Names<'a> {
     r: &'a Returning,
     own: &'a Schema,
-    tables: &'a [SchemaRef],
-    /// The columns named of the tables beside: the table (from 1) and its column.
-    used: Vec<(usize, String)>,
+    shown: &'a Shown<'a>,
+    /// The columns of theirs that a bare name may mean (`Shown::of`): the table (from 1) and its column.
+    seen: &'a [(usize, String)],
+    /// The columns named of them, each also with whether the rows have it under its own name: what a subquery or a lambda may say
+    /// bare, whose own names come before it.
+    used: Vec<(usize, String, bool)>,
     action: bool,
     /// The tables that the subqueries around a name read, by the names they give them.
     inner: Vec<HashSet<String>>,
     lambdas: usize,
+    /// What follows each value the walk is in (`t.list[1].name`), read as its own (`pre_visit_expr`).
+    chains: Vec<Vec<ast::AccessExpr>>,
     refused: Option<anyhow::Error>,
 }
 
@@ -389,22 +492,41 @@ impl Names<'_> {
         let name = match table {
             0 => c.to_string(),
             table => {
-                if self.tables[table - 1].field_with_name(c).is_err() {
+                if self.shown.column(table, c).is_none() {
                     let of = self.r.beside[table - 1].names.last().map_or(String::new(), |n| n.join("."));
-                    self.refused.get_or_insert_with(|| crate::codes::coded("42703", format!("column {of}.{c} does not exist")));
+                    self.refused.get_or_insert_with(|| match &self.shown.told[table - 1].refused {
+                        Some(e) => crate::codes::coded("42501", format!("{e:#}")),
+                        None => crate::codes::coded("42703", format!("column {of}.{c} does not exist")),
+                    });
                 }
-                let one = (table, c.to_string());
-                if !self.used.contains(&one) {
-                    self.used.push(one);
-                }
+                self.takes(table, c, false);
                 under(table - 1, c)
             }
         };
         Expr::CompoundIdentifier(vec![ast::Ident::new(ROWS), ast::Ident::with_quote('"', name)])
     }
 
+    /// The rows have the column `c` of a table beside, under its own name where `plain`.
+    fn takes(&mut self, table: usize, c: &str, plain: bool) {
+        let one = (table, c.to_string(), plain);
+        if !self.used.contains(&one) {
+            self.used.push(one);
+        }
+    }
+
     /// The tables that have a column of a bare name.
-    fn having(&self, c: &str) -> Vec<usize> { std::iter::once(self.own).chain(self.tables.iter().map(|t| &**t)).enumerate().filter(|(_, t)| t.field_with_name(c).is_ok()).map(|(i, _)| i).collect() }
+    fn having(&self, c: &str) -> Vec<usize> { self.own.field_with_name(c).is_ok().then_some(0).into_iter().chain(self.seen.iter().filter(|(_, name)| name == c).map(|(table, _)| *table)).collect() }
+
+    /// A bare name in a subquery or a lambda, which may be its own: it stays, and the rows have the column it means where it isn't.
+    fn maybe(&mut self, i: &ast::Ident) {
+        let c = crate::text::ident(i);
+        if let [table @ 1..] = self.having(&c)[..] {
+            self.takes(table, &c, true);
+        }
+    }
+
+    /// Whether the walk is where a bare name is the statement's own.
+    fn outside(&self) -> bool { self.inner.is_empty() && self.lambdas == 0 }
 
     /// A bare name: the one table's that has it. The table's own where the write reads no other, as the rows have it.
     fn bare(&mut self, i: &ast::Ident) -> Option<Expr> {
@@ -451,31 +573,54 @@ impl ast::VisitorMut for Names<'_> {
     }
 
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-        self.lambdas += matches!(e, Expr::Lambda(_)) as usize;
+        self.lambdas += lambdas(e) as usize;
+        // (`t.list[1].name`: the names up to the first bracket are one name, and those after it fields, no columns)
+        if let Expr::CompoundFieldAccess { root, access_chain } = e {
+            let mut chain = std::mem::take(access_chain);
+            if let Expr::Identifier(first) = &**root {
+                let more = chain.iter().map_while(|a| if let ast::AccessExpr::Dot(Expr::Identifier(i)) = a { Some(i.clone()) } else { None }).collect::<Vec<_>>();
+                if !more.is_empty() {
+                    chain.drain(..more.len());
+                    **root = Expr::CompoundIdentifier(std::iter::once(first.clone()).chain(more).collect());
+                }
+            }
+            for a in chain.iter_mut().filter(|a| !matches!(a, ast::AccessExpr::Dot(Expr::Identifier(_)))) {
+                let _ = crate::walk::visit_mut(a, self);
+            }
+            self.chains.push(chain);
+        }
         ControlFlow::Continue(())
     }
 
     fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+        self.lambdas -= lambdas(e) as usize;
         let read = match e {
-            Expr::Lambda(_) => {
-                self.lambdas -= 1;
+            Expr::CompoundFieldAccess { access_chain, .. } => {
+                *access_chain = self.chains.pop().unwrap_or_default();
                 None
             }
-            // (a bare name in a subquery or a lambda may be its own)
-            Expr::Identifier(i) if self.inner.is_empty() && self.lambdas == 0 => self.bare(&i.clone()),
+            Expr::Identifier(i) if self.outside() => self.bare(&i.clone()),
+            Expr::Identifier(i) => {
+                self.maybe(&i.clone());
+                None
+            }
             Expr::CompoundIdentifier(parts) if parts[0].value != ROWS => {
-                let (q, last) = parts.split_at(parts.len() - 1);
-                let theirs = q.last().is_some_and(|q| self.inner.iter().any(|read| read.contains(&crate::text::ident(q))));
-                match self.r.table(q).filter(|_| !theirs) {
-                    Some(table) => Some(self.column(table, &crate::text::ident(&last[0]))),
-                    // (a field of a column: `doc.name`)
-                    None if self.inner.is_empty() && self.lambdas == 0 => self.bare(&parts[0].clone()).map(|column| {
-                        let Expr::CompoundIdentifier(mut to) = column else { unreachable!("a column of the rows") };
-                        to.extend(parts[1..].iter().cloned());
-                        Expr::CompoundIdentifier(to)
-                    }),
-                    None => None,
-                }
+                // (a table's column, `s.t.c`, and its fields, `s.doc.name`; or a field of a column said alone, `doc.name`)
+                let theirs = |q: &ast::Ident| self.inner.iter().any(|read| read.contains(&crate::text::ident(q)));
+                let of = (1..parts.len()).rev().find_map(|n| Some((self.r.table(&parts[..n]).filter(|_| !theirs(&parts[n - 1]))?, n)));
+                let (column, fields) = match of {
+                    Some((table, n)) => (Some(self.column(table, &crate::text::ident(&parts[n]))), n + 1),
+                    None if self.outside() => (self.bare(&parts[0].clone()), 1),
+                    None => {
+                        self.maybe(&parts[0].clone());
+                        (None, 1)
+                    }
+                };
+                column.map(|column| {
+                    let Expr::CompoundIdentifier(mut to) = column else { unreachable!("a column of the rows") };
+                    to.extend(parts[fields..].iter().cloned());
+                    Expr::CompoundIdentifier(to)
+                })
             }
             Expr::Function(f) if self.r.kind == Kind::Merge && crate::text::object(&f.name) == "merge_action" && matches!(&f.args, ast::FunctionArguments::List(l) if l.args.is_empty()) => Some(self.done()),
             _ => None,
@@ -484,6 +629,16 @@ impl ast::VisitorMut for Names<'_> {
             *e = read;
         }
         ControlFlow::Continue(())
+    }
+}
+
+/// Whether `e` holds lambdas, whose variables are names of their own: a higher-order function's call too, whose lambda may be written
+/// as JSON's arrow (`list_transform(l, x -> x + 1)`).
+fn lambdas(e: &Expr) -> bool {
+    match e {
+        Expr::Lambda(_) => true,
+        Expr::Function(f) => crate::grouping::LAMBDAS.contains(&crate::text::object(&f.name).as_str()),
+        _ => false,
     }
 }
 
@@ -527,14 +682,45 @@ pub async fn columns(app: &App, r: &Returning, scope: &crate::rights::Scope) -> 
     Ok(answer(app, &read, RecordBatch::new_empty(read.schema()), scope).await?.schema())
 }
 
-/// The columns of each table the write reads beside its own, worked out without reading them.
-async fn tables_beside(app: &App, r: &Returning, scope: &crate::rights::Scope) -> Result<Vec<SchemaRef>> {
+/// The columns of each table the write reads beside its own, worked out without reading them: each asked of the whole FROM, whose
+/// other tables it may read (`LATERAL f(s.id)`). Of a table that the caller may read some columns of, those.
+async fn tables_beside(app: &App, r: &Returning, scope: &crate::rights::Scope) -> Result<Vec<Told>> {
+    let from = r.from.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
+    let ask = |list: String, from: String| async move {
+        let none = Box::pin(app.query(&format!("SELECT {list} FROM {from} LIMIT 0"), None, scope)).await?;
+        anyhow::Ok(none.first().with_context(|| format!("{from}: no columns"))?.schema())
+    };
     let mut tables = vec![];
     for b in &r.beside {
-        let none = Box::pin(app.query(&format!("SELECT * FROM {} LIMIT 0", b.sql), None, scope)).await?;
-        tables.push(none.first().with_context(|| format!("{}: no columns", b.sql))?.schema());
+        let name = b.names.first().map(|n| n.iter().map(|p| quoted(p)).collect::<Vec<_>>().join("."));
+        let (all, from) = match &name {
+            Some(name) => (format!("{name}.*"), from.clone()),
+            None => ("*".to_string(), b.sql.clone()), // (a query with no name)
+        };
+        tables.push(match ask(all, from.clone()).await {
+            Ok(schema) => Told { schema, refused: None },
+            Err(e) if crate::codes::of(&e) == "42501" => {
+                let Some(these) = granted(app, b.table.as_deref(), scope).await? else { return Err(e) };
+                let list = these.iter().map(|c| format!("{}.{}", name.as_deref().unwrap_or_default(), quoted(c))).collect::<Vec<_>>();
+                let schema = if list.is_empty() { Arc::new(Schema::empty()) } else { ask(list.join(", "), from).await? };
+                Told { schema, refused: Some(e) }
+            }
+            Err(e) => return Err(e),
+        });
     }
     Ok(tables)
+}
+
+/// The columns of a table that the caller may read, where a grant names them.
+async fn granted(app: &App, table: Option<&str>, scope: &crate::rights::Scope) -> Result<Option<Vec<String>>> {
+    let Some(table) = table else { return Ok(None) };
+    let (other, local) = crate::ddl::resolve(&app.lake, table).await?;
+    let columns = if other.is_some() { scope.columns_named(table) } else { scope.columns(&local) };
+    Ok(columns.flatten().map(|these| {
+        let mut these: Vec<String> = these.into_iter().collect();
+        these.sort();
+        these
+    }))
 }
 
 fn parsed(r: &Returning) -> Result<Stmt> {
@@ -649,7 +835,7 @@ mod tests {
     /// What the items of `sql`'s RETURNING read of the rows of `t (id, v)`, beside `s (id, w)`; or its refusal.
     fn read(sql: &str) -> String {
         let r = of(sql).unwrap();
-        let beside = vec![table(&["id", "w"]); r.beside.len()];
+        let beside: Vec<Told> = r.beside.iter().map(|_| Told { schema: table(&["id", "w"]), refused: None }).collect();
         match r.read(table(&["id", "v"]), &beside) {
             Ok(read) => {
                 let items: Vec<String> = read.items.iter().map(|i| i.to_string().replace(BESIDE, "_").replace(ROWS, "r")).collect();
@@ -675,10 +861,20 @@ mod tests {
             (format!("{merge}v, w, merge_action()"), r#"v, r."_0_w", r.__merge_action <- "s"."w" +action"#),
             // (a name that a subquery's own table has is that table's)
             (format!("{merge}(SELECT max(s.w) FROM s), s.w"), r#"(SELECT max(s.w) FROM s), r."_0_w" <- "s"."w""#),
+            // (one that may be the subquery's or the lambda's own stays, and the rows have the column under its name too)
+            (format!("{merge}(SELECT max(k) FROM u WHERE k = w)"), r#"(SELECT max(k) FROM u WHERE k = w) <- "s"."w""#),
+            (format!("{merge}list_transform([1], x -> x + w)"), r#"list_transform([1], x -> x + w) <- "s"."w""#),
+            // (a field of a column, before a bracket and after it)
+            (format!("{merge}s.w.a, t.v[1], s.w[id][2].id, w.b"), r#"r."_0_w".a, r."v"[1], r."_0_w"[id][2].id, r."_0_w".b <- "s"."w""#),
+            (format!("{merge}t.* EXCLUDE (id), s.* RENAME (w AS x)"), r#"r."v", r."_0_id", r."_0_w" AS x <- "s"."id" "s"."w""#),
+            // (a join by names gives a shared column once and first, a FULL JOIN whichever side has it)
+            ("UPDATE t SET v = 1 FROM a JOIN b USING (id) RETURNING *".into(), r#"r."id", r."v", r."_0_id", r."_0_w", r."_1_w" <- "a"."id" "a"."w" "b"."w""#),
+            ("UPDATE t SET v = 1 FROM a RIGHT JOIN b USING (id) RETURNING a.w, b.*".into(), r#"r."_0_w", r."_1_id", r."_1_w" <- "a"."w" "b"."id" "b"."w""#),
+            ("UPDATE t SET v = 1 FROM a NATURAL FULL JOIN b RETURNING w".into(), r#"r."_3_w" <- coalesce("a"."w", "b"."w")"#),
         ] {
             assert_eq!(read(&sql), want, "{sql}");
         }
-        for (items, code) in [("id", "42702"), ("s.nope", "42703"), ("* EXCLUDE (w)", "0A000")] {
+        for (items, code) in [("id", "42702"), ("s.nope", "42703"), ("* EXCLUDE (z)", "42703"), ("(SELECT 1), id", "42702")] {
             assert!(read(&format!("{merge}{items}")).starts_with(code), "{items}: {}", read(&format!("{merge}{items}")));
         }
     }

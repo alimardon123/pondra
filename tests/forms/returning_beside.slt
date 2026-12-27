@@ -1,0 +1,159 @@
+# RETURNING beside other tables: Postgres 16's answers, and Postgres 17's and DuckDB 2.0's of what it lacks.
+# (a list and a struct's field beside another table that has the column too)
+statement ok
+CREATE TABLE rb_t (id INT PRIMARY KEY, st TEXT, ar INT[], v INT)
+
+statement ok
+CREATE TABLE rb_s (id INT, st TEXT, ar INT[], w INT)
+
+statement ok
+INSERT INTO rb_t VALUES (1, 'a', '{1,2,3}', 10), (2, 'b', '{4,5}', 20), (3, 'c', '{6}', 30)
+
+statement ok
+INSERT INTO rb_s VALUES (1, 'x', '{7,8}', 100), (2, 'y', '{9}', 200), (4, 'z', '{0}', 400)
+
+query IIII rowsort
+UPDATE rb_t SET v = v + 1 FROM rb_s WHERE rb_t.id = rb_s.id RETURNING rb_t.id, rb_t.ar[1] AS a, rb_s.ar[1] AS b, rb_s.ar[rb_t.id] AS c
+----
+1 1 7 7
+2 4 9 NULL
+
+query III rowsort
+UPDATE rb_t AS t SET v = v + 1 FROM rb_s AS s WHERE t.id = s.id RETURNING t.ar[2] AS a, s.ar[2] AS b, w
+----
+2 8 100
+5 NULL 200
+
+# (a join by names gives a shared column once and first)
+query ITTIITTITTI
+UPDATE rb_t AS t SET v = 0 FROM rb_s AS a JOIN rb_s AS b USING (id) WHERE t.id = a.id AND t.id = 1 RETURNING *
+----
+1 a [1, 2, 3] 0 1 x [7, 8] 100 x [7, 8] 100
+
+query ITT
+UPDATE rb_t AS t SET v = 0 FROM rb_s AS a JOIN rb_s AS b USING (id, w) WHERE t.id = a.id AND t.id = 1 RETURNING w, a.st, b.st AS st2
+----
+100 x x
+
+query IIIIT rowsort
+UPDATE rb_t AS t SET v = 0 FROM (SELECT id AS k, w FROM rb_s WHERE id < 3) AS a FULL JOIN (SELECT id AS k, st FROM rb_s WHERE id > 1) AS b USING (k) WHERE t.id = k RETURNING k, a.k AS ka, b.k AS kb, w, b.st
+----
+1 1 NULL 100 NULL
+2 2 2 200 y
+
+query III rowsort
+UPDATE rb_t AS t SET v = 0 FROM (SELECT id AS k, w FROM rb_s WHERE id < 2) AS a RIGHT JOIN (SELECT id AS k, st FROM rb_s) AS b USING (k) WHERE t.id = k RETURNING k, a.k AS ka, b.k AS kb
+----
+1 1 1
+2 NULL 2
+
+query ITTIITTI
+DELETE FROM rb_t USING rb_s AS a NATURAL JOIN rb_s AS b WHERE rb_t.id = a.id AND rb_t.id = 2 RETURNING *
+----
+2 b [4, 5] 0 2 y [9] 200
+
+# (a LATERAL that reads the source beside it, a function of its column)
+query II
+UPDATE rb_t AS t SET v = 5 FROM rb_s AS s, LATERAL (SELECT s.w + 1 AS more) AS m WHERE t.id = s.id RETURNING t.id, more
+----
+1 101
+
+query III
+UPDATE rb_t AS t SET v = 6 FROM rb_s AS s, generate_series(s.id, s.id) AS g(n) WHERE t.id = s.id RETURNING t.id, n, s.w
+----
+1 1 100
+
+# (a subquery that names a source's column, bare and by its table)
+query III
+UPDATE rb_t AS t SET v = 7 FROM rb_s AS s WHERE t.id = s.id RETURNING t.id, (SELECT max(x.w) FROM rb_s AS x WHERE x.w <= s.w) AS m, (SELECT count(*) FROM rb_t AS y WHERE y.v < w) AS n
+----
+1 100 2
+
+statement error 42702
+UPDATE rb_t AS t SET v = 7 FROM rb_s AS s WHERE t.id = s.id RETURNING id
+
+statement error 42703
+UPDATE rb_t AS t SET v = 7 FROM rb_s AS s WHERE t.id = s.id RETURNING s.nope
+
+# (two columns of one name out of a WITH's write)
+query III
+WITH w AS (INSERT INTO rb_t VALUES (8, 'k', '{}', 1) RETURNING id, v, v + 1) SELECT * FROM w
+----
+8 1 2
+
+# (what the short words of a MERGE stand for, in a WITH too; its source's columns first, as Postgres 17 has them)
+statement ok
+CREATE TABLE rb_m (id INT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO rb_m VALUES (1, 10), (2, 20)
+
+query TIIII rowsort
+WITH w AS (MERGE INTO rb_m USING (SELECT 2 AS id, 21 AS v UNION ALL SELECT 3, 30) s USING (id) WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT * RETURNING merge_action() AS did, s.id AS a, s.v AS b, rb_m.*) SELECT * FROM w
+----
+INSERT 3 30 3 30
+UPDATE 2 21 2 21
+
+query II rowsort
+WITH w AS (MERGE INTO rb_m AS t USING (SELECT 1 AS id, 11 AS v UNION ALL SELECT 4, 40) s ON t.id = s.id WHEN MATCHED THEN DO NOTHING WHEN NOT MATCHED THEN INSERT BY NAME RETURNING t.id, t.v + 1) SELECT * FROM w
+----
+4 41
+
+# (a source that gives a column twice says no one value of it)
+statement error 42702
+MERGE INTO rb_m USING (SELECT 1 AS id, 1 AS v, 2 AS v) s ON rb_m.id = s.id WHEN MATCHED THEN UPDATE SET *
+
+# (a lambda's variable is its own, and a column beside it the source's)
+query T
+UPDATE rb_m AS t SET v = 5 FROM (SELECT 1 AS id, 7 AS k) AS s WHERE t.id = s.id RETURNING list_transform([1, 2], x -> x + k)
+----
+[8, 9]
+
+query IIT
+UPDATE rb_m AS t SET v = 5 FROM (SELECT 1 AS id, 7 AS k, 'q' AS st) AS s WHERE t.id = s.id RETURNING t.* EXCLUDE (v), s.* EXCLUDE (id)
+----
+1 7 q
+
+# (a field of a source's struct)
+query II
+UPDATE rb_m AS t SET v = 6 FROM (SELECT 1 AS id, {'a': 3, 'b': [4, 5]} AS st) AS s WHERE t.id = s.id RETURNING s.st.a, s.st.b[2]
+----
+3 5
+
+statement ok
+CREATE SCHEMA rb_z
+
+statement ok
+CREATE TABLE rb_z.rb_m (id INT, v INT)
+
+statement ok
+INSERT INTO rb_z.rb_m VALUES (1, 100), (9, 900)
+
+# (a source of the target's name in another schema)
+query II rowsort
+MERGE INTO rb_m USING rb_z.rb_m USING (id) WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT * RETURNING rb_m.*
+----
+1 100
+9 900
+
+# (EXPLAIN runs no write, with ANALYZE among its options either)
+statement error 0A000
+EXPLAIN (ANALYZE) DELETE FROM rb_m
+
+statement ok
+EXPLAIN (ANALYZE false) DELETE FROM rb_m
+
+query I
+SELECT count(*) FROM rb_m
+----
+5
+
+# (a UNION ALL BY NAME is as wide as the names of its sides)
+statement ok
+INSERT INTO rb_m BY NAME SELECT 11 AS id UNION ALL BY NAME SELECT 12 AS id, 3 AS v
+
+query II
+SELECT id, v FROM rb_m WHERE id > 10 ORDER BY id
+----
+11 NULL
+12 3

@@ -3,8 +3,8 @@
 //! (`Int64(1) + Int64(1)`, `sum(t.amount)`), which no one wrote. Only an answer's names change, where a door's query ends
 //! (`App::run_query`): what is planned, kept or matched is as it was. The Postgres door names them as Postgres does
 //! (`pg_names`). Three are named the same way, each by an AS that the front puts into the statement (`tree_pass`): the columns of a
-//! table or a view made of a query; those of a subquery in a FROM and of a WITH's, which the query around it may name (`SELECT count
-//! FROM (SELECT count(*) FROM t) q`, Postgres's); and one that its own query's ORDER BY, GROUP BY or DISTINCT ON calls by its
+//! table or a view made of a query, and of a write's RETURNING; those of a subquery in a FROM and of a WITH's, which the query around it
+//! may name (`SELECT count FROM (SELECT count(*) FROM t) q`, Postgres's); and one that its own query's ORDER BY, GROUP BY or DISTINCT ON calls by its
 //! function (`SELECT a, count(*) FROM t GROUP BY a ORDER BY count`, Postgres's at every door).
 
 use std::collections::HashSet;
@@ -15,7 +15,7 @@ use anyhow::Result;
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::physical_plan::{expressions::Column, projection::ProjectionExec, ExecutionPlan, PhysicalExpr};
-use datafusion::sql::sqlparser::ast::{AccessExpr, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, OrderByKind, Query, SelectItem, SetExpr, SetQuantifier, Statement, TableFactor, VisitorMut};
+use datafusion::sql::sqlparser::ast::{AccessExpr, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, OrderByKind, OutputClause, Query, SelectItem, SetExpr, SetQuantifier, Statement, TableFactor, VisitorMut};
 
 use crate::text::ident;
 
@@ -166,10 +166,39 @@ fn list(q: &Query) -> Option<&[SelectItem]> {
             SetExpr::Query(q) => list(q),
             SetExpr::SetOperation { set_quantifier: SetQuantifier::ByName | SetQuantifier::AllByName | SetQuantifier::DistinctByName, .. } => None,
             SetExpr::SetOperation { left, .. } => of(left),
+            SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s) | SetExpr::Merge(s) => returned(s),
             _ => None,
         }
     }
     if q.pipe_operators.is_empty() { of(&q.body) } else { None }
+}
+
+/// The list of a write's RETURNING.
+pub(crate) fn returned(write: &Statement) -> Option<&[SelectItem]> {
+    match write {
+        Statement::Insert(i) => i.returning.as_deref(),
+        Statement::Update(u) => u.returning.as_deref(),
+        Statement::Delete(d) => d.returning.as_deref(),
+        Statement::Merge(m) => match &m.output {
+            Some(OutputClause::Returning { select_items, .. }) => Some(select_items),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `returned`'s, to change.
+fn returned_mut(write: &mut Statement) -> Option<&mut Vec<SelectItem>> {
+    match write {
+        Statement::Insert(i) => i.returning.as_mut(),
+        Statement::Update(u) => u.returning.as_mut(),
+        Statement::Delete(d) => d.returning.as_mut(),
+        Statement::Merge(m) => match &mut m.output {
+            Some(OutputClause::Returning { select_items, .. }) => Some(select_items),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// `list`'s, to change.
@@ -179,6 +208,7 @@ fn list_mut(q: &mut Query) -> Option<&mut Vec<SelectItem>> {
             SetExpr::Select(s) => Some(&mut s.projection),
             SetExpr::Query(q) => of(&mut q.body),
             SetExpr::SetOperation { left, .. } => of(left),
+            SetExpr::Insert(s) | SetExpr::Update(s) | SetExpr::Delete(s) | SetExpr::Merge(s) => returned_mut(s),
             _ => None,
         }
     }
@@ -186,9 +216,10 @@ fn list_mut(q: &mut Query) -> Option<&mut Vec<SelectItem>> {
     of(&mut q.body)
 }
 
-/// The look of `tree_pass`: a CREATE with a SELECT in it, a query in parentheses, or a key that is a function's name.
+/// The look of `tree_pass`: a CREATE with a SELECT in it, a query in parentheses, a RETURNING with more than names, or a key that is a
+/// function's name.
 pub(crate) fn pass() -> crate::passes::Pass {
-    let words = vec!["select", "^with", "^from", "by", "distinct"];
+    let words = vec!["select", "^with", "^from", "by", "distinct", "returning"];
     crate::passes::Pass { name: "headings.made", order: 3, words, marks: vec![], literals: false, run: crate::passes::Run::Wants(wanted) }
 }
 
@@ -201,7 +232,9 @@ fn wanted(sql: &str) -> bool {
     let made = || crate::text::first_word(sql).get(..6).is_some_and(|w| w.eq_ignore_ascii_case("create")) && crate::text::contains_any_ci(sql, &["select"]);
     let within = || WITHIN.captures_iter(sql).any(|c| !c.get(1).is_some_and(|w| NO_TABLE.iter().any(|o| w.as_str().eq_ignore_ascii_case(o))));
     let commented = || (sql.contains("--") || sql.contains("/*")) && crate::text::has_word_ci(sql, &["select"]);
-    commented() || made() || within() || keyed(sql)
+    // (`RETURNING id, t.v AS w` and `RETURNING *` are named already; a word that is a value isn't)
+    static RETURNED: crate::text::Look = crate::text::Look::new(&["returning"], || regex::Regex::new(r#"(?i)\breturning\b[^;]*?(?:[^\s\w,.*";]|\b(?:\d|(?:true|false|null|user|current_\w+|session_user|system_user|localtime(?:stamp)?)\b))"#).expect("a regex"));
+    commented() || made() || within() || RETURNED.is_match(sql) || keyed(sql)
 }
 
 /// Is a key of an ORDER BY, a GROUP BY or a DISTINCT ON in `sql` a name that is called somewhere in it (`ORDER BY count`)?
@@ -241,7 +274,7 @@ fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statemen
     Box::pin(std::future::ready(Ok(made(stmts) || inner)))
 }
 
-/// The columns of each table and view that `stmts` make of a query named (`named`). Whether any was.
+/// The columns of each table and view that `stmts` make of a query, and of each write's RETURNING, named (`named`). Whether any was.
 pub(crate) fn made(stmts: &mut [Statement]) -> bool {
     stmts.iter_mut().fold(false, |changed, stmt| items_made(stmt).is_some_and(|items| named(items, false)) || changed)
 }
@@ -370,8 +403,12 @@ fn function(e: &Expr) -> Option<String> {
     }
 }
 
-/// The SELECT list that names the columns of a table or a view that `stmt` makes of a query with no list of its own.
+/// The SELECT list that names the columns of a table or a view that `stmt` makes of a query with no list of its own; or a write's
+/// RETURNING.
 fn items_made(stmt: &mut Statement) -> Option<&mut Vec<SelectItem>> {
+    if returned(stmt).is_some() {
+        return returned_mut(stmt);
+    }
     let query = match stmt {
         Statement::CreateTable(c) if c.columns.is_empty() => c.query.as_deref_mut(),
         Statement::CreateView(v) if v.columns.is_empty() => Some(&mut *v.query),
@@ -496,6 +533,18 @@ pub(crate) fn unnests(e: &Expr) -> bool {
         Expr::Function(f) => called(f, "unnest"),
         _ => false,
     }
+}
+
+/// `schema` with no two names alike (`id`, `id_1`), as a query's columns are named.
+#[cfg_attr(not(feature = "lake"), allow(dead_code))]
+pub(crate) fn apart(schema: &Schema) -> Schema {
+    let mut taken = HashSet::new();
+    let fields = schema.fields().iter().map(|f| {
+        let name = free(f.name(), &taken);
+        taken.insert(name.clone());
+        f.as_ref().clone().with_name(name)
+    });
+    Schema::new_with_metadata(fields.collect::<Vec<_>>(), schema.metadata().clone())
 }
 
 /// `name`, or the first of `name_1`, `name_2`… that is not `taken`.
