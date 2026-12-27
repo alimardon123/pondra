@@ -276,7 +276,7 @@ mod tests {
         }
     }
 
-    async fn lake() -> Result<Lake> {
+    async fn lake() -> Result<std::sync::Arc<Lake>> {
         let lake = Lake::open(&format!("memory://roles-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await?;
         for t in ["t", "u"] {
             crate::write::create_table(&lake, t, r#"{"columns": [["k", "Int64"]]}"#).await?;
