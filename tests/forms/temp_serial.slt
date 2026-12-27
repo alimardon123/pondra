@@ -700,7 +700,7 @@ select nextval('ds')
 41
 
 statement ok
-prepare nx (text) as select nextval($1::regclass)
+prepare nx (text) as select nextval($1)
 
 query I
 execute nx('ds')
