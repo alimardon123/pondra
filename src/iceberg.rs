@@ -341,9 +341,7 @@ fn values_of(parts: &[Part], part: &str) -> Result<Vec<Pv>> {
     let values = crate::partition::values(part, parts.len());
     anyhow::ensure!(values.len() == parts.len(), "a file's part {part} holds {} values, its spec {} fields", values.len(), parts.len());
     parts.iter().zip(&values).map(|(p, v)| {
-        if v == "null" {
-            return Ok(Pv::Null);
-        }
+        let Some(v) = v else { return Ok(Pv::Null) };
         let text: datafusion::arrow::array::ArrayRef = std::sync::Arc::new(StringArray::from(vec![v.as_str()]));
         let micros = |a: datafusion::arrow::array::ArrayRef| a.as_primitive::<TimestampMicrosecondType>().value(0);
         let whole = || -> Result<i64> { v.parse::<i64>().with_context(|| format!("a part's value {v} is not a whole number")) };

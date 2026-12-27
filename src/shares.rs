@@ -570,7 +570,7 @@ pub async fn file_partitions(lake: &Lake, meta: &TableMeta) -> Result<std::colle
     Ok(all.into_iter().filter_map(|f| {
         let spec = crate::partition::Spec::parse(meta.spec_of(&f)?).ok()?;
         let i = spec.fields.iter().position(|s| s.transform == crate::partition::Transform::Identity && Some(&s.column) == column.as_ref())?;
-        let value = crate::partition::values(&f.part, spec.fields.len()).into_iter().nth(i)?;
+        let value = crate::partition::values(&f.part, spec.fields.len()).into_iter().nth(i)??; // (a NULL's is no value a share can name)
         Some((f.path, value))
     }).collect())
 }
