@@ -381,6 +381,9 @@ pub(crate) fn array_literals(stmt: &mut ast::Statement) -> anyhow::Result<bool> 
     }
 }
 
+/// The longest array literal whose items are planned each as a value of its own, in bytes.
+pub(crate) const LONG: usize = 0;
+
 /// The rewrite `array_literals` makes, in one walk over the statement.
 struct ArrayLiterals {
     found: bool,
@@ -390,7 +393,8 @@ impl ast::VisitorMut for ArrayLiterals {
     type Break = anyhow::Error;
 
     fn post_visit_expr(&mut self, e: &mut ast::Expr) -> ControlFlow<anyhow::Error> {
-        let Some((text, data_type)) = array_text(e) else { return ControlFlow::Continue(()) };
+        // (a long one stays a text cast, which reads it whole as the statement's constants are worked out, `long_lists`)
+        let Some((text, data_type)) = array_text(e).filter(|(text, _)| text.len() <= LONG) else { return ControlFlow::Continue(()) };
         match array_of(&text, &data_type) {
             Ok(made) => {
                 *e = made;

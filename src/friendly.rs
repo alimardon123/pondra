@@ -4362,14 +4362,25 @@ fn expression(e: &mut Expr) -> Result<()> {
     Ok(())
 }
 
-/// Every array literal in `s` as the call it stands for: `[…]` and `ARRAY[…]` are `make_array(…)`. Run
+/// Every array literal in `s` as the call it stands for: `[…]` and `ARRAY[…]` are `make_array(…)`, a long one one text (`long_lists`). Run
 /// once the statement's COLUMNS lists are expanded (`expand_columns` reads a list as it is written, and
 /// a select's names keep its text). DataFusion plans a literal's elements with no outer columns, CTEs or
 /// parameter types (`sql_array_literal`); a call with them is planned with the query's own, as any call is.
 fn arrays(s: &mut Statement) {
     let _ = crate::walk::visit_expressions_mut(s, |e| {
-        if let Expr::Array(Array { elem, .. }) = e {
-            *e = make_array(std::mem::take(elem)); // (post-order: a nested literal is already a call)
+        match e {
+            Expr::Array(Array { elem, .. }) => *e = crate::long_lists::one_text(elem).unwrap_or_else(|| make_array(std::mem::take(elem))), // (post-order: a nested literal is already a call)
+            Expr::Cast { expr, data_type: DataType::Array(_), .. } => crate::long_lists::alone(expr),
+            Expr::Function(f) if function_name(f) == "unnest" => {
+                if let FunctionArguments::List(l) = &mut f.args {
+                    for arg in l.args.iter_mut() {
+                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(list)) = arg {
+                            crate::long_lists::alone(list);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
         ControlFlow::<()>::Continue(())
     });
