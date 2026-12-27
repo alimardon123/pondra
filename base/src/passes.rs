@@ -461,9 +461,9 @@ impl Automaton {
             return 0;
         }
         // (a look's `(?i)` folds case as Unicode does, where `ſ` is an `s` and `K` (the Kelvin sign) a `k`: a text with
-        // either fires every pass, so a trigger stays a superset of its look)
+        // either fires every pass that has a trigger, so a trigger stays a superset of its look)
         if !sql.is_ascii() && sql.contains(['\u{17F}', '\u{212A}']) {
-            return u128::MAX;
+            return self.what.iter().fold(0, |all, (_, _, bits)| all | bits);
         }
         let b = sql.as_bytes();
         let word = |i: usize| b.get(i).is_some_and(|c| in_word(*c));
@@ -608,6 +608,7 @@ pub mod tests {
         assert_eq!(fired("SELECT (x) -- .a"), Vec::<usize>::new(), "a line comment to the end");
         assert_eq!(fired("SELECT x::INT"), [1]);
         assert_eq!(fired("SELECT \u{17F}ample"), [0, 1, 2], "Unicode's case folding: every pass");
+        assert_eq!(s.fired("SELECT '\u{212A}'"), Fired(0b111), "and no bit past the last pass's: `Wants::any` goes by the bits");
         assert_eq!(fired("SELECT TOP 1 x"), [2]);
         assert_eq!(s.fired("SELECT 1"), Fired(0));
     }
