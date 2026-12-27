@@ -786,10 +786,10 @@ mod tests {
             ("ALTER VIEW IF EXISTS v RENAME TO w", "v", "w"),
         ] {
             let Some(Stmt::Ddl(d)) = crate::write::parse(sql) else { panic!("{sql}") };
-            assert!(matches!(&d[..], [Ddl::RenameTable { name: n, to: t, .. }] if n == name && t == to), "{sql}: {d:?}");
+            assert!(matches!(&d[..], [Ddl::RenameTable { name: n, to: t, .. }] if n == name && t == to), "{sql}");
         }
         let Some(Stmt::Ddl(d)) = crate::write::parse("ALTER SEQUENCE a.q SET SCHEMA s") else { panic!("a sequence's") };
-        assert!(matches!(&d[..], [Ddl::Sequence(crate::seq::Change::Alter { rename: Some(to), .. })] if to == "s.q"), "{d:?}");
+        assert!(matches!(&d[..], [Ddl::Sequence(crate::seq::Change::Alter { rename: Some(to), .. })] if to == "s.q"));
     }
 
     /// A column named first or after is a name in ALTER COLUMN's other forms, which are the tree's: no place entry takes
