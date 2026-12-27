@@ -171,7 +171,7 @@ The text can't be read, or it uses something in a way it doesn't allow. Sending 
 | `42846` | 400 | There is no cast between the two types. | Go through text, or work the value out with a function. |
 | `42809` | 400 | The object is of another kind, such as a view where a table is needed. | Use the statement for its kind. |
 | `42P02` | 400 | A parameter such as `$day` has no value. | Send a value with the statement, or `DECLARE` it. |
-| `42P10` | 400 | A position or a list of columns doesn't fit, such as `ORDER BY 9`. | Count the columns, or write their names. |
+| `42P10` | 400 | A position or a list of columns doesn't fit, such as `ORDER BY 9`, or an `ON CONFLICT` that no key or unique index is over. | Count the columns, or write their names. In `ON CONFLICT`, write the index's columns, expressions and `WHERE`. |
 | `42802` | 400 | An alias names more or fewer columns than a function gives. | Name each column once. |
 | `42P20` | 400 | A window is used where it can't be, or is defined twice. | Use it in the `SELECT` list, `ORDER BY` or `QUALIFY`. |
 | `42K0E` | 400 | A Spark SQL expression has a value it can't take. | The message names it. |
@@ -213,7 +213,7 @@ A table, a view or a function can't be made as it is written.
 | Code | HTTP | What it means | What to do |
 |---|---|---|---|
 | `42P16` | 400 | A table or a view that can't be, such as a view kept from a temporary table. | The message says which part. |
-| `42P17` | 400 | A definition that goes round in a circle, or lacks a part, such as a measure over time with no time column. | Add the part that the message names. |
+| `42P17` | 400 | A definition that goes round in a circle, or lacks a part, such as a measure over time with no time column. Or a unique index over what changes, such as `now()`. | Add the part that the message names, or index what stays the same. |
 | `42P13` | 400 | A function or a procedure that can't be, such as two parameters of one name. | Correct its parameters. |
 | `42830` | 400 | A foreign key points at columns that no key covers. | Point it at the other table's `PRIMARY KEY` or a `UNIQUE`. |
 | `2BP01` | 409 | Something still depends on the object. | Drop what the message names first, or say `CASCADE`. |

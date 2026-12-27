@@ -5,7 +5,10 @@ setup: |
   CREATE OR REPLACE TABLE stock (item VARCHAR PRIMARY KEY, qty INT DEFAULT 0, note VARCHAR DEFAULT 'new');
   INSERT INTO stock VALUES ('cake', 5, 'ok'), ('jam', 8, 'ok'), ('pie', 2, 'ok'), ('tea', 10, 'ok');
   CREATE OR REPLACE TABLE deliveries (item VARCHAR, qty INT);
-  INSERT INTO deliveries VALUES ('cake', 4), ('milk', 12), ('pie', 20), ('tea', 5)
+  INSERT INTO deliveries VALUES ('cake', 4), ('milk', 12), ('pie', 20), ('tea', 5);
+  CREATE OR REPLACE TABLE accounts (email VARCHAR, name VARCHAR, closed BOOLEAN DEFAULT false);
+  INSERT INTO accounts VALUES ('Ann@shop.example', 'ann', false), ('bo@shop.example', 'bo', true);
+  CREATE UNIQUE INDEX one_account ON accounts (lower(email)) WHERE NOT closed
 after: SELECT item, qty, note FROM stock ORDER BY item
 ---
 
@@ -78,7 +81,7 @@ SELECT * FROM deliveries ORDER BY item;
 ```sql norun
 INSERT [OR IGNORE | OR REPLACE] INTO table [AS x] [(column, …)]
   VALUES (value, …), … | query
-  [ON CONFLICT [(key)] DO NOTHING
+  [ON CONFLICT [(key) [WHERE condition]] DO NOTHING
     | DO UPDATE SET column = value [, …] [WHERE condition]]
   [RETURNING item, …];
 ```
@@ -94,6 +97,7 @@ A row with no column list gives the table's first columns in order, and the rest
 | [Skip a row whose key is taken](#skip-a-row-whose-key-is-taken) | `ON CONFLICT … DO NOTHING` skips the row. |
 | [Change the row that is there](#change-the-row-that-is-there) | `ON CONFLICT … DO UPDATE SET`, with `excluded` for the row you sent. |
 | [Change only some rows](#change-only-some-rows) | `WHERE` after `DO UPDATE SET` changes a row only when the condition holds. |
+| [Name an expression or a condition](#name-an-expression-or-a-condition) | `ON CONFLICT (lower(email)) WHERE …`, for a unique index over that. |
 | [INSERT OR IGNORE](#insert-or-ignore) | The same as `DO NOTHING`, written shorter. |
 | [INSERT OR REPLACE](#insert-or-replace) | Replaces the row that is there with the columns you give. |
 | [RETURNING](#returning) | Answers with the rows that were written. |
@@ -227,7 +231,7 @@ In `VALUES`, `DEFAULT` gives a column the value it starts with. A column with no
 
 ## When a key is taken
 
-A key is a `PRIMARY KEY` or a `UNIQUE` column. A plain `INSERT` of a key the table holds is refused. These options
+A key is a `PRIMARY KEY`, or what a `UNIQUE` is over. A plain `INSERT` of a key the table holds is refused. These options
 say what to do with that row instead.
 
 ### Skip a row whose key is taken
@@ -319,6 +323,37 @@ condition is left as it is and not inserted.
 | tea  | 10  | ok   |
 +------+-----+------+
 ```
+
+### Name an expression or a condition
+
+A [unique index](/pondra/sql/create-index/#unique-among-some-rows) may be over an expression, or over some of the rows.
+`ON CONFLICT` names it by the same expression in brackets, and the same `WHERE` after them.
+
+**When to use it:** `Ann@…` and `ann@…` are one account, and a closed account may be opened again.
+
+<Ways
+  sql={`-- accounts has CREATE UNIQUE INDEX … (lower(email)) WHERE NOT closed
+    INSERT INTO accounts (email, name)
+    VALUES ('ann@shop.example', 'Ann Lee'), ('bo@shop.example', 'Bo')
+    ON CONFLICT (lower(email)) WHERE NOT closed
+    DO UPDATE SET name = excluded.name;`}
+  after={`-- Ann's account has its new name, and Bo has a new one
+    SELECT email, name, closed
+    FROM accounts
+    ORDER BY email, closed`}
+/>
+
+```text
++------------------+---------+--------+
+| email            | name    | closed |
++------------------+---------+--------+
+| Ann@shop.example | Ann Lee | false  |
+| bo@shop.example  | Bo      | false  |
+| bo@shop.example  | bo      | true   |
++------------------+---------+--------+
+```
+
+An `ON CONFLICT` that no unique index is over is refused with `42P10`.
 
 ### INSERT OR IGNORE
 

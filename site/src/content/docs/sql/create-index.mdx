@@ -16,6 +16,7 @@ setup: |
   DROP INDEX IF EXISTS by_status_day;
   DROP INDEX IF EXISTS open_status;
   DROP INDEX IF EXISTS tickets_id_uq;
+  DROP INDEX IF EXISTS one_open;
   DROP SEQUENCE IF EXISTS invoice_no;
   DROP SEQUENCE IF EXISTS ticket_no;
   DROP TYPE IF EXISTS mood
@@ -117,6 +118,7 @@ DROP TYPE [IF EXISTS] name [, …] [CASCADE | RESTRICT];
 | [A name](#name-an-index) | Names the index. Left out, it is `table_columns_idx`. |
 | [IF NOT EXISTS](#name-an-index) | Does nothing when an index of that name is there. |
 | [A unique index](#a-unique-index) | `UNIQUE` makes the index a constraint on the columns. |
+| [Unique among some rows](#unique-among-some-rows) | `UNIQUE` over an expression, or with `WHERE`. |
 | [A method](#a-method) | `USING` names the method: `btree` or `hash`. |
 | [Words, for LIKE](#words-for-like) | `USING gin (column gin_trgm_ops)` keeps a text column's words. |
 | [Order and nulls](#order-and-nulls) | `ASC`, `DESC`, `NULLS FIRST` and `NULLS LAST` for each column. |
@@ -153,7 +155,7 @@ that is already there. Left without a name, the index is called `{table}_{column
 ### A unique index
 
 `CREATE UNIQUE INDEX` makes the index the table's `UNIQUE` constraint, under its name. The columns must
-hold no value twice. A unique index on an expression, with `WHERE` or `INCLUDE`, is refused. `DROP INDEX` of a unique index drops its constraint too.
+hold no value twice. `DROP INDEX` of a unique index drops its constraint too.
 
 **When to use it:** a column must be unique, such as a ticket's number, and an ORM asks for an index.
 
@@ -174,6 +176,27 @@ hold no value twice. A unique index on an expression, with `WHERE` or `INCLUDE`,
 +-------------+
 | 1           |
 +-------------+
+```
+
+### Unique among some rows
+
+A unique index also takes an expression, a `WHERE`, or both. The rows that don't meet the `WHERE` may repeat a value.
+A row that breaks the index is refused with `23505`, and `INSERT … ON CONFLICT` can
+[name it](/pondra/sql/insert/#name-an-expression-or-a-condition).
+
+**When to use it:** one account for each address however it is typed, or one open ticket for each title.
+
+<Ways
+  sql={`-- One open ticket for each title, in capitals or not
+    CREATE UNIQUE INDEX one_open ON tickets (lower(title)) WHERE status = 'open';`}
+  after={`-- The index, as Postgres's tools read it
+    SELECT indexdef
+    FROM pg_indexes
+    WHERE indexname = 'one_open'`}
+/>
+
+```text
+@@INDEXDEF
 ```
 
 ### A method
@@ -703,8 +726,10 @@ what is built for each column, or why nothing is.
   gets no list, because it would be as big as the text. A load into a table with one takes about twice as long.
 - An index is listed in `pondra.objects` and `pg_indexes`, and `SHOW CREATE INDEX` writes it back. It follows a renamed
   table or column, and it goes when its table, or a column it names, is dropped.
-- A unique index is a `UNIQUE` constraint on columns. On an expression, with `WHERE` or `INCLUDE`, or with a method other
-  than `btree`, it is refused.
+- A unique index is a `UNIQUE` constraint. With `INCLUDE`, or with a method other than `btree`, it is refused.
+- What a unique index is over must answer the same each time, whoever asks. `now()`, `current_user` or a
+  `TIMESTAMPTZ` cut to a date on the session's clock is refused with `42P17`. Name the zone instead:
+  `((at AT TIME ZONE 'UTC')::date)`.
 - `USING hnsw`, `ivfflat` and `bm25` are refused by name, since vector and ranked text indexes come later. `CLUSTERED` and
   `NONCLUSTERED` indexes are refused as SQL Server's.
 
