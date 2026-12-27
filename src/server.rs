@@ -579,7 +579,7 @@ async fn lookup(State(app): State<App>, who: Option<axum::Extension<crate::auth:
 /// was sent may be answered from `Results`.
 async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams>, role: axum::Extension<crate::auth::Role>, who: axum::Extension<crate::auth::Principal>, headers: axum::http::HeaderMap, handed: Option<axum::Extension<std::sync::Arc<crate::answer::Handed>>>, body: Bytes) -> Response {
     let format = p.format.clone(); // (an answer handed to the door in pieces is sent in this format)
-    let trailers = takes_trailers(&headers); // (and ends with trailers that say how it ended, when the client takes them)
+    let ends = Ends::asked(&headers); // (and ends, if it fails late, as the client asks)
     let node = app.lake.node.clone(); // (an answer in pieces is in flight until its last piece is read: `pieces`)
     let lake = app.lake.clone(); // (the node's: whether the session holds anything here, `held_session`)
     // (the session answers its client until its reply's last byte is written, an answer in pieces read slowly included: its
@@ -592,7 +592,7 @@ async fn sql(State(app): State<App>, Query(p): Query<crate::statement::SqlParams
         Ok(r) => {
             // (its pieces are batches for the program this node is in, `query::HANDED_AS`)
             let batches = matches!(r, crate::answer::Settled::Pieces(_)) && format.as_deref() == Some("arrow") && handed.is_some_and(|h| h.pieces.is_some());
-            let mut r = respond(r, format.as_deref(), &node, trailers);
+            let mut r = respond(r, format.as_deref(), &node, if batches { Ends::Failed } else { ends });
             if batches {
                 r.headers_mut().insert("content-type", axum::http::HeaderValue::from_static(crate::answer::HANDED));
             }
@@ -663,14 +663,17 @@ async fn apply(State(app): State<App>, uri: axum::http::Uri, role: axum::Extensi
 
 /// An answer as the HTTP door sends it, in `format`'s content type: its bytes, or its pieces (`pieces`), or no body for
 /// `Sent` (its answer went to the door in pieces as its plan made them, `query::collect_or_send`, and the door has it).
-fn respond(r: crate::answer::Settled, format: Option<&str>, node: &crate::node_state::NodeState, trailers: bool) -> Response {
+fn respond(r: crate::answer::Settled, format: Option<&str>, node: &crate::node_state::NodeState, ends: Ends) -> Response {
     use crate::answer::Settled;
     let body = match r {
         Settled::Whole(bytes) => Body::from(bytes),
-        Settled::Pieces(h) if trailers => {
+        Settled::Pieces(h) if ends == Ends::Trailers => {
             return ([("content-type", crate::answer::content_type(format)), ("trailer", TRAILERS)], pieces_with_trailers(h, node)).into_response();
         }
-        Settled::Pieces(h) => pieces(h, node),
+        Settled::Pieces(h) if ends == Ends::Said => {
+            return ([("content-type", crate::answer::content_type(format)), (LATE, IN_BODY)], pieces(h, node, ends)).into_response(); // (its client looks for the last words only here)
+        }
+        Settled::Pieces(h) => pieces(h, node, ends),
         Settled::Said(v) => return Json(v).into_response(),
         Settled::Sent => return StatusCode::NO_CONTENT.into_response(),
     };
@@ -680,9 +683,33 @@ fn respond(r: crate::answer::Settled, format: Option<&str>, node: &crate::node_s
 /// The trailers an answer in pieces ends with, for a client that takes them (`pieces_with_trailers`).
 const TRAILERS: &str = "x-pondra-sqlstate, x-pondra-error, x-pondra-notices";
 
-/// Does the request take trailers (`TE: trailers`)? HTTP/1.1 sends them only then.
-fn takes_trailers(headers: &HeaderMap) -> bool {
-    headers.get_all("te").iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|t| t.trim().eq_ignore_ascii_case("trailers"))
+/// The header by which a client says that it looks for an answer's last words, and an answer that it may end with them.
+const LATE: &str = "x-pondra-late-error";
+const IN_BODY: &str = "in-body";
+
+/// How an answer in pieces ends that fails after its first rows were sent.
+#[derive(Clone, Copy, PartialEq)]
+enum Ends {
+    /// Its body fails, and the program this node is in reads why from the failure (its pieces are batches, `answer::HANDED`).
+    Failed,
+    /// Its body is cut, after its last words (`last_words`): what a client that asks for nothing can't take for a whole answer.
+    Cut,
+    /// Its body ends with its last words, for a client that looks for them (`x-pondra-late-error: in-body`, ours over HTTP): its connection
+    /// goes on, and no reader of a cut body loses them.
+    Said,
+    /// Its trailers say it (`TE: trailers`): HTTP/1.1 sends them only then.
+    Trailers,
+}
+
+impl Ends {
+    fn asked(headers: &HeaderMap) -> Ends {
+        let says = |name: &str, value: &str| headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|t| t.trim().eq_ignore_ascii_case(value));
+        match says("te", "trailers") {
+            true => Ends::Trailers,
+            false if says(LATE, IN_BODY) => Ends::Said,
+            false => Ends::Cut,
+        }
+    }
 }
 
 /// `pieces`, for a client that takes trailers (`TE: trailers`): the body ends whole either way, and its trailers say how
@@ -722,21 +749,45 @@ fn pieces_with_trailers(answer: crate::answer::Answer, node: &crate::node_state:
 }
 
 /// The body of an answer in pieces (`query::Pieces`): its bytes as they are written (`Answer::encoded`). One that stops
-/// before its `End`, or with an error, fails the body, so a client never takes a cut answer for a whole one; a client
-/// that goes mid-answer drops it, which stops the plan's search still running.
-fn pieces(answer: crate::answer::Answer, node: &crate::node_state::NodeState) -> Body {
+/// before its `End`, or with an error, says why in its last piece (`last_words`), then fails the body, so a client never takes a cut
+/// answer for a whole one, or ends it, for a client that looks for that piece (`Ends`). A client that goes mid-answer drops it, which stops
+/// the plan's search still running.
+fn pieces(answer: crate::answer::Answer, node: &crate::node_state::NodeState, ends: Ends) -> Body {
     // (counted until the body's last piece is read, not until its writer ends: the pieces still in the channel are what
     // a node stopping after the writer would cut short, so a node told to stop waits for them: `Drain::carried`)
     let busy = node.drain.carried();
-    let bytes = futures::stream::unfold(Some((answer.encoded(), busy)), |state| async move {
-        let (mut bytes, busy) = state?;
+    let bytes = futures::stream::unfold(Some((answer.encoded(), busy, None)), move |state| async move {
+        let (mut bytes, busy, failed) = state?;
+        if let Some(e) = failed {
+            if ends == Ends::Said {
+                return None;
+            }
+            tokio::task::yield_now().await; // (the connection sends what it has when a body lets it wait: the last words go before the cut)
+            return Some((Err(e), None));
+        }
         match bytes.next().await {
-            Some(Ok(piece)) => Some((Ok(piece), Some((bytes, busy)))),
-            Some(Err(e)) => Some((Err(std::io::Error::other(format!("{e:#}"))), None)),
+            Some(Ok(piece)) => Some((Ok(piece), Some((bytes, busy, None)))),
+            Some(Err(e)) => {
+                let (status, code, words) = crate::codes::answer(&e, false);
+                let failed = std::io::Error::other(format!("{status} {code}: {words}")); // (a host of the library reads it: `inprocess.py`'s `_failed`)
+                match ends {
+                    Ends::Failed => Some((Err(failed), None)),
+                    _ => Some((Ok(last_words(status, code, &words)), Some((bytes, busy, Some(failed))))),
+                }
+            }
             None => None, // (its End: the count goes with the state here)
         }
     });
     Body::from_stream(bytes)
+}
+
+/// The last piece of a body that fails after its first rows were sent, whatever its format: a line that says why, with the status
+/// and the code that a refusal before them has. No whole answer ends with such a line: JSON ends with its `]`, a CSV's value that holds
+/// a line's end with its quote, an Arrow stream with zeros. (Its words are cut at 8,000 characters: the clients look for the line
+/// in the last 64 KB.)
+fn last_words(status: u16, code: &str, words: &str) -> bytes::Bytes {
+    let words: String = words.chars().take(8000).collect();
+    format!("\nx-pondra-error: {}\n", j!({"status": status, "sqlstate": code, "error": words})).into()
 }
 
 /// `GET /sql/pages/{id}?from=10000&rows=10000`: more rows of an answer the console was sent
