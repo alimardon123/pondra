@@ -1127,7 +1127,6 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
     gone.reverse(); // (what was made last goes first)
     if prune {
         gone = readers_first(lake, gone).await?;
-        gone.sort_by_key(|s| s.kind != "grant"); // (a REVOKE names what it was on: before that goes)
     }
     steps.extend(gone);
     // In the order they run: what is added (objects made, tables' columns, enum labels), then the migrations

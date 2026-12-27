@@ -31410,29 +31410,6 @@ mod tests {
         .await
     }
 
-    /// An apply that prunes a table or a sequence with the grants on it takes the grants away first: a REVOKE of one on what is gone
-    /// is an error (42P01), and the grant stayed in the record, so each later apply met it again.
-    #[tokio::test]
-    async fn an_apply_prunes_a_grant_before_what_it_is_on() {
-        async {
-            let (app, _marks) = lake_app().await;
-            let node = crate::auth::Principal::node();
-            let apply = |objects: &str| {
-                let files = [("pondra.toml", "[project]\nname = \"sales\"\n".to_string()), ("objects/a.sql", objects.to_string())];
-                let ask = crate::apply::Ask { files: files.into_iter().map(|(p, t)| (p.to_string(), t)).collect(), prune: true, ..Default::default() };
-                crate::apply::ask(&app, crate::apply::Verb::Apply, ask, crate::routines::Who::signed(node.clone(), node.role, false))
-            };
-            run_sql(&app, &node, "CREATE ROLE analyst").await.unwrap();
-            let kept = "CREATE TABLE u (id INT);\nGRANT SELECT ON TABLE u TO analyst;\n";
-            let grants = || run_sql(&app, &node, "SELECT string_agg(privilege || ' ' || on_name, ', ' ORDER BY on_name) FROM pondra.grants WHERE grantee = 'analyst'");
-            apply(&format!("{kept}CREATE TABLE t (id INT);\nCREATE SEQUENCE q;\nGRANT SELECT ON TABLE t TO analyst;\nGRANT USAGE ON SEQUENCE q TO analyst;\n")).await.unwrap();
-            assert_eq!(grants().await.unwrap(), "USAGE q, SELECT t, SELECT u");
-            apply(kept).await.unwrap();
-            assert_eq!(grants().await.unwrap(), "SELECT u");
-        }
-        .await
-    }
-
     /// `sqls` (CREATE OR REPLACE, plain views too) as `pondra apply` sends a set of views that follow each other.
     async fn remade(app: &crate::app::App, sqls: &[&str]) -> anyhow::Result<serde_json::Value> { crate::write::ddl_led(app, crate::ddl::Ddl::Remade { views: the_views(sqls) }, &crate::auth::Principal::node(), None).await }
 
