@@ -5,6 +5,7 @@
 //! never left did, but for who made each change (`_changed_by`), which only the log says.
 use crate::codes::coded;
 use crate::past::At;
+use crate::rights::Scope;
 use crate::store::{seg_key, table_key, Lake, Segment, TableMeta};
 use crate::text::{ROW_ID, UPDATED, VERSION};
 use anyhow::Result;
@@ -115,8 +116,9 @@ pub(crate) struct Asked {
 }
 
 /// The changes `asked` for, commit by commit, a commit's old versions first, in the feed's columns (`change::feed_schema`):
-/// from the table's files up to where its log begins, and from its log after that. `ctx` runs what reads the files.
-pub(crate) async fn read(lake: &Lake, ctx: &SessionContext, asked: &Asked) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+/// from the table's files up to where its log begins, and from its log after that. `ctx` runs what reads the files, as `scope`,
+/// which may read every column of it (`change_feed::table`).
+pub(crate) async fn read(lake: &Lake, ctx: &SessionContext, asked: &Asked, scope: &Scope) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     let table = asked.table.as_str();
     let upto = asked.upto.unwrap_or_else(|| lake.visible());
     if let Since::Commit(n) = asked.since {
@@ -150,7 +152,7 @@ pub(crate) async fn read(lake: &Lake, ctx: &SessionContext, asked: &Asked) -> Re
         None => b,
     }));
     let Some(from) = plan.files else { return Ok(log.boxed()) };
-    let kept = from_files(lake, ctx, asked, &meta, from, plan.log.min(upto)).await?;
+    let kept = from_files(lake, ctx, asked, &meta, from, plan.log.min(upto), scope).await?;
     Ok(kept.chain(log).boxed())
 }
 
@@ -237,9 +239,9 @@ fn planned(table: &str, meta: &TableMeta, since: Since, after: u64, begins: u64)
 /// The changes `from` says that `meta`'s files hold (and its old versions', its log's rows still to tier beside them), of the
 /// commits up to `upto`, as `read` gives them. Each stored column goes by its place in the feed here (`c0`, `c1`, …), so no
 /// column of the table's can be taken for one of this read's own.
-async fn from_files(lake: &Lake, ctx: &SessionContext, asked: &Asked, meta: &Arc<TableMeta>, from: Kept, upto: u64) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+async fn from_files(lake: &Lake, ctx: &SessionContext, asked: &Asked, meta: &Arc<TableMeta>, from: Kept, upto: u64, scope: &Scope) -> Result<BoxStream<'static, Result<RecordBatch>>> {
     const OLD: &str = "_old_version";
-    let (table, scope) = (asked.table.as_str(), crate::rights::Scope::everything()); // (whoever asks may read every column of it: `change_feed::table`)
+    let table = asked.table.as_str();
     let with_sys = crate::sys::with_sys(meta);
     let stored: Vec<&str> = with_sys.live().map(|(stored, _, _)| stored).collect();
     let at = |i: usize| format!("c{i}");
@@ -263,10 +265,10 @@ async fn from_files(lake: &Lake, ctx: &SessionContext, asked: &Asked, meta: &Arc
         true => {
             let old = crate::query::stands(lake, table, meta).await?;
             let now = Some(lake.visible());
-            let mut made = shown(ctx.read_table(crate::query::aside_view(lake, table, meta, old.clone(), now, &scope).await?)?, VERSION, text("insert"), 1)?;
+            let mut made = shown(ctx.read_table(crate::query::aside_view(lake, table, meta, old.clone(), now, scope).await?)?, VERSION, text("insert"), 1)?;
             match old {
                 Some(old) => {
-                    let old = ctx.read_table(crate::query::aside_view(lake, &crate::sys::deleted(table), &old, None, now, &scope).await?)?;
+                    let old = ctx.read_table(crate::query::aside_view(lake, &crate::sys::deleted(table), &old, None, now, scope).await?)?;
                     made = made.union(shown(crate::past::made_at(old.clone(), &old)?, OLD, text("insert"), 1)?)?;
                     let (made, gone) = (within(made)?, within(shown(old, VERSION, text("delete"), 0)?)?);
                     // (a version made by the commit that ended another of the same row: an UPDATE's)
@@ -282,7 +284,7 @@ async fn from_files(lake: &Lake, ctx: &SessionContext, asked: &Asked, meta: &Arc
             }
         }
         false => {
-            let (tail, files) = crate::query::sources(lake, ctx, table, &with_sys, Some(lake.visible()), false, &scope).await?;
+            let (tail, files) = crate::query::sources(lake, ctx, table, &with_sys, Some(lake.visible()), false, scope).await?;
             let mut parts: Vec<DataFrame> = tail.into_iter().chain(files).collect();
             if !with_sys.versions.is_empty() {
                 parts.push(crate::query::files_once(lake, ctx, &with_sys.versions.iter().collect::<Vec<_>>(), &with_sys, &crate::tier::history_schema(&with_sys)?).await?);
@@ -306,7 +308,7 @@ async fn from_files(lake: &Lake, ctx: &SessionContext, asked: &Asked, meta: &Arc
         }
     };
     if let Kept::Whole(n) = from {
-        let then = crate::past::rows_then(lake, ctx, table, meta, None, &At::Version(n as i64), None, true, &scope).await?;
+        let then = crate::past::rows_then(lake, ctx, table, meta, None, &At::Version(n as i64), None, true, scope).await?;
         all = all.union(shown(then, VERSION, text(if meta.key.is_empty() { "insert" } else { "upsert" }), 1)?)?;
     }
     // (in the feed's columns: the table's by their places, then `_change_type`, and `_changed_by`, which the files don't say)

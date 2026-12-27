@@ -138,7 +138,7 @@ mod node {
             return Err(TableMeta::kept_elsewhere(t, f, "its changes aren't in Pondra's log, so changes() can't read them"));
         }
         crate::follow::refuse_grouped(lake, &local, &meta).await?; // (a GROUP BY view's partial rows: no changes of them to read)
-        let feed: Arc<dyn TableProvider> = Arc::new(Feed { lake: Arc::downgrade(&lake.arc()), table: local, upto, schema: shape(&meta)? });
+        let feed: Arc<dyn TableProvider> = Arc::new(Feed { lake: Arc::downgrade(&lake.arc()), table: local, upto, schema: shape(&meta)?, reader: Reader(scope.clone()) });
         let Some(since) = since else { return Ok(feed) };
         // (a filter over all of them that the feed's own read takes (`scan`), so the place is worked out as any value of the
         // statement is: with its parameters, at its moment, in its session's zone)
@@ -203,6 +203,15 @@ mod node {
         table: String,
         upto: Option<u64>,
         schema: SchemaRef,
+        reader: Reader,
+    }
+
+    /// Whose read it is.
+    #[derive(Clone)]
+    struct Reader(crate::rights::Scope);
+
+    impl std::fmt::Debug for Reader {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Reader") }
     }
 
     impl Feed {
@@ -273,7 +282,7 @@ mod node {
             };
             let asked = Asked { table: self.table.clone(), since, after, upto, filters, projection: projection.cloned() };
             let props = PlanProperties::new(datafusion::physical_expr::EquivalenceProperties::new(projected.clone()), Partitioning::UnknownPartitioning(1), EmissionType::Final, Boundedness::Bounded);
-            Ok(Arc::new(FeedExec { lake: self.lake.clone(), asked, projected, props: Arc::new(props) }))
+            Ok(Arc::new(FeedExec { lake: self.lake.clone(), asked, projected, props: Arc::new(props), reader: self.reader.clone() }))
         }
     }
 
@@ -283,6 +292,7 @@ mod node {
         asked: Asked,
         projected: SchemaRef,
         props: Arc<PlanProperties>,
+        reader: Reader,
     }
 
     impl datafusion::physical_plan::DisplayAs for FeedExec {
@@ -303,7 +313,7 @@ mod node {
                 let lake = Lake::of(&me.lake)?;
                 // (what the statement's memory goes through is this read's too)
                 let ctx = lake.session_on(task.session_config().target_partitions(), Some(&|_| task.runtime_env().memory_pool.clone()));
-                let rows = story::read(&lake, &ctx, &me.asked).await.map_err(|e| DataFusionError::External(e.into()))?;
+                let rows = story::read(&lake, &ctx, &me.asked, &me.reader.0).await.map_err(|e| DataFusionError::External(e.into()))?;
                 Ok::<_, DataFusionError>(rows.map(move |b| {
                     let b = b.map_err(|e| DataFusionError::External(e.into()))?;
                     // (its columns are the table's now: `shape`)
