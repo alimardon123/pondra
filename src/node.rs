@@ -8784,7 +8784,9 @@ mod tests {
             let run = move |s: Stmt| -> futures::future::BoxFuture<'static, anyhow::Result<serde_json::Value>> {
                 let (on, by) = (on.clone(), by.clone());
                 Box::pin(async move {
-                    if matches!(&s, Stmt::Ddl(ds) if matches!(&ds[..], [crate::ddl::Ddl::ReplaceTable { .. }])) {
+                    let replaces = match &s { Stmt::Ddl(ds) => ds.first(), _ => None };
+                    if let Some(crate::ddl::Ddl::ReplaceTable { rewrite: Some(r), .. }) = replaces {
+                        assert_eq!(r.was.starts_with("CREATE TABLE"), !r.cascade, "a leader that knows no CASCADE finds another definition: {}", r.was);
                         run_sql(&on, &by, "CREATE TABLE IF NOT EXISTS uses (a BIGINT REFERENCES u (a))").await?;
                     }
                     crate::write::on_node(&on, s, None, &by).await

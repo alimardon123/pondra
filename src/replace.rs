@@ -91,10 +91,15 @@ pub struct Rewrite {
     /// An ALTER COLUMN … TYPE's (`retyped`): `filled` too, so that rows shaped by the old type are sent back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retyped: bool,
-    /// A `DROP CONSTRAINT … CASCADE`'s (`Lost`): the FOREIGN KEYs that rest on what the new table hasn't go in the same commit.
+    /// A `DROP CONSTRAINT … CASCADE`'s (`Lost`): the FOREIGN KEYs that rest on what the new table hasn't go in the same commit. Its
+    /// `was` says so too (`CASCADES`): a leader from before, which doesn't read this and would leave them resting on nothing, finds
+    /// another definition than the table's and refuses it (40001).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cascade: bool,
 }
+
+/// What `Rewrite::was` begins with where it is a CASCADE's, as no definition does.
+const CASCADES: &str = "CASCADE of ";
 
 /// The constraint an ALTER that makes its table again takes off it (`add_key`), and whether the FOREIGN KEYs that rest on it go too.
 #[derive(Clone, Debug, PartialEq)]
@@ -181,7 +186,9 @@ where
     if !key.is_empty() {
         Box::pin(keyable(lake, name, &crate::write::sql_name(name), key, &crate::table_record::pkey(named, name), read_at)).await?;
     }
-    let rewrite = Rewrite { read_at, was: definition(name, &was), of: Some(was.itself(name)), anew: false, filled: None, retyped: false, cascade: gone.is_some_and(|g| g.cascade) };
+    let cascade = gone.is_some_and(|g| g.cascade);
+    let said = format!("{}{}", if cascade { CASCADES } else { "" }, definition(name, &was));
+    let rewrite = Rewrite { read_at, was: said, of: Some(was.itself(name)), anew: false, filled: None, retyped: false, cascade };
     let copied = Copied { at: read_at, without: None, in_order: false, worked: None };
     let mut out = rewritten(run, app, name, New::Rewrite(rewrite_spec(&m, key, named), rewrite), copied, job, armed, by).await?;
     if out["duplicate"] != true {
@@ -699,7 +706,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
     if let Some(r) = rewrite {
         // (after `still`: what was on its way into the table is in, and what comes now waits for this commit)
         let changed = match &old {
-            Some(m) => definition(name, m) != r.was || r.of.as_ref().is_some_and(|of| *of != m.itself(name)) || written_since(lake, name, m, r.read_at).await?,
+            Some(m) => definition(name, m) != r.was.strip_prefix(CASCADES).unwrap_or(&r.was) || r.of.as_ref().is_some_and(|of| *of != m.itself(name)) || written_since(lake, name, m, r.read_at).await?,
             None => true,
         };
         if let (Some(m), false) = (&old, r.anew) {
