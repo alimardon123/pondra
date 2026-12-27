@@ -27,7 +27,9 @@ of any of them outside clock.rs fails here (CLOCKS below names a file that may, 
 
 And every setting goes through `env.rs` (ADR-061 §8): a `PONDRA_*` name read with `std::env`
 anywhere else fails (by its text, or a constant that names it), so does a `"PONDRA_…"` name the table (`settings.rs`) doesn't list, and a name the table
-lists that nothing reads (env.rs's own rules, the memory line's, read outside the table).
+lists that nothing reads (env.rs's own rules, the memory line's, read outside the table). So does the rest of the environment
+(invariant 659): inside another program its threads may be changing it, so `std::env::var`, `var_os`, `vars` and a store builder's
+`from_env` fail outside env.rs too, but in OWN_PROCESS, which runs only where the process is Pondra's.
 
 And every walk of the SQL tree goes through `crate::walk` (`src/walk.rs`): sqlparser's `Visit` and `VisitMut` are
 generic over the visitor, so each walk is compiled again for every visitor type. Outside walk.rs, a `use` of either
@@ -104,6 +106,7 @@ PROCESS = {
     "library.rs:OPEN": "whether a library's node is open in the process: one at a time, since the machine and network its first start installs are the process's",
     "library.rs:R": "a library's runtime, kept for the next open: its threads are the process's, as the queries' runtime's are",
     "env.rs:GIVEN": "what the process was given (open's options, the command line's flags): fixed by its first open (ADR-061 §8)",
+    "env.rs:TAKEN": "the environment of the program a library's nodes are in, as its own thread last read it (invariant 659): the process's",
     "env.rs:HANDED": "what the Pondra process that started this one handed it (`settings::Line`), read once before anything: where its environment's would be",
     "ext.rs:BLOB": "a page's store of its tab's blob: URLs, the browser's fetch (`blob_with`): set once a module, as its allocator is",
     "ext.rs:UNWRAPPED": "data keys unwrapped by the process's master key or key service (PONDRA_SECRET_KEY, PONDRA_KMS_COMMAND: its environment's), by their wrapped form: the same for any lake here until step 7 gives a lake keys of its own",
@@ -220,6 +223,11 @@ PLAIN = {"std", "sync", "collections", "time", "path", "num", "borrow", "regex",
 NOT_READ = {
     "ci.rs": "GitHub secrets' names, which `pondra ci init` sets for a repository's workflows",
 }
+OWN_PROCESS = {
+    "service.rs": "`pondra service`: the command line's",
+    "jemalloc.rs": "the program's, before it starts anything",
+}
+ENVIRONMENT = re.compile(r"\bstd::env::vars?(?:_os)?\(|\b\w+Builder::from_env\(")
 READ = re.compile(r"""\benv::var(?:_os)?\(\s*"PONDRA_""")
 READ_BY = re.compile(r"\benv::var(?:_os)?\(\s*(?:[a-z_]+::)*([A-Z_][A-Z0-9_]*)\s*\)")  # (through a constant's name)
 CONST = re.compile(r'\bconst\s+([A-Z_][A-Z0-9_]*)\s*:\s*&(?:\'static\s+)?str\s*=\s*"(PONDRA_[A-Z0-9_]+)"')
@@ -389,6 +397,8 @@ def settings():
                 code = line.split("//", 1)[0]
                 if READ.search(code) or any(c in named for c in READ_BY.findall(code)):
                     bad.append(f"{shown(rel)}:{n}: a setting read past env.rs: read it with crate::env::value (or text, get, os, parse, secs, flag, is_set)")
+                elif ENVIRONMENT.search(code) and f not in OWN_PROCESS:
+                    bad.append(f"{shown(rel)}:{n}: the environment read past env.rs, which a host's threads may be changing: read it with crate::env::var, var_os, vars or home (a store's: own_keys.rs)")
                 for name in NAME.findall(line):
                     read.add(name)
                     if name not in names and f not in NOT_READ:

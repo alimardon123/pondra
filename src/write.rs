@@ -2680,6 +2680,10 @@ pub struct Files {
     /// When its write began, by its bucket's clock (`Lake::bucket_ms`): `adopt::FileCommit::began`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) began: Option<i64>,
+    /// The COPY INTO files they were made of together (`load_together`): each one's job, the first `job` itself, and its rows. Empty:
+    /// one write's, `job`'s. A leader from before never sees them (`Request::http`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    loads: Vec<(String, u64)>,
 }
 
 /// The rows a bulk write wrote into the table's folder (`write_rows_as`): their columns, stored names and types; their files;
@@ -2693,6 +2697,9 @@ pub struct Written {
     pub checked: Checked,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub of: Option<Itself>,
+    /// `Files::loads`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loads: Vec<(String, u64)>,
 }
 
 /// What a bulk write's checks did (`shaped_stream`): the checks its rows went through (every one the table had as they were
@@ -2976,7 +2983,7 @@ impl Files {
 
     /// What a write of `table` begun at `began` (`Lake::bucket_ms`) wrote, for the leader to record under `job` (`record`).
     pub(crate) fn of(table: &str, job: &str, began: i64, w: Written) -> Self {
-        Files { table: table.into(), job: job.into(), columns: w.columns, files: w.files, placed: crate::log::placed_for(table), checked: w.checked, by: None, of: w.of, began: Some(began) }
+        Files { table: table.into(), job: job.into(), columns: w.columns, files: w.files, placed: crate::log::placed_for(table), checked: w.checked, by: None, of: w.of, began: Some(began), loads: w.loads }
     }
 
     /// Refused (40001) when they were written for another table than `now`, the one with the name by now: one renamed, swapped,
@@ -3093,6 +3100,9 @@ struct Load<'a> {
     zone: Option<String>,
     /// Whom the DEFAULTs' `nextval`s move for: the session's (`session_for`).
     scope: crate::rights::Scope,
+    /// The jobs of the COPY INTO files it is made of (`of_files`), a stream each, whose rows are counted apart and written together.
+    /// Empty: one write's streams, each writing files of its own.
+    jobs: Vec<String>,
 }
 
 impl<'a> Load<'a> {
@@ -3105,6 +3115,15 @@ impl<'a> Load<'a> {
             None => lake.cat.meta(&table_key(table)).await?, // (as parsed once a version: `rules` is the memo)
         };
         Load::of(lake, ctx, table, meta, df).await
+    }
+
+    /// `query`, which reads `files` (each one's URL, and its load's job) and nothing else, in `ctx`, told so (`file_parts::apart`): a
+    /// stream for each of them, in their order.
+    async fn of_files(lake: &'a Lake, ctx: &SessionContext, table: &'a str, query: &str, files: &[(String, String)]) -> Result<Load<'a>> {
+        in_order(ctx);
+        let df = crate::engine::sql_from(ctx, &crate::sys::planned(query)?, None, &[]).await?;
+        let meta = lake.cat.meta(&table_key(table)).await?;
+        Box::pin(Load::started(lake, ctx, table, meta, df, files)).await
     }
 
     /// Its rows written, for the leader to record with `job`, which `began` then. `stamp` is taken now, no sooner.
@@ -3125,11 +3144,11 @@ impl<'a> Load<'a> {
     where
         'a: 'c,
     {
-        Box::pin(Load::started(lake, ctx, table, meta, df))
+        Box::pin(Load::started(lake, ctx, table, meta, df, &[]))
     }
 
     /// `of`'s body, as its box polls it.
-    async fn started(lake: &'a Lake, ctx: &SessionContext, table: &'a str, meta: Option<Arc<TableMeta>>, df: datafusion::prelude::DataFrame) -> Result<Load<'a>> {
+    async fn started(lake: &'a Lake, ctx: &SessionContext, table: &'a str, meta: Option<Arc<TableMeta>>, df: datafusion::prelude::DataFrame, files: &[(String, String)]) -> Result<Load<'a>> {
         use datafusion::arrow::datatypes::DataType;
         use datafusion::prelude::{cast as cast_to, Expr};
         let given = df.schema().columns(); // (the table's first columns, by position: the others are left out)
@@ -3156,8 +3175,12 @@ impl<'a> Load<'a> {
                 (target.iter().map(|(n, t)| (n.clone(), t.to_string())).collect(), df.select(picks)?, None)
             }
         };
-        let streams = crate::query::plan_parts(df).await?;
-        Ok(Load { lake, table, meta, columns, rules, streams, at, zone: zone_of(ctx), scope: crate::rights::Scope::of_session(ctx.state_ref().read().config()) })
+        let streams = match files {
+            [] => crate::query::plan_parts(df).await?,
+            files => crate::file_parts::streams(df, files.iter().map(|(url, _)| url.as_str())).await?.context("its files aren't a part each")?,
+        };
+        let jobs = files.iter().map(|(_, job)| job.clone()).collect();
+        Ok(Load { lake, table, meta, columns, rules, streams, at, zone: zone_of(ctx), scope: crate::rights::Scope::of_session(ctx.state_ref().read().config()), jobs })
     }
 
     /// Its rows shaped and written as Parquet into the table's folder: the columns, and the files. (Boxed, as `of` is.)
@@ -3165,7 +3188,7 @@ impl<'a> Load<'a> {
 
     /// `write`'s body, as its box polls it.
     async fn written(self, stamp: Option<crate::log::Reserved>) -> Result<Written> {
-        let Load { lake, table, meta, columns, rules, streams, at, zone, scope } = self;
+        let Load { lake, table, meta, columns, rules, streams, at, zone, scope, jobs } = self;
         let (partition, spec, key) = meta.as_ref().map(|m| (m.partition.clone(), m.spec, crate::tier::file_keys(m).to_vec())).unwrap_or_default(); // (a keyed table's, or a clustered one's: a view's filling written by every node, `views::spread`)
         let next = Arc::new(std::sync::atomic::AtomicU64::new(0)); // (the streams share one block of ids)
         let sink = Arc::new(Sink::default()); // (this try's: a second makes its own)
@@ -3176,8 +3199,13 @@ impl<'a> Load<'a> {
             Some(reserved) => crate::sys::stamp_stream(rows, next.clone(), reserved),
             None => Ok(rows),
         });
+        let mut streams = streams.collect::<Result<Vec<_>>>()?;
+        let mut each = vec![];
+        if !jobs.is_empty() {
+            (streams, each) = crate::file_parts::in_turn(streams); // (one stream, so many small files' rows are one file)
+        }
         // (files of up to 4M rows, as a merge writes them: `maintain` leaves them alone)
-        let mut files = crate::tier::write_streams_as(lake, table, meta.as_deref(), streams.collect::<Result<Vec<_>>>()?, 4_000_000, &key, partition.as_deref()).await?; // (the entry given)
+        let mut files = crate::tier::write_streams_as(lake, table, meta.as_deref(), streams, 4_000_000, &key, partition.as_deref()).await?; // (the entry given)
         files.iter_mut().for_each(|f| f.spec = spec); // (split by the spec read with the table: `TableMeta::spec_of`)
         let against = meta.as_ref().map(|m| Checked::against(m)).unwrap_or_default(); // (the entry `rules` are of)
         let mut checked = sink.checked(against)?;
@@ -3191,7 +3219,8 @@ impl<'a> Load<'a> {
                 }
             }
         }
-        Ok(Written { columns, files, checked, of: meta.map(|m| m.itself(table)) })
+        let loads = jobs.into_iter().zip(each.iter().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))).collect();
+        Ok(Written { columns, files, checked, of: meta.map(|m| m.itself(table)), loads })
     }
 }
 
@@ -3298,8 +3327,10 @@ async fn record_as(lake: &Lake, f: Files, seq: &Sequencer, made: Option<Box<Tabl
     let rows: u64 = f.files.iter().map(|f| f.rows).sum();
     let also = f.findings(&meta)?;
     let parents = Some(f.checked.found.as_ref().map(|found| found.parents.clone()).unwrap_or_default()); // (as of which commits its rows' parents were read: `FileCommit::parents`)
-    let commit = crate::adopt::FileCommit { table: f.table.clone(), job: f.job.clone(), added: f.files, new: Some(new), also, by: f.by, began: f.began, parents, ..Default::default() };
+    let each: Vec<u64> = f.loads.iter().map(|(_, rows)| *rows).collect();
+    let commit = crate::adopt::FileCommit { table: f.table.clone(), job: f.job.clone(), added: f.files, new: Some(new), also, by: f.by, began: f.began, parents, loads: f.loads, ..Default::default() };
     Ok(match crate::adopt::file(lake, seq, &[commit]).await? {
+        Some(_) if !each.is_empty() => j!({"rows": rows, "each": each}),
         Some(_) => j!({"rows": rows}),
         None => j!({"duplicate": true}),
     })
@@ -4214,11 +4245,12 @@ async fn truncate_each(app: &crate::app::App, tables: Vec<String>, how: Emptied,
 async fn those_there(app: &crate::app::App, tables: Vec<String>) -> Result<Vec<String>> {
     let mut out = vec![];
     for t in tables {
-        let gone = Stmt::Delete(t.clone(), None);
-        let (other, name) = crate::ddl::resolve(&app.lake, &t).await?;
-        let lake = other.as_deref().unwrap_or(&app.lake);
-        // (a view is there too: its DELETE says that it is no table)
-        let there = crate::temp::own(&gone) || entry_as_read(&app.lake, other.as_deref(), &name).await?.is_some() || lake.cat.get_raw(&crate::ddl::query_key(&name)).await?.is_some();
+        let there = schema_there(&app.lake, &t).await? && {
+            let (other, name) = crate::ddl::resolve(&app.lake, &t).await?;
+            let lake = other.as_deref().unwrap_or(&app.lake);
+            // (a view is there too: its DELETE says that it is no table)
+            crate::temp::own(&Stmt::Delete(t.clone(), None)) || entry_as_read(&app.lake, other.as_deref(), &name).await?.is_some() || lake.cat.get_raw(&crate::ddl::query_key(&name)).await?.is_some()
+        };
         match there {
             true => out.push(t),
             false => crate::routines::heard(crate::answer::Notice::notice(format!("table \"{t}\" does not exist, skipping"))),
@@ -4427,7 +4459,60 @@ async fn analyzed_view(lake: &Lake, sql: String, scope: &crate::rights::Scope) -
     Ok(state.analyzer().execute_and_check(plan, state.config_options(), |_, _| {})?)
 }
 
+/// What `d` names that needn't be there: a `DROP … IF EXISTS`'s, or an ALTER's of an index or a sequence. (A table's or a view's is passed
+/// over before it is read: `routines::skipped`.)
+fn may_be_gone(d: &crate::ddl::Ddl) -> &[String] {
+    use crate::{ddl::Ddl, index::Change as Index, seq::Change as Seq, types::Change as Type};
+    match d {
+        Ddl::DropTable { name, if_exists: true, .. }
+        | Ddl::DropView { name, if_exists: true }
+        | Ddl::Index(Index::Rename { name, if_exists: true, .. })
+        | Ddl::Sequence(Seq::Alter { name, if_exists: true, .. } | Seq::Own { name, if_exists: true, .. }) => std::slice::from_ref(name),
+        Ddl::Index(Index::Drop { names, if_exists: true }) | Ddl::Sequence(Seq::Drop { names, if_exists: true }) | Ddl::Type(Type::Drop { names, if_exists: true }) => names,
+        _ => &[],
+    }
+}
+
+/// `stmt` without the names of `may_be_gone` in a schema that isn't there: nothing of them is, as in Postgres, and its notice says so.
+/// None: it has no other. A node that follows its leader looks again once it has what the leader committed.
+async fn in_schemas_there(app: &crate::app::App, mut stmt: Stmt) -> Result<Option<Stmt>> {
+    use crate::{ddl::Ddl, index::Change as Index, seq::Change as Seq, types::Change as Type};
+    let Stmt::Ddl(ds) = &mut stmt else { return Ok(Some(stmt)) };
+    let mut gone = std::collections::BTreeSet::new();
+    // (a staged table of a schema dropped meanwhile, or that no COMMIT made, is still there, and goes: `sys::staged_for`)
+    for n in ds.iter().flat_map(may_be_gone).filter(|n| n.contains('.') && crate::sys::staged_for(n).is_none()) {
+        if !schema_there(&app.lake, n).await? && {
+            seen_here(app).await;
+            !schema_there(&app.lake, n).await?
+        } {
+            gone.insert(n.clone());
+        }
+    }
+    if gone.is_empty() {
+        return Ok(Some(stmt));
+    }
+    for n in &gone {
+        crate::routines::heard(crate::answer::Notice::notice(format!("schema \"{}\" does not exist, skipping", n.rsplit('.').nth(1).unwrap_or(n))));
+    }
+    ds.retain(|d| may_be_gone(d).is_empty() || may_be_gone(d).iter().any(|n| !gone.contains(n)));
+    for d in ds.iter_mut() {
+        if let Ddl::Index(Index::Drop { names, .. }) | Ddl::Sequence(Seq::Drop { names, .. }) | Ddl::Type(Type::Drop { names, .. }) = d {
+            names.retain(|n| !gone.contains(n));
+        }
+    }
+    Ok((!ds.is_empty()).then_some(stmt))
+}
+
+/// Is the schema, or the attached lake, of `name` there?
+async fn schema_there(lake: &Lake, name: &str) -> Result<bool> {
+    match crate::ddl::resolve(lake, name).await {
+        Err(e) if crate::codes::of(&e) == "3F000" => Ok(false),
+        found => found.map(|_| true),
+    }
+}
+
 async fn listed_in_order(app: &crate::app::App, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    let Some(stmt) = in_schemas_there(app, stmt).await? else { return Ok(j!({"exists": false})) };
     identity(&app.lake, &stmt).await?; // (every SQL write's identity, before the DDL and transaction splits: autocommit and transactions both meet it)
     let stmt = constants_told(&app.lake, stmt, by).await?;
     let stmt = entry_alone(app, stmt, job.as_deref()).await?; // (an ALTER of a type the entry carries alone is a DDL, kept by a transaction as one)
@@ -4833,13 +4918,66 @@ async fn run_here(app: &crate::app::App, stmt: Stmt, job: Option<String>, files:
     writer.insert(raw, format!("sql:{job}")).await
 }
 
+/// COPY INTO's next files, each small and all of them read alike, as one INSERT of `query`, which reads them all (ADR-159): one plan with
+/// a part for each (`file_parts`), one stream of rows written, and one commit with each file's mark and record in it (`Files::loads`).
+/// `files`: each one's URL, and its load's job. `table` is as the statement names it, `name` as this lake does. How many rows came of
+/// each file. An error is all of theirs, and nothing is recorded: a value refused, a file loaded meanwhile, a plan without a part a file. Its
+/// caller loads them one by one then, which says which of them it was. (Boxed where it is made: it is every COPY INTO's otherwise.)
+pub(crate) fn load_together<'a>(app: &'a crate::app::App, table: &'a str, name: &'a str, names: Vec<String>, query: String, files: &'a [(String, String)], by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Vec<u64>>> {
+    Box::pin(async move {
+        let lake = &app.lake;
+        let whole = whole_rows(lake, table, &names, &query, &by.scope).await?;
+        let stmt = Stmt::InsertInto(table.to_string(), names, query);
+        identity(lake, &stmt).await?;
+        let stored = lake.cat.meta(&table_key(name)).await?.ok_or_else(|| no_table(table))?;
+        ensure!(crate::copy::plain(&stored, name), "{table} was altered meanwhile");
+        let rules = stored.rules()?;
+        crate::writer::Writer::with(app, by.clone(), name, stored, rules, crate::rules::How::Insert, crate::writer::Ask::Sql(crate::rights::asks(&stmt).1))?; // (the statement's rights, asked as its writer opens)
+        let ctx = crate::pg_catalog::session_for_write(lake, &whole, None, &by.scope).await?;
+        let ctx = if crate::ext::owner() { crate::engine::with_files(ctx) } else { ctx };
+        crate::file_parts::apart(&ctx, crate::file_parts::Apart(files.len()));
+        let to = app.to();
+        let (stamp, stamped) = (Stamp::of(lake, name, Some(&to)), lake.bucket_ms());
+        let job = files.first().context("no files")?.1.as_str();
+        let mut f = crate::query::frugally(&lake.node, &ctx, |ctx| {
+            let (stamp, whole) = (&stamp, &whole);
+            async move { Load::of_files(lake, &ctx, name, whole, files).await?.filed(job, stamped, Some(stamp)).await }
+        }).await?;
+        f.by = Some(by.author());
+        let recorded = app.record_files(f).await?;
+        let each: Vec<u64> = recorded["each"].as_array().context("one of them is loaded already")?.iter().filter_map(Value::as_u64).collect();
+        for w in crate::column_lineage::writes_of(&stmt).into_iter().filter_map(|w| crate::txn::fed_at_commit(w, &by.scope)) {
+            Box::pin(crate::column_lineage::note(app, w, &by.scope)).await;
+        }
+        Ok(each)
+    })
+}
+
 /// A change its table's leader carries out (`change::run`), under the lock of the lake the table is in: `sql` is `stmt` as SQL
 /// again (`changes`, `Stmt::change_sql`). Here when this node leads that lake; else sent, with the rows it reads that the leader
 /// can't. (Boxed where it is made: one copy of its body and its drop glue in the program, step 16.)
 fn by_leader<'a>(app: &'a crate::app::App, stmt: Stmt, sql: String, job: String, files: bool, by: &'a crate::auth::Principal) -> futures::future::BoxFuture<'a, Result<Value>> { Box::pin(by_leader_body(app, stmt, sql, job, files, by)) }
 
-/// `by_leader`'s body, as its box polls it.
+/// `by_leader`'s body, as its box polls it. Where a transaction holds the lock of a row it changes, it runs as a transaction of its own,
+/// which waits for that row and works it out again as it is then (ADR-173); one of more rows than are locked waits for none.
 async fn by_leader_body(app: &crate::app::App, stmt: Stmt, sql: String, job: String, files: bool, by: &crate::auth::Principal) -> Result<Value> {
+    use crate::change::WAITS;
+    let waits = !crate::txn::open() && crate::txn::leader_needed(app).is_ok();
+    match WAITS.scope(waits, at_its_leader(app, stmt, &sql, &job, files, by)).await {
+        Err(e) if waits && crate::codes::of(&e) == "55P03" => {
+            let again = || parse(&sql).context("not a write");
+            match Box::pin(crate::txn::narrow(crate::txn::placed(app, &again()?, Some(job.clone()), files, by))).await {
+                // (or one that a transaction can't hold: its rows pass what one keeps in memory. Nothing of it was written)
+                Err(e) if e.is::<crate::locks::Wide>() || matches!(crate::codes::of(&e), "0A000" | "53200") => at_its_leader(app, again()?, &sql, &job, files, by).await,
+                out => out,
+            }
+        }
+        out => out,
+    }
+}
+
+/// The change as its leader carries it out: here, or sent to it.
+async fn at_its_leader(app: &crate::app::App, stmt: Stmt, sql: &str, job: &str, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let lake = &app.lake;
     let (other, local) = crate::ddl::resolve(lake, &stmt.table()).await?;
     if let (None, Some(seq)) = (&other, &app.seq) {
@@ -4847,23 +4985,24 @@ async fn by_leader_body(app: &crate::app::App, stmt: Stmt, sql: String, job: Str
         // (a MERGE's own parse, an upsert's among them, handed on: its SQL is its print, which the change would parse back to
         // it, printing it twice more. An UPDATE's or DELETE's SQL is written anew, `change_sql`: parsed there, as before)
         let parsed = matches!(stmt, Stmt::Merge(_)).then_some(stmt);
-        return crate::change::FILES.scope(files, crate::change::run(lake, seq, &sql, parsed, &job, &by.scope, Some(&by.author()))).await;
+        return crate::change::FILES.scope(files, crate::change::run(lake, seq, sql, parsed, job, &by.scope, Some(&by.author()))).await;
     }
     if let Some(o) = &other {
         unfiltered_there(&stmt, &crate::auth::catalog_name(&stmt.table()), true, true, &by.scope)?; // (its leader reads the rows it changes as the node does)
         crate::users::across_write(&app.lake, o, &attached_as(&stmt), &local, &stmt, &by.scope).await?; // (that lake's own sign-in)
     }
     let target = other.clone().unwrap_or_else(|| lake.arc());
-    let (sql, sent) = crate::change::for_leader(lake, &target, &stmt.table(), &local, &sql, files, &by.scope).await?;
+    let (sql, sent) = crate::change::for_leader(lake, &target, &stmt.table(), &local, sql, files, &by.scope).await?;
     let Some(o) = other else {
         crate::users::node_key_in_hand(lake).await; // (the nodes' key, before a user's change goes to the leader)
-        let req = Box::pin(change_for(lake, sql, &job, sent, Some(by.author()))).await?;
+        let req = Box::pin(change_for(lake, sql, job, sent, Some(by.author()))).await?;
         let mut out = post_as(&lake.node, &app.members.leader().addr, &req, by.as_user()).await?;
         crate::seq::told(&mut out, None);
         return Ok(out);
     };
-    let req = Box::pin(change_for(&o, sql, &job, sent, Some(by.author()))).await?; // (its author named once that database is at AUTHORS)
-    let mut out = deliver(&o.url, Some(req), &job, false, &lake.node).await.map_err(|e| crate::codes::there(e, &attached_as(&stmt)))?;
+    // (another database's locks are its own nodes' to wait for)
+    let req = Box::pin(crate::change::WAITS.scope(false, change_for(&o, sql, job, sent, Some(by.author())))).await?; // (its author named once that database is at AUTHORS)
+    let mut out = deliver(&o.url, Some(req), job, false, &lake.node).await.map_err(|e| crate::codes::there(e, &attached_as(&stmt)))?;
     crate::seq::told(&mut out, Some(&attached_as(&stmt)));
     seen_there(&o, Some(producer_key(&format!("sql:{job}")))).await;
     Ok(out)
@@ -5141,9 +5280,9 @@ async fn changes_in(lake: &Lake, here: bool, table: &str, stmt: &Stmt, scope: &c
             return Ok(None);
         }
     }
-    // (a table with an enforced UNIQUE: every write is checked on the leader, `constraints.rs`; a
-    // keyed table's plain INSERT too, since its key must be new)
-    let checked = meta.as_ref().is_some_and(|m| m.enforced());
+    // (a table with an enforced UNIQUE: what may give it a value is checked on the leader, `constraints.rs`; an UPDATE that sets
+    // other columns and a DELETE leave nothing to look for: ADR-187)
+    let checked = meta.as_ref().is_some_and(|m| crate::txn::gives_unique(&m.logical_ref(), stmt));
     let append = meta.as_ref().is_some_and(|m| m.key.is_empty());
     Ok(match stmt {
         // (a plain INSERT into a keyed table is no change here: `on_node_listed` sends it to `txn::autocommit`, under its locks)
@@ -5207,7 +5346,9 @@ impl Request {
     /// Where it goes over HTTP, and its body; its name and body in the bucket inbox.
     pub fn http(&self) -> Result<(String, Vec<u8>)> {
         Ok(match self {
-            Request::Files(f) => ("/cluster/files".into(), serde_json::to_vec(f)?),
+            // (made of several COPY INTO files: a route of its own, which a leader from before doesn't have. It would record their rows
+            // and leave each file's mark and record out, and the next COPY INTO would load them again)
+            Request::Files(f) => (if f.loads.is_empty() { "/cluster/files" } else { "/cluster/files/together" }.into(), serde_json::to_vec(f)?),
             Request::Flush(b) => ("/cluster/commit".into(), b.to_vec()),
             Request::Table(name, spec) => (format!("/tables/{name}"), spec.clone().into_bytes()),
             Request::Ddl(d, None, None) => ("/cluster/ddl".into(), serde_json::to_vec(d)?),
@@ -5227,6 +5368,7 @@ impl Request {
     pub fn inbox(&self) -> Result<(String, Vec<u8>)> {
         Ok(match self {
             Request::Table(name, spec) => ("table".into(), serde_json::to_vec(&(name, spec))?),
+            Request::Files(f) if !f.loads.is_empty() => bail!("COPY INTO needs the lake's leader"), // (`not_by_inbox`)
             Request::Files(_) => ("files".into(), self.http()?.1),
             Request::Flush(_) => ("flush".into(), self.http()?.1),
             Request::Ddl(_, None, None) => ("ddl".into(), self.http()?.1),
@@ -6004,7 +6146,8 @@ pub(crate) async fn to_leader<T>(lake: &Lake, told: Option<T>) -> Option<T> {
 /// no author, since a leader from before that finds it in the inbox first refuses such a body whole.
 pub(crate) async fn change_for(target: &Lake, sql: String, job: &str, sent: crate::change::Sent, by: Option<crate::log::By>) -> Result<Request> {
     let settings = crate::set::sent(target).await?;
-    let told = Some(crate::change::Asked { by, placed: crate::log::placed(), ..Default::default() });
+    let waits = crate::change::WAITS.try_with(|w| *w).unwrap_or(false);
+    let told = Some(crate::change::Asked { by, placed: crate::log::placed(), waits, ..Default::default() });
     let mut asked = to_leader(target, told).await.unwrap_or_default();
     if tells(target, &sql, &settings).await? {
         if !settings.is_empty() && !crate::format::at_zones(&target.cat).await {
@@ -6463,7 +6606,7 @@ mod tests {
         // (its session's settings go with the author, or alone: `change_for` says them to a leader that reads them)
         let zone = crate::temp::Settings::from([(crate::set::ZONE.to_string(), "Asia/Karachi".to_string())]);
         for by in [None, Some(by.clone())] {
-            let zoned = asks(Some(crate::change::Asked { by, settings: zone.clone(), placed: None }));
+            let zoned = asks(Some(crate::change::Asked { by, settings: zone.clone(), ..Default::default() }));
             let four: serde_json::Value = serde_json::from_slice(&zoned.http()?.1)?;
             assert_eq!((four.as_array().map(Vec::len), four[3]["settings"][crate::set::ZONE].as_str()), (Some(4), Some("Asia/Karachi")));
             let (Request::Change(sent), (kind, body)) = (&zoned, zoned.inbox()?) else { panic!("a change") };

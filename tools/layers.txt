@@ -217,6 +217,7 @@ texts engine
 sets_once engine
 nans engine
 few engine
+file_parts engine
 fresh engine
 friendly engine
 front engine
@@ -248,7 +249,6 @@ date_diff engine
 pg_numbers engine
 row_values engine
 shown engine
-one_report engine
 index engine
 intervals engine
 time_text engine
@@ -306,8 +306,10 @@ true_orders engine
 cut_first engine
 merge_joins engine
 whole_groups engine
+dropped_clauses engine
 whole_windows engine
 whole_rows engine
+whole_table engine
 numbers_in_turn engine
 numbers_in_order engine
 slices engine

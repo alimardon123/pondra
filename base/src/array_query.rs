@@ -3,8 +3,8 @@
 //! `coalesce((…), make_array())` around one of two queries:
 //!
 //! - **Plain**: one SELECT with no GROUP BY, HAVING, QUALIFY, WINDOW, LIMIT, OFFSET, FETCH or `DISTINCT ON`, and no
-//!   aggregate, window call or call that makes rows (`unnest`) in its item or its ORDER BY. The item becomes the aggregate in
-//!   place, so a WHERE on the outer row still plans (a derived table of such a query can't: `grouping.rs` has the same form).
+//!   aggregate, window call or call that makes rows (`unnest`) in its item or its ORDER BY, and whose item's alias nothing reads
+//!   but a key that is it. The item becomes the aggregate in place, so a WHERE on the outer row still plans (a derived table of such a query can't: `grouping.rs` has the same form).
 //! - **Anything else**: a derived table, `SELECT array_agg(__v …) FROM (…) AS __q (__v, __k1, …)`. Its columns are named
 //!   there, not by an alias inside, so the item keeps its expression and its alias, and each ORDER BY key that isn't the
 //!   item is one more column of the query (`__k1`, …). The query keeps its own ORDER BY and LIMIT, so LIMIT takes the same rows.
@@ -162,6 +162,15 @@ fn needs_derived(e: &Expr, apart: &dyn Fn(&str) -> bool) -> bool {
     found
 }
 
+/// Whether `e` reads the bare name `alias`, which a query's own columns may have too: then its alias must stay (`derived`).
+fn reads(e: &Expr, alias: &ast::Ident) -> bool {
+    crate::walk::visit_expressions(e, |x| match x {
+        Expr::Identifier(i) if crate::text::ident(i) == crate::text::ident(alias) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
 fn order_keys(q: &ast::Query) -> anyhow::Result<Vec<OrderByExpr>> {
     match q.order_by.as_ref().map(|o| &o.kind) {
         None => Ok(vec![]),
@@ -200,7 +209,8 @@ fn plain(q: &ast::Query, select: &Select, apart: &dyn Fn(&str) -> bool) -> anyho
         && q.limit_clause.is_none()
         && q.fetch.is_none();
     let Some(col) = select.projection.first().and_then(column) else { return Ok(None) };
-    if !shape || needs_derived(col.expr, apart) {
+    let read = |e: &Expr| col.alias.is_some_and(|alias| reads(e, alias));
+    if !shape || needs_derived(col.expr, apart) || select.selection.as_ref().is_some_and(read) {
         return Ok(None);
     }
     // (DISTINCT's aggregate takes its ORDER BY over the item alone, so every key must be the item)
@@ -211,6 +221,9 @@ fn plain(q: &ast::Query, select: &Select, apart: &dyn Fn(&str) -> bool) -> anyho
             return Ok(None);
         }
         let item = stands(&key.expr, &col)?;
+        if !item && read(&key.expr) {
+            return Ok(None);
+        }
         if distinct && !item {
             return Err(coded("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list"));
         }
@@ -320,6 +333,15 @@ mod tests {
     fn plain_queries_aggregate_their_item_in_place() {
         table(&[
             ("SELECT ARRAY(SELECT x FROM t) FROM u", "SELECT coalesce((SELECT \"array_agg\"(x) FROM t), make_array()) FROM u"),
+            // (an alias that a WHERE or more than a bare key reads stays, with the query it is in)
+            (
+                "SELECT ARRAY(SELECT x * 10 AS big FROM t WHERE big > 20 ORDER BY big)",
+                "SELECT coalesce((SELECT \"array_agg\"(__v ORDER BY __v) FROM (SELECT x * 10 AS big FROM t WHERE big > 20 ORDER BY big) AS __q (__v)), make_array())",
+            ),
+            (
+                "SELECT ARRAY(SELECT x AS q FROM t ORDER BY q + 1)",
+                "SELECT coalesce((SELECT \"array_agg\"(__v ORDER BY __k1) FROM (SELECT x AS q, q + 1 AS __k1 FROM t ORDER BY q + 1) AS __q (__v, __k1)), make_array())",
+            ),
             (
                 "SELECT ARRAY(SELECT x FROM t ORDER BY k DESC NULLS LAST, j) FROM u",
                 "SELECT coalesce((SELECT \"array_agg\"(x ORDER BY k DESC NULLS LAST, j) FROM t), make_array()) FROM u",
