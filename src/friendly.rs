@@ -3878,7 +3878,7 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                 },
             };
             // (a NULL pattern is a NULL answer, as a NULL text is)
-            let (pattern, flags) = crate::dialect_fns::duck_pattern(a[1], flags)?;
+            let (pattern, flags) = crate::dialect_fns::duck_pattern(a[1], flags.copied())?;
             let (pattern, given) = match pattern {
                 Ok(p) => (quote(&format!("({p})")), format!("({}) IS NOT NULL", t[0])), // (the whole match is the first group: the pattern's own come after)
                 Err(p) => (format!("('(' || {p} || ')')"), format!("({}) IS NOT NULL AND ({}) IS NOT NULL", t[0], t[1])), // (`||`, as concat would read a NULL as '')
