@@ -1799,7 +1799,7 @@ pub(crate) fn latest(e: &Every, after: u64, now: u64) -> Option<u64> {
 /// Does `sql` read one of these tables? (A list, `pondra.kinds` or `pondra.settings`, is `crate::lists::mentioned`'s.)
 pub fn mentioned(sql: &str) -> bool {
     let s = sql.to_lowercase();
-    ["pondra.runs", "pondra.routines", "pondra.tasks", "pondra.tables", "pondra.users", "pondra.grants", "pondra.shares", "pondra.recipients", "pondra.audit", "pondra.history", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.checks", "pondra.expectations", "pondra.rejects", "pondra.variables", "pondra.dropped", "pondra.objects", "pondra.parts", "pondra.tags", "pondra.depends", "pondra.databases", "pondra.applies"].iter().any(|t| s.contains(t))
+    ["pondra.runs", "pondra.routines", "pondra.tasks", "pondra.tables", "pondra.users", "pondra.grants", "pondra.shares", "pondra.recipients", "pondra.audit", "pondra.history", "pondra.loads", "pondra.learned", "pondra.flows", "pondra.checks", "pondra.expectations", "pondra.rejects", "pondra.variables", "pondra.dropped", "pondra.objects", "pondra.parts", "pondra.tags", "pondra.depends", "pondra.databases", "pondra.applies", "pondra.plans"].iter().any(|t| s.contains(t))
 }
 
 /// `pondra.routines`, `pondra.tasks`, `pondra.tables` and `pondra.dropped`, as they are now. `sql`: the statement that reads
@@ -1914,7 +1914,7 @@ pub async fn tables(lake: &Lake, scope: &crate::rights::Scope, sql: &str) -> Res
         ("dropped_by", text(&|d| Some(d.by.clone()).filter(|b| !b.is_empty()))),
         ("undrop", text(&|d| Some(crate::undrop::statement(&d.kind, &d.name)))),
     ])?;
-    Ok(vec![("routines", mem(routines)?), ("tasks", mem(tasks)?), ("tables", mem(listed)?), ("dropped", mem(dropped)?), ("databases", mem(crate::branch::databases(lake, scope).await?)?), ("applies", mem(crate::applies::table(lake).await?)?)])
+    Ok(vec![("routines", mem(routines)?), ("tasks", mem(tasks)?), ("tables", mem(listed)?), ("dropped", mem(dropped)?), ("databases", mem(crate::branch::databases(lake, scope).await?)?), ("applies", mem(crate::applies::table(lake).await?)?), ("plans", mem(crate::applies::plans(lake, scope).await?)?)])
 }
 
 /// `pondra.runs` as `scope` reads it (12-10 audit M4): a whole scope, every row. Else a view's runs (`view.…`) only where it
