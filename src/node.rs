@@ -24629,7 +24629,7 @@ mod tests {
             assert_eq!(ask("ALTER TABLE t SWAP WITH s").await, Err("42809".into()));
             assert_eq!(ask("INSERT INTO t VALUES (2, 'ANN')").await, Err("23505".into()));
             ask("CREATE TABLE r CLONE t").await.unwrap();
-            assert_eq!(made("r").await.replace(" r ", " t "), was.replace(" r ", " t "), "a clone has them");
+            assert_eq!(made("r").await.replace(" r ", " t "), was, "a clone has them");
             ask("ALTER TABLE t SWAP WITH r").await.unwrap();
             assert_eq!((ask("INSERT INTO t VALUES (2, 'ANN')").await, ask("INSERT INTO r VALUES (2, 'ANN')").await), (Err("23505".into()), Err("23505".into())));
             marks.abort();
