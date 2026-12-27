@@ -528,7 +528,7 @@ impl Tasks {
     /// Start the node's own work, which no request asked for. A panic in it stops the node (its lifecycle's
     /// `stop`) when `vital` is [`Vital::Stop`], and ends only the task otherwise.
     pub fn spawn_node<T: Send + 'static>(&self, vital: Vital, f: impl Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
-        let life = self.life.clone();
+        let (life, f) = (self.life.clone(), f.boxed()); // (boxed first: what is around it keeps what it is given three times over)
         let f = async move {
             match vital {
                 Vital::Stop => stops_the_node(life, f).await,
