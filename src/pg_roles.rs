@@ -440,6 +440,7 @@ mod tests {
                 Ok(said)
             }
             Some(Stmt::Refused(code, why)) => Err(format!("{code}: {why}")),
+            Some(Stmt::Invalid(why)) => Err(words(crate::write::unread(&why))),
             _ => panic!("{sql}: not a statement about users"),
         }
     }
