@@ -2604,7 +2604,8 @@ impl<'a> Parser<'a> {
                 None
             } else {
                 Some(Box::new(match &self.peek_token_ref().token {
-                    Token::SingleQuotedString(_) => self.parse_interval()?,
+                    // (`'1 day'::INTERVAL` is an expression)
+                    Token::SingleQuotedString(_) if self.peek_nth_token_ref(1).token != Token::DoubleColon => self.parse_interval()?,
                     _ => self.parse_expr()?,
                 }))
             };
