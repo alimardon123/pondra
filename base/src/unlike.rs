@@ -439,6 +439,9 @@ mod tests {
             let e = anyhow::Error::from(datafusion::error::DataFusionError::Plan(said.clone()));
             assert_eq!((crate::codes::words(&e).as_str(), crate::codes::of(&e)), (want, code), "{said}");
         }
+        for (code, want) in [("22023", "k takes a number, not bigint"), ("P0001", "k takes a number, not Int64")] { // (P0001: the user's own words)
+            assert_eq!(crate::codes::words(&crate::codes::coded(code, "k takes a number, not Int64")), want);
+        }
         for (said, want, code) in [
             ("array_element does not support type Int64. No function matches the given name and argument types 'array_element(Int64, Int64)'. You might need to add explicit type casts.",
                 "cannot subscript type bigint: it is no list, STRUCT or MAP", "42804"),
