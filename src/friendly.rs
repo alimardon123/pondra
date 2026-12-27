@@ -5122,8 +5122,8 @@ fn name_holds(body: &Expr, param: &str, name: &str) -> Result<bool> {
                     ("regexp_matches" | "regexp_like" | "regexp_full_match", 2 | 3) => {
                         let options = if vals.len() == 3 { t(2)? } else { String::new() };
                         let re = match n.as_str() {
-                            "regexp_full_match" => crate::pg_matches::regex(&full_match(&t(1)?), &crate::pg_matches::duck_flags(&options)?)?,
-                            _ => crate::pg_matches::regex(&t(1)?, &options)?,
+                            "regexp_full_match" => pondra_base::pg_matches::regex(&full_match(&t(1)?), &pondra_base::pg_matches::duck_flags(&options)?)?,
+                            _ => pondra_base::pg_matches::regex(&t(1)?, &options)?,
                         };
                         Held::Bool(re.is_match(&t(0)?))
                     }
