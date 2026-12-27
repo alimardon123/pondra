@@ -642,6 +642,7 @@ mod tests {
             "GRANT SELECT ON S.t TO ann",
             "REVOKE SELECT ON S.t FROM ann",
             "GRANT SELECT ON SCHEMA S TO ann",
+            "GRANT SELECT ON sales.u, S.t TO ann",
         ] {
             let of = |s: &str| sql.replace("S.", &format!("{s}.")).replace("SCHEMA S", &format!("SCHEMA {s}"));
             assert_eq!(said(of("sales")).await, Ok(()), "{sql}");
@@ -660,6 +661,9 @@ mod tests {
             ("CREATE ROLE bi SUPERUSER", false),
             ("ALTER USER bi SUPERUSER", false),
             ("GRANT bi TO ann", false),
+            ("DROP ROLE bi, other", false),
+            ("CREATE ROLE bi IN ROLE other", false),
+            ("GRANT USAGE ON SCHEMA finance TO ann", true), // (it changes no right: `users::Change::Stands`)
             ("CREATE SECRET s3 (TYPE s3, KEY_ID 'a', SECRET 'b')", true),
             ("DROP SECRET s3", true),
             ("DROP SECRET gcs", false),
