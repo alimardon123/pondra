@@ -1539,6 +1539,8 @@ async fn refresh_body(lake: &Lake, seq: &crate::log::Sequencer, lock: &crate::la
             puts.push((key, p.to_vec()));
             fills.push(fill);
         }
+        // (its rows are the base's now, and as of the base's last run: kept from a change of its table's here, they'd stay behind)
+        gone.push(crate::store::producer_key(&crate::rerun::exact_mark(crate::views::job_id(v, &view))));
     }
     // (a topic's view: its place in the topic is that of the rows it has, or RESUME would read some of them again)
     for t in &all {
