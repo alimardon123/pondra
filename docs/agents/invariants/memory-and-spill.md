@@ -50,7 +50,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    of it names every buffer of them all, a shared one once a batch, so the buffers a batch names grew by the build side's
    batches with each join (six joins of 200,000 rows ran past 8 s, ten ran a node out of memory). Long strings stay in the
    buffers they share: copied out, a dimension's text would be held once for each row that names it. `joins_that_gather_joins_name_each_buffer_a_few_times`,
-   `a_batch_names_each_buffer_of_its_strings_once`.
+   `a_batch_names_each_buffer_of_its_strings_once`. The lists of texts a grouping makes (`array_agg(DISTINCT …)`,
+   `collect_list`) come in one buffer a group: `ScalarValue::iter_to_array` (our copy) puts them into few where that takes no more
+   room, and batches put end to end name a buffer they share once. 4,000 groups took 5 to 8 seconds, by the square of the groups.
+   `a_groupings_lists_of_texts_name_few_buffers`.
 417. **A node stops the query that grew it past its memory line, not the node** (`oom.rs`, `panics::work`): some
    operators grow without asking the query memory pool (`array_agg`, `median`, `string_agg` over huge groups), so the
    pool can't refuse them and the OS killed the node. A watch reads the process's resident memory (again before 8 GB/s
