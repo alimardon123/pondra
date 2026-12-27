@@ -992,13 +992,14 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     commit(lake, seq, &table, &stored, read, (old, new), job, plain, looked, (found, made_for), by).await
 }
 
-/// May a row of the table hold a key that MERGE `m` inserts? Not where it matches on the key alone, comparing it in the key's own type: it
-/// inserts only rows whose key no row holds. A writer a filter on the table's rows holds matched only the rows it reads: its new keys are
+/// May a row of the table hold a key that MERGE `m` inserts? Not where it inserts none, nor where it matches on the key alone, comparing it
+/// in the key's own type: it inserts only rows whose key no row holds. A writer a filter on the table's rows holds matched only the rows it reads: its new keys are
 /// looked up in every row, so a MERGE's insert of a key a row it doesn't read holds is refused (23505), as a plain INSERT's is, and that
 /// row isn't replaced. (An upsert's such rows were skipped or refused already: `merge`'s `unseen`.)
 pub(crate) async fn may_hold_keys(lake: &Lake, table: &str, meta: &TableMeta, m: &Merge, upto: u64, scope: &crate::rights::Scope) -> Result<bool> {
-    if !m.on_key(meta) || scope.rows(&Privilege::Select, table).is_some() {
-        return Ok(true);
+    let inserts = m.upsert.is_some() || m.clauses.iter().any(|c| matches!(c.action, Action::Insert(..)));
+    if !inserts || !m.on_key(meta) || scope.rows(&Privilege::Select, table).is_some() {
+        return Ok(inserts);
     }
     Ok(match m.key_sources(meta) {
         _ if m.upsert.is_some() => false,
