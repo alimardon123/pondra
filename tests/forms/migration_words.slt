@@ -89,6 +89,78 @@ DROP VIEW mw_v
 statement ok
 DROP TABLE mw_t
 
+# SET SCHEMA moves a table, a view or a sequence and keeps its name, its rows and its readers
+statement ok
+CREATE SCHEMA mw_s
+
+statement ok
+CREATE TABLE mw_moved (id INT PRIMARY KEY, n INT)
+
+statement ok
+INSERT INTO mw_moved VALUES (1, 10), (2, 20)
+
+statement ok
+CREATE VIEW mw_seen AS SELECT sum(n) AS n FROM mw_moved
+
+statement ok
+CREATE SEQUENCE mw_seq START WITH 7
+
+statement ok
+ALTER TABLE mw_moved SET SCHEMA mw_s
+
+statement ok
+ALTER VIEW mw_seen SET SCHEMA mw_s
+
+statement ok
+ALTER SEQUENCE mw_seq SET SCHEMA mw_s
+
+query II
+SELECT id, n FROM mw_s.mw_moved ORDER BY id
+----
+1 10
+2 20
+
+query I
+SELECT n FROM mw_s.mw_seen
+----
+30
+
+query I
+SELECT nextval('mw_s.mw_seq')
+----
+7
+
+statement error 42P01
+SELECT * FROM mw_moved
+
+statement error 23505
+INSERT INTO mw_s.mw_moved VALUES (1, 11)
+
+statement ok
+ALTER TABLE IF EXISTS mw_none SET SCHEMA mw_s
+
+# What a view reads with is its reader's rights, so the option that says so changes nothing
+statement ok
+ALTER VIEW mw_s.mw_seen SET (security_invoker = on)
+
+statement error 0A000 a view reads with its reader's rights
+ALTER VIEW mw_s.mw_seen SET (security_invoker = false)
+
+statement error 0A000 a view's columns are named by its query
+ALTER VIEW mw_s.mw_seen RENAME COLUMN n TO total
+
+statement error 0A000 use CREATE SCHEMA for the new name
+ALTER SCHEMA mw_s RENAME TO mw_s2
+
+statement error 0A000 CREATE TABLE … PARTITION OF
+CREATE TABLE mw_p1 PARTITION OF mw_p FOR VALUES FROM (1) TO (2)
+
+statement error PARTITION BY RANGE is Postgres's
+CREATE TABLE mw_p (id INT, day DATE) PARTITION BY RANGE (day)
+
+statement error PARTITION BY LIST is Postgres's
+CREATE TABLE mw_p (id INT, day DATE) PARTITION BY LIST (id)
+
 # The functions the extensions give, and what the extension catalogue says of them
 query I
 SELECT length(gen_random_bytes(16))

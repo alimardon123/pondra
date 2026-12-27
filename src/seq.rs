@@ -103,11 +103,9 @@ pub(crate) fn read(w: &mut crate::words::Words) -> anyhow::Result<Stmt> {
         };
         let name = w.name()?;
         let mut renamed = w.clone();
-        if renamed.is("rename") && renamed.is("to") {
-            if let Ok(to) = renamed.name() {
-                if renamed.done().is_ok() {
-                    return Ok(Stmt::Ddl(vec![Ddl::Sequence(Change::Alter { name, declared: vec![], restart: None, rename: Some(to), if_exists })]));
-                }
+        if let Ok(to) = crate::core_statements::renamed_to(&mut renamed, &name) {
+            if renamed.done().is_ok() {
+                return Ok(Stmt::Ddl(vec![Ddl::Sequence(Change::Alter { name, declared: vec![], restart: None, rename: Some(to), if_exists })]));
             }
         }
         let mut owned = w.clone();
@@ -125,7 +123,7 @@ pub(crate) fn read(w: &mut crate::words::Words) -> anyhow::Result<Stmt> {
         }
         return Ok(match crate::rules::create::options_in(w.rest_upper(), true) {
             Ok((declared, None)) if declared.is_empty() => {
-                Stmt::Invalid(format!("ALTER SEQUENCE {name}: what to change (RESTART [WITH n], INCREMENT BY n, MINVALUE n, MAXVALUE n, START WITH n, CACHE n, [NO] CYCLE, AS type, RENAME TO name)"))
+                Stmt::Invalid(format!("ALTER SEQUENCE {name}: what to change (RESTART [WITH n], INCREMENT BY n, MINVALUE n, MAXVALUE n, START WITH n, CACHE n, [NO] CYCLE, AS type, RENAME TO name, SET SCHEMA name)"))
             }
             Ok((declared, restart)) => Stmt::Ddl(vec![Ddl::Sequence(Change::Alter { name, declared, restart, rename: None, if_exists })]),
             Err(e) => invalid(e),

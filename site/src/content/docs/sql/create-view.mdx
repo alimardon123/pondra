@@ -368,7 +368,8 @@ join, and how a measure reads at each grain.
 
 ### Rename the view
 
-`ALTER VIEW … RENAME TO` gives a view a new name. Its query is kept as it was.
+`ALTER VIEW … RENAME TO` gives a view a new name. Its query is kept as it was. `ALTER VIEW … SET SCHEMA` keeps the name and
+moves the view to another schema.
 
 **When to use it:** a view's name no longer says what it shows.
 

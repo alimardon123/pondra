@@ -111,6 +111,10 @@ fn field(text: &str) -> Result<Field> {
         ("hour", 1) => Transform::Time("hour"),
         ("bucket", 2) => Transform::Bucket(width(args[0])?),
         ("truncate", 2) => Transform::Truncate(width(args[0])?),
+        // (Postgres's, which has a table for each partition. LIST's word comes as the aggregate `list` is)
+        ("range", _) => bail!("PARTITION BY RANGE is Postgres's, with a table for each range: here one table keeps every row, and its files are parted by PARTITION BY (month(at)), or (at) for each value"),
+        ("list" | "array_agg", _) => bail!("PARTITION BY LIST is Postgres's, with a table for each list: here one table keeps every row, and its files are parted by PARTITION BY (region)"),
+        ("hash", _) => bail!("PARTITION BY HASH is Postgres's, with a table for each remainder: here one table keeps every row, and its files are parted by PARTITION BY (bucket(16, id))"),
         _ => bail!("{WORDS}: not {text}"),
     };
     Ok(Field { transform, column: unquoted(args[args.len() - 1]) })
@@ -379,6 +383,14 @@ mod tests {
     }
 
     /// A spec renamed to SQL's names (quoted where SQL needs it) reads back as the same spec; a quoted name reads as SQL does.
+    #[test]
+    fn postgres_ways_to_part_a_table_say_what_to_write() {
+        for (raw, says) in [("range(day)", "PARTITION BY (month(at))"), ("array_agg(region)", "PARTITION BY LIST is Postgres's"), ("hash(id)", "PARTITION BY (bucket(16, id))")] {
+            let e = Spec::parse(raw).unwrap_err().to_string();
+            assert!(e.contains(says), "{raw}: {e}");
+        }
+    }
+
     #[test]
     fn renamed_reads_back_and_quoted_names_read_as_sql() {
         for raw in ["Region", "day(Ts)", "bucket(4, it's)", "truncate(3, a\"b)", "month(order)", "day(ts), id"] {

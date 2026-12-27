@@ -29,6 +29,8 @@ setup: |
     hours INT CONSTRAINT shifts_hours_check CHECK (hours <= 24)
   );
   INSERT INTO shifts VALUES (1, 8), (2, 12);
+  DROP SCHEMA IF EXISTS club CASCADE;
+  CREATE SCHEMA club;
   CREATE TABLE visits_log (
     user_id BIGINT PRIMARY KEY,
     seen    TIMESTAMP,
@@ -136,6 +138,7 @@ ALTER TABLE table SET USING iceberg;
 
 -- Names and owners
 ALTER TABLE table RENAME TO new_name [WITH (binding = 'object' | 'name')];
+ALTER TABLE table SET SCHEMA schema;
 ALTER TABLE table SWAP WITH other;
 ALTER TABLE table OWNER TO role;
 ```
@@ -162,6 +165,7 @@ Several of these can go in one statement, as in [Several actions](#several-actio
 | [Change options](#change-options) | Sets or resets options such as publishing and retention. |
 | [Hand a table to Iceberg](#hand-a-table-to-iceberg) | Keeps the table's versions in Iceberg's form from now on. |
 | [Rename a table](#rename-a-table) | Gives the table a new name, and its views follow. |
+| [Move a table](#move-a-table-to-another-schema) | Keeps the table's name and moves it to another schema. |
 | [Swap two tables](#swap-two-tables) | Exchanges the names of two tables with the same columns. |
 | [Give an owner](#give-an-owner) | Accepted for dumps. Pondra keeps no owners, so it changes nothing. |
 
@@ -901,6 +905,35 @@ the table follows it to the new name, and so do its grants. `WITH (binding = 'na
 | 3  | cy   | free | 28  | Oslo | 1       |
 | 4  | di   | free | 52  | Rome |         |
 +----+------+------+-----+------+---------+
+```
+
+### Move a table to another schema
+
+`SET SCHEMA` keeps a table's name and moves it to another schema. No file is rewritten, and its views and grants follow, as
+they do after `RENAME TO`. `ALTER TABLE t RENAME TO schema.name` moves a table and renames it in one step.
+
+**When to use it:** a table that began in `public` belongs with others of its kind.
+
+<Ways
+  sql={`-- The shifts belong with the club's other tables
+    ALTER TABLE shifts SET SCHEMA club;`}
+  python={`# The shifts belong with the club's other tables
+    db.alter_table("shifts", rename_to="club.shifts")`}
+  javascript={`// The shifts belong with the club's other tables
+    await db.alterTable("shifts", { renameTo: "club.shifts" });`}
+  then={`-- The same rows, read from the table's new schema
+    SELECT *
+    FROM club.shifts
+    ORDER BY id`}
+/>
+
+```text
++----+-------+
+| id | hours |
++----+-------+
+| 1  | 8     |
+| 2  | 12    |
++----+-------+
 ```
 
 ### Swap two tables

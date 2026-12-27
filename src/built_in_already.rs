@@ -183,10 +183,11 @@ fn alter(sql: &str) -> Option<Result<Said>> {
     if n >= 4 && word_is(p.get(n - 3), "OWNER") && word_is(p.get(n - 2), "TO") && matches!(p[n - 1].0, Token::Word(_)) {
         return owner(sql, &p);
     }
-    if word_is(p.get(1), "EXTENSION") {
-        return update(&p);
+    match () {
+        _ if word_is(p.get(1), "EXTENSION") => update(&p),
+        _ if word_is(p.get(1), "VIEW") => read_by(sql, &p),
+        _ => stored(sql, &p),
     }
-    stored(sql, &p)
 }
 
 /// How Postgres keeps a table, an index or a materialized view on its disk, which `ALTER … SET LOGGED`, `SET TABLESPACE x`,
@@ -202,6 +203,27 @@ fn stored(sql: &str, p: &[Piece]) -> Option<Result<Said>> {
         || (is("SET WITHOUT CLUSTER") || is("SET WITHOUT OIDS") || is("CLUSTER ON")) && whole(3)
         || is("REPLICA IDENTITY") && (whole(3) || is("REPLICA IDENTITY USING INDEX") && whole(5));
     said.then(|| Ok(Said { tag, notice: format!("{} is how Postgres stores it, and changes nothing here: a lake's rows are kept in files on its own storage", &sql[p[at].1..p[p.len() - 1].2]) }))
+}
+
+/// `ALTER VIEW v SET (security_invoker = true)` and `security_barrier`, and their RESET: whose rights Postgres reads a view with,
+/// which are its reader's here whatever is said. One that asks for another's is refused, as CREATE VIEW refuses it.
+fn read_by(sql: &str, p: &[Piece]) -> Option<Result<Said>> {
+    let at = (3..p.len()).rev().find(|&i| object_ok(&p[2..i]))?;
+    let reset = word_is(p.get(at), "RESET");
+    if !reset && !word_is(p.get(at), "SET") || p.get(at + 1)?.0 != Token::LParen || p[p.len() - 1].0 != Token::RParen {
+        return None;
+    }
+    let is = |o: &[Piece]| match o {
+        [name] => crate::rules::said::view_is(&name_of(&name.0)?, reset.then_some("false")),
+        [name, (Token::Eq, ..), value] if !reset => crate::rules::said::view_is(&name_of(&name.0)?, Some(written(sql, value))),
+        _ => None,
+    };
+    let every = p[at + 2..p.len() - 1].split(|t| t.0 == Token::Comma).map(is).collect::<Option<Vec<bool>>>()?;
+    let options = &sql[p[at].1..p[p.len() - 1].2];
+    Some(match every.contains(&false) {
+        true => Err(coded("0A000", format!("ALTER VIEW … {options}: a view reads with its reader's rights: use GRANT SELECT on the tables it reads, or CREATE MATERIALIZED VIEW for one who may not read them"))),
+        false => Ok(Said { tag: "ALTER VIEW", notice: format!("{options} says what a view is here anyway, and changes nothing: it reads with its reader's rights") }),
+    })
 }
 
 /// Are the pieces from `at` on these keywords?
@@ -326,6 +348,9 @@ mod tests {
             ("ALTER TABLE t SET WITHOUT CLUSTER;", "ALTER TABLE", "SET WITHOUT CLUSTER is how"),
             ("ALTER TABLE ONLY s.t REPLICA IDENTITY USING INDEX i", "ALTER TABLE", "REPLICA IDENTITY USING INDEX i is how"),
             ("ALTER INDEX i SET TABLESPACE fast", "ALTER INDEX", "SET TABLESPACE fast is how"),
+            ("ALTER VIEW IF EXISTS public.v SET (security_invoker = 'on');", "ALTER VIEW", "SET (security_invoker = 'on') says what a view is here anyway"),
+            ("alter view v set (Security_Invoker, security_barrier = false)", "ALTER VIEW", "it reads with its reader's rights"),
+            ("ALTER VIEW v RESET (security_barrier)", "ALTER VIEW", "changes nothing"),
             ("DROP TRIGGER IF EXISTS stamp ON public.t", "DROP TRIGGER", "trigger stamp ON public.t does not exist, skipping (Pondra has none of its kind)"),
             ("drop domain if exists a, b cascade", "DROP DOMAIN", "domain a, b cascade does not exist, skipping"),
             ("DROP OPERATOR CLASS IF EXISTS o USING btree", "DROP OPERATOR CLASS", "operator class o USING btree does not exist"),
@@ -347,13 +372,22 @@ mod tests {
     }
 
     #[test]
+    fn a_view_read_with_anothers_rights_is_refused() {
+        for sql in ["ALTER VIEW v SET (security_invoker = false)", "ALTER VIEW v RESET (security_invoker)", "ALTER VIEW v SET (security_barrier)"] {
+            let Some(Err(e)) = said(sql) else { panic!("{sql}: not refused") };
+            assert_eq!(crate::codes::of(&e), "0A000", "{sql}");
+            assert!(e.to_string().contains("a view reads with its reader's rights: use GRANT SELECT"), "{sql}: {e}");
+        }
+    }
+
+    #[test]
     fn other_statements_are_none_and_left_to_the_rest() {
         for sql in [
             "DROP TRIGGER stamp ON t",
             "DROP TABLE IF EXISTS domain", "DROP TRIGGER IF EXISTS", "ALTER TABLE t SET (a = 1)", "ALTER TABLE t CLUSTER BY (a)", "ALTER TABLE t SET LOGGED, SET TABLESPACE x", "ALTER TABLE t ALTER c SET DEFAULT 1",
             "CREATE EXTENSION pg_trgm", "ALTER TABLE t ADD c int, OWNER TO ann", "ALTER TABLE t RENAME TO owner", "ALTER TABLE t ALTER c SET DEFAULT 'x OWNER TO y'",
             "COMMENT ON EXTENSION h3 IS 'x'", "CREATE TABLE extension (a int)", "ALTER TABLE t RENAME owner TO ann", "ALTER TABLE t OWNER TO ann, b",
-            "ALTER TABLE t OWNER TO ann CASCADE", "ALTER EXTENSION h3 SET SCHEMA s", "SELECT 'CREATE EXTENSION pgcrypto'", "SELECT 1 -- ALTER TABLE t OWNER TO ann",
+            "ALTER TABLE t OWNER TO ann CASCADE", "ALTER EXTENSION h3 SET SCHEMA s", "ALTER VIEW v SET (label = 'x')", "ALTER VIEW v SET (security_invoker, label = 'x')", "ALTER VIEW v SET SCHEMA s", "SELECT 'CREATE EXTENSION pgcrypto'", "SELECT 1 -- ALTER TABLE t OWNER TO ann",
             "ALTER TABLE t ALTER c TYPE text USING 'a OWNER TO b'", "ALTER TABLE t ADD COLUMN owner TEXT", "ALTER TABLE OWNER TO ann", "DROP TABLE extension",
         ] {
             assert!(said(sql).is_none(), "{sql}");

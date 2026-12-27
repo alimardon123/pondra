@@ -132,6 +132,17 @@ pub fn unread(s: &Statement) -> Result<()> {
     }
 }
 
+/// Whether Postgres's view option `name`, set to `value` (none written: on), says what every view here is anyway: it reads with its
+/// reader's rights. None for any other option.
+pub(crate) fn view_is(name: &str, value: Option<&str>) -> Option<bool> {
+    let on = value.is_none_or(|v| ["true", "on", "1"].contains(&v.trim_matches('\'').to_lowercase().as_str()));
+    match name.to_ascii_lowercase().as_str() {
+        "security_invoker" => Some(on),
+        "security_barrier" => Some(!on),
+        _ => None,
+    }
+}
+
 /// A CREATE [MATERIALIZED] VIEW's clauses: `CREATE MATERIALIZED VIEW m TO dest AS …` left `dest` empty. (What Pondra's own words say
 /// comes in the options: `view_clauses::carried`.)
 fn viewed(v: &ast::CreateView) -> Result<()> {
@@ -156,13 +167,9 @@ fn viewed(v: &ast::CreateView) -> Result<()> {
         ast::CreateTableOptions::With(_) | ast::CreateTableOptions::Options(_) if *materialized => return Ok(()), // (each is read, or refused by its name: `views::create`)
         ast::CreateTableOptions::With(o) | ast::CreateTableOptions::Options(o) | ast::CreateTableOptions::Plain(o) | ast::CreateTableOptions::TableProperties(o) => o,
     };
-    // (Postgres's two that say what a view here is anyway)
     let is = |o: &ast::SqlOption| match o {
-        ast::SqlOption::Ident(name) => name.value.eq_ignore_ascii_case("security_invoker"),
-        ast::SqlOption::KeyValue { key, value } => {
-            let on = ["true", "on", "1"].contains(&value.to_string().trim_matches('\'').to_lowercase().as_str());
-            key.value.eq_ignore_ascii_case("security_invoker") && on || key.value.eq_ignore_ascii_case("security_barrier") && !on
-        }
+        ast::SqlOption::Ident(name) => view_is(&name.value, None) == Some(true),
+        ast::SqlOption::KeyValue { key, value } => view_is(&key.value, Some(&value.to_string())) == Some(true),
         _ => false,
     };
     match options.iter().find(|o| !crate::view_clauses::is_carried(o) && !is(o)) {

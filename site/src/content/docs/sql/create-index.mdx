@@ -93,6 +93,7 @@ CREATE [OR REPLACE] SEQUENCE [IF NOT EXISTS] name [AS smallint | integer | bigin
 ALTER SEQUENCE [IF EXISTS] name RESTART [WITH n];
 ALTER SEQUENCE name INCREMENT [BY] n;
 ALTER SEQUENCE name RENAME TO new_name;
+ALTER SEQUENCE name SET SCHEMA schema;
 
 -- Remove one or more sequences
 DROP SEQUENCE [IF EXISTS] name [, …];
