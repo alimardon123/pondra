@@ -2953,6 +2953,7 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
     match p.name() {
         "ShareExec" => return Some(if p.downcast_ref::<ShareExec>()?.range.is_some() { Ranged } else { Split }),
         "WholeExec" => return Some(Whole),
+        "AnyGroupsExec" => return refused("the groups a LIMIT gives, picked by the first rows each node reads"),
         _ => {}
     }
     let (mut kids, mut below_input) = (vec![], 0..0);

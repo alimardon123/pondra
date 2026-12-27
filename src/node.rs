@@ -19830,6 +19830,65 @@ mod tests {
         meta.fed.values().flatten().cloned().collect()
     }
 
+    /// A view of a join takes a write to either table whatever it works out of a row's STRUCT or JSON: `coalesce((a.s).x, 7)` reads the field
+    /// twice once it is planned, and the write to the other table was refused (`No field named a._row_id`, 12-26).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_joined_view_of_worked_out_fields_takes_every_write() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE a (id INT, s STRUCT(x INT, y TEXT), j JSONB)").await;
+            run("CREATE TABLE m (k INT, s STRUCT(x INT, y TEXT), j JSONB)").await;
+            run("INSERT INTO a VALUES (5, {'x': 1, 'y': 'a'}, '{\"n\": 1}'), (6, {'x': NULL, 'y': 'b'}, '{\"o\": {\"n\": 4}}'), (7, NULL, NULL)").await;
+            let views = ["coalesce((a.s).x, 7)", "coalesce((q.s).x, 7)", "coalesce(a.j ->> 'n', 'none')", "coalesce((q.j -> 'o' ->> 'n')::INT, (a.s).x)", "(a.s).x + (a.s).x", "nullif((q.s).y, 'b')"];
+            for (i, e) in views.iter().enumerate() {
+                for (j, join) in ["LEFT JOIN", "JOIN", "FULL JOIN"].into_iter().enumerate() {
+                    run(&format!("CREATE MATERIALIZED VIEW v{i}{j} AS SELECT a.id, {e} AS c, q.k FROM a {join} m q ON a.id = q.k")).await;
+                }
+            }
+            for write in ["INSERT INTO m VALUES (5, {'x': 4, 'y': 'b'}, '{\"o\": {\"n\": 9}}'), (2, NULL, NULL)", "INSERT INTO a VALUES (2, {'x': 8, 'y': 'c'}, '{\"n\": 3}')", "UPDATE m SET k = 6 WHERE k = 5", "DELETE FROM a WHERE id = 6"] {
+                run(write).await;
+                for (i, e) in views.iter().enumerate() {
+                    for (j, join) in ["LEFT JOIN", "JOIN", "FULL JOIN"].into_iter().enumerate() {
+                        let query = format!("SELECT a.id, {e} AS c, q.k FROM a {join} m q ON a.id = q.k ORDER BY ALL");
+                        tasks_until(&app, &node, &format!("SELECT * FROM v{i}{j} ORDER BY ALL"), &run(&query).await).await;
+                    }
+                }
+            }
+        }
+        .await
+    }
+
+    /// And so does one of three tables, an outer join among them: what a write changes is a union joined to the third, and a field moved
+    /// down to the union left its columns without their tables' names (a write to `g` was refused: `No field named x._row_id`, 12-27).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_view_of_three_tables_with_worked_out_fields_takes_every_write() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE b (id INT, k INT, n INT, j JSONB, s STRUCT(x INT, y TEXT))").await;
+            run("CREATE TABLE g (id INT, t TEXT, j JSONB)").await;
+            run("CREATE TABLE c (id INT, k INT, n INT)").await;
+            run("INSERT INTO b VALUES (1, 4, 2, '{\"k\": \"g1\"}', {'x': 1, 'y': 'a'}), (4, 5, NULL, NULL, NULL)").await;
+            run("INSERT INTO c VALUES (1, 2, 4), (2, 3, 5)").await;
+            let lists = ["coalesce(x.n, 7) + 1 AS c0, y.j ->> 'k' AS c1, x.j ->> 'k' AS c2, z.k AS c3", "coalesce(x.n, 7) + 1 AS c0, (x.s).x AS c1, y.t AS c2, z.k AS c3"];
+            let joins = ["b x LEFT JOIN g y ON x.k = y.id JOIN c z ON y.id = z.n", "b x LEFT JOIN g y ON x.k = y.id LEFT JOIN c z ON y.id = z.n", "b x LEFT JOIN g y ON x.k = y.id JOIN c z ON x.id = z.n", "b x FULL JOIN g y ON x.k = y.id JOIN c z ON y.id = z.n"];
+            let views: Vec<String> = lists.iter().flat_map(|l| joins.iter().map(move |j| format!("SELECT {l} FROM {j}"))).collect();
+            for (i, v) in views.iter().enumerate() {
+                run(&format!("CREATE MATERIALIZED VIEW v{i} AS {v}")).await;
+            }
+            for write in ["INSERT INTO g VALUES (4, 'x', '{\"k\": \"g2\"}'), (5, 'y', NULL)", "INSERT INTO b VALUES (4, 4, 3, '{\"k\": \"g3\"}', NULL)", "INSERT INTO c VALUES (3, 4, 4)", "UPDATE g SET t = 'q' WHERE t = 'x'", "DELETE FROM b WHERE id = 1", "DELETE FROM g WHERE t = 'y'"] {
+                run(write).await;
+                for (i, v) in views.iter().enumerate() {
+                    tasks_until(&app, &node, &format!("SELECT * FROM v{i} ORDER BY ALL"), &run(&format!("{v} ORDER BY ALL")).await).await;
+                }
+            }
+        }
+        .await
+    }
+
     /// A row is the same row by whichever door it comes: `/append`'s JSON and COPY INTO of a file read a uuid, a decimal and a
     /// date as INSERT reads their texts, and a delete marker finds its row by any spelling of its uuid (invariant 663).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -20026,6 +20085,69 @@ mod tests {
 
     /// `f` in session `session`, as a door runs what it asks beside a statement.
     async fn in_named<F: std::future::Future>(app: &crate::app::App, session: &str, f: F) -> F::Output { crate::temp::SESSION.scope(crate::temp::named(&app.lake, Some(session.into())), f).await }
+
+    /// ADR-194: while a part of a WITH that writes reads, what the parts before it wrote is out of its transaction's sight, and back once it
+    /// has read, whether it answered, failed or was dropped midway. No other statement of the transaction runs meanwhile, and no two parts
+    /// change one row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_a_statement_wrote_is_out_of_sight_while_a_part_of_it_reads() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let rows = |sql: &'static str| Box::pin(in_session_rows(&app, "s", sql));
+            for sql in ["CREATE TABLE t (id INT PRIMARY KEY, n INT)", "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)", "BEGIN", "UPDATE t SET n = 10 WHERE id = 1"] {
+                rows(sql).await.unwrap();
+            }
+            // (the transaction's own row from before the statement is read; the statement's are not, by a plan or by the key)
+            assert_eq!(rows("WITH u AS (UPDATE t SET n = n + 100 RETURNING id) SELECT sum(n) FROM t").await.unwrap(), "15");
+            assert_eq!(rows("WITH u AS (UPDATE t SET n = n + 100 RETURNING id) SELECT n FROM t WHERE id = 1").await.unwrap(), "110");
+            assert_eq!(rows("SELECT sum(n) FROM t").await.unwrap(), "615");
+            // a part that fails: what the statement wrote is there to be rolled back, and nothing else is lost
+            rows("SAVEPOINT a").await.unwrap();
+            assert!(rows("WITH d AS (DELETE FROM t WHERE id = 1 RETURNING id) SELECT 1 / (n - n) FROM t").await.is_err());
+            rows("ROLLBACK TO a").await.unwrap();
+            assert_eq!(rows("SELECT sum(n) FROM t").await.unwrap(), "615");
+            // a part dropped midway: out of sight meanwhile, and back after. Another statement of the session waits for that, and so does its COMMIT
+            for (wrote, then, answer) in [("DELETE FROM t WHERE id > 1", "UPDATE t SET n = n + 0 WHERE id = 1 RETURNING n", "210"), ("UPDATE t SET n = 220 WHERE id = 1", "COMMIT", "")] {
+                in_named(&app, "s", async {
+                    let began = crate::txn::as_began().unwrap();
+                    in_session(&app, "s", wrote).await.unwrap();
+                    let aside = tokio::sync::Notify::new();
+                    let read = crate::txn::reading_as(&began, async {
+                        assert_eq!(in_session_rows(&app, "other", "SELECT count(*) FROM t").await.unwrap(), "3");
+                        aside.notify_one();
+                        std::future::pending::<()>().await
+                    });
+                    let after = async {
+                        aside.notified().await;
+                        let started = std::time::Instant::now();
+                        assert_eq!(in_session_rows(&app, "s", then).await.unwrap(), answer, "{then}");
+                        assert!(started.elapsed().as_millis() > 500, "{then} waited for the read to end");
+                    };
+                    let (read, ()) = tokio::join!(tokio::time::timeout(std::time::Duration::from_secs(1), read), after);
+                    assert!(read.is_err());
+                }).await;
+            }
+            assert_eq!(rows("SELECT id, n FROM t").await.unwrap(), "1 220");
+            // two parts that change one row, added or changed by the first: refused, with nothing written
+            for sql in [
+                "WITH a AS (UPDATE t SET n = 1 WHERE id = 1) DELETE FROM t WHERE id = 1",
+                "WITH a AS (INSERT INTO t VALUES (2, 2)) UPDATE t SET n = 5",
+                "WITH a AS (INSERT INTO t VALUES (2, 2)) INSERT INTO t VALUES (2, 3) ON CONFLICT (id) DO UPDATE SET n = excluded.n",
+            ] {
+                let e = in_session(&app, "s", sql).await.unwrap_err();
+                assert_eq!(crate::codes::of(&e), "0A000", "{sql}: {e:#}");
+            }
+            assert_eq!(rows("SELECT id, n FROM t").await.unwrap(), "1 220");
+            // a table the transaction made, whose rows go in files of its own
+            rows("BEGIN").await.unwrap();
+            rows("CREATE TABLE mine AS SELECT 1 AS id").await.unwrap();
+            assert_eq!(rows("WITH i AS (INSERT INTO mine VALUES (2) RETURNING id) SELECT count(*) FROM mine").await.unwrap(), "1");
+            assert_eq!(rows("SELECT count(*) FROM mine").await.unwrap(), "2");
+            rows("COMMIT").await.unwrap();
+            assert_eq!(rows("SELECT count(*) FROM mine").await.unwrap(), "2");
+        }
+        .await;
+    }
 
     /// A measure view's own query is its measures' hand form (`sum(list_price) AS MEASURE stock_value` over `products`
     /// alone): its author's text, read for its reader (`routines::expand_stored`), not the asker's query, so the checks
@@ -29716,6 +29838,43 @@ mod tests {
         assert_eq!(c.prepared("INSERT INTO w VALUES (7, 'p', 1) RETURNING id").await, ["D 7", "C INSERT 0 1", "Z T"]);
         assert_eq!(c.prepared("INSERT INTO w VALUES (7, 'q', 1) ON CONFLICT ON CONSTRAINT w_pkey DO UPDATE SET v = excluded.v RETURNING v").await, ["D q", "C INSERT 0 1", "Z T"]);
         c.ask("COMMIT").await;
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
+    }
+
+    /// A RETURNING that shows a table beside the one written: as Postgres counts, names and tells its columns, prepared too, and what
+    /// it isn't answered for is refused by name with nothing written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_returning_shows_the_tables_beside_the_one_written() {
+        let (app, marks) = lake_app().await;
+        let door = door(&app);
+        let (mut c, _) = Client::open(&door, &[("user", "ann")]).await;
+        for sql in ["CREATE TABLE o(id INT PRIMARY KEY, who INT, n INT)", "CREATE TABLE u(id INT, name TEXT)", "CREATE TABLE bare(id INT, n INT)", "INSERT INTO o VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 5, 40)", "INSERT INTO u VALUES (1, 'ann'), (2, 'bo'), (5, 'x'), (5, 'y')", "INSERT INTO bare VALUES (1, 1)"] {
+            c.ask(sql).await;
+        }
+        let answers: [(&str, &[&str]); 10] = [
+            ("UPDATE o SET n = n + 1 FROM u WHERE u.id = o.who AND o.who < 5 RETURNING o.id, n, name", &["D 1|11|ann", "D 2|21|ann", "D 3|31|bo", "C UPDATE 3"]),
+            ("UPDATE o SET n = 0 FROM u WHERE u.id = o.who AND o.id = 1 RETURNING *", &["D 1|1|0|1|ann", "C UPDATE 1"]),
+            ("DELETE FROM o USING u WHERE u.id = o.who AND o.id = 2 RETURNING u.*, o.n", &["D 1|ann|21", "C DELETE 1"]),
+            // (a row removed answers once, though two rows beside it match)
+            ("DELETE FROM o USING u WHERE u.id = o.who AND o.id = 4 RETURNING o.id, u.id", &["D 4|5", "C DELETE 1"]),
+            ("DELETE FROM o USING u WHERE u.id = o.who AND o.id = 99 RETURNING o.id, u.id", &["C DELETE 0"]),
+            ("UPDATE bare SET n = 2 FROM u WHERE u.id = bare.id RETURNING u.name", &["E 0A000"]),
+            ("UPDATE o SET id = 9 FROM u WHERE u.id = o.who RETURNING u.name", &["E 0A000"]),
+            ("UPDATE o SET n = 5 FROM u WHERE u.id = o.who RETURNING u.nope", &["E 42703"]),
+            ("SELECT n FROM bare", &["D 1", "C SELECT 1"]),
+            ("SELECT * FROM o ORDER BY id", &["D 1|1|0", "D 3|2|31", "C SELECT 2"]),
+        ];
+        for (sql, answer) in answers {
+            let mut told: Vec<String> = c.ask(sql).await.iter().map(|m| if m.starts_with("E ") { m[..7].to_string() } else { m.clone() }).collect();
+            assert_eq!(told.pop().as_deref(), Some("Z I"), "{sql}");
+            told.sort_by_key(|m| (!m.starts_with("D "), m.clone()));
+            assert_eq!(told, answer, "{sql}");
+        }
+        assert_eq!(c.prepared("UPDATE o SET n = 7 FROM u WHERE u.id = o.who AND o.id = 3 RETURNING o.id, u.name, upper(u.name)").await, ["D 3|bo|BO", "C UPDATE 1", "Z I"]);
+        let r = crate::returning::of("UPDATE o SET n = 8 FROM u WHERE u.id = o.who RETURNING o.id, u.name, u.name AS other, u.id").unwrap();
+        let told = crate::returning::columns(&app, &r, &crate::rights::Scope::everything()).await.unwrap();
+        assert_eq!(told.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["id", "name", "other", "id"]);
         marks.abort();
         crate::memory_lake::forget_memory(&app.lake.url);
     }

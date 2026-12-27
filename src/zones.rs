@@ -1192,20 +1192,23 @@ pub(crate) fn same_anywhere(e: &Expr, schema: &DFSchema) -> bool {
 /// is `+00:00`'s, at any depth, so a table's types don't say who made it.
 #[cfg_attr(not(feature = "lake"), allow(dead_code))]
 pub fn kept(fields: Vec<FieldRef>, zone: Option<&str>) -> Vec<FieldRef> {
-    fn plain(t: &DataType, zone: &str) -> DataType {
-        let of = |f: &FieldRef| Arc::new(f.as_ref().clone().with_data_type(plain(f.data_type(), zone)));
-        match t {
-            DataType::Timestamp(unit, Some(z)) if z.as_ref() == zone => DataType::Timestamp(*unit, Some("+00:00".into())),
-            DataType::List(f) => DataType::List(of(f)),
-            DataType::LargeList(f) => DataType::LargeList(of(f)),
-            DataType::FixedSizeList(f, n) => DataType::FixedSizeList(of(f), *n),
-            DataType::Struct(fs) => DataType::Struct(fs.iter().map(of).collect()),
-            DataType::Map(f, sorted) => DataType::Map(of(f), *sorted),
-            t => t.clone(),
-        }
-    }
     let Some(zone) = zone else { return fields };
-    fields.into_iter().map(|f| Arc::new(f.as_ref().clone().with_data_type(plain(f.data_type(), zone)))).collect()
+    fields.into_iter().map(|f| Arc::new(f.as_ref().clone().with_data_type(relabelled(f.data_type(), zone, "+00:00")))).collect()
+}
+
+/// `t` with each TIMESTAMPTZ labelled with the zone `from`, at any depth, labelled with `to`: the same instants, on another clock.
+#[cfg_attr(not(feature = "lake"), allow(dead_code))]
+pub(crate) fn relabelled(t: &DataType, from: &str, to: &str) -> DataType {
+    let of = |f: &FieldRef| Arc::new(f.as_ref().clone().with_data_type(relabelled(f.data_type(), from, to)));
+    match t {
+        DataType::Timestamp(unit, Some(z)) if z.as_ref() == from => DataType::Timestamp(*unit, Some(to.into())),
+        DataType::List(f) => DataType::List(of(f)),
+        DataType::LargeList(f) => DataType::LargeList(of(f)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(of(f), *n),
+        DataType::Struct(fs) => DataType::Struct(fs.iter().map(of).collect()),
+        DataType::Map(f, sorted) => DataType::Map(of(f), *sorted),
+        t => t.clone(),
+    }
 }
 
 /// The mark on a field of what a statement gives a table (`given`), its value the statement's session's zone: `strict_from`
