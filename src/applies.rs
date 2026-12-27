@@ -190,6 +190,9 @@ pub struct Record {
     /// The release path the project's file named when this apply ran (`[project] release`); None: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<Vec<String>>,
+    /// The schemas the project's file named when this apply ran (`[project] schemas`, ADR-163): its alone, for another's plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schemas: Vec<String>,
 }
 
 /// A plan that waits for an approval, as the leader keeps it (`pa/<id>`): what the apply asked, whole. `steps` are the plan's

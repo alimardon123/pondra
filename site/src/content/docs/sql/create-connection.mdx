@@ -22,9 +22,13 @@ A query names the connection, never its address. `SELECT * FROM '@drop_zone/inco
 Make a connection to a folder on the node's machine, and name it `drop_zone`:
 
 <Ways
-  ours
   sql={`-- A folder on the node's machine, where the shop leaves its files
     CREATE CONNECTION drop_zone TYPE folder WITH (url = '/data/drop');`}
+  python={`# A folder on the node's machine, where the shop leaves its files
+    db.create_connection("drop_zone", "folder", url="/data/drop")`}
+  javascript={`// A folder on the node's machine, where the shop leaves its files
+    await db.createConnection("drop_zone", "folder", { url: "/data/drop" });`}
+  ours
   after={`SELECT name, definition FROM pondra.objects
     WHERE kind = 'connection'
     ORDER BY name`}
@@ -109,9 +113,21 @@ The example above makes `drop_zone`. This one only makes the connection if it is
 alone when it is:
 
 <Ways
-  ours
   sql={`-- Makes the connection if it is new; an existing one is left as it is
     CREATE CONNECTION IF NOT EXISTS drop_zone TYPE folder WITH (url = '/data/drop');`}
+  python={`# Makes the connection if it is new; an existing one is left as it is
+    db.create_connection(
+        "drop_zone",
+        "folder",
+        if_not_exists=True,
+        url="/data/drop",
+    )`}
+  javascript={`// Makes the connection if it is new; an existing one is left as it is
+    await db.createConnection("drop_zone", "folder", {
+      ifNotExists: true,
+      url: "/data/drop",
+    });`}
+  ours
   after={`SELECT name, definition FROM pondra.objects
     WHERE kind = 'connection'
     ORDER BY name`}
@@ -169,9 +185,15 @@ be reset: the connection needs to know where it is.
 **When to use it:** the shop moves its files to another folder.
 
 <Ways
-  ours
   sql={`-- The archive's files now go to another folder
     ALTER CONNECTION archive SET (url = '/data/old-archive');`}
+  python={`# The archive's files now go to another folder
+    db.alter_connection("archive", set={"url": "/data/old-archive"})`}
+  javascript={`// The archive's files now go to another folder
+    await db.alterConnection("archive", {
+      set: { url: "/data/old-archive" },
+    });`}
+  ours
   after={`SELECT name, definition FROM pondra.objects
     WHERE kind = 'connection'
     ORDER BY name`}
@@ -204,9 +226,13 @@ Ends the connection. It is refused while a database is attached over it: `DETACH
 **When to use it:** a folder is no longer where the shop leaves its files.
 
 <Ways
-  ours
   sql={`-- The archive folder is no longer used
     DROP CONNECTION archive;`}
+  python={`# The archive folder is no longer used
+    db.drop_connection("archive")`}
+  javascript={`// The archive folder is no longer used
+    await db.dropConnection("archive");`}
+  ours
   after={`SELECT name, definition FROM pondra.objects
     WHERE kind = 'connection'
     ORDER BY name`}
@@ -228,9 +254,17 @@ Ends the connection. It is refused while a database is attached over it: `DETACH
 **When to use it:** a colleague asks where a connection points, or what it is for.
 
 <Ways
-  ours
   sql={`-- Says what the shop's connection is for
     COMMENT ON CONNECTION shop_zone IS 'Daily files from the shop';`}
+  python={`# Says what the shop's connection is for
+    db.comment_on("connection", "shop_zone", "Daily files from the shop")`}
+  javascript={`// Says what the shop's connection is for
+    await db.commentOn(
+      "connection",
+      "shop_zone",
+      "Daily files from the shop",
+    );`}
+  ours
   after={`SELECT name, comment FROM pondra.objects
     WHERE kind = 'connection'
     ORDER BY name`}
@@ -253,9 +287,16 @@ query.
 **When to use it:** an analyst reads the shop's files, but must not change them.
 
 <Ways
-  ours
   sql={`-- Analysts may read through the shop's folder, and nothing else
     GRANT READ ON CONNECTION shop_zone TO analysts;`}
+  python={`# Analysts may read through the shop's folder, and nothing else
+    db.grant("read", on="connection shop_zone", to="analysts")`}
+  javascript={`// Analysts may read through the shop's folder, and nothing else
+    await db.grant("read", {
+      on: "connection shop_zone",
+      to: "analysts",
+    });`}
+  ours
   after={`SELECT grantee, privilege, on_kind, on_name FROM pondra.grants
     WHERE grantee = 'analysts'
     ORDER BY on_name`}

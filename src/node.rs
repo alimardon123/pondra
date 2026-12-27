@@ -1074,6 +1074,42 @@ mod tests {
         assert_eq!(alone.move_lake(to("/tmp/d")).unwrap_err().to_string(), NO_MOVE);
     }
 
+    /// A plain view kept from before whose text is refused now is told by its name where it is read, and a listing goes on without it.
+    #[tokio::test]
+    async fn a_kept_view_that_is_refused_now_is_named_and_no_listing_fails() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        for sql in ["CREATE TABLE t (id INT, x INT)", "INSERT INTO t VALUES (1, 5), (2, 6)", "CREATE FUNCTION tot(a) AS sum(a)", "CREATE VIEW vt AS SELECT tot(x) AS s FROM t", "CREATE VIEW ok AS SELECT id FROM t"] {
+            run_sql(&app, &node, sql).await.unwrap();
+        }
+        let (key, lake) = (crate::ddl::query_key("vt"), &app.lake);
+        let kept: crate::ddl::StoredView = lake.cat.get(&key).await.unwrap().unwrap();
+        let sql = kept.sql.replace("tot(x)", "tot(x) FILTER (WHERE id = 1)");
+        assert_ne!(sql, kept.sql);
+        lake.cat.commit(vec![(key, crate::store::json(&crate::ddl::StoredView { sql, ..kept }))], &[]).await.unwrap();
+        for read in ["SELECT * FROM vt", "SELECT count(*) FROM (SELECT s FROM vt) q", "ALTER TABLE t RENAME COLUMN x TO y"] {
+            let e = format!("{:#}", run_sql(&app, &node, read).await.unwrap_err());
+            assert!(e.contains("view vt: FILTER specified, but tot is not an aggregate function"), "{read}: {e}");
+        }
+        assert_eq!(run_sql(&app, &node, "SELECT DISTINCT table_name FROM information_schema.columns WHERE table_name IN ('t', 'ok') ORDER BY 1").await.unwrap(), "ok\nt");
+    }
+
+    /// What runs as the node's own work (a task's statement, a rule's check over every row) is asked as a caller's query is; only a
+    /// kept view's upkeep, whose query was taken by an older release, goes on.
+    #[tokio::test]
+    async fn only_a_kept_views_upkeep_goes_on_unasked() {
+        let (app, _marks) = lake_app().await;
+        let node = crate::auth::Principal::node().scope;
+        assert!(node.nodes_own() && !node.is_upkeep());
+        let upkeep = node.clone().upkeep();
+        assert!(upkeep.nodes_own() && upkeep.is_upkeep() && !node.is_upkeep());
+        let sql = "SELECT round(sum(x), 2) FILTER (WHERE x > 1) AS s FROM (VALUES (1), (2)) t(x)";
+        for (scope, goes_on) in [(node, false), (upkeep, true)] {
+            let ctx = crate::query::session_for(&app.lake, sql, "", None, &scope).await.unwrap();
+            assert_eq!(crate::engine::sql(&ctx, sql).await.is_ok(), goes_on);
+        }
+    }
+
     /// A lake of its own, with its own node, led alone and run as a guest's (`pondra sql`'s) is: its statements go through
     /// `on_node`, as the leader's doors send them, and no loop of the leader's runs beside them (a tiering round's minute
     /// sweep would read every table inside a statement's count). The returned mark is aborted by the caller.
@@ -1532,7 +1568,7 @@ mod tests {
             assert_eq!(once_mark(Some(""), &rename), None);
             assert_eq!(once_mark(Some("j3"), &rename).as_deref(), Some("ddl:j3:rename_table"));
             assert_eq!(once_mark(Some("j3"), &Ddl::RefreshView { name: "x".into() }), None);
-            assert_eq!(once_mark(Some("j3"), &Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None, renewed: false }), None);
+            assert_eq!(once_mark(Some("j3"), &Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None, renewed: false, maker: None }), None);
             assert_eq!(once_mark(Some("j3"), &Ddl::Staged { name: "x".into(), job: "j3".into(), step: Step::Swap }), None);
         }
         .await
@@ -1952,6 +1988,45 @@ mod tests {
             ] {
                 run_sql(&app, &node, write).await.unwrap();
                 same(write).await;
+            }
+        }
+        .await
+    }
+
+    /// A write that touches several of a jsonb's values is in every group, window and joined row of them: 9 and 10 are in that order as
+    /// numbers and in the other as texts, and a view that read its table from the one to the other read none of either's rows.
+    #[tokio::test]
+    async fn a_view_reads_each_jsonb_key_that_a_write_touched() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE o (id BIGINT, k JSONB, v INT)").await;
+            run("CREATE TABLE c (k JSONB, r TEXT)").await;
+            run("INSERT INTO c SELECT n::TEXT::JSONB, 'r' || n FROM generate_series(1, 20) g(n)").await;
+            run("INSERT INTO o SELECT n, (n % 20 + 1)::TEXT::JSONB, n FROM generate_series(1, 100) g(n)").await;
+            let views = [
+                ("middle", "SELECT k, median(v) AS m, count(*) AS n FROM o GROUP BY k"),
+                ("beside", "SELECT k, id, count(*) OVER (PARTITION BY k) AS n FROM o"),
+                ("newest", "SELECT DISTINCT ON (k) k, v, id FROM o ORDER BY k, v DESC, id"),
+                ("joined", "SELECT o.k, count(*) AS n, sum(o.v) AS s, max(c.r) AS r FROM o JOIN c ON o.k = c.k GROUP BY o.k"),
+                ("padded", "SELECT c.k, count(o.id) AS n, max(o.v) AS s FROM c LEFT JOIN o ON o.k = c.k GROUP BY c.k"),
+            ];
+            for (name, sql) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {sql}")).await;
+            }
+            for write in [
+                "INSERT INTO o VALUES (201, '9', 0), (202, '10', 0)",
+                "UPDATE o SET v = 1000 WHERE id IN (8, 9)",
+                "UPDATE c SET r = 'x' WHERE r IN ('r9', 'r10')",
+                "DELETE FROM o WHERE k IN ('9', '10', '1')",
+            ] {
+                run(write).await;
+                for (name, sql) in views {
+                    let of = |rows: &str| format!("SELECT * FROM {rows} ORDER BY 1, 2, 3");
+                    let want = run(&of(&format!("({sql}) AS q"))).await;
+                    tasks_until(&app, &node, &of(name), &want).await;
+                }
             }
         }
         .await
@@ -4174,6 +4249,10 @@ mod tests {
             assert!(shown_names.contains(&"tm".to_string()) && !shown_names.contains(&"noop".to_string()), "the lake's table macro, not its procedure");
             let one = shown_by("SHOW FUNCTIONS LIKE 'twi%'").await;
             assert_eq!(one.into_iter().collect::<Vec<_>>(), vec![vec!["twice", "bigint", "[x]", "[bigint]", "SCALAR", "", ""].into_iter().map(String::from).collect::<Vec<_>>()]);
+            // (a built-in says what `pondra.functions` says of it, not DataFusion's text)
+            let left = &crate::function_texts::TEXTS["left"];
+            let lefts = shown_by("SHOW FUNCTIONS LIKE 'left'").await;
+            assert!(!lefts.is_empty() && lefts.iter().all(|r| r[5] == left.about && Some(r[6].as_str()) == left.example), "{lefts:?}");
             // (the built-ins are kept for the lake (`pg_catalog::Listed`), its own functions read fresh: one made since is listed once)
             let sql = "CREATE FUNCTION thrice(x BIGINT) RETURNS BIGINT RETURN x * 3";
             let text = crate::routines::expand_front(&app.lake, sql, scope).await.unwrap().text;
@@ -5609,7 +5688,7 @@ mod tests {
             crate::format::set(&lake, crate::format::AUTHORS).await.unwrap();
             assert_eq!(crate::write::to_leader(&lake, Some(by.clone())).await, Some(by.clone()), "at AUTHORS it does");
             assert!(crate::write::to_leader(&lake, None::<crate::log::By>).await.is_none());
-            let change = crate::write::change_for(&lake, "DELETE FROM t".into(), "j", vec![], Some(by.clone())).await.unwrap();
+            let change = crate::write::change_for(&lake, "DELETE FROM t".into(), "j", vec![], Some(by.clone()), None).await.unwrap();
             let named = crate::change::Asked { by: Some(by), ..Default::default() };
             assert!(matches!(change, crate::write::Request::Change(c) if c.asked == Some(named)), "a change too, its settings not yet");
             marks.abort();
@@ -5631,7 +5710,7 @@ mod tests {
             for (n, v) in sets {
                 crate::set::config(n, Some(v.to_string()), false).unwrap();
             }
-            crate::write::change_for(lake, sql.into(), "j", vec![], by).await
+            crate::write::change_for(lake, sql.into(), "j", vec![], by, None).await
         };
         match crate::temp::SESSION.scope(Some(session), asked).await? {
             crate::write::Request::Change(c) => Ok(c.asked.unwrap_or_default()),
@@ -5709,7 +5788,7 @@ mod tests {
             let told = |zone: Option<&str>, sql: &str| {
                 let (lake, zone, sql) = (lake.clone(), zone.map(str::to_string), sql.to_string());
                 async move {
-                    match crate::set::in_zone(zone, crate::write::change_for(&lake, sql, "j", vec![], None)).await {
+                    match crate::set::in_zone(zone, crate::write::change_for(&lake, sql, "j", vec![], None, None)).await {
                         Ok(crate::write::Request::Change(c)) => c.asked.unwrap_or_default().settings.get(crate::set::ZONE).cloned().unwrap_or_else(|| "none".into()),
                         Ok(_) => panic!("a change"),
                         Err(e) => crate::codes::of(&e).to_string(),
@@ -10448,6 +10527,7 @@ mod tests {
             if run_sql(app, node, sql).await.unwrap() == want {
                 return;
             }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await; // (a run that the node began by itself is waited for)
         }
         panic!("{sql} never answered {want:?}: {:?}", run_sql(app, node, sql).await.unwrap());
     }
@@ -12369,9 +12449,9 @@ mod tests {
             chores_on(&app).await;
             run_sql(&app, &node, "GRANT SELECT ON notes TO chores").await.unwrap();
             let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
-            crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node)).await.unwrap();
+            crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node), None).await.unwrap();
             let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
-            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None, reads: crate::branch::Reads::All };
             crate::branch::make(&branch, made, &crate::rights::Scope::everything()).await.unwrap();
             let task = branch.cat.get::<crate::runs::Task>(&crate::runs::task_key("chores_sweep")).await.unwrap().expect("the job's task is in the branch");
             assert!(task.suspended, "a branch's job waits for RESUME");
@@ -17916,7 +17996,7 @@ mod tests {
             run("CREATE TABLE t (g BIGINT, d DATE, x BIGINT NOT NULL)").await;
             run("INSERT INTO t SELECT CASE WHEN value % 997 = 0 THEN NULL ELSE value * 7919 % 4000 END, DATE '2026-01-01' + (value / 80)::INT, value % 100 FROM range(8000)").await;
             let views = [
-                ("adds", "SELECT g, count(*) AS n, sum(x) AS s, avg(x) AS a, sum(x::DECIMAL(12,2) + 0.5) AS dec FROM t GROUP BY g"),
+                ("adds", "SELECT g, count(*) AS n, sum(x) AS s, sum(2 * x) AS a, sum(x::DECIMAL(12,2) + 0.5) AS dec FROM t GROUP BY g"),
                 ("tops", "SELECT g, count(*) AS n, sum(x) AS s, min(x) AS a, max(x) AS dec FROM t GROUP BY g"),
                 ("days", "SELECT d AS g, count(*) AS n, sum(x) AS s, sum(g) AS a, count(g) AS dec FROM t GROUP BY d"),
                 // (keys that are no whole number, ADR-149: a text, and two columns, a NULL in either)
@@ -18017,8 +18097,9 @@ mod tests {
                 }
             }
             let told = async |sql: &str| datafusion::physical_plan::displayable(plan(sql, false).await.0.as_ref()).indent(false).to_string();
-            for (name, marked, apart) in [("adds", false, true), ("tops", true, true), ("days", true, false), ("names", true, true), ("pairs", false, true)] { // (`days` has few rows)
-                assert_eq!(app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().unwrap().resets, marked, "{name}");
+            // (`days` has few rows; `pairs` has an average, whose parts are DOUBLEs: it may be marked, and no group of it was worked out again)
+            for (name, may, marked, apart) in [("adds", false, false, true), ("tops", true, true, true), ("days", true, true, false), ("names", true, true, true), ("pairs", true, false, true)] {
+                assert_eq!(app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(name)).await.unwrap().unwrap().resets, may, "{name}");
                 let shown = told(&format!("SELECT sum(s) FROM {name}")).await;
                 assert!(shown.contains("newer=") == apart && shown.contains("shared=") == apart && shown.contains("past its markers") == marked, "{name}: {shown}");
             }
@@ -18099,6 +18180,72 @@ mod tests {
             let told = crate::ext::scope(true, run_sql(&app, &node, &format!("EXPLAIN ANALYZE {sql}"))).await.unwrap();
             std::fs::remove_file(at).ok();
             assert!(read.captures_iter(&told).all(|c| c[1].parse::<f64>().unwrap() * if c.get(2).is_some() { 1e3 } else { 1.0 } < 60_000.0), "{told}");
+        }
+        .await
+    }
+
+    /// Found by making every query of the forms' records a view (12-26): one whose HAVING, answers or ORDER BY ask a subquery was kept from
+    /// each change, and no read could finish it; and a sum, an average or a variance that met a NaN or an infinity stayed one when that row was
+    /// changed or deleted, in the view and in one that follows it. One that met a value beside which the others round away lost them with it.
+    /// And one whose GROUP BY names a key twice was kept a row a write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn views_beside_a_subquery_or_a_nan_answer_as_their_queries() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE t (g INT, x INT, y DOUBLE, z DOUBLE NOT NULL DEFAULT 0.75)").await;
+            run("CREATE TABLE lim (least INT)").await;
+            run("INSERT INTO lim VALUES (3)").await;
+            run("INSERT INTO t VALUES (1, 1, 1), (1, 5, 2.5), (2, 3, 'NaN'), (2, 7, 4), (3, NULL, 'inf'), (3, 2, 8), (4, 2, NULL)").await;
+            let views = [
+                ("having", "SELECT g, max(x) AS m FROM t GROUP BY g HAVING max(x) > (SELECT min(least) FROM lim)"),
+                ("among", "SELECT g, count(*) AS n FROM t GROUP BY g HAVING max(x) IN (SELECT x FROM t WHERE g = 2) OR EXISTS (SELECT 1 FROM lim WHERE least > 100)"),
+                ("beside", "SELECT g, sum(x) + (SELECT max(least) FROM lim) AS s FROM t GROUP BY g"),
+                ("floats", "SELECT g, count(*) AS n, sum(y) AS s, avg(y) AS a, stddev(y) AS d FROM t GROUP BY g"),
+                ("grown", "SELECT count(*) AS n, sum(s) AS s FROM floats"),
+                ("shown", "SELECT g, s * 2 AS twice FROM floats"),
+                ("mean", "SELECT g, count(*) AS n, avg(y) AS a FROM t GROUP BY g"),
+                ("spread", "SELECT g, count(*) AS n, var_pop(y) AS d FROM t GROUP BY g"),
+                ("total", "SELECT g, count(*) AS n, sum(z) AS s FROM t GROUP BY g"),
+            ];
+            for (name, query) in views {
+                run(&format!("CREATE MATERIALIZED VIEW {name} AS {query}")).await;
+                filled(&app, name).await;
+            }
+            let queries = |name: &str, query: &str| match name {
+                "grown" | "shown" => query.replace("floats", &format!("({})", views[3].1)),
+                _ => query.to_string(),
+            };
+            for write in [
+                "UPDATE t SET y = 1 WHERE g = 2 AND x = 3",
+                "DELETE FROM t WHERE g = 3 AND x IS NULL",
+                "INSERT INTO t VALUES (4, 9, '-inf'), (4, 9, 'inf'), (5, 7, 'NaN')",
+                "UPDATE lim SET least = 6",
+                "DELETE FROM t WHERE g = 4 AND x = 9",
+                "INSERT INTO lim VALUES (200)",
+                "DELETE FROM t WHERE g = 5",
+                "INSERT INTO t VALUES (1, 9, 1e16, 1e16), (1, 9, 1e40, 1e40)",
+                "DELETE FROM t WHERE x = 9 AND y = 1e40",
+                "INSERT INTO t VALUES (2, 9, 1e200, 1), (2, 9, 3, 2)",
+                "DELETE FROM t WHERE x = 9",
+                "UPDATE t SET y = y + 1, x = x + 1",
+            ] {
+                run(write).await;
+                for (name, query) in views {
+                    let want = run(&format!("SELECT * FROM ({}) q ORDER BY ALL", queries(name, query))).await;
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    loop {
+                        app.run_tasks().await;
+                        let got = run(&format!("SELECT * FROM {name} ORDER BY ALL")).await;
+                        if got == want {
+                            break;
+                        }
+                        assert!(std::time::Instant::now() < until, "{name} after {write}: {got:?}, not {want:?}");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                }
+            }
         }
         .await
     }
@@ -24259,7 +24406,7 @@ mod tests {
             // (as `write::by_leader` sends it from the session's node; its leader's request has no session)
             let sent = |sql: &'static str, job: &'static str, placed: Option<u64>| {
                 let of = async {
-                    match crate::write::change_for(&app.lake, sql.into(), job, vec![], Some(node.author())).await.unwrap() {
+                    match crate::write::change_for(&app.lake, sql.into(), job, vec![], Some(node.author()), None).await.unwrap() {
                         crate::write::Request::Change(c) => c,
                         _ => panic!("a change"),
                     }
@@ -27832,9 +27979,9 @@ mod tests {
             for renewed in [false, true] {
                 let (app, marks) = lake_app().await;
                 let (branch, now) = ("memory://no-such-branch", crate::log::now_ms());
-                let old = crate::branch::Pin { lake: branch.into(), ms: now - 3 * 3_600_000, at_ms: now - 2 * 3_600_000, lease: false, by: None, release: None, listed_ms: None };
+                let old = crate::branch::Pin { lake: branch.into(), ms: now - 3 * 3_600_000, at_ms: now - 2 * 3_600_000, lease: false, by: None, release: None, listed_ms: None, maker: None };
                 app.lake.cat.commit(vec![(crate::branch::pin_key(branch), crate::store::json(&old))], &[]).await.unwrap();
-                crate::branch::pin(&app.lake, branch, None, false, None, renewed, Some(&node)).await.unwrap();
+                crate::branch::pin(&app.lake, branch, None, false, None, renewed, Some(&node), None).await.unwrap();
                 let files = ["data/nobody/_delta_log/00000000000000000000.json", "data/nobody/g.parquet"];
                 for f in files {
                     put_x(&app, f).await;
@@ -27908,9 +28055,9 @@ mod tests {
             let gone = async |path: &str| object_store::ObjectStoreExt::delete(&app.lake.store, &object_store::path::Path::from(path)).await.unwrap();
             let branch = async || {
                 let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
-                crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node)).await.unwrap();
+                crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node), None).await.unwrap();
                 let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
-                let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+                let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None, reads: crate::branch::Reads::All };
                 crate::branch::make(&branch, made, &crate::rights::Scope::everything()).await.map(|_| branch)
             };
             let backup = async || {
@@ -27965,9 +28112,9 @@ mod tests {
             assert!(!past.is_empty(), "it keeps a past");
             for data in [true, false] {
                 let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
-                crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node)).await.unwrap();
+                crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node), None).await.unwrap();
                 let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
-                let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data, secrets: vec![], owner: None, owner_name: None, agent: None };
+                let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data, secrets: vec![], owner: None, owner_name: None, agent: None, reads: crate::branch::Reads::All };
                 crate::branch::make(&branch, made, &crate::rights::Scope::everything()).await.unwrap();
                 let meta = of(&branch).await;
                 let named: Vec<String> = meta.versions.iter().map(|f| f.path.clone()).collect();
@@ -28063,9 +28210,9 @@ mod tests {
             }
             for (schemas, data, held) in [(vec![], true, vec!["by_whom", "in_shop", "part_of"]), (vec!["sales".to_string()], true, vec!["in_shop", "part_of"]), (vec!["sales".to_string()], false, vec!["in_shop", "part_of"])] {
                 let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
-                crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node)).await.unwrap();
+                crate::branch::pin(&app.lake, &me, None, false, None, false, Some(&node), None).await.unwrap();
                 let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
-                let make = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas, data, secrets: vec![], owner: None, owner_name: None, agent: None };
+                let make = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas, data, secrets: vec![], owner: None, owner_name: None, agent: None, reads: crate::branch::Reads::All };
                 let made = crate::branch::make(&branch, make, &crate::rights::Scope::everything()).await.unwrap();
                 let orders = branch.cat.meta(&crate::store::table_key("sales.orders")).await.unwrap().expect("its table");
                 assert_eq!(orders.links().map(|c| c.name.as_str()).collect::<Vec<_>>(), held);
@@ -28090,10 +28237,10 @@ mod tests {
             assert!(format!("{err:#}").contains("ice's versions are kept by iceberg"), "{err:#}");
             // (a branch made of this lake: its base's pin written, as `pin_in` writes it, so the make reads the base)
             let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
-            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None, listed_ms: None };
+            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None, listed_ms: None, maker: None };
             app.lake.cat.commit(vec![(crate::branch::pin_key(&me), crate::store::json(&pin))], &[]).await.unwrap();
             let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
-            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None, reads: crate::branch::Reads::All };
             let err = crate::branch::make(&branch, made, &crate::rights::Scope::everything()).await.unwrap_err();
             assert_eq!(crate::codes::of(&err), "0A000");
             assert!(format!("{err:#}").contains("ice's versions are kept by iceberg"), "{err:#}");
@@ -28205,18 +28352,18 @@ mod tests {
             crate::format::require(&app.lake, crate::format::JOINED_KEYS, "a test's base").await.unwrap();
             let at = crate::format::of(&app.lake.cat).await.unwrap().format;
             let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
-            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None, listed_ms: None };
+            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None, listed_ms: None, maker: None };
             app.lake.cat.commit(vec![(crate::branch::pin_key(&me), crate::store::json(&pin))], &[]).await.unwrap();
             let branch = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
-            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None, reads: crate::branch::Reads::All };
             crate::branch::make(&branch, made, &crate::rights::Scope::everything()).await.unwrap();
             assert!(crate::format::of(&branch.cat).await.unwrap().format >= at);
             let me = format!("memory://branch-{}", uuid::Uuid::new_v4().simple());
-            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None, listed_ms: None };
+            let pin = crate::branch::Pin { lake: me.clone(), ms: crate::log::now_ms(), at_ms: 0, lease: false, by: None, release: None, listed_ms: None, maker: None };
             app.lake.cat.commit(vec![(crate::branch::pin_key(&me), crate::store::json(&pin))], &[]).await.unwrap();
             let branch2 = crate::store::Lake::open(&format!("memory://branch-lake-{}", uuid::Uuid::new_v4().simple()), true, false, super::native(true)).await.unwrap();
             crate::format::as_if_a_node_knew(&branch2, at - 1);
-            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None };
+            let made = crate::branch::Make { base: app.lake.url.clone(), me, lakes: Default::default(), schemas: vec![], data: true, secrets: vec![], owner: None, owner_name: None, agent: None, reads: crate::branch::Reads::All };
             let err = crate::branch::make(&branch2, made, &crate::rights::Scope::everything()).await.unwrap_err();
             assert!(format!("{err:#}").contains(&format!("format {at}")), "{err:#}");
             marks.abort();
@@ -32152,7 +32299,7 @@ mod tests {
             run_sql(&app, &node, "INSERT INTO ice VALUES (4)").await.unwrap();
             let (ids, ts) = snapshots_of(&own_metadata(&app, "ice").await.1);
             assert_eq!((ids.len(), ts.len()), (4, 4));
-            let pin = crate::branch::Pin { lake: "memory://no-such-branch".into(), ms: pin_ms, at_ms: crate::log::now_ms(), lease: false, by: None, release: None, listed_ms: None };
+            let pin = crate::branch::Pin { lake: "memory://no-such-branch".into(), ms: pin_ms, at_ms: crate::log::now_ms(), lease: false, by: None, release: None, listed_ms: None, maker: None };
             app.lake.cat.commit(vec![("pn/i9g".to_string(), crate::store::json(&pin))], &[]).await.unwrap();
             let held = crate::pins::held(&app.lake).await.unwrap();
             assert_eq!(held.map(|h| h.0), Some(pin_ms), "the pin is the oldest moment held: {held:?}");
