@@ -2606,11 +2606,12 @@ mod tests {
         assert!(matches!(shown(&text(table)), Cow::Borrowed(_)));
     }
 
+    /// (`view_clauses` refuses it before, in its own words: here it is never read as the subquery alone.)
     #[test]
-    fn an_emit_final_view_over_a_subquery_is_refused_with_its_words() {
+    fn an_emit_final_view_over_a_subquery_is_refused() {
         let err = open(SUBQUERY, &HashMap::new(), &engine_functions()).expect_err("a refusal");
-        assert_eq!(crate::codes::of(&err), "0A000");
-        assert!(err.to_string().contains("has a subquery around the pattern"), "{err}");
+        assert_eq!(crate::codes::of(&err), "42601");
+        assert!(err.to_string().contains("one query ends before MATCH_RECOGNIZE"), "{err}");
     }
 
     #[test]

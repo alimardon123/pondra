@@ -9,8 +9,8 @@ ADR-170) are compared at a lake's end, when a row of a far time closes every win
   random_views.py [--rounds 200] [--secs 0] [--seed 1] [--out random-views.json]
 
 No write runs while views are compared, so the query's answer then is its answer at the round's last commit. Exits 1
-on a view that stays different from its query, a view whose run fails, a node that stopped, or a known difference
-(`KNOWN`) past its date; a write Pondra refuses is listed (`kind: refused`) and fails nothing.
+on a view that stays different from its query, a view whose run fails, a node that stopped, a known difference (`KNOWN`)
+past its date, or a write refused: no table here has a rule that a write could break.
 """
 import argparse, datetime, json, random, sys, time
 
@@ -22,9 +22,10 @@ from random_sql import bag, pondra
 KNOWN = {}  # (none: outer joins follow writes to either side since F2)
 
 GROUPS, CODES = ["east", "west", "north", "south"], ["a", "b", "c", "d", "e"]
-TABLES = ("CREATE TABLE o (id BIGINT, g VARCHAR, c VARCHAR, amount DECIMAL(10,2), ts TIMESTAMP)",
-          "CREATE TABLE m (g VARCHAR, who VARCHAR)",
-          "CREATE TABLE e (id BIGINT, g VARCHAR, c VARCHAR, amount DECIMAL(10,2), ts TIMESTAMP)")  # (only added to: windows kept once are over it)
+TABLES = ("CREATE TABLE o (id BIGINT, g VARCHAR, c VARCHAR, amount DECIMAL(10,2), ts TIMESTAMP, d JSONB)",
+          "CREATE TABLE m (g VARCHAR, who VARCHAR, d JSONB)",
+          "CREATE TABLE w (who VARCHAR, n INT)",
+          "CREATE TABLE e (id BIGINT, g VARCHAR, c VARCHAR, amount DECIMAL(10,2), ts TIMESTAMP, d JSONB)")  # (only added to: windows kept once are over it)
 
 # Each shape: (the way it is meant to be kept, its query; `{x}` a random amount, `{c}` a random code), and what goes
 # before AS: a SCHEDULE, or a key (M10a) with the query the view then equals.
@@ -63,6 +64,12 @@ SHAPES = [
                "FROM o JOIN m ON o.g = m.g) WHERE place <= 3"),
     ("full", "SELECT who, id, amount FROM (SELECT m.who, o.id, o.amount, row_number() OVER (PARTITION BY m.who ORDER BY o.amount NULLS FIRST, o.id) AS place FROM o LEFT JOIN m ON o.g = m.g) WHERE place <= 2"),
     ("incremental", "SELECT o.c, count(*) AS n, sum(o.amount) AS s FROM o JOIN m ON o.g = m.g GROUP BY o.c"),
+    # (fields worked out of a JSONB column, alone, through a join and through two: a view of them refused each write to its tables, 12-26)
+    ("incremental", "SELECT id, d->>'u' AS u, (d->>'n')::INT * 2 AS n FROM o WHERE d->>'u' <> '{c}'"),
+    ("incremental", "SELECT d->>'u' AS u, count(*) AS n, sum((d->>'n')::INT) AS s FROM o GROUP BY d->>'u'"),
+    ("incremental", "SELECT o.id, (o.d->>'n')::INT + 1 AS n, m.who FROM o LEFT JOIN m ON o.g = m.g WHERE o.amount > {x}"),
+    ("incremental", "SELECT coalesce(o.amount, 0) + 1 AS a, m.d->>'u' AS u, o.d->>'u' AS ou, w.n FROM o LEFT JOIN m ON o.g = m.g JOIN w ON m.who = w.who"),
+    ("incremental", "SELECT o.id, coalesce(o.amount, 0) + 1 AS a, m.d->>'u' AS u, w.n FROM o LEFT JOIN m ON o.g = m.g LEFT JOIN w ON m.who = w.who"),
     # (J8 piece 2: a GROUP BY over joins that moves at ticks, kept by key: a tick works out the groups the writes since the last touched)
     ("by key", "SELECT o.g, count(DISTINCT o.c) AS cs, count(m.who) AS nw FROM o JOIN m ON o.g = m.g GROUP BY o.g", " SCHEDULE '1 second'"),
     ("by key", "SELECT m.who, o.c, median(o.amount) AS med, count(*) AS n FROM o JOIN m ON o.g = m.g WHERE o.amount > {x} GROUP BY m.who, o.c", " SCHEDULE '1 second'"),
@@ -95,8 +102,13 @@ class Gen:
             self.minute += self.rnd.randint(0, 3)
             at = self.minute - self.rnd.randint(30, 600) if self.rnd.random() < late else self.minute  # (a late row: before the newest)
             amount = "NULL" if self.rnd.random() < 0.08 else f"{self.rnd.randint(0, 10000) / 100:.2f}"
-            out.append(f"({self.id}, '{self.rnd.choice(GROUPS)}', '{self.rnd.choice(CODES)}', {amount}, TIMESTAMP '2026-01-01 00:00:00' + INTERVAL '{max(at, 0)} minutes')")
+            out.append(f"({self.id}, '{self.rnd.choice(GROUPS)}', '{self.rnd.choice(CODES)}', {amount}, TIMESTAMP '2026-01-01 00:00:00' + INTERVAL '{max(at, 0)} minutes', {self.doc()})")
         return f"INSERT INTO {to} VALUES " + ", ".join(out)
+
+    def doc(self):
+        """A document: its `n` or its `u` left out now and then, and none at all."""
+        held = {k: v for k, v in (("n", self.rnd.randint(0, 9)), ("u", self.rnd.choice("pqrst"))) if self.rnd.random() < 0.9}
+        return "NULL" if self.rnd.random() < 0.05 else f"'{json.dumps(held)}'"
 
     def view(self):
         way, shape, *more = self.rnd.choice(SHAPES)
@@ -123,8 +135,11 @@ class Gen:
             lambda: self.rows(r.randint(1, 5)),
             lambda: f"UPDATE o SET amount = amount + {r.randint(-500, 500) / 100:.2f} WHERE c = '{r.choice(CODES)}'",
             lambda: f"UPDATE o SET g = '{r.choice(GROUPS)}' WHERE id % 7 = {r.randint(0, 6)}",  # (rows move between keys)
+            lambda: f"UPDATE o SET d = {self.doc()} WHERE id % 11 = {r.randint(0, 10)}",
             lambda: f"DELETE FROM o WHERE c = '{r.choice(CODES)}' AND amount < {r.randint(5, 60)}",
-            lambda: f"INSERT INTO m VALUES ('{r.choice(GROUPS)}', '{r.choice('pqrst')}')",
+            lambda: f"INSERT INTO m VALUES ('{r.choice(GROUPS)}', '{r.choice('pqrst')}', {self.doc()})",
+            lambda: f"INSERT INTO w VALUES ('{r.choice('pqrst')}', {r.randint(0, 9)})",
+            lambda: f"DELETE FROM w WHERE n > {r.randint(3, 9)}",
             lambda: f"DELETE FROM m WHERE who = '{r.choice('pqrst')}'",
             lambda: f"UPDATE m SET who = '{r.choice('pqrst')}' WHERE g = '{r.choice(GROUPS)}'",
         ])()
@@ -153,7 +168,7 @@ def main():
         q = lambda s: harness.call(A.port, "POST", "/sql", s.encode())
         made = []
         try:
-            for s in TABLES + (g.rows(200, late=0.1), g.rows(40, late=0.1, to="e"), "INSERT INTO m VALUES ('east', 'p'), ('west', 'q'), ('north', 'r')"):
+            for s in TABLES + (g.rows(200, late=0.1), g.rows(40, late=0.1, to="e"), "INSERT INTO m VALUES ('east', 'p', NULL), ('west', 'q', '{\"u\": \"p\"}'), ('north', 'r', '{\"n\": 1}')", "INSERT INTO w VALUES ('p', 1), ('q', 2)"):
                 q(s)
             views = {}
             for i in range(rnd.randint(4, 8)):
@@ -191,7 +206,7 @@ def main():
                 found += [{"kind": "failing", "view": n, "way": kept.get(n), "error": str(e)[:300]} for n, e in failing]
                 if any(f["kind"] in ("wrong", "failing") for f in found):
                     break  # (this lake's views have told what they had to: a new lake)
-            q("INSERT INTO e VALUES (0, 'east', 'a', 1, TIMESTAMP '2099-01-01')")
+            q("INSERT INTO e VALUES (0, 'east', 'a', 1, TIMESTAMP '2099-01-01', NULL)")
             for i, (sql, shows, whole) in enumerate(once):
                 ok, mine, want = same(f"once{i}", whole, A.wait, shows)
                 stats["checked"] += 1
@@ -204,15 +219,14 @@ def main():
             node.kill()
             harness.clean_up()
         print(f"{stats['rounds']} rounds, {len(found)} found, {round(time.time() - t0)} s", flush=True)
-    bad = [f for f in found if f["kind"] != "refused"]
     expired = [k for k, e in KNOWN.items() if datetime.date.fromisoformat(e["expires"]) < datetime.date.today()]
-    out = {**stats, "known": known, "expired": expired, "seed": A.seed, "secs": round(time.time() - t0), "wrong": sum(f["kind"] == "wrong" for f in found), "found": (bad + [f for f in found if f["kind"] == "refused"])[:200]}
+    out = {**stats, "known": known, "expired": expired, "seed": A.seed, "secs": round(time.time() - t0), "wrong": sum(f["kind"] == "wrong" for f in found), "found": found[:200]}
     print(json.dumps({k: v for k, v in out.items() if k != "found"}))
     for f in out["found"][:20]:
         print(json.dumps({k: v for k, v in f.items() if k != "writes"})[:600])
     if A.out:
         json.dump(out, open(A.out, "w"), indent=1)
-    sys.exit(1 if bad or expired else 0)
+    sys.exit(1 if found or expired else 0)
 
 
 if __name__ == "__main__":

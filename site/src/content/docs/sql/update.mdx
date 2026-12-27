@@ -406,6 +406,25 @@ or `*`, as in a `SELECT`.
 +------+-----+
 ```
 
+With a `FROM`, the items may show the other table's columns too, and `*` is the changed table's columns, then the
+other's:
+
+<Ways
+  sql={`-- Take the counted number, and show it beside the price
+    UPDATE stock s SET qty = c.qty FROM counts c, prices p
+    WHERE c.item = s.item AND p.item = s.item AND s.item = 'tea'
+    RETURNING s.item, s.qty, p.price;`}
+  ours
+/>
+
+```text
++------+-----+-------+
+| item | qty | price |
++------+-----+-------+
+| tea  | 12  | 2.0   |
++------+-----+-------+
+```
+
 ## Whole jobs
 
 Several options together, each job with the rows it leaves.
@@ -483,8 +502,9 @@ zeros.
 - An `UPDATE` that sets a key column moves the row to its new key. The row keeps its `_row_id` and `_created_at`. Two
   rows given one key are refused (`23505`) and nothing changes. The key is checked when the statement is done, so
   `SET id = id + 1` and a swap of two keys work in one statement.
-- With a `FROM`, `RETURNING *` is refused (`0A000`), since it would mean the other table's columns too. Write
-  `RETURNING users.*` for the changed table's own columns, or name them one by one.
+- `RETURNING` shows another table's columns (`FROM`) for a table with a key, where `SET` doesn't change the key, and
+  for up to 10,000 changed rows.
+  Otherwise it is refused (`0A000`): return the changed table's own columns, `RETURNING stock.*`.
 - A change is one commit made from one snapshot. Two changes to the same rows, from different nodes at once, don't
   lose either.
 - A row of the table that matches two rows of the `FROM` table is refused, and nothing changes. Add the rows up first
