@@ -181,6 +181,8 @@ impl Action {
 pub enum Object<'a> {
     /// A table or a view, as SQL or the catalog names it (`public.t` is `t`).
     Table(&'a str),
+    /// A sequence, as the catalog names it, by a grant on it alone: its numbers are taken (`Insert`), set (`Update`) or read (`Select`).
+    Sequence(&'a str),
     /// The lake: its definitions, and the files outside it.
     Lake,
 }
@@ -295,7 +297,7 @@ fn outside_branch(name: &str, scope: &Scope, action: Action, object: Object) -> 
         return Ok(());
     }
     let what = match object {
-        Object::Table(t) => format!("{} {t}", action.words()),
+        Object::Table(t) | Object::Sequence(t) => format!("{} {t}", action.words()),
         Object::Lake => action.words().to_string(),
     };
     Err(Refusal::new(format!("permission denied: {}'s writes go to its branch {branch} (WRITES TO BRANCH), so it may not {what} here: its sessions start in {branch}, where SQL's INSERT, UPDATE, DELETE and MERGE write", name)))
@@ -371,7 +373,14 @@ fn may_in(name: &str, role: Role, scope: &Scope, action: Action, object: Object,
         };
         return Err(Refusal::new(format!("this {} may not {}: it needs {needs}", if token { "token" } else { "user" }, action.words())));
     }
-    let Object::Table(t) = object else { return Ok(()) };
+    let t = match object {
+        Object::Table(t) => t,
+        Object::Sequence(s) => match &scope.access {
+            Some(a) if !a.sequence(s, action) => return Err(Refusal::new(format!("permission denied for sequence {s}"))),
+            _ => return Ok(()),
+        },
+        Object::Lake => return Ok(()),
+    };
     let table = scope.own(t).unwrap_or_else(|| catalog_name(t)); // (its branch's table: its grants here, `Scope::own`)
     // (the lake's records and a table's old versions: Pondra writes them, and only a superuser streams their rows; SQL
     // reads the records through `pondra.audit` and `pondra.history`, which show a user its own statements only)
@@ -718,6 +727,7 @@ impl Scope {
         match (&self.access, object) {
             (None, _) => true,
             (Some(a), Object::Table(t)) => a.may(&Privilege::Select, t),
+            (Some(a), Object::Sequence(s)) => a.sequence(s, Action::Select),
             (Some(_), Object::Lake) => false,
         }
     }
