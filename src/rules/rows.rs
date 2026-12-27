@@ -7,6 +7,9 @@ use crate::store::TableMeta;
 use anyhow::Result;
 use datafusion::sql::sqlparser::ast;
 
+/// The name of the VALUES written for an INSERT whose list names the delete marker (`rows_for`).
+pub(crate) const GIVEN: &str = "__pondra_v";
+
 /// Is this text the word DEFAULT (any case, spaces aside)? A quoted `"default"` is a column's name.
 pub fn is_word(text: &str) -> bool { text.trim().eq_ignore_ascii_case("default") }
 
@@ -176,7 +179,7 @@ impl Whole<'_> {
                 // (a list that names the delete marker names every column: `fit_with` takes the marker by name, where a plain
                 // VALUES would fill the table's columns by position, the marker among them)
                 match columns.iter().any(|c| c == "_deleted") {
-                    true => format!("SELECT * FROM ({values}) AS __pondra_v({})", columns.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ")),
+                    true => format!("SELECT * FROM ({values}) AS {GIVEN}({})", columns.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ")),
                     false => values,
                 }
             }

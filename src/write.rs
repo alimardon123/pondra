@@ -2644,7 +2644,7 @@ fn values_of(q: &mut ast::Query) -> Option<(&mut ast::Values, Option<Vec<String>
         ast::SetExpr::Values(v) => Some((v, None)),
         ast::SetExpr::Select(s) => {
             let [ast::TableWithJoins { relation: ast::TableFactor::Derived { subquery, alias: Some(alias), .. }, joins }] = s.from.as_mut_slice() else { return None };
-            if !joins.is_empty() || alias.name.value != "__pondra_v" {
+            if !joins.is_empty() || alias.name.value != crate::rules::rows::GIVEN {
                 return None;
             }
             let ast::SetExpr::Values(v) = subquery.body.as_mut() else { return None };

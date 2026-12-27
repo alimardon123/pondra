@@ -2274,6 +2274,8 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
         }
     }
     let sides = rules.iter().position(|r| r.name() == "join_selection").unwrap_or(0);
+    rules.insert(sides, looked(Arc::new(crate::long_lists::Made))); // (before the joins' sides are picked)
+    let sides = sides + 1;
     rules.insert(sides, looked(Arc::new(crate::set_all::Counted))); // (INTERSECT ALL and EXCEPT ALL by counting: before the joins' sides turn)
     rules.insert(sides + 1, looked(Arc::new(crate::keys_below::TypedNulls))); // (after: a counted set's keys are its columns)
     let sides = sides + 2;
@@ -4039,6 +4041,7 @@ fn sized(plan: &LogicalPlan, weighed: bool) -> Option<Size> {
         LogicalPlan::Join(j) if weighed && j.join_type == JoinType::Inner => size(&j.left)?.joined(size(&j.right)?, &equalities(j).0),
         LogicalPlan::Join(j) => rows(size(&j.left)?.rows.max(size(&j.right)?.rows)),
         LogicalPlan::Values(v) => rows(v.values.len() as u64),
+        LogicalPlan::Unnest(u) => rows(crate::long_lists::rows_made(u)?),
         LogicalPlan::EmptyRelation(_) => rows(1),
         _ => return None,
     })

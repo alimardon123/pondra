@@ -4,11 +4,27 @@
 //! lists a bulk write sends (`FROM unnest($1::int[], $2::text[])`, a thousand values each) took four fifths of the statement. The
 //! cast is one constant, read whole. Both are the same list: its items' type is the one `make_array` finds.
 
+use crate::optimize::{any_exec, execs_up, PhysicalLooks};
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::{Transformed, TransformedResult};
+use datafusion::common::{Result, ScalarValue};
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::logical_expr::{self, LogicalPlan};
+use datafusion::physical_expr::expressions::Literal;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::unnest::UnnestExec;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::sql::sqlparser::ast::{self, Expr, Value};
+use futures::{FutureExt, TryStreamExt};
 use std::fmt::Write;
+use std::sync::Arc;
 
 /// The longest list whose items are planned each: in a shorter one they are few, and what reads a statement's tree sees them.
 const FEW: usize = 16;
+/// The most values a VALUES has that is planned as it is: one with no more may have its plan kept (`kept_plans::LONGEST`).
+const CELLS: usize = 200;
 
 /// The list of `items`, where it is a long one of plain values, all of one kind (numbers, booleans, dates, NULLs …). None for any
 /// other, and for one of strings, whose items a value beside the list may read as its type (`quoted::Beside`): `alone`.
@@ -29,6 +45,30 @@ pub(crate) fn alone(e: &mut Expr) {
     if let Some((text, of)) = made {
         *e = cast(text, of);
     }
+}
+
+/// A long VALUES of plain values, each column of one kind, as the rows of a list a column: `SELECT unnest(column1) AS column1, … FROM
+/// (SELECT CAST('{1,2,…}' AS BIGINT[]) AS column1, …)`. Not an INSERT's own rows, which are read as its table's columns are (`rules::rows`).
+pub(crate) fn of_rows(body: &mut ast::SetExpr) {
+    let ast::SetExpr::Values(v) = &*body else { return };
+    let width = v.rows.first().map_or(0, |r| r.content.len());
+    if v.rows.len() * width <= CELLS || v.rows.iter().any(|r| r.content.len() != width) {
+        return;
+    }
+    let columns: Option<Vec<_>> = (0..width).map(|i| written(v.rows.iter().map(|r| &r.content[i]))).collect();
+    let Some(columns) = columns else { return };
+    // (each list computed under a name of its own, as `lateral::written` does: DataFusion takes two unnests of one text for one)
+    let names = |each: fn(usize) -> String| (1..=width).map(each).collect::<Vec<_>>().join(", ");
+    let sql = format!("SELECT {} FROM (SELECT {}) AS __l", names(|i| format!("unnest(column{i}) AS column{i}")), names(|i| format!("NULL AS column{i}")));
+    let Ok(mut made) = crate::parsed::query(&sql) else { return };
+    let mut columns = columns.into_iter();
+    let _ = crate::walk::visit_expressions_mut(&mut made, |e| {
+        if matches!(e, Expr::Value(_)) && let Some((text, of)) = columns.next() {
+            *e = cast(text, of);
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    *body = *made.body;
 }
 
 fn plain(a: &ast::FunctionArg) -> Option<&Expr> {
@@ -62,11 +102,13 @@ fn written<'a>(items: impl ExactSizeIterator<Item = &'a Expr>) -> Option<(String
     Some((text, of?.named()?))
 }
 
-/// The type of one item. A decimal's is its digits before the point and after it: a list's has the most of each.
+/// The type of one item. A decimal's is its digits before the point and after it: a list's has the most of each. A bare text has
+/// none of its own: it is of its peers', and TEXT among bare texts (`untyped::values`).
 #[derive(PartialEq)]
 enum Kind {
     Named(ast::DataType),
     Decimal(u64, u64),
+    Bare,
 }
 
 impl Kind {
@@ -74,15 +116,49 @@ impl Kind {
         match self {
             Kind::Named(t) => Some(t),
             Kind::Decimal(whole, part) => (whole + part <= 38).then(|| ast::DataType::Decimal(ast::ExactNumberInfo::PrecisionAndScale(whole + part, part as i64))),
+            Kind::Bare => Some(ast::DataType::Text),
         }
     }
 }
 
 fn one(a: Kind, b: Kind) -> Option<Kind> {
+    use ast::DataType as T;
     match (a, b) {
         (Kind::Decimal(a, b), Kind::Decimal(c, d)) => Some(Kind::Decimal(a.max(c), b.max(d))),
+        (Kind::Named(t), Kind::Bare) | (Kind::Bare, Kind::Named(t)) => (width(&t) != Some(8)).then_some(Kind::Named(t)), // (a number may be a bare one)
+        (Kind::Named(a), Kind::Named(b)) if a != b => (width(&a)?.max(width(&b)?) == 4).then_some(Kind::Named(T::Int(None))).or(Some(Kind::Named(T::BigInt(None)))),
         (a, b) => (a == b).then_some(a),
     }
+}
+
+/// A whole number's bytes.
+fn width(t: &ast::DataType) -> Option<u8> {
+    use ast::DataType as T;
+    match t {
+        T::SmallInt(None) | T::Int2(None) => Some(2),
+        T::Int(None) | T::Integer(None) | T::Int4(None) => Some(4),
+        T::BigInt(None) | T::Int8(None) => Some(8),
+        _ => None,
+    }
+}
+
+/// The type an item cast to `t` is of, where a list reads its text as the cast does.
+fn read_alike(of: Option<Kind>, t: &ast::DataType) -> Option<Kind> {
+    use ast::DataType as T;
+    let number = matches!(of, Some(Kind::Named(T::BigInt(None))));
+    let bare = matches!(of, None | Some(Kind::Bare));
+    Some(Kind::Named(match t {
+        T::DoublePrecision | T::Double(ast::ExactNumberInfo::None) | T::Float8 if number || bare || matches!(of, Some(Kind::Decimal(..))) => T::DoublePrecision,
+        T::Text | T::Varchar(None) | T::CharacterVarying(None) if bare => T::Text,
+        T::Bool | T::Boolean if bare => T::Boolean,
+        T::Date | T::Timestamp(None, _) if bare => t.clone(),
+        t => match (width(t)?, number || bare) {
+            (2, true) => T::SmallInt(None),
+            (4, true) => T::Int(None),
+            (_, true) => T::BigInt(None),
+            _ => return None,
+        },
+    }))
 }
 
 /// `e`'s text as an item of the list, put at the end of `text`, and its type: none for a NULL. None where `e` is no plain value.
@@ -115,7 +191,7 @@ fn item(e: &Expr, negative: bool, text: &mut String) -> Option<Option<Kind>> {
             }
             Value::SingleQuotedString(s) => {
                 crate::casts::array_quoted(s, text);
-                Kind::Named(T::Text)
+                Kind::Bare
             }
             _ => return None,
         },
@@ -123,13 +199,58 @@ fn item(e: &Expr, negative: bool, text: &mut String) -> Option<Option<Kind>> {
             crate::casts::array_quoted(crate::untyped::text_of(&typed.value.value)?, text);
             Kind::Named(typed.data_type.clone())
         }
-        // (a whole numeric of the Postgres door's, `pg_values::exact`)
-        Expr::Cast { kind: ast::CastKind::Cast, expr, data_type: T::Decimal(ast::ExactNumberInfo::PrecisionAndScale(p, 0)), format: None, .. } => match item(expr, false, text)? {
-            Some(Kind::Named(T::BigInt(None))) => Kind::Decimal(*p, 0),
-            _ => return None,
+        Expr::Cast { kind: ast::CastKind::Cast | ast::CastKind::DoubleColon, expr, data_type, format: None, .. } => match (item(expr, false, text)?, data_type) {
+            // (a whole number as the Postgres door writes a parameter's, `pg_values::exact`)
+            (Some(Kind::Named(T::BigInt(None))), T::Decimal(ast::ExactNumberInfo::PrecisionAndScale(p, 0))) => Kind::Decimal(*p, 0),
+            (of, t) => read_alike(of, t)?,
         },
         _ => return None,
     }))
+}
+
+/// How many rows an `unnest` of constant lists makes: its longest list's items.
+pub(crate) fn rows_made(u: &logical_expr::Unnest) -> Option<u64> {
+    let LogicalPlan::Projection(p) = u.input.as_ref() else { return None };
+    if !matches!(p.input.as_ref(), LogicalPlan::EmptyRelation(e) if e.produce_one_row) {
+        return None;
+    }
+    let length = |i: usize| match p.expr[i].clone().unalias_nested().data {
+        logical_expr::Expr::Literal(ScalarValue::List(l), _) => Some(if l.is_null(0) { 0 } else { l.value_length(0) as u64 }),
+        _ => None,
+    };
+    u.list_type_columns.iter().map(|(i, _)| length(*i)).collect::<Option<Vec<_>>>()?.into_iter().max()
+}
+
+/// The rows of an `unnest` of constant lists beside a join, made as the statement is planned: which side of the join is hashed
+/// goes by how many each has, and DataFusion's step says of its own that it doesn't know. (A VALUES' are known the same way.)
+#[derive(Debug)]
+pub(crate) struct Made;
+
+fn constant(p: &Arc<dyn ExecutionPlan>) -> bool {
+    let of = |p: &ProjectionExec| p.input().is::<PlaceholderRowExec>() && p.expr().iter().all(|e| e.expr.is::<Literal>());
+    p.downcast_ref::<UnnestExec>().is_some_and(|u| u.input().downcast_ref::<ProjectionExec>().is_some_and(of))
+}
+
+impl PhysicalLooks for Made {
+    fn looks(&self, plan: &Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> bool { any_exec(plan, &mut |p| p.name().contains("Join")) && any_exec(plan, &mut constant) }
+}
+
+impl PhysicalOptimizerRule for Made {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        execs_up(plan, &mut |p| {
+            if !constant(&p) {
+                return Ok(Transformed::no(p));
+            }
+            // (nothing in it waits)
+            let Some(rows) = p.execute(0, Default::default())?.try_collect::<Vec<_>>().now_or_never() else { return Ok(Transformed::no(p)) };
+            Ok(Transformed::yes(MemorySourceConfig::try_new_exec(&[rows?], p.schema(), None)?))
+        })
+        .data()
+    }
+
+    fn name(&self) -> &str { "pondra_rows_made" }
+
+    fn schema_check(&self) -> bool { true }
 }
 
 #[cfg(test)]
@@ -155,6 +276,10 @@ mod tests {
             ("true, NULL, false", "t,NULL,f", "BOOLEAN"),
             ("DATE '2024-01-02'", "2024-01-02", "DATE"),
             ("TIMESTAMP '2024-01-02 03:04:05'", "\"2024-01-02 03:04:05\"", "TIMESTAMP"),
+            ("DATE '2024-01-02', '2024-01-03'", "2024-01-02,2024-01-03", "DATE"),
+            ("CAST(1 AS INT), 2::smallint", "1,2", "INT"),
+            ("1::int, 2, '3'::int", "1,2,3", "BIGINT"),
+            ("1.5::float8, 2::float8, 'NaN'::float8, NULL::float8", "1.5,2,NaN,NULL", "DOUBLE PRECISION"),
         ] {
             assert_eq!(long(items), (format!("CAST('{{{}}}' AS {of}[])", vec![one; FEW + 1].join(",")), true), "{items}");
         }
@@ -164,12 +289,50 @@ mod tests {
 
     #[test]
     fn any_other_list_is_left_as_it_is() {
-        for items in ["1, 2.5", "1, 'a'", "a", "1 + 1", "NULL", "9223372036854775808", "DATE '2024-01-02', 'x'", "[1]", "1e3", "CAST(1 AS INT)", "99999999999999999999999999999999999999.5, 0.25"] {
+        for items in ["1, 2.5", "1, 'a'", "a", "1 + 1", "NULL", "9223372036854775808", "DATE '2024-01-02', 5", "[1]", "1e3", "1.5::int", "1::text", "'a'::uuid", "'a'::varchar(3)", "99999999999999999999999999999999999999.5, 0.25"] {
             let (text, any) = long(items);
             assert!(!text.starts_with("CAST('{") && !any, "{items}: {text}");
         }
         let mut few = crate::expander::parse_expr(&format!("[{}]", vec!["1"; FEW].join(", "))).unwrap();
         alone(&mut few);
         assert!(matches!(few, Expr::Array(_)), "{few}");
+    }
+
+    /// A VALUES of `rows` rows of `row`, `{i}` in it the row's number, as `of_rows` leaves it.
+    fn values(row: &str, rows: usize) -> String {
+        let rows: Vec<_> = (0..rows).map(|i| format!("({})", row.replace("{i}", &i.to_string()))).collect();
+        let mut q = crate::parsed::query(&format!("VALUES {}", rows.join(", "))).expect(row);
+        of_rows(&mut q.body);
+        crate::text::print(&*q)
+    }
+
+    #[test]
+    fn a_long_values_is_a_list_a_column() {
+        let list = |f: &dyn Fn(usize) -> String| (0..101).map(f).collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT unnest(column1) AS column1, unnest(column2) AS column2 FROM (SELECT CAST('{{{}}}' AS BIGINT[]) AS column1, CAST('{{{}}}' AS TEXT[]) AS column2) AS __l",
+            list(&|i| i.to_string()),
+            list(&|i| format!("a{i}")),
+        );
+        assert_eq!(values("{i}, 'a{i}'", 101), sql);
+        for (row, rows) in [("{i}, 'a'", 100), ("{i}, a", 101), ("{i}, NULL", 101), ("1", 200)] {
+            assert!(values(row, rows).starts_with("VALUES ("), "{row}");
+        }
+    }
+
+    /// A join beside a long VALUES hashes the VALUES, whose rows are known, not the table; and answers as a short one's rows do.
+    #[tokio::test]
+    async fn a_join_knows_how_many_rows_a_long_values_has() {
+        let ctx = crate::engine::session(datafusion::prelude::SessionConfig::new(), Default::default());
+        crate::engine::sql(&ctx, "CREATE TABLE t AS SELECT value AS id, value * 2 AS v FROM generate_series(1, 20000)").await.unwrap().collect().await.unwrap();
+        let rows = |n: usize| (1..=n).map(|i| format!("({i}, 'a{i}')")).collect::<Vec<_>>().join(", ");
+        let sql = format!("SELECT count(*), sum(t.v), min(x.s) FROM t JOIN (VALUES {}) AS x (id, s) ON t.id = x.id", rows(150));
+        let plan = crate::engine::sql(&ctx, &sql).await.unwrap().create_physical_plan().await.unwrap();
+        let text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+        assert!(!text.contains("UnnestExec"), "{text}");
+        let (join, below) = text.split_once("HashJoinExec").expect(&text);
+        assert!(!join.contains("DataSourceExec") && below.find("rows=150").or(below.find("partition_sizes=[1]")).is_some(), "{text}");
+        let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await.unwrap();
+        assert_eq!(datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string().lines().nth(3), Some("| 150      | 22650    | a1       |"));
     }
 }
