@@ -2226,7 +2226,9 @@ fn nulls_found(subquery: &LogicalPlan) -> Result<Expr> {
 fn mark_join(left: &LogicalPlan, subquery: &LogicalPlan, eq: Option<(Expr, Expr)>, unknown: bool, alias: String) -> Result<Option<(LogicalPlan, Expr)>> {
     use datafusion::logical_expr::expr_rewriter::{create_col_from_scalar_expr, replace_col};
     use datafusion::optimizer::decorrelate::PullUpCorrelatedExpr;
-    let in_predicate = eq.clone().map(|(x, y)| x.eq(y));
+    // (what the subquery's own WHERE says again of `x = y` is said once; `unknown` asks another thing, so there it stays:
+    // of `x IN (SELECT y … WHERE y = x)`, no NULL among the y's is a row)
+    let in_predicate = eq.clone().filter(|_| !unknown).map(|(x, y)| x.eq(y));
     let mut pull_up = PullUpCorrelatedExpr::new().with_exists_sub_query(eq.is_none()).with_in_predicate_opt(in_predicate);
     let pulled = subquery.clone().rewrite(&mut pull_up).data()?;
     if !pull_up.can_pull_up {
