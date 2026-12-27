@@ -133,3 +133,42 @@ NULL
 
 statement error 42883 struct_keys takes a STRUCT
 SELECT struct_keys(1)
+
+# A field of a CASE that answers no struct is NULL (src/struct_nulls.rs): it was the struct's that the CASE left out. DuckDB's answers.
+statement ok
+CREATE TABLE sn_c (id INT, s STRUCT(a INT, b STRUCT(c INT)))
+
+statement ok
+INSERT INTO sn_c VALUES (1, {'a': 7, 'b': {'c': 1}}), (2, {'a': 8, 'b': {'c': 2}}), (3, {'a': 3, 'b': {'c': 3}}), (4, NULL)
+
+query IIII
+SELECT id, (CASE WHEN id > 2 THEN s END).a, (CASE WHEN id = 1 THEN NULL ELSE s END).b.c, (CASE id WHEN 2 THEN s ELSE NULL END).a FROM sn_c ORDER BY id
+----
+1 NULL NULL NULL
+2 NULL 2 8
+3 3 3 NULL
+4 NULL NULL NULL
+
+query III
+SELECT id, q.v.a, q.v.b.c FROM (SELECT id, CASE WHEN id < 3 THEN CASE WHEN id <> 1 THEN s END END AS v FROM sn_c) q ORDER BY id
+----
+1 NULL NULL
+2 8 2
+3 NULL NULL
+4 NULL NULL
+
+query II
+SELECT sum((CASE WHEN id = 2 THEN s END).a), count((CASE WHEN id = 2 THEN s END).a) FROM sn_c
+----
+8 1
+
+query II
+SELECT id, struct_extract(nullif(s, {'a': 8, 'b': {'c': 2}}), 'a') FROM sn_c ORDER BY id
+----
+1 7
+2 NULL
+3 3
+4 NULL
+
+statement ok
+DROP TABLE sn_c

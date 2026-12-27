@@ -293,3 +293,29 @@ DROP TABLE to_east
 
 statement ok
 DROP TABLE to_west
+
+
+# (rows grouped by a window's own key, a field of a STRUCT, over a table with rows in a file and newer ones beside it: the
+# groups are in one partition each already, and the plan's check lost sight of it: refused with "SanityCheckPlan")
+statement ok
+CREATE TABLE tro_h (id INT, k INT, s STRUCT(x INT, y TEXT))
+
+statement ok
+INSERT INTO tro_h SELECT i % 5, CASE WHEN i % 20 = 0 THEN i END, {'x': i, 'y': 'y' || (i % 40)} FROM generate_series(1, 200) AS g(i)
+
+statement ok
+INSERT INTO tro_h VALUES (3, 400, {'x': 1, 'y': 'y1'})
+
+query TI rowsort
+SELECT t, sum(w) FROM (SELECT (u.s).y AS t, u.k, max(u.id) OVER (PARTITION BY (s).y) AS w FROM tro_h u WHERE u.id < 5) q WHERE k IS NOT NULL GROUP BY 1
+----
+y0 0
+y1 3
+y20 0
+
+query TIR rowsort
+SELECT t, count(*), round(sum(k::DOUBLE / w), 3) FROM (SELECT (u.s).y AS t, u.k, sum(u.k) OVER (PARTITION BY (s).y) AS w FROM tro_h u) q WHERE k > 100 GROUP BY t HAVING count(*) > 0
+----
+y0 3 0.8
+y1 1 1
+y20 2 0.64
