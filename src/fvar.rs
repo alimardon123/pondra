@@ -12,7 +12,7 @@
 //! exact and as quick as a plain sum, in the same state columns (`Wholes`). DISTINCT stays DataFusion's own. A window whose
 //! frame's first row moves never takes a value back out of its sums (`slides::Frame`; an average's are `fsum`'s): a large one would
 //! leave its rounding behind.
-use crate::fsum::{add, add_partial, error_of, one_nan};
+use crate::fsum::{add, add_partial, error_of, one_nan, wide, Lanes, LANES};
 use crate::slides::{Frame, Tally};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, Float64Array, Int64Array, PrimitiveArray};
 use datafusion::arrow::compute::cast;
@@ -182,6 +182,16 @@ const BIG: f64 = f64::from_bits((1023 + 480) << 52);
 const DOWN: f64 = f64::from_bits((1023 - 600) << 52);
 const UP: f64 = f64::from_bits((1023 + 600) << 52);
 
+/// What rounding took off `v * v`, exactly (below BIG): `v.mul_add(v, -v * v)`, which is a call where the processor asked for
+/// has no such instruction, by Dekker's halves of 26 bits.
+#[inline(always)]
+fn square_rest(v: f64) -> f64 {
+    let c = v * 134_217_729.0; // (2²⁷ + 1)
+    let a = c - (c - v);
+    let b = v - a;
+    ((a * a - v * v) + 2.0 * a * b) + b * b
+}
+
 /// Whether a group's values are all one value. It doesn't depend on their order.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 enum Alike {
@@ -218,6 +228,33 @@ impl Moments {
         }
         self.see(x, Alike::One);
         self.n += 1;
+    }
+
+    /// `put` of each. Many are summed in lanes, so that none waits for the one before it.
+    fn put_all(&mut self, values: &[f64], squares: bool) {
+        // (a value past BIG, an infinity or a NaN goes one by one; a window asks after each row)
+        if values.len() < 4 * LANES || self.big || !values.iter().fold(true, |all, x| all & (x.abs() < BIG)) {
+            return values.iter().for_each(|&x| self.put(x, squares));
+        }
+        let (mut sums, mut square, mut rest) = (Lanes::default(), Lanes::default(), Lanes::default());
+        wide(values, |v| {
+            sums.add(v);
+            if squares {
+                square.add(&v.map(|v| v * v));
+                rest.add(&v.map(square_rest));
+            }
+        });
+        // (values below BIG: no lane is past f64's range)
+        sums.fold(&mut self.s1, &mut self.e1);
+        if squares {
+            square.fold(&mut self.s2, &mut self.e2);
+            rest.fold(&mut self.s2, &mut self.e2);
+        }
+        self.see(values[0], Alike::One);
+        if self.alike == Alike::One && values.iter().any(|&x| x != self.one) {
+            self.alike = Alike::Two;
+        }
+        self.n += values.len() as i64;
     }
 
     fn see(&mut self, x: f64, alike: Alike) {
@@ -386,9 +423,11 @@ impl One {
 
 impl Accumulator for One {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let values = values[0].as_primitive::<Float64Type>();
         let squares = self.of != Of::Mean;
-        for x in values[0].as_primitive::<Float64Type>().iter().flatten() {
-            self.m.put(x, squares);
+        match values.null_count() {
+            0 => self.m.put_all(values.values(), squares),
+            _ => self.m.put_all(&values.iter().flatten().collect::<Vec<_>>(), squares),
         }
         Ok(())
     }
@@ -790,6 +829,24 @@ impl<S: Sums> Wholes<S> {
         Ok(())
     }
 
+    /// Rows into group 0: summed apart from it, so that none waits for the one before it to be written.
+    fn put_one<T: ArrowPrimitiveType>(&mut self, values: &PrimitiveArray<T>)
+    where
+        T::Native: AsWhole,
+    {
+        let (mut s1, mut s2) = (0, 0);
+        let mut put = |x: T::Native| {
+            let (x, a) = (x.whole(), x.whole().unsigned_abs());
+            s1 += x as i128;
+            s2 += if S::SQUARES { (a * a) as i128 } else { 0 };
+        };
+        match values.null_count() {
+            0 => values.values().iter().for_each(|&x| put(x)),
+            _ => values.iter().flatten().for_each(put),
+        }
+        self.g[0].put((values.len() - values.null_count()) as i64, s1, s2);
+    }
+
     /// States' rows added in, row `i` to group `groups[i]`.
     fn merge_states(&mut self, states: &[ArrayRef], groups: &[usize]) {
         let count = states[0].as_primitive::<Int64Type>();
@@ -922,7 +979,12 @@ impl<S: Sums> Whole<S> {
 
 impl<S: Sums> Accumulator for Whole<S> {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        self.0.put_values(&values[0], &vec![0; values[0].len()], None)
+        match native(&values[0])? {
+            None => {}
+            Some(v) if v.data_type() == &DataType::Int32 => self.0.put_one(v.as_primitive::<Int32Type>()),
+            Some(v) => self.0.put_one(v.as_primitive::<Int64Type>()),
+        }
+        Ok(())
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
@@ -1295,6 +1357,48 @@ mod tests {
         let mut early = m(&[3e200, 1.0]);
         early.merge(&m(&[1e200]));
         assert_eq!(late.answer(var), early.answer(var));
+    }
+
+    /// A column's rows summed side by side answer as the same rows one by one, bit for bit: with NULLs, of any length, all one
+    /// value, and with a value that no lane takes (an infinity, a NaN, one past 2⁴⁸⁰).
+    #[test]
+    fn many_rows_at_once_answer_as_one_by_one() {
+        let columns = |xs: Vec<f64>| [xs.clone(), [vec![2.5; 40], xs.clone()].concat(), vec![xs[0]; xs.len()], vec![-0.0; 50]];
+        let odd = |x: f64| { let mut xs = values(100, 5.0, 3); xs[70] = x; xs };
+        let mut all: Vec<Vec<f64>> = [1, 31, 32, 33, 1000, 4096].into_iter().flat_map(|n| columns(values(n, 1000.0, 9))).collect();
+        all.extend([f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 1e200, -1e300, f64::MAX, 1e-300].map(odd));
+        for of in [Of::Mean, Of::Var { sample: true, root: false }, Of::Var { sample: false, root: true }] {
+            for xs in &all {
+                for nulls in [false, true] {
+                    let (mut one, mut each) = (One::new(of), Moments::default());
+                    let rows: Vec<Option<f64>> = xs.iter().enumerate().map(|(i, &x)| (!nulls || i % 3 != 1).then_some(x)).collect();
+                    // (what is in it already, a batch, and one more)
+                    for part in [&rows[..1], &rows[..], &rows[rows.len() / 2..]] {
+                        one.update_batch(&[Arc::new(part.iter().copied().collect::<Float64Array>())]).unwrap();
+                        part.iter().flatten().for_each(|&x| each.put(x, of != Of::Mean));
+                    }
+                    let ScalarValue::Float64(got) = one.evaluate().unwrap() else { panic!() };
+                    let bits = |x: Option<f64>| x.map(|x| if x.is_nan() { 0 } else { x.to_bits() });
+                    let (got, want) = (bits(got), bits(each.answer(of)));
+                    assert_eq!(got, want, "{of:?} of {} from {} on", xs.len(), xs[0]);
+                    assert_eq!((one.m.n, one.m.alike), (each.n, each.alike));
+                }
+            }
+            let whole: Vec<Option<i32>> = (0..3000).map(|i| (i % 7 != 3).then_some(if i % 5 == 0 { i32::MIN } else { i * 700_001 })).collect();
+            for rows in [whole.clone(), whole.into_iter().flatten().map(Some).collect()] {
+                let (mut one, mut groups) = (whole_one(of), wholes(of));
+                let column: ArrayRef = Arc::new(Int32Array::from(rows.clone()));
+                for part in [column.slice(0, 1), column.slice(1, rows.len() - 1)] {
+                    one.update_batch(&[part.clone()]).unwrap();
+                    groups.update_batch(&[part.clone()], &vec![0; part.len()], None, 1).unwrap();
+                }
+                let want = ScalarValue::try_from_array(&groups.evaluate(EmitTo::All).unwrap(), 0).unwrap();
+                assert_eq!(one.evaluate().unwrap(), want, "{of:?}");
+            }
+        }
+        for v in values(1000, 0.0, 5).into_iter().chain([1e140, 3.3e-100, 0.0, f64::from_bits(BIG.to_bits() - 1)]) {
+            assert_eq!(square_rest(v), v.mul_add(v, -(v * v)), "{v}");
+        }
     }
 
     /// A frame that moves by one row or by many answers as its own rows do, bit for bit, though a value of 1e9 passed through it.

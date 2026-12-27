@@ -166,7 +166,50 @@ impl AggregateUDFImpl for ExactSum {
 
 /// Independent sums that a column without nulls is split across. Each is a chain of its own adds, so
 /// the adds don't wait on each other one row at a time.
-const LANES: usize = 8;
+pub(crate) const LANES: usize = 8;
+
+/// A sum of each lane.
+#[derive(Default)]
+pub(crate) struct Lanes {
+    hi: [f64; LANES],
+    lo: [f64; LANES],
+}
+
+impl Lanes {
+    #[inline(always)]
+    pub(crate) fn add(&mut self, values: &[f64; LANES]) {
+        for ((h, l), &v) in self.hi.iter_mut().zip(self.lo.iter_mut()).zip(values) {
+            add(h, l, v);
+        }
+    }
+
+    /// Folds the lanes into a sum; false, the sum as it was, where one of them or their fold is past f64's range (the values
+    /// added in order may not be: lanes of 1e308 and -1e308 each twice, or lanes of 1e308, 1e308 and -1e308 whose values in
+    /// order meet the -1e308 first).
+    pub(crate) fn fold(&self, hi: &mut f64, lo: &mut f64) -> bool {
+        let (mut all, mut rest) = (*hi, *lo);
+        for (&h, &l) in self.hi.iter().zip(&self.lo) {
+            add_partial(&mut all, &mut rest, h, l);
+        }
+        let fits = self.hi.iter().all(|h| h.is_finite()) && (all.is_finite() || !hi.is_finite());
+        if fits {
+            (*hi, *lo) = (all, rest);
+        }
+        fits
+    }
+}
+
+/// `values` a lane's width at a time, the last ones beside zeros.
+#[inline(always)]
+pub(crate) fn wide(values: &[f64], mut each: impl FnMut(&[f64; LANES])) {
+    let (wide, rest) = values.as_chunks::<LANES>();
+    wide.iter().for_each(&mut each);
+    if !rest.is_empty() {
+        let mut last = [0.0; LANES];
+        last[..rest.len()].copy_from_slice(rest);
+        each(&last);
+    }
+}
 
 /// One sum (no GROUP BY, and windows).
 #[derive(Debug, Clone, Copy, Default)]
@@ -191,31 +234,13 @@ impl Exact {
 
     /// The values of a column with no nulls, added in `LANES` lanes and then folded into the sum.
     fn lanes(&mut self, values: &[f64]) {
-        let (mut hi, mut lo) = ([0.0; LANES], [0.0; LANES]);
-        let chunks = values.chunks_exact(LANES);
-        let rest = chunks.remainder();
-        for chunk in chunks {
-            for ((h, l), &v) in hi.iter_mut().zip(lo.iter_mut()).zip(chunk) {
-                add(h, l, v);
+        let mut sums = Lanes::default();
+        wide(values, |v| sums.add(v));
+        if !sums.fold(&mut self.hi, &mut self.lo) {
+            // (the values again, in order)
+            for &v in values {
+                add(&mut self.hi, &mut self.lo, v);
             }
-        }
-        for &v in rest {
-            add(&mut hi[0], &mut lo[0], v);
-        }
-        let (hi0, lo0) = (self.hi, self.lo);
-        if hi.iter().all(|h| h.is_finite()) {
-            for (&h, &l) in hi.iter().zip(&lo) {
-                add_partial(&mut self.hi, &mut self.lo, h, l);
-            }
-            if self.hi.is_finite() || !hi0.is_finite() {
-                return;
-            }
-            (self.hi, self.lo) = (hi0, lo0);
-        }
-        // (a lane, or the lanes' fold, went past f64's range where adding in order may not: lanes of 1e308 and -1e308 each
-        // twice, or lanes of 1e308, 1e308 and -1e308 whose values in order meet the -1e308 first. The values again, in order)
-        for &v in values {
-            add(&mut self.hi, &mut self.lo, v);
         }
     }
 }
