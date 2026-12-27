@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-node TPC-H (and ClickBench): Pondra against DuckDB, ClickHouse, Polars, Daft and Bodo, on
+"""Single-node TPC-H (and ClickBench): Pondra against DuckDB, ClickHouse, Quixote, Polars, Daft and Bodo, on
 one machine and one copy of the data.
 
   singlenode.py prepare --data ~/tpch/sf1                  # tpchgen output -> <data>-bench/ (below)
@@ -16,11 +16,14 @@ lower-case names, as DuckDB's `create.sql` declares them. DuckDB's version is in
 the script with another Python for another DuckDB (`pip install --pre duckdb` for its 2.0).
 
 The data: tpchgen-cli's Parquet with money columns as DOUBLE (not every engine computes on
-DECIMAL alike) and 122,880-row row groups. Two ways to run, compared like with like:
+DECIMAL alike), Snappy in 122,880-row row groups. `prepare --layout zstd-65536` writes it in another codec and
+row group size, to `<data>-bench-zstd-65536`. An engine that wins on one layout may lose on another (Quixote takes 7.3 s
+for TPC-H SF5 in ZSTD groups of 65,536 rows and 20.1 s in Snappy ones of 1.9 million, DuckDB 12.5 and 9.2): compare
+engines on files in two of them. Two ways to run, compared like with like:
 
-- from files, every query: `duckdb`, `clickhouse`, `polars`, `polars-streaming`, `daft` and `bodo`
-  read the Parquet files; `pondra-cold` reads its lake's (loaded with one CREATE TABLE … AS per table), with
-  its in-memory columns off (PONDRA_HOT_GB=0);
+- from files, every query: `duckdb`, `clickhouse`, `quixote` (`pip install quixote-engine`), `polars`, `polars-streaming`,
+  `daft` and `bodo` read the Parquet files, and `pondra-files` through a view on each; `pondra-cold` reads its lake's
+  (loaded with one CREATE TABLE … AS per table). Both of Pondra's with its in-memory columns off (PONDRA_HOT_GB=0);
 - from memory: `duckdb-native` loads the tables into DuckDB first, `clickhouse-native` into
   MergeTree tables (merged; `hits` sorted by ClickBench's own key for ClickHouse, TPC-H's tables
   by their first key column); `pondra` runs every query twice
@@ -48,7 +51,7 @@ DuckDB and ClickHouse (ClickBench's 43 are ClickHouse's own `clickhouse-parquet`
 benchmarking/tpch (SQL, q21 in DataFrames); Bodo's benchmarks/tpch (bodo.pandas DataFrames).
 `--repos` holds those three repositories (git clone; see ensure_repos).
 """
-import argparse, collections, json, os, shutil, subprocess, sys, tempfile, threading, time
+import argparse, collections, json, os, shutil, subprocess, sys, tempfile, threading, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -56,18 +59,26 @@ import answers
 
 # ClickBench's q29 for DuckDB to read as Postgres (and so Pondra) does: `.` takes a line's end too. In the first 10
 # million rows 266 have one in their Referer.
+LAYOUT = "snappy-122880"
 AS_POSTGRES = {("clickbench", 29): ("'^https", "'(?s)^https")}
 TABLES = ["region", "nation", "supplier", "customer", "part", "partsupp", "orders", "lineitem"]
 A = None
+OWNER = {"x-pondra-owner": uuid.uuid4().hex}  # (a node reads the files on this disk, `pondra-files`, for the program that started it alone)
 tables = lambda: ["hits"] if A.suite == "clickbench" else TABLES
 
 
 # ---------------------------------------------------------------- data
 
+def layout(data):
+    """Where `--layout`'s files go, their codec, and how many rows a row group has."""
+    codec, rows = A.layout.split("-")
+    return data.rstrip("/") + "-bench" + ("" if A.layout == LAYOUT else f"-{A.layout}"), codec, int(rows)
+
+
 def prepare_hits(data):
     """ClickBench's partitioned files -> one `hits.parquet`, with SQL's types and lower-case names."""
     import glob, pyarrow as pa, pyarrow.compute as pc, pyarrow.parquet as pq
-    out = data.rstrip("/") + "-bench"
+    out, codec, rows = layout(data)
     os.makedirs(out, exist_ok=True)
     def typed(t):
         cols = {}
@@ -81,28 +92,28 @@ def prepare_hits(data):
             cols[f.name.lower()] = c
         return pa.table(cols)
     files = sorted(glob.glob(os.path.join(data, "hits_*.parquet")), key=lambda f: int(f.rsplit("_", 1)[1].split(".")[0]))
-    with pq.ParquetWriter(os.path.join(out, "hits.parquet"), typed(pq.ParquetFile(files[0]).schema_arrow.empty_table()).schema, compression="snappy") as w:
+    with pq.ParquetWriter(os.path.join(out, "hits.parquet"), typed(pq.ParquetFile(files[0]).schema_arrow.empty_table()).schema, compression=codec) as w:
         for f in files:
-            for b in pq.ParquetFile(f).iter_batches(batch_size=122_880):
-                w.write_table(typed(pa.Table.from_batches([b])), row_group_size=122_880)
+            for b in pq.ParquetFile(f).iter_batches(batch_size=rows):
+                w.write_table(typed(pa.Table.from_batches([b])), row_group_size=rows)
             print("prepared", f, flush=True)
     return out
 
 
 def prepare(data):
-    """tpchgen Parquet -> money as DOUBLE, strings as plain strings (not string_view, which Bodo can't read), 122,880-row row groups, Snappy (as tpchgen writes).
+    """tpchgen Parquet -> money as DOUBLE, strings as plain strings (not string_view, which Bodo can't read), in `--layout`'s codec and row groups.
     Also a copy with upper-case column names, which Bodo's TPC-H code expects (renaming on read
     breaks its filter pushdown)."""
     import pyarrow as pa, pyarrow.parquet as pq
-    out = data.rstrip("/") + "-bench"
+    out, codec, rows = layout(data)
     for folder, name in [(out, str), (out + "-upper", str.upper)]:
         os.makedirs(folder, exist_ok=True)
         for t in TABLES:
             f = pq.ParquetFile(os.path.join(data, f"{t}.parquet"))
             schema = pa.schema([pa.field(name(x.name), pa.float64() if pa.types.is_decimal(x.type) else pa.string() if pa.types.is_string_view(x.type) else x.type) for x in f.schema_arrow])
-            with pq.ParquetWriter(os.path.join(folder, f"{t}.parquet"), schema, compression="snappy") as w:
-                for b in f.iter_batches(batch_size=122_880):
-                    w.write_table(pa.Table.from_batches([b.rename_columns(schema.names)]).cast(schema), row_group_size=122_880)
+            with pq.ParquetWriter(os.path.join(folder, f"{t}.parquet"), schema, compression=codec) as w:
+                for b in f.iter_batches(batch_size=rows):
+                    w.write_table(pa.Table.from_batches([b.rename_columns(schema.names)]).cast(schema), row_group_size=rows)
             print("prepared", folder, t, flush=True)
     return out
 
@@ -149,6 +160,15 @@ if engine.startswith("duckdb"):
     for q in queries:
         report(q, lambda: con.sql(qs[str(q)]).to_arrow_table())
 
+elif engine == "quixote":
+    import importlib.metadata, quixote
+    for t in T:
+        quixote.register(t, quixote.scan_parquet(path(t)))
+    print(json.dumps({"load": 0, "version": importlib.metadata.version("quixote-engine")}), flush=True)
+    qs = json.load(open(os.path.join(repos, "sql.json")))
+    for q in queries:
+        report(q, lambda: quixote.sql(qs[str(q)]).to_arrow())
+
 elif engine.startswith("clickhouse"):
     import re, shutil, subprocess, tempfile, pyarrow as pa, pyarrow.parquet as pq
     qs = json.load(open(os.path.join(repos, "sql.json")))
@@ -189,7 +209,7 @@ elif engine.startswith("pondra"):
     qs = json.load(open(os.path.join(repos, "sql.json")))
     def run(sql):
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=3600)
-        c.request("POST", "/sql?format=arrow", sql.encode())
+        c.request("POST", "/sql?format=arrow", sql.encode(), json.loads(os.environ["PONDRA_OWNER"]))
         r = c.getresponse(); body = r.read()
         assert r.status == 200, body[:300]
         return pa.ipc.open_stream(body).read_all()
@@ -294,25 +314,27 @@ def duckdb_views():
     return con
 
 
-def pondra_lake():
-    """Load the data into a new Pondra lake: one CREATE TABLE … AS per table, as a user would."""
+def pondra_lake(kind="TABLE"):
+    """The data in a new Pondra lake: one CREATE TABLE … AS per table, as a user would, or a VIEW on each file."""
     sys.path.insert(0, os.path.join(HERE, ".."))
     import harness
     lake = tempfile.mkdtemp(prefix="pondra-tpch-")
     t0 = time.time()
     for t in tables():
-        subprocess.run([harness.BIN, "sql", "--dir", lake, f"CREATE TABLE {t} AS SELECT * FROM '{os.path.join(A.data, t)}.parquet'"], check=True, capture_output=True)
+        subprocess.run([harness.BIN, "sql", "--dir", lake, f"CREATE {kind} {t} AS SELECT * FROM '{os.path.join(A.data, t)}.parquet'"], check=True, capture_output=True)
     return lake, time.time() - t0
 
 
-def pondra_up(lake, hot, qs):
-    """Start a node on the lake. With `hot`, run every query once and wait for the columns they
+def pondra_up(lake, hot, qs, files=False):
+    """Start a node on the lake, one of views on `files` as this program's own. With `hot`, run every query once and wait for the columns they
     read to be in memory; returns how long that took."""
     import harness, re
     harness.A = argparse.Namespace(s3=False, keep=False)
     env = {} if hot and A.hot_gb is None else {"PONDRA_HOT_GB": str(A.hot_gb) if hot else "0"}  # (none: the node's own, half of RAM)
+    if files:
+        env["PONDRA_OWNER_KEY"] = OWNER["x-pondra-owner"]
     node = harness.Node(lake, A.port, env=env, **dict(f.split("=", 1) for f in A.flag)).start()
-    harness.call(A.port, "POST", "/tier", timeout=3600)  # (merges and sealing done before timing)
+    harness.call(A.port, "POST", "/tier", timeout=3600, headers=OWNER)  # (merges and sealing done before timing)
     t0 = time.time()
     if hot:
         for run in range(2):  # (the cache takes a file the second time a scan wants it)
@@ -332,19 +354,22 @@ def run():
     qs = list(sql_queries(A.queries))
     results, info = {}, {}
     engines = A.engines.split(",")
-    lake = None
-    if any(e.startswith("pondra") for e in engines):
+    lake = views = None
+    if {"pondra", "pondra-cold"} & {*engines}:
         lake, load = pondra_lake()
         info["pondra_load_s"] = round(load, 1)
+    if "pondra-files" in engines:
+        views, _ = pondra_lake("VIEW")
     for engine in engines:
         env = dict(os.environ)
         python = {"daft": A.daft_python, "bodo": A.bodo_python}.get(engine, sys.executable)
         env["CLICKHOUSE"] = A.clickhouse
         if engine.startswith("pondra"):
-            node, warm = pondra_up(lake, engine == "pondra", sql_queries(A.queries))
+            files = engine == "pondra-files"
+            node, warm = pondra_up(views if files else lake, engine == "pondra", sql_queries(A.queries), files)
             if engine == "pondra":
                 info["pondra_warm_s"] = round(warm, 1)
-            env["PONDRA_PORT"] = str(A.port)
+            env.update(PONDRA_PORT=str(A.port), PONDRA_OWNER=json.dumps(OWNER))
         print(f"== {engine}", flush=True)
         t = time.time()
         results[engine] = run_engine(engine, python, qs, env)
@@ -355,8 +380,8 @@ def run():
         info[f"{engine}_wall_s"] = round(time.time() - t, 1)
         if engine.startswith("pondra"):
             node.kill()
-    if lake:
-        subprocess.run(["rm", "-rf", lake])
+    for made in filter(None, (lake, views)):
+        subprocess.run(["rm", "-rf", made])
     table, told = {}, sql_queries(A.queries)
     con = duckdb_views() if "duckdb" in engines else None
     for engine, rs in results.items():
@@ -376,14 +401,15 @@ def run():
         table[engine] = row
     out = {"suite": A.suite, "data": A.data, "sf": A.sf, "cores": os.cpu_count(), "runs": A.runs, "info": info, "results": table}
     json.dump(out, open(A.out, "w"), indent=1)
-    print(f"\n{'':6}" + "".join(f"{e:>12}" for e in table))
+    wide = {e: max(12, len(e) + 2) for e in table}
+    print(f"\n{'':6}" + "".join(f"{e:>{wide[e]}}" for e in table))
     for q in qs:
         cells = []
         for e in table:
             v = table[e][q]
-            cells.append(f"{v['hot']:>11.3f}{ {'same': ' ', 'unchecked': ' ', 'wrong': '!'}.get(v['answer'], '~')}" if "hot" in v else f"{'FAIL':>12}")
+            cells.append(f"{v['hot']:>{wide[e] - 1}.3f}{ {'same': ' ', 'unchecked': ' ', 'wrong': '!'}.get(v['answer'], '~')}" if "hot" in v else f"{'FAIL':>{wide[e]}}")
         print(f"q{q:<5}" + "".join(cells))
-    print(f"{'total':6}" + "".join(f"{(table[e]['total_hot'] or float('nan')):>12.2f}" for e in table))
+    print(f"{'total':6}" + "".join(f"{(table[e]['total_hot'] or float('nan')):>{wide[e]}.2f}" for e in table))
     print(json.dumps(info))
     bad = False
     for e in table if con else ():
@@ -401,7 +427,8 @@ if __name__ == "__main__":
     ap.add_argument("--suite", choices=["tpch", "clickbench"], default="tpch")
     ap.add_argument("--data", required=True)
     ap.add_argument("--sf", type=float, default=1)
-    ap.add_argument("--engines", default="duckdb,duckdb-native,clickhouse,clickhouse-native,pondra,pondra-cold,polars,polars-streaming,daft,bodo")
+    ap.add_argument("--layout", default=LAYOUT, help="prepare: the files' codec and rows a row group, e.g. zstd-65536")
+    ap.add_argument("--engines", default="duckdb,duckdb-native,clickhouse,clickhouse-native,quixote,pondra,pondra-cold,pondra-files,polars,polars-streaming,daft,bodo")
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--timeout", type=int, default=600, help="seconds per query at most")
     ap.add_argument("--queries", default=os.path.expanduser("~/tpch/queries"))
