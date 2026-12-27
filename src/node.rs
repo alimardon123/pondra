@@ -4174,6 +4174,10 @@ mod tests {
             assert!(shown_names.contains(&"tm".to_string()) && !shown_names.contains(&"noop".to_string()), "the lake's table macro, not its procedure");
             let one = shown_by("SHOW FUNCTIONS LIKE 'twi%'").await;
             assert_eq!(one.into_iter().collect::<Vec<_>>(), vec![vec!["twice", "bigint", "[x]", "[bigint]", "SCALAR", "", ""].into_iter().map(String::from).collect::<Vec<_>>()]);
+            // (a built-in says what `pondra.functions` says of it, not DataFusion's text)
+            let left = &crate::function_texts::TEXTS["left"];
+            let lefts = shown_by("SHOW FUNCTIONS LIKE 'left'").await;
+            assert!(!lefts.is_empty() && lefts.iter().all(|r| r[5] == left.about && Some(r[6].as_str()) == left.example), "{lefts:?}");
             // (the built-ins are kept for the lake (`pg_catalog::Listed`), its own functions read fresh: one made since is listed once)
             let sql = "CREATE FUNCTION thrice(x BIGINT) RETURNS BIGINT RETURN x * 3";
             let text = crate::routines::expand_front(&app.lake, sql, scope).await.unwrap().text;

@@ -51,6 +51,10 @@ Add a column to the members, and old rows read it as `NULL`:
 <Ways
   sql={`-- An email for each member, empty for the rows there
     ALTER TABLE members ADD COLUMN email VARCHAR;`}
+  python={`# An email for each member, empty for the rows there
+    db.alter_table("members", add_column={"email": "VARCHAR"})`}
+  javascript={`// An email for each member, empty for the rows there
+    await db.alterTable("members", { addColumn: { email: "VARCHAR" } });`}
 />
 
 ```text
@@ -172,9 +176,18 @@ where a constant gives them all the same.
 **When to use it:** a new field for the rows that already exist, such as a score.
 
 <Ways
-  ours
   sql={`-- A score for each member, placed after the name
     ALTER TABLE members ADD COLUMN score INT NOT NULL DEFAULT 0 AFTER name;`}
+  python={`# A score for each member, placed after the name
+    db.alter_table(
+        "members",
+        add_column={"score": "INT NOT NULL DEFAULT 0 AFTER name"},
+    )`}
+  javascript={`// A score for each member, placed after the name
+    await db.alterTable("members", {
+      addColumn: { score: "INT NOT NULL DEFAULT 0 AFTER name" },
+    });`}
+  ours
 />
 
 ```text
@@ -226,6 +239,10 @@ SELECT * FROM crew ORDER BY id;
 <Ways
   sql={`-- Plans are no longer kept for members
     ALTER TABLE members DROP COLUMN plan;`}
+  python={`# Plans are no longer kept for members
+    db.alter_table("members", drop_column="plan")`}
+  javascript={`// Plans are no longer kept for members
+    await db.alterTable("members", { dropColumn: "plan" });`}
 />
 
 ```text
@@ -249,6 +266,10 @@ rewritten to read the new name.
 <Ways
   sql={`-- The city is the town each member lives in
     ALTER TABLE members RENAME COLUMN city TO town;`}
+  python={`# The city is the town each member lives in
+    db.alter_table("members", rename_column={"city": "town"})`}
+  javascript={`// The city is the town each member lives in
+    await db.alterTable("members", { renameColumn: { city: "town" } });`}
 />
 
 ```text
@@ -273,6 +294,10 @@ of Delta and Iceberg all follow the new order.
 <Ways
   sql={`-- The city comes first, next to the id
     ALTER TABLE members ALTER COLUMN city FIRST;`}
+  python={`# The city comes first, next to the id
+    db.alter_table("members", move_column={"city": "first"})`}
+  javascript={`// The city comes first, next to the id
+    await db.alterTable("members", { moveColumn: { city: "first" } });`}
 />
 
 ```text
@@ -297,6 +322,10 @@ Any other change writes each value again, cast to the new type. `USING` says how
 <Ways
   sql={`-- Ages can now go past the INT range
     ALTER TABLE members ALTER COLUMN age TYPE BIGINT;`}
+  python={`# Ages can now go past the INT range
+    db.alter_table("members", alter_type={"age": "BIGINT"})`}
+  javascript={`// Ages can now go past the INT range
+    await db.alterTable("members", { alterType: { age: "BIGINT" } });`}
   after={`SELECT column_name, data_type
     FROM information_schema.columns
     WHERE table_name = 'members' AND column_name = 'age'`}
@@ -349,6 +378,10 @@ a row that leaves the column out gets `NULL`. Neither changes the rows already t
 <Ways
   sql={`-- New members start on the pro plan
     ALTER TABLE members ALTER COLUMN plan SET DEFAULT 'pro';`}
+  python={`# New members start on the pro plan
+    db.alter_table("members", set_default={"plan": lit("pro")})`}
+  javascript={`// New members start on the pro plan
+    await db.alterTable("members", { setDefault: { plan: lit("pro") } });`}
   after={`SELECT column_name, column_default
     FROM information_schema.columns
     WHERE table_name = 'members' AND column_name = 'plan'`}
@@ -402,6 +435,10 @@ there (`23502`). `DROP NOT NULL` lifts the rule. To make a column an identity, w
 <Ways
   sql={`-- Every member has a city, so the column can require one
     ALTER TABLE members ALTER COLUMN city SET NOT NULL;`}
+  python={`# Every member has a city, so the column can require one
+    db.alter_table("members", set_not_null="city")`}
+  javascript={`// Every member has a city, so the column can require one
+    await db.alterTable("members", { setNotNull: "city" });`}
   after={`SELECT column_name, is_nullable
     FROM information_schema.columns
     WHERE table_name = 'members' AND column_name = 'city'`}
@@ -463,6 +500,15 @@ already there first, and nothing is added if two share a value (`23505`).
 <Ways
   sql={`-- No two members share a name
     ALTER TABLE members ADD CONSTRAINT members_name_key UNIQUE (name);`}
+  python={`# No two members share a name
+    db.alter_table(
+        "members",
+        add_constraint={"members_name_key": "UNIQUE (name)"},
+    )`}
+  javascript={`// No two members share a name
+    await db.alterTable("members", {
+      addConstraint: { members_name_key: "UNIQUE (name)" },
+    });`}
   after={`SELECT constraint_name, constraint_type
     FROM information_schema.table_constraints
     WHERE table_name = 'members'
@@ -488,6 +534,15 @@ and the statement is refused (`23514`) if one of them breaks it.
 <Ways
   sql={`-- An age is never negative
     ALTER TABLE members ADD CONSTRAINT members_age_check CHECK (age >= 0);`}
+  python={`# An age is never negative
+    db.alter_table(
+        "members",
+        add_constraint={"members_age_check": "CHECK (age >= 0)"},
+    )`}
+  javascript={`// An age is never negative
+    await db.alterTable("members", {
+      addConstraint: { members_age_check: "CHECK (age >= 0)" },
+    });`}
   after={`SELECT constraint_name, constraint_type
     FROM information_schema.table_constraints
     WHERE table_name = 'members'
@@ -518,6 +573,20 @@ an existing key later. [CREATE TABLE](/pondra/sql/create-table/#references) has 
     ALTER TABLE members
       ADD CONSTRAINT members_team_fk
       FOREIGN KEY (team_id) REFERENCES teams (id);`}
+  python={`# A member's team must be a team that exists
+    db.alter_table(
+        "members",
+        add_constraint={
+            "members_team_fk": "FOREIGN KEY (team_id) "
+            "REFERENCES teams (id)",
+        },
+    )`}
+  javascript={`// A member's team must be a team that exists
+    await db.alterTable("members", {
+      addConstraint: {
+        members_team_fk: "FOREIGN KEY (team_id) REFERENCES teams (id)",
+      },
+    });`}
   after={`SELECT constraint_name, constraint_type
     FROM information_schema.table_constraints
     WHERE table_name = 'members'
@@ -605,13 +674,22 @@ counting.
 **When to use it:** a rule's name that the team has agreed to change.
 
 <Ways
-  ours
   sql={`-- The key is named after the id
     ALTER TABLE members RENAME CONSTRAINT members_pkey TO members_id_key;`}
+  python={`# The key is named after the id
+    db.alter_table(
+        "members",
+        rename_constraint={"members_pkey": "members_id_key"},
+    )`}
+  javascript={`// The key is named after the id
+    await db.alterTable("members", {
+      renameConstraint: { members_pkey: "members_id_key" },
+    });`}
   after={`SELECT constraint_name, constraint_type
     FROM information_schema.table_constraints
     WHERE table_name = 'members'
     ORDER BY constraint_name`}
+  ours
 />
 
 ```text
@@ -632,6 +710,12 @@ counting.
 <Ways
   sql={`-- Shifts may be longer than a day now
     ALTER TABLE shifts DROP CONSTRAINT shifts_hours_check;`}
+  python={`# Shifts may be longer than a day now
+    db.alter_table("shifts", drop_constraint="shifts_hours_check")`}
+  javascript={`// Shifts may be longer than a day now
+    await db.alterTable("shifts", {
+      dropConstraint: "shifts_hours_check",
+    });`}
   after={`SELECT constraint_name, constraint_type
     FROM information_schema.table_constraints
     WHERE table_name = 'shifts'
@@ -657,6 +741,15 @@ counting.
 <Ways
   sql={`-- New files are sorted by city, then by team
     ALTER TABLE members CLUSTER BY (city, team_id);`}
+  python={`# New files are sorted by city, then by team
+    db.alter_table(
+        "members",
+        set={"cluster_by": ["city", "team_id"]},
+    )`}
+  javascript={`// New files are sorted by city, then by team
+    await db.alterTable("members", {
+      set: { cluster_by: ["city", "team_id"] },
+    });`}
   after={`SHOW CREATE TABLE members`}
 />
 
@@ -718,6 +811,18 @@ them. `RESET (option, …)` takes an option away, and the table has its default 
 <Ways
   sql={`-- Members are published to Delta, with a month of past kept
     ALTER TABLE members SET (publish = delta, retention = '30 days');`}
+  python={`# Members are published to Delta, with a month of past kept
+    db.alter_table(
+        "members",
+        set={
+            "publish": "delta",
+            "retention": "30 days",
+        },
+    )`}
+  javascript={`// Members are published to Delta, with a month of past kept
+    await db.alterTable("members", {
+      set: { publish: "delta", retention: "30 days" },
+    });`}
   after={`SHOW CREATE TABLE members`}
 />
 
@@ -777,6 +882,10 @@ the table follows it to the new name, and so do its grants. `WITH (binding = 'na
 <Ways
   sql={`-- The members are the people of the club
     ALTER TABLE members RENAME TO people;`}
+  python={`# The members are the people of the club
+    db.alter_table("members", rename_to="people")`}
+  javascript={`// The members are the people of the club
+    await db.alterTable("members", { renameTo: "people" });`}
   then={`-- The same rows, under the new name
     SELECT *
     FROM people
@@ -858,6 +967,17 @@ constraint or `SET NOT NULL` runs its actions one after another, and those befor
     ALTER TABLE members
       ADD COLUMN email VARCHAR,
       DROP COLUMN plan;`}
+  python={`# Email replaces the plan, in one commit
+    db.alter_table(
+        "members",
+        add_column={"email": "VARCHAR"},
+        drop_column="plan",
+    )`}
+  javascript={`// Email replaces the plan, in one commit
+    await db.alterTable("members", {
+      addColumn: { email: "VARCHAR" },
+      dropColumn: "plan",
+    });`}
 />
 
 ```text

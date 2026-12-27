@@ -26,6 +26,10 @@ Drop the `returns` table:
 <Ways
   sql={`-- The returns are no longer kept in this table
     DROP TABLE returns;`}
+  python={`# The returns are no longer kept in this table
+    db.drop_table("returns")`}
+  javascript={`// The returns are no longer kept in this table
+    await db.dropTable("returns");`}
   ours
 />
 
@@ -101,6 +105,10 @@ A list of names drops all of them in one commit, or none of them. If one name is
 <Ways
   sql={`-- Retire the returns and the staging table together
     DROP TABLE returns, staging;`}
+  python={`# Retire the returns and the staging table together
+    db.drop_table(["returns", "staging"])`}
+  javascript={`// Retire the returns and the staging table together
+    await db.dropTable(["returns", "staging"]);`}
   ours
 />
 
@@ -122,6 +130,10 @@ A list of names drops all of them in one commit, or none of them. If one name is
 <Ways
   sql={`-- Drop the staging table if it is there; sessions was never made
     DROP TABLE IF EXISTS staging, sessions;`}
+  python={`# Drop the staging table if it is there; sessions was never made
+    db.drop_table(["staging", "sessions"], if_exists=True)`}
+  javascript={`// Drop the staging table if it is there; sessions was never made
+    await db.dropTable(["staging", "sessions"], { ifExists: true });`}
   ours
 />
 
@@ -145,6 +157,10 @@ and the error names the view.
 <Ways
   sql={`-- Drop the orders, and the view that reads them
     DROP TABLE orders CASCADE;`}
+  python={`# Drop the orders, and the view that reads them
+    db.drop_table("orders", cascade=True)`}
+  javascript={`// Drop the orders, and the view that reads them
+    await db.dropTable("orders", { cascade: true });`}
   ours
 />
 
@@ -166,6 +182,10 @@ and the error names the view.
 <Ways
   sql={`-- Drop the staging table, and keep nothing of it
     DROP TABLE staging PURGE;`}
+  python={`# Drop the staging table, and keep nothing of it
+    db.drop_table("staging", purge=True)`}
+  javascript={`// Drop the staging table, and keep nothing of it
+    await db.dropTable("staging", { purge: true });`}
   ours
 />
 
