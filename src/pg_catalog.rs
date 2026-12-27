@@ -2269,7 +2269,7 @@ impl Named {
         let (schema, name) = schema_and_name(&self.l, name)?;
         let at = |schema: &str| self.oids.get(&(schema.to_string(), name.clone())).copied();
         match schema {
-            Some(s) => at(&s),
+            Some(s) => at(if s == crate::text::TEMP { TEMP } else { &s }), // (`pg_temp.t`: the session's own, as its schema is shown)
             None => std::iter::once("").chain(self.l.visible.schemas.iter().map(String::as_str)).find_map(at),
         }
     }
@@ -2641,7 +2641,8 @@ fn serial_sequence(l: &Lakes, relations: &Named, table: &str, column: &str) -> d
         return Err(refused("42703", format!("column \"{column}\" of relation \"{}\" does not exist", rel.name)));
     }
     let sequence = rel.identity.get(column).and_then(|id| l.sequences.iter().find(|q| q.lake_name == id.sequence));
-    Ok(sequence.map(|q| crate::objects::name_sql(&format!("{}.{}", q.schema, q.name))))
+    // (one of the session's own as `pg_temp.s`, the name `nextval` and `setval` read)
+    Ok(sequence.map(|q| crate::objects::name_sql(&format!("{}.{}", if q.schema == TEMP { crate::text::TEMP } else { &q.schema }, q.name))))
 }
 
 /// A column's identity options as the JSON Postgres's query gives (`identity_of`): its sequence's
