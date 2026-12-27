@@ -49,10 +49,6 @@ static REFUSED: &[Refused] = &[
     refused(&["ALTER", "TOKEN"], "{} isn't supported: a token is never changed; CREATE TOKEN name FOR u makes a new one, and DROP TOKEN name FOR u ends the old"),
     refused(&["EXPORT", "DATABASE"], PORTABLE),
     refused(&["IMPORT", "DATABASE"], PORTABLE),
-    refused(&["CREATE", "TEMP", "SEQUENCE"], TEMP_SEQUENCE),
-    refused(&["CREATE", "TEMPORARY", "SEQUENCE"], TEMP_SEQUENCE),
-    refused(&["CREATE", "OR", "REPLACE", "TEMP", "SEQUENCE"], TEMP_SEQUENCE),
-    refused(&["CREATE", "OR", "REPLACE", "TEMPORARY", "SEQUENCE"], TEMP_SEQUENCE),
     refused(&["CREATE", "TEMP", "EXTERNAL", "TABLE"], TEMP_EXTERNAL),
     refused(&["CREATE", "TEMPORARY", "EXTERNAL", "TABLE"], TEMP_EXTERNAL),
     refused(&["CREATE", "OR", "REPLACE", "TEMP", "EXTERNAL", "TABLE"], TEMP_EXTERNAL),
@@ -60,7 +56,6 @@ static REFUSED: &[Refused] = &[
 ];
 
 const PORTABLE: &str = "EXPORT DATABASE and IMPORT DATABASE are not supported yet: BACKUP DATABASE TO 'place' copies a database (RESTORE DATABASE name FROM 'place' brings it back), and COPY t TO 'dir/t.parquet' (FORMAT parquet) writes a table's rows";
-const TEMP_SEQUENCE: &str = "{} isn't taken yet: a sequence is the lake's (CREATE SEQUENCE)";
 const TEMP_EXTERNAL: &str = "{}: make a temporary view of the files instead (CREATE TEMP VIEW t AS SELECT * FROM read_parquet('…'))";
 
 /// A refused entry of the core's, saying `says` (0A000).
@@ -100,6 +95,10 @@ static ENTRIES: &[Statement] = &[
     entry(&["DROP", "TOKEN"], crate::users::read, "drops a token"),
     entry(&["CREATE", "SEQUENCE"], crate::seq::read, "a sequence: numbers in order, nextval('s') (Postgres's)").example(&["CREATE SEQUENCE s_{n} START 5 INCREMENT 2", "CREATE TABLE t_{n} (v BIGINT)", "INSERT INTO t_{n} SELECT nextval('s_{n}')", "INSERT INTO t_{n} SELECT nextval('s_{n}')", "SELECT max(v) AS v FROM t_{n}"]),
     entry(&["CREATE", "OR", "REPLACE", "SEQUENCE"], crate::seq::read, "a sequence, in place of one of its name").example(&["CREATE SEQUENCE s_{n}", "CREATE OR REPLACE SEQUENCE s_{n} START 20", "CREATE TABLE t_{n} (v BIGINT)", "INSERT INTO t_{n} SELECT nextval('s_{n}')", "SELECT v FROM t_{n}"]),
+    entry(&["CREATE", "TEMP", "SEQUENCE"], crate::seq::read, "a sequence of the session's").example(&["CREATE TEMP SEQUENCE s_{n} START 5", "SELECT nextval('s_{n}') AS n"]),
+    entry(&["CREATE", "TEMPORARY", "SEQUENCE"], crate::seq::read, "a sequence of the session's").example(&["CREATE TEMPORARY SEQUENCE s_{n} START 5", "SELECT nextval('s_{n}') AS n"]),
+    entry(&["CREATE", "OR", "REPLACE", "TEMP", "SEQUENCE"], crate::seq::read, "a sequence of the session's, in place of one of its name").example(&["CREATE TEMP SEQUENCE s_{n}", "CREATE OR REPLACE TEMP SEQUENCE s_{n} START 5", "SELECT nextval('s_{n}') AS n"]),
+    entry(&["CREATE", "OR", "REPLACE", "TEMPORARY", "SEQUENCE"], crate::seq::read, "a sequence of the session's, in place of one of its name").example(&["CREATE TEMPORARY SEQUENCE s_{n}", "CREATE OR REPLACE TEMPORARY SEQUENCE s_{n} START 5", "SELECT nextval('s_{n}') AS n"]),
     entry(&["ALTER", "SEQUENCE"], crate::seq::read, "a sequence's options, its next value (RESTART) or its name").example(&["CREATE SEQUENCE s_{n}", "ALTER SEQUENCE s_{n} RESTART WITH 100", "CREATE TABLE t_{n} (v BIGINT)", "INSERT INTO t_{n} SELECT nextval('s_{n}')", "SELECT v FROM t_{n}"]),
     entry(&["DROP", "SEQUENCE"], crate::seq::read, "drops sequences").example(&["CREATE SEQUENCE s_{n} START 7", "DROP SEQUENCE s_{n}", "CREATE SEQUENCE s_{n} START 9", "CREATE TABLE t_{n} (v BIGINT)", "INSERT INTO t_{n} SELECT nextval('s_{n}')", "SELECT v FROM t_{n}"]),
     entry(&["COMMENT", "ON"], comment, "a comment on an object (COMMENT ON TABLE t IS 'text'), or none (IS NULL)").example(&["CREATE TABLE t_{n} (a BIGINT)", "COMMENT ON TABLE t_{n} IS 'a note'", "SELECT comment FROM pondra.objects WHERE kind = 'table' AND name = 't_{n}'"]),
@@ -609,7 +608,6 @@ mod tests {
             ("CREATE OR REPLACE DATABASE d", "CREATE OR REPLACE DATABASE: replacing one would drop everything in it"),
             ("create or replace role r", "CREATE OR REPLACE ROLE: replacing one would drop the rights given to it"),
             ("CREATE OR REPLACE TYPE mood AS ENUM ('x')", "keep their labels"),
-            ("create temp sequence s", "CREATE TEMP SEQUENCE isn't taken yet"),
             ("CREATE TEMPORARY EXTERNAL TABLE t STORED AS CSV LOCATION 'a.csv'", "CREATE TEMPORARY EXTERNAL TABLE: make a temporary view"),
             ("EXPORT DATABASE 'out'", "BACKUP DATABASE TO 'place'"),
             ("ALTER TOKEN t FOR USER u", "ALTER TOKEN isn't supported: a token is never changed"),

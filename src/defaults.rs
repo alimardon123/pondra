@@ -296,7 +296,7 @@ pub async fn changed(lake: &Lake, table: &str, m: &mut TableMeta, column: &str, 
         Change::Default(Some(expr)) => {
             let sql_type = m.col(&stored).map(|c| c.dtype.clone()).unwrap_or_default();
             validate(column, &sql_type, &expr).await?;
-            crate::seq::named_exist(lake, &expr).await?; // (DEFAULT nextval('s'): s is there)
+            crate::seq::named_exist(lake, &expr, false).await?; // (DEFAULT nextval('s'): s is there)
             m.set_default(&stored, Some(expr));
         }
         Change::NotNull(false) => {

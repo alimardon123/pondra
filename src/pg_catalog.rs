@@ -919,7 +919,7 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
     let (temp_tables, temp_views) = crate::temp::listed();
     for (name, meta) in temp_tables {
         // (a temporary table is shown as a lake table is: its key, NOT NULL, defaults and checks)
-        rels.push(Rel { oid: oid("tmp", &name), schema: TEMP.into(), name, kind: 'r', read_as_view: false, columns: table_columns(&meta, &mut read), key: meta.key.clone(), key_name: meta.key_name.clone(), sql: None, identity: Default::default(), constraints: vec![], checks: meta.checks.clone(), unproven: unproven_of(&meta), typed: held_types(&meta).collect(), comment: None, comments: BTreeMap::new(), rows: Some(0), bytes: 0 });
+        rels.push(Rel { oid: oid("tmp", &name), schema: TEMP.into(), name, kind: 'r', read_as_view: false, columns: table_columns(&meta, &mut read), key: meta.key.clone(), key_name: meta.key_name.clone(), sql: None, identity: meta.list().columns.iter().filter_map(|c| Some((c.name.clone(), c.identity.clone()?))).collect(), constraints: meta.constraints.clone(), checks: meta.checks.clone(), unproven: unproven_of(&meta), typed: held_types(&meta).collect(), comment: None, comments: BTreeMap::new(), rows: Some(0), bytes: 0 });
     }
     for (name, sql) in temp_views {
         rels.push(Rel { oid: oid("tmp", &name), schema: TEMP.into(), name, kind: 'v', read_as_view: false, columns: vec![], key: vec![], key_name: String::new(), sql: Some(sql), identity: Default::default(), constraints: vec![], checks: vec![], unproven: vec![], typed: BTreeMap::new(), comment: None, comments: BTreeMap::new(), rows: Some(0), bytes: 0 });
@@ -935,6 +935,11 @@ async fn lakes_body(lake: &Lake, user: &str, columns: bool, counts: bool, texts:
         }
         let (schema, short) = crate::text::split(name);
         sequences.push(SeqRel { oid: oid("sq", name), lake_name: name.into(), schema: schema.into(), name: short.into(), table: crate::seq::table_of(&seq).map(String::from), shape, last: seq.called.then_some(seq.last) });
+    }
+    // (the session's own, beside its tables)
+    for (name, seq) in crate::temp::sequences() {
+        let short = crate::temp::bare(&name).to_string();
+        sequences.push(SeqRel { oid: oid("sq", &name), schema: TEMP.into(), name: short, table: crate::seq::table_of(&seq).map(|t| crate::text::join(TEMP, t)), shape: crate::seq::shape(&seq.declared)?, last: seq.called.then_some(seq.last), lake_name: name });
     }
     let mut routines: Vec<(u32, String, String, crate::expander::Routine)> = lake.cat.scan::<crate::expander::Routine>("r/", "r0").await?.into_iter().map(|(k, r)| {
         let (s, n) = crate::text::split(&k[2..]);

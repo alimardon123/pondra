@@ -72,7 +72,7 @@ pub enum Change {
     Own { name: String, by: Option<(String, String)>, if_exists: bool },
 }
 
-/// `CREATE [OR REPLACE] SEQUENCE`, `ALTER SEQUENCE` and `DROP SEQUENCE`, by their words: the statements section's
+/// `CREATE [OR REPLACE] [TEMP] SEQUENCE`, `ALTER SEQUENCE` and `DROP SEQUENCE`, by their words: the statements section's
 /// entries' reader (`core_statements.rs`, step 8 PR 8c).
 pub(crate) fn read(w: &mut crate::words::Words) -> anyhow::Result<Stmt> {
     use crate::ddl::Ddl;
@@ -135,12 +135,14 @@ pub(crate) fn read(w: &mut crate::words::Words) -> anyhow::Result<Stmt> {
         w.expect("replace")?;
         true
     };
+    let temporary = w.is("temp") || w.is("temporary");
     w.expect("sequence")?;
     let if_not_exists = w.is("if") && {
         w.expect_all(&["not", "exists"])?;
         true
     };
     let name = w.name()?;
+    let name = if temporary { crate::text::join(crate::text::TEMP, crate::temp::bare(&name)) } else { name }; // (the session's own: `temp::sequence`)
     Ok(match crate::rules::create::options_in(w.rest_upper(), false) {
         _ if replace && if_not_exists => Stmt::Invalid("CREATE OR REPLACE SEQUENCE … IF NOT EXISTS: one or the other".into()),
         Ok((declared, _)) => Stmt::Ddl(vec![Ddl::Sequence(Change::Create { name, declared, replace, if_not_exists })]),
@@ -218,11 +220,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 followed(lake, &[(name.clone(), to.clone())], &[ack]).await;
                 return Ok(j!({"sequence": name, "renamed": to}));
             }
-            let all = [s.declared.clone(), declared.clone()].concat();
-            let shape = shape(&all)?;
-            if let Some(Some(n)) = restart {
-                ensure!((shape.min..=shape.max).contains(&n), crate::codes::coded("22023", format!("RESTART value ({n}) must be between MINVALUE ({}) and MAXVALUE ({})", shape.min, shape.max)));
-            }
+            s.altered(&declared, restart, 0)?; // (refused here by its code: the sequencer's refusal is words)
             submit(lake, Op::Alter { name: name.clone(), declared, restart }).await?;
             Ok(j!({"sequence": name, "altered": true}))
         }
@@ -289,6 +287,9 @@ struct Meant {
 }
 
 impl Meant {
+    /// Is it the session's own (`temp::sequence`)? No other session counts by it, so no leader is asked.
+    fn temporary(&self) -> bool { self.other.is_none() && crate::text::split(&self.name).0 == crate::text::TEMP }
+
     /// The lake it is in, for a statement of `lake`.
     fn home<'a>(&'a self, lake: &'a Lake) -> &'a Lake { self.other.as_ref().map_or(lake, |(_, o)| &**o) }
 
@@ -307,9 +308,11 @@ impl Meant {
         }
     }
 
-    /// `f` on the count of it that the session's transaction keeps, having started it again (`txn::own_counter`). None: it counts for all.
+    /// `f` on the count of it that this session alone goes by: its own sequence's, or the one its transaction keeps of the lake's, having
+    /// started it again (`txn::own_counter`). None: it counts for all.
     fn own<R>(&self, lake: &Lake, f: impl FnOnce(&mut Sequence) -> R) -> Result<Option<R>> {
         match self.other {
+            None if self.temporary() => Ok(crate::temp::counting(&self.name, f)),
             None => crate::txn::own_counter(lake, &self.name, f),
             Some(_) => Ok(None),
         }
@@ -327,8 +330,12 @@ fn in_full(db: &str, name: &str) -> String {
 }
 
 /// The sequence a statement means by `name`: this lake's, or another database's by the name that one is attached under
-/// (`b.s`). Refused as `of_lake` refuses it.
+/// (`b.s`), or the session's own `pg_temp.s`, as a statement's `s` is written where the session has one (`temp::placed`): a name alone
+/// is the lake's, as the DEFAULT of a table of the lake says it. Refused as `of_lake` refuses it.
 async fn meant(lake: &Lake, name: &str) -> Result<Meant> {
+    if let Some(s) = crate::temp::sequence(name) {
+        return Ok(Meant { other: None, name: name.to_string(), s });
+    }
     let (other, local) = crate::ddl::resolve(lake, name).await?;
     let other = other.map(|o| (name.split('.').next().unwrap_or_default().to_string(), o)); // (as `resolve` reads it: the first part names the lake)
     let (name, s) = of_lake(other.as_ref().map_or(lake, |(_, o)| &**o), local, name).await?;
@@ -759,10 +766,15 @@ pub fn put(expr: &str, taken: &mut HashMap<String, std::collections::VecDeque<i6
     }).into_owned()
 }
 
-/// The sequences a default names are there: a table isn't made over a missing one.
-pub async fn named_exist(lake: &Lake, expr: &str) -> Result<()> {
+/// The sequences a default names are there: a table isn't made over a missing one, nor one of the lake's (not `temporary`) over a
+/// session's own.
+pub async fn named_exist(lake: &Lake, expr: &str, temporary: bool) -> Result<()> {
     ensure!(!regex::Regex::new(r"(?i)\bsetval\s*\(").expect("a regex").is_match(expr), crate::codes::coded("0A000", format!("DEFAULT {expr}: a default may take a sequence's next value, not set it")));
     for name in named(expr) {
+        if crate::temp::sequence(&name).is_some() {
+            ensure!(temporary, crate::codes::coded("42P16", format!("DEFAULT {expr}: {name} ends with this session: CREATE TEMP TABLE, or a sequence of the lake's (CREATE SEQUENCE)")));
+            continue;
+        }
         ours(lake, &name).await?;
     }
     Ok(())
@@ -1293,6 +1305,9 @@ async fn current(lake: &Lake, session: &crate::temp::Named, name: Option<&str>) 
 
 /// Is the sequence `m` moved there still, by whatever name, and not gone with its table (nor its database detached)?
 async fn stands(lake: &Lake, m: &Moved) -> Result<bool> {
+    if crate::text::split(&m.sequence).0 == crate::text::TEMP {
+        return Ok(crate::temp::sequences().iter().any(|(name, s)| m.of(None, name, &s.object_id)));
+    }
     let other = match &m.db {
         Some(db) => match crate::ddl::database(lake, db).await? {
             Some(other) => Some(other),
@@ -1317,7 +1332,6 @@ async fn stands(lake: &Lake, m: &Moved) -> Result<bool> {
 /// from. Its `last_value` is the end of the last block a node took, so no value given is past it, as with Postgres's CACHE
 /// (`log_cnt` counts what Postgres logs ahead of its values, which nothing here does). None: no sequence has the name.
 pub(crate) async fn row(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Result<Option<Arc<dyn datafusion::datasource::TableProvider>>> {
-    use datafusion::arrow::{array::{ArrayRef, BooleanArray}, record_batch::RecordBatch};
     if lake.cat.get_raw(&key(name)).await?.is_none() {
         return Ok(None); // (a name of any kind comes here, a file's too)
     }
@@ -1326,9 +1340,15 @@ pub(crate) async fn row(lake: &Lake, name: &str, scope: &crate::rights::Scope) -
     let taking = if scope.whole() { vec![] } else { takers(lake, &name).await? };
     ensure!(read_by(scope, None, table_of(&s).into_iter().chain(taking.iter().map(String::as_str))),
         crate::codes::coded("42501", format!("permission denied for sequence {name}: it is read by whoever holds a privilege on a table that takes values from it")));
+    Ok(Some(told_by(&s)?))
+}
+
+/// `s` as the row that Postgres reads a sequence as.
+pub(crate) fn told_by(s: &Sequence) -> Result<Arc<dyn datafusion::datasource::TableProvider>> {
+    use datafusion::arrow::{array::{ArrayRef, BooleanArray}, record_batch::RecordBatch};
     let number = |n: i64| Arc::new(Int64Array::from(vec![n])) as ArrayRef;
     let row = RecordBatch::try_from_iter([("last_value", number(s.last)), ("log_cnt", number(0)), ("is_called", Arc::new(BooleanArray::from(vec![s.called])) as ArrayRef)])?;
-    Ok(Some(Arc::new(datafusion::datasource::MemTable::try_new(row.schema(), vec![vec![row]])?)))
+    Ok(Arc::new(datafusion::datasource::MemTable::try_new(row.schema(), vec![vec![row]])?))
 }
 
 /// Do `scope`'s rights let it read where a sequence stands whose values go into `tables` (`row`): a scope that reads the whole
@@ -1367,6 +1387,9 @@ async fn set(lake: &Lake, name: &str, value: i64, called: bool, scope: &crate::r
 /// Another database's sequence is asked for as a write of its tables is, before a number of it is taken: that database opens
 /// to the caller (`users::across`) and may be written from here, and a user's grants are those that name its table here.
 async fn may_move(lake: &Lake, at: &Meant, set: bool, scope: &crate::rights::Scope) -> Result<()> {
+    if at.temporary() {
+        return Ok(()); // (the session's own moves for it whatever it may write, as its temporary tables take rows)
+    }
     let call = if set { "setval" } else { "nextval" };
     let refused = |why: &str| crate::codes::coded("42501", format!("permission denied for sequence {}: {call} is {why}", at.said()));
     if scope.asker().is_none() {

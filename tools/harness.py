@@ -24663,7 +24663,7 @@ def sequences():
     fresh = q("SELECT a FROM ser")
     listed = sorted(r["name"] for r in q("SELECT name FROM pondra.objects WHERE kind = 'sequence'"))
     info["owned"] = [no, numbered, undropped, gone, fresh, listed]
-    checks["DROP SEQUENCE refused while a DEFAULT or a table uses it; a missing one, a materialized view's nextval, and TEMP refused; an added identity numbers the rows there and goes on"] = \
+    checks["DROP SEQUENCE refused while a DEFAULT or a table uses it; a missing one, a materialized view's nextval, and TEMP with no session refused; an added identity numbers the rows there and goes on"] = \
         all(r[0] >= 400 for r in no) and numbered == [1, 2]
     checks["an owned sequence: kept with a dropped table and its UNDROP, gone with PURGE, made again with the table; not listed apart"] = \
         undropped == [1, 2, 3] and gone[1] == "42P01" and fresh == [{"a": 1}] and listed == ["c", "e", "o2", "s"]

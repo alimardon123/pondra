@@ -282,7 +282,7 @@ async fn table_def_as_body(lake: &Lake, name: &str, spec: &str, defer: bool, dro
         }
         for (c, expr) in &defaults {
             ensure!(!identity.contains_key(c), "{c} is an identity column: its values come from its sequence, not a DEFAULT");
-            crate::seq::named_exist(lake, expr).await?; // (DEFAULT nextval('s'): s is there)
+            crate::seq::named_exist(lake, expr, false).await?; // (DEFAULT nextval('s'): s is there)
         }
         crate::rules::create::identity_types(&columns, &identity)?;
         crate::defaults::definition(&columns, &defaults, &checks).await?; // (a DEFAULT, a CHECK: as a temporary table's are)
@@ -4285,7 +4285,8 @@ async fn counters(lake: &Lake, tables: &[String]) -> Result<Vec<String>> {
     for t in tables {
         let (other, name) = crate::ddl::resolve(lake, t).await?;
         if crate::temp::own(&Stmt::Delete(t.clone(), None)) {
-            continue; // (the session's own: it has no identity, and hides a table of the lake by its name)
+            out.extend(crate::temp::entry(t, numbered).unwrap_or_default()); // (the session's own, which hides a table of the lake by its name)
+            continue;
         }
         let Some(m) = entry_as_read(lake, other.as_deref(), &name).await? else { continue }; // (none: its DELETE says)
         let ours = numbered(&m);
@@ -5084,7 +5085,6 @@ async fn everywhere(app: &crate::app::App, table: &str, query: &str, job: &str, 
 /// the value is DEFAULT. What each form gives is what Postgres takes (`change::Merge::written` for a MERGE and the INSERT …
 /// ON CONFLICT and OR … forms, `rules::rows::defaulted` for the DEFAULTs in VALUES). A name no lake here holds is Ok: its own path answers.
 pub(crate) async fn identity(lake: &Lake, stmt: &Stmt) -> Result<()> {
-    use crate::rules::keys::{given, set};
     if !matches!(stmt, Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Update(..) | Stmt::Merge(_)) {
         return Ok(());
     }
@@ -5092,6 +5092,13 @@ pub(crate) async fn identity(lake: &Lake, stmt: &Stmt) -> Result<()> {
     // (a name not in a lake here, say an outside catalog's table: its own path takes it)
     let Ok((other, name)) = crate::ddl::resolve(lake, &table).await else { return Ok(()) };
     let Some(meta) = entry_as_read(lake, other.as_deref(), &name).await? else { return Ok(()) }; // (as parsed once a version: `rules` is the memo)
+    always_numbered(&meta, stmt)
+}
+
+/// `identity`'s check for the table whose entry is `meta` (a session's own one too: `temp::statement`).
+pub(crate) fn always_numbered(meta: &TableMeta, stmt: &Stmt) -> Result<()> {
+    use crate::rules::keys::{given, set};
+    let table = stmt.table();
     if !meta.list().columns.iter().any(|c| c.identity.as_ref().is_some_and(|i| i.always)) {
         return Ok(());
     }

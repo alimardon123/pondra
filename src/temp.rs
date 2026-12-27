@@ -19,12 +19,13 @@
 //! client names ends after `PONDRA_SESSION_IDLE_SECS` (3600); a Postgres connection's lasts as long as its
 //! connection, and a script's as the script does (`idles`).
 use crate::ddl::Ddl;
+use crate::seq::{Change, Sequence};
 use crate::text::{mentions, TEMP, TEMP_FIRST};
 use crate::app::App;
 use crate::store::TableMeta;
 use crate::write::Stmt;
 use anyhow::{bail, ensure, Context, Result};
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Int64Array, RecordBatch, TimestampMicrosecondArray};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, TimestampMicrosecondArray};
 use datafusion::arrow::datatypes::{DataType, Int64Type, TimeUnit};
 use datafusion::catalog::{CatalogProvider, MemorySchemaProvider, SchemaProvider, TableProvider};
 use datafusion::common::TableReference;
@@ -149,7 +150,7 @@ const NO_SESSION_FN: &str = "a temporary function is a session's: a Postgres con
 pub(crate) struct Table {
     meta: Arc<TableMeta>, // its definition as a lake table's is (columns, PRIMARY KEY, NOT NULL, DEFAULT, CHECK, the typed columns): every write is checked as a lake table's is
     rules: Arc<crate::rules::Table>, // (its rules, made once at CREATE: every write's rows are shaped for them)
-    rows: Vec<RecordBatch>, // its columns, then its system columns (`sys.rs`)
+    rows: Vec<Part>,
     on_commit: Option<ast::OnCommit>, // what its transaction's end does to it (`at_end`): its rows go (DELETE ROWS), or it does (DROP)
     next: i64,              // the next row id
     version: i64,           // the last change's number (its rows' `_version`)
@@ -160,13 +161,14 @@ fn schema_of(meta: &TableMeta) -> Result<datafusion::arrow::datatypes::SchemaRef
 
 impl Table {
     fn schema(&self) -> Result<datafusion::arrow::datatypes::SchemaRef> { schema_of(&self.meta) }
-    fn bytes(&self) -> usize { self.rows.iter().map(|b| b.get_array_memory_size()).sum() }
+    fn bytes(&self) -> usize { self.rows.iter().map(|p| p.bytes).sum() }
 }
 
 /// One of a session's own objects by its name: what it holds of it, or None. Put in the session (`Session::swap`) it gives back what it
 /// took the place of, so putting back what each change gave, the last first, undoes them (`Sessions::undo`).
 pub(crate) enum Own {
     Table(String, Option<Table>),
+    Sequence(String, Option<Sequence>),
     View(String, Option<String>),
     Routine(String, Option<crate::expander::Routine>),
     Secret(String, Option<crate::ext::Secret>),
@@ -175,7 +177,7 @@ pub(crate) enum Own {
 impl Own {
     fn name(&self) -> &str {
         match self {
-            Own::Table(name, _) | Own::View(name, _) | Own::Routine(name, _) | Own::Secret(name, _) => name,
+            Own::Table(name, _) | Own::Sequence(name, _) | Own::View(name, _) | Own::Routine(name, _) | Own::Secret(name, _) => name,
         }
     }
 
@@ -189,6 +191,7 @@ pub type Settings = std::collections::BTreeMap<String, String>;
 #[derive(Default)]
 pub struct Session {
     tables: HashMap<String, Table>,
+    sequences: std::collections::BTreeMap<String, Sequence>, // CREATE TEMP SEQUENCE, and those its tables' identity columns count in (`owned` says whose)
     views: HashMap<String, String>,
     routines: HashMap<String, crate::expander::Routine>, // CREATE TEMP MACRO | FUNCTION: SQL's, expanded where called (`routines` below)
     secrets: std::collections::BTreeMap<String, crate::ext::Secret>, // (CREATE TEMPORARY SECRET: in memory only)
@@ -225,6 +228,7 @@ impl Session {
                 }
                 swapped!(self.tables, Own::Table, name, new)
             }
+            Own::Sequence(name, new) => swapped!(self.sequences, Own::Sequence, name, new),
             Own::View(name, new) => swapped!(self.views, Own::View, name, new),
             Own::Routine(name, new) => swapped!(self.routines, Own::Routine, name, new),
             Own::Secret(name, new) => swapped!(self.secrets, Own::Secret, name, new),
@@ -235,9 +239,22 @@ impl Session {
     /// transaction the statement is in puts back what was there (`txn::undoes`). Whether something was.
     fn put(&mut self, own: Own) -> bool {
         let was = self.swap(own);
-        let there = !matches!(was, Own::Table(_, None) | Own::View(_, None) | Own::Routine(_, None) | Own::Secret(_, None));
+        let there = !matches!(was, Own::Table(_, None) | Own::Sequence(_, None) | Own::View(_, None) | Own::Routine(_, None) | Own::Secret(_, None));
         crate::txn::undoes(was);
         there
+    }
+
+    /// The sequences that go with its table `name` (its identity columns', and those OWNED BY a column of it).
+    fn sequences_of(&self, name: &str) -> Vec<String> {
+        self.sequences.iter().filter(|(_, s)| crate::seq::table_of(s) == Some(name)).map(|(n, _)| n.clone()).collect()
+    }
+
+    /// Drops its table `name`, and the sequences that go with it. Whether it was there.
+    fn put_away(&mut self, name: &str) -> bool {
+        for sequence in self.sequences_of(name) {
+            self.put(Own::Sequence(sequence, None));
+        }
+        self.put(Own::Table(name.to_string(), None))
     }
 }
 
@@ -395,7 +412,11 @@ impl Sessions {
     /// made ON COMMIT DROP go. (Their rows are the session's memory, so a ROLLBACK empties them as a COMMIT does.)
     pub fn at_end(&self, session: &str) {
         if let Some(x) = self.all.lock().unwrap().get_mut(session) {
-            x.tables.retain(|_, t| t.on_commit != Some(ast::OnCommit::Drop));
+            let gone: Vec<String> = x.tables.iter().filter(|(_, t)| t.on_commit == Some(ast::OnCommit::Drop)).map(|(n, _)| n.clone()).collect();
+            for name in gone {
+                x.sequences_of(&name).iter().for_each(|s| drop(x.sequences.remove(s)));
+                x.tables.remove(&name);
+            }
             for t in x.tables.values_mut().filter(|t| t.on_commit == Some(ast::OnCommit::DeleteRows)) {
                 (t.rows, t.version) = (vec![], t.version + 1);
             }
@@ -430,7 +451,7 @@ impl Sessions {
     /// nodes keeps to this one while it does: `POST /sql` says so (`x-pondra-session: held`).
     pub fn holds(&self, session: &str) -> bool {
         let kept = self.all.lock().unwrap().get(session).is_some_and(|x| {
-            !(x.tables.is_empty() && x.views.is_empty() && x.routines.is_empty() && x.secrets.is_empty() && x.settings.is_empty() && x.prepared.is_empty() && x.variables.is_empty() && x.advisory.is_empty())
+            !(x.tables.is_empty() && x.sequences.is_empty() && x.views.is_empty() && x.routines.is_empty() && x.secrets.is_empty() && x.settings.is_empty() && x.prepared.is_empty() && x.variables.is_empty() && x.advisory.is_empty())
         });
         kept || crate::txn::held(self, session) || self.keepers().iter().any(|k| k.holds(session))
     }
@@ -534,13 +555,13 @@ pub fn holds_secrets() -> bool { mine(|x| Some(!x.secrets.is_empty())).unwrap_or
 /// Does the session hold temporary tables or views? A name in its statements, or in a stored view they read
 /// (`columns_of`), may then stand for one of its own, so what is traced of them is the session's alone
 /// (`pg_types::columns_kept`).
-pub fn holds_relations() -> bool { mine(|x| Some(!x.tables.is_empty() || !x.views.is_empty())).unwrap_or(false) }
+pub fn holds_relations() -> bool { mine(|x| Some(!x.tables.is_empty() || !x.sequences.is_empty() || !x.views.is_empty())).unwrap_or(false) }
 
 /// `DISCARD TEMP`: the session's temporary tables, views, functions and secrets go, as Postgres's drops its temporary
 /// schema; its settings and the rest stay (`set::discard`).
 pub fn discard_temporary(session: &str) -> Result<()> {
     with(session, true, |x| {
-        let tables = x.tables.keys().map(|n| Own::Table(n.clone(), None));
+        let tables = x.tables.keys().map(|n| Own::Table(n.clone(), None)).chain(x.sequences.keys().map(|n| Own::Sequence(n.clone(), None)));
         let rest = x.views.keys().map(|n| Own::View(n.clone(), None)).chain(x.routines.keys().map(|n| Own::Routine(n.clone(), None))).chain(x.secrets.keys().map(|n| Own::Secret(n.clone(), None)));
         tables.chain(rest).collect::<Vec<_>>().into_iter().for_each(|own| {
             x.put(own);
@@ -585,7 +606,7 @@ fn calls(text: &str, f: &str) -> bool {
 }
 
 /// Does `sql` read one of this session's temporary tables or views?
-pub fn mentioned(sql: &str) -> bool { !put_aside() && mine(|x| Some(x.tables.keys().chain(x.views.keys()).any(|t| mentions(sql, t)))).unwrap_or(false) }
+pub fn mentioned(sql: &str) -> bool { !put_aside() && mine(|x| Some(x.tables.keys().chain(x.sequences.keys()).chain(x.views.keys()).any(|t| mentions(sql, t)))).unwrap_or(false) }
 
 /// Does the query `sql` read one of them (`meant`)? `public.t`, and a column of its name, are none. (A match's tables are in its
 /// text's spec, which the parse doesn't say: there any word is one.)
@@ -615,6 +636,11 @@ pub fn own(stmt: &Stmt) -> bool {
         Stmt::Ddl(d) => !d.is_empty() && d.iter().all(|d| match d {
             Ddl::DropTable { name, made_by: None, .. } => has(&s, name, true), // (a failed CREATE TABLE … AS's drop is the lake's table, never a session's)
             Ddl::DropView { name, .. } => has(&s, name, false),
+            Ddl::Sequence(c) => match c {
+                Change::Create { name, .. } => crate::text::split(name).0 == TEMP,
+                Change::Alter { name, .. } | Change::Own { name, .. } => counts(name),
+                Change::Drop { names, .. } => !names.is_empty() && names.iter().all(|n| counts(n)),
+            },
             Ddl::DropSecret { name, .. } => n.at.all.lock().unwrap().get(&s).is_some_and(|x| x.secrets.contains_key(name)),
             Ddl::DropRoutine { name, .. } => n.at.all.lock().unwrap().get(&s).is_some_and(|x| x.routines.contains_key(name)), // (the session's, over the lake's of the name)
             _ => false,
@@ -627,7 +653,7 @@ pub fn own(stmt: &Stmt) -> bool {
 
 /// Is `name` one of the current session's own: a temporary table or view, or a table that its request sent?
 pub fn holds(name: &str) -> bool {
-    !put_aside() && (mine(|x| Some(x.tables.contains_key(name) || x.views.contains_key(name))).unwrap_or(false) || crate::query::SENT.try_with(|t| t.iter().any(|(n, _)| n == name)).unwrap_or(false))
+    !put_aside() && (mine(|x| Some(x.tables.contains_key(name) || x.sequences.contains_key(name) || x.views.contains_key(name))).unwrap_or(false) || crate::query::SENT.try_with(|t| t.iter().any(|(n, _)| n == name)).unwrap_or(false))
 }
 
 /// The lake's table or view `name` as a statement of the session's says it: `public.t` where the session has a `t` of its own.
@@ -694,12 +720,39 @@ pub(crate) fn pass() -> crate::passes::Pass {
     crate::passes::Pass { name: "temp.schema", order: 42, words: vec![TEMP], marks: vec![], literals: false, run: crate::passes::Run::Wants(|sql| crate::text::contains_ci(sql, TEMP)) }
 }
 
+/// The look of `tree_pass` for a text that may count by one of the session's own sequences.
+pub(crate) fn counted_pass() -> crate::passes::Pass {
+    const CALLS: [&str; 3] = ["nextval", "currval", "setval"];
+    let run = |sql: &str| mine(|x| Some(!x.sequences.is_empty())).unwrap_or(false) && crate::text::contains_any_ci(sql, &CALLS);
+    crate::passes::Pass { name: "temp.counted", order: 43, words: CALLS.to_vec(), marks: vec![], literals: false, run: crate::passes::Run::Wants(run) }
+}
+
 /// Before every pass that asks what a statement's table is.
-pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "temp.placed", order: 4, looks: &["temp.schema"], run: tree } }
+pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "temp.placed", order: 4, looks: &["temp.schema", "temp.counted"], run: tree } }
 
 fn tree<'a>(_: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [ast::Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
-    let changed = stmts.iter_mut().fold(false, |any, s| placed(s) | any);
+    let changed = stmts.iter_mut().fold(false, |any, s| placed(s) | counted(s) | any);
     Box::pin(std::future::ready(Ok(changed)))
+}
+
+/// Writes `nextval('s')`, `currval('s')` and `setval('s', …)` of one of the session's own sequences as `pg_temp.s`: `s` alone is the
+/// lake's from here on, as the DEFAULT of a lake's table says it. Whether it wrote one.
+fn counted(stmt: &mut ast::Statement) -> bool {
+    let mut any = false;
+    let _ = crate::walk::visit_expressions_mut(stmt, |e| {
+        if let ast::Expr::Function(f) = e {
+            if let (true, ast::FunctionArguments::List(l)) = (crate::path::of_a_sequence(&f.name), &mut f.args) {
+                if let Some(ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(e))) = l.args.first_mut() {
+                    if let Some(name) = crate::path::name_text(e).filter(|n| matches!(crate::text::parts(n).as_slice(), [own] if counts(own))) {
+                        *name = format!("{TEMP}.{name}");
+                        any = true;
+                    }
+                }
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    any
 }
 
 /// Writes a table or view that `stmt` makes, writes or drops as one of the session's own, `pg_temp.t`, by its name alone, as they are
@@ -781,10 +834,14 @@ pub fn register(ctx: &SessionContext, named: impl Fn(&str) -> bool, sys: bool, d
     let mut all = n.at.all.lock().unwrap();
     let Some(x) = all.get_mut(&n.name) else { return Ok(()) };
     x.used = Some(Instant::now());
+    for (name, s) in x.sequences.iter().filter(|(n, _)| named(n)) {
+        ctx.deregister_table(name.as_str())?;
+        ctx.register_table(name.as_str(), crate::seq::told_by(s)?)?;
+    }
     for (name, t) in x.tables.iter().filter(|(n, _)| named(n)) {
         let own = t.meta.columns().enumerate().filter(|(_, (c, _))| deleted || !t.meta.marker(c)).map(|(i, _)| i);
         let keep: Vec<usize> = own.chain(t.meta.columns().len()..t.meta.columns().len() + if sys { crate::text::NAMES.len() } else { 0 }).collect();
-        let rows = t.rows.iter().map(|b| b.project(&keep)).collect::<Result<Vec<_>, _>>()?;
+        let rows = t.rows.iter().map(|p| p.rows.project(&keep)).collect::<Result<Vec<_>, _>>()?;
         ctx.deregister_table(name.as_str())?;
         ctx.register_table(name.as_str(), Arc::new(MemTable::try_new(Arc::new(t.schema()?.project(&keep)?), vec![rows])?))?;
     }
@@ -803,7 +860,7 @@ pub fn register_as(ctx: &SessionContext, name: &str, as_name: &str) -> Result<()
     x.used = Some(Instant::now());
     let Some(t) = x.tables.get(own) else { return Ok(()) };
     let keep: Vec<usize> = (0..t.meta.columns().len() + crate::text::NAMES.len()).collect();
-    let rows = t.rows.iter().map(|b| b.project(&keep)).collect::<Result<Vec<_>, _>>()?;
+    let rows = t.rows.iter().map(|p| p.rows.project(&keep)).collect::<Result<Vec<_>, _>>()?;
     ctx.deregister_table(as_name)?;
     ctx.register_table(as_name, Arc::new(MemTable::try_new(Arc::new(t.schema()?.project(&keep)?), vec![rows])?))?;
     Ok(())
@@ -899,8 +956,11 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
                 return Ok(None);
             }
             let s = session.context(NO_SESSION)?;
+            if let [Ddl::Sequence(change)] = d.as_slice() {
+                return Ok(Some(with(&s, true, |x| sequence_changed(x, change))?));
+            }
             let dropped = with(&s, true, |x| Ok(d.iter().map(|d| match d {
-                Ddl::DropTable { name, made_by: None, .. } => x.put(Own::Table(name.clone(), None)).then(|| name.clone()),
+                Ddl::DropTable { name, made_by: None, .. } => x.put_away(name).then(|| name.clone()),
                 Ddl::DropView { name, .. } => x.put(Own::View(name.clone(), None)).then(|| name.clone()),
                 Ddl::DropSecret { name, .. } => x.put(Own::Secret(name.clone(), None)).then(|| name.clone()),
                 Ddl::DropRoutine { name, .. } => x.put(Own::Routine(name.clone(), None)).then(|| name.clone()),
@@ -914,11 +974,109 @@ pub async fn statement(app: &App, stmt: &Stmt, files: bool, by: &crate::auth::Pr
         return Ok(None);
     }
     let s = session.context(NO_SESSION)?;
+    entry(&stmt.table(), |m| crate::write::always_numbered(m, stmt)).transpose()?;
     Ok(Some(match stmt {
         Stmt::Insert(t, q) => insert(app, &s, t, None, q, files, &by.scope).await?,
         Stmt::InsertInto(t, names, q) => insert(app, &s, t, Some(names), q, files, &by.scope).await?,
         _ => change(app, &s, &stmt.table(), stmt, &by.scope).await?,
     }))
+}
+
+/// Is `name` a sequence of the current session's: `s`, or `pg_temp.s`?
+fn counts(name: &str) -> bool { mine(|x| Some(x.sequences.contains_key(bare(name)))).unwrap_or(false) }
+
+/// The current session's own sequences, each as `pg_temp.s`, as they count now.
+pub(crate) fn sequences() -> Vec<(String, Sequence)> { mine(|x| Some(x.sequences.iter().map(|(n, s)| (crate::text::join(TEMP, n), s.clone())).collect())).unwrap_or_default() }
+
+/// The current session's own sequence `name`, said as `pg_temp.s`, as it counts now.
+pub(crate) fn sequence(name: &str) -> Option<Sequence> {
+    let (schema, own) = crate::text::split(name);
+    (schema == TEMP).then(|| mine(|x| x.sequences.get(own).cloned()))?
+}
+
+/// `f` on the count of the current session's own sequence `name` (a ROLLBACK leaves it where it moved to, as in Postgres).
+pub(crate) fn counting<R>(name: &str, f: impl FnOnce(&mut Sequence) -> R) -> Option<R> {
+    let n = here()?;
+    let mut all = n.at.all.lock().unwrap();
+    all.get_mut(&n.name)?.sequences.get_mut(bare(name)).map(f)
+}
+
+/// A new sequence of a session's: `owned`, the `table.column` that it goes with.
+fn counter(declared: Vec<crate::seq::Opt>, owned: Option<String>) -> Result<Sequence> {
+    Ok(Sequence { object_id: crate::store::ObjectId(uuid::Uuid::new_v4().to_string()), ..Sequence::made(declared, owned, 0)? })
+}
+
+/// `CREATE TEMP SEQUENCE s`, and an ALTER or a DROP of one of the session's own.
+fn sequence_changed(x: &mut Session, change: &Change) -> Result<Value> {
+    let missing = |name: &str| crate::codes::coded("42P01", format!("relation \"{name}\" does not exist"));
+    // (an identity column's changes with its column alone, and one that a DEFAULT names is needed by it)
+    let identity = |x: &Session, name: &str| x.tables.iter().find_map(|(t, own)| own.meta.list().columns.iter().find(|c| c.identity.as_ref().is_some_and(|i| bare(&i.sequence) == name)).map(|c| format!("{t}.{}", c.name)));
+    let taken = |x: &Session, name: &str| x.tables.iter().find_map(|(t, own)| own.meta.list().columns.iter().find(|c| c.default.as_deref().is_some_and(|d| crate::seq::named(d).iter().any(|n| crate::text::split(n) == (TEMP, name)))).map(|c| format!("{t}.{}", c.name)));
+    match change {
+        Change::Create { name, declared, replace, if_not_exists } => {
+            let name = bare(name);
+            if x.sequences.contains_key(name) && *if_not_exists {
+                return Ok(j!({"sequence": name, "temporary": true, "exists": true}));
+            }
+            ensure!(!(x.tables.contains_key(name) || x.views.contains_key(name)) && (*replace || !x.sequences.contains_key(name)), crate::codes::coded("42P07", format!("relation \"{name}\" already exists")));
+            if let Some(column) = identity(x, name) {
+                return Err(crate::codes::coded("42809", format!("sequence {name} numbers {column}: it goes with its table")));
+            }
+            x.put(Own::Sequence(name.to_string(), Some(counter(declared.clone(), None)?)));
+            Ok(j!({"sequence": name, "temporary": true}))
+        }
+        Change::Alter { name, declared, restart, rename, .. } => {
+            let name = bare(name);
+            let s = x.sequences.get(name).cloned().ok_or_else(|| missing(name))?;
+            if let Some(to) = rename {
+                if let Some(column) = identity(x, name) {
+                    return Err(crate::codes::coded("42809", format!("sequence {name} numbers {column}: it is named with its table")));
+                }
+                if let Some(column) = taken(x, name) {
+                    return Err(crate::codes::coded("2BP01", format!("cannot rename sequence {name}: {column} takes its DEFAULT from it by name")));
+                }
+                let to = bare(to);
+                ensure!(!(x.tables.contains_key(to) || x.views.contains_key(to) || x.sequences.contains_key(to)), crate::codes::coded("42P07", format!("relation \"{to}\" already exists")));
+                x.put(Own::Sequence(name.to_string(), None));
+                x.put(Own::Sequence(to.to_string(), Some(s)));
+                return Ok(j!({"sequence": name, "renamed": to}));
+            }
+            x.put(Own::Sequence(name.to_string(), Some(s.altered(declared, *restart, 0)?)));
+            Ok(j!({"sequence": name, "altered": true}))
+        }
+        Change::Drop { names, .. } => {
+            for name in names.iter().map(|n| bare(n)) {
+                if let Some(column) = identity(x, name) {
+                    return Err(crate::codes::coded("2BP01", format!("sequence {name} numbers {column}: it goes with its table")));
+                }
+                if let Some(column) = taken(x, name) {
+                    return Err(crate::codes::coded("2BP01", format!("cannot drop sequence {name}: {column} takes its DEFAULT from it")));
+                }
+                ensure!(x.sequences.contains_key(name), missing(name));
+            }
+            names.iter().for_each(|n| {
+                x.put(Own::Sequence(bare(n).to_string(), None));
+            });
+            Ok(j!({"sequence": names.join(", "), "dropped": true}))
+        }
+        Change::Own { name, by, .. } => {
+            let name = bare(name);
+            let mut s = x.sequences.get(name).cloned().ok_or_else(|| missing(name))?;
+            if let Some(column) = identity(x, name) {
+                return Err(crate::codes::coded("0A000", format!("cannot change ownership of identity sequence: {name} numbers {column}")));
+            }
+            s.owned = match by {
+                Some((table, column)) => {
+                    let of = x.tables.get(bare(table)).ok_or_else(|| missing(table))?;
+                    ensure!(of.meta.stored(column).is_some(), crate::codes::coded("42703", format!("column \"{column}\" of relation \"{table}\" does not exist")));
+                    Some(format!("{}.{column}", bare(table)))
+                }
+                None => None,
+            };
+            x.put(Own::Sequence(name.to_string(), Some(s)));
+            Ok(j!({"sequence": name}))
+        }
+    }
 }
 
 /// `CREATE [OR REPLACE] TEMP TABLE name (columns) | AS query`.
@@ -931,7 +1089,7 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
         return Ok(j!({"table": name, "temporary": true, "unchanged": true}));
     }
     let spec: Value = serde_json::from_str(&crate::write::create_spec(c, &app.lake, files, scope).await?)?;
-    let key: Vec<String> = serde_json::from_value(spec["key"].clone()).unwrap_or_default(); // (PRIMARY KEY: checked as rows come, `check_key`)
+    let key: Vec<String> = serde_json::from_value(spec["key"].clone()).unwrap_or_default(); // (PRIMARY KEY: checked as rows come, `checked`)
     ensure!(spec["merge"].as_object().is_none_or(|m| m.is_empty()), crate::codes::coded("0A000", format!("{name}: a merge table is a lake table's (a temporary table keeps its rows as they come)")));
     ensure!(spec["enums"].as_object().is_none_or(|e| e.is_empty()), crate::codes::coded("0A000", format!("{name}: a temporary table's columns are plain types (an enum column is a lake table's)")));
     if spec["expect"].as_array().is_some_and(|e| !e.is_empty()) {
@@ -948,25 +1106,22 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
     if spec["constraints"].as_array().is_some_and(|k| k.iter().any(|k| k["on"] == "drop" || k["on"] == "fail")) {
         return Err(crate::codes::coded("0A000", format!("{name}: a temporary table's FOREIGN KEY isn't checked: ON VIOLATION DROP ROW or FAIL is a lake table's (NOT ENFORCED alone is taken, and kept nowhere)")));
     }
-    if spec["constraints"].as_array().is_some_and(|k| k.iter().any(|k| k["enforced"] == true)) {
-        return Err(crate::codes::coded("0A000", format!("{name}: a temporary table keeps its rows as they come (UNIQUE is a lake table's; NOT ENFORCED keeps none)")));
-    }
     let columns: Vec<(String, String)> = serde_json::from_value(spec["columns"].clone())?;
     let columns = columns.iter().map(|(n, t)| Ok((n.clone(), crate::answer::type_name(&crate::answer::stored(&crate::answer::dtype(t)?))))).collect::<Result<Vec<_>>>()?;
     ensure!(columns.iter().all(|(c, _)| !crate::text::NAMES.contains(&c.as_str())), crate::codes::coded("42701", format!("{}: system columns (every table has them)", crate::text::NAMES.join(", "))));
     let sql_types: std::collections::BTreeMap<String, String> = serde_json::from_value(spec["sql_types"].clone()).unwrap_or_default(); // (a uuid, JSON or VARCHAR(n) column: its values checked as a lake table's are)
-    let not_null: Vec<String> = serde_json::from_value(spec["not_null"].clone()).unwrap_or_default();
-    let defaults: std::collections::BTreeMap<String, String> = serde_json::from_value(spec["defaults"].clone()).unwrap_or_default();
+    let mut not_null: Vec<String> = serde_json::from_value(spec["not_null"].clone()).unwrap_or_default();
+    let mut defaults: std::collections::BTreeMap<String, String> = serde_json::from_value(spec["defaults"].clone()).unwrap_or_default();
     let checks: Vec<(String, String)> = serde_json::from_value(spec["checks"].clone()).unwrap_or_default();
-    // (a lake table numbers these rows through their sequences; a temporary table's writes don't yet, so they are refused by name)
-    if spec["identity"].as_object().is_some_and(|i| !i.is_empty()) {
-        return Err(crate::codes::coded("0A000", format!("{name}: a temporary table's identity column isn't taken yet (a lake table's is; or give its values)")));
+    for default in defaults.values() {
+        crate::seq::named_exist(&app.lake, default, true).await?;
     }
-    if defaults.values().any(|d| crate::seq::calls(d)) {
-        return Err(crate::codes::coded("0A000", format!("{name}: a temporary table's DEFAULT nextval(…) isn't taken yet")));
-    }
+    let mut identity: std::collections::BTreeMap<String, crate::seq::Identity> = serde_json::from_value(spec["identity"].clone()).unwrap_or_default();
+    crate::rules::create::identity_types(&columns, &identity)?;
+    let counters = numbered(s, &name, &columns, &mut identity, &mut defaults)?;
+    not_null.extend(identity.keys().filter(|c| !not_null.contains(c)).cloned().collect::<Vec<_>>());
     crate::defaults::definition(&columns, &defaults, &checks).await.map_err(crate::write::definition)?; // (checked as CREATE TABLE checks them: 42P16 when wrong)
-    let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, not_null, defaults, ..Default::default() }); entry.key = key; entry.key_name = spec["key_name"].as_str().unwrap_or_default().to_string(); entry.checks = checks; entry.ids = true; entry };
+    let meta = { let mut entry = TableMeta::made(crate::store::Made { columns, sql_types, not_null, defaults, identity, ..Default::default() }); entry.key = key; entry.constraints = keys.into_iter().filter(|k| k.is_checked_unique()).collect(); entry.key_name = spec["key_name"].as_str().unwrap_or_default().to_string(); entry.checks = checks; entry.ids = true; entry };
     let rules = Arc::new(meta.to_rules()?);
     let on_commit = c.on_commit.filter(|o| *o != ast::OnCommit::PreserveRows); // (PRESERVE ROWS is what a table without one does)
     // (its rows before it is there: in `CREATE TEMP TABLE t AS SELECT … FROM t` t is the lake's, and with OR REPLACE the one it replaces)
@@ -976,13 +1131,38 @@ async fn create(app: &App, s: &str, c: &ast::CreateTable, files: bool, scope: &c
     };
     let n = made.as_ref().map_or(0, |m| m.rows().num_rows());
     // (a key twice, or more than PONDRA_TEMP_MB: no table is made of it, and the one a CREATE OR REPLACE would replace stays)
-    let (rows, next) = changed(&meta, &rules, &name, &[], &HashSet::new(), made.as_slice(), 1, 1)?;
+    let (rows, next) = changed(&meta, &rules, &name, &[], &Ids::default(), made.as_slice(), 1, 1)?;
     room(s, &name, &rows)?;
-    with(s, true, |x| Ok(x.put(Own::Table(name.clone(), Some(Table { meta: Arc::new(meta), rules, rows, on_commit, next, version: 1 })))))?;
+    with(s, true, |x| {
+        x.sequences_of(&name).into_iter().for_each(|gone| {
+            x.put(Own::Sequence(gone, None)); // (the replaced one's)
+        });
+        x.put(Own::Table(name.clone(), Some(Table { meta: Arc::new(meta), rules, rows, on_commit, next, version: 1 })));
+        counters.into_iter().for_each(|(counter, s)| {
+            x.put(Own::Sequence(counter, Some(s)));
+        });
+        Ok(())
+    })?;
     if on_commit.is_some() {
         ends(s)?;
     }
     Ok(j!({"table": name, "temporary": true, "rows": n}))
+}
+
+/// The sequences that the identity columns of the session's new table `name` count in, each named as Postgres names it (`t_id_seq`, or the
+/// first of `t_id_seq1`… that nothing of the session's has), and its column's DEFAULT.
+fn numbered(s: &str, name: &str, columns: &[(String, String)], identity: &mut std::collections::BTreeMap<String, crate::seq::Identity>, defaults: &mut std::collections::BTreeMap<String, String>) -> Result<Vec<(String, Sequence)>> {
+    let mut made: Vec<(String, Sequence)> = vec![];
+    for (column, i) in identity {
+        let base = crate::rules::create::identity_sequence(name, column);
+        let has = |n: &str| made.iter().any(|(m, _)| m == n) || peek(s, |x| Some(x.tables.contains_key(n) || x.views.contains_key(n) || x.sequences.contains_key(n) && !x.sequences_of(name).iter().any(|gone| gone == n))).unwrap_or(false);
+        let own = (0..).map(|k| if k == 0 { base.clone() } else { format!("{base}{k}") }).find(|n| !has(n)).expect("a free name");
+        let counts_in = match columns.iter().find(|(c, _)| c == column).map(|(_, t)| t.as_str()) { Some("Int16") => "smallint", Some("Int32") => "integer", _ => "bigint" };
+        i.sequence = crate::text::join(TEMP, &own);
+        defaults.insert(column.clone(), crate::rules::create::identity_default(&i.sequence));
+        made.push((own, counter([vec![crate::seq::Opt::As(counts_in.into())], i.declared.clone()].concat(), Some(format!("{name}.{column}")))?));
+    }
+    Ok(made)
 }
 
 /// A statement made or wrote one of the session's tables with an ON COMMIT: what that says is done as the open transaction
@@ -1002,23 +1182,19 @@ async fn insert(app: &App, s: &str, name: &str, names: Option<&[String]>, query:
     let rows = given(app, name, (&*meta, &rules), names, query, files, scope).await?;
     let n = rows.rows().num_rows();
     crate::returning::wrote(&[], std::slice::from_ref(rows.rows())).await?; // (before they are kept: an item that fails on a row refuses them whole)
-    apply(s, name, HashSet::new(), vec![rows])?;
+    apply(s, name, Ids::default(), vec![rows])?;
     Ok(j!({"rows": n}))
 }
 
 /// The rows `query` gives a temporary table `name` (its definition and rules), shaped for it; `names`: the columns they are said to go to.
 async fn given(app: &App, name: &str, (meta, rules): (&TableMeta, &Arc<crate::rules::Table>), names: Option<&[String]>, query: &str, files: bool, scope: &crate::rights::Scope) -> Result<crate::rules::Shaped> {
     let query = match names {
-        Some(n) => {
-            let all = crate::rules::rows::row_columns(meta.columns().map(|(c, _)| c.to_string()), n);
-            let names = if n.is_empty() { crate::write::implicit(&all, crate::rules::rows::rows_width(query)) } else { n }; // (no names: `VALUES (1, DEFAULT)`, the columns its rows give)
-            crate::rules::rows::rows_for(name, &all, names, query, &|c: &str| crate::rules::rows::default_sql(meta, c), scope)? // (a column left out takes its DEFAULT)
-        }
+        Some(names) => crate::write::whole_rows_of(&app.lake, name, meta, names, query, None, scope).await?, // (a column left out takes its DEFAULT)
         None => query.to_string(),
     };
     let ctx = crate::query::session_for(&app.lake, &query, "", None, scope).await?;
     let ctx = if files { crate::engine::with_files(ctx) } else { ctx };
-    crate::write::rows(&app.lake, &ctx, rules, name, &query, crate::rules::How::Load, scope).await // (Load: its key is checked over all its rows, `check_key`: R6)
+    crate::write::rows(&app.lake, &ctx, rules, name, &query, crate::rules::How::Load, scope).await // (Load: its key is checked over all its rows, `checked`: R6)
 }
 
 /// `rows` a COPY sent for the current session's temporary table `name`, put in it as an INSERT's are: how many.
@@ -1028,7 +1204,7 @@ pub async fn load(app: &App, name: &str, rows: crate::rules::Rows, scope: &crate
     let name = bare(name);
     let shaped = crate::rules::shape(&rules_of(name)?, name, rows, crate::rules::How::Load, &host).await?;
     let n = shaped.rows().num_rows() as u64;
-    apply(&current().context(NO_SESSION)?, name, HashSet::new(), vec![shaped])?;
+    apply(&current().context(NO_SESSION)?, name, Ids::default(), vec![shaped])?;
     Ok(n)
 }
 
@@ -1040,7 +1216,7 @@ async fn change(app: &App, s: &str, name: &str, stmt: &Stmt, scope: &crate::righ
     let count = |b: &[RecordBatch]| b.iter().map(|b| b.num_rows()).sum::<usize>();
     let inserted: usize = new.iter().map(|b| b.column_by_name(crate::text::ROW_ID).map_or(b.num_rows(), |c| c.null_count())).sum();
     let (replaced, added) = (count(&old), count(&new));
-    let gone: HashSet<i64> = old.iter().filter_map(|b| b.column_by_name(crate::text::ROW_ID)).flat_map(|c| c.as_primitive::<Int64Type>().iter().flatten().collect::<Vec<_>>()).collect();
+    let gone: Ids = old.iter().filter_map(|b| b.column_by_name(crate::text::ROW_ID)).flat_map(|c| c.as_primitive::<Int64Type>().iter().flatten().collect::<Vec<_>>()).collect();
     let host = crate::defaults::Node::new(&app.lake, scope);
     let mut shaped = Vec::with_capacity(new.len());
     for b in new {
@@ -1055,7 +1231,7 @@ async fn change(app: &App, s: &str, name: &str, stmt: &Stmt, scope: &crate::righ
 /// changed row keeps): one change, within the memory temporary tables may take. The rows are made and
 /// checked outside the sessions' lock, so a big change never stalls another session; they are put in
 /// place only if the table is still as it was read, else made again from what it is now.
-fn apply(s: &str, name: &str, gone: HashSet<i64>, new: Vec<crate::rules::Shaped>) -> Result<()> {
+fn apply(s: &str, name: &str, gone: Ids, new: Vec<crate::rules::Shaped>) -> Result<()> {
     loop {
         let (meta, rules, old, next, version) = with(s, false, |x| {
             let t = x.tables.get(name).with_context(|| format!("no temporary table {name}"))?;
@@ -1081,11 +1257,11 @@ fn apply(s: &str, name: &str, gone: HashSet<i64>, new: Vec<crate::rules::Shaped>
 }
 
 /// Do `rows`, as session `s`'s temporary table `name`, fit in what the node's sessions may hold of them together (`PONDRA_TEMP_MB`)?
-fn room(s: &str, name: &str, rows: &[RecordBatch]) -> Result<()> {
+fn room(s: &str, name: &str, rows: &[Part]) -> Result<()> {
     static BUDGET: LazyLock<usize> = LazyLock::new(|| crate::env::value::<usize>("PONDRA_TEMP_MB") << 20);
     let h = here().context("no session here")?;
     let others: usize = h.at.all.lock().unwrap().iter().flat_map(|(k, x)| x.tables.iter().filter(move |(n, _)| k != s || *n != name)).map(|(_, t)| t.bytes()).sum();
-    let bytes: usize = rows.iter().map(|b| b.get_array_memory_size()).sum();
+    let bytes: usize = rows.iter().map(|p| p.bytes).sum();
     ensure!(others + bytes <= *BUDGET, crate::codes::coded("53400", format!("temporary tables on this node would hold {} MB, past PONDRA_TEMP_MB ({} MB): a lake table holds more", (others + bytes) >> 20, *BUDGET >> 20)));
     Ok(())
 }
@@ -1094,14 +1270,13 @@ fn room(s: &str, name: &str, rows: &[RecordBatch]) -> Result<()> {
 /// `next` unless it keeps one) and cast to its table's types: the rows, and the next row id. `new` come shaped by `rules`
 /// (`rules::shape` checked them), so they are not checked again unless the table's rules are not the ones they were shaped for.
 #[allow(clippy::too_many_arguments)]
-fn changed(meta: &TableMeta, rules: &Arc<crate::rules::Table>, name: &str, old: &[RecordBatch], gone: &HashSet<i64>, new: &[crate::rules::Shaped], mut next: i64, version: i64) -> Result<(Vec<RecordBatch>, i64)> {
+fn changed(meta: &TableMeta, rules: &Arc<crate::rules::Table>, name: &str, old: &[Part], gone: &Ids, new: &[crate::rules::Shaped], mut next: i64, version: i64) -> Result<(Vec<Part>, i64)> {
     let now = crate::log::now_ms() as i64 * 1000;
-    let mut rows = vec![];
-    for b in old {
-        let ids = b.column_by_name(crate::text::ROW_ID).expect("a temporary table's row ids").as_primitive::<Int64Type>();
-        let keep = datafusion::arrow::array::BooleanArray::from(ids.iter().map(|id| Some(!id.is_some_and(|i| gone.contains(&i)))).collect::<Vec<_>>());
-        rows.push(datafusion::arrow::compute::filter_record_batch(b, &keep)?);
-    }
+    let once = once(name, meta);
+    let mut rows = match gone.is_empty() {
+        true => old.to_vec(),
+        false => old.iter().map(|p| p.without(gone)).filter(|p| p.as_ref().map_or(true, |p| p.rows.num_rows() > 0)).collect::<Result<_>>()?,
+    };
     let (schema, n) = (schema_of(meta)?, meta.columns().len());
     for s in new.iter().filter(|s| s.rows().num_rows() > 0) {
         // (shaped for the table as it is: `shape` checked them. Rows shaped for a definition it no longer has, made again
@@ -1125,40 +1300,142 @@ fn changed(meta: &TableMeta, rules: &Arc<crate::rules::Table>, name: &str, old: 
         let mut columns: Vec<ArrayRef> = b.columns()[..n].to_vec();
         columns.extend([Arc::new(Int64Array::from(ids)) as ArrayRef, Arc::new(Int64Array::from(vec![version; len])), time(created), time(vec![now; len])]);
         let columns = columns.iter().zip(schema.fields()).map(|(c, f)| datafusion::arrow::compute::cast(c, f.data_type())).collect::<Result<_, _>>()?; // (as the table's types)
-        rows.push(RecordBatch::try_new(schema.clone(), columns)?);
+        let part = Part::new(RecordBatch::try_new(schema.clone(), columns)?, &once)?;
+        checked(name, meta, &once, &rows, &part)?;
+        rows.push(part);
     }
-    check_key(name, meta, &rows)?;
-    Ok((rows, next))
+    Ok((gathered(rows)?, next))
 }
 
-/// A temporary table's PRIMARY KEY, checked over every row as a change leaves them: no NULL in a key
-/// column (23502), and no two rows with the same key, within one INSERT too (23505, by the key's
-/// name: `TableMeta::key_called`).
-fn check_key(name: &str, meta: &TableMeta, rows: &[RecordBatch]) -> Result<()> {
-    let key = &meta.key;
-    if key.is_empty() {
-        return Ok(());
+/// The row ids a change takes away.
+type Ids = datafusion::common::HashSet<i64>;
+
+/// What a table's rows give once: its PRIMARY KEY, then each of its UNIQUEs, by its name and its columns.
+fn once<'a>(name: &str, meta: &'a TableMeta) -> Vec<(String, &'a [String])> {
+    let key = (!meta.key.is_empty()).then(|| (meta.key_called(name), meta.key.as_slice()));
+    key.into_iter().chain(meta.constraints.iter().filter(|c| c.is_checked_unique()).map(|c| (c.name.clone(), c.columns.as_slice()))).collect()
+}
+
+/// Rows put in a temporary table together, and the values they hold of what it gives once (`once`), by hash: a row more is looked for
+/// there, and the rows themselves aren't read again.
+#[derive(Clone)]
+struct Part {
+    rows: RecordBatch,            // the table's columns, then its system columns (`sys.rs`)
+    held: Arc<[Vec<(u64, i64)>]>, // for each of `once`: a value's hash and its row's id, by hash (one that is NULL holds nothing)
+    bytes: usize,
+}
+
+/// The row ids of a temporary table's rows.
+fn ids(b: &RecordBatch) -> &Int64Array { b.column_by_name(crate::text::ROW_ID).expect("a temporary table's row ids").as_primitive::<Int64Type>() }
+
+impl Part {
+    fn new(rows: RecordBatch, once: &[(String, &[String])]) -> Result<Part> {
+        let held = |columns: &[String]| -> Result<Vec<(u64, i64)>> {
+            let values = crate::rules::keys::spelled(&rows, columns)?;
+            let hashes = crate::rules::keys::hashes(&values)?;
+            let mut held: Vec<_> = hashes.into_iter().zip(ids(&rows).values().iter().copied()).enumerate().filter(|(i, _)| !values.iter().any(|v| v.is_null(*i))).map(|(_, h)| h).collect();
+            held.sort_unstable();
+            Ok(held)
+        };
+        let held = once.iter().map(|(_, columns)| held(columns)).collect::<Result<_>>()?;
+        Ok(Part::of(rows, held))
     }
-    let at: Vec<usize> = key.iter().map(|k| meta.columns().position(|(c, _)| c == k.as_str()).with_context(|| format!("key column {k}"))).collect::<Result<_>>()?;
-    let mut seen = HashSet::new();
-    for b in rows {
-        for r in 0..b.num_rows() {
-            let mut values = Vec::with_capacity(at.len());
-            for (k, &i) in key.iter().zip(&at) {
-                let c = b.column(i);
-                if c.is_null(r) {
-                    let e = crate::codes::coded("23502", format!("null value in column \"{k}\" of relation \"{name}\" violates not-null constraint"));
-                    return Err(crate::codes::About::column(&crate::text::join("pg_temp", name), k).on(e));
-                }
-                values.push(datafusion::arrow::util::display::array_value_to_string(c, r)?);
+
+    fn of(rows: RecordBatch, held: Vec<Vec<(u64, i64)>>) -> Part {
+        let bytes = rows.get_array_memory_size() + held.iter().map(|h| std::mem::size_of_val(h.as_slice())).sum::<usize>();
+        Part { rows, held: held.into(), bytes }
+    }
+
+    /// Its rows but those that `gone` names.
+    fn without(&self, gone: &Ids) -> Result<Part> {
+        let stays: BooleanArray = ids(&self.rows).values().iter().map(|id| Some(!gone.contains(id))).collect();
+        if stays.true_count() == stays.len() {
+            return Ok(self.clone());
+        }
+        let held = self.held.iter().map(|h| h.iter().filter(|(_, id)| !gone.contains(id)).copied().collect()).collect();
+        Ok(Part::of(datafusion::arrow::compute::filter_record_batch(&self.rows, &stays)?, held))
+    }
+
+    /// Its rows, then `more`'s.
+    fn and(&self, more: &Part) -> Result<Part> {
+        let both = |(a, b): (&Vec<(u64, i64)>, &Vec<(u64, i64)>)| {
+            let mut all = [a.as_slice(), b].concat();
+            all.sort(); // (two runs in order: one pass over both)
+            all
+        };
+        let rows = datafusion::arrow::compute::concat_batches(self.rows.schema_ref(), [&self.rows, &more.rows])?;
+        Ok(Part::of(rows, self.held.iter().zip(more.held.iter()).map(both).collect()))
+    }
+}
+
+/// `parts` with the last ones put together while they are small, and the one before isn't much larger: rows that come one at a time
+/// make a few parts, each row copied a few times, and a change of one row makes no more than its own part again.
+fn gathered(mut parts: Vec<Part>) -> Result<Vec<Part>> {
+    const ROWS: usize = 1 << 16;
+    const BYTES: usize = 64 << 20;
+    while let [.., a, b] = parts.as_slice() {
+        let (m, n) = (a.rows.num_rows(), b.rows.num_rows());
+        if m > 2 * n || m + n > ROWS || a.bytes + b.bytes > BYTES {
+            break;
+        }
+        let both = a.and(b)?;
+        parts.truncate(parts.len() - 2);
+        parts.push(both);
+    }
+    Ok(parts)
+}
+
+/// `new`, given to a temporary table that holds `rows`, checked as Postgres checks it: no NULL in a key's column (23502), and no value
+/// of its key or of a UNIQUE that another row has, within `new` too (23505, by its name). Of several such rows it tells the first.
+fn checked(name: &str, meta: &TableMeta, once: &[(String, &[String])], rows: &[Part], new: &Part) -> Result<()> {
+    let table = || crate::text::join(TEMP, name);
+    let columns = |names: &[String]| crate::rules::keys::columns_of(&new.rows, names);
+    for (k, _) in meta.key.iter().zip(columns(&meta.key)?).filter(|(_, c)| c.null_count() > 0) {
+        let e = crate::codes::coded("23502", format!("null value in column \"{k}\" of relation \"{name}\" violates not-null constraint"));
+        return Err(crate::codes::About::column(&table(), k).on(e));
+    }
+    for (at, (called, names)) in once.iter().enumerate() {
+        let violated = |value| Err(crate::rules::keys::violated(&table(), called, names, value));
+        // (a row of `new`, and another whose value has its hash)
+        let mut pairs: Vec<(i64, &Part, i64)> = new.held[at].windows(2).filter(|w| w[0].0 == w[1].0).map(|w| (w[1].1, new, w[0].1)).collect();
+        for p in rows {
+            meets(&new.held[at], &p.held[at], |id, other| pairs.push((id, p, other)));
+        }
+        pairs.sort_by_key(|p| p.0);
+        for (id, p, other) in &pairs {
+            let row = |b: &RecordBatch, id: i64| ids(b).values().iter().position(|i| *i == id).expect("a held row's id");
+            let (i, j) = (row(&new.rows, *id), row(&p.rows, *other));
+            if crate::rules::keys::same(&new.rows, i, &p.rows, j, names)? {
+                return violated(crate::rules::keys::shown(&columns(names)?, i));
             }
-            if !seen.insert(values) {
-                let columns: Vec<ArrayRef> = at.iter().map(|&i| b.column(i).clone()).collect();
-                return Err(crate::rules::keys::violated(&crate::text::join("pg_temp", name), &meta.key_called(name), key, crate::rules::keys::shown(&columns, r)));
+        }
+        if !pairs.is_empty() {
+            // (two values of one hash, once in many billions: every row is looked at)
+            let all = datafusion::arrow::compute::concat_batches(new.rows.schema_ref(), rows.iter().chain([new]).map(|p| &p.rows))?;
+            if let Some(value) = crate::rules::keys::twice(&all, names, &[])? {
+                return violated(value);
             }
         }
     }
     Ok(())
+}
+
+/// Tells `both` of each row of `a` and row of `b` that share a hash. The fewer are looked for among the more, each from where the one
+/// before was found, in steps that double: one row among a million takes some twenty looks.
+fn meets(a: &[(u64, i64)], b: &[(u64, i64)], mut both: impl FnMut(i64, i64)) {
+    let turned = a.len() > b.len();
+    let (few, many) = if turned { (b, a) } else { (a, b) };
+    let mut at = 0;
+    for &(hash, id) in few {
+        let mut step = 1;
+        while many.get(at + step).is_some_and(|m| m.0 < hash) {
+            step *= 2;
+        }
+        at += many[at..many.len().min(at + step + 1)].partition_point(|m| m.0 < hash);
+        for &(_, other) in many[at..].iter().take_while(|m| m.0 == hash) {
+            if turned { both(other, id) } else { both(id, other) }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1248,8 +1525,8 @@ mod tests {
         let bad_c = crate::rules::shape(&rules, "tt", crate::rules::Rows::Whole(ac_batch(vec![Some(1)], vec![-5])), crate::rules::How::Change, &Checks).await.err().expect("a CHECK");
         assert!(format!("{bad_c:#}").contains("violates check constraint \"tt_c_check\""), "{bad_c:#}");
         let good = crate::rules::shape(&rules, "tt", crate::rules::Rows::Whole(ac_batch(vec![Some(1), Some(2)], vec![5, 6])), crate::rules::How::Change, &Checks).await.unwrap();
-        SESSION.sync_scope(named(&at, s), || apply(s, "tt", HashSet::new(), vec![good])).unwrap();
-        let kept: usize = at.all.lock().unwrap()[s].tables["tt"].rows.iter().map(|b| b.num_rows()).sum();
+        SESSION.sync_scope(named(&at, s), || apply(s, "tt", Ids::default(), vec![good])).unwrap();
+        let kept: usize = at.all.lock().unwrap()[s].tables["tt"].rows.iter().map(|p| p.rows.num_rows()).sum();
         assert_eq!(kept, 2, "the refused writes left nothing; the good rows are there");
         at.all.lock().unwrap().remove(s);
     }
@@ -1264,9 +1541,9 @@ mod tests {
         loose.checks.clear();
         let shaped = crate::rules::shape(&Arc::new(loose.to_rules().unwrap()), "tt", crate::rules::Rows::Whole(ac_batch(vec![Some(1)], vec![-5])), crate::rules::How::Change, &Checks).await.unwrap();
         at.all.lock().unwrap().entry(s.to_string()).or_default().tables.insert("tt".to_string(), Table { rules: Arc::new(meta.to_rules().unwrap()), meta: Arc::new(meta), rows: vec![], on_commit: None, next: 1, version: 0 });
-        let refused = SESSION.sync_scope(named(&at, s), || apply(s, "tt", HashSet::new(), vec![shaped])).unwrap_err();
+        let refused = SESSION.sync_scope(named(&at, s), || apply(s, "tt", Ids::default(), vec![shaped])).unwrap_err();
         assert!(format!("{refused:#}").contains("violates check constraint \"tt_c_check\""), "{refused:#}");
-        let kept: usize = at.all.lock().unwrap()[s].tables["tt"].rows.iter().map(|b| b.num_rows()).sum();
+        let kept: usize = at.all.lock().unwrap()[s].tables["tt"].rows.iter().map(|p| p.rows.num_rows()).sum();
         assert_eq!(kept, 0, "nothing is kept");
         at.all.lock().unwrap().remove(s);
     }

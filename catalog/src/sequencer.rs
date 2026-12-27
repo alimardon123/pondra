@@ -86,6 +86,27 @@ pub fn shape(declared: &[Opt]) -> Result<Shape> {
     Ok(Shape { start, increment, min, max, cache, cycle, as_type })
 }
 
+impl Sequence {
+    /// One made as `declared` says, in commit `version`.
+    pub fn made(declared: Vec<Opt>, owned: Option<String>, version: u64) -> Result<Sequence> {
+        let start = shape(&declared)?.start;
+        Ok(Sequence { object_id: Default::default(), declared, last: start, called: false, version, owned })
+    }
+
+    /// It with the options `declared` added, and started again where `restart` says (None in it: at its first value), in commit `version`.
+    pub fn altered(mut self, declared: &[Opt], restart: Option<Option<i64>>, version: u64) -> Result<Sequence> {
+        self.declared.extend_from_slice(declared);
+        let shape = shape(&self.declared)?;
+        if let Some(at) = restart {
+            let at = at.unwrap_or(shape.start);
+            ensure!((shape.min..=shape.max).contains(&at), crate::codes::coded("22023", format!("RESTART value ({at}) must be between MINVALUE ({}) and MAXVALUE ({})", shape.min, shape.max)));
+            (self.last, self.called) = (at, false);
+        }
+        self.version = version;
+        Ok(self)
+    }
+}
+
 /// What the sequencer is asked to do to the counters.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -125,11 +146,10 @@ impl Held {
         let slot = self.get(lake, &name).await?;
         let (first, n, step) = match (op, slot.as_mut()) {
             (Op::Make { declared, owned, .. }, _) => {
-                let start = match shape(&declared) {
-                    Ok(s) => s.start,
+                *slot = match Sequence::made(declared, owned, version) {
+                    Ok(s) => Some(s),
                     Err(e) => return refused(format!("{e:#}")),
                 };
-                *slot = Some(Sequence { object_id: Default::default(), declared, last: start, called: false, version, owned });
                 (0, 0, 0)
             }
             (_, None) => return refused(format!("relation \"{name}\" does not exist")),
@@ -138,16 +158,10 @@ impl Held {
                 Err(e) => return refused(e),
             },
             (Op::Alter { declared, restart, .. }, Some(s)) => {
-                let all = [s.declared.clone(), declared].concat();
-                match shape(&all) {
-                    Ok(shape) => {
-                        if let Some(at) = restart {
-                            (s.last, s.called) = (at.unwrap_or(shape.start), false);
-                        }
-                        (s.declared, s.version) = (all, version);
-                    }
+                *s = match s.clone().altered(&declared, restart, version) {
+                    Ok(s) => s,
                     Err(e) => return refused(format!("{e:#}")),
-                }
+                };
                 (0, 0, 0)
             }
             (Op::Set { value, called, .. }, Some(s)) => {

@@ -37,11 +37,15 @@ fn said(columns: &[String], key: &str) -> String { format!("Key ({})=({key})", c
 /// time, as a hash join hashes its keys, and only rows of one hash are compared (`hashed`); a type
 /// that can't be hashed or compared so, or two values sharing a 64-bit hash, goes the exact way.
 pub fn twice(new: &RecordBatch, columns: &[String], key: &[String]) -> Result<Option<String>> {
-    let given = |names: &[String]| names.iter().map(|c| new.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))).collect::<Result<Vec<_>>>();
     // (each value as `=` has it, -0.0 as 0.0 and 24 hours as a day, a jsonb's zeros cut: `spelled`; the message shows it as given)
     let (values, keys) = (spelled(new, columns)?, spelled(new, key)?);
     let found = hashed(&values, &keys).or_else(|_| exactly(&values, &keys))?;
-    found.map(|i| Ok(shown(&given(columns)?, i))).transpose()
+    found.map(|i| Ok(shown(&columns_of(new, columns)?, i))).transpose()
+}
+
+/// The columns `names` of `b`, as they are.
+pub fn columns_of(b: &RecordBatch, names: &[String]) -> Result<Vec<datafusion::arrow::array::ArrayRef>> {
+    names.iter().map(|c| b.column_by_name(c).cloned().ok_or_else(|| anyhow::anyhow!("no column {c}"))).collect()
 }
 
 /// The columns `names` of `b` (by SQL's names), each with the one spelling its values' `=` shares, by the column's own field
@@ -53,14 +57,26 @@ pub(crate) fn spelled(b: &RecordBatch, names: &[String]) -> Result<Vec<datafusio
     }).collect()
 }
 
+/// Each row's hash of these columns (`spelled`): the same for the same values, whenever they are asked.
+pub fn hashes(values: &[datafusion::arrow::array::ArrayRef]) -> Result<Vec<u64>> {
+    let mut hashes = vec![0u64; values.first().map_or(0, |v| v.len())];
+    datafusion::common::hash_utils::create_hashes(values, &datafusion::common::hash_utils::RandomState::with_seed(0), &mut hashes)?;
+    Ok(hashes)
+}
+
+/// Do row `i` of `a` and row `j` of `b`, two batches of one table, hold one value of `columns`, each as `=` has it (`spelled`)?
+pub fn same(a: &RecordBatch, i: usize, b: &RecordBatch, j: usize, columns: &[String]) -> Result<bool> {
+    let value = |b: &RecordBatch, i: usize| spelled(&b.slice(i, 1), columns)?.iter().map(|c| Ok(datafusion::arrow::util::display::array_value_to_string(c, 0)?)).collect::<Result<Vec<_>>>();
+    Ok(value(a, i)? == value(b, j)?)
+}
+
 /// `twice`'s row by each row's hash: a million new keys take tens of milliseconds, where hashing each
 /// row's bytes in turn (`exactly`) took a fifth of a second. Errs when it can't decide.
 fn hashed(values: &[datafusion::arrow::array::ArrayRef], keys: &[datafusion::arrow::array::ArrayRef]) -> Result<Option<usize>> {
     use datafusion::arrow::array::{make_comparator, DynComparator};
-    use datafusion::common::hash_utils::{create_hashes, RandomState};
-    let n = values.first().map_or(0, |v| v.len());
-    let mut hashes = vec![0u64; n];
-    create_hashes(values, &RandomState::with_seed(0), &mut hashes)?;
+    use datafusion::common::hash_utils::RandomState;
+    let hashes = hashes(values)?;
+    let n = hashes.len();
     let comparators = |columns: &[datafusion::arrow::array::ArrayRef]| {
         columns.iter().map(|c| make_comparator(c.as_ref(), c.as_ref(), Default::default())).collect::<std::result::Result<Vec<DynComparator>, _>>()
     };

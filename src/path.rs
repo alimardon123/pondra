@@ -932,7 +932,8 @@ impl<'a> Walk<'a> {
     fn new(path: &'a Path, skip: &'a HashSet<String>, world: Option<&'a World>, scope: &'a Scope) -> Walk<'a> {
         let (tables, views) = crate::temp::listed();
         let sent = crate::query::SENT.try_with(|t| t.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()).unwrap_or_default();
-        let temp = tables.into_iter().map(|(n, _)| n).chain(views.into_iter().map(|(n, _)| n)).chain(sent).collect();
+        let sequences = crate::temp::sequences().into_iter().map(|(n, _)| crate::temp::bare(&n).to_string());
+        let temp = tables.into_iter().map(|(n, _)| n).chain(views.into_iter().map(|(n, _)| n)).chain(sequences).chain(sent).collect();
         Walk { path, skip, scope, world, ctes: vec![], temp, temp_routines: crate::temp::routine_names(), wanted: vec![], changed: false, keeping: Keeping::default(), whole: None }
     }
 
@@ -1329,7 +1330,7 @@ fn one_part(name: &ObjectName) -> Option<String> {
 }
 
 /// Is it `nextval`, `currval` or `setval`, `pg_catalog.` said or not (a dump sets its sequences by `pg_catalog.setval`)?
-fn of_a_sequence(name: &ObjectName) -> bool {
+pub(crate) fn of_a_sequence(name: &ObjectName) -> bool {
     let own = match name.0.as_slice() {
         [own] => own,
         [schema, own] if schema.as_ident().is_some_and(|s| crate::text::ident(s) == "pg_catalog") => own,
@@ -1339,7 +1340,7 @@ fn of_a_sequence(name: &ObjectName) -> bool {
 }
 
 /// The text a call names a relation by: `'s'`, or `'s'::regclass`, as Postgres writes a sequence.
-fn name_text(e: &mut Expr) -> Option<&mut String> {
+pub(crate) fn name_text(e: &mut Expr) -> Option<&mut String> {
     match e {
         Expr::Cast { expr, data_type: DataType::Regclass, .. } => name_text(expr),
         Expr::Value(v) => match &mut v.value {
