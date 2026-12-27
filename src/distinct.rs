@@ -518,7 +518,7 @@ mod tests {
         ctx.sql(
             "CREATE TABLE t AS SELECT v % 700 AS k, v % 3 AS g, CASE WHEN v % 11 > 0 THEN 'text ' || (v * 31 % 1900) END AS short, \
              'a text of more than twelve bytes ' || (v * 17 % 1300) AS long, DATE '2020-01-01' + CAST(v * 13 % 900 AS INT) AS day, \
-             CAST(v * 7 % 1100 AS DOUBLE) / 4 AS f, CAST(v * 19 % 800 AS DECIMAL(12, 2)) AS money, CAST(v * 23 % 600 AS TIMESTAMP) AS at, \
+             CAST(v * 7 % 1100 AS DOUBLE) / 4 AS f, CAST(v * 19 % 800 AS DECIMAL(12, 2)) AS money, epoch_ms(v * 23 % 600) AS at, \
              CAST('b' || (v * 29 % 750) AS BYTEA) AS bytes FROM generate_series(0, 11999) s(v)",
         )
         .await?
