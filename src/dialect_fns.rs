@@ -1678,7 +1678,7 @@ mod duck {
         fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> { self.take(&values[0]) }
         fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> { self.take(&states[0]) }
         fn state(&mut self) -> Result<Vec<ScalarValue>> { Ok(vec![ScalarValue::Float64(self.0)]) }
-        fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::Float64(self.0)) }
+        fn evaluate(&mut self) -> Result<ScalarValue> { Ok(ScalarValue::Float64(self.0.map(crate::fsum::one_nan))) }
         fn size(&self) -> usize { size_of::<Self>() }
     }
 

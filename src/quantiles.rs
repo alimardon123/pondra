@@ -6,6 +6,7 @@
 //! an interval, a date, a timestamp or a time, or a list of fractions, here.
 //! `register` adds them to every session
 //! (`dialect_fns::register` calls it).
+use crate::fsum::one_nan;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::marker::PhantomData;
@@ -211,7 +212,7 @@ fn between(all: &ArrayRef, a: usize, b: usize, f: f64) -> Result<ScalarValue> {
     match all.data_type() {
         DataType::Float64 => {
             let x = all.as_primitive::<Float64Type>();
-            Ok(ScalarValue::Float64(Some(x.value(a) + f * (x.value(b) - x.value(a)))))
+            Ok(ScalarValue::Float64(Some(one_nan(x.value(a) + f * (x.value(b) - x.value(a))))))
         }
         DataType::Interval(IntervalUnit::MonthDayNano) => {
             let x = all.as_primitive::<IntervalMonthDayNanoType>();
@@ -660,7 +661,7 @@ fn between_floats<T: Real>(values: &mut [T::Native], At { fraction, descending, 
     let (lo, hi) = if descending { (high, low) } else { (low, high) };
     let (lo, hi) = (T::wide(lo), T::wide(hi));
     let step = at - first as f64;
-    Some(T::made(if step == 0.5 && (median || lo != hi) { midpoint(lo, hi) } else { lo + step * (hi - lo) }))
+    Some(T::made(one_nan(if step == 0.5 && (median || lo != hi) { midpoint(lo, hi) } else { lo + step * (hi - lo) })))
 }
 
 /// The offsets and the values of a list of primitives. The values come out of the list without a copy when the caller

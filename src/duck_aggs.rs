@@ -548,7 +548,7 @@ impl Accumulator for Welford {
         Ok(vec![ScalarValue::Float64(Some(self.n)), ScalarValue::Float64(Some(self.mean)), ScalarValue::Float64(Some(self.m2))])
     }
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        Ok(ScalarValue::Float64((self.n > 0.0).then(|| (self.m2 / self.n).sqrt() / self.n.sqrt())))
+        Ok(ScalarValue::Float64((self.n > 0.0).then(|| crate::fsum::one_nan((self.m2 / self.n).sqrt() / self.n.sqrt()))))
     }
     fn size(&self) -> usize {
         size_of::<Self>()

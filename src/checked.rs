@@ -12,6 +12,7 @@ use datafusion::arrow::datatypes::{i256, DataType, Decimal128Type, Field, FieldR
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
+use datafusion::common::utils::{one_nan, one_nan_scalar};
 use datafusion::common::{DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::expr::{AggregateFunction, ScalarFunction};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
@@ -143,12 +144,14 @@ impl PhysicalExpr for Negated {
         self.0.return_field(schema)
     }
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        // (a NaN negated has its sign bit set: it is the one NaN again)
         Ok(match self.0.arg().evaluate(batch)? {
+            ColumnarValue::Array(a) if a.data_type().is_floating() => ColumnarValue::Array(one_nan(numeric::neg_wrapping(&a)?)),
             ColumnarValue::Array(a) if holds_least(&a) => ColumnarValue::Array(numeric::neg(&a)?),
-            // (floats and DECIMALs have no least value to refuse; an interval's parts and a duration's may: checked)
+            // (DECIMALs have no least value to refuse; an interval's parts and a duration's may: checked)
             ColumnarValue::Array(a) if a.data_type().is_numeric() => ColumnarValue::Array(numeric::neg_wrapping(&a)?),
             ColumnarValue::Array(a) => ColumnarValue::Array(numeric::neg(&a)?),
-            ColumnarValue::Scalar(s) => ColumnarValue::Scalar(s.arithmetic_negate()?),
+            ColumnarValue::Scalar(s) => ColumnarValue::Scalar(one_nan_scalar(s.arithmetic_negate()?)),
         })
     }
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
