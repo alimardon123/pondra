@@ -743,18 +743,18 @@ async fn noted(format: &dyn FileFormat, state: &dyn datafusion::catalog::Session
             r => return Ok(one(r?)),
         }
     }
-    let each = files.iter().map(|f| async move {
+    let each = files.iter().cloned().map(|f| async move {
         let schema = match format.get_ext() == "arrow" {
-            true => arrow_file_schema(store, f).await?, // (None: a stream)
+            true => arrow_file_schema(store, &f).await?, // (None: a stream)
             false => None,
         };
         let schema = match schema {
             Some(schema) => schema,
-            None => format.infer_schema(state, store, std::slice::from_ref(f)).await?.as_ref().clone(),
+            None => format.infer_schema(state, store, std::slice::from_ref(&f)).await?.as_ref().clone(),
         };
         anyhow::Ok((f.location.filename().unwrap_or_default().to_string(), schema))
     });
-    let mut each: Vec<(String, Schema)> = futures::stream::iter(each).buffered(32).try_collect().await?;
+    let mut each: Vec<(String, Schema)> = futures::stream::iter(each.collect::<Vec<_>>()).buffered(32).try_collect().await?;
     if each.len() == 1 {
         return Ok(one(Arc::new(each.remove(0).1)));
     }

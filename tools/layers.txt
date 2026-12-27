@@ -195,6 +195,8 @@ own_keys engine
 ext_names engine
 file_shape engine
 file_numbers engine
+file_types engine
+csv_guess engine
 json_lines engine
 extension engine
 ext_requires engine
