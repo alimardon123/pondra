@@ -65,8 +65,35 @@ CREATE TABLE dwo_d (a INT NULL NOT NULL)
 statement error 42703 nosuch
 CREATE TABLE dwo_d (a INT, PRIMARY KEY (nosuch))
 
-statement error 0A000 ON VIOLATION KEEP
+statement error 0A000 CONSTRAINT name EXPECT
 CREATE TABLE dwo_d (a INT, CHECK (a > 0) NOT ENFORCED)
+
+statement ok
+CREATE TABLE dwo_e (a INT, CONSTRAINT dwo_p EXPECT (a > 0))
+
+statement ok
+INSERT INTO dwo_e VALUES (1), (-1)
+
+query I
+SELECT a FROM dwo_e ORDER BY a
+----
+-1
+1
+
+statement error 42601 multiple default values
+ALTER TABLE dwo_e ADD COLUMN b INT DEFAULT 1 DEFAULT 2
+
+statement error 42601 conflicting NULL/NOT NULL
+ALTER TABLE dwo_e ADD COLUMN b INT NULL NOT NULL
+
+statement error 0A000 ON CLUSTER
+ALTER TABLE dwo_e ON CLUSTER c DROP COLUMN a
+
+statement error 42809 DISTINCT specified, but abs
+CREATE TABLE dwo_d (a INT CHECK (abs(DISTINCT a) > 0))
+
+statement error 42809 DISTINCT specified, but abs
+CREATE TABLE dwo_d (a INT DEFAULT (abs(DISTINCT -5)))
 
 # (columns that the table keeps unique, in any order, or its key; a table that keeps none takes any)
 statement error 42P10 ON CONFLICT (id)
@@ -105,6 +132,114 @@ DROP FUNCTION dwo_f(INTEGER)
 
 statement error only one is read here
 CREATE FUNCTION dwo_g(x INT) RETURNS INT AS 'SELECT x + 1; SELECT x + 2' LANGUAGE sql
+
+statement ok
+CREATE FUNCTION dwo_h(x STRING) RETURNS INT AS 'SELECT length(x)' LANGUAGE sql
+
+statement ok
+DROP FUNCTION dwo_h(TEXT)
+
+# (a body in quotes is read as the statement around it is: `x ISNULL` was x under that name, and `1_000` was 1)
+statement ok
+CREATE FUNCTION dwo_n(x INT) RETURNS BOOLEAN LANGUAGE sql AS 'SELECT x ISNULL'
+
+query TT
+SELECT dwo_n(1), dwo_n(NULL)
+----
+false true
+
+statement ok
+CREATE FUNCTION dwo_k(x INT) RETURNS INT LANGUAGE sql AS 'SELECT x + 1_000 + 0x10'
+
+query I
+SELECT dwo_k(1)
+----
+1017
+
+statement ok
+CREATE FUNCTION dwo_r() RETURNS TABLE (id INT, none BOOLEAN) LANGUAGE sql AS 'SELECT id, n ISNULL FROM dwo WHERE k NOTNULL'
+
+query IT
+SELECT id, none FROM dwo_r() ORDER BY id
+----
+1 false
+2 true
+3 false
+
+# (a statement of Pondra's own has the two words too)
+statement ok
+CREATE TASK dwo_t SCHEDULE '1 day' AS DELETE FROM dwo_e WHERE a ISNULL
+
+statement ok
+DROP TASK dwo_t
+
+statement ok
+CREATE TABLE dwo_vk (a INT, CHECK (a NOTNULL) ON VIOLATION DROP ROW)
+
+statement ok
+INSERT INTO dwo_vk VALUES (NULL), (1)
+
+query I
+SELECT a FROM dwo_vk
+----
+1
+
+# (a macro's body has none of the call's clauses, so the total below was every row's)
+statement ok
+CREATE MACRO dwo_tot(a) AS sum(a)
+
+query I
+SELECT dwo_tot(n) FROM dwo
+----
+35
+
+statement error 42809 FILTER specified, but dwo_tot
+SELECT dwo_tot(n) FILTER (WHERE id < 2) FROM dwo
+
+statement error 42809 OVER specified, but dwo_tot
+SELECT dwo_tot(n) OVER (ORDER BY id) FROM dwo
+
+statement error 42809 DISTINCT specified, but dwo_tot
+SELECT dwo_tot(DISTINCT n) FROM dwo
+
+statement error 42809 FILTER specified, but dwo_k
+SELECT dwo_k(1) FILTER (WHERE false)
+
+# (one row by its key, and an upsert's, which are worked out without a plan)
+statement error 42809 FILTER specified, but abs
+UPDATE dwo SET n = abs(n) FILTER (WHERE false) WHERE id = 1
+
+statement error 42809 OVER specified, but abs
+UPDATE dwo SET n = abs(n) OVER () WHERE id = 1
+
+statement error 42809 FILTER specified, but abs
+INSERT INTO dwo VALUES (1, 'z', 5) ON CONFLICT (id) DO UPDATE SET n = abs(excluded.n) FILTER (WHERE false)
+
+statement ok
+INSERT INTO dwo VALUES (1, 'z', 6) ON CONFLICT (id, id) DO UPDATE SET n = excluded.n
+
+query IIT
+SELECT id, n, k FROM dwo ORDER BY id
+----
+1 6 a
+2 NULL b
+3 30 a
+
+# (an INTO stands in the first SELECT, for all of a UNION; it made no table)
+statement ok
+SELECT 1 AS a INTO dwo_u UNION ALL SELECT 2
+
+query I
+SELECT a FROM dwo_u ORDER BY a
+----
+1
+2
+
+statement error 42601 INTO is not allowed here
+SELECT 1 AS a UNION ALL SELECT 2 INTO dwo_w
+
+statement error 42601 INTO is not allowed here
+SELECT * FROM (SELECT 1 AS a INTO dwo_w) s
 
 # (a bare name is the search path's, in each place a statement has one)
 statement ok

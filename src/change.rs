@@ -609,7 +609,7 @@ impl Upsert {
         }
         // (a table that keeps nothing unique takes any columns, as a MERGE does; one that does is asked what it keeps, as in Postgres)
         let kept = || Some(&meta.key).filter(|k| !k.is_empty()).into_iter().chain(meta.constraints.iter().filter(|c| c.kind == crate::table_record::Kind::Unique).map(|c| &c.columns));
-        let same = |c: &Vec<String>| c.len() == on.len() && c.iter().all(|c| on.contains(c));
+        let same = |c: &Vec<String>| c.iter().all(|c| on.contains(c)) && on.iter().all(|o| c.contains(o));
         if !on.is_empty() && kept().next().is_some() && !kept().any(same) {
             let keeps = kept().map(|c| format!("({})", c.join(", "))).collect::<Vec<_>>().join(" or ");
             return Err(crate::codes::coded("42P10", format!("there is no unique or exclusion constraint matching the ON CONFLICT specification: write ON CONFLICT {keeps}, what {target} keeps unique")));

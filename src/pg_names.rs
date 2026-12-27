@@ -185,8 +185,13 @@ fn type_name(t: &ast::DataType) -> String {
     }
 }
 
-/// Are `a` and `b`, types as SQL writes them, one type to Postgres: `INT` and `int4`, `VARCHAR(10)` and `varchar`?
+/// Are `a` and `b`, types as SQL writes them, one type to Postgres: `INT` and `int4`, `VARCHAR(10)` and `varchar`? (`STRING`, which
+/// Postgres hasn't, is each of its texts.)
 pub(crate) fn one_type(a: &str, b: &str) -> bool {
+    let (string, text) = (|t: &str| t.eq_ignore_ascii_case("string"), |t: &str| ["text", "varchar", "character varying"].iter().any(|w| t.eq_ignore_ascii_case(w)));
+    if string(a) && text(b) || string(b) && text(a) {
+        return true;
+    }
     let named = |t: &str| crate::routines::data_type(t).map(|t| (matches!(t, ast::DataType::Array(_)), type_name(&t)));
     a.eq_ignore_ascii_case(b) || matches!((named(a), named(b)), (Ok(a), Ok(b)) if a == b)
 }

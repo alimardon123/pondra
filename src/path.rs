@@ -1104,6 +1104,19 @@ impl<'a> Walk<'a> {
     }
 }
 
+/// The first SELECT that `q` says, a UNION's leftmost: the one an INTO stands in (`SELECT 1 AS a INTO t UNION ALL SELECT 2`).
+pub(crate) fn first_select(q: &mut ast::Query) -> Option<&mut ast::Select> {
+    let mut at = &mut *q.body;
+    loop {
+        at = match at {
+            ast::SetExpr::Select(s) => return Some(s),
+            ast::SetExpr::Query(q) => &mut *q.body,
+            ast::SetExpr::SetOperation { left, .. } => left,
+            _ => return None,
+        };
+    }
+}
+
 impl VisitorMut for Walk<'_> {
     type Break = ();
 
@@ -1178,10 +1191,8 @@ impl VisitorMut for Walk<'_> {
         match s {
             // (`SELECT … INTO t`: t is made where a CREATE TABLE makes it)
             Statement::Query(q) => {
-                if let ast::SetExpr::Select(s) = &mut *q.body {
-                    if let Some(into) = s.into.as_mut().filter(|i| !i.temporary) {
-                        self.name(&mut into.name, Fam::Relation, true);
-                    }
+                if let Some(into) = first_select(q).and_then(|s| s.into.as_mut()).filter(|i| !i.temporary) {
+                    self.name(&mut into.name, Fam::Relation, true);
                 }
             }
             Statement::Insert(i) => {

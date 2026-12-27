@@ -1312,9 +1312,8 @@ pub fn parse(sql: &str) -> Option<Stmt> {
         Statement::Merge(m) if crate::change::merge_refused(&m).is_some() => Stmt::Invalid(crate::change::merge_refused(&m).unwrap_or_default()),
         Statement::Merge(m) => Stmt::Merge(Box::new(crate::change::merge_of(&m)?)),
         Statement::Query(mut q) => {
-            // `SELECT … INTO t FROM …`: CREATE TABLE t AS SELECT … FROM …
-            let ast::SetExpr::Select(s) = q.body.as_mut() else { return None };
-            let into = s.into.take()?;
+            // `SELECT … INTO t FROM …`: CREATE TABLE t AS SELECT … FROM … (a UNION's first SELECT says it for all of them)
+            let into = crate::path::first_select(&mut q)?.into.take()?;
             return parse(&format!("CREATE {}TABLE {} AS {}", if into.temporary { "TEMP " } else { "" }, into.name, crate::text::print(&*q)));
         }
         Statement::CreateMacro { or_replace, temporary: true, name, args, definition } => Stmt::TempRoutine(object(&name), Box::new(crate::routines::of_macro(&args, &definition)), or_replace, false), // (the session's: `temp.rs`)

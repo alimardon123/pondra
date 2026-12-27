@@ -1194,6 +1194,9 @@ impl VisitorMut for Expander<'_> {
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
         let Expr::Function(f) = expr else { return ControlFlow::Continue(()) };
         let Some((name, r)) = self.find(&f.name, Kind::Macro) else { return ControlFlow::Continue(()) };
+        if let (Err(e), false) = (crate::dropped_clauses::refused_call(f, &name), crate::temp::reads_stored()) {
+            return ControlFlow::Break(e);
+        }
         let args = match &f.args {
             FunctionArguments::List(l) => l.args.clone(),
             _ => vec![],

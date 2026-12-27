@@ -484,6 +484,10 @@ pub(crate) fn names_only(t: &[&Token]) -> bool {
         || (1..t.len()).any(|i| tests_null(t, i))
 }
 
+/// Where ISNULL and NOTNULL test the value before them, among a text's tokens (`names_only`'s): what `friendly`'s text pass writes
+/// as IS NULL and IS NOT NULL.
+pub fn null_tests(t: &[&Token]) -> Vec<usize> { (1..t.len()).filter(|&i| tests_null(t, i)).collect() }
+
 /// Whether the token at `i` is ISNULL or NOTNULL after what ends a value: neither a name (`AS isnull`, `t.isnull`, `SELECT isnull`)
 /// nor a function's (`isnull(a, b)`).
 fn tests_null(t: &[&Token], i: usize) -> bool {

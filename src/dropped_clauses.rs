@@ -17,10 +17,25 @@ use std::ops::ControlFlow;
 
 /// Whether `sql` may have such a word. (A type in an alias's list of names, `f(1) AS g(a INT)`, has none of its own but the AS.)
 pub fn wanted(sql: &str) -> bool {
-    const WORDS: [&str; 18] =
-        ["filter", "distinct", "over", "within", "order", "nulls", "as", "with", "prewhere", "connect", "start", "partition", "settings", "format", "for", "trim", "lateral", "tablesample"];
+    const WORDS: [&str; 19] =
+        ["filter", "distinct", "over", "within", "order", "nulls", "as", "with", "into", "prewhere", "connect", "start", "partition", "settings", "format", "for", "trim", "lateral", "tablesample"];
     text::has_word_ci(sql, &WORDS) || sql.contains("|>") || sql.contains(")(") || sql.contains(") (")
 }
+
+/// Refuses `e`, an expression a table is declared with (a CHECK, a DEFAULT), where something in it would be left out.
+pub fn refused_in(e: &Expr) -> Result<()> {
+    match crate::walk::visit(e, &mut Unread(&crate::defaults::base().state_ref().read())) {
+        ControlFlow::Break(e) => Err(e),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+/// Would something in `sql`, an expression as text, be left out?
+pub fn has(sql: &str, state: &SessionState) -> bool { wanted(sql) && crate::parsed::expression(sql).is_ok_and(|e| crate::walk::visit(&e, &mut Unread(state)).is_break()) }
+
+/// Refuses a call `f` of a SQL function `name`, whose body takes the call's place, where the call has a clause: the body has none
+/// of it. (`tot(x) FILTER (WHERE paid)` of a macro `sum(a)` was the sum of every row.)
+pub fn refused_call(f: &Function, name: &str) -> Result<()> { clause(f).map_or(Ok(()), |c| Err(refusal(c, name, f))) }
 
 /// Refuses `stmt`, `sql`'s, where something in it would be left out, and has a recursive WITH's plain queries planned whole.
 pub fn refused(sql: &str, stmt: &mut Statement, state: &SessionState) -> Result<()> {
@@ -65,6 +80,9 @@ impl Visitor for Unread<'_> {
     }
 
     fn pre_visit_select(&mut self, s: &Select) -> Said {
+        if s.into.is_some() {
+            return ControlFlow::Break(coded("42601", "SELECT … INTO is not allowed here: INTO stands in the first SELECT of a statement, CREATE TABLE t AS SELECT … makes the same table"));
+        }
         if s.prewhere.is_some() {
             return no("PREWHERE is ClickHouse's: write its condition in the WHERE");
         }
@@ -264,6 +282,22 @@ mod tests {
             let sql = format!("SELECT {call} {T}");
             assert_eq!(said(&sql).await, None, "{sql}");
         }
+    }
+
+    #[test]
+    fn an_expression_alone_and_a_sql_functions_call_are_asked_too() {
+        let state = crate::defaults::base().state();
+        for (e, refused) in [("abs(x) FILTER (WHERE false)", true), ("abs(DISTINCT x)", true), ("abs(x) OVER ()", true), ("abs(x) + 1", false), ("CASE WHEN x > 1 THEN CAST(x AS TEXT) END", false)] {
+            assert_eq!(has(e, &state), refused, "{e}");
+            assert_eq!(refused_in(&crate::parsed::expression(e).unwrap()).is_err(), refused, "{e}");
+        }
+        let call = |sql: &str| match crate::parsed::expression(sql).unwrap() {
+            Expr::Function(f) => refused_call(&f, "tot").map_err(|e| e.to_string()),
+            _ => unreachable!(),
+        };
+        assert!(call("tot(x)").is_ok());
+        assert!(call("tot(x) FILTER (WHERE y)").unwrap_err().contains("FILTER specified, but tot is not an aggregate function"));
+        assert!(call("tot(DISTINCT x)").is_err() && call("tot(x) OVER (ORDER BY y)").is_err() && call("tot(x ORDER BY y)").is_err());
     }
 
     #[test]
