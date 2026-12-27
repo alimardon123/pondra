@@ -963,9 +963,11 @@ impl AggregateUDFImpl for CheckedSum {
     }
     // (`sum(x + 1)` as `sum(x) + count(x)`, and a sum read from a file's statistics, as DataFusion's: ClickBench's 90 sums)
     fn simplify_expr_op_literal(&self, agg: &AggregateFunction, arg: &Expr, op: Operator, lit: &Expr, arg_is_left: bool) -> Result<Option<Expr>> {
-        match self.half {
-            Some(_) => Ok(None),
-            None => self.sum.inner().simplify_expr_op_literal(agg, arg, op, lit, arg_is_left),
+        match (&self.half, lit) {
+            (Some(_), _) => Ok(None),
+            // (DataFusion's would count the rows in the constant's own type: two sums with 0.5 and 1.5 were refused past 0.9 rows)
+            (None, Expr::Literal(ScalarValue::Decimal128(..), _)) => Ok(None),
+            _ => self.sum.inner().simplify_expr_op_literal(agg, arg, op, lit, arg_is_left),
         }
     }
     fn value_from_stats(&self, args: &StatisticsArgs) -> Option<ScalarValue> {
@@ -1396,6 +1398,7 @@ pub(crate) mod tests {
             (format!("SELECT x - 1, i - 1, k * 3 FROM {big}"), "9223372036854775806,2147483646,3"),
             ("SELECT CASE WHEN k > 1 THEN 9223372036854775807 + 1 ELSE 0 END FROM (VALUES (1)) v(k)".to_string(), "0"),
             ("SELECT 1 + 2, sum(x), sum(x + 1) FROM (VALUES (1), (2)) v(x)".to_string(), "3,3,5"),
+            ("SELECT sum(d + 0.5), sum(d + 1.5) FROM (VALUES (CAST(10.50 AS DECIMAL(15, 2))), (2.25)) v(d)".to_string(), "13.75,15.75"),
             ("SELECT sum(DISTINCT x), count(DISTINCT k) FROM (VALUES (1, 1), (1, 2), (2, 2)) v(x, k)".to_string(), "3,2"),
             // (a sum past BIGINT's range on its way that ends in it answers, in any order: only the answer is checked)
             ("SELECT sum(x) FROM (VALUES (9223372036854775807), (1), (-5)) v(x)".to_string(), "9223372036854775803"),

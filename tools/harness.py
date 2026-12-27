@@ -2300,10 +2300,11 @@ def compacting():
     beside = {k: [ms for t, ms in v if began <= t <= ended] for k, v in times.items()}
     said = {k: f"{k} p50 {p(alone[k], 0.5):.1f}/{p(beside[k], 0.5):.1f} ms, p99 {p(alone[k], 0.99):.1f}/{p(beside[k], 0.99):.1f} ms ({len(alone[k])}/{len(beside[k])})" for k in times}
     disk = 0 if A.s3 else max(0, p(beside["disk"], 0.5) - p(alone["disk"], 0.5))
+    slowed = p(beside["point"], 0.5) / p(alone["point"], 0.5)  # (what a lack of cores does to a read that waits for no compaction: 4.5 on a busy runner)
     checks = {
         "every answer is right, and the table reads right after its compaction": not wrong and rows == N + 1000,
         "the compaction ran as paced work beside them": compacted > 0,
-        "a commit's median beside a big compaction stays within 4 times its median alone (or 5 ms more), but for the disk's own wait": p(beside["commit"], 0.5) - disk <= max(4 * p(alone["commit"], 0.5), p(alone["commit"], 0.5) + 5),
+        "a commit's median beside a big compaction stays within 4 times its median alone (or 5 ms more, or 1.5 times what key lookups slow down), but for the disk's own wait": p(beside["commit"], 0.5) - disk <= max(max(4, 1.5 * slowed) * p(alone["commit"], 0.5), p(alone["commit"], 0.5) + 5),
         "no commit beside it waits half the compaction (or 1 s)": max(beside["commit"], default=0) < max(1000, (ended - began) * 500),
         "key lookups' and the dashboard's p99s beside it stay within 2x (or 50 ms)": all(p(beside[k], 0.99) <= max(2 * p(alone[k], 0.99), p(alone[k], 0.99) + 50) for k in ("point", "dashboard")),
     }
