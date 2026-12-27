@@ -21025,6 +21025,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_older_nodes_stamped_files_are_of_the_commit_that_lands_them() {
         use datafusion::arrow::array::{ArrayRef, Int64Array, TimestampMicrosecondArray};
+        use std::sync::Arc;
         use crate::text::{CREATED, ROW_ID, UPDATED, VERSION};
         async {
             let (app, marks) = lake_app().await;
