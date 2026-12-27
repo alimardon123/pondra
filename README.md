@@ -22,7 +22,8 @@ its last commit under `[patch.crates-io]`.
   an expression may be, where each level took more of the stack. A call by another name inside others such, and a subquery inside others, no longer
   double the time to plan at each level, nor does a mistake in a CAST or an ARRAY inside others double the time to parse. A number, a text or a name
   is not read as a type first; and the type of a sum of numbers is told without adding two empty arrays, and that of a comparison or an AND without
-  its parts' types, where each level of a long one asked for them again. Each file changed says so in its header.
+  its parts' types, where each level of a long one asked for them again; and a function's signatures that can't take a call's arguments are left out before a
+  message of why is written. Each file changed says so in its header.
 
 Why, and how a new version is made: `docs/adr-099-datafusion-with-our-changes.md`, `docs/adr-102-the-parser-with-our-changes.md` and
 `docs/agents/raise-datafusion.md` on `main`.

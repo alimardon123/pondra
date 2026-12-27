@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
+
 use super::binary::binary_numeric_coercion;
 use crate::{
     AggregateUDF, HigherOrderTypeSignature, HigherOrderUDF, ScalarUDF, Signature,
@@ -35,7 +37,7 @@ use datafusion_common::{
     Result, exec_err, internal_err, plan_err, types::NativeType, utils::list_ndims,
 };
 use datafusion_expr_common::signature::{
-    ArrayFunctionArgument, EncodingPreservation, TypeSignatureClass,
+    ArrayFunctionArgument, Coercion, EncodingPreservation, TypeSignatureClass,
 };
 use datafusion_expr_common::type_coercion::binary::type_union_resolution;
 use datafusion_expr_common::{
@@ -548,33 +550,49 @@ fn get_valid_types_with_udf<F: UDFCoercionExt>(
         },
         TypeSignature::OneOf(signatures) => {
             let mut res = vec![];
-            let mut errors = vec![];
-            for sig in signatures {
-                match get_valid_types_with_udf(sig, current_types, func) {
-                    Ok(valid_types) => {
-                        res.extend(valid_types);
+            for sig in signatures.iter().filter(|sig| !refuses(sig, current_types)) {
+                if let Ok(valid_types) = get_valid_types_with_udf(sig, current_types, func) {
+                    // (arguments that are right as they are stay so, whatever the other signatures would make of them)
+                    if valid_types.iter().any(|types| types == current_types) {
+                        return Ok(vec![current_types.to_vec()]);
                     }
-                    Err(e) => {
-                        errors.push(e.to_string());
-                    }
+                    res.extend(valid_types);
                 }
             }
 
             // Every signature failed, return the joined error
             if res.is_empty() {
+                let errors = signatures
+                    .iter()
+                    .filter_map(|sig| get_valid_types_with_udf(sig, current_types, func).err())
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>();
                 return internal_err!(
                     "Function '{}' failed to match any signature, errors: {}",
                     func.name(),
                     errors.join(",")
                 );
-            } else {
-                res
             }
+            res
         }
         _ => get_valid_types(func.name(), signature, current_types)?,
     };
 
     Ok(valid_types)
+}
+
+/// Whether a signature by classes of types can't take these: asked before `get_valid_types`, which writes a message of why. Most
+/// functions have several such signatures (`sum` has six), a call fits one, and its type is asked for by each step of a plan.
+fn refuses(signature: &TypeSignature, current_types: &[DataType]) -> bool {
+    let TypeSignature::Coercible(params) = signature else {
+        return false;
+    };
+    let takes = |(param, current_type): (&Coercion, &DataType)| {
+        let native = NativeType::from(current_type);
+        param.desired_type().matches_native_type(&native)
+            || param.allowed_source_types().iter().any(|t| t.matches_native_type(&native))
+    };
+    params.len() != current_types.len() || !params.iter().zip(current_types).all(takes)
 }
 
 /// Returns a Vec of all possible valid argument types for the given signature.
@@ -1455,6 +1473,63 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// Of several signatures, those that can't take the arguments are left out without a message, and none after one that takes
+    /// them as they are is asked: the types a call is given are the ones that asking each in turn gives.
+    #[test]
+    fn the_signature_that_fits_is_the_one_found_by_asking_each() {
+        use datafusion_common::types::{logical_float64, logical_int64, logical_string, logical_uint64};
+        use DataType::*;
+        let class = |t| TypeSignatureClass::Native(t);
+        let sum = vec![
+            TypeSignature::Coercible(vec![Coercion::new_exact(TypeSignatureClass::Decimal)]),
+            TypeSignature::Coercible(vec![Coercion::new_implicit(
+                class(logical_uint64()), vec![TypeSignatureClass::Integer], NativeType::UInt64,
+            )]),
+            TypeSignature::Coercible(vec![Coercion::new_exact(class(logical_int64()))]),
+            TypeSignature::Coercible(vec![Coercion::new_implicit(
+                class(logical_float64()), vec![TypeSignatureClass::Float], NativeType::Float64,
+            )]),
+            TypeSignature::Coercible(vec![Coercion::new_exact(TypeSignatureClass::Duration)]),
+        ];
+        let texts = vec![
+            TypeSignature::Coercible(vec![
+                Coercion::new_exact(class(logical_string())), Coercion::new_exact(class(logical_int64())),
+            ]),
+            TypeSignature::Coercible(vec![Coercion::new_exact(class(logical_string()))]),
+            TypeSignature::Exact(vec![Boolean, Int32]),
+            TypeSignature::Any(2),
+        ];
+        let types = [
+            Null, Boolean, Int8, Int64, UInt8, UInt64, Float32, Float64, Utf8, Utf8View, Date32, Decimal128(9, 2),
+            Duration(TimeUnit::Second), Dictionary(Box::new(Int32), Box::new(Utf8)), new_list_of_int(),
+        ];
+        fn new_list_of_int() -> DataType { DataType::new_list(Int64, true) }
+        let pairs = types.iter().flat_map(|a| types.iter().map(|b| vec![a.clone(), b.clone()]));
+        let calls = types.iter().map(|t| vec![t.clone()]).chain(pairs).collect::<Vec<_>>();
+        let (mut fit, mut refused) = (0, 0);
+        for signatures in [sum, texts] {
+            let several = TypeSignature::OneOf(signatures.clone());
+            let udf = MockUdf(Signature::new(several.clone(), Volatility::Immutable));
+            for call in &calls {
+                let each = signatures.iter().map(|s| get_valid_types("test", s, call)).collect::<Vec<_>>();
+                let any = each.iter().flatten().flatten().cloned().collect::<Vec<_>>();
+                match get_valid_types_with_udf(&several, call, &udf) {
+                    Ok(types) if any.contains(call) => assert_eq!(types, vec![call.clone()]),
+                    Ok(types) => assert_eq!(types, any),
+                    Err(e) => {
+                        assert_eq!(any, Vec::<Vec<DataType>>::new());
+                        let said = each.iter().map(|e| e.as_ref().unwrap_err().to_string()).collect::<Vec<_>>();
+                        assert!(e.to_string().contains(&said.join(",")), "{e}");
+                        refused += 1;
+                        continue;
+                    }
+                }
+                fit += 1;
+            }
+        }
+        assert!(fit > 100 && refused > 100, "{fit} {refused}");
     }
 
     #[test]
