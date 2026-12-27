@@ -321,9 +321,12 @@ pub fn relations_renamed(sql: &str, to: &dyn Fn(&str) -> Option<String>) -> Opti
     if facts.moves.is_empty() {
         return Some(sql.to_string());
     }
-    let old: Vec<String> = facts.moves.iter().filter_map(|m| m.parts.last().map(ident)).collect();
-    let new: Vec<&str> = facts.moves.iter().map(|m| crate::text::split(&m.new).1).collect();
-    if facts.aliases.iter().any(|a| old.contains(a)) || new.iter().any(|n| facts.used.iter().any(|u| u == n)) {
+    // (one that changes its schema alone keeps its last part, and a qualifier of it is then written whole: `s.t.c`)
+    let taken = |m: &Move| {
+        let (old, new) = (m.parts.last().map(ident), crate::text::split(&m.new).1);
+        facts.aliases.iter().any(|a| Some(a) == old.as_ref()) || old.as_deref() != Some(new) && facts.used.iter().any(|u| u == new)
+    };
+    if facts.moves.iter().any(taken) {
         return None;
     }
     let at = crate::text::Offsets::of(sql);
@@ -860,6 +863,14 @@ mod tests {
         assert_eq!(r("SELECT id FROM public.t", &t).as_deref(), Some("SELECT id FROM public.u"));
         assert_eq!(r("SELECT id FROM \"memory\".\"public\".\"t\"", &t).as_deref(), Some("SELECT id FROM \"memory\".\"public\".u"));
         assert_eq!(r("SELECT id FROM s.t", &[("s.t", "s2.u")]).as_deref(), Some("SELECT id FROM s2.u"));
+        // (a move to another schema keeps the table's own name, SET SCHEMA's)
+        let s = [("t", "s.t")];
+        assert_eq!(r("SELECT id, n FROM t", &s).as_deref(), Some("SELECT id, n FROM s.t"));
+        assert_eq!(r("SELECT t.id, public.t.n, t.* FROM public.t WHERE t.id IN (SELECT id FROM t)", &s).as_deref(), Some("SELECT s.t.id, s.t.n, s.t.* FROM s.t WHERE s.t.id IN (SELECT id FROM s.t)"));
+        assert_eq!(r("SELECT x.id FROM t AS x JOIN v ON x.id = v.id", &s).as_deref(), Some("SELECT x.id FROM s.t AS x JOIN v ON x.id = v.id"));
+        assert_eq!(r("SELECT s.t.id FROM s.t", &[("s.t", "t")]).as_deref(), Some("SELECT public.t.id FROM public.t"));
+        assert_eq!(r("SELECT t.id FROM t AS t", &s), None);
+        assert_eq!(r("WITH t AS (SELECT 1 AS id) SELECT id FROM t", &s), None);
         assert_eq!(r("SELECT x.id FROM t AS x", &t).as_deref(), Some("SELECT x.id FROM u AS x"));
         assert_eq!(r("SELECT t.c FROM t", &t).as_deref(), Some("SELECT u.c FROM u"));
         assert_eq!(r("WITH w AS (SELECT id FROM t) SELECT id FROM w WHERE id IN (SELECT id FROM t)", &t).as_deref(), Some("WITH w AS (SELECT id FROM u) SELECT id FROM w WHERE id IN (SELECT id FROM u)"));

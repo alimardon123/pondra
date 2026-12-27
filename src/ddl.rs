@@ -2786,7 +2786,12 @@ async fn given_refused(lake: &Lake, name: &str, meta: &TableMeta, format: &str) 
 /// hands out the renamed table, under the name it had there. A materialized view's rename is `rename_view`.
 async fn rename(lake: &Lake, name: &str, to: &str, stays: bool, binding: Option<Binding>) -> Result<Value> {
     let (name, to) = rename_names(lake, name, to).await?;
-    ensure!(!taken(lake, &to).await?, "{to} exists already");
+    if taken(lake, &to).await? {
+        if !taken(lake, &name).await? {
+            renamable_alone(lake, &name).await?; // (what isn't there is told first)
+        }
+        bail!("{to} exists already");
+    }
     unclaimed(lake, &to).await?;
     let staying: Vec<&str> = if stays { vec![name.as_str()] } else { vec![] };
     let said: Vec<(&str, Binding)> = binding.map(|b| (name.as_str(), b)).into_iter().collect();
