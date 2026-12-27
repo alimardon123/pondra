@@ -27232,6 +27232,7 @@ def formats():
             q(f"SELECT * FROM read_csvw('{d}/semi.csvw', delim => ';', header => 'false') WHERE column_2 = 'y'") == [{"column_1": 2, "column_2": "y"}]
         # The CSV corpus (step 15-6c): the same bytes as .csv and as .csvw, read by both readers with the same options. Per case:
         # the rows and column types are the built-in reader's; where the built-in reader refuses, read_csvw refuses too.
+        LATE = "2,000 ints, the 1,500th a float"
         CORPUS = [
             ("plain", b"id,name,amount\n1,ann,10.5\n2,bo,3.25\n3,cy,7\n", {}),
             ("no trailing newline", b"id,name,amount\n1,ann,10.5\n2,bo,3.25\n3,cy,7", {}),
@@ -27254,7 +27255,7 @@ def formats():
             ("fifty columns", (",".join(f"c{c}" for c in range(50)) + "\n" +
                                "\n".join(",".join(str(r * 50 + c) for c in range(50)) for r in range(5)) + "\n").encode(), {}),
             ("int column, last row a word", b"n\n1\n2\n3\n4\n5\nx\n", {}),
-            ("2,000 ints, the 1,500th a float", ("n\n" + "\n".join("1.5" if k == 1500 else str(k) for k in range(1, 2001)) + "\n").encode(), {}),
+            (LATE, ("n\n" + "\n".join("1.5" if k == 1500 else str(k) for k in range(1, 2001)) + "\n").encode(), {}),
             ("a long field", b"id,text\n1," + b"x" * 100_000 + b"\n", {}),
             ("decimals with trailing zeros", b"id,price\n1,1.50\n2,2.00\n", {}),
         ]
@@ -27276,7 +27277,15 @@ def formats():
                 opts = opts_of(options)
                 csv_sql, csvw_sql = f"read_csv('{path}.csv'{opts})", f"read_csvw('{path}.csvw'{opts})"
                 built = refused(f"SELECT * FROM {csv_sql}")
-                if built:
+                if name == LATE:
+                    # (a cell that its column's guessed type can't hold: ours reads the column again as a wider one, ADR-188;
+                    # the extension guesses by itself, and names the row)
+                    check = f"CSV corpus: {name}: read_csv reads all as DOUBLE, and read_csvw refuses the row by its line"
+                    got, said = q(f"DESCRIBE SELECT * FROM {csv_sql}"), str(refused(f"SELECT * FROM {csvw_sql}"))
+                    checks[check] = not built and [c["column_type"] for c in got] == ["DOUBLE"] and "at line 1500" in said
+                    if not checks[check]:
+                        print(f"formats corpus {name}: built-in {built or got} csvw {said}")
+                elif built:
                     csvw_refusal = refused(f"SELECT * FROM {csvw_sql}")
                     checks[check] = bool(built) and bool(csvw_refusal)
                     if not checks[check]:
