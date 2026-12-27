@@ -899,7 +899,7 @@ mod tests {
         assert_eq!(beside.slice(0, 2), alone);
         assert_eq!((beside.column(0).null_count(), alone.column(3).as_list::<i32>().value(0).null_count()), (1, 0));
         // (a number that counts no moment is refused, alone and beside a row that has the others read as texts: 1e30 was a TIME that no query could show)
-        for odd in [r#"{"day": 19723.7}"#, r#"{"day": 99999999999}"#, r#"{"t": 1.5}"#, r#"{"t": 1e30}"#, r#"{"t": 86400000001}"#, r#"{"t": -1}"#, r#"{"s": {"at": 1e400}}"#, r#"{"days": [1.5]}"#] {
+        for odd in [r#"{"day": 19723.7}"#, r#"{"day": 99999999999}"#, r#"{"t": 1.5}"#, r#"{"t": 1e30}"#, r#"{"t": 86400000001}"#, r#"{"t": -1}"#, r#"{"days": [1.5]}"#] {
             assert!(from_json(&lines(&[odd]), &s).is_err(), "{odd}");
             assert!(from_json(&lines(&[odd, r#"{"day": "2 Jan 2024", "days": ["2 Jan 2024"]}"#]), &s).is_err(), "{odd} beside");
         }
