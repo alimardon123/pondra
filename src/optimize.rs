@@ -1,6 +1,6 @@
 //! Planning rules Pondra adds to DataFusion's, and the engine settings it starts from.
 use pondra_base::sorts::Sorts;
-use datafusion::arrow::datatypes::{i256, DataType, Field};
+use datafusion::arrow::datatypes::{i256, DataType, Field, TimeUnit};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{plan_err, Column, DFSchema, NullEquality, Result, ScalarValue};
 use datafusion::logical_expr::simplify::SimplifyContext;
@@ -120,6 +120,9 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     // subquery's join: it answers what the subquery's WHERE reads too, which the steps above don't know of)
     for r in rules.iter_mut().filter(|r| matches!(r.name(), "single_distinct_aggregation_to_group_by" | "decorrelate_lateral_join")) {
         *r = Arc::new(KeepTypes(r.clone()));
+    }
+    for r in rules.iter_mut().filter(|r| r.name() == "single_distinct_aggregation_to_group_by") {
+        *r = Arc::new(crate::few_values::FewValues(r.clone()));
     }
     for r in rules.iter_mut().filter(|r| r.name() == "propagate_empty_relation") {
         *r = Arc::new(crate::apart::Sides(r.clone())); // (a union's one side left, by its columns' places)
@@ -1493,17 +1496,17 @@ pub(crate) fn branches_mapped(u: datafusion::logical_expr::Union, picks: &dyn Fn
     Ok(LogicalPlan::Union(datafusion::logical_expr::Union::try_new_with_loose_types(inputs)?))
 }
 
-/// `to_timestamp(…)` and its `_seconds`, `_millis`, `_micros` and `_nanos` answer a `TIMESTAMP`
-/// without a zone (UTC's time of day for text that names a zone), as DataFusion, Spark and
-/// DuckDB's `strptime` do (ADR-032), though the session's zone is UTC so that `TIMESTAMPTZ`
-/// columns are UTC's (`config`). DataFusion reads that zone into these functions when they are
-/// made; here they are made without it, every time the session's settings change. (With it, they
-/// also answered a column of text without the zone their type said, and the batch was refused:
-/// the answer is cast to the type they say.)
+/// `to_timestamp(…)` answers a `TIMESTAMPTZ`, as Postgres's and DuckDB's does: what it is given is an instant, so
+/// `to_timestamp(n) AT TIME ZONE 'America/New_York'` is New York's clock, and it counts microseconds, so the year 3000 is one it has
+/// (DataFusion's counts nanoseconds, which end in 2262). DataFusion's own `to_timestamp_seconds`, `_millis`,
+/// `_micros` and `_nanos`, and `from_unixtime`, answer a `TIMESTAMP` without a zone (UTC's time of day for text that names
+/// a zone; ADR-032), though the session's zone is UTC so that `TIMESTAMPTZ` columns are UTC's (`config`). DataFusion reads
+/// that zone into these functions when they are made; here they are made without it, every time the session's settings
+/// change. (With it, they also answered a column of text without the zone their type said, and the batch was refused: the
+/// answer is cast to the type they say.)
 ///
-/// In a session whose zone isn't UTC they answer a TIMESTAMPTZ, as Postgres's `to_timestamp` does: a TIMESTAMP is that
-/// session's clock (`zones::InZone`), so `to_timestamp(0)` on UTC's, put in a TIMESTAMPTZ column, would be another instant.
-/// So does `from_unixtime`.
+/// In a session whose zone isn't UTC those answer a TIMESTAMPTZ too: a TIMESTAMP is that session's clock (`zones::InZone`),
+/// so `to_timestamp_seconds(0)` on UTC's, put in a TIMESTAMPTZ column, would be another instant.
 pub fn register_zoned(ctx: &datafusion::prelude::SessionContext) {
     use datafusion::execution::FunctionRegistry;
     let config = ctx.copied_config();
@@ -1532,11 +1535,15 @@ struct Zoned {
 }
 
 impl Zoned {
+    /// Whether it is `to_timestamp` itself, Postgres's function: its siblings are DataFusion's own.
+    fn is_postgres(&self) -> bool { self.inner.name() == "to_timestamp" }
+
     /// The type said where the function's own is `t`.
     fn said(&self, t: DataType) -> DataType {
-        match (&self.zone, t) {
-            (Some(_), DataType::Timestamp(unit, None)) => DataType::Timestamp(unit, Some("+00:00".into())),
-            (_, t) => t, // (`from_unixtime(n, zone)` names its own)
+        match t {
+            DataType::Timestamp(_, None) if self.is_postgres() => DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+            DataType::Timestamp(unit, None) if self.zone.is_some() => DataType::Timestamp(unit, Some("+00:00".into())),
+            t => t, // (`from_unixtime(n, zone)` names its own)
         }
     }
 }
@@ -1562,14 +1569,20 @@ impl datafusion::logical_expr::ScalarUDFImpl for Zoned {
     }
     fn invoke_with_args(&self, mut args: datafusion::logical_expr::ScalarFunctionArgs) -> Result<datafusion::logical_expr::ColumnarValue> {
         let want = args.return_field.data_type().clone();
+        if let (true, [value]) = (self.is_postgres(), &args.args[..]) {
+            // (a text, a TIMESTAMP and a DATE as a cast in this session reads them, in any year. A number is `Templated`'s)
+            let out = crate::zones::value_in(value, self.zone.as_deref().unwrap_or("UTC"), &want)?;
+            return if out.data_type() == want { Ok(out) } else { out.cast_to(&want, None) };
+        }
+        if let DataType::Timestamp(unit, Some(z)) = &want {
+            if z.as_ref() == "+00:00" {
+                let unit = if self.is_postgres() { TimeUnit::Nanosecond } else { *unit };
+                args.return_field = Arc::new(args.return_field.as_ref().clone().with_data_type(DataType::Timestamp(unit, None))); // (as the function made with no zone says it)
+            }
+        }
         let out = match &self.zone {
             None => self.inner.invoke_with_args(args)?,
             Some(zone) => {
-                if let DataType::Timestamp(unit, Some(z)) = &want {
-                    if z.as_ref() == "+00:00" {
-                        args.return_field = Arc::new(args.return_field.as_ref().clone().with_data_type(DataType::Timestamp(*unit, None))); // (as the function made with no zone says it)
-                    }
-                }
                 // (a text with no zone, and a TIMESTAMP, are the session's clock: the text's instant before it is read, or what
                 // a format of its own with no zone read)
                 let text = args.args.first().is_some_and(|x| matches!(x.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View));
@@ -1583,7 +1596,16 @@ impl datafusion::logical_expr::ScalarUDFImpl for Zoned {
                 if clock { crate::zones::value_in(&out, zone, &want)? } else { out }
             }
         };
-        if out.data_type() == want { Ok(out) } else { out.cast_to(&want, None) }
+        match (out, &want) {
+            // (UTC's clock is the instant: the same numbers, by the type that says so. Arrow's cast asks the zone of each value)
+            (datafusion::logical_expr::ColumnarValue::Array(a), DataType::Timestamp(unit, Some(z))) if z.as_ref() == "+00:00" && *a.data_type() == DataType::Timestamp(*unit, None) => {
+                Ok(datafusion::logical_expr::ColumnarValue::Array(datafusion::arrow::array::make_array(a.to_data().into_builder().data_type(want).build()?)))
+            }
+            (out, want) if out.data_type() == *want => Ok(out),
+            // (a format of chrono's, read as nanoseconds on UTC's clock)
+            (out, want) if self.is_postgres() => crate::zones::value_in(&out, "UTC", want),
+            (out, want) => out.cast_to(want, None),
+        }
     }
 }
 
@@ -3698,6 +3720,22 @@ impl Size {
         cut
     }
 
+    /// The same rows as `p` names their columns: one under another's name has its own values, not the other's.
+    fn named(self, p: &Projection) -> Size {
+        fn column(e: &Expr) -> Option<&Column> {
+            match e {
+                Expr::Column(c) => Some(c),
+                Expr::Alias(a) => column(&a.expr),
+                _ => None,
+            }
+        }
+        if p.expr.iter().all(|e| matches!(e, Expr::Column(_))) {
+            return self;
+        }
+        let columns = p.expr.iter().zip(p.schema.fields()).filter_map(|(e, f)| Some((f.name().as_str().into(), *self.columns.get(column(e)?.name.as_str())?)));
+        Size { columns: columns.collect(), ..self }
+    }
+
     /// The part of its rows a set of `keys` rows keeps, matched on `columns`: what the keys are of a column's values, the one
     /// with the most, for a key's rows match one value of each. `None` where no column's values are known.
     fn share_in<'a>(&self, keys: u64, columns: impl Iterator<Item = &'a Expr>) -> Option<f64> {
@@ -4244,6 +4282,7 @@ fn sized(plan: &LogicalPlan, weighed: bool) -> Option<Size> {
             }
             input.cut((input.rows as f64 * kept(&input, &split_conjunction(&f.predicate))).ceil() as u64)
         }
+        LogicalPlan::Projection(p) if weighed => size(&p.input)?.named(p),
         LogicalPlan::Projection(p) => size(&p.input)?,
         LogicalPlan::Window(w) if weighed => size(&w.input)?,
         LogicalPlan::SubqueryAlias(a) => size(&a.input)?,
@@ -4289,7 +4328,7 @@ fn sized(plan: &LogicalPlan, weighed: bool) -> Option<Size> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use datafusion::arrow::datatypes::Schema;
     use datafusion::prelude::{col, lit};
@@ -5172,7 +5211,7 @@ mod tests {
 
     /// A table as the lake counts one, with no rows: its rows, and each column's distinct values and range (`size`).
     #[derive(Debug)]
-    struct Counted(datafusion::arrow::datatypes::SchemaRef, datafusion::common::Statistics);
+    pub(crate) struct Counted(datafusion::arrow::datatypes::SchemaRef, datafusion::common::Statistics);
 
     #[async_trait::async_trait]
     impl datafusion::catalog::TableProvider for Counted {
@@ -5195,7 +5234,7 @@ mod tests {
     }
 
     /// A `Counted` of so many rows, each column's name, distinct values and greatest value given.
-    fn counted(rows: usize, columns: &[(&str, usize, i64)]) -> Arc<Counted> {
+    pub(crate) fn counted(rows: usize, columns: &[(&str, usize, i64)]) -> Arc<Counted> {
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
         use datafusion::common::{stats::Precision, ColumnStatistics, ScalarValue, Statistics};
         let schema = Arc::new(Schema::new(columns.iter().map(|c| Field::new(c.0, DataType::Int64, false)).collect::<Vec<_>>()));

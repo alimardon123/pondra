@@ -101,7 +101,7 @@ pub struct Recipient {
 
 /// What a statement about shares changes: the leader carries it out (`ddl::Ddl::Shares`).
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(tag = "do", rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum Change {
     CreateShare { name: String, comment: Option<String>, if_not_exists: bool },
     DropShare { name: String, if_exists: bool },
@@ -113,6 +113,7 @@ pub enum Change {
     Grant { share: String, recipients: Vec<String> },
     Revoke { share: String, recipients: Vec<String> },
 }
+pondra_base::kind_inside!(Change, "do");
 
 impl Change {
     /// Does it drop a share or a recipient (what a comment on it may have been on)?

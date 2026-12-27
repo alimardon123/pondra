@@ -42,7 +42,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 77. **The inline views the sequencer holds flushes to are reloaded after every view made or
    dropped** (`views::forget`), and a cache that changed meanwhile is never overwritten with an
    older one (`views::bound` checks it's the same). A stale set refuses every flush of the new
-   view's rows forever.
+   view's rows forever. **A flush's view rows are made by the views there are as it is sequenced**: it names the
+   inline ones it feeds, each with its id (`Flush::made_by`, `views::fed`), and goes back to be packed again when one of them is
+   another now, dropped and made again under its name or swapped. (Only those it feeds: a big flush would never land beside a job
+   that makes views of other tables.) One replaced while its rows are worked out fails no write: they are worked out again
+   (`derive_hook`). And a view's DROP holds its tables' rows until it is done (`ddl::rows_held`), as a table's does: a flush on its way would land
+   past where one made next under the name starts, and count twice there. `rows_made_by_a_view_replaced_since_go_back_to_be_packed_again`
+   fails without either.
 103. **A feed's rows and its offset commit together** (`feeds::shard`: producer
    `feed:{view}:{partition}`, seq = the next offset, `prev` = the offset it read from): every
    record lands once whichever node runs the partition; a refused append starts again from what
@@ -233,6 +239,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    plain or materialized, …) is dropped first and made again whole (`remade`), as the plan says, or the apply's answer where only
    making it tells (`dropped_first`). What a stopped leader left goes together (`replace::drop_stale_staged`). `cargo test --lib a_view_set_`
    A query planned before the swap and scanned after it reads the old views whole (invariant 639).
+   A write that asks what follows its table takes the list of views and each one's table in two reads: where a table is gone by the
+   second, the list is read again (`views::tabled`), and the write isn't refused.
 611. **Counts of distinct values are kept from a change only on rows that are exactly their table's as of the last run** (`counted`,
    `rerun::exact_mark`, ADR-145). Such a view's every run, by key and whole too, reads its table as of its commit (`session_as_of`) and
    marks that commit with its own; a run whose last mark isn't its last run's works its groups out from the table. What came and what went
@@ -252,6 +260,16 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    table's is refused by name. A window is cut in a commit of its own, then read as of it: a write sequenced before it is in the window, one
    packed before it and sequenced after goes back (`log::Owes::marked`) and is late. `windows_kept_once_take_the_writes_to_the_tables_they_join`,
    `a_write_beside_a_windows_cut_is_in_it_or_late`, `a_cut_window_has_its_rows_of_the_log`.
+682. **A change is taken by its difference only where the change or the view's own rows show what stays** (`by_difference`, ADR-208): a sum of
+   what may be NULL needs a value left in its group, a min or a max one at least as low or as high, and a view with no `count(*)` a row; a group with
+   no row left gets a marker, so that nothing of it comes back with the next row of its key. Else the groups are worked out from the table
+   (`rework`). Never a sum of DOUBLEs, nor a view that another follows. `a_change_is_taken_by_its_difference_where_it_shows_what_stays`,
+   `views_taken_by_their_difference_are_their_queries`.
+683. **A view over joined tables is kept from each change with keys or without, and a joined table's change is a difference only where its rows
+   say all of it** (`views::looked`, `rules_of_change::plain_joins`, `appends_alone`, ADR-210): that table on one side of each join only, never on one
+   that comes out NULL, and nothing else written with it. Its old rows are whole: a keyed table's are read by its written keys as of the commit
+   before (`rerun::Written::rows`), under the lake's lock, the first table's appends held (`views::holding`). Else the groups or rows it touches are
+   worked out again. `views_that_join_keyed_tables_take_each_change`, `views_of_joined_tables_are_their_queries`.
 652. **A view's DISTINCT ON is kept as a window only where the planner reads both alike** (`views::first_said`, `top::same_first`, ADR-175): one input,
    the same columns, keys and order, by the two plans and not by their words. Under a LIMIT, a GROUP BY or a join it stays a DISTINCT ON.
    `a_distinct_on_is_each_keys_first_row`, `first_rows_through_joins_are_kept_from_what_came`.

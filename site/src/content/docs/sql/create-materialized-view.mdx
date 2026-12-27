@@ -828,7 +828,8 @@ at once with the rows there are now. After that it moves on the schedule.
 - `AFTER load_orders` moves the view once each listed task has ended well, so readers never see half a load.
   A view that follows a task is never moved by a commit alone.
 - `ALTER MATERIALIZED VIEW v SUSPEND` holds the view still until `ALTER MATERIALIZED VIEW v RESUME`. A view
-  that moves with every commit can't be suspended.
+  that moves with every commit can't be suspended. A view fed by a Kafka topic can, see
+  [Pause a feed](/pondra/guides/kafka/#pause-a-feed).
 
 ## Keeping and checking
 
@@ -1079,6 +1080,9 @@ The view is made, and the answer says what kept it and how to see more:
 - The query may read a CTE (`WITH t AS (…)`), a plain view, or a measure (`AS MEASURE`, when there is no
   `GROUP BY`). See [Measures](/pondra/sql/measures/#in-a-materialized-view).
 
+- A `FROM` may start with a series or `VALUES`, so a day with no orders has its row too:
+  `FROM generate_series(DATE '2026-01-01', DATE '2026-12-31', INTERVAL '1 day') d(day) LEFT JOIN orders o ON …`.
+  Such a view runs whole after each change of a table it reads.
 - A view with a hidden column (`WITH (private = true)`) can't become a materialized view until the column is shown: `ALTER VIEW v ALTER COLUMN … SET (private = false)` shows it.
 - `CREATE OR REPLACE` is refused while another materialized view reads the view it would replace. The error names that view, so you can drop it first.
 - `view_check` is refused for a view that keeps each group once it is over (`EMIT FINAL`): a fresh run would have the groups still open too.

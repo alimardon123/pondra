@@ -142,14 +142,23 @@ async fn explained(lake: &Lake, stmt: &str, analyze: bool, scope: &Scope) -> Res
     let append = source.as_ref().is_none_or(|s| s.key.is_empty());
     match crate::views::unfollowable(lake, &view, &meta, append).await? {
         Some(why) => rows.push(("refuses".into(), format!("an UPDATE or DELETE of {}: the view {why}", view.source))),
-        None if append && view.inline() && !meta.merge.is_empty() && !crate::views::subtracts(&meta) => {
-            rows.push(("changes".into(), format!("an UPDATE or DELETE of {}: the groups it touches are worked out again in its own commit", view.source)))
+        // (a keyed table's change says which rows it replaces as an append table's does; one kept as partial rows takes none)
+        None if source.as_ref().is_none_or(|s| s.merge.is_empty()) && view.inline() && !meta.merge.is_empty() && !crate::views::subtracts(&meta) => {
+            rows.push(("changes".into(), format!("an UPDATE or DELETE of {}: {}", view.source, taken_by(&view, &meta, true)?)))
         }
         None => {}
     }
     if !view.looks_up.is_empty() {
-        let open = if view.once.is_some() { "open groups it touches are worked out again in its own commit, and those kept already stay" } else { "groups it touches are worked out again in its own commit" };
-        rows.push(("changes".into(), format!("a write to {}: the {open}", view.looks_up.join(", "))));
+        let shape = crate::rerun::shape(lake, &crate::sys::planned(&view.sql)?, &view.source, None, scope).await?.filter(|_| !meta.merge.is_empty());
+        let mut told: Vec<(&str, Vec<&str>)> = vec![]; // (the tables a write reaches the view from in one way, by that way)
+        for t in &view.looks_up {
+            let how = taken_by(&view, &meta, shape.as_ref().is_some_and(|p| crate::rules_of_change::appends_alone(p, t)))?;
+            match told.iter_mut().find(|(h, _)| *h == how) {
+                Some((_, tables)) => tables.push(t),
+                None => told.push((how, vec![t])),
+            }
+        }
+        rows.extend(told.into_iter().map(|(how, tables)| ("changes".into(), format!("a write to {}: {how}", tables.join(", ")))));
     }
     if taken {
         rows.push(("note".into(), format!("{name} exists: CREATE makes nothing when it is this view, else is refused; CREATE OR REPLACE makes it again")));
@@ -181,6 +190,18 @@ async fn explained(lake: &Lake, stmt: &str, analyze: bool, scope: &Scope) -> Res
         rows.push(("rows".into(), "cut as each session or match closes: not counted ahead".into()));
     }
     Ok(rows.into_iter().map(|(k, v)| (k, said(&v))).collect())
+}
+
+/// How the view `v` (`meta`: its table) takes a write to a table it reads, in EXPLAIN's words; `by_itself`: that table's rows say
+/// which of the query's rows come and go (`views::derive`, `rules_of_change::appends_alone`).
+fn taken_by(v: &View, meta: &TableMeta, by_itself: bool) -> Result<&'static str> {
+    Ok(match () {
+        _ if v.once.is_some() => "the open groups it touches are worked out again in its own commit, and those kept already stay",
+        _ if meta.merge.is_empty() => "the rows it touches are worked out again in its own commit",
+        _ if !by_itself || crate::by_difference::takes(v, meta)?.is_none() => "the groups it touches are worked out again in its own commit",
+        _ if crate::views::subtracts(meta) => "by its difference in its own commit",
+        _ => "by its difference in its own commit; groups that lose their only, least or greatest value are worked out again",
+    })
 }
 
 /// How view `v` is kept, and why: the words of EXPLAIN's "kept" row and of CREATE's notice (`notice`), said here only (M17).
@@ -332,15 +353,18 @@ mod tests {
         // (G1f: each node of its plan, top down, with its rule and what a changed row costs it)
         assert_eq!(get(&sums, "node"), ["projection: row by row; per changed row, that row alone", "aggregate: adds up; per changed row, one merge into its group's row", "scan of its source: row by row; per changed row, that row alone"], "{sums:?}");
         // (a sum of what may be NULL doesn't subtract a change: a group whose values all go has the sum NULL, not 0, so its
-        // groups are worked out again, `TableMeta::null_sums`)
+        // groups are worked out again when none is left, `TableMeta::null_sums`)
         let nullable = said("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total, count(*) AS n FROM orders GROUP BY region", false).await?;
-        assert!(get(&nullable, "changes")[0].ends_with("worked out again in its own commit"), "{nullable:?}");
+        assert!(get(&nullable, "changes")[0].contains("by its difference in its own commit"), "{nullable:?}");
+        // (nor does a sum of DOUBLEs of what may be NULL, which rounds: every change works its groups out again)
+        let rounded = said("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount * 0.5::DOUBLE) AS total, count(*) AS n FROM orders GROUP BY region", false).await?;
+        assert!(get(&rounded, "changes")[0].ends_with("the groups it touches are worked out again in its own commit"), "{rounded:?}");
         // (but a sum of a column its table declares NOT NULL does: such a group with rows never sums to NULL)
         crate::write::create_table(&lake, "paid", r#"{"columns": [["id", "Int64"], ["region", "Utf8"], ["amount", "Int64"]], "not_null": ["amount"]}"#).await?;
         let not_null = said("CREATE MATERIALIZED VIEW by_region AS SELECT region, sum(amount) AS total, count(*) AS n FROM paid GROUP BY region", false).await?;
         assert!(get(&not_null, "kept")[0].starts_with("from each change") && get(&not_null, "changes").is_empty(), "{not_null:?}");
         let most = said("CREATE MATERIALIZED VIEW top AS SELECT region, max(amount) AS most FROM orders GROUP BY region", false).await?;
-        assert!(get(&most, "refuses").is_empty() && get(&most, "changes")[0].ends_with("worked out again in its own commit"), "{most:?}");
+        assert!(get(&most, "refuses").is_empty() && get(&most, "changes")[0].contains("by its difference in its own commit"), "{most:?}");
         let median = said("CREATE MATERIALIZED VIEW mid AS SELECT region, median(amount) AS m FROM orders GROUP BY region", false).await?;
         assert!(get(&median, "kept")[0].starts_with("by key: ") && get(&median, "key")[0].starts_with("region"), "{median:?}");
         assert!(get(&median, "node").contains(&"aggregate: by key, median() needs every row of a group; per changed row, its key's rows read again".to_string()), "{median:?}");
@@ -375,6 +399,11 @@ mod tests {
         let ranked = said("CREATE MATERIALIZED VIEW ranked AS SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", false).await?;
         assert!(get(&ranked, "kept")[0].starts_with("run whole: ") && get(&ranked, "runs")[0] == "after a commit to orders", "{ranked:?}");
         assert!(get(&ranked, "node").iter().any(|n| n.starts_with("limit: first rows, ")) && get(&ranked, "node").iter().any(|n| n.starts_with("sort: first rows, ")), "{ranked:?}");
+        // (a series reads nothing, so no time passes for it; one counted from today does)
+        for (days, runs) in [("DATE '2026-01-01', DATE '2026-01-09'", "after a commit to orders"), ("current_date - 6, current_date", "after a commit to orders, and as time passes (now(), another lake's table)")] {
+            let daily = said(&format!("CREATE MATERIALIZED VIEW daily AS SELECT d.day, count(o.id) AS n FROM generate_series({days}, INTERVAL '1 day') AS d(day) LEFT JOIN orders o ON o.id = date_part('day', d.day) GROUP BY d.day"), false).await?;
+            assert!(get(&daily, "kept")[0].starts_with("run whole: ") && get(&daily, "runs") == [runs], "{daily:?}");
+        }
         // (one that moves at ticks or after tasks says so, not "after a commit" (M17); a lag's view still runs after a commit,
         // at most once a lag)
         let ticked = said("CREATE MATERIALIZED VIEW ranked SCHEDULE 'cron 0 2 * * * UTC' AS SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 2", false).await?;
