@@ -35,7 +35,18 @@ table the same way. A join also hid what is above it from the scan: no dynamic f
 
 A table of a million rows with no key, in process, 4 cores, ms:
 
-@@TABLE@@
+| | right after it was made | after 1 change | after 8 changes |
+|---|---|---|---|
+| a total: main | 3.6 | 26.7 | 93.8 |
+| a total: this | 3.6 | 6.6 | 14.2 |
+| a GROUP BY of 1,000 names: main | 5.9 | 31.4 | 101.7 |
+| a GROUP BY of 1,000 names: this | 6.3 | 10.4 | 19.0 |
+| the 10 greatest: main | 4.4 | 29.4 | 96.3 |
+| the 10 greatest: this | 4.6 | 8.7 | 18.4 |
+| a GROUP BY over a table of 1,000 rows: main | 2.7 | 4.2 | 4.6 |
+| a GROUP BY over a table of 1,000 rows: this | 2.8 | 3.3 | 3.6 |
+
+(Each change is an UPDATE of a tenth of the rows. DuckDB, which marks a changed row in place, takes 1.2, 9 and 2.7 ms before and after, and 1.0 for the small table.)
 
 ## Rejected
 
