@@ -169,7 +169,6 @@ impl std::task::Wake for HandsOver {
 /// before it, or what stood there, goes to the queue, which wakes a parked worker. It finds little to run, and parks where
 /// the sockets are watched. On a page or a runtime of one thread there is no other to wake.
 pub fn long_step() {
-    #[cfg(not(target_arch = "wasm32"))]
     if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread) {
         tokio::spawn(std::future::ready(()));
         tokio::spawn(std::future::ready(()));
