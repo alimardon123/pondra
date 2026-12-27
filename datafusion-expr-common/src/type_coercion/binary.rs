@@ -2048,6 +2048,13 @@ fn temporal_math_coercion(
         (Date32, Time32(_)) => Some((Timestamp(Nanosecond, None), Duration(Nanosecond))),
         (Time32(_), Date32) => Some((Duration(Nanosecond), Timestamp(Nanosecond, None))),
 
+        // (in the unit the time has: a moment of nanoseconds ends in 2262)
+        (Date32, Time64(Microsecond)) => {
+            Some((Timestamp(Microsecond, None), Duration(Microsecond)))
+        }
+        (Time64(Microsecond), Date32) => {
+            Some((Duration(Microsecond), Timestamp(Microsecond, None)))
+        }
         (Date32, Time64(_)) => Some((Timestamp(Nanosecond, None), Duration(Nanosecond))),
         (Time64(_), Date32) => Some((Duration(Nanosecond), Timestamp(Nanosecond, None))),
 

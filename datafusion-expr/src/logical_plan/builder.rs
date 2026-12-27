@@ -61,7 +61,9 @@ use datafusion_common::{
     get_target_functional_dependencies, internal_datafusion_err, plan_datafusion_err,
     plan_err,
 };
-use datafusion_expr_common::type_coercion::binary::type_union_resolution;
+use datafusion_expr_common::type_coercion::binary::{
+    type_union_coercion, type_union_resolution,
+};
 
 use indexmap::IndexSet;
 
@@ -1409,6 +1411,8 @@ impl LogicalPlanBuilder {
             );
         }
 
+        let left_plan = Self::widened(left_plan, &right_plan)?;
+
         // Requalify sides if needed to avoid duplicate qualified field names
         // (e.g., when both sides reference the same table)
         let left_builder = LogicalPlanBuilder::from(left_plan);
@@ -1452,6 +1456,34 @@ impl LogicalPlanBuilder {
                 )?
                 .build()
         }
+    }
+
+    /// `plan` with its numbers of the types that hold those of `other` too, and its dates
+    /// moments beside moments, as a UNION of the two has them. The rows of an INTERSECT or EXCEPT are the left
+    /// side's: `SELECT 7 EXCEPT SELECT 2.5` was a whole number, and half of it 3.
+    fn widened(plan: LogicalPlan, other: &LogicalPlan) -> Result<LogicalPlan> {
+        let mut wider = false;
+        let columns = plan.schema().iter().zip(other.schema().fields());
+        let columns = columns.map(|((table, column), beside)| {
+            let (is, beside) = (column.data_type(), beside.data_type());
+            let expr = Expr::from((table, column));
+            let to = match (is, beside) {
+                (DataType::Date32, DataType::Timestamp(..)) => Some(beside.clone()),
+                _ if is.is_numeric() && beside.is_numeric() => type_union_coercion(is, beside),
+                _ => None,
+            };
+            let Some(to) = to.filter(|to| to != is) else {
+                return Ok(expr);
+            };
+            wider = true;
+            let expr = expr.cast_to(&to, plan.schema())?;
+            Ok(expr.alias_qualified(table.cloned(), column.name()))
+        });
+        let columns = columns.collect::<Result<Vec<_>>>()?;
+        if !wider {
+            return Ok(plan);
+        }
+        LogicalPlanBuilder::from(plan).project(columns)?.build()
     }
 
     /// Build the plan
@@ -2637,6 +2669,28 @@ mod tests {
             Field::new("c", DataType::UInt32, false),
         ]);
         table_scan(Some(name), &schema, None)?.build()
+    }
+
+    /// The rows of an EXCEPT are of the type that both sides have in a UNION.
+    #[test]
+    fn plan_builder_except_of_two_types() -> Result<()> {
+        let side = |e: Expr| LogicalPlanBuilder::empty(true).project([e])?.build();
+        let moment = DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None);
+        let null = |of: &DataType| Ok::<_, DataFusionError>(lit(ScalarValue::try_from(of)?));
+        for (is, beside, want) in [
+            (DataType::Int32, DataType::Int64, DataType::Int64),
+            (DataType::Int64, DataType::Float64, DataType::Float64),
+            (DataType::Int64, DataType::Int32, DataType::Int64),
+            (DataType::Int64, DataType::Decimal128(2, 1), DataType::Decimal128(21, 1)),
+            (DataType::Date32, moment.clone(), moment.clone()),
+            (DataType::Int64, DataType::Utf8, DataType::Int64),
+        ] {
+            let left = side(null(&is)?.alias("a"))?;
+            let plan = LogicalPlanBuilder::except(left, side(null(&beside)?.alias("b"))?, false)?;
+            assert_eq!(plan.schema().field(0).data_type(), &want, "{is} EXCEPT {beside}");
+            assert_eq!(plan.schema().field(0).name(), "a");
+        }
+        Ok(())
     }
 
     #[test]

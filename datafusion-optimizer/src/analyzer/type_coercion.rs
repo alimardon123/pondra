@@ -504,6 +504,13 @@ impl<'a> TypeCoercionRewriter<'a> {
                 // cast to duration
                 cast(expr, Duration(TimeUnit::Nanosecond))
             }
+            // The same in microseconds, which a time of day is a count of
+            (
+                Operator::Plus | Operator::Minus,
+                Time64(TimeUnit::Microsecond),
+                to @ Duration(TimeUnit::Microsecond),
+                Timestamp(TimeUnit::Microsecond, None),
+            ) => cast(cast(expr, Int64), (*to).clone()),
             // Similar to above, for arrow to do time - time we need to convert to an interval.
             // To do that we first need to cast to an Int64, convert that to nanoseconds based
             // on the time unit, then cast that to duration, then finally cast to an interval.
@@ -2213,6 +2220,30 @@ mod test {
             err.contains("Function 'avg' failed to match any signature"),
             "Err: {err:?}"
         );
+        Ok(())
+    }
+
+    /// A DATE and a time of day are a moment of the time's own unit.
+    #[test]
+    fn binary_op_date32_op_time() -> Result<()> {
+        let day = || lit(ScalarValue::Date32(Some(400_000)));
+        let time = || lit(ScalarValue::Time64Microsecond(Some(36_000_000_001)));
+        let schema = DFSchema::empty();
+        for (expr, want) in [
+            (
+                day() + time(),
+                "CAST(Date32(\"3065-03-01\") AS Timestamp(µs)) + CAST(CAST(Time64Microsecond(\"36000000001\") AS Int64) AS Duration(µs))",
+            ),
+            (
+                time() + day(),
+                "CAST(CAST(Time64Microsecond(\"36000000001\") AS Int64) AS Duration(µs)) + CAST(Date32(\"3065-03-01\") AS Timestamp(µs))",
+            ),
+        ] {
+            let done = expr.rewrite(&mut TypeCoercionRewriter::new(&schema)).data()?;
+            assert_eq!(done.to_string(), want);
+            let moment = DataType::Timestamp(TimeUnit::Microsecond, None);
+            assert_eq!(done.get_type(&schema)?, moment);
+        }
         Ok(())
     }
 
