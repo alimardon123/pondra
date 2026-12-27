@@ -217,7 +217,7 @@ pub(crate) async fn inside(lake: &Lake, name: &str, fence: &Fence) -> bool {
 }
 
 /// `to`, as a rename of `name` reads it: a bare one is in the old name's schema (`ddl::rename_names`).
-fn beside(name: &str, to: &str) -> String {
+pub(crate) fn beside(name: &str, to: &str) -> String {
     match name.rsplit_once('.') {
         Some((schema, _)) if !to.contains('.') => format!("{schema}.{to}"),
         _ => to.to_string(),

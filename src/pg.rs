@@ -1427,6 +1427,7 @@ impl Backend {
         let (begun, unseen) = crate::rights::noting(self.copy_begun(client, c)).await; // (a table it can't see: refused in the audit log)
         held.told_unseen(unseen);
         let (copy, n, kept) = begun.inspect_err(|e| held.end(Some(said(e))))?;
+        held.writes(&copy.table);
         let busy = self.app.lake.node.drain.carried(); // (this call's own `busy` is held: `go_on`, `on_execute`)
         let format = i8::from(copy.format == "binary"); // (each column's, as the client reads it before it sends its rows)
         *self.copy.lock().unwrap() = Some(Pending { ends: crate::pg_copy::RowEnds::of(&copy.lines), copy, data: vec![], headed: false, rows: 0, lines: 0, seq: 0, job: uuid::Uuid::new_v4().to_string(), ended: false, held, _busy: busy, _talking: crate::txn::talking(self.named()), kept, kept_bytes: 0 });

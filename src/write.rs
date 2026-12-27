@@ -764,14 +764,17 @@ impl Stmt {
         }
     }
 
-    /// The table an INSERT, UPDATE, DELETE, MERGE or CREATE TABLE … AS writes (as the statement names it), and whether it
-    /// is only written (an INSERT's, a CREATE's: not read too). None for any other statement.
-    pub(crate) fn wrote(&self) -> Option<(String, bool)> {
-        match self {
-            Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Create(_) | Stmt::Define(..) => Some((self.table(), true)),
-            Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) => Some((self.table(), false)),
-            _ => None,
-        }
+    /// The tables the statement writes, changes or drops, as it names them, and whether it only does that: an UPDATE, a DELETE and a
+    /// MERGE read theirs too. None where it does so to no table (a view's statement, a function's).
+    pub(crate) fn wrote(&self) -> Option<(Vec<String>, bool)> {
+        let tables = match self {
+            Stmt::Insert(..) | Stmt::InsertInto(..) | Stmt::Create(_) | Stmt::Define(..) | Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_) | Stmt::CopyInto(..) => vec![self.table()],
+            Stmt::AddColumn(..) | Stmt::AddFilled(..) | Stmt::AddKey(..) | Stmt::Retype(..) | Stmt::SetOptions(..) => vec![self.table()],
+            Stmt::Truncate(tables, _) => tables.clone(),
+            Stmt::Ddl(all) => all.iter().flat_map(crate::ddl::Ddl::tables).collect(),
+            Stmt::CopyTo(..) | Stmt::Theirs | Stmt::UndropFile(_) | Stmt::TempView(..) | Stmt::TempSecret(..) | Stmt::TempRoutine(..) | Stmt::Invalid(_) | Stmt::Refused(..) => vec![],
+        };
+        (!tables.is_empty()).then(|| (tables, !matches!(self, Stmt::Update(..) | Stmt::Delete(..) | Stmt::Merge(_))))
     }
 
     /// An UPDATE, DELETE, MERGE or checked INSERT as SQL again, for the leader to carry out (`change.rs`).

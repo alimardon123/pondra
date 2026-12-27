@@ -11913,6 +11913,17 @@ def plans():
         q("INSERT INTO orders SELECT -id - 2, id, 0 FROM customers WHERE id < 3 -- p-copied")
         q("UPDATE orders SET total = 1 WHERE id = -1 -- p-update")
         w, copied, updated = until_rows("p-write"), until_rows("p-copied"), until_rows("p-update")
+        # ... and a statement that changes a table, not its rows: the table it changed, as one that wrote it
+        q("CREATE TABLE p_was (x BIGINT) -- p-made")
+        q("ALTER TABLE p_was ADD COLUMN y TEXT -- p-altered")
+        q("ALTER TABLE p_was RENAME TO p_now -- p-renamed")
+        q("CREATE TABLE p_twin CLONE p_now -- p-cloned")
+        q("TRUNCATE p_now, p_twin -- p-emptied")
+        q("DROP TABLE p_now -- p-dropped")
+        changed = [r for word in ("p-made", "p-altered", "p-renamed", "p-cloned", "p-emptied", "p-dropped") for r in until_rows(word)]
+        seen["changed"] = [(r.get("reads") or [], r.get("writes")) for r in changed]
+        checks["a statement that changes a table names it among its writes"] = seen["changed"] == [
+            ([], ["p_was"]), ([], ["p_was"]), ([], ["p_was", "p_now"]), (["p_now"], ["p_twin"]), ([], ["p_now", "p_twin"]), ([], ["p_now"])]
         seen["writes"] = [(r.get("reads"), r.get("writes")) for r in w + copied + updated]
         checks["a write: the table it changed, and what it read"] = [(r.get("reads") or [], r.get("writes")) for r in w + copied + updated] == [([], ["orders"]), (["customers"], ["orders"]), (["orders"], ["orders"])] \
             and all(r.get("fingerprint") is not None for r in w + copied + updated)

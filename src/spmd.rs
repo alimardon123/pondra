@@ -4286,6 +4286,12 @@ fn named(stmts: &[datafusion::sql::sqlparser::ast::Statement]) -> Vec<String> {
             self.tables.extend(parts.map(|p| p.join(".")));
             ControlFlow::Continue(())
         }
+        fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<()> {
+            match s {
+                Statement::CreateTable(CreateTable { clone: Some(of), .. }) => self.pre_visit_relation(of), // (a CLONE's: the tree's walk passes it by)
+                _ => ControlFlow::Continue(()),
+            }
+        }
     }
     let mut names = Names::default();
     for stmt in stmts {

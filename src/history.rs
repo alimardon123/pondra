@@ -63,27 +63,25 @@ impl Note {
     /// The rows the statement answered with, when it said how many (its span's `db.response.returned_rows`).
     pub fn rows(&self) -> Option<u64> { self.rows }
 
-    /// The note of a statement whose work came in several messages (`audit::Held`, a COPY FROM STDIN): nothing but its id,
-    /// which its rows named as it wrote them (W1).
-    pub fn of_statement(id: String) -> Note { Note { id: Some(id), ..Default::default() } }
+    /// The note of a statement whose work came in several messages (`audit::Held`, a COPY FROM STDIN): its id, which its rows
+    /// named as it wrote them (W1), and the table it wrote, once that was found.
+    pub fn of_statement(id: String, table: Option<String>) -> Note {
+        Note { id: Some(id), wrote: table.map(|t| Wrote { tables: vec![t], pure: true }), ..Default::default() }
+    }
 }
 
-/// What a write wrote, as `touched` keeps it: the table an INSERT, UPDATE, DELETE, MERGE or CREATE TABLE … AS writes
-/// (as the statement names it), and whether that table is only written (`pure`: an INSERT's or a CREATE's), so not
-/// counted among what it read.
+/// What a statement wrote, as `touched` keeps it: the tables it writes, changes or drops (`write::Stmt::wrote`), and whether it
+/// only does that (`pure`: an INSERT's, an ALTER TABLE's), so that they aren't counted among what it read.
 #[derive(Clone, Default)]
 struct Wrote {
-    table: Option<String>,
+    tables: Vec<String>,
     pure: bool,
 }
 
 impl Wrote {
     fn of(stmt: Option<&crate::write::Stmt>) -> Wrote {
-        let (table, pure) = match stmt.and_then(|s| s.wrote()) {
-            Some((table, pure)) => (Some(table), pure),
-            None => (None, false),
-        };
-        Wrote { table, pure }
+        let (tables, pure) = stmt.and_then(|s| s.wrote()).unwrap_or_default();
+        Wrote { tables, pure }
     }
 }
 
@@ -693,39 +691,33 @@ fn only_rows(sql: &str) -> bool {
 
 /// The tables and views each statement read, and the tables it changed, as this lake names them
 /// (another lake's as `lake.schema.t`): every relation it names but an INSERT's or a CREATE TABLE …
-/// AS's own; and the table an INSERT, UPDATE, DELETE, MERGE or CREATE TABLE … AS writes (`looked`).
+/// AS's own; and the tables it writes, changes or drops (`looked`).
 fn touched(app: &App, looked: &[(Option<Vec<String>>, Wrote)]) -> ([ArrayRef; 2], Vec<Named>) {
     let (mut reads, mut writes) = (ListBuilder::new(StringBuilder::new()), ListBuilder::new(StringBuilder::new()));
     let mut named = Vec::with_capacity(looked.len());
     let local = |n: &String| crate::ddl::local(&app.lake, n).unwrap_or_else(|| n.clone());
     for (names, w) in looked {
-        let target = w.table.as_ref().map(local);
-        let pure = w.pure;
+        let wrote: Vec<String> = w.tables.iter().map(local).collect();
         match names {
             Some(names) => {
-                let read: Vec<String> = names.iter().map(local).filter(|n| !(pure && Some(n) == target.as_ref())).collect();
+                let read: Vec<String> = names.iter().map(local).filter(|n| !(w.pure && wrote.contains(n))).collect();
                 read.iter().for_each(|n| reads.values().append_value(n));
                 reads.append(true);
-                named.push((Some(read), target.clone()));
+                named.push((Some(read), wrote.clone()));
             }
             None => {
                 reads.append(false);
-                named.push((None, target.clone()));
+                named.push((None, wrote.clone()));
             }
         }
-        match &target {
-            Some(t) => {
-                writes.values().append_value(t);
-                writes.append(true);
-            }
-            _ => writes.append(false),
-        }
+        wrote.iter().for_each(|t| writes.values().append_value(t));
+        writes.append(!wrote.is_empty());
     }
     ([Arc::new(reads.finish()), Arc::new(writes.finish())], named)
 }
 
-/// What a row's `reads` and `writes` name (`touched`): the relations it read, if it says, and the table it wrote.
-type Named = (Option<Vec<String>>, Option<String>);
+/// What a row's `reads` and `writes` name (`touched`): the relations it read, if it says, and the tables it wrote.
+type Named = (Option<Vec<String>>, Vec<String>);
 
 /// `read_ids` and `write_ids`: the lasting id of each name `touched` gave, the one its statement's read found (`resolved`),
 /// else the one the catalog has for it now, looked up once a batch (none where the lookup fails).
@@ -749,13 +741,8 @@ async fn ids(lake: &Lake, lines: &[Line], named: &[Named]) -> [ArrayRef; 2] {
             }
             None => reads.append(false),
         }
-        match wrote {
-            Some(t) => {
-                writes.values().append_option(id(l, t));
-                writes.append(true);
-            }
-            None => writes.append(false),
-        }
+        wrote.iter().for_each(|t| writes.values().append_option(id(l, t)));
+        writes.append(!wrote.is_empty());
     }
     [Arc::new(reads.finish()), Arc::new(writes.finish())]
 }
@@ -958,6 +945,44 @@ pub fn empty() -> Result<Arc<dyn datafusion::catalog::TableProvider>> {
 mod tests {
     use super::*;
 
+    /// What a row's `writes` name: the tables a statement writes, changes or drops, whatever kind of statement does it, and
+    /// none for a view, a grant or a comment; and what is only written isn't read.
+    #[test]
+    fn a_statements_writes_are_the_tables_it_changes() {
+        for (sql, writes, pure) in [
+            ("INSERT INTO a VALUES (1)", "a", true),
+            ("CREATE TABLE a AS SELECT 1 AS x", "a", true),
+            ("UPDATE a SET x = 1", "a", false),
+            ("DELETE FROM a", "a", false),
+            ("MERGE INTO a USING b ON a.x = b.x WHEN MATCHED THEN DELETE", "a", false),
+            ("TRUNCATE a, s.b", "a s.b", true),
+            ("COPY INTO a FROM 'f.csv'", "a", true),
+            ("ALTER TABLE a ADD COLUMN y TEXT", "a", true),
+            ("ALTER TABLE s.a ADD COLUMN y INT NOT NULL DEFAULT 1", "s.a", true),
+            ("ALTER TABLE a DROP COLUMN y", "a", true),
+            ("ALTER TABLE a RENAME COLUMN x TO y", "a", true),
+            ("ALTER TABLE a ALTER COLUMN x TYPE BIGINT", "a", true),
+            ("ALTER TABLE a ADD PRIMARY KEY (x)", "a", true),
+            ("ALTER TABLE a ADD CONSTRAINT c FOREIGN KEY (x) REFERENCES p (id)", "a", true),
+            ("ALTER TABLE a DROP CONSTRAINT c", "a", true),
+            ("ALTER TABLE a SET (partition_by = 'x')", "a", true),
+            ("ALTER TABLE s.a RENAME TO b", "s.a s.b", true),
+            ("ALTER TABLE a SWAP WITH b", "a b", true),
+            ("CREATE INDEX i ON a (x)", "a", true),
+            ("DROP TABLE a, b", "a b", true),
+            ("UNDROP TABLE a", "a", true),
+            ("CREATE TABLE a CLONE b", "a", true),
+            ("CREATE VIEW v AS SELECT x FROM a", "", false),
+            ("DROP VIEW v", "", false),
+            ("GRANT SELECT ON a TO u", "", false),
+            ("COMMENT ON TABLE a IS 'x'", "", false),
+        ] {
+            let wrote = Wrote::of(crate::write::parse(sql).as_ref());
+            assert_eq!((wrote.tables.join(" ").as_str(), wrote.pure), (writes, pure), "{sql}");
+        }
+        assert_eq!(relations("CREATE TABLE a CLONE b"), Some(vec!["a".into(), "b".into()]), "a clone's rows are the other table's");
+    }
+
     /// A statement's id is made the first time it is asked for, stays the same for the rest of it, and is the note's, under
     /// which its row is written; outside a statement there is none (W1: what its rows name, `Principal::author`).
     #[tokio::test]
@@ -967,7 +992,7 @@ mod tests {
         assert!(first.is_some() && first == again, "{first:?} {again:?}");
         assert_eq!(note.id, first, "its row is written under it (`record`)");
         assert_eq!(noted(async {}).await.1.id, None, "a statement nobody asked made none: its row makes its own");
-        assert_eq!(Note::of_statement("x".into()).id.as_deref(), Some("x"));
+        assert_eq!(Note::of_statement("x".into(), None).id.as_deref(), Some("x"));
     }
     use datafusion::arrow::array::{Int64Array, RecordBatch};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};

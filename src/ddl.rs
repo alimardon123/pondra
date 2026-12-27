@@ -587,6 +587,21 @@ pub enum Ddl {
     Constraint { table: String, change: crate::constraints::Change }, // ALTER TABLE … ADD | DROP CONSTRAINT (`constraints.rs`)
 }
 
+impl Ddl {
+    /// The tables it makes, changes or drops, by the names it gives them (`write::Stmt::wrote`): none for what isn't a table's, a
+    /// view's definition, a routine, a grant or a comment.
+    pub(crate) fn tables(&self) -> Vec<String> {
+        match self {
+            Ddl::DropTable { name, .. } | Ddl::Undrop { name } | Ddl::Clone { name, .. } | Ddl::GiveOut { name, .. } | Ddl::Object(crate::objects::Op::OrAlterTable { name, .. }) => vec![name.clone()],
+            Ddl::AlterColumn { table, .. } | Ddl::Constraint { table, .. } | Ddl::Index(crate::index::Change::Create { table, .. }) => vec![table.clone()],
+            Ddl::RenameTable { name, to, .. } => vec![name.clone(), crate::protect::beside(name, to)],
+            Ddl::Swap { name, with } => vec![name.clone(), with.clone()],
+            Ddl::Unless { then, .. } | Ddl::Replacing { then, .. } => then.tables(),
+            _ => vec![],
+        }
+    }
+}
+
 /// One step of a staged replace (`Ddl::Staged`, audit 12-10 M1): `Make` holds the statement's `Ddl::Replacing` as sent; `Swap` takes
 /// the staged view's place in one commit; `Drop` lets the staged view go. `Unmake` lets go of the view of this id that a plain CREATE made and
 /// its fill refused (`unmade`), and of the mark that CREATE left, so the same statement sent again makes it or is refused again.
@@ -2096,9 +2111,10 @@ impl Reads {
         self.sql(sql, "reads");
     }
 
-    /// The table a statement writes, as `writes`. (`write::parse` runs the write front: only here, never for a view's SQL)
+    /// The tables a statement writes, as `writes`. (`write::parse` runs the write front: only here, never for a view's SQL)
     fn wrote(&mut self, sql: &str) {
-        self.names.extend(crate::write::parse(sql).and_then(|s| s.wrote()).and_then(|(t, _)| stored_name(&t)).map(|t| (t, "writes")));
+        let (tables, _) = crate::write::parse(sql).and_then(|s| s.wrote()).unwrap_or_default();
+        self.names.extend(tables.iter().filter_map(|t| stored_name(t)).map(|t| (t, "writes")));
     }
 
     /// What an extension's object says it reads and writes (`Kind::lineage`): what it writes first, as `run` keeps it, so a

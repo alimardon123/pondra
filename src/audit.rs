@@ -473,6 +473,7 @@ pub struct Held {
     written: bool, // (its class is written: a COPY's in a protected database too, `writes`)
     _reading: crate::readings::Reading, // (held while it is: the files let go of meanwhile stay, as a statement's do, `readings::running`)
     id: String, // (its id: its row's in `pondra.history`, and what its rows name, W1 `Held::author`)
+    table: Option<String>, // (the table it writes, once its door has found it: `pondra.history`'s `writes`)
 }
 
 impl Held {
@@ -487,7 +488,7 @@ impl Held {
         let stop = quota.timeout.map(|t| (t, timed_out(&quota, t)));
         let class = class(sql);
         let written = written(class) || (class == "write" && Box::pin(writes(app)).await);
-        let mut held = Held { app: app.clone(), by: by.clone(), sql: sql.to_string(), class, start: Instant::now(), stop, _turn: None, end: None, unseen: false, written, _reading, id: crate::runs::new_id() };
+        let mut held = Held { app: app.clone(), by: by.clone(), sql: sql.to_string(), class, start: Instant::now(), stop, _turn: None, end: None, unseen: false, written, _reading, id: crate::runs::new_id(), table: None };
         match quota.turn().await {
             Ok(turn) => held._turn = turn,
             Err(m) => {
@@ -512,6 +513,9 @@ impl Held {
     /// Who made the rows it writes (W1): `who`, as its door signs it in again for each of its messages, under this statement's
     /// id, which no task holds between them (`Principal::author` finds none there).
     pub fn author(&self, who: &Principal) -> crate::log::By { crate::log::By { statement: Some(self.id.clone()), ..who.author() } }
+
+    /// The table it writes, as its door resolved it.
+    pub fn writes(&mut self, table: &str) { self.table = Some(table.into()); }
 
     /// It ended, with its first error if it failed: written when it is dropped.
     pub fn end(&mut self, error: Option<String>) {
@@ -538,7 +542,7 @@ impl Drop for Held {
         if on() && (self.written || logged == "refused") {
             log(&self.app, Some(&self.by), self.class, redacted(&self.sql, self.class), logged, error.clone(), Some(took.as_millis() as i64));
         }
-        let note = crate::history::Note::of_statement(std::mem::take(&mut self.id)); // (under the id its rows name)
+        let note = crate::history::Note::of_statement(std::mem::take(&mut self.id), self.table.take()); // (under the id its rows name)
         crate::history::ended(&self.app, Some(&self.by), self.class, &self.sql, outcome, error, took, note); // (`pondra.history`)
     }
 }
