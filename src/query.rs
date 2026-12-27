@@ -2941,7 +2941,7 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], pa
                         if own_round {
                             named.told.extend(crate::about::deprecated(name, &v.own)); // (a view it names tagged deprecated: `session_reading`)
                         }
-                        let sql = crate::about::without_hidden(&v.about, crate::routines::expand_stored(lake, &v.sql, scope).await?); // (macros as they are now, as `stored_views`)
+                        let sql = crate::about::without_hidden(&v.about, crate::routines::expand_stored(lake, &v.sql, scope).await.with_context(|| format!("view {name}"))?); // (macros as they are now, as `stored_views`)
                         pending.push(sql.clone());
                         named.views.push((name.to_string(), sql));
                     }
@@ -3417,8 +3417,12 @@ async fn session_reading_body(lake: &Lake, sql: &str, parse: Option<&std::sync::
     // names there read as `shop.t AT (…)` reads it, `attach_at.rs`. Looked for only when it names something by a database's
     // or a schema's name, or lists)
     if listing || mentioned.as_ref().is_none_or(|m| m.tables.iter().any(|t| t.schema().is_some())) {
-        for (ns, m) in crate::attach_at::all(lake).await? {
+        for (ns, a) in crate::ddl::ATTACHMENTS.all(&lake.cat).await? {
             let there = mentioned.as_ref().map(|m| names_in(&ns, &m.tables));
+            if a.waiting && there.as_ref().is_some_and(|n| !n.is_empty()) {
+                return Err(crate::branch::attachment_waits(&ns)); // (its base's, not bound in this branch: nothing is attached to miss a table of)
+            }
+            let Some(m) = a.at else { continue };
             if !listing && !there.as_ref().map_or_else(|| mentions(&text, &ns), |n| !n.is_empty()) {
                 continue;
             }
@@ -3910,7 +3914,13 @@ async fn stored_views_body(lake: &Lake, sql: &str, listing: bool, scope: &crate:
         }
         for (k, raw) in more {
             let v: crate::ddl::StoredView = serde_json::from_slice(raw)?;
-            let sql = crate::about::without_hidden(&v.about, crate::routines::expand_stored(lake, &v.sql, scope).await?); // (macros as they are now; the path it was made under is in its text)
+            // (macros as they are now; the path it was made under is in its text. One that can't be read is told by its name, and left
+            // out of a listing as one that can't be planned is: `register_views`)
+            let read = match crate::routines::expand_stored(lake, &v.sql, scope).await {
+                Err(_) if listing => v.sql,
+                read => read.with_context(|| format!("view {}", &k[2..]))?,
+            };
+            let sql = crate::about::without_hidden(&v.about, read);
             text.push_str(&format!(" {sql}"));
             views.push((k[2..].to_string(), sql));
         }
@@ -3937,7 +3947,11 @@ async fn their_views(other: &Lake, ns: &str, named: &(dyn Fn(&str) -> bool + Syn
             anyhow::ensure!(listing, crate::codes::coded("0A000", format!("{ns}.{name} reads Postgres's catalog, which lists the database it is in: use it from a session of {ns}, connected to it")));
             continue;
         }
-        let sql = crate::about::without_hidden(&v.about, crate::routines::expand_stored(other, &v.sql, scope).await?); // (its private measures left out: `about::hidden`)
+        let read = match crate::routines::expand_stored(other, &v.sql, scope).await {
+            Err(_) if listing => continue, // (as `stored_views`)
+            read => read.with_context(|| format!("view {ns}.{name}"))?,
+        };
+        let sql = crate::about::without_hidden(&v.about, read); // (its private measures left out: `about::hidden`)
         out.push((name.to_string(), crate::redirect::redirect(&host, sql, ns.to_string(), 0).await?));
     }
     Ok(out)

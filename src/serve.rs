@@ -473,7 +473,7 @@ fn ordered(rows: RecordBatch, order: &[Order]) -> Result<RecordBatch> {
 
 /// The most keys one batched lookup takes (`found_many`, `held_many`): more are one query, where the keys as a table of their own
 /// let the files' key ranges prune.
-const BATCH: usize = 1_000;
+pub(crate) const BATCH: usize = 1_000;
 
 /// Can `keys` keys of `meta`'s table be looked up at once (`found_many`, `held_many`), each a point read of the log tail and the
 /// files whose key ranges hold it: a table with ids and no `order`, a key of types it reads back from text (whole numbers and text),
@@ -1278,7 +1278,7 @@ fn whole(meta: &TableMeta, c: &str) -> bool {
 
 /// Is a value compared with column `c`, no key's, as one with a key's is: a whole number, a boolean, a text or a uuid, which a row
 /// holds as a statement writes it (`spelled`)? A key's is by its own rules (`exact`); any other's is SQL's.
-fn compared(meta: &TableMeta, c: &str) -> bool {
+pub(crate) fn compared(meta: &TableMeta, c: &str) -> bool {
     whole(meta, c) || boolean(meta, c) || text(meta, c) && meta.held_of(c).map_or(true, |h| h == "uuid" || h.starts_with("varchar"))
 }
 
