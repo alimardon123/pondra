@@ -1162,7 +1162,9 @@ def project_check(bin, work, port, checks):
     write("objects/sales/shared.sql", "CREATE VIEW sales.shared AS SELECT 1 AS n;\n")
     commit("a view two people change")
     pondra("apply", "prod", "--no-test")
-    pondra("sql", "--url", base + "/db/prod", "--token", hand["ann_hand"], "CREATE OR REPLACE VIEW sales.shared AS SELECT 2 AS n")
+    signed["Authorization"] = f"Bearer {hand['ann_hand']}"
+    q("prod", "CREATE OR REPLACE VIEW sales.shared AS SELECT 2 AS n")
+    signed["Authorization"] = f"Bearer {root_token}"
     write("objects/sales/shared.sql", "CREATE VIEW sales.shared AS SELECT 3 AS n;\n")
     stopped = as_user("bob_hand", "apply", "prod", "--no-test")
     own = as_user("ann_hand", "plan", "prod")
@@ -1171,7 +1173,7 @@ def project_check(bin, work, port, checks):
     write("objects/sales/shared.sql", "CREATE VIEW sales.shared AS SELECT 4 AS n;\n")
     still = rows("prod", "SELECT n FROM sales.shared")
     forced = as_user("bob_hand", "apply", "prod", "--no-test", "--force")
-    kept_hand = json.dumps(rows("prod", "SELECT * FROM pondra.applies ORDER BY apply DESC LIMIT 1"), default=str)
+    kept_hand = json.dumps(rows("prod", "SELECT * FROM pondra.applies ORDER BY id DESC LIMIT 1"), default=str)
     checks["a view ann changed by hand stops bob's uncommitted apply, with her name; not her own, nor a commit's; --force replaces it"] = \
         stopped[0] != 0 and "view sales.shared was changed by ann_hand at 20" in stopped[1] and still == [(2,)] and own[0] == 0 and agreed[0] == 0 \
         and forced[0] == 0 and rows("prod", "SELECT n FROM sales.shared") == [(4,)] and "SELECT 2 AS n" in kept_hand
