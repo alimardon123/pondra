@@ -78,8 +78,8 @@ These answer with a table too, and take arguments:
 | `_change_type` | `VARCHAR` | in the change feed only. See [the change feed](#the-change-feed) |
 | `_changed_by` | `VARCHAR` | in the change feed only: the user whose statement made this change (for an `update_preimage` or `delete`, the one who changed or deleted the row); `pondra` for the node's own work; NULL where its writer said none |
 
-Rows another engine appended through the [Iceberg catalog](/pondra/reference/iceberg-rest/#appending)
-have them too, though its files don't hold them: the commit that recorded a file gives its rows'
+The files of a large `INSERT … SELECT` or `COPY INTO` don't hold them, nor do those another engine appended through the
+[Iceberg catalog](/pondra/reference/iceberg-rest/#appending). The commit that landed a file gives its rows'
 `_version` and times, and a block of ids its `_row_id`s, one per row in the file's order (as Iceberg
 v3's row lineage and Delta's row tracking number rows). A merge writes them into its file.
 

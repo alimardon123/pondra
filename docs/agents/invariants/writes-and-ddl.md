@@ -35,9 +35,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    piled up (200 one-row INSERTs, 215 files), and a bucket bills and rate-limits every object.
    Bulk `INSERT … SELECT` still writes Parquet itself (`harness.py files`), once its rows are more
    than a few (626).
-70. **`pondra sql` takes a block of row ids from a reachable leader before a bulk INSERT writes**
-   (`write::reserve`): unstamped files are rewritten by the leader to add them, which made loading
-   TPC-H 4× slower on round 19 (`harness.py files`: the leader writes nothing but its commits).
+70. **A bulk INSERT's files are recorded as they were written, from any machine**: the commit gives their
+   rows their ids (invariant 688). Files the leader wrote again to add them made loading TPC-H 4× slower
+   on round 19 (`harness.py files`: the leader writes nothing but its commits).
 74. **A column keeps the name it was first written under** (`TableMeta::columns`); SQL's names are
    `names` and `dropped` over it (`TableMeta::logical`). Everything users write goes in by SQL's
    names and into the log by stored names (`log::pack` → `to_stored`), and a name SQL no longer

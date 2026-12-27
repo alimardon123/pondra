@@ -30,9 +30,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    matched none) is followed as an INSERT is; dbt deletes a model's matching keys on every run.
    `harness.py changes`: the view checks and "refused: …"; `found`: "dbt's snapshots…".
 67. **A table a stream join follows takes every write through the log** (`View::follows`): its
-   rows' `_version` must be the commit that made them visible. A bulk INSERT's files carry the
-   commit number reserved before they were written, older than the commit that records them, so
-   a join run in between would miss them.
+   rows' `_version` must be the commit that made them visible. A bulk INSERT's files carried a
+   commit number reserved before they were written, older than the commit that recorded them, so
+   a join run in between missed them. They don't since ADR-217 (invariant 688); that such a table
+   may take files again isn't tried.
 68. **A stream join's pairs and its progress commit together** (`views::join`, producer
    `join:{view}`): over commits (done, now], Δa ⋈ b(≤ now) ∪ a(≤ done) ⋈ Δb, each pair once; a run
    with nothing new on either side commits nothing (`harness.py streams`, a leader restart in it).
