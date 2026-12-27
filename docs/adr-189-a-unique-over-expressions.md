@@ -29,6 +29,8 @@ so did the load of its `pg_dump`.
 - `pg_index`, `pg_indexes`, `pg_get_indexdef`, `SHOW CREATE INDEX` and `information_schema` say it as Postgres does.
 
 A table with such a UNIQUE needs lake format 41 (`format::COMPUTED_KEYS`): a node from before can't check it, so it doesn't write there.
+- **`CREATE TABLE a (LIKE b INCLUDING INDEXES)`** takes them with b's key and its other UNIQUEs, each named for the new table, as in Postgres:
+  a CREATE TABLE has no words for them, so they ride on the parse (`rules::create::Carried`), as a table's EXPECT checks do.
 
 ## What stays
 
