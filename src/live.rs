@@ -7,8 +7,11 @@
 //! several on one connection, each line naming its query's `id` (a page's: a browser opens six
 //! connections to a host at most, and live answers each holding one left nothing for the rest).
 use crate::statement::{App, Session};
+#[cfg(feature = "doors")]
 use axum::body::Body;
+#[cfg(feature = "doors")]
 use axum::extract::{Query, State};
+#[cfg(feature = "doors")]
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde::Deserialize;
@@ -16,6 +19,7 @@ use std::time::Duration;
 use crate::clock::Instant;
 
 /// `/live`, which every node's port serves (`statement::Routes`).
+#[cfg(feature = "doors")]
 pub static LIVE: crate::registry::BuiltIn = crate::registry::BuiltIn {
     name: "live",
     requires: &[],
@@ -24,8 +28,8 @@ pub static LIVE: crate::registry::BuiltIn = crate::registry::BuiltIn {
 
 #[derive(Deserialize)]
 pub struct Params {
-    sql: Option<String>,
-    every_ms: Option<u64>,
+    pub sql: Option<String>,
+    pub every_ms: Option<u64>,
 }
 
 /// Several live queries on one connection, each with its own session (a console tab's).
@@ -82,41 +86,51 @@ impl Drop for Open {
 
 /// The answers end once the caller may no longer have them: its sign-in revoked, expired, or no longer a reader, asked again
 /// as the commit that moves the lake's rights is applied (`rights::follow_until`), whether or not they change; each answer is as its sign-in and grants
-/// are then (`lines`).
+/// are then (`lines`). The node's `/live`, as its door answers it: `open`, and a query that doesn't open is 400 with its words.
+#[cfg(feature = "doors")]
 pub async fn live(State(app): State<App>, Query(p): Query<Params>, who: Option<axum::Extension<crate::auth::Principal>>, headers: axum::http::HeaderMap, body: bytes::Bytes) -> Response {
-    let every = Duration::from_millis(p.every_ms.unwrap_or(100).max(10));
     let who = who.map_or_else(|| crate::auth::Principal::of(crate::auth::Role::None), |w| w.0); // (its door's sign-in: the guard puts one on every request)
+    match open(&app, &who, &headers, p, &body).await {
+        Ok(lines) => ([("content-type", "application/x-ndjson")], Body::from_stream(lines)).into_response(),
+        Err(e) => (axum::http::StatusCode::BAD_REQUEST, crate::codes::told(&e, who.scope.shows_code())).into_response(),
+    }
+}
+
+/// `/live`'s answers for `who`, as lines of NDJSON (`lines`): one query (`p.sql`, or the body as `POST /sql` takes it), or several
+/// (the body's `{"queries": …}`, one connection). `headers` are the request's: its session and content type, and its `authorization`
+/// as the sign-in that ends the answers (`header`). Refused before any line is made, as an Err: a query that doesn't open. The lines
+/// go on until the caller may no longer have them (`followed`), or the node's door closes (`Drain::endless`). A page calls it too.
+pub async fn open(app: &App, who: &crate::auth::Principal, headers: &http::HeaderMap, p: Params, body: &bytes::Bytes) -> anyhow::Result<futures::stream::BoxStream<'static, std::io::Result<bytes::Bytes>>> {
+    let every = Duration::from_millis(p.every_ms.unwrap_or(100).max(10));
     let follows = !who.operator;
-    let (revoked, current) = crate::follow::followed(app.clone(), Some(who.clone()), !follows, header(&headers), |p| p.role >= crate::auth::Role::Read);
+    let (revoked, current) = crate::follow::followed(app.clone(), Some(who.clone()), !follows, header(headers), |p| p.role >= crate::auth::Role::Read);
     let signed = (&current, follows);
     let kind = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-    if let Ok(Many { queries }) = serde_json::from_slice::<Many>(&body) {
+    if let Ok(Many { queries }) = serde_json::from_slice::<Many>(body) {
         let mut all = Vec::with_capacity(queries.len());
         for q in queries {
             let mut h = headers.clone(); // (its own session: the header the query names, checked as a request's)
-            match q.session.as_deref().and_then(|s| axum::http::HeaderValue::from_str(s).ok()) {
+            match q.session.as_deref().and_then(|s| http::HeaderValue::from_str(s).ok()) {
                 Some(v) => h.insert("x-pondra-session", v),
                 None => h.remove("x-pondra-session"),
             };
             h.remove(crate::statement::WAS_HELD); // (the held mark is the request's, not this query's session's)
             let one = format!("{{\"sql\":{},\"params\":{}}}", serde_json::Value::from(q.sql), q.params.as_deref().map_or("{}", |p| p.get())); // (not json!: it would read the numbers as doubles again)
             let (tag, shows) = (format!("\"id\":{},", serde_json::Value::from(q.id)), who.scope.shows_code());
-            all.push(match watch(&app, &who, signed, &h, None, "application/json", one.as_bytes(), every, tag.clone()).await {
+            all.push(match watch(app, who, signed, &h, None, "application/json", one.as_bytes(), every, tag.clone()).await {
                 Ok(w) => lines(w).boxed(),
                 Err(e) => futures::stream::once(async move { vec![error(e, &tag, shows)] }).boxed(),
             });
         }
         // (merged by whole lines: a line's parts never interleave with another query's)
-        return ([("content-type", "application/x-ndjson")], Body::from_stream(sent(app.lake.node.drain.endless(futures::stream::select_all(all).take_until(revoked))))).into_response();
+        return Ok(sent(app.lake.node.drain.endless(futures::stream::select_all(all).take_until(revoked))).boxed());
     }
-    match watch(&app, &who, signed, &headers, p.sql.as_deref(), &kind, &body, every, String::new()).await {
-        Ok(w) => ([("content-type", "application/x-ndjson")], Body::from_stream(sent(app.lake.node.drain.endless(lines(w).take_until(revoked))))).into_response(),
-        Err(e) => (axum::http::StatusCode::BAD_REQUEST, crate::codes::told(&e, who.scope.shows_code())).into_response(),
-    }
+    let w = watch(app, who, signed, headers, p.sql.as_deref(), &kind, body, every, String::new()).await?;
+    Ok(sent(app.lake.node.drain.endless(lines(w).take_until(revoked))).boxed())
 }
 
 /// A live query made ready: its SQL prepared, the tables it reads found, as its session and caller.
-async fn watch(app: &App, who: &crate::auth::Principal, (current, follows): (&tokio::sync::watch::Receiver<crate::auth::Principal>, bool), headers: &axum::http::HeaderMap, sql: Option<&str>, kind: &str, body: &[u8], every: Duration, tag: String) -> anyhow::Result<Watch> {
+async fn watch(app: &App, who: &crate::auth::Principal, (current, follows): (&tokio::sync::watch::Receiver<crate::auth::Principal>, bool), headers: &http::HeaderMap, sql: Option<&str>, kind: &str, body: &[u8], every: Duration, tag: String) -> anyhow::Result<Watch> {
     let session = Session::of_headers(app, headers, &who.name)?;
     let context = crate::context::Context::new();
     crate::statement::in_session(session.clone(), crate::context::carried(context.clone(), async {
@@ -196,7 +210,7 @@ fn sent(lines: impl futures::Stream<Item = Vec<bytes::Bytes>> + Send) -> impl fu
     lines.flat_map(|parts| futures::stream::iter(parts.into_iter().map(Ok::<_, std::io::Error>)))
 }
 
-fn header(headers: &axum::http::HeaderMap) -> Option<String> { headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from) }
+fn header(headers: &http::HeaderMap) -> Option<String> { headers.get("authorization").and_then(|v| v.to_str().ok()).map(String::from) }
 
 /// A live query's error line, worded for its caller (`codes::told`): `shows`, whether it is shown code.
 fn error(e: anyhow::Error, tag: &str, shows: bool) -> bytes::Bytes { format!("{{{tag}\"error\":{}}}\n", serde_json::Value::from(crate::codes::told(&e, shows))).into() }

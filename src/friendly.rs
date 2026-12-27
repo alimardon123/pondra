@@ -76,6 +76,9 @@ const CALLS: &[&str] = &[
     "make_interval", "regr_avgx", "regr_avgy", "any_value", "printf",
 ];
 
+/// The functions that give quantiles of their first argument's values, in an order of its own (`within_group`).
+const QUANTILES: &[&str] = &["quantile", "quantile_cont", "quantile_disc", "percentile_cont", "percentile_disc", "approx_percentile_cont", "approx_percentile_cont_with_weight"];
+
 /// Postgres's bytea-only functions (`pg_bytea`), whose string literal reads as a bytea: a look's and a trigger's.
 const TAKES_BYTEA: &[&str] = crate::pg_bytea::TAKES_BYTEA;
 
@@ -94,6 +97,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
     ];
     forms.extend(CALLS);
     forms.extend(crate::dialect_fns::NAMES);
+    forms.extend(QUANTILES);
     forms.extend(tables);
     vec![
         // (a digit group's trigger: a digit and `_` in a row, as every group has, `1_000`, `1.000_5`; a radix's, `0x`, `0o`, `0b`)
@@ -135,9 +139,14 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             name: "friendly.locks",
             order: 4,
             words: vec!["key"],
-            marks: vec![],
+            marks: vec![
+                &["update", "limit"], &["share", "limit"], &["nowait", "limit"], &["locked", "limit"],
+                &["update", "offset"], &["share", "offset"], &["nowait", "offset"], &["locked", "offset"],
+                &["update", "fetch"], &["share", "fetch"], &["nowait", "fetch"], &["locked", "fetch"],
+                &["update", "of"], &["share", "of"],
+            ],
             literals: true,
-            run: Run::Parse(Parse { claims: "for key", reads: &["SELECT * FROM t FOR NO KEY UPDATE", "SELECT * FROM t WHERE id = 1 FOR KEY SHARE NOWAIT"], hook: Hook::Statement(lock_words) }),
+            run: Run::Parse(Parse { claims: "for key", reads: &["SELECT * FROM t FOR NO KEY UPDATE", "SELECT * FROM t WHERE id = 1 FOR KEY SHARE NOWAIT", "DELETE FROM t WHERE id = (SELECT id FROM t ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)"], hook: Hook::Statement(lock_words) }),
         },
         Pass {
             name: "friendly.spelled",
@@ -157,6 +166,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
                     "ALTER TABLE t SET TBLPROPERTIES (write.delete.mode = 'merge-on-read', c = 2)",
                     "SELECT top.amount FROM t AS top",
                     "SELECT x, * NOT ILIKE 'a%' FROM t",
+                    "SELECT t.* LIKE 'a%', (s).* SIMILAR TO 'b' FROM t",
                     "SELECT sum(CASE value WHEN 3 THEN 1 ELSE 0 END) AS n FROM range(0, 5)",
                     "INSERT INTO t AS x (id, n) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = x.n + excluded.n",
                     "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED AND s.v IS NULL THEN DO NOTHING WHEN MATCHED THEN DELETE",
@@ -350,10 +360,13 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
 
 /// Another database's word, function or type, a dbt view in parentheses, or a call Pondra refuses by name.
 fn wants_forms(sql: &str) -> bool {
+    if crate::meant::on_a_place(sql) {
+        return true; // (the place may stand behind a star, which is then written out)
+    }
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:{calls})\s*\(|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\*[^*]*\breplace\s*\(|\b(?:any|all|some)\s*\(|\bdistinct\s+from\s+'|'\s+is\s+(?:not\s+)?distinct\b|@@\w|\blocaltime(?:stamp)?\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w"]\s*\.\s*\*"#, calls = [CALLS, crate::dialect_fns::NAMES].concat().join("|"))).expect("a regex")
+        crate::text::look(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_"]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\*[^*]*\breplace\s*\(|\b(?:any|all|some)\s*\(|\bdistinct\s+from\s+'|'\s+is\s+(?:not\s+)?distinct\b|@@\w|\blocaltime(?:stamp)?\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w")]\s*\.\s*\*"#)
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -361,16 +374,20 @@ fn wants_forms(sql: &str) -> bool {
     static TYPES: LazyLock<Regex> = LazyLock::new(|| {
         let names: Vec<&str> = DUCKDB_TYPES.iter().map(|(n, _)| *n).chain(OTHER_TYPES.iter().map(|t| t.name)).collect();
         let t = format!(r"(?:{}|timestamp(?:tz|_ntz)?|time\s+with\s+time\s+zone|vector|interval|float\s*\(\s*\d+)", names.join("|")); // (and pgvector's VECTOR(n): `vector`; an INTERVAL's text: `interval_text`; FLOAT(n))
-        Regex::new(&format!(r"(?i)(?:\bas\s+|::\s*){t}\b|\b{t}\s*'|(?:^|;)\s*(?:--[^\n]*\n\s*)*(?:create|alter|declare)\b[^;]*\b{t}\b")).expect("a regex")
+        crate::text::look(&format!(r"(?i)(?:\bas\s+|::\s*){t}\b|\b{t}\s*'|(?:^|;)\s*(?:--[^\n]*\n\s*)*(?:create|alter|declare)\b[^;]*\b{t}\b"))
     });
-    // (another database's function Pondra refuses by name: the names `dialect_fns::OURS` lists, as calls)
-    static OURS_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\b(?:{})\s*\(", crate::dialect_fns::OURS.iter().map(|f| f.name).collect::<Vec<_>>().join("|"))).expect("a regex"));
     // (a materialized view whose query is in parentheses, dbt's `AS (SELECT …)`: nothing else in its
     // text is a friendly form, so `unparen` is what it needs)
     static PAREN_VIEW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)^\s*create\s+(?:or\s+replace\s+)?materialized\s+view\b.*?\bas\s*\(").expect("a regex"));
-    // (a call of one of Postgres's bytea-only functions, whose string literal `expression` reads as a bytea)
-    static BYTEA_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(&format!(r"(?i)\b(?:{})\s*\(", TAKES_BYTEA.join("|"))).expect("a regex"));
-    WORDS.is_match(sql) || PAREN_VIEW.is_match(sql) || BYTEA_CALL.is_match(sql) || OURS_CALL.is_match(sql) || TYPES.is_match(sql)
+    // (the calls the rewrites take, those of another database that Pondra refuses by name, and those of Postgres's bytea-only
+    // functions, whose string literal `expression` reads as a bytea)
+    static CALLED: LazyLock<HashSet<&str>> = LazyLock::new(|| {
+        let ours = crate::dialect_fns::OURS.iter().map(|f| f.name);
+        [CALLS, crate::dialect_fns::NAMES, TAKES_BYTEA].into_iter().flatten().copied().chain(ours).collect()
+    });
+    // (a quantile with an ORDER BY, which may be its own)
+    let ordered = || crate::text::contains_any_ci(sql, &["order"]) && crate::text::calls_any(sql, |name| QUANTILES.contains(&name));
+    crate::text::calls_any(sql, |name| CALLED.contains(name)) || ordered() || WORDS.is_match(sql) || PAREN_VIEW.is_match(sql) || TYPES.is_match(sql)
 }
 
 /// A form a rewrite takes that a symbol marks: a zone, an exponent, a bytea, an array literal, a JSONPath.
@@ -382,7 +399,7 @@ fn wants_marked(sql: &str) -> bool {
     // after `->` or `->>` (`payload->>'$.a'`, DuckDB's and MySQL's), a national string `N'…'`, a bitwise NOT `~x`
     // (a `~` where an expression starts, not Postgres's `a ~ 'regex'`), DuckDB's `#n`, and `AT TIME ZONE`)
     static MORE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#).expect("a regex")
+        crate::text::look(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#)
     });
     MORE.is_match(sql)
 }
@@ -390,7 +407,7 @@ fn wants_marked(sql: &str) -> bool {
 /// A function called after a dot, `y.upper()`, `'abc'.length()`, `f(x).g()`, `s.f(x)`: `methods` tells a schema's
 /// function from DuckDB's dot call once the text is parsed.
 fn wants_methods(sql: &str) -> bool {
-    static DOT_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:([A-Za-z_]\w*)|[\w"')\]])\s*\.\s*[A-Za-z_]\w*\s*\("#).expect("a regex"));
+    static DOT_CALL: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?:([^\W\d]\w*)|[\w"')\]])\s*\.\s*[^\W\d]\w*\s*\("#));
     // (a schema's call, `pondra.diff(…)`, `pg_catalog.upper(…)`, is no dot call: `qualified_call` leaves it as written)
     DOT_CALL.captures_iter(sql).any(|c| c.get(1).is_none_or(|w| !SCHEMAS.iter().any(|s| s.eq_ignore_ascii_case(w.as_str()))))
 }
@@ -468,9 +485,9 @@ fn with_and_write(sql: &str) -> bool { sql.trim_start().get(..4).is_some_and(|w|
 /// Whether a name given with AS is given with AS again, or is a word before it in its select's list (`SELECT x, 1 AS x`):
 /// two columns that may be named alike (`distinct_aliases`).
 fn alias_twice(sql: &str) -> bool {
-    static AS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bas\s+("(?:[^"]|"")*"|[a-z_][a-z0-9_]*)"#).expect("a regex"));
+    static AS: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\bas\s+("(?:[^"]|"")*"|[^\W\d]\w*)"#));
     static SELECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bselect\b").expect("a regex"));
-    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").expect("a regex"));
+    static WORD: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r"[^\W\d]\w*"));
     let mut given = HashSet::new();
     AS.captures_iter(sql).any(|c| {
         let (Some(all), Some(name)) = (c.get(0), c.get(1)) else { return false };
@@ -488,10 +505,10 @@ fn alias_twice(sql: &str) -> bool {
 /// list, or in that select's WHERE (`later_aliases`, `aliases`). One walk over the text's words, which knows the parentheses it is
 /// in: a subquery's FROM doesn't end the list it is an item of. A name after a dot is a column of what stands before it.
 fn alias_read_again(sql: &str) -> bool {
-    static AS: crate::text::Look = crate::text::Look::new(&["as"], || Regex::new(r#"(?i)\bas\s+["a-z_]"#).expect("a regex"));
+    static AS: crate::text::Look = crate::text::Look::new(&["as"], || crate::text::look(r#"(?i)\bas\s+(?:"|[^\W\d])"#));
     // (strings and comments are read whole, so that no word or parenthesis in them counts)
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?s)[Ee]'(?:[^'\\]|\\.)*'|'[^']*'|--[^\n]*|/\*.*?\*/|"(?:[^"]|"")*"|[A-Za-z_][A-Za-z0-9_]*|[()]"#).expect("a regex")
+        crate::text::look(r#"(?s)[Ee]'(?:[^'\\]|\\.)*'|'[^']*'|--[^\n]*|/\*.*?\*/|"(?:[^"]|"")*"|[^\W\d]\w*|[()]"#)
     });
     if !crate::text::contains_any_ci(sql, &["select"]) || !AS.is_match(sql) {
         return false;
@@ -543,7 +560,7 @@ const ALIASED: &str = r#"(?:delete\s+from|update)\s+(?:"[^"]*"|[\w.])+\s+(as\s+)
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\^|\d_\d|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[A-Za-z_]\w*)\s*:[^:=]"#));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\^|\d_\d|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[^\W\d]\w*)\s*:[^:=]"#));
     // (a radix number whole, its digits to a word's end: a uuid's `'0b4e…'` is none, and was tokenized for it, 12-15)
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
@@ -1400,7 +1417,7 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 
 /// Forms other bases spell their own way, read as the spelling generic reads (a statement hook, `friendly.spelled`: `respelled`):
 /// - DuckDB's `LIMIT 25%` (and `LIMIT 25 PERCENT`), a share of the rows, as `LIMIT pondra_limit_percent(25)`, which
-///   `limit_percent_of` makes the query's share. A `%` with an operand after it (`LIMIT 25 % 7`, `% -3`, `% $1`) is a
+///   `kept_share` makes the query's share. A `%` with an operand after it (`LIMIT 25 % 7`, `% -3`, `% $1`) is a
 ///   remainder, which generic reads.
 /// - DuckDB's `TABLESAMPLE 10%` (a `BERNOULLI`, `SYSTEM` or `RESERVOIR` before the count, a parenthesis around it) as
 ///   `TABLESAMPLE 10 PERCENT`, which the tree takes as a sample.
@@ -1420,7 +1437,8 @@ fn using_sample(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Par
 ///   over the names, LIKE's pattern as an anchored regular expression (`%` and `_`; ILIKE without case), SIMILAR TO's as
 ///   written, matching anywhere in a name as DuckDB's does; NOT's as `COLUMNS(pondra_unlike('…'))`. Only a select item's
 ///   `*` (after SELECT, DISTINCT, ALL or a comma) before a string; one with ESCAPE is left for generic to refuse. A plain
-///   `* ILIKE 'p'` (Snowflake's too) generic reads: `select_forms` takes it.
+///   `* ILIKE 'p'` (Snowflake's too) generic reads: `select_forms` takes it. `t.* LIKE 'p'`, of a table or a STRUCT, keeps its
+///   star, with the pattern in an ILIKE's place (`STAR_PATTERNS`).
 /// - A column named `value` right after CASE or NOT in a call's parentheses (`sum(CASE value WHEN 3 THEN 1 END)`,
 ///   `coalesce(NOT value IS NULL, false)`; `range()` and `generate_series()` name their column `value`): generic reads
 ///   `CASE VALUE …` there as a named argument, JSON's `key VALUE value`, and fails at what follows. Quoted, as the name
@@ -1510,8 +1528,9 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
                 }
             }
         }
-        // (a select item's star before a pattern: generic reads only a plain `* ILIKE`, `select_forms`'s)
-        if matches!(r.token(i), Token::Mul) && i > 0 && (matches!(r.token(i - 1), Token::Comma) || [K::SELECT, K::DISTINCT, K::ALL].iter().any(|&k| r.is(i - 1, k))) {
+        // (a select item's star before a pattern: generic reads only a plain `* ILIKE`, `select_forms`'s and `star`'s)
+        let of = i > 1 && matches!(r.token(i - 1), Token::Period); // (`t.*`, `(s).*`)
+        if matches!(r.token(i), Token::Mul) && i > 0 && (of || matches!(r.token(i - 1), Token::Comma) || [K::SELECT, K::DISTINCT, K::ALL].iter().any(|&k| r.is(i - 1, k))) {
             let not = r.is(i + 1, K::NOT);
             let at = i + 1 + not as usize;
             let (how, lit) = match () {
@@ -1530,7 +1549,11 @@ fn respelled(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, Parser
                     _ => like_regex(p, how == "ilike", None),
                 };
                 if let Ok(re) = re {
-                    let call = if not { format!("COLUMNS(pondra_unlike({}))", quote(&re)) } else { format!("COLUMNS({})", quote(&re)) };
+                    let call = match (of, not) {
+                        (true, not) => format!("* ILIKE {}", quote(&format!("{}{re}", STAR_PATTERNS[not as usize]))),
+                        (false, true) => format!("COLUMNS(pondra_unlike({}))", quote(&re)),
+                        (false, false) => format!("COLUMNS({})", quote(&re)),
+                    };
                     edits.push(r.splice(i, lit + 1, vec![Piece::Text(call)]));
                 }
             }
@@ -1663,18 +1686,71 @@ fn nothing_done(r: &Rest) -> Vec<Splice> {
 }
 
 /// Postgres's weaker row locks, `FOR NO KEY UPDATE` and `FOR KEY SHARE`, read as the `FOR UPDATE` and `FOR SHARE` generic
-/// reads: they take the same locks here (ADR-067 §3). A statement hook (`friendly.locks`).
+/// reads: they take the same locks here (ADR-067 §3). And a lock clause before the LIMIT, OFFSET or FETCH, which Postgres
+/// takes in either order (`FOR UPDATE SKIP LOCKED LIMIT 1`, as many a job queue has it), read after it, as generic does. And
+/// `OF a, b`, a clause for each, as generic takes one name. A statement hook (`friendly.locks`).
 fn lock_words(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
     let r = Rest::of(p);
-    let mut edits = Vec::new();
-    for i in (0..r.len()).filter(|&i| r.is(i, Keyword::FOR)) {
-        if r.named(i + 1, "no") && r.named(i + 2, "key") && r.named(i + 3, "update") {
-            edits.push(r.splice(i + 1, i + 3, vec![]));
-        } else if r.named(i + 1, "key") && r.named(i + 2, "share") {
-            edits.push(r.splice(i + 1, i + 2, vec![]));
+    let (mut edits, mut i) = (Vec::new(), 0);
+    while i < r.len() {
+        // (the lock clauses that stand here in a row, as generic reads them)
+        let (mut at, mut locks, mut said) = (i, vec![], false);
+        while let Some(LockWords { kind, names, tail, end }) = lock_clause(&r, at) {
+            match names.as_slice() {
+                [] | [_] => locks.extend([Piece::Same(at, at + 1), Piece::Same(kind, end)]),
+                names => names.iter().for_each(|&(from, to)| locks.extend([Piece::Same(at, at + 1), Piece::Same(kind, kind + 2), Piece::Same(from, to), Piece::Same(tail, end)])),
+            }
+            said |= kind > at + 1 || names.len() > 1;
+            at = end;
         }
+        if !locks.is_empty() {
+            let page = [Keyword::LIMIT, Keyword::OFFSET, Keyword::FETCH].iter().any(|&k| r.is(at, k));
+            // (up to the INSERT's own clauses, where the query is one's)
+            let after = |k: usize| r.is(k, Keyword::RETURNING) || r.is(k, Keyword::ON) && r.is(k + 1, Keyword::CONFLICT);
+            let end = if page { r.level(at).find(|&k| after(k)).unwrap_or_else(|| r.level_end(at)) } else { at };
+            if page {
+                locks.insert(0, Piece::Same(at, end));
+            }
+            if page || said {
+                edits.push(r.splice(i, end, locks));
+            }
+            at = end;
+        }
+        i = at.max(i + 1);
     }
     spliced(d, p, edits)
+}
+
+/// A lock clause's places: its UPDATE or SHARE, its `OF`'s names, the words after them (NOWAIT, SKIP LOCKED) and its end.
+struct LockWords {
+    kind: usize,
+    names: Vec<(usize, usize)>,
+    tail: usize,
+    end: usize,
+}
+
+/// The lock clause at `at`: `FOR [NO KEY] UPDATE | [KEY] SHARE [OF t, …] [NOWAIT | SKIP LOCKED]`.
+fn lock_clause(r: &Rest, at: usize) -> Option<LockWords> {
+    let kind = match r.is(at, Keyword::FOR) {
+        true if r.is(at + 1, Keyword::UPDATE) || r.is(at + 1, Keyword::SHARE) => at + 1,
+        true if r.named(at + 1, "key") && r.is(at + 2, Keyword::SHARE) => at + 2,
+        true if r.named(at + 1, "no") && r.named(at + 2, "key") && r.is(at + 3, Keyword::UPDATE) => at + 3,
+        _ => return None,
+    };
+    let (mut tail, mut names) = (kind + 1, vec![]);
+    while r.is(tail, Keyword::OF) && names.is_empty() || !names.is_empty() && matches!(r.token(tail), Token::Comma) {
+        let from = tail + 1;
+        tail = from + 1;
+        while matches!(r.token(tail), Token::Period) {
+            tail += 2;
+        }
+        names.push((from, tail));
+    }
+    let end = match r.is(tail, Keyword::SKIP) && r.is(tail + 1, Keyword::LOCKED) {
+        true => tail + 2,
+        false => tail + usize::from(r.is(tail, Keyword::NOWAIT)),
+    };
+    Some(LockWords { kind, names, tail, end })
 }
 
 /// DuckDB's FROM first with no SELECT and a clause of a select after its FROM list (`FROM t WHERE …`, GROUP BY, HAVING,
@@ -1799,6 +1875,21 @@ fn excluding(mut f: Function, mode: &str) -> Result<Function, ParserError> {
     Ok(f)
 }
 
+/// What `respelled` writes before the regular expression that stands for the pattern of `t.* LIKE 'p'` and of `t.* NOT LIKE 'p'`,
+/// in the one pattern a star's tree holds, its ILIKE's (`star_pattern`).
+const STAR_PATTERNS: [&str; 2] = ["pondra_like:", "pondra_unlike:"];
+
+/// The names a star's ILIKE takes: its pattern, and whether a name is to match it.
+fn star_pattern(p: &str) -> Result<(Regex, bool)> {
+    let (re, like) = match STAR_PATTERNS.map(|m| p.strip_prefix(m)) {
+        [Some(re), _] => (re.to_string(), true),
+        [_, Some(re)] => (re.to_string(), false),
+        _ => (like_regex(p, true, None)?, true),
+    };
+    let read = Regex::new(&re).map_err(|e| crate::codes::coded("2201B", format!("*: its pattern is no regular expression ({})", e.to_string().lines().last().unwrap_or_default().trim())))?;
+    Ok((read, like))
+}
+
 /// A LIKE pattern as an anchored regular expression: `%` any run, `_` one character, the `escape` making the next character
 /// itself (Postgres's backslash unless ESCAPE gives another, `None` for DuckDB's star, which has none), the rest as written;
 /// `ilike` without case. The one LIKE reader of the star and the lambda (12-07 audit M6). A pattern ending in its escape is
@@ -1844,8 +1935,14 @@ struct Friendly {
     froms: Vec<Vec<(String, bool)>>,
     /// The enclosing FROM items' columns that a select's later alias must lose to (parallel to `selects`).
     outer: Vec<Vec<Column>>,
+    /// The fields of each `(e).*` in a select's list, in the list's order (parallel to `selects`).
+    starred: Vec<Vec<Vec<Column>>>,
+    /// Each relation's own columns where a select's FROM joins by names and a `t.*` of it says more (`apart`; parallel to `selects`).
+    apart: Vec<Vec<Column>>,
     /// Whether what is visited is a MATCH_RECOGNIZE's (`NAVIGATIONS`).
     matching: bool,
+    /// Whether two columns named alike in one list are left to the planner (`named_apart`).
+    left_alike: bool,
 }
 
 /// MATCH_RECOGNIZE's own calls, which its clause reads its match with: no other database's names for a function there. (Only
@@ -1855,11 +1952,15 @@ const NAVIGATIONS: [&str; 6] = ["first", "last", "prev", "next", "classifier", "
 /// The front's tree pass (`front::Trees`): DuckDB's and Snowflake's forms (`rewrite`), last.
 pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "friendly.rewrite", order: 60, looks: &["friendly.forms", "friendly.marked", "friendly.aliases", "friendly.methods"], run: tree } }
 
-fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], _: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> { Box::pin(rewrite(front, stmts)) }
+fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], facts: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
+    // (two columns named alike with no AS, `SELECT 1 a, 2 a`, are no look's: the planner refuses them, and `named_apart` names them)
+    let alike = facts.expands() || wants_aliases(crate::text::shape(facts.sql).as_str());
+    Box::pin(rewrite(front, stmts, Friendly { left_alike: !alike, ..Friendly::default() }))
+}
 
 /// `stmts` with every friendly form in them rewritten, asking the host what they need to know;
 /// whether any was.
-pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Statement]) -> Result<bool> {
+async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Statement], mut with: Friendly) -> Result<bool> {
     let before = stmts.to_vec();
     for s in stmts.iter_mut() {
         default_values(host, s).await?;
@@ -1885,7 +1986,7 @@ pub async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mut [Stat
         series_names(s);
     }
     // (a stored view keeps its text: it is expanded as it is read, as its functions are)
-    crate::asks::walk(host, stmts, &mut Friendly::default()).await?;
+    crate::asks::walk(host, stmts, &mut with).await?;
     Ok(before != stmts)
 }
 
@@ -1956,7 +2057,7 @@ impl VisitorMut for Friendly {
         if self.asks.collecting() {
             return ControlFlow::Continue(());
         }
-        or_break(top(q).and_then(|_| fetch(q)).and_then(|_| order_by_all(q, n)).and_then(|_| order_positions(q)).and_then(|_| limit_percent_of(q)))
+        or_break(top(q).and_then(|_| fetch(q)).and_then(|_| order_by_all(q, n)).and_then(|_| order_positions(q)).and_then(|_| distinct_order(q)).and_then(|_| kept_share(q)))
     }
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
@@ -1984,18 +2085,30 @@ impl VisitorMut for Friendly {
             SelectItem::UnnamedExpr(e) => Some(e.to_string()),
             _ => None,
         }).collect());
-        let needed = renames(s) || has_columns(s) || !aliases(s).is_empty() || later_aliases(s) || !struct_stars(s).is_empty() || positional(s);
-        let wanted = needed || replaces(s) || s.projection.iter().any(|i| unnested(i).is_some());
+        let typed = renames(s) || has_columns(s) || !struct_stars(s).is_empty() || value_stars(s).next().is_some() || positional(s) || crate::meant::behind_a_star(s);
+        let helped = replaces(s) || s.projection.iter().any(|i| unnested(i).is_some());
+        let needed = typed || !aliases(s).is_empty() || later_aliases(s);
+        let wanted = needed || helped;
         let from = s.from.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
         // (each table or subquery of the FROM, a join's too, and whether it is LATERAL: what a select inside one can read, `scope_items`)
         let items: Vec<(String, bool)> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).map(|r| (crate::text::print(r), matches!(r, TableFactor::Derived { lateral: true, .. }))).collect();
         let cols = match wanted && !from.is_empty() {
             true => {
-                let probe = self.asks.over(format!("SELECT * FROM {from} LIMIT 0"));
-                self.asks.ask(|| if needed { Ask::Columns(probe) } else { Ask::Maybe(probe) }).or_else(|| (!self.asks.collecting()).then(Vec::new))
+                // (an alias's reader asks no more than whether a column has its name)
+                let names = (!typed && !helped).then(|| self.asks.names(&s.from, false)).flatten();
+                let ask = names.unwrap_or_else(|| {
+                    let probe = self.asks.over(format!("SELECT * FROM {from} LIMIT 0"));
+                    if needed { Ask::Columns(probe) } else { Ask::Maybe(probe) }
+                });
+                self.asks.ask(|| ask).or_else(|| (!self.asks.collecting()).then(Vec::new))
             }
             false => wanted.then(Vec::new),
         };
+        let apart = wanted.then(|| both_sides(s)).flatten().map(|from| {
+            let probe = self.asks.over(format!("SELECT * FROM {from} LIMIT 0"));
+            self.asks.ask(|| Ask::Maybe(probe)).unwrap_or_default()
+        });
+        self.apart.push(apart.unwrap_or_default());
         // (a later alias here may name a column an enclosing select's FROM has, which then wins: the FROM items that select's
         // columns come from are probed here, whether or not it probed them itself, since its FROM may hold this select: `scope_items`)
         let outer = match later_aliases(s) {
@@ -2011,6 +2124,12 @@ impl VisitorMut for Friendly {
             }
             false => Vec::new(),
         };
+        let of = if from.is_empty() { from.clone() } else { format!(" FROM {from}") };
+        let starred = value_stars(s).map(|e| {
+            let probe = self.asks.over(format!("SELECT * FROM (SELECT {} AS s{of}) AS q LIMIT 0", crate::text::print(e)));
+            self.asks.ask(|| Ask::Columns(probe)).unwrap_or_default()
+        }).collect();
+        self.starred.push(starred);
         self.selects.push(cols);
         self.froms.push(items);
         self.outer.push(outer);
@@ -2020,6 +2139,8 @@ impl VisitorMut for Friendly {
     fn post_visit_select(&mut self, s: &mut Select) -> ControlFlow<anyhow::Error> {
         let (cols, names) = (self.selects.pop().flatten(), self.names.pop().unwrap_or_default());
         let outer = self.outer.pop().unwrap_or_default();
+        let starred = self.starred.pop().unwrap_or_default();
+        let apart = self.apart.pop().unwrap_or_default();
         self.froms.pop();
         if self.asks.collecting() {
             return ControlFlow::Continue(());
@@ -2033,6 +2154,7 @@ impl VisitorMut for Friendly {
             }
         }
         or_break((|| {
+            value_fields(s, starred, cols.as_deref().unwrap_or_default())?;
             if let Some(cols) = cols {
                 let scope: Vec<Column> = cols.iter().chain(&outer).cloned().collect(); // (what a later alias may not hide: the FROM's, and the outer's)
                 lateral(s, &scope);
@@ -2040,9 +2162,11 @@ impl VisitorMut for Friendly {
                 positions(s, &cols)?;
                 expand_columns(s, &cols)?;
                 star_fields(s, &cols)?;
-                rename(s, &cols)?;
+                rename(s, &cols, &apart)?;
             }
-            distinct_aliases(s);
+            if !self.left_alike {
+                distinct_aliases(s);
+            }
             sample(s)
         })())
     }
@@ -2172,10 +2296,10 @@ fn apart(s: &mut Select, name: fn(&SelectItem) -> Option<(String, &Expr)>) {
 
 /// Each item of a SELECT list that is no column, after the first such, named by its own text (in quotes, `_1`, `_2`… where the
 /// list has that name already): two calls of one function (`trim(both 'x' from s)` beside `btrim(s, 'x')`) plan to one name,
-/// which the planner refuses. Only a statement the planner refused is changed (`named_apart`).
-fn texts_apart(s: &mut Select) {
+/// which the planner refuses. Only a statement the planner refused is changed (`named_apart`). `every`: the first too.
+fn texts_apart(s: &mut Select, every: bool) {
     let mut taken: HashSet<String> = s.projection.iter().filter_map(|i| item_name(i).map(|(n, _)| n)).collect();
-    let mut first = true;
+    let mut first = !every;
     for item in s.projection.iter_mut() {
         if item_name(item).is_some() {
             continue;
@@ -2192,6 +2316,21 @@ fn texts_apart(s: &mut Select) {
     }
 }
 
+/// Every item that is no column of the later SELECTs of a set operation named (`texts_apart`). The planner gives one with no name
+/// the name of the first SELECT's column in its place, which may be one the later list has already: `SELECT 1 AS a, 2 AS b UNION
+/// ALL SELECT 5, a FROM t`. The names of a later SELECT are never seen.
+fn later_named(body: &mut SetExpr, later: bool) {
+    match body {
+        SetExpr::SetOperation { left, right, .. } => {
+            later_named(left, later);
+            later_named(right, true);
+        }
+        SetExpr::Select(s) if later => texts_apart(s, true),
+        SetExpr::Query(q) => later_named(&mut q.body, later),
+        _ => {}
+    }
+}
+
 /// Did the planner refuse a statement (`said`) that `distinct_aliases` may have it take: one whose list names a column twice, a
 /// name given with no AS among them (`SELECT 1 a, 2 a`), which `alias_twice` doesn't look for? Every statement would pay for it.
 pub(crate) fn alike(said: &str) -> bool { said.contains("require unique expression names") || said.contains("which would be ambiguous") }
@@ -2204,7 +2343,11 @@ pub(crate) fn named_apart(stmt: &mut Statement) -> Result<bool> {
         type Break = ();
         fn post_visit_select(&mut self, s: &mut Select) -> ControlFlow<()> {
             apart(s, item_name);
-            texts_apart(s);
+            texts_apart(s, false);
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+            later_named(&mut q.body, false);
             ControlFlow::Continue(())
         }
     }
@@ -3034,6 +3177,15 @@ fn read_literal(e: &mut Expr, t: &DataType) -> Result<Option<String>> {
     }
 }
 
+/// What an array type is one of, at any depth.
+fn item_of(t: &mut DataType) -> Option<&mut DataType> {
+    let DataType::Array(ArrayElemTypeDef::AngleBracket(item) | ArrayElemTypeDef::SquareBracket(item, _) | ArrayElemTypeDef::Parenthesis(item)) = t else { return None };
+    match item.as_ref() {
+        DataType::Array(_) => item_of(item),
+        _ => Some(item),
+    }
+}
+
 /// NUMERIC or DECIMAL, with or without its precision and scale.
 fn numeric(t: &DataType) -> bool { matches!(t, DataType::Numeric(_) | DataType::Decimal(_) | DataType::Dec(_)) }
 
@@ -3043,6 +3195,9 @@ fn typed_literal(e: &mut Expr) -> Result<Option<String>> {
     match e {
         Expr::Cast { kind, data_type, expr: inner, .. } => {
             spell(data_type)?;
+            if let Some(item @ DataType::Timestamp(None, _)) = item_of(data_type) {
+                spell(item)?; // (`'{9999-12-31}'::timestamp[]`: its items are microseconds, as a TIMESTAMP is)
+            }
             let lenient = matches!(kind, CastKind::TryCast | CastKind::SafeCast) && matches!(data_type, DataType::Interval { .. } | DataType::Bytea);
             match inner.as_mut() {
                 // (`1E-7::numeric`: the number itself, as its plain digits)
@@ -3310,34 +3465,26 @@ async fn default_values<H: crate::front::Host + ?Sized>(host: &H, s: &mut Statem
     Ok(true)
 }
 
-/// SQL Server's `SELECT TOP n …` (or `TOP (n)`) as `LIMIT n`, where the query is that select. A TOP in a UNION's branch
-/// is left to DataFusion's refusal.
-fn top(q: &mut Query) -> Result<()> {
+/// SQL Server's `SELECT TOP n [PERCENT] [WITH TIES] …` (or `TOP (n)`) as the standard's `FETCH FIRST n [PERCENT] ROWS ONLY | WITH
+/// TIES`, where the query is that select: whoever wraps the select next leaves the rows to keep to the query. A TOP in a UNION's
+/// branch is left to DataFusion's refusal.
+pub(crate) fn top(q: &mut Query) -> Result<()> {
     let SetExpr::Select(s) = &mut *q.body else { return Ok(()) };
     let Some(t) = s.top.take() else { return Ok(()) };
-    if t.with_ties || t.percent {
-        return Err(crate::codes::coded("0A000", format!("SELECT TOP … {}: not taken; LIMIT n", if t.percent { "PERCENT" } else { "WITH TIES" })));
-    }
+    ensure!(q.fetch.is_none() && !matches!(&q.limit_clause, Some(LimitClause::LimitOffset { limit: Some(_), .. } | LimitClause::OffsetCommaLimit { .. })), crate::codes::coded("42601", "SELECT TOP and LIMIT together: write one of them (LIMIT n)"));
     let n = match t.quantity {
         Some(TopQuantity::Expr(e)) => e,
         Some(TopQuantity::Constant(c)) => number(c),
         None => return Err(crate::codes::coded("42601", "SELECT TOP without a number: LIMIT n")),
     };
-    match &mut q.limit_clause {
-        None => q.limit_clause = Some(LimitClause::LimitOffset { limit: Some(n), offset: None, limit_by: vec![] }),
-        Some(LimitClause::LimitOffset { limit: l @ None, .. }) => *l = Some(n),
-        _ => return Err(crate::codes::coded("42601", "SELECT TOP and LIMIT together: write one of them (LIMIT n)")),
-    }
+    q.fetch = Some(Fetch { with_ties: t.with_ties, percent: t.percent, quantity: Some(n) });
     Ok(())
 }
 
-/// `FETCH FIRST n ROWS ONLY` as `LIMIT n`.
+/// `FETCH FIRST n ROWS ONLY` as `LIMIT n`; the others are `kept_share`'s.
 fn fetch(q: &mut Query) -> Result<()> {
-    let Some(f) = q.fetch.take() else { return Ok(()) };
-    if f.with_ties || f.percent {
-        return Err(crate::codes::coded("0A000", format!("FETCH FIRST … {}: not taken; write LIMIT n", if f.percent { "PERCENT" } else { "WITH TIES" })));
-    }
-    let n = f.quantity.unwrap_or_else(|| expr("1").expect("a literal"));
+    let Some(f) = q.fetch.take_if(|f| !f.with_ties && !f.percent) else { return Ok(()) };
+    let n = f.quantity.unwrap_or_else(|| number(1));
     match &mut q.limit_clause {
         None => q.limit_clause = Some(LimitClause::LimitOffset { limit: Some(n), offset: None, limit_by: vec![] }),
         Some(LimitClause::LimitOffset { limit: l @ None, .. }) => *l = Some(n),
@@ -3382,50 +3529,92 @@ fn order_by_all(q: &mut Query, n: Option<usize>) -> Result<()> {
     Ok(())
 }
 
-/// Is a query's LIMIT a share of its rows (`limit_percent_of`)?
-pub(crate) fn limits_percent(q: &Query) -> bool {
-    matches!(&q.limit_clause, Some(LimitClause::LimitOffset { limit: Some(Expr::Function(f)), .. }) if function_name(f) == "pondra_limit_percent")
+/// How many of its rows a query keeps, past its OFFSET, where a LIMIT can't say it: a share of them, or as many and those that
+/// tie with the last.
+pub(crate) struct Share {
+    n: Expr,
+    /// Of a hundred: what makes the share a whole number.
+    percent: Option<&'static str>,
+    ties: bool,
 }
 
-/// DuckDB's `LIMIT 25%` (`LIMIT pondra_limit_percent(25)` from the hook `respelled`), a share from 0% to 100% (22003 past it,
-/// as DuckDB): of the query's n rows, in its order and
-/// past its OFFSET k, the first `floor(n * 25 / 100)`. The query is numbered by its ORDER BY's keys, read as its answer's
-/// columns (`ORDER BY 2` the second's name; one the answer doesn't have is selected beside it and left out at the end,
-/// `sort_names::keys`), and counted, beside its own rows:
+/// `q`'s, where it says one: DuckDB's `LIMIT 25%` (`LIMIT pondra_limit_percent(25)` from the hook `respelled`), whose share is cut
+/// to a whole number, or `FETCH FIRST n [PERCENT] ROWS ONLY | WITH TIES` (the standard's; SQL Server's TOP by `top`), whose share
+/// goes up to one.
+pub(crate) fn share_of(q: &Query) -> Option<Share> {
+    if let Some(LimitClause::LimitOffset { limit: Some(Expr::Function(f)), .. }) = &q.limit_clause {
+        if let ("pondra_limit_percent", [n]) = (function_name(f).as_str(), args(f).as_slice()) {
+            return Some(Share { n: (*n).clone(), percent: Some("floor"), ties: false });
+        }
+    }
+    let f = q.fetch.as_ref().filter(|f| f.with_ties || f.percent)?;
+    Some(Share { n: f.quantity.clone().unwrap_or_else(|| number(1)), percent: f.percent.then_some("ceil"), ties: f.with_ties })
+}
+
+/// A query that keeps a share of its rows, or those that tie with its last too (`share_of`). A share is from 0% to 100% (22003 past
+/// it, as DuckDB): of the query's n rows, in its order and past its OFFSET k, the first `floor(n * 25 / 100)`. The query is numbered
+/// by its ORDER BY's keys, read as its answer's columns (`ORDER BY 2` the second's name; one the answer doesn't have is selected
+/// beside it and left out at the end, `sort_names::keys`), and counted, beside its own rows:
 /// `SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER (ORDER BY keys) AS __pondra_n, count(*)
 /// OVER () AS __pondra_c FROM (query) …) … WHERE __pondra_n > k AND __pondra_n <= k + floor(__pondra_c * 25 / 100.0)`.
-fn limit_percent_of(q: &mut Query) -> Result<()> {
-    if !limits_percent(q) {
-        return Ok(());
-    }
-    let Some(LimitClause::LimitOffset { limit: Some(Expr::Function(f)), offset, .. }) = &q.limit_clause else { return Ok(()) };
-    let given = args(f);
-    let [share] = given.as_slice() else { bail!("pondra_limit_percent takes the share") };
-    let (share, k) = (share.to_string(), offset.as_ref().map_or_else(|| "0".to_string(), |o| o.value.to_string()));
-    // (a NULL share is no rows, as the share's sum makes it)
-    ensure!(share.eq_ignore_ascii_case("null") || share.parse::<f64>().is_ok_and(|p| (0.0..=100.0).contains(&p)), crate::codes::coded("22003", format!("LIMIT {share}%: a share of the rows is from 0% to 100%")));
+/// WITH TIES the last one kept is told by `rank()` over the same keys, one number for all rows that tie.
+fn kept_share(q: &mut Query) -> Result<()> {
+    let Some(Share { n, percent, ties }) = share_of(q) else { return Ok(()) };
+    // (while the query says its share: `keys` then gives an item with no name one)
     let mut hidden = None;
     if let Some((kind, more)) = crate::sort_names::keys(q, None, false) {
         q.order_by = Some(OrderBy { kind, interpolate: None });
         hidden = if more.is_empty() { None } else { crate::sort_names::hide(q, more) };
     }
+    let limit = match q.limit_clause.take() {
+        Some(LimitClause::LimitOffset { limit, offset, .. }) => {
+            ensure!(limit.is_none() || q.fetch.is_none(), crate::codes::coded("42601", "FETCH FIRST and LIMIT together: write one of them (LIMIT n, or FETCH FIRST n ROWS ONLY)"));
+            offset.map(|o| o.value)
+        }
+        _ => None,
+    };
+    let (said, k) = (n.to_string(), limit.map(|k| if matches!(k, Expr::Value(_)) { k.to_string() } else { format!("coalesce({k}, 0)") }));
+    if percent.is_some() {
+        // (a NULL share is no rows, as the share's sum makes it)
+        ensure!(said.eq_ignore_ascii_case("null") || said.parse::<f64>().is_ok_and(|p| (0.0..=100.0).contains(&p)), crate::codes::coded("22003", format!("LIMIT {said}%: a share of the rows is from 0% to 100%")));
+    } else {
+        ensure!(!said.starts_with('-'), crate::codes::coded("2201W", "LIMIT must not be negative"));
+        ensure!(!said.eq_ignore_ascii_case("null"), crate::codes::coded("2201W", "row count cannot be null in FETCH FIRST ... WITH TIES clause"));
+    }
+    ensure!(!ties || q.order_by.is_some(), crate::codes::coded("42601", "WITH TIES cannot be specified without ORDER BY clause"));
+    let form = if percent.is_some() { "LIMIT …%" } else { "WITH TIES" };
     let keys = match q.order_by.take() {
         Some(OrderBy { kind: OrderByKind::Expressions(es), .. }) => es,
-        Some(_) => bail!(crate::codes::coded("0A000", "LIMIT …%: ORDER BY ALL over * names no column here; order by the columns' names")),
+        Some(_) => bail!(crate::codes::coded("0A000", format!("{form}: ORDER BY ALL over * names no column here; order by the columns' names"))),
         None => vec![],
     };
     let keys = keys.into_iter().map(|mut o| {
         o.expr = match o.expr {
             Expr::Value(ValueWithSpan { value: Value::Number(i, _), .. }) => match i.parse().ok().and_then(|i| output_name(&q.body, i)) {
                 Some(name) => Expr::Identifier(name),
-                None => bail!(crate::codes::coded("0A000", format!("LIMIT …% ordered by column {i}: it has no name here; order by its name, or give it one (AS …)"))),
+                None => bail!(crate::codes::coded("0A000", format!("{form} ordered by column {i}: it has no name here; order by its name, or give it one (AS …)"))),
             },
             Expr::CompoundIdentifier(mut names) => Expr::Identifier(names.pop().expect("a name")),
             e => e,
         };
         Ok(o)
     }).collect::<Result<Vec<_>>>()?;
-    let template = format!("SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER () AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT 1) AS __pondra_q) AS __pondra_r WHERE __pondra_n > {k} AND __pondra_n <= {k} + floor(__pondra_c * {share} / 100.0) ORDER BY __pondra_n");
+    // (only what is asked for is worked out: `rank() <= n` alone is a first rows' step)
+    let numbers = [
+        (k.is_some() || !ties).then_some("row_number() OVER () AS __pondra_n"),
+        ties.then_some("rank() OVER () AS __pondra_t"),
+        percent.map(|_| "count(*) OVER () AS __pondra_c"),
+    ];
+    let numbers: Vec<&str> = numbers.into_iter().flatten().collect();
+    let names: Vec<&str> = numbers.iter().filter_map(|n| n.rsplit(' ').next()).collect();
+    let most = percent.map_or_else(|| said.clone(), |whole| format!("{whole}(__pondra_c * {said} / 100.0)"));
+    let (first, last) = (names[0], if ties { "__pondra_t" } else { "__pondra_n" });
+    let kept = match k {
+        None => format!("{last} <= {most}"),
+        // (none kept: nor those that tie with the last one passed over)
+        Some(k) => format!("__pondra_n > {k} AND {last} <= {k} + {most}{}", if ties { format!(" AND {most} > 0") } else { String::new() }),
+    };
+    let template = format!("SELECT * EXCLUDE ({}) FROM (SELECT *, {} FROM (SELECT 1) AS __pondra_q) AS __pondra_r WHERE {kept} ORDER BY {first}", names.join(", "), numbers.join(", "));
     let Statement::Query(mut w) = crate::parsed::once(&template)?.remove(0) else { unreachable!("a query") };
     let SetExpr::Select(outer) = &mut *w.body else { unreachable!("a select") };
     if let (SelectItem::Wildcard(WildcardAdditionalOptions { opt_exclude: Some(ExcludeSelectItem::Multiple(own)), .. }), Some(ExcludeSelectItem::Multiple(more))) = (&mut outer.projection[0], hidden) {
@@ -3433,12 +3622,17 @@ fn limit_percent_of(q: &mut Query) -> Result<()> {
     }
     let TableFactor::Derived { subquery: numbered, .. } = &mut outer.from[0].relation else { unreachable!("a derived table") };
     let SetExpr::Select(inner) = &mut *numbered.body else { unreachable!("a select") };
-    if let SelectItem::ExprWithAlias { expr: Expr::Function(Function { over: Some(WindowType::WindowSpec(spec)), .. }), .. } = &mut inner.projection[1] {
-        spec.order_by = keys;
+    for item in &mut inner.projection {
+        // (each number goes by the query's keys, but the rows' count)
+        if let SelectItem::ExprWithAlias { expr: Expr::Function(Function { over: Some(WindowType::WindowSpec(spec)), .. }), alias } = item {
+            if alias.value != "__pondra_c" {
+                spec.order_by = keys.clone();
+            }
+        }
     }
     let TableFactor::Derived { subquery: rows, .. } = &mut inner.from[0].relation else { unreachable!("a derived table") };
     std::mem::swap(&mut rows.body, &mut q.body);
-    (q.body, q.order_by, q.limit_clause) = (w.body, w.order_by, None);
+    (q.body, q.order_by, q.limit_clause, q.fetch) = (w.body, w.order_by, None, None);
     Ok(())
 }
 
@@ -3477,8 +3671,20 @@ fn args(f: &Function) -> Vec<&Expr> {
 /// SQL Server's and Snowflake's `string_agg(x, sep) WITHIN GROUP (ORDER BY y)` (`listagg` too, which is `string_agg` here):
 /// the ORDER BY is the aggregate's own, as `string_agg(x, sep ORDER BY y)` takes it. And Postgres's `mode() WITHIN GROUP
 /// (ORDER BY x)`, DuckDB's `mode(x)`. Other aggregates keep their WITHIN GROUP.
+///
+/// `quantile_cont(x, 0.5 ORDER BY y DESC)` gives a quantile of x's values, as DuckDB does, which reads only the direction of one
+/// key: the planner took y's for them.
 fn within_group(f: &mut Function) -> Result<()> {
     let n = function_name(f);
+    if let (true, FunctionArguments::List(FunctionArgumentList { args, clauses, .. })) = (QUANTILES.contains(&n.as_str()), &mut f.args) {
+        let ordered = clauses.iter().position(|c| matches!(c, FunctionArgumentClause::OrderBy(_)));
+        if let (Some(at), [FunctionArg::Unnamed(FunctionArgExpr::Expr(x)), _, ..]) = (ordered, &args[..]) {
+            match &mut clauses[at] {
+                FunctionArgumentClause::OrderBy(by) if by.len() == 1 => by[0].expr = x.clone(),
+                _ => drop(clauses.remove(at)),
+            }
+        }
+    }
     if n == "mode" && f.within_group.len() == 1 && args(f).is_empty() {
         // (the first of the values that tie, by the order it says: with DESC the greatest, which `spark_mode` reads so; or the least)
         if f.within_group[0].options.asc == Some(false) {
@@ -3713,9 +3919,73 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
     }))
 }
 
-/// `x op ANY(list)` and `x op ALL(list)` over a list as `pondra_any(x, list, op)` and `pondra_all(x, list, op)` (`any_of`), and `x
-/// LIKE ANY (…)`, whose patterns are a list too: an array, or written one after another as Snowflake's. None over a
-/// subquery's rows, which DataFusion plans, and for an operator it refuses by name.
+/// The items of a list written out in a statement, as an IN's: `ARRAY['a', 'b']`, `[1, 2]`, and what drivers send for an array,
+/// `'{1,2}'::int4[]`. None for one with a NULL in it, with nothing or with very many, and one of a type that reads its items by
+/// more than what they say (`'{…}'::uuid[]`).
+fn listed(list: &Expr) -> Option<Vec<Expr>> {
+    let whole = |e: &Expr| {
+        let e = match e { Expr::UnaryOp { op: UnaryOperator::Minus, expr } => expr, e => e };
+        matches!(e, Expr::Value(v) if matches!(&v.value, Value::Number(n, _) if n.bytes().all(|b| b.is_ascii_digit())))
+    };
+    let text = |e: &Expr| matches!(e, Expr::Value(v) if matches!(v.value, Value::SingleQuotedString(_)));
+    let said = |s: &str| crate::casts::list_literal(s).ok()?.into_iter().collect::<Option<Vec<_>>>();
+    let quoted = |s: String| Expr::value(Value::SingleQuotedString(s));
+    let items = match list {
+        Expr::Nested(inner) => listed(inner)?,
+        Expr::Array(a) if a.elem.iter().all(whole) || a.elem.iter().all(text) => a.elem.clone(),
+        Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(s), .. }) => said(s)?.into_iter().map(quoted).collect(),
+        Expr::Cast { expr, data_type: DataType::Array(ArrayElemTypeDef::SquareBracket(of, None)), format: None, .. } => {
+            let texts = literal_texts(expr).or_else(|| said(string_of(expr)?))?;
+            let most = match **of {
+                DataType::Int2(None) | DataType::SmallInt(None) => i16::MAX as i64,
+                DataType::Int4(None) | DataType::Int(None) | DataType::Integer(None) => i32::MAX as i64,
+                DataType::Int8(None) | DataType::BigInt(None) => i64::MAX,
+                DataType::Text | DataType::Varchar(None) => 0, // (texts)
+                _ => return None,
+            };
+            let item = |s: String| match (most, s.parse::<i64>()) {
+                (0, _) => Some(Expr::Cast { kind: CastKind::DoubleColon, expr: Box::new(quoted(s)), data_type: DataType::Text, array: false, format: None }),
+                (most, Ok(n)) if (-most..=most).contains(&n) => Some(match n < 0 {
+                    true => Expr::UnaryOp { op: UnaryOperator::Minus, expr: Box::new(number(-n)) },
+                    false => number(n),
+                }),
+                _ => None,
+            };
+            texts.into_iter().map(item).collect::<Option<_>>()?
+        }
+        _ => return None,
+    };
+    (1..=200).contains(&items.len()).then_some(items)
+}
+
+/// `x = ANY(list)` and `x <> ALL(list)` over a list written out (`listed`) as the IN and the NOT IN they are, which is planned
+/// and looked up by its key as one. None for any other expression.
+fn as_an_in(e: &Expr) -> Option<Expr> {
+    let (left, list, negated) = match e {
+        Expr::AnyOp { left, compare_op: BinaryOperator::Eq, right, .. } => (left, right, false),
+        Expr::AllOp { left, compare_op: BinaryOperator::NotEq, right } => (left, right, true),
+        _ => return None,
+    };
+    Some(Expr::InList { expr: left.clone(), list: listed(list)?, negated })
+}
+
+/// Every such list in `s` as its IN (`as_an_in`): whether there was one. Ahead of what reads an IN's strings as the column they are
+/// compared with does (`pg_trace::rewrite`): `id = ANY('{A0EE…}')` finds `a0ee…`.
+pub(crate) fn lists_as_ins(s: &mut Statement) -> bool {
+    let mut any = false;
+    let _ = crate::walk::visit_expressions_mut(s, |e| {
+        if let Some(it) = as_an_in(e) {
+            *e = it;
+            any = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    any
+}
+
+/// `x op ANY(list)` and `x op ALL(list)` over a list as `pondra_any(x, list, op)` and `pondra_all(x, list, op)` (`any_of`), or as an
+/// IN (`as_an_in`), and `x LIKE ANY (…)`, whose patterns are a list too: an array, or written one after another as Snowflake's. None
+/// over a subquery's rows, which DataFusion plans, and for an operator it refuses by name.
 fn over_a_list(e: &Expr) -> Option<Expr> {
     use datafusion::sql::sqlparser::ast::Array;
     let rows = |list: &Expr| {
@@ -3726,9 +3996,13 @@ fn over_a_list(e: &Expr) -> Option<Expr> {
         matches!(list, Expr::Subquery(_))
     };
     let call = |name: &str, x: &Expr, list: Expr, op: &str| templated(&format!("{name}($_1, $_2, '{op}')"), &[x.clone(), list]);
+    if let Some(it) = as_an_in(e) {
+        return Some(it);
+    }
     match e {
         Expr::AnyOp { left, compare_op, right, .. } | Expr::AllOp { left, compare_op, right } if !rows(right) => {
             use BinaryOperator as B;
+            let any = matches!(e, Expr::AnyOp { .. });
             let op = match compare_op {
                 B::Eq => "=",
                 B::NotEq => "<>",
@@ -3738,7 +4012,7 @@ fn over_a_list(e: &Expr) -> Option<Expr> {
                 B::GtEq => ">=",
                 _ => return None,
             };
-            Some(call(if matches!(e, Expr::AnyOp { .. }) { "pondra_any" } else { "pondra_all" }, left, (**right).clone(), op))
+            Some(call(if any { "pondra_any" } else { "pondra_all" }, left, (**right).clone(), op))
         }
         Expr::Like { any, negated, expr, pattern, escape_char: None } | Expr::ILike { any, negated, expr, pattern, escape_char: None } if !rows(pattern) => {
             // (the parser knows LIKE ANY; `ALL (…)` and `SOME (…)` it reads as calls)
@@ -3772,8 +4046,17 @@ pub(crate) fn calls_written(e: &mut Expr) {
     });
 }
 
-/// One expression's own forms.
+/// One expression's own forms (a call's FILTER goes with what it is written as: `dropped_clauses`).
 fn expression(e: &mut Expr) -> Result<()> {
+    let filtered = match e {
+        Expr::Function(f) => f.filter.clone().map(|only| (crate::text::object(&f.name), only)),
+        _ => None,
+    };
+    respelt(e)?;
+    filtered.map_or(Ok(()), |(name, only)| crate::dropped_clauses::kept(&name, &only, e))
+}
+
+fn respelt(e: &mut Expr) -> Result<()> {
     // (`x = ANY(list)`, `x <> ALL(list)`, `x LIKE ANY (…)`: `any_of`)
     if let Some(call) = over_a_list(e) {
         *e = call;
@@ -4209,7 +4492,7 @@ pub(crate) fn json_steps(path: &str, duck: bool) -> Result<Vec<PathStep>> {
     let Some(mut p) = path.strip_prefix('$') else { return Ok(vec![PathStep::Key(path.to_string())]) };
     // (groups: 1 a name after a dot, 2 a number after a dot, 3 a double-quoted key after a dot, 4 an index, 5 `#-n`,
     // 6 and 7 a quoted key in brackets)
-    static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:\.([A-Za-z_][A-Za-z0-9_]*)|\.(\d+)|\."((?:[^"\\]|\\.)*)"|\[(-?\d+)\]|\[#(-\d+)\]|\['((?:[^'\\]|\\.)*)'\]|\["((?:[^"\\]|\\.)*)"\])"#).expect("a regex"));
+    static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:\.([^\W\d]\w*)|\.(\d+)|\."((?:[^"\\]|\\.)*)"|\[(-?\d+)\]|\[#(-\d+)\]|\['((?:[^'\\]|\\.)*)'\]|\["((?:[^"\\]|\\.)*)"\])"#).expect("a regex"));
     let mut steps = Vec::new();
     while !p.is_empty() {
         let m = PART.captures(p).ok_or_else(|| crate::codes::coded("22023", format!("a JSON path the json functions take: $.a.b[0] (not {path})")))?;
@@ -4452,16 +4735,10 @@ fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
     let mut items = Vec::new();
     for (v, label) in &values {
         for a in aggregate_functions {
-            let Expr::Function(f) = &a.expr else { bail!(crate::codes::coded("42601", "PIVOT's aggregates are calls: sum(x), count(*)")) };
-            let mut f = f.clone();
-            let only = format!("{} = {v}", Printed(col));
-            f.filter = Some(Box::new(expr(&match &f.filter {
-                Some(w) => format!("({}) AND {only}", Printed(w)),
-                None => only,
-            })?));
+            let total = total_where(&a.expr, &format!("{} = {v}", Printed(col)))?;
             let agg = match default_on_null {
-                Some(d) => format!("COALESCE({}, {})", crate::text::print(&f), Printed(d)),
-                None => crate::text::print(&f),
+                Some(d) => format!("COALESCE({}, {})", Printed(&total), Printed(d)),
+                None => crate::text::print(&total),
             };
             let named = match (&a.alias, aggregate_functions.len()) {
                 (Some(n), _) => format!("{label}_{}", n.value),
@@ -4474,6 +4751,42 @@ fn pivot(t: &TableFactor, found: Option<Vec<Column>>) -> Result<TableFactor> {
     ensure!(!items.is_empty(), crate::codes::coded("22023", "PIVOT: no values to pivot on"));
     let q = query(&format!("SELECT * EXCLUDE ({}), {} FROM {} GROUP BY ALL", used.join(", "), items.join(", "), crate::text::print(&**table)))?;
     Ok(TableFactor::Derived { lateral: false, subquery: Box::new(q), alias: alias.clone(), sample: None })
+}
+
+/// `total`, a PIVOT's, of the rows where `only` holds: the condition is each aggregate's own, wherever it stands in the total
+/// (`coalesce(sum(x), 0)`, `round(avg(x), 1)`), beside a FILTER it has. A call the engine has no function for, a user's, is the
+/// aggregate where there is no other.
+fn total_where(total: &Expr, only: &str) -> Result<Expr> {
+    let named = |f: &Function| crate::text::object(&f.name);
+    let has = |v: &FunctionArguments, is: &dyn Fn(&Function) -> bool| crate::walk::visit_expressions(v, |e| match e {
+        Expr::Function(f) if is(f) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    }).is_break();
+    let aggregate = |f: &Function| crate::engine::own_aggregate(&named(f));
+    let users = |f: &Function| !crate::engine::own_functions().contains(&named(f));
+    for is in [&aggregate as &dyn Fn(&Function) -> bool, &users] {
+        let (mut total, mut found) = (total.clone(), false);
+        let narrowed = crate::walk::visit_expressions_mut(&mut total, |e| match e {
+            Expr::Function(f) if is(f) && !has(&f.args, is) => {
+                found = true;
+                or_break((|| {
+                    f.filter = Some(Box::new(match f.filter.take() {
+                        Some(w) => expr(&format!("({}) AND {only}", Printed(&w)))?,
+                        None => expr(only)?,
+                    }));
+                    Ok(())
+                })())
+            }
+            _ => ControlFlow::Continue(()),
+        });
+        if let ControlFlow::Break(e) = narrowed {
+            return Err(e);
+        }
+        if found {
+            return Ok(total);
+        }
+    }
+    bail!(crate::codes::coded("42803", format!("PIVOT … USING takes a total, sum(x) or round(avg(x), 1): {} adds nothing up", Printed(total))))
 }
 
 /// The standard's UNPIVOT as two lists unnested side by side: `(SELECT * EXCLUDE (a, b),
@@ -4823,22 +5136,82 @@ fn reference(c: &Column, cols: &[Column]) -> String {
     }
 }
 
-/// The names of a select's `x.*` items where `x` is no table of its FROM: DuckDB's STRUCT column's fields (`s.*`).
-fn struct_stars(s: &Select) -> Vec<String> {
+/// The names a select's FROM gives its tables, in lower case.
+fn tables_named(s: &Select) -> Vec<String> {
     let alias = |a: &Option<TableAlias>| a.as_ref().map(|a| a.name.value.to_lowercase());
     let named = |t: &TableFactor| match t {
         TableFactor::Table { name, alias: a, .. } => alias(a).or_else(|| name.0.last().and_then(|p| p.as_ident()).map(|i| i.value.to_lowercase())),
         TableFactor::Derived { alias: a, .. } | TableFactor::TableFunction { alias: a, .. } | TableFactor::Function { alias: a, .. } | TableFactor::UNNEST { alias: a, .. } | TableFactor::NestedJoin { alias: a, .. } => alias(a),
         _ => None,
     };
-    let tables: Vec<String> = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))).filter_map(named).collect();
+    fn relations<'t>(t: &'t TableWithJoins, out: &mut Vec<&'t TableFactor>) {
+        for r in std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)) {
+            match r {
+                TableFactor::NestedJoin { table_with_joins, alias: None } => relations(table_with_joins, out),
+                r => out.push(r),
+            }
+        }
+    }
+    let mut all = vec![];
+    s.from.iter().for_each(|t| relations(t, &mut all));
+    all.into_iter().filter_map(named).collect()
+}
+
+/// The names of a select's `x.*` items where `x` is no table of its FROM: DuckDB's STRUCT column's fields (`s.*`).
+fn struct_stars(s: &Select) -> Vec<String> {
+    let tables = tables_named(s);
     s.projection.iter().filter_map(|i| match i {
         SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) if n.0.len() == 1 => n.0[0].as_ident().map(|i| i.value.clone()),
         _ => None,
     }).filter(|n| !tables.contains(&n.to_lowercase())).collect()
 }
 
-/// Each `s.*` of `struct_stars` as its STRUCT's fields, `s['a'] AS a, s['b'] AS b`; one that names no STRUCT column is
+/// A select's items `(e).*`, Postgres's fields of a STRUCT that any expression gives.
+fn value_stars(s: &Select) -> impl Iterator<Item = &Expr> {
+    s.projection.iter().filter_map(|i| match i {
+        SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::Expr(e), _) => Some(e),
+        _ => None,
+    })
+}
+
+/// Each `(e).*` of `value_stars` as `(e)['a'] AS a, (e)['b'] AS b`, `of` its value's one column; `(t).*` of a table, where no
+/// column has its name, is `t.*`. An `e` that is no STRUCT is refused, 42809 as in Postgres.
+fn value_fields(s: &mut Select, of: Vec<Vec<Column>>, cols: &[Column]) -> Result<()> {
+    if of.is_empty() {
+        return Ok(());
+    }
+    let (tables, mut of) = (tables_named(s), of.into_iter());
+    let mut out = Vec::with_capacity(s.projection.len());
+    for item in std::mem::take(&mut s.projection) {
+        let SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::Expr(e), o) = item else {
+            out.push(item);
+            continue;
+        };
+        let given = of.next().unwrap_or_default();
+        let named = |i: &Ident| tables.contains(&i.value.to_lowercase()) && !cols.iter().any(|c| c.name.eq_ignore_ascii_case(&i.value));
+        match (crate::sort_names::bare_key(&e), given.as_slice()) {
+            (Expr::Identifier(i), _) if named(i) => out.push(SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(ObjectName::from(vec![i.clone()])), o)),
+            (_, [c]) if !c.fields.is_empty() => out.extend(fields_of(e, &c.fields, &o)?),
+            (_, [c]) => bail!(crate::codes::coded("42809", format!("{e}.*: type {} is not composite: .* gives the fields of a STRUCT", c.sql_type))),
+            _ => bail!(crate::codes::coded("0A000", format!("{e}.* isn't read here: name the fields, {e}.a"))),
+        }
+    }
+    s.projection = out;
+    Ok(())
+}
+
+/// The fields of the STRUCT `of`, each under its name, with what the star says of them (`star`).
+fn fields_of(of: Expr, fields: &[String], o: &WildcardAdditionalOptions) -> Result<Vec<SelectItem>> {
+    options_known(o, &fields.iter().map(|f| f.as_str()).collect::<Vec<_>>())?;
+    // (`(t.s)['a']`: without its parentheses `t.s['a']` reads back as a field of `t`)
+    let root = if matches!(of, Expr::CompoundIdentifier(_)) { Expr::Nested(Box::new(of)) } else { of };
+    star(o, fields.iter().map(|f| {
+        let field = AccessExpr::Subscript(Subscript::Index { index: Expr::value(Value::SingleQuotedString(f.clone())) });
+        (f.clone(), Expr::CompoundFieldAccess { root: Box::new(root.clone()), access_chain: vec![field] })
+    }))
+}
+
+/// Each `s.*` of `struct_stars` as its STRUCT's fields, `s['a'] AS a, s['b'] AS b` (`fields_of`); one that names no STRUCT column is
 /// left as written (DataFusion then says there's no table of that name). DuckDB's `unnest(s)` of a STRUCT the same way
 /// (DataFusion named its columns `t.s.a`), the item's own alias left out as DuckDB leaves it: `s` a column of the FROM,
 /// or a literal (`unnest({'a': 1})`); an `unnest` of anything else is left as written.
@@ -4857,25 +5230,21 @@ fn star_fields(s: &mut Select, cols: &[Column]) -> Result<()> {
     };
     let mut out = Vec::with_capacity(s.projection.len());
     for item in std::mem::take(&mut s.projection) {
-        let fields: Option<(Expr, Vec<String>)> = match &item {
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) if n.0.len() == 1 => {
+        let whole = WildcardAdditionalOptions::default();
+        let given: Option<(Expr, Vec<String>, &WildcardAdditionalOptions)> = match &item {
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) if n.0.len() == 1 => {
                 let star = n.0[0].as_ident().map(|i| i.value.clone()).unwrap_or_default();
                 let c = stars.contains(&star).then(|| cols.iter().find(|c| c.name.eq_ignore_ascii_case(&star) && !c.fields.is_empty())).flatten();
-                c.map(|c| expr(&name(&c.name)).map(|e| (e, c.fields.clone()))).transpose()?
+                c.map(|c| expr(&name(&c.name)).map(|e| (e, c.fields.clone(), o))).transpose()?
             }
             i => match unnested(i) {
-                Some(Expr::Dictionary(d)) => Some((Expr::Nested(Box::new(Expr::Dictionary(d.clone()))), d.iter().map(|f| f.key.value.clone()).collect())),
-                Some(e) => column(e).map(|c| (e.clone(), c.fields.clone())),
+                Some(Expr::Dictionary(d)) => Some((Expr::Nested(Box::new(Expr::Dictionary(d.clone()))), d.iter().map(|f| f.key.value.clone()).collect(), &whole)),
+                Some(e) => column(e).map(|c| (e.clone(), c.fields.clone(), &whole)),
                 None => None,
             },
         };
-        match fields {
-            Some((of, fields)) => {
-                for f in fields {
-                    let field = AccessExpr::Subscript(Subscript::Index { index: Expr::value(Value::SingleQuotedString(f.clone())) });
-                    out.push(SelectItem::ExprWithAlias { expr: Expr::CompoundFieldAccess { root: Box::new(of.clone()), access_chain: vec![field] }, alias: Ident::with_quote('"', f) });
-                }
-            }
+        match given {
+            Some((of, fields, o)) => out.extend(fields_of(of, &fields, o)?),
             None => out.push(item),
         }
     }
@@ -4988,6 +5357,14 @@ fn order_positions(q: &mut Query) -> Result<()> {
     Ok(())
 }
 
+/// The ORDER BY of a DISTINCT ON whose list had a star written out, as `meant` writes it where there is none.
+fn distinct_order(q: &mut Query) -> Result<()> {
+    if let (SetExpr::Select(s), Some(OrderBy { kind: OrderByKind::Expressions(keys), .. })) = (&mut *q.body, &mut q.order_by) {
+        crate::meant::distinct_order(s, keys);
+    }
+    Ok(())
+}
+
 /// Every `COLUMNS(…)` in `e` replaced by `col`.
 fn substituted(e: &Expr, col: &str) -> Result<Expr> {
     let mut e = e.clone();
@@ -5060,41 +5437,43 @@ fn expand_columns(s: &mut Select, cols: &[Column]) -> Result<()> {
 
 /// Refuses a name that a `*`'s EXCLUDE, EXCEPT, REPLACE or RENAME writes and that no column it reaches has (42703), in the words
 /// DataFusion's refusal of it has: a join's `*` answers every column when it is written so, where DuckDB refuses it.
-fn unknown_options(s: &Select, cols: &[Column]) -> Result<()> {
+fn unknown_options(s: &Select, cols: &[Column], apart: &[Column]) -> Result<()> {
     if cols.is_empty() {
         return Ok(()); // (nothing tells what the FROM's are)
     }
-    let of_name = |n: &ObjectName| n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone());
     for item in &s.projection {
         let (o, table) = match item {
             SelectItem::Wildcard(o) => (o, None),
             SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) => (o, n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone())),
             _ => continue,
         };
-        let reach: Vec<&Column> = cols.iter().filter(|c| table.as_ref().is_none_or(|t| c.table.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(t)))).collect();
-        let mut written: Vec<String> = Vec::new();
-        match &o.opt_exclude {
-            Some(ExcludeSelectItem::Single(n)) => written.extend(of_name(n)),
-            Some(ExcludeSelectItem::Multiple(ns)) => written.extend(ns.iter().filter_map(of_name)),
-            None => {}
-        }
-        if let Some(e) = &o.opt_except {
-            written.extend(std::iter::once(&e.first_element).chain(&e.additional_elements).map(|i| i.value.clone()));
-        }
-        written.extend(o.opt_replace.iter().flat_map(|r| r.items.iter().map(|i| i.column_name.value.clone())));
-        match &o.opt_rename {
-            Some(RenameSelectItem::Single(r)) => written.push(r.ident.value.clone()),
-            Some(RenameSelectItem::Multiple(rs)) => written.extend(rs.iter().map(|r| r.ident.value.clone())),
-            None => {}
-        }
-        for n in &written {
-            if !reach.iter().any(|c| c.name.eq_ignore_ascii_case(n)) {
-                let valid: Vec<&str> = reach.iter().map(|c| c.name.as_str()).collect();
-                bail!(crate::codes::coded("42703", format!("No field named {n}. Valid fields are {}.", valid.join(", "))));
-            }
-        }
+        options_known(o, &reached(table.as_deref(), cols, apart).map(|c| c.name.as_str()).collect::<Vec<_>>())?;
     }
     Ok(())
+}
+
+/// A star's EXCLUDE, EXCEPT, REPLACE and RENAME each name one of `held`, or are refused as DataFusion refuses an EXCLUDE's.
+fn options_known(o: &WildcardAdditionalOptions, held: &[&str]) -> Result<()> {
+    let of_name = |n: &ObjectName| n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone());
+    let mut written: Vec<String> = Vec::new();
+    match &o.opt_exclude {
+        Some(ExcludeSelectItem::Single(n)) => written.extend(of_name(n)),
+        Some(ExcludeSelectItem::Multiple(ns)) => written.extend(ns.iter().filter_map(of_name)),
+        None => {}
+    }
+    if let Some(e) = &o.opt_except {
+        written.extend(std::iter::once(&e.first_element).chain(&e.additional_elements).map(|i| i.value.clone()));
+    }
+    written.extend(o.opt_replace.iter().flat_map(|r| r.items.iter().map(|i| i.column_name.value.clone())));
+    match &o.opt_rename {
+        Some(RenameSelectItem::Single(r)) => written.push(r.ident.value.clone()),
+        Some(RenameSelectItem::Multiple(rs)) => written.extend(rs.iter().map(|r| r.ident.value.clone())),
+        None => {}
+    }
+    match written.iter().find(|n| !held.iter().any(|h| h.eq_ignore_ascii_case(n))) {
+        Some(n) => bail!(crate::codes::coded("42703", format!("No field named {n}. Valid fields are {}.", held.join(", ")))),
+        None => Ok(()),
+    }
 }
 
 /// Whether a `*` has a REPLACE, which DataFusion passes by where it names no column (an EXCLUDE's name it refuses itself).
@@ -5102,29 +5481,55 @@ fn replaces(s: &Select) -> bool {
     s.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o) if o.opt_replace.is_some()))
 }
 
+/// Whether a `*` has a RENAME or a pattern, which DataFusion passes by.
 fn renames(s: &Select) -> bool {
-    s.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o) if o.opt_rename.is_some()))
+    s.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o) if written_out(o)))
 }
 
-/// `* RENAME (a AS b)`: the columns `*` gives, in their order, the renamed ones under their new
-/// names (and EXCLUDE, EXCEPT, REPLACE with it, as they are).
-fn rename(s: &mut Select, cols: &[Column]) -> Result<()> {
-    unknown_options(s, cols)?;
-    if !renames(s) {
+fn written_out(o: &WildcardAdditionalOptions) -> bool { o.opt_rename.is_some() || o.opt_ilike.is_some() }
+
+/// The columns a `*` (`of` none) or a `t.*` reaches: the FROM's, or `t`'s own of them, which a join by names doesn't show all
+/// of (`both_sides`).
+fn reached<'c>(of: Option<&'c str>, cols: &'c [Column], apart: &'c [Column]) -> impl Iterator<Item = &'c Column> {
+    let cols = if of.is_some() && !apart.is_empty() { apart } else { cols };
+    cols.iter().filter(move |c| of.is_none_or(|t| c.table.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(t))))
+}
+
+/// The FROM of `s` with each join by names (USING, NATURAL) as one that keeps both sides' columns, where a `t.*` of `s` says
+/// more than itself, or is written out (`rename`): `*` shows a shared column once, as the left side's, so `r.* RENAME (v AS w)` over `l JOIN r USING (k)`
+/// left `r.k` out, and `r.* RENAME (k AS id)` was refused. None where its `*` shows every column.
+fn both_sides(s: &Select) -> Option<String> {
+    let more = |o: &WildcardAdditionalOptions| written_out(o) || o.opt_exclude.is_some() || o.opt_except.is_some() || o.opt_replace.is_some();
+    let all = crate::meant::behind_a_star(s);
+    if !s.projection.iter().any(|i| matches!(i, SelectItem::QualifiedWildcard(_, o) if all || more(o))) || !s.from.iter().any(crate::using::shares) {
+        return None;
+    }
+    let mut from = s.from.clone();
+    from.iter_mut().for_each(|t| crate::using::by_an_on(t, &mut std::iter::repeat_with(|| Some(Expr::value(Value::Boolean(true))))));
+    Some(from.iter().map(crate::text::print).collect::<Vec<_>>().join(", "))
+}
+
+/// `* RENAME (a AS b)`, `t.* ILIKE 'a%'`: the columns the star gives, in their order, the renamed ones under their new
+/// names (and EXCLUDE, EXCEPT, REPLACE with it, as they are). And every star of a list whose DISTINCT ON has a key by a place
+/// behind one, which is then its item (`meant::distinct_by_places`).
+fn rename(s: &mut Select, cols: &[Column], apart: &[Column]) -> Result<()> {
+    unknown_options(s, cols, apart)?;
+    let all = crate::meant::behind_a_star(s);
+    if !all && !renames(s) {
         return Ok(());
     }
     let mut out = Vec::new();
     for item in std::mem::take(&mut s.projection) {
         let (o, of) = match &item {
-            SelectItem::Wildcard(o) if o.opt_rename.is_some() => (o, None),
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) if o.opt_rename.is_some() => (o, n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone())),
+            SelectItem::Wildcard(o) if all || written_out(o) => (o, None),
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), o) if all || written_out(o) => (o, n.0.last().and_then(|p| p.as_ident()).map(|i| i.value.clone())),
             _ => {
                 out.push(item);
                 continue;
             }
         };
         let mut given = Vec::new();
-        for c in cols.iter().filter(|c| of.as_ref().is_none_or(|t| c.table.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(t)))) {
+        for c in reached(of.as_deref(), cols, apart) {
             let value = match &of {
                 Some(t) => format!("{}.{}", name(t), name(&c.name)),
                 None => reference(c, cols),
@@ -5134,15 +5539,19 @@ fn rename(s: &mut Select, cols: &[Column]) -> Result<()> {
         out.extend(star(o, given)?);
     }
     s.projection = out;
+    if all {
+        crate::meant::distinct_by_places(s)?;
+    }
     Ok(())
 }
 
-/// The items `*` stands for, with what is written after it (EXCLUDE, EXCEPT, REPLACE, RENAME): `cols`, each its name and
-/// what it is, in their order, under their names.
-fn star(o: &WildcardAdditionalOptions, cols: impl IntoIterator<Item = (String, Expr)>) -> Result<Vec<SelectItem>> {
-    if o.opt_ilike.is_some() || o.opt_alias.is_some() {
+/// The items `*` stands for, with what is written after it (a pattern, EXCLUDE, EXCEPT, REPLACE, RENAME): `cols`, each its name
+/// and what it is, in their order, under their names.
+pub(crate) fn star(o: &WildcardAdditionalOptions, cols: impl IntoIterator<Item = (String, Expr)>) -> Result<Vec<SelectItem>> {
+    if o.opt_alias.is_some() {
         bail!(crate::codes::coded("0A000", format!("*{o} isn't supported here; name the columns")));
     }
+    let like = o.opt_ilike.as_ref().map(|i| star_pattern(&i.pattern)).transpose()?;
     let to: HashMap<String, Ident> = match &o.opt_rename {
         Some(RenameSelectItem::Single(r)) => [(r.ident.value.to_lowercase(), r.alias.clone())].into(),
         Some(RenameSelectItem::Multiple(rs)) => rs.iter().map(|r| (r.ident.value.to_lowercase(), r.alias.clone())).collect(),
@@ -5164,11 +5573,13 @@ fn star(o: &WildcardAdditionalOptions, cols: impl IntoIterator<Item = (String, E
         gone.extend(std::iter::once(&e.first_element).chain(&e.additional_elements).map(|i| i.value.to_lowercase()));
     }
     let replaced: HashMap<String, &Expr> = o.opt_replace.iter().flat_map(|r| r.items.iter().map(|i| (i.column_name.value.to_lowercase(), &i.expr))).collect();
-    let kept = cols.into_iter().filter(|(name, _)| !gone.contains(&name.to_lowercase()));
-    Ok(kept.map(|(name, is)| {
+    let kept = cols.into_iter().filter(|(name, _)| !gone.contains(&name.to_lowercase()) && like.as_ref().is_none_or(|(re, held)| re.is_match(name) == *held));
+    let out: Vec<SelectItem> = kept.map(|(name, is)| {
         let key = name.to_lowercase();
         SelectItem::ExprWithAlias { expr: replaced.get(&key).map_or(is, |e| (*e).clone()), alias: to.get(&key).cloned().unwrap_or_else(|| Ident::with_quote('"', name)) }
-    }).collect())
+    }).collect();
+    ensure!(like.is_none() || !out.is_empty(), crate::codes::coded("42703", "a star's pattern matches no column"));
+    Ok(out)
 }
 
 /// The select's aliases its WHERE names (DuckDB lets a WHERE use them): alias → expression, leaving out an alias that is the
@@ -5417,7 +5828,7 @@ pub async fn describe<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Re
 /// planned it over `information_schema.columns`, whose words are Postgres's catalog's: `character varying`, `ARRAY`.)
 /// `SHOW FULL COLUMNS` and another form are left to DataFusion.
 pub async fn show_columns<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
-    static SHOW: crate::text::Look = crate::text::Look::new(&["show"], || Regex::new(r#"(?is)^\s*show\s+columns\s+(?:from|in)\s+((?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")(?:\s*\.\s*(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")){0,2})\s*;?\s*$"#).expect("a regex"));
+    static SHOW: crate::text::Look = crate::text::Look::new(&["show"], || Regex::new(r#"(?is)^\s*show\s+columns\s+(?:from|in)\s+((?:[^\W\d][\w$-]*|"(?:[^"]|"")+")(?:\s*\.\s*(?:[^\W\d][\w$-]*|"(?:[^"]|"")+")){0,2})\s*;?\s*$"#).expect("a regex"));
     let Some(m) = SHOW.captures(crate::text::first_word(sql)) else { return Ok(None) };
     let from = m[1].to_string();
     let cols = described_columns(host, &from).await?;
@@ -5471,7 +5882,7 @@ async fn described_columns<H: crate::front::Host + ?Sized>(host: &H, from: &str)
 fn described(sql: &str) -> Option<String> {
     static DESCRIBE: crate::text::Look = crate::text::Look::new(&["desc"], || Regex::new(r"(?is)^\s*desc(?:ribe)?\s+(.+?)\s*;?\s*$").expect("a regex"));
     static QUERY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(?:select|from|with|values)\b").expect("a regex"));
-    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")(?:\s*\.\s*(?:[A-Za-z_][\w$-]*|"(?:[^"]|"")+")){0,3}$"#).expect("a regex"));
+    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:[^\W\d][\w$-]*|"(?:[^"]|"")+")(?:\s*\.\s*(?:[^\W\d][\w$-]*|"(?:[^"]|"")+")){0,3}$"#).expect("a regex"));
     static FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^'(?:[^']|'')+'$").expect("a regex"));
     let m = DESCRIBE.captures(crate::text::first_word(sql))?;
     let what = m[1].trim();
@@ -5487,13 +5898,45 @@ fn described(sql: &str) -> Option<String> {
 /// name, as `INSERT INTO t (y, id) SELECT …` names them. None for any other text.
 pub async fn by_name<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
     static BY_NAME: crate::text::Look = crate::text::Look::new(&["insert"], || {
-        Regex::new(r#"(?is)^(\s*insert\s+(?:or\s+\w+\s+)?into\s+(?:"(?:[^"]|"")+"|[\w$-]+)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[\w$-]+))*)\s+by\s+name\s+(.+?)\s*;?\s*$"#).expect("a regex")
+        crate::text::look(r#"(?is)^(\s*insert\s+(?:or\s+\w+\s+)?into\s+(?:"(?:[^"]|"")+"|[\w$-]+)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[\w$-]+))*)\s+by\s+name\s+(.+?)\s*;?\s*$"#)
     });
     let Some(m) = BY_NAME.captures(sql) else { return Ok(None) };
     let (into, rows) = (&m[1], &m[2]);
     let cols = Box::pin(crate::asks::answer(host, Ask::Columns(format!("SELECT * FROM ({rows}) AS __by_name LIMIT 0")))).await?;
     ensure!(!cols.is_empty(), crate::codes::coded("42703", "INSERT … BY NAME: the query has no columns to match by name"));
     Ok(Some(format!("{into} ({}) {rows}", cols.iter().map(|c| name(&c.name)).collect::<Vec<_>>().join(", "))))
+}
+
+// ---------------------------------------------------------------- DESCRIBE, SHOW and SUMMARIZE in a FROM
+
+/// DuckDB's `FROM (DESCRIBE t)`, `(SUMMARIZE t)` and `(SHOW TABLES)`, as a query of their rows: each as the query the statement
+/// itself is answered by. None where `sql` has none.
+pub async fn told_within<H: crate::front::Host + ?Sized>(host: &H, sql: &str) -> Result<Option<String>> {
+    static TOLD: crate::text::Look = crate::text::Look::new(&["describe", "summarize", "show"], || Regex::new(r"(?i)\(\s*(?:describe|summarize|show)\b").expect("a regex"));
+    if !TOLD.is_match(sql) {
+        return Ok(None);
+    }
+    let Some(tokens) = crate::text::tokens(sql) else { return Ok(None) };
+    let solid = tokens.solid();
+    let is = |i: usize, among: &[&str]| matches!(solid.get(i).map(|t| t.token), Some(Token::Word(w)) if w.quote_style.is_none() && among.iter().any(|k| w.value.eq_ignore_ascii_case(k)));
+    let mut edits = vec![];
+    for i in 1..solid.len() {
+        if !matches!(solid[i].token, Token::LParen) || !is(i + 1, &["describe", "summarize", "show"]) || !(is(i - 1, &["from", "join", "as"]) || matches!(solid[i - 1].token, Token::Comma)) {
+            continue;
+        }
+        let Some(end) = crate::text::closing(&sql[solid[i].start..]).map(|n| solid[i].start + n) else { continue };
+        let own = match crate::front::Host::own(host, &sql[solid[i + 1].start..end]).await? {
+            crate::front::Own::Answer(q) => Some(q),
+            crate::front::Own::Go(said) => match (summarize(host, &said).await?, describe(host, &said).await?) {
+                (None, None) => show_columns(host, &said).await?,
+                (summary, columns) => summary.or(columns),
+            },
+        };
+        if let Some(q) = own {
+            edits.push((solid[i].end, end, q));
+        }
+    }
+    Ok(if edits.is_empty() { None } else { crate::text::spliced(sql, edits) })
 }
 
 // ---------------------------------------------------------------- SUMMARIZE
@@ -5812,6 +6255,22 @@ mod tests {
         assert_eq!((code.as_str(), text.as_str()), ("42P01", "invalid reference to FROM-clause entry for table \"t\": write x, the alias it has here"));
     }
 
+    /// A pivot's condition is its aggregate's, also inside another call: `coalesce(sum(x), 0) FILTER (…)` was every value's total.
+    #[test]
+    fn a_pivots_condition_is_its_aggregates() {
+        for (total, said) in [
+            ("sum(x)", "sum(x) FILTER (WHERE g = 1)"),
+            ("coalesce(sum(x), 0)", "coalesce(sum(x) FILTER (WHERE g = 1), 0)"),
+            ("round(sum(x) FILTER (WHERE a OR b) / count(*), 1)", "round(sum(x) FILTER (WHERE (a OR b) AND g = 1) / count(*) FILTER (WHERE g = 1), 1)"),
+            ("round(my_total(x), 1)", "round(my_total(x) FILTER (WHERE g = 1), 1)"),
+            ("string_agg(upper(k), ',')", "string_agg(upper(k), ',') FILTER (WHERE g = 1)"),
+        ] {
+            assert_eq!(crate::text::print(&total_where(&expr(total).unwrap(), "g = 1").unwrap()), said, "{total}");
+        }
+        let e = total_where(&expr("round(x, 1)").unwrap(), "g = 1").unwrap_err().to_string();
+        assert!(e.contains("round(x, 1) adds nothing up"), "{e}");
+    }
+
     /// DuckDB's PIVOT and UNPIVOT statements read as the old text pass wrote them (`reordered`), its clauses in any case,
     /// a FROM item of any kind, with a hook's form inside; and refused where it refused them, said where the parse stopped.
     #[test]
@@ -5949,7 +6408,7 @@ mod tests {
         }
         let shared = |sql: &str| -> Result<String> {
             let mut q = query(sql)?;
-            limit_percent_of(&mut q)?;
+            kept_share(&mut q)?;
             Ok(q.to_string())
         };
         let s = shared("SELECT id, t.name AS n FROM t ORDER BY 2 DESC, t.id LIMIT pondra_limit_percent(25) OFFSET 2").unwrap();
@@ -5958,7 +6417,9 @@ mod tests {
         }
         let s = shared("WITH w AS (SELECT 1 AS id) SELECT id FROM w UNION ALL SELECT 2 LIMIT pondra_limit_percent(50)").unwrap();
         assert!(s.starts_with("WITH w AS (SELECT 1 AS id) SELECT * EXCLUDE") && s.contains("row_number() OVER () AS __pondra_n") && s.contains("FROM (SELECT id FROM w UNION ALL SELECT 2) AS __pondra_q"), "{s}");
-        assert_eq!(crate::codes::of(&shared("SELECT id + 1 FROM t ORDER BY 1 LIMIT pondra_limit_percent(10)").unwrap_err()), "0A000");
+        // (an item with no name is ordered by as a copy of it, but in a DISTINCT, whose rows a copy might change)
+        assert!(shared("SELECT id + 1 FROM t ORDER BY 1 LIMIT pondra_limit_percent(10)").unwrap().contains("FROM (SELECT id + 1, id + 1 AS __pondra_order_0 FROM t)"));
+        assert_eq!(crate::codes::of(&shared("SELECT DISTINCT id + 1 FROM t ORDER BY 1 LIMIT pondra_limit_percent(10)").unwrap_err()), "0A000");
         // (a share from 0% to 100%, a number: the call's share is written into the query)
         for past in ["SELECT id FROM t LIMIT pondra_limit_percent(150)", "SELECT id FROM t LIMIT pondra_limit_percent(-1)", "SELECT id FROM t LIMIT pondra_limit_percent((SELECT 1))"] {
             assert_eq!(crate::codes::of(&shared(past).unwrap_err()), "22003", "{past}");
@@ -5966,6 +6427,31 @@ mod tests {
         assert_eq!(shared("SELECT id FROM t LIMIT 3").unwrap(), "SELECT id FROM t LIMIT 3");
         // (a NULL share is no rows, as it was before the check)
         assert!(shared("SELECT id FROM t LIMIT pondra_limit_percent(NULL)").unwrap().contains("FLOOR(__pondra_c * NULL / 100.0)"));
+    }
+
+    /// Those that tie with the last row kept have its rank, so one number tells them; `TOP` is a `FETCH`.
+    #[test]
+    fn with_ties_keeps_what_ties_with_the_last() {
+        let kept = |sql: &str| -> Result<String> {
+            let mut q = query(sql)?;
+            top(&mut q).and_then(|_| fetch(&mut q)).and_then(|_| kept_share(&mut q))?;
+            Ok(q.to_string())
+        };
+        for (sql, want) in [
+            ("SELECT id FROM t ORDER BY v DESC FETCH FIRST 2 ROWS WITH TIES", "SELECT * EXCLUDE (__pondra_t, __pondra_order_0) FROM (SELECT *, rank() OVER (ORDER BY __pondra_order_0 DESC) AS __pondra_t FROM (SELECT id, v AS __pondra_order_0 FROM t) AS __pondra_q) AS __pondra_r WHERE __pondra_t <= 2 ORDER BY __pondra_t"),
+            ("SELECT TOP 2 WITH TIES id FROM t ORDER BY id", "SELECT * EXCLUDE (__pondra_t) FROM (SELECT *, rank() OVER (ORDER BY id) AS __pondra_t FROM (SELECT id FROM t) AS __pondra_q) AS __pondra_r WHERE __pondra_t <= 2 ORDER BY __pondra_t"),
+            ("SELECT id FROM t ORDER BY id OFFSET 1 ROW FETCH NEXT ROW WITH TIES", "SELECT * EXCLUDE (__pondra_n, __pondra_t) FROM (SELECT *, row_number() OVER (ORDER BY id) AS __pondra_n, rank() OVER (ORDER BY id) AS __pondra_t FROM (SELECT id FROM t) AS __pondra_q) AS __pondra_r WHERE __pondra_n > 1 AND __pondra_t <= 1 + 1 AND 1 > 0 ORDER BY __pondra_n"),
+            ("SELECT TOP 10 PERCENT id FROM t", "SELECT * EXCLUDE (__pondra_n, __pondra_c) FROM (SELECT *, row_number() OVER () AS __pondra_n, count(*) OVER () AS __pondra_c FROM (SELECT id FROM t) AS __pondra_q) AS __pondra_r WHERE __pondra_n <= CEIL(__pondra_c * 10 / 100.0) ORDER BY __pondra_n"),
+        ] {
+            assert_eq!(kept(sql).unwrap(), want, "{sql}");
+        }
+        for (sql, code) in [
+            ("SELECT id FROM t FETCH FIRST 2 ROWS WITH TIES", "42601"), ("SELECT id FROM t ORDER BY id LIMIT 3 FETCH FIRST 2 ROWS WITH TIES", "42601"),
+            ("SELECT TOP 2 WITH TIES id FROM t ORDER BY id LIMIT 3", "42601"),
+            ("SELECT id FROM t ORDER BY id FETCH FIRST NULL ROWS WITH TIES", "2201W"), ("SELECT TOP 101 PERCENT id FROM t", "22003"),
+        ] {
+            assert_eq!(crate::codes::of(&kept(sql).unwrap_err()), code, "{sql}");
+        }
     }
 
     /// What generic reads in a select with another meaning, as the rewrite's visitor takes it: DuckDB's POSITIONAL JOIN
@@ -6063,6 +6549,33 @@ mod tests {
         // (DuckDB's `* EXCLUDE ties` leaves a column out, as generic reads it; a named first argument is refused)
         assert!(crate::parsed::read("SELECT * EXCLUDE ties FROM t").is_ok());
         assert!(crate::parsed::read("SELECT f(a => x) OVER (ORDER BY v ROWS UNBOUNDED PRECEDING EXCLUDE TIES) FROM t").is_err());
+    }
+
+    /// `= ANY` and `<> ALL` over a list written out are the IN and the NOT IN of its items, each of its list's type; over any other
+    /// list, and by any other operator, they are asked of the list.
+    #[test]
+    fn a_list_written_out_is_an_ins() {
+        let read = |sql: &str| {
+            let mut e = crate::parsed::expression(sql).unwrap();
+            super::calls_written(&mut e);
+            crate::text::print(&e)
+        };
+        for (sql, is) in [
+            ("a = ANY('{1,-2}'::int2[])", "a IN (1, -2)"),
+            ("a+1=ANY (CAST('{7}' AS bigint[]))", "a + 1 IN (7)"),
+            ("a <> ALL (ARRAY['x', 'it''s'])", "a NOT IN ('x', 'it''s')"),
+            ("NOT a = SOME (([1, 2])) IS NULL", "NOT a IN (1, 2) IS NULL"),
+            ("a = ANY('{1,\"b, c\"}')", "a IN ('1', 'b, c')"),
+            ("a = ANY('{1,b}'::text[])", "a IN ('1'::TEXT, 'b'::TEXT)"),
+            ("a = ANY(CAST(make_array('1', '-2') AS INT4[]))", "a IN (1, -2)"),
+            ("a = ANY(ARRAY['1', 'b']::varchar[])", "a IN ('1'::TEXT, 'b'::TEXT)"),
+        ] {
+            assert_eq!(read(sql), is, "{sql}");
+        }
+        for sql in ["a = ANY('{}'::int[])", "a = ANY('{1,NULL}'::int[])", "a = ANY(CAST(make_array('1', NULL) AS INT[]))", "a = ANY('{70000}'::int2[])", "a = ANY('{x}'::uuid[])", "a = ANY(ARRAY[1, 1.5])", "a = ANY(ARRAY[[1, 2]])", "a = ANY(b)", "a = ANY(ARRAY[1] || b)", "a > ANY('{1}')", "a <> ANY('{1}')", "a = ALL('{1}')"] {
+            assert!(read(sql).starts_with(if sql.contains("ALL") { "pondra_all(" } else { "pondra_any(" }), "{sql}: {}", read(sql));
+        }
+        assert!(read(&format!("a = ANY('{{{}}}')", vec!["1"; 201].join(","))).starts_with("pondra_any("));
     }
 
     /// DuckDB 1.2's prefix alias, in a SELECT list and a FROM: the AS form; a Snowflake path, a cast, a named argument,
@@ -6307,11 +6820,11 @@ mod tests {
         assert_eq!(call("CAST(x AS NUMBER)").unwrap(), "CAST(x AS DECIMAL(38,0))");
         assert_eq!(call("CAST(x AS FLOAT64)").unwrap(), "CAST(x AS DOUBLE)");
         let mut q = query("SELECT TOP 3 id FROM t ORDER BY id DESC").unwrap();
-        top(&mut q).unwrap();
+        top(&mut q).and_then(|_| fetch(&mut q)).unwrap();
         assert_eq!(q.to_string(), "SELECT id FROM t ORDER BY id DESC LIMIT 3");
         let mut q = query("SELECT TOP (2) PERCENT id FROM t").unwrap();
-        let e = top(&mut q).unwrap_err();
-        assert!(e.to_string().contains("PERCENT: not taken; LIMIT n") && crate::codes::of(&e) == "0A000", "{e:#}"); // (11-01 audit L1: coded, not XX000)
+        top(&mut q).unwrap();
+        assert_eq!(q.to_string(), "SELECT id FROM t FETCH FIRST 2 PERCENT ROWS ONLY");
         let mut q = query("SELECT TOP 2 id FROM t LIMIT 3").unwrap();
         assert_eq!(crate::codes::of(&top(&mut q).unwrap_err()), "42601");
         assert!(wanted("SELECT TOP 3 id FROM t") && wanted("SELECT CAST(x AS INT64)") && wanted("SELECT CAST(x AS FLOAT(53))") && wanted("SELECT x::float ( 53 )") && !wanted("SELECT x::float") && wanted("SELECT GROUP_CONCAT(s) FROM t") && !wanted("SELECT topping FROM t"));
@@ -6574,6 +7087,8 @@ mod tests {
             named_apart(&mut stmt).map(|any| any.then(|| stmt.to_string())).map_err(|e| crate::codes::of(&e).to_string())
         };
         assert_eq!(apart("SELECT * FROM (SELECT 1 a, 2 a) s").unwrap().unwrap(), "SELECT * FROM (SELECT 1 AS a, 2 AS \"a_1\") s");
+        assert_eq!(apart("SELECT 1 AS a, 2 AS b UNION ALL SELECT 5, a FROM t").unwrap().unwrap(), "SELECT 1 AS a, 2 AS b UNION ALL SELECT 5 AS \"5\", a FROM t");
+        assert_eq!(apart("SELECT 1 AS \"1\", 2 AS y UNION (SELECT 1, 1 AS \"1\")").unwrap().unwrap(), "SELECT 1 AS \"1\", 2 AS y UNION (SELECT 1 AS \"1_1\", 1 AS \"1\")");
         assert_eq!((apart("SELECT 1 a, 2 b").unwrap(), apart("SELECT 1 a, 2 a ORDER BY a").unwrap_err().as_str()), (None, "42702"));
     }
 
@@ -6714,6 +7229,10 @@ mod tests {
         assert_eq!(call("STRING_AGG(status, ', ') WITHIN GROUP (ORDER BY id)").unwrap(), "string_agg(status, ', ' ORDER BY id)");
         assert_eq!(call("LISTAGG(status, ',') WITHIN GROUP (ORDER BY id DESC)").unwrap(), "string_agg(status, ',' ORDER BY id DESC)");
         assert_eq!(call("percentile_cont(0.5) WITHIN GROUP (ORDER BY amount)").unwrap(), "percentile_cont(0.5) WITHIN GROUP (ORDER BY amount)");
+        // (the values are the first argument's, whatever it is ordered by: 12-26 they were the order's)
+        assert_eq!(call("quantile_cont(d, 0.5 ORDER BY z DESC)").unwrap(), "quantile_cont(d, 0.5 ORDER BY d DESC)");
+        assert_eq!(call("quantile_disc(d + 1, [0.1, 0.9] ORDER BY z, y)").unwrap(), "quantile_disc(d + 1, [0.1, 0.9])");
+        assert!(wanted("SELECT quantile_cont(abs(d), 0.5\n ORDER BY z) FROM t") && !wanted("SELECT quantile_cont(d, 0.5) FROM t"));
         assert_eq!(call("mode() WITHIN GROUP (ORDER BY status)").unwrap(), "spark_mode(status)");
         assert_eq!(call("mode() WITHIN GROUP (ORDER BY status DESC)").unwrap(), "spark_mode() WITHIN GROUP (ORDER BY status DESC)");
         assert_eq!(call("(a, b) OVERLAPS (c, INTERVAL '1 day')").unwrap(), "pondra_overlaps(a, b, c, INTERVAL '1 day')");
@@ -6962,7 +7481,31 @@ mod tests {
         assert_eq!(read("SELECT id, unnest(s) AS q, unnest(l), unnest(z) FROM u"), r#"SELECT id, s['a'] AS "a", s['b'] AS "b", unnest(l), unnest(z) FROM u"#);
         assert!(wanted("SELECT id, unnest(s) AS q FROM u") && wanted("SELECT unnest({'a': 1})")); // (the front's look reads an unnest)
         let s = read("SELECT unnest(u.s), unnest({'x': 1}) FROM u");
-        assert!(s.contains(r#"u.s['a'] AS "a", u.s['b'] AS "b", "#) && s.contains(r#"['x'] AS "x""#) && !s.contains("unnest"), "{s}");
+        assert!(s.contains(r#"(u.s)['a'] AS "a", (u.s)['b'] AS "b", "#) && s.contains(r#"['x'] AS "x""#) && !s.contains("unnest"), "{s}");
+    }
+
+    /// What a STRUCT's star leaves out, replaces and renames, and `(e).*`, the fields of what any expression gives.
+    #[test]
+    fn a_structs_star_is_its_fields() {
+        let col = |n: &str, fields: &[&str]| Column { table: Some("u".into()), name: n.into(), numeric: false, sql_type: "INTEGER".into(), nullable: true, fields: fields.iter().map(|f| f.to_string()).collect() };
+        let cols = [col("s", &["a", "b"]), col("n", &[])];
+        let read = |sql: &str, of: &[Column]| -> Result<String> {
+            let Statement::Query(mut q) = Parser::parse_sql(&crate::dialect::Generic, sql).expect("parses").remove(0) else { panic!() };
+            let SetExpr::Select(s) = q.body.as_mut() else { panic!() };
+            value_fields(s, of.iter().map(|c| vec![c.clone()]).collect(), &cols)?;
+            star_fields(s, &cols)?;
+            Ok(q.to_string())
+        };
+        assert_eq!(read("SELECT s.* EXCLUDE (a) FROM u", &[]).unwrap(), r#"SELECT "s"['b'] AS "b" FROM u"#);
+        assert_eq!(read("SELECT s.* REPLACE (n AS a) FROM u", &[]).unwrap(), r#"SELECT n AS "a", "s"['b'] AS "b" FROM u"#);
+        assert_eq!(read("SELECT s.* RENAME (a AS z) FROM u", &[]).unwrap(), r#"SELECT "s"['a'] AS z, "s"['b'] AS "b" FROM u"#);
+        assert_eq!(crate::codes::of(&read("SELECT s.* EXCLUDE (nope) FROM u", &[]).unwrap_err()), "42703");
+        assert_eq!(read("SELECT s.* ILIKE 'B%' FROM u", &[]).unwrap(), r#"SELECT "s"['b'] AS "b" FROM u"#);
+        assert_eq!(read("SELECT s.* ILIKE 'pondra_unlike:^b$' FROM u", &[]).unwrap(), r#"SELECT "s"['a'] AS "a" FROM u"#);
+        assert_eq!(crate::codes::of(&read("SELECT s.* ILIKE 'z%' FROM u", &[]).unwrap_err()), "42703");
+        assert_eq!(read("SELECT n, (l[1]).* EXCLUDE (b), (u).* FROM u", &[col("s", &["a", "b"]), col("s", &["s", "n"])]).unwrap(), r#"SELECT n, (l[1])['a'] AS "a", u.* FROM u"#);
+        assert_eq!(crate::codes::of(&read("SELECT (n).* FROM u", &[col("s", &[])]).unwrap_err()), "42809");
+        assert!(wanted("SELECT (s).* FROM u") && wanted("SELECT (s).\"a\" FROM u"));
     }
 
     /// `lambdas` as a caller with no parse handed down calls it: from its text.

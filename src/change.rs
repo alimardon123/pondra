@@ -97,10 +97,12 @@ impl Merge {
         }).collect()
     }
 
-    /// The columns an INSERT … ON CONFLICT into the table `meta` is on, when it is one (`Upsert::on`): its conflict target, whose
-    /// values the rows it writes lock on an append table (`txn::conflict_keys`).
-    pub fn on_columns<'a>(&'a self, meta: &'a TableMeta) -> Option<&'a [String]> {
-        self.upsert.as_ref().and_then(|u| u.on(&self.target, meta).ok()).filter(|on| !on.is_empty())
+    /// The sets of columns but the key that a conflict of an INSERT … ON CONFLICT into the table `meta` is on, when it is one
+    /// (`Upsert::conflicts`): the rows it writes lock their values (`txn::value_keys`).
+    pub fn conflict_sets(&self, meta: &TableMeta) -> Vec<Vec<String>> {
+        let mut sets = self.upsert.as_ref().and_then(|u| u.conflicts(meta, &self.target).ok()).unwrap_or_default();
+        sets.retain(|on| *on != meta.key);
+        sets
     }
 
     /// Does it set one of `columns`: a WHEN MATCHED … UPDATE SET's, or an upsert's DO UPDATE SET's (`txn::sets_key`)?
@@ -203,7 +205,7 @@ pub fn merge_of(m: &ast::Merge) -> Option<Merge> {
     let ast::TableFactor::Table { name, alias, .. } = &m.table else { return None };
     let target = crate::text::object(name);
     let alias = alias.as_ref().map(|a| crate::text::ident(&a.name)).unwrap_or_else(|| target.rsplit('.').next().unwrap_or(&target).to_string()); // (unquoted: lower case, as SQL reads it)
-    let column = |o: &ast::ObjectName| o.0.last().and_then(|p| p.as_ident()).map(|i| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() });
+    let column = |o: &ast::ObjectName| o.0.last().and_then(|p| p.as_ident()).map(crate::text::ident);
     // (the name a NOT MATCHED clause's bare names are qualified with, `sourced`: the source's alias, or its table's name)
     let source = match &m.source {
         ast::TableFactor::Table { name, alias, .. } => alias.as_ref().map(|a| a.name.clone()).or_else(|| name.0.last().and_then(|p| p.as_ident()).cloned()),
@@ -302,10 +304,7 @@ fn sourced(e: &mut ast::Expr, source: Option<&ast::Ident>, named: &[ast::Ident])
 }
 
 /// Are two names one, as SQL reads them? An unquoted name is read in lower case: `DB.Src` is `db.src`, and `"src"` too.
-fn same_name(a: &ast::Ident, b: &ast::Ident) -> bool {
-    let read = |i: &ast::Ident| if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() };
-    read(a) == read(b)
-}
+fn same_name(a: &ast::Ident, b: &ast::Ident) -> bool { crate::text::ident(a) == crate::text::ident(b) }
 
 /// `UPDATE t [AS a] SET … FROM s WHERE …` and `DELETE FROM t [AS a] USING s WHERE …` as the MERGE
 /// they are (`semi`: a DELETE's, which a row matching two source rows doesn't refuse); `sql`: the
@@ -671,6 +670,9 @@ tokio::task_local! {
     /// The change's SQL may read files on this machine (`MERGE … USING 'new.csv'` from the shell's
     /// own node: `statement::owner`).
     pub static FILES: bool;
+    /// The change holds its rows' locks as it is written, and is refused where another holds one (`locks::writing`): its node waits for
+    /// that then (`write::by_leader`). Not said for one whose node can't.
+    pub static WAITS: bool;
 }
 
 tokio::task_local! {
@@ -816,7 +818,7 @@ fn run_locked<'a>(lake: &'a Lake, seq: &'a Sequencer, sql: &'a str, parsed: Opti
 
 /// `run_locked`'s body, as its box polls it: the change, worked out once more where a door's rows came into its table meanwhile.
 async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>) -> Result<Value> {
-    let tables = match run_once(lake, seq, sql, parsed, job, scope, by).await {
+    let tables = match run_once(lake, seq, sql, parsed, job, scope, by, false).await {
         Err(e) => [e.downcast::<Overtaken>()?.0],
         done => return done,
     };
@@ -825,7 +827,7 @@ async fn run_locked_body(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option
     // appends to it as this waits for them would wait for this)
     let _gate = crate::locks::close(lake, &tables).await?;
     let _paused = seq.pause(&tables).await?;
-    run_once(lake, seq, sql, None, job, scope, by).await.map_err(|e| match e.downcast::<Overtaken>() {
+    run_once(lake, seq, sql, None, job, scope, by, true).await.map_err(|e| match e.downcast::<Overtaken>() {
         Ok(again) => crate::codes::coded("40001", again.to_string()),
         Err(e) => e,
     })
@@ -842,8 +844,10 @@ impl std::fmt::Display for Overtaken {
 
 impl std::error::Error for Overtaken {}
 
-/// `run_locked`'s change, worked out and written once. `Overtaken`: neither.
-async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>) -> Result<Value> {
+/// `run_locked`'s change, worked out and written once. `Overtaken`: neither. `closed`: whoever calls it holds its table's gate, which
+/// isn't closed again (a second closer waits for the appenders that came before it, and they for the first).
+#[allow(clippy::too_many_arguments)]
+async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate::write::Stmt>, job: &str, scope: &crate::rights::Scope, by: Option<&crate::log::By>, closed: bool) -> Result<Value> {
     // (`write::parse` reads the text alone, no lake: a parse made before the lock is the one made under it)
     let stmt = match parsed {
         Some(stmt) => stmt,
@@ -851,10 +855,15 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     };
     // (a retried job is answered before anything is read: its own change is in, so a DELETE sent again would find no row and
     // say 0, an INSERT meet its own keys, and a table changed since refuse what is done)
-    if !job.is_empty() && crate::write::sent(lake, job).await? {
+    // (by a transaction of its own too, where it waited for a row: `write::by_leader`; its mark is its table's where no client named the job)
+    let named = crate::store::client_named(job);
+    if !job.is_empty() && (crate::write::sent(lake, job).await? || named && crate::txn::committed(lake, job, "").await?) {
         return Ok(j!({"duplicate": true}));
     }
     let (other, table) = crate::ddl::resolve(lake, &stmt.table()).await?;
+    if !job.is_empty() && !named && WAITS.try_with(|w| *w).unwrap_or(false) && crate::txn::committed(lake, job, &table).await? {
+        return Ok(j!({"duplicate": true}));
+    }
     if let Some(other) = other {
         let name = lake.attached.read().unwrap().iter().find(|(_, o)| std::sync::Arc::ptr_eq(o, &other)).map(|(n, _)| n.clone());
         bail!(crate::codes::coded("0A000", format!("{} is in attached lake {}: UPDATE, DELETE and MERGE run on that lake's own node for now (pondra {}); INSERT works from here",
@@ -874,7 +883,10 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     let append = meta.key.is_empty();
     ensure!(meta.ids || !append, crate::codes::coded("0A000", format!("{table} was made before Pondra 0.19, and its rows have no row ids, which UPDATE, DELETE and MERGE need: copy it once (CREATE TABLE t2 AS SELECT * FROM {table}) and change the copy")));
     // (ADR-067 §7: autocommitted appends to this table land before this change reads it, or after it: never between)
-    let _gate = crate::locks::close(lake, std::slice::from_ref(&table)).await?;
+    let _gate = match closed {
+        true => None,
+        false => Some(crate::locks::close(lake, std::slice::from_ref(&table)).await?),
+    };
     let upto = lake.visible(); // (one snapshot for every query below: the lock keeps its files)
     // (one key's row, or a few keys': no planning, ADR-036 §6)
     let point = match crate::txn::point_change(lake, &table, &stored, &stmt, scope) {
@@ -914,6 +926,13 @@ async fn run_once(lake: &Lake, seq: &Sequencer, sql: &str, parsed: Option<crate:
     if !takes_back && new.iter().all(|b| b.num_rows() == 0) && found.is_empty() {
         return Ok(j!({"rows": 0}));
     }
+    // (its rows' locks are its own as it is written, or it is refused where another holds one: it waits for that as a transaction. More
+    // rows than are locked: none, as a transaction's)
+    let few = old.iter().map(|b| b.num_rows()).sum::<usize>().max(new.iter().map(|b| b.num_rows()).sum()) <= crate::locks::LOCK_MAX;
+    let _writing = match few && WAITS.try_with(|w| *w).unwrap_or(false) {
+        true => Some(crate::locks::writing(lake, &table, &crate::txn::held_keys(&meta, &rules, &stmt, &old, &new)?)?),
+        false => None,
+    };
     if takes_back {
         crate::views::can_follow(lake, &table).await?;
     } else if meta.looked_up {
@@ -1095,7 +1114,7 @@ pub(crate) fn set_there(table: &str, columns: &[String], set: &[(String, String)
 
 #[allow(clippy::too_many_arguments)]
 async fn update(lake: &Lake, table: &str, meta: &TableMeta, set: &[(String, String)], cond: &Option<String>, upto: u64, scope: &crate::rights::Scope, most: Option<usize>) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    set_there(table, &crate::rules::rows::row_columns(meta.columns().map(|(n, _)| n.to_string()), &[]), set, scope)?;
+    set_there(crate::temp::bare(table), &crate::rules::rows::row_columns(meta.columns().map(|(n, _)| n.to_string()), &[]), set, scope)?;
     select(lake, table, meta, set, &format!("FROM {} {}", from(table), filter(cond)), upto, scope, most).await
 }
 
@@ -1177,7 +1196,7 @@ async fn read_rows(ctx: &datafusion::prelude::SessionContext, sql: &str, meta: &
 /// `upto`: what an action of a FOREIGN KEY changes (`links::follow`). Every row, granted or not: the table's owner said the action.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn named_rows(lake: &Lake, table: &str, meta: &TableMeta, set: Option<&[(String, String)]>, on: &str, keys: &RecordBatch, upto: u64, room: usize) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>)> {
-    let sql = chosen(meta, set, None, &format!("FROM {} AS t JOIN __pondra_keys AS n ON {on}", crate::text::sql_name(table)), "t");
+    let sql = chosen(meta, set, None, &format!("FROM {} AS t JOIN __pondra_keys AS n ON {on}", crate::write::sql_name(table)), "t");
     let ctx = crate::constraints::every_row(lake, &sql, upto).await?;
     ctx.register_batch("__pondra_keys", keys.clone())?;
     let (old, new) = read_rows(&ctx, &sql, meta, (set.is_some(), false), None, Some(room)).await?;
@@ -2200,6 +2219,9 @@ pub struct Asked {
     /// (`log::placed_for`): the node may not have seen a column move yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed: Option<(String, u64)>,
+    /// Refuse it where another holds the lock of one of its rows: its node waits for that (`WAITS`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits: bool,
 }
 
 /// A change another node sent (`write::ChangeBody`), carried out here on its table's leader (`run`), the lake's lock held by
@@ -2207,7 +2229,7 @@ pub struct Asked {
 /// lead for a moment within one).
 pub async fn run_sent(lake: &Lake, seq: &Sequencer, b: crate::write::ChangeBody, scope: &crate::rights::Scope) -> Result<Value> {
     let (sent, asked) = (Arc::new(unpack(&b.sent)?), b.asked.unwrap_or_default());
-    let run = crate::query::SENT.scope(sent, run(lake, seq, &b.sql, None, &b.job, scope, asked.by.as_ref()));
+    let run = crate::query::SENT.scope(sent, WAITS.scope(asked.waits, run(lake, seq, &b.sql, None, &b.job, scope, asked.by.as_ref())));
     crate::seq::telling(asked.settings, crate::log::placed_as(asked.placed, run)).await
 }
 
@@ -2232,7 +2254,7 @@ pub async fn for_leader(query: &Lake, target: &Lake, written: &str, local: &str,
     impl Visitor for Seen {
         type Break = ();
         fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
-            self.ctes.extend(q.with.iter().flat_map(|w| &w.cte_tables).map(|c| c.alias.name.value.to_lowercase()));
+            self.ctes.extend(q.with.iter().flat_map(|w| &w.cte_tables).map(|c| crate::text::ident(&c.alias.name)));
             ControlFlow::Continue(())
         }
         fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {

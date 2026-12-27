@@ -34,7 +34,7 @@
 use crate::store::{DataFile, Lake, Lineage, TableMeta};
 use crate::kept_keys::{KeptKeys, Lookups};
 use crate::unread::{Cell, Unread};
-use datafusion::datasource::listing::{ListingTable, ListingTableConfig, ListingTableUrl};
+use datafusion::datasource::listing::{ListingTable, ListingTableConfig};
 use anyhow::{Context, Result};
 use datafusion::arrow::array::{new_null_array, Array, ArrayData, ArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions, TimestampMicrosecondArray};
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
@@ -1181,7 +1181,7 @@ impl TableProvider for HotFiles {
         let (go, gate) = tokio::sync::oneshot::channel::<()>();
         let gate: LoadGate = futures::FutureExt::shared(gate);
         let holder = Arc::new(Gate::new(go));
-        if !planned.is_empty() {
+        for planned in crate::scan::by_store(|p| self.lake.full(p), &planned) {
             // (planned from their entries: no footer is read to plan, and the opener reads each one it decodes)
             let table = crate::scan::own(|p| self.lake.full(p), &planned, &self.schema).map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
             let table = match &cuts {
@@ -1190,11 +1190,11 @@ impl TableProvider for HotFiles {
             };
             plans.push(gated(told(table.scan(state, projection, filters, limit).await?, &self.known)?, &holder)?);
         }
-        if !footed.is_empty() {
+        for footed in crate::scan::by_store(|p| self.lake.full(p), &footed) {
             crate::metrics::add(&self.lake.node.metrics.footers_planned, footed.len() as u64);
             let by_format = crate::file_formats::by_format(footed.iter().copied()).map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
             for (format, footed) in by_format {
-                let urls = footed.iter().map(|f| ListingTableUrl::parse(self.lake.full(&f.path))).collect::<Result<Vec<_>, _>>()?;
+                let urls = footed.iter().map(|f| crate::scan::listed(&self.lake.full(&f.path))).collect::<Result<Vec<_>, _>>()?;
                 let options = crate::file_formats::listing(format, state);
                 let config = ListingTableConfig::new_with_multi_paths(urls).with_listing_options(options).with_schema(self.schema.clone());
                 let table = ListingTable::try_new(config)?.with_cache(state.runtime_env().cache_manager.get_file_statistic_cache());
@@ -1298,6 +1298,13 @@ impl Known {
             c.distinct_count = Precision::Inexact(d.min(rows).max(1));
         }
     }
+}
+
+/// `known` of rows that hold each value of `column` once: as many values as there are rows.
+pub(crate) fn each_once(known: Arc<HashMap<String, Known>>, column: &str) -> Arc<HashMap<String, Known>> {
+    let mut known = Arc::unwrap_or_clone(known);
+    known.entry(column.to_string()).or_default().distinct = Some(usize::MAX); // (`Known::count` holds it to the rows)
+    Arc::new(known)
 }
 
 /// The types whose least and greatest value the planner is told (`known`, a log piece's `ends`): numbers, dates and times.
@@ -2309,7 +2316,7 @@ pub(crate) mod tests {
             let mine: Vec<(u64, u64)> = ranges.iter().copied().skip(m).step_by(members).collect();
             let (_, out) = read_columns(&crate::file_formats::parquet::PARQUET, body.clone(), &[], &fields, None, |_| true, Some(&mine))?.map_err(|e| anyhow::anyhow!("doesn't fit: {e}"))?;
             let held: Vec<i64> = read(&out[0]).iter().flat_map(|a| a.as_primitive::<Int64Type>().values().to_vec()).collect();
-            let file = |bytes| crate::scan::File { key: key.clone(), size, rows: n as u64, partition: vec![], deleted: None, range: None, only: None, bytes: Some(bytes), stats: Arc::new(datafusion::common::Statistics::new_unknown(&schema)), modified: None, format: &crate::file_formats::parquet::PARQUET, groups: vec![] };
+            let file = |bytes| crate::scan::File { key: key.clone(), size, rows: n as u64, partition: vec![], deleted: None, range: None, only: None, bytes: Some(bytes), stats: Arc::new(datafusion::common::Statistics::new_unknown(&schema)), modified: None, format: &crate::file_formats::parquet::PARQUET, groups: vec![], words: vec![] };
             let files = crate::scan::Files { store: datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(), file_schema: schema.clone(), partition: vec![], files: mine.iter().map(|&r| file(r)).collect(), adapter: None, row: None };
             let ctx = datafusion::prelude::SessionContext::new();
             let mut read: Vec<i64> = ctx.read_table(Arc::new(files))?.collect().await?.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect();

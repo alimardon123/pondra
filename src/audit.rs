@@ -149,7 +149,7 @@ fn by_words(sql: &str) -> &'static str {
         "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "ATTACH" | "DETACH" | "COMMENT" | "UNDROP" | "OPTIMIZE" | "VACUUM" | "CHECKPOINT" | "INSTALL" | "UNINSTALL" | "BACKUP" | "RESTORE" | "REFRESH" => "ddl",
         "FORCE" if about(&["INSTALL"]) => "ddl", // (FORCE INSTALL: an extension, as INSTALL is)
         "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "UPSERT" => "write",
-        "WITH" if crate::with_writes::of(sql).is_some() => "write", // (`WITH d AS (DELETE …) INSERT …`: its writes, by their CTEs)
+        "WITH" if crate::with_writes::writes(sql) => "write", // (`WITH d AS (DELETE …) INSERT …`: its writes, by their CTEs)
         "CALL" | "DO" => "function",
         _ if sql.to_lowercase().contains("pondra.start(") => "function",
         "SET" | "RESET" | "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "END" | "DISCARD" | "DEALLOCATE" | "UNLISTEN" | "USE" => "misc",
@@ -231,6 +231,9 @@ fn called<F: Future>(reading: crate::readings::Reading, f: F) -> impl Future<Out
 
 /// Inside a client statement, a statement of its own begins: the call's reading goes (`Call`). False outside one.
 fn round() -> bool { INSIDE.try_with(|c| drop(c.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take())).is_ok() }
+
+/// Is this inside a client statement, which has its turn (`users::Quota`) already?
+pub(crate) fn inside() -> bool { INSIDE.try_with(|_| ()).is_ok() }
 
 tokio::task_local! {
     static STOP: Arc<AtomicBool>; // (a statement's stop flag: set when the statement is dropped before its work ends)

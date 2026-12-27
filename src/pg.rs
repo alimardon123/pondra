@@ -1239,10 +1239,25 @@ impl Backend {
         crate::temp::SESSION.sync_scope(self.named(), crate::set::own_language)
     }
 
-    /// A statement in `language` (`language` above, as the message came) as Pondra's SQL (`statement::in_language`).
-    fn in_language(&self, language: Option<&str>, sql: &str) -> PgWireResult<String> {
+    /// A statement in `language` (`language` above, as the message came) as Pondra's SQL (`statement::in_language`), then with
+    /// the installed extensions' clauses read into Pondra's SQL: the language first, a clause after it (`clauses::read`, P1).
+    async fn in_language(&self, language: Option<&str>, sql: &str) -> PgWireResult<String> {
         let read = language.map_or(Ok(None), |l| crate::statement::in_language(l, sql)).map_err(self.err())?;
-        Ok(read.unwrap_or_else(|| sql.to_string()))
+        let read = read.unwrap_or_else(|| sql.to_string());
+        if crate::extension::no_clauses(&self.app.lake) {
+            return Ok(read);
+        }
+        // (in the session: its `statement_timeout` bounds the parts' time. A refusal is the statement's: audited, and it fails the
+        // transaction, as `statement::read_text` has it)
+        let who = self.who();
+        let clauses = async {
+            match crate::statement::clauses_read(&self.app, &read, Some(&who)).await {
+                Err(e) => crate::routines::guarded(&self.app, Some(&who), self.scope().shows_code(), &read, async move { Err(e) }).await,
+                read => read,
+            }
+        };
+        let clauses = crate::temp::SESSION.scope(self.named(), Box::pin(clauses)).await.map_err(self.err())?;
+        Ok(clauses.unwrap_or(read))
     }
 
     fn err(&self) -> impl Fn(anyhow::Error) -> PgWireError + Send + Sync + 'static {
@@ -2482,6 +2497,9 @@ impl Copy {
         if !crate::text::first_word(sql).get(..4).is_some_and(|w| w.eq_ignore_ascii_case("copy")) {
             return None;
         }
+        if crate::text::begins(&crate::text::first_words(&crate::text::uncommented(sql), 2), &["COPY", "INTO"]) {
+            return None; // (`COPY INTO t FROM 's3://…'`: files to a table, likewise)
+        }
         if matches!(crate::ext::copy(sql), Ok(crate::write::Stmt::CopyTo(..))) {
             return None; // (`COPY … TO 's3://…'`: files anywhere, the statement every door runs: ADR-026)
         }
@@ -2489,14 +2507,17 @@ impl Copy {
     }
 
     fn read(sql: &str) -> anyhow::Result<Copy> {
-        use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, keywords::Keyword, parser::{IsOptional, Parser}, tokenizer::Token};
-        let mut p = Parser::new(&PostgreSqlDialect {}).try_with_sql(sql)?;
-        p.expect_keyword(Keyword::COPY)?;
+        use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, keywords::Keyword, parser::{IsOptional, Parser}};
+        let said = crate::text::first_word(&crate::text::first_word(sql)[4..]); // (after COPY)
         let (mut table, mut columns, mut query) = (String::new(), vec![], None);
-        if p.consume_token(&Token::LParen) {
-            query = Some(crate::text::print(&*crate::parsed::next_query(&mut p)?)); // (as written, its values' quotes too: `text::print`)
-            p.expect_token(&Token::RParen)?;
-        } else {
+        let mut rest = said;
+        if said.starts_with('(') {
+            let close = crate::text::closing(said).ok_or_else(|| crate::codes::coded("42601", "syntax error: COPY (query): its ( isn't closed"))?;
+            query = Some(Copy::queried(&said[1..close])?);
+            rest = &said[close + 1..];
+        }
+        let mut p = Parser::new(&PostgreSqlDialect {}).try_with_sql(rest)?;
+        if query.is_none() {
             table = p.parse_object_name(false)?.to_string();
             columns = p.parse_parenthesized_column_list(IsOptional::Optional, false)?.iter().map(crate::text::ident).collect(); // (`A` is a, `"A"` is A, as Postgres folds them)
         }
@@ -2509,6 +2530,17 @@ impl Copy {
         }
         let (format, lines) = crate::pg_copy::options(&mut p, to)?;
         Ok(Copy { table, columns, query, to, format, lines, temporary: false })
+    }
+
+    /// The query of a `COPY (query) TO STDOUT`, as it is written: one that any door reads (`FROM t`, `* EXCLUDE (a)`), the front
+    /// among them, which `copied` hands it to.
+    fn queried(sql: &str) -> anyhow::Result<String> {
+        use datafusion::sql::sqlparser::ast::Statement;
+        match &crate::parsed::read(&crate::passes::get().text(sql)?)?[..] {
+            [Statement::Query(_)] => Ok(sql.trim().to_string()),
+            [Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_)] => Err(crate::codes::coded("0A000", "COPY (INSERT, UPDATE, DELETE or MERGE … RETURNING …) TO STDOUT isn't taken: use the statement itself, whose RETURNING gives the same rows")),
+            _ => Err(crate::codes::coded("42601", "syntax error: COPY (…) TO STDOUT takes a query, SELECT, WITH, VALUES or TABLE")),
+        }
     }
 
     /// The columns of `table` that a COPY FROM's fields fill, in order: its column list's, checked as an INSERT's are, or
@@ -3195,7 +3227,7 @@ impl ExtendedQueryHandler for Backend {
         let name = message.name.clone().unwrap_or_else(|| pgwire::api::DEFAULT_NAME.to_owned());
         self.stored.store(true, std::sync::atomic::Ordering::Relaxed); // (a Bind's portal is of a statement a Parse stored)
         let mut message = message;
-        let read = match self.in_language(self.language(), &message.query) { // (its `$1`s are placeholders in the language's grammar too)
+        let read = match self.in_language(self.language(), &message.query).await { // (its `$1`s are placeholders in the language's grammar too)
             Ok(read) => self.noted(&message.query, self.takes_statement(client, message.name.as_deref(), &read)).await.map(|()| read),
             refused => refused,
         };
@@ -3428,7 +3460,7 @@ impl Backend {
             PortalExecutionState::Suspended(rows) => {
                 // (a write that no transaction holds, the client's or its pipeline's, is in: a cancel request is too late for it)
                 let sql = &portal.statement.statement.sql;
-                let writes = || crate::statement::writes_rows(sql) || is_with(sql) && crate::with_writes::of(sql).is_some();
+                let writes = || crate::statement::writes_rows(sql) || is_with(sql) && crate::with_writes::writes(sql);
                 if self.failing().is_none() && !self.block.as_ref().is_some_and(|b| b.open()) && writes() {
                     crate::landing::reads_on();
                 }
@@ -4190,6 +4222,13 @@ mod tests {
         let (code, words) = read("COPY t FROM STDIN (DEFAULT 'd')");
         assert_eq!((code.as_str(), words.contains("DEFAULT option isn't taken")), ("0A000", true), "{words}");
         assert_eq!(read("COPY (SELECT 1) FROM STDIN").0, "42601");
+        for (sql, code) in [("COPY (SELECT 1; SELECT 2) TO STDOUT", "42601"), ("COPY () TO STDOUT", "42601"), ("COPY (SELECT 1 TO STDOUT", "42601"), ("COPY (SHOW TABLES) TO STDOUT", "42601"), ("COPY (DELETE FROM t RETURNING a) TO STDOUT", "0A000")] {
+            assert_eq!(read(sql).0, code, "{sql}");
+        }
+        // (a query of Pondra's own forms, as it is written)
+        for q in ["TABLE t", "FROM t SELECT a", "SELECT * EXCLUDE (a) FROM t", "SELECT {a: 1} AS s FROM t LIMIT 50%", "SELECT ')' AS a /* ) */"] {
+            assert_eq!(Copy::of(&format!("copy( {q} )to stdout")).and_then(|c| c.ok()).and_then(|c| c.query), Some(q.to_string()));
+        }
         assert_eq!(read("COPY t FROM STDIN (FORMAT csv").0, "42601");
         assert_eq!(read("COPY t FROM STDIN (FORMAT nope)"), ("22023".into(), "COPY format \"nope\" not recognized".into()));
     }

@@ -22,6 +22,7 @@ pub use pondra_base::clock;
 pub use pondra_base::node_state;
 pub use pondra_base::registry;
 pub use pondra_base::settings;
+use pondra_base::store_says;
 pub use pondra_base::lists;
 pub mod fsum;
 pub mod fvar;
@@ -59,6 +60,7 @@ mod kept_order;
 // The statements refused by their words, each with what to write instead: the registry's refusals section.
 mod refusals;
 pub mod extension;
+#[cfg_attr(not(feature = "wasm-host"), allow(dead_code))] mod ext_requires; // (what an installed extension requires of the others, P2: INSTALL and UNINSTALL check it)
 #[cfg(feature = "lake")] mod pg_crypto; // (gen_random_bytes and hmac: the host's crypto, its own set of functions)
 pub mod built_in_already; // (Postgres's built-in extensions and OWNER TO notices: set.rs asks it, as it asks `extension`)
 pub mod ext_names;
@@ -122,6 +124,7 @@ mod duck_dates;
 mod duck_structs;
 mod duck_math;
 mod date_bins;
+mod days;
 mod quantiles;
 mod modes; // (mode(x): each value counted once for its group, in one table of all the groups')
 mod duck_aggs;
@@ -145,6 +148,7 @@ mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
+mod dotted_keys; // (`payload.userId`: a key read by a dot kept as it is written, before a name is folded)
 mod folded; // (a name written without quotes read in lower case, before a pass compares it)
 mod using; // (the one column a join by names makes, `USING (k)`: the front's pass)
 mod scopes; // (the walk of a statement's scopes, a query at a time: `Scopes`, which `using` implements)
@@ -201,11 +205,14 @@ mod one_row;
 mod short_lists; // (an alias's or a WITH's list of names, shorter than what it names)
 mod true_keys;
 mod whole_groups; // (a GROUP BY's plain keys beside ROLLUP and its like, a set of their own before DataFusion plans it)
+mod dropped_clauses; // (a FILTER, DISTINCT or OVER beside a function that takes none, refused before DataFusion plans it without)
 mod whole_windows; // (each window call's whole window, written out before DataFusion plans it)
 mod whole_rows; // (a FROM item's name as its row, where the planner refuses it: Postgres's; `planned_in`)
+mod whole_table; // (`TABLE t`, a query of all a table's rows: `SELECT * FROM t` before a parse)
 mod unnest_rows; // (a volatile item beside an unnest drawn for each row it makes, as Postgres draws it: `optimize::analyzer_rules_with`)
 #[cfg(feature = "lake")] mod numbers_in_turn;
 #[cfg(feature = "lake")] mod numbers_in_order;
+#[cfg(feature = "lake")] mod slices;
 mod set_all;
 mod checked;
 mod per_value;
@@ -218,6 +225,8 @@ mod shown;
 mod in_turn;
 mod unread;
 mod few_groups;
+mod places; // (a row's group by where its keys' values lie)
+mod texts; // (a key column's texts as words of 128 bits)
 mod sets_once; // (a ROLLUP's few groups found once, by all its keys)
 mod range_join; // (a join by a comparison: the rows a row meets are looked up, not compared one by one)
 mod packed_sort; // (a sort whose keys are packed into one number a row)
@@ -228,8 +237,9 @@ mod windows_by_batch; // (a window over rows sorted by group, answered a batch a
 mod best_rows; // (each group's best few rows held before the sort of a `row_number() … <= 3`: beside `first_rows`)
 mod first_rows; // (each group's first row held before the sort of a `row_number() … = 1`)
 mod nans;
-mod one_report;
 mod true_orders;
+mod cut_first; // (a LIMIT's and an OFFSET's rows are cut before another order sorts them: where `true_orders` has the sorts placed)
+mod merge_joins; // (a sort-merge join's condition reads the columns it names: a query run again when memory ran out has them)
 mod struct_nulls;
 mod zeros_in;
 mod sql_order;
@@ -242,19 +252,30 @@ mod keys_once; // (the side of a semi join hands each key on about once)
 mod keys_below;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (as `narrow`: the scan it asks is the lake's)
 mod kept_keys;
+mod keys_first;
+mod best_pages;
+#[cfg(feature = "lake")] mod word_lists; // (a scan of files asks their word lists what its filter asks: ADR-138)
 mod same_names;
+mod another_value;
 mod apart;
 mod late_rows;
 mod eager;
+mod pivoted; // (a pivot of CASEs summed once by what its conditions read, then turned)
+mod from_last; // (a top-N's first batch from its last row, where the newest came last)
+mod page_first; // (a page of a LEFT JOIN's rows, taken before the join)
+#[cfg(feature = "lake")]
+mod linked; // (a page's JOIN by an enforced FOREIGN KEY, as the LEFT JOIN it is)
 mod morsels;
 mod median;
 mod nested_rows; // (the side a nested loop join holds is read once, in memory or on disk)
 mod reuse;
 mod named_once;
+mod stays; // (the conditions that don't go below a step)
 use pondra_catalog::bounds;
 use pondra_catalog::data_file;
 use pondra_catalog::scan;
 use pondra_catalog::narrow;
+use pondra_catalog::lanes;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page reads with it from step 4i-3)
 mod reach;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a page reads with it from step 4i-3)
@@ -320,10 +341,13 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] use pondra_base::fetch;
 #[cfg(feature = "lake")] mod facts;
 #[cfg(feature = "lake")] mod feeds;
+#[cfg(feature = "lake")] mod few;
+#[cfg(feature = "lake")] mod file_parts;
 #[cfg(feature = "lake")] mod files;
 #[cfg(feature = "lake")] use pondra_catalog::format;
 #[cfg(feature = "doors")] mod flight;
 #[cfg(feature = "lake")] mod fresh;
+#[cfg(feature = "lake")] mod kept_plans; // (a statement's optimised plan, kept for the next with other values)
 #[cfg(feature = "lake")] mod frugal;
 #[cfg(feature = "lake")] mod describe;
 #[cfg(feature = "lake")] mod find;
@@ -360,7 +384,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod json_rows;
 #[cfg(feature = "lake")] mod keep_parquet;
 #[cfg(feature = "lake")] use pondra_catalog::lake_scan;
-#[cfg(feature = "doors")] mod live;
+#[cfg(feature = "lake")] mod live;
 #[cfg(feature = "lake")] use pondra_catalog::lake_lock;
 #[cfg(feature = "lake")] mod locks;
 #[cfg(feature = "lake")] mod advisory;
@@ -387,6 +411,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] pub use pondra_catalog::members;
 #[cfg(feature = "lake")] pub mod node;
 #[cfg(feature = "lake")] mod objects;
+#[cfg(feature = "lake")] mod own_keys; // (what this machine signs its requests to a cloud with, found out before a bucket's store is made)
 #[cfg(feature = "lake")] use pondra_catalog::kinds; // (the catalog's kinds table: what each kind of object is, as the registry lists it)
 #[cfg(feature = "lake")] mod oom;
 #[cfg(all(feature = "doors", target_os = "linux", target_env = "gnu"))] pub use pondra_platform::jemalloc; // (its `Cleared` is `capi/`'s allocator too)
@@ -435,6 +460,8 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod pyfn;
 #[cfg(feature = "lake")] mod python;
 #[cfg(feature = "lake")] mod runs;
+#[cfg(feature = "lake")] mod clauses; // (P1: an installed extension's clauses, read into Pondra's SQL before a statement runs)
+#[cfg(feature = "lake")] mod ext_jobs; // (P3: an installed extension's jobs, its tasks and role, made and taken with its record)
 #[cfg(feature = "lake")] mod join_filters;
 #[cfg(feature = "lake")] mod idle_keys; // (a join whose build keys filter nothing gets a filter that holds nothing: `optimize::physical_rules`)
 #[cfg(feature = "lake")] #[cfg_attr(not(test), allow(dead_code))] mod place; // (its callers: the exchange by key, J8, and by-key runs)
@@ -460,7 +487,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] use pondra_catalog::naming; // (what a lake and its objects may be called)
 #[cfg(feature = "lake")] use pondra_catalog::pins;
 #[cfg(feature = "doors")] use pondra_base::store_wire; // (served.rs's wire names: the store moved to catalog, which takes it itself)
-#[cfg(feature = "doors")] use pondra_catalog::sent;
+#[cfg(feature = "lake")] use pondra_catalog::sent;
 #[cfg(feature = "doors")] mod sync;
 #[cfg(feature = "lake")] use pondra_catalog::row_stamps;
 #[cfg(feature = "lake")] mod sys;

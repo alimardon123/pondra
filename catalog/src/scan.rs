@@ -234,6 +234,27 @@ pub(crate) fn url_of(path: &str) -> Result<url::Url> {
     Ok(url::Url::parse(path)?)
 }
 
+/// A listed file's URL (`Found::full`, a `DataFile`'s path) as text that parses back to the same file: in its path, what a URL
+/// decodes (`%`), ends at (`?`, `#`), turns into `/` (`\`) or a reader takes for a glob (`*`, `[`) is escaped. A path with no
+/// scheme is a filesystem path, which `ListingTableUrl::parse` reads as it is, so it is returned as it is.
+pub fn as_url(full: &str) -> String {
+    let Some(i) = full.find("://") else { return full.to_string() };
+    let at = full[i + 3..].find('/').map_or(full.len(), |j| i + 3 + j); // (the address before it stays: `[::1]`)
+    let mut out = full[..at].to_string();
+    for c in full[at..].chars() {
+        match c {
+            '%' | '?' | '#' | '\\' | '*' | '[' => out.push_str(&format!("%{:02X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A file's address (`Lake::full`, a `DataFile`'s path) as DataFusion lists it: by its name as it is (`as_url`).
+pub fn listed(full: &str) -> datafusion::error::Result<datafusion::datasource::listing::ListingTableUrl> {
+    datafusion::datasource::listing::ListingTableUrl::parse(as_url(full))
+}
+
 /// A path on this machine as a `file://` URL, if it is one: the platform's folders say (`Buckets::file_url`). None where it
 /// has none (a page in a browser: its files are `mem://` and the web's).
 fn file_url(path: &str) -> Option<url::Url> {
@@ -245,6 +266,25 @@ fn file_url(path: &str) -> Option<url::Url> {
 /// pick other sides for its joins.
 pub fn sized(f: &crate::data_file::DataFile, schema: &Schema) -> bool {
     schema.fields().iter().all(|c| c.data_type().primitive_width().is_some() || f.sizes.contains_key(c.name()))
+}
+
+/// `files` by the bucket each is in, in the order each is first met: a scan reads one store, and a branch's table can hold
+/// files of its base's bucket and of its own (ADR-047). One group, without looking further, where no file names another lake.
+pub fn by_store<'a>(full: impl Fn(&str) -> String, files: &[&'a crate::data_file::DataFile]) -> Vec<Vec<&'a crate::data_file::DataFile>> {
+    let away = |p: &str| p.contains("://") || crate::store::base_path(p).is_some();
+    if files.is_empty() || !files.iter().any(|f| away(&f.path)) {
+        return if files.is_empty() { vec![] } else { vec![files.to_vec()] };
+    }
+    let mut out: Vec<(String, Vec<&crate::data_file::DataFile>)> = vec![];
+    for f in files {
+        let at = full(&f.path);
+        let store = at.split_once("://").map_or(String::new(), |(scheme, rest)| format!("{scheme}://{}", rest.split('/').next().unwrap_or_default()));
+        match out.iter_mut().find(|(s, _)| *s == store) {
+            Some((_, group)) => group.push(f),
+            None => out.push((store, vec![f])),
+        }
+    }
+    out.into_iter().map(|(_, group)| group).collect()
 }
 
 /// A lake's own files with nothing to leave out (no deletes, no lineage to add), as one scan planned from their entries
@@ -275,7 +315,7 @@ pub fn own(full: impl Fn(&str) -> String, files: &[&crate::data_file::DataFile],
         fn exact(v: &datafusion::common::stats::Precision<datafusion::common::ScalarValue>) -> datafusion::common::stats::Precision<datafusion::common::ScalarValue> {
             match v { Inexact(x) => Exact(x.clone()), v => v.clone() }
         }
-        Ok(File { key: key_of(&full(&f.path), &url)?, size: f.bytes, rows: f.rows, partition: vec![], deleted: None, range: None, only: None, bytes: None, stats: Arc::new(stats), modified: None, format: crate::file_formats::of(f)?, groups: f.split_offsets.clone() })
+        Ok(File { key: key_of(&full(&f.path), &url)?, size: f.bytes, rows: f.rows, partition: vec![], deleted: None, range: None, only: None, bytes: None, stats: Arc::new(stats), modified: None, format: crate::file_formats::of(f)?, groups: f.split_offsets.clone(), words: f.words.clone() })
     }).collect::<Result<Vec<_>>>()?;
     Ok(Files { store, file_schema: schema.clone(), partition: vec![], files, adapter: None, row: None })
 }
@@ -353,7 +393,7 @@ async fn read_body(ctx: &datafusion::prelude::SessionContext, files: &[&crate::d
             return Err(crate::codes::coded("0A000", format!("{}: its rows have no row ids yet, and a column only its partition gives: read it without _row_id", f.path)));
         }
         let stats = Arc::new(with_constants(statistics(f, rows, counted, gone.as_ref().map_or(0, |g| g.len()), table.is_none(), &file_schema), &constants));
-        let whole = File { key, size: f.bytes, rows, partition, deleted: gone, range: None, only: None, bytes: None, stats, modified: f.modified, format: crate::file_formats::parquet(), groups: f.split_offsets.clone() };
+        let whole = File { key, size: f.bytes, rows, partition, deleted: gone, range: None, only: None, bytes: None, stats, modified: f.modified, format: crate::file_formats::parquet(), groups: f.split_offsets.clone(), words: f.words.clone() };
         match cuts.as_ref().and_then(|c| c.by.get(&f.path)) {
             // (a split of it: its share of the rows, and no count of them a statistic could answer for the whole file)
             Some(cut) => out.extend(cut.iter().map(|&(from, to)| File { bytes: Some((from, to)), stats: Arc::new(with_constants(share(&whole.stats, to - from, f.bytes), &constants)), ..whole.clone() })),
@@ -405,7 +445,10 @@ pub fn cut(mut files: Files, of: &[&crate::data_file::DataFile], cuts: &std::col
 /// so a NaN in it shows. A footer's leaves NaN out. And where the file's row groups start, if its entry says
 /// (`DataFile::split_offsets`): what `morsels` can share out.
 #[derive(Default)]
-pub struct RangesOfRows(pub Vec<u64>);
+pub struct RangesOfRows {
+    pub starts: Vec<u64>, // where its row groups start (`DataFile::split_offsets`)
+    pub words: Vec<String>, // the columns whose word lists it carries (`DataFile::words`: `word_lists.rs` asks them)
+}
 
 /// A member's splits of the files `read` lists (step 11.9: `table_formats::Split`), by each file's path: the byte ranges
 /// it reads of each, the rest of the file another member's. In a scan's session, given by `query::Pruned`, which refuses
@@ -489,7 +532,7 @@ async fn without_equal(ctx: &datafusion::prelude::SessionContext, mut df: datafu
         let mut gone: Option<datafusion::prelude::DataFrame> = None;
         let parted = deletes.iter().any(|(.., part)| !part.is_empty()); // (only a set with a partitioned delete asks the partition)
         for (path, seq, part) in deletes {
-            let rows = ctx.read_parquet(path.as_str(), datafusion::prelude::ParquetReadOptions::default().skip_metadata(false)).await?; // (with its fields' ids)
+            let rows = ctx.read_parquet(as_url(&path), datafusion::prelude::ParquetReadOptions::default().skip_metadata(false)).await?; // (with its fields' ids)
             let mut wanted = vec![lit(seq).alias("__pondra_dseq")];
             if partitioned {
                 wanted.push(lit(part).alias(PART));
@@ -814,7 +857,7 @@ pub(crate) async fn gone(ctx: &datafusion::prelude::SessionContext, lists: &[Vec
 async fn positions(ctx: &datafusion::prelude::SessionContext, lists: &[Vec<Delete>]) -> Result<std::collections::HashMap<String, Vec<u64>>> {
     use datafusion::arrow::array::{AsArray, Array};
     let mut wanted: Vec<String> = lists.iter().flatten().filter_map(|d| match d {
-        Delete::Positions { path, .. } => Some(path.clone()),
+        Delete::Positions { path, .. } => Some(as_url(path)),
         _ => None,
     }).collect();
     wanted.sort();
@@ -868,7 +911,7 @@ async fn deleted(ctx: &datafusion::prelude::SessionContext, deletes: &[Delete], 
 
 /// `size` bytes of an object from `offset`.
 async fn range(ctx: &datafusion::prelude::SessionContext, path: &str, offset: u64, size: u64) -> Result<bytes::Bytes> {
-    let url = datafusion::datasource::listing::ListingTableUrl::parse(path)?;
+    let url = listed(path)?;
     let store = ctx.runtime_env().object_store(&url)?;
     Ok(datafusion::object_store::ObjectStoreExt::get_range(&store, &datafusion::object_store::path::Path::parse(url.prefix().as_ref())?, offset..offset + size).await?)
 }
@@ -993,6 +1036,7 @@ pub struct File {
     pub modified: Option<i64>, // its listing's time, nanoseconds (`DataFile::modified`); a lake file's none
     pub format: &'static dyn crate::file_formats::TableFileFormat, // what it is written in (`file_formats::of`)
     pub groups: Vec<u64>, // where its row groups start, if its entry says (`DataFile::split_offsets`)
+    pub words: Vec<String>, // the columns whose word lists it carries (`DataFile::words`; none for another format's file)
 }
 
 #[async_trait::async_trait]
@@ -1057,7 +1101,7 @@ impl Files {
                 e_tag: None,
                 version: None,
             })
-            .with_partition_values(f.partition.clone()).with_extension(RangesOfRows(f.groups));
+            .with_partition_values(f.partition.clone()).with_extension(RangesOfRows { starts: f.groups, words: f.words });
             if f.partition.iter().all(|v| !v.is_null()) {
                 pf = pf.with_statistics(f.stats.clone()); // (a NULL folder's value would be taken for one without NULLs)
             }
@@ -1239,6 +1283,18 @@ mod tests {
     use datafusion::arrow::array::{AsArray, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Int64Type};
     use datafusion::arrow::record_batch::RecordBatch;
+
+    /// A branch's table with files in its base's bucket and in its own is read a bucket at a time: one scan reads one store.
+    #[test]
+    fn files_of_two_buckets_are_read_apart() {
+        let file = |p: &str| crate::data_file::DataFile { path: p.into(), ..Default::default() };
+        let (base, own, more) = (file("_base/ab/t/1.parquet"), file("t/2.parquet"), file("_base/ab/t/3.parquet"));
+        let full = |p: &str| crate::store::base_path(p).map_or_else(|| format!("s3://dev/x/{p}"), |(_, rest)| format!("s3://prod/{rest}"));
+        let paths = |files: &[&crate::data_file::DataFile]| by_store(full, files).iter().map(|g| g.iter().map(|f| f.path.clone()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(paths(&[&base, &own, &more]), [vec!["_base/ab/t/1.parquet", "_base/ab/t/3.parquet"], vec!["t/2.parquet"]]);
+        assert_eq!(paths(&[&own]), [vec!["t/2.parquet"]]);
+        assert!(paths(&[]).is_empty());
+    }
 
     /// A member's splits of one of another engine's files (step 11.9): one Parquet file of 10 row groups cut into 3 and
     /// into 7 ranges at cuts that fall inside row groups, each range read alone, reads every row once across them; and a

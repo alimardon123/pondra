@@ -2512,7 +2512,7 @@ async fn keyed(lake: &Lake, name: &str, meta: &TableMeta, c: &mut Commit) -> Res
     for (f, by) in &c.equality {
         let named = |by: &[i64]| by.iter().map(|i| usize::try_from(i - 1).ok().and_then(|i| meta.columns().nth(i)).map_or_else(|| format!("field {i}"), |(c, _)| meta.name_of(c).to_string())).collect::<Vec<_>>().join(", ");
         anyhow::ensure!(by.iter().copied().collect::<std::collections::BTreeSet<_>>() == ids, "{}: an equality delete by {}; {name} takes equality deletes by its key ({}) only", f.path, named(by), names.join(", "));
-        let df = ctx.read_parquet(lake.full(&f.path), Default::default()).await?;
+        let df = ctx.read_parquet(crate::scan::as_url(&lake.full(&f.path)), Default::default()).await?;
         gone.extend(df.select(names.iter().map(|n| ident(*n)).collect::<Vec<_>>())?.collect().await?);
     }
     let stored = crate::answer::schema_of(meta.columns().filter(|(c, _)| meta.key.iter().any(|k| k == c)))?;
@@ -2754,7 +2754,7 @@ async fn incoming(lake: &Lake, meta: &TableMeta, files: &[DataFile]) -> Result<(
     let logical = meta.logical_columns();
     let schema = crate::answer::schema(&logical)?;
     let ctx = lake.session();
-    let urls: Vec<String> = files.iter().map(|f| lake.full(&f.path)).collect();
+    let urls: Vec<String> = files.iter().map(|f| crate::scan::as_url(&lake.full(&f.path))).collect();
     let df = ctx.read_parquet(urls, datafusion::prelude::ParquetReadOptions::default().schema(&schema)).await?;
     ctx.register_table("__incoming", df.into_view())?;
     let columns: Vec<String> = logical.iter().map(|(c, _)| format!("\"{}\"", c.replace('"', "\"\""))).collect();
@@ -2848,7 +2848,7 @@ pub async fn record(lake: &Lake, seq: &crate::log::Sequencer, commits: Vec<Commi
             (Some(w), _) => (w.files.clone(), w.findings(&meta)?), // (copied through the table's checks: what they found, with them)
             (None, _) => (vec![], vec![]),
         };
-        files.push(crate::adopt::FileCommit { table: c.table.clone(), job: c.job(), added, removed: c.removed.clone(), deleted: c.deleted.clone(), new: None, producer: None, name: Some((c.snapshot, c.summary.clone())), also, pointer: None, columns: vec![], rows: None, by: None, began: c.written.as_ref().and_then(|w| w.began), parents: None });
+        files.push(crate::adopt::FileCommit { table: c.table.clone(), job: c.job(), added, removed: c.removed.clone(), deleted: c.deleted.clone(), name: Some((c.snapshot, c.summary.clone())), also, began: c.written.as_ref().and_then(|w| w.began), ..Default::default() });
     }
     if !files.is_empty() {
         crate::adopt::file(lake, seq, &files).await?;

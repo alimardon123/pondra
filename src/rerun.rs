@@ -1236,12 +1236,13 @@ impl Unfollow {
 /// A view's columns as its plan runs them, and the SQL types its query keeps (`query_types`). None of the columns may be a
 /// system column's name: the view's own table has those.
 pub(crate) async fn table_columns(lake: &Lake, sql: &str, ctx: &datafusion::prelude::SessionContext, plan: &LogicalPlan, scope: &crate::rights::Scope) -> Result<(Vec<(String, String)>, std::collections::BTreeMap<String, String>)> {
-    let columns: Vec<(String, String)> = crate::query::run_schema(ctx, plan)?.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect();
+    let run = crate::query::run_schema(ctx, plan)?;
+    let columns: Vec<(String, String)> = run.fields().iter().map(|f| (f.name().clone(), crate::answer::type_name(f.data_type()))).collect();
     if let Some((c, _)) = columns.iter().find(|(c, _)| crate::text::NAMES.contains(&c.as_str())) {
         bail!("{c} is a system column of the view's own table: name it something else ({c} AS source{c})");
     }
     let names: Vec<String> = columns.iter().map(|(c, _)| c.clone()).collect();
-    let sql_types = crate::write::query_types(lake, sql, &names, scope).await;
+    let sql_types = crate::write::query_types(lake, sql, &names, run.fields(), scope).await;
     Ok((columns, sql_types))
 }
 
@@ -1887,6 +1888,28 @@ pub(crate) fn led_anew(lake: &Lake, view: &str) {
         kept.pace.retain(|v| v != view);
     }
     crate::jobs::ask(lake, LOOK);
+}
+
+/// The runs of view `view`, the one `of`, held here until this is let go (a set's old views, while the ones beside them catch up:
+/// `ddl::swapped_together`), after the one that is going, if it ends within 5 s; then the runner looks at once.
+pub(crate) struct HeldRuns<'a>(&'a Lake, Option<crate::jobs::Turn<Pace>>);
+
+pub(crate) async fn hold_runs<'a>(lake: &'a Lake, view: &str, of: &str) -> Result<HeldRuns<'a>> {
+    let kept = lake.state::<Kept>()?;
+    for _ in 0..200 {
+        if let Some(t) = kept.pace.take(view, of, |p| Pace { asked: std::mem::take(&mut p.asked), ..Default::default() }, |_| true) {
+            return Ok(HeldRuns(lake, Some(t)));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    Ok(HeldRuns(lake, None))
+}
+
+impl Drop for HeldRuns<'_> {
+    fn drop(&mut self) {
+        self.1.take();
+        crate::jobs::ask(self.0, LOOK);
+    }
 }
 
 /// Whether a run of `view` is going here: taken by `run_all` and not yet ended (a test that counts what a later write
@@ -3835,13 +3858,12 @@ pub(crate) struct Touched {
 
 impl Touched {
     /// Is a read of `table`'s rows of these keys quicker where it finds them by their keys first, and unpacks their other columns
-    /// then? It is where that leaves most of the file packed, as its largest file's pages tell: at up to `LEFT` of the work it took
-    /// 0.12 to 0.8 of the time, from a half on up to 1.26 (5 M rows, one number to a long text beside the key, 1 to 250 keys).
-    /// Each key is taken to have one row, and more than one in a thousand rows are in every page: nothing is asked.
+    /// then? It is where that leaves most of the file packed, as its largest file's pages tell (`keys_first::LEFT`). Each key is
+    /// taken to have one row, and with more than one in `keys_first::APART` rows every page has one: nothing is asked.
     pub(crate) async fn first_by_key(&self, lake: &Lake, table: &TableMeta, keys: &[String]) -> Result<bool> {
-        const LEFT: f64 = 0.45;
+        use crate::keys_first::{APART, LEFT};
         let rows: u64 = table.files.iter().map(|f| f.rows).sum();
-        let Some(largest) = table.files.iter().max_by_key(|f| f.rows).filter(|_| self.keys as u64 * 1_000 <= rows) else { return Ok(false) };
+        let Some(largest) = table.files.iter().max_by_key(|f| f.rows).filter(|_| self.keys as u64 * APART as u64 <= rows) else { return Ok(false) };
         let here = (self.keys as u64 * largest.rows).div_ceil(rows.max(1)) as usize;
         let by: Vec<&str> = keys.iter().map(String::as_str).collect();
         Ok(crate::serve::share_of(lake, largest, &by, here).await?.is_some_and(|s| s <= LEFT))

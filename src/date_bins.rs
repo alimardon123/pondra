@@ -5,10 +5,13 @@ use chrono::{DateTime, Datelike, Months, Utc};
 use datafusion::arrow::array::{ArrayRef, AsArray, PrimitiveArray};
 use datafusion::arrow::datatypes::{DataType, IntervalDayTimeType, IntervalMonthDayNanoType, IntervalUnit, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::logical_expr::preimage::PreimageResult;
+use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::sort_properties::{ExprProperties, SortProperties};
-use datafusion::logical_expr::{ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature};
+use datafusion::logical_expr::{ColumnarValue, Documentation, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature};
 use datafusion::prelude::SessionContext;
 use pondra_base::columnar;
+use pondra_base::date_trunc::asked_of;
 use std::sync::Arc;
 
 const NANOS_PER_DAY: i64 = 86_400_000_000_000;
@@ -61,8 +64,25 @@ impl ScalarUDFImpl for DateBin {
     fn return_type(&self, types: &[DataType]) -> Result<DataType> { self.inner.return_type(types) }
     fn output_ordering(&self, inputs: &[ExprProperties]) -> Result<SortProperties> { self.inner.output_ordering(inputs) }
     fn documentation(&self) -> Option<&Documentation> { self.inner.documentation() }
+    /// A filter on a bin is asked of the time itself, as `date_trunc`'s is (`asked_of`).
+    fn preimage(&self, args: &[Expr], to: &Expr, info: &SimplifyContext) -> Result<PreimageResult> {
+        let [stride, time, origin @ ..] = args else { return Ok(PreimageResult::None) };
+        // (the form of the call for the constant it is compared with, a time as the column's)
+        let Some(values) = [stride, to].into_iter().chain(origin).map(|e| e.as_literal().cloned().map(ColumnarValue::Scalar)).collect::<Option<Vec<_>>>() else {
+            return Ok(PreimageResult::None);
+        };
+        let Ok(Some(Form { stride, origin: Some(origin), .. })) = Form::of(&values) else { return Ok(PreimageResult::None) };
+        let longest = match stride {
+            Stride::Micros(s) => Some(s),
+            Stride::Months(m) => m.checked_mul(32 * NANOS_PER_DAY / 1_000), // (past the longest of so many months, not past two of them)
+        };
+        asked_of(time, to, info, &|at, _| {
+            let first = bin(stride, at, origin).ok()?;
+            Some((first, bin(stride, first.checked_add(longest?)?, origin).ok()?))
+        })
+    }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        match Form::of(&args)? {
+        match Form::of(&args.args)? {
             Some(form) => columnar::answered(args, |args| form.bin(&args.args[1].to_array(args.number_rows)?)),
             None => self.inner.invoke_with_args(in_nanos(args)?),
         }
@@ -87,8 +107,8 @@ impl Form {
     /// The call's form, or None where DataFusion's answer is the one: a source that isn't a TIMESTAMP of microseconds, a
     /// column or a NULL stride, a stride with both months and days, and an origin that is a column or has nanoseconds. A stride of no more than
     /// zero is refused first, whatever the source is.
-    fn of(args: &ScalarFunctionArgs) -> Result<Option<Form>> {
-        let [stride, source, rest @ ..] = &args.args[..] else { return Ok(None) };
+    fn of(args: &[ColumnarValue]) -> Result<Option<Form>> {
+        let [stride, source, rest @ ..] = args else { return Ok(None) };
         let Some(stride) = stride_of(stride)? else { return Ok(None) };
         let DataType::Timestamp(TimeUnit::Microsecond, zone) = source.data_type() else { return Ok(None) };
         let origin = match rest {
@@ -295,6 +315,54 @@ mod tests {
         assert_eq!(ours.len(), 5);
         for (j, (a, b)) in ours.iter().zip(&theirs).enumerate() {
             assert_eq!(a, b, "stride {}", strides[j]);
+        }
+    }
+
+    /// Every comparison of a cut time with a constant, asked of a column (`x`: a range of it, as its plan shows) and of the same worked out
+    /// (`x + z`, z no time at all: row by row), picks the same rows: constants that begin a cut, that lie in one, and before every row.
+    #[tokio::test]
+    async fn a_cut_times_filter_is_asked_of_the_time() {
+        let ctx = crate::engine::session(SessionConfig::new(), Arc::new(RuntimeEnv::default()));
+        let rows = async |sql: &str| crate::engine::sql(&ctx, sql).await.unwrap_or_else(|e| panic!("{e:#}: {sql}")).collect().await.unwrap_or_else(|e| panic!("{e:#}: {sql}"));
+        let seen = rows("SELECT n, TIMESTAMP(6) '2025-11-20' + n * INTERVAL '7 hours' AS ts, (TIMESTAMP(6) '2025-11-20' + n * INTERVAL '7 hours')::TIMESTAMP(6) WITH TIME ZONE AS tz, (TIMESTAMP(6) '2025-11-20' + n * INTERVAL '1 day')::DATE AS d, INTERVAL '0 days' AS z FROM generate_series(0, 480) g(n) UNION ALL SELECT -1, NULL, NULL, NULL, INTERVAL '0 days'").await;
+        ctx.register_table("seen", Arc::new(datafusion::datasource::MemTable::try_new(seen[0].schema(), vec![seen]).unwrap())).unwrap();
+        let day = |s: &str| format!("TIMESTAMP(6) '{s}'");
+        let zoned = |s: &str| format!("(TIMESTAMP(6) '{s}')::TIMESTAMP(6) WITH TIME ZONE");
+        let (began, within, before) = (day("2026-01-01"), day("2026-01-05 03:10:00"), day("1999-01-01"));
+        let mut asked: Vec<(String, &str, Vec<String>)> = vec![];
+        for part in ["minute", "hour", "day", "week", "month", "quarter", "year", "century"] {
+            asked.push((format!("date_trunc('{part}', $)"), "ts", vec![began.clone(), within.clone(), before.clone(), day("2025-12-29"), day("2001-01-01")]));
+        }
+        asked.extend([
+            ("date_trunc('day', $)".into(), "tz", vec![zoned("2026-01-01"), zoned("2026-01-05 03:10:00")]),
+            ("date_trunc('day', $, 'America/New_York')".into(), "tz", vec![zoned("2026-01-01 05:00:00"), zoned("2026-01-05 03:10:00")]),
+            ("date_trunc('month', $)".into(), "d", vec![began.clone(), within.clone()]),
+            ("date_bin(INTERVAL '1 hour', $)".into(), "ts", vec![began.clone(), within.clone(), before.clone()]),
+            ("date_bin(INTERVAL '5 hours', $, TIMESTAMP(6) '2025-12-30 03:00:00')".into(), "ts", vec![day("2025-12-31 04:00:00"), within.clone()]),
+            ("date_bin(INTERVAL '1 month', $, TIMESTAMP(6) '2025-01-31')".into(), "ts", vec![day("2026-02-28"), day("2026-01-31"), within.clone()]),
+            ("date_bin(INTERVAL '3 months', $)".into(), "ts", vec![began.clone(), within.clone()]),
+            ("year($)".into(), "ts", vec!["2026".into(), "1999".into()]),
+            ("year($)".into(), "d", vec!["2026".into()]),
+            ("extract(year FROM $)".into(), "tz", vec!["2026".into()]),
+        ]);
+        for (cut, x, constants) in asked {
+            let worked_out = if x == "d" { "($ + z)::DATE" } else { "($ + z)" }.replace('$', x);
+            for constant in constants {
+                let filters: Vec<String> = ["=", "<>", "<", "<=", ">", ">=", "IS DISTINCT FROM", "IS NOT DISTINCT FROM"].iter().map(|op| format!("{} {op} {constant}", cut.replace('$', x))).collect();
+                let picked = |f: &str| format!("SELECT string_agg(n::VARCHAR, ' ' ORDER BY n) AS n FROM seen WHERE {f}");
+                let all = filters.iter().map(|f| format!("{} UNION ALL {}", picked(f), picked(&f.replacen(&cut.replace('$', x), &cut.replace('$', &worked_out), 1)))).collect::<Vec<_>>();
+                for (f, sql) in filters.iter().zip(&all) {
+                    let both: Vec<Vec<String>> = columns(&rows(sql).await);
+                    assert_eq!(both[0][0], both[0][1], "{f}");
+                    let plan = crate::engine::sql(&ctx, &picked(f)).await.unwrap().into_optimized_plan().unwrap().display_indent().to_string();
+                    assert!(!["date_trunc", "date_bin", "date_part", "year("].iter().any(|name| plan.contains(name)), "{f}: {plan}");
+                }
+            }
+        }
+        // (a cut of what is no column is worked out, and beside a change of the zone's clock a row at a time)
+        for (f, kept) in [("date_trunc('day', ts + z) = TIMESTAMP(6) '2026-01-01'", true), ("date_trunc('hour', tz, 'America/New_York') = (TIMESTAMP(6) '2026-11-01 06:00:00')::TIMESTAMP(6) WITH TIME ZONE", true), ("date_trunc('day', ts) = TIMESTAMP(6) '2026-01-01'", false)] {
+            let plan = crate::engine::sql(&ctx, &format!("SELECT n FROM seen WHERE {f}")).await.unwrap().into_optimized_plan().unwrap().display_indent().to_string();
+            assert_eq!(plan.contains("date_trunc"), kept, "{f}: {plan}");
         }
     }
 }

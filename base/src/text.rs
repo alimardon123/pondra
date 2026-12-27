@@ -57,12 +57,12 @@ pub fn parts(name: &str) -> Vec<String> {
     static PART: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#""(?:[^"]|"")*"|[^."\s]+"#).expect("a regex"));
     PART.find_iter(name).map(|m| match m.as_str().strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
         Some(quoted) => quoted.replace("\"\"", "\""),
-        None => m.as_str().to_lowercase(),
+        None => m.as_str().to_ascii_lowercase(),
     }).collect()
 }
 
-/// A database's name as written (`"Dev"`, `dev`): a database is named in lower case, quoted or not.
-pub fn database(name: &str) -> String { name.trim_matches('"').to_lowercase() }
+/// A database's name as written (`"Dev"`, `dev`): a database is named in lower case, quoted or not (its ASCII letters, as `ident`'s).
+pub fn database(name: &str) -> String { name.trim_matches('"').to_ascii_lowercase() }
 
 /// A list's items as written, `text` cut at its commas: not at one in a quoted name (`"Reg,ion"`) or in parentheses
 /// (`bucket(16, id)`). Trimmed, the empty ones left out. A quote inside a name (`5" pipe`) opens none, nor does one that
@@ -111,8 +111,9 @@ pub fn listed(name: &str) -> String {
 /// `names` as a list's text, which `names` reads back.
 pub fn list_of(names: &[String]) -> String { names.iter().map(|n| listed(n)).collect::<Vec<_>>().join(", ") }
 
-/// One part of a name: as written if quoted, else in lower case.
-pub fn ident(i: &ast::Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_lowercase() } }
+/// One part of a name: as written if quoted, else in lower case: its ASCII letters, as DataFusion and Postgres (a UTF-8 database)
+/// have it, so `Ödeme` is `Ödeme`.
+pub fn ident(i: &ast::Ident) -> String { if i.quote_style.is_some() { i.value.clone() } else { i.value.to_ascii_lowercase() } }
 
 /// The column that `e` is, by its last name: `region`, `c.region`, and `e.user`, which the parser reads as a call of `user` (a
 /// function of no arguments) and SQL plans as the column.
@@ -332,6 +333,12 @@ pub fn plain_lit(s: &str) -> String { format!("'{}'", ast::escape_single_quote_s
 
 pub const PUBLIC: &str = "public";
 
+/// The schema of a session's own tables and views, as Postgres names it: `pg_temp.t` (`temp.rs`).
+pub const TEMP: &str = "pg_temp";
+
+/// Where a name with no schema is looked for in a statement that names one of the session's own: there first, then in public.
+pub const TEMP_FIRST: &str = "pg_temp, public";
+
 /// A plain lower-case word (`a_1`, `_x`): a name SQL reads bare, as it is written, and the only name a function made outside
 /// SQL may have (an extension's, a Flight server's), so that a call reads it as itself.
 pub fn plain(n: &str) -> bool { n.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') }
@@ -348,7 +355,14 @@ pub fn join(schema: &str, table: &str) -> String {
 /// might be read: one too many costs nothing).
 pub fn mentions(sql: &str, t: &str) -> bool {
     let last = split(t).1.to_lowercase();
-    sql.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).any(|w| w == last)
+    each_word(&sql.to_lowercase()).any(|w| w == last)
+}
+
+/// Each word of `sql` a name may be, and, where one has a `-` in it, each side of it too: `"my-view"` is one name, and `10-f(x)` calls
+/// `f` (it was no function's name, in every release up to 0.90.2).
+fn each_word(sql: &str) -> impl Iterator<Item = &str> {
+    let whole = sql.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'));
+    whole.flat_map(|w| std::iter::once(w).chain(w.split('-').filter(move |side| side.len() < w.len()))).filter(|w| !w.is_empty())
 }
 
 /// Might `sql` read the table or view `t`: is it named where a name can be read, not as an alias after AS (`(SELECT …) AS t`)
@@ -367,7 +381,7 @@ pub fn reads(sql: &str, t: &str) -> bool {
 
 /// The words of `sql`, lower-cased, as `mentions` reads them: for asking of many names at once.
 pub fn words_of(sql: &str) -> std::collections::HashSet<String> {
-    sql.to_lowercase().split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).filter(|w| !w.is_empty()).map(str::to_string).collect()
+    each_word(&sql.to_lowercase()).map(str::to_string).collect()
 }
 
 /// The statement's first word, lowercased (`create` for `CREATE TABLE …`, past comments): what a
@@ -725,9 +739,22 @@ pub fn cast(value: ast::Expr, to: ast::DataType) -> ast::Expr {
 }
 
 /// `s` is a uuid as Postgres writes one, the only way a uuid column holds it: 36 characters, lower
-/// case, hyphens after the 8th, 12th, 16th and 20th digits.
+/// case, hyphens after the 8th, 12th, 16th and 20th digits. (Every byte is looked at, with no branch, so the compiler does
+/// sixteen at once: each write looks at every uuid it keeps.)
 pub fn is_uuid(s: &str) -> bool {
-    s.len() == 36 && s.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_digit() || (b'a'..=b'f').contains(&b) })
+    const HYPHENS: [bool; 36] = {
+        let mut at = [false; 36];
+        (at[8], at[13], at[18], at[23]) = (true, true, true, true);
+        at
+    };
+    let Ok(s) = <&[u8; 36]>::try_from(s.as_bytes()) else { return false };
+    let mut right = true;
+    for i in 0..36 {
+        let b = s[i];
+        let digit = (b.wrapping_sub(b'0') < 10) | (b.wrapping_sub(b'a') < 6);
+        right &= (HYPHENS[i] & (b == b'-')) | (!HYPHENS[i] & digit);
+    }
+    right
 }
 
 /// FNV-1a: a hash that is the same in every build and on every machine, so fingerprints, plan ids and folder names
@@ -1318,8 +1345,8 @@ pub fn folded(sql: &str) -> Option<String> {
             Token::Word(w) => {
                 let first = |(from, _): &(usize, bool)| at(*from) == Some(&Token::LBrace) && (i == from + 1 || at(i - 1) == Some(&Token::Comma));
                 key = at(i + 1) == Some(&Token::Colon) && open.last().is_some_and(first);
-                let lower = w.value.to_lowercase();
-                if w.quote_style.is_none() && lower != w.value && lower.len() == t.end - t.start && !(path || key || at(i + 1) == Some(&Token::Assignment)) {
+                let lower = w.value.to_ascii_lowercase();
+                if w.quote_style.is_none() && lower != w.value && !(path || key || at(i + 1) == Some(&Token::Assignment)) {
                     edits.push((t.start, t.end, lower));
                     let is = |words: &[&str]| words.contains(&w.value.as_str());
                     // (the type a cast is to: `CAST(x AS DATE)`)
@@ -1369,7 +1396,7 @@ fn has_capitals(code: &str, typed: bool) -> bool {
     let code = code.trim_end();
     let last = code.rsplit(apart).next().unwrap_or_default();
     let code = if typed && TYPES.contains(&last) { &code[..code.len() - last.len()] } else { code };
-    code.split(apart).any(|w| w.starts_with(|c: char| !c.is_ascii_digit()) && w.chars().any(char::is_uppercase) && !SYNTAX.contains(&w))
+    code.split(apart).any(|w| w.starts_with(|c: char| !c.is_ascii_digit()) && w.contains(|c: char| c.is_ascii_uppercase()) && !SYNTAX.contains(&w))
 }
 
 /// `sql` with each edit `(start, end, with)` (byte ranges) made, two at one place in the order given; None when two overlap.
@@ -1395,7 +1422,63 @@ pub fn spliced(sql: &str, mut edits: Vec<(usize, usize, String)>) -> Option<Stri
 /// 1 MB with an emoji in it took 1.5 s, two thirds of it in four such looks. A look may then say yes where the word goes on
 /// in such a letter (`éfrom`), and what it stands before reads the text itself: no pattern whose match is the answer
 /// belongs here.
-pub fn look(pattern: &str) -> regex::Regex { regex::Regex::new(&pattern.replace(r"\b", r"(?-u:\b)")).expect("a regex") }
+///
+/// A `\w` is any character past ASCII but whitespace, about as Postgres reads a name, and is asked for no other case: Unicode's own list of letters,
+/// folded, is most of what a regex with one or two of them costs to make (1.5 ms, 0.4 so).
+pub fn look(pattern: &str) -> regex::Regex { regex::Regex::new(&letters(&pattern.replace(r"\b", r"(?-u:\b)"))).expect("a regex") }
+
+/// `pattern` with each class that holds a `\w`, and that of a name's first letter, `[^\W\d]`, as `look` reads it. (One that says
+/// what a character is not, `[^\w]`, takes every one past ASCII: a look errs to yes.)
+fn letters(pattern: &str) -> String {
+    // (past ASCII, all but whitespace)
+    const LETTER: &str = r"A-Za-z_\x{80}-\x{84}\x{86}-\x{9F}\x{A1}-\x{167F}\x{1681}-\x{1FFF}\x{200B}-\x{2027}\x{202A}-\x{202E}\x{2030}-\x{205E}\x{2060}-\x{2FFF}\x{3001}-\x{10FFFF}";
+    let b = pattern.as_bytes();
+    let (mut out, mut from, mut i) = (String::with_capacity(pattern.len() * 2), 0, 0);
+    while i < b.len() {
+        let start = i;
+        let class = match b[i] {
+            b'\\' => {
+                i += 2;
+                (b[start + 1] == b'w').then(|| format!("(?-i:[0-9{LETTER}])"))
+            }
+            b'[' => {
+                let not = b[i + 1] == b'^';
+                i += if not { 2 } else { 1 };
+                i += usize::from(b[i] == b']'); // (a `]` first in a class is itself)
+                while b[i] != b']' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                let class = &pattern[start..i];
+                match (class.contains(r"\w"), not) {
+                    (true, true) => Some(class.replace(r"\w", "0-9A-Za-z_")),
+                    (true, false) => Some(format!("(?-i:{})", class.replace(r"\w", &format!("0-9{LETTER}")))),
+                    _ => (class == r"[^\W\d]").then(|| format!("(?-i:[{LETTER}])")),
+                }
+            }
+            _ => {
+                i += 1;
+                None
+            }
+        };
+        if let Some(class) = class {
+            out += &pattern[from..start];
+            out += &class;
+            from = i;
+        }
+    }
+    out + &pattern[from..]
+}
+
+/// Whether `sql` calls a function that is `named` (asked in lower case): the word before a `(`, with whitespace between or none. A
+/// look for one of many names, which a regex takes milliseconds to be made of.
+pub fn calls_any(sql: &str, named: impl Fn(&str) -> bool) -> bool {
+    sql.match_indices('(').any(|(at, _)| {
+        let before = sql[..at].trim_end();
+        let word = before.bytes().rev().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+        word > 0 && named(&before[before.len() - word..].to_ascii_lowercase())
+    })
+}
 
 /// A regex a statement's text is asked by, compiled only once a text may match it: one that holds none of `needs` (case
 /// aside) can't. A process of a few short statements (`pondra sql`) compiles the few its statements need, 0.3 ms each; one
@@ -1438,6 +1521,8 @@ impl Look {
     // (the regex's own methods, `None` or nothing where it wasn't asked)
     pub fn is_match(&self, sql: &str) -> bool { self.of(sql).is_some_and(|r| r.is_match(sql)) }
     pub fn find<'t>(&self, sql: &'t str) -> Option<regex::Match<'t>> { self.of(sql)?.find(sql) }
+    /// Where each of its matches starts.
+    pub fn places<'t>(&self, sql: &'t str) -> impl Iterator<Item = usize> + use<'_, 't> { self.of(sql).into_iter().flat_map(move |r| r.find_iter(sql)).map(|m| m.start()) }
     pub fn captures<'t>(&self, sql: &'t str) -> Option<regex::Captures<'t>> { self.of(sql)?.captures(sql) }
     pub fn captures_iter<'t>(&self, sql: &'t str) -> impl Iterator<Item = regex::Captures<'t>> + use<'_, 't> { self.of(sql).into_iter().flat_map(move |r| r.captures_iter(sql)) }
     pub fn replace<'t>(&self, sql: &'t str, with: &str) -> std::borrow::Cow<'t, str> { self.of(sql).map_or(std::borrow::Cow::Borrowed(sql), |r| r.replace(sql, with)) }
@@ -1522,6 +1607,57 @@ pub fn close_of(sql: &str, code: &[bool], open: usize) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// A name after a minus is a name, and one with a `-` in it is one name.
+    #[test]
+    fn a_name_is_found_beside_a_minus() {
+        for sql in ["SELECT 10-f(2)", "SELECT a-F(b)", "SELECT \"f\"-1", "SELECT f (1)-g(2)-h(3)", "SELECT 1 --f"] {
+            assert!(mentions(sql, "f") && mentions(sql, "s.f") && words_of(sql).contains("f"), "{sql}");
+        }
+        assert!(mentions("SELECT * FROM \"my-view\"", "my-view") && words_of("SELECT * FROM s.\"my-view\"").contains("my-view"));
+        assert!(!mentions("SELECT off-of(1)", "f") && !mentions("SELECT my_view", "my-view"));
+    }
+
+    /// A `look` says yes wherever its pattern as written does, and in a text all ASCII only there; `calls_any` finds the calls that a regex
+    /// of their names does.
+    #[test]
+    fn is_uuid_takes_the_one_way_alone() {
+        let right = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
+        assert!(is_uuid(right));
+        // (each byte wrong in turn: a hyphen's place holds a hyphen, a digit's a lower case digit)
+        for i in 0..36 {
+            for wrong in ['-', 'A', 'g', '/', ':', '`', ' '] {
+                let hyphen = matches!(i, 8 | 13 | 18 | 23);
+                let text: String = right.char_indices().map(|(at, c)| if at == i { wrong } else { c }).collect();
+                assert_eq!(is_uuid(&text), hyphen && wrong == '-', "{text}");
+            }
+        }
+        for text in ["", "a0eebc999c0b4ef8bb6d6bb9bd380a11", "{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1é"] {
+            assert!(!is_uuid(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_look_misses_nothing_its_pattern_finds() {
+        let patterns = [r"(?i)\bfrom\s+[\w$]+\s*\.\s*\w+", r#"(?i)(?:^|[^\w)\]"])\["#, r#"(?:([^\W\d]\w*)|[\w"')\]])\s*\.\s*[^\W\d]\w*\s*\("#, r"(?s)\b(?i:from|using)\b.*[A-Z]\w*\s*\(", r"@@\w"];
+        let pairs = patterns.map(|p| (regex::Regex::new(p).expect("a regex"), look(p)));
+        let named = regex::Regex::new(r"(?i)\b(?:len|list_sum)\s*\(").expect("a regex");
+        let pieces = ["from", "FROM ", " ", "\u{A0}", "\u{2003}", "é", "Ж", "名", "a", "B1", "_x", "$", ".", "(", ")", "[", "]", "'", "\"", "@@", "len", "LIST_sum", "using", "\n", ","];
+        let mut seed = 7u64;
+        for _ in 0..20_000 {
+            let text: String = (0..6).map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                pieces[(seed >> 33) as usize % pieces.len()]
+            }).collect();
+            for (plain, look) in &pairs {
+                let (plain, look) = (plain.is_match(&text), look.is_match(&text));
+                assert!(look || !plain, "missed: {text:?}");
+                assert!(look == plain || !text.is_ascii(), "too much: {text:?}");
+            }
+            let calls = calls_any(&text, |name| ["len", "list_sum"].contains(&name));
+            assert!(calls == named.is_match(&text) || !text.is_ascii(), "a call: {text:?}");
+        }
+    }
+
     /// A view's name where a query may read it, and where it names something else: an alias, a column's table.
     #[test]
     fn a_name_without_quotes_is_put_in_lower_case() {
@@ -1531,6 +1667,7 @@ mod tests {
             ("SELECT {A: Doc:X, B: Y}, Doc:Items[N].Name AS N, L[1:N], L[A:B], [Doc:X]", "select {A: doc:X, B: y}, doc:Items[n].Name as n, l[1:n], l[a:b], [doc:X]"),
             ("SELECT (P::JSON).Customer.Id[N], ({Key: X}).Key, {Key: X}.Key, L[I].Name, (T).Id, F(X).Y AS Z", "select (p::json).Customer.Id[n], ({Key: x}).Key, {Key: x}.Key, l[i].Name, (t).Id, f(x).Y as z"),
             ("SELECT DATE, CAST(Date AS DATE), TIME '1:00' FROM (SELECT A AS DATE) T", "select date, cast(date as date), time '1:00' from (select a as date) t"),
+            ("SELECT ÖDEME, Ödeme FROM İşler T", "select Ödeme, Ödeme from İşler t"),
             ("SELECT E'A\\n', X'FF', 0xFF, 1E5, Id", "select E'A\\n', X'FF', 0xFF, 1E5, id"),
         ] {
             assert_eq!(super::folded(sql).as_deref(), Some(want));

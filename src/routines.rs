@@ -308,8 +308,22 @@ pub async fn create(lake: &Lake, name: &str, r: Routine, replace: bool, scope: &
 /// A function by an installed extension's function's name would be replaced by it in every query that names it
 /// (`clash` refuses the other order at INSTALL).
 async fn clash(lake: &Lake, name: &str, r: &Routine) -> Result<()> {
-    let short = crate::text::split(name).1;
-    if let Some((ext, _)) = crate::extension::listed(lake).await?.into_iter().find(|(_, x)| r.kind != Kind::Procedure && x.functions.iter().any(|f| f.name == short)) {
+    if r.kind == Kind::Procedure {
+        return Ok(());
+    }
+    // (a SQL function's or macro's body takes no clause: its text is asked of no part, so a clause in it would never be read, and it
+    // would run as the text says. Refused as it is created. A procedure's body is read as it runs, and a Python one is Python)
+    if !r.python() {
+        let installed = crate::extension::read(lake).await?;
+        if let Some((word, _)) = installed.clauses.iter().find(|(w, _)| !crate::clauses::places(&r.body, w).is_empty()) {
+            return Err(crate::codes::coded("42601", format!("{name}: its body has the clause {word}, and a function's or macro's body takes no clause: make it a procedure, or put a column of that name in quotes")));
+        }
+    }
+    let (short, extensions) = (crate::text::split(name).1, crate::extension::listed(lake).await?);
+    if let Some((ext, _)) = extensions.iter().find(|(_, x)| x.has_clause(short)) {
+        return Err(crate::codes::coded("42723", format!("{name}: the extension {ext} has a clause {}; UNINSTALL it, or name this function otherwise", short.to_uppercase())));
+    }
+    if let Some((ext, _)) = extensions.iter().find(|(_, x)| x.functions.iter().any(|f| f.name == short)) {
         return Err(crate::codes::coded("42723", format!("{name}: the extension {ext} has a function {short}; UNINSTALL it, or name this function otherwise")));
     }
     Ok(())
@@ -1216,17 +1230,23 @@ pub struct Request {
     pub params: HashMap<String, Value>,
     pub views: HashMap<String, String>, // (a client's frames, by name: `FROM name` is the query)
     pub tables: Vec<(String, Vec<RecordBatch>)>,
+    /// `tables` lie in the memory of the program this node is in (`answer::Handed`), which may change or free it once it is answered:
+    /// a statement that may keep rows past its end reads a copy (`statement::ran_body`).
+    pub handed: bool,
 }
 
 impl Request {
     /// The body as it came: SQL; JSON (`{"sql": …, "params": {…}}`); or, with tables of its own,
     /// `application/vnd.pondra.request` (`request_body`: the JSON, whose `"tables"` name the Arrow IPC
     /// streams after it, in order). A body that can't be read is the caller's mistake (22P02), not the node's.
-    pub fn read(kind: &str, body: &[u8]) -> Result<Request> {
-        Self::parse(kind, body).map_err(|e| crate::codes::coded("22P02", format!("the request's body can't be read: {e:#}")))
+    pub fn read(kind: &str, body: &[u8]) -> Result<Request> { Self::read_with(kind, body, &[]) }
+
+    /// `read`, of a request whose JSON names tables that came beside it (`answer::Handed::tables`), not after it.
+    pub fn read_with(kind: &str, body: &[u8], handed: &[Vec<RecordBatch>]) -> Result<Request> {
+        Self::parse(kind, body, handed).map_err(|e| crate::codes::coded("22P02", format!("the request's body can't be read: {e:#}")))
     }
 
-    fn parse(kind: &str, body: &[u8]) -> Result<Request> {
+    fn parse(kind: &str, body: &[u8], handed: &[Vec<RecordBatch>]) -> Result<Request> {
         #[derive(Deserialize)]
         struct Head {
             sql: String,
@@ -1250,14 +1270,12 @@ impl Request {
             head.params.iter_mut().for_each(|(k, v)| if let Some(t) = sent.params.get(k) { keep_digits(v, t.get()) });
         }
         // (each name is one stream, in order: a name with no stream is a body that was cut short)
-        if head.tables.len() > streams.len() {
+        if head.tables.len() > streams.len() + handed.len() {
             return Err(anyhow::anyhow!("the request ends too soon"));
         }
-        let mut tables = vec![];
-        for (name, stream) in head.tables.into_iter().zip(streams) {
-            tables.push((name, crate::query::read_ipc(stream)?));
-        }
-        Ok(Request { sql: head.sql, params: head.params, views: head.views.into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect(), tables })
+        let rows = streams.into_iter().map(crate::answer::read_table).chain(handed.iter().map(|rows| Ok(rows.clone())));
+        let tables = head.tables.into_iter().zip(rows).map(|(name, rows)| Ok((name, rows?))).collect::<Result<_>>()?;
+        Ok(Request { sql: head.sql, params: head.params, views: head.views.into_iter().map(|(k, v)| (k.to_lowercase(), v)).collect(), tables, handed: !handed.is_empty() })
     }
 }
 
@@ -1363,7 +1381,7 @@ pub(crate) fn one_boxed<'a>(app: &'a App, sql: &'a str, who: Who, job: Option<St
 /// `stmt`, the write that `sql` was read as before it came here (`forms::write`), as `one` runs `sql`: none of the statements `one`
 /// looks for first (a transaction's word, one that commits as it goes, a locking read, a script's) is a write of rows.
 pub(crate) fn write_boxed<'a>(app: &'a App, sql: &'a str, stmt: Stmt, who: &'a Who, job: Option<String>) -> futures::future::BoxFuture<'a, Result<Answer>> {
-    Box::pin(crate::context::scope(guarded(app, who.by.as_ref(), who.scope.shows_code(), sql, Box::pin(wrote(app, sql, stmt, who, job)))))
+    Box::pin(crate::context::scope(crate::ext::anew(guarded(app, who.by.as_ref(), who.scope.shows_code(), sql, Box::pin(wrote(app, sql, stmt, who, job))))))
 }
 
 /// What the write `stmt`, `sql` parsed, answers, by who may write it.
@@ -1378,7 +1396,7 @@ async fn wrote(app: &App, sql: &str, stmt: Stmt, who: &Who, job: Option<String>)
 
 /// Run one statement here as the caller could have sent it (the audit log told: `audit.rs`).
 pub async fn one(app: &App, sql: &str, who: Who, job: Option<String>) -> Result<Answer> {
-    crate::context::scope(one_in(app, sql, who, job)).await // (each statement of a script or a procedure: read in a context of its own)
+    crate::context::scope(crate::ext::anew(one_in(app, sql, who, job))).await // (each statement of a script or a procedure: read in a context of its own)
 }
 
 async fn one_in(app: &App, sent: &str, who: Who, job: Option<String>) -> Result<Answer> {

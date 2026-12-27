@@ -227,7 +227,7 @@ pub async fn footers(lake: &Lake, table: &str, meta: &TableMeta, files: &mut [Da
 
 async fn footer(lake: &Lake, ctx: &datafusion::prelude::SessionContext, table: &str, meta: &TableMeta, mut f: DataFile) -> Result<DataFile> {
     use datafusion::parquet::arrow::arrow_reader::statistics::StatisticsConverter;
-    let url = datafusion::datasource::listing::ListingTableUrl::parse(lake.full(&f.path))?;
+    let url = crate::scan::listed(&lake.full(&f.path))?;
     let store = ctx.runtime_env().object_store(&url)?;
     let object = object_store_df::ObjectMeta { location: url.prefix().clone(), last_modified: Default::default(), size: f.bytes, e_tag: None, version: None };
     let md = datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata::new(store.as_ref(), &object).fetch_metadata().await.with_context(|| format!("{}: its Parquet footer", f.path))?;
@@ -378,6 +378,9 @@ pub struct FileCommit {
     /// engine's, a view's), so an enforced key's parents are not looked at; Some(empty) for rows checked with no key read.
     /// Looked at again once, when one let a key go since (`links::files_met`).
     pub parents: Option<BTreeMap<String, u64>>,
+    /// The COPY INTO files `added` was made of together, each one's job (the first is `job`) and its rows (`write::Files::loads`): each has its
+    /// mark and its load record in this commit. Empty: `job`'s alone.
+    pub loads: Vec<(String, u64)>,
 }
 
 impl FileCommit {
@@ -511,13 +514,23 @@ async fn file_locked_body(lake: &Lake, seq: &crate::log::Sequencer, commits: &[F
                 }
             }
             let src = Src { producer: c.producer(), seq: 1, prev: None, door: false, for_table: None, by: c.by.clone(), keys: None }; // (the job, once)
-            let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
-            marks.push(Append { table: c.table.clone(), src, batch: none, ack: tokio::sync::oneshot::channel().0, placed: None, rules: parents.clone().and_then(crate::log::Against::read_at), also: c.also.clone(), followed: None });
             // (a COPY INTO file's record and the job mark of the version it replaces: in this commit, so the file's rows and its record land together)
-            let (record, lost) = match crate::copy::load_of(&c.job) {
-                Some(load) => crate::copy::entries(lake, &load, &c.job, c.rows.unwrap_or_else(|| c.added.iter().map(|f| f.rows).sum())).await?,
-                None => (vec![], vec![]),
-            };
+            let (mut record, mut lost) = (vec![], vec![]);
+            let own = [(c.job.clone(), c.rows.unwrap_or_else(|| c.added.iter().map(|f| f.rows).sum()))];
+            for (job, rows) in if c.loads.is_empty() { &own[..] } else { &c.loads } {
+                if let Some(load) = crate::copy::load_of(job) {
+                    let (entry, old) = crate::copy::entries(lake, &load, job, *rows).await?;
+                    record.extend(entry);
+                    lost.extend(old);
+                }
+            }
+            let none = RecordBatch::new_empty(crate::answer::schema(&meta.logical_columns())?);
+            marks.push(Append { table: c.table.clone(), src, batch: none.clone(), ack: tokio::sync::oneshot::channel().0, placed: None, rules: parents.clone().and_then(crate::log::Against::read_at), also: c.also.clone(), followed: None });
+            // (the other files' of one COPY INTO loaded with it: a mark each, so one loaded meanwhile refuses them all)
+            marks.extend(c.loads.iter().skip(1).map(|(job, _)| {
+                let src = Src { producer: format!("job:{job}"), seq: 1, prev: None, door: false, for_table: None, by: c.by.clone(), keys: None };
+                Append { table: c.table.clone(), src, batch: none.clone(), ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None }
+            }));
             filings.push(Filing { table: c.table.clone(), meta, added: files, removed: gone, deleted: hit, also: record, gone: lost, by: c.by.clone() });
         }
         let hold = crate::views::holding(lake, seq, &marks).await?; // (before it is packed: `change::queue_with`)
@@ -720,7 +733,7 @@ pub async fn named(lake: &Lake, path: &str) -> Result<Vec<(String, u64)>> {
     use datafusion::arrow::array::AsArray;
     let ctx = lake.session();
     let sql = "SELECT file_path AS f, count(DISTINCT pos) AS n FROM d GROUP BY 1";
-    ctx.register_parquet("d", lake.full(path), Default::default()).await?;
+    ctx.register_parquet("d", crate::scan::as_url(&lake.full(path)), Default::default()).await?;
     let mut out = vec![];
     for b in ctx.sql(sql).await?.collect().await? {
         let f = datafusion::arrow::compute::cast(b.column(0), &DataType::Utf8)?;

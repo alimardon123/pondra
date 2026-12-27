@@ -21,8 +21,17 @@ use std::sync::Arc;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 pub mod parquet;
+
+/// What a table's indexes ask of its files (`index::built`), by stored column names: `blooms` are the columns a
+/// file carries a Bloom filter for, `words` the columns it lists the words of (Parquet writes them: `parquet::word_lists`
+/// reads them back; another format writes none, and a file with none is read whole).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Indexed { pub blooms: Vec<String>, pub words: Vec<String> }
+#[cfg(feature = "lake")]
+pub mod words; // (a text column's word lists, ADR-138: built and read by their own module; zstd comes with `lake`)
 #[cfg(feature = "vortex")]
 pub mod vortex; // (built with the `vortex` feature only)
 
@@ -36,7 +45,7 @@ pub trait TableFileFormat: Sync + std::fmt::Debug {
     fn about(&self) -> &'static str;
     /// A file of rows of `schema`, written as they come. `keys`: the columns a row is looked up by (a format that can
     /// make a lookup cheap, such as Parquet's bloom filters and small row groups, does so for them).
-    fn writer(&self, schema: SchemaRef, keys: &[String]) -> Result<Box<dyn TableWriter>>;
+    fn writer(&self, schema: SchemaRef, keys: &[String], indexed: &Indexed) -> Result<Box<dyn TableWriter>>;
     /// What a scan reads files of this format with: DataFusion's format, with the session's options.
     fn reader(&self, state: &dyn Session) -> Arc<dyn FileFormat>;
     /// `file`, to be read for only these of its rows. None: the format can't read rows by their places (a table whose
@@ -48,6 +57,20 @@ pub trait TableFileFormat: Sync + std::fmt::Debug {
     /// `scan`, if it is this format's, filtering its rows as it decodes them (a filter's columns first, the others only
     /// for the rows it keeps), when it doesn't already: what a wide scan is read with (`optimize::late`). None: as it is.
     fn filtering(&self, _scan: &DataSourceExec) -> Option<Arc<dyn ExecutionPlan>> { None }
+    /// Is at most `most` of the work left of reading `scan`, one that `filtering` gave, where the condition `keys` of its filter (its
+    /// `expression_id`: the keys a join tells it) keeps the share `kept` of its rows, lying anywhere? As the pages of its largest file tell,
+    /// and a look at some of its rows. false: its format doesn't say.
+    fn worth<'a>(&self, _scan: &'a DataSourceExec, _ctx: &'a Arc<TaskContext>, _keys: u64, _kept: f64, _most: f64) -> BoxFuture<'a, bool> { Box::pin(async { false }) }
+    /// The pages of `column` (a table's column) in `file`, as the file's own column says them: the rows a scan of `file` reads by its
+    /// range, each page's least and greatest value and its NULLs (`best_pages.rs`). None: the format says none, or not for this file.
+    fn pages<'a>(&self, _scan: &'a DataSourceExec, _ctx: &'a Arc<TaskContext>, _file: &'a PartitionedFile, _column: &'a str) -> BoxFuture<'a, Option<Pages>> { Box::pin(async { None }) }
+    /// `file`, read for only these rows of it (`ranges`: sorted by their start, together `rows`, the file's own, all of its rows
+    /// at most once). A selection it has already is intersected. None: the format can't read it so (`pages` says the same).
+    fn only(&self, _file: PartitionedFile, _ranges: &[Range<usize>], _rows: usize) -> Option<PartitionedFile> { None }
+    /// `column`'s word lists in `file` (a table's column, as `scan` names it): the file's rows in all, and where its segments lie in
+    /// the file's bytes, for `word_lists.rs` to read and decode. None: the format has none for it, or none for this file (one read
+    /// in part has none: it is read as it is).
+    fn words<'a>(&self, _scan: &'a DataSourceExec, _ctx: &'a Arc<TaskContext>, _file: &'a PartitionedFile, _column: &'a str) -> BoxFuture<'a, Option<Listed>> { Box::pin(async { None }) }
     /// Is `filter`, over a scan's rows, one that `filtering` applies in every file, or leaves whole to the plan?
     fn applies(&self, _filter: &Arc<dyn PhysicalExpr>, _schema: &Schema) -> bool { true }
     /// Its files read a block at a time by their own index, if it can (`Blocks`): what a key lookup reads. None: a lookup
@@ -154,9 +177,55 @@ pub trait Take: Sync + std::fmt::Debug {
     fn at(&self, ctx: Arc<TaskContext>, files: FileScanConfig, file: PartitionedFile, rows: Vec<usize>) -> BoxFuture<'static, datafusion::error::Result<Arc<dyn ExecutionPlan>>>;
 }
 
+/// One text column's word lists in a file (`TableFileFormat::words`): the file's rows in all, and the byte ranges of its segments,
+/// in order (each one's rows follow the one before it's), and of each one's common words alone (`words::Encoded`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub rows: usize,
+    pub segments: Vec<Range<u64>>,
+    pub common: Vec<Range<u64>>,
+    pub left: Vec<Range<usize>>, // the rows that the scan reads of it: its byte ranges', but the pages its filter's other conditions rule out
+}
+
+/// The rows that both `a` and `b`, sorted lists of ranges, have.
+pub fn both(a: &[Range<usize>], b: &[Range<usize>]) -> Vec<Range<usize>> {
+    let (mut out, mut i, mut j) = (vec![], 0, 0);
+    while i < a.len() && j < b.len() {
+        let (lo, hi) = (a[i].start.max(b[j].start), a[i].end.min(b[j].end));
+        if lo < hi {
+            out.push(lo..hi);
+        }
+        if a[i].end < b[j].end {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
 /// Every file format this build has.
 pub fn all() -> impl Iterator<Item = &'static dyn TableFileFormat> {
     crate::registry::get().find::<FileFormats>().into_iter().flat_map(|f| f.0.iter().copied())
+}
+
+/// A run of a file's rows that one column's bounds cover: the rows (counted from the file's first row), the least and greatest
+/// value among them (typed NULLs where all are NULL) and how many are NULL.
+#[derive(Debug, Clone)]
+pub struct Page {
+    pub rows: Range<usize>,
+    pub min: ScalarValue,
+    pub max: ScalarValue,
+    pub nulls: usize,
+}
+
+/// A file's pages of one column (`TableFileFormat::pages`): the file's rows in all, the blocks a scan reads of it, and the pages of
+/// those blocks' rows, in the file's order.
+#[derive(Debug, Clone)]
+pub struct Pages {
+    pub rows: usize,
+    pub blocks: usize,
+    pub pages: Vec<Page>,
 }
 
 /// The rows of a file a scan reads, by their places in it: those its deletes leave, in its range; or those at `only`.
@@ -170,10 +239,10 @@ pub struct Rows<'a> {
 /// Files of `format` at `paths` (full URLs), as one read, as DataFusion's own `read_parquet` reads Parquet ones: `schema`
 /// theirs, or none to take it from the first.
 pub async fn read(ctx: &datafusion::prelude::SessionContext, format: &dyn TableFileFormat, paths: Vec<String>, schema: Option<SchemaRef>) -> Result<datafusion::prelude::DataFrame> {
-    use datafusion::datasource::listing::{ListingTable, ListingTableConfig, ListingTableUrl};
+    use datafusion::datasource::listing::{ListingTable, ListingTableConfig};
     anyhow::ensure!(!paths.is_empty(), "no files to read");
     let state = ctx.state();
-    let urls = paths.iter().map(ListingTableUrl::parse).collect::<datafusion::error::Result<Vec<_>>>()?;
+    let urls = paths.iter().map(|p| crate::scan::listed(p)).collect::<datafusion::error::Result<Vec<_>>>()?;
     let config = ListingTableConfig::new_with_multi_paths(urls).with_listing_options(listing(format, &state));
     let config = match schema {
         Some(s) => config.with_schema(s),
@@ -208,6 +277,8 @@ pub trait TableWriter: Send {
 pub struct Finished {
     pub bytes: Vec<u8>,
     pub stats: Box<dyn FileStats + Send>,
+    /// The columns (stored names) whose word lists the file carries: those with at least one segment written.
+    pub words: Vec<String>,
 }
 
 /// What a file's format kept of its columns, as it wrote them: what the manifest's entry takes (`manifest::Seen`, `DataFile::sizes`, `DataFile::split_offsets`).
@@ -378,7 +449,7 @@ mod tests {
         fn name(&self) -> &'static str { "renamed" }
         fn ending(&self) -> &'static str { "renamed" }
         fn about(&self) -> &'static str { "renamed" }
-        fn writer(&self, schema: SchemaRef, keys: &[String]) -> Result<Box<dyn TableWriter>> { parquet::PARQUET.writer(schema, keys) }
+        fn writer(&self, schema: SchemaRef, keys: &[String], indexed: &Indexed) -> Result<Box<dyn TableWriter>> { parquet::PARQUET.writer(schema, keys, indexed) }
         fn reader(&self, state: &dyn Session) -> Arc<dyn FileFormat> { parquet::PARQUET.reader(state) }
         fn select(&self, _: PartitionedFile, _: &Rows) -> Option<PartitionedFile> { None }
     }
@@ -391,13 +462,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true)]));
         let file = |from: i64, format: &'static dyn TableFileFormat, deleted: Option<Vec<u64>>| {
-            let mut w = format.writer(schema.clone(), &[]).unwrap();
+            let mut w = format.writer(schema.clone(), &[], &Indexed::default()).unwrap();
             w.write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(from..from + 10))]).unwrap()).unwrap();
             let path = dir.join(format!("{from}.{}", format.ending()));
             std::fs::write(&path, w.finish().unwrap().bytes).unwrap();
             let key = path.to_str().unwrap().trim_start_matches('/').to_string();
             let stats = Arc::new(datafusion::common::Statistics::new_unknown(&schema));
-            crate::scan::File { key, size: std::fs::metadata(&path).unwrap().len(), rows: 10, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, bytes: None, stats, modified: None, format, groups: vec![] }
+            crate::scan::File { key, size: std::fs::metadata(&path).unwrap().len(), rows: 10, partition: vec![], deleted: deleted.map(Arc::new), range: None, only: None, bytes: None, stats, modified: None, format, groups: vec![], words: vec![] }
         };
         let files_of = |files| crate::scan::Files { store: datafusion::execution::object_store::ObjectStoreUrl::local_filesystem(), file_schema: schema.clone(), partition: vec![], files, adapter: None, row: None };
         let ctx = datafusion::prelude::SessionContext::new();
@@ -428,7 +499,7 @@ mod tests {
         let (f, schema) = (default(), Arc::new(Schema::new(vec![Field::new("i", DataType::Int64, true)])));
         let mut paths = vec![];
         for from in [0i64, 10] {
-            let mut w = f.writer(schema.clone(), &[]).unwrap();
+            let mut w = f.writer(schema.clone(), &[], &Indexed::default()).unwrap();
             w.write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values(from..from + 10))]).unwrap()).unwrap();
             let path = dir.join(format!("{from}.{}", f.ending()));
             std::fs::write(&path, w.finish().unwrap().bytes).unwrap();

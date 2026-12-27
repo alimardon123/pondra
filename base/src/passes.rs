@@ -15,6 +15,7 @@ use datafusion::sql::sqlparser::ast::{Expr, Statement};
 use datafusion::sql::sqlparser::dialect::Dialect;
 use datafusion::sql::sqlparser::parser::{Parser, ParserError};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
@@ -76,7 +77,7 @@ pub struct Pass {
     pub name: &'static str,
     pub order: u16,
     /// Lower-case words, each a trigger where it stands whole: no ASCII letter, digit or `_` just before or after it. One
-    /// written `^from` triggers only where a query may begin: first in the text or after `;`, `(` or the word AS, with
+    /// written `^from` triggers only where a query may begin: first in the text or after `;`, `(`, AS or FOR, with
     /// whitespace between (and anywhere in a text with a comment, which may stand between).
     pub words: Vec<&'static str>,
     /// Marks, each a trigger anywhere (case aside): pieces in a row, with any whitespace (or none) between two pieces,
@@ -137,6 +138,13 @@ impl Passes {
     /// Has a look (a `Wants` pass) this word alone as a mark (a language's table function, `languages.rs`)?
     pub fn marked(&self, word: &str) -> bool {
         self.all.iter().any(|p| matches!(p.run, Run::Wants(_)) && p.marks.iter().any(|m| *m == [word]))
+    }
+
+    /// What `sql` triggers, read without the table and with it: the same.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fired_both(&self, sql: &str) -> [Fired; 2] {
+        let all = self.matcher.all.get_or_init(|| Automaton::new(&self.all, |_| true));
+        [false, true].map(|table| Fired(all.fired_by(sql, table)))
     }
 
     /// The passes, in the order the front runs them.
@@ -365,8 +373,10 @@ struct Matcher {
 /// triggers.
 struct Automaton {
     patterns: Vec<&'static str>,
-    /// Quick to make, slow to read with: what a process of a few short statements asks (`pondra sql`).
-    first: OnceLock<AhoCorasick>,
+    /// The patterns that are a word, by it, and the rest by the byte each begins with (in lower case): what a process of a few
+    /// short statements is answered with (`pondra sql`), with nothing more to make.
+    words: HashMap<&'static str, Vec<usize>>,
+    marks: Vec<Vec<usize>>,
     /// A table over every state and byte, milliseconds to make: once `LEARNT` bytes were read, it is worth it.
     table: OnceLock<AhoCorasick>,
     read: AtomicUsize,
@@ -376,6 +386,9 @@ struct Automaton {
 
 /// The bytes an automaton reads before its table is made.
 const LEARNT: usize = 32 << 10;
+
+/// Whether `c` is a word's (what is past ASCII is not).
+fn in_word(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -389,10 +402,16 @@ impl Automaton {
     fn new(all: &[Pass], these: impl Fn(&Pass) -> bool) -> Automaton {
         let mut patterns: Vec<&'static str> = vec![];
         let mut what: Vec<(Kind, &'static [&'static str], u128)> = vec![];
+        let (mut words, mut marks) = (HashMap::<_, Vec<usize>>::new(), vec![vec![]; 256]);
         let mut add = |kind: Kind, first: &'static str, rest: &'static [&'static str], bit: u128| {
-            match patterns.iter().zip(&what).position(|(p, w)| p.eq_ignore_ascii_case(first) && w.0 == kind && w.1 == rest) {
-                Some(k) => what[k].2 |= bit,
+            let alike = match kind != Kind::Mark && first.bytes().all(in_word) {
+                true => words.entry(first).or_default(),
+                false => &mut marks[usize::from(first.as_bytes()[0].to_ascii_lowercase())],
+            };
+            match alike.iter().find(|&&k| patterns[k].eq_ignore_ascii_case(first) && what[k].0 == kind && what[k].1 == rest) {
+                Some(&k) => what[k].2 |= bit,
                 None => {
+                    alike.push(patterns.len());
                     patterns.push(first);
                     what.push((kind, rest, bit));
                 }
@@ -409,23 +428,35 @@ impl Automaton {
                 add(Kind::Mark, m[0], &m[1..], 1 << i);
             }
         }
-        Automaton { patterns, first: OnceLock::new(), table: OnceLock::new(), read: AtomicUsize::new(0), what }
+        Automaton { patterns, words, marks, table: OnceLock::new(), read: AtomicUsize::new(0), what }
     }
 
-    /// The automaton to read `bytes` more with. (The table is a DFA: the triggers' words fire often in a long text's strings,
-    /// and an overlapping scan of an NFA cost ~60 instructions a byte there.)
-    fn ac(&self, bytes: usize) -> &AhoCorasick {
-        let made = |kind| AhoCorasickBuilder::new().ascii_case_insensitive(true).match_kind(MatchKind::Standard).kind(Some(kind)).build(&self.patterns).expect("the passes' triggers");
-        if let Some(table) = self.table.get() {
-            return table;
+    /// Every pattern in `sql`, whichever of them overlap: its number, and where it begins and ends. By the `table`, or without it.
+    fn each(&self, sql: &str, table: bool, mut found: impl FnMut(usize, usize, usize)) {
+        let b = sql.as_bytes();
+        if table {
+            // (a DFA: the triggers' words fire often in a long text's strings, and an overlapping scan of an NFA cost ~60 instructions a byte there)
+            let made = || AhoCorasickBuilder::new().ascii_case_insensitive(true).match_kind(MatchKind::Standard).kind(Some(AhoCorasickKind::DFA)).build(&self.patterns);
+            self.table.get_or_init(|| made().expect("the passes' triggers")).find_overlapping_iter(sql).for_each(|m| found(m.pattern().as_usize(), m.start(), m.end()));
+            return;
         }
-        match self.read.fetch_add(bytes, Ordering::Relaxed) + bytes < LEARNT {
-            true => self.first.get_or_init(|| made(AhoCorasickKind::NoncontiguousNFA)),
-            false => self.table.get_or_init(|| made(AhoCorasickKind::DFA)),
+        for at in 0..b.len() {
+            for &k in &self.marks[usize::from(b[at].to_ascii_lowercase())] {
+                let end = at + self.patterns[k].len();
+                if b.get(at..end).is_some_and(|here| here.eq_ignore_ascii_case(self.patterns[k].as_bytes())) {
+                    found(k, at, end);
+                }
+            }
+            if in_word(b[at]) && (at == 0 || !in_word(b[at - 1])) {
+                let end = b[at..].iter().position(|c| !in_word(*c)).map_or(b.len(), |n| at + n);
+                self.words.get(sql[at..end].to_ascii_lowercase().as_str()).into_iter().flatten().for_each(|&k| found(k, at, end));
+            }
         }
     }
 
-    fn fired(&self, sql: &str) -> u128 {
+    fn fired(&self, sql: &str) -> u128 { self.fired_by(sql, self.table.get().is_some() || self.read.fetch_add(sql.len(), Ordering::Relaxed) + sql.len() >= LEARNT) }
+
+    fn fired_by(&self, sql: &str, table: bool) -> u128 {
         if self.patterns.is_empty() {
             return 0;
         }
@@ -435,36 +466,39 @@ impl Automaton {
             return u128::MAX;
         }
         let b = sql.as_bytes();
-        let word = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+        let word = |i: usize| b.get(i).is_some_and(|c| in_word(*c));
         let commented = std::cell::OnceCell::new(); // (whether the text has a comment, read once: `begins`)
         let mut fired = 0u128;
-        for m in self.ac(sql.len()).find_overlapping_iter(sql) {
-            let (kind, rest, bits) = self.what[m.pattern().as_usize()];
+        self.each(sql, table, |k, start, end| {
+            let (kind, rest, bits) = self.what[k];
             if fired & bits == bits {
-                continue;
+                return;
             }
-            let whole = !(m.start() > 0 && word(m.start() - 1)) && !word(m.end());
+            let whole = !(start > 0 && word(start - 1)) && !word(end);
             let hit = match kind {
                 Kind::Word => whole,
-                Kind::Start => whole && begins(sql, m.start(), || *commented.get_or_init(|| sql.contains("--") || sql.contains("/*"))),
-                Kind::Mark => follows(sql, m.end(), rest),
+                Kind::Start => whole && begins(sql, start, || *commented.get_or_init(|| sql.contains("--") || sql.contains("/*"))),
+                Kind::Mark => follows(sql, end, rest),
             };
             if hit {
                 fired |= bits;
             }
-        }
+        });
         fired
     }
 }
 
-/// Whether a query may begin at `at` in `sql` (a `^word`'s trigger): first in the text, or after `;`, `(` or the word AS,
-/// with whitespace between; anywhere in a text with a comment (`--`, `/*`: `commented`, asked once a text), which may stand
+/// Whether a query may begin at `at` in `sql` (a `^word`'s trigger): first in the text, or after `;`, `(` or the word AS or
+/// FOR (a cursor's query), with whitespace between; anywhere in a text with a comment (`--`, `/*`: `commented`, asked once a text), which may stand
 /// between, so a trigger stays a superset of where its hook reads.
 fn begins(sql: &str, at: usize, commented: impl Fn() -> bool) -> bool {
     let before = sql.get(..at).unwrap_or("").trim_end();
     let b = before.as_bytes();
-    let as_word = b.len() >= 2 && b[b.len() - 2..].eq_ignore_ascii_case(b"as") && !(b.len() > 2 && (b[b.len() - 3].is_ascii_alphanumeric() || b[b.len() - 3] == b'_'));
-    before.is_empty() || before.ends_with([';', '(']) || as_word || commented()
+    let after = |word: &[u8]| {
+        let at = b.len().checked_sub(word.len());
+        at.is_some_and(|at| b[at..].eq_ignore_ascii_case(word) && !(at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_')))
+    };
+    before.is_empty() || before.ends_with([';', '(']) || after(b"as") || after(b"for") || commented()
 }
 
 /// Whether `rest`'s pieces follow `at` in `sql`, in a row, with any whitespace or comment before each (case aside):
@@ -599,17 +633,17 @@ pub mod tests {
         assert_eq!(fired(), short);
     }
 
-    /// A word written `^from` triggers only where a query may begin: first, or after `;`, `(` or AS; anywhere once the
+    /// A word written `^from` triggers only where a query may begin: first, or after `;`, `(`, AS or FOR; anywhere once the
     /// text has a comment, which may stand between.
     #[test]
     fn a_start_word_triggers_where_a_query_begins() {
         let mut s = Passes::default();
         s.add(pass("a.first", Phase::Wants, 1, &["^from"], &[]));
         let fired = |sql: &str| s.fired(sql).has(0);
-        for sql in ["FROM t WHERE x > 1", "  from t", "SELECT 1; FROM t", "SELECT * FROM (FROM t GROUP BY g) s", "CREATE VIEW v AS\n FROM t", "WITH c AS (FROM t) FROM c", "SELECT 1 -- x\nFROM t"] {
+        for sql in ["FROM t WHERE x > 1", "  from t", "SELECT 1; FROM t", "SELECT * FROM (FROM t GROUP BY g) s", "CREATE VIEW v AS\n FROM t", "WITH c AS (FROM t) FROM c", "DECLARE c CURSOR FOR FROM t", "SELECT 1 -- x\nFROM t"] {
             assert!(fired(sql), "{sql}");
         }
-        for sql in ["SELECT * FROM t", "SELECT trim(both FROM x)", "SELECT x alias FROM t", "SELECT 1 AS has_from FROM t", "SELECT a fromage"] {
+        for sql in ["SELECT * FROM t", "SELECT trim(both FROM x)", "SELECT x alias FROM t", "SELECT 1 AS has_from FROM t", "SELECT a fromage", "SELECT x AS a_for FROM t"] {
             assert!(!fired(sql), "{sql}");
         }
     }

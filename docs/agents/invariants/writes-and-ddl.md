@@ -33,15 +33,16 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    once: every change counts".
 64. **`INSERT … VALUES` goes through the log** (`write::through_log`): a Parquet file per INSERT
    piled up (200 one-row INSERTs, 215 files), and a bucket bills and rate-limits every object.
-   Bulk `INSERT … SELECT` still writes Parquet itself (`harness.py files`).
+   Bulk `INSERT … SELECT` still writes Parquet itself (`harness.py files`), once its rows are more
+   than a few (626).
 70. **`pondra sql` takes a block of row ids from a reachable leader before a bulk INSERT writes**
    (`write::reserve`): unstamped files are rewritten by the leader to add them, which made loading
    TPC-H 4× slower on round 19 (`harness.py files`: the leader writes nothing but its commits).
 74. **A column keeps the name it was first written under** (`TableMeta::columns`); SQL's names are
    `names` and `dropped` over it (`TableMeta::logical`). Everything users write goes in by SQL's
    names and into the log by stored names (`log::pack` → `to_stored`), and a name SQL no longer
-   knows is left out — never taken for the column now stored under it (`harness.py columns`: the
-   writer from before the rename). Reads alias stored to SQL names in one place
+   knows is refused or left out (invariant 654) — never taken for the column now stored under it
+   (`harness.py columns`: the writer from before the rename). Reads alias stored to SQL names in one place
    (`query::named`, also on every node of a spread query); key ranges and file statistics stay
    in stored names (`ranges::named`).
 75. **A column's type changes in its entry alone only where it widens** (`ddl::widens`), or where its rows already read as the new
@@ -154,15 +155,18 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    leader moves the counter past those rows before the commit (`seq::cleared`: a stop after it leaves a
    gap), and back to them after it, before the transaction's locks go (`txn::commit_here`).
 235. **An index is an object, never a promise of speed** (`index.rs`, `ix/{schema.name}`): `CREATE
-   INDEX` keeps its definition (keys over stored column names, so a rename is followed), says in a
-   notice that nothing is built (files' ranges and `CLUSTER BY` are what skip data), and shares the
+   INDEX` keeps its definition (keys over stored column names, so a rename is followed), and says in a
+   notice what each file written from then on carries for it: a Bloom filter for a plain text or
+   whole-number column (`index::built`, ADR-137), nothing for the columns whose ranges already serve, an
+   expression, JSON or another method, said by name; a file written before, or with no index, is the
+   same bytes as before (`index::built`, `parquet::indexed_writer`), and shares the
    relation names of tables, views and sequences (`ddl::unclaimed`, `seq::relation`). It goes with
    its table, and with a column it names (`index::follow`, after `objects::follow`). What would be
    a promise (`USING hnsw | ivfflat | bm25`) is refused by name until it is kept; `CREATE UNIQUE
    INDEX` on columns is a UNIQUE constraint (invariant 236), on anything else refused.
    `harness.py registry`: an index through a column's rename, a table's rename and drops; refusals.
 236. **A UNIQUE holds because only the leader's check writes its table** (`constraints.rs`, ADR-057):
-   every SQL write to a table with an enforced UNIQUE goes to the change path (`write::changes`),
+   every SQL write that may give an enforced UNIQUE a value goes to the change path (`write::changes`; 664 for the others),
    whose `constraints::check` runs under the lake's lock against the table at `visible()`, and the
    sequencer takes that table's rows only from a flush the change path made (`Flush::checked`,
    never sent between nodes; the sequencer's check, `log::commit`). The other doors refuse the table by name. A
@@ -226,7 +230,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    retry, a second statement and a failover to one load; the record `ld/{folder}/{sha256(file)}` is
    written in the commit that records the file's rows, and the old version's job mark deleted there.
    Records follow the table's folder through renames, drops and clones, and go 64 days after their load
-   (`PONDRA_LOAD_RETENTION_SECS`). `harness.py loads`.
+   (`PONDRA_LOAD_RETENTION_SECS`). Small files that read alike land in one commit,
+   each with its own mark and record, all or none (invariant 630). `harness.py loads`.
 395. **RETURNING answers the rows the write worked out, never rows read back** (`returning.rs`: `wrote`
    from `write::run_listed`, `txn::autocommit_as`, `insert_as` and `txn::statement`). A change the
    leader would work out (`write::changes`) runs as a transaction of its own (`txn::alone`) in the
@@ -360,8 +365,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `write::Checked`, `constraints::held_from_now`): EXPECT's and links' ids, and one number for the CHECKs, NOT NULLs and VARCHAR(n) lengths
    (`held_to`, a length as `name\x01varchar(n)`). The leader
    refuses rows that passed others (40001). A check is put in the entry first, and the rows there are counted once the flushes before
-   it are in; it comes off where they break it or the ALTER is stopped (`constraints::kept_while`).
-   `cargo test --lib a_part_checked_before_a_check`, `a_check_added_beside_a_load`, `a_check_whose_alter_is_stopped`.
+   it are in, as of a moment taken then, never one from before; it comes off where they break it or the ALTER is stopped (`constraints::kept_while`).
+   `cargo test --lib a_part_checked_before_a_check`, `a_check_added_beside_a_load`,
+   `a_row_that_lands_before_a_rule_is_kept_is_looked_at`, `a_check_whose_alter_is_stopped`.
 537. **No commit leaves a child row whose enforced key no parent row holds** (`Part::parents`, `Written::let_go`, `Flush::children`, `links`): each side says up to which commit it read the other, and the sequencer, which orders every flush, sends back the one whose other side moved. A key made in a transaction is in no entry before its COMMIT, which proves it over both tables and its own rows (`links::proved`), says it read them whole (`Flush::children`), and writes the key and its parent's mark in one flush: the rows sequenced after it are held to them while it is still on its way (`Acked::coming`), when the catalog doesn't say so yet. A key is made with its parents' appends held, and marks them (`links::marked`). A door's rows, a bulk write's files and a COMMIT are looked up again by the node itself (`writer::looked_again`, `links::files_met`, `links::again`), from the parents as they are then, never sent again as they were. A row a change leaves with the key it had is asked of no parent (`links::Had`, as in Postgres): its old version names the parent until the new one, in one commit, does.
    `cargo test --lib a_childs_insert_and_its_parents_delete_never_both_land`, `an_update_asks_a_parent_only_for_the_keys_it_changes`, `a_flush_that_looked_in_a_child_goes_back`, `a_key_made_while_its_parent_loses_rows`, `a_doors_rows_are_looked_up_again`, `a_childs_row_and_its_parents_delete_never_both_land`.
 538. **A statement and everything its FOREIGN KEYs' actions change are one commit** (`links::follow`, `txn::acted`): the actions run in the statement's own transaction, on whichever node runs it, never in `change::run`, and a write that can't run them is refused by name while a row needs one (`Kept::unrun`). A row that comes to the child after an action read it sends the statement round again (40001, `LetGo::ran`), never past it.
@@ -371,7 +377,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 561. **A keyed write's keys are looked up again when rows came in after they were** (`log::Looked`, `Src::keys`, `Ack::met`,
    `log::met`, `txn::insert_as`, `txn::Tried::Met`): an autocommitted INSERT, UPDATE or MERGE says the commit its keys were looked
    up as of; the leader refuses its rows, unwritten, when a row of the table came after that commit (one under a key lock meets only
-   the rows of an INSERT over `LOCK_MAX`, which takes none: a COMMIT and a change the leader carries out wait for it at the gate). So two writes of one new key are refused (23505) whichever comes first, and
+   the rows of an INSERT over `LOCK_MAX`, which takes none: a change the leader carries out waits for it at the gate, and a COMMIT too or is sent back for it, 657). So two writes of one new key are refused (23505) whichever comes first, and
    a big INSERT over `LOCK_MAX` that meets one is sent again, `alone` (`Looked::alone`):
    its leader looks the keys up again and lands the rows itself (`constraints::landed_alone`), under `Sequencer::alone`'s hold, which
    ordinary appends of the table wait for and a DDL's hold or a pause sends back. That takes no lake lock, which a tiering pass
@@ -383,3 +389,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 564. **What a deferred FOREIGN KEY owes is worked out at COMMIT from the rows the transaction kept, for every DEFERRABLE key, whatever SET CONSTRAINTS said** (`links::again`, `LetGo::check`, `txn::waits`): the transaction keeps only which keys wait (`Txn::waits`), never what they owe, and a statement asks nothing of a key that waits (`Host::waits`). A transaction that switched keys off (`txn::switched_off`: DISABLE TRIGGER ALL, `session_replication_role = replica`) says so in its COMMIT (`Commit::unasked`), whose leader asks every enforced key of its rows, so none is left broken either. So a savepoint, a retry or a row moved since can't lose a check.
    `cargo test --lib a_deferred_key_is_checked_at_commit`, `what_a_deferred_key_owes_outlives_savepoints_and_races`,
    `set_constraints_immediate_looks_at_what_waits`.
+605. **What an installed extension requires is installed, at a version that fits, for as long as it is** (`extension::needs_met`, `extension::uninstall`, `ext_requires.rs`, ADR-140): the leader asks it of the catalog as it keeps or drops the record, never the node that read the file, whose catalog may lag. An INSTALL that would leave another extension's range unmet is refused as an UNINSTALL is (2BP01), a cycle too (42P17), and CASCADE takes the extensions and the objects of their kinds in one commit, so no reader sees one without what it requires. What runs an extension doesn't ask again.
+   `cargo test --lib an_extension_waits_for_what_it_requires`, `a_cascade_takes_the_objects_of_its_kinds`, `harness.py extensions`.
+626. **An `INSERT … SELECT` whose query ends within 8,192 rows and 1 MB goes into the log, by the way `VALUES` goes** (`few::came`,
+   `write::rows_or_files`, `Writer::insert`; ADR-156): on a node, by `/insert`, and from a guest or into another database (`write::prepare`).
+   Its first rows are read, and many go on as they came, so nothing is planned, read or cast twice. Its commit number is reserved only
+   once files are written (`write::Stamp`): a reservation is a commit. Whichever way, the job's one mark is `job:{job}`: a resend whose
+   rows are many by then is a duplicate still. A new way to write a query's rows asks `rows_or_files`, not `write_files`, where the
+   table is there already. `cargo test --lib few::`, `a_small_insert_of_a_query_goes_into_the_log`.
+627. **A load's plan is run by `query::plan_parts`**, a task for each of its parts, never by `execute_stream_partitioned` alone: polled where
+   the writers take them, every part was worked out on their task's one core (a load whose WHERE did the work: 1,883 ms, with 1,914 of
+   CPU; ADR-156). One node's filling of a view does take them in one task, on purpose: it runs beside the node's readers.

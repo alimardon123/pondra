@@ -1,0 +1,181 @@
+---
+title: Load a folder as files arrive
+description: Run one COPY INTO again and again. Each file in the folder goes in once, so only a new file loads.
+setup: |
+  DROP TABLE IF EXISTS readings;
+  CREATE TABLE readings (id BIGINT, sensor VARCHAR, celsius DOUBLE);
+  INSERT INTO readings VALUES (1, 'a1', 20.5), (2, 'a2', 19.0)
+---
+
+A source writes a file into a folder, and you want each file's rows in a table, once. `COPY INTO` loads the files of a
+folder into a table, and it remembers which files it has loaded. Run the same statement each night, and only the new
+file goes in.
+
+**When to use it:** a folder gets a new file each hour or day, and every file should go in exactly once.
+
+The examples start from the readings the table holds so far:
+
+```sql
+-- The readings the table holds so far
+SELECT * FROM readings ORDER BY id;
+```
+
+```text
++----+--------+---------+
+| id | sensor | celsius |
++----+--------+---------+
+| 1  | a1     | 20.5    |
+| 2  | a2     | 19.0    |
++----+--------+---------+
+```
+
+The source writes its files into `drop/`. The examples make them here and send them to the lake's own files, which is
+where a `COPY` from a client reads.
+
+```bash
+# The first day's readings, with a header line
+mkdir -p drop
+printf 'id,sensor,celsius\n3,a3,20.5\n4,a4,18.5\n' > drop/day1.csv
+
+# Send the file to the lake
+curl -s -T drop/day1.csv localhost:8080/files/drop/day1.csv
+```
+
+## Load the folder with COPY INTO
+
+`COPY INTO` names the table, then the folder. `HEADER true` takes the column names from the first line of each file, so
+their order in the file doesn't matter.
+
+```sql
+-- Load each file in the folder, once
+COPY INTO readings FROM 'drop/' (FORMAT csv, HEADER true);
+```
+
+```text
+{"rows":2,"loaded":[{"file":"files/drop/day1.csv","version":"…","rows":2}]}
+```
+
+```sql
+-- The rows now
+SELECT * FROM readings ORDER BY id;
+```
+
+```text
++----+--------+---------+
+| id | sensor | celsius |
++----+--------+---------+
+| 1  | a1     | 20.5    |
+| 2  | a2     | 19.0    |
+| 3  | a3     | 20.5    |
+| 4  | a4     | 18.5    |
++----+--------+---------+
+```
+
+## Run it again when a file arrives
+
+The next day's file lands in the folder. Run the same statement: the file that loaded is skipped, and only the new one
+goes in.
+
+```bash
+# The second day's readings
+printf 'id,sensor,celsius\n5,a5,21.0\n' > drop/day2.csv
+curl -s -T drop/day2.csv localhost:8080/files/drop/day2.csv
+```
+
+```sql
+-- Only day2.csv is new
+COPY INTO readings FROM 'drop/' (FORMAT csv, HEADER true);
+```
+
+```text
+{"rows":1,"loaded":[{"file":"files/drop/day2.csv","version":"…","rows":1}]}
+```
+
+Run it once more with nothing new in the folder, and it adds nothing. It says why:
+
+```sql
+-- Nothing new: no rows are added
+COPY INTO readings FROM 'drop/' (FORMAT csv, HEADER true);
+```
+
+```text
+{"rows":0,"loaded":[],"notice":"every file under 'drop/' was loaded before; FORCE true loads them again"}
+```
+
+## Run it on a schedule
+
+A task runs the statement on a timer, so nobody has to. This one runs at the top of every hour. The
+[tasks guide](/pondra/guides/tasks/) covers the schedules and the other ways to run a task.
+
+```sql
+-- Load the folder every hour
+CREATE TASK load_readings SCHEDULE '1 hour' AS
+  COPY INTO readings FROM 'drop/' (FORMAT csv, HEADER true);
+```
+
+```text
+{"task":"load_readings","next":…,"after":[]}
+```
+
+```sql
+-- Stop the schedule
+DROP TASK load_readings;
+```
+
+## Load a file again
+
+`FORCE true` loads a file even when it loaded before. Use it when a load went wrong and the file has to go in again.
+
+```sql
+-- Load day2.csv again, though it loaded before
+COPY INTO readings FROM 'drop/day2.csv' (FORMAT csv, HEADER true, FORCE true);
+```
+
+```text
+{"rows":1,"loaded":[{"file":"files/drop/day2.csv","version":"…","rows":1}]}
+```
+
+A file that changes under its name loads again on its own. Its rows are added to the table, and the rows it loaded
+before stay there.
+
+## See what was loaded
+
+`pondra.loads` lists the files each table has taken: one row for each file, with the rows of its last load.
+
+```sql
+-- The files readings has taken, in the order they went in
+SELECT file, rows
+FROM pondra.loads
+WHERE name = 'readings'
+ORDER BY loaded_at;
+```
+
+```text
++---------------------+------+
+| file                | rows |
++---------------------+------+
+| files/drop/day1.csv | 2    |
+| files/drop/day2.csv | 1    |
++---------------------+------+
+```
+
+## Good to know
+
+- A table that is dropped and made again starts with no files loaded, so the same folder loads into it again.
+- A value the column refuses stops the whole file: `22P02` for a value of the wrong type, and `22003` for a number too
+  big for its column. None of that file loads, and the error names the file and the line.
+- A `VARCHAR` column keeps `007` as written. An integer column reads ` 3 ` and `+1` as 3 and 1, and refuses `2.5`,
+  `1.0` and `1e3`. A `DATE` column takes a day in each form an `INSERT` takes, and drops a time and its zone. A
+  `DECIMAL` keeps every digit and rounds to its scale.
+- A JSON key that first shows up after the first 1,000 rows loads into a column of that name. A table with no such
+  column leaves the key out. In a column with a `DEFAULT`, every row takes the default, and the key's value is dropped.
+  [Files and other lakes](/pondra/guides/files-and-other-lakes/#name-a-file) shows how to name a column's type.
+- `HEADER false` matches the columns by position. `DELIMITER`, `QUOTE`, `COMMENT` and `COMPRESSION` are options of the
+  same statement, in [COPY](/pondra/sql/copy/).
+
+## Related
+
+- [Load CSV, JSON and Parquet files](/pondra/guides/load-data/): loading the files you have now, once, without a record of what loaded.
+- [Append rows from your code, once](/pondra/guides/append/): rows a program makes, where each batch goes in once.
+- [COPY](/pondra/sql/copy/): every option of `COPY INTO`, and how to write files out.
+- [Run tasks on a schedule](/pondra/guides/tasks/): the timers behind a statement that runs by itself.

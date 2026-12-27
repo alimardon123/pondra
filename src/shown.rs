@@ -1,6 +1,6 @@
 //! An operator that runs another way than the one it was made from, and is that one to everything that looks at a plan:
 //! its downcasts (`downcast_delegate`), its name, its text in EXPLAIN, its properties, its children, its estimates. So a
-//! rule that finds a better way to run a filter (`in_turn`), an aggregate (`few_groups`) or a join (`one_report`) says
+//! rule that finds a better way to run a filter (`in_turn`), or an aggregate (`few_groups`) says
 //! only how it runs (`Runs`), and what other rules, the spread steps and EXPLAIN read stays DataFusion's own operator. One
 //! that says too much of its own rows says less this way too (`Runs::properties`: `true_orders`).
 //! These rules run last, where the operators are where they will run (that of `true_orders` before the sorts are placed). What changes one afterwards (new children, a
@@ -103,6 +103,9 @@ impl ShownExec {
     /// its rows.
     pub fn as_is(plan: &Arc<dyn ExecutionPlan>) -> bool { ShownExec::is(plan).is_none_or(|s| s.runs.properties().is_some()) }
 
+    /// Whether it runs as a `T` says.
+    pub fn runs_as<T: Runs>(&self) -> bool { (self.runs.as_ref() as &dyn Any).is::<T>() }
+
     /// The operator changed to `shown`, run this way again where it can.
     fn again(&self, shown: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
         let runs = self.runs.again(&shown)?;
@@ -188,6 +191,11 @@ impl ExecutionPlan for ShownExec {
         let shown = self.shown.clone().reset_state()?;
         let runs = self.runs.reset(&shown)?;
         Ok(ShownExec::over(shown, runs))
+    }
+
+    /// (The table a recursive query's rows are in, given to the step that reads them.)
+    fn with_new_state(&self, state: Arc<dyn Any + Send + Sync>) -> Option<Arc<dyn ExecutionPlan>> {
+        self.again(self.shown.with_new_state(state)?).ok()
     }
 
     fn execute(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {

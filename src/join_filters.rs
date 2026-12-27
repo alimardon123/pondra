@@ -15,7 +15,7 @@ use datafusion::physical_expr::expressions::{lit, BinaryExpr, InListExpr, Litera
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr_common::physical_expr::snapshot_physical_expr;
 use datafusion::common::NullEquality;
-use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
+use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, DynamicFilterTracking};
 use datafusion::physical_plan::filter_pushdown::{ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation};
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
@@ -152,6 +152,13 @@ pub(crate) fn allowed(j: &HashJoinExec) -> bool {
     j.join_type().on_lr_is_preserved().1 && !(j.null_aware && nullable) && j.null_equality() == NullEquality::NullEqualsNothing && !matches!(fit(j), Fit::None)
 }
 
+/// Waits until `filter` is complete. It listens from before it looks: DataFusion's own wait (`wait_complete`) looks and then listens, and
+/// a filter completed between the two tells nobody, so that wait has no end.
+pub(crate) async fn complete(filter: &Arc<DynamicFilterPhysicalExpr>) {
+    let _listens = DynamicFilterTracking::classify(&(filter.clone() as Arc<dyn PhysicalExpr>));
+    filter.wait_complete().await;
+}
+
 /// The top of a probe side's step: it offers its join's merged filter to the scans below it, in DataFusion's Post phase
 /// of filter pushdown, as a join offers its own (`offered`), and keeps back the rows that pass none of it itself, so
 /// what a scan couldn't prune (a row group whose keys span the build's) is still not shuffled.
@@ -202,7 +209,7 @@ impl ExecutionPlan for OfferExec {
         // (its scans opened after the wait: they prune by the filter as it is then)
         let rows = futures::TryStreamExt::try_flatten(futures::stream::once(async move {
             if let Some(wait) = wait {
-                let _ = tokio::time::timeout(wait, filter.wait_complete()).await;
+                let _ = tokio::time::timeout(wait, complete(&filter)).await;
             }
             input.execute(partition, ctx)
         }));
@@ -719,6 +726,30 @@ mod tests {
         let out = filter.evaluate(&batch).unwrap().into_array(batch.num_rows()).unwrap();
         let out = out.as_any().downcast_ref::<BooleanArray>().unwrap();
         (0..out.len()).map(|i| out.is_valid(i) && out.value(i)).collect()
+    }
+
+    /// A filter completed at the very moment another thread begins to wait for it is heard of (`complete`).
+    #[tokio::test]
+    async fn a_filter_completed_as_it_is_waited_for_is_heard_of() {
+        const TIMES: usize = 20_000;
+        let filters: Arc<Vec<Arc<DynamicFilterPhysicalExpr>>> = Arc::new((0..TIMES).map(|_| Arc::new(DynamicFilterPhysicalExpr::new(vec![], lit(true)))).collect());
+        let at = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (theirs, now) = (filters.clone(), at.clone());
+        let marks = std::thread::spawn(move || {
+            for (i, f) in theirs.iter().enumerate() {
+                while now.load(std::sync::atomic::Ordering::Acquire) <= i {
+                    std::hint::spin_loop();
+                }
+                f.mark_complete();
+            }
+        });
+        let mut missed = 0;
+        for (i, f) in filters.iter().enumerate() {
+            at.store(i + 1, std::sync::atomic::Ordering::Release);
+            missed += usize::from(tokio::time::timeout(std::time::Duration::from_secs(1), complete(f)).await.is_err());
+        }
+        marks.join().unwrap();
+        assert_eq!(missed, 0, "of {TIMES}");
     }
 
     /// A Bloom filter that lets nearly every probe row through stops checking once it has seen `Tally::LOOKED` rows:

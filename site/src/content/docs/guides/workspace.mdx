@@ -1,24 +1,35 @@
 ---
 title: Run files as jobs
-description: Run the lake's SQL, Python and notebook files with parameters, from every client, on a schedule, each run logged.
+description: Run a SQL or Python file with parameters, from any client or on a schedule, and keep a log of each run.
 setup: |
+  DROP TABLE IF EXISTS orders;
   CREATE TABLE orders (day DATE, region VARCHAR, amount DOUBLE);
+after:
 ---
 
-import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+import { Aside } from '@astrojs/starlight/components';
 import Ways from '../../../components/Ways.astro';
 
-The lake's own files are a workspace. A `.sql` file, a `.py` file or a notebook kept there (the
-console's Workspace, or `PUT /files/…`) runs as a job: with parameters, from any client, on a
-schedule, and each run is logged. That is an ETL pipeline with nothing else to install. A path whose first folder is `~` or `Shared` is refused with `0A000`: 1.1 keeps those folders for each user's files and the shared folder (ADR-054), so put the file under another folder for now.
+A `.sql` file in the lake's files runs as a job: with parameters, from any client, on a schedule, and each run is logged.
+Put the file in a folder, and the lake runs it the same way for everyone. Nothing else needs installing.
+
+| You want | Use |
+|---|---|
+| a file that takes values, such as a day or a region | [A file with parameters](#a-file-with-parameters) |
+| a step written in Python | [A Python file or a notebook](#a-python-file-or-a-notebook) |
+| the same file run from your code, or from another client | [Run it from any client](#run-it-from-any-client) |
+| one file that runs others, in order | [A file that runs others](#a-file-that-runs-others) |
+| to see what ran, and whether it worked | [See the run](#see-the-run) |
+| the files kept in Git, and reviewed there | [In Git](#in-git) |
 
 ## A file with parameters
 
-Save a SQL file in the lake. `$day` and `$region` are its parameters:
+Save a SQL file in the lake. `$day`, `$region` and `$amount` are its parameters, and the file is saved under the path
+`etl/orders.sql`:
 
 ```bash
 # Save the load, and the day's totals by region
-curl -s -X PUT http://localhost:8080/files/etl/orders.sql --data-binary @- <<'EOF'
+curl -s -X PUT http://localhost:8080/files/etl/orders.sql --data-binary @- <<'SQL'
 -- Add the order
 INSERT INTO orders VALUES ($day, $region, $amount);
 
@@ -27,36 +38,38 @@ SELECT region, count(*) AS n, sum(amount) AS total
 FROM orders
 WHERE day = $day
 GROUP BY region;
-EOF
+SQL
 ```
-
-Run it with `CALL run`, naming each value:
-
-<Ways sql={`CALL run('etl/orders.sql', day => DATE '2026-09-29', region => 'west', amount => 10.5)`} />
 
 ```text
- region | n | total
---------+---+-------
- west   | 1 |  10.5
+{"path":"files/etl/orders.sql","bytes":209,"version":"…"}
 ```
 
-- **The values are bound, never pasted into the text:** `$day` is a `DATE` here, and a string with a
-  quote in it stays one string.
-- **The answer** is the last statement's.
-- **The statements run in order**, and a failure stops the file: its error names the statement.
+Run it with `CALL run`, and name each value. The file's answer is its last statement's rows:
+
+<Ways sql={`CALL run('etl/orders.sql', day => DATE '2026-09-29', region => 'west', amount => 10.5)`} after={`SELECT region, count(*) AS n, sum(amount) AS total FROM orders WHERE day = DATE '2026-09-29' GROUP BY region ORDER BY region`} />
+
+```text
++--------+---+-------+
+| region | n | total |
++--------+---+-------+
+| west   | 1 | 10.5  |
++--------+---+-------+
+```
+
+- **The values are bound, never pasted into the text.** `$day` is a `DATE` here, and a string with a quote in it stays one string.
+- **The statements run in order.** A failure stops the file, and its error names the statement.
 - **The path** is under the lake's files, with or without `files/`.
 
-## Parameters declared
+### Declare the parameters
 
-A `DECLARE PARAMETER` says what a parameter is: its type, its default, and, in the comment above
-it, what it means. A run's value takes the default's place, cast to the type; a parameter with no
-default must be given. A plain `DECLARE` is a variable of the file's own: it never shows as a
-parameter, and a run given a value for it is refused. Tools and people read the parameters with
-`pondra.parameters`:
+A `DECLARE PARAMETER` says what a parameter is: its type, its default, and the comment above it says what it means.
+A value given to a run takes the default's place. A parameter with no default must be given. A plain `DECLARE` is the
+file's own variable, and a run can't set it.
 
 ```bash
 # Save the report, with its parameters
-curl -s -X PUT http://localhost:8080/files/etl/by_region.sql --data-binary @- <<'EOF'
+curl -s -X PUT http://localhost:8080/files/etl/by_region.sql --data-binary @- <<'SQL'
 -- The day to load
 DECLARE PARAMETER $day DATE = current_date - 1;
 
@@ -71,43 +84,34 @@ SELECT count(*) AS n
 FROM orders
 WHERE day BETWEEN $since AND $day
   AND region = $region;
-EOF
+SQL
 ```
+
+`pondra.parameters` lists them, so tools and people can read what the file takes:
 
 <Ways ours sql={`SELECT name, type, "default", required, description
 FROM pondra.parameters('etl/by_region.sql')`} />
 
 ```text
- name   | type    | default          | required | description
---------+---------+------------------+----------+---------------------------
- day    | DATE    | current_date - 1 | false    | The day to load
- region | VARCHAR |                  | true     | Where the orders come from
++--------+---------+------------------+----------+----------------------------+
+| name   | type    | default          | required | description                |
++--------+---------+------------------+----------+----------------------------+
+| day    | DATE    | current_date - 1 | false    | The day to load            |
+| region | VARCHAR |                  | true     | Where the orders come from |
++--------+---------+------------------+----------+----------------------------+
 ```
 
-```sql
--- The day before, in the west
-CALL run('etl/by_region.sql', region => 'west');
+- **A `$name` the file uses and never sets** is a parameter too: required, with no type.
+- **The run's variables are its own.** A `DECLARE` in a file doesn't change the caller's variables.
 
--- The west, on a given day
-CALL run('etl/by_region.sql', region => 'west', day => '2026-09-29');
-```
+## A Python file or a notebook
 
-- **A `$name` used and never set** is a parameter too, required, with no type.
-- **The run's variables are its own:** a `DECLARE` in a file doesn't change the caller's `$day`,
-  and `$day = $day + 1` in it changes only the run's ([variables](/pondra/guides/scripts/#variables)).
-- **In Python** (a `.py` file, a notebook's cells), `pondra.vars.day` is the same value.
-
-## Python files and notebooks
-
-A `.py` file gets its parameters as variables. What it prints comes back as notices (psql shows
-them as `NOTICE`), and its last expression is the answer, as in a notebook cell. A cell marked
-`# %% tags=["parameters"]` (jupytext's and papermill's way) holds its parameters and their
-defaults: it runs first, the values given replace its names, then the rest runs; a name it doesn't
-set is refused. Its annotations and comments are what `pondra.parameters` says:
+A `.py` file gets its parameters as variables. What it prints comes back as notices, and its last expression is the
+answer, as in a notebook's cell. A cell marked `# %% tags=["parameters"]` holds the parameters and their defaults:
 
 ```bash
 # Save the script, with its parameter
-curl -s -X PUT http://localhost:8080/files/etl/score.py --data-binary @- <<'EOF'
+curl -s -X PUT http://localhost:8080/files/etl/score.py --data-binary @- <<'PY'
 # %% tags=["parameters"]
 region: str = "east"  # where the orders come from
 
@@ -115,181 +119,97 @@ region: str = "east"  # where the orders come from
 print("scoring", region)
 n = db.sql(f"SELECT count(*) AS n FROM orders WHERE region = '{region}'").item()
 {"region": region, "orders": n}
-EOF
+PY
 ```
 
 ```sql
+-- Score the west: the value replaces the default
 CALL run('etl/score.py', region => 'west');
 ```
 
-A notebook (`.ipynb`) runs its cells in order: `%%sql` cells as SQL, the others as Python, in one
-namespace for the run. Its cell tagged `parameters` (as papermill's) holds the defaults, and the
-values given replace them; its SQL cells' `DECLARE PARAMETER`s are parameters too. SQL cells take
-the values as `$name`.
+A notebook (`.ipynb`) runs its cells in order, SQL and Python, as one job. Its cell tagged `parameters` holds the
+defaults, as papermill's does, and SQL cells take the values as `$name`:
 
 ```sql norun
 -- Run a notebook, with its parameter
 CALL run('reports/weekly.ipynb', region => 'west');
-
--- Or by name: notebooks/weekly.ipynb (or, saved before versions, its newest save)
-CALL run('notebooks/weekly');
 ```
 
-<Aside>
-Python files and notebooks with Python cells run code on the node, so they need an admin token,
-as `DO` does. A writer runs SQL files, with its own rights for each statement. The node needs
-Python for them: see [Functions and procedures](/pondra/guides/functions-and-procedures/).
-</Aside>
+Python runs code on the node, so it needs an admin token and a node started with `--python`. A writer runs SQL files, with
+its own rights for each statement.
 
-## From every client
+## Run it from any client
 
-<Tabs>
-<TabItem label="Python">
-```python
-import datetime
-import pondra
+From Python, `db.run` takes the file and its values. From JavaScript, `db.run` takes the same, in an object. `CALL run`
+is the same in SQL, and in the command line `pondra run` runs a file the same way.
 
-# Connect to the node on this machine
-db = pondra.connect("http://localhost:8080")
+<Ways sql={`CALL run('etl/orders.sql', day => DATE '2026-09-29', region => 'west', amount => 10.5)`} python={`print(db.run("etl/orders.sql", day="2026-09-29", region="west", amount=10.5).rows())`} javascript={`console.log(await db.run("etl/orders.sql", {
+  day: "2026-09-29",
+  region: "west",
+  amount: 10.5,
+}));`} after={`SELECT region, count(*) AS n, sum(amount) AS total FROM orders WHERE day = DATE '2026-09-29' GROUP BY region ORDER BY region`} />
 
-# Run the file with its three parameters
-db.run("etl/orders.sql", day=datetime.date(2026, 9, 29), region="south", amount=2.0)
+```text
++--------+---+-------+
+| region | n | total |
++--------+---+-------+
+| west   | 1 | 10.5  |
++--------+---+-------+
 ```
-`db.run` runs a `.sql` file on your machine if there is one at that path, and otherwise the lake's
-file, on the node. `wait=False` starts it there and gives back its run.
-</TabItem>
-<TabItem label="JavaScript">
-```js
-import { connect } from "pondra";
 
-// Connect to the node on this machine
-const db = connect("http://localhost:8080");
+`db.run(…, wait=False)` starts the file on the node and gives back its run at once. In SQL, `pondra.start('run', 'etl/orders.sql', …)`
+does the same, and answers with the run's id.
 
-// Run the file with its three parameters
-await db.run("etl/orders.sql", { day: "2026-09-29", region: "south", amount: 2 });
-```
-</TabItem>
-<TabItem label="Postgres">
-```sql
-CALL run(
-  'etl/orders.sql',
-  day    => DATE '2026-09-29',
-  region => 'south',
-  amount => 2.0
-);
-```
-</TabItem>
-</Tabs>
+## A file that runs others
 
-MCP clients run a file through the `write` tool, with the same `CALL`.
-
-## Files that run files
-
-A file may run another with the same `CALL`, and a Python file with `pondra.run`, so SQL and Python
-chain freely:
+A file may run another with the same `CALL`, so SQL files chain. A Python file does it with `pondra.run`.
 
 ```bash
-# Save the daily batch, which runs the file twice
-curl -s -X PUT http://localhost:8080/files/etl/daily.sql --data-binary @- <<'EOF'
+# Save the daily batch, which runs the load twice
+curl -s -X PUT http://localhost:8080/files/etl/daily.sql --data-binary @- <<'SQL'
 -- Two regions, on the same day
 CALL run('etl/orders.sql', day => $day, region => 'east', amount => 1.0);
 CALL run('etl/orders.sql', day => $day, region => 'north', amount => 2.0);
-EOF
+SQL
 ```
 
-<Ways sql={`CALL run('etl/daily.sql', day => DATE '2026-09-30')`} />
-
-```python norun
-# In a .py file
-pondra.run(
-    "etl/orders.sql", day=datetime.date(2026, 9, 29), region="chain", amount=3.0
-)
-```
-
-Runs inside runs stop 16 deep, so a file that runs itself ends with an error, not a loop.
-
-## Jobs, schedules and the run log
-
-`pondra.start('run', …)` starts a file on the node and answers at once with its run's id. A task
-runs it on a schedule ([Tasks](/pondra/guides/tasks/)):
-
-```sql
--- Start a run of the file
-SELECT pondra.start(
-  'run',
-  'etl/orders.sql',
-  day    => DATE '2026-09-28',
-  region => 'later',
-  amount => 8.0
-) AS run;
-
--- A task that runs the daily batch at two, every night
-CREATE TASK nightly
-SCHEDULE 'cron 0 2 * * * UTC'
-AS CALL run('etl/daily.sql', day => current_date - 1);
-```
-
-Every run is a row of `pondra.runs`, named `files/<path>@<version>`: the file, and the version of it
-that ran. Its arguments, who ran it (a task's runs say `task:nightly`), when, and how it went are
-there too:
-
-<Ways sql={`SELECT routine, args, caller, status, error
-FROM pondra.runs
-WHERE routine LIKE 'files/%'
-ORDER BY started DESC LIMIT 5`} />
-
-- **Retried with a job, a run writes once.** Over HTTP, `POST /sql?job=…`; a task's tick has its
-  own. Each statement of the file (and of the files it runs) gets its part of the job.
-- **The version is the file's `etag`.** A file is replaced in place when saved, so the log names
-  which version ran; keep the files in git ([below](#in-git)) for their history.
-
-```sql
-DROP TASK nightly;
-```
-
-## Files that say what they use
-
-A skill, a prompt or a notebook can list the tables, views and measures it depends on as its `upstream`.
-Then `pondra.lineage` lists the file downstream of them, and a change that would break it names the file,
-as it names a view. A Markdown file says it in its front matter, the YAML block at its very top:
-
-```markdown
----
-name: revenue-report
-description: Explain this week's revenue.
-upstream: [sales.revenue, sales.orders]
----
-```
-
-An Agent Skill's `SKILL.md` takes only the skill spec's keys there, so it puts the list in the spec's
-`metadata` instead, as one text: `metadata: {upstream: "sales.revenue, sales.orders"}`. A notebook puts it
-in its own metadata: `{"metadata": {"pondra": {"upstream": ["sales.revenue"]}}}`.
-
-- **Each name** is a table or a view (`orders`, `sales.orders`), or a view's measure (`sales.revenue`: the
-  measure `revenue` of the view `sales`). Names read as SQL reads them: `Sales` is `sales`, `"Sales"` keeps
-  its case. A name the lake has no object of is said back when the file is saved (`unknown_upstream` in
-  `PUT /files`' answer), and the file is saved all the same. A table made later under that name is the
-  file's too.
-- **In `pondra.lineage`**, each name is a row from the table or view (and the measure, in
-  `source_column`) to the file's path, with `target_kind` and `how` both `file`. `pondra.depends` lists the
-  file as a reader of kind `file`.
-- **A `DROP` or a rename** of a table or view a file names is refused (`2BP01`), naming the file.
-  `DROP … CASCADE` drops the views that read it, never a file: it is refused the same way. Save the file
-  without the name, or with the new name, first:
+<Ways sql={`CALL run('etl/daily.sql', day => DATE '2026-09-30')`} after={`SELECT region, count(*) AS n, sum(amount) AS total FROM orders WHERE day = DATE '2026-09-30' AND region = 'north' GROUP BY region`} />
 
 ```text
-ERROR 2BP01: other is listed in the upstream of file files/skills/revenue/SKILL.md: take other out of the files' upstream (their front matter) first
++--------+---+-------+
+| region | n | total |
++--------+---+-------+
+| north  | 1 | 2.0   |
++--------+---+-------+
 ```
 
-Every save through Pondra keeps the list: `PUT /files`, a restore, `UNDROP FILE`, a workspace push and a git
-pull. A delete lets it go. A file written straight into the bucket says nothing until it is saved through
-Pondra, as its versions aren't kept either.
+A run that runs itself stops at 16 levels deep, with an error, rather than looping.
 
-## In git
+## See the run
 
-`pondra workspace pull DIR` writes the lake's files into a folder of your own, and `pondra workspace
-push DIR` sends back what changed there: edit them in your editor, commit them with git, review them
-in a pull request, then push them to the lake that runs them.
+Every run is a row of `pondra.runs`, named `files/<path>@<version>`: the file, and the version of it that ran. Its
+arguments, who ran it, when, and how it went are there too. A run from a task names the task as its caller, as
+`task:nightly`, and [Run tasks on a schedule](/pondra/guides/tasks/) shows how a task runs a file on a schedule.
+
+<Ways sql={`SELECT args, caller, status
+FROM pondra.runs
+WHERE routine LIKE 'files/etl/daily.sql@%'
+ORDER BY started DESC
+LIMIT 1`} />
+
+```text
++----------------------+--------+--------+
+| args                 | caller | status |
++----------------------+--------+--------+
+| {"day":"2026-09-30"} | admin  | ok     |
++----------------------+--------+--------+
+```
+
+## In Git
+
+`pondra workspace pull DIR` writes the lake's files into a folder of your own, and `pondra workspace push DIR` sends
+back what changed there. Edit the files in your editor, commit them with Git, review them in a pull request, and push
+them to the lake that runs them.
 
 ```bash
 # Copy the workspace to this folder
@@ -307,27 +227,20 @@ pulled 4, removed 0 here
 pushed 1, deleted 0 in the lake
 ```
 
-- **Each side's changes reach the other.** A pull writes the files the lake changed since the last
-  sync and removes the ones it deleted; a push sends the files changed here, new ones too, and
-  deletes there the ones deleted here.
-- **A file changed on both sides is a conflict.** It is listed, left as it is on both sides, and
-  the command exits 1. Make the two the same (or take one side's), and the next sync goes on.
-- **What the folder last agreed with the lake** is `DIR/.pondra/workspace.json`: each file's version
-  in the lake and its checksum here. A push replaces a file only if the lake still has that version
-  (`If-Match`), so nothing anyone saved since is lost. Commit it with the files, or leave it out
-  with `.gitignore`; a folder without it pulls everything again.
-- **Names starting with `.`** (`.git`, `.gitignore`, `.pondra`, the lake's kept versions) stay on
-  their own side.
-- **Without `--url`** it starts a node on the lake you name (`pondra workspace pull ws ./lake`, or
-  `s3://bucket/lake`), as `pondra run` does. With tokens, `--token` (or `PONDRA_TOKEN`) is a writer's
-  for a push.
+A file changed on both sides is listed, left as it is on both sides, and the command exits 1. Make the two the same, and
+the next sync goes on. [pondra workspace](/pondra/reference/cli/#pondra-workspace) has every option.
 
-## In the console
+## Good to know
 
-- **A SQL file's `$name`s** each get an input above the editor. **Run** sends their values with
-  the statements, bound on the node.
-- **The file's ⋯** (and a notebook's) has **Run as a job**, which saves the file and starts it on the
-  node, and **Schedule…**, which makes a task that runs it (`15 minutes`, `1 day`, or a cron line).
-- **History** (in the right pane) lists what ran, newest first, the node's runs among it. A running
-  job's row updates until it ends. Click a file's run to open the file.
-- **Jobs** (in the right pane, too) lists the schedules. Each one's ⋯ menu drops it.
+- A path whose first folder is `~` or `Shared` is refused with `0A000`: those folders hold each user's files and the shared folder.
+- A run sent with a job (`POST /sql?job=…`) writes once, even when it is sent again. Each statement of the file gets its own part of the job.
+- The version a run names is the file's `etag`. A file is replaced in place when saved, so keep the files in Git for their history.
+- A file can list the tables it uses, so that a change that would break it is refused:
+  [Files that say what they use](/pondra/guides/agents/#files-that-say-what-they-use).
+
+## Related
+
+- [Write procedures](/pondra/guides/procedures/): the same job, kept in the lake by a name of its own.
+- [Run tasks on a schedule](/pondra/guides/tasks/): the schedules that run a file.
+- [Command line](/pondra/reference/cli/): `pondra run` and `pondra workspace`, with their options.
+- [Python client](/pondra/reference/python/): every method of the Python client, `run` and `parameters` among them.

@@ -369,6 +369,10 @@ async fn own_body(lake: &Lake, sql: &str, scope: &Scope) -> Result<Own> {
         sql = std::borrow::Cow::Owned(s); // (`view_check('v')`: where a materialized view and its query differ, M3)
     }
     let sql = &*sql;
+    if crate::runs::execute_of(sql).is_some() {
+        // (`EXECUTE TASK s.t (n => 1)`: sqlparser reads a prepared statement `task` given the call `s.t(…)`, a dot call to `friendly`)
+        return Ok(Own::Answer(sql.to_string()));
+    }
     if let Some(q) = crate::routines::show(sql) {
         crate::set::may_show(lake, sql, scope).await?;
         return Ok(Own::Answer(q));
@@ -516,7 +520,7 @@ async fn relation(lake: &Lake, name: &str) -> Option<Relation<Lake>> {
         return Some(Relation::Columns(cols.into_iter().map(|(c, t)| (c, t.as_deref().and_then(Ty::of), None)).collect()));
     }
     // (a session's temporary view: its query, traced as a stored view's is)
-    if let Some((_, sql)) = crate::temp::views(name).into_iter().find(|(n, _)| n == name) {
+    if let Some(sql) = crate::temp::view(name) {
         return Some(Relation::View { sql, lake: None });
     }
     // (then the catalog's own tables, as Postgres reads `pg_catalog` before the search path: a whole row of one, as
