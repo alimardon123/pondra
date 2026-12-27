@@ -291,7 +291,7 @@ mod dialect {
             ("SELECT id FROM t LIMIT 12.5 PERCENT OFFSET 2", "SELECT id FROM t LIMIT pondra_limit_percent(12.5) OFFSET 2"),
             ("SELECT * FROM (SELECT id FROM t LIMIT 10%) s", "SELECT * FROM (SELECT id FROM t LIMIT pondra_limit_percent(10)) s"),
             ("SELECT id FROM t LIMIT 10% OFFSET 1", "SELECT id FROM t LIMIT pondra_limit_percent(10) OFFSET 1"),
-            ("SELECT id FROM t LIMIT 150%", "SELECT id FROM t LIMIT pondra_limit_percent(150)"), // (22003 at the tree pass, `limit_percent_of`)
+            ("SELECT id FROM t LIMIT 150%", "SELECT id FROM t LIMIT pondra_limit_percent(150)"), // (22003 at the tree pass, `friendly::kept_share`)
             ("SELECT x FROM t TABLESAMPLE 10%", "SELECT x FROM t TABLESAMPLE 10 PERCENT"),
             ("SELECT x FROM t TABLESAMPLE BERNOULLI (10%)", "SELECT x FROM t TABLESAMPLE BERNOULLI (10 PERCENT)"),
             ("CREATE TABLE st (s STRUCT(a INTEGER, b VARCHAR(3)), n STRUCT(\"in\" STRUCT(c INT)))", "CREATE TABLE st (s STRUCT<a INTEGER, b VARCHAR(3)>, n STRUCT<\"in\" STRUCT<c INT>>)"),
@@ -727,6 +727,7 @@ mod passes {
                 (Phase::Refuse, "dialect_stmts.refused"),
                 (Phase::Refuse, "pattern.refused"),
                 (Phase::Refuse, "create.toast"),
+                (Phase::Text, "whole_table.select"),
                 (Phase::Text, "friendly.text"),
                 (Phase::Wants, "dotted_keys.quoted"), // (a look of the front's own: a key of a JSON column or a STRUCT's field read by a dot)
                 (Phase::Wants, "collations.named"), // (a tree pass's look: COLLATE, taken, noticed or refused by its name)
@@ -1032,7 +1033,7 @@ mod log {
         /// `send`, from a door's producers (`Src::door`) when `door`, to table `t`.
         async fn send_as(&mut self, now: u64, marks: &[(&str, u64)], door: bool) -> Outcome {
             at(now);
-            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None, by: None, keys: None }), placed: None, rules: None, held: None, parents: Default::default() }).collect();
+            let parts = marks.iter().map(|(p, seq)| Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(Src { producer: p.to_string(), seq: *seq, prev: None, door, for_table: None, by: None, keys: None }), placed: None, rules: None, held: None, parents: Default::default(), locked: None }).collect();
             let (reply, answer) = oneshot::channel();
             let slot = Arc::new(tokio::sync::Semaphore::new(1)).acquire_owned().await.expect("open");
             commit(&self.lake, &mut self.next, &mut self.block, &mut self.producers, &mut self.sequences, &self.held, &mut self.written, vec![(Flush { parts, ..Default::default() }, reply)], &self.ms, slot).await.expect("a commit");
@@ -1084,7 +1085,7 @@ mod log {
 
     /// An append of one row of column `a` into `table`, from `producer`, checked against the rules of these ids (`Part::rules`).
     fn one_row(table: &str, producer: &str, ids: Option<Vec<String>>) -> Append {
-        let rules = ids.map(|ids| crate::log::Against { ids, held: 0, parents: Default::default() });
+        let rules = ids.map(|ids| crate::log::Against { ids, ..Default::default() });
         let batch = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values([1])) as ArrayRef)]).unwrap();
         Append { table: table.into(), src: Src { producer: producer.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, batch, ack: oneshot::channel().0, placed: None, rules, also: vec![], followed: None }
     }
@@ -1388,7 +1389,7 @@ mod log {
         let text = serde_json::to_string(&src(None)).unwrap();
         assert!(!text.contains("\"keys\""), "{text}");
         assert_eq!(serde_json::from_str::<Src>(&text).unwrap().keys, None);
-        let looked = serde_json::to_string(&src(Some(Looked { at: 7, unlocked: false, alone: false }))).unwrap();
+        let looked = serde_json::to_string(&src(Some(Looked { at: 7, unlocked: false, alone: false, uniques: 0 }))).unwrap();
         assert!(looked.contains(r#""keys":{"at":7}"#), "{looked}");
     }
 
@@ -1402,7 +1403,7 @@ mod log {
         lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
         let rows = |n: i64| RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef)]).unwrap();
         let append = |p: &str, keys: Option<Looked>| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys }, batch: rows(1), ack: oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
-        let looked = |at: u64, unlocked: bool| Some(Looked { at, unlocked, alone: false });
+        let looked = |at: u64, unlocked: bool| Some(Looked { at, unlocked, alone: false, uniques: 0 });
         let met = |o: &Outcome| match o {
             Outcome::Acks(a) => a.iter().map(|a| a.met).collect::<Vec<_>>(),
             _ => panic!("acks, not a retry or a refusal"),
@@ -1439,15 +1440,45 @@ mod log {
             Outcome::Acks(a) => a[0].met,
             _ => panic!("acks, not a retry or a refusal"),
         };
-        let locked = |at: u64| Some(Looked { at, unlocked: false, alone: false });
+        let locked = |at: u64| Some(Looked { at, unlocked: false, alone: false, uniques: 0 });
         let mut s = Seq::start(&lake, 0).await?;
         assert!(!met(&s.commit(pack(&lake, &[append("a", None)]).await?).await));
         assert!(!met(&s.commit(pack(&lake, &[append("b", locked(0))]).await?).await), "a row under a lock after its look doesn't meet a lock");
         assert!(!met(&s.commit(pack(&lake, &[append("c", locked(0))]).await?).await), "nor a second one");
         // (an unlocked row looked up as of now is written; a locked write looked up as of 0 then meets it, and no other row of a lock)
         let now = s.next - 1;
-        assert!(!met(&s.commit(pack(&lake, &[append("u", Some(Looked { at: now, unlocked: true, alone: false }))]).await?).await), "unlocked, looked up as of now: in");
+        assert!(!met(&s.commit(pack(&lake, &[append("u", Some(Looked { at: now, unlocked: true, alone: false, uniques: 0 }))]).await?).await), "unlocked, looked up as of now: in");
         assert!(met(&s.commit(pack(&lake, &[append("d", locked(0))]).await?).await), "met by the unlocked row");
+        done(lake, dir).await
+    }
+
+    /// Rows of a table with an enforced UNIQUE go in from a node only where the change says that it gives the UNIQUEs the table has
+    /// now no value (`Looked::uniques`): not where it says nothing, nor of the UNIQUEs it had before.
+    #[tokio::test]
+    async fn a_change_that_gives_no_unique_a_value_goes_in_from_its_node() -> Result<()> {
+        use crate::log::Looked;
+        let (dir, lake) = fresh().await?;
+        let unique = |columns: &[&str]| crate::constraints::Constraint { name: "u".into(), kind: crate::constraints::Kind::Unique, columns: columns.iter().map(|c| c.to_string()).collect(), references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Default::default() };
+        let with = |columns: &[&[&str]]| {
+            let mut m = TableMeta::with_columns(vec![("a".into(), "Int64".into()), ("b".into(), "Int64".into())]);
+            m.constraints = columns.iter().map(|c| unique(c)).collect();
+            m
+        };
+        let (one, both) = (with(&[&["a"]]), with(&[&["a"], &["b"]]));
+        assert_eq!(with(&[]).uniques(), 0);
+        assert!(one.uniques() != 0 && one.uniques() != both.uniques() && both.uniques() != with(&[&["a", "b"]]).uniques());
+        let rows = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from(vec![1])) as ArrayRef), ("b", Arc::new(Int64Array::from(vec![1])) as ArrayRef)])?;
+        let append = |p: &str, uniques: u64| Append { table: "t".into(), src: Src { producer: p.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: Some(Looked { at: 1, unlocked: false, alone: false, uniques }) }, batch: rows.clone(), ack: oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
+        lake.cat.commit(vec![(table_key("t"), json(&one))], &[]).await?;
+        let mut s = Seq::start(&lake, 0).await?;
+        let mut refused = vec![];
+        for (p, uniques) in [("a", one.uniques()), ("b", 0), ("c", both.uniques())] {
+            match s.commit(pack(&lake, &[append(p, uniques)]).await?).await {
+                Outcome::Acks(a) => refused.push(a[0].refused),
+                _ => panic!("acks, not a retry or a refusal"),
+            }
+        }
+        assert_eq!(refused, [false, true, true]);
         done(lake, dir).await
     }
 
@@ -1816,7 +1847,7 @@ mod log {
         const ROUND: u64 = 1 << 31;
         let batch = |producer: &str, prev: Option<u64>, seq: u64| {
             let src = Src { producer: producer.into(), seq, prev, door: false, for_table: None, by: None, keys: None };
-            Flush { parts: vec![Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(src), placed: None, rules: None, held: None, parents: Default::default() }], ..Default::default() }
+            Flush { parts: vec![Part { table: "t".into(), off: 0, len: 0, rows: 0, src: Some(src), placed: None, rules: None, held: None, parents: Default::default(), locked: None }], ..Default::default() }
         };
         let conflict = |o: &Outcome| matches!(o, Outcome::Acks(a) if a.iter().any(|a| a.conflict));
         for rounds in 0..2 {

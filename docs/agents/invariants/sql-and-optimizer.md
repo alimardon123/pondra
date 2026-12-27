@@ -492,6 +492,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    has it run again too. A second try for memory puts no grouping early. A page's staged INSERT goes by the types alone: what
    it has staged can't be taken back.
    `cargo test --lib a_number_past_its_type_early_has_the_statement_run_as_written`, `safe_early_by_counts_only_in_a_first_try`
+661. **A table read a second time for its keys has those the join meets** (`GroupOnlyJoined`, `optimize.rs`: a filtered table's keys
+   cut a grouping before its join). Its filter gives the same rows each time (`random() < 0.5` is another draw), and the keys
+   match as the join's do: under `IS NOT DISTINCT FROM` a NULL key's group is kept.
+   `cargo test --release --lib a_few_keys_cut_a_big_table_before_its_join`, and `tests/forms/distinct_from.slt`
 594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
    only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
    first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan
