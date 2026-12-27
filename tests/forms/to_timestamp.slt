@@ -110,7 +110,7 @@ SELECT to_timestamp(1284352323.000123)::text, to_timestamp(-1)::text, to_timesta
 query T
 SELECT array_agg(to_timestamp(n) ORDER BY id)::text FROM tts WHERE id < 3
 ----
-{"2024-01-31 10:15:30+00","1970-01-01 00:00:00+00"}
+['2024-01-31 10:15:30+00', '1970-01-01 00:00:00+00']
 
 query T
 SELECT to_json(to_timestamp(0))::text
@@ -178,6 +178,37 @@ RESET TIME ZONE
 
 statement ok
 DROP VIEW ttv
+
+# a DOUBLE's seconds to the microsecond, and UTC's name in to_char
+query TTTTTT
+SELECT to_timestamp(1706696130.123456::float8)::text, to_timestamp(0.1::float8)::text, to_timestamp(-1706696130.654321::float8)::text, to_timestamp(4102444800.000001::float8)::text, to_timestamp(1.0000005::float8)::text, to_timestamp(1.5::real)::text
+----
+2024-01-31 10:15:30.123456+00 1970-01-01 00:00:00.1+00 1915-12-02 13:44:29.34568+00 2100-01-01 00:00:00.000001+00 1970-01-01 00:00:01+00 1970-01-01 00:00:01.5+00
+
+query IT
+SELECT i, to_timestamp(1706696130 + i / 7.0::float8)::text FROM generate_series(1, 6) AS g(i) ORDER BY i
+----
+1 2024-01-31 10:15:30.142857+00
+2 2024-01-31 10:15:30.285714+00
+3 2024-01-31 10:15:30.428572+00
+4 2024-01-31 10:15:30.571428+00
+5 2024-01-31 10:15:30.714286+00
+6 2024-01-31 10:15:30.857143+00
+
+query T
+SELECT to_timestamp(x)::text FROM (VALUES (1.25::float8), (NULL), (2e9::float8)) v(x) ORDER BY x
+----
+1970-01-01 00:00:01.25+00
+2033-05-18 03:33:20+00
+NULL
+
+statement error 22008
+SELECT to_timestamp('NaN'::float8)
+
+query TTT
+SELECT to_char(TIMESTAMPTZ '2024-07-01 10:00+02', 'HH24 TZ tz OF'), to_char(TIMESTAMP '2024-07-01 10:00', 'HH24|TZ|'), to_char(DATE '2024-07-01', 'HH24|TZ|')
+----
+08 UTC utc +00 10|| 00|UTC|
 
 statement ok
 DROP TABLE tts
