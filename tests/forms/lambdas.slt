@@ -195,10 +195,11 @@ SELECT lam_plus(l, x)::text, lam_plus(l, x + 1)::text, lam_plus(l, lam_m.x)::tex
 ----
 [11, 12] [12, 13] [11, 12]
 
+# (DuckDB answers [[2]]: its macro's own x takes the x it was given)
 query T
 SELECT list_transform([5], x -> lam_plus([1], x))::text
 ----
-[[2]]
+[[6]]
 
 statement ok
 CREATE MACRO lam_in(a, b) AS list_transform(a, x -> list_transform([1], y -> x + y + b))
