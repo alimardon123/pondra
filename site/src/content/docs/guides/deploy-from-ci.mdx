@@ -195,6 +195,28 @@ release = ["test", "prod"]           # each stage takes only what the one before
 - **In an emergency**, `pondra apply prod --emergency "prod is down"` goes past it. Only whoever runs the nodes may,
   and the reason is kept.
 
+## Rehearse a release
+
+A test database drifts from production: QA adds rows, and production gets new data. To see what a release does to
+production as it is today, apply it to a fresh copy first. Name the copy in `pondra.toml`, on the server of the stage
+before production, so production's own server does no extra work:
+
+```toml
+[env.rehearsal]
+clone = "prod"
+```
+
+```bash
+pondra apply rehearsal --fresh       # the release, applied to a new copy and tested
+pondra plan prod                     # roles, grants and secrets, which no copy shows
+```
+
+- **The copy shows objects and rows**: what each step does, how long it takes on production's data, and whether the
+  tests pass after it. No file is copied.
+- **The plan on production shows the rest.** A copy on another server has none of production's users, and no copy has
+  its secrets, so only a plan of production itself says what happens to roles, grants and secrets.
+- **The rehearsal changes nothing in production**, and it isn't the approval: what waits for one is production's plan.
+
 ## Protect production
 
 On a protected database, a project's objects change only by an apply. The objects are what the project's last

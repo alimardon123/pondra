@@ -221,6 +221,14 @@ deleted when the 7 days are up. `DROP DATABASE dev PURGE` deletes it at once.
 
 ## Production on a server of its own
 
+One server is right for a small team: a branch is one statement, and `protected = true` keeps production's objects to
+applies. Give production a server of its own once one of these is true:
+
+- Someone may run code on the server, such as Python procedures, who may not read production's data. A process can read
+  what its node's key can.
+- Heavy work on branches slows production down.
+- A rule says that production's keys are held by fewer people than run the other stages.
+
 A company that keeps production apart runs it as its own server, with its own bucket. Dev and test are
 other servers. The commands are the same as on one server. `pondra.toml` gives each environment its server:
 
