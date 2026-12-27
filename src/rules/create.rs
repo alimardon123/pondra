@@ -746,6 +746,13 @@ pub struct Declared {
     pub constraints: Vec<Constraint>,
 }
 
+/// A CHECK said NOT ENFORCED was enforced: refused, with what lets such rows in. So is one with a clause that its functions don't take.
+pub(crate) fn check_enforced(k: &ast::CheckConstraint) -> Result<()> {
+    let e = || crate::text::print(&*k.expr);
+    ensure!(k.enforced != Some(false), crate::codes::coded("0A000", format!("CHECK ({}) NOT ENFORCED isn't taken: write CONSTRAINT name EXPECT ({}), which lets the rows in and counts those that break it, or leave the CHECK out", e(), e())));
+    crate::dropped_clauses::refused_in(&k.expr)
+}
+
 /// What `c` declares (see `Declared`). Its refusals are the node's, with the same codes and words.
 pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
     if c.on_commit.is_some() && !c.temporary {
@@ -767,6 +774,11 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
     let enforced = of_table.chain(of_columns).find(|(pk, _)| !informational(&pk.characteristics));
     if let Some((pk, _)) = enforced {
         deferred(&pk.characteristics)?;
+    }
+    // (a table made of its columns: one of a query, a file or another table has them from there)
+    let (listed, elsewhere) = (|k: &str| c.columns.iter().any(|c| ident(&c.name) == k), c.columns.is_empty() || c.query.is_some() || c.like.is_some() || c.clone.is_some());
+    if let Some(k) = key.iter().find(|k| !elsewhere && !listed(k)) {
+        return Err(crate::codes::coded("42703", format!("column \"{k}\" named in key does not exist")));
     }
     let key_name = enforced.and_then(|(pk, before)| pk.name.as_ref().or(before)).map(ident).unwrap_or_default();
     let identity: BTreeMap<String, Identity> = c.columns.iter().filter_map(|c| identity_of(c).transpose().map(|i| i.map(|i| (ident(&c.name), i)))).collect::<Result<_>>().map_err(definition)?;
@@ -793,12 +805,14 @@ pub fn declared(c: &ast::CreateTable) -> Result<Declared> {
     for col in &c.columns {
         for o in &col.options {
             if let ast::ColumnOption::Check(k) = &o.option {
+                check_enforced(k)?;
                 check(k.name.as_ref().or(o.name.as_ref()), &k.expr)?;
             }
         }
     }
     for k in &c.constraints {
         if let ast::TableConstraint::Check(k) = k {
+            check_enforced(k)?;
             check(k.name.as_ref(), &k.expr)?;
         }
     }
@@ -1026,6 +1040,9 @@ pub(crate) fn rule_at(w: &Words, k: usize) -> Result<Option<Rule>> {
     let close = w.close(at + 1).with_context(|| format!("{said} (…): the condition in parentheses"))?;
     ensure!(close > at + 2, "{said} (…): a condition");
     let check = crate::grouping::expression(w.text(at + 2, close - 1)).into_owned(); // (grouped once, here: every write runs it)
+    if let Ok(e) = crate::parsed::expression(&check) {
+        crate::dropped_clauses::refused_in(&e)?;
+    }
     if !(w.word(close + 1) == "ON" && w.word(close + 2) == "VIOLATION") {
         return Ok(Some(Rule { name, on, check, span: (k, close), open: at, said: false }));
     }
