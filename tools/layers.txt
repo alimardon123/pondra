@@ -527,6 +527,7 @@ node hosts
 page hosts
 peers hosts
 project hosts
+stages hosts
 reset hosts
 service hosts
 shell hosts

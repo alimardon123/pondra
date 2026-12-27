@@ -588,6 +588,22 @@ fn revoke(sql: &str) -> String {
     format!("REVOKE {body} FROM {}{rows}", sql[at..].trim()[2..].trim())
 }
 
+/// Who a grant is to, each on its own: bi and ann of `SELECT ON t TO bi, ann WHERE …` (its name: the words after GRANT).
+fn grantees(name: &str) -> Vec<String> {
+    let whole = format!("GRANT {name}");
+    let grant = crate::users::rows_of(&whole).map_or(whole.as_str(), |(grant, _)| grant);
+    let at = grant.to_lowercase().rfind(" to ").map_or(grant.len(), |at| at + 4);
+    grant[at..].trim().trim_end_matches(';').split(',').map(|g| g.trim().to_lowercase()).collect()
+}
+
+/// What takes a pruned grant away: its REVOKE, then again each grant the project still gives the same user. Two grants may share a
+/// right (`GRANT SELECT ON t`, edited to `GRANT SELECT, INSERT ON t`), and the REVOKE of one takes the other's share with it.
+fn ungranted(name: &str, objects: &[Declared]) -> Vec<String> {
+    let whose = grantees(name);
+    let kept = objects.iter().filter(|d| d.kind.is("grant") && grantees(&d.name).iter().any(|g| whose.contains(g)));
+    std::iter::once(revoke(&format!("GRANT {name}"))).chain(kept.map(|d| d.sql.clone())).collect()
+}
+
 // ---------------------------------------------------------------- the database as files
 
 /// An object as the database has it: its statement as `export` writes it.
@@ -1116,13 +1132,14 @@ pub(crate) async fn plan(lake: &Lake, p: &Project, prune: bool, branch: bool, sc
             continue; // (not in the database's secrets: a DROP SECRET of it would fail)
         }
         gone.push(match prune {
-            true => Step { mark: "-", change: "drop", kind: word.into(), name: name.into(), what: "dropped: no longer in the project".into(), drift: false, replaced: None, was: None, sql: vec![kind.drop(name)] },
+            true => Step { mark: "-", change: "drop", kind: word.into(), name: name.into(), what: "dropped: no longer in the project".into(), drift: false, replaced: None, was: None, sql: if word == "grant" { ungranted(name, &p.objects) } else { vec![kind.drop(name)] } },
             false => Step { mark: "!", change: "keep", kind: word.into(), name: name.into(), what: "no longer in the project: kept (prune drops it)".into(), drift: false, replaced: None, was: None, sql: vec![] },
         });
     }
     gone.reverse(); // (what was made last goes first)
     if prune {
         gone = readers_first(lake, gone).await?;
+        gone.sort_by_key(|s| s.kind != "grant"); // (a grant before the table or the role it names: gone first, its REVOKE finds nothing)
     }
     steps.extend(gone);
     // In the order they run: what is added (objects made, tables' columns, enum labels), then the migrations
@@ -1452,7 +1469,7 @@ pub async fn ask(app: &App, verb: Verb, ask: Ask, who: Who) -> Result<Value> {
         return crate::status::status(app, &ask, who).await;
     }
     if verb == Verb::Capture {
-        return crate::status::capture(app, &ask, who).await; // (it asks for its own authorization, as an apply does)
+        return crate::status::capture(app, &ask, who).await; // (it asks for its own rights: a reader's, and APPLY's only for a migration)
     }
     // (an apply asked by its plan's id alone applies the plan kept waiting or approved: its files, env and the rest as it kept them)
     let kept_id = match verb {
@@ -1823,9 +1840,9 @@ async fn statements(app: &App, p: &Project, plan: &Plan, record: &mut Record, wh
         } else {
             for (j, sql) in s.sql.iter().enumerate() {
                 match script(app, sql, &values, who.clone(), Some(format!("{job}:b{i}.{j}"))).await {
-                    // (an apply before this one took the grant away and failed at a later step: said, with the grants that
-                    // stand, never refused for good)
-                    Err(e) if s.kind == "grant" && s.change == "drop" && crate::codes::of(&e) == "42704" => {
+                    // (an apply before this one took the grant away and failed at a later step, or what it was on or to was dropped
+                    // outside an apply: said, with the grants that stand, never refused for good)
+                    Err(e) if s.kind == "grant" && s.change == "drop" && matches!(crate::codes::of(&e), "42704" | "42P01" | "3F000" | "42883") => {
                         what = Some(format!("gone already: {}", crate::codes::words(&e)));
                     }
                     ran => drop(ran.with_context(|| format!("{} {}: {}", s.kind, s.name, first_line(sql)))?),
@@ -1970,6 +1987,7 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
     let v = rows_json(&rows, 1)?.into_iter().next().unwrap_or_default();
     let folder = crate::lake_files::under_files(v["folder"].as_str().unwrap_or_default())?;
     crate::files::shown(&folder, &who.scope)?;
+    let commit = commit_for(app, folder.trim_end_matches('/'), v["commit"].as_str()).await?;
     let folder = format!("{}/", folder.trim_end_matches('/'));
     let mut files = BTreeMap::new();
     use futures::TryStreamExt;
@@ -1989,9 +2007,30 @@ pub async fn call(app: &App, name: &str, args: &[datafusion::sql::sqlparser::ast
         files.insert(rel, String::from_utf8(app.lake.object(&path).await?.to_vec()).with_context(|| format!("{path} isn't text"))?);
     }
     ensure!(files.contains_key("pondra.toml"), crate::codes::coded("22023", format!("{folder} holds no pondra.toml: a project's folder (pondra export, or pondra init)")));
-    let a = Ask { files, env: v["env"].as_str().map(String::from), commit: v["commit"].as_str().map(String::from), test: v["test"] == true, prune: v["prune"] == true, ..Default::default() };
+    let a = Ask { files, env: v["env"].as_str().map(String::from), commit, test: v["test"] == true, prune: v["prune"] == true, ..Default::default() };
     let out = ask(app, verb, a, who).await?;
     answer(verb, &out)
+}
+
+/// The commit a CALL apply is of: a Git folder's own (`git::commit_of`), and a `commit` the caller gives must be it (a prefix
+/// of 7 or more characters will do). A folder that isn't a Git folder has none to give.
+async fn commit_for(app: &App, folder: &str, asked: Option<&str>) -> Result<Option<String>> {
+    match (crate::git::commit_of(&app.lake, folder).await?, asked) {
+        (Some(own), Some(asked)) => {
+            ensure!(same_commit(&own, asked), crate::codes::coded("22023", format!("commit {asked} isn't {folder}'s commit, {own}: leave commit out, or give that one")));
+            Ok(Some(own))
+        }
+        (Some(own), None) => Ok(Some(own)),
+        (None, Some(_)) => bail!(crate::codes::coded("22023", format!("commit is the Git folder's own (git_checkout makes one): {folder} isn't one"))),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Whether the caller's commit is the folder's, without either's `-dirty` end: a prefix of 7 or more characters will do.
+fn same_commit(own: &str, asked: &str) -> bool {
+    let id = |c: &str| c.strip_suffix("-dirty").unwrap_or(c).to_string();
+    let (own, asked) = (id(own), id(asked));
+    asked.len() >= 7 && own.starts_with(&asked)
 }
 
 /// What an expression of a CALL is, as text (`plan => 'id'`, `'id'`): evaluated here, as the caller.
@@ -2262,6 +2301,9 @@ mod tests {
         // (a table after the table its FOREIGN KEY references, written before it or not)
         let all = ordered(vec![d("table", "orders", "CREATE TABLE orders (c INT REFERENCES customers NOT ENFORCED)"), d("table", "customers", "CREATE TABLE customers (id INT PRIMARY KEY)")]);
         assert_eq!(all.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["customers", "orders"]);
+        let declared = |sql: &str| Declared { kind: Kind::Grant, name: sql[6..].into(), sql: sql.into(), file: String::new(), print: String::new() };
+        let now = ["GRANT SELECT, INSERT ON t TO bi", "GRANT SELECT ON t TO ann", "GRANT SELECT ON o TO Ann, bi WHERE to_whom = 'x to y'"].map(declared);
+        assert_eq!(ungranted("SELECT ON t TO bi", &now), ["REVOKE SELECT ON t FROM bi", now[0].sql.as_str(), now[2].sql.as_str()], "what bi is still given is given again");
         assert_eq!(revoke("GRANT SELECT ON TABLE t TO analyst"), "REVOKE SELECT ON TABLE t FROM analyst");
         assert_eq!(revoke("GRANT SELECT ON TABLE t TO analyst WHERE note = 'to do'"), "REVOKE SELECT ON TABLE t FROM analyst WHERE note = 'to do'", "that filter's grant only");
         assert_eq!(or_replace("CREATE VIEW v AS SELECT 1"), "CREATE OR REPLACE VIEW v AS SELECT 1");

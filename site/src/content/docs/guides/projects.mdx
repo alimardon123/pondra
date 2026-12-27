@@ -142,6 +142,8 @@ pondra apply --url http://127.0.0.1:8080
 A project kept in the workspace applies from SQL too: `CALL plan('shop', env => 'prod')` lists the plan as rows,
 and `CALL apply('shop', env => 'prod', test => true)` applies it.
 
+In a folder that `git_checkout` made, the commit an apply is of is that folder's own, so a `commit` given must be it (or a prefix of 7 characters or more); a folder that isn't a Git folder takes none.
+
 ## Tests
 
 `tests/` holds queries. Each should return no rows: any row it returns is a failure. A test runs on the live

@@ -460,6 +460,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod literals;
 #[cfg(feature = "doors")] mod ci;
 #[cfg(feature = "doors")] mod project;
+#[cfg(feature = "doors")] mod stages;
 #[cfg(feature = "lake")] mod protect;
 #[cfg(feature = "lake")] mod query;
 #[cfg(feature = "lake")] mod readings;
