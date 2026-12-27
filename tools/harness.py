@@ -6906,13 +6906,31 @@ def changes():
         r = c.getresponse()
         while len(watched) < 2:
             watched.append(json.loads(r.readline()))
+    # the same from the statement, a follower's and the leader's: one from now on, one with the rows there are first
+    said = {"now": [], "all": []}
+    def statement(port, sql, rows, most):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+        c.request("POST", "/sql?format=ndjson", sql)
+        r = c.getresponse()
+        while len(rows) < most:
+            rows.append(json.loads(r.readline()))
+        c.close()
+    there = len(want())
+    listening = [threading.Thread(target=statement, args=(A.port + 1, "WATCH acct SINCE 'now'", said["now"], 2)),
+                 threading.Thread(target=statement, args=(A.port, "WATCH acct", said["all"], there + 2))]
     w = threading.Thread(target=watch)
-    w.start()
+    for t in (w, *listening):
+        t.start()
     time.sleep(0.5)
     one = sorted(model)[0]
     q(f"UPDATE acct SET owner = 'w' WHERE id = {one}", 2)
     model[one][0] = "w"
-    w.join(60)
+    for t in (w, *listening):
+        t.join(60)
+    told = lambda rows: [(r["_change_type"], r["_row_id"], r["owner"]) for r in rows]
+    checks["WATCH t: the rows there are, then an UPDATE as its old and new versions, on the leader; SINCE 'now' on a follower: the UPDATE alone"] = \
+        told(said["now"]) == told(watched) == told(said["all"][there:]) and replay(said["all"]) == (True, [(r["id"], r["owner"], r["bal"]) for r in want()]) \
+        and all(r["_change_type"] == "insert" for r in said["all"][:there])
     checks["/watch?changes=true: an UPDATE as its old and new versions"] = [r["_change_type"] for r in watched] == ["update_preimage", "update_postimage"] \
         and watched[0]["_row_id"] == watched[1]["_row_id"] and watched[1]["owner"] == "w"
     # who made it (W1 P4): both rows name the statement's user; `/watch` leaves a NULL key out of its line, so read with `.get`
@@ -18438,8 +18456,8 @@ def guarded():
         except Exception as e:
             out["ended"] = time.monotonic()
             out["error"] = f"{type(e).__name__}: {e}"
-    h3 = {"watch": {}, "live, dropped": {}, "live, no superuser": {}, "flight follow": {}}
-    for name, auth, path, method, body in (("watch", hana, "/watch/stock", "GET", None), ("live, dropped", ivo, "/live", "POST", live_sql),
+    h3 = {"watch": {}, "WATCH": {}, "live, dropped": {}, "live, no superuser": {}, "flight follow": {}}
+    for name, auth, path, method, body in (("watch", hana, "/watch/stock", "GET", None), ("WATCH", hana, "/sql?format=ndjson", "POST", b"WATCH stock"), ("live, dropped", ivo, "/live", "POST", live_sql),
                                            ("live, no superuser", jon, "/live", "POST", live_sql)):
         threading.Thread(target=open_log, args=(P, auth, h3[name], path, method, body), daemon=True).start()
     threading.Thread(target=follow, args=(hana, h3["flight follow"]), daemon=True).start()
@@ -18456,7 +18474,7 @@ def guarded():
     ask(P, "INSERT INTO stock VALUES (12, 1.0)", auth=boss)  # (the no-longer-superuser's next answer is refused; the consumer's next fetch)
     until(lambda: all("ended" in s for s in h3.values()), True, 20)
     h3_ended = {k: round(s["ended"] - t0, 1) for k, s in h3.items() if "ended" in s}
-    h3_cause = {"watch": "REVOKE", "flight follow": "REVOKE", "live, dropped": "DROP"}  # (the statement that ends each)
+    h3_cause = {"watch": "REVOKE", "WATCH": "REVOKE", "flight follow": "REVOKE", "live, dropped": "DROP"}  # (the statement that ends each)
     h3_after = {k: round(h3[k]["ended"] - h3_sent[q], 3) for k, q in h3_cause.items() if "ended" in h3[k]}
     kafka_after = fetched()
     kc.close()
@@ -18470,7 +18488,7 @@ def guarded():
     # (each is asked again the moment the lake's rights move, a second at most, not every 5 s whether or not they did: 11-08 M7.
     # The no-longer-superuser's live query ends at its next answer, which the INSERT 6 s on brings)
     checks["/watch, a live query and Flight's follow stream end within 2.5 s of the REVOKE or DROP USER that ends their sign-in (11-08 M7)"] = \
-        h3_flowing is True and all(h3_ended.get(k, 99) <= 2.5 for k in ("watch", "live, dropped", "flight follow"))
+        h3_flowing is True and all(h3_ended.get(k, 99) <= 2.5 for k in ("watch", "WATCH", "live, dropped", "flight follow"))
     checks["/watch, a live query and Flight's follow stream end with the commit of the REVOKE or DROP USER that ends their sign-in: within 0.5 s of the statement, not at a poll (step 6 piece 4)"] = \
         h3_flowing is True and set(h3_after) == set(h3_cause) and all(v <= 0.5 for v in h3_after.values())
     # M8: a joined page's own statements are written by its node, as the sign-in's (`POST /cluster/records`, page_records.rs): a
