@@ -210,8 +210,17 @@ An answer of 1 MB or more comes in pieces, as the node writes it, so neither sid
 
 ### Know that it is whole
 
-If the query fails after its first piece, the node cuts the connection, so a program never takes half an answer for a
-whole one. Send `TE: trailers` to be told why instead. The body then ends as usual, and these come after it:
+If the query fails after its first piece, the last line says why, and then the node cuts the connection, so a program never
+takes half an answer for a whole one. This is the last line of a query that divided by zero in a later row:
+
+```text
+x-pondra-error: {"status": 400, "sqlstate": "22012", "error": "Divide by zero error"}
+```
+
+No whole answer ends with such a line. If your program looks for it, send `x-pondra-late-error: in-body`, and the body ends
+as usual after the line. The Python and JavaScript clients do so, and raise their usual error.
+
+Send `TE: trailers` to be told why in HTTP's own way. The body then ends as usual, and these come after it:
 
 | Trailer | What it says |
 |---|---|
