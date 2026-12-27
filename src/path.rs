@@ -1034,8 +1034,8 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// `pondra_at(t, version => …)` (`past_names::at`'s reading of `t AT (…)`) and `changes(t)`: `t`, a name or a string, is the
-    /// first argument.
+    /// `pondra_at(t, version => …)` (`past_names::at`'s reading of `t AT (…)`), `pondra_watch(t)` (`WATCH t`'s) and `changes(t)`:
+    /// `t`, a name or a string, is the first argument.
     fn at(&mut self, a: &mut ast::TableFunctionArgs) {
         let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) = a.args.first_mut() else { return };
         let mut name = match e {
@@ -1152,7 +1152,7 @@ impl VisitorMut for Walk<'_> {
                 None => {
                     self.name(name, Fam::Relation, false);
                 }
-                Some(a) if name.0.len() == 1 && crate::text::object(name) == "pondra_at" => self.at(a),
+                Some(a) if name.0.len() == 1 && matches!(crate::text::object(name).as_str(), "pondra_at" | "pondra_watch") => self.at(a),
                 Some(a) => {
                     // (`json_populate_recordset(NULL::t, x)`: a table's columns)
                     if let Some((table, _)) = crate::pg_json_sets::row_of(name, &mut a.args) {
@@ -1678,6 +1678,7 @@ mod tests {
             ("SELECT nextval('s'::regclass), currval('s')", "SELECT nextval('crm.s'::REGCLASS), currval('crm.s')"),
             ("SELECT pg_catalog.setval('s', 3, true)", "SELECT pg_catalog.setval('crm.s', 3, true)"), // (as a dump says it)
             ("SELECT id FROM changes(t), changes('u'), changes(public.t)", "SELECT id FROM changes(crm.t), changes('crm.u'), changes(public.t)"),
+            ("WATCH t SINCE 41", "SELECT * FROM pondra_watch(crm.t, since => 41)"),
         ] {
             assert_eq!(rewrite(&crm, &has, sql), said);
         }
