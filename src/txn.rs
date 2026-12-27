@@ -6139,7 +6139,7 @@ async fn lock_select(app: &crate::app::App, (level, ro, snapshot): (Level, bool,
     }
     let mut tables = vec![];
     for source in locked_tables(q)? {
-        tables.push(Locking::of(lake, source, snapshot, who).await?);
+        tables.push(Locking::of(lake, source, snapshot, to, who).await?);
     }
     let metas: Vec<_> = tables.iter().map(|t| t.stored.logical_ref()).collect();
     let named: Vec<(&str, &TableMeta)> = tables.iter().zip(&metas).map(|(t, m)| (t.name.as_str(), &**m)).collect();
@@ -6331,7 +6331,7 @@ struct Locking {
 
 impl Locking {
     /// `table`, as commit `at` holds it for a read that asks.
-    async fn of(lake: &Lake, Named { table, known, columns }: Named, at: u64, who: &crate::routines::Who) -> Result<Locking> {
+    async fn of(lake: &Lake, Named { table, known, columns }: Named, at: u64, to: crate::rights::Action, who: &crate::routines::Who) -> Result<Locking> {
         let (other, name) = crate::ddl::resolve(lake, &crate::text::object(&table)).await?;
         if other.is_some() {
             return Err(crate::codes::coded("0A000", "FOR UPDATE on an attached lake's table isn't taken here: run FOR UPDATE on the lake that holds the table"));
@@ -6352,7 +6352,7 @@ impl Locking {
             return Err(crate::codes::coded("0A000", format!("{name} is a merge table: its rows add up as they're read, so there is no row to lock")));
         }
         ensure!(stored.ids, crate::codes::coded("0A000", format!("{name} holds rows from before row ids (made before Pondra 0.19): copy it once and change the copy")));
-        crate::rights::may(&who.asker(), to, crate::rights::Object::Table(&name))?; // (the right to UPDATE it: Postgres asks that of FOR UPDATE)
+        crate::rights::may(&who.asker(), to, crate::rights::Object::Table(&name))?; // (for a FOR UPDATE the right to UPDATE it, as Postgres asks)
         let meta = stored.logical_ref();
         let append = meta.key.is_empty();
         if append && !columns.is_empty() {
