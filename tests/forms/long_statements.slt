@@ -75,3 +75,83 @@ DROP TABLE long_t
 # A statement whose parentheses nest deeper than the parser reads is right SQL: 54001, as Postgres says past its own depth.
 statement error 54001 parentheses, CASEs or subqueries nest deeper
 EXECUTE IMMEDIATE (SELECT 'SELECT ' || repeat('(', 400) || '1' || repeat(')', 400))
+
+# What the front writes for a statement may nest deeper than what it read: `^` and JSON's operators run as calls, one in another, and a
+# function's body stands in the call of another. Too deep for the planner's stack is 54001, not the end of the node
+statement error 54001 nests more than
+EXECUTE IMMEDIATE (SELECT 'SELECT 2' || repeat(' ^ 1', 1500))
+
+# (each `^` and `#` copies what stands before it as it is read)
+statement error 54001 nests more than
+EXECUTE IMMEDIATE (SELECT 'SELECT 2' || repeat(' ** 1', 3000))
+
+statement error 54001 nests more than
+EXECUTE IMMEDIATE (SELECT 'SELECT 2' || repeat(' # 1', 12000))
+
+statement error 54001 nests more than
+EXECUTE IMMEDIATE (SELECT 'SELECT ''{}''::JSONB' || repeat(' -> ''a''', 1500))
+
+statement error 54001
+EXECUTE IMMEDIATE (SELECT 'SELECT now()' || repeat(' AT TIME ZONE ''UTC''', 990))
+
+statement error 54001 nests more than
+EXECUTE IMMEDIATE (SELECT 'SELECT ''{}''::JSONB' || repeat(' || ''{}''::JSONB', 1500))
+
+statement error 54001 nests more than
+EXECUTE IMMEDIATE (SELECT 'SELECT INTERVAL ''1 day''' || repeat(' * 1', 1500))
+
+statement ok
+EXECUTE IMMEDIATE (SELECT 'CREATE FUNCTION abs_20(x INT) RETURNS INT LANGUAGE sql AS $$ ' || repeat('abs(', 20) || 'x' || repeat(')', 20) || ' $$')
+
+query I
+SELECT abs_20(abs_20(-7))
+----
+7
+
+statement error 54001 nests more than
+EXECUTE IMMEDIATE (SELECT 'SELECT ' || repeat('abs_20(', 25) || '1' || repeat(')', 25))
+
+statement ok
+DROP FUNCTION abs_20
+
+# A coalesce in a coalesce says its values once: each level said the ones inside it twice, and 30 of them took the node's memory
+query I
+EXECUTE IMMEDIATE (SELECT 'SELECT ' || repeat('coalesce(', 40) || 'x' || repeat(', 2)', 40) || ' FROM (VALUES (1), (NULL)) AS t(x) ORDER BY 1')
+----
+1
+2
+
+query I
+EXECUTE IMMEDIATE (SELECT 'SELECT ' || repeat('coalesce(abs(', 6) || 'x' || repeat('), 2)', 6) || ' FROM (VALUES (-1), (NULL)) AS t(x) ORDER BY 1')
+----
+1
+2
+
+statement error 54001 more than 10 stand in each other
+EXECUTE IMMEDIATE (SELECT 'SELECT ' || repeat('coalesce(abs(', 11) || 'x' || repeat('), 2)', 11) || ' FROM (VALUES (1), (NULL)) AS t(x)')
+
+# A value that is other each time it is asked is asked once for a row: asked again, it could be the NULL the first wasn't
+query III
+SELECT count(DISTINCT x), min(x), max(x) FROM (SELECT coalesce(nullif(round(random()), 0), 5)::INT AS x FROM generate_series(1, 1000)) AS t
+----
+2 1 5
+
+# … and only for a row that has none of the values before it: two numbers are drawn here
+statement ok
+CREATE SEQUENCE drawn
+
+query I
+SELECT max(coalesce(v, nextval('drawn'), 0)) FROM (VALUES (-1::BIGINT), (NULL), (-2), (NULL)) AS t(v)
+----
+2
+
+# A list of lists is said once for each list put beside it
+query I
+EXECUTE IMMEDIATE (SELECT 'SELECT len(ARRAY[[1, 2]]' || repeat(' || ARRAY[3, 4]', 40) || ')')
+----
+41
+
+query T
+SELECT ARRAY[]::INT[] || ARRAY[[1, 2]] || NULL::INT[] || ARRAY[3, 4]
+----
+[[1, 2], [3, 4]]

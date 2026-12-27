@@ -163,7 +163,7 @@ query error 22P02 maybe
 VALUES (true), ('maybe')
 
 # (a UNION's branches the same)
-query error 42804 Boolean
+query error 42804 UNION types boolean and text cannot be matched
 SELECT true UNION ALL SELECT 'f'::text
 
 # An INSERT's are of its table's columns' types, each row read alone

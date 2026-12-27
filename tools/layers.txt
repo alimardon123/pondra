@@ -16,6 +16,7 @@ any_of base
 order_keys base
 extremes base
 codes base
+unlike base
 needs base
 column base
 dialect base
@@ -215,6 +216,7 @@ measure_query engine
 measure_views engine
 finish engine
 few_groups engine
+few_values engine
 places engine
 texts engine
 sets_once engine
@@ -456,6 +458,7 @@ headings engine
 beside_rows engine
 twins engine
 pg_names engine
+pg_roles engine
 pg_text engine
 pg_trace engine
 pg_types engine

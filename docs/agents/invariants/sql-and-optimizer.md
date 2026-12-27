@@ -520,6 +520,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    cut a grouping before its join). Its filter gives the same rows each time (`random() < 0.5` is another draw), and the keys
    match as the join's do: under `IS NOT DISTINCT FROM` a NULL key's group is kept.
    `cargo test --release --lib a_few_keys_cut_a_big_table_before_its_join`, and `tests/forms/distinct_from.slt`
+671. **What each group counts once is kept in one table** (the crates' `distinct_counts.rs`). A `count(DISTINCT x)` beside other
+   aggregates holds each value once, whatever groups have it, and gives it a number; a bit says whether a group has met that number,
+   and a (group, number) pair does where the bits would take over 1 MB and more than the pairs. A table a group took 25 KB for five
+   texts. What a step hands on is the list a group's values make, as DataFusion's own state is, so one step may
+   be kept so and the next not. A type whose equal values aren't equal bits (an interval) keeps DataFusion's; a float's come here as
+   `pondra_order_key` made them. `create_group_accumulator` is the one place that says which accumulator an aggregate has.
+   `cargo test --lib distinct::`
 674. **The groups a LIMIT picks before they are made are the same in every partition, and every row of theirs counts** (ADR-196,
    `any_groups.rs`). One first batch picks them, for all partitions of one step, before any row is dropped; a step made anew (a recursive
    query's next round) picks anew. Never in a spread query's slice: each node would pick its own, so the rule leaves those plans and `spmd::spread` refuses
@@ -566,3 +573,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    puts the keys right that way). A debug build stops at such a rule: every unit test that plans a query checks all of them.
    `cargo test -p datafusion-optimizer --lib a_rule_is_asked_again_only_of_a_plan_it_has_not_seen`, in the
    copy's own workspace (`docs/agents/raise-datafusion.md`, step 4)
+672. **An answer that is gathered whole has its rows in the order of its plan's partitions** (`query::gather`, `in_task::numbered`), whichever
+   ends first: a UNION ALL's sides come as they are written, in every form, as in Postgres and DuckDB. SQL promises no order without an
+   ORDER BY, but a report made of such sides is read in it. Nothing waits for it: the batches are put in order once all are there, so an
+   answer sent in pieces (past `PONDRA_STREAM_MB`) has none, and neither has a LIMIT without an ORDER BY.
+   `cargo test --lib a_union_all_s_sides_come_as_they_are_written`, tests/forms/unions.slt
