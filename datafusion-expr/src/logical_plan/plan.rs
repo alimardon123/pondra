@@ -18,6 +18,7 @@
 
 //! Logical plan types
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Debug, Display, Formatter};
@@ -31,6 +32,7 @@ use super::invariants::{
     assert_executable_invariants,
 };
 use crate::builder::{unique_field_aliases, unnest_with_options};
+use crate::type_coercion::binary::type_union_coercion;
 use crate::expr::{
     Alias, Placeholder, Sort as SortExpr, WindowFunction, WindowFunctionParams,
     intersect_metadata_for_union,
@@ -3184,6 +3186,19 @@ pub struct Union {
     pub schema: DFSchemaRef,
 }
 
+/// (Changed for Pondra) The type of a UNION's column that was `t` so far, with an input's: where theirs is
+/// nested, what type coercion makes of the two, so that a STRUCT has the fields of both. Any other stays the
+/// first input's until then.
+fn with_fields_of<'a>(t: Cow<'a, DataType>, theirs: &'a DataType) -> Cow<'a, DataType> {
+    if !theirs.is_nested() || t.as_ref() == theirs || !(t.is_nested() || t.is_null()) {
+        return t;
+    }
+    if t.is_null() {
+        return Cow::Borrowed(theirs);
+    }
+    type_union_coercion(&t, theirs).map_or(t, Cow::Owned)
+}
+
 impl Union {
     /// Constructs new Union instance deriving schema from inputs.
     /// Schema data types must match exactly.
@@ -3274,14 +3289,16 @@ impl Union {
         loose_types: bool,
     ) -> Result<DFSchemaRef> {
         type FieldData<'a> =
-            (&'a DataType, bool, Vec<&'a HashMap<String, String>>, usize);
+            (Cow<'a, DataType>, bool, Vec<&'a HashMap<String, String>>, usize);
         let mut cols: Vec<(&str, FieldData)> = Vec::new();
         for input in inputs.iter() {
             for field in input.schema().fields() {
                 if let Some((_, (data_type, is_nullable, metadata, occurrences))) =
                     cols.iter_mut().find(|(name, _)| name == field.name())
                 {
-                    if !loose_types && *data_type != field.data_type() {
+                    if loose_types {
+                        *data_type = with_fields_of(data_type.clone(), field.data_type());
+                    } else if data_type.as_ref() != field.data_type() {
                         return plan_err!(
                             "Found different types for field {}",
                             field.name()
@@ -3297,7 +3314,7 @@ impl Union {
                     cols.push((
                         field.name(),
                         (
-                            field.data_type(),
+                            Cow::Borrowed(field.data_type()),
                             field.is_nullable(),
                             vec![field.metadata()],
                             1,
@@ -3321,7 +3338,7 @@ impl Union {
                     };
 
                     let mut field =
-                        Field::new(name, data_type.clone(), final_is_nullable);
+                        Field::new(name, data_type.into_owned(), final_is_nullable);
                     field.set_metadata(intersect_metadata_for_union(unmerged_metadata));
 
                     (None, Arc::new(field))
@@ -3371,9 +3388,13 @@ impl Union {
                     // TODO apply type coercion here, or document why it's better to defer
                     // temporarily use the data type from the left input and later rely on the analyzer to
                     // coerce the two schemas into a common one.
-                    first_field.data_type()
+                    // (Changed for Pondra: a STRUCT's fields are those of every input here already, for `s.b` to be found)
+                    fields.iter().skip(1).fold(
+                        Cow::Borrowed(first_field.data_type()),
+                        |t, field| with_fields_of(t, field.data_type()),
+                    )
                 } else {
-                    fields.iter().skip(1).try_fold(
+                    Cow::Borrowed(fields.iter().skip(1).try_fold(
                         first_field.data_type(),
                         |acc, field| {
                             if acc != field.data_type() {
@@ -3386,7 +3407,7 @@ impl Union {
                             }
                             Ok(acc)
                         },
-                    )?
+                    )?)
                 };
                 let nullable = fields.iter().any(|field| field.is_nullable());
 
@@ -3399,7 +3420,7 @@ impl Union {
                     base_name
                 };
 
-                let mut field = Field::new(&name, data_type.clone(), nullable);
+                let mut field = Field::new(&name, data_type.into_owned(), nullable);
                 let field_metadata = intersect_metadata_for_union(
                     fields.iter().map(|field| field.metadata()),
                 );

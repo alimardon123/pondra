@@ -40,9 +40,6 @@ pub struct RecordDecoder {
     /// Whether `delimiter` may be part way through a record
     within: bool,
 
-    /// What ends a line, if `delimiter` passes over lines of comment and the input's end isn't seen yet
-    comments: Option<u8>,
-
     /// Whether the spans are of records given already
     flushed: bool,
 
@@ -99,7 +96,6 @@ impl RecordDecoder {
             flushed: false,
             joined: false,
             within: true, // The first record goes to `delimiter`, which takes a byte order mark off
-            comments: None,
             num_columns,
             line_number: 1,
             spans: vec![],
@@ -113,30 +109,12 @@ impl RecordDecoder {
         }
     }
 
-    /// What ends a line, where `delimiter` takes some lines for comments
-    pub fn with_comments(mut self, comments: Option<u8>) -> Self {
-        self.comments = comments;
-        self
-    }
-
     /// Decodes records from `input` returning the number of records and bytes read
     ///
     /// Note: this expects to be called with an empty `input` to signal EOF
     pub fn decode(&mut self, input: &[u8], to_read: usize) -> Result<(usize, usize), ArrowError> {
         if to_read == 0 {
             return Ok((0, 0));
-        }
-
-        // A comment that the input's end cuts is a record of one empty field to csv-core, and none
-        // where its line ends. (Nothing of a record is decoded yet, so an end of line adds nothing.)
-        let between = self.current_field == 0 && self.data_len == self.record_start;
-        if let (true, true, Some(end)) = (input.is_empty(), between, self.comments) {
-            self.comments = None;
-            let (read, _) = self.decode(&[end], to_read)?;
-            if read > 0 {
-                return Ok((read, 0));
-            }
-            self.data_len = self.record_start; // (the end of line went into a quote left open)
         }
 
         if std::mem::take(&mut self.flushed) {

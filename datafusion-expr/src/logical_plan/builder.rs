@@ -2454,6 +2454,36 @@ mod tests {
         Ok(())
     }
 
+    /// (Changed for Pondra)
+    #[test]
+    fn a_union_of_structs_has_the_fields_of_each() -> Result<()> {
+        let of = |fields: &[(&str, DataType)]| {
+            let fields = fields.iter().map(|(n, t)| Field::new(*n, t.clone(), true));
+            DataType::Struct(fields.collect())
+        };
+        let row = |t: DataType| {
+            let value = lit(ScalarValue::try_from(&t)?).alias("s");
+            LogicalPlanBuilder::empty(true).project(vec![value])
+        };
+        let (a, b) = (("a", DataType::Int32), ("b", DataType::Utf8));
+        let (one, other) = (of(std::slice::from_ref(&a)), of(std::slice::from_ref(&b)));
+        let both = of(&[a, b]);
+        let list = |t: &DataType| DataType::new_list(t.clone(), true);
+        for (first, second, want) in [
+            (one.clone(), other.clone(), both.clone()),
+            (list(&one), list(&other), list(&both)),
+            (DataType::Null, one.clone(), one.clone()),
+            (DataType::Int32, DataType::Int64, DataType::Int32),
+        ] {
+            for by_name in [false, true] {
+                let (first, second) = (row(first.clone())?, row(second.clone())?.build()?);
+                let plan = if by_name { first.union_by_name(second) } else { first.union(second) };
+                assert_eq!(plan?.build()?.schema().field(0).data_type(), &want);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn plan_builder_union_distinct() -> Result<()> {
         let plan =
