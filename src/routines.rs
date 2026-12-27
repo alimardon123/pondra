@@ -65,6 +65,10 @@ pub fn grouped(mut r: Routine) -> Routine {
     if r.kind == Kind::Procedure || r.python() {
         return r;
     }
+    // (in quotes, it is a text the front's passes over the statement didn't read: `1_000` in it was 1 under a name)
+    if let Ok(std::borrow::Cow::Owned(read)) = crate::passes::get().text(&r.body) {
+        r.body = read;
+    }
     if is_query(&r.body) {
         r.body = crate::grouping::text(&r.body).into_owned();
     } else {

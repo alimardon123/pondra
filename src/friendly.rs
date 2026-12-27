@@ -104,7 +104,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
         Pass {
             name: "friendly.text",
             order: 40,
-            words: vec![],
+            words: vec!["isnull", "notnull"],
             marks: vec![&["^"], &[":"], &["0x"], &["0o"], &["0b"], &["0_"], &["1_"], &["2_"], &["3_"], &["4_"], &["5_"], &["6_"], &["7_"], &["8_"], &["9_"]],
             literals: false,
             run: Run::Text(text),
@@ -574,7 +574,7 @@ const ALIASED: &str = r#"(?:delete\s+from|update)\s+(?:"[^"]*"|[\w.])+\s+(as\s+)
 
 /// `sql` with what the parser can't read as it is written turned into what it can.
 pub fn text(sql: &str) -> Result<Cow<'_, str>> {
-    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\^|\d_\d|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[^\W\d]\w*)\s*:[^:=]"#));
+    static LOOK: LazyLock<Regex> = LazyLock::new(|| crate::text::look(r#"(?i)\^|\b(?:is|not)null\b|\d_\d|\b0(?:x[0-9a-f_]+|o[0-7_]+|b[01_]+)\b|(?:\bselect|\bfrom|\bjoin|\bdistinct|\ball|,)\s*(?:"(?:[^"]|"")+"|[^\W\d]\w*)\s*:[^:=]"#));
     // (a radix number whole, its digits to a word's end: a uuid's `'0b4e…'` is none, and was tokenized for it, 12-15)
     if !LOOK.is_match(sql) {
         return Ok(Cow::Borrowed(sql));
@@ -582,7 +582,7 @@ pub fn text(sql: &str) -> Result<Cow<'_, str>> {
     let mut s = sql.to_string();
     // (each pass reads the text as the passes before it left it, tokenized again only after one of them changed it: a
     // `top` that is only a word in a string costs one tokenize, audit 11-02 L13)
-    let passes = [prefix_aliases, carets, digit_groups, radix_numbers];
+    let passes = [prefix_aliases, carets, digit_groups, radix_numbers, null_tests];
     let mut next = 0;
     while next < passes.len() {
         let Some(t) = Tokens::of(&s) else { break };
@@ -1397,6 +1397,14 @@ fn digit_groups(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
         }
     }
     Ok(edits)
+}
+
+/// Postgres's and DuckDB's `x ISNULL` and `x NOTNULL`: written `x IS NULL` and `x IS NOT NULL` before anything reads the text, so a
+/// statement of Pondra's own (`CREATE TASK … AS DELETE FROM t WHERE x ISNULL`) and a function's body have them too.
+fn null_tests(t: &Tokens) -> Result<Vec<(usize, usize, String)>> {
+    let solid = t.solid();
+    let at = crate::dialect::null_tests(&solid.iter().map(|s| s.token).collect::<Vec<_>>());
+    Ok(at.into_iter().map(|i| (solid[i].start, solid[i].end, if matches!(solid[i].token, Token::Word(w) if w.value.eq_ignore_ascii_case("isnull")) { "IS NULL" } else { "IS NOT NULL" }.to_string())).collect())
 }
 
 /// Postgres 16's whole numbers in hexadecimal, octal and binary, `0x1F`, `0o17` and `0b101` (`_` between digit groups too):
@@ -6520,6 +6528,10 @@ mod tests {
         assert_eq!(text("SELECT 1_000.5").unwrap(), "SELECT 1000.5");
         assert_eq!(text("SELECT t1_000 FROM t").unwrap(), "SELECT t1_000 FROM t");
         assert_eq!(text("SELECT '1_000'").unwrap(), "SELECT '1_000'");
+        assert_eq!(text("CREATE TASK k SCHEDULE '1 day' AS DELETE FROM t WHERE x ISNULL AND (y)notnull").unwrap(), "CREATE TASK k SCHEDULE '1 day' AS DELETE FROM t WHERE x IS NULL AND (y)IS NOT NULL");
+        for kept in ["SELECT x AS isnull, isnull, t.isnull FROM t", "SELECT isnull(a, b)", "SELECT x \"isnull\", 'x ISNULL' FROM t"] {
+            assert_eq!(text(kept).unwrap(), kept);
+        }
         assert_eq!(text("SELECT 10 % 3").unwrap(), "SELECT 10 % 3");
         assert_eq!(glob_regex("p*"), "^(?s:p.*)$");
         assert_eq!(glob_regex("a?c"), "^(?s:a.c)$");

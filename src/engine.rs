@@ -886,8 +886,8 @@ async fn planned_in(state: &datafusion::execution::SessionState, sql: &str, tree
         if let (Ok(Some(stmt)), true) = (stmt.as_mut().map(crate::untyped::tree), crate::star_names::of_a_table(sql)) {
             crate::star_names::in_full(stmt, (&state.config_options().catalog.default_catalog, &|table| crate::temp::schema_naming(state, table)))?;
         }
-        if let (Ok(Some(stmt)), true) = (stmt.as_mut().map(crate::untyped::tree), crate::dropped_clauses::wanted(sql)) {
-            crate::dropped_clauses::refused(sql, stmt, state)?;
+        if let (Ok(Some(stmt)), true) = (stmt.as_mut().map(crate::untyped::tree), crate::dropped_clauses::wanted(sql) && !crate::rights::Scope::of_session(state.config()).nodes_own()) {
+            crate::dropped_clauses::refused(sql, stmt, state)?; // (not a view's upkeep: one kept from before 0.90.4 goes on as it was, and holds no write up)
         }
         if let (Ok(stmt), true) = (&mut stmt, crate::quoted_numbers::may_quote_position(sql)) {
             crate::quoted_numbers::positions(stmt)?;

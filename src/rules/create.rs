@@ -746,12 +746,11 @@ pub struct Declared {
     pub constraints: Vec<Constraint>,
 }
 
-/// A CHECK said NOT ENFORCED was enforced: refused, with what lets such rows in.
+/// A CHECK said NOT ENFORCED was enforced: refused, with what lets such rows in. So is one with a clause that its functions don't take.
 pub(crate) fn check_enforced(k: &ast::CheckConstraint) -> Result<()> {
-    match k.enforced {
-        Some(false) => Err(crate::codes::coded("0A000", format!("CHECK ({}) NOT ENFORCED isn't taken: write ON VIOLATION KEEP, which lets the rows in and counts them, or leave the CHECK out", crate::text::print(&*k.expr)))),
-        _ => Ok(()),
-    }
+    let e = || crate::text::print(&*k.expr);
+    ensure!(k.enforced != Some(false), crate::codes::coded("0A000", format!("CHECK ({}) NOT ENFORCED isn't taken: write CONSTRAINT name EXPECT ({}), which lets the rows in and counts those that break it, or leave the CHECK out", e(), e())));
+    crate::dropped_clauses::refused_in(&k.expr)
 }
 
 /// What `c` declares (see `Declared`). Its refusals are the node's, with the same codes and words.

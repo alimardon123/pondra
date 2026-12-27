@@ -108,6 +108,11 @@ pub fn unread(s: &Statement) -> Result<()> {
             }
         }
         Statement::CreateTable(c) => made(c),
+        Statement::AlterTable(ast::AlterTable { name, if_exists: _, only: _, operations, location, on_cluster, table_type: _, end_token: _ }) => {
+            ensure!(on_cluster.is_none(), no(format!("ALTER TABLE {name} ON CLUSTER … is ClickHouse's: a table is every node's; leave it out")));
+            ensure!(location.is_none(), no(format!("ALTER TABLE {name} … SET LOCATION is Hive's: a lake's tables keep their files in the lake; leave it out")));
+            operations.iter().try_for_each(|o| if let ast::AlterTableOperation::AddColumn { column_def, .. } = o { said_once(column_def, name) } else { Ok(()) })
+        }
         Statement::CreateView(v) => viewed(v),
         Statement::CreateSchema { schema_name, if_not_exists: _, with: _, options, default_collate_spec, clone } => {
             ensure!(options.is_none(), no(format!("CREATE SCHEMA {schema_name} OPTIONS (…) is BigQuery's: run COMMENT ON SCHEMA {schema_name} IS '…' for its description, and leave the rest out")));
@@ -190,16 +195,7 @@ fn made(c: &ast::CreateTable) -> Result<()> {
     ensure!(order_by.is_none(), no(format!("CREATE TABLE {name} (…) ORDER BY … is ClickHouse's: write CLUSTER BY (column)")));
     ensure!(on_cluster.is_none(), no(format!("CREATE TABLE {name} ON CLUSTER … is ClickHouse's: a table is every node's; leave it out")));
     ensure!(clustered_by.is_none() && matches!(hive_distribution, ast::HiveDistributionStyle::NONE), no(format!("CREATE TABLE {name} … CLUSTERED BY … INTO n BUCKETS is Hive's: write PARTITION BY (bucket(n, column))")));
-    for c in columns {
-        let many = |is: fn(&ast::ColumnOption) -> bool| c.options.iter().filter(|o| is(&o.option)).count();
-        let twice = |said: &str| Err(crate::codes::coded("42601", format!("{said} for column \"{}\" of table \"{name}\"", ident(&c.name))));
-        if many(|o| matches!(o, ast::ColumnOption::Default(_))) > 1 {
-            return twice("multiple default values specified");
-        }
-        if many(|o| matches!(o, ast::ColumnOption::Null)) > 0 && many(|o| matches!(o, ast::ColumnOption::NotNull)) > 0 {
-            return twice("conflicting NULL/NOT NULL declarations");
-        }
-    }
+    columns.iter().try_for_each(|c| said_once(c, name))?;
     for (column, o) in columns.iter().flat_map(|c| c.options.iter().map(|o| (&c.name, &o.option))) {
         use ast::ColumnOption as O;
         let instead = match o {
@@ -231,6 +227,17 @@ pub fn set_apart(s: &mut Statement) -> Result<()> {
         }),
         _ => Ok(()),
     }
+}
+
+/// A column of `table`, made or added, says each thing once: one DEFAULT, NULL or NOT NULL, in Postgres's words. (Its DEFAULT has no
+/// clause that its functions don't take, either.)
+pub(super) fn said_once(c: &ast::ColumnDef, table: &ast::ObjectName) -> Result<()> {
+    use ast::ColumnOption as O;
+    let many = |is: fn(&O) -> bool| c.options.iter().filter(|o| is(&o.option)).count();
+    let twice = |said: &str| crate::codes::coded("42601", format!("{said} for column \"{}\" of table \"{table}\"", ident(&c.name)));
+    ensure!(many(|o| matches!(o, O::Default(_))) <= 1, twice("multiple default values specified"));
+    ensure!(many(|o| matches!(o, O::Null)) == 0 || many(|o| matches!(o, O::NotNull)) == 0, twice("conflicting NULL/NOT NULL declarations"));
+    c.options.iter().try_for_each(|o| if let O::Default(e) = &o.option { crate::dropped_clauses::refused_in(e) } else { Ok(()) })
 }
 
 /// One SET's columns apart (`apart`), and each set once: a column set twice is refused (42601), as Postgres refuses it.
