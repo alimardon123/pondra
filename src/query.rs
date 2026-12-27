@@ -4030,8 +4030,9 @@ pub async fn over_ctx(lake: &Lake, source: &str, s: SchemaRef, rows: Vec<RecordB
 pub fn first_table(sql: &str) -> Result<String> { Ok(first_read(sql)?.0) }
 
 /// `first_table`, and what the query reads it through, at any depth, whose rows aren't that table's as they come: a set
-/// operation (its left side's table, else its right's, beside the other side's rows) or a recursive CTE (its first term's,
-/// else any it joins in its rounds). A view of such a query runs whole (`views::reads_apart`).
+/// operation (its left side's table, else its right's, beside the other side's rows), a recursive CTE (its first term's,
+/// else any it joins in its rounds), or rows that no table keeps, first in a FROM (`generate_series(1, 7) d LEFT JOIN t`: the
+/// first table beside them). A view of such a query runs whole (`views::reads_apart`).
 pub fn first_read(sql: &str) -> Result<(String, Option<Through>)> {
     use datafusion::sql::sqlparser::ast::*;
     /// The recursive CTEs in scope, innermost last, each with whether it is being read (its own name in it is no table),
@@ -4049,13 +4050,19 @@ pub fn first_read(sql: &str) -> Result<(String, Option<Through>)> {
             self.ctes.truncate(outer);
             found
         }
-        /// (read through something, the view runs whole: any table it reads says when, where the first place has none)
+        /// (read through something, or beside rows of no table, the view runs whole: any table it reads says when)
         fn body(&mut self, b: &'a SetExpr) -> Option<String> {
             match b {
                 SetExpr::Select(s) => {
                     let mut factors = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)));
-                    let first = self.factor(factors.next()?);
-                    first.or_else(|| self.through.and_then(|_| factors.find_map(|f| self.factor(f))))
+                    if let first @ Some(_) = self.factor(factors.next()?) {
+                        return first;
+                    }
+                    let beside = factors.find_map(|f| self.factor(f))?;
+                    if self.through != Some(Through::Recursion) {
+                        self.through = Some(Through::Made);
+                    }
+                    Some(beside)
                 }
                 SetExpr::SetOperation { left, right, .. } => {
                     self.through.get_or_insert(Through::Set);
@@ -4067,6 +4074,8 @@ pub fn first_read(sql: &str) -> Result<(String, Option<Through>)> {
         }
         fn factor(&mut self, f: &'a TableFactor) -> Option<String> {
             match f {
+                TableFactor::Table { args: Some(_), .. } => None, // (a function's rows)
+                TableFactor::NestedJoin { table_with_joins, .. } => self.factor(&table_with_joins.relation),
                 TableFactor::Table { name, .. } => {
                     let n = crate::text::object(name);
                     let Some(i) = self.ctes.iter().rposition(|(c, _)| crate::text::ident(&c.alias.name) == n) else { return Some(n) };
@@ -4098,6 +4107,7 @@ pub fn first_read(sql: &str) -> Result<(String, Option<Through>)> {
 pub enum Through {
     Set,
     Recursion,
+    Made,
 }
 
 /// The rows a file commit gave or took, as the log's readers (feeds, CDC, Kafka) read them: worked out by a query of the
