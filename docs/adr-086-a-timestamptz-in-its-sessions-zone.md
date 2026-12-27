@@ -22,7 +22,8 @@ missing exactly where a `TIMESTAMPTZ` meets what has none: a text, a `TIMESTAMP`
    session's zone; a day or a month is added on the wall clock. Each expression keeps its type. `zones::Paired` goes before
    coercion for the two pairs coercion would match in UTC: a `DATE` beside a `TIMESTAMPTZ`, and a difference. The arguments of
    a `FROM`'s function are worked out before any rule runs, so a zoned session reads them by the same two as it plans the
-   `FROM` (`zones::Arguments`).
+   `FROM` (`zones::Arguments`). What makes JSON writes each instant in a value, at any depth, on the session's clock with its
+   offset (`zones::on_clock`): `"2024-01-01T05:30:00+05:30"`, as Postgres does. It said `+00:00` in every session until 2026-12-27.
 2. **A statement's rows carry the zone.** They are cast to the columns' types outside any plan, so their fields are marked
    (`zones::given`) and `fit::strict_from` reads them by the same functions. A batch with no mark is in UTC: an append's, a
    log's.

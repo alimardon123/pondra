@@ -41,7 +41,7 @@ use datafusion::logical_expr::{BinaryExpr, ColumnarValue, Expr, ExprSchemable, L
 use datafusion::optimizer::analyzer::AnalyzerRule;
 use datafusion::prelude::SessionContext;
 use pondra_base::zone_clock::{Clock, Kept};
-use pondra_base::{columnar, date_trunc};
+use pondra_base::{columnar, date_trunc, nested};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1173,6 +1173,30 @@ pub(crate) fn relabelled(t: &DataType, from: &str, to: &str) -> DataType {
         DataType::Map(f, sorted) => DataType::Map(of(f), *sorted),
         t => t.clone(),
     }
+}
+
+/// `a` on the session's clock: each TIMESTAMPTZ in it, at any depth, labelled with the session's zone, which is the one its text is
+/// written in. The same instants.
+pub(crate) fn on_clock(a: &ArrayRef, config: &ConfigOptions) -> Result<ArrayRef> {
+    let here = session_text(config);
+    let another = |z: &str| z != here && !(is_utc(Some(z)) && is_utc(Some(&here)));
+    let told = |t: &DataType| match t {
+        DataType::Timestamp(unit, Some(z)) if another(z) => Some(DataType::Timestamp(*unit, Some(here.as_str().into()))),
+        _ => None,
+    };
+    if !nested::holds(a.data_type(), &|t| told(t).is_some()) {
+        return Ok(a.clone());
+    }
+    relabel(a, &nested::retyped(a.data_type(), &told))
+}
+
+/// `a` as `to`, its own type but for the zones its TIMESTAMPTZs are labelled with.
+fn relabel(a: &ArrayRef, to: &DataType) -> Result<ArrayRef> {
+    Ok(match a.data_type() {
+        t if t == to => a.clone(),
+        DataType::Timestamp(..) => cast(a, to)?, // (from one zone's label to another's: the same counts)
+        _ => nested::rebuilt(a, to, &relabel)?,
+    })
 }
 
 /// The mark on a field of what a statement gives a table (`given`), its value the statement's session's zone: `strict_from`

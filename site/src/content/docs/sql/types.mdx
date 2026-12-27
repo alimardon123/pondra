@@ -152,7 +152,8 @@ ORDER BY who;
 
 A session reads and writes a `TIMESTAMPTZ` in its own time zone, which is UTC until you
 [set one](/pondra/sql/set/). Once the zone is set, the same text is a different instant, and a cast to `DATE`
-reads the clock in that zone.
+reads the clock in that zone. JSON made of one shows that clock too: `to_json(ts)` is `"2024-03-01T05:30:00+05:30"` in
+a session in `Asia/Kolkata`.
 
 ## Lists, structs and maps
 

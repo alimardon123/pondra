@@ -1,0 +1,155 @@
+# A TIMESTAMPTZ inside JSON is written on the session's clock, with its offset, at any depth. Postgres 16's answers
+statement ok
+SET TIME ZONE 'Asia/Kolkata'
+
+statement ok
+CREATE TABLE jc (id INT, t TIMESTAMPTZ, p TIMESTAMP, d DATE)
+
+statement ok
+INSERT INTO jc VALUES (1, '2024-01-01 05:30:00', '2024-01-01 05:30:00', '2024-01-01'), (2, NULL, NULL, NULL), (3, '1850-06-01 12:00:00.25', '1850-06-01 12:00:00.25', '1850-06-01')
+
+query TT
+SELECT to_json(t)::text, to_jsonb(t)::text FROM jc ORDER BY id
+----
+"2024-01-01T05:30:00+05:30" "2024-01-01T05:30:00+05:30"
+NULL NULL
+"1850-06-01T12:00:00.25+05:53:28" "1850-06-01T12:00:00.25+05:53:28"
+
+query T
+SELECT json_build_object('a', t, 'p', p)::text FROM jc ORDER BY id
+----
+{"a" : "2024-01-01T05:30:00+05:30", "p" : "2024-01-01T05:30:00"}
+{"a" : null, "p" : null}
+{"a" : "1850-06-01T12:00:00.25+05:53:28", "p" : "1850-06-01T12:00:00.25"}
+
+query T
+SELECT json_build_array(t, p, d)::text FROM jc ORDER BY id
+----
+["2024-01-01T05:30:00+05:30", "2024-01-01T05:30:00", "2024-01-01"]
+[null, null, null]
+["1850-06-01T12:00:00.25+05:53:28", "1850-06-01T12:00:00.25", "1850-06-01"]
+
+query T
+SELECT row_to_json(q)::text FROM jc q ORDER BY id
+----
+{"id":1,"t":"2024-01-01T05:30:00+05:30","p":"2024-01-01T05:30:00","d":"2024-01-01"}
+{"id":2,"t":null,"p":null,"d":null}
+{"id":3,"t":"1850-06-01T12:00:00.25+05:53:28","p":"1850-06-01T12:00:00.25","d":"1850-06-01"}
+
+query T
+SELECT to_jsonb(q)::text FROM jc q ORDER BY id
+----
+{"d": "2024-01-01", "p": "2024-01-01T05:30:00", "t": "2024-01-01T05:30:00+05:30", "id": 1}
+{"d": null, "p": null, "t": null, "id": 2}
+{"d": "1850-06-01", "p": "1850-06-01T12:00:00.25", "t": "1850-06-01T12:00:00.25+05:53:28", "id": 3}
+
+query T
+SELECT json_agg(t ORDER BY id)::text FROM jc
+----
+["2024-01-01T05:30:00+05:30", null, "1850-06-01T12:00:00.25+05:53:28"]
+
+query T
+SELECT replace(json_agg(q ORDER BY id)::text, E'\n', '') FROM jc q
+----
+[{"id":1,"t":"2024-01-01T05:30:00+05:30","p":"2024-01-01T05:30:00","d":"2024-01-01"},  {"id":2,"t":null,"p":null,"d":null},  {"id":3,"t":"1850-06-01T12:00:00.25+05:53:28","p":"1850-06-01T12:00:00.25","d":"1850-06-01"}]
+
+query T
+SELECT jsonb_agg(t ORDER BY id)::text FROM jc
+----
+["2024-01-01T05:30:00+05:30", null, "1850-06-01T12:00:00.25+05:53:28"]
+
+query T
+SELECT json_object_agg(id, t ORDER BY id)::text FROM jc
+----
+{ "1" : "2024-01-01T05:30:00+05:30", "2" : null, "3" : "1850-06-01T12:00:00.25+05:53:28" }
+
+query T
+SELECT json_object_agg(t, id ORDER BY id)::text FROM jc WHERE t IS NOT NULL
+----
+{ "2024-01-01T05:30:00+05:30" : 1, "1850-06-01T12:00:00.25+05:53:28" : 3 }
+
+query T
+SELECT to_json(ARRAY[t, t + interval '1 day'])::text FROM jc ORDER BY id
+----
+["2024-01-01T05:30:00+05:30","2024-01-02T05:30:00+05:30"]
+[null,null]
+["1850-06-01T12:00:00.25+05:53:28","1850-06-02T12:00:00.25+05:53:28"]
+
+query T
+SELECT array_to_json(array_agg(t ORDER BY id))::text FROM jc
+----
+["2024-01-01T05:30:00+05:30",null,"1850-06-01T12:00:00.25+05:53:28"]
+
+query T
+SELECT json_agg(t) OVER (ORDER BY id)::text FROM jc ORDER BY id
+----
+["2024-01-01T05:30:00+05:30"]
+["2024-01-01T05:30:00+05:30", null]
+["2024-01-01T05:30:00+05:30", null, "1850-06-01T12:00:00.25+05:53:28"]
+
+query T
+SELECT to_json(q)::text FROM (SELECT id, ARRAY[t] AS ts, json_build_object('t', t) AS j FROM jc) q ORDER BY id
+----
+{"id":1,"ts":["2024-01-01T05:30:00+05:30"],"j":{"t" : "2024-01-01T05:30:00+05:30"}}
+{"id":2,"ts":[null],"j":{"t" : null}}
+{"id":3,"ts":["1850-06-01T12:00:00.25+05:53:28"],"j":{"t" : "1850-06-01T12:00:00.25+05:53:28"}}
+
+query TT
+SELECT to_json(timestamptz '2024-07-01 00:00+00')::text, to_json(timestamp '2024-07-01 00:00')::text
+----
+"2024-07-01T05:30:00+05:30" "2024-07-01T00:00:00"
+
+query T
+SELECT (to_jsonb(q) ->> 't')::timestamptz = t FROM jc q WHERE t IS NOT NULL ORDER BY id
+----
+true
+true
+
+query T
+SELECT to_json(now())::text LIKE '%+05:30"'
+----
+true
+
+statement ok
+SET TIME ZONE 'America/New_York'
+
+query T
+SELECT to_json(t)::text FROM jc ORDER BY id
+----
+"2023-12-31T19:00:00-05:00"
+NULL
+"1850-06-01T01:10:30.25-04:56:02"
+
+query T
+SELECT to_json(x)::text FROM (VALUES (1, timestamptz '2024-01-15 12:00+00'), (2, timestamptz '2024-07-15 12:00+00')) v(i, x) ORDER BY i
+----
+"2024-01-15T07:00:00-05:00"
+"2024-07-15T08:00:00-04:00"
+
+query T
+SELECT row_to_json(q)::text FROM jc q WHERE id = 1
+----
+{"id":1,"t":"2023-12-31T19:00:00-05:00","p":"2024-01-01T05:30:00","d":"2024-01-01"}
+
+statement ok
+SET TIME ZONE 'UTC'
+
+query T
+SELECT row_to_json(q)::text FROM jc q ORDER BY id
+----
+{"id":1,"t":"2024-01-01T00:00:00+00:00","p":"2024-01-01T05:30:00","d":"2024-01-01"}
+{"id":2,"t":null,"p":null,"d":null}
+{"id":3,"t":"1850-06-01T06:06:32.25+00:00","p":"1850-06-01T12:00:00.25","d":"1850-06-01"}
+
+query T
+SELECT to_json(t)::text FROM jc ORDER BY id
+----
+"2024-01-01T00:00:00+00:00"
+NULL
+"1850-06-01T06:06:32.25+00:00"
+
+statement ok
+RESET TIME ZONE
+
+statement ok
+DROP TABLE jc

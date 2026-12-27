@@ -27,6 +27,9 @@ What follows is what you may have to change when you come from 0.90.
   `to_timestamp(n) AT TIME ZONE 'America/New_York'` went the wrong way. A table made from it has a `TIMESTAMPTZ` column, and
   JSON shows its times with a `Z`. It counts microseconds, so it takes the year 3000, and cuts a text's further digits. For
   the old answer, write `to_timestamp(n)::TIMESTAMP`.
+- **JSON shows a `TIMESTAMPTZ` on the session's clock.** `to_json`, `row_to_json`, `json_agg` and the others wrote it in
+  UTC in every session. Where a session has set its time zone, `"2024-03-01T00:00:00+00:00"` is now
+  `"2024-03-01T05:30:00+05:30"`: the same instant.
 - **An interval's unit cuts what is smaller**, as in Postgres: `INTERVAL '1.5' DAY` is one day, where it was a day and a half.
 - **A list of dates goes by whole months.** `range(DATE '2024-01-31', DATE '2024-06-30', INTERVAL 1 MONTH)` has the last day
   of February, and each step starts from the one before it.
