@@ -1,0 +1,95 @@
+# `RETURNING (xmax = 0)`: which rows of an INSERT … ON CONFLICT DO UPDATE were inserted, and which updated, as many Postgres
+# programs ask it. Each answer is Postgres 16's (form-parity).
+
+statement ok
+CREATE TABLE xm (id INT PRIMARY KEY, v TEXT)
+
+query TT
+INSERT INTO xm VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING id, (xmax = 0) AS inserted
+----
+1 true
+
+query TT
+INSERT INTO xm VALUES (1, 'b') ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING id, (xmax = 0) AS inserted
+----
+1 false
+
+query TTT rowsort
+INSERT INTO xm VALUES (1, 'c'), (2, 'c'), (3, 'c') ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING id, v, xmax = 0 AS inserted
+----
+1 c false
+2 c true
+3 c true
+
+query TTT rowsort
+INSERT INTO xm (id, v) SELECT id + 1, 'd' FROM xm ORDER BY id ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING *, (xm.xmax <> 0) AS updated
+----
+2 d true
+3 d true
+4 d false
+
+query TTT rowsort
+INSERT INTO xm AS t VALUES (4, 'e'), (5, 'e') ON CONFLICT (id) DO UPDATE SET v = t.v || excluded.v RETURNING t.*, CASE WHEN t.xmax = 0 THEN 'new' ELSE 'old' END AS was
+----
+4 de old
+5 e new
+
+query TT
+INSERT INTO xm VALUES (5, 'f'), (6, 'f') ON CONFLICT (id) DO NOTHING RETURNING id, xmax = 0 AS inserted
+----
+6 true
+
+query TT
+INSERT INTO xm VALUES (6, 'g'), (7, 'g') ON CONFLICT (id) DO UPDATE SET v = excluded.v WHERE xm.v = 'zz' RETURNING id, xmax::text::int = 0 AS inserted
+----
+7 true
+
+query TT
+INSERT INTO xm VALUES (8, 'h') RETURNING id, xmax = 0 AS inserted
+----
+8 true
+
+query TT
+SELECT * FROM xm ORDER BY id
+----
+1 c
+2 d
+3 d
+4 de
+5 e
+6 f
+7 g
+8 h
+
+statement ok
+CREATE TABLE xu (n INT, email TEXT UNIQUE, seen INT)
+
+query TTT rowsort
+INSERT INTO xu VALUES (1, 'a@x', 1), (2, 'b@x', 1) ON CONFLICT (email) DO UPDATE SET seen = xu.seen + 1 RETURNING email, seen, (xmax = 0) AS inserted
+----
+a@x 1 true
+b@x 1 true
+
+query TTT rowsort
+INSERT INTO xu VALUES (3, 'b@x', 1), (4, 'c@x', 1) ON CONFLICT (email) DO UPDATE SET seen = xu.seen + 1 RETURNING email, seen, (xmax = 0) AS inserted
+----
+b@x 2 false
+c@x 1 true
+
+statement ok
+CREATE TABLE xk (id INT PRIMARY KEY, email TEXT UNIQUE, seen INT)
+
+query TTT rowsort
+INSERT INTO xk VALUES (1, 'a@x', 1), (2, 'b@x', 1) ON CONFLICT (email) DO UPDATE SET seen = xk.seen + 1 RETURNING id, seen, (xmax = 0) AS inserted
+----
+1 1 true
+2 1 true
+
+query TTT rowsort
+INSERT INTO xk VALUES (3, 'b@x', 1), (4, 'c@x', 1) ON CONFLICT (email) DO UPDATE SET seen = xk.seen + 1 RETURNING id, seen, (xmax = 0) AS inserted
+----
+2 2 false
+4 1 true
+
+statement ok
+DROP TABLE xm, xu, xk
