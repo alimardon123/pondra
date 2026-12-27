@@ -515,19 +515,12 @@ COMMIT
 statement ok
 CREATE TEMP TABLE h (id INT, v INT)
 
-statement ok
+# (as for a table of the lake: an identity's or a serial's sequence is its column's, one made by itself is no column's)
+statement error 42601
 CREATE TEMP SEQUENCE h_s OWNED BY h.id
-
-query I
-SELECT nextval('h_s')
-----
-1
 
 statement ok
 DROP TABLE h
-
-statement error 42P01
-SELECT nextval('h_s')
 
 statement ok
 CREATE TEMP TABLE k (id serial)
@@ -566,8 +559,3 @@ SELECT * FROM m ORDER BY id
 ----
 1 1
 2 2
-
-query T
-SELECT pg_get_serial_sequence('m', 'id') LIKE 'pg_temp%.m_id_seq'
-----
-true

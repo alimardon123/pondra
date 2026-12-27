@@ -2181,6 +2181,19 @@ mod tests {
         wire.close();
     }
 
+    /// A temporary table's serial column says its sequence by the name that `setval` and `currval` read (Django and Rails ask so).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_temporary_serial_names_its_sequence() {
+        let mut wire = Wire::open().await;
+        wire.sql("CREATE TEMP TABLE m (id serial, k INT GENERATED ALWAYS AS IDENTITY)").await;
+        assert_eq!(wire.sql("SELECT pg_get_serial_sequence('m', 'id') || '|' || pg_get_serial_sequence('pg_temp.m', 'k')").await, ["pg_temp.m_id_seq|pg_temp.m_k_seq"]);
+        assert_eq!(wire.sql("SELECT setval(pg_get_serial_sequence('m', 'id'), 7)").await, ["7"]);
+        assert_eq!(wire.sql("INSERT INTO m DEFAULT VALUES RETURNING id || '|' || k").await, ["8|1"]);
+        assert_eq!(wire.sql("SELECT currval(pg_get_serial_sequence('m', 'id'))").await, ["8"]);
+        wire.close();
+    }
+
     /// Statements sent as one land or go together, what they do to the session's temporary tables too.
     #[cfg(unix)]
     #[tokio::test]
