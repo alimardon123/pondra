@@ -1748,7 +1748,7 @@ fn name_read(t: &Token) -> Option<String> {
 
 /// `INSERT INTO t AS x …`, its table's name from the token `from` on: the alias left out, and each `x.c` of its ON CONFLICT and
 /// RETURNING written `t.c`, as the row is called there with no alias. No edit, so the syntax error it was, where that could
-/// mean another row: an alias `excluded`, or a subquery there that has an `x` or a `t` of its own.
+/// mean another row: an alias `excluded`, or a subquery there that has an `x` of its own, or that reads `t` and says `x.c`.
 fn insert_alias(r: &Rest, from: usize) -> Vec<Splice> {
     use Keyword as K;
     let mut table = from + r.is(from, K::TABLE) as usize;
@@ -1759,15 +1759,19 @@ fn insert_alias(r: &Rest, from: usize) -> Vec<Splice> {
     let (Some(t), true, false, Some(x)) = (name_read(r.token(table)), r.is(table + 1, K::AS), taken, name_read(r.token(table + 2)).filter(|x| x != "excluded")) else { return vec![] };
     let mut edits = vec![r.splice(table + 1, table + 3, vec![])];
     let Some(after) = r.level(table + 3).find(|&k| r.is(k, K::RETURNING) || (r.is(k, K::ON) && r.is(k + 1, K::CONFLICT))) else { return edits };
-    let subquery = (after..r.len()).any(|k| r.is(k, K::SELECT));
-    for k in after..r.len() {
-        let Some(word) = name_read(r.token(k)) else { continue };
-        let qualifies = matches!(r.token(k + 1), Token::Period) && !matches!(r.token(k - 1), Token::Period);
-        if subquery && (word == t || (word == x && !qualifies)) {
-            return vec![];
-        }
-        if word == x && qualifies {
-            edits.push(r.splice(k, k + 1, vec![Piece::Same(table, table + 1)]));
+    let word = |k: usize, name: &str| name_read(r.token(k)).is_some_and(|w| w == name);
+    let qualifies = |k: usize| matches!(r.token(k + 1), Token::Period) && !matches!(r.token(k - 1), Token::Period);
+    let renamed = |k: usize| r.is(k + 1, K::AS) || matches!(r.token(k + 1), Token::Word(w) if w.quote_style.is_some() || w.keyword == K::NoKeyword);
+    // (each subquery there, and whether it may read `t` by its name: `t.c` in it is that row's)
+    let queries = (after..r.len()).filter(|&k| *r.token(k) == Token::LParen && (r.is(k + 1, K::SELECT) || r.is(k + 1, K::WITH))).map(|k| k..r.close_of(k).unwrap_or(r.len()));
+    let queries: Vec<_> = queries.map(|q| (q.clone(), q.into_iter().any(|k| word(k, &t) && !qualifies(k) && !renamed(k)))).collect();
+    for k in (after..r.len()).filter(|&k| word(k, &x)) {
+        let mut within = queries.iter().filter(|(q, _)| q.contains(&k));
+        match qualifies(k) {
+            true if within.any(|(_, own)| *own) => return vec![],
+            true => edits.push(r.splice(k, k + 1, vec![Piece::Same(table, table + 1)])),
+            false if within.next().is_some() => return vec![],
+            false => {}
         }
     }
     edits
