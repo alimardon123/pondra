@@ -406,7 +406,7 @@ fn wants_marked(sql: &str) -> bool {
     // after `->` or `->>` (`payload->>'$.a'`, DuckDB's and MySQL's), a national string `N'…'`, a bitwise NOT `~x`
     // (a `~` where an expression starts, not Postgres's `a ~ 'regex'`), DuckDB's `#n`, and `AT TIME ZONE`)
     static MORE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(,=<>+\-*/%|&^]|\b(?:select|where|and|or|not|then|else|when|by|on|having|return))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#).expect("a regex")
+        Regex::new(r#"(?i)[+-]\d'|\d[e][+-]?\d|\bbytea\b|\bcharacter\b|\bchar\s+varying\b|\bdefault\s+values\b|\bescape\s+'|\barray\s*\[|(?:^|[^\w)\]"])\[|->>?\s*'\$|(?:^|[^\w'])[nN]'|(?:^|[(\[{,:=<>+\-*/%|&^#]|\b(?:select|distinct|all|where|and|or|not|between|in|like|then|else|when|by|on|having|limit|offset|return|xor|div|mod))\s*~[^~*=]|(?:^|[^\w#])#\d|\bat\s+time\s+zone\b"#).expect("a regex")
     });
     MORE.is_match(sql)
 }
@@ -3860,7 +3860,7 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
                     _ => format!("coalesce({})", tries.join(", ")),
                 }
             }
-            _ if name == "strptime" => format!("to_timestamp({}, {})", t[0], t[1]),
+            _ if name == "strptime" => crate::dialect_fns::clock_of(&t[0], &t[1]),
             _ => return Err(crate::codes::coded("0A000", "try_strptime(s, format): the format is a literal, as DuckDB's codes are read")),
         },
         ("epoch", 1) => format!("date_part('epoch', {})", t[0]),
@@ -6952,7 +6952,7 @@ mod tests {
         assert_eq!(call("strptime(s, ['%d/%m/%Y', '%Y-%m-%d'])").unwrap(), "coalesce(try_strptime(s, '%d/%m/%Y'), duck_strptime(s, '%Y-%m-%d'))");
         assert_eq!(call("try_strptime(s, ['%d/%m/%Y', '%Y-%m-%d'])").unwrap(), "coalesce(try_strptime(s, '%d/%m/%Y'), try_strptime(s, '%Y-%m-%d'))");
         assert_eq!(call("strptime(s, ['%Y-%m-%d'])").unwrap(), "duck_strptime(s, '%Y-%m-%d')");
-        assert_eq!(call("strptime(s, col)").unwrap(), "to_timestamp(s, col)"); // (a column of formats is Postgres's, as before)
+        assert_eq!(call("strptime(s, col)").unwrap(), "CAST(to_timestamp(s, col) AS TIMESTAMP)"); // (a column of formats is Postgres's, as before)
         assert_eq!(call("aggregate(l, 'sum')").unwrap(), "array_sum(l)");
         assert_eq!(call("date_part(NULL, d)").unwrap(), "CAST(NULL AS DOUBLE)");
         assert_eq!(call("datepart(NULL, d)").unwrap(), "CAST(NULL AS DOUBLE)");
@@ -7015,6 +7015,7 @@ mod tests {
             ControlFlow::<()>::Continue(())
         });
         assert_eq!(e.to_string(), "pondra_bit_not(x) + pondra_bit_not((y - 1))");
+        assert!(wanted("SELECT x BETWEEN ~x AND 5 FROM t") && wanted("SELECT [~x], 1 # ~x FROM t"));
         assert!(wanted("SELECT ~x FROM t") && wanted("SELECT 1, ~(x + 1) FROM t") && wanted("SELECT x FROM t WHERE ~x = 0"));
     }
 

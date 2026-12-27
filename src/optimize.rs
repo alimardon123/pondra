@@ -1483,17 +1483,16 @@ pub(crate) fn branches_mapped(u: datafusion::logical_expr::Union, picks: &dyn Fn
     Ok(LogicalPlan::Union(datafusion::logical_expr::Union::try_new_with_loose_types(inputs)?))
 }
 
-/// `to_timestamp(…)` and its `_seconds`, `_millis`, `_micros` and `_nanos` answer a `TIMESTAMP`
-/// without a zone (UTC's time of day for text that names a zone), as DataFusion, Spark and
-/// DuckDB's `strptime` do (ADR-032), though the session's zone is UTC so that `TIMESTAMPTZ`
-/// columns are UTC's (`config`). DataFusion reads that zone into these functions when they are
-/// made; here they are made without it, every time the session's settings change. (With it, they
-/// also answered a column of text without the zone their type said, and the batch was refused:
-/// the answer is cast to the type they say.)
+/// `to_timestamp(…)` answers a `TIMESTAMPTZ`, as Postgres's and DuckDB's does: what it is given is an instant, so
+/// `to_timestamp(n) AT TIME ZONE 'America/New_York'` is New York's clock. DataFusion's own `to_timestamp_seconds`, `_millis`,
+/// `_micros` and `_nanos`, and `from_unixtime`, answer a `TIMESTAMP` without a zone (UTC's time of day for text that names
+/// a zone; ADR-032), though the session's zone is UTC so that `TIMESTAMPTZ` columns are UTC's (`config`). DataFusion reads
+/// that zone into these functions when they are made; here they are made without it, every time the session's settings
+/// change. (With it, they also answered a column of text without the zone their type said, and the batch was refused: the
+/// answer is cast to the type they say.)
 ///
-/// In a session whose zone isn't UTC they answer a TIMESTAMPTZ, as Postgres's `to_timestamp` does: a TIMESTAMP is that
-/// session's clock (`zones::InZone`), so `to_timestamp(0)` on UTC's, put in a TIMESTAMPTZ column, would be another instant.
-/// So does `from_unixtime`.
+/// In a session whose zone isn't UTC those answer a TIMESTAMPTZ too: a TIMESTAMP is that session's clock (`zones::InZone`),
+/// so `to_timestamp_seconds(0)` on UTC's, put in a TIMESTAMPTZ column, would be another instant.
 pub fn register_zoned(ctx: &datafusion::prelude::SessionContext) {
     use datafusion::execution::FunctionRegistry;
     let config = ctx.copied_config();
@@ -1524,9 +1523,9 @@ struct Zoned {
 impl Zoned {
     /// The type said where the function's own is `t`.
     fn said(&self, t: DataType) -> DataType {
-        match (&self.zone, t) {
-            (Some(_), DataType::Timestamp(unit, None)) => DataType::Timestamp(unit, Some("+00:00".into())),
-            (_, t) => t, // (`from_unixtime(n, zone)` names its own)
+        match t {
+            DataType::Timestamp(unit, None) if self.zone.is_some() || self.inner.name() == "to_timestamp" => DataType::Timestamp(unit, Some("+00:00".into())),
+            t => t, // (`from_unixtime(n, zone)` names its own)
         }
     }
 }
@@ -1552,14 +1551,14 @@ impl datafusion::logical_expr::ScalarUDFImpl for Zoned {
     }
     fn invoke_with_args(&self, mut args: datafusion::logical_expr::ScalarFunctionArgs) -> Result<datafusion::logical_expr::ColumnarValue> {
         let want = args.return_field.data_type().clone();
+        if let DataType::Timestamp(unit, Some(z)) = &want {
+            if z.as_ref() == "+00:00" {
+                args.return_field = Arc::new(args.return_field.as_ref().clone().with_data_type(DataType::Timestamp(*unit, None))); // (as the function made with no zone says it)
+            }
+        }
         let out = match &self.zone {
             None => self.inner.invoke_with_args(args)?,
             Some(zone) => {
-                if let DataType::Timestamp(unit, Some(z)) = &want {
-                    if z.as_ref() == "+00:00" {
-                        args.return_field = Arc::new(args.return_field.as_ref().clone().with_data_type(DataType::Timestamp(*unit, None))); // (as the function made with no zone says it)
-                    }
-                }
                 // (a text with no zone, and a TIMESTAMP, are the session's clock: the text's instant before it is read, or what
                 // a format of its own with no zone read)
                 let text = args.args.first().is_some_and(|x| matches!(x.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View));
@@ -1573,7 +1572,14 @@ impl datafusion::logical_expr::ScalarUDFImpl for Zoned {
                 if clock { crate::zones::value_in(&out, zone, &want)? } else { out }
             }
         };
-        if out.data_type() == want { Ok(out) } else { out.cast_to(&want, None) }
+        match (out, &want) {
+            // (UTC's clock is the instant: the same numbers, by the type that says so. Arrow's cast asks the zone of each value)
+            (datafusion::logical_expr::ColumnarValue::Array(a), DataType::Timestamp(unit, Some(z))) if z.as_ref() == "+00:00" && *a.data_type() == DataType::Timestamp(*unit, None) => {
+                Ok(datafusion::logical_expr::ColumnarValue::Array(datafusion::arrow::array::make_array(a.to_data().into_builder().data_type(want).build()?)))
+            }
+            (out, want) if out.data_type() == *want => Ok(out),
+            (out, want) => out.cast_to(want, None),
+        }
     }
 }
 

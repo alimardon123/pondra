@@ -345,11 +345,14 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("curdate", 0) => "current_date".into(),
         ("unix_timestamp", 0) => "CAST(floor(date_part('epoch', now())) AS BIGINT)".into(),
         ("unix_timestamp" | "unix_seconds", 1) => format!("CAST(floor({}) AS BIGINT)", epoch(t[0].as_str())),
-        ("timestamp_seconds", 1) => format!("from_unixtime({})", t[0]), // (MySQL's FROM_UNIXTIME is Pondra's own)
+        ("timestamp_seconds", 1) => format!("to_timestamp({})", t[0]), // (BigQuery's TIMESTAMP is an instant)
         ("str_to_date", 2) => {
             let Some(f) = string(a[1]) else { return Ok(None) };
             let (chrono, time) = mysql_format(f)?;
-            format!("{}({}, {})", if time { "to_timestamp" } else { "to_date" }, t[0], quote(&chrono))
+            match time {
+                true => clock_of(&t[0], quote(&chrono)),
+                false => format!("to_date({}, {})", t[0], quote(&chrono)),
+            }
         }
         // (`date_format` is DataFusion's own name for `to_char`, with chrono's codes: a format with `%` is MySQL's only when
         // it holds MySQL's `%i` (minutes), which chrono hasn't; one with a code the two read apart is refused, and one with
@@ -544,7 +547,8 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         }
         ("format_date" | "format_timestamp" | "format_datetime", 2) => format!("to_char({}, {})", t[1], t[0]),
         ("parse_date", 2) => format!("to_date({}, {})", t[1], t[0]),
-        ("parse_timestamp" | "parse_datetime", 2) => format!("to_timestamp({}, {})", t[1], t[0]),
+        ("parse_timestamp", 2) => format!("to_timestamp({}, {})", t[1], t[0]),
+        ("parse_datetime", 2) => clock_of(&t[1], &t[0]),
         ("grouping_id", n) if n >= 1 => grouping_id(&list(a)),
         // (DuckDB's functions as Pondra's own texts, each checked against DuckDB 2.0: NULL in gives NULL out)
         ("strlen", 1) => format!("CAST(octet_length({}) AS BIGINT)", t[0]), // (bytes, as DuckDB counts them, a BIGINT as its answer)
@@ -599,6 +603,10 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         _ => return Ok(None),
     }))
 }
+
+/// `x` read by `format` as a clock with no zone, which DuckDB's `strptime`, MySQL's `str_to_date` and BigQuery's
+/// `parse_datetime` answer: Pondra's `to_timestamp` answers the instant it is in the session's zone, as Postgres's does.
+pub(crate) fn clock_of(x: impl std::fmt::Display, format: impl std::fmt::Display) -> String { format!("CAST(to_timestamp({x}, {format}) AS TIMESTAMP)") }
 
 /// `grouping_id(columns)`: a grouped row's bits, one a column it is not grouped by, the first column the highest (`grouping`'s),
 /// as a BIGINT, as DuckDB and Spark give it.
@@ -851,6 +859,7 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     crate::duck_dates::register(ctx);
     crate::duck_structs::register(ctx);
     ctx.register_udf(duck::bit_not()); // pondra_bit_not(x): Postgres's and DuckDB's `~x` (`friendly`)
+    ctx.register_udf(bit_xor()); // pondra_bit_xor(a, b): Postgres's `a # b` (`engine::NullConcat`)
     ctx.register_udf(duck::like_pattern()); // pondra_like_pattern(p, esc): a column's LIKE pattern with its ESCAPE (`friendly`)
     crate::duck_math::register(ctx);
     crate::date_bins::register(ctx); // date_bin of any year, in microseconds (`date_bins.rs`)
@@ -872,17 +881,20 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     crate::duck_list_aggs::register(ctx); // list_median(l), list_var_pop(l)…: each list aggregate, the session's own, one answer per row
 }
 
+pub(crate) use duck::bit_xor;
+
 /// DuckDB's functions that its arguments' types decide (`len`, a list's or a string's; `epoch_ms`, both ways), or that DataFusion hasn't:
 /// `string_split`, `string_split_regex` and Postgres's `regexp_split_to_array` (`split`), and the aggregates `product`, `histogram`, `skewness`, `kurtosis`,
 /// `kurtosis_pop` and `entropy`.
 mod duck {
     use datafusion::arrow::compute::kernels::length::length;
     use datafusion::functions::unicode::character_length;
-    use datafusion::arrow::array::{make_comparator, new_empty_array, Array, ArrayRef, AsArray, Int64Array, ListBuilder, MapArray, StringBuilder, StructArray, UInt64Array};
+    use datafusion::arrow::array::{make_comparator, new_empty_array, new_null_array, Array, ArrayRef, AsArray, Int64Array, ListBuilder, MapArray, StringBuilder, StructArray, UInt64Array};
     use datafusion::arrow::compute::{cast, SortOptions};
     use datafusion::arrow::buffer::OffsetBuffer;
     use datafusion::arrow::datatypes::UInt64Type;
-    use datafusion::logical_expr::ReturnFieldArgs;
+    use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
+    use datafusion::logical_expr::{Operator, ReturnFieldArgs};
     use std::collections::HashMap;
     use datafusion::arrow::array::IntervalMonthDayNanoArray;
     use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Float32Type, Float64Type, Int64Type, IntervalMonthDayNano, IntervalUnit, TimeUnit, TimestampMicrosecondType};
@@ -931,6 +943,7 @@ mod duck {
     }
 
     pub(super) fn bit_not() -> ScalarUDF { ScalarUDF::new_from_impl(BitNot(Signature::any(1, Volatility::Immutable))) }
+    pub fn bit_xor() -> ScalarUDF { ScalarUDF::new_from_impl(BitXor(Signature::user_defined(Volatility::Immutable))) }
 
     pub(super) fn like_pattern() -> ScalarUDF { ScalarUDF::new_from_impl(LikePattern(Signature::any(2, Volatility::Immutable))) }
 
@@ -1720,6 +1733,37 @@ mod duck {
         }
     }
 
+    /// `pondra_bit_xor(a, b)`: `a # b` (`xor(a, b)`, Spark's `a ^ b`), in the type DataFusion's own operator takes the two to.
+    /// That operator isn't used: DataFusion writes `a ^ 3 ^ a` as 3 and `a ^ a` as 0, where a NULL is NULL.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct BitXor(Signature);
+
+    impl ScalarUDFImpl for BitXor {
+        fn name(&self) -> &str { "pondra_bit_xor" }
+        fn signature(&self) -> &Signature { &self.0 }
+        fn coerce_types(&self, args: &[DataType]) -> Result<Vec<DataType>> {
+            let [a, b] = args else { return plan_err!("# takes two values") };
+            let (a, b) = BinaryTypeCoercer::new(a, &Operator::BitwiseXor, b).get_input_types()?;
+            Ok(vec![a, b])
+        }
+        fn return_type(&self, args: &[DataType]) -> Result<DataType> { Ok(args[0].clone()) }
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            columnar::answered(args, |args| {
+                use datafusion::arrow::array::downcast_integer;
+                use datafusion::arrow::compute::kernels::bitwise::bitwise_xor;
+                let [a, b] = &args.args[..] else { return exec_err!("# takes two values") };
+                let (a, b) = (a.to_array(args.number_rows)?, b.to_array(args.number_rows)?);
+                macro_rules! xor {
+                    ($t:ty) => { Arc::new(bitwise_xor(a.as_primitive::<$t>(), b.as_primitive::<$t>())?) as ArrayRef }
+                }
+                Ok(downcast_integer! {
+                    a.data_type() => (xor),
+                    t => new_null_array(t, a.len()), // (two NULLs)
+                })
+            })
+        }
+    }
+
     /// `pondra_like_pattern(p, '/')`: each row's LIKE pattern, written with the escape `/`, as one with backslash, LIKE's own
     /// (`friendly::backslash_pattern`): `x LIKE p ESCAPE '/'` where `p` isn't written out, a column's. '' turns escapes
     /// off; a pattern ending in its escape is refused, as Postgres refuses it (22025). NULL is NULL.
@@ -2108,7 +2152,7 @@ mod tests {
         assert_eq!(said("DATEPART(weekday, d)").unwrap(), "CAST(date_part('dow', d) + 1 AS INT)");
         assert_eq!(said("DATEPART(month, d)").unwrap(), "CAST(date_part('month', d) AS INT)");
         assert_eq!(said("STR_TO_DATE('03/01/2026', '%m/%d/%Y')").unwrap(), "to_date('03/01/2026', '%m/%d/%Y')");
-        assert_eq!(said("STR_TO_DATE(s, '%d.%m.%Y %H:%i:%s')").unwrap(), "to_timestamp(s, '%d.%m.%Y %H:%M:%S')");
+        assert_eq!(said("STR_TO_DATE(s, '%d.%m.%Y %H:%i:%s')").unwrap(), "CAST(to_timestamp(s, '%d.%m.%Y %H:%M:%S') AS TIMESTAMP)");
         assert_eq!(said("UNIX_TIMESTAMP()").unwrap(), "CAST(floor(date_part('epoch', now())) AS BIGINT)");
         assert_eq!(said("DATE_TRUNC(d, MONTH)").unwrap(), "CAST(date_trunc('month', d) AS DATE)");
         assert_eq!(said("date_trunc('month', d)"), None); // (Pondra's own)

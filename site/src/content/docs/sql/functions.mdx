@@ -891,24 +891,38 @@ SELECT encode(digest('order 7', 'sha256'), 'hex') AS digest,
 
 ## Dates and times
 
-DataFusion's `to_timestamp` turns text or a number into a time. It answers a `TIMESTAMP`, a wall-clock time
-with no zone, as DataFusion, Spark and DuckDB's `strptime` do. `to_timestamp_seconds`, `to_timestamp_millis`,
-`to_timestamp_micros` and `to_timestamp_nanos` answer the same. In a session whose
-[time zone](/pondra/sql/statements/#settings-and-prepared-statements) isn't UTC they answer a `TIMESTAMPTZ`, as Postgres's does. For text
-that names a zone, the answer is UTC's time of day:
+`to_timestamp` turns a number of seconds since 1970, or a text, into a `TIMESTAMPTZ`: an instant, as Postgres's and
+DuckDB's does. So `AT TIME ZONE` gives the local time of a place:
 
 ```sql
--- A time with +02:00, read as UTC
+-- The time in New York
+SELECT to_timestamp(1706696130) AT TIME ZONE 'America/New_York' AS new_york;
+```
+
+```text
+new_york
+2024-01-31T05:15:30
+```
+
+A text that names a zone is the instant it names, and one that names none is read in the session's
+[time zone](/pondra/sql/statements/#settings-and-prepared-statements):
+
+```sql
+-- A time with +02:00
 SELECT to_timestamp('2020-09-08T13:42:29+02:00') AS ts;
 ```
 
 ```text
 ts
-2020-09-08T11:42:29
+2020-09-08T11:42:29Z
 ```
 
-A `TIMESTAMPTZ` column, and `now()`, are still `TIMESTAMPTZ`, an instant in UTC. Comparing a `TIMESTAMPTZ`
-column with `to_timestamp(…)` works:
+`to_timestamp_seconds`, `to_timestamp_millis`, `to_timestamp_micros` and `to_timestamp_nanos` are DataFusion's: in a
+session in UTC they answer a `TIMESTAMP`, a wall-clock time with no zone, and in any other a `TIMESTAMPTZ`. For a
+wall-clock time from a number, cast: `to_timestamp(n)::TIMESTAMP`. DuckDB's `strptime` and `make_timestamp` answer a
+`TIMESTAMP`.
+
+Comparing a `TIMESTAMPTZ` or a `TIMESTAMP` column with `to_timestamp(…)` works:
 
 ```sql
 -- Pings, with a time zone each

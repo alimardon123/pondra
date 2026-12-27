@@ -67,8 +67,6 @@ A `TIMESTAMPTZ` written with an offset (`'2026-09-29 10:00:00+05'`) is stored as
 so it reads back as `2026-09-29T05:00:00Z`. A date's and a timestamp's text is read as Postgres reads it, in
 `INSERT`, `CAST`, `DATE '…'` and comparisons: `'2024-05-01 10:30'` with no seconds, `'5 Jan 2024'`, `'1/5/2024'` (the
 month first), `'20240105'`.
-`to_timestamp(…)` answers a `TIMESTAMP`, not a `TIMESTAMPTZ`: see
-[dates and times](/pondra/sql/functions/#dates-and-times).
 
 A session reads and writes a `TIMESTAMPTZ` in its own time zone, as Postgres does. That is UTC until you
 [set one](#settings-and-prepared-statements). After `SET TIME ZONE 'Asia/Karachi'`, `'2024-03-01 00:00'` is midnight in Karachi wherever it

@@ -562,6 +562,10 @@ impl ExprPlanner for NullConcat {
         if matches!(e.op, BinaryOperator::PGStartsWith) {
             return Ok(PlannerResult::Planned(datafusion::functions::string::expr_fn::starts_with(e.left, e.right)));
         }
+        // (`a # b`: DataFusion's own operator loses a NULL, `dialect_fns::bit_xor`)
+        if matches!(e.op, BinaryOperator::Xor | BinaryOperator::BitwiseXor) {
+            return Ok(PlannerResult::Planned(crate::dialect_fns::bit_xor().call(vec![e.left, e.right])));
+        }
         let null = |x: &Expr| x.get_type(schema).is_ok_and(|t| t == DataType::Null);
         let scalar = |x: &Expr| {
             x.get_type(schema).is_ok_and(|t| {

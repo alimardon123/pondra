@@ -14,9 +14,10 @@
 //! added on the wall clock. Each expression keeps its type, so a table made from one, a view's columns and the answer's
 //! types are what they are in UTC. `Paired` goes before coercion, for the two pairs it would match otherwise. What a
 //! statement gives a table is cast to the column's type outside any plan (`rules::fit::strict_from`), so its fields carry
-//! the zone (`given`) and are read there by the same functions (`given_in`). `to_timestamp(n)` and its siblings, a TIMESTAMP
-//! on UTC's clock in a session in UTC, are a TIMESTAMPTZ in any other (`optimize::register_zoned`), so they stay the instant
-//! they were made from. A session in UTC has none of this: its plans and its writes are what they were.
+//! the zone (`given`) and are read there by the same functions (`given_in`). `to_timestamp(n)` is a TIMESTAMPTZ
+//! in every session; its siblings (`to_timestamp_millis`), a TIMESTAMP on UTC's clock in a session in UTC, are one in any
+//! other (`optimize::register_zoned`), so they stay the instant they were made from. A session in UTC has none of this: its
+//! plans and its writes are what they were.
 //!
 //! What is kept never depends on who writes or reads it: a CHECK, a DEFAULT, a generated column, a grant's filter on rows
 //! and a view's rows are worked out in sessions of the node's own, in UTC. A time one of them writes is its maker's, as
@@ -1038,7 +1039,7 @@ pub(crate) fn constants_of(plan: &LogicalPlan) -> std::collections::HashSet<Stri
 }
 
 /// Whether `e`, a value over `schema`'s columns worked out in a session in UTC (a point UPDATE's SET), is what it is in any
-/// zone: a column, or an expression no part of which is a TIMESTAMPTZ. (`to_timestamp` is one only in a session elsewhere.)
+/// zone: a column, or an expression no part of which is a TIMESTAMPTZ. (`to_timestamp_millis` is one only in a session elsewhere.)
 #[cfg_attr(not(feature = "lake"), allow(dead_code))]
 pub fn reads_no_clock(e: &Expr, schema: &DFSchema) -> bool {
     let clocked = |e: &Expr| match e {

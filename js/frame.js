@@ -295,7 +295,10 @@ class StrNs {
   slice(offset, length = null) { return length == null ? this._f("substr", offset + 1) : this._f("substr", offset + 1, length); }
   stripChars(characters = null) { return characters == null ? this._f("trim") : new Expr(`btrim(${this.e.sql}, ${literal(characters)})`, this.e.name); }
   toDate(format = null) { return format == null ? this._f("to_date") : this._f("to_date", format); }
-  toDatetime(format = null) { return format == null ? this._f("to_timestamp") : this._f("to_timestamp", format); }
+  toDatetime(format = null) { // (a clock with no zone, as Polars' is)
+    const at = format == null ? this._f("to_timestamp") : this._f("to_timestamp", format);
+    return new Expr(`CAST(${at.sql} AS TIMESTAMP)`, this.e.name);
+  }
 
   // --- verbs from tools/frame_verbs.json (tools/frame_verbs.py --write): don't edit by hand ---
   toLowerCase() { return new Expr(`lower(${this.e.sql})`, this.e.name); }
