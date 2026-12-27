@@ -970,7 +970,7 @@ class UserDefinedFunction:
 
 def _sql_from(con, query, caller, names, params):
     """`con.sql` as if called where `spark.sql` was (its Python names are the caller's)."""
-    return eval("__con.sql(__q, **__kw)", caller.f_globals, {**caller.f_locals, "__con": con, "__q": query, "__kw": {**names, **params}})
+    return eval("__con.sql(__q, **__kw)", caller.f_globals, {**_client._locals(caller), "__con": con, "__q": query, "__kw": {**names, **params}})
 
 
 # A global temporary view's name, `global_temp.people` (the schema in any case, either part in backticks)

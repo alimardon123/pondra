@@ -18,7 +18,6 @@ import threading
 import urllib.parse
 import uuid
 import warnings
-import weakref
 
 from . import client
 
@@ -357,7 +356,7 @@ def _connection(token):
     db = client.Pondra(_HELD["url"], token)
     db.owner, db._handle, db._pid = _HELD["owner"], _HELD["handle"], os.getpid()
     db.lake = _HELD["lake"]  # (where the lake is: a folder, a bucket's URL, or ":memory:")
-    db._inproc, db._bodies = opener(db), weakref.WeakSet()  # (the answers still read as they come: `close` ends them)
+    db._inproc = opener(db)
     _HELD["connections"] += 1
     atexit.register(db.close)
     return db
@@ -375,7 +374,7 @@ def close(db):
     are its parent's, and the child must not stop them."""
     if db._pid != os.getpid():
         return
-    for body in list(getattr(db, "_bodies", ())):  # (a reader or a watch left open: the node would wait for its request to end)
+    for body in list(db._bodies):  # (a reader or a watch left open: the node would wait for its request to end)
         body.close()
     if db._handle is not None and db._handle == _HELD.get("handle"):
         _HELD["connections"] -= 1

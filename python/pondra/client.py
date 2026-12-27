@@ -19,6 +19,7 @@ import time
 import urllib.parse
 import uuid
 import warnings
+import weakref
 
 from .frame import _AS_IS, Frame, _installed, _literal, _plain, _quote, _shown, inner, sql_type, trailing_order
 from .statements import Statements
@@ -278,6 +279,8 @@ class _Taken(io.RawIOBase):
         return True
 
     def read(self, n=-1):
+        if self._r.cut:  # (by the connection's `close`)
+            raise ValueError("the answer was closed before its end")
         got = self._r.read() if n is None or n < 0 else self._r.read(n)
         self._ends.append(got)
         self._held += len(got)
@@ -290,6 +293,22 @@ class _Taken(io.RawIOBase):
     def close(self):
         self._r.close()
         super().close()
+
+
+def _cut(r):
+    """End an answer over HTTP that is still read as it comes, and its work on the node. Its socket is shut and no more: another thread may
+    be waiting for its next piece, and closes it itself once that says its end. A fork's child leaves its parent's answers be."""
+    if r.pid != os.getpid():
+        return
+    r.cut = True
+    try:
+        s = socket.socket(fileno=r.fileno())
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        finally:
+            s.detach()
+    except (OSError, ValueError, AttributeError):
+        pass  # (it has ended)
 
 
 class _Read:
@@ -424,6 +443,7 @@ class Pondra(Statements):
         self.session = uuid.uuid4().hex  # (this connection's temporary tables and views: the node's, until close())
         self._headers, self._job, self._jobs, self._temp = dict(headers or {}), job, itertools.count(1), {}
         self._ca, self._http_ways = ca, None  # (`_http_ways`: made by the first request over HTTP, see `_http`)
+        self._bodies = weakref.WeakSet()  # (the answers still read as they come: `close` ends them)
         _last = self
 
     def _http(self):
@@ -456,8 +476,12 @@ class Pondra(Statements):
         if kept and not stream:
             return kept(req, timeout=timeout)
         try:
-            return open_(urllib.request.Request(req.full_url, data=req.data, headers=req.headers, method=req.method),
-                         timeout=None if stream else timeout)
+            r = open_(urllib.request.Request(req.full_url, data=req.data, headers=req.headers, method=req.method),
+                      timeout=None if stream else timeout)
+            if stream:
+                r.pid, r.cut = os.getpid(), False
+                self._bodies.add(r)
+            return r
         except urllib.error.HTTPError as e:
             raise _Refused(e.code, e.headers, e.read()) from None
 
@@ -614,7 +638,7 @@ class Pondra(Statements):
         frames = {k: v for k, v in names.items() if _data(v) or isinstance(v, Frame)}
         params = {k: v for k, v in names.items() if k not in frames}
         text = re.sub(r"\{(\w+)\}", lambda m: m.group(1) if m.group(1) in frames else m.group(0), query)
-        scopes = ((frames, caller.f_locals, caller.f_globals),)
+        scopes = ((frames, _locals(caller), caller.f_globals),)
         if _is_query(text):
             text = inner(text)
             f = Frame(self, text, params=params, scopes=scopes, order=trailing_order(text))
@@ -1106,6 +1130,9 @@ class Pondra(Statements):
         in memory with it), or beside it, by closing its input (it hands the lake on at once), on every
         OS; it would stop the same way if Python were killed."""
         retry_secs, self.retry_secs = self.retry_secs, 0  # (a node that's gone isn't waited for here)
+        if not self._inproc:  # (a reader or a watch left open: the node beside this process would wait for its request to end)
+            for r in list(self._bodies):
+                _cut(r)
         try:
             self._call("DELETE", f"/sessions/{self.session}")
         except Exception:
@@ -1581,6 +1608,15 @@ def _attach(name, value, views, sent, params):
 def _pandas(v):
     """pandas' own data, or a subclass of it (a GeoDataFrame)."""
     return any(c.__module__.split(".")[0] == "pandas" for c in type(v).__mro__)
+
+
+def _locals(frame):
+    """The local names a call in `frame` sees. (Before Python 3.12 a comprehension runs in a frame of its own, inside its function's.)"""
+    seen = frame.f_locals
+    while frame.f_code.co_name in ("<listcomp>", "<setcomp>", "<dictcomp>"):
+        frame = frame.f_back
+        seen = {**frame.f_locals, **seen}
+    return seen
 
 
 def _data(v):
