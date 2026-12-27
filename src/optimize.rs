@@ -757,6 +757,9 @@ pub(crate) fn named_exprs(plan: LogicalPlan, f: &mut ExprStep) -> Result<Transfo
 /// The members of a ROLLUP, a CUBE or a GROUPING SETS typed by DataFusion's own coercion, each under the name it had.
 /// Type coercion itself names the set, which is then one key and no set: `GROUP BY ROLLUP (d + 1)` over a DATE, whose sum is
 /// coerced, was refused.
+///
+/// And a key said twice (`GROUP BY a, a`, `GROUP BY a, 1`) is said once: the step has one column for it, and with no aggregate
+/// beside it a later rule that made the step anew counted two and failed ("Invalid functional dependency").
 #[derive(Debug)]
 struct SetMembers;
 
@@ -768,7 +771,7 @@ impl AnalyzerRule for SetMembers {
 impl Looks for SetMembers {
     fn looks(&self, step: &LogicalPlan, _: &ConfigOptions) -> bool {
         let made = |e: &Expr| matches!(e, Expr::GroupingSet(set) if set.distinct_expr().into_iter().any(|m| !matches!(m, Expr::Column(_))));
-        matches!(step, LogicalPlan::Aggregate(a) if a.group_expr.iter().any(made))
+        matches!(step, LogicalPlan::Aggregate(a) if a.group_expr.iter().any(made) || said_twice(&a.group_expr))
     }
 
     fn analyze_told(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<Transformed<LogicalPlan>> {
@@ -776,11 +779,20 @@ impl Looks for SetMembers {
             if !self.looks(&plan, config) {
                 return Ok(Transformed::no(plan));
             }
+            if let LogicalPlan::Aggregate(a) = &plan {
+                if said_twice(&a.group_expr) {
+                    let once = a.group_expr.iter().enumerate().filter(|(i, key)| !a.group_expr[..*i].contains(key)).map(|(_, key)| key.clone());
+                    return Ok(Transformed::yes(LogicalPlan::Aggregate(Aggregate::try_new(Arc::clone(&a.input), once.collect(), a.aggr_expr.clone())?)));
+                }
+            }
             let read = datafusion::logical_expr::utils::merge_schema(&plan.inputs());
             named_exprs(plan, &mut |e| e.rewrite(&mut TypeCoercionRewriter::new(&read)))?.map_data(LogicalPlan::recompute_schema)
         })
     }
 }
+
+/// Is one of a GROUP BY's `keys` there twice?
+fn said_twice(keys: &[Expr]) -> bool { keys.iter().enumerate().any(|(i, key)| keys[..i].contains(key)) }
 
 /// `e` rewritten bottom-up by `f`.
 pub(crate) fn expr_up(e: Expr, f: &mut ExprStep) -> Result<Transformed<Expr>> {
@@ -2007,7 +2019,8 @@ impl OptimizerRule for InListOfRows {
 /// InSubquery"). A mark is true or false, but `x IN (…)` is NULL where no row matches and `x`, or a
 /// value the subquery gave, is NULL (`1 IN (2, NULL)`): where either may be NULL, a second mark
 /// says whether some row's comparison was NULL. A WHERE's `IN` is marked here too where a NULL one isn't as good as a
-/// false one (`filter_marked`). A subquery that can't be pulled up stays, and fails as before.
+/// false one (`filter_marked`), and an outer join's ON (`join_marked`). A subquery that can't be pulled up stays, and fails as
+/// before.
 #[derive(Debug)]
 struct SubqueriesMarked;
 
@@ -2024,6 +2037,12 @@ impl OptimizerRule for SubqueriesMarked {
         let plan = subqueries_mapped(plan, &mut |s| own_plans_down(s, &mut |p| self.rewrite(p, config)))?.data;
         if let LogicalPlan::Filter(f) = &plan {
             return Ok(match filter_marked(f, config)? {
+                Some(p) => Transformed::yes(p),
+                None => Transformed::no(plan),
+            });
+        }
+        if let LogicalPlan::Join(j) = &plan {
+            return Ok(match join_marked(j, config)? {
                 Some(p) => Transformed::yes(p),
                 None => Transformed::no(plan),
             });
@@ -2067,11 +2086,17 @@ fn filter_marked(f: &Filter, config: &dyn OptimizerConfig) -> Result<Option<Logi
     let terms = split_conjunction(&f.predicate);
     // (a whole term is a semi or an anti join of DataFusion's. Not a constant's, `1 NOT IN (SELECT y …)`: the anti join's only
     // condition is then the subquery's own, `y = 1`, which filters it before the join can see a NULL among its rows)
-    let whole = |e: &Expr| match e {
+    let scope = f.input.schema();
+    let whole = |e: &Expr, not: bool| match e {
+        // (a NOT IN of the outer row's that may meet a NULL is no join of DataFusion's, which minds NULLs on one key alone.
+        // `correlated` writes one as it is planned; here is one that was a side of `… OR 1 = 2` then, the other since gone)
+        Expr::InSubquery(x) if x.negated != not && !x.subquery.outer_ref_columns.is_empty() => {
+            !x.expr.nullable(scope).unwrap_or(true) && !x.subquery.subquery.schema().fields().iter().any(|f| f.is_nullable())
+        }
         Expr::InSubquery(x) => !x.subquery.outer_ref_columns.is_empty() || x.expr.any_column_refs(),
         _ => false,
     };
-    let tells = |e: &Expr| !(whole(e) || matches!(e, Expr::Not(e) if whole(e))) && nulls_tell(e);
+    let tells = |e: &Expr| !(whole(e, false) || matches!(e, Expr::Not(e) if whole(e, true))) && nulls_tell(e);
     if !terms.iter().any(|e| tells(e)) {
         return Ok(None);
     }
@@ -2083,6 +2108,52 @@ fn filter_marked(f: &Filter, config: &dyn OptimizerConfig) -> Result<Option<Logi
     }
     let Some(by) = conjunction(kept).filter(|_| changed) else { return Ok(None) };
     LogicalPlanBuilder::from(input).filter(by)?.project(f.input.schema().columns().into_iter().map(Expr::Column))?.build().map(Some)
+}
+
+/// An outer join whose ON holds an `IN` or an `EXISTS`: each is marked on the rows of the side it asks of, before they are joined
+/// (`LEFT JOIN p ON p.id = q.id AND (q.b IN (SELECT …) OR p.b > 1)`). An inner join's ON is a WHERE by now, and so is a condition
+/// on the inner side's rows alone. None: it has none, or one that asks of both sides' rows at once, or reads them.
+fn join_marked(j: &Join, config: &dyn OptimizerConfig) -> Result<Option<LogicalPlan>> {
+    let asks = |e: &Expr| any_in(e, &mut |e| matches!(e, Expr::InSubquery(_) | Expr::Exists(_)));
+    let Some(on) = j.filter.as_ref().filter(|on| asks(on)) else { return Ok(None) };
+    let of = |e: &Expr, side: &LogicalPlan| e.column_refs().into_iter().all(|c| side.schema().has_column(c));
+    let inner = match j.join_type {
+        JoinType::Left => Some(&j.right),
+        JoinType::Right => Some(&j.left),
+        JoinType::Full => None,
+        _ => return Ok(None),
+    };
+    let (mut left, mut right, mut kept, mut changed) = (j.left.as_ref().clone(), j.right.as_ref().clone(), vec![], false);
+    for e in split_conjunction(on) {
+        if !asks(e) || inner.is_some_and(|side| of(e, side)) {
+            kept.push(e.clone());
+            continue;
+        }
+        let e = expr_up(e.clone(), &mut |e| {
+            let (x, reads) = match &e {
+                Expr::InSubquery(x) => (Some(x.expr.as_ref()), &x.subquery.outer_ref_columns),
+                Expr::Exists(x) => (None, &x.subquery.outer_ref_columns),
+                _ => return Ok(Transformed::no(e)),
+            };
+            let side = match x {
+                _ if !reads.is_empty() => return Ok(Transformed::no(e)),
+                Some(x) if !of(x, &j.left) && !of(x, &j.right) => return Ok(Transformed::no(e)),
+                Some(x) if !of(x, &j.left) => &mut right,
+                _ => &mut left,
+            };
+            let Some((marked, mark)) = marks(side, &e, config)? else { return Ok(Transformed::no(e)) };
+            *side = marked;
+            Ok(Transformed::yes(mark))
+        })?;
+        changed |= e.transformed;
+        kept.push(e.data);
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let joined = Join::try_new(Arc::new(left), Arc::new(right), j.on.clone(), conjunction(kept), j.join_type, j.join_constraint, j.null_equality, j.null_aware)?;
+    let columns = j.schema.columns().into_iter().map(Expr::Column).collect();
+    Ok(Some(LogicalPlan::Projection(datafusion::logical_expr::Projection::try_new_with_schema(columns, Arc::new(LogicalPlan::Join(joined)), Arc::clone(&j.schema))?)))
 }
 
 /// Whether a WHERE's `e` may hold otherwise where an `IN (SELECT …)` in it is NULL than where it is false: `x NOT IN (…) OR
@@ -4642,7 +4713,7 @@ mod tests {
     /// column's scale in a ROLLUP's children (`rewrite_typed`) keeps the set's own name and answers.
     #[tokio::test]
     async fn a_decimal_product_is_the_same_answer_in_native_integers() {
-        use datafusion::arrow::array::{ArrayRef, Decimal128Array, Int32Array, RecordBatch};
+        use datafusion::arrow::array::{ArrayRef, Decimal128Array, Int16Array, Int32Array, Int64Array, RecordBatch};
         use datafusion::arrow::datatypes::{Field, Schema};
         let dec = |v: Vec<Option<i128>>, p: u8, s: i8| -> ArrayRef { Arc::new(Decimal128Array::from(v).with_precision_and_scale(p, s).unwrap()) };
         let table = |fields: Vec<Field>, columns: Vec<ArrayRef>| RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
@@ -4655,6 +4726,8 @@ mod tests {
                 Field::new("c", DataType::Decimal128(15, 4), false),
                 Field::new("n", DataType::Decimal128(10, 2), false),
                 Field::new("m", DataType::Decimal128(10, 2), false),
+                Field::new("h", DataType::Int16, false),
+                Field::new("q", DataType::Int64, true),
             ],
             vec![
                 Arc::new(Int32Array::from(vec![1, 1, 2, 2, 3])),
@@ -4663,6 +4736,8 @@ mod tests {
                 dec(vec![Some(5_000), Some(12_500), Some(-30_000), Some(1), Some(0)], 15, 4),
                 dec(vec![Some(1_234_567_890), Some(-150), Some(0), Some(5), Some(99)], 10, 2),
                 dec(vec![Some(-150), Some(200), Some(7), Some(5), Some(-99)], 10, 2),
+                Arc::new(Int16Array::from(vec![3, -4, i16::MAX, 0, i16::MIN])),
+                Arc::new(Int64Array::from(vec![Some(3), None, Some(i64::MAX), Some(-7), Some(i64::MIN)])),
             ],
         );
         let u = table(vec![Field::new("x", DataType::Decimal128(31, 4), true)], vec![dec(vec![Some(30_000), Some(-62_500), Some(3_086_419_725_308_500), Some(7)], 31, 4)]);
@@ -4676,6 +4751,11 @@ mod tests {
         }
         assert!(plan_of(&ctx, "SELECT a * b FROM t").await.contains("pondra_multiply"));
         assert!(!plan_of(&plain, "SELECT a * b FROM t").await.contains("pondra_multiply"));
+        // (a whole number is read as it is, with no cast; one cast to another DECIMAL than its type's keeps it)
+        for (sql, call) in [("SELECT q * n FROM t", "pondra_multiply(t.q, t.n)"), ("SELECT n * k FROM t", "pondra_multiply(t.n, t.k)"), ("SELECT CAST(k AS DECIMAL(12, 0)) * n FROM t", "pondra_multiply(CAST(t.k AS Decimal128(12, 0)), t.n)")] {
+            let plan = plan_of(&ctx, sql).await;
+            assert!(plan.contains(call), "{sql}: {call} in {plan}");
+        }
         let same = [
             "SELECT a * b FROM t ORDER BY k, a",
             "SELECT a * 1.5 FROM t ORDER BY k, a",
@@ -4692,6 +4772,9 @@ mod tests {
             "SELECT t.k, u.x FROM t JOIN u ON t.a * t.b = u.x ORDER BY t.k, u.x",
             "SELECT sum(a * b), avg(a * b) FROM t",
             "SELECT n * m FROM t ORDER BY k, a",
+            "SELECT q * b, b * q, k * n, h * a, q * 1.5, 2.25 * h, q * 0.5 * n FROM t ORDER BY k, a",
+            "SELECT sum(q * n), avg(k * a), sum(q * q * n) FROM t WHERE q BETWEEN -1000 AND 1000 AND h * a < 5000",
+            "SELECT CAST(q AS DECIMAL(20, 1)) * n, CAST(k AS DECIMAL(12, 0)) * n, CAST(q AS DECIMAL(20, 0)) * CAST(k AS DECIMAL(10, 0)) FROM t WHERE k < 3 AND q < 9 ORDER BY k, a",
         ];
         for sql in same {
             assert_eq!(answer(&ctx, sql).await, answer(&plain, sql).await, "{sql}: the types, names and answers without the rule");
@@ -5290,6 +5373,7 @@ mod tests {
             "SELECT p.id, l.n FROM p CROSS JOIN LATERAL (SELECT count(*) AS n FROM c WHERE c.id < p.id) l",         // Correlated, a LATERAL
             "SELECT v FROM (SELECT CASE WHEN id > 1 THEN price ELSE 0.5 END AS v FROM p) q WHERE EXISTS (SELECT 1 FROM c WHERE c.price > q.v)", // Mixed
             "SELECT CAST('2024-01-02' AS DATE) + x AS d FROM a GROUP BY ROLLUP (CAST('2024-01-02' AS DATE) + x)",  // SetMembers
+            "SELECT x FROM a GROUP BY x, 1",                                                                       // SetMembers, a key twice
             "SELECT INTERVAL '1 day' = INTERVAL '24 hours' AS e",                                                  // SqlOrder
             "SELECT x FROM (VALUES (INTERVAL '1 day'), (INTERVAL '2 hours')) v(x) ORDER BY x",                     // SqlOrder, a sort
             "SELECT x FROM (VALUES (1.5), (-0.0), (0.0)) v(x) ORDER BY x",                                         // SqlOrder

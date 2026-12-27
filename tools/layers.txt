@@ -217,6 +217,7 @@ texts engine
 sets_once engine
 nans engine
 few engine
+file_parts engine
 fresh engine
 friendly engine
 front engine
@@ -304,8 +305,10 @@ true_orders engine
 cut_first engine
 merge_joins engine
 whole_groups engine
+dropped_clauses engine
 whole_windows engine
 whole_rows engine
+whole_table engine
 numbers_in_turn engine
 numbers_in_order engine
 slices engine
