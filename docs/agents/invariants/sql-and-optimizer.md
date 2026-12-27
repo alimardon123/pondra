@@ -540,6 +540,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `WITH RECURSIVE … UNION` keeps the rows whose numbers go up: with entries of half a hash, a row that shared one was numbered
    after its batch, and the rows between were lost. An entry holds the whole hash, or what its equality is decided by.
    `cargo test -p datafusion-physical-plan --lib groups_are_numbered_in_the_order_they_are_met`
+638. **A sort with a LIMIT tells the scan the worst row it still takes, whatever the LIMIT** (ADR-161, the changed
+   `datafusion-physical-plan`, `topk/kept.rs`). Rows gather and the best `k` are picked out now and then, so the bound may lag a
+   quarter of `k` rows behind, and is never better than the worst of the best `k`. It is known as soon as `k` rows are there, up
+   to 4,096 rows it is exact after each batch, and so it is for rows that come in the order of the first keys, where the sort
+   stops once a batch is past it. Rows that tie by every key stay in the order they came. `cargo test -p datafusion-physical-plan
+   --lib topk` in the copy's own workspace, `cargo test --lib a_top_n_of_the_newest_rows_reads_the_newest_file_alone`
 625. **A JOIN is a page's LEFT JOIN only by a FOREIGN KEY that holds for every row read** (`linked.rs`). `ORDER BY o.id DESC LIMIT 20`
    over `JOIN customers c ON c.id = o.customer` takes its twenty orders before the join, so none of them may be one the join drops:
    the key is enforced and proven (not NOT VALID), its ON holds each of its columns to its own of the parent's and says nothing else, the

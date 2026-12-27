@@ -1,0 +1,4 @@
+{"id": 1, "doc": {"plan": "pro", "tags": ["a", "b\n"]}, "n": 1, "in": {"x": 1}}
+{"id": 2, "doc": [1, 2.50, null], "n": [1, 2], "in": {"x": {"y": "z"}}}
+{"id": 3, "doc": "text", "n": null, "in": {"x": null}}
+{"id": 4, "doc": 7, "n": {}, "in": null}
