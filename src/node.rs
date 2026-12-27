@@ -2853,6 +2853,37 @@ mod tests {
         .await;
     }
 
+    /// COPY INTO reads a time, a boolean or a number past the rows a CSV's types are guessed from as it reads one among them: a zone is dropped where
+    /// the column has none, and a way only INSERT's cast reads is read by it. One that no cast reads is refused at its own line.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_value_late_in_a_file_is_loaded_as_an_early_one() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            let outside = std::env::temp_dir().join(format!("pondra-late-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&outside).unwrap();
+            let as_guessed = "2024-03-01 10:00:00,2024-03-01T10:00:00Z,true,7,1.25\n".repeat(1_200);
+            let odd = ["2024-03-01 10:00:00+02,2024-03-01 10:00:00+02,t,0x1F,1_000.5\n", "2024-03-01 10:00:00 PM,2024-03-01 10:00,no,1_000,1.256\n"];
+            let mut kept = vec![];
+            for (name, rows) in [("early", odd.concat() + &as_guessed), ("late", as_guessed.clone() + &odd.concat())] {
+                let at = outside.join(format!("{name}.csv")).display().to_string();
+                std::fs::write(&at, format!("ts,tz,b,n,d\n{rows}")).unwrap();
+                run_sql(&app, &node, &format!("CREATE TABLE {name} (ts TIMESTAMP, tz TIMESTAMPTZ, b BOOLEAN, n INT, d DECIMAL(9,2))")).await.unwrap();
+                crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO {name} FROM '{at}'"))).await.unwrap_or_else(|e| panic!("{name}: {e:#}"));
+                kept.push(run_sql(&app, &node, &format!("SELECT ts::VARCHAR AS ts, tz::VARCHAR AS tz, b, n, d, count(*) AS rows FROM {name} GROUP BY ALL ORDER BY ALL")).await.unwrap());
+            }
+            assert_eq!(kept[0], kept[1]);
+            assert_eq!(kept[1], "2024-03-01 10:00:00 2024-03-01 08:00:00+00 true 31 1000.50 1\n2024-03-01 10:00:00 2024-03-01 10:00:00+00 true 7 1.25 1200\n2024-03-01 22:00:00 2024-03-01 10:00:00+00 false 1000 1.26 1");
+            let at = outside.join("wrong.csv").display().to_string();
+            std::fs::write(&at, format!("ts,tz,b,n,d\n{as_guessed}2024-03-01 10:00:00,2024-03-01T10:00:00Z,maybe,7,1\n")).unwrap();
+            let refused = crate::ext::scope(true, run_sql(&app, &node, &format!("COPY INTO late FROM '{at}'"))).await.expect_err("no boolean");
+            assert!(format!("{refused:#}").contains("\"maybe\"") && format!("{refused:#}").contains("line 1202"), "{refused:#}");
+            std::fs::remove_dir_all(&outside).ok();
+            marks.abort();
+        }
+        .await;
+    }
+
     /// An answer whose plan calls a function that moves (`engine::moves`) is never remembered, however its text spells it:
     /// `statement_timestamp()` and `transaction_timestamp()` (planned as `now()`), `pg_sleep` (it waits each time), `random()`;
     /// one whose plan calls only immutable functions is (12-20 audit M2).
@@ -7631,7 +7662,7 @@ mod tests {
         let term = crate::terms::Term { addr: name.into(), ..led };
         let at = object_store::path::Path::from(format!("cluster/term/{:020}", term.n));
         store.put(&at, serde_json::to_vec(&term).unwrap().into()).await.unwrap();
-        let running = super::kept::Running { router: crate::server::router(app.clone()), pg: None, kafka: None, flight: None };
+        let running = super::kept::Running { router: crate::server::router(app.clone()), pg: None, kafka: None, flight: None, work: crate::idle::Work::of(&app) };
         net.join(name, Arc::new(Mutex::new(Some(running))), Arc::new(Mutex::new(super::kept::State::Running)), crate::sim::faults::Faults::new(0));
     }
 
@@ -14330,6 +14361,44 @@ mod tests {
         .await
     }
 
+    /// What runs only while a node does keeps its lake's node up (`idle::waits`): a task on a schedule, a view fed by a topic, a
+    /// view at a cron schedule's ticks. Not a suspended one, a task after another, or a view that follows commits (invariant 678).
+    #[tokio::test]
+    async fn what_runs_only_while_a_node_does_keeps_it_up() {
+        async {
+            let url = format!("memory://waits-{}", uuid::Uuid::new_v4().simple());
+            let node = crate::node::native_with(true, crate::settings::Values::now(), None, &Default::default());
+            let (alone, _marks) = crate::members::Alone::lead(&crate::memory_lake::store(&url), node.at(&url)).await.unwrap();
+            let lake = crate::store::Lake::open(&url, true, false, node).await.unwrap();
+            let app = crate::node::start_app(lake.clone(), alone, None, &crate::node::Start::default()).await.unwrap();
+            let node = crate::auth::Principal::node();
+            let after = |sql: &'static str| {
+                let (app, node, lake) = (&app, &node, &lake);
+                async move {
+                    crate::write::on_node(app, crate::write::parse(sql).unwrap(), None, node).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+                    crate::idle::waits(lake).await.unwrap()
+                }
+            };
+            assert_eq!(after("CREATE TABLE t (id BIGINT)").await, None);
+            assert_eq!(after("CREATE MATERIALIZED VIEW paced SCHEDULE '1 hour' AS SELECT count(*) AS n FROM t").await, None, "it follows commits, at a pace");
+            let e = crate::write::on_node(&app, crate::write::parse("ALTER MATERIALIZED VIEW paced RESUME FROM LATEST").unwrap(), None, &node).await.unwrap_err();
+            assert_eq!(crate::codes::of(&e), "0A000", "{e:#}: it reads no topic");
+            assert_eq!(after("CREATE MATERIALIZED VIEW nightly SCHEDULE 'cron 0 2 * * * UTC' AS SELECT count(*) AS n FROM t").await.as_deref(), Some("materialized view nightly, on a schedule"));
+            assert_eq!(after("ALTER MATERIALIZED VIEW nightly SUSPEND").await, None);
+            assert_eq!(after("CREATE MATERIALIZED VIEW aged AS SELECT count(*) AS n FROM t WHERE id < extract(epoch FROM now())").await, None, "given no pace: it catches up at the next start");
+            assert_eq!(after("CREATE MATERIALIZED VIEW hourly SCHEDULE '1 hour' AS SELECT count(*) AS n FROM t WHERE id < extract(epoch FROM now())").await.as_deref(), Some("materialized view hourly, on a schedule"));
+            assert_eq!(after("ALTER MATERIALIZED VIEW hourly SUSPEND").await, None);
+            assert_eq!(after("CREATE TASK load SCHEDULE '1 day' AS INSERT INTO t VALUES (1)").await.as_deref(), Some("task load"));
+            assert_eq!(after("CREATE TASK then AFTER load AS INSERT INTO t VALUES (2)").await.as_deref(), Some("task load"));
+            assert_eq!(after("ALTER TASK load SUSPEND").await, None, "and the one after it has no tick of its own");
+            let feed = crate::views::Feed { topic: "ext:none".into(), sql: "SELECT 1".into(), latest: false, suspended: false, again: None };
+            lake.cat.commit(vec![crate::views::FEEDS.put("orders_in", &feed)], &[]).await.unwrap();
+            assert_eq!(crate::idle::waits(&lake).await.unwrap().as_deref(), Some("materialized view orders_in, fed by a topic"));
+            assert_eq!(after("ALTER MATERIALIZED VIEW orders_in SUSPEND").await, None);
+        }
+        .await
+    }
+
     /// M17a: a schedule on a view kept from each change picks by key where it can be, else whole. Between ticks it holds
     /// still; REFRESH works it out as its way says. A check or EMIT FINAL with a schedule is refused.
     #[tokio::test]
@@ -14490,8 +14559,17 @@ mod tests {
             for (view, most) in [("whole", u64::MAX), ("steps", 100)] {
                 let v = crate::views::VIEWS.all(&app.lake.cat).await.unwrap().into_iter().find(|(n, _)| n == view).unwrap().1;
                 let (before, s) = (app.lake.visible(), v.sessions.clone().unwrap());
-                let (n, reach) = crate::views::sessions(&app.lake, app.log().unwrap(), view, &v, &s, wm, 0, most).await.unwrap();
-                assert!(n > 300 && reach.is_some_and(|r| r < wm), "{n} sessions of {view}");
+                let (job, mut done, mut n) = (crate::views::job_id(view, &v), 0u64, 0);
+                while done < wm as u64 {
+                    // (a run ends after `time_steps::STEPS_FOR`, which this one's steps may pass beside other tests: the next goes on)
+                    let (rows, reach) = crate::views::sessions(&app.lake, app.log().unwrap(), view, &v, &s, wm, done, most).await.unwrap();
+                    assert!(reach.is_some_and(|r| r < wm), "{rows} more sessions of {view}");
+                    app.lake.cat.commit(vec![(crate::views::open_key(job), serde_json::to_vec(&reach.unwrap()).unwrap())], &[]).await.unwrap(); // (as `hand_out_away`)
+                    let upto: u64 = app.lake.cat.get(&crate::store::producer_key(&format!("emit:{job}"))).await.unwrap().unwrap();
+                    assert!(upto > done, "{view} stands at {done}");
+                    (n, done) = (n + rows, upto);
+                }
+                assert!(n > 300, "{n} sessions of {view}");
                 took.push(app.lake.visible() - before);
             }
             assert!(took[0] < 5 && took[1] >= 20, "commits: {took:?}"); // (the lake's own lines, of what ran, may be among them)
@@ -17395,6 +17473,58 @@ mod tests {
         .await
     }
 
+    /// Rows deleted from a table of many files, most of them sealed in manifests, are gone from its Delta log too once they
+    /// are purged: `manifest::unseal` marks what a file that comes back had deleted, and the purge keeps the mark for the
+    /// write's stamp (`stamps::stamp`). Without it the log showed them for good. And a log written so, whose newest commit
+    /// doesn't say that nothing is missing (`delta::Said`), is replayed at the next commit and put right.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_deleted_from_sealed_files_leave_the_delta_log() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            // The rows a reader of the log sees, and the log's newest version.
+            let shown = async || {
+                let root = format!("{}/data/t", lake.url.trim_end_matches('/'));
+                let log = crate::read_delta::replay(&crate::ext::Asking { lake: &lake, scope: &crate::rights::Scope::nothing() }, &root, None).await.unwrap();
+                let rows = |a: &serde_json::Value| serde_json::from_str::<serde_json::Value>(a["stats"].as_str().unwrap()).unwrap()["numRecords"].as_u64().unwrap();
+                log.live().map(|a| rows(a) - a["deletionVector"]["cardinality"].as_u64().unwrap_or(0)).sum::<u64>()
+            };
+            run("CREATE TABLE t PARTITIONED BY (k) WITH (publish = 'delta') AS SELECT i AS id, i % 200 AS k FROM generate_series(1, 400) g(i)").await;
+            run("CHECKPOINT").await;
+            let meta = lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("t")).await.unwrap().unwrap();
+            assert!(meta.sealed.is_some() && meta.files.len() < 200, "most files are sealed");
+            assert_eq!(shown().await, 400);
+            for (sql, left) in [("DELETE FROM t WHERE id <= 30", 370), ("DELETE FROM t WHERE id BETWEEN 201 AND 240", 330)] {
+                run(sql).await;
+                run("CHECKPOINT").await;
+                assert_eq!((run("SELECT count(*) FROM t").await, shown().await), (left.to_string(), left), "{sql}");
+            }
+            // (a log that missed them: its commits say no more than what they published, and one after them nothing of `purged`)
+            let mut newest = None;
+            for v in 1.. {
+                let path = object_store::path::Path::from(format!("data/t/_delta_log/{v:020}.json"));
+                let Ok(found) = object_store::ObjectStoreExt::get(&*lake.store, &path).await else { break };
+                let body = found.bytes().await.unwrap();
+                let mut actions: Vec<serde_json::Value> = body.split(|b| *b == b'\n').map(|l| serde_json::from_slice(l).unwrap()).collect();
+                if actions.iter().any(|a| a.get("remove").is_some()) {
+                    actions.retain(|a| a.get("add").is_none() && a.get("remove").is_none());
+                }
+                let text = |actions: &[serde_json::Value]| actions.iter().map(|a| a.to_string()).collect::<Vec<_>>().join("\n");
+                object_store::ObjectStoreExt::put(&*lake.store, &path, text(&actions).into()).await.unwrap();
+                assert!(actions[0]["commitInfo"]["pondra"].as_object_mut().unwrap().remove("purged").is_some());
+                newest = Some((v + 1, text(&actions[..1])));
+            }
+            let (next, body) = newest.unwrap();
+            object_store::ObjectStoreExt::put(&*lake.store, &object_store::path::Path::from(format!("data/t/_delta_log/{next:020}.json")), body.into()).await.unwrap();
+            assert_eq!(shown().await, 400, "as such a log was");
+            run("INSERT INTO t VALUES (1000, 1)").await;
+            run("CHECKPOINT").await;
+            assert_eq!((run("SELECT count(*) FROM t").await.as_str(), shown().await), ("331", 331), "put right");
+        }
+        .await
+    }
+
     /// A view that finishes its answers as it is read (`finish.rs`) or keeps history is granted by the rows it answers, and
     /// commented and indexed by the columns it answers: none it stores for itself (12-21 hunt, views 6).
     #[tokio::test]
@@ -17796,15 +17926,17 @@ mod tests {
             // they are let go of, so the next reads the table's files from the store, the path this is about)
             let cold = || cold(&app);
             let read = regex::Regex::new(r"files_ranges_pruned_statistics=(\d+) total → (\d+) matched").unwrap();
-            for (order, top) in [("DESC", [59999, 59998, 59997]), ("ASC", [0, 1, 2])] {
-                let sql = format!("SELECT at FROM t WHERE v >= 0 ORDER BY at {order} LIMIT 3");
+            // (few rows, a thousand, and more than the best are picked out of after each batch: the bound is told as soon as there are so many)
+            for (order, rows) in [("DESC", 3), ("ASC", 3), ("DESC", 1000), ("ASC", 1000), ("DESC", 5000), ("ASC", 5000)] {
+                let top: Vec<i64> = if order == "ASC" { (0..rows).collect() } else { (60000 - rows..60000).rev().collect() };
+                let sql = format!("SELECT at FROM t WHERE v >= 0 ORDER BY at {order} LIMIT {rows}");
                 cold().await;
                 let b = run(sql.clone()).await;
-                assert_eq!(b.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<_>>(), top, "{order}");
+                assert_eq!(b.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec()).collect::<Vec<_>>(), top, "{order} LIMIT {rows}");
                 cold().await;
                 let told = datafusion::arrow::util::pretty::pretty_format_batches(&run(format!("EXPLAIN ANALYZE {sql}")).await).unwrap().to_string();
                 let opened = read.captures(&told).map(|c| (c[1].parse::<usize>().unwrap(), c[2].parse::<usize>().unwrap()));
-                assert!(opened.is_some_and(|(all, read)| all == 6 && read <= 2), "{order}: the first file sets the bound, the others are pruned as they open: {told}");
+                assert!(opened.is_some_and(|(all, read)| all == 6 && read <= 2), "{order} LIMIT {rows}: the first file sets the bound, the others are pruned as they open: {told}");
             }
             // The top-N takes a few rows of its newest batch, handed up from its last (`from_last`), from files or from memory: not
             // each of 8,192 in the last one's place.
@@ -18512,6 +18644,164 @@ mod tests {
             for f in merged {
                 assert_eq!(f.words, ["c"], "the merged file's entry");
                 assert_eq!(words_in(&lake, &f.path).await, ["c"], "and its footer's key");
+            }
+        }
+        .await
+    }
+
+    /// The entry of `table`.
+    async fn entry_of(lake: &crate::store::Lake, table: &str) -> crate::store::TableMeta { lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key(table)).await.unwrap().unwrap() }
+
+    /// REINDEX (ADR-139) copies each file from before an index with what it builds, and nothing else changes: the rows, their ids and
+    /// versions, their order in the file, each file's place in its table (`ord`, `whole`, part). A plain table with rows deleted by
+    /// position, one cut in parts, one in the order of a column, and a keyed one with updated and deleted keys, whose past reads as it
+    /// did. A second REINDEX copies nothing (invariant 604: a column of hashes, which gets no lists, neither), and so does one of
+    /// a table whose files were all written since.
+    #[tokio::test]
+    async fn reindex_gives_the_files_there_already_what_an_index_builds() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let lake = app.lake.clone();
+            lake.cat.keep_records().await.unwrap();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            for (t, made) in [
+                ("plain", "(id BIGINT, c TEXT, h TEXT, p BIGINT)"),
+                ("parts", "(id BIGINT, c TEXT, h TEXT, p BIGINT) WITH (partition_by = 'p')"),
+                ("sorted", "(id BIGINT, c TEXT, h TEXT, p BIGINT) WITH (cluster_by = 'p, id')"),
+                ("keyed", "(id BIGINT PRIMARY KEY, c TEXT, h TEXT, p BIGINT)"),
+                ("told", "(id BIGINT PRIMARY KEY, c TEXT, h TEXT, p BIGINT) WITH (publish = 'delta')"), // (compacted whole instead)
+            ] {
+                let keyed = matches!(t, "keyed" | "told");
+
+                run(format!("CREATE TABLE {t} {made}")).await;
+                let hashes = (0..16).map(|i| format!("md5('{i}' || value)")).collect::<Vec<_>>().join(" || ' ' || "); // (over a MB of them a file)
+                for k in 0..3 {
+                    let from = if keyed { k * 2500 } else { k * 5000 }; // (a keyed table's files hold some keys twice)
+                    run(format!("INSERT INTO {t} SELECT value, 'word' || value || ' in file {k}', {hashes}, value % 2 FROM range({from}, {from} + 5000){}", if keyed { " ON CONFLICT (id) DO UPDATE SET c = excluded.c, h = excluded.h, p = excluded.p" } else { "" })).await;
+                    app.tier(0, false).await.unwrap();
+                }
+                let then = lake.visible();
+                run(format!("DELETE FROM {t} WHERE id % 100 = 7")).await;
+                app.tier(0, false).await.unwrap();
+                let me = app.members.me().to_string();
+                crate::tier::purge(&lake, t, std::slice::from_ref(&me), &me, 0, true).await.unwrap();
+                let was = entry_of(&lake, t).await;
+                assert!(was.files.len() >= 3, "{t}: {} files", was.files.len());
+                assert!(keyed || was.files.iter().any(|f| f.deleted > 0), "{t}: rows deleted by position");
+                run(format!("CREATE INDEX {t}_id ON {t} (p)")).await;
+                run(format!("CREATE INDEX {t}_c ON {t} USING gin (c gin_trgm_ops, h gin_trgm_ops)")).await;
+                let all = format!("SELECT id, c, md5(h), p, _row_id, _version, _updated_at FROM {t} ORDER BY id");
+                let past = format!("SELECT id, c, p, _version FROM {t} AT (VERSION => {then}) ORDER BY id");
+                let (rows, before) = (run(all.clone()).await, if t == "told" { String::new() } else { run(past.clone()).await });
+                for f in &was.files {
+                    assert!(words_in(&lake, &f.path).await.is_empty() && (t == "sorted" || !blooms_in(&lake, &f.path).await.contains(&"p".to_string())), "{t}: written before the index");
+                }
+                let out = app.reindex(t, false).await.unwrap();
+                assert_eq!((out["reindexed"].as_str(), out["rewritten"].as_u64()), (Some(t), Some(was.files.len() as u64)), "{out}");
+                let now = entry_of(&lake, t).await;
+                for f in &now.files {
+                    assert_eq!(words_in(&lake, &f.path).await, ["c"], "{t}: c's lists");
+                    assert!(f.words.contains(&"c".to_string()) && (f.rows < 5000 || f.words.len() == 1), "{t}: its entry names them, and none of a MB of hashes: {:?}", f.words);
+                    assert!(blooms_in(&lake, &f.path).await.contains(&"p".to_string()), "{t}: p's filter");
+                }
+                let place = |m: &crate::store::TableMeta| {
+                    let mut all: Vec<_> = m.files.iter().map(|f| (f.ord, f.part.clone(), f.spec, f.whole, f.rows - f.deleted)).collect();
+                    all.sort();
+                    all
+                };
+                assert!(run(all).await == rows, "{t}: the same rows");
+                if t != "told" {
+                    assert_eq!(place(&now), place(&was), "{t}: one file for one, in its place");
+                    assert!(run(past).await == before, "{t}: the same past");
+                }
+                assert_eq!(app.reindex(t, false).await.unwrap()["rewritten"], 0, "{t}: nothing left to do");
+                assert_eq!(app.reindex(&format!("{t}_c"), true).await.unwrap()["rewritten"], 0, "{t}: nor for one index");
+            }
+            // (what it says where there is nothing to build, or no such thing)
+            for (sql, says) in [
+                ("CREATE TABLE none (id BIGINT, d DATE)", ""),
+                ("INSERT INTO none VALUES (1, DATE '2026-01-01')", ""),
+            ] {
+                assert!(run(sql.into()).await.contains(says));
+            }
+            assert_eq!(app.reindex("none", false).await.unwrap()["notice"], "table \"none\" has no indexes to reindex");
+            run("CREATE INDEX none_d ON none (d)".into()).await;
+            assert_eq!(app.reindex("none_d", true).await.unwrap()["notice"], "nothing is built for d: its ranges already skip by it");
+            assert!(app.reindex("keyed_pkey", true).await.unwrap()["notice"].as_str().unwrap().contains("constraint"));
+            run("CREATE VIEW seen AS SELECT * FROM none".into()).await;
+            for (sql, code) in [
+                ("REINDEX TABLE nowhere", "42P01"), ("REINDEX INDEX nowhere", "42P01"), ("REINDEX TABLE seen", "42809"), ("REINDEX nowhere", "42601"),
+                ("REINDEX (FAST) TABLE none", "42601"), ("REINDEX (TABLESPACE x) TABLE none", "0A000"), ("REINDEX DATABASE d", "0A000"), ("REINDEX TABLE none none", "42601"),
+            ] {
+                assert_eq!(crate::codes::of(&run_sql(&app, &node, sql).await.unwrap_err()), code, "{sql}");
+            }
+            for sql in ["REINDEX TABLE plain", "reindex index concurrently plain_c;", "REINDEX (VERBOSE, CONCURRENTLY off) TABLE \"plain\""] {
+                run(sql.into()).await;
+            }
+        }
+        .await
+    }
+
+    /// REINDEX of files that manifests hold: each manifest's come out as their copies land, and all but the last round's go back into
+    /// one, so the entry stays small. A file changed while it was copied (rows deleted from it) keeps its record, the others' copies
+    /// land, and a later round copies it as it is then (invariant 603).
+    #[tokio::test]
+    async fn reindex_copies_sealed_files_and_leaves_one_that_changed_meanwhile() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let lake = app.lake.clone();
+            lake.cat.keep_records().await.unwrap();
+            let node = crate::auth::Principal::node();
+            let run = |sql: String| {
+                let (app, node) = (app.clone(), node.clone());
+                async move { run_sql(&app, &node, &sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}")) }
+            };
+            run("CREATE TABLE t (id BIGINT, c TEXT)".into()).await;
+            for k in 0..180 {
+                run(format!("INSERT INTO t SELECT value, 'row ' || value FROM range({k} * 10, {k} * 10 + 10)")).await;
+                app.tier(0, false).await.unwrap();
+            }
+            let mut meta = entry_of(&lake, "t").await;
+            assert_eq!(meta.files.len(), 180);
+            let seal = async |meta: &mut crate::store::TableMeta| {
+                let old = meta.files.iter().take(170).map(|f| f.path.clone()).collect();
+                assert!(crate::manifest::seal_these(&lake, "t", meta, &old).await.unwrap());
+                lake.cat.commit(vec![(crate::store::table_key("t"), crate::store::json(&*meta))], &[]).await.unwrap();
+            };
+            seal(&mut meta).await;
+            run("CREATE INDEX t_id ON t (id)".into()).await;
+            let all = "SELECT id, c, _row_id, _version FROM t ORDER BY id".to_string();
+
+            // (rounds by hand: the inline files, one of them left as a row is deleted from it meanwhile; that one; then 128 of the manifest's, one left)
+            let me = app.members.me().to_string();
+            let want = crate::file_formats::Indexed { blooms: vec!["id".into()], words: vec![] };
+            let mut work = crate::tier::reindex::Work::default();
+            work.look(&lake, "t", &want).await.unwrap();
+            for (id, landed) in [(1795, 9), (1, 1), (3, 127)] {
+                let made = work.copies(&lake, "t", std::slice::from_ref(&me), &me).await.unwrap();
+                run(format!("DELETE FROM t WHERE id = {id}")).await;
+                app.tier(0, false).await.unwrap();
+                crate::tier::purge(&lake, "t", std::slice::from_ref(&me), &me, 0, true).await.unwrap();
+                let rows = run(all.clone()).await;
+                assert_eq!(work.land(&lake, "t", made).await.unwrap(), landed, "all but the file {id} was deleted from");
+                assert!(run(all.clone()).await == rows, "the same rows, {id} still deleted");
+            }
+            let rows = run(all.clone()).await;
+            assert!(!work.done());
+            seal(&mut entry_of(&lake, "t").await).await; // (the purges brought them all back into the entry)
+            assert_eq!(app.reindex("t", false).await.unwrap()["rewritten"], 180 - 9 - 1 - 127, "a new REINDEX goes on from there");
+            assert!(run(all).await == rows, "the same rows");
+            let meta = entry_of(&lake, "t").await;
+            assert!(meta.sealed.as_ref().is_some_and(|s| s.files >= 100) && meta.files.len() <= crate::manifest::INLINE, "sealed again: {:?} and {} inline", meta.sealed.as_ref().map(|s| s.files), meta.files.len());
+            let files = crate::manifest::pruned(&lake, &meta, None, &[], &meta.schema().unwrap()).await.unwrap();
+            assert_eq!((files.len(), files.iter().map(|f| f.rows - f.deleted).sum::<u64>()), (180, 1797));
+            for f in &files {
+                assert_eq!(blooms_in(&lake, &f.path).await, ["id"]);
+                assert!(f.deletes_added.iter().all(|(at, ..)| *at > 0), "no mark left of its coming out of a manifest");
             }
         }
         .await
@@ -28292,7 +28582,7 @@ mod tests {
             crate::write::create_table(&app.lake, "late", r#"{"columns": [["a", "Int64"], ["s", "Utf8"]]}"#).await.unwrap();
             run_sql(&app, &node, &wide("late", 500)).await.unwrap();
             let me = app.members.me().to_string();
-            crate::tier::tier_table(&app.lake, "late", app.lake.visible(), std::slice::from_ref(&me), &me, None).await.unwrap();
+            crate::tier::tier_table(&app.lake, "late", app.lake.visible(), std::slice::from_ref(&me), &me, Some(&app.lock)).await.unwrap();
             let log = app.lake.cat.segments(&crate::store::seg_key(1), "s0").await.unwrap();
             let [after] = of(&log, "late").try_into().unwrap();
             gone(&after).await;
@@ -28301,7 +28591,9 @@ mod tests {
             gone(&waiting).await;
             for failed in [branch().await.err(), backup().await.err()] {
                 let failed = format!("{:#}", failed.expect("rows that are nowhere else"));
-                assert!(failed.contains(&waiting), "{failed}");
+                // (12-27, a train's run: the backup named another of the three here, which no table needed. If it comes again, this says which)
+                let late = app.lake.cat.get::<crate::store::TableMeta>(&crate::store::table_key("late")).await.unwrap().map(|m| m.tiered);
+                assert!(failed.contains(&waiting), "{failed}; tiered {tiered}, waiting {waiting}, after {after}, late's mark {late:?}, the log {:?}", log.iter().map(|(k, s)| (k, &s.path)).collect::<Vec<_>>());
             }
             marks.abort();
             crate::memory_lake::forget_memory(&app.lake.url);
@@ -31418,6 +31710,34 @@ mod tests {
         }
     }
 
+    /// A list of views can name one whose table is gone when it is asked for (a set's staged name, swapped in between the two reads): the
+    /// list is read again, and no change of the source is refused for it.
+    #[tokio::test]
+    async fn a_view_whose_table_is_gone_refuses_no_change_of_its_source() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE o (k BIGINT, n BIGINT)", "CREATE MATERIALIZED VIEW late AS SELECT k, n + 1 AS e FROM o", "CREATE MATERIALIZED VIEW twice AS SELECT k, n * 2 AS d FROM o"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let lists = std::sync::atomic::AtomicUsize::new(0);
+            let counted = |v: &crate::views::View| lists.fetch_add(v.sql.contains("* 2") as usize, std::sync::atomic::Ordering::Relaxed) < usize::MAX;
+            assert_eq!(crate::views::tabled(&app.lake, &counted, &mut vec![]).await.unwrap().len(), 2);
+            assert_eq!(lists.swap(0, std::sync::atomic::Ordering::Relaxed), 1, "one list, where each view has its table");
+            app.lake.cat.commit(vec![], &[crate::store::table_key("late")]).await.unwrap();
+            let mut read = vec![];
+            let found = crate::views::tabled(&app.lake, &counted, &mut read).await.unwrap();
+            assert_eq!(found.iter().map(|(name, ..)| name.as_str()).collect::<Vec<_>>(), ["twice"]);
+            assert_eq!(lists.into_inner(), 3, "read again while one has none");
+            assert!(read.iter().any(|name| name == "late"), "what was read holds the name whose table was gone: {read:?}");
+            assert_eq!(crate::views::row_views(&app.lake, "o").await.unwrap().len(), 1);
+            assert!(crate::views::cannot_follow(&app.lake, "o").await.unwrap().is_empty());
+            marks.abort();
+            crate::memory_lake::forget_memory(&app.lake.url);
+        }
+        .await
+    }
+
     /// A set of views that follow each other is swapped in in one commit (invariant 599): beside rows that go on coming, a reader never
     /// misses a view, never finds one's new rows over another's old ones, and never sees a count fall. What each entry says afterwards is
     /// what its statement said, with no staged name; its comment, grant and share stay.
@@ -31731,6 +32051,49 @@ mod tests {
             run_sql(&app, &node, "REFRESH MATERIALIZED VIEW b").await.unwrap();
             assert_eq!(run_sql(&app, &node, "SELECT sum(n) FROM b").await.unwrap(), (2 + wrote).to_string(), "every row, and once");
             assert!(staged_keys(&app).await.is_empty(), "no $next- key is left");
+            marks.abort();
+        }
+        .await
+    }
+
+    /// Rows packed with a view's rows by its query of then go back to be packed again when the view is another one by the time they are
+    /// sequenced, swapped in or dropped and made again, though it has the name and the columns: the new view never holds a row of the old.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_made_by_a_view_replaced_since_go_back_to_be_packed_again() {
+        use crate::log::{Append, Outcome, Src, To};
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE t (g BIGINT, v BIGINT)", "INSERT INTO t VALUES (1, 1)", "CREATE MATERIALIZED VIEW a AS SELECT g, v FROM t"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let packed = |job: &str| {
+                use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
+                let of = |n: i64| std::sync::Arc::new(Int64Array::from_iter_values([n])) as ArrayRef;
+                let batch = RecordBatch::try_from_iter([("g", of(2)), ("v", of(5))]).unwrap();
+                let src = Src { producer: job.into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None };
+                let append = Append { table: "t".into(), src, batch, ack: tokio::sync::oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
+                let app = app.clone();
+                async move { crate::log::pack(&app.lake, &[append]).await.unwrap() }
+            };
+            let Some(To::Local(seq)) = app.lake.to.get() else { panic!("a leader") };
+            let early = packed("swapped").await;
+            assert!(remade(&app, &["CREATE OR REPLACE MATERIALIZED VIEW a AS SELECT g, v * 100 AS v FROM t"]).await.unwrap()["dropped_first"].is_null(), "swapped in");
+            assert!(matches!(seq.submit(early).await.unwrap(), Outcome::Retry(r) if r.is_empty()), "made by the view that was swapped away");
+            let early = packed("made again").await;
+            let dropping = crate::ddl::view_dropping(&app.lake, "a", crate::ddl::Removal::Replaced).await.unwrap().unwrap();
+            assert!(matches!(seq.submit(packed("while dropped").await).await.unwrap(), Outcome::Retry(r) if r.is_empty()), "its rows wait from before the drop's commit: none lands in what is made next");
+            drop(dropping);
+            for sql in ["DROP MATERIALIZED VIEW a", "CREATE MATERIALIZED VIEW a AS SELECT g, v * 1000 AS v FROM t"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            assert!(matches!(seq.submit(early).await.unwrap(), Outcome::Retry(r) if r.is_empty()), "made by the view that was dropped");
+            let early = packed("now").await;
+            for sql in ["CREATE TABLE u (a BIGINT)", "CREATE MATERIALIZED VIEW other AS SELECT a FROM u"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            assert!(matches!(seq.submit(early).await.unwrap(), Outcome::Acks(_)), "made by the view there is, and a view of another table came");
+            assert_eq!(run_sql(&app, &node, "SELECT g, v FROM a ORDER BY g").await.unwrap(), "1 1000\n2 5000");
             marks.abort();
         }
         .await

@@ -96,19 +96,20 @@ def releases(first):
 
 
 def binary(v, url, cache):
-    """Release `v`'s binary, downloaded once into the cache."""
+    """Release `v`'s binary, downloaded once into the cache, with the library that one from 0.90.6 on runs, beside it (ADR-061)."""
     exe = "pondra.exe" if sys.platform == "win32" else "pondra"
     path = os.path.join(cache, v, exe)
-    if not os.path.exists(path):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        data = fetched(url)
-        with tarfile.open(fileobj=io.BytesIO(data)) as t:
-            member = next(m for m in t.getmembers() if os.path.basename(m.name) == exe and m.isfile())
-            part = f"{path}.{os.getpid()}.part"  # (this process's: checks side by side may fetch one release at once)
-            with open(part, "wb") as f:
-                f.write(t.extractfile(member).read())
-        os.chmod(part, 0o755)
-        os.replace(part, path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    library = any("pondra_lib" in n and not n.endswith(".part") for n in os.listdir(os.path.dirname(path)))
+    if not os.path.exists(path) or since(v, "0.90.6") and not library:
+        with tarfile.open(fileobj=io.BytesIO(fetched(url))) as t:
+            files = {os.path.basename(m.name): m for m in t.getmembers() if m.isfile()}
+            for name in [n for n in files if "pondra_lib" in n] + [exe]:  # (the binary last: where it is, all of it is)
+                part = os.path.join(cache, v, f"{name}.{os.getpid()}.part")  # (this process's: checks side by side may fetch one release at once)
+                with open(part, "wb") as f:
+                    f.write(t.extractfile(files[name]).read())
+                os.chmod(part, 0o755)
+                os.replace(part, os.path.join(cache, v, name))
     return path
 
 
@@ -939,13 +940,14 @@ ENFORCED = 37  # a FOREIGN KEY Pondra enforces (`format::ENFORCED`): one made mo
 PACKED = 38  # a logged batch's numbers packed as distances (`format::PACKED`): a new lake starts there, an older one moves there by itself once every node knows it
 APPROVAL = 39  # a database's approval, a plan that waits for an APPROVE holder (`format::APPROVAL`): moves only by `require`, when one is first set
 FENCED = 40  # a task's fence, what a project with [project] schemas may change (`format::FENCED`): moves only by `require`, when such a task is first made
-FORMAT = FENCED  # this build's format (`format::FORMAT`; 7: a view of averages keeps its query's own state, `fvar::PARTS_FORMAT`; 9: a file's partition spec, which a lake moves to only when a table's spec changes; 10: a table's files in another format than Parquet, only when a table names one; 11: a keyed table's history files, only when one keeps its past; 12: what a table, a view or a schema means, only when one is said, `format::MEANING`; 13: a view that moves on a schedule or after tasks, only when one is made, `format::MOVES`; 14: an EMIT FINAL view's sliding window, only when one is made, `format::WINDOWS`; 15: a suspended view, only when one is, `format::SUSPENDED`; 16: a GROUP BY view's markers, only when a change reworks a view, `format::RESETS`; 17: each file's commits, `format::STAMPS`, by itself; 18: a materialized view kept by key, only when one is made, `format::KEYED`; 19: a table's EXPECT or ON VIOLATION DROP ROW check, only when one is made, `format::RULES`; 20: how each version changed its table, `format::TOLD`, by itself; 21: a table's whole-table rule, only when one is made, `format::WHOLE_RULES`; 22: a table's FOREIGN KEY checked on writes, only when one is made, `format::LINKS`; 23: a view kept by key that a rename carries with changes still to run, only when one is, `format::RENAMED`; 24: a table that takes a name after it was made, only when one does, `format::NAMED`; 25: a keyed table that views kept from each change follow, only when one is made, `format::TAKEN_BACK`; 26: what a table's columns were filled from, only when a write first feeds one, `format::FED`; 27: a view's positions keyed by its id, only when one is made or a view made before is renamed, `format::JOB_IDS`; 28: a GROUP BY over joins kept by key, only when one is made, `format::JOINED_KEYS`; 29: a table another format keeps, or a default naming one, only when one is made or stored, `format::OWN_TABLES`; 30: an own table's INSERT in a transaction, only when one is, `format::OWN_TXNS`; 31: a registered table's folder its DROP handed back, only when one is, `format::RELEASED`; 32: each entry's lasting id, minted only from it, `format::OBJECT_IDS`, by itself; 33: a view keeping a distinct count's sketch, only when one is made, `format::SKETCHES`; 34: who made a commit's rows, on a follower's requests, `format::AUTHORS`, by itself; 35: a view keeping a percentile's sketch, only when one is made, `format::QUANTILES`; 36: a session's time zone on its slices, its settings on its changes, `format::ZONES`, by itself; 37: a FOREIGN KEY Pondra enforces, only when one is made, `format::ENFORCED`)
+HELD_FEEDS = 41  # a topic's view held still (`format::HELD_FEEDS`): moves only by `require`, when one is first suspended, or a database with one is cloned
+FORMAT = HELD_FEEDS  # this build's format (`format::FORMAT`; 7: a view of averages keeps its query's own state, `fvar::PARTS_FORMAT`; 9: a file's partition spec, which a lake moves to only when a table's spec changes; 10: a table's files in another format than Parquet, only when a table names one; 11: a keyed table's history files, only when one keeps its past; 12: what a table, a view or a schema means, only when one is said, `format::MEANING`; 13: a view that moves on a schedule or after tasks, only when one is made, `format::MOVES`; 14: an EMIT FINAL view's sliding window, only when one is made, `format::WINDOWS`; 15: a suspended view, only when one is, `format::SUSPENDED`; 16: a GROUP BY view's markers, only when a change reworks a view, `format::RESETS`; 17: each file's commits, `format::STAMPS`, by itself; 18: a materialized view kept by key, only when one is made, `format::KEYED`; 19: a table's EXPECT or ON VIOLATION DROP ROW check, only when one is made, `format::RULES`; 20: how each version changed its table, `format::TOLD`, by itself; 21: a table's whole-table rule, only when one is made, `format::WHOLE_RULES`; 22: a table's FOREIGN KEY checked on writes, only when one is made, `format::LINKS`; 23: a view kept by key that a rename carries with changes still to run, only when one is, `format::RENAMED`; 24: a table that takes a name after it was made, only when one does, `format::NAMED`; 25: a keyed table that views kept from each change follow, only when one is made, `format::TAKEN_BACK`; 26: what a table's columns were filled from, only when a write first feeds one, `format::FED`; 27: a view's positions keyed by its id, only when one is made or a view made before is renamed, `format::JOB_IDS`; 28: a GROUP BY over joins kept by key, only when one is made, `format::JOINED_KEYS`; 29: a table another format keeps, or a default naming one, only when one is made or stored, `format::OWN_TABLES`; 30: an own table's INSERT in a transaction, only when one is, `format::OWN_TXNS`; 31: a registered table's folder its DROP handed back, only when one is, `format::RELEASED`; 32: each entry's lasting id, minted only from it, `format::OBJECT_IDS`, by itself; 33: a view keeping a distinct count's sketch, only when one is made, `format::SKETCHES`; 34: who made a commit's rows, on a follower's requests, `format::AUTHORS`, by itself; 35: a view keeping a percentile's sketch, only when one is made, `format::QUANTILES`; 36: a session's time zone on its slices, its settings on its changes, `format::ZONES`, by itself; 37: a FOREIGN KEY Pondra enforces, only when one is made, `format::ENFORCED`)
 
 
 def format_check(new_bin, work, port, old=None):
     """The lake's format (ADR-039), this build posing as a later one for a node (PONDRA_TEST_FORMAT=FORMAT + 1:
     this build's format plus one); and the writes that need formats 2 to 5 (ADR-055, ADR-058, ADR-074)
-    against `old`, the release before (version, binary), this build posing as one that knows only format 5
+    against `old`, the last release that knows none of them (version, binary), this build posing as one that knows only format 5
     (so the lake doesn't move on to its column lists by itself)."""
     checks, info = {}, {}
     unsealed = {"PONDRA_SECRET_KEY": ""}  # (no shared master key: the lake's keys stay in the clear, so the format moves only for what this check asks)
@@ -1765,6 +1767,8 @@ def rolling_check(old_v, old_bin, new_bin, work, port, leader_first=False):
     checks, info = {}, {}
     lake = os.path.join(work, f"rolling-{old_v}-{'leader' if leader_first else 'followers'}-first")
     nodes = [Node(old_bin, lake, port + i, work).start() for i in range(3)]
+    knows = since(old_v, "0.90.0")  # (it makes a transaction's tables at its COMMIT and keeps who made each change, as this build does)
+    began = nodes[0].get("/stats", timeout=5).get("format") or 0  # (none: from before formats)
     nodes[0].post("/tables/ev2", json.dumps([["producer", "Utf8"], ["seq", "Int64"], ["i", "Int64"]]))
     nodes[0].q("CREATE TABLE kv2 (k BIGINT PRIMARY KEY, v BIGINT)")
     nodes[0].q("CREATE MATERIALIZED VIEW per_producer AS SELECT producer, count(*) AS n, max(seq) AS mx FROM ev2 GROUP BY producer")
@@ -1796,10 +1800,10 @@ def rolling_check(old_v, old_bin, new_bin, work, port, leader_first=False):
             olds = [z for z in live if z.bin == old_bin]
             info["a table made with a node of each: format, then"] = y.get("/stats", timeout=5)["format"]
             checks[f"a table this build made (a column renamed) while Pondra {old_v} still runs: that release's nodes read it"] = all(
-                until(lambda: z.q("SELECT a, c FROM mid") == [{"a": 1, "c": "x"}], 20) for z in olds) and y.get("/stats", timeout=5)["format"] < LISTS
+                until(lambda: z.q("SELECT a, c FROM mid") == [{"a": 1, "c": "x"}], 20) for z in olds) and y.get("/stats", timeout=5)["format"] <= max(LISTS - 1, began)
             # (a transaction's CREATE TABLE waits for its COMMIT, which goes to the leader by a route a leader of the release
             # before doesn't know (`txn::Commit::kept`, 12-04 audit H1): with that release leading, the COMMIT is refused whole,
-            # never answered with the table left unmade; with this build leading, the table is made)
+            # never answered with the table left unmade; with this build leading, or a release that knows the route, the table is made)
             h = {"x-pondra-session": "upgrade_txn_ddl"}
             y.call("POST", "/sql", "BEGIN", headers=h)
             y.call("POST", "/sql", "CREATE TABLE txn_made (a INT)", headers=h)
@@ -1812,7 +1816,7 @@ def rolling_check(old_v, old_bin, new_bin, work, port, leader_first=False):
             made = bool(tried(lambda: y.q("SELECT count(*) AS n FROM txn_made")))
             info["a transaction's CREATE TABLE through this build, the leader on"] = {"leader": "this build" if boss.bin == new_bin else old_v, "said": said, "made": made}
             checks[f"a transaction's CREATE TABLE through this build: COMMIT answered only if the table is made, refused (an older release) while Pondra {old_v} leads"] = \
-                (said == "COMMIT") == made and (boss.bin == new_bin or "older release" in said)
+                (said == "COMMIT") == made and (made if boss.bin == new_bin or knows else "older release" in said)
             if since(old_v, "0.30.0"):  # (a dropped table's record, `dt/`, holds its entry: `pondra.dropped` reads it)
                 y.q("CREATE TABLE gone (a INT, b VARCHAR)")
                 y.q("ALTER TABLE gone RENAME COLUMN b TO c")
@@ -1829,14 +1833,15 @@ def rolling_check(old_v, old_bin, new_bin, work, port, leader_first=False):
     checks[f"a tier round with nodes of both releases: every job done, Pondra {old_v}'s and this build's entries each read by the other"] = bool(rounds) and all(r["every job done"] for r in rounds)
     raised = until(lambda: all(y.get("/stats", timeout=5)["format"] == PACKED for y in live), 60)
     # who made each change (W1 P4, `_changed_by`): once the lake is past `format::AUTHORS`, an UPDATE on a follower names its user in the
-    # feed, and the rows from before it read NULL (`mid` is an append table, so the UPDATE names its user: see ADR-080)
+    # feed, and the rows from before it read NULL, unless the release before kept their user too (`mid` is an append table, so the
+    # UPDATE names its user: see ADR-080)
     follower = next(y for y in live if role(y) != "leader")
     me = follower.q("SELECT current_user AS u")[0]["u"]
     mark = follower.q("SELECT coalesce(max(_version), 0) AS v FROM changes(mid)")[0]["v"]
     follower.q("UPDATE mid SET a = 2")
     after = [r.get("_changed_by") for r in follower.q(f"SELECT DISTINCT _changed_by FROM changes(mid) WHERE _version > {mark}")]
     before = [r.get("_changed_by") for r in follower.q(f"SELECT DISTINCT _changed_by FROM changes(mid) WHERE _version <= {mark}")]
-    checks[f"at format {ZONES}, an UPDATE on a follower names its user in the change feed (_changed_by); the rows from before read NULL"] = after == [me] and before == [None]
+    checks[f"at format {ZONES}, an UPDATE on a follower names its user in the change feed (_changed_by); the rows from before read {'theirs' if knows else 'NULL'}"] = after == [me] and before == [me if knows else None]
     follower.q("UPDATE mid SET a = 1")  # (put back: the checks below read `mid` as it was)
     # The next upgrade, from this build: each node drained and its leader stepping down.
     restarting, timeline = time.time(), []  # (timeline: each step's moments, in seconds from `restarting`)
@@ -1926,7 +1931,8 @@ def main():
             ok &= run(v, out["lakes"], lake_check, v, binary(v, url, A.cache), new_bin, work, A.port)
         ok &= bool(found)
     if "format" in parts:
-        ok &= run("format", out, format_check, new_bin, work, A.port, (found[-1][0], binary(*found[-1], A.cache)) if found else None)
+        before = [r for r in found if not since(r[0], "0.90.0")]  # (0.90 knows every format the check moves a lake to)
+        ok &= run("format", out, format_check, new_bin, work, A.port, (before[-1][0], binary(*before[-1], A.cache)) if before else None)
     if "drain" in parts:
         ok &= run("drain", out, drain_check, new_bin, work, A.port)
     if "guests" in parts:

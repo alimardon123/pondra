@@ -27,6 +27,24 @@ SELECT region, revenue, customers FROM sales
 north 60 2
 south 40 1
 
+# The check on a sum made by hand is told of a PREPARE as it is written, and not of the measure that it keeps written out
+statement ok
+SET measure_checks = 'error'
+
+statement ok
+PREPARE by_region AS SELECT MEASURE(revenue) FROM sales WHERE region = $1
+
+query R
+EXECUTE by_region('north')
+----
+60
+
+statement error 42000 is the measure revenue of sales
+PREPARE by_hand AS SELECT sum(amount) FROM sold
+
+statement ok
+RESET measure_checks
+
 query TTR rowsort
 SELECT region, CAST(day AS VARCHAR), MEASURE(revenue) FROM sales WHERE day >= DATE '2026-01-05'
 ----

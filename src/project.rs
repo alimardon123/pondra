@@ -78,12 +78,16 @@ pub enum Command {
     },
     /// What differs between the project's files and an environment, as `git status` does: what an apply would
     /// change, what was changed in the database outside an apply, and what no project declares (pondra status).
+    /// With no environment named on main (or with no branch), every stage, one line each (pondra status --all).
     Status {
         /// The environment or branch (default: the git branch's).
         #[arg(value_name = "ENV", conflicts_with = "env")]
         target: Option<String>,
         #[command(flatten)]
         at: Where,
+        /// Every environment pondra.toml declares, one line each.
+        #[arg(long, conflicts_with_all = ["target", "env", "url", "lake"])]
+        all: bool,
     },
     /// Write what was changed in the database outside an apply into the project's files: each object's statement,
     /// a migration for a renamed table or column (pondra capture sales.memos).
@@ -211,7 +215,7 @@ pub struct Where {
     lake: Option<String>,
     /// A token for it (also PONDRA_TOKEN).
     #[arg(long)]
-    token: Option<String>,
+    pub(crate) token: Option<String>,
     /// The key of a node this command started (`--watch` reaches it by its address): such a node answers only
     /// the program that started it (`x-pondra-owner`). Never a flag.
     #[arg(skip)]
@@ -235,7 +239,7 @@ pub(crate) fn read_toml(dir: &Path) -> Result<Toml> {
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
 }
@@ -247,20 +251,44 @@ fn git_do(dir: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Whether git in `dir` has this full reference (`refs/heads/NAME`, `refs/remotes/origin/NAME`).
+fn git_has_ref(dir: &Path, reference: &str) -> bool {
+    git(dir, &["rev-parse", "--verify", "--quiet", reference]).is_some()
+}
+
 /// Whether git in `dir` has a branch of this name.
 fn git_has_branch(dir: &Path, name: &str) -> bool {
-    let reference = format!("refs/heads/{name}");
-    git(dir, &["rev-parse", "--verify", "--quiet", reference.as_str()]).is_some()
+    git_has_ref(dir, &format!("refs/heads/{name}"))
+}
+
+/// Whether the branch is here or on origin. When it is neither, origin is asked once, quietly: a fetch that fails
+/// (no origin, offline) leaves it unknown, and the branch is started as a new one.
+fn git_knows_branch(dir: &Path, name: &str) -> bool {
+    let remote = format!("refs/remotes/origin/{name}");
+    if git_has_branch(dir, name) || git_has_ref(dir, &remote) {
+        return true;
+    }
+    if git(dir, &["remote", "get-url", "origin"]).is_none() {
+        return false;
+    }
+    let refspec = format!("+refs/heads/{name}:{remote}");
+    let _ = git(dir, &["fetch", "--quiet", "origin", refspec.as_str()]); // (its failure is the answer no, as the look below says)
+    git_has_ref(dir, &remote)
+}
+
+/// Switch to origin's branch, as one here that tracks it (said whole: `git switch NAME` refuses to guess with two remotes).
+fn git_track(dir: &Path, name: &str) -> Result<()> {
+    git_do(dir, &["switch", "-c", name, "--track", &format!("origin/{name}")])
 }
 
 /// The commit an apply is of, as git's full id (the record keeps it whole): `-dirty` when files changed since.
-fn commit(dir: &Path) -> Option<String> {
+pub(crate) fn commit(dir: &Path) -> Option<String> {
     let id = git(dir, &["rev-parse", "HEAD"])?;
     Some(if git(dir, &["status", "--porcelain"]).is_some() { format!("{id}-dirty") } else { id })
 }
 
 /// A commit as people read it: git's short id (as `git log --oneline` shows it), `-dirty` kept. The one place that shortens one.
-fn shown(dir: &Path, commit: &str) -> String {
+pub(crate) fn shown(dir: &Path, commit: &str) -> String {
     let (id, dirty) = match commit.strip_suffix("-dirty") {
         Some(id) => (id, "-dirty"),
         None => (commit, ""),
@@ -270,7 +298,7 @@ fn shown(dir: &Path, commit: &str) -> String {
 }
 
 /// The first line of an error, as the user reads it.
-fn first_line(e: &anyhow::Error) -> String {
+pub(crate) fn first_line(e: &anyhow::Error) -> String {
     format!("{e:#}").lines().next().unwrap_or_default().to_string()
 }
 
@@ -293,6 +321,30 @@ fn env_of(at: &Where, toml: &Toml, dir: &Path) -> Result<String> {
         _ if at.url.is_some() || at.lake.is_some() => Ok(LOCAL.to_string()), // (no git, or a detached HEAD)
         _ => only_env(toml),
     }
+}
+
+/// Whether `pondra status` with no environment named lists every stage (`stages::all`) rather than one: on main or master,
+/// or with no Git branch (no Git, a detached HEAD) where `only_env` refuses. Never with a --url or --lake.
+fn lists_stages(at: &Where, toml: &Toml, dir: &Path) -> bool {
+    if named_env(at) || at.url.is_some() || at.lake.is_some() {
+        return false;
+    }
+    match git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).as_deref() {
+        Some("main" | "master") => true,
+        Some(b) if b != "HEAD" => false,
+        _ => only_env(toml).is_err(),
+    }
+}
+
+/// `pondra status`: every stage with `--all` (or where `lists_stages` says so), else the one environment. Without any
+/// environment declared, the one environment's answer (and its error) as before.
+async fn status_cmd(at: &Where, all: bool) -> Result<(String, bool)> {
+    let dir = Path::new(&at.project);
+    let toml = read_toml(dir)?;
+    if !toml.env.is_empty() && (all || lists_stages(at, &toml, dir)) {
+        return crate::stages::all(at).await;
+    }
+    status_env(at).await
 }
 
 /// pondra.toml's environment names, joined, for a message: `dev, prod`, or `none`.
@@ -341,7 +393,7 @@ impl Node {
         Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
     }
 
-    async fn post(&self, rel: &str, body: Value) -> Result<Value> { self.send(self.http.post(format!("{}{rel}", self.base)).json(&body)).await }
+    pub(crate) async fn post(&self, rel: &str, body: Value) -> Result<Value> { self.send(self.http.post(format!("{}{rel}", self.base)).json(&body)).await }
 
     pub(crate) async fn get(&self, rel: &str) -> Result<Value> { self.send(self.http.get(format!("{}{rel}", self.base))).await }
 
@@ -350,14 +402,14 @@ impl Node {
 
 /// The lake an environment's node is started for: `--lake`, or pondra.toml's `lake` unless a `--url` is given
 /// (for `local`, the project's `lake/`).
-fn lake_of(at: &Where, toml: &Toml, env: &str) -> Option<String> {
+pub(crate) fn lake_of(at: &Where, toml: &Toml, env: &str) -> Option<String> {
     let local = || (env == LOCAL && toml.env.get(LOCAL).is_none_or(|e| e.url.is_none() && e.server.is_none())).then(|| Path::new(&at.project).join("lake").to_string_lossy().into_owned());
     at.lake.clone().or_else(|| toml.env.get(env).and_then(|e| e.lake.clone()).or_else(local).filter(|_| at.url.is_none()))
 }
 
 /// Where an environment's node is, started or not: its url, else its database on its server. None for a
 /// lake (its node is started for the command) and for an environment given nowhere.
-fn address(at: &Where, toml: &Toml, env: &str) -> Option<String> {
+pub(crate) fn address(at: &Where, toml: &Toml, env: &str) -> Option<String> {
     if lake_of(at, toml, env).is_some() {
         return None;
     }
@@ -387,9 +439,15 @@ pub(crate) fn token(given: Option<String>, url: Option<&str>) -> Option<String> 
 }
 
 /// A node at `base`, as it is. Nothing is started.
-fn node_at(at: &Where, base: String) -> Node {
+pub(crate) fn node_at(at: &Where, base: String) -> Node {
     let token = token(at.token.clone(), Some(&base));
     Node { http: crate::net::process().client(crate::net::Policy::ENDPOINT), base, token, owner: at.owner.clone().unwrap_or_default(), child: None }
+}
+
+/// A node at `base` with the token `pondra login` kept for that server, and no other (a command across servers).
+pub(crate) fn node_saved(base: String) -> Node {
+    let token = saved(&base);
+    Node { http: crate::net::process().client(crate::net::Policy::ENDPOINT), base, token, owner: String::new(), child: None }
 }
 
 /// The node an environment is served by. A lake's node is started for the command and stopped when it ends.
@@ -419,7 +477,7 @@ pub(crate) async fn maker(at: &Where, toml: &Toml, env: &str, src: &str) -> Resu
 
 /// env's server, when src is on another (where src is attached, ADR-058). None on one server, or at an
 /// address the user gave.
-fn across(at: &Where, toml: &Toml, env: &str, src: &str) -> Option<String> {
+pub(crate) fn across(at: &Where, toml: &Toml, env: &str, src: &str) -> Option<String> {
     if at.url.is_some() || at.lake.is_some() {
         return None;
     }
@@ -514,7 +572,7 @@ fn own_server(at: &Where, toml: &Toml, env: &str) -> Option<String> {
     server_of(toml, env)
 }
 
-const MISSING: &str = "does not exist (CREATE DATABASE";
+pub(crate) const MISSING: &str = "does not exist (CREATE DATABASE";
 
 /// Asks an environment's node `rel` (a plan, an apply, the tests). A database of its own that isn't there yet
 /// is made on its server, and the request asked again; the line returned says so.
@@ -815,7 +873,7 @@ fn secrets(toml: &Toml, env: &str) -> Result<BTreeMap<String, String>> {
 
 /// The name pondra.toml's section a database takes its values from is sent as: its own environment's, else `branch` for
 /// a branch (`[branch]`, when the file has one).
-fn section(toml: &Toml, env: &str) -> Option<String> {
+pub(crate) fn section(toml: &Toml, env: &str) -> Option<String> {
     if toml.env.contains_key(env) {
         Some(env.to_string())
     } else if is_branch(toml, env) && toml.branch.is_some() {
@@ -884,7 +942,7 @@ async fn run(cmd: Command) -> Result<(String, bool)> {
         Command::Login { url, project, token, user, provider } => login(url, &project, token, user, provider).await.map(|s| (s + "\n", true)),
         Command::Branch { name, from, delete, at } => branch_cmd(&at, name, from, delete).await,
         Command::Plan { target, at, prune } => apply_env(&at.with(target), Run { apply: false, test: false, prune, fresh: false, release: Release::default() }).await,
-        Command::Status { target, at } => status_env(&at.with(target)).await,
+        Command::Status { target, at, all } => status_cmd(&at.with(target), all).await,
         Command::Capture { names, at } => capture_env(&at, &names).await,
         Command::Switch { name, at } => switch_cmd(&at, &name).await,
         Command::Apply { target, at, watch, fresh, no_test, prune, applies, tag, change, emergency } => {
@@ -967,16 +1025,21 @@ async fn start_branch(at: &Where, name: &str, from: Option<String>) -> Result<St
     ensure!(db != database_of(&toml, &src), "{db} is the database it would start as");
     let answer = clone_db(at, &toml, &db, &src, false).await?;
     let in_git = git(dir, &["rev-parse", "--git-dir"]).is_some();
+    let mut from_origin = "";
     if in_git {
         let switched = match git_has_branch(dir, name) {
             true => git_do(dir, &["switch", name]),
+            false if git_knows_branch(dir, name) => {
+                from_origin = " (origin's branch)";
+                git_track(dir, name)
+            }
             false => git_do(dir, &["switch", "-c", name]),
         };
         switched.with_context(|| format!("{db} is made, but git couldn't switch"))?;
     }
     let mut out = match answer.get("attached") {
-        Some(_) => format!("{name}: its database was there already"),
-        None => format!("{name}: a branch with {src}'s data as it is now, no file copied"),
+        Some(_) => format!("{name}{from_origin}: its database was there already"),
+        None => format!("{name}{from_origin}: a branch with {src}'s data as it is now, no file copied"),
     };
     if !in_git {
         out.push_str(" (a database only: no git repository here)");
@@ -1005,15 +1068,18 @@ async fn switch_cmd(at: &Where, name: &str) -> Result<(String, bool)> {
         true => None,
         false => Some(branch_db(&toml, name)?),
     };
-    ensure!(git_has_branch(dir, name), "no branch {name}: pondra branch {name} starts one");
-    git_do(dir, &["switch", name])?;
+    ensure!(git_knows_branch(dir, name), "no branch {name}: pondra branch {name} starts one");
+    let from_origin = match git_has_branch(dir, name) {
+        true => git_do(dir, &["switch", name]).map(|_| "")?,
+        false => git_track(dir, name).map(|_| " (origin's branch)")?,
+    };
     let Some(db) = db else {
-        return Ok((format!("{name}: apply to an environment with pondra apply test or pondra apply prod\n"), true));
+        return Ok((format!("{name}{from_origin}: apply to an environment with pondra apply test or pondra apply prod\n"), true));
     };
     let new_db = made(at, &toml, &db, false, false).await?.is_some();
     let mut out = match new_db {
-        true => format!("{name}: switched to it, its database made from {} with no file copied\n", clone_of(&toml, &db).unwrap_or_default()),
-        false => format!("{name}: switched to it, its database was there already\n"),
+        true => format!("{name}{from_origin}: switched to it, its database made from {} with no file copied\n", clone_of(&toml, &db).unwrap_or_default()),
+        false => format!("{name}{from_origin}: switched to it, its database was there already\n"),
     };
     out.push_str("  next: pondra apply (or pondra apply --watch to apply on every save)\n");
     if let Some(base) = address(at, &toml, &db) {
@@ -1192,9 +1258,15 @@ async fn ask_files(at: &Where, rel: &str, names: &[String]) -> Result<(String, S
     let env = env_of(at, &toml, dir)?;
     let head = made(at, &toml, &env, false, named_env(at)).await?.unwrap_or_default();
     let node = node(at, &toml, &env).await?;
-    let body = json!({"files": files(dir)?, "env": section(&toml, &env), "commit": commit(dir), "secrets": secrets(&toml, &env)?, "names": names});
+    let body = ask_body(&files(dir)?, &commit(dir), &toml, &env, names)?;
     let (answer, line) = ask_node(at, &toml, &env, &node, rel, body).await?;
     Ok((env, head + &line, answer))
+}
+
+/// The body a plan, status, capture or test asks a node with: the project's files and commit, the environment's section and
+/// secrets, and the names asked of (`ask_files`, and each stage of `stages::all`, which builds its own after its reads).
+pub(crate) fn ask_body(files: &BTreeMap<String, String>, commit: &Option<String>, toml: &Toml, env: &str, names: &[String]) -> Result<Value> {
+    Ok(json!({"files": files, "env": section(toml, env), "commit": commit, "secrets": secrets(toml, env)?, "names": names}))
 }
 
 /// `pondra status`: what an apply would change, what changed outside one, and what no project declares, as lines

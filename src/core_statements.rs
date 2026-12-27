@@ -78,7 +78,7 @@ static ENTRIES: &[Statement] = &[
     entry(&["ALTER", "MATERIALIZED", "VIEW", "IF", "EXISTS", "*", "RENAME"], rename_view, "renames a materialized view: its rows, state and readers go with it").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE MATERIALIZED VIEW v_{n} AS SELECT a FROM t_{n}", "ALTER MATERIALIZED VIEW IF EXISTS v_{n} RENAME TO w_{n}", "SELECT count(*) AS n FROM w_{n}"]),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "DETACH"], detach, "a materialized view's rows stop following, and stay as a table of its name").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE MATERIALIZED VIEW v_{n} AS SELECT a FROM t_{n}", "ALTER MATERIALIZED VIEW v_{n} DETACH", "INSERT INTO t_{n} VALUES (3)", "SELECT count(*) AS n FROM v_{n}"]),
     entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "SUSPEND"], suspend, "a view that runs its query again holds still, as a task does").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE MATERIALIZED VIEW m_{n} SCHEDULE '1 day' AS SELECT a FROM t_{n}", "ALTER MATERIALIZED VIEW m_{n} SUSPEND", "SELECT CASE WHEN suspended THEN 'suspended' ELSE 'running' END AS state FROM pondra.flows WHERE name = 'm_{n}'"]),
-    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RESUME"], suspend, "a suspended view moves again").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE MATERIALIZED VIEW m_{n} SCHEDULE '1 day' AS SELECT a FROM t_{n}", "ALTER MATERIALIZED VIEW m_{n} SUSPEND", "ALTER MATERIALIZED VIEW m_{n} RESUME", "SELECT CASE WHEN suspended THEN 'suspended' ELSE 'running' END AS state FROM pondra.flows WHERE name = 'm_{n}'"]),
+    entry(&["ALTER", "MATERIALIZED", "VIEW", "*", "RESUME"], suspend, "a suspended view moves again, and one of a topic reads on from where it was, or FROM EARLIEST or LATEST").example(&["CREATE TABLE t_{n} (a BIGINT)", "INSERT INTO t_{n} VALUES (1), (2)", "CREATE MATERIALIZED VIEW m_{n} SCHEDULE '1 day' AS SELECT a FROM t_{n}", "ALTER MATERIALIZED VIEW m_{n} SUSPEND", "ALTER MATERIALIZED VIEW m_{n} RESUME", "SELECT CASE WHEN suspended THEN 'suspended' ELSE 'running' END AS state FROM pondra.flows WHERE name = 'm_{n}'"]),
     entry(&["CREATE", "TABLE", "*", "CLONE"], clone_table, "a table of another's files as they are now, copying none (ADR-043)").example(&["CREATE TABLE src_{n} (a BIGINT)", "INSERT INTO src_{n} VALUES (1), (2)", "CREATE TABLE copy_{n} CLONE src_{n}", "SELECT sum(a) AS total FROM copy_{n}"]),
     entry(&["CREATE", "TABLE", "*", "SHALLOW", "CLONE"], clone_table, "a table of another's files as they are now, copying none").example(&["CREATE TABLE src_{n} (a BIGINT)", "INSERT INTO src_{n} VALUES (1), (2)", "CREATE TABLE copy_{n} SHALLOW CLONE src_{n}", "SELECT sum(a) AS total FROM copy_{n}"]),
     entry(&["CREATE", "TABLE", "IF", "NOT", "EXISTS", "*", "CLONE"], clone_table, "a clone of a table, unless one of its name is there").example(&["CREATE TABLE src_{n} (a BIGINT)", "INSERT INTO src_{n} VALUES (1), (2)", "CREATE TABLE IF NOT EXISTS copy_{n} CLONE src_{n}", "CREATE TABLE IF NOT EXISTS copy_{n} CLONE src_{n}", "SELECT count(*) AS n FROM copy_{n}"]),
@@ -108,6 +108,7 @@ static ENTRIES: &[Statement] = &[
     tree(&["CREATE", "INDEX"], crate::index::created, "an index, kept as it is written; each file written from then on carries what it builds (a Bloom filter for a column, its words for `LIKE`)").example(&["CREATE TABLE t_{n} (a BIGINT, b VARCHAR)", "CREATE INDEX i_{n} ON t_{n} (b)", "SELECT count(*) AS n FROM pondra.objects WHERE kind = 'index' AND name = 'i_{n}'"]),
     tree(&["CREATE", "UNIQUE", "INDEX"], crate::index::created, "a UNIQUE constraint on a table's columns, written as an index").example(&["CREATE TABLE t_{n} (a BIGINT)", "CREATE UNIQUE INDEX u_{n} ON t_{n} (a)", "INSERT INTO t_{n} VALUES (1), (2)", "SELECT count(*) AS n FROM t_{n}"]),
     entry(&["ALTER", "INDEX"], crate::index::read, "renames an index").example(&["CREATE TABLE t_{n} (a BIGINT)", "CREATE INDEX i_{n} ON t_{n} (a)", "ALTER INDEX i_{n} RENAME TO j_{n}", "SELECT count(*) AS n FROM pondra.objects WHERE kind = 'index' AND name = 'j_{n}'"]),
+    entry(&["REINDEX"], crate::index::rebuild, "builds a table's indexes for the files it has already (Postgres's)").example(&["CREATE TABLE t_{n} (a BIGINT, b VARCHAR)", "INSERT INTO t_{n} VALUES (1, 'x'), (2, 'y')", "CREATE INDEX i_{n} ON t_{n} (b)", "REINDEX TABLE t_{n}", "REINDEX INDEX i_{n}", "SELECT count(*) AS n FROM t_{n} WHERE b = 'y'"]),
     entry(&["DROP", "INDEX"], crate::index::read, "drops indexes").example(&["CREATE TABLE t_{n} (a BIGINT)", "CREATE INDEX i_{n} ON t_{n} (a)", "DROP INDEX i_{n}", "SELECT count(*) AS n FROM pondra.objects WHERE kind = 'index' AND name = 'i_{n}'"]),
     entry(&["CREATE", "TYPE"], crate::types::read, "an enum type (CREATE TYPE mood AS ENUM ('sad', 'ok'))").example(&["CREATE TYPE m_{n} AS ENUM ('sad', 'ok', 'happy')", "CREATE TABLE t_{n} (f m_{n})", "INSERT INTO t_{n} VALUES ('ok'), ('happy')", "SELECT count(*) AS n FROM t_{n} WHERE f = 'happy'"]),
     entry(&["ALTER", "TYPE"], crate::types::read, "an enum's new label (ADD VALUE) or its name").example(&["CREATE TYPE m_{n} AS ENUM ('sad', 'ok')", "ALTER TYPE m_{n} ADD VALUE 'happy'", "CREATE TABLE t_{n} (f m_{n})", "INSERT INTO t_{n} VALUES ('happy')", "SELECT count(*) AS n FROM t_{n} WHERE f = 'happy'"]),
@@ -254,10 +255,10 @@ fn if_exists(w: &mut Words) -> Result<()> {
     Ok(())
 }
 
-/// `ALTER MATERIALIZED VIEW v SUSPEND | RESUME` (M17): a view that runs its query again holds still until RESUME, as a task
-/// does (`REFRESH MATERIALIZED VIEW` still runs it).
+/// `ALTER MATERIALIZED VIEW v SUSPEND | RESUME [FROM EARLIEST | LATEST]` (M17): a view that runs its query again holds still until
+/// RESUME, as a task does (`REFRESH MATERIALIZED VIEW` still runs it), and a topic's view reads no record; FROM is a topic's.
 fn suspend(w: &mut Words) -> Result<Stmt> {
-    formed("ALTER MATERIALIZED VIEW v SUSPEND | RESUME", w, |w| {
+    formed("ALTER MATERIALIZED VIEW v SUSPEND | RESUME [FROM EARLIEST | LATEST]", w, |w| {
         w.expect_all(&["alter", "materialized", "view"])?;
         let name = w.name()?;
         let suspended = match () {
@@ -267,8 +268,16 @@ fn suspend(w: &mut Words) -> Result<Stmt> {
                 false
             }
         };
+        let from = match !suspended && w.is("from") {
+            true if w.is("latest") => Some(crate::views::ReadFrom::Latest),
+            true => {
+                w.expect("earliest")?;
+                Some(crate::views::ReadFrom::Earliest)
+            }
+            false => None,
+        };
         w.done()?;
-        Ok(Stmt::Ddl(vec![Ddl::SuspendView { name, suspended }]))
+        Ok(Stmt::Ddl(vec![Ddl::SuspendView { name, suspended, from }]))
     })
 }
 
@@ -613,7 +622,7 @@ mod tests {
     #[test]
     fn the_core_entries_on_stand_ins_are_counted() {
         let s = crate::registry::get().section::<Statements>();
-        assert_eq!((ENTRIES.len(), s.stand_ins()), (136, 145), "the core's 136, the sharing extension's 6 and the identity providers' 3");
+        assert_eq!((ENTRIES.len(), s.stand_ins()), (137, 146), "the core's 137, the sharing extension's 6 and the identity providers' 3");
     }
 
     /// A statement refused by its words is refused 0A000 in them at every door (`statements::matched`), whatever its

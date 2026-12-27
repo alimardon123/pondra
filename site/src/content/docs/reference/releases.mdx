@@ -20,6 +20,21 @@ What follows is what you may have to change when you come from 0.90.
   refused** (`42809`). `round(sum(x), 2) FILTER (WHERE paid)` gave the sum of every row. Put the clause inside, with
   the total: `round(sum(x) FILTER (WHERE paid), 2)`.
 - **`count(DISTINCT *)` is refused** (`42601`). `count(DISTINCT t.*)` counts the different rows of a table `t`.
+- **A cast between a number and a date or a time is refused** (`42846`), as in Postgres and DuckDB. `5::TIMESTAMP` was a
+  count of nanoseconds. Write `to_timestamp(5)`, `DATE '1970-01-01' + 5` or `extract(epoch FROM ts)`: the error names the
+  one to write.
+- **`to_timestamp` answers a `TIMESTAMPTZ` in every session.** In one in UTC it answered a `TIMESTAMP`, so
+  `to_timestamp(n) AT TIME ZONE 'America/New_York'` went the wrong way. A table made from it has a `TIMESTAMPTZ` column, and
+  JSON shows its times with a `Z`. It counts microseconds, so it takes the year 3000, and cuts a text's further digits. For
+  the old answer, write `to_timestamp(n)::TIMESTAMP`.
+- **JSON shows a `TIMESTAMPTZ` on the session's clock.** `to_json`, `row_to_json`, `json_agg` and the others wrote it in
+  UTC in every session. Where a session has set its time zone, `"2024-03-01T00:00:00+00:00"` is now
+  `"2024-03-01T05:30:00+05:30"`: the same instant.
+- **An interval's unit cuts what is smaller**, as in Postgres: `INTERVAL '1.5' DAY` is one day, where it was a day and a half.
+- **A list of dates goes by whole months.** `range(DATE '2024-01-31', DATE '2024-06-30', INTERVAL 1 MONTH)` has the last day
+  of February, and each step starts from the one before it.
+- **A `ROLLBACK` undoes what its transaction did to its session's temporary tables**, views, functions and secrets. It kept
+  them before. `CREATE TEMP TABLE` in a transaction no longer says that it ran at once.
 - **A key of `pondra.toml` that isn't known is refused**, and the error names the one it means. `[branch]` describes
   every branch, in place of `[env.dev]`.
 - **A migration is known by what it says.** One that was edited after it ran is refused by name, and so is a new one that
@@ -28,6 +43,12 @@ What follows is what you may have to change when you come from 0.90.
   in the test.
 
 ## 0.90
+
+<Aside type="caution" title="One END too many can change every row in 0.90.6">
+In 0.90.6 a statement ends at an `END` that closes nothing, without a word. `DELETE FROM t END WHERE id = 1` deletes every row of `t`, and
+`UPDATE t SET x = CASE WHEN x > 0 THEN 9 END END WHERE id = 1` changes every row. 0.91 refuses both, as Postgres does. The rows are still in
+[the table's past](/pondra/guides/past/) for 7 days: `RESTORE TABLE t TO TIMESTAMP AS OF '…'` with a moment before the mistake puts them back.
+</Aside>
 
 0.90 is the release after 0.33: 0.34 and 0.80 were never published, so what they changed comes with 0.90. Its tests
 open a lake made by every release since 0.22, and upgrade a cluster of 0.33 nodes to 0.90 one node at a
