@@ -163,8 +163,7 @@ dependencies = [
 [[package]]
 name = "arrow-csv"
 version = "59.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c2ebf8d631e79b02c16cf5ae860561272c26024ec88fce389a56aaddd558e86"
+source = "git+https://github.com/alimardon123/pondra?rev=6ec0f16943333d8f28066cdd0e9ca1923fb0f791#6ec0f16943333d8f28066cdd0e9ca1923fb0f791"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -234,8 +233,7 @@ dependencies = [
 [[package]]
 name = "arrow-json"
 version = "59.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2f57d7a81969f24ccf80809587b76c09897e6f829d2d65a5976bfb3218851f1"
+source = "git+https://github.com/alimardon123/pondra?rev=6ec0f16943333d8f28066cdd0e9ca1923fb0f791#6ec0f16943333d8f28066cdd0e9ca1923fb0f791"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1025,8 +1023,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "55.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f69f45d2d700785be8df9d4b44410e1c8e4a856f10cc728b418a1066c0b594fb"
+source = "git+https://github.com/alimardon123/pondra?rev=6ec0f16943333d8f28066cdd0e9ca1923fb0f791#6ec0f16943333d8f28066cdd0e9ca1923fb0f791"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2855,8 +2852,7 @@ dependencies = [
 [[package]]
 name = "parquet"
 version = "59.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff322f54b1a0f9288e614ed1f2d329b380af5476420db19f46ffb865e1163d73"
+source = "git+https://github.com/alimardon123/pondra?rev=6ec0f16943333d8f28066cdd0e9ca1923fb0f791#6ec0f16943333d8f28066cdd0e9ca1923fb0f791"
 dependencies = [
  "ahash",
  "arrow-array",
