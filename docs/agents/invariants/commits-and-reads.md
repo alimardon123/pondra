@@ -403,3 +403,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    whoever waits for rows is woken). An answer reads the version and then the rows, and is kept by that version (`Catalog::seen`): with the rows last, one that began in between was kept without them until the table's next commit, and a repeated
    SELECT missed a row whose INSERT had been answered. Followers take a commit's changes under one lock (`Catalog::visible_n`).
    Test: `a_commits_rows_are_readable_before_the_version_says_it_is_there`.
+685. **A table's changes since a place are the same rows whether its log still holds them or only its files** (ADR-214,
+   `change_feed::story::read`): commit, kind, row and values, but for `_changed_by`, which only the log says. So whatever makes or
+   ends a row's version says so in the files as it does in the log: `_version`, `_updated_at`, the old version kept beside it with the
+   commit that ended it, and one `_row_id` for a row through its UPDATEs. A reader that keeps a place reads through `story::read`, and
+   a place it can't go on from is refused (22023), never answered with less. A new way to write a table joins the test's statements.
+   `cargo test --lib node::tests::changes_are_the_same_once_the_log_let_them_go change_feed::`
