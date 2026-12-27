@@ -116,6 +116,16 @@ SELECT * FROM pv_t ORDER BY 1
 NL 1005 1065 1158
 US 8579 8783 9510
 
+# a key that is no column is called as it is written
+statement ok
+CREATE TABLE pv_g AS PIVOT pv_cities ON year USING sum(population) GROUP BY lower(country)
+
+query TI
+SELECT "lower(country)", "2000" FROM pv_g ORDER BY 1
+----
+nl 1005
+us 8579
+
 statement ok
 CREATE VIEW pv_v AS PIVOT pv_cities ON year IN (2000, 2020) USING sum(population) GROUP BY country
 

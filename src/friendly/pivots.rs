@@ -576,8 +576,11 @@ pub(super) fn pivot(t: &TableFactor, found: Vec<Option<Vec<Column>>>) -> Result<
         Some(by) => {
             let place = by.iter().find(|e| matches!(e, Expr::Value(_)));
             ensure!(place.is_none(), crate::codes::coded("42601", format!("PIVOT … GROUP BY names columns: {} is none", place.map(Expr::to_string).unwrap_or_default())));
+            // (one that is no column is called as it is written, as in any other list)
+            let called = |e: &Expr| if crate::headings::column(e).is_none() { format!("{} AS {}", crate::text::print(e), name(&crate::text::print(e))) } else { crate::text::print(e) };
+            let list = by.iter().map(called).collect::<Vec<_>>().join(", ");
             let by = by.iter().map(crate::text::print).collect::<Vec<_>>().join(", ");
-            query(&format!("SELECT {by}{items} FROM {table} GROUP BY {by}"))?
+            query(&format!("SELECT {list}{items} FROM {table} GROUP BY {by}"))?
         }
         None => query(&format!("SELECT {}{items} FROM {table} GROUP BY ALL", star_without(&used)))?,
     };
@@ -771,6 +774,7 @@ mod tests {
         };
         for (sql, wrote) in [
             ("PIVOT t ON a IN (1, 2), b IN ('x' AS y, 'z') USING sum(t.v) GROUP BY id", "(SELECT id, sum(t.v) FILTER (WHERE a = 1 AND b = 'x') AS \"1_y\", sum(t.v) FILTER (WHERE a = 1 AND b = 'z') AS \"1_z\", sum(t.v) FILTER (WHERE a = 2 AND b = 'x') AS \"2_y\", sum(t.v) FILTER (WHERE a = 2 AND b = 'z') AS \"2_z\" FROM t GROUP BY id)"),
+            ("PIVOT t ON a IN (1) USING sum(v) GROUP BY t.k, lower(n), d::DATE", "(SELECT t.k, lower(n) AS \"lower(n)\", d::DATE, sum(v) FILTER (WHERE a = 1) AS \"1\" FROM t GROUP BY t.k, lower(n), d::DATE)"),
             ("PIVOT t ON t.a % 2 IN (0) USING max(v) AS m, count(*)", "(SELECT * EXCLUDE (a, v), max(v) FILTER (WHERE (t.a % 2) = 0) AS \"0_m\", count(*) FILTER (WHERE (t.a % 2) = 0) AS \"0_count(*)\" FROM t GROUP BY ALL)"),
             ("PIVOT t ON (a, b) IN ((1, 'x'), (2, 'y') AS s)", "(SELECT * EXCLUDE (a, b), count(*) FILTER (WHERE a = 1 AND b = 'x') AS \"1_x\", count(*) FILTER (WHERE a = 2 AND b = 'y') AS \"s\" FROM t GROUP BY ALL)"),
             ("PIVOT t ON d IN (DATE '2024-01-02', '2024-01-03'::DATE)", "(SELECT * EXCLUDE (d), count(*) FILTER (WHERE d = DATE '2024-01-02') AS \"2024-01-02\", count(*) FILTER (WHERE d = '2024-01-03'::DATE) AS \"2024-01-03\" FROM t GROUP BY ALL)"),
