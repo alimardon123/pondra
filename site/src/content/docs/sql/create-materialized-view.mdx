@@ -353,6 +353,24 @@ new query's answer.
       SELECT item, count(*) AS n, sum(qty) AS total
       FROM orders
       GROUP BY item;`}
+  python={`# Sum the quantities instead, under the same name
+    db.view(
+        "spend_by_item",
+        """
+        SELECT item, count(*) AS n, sum(qty) AS total
+        FROM orders
+        GROUP BY item
+        """,
+        materialized=True,
+        replace=True,
+    )`}
+  javascript={`// Sum the quantities instead, under the same name
+    await db.view(
+      "spend_by_item",
+      "SELECT item, count(*) AS n, sum(qty) AS total "
+        + "FROM orders GROUP BY item",
+      { materialized: true, replace: true },
+    );`}
 />
 
 ```text
@@ -373,12 +391,27 @@ to a view that is already there.
 **When to use it:** a setup script runs on every start, and must not fail the second time.
 
 <Ways
-  ours
   sql={`-- Make the view, unless it is already there
     CREATE MATERIALIZED VIEW IF NOT EXISTS spend_by_item AS
       SELECT item, count(*) AS n, sum(amount) AS total
       FROM orders
       GROUP BY item;`}
+  python={`# Make the view, unless it is already there
+    db.view(
+        "spend_by_item",
+        "SELECT item, count(*) AS n, sum(amount) AS total "
+        "FROM orders GROUP BY item",
+        materialized=True,
+        if_not_exists=True,
+    )`}
+  javascript={`// Make the view, unless it is already there
+    await db.view(
+      "spend_by_item",
+      "SELECT item, count(*) AS n, sum(amount) AS total " +
+        "FROM orders GROUP BY item",
+      { materialized: true, ifNotExists: true },
+    );`}
+  ours
 />
 
 ```text
