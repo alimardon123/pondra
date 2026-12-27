@@ -10,9 +10,9 @@ use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::sync::LazyLock;
 
-/// The front's look (`passes.rs`): capitals in a name the planner takes as it is written.
+/// The front's look (`passes.rs`): capitals in a name the planner takes as it is written. (Of the text itself: `dotted_keys::pass`.)
 pub(crate) fn pass() -> crate::passes::Pass {
-    crate::passes::Pass { name: "folded.capitals", order: 4, words: vec!["from", "using", "exclude", "except", "replace", "rename"], marks: vec![], literals: false, run: crate::passes::Run::Wants(wanted) }
+    crate::passes::Pass { name: "folded.capitals", order: 4, words: vec!["from", "using", "exclude", "except", "replace", "rename"], marks: vec![], literals: true, run: crate::passes::Run::Wants(wanted) }
 }
 
 /// A stored body as it is read: its names in lower case.
@@ -27,8 +27,9 @@ pub(crate) fn body(sql: &str) -> Cow<'_, str> {
 
 /// `stmts`, `sql`'s parse, with their names in lower case. Whether that says anything the planner would have read otherwise. (A
 /// definition keeps the text it was written with but for those: a view's and a macro's is read by `body`. A materialized view's
-/// query is a statement, run as it was made; its clauses and the names of the functions it calls are shown as written.)
-pub(crate) fn read(sql: &str, stmts: &mut [Statement]) -> bool {
+/// query is a statement, run as it was made; its clauses and the names of the functions it calls are shown as written.) `stored`: a
+/// view's query, whose columns were named as it was made.
+pub(crate) fn read(sql: &str, stmts: &mut [Statement], stored: bool) -> bool {
     let Some(lower) = crate::text::folded(sql) else { return false };
     let mut changed = fold(stmts);
     let Ok(lower) = crate::parsed::pondra(&lower) else { return changed };
@@ -44,10 +45,10 @@ pub(crate) fn read(sql: &str, stmts: &mut [Statement]) -> bool {
                     continue;
                 }
             }
-            Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Explain { .. } | Statement::Prepare { .. } | Statement::Declare { .. } => {
+            Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) | Statement::Explain { .. } | Statement::Prepare { .. } | Statement::Declare { .. } => if !stored {
                 changed |= crate::headings::within(stmt);
                 crate::headings::kept(stmt, &mut read);
-            }
+            },
             _ => continue,
         }
         *stmt = read;
@@ -235,7 +236,7 @@ mod tests {
             ("PREPARE P AS SELECT A FROM T", (false, "PREPARE p AS SELECT a FROM t")),
         ] {
             let mut stmts = crate::parsed::pondra(sql).unwrap();
-            let changed = super::read(sql, &mut stmts);
+            let changed = super::read(sql, &mut stmts, false);
             assert_eq!((changed, crate::text::print(&stmts[0]).as_str()), want, "{sql}");
         }
     }

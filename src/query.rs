@@ -2933,7 +2933,8 @@ pub async fn named_records(lake: &Lake, ctx: &SessionContext, texts: &[&str], pa
                 if mine {
                     named.own.extend(m.tables.iter().filter_map(crate::temp::meant).map(str::to_string)); // (the session's: the lake isn't asked)
                 }
-                names.extend(local(&catalog, m.tables.iter().filter(|r| !mine || crate::temp::meant(r).is_none())).filter(|n| asked.insert(n.clone())));
+                // (a temporary view's text asks for the lake's too: `CREATE TEMP VIEW t AS SELECT … FROM t` reads the table that was `t` before it)
+                names.extend(local(&catalog, m.tables.iter().filter(|r| !own || crate::temp::meant(r).is_none())).filter(|n| asked.insert(n.clone())));
                 match std::mem::take(&mut own) { // (the statement's own, then each text it reads)
                     true => named.mentioned = m,
                     false => named.mentioned.union(m),
@@ -4077,8 +4078,9 @@ pub async fn over_ctx(lake: &Lake, source: &str, s: SchemaRef, rows: Vec<RecordB
 pub fn first_table(sql: &str) -> Result<String> { Ok(first_read(sql)?.0) }
 
 /// `first_table`, and what the query reads it through, at any depth, whose rows aren't that table's as they come: a set
-/// operation (its left side's table, else its right's, beside the other side's rows) or a recursive CTE (its first term's,
-/// else any it joins in its rounds). A view of such a query runs whole (`views::reads_apart`).
+/// operation (its left side's table, else its right's, beside the other side's rows), a recursive CTE (its first term's,
+/// else any it joins in its rounds), or rows that no table keeps, first in a FROM (`generate_series(1, 7) d LEFT JOIN t`: the
+/// first table beside them, or in a subquery). A view of such a query runs whole (`views::reads_apart`).
 pub fn first_read(sql: &str) -> Result<(String, Option<Through>)> {
     use datafusion::sql::sqlparser::ast::*;
     /// The recursive CTEs in scope, innermost last, each with whether it is being read (its own name in it is no table),
@@ -4096,14 +4098,10 @@ pub fn first_read(sql: &str) -> Result<(String, Option<Through>)> {
             self.ctes.truncate(outer);
             found
         }
-        /// (read through something, the view runs whole: any table it reads says when, where the first place has none)
+        /// (read through something, or beside rows of no table, the view runs whole: any table it reads says when)
         fn body(&mut self, b: &'a SetExpr) -> Option<String> {
             match b {
-                SetExpr::Select(s) => {
-                    let mut factors = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)));
-                    let first = self.factor(factors.next()?);
-                    first.or_else(|| self.through.and_then(|_| factors.find_map(|f| self.factor(f))))
-                }
+                SetExpr::Select(s) => self.from(&s.from),
                 SetExpr::SetOperation { left, right, .. } => {
                     self.through.get_or_insert(Through::Set);
                     self.body(left).or_else(|| self.body(right))
@@ -4112,8 +4110,21 @@ pub fn first_read(sql: &str) -> Result<(String, Option<Through>)> {
                 _ => None,
             }
         }
+        fn from(&mut self, tables: &'a [TableWithJoins]) -> Option<String> {
+            let mut factors = tables.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)));
+            if let first @ Some(_) = self.factor(factors.next()?) {
+                return first;
+            }
+            let beside = factors.find_map(|f| self.factor(f))?;
+            if self.through != Some(Through::Recursion) {
+                self.through = Some(Through::Made);
+            }
+            Some(beside)
+        }
         fn factor(&mut self, f: &'a TableFactor) -> Option<String> {
             match f {
+                TableFactor::Table { args: Some(_), .. } => None, // (a function's rows)
+                TableFactor::NestedJoin { table_with_joins, .. } => self.from(std::slice::from_ref(table_with_joins)),
                 TableFactor::Table { name, .. } => {
                     let n = crate::text::object(name);
                     let Some(i) = self.ctes.iter().rposition(|(c, _)| crate::text::ident(&c.alias.name) == n) else { return Some(n) };
@@ -4133,11 +4144,49 @@ pub fn first_read(sql: &str) -> Result<(String, Option<Through>)> {
         [Statement::Query(q)] => {
             let mut first = First::default();
             // (a query with no table at all: nothing for its changes to come from, so it is refused whole)
-            let table = first.query(q).ok_or_else(|| crate::codes::coded("0A000", "a materialized view follows a table: its query reads none (CREATE TABLE … AS keeps an answer once)"))?;
+            let table = first.query(q).or_else(|| {
+                first.through = Some(Through::Made); // (its FROM has none: `SELECT d, (SELECT count(*) FROM t …) FROM range(7) d`)
+                let made = made_in(sql).0;
+                crate::spmd::tables(sql)?.into_iter().find(|t| !made.contains(t))
+            });
+            let table = table.ok_or_else(|| crate::codes::coded("0A000", "a materialized view follows a table: its query reads none (CREATE TABLE … AS keeps an answer once)"))?;
             Ok((table, first.through))
         }
         _ => bail!("a view is one SELECT … FROM <table> …"),
     }
+}
+
+/// The functions whose rows `sql` reads in a FROM, and those it calls to say which (`generate_series(current_date - 6, current_date)`):
+/// a plan has their answers alone.
+pub(crate) fn made_in(sql: &str) -> (Vec<String>, Vec<String>) {
+    use datafusion::sql::sqlparser::ast::*;
+    #[derive(Default)]
+    struct Made(Vec<String>, Vec<String>);
+    impl Visitor for Made {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, f: &TableFactor) -> std::ops::ControlFlow<()> {
+            let mut calls = |e: &Expr| {
+                if let Expr::Function(f) = e {
+                    self.1.push(crate::text::object(&f.name));
+                }
+                std::ops::ControlFlow::<()>::Continue(())
+            };
+            let _ = match f {
+                TableFactor::Table { args: Some(args), .. } => crate::walk::visit_expressions(args, &mut calls),
+                TableFactor::Function { args, .. } => crate::walk::visit_expressions(args, &mut calls),
+                _ => return std::ops::ControlFlow::Continue(()),
+            };
+            if let TableFactor::Table { name, .. } | TableFactor::Function { name, .. } = f {
+                self.0.push(crate::text::object(name));
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+    let mut made = Made::default();
+    if let Ok(stmts) = crate::parsed::once(sql) {
+        let _ = stmts.iter().try_for_each(|s| crate::walk::visit(s, &mut made));
+    }
+    (made.0, made.1)
 }
 
 /// What a query reads its first table through (`first_read`).
@@ -4145,6 +4194,7 @@ pub fn first_read(sql: &str) -> Result<(String, Option<Through>)> {
 pub enum Through {
     Set,
     Recursion,
+    Made,
 }
 
 /// The rows a file commit gave or took, as the log's readers (feeds, CDC, Kafka) read them: worked out by a query of the

@@ -72,10 +72,11 @@ impl Clock {
 
 const _: () = assert!(FURTHEST < 1 << STRETCH); // (the moment a clock reads a time is in the stretch of that time or in one beside it)
 
-/// The zone's offset at both ends of stretch `n`, where it is the same.
+/// The zone's offset at both ends of the `n`th stretch, where it is the same.
 fn alike(zone: Tz, n: i64) -> i64 {
-    let (first, at) = (n << STRETCH, offset(zone, n << STRETCH));
-    at.filter(|_| at == offset(zone, first + ((1 << STRETCH) - 1))).unwrap_or(CHANGES)
+    let first = n << STRETCH;
+    let at = offset(zone, first);
+    at.filter(|_| at == offset(zone, first | ((1 << STRETCH) - 1))).unwrap_or(CHANGES)
 }
 
 /// The zone's offset at a moment, by its rules.
