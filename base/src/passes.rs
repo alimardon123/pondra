@@ -762,8 +762,11 @@ pub mod tests {
         let strings = regex::Regex::new(r#"(?s)r#"(.*?)"[#]|"""(.*?)"""|"((?:[^"\\\n]|\\.)*)""#).unwrap();
         let unescape = |s: &str| s.replace("\\n", "\n").replace("\\t", "\t").replace("\\\"", "\"").replace("\\'", "'").replace("\\\\", "\\");
         let mut out = BTreeSet::new();
+        // (`INTERVAL (3) DAY`, which the front writes with no brackets before any parse, `friendly::units`: GenericDialect reads the type
+        // INTERVAL(3) and a value DAY, and prints it without the 3)
+        let counted = regex::Regex::new(r"(?i)\binterval\s*\(\s*\d+\s*\)\s*['a-z]").unwrap();
         let mut take = |t: String| {
-            if starts.is_match(&t) && t.len() < crate::parsed::LONGEST {
+            if starts.is_match(&t) && t.len() < crate::parsed::LONGEST && !counted.is_match(&t) {
                 out.insert(t);
             }
         };

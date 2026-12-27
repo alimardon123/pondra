@@ -1079,6 +1079,11 @@ pub struct TableMeta {
     /// refused (`past::table`); None for a table made before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<(u64, u64)>,
+    /// Since when (ms) the files a COPY INTO loaded are remembered as its own (`copy::its_own`): when it was first made. A rewrite of its rows
+    /// keeps it, where `made` moves; a CREATE OR REPLACE TABLE's table, in the folder of the one it replaced, has its own. None: a table
+    /// made before this was kept, whose are all its folder's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loads_since: Option<u64>,
     /// When it took the name it has, after it was made (a swap, a branch's REFRESH, a rename, a clone, an UNDROP: `takes_name`): the log's end then. The log
     /// below it holds, under this name, another table's rows (a dropped one's, or the old owner's of a swapped name), so its
     /// readers start after it (`begins`). None: it has the name it was made with. (A node from before this that writes the
@@ -1231,6 +1236,7 @@ impl TableMeta {
     pub fn starts_at(&mut self, at: u64, ms: u64) {
         self.tiered = at;
         self.made = Some((at, ms));
+        self.loads_since = Some(ms);
     }
 
     /// Its columns as its rows are read and folded: a merge table with markers (`resets`) with `_reset` (`RESET`) last, as
