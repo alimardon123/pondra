@@ -62,7 +62,8 @@ The code assumes one node per process. An audit of `src/` (2026-10-11) found wha
 6. **One C ABI for every language** (`pondra_lib`): `pondra_open(options_json)`,
    `pondra_request(handle, method, path, headers, body)` (started at once), `pondra_wait(answer,
    wait_ms)` for its head, `pondra_read(answer, piece, wait_ms)` for its body a piece at a time,
-   `pondra_free`, `pondra_close`, `pondra_last_error`, and `pondra_main(argc, argv)` for the launcher.
+   `pondra_free`, `pondra_close`, `pondra_last_error`, `pondra_environment` (what the host's environment
+   says now, taken on its own thread: ADR-182), and `pondra_main(argc, argv)` for the launcher.
    A wait is a slice (2: not yet), so a host sees its own signals between them: Ctrl-C, a notebook's
    Interrupt; freeing an answer early stops its work, as a client's going does. Every entry catches a
    panic and returns an error (unwinding across `extern "C"` is undefined). The library is never
