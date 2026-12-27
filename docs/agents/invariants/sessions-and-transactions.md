@@ -141,8 +141,13 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 657. **A `COMMIT` leaves its tables open only where it holds the lock of every row it writes** (`txn::holds_its_rows`, `locks::holds`,
    ADR-183), as its leader finds in its own book, and keeps them until it has landed (`locks::kept`). Rows outside a transaction go in
    beside it: they were changed under their own rows' locks and say so (`Part::locked`), so the log sends no `COMMIT` back for them. The
-   leader believes that only of an owner it has as appending to the table now (`locks::appends`), not of one that an earlier leader let
+   leader believes that only of an owner it has as appending to the table now (`locks::lands`), not of one that an earlier leader let
    in. `cargo test --lib a_commit_that_holds_its_rows_locks`.
+674. **Rows changed under row locks go into the log only while their leader has those locks, which then last until the commit is in**
+   (`log::Landing`, `locks::lands`, `locks::landed`), however long the bucket takes: one that gave them to the next writer meanwhile had
+   it read the row as it was before, and write over this one. Rows whose locks ran out on their way, or came from a leader before this
+   one, are sent back as met (`Ack::met`) and worked out again; their mark stays, so a job is still done once.
+   `cargo test --lib rows_whose_locks_ran_out a_lock_lasts_until_its_rows_are_in`.
 660. **A lock is let go of before its transaction ends only where no kept row was changed under it** (`locks::Table::back_to`, ADR-184).
    Each is of the part of its transaction that first took it (`Txn::part`, a savepoint begins one), and `ROLLBACK TO` lets go of
    those of the parts it undoes, whose writes are gone. One taken before the savepoint stays, asked for again since or not. A `DO

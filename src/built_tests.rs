@@ -1452,6 +1452,31 @@ mod log {
         done(lake, dir).await
     }
 
+    /// Rows changed under row locks go in only while their leader has those locks (`Landing::orders`, invariant 674): not where their lease ran
+    /// out on the way, nor where a leader before this one gave them. Such rows are met, and their mark stays: worked out again, they go in.
+    #[tokio::test]
+    async fn rows_whose_locks_ran_out_on_their_way_are_not_written() -> Result<()> {
+        let (dir, lake) = fresh().await?;
+        lake.cat.commit(vec![(table_key("t"), json(&TableMeta::with_columns(vec![("a".into(), "Int64".into())])))], &[]).await?;
+        let rows = || RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from(vec![7])) as ArrayRef)]).unwrap();
+        let append = || Append { table: "t".into(), src: Src { producer: "sql:a".into(), seq: 1, prev: None, door: false, for_table: None, by: None, keys: None }, batch: rows(), ack: oneshot::channel().0, placed: None, rules: None, also: vec![], followed: None };
+        let packed = || async { crate::log::locked_by(Some("A".into()), pack(&lake, &[append()])).await };
+        let said = |o: &Outcome| match o {
+            Outcome::Acks(a) => (a[0].met, a[0].duplicate),
+            _ => panic!("acks, not a retry or a refusal"),
+        };
+        let mut s = Seq::start(&lake, 0).await?;
+        assert_eq!(said(&s.commit(packed().await?).await), (true, false), "no lock of this leader's");
+        let row = crate::locks::resources("t", &[vec!["7".into()]]);
+        crate::locks::take(&lake.node, &lake, "A", &row, None, None).await?;
+        assert_eq!(said(&s.commit(packed().await?).await), (true, false), "nor one it holds that isn't appending to the table");
+        crate::locks::take(&lake.node, &lake, "A", &row, None, Some("t")).await?;
+        assert_eq!(said(&s.commit(packed().await?).await), (false, false), "under its locks, by the same mark: in");
+        crate::locks::release(&lake, "A");
+        assert_eq!(said(&s.commit(packed().await?).await), (false, true), "sent again, its locks gone with its answer: in already");
+        done(lake, dir).await
+    }
+
     /// Rows of a table with an enforced UNIQUE go in from a node only where the change says that it gives the UNIQUEs the table has
     /// now no value (`Looked::uniques`): not where it says nothing, nor of the UNIQUEs it had before.
     #[tokio::test]
