@@ -98,7 +98,7 @@ impl Table {
         let [Expr::Literal(start, _), Expr::Literal(stop, _), Expr::Literal(step, _)] = args else { return Ok(None) };
         let Some(DataType::Timestamp(_, named)) = [start, stop].iter().map(|v| v.data_type()).find(|t| matches!(t, DataType::Timestamp(..))) else { return Ok(None) };
         let of = DataType::Timestamp(TimeUnit::Microsecond, named.clone());
-        let moment = |v: &ScalarValue| Ok(match v.cast_to(&of)? { ScalarValue::TimestampMicrosecond(at, _) => at, _ => None });
+        let moment = |v: &ScalarValue| -> Result<Option<i64>> { Ok(match v.cast_to(&of)? { ScalarValue::TimestampMicrosecond(at, _) => at, _ => None }) };
         let step = match step {
             ScalarValue::Null => None,
             ScalarValue::IntervalMonthDayNano(step) => *step,
