@@ -824,9 +824,38 @@ pub(crate) fn bind_numbered(sql: &str, params: &HashMap<String, Value>) -> Optio
     if crate::vars::uses(sql) || crate::languages::calls(sql) || makes_code(sql) || crate::text::hint(sql).is_some() {
         return None;
     }
-    let value = |n: usize| written_in(params.get(&n.to_string())?).ok();
-    let edits = crate::text::numbered(sql).into_iter().map(|(r, n)| Some((r.start, r.end, value(n)?))).collect::<Option<Vec<_>>>()?;
+    let value = |at: usize, n: usize| match params.get(&n.to_string())? {
+        v @ Value::Array(_) if unnested(&sql.as_bytes()[..at]) => {
+            let mut list = literal(v).ok()?;
+            crate::long_lists::alone(&mut list); // (a bulk write's thousand values: one text to read, not a thousand)
+            Some(crate::text::print(&put(&list)))
+        }
+        v => written_in(v).ok(),
+    };
+    let edits = crate::text::numbered(sql).into_iter().map(|(r, n)| Some((r.start, r.end, value(r.start, n)?))).collect::<Option<Vec<_>>>()?;
     (!edits.is_empty()).then(|| crate::text::spliced(sql, edits)).flatten()
+}
+
+/// Is what comes after `before` an argument of `unnest(…)`, alone, in brackets or cast (`unnest($1::int[], CAST($2 AS text[]))`)?
+/// Looked for no farther back than a long call goes.
+fn unnested(before: &[u8]) -> bool {
+    let mut closed = 0;
+    for i in (before.len().saturating_sub(4096)..before.len()).rev() {
+        match before[i] {
+            b')' => closed += 1,
+            b'(' if closed > 0 => closed -= 1,
+            b'(' => {
+                let head = before[..i].trim_ascii_end();
+                let name = head.rsplit(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).next().unwrap_or_default();
+                if !(name.is_empty() || name.eq_ignore_ascii_case(b"cast")) {
+                    return name.eq_ignore_ascii_case(b"unnest");
+                }
+            }
+            b'\'' | b'"' | b';' => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// A select's columns that use a parameter or a variable, and have no name, named as written
@@ -2451,6 +2480,25 @@ mod tests {
     use super::*;
     use crate::expander::named_apart;
     use crate::text::args;
+
+    /// A list given for a parameter that `unnest` makes rows of is written as one text, and stands as an array anywhere else.
+    #[test]
+    fn a_long_list_that_is_unnested_is_bound_as_one_text() {
+        for before in ["SELECT unnest(", "SELECT * FROM UNNEST ($1::int[], ", "FROM unnest(CAST($1 AS INT[]), CAST(", "FROM unnest(($1)::numeric(10, 2)[], ("] {
+            assert!(unnested(before.as_bytes()), "{before}");
+        }
+        for before in ["", "SELECT ", "id = ANY(", "INSERT INTO t VALUES (1, ", "SELECT unnest($1), array_length(", "unnest('(', "] {
+            assert!(!unnested(before.as_bytes()), "{before}");
+        }
+        let ids: Vec<i64> = (1..=20).collect();
+        let params = HashMap::from([("1".to_string(), serde_json::json!(ids)), ("2".to_string(), serde_json::json!(vec![r#"it's, \ "q""#; 20]))]);
+        let sql = bind_numbered("INSERT INTO t SELECT * FROM unnest($1::int[], $2::text[]) WHERE x <> ALL($1)", &params).unwrap();
+        let ids = ids.iter().map(i64::to_string).collect::<Vec<_>>();
+        assert!(sql.starts_with(&format!("INSERT INTO t SELECT * FROM unnest((CAST('{{{}}}' AS BIGINT[]))::int[], (CAST('{{", ids.join(","))), "{sql}");
+        let words = r#""it''s, \\ \"q\"""#; // (the text's own quotes and backslash, inside the statement's)
+        assert!(sql.contains(&format!("(CAST('{{{}}}' AS TEXT[]))::text[]", [words; 20].join(","))), "{sql}");
+        assert!(sql.ends_with(&format!(" WHERE x <> ALL((ARRAY[{}]))", ids.join(", "))), "{sql}");
+    }
 
     /// Every own procedure an extension adds keeps its names in one of `KEPT`'s lists, so a build without its part refuses a
     /// user's procedure under them too (`create`): one added later with a list of its own would leave a lean build free to
