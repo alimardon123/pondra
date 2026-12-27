@@ -2904,7 +2904,7 @@ pub fn open_store(url: &str, reaches: Option<&crate::reaches::Reaches>) -> Resul
 /// which then says it all (`from_env` reads both). Only the lake's buckets take it (`ext::build`'s `For::Lake`): a bucket
 /// reached otherwise, maybe another account's, is sent a key only its own secret names (`kms_key_id`).
 pub fn sse_kms_from_env() -> Option<String> {
-    std::env::var("AWS_SSE_KMS_KEY_ID").ok().filter(|k| !k.is_empty() && std::env::var_os("AWS_SERVER_SIDE_ENCRYPTION").is_none())
+    crate::env::var("AWS_SSE_KMS_KEY_ID").filter(|k| !k.is_empty() && crate::env::var_os("AWS_SERVER_SIDE_ENCRYPTION").is_none())
 }
 
 /// `b` encrypting what it writes with `key`, when there is one (`sse_kms_from_env`, or a secret's `kms_key_id`).
