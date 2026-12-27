@@ -12,7 +12,7 @@
 //! after that, so the tables' DDL runs at once there (`in_the_way`), with what was kept before it, as all DDL did.
 use super::{at_once, leaves_names, writable, with_own, with_txn, Kept, NO_SESSION};
 use crate::ddl::Ddl;
-use crate::store::{json, table_key, Draft, Lake, Records};
+use crate::store::{json, table_key, Draft, Lake, Laid};
 use crate::write::Stmt;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -50,8 +50,8 @@ struct Asked {
 
 /// A transaction's draft so far. Each statement that adds to it makes another, so a savepoint's (`Mark`) stays as it was.
 pub(super) struct Drafting {
-    before: (Vec<Asked>, Records), // (the statements, and the records they wrote)
-    after: (Vec<Asked>, Records),
+    before: (Vec<Asked>, Laid), // (the statements, and the records they wrote)
+    after: (Vec<Asked>, Laid),
     asked: BTreeSet<String>, // the tables' entries `after` named, and the prefix of all those it asked for (`in_the_way`)
     was: BTreeMap<String, Option<String>>, // `Drafted::was`
     seen: Arc<Draft>,        // what the transaction's statements read: the records of both
@@ -94,7 +94,7 @@ impl Drafting {
     /// It with the readers of each view it renamed left on the name, where `takes` (a table's or a view's name) is one that such a
     /// rename freed (ADR-030, `ddl::staying`: a model built aside and swapped in): what follows it is worked out again. None: no
     /// view it renamed had the name, or its readers stay already.
-    async fn staying(&self, lake: &Lake, takes: &[String], tables: &Records) -> Result<Option<Drafting>> {
+    async fn staying(&self, lake: &Lake, takes: &[String], tables: &Laid) -> Result<Option<Drafting>> {
         let (mut first, mut then, mut any) = (self.before.0.clone(), self.after.0.clone(), false);
         for a in first.iter_mut().chain(&mut then) {
             if let Ddl::RenameTable { name, stays, .. } = &mut a.ddl {
@@ -106,14 +106,14 @@ impl Drafting {
         if !any {
             return Ok(None);
         }
-        let before = Draft::new(&lake.cat, Records::new(), None);
+        let before = Draft::new(&lake.cat, Laid::new(), None);
         carry_out(lake, &first, &before).await?;
         let after = Draft::of_session(&lake.cat, tables.clone(), Some(before.clone()));
         carry_out(lake, &then, &after).await?;
         Ok(Some(Drafting::of(lake, (first, before.made()), (then, after.made()), self.asked.clone(), &self.was, self.counted.clone()).await?))
     }
 
-    async fn of(lake: &Lake, before: (Vec<Asked>, Records), after: (Vec<Asked>, Records), asked: BTreeSet<String>, had: &BTreeMap<String, Option<String>>, counted: Arc<Counted>) -> Result<Drafting> {
+    async fn of(lake: &Lake, before: (Vec<Asked>, Laid), after: (Vec<Asked>, Laid), asked: BTreeSet<String>, had: &BTreeMap<String, Option<String>>, counted: Arc<Counted>) -> Result<Drafting> {
         let mut was = BTreeMap::new();
         for k in before.1.keys().chain(after.1.keys()) {
             let there = match had.get(k) {
@@ -289,7 +289,7 @@ pub(super) async fn keep(app: &crate::app::App, stmt: &Stmt, by: &crate::auth::P
 
 /// Has the transaction renamed a table that views read by the name it had, which none of its own has now? They follow it as its
 /// COMMIT carries that out (`ddl::carried_readers`), and until then name no table, so other DDL runs at once there.
-async fn follows(lake: &Lake, tables: &Records) -> Result<bool> {
+async fn follows(lake: &Lake, tables: &Laid) -> Result<bool> {
     let renamed: Vec<String> = with_txn(|t| t.kept.renamed.iter().filter(|r| !r.made).map(|r| r.from.clone()).collect()).unwrap_or_default();
     for from in renamed.iter().filter(|from| matches!(tables.get(&table_key(from)), Some(None))) {
         if crate::ddl::reader_keys(lake, from).await?.iter().any(|k| k.starts_with("q/")) {
@@ -302,7 +302,7 @@ async fn follows(lake: &Lake, tables: &Records) -> Result<bool> {
 /// What this session's transaction has made of the lake's tables, for its drafted DDL to read: their records (`tables`), and the comments
 /// and indexes that go with those it renamed, dropped or took a column off, as its COMMIT moves them (`ddl::followers`). Left on a name
 /// that is gone, they would be swept with it (`objects::follow`).
-async fn under(lake: &Lake) -> Result<Records> {
+async fn under(lake: &Lake) -> Result<Laid> {
     let (mut all, moves, entries, before) = with_txn(|t| {
         let k = &t.kept;
         let gone = k.dropped.iter().map(|d| (d.name.clone(), None));
@@ -321,9 +321,9 @@ async fn under(lake: &Lake) -> Result<Records> {
 }
 
 /// The records of the tables and indexes a transaction made, changed, renamed and dropped, as its statements read them (`own_in`).
-fn tables(k: &Kept) -> Records {
+fn tables(k: &Kept) -> Laid {
     let gone = k.dropped.iter().map(|d| &d.name).chain(k.renamed.iter().map(|r| &r.from));
-    let mut all: Records = gone.map(|n| (table_key(n), None)).collect();
+    let mut all: Laid = gone.map(|n| (table_key(n), None)).collect();
     let there = k.renamed.iter().map(|r| (&r.to, &r.meta)).chain(k.made.iter().map(|m| (&m.name, &m.meta))).chain(k.altered.iter().map(|a| (&a.name, &a.meta)));
     all.extend(there.map(|(n, m)| (table_key(n), Some(json(&**m).into()))));
     all.extend(k.indexes.iter().map(|i| (crate::index::key(&i.name), Some(json(&i.index).into()))));
@@ -397,7 +397,7 @@ impl Carried {
     /// The commit's catalog writes, `puts` and `gone` as its tables' DDL makes them (with `entries`, which its rows' flush puts),
     /// with those of the statements before it under them, and of those after it, carried out now, over them.
     pub(super) async fn over(&self, lake: &Lake, entries: &[(String, Arc<crate::store::TableMeta>)], puts: &mut BTreeMap<String, Vec<u8>>, gone: &mut Vec<String>) -> Result<()> {
-        let mut tables: Records = gone.drain(..).map(|k| (k, None)).collect();
+        let mut tables: Laid = gone.drain(..).map(|k| (k, None)).collect();
         tables.extend(std::mem::take(puts).into_iter().map(|(k, v)| (k, Some(v.into()))));
         let mut under = tables.clone();
         under.extend(entries.iter().map(|(n, m)| (table_key(n), Some(json(&**m).into()))));
