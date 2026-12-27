@@ -839,6 +839,31 @@ async fn current(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta
     })
 }
 
+/// The rows of append table `name` whose `_row_id` is one of `ids`, as of commit `at`, with their system columns. A few are asked for
+/// of its files and its log in one plan, where a scan of the table by a statement is a plan inside the statement's; many are joined to it.
+pub(crate) async fn rows_by_id(lake: &Lake, name: &str, ids: Vec<i64>, at: u64, scope: &crate::rights::Scope) -> Result<Vec<RecordBatch>> {
+    use crate::text::ROW_ID;
+    if ids.len() > 256 {
+        let ctx = session_for(lake, &format!("SELECT {ROW_ID} FROM {}", crate::write::sql_name(name)), "", Some(at), scope).await?;
+        let of = Arc::new(Schema::new(vec![Field::new("__id", DataType::Int64, false)]));
+        let of = ctx.read_batch(RecordBatch::try_new(of, vec![Arc::new(datafusion::arrow::array::Int64Array::from(ids))])?)?;
+        return Ok(ctx.table(table_ref(name)).await?.join(of, JoinType::LeftSemi, &[ROW_ID], &["__id"], None)?.collect().await?);
+    }
+    let keys = [table_key(name), table_key(&crate::sys::deleted(name))]; // (both of one commit)
+    let got = lake.cat.get_many(&keys).await?.found;
+    let entry = |i: usize| got[i].as_ref().map(|raw| lake.cat.parsed(&keys[i], raw)).transpose();
+    let meta = crate::sys::with_sys(&entry(0)?.with_context(|| format!("no table {name}"))?);
+    let within = col(ROW_ID).in_list(ids.into_iter().map(lit).collect(), false);
+    let files = crate::manifest::pruned(lake, &meta, None, &[within.clone()], &meta.schema()?).await?;
+    let meta = { let mut entry = meta; entry.files = files; entry.sealed = None; entry };
+    let ctx = lake.session();
+    let rows = match entry(1)?.filter(|_| meta.changed) {
+        Some(deleted) => current(lake, &ctx, name, &meta, Some(at), Some(at), &deleted, scope).await?,
+        None => raw(lake, &ctx, name, &meta, Some(at), true, scope).await?,
+    };
+    Ok(rows.filter(within)?.collect().await?)
+}
+
 /// A changed table's old rows (`_row_id`, `_version`) from the changes after its last purge up to commit `at` (`{t}$deleted`'s
 /// files may be newer than the query's snapshot): those its last reads listed (`old_rows::Kept`), and what has come since.
 async fn dead(lake: &Lake, ctx: &SessionContext, name: &str, meta: &TableMeta, at: u64, deleted: &TableMeta, scope: &crate::rights::Scope) -> Result<Arc<crate::old_rows::OldRows>> {
