@@ -5082,7 +5082,7 @@ mod tests {
         run("INSERT INTO o VALUES (10, 9, 'x', 100)").await;
         right("m tiered").await;
         // (another shape, more rows than are looked up, a key of another type)
-        run("ALTER TABLE m ADD COLUMN more BIGINT DEFAULT 5").await;
+        run("ALTER TABLE m ADD COLUMN more BIGINT").await;
         run("INSERT INTO o VALUES (11, 1, 'x', 110)").await;
         right("a column added to m").await;
         run("INSERT INTO o SELECT 100 + n, n % 4, CASE n % 3 WHEN 0 THEN 'x' WHEN 1 THEN 'y' ELSE 'z' END, n % 100 FROM generate_series(1, 9000) AS g(n)").await;
