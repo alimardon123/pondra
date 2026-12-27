@@ -82,6 +82,7 @@ pub struct Table {
     flying: HashMap<String, HashSet<String>>, // table → the owners appending to it, past their row locks (`enter`)
     closed: HashMap<String, BTreeSet<u64>>, // table → the writers closing it (`close`), numbered as they came: no new appender enters
     at_gate: HashMap<String, Vec<AtGate>>,  // table → who waits to append to it while it is closed
+    outside: HashSet<String>,               // the owners a closed table keeps out (`enter`): none has read the rows it holds yet
     left: Arc<Notify>, // (told as an appender leaves, or a closer opens: who waits to close looks again)
     tokens: u64,
     swept: Instant,
@@ -115,6 +116,7 @@ impl Table {
             flying: HashMap::new(),
             closed: HashMap::new(),
             at_gate: HashMap::new(),
+            outside: HashSet::new(),
             left: Arc::default(),
             tokens: 0,
             swept: Instant::now(),
@@ -180,6 +182,22 @@ impl Table {
         Some(got)
     }
 
+    /// `owner`, a writer that has their table closed and holds none yet, takes all of `keys`, or none where another holds one of
+    /// them: that key. One held by who waits for the table to open stays that one's, which reads its row once this commit is in.
+    fn all_free(&mut self, owner: &str, keys: &[String], now: Instant) -> Option<String> {
+        let mut free = vec![];
+        for key in keys {
+            self.settle(key, now);
+            match self.locks.get(key).and_then(|l| l.holder.as_ref()) {
+                None => free.push(key),
+                Some(h) if self.outside.contains(h) => (),
+                Some(_) => return Some(key.clone()),
+            }
+        }
+        free.into_iter().for_each(|key| self.grant(owner, key, now));
+        None
+    }
+
     /// How many of `table`'s rows owners other than `owner` hold.
     fn others(&self, owner: &str, table: &str) -> usize {
         let of = |key: &str| key.strip_prefix(table).is_some_and(|rest| rest.starts_with(crate::txn::KEY_SEP));
@@ -189,6 +207,12 @@ impl Table {
     /// `owner` lets go of every lock it holds, and of its place in any queue (its commit or end). It is refused
     /// for a lease's time after that.
     pub fn release(&mut self, owner: &str, now: Instant) {
+        self.let_go(owner, now);
+        self.ended.insert(owner.to_string(), now + self.lease);
+    }
+
+    /// `release` for an owner that asks once and never again (`writing`): nothing of it is kept.
+    fn let_go(&mut self, owner: &str, now: Instant) {
         for key in self.held.remove(owner).unwrap_or_default() {
             if let Some(lock) = self.locks.get_mut(&key) {
                 if lock.holder.as_deref() == Some(owner) {
@@ -198,7 +222,7 @@ impl Table {
             self.settle(&key, now);
         }
         self.leases.remove(owner);
-        self.ended.insert(owner.to_string(), now + self.lease);
+        self.outside.remove(owner);
         self.unwait(owner, now); // (its transaction is over, so a wait it has fails)
         self.leave_all(owner);
     }
@@ -222,8 +246,10 @@ impl Table {
     pub fn enter(&mut self, owner: &str, table: &str, now: Instant) -> bool {
         let appending = self.flying.get(table).is_some_and(|owners| owners.contains(owner));
         if !appending && self.closed.contains_key(table) {
+            self.outside.insert(owner.to_string());
             return false;
         }
+        self.outside.remove(owner);
         self.renew(owner, now);
         self.flying.entry(table.to_string()).or_default().insert(owner.to_string());
         true
@@ -282,6 +308,7 @@ impl Table {
         for w in enter {
             if w.let_in.send(()).is_ok() {
                 self.renew(&w.owner, now);
+                self.outside.remove(&w.owner);
                 self.flying.entry(table.to_string()).or_default().insert(w.owner);
             }
         }
@@ -417,6 +444,7 @@ impl Table {
         let leases = &self.leases;
         self.flying.values_mut().for_each(|owners| owners.retain(|o| leases.contains_key(o))); // (a lapsed appender is answered)
         self.flying.retain(|_, owners| !owners.is_empty());
+        self.outside.retain(|o| leases.contains_key(o));
         let keys: Vec<String> = self.locks.keys().cloned().collect();
         for key in keys {
             self.settle(&key, now);
@@ -460,6 +488,26 @@ pub fn count(lake: &Lake) -> usize {
         t.sweep(Instant::now());
         t.locks.len()
     })
+}
+
+/// The row locks of a change its leader works out under the lake's lock (`change::run`), held as it is written: let go on the drop,
+/// its commit made or not.
+pub(crate) struct Writing(Arc<Mutex<Table>>, String);
+
+impl Drop for Writing {
+    fn drop(&mut self) { self.0.lock().unwrap().let_go(&self.1, Instant::now()); }
+}
+
+/// Holds `keys`, the rows such a change of table `name` writes, so who locks one of them meanwhile waits for its commit; or refuses it
+/// (55P03) where another holds one. To wait here would keep every writer of the lake waiting: the node the change came from runs it
+/// again as a transaction of its own, which waits (`write::by_leader`, ADR-173).
+pub(crate) fn writing(lake: &Lake, name: &str, keys: &[Vec<String>]) -> Result<Writing> {
+    let (table, owner) = (table(lake)?, format!("change-{}", uuid::Uuid::new_v4().simple()));
+    let held = table.lock().unwrap().all_free(&owner, &resources(name, keys), Instant::now());
+    match held {
+        Some(key) => Err(busy(&key)),
+        None => Ok(Writing(table, owner)),
+    }
 }
 
 /// `key` is held by another, and its asker waits for nothing (NOWAIT, `pg_try_advisory_lock`).
@@ -1347,6 +1395,32 @@ mod tests {
         assert_eq!(t.first_free("f", &keys, 9, later), Some(vec![0, 1, 2, 3]));
         t.release("f", later);
         assert_eq!(t.first_free("f", &keys, 9, later), None, "it let its locks go");
+    }
+
+    /// A change its leader writes takes all its rows' locks or none, and says which one another holds.
+    #[test]
+    fn a_change_takes_all_its_rows_or_none() {
+        let (mut t, now) = (lease_table(), Instant::now());
+        let keys: Vec<String> = ["t\u{1}1", "t\u{1}2", "t\u{1}3"].map(String::from).to_vec();
+        assert!(granted(t.ask("a", &keys[1], now)));
+        assert_eq!(t.all_free("w", &keys, now).as_deref(), Some(keys[1].as_str()));
+        assert!(granted(t.ask("b", &keys[0], now)), "it took none");
+        t.release("a", now);
+        t.release("b", now);
+        assert_eq!(t.all_free("w", &keys, now), None);
+        let waits = waiting(t.ask("c", &keys[2], now)).is_some();
+        assert!(waits && t.held["w"].len() == 3);
+        t.let_go("w", now);
+        assert!(granted(t.ask("c", &keys[2], now)), "let go, the next in line has it");
+        assert!(!t.ended.contains_key("w") && !t.leases.contains_key("w") && !t.held.contains_key("w"), "and nothing of it is kept");
+        // (who waits for the table to open has read nothing yet: its row is no one else's to wait for)
+        let n = t.close(&["t".to_string()]);
+        assert!(!t.enter("c", "t", now));
+        let _place = t.wait_at_gate("c", "t");
+        assert!(t.all_free("w", &keys, now).is_none() && t.holds(&keys[2], "c") && t.held["w"].len() == 2);
+        t.let_go("w", now);
+        t.open("t", n, now);
+        assert!(t.appending("t", now) && t.all_free("w", &keys, now).is_some(), "it appends now");
     }
 
     /// The leader's answers, over the wire: one from before 0.91 is the commit alone, and so is one to it.
