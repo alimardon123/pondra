@@ -1979,7 +1979,10 @@ pub async fn kept_ddl(app: &crate::app::App, stmt: &Stmt, files: bool, by: &crat
         Stmt::Create(c) if c.query.is_some() && !c.or_replace && !c.temporary && !c.external && c.location.is_none() && c.like.is_none() && c.clone.is_none() => {
             Box::pin(made_as(app, c, None, files, by)).await
         }
-        Stmt::Create(c) if c.query.is_none() && !c.or_replace && !c.temporary && !c.external && c.location.is_none() && c.like.is_none() && c.clone.is_none() => {
+        Stmt::Create(c) if c.query.is_none() && !c.or_replace && !c.temporary && !c.external && c.location.is_none() && c.clone.is_none() => {
+            // (a LIKE's table may be one this transaction made, which `made_as` below, a statement of its own, doesn't see)
+            let liked = crate::write::liked(c, lake, &by.scope).await?;
+            let c = liked.as_ref().unwrap_or(c);
             let (other, name) = crate::ddl::resolve(lake, &crate::text::object(&c.name)).await?;
             if other.is_some() {
                 return Ok(None); // (an attached lake's: its own leader's, at once)

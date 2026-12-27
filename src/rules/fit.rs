@@ -54,14 +54,30 @@ pub fn joined(given: &SchemaRef, batches: Vec<RecordBatch>, s: &SchemaRef) -> Re
 
 /// A column as type `t`, or an error saying which value wouldn't go (never a quiet NULL), each value and each part of a
 /// list, a struct or a map read as a query's cast reads it (`leaves::cast_as`, 12-08 audit H1).
-pub fn strict(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> { Ok(crate::leaves::cast_as(c, t, false)?) }
+pub fn strict(c: &ArrayRef, t: &DataType) -> Result<ArrayRef> {
+    taken(c, t, || "a column".into())?;
+    Ok(crate::leaves::cast_as(c, t, false)?)
+}
+
+/// Refuses values whose type no cast takes to the column's (`casts::apart`: a number for a DATE, a TIME or a timestamp, or one of
+/// those for a number), in Postgres's words. NULLs of any type go into every column.
+fn taken(c: &ArrayRef, t: &DataType, column: impl Fn() -> String) -> Result<()> {
+    if c.null_count() == c.len() || !crate::casts::apart(c.data_type(), t) {
+        return Ok(());
+    }
+    let (of, given) = (crate::type_names::name(t), crate::type_names::name(c.data_type()));
+    Err(crate::codes::coded("42804", format!("{} is of type {of} but expression is of type {given}: {}", column(), crate::casts::instead(c.data_type(), t))))
+}
 
 /// `strict`, into a column of `f`: text given for a column type whose storage isn't text (INET, its field marked) is read as
 /// that type, or refused in its words (`column_types::parsed`).
 pub fn strict_to(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field) -> Result<ArrayRef> {
     match crate::column_types::parsed(c, f) {
         Some(read) => read,
-        None => strict(c, f.data_type()),
+        None => {
+            taken(c, f.data_type(), || format!("column \"{}\"", f.name()))?;
+            strict(c, f.data_type())
+        }
     }
 }
 

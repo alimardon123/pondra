@@ -5472,7 +5472,7 @@ def schemas():
     q("CREATE VIEW from_first AS FROM warehouse.stock")
     from_first = [q("FROM warehouse.stock ORDER BY id"), q("SELECT count(*) AS n FROM (FROM warehouse.stock)", 1), q("FROM from_first ORDER BY id", 2)]
     before_change = q("SELECT max(_version) AS v FROM warehouse.stock")[0]["v"]
-    before_time = q("SELECT CAST(max(_updated_at) AS BIGINT) AS us FROM warehouse.stock")[0]["us"]
+    before_time = q("SELECT epoch_us(max(_updated_at)) AS us FROM warehouse.stock")[0]["us"]
     change = q("UPDATE warehouse.stock SET qty = qty + 1 WHERE id = 1", 2)  # (from a follower: that lake's leader carries it out, ADR-028)
     checks["FROM t is SELECT * FROM t (alone, a subquery, a view's); UPDATE on an attached lake, from any node, is its leader's"] = \
         from_first[0] == [{"id": 1, "qty": 100}, {"id": 2, "qty": 200}, {"id": 3, "qty": 300}] and from_first[1] == [{"n": 3}] and from_first[2] == from_first[0] \
