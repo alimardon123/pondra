@@ -88,6 +88,9 @@ impl TableProvider for Files {
 
     async fn scan(&self, state: &dyn Session, projection: Option<&Vec<usize>>, _: &[Expr], _: Option<usize>) -> Result<Arc<dyn ExecutionPlan>> {
         let (mut paths, mut sizes, mut written) = (vec![], vec![], vec![]);
+        if self.prefix.starts_with(APPLIES) && !crate::rights::Scope::of_session(state.config()).shows_code() {
+            return Err(refusal(unshown(&self.prefix))); // (each apply's files and a kept plan's: who may see code, as `get`)
+        }
         let (now, before) = (crate::store::file_place(&self.prefix), object_store::path::Path::from(self.prefix.as_str()));
         let old = if now == before { futures::stream::empty().boxed() } else { self.lake.store.list(Some(&before)) }; // (put before 12-22)
         let mut list = self.lake.store.list(Some(&now)).chain(old);
@@ -168,6 +171,11 @@ impl AsyncScalarUDFImpl for FileRead {
 /// checks below decide on it, so `files//.versions/x` is `files/.versions/x`.
 fn stored_name(path: &str) -> String { String::from(crate::store::file_place(path)) }
 
+/// The refusal of a kept file to a caller who may not see code (42501): the same words at the door and in `files('…')`.
+fn unshown(path: &str) -> anyhow::Error {
+    crate::codes::coded("42501", format!("{path}: each apply's files and a kept plan's are shown to who may see the database's code (APPLY, APPROVE, an admin)"))
+}
+
 /// Refuses a path a door may not write, restore or remove: a file's versions, each apply's files and deleted files'
 /// notes are kept by Pondra (`keep`, `apply::keep_files`, `note_deleted`). Case-blind, as a disk that ignores case
 /// keeps `.Versions` as `.versions`.
@@ -223,9 +231,13 @@ pub async fn put(lake: &Lake, path: &str, if_match: Option<&str>, body: bytes::B
 }
 
 /// `GET /files/<path>`: that object's bytes, its version (`etag`, for `If-Match`) and a content type by its
-/// name. `?versions`: the versions it keeps, newest first; `?version=<id>`: one's bytes. Both doors call it.
-pub async fn get(lake: &Lake, path: &str, q: &std::collections::HashMap<String, String>) -> anyhow::Result<Filed> {
+/// name. `?versions`: the versions it keeps, newest first; `?version=<id>`: one's bytes. Both doors call it, each with its
+/// caller's `scope`: a kept plan's files and each apply's are shown to who may see code (`Scope::shows_code`), as `files('…')` shows them.
+pub async fn get(lake: &Lake, path: &str, q: &std::collections::HashMap<String, String>, scope: &crate::rights::Scope) -> anyhow::Result<Filed> {
     let path = under_files(path)?;
+    if stored_name(&path).to_ascii_lowercase().starts_with(APPLIES) && !scope.shows_code() {
+        return Err(unshown(&path));
+    }
     if q.contains_key("versions") {
         let all = versions(lake, &path).await?;
         return Ok(Filed::json(serde_json::Value::Array(all.iter().map(|v| serde_json::json!({"id": v.id, "at": v.ms, "who": v.who, "bytes": v.bytes})).collect())));
@@ -577,6 +589,33 @@ mod tests {
         keep(lake, &at, &bytes, "tester").await.unwrap();
     }
 
+    /// A kept plan's files are the code of a database: `GET /files/…` and `files('…')` refuse them to a caller who may not see
+    /// code (42501), and show them to one who may.
+    #[tokio::test]
+    async fn a_kept_plans_files_are_shown_to_who_may_see_code_only() {
+        let dir = std::env::temp_dir().join(format!("pondra-plan-files-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        lake.put("files/.deploys/plan-abc.json", bytes::Bytes::from_static(b"{}")).await.unwrap();
+        let q = std::collections::HashMap::new();
+        let refused = get(&lake, "files/.deploys/plan-abc.json", &q, &crate::rights::Scope::nothing()).await.err().expect("refused");
+        assert_eq!(crate::codes::of(&refused), "42501");
+        assert!(get(&lake, "files/.deploys/plan-abc.json", &q, &crate::rights::Scope::everything()).await.is_ok());
+        let list = |scope: crate::rights::Scope| {
+            let lake = lake.clone();
+            async move {
+                let sql = "SELECT path FROM files('files/.deploys/')";
+                let ctx = crate::query::session_for(&lake, sql, "", None, &scope).await?;
+                let rows = crate::engine::sql(&ctx, sql).await?.collect().await?;
+                anyhow::Ok(rows.iter().map(|b| b.num_rows()).sum::<usize>())
+            }
+        };
+        assert!(format!("{:#}", list(crate::rights::Scope::nothing()).await.unwrap_err()).contains("may see the database's code"));
+        assert_eq!(list(crate::rights::Scope::everything()).await.unwrap(), 1);
+        lake.cat.close().await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// `file_read` of a file that isn't there is NULL; of one its store can't read, the statement's error: a `CREATE TABLE … AS`
     /// over a bucket that failed once kept the NULLs (12-22).
     #[cfg(unix)]
@@ -671,14 +710,14 @@ mod tests {
         let mut names: Vec<String> = lake.store.list(Some(&object_store::path::Path::from("files"))).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
         names.sort();
         assert_eq!(names, ["files/odd/a%20b.csv", "files/odd/é.csv"], "a name is kept as it was put, a letter and a `%` alike");
-        assert_eq!(get(&lake, "odd/é.csv", &Default::default()).await.unwrap().status, 200);
+        assert_eq!(get(&lake, "odd/é.csv", &Default::default(), &crate::rights::Scope::everything()).await.unwrap().status, 200);
 
         // (a file put before 12-22: escaped in the store, found by its name, and not put again under it)
         lake.store.put(&object_store::path::Path::from("files/old é.csv"), bytes::Bytes::from_static(b"3").into()).await.unwrap();
-        assert_eq!(get(&lake, "old é.csv", &Default::default()).await.unwrap().status, 200);
+        assert_eq!(get(&lake, "old é.csv", &Default::default(), &crate::rights::Scope::everything()).await.unwrap().status, 200);
         assert!(lake.put("files/old é.csv", bytes::Bytes::from_static(b"4")).await.is_err(), "a PUT of that name is refused: it is there");
         assert_eq!(remove(&lake, "old é.csv", "").await.unwrap().status, 200);
-        assert_eq!(get(&lake, "old é.csv", &Default::default()).await.unwrap().status, 404);
+        assert_eq!(get(&lake, "old é.csv", &Default::default(), &crate::rights::Scope::everything()).await.unwrap().status, 404);
 
         assert_eq!(stored_name("files//.versions/x"), "files/.versions/x");
         assert_eq!(stored_name("files/a#b"), "files/a%23b");
