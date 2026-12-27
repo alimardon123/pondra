@@ -42,7 +42,7 @@ fn bucket(name: &str) -> Result<Arc<Bucket>> {
         return Ok(b.clone());
     }
     use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey as K};
-    let made = AmazonS3Builder::from_env().with_bucket_name(name).with_allow_http(true);
+    let made = crate::own_keys::amazon().with_bucket_name(name).with_allow_http(true);
     let endpoint = made.get_config_value(&K::S3Endpoint).or_else(|| made.get_config_value(&K::Endpoint)).filter(|e| !e.is_empty());
     let b = Arc::new(Bucket {
         region: made.get_config_value(&K::Region).filter(|r| !r.is_empty()).unwrap_or_else(|| "us-east-1".into()),
