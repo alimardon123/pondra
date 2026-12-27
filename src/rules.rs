@@ -16,7 +16,6 @@ pub mod whole;
 
 use pondra_base::sorts::Sorts;
 #[cfg(feature = "lake")]
-use crate::store::TableMeta;
 use anyhow::{ensure, Context, Result};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use datafusion::arrow::datatypes::SchemaRef;
