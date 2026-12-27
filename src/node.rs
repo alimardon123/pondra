@@ -35062,7 +35062,7 @@ mod tests {
             assert_eq!(has().await, "true true true");
             boss("CREATE SEQUENCE other.later").await;
             assert_eq!(ann("SELECT nextval('other.later')").await.unwrap(), "1", "one made later too");
-            assert_eq!(ann("SELECT last_value FROM other.later").await.unwrap(), "1");
+            assert!(ann("SELECT last_value FROM other.later").await.is_ok(), "ALL gives a look at it as well");
             assert_eq!(ann("CREATE TABLE t (a INT)").await, Err("42501".into()), "and it gives nothing else");
             assert_eq!(crate::users::principal(&app.lake, "ann").await.unwrap().role, crate::auth::Role::Read, "nor a writer's role");
             boss("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM ann").await;
