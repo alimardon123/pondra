@@ -342,6 +342,13 @@ enum PartitionStatus {
     CanceledUnknown,
 }
 
+impl PartitionStatus {
+    /// Whether it said that it has no rows.
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Reported(data) if matches!(data.pushdown, PushdownStrategy::Empty))
+    }
+}
+
 #[derive(Clone)]
 enum FinalizeInput {
     Partitioned(Vec<PartitionStatus>),
@@ -425,8 +432,9 @@ impl SharedBuildAccumulator {
         }
     }
 
-    /// The bits that a part of the join with `rows` rows puts its keys in: made for the keys of as many parts of its size,
-    /// from the memory of the first that comes. None where there is no room for them, or only one part.
+    /// The bits that a part of the join with `rows` rows puts its keys in: made by the first that comes, from its memory once
+    /// its table has taken what it needs, for as many parts of its size as haven't said that they have no rows. None where
+    /// there is no room for them, or where no other part is left.
     pub(crate) fn bits(
         &self,
         rows: usize,
@@ -437,7 +445,9 @@ impl SharedBuildAccumulator {
         }
         let made = self.bits.get_or_init(|| {
             let parts = match &self.inner.lock().data {
-                AccumulatedBuildData::Partitioned { partitions, .. } => partitions.len(),
+                AccumulatedBuildData::Partitioned { partitions, .. } => {
+                    partitions.iter().filter(|part| !part.is_empty()).count()
+                }
                 AccumulatedBuildData::CollectLeft { .. } => 1,
             };
             let keys = rows * parts;
@@ -708,9 +718,7 @@ impl SharedBuildAccumulator {
 
                 for (partition_id, partition) in partitions.iter().enumerate() {
                     match partition {
-                        PartitionStatus::Reported(partition)
-                            if matches!(partition.pushdown, PushdownStrategy::Empty) =>
-                        {
+                        _ if partition.is_empty() => {
                             empty_partition_ids.push(partition_id);
                             partition_filters.push(lit(false));
                         }
@@ -770,6 +778,7 @@ impl SharedBuildAccumulator {
                         self.on_right.clone(),
                         HASH_JOIN_SEED,
                         Arc::clone(bits),
+                        self.null_equality,
                         "hash_lookup".to_string(),
                     )) as Arc<dyn PhysicalExpr>;
                     let bounds = self.bounds_of_all(&partitions)?;
