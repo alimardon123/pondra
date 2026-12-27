@@ -5604,43 +5604,40 @@ mod tests {
     /// what it has open.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_line_gone_of_what_a_sign_in_stands_on_is_its_own() {
-        async {
-            let (app, marks) = lake_app().await;
-            let node = crate::auth::Principal::node();
-            let run = |sql: &'static str| run_sql(&app, &node, sql);
-            assert_eq!(crate::users::standing(&app.lake, &node.scope).await.unwrap(), None, "the nodes' own");
-            let nobody = crate::rights::Scope::nothing();
-            let open = crate::users::standing(&app.lake, &nobody).await.unwrap().unwrap();
-            for sql in ["CREATE TABLE t (a BIGINT)", "CREATE TABLE u (a BIGINT)", "CREATE USER root SUPERUSER PASSWORD 'root-password-1'",
-                "CREATE USER ann PASSWORD 'ann-password-1'", "CREATE USER bob PASSWORD 'bob-password-1'", "CREATE ROLE reads", "CREATE ROLE writes",
-                "GRANT SELECT ON t TO ann", "GRANT SELECT ON t TO reads", "GRANT reads TO ann"] {
-                run(sql).await.unwrap();
-            }
-            assert!(!open.is_subset(&crate::users::standing(&app.lake, &nobody).await.unwrap().unwrap()), "nobody signed in, and now everyone does");
-            let ann = crate::users::principal(&app.lake, "ann").await.unwrap().scope;
-            for (sql, ends) in [
-                ("GRANT SELECT ON t TO bob", false),
-                ("GRANT SELECT ON u TO ann", false),
-                ("GRANT writes TO ann", false),
-                ("ALTER USER bob PASSWORD 'bob-password-2'", false),
-                ("REVOKE SELECT ON t FROM bob", false),
-                ("INSERT INTO t VALUES (1)", false),
-                ("REVOKE SELECT ON t FROM reads", true), // (a role it has)
-                ("REVOKE SELECT ON u FROM ann", true),
-                ("REVOKE reads FROM ann", true),
-                ("ALTER USER ann MAX_ROWS 10", true),
-                ("ALTER USER ann PASSWORD 'ann-password-2'", true),
-                ("DROP USER ann", true),
-            ] {
-                let was = crate::users::standing(&app.lake, &ann).await.unwrap().unwrap();
-                run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
-                let now = crate::users::standing(&app.lake, &ann).await.unwrap().unwrap();
-                assert_eq!(!was.is_subset(&now), ends, "{sql}");
-            }
-            marks.abort();
-            crate::memory_lake::forget_memory(&app.lake.url);
+        let (app, marks) = lake_app().await;
+        let node = crate::auth::Principal::node();
+        let run = |sql: &'static str| run_sql(&app, &node, sql);
+        assert_eq!(crate::users::standing(&app.lake, &node.scope).await.unwrap(), None, "the nodes' own");
+        let nobody = crate::rights::Scope::nothing();
+        let open = crate::users::standing(&app.lake, &nobody).await.unwrap().unwrap();
+        for sql in ["CREATE TABLE t (a BIGINT)", "CREATE TABLE u (a BIGINT)", "CREATE USER root SUPERUSER PASSWORD 'root-password-1'",
+            "CREATE USER ann PASSWORD 'ann-password-1'", "CREATE USER bob PASSWORD 'bob-password-1'", "CREATE ROLE reads", "CREATE ROLE writes",
+            "GRANT SELECT ON t TO ann", "GRANT SELECT ON t TO reads", "GRANT reads TO ann"] {
+            run(sql).await.unwrap();
         }
-        .await
+        assert!(!open.is_subset(&crate::users::standing(&app.lake, &nobody).await.unwrap().unwrap()), "nobody signed in, and now everyone does");
+        let ann = crate::users::principal(&app.lake, "ann").await.unwrap().scope;
+        for (sql, ends) in [
+            ("GRANT SELECT ON t TO bob", false),
+            ("GRANT SELECT ON u TO ann", false),
+            ("GRANT writes TO ann", false),
+            ("ALTER USER bob PASSWORD 'bob-password-2'", false),
+            ("REVOKE SELECT ON t FROM bob", false),
+            ("INSERT INTO t VALUES (1)", false),
+            ("REVOKE SELECT ON t FROM reads", true), // (a role it has)
+            ("REVOKE SELECT ON u FROM ann", true),
+            ("REVOKE reads FROM ann", true),
+            ("ALTER USER ann MAX_ROWS 10", true),
+            ("ALTER USER ann PASSWORD 'ann-password-2'", true),
+            ("DROP USER ann", true),
+        ] {
+            let was = crate::users::standing(&app.lake, &ann).await.unwrap().unwrap();
+            run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            let now = crate::users::standing(&app.lake, &ann).await.unwrap().unwrap();
+            assert_eq!(!was.is_subset(&now), ends, "{sql}");
+        }
+        marks.abort();
+        crate::memory_lake::forget_memory(&app.lake.url);
     }
 
     /// `changes(t, since => n)` once the log has let its commits go says what it said while the log held them, but for who made
