@@ -99,6 +99,16 @@ mod dialect {
         Parser::parse_sql(&Generic, sql).is_ok_and(|stmts| stmts.iter().any(ddl))
     }
 
+    /// Does a parser's error stand at a word of `sql` that comes right after a comma?
+    fn found_past_a_comma(error: &str, sql: &str) -> bool {
+        let place = regex::Regex::new(r"found: \S+ at Line: (\d+), Column: (\d+)$").expect("a regex").captures(error).map(|c| [1, 2].map(|i| c[i].parse::<usize>().expect("a place")));
+        place.is_some_and(|[line, column]| {
+            let lines: Vec<&str> = sql.split('\n').collect();
+            let before: String = lines[..line - 1].iter().flat_map(|l| l.chars().chain(['\n'])).chain(lines[line - 1].chars().take(column - 1)).collect();
+            before.trim_end().ends_with(',')
+        })
+    }
+
     /// The front's own parse (`Generic`: a literal read before its try as a type) reads every text of the repository's SQL
     /// (`passes::tests::corpus`) as GenericDialect does: the same statements, or the same error.
     #[test]
@@ -110,9 +120,11 @@ mod dialect {
         let star = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if e.contains("found: .")) && sql.contains(").*");
         // (`SELECT 1 ON CONFLICT`, and `SELECT 1 on` alone, where GenericDialect calls the item ON: `dialect::names_an_item`)
         let on = |read: &Result<Vec<Statement>, ParserError>, found: &str| matches!(read, Err(ParserError::ParserError(e)) if e.to_ascii_uppercase().contains(found));
+        // (`SELECT id, cluster FROM t`, where GenericDialect ends the list at the comma: `dialect::names_an_item` too)
+        let past = |want: &Result<Vec<Statement>, ParserError>, sql: &str| matches!(want, Err(ParserError::ParserError(e)) if found_past_a_comma(e, sql));
         for sql in corpus.iter().filter(|sql| !names_a_column(sql)) {
             let (want, ours) = (generic(sql), Parser::parse_sql(&Generic, sql));
-            if !using(&want, sql) && !star(&want, sql) && !(sql.to_ascii_uppercase().contains("SELECT") && (on(&want, "FOUND: CONFLICT") || on(&ours, "FOUND: ON "))) {
+            if !using(&want, sql) && !star(&want, sql) && !past(&want, sql) && !(sql.to_ascii_uppercase().contains("SELECT") && (on(&want, "FOUND: CONFLICT") || on(&ours, "FOUND: ON "))) {
                 assert_eq!(ours, want, "Generic reads otherwise: {sql}");
             }
         }
