@@ -28,11 +28,11 @@ use crate::type_coercion::functions::value_fields_with_higher_order_udf_and_lamb
 use crate::type_coercion::functions::{UDFCoercionExt, fields_with_udf};
 use crate::udf::ReturnFieldArgs;
 use crate::{LogicalPlan, Projection, Subquery, WindowFunctionDefinition, utils};
-use arrow::compute::can_cast_types;
 use arrow::datatypes::FieldRef;
 use arrow::datatypes::{DataType, Field};
 use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use datafusion_common::datatype::FieldExt;
+use datafusion_common::nested_struct::can_cast;
 use datafusion_common::{
     Column, DataFusionError, ExprSchema, Result, ScalarValue, Spans, TableReference,
     not_impl_err, plan_datafusion_err, plan_err,
@@ -535,16 +535,7 @@ impl ExprSchemable for Expr {
         // like all of the binary expressions below. Perhaps Expr should track the
         // type of the expression?
 
-        // Special handling for struct-to-struct casts with name-based field matching
-        let can_cast = match (&this_type, cast_to_type) {
-            (DataType::Struct(_), DataType::Struct(_)) => {
-                // Always allow struct-to-struct casts; field matching happens at runtime
-                true
-            }
-            _ => can_cast_types(&this_type, cast_to_type),
-        };
-
-        if can_cast {
+        if can_cast(&this_type, cast_to_type) {
             match self {
                 Expr::ScalarSubquery(subquery) => {
                     Ok(Expr::ScalarSubquery(cast_subquery(subquery, cast_to_type)?))
