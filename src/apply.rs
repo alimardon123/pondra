@@ -649,10 +649,7 @@ pub(crate) async fn grants(lake: &Lake) -> Result<Vec<String>> {
                 On::Lake => "ALL TABLES".into(),
                 On::Secret(s) => format!("SECRET {}", ident(s)),
                 On::Database(d) => format!("DATABASE {}", ident(d)), // (CLONE on a database attached here: the project's attachments are exported too)
-                On::Object { kind, name } if kind == crate::pg_roles::SEQUENCE => match name.strip_suffix(".*") {
-                    Some(s) => format!("ALL SEQUENCES IN SCHEMA {}", ident(s)),
-                    None => format!("SEQUENCE {}", quoted(name)),
-                },
+                On::Object { kind, name } if kind == crate::pg_roles::SEQUENCE => crate::pg_roles::sequence_said(name),
                 On::Object { kind, name } => format!("{} {}", kind.to_uppercase(), ident(name)), // (an extension's kind: `GRANT READ ON CONNECTION shop`)
             };
             let rows = g.rows.as_ref().map_or(String::new(), |r| format!(" WHERE {r}")); // (its filter on rows, as kept)

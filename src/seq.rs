@@ -214,9 +214,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                 }
                 let (_, to) = crate::ddl::rename_names(lake, &name, &to).await?; // (a bare name stays in the sequence's schema, as a table's does)
                 ensure!(!relation(lake, &to).await? && lake.cat.get::<Sequence>(&key(&to)).await?.is_none(), "relation \"{to}\" already exists");
-                let ack = submit(lake, Op::Rename { name: name.clone(), to: to.clone() }).await?;
-                followed(lake, &[(name.clone(), to.clone())], &[ack]).await;
-                regranted(lake, &name, Some(&to)).await?;
+                renamed(lake, &name, &to, vec![]).await?;
                 return Ok(j!({"sequence": name, "renamed": to}));
             }
             let all = [s.declared.clone(), declared.clone()].concat();
@@ -244,8 +242,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             }
             // (each looked at before the first goes, as Postgres drops all of a list or none)
             for name in &dropped {
-                submit(lake, Op::Drop { name: name.clone() }).await?;
-                regranted(lake, name, None).await?;
+                gone(lake, name).await?;
             }
             let mut out = j!({"sequence": dropped.join(", "), "dropped": !dropped.is_empty()});
             if !missing.is_empty() {
@@ -426,7 +423,25 @@ pub(crate) async fn make_way(lake: &Lake, name: &str) -> Result<()> {
     let to = free(lake, name, 1).await?;
     let mut puts = vec![];
     renumbered(lake, name, &to, &mut puts, &[]).await?;
-    commit(lake, puts, &[], &[(name.to_string(), to)]).await
+    renamed(lake, name, &to, puts).await
+}
+
+/// The sequence `name` is called `to`, which none is, from the commit of `puts` on, and the grants on it say so (ADR-202).
+async fn renamed(lake: &Lake, name: &str, to: &str, mut puts: Vec<(String, Vec<u8>)>) -> Result<()> {
+    puts.extend(crate::users::sequence_followed(lake, name, Some(to)).await?);
+    commit(lake, puts, &[], &[(name.to_string(), to.to_string())]).await?;
+    crate::users::forget(lake);
+    Ok(())
+}
+
+/// The sequence `name` goes, after the grants on it: one that is made later under its name is no one's (ADR-202), whatever fails between.
+async fn gone(lake: &Lake, name: &str) -> Result<()> {
+    let puts = crate::users::sequence_followed(lake, name, None).await?;
+    if !puts.is_empty() {
+        lake.cat.commit(puts, &[]).await?;
+        crate::users::forget(lake);
+    }
+    submit(lake, Op::Drop { name: name.to_string() }).await.map(drop)
 }
 
 /// The dropped tables kept for UNDROP that count in the sequence `a` count in `b`, and those in `b` in `a`, once `puts` is
@@ -572,8 +587,7 @@ pub async fn drop_owned(lake: &Lake, meta: &TableMeta, swaps: &[(String, String)
     }
     for name in owned {
         if !used.contains(&name) && lake.cat.get::<Sequence>(&key(&name)).await?.is_some_and(|s| s.owned.is_some()) {
-            submit(lake, Op::Drop { name: name.clone() }).await?;
-            regranted(lake, &name, None).await?;
+            gone(lake, &name).await?;
         }
     }
     Ok(())
@@ -874,16 +888,6 @@ pub async fn next(lake: &Lake, name: &str, n: usize, scope: &crate::rights::Scop
 pub(crate) async fn made(lake: &Lake, name: &str) -> Result<()> {
     let s = Sequence { object_id: Default::default(), declared: vec![], last: 0, called: false, version: 0, owned: None };
     lake.cat.commit(vec![(key(name), crate::store::json(&s))], &[]).await.map(drop)
-}
-
-/// The grants on the sequence `name` go with it, or to the name `to` it has now.
-async fn regranted(lake: &Lake, name: &str, to: Option<&str>) -> Result<()> {
-    let puts = crate::users::sequence_followed(lake, name, to).await?;
-    if !puts.is_empty() {
-        lake.cat.commit(puts, &[]).await?;
-        crate::users::forget(lake);
-    }
-    Ok(())
 }
 
 /// The sequence `name` as the catalog calls it, of this database. Refused where there is none (42P01).
@@ -1463,7 +1467,8 @@ async fn may_move(lake: &Lake, at: &Meant, set: bool, scope: &crate::rights::Sco
         return Ok(());
     }
     let (grant, own) = if set { ("UPDATE", "UPDATE") } else { ("INSERT or UPDATE", "USAGE") };
-    Err(refused(&format!("for whoever may {grant} a table that takes values from it, or was granted {own} on it")))
+    let own = if at.other.is_some() { String::new() } else { format!(", or was granted {own} on it") }; // (another database's own grants aren't asked)
+    Err(refused(&format!("for whoever may {grant} a table that takes values from it{own}")))
 }
 
 /// Do `scope`'s rights let it move a sequence whose values go into `tables` (the one it belongs to and its `takers`), by `setval`

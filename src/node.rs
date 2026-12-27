@@ -35064,6 +35064,21 @@ mod tests {
             assert_eq!(ann(next).await.unwrap(), "150", "by its own name still");
             boss("REVOKE ALL ON SEQUENCE orders_seq FROM ann").await;
             assert_eq!(ann(next).await, Err("42501".into()));
+            // It follows the sequence: to its new name, and out with it, so one made later under the name is no one's.
+            for sql in ["GRANT USAGE ON SEQUENCE orders_seq TO ann", "ALTER SEQUENCE orders_seq RENAME TO orders_ids", "CREATE SEQUENCE orders_seq"] {
+                boss(sql).await;
+            }
+            assert_eq!(ann("SELECT nextval('orders_ids')").await.unwrap(), "200");
+            assert_eq!(ann(next).await, Err("42501".into()));
+            boss("DROP SEQUENCE orders_ids").await;
+            boss("CREATE SEQUENCE orders_ids").await;
+            assert_eq!(ann("SELECT nextval('orders_ids')").await, Err("42501".into()));
+            // (a dropped table's, kept for UNDROP, makes way for one of its name with its grants)
+            for sql in ["CREATE TABLE t (id BIGINT GENERATED ALWAYS AS IDENTITY, a INT)", "GRANT USAGE ON SEQUENCE t_id_seq TO ann", "DROP TABLE t", "CREATE SEQUENCE t_id_seq"] {
+                boss(sql).await;
+            }
+            assert_eq!(ann("SELECT nextval('t_id_seq')").await, Err("42501".into()));
+            assert_eq!(boss("SELECT on_name FROM pondra.grants WHERE grantee = 'ann' AND on_kind = 'sequence' ORDER BY 1").await, "other.* other.* other.* t_id_seq1");
             marks.abort();
         }
         .await

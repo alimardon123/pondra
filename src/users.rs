@@ -693,14 +693,12 @@ fn grant(w: &mut Words, grant: bool, rows: Option<&str>) -> Result<Vec<Change>> 
         if rows.is_some() {
             return Err(a_tables());
         }
-        // (what a right on a table still gives isn't taken back alone: looked at first)
-        let stands = (!grant).then(|| Change::Stands(crate::pg_roles::of_tables_too(&who, &sequences)));
         let on = |name: String| On::Object { kind: crate::pg_roles::SEQUENCE.into(), name };
         let change = |name: String| match grant {
             true => Change::Grant { privileges: privileges.clone(), on: on(name), columns: vec![], to: who.clone(), database: None, rows: None },
             false => Change::Revoke { privileges: privileges.clone(), on: on(name), columns: vec![], from: who.clone(), database: None, rows: None },
         };
-        return Ok(stands.into_iter().chain(sequences.into_iter().map(change)).collect());
+        return Ok(sequences.into_iter().map(change).collect());
     }
     if let Some(standing) = crate::pg_roles::standing(w, &list, grant)? {
         if rows.is_some() {
@@ -940,6 +938,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
             let on = on_database(lake, on, database.as_deref(), &privileges)?;
             let on = resolved(lake, on).await?;
             let (mut puts, mut left) = (vec![], vec![]);
+            let gives = crate::pg_roles::gives(lake, &on).await?;
             for n in &from {
                 let mut u = grantee(lake, n).await?;
                 if let Some(rows) = &rows {
@@ -954,7 +953,7 @@ pub async fn apply(lake: &Lake, c: Change) -> Result<Value> {
                         true => x.without_columns(&columns),
                     });
                 }
-                left.extend(crate::pg_roles::left(&u, n, &privileges, &on));
+                left.extend(crate::pg_roles::left(&u, n, &privileges, &on, &gives));
                 puts.push(put(n, &u));
             }
             lake.cat.commit(puts, &[]).await?;
