@@ -73,6 +73,41 @@ fn types(mut text: &str) -> Option<(Vec<String>, &str)> {
     None
 }
 
+/// What a function takes, `ntile(UInt64/Int64)`, with its types named in SQL. One of several in a place is what all of them are.
+fn in_sql(one: &str) -> String {
+    static TYPES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[A-Z][A-Za-z0-9]*(?:/[A-Z][A-Za-z0-9]*)*\b").expect("a regex"));
+    let name = |t: &str| match t {
+        "String" => "text".to_string(),
+        "Decimal" => "numeric".to_string(),
+        "Duration" => "interval".to_string(),
+        "Numeric" => "number".to_string(),
+        t => typed(t).map_or_else(|| t.to_lowercase(), |(t, _)| t),
+    };
+    let one_of = |c: &regex::Captures| {
+        let each: Vec<&str> = c[0].split('/').collect();
+        let first = name(each[0]);
+        match each.iter().all(|t| name(t) == first) {
+            true => first,
+            false if each.iter().all(|t| t.contains("Int")) => "integer".into(),
+            false if each.iter().all(|t| t.contains("Int") || t.contains("Float") || t.contains("Decimal")) => "number".into(),
+            false => "any".into(),
+        }
+    };
+    TYPES.replace_all(one, one_of).into_owned()
+}
+
+/// `said`, the words of a refusal of ours, with the type that it ends by, `bar takes a number, not Utf8`, named in SQL.
+pub fn given(said: String) -> String { last_type(&said).unwrap_or(said) }
+
+/// What was given, said last: `round_even takes a number, not Boolean`, `requires array on right side, not Int64`.
+fn last_type(said: &str) -> Option<String> {
+    let at = [", got ", ", not ", ", not of "].iter().filter_map(|w| said.rfind(w).map(|at| at + w.len())).max()?;
+    match typed(&said[at..]) {
+        Some((t, "" | ".")) => Some(format!("{}{t}", &said[..at])),
+        _ => None,
+    }
+}
+
 /// Two types that differ, of `all`: the first of them and the next one that is another. The first twice where all are one.
 fn unlike(all: &[String]) -> Option<(&String, &String)> {
     let first = all.first()?;
@@ -190,8 +225,8 @@ fn function(said: &str) -> Option<String> {
     let f = f.trim_start_matches("pondra_"); // (what a function that is written another way is called within)
     let mut takes: Vec<String> = vec![];
     for one in rest.split_once("Candidate functions:").map_or("", |(_, l)| l).lines().map(str::trim) {
-        let one = one.trim_start_matches("pondra_").replace("NullAry()", "").replace("Numeric(1)", "Numeric").replace("Numeric(2)", "Numeric, Numeric");
-        if one.starts_with(f) && !one.ends_with("(UserDefined)") && !takes.contains(&one) {
+        let one = in_sql(&one.trim_start_matches("pondra_").replace("NullAry()", "").replace("Numeric(1)", "Numeric").replace("Numeric(2)", "Numeric, Numeric"));
+        if one.starts_with(f) && !one.ends_with("(userdefined)") && !takes.contains(&one) {
             takes.push(one);
         }
     }
@@ -273,8 +308,8 @@ fn other(said: &str) -> Option<String> {
     if said.contains("Physical plan does not support logical expression Wildcard ") {
         return Some("only count takes a *: name the column".into());
     }
-    if said.contains("Expected a signed integer literal for the second argument of nth_value") {
-        return Some("function nth_value takes a value and which row's: nth_value(price, 2) OVER (ORDER BY day)".into());
+    if let Some((before, after)) = said.split_once(" Column names are case sensitive. You can use double quotes to refer to the ") {
+        return Some(format!("{before} A name in double quotes keeps its capitals.{}", after.split_once(" configuration.")?.1));
     }
     if said.contains("NTILE requires a positive integer") {
         return Some("argument of ntile must be greater than zero".into());
@@ -320,11 +355,8 @@ fn other(said: &str) -> Option<String> {
         let not = typed(got.trim_end_matches('.')).map_or(String::new(), |(t, _)| format!(", not {t}")); // (a type written as Rust's Debug writes it says nothing)
         return Some(format!("{before}function {f} takes {wanted} as argument {at}{not}"));
     }
-    // (what was given, said last: `round_even takes a number, not Boolean`, `requires array on right side, not Int64`)
-    if let Some(at) = [", got ", ", not ", ", not of "].iter().filter_map(|w| said.rfind(w).map(|at| at + w.len())).max() {
-        if let Some((t, "" | ".")) = typed(&said[at..]) {
-            return Some(format!("{}{t}", &said[..at]));
-        }
+    if let Some(told) = last_type(said) {
+        return Some(told);
     }
     // (an error a function's own words call internal is about what it was given)
     said.strip_prefix("Internal error: ").filter(|s| s.contains(" function requires ") && s.contains(" arguments, got ")).map(|s| s.trim_end_matches('.').to_string())
@@ -388,9 +420,13 @@ mod tests {
             (trail("coalesce", "Int64, Int64, Utf8View", "UserDefined"), "COALESCE types bigint and text cannot be matched", "42804"),
             (trail("nullif", "Int64, List(Int64)", "UserDefined"), "operator does not exist: bigint = bigint[]", "42883"),
             (trail("coalesce", "", "UserDefined"), "function coalesce() does not exist: no function of that name takes these types, so an argument may need a cast", "42883"),
-            (trail("pondra_date_sub", "Int64", "Any"), "function date_sub(bigint) does not exist: no function of that name takes these types, so an argument may need a cast. It takes date_sub(Any)", "42883"),
+            (trail("pondra_date_sub", "Int64", "Any"), "function date_sub(bigint) does not exist: no function of that name takes these types, so an argument may need a cast. It takes date_sub(any)", "42883"),
             (trail("sum", "Utf8View", "Decimal)\n\tsum(Int64)\n\tsum(Int64"),
-                "function sum(text) does not exist: no function of that name takes these types, so an argument may need a cast. It takes sum(Decimal), sum(Int64)", "42883"),
+                "function sum(text) does not exist: no function of that name takes these types, so an argument may need a cast. It takes sum(numeric), sum(bigint)", "42883"),
+            (trail("ntile", "", "UInt64/Int8"), "function ntile() does not exist: no function of that name takes these types, so an argument may need a cast. It takes ntile(integer)", "42883"),
+            (trail("left", "Utf8", "Utf8View, Int64)\n\tleft(String, Int64"), "function left(text) does not exist: no function of that name takes these types, so an argument may need a cast. It takes left(text, bigint)", "42883"),
+            ("No field named \"ID\". Did you mean 'id'? Column names are case sensitive. You can use double quotes to refer to the id column or disable the datafusion.sql_parser.enable_ident_normalization configuration. Valid fields are id, name.".to_string(),
+                "No field named \"ID\". Did you mean 'id'? A name in double quotes keeps its capitals. Valid fields are id, name.", "42703"),
             ("Function 'array_append' user-defined coercion failed with: External error: types bigint and text cannot be matched. No function matches the given name and argument types 'array_append(List(Int64), Utf8)'. You might need to add explicit type casts.\n\tCandidate functions:\n\tarray_append(UserDefined)".into(),
                 "types bigint and text cannot be matched", "42804"),
         ] {
@@ -468,7 +504,7 @@ mod tests {
         for (said, code) in [("date_add function requires 2 arguments, got 3", "42883"), ("to_date function unsupported data type at index 1: Int64", "42883"), ("round_even takes a number, not Boolean", "42883"), ("t has UNIQUE (id): it takes rows through SQL's INSERT", "XX000"), ("InTaskExec takes one child", "XX000"), ("json_tuple requires at least 2 arguments (json_string, field1), got 1", "42883"),
             ("mask's upperChar is one character, not 'ab'", "22023"), ("Failed to decode value using base64pad: Invalid symbol 123, offset 0.", "22023"), ("spark_instant: '-5' isn't a time zone (a region's name, or an offset)", "22023"),
             ("step can't be 0 for function range(start [, stop, step])", "22023"), ("the second parameter of array_sort expects DESC or ASC", "22023"), ("hex got an unexpected argument type: Null", "42883"),
-            ("NTILE requires a positive integer", "22014"), ("Expected a signed integer literal for the second argument of nth_value", "42883"),
+            ("NTILE requires a positive integer", "22014"),
             ("Spill file schema mismatch: expected 2, got 3", "XX000"), ("UnionExec requires at least one input", "XX000"), ("Unsupported TopK aggregate value type: Binary", "XX000")] {
             assert_eq!(crate::codes::of(&datafusion::error::DataFusionError::Execution(said.to_string()).into()), code, "{said}");
         }

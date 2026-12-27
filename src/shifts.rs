@@ -25,6 +25,13 @@ pub(crate) fn planner() -> Arc<dyn ExprPlanner> {
     struct Shifts;
     impl ExprPlanner for Shifts {
         fn plan_window(&self, raw: RawWindowExpr) -> Result<PlannerResult<RawWindowExpr>> {
+            // (DataFusion plans these without their arguments, and stops as they run)
+            let refused = |said: &str| Err(crate::codes::for_datafusion(crate::codes::coded("42883", said)));
+            match (raw.func_def.name(), raw.args.len()) {
+                ("nth_value", 0 | 1) => return refused("function nth_value takes a value and which row's: nth_value(price, 2) OVER (ORDER BY day)"),
+                (f @ ("first_value" | "last_value"), 0) => return refused(&format!("function {f} takes a value: {f}(price) OVER (ORDER BY day)")),
+                _ => {}
+            }
             if !is_shift(raw.func_def.name()) || !(2..=3).contains(&raw.args.len()) {
                 return Ok(PlannerResult::Original(raw));
             }

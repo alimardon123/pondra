@@ -162,7 +162,7 @@ pub fn words(e: &anyhow::Error) -> String {
     }
     let out = SPILL_SAYS.iter().chain(POSTGRES_SAYS).fold(out, |out, (from, to)| out.replace(from, to));
     let coded = links(e).into_iter().any(|c| c.is::<Coded>() || c.is::<Violation>()); // (said in our words already, or by the user: a RAISE)
-    let out = if coded { dimensions(out) } else { crate::unlike::told(dimensions(out)) }; // (types that don't go together)
+    let out = if coded { crate::unlike::given(dimensions(out)) } else { crate::unlike::told(dimensions(out)) }; // (types that don't go together)
     let out = crate::store_says::told(&out); // (a bucket's or a web server's request that failed)
     crate::ext_spec::readable(&out) // (DataFusion's words for spilling, in the setting Pondra asks for, and in Postgres's words; files as SQL named them)
 }

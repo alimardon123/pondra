@@ -55,7 +55,7 @@ query error 42804 UNION types bigint and struct\(a bigint\) cannot be matched
 SELECT 1 UNION ALL SELECT {'a': 1}
 
 # (a function that takes no such type is named once, with what it takes)
-query error 42883 function sum\(text\) does not exist.* It takes sum\(Decimal\)
+query error 42883 function sum\(text\) does not exist.* It takes sum\(numeric\)
 SELECT sum('x'::TEXT)
 
 query error 42883 function abs\(text\) does not exist
@@ -131,6 +131,9 @@ SELECT row_number() FROM (VALUES (1)) t(x)
 
 query error 42883 function nth_value takes a value and which row's
 SELECT nth_value(x) OVER () FROM (VALUES (1)) t(x)
+
+query error 42883 function first_value takes a value
+SELECT first_value() OVER (ORDER BY x) FROM (VALUES (1)) t(x)
 
 query error 22014 argument of ntile must be greater than zero
 SELECT ntile(0) OVER () FROM (VALUES (1)) t(x)
