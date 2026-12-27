@@ -8,7 +8,7 @@ use datafusion::sql::sqlparser::ast::{self, Expr, Value};
 use std::fmt::Write;
 
 /// The longest list whose items are planned each: in a shorter one they are few, and what reads a statement's tree sees them.
-const FEW: usize = 0;
+const FEW: usize = 16;
 
 /// The list of `items`, where it is a long one of plain values, all of one kind (numbers, booleans, dates, NULLs …). None for any
 /// other, and for one of strings, whose items a value beside the list may read as its type (`quoted::Beside`): `alone`.
@@ -59,7 +59,7 @@ fn written<'a>(items: impl ExactSizeIterator<Item = &'a Expr>) -> Option<(String
         }
     }
     text.push('}');
-    Some((text, of?.named()))
+    Some((text, of?.named()?))
 }
 
 /// The type of one item. A decimal's is its digits before the point and after it: a list's has the most of each.
@@ -70,17 +70,17 @@ enum Kind {
 }
 
 impl Kind {
-    fn named(self) -> ast::DataType {
+    fn named(self) -> Option<ast::DataType> {
         match self {
-            Kind::Named(t) => t,
-            Kind::Decimal(whole, part) => ast::DataType::Decimal(ast::ExactNumberInfo::PrecisionAndScale(whole + part, part as i64)),
+            Kind::Named(t) => Some(t),
+            Kind::Decimal(whole, part) => (whole + part <= 38).then(|| ast::DataType::Decimal(ast::ExactNumberInfo::PrecisionAndScale(whole + part, part as i64))),
         }
     }
 }
 
 fn one(a: Kind, b: Kind) -> Option<Kind> {
     match (a, b) {
-        (Kind::Decimal(a, b), Kind::Decimal(c, d)) => Some(Kind::Decimal(a.max(c), b.max(d))).filter(|_| a.max(c) + b.max(d) <= 38),
+        (Kind::Decimal(a, b), Kind::Decimal(c, d)) => Some(Kind::Decimal(a.max(c), b.max(d))),
         (a, b) => (a == b).then_some(a),
     }
 }
@@ -130,4 +130,46 @@ fn item(e: &Expr, negative: bool, text: &mut String) -> Option<Option<Kind>> {
         },
         _ => return None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `items`, written over until the list is a long one: as `alone` writes it, and whether `one_text` does.
+    fn long(items: &str) -> (String, bool) {
+        let list = vec![items; FEW + 1].join(", ");
+        let mut e = crate::expander::parse_expr(&format!("[{list}]")).expect(items);
+        let any = matches!(&e, Expr::Array(a) if one_text(&a.elem).is_some());
+        alone(&mut e);
+        (crate::text::print(&e), any)
+    }
+
+    #[test]
+    fn a_long_list_of_plain_values_is_the_text_its_type_reads() {
+        for (items, one, of) in [
+            ("1", "1", "BIGINT"),
+            ("NULL, -2, (3), (-4)", "NULL,-2,3,-4", "BIGINT"),
+            ("1.5, -10.25, 0.125", "1.5,-10.25,0.125", "DECIMAL(5,3)"),
+            ("2.5, CAST(100 AS DECIMAL(3, 0))", "2.5,100", "DECIMAL(4,1)"),
+            ("true, NULL, false", "t,NULL,f", "BOOLEAN"),
+            ("DATE '2024-01-02'", "2024-01-02", "DATE"),
+            ("TIMESTAMP '2024-01-02 03:04:05'", "\"2024-01-02 03:04:05\"", "TIMESTAMP"),
+        ] {
+            assert_eq!(long(items), (format!("CAST('{{{}}}' AS {of}[])", vec![one; FEW + 1].join(",")), true), "{items}");
+        }
+        // (strings, only where nothing beside the list reads them as another type)
+        assert_eq!(long("'a', 'it''s', 'x,y', '', 'NULL'"), (format!("CAST('{{{}}}' AS TEXT[])", vec![r#"a,it''s,"x,y","","NULL""#; FEW + 1].join(",")), false));
+    }
+
+    #[test]
+    fn any_other_list_is_left_as_it_is() {
+        for items in ["1, 2.5", "1, 'a'", "a", "1 + 1", "NULL", "9223372036854775808", "DATE '2024-01-02', 'x'", "[1]", "1e3", "CAST(1 AS INT)", "99999999999999999999999999999999999999.5, 0.25"] {
+            let (text, any) = long(items);
+            assert!(!text.starts_with("CAST('{") && !any, "{items}: {text}");
+        }
+        let mut few = crate::expander::parse_expr(&format!("[{}]", vec!["1"; FEW].join(", "))).unwrap();
+        alone(&mut few);
+        assert!(matches!(few, Expr::Array(_)), "{few}");
+    }
 }

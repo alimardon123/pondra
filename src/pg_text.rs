@@ -382,7 +382,7 @@ pub(crate) fn array_literals(stmt: &mut ast::Statement) -> anyhow::Result<bool> 
 }
 
 /// The longest array literal whose items are planned each as a value of its own, in bytes.
-pub(crate) const LONG: usize = 0;
+const LONG: usize = 256;
 
 /// The rewrite `array_literals` makes, in one walk over the statement.
 struct ArrayLiterals {
