@@ -101,6 +101,10 @@ pub(crate) struct Published {
     /// (`current`). (None: published before it was kept.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     frame: Option<Value>,
+    /// Its manifests say which columns of a file hold a NULL (`null_counts`): those written before did not, and are written
+    /// again by the next round (`uncounted`).
+    #[serde(default)]
+    counted: bool,
 }
 
 /// A manifest no longer named (`Published::dropped`): its record, so a kept snapshot's manifest list is written again from
@@ -138,6 +142,15 @@ impl Published {
     fn inline_changed(&self, inline: &[DataFile]) -> bool {
         let (inlined, deleted) = inline_of(inline);
         self.inline.is_none() != inline.is_empty() || self.inlined != inlined || self.deleted != deleted
+    }
+
+    /// Its manifests, written before they counted NULLs (`counted`), as those of other files than the table's: the version
+    /// that is published now writes each anew, its entries as they were added.
+    fn uncounted(&mut self) {
+        let other = |p: String| if p.is_empty() { p } else { p + "\0" };
+        self.manifests = std::mem::take(&mut self.manifests).into_iter().map(|(p, a)| (other(p), a)).collect();
+        self.deleting = std::mem::take(&mut self.deleting).into_iter().map(|(p, a)| (other(p), a)).collect();
+        self.more = std::mem::take(&mut self.more).into_iter().map(|(p, a)| (other(p), a)).collect();
     }
 
     /// Was it published somewhere else than `here` (`location`)?
@@ -438,10 +451,14 @@ async fn publish_as(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&N
     let here = lake.full(&format!("data/{}", meta.folder(table)));
     let moved = st.moved(&here);
     let stale = if moved { forget(&mut st) } else { vec![] };
+    let again = st.version > 0 && !st.counted;
+    if again {
+        st.uncounted();
+    }
     let (inlined, deleted) = inline_of(&parts.inline);
     let fresh: Vec<&crate::manifest::Manifest> = parts.manifests.iter().filter(|m| !st.manifests.contains_key(&m.path)).collect();
     let went: Vec<String> = st.manifests.keys().filter(|p| !parts.manifests.iter().any(|m| m.path == **p)).cloned().collect();
-    let inline_changed = st.inline_changed(&parts.inline);
+    let inline_changed = again || st.inline_changed(&parts.inline);
     let layout = Layout::of(meta);
     let shape = shape_of(&fields, &layout, meta);
     if st.version > 0 && fresh.is_empty() && went.is_empty() && !inline_changed && named.is_none() && st.shape == shape && !moved {
@@ -582,6 +599,7 @@ async fn publish_as(lake: &Lake, table: &str, meta: &TableMeta, named: Option<&N
     st.rows = rows_now;
     (st.version, st.inlined, st.deleted, st.shape) = (v, inlined, deleted, shape);
     st.location = here;
+    st.counted = true;
     let framed = frame(lake, meta.folder(table), &st.uuid, &schema, &layout, meta);
     if !asked {
         // Written once, never overwritten; if it's there, an attempt that crashed wrote it, and this one's objects are
@@ -1072,7 +1090,7 @@ fn entry(added: bool, content: i32, seq: u64, id: i64, path: &str, partition: &[
     // value counts, NaN counts (null), lower and upper bounds, then key metadata, split offsets,
     // equality ids and sort order (null).
     b.extend([0, 0]);
-    b.extend(null_counts(ranges));
+    b.extend(null_counts(ranges, rows));
     b.push(0);
     b.extend(bounds(ranges, false));
     b.extend(bounds(ranges, true));
@@ -1098,13 +1116,15 @@ fn map_field(items: Vec<(i64, Vec<u8>)>) -> Vec<u8> {
     b
 }
 
-/// Null value counts: 0 for each column the file holds no NULL in. Any other column is left out,
-/// as unknown: a column added after the file was written is all NULL there, and has no count.
-fn null_counts(ranges: &[Range]) -> Vec<u8> {
-    map_field(ranges.iter().filter(|r| r.no_nulls).map(|r| {
-        let mut zero = vec![];
-        long(&mut zero, 0);
-        ((r.i + 1) as i64, zero)
+/// Null value counts: 0 for a column the file holds no NULL in, else 1, "some". An engine takes a column with bounds and no
+/// count for one without a NULL (Iceberg's `StrictMetricsEvaluator`), and a DELETE takes a file whole whose every row it
+/// matches by its bounds: `DELETE … WHERE c <= 22` took the rows whose c is NULL too. A range is of a value that isn't NULL,
+/// so a file of one row has none. A column with no range, one added after the file was written say, has no count: unknown.
+fn null_counts(ranges: &[Range], rows: u64) -> Vec<u8> {
+    map_field(ranges.iter().map(|r| {
+        let mut count = vec![];
+        long(&mut count, (!r.no_nulls && rows > 1) as i64);
+        ((r.i + 1) as i64, count)
     }).collect())
 }
 
@@ -1391,7 +1411,7 @@ pub(crate) fn unserved(meta: &TableMeta) -> Option<String> {
 /// An object a served table's version names (`derived`), named for what it holds (`of`): `d-` and a hash, so every node
 /// writes the same object under the same name, and a later version names one it holds still again.
 fn derived_name(dir: &str, of: &[&[u8]], ending: &str) -> String {
-    let held: Vec<u8> = of.iter().flat_map(|b| [*b, b"\0"].concat()).collect();
+    let held: Vec<u8> = of.iter().chain(&[&b"nulls counted"[..]]).flat_map(|b| [*b, b"\0"].concat()).collect(); // (`null_counts`: not a manifest from before)
     format!("{dir}/d-{}{ending}", crate::text::hex(&crate::manifest::named_by(&held)[..12]))
 }
 
@@ -3073,6 +3093,52 @@ mod tests {
         assert_eq!(seqs(4, 100_000, 60_000), [4, 5], "long past: as the metadata lists them");
         assert_eq!(seqs(4, 50_000, 0), [4, 5], "no retention: a file let go is gone at once");
         assert_eq!(seqs(0, 100_000, 60_000), [1, 2, 3, 4, 5]);
+    }
+
+    /// A manifest says of every column with bounds whether a file holds a NULL in it: an engine takes one without a count for
+    /// one without a NULL, and drops the file whole for a DELETE its bounds match. A version whose manifests didn't say it is
+    /// followed by one that writes them again, each file as it was added.
+    #[tokio::test]
+    async fn a_manifest_says_which_columns_hold_a_null() {
+        let lake = Lake::open(&format!("memory://nulls-{}", uuid::Uuid::new_v4().simple()), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        let mut meta = TableMeta::made(crate::store::Made { columns: vec![("id".into(), "Int64".into()), ("n".into(), "Int64".into()), ("later".into(), "Int64".into())], ..Default::default() });
+        let file = |name: &str, rows: u64, nulls: Option<&str>| DataFile {
+            path: format!("data/t/data/{name}.parquet"), rows, bytes: 100,
+            stats: ["id", "n"].map(|c| (c.to_string(), ("1".to_string(), "2".to_string()))).into(),
+            nulls: nulls.map(|n| n.split_whitespace().map(String::from).collect()),
+            ..Default::default()
+        };
+        meta.files = vec![file("none", 9, Some("")), file("some", 9, Some("n")), file("unknown", 9, None), file("one", 1, None)];
+        let counts = async |st: &Published| -> BTreeMap<String, (Vec<(i64, i64)>, i64, u64)> {
+            let mut out = BTreeMap::new();
+            for a in st.manifests.values().chain(&st.inline) {
+                for e in crate::avro::records(&lake.object(&a.path).await.unwrap()).unwrap() {
+                    let f = &e["data_file"];
+                    let counts = f["null_value_counts"].as_array().unwrap().iter().map(|c| (c["key"].as_i64().unwrap(), c["value"].as_i64().unwrap())).collect();
+                    out.insert(f["file_path"].as_str().unwrap().rsplit('/').next().unwrap().to_string(), (counts, e["status"].as_i64().unwrap(), e["sequence_number"].as_u64().unwrap()));
+                }
+            }
+            out
+        };
+        let (key, state) = publish(&lake, "t", &meta, None, 1).await.unwrap().unwrap();
+        let first: Published = serde_json::from_slice(&state).unwrap();
+        let of = |n: i64| vec![(1, n / 10), (2, n % 10)]; // (`later` has no bounds in any: no count)
+        let want = |status: i64, seq: u64| -> BTreeMap<String, (Vec<(i64, i64)>, i64, u64)> {
+            [("none", 0), ("some", 1), ("unknown", 11), ("one", 0)].into_iter().map(|(f, n)| (format!("{f}.parquet"), (of(n), status, seq))).collect()
+        };
+        assert_eq!(counts(&first).await, want(1, first.version));
+        lake.cat.commit(vec![(key.clone(), state.clone())], &[]).await.unwrap();
+        assert!(publish(&lake, "t", &meta, None, 1).await.unwrap().is_none(), "nothing new");
+        let mut before: Value = serde_json::from_slice(&state).unwrap();
+        before.as_object_mut().unwrap().remove("counted").unwrap();
+        lake.cat.commit(vec![(key.clone(), before.to_string().into_bytes())], &[]).await.unwrap();
+        let (_, state) = publish(&lake, "t", &meta, None, 1).await.unwrap().expect("its manifests are written again");
+        let again: Published = serde_json::from_slice(&state).unwrap();
+        assert_eq!((again.version, again.snapshots.last().unwrap().0["summary"]["operation"].as_str()), (first.version + 1, Some("replace")));
+        assert_eq!(counts(&again).await, want(0, first.version), "each file as the first version added it");
+        assert_eq!((again.manifests.len() + again.inline.iter().len(), again.listed_from), (first.manifests.len() + first.inline.iter().len(), first.listed_from), "none twice, and no snapshot let go");
+        lake.cat.commit(vec![(key, state)], &[]).await.unwrap();
+        assert!(publish(&lake, "t", &meta, None, 1).await.unwrap().is_none(), "once");
     }
 
     /// A plan from the catalog's record names the files, deletes and partitions the version's manifests list: a delete file
