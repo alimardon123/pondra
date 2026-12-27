@@ -35083,7 +35083,7 @@ mod tests {
                 boss(sql).await;
             }
             assert_eq!(ann("SELECT nextval('t_id_seq')").await, Err("42501".into()));
-            assert_eq!(boss("SELECT on_name FROM pondra.grants WHERE grantee = 'ann' AND on_kind = 'sequence' ORDER BY 1").await, "other.* other.* other.* t_id_seq1");
+            assert_eq!(boss("SELECT on_name FROM pondra.grants WHERE grantee = 'ann' AND on_kind = 'sequence' ORDER BY 1").await, "other.*\nother.*\nother.*\nt_id_seq1");
             marks.abort();
         }
         .await
