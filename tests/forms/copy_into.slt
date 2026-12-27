@@ -177,6 +177,38 @@ SELECT count(*), (SELECT count(*) FROM pondra.loads WHERE name = 'again') FROM a
 ----
 2 1
 
+# (two tables that swap their names keep what loaded each)
+put twice.json
+{"id": 3}
+
+statement ok
+CREATE TABLE other (id BIGINT)
+
+statement ok
+COPY INTO other FROM 'twice.json'
+
+statement ok
+ALTER TABLE again SWAP WITH other
+
+statement ok
+COPY INTO again FROM 'twice.json'
+
+statement ok
+COPY INTO other FROM 'once.json'
+
+query II
+SELECT (SELECT count(*) FROM again), (SELECT count(*) FROM other)
+----
+1 2
+
+statement ok
+COPY INTO again FROM 'once.json'
+
+query I
+SELECT count(*) FROM again
+----
+3
+
 # A number is read from its text: exact with more than 38 digits and an exponent too, spaces around it or not, and rounded once.
 put digits.csv
 id,d
