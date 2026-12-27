@@ -153,8 +153,8 @@
   `_updated_at`; tiering writes them into the files, `SELECT *` hides them (`sys::hide`).
   `UPDATE`/`DELETE`/`MERGE` on an append table are the leader's, under the lock, from one
   snapshot, in one commit: new versions (their `_row_id` kept) into `t`, old ones into the hidden
-  `{t}$deleted` (`_version` → `_old_version`); reads anti-join on (`_row_id`, `_version`)
-  (`query::current`). Keyed tables' changes are upserts and delete markers, ids kept. Views take
+  `{t}$deleted` (`_version` → `_old_version`); reads leave those out by a filter on
+  (`_row_id`, `_version`) (`query::current`, `old_rows.rs`). Keyed tables' changes are upserts and delete markers, ids kept. Views take
   the old rows back (`views::derive`): adding-up views subtract them, row-by-row views carry their
   source's ids and drop old versions into `{view}$deleted`. `change::feed` is the change feed
   (`_change_type`, Delta CDF's names). `tier::purge` rewrites files without the old rows (every
