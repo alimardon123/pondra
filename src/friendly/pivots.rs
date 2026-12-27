@@ -254,7 +254,7 @@ fn put(row: &mut Vec<Piece>, later: bool, value: Piece) {
 /// `a IN (…)`, or `(a, b) IN (…)` in this module's calls, for what a PIVOT's rows are turned and grouped by.
 fn in_list(r: &Rest, turned: &[Said], by: Option<(usize, usize)>) -> Result<Vec<Piece>, String> {
     let text = |t: &str| Piece::Text(t.to_string());
-    let of = |s: &Said| {
+    let of = |s: &Said| -> Result<Vec<Piece>, String> {
         let (a, b) = s.of;
         let name = (a..b).all(|k| matches!(r.token(k), Token::Word(_) | Token::Period));
         let row = *r.token(a) == Token::LParen && r.close_of(a) == Some(b - 1) && items(r, a + 1, b - 1).len() > 1;
