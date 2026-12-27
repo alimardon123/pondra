@@ -159,3 +159,21 @@ SELECT generate_series(TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-02', INTERVAL 
 
 statement ok
 DROP TABLE moved
+
+# a file's time of day in milli- or microseconds is compared with a TIME, and with each other, where it is read
+put kinds.parquet from tests/fixtures/scan/kinds.parquet
+
+query II
+SELECT id, (SELECT count(*) FROM read_parquet('kinds.parquet') b WHERE b.us > a.ms) FROM read_parquet('kinds.parquet') a WHERE ms = TIME '09:30' OR us > TIME '12:00' ORDER BY id
+----
+1 1
+2 0
+
+# a CSV's last line may be a comment that has no line end
+put comment_end.csv from tests/fixtures/scan/comment_end.csv
+
+query II
+SELECT * FROM read_csv('comment_end.csv', comment => '#') ORDER BY a
+----
+1 2
+3 4
