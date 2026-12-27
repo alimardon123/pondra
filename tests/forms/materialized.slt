@@ -935,6 +935,53 @@ SELECT name, refresh FROM pondra.flows WHERE name IN ('every_day', 'sized') ORDE
 every_day full
 sized full
 
+# Days counted from today are others tomorrow, wherever the series stands: such a view runs whole, by the clock too
+statement ok
+CREATE MATERIALIZED VIEW lately AS SELECT t.day, t.amount FROM takings t JOIN generate_series(current_date - 1, current_date, INTERVAL '1 day') AS d(day) ON t.day = d.day
+
+statement ok
+CREATE MATERIALIZED VIEW lately_too AS SELECT d.day::DATE AS day, count(t.amount) AS n FROM (generate_series(current_date - 1, current_date, INTERVAL '1 day') AS d(day) LEFT JOIN takings t ON t.day = d.day) GROUP BY 1
+
+statement ok
+CREATE MATERIALIZED VIEW up_to AS SELECT s, (SELECT count(*) FROM takings t WHERE t.amount <= g.s) AS n FROM generate_series(1, 9, 4) AS g(s)
+
+statement ok
+INSERT INTO takings SELECT current_date, 3
+
+statement ok
+REFRESH MATERIALIZED VIEW lately
+
+statement ok
+REFRESH MATERIALIZED VIEW lately_too
+
+statement ok
+REFRESH MATERIALIZED VIEW up_to
+
+query I
+SELECT amount FROM lately
+----
+3
+
+query I
+SELECT n FROM lately_too ORDER BY day
+----
+0
+1
+
+query II
+SELECT s, n FROM up_to ORDER BY s
+----
+1 1
+5 3
+9 5
+
+query TT
+SELECT name, refresh FROM pondra.flows WHERE name IN ('lately', 'lately_too', 'up_to') ORDER BY name
+----
+lately full
+lately_too full
+up_to full
+
 # (one with no table to follow is refused, as it always was)
 statement error 0A000
 CREATE MATERIALIZED VIEW no_table AS SELECT s FROM generate_series(1, 3) AS g(s)

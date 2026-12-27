@@ -917,6 +917,10 @@ async fn reads_apart(lake: &Lake, sql: &str, scope: &crate::rights::Scope) -> Op
         Some(crate::query::Through::Made) => return Some(format!("it reads {first} beside rows that no table keeps, which its FROM starts with")),
         None => {}
     }
+    // (the rows that such a function made for the write before it are not the next one's)
+    if let Some(f) = crate::rerun::moving_rows(lake, sql) {
+        return Some(format!("{f}() answers otherwise as time passes"));
+    }
     for n in crate::spmd::tables(sql)? {
         let Some(a) = apart(&n) else { continue };
         if n == first || a.moves(lake, scope).await {
@@ -4512,6 +4516,8 @@ mod tests {
             ("SELECT s FROM (SELECT s FROM generate_series(1, 3) AS g(s)) AS d LEFT JOIN a ON a.x = d.s", ("a", Some(Through::Made))),
             ("SELECT a.x FROM a JOIN generate_series(1, 3) AS g(s) ON a.x = g.s", ("a", None)),
             ("SELECT a.x FROM (a JOIN b ON a.x = b.x) JOIN c ON c.x = a.x", ("a", None)),
+            ("SELECT s FROM (generate_series(1, 3) AS g(s) LEFT JOIN a ON a.x = g.s)", ("a", Some(Through::Made))),
+            ("SELECT s, (SELECT count(*) FROM a WHERE a.x = g.s) FROM generate_series(1, 3) AS g(s)", ("a", Some(Through::Made))),
         ] {
             let (table, through) = first_read(sql)?;
             assert_eq!((table.as_str(), through), read, "{sql}");

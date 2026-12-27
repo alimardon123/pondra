@@ -4032,7 +4032,7 @@ pub fn first_table(sql: &str) -> Result<String> { Ok(first_read(sql)?.0) }
 /// `first_table`, and what the query reads it through, at any depth, whose rows aren't that table's as they come: a set
 /// operation (its left side's table, else its right's, beside the other side's rows), a recursive CTE (its first term's,
 /// else any it joins in its rounds), or rows that no table keeps, first in a FROM (`generate_series(1, 7) d LEFT JOIN t`: the
-/// first table beside them). A view of such a query runs whole (`views::reads_apart`).
+/// first table beside them, or in a subquery). A view of such a query runs whole (`views::reads_apart`).
 pub fn first_read(sql: &str) -> Result<(String, Option<Through>)> {
     use datafusion::sql::sqlparser::ast::*;
     /// The recursive CTEs in scope, innermost last, each with whether it is being read (its own name in it is no table),
@@ -4053,17 +4053,7 @@ pub fn first_read(sql: &str) -> Result<(String, Option<Through>)> {
         /// (read through something, or beside rows of no table, the view runs whole: any table it reads says when)
         fn body(&mut self, b: &'a SetExpr) -> Option<String> {
             match b {
-                SetExpr::Select(s) => {
-                    let mut factors = s.from.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)));
-                    if let first @ Some(_) = self.factor(factors.next()?) {
-                        return first;
-                    }
-                    let beside = factors.find_map(|f| self.factor(f))?;
-                    if self.through != Some(Through::Recursion) {
-                        self.through = Some(Through::Made);
-                    }
-                    Some(beside)
-                }
+                SetExpr::Select(s) => self.from(&s.from),
                 SetExpr::SetOperation { left, right, .. } => {
                     self.through.get_or_insert(Through::Set);
                     self.body(left).or_else(|| self.body(right))
@@ -4072,10 +4062,21 @@ pub fn first_read(sql: &str) -> Result<(String, Option<Through>)> {
                 _ => None,
             }
         }
+        fn from(&mut self, tables: &'a [TableWithJoins]) -> Option<String> {
+            let mut factors = tables.iter().flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)));
+            if let first @ Some(_) = self.factor(factors.next()?) {
+                return first;
+            }
+            let beside = factors.find_map(|f| self.factor(f))?;
+            if self.through != Some(Through::Recursion) {
+                self.through = Some(Through::Made);
+            }
+            Some(beside)
+        }
         fn factor(&mut self, f: &'a TableFactor) -> Option<String> {
             match f {
                 TableFactor::Table { args: Some(_), .. } => None, // (a function's rows)
-                TableFactor::NestedJoin { table_with_joins, .. } => self.factor(&table_with_joins.relation),
+                TableFactor::NestedJoin { table_with_joins, .. } => self.from(std::slice::from_ref(table_with_joins)),
                 TableFactor::Table { name, .. } => {
                     let n = crate::text::object(name);
                     let Some(i) = self.ctes.iter().rposition(|(c, _)| crate::text::ident(&c.alias.name) == n) else { return Some(n) };
@@ -4095,11 +4096,44 @@ pub fn first_read(sql: &str) -> Result<(String, Option<Through>)> {
         [Statement::Query(q)] => {
             let mut first = First::default();
             // (a query with no table at all: nothing for its changes to come from, so it is refused whole)
-            let table = first.query(q).ok_or_else(|| crate::codes::coded("0A000", "a materialized view follows a table: its query reads none (CREATE TABLE … AS keeps an answer once)"))?;
+            let table = first.query(q).or_else(|| {
+                first.through = Some(Through::Made); // (its FROM has none: `SELECT d, (SELECT count(*) FROM t …) FROM range(7) d`)
+                crate::spmd::tables(sql)?.into_iter().next()
+            });
+            let table = table.ok_or_else(|| crate::codes::coded("0A000", "a materialized view follows a table: its query reads none (CREATE TABLE … AS keeps an answer once)"))?;
             Ok((table, first.through))
         }
         _ => bail!("a view is one SELECT … FROM <table> …"),
     }
+}
+
+/// The functions that `sql` calls to say which rows a function in a FROM makes (`generate_series(current_date - 6, current_date)`): a
+/// plan has their answers alone.
+pub(crate) fn asked_for_rows(sql: &str) -> Vec<String> {
+    use datafusion::sql::sqlparser::ast::*;
+    #[derive(Default)]
+    struct Asked(Vec<String>);
+    impl Visitor for Asked {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, f: &TableFactor) -> std::ops::ControlFlow<()> {
+            let mut calls = |e: &Expr| {
+                if let Expr::Function(f) = e {
+                    self.0.push(crate::text::object(&f.name));
+                }
+                std::ops::ControlFlow::<()>::Continue(())
+            };
+            match f {
+                TableFactor::Table { args: Some(args), .. } => crate::walk::visit_expressions(args, &mut calls),
+                TableFactor::Function { args, .. } => crate::walk::visit_expressions(args, &mut calls),
+                _ => std::ops::ControlFlow::Continue(()),
+            }
+        }
+    }
+    let mut asked = Asked::default();
+    if let Ok(stmts) = crate::parsed::once(sql) {
+        let _ = stmts.iter().try_for_each(|s| crate::walk::visit(s, &mut asked));
+    }
+    asked.0
 }
 
 /// What a query reads its first table through (`first_read`).

@@ -1391,11 +1391,22 @@ async fn of_here(lake: &Lake, walked: Option<ReadThrough>, source: &str) -> Resu
 /// once, as `ddl::resolve` gives it (another lake's with its lake), the views walked into and not listed themselves.
 pub(crate) struct ReadThrough {
     pub objects: Vec<(Option<Arc<Lake>>, String)>,
-    /// A name that resolves to nothing, a view whose names can't be read, or a table read other than as it is (`views::apart`).
+    /// A name that resolves to nothing, a view whose names can't be read, a table read other than as it is (`views::apart`), or rows
+    /// that are others as time passes (`moving_rows`).
     pub unread: bool,
     /// A stored view of this lake among them, walked into (a GROUP BY over joins kept by key can't read through one:
     /// `joins`).
     pub views: bool,
+}
+
+/// The first function that says which rows a FROM's function makes in `sql` and whose answer may change with nothing else changing
+/// (`changing`'s kind, which a plan holds no more: `query::asked_for_rows`).
+pub(crate) fn moving_rows(lake: &Lake, sql: &str) -> Option<String> {
+    let asked = crate::query::asked_for_rows(sql);
+    let ctx = (!asked.is_empty()).then(|| lake.session())?;
+    let state = ctx.state();
+    let same = |f: &String| state.scalar_functions().get(f).map_or_else(|| state.aggregate_functions().contains_key(f), |f| f.signature().volatility == Volatility::Immutable);
+    asked.into_iter().find(|f| !same(f))
 }
 
 /// `ReadThrough` of `sql`; None when its names can't be read. The one walk from a view to its tables: a view's reruns
@@ -1405,7 +1416,7 @@ pub(crate) async fn read_through(lake: &Lake, sql: &str) -> Result<Option<ReadTh
 /// `read_through`; `moving`: only what can change for a view made in this scope, so not what stands still (`stands_still`).
 async fn walk(lake: &Lake, sql: &str, moving: Option<&crate::rights::Scope>) -> Result<Option<ReadThrough>> {
     let Some(mut names) = crate::spmd::tables(sql) else { return Ok(None) };
-    let (mut objects, mut unread, mut views, mut seen) = (vec![], false, false, std::collections::BTreeSet::new());
+    let (mut objects, mut unread, mut views, mut seen) = (vec![], moving_rows(lake, sql).is_some(), false, std::collections::BTreeSet::new());
     while let Some(n) = names.pop() {
         if let Some(a) = crate::views::apart(&n) {
             if let Some(scope) = moving {
@@ -1428,6 +1439,7 @@ async fn walk(lake: &Lake, sql: &str, moving: Option<&crate::rights::Scope>) -> 
         if other.is_none() {
             if let Some(v) = lake.cat.get::<crate::ddl::StoredView>(&crate::ddl::query_key(&inner)).await? {
                 views = true;
+                unread |= moving_rows(lake, &v.sql).is_some();
                 match crate::spmd::tables(&v.sql) {
                     Some(t) => names.extend(t), // (a stored view: the tables it reads)
                     None => unread = true,
