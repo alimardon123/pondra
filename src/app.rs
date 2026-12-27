@@ -1006,9 +1006,9 @@ impl App {
                     Err(e) => return Err(e),
                 }
             }
-            if !purged.is_empty() {
-                crate::outside::publish_all(&self.lake).await?; // (publishing happens under the lock: `iceberg::record`)
-            }
+            // (whatever was tiered: a load's files are no rows of the log, and a step with nothing to tier publishes nothing.
+            // Under the lock: `iceberg::record`)
+            crate::outside::publish_all(&self.lake).await?;
         }
         match one_off {
             true => self.lake.cat.tidy(8, Duration::from_secs(60), true).await?, // (and its old WAL and manifests cleared)

@@ -17473,6 +17473,28 @@ mod tests {
         .await
     }
 
+    /// A `CHECKPOINT` publishes a load's files, which are no rows of the log, though it finds nothing to tier: another engine reads
+    /// them at once, not at the next round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkpoint_publishes_the_files_of_a_load() {
+        async {
+            let (app, _marks) = lake_app().await;
+            let (node, lake) = (crate::auth::Principal::node(), app.lake.clone());
+            let run = async |sql: &str| run_sql(&app, &node, sql).await.unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+            run("CREATE TABLE t (id BIGINT) WITH (publish = 'delta')").await;
+            for n in 1..=3 {
+                run("CHECKPOINT").await;
+                run("INSERT INTO t SELECT i FROM generate_series(1, 5) g(i)").await;
+                run("CHECKPOINT").await;
+                let root = format!("{}/data/t", lake.url.trim_end_matches('/'));
+                let log = crate::read_delta::replay(&crate::ext::Asking { lake: &lake, scope: &crate::rights::Scope::nothing() }, &root, None).await.unwrap();
+                let rows = |a: &serde_json::Value| serde_json::from_str::<serde_json::Value>(a["stats"].as_str().unwrap()).unwrap()["numRecords"].as_u64().unwrap();
+                assert_eq!(log.live().map(rows).sum::<u64>(), 5 * n);
+            }
+        }
+        .await
+    }
+
     /// Rows deleted from a table of many files, most of them sealed in manifests, are gone from its Delta log too once they
     /// are purged: `manifest::unseal` marks what a file that comes back had deleted, and the purge keeps the mark for the
     /// write's stamp (`stamps::stamp`). Without it the log showed them for good. And a log written so, whose newest commit
@@ -31999,6 +32021,39 @@ mod tests {
                 assert_eq!(run_sql(&app, &node, "SELECT sum(n) FROM b").await.unwrap(), "3", "{write} went in after");
                 marks.abort();
             }
+        }
+        .await
+    }
+
+    /// A load puts its rows in the table's files and its view's in the log, in one commit: a statement of both sees the two of them
+    /// alike, however many loads land while it reads (invariant 680). The end of the log was read after the entries: about one reading
+    /// in fifty had the view a load ahead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_table_and_its_view_are_read_as_of_one_commit() {
+        async {
+            let (app, marks) = lake_app().await;
+            let node = crate::auth::Principal::node();
+            for sql in ["CREATE TABLE t (k BIGINT, v BIGINT)", "INSERT INTO t SELECT g % 5, g FROM generate_series(1, 1000) AS x(g)", "CREATE MATERIALIZED VIEW m AS SELECT k, count(*) AS n FROM t GROUP BY k"] {
+                run_sql(&app, &node, sql).await.unwrap();
+            }
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let writers: Vec<_> = (0..4).map(|_| tokio::spawn({
+                let (app, node, stop) = (app.clone(), node.clone(), stop.clone());
+                async move {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        run_sql(&app, &node, "INSERT INTO t SELECT g % 5, g FROM generate_series(1, 20) AS x(g)").await.unwrap();
+                    }
+                }
+            })).collect();
+            for i in 0..300 {
+                let both = run_sql(&app, &node, &format!("SELECT (SELECT sum(n) FROM m) - (SELECT count(*) FROM t) AS apart, {i} AS i")).await.unwrap();
+                assert!(both.starts_with('0'), "the view and its table, {both} (rows apart, reading)");
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            for w in writers {
+                w.await.unwrap();
+            }
+            marks.abort();
         }
         .await
     }
