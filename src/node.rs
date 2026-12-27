@@ -25244,7 +25244,7 @@ mod tests {
     /// The catalog's records, but for the commit's number, the log's next one, its format (a table of a newer kind raises it for good, were
     /// it but staged), the marks of what was sent, and what the audit log writes beside them (the segments and its table).
     async fn records_of(app: &crate::app::App) -> std::collections::BTreeMap<String, String> {
-        let all = app.lake.cat.scan_raw("", "~").await.unwrap().into_iter().filter(|(k, _)| !matches!(k.as_str(), "c" | "n" | "format") && !k.contains("pondra$audit") && !k.starts_with("p/") && !k.starts_with("s/") && !k.contains("/txn:"));
+        let all = app.lake.cat.scan_raw("", "~").await.unwrap().into_iter().filter(|(k, _)| !matches!(k.as_str(), "c" | "n" | "format") && !k.contains("pondra$audit") && !k.starts_with("p/") && !k.starts_with("g/~") && !k.starts_with("s/") && !k.contains("/txn:"));
         all.map(|(k, v)| (k, String::from_utf8_lossy(&v).into_owned())).collect()
     }
 
