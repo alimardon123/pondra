@@ -65,6 +65,8 @@ pub fn register(ctx: &datafusion::prelude::SessionContext) {
     ctx.register_udf(concat());
     ctx.register_udf(named(datafusion::functions::string::contains(), Kind::Contains, "contains", vec![]));
     ctx.register_udf(wrapped(datafusion::functions::string::repeat().as_ref().clone(), Kind::Repeated));
+    ctx.register_udf(wrapped(datafusion::functions::unicode::reverse().as_ref().clone(), Kind::Turned));
+    ctx.register_udf(wrapped(datafusion::functions_nested::empty::array_empty_udf().as_ref().clone(), Kind::Empty));
     ctx.register_udf(wrapped(datafusion::functions::string::to_hex().as_ref().clone(), Kind::Hex));
     let unicode = [datafusion::functions::unicode::lpad(), datafusion::functions::unicode::rpad()];
     unicode.into_iter().chain([datafusion::functions_nested::repeat::array_repeat_udf()]).for_each(|f| { ctx.register_udf(wrapped(f.as_ref().clone(), Kind::Sized)); });
@@ -294,6 +296,10 @@ enum Kind {
     Contains,
     /// The list (or the bytes) given n times, empty for n of 0 or less, NULL where either is NULL; a text's `inner`.
     Repeated,
+    /// The list's items, the last first (Spark's `reverse`; it was the list's text, turned round); a text's `inner`.
+    Turned,
+    /// `inner`'s answer, NULL for an untyped NULL.
+    Empty,
     /// Each byte of a text (as UTF-8) or of bytes as two uppercase hex digits; an INTEGER's 32 bits or a BIGINT's 64 as
     /// Postgres writes them (`pg_numbers::hex`).
     Hex,
@@ -342,7 +348,8 @@ impl Lists {
             Kind::Items | Kind::Joined => types.iter().any(listed),
             Kind::HasAll | Kind::Holds | Kind::HasAny | Kind::Shared | Kind::Resized | Kind::Int | Kind::Big => true,
             Kind::Element => types.first().is_some_and(texted),
-            Kind::Contains => types.first().is_some_and(listed),
+            Kind::Contains | Kind::Turned => types.first().is_some_and(listed),
+            Kind::Empty => types[0].is_null(),
             Kind::Repeated => types.first().is_some_and(|t| listed(t) || matches!(t, DataType::Binary)),
             Kind::Hex => types.first().is_some_and(|t| texted(t) || t.is_integer() || matches!(t, DataType::Binary)),
             Kind::Cat => types.iter().any(|t| t.is_null()) && types.iter().any(listed),
@@ -759,6 +766,8 @@ impl ScalarUDFImpl for Lists {
             }]),
             Kind::Contains => coerced(datafusion::functions_nested::array_has::array_has_udf().as_ref(), types),
             Kind::Repeated => Ok(vec![match item(&types[0]) { Some(f) => DataType::List(f), None => types[0].clone() }, DataType::Int64]),
+            Kind::Turned => coerced(datafusion::functions_nested::reverse::array_reverse_udf().as_ref(), types),
+            Kind::Empty => self.inner_types(&[int_list()]),
             // (an untyped NULL list takes the other list's type, and two of them take a list of integers)
             Kind::HasAll | Kind::Holds | Kind::HasAny => {
                 let [a, b] = types else { return Err(DataFusionError::Plan(format!("{} takes two lists", self.name))) };
@@ -801,6 +810,7 @@ impl ScalarUDFImpl for Lists {
             Kind::Element if self.ours(types) => Ok(DataType::Utf8),
             Kind::Hex if self.ours(types) => Ok(DataType::Utf8),
             Kind::Repeated if self.ours(types) => Ok(types[0].clone()),
+            Kind::Turned if self.ours(types) => datafusion::functions_nested::reverse::array_reverse_udf().return_type(types),
             Kind::Contains | Kind::HasAll | Kind::Holds | Kind::HasAny => Ok(DataType::Boolean),
             Kind::Shared | Kind::Resized => Ok(types[0].clone()),
             Kind::Series if self.ours(types) => Ok(DataType::List(Arc::new(Field::new_list_field(types[0].clone(), true)))),
@@ -850,6 +860,10 @@ impl ScalarUDFImpl for Lists {
                 Kind::Element if self.ours(&types) => text_at(&args.args, args.number_rows)?,
                 Kind::Contains if self.ours(&types) => self.contains(alike(args, false)?)?,
                 Kind::Repeated if self.ours(&types) => self.repeated(&args.args, args.number_rows, &types[0])?,
+                Kind::Turned if self.ours(&types) => {
+                    let n = args.number_rows;
+                    datafusion::functions_nested::reverse::array_reverse_udf().invoke_with_args(args)?.into_array(n)?
+                }
                 Kind::Hex if types[0].is_signed_integer() => pondra_base::pg_numbers::hex(&args.args[0].to_array(args.number_rows)?)?,
                 Kind::Hex if texted(&types[0]) || types[0] == DataType::Binary => hex(&args.args[0].to_array(args.number_rows)?)?,
                 Kind::Items if self.ours(&types) => {

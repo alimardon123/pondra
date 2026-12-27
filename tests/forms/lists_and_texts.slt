@@ -1,0 +1,54 @@
+# Functions that take a list or a text, by which they are given.
+
+# A list turned round is the list from its end (Spark's `reverse`), not its text turned round (`]3 ,2 ,1[`).
+query TTT
+SELECT reverse([1, 2, 3])::text, reverse(['a', NULL, 'c'])::text, reverse('abc')
+----
+[3, 2, 1] [c, NULL, a] cba
+
+query TTT
+SELECT reverse([[1, 2], [3]])::text, reverse(CAST([] AS INT[]))::text, reverse(CAST(NULL AS INT[]))::text
+----
+[[3], [1, 2]] [] NULL
+
+query BBB
+SELECT empty([]), empty([1]), empty(NULL)
+----
+true false NULL
+
+# The median of texts, booleans or bytes, which have no middle, is the lower of the middle two (DuckDB's).
+query TTT
+SELECT list_median(['tea']), list_median(['tea', 'coffee', 'milk']), list_median(['b', 'a'])
+----
+tea milk a
+
+query TB
+SELECT median(x), median(x > 'a') FROM (VALUES ('c'), ('a'), (NULL), ('b'), ('d')) t(x)
+----
+b true
+
+query IT
+SELECT g, median(x) FROM (VALUES (1, 'c'), (1, 'a'), (2, 'z'), (1, 'b')) t(g, x) GROUP BY g ORDER BY g
+----
+1 b
+2 z
+
+query T
+SELECT median(x) OVER (ORDER BY x) FROM (VALUES ('a'), ('b'), ('c')) t(x) ORDER BY x
+----
+a
+a
+b
+
+# A timestamp's day and some days (Spark's date_add of a DATE).
+query DDD
+SELECT date_add(TIMESTAMP '2026-03-01 23:00:00', 1), date_add(DATE '2026-03-01', 1), date_sub(TIMESTAMP '2026-03-01 23:00:00', 1)
+----
+2026-03-02 2026-03-02 2026-02-28
+
+# A call no form of a function takes says what was called, not an internal error.
+statement error No function matches the given name and argument types 'try_parse_url
+SELECT try_parse_url('x')
+
+statement error No function matches the given name and argument types 'round
+SELECT round(1, 2, 3)

@@ -1,0 +1,108 @@
+# A field read by a dot from what a subscript gives, `items[1].name`, and from a parameter of a macro or a function, `d.low`: DuckDB's
+# answers. Both were refused: the first as "Dot access not supported", the second as a column that isn't there.
+statement ok
+CREATE TABLE fd (id INT, items STRUCT(name TEXT, "Price" INT)[], doc JSON, st STRUCT(l STRUCT(a INT)[], low INT, sub STRUCT(x INT)), m MAP(TEXT, STRUCT(a INT)))
+
+statement ok
+INSERT INTO fd VALUES (1, [{name: 'tea', Price: 3}, {name: 'jam', Price: 4}], '{"tags": [{"Key": 1, "low": [{"x": 5}]}]}', {l: [{a: 9}], low: 8, sub: {x: 7}}, MAP {'k': {a: 6}}), (2, [{name: 'oil', Price: 5}], '{"tags": []}', {l: [], low: 2, sub: {x: 1}}, MAP {})
+
+query TITT
+SELECT items[1].name, items[1].Price, o.items[2].name, (items)[-1].name FROM fd o ORDER BY id
+----
+tea 3 jam jam
+oil 5 NULL oil
+
+query III
+SELECT st.l[1].a, o.st.l[1].a, m['k'].a FROM fd o ORDER BY id
+----
+9 9 6
+NULL NULL NULL
+
+query T
+SELECT public.fd.items[1].name FROM fd ORDER BY id
+----
+tea
+oil
+
+query II
+SELECT doc.tags[0].Key, o.doc.tags[0].low[0].x FROM fd o ORDER BY id
+----
+1 5
+NULL NULL
+
+query I
+SELECT id FROM fd WHERE items[1].name = 'oil' AND items[1].Price > 4
+----
+2
+
+query TI
+SELECT items[1].name, count(*) FROM fd GROUP BY items[1].name ORDER BY items[1].name DESC
+----
+tea 1
+oil 1
+
+# (the column such an item makes is named by its field)
+query TI
+SELECT name, price + 1 FROM (SELECT items[1].name, items[1].Price FROM fd) q ORDER BY name
+----
+oil 6
+tea 4
+
+statement ok
+CREATE VIEW fd_v AS SELECT id, items[1].name FROM fd
+
+query IT
+SELECT id, name FROM fd_v ORDER BY id
+----
+1 tea
+2 oil
+
+statement ok
+CREATE TABLE fd_t AS SELECT id, items[1].Price AS p, m['k'].a FROM fd
+
+query III
+SELECT id, p, a FROM fd_t ORDER BY id
+----
+1 3 6
+2 5 NULL
+
+statement error 42703
+SELECT items[1].nope FROM fd
+
+# A parameter's field: a table of the body that has the parameter's name comes first, as in DuckDB.
+statement ok
+CREATE MACRO fd_low(d) AS d.low
+
+statement ok
+CREATE MACRO fd_x(d) AS d.sub.x + 1
+
+query III
+SELECT fd_low(st), fd_x(st), fd_low({low: 4}) FROM fd ORDER BY id
+----
+8 8 4
+2 2 4
+
+statement ok
+CREATE FUNCTION fd_key(d JSON) RETURNS INT LANGUAGE sql AS 'SELECT d.tags[0].Key::int'
+
+query I
+SELECT fd_key(doc) FROM fd ORDER BY id
+----
+1
+NULL
+
+statement ok
+CREATE FUNCTION fd_sum(d STRUCT(low INT)) RETURNS BIGINT LANGUAGE sql AS 'SELECT sum(id) + d.low FROM fd'
+
+query I
+SELECT fd_sum({low: 10})
+----
+13
+
+statement ok
+CREATE MACRO fd_own(fd) AS (SELECT max(fd.id) FROM fd)
+
+query I
+SELECT fd_own({id: 40})
+----
+2

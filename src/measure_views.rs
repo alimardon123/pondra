@@ -227,6 +227,21 @@ pub struct Semantic {
     pub joins: fn(&Definition, &dyn Fn(&ast::ObjectName) -> Option<Vec<Vec<String>>>) -> Result<()>,
     /// A stored view's measures, each with its expression as shown (`measures::listed`).
     pub listed: fn(&str) -> Vec<(String, String)>,
+    /// Reads the measures a function's body names, at its own query's grain, as a statement's are (`measures::of_a_call`).
+    pub called: fn(&Called<'_>, &mut dyn crate::walk::Part) -> Result<()>,
+}
+
+/// What a function's body reads its measures with.
+#[derive(Clone, Copy)]
+pub struct Called<'a> {
+    /// The views with measures the statement may read, by every name each has.
+    pub views: &'a std::collections::HashMap<String, Arc<Definition>>,
+    /// This lake's name.
+    pub lake: &'a str,
+    /// Whether the lake has a function or macro of a name.
+    pub routine: &'a dyn Fn(&str) -> bool,
+    /// Whether a kept view's rows may answer (not in a materialized view's own query, `measures::Rewrite`).
+    pub rows: bool,
 }
 
 /// The registry's semantic part: one, or none.

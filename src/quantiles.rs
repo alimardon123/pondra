@@ -386,11 +386,15 @@ struct Continuous {
 fn ours(median: bool, types: &[DataType]) -> bool {
     let kind = |t: &DataType| matches!(t, DataType::Interval(_) | DataType::Date32 | DataType::Date64 | DataType::Timestamp(..) | DataType::Time32(_) | DataType::Time64(_));
     match types {
-        [t] => median && kind(t),
+        [t] => median && (kind(t) || no_middle(t)),
         [t, f] => !median && (kind(t) || matches!(f, DataType::List(_))),
         _ => false,
     }
 }
+
+/// Has no value a middle with another of the type (a text, a boolean, bytes)? A median of them is the lower of the middle two, as
+/// DuckDB's is.
+fn no_middle(t: &DataType) -> bool { matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Boolean | DataType::Binary) }
 
 /// The type a value takes here: an interval is MonthDayNano, a date a microsecond timestamp, a time a nanosecond time as every
 /// TIME of a session is (`between` answers its whole microseconds), a timestamp
@@ -403,6 +407,7 @@ fn value_type(t: &DataType) -> Option<DataType> {
         DataType::Timestamp(..) => t.clone(),
         DataType::Null => DataType::Float64,
         t if t.is_numeric() => DataType::Float64,
+        t if no_middle(t) => t.clone(),
         _ => return None,
     })
 }
@@ -489,7 +494,8 @@ impl AggregateUDFImpl for Continuous {
             return exact(inner, &args);
         }
         let descending = descending_of(&args);
-        Ok(Box::new(Discrete { percentiles, list, descending, rule: Rule::Between, distinct: args.is_distinct, field: args.expr_fields[0].clone(), ty: types[0].clone(), out: args.return_field.data_type().clone(), values: vec![], bytes: 0 }))
+        let rule = if self.is_median() && no_middle(&types[0]) { Rule::Duck } else { Rule::Between };
+        Ok(Box::new(Discrete { percentiles, list, descending, rule, distinct: args.is_distinct, field: args.expr_fields[0].clone(), ty: types[0].clone(), out: args.return_field.data_type().clone(), values: vec![], bytes: 0 }))
     }
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         let types: Vec<DataType> = args.input_fields.iter().map(|f| f.data_type().clone()).collect();
@@ -1068,10 +1074,11 @@ mod tests {
         assert!(e.to_string().contains("percentile_cont's percentile is a number from 0 to 1: not 1.5"), "{e}");
     }
 
-    /// A text is refused, as before (the words are not tested): a median of text, a list of fractions over text.
+    /// The median of texts is the lower of the middle two (DuckDB's), as `percentile_disc` picks one; `percentile_cont`, which
+    /// goes between two values, refuses them (the words are not tested).
     #[tokio::test]
-    async fn a_text_is_refused_by_the_median_and_the_percentile() {
-        refusal("SELECT median(x) FROM (VALUES ('a'), ('b')) AS t(x)").await;
+    async fn a_text_has_a_median_and_no_percentile_between() {
+        assert_eq!(answers("SELECT median(x) FROM (VALUES ('b'), ('a')) AS t(x)").await, vec![ScalarValue::Utf8(Some("a".into()))]);
         refusal("SELECT percentile_cont(ARRAY[0.5]) WITHIN GROUP (ORDER BY x) FROM (VALUES ('a'), ('b')) AS t(x)").await;
     }
 

@@ -1186,6 +1186,7 @@ impl App {
         let volatile = asks(query) // (a catalog's answer is kept under its speaker too, or not at all: `version_for`)
             || crate::lists::of_a_node(query) // (`pondra.metrics`: the node's counters now, and the process's only for whoever runs the nodes; `pondra.settings` too: `set::on_node`)
             || crate::temp::mentioned(query) || crate::temp::called(query).is_some() // (the session's temporary tables change without a commit, and its functions are its own)
+            || crate::temp::holds_secrets() // (its temporary secrets are its own too: `secrets()` lists them, a file may be read with one)
             || crate::set::any() // (and its settings may change the answer; its time zone is in the key: `remembered`)
             || crate::routines::with_views(&self.lake, query, scope).await.map_or(true, |t| t.len() > query.len() && (asks(&t) || catalog_reads(&t).1 || crate::lists::of_a_node(&t))) // (and so may a view it reads: `now()`, files, `pondra.parts`)
             || crate::routines::volatile(&self.lake, query, scope).await // (a Python function may answer differently each time)

@@ -127,7 +127,7 @@ pub fn words(e: &anyhow::Error) -> String {
         {
             c = inner.to_string();
         }
-        let c = parser_said(&c).unwrap_or(c);
+        let c = parser_said(&c).or_else(|| called(&c)).unwrap_or(c);
         if !out.contains(c.trim()) {
             out += if out.is_empty() { "" } else { ": " };
             out += &c;
@@ -137,6 +137,18 @@ pub fn words(e: &anyhow::Error) -> String {
     let out = dimensions(out);
     let out = crate::store_says::told(&out); // (a bucket's or a web server's request that failed)
     crate::ext_spec::readable(&out) // (DataFusion's words for spilling, in the setting Pondra asks for, and in Postgres's words; files as SQL named them)
+}
+
+/// A call no form of its function takes, without DataFusion's list of what each form said of it, which began "Internal error" as
+/// if the fault were ours: what is called with what, which leads now, and the forms there are. A function of one form keeps
+/// what that one says ("expects 2 arguments but received 1"), without the label before it.
+fn called(c: &str) -> Option<String> {
+    const TAKEN_BY_NONE: &str = "No function matches the given name and argument types '";
+    if c.contains("failed to match any signature") {
+        return c.find(TAKEN_BY_NONE).map(|at| c[at..].to_string());
+    }
+    let (label, cause) = c.split_once("' user-defined coercion failed with: Error during planning: ")?;
+    label.strip_prefix("Function '").filter(|name| !name.contains('\'')).map(|_| cause.to_string())
 }
 
 /// An error's text without the labels DataFusion puts before its cause (a rule's name for an analyzer rule's error,
@@ -896,6 +908,19 @@ mod tests {
                 _ => assert_eq!(super::of(&e.expect_err(json)), "22P02", "{json}"),
             }
         }
+    }
+
+    /// A call that no form of its function takes says so first, not "Internal error"; one form's own words lead where there is one.
+    #[test]
+    fn a_call_no_form_takes_says_what_was_called() {
+        let words = |c: &'static str| super::words(&anyhow::Error::msg(c));
+        let none = "No function matches the given name and argument types 'round(Int64, Int64, Int64)'. You might need to add explicit type casts.\n\tCandidate functions:\n\tround(value)";
+        for before in ["Internal error: Function 'round' failed to match any signature, errors: Error during planning: Function 'round' expects 2 arguments but received 3. ",
+            "Function 'round' user-defined coercion failed with: Internal error: Function 'round' failed to match any signature, errors: Error during planning: x. "] {
+            assert_eq!(super::words(&anyhow::anyhow!("Error during planning: {before}{none}")), none);
+        }
+        assert_eq!(words("Error during planning: Function 'repeat' user-defined coercion failed with: Error during planning: Function 'repeat' expects 2 arguments but received 1"), "Function 'repeat' expects 2 arguments but received 1");
+        assert_eq!(words("Error during planning: Function 'upper' expects 1 arguments but received 2"), "Function 'upper' expects 1 arguments but received 2");
     }
 
     #[test]

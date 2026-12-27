@@ -723,9 +723,11 @@ true
 statement error 22003 percentile_cont's percentile is a number from 0 to 1
 SELECT percentile_cont(1.5) WITHIN GROUP (ORDER BY x) FROM qd
 
-# A text is refused by the median and by a list of fractions, as before
-statement error
-SELECT median(x) FROM (VALUES ('a'), ('b')) AS t(x)
+# The median of texts is the lower of the middle two (DuckDB's); a text is refused by a list of fractions, as before
+query T
+SELECT median(x) FROM (VALUES ('b'), ('a')) AS t(x)
+----
+a
 
 statement error
 SELECT percentile_cont(ARRAY[0.5]) WITHIN GROUP (ORDER BY x) FROM (VALUES ('a'), ('b')) AS t(x)

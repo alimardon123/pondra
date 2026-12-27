@@ -171,6 +171,8 @@ mod measures;
 mod at;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the checks on a query's SQL, an aggregate across a join and a hand-computed measure: the front's pass)
 mod agent_checks;
+#[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a total that a join counts twice, one of those checks)
+mod fan_out;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (a query of a table reads a view kept in its commits, the front's pass: S2)
 mod rollups;
 #[cfg_attr(not(feature = "lake"), allow(dead_code))] // (the rows behind a number, written by the front's pass)

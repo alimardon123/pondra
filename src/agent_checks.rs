@@ -1,20 +1,19 @@
 //! The checks on a query's SQL (semantic S3-7): what a query may say that its answer doesn't mean, told as a notice, or
 //! refused under `MEASURE_CHECKS ERROR`. Two are looked for here. An aggregate that counts a row of one table once per row
-//! of another it joins to (a fan-out: `sum(o.amount)` over `orders o JOIN lines l ON l.order_id = o.id`, where
-//! `lines.order_id` is a foreign key to `orders.id`, so each order is counted once per line). And an aggregate that is,
+//! of another it joins to (`sum(o.amount)` over the orders joined to their lines: `fan_out`). And an aggregate that is,
 //! by its text, a measure a view with measures already has (`sum(amount)` over `orders` when `sales` has
 //! `sum(amount) AS MEASURE revenue` over `orders`): the answer is right, but the measure is the one to ask for.
-//! Only key facts say a join is one to many, so a join no fact speaks of is never told. The pass never changes the tree.
+//! The pass never changes the tree.
 
 use pondra_base::sorts::Sorts;
-use crate::front::{Facts, Front, TreePass};
+use crate::front::{Facts, Front, Relation, TreePass};
 use crate::measure_views::Definition;
 use crate::measures::last_part;
-use crate::table_record::{Constraint, Kind};
+use crate::table_record::Kind;
 use crate::text;
 use crate::users::Checks;
 use anyhow::Result;
-use datafusion::sql::sqlparser::ast::{self, BinaryOperator, DuplicateTreatment, Expr, JoinConstraint, JoinOperator, Select, SelectItem, Statement, TableFactor, Visitor};
+use datafusion::sql::sqlparser::ast::{self, DuplicateTreatment, Expr, Select, SelectItem, Statement, TableFactor, Visitor};
 use futures::future::BoxFuture;
 use regex::Regex;
 use std::collections::{BTreeSet, HashMap};
@@ -59,15 +58,23 @@ fn tree<'a, 'f>(front: &'a (dyn Front + 'static), stmts: &'a mut [Statement], fa
         if level == Checks::Off {
             return Ok(false);
         }
-        let mut seen = Seen { views: &facts.measure_views, found: vec![], joined: vec![], ctes: BTreeSet::new() };
-        for stmt in stmts.iter().filter(|s| checked(s)) {
+        let mut seen = Seen { views: &facts.measure_views, found: vec![], tables: BTreeSet::new(), joins: false, counts: false, ctes: BTreeSet::new() };
+        let asked = || stmts.iter().filter(|s| checked(s));
+        for stmt in asked() {
             let _ = crate::walk::visit(stmt, &mut seen); // (every SELECT of the query: its CTEs and subqueries too)
         }
-        let Seen { mut found, joined, ctes, .. } = seen;
-        if !joined.is_empty() {
-            let tables: BTreeSet<String> = joined.iter().flat_map(|s| items(s, &ctes)).filter_map(|(_, t)| t).collect();
+        let Seen { mut found, tables, joins, counts, .. } = seen;
+        if joins && counts {
             let keyed = front.key_facts(tables).await?; // (one read for every join of the statement)
-            found.extend(joined.iter().flat_map(|s| fan_out(s, &keyed, &ctes)));
+            if keyed.values().flatten().any(|c| c.kind == Kind::ForeignKey) {
+                let mut columns = HashMap::new();
+                for table in keyed.keys() {
+                    if let Some(Relation::Columns(cols)) = front.relation(table).await {
+                        columns.insert(table.clone(), cols.into_iter().map(|(name, ..)| name).collect());
+                    }
+                }
+                found.extend(asked().flat_map(|s| crate::fan_out::found(s, &keyed, &columns)));
+            }
         }
         crate::set::tell_checks(level, found)?;
         Ok(false)
@@ -85,13 +92,15 @@ fn checked(s: &Statement) -> bool {
     }
 }
 
-/// What a walk of a statement's SELECTs finds: `hand_measures`' findings, a copy of each SELECT that joins two items and
-/// calls one of `COUNTING` (what `fan_out` reads, once their key facts are read), and the names of the statement's CTEs,
-/// which a FROM reads as their own rows, not a table's (a CTE named as a table, grouped to one row a key, is no fan-out).
+/// What a walk of a statement's SELECTs finds: `hand_measures`' findings; the relations it names, whether one of them joins two
+/// items and whether one calls one of `COUNTING` (what `fan_out` is asked for); and the names of the statement's CTEs, which a
+/// FROM reads as their own rows, not a table's.
 struct Seen<'v> {
     views: &'v HashMap<String, Arc<Definition>>,
     found: Vec<String>,
-    joined: Vec<Select>,
+    tables: BTreeSet<String>,
+    joins: bool,
+    counts: bool,
     ctes: BTreeSet<String>,
 }
 
@@ -104,166 +113,27 @@ impl Visitor for Seen<'_> {
         ControlFlow::Continue(())
     }
 
+    fn pre_visit_relation(&mut self, name: &ast::ObjectName) -> ControlFlow<()> {
+        self.tables.insert(text::object(name));
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+        self.counts |= matches!(e, Expr::Function(f) if counting(f));
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
         if !self.views.is_empty() {
             self.found.extend(hand_measures(select, self.views, &self.ctes));
         }
-        let joined = select.from.iter().map(|f| 1 + f.joins.len()).sum::<usize>() >= 2;
-        if joined && !counted(select).is_empty() {
-            self.joined.push(select.clone());
-        }
+        self.joins |= select.from.iter().map(|f| 1 + f.joins.len()).sum::<usize>() >= 2;
         ControlFlow::Continue(())
     }
 }
 
-/// The calls of `COUNTING` a select shows or its HAVING reads (`counting_calls`).
-fn counted(select: &Select) -> Vec<ast::Function> {
-    let mut calls = vec![];
-    for e in projected(select).into_iter().chain(select.having.iter()) {
-        counting_calls(e, &mut calls);
-    }
-    calls
-}
-
-/// The FROM items of a select, each by the name the query knows it by (its alias, or its table's last name part), with
-/// the table it reads when it is a plain table (`orders o` is `o`, of `orders`). A derived table reads no table, and nor
-/// does a name one of `ctes` (the statement's CTEs) has.
-fn items(select: &Select, ctes: &BTreeSet<String>) -> Vec<(String, Option<String>)> {
-    select
-        .from
-        .iter()
-        .flat_map(|f| std::iter::once(&f.relation).chain(f.joins.iter().map(|j| &j.relation)))
-        .filter_map(|r| match r {
-            TableFactor::Table { name, alias, args, .. } => {
-                let known = alias.as_ref().map(|a| text::ident(&a.name)).unwrap_or_else(|| last_part(name));
-                let cte = name.0.len() == 1 && ctes.contains(&last_part(name).to_lowercase());
-                Some((known, (args.is_none() && !cte).then(|| text::object(name))))
-            }
-            TableFactor::Derived { alias: Some(a), .. } => Some((text::ident(&a.name), None)),
-            _ => None,
-        })
-        .collect()
-}
-
 /// The last part of a table's name as text (`orders` of `public.orders`), unquoted.
-fn last_name(table: &str) -> &str { table.rsplit('.').next().unwrap_or(table).trim_matches('"') }
-
-/// Finding 1: an aggregate over the one side of a one-to-many join. Each equality of two qualified columns (a join's ON, or a
-/// WHERE's of a comma join) is read both ways, and `facts` says which way is one to many (`one_to_many`); an aggregate that
-/// reads only the one side's columns is then told, since the join repeats each of its rows once per row of the many side.
-fn fan_out(select: &Select, facts: &HashMap<String, Vec<Constraint>>, ctes: &BTreeSet<String>) -> Vec<String> {
-    let items = items(select, ctes);
-    let table_of = |alias: &str| items.iter().find(|(n, _)| n == alias).and_then(|(_, t)| t.clone());
-    let mut conds: Vec<&Expr> = vec![];
-    for from in &select.from {
-        for join in &from.joins {
-            if let Some(on) = joined_on(&join.join_operator) {
-                conjuncts(on, &mut conds);
-            }
-        }
-    }
-    if let (Some(w), true) = (&select.selection, select.from.len() >= 2) {
-        conjuncts(w, &mut conds);
-    }
-    let equal: Vec<((String, String), (String, String))> = conds.into_iter().filter_map(equality).collect();
-    let mut edges: Vec<Edge> = vec![];
-    for ((a, ac), (b, bc)) in &equal {
-        let (Some(ta), Some(tb)) = (table_of(a.as_str()), table_of(b.as_str())) else { continue };
-        if a == b {
-            continue;
-        }
-        if one_to_many(facts, &ta, ac, &tb, bc) {
-            edges.push(Edge { one: a.clone(), one_table: ta.clone(), key: ac.clone(), many_table: tb.clone(), fk: bc.clone() });
-        }
-        if one_to_many(facts, &tb, bc, &ta, ac) {
-            edges.push(Edge { one: b.clone(), one_table: tb, key: bc.clone(), many_table: ta, fk: ac.clone() });
-        }
-    }
-    let mut out = vec![];
-    for f in &counted(select) {
-        let Some(alias) = one_alias(f) else { continue };
-        if let Some(edge) = edges.iter().find(|e| e.one == alias) {
-            // (each table by its own name, as the query most likely wrote it: a session's path writes `orders` in full)
-            let (one, many) = (last_name(&edge.one_table), last_name(&edge.many_table));
-            out.push(format!(
-                "{f} counts each {one} row once per {many} row: {many}.{} is a foreign key to {one}.{} (one to many). Add it up before the join, or ask a measure view",
-                edge.fk, edge.key
-            ));
-        }
-    }
-    out
-}
-
-/// A one-to-many join found by `fan_out`: `one` (of `one_table`, joined on its `key`) to `many_table` on its `fk`.
-struct Edge {
-    one: String,
-    one_table: String,
-    key: String,
-    many_table: String,
-    fk: String,
-}
-
-/// Whether `one_table.key = many_table.fk` joins each row of `one_table` to many rows of `many_table`: `one_table` has a
-/// PRIMARY KEY or UNIQUE of exactly `key`, and `many_table` a FOREIGN KEY of exactly `fk` that references it, and holds no
-/// key of its own on `fk`. Only such facts say so: a join no fact speaks of is not one to many.
-fn one_to_many(facts: &HashMap<String, Vec<Constraint>>, one_table: &str, key: &str, many_table: &str, fk: &str) -> bool {
-    let keyed = |table: &str, col: &str| {
-        facts.get(table).is_some_and(|fs| fs.iter().any(|c| matches!(c.kind, Kind::PrimaryKey | Kind::Unique) && same_cols(&c.columns, &[col])))
-    };
-    let refers = facts.get(many_table).is_some_and(|fs| {
-        fs.iter().any(|c| {
-            c.kind == Kind::ForeignKey
-                && same_cols(&c.columns, &[fk])
-                && matches!(&c.references, Some((t, cols)) if last_name(t).eq_ignore_ascii_case(last_name(one_table)) && same_cols(cols, &[key]))
-        })
-    });
-    keyed(one_table, key) && refers && !keyed(many_table, fk)
-}
-
-/// Whether a constraint's columns are exactly `want`, in order, names aside of case.
-fn same_cols(have: &[String], want: &[&str]) -> bool {
-    have.len() == want.len() && have.iter().zip(want).all(|(h, w)| h.eq_ignore_ascii_case(w))
-}
-
-/// The condition of a join that has one, for the joins that match a row on it (inner, left, right, full, and a plain JOIN).
-fn joined_on(op: &JoinOperator) -> Option<&Expr> {
-    match op {
-        JoinOperator::Join(JoinConstraint::On(e))
-        | JoinOperator::Inner(JoinConstraint::On(e))
-        | JoinOperator::Left(JoinConstraint::On(e))
-        | JoinOperator::LeftOuter(JoinConstraint::On(e))
-        | JoinOperator::Right(JoinConstraint::On(e))
-        | JoinOperator::RightOuter(JoinConstraint::On(e))
-        | JoinOperator::FullOuter(JoinConstraint::On(e)) => Some(e),
-        _ => None,
-    }
-}
-
-/// The parts of a condition joined by AND, each one left as it is.
-fn conjuncts<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
-    match e {
-        Expr::BinaryOp { left, op: BinaryOperator::And, right } => {
-            conjuncts(left, out);
-            conjuncts(right, out);
-        }
-        Expr::Nested(inner) => conjuncts(inner, out),
-        _ => out.push(e),
-    }
-}
-
-/// `a.x = b.y` as its two sides, each a (alias, column) pair in text's form, when both sides are qualified columns.
-fn equality(e: &Expr) -> Option<((String, String), (String, String))> {
-    let Expr::BinaryOp { left, op: BinaryOperator::Eq, right } = e else { return None };
-    Some((qualified(left)?, qualified(right)?))
-}
-
-/// A column qualified by one name (`o.id`), as (name, column) in text's form.
-fn qualified(e: &Expr) -> Option<(String, String)> {
-    match e {
-        Expr::CompoundIdentifier(p) if p.len() == 2 => Some((text::ident(&p[0]), text::ident(&p[1]))),
-        _ => None,
-    }
-}
+pub(crate) fn last_name(table: &str) -> &str { table.rsplit('.').next().unwrap_or(table).trim_matches('"') }
 
 /// The expressions a select's items show (`SELECT a, b AS c`).
 fn projected(select: &Select) -> Vec<&Expr> {
@@ -277,14 +147,17 @@ fn projected(select: &Select) -> Vec<&Expr> {
         .collect()
 }
 
-/// The calls of `COUNTING` in an expression, each not DISTINCT and not over a subquery (`count(DISTINCT x)` counts a
-/// value once, whatever it meets; `count(*)` reads no column and is none of its items either).
+/// Whether `f` is a call of one of `COUNTING`, not DISTINCT (`count(DISTINCT x)` counts a value once, whatever it meets).
+pub(crate) fn counting(f: &ast::Function) -> bool {
+    let ast::FunctionArguments::List(args) = &f.args else { return false };
+    !matches!(args.duplicate_treatment, Some(DuplicateTreatment::Distinct)) && COUNTING.contains(&text::object(&f.name).to_lowercase().as_str())
+}
+
+/// The calls of `COUNTING` in an expression (`counting`).
 fn counting_calls(e: &Expr, out: &mut Vec<ast::Function>) {
     let _ = crate::walk::visit_expressions(e, |x| {
         if let Expr::Function(f) = x {
-            let name = text::object(&f.name).to_lowercase();
-            let distinct = matches!(&f.args, ast::FunctionArguments::List(l) if matches!(l.duplicate_treatment, Some(DuplicateTreatment::Distinct)));
-            if COUNTING.contains(&name.as_str()) && matches!(&f.args, ast::FunctionArguments::List(_)) && !distinct {
+            if counting(f) {
                 out.push(f.clone());
             }
         }
@@ -292,28 +165,7 @@ fn counting_calls(e: &Expr, out: &mut Vec<ast::Function>) {
     });
 }
 
-/// The one alias every column of an aggregate's arguments is qualified by, when there is one and no column is bare (a
-/// bare column could be of any item, so the pass can't tell which one an aggregate reads).
-fn one_alias(f: &ast::Function) -> Option<String> {
-    let e = Expr::Function(f.clone());
-    let (mut quals, mut bare) = (BTreeSet::new(), false);
-    let _ = crate::walk::visit_expressions(&e, |x| {
-        match x {
-            Expr::Identifier(_) => bare = true,
-            Expr::CompoundIdentifier(p) if p.len() == 2 => {
-                quals.insert(text::ident(&p[0]));
-            }
-            _ => {}
-        }
-        ControlFlow::<()>::Continue(())
-    });
-    match (bare, quals.len()) {
-        (false, 1) => quals.into_iter().next(),
-        _ => None,
-    }
-}
-
-/// Finding 2: an aggregate over one table `t` whose text, with every qualifier cut, is a measure's expression of a view
+/// An aggregate over one table `t` whose text, with every qualifier cut, is a measure's expression of a view
 /// with measures over `t` alone (no FROM but `t`, no WHERE of its own: `alone`), when the view can answer the query: each
 /// column it groups by or filters on is one of the view's dimensions (`by_dimensions`; `SELECT status, count(*) FROM
 /// orders GROUP BY status` is not told of a view with no `status`, since `MEASURE` there can't say it: 12-06 audit M11). A
@@ -470,71 +322,7 @@ mod tests {
         }
     }
 
-    fn key(kind: Kind, cols: &[&str]) -> Constraint {
-        Constraint { name: "k".into(), kind, columns: cols.iter().map(|c| c.to_string()).collect(), references: None, enforced: true, on: None, full: false, index: false, id: String::new(), held: Default::default() }
-    }
-
-    fn fk(cols: &[&str], table: &str, refs: &[&str]) -> Constraint {
-        Constraint {
-            name: "fk".into(),
-            kind: Kind::ForeignKey,
-            columns: cols.iter().map(|c| c.to_string()).collect(),
-            references: Some((table.to_string(), refs.iter().map(|c| c.to_string()).collect())),
-            enforced: false,
-            on: None,
-            full: false,
-            index: false,
-            id: String::new(),
-            held: Default::default(),
-        }
-    }
-
-    /// `orders` with a key on `id`, and `lines` with a foreign key `order_id` to it.
-    fn orders_and_lines() -> HashMap<String, Vec<Constraint>> {
-        HashMap::from([
-            ("orders".to_string(), vec![key(Kind::PrimaryKey, &["id"])]),
-            ("lines".to_string(), vec![fk(&["order_id"], "orders", &["id"])]),
-        ])
-    }
-
-    const JOIN: &str = "SELECT {} FROM orders o JOIN lines l ON l.order_id = o.id";
-
-    fn fan(sql: &str, facts: &HashMap<String, Vec<Constraint>>) -> Vec<String> { fan_out(&select(sql), facts, &BTreeSet::new()) }
-
     fn hand(sql: &str, views: &HashMap<String, Arc<Definition>>) -> Vec<String> { hand_measures(&select(sql), views, &BTreeSet::new()) }
-
-    #[test]
-    fn a_sum_over_the_one_side_of_a_foreign_key_join_is_told() {
-        let facts = orders_and_lines();
-        let found = fan(&JOIN.replace("{}", "sum(o.amount)"), &facts);
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert!(found[0].starts_with("sum(o.amount) counts each orders row once per lines row: lines.order_id is a foreign key to orders.id"));
-        assert_eq!(fan(&JOIN.replace("{}", "avg(o.amount), string_agg(o.code, ',')"), &facts).len(), 2);
-    }
-
-    #[test]
-    fn a_sum_over_the_many_side_or_a_min_or_a_distinct_count_is_not_told() {
-        let facts = orders_and_lines();
-        assert!(fan(&JOIN.replace("{}", "sum(l.qty)"), &facts).is_empty());
-        assert!(fan(&JOIN.replace("{}", "max(o.amount)"), &facts).is_empty());
-        assert!(fan(&JOIN.replace("{}", "count(DISTINCT o.id)"), &facts).is_empty());
-        assert!(fan(&JOIN.replace("{}", "count(*)"), &facts).is_empty());
-    }
-
-    #[test]
-    fn a_join_no_key_fact_speaks_of_is_not_told() {
-        let facts = HashMap::from([("orders".to_string(), vec![key(Kind::PrimaryKey, &["id"])])]);
-        assert!(fan(&JOIN.replace("{}", "sum(o.amount)"), &facts).is_empty());
-        assert!(fan(&JOIN.replace("{}", "sum(o.amount)"), &HashMap::new()).is_empty());
-    }
-
-    #[test]
-    fn a_comma_join_with_a_where_equality_is_told() {
-        let facts = orders_and_lines();
-        let found = fan("SELECT sum(o.amount) FROM orders o, lines l WHERE l.order_id = o.id", &facts);
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert!(fan("SELECT sum(o.amount) FROM orders o, lines l WHERE l.qty > 1", &facts).is_empty());
-    }
 
     /// `sales`, a view with a measure over `orders` alone.
     fn sales() -> HashMap<String, Arc<Definition>> {
@@ -574,9 +362,6 @@ mod tests {
         assert_eq!(hand("SELECT o.region, sum(amount) AS s FROM orders o GROUP BY ALL", &sales()).len(), 1);
         let ctes = BTreeSet::from(["orders".to_string()]);
         assert!(hand_measures(&select("SELECT sum(amount) FROM orders"), &sales(), &ctes).is_empty(), "a CTE named orders");
-        let facts = orders_and_lines();
-        let grouped = "SELECT sum(o.amount) FROM orders o JOIN lines l ON l.order_id = o.id";
-        assert!(fan_out(&select(grouped), &facts, &BTreeSet::from(["lines".to_string()])).is_empty(), "lines is a CTE: one row a key, as it may be");
     }
 
     /// The checks read a query, and the query an INSERT or a CREATE TABLE … AS runs (12-06 audit M11); a CTE's name is
@@ -589,11 +374,11 @@ mod tests {
         assert!(checked(&parse("CREATE TABLE t AS SELECT sum(amount) FROM orders")));
         assert!(!checked(&parse("CREATE TABLE t (a INT)")));
         let views = sales();
-        let mut seen = Seen { views: &views, found: vec![], joined: vec![], ctes: BTreeSet::new() };
+        let mut seen = Seen { views: &views, found: vec![], tables: BTreeSet::new(), joins: false, counts: false, ctes: BTreeSet::new() };
         let stmt = parse("WITH orders AS (SELECT 1 AS amount) INSERT INTO t SELECT sum(amount) FROM orders");
         let _ = crate::walk::visit(&stmt, &mut seen);
         assert!(seen.found.is_empty(), "{:?}", seen.found);
-        let mut seen = Seen { views: &views, found: vec![], joined: vec![], ctes: BTreeSet::new() };
+        let mut seen = Seen { views: &views, found: vec![], tables: BTreeSet::new(), joins: false, counts: false, ctes: BTreeSet::new() };
         let _ = crate::walk::visit(&parse("CREATE TABLE t AS SELECT region, sum(amount) FROM orders GROUP BY region"), &mut seen);
         assert_eq!(seen.found.len(), 1, "{:?}", seen.found);
     }
@@ -602,13 +387,6 @@ mod tests {
     /// there, and tells them by the names the query wrote.
     #[test]
     fn names_a_session_path_writes_in_full_are_told_as_written() {
-        let facts = HashMap::from([
-            ("bot_agent.public.orders".to_string(), vec![key(Kind::PrimaryKey, &["id"])]),
-            ("bot_agent.public.lines".to_string(), vec![fk(&["order_id"], "orders", &["id"])]),
-        ]);
-        let found = fan("SELECT sum(o.amount) FROM bot_agent.public.orders o JOIN bot_agent.public.lines l ON l.order_id = o.id", &facts);
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert!(found[0].starts_with("sum(o.amount) counts each orders row once per lines row: lines.order_id is a foreign key to orders.id"), "{found:?}");
         let theirs = sales()["sales"].clone();
         let mut views = sales();
         views.insert("bot_agent.sales".into(), theirs.clone());

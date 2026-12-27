@@ -187,3 +187,14 @@ SELECT i, n FROM docs MATCH_RECOGNIZE (ORDER BY i MEASURES LAST(A.doc->'n') AS n
 
 statement ok
 DROP TABLE docs
+
+# In a function's body
+statement ok
+CREATE MACRO dips(s) AS TABLE SELECT start_day, bottom_day, end_day FROM ticker MATCH_RECOGNIZE (PARTITION BY symbol ORDER BY day MEASURES strt.day AS start_day, LAST(down.day) AS bottom_day, LAST(up.day) AS end_day ONE ROW PER MATCH AFTER MATCH SKIP TO LAST up PATTERN (strt down+ up+) DEFINE down AS down.price < PREV(down.price), up AS up.price > PREV(up.price)) WHERE symbol = s
+
+query III
+SELECT * FROM dips('ACME') ORDER BY start_day
+----
+5 6 10
+10 12 13
+14 16 18

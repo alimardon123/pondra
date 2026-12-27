@@ -1958,7 +1958,7 @@ def meaning_checks(a, engines, todo, out, lineage):
             finally:
                 s.stop()
             if not (said[0] == "42000" and slip["says"] in said[1]):
-                res["slips"][slip["q"]] = {"state": said[0], "said": said[1][:300]}
+                res["slips"][slip["sql"]] = {"state": said[0], "said": said[1][:300]}
         t = next((t for t in todo if t["id"] == "d02"), None)
         if t:
             s, kit = opened(t, m, "meaning", "loop")

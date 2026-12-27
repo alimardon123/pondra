@@ -1,0 +1,159 @@
+# What the guides' examples showed: a table function of one's own beside LATERAL and WITH ORDINALITY, a query after its RETURN, ASOF
+# LEFT JOIN with a MATCH_CONDITION, and a session's own secrets in the list of them.
+statement ok
+CREATE TABLE lt (id INT, x INT)
+
+statement ok
+INSERT INTO lt VALUES (1, 2), (2, 3), (3, NULL)
+
+statement ok
+CREATE FUNCTION lt_under(n INT) RETURNS TABLE (i INT, w TEXT) LANGUAGE sql AS $$ SELECT id, 'w' || id FROM lt WHERE x < n $$
+
+# LATERAL in front of a table function of one's own reads the row before it, as the call alone does.
+query IIT
+SELECT o.id, f.i, f.w FROM lt o, LATERAL lt_under(o.x) f ORDER BY 1, 2
+----
+2 1 w1
+
+query IIT
+SELECT o.id, f.i, f.w FROM lt o CROSS JOIN LATERAL lt_under(o.x) f ORDER BY 1, 2
+----
+2 1 w1
+
+query IIT
+SELECT o.id, f.i, f.w FROM lt o LEFT JOIN LATERAL lt_under(o.x) f ON true ORDER BY 1, 2
+----
+1 NULL NULL
+2 1 w1
+3 NULL NULL
+
+query II
+SELECT o.id, f.a FROM lt o JOIN LATERAL lt_under(o.x) AS f(a, b) ON f.b = 'w1' ORDER BY 1, 2
+----
+2 1
+
+query II
+SELECT o.id, i FROM lt o CROSS JOIN LATERAL lt_under(o.x + 1) ORDER BY 1, 2
+----
+1 1
+2 1
+2 2
+
+# WITH ORDINALITY numbers its rows, each call's from 1.
+query ITI
+SELECT * FROM lt_under(9) WITH ORDINALITY ORDER BY i
+----
+1 w1 1
+2 w2 2
+
+query II
+SELECT a, c FROM lt_under(9) WITH ORDINALITY AS f(a, b, c) ORDER BY a
+----
+1 1
+2 2
+
+query III
+SELECT o.id, f.i, f.ordinality FROM lt o CROSS JOIN LATERAL lt_under(o.x + 1) WITH ORDINALITY f ORDER BY 1, 3
+----
+1 1 1
+2 1 1
+2 2 2
+
+# Snowflake's MATCH_CONDITION keeps a row with no match, with or without LEFT.
+statement ok
+CREATE TABLE lt_q (s TEXT, at INT, p INT)
+
+statement ok
+INSERT INTO lt_q VALUES ('a', 1, 10), ('a', 5, 11), ('b', 9, 12)
+
+statement ok
+CREATE TABLE lt_t (s TEXT, at INT)
+
+statement ok
+INSERT INTO lt_t VALUES ('a', 6), ('b', 2)
+
+query TII
+SELECT t.s, t.at, q.p FROM lt_t t ASOF JOIN lt_q q MATCH_CONDITION (t.at >= q.at) ON t.s = q.s ORDER BY 1
+----
+a 6 11
+b 2 NULL
+
+query TII
+SELECT t.s, t.at, q.p FROM lt_t t ASOF LEFT JOIN lt_q q MATCH_CONDITION (t.at >= q.at) ON t.s = q.s ORDER BY 1
+----
+a 6 11
+b 2 NULL
+
+query TII
+SELECT t.s, t.at, q.p FROM lt_t t ASOF LEFT OUTER JOIN lt_q q MATCH_CONDITION (t.at >= q.at) ON t.s = q.s ORDER BY 1
+----
+a 6 11
+b 2 NULL
+
+# A session's temporary secret is listed from when it is made to when it is dropped (an answer kept for the same text said neither).
+query T
+SELECT name FROM secrets()
+----
+
+statement ok
+CREATE TEMPORARY SECRET lt_s (TYPE s3, KEY_ID 'a', SECRET 'b', REGION 'us-east-1')
+
+query T
+SELECT name FROM secrets()
+----
+lt_s
+
+statement ok
+DROP TEMPORARY SECRET lt_s
+
+query T
+SELECT name FROM secrets()
+----
+
+# A table function's query after RETURN, as Databricks and SQL Server write it; its columns are the query's where RETURNS TABLE names none.
+statement ok
+CREATE FUNCTION lt_least(n INT) RETURNS TABLE (i INT, x INT) RETURN SELECT id, x FROM lt WHERE x >= n
+
+query II
+SELECT * FROM lt_least(3)
+----
+2 3
+
+statement ok
+CREATE FUNCTION lt_named(n INT) RETURNS TABLE RETURN SELECT id AS i, x * n AS y FROM lt WHERE x IS NOT NULL
+
+query II
+SELECT * FROM lt_named(10) ORDER BY i
+----
+1 20
+2 30
+
+statement ok
+CREATE FUNCTION lt_as(n INT) RETURNS TABLE AS RETURN (SELECT id FROM lt WHERE id > n)
+
+query I
+SELECT * FROM lt_as(1) ORDER BY id
+----
+2
+3
+
+statement ok
+CREATE FUNCTION lt_with(n INT) RETURNS TABLE (a INT) RETURN WITH q AS (SELECT id FROM lt) SELECT id + n FROM q
+
+query II
+SELECT o.id, w.a FROM lt o JOIN LATERAL lt_with(o.id) w ON w.a > 4 ORDER BY 1, 2
+----
+2 5
+3 5
+3 6
+
+statement ok
+CREATE FUNCTION lt_most() RETURNS INT RETURN SELECT max(x) FROM lt
+
+query II
+SELECT lt_most(), lt_most() + 1
+----
+3 4
+
+statement error 42601
+CREATE FUNCTION lt_bad() RETURNS TABLE (a INT) RETURN 1 + 2

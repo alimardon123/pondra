@@ -185,7 +185,7 @@ pub(crate) fn passes() -> Vec<crate::passes::Pass> {
             run: Run::Parse(Parse { claims: "only", reads: &["SELECT * FROM ONLY t AS a", "UPDATE ONLY t AS a SET v = 1", "TRUNCATE ONLY (t)", "UPDATE t * SET v = 1", "DELETE FROM t * AS a WHERE a.v = 1"], hook: Hook::Statement(crate::dialect::only) }),
         },
         // (`json_extract…` is a word's start, so a mark; `).a`, Snowflake's `payload:page`)
-        Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &[":"], &["//"], &[".", "*"], &["@@"]], literals: false, run: Run::Wants(wants_forms) },
+        Pass { name: "friendly.forms", order: 10, words: forms, marks: vec![&["json_extract"], &[")", "."], &["]", "."], &[":"], &["//"], &[".", "*"], &["@@"]], literals: false, run: Run::Wants(wants_forms) },
         Pass {
             name: "friendly.marked",
             order: 20,
@@ -366,7 +366,7 @@ fn wants_forms(sql: &str) -> bool {
     // (the last alternatives: BigQuery's `SAFE.f(`, and Snowflake's `payload:page` (a colon after a word or a closing
     // bracket, then a letter, `_`, a quote or `[`: not `x::INT`, nor `a = :p`, a parameter))
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        crate::text::look(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|\)\s*\.\s*[a-z_"]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\*[^*]*\breplace\s*\(|\b(?:any|all|some)\s*\(|\bdistinct\s+from\s+'|'\s+is\s+(?:not\s+)?distinct\b|@@\w|\blocaltime(?:stamp)?\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w")]\s*\.\s*\*"#)
+        crate::text::look(r#"(?i)\b(?:fetch|order\s+by\s+all|max_by|min_by|arg_max|arg_min|jsonb?|json_extract\w*|json_value|get_json_object|tablesample|sample|pondra_sample|pondra_limit_percent|pivot|unpivot|rename|apply|list_apply|array_apply)\b|\b(?:max|min)\s*\([^()]*,|\bselect\s+(?:all\s+|distinct\s+)?top\b|\b(?:int64|float64|number|byteint)\b|\bwithin\s+group\b|[)\]]\s*\.\s*["\w]|\bsafe\s*\.\s*\w+\s*\(|//|\b(?:semi|anti|positional)\s+join\b|\*\s*ilike\b|\*[^*]*\breplace\s*\(|\b(?:any|all|some)\s*\(|\bdistinct\s+from\s+'|'\s+is\s+(?:not\s+)?distinct\b|@@\w|\blocaltime(?:stamp)?\b|\b(?:generate_series|range)\s*\(|(?:[\w)\]"])\s*:(?:[A-Za-z_"\[])|\[\s*:|:\s*\]|[\w")]\s*\.\s*\*"#)
     });
     // (a type DuckDB names otherwise, or one Pondra refuses by name: `DUCKDB_TYPES`, `OTHER_TYPES`, and the ones sqlparser
     // reads as its own; only where a type stands, after AS or `::`, before a literal's text, or in a CREATE, ALTER or
@@ -1182,7 +1182,7 @@ fn templated(template: &str, parts: &[Expr]) -> Expr { crate::expander::filled(t
 /// DuckDB's `a ASOF [LEFT [OUTER]] JOIN b ON a.k = b.k AND a.t >= b.t`, and its `USING (k, t)`, read as `a ASOF JOIN b
 /// MATCH_CONDITION (pondra_duckdb_asof) ON …` (`…_left` for LEFT), the marker `asof::as_of_tree` takes the inequality of
 /// for Snowflake's MATCH_CONDITION, keeping a row with no match only for LEFT, as DuckDB does: generic reads Snowflake's
-/// form alone. A statement hook (`friendly.asof`).
+/// form alone, which may say LEFT too. A statement hook (`friendly.asof`).
 fn asof_on(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserError>> {
     let r = Rest::of(p);
     let mut edits = Vec::new();
@@ -1198,10 +1198,12 @@ fn asof_on(d: &dyn Dialect, p: &mut Parser) -> Option<Result<Statement, ParserEr
         if !r.is(j, Keyword::JOIN) {
             continue;
         }
-        let on = r.level(j + 1).find(|&k| r.is(k, Keyword::ON) || r.is(k, Keyword::MATCH_CONDITION) || r.is(k, Keyword::USING));
-        let Some(on) = on.filter(|&k| r.is(k, Keyword::ON) || r.is(k, Keyword::USING)) else { continue };
+        let Some(on) = r.level(j + 1).find(|&k| r.is(k, Keyword::ON) || r.is(k, Keyword::MATCH_CONDITION) || r.is(k, Keyword::USING)) else { continue };
         if left {
             edits.push(r.splice(i + 1, j, vec![]));
+        }
+        if r.is(on, Keyword::MATCH_CONDITION) {
+            continue; // (Snowflake's own keeps a row with no match, so its LEFT says what it does)
         }
         let marker = if left { "pondra_duckdb_asof_left" } else { "pondra_duckdb_asof" };
         edits.push(r.splice(on, on, vec![Piece::Text(format!("MATCH_CONDITION ({marker})"))]));
@@ -3848,7 +3850,11 @@ fn dates(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         }
         ("date_subtract", 2) => format!("({}) - ({})", t[0], t[1]), // (Postgres's: of an interval alone)
         ("date_add" | "date_sub", 2) if matches!(a[1], Expr::Interval(_) | Expr::Cast { data_type: DataType::Interval { .. }, .. }) => format!("({}) {} {}", t[0], if name == "date_add" { "+" } else { "-" }, t[1]),
-        ("date_add" | "date_sub", 2) if !matches!(a[1], Expr::Cast { .. }) => format!("{name}({}, CAST({} AS INT))", t[0], t[1]),
+        // (a timestamp's day: Spark's date_add of one is the DATE after it; it was an internal error)
+        ("date_add" | "date_sub", 2) if !matches!((a[0], a[1]), (Expr::Cast { data_type: DataType::Date, .. }, Expr::Cast { .. })) => {
+            let days = if matches!(a[1], Expr::Cast { .. }) { t[1].to_string() } else { format!("CAST({} AS INT)", t[1]) };
+            format!("{name}(CAST({} AS DATE), {days})", t[0])
+        }
         _ => return Ok(None),
     }))
 }
@@ -4096,9 +4102,14 @@ fn expression(e: &mut Expr) -> Result<()> {
             };
             return Err(crate::codes::coded("0A000", format!("{value}{path} is Snowflake's path: Pondra's JSON is text, read with {value}->>'{first}' or json_extract_string({value}, '${steps}')")));
         }
-        // `({'a': 1}).a`, `f(x).a`: a field of a struct that isn't a column, as `…['a']`
-        Expr::CompoundFieldAccess { root, access_chain } if !matches!(**root, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => {
-            for a in access_chain.iter_mut() {
+        // `({'a': 1}).a`, `f(x).a`, `items[1].name`: a field of a struct that isn't a column, as `…['a']` (DataFusion reads the
+        // path of a column alone, up to its first subscript)
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            let path = match **root {
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) => access_chain.iter().take_while(|a| matches!(a, AccessExpr::Dot(_))).count(),
+                _ => 0,
+            };
+            for a in access_chain.iter_mut().skip(path) {
                 if let AccessExpr::Dot(Expr::Identifier(i)) = a {
                     *a = AccessExpr::Subscript(Subscript::Index { index: expr(&quote(&i.value))? });
                 }
@@ -6603,8 +6614,9 @@ mod tests {
         assert_eq!(call("date_add(d, '1 day'::interval)").unwrap(), "((d) + '1 day'::INTERVAL)");
         assert_eq!(call("date_subtract(d, i)").unwrap(), "((d) - (i))");
         // (Spark's own: its days as an INT, once; the part may be a column)
-        assert_eq!(call("date_add(d, 7)").unwrap(), "date_add(d, CAST(7 AS INT))");
-        assert_eq!(call("date_add(d, CAST(7 AS INT))").unwrap(), "date_add(d, CAST(7 AS INT))");
+        assert_eq!(call("date_add(d, 7)").unwrap(), "date_add(CAST(d AS DATE), CAST(7 AS INT))");
+        assert_eq!(call("date_add(d, CAST(7 AS INT))").unwrap(), "date_add(CAST(d AS DATE), CAST(7 AS INT))");
+        assert_eq!(call("date_add(CAST(d AS DATE), CAST(7 AS INT))").unwrap(), "date_add(CAST(d AS DATE), CAST(7 AS INT))");
         assert_eq!(call("datediff(b, a)").unwrap(), "datediff(b, a)");
         assert_eq!(call("date_diff(unit, a, b)").unwrap(), "pondra_date_diff(unit, a, b)");
         let m = call("date_diff('m', a, b)").unwrap_err();

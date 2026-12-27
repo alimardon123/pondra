@@ -19,14 +19,18 @@ pub(crate) fn pass() -> crate::passes::Pass {
     crate::passes::Pass { name: "dotted_keys.quoted", order: 1, words: vec!["from", "set"], marks: vec![], literals: false, run: crate::passes::Run::Wants(wanted) }
 }
 
-/// Whether a name of two parts or more may have a key: its first part isn't seen to be a table's name or an alias.
+/// Whether a name of two parts or more may have a key: its first part isn't seen to be a table's name or an alias, or a dot reads a
+/// field of a subscript's value (`items[1].name`).
 pub fn wanted(sql: &str) -> bool {
-    static DOTTED: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r#"[\w"]\s*\.\s*[A-Za-z_"]"#));
+    static DOTTED: LazyLock<regex::Regex> = LazyLock::new(|| crate::text::look(r#"[\w"\]]\s*\.\s*[A-Za-z_"]"#));
     if !DOTTED.is_match(sql) || !crate::text::has_word_ci(sql, &["from", "set"]) {
         return false;
     }
     let Some(tokens) = crate::text::tokens(sql) else { return false };
     let solid = tokens.solid_refs();
+    if solid.windows(3).any(|w| matches!(w, [Token::RBracket, Token::Period, Token::Word(_)])) {
+        return true;
+    }
     let word = |i: usize| match solid.get(i) {
         Some(Token::Word(w)) => Some(w),
         _ => None,

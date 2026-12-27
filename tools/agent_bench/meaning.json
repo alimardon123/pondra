@@ -45,6 +45,9 @@
  "slips": [
   {"q": "d32", "sql": "SELECT category, sum(list_price) FROM products GROUP BY category", "says": "is the measure catalog_value of shop.catalog"},
   {"q": "d39", "sql": "SELECT sum(p.list_price) FROM products p JOIN order_items i ON i.product_id = p.product_id", "says": "counts each products row once per order_items row"},
+  {"q": "d39", "sql": "SELECT sum(list_price) FROM order_items i JOIN products p ON i.product_id = p.product_id", "says": "sum(list_price) counts each products row once per order_items row"},
+  {"q": "d39", "sql": "SELECT avg(list_price) FROM products JOIN order_items USING (product_id)", "says": "avg(list_price) counts each products row once per order_items row"},
+  {"q": "d39", "sql": "WITH p AS (SELECT * FROM products WHERE NOT discontinued) SELECT sum(p.list_price) FROM p JOIN order_items i ON i.product_id = p.product_id", "says": "sum(p.list_price) counts each products row once per order_items row"},
   {"q": "d38", "sql": "SELECT count(*) FROM orders_v1 WHERE ordered_at >= TIMESTAMP '2025-12-01 00:00:00'", "says": "orders_v1 is tagged deprecated: use orders"}
  ]
 }

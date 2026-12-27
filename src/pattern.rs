@@ -102,7 +102,7 @@ pub fn wanted(sql: &str) -> bool {
 pub(crate) fn tree_pass() -> crate::front::TreePass { crate::front::TreePass { name: "pattern.rewrite", order: 40, looks: &["pattern.wanted"], run: tree } }
 
 fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], facts: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
-    Box::pin(async move { Ok(wanted(facts.sql) && rewrite(front, stmts).await?) })
+    Box::pin(async move { Ok((facts.expands() || wanted(facts.sql)) && rewrite(front, stmts).await?) })
 }
 
 /// Refuses, by name and with what to write, a MATCH_RECOGNIZE the front can't take: SUBSET, which sqlparser doesn't read,

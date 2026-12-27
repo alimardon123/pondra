@@ -206,7 +206,13 @@ pub(crate) fn parse_expr(sql: &str) -> Result<Expr> {
     Ok(e)
 }
 
-pub(crate) fn parse_query(sql: &str) -> Result<ast::Query> { Ok(*crate::parsed::query(sql)?) }
+/// `sql` read as one query, with the forms that the fallback dialect's hooks read (`sum(x) AS MEASURE total` in a body's WITH).
+pub(crate) fn parse_query(sql: &str) -> Result<ast::Query> {
+    crate::parsed::query(sql).map(|q| *q).or_else(|refused| match crate::parsed::read(sql).map(|mut s| (s.pop(), s.is_empty())) {
+        Ok((Some(ast::Statement::Query(q)), true)) => Ok(*q),
+        _ => Err(refused.into()),
+    })
+}
 
 /// A query that may start with FROM (DuckDB's `FROM t`, alone or as a subquery, a CTE or a view's, an INSERT's rows
 /// (`INSERT INTO t [(a, b)] FROM u`) or a side of a UNION, INTERSECT or EXCEPT). One it misses is planned with no
@@ -734,6 +740,8 @@ pub(crate) struct Expander<'a> {
     pub(crate) own: usize, // (an INSERT's own VALUES: `values_apart`)
     pub(crate) columns: &'a HashMap<String, Vec<String>>, // (the lake's tables named, for an argument's columns: `owner`)
     pub(crate) scopes: Vec<Option<Scope<'a>>>, // (each query's FROM around a call, innermost last; None: a UNION's)
+    pub(crate) measured: &'a HashMap<String, std::sync::Arc<crate::measure_views::Definition>>, // (the views with measures a body may read)
+    pub(crate) kept: bool, // (not a materialized view's own query: a kept view's rows may answer a measure, `measure_views::Called`)
 }
 
 /// A FROM's relations, and its joins by their columns' names.
@@ -908,8 +916,9 @@ impl<'a> Expander<'a> {
     fn call<T: ast::VisitMut + ast::Visit>(&self, name: &str, r: &Routine, args: &[FunctionArg], mut body: T) -> Result<(T, Vec<Expr>)> {
         ensure!(self.depth < 16, crate::codes::coded("54001", format!("{name}: functions calling functions 16 deep (a loop?)")));
         let mut values = arguments_by(name, r, args, |d| self.default(name, r, d))?;
-        if crate::text::mentions(&r.body, "from") {
-            let theirs = names_in(&body);
+        let from = crate::text::mentions(&r.body, "from");
+        let theirs = if from { names_in(&body) } else { Default::default() };
+        if from {
             for v in values.values_mut() {
                 self.qualify(v).map_err(|e| e.context(format!("{name}'s argument {}", crate::text::print(&*v))))?;
                 // A column named by a relation the body names too would be read as the body's.
@@ -935,6 +944,8 @@ impl<'a> Expander<'a> {
                 },
                 _ => None,
             },
+            // (`d.low`, `d.sub.x`: a field of the parameter's value, where the body reads no table of its name)
+            Expr::CompoundIdentifier(path) => values.get_key_value(&ident(&path[0])).filter(|(n, _)| !theirs.contains(&n.to_lowercase())),
             _ => None,
         };
         // (each use is a copy: a parameter used twice by functions calling functions doubles at every
@@ -959,10 +970,18 @@ impl<'a> Expander<'a> {
         }
         let _ = crate::walk::visit_expressions_mut(&mut body, |e| {
             if let Some((_, v)) = param(e) {
-                *e = grouped(v.clone());
+                let v = grouped(v.clone());
+                *e = match e {
+                    Expr::CompoundIdentifier(path) => fields(v, &path[1..]),
+                    _ => v,
+                };
             }
             ControlFlow::<()>::Continue(())
         });
+        // (the measures it names, before what they read is put in too, as in a statement)
+        if let Some(part) = crate::measure_views::Semantics::get().filter(|s| (s.wanted)(&r.body, self.measured)) {
+            (part.called)(&crate::measure_views::Called { views: self.measured, lake: self.name, routine: &|n| self.all.contains_key(n), rows: self.kept }, &mut body)?;
+        }
         self.within(name, r, &mut body, self.scopes.clone())?;
         // (a body calling functions several times grows as theirs do: four calls, ten deep, are a
         // million expressions, which took the node's memory before anything was planned)
@@ -974,6 +993,12 @@ impl<'a> Expander<'a> {
         ensure!(n <= LARGEST, crate::codes::coded("54000", format!("{name}: written out, it is over {LARGEST} expressions (functions calling functions several times each); work a value out once, in a CTE")));
         Ok((body, r.params.iter().map(|p| values[&p.name].clone()).collect()))
     }
+}
+
+/// `value`'s field that `path` leads to, one name in another: `value['sub']['x']`.
+fn fields(value: Expr, path: &[ast::Ident]) -> Expr {
+    let key = |i: &ast::Ident| ast::AccessExpr::Subscript(ast::Subscript::Index { index: Expr::value(ast::Value::SingleQuotedString(ident(i))) });
+    Expr::CompoundFieldAccess { root: Box::new(value), access_chain: path.iter().map(key).collect() }
 }
 
 /// The most expressions one function's call may come to, written out.
@@ -1023,7 +1048,7 @@ fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Stat
                 if crate::past_names::wanted(facts) {
                     crate::past_names::ctes(s)?; // (a CTE read AT (…) as a subquery, before `pondra_at(c, …)` is read as a table here)
                 }
-                let mut expander = Expander { name: &facts.name, all, lake: &facts.routines.lake, views: facts.views, outside: &facts.outside, formats: &facts.formats, depth: 0, own: 0, columns: &columns, scopes: vec![] };
+                let mut expander = Expander { name: &facts.name, all, lake: &facts.routines.lake, views: facts.views, outside: &facts.outside, formats: &facts.formats, depth: 0, own: 0, columns: &columns, scopes: vec![], measured: &facts.measure_views, kept: !matches!(s, Statement::CreateView(v) if v.materialized) };
                 if let ControlFlow::Break(e) = crate::walk::visit_mut(s, &mut expander) {
                     return Err(e);
                 }
@@ -1217,6 +1242,15 @@ impl VisitorMut for Expander<'_> {
     }
 
     fn post_visit_table_factor(&mut self, t: &mut TableFactor) -> ControlFlow<Self::Break> {
+        if let TableFactor::Function { name, args, alias, with_ordinality, .. } = t {
+            // (`LATERAL f(o.x)` is `f(o.x)`, which sees the tables before it too, as in Postgres)
+            if self.find(name, Kind::Table).is_some() {
+                let args = Some(ast::TableFunctionArgs { args: std::mem::take(args), settings: None });
+                *t = TableFactor::Table {
+                    name: name.clone(), alias: alias.take(), args, with_hints: vec![], version: None, with_ordinality: *with_ordinality, partitions: vec![], json_path: None, sample: None, index_hints: vec![],
+                };
+            }
+        }
         if let (TableFactor::Table { name, args: None, .. }, false) = (&mut *t, self.outside.is_empty()) {
             let parts: Vec<String> = object(name).split('.').map(str::to_string).collect();
             match crate::ext_names::attached_table(self.outside, &parts) {
@@ -1268,7 +1302,7 @@ impl VisitorMut for Expander<'_> {
             *t = TableFactor::Derived { lateral: false, subquery: Box::new(q), alias, sample: None };
             return ControlFlow::Continue(());
         }
-        let TableFactor::Table { name, alias, args: Some(args), .. } = t else { return ControlFlow::Continue(()) };
+        let TableFactor::Table { name, alias, args: Some(args), with_ordinality, .. } = t else { return ControlFlow::Continue(()) };
         let Some((found, r)) = self.find(name, Kind::Table) else { return ControlFlow::Continue(()) };
         if r.python() {
             return match self.whole(&found, r, &args.args) {
@@ -1291,6 +1325,11 @@ impl VisitorMut for Expander<'_> {
                 parse_query(&format!("SELECT {select} FROM ({}) AS {ROWS}({})", crate::text::print(&q), cols.iter().map(|(c, _)| quoted(c)).collect::<Vec<_>>().join(", ")))
             }
             None => Ok(q),
+        });
+        // (`f(x) WITH ORDINALITY`, Postgres's: each row's place as a last column. It was left out unsaid until 12-26)
+        let q = q.and_then(|q| match *with_ordinality {
+            true => parse_query(&format!("SELECT *, row_number() OVER () AS ordinality FROM ({}) AS {ROWS}", crate::text::print(&q))),
+            false => Ok(q),
         });
         let q = match q {
             Ok(q) => q,
@@ -1382,7 +1421,7 @@ mod tests {
             ("(SELECT 1 AS k) AS s", "s.k"),
             ("l JOIN r ON true", "k is a column of l and r: name it with its table"),
         ] {
-            let mut ex = Expander { name: "", all: &all, lake: &all, views: &views, outside: &[], formats: &[], depth: 0, own: 0, columns: &columns, scopes: vec![] };
+            let mut ex = Expander { name: "", all: &all, lake: &all, views: &views, outside: &[], formats: &[], depth: 0, own: 0, columns: &columns, scopes: vec![], measured: &HashMap::new(), kept: true };
             let q = parse_query(&format!("SELECT 1 FROM {from}")).unwrap();
             let ast::SetExpr::Select(s) = &*q.body else { unreachable!() };
             ex.scopes = vec![Some(ex.relations(&s.from, &[]))];
@@ -1408,7 +1447,7 @@ mod tests {
         };
         let all = HashMap::from([("f".to_string(), r)]);
         let (lake, views, columns) = (HashMap::new(), HashMap::new(), HashMap::new());
-        let mut ex = Expander { name: "", all: &all, lake: &lake, views: &views, outside: &[], formats: &[], depth: 0, own: 0, columns: &columns, scopes: vec![] };
+        let mut ex = Expander { name: "", all: &all, lake: &lake, views: &views, outside: &[], formats: &[], depth: 0, own: 0, columns: &columns, scopes: vec![], measured: &HashMap::new(), kept: true };
         let mut q = parse_query("SELECT * FROM f() AS f")?;
         if let std::ops::ControlFlow::Break(e) = crate::walk::visit_mut(&mut q, &mut ex) {
             return Err(e);

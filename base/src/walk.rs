@@ -213,6 +213,17 @@ pub fn visit_mut<N: VisitMut, B>(node: &mut N, v: &mut dyn VisitorMut<Break = B>
     erased.broke.map_or(ControlFlow::Continue(()), ControlFlow::Break)
 }
 
+/// A part of a tree whose kind its walker isn't told (a function's body is a query or an expression), for a hook that is one `fn`.
+pub trait Part {
+    fn read(&self, v: &mut dyn Visitor<Break = anyhow::Error>) -> ControlFlow<anyhow::Error>;
+    fn change(&mut self, v: &mut dyn VisitorMut<Break = anyhow::Error>) -> ControlFlow<anyhow::Error>;
+}
+
+impl<N: Visit + VisitMut> Part for N {
+    fn read(&self, v: &mut dyn Visitor<Break = anyhow::Error>) -> ControlFlow<anyhow::Error> { visit(self, v) }
+    fn change(&mut self, v: &mut dyn VisitorMut<Break = anyhow::Error>) -> ControlFlow<anyhow::Error> { visit_mut(self, v) }
+}
+
 /// The closure of `visit_relations` as a visitor. It is one type for each break type, whatever the closure is.
 struct Relations<'a, E>(&'a mut dyn FnMut(&ObjectName) -> ControlFlow<E>);
 

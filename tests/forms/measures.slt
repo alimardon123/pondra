@@ -89,3 +89,81 @@ South 40
 
 statement error 42P17 not on a key
 WITH s AS (SELECT r.code, sum(o.amount) AS MEASURE revenue FROM sold o JOIN regions_m20 r ON o.region = r.name) SELECT MEASURE(revenue) FROM s
+
+# A dataset made of a query, as Superset writes it: the subquery that passes a view's rows on is read as a WITH query is
+query TR
+SELECT region, MEASURE(revenue) AS r FROM (SELECT * FROM sales) AS virtual_table GROUP BY region ORDER BY r DESC
+----
+north 60
+south 40
+
+query R
+SELECT MEASURE(per_customer) FROM (SELECT * FROM sales WHERE region = 'north') AS q
+----
+30
+
+query TR
+WITH north AS (SELECT * FROM sales WHERE region = 'north') SELECT CAST(q.day AS VARCHAR), MEASURE(q.revenue) FROM (SELECT * FROM north) AS q GROUP BY q.day ORDER BY q.day
+----
+2026-01-05 30
+2026-01-06 30
+
+query R
+SELECT MEASURE(m) FROM (SELECT region, max(amount) AS MEASURE m FROM sold) AS s WHERE region = 'south'
+----
+40
+
+query R
+SELECT max(revenue) FROM (SELECT * FROM sales) AS q
+----
+40
+
+# A subquery's own measures over a join that isn't on a key are refused as a WITH query's are
+statement error 42P17 not on a key
+SELECT MEASURE(revenue) FROM (SELECT r.code, sum(o.amount) AS MEASURE revenue FROM sold o JOIN regions_m20 r ON o.region = r.name) AS s
+
+# A function's body reads a measure as the statement it is does: at its own query's grain
+statement ok
+CREATE MACRO region_revenue() AS TABLE SELECT region, revenue, customers FROM sales
+
+query TRI rowsort
+SELECT * FROM region_revenue()
+----
+north 60 2
+south 40 1
+
+statement ok
+CREATE MACRO revenue_since(d) AS TABLE SELECT region, MEASURE(revenue) AS r FROM sales WHERE day >= d
+
+query TR rowsort
+SELECT region, r FROM revenue_since(DATE '2026-01-06')
+----
+north 30
+south 40
+
+statement ok
+CREATE MACRO revenue_of(r) AS (SELECT MEASURE(revenue) FROM sales WHERE region = r)
+
+query TR rowsort
+SELECT DISTINCT region, revenue_of(region) FROM sold
+----
+north 60
+south 40
+
+statement ok
+CREATE FUNCTION revenues() RETURNS TABLE (name TEXT, total DOUBLE) LANGUAGE sql AS $$ SELECT region, revenue FROM sales $$
+
+query TR rowsort
+SELECT name, total FROM revenues()
+----
+north 60
+south 40
+
+statement ok
+CREATE FUNCTION joined_revenue() RETURNS DOUBLE LANGUAGE sql AS $$ WITH s AS (SELECT r.code, sum(o.amount) AS MEASURE revenue FROM sold o JOIN regions_m20 r ON o.region = r.name) SELECT MEASURE(revenue) FROM s $$
+
+statement error 0A000 use a view with measures
+SELECT joined_revenue()
+
+statement ok
+DROP FUNCTION joined_revenue

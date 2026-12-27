@@ -175,10 +175,12 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
             if p.parse_keywords(&[Keyword::NULL, Keyword::ON, Keyword::NULL, Keyword::INPUT]) {
                 r.with.strict = true;
             } else if p.parse_keyword(Keyword::TABLE) {
-                p.expect_token(&Token::LParen)?;
-                let cols = p.parse_comma_separated(|p| Ok(format!("{} {}", ast::Ident::with_quote('"', ident(&p.parse_identifier()?)), p.parse_data_type()?)))?;
-                p.expect_token(&Token::RParen)?;
-                (r.kind, r.returns) = (Kind::Table, Some(format!("TABLE ({})", cols.join(", "))));
+                r.kind = Kind::Table;
+                if p.consume_token(&Token::LParen) { // (`RETURNS TABLE` alone, Databricks': the columns its query names)
+                    let cols = p.parse_comma_separated(|p| Ok(format!("{} {}", ast::Ident::with_quote('"', ident(&p.parse_identifier()?)), p.parse_data_type()?)))?;
+                    p.expect_token(&Token::RParen)?;
+                    r.returns = Some(format!("TABLE ({})", cols.join(", ")));
+                }
             } else if p.parse_keyword(Keyword::SETOF) {
                 let t = p.parse_data_type()?;
                 (r.kind, r.returns) = (Kind::Table, Some(format!("TABLE ({} {t})", crate::text::quoted(crate::text::split(&name).1))));
@@ -186,7 +188,7 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
                 r.returns = Some(p.parse_data_type()?.to_string());
             }
         } else if !procedure && p.parse_keyword(Keyword::RETURN) {
-            (body, expression) = (Some(crate::text::print(&crate::parsed::next_expression(p)?)), true);
+            (body, expression) = (Some(returned(p, r.kind)?), true);
         } else if p.parse_keyword(Keyword::AS) {
             body = match text_of(p)? {
                 Some(t) => Some(t),
@@ -200,8 +202,9 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
                     Some(crate::text::print(&crate::parsed::next_query(p)?))
                 }
                 None => {
-                    expression = true; // (DuckDB's: CREATE FUNCTION f(x) AS x + 1)
-                    Some(crate::text::print(&crate::parsed::next_expression(p)?))
+                    expression = true; // (DuckDB's: CREATE FUNCTION f(x) AS x + 1; SQL Server's: … RETURNS TABLE AS RETURN (SELECT …))
+                    let _ = p.parse_keyword(Keyword::RETURN);
+                    Some(returned(p, r.kind)?)
                 }
             };
         } else if let Some(k) = p.parse_one_of_keywords(&[Keyword::IMMUTABLE, Keyword::STABLE, Keyword::VOLATILE]) {
@@ -241,6 +244,17 @@ fn routine(p: &mut Parser, sql: &str, procedure: bool) -> Result<(String, Routin
     ensure!(r.python() || (r.with.packages.is_empty() && r.with.entry.is_empty()), "packages and entry: a Python routine's");
     ensure!(r.with.cache.is_none() || (r.python() && !procedure), "cache: a Python function's (a SQL function is part of its query, whose answers the result cache keeps; a procedure is called for what it does)");
     Ok((name, grouped(r)))
+}
+
+/// What a function's RETURN gives: a table's query (`RETURN SELECT …`, Databricks' and SQL Server's), or a value's expression, which may be a query
+/// with no parentheses around it.
+fn returned(p: &mut Parser, kind: Kind) -> Result<String> {
+    let query = matches!(p.peek_token().token, Token::Word(w) if matches!(w.keyword, Keyword::SELECT | Keyword::WITH));
+    Ok(match (kind, query) {
+        (Kind::Table, _) => crate::text::print(&crate::parsed::next_query(p)?),
+        (_, true) => format!("({})", crate::text::print(&crate::parsed::next_query(p)?)),
+        _ => crate::text::print(&crate::parsed::next_expression(p)?),
+    })
 }
 
 /// The longest a routine's `timeout` may be: past it a duration would overflow (`1e20`, `inf`).
@@ -603,14 +617,14 @@ fn expression_end(toks: &[Tok], from: usize) -> usize {
 
 /// A function's or a procedure's body, from its first top-level `RETURN` or `AS`: the token it ends before, and the part.
 /// `AS '…'` and `AS $$…$$` are the text inside the quotes, as statements when a function's is a query (`is_query`) and
-/// always a procedure's; `AS TABLE …` and a procedure's `AS …` are the rest, as statements; a function's `AS …` and
-/// `RETURN …` are an expression.
+/// always a procedure's; `AS TABLE …`, a procedure's `AS …` and `RETURN SELECT …` are the rest, as statements; a function's
+/// other `AS …` and `RETURN …` are an expression.
 fn routine_body(sql: &str, toks: &[Tok], procedure: bool) -> Option<(usize, usize, crate::statement::Carried)> {
     let k = (0..toks.len()).find(|&i| toks[i].3 && (is_word(toks.get(i), "as") || (!procedure && is_word(toks.get(i), "return"))))?;
     let (from, len) = (k + 1, toks.len());
     if is_word(toks.get(k), "return") {
-        let to = expression_end(toks, from);
-        return Some((from, to, part(toks, from, to, true)?));
+        let (to, query) = (expression_end(toks, from), is_query(&sql[toks.get(from)?.1..])); // (`RETURN SELECT …`: a statement)
+        return Some((from, to, part(toks, from, to, !query)?));
     }
     let (a, b) = (toks.get(from)?.1, toks.get(from)?.2);
     match &toks.get(from)?.0 {

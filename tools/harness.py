@@ -16039,6 +16039,12 @@ def measure_checks():
             fan[0] == [{"s": 40}] and says(fan[2], FAN_SAID)
         again = told(ann, FAN)
         checks["...and again: the same answer, told again (a told answer is never served from a cache without its warning)"] = again[0] == [{"s": 40}] and says(again[2], FAN_SAID)
+        ways = {q: told(ann, q) for q in ("SELECT sum(amount) AS s FROM lines l JOIN orders o ON order_id = o.id",
+                                          "WITH o AS (SELECT id AS order_id, amount FROM orders) SELECT sum(amount) AS s FROM o JOIN lines USING (order_id)",
+                                          "SELECT sum(a) AS s FROM (SELECT o.amount AS a FROM orders o, lines l WHERE l.order_id = o.id) t")}
+        info["fan_ways"] = ways
+        checks["the same sum by a bare column, by USING over a WITH query and over a subquery that joins is told the same"] = \
+            all(w[0] == [{"s": 40}] and says(w[2], FAN_SAID.split(" ", 1)[1]) for w in ways.values())
         many = told(ann, "SELECT sum(l.qty) AS s FROM orders o JOIN lines l ON l.order_id = o.id")
         checks["a sum of lines' own qty across the same join is not told"] = many[0] == [{"s": 8}] and many[2] == []
         hand = told(ann, "SELECT region, sum(amount) AS s FROM orders GROUP BY region ORDER BY region")
@@ -16066,6 +16072,8 @@ def measure_checks():
         refused = told(bot, FAN)
         info["bot"] = refused
         checks["as bot (an agent's role), the fan-out query is refused, 42000, in the warning's words"] = refused[1] == "42000" and FAN_SAID in str(refused[0])
+        checks["...and so is the same sum by a bare column (its branch's names are written in full)"] = \
+            (r := told(bot, "SELECT sum(amount) AS s FROM lines l JOIN orders o ON order_id = o.id"))[1] == "42000" and FAN_SAID.split(" ", 1)[1] in str(r[0])
         checks["...and so is a read of orders_old"] = (r := told(bot, "SELECT count(*) AS n FROM orders_old"))[1] == "42000" and OLD_SAID in str(r[0])
         checks["...while a sum over the many side answers"] = told(bot, "SELECT sum(l.qty) AS s FROM orders o JOIN lines l ON l.order_id = o.id")[0] == [{"s": 8}]
         checks["...and a read of sales answers, and pondra.find finds its measure revenue (both were refused, 12-18)"] = \

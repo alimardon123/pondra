@@ -69,7 +69,7 @@ pub static SEMANTIC: crate::registry::BuiltIn = crate::registry::BuiltIn {
 
 /// The semantic part's hooks (`measure_views::Semantic`): what the semantic part does with views with measures. A CONST, as
 /// `matches::MATCHING` is (`per_node_check` refuses a static of a type it doesn't know).
-pub(crate) const SEMANTIC_PART: crate::measure_views::Semantic = crate::measure_views::Semantic { wanted, shape, joins: joins_checked, listed };
+pub(crate) const SEMANTIC_PART: crate::measure_views::Semantic = crate::measure_views::Semantic { wanted, shape, joins: joins_checked, listed, called: of_a_call };
 
 /// What a column, a table, a view or a schema may say it means (`ALTER … [ALTER COLUMN c] SET (…)`, `about.rs`):
 /// semantic-layer-plan §5's keys. A measure's own (`over_time`, `private`) are said of a measure only (`Part::Measure`).
@@ -997,6 +997,9 @@ impl VisitorMut for Rewrite<'_> {
             };
             scope.insert(text::ident(&cte.alias.name), found);
         }
+        if let Err(e) = self.withs(query, &mut scope) {
+            return ControlFlow::Break(e);
+        }
         self.passes.push(scope);
         // (views with measures joined to each other: each at the query's grain, then joined, `across.rs`; the sides are
         // queries of one view, which this walk then goes into)
@@ -1020,6 +1023,15 @@ impl VisitorMut for Rewrite<'_> {
 }
 
 impl Rewrite<'_> {
+    /// A statement, or a function's body: its measures read, and one that is left refused.
+    fn part(&mut self, part: &mut dyn crate::walk::Part) -> Result<()> {
+        let routine = self.routine;
+        match part.change(self) {
+            ControlFlow::Break(e) => Err(e),
+            ControlFlow::Continue(()) => part.change(&mut Leftover { routine }).break_value().map_or(Ok(()), Err),
+        }
+    }
+
     /// One query: a view with measures read as stored becomes its default form; otherwise its SELECT is rewritten if it names one.
     fn query(&mut self, query: &mut ast::Query) -> Result<()> {
         if let Some(d) = Definition::of(query)? {
@@ -1058,6 +1070,42 @@ impl Rewrite<'_> {
             return Ok(());
         }
         if rewrite_select(&d, &alias, select, order, self.routine, kept, self.rows)? {
+            self.changed = true;
+        }
+        Ok(())
+    }
+
+    /// Makes a WITH query of a FROM's subquery that passes a view's rows on (`SELECT region, MEASURE(revenue) FROM (SELECT * FROM
+    /// sales WHERE …) AS q`, as Superset writes a dataset made of a query), or that has measures of its own, where `query` asks
+    /// for a measure: they are then read through it as they are through one written so. In any other query a subquery is a table.
+    fn withs(&mut self, query: &mut ast::Query, scope: &mut HashMap<String, Option<Passing>>) -> Result<()> {
+        fn selects(body: &mut SetExpr) -> Vec<&mut ast::Select> {
+            match body {
+                SetExpr::Select(s) => vec![s],
+                SetExpr::SetOperation { left, right, .. } => selects(left).into_iter().chain(selects(right)).collect(),
+                _ => vec![],
+            }
+        }
+        if !asks(query, self.routine) {
+            return Ok(());
+        }
+        let mut made = vec![];
+        for select in selects(&mut query.body) {
+            let found = match lone(select) {
+                Some(q) => own_part(q)?.or_else(|| self.passing(scope, q)),
+                None => None,
+            };
+            let ([item], Some(_)) = (select.from.as_mut_slice(), &found) else { continue };
+            let TableFactor::Derived { subquery, alias: Some(alias), .. } = &item.relation else { continue };
+            let name = ident_for(&format!("__pondra_from_{}", scope.len()));
+            scope.insert(name.value.clone(), found);
+            let itself = ast::TableAlias { explicit: false, name: name.clone(), columns: vec![], at: None };
+            made.push(ast::Cte { alias: itself, query: subquery.clone(), from: None, materialized: None, closing_paren_token: ast::helpers::attached_token::AttachedToken::empty() });
+            item.relation = TableFactor::Table { name: ObjectName::from(vec![name]), alias: Some(alias.clone()), args: None, with_hints: vec![], version: None, with_ordinality: false, partitions: vec![], json_path: None, sample: None, index_hints: vec![] };
+        }
+        if !made.is_empty() {
+            let with = query.with.get_or_insert_with(|| ast::With { with_token: ast::helpers::attached_token::AttachedToken::empty(), recursive: false, cte_tables: vec![] });
+            with.cte_tables.extend(made);
             self.changed = true;
         }
         Ok(())
@@ -1110,15 +1158,19 @@ fn own_part(q: &ast::Query) -> Result<Option<Passing>> {
     Ok(Some((Arc::new(d), None)))
 }
 
-/// The WITH parts holding measures, anywhere in the statements: what `tree` checks the joins of, as CREATE VIEW checks a
-/// view's (`facts::measures_checked`), before they are read as views.
-fn own_parts(stmts: &[Statement]) -> Result<Vec<Definition>> {
-    struct Parts(Vec<Definition>);
-    impl ast::Visitor for Parts {
+/// The WITH parts holding measures, anywhere in the part of a statement, a FROM's subquery read as one (`Rewrite::withs`) among
+/// them: what `tree` checks the joins of, as CREATE VIEW checks a view's (`facts::measures_checked`), before they are read as views.
+fn own_parts(part: &dyn crate::walk::Part, routine: &dyn Fn(&str) -> bool) -> Result<Vec<Definition>> {
+    struct Parts<'a>(Vec<Definition>, &'a dyn Fn(&str) -> bool);
+    impl ast::Visitor for Parts<'_> {
         type Break = anyhow::Error;
         fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<anyhow::Error> {
-            for cte in q.with.iter().flat_map(|w| w.cte_tables.iter()) {
-                match Definition::of(&cte.query) {
+            let mut own: Vec<&ast::Query> = q.with.iter().flat_map(|w| w.cte_tables.iter()).map(|c| &*c.query).collect();
+            if asks(q, self.1) {
+                own.extend(arms(&q.body).into_iter().filter_map(lone));
+            }
+            for q in own {
+                match Definition::of(q) {
                     Ok(Some(d)) => self.0.push(d),
                     Ok(None) => {}
                     Err(e) => return ControlFlow::Break(e),
@@ -1127,13 +1179,33 @@ fn own_parts(stmts: &[Statement]) -> Result<Vec<Definition>> {
             ControlFlow::Continue(())
         }
     }
-    let mut parts = Parts(vec![]);
-    for s in stmts {
-        if let ControlFlow::Break(e) = crate::walk::visit(s, &mut parts) {
-            return Err(e);
-        }
+    let mut parts = Parts(vec![], routine);
+    match part.read(&mut parts) {
+        ControlFlow::Break(e) => Err(e),
+        ControlFlow::Continue(()) => Ok(parts.0),
     }
-    Ok(parts.0)
+}
+
+/// The subquery that is all a SELECT reads, its columns not named anew: what `Rewrite::withs` may read as a WITH query.
+fn lone(select: &ast::Select) -> Option<&ast::Query> {
+    match select.from.as_slice() {
+        [ast::TableWithJoins { relation: TableFactor::Derived { lateral: false, subquery, alias: Some(alias), .. }, joins }] if joins.is_empty() && alias.columns.is_empty() => Some(subquery),
+        _ => None,
+    }
+}
+
+/// The SELECTs of a query's body: itself, or each arm of a set operation.
+fn arms(body: &SetExpr) -> Vec<&ast::Select> {
+    match body {
+        SetExpr::Select(s) => vec![s],
+        SetExpr::SetOperation { left, right, .. } => arms(left).into_iter().chain(arms(right)).collect(),
+        _ => vec![],
+    }
+}
+
+/// Whether a query, or one in it, asks for a measure (`MEASURE(…)`).
+fn asks(query: &ast::Query, routine: &dyn Fn(&str) -> bool) -> bool {
+    crate::walk::visit_expressions(query, |e| if matches!(e, Expr::Function(f) if measure_call(f, routine)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
 }
 
 /// The tables a view with measures joins, by the names it gives them: what its join check asks the keys of.
@@ -1176,11 +1248,14 @@ fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Stat
         if !facts.measured {
             return Ok(false);
         }
-        let me = format!("{}.", facts.name);
-        let view = |n: &ObjectName| candidates(&crate::text::object(n), &me).iter().find_map(|c| facts.measure_views.get(c).cloned());
+        let view = view_named(&facts.measure_views, &facts.name);
+        let routine = |n: &str| facts.routines.own.contains_key(n);
         if marked(stmts) {
             // (a WITH part with measures joins by keys, as a view with measures does: M20)
-            let parts = own_parts(stmts)?;
+            let mut parts = vec![];
+            for s in stmts.iter() {
+                parts.extend(own_parts(s, &routine)?);
+            }
             let names: BTreeSet<String> = parts.iter().flat_map(joined).collect();
             if !names.is_empty() {
                 let facts = front.key_facts(names).await?;
@@ -1190,7 +1265,7 @@ fn tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Stat
                 }
             }
         }
-        let done = rewrite_with(stmts, &view, &|n| facts.routines.own.contains_key(n))?;
+        let done = rewrite_with(stmts, &view, &routine)?;
         if done {
             facts.expand();
         }
@@ -1218,15 +1293,24 @@ pub fn rewrite_with(stmts: &mut [Statement], view: &dyn Fn(&ObjectName) -> Optio
         }
         // (a materialized view's own query reads the base rows: its GROUP BY over a kept view's rows is refused, views.rs)
         rewrite.rows = !matches!(stmt, Statement::CreateView(v) if v.materialized);
-        if let ControlFlow::Break(err) = crate::walk::visit_mut(stmt, &mut rewrite) {
-            return Err(err);
-        }
-        if let ControlFlow::Break(err) = crate::walk::visit_mut(stmt, &mut Leftover { routine }) {
-            return Err(err);
-        }
+        rewrite.part(stmt)?;
     }
     Ok(rewrite.changed)
 }
+
+/// `rewrite_with` for a function's body put in a statement (`expander::Expander::call`), its arguments in their places. The joins of
+/// a WITH part that holds measures ask the lake for the tables' keys (`tree`), which nothing does here: refused, not counted twice.
+fn of_a_call(c: &crate::measure_views::Called<'_>, body: &mut dyn crate::walk::Part) -> Result<()> {
+    if own_parts(body, c.routine)?.iter().any(|d| !joined(d).is_empty()) {
+        return Err(crate::codes::coded("0A000", "a function's WITH query that holds measures and joins a table isn't checked for rows counted twice: use a view with measures (CREATE VIEW … AS SELECT …) and read it in the function"));
+    }
+    Rewrite { view: &view_named(c.views, c.lake), routine: c.routine, changed: false, passes: vec![], rows: c.rows }.part(body)
+}
+
+/// The view with measures, among `views`, that a name of a statement on the lake `lake` means.
+fn view_named<'a>(views: &'a HashMap<String, Arc<Definition>>, lake: &'a str) -> impl Fn(&ObjectName) -> Option<Arc<Definition>> + 'a { move |n| under(views, lake, &text::object(n)) }
+
+fn under(views: &HashMap<String, Arc<Definition>>, lake: &str, name: &str) -> Option<Arc<Definition>> { candidates(name, &format!("{lake}.")).iter().find_map(|c| views.get(c).cloned()) }
 
 /// Whether `sql` may need the measure rewrite: it names a measure (`MARK`, a `MEASURE(…)` call), or names one of
 /// `views` (every name a view with measures can be read by); or the checks on it may find a measure computed by hand
@@ -1255,8 +1339,7 @@ pub(crate) fn calls_pass() -> crate::front::TreePass { crate::front::TreePass { 
 
 fn calls_tree<'a>(front: &'a (dyn crate::front::Front + 'static), stmts: &'a mut [Statement], facts: &'a crate::front::Facts<'_>) -> futures::future::BoxFuture<'a, Result<bool>> {
     Box::pin(async move {
-        let me = format!("{}.", facts.name);
-        let view = |n: &str| candidates(&text::object_of(n), &me).iter().find_map(|c| facts.measure_views.get(c).cloned());
+        let view = |n: &str| under(&facts.measure_views, &facts.name, &text::object_of(n));
         // (the tables the views asked for rows behind read, with their columns: which is a table, which holds a column)
         let mut tables = std::collections::BTreeSet::new();
         let (names, ctes) = behind_calls(stmts);
@@ -1619,6 +1702,27 @@ mod tests {
         // (shaped as a view: its ORDER BY belongs to the query reading it)
         let ordered = format!("WITH s AS ({} ORDER BY day) SELECT MEASURE(revenue) FROM s", stored(SALES));
         assert!(rewrite_only(&ordered).expect_err("refused").to_string().contains("no ORDER BY"));
+    }
+
+    /// A subquery in the FROM of a query that asks for a measure is read as a WITH query of its text is; in any other it is a table.
+    #[test]
+    fn a_subquery_passes_a_views_rows_on_to_a_measure() {
+        for (sub, read) in [
+            ("SELECT * FROM sales", "SELECT region, MEASURE(revenue) AS r FROM {} WHERE q.day > DATE '2026-01-05' GROUP BY region ORDER BY r"),
+            ("SELECT * FROM sales WHERE region = 'north'", "SELECT day, MEASURE(q.revenue) FROM {}"),
+            ("SELECT * FROM sales", "SELECT region FROM {} GROUP BY region ORDER BY MEASURE(revenue) DESC"),
+            ("SELECT * FROM sales", "SELECT MEASURE(revenue) FROM {} UNION ALL SELECT MEASURE(customers) FROM sales"),
+        ] {
+            let last = |sql: &str| sql.rsplit_once(") SELECT").map(|(_, tail)| tail.to_string()).unwrap_or_else(|| panic!("{sql}"));
+            let (_, part) = rewritten(&format!("WITH q AS ({sub}) {}", read.replace("{}", "q"))).expect("rewrites");
+            let (changed, ours) = rewritten(&read.replace("{}", &format!("({sub}) AS q"))).expect("rewrites");
+            assert!(changed && crate::parsed::generic(&ours).is_ok(), "{ours}");
+            assert_eq!(last(&ours), last(&part), "{read}");
+        }
+        let (_, table) = rewritten("SELECT region, max(revenue) AS r FROM (SELECT * FROM sales) AS q GROUP BY region").expect("rewrites");
+        assert!(table.contains("max(revenue)") && !table.contains("WITH"), "{table}");
+        // (a cut of its rows is no view of them)
+        assert!(rewritten("SELECT MEASURE(revenue) FROM (SELECT * FROM sales LIMIT 3) AS q").expect_err("refused").to_string().contains("reads none"));
     }
 
     /// M20: a SELECT with measures run alone answers at its own grain, then its own ORDER BY, LIMIT and FETCH.
