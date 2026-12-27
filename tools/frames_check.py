@@ -24,12 +24,13 @@
 
   frames_check.py [--only name,…] [--port 8830]      (pondra.spark vs PySpark: spark_check.py)
 """
-import argparse, contextlib, datetime as dt, io, json, math, os, random, shutil, subprocess, sys, tempfile, time
+import argparse, contextlib, datetime as dt, decimal, io, ipaddress, json, math, os, random, shutil, subprocess, sys, tempfile, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "python"))
 os.environ.setdefault("PONDRA_BIN", os.path.join(HERE, "..", "target", "release", "pondra"))
 
+import numpy as np
 import pandas as pd
 import polars as pl
 import pyarrow as pa
@@ -537,6 +538,18 @@ def names(con):
         con.view("n_old", per_user, schedule="1 hour")
     checks["0.22's db.view(…, options): still materialized, with a warning"] = kind("n_old") == "materialized" and any(issubclass(w.category, DeprecationWarning) for w in said)
     checks["a frame of a statement (SHOW, DESC) says its columns"] = (con.sql("SHOW TABLES").columns, con.sql("DESC orders").columns[:2]) == (["name"], ["column_name", "column_type"])
+    # A frame's steps are named in the order they stand, so it is one text each time it is made (`frame._numbered`), and another frame's
+    # SQL written into it keeps its own names. A name of the lake's that looks like a step's (`_1`) is passed over.
+    con.sql("CREATE TABLE _1 (id INT, user VARCHAR)")
+    con.sql("INSERT INTO _1 VALUES (1, 'u1')")
+    made = lambda: con.table("orders").filter(col("price") > 3).select("user", "price")
+    inner = made()
+    joined = lambda: made().join(con.table("_1").filter("id = 1"), on="user").filter(col("user").is_in(con.sql(f"SELECT user FROM ({inner.sql}) q").select("user"))).sort("price")
+    checks["the same frame made again is the same statement"] = made().sql == made().sql == inner.sql and joined().sql == joined().sql
+    checks["its steps are counted from 1, but for the numbers its text has"] = made().sql.startswith("WITH _1 AS (SELECT * FROM orders") and joined().sql.startswith("WITH _3 AS (SELECT * FROM orders")
+    prices = lambda f: sorted(r["price"] for r in f.rows())
+    checks["frames in frames, and a table named as a step"] = prices(joined()) == prices(made().filter("user = 'u1'")) != []
+    checks["a frame's SQL as a statement, and steps on it"] = con.sql(inner.sql).filter("price > 5").sort("price").rows() == made().filter("price > 5").sort("price").rows()
     con.write_table("w_rows", pd.DataFrame({"id": [1, 2, 3]}))
     con.write_table("w_rows", con.table("w_rows").filter(col("id") > 2), mode="append")
     checks["db.write_table: pandas data, then a frame, as a frame's write_table"] = con.table("w_rows").sort("id").rows() == [{"id": 1}, {"id": 2}, {"id": 3}, {"id": 3}]
@@ -677,7 +690,7 @@ def literals(con):
     """A Python value as SQL, as a frame's `lit` and as a `$name` parameter (ADR-023): an aware datetime keeps its offset,
     bytes, numpy scalars and arrays, enums, UUIDs, paths, times and NULL-like pandas values are what they stand for, and
     a value with no SQL form is refused by name."""
-    import enum, numpy as np, pathlib, uuid
+    import enum, pathlib
 
     class E(str, enum.Enum):
         A = "x"
@@ -741,26 +754,134 @@ def coalesce_(*xs):
 def addresses(con):
     """An address (INET) read into Python is its text, as every other answer gives it, not the 17 bytes Arrow carries it in; a
     table asked for as Arrow keeps the type, so it goes back into the lake as an INET."""
-    from pondra.dbapi import _tidy
+    from pondra import dbapi
     con.sql("CREATE TABLE hosts (id INT, ip INET)")
     con.sql("INSERT INTO hosts VALUES (1, '10.0.0.1'), (2, '::ffff:1.2.3.4'), (3, NULL), (4, '2001:db8::1')")
     want, hosts = ["10.0.0.1", "::ffff:1.2.3.4", None, "2001:db8::1"], con.table("hosts").sort("id")
     sent = hosts.to_arrow()
     con.sql("CREATE TABLE hosts_back AS SELECT * FROM sent")
+    cursor = dbapi.connect(con.url, con.owner).cursor()
+    cursor.execute("SELECT ip FROM hosts ORDER BY id")
     checks = {
         "an address is its text in rows()": [r["ip"] for r in hosts.rows()] == want,
         "an address is its text in item()": con.sql("SELECT ip FROM hosts WHERE id = 1").item() == want[0],
         "an address is its text in to_pandas()": [None if pd.isna(v) else v for v in hosts.to_pandas()["ip"]] == want,
         "an address is its text in to_polars()": hosts.to_polars()["ip"].to_list() == want,
-        "an address is its text in a cursor's rows": _tidy(sent).column("ip").to_pylist() == want,
+        "an address is its text in a cursor's rows": [ip for ip, in cursor.fetchall()] == want,
         "addresses in a list, a struct and a map are their text too": con.sql(
             "SELECT array_agg(ip ORDER BY id) AS all_of, {'a': min(ip), 'n': 1} AS one, MAP {'x': min(ip)} AS named FROM hosts").rows()
-            == [{"all_of": want, "one": {"a": want[0], "n": 1}, "named": [("x", want[0])]}],
+            == [{"all_of": want, "one": {"a": want[0], "n": 1}, "named": {"x": want[0]}}],
         "an address's column, sent back as Arrow, is an INET": [r["column_type"] for r in con.sql("DESCRIBE hosts_back").rows()] == ["integer", "inet"],
         "fill_null of a text leaves an address's column": hosts.fill_null("none").rows()[2] == {"id": 3, "ip": None},
     }
     con.sql("DROP TABLE hosts_back")
     con.sql("DROP TABLE hosts")
+    return checks
+
+
+def appends(con):
+    """Rows as Python has them go in by `append` and come back the same: what JSON has no spelling for too (a date, a decimal,
+    bytes, NaN), in a list and a struct as well."""
+    hour = dt.timezone(dt.timedelta(hours=2))
+    types = "d DATE, t TIMESTAMP, z TIMESTAMPTZ, h TIME, n DECIMAL(9, 2), u UUID, b BYTEA, i INTERVAL, a INET, f DOUBLE, l DATE[], s STRUCT(x DECIMAL(9, 2), y DOUBLE)"
+    row = {"d": dt.date(2024, 1, 2), "t": dt.datetime(2024, 1, 2, 3, 4, 5, 6), "z": dt.datetime(2024, 1, 2, 3, 4, tzinfo=hour), "h": dt.time(3, 4, 5, 6),
+           "n": decimal.Decimal("1.50"), "u": uuid.UUID(int=7), "b": b"\x01\xff", "i": dt.timedelta(days=1, microseconds=5), "a": ipaddress.ip_address("::1"),
+           "f": math.inf, "l": [dt.date(2024, 1, 2), None], "s": {"x": decimal.Decimal("2.50"), "y": -math.inf}}
+    want = {**row, "u": str(row["u"]), "a": "::1"}
+    con.sql(f"CREATE TABLE appended ({types})")
+    con.append("appended", [row, {"f": math.nan}, {"d": None, "f": np.float64(0.5)}, {"f": np.float32("nan")}])
+    del want["i"]
+    rows = con.sql("SELECT * EXCLUDE (i), i = INTERVAL '1 day 5 microseconds' AS i FROM appended").rows()
+    first = next(r for r in rows if r["d"])
+    checks = {f"appended and read back: {k}": first[k] == v for k, v in {**want, "i": True}.items()}
+    checks["NaN and a NumPy number too"] = sorted(str(r["f"]) for r in rows if not r["d"]) == ["0.5", "nan", "nan"]
+    con.append("appended", con.sql("SELECT * EXCLUDE (i) FROM appended").rows())
+    checks["a table's rows() go in as they came"] = con.sql("SELECT count(*) AS n, count(DISTINCT z) AS z, count(DISTINCT f) AS f FROM appended").rows() == [{"n": 8, "z": 1, "f": 3}]
+    try:
+        con.append("appended", [{"d": object()}])
+        checks["a value no row can hold is refused by its type"] = False
+    except TypeError as e:
+        checks["a value no row can hold is refused by its type"] = "(object)" in str(e)
+    return checks
+
+
+def values():
+    """An answer's values made by the client itself (`pondra.columns`) are pyarrow's own: tables of random types, nested ones too, with NULLs, read from a
+    stream's bytes, from memory (as the node in this process hands them) and from a pyarrow Table; what it doesn't know is read by pyarrow."""
+    from pondra.columns import Answer, Span
+    from pondra.memory import exported
+    r, epoch, day = random.Random(3), dt.datetime(1970, 1, 1), 86400
+    texts = ["", "a", "a text longer than twelve", "žluťoučký kůň", "日本語のテキスト長い長い", "🙂"]
+    whole = lambda bits, signed=True: lambda: r.randint(-2 ** (bits - 1), 2 ** (bits - 1) - 1) if signed else r.randint(0, 2 ** bits - 1)
+    some = lambda: epoch + dt.timedelta(r.randint(-700_000, 2_900_000), r.randint(0, day - 1), r.randint(0, 999_999))
+    exact = decimal.Context(prec=80)
+    zone = lambda name: (pa.timestamp("us", name), lambda: some().replace(year=r.randint(1950, 2100), day=9, tzinfo=dt.timezone.utc))
+    leaves = [(pa.int8(), whole(8)), (pa.uint16(), whole(16, False)), (pa.int32(), whole(32)), (pa.int64(), whole(64)), (pa.uint64(), whole(64, False)),
+              (pa.float32(), lambda: r.choice([0.0, 1.5, -2.25])), (pa.float64(), r.random), (pa.bool_(), lambda: r.random() < 0.5), (pa.null(), lambda: None),
+              (pa.string(), lambda: r.choice(texts)), (pa.large_string(), lambda: r.choice(texts)), (pa.string_view(), lambda: r.choice(texts)),
+              (pa.binary(), lambda: r.randbytes(r.randint(0, 20))), (pa.binary_view(), lambda: r.randbytes(r.randint(0, 20))), (pa.binary(7), lambda: r.randbytes(7)),
+              (pa.dictionary(pa.int32(), pa.string()), lambda: r.choice(texts)), (pa.date32(), lambda: some().date()), (pa.timestamp("us"), some),
+              (pa.timestamp("ms"), lambda: some().replace(microsecond=1000)), *map(zone, ("UTC", "+05:30", "America/New_York", "Australia/Lord_Howe")),
+              (pa.time64("us"), lambda: some().time()), (pa.duration("us"), lambda: some() - epoch), (pa.month_day_nano_interval(), lambda: pa.MonthDayNano([r.randint(0, 1), 3, 5000])),
+              (pa.decimal128(38, 5), lambda: decimal.Decimal(whole(100)()).scaleb(-5, exact)), (pa.decimal256(70, 9), lambda: decimal.Decimal(whole(200)()).scaleb(-9, exact))]
+
+    def kind(depth=0):
+        if depth == 3 or r.random() < 0.65:
+            return r.choice(leaves)
+        (t, make), (t2, make2) = kind(depth + 1), kind(depth + 1)
+        return r.choice([(pa.list_(t), lambda: [there(make) for _ in range(r.randint(0, 4))]), (pa.list_(t, 3), lambda: [there(make) for _ in range(3)]),
+                         (pa.struct([("a", t), ("b", t2)]), lambda: {"a": there(make), "b": there(make2)}),
+                         (pa.map_(pa.string(), t), lambda: {r.choice(texts): there(make) for _ in range(3)})])
+
+    def there(make):
+        return None if r.random() < 0.2 else make()
+
+    def ours(v, t):  # (pyarrow's value where the client's own is of another kind)
+        if v is None:
+            return None
+        if pa.types.is_map(t):
+            return {k: ours(x, t.item_type) for k, x in v}
+        if pa.types.is_struct(t):
+            return {f.name: ours(v[f.name], f.type) for f in t}
+        if isinstance(v, list):
+            return [ours(x, t.value_type) for x in v]
+        return (Span(*v) if v.months else dt.timedelta(v.days, 0, v.nanoseconds // 1000)) if isinstance(v, pa.MonthDayNano) else v
+
+    def said(v):  # (its type and digits too, which `==` passes over; a time's zone as its hours, whoever names it)
+        return [said(x) for x in v] if isinstance(v, list) else {k: said(x) for k, x in v.items()} if isinstance(v, dict) else str(v) if isinstance(v, dt.datetime) else repr(v)
+
+    def stream(t, **options):
+        out = pa.BufferOutputStream()
+        with pa.ipc.new_stream(out, t.schema, options=pa.ipc.IpcWriteOptions(**options)) as w:
+            w.write_table(t)
+        return out.getvalue().to_pybytes()
+    wrong, checks = [], {}
+    for i in range(120):
+        n, kinds = 1200 if i % 20 == 0 else r.choice([0, 1, 8, 9, 100]), [kind() for _ in range(r.randint(1, 4))]
+        fields = pa.schema([(f"c{k}", t) for k, (t, _) in enumerate(kinds)])
+        whole_ = pa.RecordBatch.from_arrays([pa.array([there(make) for _ in range(n)], t) for t, make in kinds], schema=fields)
+        t = pa.Table.from_batches([whole_, whole_.slice(n // 3), whole_.slice(n // 2, n // 5)])
+        want = [{f.name: ours(row[f.name], f.type) for f in fields} for row in t.to_pylist()]
+        for how, a in (("stream", Answer(stream(t))), ("memory", Answer(batches=exported(t))), ("table", Answer(table=t))):
+            got = a.dicts()
+            if got != want or len(a) != len(want) or said(got) != said(want):
+                wrong.append(f"{how}: {fields}")
+    checks["120 tables of random types are read as pyarrow reads them: a stream, memory, a table"] = wrong[:2] or True
+    union = pa.UnionArray.from_dense(pa.array([0, 1], pa.int8()), pa.array([0, 0], pa.int32()), [pa.array([1]), pa.array(["x"])])
+    checks["a type the client doesn't know is pyarrow's to read"] = Answer(stream(pa.table({"u": union, "n": [1, 2]}))).dicts() == [{"u": 1, "n": 1}, {"u": "x", "n": 2}]
+    checks["and so is a compressed stream"] = Answer(stream(pa.table({"n": [1, 2]}), compression="zstd")).dicts() == [{"n": 1}, {"n": 2}]
+    from pondra.client import _param
+    months = [Span(14, 3, 5_500), pa.scalar((14, 3, 5_500), pa.month_day_nano_interval()).as_py()]
+    checks["an interval with months that an answer gave is a value to send, pyarrow's too"] = _param(months) == [{"sql": "INTERVAL '14 months 3 days 5.5 microseconds'"}] * 2
+    both = Answer(batches=exported(pa.table({"n": [1, 2]})))
+    checks["an answer read as rows, then as a table, then as rows again"] = [both.dicts(), both.table().to_pylist(), both.dicts()] == [[{"n": 1}, {"n": 2}]] * 3
+    two = Answer(table=pa.Table.from_arrays([pa.array([1]), pa.array([2])], ["x", "x"]))
+    checks["two columns of one name: the last in a dict, both in a tuple"] = (two.dicts(), list(two.tuples())) == ([{"x": 2}], [(1, 2)])
+    try:
+        Answer(table=pa.table({"d": pa.array([2**31 - 1], pa.int32()).cast(pa.date32())})).dicts()
+        checks["a year Python has no date for is refused"] = False
+    except (OverflowError, ValueError):
+        checks["a year Python has no date for is refused"] = True
     return checks
 
 
@@ -879,6 +1000,12 @@ def main():
         shown = addresses(con)
         print(json.dumps({"addresses": shown}), flush=True)
         kept.update(shown)
+        added = appends(con)
+        print(json.dumps({"appends": added}), flush=True)
+        kept.update(added)
+        made = values()
+        print(json.dumps({"values": made}), flush=True)
+        kept.update(made)
         given = streams(con)
         print(json.dumps({"streams": given}), flush=True)
         kept.update(given)

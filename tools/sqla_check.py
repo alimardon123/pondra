@@ -704,7 +704,7 @@ def exact_params(url):
 ROWS_PROBE = r"""
 import json, sys
 if sys.argv[2] == "without":
-    sys.modules["pyarrow"] = None  # (as if it weren't installed: the client's find_spec answers None)
+    sys.modules["pyarrow"] = None  # (as if it weren't installed)
 from pondra import dbapi
 con = dbapi.connect(sys.argv[1])
 con.autocommit = True
@@ -713,14 +713,16 @@ out = []
 for sql in sys.argv[3:]:
     cur.execute(sql)
     rows = cur.fetchall()
+    if sys.argv[2] == "with":  # (pyarrow's own reading of them)
+        rows = [tuple(row.values()) for row in con._client.sql(sql).collect().to_pylist()]
     out.append([[(d[0], getattr(d[1], "name", d[1])) for d in cur.description], len(rows), repr(rows[:3]), repr(rows[-1:])])
 print(json.dumps(out))
 """
 
 
 def rows_without_pyarrow(url):
-    """Without pyarrow a cursor reads the node's typed JSON: the same columns (one NULL in every row too,
-    and an empty answer's), types, values and row count as with it, past the first page's 10,000 rows too."""
+    """Without pyarrow a cursor gives what pyarrow reads: the same columns (one NULL in every row too, and an empty
+    answer's), types, values and row count, past the first batch's rows too."""
     queries = ["SELECT NULL::INT AS a, 1 AS b, CAST('1.50' AS DECIMAL(10, 2)) AS d, DATE '2024-01-02' AS dt, "
                "TIMESTAMP '2024-01-02 03:04:05.123456' AS ts, 9007199254740993 AS big, 'x' AS s, TRUE AS t, 2.5::DOUBLE AS f",
                "SELECT * FROM (VALUES (NULL, 1), (2, 3)) AS v(a, b)",
@@ -736,7 +738,7 @@ def rows_without_pyarrow(url):
 
 
 def lists_without_pyarrow(url):
-    """Without pyarrow the values inside a list, a struct and a map read as their typed JSON says: an integer past 2^53 as an int, a decimal as a Decimal."""
+    """Without pyarrow the values inside a list, a struct and a map read as they are: an integer past 2^53 as an int, a decimal as a Decimal."""
     query = ("SELECT [9007199254740993, 1] AS i, [CAST('1.10' AS DECIMAL(9, 2)), NULL] AS d, "
              "named_struct('a b', [9007199254740993], 's', named_struct('t', 'x', 'd', DATE '2024-01-01')) AS s, MAP {'k': 9007199254740993} AS m")
     env = {**os.environ, "PYTHONPATH": os.path.join(os.path.dirname(HERE), "python")}

@@ -72,7 +72,10 @@ impl Table {
     pub fn checked(&self) -> bool { !self.unique.is_empty() }
 
     /// Does any column have a DEFAULT? Only then does a loading door work out which rows left a column out.
-    pub fn fills(&self) -> bool { self.columns.iter().any(|c| c.default.is_some()) }
+    pub fn fills(&self) -> bool { !self.defaults().is_empty() }
+
+    /// The columns with a DEFAULT, by SQL's names.
+    pub fn defaults(&self) -> Vec<&str> { self.columns.iter().filter(|c| c.default.is_some()).map(|c| c.name.as_str()).collect() }
 
     /// Does a write's rows meet a rule of this table: NOT NULL, a CHECK, an enum, a held type or a FOREIGN KEY (`links`)? Otherwise `checked` has nothing to do.
     pub fn ruled(&self) -> bool { !self.checks.is_empty() || !self.expect.is_empty() || !self.links.is_empty() || self.columns.iter().any(|c| c.not_null || c.held.is_some() || c.labels.is_some()) }

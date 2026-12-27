@@ -53,7 +53,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    alone: it cuts a DECIMAL where INSERT rounds, makes a byte of a BYTEA's odd last digit and knows few spellings of a
    date, a time, an instant and a boolean, so `given_as` says which columns it reads as text, those of the last kind only
    once a batch is refused. A BYTEA in JSON is its bytes in hexadecimal; a number in a moment's column is its count. A
-   uuid is written the one way from any of Postgres's spellings by `typed::as_held`, a delete marker's too.
+   uuid is written the one way from any of Postgres's spellings by `typed::as_held`, a delete marker's too. `/append` and Kafka read
+   their rows by `json_rows::sent` alone, which also says which rows lack the key of a column with a DEFAULT (a null stays one); it
+   reads a big body in parts at once, and again whole where a part is refused, so the error is always the one of one reading.
    `cargo test --lib json_rows:: rows_by_any_door`.
 402. **A JSON or JSONB column holds the text as written, and every write door checks it** (22P02). The
    Postgres port types it 114 or 3802. Postgres's JSON operators and functions answer as Postgres 16 does,

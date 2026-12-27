@@ -14,17 +14,35 @@ import builtins
 import datetime as _dt
 import decimal
 import enum
-import html
 import importlib
-import ipaddress
 import itertools
 import math
-import pathlib
+import os
 import re
-import socket
 import uuid
 
+from .columns import Answer
+
 _ids = itertools.count(1)
+_MARK = "\ua78f"  # (a letter no name has: it marks the numbers `_ids` gave, `_ꞏ17`, for `_numbered`)
+
+
+def _numbered(sql):
+    """`sql` with the names the frames' steps were given (`_ꞏ17`, and a join's sides, `_lꞏ18`) as `_1`, `_l2`, … in the order they stand: a
+    frame made again is the same statement again, so the node finds the plan or the answer it kept for it. A number that a name in the
+    text has already (another frame's `sql`, written into this one's) is passed over."""
+    if _MARK not in sql:
+        return sql
+    taken = set(re.findall(r"\b_[a-z]?(\d+)\b", sql))
+    free = (n for n in map(str, itertools.count(1)) if n not in taken)
+    given = {}
+
+    def number(m):
+        if m[2] not in given:
+            given[m[2]] = next(free)
+        return f"_{m[1]}{given[m[2]]}"
+
+    return re.sub(rf"\b_([a-z]?){_MARK}(\d+)\b", number, sql)
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -68,6 +86,11 @@ def _plain(v):
     return _plain(v.value) if isinstance(v, enum.Enum) else v
 
 
+def _is_span(v):
+    """Whether `v` is an interval with months as an answer's rows give it: a tuple, ours (`columns.Span`) or pyarrow's `MonthDayNano`."""
+    return isinstance(v, tuple) and hasattr(v, "months") and hasattr(v, "nanoseconds")
+
+
 def _literal(v):
     """A Python value as a SQL literal."""
     v = _plain(v)
@@ -89,11 +112,13 @@ def _literal(v):
         return f"TIME '{v.isoformat()}'"
     if isinstance(v, _dt.timedelta):
         return f"INTERVAL '{int(v / _dt.timedelta(microseconds=1))} microseconds'"
+    if _is_span(v):
+        return f"INTERVAL '{v.months} months {v.days} days {decimal.Decimal(v.nanoseconds) / 1000:f} microseconds'"
     if isinstance(v, (list, tuple)):
         return "[" + ", ".join(_literal(x) for x in v) + "]"
     if isinstance(v, (bytes, bytearray, memoryview)):
         return "X'" + bytes(v).hex() + "'"
-    if isinstance(v, (str, uuid.UUID, pathlib.PurePath)):
+    if isinstance(v, (str, uuid.UUID, os.PathLike)):
         return "'" + str(v).replace("'", "''") + "'"
     raise TypeError(f"{type(v).__name__} isn't a SQL value here: use numbers, text, True or False, None, bytes, dates, times, Decimals, UUIDs or lists")
 
@@ -620,14 +645,6 @@ def _marked(field):
     return (field.metadata or {}).get(b"ARROW:extension:name") == _INET
 
 
-def _inet_text(v):
-    """An address as its text: 17 bytes, the family (4 or 6), then 16 (an IPv4 one in the last 4)."""
-    if v[0] == 4:
-        return socket.inet_ntop(socket.AF_INET, v[13:])
-    ip = ipaddress.IPv6Address(v[1:])
-    return f"::ffff:{ip.ipv4_mapped}" if ip.ipv4_mapped else str(ip)  # (Python before 3.13 writes a mapped one in hex)
-
-
 def _shown_type(field):
     """The type `field` has once its addresses are text, at any depth (inside a list, a struct or a map too); None when
     no address is marked in it, so a table's schema alone says whether it needs any work."""
@@ -660,23 +677,6 @@ def _shown_type(field):
     return None
 
 
-def _shown_value(v, field):
-    """One value of `field` (as Python reads it) with the addresses in it as text."""
-    import pyarrow as pa
-    if v is None:
-        return None
-    if _marked(field):
-        return _inet_text(v)
-    t = field.type
-    if pa.types.is_list(t) or pa.types.is_large_list(t) or pa.types.is_fixed_size_list(t):
-        return [_shown_value(x, t.value_field) for x in v]
-    if pa.types.is_struct(t):
-        return {t.field(i).name: _shown_value(v[t.field(i).name], t.field(i)) for i in range(t.num_fields)}
-    if pa.types.is_map(t):
-        return [(_shown_value(a, t.key_field), _shown_value(b, t.item_field)) for a, b in v]
-    return v
-
-
 def _installed(package, what):
     """A package the client hands rows to and doesn't need itself, or what to install for `what`."""
     try:
@@ -700,7 +700,7 @@ def _shown(table):
             columns.append(col)
         else:
             fields.append(pa.field(f.name, t, f.nullable))
-            columns.append(pa.array([_shown_value(v, f) for v in col.to_pylist()], t))
+            columns.append(pa.array(Answer(table=pa.table([col], schema=pa.schema([f]))).columns()[0], t))
     return pa.Table.from_arrays(columns, schema=pa.schema(fields, metadata=table.schema.metadata))
 
 
@@ -718,12 +718,12 @@ class Frame:
     def sql(self):
         """The one SQL statement this frame is: each step a CTE."""
         if not self._ctes:
-            return self._query
+            return _numbered(self._query)
         ours = ",\n     ".join(f"{n} AS ({q})" for n, q in self._ctes.items())
         m = re.match(r"(?is)\s*(?:(?:--[^\n]*\n|/\*.*?\*/)\s*)*WITH\s+(RECURSIVE\s+)?", self._query)
         if m:  # (SQL with a WITH of its own: ours go first in it)
-            return f"WITH {m.group(1) or ''}{ours},\n     {self._query[m.end():]}"
-        return f"WITH {ours}\n{self._query}"
+            return _numbered(f"WITH {m.group(1) or ''}{ours},\n     {self._query[m.end():]}")
+        return _numbered(f"WITH {ours}\n{self._query}")
 
     def __repr__(self):
         return f"<pondra Frame\n{self.sql}\n>"
@@ -732,6 +732,7 @@ class Frame:
         import importlib.util
         first = self._first(20)
         if not builtins.all(importlib.util.find_spec(m) for m in ("pyarrow", "pandas")):  # (`all` here is Polars' all())
+            import html
             return "<pre>" + html.escape(self._con._frame_rows(first, format="table")) + "</pre>"
         return first.to_pandas()._repr_html_()
 
@@ -773,7 +774,7 @@ class Frame:
         """A name that stands for this frame in the next step (a new CTE unless it is one already)."""
         if self._rel:
             return self._rel
-        name = f"_{next(_ids)}"
+        name = f"_{_MARK}{next(_ids)}"
         ctes[name] = self._query
         return name
 
@@ -968,7 +969,7 @@ class Frame:
         lr, rr = self._as_rel(ctes), other._as_rel(ctes)
         lk, rk = _flat([left_on or on or []]), _flat([right_on or on or []])
         n = next(_ids)
-        l, r = f"_l{n}", f"_r{n}"
+        l, r = f"_l{_MARK}{n}", f"_r{_MARK}{n}"
         cond = " AND ".join(f"{l}.{_quote(a)} = {r}.{_quote(b)}" for a, b in zip(lk, rk)) or "TRUE"
         if how in ("semi", "anti"):
             return self._with(f"SELECT {l}.* FROM {lr} AS {l} LEFT {how.upper()} JOIN {rr} AS {r} ON {cond}", ctes, **kw)
@@ -1010,7 +1011,7 @@ class Frame:
         lo, ro = left_on or on, right_on or on
         bl, br = _flat([by_left or by or []]), _flat([by_right or by or []])
         n = next(_ids)
-        l, r = f"_l{n}", f"_r{n}"
+        l, r = f"_l{_MARK}{n}", f"_r{_MARK}{n}"
         op = {"backward": ">=", "forward": "<="}[strategy]
         lcols = self.columns
         right = [f"{r}.{_quote(c)} AS {_quote(c + suffix if c in lcols else c)}" for c in other.columns if c not in br and c != ro]
@@ -1021,7 +1022,7 @@ class Frame:
     def collect(self):
         """Run it: a pyarrow Table."""
         _installed("pyarrow", "collect()")
-        return self._con._frame_rows(self)
+        return self._con._frame_rows(self).table()
 
     to_arrow = collect
 
@@ -1044,9 +1045,8 @@ class Frame:
         return _installed("polars", "to_polars()").from_arrow(_shown(self.collect()))
 
     def rows(self):
-        """Its rows, as dicts (with no pyarrow here, as the node's JSON gives them)."""
-        r = self._con._frame_rows(self)
-        return r if isinstance(r, list) else _shown(r).to_pylist()
+        """Its rows, as dicts of Python's values."""
+        return self._con._frame_rows(self).dicts()
 
     def rows_behind(self, where=None, limit=None, **cell):
         """The rows behind this frame's numbers: `WITH q AS (<this query>) SELECT * FROM pondra.rows_behind(q.*)`, the cell's keywords
@@ -1065,8 +1065,7 @@ class Frame:
 
     def item(self):
         """The one value of a one-row, one-column answer."""
-        r = self._con._frame_rows(self)
-        return next(iter(r[0].values())) if isinstance(r, list) else _shown(r).column(0)[0].as_py()
+        return list(itertools.islice(self._con._frame_rows(self).tuples(), 1))[0][0]
 
     def show(self, n=20):
         """Its first `n` rows, as a text table."""

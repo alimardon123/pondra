@@ -1,30 +1,128 @@
 //! JSON rows as a table's columns.
 use crate::query::strict;
 use anyhow::{bail, Result};
-use datafusion::arrow::array::{Array, ArrayRef, AsArray, Decimal128Array, PrimitiveArray, StringViewArray};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, BooleanBufferBuilder, Decimal128Array, PrimitiveArray, StringViewArray};
+use datafusion::arrow::buffer::BooleanBuffer;
 use datafusion::arrow::compute::kernels::cast_utils::parse_decimal;
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, Schema, SchemaRef, UInt16Type, UInt32Type, UInt64Type, UInt8Type};
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::record_batch::RecordBatch;
+use std::collections::HashMap;
 use std::sync::Arc;
 
-/// JSON rows as `schema`'s columns. A JSON number is text, as SQL's literals are. An integer column is read as a
-/// double, which arrow reads fast, and a double gives a whole number exactly below 2^52 (`exact_whole`). A batch with a
-/// value a double can't give exactly is read again with that column as text, and the column stays text from then on:
-/// `text_column` works its numbers out, rounded as SQL rounds them (invariant 293). A number or a boolean in a text
-/// column is its text, as SQL's `INSERT … VALUES (5)` makes it. Every other value is the one INSERT makes of its text
+/// Rows a door was sent, one JSON object after another, as `schema`'s columns, and for each of `defaults` the rows whose object hasn't
+/// the key, where any hasn't: they take its DEFAULT, and a null stays one. `known`: a key `schema` has no column for (or no field, inside a
+/// STRUCT) is an error, whose name `unknown_key` reads; else it is left out.
+///
+/// A JSON number is text, as SQL's literals are. An integer column is read as a double, which arrow reads fast, and a double gives a whole
+/// number exactly below 2^52 (`exact_whole`). A batch with a value a double can't give exactly is read again with that column as text, and
+/// the column stays text from then on: `text_column` works its numbers out, rounded as SQL rounds them (invariant 293). A number or a
+/// boolean in a text column is its text, as SQL's `INSERT … VALUES (5)` makes it. Every other value is the one INSERT makes of its text
 /// (`given_as`, invariant 663).
-/// A key `schema` has no column for (or no field, inside a STRUCT) is left out.
-pub fn from_json(body: &[u8], schema: &SchemaRef) -> Result<RecordBatch> {
-    Ok(json_rows(body, schema, JSON_ROWS, false)?.0)
+///
+/// A big body is read in parts, one for each core that the process has free, cut between two rows (`parts`). What a part refuses is read
+/// again whole, so the words are always the ones of one reading.
+pub fn sent(body: &[u8], schema: &SchemaRef, defaults: &[&str], known: bool) -> Result<(RecordBatch, HashMap<String, BooleanArray>)> {
+    let read = |part: &[u8]| -> Result<Part> {
+        let rows = json_rows(part, schema, JSON_ROWS, known)?.0;
+        Ok(Part { absent: absent(&rows, part, defaults)?, rows })
+    };
+    let helpers = crate::spawns::helpers(if body.len() < crate::answer::OWNED_APART { 0 } else { crate::env::cores() - 1 });
+    let parts = parts(body, 1 + helpers.count);
+    let mut done: Vec<Option<Part>> = parts.iter().map(|_| None).collect();
+    let shared = crate::spawns::share(parts.len(), parts.iter().zip(&mut done), body.len(), |(part, done)| {
+        *done = Some(read(part)?);
+        Ok(())
+    });
+    drop(helpers);
+    match shared {
+        Err(_) if parts.len() > 1 => done = vec![Some(read(body)?)],
+        shared => shared?,
+    }
+    let mut left_out = HashMap::new();
+    for (i, name) in defaults.iter().enumerate().filter(|(i, _)| done.iter().flatten().any(|p| p.absent[*i].is_some())) {
+        let mut mask = BooleanBufferBuilder::new(0);
+        for part in done.iter().flatten() {
+            match &part.absent[i] {
+                Some(rows) => mask.append_buffer(rows),
+                None => mask.append_n(part.rows.iter().map(|b| b.num_rows()).sum(), false),
+            }
+        }
+        left_out.insert(name.to_string(), BooleanArray::new(mask.finish(), None));
+    }
+    let rows = done.into_iter().flatten().flat_map(|p| p.rows).collect();
+    Ok((crate::rules::fit::joined(schema, rows, schema, body.len())?, left_out))
 }
 
-/// `from_json`, but a key `schema` has no column or field for is an error, whose name `unknown_key` reads.
-pub fn from_json_known(body: &[u8], schema: &SchemaRef) -> Result<RecordBatch> {
-    Ok(json_rows(body, schema, JSON_ROWS, true)?.0)
+/// What one part of a body gave: its rows, and for each name asked for the rows without the key (None: every row has it).
+struct Part {
+    rows: Vec<RecordBatch>,
+    absent: Vec<Option<BooleanBuffer>>,
 }
 
-/// The key a `from_json_known` met no column or field for, when that is what `e` says (arrow's strict reader's words).
+/// `body` cut into at most `most` parts of about the same size, each of whole rows: at the end of a line that ends an object, where the next
+/// one starts another. (A text that holds such an end has a line's end in it, which JSON doesn't allow: that part's row isn't whole, and
+/// `sent` reads the body as one.)
+fn parts(body: &[u8], most: usize) -> Vec<&[u8]> {
+    let (mut parts, mut from, mut at) = (vec![], 0, 0);
+    while parts.len() + 1 < most {
+        at = at.max(body.len() / most * (parts.len() + 1));
+        let Some(end) = memchr::memchr(b'\n', &body[at..]) else { break };
+        let line = at + end + 1;
+        at = body.len() - body[line..].trim_ascii_start().len(); // (the next row's start: blank lines are passed once)
+        if body.get(at) == Some(&b'{') && body[..line].trim_ascii_end().ends_with(b"}") {
+            parts.push(&body[from..at]);
+            from = at;
+        }
+    }
+    parts.push(&body[from..]);
+    parts
+}
+
+/// For each of `names`, the rows of `text` that don't have the key, `rows` being what was read from it: None where each has it, as where each
+/// gave a value. A key that the text never says is one that no row has. What is left is found in one pass over the text (`keys_of`).
+fn absent(rows: &[RecordBatch], text: &[u8], names: &[&str]) -> Result<Vec<Option<BooleanBuffer>>> {
+    let len = rows.iter().map(|b| b.num_rows()).sum();
+    let mut absent: Vec<Option<BooleanBuffer>> = vec![None; names.len()];
+    let held = |name: &str| rows.iter().all(|b| b.column_by_name(name).is_none_or(|c| c.null_count() == 0));
+    let mut ask: Vec<usize> = (0..names.len()).filter(|&i| !held(names[i])).collect();
+    if ask.len() <= LOOKED_FOR {
+        let escaped = std::cell::LazyCell::new(|| memchr::memmem::find(text, b"\\u").is_some());
+        ask.retain(|&i| {
+            let said = says(text, names[i]) || *escaped;
+            if !said {
+                absent[i] = Some(BooleanBuffer::new_set(len));
+            }
+            said
+        });
+    }
+    if !ask.is_empty() {
+        let keys = keys_of(text, &ask.iter().map(|&i| names[i]).collect::<Vec<_>>(), len)?;
+        for (i, keys) in ask.into_iter().zip(keys) {
+            absent[i] = Some(keys.iter().map(|k| *k == Key::None).collect());
+        }
+    }
+    Ok(absent)
+}
+
+/// How many names `absent` looks for one after another in the text, before one pass over its rows is the quicker way.
+const LOOKED_FOR: usize = 16;
+
+/// Does `text` hold `name` as a key written in its own letters, or may JSON write the name with a short escape? (Any letter may also be
+/// `\u` and its number: `absent` looks for one.)
+fn says(text: &[u8], name: &str) -> bool {
+    name.contains(|c: char| matches!(c, '"' | '\\' | '/') || c.is_control()) || memchr::memmem::find(text, format!("\"{name}\"").as_bytes()).is_some()
+}
+
+/// `sent`'s rows alone, a key with no column left out.
+#[cfg(test)]
+pub fn from_json(body: &[u8], schema: &SchemaRef) -> Result<RecordBatch> { Ok(sent(body, schema, &[], false)?.0) }
+
+/// `sent`'s rows alone, a key with no column an error.
+#[cfg(test)]
+fn from_json_known(body: &[u8], schema: &SchemaRef) -> Result<RecordBatch> { Ok(sent(body, schema, &[], true)?.0) }
+
+/// The key `sent` met no column or field for, when that is what `e` says (arrow's strict reader's words).
 pub fn unknown_key(e: &anyhow::Error) -> Option<&str> {
     match e.downcast_ref::<ArrowError>()? {
         // (a STRUCT's key after where it is: "whilst decoding field 's': column 'b' missing from schema")
@@ -36,14 +134,15 @@ pub fn unknown_key(e: &anyhow::Error) -> Option<&str> {
 /// arrow's default number of rows in a batch.
 const JSON_ROWS: usize = 1024;
 
-/// `from_json` with `rows` rows to a batch, and the integer columns that ended up read as text (`true`). A batch that
+/// `sent`'s rows, `rows` to a batch, and the integer columns that ended up read as text (`true`). A batch that
 /// doesn't decode with its integer columns as doubles is read again with all of them as text: the text read says what
 /// each value is, or refuses it by its own words. One that still doesn't is read with every column that has its own
-/// spellings as text too (`given_as`: a DATE's `2 Jan 2024`, a BOOLEAN's `t`), which arrow's decoder knows few of.
+/// spellings as text too (`given_as`: a DATE's `2 Jan 2024`, a BOOLEAN's `t`), which arrow's decoder knows few of. So is one that gave an
+/// Infinity, which arrow makes of `1e400` too.
 /// `strict`: a key with no column or field is an error.
-fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize, strict: bool) -> Result<(RecordBatch, Vec<bool>)> {
+fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize, strict: bool) -> Result<(Vec<RecordBatch>, Vec<bool>)> {
     let mut text = vec![false; schema.fields().len()];
-    let mut spelled = false;
+    let mut spelled = Spelled::Own;
     let mut decoder = json_decoder(schema, &text, spelled, rows, strict)?;
     let mut batches = Vec::new();
     let mut at = 0;
@@ -59,8 +158,8 @@ fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize, strict: bool) -> Resu
                 decoder = json_decoder(schema, &text, spelled, rows, strict)?;
                 continue;
             }
-            Err(_) if !spelled && schema.fields().iter().any(|f| given_as(f.data_type(), true) != given_as(f.data_type(), false)) => {
-                spelled = true;
+            Err(_) if spelled != Spelled::All && schema.fields().iter().any(|f| given_as(f.data_type(), Spelled::All) != given_as(f.data_type(), spelled)) => {
+                spelled = Spelled::All;
                 decoder = json_decoder(schema, &text, spelled, rows, strict)?;
                 continue;
             }
@@ -70,6 +169,11 @@ fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize, strict: bool) -> Resu
             at += used;
             continue;
         };
+        if spelled == Spelled::Own && batch.columns().iter().any(|c| pondra_base::nested::holds(c.data_type(), &DataType::is_floating) && infinite(&c.to_data())) {
+            spelled = Spelled::Numbers; // (a number past a DOUBLE's range, which INSERT refuses, or an Infinity by name: their texts say which)
+            decoder = json_decoder(schema, &text, spelled, rows, strict)?;
+            continue;
+        }
         match whole_batch(&batch, schema, &mut text, spelled, &body[at..at + used])? {
             Some(batch) => {
                 batches.push(batch);
@@ -79,12 +183,21 @@ fn json_rows(body: &[u8], schema: &SchemaRef, rows: usize, strict: bool) -> Resu
             None => decoder = json_decoder(schema, &text, spelled, rows, strict)?,
         }
     }
-    Ok((datafusion::arrow::compute::concat_batches(schema, &batches)?, text))
+    Ok((batches, text))
+}
+
+/// Is there an Infinity among the numbers of `of`, at any depth?
+fn infinite(of: &datafusion::arrow::array::ArrayData) -> bool {
+    match of.data_type() {
+        DataType::Float32 => of.buffer::<f32>(0)[..of.len()].iter().any(|v| v.is_infinite()),
+        DataType::Float64 => of.buffer::<f64>(0)[..of.len()].iter().any(|v| v.is_infinite()),
+        _ => of.child_data().iter().any(infinite),
+    }
 }
 
 /// A decoder for `schema`'s rows, `rows` to a batch, with each integer column read as text where `text` says so and as
 /// a double elsewhere, and any other column as `given_as` says of it and `spelled`.
-fn json_decoder(schema: &SchemaRef, text: &[bool], spelled: bool, rows: usize, strict: bool) -> Result<datafusion::arrow::json::reader::Decoder> {
+fn json_decoder(schema: &SchemaRef, text: &[bool], spelled: Spelled, rows: usize, strict: bool) -> Result<datafusion::arrow::json::reader::Decoder> {
     let fields = schema.fields().iter().zip(text).map(|(f, &t)| match (f.data_type().is_integer(), t) {
         (true, true) => Arc::new(f.as_ref().clone().with_data_type(DataType::Utf8View)),
         (true, false) => Arc::new(f.as_ref().clone().with_data_type(DataType::Float64)),
@@ -98,14 +211,14 @@ fn json_decoder(schema: &SchemaRef, text: &[bool], spelled: bool, rows: usize, s
 /// A batch of rows, read as `json_decoder` reads them, as `schema`'s columns with each integer column whole: the doubles'
 /// whole numbers or the text's. A double column with a value it can't give exactly, or a value that doesn't fit its
 /// type, is flagged as text in `text`, and None is returned: the batch is read again. `rows_json` is the JSON the batch was read from.
-fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool], spelled: bool, rows_json: &[u8]) -> Result<Option<RecordBatch>> {
+fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool], spelled: Spelled, rows_json: &[u8]) -> Result<Option<RecordBatch>> {
     let mut columns = Vec::with_capacity(schema.fields().len());
     let mut flagged = false;
     // (a TIMESTAMP's column, or another whose numbers are counts, with an all-digit text: which rows gave it as a JSON string, every such column's in one pass)
     let digits: Vec<&str> = schema.fields().iter().zip(batch.columns())
         .filter(|(f, c)| counted(f.data_type()) && c.data_type() == &DataType::Utf8 && c.as_string::<i32>().iter().flatten().any(|s| s.parse::<i64>().is_ok()))
         .map(|(f, _)| f.name().as_str()).collect();
-    let strings = (!digits.is_empty()).then(|| strings_of(rows_json, &digits, batch.num_rows())).flatten();
+    let strings = (!digits.is_empty()).then(|| keys_of(rows_json, &digits, batch.num_rows()).ok()).flatten();
     for (i, (f, c)) in schema.fields().iter().zip(batch.columns()).enumerate() {
         let t = f.data_type();
         let column = match (t.is_integer(), text[i]) {
@@ -133,9 +246,9 @@ fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool], spell
 /// where arrow's own reading of a `t` is INSERT's. A TIMESTAMP with no zone is its text, the wall-clock time it writes
 /// (12-09 audit M5: arrow kept an offset's instant). So is an INTERVAL, as Postgres reads one, an INET, a DECIMAL, which
 /// arrow cuts where INSERT rounds, and a BYTEA, whose odd last digit arrow made a byte of: those inside a list, a struct or
-/// a map too. With `spelled`, so is every type whose texts arrow knows fewer of than INSERT does: a date, a time, a
+/// a map too. As `spelled` asks, so is a DOUBLE, or every type whose texts arrow knows fewer of than INSERT does: a date, a time, a
 /// TIMESTAMPTZ, a boolean, a DOUBLE.
-fn given_as(t: &DataType, spelled: bool) -> Option<DataType> {
+fn given_as(t: &DataType, spelled: Spelled) -> Option<DataType> {
     use pondra_base::nested::{holds, retyped};
     match t {
         DataType::Timestamp(_, None) => Some(DataType::Utf8),
@@ -144,9 +257,23 @@ fn given_as(t: &DataType, spelled: bool) -> Option<DataType> {
 }
 
 /// Whether `given_as` has a value of type `t`, at any depth, as its text.
-fn by_text(t: &DataType, spelled: bool) -> bool {
+fn by_text(t: &DataType, spelled: Spelled) -> bool {
     let own = matches!(t, DataType::Interval(_)) || t.is_decimal() || is_bytes(t) || crate::column_types::own(t).is_some();
-    own || spelled && (t == &DataType::Boolean || t.is_temporal() || t.is_floating())
+    own || match spelled {
+        Spelled::Own => false,
+        Spelled::Numbers => t.is_floating(),
+        Spelled::All => t == &DataType::Boolean || t.is_temporal() || t.is_floating(),
+    }
+}
+
+/// Which columns are read as their texts, for INSERT to make their values: those of the types that arrow reads another way (`by_text`'s
+/// own), a DOUBLE's and a REAL's too (a number was past the range), or those of every type whose texts arrow knows few of (a row was
+/// refused).
+#[derive(Clone, Copy, PartialEq)]
+enum Spelled {
+    Own,
+    Numbers,
+    All,
 }
 
 fn is_bytes(t: &DataType) -> bool { matches!(t, DataType::Binary | DataType::LargeBinary | DataType::BinaryView) }
@@ -158,8 +285,8 @@ fn counted(t: &DataType) -> bool { matches!(t, DataType::Timestamp(..) | DataTyp
 /// Text JSON gave for a column `given_as` names, as INSERT reads it (`fit::strict_to`), but for a BYTEA's, which is its bytes'
 /// hexadecimal digits (`hexed`). A JSON number for a type `counted` holds of is its count, as arrow reads it (Kafka's rows:
 /// their microseconds). A JSON string is its text, as INSERT reads it, digits too (`'20240102'`, 12-10 audit L4): `strings`
-/// says which rows gave a string (`strings_of`; None: none did).
-fn inserted(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field, spelled: bool, strings: Option<&Vec<bool>>) -> Result<ArrayRef> {
+/// says which rows gave a string (`keys_of`; None: none did).
+fn inserted(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field, spelled: Spelled, strings: Option<&Vec<Key>>) -> Result<ArrayRef> {
     let t = f.data_type();
     if pondra_base::nested::holds(t, &is_bytes) {
         // (the bytes first, everything beside them still the text it was)
@@ -174,7 +301,7 @@ fn inserted(c: &ArrayRef, f: &datafusion::arrow::datatypes::Field, spelled: bool
     if !texts.iter().flatten().any(|s| number(s).is_some()) {
         return crate::rules::fit::strict_to(c, f);
     }
-    let string = |i: usize| strings.is_some_and(|s| s[i]);
+    let string = |i: usize| strings.is_some_and(|s| s[i] == Key::String);
     let counts: ArrayRef = Arc::new(texts.iter().enumerate().map(|(i, s)| s.and_then(number).filter(|_| !string(i))).collect::<datafusion::arrow::array::Int64Array>());
     let rest: ArrayRef = Arc::new(texts.iter().enumerate().map(|(i, s)| s.filter(|s| string(i) || number(s).is_none())).collect::<datafusion::arrow::array::StringArray>());
     let counts = match t {
@@ -201,65 +328,73 @@ fn hexed(c: &ArrayRef, to: &DataType) -> datafusion::common::Result<ArrayRef> {
     Ok(datafusion::arrow::compute::cast(&(Arc::new(bytes.finish()) as ArrayRef), to)?)
 }
 
-/// For each of `names`, whether each row's value for it was a JSON string, in `rows_json`'s rows: one pass over the text that
-/// builds nothing of the rows (12-11 audit M6: it parsed the whole batch into a tree once per such column, and Kafka's rows
-/// give every TIMESTAMP as digits). None when the rows don't read as `len` JSON objects (then every all-digit text is a count).
-fn strings_of(rows_json: &[u8], names: &[&str], len: usize) -> Option<Vec<Vec<bool>>> {
+/// For each of `names`, what each of the `rows` rows of `rows_json` gives it: one pass over the text that builds nothing of the rows
+/// (12-11 audit M6: it parsed the whole batch into a tree once for each column). An error where the text has other rows.
+fn keys_of(rows_json: &[u8], names: &[&str], rows: usize) -> serde_json::Result<Vec<Vec<Key>>> {
     use serde::de::DeserializeSeed;
-    let mut strings = vec![Vec::with_capacity(len); names.len()];
+    let mut keys = vec![Vec::with_capacity(rows); names.len()];
+    let mut sorted: Vec<(&str, usize)> = names.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+    sorted.sort_unstable();
     let mut read = serde_json::Deserializer::from_slice(rows_json);
-    while read.end().is_err() { // (whitespace alone left: every row read)
-        let row = Strings(names).deserialize(&mut read).ok()?;
-        strings.iter_mut().zip(row).for_each(|(s, string)| s.push(string));
+    for _ in 0..rows { // (not until `end` says so: its error counts the lines from the text's start, for each row)
+        Row(&sorted, &mut keys).deserialize(&mut read)?;
     }
-    strings.iter().all(|s| s.len() == len).then_some(strings)
+    read.end()?;
+    Ok(keys)
 }
 
-/// One JSON object read for which of `names` it gives as a string, and nothing kept of the rest (`IgnoredAny`).
-struct Strings<'a>(&'a [&'a str]);
-
-impl<'de> serde::de::DeserializeSeed<'de> for Strings<'_> {
-    type Value = Vec<bool>;
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<Vec<bool>, D::Error> { d.deserialize_map(self) }
+/// What a row gives a column: nothing (the row hasn't the key), a JSON string, or another value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Key {
+    None,
+    String,
+    Other,
 }
 
-impl<'de> serde::de::Visitor<'de> for Strings<'_> {
-    type Value = Vec<bool>;
+/// One JSON object read for what it gives each of the names (in order, each with its place), put after what the rows before it gave, and
+/// nothing kept of the rest (`IgnoredAny`).
+struct Row<'a>(&'a [(&'a str, usize)], &'a mut Vec<Vec<Key>>);
+
+impl<'de> serde::de::DeserializeSeed<'de> for Row<'_> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> { d.deserialize_map(self) }
+}
+
+impl<'de> serde::de::Visitor<'de> for Row<'_> {
+    type Value = ();
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("a row's JSON object") }
-    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut m: M) -> std::result::Result<Vec<bool>, M::Error> {
-        let mut strings = vec![false; self.0.len()];
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut m: M) -> std::result::Result<(), M::Error> {
+        self.1.iter_mut().for_each(|keys| keys.push(Key::None));
         while let Some(key) = m.next_key::<std::borrow::Cow<'de, str>>()? {
-            match self.0.iter().position(|n| *n == key) {
-                Some(i) => strings[i] = m.next_value::<IsString>()?.0,
-                None => {
+            match self.0.binary_search_by(|(n, _)| (*n).cmp(&key)) {
+                Ok(at) => *self.1[self.0[at].1].last_mut().expect("this row's") = m.next_value::<Key>()?,
+                Err(_) => {
                     m.next_value::<serde::de::IgnoredAny>()?;
                 }
             }
         }
-        Ok(strings)
+        Ok(())
     }
 }
 
 /// Whether a JSON value is a string (anything else is read past, keeping nothing).
-struct IsString(bool);
-
-impl<'de> serde::Deserialize<'de> for IsString {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> { d.deserialize_any(IsString(false)) }
+impl<'de> serde::Deserialize<'de> for Key {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> { d.deserialize_any(Key::Other) }
 }
 
-impl<'de> serde::de::Visitor<'de> for IsString {
-    type Value = IsString;
+impl<'de> serde::de::Visitor<'de> for Key {
+    type Value = Key;
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("a JSON value") }
-    fn visit_str<E>(self, _: &str) -> std::result::Result<IsString, E> { Ok(IsString(true)) }
-    fn visit_bool<E>(self, _: bool) -> std::result::Result<IsString, E> { Ok(self) }
-    fn visit_i64<E>(self, _: i64) -> std::result::Result<IsString, E> { Ok(self) }
-    fn visit_u64<E>(self, _: u64) -> std::result::Result<IsString, E> { Ok(self) }
-    fn visit_f64<E>(self, _: f64) -> std::result::Result<IsString, E> { Ok(self) }
-    fn visit_unit<E>(self) -> std::result::Result<IsString, E> { Ok(self) }
-    fn visit_map<M: serde::de::MapAccess<'de>>(self, m: M) -> std::result::Result<IsString, M::Error> {
+    fn visit_str<E>(self, _: &str) -> std::result::Result<Key, E> { Ok(Key::String) }
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<Key, E> { Ok(self) }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<Key, E> { Ok(self) }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<Key, E> { Ok(self) }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<Key, E> { Ok(self) }
+    fn visit_unit<E>(self) -> std::result::Result<Key, E> { Ok(self) }
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, m: M) -> std::result::Result<Key, M::Error> {
         serde::de::Visitor::visit_map(serde::de::IgnoredAny, m).map(|_| self)
     }
-    fn visit_seq<S: serde::de::SeqAccess<'de>>(self, s: S) -> std::result::Result<IsString, S::Error> {
+    fn visit_seq<S: serde::de::SeqAccess<'de>>(self, s: S) -> std::result::Result<Key, S::Error> {
         serde::de::Visitor::visit_seq(serde::de::IgnoredAny, s).map(|_| self)
     }
 }
@@ -427,6 +562,7 @@ mod tests {
         let body = lines(&[r#"{"b": 1, "i": 1}"#, r#"{"b": 2, "i": 2}"#, r#"{"b": 9007199254740993, "i": 3}"#,
                            r#"{"b": 4, "i": 2.5}"#, r#"{"b": 5, "i": 6}"#]);
         let (b, flags) = json_rows(&body, &s, 2, false).unwrap();
+        let b = datafusion::arrow::compute::concat_batches(&s, &b).unwrap();
         assert_eq!(b.column(0).as_primitive::<Int64Type>().iter().collect::<Vec<_>>(), [Some(1), Some(2), Some(9007199254740993), Some(4), Some(5)]);
         assert_eq!(b.column(1).as_primitive::<Int32Type>().iter().collect::<Vec<_>>(), [Some(1), Some(2), Some(3), Some(3), Some(6)]);
         assert_eq!(flags, [true, true]);
@@ -566,14 +702,103 @@ mod tests {
         }
     }
 
-    /// Which rows gave each TIMESTAMP column a JSON string, every column's in the one pass, past nested values and other keys.
+    /// A body is cut only between two rows, whatever its lines look like, and nothing of it is lost.
     #[test]
-    fn each_columns_strings_are_told_in_one_pass() {
+    fn a_body_is_cut_between_its_rows() {
+        let pretty = "{\n  \"a\": [\n    {\"b\": 1},\n    {\"b\": 2}\n  ]\n}\n".repeat(9);
+        let blank = "{\"a\": 1}\r\n \n\n{\"a\": 2}\n\n".repeat(20);
+        let (spaced, ended) = ("{\"a\": 1} {\"a\": 2}".repeat(30), format!("{{\"a\": 1}}{}", "\n".repeat(500)));
+        for (body, some) in [(pretty.as_str(), true), (blank.as_str(), true), (spaced.as_str(), false), (ended.as_str(), false), ("", false)] {
+            for most in [1, 2, 4, 7] {
+                let cut = parts(body.as_bytes(), most);
+                assert_eq!(cut.concat(), body.as_bytes());
+                assert!(cut.len() <= most && (cut.len() > 1) == (some && most > 1), "{} parts of {body}", cut.len());
+                for part in cut {
+                    serde_json::Deserializer::from_slice(part).into_iter::<serde_json::Value>().for_each(|row| assert!(row.is_ok(), "{most}: {row:?}"));
+                }
+            }
+        }
+    }
+
+    /// A big body, read in parts where the process has cores free, gives the rows, the missing keys and the errors that small ones give.
+    #[test]
+    fn a_big_body_is_read_as_small_ones_are() {
+        let s = table_of(&[("id", DataType::Int64), ("big", DataType::Int64), ("t", DataType::Utf8), ("day", DataType::Date32), ("none", DataType::Int32), ("caf\u{e9}", DataType::Utf8)]);
+        let names = ["id", "t", "day", "none", "caf\u{e9}"];
+        let row = |i: usize| {
+            let mut row = format!("{{\"id\": {i}, \"big\": {}", if i % 40_000 == 39_999 { "9007199254740993".to_string() } else { (i * 7).to_string() });
+            match i % 5 {
+                0 => {}
+                1 => row += ", \"t\": null",
+                _ => row += &format!(", \"t\": \"a }}\\n{{ text {i} {}\"", "x".repeat(30)),
+            }
+            if i % 3 == 0 {
+                row += ", \"day\": \"2024-02-29\"";
+            }
+            if i > 60_000 && i % 2 == 0 {
+                row += ", \"caf\\u00e9\": \"y\"";
+            }
+            row + "}\n"
+        };
+        let rows: Vec<String> = (0..80_000).map(row).collect();
+        let body = rows.concat();
+        assert!(body.len() > crate::answer::OWNED_APART);
+        let (batch, absent) = sent(body.as_bytes(), &s, &names, true).unwrap();
+        let small: Vec<_> = rows.chunks(9_000).map(|r| sent(r.concat().as_bytes(), &s, &names, true).unwrap()).collect();
+        assert_eq!(batch, datafusion::arrow::compute::concat_batches(&s, small.iter().map(|(b, _)| b)).unwrap());
+        let told: Vec<&str> = names.into_iter().filter(|n| absent.contains_key(*n)).collect();
+        assert_eq!(told, ["t", "day", "none", "caf\u{e9}"], "a column that every row gives isn't told");
+        for (name, has) in [("t", (|i| i % 5 != 0) as fn(usize) -> bool), ("day", |i| i % 3 == 0), ("none", |_| false), ("caf\u{e9}", |i| i > 60_000 && i % 2 == 0)] {
+            assert!((0..rows.len()).all(|i| absent[name].value(i) != has(i)), "{name}");
+        }
+        for bad in ["{\"id\": 1.5e300}\n", "{\"id\": 1, \"day\": \"31 Feb 2024\"}\n", "{\"id\": 1, \"misspelt\": 1}\n", "{\"id\": \n"] {
+            let error = |body: &str| sent(body.as_bytes(), &s, &names, true).unwrap_err().to_string();
+            assert_eq!(error(&(body.clone() + bad)), error(&(rows[..200].concat() + bad)), "{bad}");
+        }
+        let (all, _) = sent((body + "{\"id\": 1, \"misspelt\": 1}\n").as_bytes(), &s, &names, false).unwrap();
+        assert_eq!(all.num_rows(), 80_001);
+    }
+
+    /// A number past a REAL's or a DOUBLE's range is refused as INSERT refuses it, not kept as an Infinity, which is one by its name.
+    #[test]
+    fn a_number_past_its_types_range_is_no_infinity() {
+        let list = DataType::List(Arc::new(datafusion::arrow::datatypes::Field::new_list_field(DataType::Float64, true)));
+        for (t, v) in [(DataType::Float64, "1e400"), (DataType::Float64, "\"-1e400\""), (DataType::Float32, "1e39"), (list, "[1, 1e400]")] {
+            let e = from_json(format!("{{}}\n{{\"v\": {v}}}\n").as_bytes(), &table_of(&[("v", t.clone())])).unwrap_err();
+            assert_eq!(crate::codes::of(&e), "22003", "{v} as {t}: {e}");
+        }
+        // (an Infinity by its name changes nothing for the columns beside it: a count of days, or of microseconds inside a STRUCT)
+        let at = DataType::Struct(vec![datafusion::arrow::datatypes::Field::new("at", DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None), true)].into());
+        let s = table_of(&[("v", DataType::Float64), ("day", DataType::Date32), ("s", at)]);
+        let row = |v: &str| from_json(format!("{{\"v\": {v}, \"day\": 19723.0, \"s\": {{\"at\": 1700000000000000}}}}\n").as_bytes(), &s).unwrap();
+        assert_eq!(row("\"Infinity\"").columns()[1..], row("1").columns()[1..]);
+        let b = from_json(b"{\"v\": \"Infinity\"}\n{\"v\": \"-inf\"}\n{\"v\": 1.5}\n{}\n", &table_of(&[("v", DataType::Float64)])).unwrap();
+        assert_eq!(b.column(0).as_primitive::<Float64Type>().iter().collect::<Vec<_>>(), [Some(f64::INFINITY), Some(f64::NEG_INFINITY), Some(1.5), None]);
+    }
+
+    /// What each row gives a column, a JSON string, another value or nothing, every column's in the one pass, past nested values and other keys.
+    #[test]
+    fn what_each_row_gives_is_told_in_one_pass() {
         let rows = br#"{"a": 1, "x": {"a": "in"}, "b": "2"} {"b": 3, "a": "4", "y": [1, "a"]}
 {"a": null}"#;
-        assert_eq!(strings_of(rows, &["a", "b"], 3), Some(vec![vec![false, true, false], vec![true, false, false]]));
-        assert_eq!(strings_of(rows, &["a"], 2), None, "rows past the count asked: None");
-        assert_eq!(strings_of(b"[1, 2]", &["a"], 1), None, "not an object: None");
+        let [no, string, other] = [Key::None, Key::String, Key::Other];
+        assert_eq!(keys_of(rows, &["a", "b"], 3).unwrap(), vec![vec![other, string, other], vec![string, other, no]]);
+        assert_eq!(keys_of(rows, &["c"], 3).unwrap(), vec![vec![no; 3]]);
+        assert!(keys_of(b"[1, 2]", &["a"], 1).is_err(), "not an object");
+        assert!(keys_of(rows, &["a"], 2).is_err() && keys_of(rows, &["a"], 4).is_err(), "as many rows as were read");
+        // (each of many names, which are looked for in one pass, gives what it gives alone)
+        let many: Vec<String> = (0..LOOKED_FOR + 4).rev().map(|i| format!("c{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let text: String = (1..9).map(|r| {
+            let row = many.iter().enumerate().filter(|(i, _)| i % r == 0).map(|(i, n)| format!("\"{n}\": {}", if i % 5 == 0 { "null" } else { "\"x\"" }));
+            format!("{{{}}}\n", row.collect::<Vec<_>>().join(", "))
+        }).collect();
+        let read = [from_json(text.as_bytes(), &table_of(&many.iter().map(|n| (*n, DataType::Utf8)).collect::<Vec<_>>())).unwrap()];
+        for (i, (name, absent)) in many.iter().zip(super::absent(&read, text.as_bytes(), &many).unwrap()).enumerate() {
+            let left: Vec<bool> = (1..9).map(|r| i % r != 0).collect();
+            assert_eq!(absent.map_or(vec![false; 8], |a| a.iter().collect()), left, "{name}");
+            assert_eq!(super::absent(&read, text.as_bytes(), &[name]).unwrap()[0].as_ref().map_or(vec![false; 8], |a| a.iter().collect::<Vec<_>>()), left, "{name} alone");
+        }
     }
 
     #[test]
@@ -651,7 +876,7 @@ mod tests {
             for round in 1..=3 {
                 let (before, after) = (best_of_five(&old), best_of_five(&new));
                 let decode = best_of_five(&decoded);
-                let kernel = best_of_five(|| batches.iter().map(|b| whole_batch(b, &schema, &mut text.clone(), false, &[]).unwrap()).count());
+                let kernel = best_of_five(|| batches.iter().map(|b| whole_batch(b, &schema, &mut text.clone(), Spelled::Own, &[]).unwrap()).count());
                 let change = 100.0 * (after.as_secs_f64() / before.as_secs_f64() - 1.0);
                 println!("{name}, round {round}: main's path {before:?}, from_json {after:?} ({change:+.1}%), decode {decode:?}, kernel {kernel:?}");
             }
@@ -683,7 +908,7 @@ mod tests {
 
     /// The batches of `body` as `text` says its integer columns are read, with no conversion: the decoding alone.
     fn decode_all(body: &[u8], schema: &SchemaRef, text: &[bool]) -> Vec<RecordBatch> {
-        let mut decoder = json_decoder(schema, text, false, JSON_ROWS, false).unwrap();
+        let mut decoder = json_decoder(schema, text, Spelled::Own, JSON_ROWS, false).unwrap();
         let (mut at, mut batches) = (0, Vec::new());
         while at < body.len() {
             let used = decoder.decode(&body[at..]).unwrap();

@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "python"))
 os.environ.setdefault("PONDRA_BIN", os.path.join(HERE, "..", "..", "target", "release", "pondra"))
 
 import pondra
+from pondra.columns import Span
 from pondra.spark import Row, SparkSession
 from pondra.spark import functions as F, types
 
@@ -99,8 +100,11 @@ def shown(v):
     return str(v)
 
 
-def cell(v, width):
-    """One value as show() writes it, cut to `width` (20 for show()'s default)."""
+def cell(v, width, span=False):
+    """One value as show() writes it, cut to `width` (20 for show()'s default). `span`: of a column of calendar intervals, one of
+    which with no months is a timedelta, as a day-time interval is."""
+    if span and isinstance(v, datetime.timedelta):
+        v = Span(0, v.days, (v.seconds * 1_000_000 + v.microseconds) * 1000)
     s = shown(v)
     if width and len(s) > width:
         s = s[:width - 3] + "..." if width >= 4 else s[:width]
@@ -267,7 +271,8 @@ def run(ex, ns, assigned=frozenset(), api=""):
             n, truncate = given.get("n", 20), given.get("truncate", True)
             rows = df.limit(n).collect()
             width = 20 if truncate is True else int(truncate or 0)
-            return ("table", [str(c) for c in df.columns], [[cell(v, width) for v in r] for r in rows], truncate)  # (names are never cut)
+            spans = [t == "month_day_nano_interval" for _, t in df.dtypes]
+            return ("table", [str(c) for c in df.columns], [[cell(v, width, span) for v, span in zip(r, spans)] for r in rows], truncate)  # (names are never cut)
         value = None
         if isinstance(last, ast.Expr):
             exec(compile(ast.Module(tree.body[:-1], []), where, "exec"), ns)

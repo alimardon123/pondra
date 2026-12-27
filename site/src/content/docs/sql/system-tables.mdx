@@ -70,7 +70,7 @@ These answer with a table too, and take arguments:
 
 | Column | Type | Meaning |
 |---|---|---|
-| `_row_id` | `BIGINT` | which row this is. It is given when the row is first written, and an `UPDATE`, a `MERGE` or a keyed table's upsert keeps it |
+| `_row_id` | `BIGINT` | which row this is. It is given when the row is first written, and an `UPDATE`, a `MERGE` or an `INSERT … ON CONFLICT` keeps it. An `append` that replaces a row by its key gives the row a new one, and a new `_created_at` |
 | `_version` | `BIGINT` | the commit that wrote this version of the row: a sequence number for the whole lake |
 | `_created_at` | `TIMESTAMP` (UTC) | when the row's first version was committed |
 | `_updated_at` | `TIMESTAMP` (UTC) | when this version was committed |

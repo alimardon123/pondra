@@ -25,7 +25,6 @@ use datafusion::physical_expr::expressions::{CastExpr, Column, IsNotNullExpr, Is
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_expr::{split_conjunction, PhysicalExpr, ScalarFunctionExpr};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, Result};
 use datafusion::arrow::array::{Array, Int64Array};
@@ -798,7 +797,7 @@ impl File {
             let fields = self.schema.fields().clone();
             let cut = &cut;
             let bytes = self.bytes();
-            share(threads, self.group.iter_mut().zip(fields.iter().enumerate()), bytes, |(parts, (i, field))| {
+            crate::spawns::share(threads, self.group.iter_mut().zip(fields.iter().enumerate()), bytes, |(parts, (i, field))| {
                 for b in cut {
                     let leaves = compute_leaves(field.as_ref(), b.column(i))?;
                     for (w, leaf) in parts.iter_mut().zip(&leaves) {
@@ -822,7 +821,7 @@ impl File {
         let group = std::mem::take(&mut self.group);
         let bytes = self.bytes();
         let closed: Vec<Mutex<Vec<ArrowColumnChunk>>> = group.iter().map(|_| Mutex::new(vec![])).collect();
-        share(threads, group.into_iter().enumerate(), bytes, |(i, parts)| {
+        crate::spawns::share(threads, group.into_iter().enumerate(), bytes, |(i, parts)| {
             let chunks = parts.into_iter().map(|c| Ok(c.close()?)).collect::<Result<Vec<_>>>()?;
             *closed[i].lock().map_err(|_| anyhow!("a column's chunks were lost"))? = chunks; // (each slot is set once, by its own column)
             Ok(())
@@ -834,43 +833,6 @@ impl File {
         row_group.close()?;
         self.rows = 0;
         Ok(())
-    }
-}
-
-/// `work` on each of `items`, on this thread and on `threads - 1` others, each taking the next when it is done with one. All of them are over when it returns: the first error.
-fn share<T: Send>(threads: usize, items: impl Iterator<Item = T> + Send, bytes: usize, work: impl Fn(T) -> Result<()> + Sync) -> Result<()> {
-    if threads <= 1 {
-        return items.into_iter().try_for_each(work);
-    }
-    let items = Mutex::new(items);
-    let failed = AtomicBool::new(false);
-    let first: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-    let run = || {
-        while !failed.load(Ordering::Relaxed) {
-            let Some(item) = items.lock().ok().and_then(|mut items| items.next()) else { break };
-            if let Err(e) = work(item) {
-                failed.store(true, Ordering::Relaxed);
-                if let Ok(mut first) = first.lock() {
-                    first.get_or_insert(e);
-                }
-            }
-        }
-    };
-    std::thread::scope(|s| {
-        let helpers: Vec<_> = (1..threads).map(|_| s.spawn(|| crate::machine::own_work(bytes, run))).collect();
-        run();
-        for helper in helpers {
-            if helper.join().is_err() {
-                failed.store(true, Ordering::Relaxed);
-                if let Ok(mut first) = first.lock() {
-                    first.get_or_insert(anyhow!("a thread writing a file's columns panicked"));
-                }
-            }
-        }
-    });
-    match first.into_inner().ok().flatten() {
-        Some(e) => Err(e),
-        None => Ok(()),
     }
 }
 
