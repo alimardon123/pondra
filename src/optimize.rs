@@ -16,6 +16,7 @@ use datafusion::physical_optimizer::{optimizer::PhysicalOptimizer, PhysicalOptim
 use datafusion::physical_expr::expressions::{lit, Column as PhysicalColumn, DynamicFilterPhysicalExpr};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -2226,7 +2227,9 @@ fn nulls_found(subquery: &LogicalPlan) -> Result<Expr> {
 fn mark_join(left: &LogicalPlan, subquery: &LogicalPlan, eq: Option<(Expr, Expr)>, unknown: bool, alias: String) -> Result<Option<(LogicalPlan, Expr)>> {
     use datafusion::logical_expr::expr_rewriter::{create_col_from_scalar_expr, replace_col};
     use datafusion::optimizer::decorrelate::PullUpCorrelatedExpr;
-    let in_predicate = eq.clone().map(|(x, y)| x.eq(y));
+    // (what the subquery's own WHERE says again of `x = y` is said once; `unknown` asks another thing, so there it stays:
+    // of `x IN (SELECT y … WHERE y = x)`, no NULL among the y's is a row)
+    let in_predicate = eq.clone().filter(|_| !unknown).map(|(x, y)| x.eq(y));
     let mut pull_up = PullUpCorrelatedExpr::new().with_exists_sub_query(eq.is_none()).with_in_predicate_opt(in_predicate);
     let pulled = subquery.clone().rewrite(&mut pull_up).data()?;
     if !pull_up.can_pull_up {
@@ -2420,6 +2423,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.push(looked(Arc::new(crate::best_pages::BestPages))); // (after it: a scan it reads another way is left as it is)
     rules.push(looked(Arc::new(crate::word_lists::WordLists { step: false }))); // (after it too: a scan it reads another way is left as it is)
     rules.push(looked(Arc::new(crate::from_last::FromLast))); // (after best_pages, whose top-N looks for its scan through the steps between them: this one stands there, under the others)
+    rules.push(looked(Arc::new(crate::any_groups::AnyGroups))); // (after the rules that look for a grouping's scan right below it)
     rules.push(looked(Arc::new(crate::reuse::Onces))); // (last of all: a WITH query held for its uses is no other rule's to change)
     #[cfg(feature = "lake")]
     rules.insert(rules.iter().position(|r| r.name() == "SanityCheckPlan").unwrap_or(rules.len()), Arc::new(crate::slices::BySlices)); // (after the rest: the steps it runs over slices are the ones that run)
@@ -2711,8 +2715,13 @@ pub(crate) const WIDE: usize = 16;
 impl PhysicalOptimizerRule for WideTopN {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         execs_down(plan, &mut |p| {
-            if !p.downcast_ref::<SortExec>().is_some_and(|s| s.fetch().is_some()) {
-                return Ok(Transformed::no(p));
+            let Some(rows) = p.downcast_ref::<SortExec>().and_then(|s| s.fetch()) else { return Ok(Transformed::no(p)) };
+            let input = p.children()[0].clone();
+            if input.schema().fields().is_empty() {
+                // (rows of no columns are all alike, so any of them are the first: DataFusion's top-N makes no batch of such rows, and
+                // `SELECT count(*) FROM (SELECT x FROM t ORDER BY random() LIMIT 2)` failed)
+                let one: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(input));
+                return Ok(Transformed::yes(Arc::new(GlobalLimitExec::new(one, 0, Some(rows)))));
             }
             let child = late(p.children()[0].clone(), self.kept)?;
             if Arc::ptr_eq(&child, p.children()[0]) {
