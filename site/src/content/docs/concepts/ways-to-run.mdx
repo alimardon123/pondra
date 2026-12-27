@@ -1,0 +1,159 @@
+---
+title: Ways to run it
+description: The same engine in your process, in memory, in a web page, on a server and as a cluster.
+---
+
+Pondra is one engine, and it runs in five places. Each one reads and writes the same kind of lake, a folder
+or a bucket, with the same SQL. What differs is where the program runs, who else can reach the data, and
+whether a node has to keep running. Pick the one that fits the code you have, and change it later if you
+need to: [the last section](#change-your-mind-later) shows how.
+
+## In your process
+
+**When to choose it:** a script, a notebook or an app of yours that keeps its data in a folder or a bucket,
+with nothing else to start.
+
+```python
+import pondra
+
+# Open the lake in this folder, with its node running in this process
+db = pondra.connect("notes")
+
+# Write a note, then read the notes back
+db.sql("CREATE TABLE notes (id BIGINT, text VARCHAR)")
+db.sql("INSERT INTO notes VALUES (1, 'first')")
+db.sql("SELECT id, text FROM notes ORDER BY id").show()
+
+# Stop the node: the folder keeps the rows
+db.close()
+```
+
+```text
++----+-------+
+| id | text  |
++----+-------+
+| 1  | first |
++----+-------+
+```
+
+In JavaScript, `connect("notes")` from the `pondra` package does the same.
+
+The rows live in the folder or bucket you name. The node stops at `close()`, or when the process ends. Other
+machines can't reach this node. They reach the lake through the bucket, or through a [server](#on-a-server).
+
+## In memory
+
+**When to choose it:** a quick try, a test, or scratch tables that you don't need afterwards.
+
+```python
+import pondra
+
+# A lake held in this process's memory: nothing is written to disk
+db = pondra.connect()
+
+# Add up five numbers in a scratch table
+db.sql("CREATE TABLE scratch AS SELECT i AS n FROM generate_series(1, 5) t(i)")
+db.sql("SELECT sum(n) AS total FROM scratch").show()
+
+# Let go of the lake
+db.close()
+```
+
+```text
++-------+
+| total |
++-------+
+| 15    |
++-------+
+```
+
+The rows live in this process's memory, and they are gone at `close()`. Past a quarter of the machine's
+memory, the files go to a folder of their own, which is removed at `close()` too. To keep the lake,
+`db.save("notes")` moves it to a folder or a bucket, and the connection goes on over it.
+
+## In a web page
+
+**When to choose it:** a page or an app where the reader's own browser runs the SQL, and the data stays on
+the reader's device.
+
+```js norun
+import init, { Page } from './pondra_web.js';
+
+// Load the engine, which sits beside the module
+await init();
+
+// An empty lake in this tab
+const page = new Page();
+```
+
+The rows live in the tab's memory. `Page.kept()` keeps them in the browser's private file storage, so a reload
+finds them again. A page has no cloud keys, so it can't open a bucket, `ATTACH` a lake or `CREATE SECRET`, and
+it has no Python functions. [Run Pondra in a web page](/pondra/guides/browser/) lists what it can't do.
+
+## On a server
+
+**When to choose it:** one machine that keeps running, and serves programs, BI tools and people over HTTP and
+the other doors.
+
+```bash
+# Make a lake with one table, then start a node on it
+pondra sql --lake shop "CREATE TABLE orders AS SELECT 1 AS id, 10.5 AS amount"
+pondra serve shop --addr 127.0.0.1:8081 &
+node=$!
+until curl -s 127.0.0.1:8081/stats > /dev/null; do sleep 0.2; done
+
+# Ask the node for the rows over HTTP, then stop it
+curl -s 127.0.0.1:8081/sql -d "SELECT * FROM orders ORDER BY id"; echo
+kill $node
+```
+
+```text
+[{"id":1,"amount":10.5}]
+```
+
+The rows live in the folder or bucket the node serves. Programs connect to its address, and with `--pg`,
+`--kafka` and `--flight` it takes Postgres, Kafka and Arrow clients too. Nothing answers while the node is
+stopped, so keep it running with [a system service](/pondra/guides/service/). For more writers, or a lake that
+must outlive its machine, add nodes.
+
+## As a cluster
+
+**When to choose it:** more writers or readers than one node can serve, or a lake that must outlive any one
+machine.
+
+```bash norun
+# On each machine: the same bucket, and the address the other nodes reach it at
+pondra serve s3://my-bucket/lake --addr 10.0.0.1:8080
+```
+
+The rows live in the bucket. Every node takes writes and queries. The nodes elect a leader through the bucket,
+with no coordinator and no member list, and another node takes over when the leader stops. The bucket needs
+conditional writes, and the nodes must reach each other over HTTP. Big clusters are the least tested part: on
+three machines in one data centre, TPC-H ran 2.3 times faster than on one. [Add nodes](/pondra/guides/clusters/)
+has the details.
+
+## The five side by side
+
+| | Starts with | The data lives in | It survives a stop | Reached from |
+|---|---|---|---|---|
+| **In your process** | `pondra.connect("notes")` | a folder or a bucket | yes | Python, JavaScript |
+| **In memory** | `pondra.connect()` | the process's memory | after `db.save()` | Python, JavaScript |
+| **In a web page** | `new Page()` | the tab's memory | with `Page.kept()` | JavaScript |
+| **On a server** | `pondra serve shop` | a folder or a bucket | yes | every client: HTTP, Postgres, Kafka, Flight |
+| **As a cluster** | `pondra serve s3://…` | a bucket | yes | the same, at any node |
+
+Only the last two need something that keeps running: the node, or the nodes.
+
+## Change your mind later
+
+The data is in the folder or the bucket, not in the program, so the same lake opens in more than one way. A
+lake in a folder opens in Python with `pondra.connect("shop")`, is served with `pondra serve shop`, and is read
+from the shell with `pondra sql --lake shop`. Add nodes on the same bucket to make a cluster. A lake that began
+in memory moves to a folder or a bucket with `db.save()`. A web page keeps its tables in its tab, but it reads a
+lake's published Delta tables over HTTPS, from any web server that serves their folder.
+
+## Related
+
+- [From a write to an answer](/pondra/concepts/how-it-works/): the pieces, and the path a row takes.
+- [Run a server](/pondra/guides/server/): the node's doors, tokens and databases.
+- [Run Pondra in a web page](/pondra/guides/browser/): the web page's module and its limits.
