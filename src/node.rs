@@ -21902,7 +21902,7 @@ mod tests {
                 node_write(&app, &node, &format!("INSERT INTO {t} VALUES (1, 1)"), None).await.unwrap();
                 in_session(&app, &s, "BEGIN").await.unwrap();
                 in_session(&app, &s, &format!("INSERT INTO {t} VALUES (2, 2)")).await.unwrap();
-                in_session(&app, &s, &format!("ALTER TABLE {t} {adds}")).await.unwrap();
+                in_session(&app, &s, &format!("ALTER TABLE {t} {}", adds.replace("once", &format!("once{r}")))).await.unwrap(); // (one name a schema: 42P07)
                 let breaking = format!("INSERT INTO {t} VALUES (3, {breaks})");
                 let (commit, bad) = tokio::join!(in_session(&app, &s, "COMMIT"), node_write(&app, &node, &breaking, None));
                 assert!(!(commit.is_ok() && bad.is_ok()), "round {r}, {adds}: a COMMIT that went in and a row that breaks its rule");

@@ -705,15 +705,20 @@ fn by_words(text: &str) -> &'static str {
         _ if has("can't change while these follow it") => "2BP01",                               // dependent_objects_still_exist (UPDATE or DELETE under a view that can't take it)
         _ if first_said("is a view") || first_said("is a table") => "42809",                    // wrong_object_type (a view's name where a table's goes, or the other way)
         _ if has("already has a column") => "42701",                                           // duplicate_column (ALTER TABLE … ADD or RENAME COLUMN)
+        _ if t.starts_with("schema ") && has("already exists") => "42P06",                      // duplicate_schema
         _ if has("already exists") || has("exists already") => "42P07",                        // duplicate_table
         _ if has("multiple primary keys") => "42P16",                                          // invalid_table_definition
         _ if has("divide by zero") || has("division by zero") => "22012",                       // division_by_zero
         _ if has("field position must not be zero") => "22023",                                // invalid_parameter_value (split_part's field 0, Postgres's code)
         _ if has("unsupported date_trunc granularity") => "22023", // invalid_parameter_value (a unit date_trunc doesn't know; before the words a unit's own quoted text may carry)
+        _ if has("date part '") && has("' not supported") => "22023", // invalid_parameter_value (EXTRACT of a part there isn't: DataFusion's words)
+        _ if has("limit must be >=") => "2201W", // invalid_row_count_in_limit_clause (`LIMIT -1`: DataFusion's words, as the next two)
+        _ if has("offset must be >=") => "2201X", // invalid_row_count_in_result_offset_clause
+        _ if has("negative count not allowed") => "22011", // substring_error
         _ if has("invalid escape character in similar to") => "22025", // invalid_escape_sequence (`SIMILAR TO … ESCAPE` with more than one character)
         _ if has("invalid regex") || has("invalid regular expression") || has("did not compile") => "2201B", // invalid_regular_expression (a pattern the regex engine can't read: `~`, SIMILAR TO, regexp_*)
         _ if has("overflow") || has("out of range") || has("is out of bounds for sequence") => "22003", // numeric_value_out_of_range
-        _ if has("can't cast value") || has("too large to store in a decimal") || int_overflow_text(&t) => "22003", // (Arrow's words for a number that doesn't fit: a value cast to a narrower integer, a decimal's precision, digits that overflow an integer)
+        _ if has("can't cast value") || has("too large to store in a decimal") || has("too small to store in a decimal") || int_overflow_text(&t) => "22003", // (Arrow's words for a number that doesn't fit: a value cast to a narrower integer, a decimal's precision, digits that overflow an integer)
         _ if has("csv error") => "22P04", // bad_copy_file_format (a file read as CSV is malformed: Arrow's words, e.g. a line with more fields than the schema has)
         _ if nan_into_decimal(&t) => "0A000", // feature_not_supported (NaN into a decimal: the planner's own cast, as `casts::into` refuses it)
         _ if has("error parsing timestamp from") => "22007", // invalid_datetime_format (to_date, to_timestamp and their other names: text their format doesn't read)
@@ -745,6 +750,11 @@ fn by_words(text: &str) -> &'static str {
         _ if has("cannot find column with position") => "42P10",                                // invalid_column_reference (`GROUP BY 9`)
         _ if has("was not provided a value") || has("no value found for placeholder") => "42P02", // undefined_parameter (`$1` sent with no value)
         _ if has("non-boolean predicate") || (has("argument #") && has("must be a")) => "42804", // datatype_mismatch (`WHERE 1`, `generate_series('a', 'b')`)
+        _ if has("the subquery should only return one column") => "42601", // syntax_error (`(SELECT 1, 2)` as a value: Postgres's code)
+        _ if has("aggregate function calls cannot be nested") => "42803",                       // grouping_error (`sum(sum(x))`)
+        _ if has("unary operator 'not' requires a boolean") => "42804",                         // datatype_mismatch (`NOT id`)
+        _ if has("cannot coerce arithmetic expression") || has("cannot infer common argument type") || has("there isn't a common type to coerce") || has("unary operator '-' only supports") => "42883", // undefined_function (an operator over types it has none for: `now() + 1`, `id LIKE 'x'`)
+        _ if has("unnest() can only be applied to") => "42883",                                 // (`unnest(5)`)
         _ if has("unsupported function argument type") => "42883",                              // undefined_function (a table function this build doesn't have, given arguments by name)
         _ => "XX000",                                                                          // internal_error
     }
@@ -768,7 +778,7 @@ pub fn named(name: &str) -> Option<&'static str> {
     const NAMES: &[(&str, &str)] = &[
         ("serialization_failure", "40001"), ("check_violation", "23514"), ("foreign_key_violation", "23503"), ("not_null_violation", "23502"), ("unique_violation", "23505"),
         ("insufficient_privilege", "42501"), ("invalid_password", "28P01"), ("syntax_error", "42601"), ("undefined_column", "42703"),
-        ("undefined_function", "42883"), ("undefined_table", "42P01"), ("invalid_schema_name", "3F000"), ("invalid_catalog_name", "3D000"), ("duplicate_table", "42P07"),
+        ("undefined_function", "42883"), ("undefined_table", "42P01"), ("invalid_schema_name", "3F000"), ("invalid_catalog_name", "3D000"), ("duplicate_schema", "42P06"), ("duplicate_table", "42P07"),
         ("division_by_zero", "22012"), ("numeric_value_out_of_range", "22003"), ("invalid_text_representation", "22P02"),
         ("query_canceled", "57014"), ("out_of_memory", "53200"), ("too_many_connections", "53300"), ("feature_not_supported", "0A000"),
         ("read_only_sql_transaction", "25006"), ("invalid_foreign_key", "42830"), ("raise_exception", "P0001"), ("assert_failure", "P0004"), ("internal_error", "XX000"),
@@ -826,6 +836,7 @@ const KINDS: &[(&str, Kind)] = &[
     ("34000", Kind::Missing), // invalid_cursor_name: no such cursor
     ("26000", Kind::Missing), // invalid_sql_statement_name: no such prepared statement
     ("42P07", Kind::Exists),
+    ("42P06", Kind::Exists), // duplicate_schema
     ("42P04", Kind::Exists), // duplicate_database (a lake is in that place: `ddl::TAKEN`)
     ("42701", Kind::Exists),
     ("42710", Kind::Exists), // duplicate_object (a connection's name taken: `connect.rs`)
@@ -934,7 +945,7 @@ mod tests {
             ("38000", Invalid, 400), ("3B001", Invalid, 400), ("3D000", Missing, 404), ("3F000", Missing, 404),
             ("40001", Retry, 409), ("40P01", Retry, 409), ("42501", Denied, 403), ("42601", Invalid, 400), ("42701", Exists, 409), ("42710", Exists, 409), ("0LP01", Invalid, 400), ("0Z002", Invalid, 400),
             ("42703", Missing, 404), ("42704", Missing, 404), ("42723", Invalid, 400), ("42804", Invalid, 400), ("42809", Invalid, 400), ("42830", Invalid, 400), ("42883", Missing, 404), ("42P01", Missing, 404),
-            ("42P04", Exists, 409), ("42P07", Exists, 409), ("53000", Exhausted, 503), ("53100", Exhausted, 503), ("53200", Exhausted, 503), ("53300", Busy, 429),
+            ("42P04", Exists, 409), ("42P06", Exists, 409), ("42P07", Exists, 409), ("53000", Exhausted, 503), ("53100", Exhausted, 503), ("53200", Exhausted, 503), ("53300", Busy, 429),
             ("54000", TooBig, 413), ("54001", Invalid, 400), ("55000", State, 409), ("55P03", State, 409), ("57014", Timeout, 503),
             ("57P01", Unavailable, 503), ("57P03", Unavailable, 503), ("58000", Internal, 500), ("58030", Unavailable, 503), ("HV00N", Unavailable, 503),
             ("58P01", Missing, 404), ("P0001", Invalid, 400), ("XX000", Internal, 500), ("XX001", Internal, 500), ("ZZ999", Internal, 500),
@@ -1139,6 +1150,25 @@ mod tests {
         assert_eq!(of("Source table contains 2 columns but only 3 names given as column alias"), "42P10");
         assert_eq!(of("Source table contains 2 columns but only 1 names given as column alias"), "42P10");
         assert_eq!(of("table 'names given' not found"), "42P01"); // (a name of the user's own is no word for a code)
+        for (words, code) in [
+            ("Invalid argument error: -2147483648.00 is too small to store in a Decimal128 of precision 8. Min is -999999.99", "22003"),
+            ("schema s already exists", "42P06"),
+            ("table s.schema already exists", "42P07"),
+            ("LIMIT must be >= 0, '-1' was provided", "2201W"),
+            ("OFFSET must be >=0, '-1' was provided", "2201X"),
+            ("negative count not allowed: -1", "22011"),
+            ("Date part 'nope' not supported", "22023"),
+            ("Too many columns! The subquery should only return one column: Int64(1), Int64(2)", "42601"),
+            ("Aggregate function calls cannot be nested: 'sum(t.id)' is nested inside 'sum(sum(t.id))'", "42803"),
+            ("Unary operator 'NOT' requires a boolean expression, got Int32", "42804"),
+            ("Unary operator '-' only supports signed numeric, interval and timestamp types", "42883"),
+            ("Cannot coerce arithmetic expression Int32 + Utf8View to valid types", "42883"),
+            ("Cannot infer common argument type for comparison operation Interval(MonthDayNano) > Int64", "42883"),
+            ("There isn't a common type to coerce Int32 and Utf8 in LIKE expression", "42883"),
+            ("unnest() can only be applied to array, struct and null", "42883"),
+        ] {
+            assert_eq!(of(words), code, "{words}");
+        }
         assert_eq!(of("Invalid regex: unclosed group"), "2201B");
         assert_eq!(of("invalid regular expression: unclosed character class"), "2201B");
         assert_eq!(of("Unsupported date_trunc granularity: 'foo'. Supported values are: microsecond, millisecond, second, minute, hour, day, week, month, quarter, year"), "22023");

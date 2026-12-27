@@ -36986,6 +36986,9 @@ def cursors():
             cur.execute("DECLARE r CURSOR FOR SELECT 1")
             c.rollback()
             checks["ROLLBACK ends a cursor without HOLD"] = first_error(c, "FETCH 1 FROM r") == "34000"
+            cur.execute("DECLARE rh CURSOR WITH HOLD FOR SELECT 1")
+            c.rollback()
+            checks["ROLLBACK ends its own cursor WITH HOLD too"] = first_error(c, "FETCH 1 FROM rh") == "34000"
 
         # Cancelling: psycopg's cancel() (the extended protocol) and psql's Ctrl-C (the simple one).
         with psycopg.connect(url, autocommit=True) as ca:
