@@ -1978,8 +1978,8 @@ pub async fn appends(lake: &Lake, seq: &Sequencer, table: &str, meta: &Arc<Table
     // (the table's rows a plain INSERT or a by-position MERGE put by its node's order carry it, for the leader: `log::placed_for`)
     let append = |table: &str, batch: RecordBatch, src: Src| Append { table: table.into(), src, batch, ack: tokio::sync::oneshot::channel().0, placed: crate::log::placed_for(table), rules: None, also: vec![], followed: None };
     let mut pending = vec![];
-    if old.is_some() {
-        companions(lake, table, meta).await?;
+    if old.is_some() || meta.looked_up {
+        companions(lake, table, meta, old.is_some()).await?;
     }
     let mut taken = None; // (a keyed table that views kept from each change follow: the rows its change found, for `Append::followed`)
     if meta.key.is_empty() {
@@ -2111,7 +2111,7 @@ fn marked(meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Result<
 }
 
 /// A table's columns with the ids a changed row keeps (`_row_id`, `_created_at`).
-fn with_ids(s: &SchemaRef) -> SchemaRef {
+pub(crate) fn with_ids(s: &SchemaRef) -> SchemaRef {
     let mut f = s.fields().to_vec();
     f.push(Arc::new(Field::new(ROW_ID, DataType::Int64, true)));
     f.push(Arc::new(Field::new(crate::text::CREATED, crate::answer::dtype(&sys::columns()[2].1).expect("a type"), true)));
@@ -2193,15 +2193,16 @@ pub async fn companion(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()>
     lake.cat.commit(vec![(table_key(&sys::deleted(table)), json(&deleted)), (table_key(table), json(&changed))], &[]).await
 }
 
-/// The tables a change that takes rows of `table` away puts them in, made if they aren't there yet (`companion`): its own
-/// `$deleted` (an append table's), and each row view's of it, whose rows of the old ones go there (`views::derive`). A keyed
-/// table's change hands its views the rows it replaces only once views that take them back follow it (`taken_back`).
+/// The tables a write to `table` puts rows it takes away in, made if they aren't there yet (`companion`): its own `$deleted` (an
+/// append table's, where it takes rows of its own: `took`), and each row view's its rows reach, whose rows of the old ones go there
+/// (`views::derive`). A keyed table's change hands its views the rows it replaces only once views that take them back follow it
+/// (`taken_back`); a write that takes none may take rows from the views that join the table (`looked_up`), and so from theirs.
 /// Each marks the entry of the table it is made for, in a commit of its own: a commit that writes one of those entries again
 /// asks this before it reads them (`txn::write_changes_in`).
-pub(crate) async fn companions(lake: &Lake, table: &str, meta: &TableMeta) -> Result<()> {
-    if meta.key.is_empty() {
+pub(crate) async fn companions(lake: &Lake, table: &str, meta: &TableMeta, took: bool) -> Result<()> {
+    if meta.key.is_empty() && took {
         companion(lake, table, meta).await?;
-    } else if !meta.taken_back {
+    } else if !meta.taken_back && !meta.looked_up {
         return Ok(());
     }
     for (view, vmeta) in crate::views::row_views(lake, table).await? {

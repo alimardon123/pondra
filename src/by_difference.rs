@@ -36,15 +36,17 @@ pub(crate) enum Column {
     Greatest,
 }
 
-/// The rows by which `view`'s table (`v`, `meta`) takes a change of its source's rows, the `old` and the `new` whole and nothing
-/// else written with them: the new rows' part, the old rows' taken back, and a marker for each group that has none left. None
-/// where a group of it may have to be worked out from its table. (Under the lake's lock, as `views::rework` is: the view's rows
-/// are read as of the newest commit, and none comes between that takes rows back.) With None the partial rows of the old rows and of
-/// the new, where they were worked out: their keys are the groups to work out (`rework`).
-pub(crate) async fn rows(lake: &Lake, view: &str, v: &View, meta: &TableMeta, old: &[RecordBatch], new: &[RecordBatch]) -> Result<(Option<RecordBatch>, Vec<RecordBatch>)> {
+/// The rows by which `view`'s table (`v`, `meta`) takes a write to `table`, its source or a table its query joins to it whose rows
+/// say by themselves which of its rows come and go (`rules_of_change::appends_alone`): the rows the write took (`old`) and gave
+/// (`new`), whole, and nothing else written with them. The new rows' part, the old rows' taken back, and a marker for each group
+/// that has none left. None where a group of it may have to be worked out from its table. (Under the lake's lock, as
+/// `views::rework` is: the view's rows are read as of the newest commit, and none comes between that takes rows back.) With None
+/// the partial rows of the old rows and of the new, where they were worked out: their keys are the groups to work out (`rework`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn rows(lake: &Lake, view: &str, v: &View, meta: &TableMeta, table: &str, old: &[RecordBatch], new: &[RecordBatch]) -> Result<(Option<RecordBatch>, Vec<RecordBatch>)> {
     let Some(columns) = takes(v, meta)? else { return Ok((None, vec![])) };
-    let was = crate::views::view_rows(lake, v, meta, old, false).await?;
-    let came = crate::views::view_rows(lake, v, meta, new, false).await?;
+    let was = crate::views::partial_rows(lake, v, meta, table, old).await?;
+    let came = crate::views::partial_rows(lake, v, meta, table, new).await?;
     let part = match crate::views::too_large(std::slice::from_ref(&was), meta) {
         true => None,
         false => shown(lake, view, v, meta, &columns, &was, &came).await?,

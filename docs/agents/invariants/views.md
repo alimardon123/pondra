@@ -265,3 +265,8 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    no row left gets a marker, so that nothing of it comes back with the next row of its key. Else the groups are worked out from the table
    (`rework`). Never a sum of DOUBLEs, nor a view that another follows. `a_change_is_taken_by_its_difference_where_it_shows_what_stays`,
    `views_taken_by_their_difference_are_their_queries`.
+683. **A view over joined tables is kept from each change with keys or without, and a joined table's change is a difference only where its rows
+   say all of it** (`views::looked`, `rules_of_change::plain_joins`, `appends_alone`, ADR-210): that table on one side of each join only, never on one
+   that comes out NULL, and nothing else written with it. Its old rows are whole: a keyed table's are read by its written keys as of the commit
+   before (`rerun::Written::rows`), under the lake's lock, the first table's appends held (`views::holding`). Else the groups or rows it touches are
+   worked out again. `views_that_join_keyed_tables_take_each_change`, `views_of_joined_tables_are_their_queries`.

@@ -30,7 +30,8 @@ The commit that writes the rows also writes what they change in the view. Nothin
 behind.
 
 - **Rows.** A filter, a projection or a join adds the rows that a write gives. A row that changes is changed in the
-  view, one that no longer matches leaves it, and one that starts to match joins it.
+  view, one that no longer matches leaves it, and one that starts to match joins it. The tables may have a primary key or
+  none.
 - **Totals.** A `GROUP BY` keeps one running row for each group. Any number of nodes add to it at once, and each read
   works the answer out from the running totals, to the last digit of what the query itself would answer.
 
