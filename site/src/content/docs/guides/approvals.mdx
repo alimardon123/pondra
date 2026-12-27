@@ -1,0 +1,142 @@
+---
+title: Approve changes to production
+description: Make an apply to a database wait until someone approves its plan, then run exactly that plan.
+---
+
+A database can wait for an approval. Then `pondra apply` changes nothing at first: it shows the plan and keeps it. Someone
+you chose reads the plan and approves it, and the next apply runs that plan as it was made.
+
+**When to use it:** one person writes a change, and another must agree before production has it, whether it comes from CI,
+a laptop or the console.
+
+## Turn it on
+
+`approval` is a setting of the database. It protects the database too, so a project's objects change only by an apply:
+
+```sql
+-- Every apply to this database waits for an approval now
+ALTER DATABASE lake SET (approval = true);
+```
+
+```text
+{"database":"lake","approval":true,"self_approval":true}
+```
+
+A project can say it in its `pondra.toml`, with `approval = true` under `[env.prod]`. It is on once an apply to that
+database has finished. Taking the line out doesn't turn it off, since only an admin's `ALTER DATABASE` does.
+
+**Upgrade every node first.** The lake moves to format 39 the first time a database asks for approvals, and a node of an
+older release can't open it after that.
+
+## Say who approves
+
+```sql norun
+-- The leads approve plans, and CI applies them
+GRANT APPROVE ON DATABASE prod TO leads;
+GRANT APPLY ON DATABASE prod TO ci_prod;
+
+-- Nobody approves a plan of their own
+ALTER DATABASE prod SET (self_approval = false);
+```
+
+`APPROVE` and `APPLY` are two rights. An approver can't apply, reads no rows by it, and a superuser without `APPROVE` is
+refused. Whoever runs the nodes, with their own token or key, may do both.
+
+## Apply, approve, apply
+
+The first apply prints the plan with its id and stops with exit code 3, so a script can tell a wait from a failure:
+
+```bash
+# A project with one table, kept in Git
+pondra init shop
+cd shop
+echo "CREATE TABLE orders (id BIGINT, amount DOUBLE);" > objects/orders.sql
+git init -q
+git add -A
+git -c user.name=ann -c user.email=ann@example.com commit -qm "The orders table"
+
+# This database waits, so the apply only shows its plan
+pondra apply prod --url http://127.0.0.1:8080 || echo "exit code $?"
+```
+
+```text
+a project in shop: pondra.toml, objects/, migrations/, seeds/, tests/views_kept_from_the_change.sql, .gitignore
+prod: waiting for approval · git 769239e
+  + table      orders    made
+waiting for approval: plan 51ba24d14e1202aa. Someone with APPROVE runs: pondra approve 51ba24d14e1202aa --env prod, then run this again
+exit code 3
+```
+
+`pondra approve` lists the plans that wait. With an id, it prints that plan and approves it:
+
+```bash
+cd shop
+
+# The id of the plan that waits
+id=$(curl -s localhost:8080/sql \
+  -d "SELECT id FROM pondra.plans WHERE approved_at IS NULL" |
+  python3 -c "import json, sys; print(json.load(sys.stdin)[0]['id'])")
+
+# Approve it, with a note for the record
+pondra approve "$id" --env prod --url http://127.0.0.1:8080 --note "checked the table"
+
+# The same apply again: it runs the approved plan
+pondra apply prod --url http://127.0.0.1:8080
+```
+
+```text
+prod: plan 51ba24d14e1202aa · git 769239e · asked by admin
+  + table      orders    made
+prod: plan 51ba24d14e1202aa approved: pondra apply --env prod runs it
+prod: apply 1 · git 769239e
+  + table      orders    made
+  ✓ tests      1 passed
+  console: http://127.0.0.1:8080/
+```
+
+## The other ways
+
+| Way | See and approve | Apply |
+|---|---|---|
+| SQL | `CALL approve('ID', note => 'checked')` | `CALL apply(plan => 'ID')` |
+| Python | `db.approve("ID", note="checked")` | `db.apply(plan="ID")` |
+| JavaScript | `await db.approve("ID", { note: "checked" })` | `await db.apply(null, { plan: "ID" })` |
+| HTTP | `POST /approve` with `{"plan": "ID", "note": "checked"}` | `POST /apply` with `{"plan": "ID"}` |
+
+## What was approved, and by whom
+
+`pondra.plans` keeps each plan that waited, with who made it, its steps and who approved it. `pondra.applies` names the plan,
+the approver, the tag and the change of each apply:
+
+```bash
+curl -s localhost:8080/sql \
+  -d "SELECT id, project, env, status, approved_by FROM pondra.applies"
+```
+
+```text
+[{"id":1,"project":"shop","env":"prod","status":"ok","approved_by":"admin"}]
+```
+
+`pondra apply prod --tag v1.2.0 --change PR-7` says what the release is. The tag is the one on the commit when you give
+none, and a CI job's link is kept with it.
+
+## In an emergency
+
+`pondra apply prod --emergency "prod is down"` runs without an approval. Only whoever runs the nodes may, and the reason is
+kept in `pondra.applies`.
+
+## Good to know
+
+- **An approval is for one plan as it was made.** A changed file, `$value`, test or secret makes a new plan, with a new id
+  and a new approval. A plan is also refused when the database changed after it was made.
+- **An apply uses its approval up**, also when it fails half way. The next plan then waits for one of its own, and says so.
+- **An apply needs a commit** on a protected database. A folder with changes that aren't in one is refused.
+- **A plan that uses secrets** can't run by its id, because the values come from the machine that applies it. Run
+  `pondra apply` there again.
+- **A branch doesn't copy the setting**, so a branch of production changes freely.
+
+## Related
+
+- [Keep a project in files](/pondra/guides/projects/): the plan, and what an apply does.
+- [Deploy from CI](/pondra/guides/deploy-from-ci/#protect-production): what protection means, and the CI jobs.
+- [GRANT and users](/pondra/sql/grant/): roles, and the rights on a database.
