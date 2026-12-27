@@ -519,9 +519,8 @@ impl Merge {
     /// its rows give (`given`), its SET and WHERE (`update`). `name` is the table as its lake names it (`ddl::resolve`), `stored` its
     /// stored meta; the statement's database being this one is the caller's to say. None: the planned MERGE answers it, as
     /// it always has. Its conditions: a table `txn::point_table` takes, no ttl (a table with a TTL takes no key fast path: SQL
-    /// answers its upsert), with the ids a change keeps, no bytea, interval or list in its key, and no sign-in with limited access (a
-    /// point read gives up for those too); a conflict target that is the key, named where the table has a UNIQUE too, which one that names
-    /// none looks at as well; rows of values that read no table
+    /// answers its upsert), with the ids a change keeps, no enforced UNIQUE, no bytea, interval or list in its key, and no sign-in with limited access (a
+    /// point read gives up for those too); a conflict target that is the key; rows of values that read no table
     /// (`Upsert::rows`, from `rules::rows::constant_rows`: they are worked out before their keys' locks), one, or as many as are looked up
     /// at once (`serve::batched`); each row the table's columns and no system
     /// name, with the key in it, as wide as the statement's columns; and a SET of columns the table has, but not the key,
@@ -534,8 +533,7 @@ impl Merge {
         }
         let plain = |c: &str| c != "_deleted" && !crate::text::NAMES.contains(&c) && stored.columns().any(|(n, _)| n == c);
         let distinct = |cs: &[String]| cs.iter().enumerate().all(|(i, c)| !cs[..i].contains(c));
-        let any = || stored.enforced() && u.on(&self.target, stored).is_ok_and(|on| on.is_empty());
-        if !crate::txn::point_table(name, stored) || stored.ttl.is_some() || !stored.ids || !scope.whole() || any() {
+        if !crate::txn::point_table(name, stored) || stored.ttl.is_some() || !stored.ids || stored.enforced() || !scope.whole() {
             return None;
         }
         let (width, rows) = u.rows.filter(|&(_, rows)| rows == 1 || crate::serve::batched(stored, rows))?;
