@@ -206,10 +206,12 @@ use topk::heap::is_supported_heap_type;
 
 mod aggregate_hash_table;
 mod aggregate_stream;
+mod distinct_counts;
 pub mod group_values;
 mod grouped_hash_stream;
 mod grouped_topk_stream;
 mod hash_stream;
+mod met;
 pub mod order;
 mod ordered_final_stream;
 mod ordered_partial_stream;
@@ -217,6 +219,8 @@ mod partial_reduce_stream;
 mod single_stream;
 mod skip_partial;
 mod topk;
+
+pub use grouped_hash_stream::create_group_accumulator;
 
 /// Returns true if TopK aggregation data structures support the provided key and value types.
 ///

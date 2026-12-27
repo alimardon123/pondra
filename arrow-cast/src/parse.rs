@@ -1983,8 +1983,8 @@ mod tests {
             Some(51_000_000_000_000)
         );
 
-        // parse directly as nanoseconds
-        assert_eq!(Time64NanosecondType::parse("1"), Some(1));
+        // (Pondra: digits alone are no count, as in Postgres)
+        assert_eq!(Time64NanosecondType::parse("1"), None);
 
         // leap second
         assert_eq!(
@@ -2060,8 +2060,8 @@ mod tests {
             Some(51_000_000_000)
         );
 
-        // parse directly as microseconds
-        assert_eq!(Time64MicrosecondType::parse("1"), Some(1));
+        // (Pondra: digits alone are no count, as in Postgres)
+        assert_eq!(Time64MicrosecondType::parse("1"), None);
 
         // leap second
         assert_eq!(
@@ -2110,8 +2110,8 @@ mod tests {
         assert_eq!(Time32MillisecondType::parse("2:10 PM"), Some(51_000_000));
         assert_eq!(Time32MillisecondType::parse("2:10 pm"), Some(51_000_000));
 
-        // parse directly as milliseconds
-        assert_eq!(Time32MillisecondType::parse("1"), Some(1));
+        // (Pondra: digits alone are no count, as in Postgres)
+        assert_eq!(Time32MillisecondType::parse("1"), None);
 
         // leap second
         assert_eq!(Time32MillisecondType::parse("23:59:60"), Some(86_400_000));
@@ -2140,8 +2140,8 @@ mod tests {
         assert_eq!(Time32SecondType::parse("2:10 PM"), Some(51_000));
         assert_eq!(Time32SecondType::parse("2:10 pm"), Some(51_000));
 
-        // parse directly as seconds
-        assert_eq!(Time32SecondType::parse("1"), Some(1));
+        // (Pondra: digits alone are no count, as in Postgres)
+        assert_eq!(Time32SecondType::parse("1"), None);
 
         // leap second
         assert_eq!(Time32SecondType::parse("23:59:60"), Some(86400));

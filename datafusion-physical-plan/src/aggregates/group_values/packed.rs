@@ -17,20 +17,16 @@
 
 //! [`GroupValuesPacked`]: the groups of several columns of whole numbers and texts, by one number a row
 
-use crate::aggregates::AGGREGATION_HASH_SEED;
 use crate::aggregates::group_values::GroupValues;
 use crate::aggregates::group_values::multi_group_by::GroupValuesColumn;
-use crate::aggregates::group_values::single_group_by::primitive::{
-    GroupValuesPrimitive, hash_half, spread,
-};
+use crate::aggregates::group_values::single_group_by::primitive::GroupValuesPrimitive;
+use crate::aggregates::group_values::texts::Texts;
 use arrow::array::types::UInt64Type;
 use arrow::array::{Array, ArrayData, ArrayRef, AsArray, make_array};
 use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion_common::Result;
 use datafusion_expr::EmitTo;
-use hashbrown::hash_table::{Entry, HashTable};
-use std::hash::BuildHasher;
 
 /// A [`GroupValues`] of several columns of whole numbers (dates, times and decimals
 /// of up to 18 digits too) and texts.
@@ -451,13 +447,7 @@ const LOOK: usize = 1 << 10;
 /// A column's texts, each with a number, in the order they are met.
 #[derive(Default)]
 struct Words {
-    /// Each text's number, by its hash's half
-    map: HashTable<(u32, u32)>,
-    /// Each text's view: all of a short one, and where a longer one is in `kept`
-    views: Vec<u128>,
-    /// The longer texts, those met since the last column was made in `open`
-    kept: Vec<Buffer>,
-    open: Vec<u8>,
+    texts: Texts,
     /// The numbers of the views met last, each at a place its bits tell
     near: Vec<Near>,
     /// How many times `put` ran
@@ -472,15 +462,7 @@ struct Near {
     number: u32,
 }
 
-/// The bytes a longer text's view names.
-#[inline(always)]
-fn text<'a>(view: u128, buffer: impl Fn(usize) -> &'a [u8]) -> &'a [u8] {
-    &buffer((view >> 64) as u32 as usize)[(view >> 96) as usize..][..view as u32 as usize]
-}
-
 impl Words {
-    /// The longest text its view holds
-    const SHORT: u32 = 12;
     /// How many views `near` holds, by the bits of their places
     const NEAR: u32 = 10;
 
@@ -490,24 +472,19 @@ impl Words {
     /// some n²/2T times, with T texts to choose from (and five times more or less by
     /// chance, among as few as [`LOOK`]).
     fn many(&self, seen: usize, most: u32) -> bool {
-        let met = self.views.len();
+        let met = self.texts.len();
         met > 1 << most
-            || self.open.len() + self.kept.iter().map(Buffer::len).sum::<usize>()
-                > 1 << (most + 8)
+            || self.texts.bytes() > 1 << (most + 8)
             || (LOOK..1 << 15).contains(&seen)
                 && seen * seen > (seen - met.min(seen) + 5) << most
     }
 
     fn ends(&self) -> Ends {
-        self.views.len().checked_sub(1).map(|last| (0, last as i64))
+        self.texts.len().checked_sub(1).map(|last| (0, last as i64))
     }
 
     fn size(&self) -> usize {
-        self.map.allocation_size()
-            + self.views.capacity() * size_of::<u128>()
-            + self.kept.iter().map(Buffer::capacity).sum::<usize>()
-            + self.open.capacity()
-            + self.near.capacity() * size_of::<Near>()
+        self.texts.size() + self.near.capacity() * size_of::<Near>()
     }
 
     /// Puts each text's number at its place in its row's; false where one is outside.
@@ -526,7 +503,7 @@ impl Words {
                 rows[i] |= place.put(self.near(views[i], buffers) as i64);
             }),
         }
-        let after = (self.views.len() as i64).wrapping_sub(place.least) as u64;
+        let after = (self.texts.len() as i64).wrapping_sub(place.least) as u64;
         after >> place.bits == 0
     }
 
@@ -540,67 +517,16 @@ impl Words {
         if near.view == view && near.put == self.puts {
             return near.number;
         }
-        let (put, number) = (self.puts, self.number(view, buffers));
+        let (put, number) = (self.puts, self.texts.number(view, buffers));
         self.near[at] = Near { view, put, number };
         number
     }
 
-    /// A text's number, a new one where none before was the same.
-    #[inline(never)]
-    fn number(&mut self, view: u128, buffers: &[Buffer]) -> u32 {
-        let Self {
-            map,
-            views,
-            kept,
-            open,
-            ..
-        } = self;
-        let long = view as u32 > Self::SHORT;
-        let bytes = match long {
-            true => text(view, |b| buffers[b].as_slice()),
-            false => &[],
-        };
-        let hash = hash_half(match long {
-            true => AGGREGATION_HASH_SEED.hash_one(bytes),
-            false => AGGREGATION_HASH_SEED.hash_one(view),
-        });
-        let same = |&(other, number): &(u32, u32)| {
-            let of = |b: usize| kept.get(b).map_or(open.as_slice(), Buffer::as_slice);
-            // (a view starts with its text's length and first letters)
-            hash == other
-                && match (views[number as usize], long) {
-                    (word, true) => word as u64 == view as u64 && text(word, of) == bytes,
-                    (word, false) => word == view,
-                }
-        };
-        match map.entry(spread(hash), same, |&(hash, _)| spread(hash)) {
-            Entry::Occupied(entry) => entry.get().1,
-            Entry::Vacant(entry) => {
-                let number = views.len() as u32;
-                entry.insert((hash, number));
-                let at = (kept.len() as u128) << 64 | (open.len() as u128) << 96;
-                views.push(if long { view as u64 as u128 | at } else { view });
-                open.extend_from_slice(bytes);
-                number
-            }
-        }
-    }
-
     /// The column of the texts whose numbers stand at `place` in `rows`.
     fn column(&mut self, rows: &[u64], place: Place, data_type: &DataType) -> ArrayRef {
-        if !self.open.is_empty() {
-            self.kept.push(std::mem::take(&mut self.open).into());
-        }
-        let view = |row: &u64| place.of(*row).map_or(0, |n| self.views[n as usize]);
-        let views: Vec<u128> = rows.iter().map(view).collect();
-        let data = ArrayData::builder(data_type.clone())
-            .len(rows.len())
-            .buffers(vec![views.into()])
-            .add_buffers(self.kept.iter().cloned())
-            .nulls(nulls(rows, place));
-        // SAFETY: a short text's view is as it came in a column of this type, and a longer
-        // one's names, in `kept`, the bytes that such a column had for it
-        make_array(unsafe { data.build_unchecked() })
+        let view = |row: &u64| place.of(*row).map_or(0, |n| self.texts.view(n as usize));
+        let views = rows.iter().map(view).collect();
+        self.texts.column(views, nulls(rows, place), data_type)
     }
 }
 
@@ -667,11 +593,13 @@ impl GroupValues for GroupValuesPacked {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aggregates::AGGREGATION_HASH_SEED;
     use arrow::array::{
         Date32Array, Decimal128Array, Int8Array, Int64Array, StringViewArray,
         TimestampMicrosecondArray, UInt16Array, UInt64Array,
     };
     use arrow::datatypes::{Field, Schema, TimeUnit};
+    use std::hash::BuildHasher;
     use std::sync::Arc;
 
     type Row = [Option<i64>; 7];

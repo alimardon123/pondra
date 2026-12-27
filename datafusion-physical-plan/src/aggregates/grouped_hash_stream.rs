@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Changed for Pondra: https://github.com/alimardon123/pondra, ADR-099.
+
 //! Hash aggregation
 
 use std::sync::Arc;
@@ -24,6 +26,7 @@ use std::vec;
 use super::order::GroupOrdering;
 use super::skip_partial::SkipAggregationProbe;
 use super::{AggregateExec, format_human_display};
+use crate::aggregates::distinct_counts::distinct_counts;
 use crate::aggregates::group_values::{GroupByMetrics, GroupValues, new_group_values};
 use crate::aggregates::order::GroupOrderingFull;
 use crate::aggregates::{
@@ -610,13 +613,16 @@ impl GroupedHashAggregateStream {
 }
 
 /// Create an accumulator for `agg_expr` -- a [`GroupsAccumulator`] if
-/// that is supported by the aggregate, or a
+/// that is supported by the aggregate, one table of all groups' values
+/// for a `count(DISTINCT x)` that has none, or a
 /// [`GroupsAccumulatorAdapter`] if not.
-pub(crate) fn create_group_accumulator(
+pub fn create_group_accumulator(
     agg_expr: &Arc<AggregateFunctionExpr>,
 ) -> Result<Box<dyn GroupsAccumulator>> {
     if agg_expr.groups_accumulator_supported() {
         agg_expr.create_groups_accumulator()
+    } else if let Some(counts) = distinct_counts(agg_expr)? {
+        Ok(counts)
     } else {
         // Note in the log when the slow path is used
         debug!(
