@@ -626,7 +626,7 @@ STATEMENT_PAGES = [(re.compile(words), page) for words, page in [
     (r"\w+ (OR REPLACE )?((TEMP|TEMPORARY) )?(FUNCTION|MACRO)", "create-function"),
     (r"\w+ (OR REPLACE )?PROCEDURE", "create-procedure"),
     (r"\w+ (OR REPLACE )?TASK", "create-task"),
-    (r"\w+ (OR REPLACE )?(UNIQUE )?(INDEX|SEQUENCE|TYPE)", "create-index"),
+    (r"REINDEX|\w+ (OR REPLACE )?(UNIQUE )?(INDEX|SEQUENCE|TYPE)", "create-index"),
     (r"\w+ (USER|ROLE|TOKEN)", "grant"),
     (r"\w+ (SHARE|RECIPIENT)", "create-share"),
     (r"COPY", "copy"),

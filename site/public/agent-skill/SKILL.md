@@ -368,6 +368,7 @@ Beside PostgreSQL's statements (`SELECT`, `INSERT`, `CREATE TABLE`, `CREATE VIEW
 | `DROP TOKEN` | drops a token |
 | `DROP TYPE` | drops types |
 | `DROP USER` | drops a user |
+| `REINDEX` | builds a table's indexes for the files it has already (Postgres's) |
 | `RESTORE DATABASE` | a database brought back from a backup (ADR-070) |
 
 ## Functions
