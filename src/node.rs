@@ -1119,7 +1119,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_first_user_to_sign_in_is_a_superuser_in_a_role_too() {
         let (app, marks) = lake_app().await;
-        let by = crate::auth::Principal::token(crate::auth::Role::Admin);
+        let by = crate::auth::Principal::token(crate::auth::Role::Admin).at("pg", None); // (at a door: the node's own work may)
         for (sql, taken) in [
             ("CREATE USER ann PASSWORD 'long enough'", false),
             ("CREATE USER ann PASSWORD 'long enough' IN ROLE r", false),
