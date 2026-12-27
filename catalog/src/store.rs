@@ -1078,7 +1078,7 @@ pub struct TableMeta {
     /// refused (`past::table`); None for a table made before this was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub made: Option<(u64, u64)>,
-    /// Since when (ms) the files a COPY INTO loaded are remembered as its own (`copy::own`): when it was first made. A rewrite of its rows
+    /// Since when (ms) the files a COPY INTO loaded are remembered as its own (`copy::its_own`): when it was first made. A rewrite of its rows
     /// keeps it, where `made` moves; a CREATE OR REPLACE TABLE's table, in the folder of the one it replaced, has its own. None: a table
     /// made before this was kept, whose are all its folder's.
     #[serde(default, skip_serializing_if = "Option::is_none")]

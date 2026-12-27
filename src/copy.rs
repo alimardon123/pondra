@@ -610,7 +610,7 @@ pub async fn copy_into(app: &App, table: &str, from: &Source, options: &BTreeMap
     }
     let run = force.then(|| uuid::Uuid::new_v4().to_string());
     let now = now_ms();
-    let had: std::collections::HashSet<(&str, &str)> = known.values().filter(|e| own(meta.loads_since, e)).map(|e| (e.file.as_str(), e.version.as_str())).collect();
+    let had: std::collections::HashSet<(&str, &str)> = known.values().filter(|e| its_own(meta.loads_since, e)).map(|e| (e.file.as_str(), e.version.as_str())).collect();
     let gone = |ms: u64| ms.saturating_add(retention_ms()) < now; // (a record of then may be)
     let (all, mut unsure) = (pieces.len(), 0);
     let left: Vec<Piece> = pieces.into_iter().filter(|p| {
@@ -1392,7 +1392,7 @@ fn job_of(load: &Load) -> String { format!("load:{}", serde_json::to_string(load
 pub fn load_of(job: &str) -> Option<Load> { crate::from_json::read(job.strip_prefix("load:")?).ok() }
 
 /// Is `e`, a record of its folder, a load of the table whose loads are remembered since `since` (`TableMeta::loads_since`)?
-fn own(since: Option<u64>, e: &Entry) -> bool { since.is_none() || load_of(&e.job).is_some_and(|l| l.since == since) }
+fn its_own(since: Option<u64>, e: &Entry) -> bool { since.is_none() || load_of(&e.job).is_some_and(|l| l.since == since) }
 
 /// Leader, for the commit that records a file's rows (`adopt::file` puts these into its `Filing`):
 /// the file's record, and the job mark of the version it replaces, which goes with it. A retry of
@@ -1454,7 +1454,7 @@ pub async fn tables(lake: &Lake, text: &str, scope: &crate::rights::Scope) -> Re
     for (key, e) in lake.cat.scan::<Entry>("ld/", "ld0").await? {
         let folder = key[3..].rsplit_once('/').map_or("", |(f, _)| f);
         for (s, t, since) in by_folder.get(folder).into_iter().flatten() {
-            if !own(*since, &e) || !scope.sees(crate::rights::Object::Table(&crate::text::join(s, t))) {
+            if !its_own(*since, &e) || !scope.sees(crate::rights::Object::Table(&crate::text::join(s, t))) {
                 continue;
             }
             schema.push(s.clone());
