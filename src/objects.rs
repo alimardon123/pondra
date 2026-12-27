@@ -757,13 +757,14 @@ pub(crate) fn task_sql(name: &str, t: &crate::runs::Task) -> String {
 
 /// What the registry's statements ask the leader to do (`Ddl::Object`).
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(tag = "do", rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum Op {
     /// `COMMENT ON <kind> name IS '…' | NULL` (`kind` as written: `table`, `column`, …).
     Comment { kind: String, name: String, text: Option<String>, if_exists: bool },
     /// `CREATE OR ALTER TABLE`: `sql` is the statement as `CREATE TABLE`.
     OrAlterTable { name: String, sql: String },
 }
+pondra_base::kind_inside!(Op, "do");
 
 /// The kind words a statement names (`materialized view`, `column`, …), longest first.
 static KIND_WORDS: LazyLock<String> = LazyLock::new(|| {
@@ -1667,7 +1668,7 @@ mod tests {
         for k in ["ns/s", "q/v", "v/m", "sq/s", "ix/i", "ty/t", "r/f", "j/nightly", "ip/okta", "f/fn", "cm/relation/t", "cm/database/d"] {
             assert!(readable(k), "{k} is read by a page");
         }
-        for k in ["a/lake", "z/auth", "u/ali", "e/key", "sh/share", "sr/recipient", "bs", "pn/x", "cm/user/ali", "cm/secret/k", "cm/share/s", "cm/recipient/r", "cm/column/t/c", "x/t/1", "dt/t/1", "dk/relation/v/1", "dk/secret/k/1", "dl", "m", "k/job", "quiet", ""] {
+        for k in ["a/lake", "z/auth", "u/ali", "e/key", "sh/share", "sr/recipient", "bs", "pn/x", "pa/p1", "cm/user/ali", "cm/secret/k", "cm/share/s", "cm/recipient/r", "cm/column/t/c", "x/t/1", "dt/t/1", "dk/relation/v/1", "dk/secret/k/1", "dl", "m", "k/job", "quiet", ""] {
             assert!(!readable(k), "{k} is never a page's");
         }
     }

@@ -157,6 +157,20 @@ pub const NAMES: &[&str] = &[
     "num_nonnulls",
 ];
 
+/// The units of an interval: as `INTERVAL (n) UNIT` names each, DuckDB's function of a number of them, and one of them as an
+/// INTERVAL's text (`to_quarters` is one of `duck_dates`).
+const UNITS: [(&str, &str, &str); 13] = [
+    ("year", "to_years", "1 year"), ("quarter", "", "3 months"), ("month", "to_months", "1 month"), ("week", "to_weeks", "1 week"), ("day", "to_days", "1 day"),
+    ("hour", "to_hours", "1 hour"), ("minute", "to_minutes", "1 minute"), ("second", "to_seconds", "1 second"), ("millisecond", "to_milliseconds", "1 millisecond"),
+    ("microsecond", "to_microseconds", "1 microsecond"), ("decade", "to_decades", "10 years"), ("century", "to_centuries", "100 years"), ("millennium", "to_millennia", "1000 years"),
+];
+
+/// One `unit` as an INTERVAL's text, and whether an `INTERVAL (n) UNIT` takes whole ones alone, as DuckDB's does: all but a
+/// second and a millisecond.
+pub(crate) fn one_of(unit: &str) -> Option<(&'static str, bool)> {
+    UNITS.iter().find(|(name, ..)| *name == unit).map(|(name, _, one)| (*one, !matches!(*name, "second" | "millisecond")))
+}
+
 /// The items of an array written in the call, each as its text: of an `ARRAY[2, 3]`, or of a `'{2,3}'` whose items are whole
 /// numbers, cast or not. None for anything else.
 fn items_written(e: &Expr) -> Option<Vec<String>> {
@@ -185,6 +199,8 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
     let t: Vec<String> = a.iter().map(|e| crate::text::print(*e)).collect();
     let epoch = |x: &str| format!("date_part('epoch', {x})");
     let digits = |x: &str| matches!(x.as_bytes(), [b'0'..=b'6']); // (how many a TIMESTAMP keeps past the second)
+    // (a bare text beside a moment is one: `age(at, '2024-01-01')`)
+    let moment = |i: usize| if string(a[i]).is_some() { format!("CAST({} AS TIMESTAMPTZ)", t[i]) } else { t[i].clone() };
     // (BigQuery's WEEK is WEEK(SUNDAY): the Sunday on or before, at midnight)
     let sunday = |x: &str| format!("date_trunc('day', {x}) - CAST(date_part('dow', {x}) AS BIGINT) * INTERVAL '1 day'");
     Ok(Some(match (name, a.len()) {
@@ -345,11 +361,14 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("curdate", 0) => "current_date".into(),
         ("unix_timestamp", 0) => "CAST(floor(date_part('epoch', now())) AS BIGINT)".into(),
         ("unix_timestamp" | "unix_seconds", 1) => format!("CAST(floor({}) AS BIGINT)", epoch(t[0].as_str())),
-        ("timestamp_seconds", 1) => format!("from_unixtime({})", t[0]), // (MySQL's FROM_UNIXTIME is Pondra's own)
+        ("timestamp_seconds", 1) => format!("to_timestamp({})", t[0]), // (BigQuery's TIMESTAMP is an instant)
         ("str_to_date", 2) => {
             let Some(f) = string(a[1]) else { return Ok(None) };
             let (chrono, time) = mysql_format(f)?;
-            format!("{}({}, {})", if time { "to_timestamp" } else { "to_date" }, t[0], quote(&chrono))
+            match time {
+                true => clock_of(&t[0], quote(&chrono)),
+                false => format!("to_date({}, {})", t[0], quote(&chrono)),
+            }
         }
         // (`date_format` is DataFusion's own name for `to_char`, with chrono's codes: a format with `%` is MySQL's only when
         // it holds MySQL's `%i` (minutes), which chrono hasn't; one with a code the two read apart is refused, and one with
@@ -414,7 +433,7 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             };
             let origin = match a.get(2) {
                 None => origin.to_string(),
-                Some(Expr::Interval(_)) => format!("({origin} + {})", t[2]),
+                Some(o) if crate::friendly::an_interval(o) => format!("({origin} + {})", t[2]),
                 Some(o) if texts(o) => return Ok(None),
                 Some(o) if months => format!("date_trunc('month', {})", crate::text::print(*o)),
                 Some(o) => crate::text::print(*o),
@@ -514,7 +533,8 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
             };
             grade_up(t[0].as_str(), desc, nulls_first)
         }
-        ("age", 1) => format!("age(CAST(current_date AS TIMESTAMP(6)), {})", t[0]), // (Postgres's: from today's midnight)
+        ("age", 1) => format!("age(CAST(current_date AS TIMESTAMP(6)), {})", moment(0)), // (Postgres's: from today's midnight)
+        ("age", 2) if a.iter().any(|e| string(e).is_some()) => format!("age({}, {})", moment(0), moment(1)),
         ("date", 1) => format!("CAST({} AS DATE)", t[0]),
         ("date", 3) => format!("make_date({}, {}, {})", t[0], t[1], t[2]),
         // (BigQuery's order, the part a word after the value; `date_trunc('month', d)` is Pondra's own)
@@ -544,7 +564,8 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         }
         ("format_date" | "format_timestamp" | "format_datetime", 2) => format!("to_char({}, {})", t[1], t[0]),
         ("parse_date", 2) => format!("to_date({}, {})", t[1], t[0]),
-        ("parse_timestamp" | "parse_datetime", 2) => format!("to_timestamp({}, {})", t[1], t[0]),
+        ("parse_timestamp", 2) => format!("to_timestamp({}, {})", t[1], t[0]),
+        ("parse_datetime", 2) => clock_of(&t[1], &t[0]),
         ("grouping_id", n) if n >= 1 => grouping_id(&list(a)),
         // (DuckDB's functions as Pondra's own texts, each checked against DuckDB 2.0: NULL in gives NULL out)
         ("strlen", 1) => format!("CAST(octet_length({}) AS BIGINT)", t[0]), // (bytes, as DuckDB counts them, a BIGINT as its answer)
@@ -559,22 +580,9 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         ("yearweek", 1) => format!("CAST(date_part('isoyear', {0}) * 100 + date_part('week', {0}) AS BIGINT)", t[0]),
         // (a number of units as an interval; a fraction is taken where Pondra's intervals take one, which DuckDB's years, months, weeks and days refuse;
         // the number read as a DOUBLE, as interval_mul reads it, so a NULL is a NULL interval; past what an interval holds is refused, 22008)
-        ("to_years" | "to_months" | "to_weeks" | "to_days" | "to_hours" | "to_minutes" | "to_seconds" | "to_milliseconds" | "to_microseconds" | "to_decades" | "to_centuries" | "to_millennia", 1) => {
-            let unit = match name {
-                "to_years" => "1 year",
-                "to_months" => "1 month",
-                "to_weeks" => "1 week",
-                "to_days" => "1 day",
-                "to_hours" => "1 hour",
-                "to_minutes" => "1 minute",
-                "to_seconds" => "1 second",
-                "to_milliseconds" => "1 millisecond",
-                "to_microseconds" => "1 microsecond",
-                "to_decades" => "10 years",
-                "to_centuries" => "100 years",
-                _ => "1000 years",
-            };
-            format!("(CAST({} AS DOUBLE) * INTERVAL '{unit}')", t[0])
+        (name, 1) if UNITS.iter().any(|(_, f, _)| *f == name) => {
+            let one = UNITS.iter().find(|(_, f, _)| *f == name).map_or("", |(.., one)| one);
+            format!("(CAST({} AS DOUBLE) * INTERVAL '{one}')", t[0])
         }
         ("geomean" | "geometric_mean", 1) => format!("exp(avg(ln({})))", t[0]),
         // (DuckDB's lists sort their NULLs last by default; a third argument of list_sort is left as written)
@@ -599,6 +607,10 @@ pub fn call(name: &str, a: &[&Expr]) -> Result<Option<String>> {
         _ => return Ok(None),
     }))
 }
+
+/// `x` read by `format` as a clock with no zone, which DuckDB's `strptime`, MySQL's `str_to_date` and BigQuery's
+/// `parse_datetime` answer: Pondra's `to_timestamp` answers the instant it is in the session's zone, as Postgres's does.
+pub(crate) fn clock_of(x: impl std::fmt::Display, format: impl std::fmt::Display) -> String { format!("CAST(to_timestamp({x}, {format}) AS TIMESTAMP)") }
 
 /// `grouping_id(columns)`: a grouped row's bits, one a column it is not grouped by, the first column the highest (`grouping`'s),
 /// as a BIGINT, as DuckDB and Spark give it.
@@ -1118,7 +1130,7 @@ mod duck {
         fn return_type(&self, args: &[DataType]) -> Result<DataType> {
             match args {
                 [a, b] if [a, b].iter().all(|t| moment(t) || t.is_null()) => Ok(DataType::Interval(IntervalUnit::MonthDayNano)),
-                _ => plan_err!("age takes two moments, TIMESTAMPs or DATEs: age(a, b) is a - b in years, months, days and a time"),
+                _ => Err(crate::codes::refused("42883", "age takes two moments, TIMESTAMPs or DATEs: age(a, b) is a - b in years, months, days and a time")),
             }
         }
         fn with_updated_config(&self, config: &datafusion::common::config::ConfigOptions) -> Option<ScalarUDF> { Some(age(crate::zones::elsewhere(config))) }
@@ -2108,7 +2120,7 @@ mod tests {
         assert_eq!(said("DATEPART(weekday, d)").unwrap(), "CAST(date_part('dow', d) + 1 AS INT)");
         assert_eq!(said("DATEPART(month, d)").unwrap(), "CAST(date_part('month', d) AS INT)");
         assert_eq!(said("STR_TO_DATE('03/01/2026', '%m/%d/%Y')").unwrap(), "to_date('03/01/2026', '%m/%d/%Y')");
-        assert_eq!(said("STR_TO_DATE(s, '%d.%m.%Y %H:%i:%s')").unwrap(), "to_timestamp(s, '%d.%m.%Y %H:%M:%S')");
+        assert_eq!(said("STR_TO_DATE(s, '%d.%m.%Y %H:%i:%s')").unwrap(), "CAST(to_timestamp(s, '%d.%m.%Y %H:%M:%S') AS TIMESTAMP)");
         assert_eq!(said("UNIX_TIMESTAMP()").unwrap(), "CAST(floor(date_part('epoch', now())) AS BIGINT)");
         assert_eq!(said("DATE_TRUNC(d, MONTH)").unwrap(), "CAST(date_trunc('month', d) AS DATE)");
         assert_eq!(said("date_trunc('month', d)"), None); // (Pondra's own)
@@ -2147,6 +2159,7 @@ mod tests {
         let arm = regex::Regex::new(r#"(?m)^        \(((?:"[a-z_0-9]+"\s*\|\s*)*"[a-z_0-9]+")\s*,"#).unwrap();
         let word = regex::Regex::new(r#""([a-z_0-9]+)""#).unwrap();
         let mut taken: Vec<&str> = arm.captures_iter(body).flat_map(|c| word.captures_iter(c.get(1).unwrap().as_str()).map(|w| w.get(1).unwrap().as_str()).collect::<Vec<_>>()).collect();
+        taken.extend(UNITS.iter().map(|(_, name, _)| *name).filter(|n| !n.is_empty())); // (`to_days(n)`, of one arm's guard)
         taken.sort_unstable();
         taken.dedup();
         let mut listed = NAMES.to_vec();
@@ -2186,6 +2199,7 @@ mod tests {
             }
         }
         assert_eq!(said("age(d)").unwrap(), "age(CAST(current_date AS TIMESTAMP(6)), d)");
+        assert_eq!(said("age(d, '2024-01-01')").unwrap(), "age(d, CAST('2024-01-01' AS TIMESTAMPTZ))");
         assert_eq!(said("make_timestamptz(n)").unwrap(), "CAST(to_timestamp_micros(n) AS TIMESTAMP(6) WITH TIME ZONE)");
         assert_eq!(said("aggregate(l, 0, (acc, x) -> acc + x)"), None); // (Spark's: left as written)
         assert_eq!(said("aggregate(l, 'max')").unwrap(), "array_max(l)");

@@ -19,7 +19,8 @@
 //! Bytes are `BINARY` columns: `byte_length`, `sha256`, `md5`, `encode(…, 'base64')`, `decode`
 //! and `substr` (`engine.rs`: DataFusion's own takes only text) work on them.
 use pondra_base::sorts::Sorts;
-use crate::lake_files::{self, under_files, Filed};
+use crate::lake_files::{self, hidden, under_files, Filed};
+pub use crate::lake_files::{APPLIES, DELETED, VERSIONS};
 use crate::store::{missing, Changed, Lake};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -34,9 +35,12 @@ use std::sync::Arc;
 const FETCHES: usize = 8; // objects read at once by file_read
 const BIGGEST: usize = 256 << 20; // the largest object file_read will return
 
-pub fn register(ctx: &SessionContext, lake: std::sync::Weak<Lake>) {
-    ctx.register_udtf("files", Arc::new(Listing(lake.clone())));
-    ctx.register_udf(AsyncScalarUDF::new(Arc::new(FileRead { lake, signature: Signature::string(1, Volatility::Volatile) })).into_scalar_udf());
+pub fn register(ctx: &SessionContext, lake: std::sync::Weak<Lake>) { ctx.register_udtf("files", Arc::new(Listing(lake))); }
+
+/// `file_read`, in each statement's session: what it may read is its caller's (`shown`).
+pub fn register_read(ctx: &SessionContext, lake: Arc<Lake>) {
+    let read = FileRead { lake: Arc::downgrade(&lake), asking: crate::rights::Asking::of(ctx), signature: Signature::string(1, Volatility::Volatile) };
+    ctx.register_udf(AsyncScalarUDF::new(Arc::new(read)).into_scalar_udf());
 }
 
 /// A path's refusal as DataFusion carries it: a coded one stays coded (`codes::of` finds it as the error's source), so the
@@ -88,12 +92,13 @@ impl TableProvider for Files {
 
     async fn scan(&self, state: &dyn Session, projection: Option<&Vec<usize>>, _: &[Expr], _: Option<usize>) -> Result<Arc<dyn ExecutionPlan>> {
         let (mut paths, mut sizes, mut written) = (vec![], vec![], vec![]);
+        shown(&self.prefix, &crate::rights::Scope::of_session(state.config())).map_err(refusal)?;
         let (now, before) = (crate::store::file_place(&self.prefix), object_store::path::Path::from(self.prefix.as_str()));
         let old = if now == before { futures::stream::empty().boxed() } else { self.lake.store.list(Some(&before)) }; // (put before 12-22)
         let mut list = self.lake.store.list(Some(&now)).chain(old);
         while let Some(o) = list.next().await {
             let o = o.map_err(|e| datafusion::error::DataFusionError::External(e.into()))?;
-            if [VERSIONS, APPLIES, DELETED].iter().any(|d| o.location.as_ref().starts_with(d) && !self.prefix.starts_with(d)) {
+            if hidden(o.location.as_ref(), now.as_ref()) {
                 continue; // (files' versions: `?versions` lists them; what each apply ran: `apply.rs`; deleted files' notes: `pondra.dropped`)
             }
             paths.push(o.location.to_string());
@@ -114,11 +119,12 @@ impl TableProvider for Files {
 #[derive(Debug)]
 struct FileRead {
     lake: std::sync::Weak<Lake>, // (as `Listing`)
+    asking: Arc<crate::rights::Asking>, // (its session's: `shown` asks its scope)
     signature: Signature,
 }
 
 impl PartialEq for FileRead {
-    fn eq(&self, other: &Self) -> bool { self.lake.ptr_eq(&other.lake) }
+    fn eq(&self, other: &Self) -> bool { self.lake.ptr_eq(&other.lake) && Arc::ptr_eq(&self.asking, &other.asking) }
 }
 impl Eq for FileRead {}
 impl std::hash::Hash for FileRead {
@@ -141,12 +147,13 @@ impl AsyncScalarUDFImpl for FileRead {
             None => return exec_err!("file_read(path)"),
         };
         let paths = paths.as_string::<i32>();
-        let lake = &crate::store::Lake::of(&self.lake)?;
+        let (lake, scope) = (&crate::store::Lake::of(&self.lake)?, &self.asking.scope());
         let read = |i: usize| async move {
             if !paths.is_valid(i) {
                 return anyhow::Ok(None);
             }
             let path = under_files(paths.value(i))?; // (a path the workspace keeps is refused, not read as a missing file)
+            shown(&path, scope)?;
             match lake.object(&path).await {
                 Ok(bytes) => Ok(Some(bytes).filter(|b| b.len() <= BIGGEST)),
                 Err(e) if missing(&e) => Ok(None),
@@ -168,10 +175,20 @@ impl AsyncScalarUDFImpl for FileRead {
 /// checks below decide on it, so `files//.versions/x` is `files/.versions/x`.
 fn stored_name(path: &str) -> String { String::from(crate::store::file_place(path)) }
 
+/// Refuses `path`, a file's or a folder's in the lake (`files/…`), where it is an apply's files or a kept plan's and the caller may
+/// not see code (`Scope::shows_code`, 42501). Every way to read a file by its name asks it: `GET /files/…`, `files('…')`,
+/// `file_read`, `run`, `pondra.parameters`, a project's folder, and the readers of files and COPY (`ext::check`).
+pub(crate) fn shown(path: &str, scope: &crate::rights::Scope) -> anyhow::Result<()> {
+    if !format!("{}/", stored_name(path)).to_ascii_lowercase().starts_with(APPLIES) || scope.shows_code() {
+        return Ok(());
+    }
+    Err(crate::codes::coded("42501", format!("{path}: each apply's files and a kept plan's are shown to who may see the database's code (APPLY, APPROVE, an admin)")))
+}
+
 /// Refuses a path a door may not write, restore or remove: a file's versions, each apply's files and deleted files'
 /// notes are kept by Pondra (`keep`, `apply::keep_files`, `note_deleted`). Case-blind, as a disk that ignores case
 /// keeps `.Versions` as `.versions`.
-fn refuse_kept(path: &str) -> anyhow::Result<()> {
+pub(crate) fn refuse_kept(path: &str) -> anyhow::Result<()> {
     let name = stored_name(path).to_ascii_lowercase();
     match [VERSIONS, APPLIES, DELETED].iter().any(|d| name.starts_with(d)) {
         true => Err(crate::codes::coded("42501", format!("{path}: a file's versions, each apply's files and deleted files' notes are kept by Pondra: name the file itself"))),
@@ -223,9 +240,11 @@ pub async fn put(lake: &Lake, path: &str, if_match: Option<&str>, body: bytes::B
 }
 
 /// `GET /files/<path>`: that object's bytes, its version (`etag`, for `If-Match`) and a content type by its
-/// name. `?versions`: the versions it keeps, newest first; `?version=<id>`: one's bytes. Both doors call it.
-pub async fn get(lake: &Lake, path: &str, q: &std::collections::HashMap<String, String>) -> anyhow::Result<Filed> {
+/// name. `?versions`: the versions it keeps, newest first; `?version=<id>`: one's bytes. Both doors call it, each with its
+/// caller's `scope` (`shown`).
+pub async fn get(lake: &Lake, path: &str, q: &std::collections::HashMap<String, String>, scope: &crate::rights::Scope) -> anyhow::Result<Filed> {
     let path = under_files(path)?;
+    shown(&path, scope)?;
     if q.contains_key("versions") {
         let all = versions(lake, &path).await?;
         return Ok(Filed::json(serde_json::Value::Array(all.iter().map(|v| serde_json::json!({"id": v.id, "at": v.ms, "who": v.who, "bytes": v.bytes})).collect())));
@@ -288,9 +307,6 @@ pub async fn remove(lake: &Lake, path: &str, by: &str) -> anyhow::Result<Filed> 
 
 // ---------------------------------------------------------------- versions (ADR-035 §8)
 
-pub const VERSIONS: &str = "files/.versions/";
-// (the folder keeps the old word, deploy: its files are stored paths, which never change)
-pub const APPLIES: &str = "files/.deploys/"; // (each apply's project as it ran: `apply::keep_files`)
 const KEPT_MB: usize = 64; // (a bigger file isn't kept twice)
 
 /// Where `path`'s versions are kept.
@@ -402,11 +418,6 @@ async fn prune(lake: &Lake, path: &str) -> anyhow::Result<()> {
 
 // ---------------------------------------------------------------- deleted files (UNDROP FILE)
 
-/// A deleted file's note: `<DELETED><path>/<its newest version's id>`, holding when it was deleted, by whom and that
-/// version's size (`note_deleted`). Only a deleted file has one, so `pondra.dropped` lists this folder and not the
-/// lake's files; a save lets its file's notes go (`forget_deleted`). A note is named by the version it would bring
-/// back, so letting go of an earlier one never lets go of a later deletion's.
-pub const DELETED: &str = "files/.deleted/";
 
 /// Where `path`'s deletion notes are kept.
 fn noted_at(path: &str) -> String { format!("{DELETED}{}/", path.trim_start_matches("files/")) }
@@ -577,6 +588,33 @@ mod tests {
         keep(lake, &at, &bytes, "tester").await.unwrap();
     }
 
+    /// A kept plan's files are the code of a database: `GET /files/…` and `files('…')` refuse them to a caller who may not see
+    /// code (42501), and show them to one who may.
+    #[tokio::test]
+    async fn a_kept_plans_files_are_shown_to_who_may_see_code_only() {
+        let dir = std::env::temp_dir().join(format!("pondra-plan-files-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lake = Lake::open(dir.to_str().unwrap(), true, false, crate::node_state::NodeState::unhosted()).await.unwrap();
+        lake.put("files/.deploys/plan-abc.json", bytes::Bytes::from_static(b"{}")).await.unwrap();
+        let q = std::collections::HashMap::new();
+        let refused = get(&lake, "files/.deploys/plan-abc.json", &q, &crate::rights::Scope::nothing()).await.err().expect("refused");
+        assert_eq!(crate::codes::of(&refused), "42501");
+        assert!(get(&lake, "files/.deploys/plan-abc.json", &q, &crate::rights::Scope::everything()).await.is_ok());
+        let list = |scope: crate::rights::Scope| {
+            let lake = lake.clone();
+            async move {
+                let sql = "SELECT path FROM files('files/.deploys/')";
+                let ctx = crate::query::session_for(&lake, sql, "", None, &scope).await?;
+                let rows = crate::engine::sql(&ctx, sql).await?.collect().await?;
+                anyhow::Ok(rows.iter().map(|b| b.num_rows()).sum::<usize>())
+            }
+        };
+        assert!(format!("{:#}", list(crate::rights::Scope::nothing()).await.unwrap_err()).contains("may see the database's code"));
+        assert_eq!(list(crate::rights::Scope::everything()).await.unwrap(), 1);
+        lake.cat.close().await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// `file_read` of a file that isn't there is NULL; of one its store can't read, the statement's error: a `CREATE TABLE … AS`
     /// over a bucket that failed once kept the NULLs (12-22).
     #[cfg(unix)]
@@ -671,14 +709,14 @@ mod tests {
         let mut names: Vec<String> = lake.store.list(Some(&object_store::path::Path::from("files"))).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
         names.sort();
         assert_eq!(names, ["files/odd/a%20b.csv", "files/odd/é.csv"], "a name is kept as it was put, a letter and a `%` alike");
-        assert_eq!(get(&lake, "odd/é.csv", &Default::default()).await.unwrap().status, 200);
+        assert_eq!(get(&lake, "odd/é.csv", &Default::default(), &crate::rights::Scope::everything()).await.unwrap().status, 200);
 
         // (a file put before 12-22: escaped in the store, found by its name, and not put again under it)
         lake.store.put(&object_store::path::Path::from("files/old é.csv"), bytes::Bytes::from_static(b"3").into()).await.unwrap();
-        assert_eq!(get(&lake, "old é.csv", &Default::default()).await.unwrap().status, 200);
+        assert_eq!(get(&lake, "old é.csv", &Default::default(), &crate::rights::Scope::everything()).await.unwrap().status, 200);
         assert!(lake.put("files/old é.csv", bytes::Bytes::from_static(b"4")).await.is_err(), "a PUT of that name is refused: it is there");
         assert_eq!(remove(&lake, "old é.csv", "").await.unwrap().status, 200);
-        assert_eq!(get(&lake, "old é.csv", &Default::default()).await.unwrap().status, 404);
+        assert_eq!(get(&lake, "old é.csv", &Default::default(), &crate::rights::Scope::everything()).await.unwrap().status, 404);
 
         assert_eq!(stored_name("files//.versions/x"), "files/.versions/x");
         assert_eq!(stored_name("files/a#b"), "files/a%23b");

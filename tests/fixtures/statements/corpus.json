@@ -490,7 +490,7 @@
   "copy:j1": "invalid COPY … TO 'url' (FORMAT parquet, …): sql parser error: Expected: identifier, found: : at Line: 1, Column: 5",
   "copy@x": "none",
   "create or replace secret s (type s3, secret 'y')": "ddl [{\"op\":\"create_secret\",\"name\":\"s\",\"params\":{\"secret\":\"y\",\"type\":\"s3\"},\"replace\":true,\"if_not_exists\":false}]",
-  "drop function if exists f(int)": "ddl [{\"op\":\"drop_routine\",\"name\":\"f\",\"if_exists\":true}]",
+  "drop function if exists f(int)": "ddl [{\"op\":\"drop_routine\",\"name\":\"f\",\"if_exists\":true,\"takes\":[\"INT\"]}]",
   "drop\\s+function\\b": "none",
   "drop\\s+macro(?:\\s+table)?": "none",
   "drop\\s+macro\\b": "none",

@@ -32,6 +32,14 @@ Say what a table is for, with one statement:
   ours
   sql={`-- Say what the table holds
     COMMENT ON TABLE stock IS 'what the shop has on the shelf';`}
+  python={`# Say what the table holds
+    db.comment_on("table", "stock", "what the shop has on the shelf")`}
+  javascript={`// Say what the table holds
+    await db.commentOn(
+      "table",
+      "stock",
+      "what the shop has on the shelf",
+    );`}
   then={`SELECT name, comment
     FROM pondra.objects
     WHERE kind = 'table'
@@ -133,6 +141,10 @@ same comment, and a comment follows its object when the object is renamed.
   ours
   sql={`-- What the qty column counts
     COMMENT ON COLUMN stock.qty IS 'units on the shelf';`}
+  python={`# What the qty column counts
+    db.comment_on("column", "stock.qty", "units on the shelf")`}
+  javascript={`// What the qty column counts
+    await db.commentOn("column", "stock.qty", "units on the shelf");`}
   then={`SELECT name, comment
     FROM pondra.parts
     WHERE object = 'stock' AND kind = 'column'
@@ -159,6 +171,10 @@ same comment, and a comment follows its object when the object is renamed.
   ours
   sql={`-- The table has no comment now
     COMMENT ON TABLE stock IS NULL;`}
+  python={`# The table has no comment now
+    db.comment_on("table", "stock", None)`}
+  javascript={`// The table has no comment now
+    await db.commentOn("table", "stock", null);`}
   then={`SELECT name, comment
     FROM pondra.objects
     WHERE kind = 'table'
@@ -222,6 +238,15 @@ The other kinds take the same keys. A task, a function, a sequence or a connecti
       label = 'Shelf stock',
       synonyms = ['inventory']
     );`}
+  python={`# The name people see, and other words for it
+    db.alter_table(
+        "stock",
+        set={"label": "Shelf stock", "synonyms": ["inventory"]},
+    )`}
+  javascript={`// The name people see, and other words for it
+    await db.alterTable("stock", {
+      set: { label: "Shelf stock", synonyms: ["inventory"] },
+    });`}
   then={`SELECT name, label, synonyms
     FROM pondra.objects
     WHERE kind = 'table'
@@ -276,6 +301,10 @@ for it, and what an agent matches a question against.
   ours
   sql={`-- The table goes back to its own name
     ALTER TABLE stock RESET (label);`}
+  python={`# The table goes back to its own name
+    db.alter_table("stock", reset="label")`}
+  javascript={`// The table goes back to its own name
+    await db.alterTable("stock", { reset: "label" });`}
   then={`SELECT name, label
     FROM pondra.objects
     WHERE kind = 'table'
@@ -303,6 +332,15 @@ what a value means. Agents read it where they read the table.
     ALTER TABLE stock SET (
       instructions = 'Qty 0 means sold out.'
     );`}
+  python={`# What an agent must know before it counts stock
+    db.alter_table(
+        "stock",
+        set={"instructions": "Qty 0 means sold out."},
+    )`}
+  javascript={`// What an agent must know before it counts stock
+    await db.alterTable("stock", {
+      set: { instructions: "Qty 0 means sold out." },
+    });`}
   then={`SELECT name, instructions
     FROM pondra.objects
     WHERE kind = 'table'
@@ -332,6 +370,10 @@ name, and a value where one helps. There is nothing to create first.
   ours
   sql={`-- Mark the table as sales data
     ALTER TABLE stock SET TAG domain = 'sales';`}
+  python={`# Mark the table as sales data
+    db.alter_table("stock", set_tags={"domain": "sales"})`}
+  javascript={`// Mark the table as sales data
+    await db.alterTable("stock", { setTags: { domain: "sales" } });`}
   then={`SELECT kind, object, tag, value
     FROM pondra.tags
     ORDER BY object, tag`}
@@ -362,6 +404,10 @@ on a column too, with `ALTER COLUMN`. Views and schemas take tags with `ALTER VI
   ours
   sql={`-- The table no longer holds personal data
     ALTER TABLE stock UNSET TAG pii;`}
+  python={`# The table no longer holds personal data
+    db.alter_table("stock", unset_tag="pii")`}
+  javascript={`// The table no longer holds personal data
+    await db.alterTable("stock", { unsetTag: "pii" });`}
   then={`SELECT kind, object, tag, value
     FROM pondra.tags
     ORDER BY object, tag`}

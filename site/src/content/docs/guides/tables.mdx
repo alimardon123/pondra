@@ -54,17 +54,37 @@ SELECT * FROM orders ORDER BY id;
 Name each column and give it a type. A value that doesn't fit its type is refused, and is never turned into a `NULL`.
 [Data types](/pondra/sql/types/) lists every type and how it is written.
 
-<Ways sql={`-- Refunds: the amount back, the reason and the day
+<Ways
+  sql={`-- Refunds: the amount back, the reason and the day
 CREATE TABLE refunds (
   id      BIGINT,
   amount  DECIMAL(10, 2),
   reason  VARCHAR(40),
   paid_on DATE
-)`} then={`-- The type of each column, in the order they were listed
+)`}
+  python={`# Refunds: the amount back, the reason and the day
+    db.create_table(
+        "refunds",
+        {
+            "id": "BIGINT",
+            "amount": "DECIMAL(10, 2)",
+            "reason": "VARCHAR(40)",
+            "paid_on": "DATE",
+        },
+    )`}
+  javascript={`// Refunds: the amount back, the reason and the day
+    await db.createTable("refunds", {
+      id: "BIGINT",
+      amount: "DECIMAL(10, 2)",
+      reason: "VARCHAR(40)",
+      paid_on: "DATE",
+    });`}
+  then={`-- The type of each column, in the order they were listed
 SELECT column_name, data_type
 FROM information_schema.columns
 WHERE table_name = 'refunds'
-ORDER BY ordinal_position`} />
+ORDER BY ordinal_position`}
+/>
 
 ```text
 +-------------+-------------------+
@@ -165,11 +185,18 @@ FROM orders_batch`} />
 
 **When to use it:** the name no longer says what the table holds.
 
-<Ways sql={`-- Orders are the shop's sales
-ALTER TABLE orders RENAME TO sales`} then={`-- The same rows, under the new name
+<Ways
+  sql={`-- Orders are the shop's sales
+ALTER TABLE orders RENAME TO sales`}
+  python={`# Orders are the shop's sales
+    db.alter_table("orders", rename_to="sales")`}
+  javascript={`// Orders are the shop's sales
+    await db.alterTable("orders", { renameTo: "sales" });`}
+  then={`-- The same rows, under the new name
 SELECT id, item, qty
 FROM sales
-ORDER BY id`} />
+ORDER BY id`}
+/>
 
 ```text
 +----+------+-----+

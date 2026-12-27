@@ -47,6 +47,10 @@ Give each team its own schema, so two teams can each have a table called `member
 <Ways
   sql={`-- A schema for the sales tables
     CREATE SCHEMA sales;`}
+  python={`# A schema for the sales tables
+    db.create_schema("sales")`}
+  javascript={`// A schema for the sales tables
+    await db.createSchema("sales");`}
   after={`SELECT DISTINCT schema_name FROM information_schema.schemata
     WHERE schema_name IN ('public', 'sales')
     ORDER BY schema_name`}
@@ -102,6 +106,8 @@ ALTER DATABASE name REFRESH [t, …];
 
 -- Protects a database, or sets how renames are followed
 ALTER DATABASE name SET (protected = true | false);
+ALTER DATABASE name SET (approval = true | false);
+ALTER DATABASE name SET (self_approval = true | false);
 ALTER DATABASE name SET (binding = 'object' | 'name');
 ALTER DATABASE name RESET (binding);
 
@@ -182,6 +188,10 @@ Removes a schema. A schema with tables in it is refused, unless `CASCADE` remove
 <Ways
   sql={`-- The team's schema goes, with its tables
     DROP SCHEMA team CASCADE;`}
+  python={`# The team's schema goes, with its tables
+    db.drop_schema("team", cascade=True)`}
+  javascript={`// The team's schema goes, with its tables
+    await db.dropSchema("team", { cascade: true });`}
   after={`SELECT DISTINCT schema_name FROM information_schema.schemata
     WHERE schema_name IN ('public', 'team')
     ORDER BY schema_name`}
@@ -201,9 +211,14 @@ Brings a dropped schema back with the tables it held, while it is kept.
 
 **When to use it:** a schema was dropped by mistake.
 
-<Ways ours
+<Ways
   sql={`-- The schema comes back with its table
     UNDROP SCHEMA old_team;`}
+  python={`# The schema comes back with its table
+    db.undrop_schema("old_team")`}
+  javascript={`// The schema comes back with its table
+    await db.undropSchema("old_team");`}
+  ours
   after={`SELECT table_schema, table_name
     FROM information_schema.tables
     WHERE table_schema = 'old_team'
@@ -230,9 +245,14 @@ instead.
 
 **When to use it:** old orders are kept apart from the live tables, and you still query both.
 
-<Ways ours
+<Ways
   sql={`-- A lake of its own for the old orders
     CREATE DATABASE IF NOT EXISTS cold;`}
+  python={`# A lake of its own for the old orders
+    db.create_database("cold", if_not_exists=True)`}
+  javascript={`// A lake of its own for the old orders
+    await db.createDatabase("cold", { ifNotExists: true });`}
+  ours
   after={`SELECT name FROM pondra.databases ORDER BY name`}
 />
 
@@ -254,9 +274,14 @@ branch do not reach the lake, and the lake's writes do not reach the branch.
 
 **When to use it:** you want to try a change on a copy before it touches the real tables.
 
-<Ways ours
+<Ways
   sql={`-- A branch of this lake, to try changes on
     CREATE DATABASE dev CLONE lake;`}
+  python={`# A branch of this lake, to try changes on
+    db.create_database("dev", clone="lake")`}
+  javascript={`// A branch of this lake, to try changes on
+    await db.createDatabase("dev", { clone: "lake" });`}
+  ours
   after={`SELECT name, base FROM pondra.databases
     WHERE name IN ('dev', 'lake')
     ORDER BY name`}
@@ -328,6 +353,9 @@ ALTER DATABASE prod SET (protected = true);
 ALTER DATABASE prod SET (protected = false);
 ```
 
+`approval = true` protects a database too, and makes each apply wait until someone approves its plan.
+`self_approval = false` refuses an approval by whoever made the plan. [Approve changes to production](/pondra/guides/approvals/) shows both.
+
 ### Choose how renames are followed
 
 Sets `binding` to `'object'` or `'name'`. It decides what a view or a grant follows when a table is
@@ -368,9 +396,14 @@ A user who isn't an admin drops only the branches they made.
 
 **When to use it:** a branch has done its job and is no longer needed.
 
-<Ways ours
+<Ways
   sql={`-- The branch is dropped, and kept for a week
     DROP DATABASE staging;`}
+  python={`# The branch is dropped, and kept for a week
+    db.drop_database("staging")`}
+  javascript={`// The branch is dropped, and kept for a week
+    await db.dropDatabase("staging");`}
+  ours
   after={`SELECT name FROM pondra.databases ORDER BY name`}
 />
 
@@ -389,9 +422,14 @@ Brings a dropped branch back, with its tables and rows, while it is kept.
 
 **When to use it:** a branch was dropped too early.
 
-<Ways ours
+<Ways
   sql={`-- The branch comes back
     UNDROP DATABASE retired;`}
+  python={`# The branch comes back
+    db.undrop_database("retired")`}
+  javascript={`// The branch comes back
+    await db.undropDatabase("retired");`}
+  ours
   after={`SELECT name FROM pondra.databases ORDER BY name`}
 />
 
@@ -417,9 +455,14 @@ sees it, and a restarted node attaches it again.
 
 **When to use it:** an archive lake is read next to the live tables.
 
-<Ways ours
+<Ways
   sql={`-- Attach the archive, and read it as old
     ATTACH 'archive' AS old;`}
+  python={`# Attach the archive, and read it as old
+    db.attach("archive", "old")`}
+  javascript={`// Attach the archive, and read it as old
+    await db.attach("archive", "old");`}
+  ours
   after={`SELECT id, item FROM old.old_orders ORDER BY id`}
 />
 
@@ -501,9 +544,14 @@ started with on its command line can't be detached.
 
 **When to use it:** a lake is no longer read, or a name is needed for another lake.
 
-<Ways ours
+<Ways
   sql={`-- Let go of the spare lake
     DETACH spare;`}
+  python={`# Let go of the spare lake
+    db.detach("spare")`}
+  javascript={`// Let go of the spare lake
+    await db.detach("spare");`}
+  ours
   after={`SELECT name FROM pondra.databases ORDER BY name`}
 />
 

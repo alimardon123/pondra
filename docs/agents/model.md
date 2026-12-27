@@ -93,7 +93,8 @@
   ranges of a column its files hold narrowly, by bytes, and every other table with a same-typed
   column the query names is cut the same way where that's cheap (small ones too). Each node reads
   the pieces overlapping its range plus the whole log tail and keeps its rows (`Pruned::range`;
-  NULLs in the first range). `Spread::Ranged`: `by_range`/`ranged` trace a column back to the
+  NULLs in the first range; a file that is all its own, `Range::holds`, has nothing sifted out). A text
+  key is one too where SQL orders it by its bytes, as files do (`ranges::named`). `Spread::Ranged`: `by_range`/`ranged` trace a column back to the
   slice that cut it; repartitions on it stay local, aggregations grouped by it and joins pairing
   it on both sides (`meets`) run where the rows are.
 - **Hot keys** (`skew.rs`): exchange steps report the bytes they sent to each node's partitions;
@@ -153,8 +154,8 @@
   `_updated_at`; tiering writes them into the files, `SELECT *` hides them (`sys::hide`).
   `UPDATE`/`DELETE`/`MERGE` on an append table are the leader's, under the lock, from one
   snapshot, in one commit: new versions (their `_row_id` kept) into `t`, old ones into the hidden
-  `{t}$deleted` (`_version` → `_old_version`); reads anti-join on (`_row_id`, `_version`)
-  (`query::current`). Keyed tables' changes are upserts and delete markers, ids kept. Views take
+  `{t}$deleted` (`_version` → `_old_version`); reads leave those out by a filter on
+  (`_row_id`, `_version`) (`query::current`, `old_rows.rs`). Keyed tables' changes are upserts and delete markers, ids kept. Views take
   the old rows back (`views::derive`): adding-up views subtract them, row-by-row views carry their
   source's ids and drop old versions into `{view}$deleted`. `change::feed` is the change feed
   (`_change_type`, Delta CDF's names). `tier::purge` rewrites files without the old rows (every

@@ -81,6 +81,7 @@ src/      one file per concern (see the table in README.md); `lib.rs` lists
           collations.rs (COLLATE: taken where it names the order text has, else a notice or a refusal by name);
            range_join.rs (a join by a comparison, whose rows are looked up and not compared one by one);
           headings.rs (an answer's columns with no name, and those of a table made of a query, are headed as they were written);
+          brackets.rs (`(id)::text`: the brackets round a name taken off, before a pass looks for a column);
           dotted_keys.rs (`payload.userId`, a key of a JSON column or a STRUCT's field read by a dot: put in quotes as it is written, and what it is named by);
           folded.rs (a name written without quotes is read in lower case, before a pass compares it: `text::folded`);
           whole_table.rs (`TABLE t`, wherever a query may stand: `SELECT * FROM t`, written before a parse);
@@ -150,7 +151,7 @@ src/sim/  (redesign step 3) a whole cluster in one test, on paused time, its fau
 - `docs/agents/invariants/other-engines-and-files.md` (28): Iceberg and Delta, files read by name, adopted files, catalogs attached from outside (`iceberg.rs`, `adopt.rs`, `ext.rs`, `catalogs.rs`, `cache.rs`)
 - `docs/agents/invariants/procedures-python-and-workspace.md` (26): procedures and functions, Python workers, tasks and their runs, the workspace's files (`routines.rs`, `python.rs`, `pyfn.rs`, `runs.rs`, `workspace.rs`, `files.rs`)
 - `docs/agents/invariants/doors-and-sign-in.md` (37): the HTTP, Postgres, Kafka and Flight doors, the one check at every door, users, tokens, TLS, single sign-on, error codes (`server.rs`, `auth.rs`, `users.rs`, `pg.rs`, `pg_catalog.rs`, `kafka.rs`, `tls.rs`, `sso.rs`, `codes.rs`)
-- `docs/agents/invariants/databases-branches-and-apply.md` (29): clones and branches, apply and projects, protected databases, Git folders, sharing, backups (`branch.rs`, `apply.rs`, `project.rs`, `protect.rs`, `git.rs`, `shares.rs`, `sharing.rs`, `backup.rs`)
+- `docs/agents/invariants/databases-branches-and-apply.md` (31): clones and branches, apply and projects, protected databases, Git folders, sharing, backups (`branch.rs`, `apply.rs`, `project.rs`, `protect.rs`, `git.rs`, `shares.rs`, `sharing.rs`, `backup.rs`)
 - `docs/agents/invariants/history-and-audit.md` (6): `pondra.history`, `pondra.audit`, the requests a statement made (`history.rs`, `audit.rs`, `requests.rs`)
 - `docs/agents/invariants/nodes-and-the-library.md` (26): starting and stopping a node, settings, runtimes and threads, the command line, services, draining, the library in a host's process (`node.rs`, `node/`, `lifecycle.rs`, `spawns.rs`, `env.rs`, `cli.rs`, `library.rs`, `drain.rs`, `capi/`)
 - `docs/agents/invariants/memory-and-spill.md` (12): the memory line, what a window, sort or median holds, spilling, giving memory back (`oom.rs`, `held.rs`, `frugal.rs`, `spill.rs`)

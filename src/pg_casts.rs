@@ -169,6 +169,7 @@ pub(crate) async fn rewrite<H: crate::front::Host + ?Sized>(host: &H, stmts: &mu
         // (Postgres's FROM calls as DataFusion plans them: `pg_catalog.generate_series(…)`, `unnest`, `pg_options_to_table`,
         // `pg_partition_tree`; first, so the passes below see bare names and UNNEST)
         read |= crate::pg_functions::from_calls(s);
+        read |= crate::pg_json_sets::populated(host, s).await?; // (a document's rows as a table's: its columns, from the catalog)
         // (a bare name of a JSON call's rows is its value unless a relation has a column of that name: the catalog is asked
         // only for a statement with such a name)
         let columns = match crate::pg_json_sets::bare_aliases(s) {

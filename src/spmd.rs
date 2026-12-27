@@ -253,6 +253,9 @@ pub struct Slice {
     /// The node's own work (a view kept current): what its scans hold in memory is within that work's share (`hot::Seen`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
+    /// The upkeep of what is kept already (`Scope::upkeep`): its members plan it as such.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub upkeep: bool,
     /// The statement's parse, for the parts its coordinator plans itself (`shared`). Never sent: a member parses the
     /// text it is sent. None for a slice of another text (an INSERT's, a COPY's, an EXPLAIN ANALYZE's query).
     #[serde(skip)]
@@ -286,7 +289,7 @@ impl Slice {
     /// `tables` dealt yet: under an id of its own (the folder every node spills its results into), with what every node
     /// must plan alike: this one's partitions, the facts it plans with (`learned.rs`), the statement's start and the session's time zone.
     fn of(lake: &Lake, sql: &str, tables: &[String], ext: &[(String, TableMeta)], upto: u64) -> Slice {
-        Slice { sql: sql.into(), parts: vec![], shuffle: None, id: uuid::Uuid::new_v4().to_string(), whole: vec![], upto, stood: vec![], partitions: lake.partitions(), ext: ext.to_vec(), learned: crate::learned::of(tables), analyze: false, began: now_us(), own: false, zone: crate::set::zone(), tree: None }
+        Slice { sql: sql.into(), parts: vec![], shuffle: None, id: uuid::Uuid::new_v4().to_string(), whole: vec![], upto, stood: vec![], partitions: lake.partitions(), ext: ext.to_vec(), learned: crate::learned::of(tables), analyze: false, began: now_us(), own: false, upkeep: false, zone: crate::set::zone(), tree: None }
     }
 
     /// What its coordinator said of `table` (`stood`): its `$deleted`, or that it had none.
@@ -553,7 +556,7 @@ pub async fn query(lake: &Lake, over: &Over, me: &str, sql: &str, tree: Option<&
 async fn shares(lake: &Lake, nodes: &[String], sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, m: &Main, scope: &crate::rights::Scope) -> Result<Vec<Slice>> {
     let parts = deal(lake, &m.meta, &m.main, nodes.len()).await?;
     let whole = whole(lake, &m.tables, &[&m.main], scope).await?; // (before how far the log goes is read)
-    let slice = Slice { whole, analyze, own: scope.nodes_own(), tree: tree.cloned(), ..Slice::of(lake, sql, &m.tables, &m.ext, lake.visible()) };
+    let slice = Slice { whole, analyze, own: scope.nodes_own(), upkeep: scope.is_upkeep(), tree: tree.cloned(), ..Slice::of(lake, sql, &m.tables, &m.ext, lake.visible()) };
     let slice = Slice { stood: stood(lake, [(&m.main, &m.meta)].into_iter().chain(slice.whole.iter().map(|(t, w)| (t, w)))).await?, ..slice };
     Ok(parts.into_iter().map(|p| Slice { parts: vec![p], ..slice.clone() }).collect())
 }
@@ -739,7 +742,7 @@ async fn writers<'a>(lake: &Lake, over: &'a Over, me: &str, sql: &str, as_of: Op
     }
     let mine = nodes.iter().position(|n| n == me).context("not a member")?;
     let whole = whole(lake, &tables, &[&main], scope).await?; // (before how far the log goes is read)
-    let slice = Slice { whole, own: scope.nodes_own(), ..Slice::of(lake, sql, &tables, &ext, as_of.unwrap_or_else(|| lake.visible())) };
+    let slice = Slice { whole, own: scope.nodes_own(), upkeep: scope.is_upkeep(), ..Slice::of(lake, sql, &tables, &ext, as_of.unwrap_or_else(|| lake.visible())) };
     let slice = Slice { stood: stood(lake, [(&main, &meta)].into_iter().chain(slice.whole.iter().map(|(t, w)| (t, w)))).await?, ..slice };
     let of = |p: Part| Slice { parts: vec![p], ..slice.clone() };
     let mut shares: Vec<(&str, Slice)> = nodes.iter().map(String::as_str).zip(deal(lake, &meta, &main, nodes.len()).await?.into_iter().map(of)).collect();
@@ -1394,6 +1397,7 @@ async fn shared_body(lake: &Lake, s: &Slice, scope: &crate::rights::Scope) -> Re
     // (as the node's own: a query spreads only when its caller sees everything, `App::here_only_for`; as whoever runs the
     // nodes when it does, so a database attached here that signs in on its own is read as where it was asked: `users::across`)
     let own = crate::auth::Principal::node().scope;
+    let own = if s.upkeep { own.upkeep() } else { own };
     let node = if scope.operator() { scope } else { &own };
     // (the query is read once: from the parse handed down, or the text's own parse, made once here)
     let parse = s.tree.clone().map(std::sync::OnceLock::from).unwrap_or_default();
@@ -1648,7 +1652,7 @@ pub async fn keeps_session(lake: &Lake) -> bool {
 async fn spread_once(lake: &Lake, nodes: &[String], mine: usize, sql: &str, tree: Option<&crate::context::Parsed>, analyze: bool, tables: &[String], main: &str, guard: Option<(crate::guard::Link, u64)>, write: Option<(&str, Option<&crate::write::Stamp<'_>>)>, as_of: Option<u64>, scope: &crate::rights::Scope) -> Result<Option<Out>> {
     let mut began = crate::clock::Instant::now(); // (the slices' and the plan's times, in the statement's trace)
     let ext = crate::ext::of(lake, tables, scope).await?;
-    let slice = Slice { analyze, own: scope.nodes_own(), tree: tree.cloned(), ..Slice::of(lake, sql, tables, &ext, 0) };
+    let slice = Slice { analyze, own: scope.nodes_own(), upkeep: scope.is_upkeep(), tree: tree.cloned(), ..Slice::of(lake, sql, tables, &ext, 0) };
     // (a write's: what each member's part writes, with a block of row ids of its own, as a split INSERT's shares take them)
     let mut writes: Vec<Option<Write>> = vec![None; nodes.len()];
     if let Some((table, stamp)) = write {
@@ -2949,6 +2953,7 @@ fn spread(p: &Arc<dyn ExecutionPlan>, exchanges: &mut Vec<Exchange>) -> Option<S
     match p.name() {
         "ShareExec" => return Some(if p.downcast_ref::<ShareExec>()?.range.is_some() { Ranged } else { Split }),
         "WholeExec" => return Some(Whole),
+        "AnyGroupsExec" => return refused("the groups a LIMIT gives, picked by the first rows each node reads"),
         _ => {}
     }
     let (mut kids, mut below_input) = (vec![], 0..0);

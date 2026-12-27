@@ -60,3 +60,51 @@ DROP TASK dr_x
 
 statement ok
 DROP TABLE dr_t
+
+# A list of names goes as a whole or not at all: each is looked for before the first goes.
+statement ok
+CREATE TABLE dl_t (id INT, n INT, CONSTRAINT dl_u UNIQUE (n))
+
+statement ok
+CREATE VIEW dl_v AS SELECT id FROM dl_t
+
+statement ok
+CREATE MATERIALIZED VIEW dl_m AS SELECT id, count(*) AS n FROM dl_t GROUP BY id
+
+statement ok
+CREATE SEQUENCE dl_s
+
+statement error no view dl_nosuch
+DROP VIEW dl_v, dl_nosuch
+
+statement error no view dl_nosuch
+DROP MATERIALIZED VIEW dl_m, dl_nosuch
+
+statement error dl_nosuch
+DROP SEQUENCE dl_s, dl_nosuch
+
+statement error 42704 dl_nosuch
+DROP INDEX dl_u, dl_nosuch
+
+query III
+SELECT (SELECT count(*) FROM dl_v), (SELECT count(*) FROM dl_m), nextval('dl_s')
+----
+0 0 1
+
+statement ok
+INSERT INTO dl_t VALUES (1, 1)
+
+statement error 23505
+INSERT INTO dl_t VALUES (2, 1)
+
+statement ok
+DROP VIEW IF EXISTS dl_v, dl_nosuch
+
+statement error 42P01
+SELECT * FROM dl_v
+
+statement ok
+DROP SEQUENCE IF EXISTS dl_nosuch, dl_s
+
+statement error 42P01
+SELECT nextval('dl_s')

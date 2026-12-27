@@ -305,3 +305,194 @@ DROP TABLE jp_us
 
 statement ok
 DROP TABLE jp_ev
+
+# A column worked out under the name it had below, beside a path of another: its select list was dropped, and the column was read as
+# it was before
+statement ok
+CREATE TABLE wo_p (id INT, price DOUBLE, n INT, j JSONB)
+
+statement ok
+INSERT INTO wo_p VALUES (1, 1.5, 4, '{"k": "b"}'), (2, 2.5, 5, '{"k": "a"}'), (3, 4, 6, NULL)
+
+statement ok
+CREATE VIEW wo_v AS SELECT * FROM wo_p
+
+statement ok
+CREATE VIEW wo_w AS SELECT id, price * 2 AS price, n / 2 AS n, coalesce(j, '{"k": "none"}') AS j FROM wo_v
+
+query RIT
+SELECT price, n, j ->> 'k' AS k FROM wo_w ORDER BY k
+----
+5 2 a
+3 2 b
+8 3 none
+
+query TRI
+SELECT j ->> 'k', sum(price), max(n) FROM wo_w GROUP BY 1 ORDER BY 1
+----
+a 5 2
+b 3 2
+none 8 3
+
+query RRI
+SELECT a.price, b.price, b.n FROM wo_w a JOIN wo_w b ON a.j ->> 'k' = b.j ->> 'k' WHERE a.price > 3 ORDER BY 1
+----
+5 5 2
+8 8 3
+
+query T
+WITH y AS (SELECT id, j FROM wo_p), o AS (SELECT id, coalesce(j, '{"k": "none"}') AS j FROM y) SELECT j ->> 'k' FROM (SELECT * FROM o ORDER BY id DESC, j ->> 'k' LIMIT 2) p
+----
+none
+a
+
+query IR
+SELECT id, price FROM (SELECT id, -price AS price, j FROM wo_v) q WHERE j ->> 'k' = 'a' AND price < 0
+----
+2 -2.5
+
+statement ok
+CREATE MATERIALIZED VIEW wo_m AS SELECT j ->> 'k' AS k, price FROM wo_w
+
+statement ok
+REFRESH MATERIALIZED VIEW wo_m
+
+query TR
+SELECT * FROM wo_m ORDER BY k
+----
+a 5
+b 3
+none 8
+
+statement ok
+DROP MATERIALIZED VIEW wo_m
+
+statement ok
+DROP VIEW wo_w
+
+statement ok
+DROP VIEW wo_v
+
+statement ok
+DROP TABLE wo_p
+
+# One of two columns of a name, beside a path of the other table's: the list was dropped, and `id` was the first table's
+statement ok
+CREATE TABLE wo_a (id INT, k INT, j JSONB)
+
+statement ok
+CREATE TABLE wo_b (id INT, k INT, j JSONB)
+
+statement ok
+INSERT INTO wo_a VALUES (1, 1, '{"k": "a1"}'), (2, 2, '{"k": "a2"}')
+
+statement ok
+INSERT INTO wo_b VALUES (10, 1, '{"k": "b1"}'), (30, 3, '{"k": "b3"}')
+
+query IT
+SELECT q.id, q.j ->> 'k' FROM (SELECT b.id, a.k, a.j FROM wo_a a LEFT JOIN wo_b b ON a.k = b.k) q ORDER BY 1
+----
+10 a1
+NULL a2
+
+query IIT
+SELECT q.id, q.k, q.j ->> 'k' FROM (SELECT b.id, b.k, a.j FROM wo_a a FULL JOIN wo_b b ON a.k = b.k) q ORDER BY 1, 3
+----
+10 1 a1
+30 3 NULL
+NULL NULL a2
+
+query IT
+SELECT b.id, a.j ->> 'k' FROM wo_a a JOIN wo_b b ON a.k = b.k
+----
+10 a1
+
+query IIT
+SELECT q.id, q.k, q.j ->> 'k' FROM (SELECT k + 1 AS id, id AS k, j FROM (SELECT * FROM wo_a) z) q ORDER BY 1
+----
+2 1 a1
+3 2 a2
+
+query I
+SELECT q.id FROM (SELECT b.id, a.k, a.j FROM wo_a a LEFT JOIN wo_b b ON a.k = b.k) q WHERE q.j ->> 'k' = 'a1'
+----
+10
+
+# two tables' paths of one text are two keys of a GROUP BY, and two aggregates
+query TTI
+SELECT a.j ->> 'k', b.j ->> 'k', count(*) FROM wo_a a LEFT JOIN wo_b b ON a.k = b.k GROUP BY 1, 2 ORDER BY 1
+----
+a1 b1 1
+a2 NULL 1
+
+query TTI
+SELECT a.j ->> 'k', max(b.j ->> 'k'), count(DISTINCT a.j -> 'k') FROM wo_a a JOIN wo_b b ON a.k = b.k GROUP BY a.j ->> 'k'
+----
+a1 b1 1
+
+query TTII
+SELECT max(a.j ->> 'k'), max(b.j ->> 'k'), count(DISTINCT a.j ->> 'k'), count(DISTINCT b.j ->> 'k') FROM wo_a a CROSS JOIN wo_b b
+----
+a2 b3 2 2
+
+query TTI
+SELECT a.j -> 'o' ->> 'p', b.j -> 'o' ->> 'p', count(*) FROM wo_a a JOIN wo_b b ON a.k = b.k GROUP BY 1, 2
+----
+NULL NULL 1
+
+# a list between that works a path's column out again, in one side of a union and over it
+statement ok
+CREATE TABLE wo_d (id INT, x INT, j JSON)
+
+statement ok
+CREATE TABLE wo_e (id INT, s STRUCT(a INT, b INT), j JSON)
+
+statement ok
+INSERT INTO wo_d VALUES (6, NULL, NULL), (4, 2, '{"n": 3}')
+
+statement ok
+INSERT INTO wo_e VALUES (9, NULL, '{"n": 3}')
+
+query IT
+SELECT p.s.a, p.j ->> 'n' FROM (SELECT id, s AS s, CASE WHEN id > 2 THEN j END AS j FROM (SELECT id, {'a': id} AS s, coalesce(j, '{"n": 0}') AS j FROM (SELECT id, s, coalesce(j, '{"n": 1}') AS j FROM wo_e UNION ALL SELECT id, {'a': x, 'b': id}, j FROM wo_d) u) q) p ORDER BY 1
+----
+4 3
+6 0
+9 3
+
+# one path twice in a list
+query TTTT
+SELECT p.j ->> 'n', p.j ->> 'n', max(p.j ->> 'n') OVER (), max(p.j ->> 'n') OVER () FROM wo_d p WHERE p.id = 4
+----
+3 3 3 3
+
+# a union whose first side has no NULL, given a field more: its column is still NULL where the second side's is
+statement ok
+CREATE TABLE wo_f (k INT, s STRUCT(x INT, y TEXT))
+
+statement ok
+INSERT INTO wo_f VALUES (NULL, {'x': 1, 'y': 'a'}), (2, {'x': 2, 'y': 'b'})
+
+query ITI
+SELECT q.s.x, (q.s).y, coalesce(q.k, 7) FROM (SELECT 1 AS k, s FROM wo_f UNION ALL SELECT k, s FROM wo_f) q WHERE q.s IS NOT NULL ORDER BY 1, 3
+----
+1 a 1
+1 a 7
+2 b 1
+2 b 2
+
+query IIT
+SELECT q.s.x, coalesce(q.k, 7), q.k IS NULL FROM (SELECT 1 AS k, s FROM wo_f UNION ALL SELECT k, s FROM wo_f) q WHERE q.s IS DISTINCT FROM {'x': 0, 'y': 'a'} ORDER BY q.s, 2
+----
+1 1 false
+1 7 true
+2 1 false
+2 2 false
+
+query III
+SELECT x, s.x, coalesce(k, 7) FROM (SELECT q.s.x AS x, q.s, q.k FROM (SELECT 1 AS k, s FROM wo_f UNION ALL SELECT k, s FROM wo_f) q LIMIT 10) z ORDER BY 1, 3
+----
+1 1 1
+1 1 7
+2 2 1
+2 2 2

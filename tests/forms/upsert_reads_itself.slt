@@ -1,0 +1,107 @@
+# the clause behind a select list with no FROM
+statement ok
+CREATE TABLE nf (id INT PRIMARY KEY, n INT, s TEXT)
+
+statement ok
+INSERT INTO nf SELECT 1, 5, 'x' ON CONFLICT (id) DO NOTHING
+
+statement ok
+INSERT INTO nf SELECT 1, 6, 'y' ON CONFLICT DO NOTHING
+
+query IIT
+INSERT INTO nf SELECT 1, 7, upper('y') ON CONFLICT (id) DO UPDATE SET n = excluded.n RETURNING *
+----
+1 7 x
+
+statement ok
+INSERT INTO nf SELECT 1, 8, 'z' UNION ALL SELECT 2, 9, 'w' ON CONFLICT ON CONSTRAINT nf_pkey DO UPDATE SET s = excluded.s
+
+statement ok
+WITH q AS (SELECT 3 AS a) INSERT INTO nf SELECT (SELECT a FROM q), 1, 'c' ON CONFLICT (id) DO NOTHING
+
+query IIT
+SELECT * FROM nf ORDER BY id
+----
+1 7 z
+2 9 w
+3 1 c
+
+query I
+SELECT abs(-3) FOR UPDATE
+----
+3
+
+statement ok
+PREPARE nf_p AS INSERT INTO nf SELECT $1::int, 0, 'p' ON CONFLICT (id) DO UPDATE SET s = nf.s || excluded.s RETURNING s
+
+query T
+EXECUTE nf_p(1)
+----
+zp
+
+query T
+EXECUTE nf_p(4)
+----
+p
+
+statement ok
+DEALLOCATE nf_p
+
+statement ok
+DROP TABLE nf
+
+# an upsert whose SET or WHERE reads the table it writes: as it was when the statement began
+statement ok
+CREATE TABLE up (id INT PRIMARY KEY, n INT, s TEXT)
+
+statement ok
+INSERT INTO up VALUES (1, 1, 'a'), (2, 2, 'b')
+
+statement ok
+INSERT INTO up VALUES (1, 5, 'x'), (2, 5, 'y') ON CONFLICT (id) DO UPDATE SET n = (SELECT max(n) FROM up) + 1
+
+query IIT
+SELECT id, n, s FROM up ORDER BY id
+----
+1 3 a
+2 3 b
+
+query I
+INSERT INTO up VALUES (1, 5, 'x') ON CONFLICT (id) DO UPDATE SET n = (SELECT max(z.n) FROM up z) + 1 RETURNING n
+----
+4
+
+query I
+INSERT INTO up VALUES (2, 5, 'x') ON CONFLICT (id) DO UPDATE SET n = (SELECT count(*) FROM up z WHERE z.id <= up.id) + 1 RETURNING n
+----
+3
+
+query I
+INSERT INTO up VALUES (1, 5, 'x') ON CONFLICT (id) DO UPDATE SET n = 9 WHERE up.id NOT IN (SELECT id FROM up WHERE id > 1) RETURNING n
+----
+9
+
+query T
+INSERT INTO up VALUES (1, 5, 'x') ON CONFLICT (id) DO UPDATE SET n = 10 WHERE NOT EXISTS (SELECT 1 FROM up WHERE id = 2) RETURNING n
+----
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO up VALUES (1, 5, 'x') ON CONFLICT (id) DO UPDATE SET n = (SELECT max(n) FROM up) + 1
+
+statement ok
+INSERT INTO up VALUES (1, 5, 'x'), (2, 5, 'y') ON CONFLICT (id) DO UPDATE SET n = (SELECT max(n) FROM up) + 1
+
+statement ok
+COMMIT
+
+query IIT
+SELECT id, n, s FROM up ORDER BY id
+----
+1 11 a
+2 11 b
+
+statement ok
+DROP TABLE up

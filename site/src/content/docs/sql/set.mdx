@@ -397,6 +397,10 @@ These answer with the lake's own names, so they read the same wherever the lake 
   ours
   sql={`-- The tables and views in this schema
     SHOW TABLES;`}
+  python={`# The tables and views in this schema
+    print(db.show_tables().rows())`}
+  javascript={`// The tables and views in this schema
+    console.log(await db.showTables().rows());`}
   pyspark={`# The tables and views in this schema
     print(spark.con.sql("SHOW TABLES").rows())`}
 />
@@ -477,6 +481,10 @@ and their extra. The types are named as Postgres names them, `integer` and `text
   ours
   sql={`-- The columns of orders, with their types
     DESCRIBE orders;`}
+  python={`# The columns of orders, with their types
+    print(db.describe_table("orders").rows())`}
+  javascript={`// The columns of orders, with their types
+    console.log(await db.describeTable("orders").rows());`}
   pyspark={`# The columns of orders, with their types
     print(spark.con.sql("DESCRIBE orders").rows())`}
 />

@@ -15,7 +15,7 @@
 //   const top = db.table("events").filter(col("amount").gt(100)).groupBy("user").agg(col("amount").sum());
 //   for (const row of await top) …                       // a frame: a query, run when awaited (frame.js)
 import { NO_BODY, plainBody } from "./body.js";
-import { Frame, cellCondition, fromJson, isPlain, literal, quote, requestJson, scan, tableName } from "./frame.js";
+import { Frame, cellCondition, fromJson, hex, isBytes, isPlain, literal, quote, requestJson, scan, tableName } from "./frame.js";
 import { Statements } from "./statements.js";
 
 export { Expr, Frame, Merge, all, coalesce, col, concat, concatStr, count, first, fn, last, len, lit, max, mean, median, min, nUnique, sqlExpr, sum, when } from "./frame.js";
@@ -77,6 +77,41 @@ async function* linesOf(body) {
   } finally {
     await reader.cancel().catch(() => {});
   }
+}
+
+const LAST_WORDS = "\nx-pondra-error: ";
+
+/** `r`, an answer sent in pieces, whose body fails with what its last line says where the query failed after its first rows were sent
+ * (`last_words` in src/server.rs, where the answer's `x-pondra-late-error` says that it may). */
+function told(r) {
+  const reader = r.body.getReader();
+  const ends = []; // (its last pieces, 64 KB of them at least)
+  let held = 0, failed;
+  const body = new ReadableStream({
+    async pull(to) {
+      const { value, done } = await reader.read();
+      if (!done) {
+        ends.push(value);
+        held += value.length;
+        while (held - ends[0].length >= 65536) held -= ends.shift().length;
+        return to.enqueue(value);
+      }
+      const last = ends.at(-1);
+      if (last?.at(-1) === 10 && (last.length === 1 || last.at(-2) === 125)) { // ("}" and a line's end: no whole answer ends so, but a line of JSON)
+        const text = new TextDecoder().decode(await new Blob(ends).arrayBuffer()), at = text.lastIndexOf(LAST_WORDS);
+        let said;
+        try { said = at >= 0 && JSON.parse(text.slice(at + LAST_WORDS.length)); } catch {}
+        if (said) throw failed = Object.assign(new Error(`${said.status}: ${said.error}`), { sqlstate: said.sqlstate, status: said.status });
+      }
+      to.close();
+    },
+    cancel: (why) => reader.cancel(why),
+  });
+  const answer = new Response(body, { status: r.status, headers: r.headers });
+  for (const whole of ["arrayBuffer", "blob", "json", "text"]) {
+    answer[whole] = () => Response.prototype[whole].call(answer).catch((e) => { throw failed ?? e; }); // (Chromium says "Failed to fetch" of any body that fails)
+  }
+  return answer;
 }
 
 /** A call's arguments, `[how it is named, value]` each, and as the parameters `$p0`, `$p1`…: a last plain object is
@@ -173,7 +208,7 @@ function secretsOf(toml, env) {
   return out;
 }
 
-/** The commit an apply is of, as `pondra apply` says it: git's short id, `-dirty` when files changed since. null where
+/** The commit an apply is of, as git's full id (the record keeps it whole): `-dirty` when files changed since. null where
  * the folder isn't in git (or git isn't installed). */
 async function commitOf(folder) {
   const { execFileSync } = await builtin("child_process");
@@ -184,7 +219,7 @@ async function commitOf(folder) {
       return null;
     }
   };
-  const head = git("rev-parse", "--short", "HEAD");
+  const head = git("rev-parse", "HEAD");
   return head && (git("status", "--porcelain") ? `${head}-dirty` : head);
 }
 
@@ -213,31 +248,51 @@ const dollar = (body) => {
   return `${tag}${body}${tag}`;
 };
 
-// Rows as NDJSON. A Date goes as its UTC time without a zone, the text a TIMESTAMP reads (JSON's own
-// form would end in Z, which a TIMESTAMP has no place for).
-const ndjson = (rows) => rows.map((r) => JSON.stringify(r, function (k, v) {
-  if (typeof v === "bigint") return String(v); // (`/append` reads a number's text exactly into BIGINT and DECIMAL columns: src/json_rows.rs)
-  if (typeof v === "number" && !Number.isFinite(v)) throw new Error(`${k}: ${v} has no JSON form (NaN and the infinities are not sent)`);
-  return this[k] instanceof Date ? this[k].toISOString().replace("T", " ").replace("Z", "") : v;
-})).join("\n") + "\n";
+/** A value as `/append` reads it, where JSON has no form of its own for it, or another: a Date as its UTC time without a zone, the
+ * text a TIMESTAMP reads (JSON's own form would end in Z, which a TIMESTAMP has no place for), and the rest as the text that is read
+ * exactly into the column (src/json_rows.rs): a BigInt's digits, `NaN` and `Infinity`, bytes in hexadecimal. A row or a list that holds
+ * one is copied, and any other value comes back as it is. (Before a plain JSON.stringify: one that asks a function about each value
+ * takes three times as long.) */
+function sendable(v) {
+  if (typeof v === "bigint") return String(v);
+  if (typeof v === "number") return Number.isFinite(v) ? v : String(v);
+  if (typeof v !== "object" || v === null) return v;
+  if (v instanceof Date) return v.toISOString().replace("T", " ").replace("Z", "");
+  if (isBytes(v)) return hex(v);
+  if (typeof v.toJSON === "function") return sendable(v.toJSON());
+  let own = v;
+  for (const k of Object.keys(v)) {
+    const to = sendable(v[k]);
+    if (to === v[k]) continue;
+    if (own === v) own = Array.isArray(v) ? v.slice() : { ...v };
+    own[k] = to;
+  }
+  return own;
+}
+
+// Rows as `/append` reads them: `list`, as one JSON list, which is less work for the node, else a text a row (a node of another
+// version, over HTTP, may take no list: before 0.91.0).
+const rowsText = (rows, list) => {
+  const sent = rows.map(sendable);
+  return list ? JSON.stringify(sent) : sent.map((r) => JSON.stringify(r)).join("\n") + "\n";
+};
 
 /** The SQL type of a column from its values: whole numbers BIGINT (DECIMAL past 64 bits), fractions and mixed numbers DOUBLE,
- * text VARCHAR, true and false BOOLEAN, dates TIMESTAMP. Nulls say nothing; a column of nothing is text. */
+ * text VARCHAR, true and false BOOLEAN, dates TIMESTAMP, bytes BYTEA. Nulls say nothing; a column of nothing is text. */
 function typeOfColumn(name, values) {
   const types = new Set();
   const big = []; // the whole numbers a Number can't hold: BigInts, and those that came as text, as an answer gives them
   let texts = false;
   for (const v of values) {
     if (v === null || v === undefined) continue;
-    if (typeof v === "number" && !Number.isFinite(v)) throw new Error(`${name}: ${v} has no JSON form (NaN and the infinities are not sent)`);
     if (typeof v === "string" && /^-?[1-9]\d{15,}$/.test(v) && !Number.isSafeInteger(Number(v))) {
       texts = true;
       big.push(BigInt(v));
       continue;
     }
-    const t = typeof v === "boolean" ? "BOOLEAN" : typeof v === "string" ? "VARCHAR" : v instanceof Date ? "TIMESTAMP"
+    const t = typeof v === "boolean" ? "BOOLEAN" : typeof v === "string" ? "VARCHAR" : v instanceof Date ? "TIMESTAMP" : isBytes(v) ? "BYTEA"
       : typeof v === "bigint" ? "BIGINT" : typeof v === "number" ? (Number.isSafeInteger(v) ? "BIGINT" : "DOUBLE") : null;
-    if (!t) throw new Error(`${name}: ${typeof v} values have no column type here (write text, numbers, booleans or dates)`);
+    if (!t) throw new Error(`${name}: ${typeof v} values have no column type here (write text, numbers, booleans, dates or bytes)`);
     if (typeof v === "bigint") big.push(v);
     types.add(t);
   }
@@ -313,6 +368,7 @@ export class Pondra extends Statements {
     this.ca = ca;
     this.trusting = null; // (the CA file read and trusted, once: the first request does it)
     this.fetch = fetcher ?? null; // (a fetch of the caller's; null: the global one)
+    this.inside = false; // (whether the node is in this process, and so of this client's version)
     this.held = null; // the node holding this connection's session, while one does (`x-pondra-session: held`)
     this.reached = false;
     this.jobs = 0;
@@ -339,7 +395,7 @@ export class Pondra extends Statements {
   async request(method, path, body, type, again = method === "GET") {
     if (this.ready) await this.ready; // (a lake connect() is still opening: its node first)
     if (this.ca) await (this.trusting ??= trustCa(this.ca)); // (the CA file, read and trusted once for this connection)
-    const headers = { "x-pondra-session": this.session, ...(this.token ? { authorization: `Bearer ${this.token}` } : this.basic && { authorization: this.basic }), ...(type && { "content-type": type }), ...(this.owner && { "x-pondra-owner": this.owner }) };
+    const headers = { "x-pondra-session": this.session, "x-pondra-late-error": "in-body", ...(this.token ? { authorization: `Bearer ${this.token}` } : this.basic && { authorization: this.basic }), ...(type && { "content-type": type }), ...(this.owner && { "x-pondra-owner": this.owner }) };
     const deadline = Date.now() + this.retrySecs * 1000;
     const send = this.fetch ?? globalThis.fetch; // (called on its own: a browser's fetch refuses another object as `this`)
     const session = this.session; // (the session this request is for: a late answer changes nothing once the connection has another)
@@ -355,7 +411,7 @@ export class Pondra extends Statements {
         const said = r.headers.get("x-pondra-notices");
         this.notices = said ? JSON.parse(said) : [];
         if (this.onNotice) this.notices.forEach((n) => this.onNotice(n));
-        if (r.ok) return r;
+        if (r.ok) return r.body && r.headers.get("x-pondra-late-error") ? told(r) : r;
         const sqlstate = r.headers.get("x-pondra-sqlstate") || "XX000"; // (Postgres's code: 23514 a CHECK, 40001 try again…)
         error = Object.assign(new Error(`${r.status}: ${(await r.text()).slice(0, 500)}`), { sqlstate, status: r.status });
         this._holds(session, url, path, r, sqlstate);
@@ -501,12 +557,20 @@ export class Pondra extends Statements {
 
   /** A project folder applied to an environment (`pondra apply`): its plan first, then the apply of that plan, so what
    * runs is what was shown. A plan that refuses anything throws, and nothing is applied. `test` runs tests/ after.
-   * Returns the node's answer: `ok`, `steps`, and `tests` when asked. */
-  async apply(folder, { env, test = false, prune = false } = {}) {
+   * On a database that waits for an approval the answer is `{waiting, ok: false, steps}`, as it is; `plan` (an id, with
+   * no folder) applies an approved plan as it was made. Returns the node's answer: `ok`, `steps`, and `tests` when asked. */
+  async apply(folder, { env, test = false, prune = false, plan: id } = {}) {
+    if (id !== undefined) return (await this.request("POST", "/apply", JSON.stringify({ test, plan: id }), "application/json")).json();
     const ask = await askOf(folder, env, prune);
     const { plan } = await (await this.request("POST", "/plan", JSON.stringify(ask), "application/json", true)).json();
     if (plan.refused.length) throw new Error(`the plan refuses: ${plan.refused.join("; ")}`);
     return (await this.request("POST", "/apply", JSON.stringify({ ...ask, test, plan: plan.id }), "application/json")).json();
+  }
+
+  /** Approves a plan that waits (`pondra approve`, `CALL approve`): needs APPROVE on the database, or runs the nodes
+   * (ADR-135). Returns the node's answer; a refusal throws. */
+  async approve(id, { note } = {}) {
+    return (await this.request("POST", "/approve", JSON.stringify({ plan: id, note }), "application/json")).json();
   }
 
   /** This connection's SQL variables (`DECLARE $day DATE = …`, `$day = …`: ADR-037), as an object
@@ -641,13 +705,13 @@ export class Pondra extends Statements {
    * a misspelt one never loses its values; `{ ignoreUnknown: true }` leaves it out, for rows with more in them than
    * the table keeps. */
   async append(table, rows, { ignoreUnknown = false } = {}) {
-    const body = ndjson(rows); // (first: refused rows take no number)
+    const body = rowsText(rows, this.inside); // (first: refused rows take no number)
     // (a producer's batch numbered below its last one is taken for one sent again, so appends at once, which may reach the
     // lake in any order, each have a producer of their own: the connection's, then `~2`, `~3`, …)
     const own = this.free.pop() ?? { name: ++this.named === 1 ? this.producer : `${this.producer}~${this.named}`, seq: 0 };
     this.seq = ++own.seq;
     try {
-      return await (await this.request("POST", `/append/${table}?producer=${own.name}&seq=${own.seq}${ignoreUnknown ? "&ignore_unknown=true" : ""}`, body, "application/x-ndjson", true)).json();
+      return await (await this.request("POST", `/append/${table}?producer=${own.name}&seq=${own.seq}${ignoreUnknown ? "&ignore_unknown=true" : ""}`, body, this.inside ? "application/json" : "application/x-ndjson", true)).json();
     } finally {
       this.free.push(own);
     }
@@ -842,6 +906,7 @@ async function opening(db, lake, { python, port }, settings) {
   db.urls = [node.url];
   db.url = node.url;
   db.fetch = node.fetch;
+  db.inside = true;
   db.owner = node.owner;
   db.opened = () => { // (`close()`: the last connection to the node closes it)
     if (--node.connections) return Promise.resolve();

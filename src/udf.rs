@@ -27,6 +27,9 @@ pub struct Udf {
     pub returns: String,      // the column it returns, e.g. "Utf8" or "Float32[]"
     #[serde(default)]
     pub rows: Option<usize>, // rows per call (default: the batch the query has)
+    /// A branch's copy of its base's function, not yet bound here (`branch::copied`): no call reaches its server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
 }
 
 pub fn key(name: &str) -> String { format!("f/{name}") }
@@ -95,7 +98,8 @@ pub async fn define(lake: &Lake, name: &str, body: &[u8]) -> Result<serde_json::
     if !crate::text::plain(name) {
         return Err(crate::codes::coded("42602", format!("{name}: a function's name is lower-case letters, digits and _")));
     }
-    let udf: Udf = crate::codes::body(body, r#"{"flight": "http://host:port", "args": ["Binary"], "returns": "Utf8"}"#)?;
+    let mut udf: Udf = crate::codes::body(body, r#"{"flight": "http://host:port", "args": ["Binary"], "returns": "Utf8"}"#)?;
+    udf.waiting = false; // (defining it binds it here: a body can't say otherwise)
     for t in udf.args.iter().chain([&udf.returns]) {
         crate::answer::dtype(t)?;
     }
@@ -156,6 +160,9 @@ impl AsyncScalarUDFImpl for Flighted {
     fn ideal_batch_size(&self) -> Option<usize> { self.udf.rows }
 
     async fn invoke_async_with_args(&self, args: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
+        if self.udf.waiting {
+            return exec_err!("{:#}", crate::branch::function_waits(&self.name)); // (its server is its base's until this branch defines it)
+        }
         let arrays = args.args.iter().map(|a| match a {
             ColumnarValue::Array(a) => Ok(a.clone()),
             ColumnarValue::Scalar(s) => s.to_array_of_size(args.number_rows),

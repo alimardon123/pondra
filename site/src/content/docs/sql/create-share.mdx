@@ -35,9 +35,13 @@ reachable, and no key to the bucket leaves.
 Make a share for Acme, with a comment that says who it is for:
 
 <Ways
-  ours
   sql={`-- A share for Acme, with a note of who it is for
     CREATE SHARE acme COMMENT 'Orders for Acme';`}
+  python={`# A share for Acme, with a note of who it is for
+    db.create_share("acme", comment="Orders for Acme")`}
+  javascript={`// A share for Acme, with a note of who it is for
+    await db.createShare("acme", { comment: "Orders for Acme" });`}
+  ours
   after={`SELECT share, comment FROM pondra.shares ORDER BY share`}
 />
 
@@ -139,9 +143,13 @@ Puts a whole table in the share. The recipient reads it under the table's own na
 `GRANT SELECT ON TABLE t TO SHARE s` adds the same table.
 
 <Ways
-  ours
   sql={`-- The whole orders table goes in the europe share
     ALTER SHARE europe ADD TABLE orders;`}
+  python={`# The whole orders table goes in the europe share
+    db.alter_share("europe", add_table="orders")`}
+  javascript={`// The whole orders table goes in the europe share
+    await db.alterShare("europe", { addTable: "orders" });`}
+  ours
   after={`SELECT share, table, history FROM pondra.shares
     WHERE share = 'europe'
     ORDER BY table`}
@@ -162,11 +170,24 @@ Shares only the partitions named, with the `PARTITION` list, and gives them a na
 **When to use it:** a company should read the orders from its own region, and no other.
 
 <Ways
-  ours
   sql={`-- Only the EU orders, under a name of their own
     ALTER SHARE europe ADD TABLE orders
       PARTITION (region = 'EU')
       AS public.orders_eu;`}
+  python={`# Only the EU orders, under a name of their own
+    db.alter_share(
+        "europe",
+        add_table="orders",
+        partition={"region": "EU"},
+        shared_as="public.orders_eu",
+    )`}
+  javascript={`// Only the EU orders, under a name of their own
+    await db.alterShare("europe", {
+      addTable: "orders",
+      partition: { region: "EU" },
+      sharedAs: "public.orders_eu",
+    });`}
+  ours
   after={`SELECT share, shared_as, partitions, history FROM pondra.shares
     WHERE share = 'europe'
     ORDER BY shared_as`}
@@ -188,9 +209,16 @@ Shares only the partitions named, with the `PARTITION` list, and gives them a na
 **When to use it:** a company audits how a table changed over time.
 
 <Ways
-  ours
   sql={`-- The recipient may read every version of the orders
     ALTER SHARE europe ADD TABLE orders WITH HISTORY;`}
+  python={`# The recipient may read every version of the orders
+    db.alter_share("europe", add_table="orders", with_history=True)`}
+  javascript={`// The recipient may read every version of the orders
+    await db.alterShare("europe", {
+      addTable: "orders",
+      withHistory: true,
+    });`}
+  ours
   after={`SELECT share, table, history FROM pondra.shares
     WHERE share = 'europe'
     ORDER BY table`}
@@ -211,9 +239,13 @@ A materialized view can go in a share too. It is kept current as rows land, and 
 **When to use it:** a company needs a few columns, or rows picked by a condition, rather than the whole table.
 
 <Ways
-  ours
   sql={`-- The big orders, from the view, go in the europe share
     ALTER SHARE europe ADD TABLE big_orders;`}
+  python={`# The big orders, from the view, go in the europe share
+    db.alter_share("europe", add_table="big_orders")`}
+  javascript={`// The big orders, from the view, go in the europe share
+    await db.alterShare("europe", { addTable: "big_orders" });`}
+  ours
   after={`SELECT share, table, history FROM pondra.shares
     WHERE share = 'europe'
     ORDER BY table`}
@@ -263,9 +295,20 @@ you don't need. `EXPIRES IN` ends the token after a time.
 **When to use it:** a company is given access to a share for a quarter.
 
 <Ways
-  ours
   sql={`-- A recipient for Acme, whose token ends in 90 days
     CREATE RECIPIENT acme_corp COMMENT 'Acme Corp' EXPIRES IN '90 days';`}
+  python={`# A recipient for Acme, whose token ends in 90 days
+    db.create_recipient(
+        "acme_corp",
+        comment="Acme Corp",
+        expires_in="90 days",
+    )`}
+  javascript={`// A recipient for Acme, whose token ends in 90 days
+    await db.createRecipient("acme_corp", {
+      comment: "Acme Corp",
+      expiresIn: "90 days",
+    });`}
+  ours
   after={`SELECT name, comment FROM pondra.recipients ORDER BY name`}
 />
 
@@ -298,9 +341,16 @@ the new profile before it reads again.
 **When to use it:** a token may have leaked, or a company's contract is renewed.
 
 <Ways
-  ours
   sql={`-- A new token for Lee's company, which ends in 60 days
     ALTER RECIPIENT lee_co ROTATE TOKEN EXPIRES IN '60 days';`}
+  python={`# A new token for Lee's company, which ends in 60 days
+    db.alter_recipient("lee_co", rotate_token=True, expires_in="60 days")`}
+  javascript={`// A new token for Lee's company, which ends in 60 days
+    await db.alterRecipient("lee_co", {
+      rotateToken: true,
+      expiresIn: "60 days",
+    });`}
+  ours
   after={`SELECT name, shares FROM pondra.recipients
     WHERE name = 'lee_co'`}
 />
@@ -320,9 +370,16 @@ Lets a recipient read a share. The recipient sees each table of the share, and n
 **When to use it:** a company's recipient should read a share it was not yet given.
 
 <Ways
-  ours
   sql={`-- The reader may read the partners share
     GRANT SELECT ON SHARE partners TO RECIPIENT reader;`}
+  python={`# The reader may read the partners share
+    db.grant("select", on="share partners", to="recipient reader")`}
+  javascript={`// The reader may read the partners share
+    await db.grant("select", {
+      on: "share partners",
+      to: "recipient reader",
+    });`}
+  ours
   after={`SELECT name, shares FROM pondra.recipients ORDER BY name`}
 />
 
@@ -342,9 +399,13 @@ Ends a recipient. Its token stops working at once, and its grants go with it.
 **When to use it:** a company no longer needs its share.
 
 <Ways
-  ours
   sql={`-- The reader's token ends, and its grants with it
     DROP RECIPIENT reader;`}
+  python={`# The reader's token ends, and its grants with it
+    db.drop_recipient("reader")`}
+  javascript={`// The reader's token ends, and its grants with it
+    await db.dropRecipient("reader");`}
+  ours
   after={`SELECT name, shares FROM pondra.recipients ORDER BY name`}
 />
 
@@ -430,9 +491,13 @@ Takes a table out of the share. Every recipient loses it.
 `REVOKE SELECT ON TABLE t FROM SHARE s` takes it out the same way.
 
 <Ways
-  ours
   sql={`-- The UK orders leave the partners share, for everyone
     ALTER SHARE partners REMOVE TABLE orders_uk;`}
+  python={`# The UK orders leave the partners share, for everyone
+    db.alter_share("partners", remove_table="orders_uk")`}
+  javascript={`// The UK orders leave the partners share, for everyone
+    await db.alterShare("partners", { removeTable: "orders_uk" });`}
+  ours
   after={`SELECT share, shared_as FROM pondra.shares ORDER BY share, shared_as`}
 />
 
@@ -452,9 +517,16 @@ Takes a share away from one recipient. The other recipients keep theirs.
 **When to use it:** one company's contract has ended, and the others go on reading.
 
 <Ways
-  ours
   sql={`-- Lee's company may no longer read the partners share
     REVOKE SELECT ON SHARE partners FROM RECIPIENT lee_co;`}
+  python={`# Lee's company may no longer read the partners share
+    db.revoke("select", on="share partners", from_="recipient lee_co")`}
+  javascript={`// Lee's company may no longer read the partners share
+    await db.revoke("select", {
+      on: "share partners",
+      from: "recipient lee_co",
+    });`}
+  ours
   after={`SELECT name, shares FROM pondra.recipients ORDER BY name`}
 />
 
@@ -474,9 +546,13 @@ Ends a share and its grants. The tables it held stay in the lake, but no recipie
 **When to use it:** a share is no longer offered to anyone.
 
 <Ways
-  ours
   sql={`-- The europe share is no longer offered
     DROP SHARE europe;`}
+  python={`# The europe share is no longer offered
+    db.drop_share("europe")`}
+  javascript={`// The europe share is no longer offered
+    await db.dropShare("europe");`}
+  ours
   after={`SELECT share, shared_as FROM pondra.shares ORDER BY share, shared_as`}
 />
 

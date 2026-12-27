@@ -461,9 +461,9 @@ impl Automaton {
             return 0;
         }
         // (a look's `(?i)` folds case as Unicode does, where `ſ` is an `s` and `K` (the Kelvin sign) a `k`: a text with
-        // either fires every pass, so a trigger stays a superset of its look)
+        // either fires every pass that has a trigger, so a trigger stays a superset of its look)
         if !sql.is_ascii() && sql.contains(['\u{17F}', '\u{212A}']) {
-            return u128::MAX;
+            return self.what.iter().fold(0, |all, (_, _, bits)| all | bits);
         }
         let b = sql.as_bytes();
         let word = |i: usize| b.get(i).is_some_and(|c| in_word(*c));
@@ -611,6 +611,7 @@ pub mod tests {
         assert_eq!(fired("SELECT (x) -- .a"), Vec::<usize>::new(), "a line comment to the end");
         assert_eq!(fired("SELECT x::INT"), [1]);
         assert_eq!(fired("SELECT \u{17F}ample"), [0, 1, 2], "Unicode's case folding: every pass");
+        assert_eq!(s.fired("SELECT '\u{212A}'"), Fired(0b111), "and no bit past the last pass's: `Wants::any` goes by the bits");
         assert_eq!(fired("SELECT TOP 1 x"), [2]);
         assert_eq!(s.fired("SELECT 1"), Fired(0));
     }
@@ -714,8 +715,11 @@ pub mod tests {
         let strings = regex::Regex::new(r#"(?s)r#"(.*?)"[#]|"""(.*?)"""|"((?:[^"\\\n]|\\.)*)""#).unwrap();
         let unescape = |s: &str| s.replace("\\n", "\n").replace("\\t", "\t").replace("\\\"", "\"").replace("\\'", "'").replace("\\\\", "\\");
         let mut out = BTreeSet::new();
+        // (`INTERVAL (3) DAY`, which the front writes with no brackets before any parse, `friendly::units`: GenericDialect reads the type
+        // INTERVAL(3) and a value DAY, and prints it without the 3)
+        let counted = regex::Regex::new(r"(?i)\binterval\s*\(\s*\d+\s*\)\s*['a-z]").unwrap();
         let mut take = |t: String| {
-            if starts.is_match(&t) && t.len() < crate::parsed::LONGEST {
+            if starts.is_match(&t) && t.len() < crate::parsed::LONGEST && !counted.is_match(&t) {
                 out.insert(t);
             }
         };

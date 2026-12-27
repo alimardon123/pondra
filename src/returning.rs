@@ -8,16 +8,18 @@
 //! as Postgres refuses it. Each path that works its rows out on this node hands them over: an INSERT through the log
 //! (`write::run_listed`), a keyed table's write on its own (`txn::autocommit`), a statement in a transaction
 //! (`txn::statement`) and a temporary table's write (`temp::statement`). A change the leader would work out (an append
-//! table's UPDATE or DELETE, a MERGE or ON CONFLICT that isn't a one-row upsert of one key, a table with a UNIQUE:
+//! table's UPDATE or DELETE, a MERGE or ON CONFLICT that isn't an upsert by its keys, a table with a UNIQUE:
 //! `write::changes`) runs as a transaction of its own instead (`txn::alone`), so its rows are worked out here, where they
 //! can be returned, and still land in one commit. A job sent again writes nothing, and its first answer's rows aren't kept,
 //! so it is refused by name (55000) rather than answered with no rows.
+
+pub(crate) mod joined;
 
 use crate::app::App;
 use crate::write::Stmt;
 use anyhow::{bail, Context, Result};
 use datafusion::arrow::compute::concat_batches;
-use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::sql::sqlparser::ast::{self, Expr, SelectItem, Statement};
 use serde_json::Value;
@@ -27,6 +29,11 @@ use std::sync::{Arc, Mutex};
 
 /// The name the written rows go by in a query over them (`answer`).
 const ROWS: &str = "__returning";
+
+/// Postgres's column of who last locked a row: 0 in one an INSERT adds and in an UPDATE's new row, and no 0 in one its ON CONFLICT DO
+/// UPDATE changes or a DELETE takes, so `RETURNING (xmax = 0) AS inserted` tells an upsert's two outcomes apart. RETURNING alone
+/// has it here.
+const XMAX: &str = "xmax";
 
 /// A write with RETURNING, taken apart.
 pub struct Returning {
@@ -54,6 +61,8 @@ struct Waiting {
     shown: SchemaRef,
     scope: crate::rights::Scope,
     kind: Kind,
+    /// Do the items ask for `xmax`?
+    xmax: bool,
     answer: Mutex<Option<RecordBatch>>,
 }
 
@@ -89,10 +98,26 @@ pub async fn wrote(old: &[RecordBatch], new: &[RecordBatch]) -> Result<()> {
         Kind::Delete => old,
         Kind::Insert | Kind::Update => new,
     };
-    let rows = rows.iter().map(|b| crate::query::conform(b, &w.shown)).collect::<Result<Vec<_>>>()?;
-    let answered = Box::pin(answer(&w.app, &w.items, concat_batches(&w.shown, &rows)?, &w.scope)).await?;
+    let shown = rows.iter().map(|b| crate::query::conform(b, &w.shown)).collect::<Result<Vec<_>>>()?;
+    let whole = concat_batches(&w.shown, &shown)?;
+    let rows = if w.xmax { with_xmax(whole, w.kind, rows)? } else { whole };
+    let answered = Box::pin(answer(&w.app, &w.items, rows, &w.scope)).await?;
     *w.answer.lock().unwrap() = Some(answered);
     Ok(())
+}
+
+/// `rows` with an `xmax` after their columns: what a write of `kind` wrote, `of` as it was handed over, a row an INSERT adds with no
+/// id yet and one it changes with its own (`txn::tally` counts them so).
+fn with_xmax(rows: RecordBatch, kind: Kind, of: &[RecordBatch]) -> Result<RecordBatch> {
+    use datafusion::arrow::array::{Array, ArrayRef, Int64Array};
+    let locked = |b: &RecordBatch, row: usize| match kind {
+        Kind::Insert => b.column_by_name(crate::text::ROW_ID).is_some_and(|ids| ids.is_valid(row)),
+        Kind::Update => false,
+        Kind::Delete => true,
+    };
+    let xmax = of.iter().flat_map(|b| (0..b.num_rows()).map(move |row| i64::from(locked(b, row)))).collect::<Vec<_>>();
+    let fields = rows.schema().fields().iter().cloned().chain([Arc::new(Field::new(XMAX, DataType::Int64, false))]).collect::<Vec<_>>();
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), rows.columns().iter().cloned().chain([Arc::new(Int64Array::from(xmax)) as ArrayRef]).collect())?)
 }
 
 /// `sql` as a write with RETURNING, if it is one.
@@ -123,7 +148,7 @@ pub fn of(sql: &str) -> Option<Returning> {
     let parts: Vec<String> = crate::text::object(&name).split('.').map(String::from).collect();
     let mut names: Vec<Vec<String>> = (0..parts.len()).map(|i| parts[i..].to_vec()).collect();
     names.extend(alias);
-    Some(Returning { write: crate::text::sql(&statement), items, names, kind, joined })
+    Some(Returning { write: crate::text::text_kept(vec![statement]), items, names, kind, joined }) // (its parse kept: `parsed`)
 }
 
 impl Returning {
@@ -134,6 +159,14 @@ impl Returning {
             Kind::Update => "UPDATE",
             Kind::Delete => "DELETE",
         })
+    }
+
+    /// The WITH that answers it, where it shows a column of a table beside its own (`joined.rs`).
+    pub async fn joined(&self, app: &App, scope: &crate::rights::Scope) -> Result<Option<joined::Joined>> {
+        if !self.joined {
+            return Ok(None);
+        }
+        Box::pin(joined::of(app, self, scope)).await
     }
 
     fn word(&self) -> &'static str {
@@ -171,6 +204,39 @@ impl Returning {
         });
         items
     }
+
+    /// The items as `items` gives them, and whether one asks for `xmax`, which is no column of the table (`shown`). A `*` leaves it
+    /// out, as Postgres's does.
+    fn asked(&self, shown: &Schema) -> (Vec<SelectItem>, bool) {
+        let mut items = self.items();
+        let asks = |e: &Expr| match e {
+            Expr::Identifier(i) => crate::text::ident(i) == XMAX,
+            Expr::CompoundIdentifier(p) => p.len() == 2 && p[0].value == ROWS && crate::text::ident(&p[1]) == XMAX,
+            _ => false,
+        };
+        let found = crate::walk::visit_expressions_mut(&mut items, |e| if asks(e) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) });
+        if found.is_continue() || shown.index_of(XMAX).is_ok() {
+            return (items, false);
+        }
+        for item in &mut items {
+            if let SelectItem::Wildcard(o) = item {
+                let mut out = match o.opt_exclude.take() {
+                    None => vec![],
+                    Some(ast::ExcludeSelectItem::Single(one)) => vec![one],
+                    Some(ast::ExcludeSelectItem::Multiple(all)) => all,
+                };
+                out.push(ast::ObjectName::from(vec![ast::Ident::new(XMAX)]));
+                o.opt_exclude = Some(ast::ExcludeSelectItem::Multiple(out));
+            }
+        }
+        (items, true)
+    }
+
+    /// No rows of a table whose columns are `shown`, as the items read them.
+    fn nothing(&self, shown: &SchemaRef, xmax: bool) -> Result<RecordBatch> {
+        let none = RecordBatch::new_empty(shown.clone());
+        if xmax { with_xmax(none, self.kind, &[]) } else { Ok(none) }
+    }
 }
 
 /// What a write sent again under its job is refused with: it wrote its rows, and they went with its first answer. A script's
@@ -184,8 +250,8 @@ pub async fn run(app: &App, r: &Returning, files: bool, by: &crate::auth::Princi
     let stmt = parsed(r)?;
     crate::rights::may_write(by, &stmt)?;
     let (table, shown) = target(app, r, &stmt).await?;
-    let items = r.items();
-    let empty = answer(app, &items, RecordBatch::new_empty(shown.clone()), &by.scope).await?; // (a wrong item refuses the write, as Postgres refuses it)
+    let (items, xmax) = r.asked(&shown);
+    let empty = answer(app, &items, r.nothing(&shown, xmax)?, &by.scope).await?; // (a wrong item refuses the write, as Postgres refuses it)
     if PROMISED.try_with(|told| !told(&empty.schema())).unwrap_or(false) {
         return Err(changed());
     }
@@ -194,7 +260,7 @@ pub async fn run(app: &App, r: &Returning, files: bool, by: &crate::auth::Princi
     if !crate::temp::own(&stmt) {
         crate::rights::may_via(by, crate::rights::Action::SelectAll, crate::rights::Object::Table(&table), crate::rights::Via::Sql)?;
     }
-    let waiting = Arc::new(Waiting { app: app.clone(), items, shown, scope: by.scope.clone(), kind: r.kind, answer: Mutex::new(None) });
+    let waiting = Arc::new(Waiting { app: app.clone(), items, shown, scope: by.scope.clone(), kind: r.kind, xmax, answer: Mutex::new(None) });
     let out = WAITING.scope(waiting.clone(), write(app, r, &table, stmt, job.clone(), files, by)).await?;
     if out["duplicate"] == true {
         // A job sent again writes nothing, and its first answer's rows aren't kept: no rows would read as nothing written.
@@ -207,9 +273,13 @@ pub async fn run(app: &App, r: &Returning, files: bool, by: &crate::auth::Princi
 
 /// The columns the answer will have, worked out without writing (a Postgres Describe).
 pub async fn columns(app: &App, r: &Returning, scope: &crate::rights::Scope) -> Result<SchemaRef> {
+    if let Some(joined) = r.joined(app, scope).await? {
+        return Box::pin(joined.columns(app, scope)).await;
+    }
     let stmt = parsed(r)?;
     let (_, shown) = target(app, r, &stmt).await?;
-    Ok(answer(app, &r.items(), RecordBatch::new_empty(shown), scope).await?.schema())
+    let (items, xmax) = r.asked(&shown);
+    Ok(answer(app, &items, r.nothing(&shown, xmax)?, scope).await?.schema())
 }
 
 fn parsed(r: &Returning) -> Result<Stmt> {
@@ -222,7 +292,7 @@ fn parsed(r: &Returning) -> Result<Stmt> {
 }
 
 /// The write, run where its rows are worked out on this node: as it always runs, or, for a change the leader would work out
-/// (`write::changes`; a one-row upsert of one key is not one, an UPDATE or DELETE of more rows than row locks are taken for is,
+/// (`write::changes`; an upsert by its keys is not one, an UPDATE or DELETE of more rows than row locks are taken for is,
 /// `locks::Wide`), as a transaction of its own (`txn::alone`).
 async fn write(app: &App, r: &Returning, table: &str, stmt: Stmt, job: Option<String>, files: bool, by: &crate::auth::Principal) -> Result<Value> {
     let leaders = match &stmt {
@@ -249,14 +319,21 @@ async fn write(app: &App, r: &Returning, table: &str, stmt: Stmt, job: Option<St
     crate::txn::alone(app, &r.write, stmt, job, files, by).await
 }
 
-/// The table a write changes, as the lake names it, and its columns as RETURNING sees them: as SQL names them, with no
-/// system columns and no `_deleted`, as `*` reads them. What it can't answer for is refused by name.
+/// A write's table and its columns as SQL names them, with no system columns and no `_deleted`, as `*` reads them. What it can't
+/// answer for is refused by name.
 async fn target(app: &App, r: &Returning, stmt: &Stmt) -> Result<(String, SchemaRef)> {
     let table = stmt.table();
     if r.joined && r.items.iter().any(|i| matches!(i, SelectItem::Wildcard(_))) {
-        // (Postgres's `*` is both tables' columns, and the rows a write hands over (`wrote`) are its own table's alone)
+        // (Postgres's `*` is both tables' columns, and the rows a write hands over (`wrote`) are its own table's alone: `joined` answers
+        // the others, but not of a statement it doesn't take apart)
         return Err(crate::codes::coded("0A000", format!("{} … RETURNING * answers the other table's columns too, which isn't supported yet: write RETURNING {table}.* for {table}'s own", r.word())));
     }
+    target_of(app, r, stmt).await
+}
+
+/// `target`, whatever its items ask of the tables beside it.
+async fn target_of(app: &App, r: &Returning, stmt: &Stmt) -> Result<(String, SchemaRef)> {
+    let table = stmt.table();
     // (SQL's order)
     let shown = |meta: &crate::store::TableMeta| -> Result<SchemaRef> { Ok(Arc::new(Schema::new(meta.sql_schema()?.fields().iter().filter(|f| f.name().as_str() != "_deleted").cloned().collect::<Vec<_>>()))) };
     if crate::temp::own(stmt) {

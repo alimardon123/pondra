@@ -23,6 +23,16 @@
    "-e",
    "ENV"
   ],
+  "pondra approve": [
+   "--env",
+   "--lake",
+   "--note",
+   "--project",
+   "--token",
+   "--url",
+   "-e",
+   "ID"
+  ],
   "pondra branch": [
    "--delete",
    "--env",
@@ -346,6 +356,7 @@
   "HEAD /v1/namespaces/{ns}/tables/{table}",
   "POST /append/{name}",
   "POST /apply",
+  "POST /approve",
   "POST /capture",
   "POST /databases",
   "POST /databases/{name}/undrop",

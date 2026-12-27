@@ -16,7 +16,7 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `math.fsum` on every node; `cargo test --lib fvar::`.
 63. **DataFusion settings that have their own switches are changed through `set`**
    (`enable_dynamic_filter_pushdown`): assigning the umbrella field left the joins' own switch on,
-   and a changed table's anti-join, planned with its dynamic filter built, failed when the query
+   and a changed table's anti-join (a filter since ADR-180), planned with its dynamic filter built, failed when the query
    around it swapped its sides (`harness.py changes`' spread query fell back to one node).
 114. **An async function works wherever SQL's own do** (`optimize::AsyncBelow`): in a GROUP BY,
    an ORDER BY, a window or a COUNT(DISTINCT), a projection below computes it. A spread plan
@@ -26,10 +26,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 133. **A time without seconds is a timestamp** (`optimize::seconds`): the `Seconds` optimizer rule
    gives a literal DataFusion would cast its `:00` before it is folded, and `query::strict` does
    the same for rows being written. `harness.py found`.
-140. **`to_timestamp` answers a TIMESTAMP with no zone in a session in UTC, a TIMESTAMPTZ in any other**
-   (`optimize::register_zoned` re-makes DataFusion's function with `naive()` config, and again in
-   `with_updated_config`): a TIMESTAMP is the session's clock (507), and what it was given is an instant
-   (ADR-086). Text naming a zone is converted to UTC. `harness.py found`, `tests/forms/zones.slt`.
+140. **`to_timestamp` answers a TIMESTAMPTZ of microseconds in every session**, as Postgres's and DuckDB's does; `to_timestamp_seconds`,
+   `_millis`, `_micros`, `_nanos` and `from_unixtime` a TIMESTAMP with no zone in a session in UTC, a TIMESTAMPTZ in any
+   other (`optimize::register_zoned` re-makes DataFusion's functions with `naive()` config, and again in
+   `with_updated_config`): a TIMESTAMP is the session's clock (507), and what they were given is an instant
+   (ADR-086). Text naming a zone is converted to UTC. `harness.py found`, `tests/forms/zones.slt`, `to_timestamp.slt`.
 190. **Spark's functions never change DataFusion's answers by default** (`store::spark`): only
    names DataFusion doesn't have are registered. Spark's versions of shared names come only with
    `SET language = 'spark'` (`datafusion.sql_parser.dialect = 'spark' | 'databricks'` is the same setting, `set::language_named`), or under names of
@@ -166,8 +167,9 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    answers are the same (`logs/round36/keys-below-2026-11-02.txt`). Not on a spread query's slices as they are
    planned; `KeysBelow::in_step` takes a shuffled query's step's own plan, whose exchanges are its leaves.
    A join built in parts from a whole table, with no `KeysExec` on its probe side, is given a filter that holds nothing
-   (`idle_keys.rs`, the next rule): its own would be a `CASE` over the partitions, which no scan can skip by, and every
-   partition would wait for the others to make it (TPC-H q9: 157 ms with it, 124 without, from memory). A build side with
+   (`idle_keys.rs`, the next rule): its own would be a range of all its keys, which few scans can skip by where that is a whole table's, and a look in
+   one table of their bits (ADR-192: a key that is in is always found, whatever part built it; the crate's
+   `a_filter_of_all_parts_keeps_what_meets_one`), and every partition would wait for the others to make it (TPC-H q9: 157 ms with it, 124 without, from memory). A build side with
    a filter, or one collected whole, keeps its own.
    `cargo test --lib keys_below::`, `cargo test --lib idle_keys::`
 438. **An OR of ranges of one column that meet is one range** (`or_ranges.rs`): `(q >= 1 AND q <= 11) OR (q >= 10 AND
@@ -272,7 +274,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    their own (a sign of many: TPC-DS q01's customers by store go on after one batch), at a batch with a longer
    text where the tables' counts don't say that there are 16 rows for each group (or its texts are too much to keep), or
    where the memory pool refuses the table's growth, the groups so far go up as they are and the rest of the input, that
-   batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds to its own: a partial aggregate may send a group up twice, and the final one merges them. `FewGroups`, last of the
+   batch first, goes to DataFusion's partial aggregate, whose numbers EXPLAIN ANALYZE adds to its own: a partial aggregate may send a group up twice, and the final one merges them.
+   Until then, while nearly every row is a group of its own (`Alone`), each goes up as the state its values alone make, ungrouped
+   (`alone` in EXPLAIN ANALYZE): nine in ten of a batch's first 256 rows, and eight in ten of the rows so far of a thousand keys,
+   counted over all batches, since groups that come round again and again look so in each batch. `FewGroups`, last of the
    physical rules, does so for a partial aggregate of one grouping set over input in no order, with no limit, no dynamic
    filter and no DISTINCT or ordered aggregate (a key that a filter gives one value in every row is no order: our DataFusion's
    `AggregateExec` leaves it out, where the published one finds such input's groups a row at a time: TPC-DS q78 0.70 of the time, q39
@@ -314,12 +319,17 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    the sorts are placed (after is too late: a top-N whose sort looked needless is a LIMIT by then). `TrueOrders` has
    them say it once more before the check, since a rule that makes such a step anew takes it back. A plan that misses a
    sort gets it at the check (`Met`), where it was refused. An operator of ours that puts out NULLs or repeats rows says
-   so in its own properties. `cargo test --lib true_orders::`, tests/forms/true_orders.slt
+   so in its own properties. And one value in each partition isn't one in all: a UNION ALL whose branches each write a
+   label says nothing of it while the sorts are placed, or a top-N by `label, x` keeps rows by `x` alone (its partitions
+   share one bound); and partitions merged by one order are in no other (`SortPreservingMergeExec`, in the copy of
+   DataFusion). `cargo test --lib true_orders::`, tests/forms/true_orders.slt; the merge's own test is
+   `test_merged_rows_have_the_order_they_are_merged_by`, in the copy's workspace
 655. **The rows of a LIMIT and an OFFSET are cut by their own order, and then sorted by another** (`cut_first.rs`).
    `EnsureRequirements` hands a sort down through every step that keeps its input's order, a limit too, which then cuts
    other rows: `SELECT * FROM (SELECT * FROM t ORDER BY a OFFSET 6) q ORDER BY b` left out the first six by `b`. `Placed`
    (522) places the sorts of a limit below an order that is asked for by itself, and hands the rule one step with nothing
-   below it. A step of ours that leaves rows out by the order they come in asks for that order (`required_input_ordering`),
+   below it; so too for a sort that has its LIMIT (`ORDER BY y LIMIT 100` below `ORDER BY y, x` merged by `y` alone, and
+   nothing sorted by `x`). A step of ours that leaves rows out by the order they come in asks for that order (`required_input_ordering`),
    or is held so too. Nor does the rule see the steps over a sort that the answer or a limit takes the rows of: `SELECT
    upper(name) FROM (SELECT * FROM t ORDER BY a) q` dealt them out to every core, and gave them as they came. A test of an
    order needs more rows than one batch, or batches of two. `cargo test --lib cut_first::`, tests/forms/cut_first.slt
@@ -510,6 +520,12 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    cut a grouping before its join). Its filter gives the same rows each time (`random() < 0.5` is another draw), and the keys
    match as the join's do: under `IS NOT DISTINCT FROM` a NULL key's group is kept.
    `cargo test --release --lib a_few_keys_cut_a_big_table_before_its_join`, and `tests/forms/distinct_from.slt`
+674. **The groups a LIMIT picks before they are made are the same in every partition, and every row of theirs counts** (ADR-196,
+   `any_groups.rs`). One first batch picks them, for all partitions of one step, before any row is dropped; a step made anew (a recursive
+   query's next round) picks anew. Never in a spread query's slice: each node would pick its own, so the rule leaves those plans and `spmd::spread` refuses
+   the step. Where the first batch has fewer groups than the LIMIT asks for, no row is ever dropped, or fewer than there are would be given.
+   `a_limit_with_no_order_gives_whole_groups`, `every_row_counts_where_the_groups_are_few`, `a_query_that_says_which_groups_is_left_as_it_is`,
+   `few_groups_are_told_by_the_rows_that_bring_no_new_one`
 594. **A set that hands each key on once is only ever a saving** (`keys_once.rs`, ADR-130). The side of a semi, anti or mark join that
    only says which keys are there drops the rows whose key it handed on already. So a key may come twice, and must come once: the
    first row of a key always goes on, a set is let go of (its keys too many, no memory, too few repeats, more keys than the plan

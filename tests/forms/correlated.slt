@@ -2306,6 +2306,170 @@ SELECT o.id, v.c FROM (SELECT id, CASE WHEN id > 5 THEN id ELSE 1.5 END AS k FRO
 statement ok
 DROP TABLE mx
 
+# A HAVING of a value that is no count, over the totals of the rows an outer row finds: some, or none
+statement ok
+CREATE TABLE hvt (id INT, bal INT, kind TEXT)
+
+statement ok
+INSERT INTO hvt VALUES (1, 10, 'a'), (2, 20, 'b'), (3, NULL, 'a'), (NULL, 4, 'c')
+
+query IT
+SELECT id, (SELECT 'k' FROM hvt x WHERE x.id = o.id + 1 HAVING count(*) >= 0) FROM hvt o ORDER BY id
+----
+1 k
+2 k
+3 k
+NULL k
+
+query IT
+SELECT id, (SELECT o.kind FROM hvt x WHERE x.id = o.id + 1 HAVING count(*) >= 0) FROM hvt o ORDER BY id
+----
+1 a
+2 b
+3 a
+NULL c
+
+query II
+SELECT id, (SELECT count(*) + 1 FROM hvt x WHERE x.id = o.id + 1 HAVING count(*) = 0) FROM hvt o ORDER BY id
+----
+1 NULL
+2 NULL
+3 1
+NULL 1
+
+query IT
+SELECT id, (SELECT max(bal) FROM hvt x WHERE x.id = o.id + 1 HAVING count(*) = 0) FROM hvt o ORDER BY id
+----
+1 NULL
+2 NULL
+3 NULL
+NULL NULL
+
+query II
+SELECT id, (SELECT coalesce(max(bal), -1) FROM hvt x WHERE x.id = o.id + 1 HAVING count(*) = 0) FROM hvt o ORDER BY id
+----
+1 NULL
+2 NULL
+3 -1
+NULL -1
+
+query II
+SELECT id, (SELECT coalesce(max(bal), -1) FROM hvt x WHERE x.id = o.id + 1 HAVING max(bal) IS NULL) FROM hvt o ORDER BY id
+----
+1 NULL
+2 -1
+3 -1
+NULL -1
+
+query II
+SELECT id, (SELECT coalesce(max(bal), -1) FROM hvt x WHERE x.id = o.id + 1 HAVING max(bal) IS NOT NULL) FROM hvt o ORDER BY id
+----
+1 20
+2 NULL
+3 NULL
+NULL NULL
+
+query II
+SELECT id, (SELECT coalesce(max(bal), -1) FROM hvt x WHERE x.id = o.id + 1 HAVING count(*) < 2) FROM hvt o ORDER BY id
+----
+1 20
+2 -1
+3 -1
+NULL -1
+
+query II
+SELECT id, (SELECT 1 FROM hvt x WHERE x.id = o.id + 1 HAVING count(*) < 2) FROM hvt o ORDER BY id
+----
+1 1
+2 1
+3 1
+NULL 1
+
+query I
+SELECT id FROM hvt o WHERE (SELECT 1 FROM hvt x WHERE x.id = o.id + 1 HAVING count(*) < 2) = 1 ORDER BY id
+----
+1
+2
+3
+NULL
+
+query I
+SELECT id FROM hvt o WHERE (SELECT 'none' FROM hvt x WHERE x.id = o.id + 1 HAVING count(*) = 0) = 'none' ORDER BY id
+----
+3
+NULL
+
+query I
+SELECT id FROM hvt o WHERE EXISTS (SELECT 1 FROM hvt x WHERE x.id = o.id + 1 HAVING count(*) = 0) ORDER BY id
+----
+3
+NULL
+
+query I
+SELECT id FROM hvt o WHERE 0 IN (SELECT count(*) FROM hvt x WHERE x.id = o.id + 1 HAVING count(*) = 0) ORDER BY id
+----
+3
+NULL
+
+query IT
+SELECT id, (SELECT count(*) FROM hvt x WHERE x.id = o.id + 1 HAVING count(*) > o.bal) FROM hvt o ORDER BY id
+----
+1 NULL
+2 NULL
+3 NULL
+NULL NULL
+
+query II
+SELECT id, (SELECT sum(bal) FROM hvt x WHERE x.id > o.id HAVING count(*) > 1) FROM hvt o ORDER BY id
+----
+1 20
+2 NULL
+3 NULL
+NULL NULL
+
+query IT
+SELECT id, (SELECT 'x' FROM hvt x WHERE x.id > o.id HAVING count(*) < 1) FROM hvt o ORDER BY id
+----
+1 NULL
+2 NULL
+3 x
+NULL x
+
+query II
+SELECT id, (SELECT v FROM (SELECT count(*) AS v FROM hvt x WHERE x.id = o.id + 1) q WHERE v = 0) FROM hvt o ORDER BY id
+----
+1 NULL
+2 NULL
+3 0
+NULL 0
+
+query IT
+SELECT id, (SELECT 'z' FROM (SELECT count(*) AS v FROM hvt x WHERE x.id = o.id + 1) q WHERE v = 0) FROM hvt o ORDER BY id
+----
+1 NULL
+2 NULL
+3 z
+NULL z
+
+query IT
+SELECT id, (SELECT 'z' FROM (SELECT count(*) AS v FROM hvt x WHERE x.id = o.id + 1) q) FROM hvt o ORDER BY id
+----
+1 z
+2 z
+3 z
+NULL z
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT max(bal) AS v FROM hvt x WHERE x.id = o.id + 1) q) FROM hvt o ORDER BY id
+----
+1 1
+2 1
+3 1
+NULL 1
+
+statement ok
+DROP TABLE hvt
+
 # A NOT IN that reads the outer row beside a term that is false whatever the row, as `OR 1 = 2`: whole once that is folded, and
 # a NULL counts among the outer row's values alone (it was refused, as a join of two keys).
 statement ok

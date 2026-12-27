@@ -1,5 +1,5 @@
 //! A cast that gives a value less than it had, as a function of its own (`pondra_narrowed`): a decimal's to fewer decimals
-//! (`CAST(d AS DECIMAL(9, 0))`), one's of 16 digits or more to a float, and a timestamp's to a TIME.
+//! (`CAST(d AS DECIMAL(9, 0))`), one's of 16 digits or more to a float, and a timestamp's to a TIME or a DATE.
 //!
 //! - A filter on it has to ask for the values that round there. DataFusion moves a cast over to the literal it is compared with
 //!   (`CAST(d AS DECIMAL(9, 0)) = 0` as `d = 0.0`), which is right only for a cast that loses nothing: 0.1 and 0.4 were not
@@ -13,8 +13,12 @@
 //! - A timestamp's time of day starts again each day. DataFusion reads any cast of one time to another as keeping the order,
 //!   so a file whose timestamps went from 22:00 to 01:00 of the next day was skipped for `ts::time > '23:00'`, and rows in
 //!   the order of a timestamp were taken for sorted by its time.
+//! - A timestamp's DATE is asked of the timestamp too: `ts::date = '2026-04-09'` is `ts >= '2026-04-09' AND ts < '2026-04-10'`, by the
+//!   clock of its zone, so files, pages and batches are passed over by it, and no row's day is worked out. A day beside anything but a
+//!   constant (a join's, a top N's, a subquery's) is a plain cast again (`DaysCast`): files are passed over by a cast, not by a function.
 use crate::file_numbers::units;
 use pondra_base::columnar::answered;
+use pondra_base::date_trunc::{days_asked_of, is_day_of};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type, Decimal256Type, Decimal32Type, Decimal64Type, DecimalType, Float32Type, Float64Type};
@@ -24,13 +28,14 @@ use datafusion::logical_expr::expr::{Cast, TryCast};
 use datafusion::logical_expr::interval_arithmetic::Interval;
 use datafusion::logical_expr::preimage::PreimageResult;
 use datafusion::logical_expr::simplify::SimplifyContext;
-use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::logical_expr::{ColumnarValue, Expr, ExprSchemable, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility};
+use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::prelude::SessionContext;
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::sync::{Arc, LazyLock};
 
-/// `pondra_narrowed(x, NULL::t)`: x cast to t, a decimal, a float or a TIME, refused where it doesn't fit; `pondra_try_narrowed`
+/// `pondra_narrowed(x, NULL::t)`: x cast to t, a decimal, a float, a TIME or a DATE, refused where it doesn't fit; `pondra_try_narrowed`
 /// (`lenient`, under a TRY_CAST) gives NULL for it instead. (A float's cast to a decimal is its text's, `decimals`, in `cast_as`.)
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Narrowed {
@@ -48,6 +53,28 @@ pub fn register(ctx: &SessionContext) {
 
 /// The powers of ten a DOUBLE holds exactly.
 const TENS: [f64; 23] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22];
+
+/// A moment's day that no constant was beside, as the cast it was written as: DataFusion skips files and row groups by
+/// `CAST(ts AS DATE) = 5`, which a join's or a top N's filter asks as the query runs, and by no function. (After the simplifier, which
+/// asked the constants' of the moment itself.)
+#[derive(Debug)]
+pub(crate) struct DaysCast;
+
+impl OptimizerRule for DaysCast {
+    fn name(&self) -> &str { "pondra_days_cast" }
+    fn apply_order(&self) -> Option<ApplyOrder> { Some(ApplyOrder::BottomUp) }
+    fn rewrite(&self, plan: LogicalPlan, _: &dyn OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
+        crate::optimize::rewrite_typed(plan, |e| day_of(e).is_some(), |e, _| day_of(e))
+    }
+}
+
+/// The cast that `e`, a `pondra_narrowed` to a DATE, came from (`rounded`).
+fn day_of(e: &Expr) -> Option<Expr> {
+    let Expr::ScalarFunction(f) = e else { return None };
+    let ([x, Expr::Literal(ScalarValue::Date32(None), _)], Some(narrowed)) = (&f.args[..], f.func.inner().downcast_ref::<Narrowed>()) else { return None };
+    let x = Box::new(x.clone());
+    Some(if narrowed.lenient { Expr::TryCast(TryCast::new(x, DataType::Date32)) } else { Expr::Cast(Cast::new(x, DataType::Date32)) })
+}
 
 /// Whether Arrow's cast of a `from` to a `to` gives another value than the text does: a decimal to a float it may miss the float
 /// nearest to (it is right where both the digits and the power of ten they are divided by are exact, and, for a REAL, their
@@ -73,12 +100,51 @@ pub(crate) fn misses(from: &DataType, to: &DataType) -> bool {
 /// nearest to a decimal (`nearest`).
 pub(crate) fn told(c: &ArrayRef, to: &DataType) -> Result<ArrayRef> { if to.is_decimal() { decimals(c, to) } else { nearest(c, to) } }
 
-/// The DOUBLE nearest to `digits` at scale `s`: one division where both are exact, else as the text is read.
+/// The DOUBLE nearest to `digits` at scale `s`: one division where both are exact, two where they tell it (`quotient`), else as the text
+/// is read.
 fn double(digits: i128, s: i8) -> f64 {
-    match usize::try_from(s).ok().and_then(|s| TENS.get(s)) {
+    let at = usize::try_from(s).ok();
+    match at.and_then(|s| TENS.get(s)) {
         Some(ten) if digits.unsigned_abs() <= 1 << f64::MANTISSA_DIGITS => digits as f64 / ten,
-        _ => read(digits, s),
+        _ => at.and_then(|s| WHOLE_TENS.get(s)).and_then(|ten| quotient(digits, *ten)).unwrap_or_else(|| read(digits, s)),
     }
+}
+
+/// Ten to each scale a decimal has, as a float and what that is off by, itself a float.
+const WHOLE_TENS: [(f64, f64); 39] = {
+    let mut tens = [(1.0, 0.0); 39];
+    let (mut ten, mut s) = (1i128, 0);
+    while s < 39 {
+        let near = ten as f64;
+        tens[s] = (near, (ten - near as i128) as f64);
+        s += 1;
+        if s < 39 {
+            ten *= 10;
+        }
+    }
+    tens
+};
+
+/// The float nearest to `digits` over `ten` (of `WHOLE_TENS`), by the division of floats and by what that leaves: long division, with
+/// a float for a digit. None where the two floats beside it are as near as this can tell, as a whole number of 17 digits may lie.
+fn quotient(digits: i128, ten: (f64, f64)) -> Option<f64> {
+    // (what 53 digits of a float leave of the `digits`)
+    let high = digits as f64;
+    let low = (digits - high as i128) as f64;
+    let over = high / ten.0;
+    // (`over * ten.0` and what that is off by, exactly: each in halves of 26 digits, whose products are exact: Dekker, 1971)
+    let halves = |x: f64| {
+        let up = x * 134_217_729.0;
+        let first = up - (up - x);
+        (first, x - first)
+    };
+    let (product, (a, b), (c, d)) = (over * ten.0, halves(over), halves(ten.0));
+    let off = ((a * c - product) + a * d + b * c) + b * d;
+    let more = ((high - product) - off + low - over * ten.1) / ten.0;
+    // (every step after the first division is off by less than 2^-100 of `over`)
+    let doubt = over.abs() * f64::from_bits((1023 - 90) << 52);
+    let (least, most) = (over + (more - doubt), over + (more + doubt));
+    (least == most).then_some(least)
 }
 
 /// The float nearest to `digits` at scale `s`, by its text.
@@ -236,6 +302,9 @@ impl ScalarUDFImpl for Narrowed {
     /// value halfway rounding away from zero. A TRY_CAST's, NULL where a value doesn't fit, says none: its filter keeps the
     /// function.
     fn preimage(&self, args: &[Expr], lit: &Expr, info: &SimplifyContext) -> Result<PreimageResult> {
+        if let Expr::Literal(ScalarValue::Date32(Some(day)), _) = lit {
+            return days_asked_of(&args[0], *day, *day, info);
+        }
         let (Expr::Literal(answer, _), false) = (lit, self.lenient) else { return Ok(PreimageResult::None) };
         if crate::type_names::whole_type(&info.get_data_type(&args[1])?).is_some() {
             return Ok(PreimageResult::None); // (rounded to tens: `answer`'s own unit isn't what it was rounded to)
@@ -291,23 +360,23 @@ fn rounding_to(answer: &ScalarValue, from: &DataType) -> Option<(ScalarValue, Sc
 /// Whether a cast of a `from` to a `to` starts again each day: a timestamp's time.
 fn daily(from: &DataType, to: &DataType) -> bool { matches!((from, to), (DataType::Timestamp(..), DataType::Time32(_) | DataType::Time64(_))) }
 
-/// Whether `e` casts something to a decimal (a constant is as Arrow rounds it, unless it is a float: its text is read), to a float
-/// or to a TIME: what `rounded` may change.
+/// Whether `e` casts something to a decimal (a constant is as Arrow rounds it, unless it is a float: its text is read), to a float,
+/// to a TIME or to a DATE: what `rounded` may change.
 pub(crate) fn may_round(e: &Expr) -> bool {
     matches!(e, Expr::Cast(Cast { field, expr, .. }) | Expr::TryCast(TryCast { field, expr, .. })
-        if matches!(field.data_type(), DataType::Float32 | DataType::Float64 | DataType::Time32(_) | DataType::Time64(_))
+        if matches!(field.data_type(), DataType::Float32 | DataType::Float64 | DataType::Time32(_) | DataType::Time64(_) | DataType::Date32)
             || field.data_type().is_decimal() && !matches!(expr.as_ref(), Expr::Literal(v, _) if !misses(&v.data_type(), field.data_type())))
 }
 
 /// A cast of a decimal to one of fewer decimals, or to a float Arrow may miss, or of a float to a decimal, or of a timestamp to a
-/// TIME, as its `pondra_narrowed` (in `casts::Rounds`); a constant's as the float, the decimal or the TIME it is, for what reads a literal.
+/// TIME or a DATE, as its `pondra_narrowed` (in `casts::Rounds`); a constant's as the value it is, for what reads a literal.
 pub(crate) fn rounded(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
     let (value, to, lenient) = match &e {
         Expr::Cast(c) if may_round(&e) => (&c.expr, c.field.data_type(), false),
         Expr::TryCast(c) if may_round(&e) => (&c.expr, c.field.data_type(), true),
         _ => return Ok(Transformed::no(e)),
     };
-    let loses = |from: DataType| misses(&from, to) || daily(&from, to) || scale(&from).zip(scale(to)).is_some_and(|(from, to)| from > to);
+    let loses = |from: DataType| misses(&from, to) || daily(&from, to) || is_day_of(&from, to) || scale(&from).zip(scale(to)).is_some_and(|(from, to)| from > to);
     if !value.get_type(schema).is_ok_and(loses) {
         return Ok(Transformed::no(e));
     }
@@ -348,6 +417,29 @@ mod tests {
                     assert_eq!(first <= given && given < after, rounds_to == answer, "{given} of {from} to {answer} of {to}: {first} up to {after}");
                 }
             }
+        }
+    }
+
+    /// Two divisions give the float that the decimal's text is read as, whatever its digits and scale, but for the few they leave to it;
+    /// halfway between two floats they always do.
+    #[test]
+    fn a_long_decimal_is_divided_to_the_float_its_text_is() {
+        let (mut seed, mut left) = (7u64, 0);
+        for i in 0..400_000usize {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let digits = (i128::from(seed) * 1_000_003 * i128::from(seed >> 33) + i128::from(seed >> 40)) % 10i128.pow(17 + (i % 22) as u32);
+            let s = (i / 22 % 39) as i8;
+            match quotient(digits, WHOLE_TENS[s as usize]) {
+                Some(x) => assert_eq!(x.to_bits(), read::<f64>(digits, s).to_bits(), "{digits}e-{s}"),
+                None => left += 1,
+            }
+            assert_eq!(double(-digits, s).to_bits(), read::<f64>(-digits, s).to_bits(), "-{digits}e-{s}");
+        }
+        assert!(left < 1_000, "{left} of 400,000 left to their text");
+        for halfway in [(1i128 << 53) + 1, (1 << 60) + (1 << 7), 5 * ((1 << 54) + 2)] {
+            let s = i8::from(halfway % 5 == 0);
+            assert_eq!(quotient(halfway, WHOLE_TENS[s as usize]), None, "{halfway}e-{s}");
+            assert_eq!(double(halfway, s), read::<f64>(halfway, s));
         }
     }
 

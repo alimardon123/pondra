@@ -28,21 +28,38 @@ Make one column for each item, and one row for each shop:
     ORDER BY shop;`}
   python={`# One column for each item, one row for each shop
     print(
-        db.sql("""
-        PIVOT sales ON item IN ('cake', 'pie', 'tea')
-        USING sum(amount)
-        GROUP BY shop
-        ORDER BY shop
-        """).rows()
+        db.table("sales")
+        .pivot(
+            "item",
+            index="shop",
+            values="amount",
+            aggregate_function="sum",
+            on_columns=["cake", "pie", "tea"],
+        )
+        .sort("shop")
+        .rows()
     )`}
+  javascript={`// One column for each item, one row for each shop
+    console.log(
+      await db
+        .table("sales")
+        .pivot("item", {
+          index: "shop",
+          values: "amount",
+          aggregateFunction: "sum",
+          onColumns: ["cake", "pie", "tea"],
+        })
+        .sort("shop")
+        .rows(),
+    );`}
   pyspark={`# One column for each item, one row for each shop
-    print(
-        spark.con.sql("""
-        PIVOT sales ON item IN ('cake', 'pie', 'tea')
-        USING sum(amount)
-        GROUP BY shop
-        ORDER BY shop
-        """).rows()
+    (
+        spark.table("sales")
+        .groupBy("shop")
+        .pivot("item", ["cake", "pie", "tea"])
+        .sum("amount")
+        .orderBy("shop")
+        .show()
     )`}
 />
 
@@ -143,21 +160,38 @@ Each value in `IN (…)` makes its own column. The values that are not listed ma
     ORDER BY shop;`}
   python={`# Only cake and tea, with the quantities sold
     print(
-        db.sql("""
-        PIVOT sales ON item IN ('cake', 'tea')
-        USING sum(qty)
-        GROUP BY shop
-        ORDER BY shop
-        """).rows()
+        db.table("sales")
+        .pivot(
+            "item",
+            index="shop",
+            values="qty",
+            aggregate_function="sum",
+            on_columns=["cake", "tea"],
+        )
+        .sort("shop")
+        .rows()
     )`}
+  javascript={`// Only cake and tea, with the quantities sold
+    console.log(
+      await db
+        .table("sales")
+        .pivot("item", {
+          index: "shop",
+          values: "qty",
+          aggregateFunction: "sum",
+          onColumns: ["cake", "tea"],
+        })
+        .sort("shop")
+        .rows(),
+    );`}
   pyspark={`# Only cake and tea, with the quantities sold
-    print(
-        spark.con.sql("""
-        PIVOT sales ON item IN ('cake', 'tea')
-        USING sum(qty)
-        GROUP BY shop
-        ORDER BY shop
-        """).rows()
+    (
+        spark.table("sales")
+        .groupBy("shop")
+        .pivot("item", ["cake", "tea"])
+        .sum("qty")
+        .orderBy("shop")
+        .show()
     )`}
 />
 
@@ -230,21 +264,38 @@ Each aggregate in `USING` makes a column for each value. Its column is named for
     ORDER BY shop, qty;`}
   python={`# One row for each shop and quantity
     print(
-        db.sql("""
-        PIVOT sales ON item IN ('cake', 'pie', 'tea')
-        USING sum(amount)
-        GROUP BY shop, qty
-        ORDER BY shop, qty
-        """).rows()
+        db.table("sales")
+        .pivot(
+            "item",
+            index=["shop", "qty"],
+            values="amount",
+            aggregate_function="sum",
+            on_columns=["cake", "pie", "tea"],
+        )
+        .sort("shop", "qty")
+        .rows()
     )`}
+  javascript={`// One row for each shop and quantity
+    console.log(
+      await db
+        .table("sales")
+        .pivot("item", {
+          index: ["shop", "qty"],
+          values: "amount",
+          aggregateFunction: "sum",
+          onColumns: ["cake", "pie", "tea"],
+        })
+        .sort("shop", "qty")
+        .rows(),
+    );`}
   pyspark={`# One row for each shop and quantity
-    print(
-        spark.con.sql("""
-        PIVOT sales ON item IN ('cake', 'pie', 'tea')
-        USING sum(amount)
-        GROUP BY shop, qty
-        ORDER BY shop, qty
-        """).rows()
+    (
+        spark.table("sales")
+        .groupBy("shop", "qty")
+        .pivot("item", ["cake", "pie", "tea"])
+        .sum("amount")
+        .orderBy("shop", "qty")
+        .show()
     )`}
 />
 
@@ -275,19 +326,36 @@ alphabetical order.
     ORDER BY shop;`}
   python={`# One column for each item the data holds
     print(
-        db.sql("""
-        PIVOT sales ON item USING sum(amount)
-        GROUP BY shop
-        ORDER BY shop
-        """).rows()
+        db.table("sales")
+        .pivot(
+            "item",
+            index="shop",
+            values="amount",
+            aggregate_function="sum",
+        )
+        .sort("shop")
+        .rows()
     )`}
+  javascript={`// One column for each item the data holds
+    console.log(
+      await db
+        .table("sales")
+        .pivot("item", {
+          index: "shop",
+          values: "amount",
+          aggregateFunction: "sum",
+        })
+        .sort("shop")
+        .rows(),
+    );`}
   pyspark={`# One column for each item the data holds
-    print(
-        spark.con.sql("""
-        PIVOT sales ON item USING sum(amount)
-        GROUP BY shop
-        ORDER BY shop
-        """).rows()
+    (
+        spark.table("sales")
+        .groupBy("shop")
+        .pivot("item")
+        .sum("amount")
+        .orderBy("shop")
+        .show()
     )`}
 />
 
@@ -347,7 +415,36 @@ name them.
 **When to use it:** a grid has a column for each item, and you need one row for each item sold.
 
 <Ways
-  pyspark={`# One row for each item sold, with the item in name
+  sql={`-- One row for each item sold
+    UNPIVOT grid ON cake, pie, tea
+    ORDER BY shop, name;`}
+  python={`# One row for each item sold
+    print(
+        db.table("grid")
+        .unpivot(
+            ["cake", "pie", "tea"],
+            index="shop",
+            variable_name="name",
+            value_name="value",
+        )
+        .drop_nulls("value")
+        .sort("shop", "name")
+        .rows()
+    )`}
+  javascript={`// One row for each item sold
+    console.log(
+      await db
+        .table("grid")
+        .unpivot(["cake", "pie", "tea"], {
+          index: "shop",
+          variableName: "name",
+          valueName: "value",
+        })
+        .dropNulls("value")
+        .sort("shop", "name")
+        .rows(),
+    );`}
+  pyspark={`# One row for each item sold
     (
         spark.table("grid")
         .unpivot(["shop"], ["cake", "pie", "tea"], "name", "value")
@@ -355,18 +452,6 @@ name them.
         .orderBy("shop", "name")
         .show()
     )`}
-  sql={`-- One row for each item sold
-    UNPIVOT grid ON cake, pie, tea
-    ORDER BY shop, name;`}
-  python={`# One row for each item sold
-    print(
-        db.sql("""
-        UNPIVOT grid ON cake, pie, tea
-        ORDER BY shop, name
-        """).rows()
-    )`}
-  javascript={`// One row for each item sold
-    console.log(await db.sql("UNPIVOT grid ON cake, pie, tea ORDER BY shop, name"));`}
 />
 
 ```text
@@ -388,6 +473,36 @@ name them.
 **When to use it:** the names must match the report you send on, such as `item` and `total`.
 
 <Ways
+  sql={`-- The new columns are item and total
+    UNPIVOT grid ON cake, pie, tea
+      INTO NAME item VALUE total
+    ORDER BY shop, item;`}
+  python={`# The new columns are item and total
+    print(
+        db.table("grid")
+        .unpivot(
+            ["cake", "pie", "tea"],
+            index="shop",
+            variable_name="item",
+            value_name="total",
+        )
+        .drop_nulls("total")
+        .sort("shop", "item")
+        .rows()
+    )`}
+  javascript={`// The new columns are item and total
+    console.log(
+      await db
+        .table("grid")
+        .unpivot(["cake", "pie", "tea"], {
+          index: "shop",
+          variableName: "item",
+          valueName: "total",
+        })
+        .dropNulls("total")
+        .sort("shop", "item")
+        .rows(),
+    );`}
   pyspark={`# The new columns are item and total
     (
         spark.table("grid")
@@ -396,22 +511,6 @@ name them.
         .orderBy("shop", "item")
         .show()
     )`}
-  sql={`-- The new columns are item and total
-    UNPIVOT grid ON cake, pie, tea
-      INTO NAME item VALUE total
-    ORDER BY shop, item;`}
-  python={`# The new columns are item and total
-    print(
-        db.sql("""
-        UNPIVOT grid ON cake, pie, tea
-          INTO NAME item VALUE total
-        ORDER BY shop, item
-        """).rows()
-    )`}
-  javascript={`// The new columns are item and total
-    console.log(await db.sql(
-      "UNPIVOT grid ON cake, pie, tea INTO NAME item VALUE total ORDER BY shop, item"
-    ));`}
 />
 
 ```text
@@ -438,13 +537,36 @@ name them.
     FROM grid
     UNPIVOT INCLUDE NULLS (total FOR item IN (cake, pie, tea))
     ORDER BY shop, item;`}
-  pyspark={`# A row for each shop and item, NULL where none was sold
+  python={`# A row for each shop and item, NULL where none was sold
     print(
-        spark.con.sql("""
-        FROM grid
-        UNPIVOT INCLUDE NULLS (total FOR item IN (cake, pie, tea))
-        ORDER BY shop, item
-        """).rows()
+        db.table("grid")
+        .unpivot(
+            ["cake", "pie", "tea"],
+            index="shop",
+            variable_name="item",
+            value_name="total",
+        )
+        .sort("shop", "item")
+        .rows()
+    )`}
+  javascript={`// A row for each shop and item, NULL where none was sold
+    console.log(
+      await db
+        .table("grid")
+        .unpivot(["cake", "pie", "tea"], {
+          index: "shop",
+          variableName: "item",
+          valueName: "total",
+        })
+        .sort("shop", "item")
+        .rows(),
+    );`}
+  pyspark={`# A row for each shop and item, NULL where none was sold
+    (
+        spark.table("grid")
+        .unpivot(["shop"], ["cake", "pie", "tea"], "item", "total")
+        .orderBy("shop", "item")
+        .show()
     )`}
 />
 
@@ -476,13 +598,39 @@ name them.
     FROM grid
     UNPIVOT EXCLUDE NULLS (total FOR item IN (cake, pie, tea))
     ORDER BY shop, item;`}
-  pyspark={`# Only the items that were sold
+  python={`# Only the items that were sold
     print(
-        spark.con.sql("""
-        FROM grid
-        UNPIVOT EXCLUDE NULLS (total FOR item IN (cake, pie, tea))
-        ORDER BY shop, item
-        """).rows()
+        db.table("grid")
+        .unpivot(
+            ["cake", "pie", "tea"],
+            index="shop",
+            variable_name="item",
+            value_name="total",
+        )
+        .drop_nulls("total")
+        .sort("shop", "item")
+        .rows()
+    )`}
+  javascript={`// Only the items that were sold
+    console.log(
+      await db
+        .table("grid")
+        .unpivot(["cake", "pie", "tea"], {
+          index: "shop",
+          variableName: "item",
+          valueName: "total",
+        })
+        .dropNulls("total")
+        .sort("shop", "item")
+        .rows(),
+    );`}
+  pyspark={`# Only the items that were sold
+    (
+        spark.table("grid")
+        .unpivot(["shop"], ["cake", "pie", "tea"], "item", "total")
+        .where(F.col("total").isNotNull())
+        .orderBy("shop", "item")
+        .show()
     )`}
 />
 
@@ -599,12 +747,12 @@ ORDER BY shop, item;
   source splits each shop into one row for each quantity.
 - A cell with no row in the group is NULL. A `count(*)` shows `0` there instead.
 - SQL Server's `PIVOT (… FOR … IN ([cake], …))` with brackets is refused by name: write `IN ('cake', …)`.
-- Python and JavaScript have no pivot or unpivot method, so their examples send the SQL. PySpark's
-  `groupBy().pivot()` raises `NotImplementedError`, so the PIVOT examples send the SQL through `spark.con.sql`.
+- The `pivot` method of Python and JavaScript takes one function. For two of them, as in
+  [several aggregates](#several-aggregates), send the SQL.
 
 ## Related
 
 - [SELECT](/pondra/sql/select/): the `GROUP BY` and the aggregates a pivot uses.
 - [Query](/pondra/guides/query/#short-forms): PIVOT and UNPIVOT among the other forms Pondra takes from DuckDB.
 - [CREATE VIEW](/pondra/sql/create-view/): keep a report with its items named, so its columns stay the same.
-- [PySpark names](/pondra/reference/pyspark/): its `unpivot` and `melt` methods, and why `pivot` raises.
+- [PySpark names](/pondra/reference/pyspark/): its `pivot`, `unpivot` and `melt` methods.

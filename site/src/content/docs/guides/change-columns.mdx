@@ -51,11 +51,18 @@ unless the column has a `DEFAULT`, which gives each of them its value.
 
 **When to use it:** a new field, such as the unit of each reading, that the rows you already have don't fill in.
 
-<Ways sql={`-- Each reading gets a unit column
-ALTER TABLE readings ADD COLUMN unit VARCHAR`} then={`-- The rows, with the new column empty for them
+<Ways
+  sql={`-- Each reading gets a unit column
+ALTER TABLE readings ADD COLUMN unit VARCHAR`}
+  python={`# Each reading gets a unit column
+    db.alter_table("readings", add_column={"unit": "VARCHAR"})`}
+  javascript={`// Each reading gets a unit column
+    await db.alterTable("readings", { addColumn: { unit: "VARCHAR" } });`}
+  then={`-- The rows, with the new column empty for them
 SELECT *
 FROM readings
-ORDER BY sensor`} />
+ORDER BY sensor`}
+/>
 
 ```text
 +--------+-------+--------+------+
@@ -73,11 +80,18 @@ ORDER BY sensor`} />
 
 **When to use it:** a name that no longer says what the column holds.
 
-<Ways sql={`-- The value is in degrees Celsius
-ALTER TABLE readings RENAME COLUMN value TO celsius`} then={`-- The rows, under the new name
+<Ways
+  sql={`-- The value is in degrees Celsius
+ALTER TABLE readings RENAME COLUMN value TO celsius`}
+  python={`# The value is in degrees Celsius
+    db.alter_table("readings", rename_column={"value": "celsius"})`}
+  javascript={`// The value is in degrees Celsius
+    await db.alterTable("readings", { renameColumn: { value: "celsius" } });`}
+  then={`-- The rows, under the new name
 SELECT *
 FROM readings
-ORDER BY sensor`} />
+ORDER BY sensor`}
+/>
 
 ```text
 +--------+---------+--------+
@@ -115,11 +129,18 @@ Any other change writes each value again, cast to the new type.
 
 **When to use it:** a number that has grown past its type, such as a count that is now too big for an `INT`.
 
-<Ways sql={`-- Values may now go past the INT range
-ALTER TABLE readings ALTER COLUMN value TYPE BIGINT`} then={`-- The same values, now as big integers
+<Ways
+  sql={`-- Values may now go past the INT range
+ALTER TABLE readings ALTER COLUMN value TYPE BIGINT`}
+  python={`# Values may now go past the INT range
+    db.alter_table("readings", alter_type={"value": "BIGINT"})`}
+  javascript={`// Values may now go past the INT range
+    await db.alterTable("readings", { alterType: { value: "BIGINT" } });`}
+  then={`-- The same values, now as big integers
 SELECT sensor, value
 FROM readings
-ORDER BY sensor`} />
+ORDER BY sensor`}
+/>
 
 ```text
 +--------+-------+
@@ -157,11 +178,18 @@ SELECT sensor, value FROM readings ORDER BY sensor;
 
 **When to use it:** a field that nothing reads any more.
 
-<Ways sql={`-- The notes are no longer kept
-ALTER TABLE readings DROP COLUMN note`} then={`-- The rows, without the note
+<Ways
+  sql={`-- The notes are no longer kept
+ALTER TABLE readings DROP COLUMN note`}
+  python={`# The notes are no longer kept
+    db.alter_table("readings", drop_column="note")`}
+  javascript={`// The notes are no longer kept
+    await db.alterTable("readings", { dropColumn: "note" });`}
+  then={`-- The rows, without the note
 SELECT *
 FROM readings
-ORDER BY sensor`} />
+ORDER BY sensor`}
+/>
 
 ```text
 +--------+-------+

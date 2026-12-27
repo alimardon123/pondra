@@ -1,0 +1,135 @@
+---
+title: Helm chart values
+description: Every value of Pondra's Helm chart, with its default and what it does.
+---
+
+These are the values of the chart in `deploy/helm/pondra`. [Run on Kubernetes](/pondra/guides/kubernetes/) installs it
+and shows the ones most clusters set. Every value has a default that works, so a file of yours holds only what you
+change:
+
+```yaml norun
+# values.yaml: three nodes on a bucket, and two readers
+lake: s3://my-bucket/lake
+bucket:
+  existingSecret: my-bucket-keys
+resources: {limits: {memory: 8Gi}}
+readers:
+  replicas: 2
+```
+
+```bash norun
+# Install with the file, or change a release that is there
+helm upgrade --install pondra deploy/helm/pondra --values values.yaml
+```
+
+The names below are for a release called `pondra`.
+
+## The lake
+
+| Value | Default | What it does |
+|---|---|---|
+| `lake` | `""` | where the lake is: `s3://bucket/prefix`, `gs://bucket/prefix` or `az://container/prefix`. Empty is the folder `/data/lake`, on the node's own volume or on `sharedStorage` |
+| `bucket.existingSecret` | `""` | a Secret with the bucket's credentials. Its keys are the variables a node reads, such as `AWS_ACCESS_KEY_ID` |
+| `bucket.env` | `{}` | variables for the bucket that are no secret, such as `AWS_REGION` and `AWS_ENDPOINT` |
+| `sharedStorage.existingClaim` | `""` | a ReadWriteMany claim for a folder that several nodes share. Its file system must take file locks |
+| `sharedStorage.subPath` | `lake` | the folder of that claim that holds the lake |
+
+## The nodes
+
+| Value | Default | What it does |
+|---|---|---|
+| `replicas` | `null` | the nodes that write and lead. Unset, it is 3 on a bucket or shared storage, and 1 otherwise |
+| `resources` | `{}` | a node's CPU and memory. Its queries and caches share 72% of the memory limit |
+| `ack` | `auto` | when a write is acknowledged: `durable` once it is in the bucket, `replicated` once `ackReplicas` nodes hold it. `auto` is `replicated` with three nodes or more |
+| `ackReplicas` | `2` | how many nodes hold a write before a `replicated` acknowledgement |
+| `persistence.enabled` | `true` | a volume for each node's `/data`: its cache and its copies of new writes, or the lake itself on one node |
+| `persistence.size` | `20Gi` | the size of that volume |
+| `persistence.storageClass` | `""` | its storage class. Empty is the cluster's default |
+| `persistence.accessModes` | `[ReadWriteOnce]` | how it is mounted |
+| `python.enabled` | `false` | the image with Python, for functions and procedures in Python. Needs `auth.enabled` |
+| `terminationGracePeriodSeconds` | `60` | the time a stopping node has to finish its queries and hand on the lead. Give it 40 at least |
+| `extraArgs` | `[]` | more flags for `pondra serve`, such as `[--tier-secs, "5"]` |
+| `extraEnv` | `[]` | more [environment variables](/pondra/reference/environment/), each with a `name` and a `value` |
+| `extraEnvFrom` | `[]` | Secrets and ConfigMaps whose keys become variables |
+| `extraVolumes` | `[]` | more volumes for the pods |
+| `extraVolumeMounts` | `[]` | where a node mounts them |
+
+## Sign-in and TLS
+
+| Value | Default | What it does |
+|---|---|---|
+| `auth.enabled` | `true` | tokens on every door. The chart makes them once, in the Secret `pondra-tokens` |
+| `auth.existingSecret` | `""` | your own Secret, with `PONDRA_ADMIN_TOKEN`, `PONDRA_WRITE_TOKEN` and `PONDRA_READ_TOKEN` |
+| `secretKey.existingSecret` | `""` | your own Secret with `PONDRA_SECRET_KEY`, which seals the lake's secrets. Empty makes `pondra-key` once |
+| `tls.existingSecret` | `""` | a `kubernetes.io/tls` Secret. With one, every door and every call between nodes takes TLS |
+| `tls.mutual` | `false` | the nodes also show certificates to each other, signed by the Secret's `ca.crt` |
+
+## Doors
+
+HTTP, with the console, is always on at port 8080.
+
+| Value | Default | What it does |
+|---|---|---|
+| `postgres.enabled` | `true` | the Postgres port |
+| `postgres.port` | `5432` | its port on the service |
+| `flight.enabled` | `false` | Arrow Flight |
+| `flight.port` | `8815` | its port on the service |
+| `kafka.enabled` | `false` | the Kafka port, for clients inside the cluster |
+| `kafka.port` | `9092` | its port on the service |
+| `service.type` | `ClusterIP` | the type of the service `pondra`, such as `LoadBalancer` |
+| `service.annotations` | `{}` | annotations for it |
+| `service.loadBalancerSourceRanges` | `[]` | the addresses a load balancer lets in |
+| `ingress.enabled` | `false` | an ingress for HTTP and the console |
+| `ingress.className` | `""` | its ingress class |
+| `ingress.annotations` | `{}` | annotations for it |
+| `ingress.hosts` | `[]` | the names it answers to, such as `[pondra.example.com]` |
+| `ingress.tls` | `[]` | its certificates, as Kubernetes writes them in an ingress |
+
+## Readers
+
+| Value | Default | What it does |
+|---|---|---|
+| `readers.replicas` | `0` | the number of readers. They need a bucket or `sharedStorage` |
+| `readers.resources` | `{}` | a reader's CPU and memory |
+| `readers.autoscaling.enabled` | `false` | an autoscaler sets the number of readers, by their CPU |
+| `readers.autoscaling.minReplicas` | `1` | the fewest it keeps |
+| `readers.autoscaling.maxReplicas` | `10` | the most it starts |
+| `readers.autoscaling.targetCPUUtilizationPercentage` | `70` | the share of their CPU request it aims for |
+| `readers.nodeSelector` | `{}` | the machines readers run on. Empty takes the top-level value, as the next three do |
+| `readers.tolerations` | `[]` | the taints they accept |
+| `readers.affinity` | `{}` | their affinity |
+| `readers.priorityClassName` | `""` | their priority class |
+| `readers.podAnnotations` | `{}` | annotations for their pods, over the top-level `podAnnotations` |
+
+## Where the pods run
+
+| Value | Default | What it does |
+|---|---|---|
+| `antiAffinity` | `preferred` | `preferred` puts nodes on different machines where it can. `required` never puts two on one machine |
+| `affinity` | `{}` | your own affinity, in place of that rule |
+| `nodeSelector` | `{}` | the machines the pods run on |
+| `tolerations` | `[]` | the taints they accept |
+| `topologySpreadConstraints` | `[]` | how nodes and readers spread, such as over zones |
+| `priorityClassName` | `""` | their priority class |
+| `podDisruptionBudget.enabled` | `true` | with more than one node, a drain takes only some away at a time |
+| `podDisruptionBudget.maxUnavailable` | `1` | how many |
+
+## The image and the pods
+
+| Value | Default | What it does |
+|---|---|---|
+| `image.repository` | `ghcr.io/alimardon123/pondra` | the image |
+| `image.tag` | `""` | its tag. Empty is the chart's `appVersion` |
+| `image.pullPolicy` | `IfNotPresent` | when a machine pulls it |
+| `imagePullSecrets` | `[]` | the Secrets for a private registry |
+| `podAnnotations` | `{}` | annotations for every pod |
+| `podLabels` | `{}` | labels for every pod |
+| `podSecurityContext` | the user 65532, not root | the pods' security context |
+| `securityContext` | read-only root, no capabilities | the container's security context |
+| `serviceAccount.create` | `true` | a service account for the pods |
+| `serviceAccount.name` | `""` | its name. Empty is the release's |
+| `serviceAccount.annotations` | `{}` | annotations for it, such as the cloud identity that opens the bucket |
+| `podMonitor.enabled` | `false` | a PodMonitor, so the Prometheus Operator reads each pod's metrics |
+| `podMonitor.interval` | `30s` | how often it reads them |
+| `podMonitor.labels` | `{}` | labels for it, where your Prometheus picks monitors by label |
+| `clusterDomain` | `cluster.local` | the cluster's DNS domain, if yours has another |

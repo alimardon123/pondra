@@ -4,6 +4,7 @@ description: Read a table as it was, put it back, bring back a dropped table, an
 ---
 
 import { Aside } from '@astrojs/starlight/components';
+import Ways from '../../../components/Ways.astro';
 
 Every change to a table keeps the rows it replaced, for a while. So you can read a table as it was, put back what a
 bad change did, and bring back a table you dropped by mistake.
@@ -190,10 +191,17 @@ WHERE name = 'notes';
 +-------+---------------+
 ```
 
-```sql
--- Bring it back, as it was
-UNDROP TABLE notes;
+<Ways
+  sql={`-- Bring it back, as it was
+    UNDROP TABLE notes`}
+  python={`# Bring it back, as it was
+    db.undrop_table("notes")`}
+  javascript={`// Bring it back, as it was
+    await db.undropTable("notes");`}
+  ours
+/>
 
+```sql
 -- Its rows are there again
 SELECT body FROM notes;
 ```
@@ -240,10 +248,15 @@ ORDER BY p.item;
 A table's past is kept for its **retention**: 7 days unless you say otherwise. The retention decides how far back
 `AT` reads, and how long a dropped table stays for `UNDROP`.
 
-```sql
--- Keep the past for two days
-ALTER TABLE prices SET (retention = '2 days');
-```
+<Ways
+  sql={`-- Keep the past for two days
+    ALTER TABLE prices SET (retention = '2 days')`}
+  python={`# Keep the past for two days
+    db.alter_table("prices", set={"retention": "2 days"})`}
+  javascript={`// Keep the past for two days
+    await db.alterTable("prices", { set: { retention: "2 days" } });`}
+  ours
+/>
 
 - An old version stays until a purge rewrites its file, after [`PONDRA_PURGE_ROWS`](/pondra/reference/environment/)
   changed rows wait, or a tenth of the table. It stays for the retention, so `AT` can still read it.

@@ -353,6 +353,24 @@ new query's answer.
       SELECT item, count(*) AS n, sum(qty) AS total
       FROM orders
       GROUP BY item;`}
+  python={`# Sum the quantities instead, under the same name
+    db.view(
+        "spend_by_item",
+        """
+        SELECT item, count(*) AS n, sum(qty) AS total
+        FROM orders
+        GROUP BY item
+        """,
+        materialized=True,
+        replace=True,
+    )`}
+  javascript={`// Sum the quantities instead, under the same name
+    await db.view(
+      "spend_by_item",
+      "SELECT item, count(*) AS n, sum(qty) AS total "
+        + "FROM orders GROUP BY item",
+      { materialized: true, replace: true },
+    );`}
 />
 
 ```text
@@ -373,12 +391,27 @@ to a view that is already there.
 **When to use it:** a setup script runs on every start, and must not fail the second time.
 
 <Ways
-  ours
   sql={`-- Make the view, unless it is already there
     CREATE MATERIALIZED VIEW IF NOT EXISTS spend_by_item AS
       SELECT item, count(*) AS n, sum(amount) AS total
       FROM orders
       GROUP BY item;`}
+  python={`# Make the view, unless it is already there
+    db.view(
+        "spend_by_item",
+        "SELECT item, count(*) AS n, sum(amount) AS total "
+        "FROM orders GROUP BY item",
+        materialized=True,
+        if_not_exists=True,
+    )`}
+  javascript={`// Make the view, unless it is already there
+    await db.view(
+      "spend_by_item",
+      "SELECT item, count(*) AS n, sum(amount) AS total " +
+        "FROM orders GROUP BY item",
+      { materialized: true, ifNotExists: true },
+    );`}
+  ours
 />
 
 ```text
@@ -792,7 +825,8 @@ at once with the rows there are now. After that it moves on the schedule.
 - `AFTER load_orders` moves the view once each listed task has ended well, so readers never see half a load.
   A view that follows a task is never moved by a commit alone.
 - `ALTER MATERIALIZED VIEW v SUSPEND` holds the view still until `ALTER MATERIALIZED VIEW v RESUME`. A view
-  that moves with every commit can't be suspended.
+  that moves with every commit can't be suspended. A view fed by a Kafka topic can, see
+  [Pause a feed](/pondra/guides/kafka/#pause-a-feed).
 
 ## Keeping and checking
 

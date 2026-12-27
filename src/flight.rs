@@ -652,6 +652,55 @@ pub(crate) struct Prepared {
     pub(crate) rows: Vec<Given>,
 }
 
+/// `sql` with each `?` that stands where a value does, JDBC's and ADBC's mark, written as the `$1`, `$2`, … it is bound as
+/// (None: it has none). After a value (a name, a literal, a closed bracket) a `?` is JSONB's operator, and in a
+/// MATCH_RECOGNIZE's PATTERN it says how often: both stay.
+fn numbered(sql: &str) -> Option<String> {
+    use datafusion::sql::sqlparser::{keywords::Keyword as K, tokenizer::Token};
+    if !sql.contains('?') {
+        return None;
+    }
+    let tokens = pondra_base::text::tokens(sql)?;
+    let (mut out, mut from, mut marks) = (String::new(), 0, 0);
+    // (`wanted`: a value stands next; `depth`: the open brackets of a PATTERN)
+    let (mut wanted, mut depth, mut before) = (true, 0, &Token::EOF);
+    for t in tokens.solid() {
+        let pattern = matches!(before, Token::Word(w) if w.quote_style.is_none() && w.keyword == K::PATTERN);
+        match t.token {
+            Token::LParen if pattern || depth > 0 => depth += 1,
+            Token::RParen if depth > 0 => depth -= 1,
+            Token::Placeholder(p) if p == "?" && wanted && depth == 0 => {
+                marks += 1;
+                out.push_str(&sql[from..t.start]);
+                // (`LIMIT?` and `a=?AND b` are as good as with spaces; `LIMIT$1` and `$1AND` are other words)
+                let word = |c: char| c.is_alphanumeric() || c == '_';
+                let (left, right) = (if out.ends_with(word) { " " } else { "" }, if sql[t.end..].starts_with(word) { " " } else { "" });
+                out.push_str(&format!("{left}${marks}{right}"));
+                (from, wanted) = (t.end, false);
+                before = t.token;
+                continue;
+            }
+            _ => {}
+        }
+        wanted = match t.token {
+            // (a word a value comes after; any other, and one after a `.`, is a name)
+            Token::Word(w) if w.quote_style.is_none() && *before != Token::Period => match w.keyword {
+                K::SELECT | K::DISTINCT | K::ALL | K::WHERE | K::HAVING | K::QUALIFY | K::ON | K::AND | K::OR | K::NOT | K::CASE | K::WHEN | K::THEN | K::ELSE => true,
+                K::LIKE | K::ILIKE | K::RLIKE | K::REGEXP | K::SIMILAR | K::TO | K::ESCAPE | K::BETWEEN | K::SYMMETRIC | K::ASYMMETRIC | K::IN | K::DIV | K::XOR => true,
+                K::FROM | K::FOR | K::OF | K::BOTH | K::LEADING | K::TRAILING | K::PLACING | K::BY | K::LIMIT | K::OFFSET | K::RETURNING | K::DEFAULT => true,
+                K::FIRST | K::NEXT => matches!(before, Token::Word(w) if w.keyword == K::FETCH),
+                K::ZONE => matches!(before, Token::Word(w) if w.keyword == K::TIME),
+                _ => false,
+            },
+            Token::Placeholder(p) if p == "?" => true, // (the operator)
+            _ => !sql[..t.end].ends_with(|c: char| c.is_alphanumeric() || "_$'\"`)]}".contains(c)),
+        };
+        before = t.token;
+    }
+    out.push_str(&sql[from..]);
+    (marks > 0).then_some(out)
+}
+
 /// The largest handle Pondra gives (`Prepared::handle`): a FlightInfo carries it twice (its descriptor's and its
 /// ticket's command), and a client reads 4 MB in one message unless told more.
 const HANDLE_MAX: usize = 1 << 20;
@@ -1106,18 +1155,21 @@ impl FlightSqlService for Sql {
     }
 
     async fn do_action_create_prepared_statement(&self, q: ActionCreatePreparedStatementRequest, req: Request<Action>) -> Result<ActionCreatePreparedStatementResult, Status> {
-        // (a statement that takes no values, no `$1`, isn't prepared: refused UNIMPLEMENTED, ADBC sends it as a statement, so
+        // (a statement that takes no values, no `$1` and no `?`, isn't prepared: refused UNIMPLEMENTED, ADBC sends it as a statement, so
         // a query without values keeps its one path, with no Close after it and no transaction kept in a handle across a
         // COMMIT. Refused before the sign-in's check, as `Door` refuses an action it doesn't take)
-        if !statement::takes_values(&q.query) {
-            return Err(refused("0A000", "CreatePreparedStatement: a statement with no $1 isn't prepared; send it as a statement"));
-        }
+        let sql = match (statement::takes_values(&q.query), numbered(&q.query)) {
+            (true, None) => q.query,
+            (false, Some(sql)) => sql,
+            (true, Some(_)) => return Err(refused("42601", "a statement writes its values as $1, $2 or as ?, not both")),
+            (false, None) => return Err(refused("0A000", "CreatePreparedStatement: a statement with no $1 and no ? isn't prepared; send it as a statement")),
+        };
         allowed(&self.0, &req, Role::Read)?;
         // (nothing is planned: its info plans it once its values are bound, as a statement's info does, and ADBC prepares
         // every statement with values it is sent, so a plan here would be a second for each. Its schemas are left out, as
         // the protocol allows)
         let txn = q.transaction_id.map(|id| String::from_utf8_lossy(&id).into_owned());
-        let prepared = Prepared { sql: q.query, txn, params: Given::new(), rows: vec![] };
+        let prepared = Prepared { sql, txn, params: Given::new(), rows: vec![] };
         Ok(ActionCreatePreparedStatementResult { prepared_statement_handle: prepared.handle()?, ..Default::default() })
     }
 
@@ -1473,6 +1525,31 @@ mod tests {
         let handle = rows.handle().expect("a handle");
         assert_eq!(Prepared::of(&handle).expect("an update's").rows.len(), 2);
         assert_eq!(Prepared::query(&handle).err().map(code), Some(Some("0A000".into())), "a query runs one row");
+    }
+
+    /// A `?` is a value where one is wanted, numbered as it comes, and what it was everywhere else: JSONB's operator, a
+    /// pattern's quantifier, a part of a string, a name or a comment.
+    #[test]
+    fn a_question_mark_is_a_value_only_where_one_is_wanted() {
+        for (sent, bound) in [
+            ("SELECT ?", "SELECT $1"),
+            ("INSERT INTO t VALUES (?, ?), (?,?)", "INSERT INTO t VALUES ($1, $2), ($3,$4)"),
+            ("SELECT * FROM t WHERE a = ? AND b > -? OR NOT ?", "SELECT * FROM t WHERE a = $1 AND b > -$2 OR NOT $3"),
+            ("SELECT a FROM t WHERE s LIKE '%'||?||'%' LIMIT ? OFFSET ?", "SELECT a FROM t WHERE s LIKE '%'||$1||'%' LIMIT $2 OFFSET $3"),
+            ("SELECT ?::int + ?, CAST(? AS date), [?], {'a': ?}, f(x => ?)", "SELECT $1::int + $2, CAST($3 AS date), [$4], {'a': $5}, f(x => $6)"),
+            ("UPDATE t SET a = ?, b = CASE WHEN ? THEN ? ELSE ? END WHERE id IN (?, ?)", "UPDATE t SET a = $1, b = CASE WHEN $2 THEN $3 ELSE $4 END WHERE id IN ($5, $6)"),
+            ("SELECT * FROM t WHERE a BETWEEN ? AND ? FETCH FIRST ? ROWS ONLY", "SELECT * FROM t WHERE a BETWEEN $1 AND $2 FETCH FIRST $3 ROWS ONLY"),
+            ("SELECT ts AT TIME ZONE ? FROM t WHERE a BETWEEN SYMMETRIC ? AND ?", "SELECT ts AT TIME ZONE $1 FROM t WHERE a BETWEEN SYMMETRIC $2 AND $3"),
+            ("SELECT * FROM t WHERE a=?AND b=? LIMIT?", "SELECT * FROM t WHERE a=$1 AND b=$2 LIMIT $3"),
+            ("SELECT * FROM t WHERE data ? ? AND t.by ? 'k' AND data->'a' ? ? -- ?", "SELECT * FROM t WHERE data ? $1 AND t.by ? 'k' AND data->'a' ? $2 -- ?"),
+            ("SELECT * FROM t WHERE (data) ?| ? AND data::jsonb ?& ? AND s = '?' AND \"?\" = ?", "SELECT * FROM t WHERE (data) ?| $1 AND data::jsonb ?& $2 AND s = '?' AND \"?\" = $3"),
+            ("SELECT * FROM t MATCH_RECOGNIZE (PATTERN (a b? (c+? | d)?) DEFINE b AS b.x > ?)", "SELECT * FROM t MATCH_RECOGNIZE (PATTERN (a b? (c+? | d)?) DEFINE b AS b.x > $1)"),
+        ] {
+            assert_eq!(numbered(sent).as_deref(), Some(bound));
+        }
+        for none in ["SELECT 1", "SELECT '?'", "SELECT 1 -- ?", "SELECT data ? 'a', data ?| ['a'], \"select\" ? 'b' FROM t", "SELECT * FROM t MATCH_RECOGNIZE (PATTERN (a+? b) DEFINE a AS true)", "SELECT '?"] {
+            assert_eq!(numbered(none), None, "{none}");
+        }
     }
 
     /// The values a DoPut binds to a prepared statement are read past a message with no data (arrow-rs's client sends its

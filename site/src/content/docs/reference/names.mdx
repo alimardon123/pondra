@@ -11,33 +11,53 @@ the same answers. Every client turns into the same SQL, so what works in one wor
 
 ## Reading
 
-| You read | SQL | Python | PySpark | Fallbacks |
-|---|---|---|---|---|
-| Parquet files | `read_parquet` | `db.read_parquet`, `pondra.read_parquet` | `spark.read.parquet` | `parquet_scan`, `db.scan_parquet`, `pondra.scan_parquet` |
-| CSV files | `read_csv` | `db.read_csv`, `pondra.read_csv` | `spark.read.csv` | `read_csv_auto`, `db.scan_csv`, `pondra.scan_csv` |
-| JSON lines | `read_json` | `db.read_json`, `pondra.read_json` | `spark.read.json` | `read_json_auto`, `read_ndjson`, `db.scan_ndjson`, `db.read_ndjson`, `pondra.scan_ndjson`, `pondra.read_ndjson` |
-| A Delta table | `read_delta` | `db.read_delta`, `pondra.read_delta` | `spark.read.format("delta").load` | `delta_scan`, `db.scan_delta`, `pondra.scan_delta` |
-| An Iceberg table | `read_iceberg` | `db.read_iceberg`, `pondra.read_iceberg` | `spark.read.format("iceberg").load` | `iceberg_scan`, `db.scan_iceberg`, `pondra.scan_iceberg` |
-| A lake's table | `FROM t` | `db.table`, `pondra.table` | `spark.table`, `spark.read.table` | |
+One name reads a format everywhere. In SQL it is a table function, `read_csv('sales.csv')`. In Python it is a method of
+the connection, `db.read_csv("sales.csv")`, and `pondra.read_csv` inside a Pondra function or procedure, on the
+connection its code has. JavaScript and PySpark write it their own way:
+
+| You read | SQL and Python | JavaScript | PySpark |
+|---|---|---|---|
+| Parquet files | `read_parquet` | `db.readParquet` | `spark.read.parquet` |
+| CSV files | `read_csv` | `db.readCsv` | `spark.read.csv` |
+| JSON lines | `read_json` | `db.readJson` | `spark.read.json` |
+| Delta table | `read_delta` | `db.readDelta` | `spark.read.format("delta")` |
+| Iceberg table | `read_iceberg` | `db.readIceberg` | `spark.read.format("iceberg")` |
+| Lake table | `FROM t`, `db.table` | `db.table` | `spark.table` |
+
+After `format(…)`, PySpark's `load(path)` reads it. `spark.read.table` is `spark.table` too.
 
 ## Writing
 
-| You write | SQL | Python (on a frame) | PySpark | Fallbacks |
-|---|---|---|---|---|
-| Parquet files | `COPY … TO (FORMAT parquet)` | `frame.write_parquet` | `df.write.parquet` | `frame.sink_parquet` |
-| CSV files | `COPY … TO (FORMAT csv)` | `frame.write_csv` | `df.write.csv` | `frame.sink_csv` |
-| JSON lines | `COPY … TO (FORMAT json)` | `frame.write_json` | `df.write.json` | `frame.sink_ndjson`, `frame.write_ndjson` |
-| A Delta table | `COPY … TO (FORMAT delta)` | `frame.write_delta` | `df.write.format("delta").save`, `df.write.delta` | |
-| An Iceberg table | `COPY … TO (FORMAT iceberg)` | `frame.write_iceberg` | `df.write.format("iceberg").save` | |
-| A lake's table | `INSERT INTO t …`, `CREATE TABLE t AS …` | `frame.write_table`, `db.write_table` | `df.write.saveAsTable`, `df.write.insertInto` | |
+SQL writes files with `COPY … TO 'path' (FORMAT parquet)`, or `csv`, `json`, `delta` and `iceberg`. The others write a
+frame, which is what `db.table` and `db.read_*` return:
 
-`db` is a connection (`pondra.connect(url)` or `pondra.connect(dir)`), and `pondra.read_*` uses the
-connection Python code has inside a Pondra function or procedure. A `frame` is what `db.table`
-and `db.read_*` return. See the [Python](/pondra/reference/python/) and
-[frames](/pondra/reference/frames/) references.
+| You write | Python | JavaScript | PySpark |
+|---|---|---|---|
+| Parquet files | `df.write_parquet` | `df.writeParquet` | `df.write.parquet` |
+| CSV files | `df.write_csv` | `df.writeCsv` | `df.write.csv` |
+| JSON lines | `df.write_json` | `df.writeJson` | `df.write.json` |
+| Delta table | `df.write_delta` | `df.writeDelta` | `df.write.delta` |
+| Iceberg table | `df.write_iceberg` | `df.writeIceberg` | `df.write.format("iceberg")` |
+| Lake table | `df.write_table` | `df.writeTable` | `df.write.saveAsTable` |
 
-**JavaScript** has nodejs-polars' names: `db.readParquet`, `db.readCsv` and the rest, and a frame's `writeParquet`,
-`writeTable` and the rest ([frames](/pondra/reference/javascript/#frames)). SQL's names go through `db.sql`.
+After `format(…)`, PySpark's `save(path)` writes it. A lake's table takes rows in SQL with `INSERT INTO t …` or
+`CREATE TABLE t AS …`, in Python also with `db.write_table`, and in PySpark also with `df.write.insertInto`.
+
+The [Python](/pondra/reference/python/), [frames](/pondra/reference/frames/),
+[JavaScript](/pondra/reference/javascript/#frames) and [PySpark](/pondra/reference/pyspark/) references have each name's
+options.
+
+## Fallbacks
+
+These are the names of other tools for the same things. In Python, a name that reads is on `db` and on `pondra`:
+
+| For | DuckDB's, in SQL | Polars', in Python |
+|---|---|---|
+| Parquet files | `parquet_scan` | `scan_parquet`, `sink_parquet` |
+| CSV files | `read_csv_auto` | `scan_csv`, `sink_csv` |
+| JSON lines | `read_json_auto`, `read_ndjson` | `scan_ndjson`, `read_ndjson`, `sink_ndjson`, `write_ndjson` |
+| Delta table | `delta_scan` | `scan_delta` |
+| Iceberg table | `iceberg_scan` | `scan_iceberg` |
 
 ## What a name takes
 
@@ -198,7 +218,7 @@ pondra sql --dir scratch "CREATE TABLE menu (id BIGINT, name VARCHAR)"
   </TabItem>
 </Tabs>
 
-## Fallbacks give the same answer
+## Try a fallback
 
 `scan_csv` is `read_csv` under Polars' name, and `parquet_scan` is `read_parquet` under DuckDB's:
 

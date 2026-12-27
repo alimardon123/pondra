@@ -12,10 +12,21 @@
 //!
 //! `holds` is what each may say. Such a step says that and no more, and is the same to all that looks at it (`shown`).
 //!
+//! A UNION ALL says only what is so, and the rule that places the sorts takes it for more (12-27). Where each branch writes a
+//! label of its own (`SELECT 'east' AS r, x FROM a UNION ALL SELECT 'west', x FROM b`), `r` is one value in each partition
+//! and not in all. `ORDER BY r, x LIMIT 5` had each partition sorted by `x` alone, and a top-N's partitions share one bound:
+//! the least `x` of the west cut off all rows of the east. So while the sorts of a query that takes the first rows of
+//! something are placed (`Placed`), and no longer, such a union says nothing of its labels. (That a merge of partitions is
+//! in no order but the one it merges by is mended in the copy of DataFusion itself, whose rule makes the merges as it
+//! places the sorts.)
+//!
 //! The other way round, DataFusion's rules can lose sight of an order that is there, and then left a plan without a sort
 //! it needs: over `SELECT s AS a, s AS b FROM p UNION ALL SELECT x, y FROM u ORDER BY b, a` the first branch is sorted by
 //! `b` alone (its `a` is the same column), so the union says no order by both, and `SanityCheckPlan` refused the query.
-//! `Met` stands where that check does, and puts in the sorts a refused plan misses.
+//! They lose sight of where rows are in the same way: over a table of two parts (`UnionExec`) a GROUP BY of a window's
+//! rows by the window's own key, each its own `(s).y`, has them in the right partitions already, and says so until the two
+//! names of that key go below the union, which knows no equal columns. `Met` stands where that check does, and puts in
+//! the sorts and the exchanges a refused plan misses.
 
 use crate::optimize::{any_exec, PhysicalLooks};
 use crate::shown::{Runs, ShownExec};
@@ -25,7 +36,7 @@ use datafusion::common::{plan_err, JoinType, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::equivalence::{join_equivalence_properties, EquivalenceClass, EquivalenceGroup, ProjectionMapping};
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{EquivalenceProperties, LexOrdering};
+use datafusion::physical_expr::{AcrossPartitions, ConstExpr, EquivalenceProperties, LexOrdering};
 use datafusion::physical_optimizer::enforce_distribution::{adjust_input_keys_ordering, reorder_join_keys_to_inputs, PlanWithKeyRequirements};
 use datafusion::physical_optimizer::output_requirements::OutputRequirementExec;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -34,8 +45,10 @@ use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::joins::utils::build_join_schema;
 use datafusion::physical_plan::joins::{HashJoinExec, JoinOnRef, NestedLoopJoinExec, PiecewiseMergeJoinExec, SortMergeJoinExec, SymmetricHashJoinExec};
 use datafusion::physical_plan::metrics::MetricsSet;
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, PlanProperties};
+use datafusion::physical_plan::union::UnionExec;
+use datafusion::physical_plan::{ChildSatisfactionOptions, Distribution, ExecutionPlan, ExecutionPlanProperties, PlanProperties};
 use std::sync::Arc;
 
 /// A join of two inputs: them, its kind, its equalities, and the columns it puts out where not all.
@@ -113,10 +126,21 @@ fn doubtful(plan: &Arc<dyn ExecutionPlan>) -> bool {
     ShownExec::is(plan).is_none() && (of_sets(plan) || doubtful_join(plan).is_some())
 }
 
+/// Whether `plan` is a union with a column that is one value in each of its partitions and not the same in all.
+fn labelled(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let label = |c: &ConstExpr| c.across_partitions == AcrossPartitions::Heterogeneous;
+    plan.is::<UnionExec>() && plan.equivalence_properties().constants().iter().any(label)
+}
+
 /// What holds of the rows of `plan`, a step that may say more; None for any other.
 fn holds(plan: &Arc<dyn ExecutionPlan>) -> Result<Option<EquivalenceProperties>> {
     if of_sets(plan) {
         return Ok(Some(EquivalenceProperties::new(plan.schema())));
+    }
+    if labelled(plan) {
+        let mut held = plan.equivalence_properties().clone();
+        held.clear_per_partition_constants();
+        return Ok(Some(held));
     }
     doubtful_join(plan).map(|j| j.holds(plan)).transpose()
 }
@@ -204,7 +228,9 @@ impl PhysicalOptimizerRule for Placed {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         let asks = |p: &Arc<dyn ExecutionPlan>| !p.is::<OutputRequirementExec>() && p.required_input_ordering().iter().any(Option::is_some);
         let sorts = any_exec(&plan, &mut |p| Join::of(p).is_some()) && any_exec(&plan, &mut |p| asks(p));
-        if !sorts && !TrueOrders.looks(&plan, config) {
+        // (a sort of all rows does without the label: only a top-N's partitions share a bound, which a LIMIT over a window's sort makes it later)
+        let labels = any_exec(&plan, &mut |p| labelled(p)) && any_exec(&plan, &mut |p| p.fetch().is_some() || asks(p));
+        if !sorts && !labels && !TrueOrders.looks(&plan, config) {
             return crate::cut_first::placed(self.0.as_ref(), plan, config);
         }
         let plan = match config.optimizer.top_down_join_key_reordering {
@@ -216,7 +242,14 @@ impl PhysicalOptimizerRule for Placed {
         if crate::env::front_checked() && TrueOrders.looks(&placed, config) {
             return plan_err!("sorts were placed by what a step says that the rule made anew: {}", datafusion::physical_plan::displayable(placed.as_ref()).indent(true));
         }
-        Ok(placed)
+        // (a union's own word holds, and a LIMIT by its labels alone reads no more than its first rows by it)
+        crate::optimize::execs_up(placed, &mut |p| {
+            Ok(match ShownExec::is(&p).filter(|s| s.shown().is::<UnionExec>()) {
+                Some(union) => Transformed::yes(union.shown().clone()),
+                None => Transformed::no(p),
+            })
+        })
+        .data()
     }
 
     fn name(&self) -> &str {
@@ -228,8 +261,8 @@ impl PhysicalOptimizerRule for Placed {
     }
 }
 
-/// `SanityCheckPlan`, which a plan that misses only a sort now passes, with it (the module's doc). A plan that passes is
-/// only checked, as it was; one that doesn't even so is refused in the first words.
+/// `SanityCheckPlan`, which a plan that misses only a sort or an exchange now passes, with it (the module's doc). A plan
+/// that passes is only checked, as it was; one that doesn't even so is refused in the first words.
 #[derive(Debug)]
 pub struct Met(pub Arc<dyn PhysicalOptimizerRule + Send + Sync>);
 
@@ -239,9 +272,9 @@ impl PhysicalOptimizerRule for Met {
             Ok(plan) => return Ok(plan),
             Err(e) => e,
         };
-        let sorted = crate::optimize::execs_up(plan, &mut sorted_below)?;
-        match sorted.transformed {
-            true => self.0.optimize(sorted.data, config).map_err(|_| refused),
+        let met = crate::optimize::execs_up(plan, &mut |node| sent_below(node)?.transform_data(sorted_below))?;
+        match met.transformed {
+            true => self.0.optimize(met.data, config).map_err(|_| refused),
             false => Err(refused),
         }
     }
@@ -253,6 +286,30 @@ impl PhysicalOptimizerRule for Met {
     fn schema_check(&self) -> bool {
         self.0.schema_check()
     }
+}
+
+/// `node` with its rows where it asks for them: an input whose partitions don't keep a key's rows together is sent anew by
+/// that key, into as many partitions, in the order it has. A join's other side goes with it: the two are cut alike.
+fn sent_below(node: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let (asked, any_part) = (node.input_distribution_requirements(), ChildSatisfactionOptions::new().with_allow_subset(true));
+    let children: Vec<_> = node.children().into_iter().cloned().collect();
+    let mut lost = false;
+    for (i, child) in children.iter().enumerate() {
+        lost |= !asked.child_satisfaction(i, child.as_ref(), any_part)?.is_satisfied();
+    }
+    if !lost {
+        return Ok(Transformed::no(node));
+    }
+    let parts = children.iter().map(|c| c.output_partitioning().partition_count()).max().unwrap_or(1);
+    let sent = children.into_iter().zip(asked.per_child_distributions()).map(|(child, by)| match by {
+        Distribution::KeyPartitioned(_) => {
+            let sent = RepartitionExec::try_new(child, by.clone().create_partitioning(parts))?;
+            Ok(Arc::new(sent.with_preserve_order()) as Arc<dyn ExecutionPlan>)
+        }
+        _ => Ok(child),
+    });
+    let sent = sent.collect::<Result<Vec<_>>>()?;
+    replace_children_if_necessary(node, sent).map(Transformed::yes)
 }
 
 /// `node` with a sort over each input that isn't in the order it asks for (each partition as it is: the order is asked of
@@ -288,6 +345,7 @@ mod tests {
     use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
     use datafusion::physical_optimizer::join_selection::JoinSelection;
     use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
+    use datafusion::physical_plan::aggregates::{AggregateMode, PhysicalGroupBy};
     use datafusion::physical_plan::displayable;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
@@ -316,6 +374,7 @@ mod tests {
     #[tokio::test]
     async fn a_sort_is_left_out_only_where_the_rows_are_in_order() {
         const SORTED: &str = "(SELECT id, v FROM (VALUES (1, 40), (2, 10), (3, 30), (4, 20)) AS t(id, v) ORDER BY v LIMIT 9) a";
+        const LABELLED: &str = "(SELECT 'west' AS r, x FROM (VALUES (1), (2), (3)) AS t(x) UNION ALL SELECT 'east', x FROM (VALUES (8), (9)) AS t(x))";
         const KIND: &str = "(SELECT k, kind FROM (VALUES (1, 'x'), (3, 'x'), (4, 'y')) AS t(k, kind) WHERE kind = 'x') b";
         let mut config = SessionConfig::new().with_target_partitions(1);
         config.options_mut().optimizer.enable_piecewise_merge_join = true; // (off by default; a `<` alone joins by it)
@@ -329,6 +388,7 @@ mod tests {
             // (each side is in order only once the sort its window asks for is placed; and the first two rows are asked for)
             ("SELECT g, x FROM (SELECT r.g, l.x, l.s + r.s AS s FROM (SELECT x, y, avg(y) OVER (ORDER BY x) AS s FROM (VALUES (1, 2), (2, 3)) AS t(x, y)) l JOIN (SELECT g, v, avg(v) OVER (ORDER BY g) AS s FROM (VALUES (1, 3), (1, 2), (0, 2)) AS t(g, v)) r ON l.y = r.v ORDER BY r.g, l.x LIMIT 2) q WHERE s > 0".to_string(), 2, &["0,1", "1,1"]),
             ("SELECT r.g, l.x FROM (SELECT x, y FROM (VALUES (1, 2), (2, 3)) AS t(x, y) ORDER BY x LIMIT 9) l RIGHT JOIN (SELECT g, v FROM (VALUES (1, 3), (1, 2), (0, 2)) AS t(g, v) ORDER BY g LIMIT 9) r ON l.y = r.v ORDER BY r.g, l.x".to_string(), 2, &["0,1", "1,1", "1,2"]),
+            (format!("SELECT r, x FROM {LABELLED} ORDER BY r, x LIMIT 3"), 2, &["east,8", "east,9", "west,1"]),
             ("SELECT a.x, b.y FROM (VALUES (1), (2)) AS a(x) JOIN (VALUES (3), (2)) AS b(y) ON a.x < b.y ORDER BY a.x, b.y".to_string(), 2, &["1,2", "1,3", "2,3"]),
         ] {
             let (rows, plan) = answered(&ours, &sql).await;
@@ -398,6 +458,22 @@ mod tests {
         assert!(check.optimize(bare.clone(), &config).is_err());
         let met = Met(check.clone()).optimize(bare, &config)?;
         assert!(text(&met).contains("SortExec: expr=[a@0 ASC], preserve_partitioning=[true]"), "{}", text(&met));
+        let again = Met(check).optimize(met.clone(), &config)?;
+        assert!(Arc::ptr_eq(&again, &met));
+        Ok(())
+    }
+
+    /// A GROUP BY that takes each group to be in one of its input's partitions, where they aren't cut by its key.
+    #[test]
+    fn a_missing_exchange_is_put_in() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
+        let keys = PhysicalGroupBy::new_single(vec![(col("a", &schema)?, "a".to_string())]);
+        let rows = Arc::new(EmptyExec::new(schema.clone()).with_partitions(3));
+        let bare: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(AggregateMode::SinglePartitioned, keys, vec![], vec![], rows, schema)?);
+        let (check, config) = (Arc::new(SanityCheckPlan::new()), ConfigOptions::new());
+        assert!(check.optimize(bare.clone(), &config).is_err());
+        let met = Met(check.clone()).optimize(bare, &config)?;
+        assert!(text(&met).contains("RepartitionExec: partitioning=Hash([a@0], 3), input_partitions=3"), "{}", text(&met));
         let again = Met(check).optimize(met.clone(), &config)?;
         assert!(Arc::ptr_eq(&again, &met));
         Ok(())

@@ -69,8 +69,9 @@ SELECT id, name, plan FROM users ORDER BY id;
 ## Look one up
 
 A lookup by key skips SQL planning. The node reads the log tail first, then the files newest first. In each file it
-reads one cached row group, because each file is sorted by key and has a Bloom filter on the key. A statement that is shaped like a key lookup takes the same path, such as a
-`WHERE id = 10` or a `DELETE` of one key. A condition on other stored columns, such as `plan = 'pro'`, can be answered from
+reads one cached row group, because each file is sorted by key and has a Bloom filter on the key. A statement that is
+shaped like a key lookup takes the same path, such as a `WHERE id = 10` or a `DELETE` of one key. So does a lookup written
+in steps: a frame's `filter` and `select`, or the `SELECT * FROM (…) q LIMIT 1000` a BI tool puts around a query. A condition on other stored columns, such as `plan = 'pro'`, can be answered from
 the table's columns in memory, for up to 2,000 rows found. Anything else is planned as any query is.
 
 ```bash

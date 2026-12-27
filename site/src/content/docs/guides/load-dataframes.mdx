@@ -92,6 +92,21 @@ print(db.sql("SELECT name FROM stations ORDER BY name").rows())
 [{'name': 'Bern'}, {'name': 'Lima'}, {'name': 'Oslo'}, {'name': 'Rome'}]
 ```
 
+Anything else that hands out Arrow data goes in too: a DuckDB relation, or a pyarrow reader that gives its rows a batch at a
+time. `append`, `write_table`, `from_arrow` and PySpark's `createDataFrame` all take them.
+
+```python
+# Two more stations, from a reader that gives them batch by batch
+batches = pa.table({"name": ["Kyiv", "Quito"], "bikes": [6, 2]}).to_reader()
+db.append("stations", batches)
+
+print(db.sql("SELECT count(*) AS n FROM stations").item())
+```
+
+```text
+6
+```
+
 ## Into a new table or an old one
 
 `mode` says what happens to the table. `create` is the default: it makes the table from the frame, and it is refused

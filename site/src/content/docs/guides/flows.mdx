@@ -47,26 +47,92 @@ CREATE MATERIALIZED VIEW silver (
 
 Gold adds silver up, and a third view rolls gold up by region:
 
-```sql
--- Totals per region and buyer
-CREATE MATERIALIZED VIEW gold AS
-  SELECT region, buyer, count(*) AS orders, sum(amount) AS total
-  FROM silver
-  GROUP BY region, buyer;
+<Ways
+  ours
+  sql={`-- Totals per region and buyer
+    CREATE MATERIALIZED VIEW gold AS
+      SELECT region, buyer, count(*) AS orders, sum(amount) AS total
+      FROM silver
+      GROUP BY region, buyer;
 
--- Totals per region, built on gold
-CREATE MATERIALIZED VIEW by_region AS
-  SELECT region, sum(orders) AS orders, sum(total) AS total
-  FROM gold
-  GROUP BY region;
-```
+    -- Totals per region, built on gold
+    CREATE MATERIALIZED VIEW by_region AS
+      SELECT region, sum(orders) AS orders, sum(total) AS total
+      FROM gold
+      GROUP BY region;`}
+  python={`# Totals per region and buyer
+    db.view(
+        "gold",
+        """
+        SELECT region, buyer, count(*) AS orders, sum(amount) AS total
+        FROM silver
+        GROUP BY region, buyer
+        """,
+        materialized=True,
+    )
+
+    # Totals per region, built on gold
+    db.view(
+        "by_region",
+        """
+        SELECT region, sum(orders) AS orders, sum(total) AS total
+        FROM gold
+        GROUP BY region
+        """,
+        materialized=True,
+    )`}
+  javascript={`// Totals per region and buyer
+    await db.view(
+      "gold",
+      "SELECT region, buyer, count(*) AS orders, sum(amount) AS total "
+        + "FROM silver GROUP BY region, buyer",
+      { materialized: true }
+    );
+
+    // Totals per region, built on gold
+    await db.view(
+      "by_region",
+      "SELECT region, sum(orders) AS orders, sum(total) AS total "
+        + "FROM gold GROUP BY region",
+      { materialized: true }
+    );`}
+/>
 
 Each view was filled from the rows already there. Now a new order moves through all three in
 the commit that writes it:
 
-```sql
-INSERT INTO orders VALUES (5, 'eu', 'ann', 20, 'paid');
-```
+<Ways
+  sql={`-- One more paid order
+    INSERT INTO orders VALUES (5, 'eu', 'ann', 20, 'paid')`}
+  python={`# One more paid order
+    db.write_table(
+        "orders",
+        [
+            {
+                "id": 5,
+                "region": "eu",
+                "buyer": "ann",
+                "amount": 20,
+                "status": "paid",
+            }
+        ],
+        mode="append",
+    )`}
+  javascript={`// One more paid order
+    await db.writeTable(
+      "orders",
+      [
+        {
+          id: 5,
+          region: "eu",
+          buyer: "ann",
+          amount: 20,
+          status: "paid",
+        },
+      ],
+      { mode: "append" }
+    );`}
+/>
 
 <Ways sql={`SELECT * FROM by_region ORDER BY region`} />
 
@@ -179,19 +245,72 @@ follows it keeps following it. A `GROUP BY` view's table stays a merge table, it
 as they are read, so `UPDATE` and `DELETE` on it are refused (`0A000`). A view that keeps windows is refused, since the windows still open would be
 left half counted.
 
-```sql
--- A view of the eu orders
-CREATE MATERIALIZED VIEW eu_orders AS
-  SELECT id, buyer, amount
-  FROM orders
-  WHERE region = 'eu';
+<Ways
+  ours
+  sql={`-- A view of the eu orders
+    CREATE MATERIALIZED VIEW eu_orders AS
+      SELECT id, buyer, amount
+      FROM orders
+      WHERE region = 'eu';
 
--- Detach it: it stops following orders
-ALTER MATERIALIZED VIEW eu_orders DETACH;
+    -- Detach it: it stops following orders
+    ALTER MATERIALIZED VIEW eu_orders DETACH;
 
--- A new eu order, after the detach
-INSERT INTO orders VALUES (7, 'eu', 'dee', 40, 'paid');
-```
+    -- A new eu order, after the detach
+    INSERT INTO orders VALUES (7, 'eu', 'dee', 40, 'paid');`}
+  python={`# A view of the eu orders
+    db.view(
+        "eu_orders",
+        """
+        SELECT id, buyer, amount
+        FROM orders
+        WHERE region = 'eu'
+        """,
+        materialized=True,
+    )
+
+    # Detach it: it stops following orders
+    db.alter_materialized_view("eu_orders", detach=True)
+
+    # A new eu order, after the detach
+    db.write_table(
+        "orders",
+        [
+            {
+                "id": 7,
+                "region": "eu",
+                "buyer": "dee",
+                "amount": 40,
+                "status": "paid",
+            }
+        ],
+        mode="append",
+    )`}
+  javascript={`// A view of the eu orders
+    await db.view(
+      "eu_orders",
+      "SELECT id, buyer, amount FROM orders WHERE region = 'eu'",
+      { materialized: true }
+    );
+
+    // Detach it: it stops following orders
+    await db.alterMaterializedView("eu_orders", { detach: true });
+
+    // A new eu order, after the detach
+    await db.writeTable(
+      "orders",
+      [
+        {
+          id: 7,
+          region: "eu",
+          buyer: "dee",
+          amount: 40,
+          status: "paid",
+        },
+      ],
+      { mode: "append" }
+    );`}
+/>
 
 <Ways sql={`SELECT count(*) AS n FROM eu_orders`} />
 

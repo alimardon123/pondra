@@ -10,10 +10,11 @@
 
 use crate::codes::refused;
 use crate::columnar;
+use crate::zone_clock::{Clock, Kept};
 use datafusion::arrow::array::timezone::Tz;
-use datafusion::arrow::array::{new_null_array, Array, ArrayRef, ArrowPrimitiveType, AsArray, PrimitiveArray};
+use datafusion::arrow::array::{new_null_array, Array, ArrayRef, AsArray, Date32Array, PrimitiveArray};
 use datafusion::arrow::datatypes::{
-    DataType, Field, FieldRef, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    ArrowTimestampType, DataType, Field, FieldRef, IntervalMonthDayNano, IntervalMonthDayNanoType, IntervalUnit, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
     TimestampNanosecondType, TimestampSecondType,
 };
 use datafusion::common::{exec_err, plan_err, Result, ScalarValue};
@@ -99,6 +100,15 @@ impl Part {
         }
     }
 
+    /// `cut`, for each row of a column: the first day of a month or a longer part is worked out once for the rows of a day.
+    #[inline]
+    fn cut_among(self, first_days: &mut Kept, at: i64, each: i64) -> i64 {
+        match self {
+            Part::Months(_) | Part::Years(..) => first_days.get(at.div_euclid(DAY * each), |day| self.first_day(day)).wrapping_mul(DAY * each),
+            part => part.cut(at, each),
+        }
+    }
+
     /// As long as one of this part can be, in a unit that a second has `each` of: so far on from its first moment is in the next one.
     fn longest(self, each: i64) -> Option<i64> {
         let days = match self {
@@ -147,16 +157,6 @@ fn shown(local: i64, each: i64, zone: Tz) -> Option<i64> {
     zone.from_local_datetime(&DateTime::from_timestamp(local, 0)?.naive_utc()).single()?.timestamp().checked_mul(each)
 }
 
-/// How many of `unit` a second has.
-fn each_of(unit: &TimeUnit) -> i64 {
-    match unit {
-        TimeUnit::Second => 1,
-        TimeUnit::Millisecond => 1_000,
-        TimeUnit::Microsecond => 1_000_000,
-        TimeUnit::Nanosecond => NANOS,
-    }
-}
-
 /// The year and the month (from 1) of a day counted from 1970-01-01, in the Gregorian calendar before it was there too, a year
 /// before 1 being 0 or less (Howard Hinnant's `civil_from_days`: years from a March 1st, in eras of 400).
 pub(crate) fn year_and_month(day: i64) -> (i64, i64) {
@@ -177,9 +177,19 @@ pub(crate) fn first_of(year: i64, month: i64) -> i64 {
     era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
 }
 
+/// The day that a month begins with, months counted from January of the year 0.
+pub(crate) fn begins(month: i64) -> i64 { first_of(month.div_euclid(12), month.rem_euclid(12) + 1) }
+
+/// The day so many months on from `day`, the last of its month where that is shorter (31 January and a month: 28 February).
+pub fn months_on(day: i64, months: i64) -> i64 {
+    let (year, month) = year_and_month(day);
+    let to = year * 12 + month - 1 + months;
+    begins(to) + (day - first_of(year, month)).min(begins(to + 1) - begins(to) - 1)
+}
+
 /// `at` cut to `part` by `zone`'s local time. A local time the zone skips is the one 3 hours before it, 3 hours later, and of
 /// one it has twice it is the one at `at`'s offset, as in DataFusion's.
-pub(crate) fn cut_in_zone(part: Part, at: i64, each: i64, zone: Tz) -> Option<i64> {
+fn cut_in_zone(part: Part, at: i64, each: i64, zone: Tz) -> Option<i64> {
     use chrono::{DateTime, LocalResult, Offset, TimeDelta, TimeZone};
     let here = zone.from_utc_datetime(&DateTime::from_timestamp(at.div_euclid(each), 0)?.naive_utc());
     let cut = DateTime::from_timestamp(part.cut(here.naive_local().and_utc().timestamp(), 1), 0)?.naive_utc();
@@ -191,8 +201,31 @@ pub(crate) fn cut_in_zone(part: Part, at: i64, each: i64, zone: Tz) -> Option<i6
     cut.checked_mul(each)
 }
 
+/// `cut_in_zone` for each row of a column: what the calendar and the zone's rules say is asked once for the rows that share it.
+pub(crate) struct Cuts {
+    part: Part,
+    zone: Tz,
+    clock: Clock,
+    first_days: Kept,
+}
+
+impl Cuts {
+    pub(crate) fn of(part: Part, zone: Tz) -> Cuts { Cuts { part, zone, clock: Clock::of(zone), first_days: Kept::new() } }
+
+    #[inline]
+    pub(crate) fn cut(&mut self, at: i64, each: i64) -> Option<i64> { self.by_clock(at, each).or_else(|| cut_in_zone(self.part, at, each, self.zone)) }
+
+    /// None where the clock may read the part's first moment twice, or never.
+    #[inline]
+    fn by_clock(&mut self, at: i64, each: i64) -> Option<i64> {
+        let second = at.div_euclid(each);
+        let first = self.part.cut_among(&mut self.first_days, second + self.clock.at(second)?, 1);
+        (first - self.clock.reading(first)?).checked_mul(each)
+    }
+}
+
 /// Whether a time zone's name says UTC, whose days are as long every time.
-pub(crate) fn is_utc(zone: &str) -> bool { matches!(zone, "UTC" | "utc" | "Z" | "+00:00" | "+00" | "Etc/UTC") }
+pub fn is_utc(zone: &str) -> bool { matches!(zone, "UTC" | "utc" | "Z" | "+00:00" | "+00" | "Etc/UTC") }
 
 /// `x`, a moment's column or an interval's, cut to `part`: a moment by the local time of `zone`, else of its own zone.
 fn cut(part: Part, x: &ArrayRef, zone: Option<&str>) -> Result<ArrayRef> {
@@ -200,26 +233,40 @@ fn cut(part: Part, x: &ArrayRef, zone: Option<&str>) -> Result<ArrayRef> {
         DataType::Timestamp(unit, own) => {
             let zone = zone.or(own.as_deref());
             match unit {
-                TimeUnit::Second => moments::<TimestampSecondType>(x, part, 1, zone),
-                TimeUnit::Millisecond => moments::<TimestampMillisecondType>(x, part, 1_000, zone),
-                TimeUnit::Microsecond => moments::<TimestampMicrosecondType>(x, part, 1_000_000, zone),
-                TimeUnit::Nanosecond => moments::<TimestampNanosecondType>(x, part, NANOS, zone),
+                TimeUnit::Second => moments::<TimestampSecondType>(x, part, zone),
+                TimeUnit::Millisecond => moments::<TimestampMillisecondType>(x, part, zone),
+                TimeUnit::Microsecond => moments::<TimestampMicrosecondType>(x, part, zone),
+                TimeUnit::Nanosecond => moments::<TimestampNanosecondType>(x, part, zone),
             }
         }
         _ => Ok(Arc::new(x.as_primitive::<IntervalMonthDayNanoType>().unary::<_, IntervalMonthDayNanoType>(|i| part.cut_interval(i)))),
     }
 }
 
-fn moments<T: ArrowPrimitiveType<Native = i64>>(x: &ArrayRef, part: Part, each: i64, zone: Option<&str>) -> Result<ArrayRef> {
+fn moments<T: ArrowTimestampType>(x: &ArrayRef, part: Part, zone: Option<&str>) -> Result<ArrayRef> {
     let a = x.as_primitive::<T>();
+    let each = const { per_second(T::UNIT) }; // (known as this is compiled: a division by it is a multiplication)
     let cut: PrimitiveArray<T> = match zone.filter(|z| !is_utc(z)) {
         Some(zone) if !part.alike() => {
-            let zone: Tz = zone.parse()?;
-            a.try_unary(|at| cut_in_zone(part, at, each, zone).ok_or_else(|| refused("22008", "timestamp out of range")))?
+            let mut cuts = Cuts::of(part, zone.parse()?);
+            columnar::each_of(a, |at| cuts.cut(at, each).ok_or_else(|| refused("22008", "timestamp out of range")))?
         }
-        _ => a.unary(|at| part.cut(at, each)),
+        _ => {
+            let mut first_days = Kept::new();
+            PrimitiveArray::new(a.values().iter().map(|at| part.cut_among(&mut first_days, *at, each)).collect(), a.nulls().cloned())
+        }
     };
     Ok(Arc::new(cut.with_data_type(x.data_type().clone())))
+}
+
+/// How many of `unit` a second has.
+const fn per_second(unit: TimeUnit) -> i64 {
+    match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 1_000,
+        TimeUnit::Microsecond => 1_000_000,
+        TimeUnit::Nanosecond => NANOS,
+    }
 }
 
 /// What a filter `f(x) = to` asks of `x` itself, where `f` cuts a moment down: from the first moment cut to what `to` is to before the
@@ -234,7 +281,7 @@ pub fn asked_of(x: &Expr, to: &Expr, info: &SimplifyContext, around: &dyn Fn(i64
     let (Expr::Column(_), DataType::Timestamp(unit, zone), Some(to)) = (column, &moment, to.as_literal().filter(|to| to.data_type() == moment)) else {
         return Ok(PreimageResult::None);
     };
-    let each = each_of(unit);
+    let each = per_second(*unit);
     let ScalarValue::Int64(Some(to)) = to.cast_to(&DataType::Int64)? else { return Ok(PreimageResult::None) };
     let Some((first, next)) = around(to, each).filter(|(first, next)| (*first..*next).contains(&to)) else { return Ok(PreimageResult::None) };
     let (first, day) = (if to == first { first } else { next }, DAY * each);
@@ -246,12 +293,47 @@ pub fn asked_of(x: &Expr, to: &Expr, info: &SimplifyContext, around: &dyn Fn(i64
     Ok(PreimageResult::Range { expr: if dated { column } else { x }.clone(), interval: Box::new(Interval::try_new(bound(first)?, bound(next)?)?) })
 }
 
+/// A moment's column as the days its moments are in, by its own zone's local time. (Microseconds and nanoseconds alone: every day they
+/// reach is a DATE.)
+pub fn days(x: &ArrayRef) -> Result<ArrayRef> {
+    match x.data_type() {
+        DataType::Timestamp(TimeUnit::Microsecond, zone) => days_of::<TimestampMicrosecondType>(x, zone.as_deref()),
+        DataType::Timestamp(TimeUnit::Nanosecond, zone) => days_of::<TimestampNanosecondType>(x, zone.as_deref()),
+        t => exec_err!("the days of {t} aren't worked out here"),
+    }
+}
+
+/// Whether `days` works out a cast of a `from` to a `to`.
+pub fn is_day_of(from: &DataType, to: &DataType) -> bool { matches!((from, to), (DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _), DataType::Date32)) }
+
+fn days_of<T: ArrowTimestampType>(x: &ArrayRef, zone: Option<&str>) -> Result<ArrayRef> {
+    let a = x.as_primitive::<T>();
+    let each = const { per_second(T::UNIT) };
+    let days: Vec<i32> = match zone.filter(|z| !is_utc(z)) {
+        Some(zone) => {
+            let mut clock = Clock::of(zone.parse()?);
+            let mut day = |at: i64| {
+                let second = at.div_euclid(each);
+                Some((second + clock.at(second)?).div_euclid(DAY) as i32)
+            };
+            let days: Vec<Option<i32>> = a.values().iter().map(|at| day(*at)).collect();
+            // (a moment past the calendar's years, which end at 262142, has no local time; what lies under a NULL may be one)
+            if days.contains(&None) && a.iter().flatten().any(|at| day(at).is_none()) {
+                return Err(refused("22008", "timestamp out of range"));
+            }
+            days.into_iter().map(Option::unwrap_or_default).collect()
+        }
+        None => a.values().iter().map(|at| at.div_euclid(const { DAY * per_second(T::UNIT) }) as i32).collect(),
+    };
+    Ok(Arc::new(Date32Array::new(days.into(), a.nulls().cloned())))
+}
+
 /// What a filter `x::DATE` between the days `first` and `last` asks of `x` itself: from the first one's midnight to before the midnight after
 /// the last, by the clock of `x`'s zone. None where that clock shows one of them twice, or never.
 pub fn days_asked_of(x: &Expr, first: i32, last: i32, info: &SimplifyContext) -> Result<PreimageResult> {
     let moment = info.get_data_type(x)?;
     let DataType::Timestamp(unit, zone) = &moment else { return Ok(PreimageResult::None) };
-    let each = each_of(unit);
+    let each = per_second(*unit);
     let midnight = |day: i64| match zone.as_deref().filter(|z| !is_utc(z)) {
         Some(zone) => shown(day * DAY, each, zone.parse().ok()?),
         None => (day * DAY).checked_mul(each),
@@ -417,17 +499,31 @@ mod tests {
 
     #[test]
     fn it_cuts_as_datafusion_does_where_both_can() {
-        // (moments from 1680 to 2260, in every unit and in three zones, one of them with skipped and doubled hours)
+        // (moments from 1680 to 2260, in every unit and in a few zones, one of them with skipped and doubled hours)
         let seconds: Vec<i64> = (0..4_000i64).map(|i| (i * 7_919 * 1_000_003) % 18_000_000_000 - 9_000_000_000 + i).collect();
         for unit in [TimeUnit::Second, TimeUnit::Millisecond, TimeUnit::Microsecond, TimeUnit::Nanosecond] {
             let each = match unit { TimeUnit::Second => 1, TimeUnit::Millisecond => 1_000, TimeUnit::Microsecond => 1_000_000, TimeUnit::Nanosecond => NANOS };
             let counts: ArrayRef = Arc::new(seconds.iter().map(|s| (s % 7 != 0).then(|| s * each + s.rem_euclid(each))).collect::<Int64Array>());
-            for zone in [None, Some("+00:00"), Some("America/New_York"), Some("+05:30")] {
+            for zone in [None, Some("+00:00"), Some("America/New_York"), Some("Asia/Kathmandu"), Some("+05:30")] {
                 let x = cast(&counts, &DataType::Timestamp(unit, zone.map(Arc::from))).unwrap();
                 for part in PARTS {
                     let theirs = call(&datafusion::functions::datetime::date_trunc(), part, x.clone()).unwrap();
                     assert_eq!(&call(&ours(), part, x.clone()).unwrap(), &theirs, "{part} of {:?}", x.data_type());
                 }
+            }
+        }
+    }
+
+    /// A moment's day is the one Arrow's cast gives, in every zone, NULLs too.
+    #[test]
+    fn a_moments_day_is_its_zones() {
+        let seconds: Vec<i64> = (0..40_000i64).map(|i| (i * 7_919 * 1_000_003) % 9_000_000_000 - 4_000_000_000 + i).chain((0..4_000).map(|i| 1_162_000_000 + i * 60)).collect();
+        for (unit, each) in [(TimeUnit::Microsecond, 1_000_000), (TimeUnit::Nanosecond, NANOS)] {
+            let counts: ArrayRef = Arc::new(seconds.iter().map(|s| (s % 7 != 0).then(|| s * each + s.rem_euclid(each))).collect::<Int64Array>());
+            for zone in [None, Some("UTC"), Some("America/New_York"), Some("America/St_Johns"), Some("Pacific/Apia"), Some("Australia/Lord_Howe"), Some("-03:30")] {
+                let x = cast(&counts, &DataType::Timestamp(unit, zone.map(Arc::from))).unwrap();
+                assert!(is_day_of(x.data_type(), &DataType::Date32));
+                assert_eq!(&days(&x).unwrap(), &cast(&x, &DataType::Date32).unwrap(), "{:?}", x.data_type());
             }
         }
     }

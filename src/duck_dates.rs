@@ -14,6 +14,7 @@ use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{lit, ColumnarValue, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
 use datafusion::prelude::SessionContext;
 use pondra_base::columnar;
+use pondra_base::date_trunc::is_utc;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -693,6 +694,16 @@ impl ScalarUDFImpl for Seconds {
         }
         if let Some(ours) = of_ours(&part) {
             return ours.invoke_with_args(ScalarFunctionArgs { args: vec![args.args[1].clone()], arg_fields: vec![args.arg_fields[1].clone()], ..args });
+        }
+        // (a part of the time a zone's clock shows: the clock is read for the whole column, and what it shows has no zone)
+        let time = match (&args.args[1], &x) {
+            (ColumnarValue::Array(a), DataType::Timestamp(unit, Some(zone))) if *unit != TimeUnit::Nanosecond && !is_utc(zone) && part != "epoch" => Some(crate::zones::clock(a, Some(zone))?),
+            _ => None,
+        };
+        let mut args = args;
+        if let Some(time) = time {
+            args.arg_fields[1] = Arc::new(args.arg_fields[1].as_ref().clone().with_data_type(time.data_type().clone()));
+            args.args[1] = ColumnarValue::Array(time);
         }
         let millis = Self::millis(&part);
         if !(Self::seconds(&part) || millis) {

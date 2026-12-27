@@ -171,6 +171,25 @@ it, and where each topic is. Its code is run and laid out like any other page's,
 A new topic page joins its topic's links there; no topic has more than five. No layout is used twice, there is
 one accent, and nothing moves for a reader who asked for less motion.
 
+## How it looks
+
+The look is `src/styles/pondra.css` over Starlight's, and the parts are in `src/components/`. A new page or part uses
+what is there:
+
+- One accent, from `brand/colors.css`, for links, the page you are on and an answer's block. Nothing else is coloured
+  but code.
+- Three corner sizes: 16px for a sheet, 14px for a block in it, 10px for what you press.
+- Both themes, always: look at a new part in each. Text keeps a contrast of 4.5 to 1.
+- Motion only says that something changed, and stops where the reader asks for less of it. Nothing listens to scrolling.
+- Icons are Phosphor's, one for each group of the menu, and none in the text.
+- A table fits the page: four columns at most, short cells, and a long name in the last one, where it may break. A
+  fact that repeats on every row goes in the sentence above the table. On a phone, a row of up to three columns folds
+  with its last cell under the others, so that is where the sentence goes.
+- A page has one title and no label above it. Boxes are for a warning or a choice, not for making a page look full.
+
+Before a change of look goes in, open the pages it touches at 1300 and 390 pixels wide, in both themes: no page
+scrolls sideways, and at 1300 no table does.
+
 ## Facts
 
 Write only what the code does today. The sources are: `README.md`, `docs/dataframe-api.md` (the

@@ -333,6 +333,18 @@ fn output_names(q: &mut ast::Query) -> bool {
 /// Whether `e` casts a value: DataFusion names it as the value.
 fn is_cast(e: &Expr) -> bool { matches!(e, Expr::Cast { .. } | Expr::TypedString(_)) }
 
+/// Whether `e` is a JSON operator with its path or key written beside it, both of which are in its name (`pg_json::planner`).
+fn path(e: &Expr) -> bool {
+    use ast::BinaryOperator as Op;
+    let Expr::BinaryOp { op, right, .. } = e else { return false };
+    let Expr::Value(v) = right.as_ref() else { return false };
+    match op {
+        Op::Arrow | Op::LongArrow | Op::HashArrow | Op::HashLongArrow | Op::HashMinus | Op::AtArrow | Op::ArrowAt | Op::Question | Op::QuestionAnd | Op::QuestionPipe => v.value != ast::Value::Null,
+        Op::Minus => matches!(v.value, ast::Value::SingleQuotedString(_)),
+        _ => false,
+    }
+}
+
 /// Whether `e` reads a subquery, which DataFusion names `(<subquery>)` whatever it reads.
 fn is_subquery(e: &Expr) -> bool { matches!(e, Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. }) }
 
@@ -340,21 +352,28 @@ fn is_subquery(e: &Expr) -> bool { matches!(e, Expr::Subquery(_) | Expr::InSubqu
 fn any_part(e: &Expr, f: fn(&Expr) -> bool) -> bool { crate::walk::visit_expressions(e, |x| if f(x) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break() }
 
 /// An expression's text as DataFusion names it, near enough to compare: without its casts (`CAST(c AS
-/// DOUBLE) * 2` is named as `c * 2` is), its subqueries' own texts and the brackets around it, lower-cased, unquoted.
+/// DOUBLE) * 2` is named as `c * 2` is), its subqueries' own texts and its brackets (`(a + 1)::text` is named as `a + 1` is),
+/// lower-cased, unquoted.
 fn said(e: &Expr) -> String {
-    let mut at = e;
-    while let Expr::Nested(inner) | Expr::Cast { expr: inner, .. } = at {
-        at = inner;
-    }
-    let mut e = at.clone();
+    let mut e = e.clone();
     let _ = crate::walk::visit_expressions_mut(&mut e, |x| {
+        while let Expr::Nested(inner) | Expr::Cast { expr: inner, .. } = x {
+            *x = std::mem::replace(inner, Expr::Value(ast::Value::Null.into()));
+        }
         let not = |negated: &bool| if *negated { "not " } else { "" };
         *x = match x {
-            Expr::Cast { expr, .. } => (**expr).clone(),
             Expr::TypedString(t) => Expr::Value(t.value.clone()),
             Expr::Subquery(_) => Expr::Identifier(ast::Ident::new("(<subquery>)")),
             Expr::InSubquery { expr, negated, .. } => Expr::Identifier(ast::Ident::new(format!("{expr} {}in (<subquery>)", not(negated)))),
             Expr::Exists { negated, .. } => Expr::Identifier(ast::Ident::new(format!("{}exists (<subquery>)", not(negated)))),
+            // (`s['y']` is the field `s.y`)
+            Expr::CompoundFieldAccess { root, access_chain } => {
+                let field = |a: &ast::AccessExpr| match a {
+                    ast::AccessExpr::Subscript(ast::Subscript::Index { index }) => crate::untyped::quoted(index).map(|k| format!(".{k}")),
+                    _ => None,
+                };
+                Expr::Identifier(ast::Ident::new(access_chain.iter().fold(root.to_string(), |t, a| t + &field(a).unwrap_or_else(|| a.to_string()))))
+            }
             _ => return ControlFlow::<()>::Continue(()),
         };
         ControlFlow::<()>::Continue(())
@@ -521,10 +540,11 @@ fn casts_apart(q: &mut ast::Query) -> bool {
         let alone = |f: &ast::Function| matches!(&f.args, FunctionArguments::List(l) if l.args.len() == 1) && f.name.to_string().eq_ignore_ascii_case("coalesce");
         level(q, |_| false, |e| if let Expr::Function(f) = e { if !alone(f) { each(f) } });
     }
-    // (an argument that casts a column: a cast of a value alone may be one a function needs as written)
-    fn casts(a: &FunctionArg) -> bool {
+    // (an argument that casts a column: a cast of a value alone may be one a function needs as written, but `unnest` needs none:
+    // `unnest('{01}'::int[]), unnest('{01}'::text[])` gave the first list twice)
+    fn casts(a: &FunctionArg, any: bool) -> bool {
         let (FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(e), .. }) = a else { return false };
-        let (mut cast, mut column) = (false, false);
+        let (mut cast, mut column) = (false, any);
         let _ = crate::walk::visit_expressions(e, |x| {
             cast |= matches!(x, Expr::Cast { .. });
             column |= matches!(x, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
@@ -532,7 +552,8 @@ fn casts_apart(q: &mut ast::Query) -> bool {
         });
         cast && column
     }
-    let cast = |f: &ast::Function| matches!(&f.args, FunctionArguments::List(l) if l.args.iter().any(casts));
+    fn lists(f: &ast::Function) -> bool { f.name.to_string().eq_ignore_ascii_case("unnest") }
+    let cast = |f: &ast::Function| matches!(&f.args, FunctionArguments::List(l) if l.args.iter().any(|a| casts(a, lists(f))));
     // (most queries cast no column in a call: nothing to tell apart, and nothing written out)
     let mut any = false;
     calls(q, |f| any |= cast(f));
@@ -559,8 +580,9 @@ fn casts_apart(q: &mut ast::Query) -> bool {
     let mut n = 0;
     let times: Vec<usize> = met.iter().map(|(w, ..)| times.get(w.as_str()).copied().unwrap_or(0)).collect();
     renamed(q, |q| calls(q, |f| {
+        let any = lists(f);
         if let FunctionArguments::List(l) = &mut f.args {
-            for a in l.args.iter_mut().filter(|a| casts(a)) {
+            for a in l.args.iter_mut().filter(|a| casts(a, any)) {
                 if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) | FunctionArg::Named { arg: FunctionArgExpr::Expr(e), .. } = a {
                     *e = wrapped(e, times[n]);
                 }
@@ -649,22 +671,22 @@ fn select_names(body: &mut ast::SetExpr, sorted: &[String]) -> bool {
             let first = keys.clone();
             for k in 0..s.projection.len() {
                 let (UnnamedExpr(e), None, Some(key)) = (&s.projection[k], &names[k], keys[k].clone()) else { continue };
-                // (every subquery of a name as written; of an expression written again, the later ones)
+                // (every subquery of a name as written; of an expression written again, the later ones; and `s['y']` beside a later `s.y`)
                 let again = match key.0 {
                     true => (0..first.len()).any(|j| j != k && first[j].as_ref().is_some_and(|o| same(o, &key))),
-                    false => (0..k).any(|j| keys[j].as_ref().is_some_and(|o| same(o, &key))),
+                    false => (0..keys.len()).any(|j| (j < k || j > k && names[j].is_some()) && keys[j].as_ref().is_some_and(|o| same(o, &key))),
                 };
                 if !again {
                     continue;
                 }
                 // (as written only where DataFusion can't have named another item so: it names a subquery
                 // by its column, a literal by its type, `Int64(1)`, and a cast by what it casts; but `NULL`,
-                // `count(*)` and `t.a + t.b` as they are written)
-                let unlike = key.0 || crate::walk::visit_expressions(e, |x| match x {
-                    Expr::Value(v) if v.value != ast::Value::Null => ControlFlow::Break(()),
-                    x if is_cast(x) || is_subquery(x) => ControlFlow::Break(()),
-                    _ => ControlFlow::Continue(()),
-                }).is_break();
+                // `count(*)`, `t.a + t.b` and `t.j ->> 'k'` (`path`) as they are written)
+                let mut literals = 0;
+                let unlike = key.0 || crate::walk::visit_expressions(e, |x| {
+                    literals += i32::from(matches!(x, Expr::Value(v) if v.value != ast::Value::Null)) - i32::from(path(x));
+                    if is_cast(x) || is_subquery(x) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+                }).is_break() || literals > 0;
                 let written = e.to_string();
                 let name = (usize::from(!unlike)..).map(|i| if i == 0 { written.clone() } else { format!("{written}_{i}") })
                     .find(|m| !names.iter().any(|x| x.as_deref() == Some(m.as_str()))).expect("a free name");
@@ -1182,6 +1204,9 @@ impl VisitorMut for Expander<'_> {
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
         let Expr::Function(f) = expr else { return ControlFlow::Continue(()) };
         let Some((name, r)) = self.find(&f.name, Kind::Macro) else { return ControlFlow::Continue(()) };
+        if let Err(e) = crate::dropped_clauses::refused_call(f, &name) {
+            return ControlFlow::Break(e);
+        }
         let args = match &f.args {
             FunctionArguments::List(l) => l.args.clone(),
             _ => vec![],

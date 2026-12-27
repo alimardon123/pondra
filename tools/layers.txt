@@ -47,6 +47,7 @@ lists base
 registry base
 settings base
 text base
+alike base
 hashes base
 hll_registers base
 ext_spec base
@@ -225,6 +226,7 @@ kept_plans engine
 friendly engine
 front engine
 frugal engine
+function_texts engine
 fsum engine
 fvar engine
 guard engine
@@ -247,6 +249,7 @@ pg_arrays engine
 pg_matches engine
 pg_patterns engine
 date_trunc engine
+zone_clock engine
 date_diff engine
 pg_numbers engine
 row_values engine
@@ -264,12 +267,14 @@ keys_first engine
 best_pages engine
 word_lists engine
 same_names engine
+same_values engine
 kept engine
 kept_order engine
 refusals engine
 lateral engine
 using engine
 scopes engine
+brackets engine
 dotted_keys engine
 folded engine
 tried engine
@@ -305,6 +310,7 @@ morsels engine
 multiply engine
 one_set engine
 once engine
+old_rows engine
 one_row engine
 short_lists engine
 true_keys engine
@@ -323,6 +329,7 @@ oom engine
 checked engine
 best_rows engine
 first_rows engine
+any_groups engine
 keys_once engine
 packed_sort engine
 range_join engine
@@ -524,6 +531,7 @@ node hosts
 page hosts
 peers hosts
 project hosts
+stages hosts
 reset hosts
 service hosts
 shell hosts

@@ -204,9 +204,9 @@ pub fn spans_as_text(a: &ArrayRef) -> Result<ArrayRef> {
 }
 
 /// A DURATION as an interval of whole days and the time left, both of the difference's sign, as Postgres's
-/// `timestamp - timestamp` gives it: `30 days 10:00:00`, `-1 days -02:00:00`.
+/// `timestamp - timestamp` gives it: `30 days 10:00:00`, `-1 days -02:00:00`. A TIME is the time since midnight.
 pub fn of_duration(a: &ArrayRef) -> Result<ArrayRef> {
-    let DataType::Duration(unit) = a.data_type() else { return plan_err!("a duration is needed, not {}", a.data_type()) };
+    let (DataType::Duration(unit) | DataType::Time32(unit) | DataType::Time64(unit)) = a.data_type() else { return plan_err!("a duration is needed, not {}", a.data_type()) };
     let v = cast(a, &DataType::Int64)?;
     let out: IntervalMonthDayNanoArray = v.as_primitive::<Int64Type>().iter().map(|v| v.map(|v| apart(v, unit)).transpose()).collect::<Result<_>>()?;
     Ok(Arc::new(out))
@@ -284,7 +284,7 @@ pub fn in_places_if_off(a: &ArrayRef, places: u32) -> Result<Option<ArrayRef>> {
     off.then(|| in_places(a, places)).transpose()
 }
 
-/// `pondra_elapsed(duration)`: `of_duration`, as a function.
+/// `pondra_elapsed(duration or time)`: `of_duration`, as a function.
 pub fn elapsed() -> ScalarUDF { columnar::function("pondra_elapsed", Signature::any(1, Volatility::Immutable), |_| interval_type(), |a, _| of_duration(&a[0])) }
 
 /// A count of nanoseconds as an interval of days and the time left, both of its sign.

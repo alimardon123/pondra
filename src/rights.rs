@@ -44,8 +44,8 @@ pub enum Action {
 /// built after 1.0): a secret's REVEAL beside its USAGE (USAGE lends it to a connection, REVEAL shows its value: C22), and
 /// a role's RUN AS (a pipeline or job works as that role: C26). From the team workflow design
 /// (designs/team-workflow-design.md, approved 12-07, built after the redesign): a database's APPROVE apart from its APPLY
-/// (who approves a plan isn't who applies it: W1), and PLAN, a user who may only plan against it (X8). Each comes as a
-/// variant here, so no kind may take their words as its own (`RESERVED`).
+/// (who approves a plan isn't who applies it: W1: APPROVE is `Approve` here, E3), and PLAN, a user who may only plan against it
+/// (X8). Each comes as a variant here, or as a word no kind may take (`RESERVED`).
 #[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub enum Privilege {
     Select,
@@ -55,6 +55,7 @@ pub enum Privilege {
     Usage,
     Clone,
     Apply,
+    Approve,
     Of(std::sync::Arc<str>), // (an extension kind's own, in lower case)
 }
 
@@ -62,8 +63,8 @@ impl Privilege {
     /// A table's privileges: what `ALL` gives on one, and those a filter on rows may hold.
     pub const TABLE: [Privilege; 4] = [Privilege::Select, Privilege::Insert, Privilege::Update, Privilege::Delete];
 
-    /// The words kept for the core's privileges to come (APPROVE and PLAN on a database, REVEAL on a secret, RUN AS on a
-    /// role): no kind's own.
+    /// The words kept for the core's privileges (APPROVE is `Approve` now; PLAN on a database, REVEAL on a secret, RUN AS on a
+    /// role come): no kind's own.
     pub const RESERVED: [&'static str; 5] = ["approve", "plan", "reveal", "run", "run as"];
 
     /// The privilege a word names, in any case: a core one, else an extension kind's own.
@@ -76,6 +77,7 @@ impl Privilege {
             "usage" => Privilege::Usage,
             "clone" => Privilege::Clone,
             "apply" => Privilege::Apply,
+            "approve" => Privilege::Approve,
             other => Privilege::Of(other.into()),
         }
     }
@@ -90,6 +92,7 @@ impl Privilege {
             Privilege::Usage => "usage",
             Privilege::Clone => "clone",
             Privilege::Apply => "apply",
+            Privilege::Approve => "approve",
             Privilege::Of(w) => w,
         }
     }
@@ -298,6 +301,17 @@ fn outside_branch(name: &str, scope: &Scope, action: Action, object: Object) -> 
     Err(Refusal::new(format!("permission denied: {}'s writes go to its branch {branch} (WRITES TO BRANCH), so it may not {what} here: its sessions start in {branch}, where SQL's INSERT, UPDATE, DELETE and MERGE write", name)))
 }
 
+/// A project's fence (ADR-163), at the row doors: a write to a table outside its `[project] schemas` is refused, whether or not
+/// the table is there. SQL's own (`Via::Sql`) passes: `protect::outside` has asked every name the statement changes, as its path
+/// places it. FOR UPDATE's lock changes nothing.
+fn outside_fence(scope: &Scope, action: Action, object: Object, via: Via) -> Result<(), Refusal> {
+    let (Some(fence), Object::Table(t)) = (scope.fence(), object) else { return Ok(()) };
+    if via == Via::Sql || matches!(action, Action::Select | Action::SelectAll | Action::Lock) || fence.holds(&scope.own(t).unwrap_or_else(|| catalog_name(t))) {
+        return Ok(());
+    }
+    Err(Refusal::new(fence.words(t)))
+}
+
 /// MAX_ROWS (step 6 piece 6b): an answer its member is sent holds n rows at most, and a read of a table's rows whole (a
 /// stream of them: `/watch`, MCP's `changes`, Kafka's fetch, Flight's follow, the Iceberg catalog's files) has no end to
 /// cut at, so it is refused, at every door at once. What asks as SQL (`Via::Sql`) isn't a stream: SQL's own write reading
@@ -344,6 +358,7 @@ fn may_in(name: &str, role: Role, scope: &Scope, action: Action, object: Object,
     let superuser = role == Role::Admin && scope.whole();
     reads_only(name, scope, action)?;
     outside_branch(name, scope, action, object)?;
+    outside_fence(scope, action, object, via)?;
     uncut(name, scope, action, via)?;
     // (a role first: a token's, a user's for what no grant names, and whoever isn't signed in, which sees nothing)
     let need = action.role();
@@ -437,11 +452,16 @@ pub struct Scope {
     asker: Option<std::sync::Arc<Asker>>, // (None: made without a principal, which names no one and is no superuser's)
     key: Option<std::sync::Arc<str>>, // (`key` when its grants filter rows: theirs with its reader filled in; None: `Access::key`)
     writing: Option<std::sync::Arc<(String, String)>>, // (a write's table and its privilege's filter on its rows, ANDed to SELECT's: `writing`)
+    // (a project's apply, or its task: what it may change. A Scope made again from its user's name has none, so every check is on
+    // the node the apply runs on, before a statement is sent to the leader; what only the leader can ask, the sequences a view or
+    // a DEFAULT moves, goes with the change: `change::Asked::fence`)
+    fence: Option<std::sync::Arc<crate::protect::Fence>>,
 }
 
 /// Who a scope is for, as planning asks it (`pondra.history`'s rows, `pondra.audit`): its principal's name, whether that
 /// principal is an admin, and whether it runs the nodes. Set only from a principal (`Scope::asked_by`), never made of loose
 /// values.
+#[derive(Clone)]
 struct Asker {
     name: String,
     role: Role,         // (its role: Admin with a whole scope is a superuser's, `Scope::superuser`; `Scope::writer`)
@@ -449,6 +469,7 @@ struct Asker {
     reads: bool,        // (it asked at a door that reads only: `Scope::reads_only_door`, `Principal::reading`)
     roles: Vec<String>, // (its roles, direct and inherited, sorted: a filter's `current_roles()`, `row_filter::Reader`)
     operator: bool,     // (whoever runs the nodes: `Principal::operator`, `Scope::operator`)
+    upkeep: bool,       // (what is kept already runs on: `Scope::upkeep`)
 }
 
 /// Who asks, for a function its statement's session registers before the session is told (`seq::register`: a statement's
@@ -482,15 +503,15 @@ impl Asking {
 impl Scope {
     /// Everything, this lake's and the lakes attached to it: a token's, a superuser's, an open node's, and the node's own
     /// work's (`auth::Principal::node`). `tools/scope_check.py` counts where one is made.
-    pub fn everything() -> Scope { Scope { access: None, asker: None, key: None, writing: None } }
+    pub fn everything() -> Scope { Scope { access: None, asker: None, key: None, writing: None, fence: None } }
 
     /// Nothing: no table, column, name or code. Whoever isn't signed in (`Principal::of(Role::None)`), and a session planned
     /// for no one (`Asking::scope`).
-    pub fn nothing() -> Scope { Scope { access: Some(std::sync::Arc::new(Default::default())), asker: None, key: None, writing: None } }
+    pub fn nothing() -> Scope { Scope { access: Some(std::sync::Arc::new(Default::default())), asker: None, key: None, writing: None, fence: None } }
 
     /// What a user who isn't a superuser may see: what `access` grants it (`users::principal_with` makes it once, as the
     /// principal is made).
-    pub fn granted(access: std::sync::Arc<crate::users::Access>) -> Scope { Scope { access: Some(access), asker: None, key: None, writing: None } }
+    pub fn granted(access: std::sync::Arc<crate::users::Access>) -> Scope { Scope { access: Some(access), asker: None, key: None, writing: None, fence: None } }
 
     /// The scope a planning session was made for (`query::session_for`): the session carries it to everything planned in it
     /// (a `SessionConfig` extension). A session made without one sees nothing: it
@@ -537,7 +558,7 @@ impl Scope {
     pub(crate) fn asked_by(&self, p: &Principal) -> Scope {
         let mut roles: Vec<String> = self.names().map_or(vec![], |n| n.iter().filter(|r| **r != p.name && *r != "public").cloned().collect());
         roles.sort();
-        let asker = Asker { name: p.name.clone(), role: p.role, door: p.door, reads: p.reads, roles, operator: p.operator };
+        let asker = Asker { name: p.name.clone(), role: p.role, door: p.door, reads: p.reads, roles, operator: p.operator, upkeep: false };
         let reader = crate::row_filter::Reader { name: &asker.name, roles: &asker.roles };
         // (a filter that names its reader answers per reader: its filled-in text goes in the key, step 6 piece 5)
         let key = self.access.as_ref().filter(|a| a.filters().next().is_some()).map(|a| {
@@ -546,8 +567,15 @@ impl Scope {
             filled.dedup();
             crate::users::sha256(&serde_json::to_string(&(a.key(), filled)).unwrap_or_default())[..32].into()
         });
-        Scope { access: self.access.clone(), asker: Some(std::sync::Arc::new(asker)), key, writing: None }
+        Scope { access: self.access.clone(), asker: Some(std::sync::Arc::new(asker)), key, writing: None, fence: self.fence.clone() }
     }
+
+    /// The same scope, for what a project's apply runs (`apply::making`) and what a task it made does (`runs::Task::fence`): it
+    /// changes nothing outside `f` (ADR-163). What it reads is the same, so its `key` is too.
+    pub fn fenced(self, f: crate::protect::Fence) -> Scope { Scope { fence: Some(std::sync::Arc::new(f)), ..self } }
+
+    /// What it may change, when a project fences it.
+    pub fn fence(&self) -> Option<&crate::protect::Fence> { self.fence.as_deref() }
 
     /// Is it a superuser's (`pondra.audit`, every row of `pondra.history`)? Whole, and its principal an admin. Never whole
     /// alone: a read token's is whole too, and a scope made without a principal is no one's.
@@ -573,6 +601,18 @@ impl Scope {
 
     /// Is it the node's own work's (`Principal::node`: a view kept current, a merge, a task's look), which nobody waits for?
     pub fn nodes_own(&self) -> bool { self.asker.as_ref().is_some_and(|a| a.door == "node" && !a.operator) }
+
+    /// The same scope for the upkeep of what is kept already: a materialized view's rows, a feed's. A view kept from before its query
+    /// was refused goes on as it was (`dropped_clauses`), and holds no write up. (A task's statement and a rule's check are asked.)
+    pub fn upkeep(mut self) -> Scope {
+        if let Some(a) = &mut self.asker {
+            std::sync::Arc::make_mut(a).upkeep = true;
+        }
+        self
+    }
+
+    /// Is it such upkeep's (`upkeep`)?
+    pub fn is_upkeep(&self) -> bool { self.asker.as_ref().is_some_and(|a| a.upkeep) }
 
     /// Did whom it is for come in by Postgres's door? False without an asker.
     pub fn on_postgres(&self) -> bool { self.asker.as_ref().is_some_and(|a| a.door == "postgres") }
@@ -817,10 +857,13 @@ impl Scope {
     /// Is it a user granted APPLY on this database (`apply::applier`)? A whole scope applies by its role instead: false.
     pub fn applies(&self) -> bool { self.access.as_ref().is_some_and(|a| a.applies()) }
 
+    /// Is it a user granted APPROVE on this database (E3: `apply::approve`)? A whole scope approves by its role instead: false.
+    pub fn approves(&self) -> bool { self.access.as_ref().is_some_and(|a| a.approves()) }
+
     /// Is it shown routines' code, tasks' statements and views' queries (S27): a token, a superuser, an open node,
     /// and a user who could hold them anyway (APPLY deploys them, CLONE ON DATABASE copies them into a branch it
     /// owns)? A user granted some tables is shown their names and parameters only.
-    pub fn shows_code(&self) -> bool { self.access.as_ref().is_none_or(|a| a.applies() || a.clones().is_some_and(|s| s.is_empty())) }
+    pub fn shows_code(&self) -> bool { self.access.as_ref().is_none_or(|a| a.applies() || a.approves() || a.clones().is_some_and(|s| s.is_empty())) }
 
     /// The names whose grants it has: a user's own, its roles' and public's. None: whole.
     pub fn names(&self) -> Option<&std::collections::HashSet<String>> { self.access.as_ref().map(|a| &a.names) }
@@ -939,6 +982,34 @@ mod tests {
 
     fn said(r: Result<(), Refusal>) -> String { r.err().map(|r| r.text).unwrap_or_else(|| "ok".into()) }
 
+    /// A project's fence stays on whatever is made of its scope, and a row door writes no table outside it (ADR-163).
+    #[test]
+    fn a_fence_stays_on_its_scope_and_holds_at_the_row_doors() {
+        let fence = crate::protect::Fence { project: "sales".into(), schemas: vec!["sales".into()], ..Default::default() };
+        let who = |p: Principal| Principal { scope: p.scope.clone().fenced(fence.clone()), ..p };
+        let filter = Grant { privilege: Privilege::Update, on: On::Table("sales.t".into()), columns: vec![], rows: Some("id > 1".into()) };
+        let filtered = who(Principal { scope: Scope::granted(Arc::new(Access::granted(vec![filter]))), ..Principal::of(Role::Read) });
+        assert_eq!(filtered.scope.writing(&Privilege::Update, "sales.t").fence(), Some(&fence));
+        assert_eq!(filtered.asking().scope.fence(), Some(&fence));
+        let admin = who(Principal::of(Role::Admin));
+        for via in [Via::Door, Via::Writer] {
+            for (table, ok) in [("sales.t", true), ("finance.t", false), ("t", false), ("public.t", false), ("shop.sales.t", false)] {
+                assert_eq!(may_via(&admin, Action::Insert, Object::Table(table), via).is_ok(), ok, "{table} {via:?}");
+                assert!(may_via(&admin, Action::SelectAll, Object::Table(table), via).is_ok(), "{table} is read");
+                assert!(may_via(&admin, Action::Lock, Object::Table(table), via).is_ok(), "{table} is read FOR UPDATE");
+            }
+        }
+        // (as SQL writes: `protect::outside` asked its names first. one of Pondra's own is refused each way, inside or not)
+        for (table, ways) in [("sales.t", [true, true, true]), ("Sales.t", [false, false, true]), ("finance.t", [false, false, true]), ("sales.t$old", [false, false, false]), ("finance.t$old", [false, false, false])] {
+            for (via, ok) in [Via::Door, Via::Writer, Via::Sql].into_iter().zip(ways) {
+                assert_eq!(may_via(&admin, Action::Update, Object::Table(table), via).is_ok(), ok, "{table} {via:?}");
+            }
+        }
+        let told = said(may(&admin, Action::Delete, Object::Table("finance.t")));
+        assert_eq!(told, "permission denied: project sales works in sales ([project] schemas), so it may not change finance.t");
+        assert!(may(&Principal::of(Role::Admin), Action::Insert, Object::Table("finance.t")).is_ok(), "no fence, no change");
+    }
+
     /// An error names a column where DataFusion wrote one (`says_column`): by its table's name, an alias's or in quotes, never
     /// by a word that is spelled as it.
     #[test]
@@ -1011,7 +1082,7 @@ mod tests {
     /// no core privilege names is an extension kind's own.
     #[test]
     fn a_privilege_is_kept_as_its_word() {
-        for p in [Privilege::Select, Privilege::Insert, Privilege::Update, Privilege::Delete, Privilege::Usage, Privilege::Clone, Privilege::Apply] {
+        for p in [Privilege::Select, Privilege::Insert, Privilege::Update, Privilege::Delete, Privilege::Usage, Privilege::Clone, Privilege::Apply, Privilege::Approve] {
             assert_eq!(Privilege::of(p.word()), p);
             assert_eq!(Privilege::of(&p.to_string()), p, "in any case");
             assert_eq!(serde_json::to_string(&p).unwrap(), format!("\"{}\"", p.word()));

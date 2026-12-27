@@ -648,6 +648,11 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
             return Err(crate::codes::coded("40001", format!("could not serialize access due to concurrent update of {name}: it changed while {} ran. Run it again, and pause what loads {name} if it is loaded all the time", r.said())));
         }
     }
+    // (one whose query reads the table it replaces has its rows, and what loaded them: another starts with no file loaded)
+    let loads_since = match (rewrite, &old) {
+        (Some(_), Some(m)) => m.loads_since,
+        _ => new.loads_since,
+    };
     let rewrite = rewrite.filter(|r| !r.anew);
     // (a rewrite's table keeps what its columns mean, as they are now: the old one's comments and tags)
     let abouts: Vec<(String, crate::store::About)> = match (rewrite, &old) {
@@ -679,6 +684,7 @@ pub(crate) async fn replace(lake: &Lake, name: &str, staged: &str, rewrite: Opti
     let stamp = |m: &mut TableMeta| {
         m.tiered = mark;
         m.made = Some((at, now));
+        m.loads_since = loads_since;
         m.past_from = (!crate::tier::upsert(m)).then_some((at, now)); // (a keyed one's begins at its first round: `tier::keeps_past`)
         m.in_place_of = aside.clone(); // (its past before `made` is the old one's, while that is kept: `past::table`)
         if let Some(id) = old.as_ref().and_then(carried) {

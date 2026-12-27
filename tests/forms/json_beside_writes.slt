@@ -1,0 +1,165 @@
+# Rows of JSON beside a write: an UPDATE's FROM, a DELETE's USING and a MERGE's source take the JSON functions a SELECT's FROM does, and
+# json_populate_recordset(NULL::t, x) gives a document's rows as rows of t. The answers are Postgres's.
+
+statement ok
+CREATE TABLE jw_t (id INT PRIMARY KEY, q INT, s TEXT, at DATE, doc JSONB)
+
+statement ok
+INSERT INTO jw_t VALUES (1, 1, 'a', '2026-01-01', '{"x": 1}'), (2, 2, 'b', NULL, NULL), (3, 3, 'c', NULL, NULL), (4, 4, 'd', NULL, NULL)
+
+statement ok
+UPDATE jw_t SET q = v.q FROM json_to_recordset('[{"id":1,"q":10},{"id":2,"q":20}]') AS v (id int, q int) WHERE jw_t.id = v.id
+
+statement ok
+UPDATE jw_t AS t SET q = t.q + v.q, doc = v.doc FROM jsonb_to_recordset('[{"id":1,"q":1,"doc":{"y":[1,2]}},{"id":9}]') AS v (id int, q int, doc jsonb) WHERE t.id = v.id
+
+statement ok
+UPDATE jw_t SET s = e.value->>'s' FROM jsonb_array_elements('[{"id":2,"s":"two"}]'::jsonb) AS e WHERE jw_t.id = (e.value->>'id')::int
+
+statement ok
+UPDATE jw_t SET s = e->>'s' FROM jsonb_array_elements('[{"id":3,"s":"three"}]'::jsonb) AS e WHERE jw_t.id = (e->>'id')::int
+
+statement ok
+UPDATE jw_t SET s = v.value || v.key FROM jsonb_each_text('{"1": "one"}'::jsonb) AS v WHERE jw_t.id = v.key::int
+
+statement ok
+UPDATE jw_t SET s = v.w FROM string_to_table('p,q', ',') WITH ORDINALITY AS v (w, n) WHERE jw_t.id = v.n + 2
+
+query IITTT
+SELECT * FROM jw_t ORDER BY id
+----
+1 11 one1 2026-01-01 {"y": [1, 2]}
+2 20 two NULL NULL
+3 3 p NULL NULL
+4 4 q NULL NULL
+
+statement ok
+DELETE FROM jw_t USING jsonb_to_recordset('[{"id":4}]') AS v (id int) WHERE jw_t.id = v.id
+
+statement ok
+DELETE FROM jw_t USING jsonb_array_elements_text('["3"]') AS x WHERE jw_t.id = x::int
+
+statement ok
+MERGE INTO jw_t USING jsonb_to_recordset('[{"id":2,"q":33},{"id":5,"q":50}]') AS v (id int, q int) ON jw_t.id = v.id WHEN MATCHED THEN UPDATE SET q = v.q WHEN NOT MATCHED THEN INSERT (id, q) VALUES (v.id, v.q)
+
+query I
+WITH moved AS (UPDATE jw_t SET q = v.q FROM jsonb_to_recordset('[{"id":5,"q":51}]') AS v (id int, q int) WHERE jw_t.id = v.id RETURNING jw_t.q) SELECT q FROM moved
+----
+51
+
+query IITTT
+SELECT * FROM jw_t ORDER BY id
+----
+1 11 one1 2026-01-01 {"y": [1, 2]}
+2 33 two NULL NULL
+5 51 NULL NULL NULL
+
+query IITTT
+SELECT * FROM json_populate_recordset(NULL::jw_t, '[{"id":7,"q":"70","at":"2026-02-03","doc":{"z":null},"more":1},{"id":8}]') ORDER BY id
+----
+7 70 NULL 2026-02-03 {"z": null}
+8 NULL NULL NULL NULL
+
+query IT
+SELECT r.id, r.doc->'z' FROM jsonb_populate_record(NULL::jw_t, '{"id":7,"doc":{"z":[1]}}') AS r
+----
+7 [1]
+
+statement ok
+INSERT INTO jw_t SELECT * FROM json_populate_recordset(NULL::jw_t, '[{"id":7,"q":70,"s":"seven"}]')
+
+statement ok
+INSERT INTO jw_t (id, q) SELECT id, q FROM jsonb_populate_recordset(NULL::jw_t, '[{"id":7,"q":71},{"id":8,"q":80}]') ON CONFLICT (id) DO UPDATE SET q = excluded.q
+
+statement ok
+UPDATE jw_t SET s = p.s FROM jsonb_populate_recordset(NULL::jw_t, '[{"id":8,"s":"eight"}]') AS p WHERE p.id = jw_t.id
+
+query IIT
+SELECT id, q, s FROM jw_t ORDER BY id
+----
+1 11 one1
+2 33 two
+5 51 NULL
+7 71 seven
+8 80 eight
+
+statement error 42704
+SELECT * FROM json_populate_recordset(NULL::jw_nosuch, '[]')
+
+statement error 42601
+UPDATE jw_t SET q = 1 FROM jsonb_to_recordset('[]') AS v WHERE true
+
+# (each column by its declared type)
+statement ok
+CREATE TYPE jp_mood AS ENUM ('sad', 'ok')
+
+statement ok
+CREATE TABLE jp (id INT, u UUID, n VARCHAR(3), m jp_mood, doc JSONB, raw JSON, d NUMERIC(6,2), l INT[])
+
+query TTTTTTTT
+SELECT * FROM json_populate_recordset(NULL::jp, '[{"id":1,"u":"A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11","n":"abc","m":"ok","doc":{"b":1, "a":[]},"raw":{"b":1, "a":[]},"d":"12.345"}]')
+----
+1 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 abc ok {"a": [], "b": 1} {"b":1, "a":[]} 12.35 NULL
+
+query TTTT
+SELECT doc = '{"a":2,"b":1}'::jsonb AS same, doc || '{"c":3}' AS more, pg_typeof(u)::text AS u, pg_typeof(doc)::text AS doc FROM jsonb_populate_record(NULL::jp, '{"doc":{"b":1,"a":2}}')
+----
+true {"a": 2, "b": 1, "c": 3} uuid jsonb
+
+statement error 22P02
+SELECT u FROM json_populate_recordset(NULL::jp, '[{"u":"nope"}]')
+
+statement error 22001
+INSERT INTO jp SELECT * FROM json_populate_recordset(NULL::jp, '[{"id":2,"n":"abcdef"}]')
+
+statement error 22P02
+INSERT INTO jp SELECT * FROM json_populate_recordset(NULL::jp, '[{"id":2,"m":"glad"}]')
+
+query T
+SELECT count(*) FROM jp
+----
+0
+
+statement ok
+DROP TABLE jp
+
+statement ok
+DROP TYPE jp_mood
+
+# (a bare name of a call's rows beside a derived table: its value, unless the table has a column of the name)
+statement ok
+CREATE TABLE jd (id INT, m TEXT)
+
+statement ok
+INSERT INTO jd VALUES (1, 'x'), (2, 'y')
+
+statement ok
+UPDATE jd SET m = (SELECT string_agg(e, ',') FROM jsonb_array_elements_text('["r","s"]'::jsonb) e) FROM (SELECT 1 AS id) d WHERE jd.id = d.id
+
+statement ok
+UPDATE jd SET m = d.v FROM (VALUES (2, 'z')) d(id, v) WHERE jd.id = d.id AND jd.id IN (SELECT x::int FROM jsonb_array_elements_text('["2","3"]'::jsonb) x)
+
+query TT
+SELECT * FROM jd ORDER BY id
+----
+1 r,s
+2 z
+
+query TT
+SELECT (SELECT string_agg(e, ',') FROM jsonb_array_elements_text('["r","s"]'::jsonb) e) AS all_of, d.id FROM (SELECT 1 AS id) d
+----
+r,s 1
+
+statement ok
+DELETE FROM jd USING (SELECT 1 AS id) d WHERE jd.id = d.id AND EXISTS (SELECT 1 FROM jsonb_array_elements_text('["1"]'::jsonb) e WHERE e = '1')
+
+query TT
+SELECT * FROM jd ORDER BY id
+----
+2 z
+
+statement ok
+DROP TABLE jd
+
+statement ok
+DROP TABLE jw_t

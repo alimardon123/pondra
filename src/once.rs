@@ -380,7 +380,7 @@ async fn planned(lake: &Lake, source: &str, o: &Once) -> Result<Planned> {
     let t = src.schema()?.field_with_name(&o.time)?.data_type().clone();
     let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new(&o.time, t, true)]));
     let df = datafusion::common::DFSchema::try_from(schema.as_ref().clone())?;
-    let ctx = crate::query::session_for(lake, "", "", None, &crate::auth::Principal::node().scope).await?;
+    let ctx = crate::query::session_for(lake, "", "", None, &crate::auth::Principal::node().scope.upkeep()).await?;
     let e = bucket_expr(&ctx.state(), &o.bucket, &df)?;
     let volatile = crate::optimize::any_in(&e, &mut |x| matches!(x, datafusion::logical_expr::Expr::ScalarFunction(f) if f.func.signature().volatility == datafusion::logical_expr::Volatility::Volatile));
     let p = (crate::checked::physical(&*ctx.state_ref().read(), e, &df)?, schema);
@@ -428,7 +428,7 @@ pub async fn emit(lake: &Lake, log: &crate::log::Log, view: &str, v: &View, o: &
     if hi.is_null() || (done > 0 && lo == hi) {
         return Ok(Did::Nothing);
     }
-    let node = crate::auth::Principal::node().scope; // (the node's own work)
+    let node = crate::auth::Principal::node().scope.upkeep(); // (the node's own work)
     let ctx = crate::query::session_for(lake, "", "", None, &node).await?;
     let meta: Arc<TableMeta> = Arc::new(lake.cat.get(&table_key(view)).await?.with_context(|| format!("no table {view}"))?);
     let open = crate::query::table_view_once(lake, &ctx, view, meta.clone(), None, None, &node).await?;

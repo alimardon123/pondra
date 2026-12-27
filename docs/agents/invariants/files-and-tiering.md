@@ -238,6 +238,14 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    there; a file written before the index has none and is read as before. Which columns have one is read from the index objects as a
    file begins, so a missing record means no filter, never a wrong answer. `cargo test --lib an_indexed_columns_files_have_a_filter`,
    `cargo test -p pondra-catalog an_index_adds_a_bloom_filter_and_nothing_else`
+658. **A changed table's old rows are asked for in one place** (`old_rows::OldRows`, ADR-180): a read's filter (`query::current`) and a
+   purge's places (`tier::positions_of`) ask the same sorted list, by (`_row_id`, `_version`) both. A row is an old one only where both
+   are in it: an id alone names the row's new version too. The filter's function carries its own list, so two reads of one table as of
+   two moments are two functions, and its last argument names the table and the commits. A read takes the list the last ones
+   kept (`old_rows::Kept`) only for the same table (the changed one, since it has its name: a new `{t}$deleted` looks like the one
+   before a swap or a REFRESH) and purge, and where it holds no change past the read's own moment; it adds the
+   changes after the last one listed, by the commit each was made in (`_version`), wherever they lie by now, in the log or in files.
+   `cargo test --lib old_rows::`, `a_changed_tables_old_rows_are_listed_once`, `a_changed_tables_list_grows`, `harness.py changes`.
 601. **A file's word lists never leave out a row that may match** (`words::Segment::may`, `word_lists`, ADR-138): a scan reads fewer rows by them,
    and the filter stays above it. A word too long to list marks its stretch, which is always read. A list that is damaged, or whose
    rows don't add up to the file's, says nothing, and the file is read whole. What `ask` can't put as words that a row must hold (NOT, a
@@ -247,3 +255,10 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 602. **A common word costs no more than its few KB of list** (`words::Encoded::common`, ADR-138): a file's common words are asked first, in one short
    read, and where they alone leave more than 3/4 of its rows the whole lists aren't read; after four files that kept so many, no
    more are asked. Where another condition leaves the scan few of a file's rows, the lists of the others aren't read. `cargo test --lib a_common_word_reads_no_whole_list`
+603. **REINDEX swaps a file only for one of the same rows in the same place** (`tier::reindex`, `Kind::Merge`'s `alone`, ADR-139): the copy holds the
+   file's rows in their order, without those deleted by position, and takes its `ord`, `whole`, part and spec. A copy lands under the lake's lock only
+   if the file's record is still what was copied (`Swap::fits`); another file's change doesn't stop it. A keyed table that others read is
+   compacted whole, as its positions name rows by file and place. What came out of a manifest goes back into one, without `unseal`'s mark.
+   `cargo test --lib reindex_gives_the_files_there_already`, `reindex_copies_sealed_files`, `tests/forms/reindex.slt`
+604. **A file says which lists it was asked for and hasn't** (`parquet::WordsKey::none`, ADR-139), so REINDEX never writes it again for them.
+   `cargo test --lib reindex_gives_the_files_there_already`

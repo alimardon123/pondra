@@ -333,9 +333,13 @@ A table's past is kept for its **retention**: 7 days unless you say otherwise. T
 `AT` reads, and how long a dropped table stays for `UNDROP`.
 
 <Ways
-  ours
   sql={`-- Keep the past for two days
     ALTER TABLE prices SET (retention = '2 days');`}
+  python={`# Keep the past for two days
+    db.alter_table("prices", set={"retention": "2 days"})`}
+  javascript={`// Keep the past for two days
+    await db.alterTable("prices", { set: { retention: "2 days" } });`}
+  ours
   after={`SELECT item, price FROM prices ORDER BY item`}
 />
 

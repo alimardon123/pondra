@@ -40,8 +40,8 @@ SELECT * FROM orders ORDER BY id;
 
 ## Append rows
 
-Give `append` a table name and a list of rows. Each row is an object, with the table's column names as its keys. A key
-the table has no column for is left out with no error, and a column you don't give takes its default, or `NULL`.
+Give `append` a table name and a list of rows. Each row is an object, with the table's column names as its keys. A
+column you don't give takes its default, or `NULL`.
 
 ```python
 import pondra
@@ -94,6 +94,28 @@ curl -s -X POST "localhost:8080/append/orders?producer=shop-1&seq=1" \
 {"seg":6,"duplicate":false,"conflict":false,"row":0,"ms":0,"block":0}
 ```
 
+### Rows with more names than the table has
+
+A name the table has no column for is refused with `42703`, and nothing is written, so a misspelt name never loses its
+values. When your rows really hold more than the table keeps, say so:
+
+```python
+# The table has no column for the till, so the name is left out
+db.append(
+    "orders",
+    [{"id": 8, "item": "pie", "qty": 1, "amount": 4.0, "till": 2}],
+    ignore_unknown=True,
+)
+
+print(db.sql("SELECT item, amount FROM orders WHERE id = 8").rows())
+```
+
+```text
+[{'item': 'pie', 'amount': 4.0}]
+```
+
+In JavaScript it is `db.append("orders", rows, { ignoreUnknown: true })`, and over HTTP `&ignore_unknown=true`.
+
 ## Name the producer
 
 Each producer has a name, and it numbers its batches with `seq`, counting from 1. A node that has committed a batch
@@ -106,7 +128,7 @@ print(db.producer.startswith("py-"), db.seq)
 ```
 
 ```text
-True 1
+True 2
 ```
 
 A `seq` of 0 is refused with `400`, and the error says why: 0 would be taken for a batch already written. Arrow

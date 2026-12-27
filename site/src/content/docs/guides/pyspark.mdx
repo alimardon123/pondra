@@ -238,7 +238,7 @@ streaming forms.
 What Pondra doesn't do, or does differently, is listed on the reference. These are the ones a job
 meets first:
 
-- `readStream`, `pivot`, RDDs and `DeltaTable.forPath` raise `NotImplementedError` and name the way
+- `readStream`, RDDs and `DeltaTable.forPath` raise `NotImplementedError` and name the way
   round. The [list of differences](/pondra/reference/pyspark/#where-it-differs-from-pyspark) has all
   of them.
 - A Python function that a job defines with `F.udf` or `spark.udf.register` runs on the nodes, beside

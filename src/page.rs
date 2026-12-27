@@ -917,7 +917,7 @@ impl Page {
         let done = Box::pin(async move {
             match method {
                 "PUT" => crate::files::put(lake, name, if_match, body, &lake_principal()).await,
-                "GET" => crate::files::get(lake, name, &q).await,
+                "GET" => crate::files::get(lake, name, &q, &lake_principal().scope).await, // (the page's own admin token: its scope is whole)
                 "POST" => crate::files::restore(lake, name, &q, &lake_principal()).await,
                 _ => crate::files::remove(lake, name, &lake_principal().name).await, // (DELETE)
             }
@@ -1557,8 +1557,16 @@ fn page_names(named: Vec<(Home, String)>) -> anyhow::Result<BTreeSet<String>> {
 /// Whether a query writes: its body is a write (`text::write_of`, a `WITH … INSERT` among them), or it is a `SELECT … INTO`
 /// that makes a table, or one of its CTEs writes so.
 fn writes(q: &Query) -> bool {
+    fn makes(body: &SetExpr) -> bool {
+        match body {
+            SetExpr::Select(s) => s.into.is_some(),
+            SetExpr::Query(q) => makes(&q.body),
+            SetExpr::SetOperation { left, .. } => makes(left), // (`path::first_select`'s)
+            _ => false,
+        }
+    }
     crate::text::write_of(q).is_some()
-        || matches!(&*q.body, SetExpr::Select(s) if s.into.is_some())
+        || makes(&q.body)
         || q.with.as_ref().is_some_and(|w| w.cte_tables.iter().any(|c| writes(&c.query)))
 }
 

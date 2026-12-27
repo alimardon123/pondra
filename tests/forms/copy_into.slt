@@ -97,6 +97,118 @@ COPY INTO preset FROM 'bare.json'
 statement error 22P02
 COPY INTO preset FROM (SELECT * FROM 'bare.json')
 
+# A file is loaded once into a table. CREATE OR REPLACE TABLE makes another table, which starts with no file loaded, as one dropped and
+# created again does. One made of the rows of the table it replaces has them still, and what
+# loaded them: no file goes in twice.
+put once.json
+{"id": 1}
+{"id": 2}
+
+statement ok
+CREATE TABLE again (id BIGINT)
+
+statement ok
+COPY INTO again FROM 'once.json'
+
+statement ok
+COPY INTO again FROM 'once.json'
+
+query II
+SELECT count(*), (SELECT count(*) FROM pondra.loads WHERE name = 'again') FROM again
+----
+2 1
+
+statement ok
+CREATE OR REPLACE TABLE again (id INT)
+
+query II
+SELECT count(*), (SELECT count(*) FROM pondra.loads WHERE name = 'again') FROM again
+----
+0 0
+
+statement ok
+COPY INTO again FROM 'once.json'
+
+statement ok
+COPY INTO again FROM 'once.json'
+
+query II
+SELECT count(*), (SELECT count(*) FROM pondra.loads WHERE name = 'again') FROM again
+----
+2 1
+
+statement ok
+CREATE OR REPLACE TABLE again AS SELECT id, id * 10 AS tenfold FROM again
+
+statement ok
+COPY INTO again FROM 'once.json'
+
+query II
+SELECT count(*), (SELECT count(*) FROM pondra.loads WHERE name = 'again') FROM again
+----
+2 1
+
+# (an ALTER that writes the rows again keeps what loaded them)
+statement ok
+ALTER TABLE again ALTER COLUMN id TYPE VARCHAR USING 'n' || id
+
+statement ok
+ALTER TABLE again ALTER COLUMN id TYPE BIGINT USING substr(id, 2)::BIGINT
+
+statement ok
+COPY INTO again FROM 'once.json'
+
+query II
+SELECT count(*), (SELECT count(*) FROM pondra.loads WHERE name = 'again') FROM again
+----
+2 1
+
+statement ok
+DROP TABLE again
+
+statement ok
+CREATE TABLE again (id BIGINT)
+
+statement ok
+COPY INTO again FROM 'once.json'
+
+query II
+SELECT count(*), (SELECT count(*) FROM pondra.loads WHERE name = 'again') FROM again
+----
+2 1
+
+# (two tables that swap their names keep what loaded each)
+put twice.json
+{"id": 3}
+
+statement ok
+CREATE TABLE other (id BIGINT)
+
+statement ok
+COPY INTO other FROM 'twice.json'
+
+statement ok
+ALTER TABLE again SWAP WITH other
+
+statement ok
+COPY INTO again FROM 'twice.json'
+
+statement ok
+COPY INTO other FROM 'once.json'
+
+query II
+SELECT (SELECT count(*) FROM again), (SELECT count(*) FROM other)
+----
+1 2
+
+statement ok
+COPY INTO again FROM 'once.json'
+
+query I
+SELECT count(*) FROM again
+----
+3
+
 # A number is read from its text: exact with more than 38 digits and an exponent too, spaces around it or not, and rounded once.
 put digits.csv
 id,d

@@ -221,13 +221,13 @@ async fn backup_body(lake: &Lake, lock: Option<&crate::lake_lock::LakeLock>, dat
             None => Box::pin(crate::write::send(&source.url, Request::Ddl(d, None, None), &lake.node)).await,
         }
     };
-    let first = ask(Ddl::Pin { lake: pin.clone(), ms: None, lease: false, release: None, renewed: false }).await.with_context(|| format!("pinning {}", source.url))?;
+    let first = ask(Ddl::Pin { lake: pin.clone(), ms: None, lease: false, release: None, renewed: false, maker: None }).await.with_context(|| format!("pinning {}", source.url))?;
     let ms = first["ms"].as_u64();
     let renew = async {
         // (a pin whose lake isn't there is let go after an hour: `branch::sweep`)
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(20 * 60)).await;
-            if let Err(e) = ask(Ddl::Pin { lake: pin.clone(), ms, lease: false, release: None, renewed: true }).await {
+            if let Err(e) = ask(Ddl::Pin { lake: pin.clone(), ms, lease: false, release: None, renewed: true, maker: None }).await {
                 eprintln!("renewing the pin {pin} in {}: {e:#}", source.url);
             }
         }
@@ -469,6 +469,14 @@ async fn restore_into(lake: &Lake, t: &Take) -> Result<Value> {
             *v = Bytes::from(json(&task));
         }
     }
+    // (and its topics' views: the copy would read each topic beside the database it was copied from)
+    let mut held = vec![];
+    for (k, v) in cat.iter_mut().filter(|(k, _)| k.starts_with(crate::views::FEEDS.prefix)) {
+        if let Some(kept) = crate::views::held(v).with_context(|| k.clone())? {
+            held.push(k[crate::views::FEEDS.prefix.len()..].to_string());
+            *v = Bytes::from(kept);
+        }
+    }
     let wanted = paths(&backup, &cat).await?;
     let target = lake.store.clone();
     let mut copying: Vec<(String, String, Wanted)> = wanted.into_iter().map(|(p, w)| (p.clone(), p, w)).collect();
@@ -482,10 +490,11 @@ async fn restore_into(lake: &Lake, t: &Take) -> Result<Value> {
     // which doesn't raise it, so it is at 0 here and takes the backup's mark. A leader that raised it first, `format::alone`,
     // would have its entries written as lists, `store::listed`, and a lower mark would then let a node of that format fail
     // on each table instead of refusing the lake by name)
-    if let Some(f) = backup.cat.get::<crate::format::Stamp>("format").await? {
-        if f.format > crate::format::of(&lake.cat).await?.format {
-            puts.push(("format".into(), json(&f)));
-        }
+    let f = backup.cat.get::<crate::format::Stamp>("format").await?.unwrap_or_default();
+    let least = if held.is_empty() { 0 } else { crate::format::HELD_FEEDS };
+    let at = crate::format::Stamp { format: f.format.max(least), ..f };
+    if at.format > crate::format::of(&lake.cat).await?.format {
+        puts.push(("format".into(), json(&at)));
     }
     lake.cat.start_after(run.commit).await;
     lake.cat.commit(puts, &[]).await?;
@@ -493,6 +502,13 @@ async fn restore_into(lake: &Lake, t: &Take) -> Result<Value> {
     if !suspended.is_empty() {
         out["notice"] = format!("tasks suspended, as in a backup: {} (ALTER TASK name RESUME, once this copy should run them)", suspended.join(", ")).into();
         out["suspended"] = j!(suspended);
+    }
+    if !held.is_empty() {
+        let said = format!("views of topics suspended: {} (ALTER MATERIALIZED VIEW name RESUME, once this copy should read them)", held.join(", "));
+        out["notice"] = match out["notice"].as_str() {
+            Some(tasks) => format!("{tasks}; {said}"),
+            None => said,
+        }.into();
     }
     Ok(out)
 }
@@ -884,7 +900,7 @@ mod tests {
         assert_eq!(refused(unless(Ddl::Backup(run(true, false)))), "42501", "a first run, IF NOT EXISTS");
         assert_eq!(refused(Ddl::Replacing { name: "b".into(), then: Box::new(Ddl::Backup(run(false, true))) }), "42501", "a restore, OR REPLACE");
         assert!(sent(&Ddl::Backup(run(false, false))).is_ok(), "a later run of a backup");
-        assert!(sent(&Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None, renewed: false }).is_ok(), "another Ddl");
+        assert!(sent(&Ddl::Pin { lake: "x".into(), ms: None, lease: false, release: None, renewed: false, maker: None }).is_ok(), "another Ddl");
     }
 
     /// I9a (worker A): a table whose versions another format keeps is copied whole, its folder's objects (data and metadata),

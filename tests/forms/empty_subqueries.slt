@@ -549,3 +549,43 @@ DROP TABLE es_o
 
 statement ok
 DROP TABLE es_t
+
+# A subquery whose own WHERE compares its column with the value outside, over a NULL: its rows are those where that is true,
+# so none of them is NULL and x IN (…) is true or false, never NULL.
+statement ok
+CREATE TABLE es_x (x INT)
+
+statement ok
+CREATE TABLE es_y (y INT)
+
+statement ok
+INSERT INTO es_x VALUES (1), (2), (NULL)
+
+statement ok
+INSERT INTO es_y VALUES (1), (NULL)
+
+query ITT
+SELECT x, x IN (SELECT y FROM es_y WHERE y = x), x NOT IN (SELECT y FROM es_y WHERE y = x) FROM es_x ORDER BY x
+----
+1 true false
+2 false true
+NULL false true
+
+query I
+SELECT x FROM es_x WHERE x NOT IN (SELECT y FROM es_y WHERE y = x) ORDER BY x
+----
+2
+NULL
+
+query IT
+SELECT x, x IN (SELECT y FROM es_y WHERE y = x OR y IS NULL) FROM es_x ORDER BY x
+----
+1 true
+2 NULL
+NULL NULL
+
+statement ok
+DROP TABLE es_x
+
+statement ok
+DROP TABLE es_y

@@ -74,18 +74,8 @@ curl -s localhost:8080/stats
 
 ### More values
 
-| Value | Default | Does |
-|---|---|---|
-| `image.repository`, `image.tag`, `image.pullPolicy` | `ghcr.io/alimardon123/pondra`, the chart's `appVersion`, `IfNotPresent` | the image. `imagePullSecrets` is for a private registry |
-| `python.enabled` | `false` | the `-python` image and `--python auto`. Needs `auth.enabled` |
-| `ack`, `ackReplicas` | `auto`, `2` | when a write is acknowledged. [Clusters](/pondra/guides/clusters/#when-the-leader-stops) has each one |
-| `persistence.enabled`, `.size`, `.storageClass`, `.accessModes` | `true`, `20Gi`, the cluster's default, `[ReadWriteOnce]` | each node's `/data` |
-| `resources` | `{}` | CPU and memory of a node |
-| `podDisruptionBudget.enabled`, `.maxUnavailable` | `true`, `1` | one node away at a time, with more than one node |
-| `terminationGracePeriodSeconds` | `60` | the time a stopping node has to hand the lead on |
-| `nodeSelector`, `tolerations`, `affinity`, `priorityClassName` | empty | where the nodes run. Readers too, unless their own value is given |
-| `antiAffinity` | `preferred` | [Scale](#scale) says what each setting does |
-| `extraArgs`, `extraEnv`, `extraEnvFrom`, `extraVolumes`, `extraVolumeMounts` | `[]` | more `pondra serve` flags, variables and volumes, such as `[--tier-secs, "5", --publish, "delta,iceberg"]` |
+[Helm chart values](/pondra/reference/helm-values/) lists every value with its default: the image, a node's volume,
+CPU and memory, where pods run, more flags and variables, and the rest.
 
 The pods run as user 65532, with a read-only root filesystem and every capability dropped.
 

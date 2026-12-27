@@ -44,6 +44,7 @@ pub mod in_task;
 #[cfg(feature = "lake")] pub mod page; // (a page is a member on the core's lake, one per module)
 pub mod request_body;
 pub use pondra_base::text;
+#[cfg(feature = "lake")] pub(crate) use pondra_base::alike;
 pub use pondra_base::hashes;
 use pondra_base::hll_registers;
 use pondra_base::words;
@@ -140,6 +141,7 @@ mod duck_text;
 mod duck_types;
 mod asks;
 mod friendly;
+mod function_texts;
 mod sort_names;
 mod mixed;
 mod moment_format; // (a format of digits, names and plain text: read once, a column written or read by it)
@@ -150,6 +152,7 @@ mod matcher;
 mod pattern;
 mod lateral;
 mod unnest_deep;
+mod brackets; // (`(id)::text`: a name read without the brackets round it, before a pass looks for a column)
 mod dotted_keys; // (`payload.userId`: a key read by a dot kept as it is written, before a name is folded)
 mod folded; // (a name written without quotes read in lower case, before a pass compares it)
 mod using; // (the one column a join by names makes, `USING (k)`: the front's pass)
@@ -237,6 +240,7 @@ mod windows_whole; // (a window whose functions read whole groups, answered many
 mod first_values; // (`first_value` and `last_value` of each group by packed keys: `arg_max`)
 mod windows_by_batch; // (a window over rows sorted by group, answered a batch at a time: DataFusion's stays for the rest)
 mod best_rows; // (each group's best few rows held before the sort of a `row_number() … <= 3`: beside `first_rows`)
+mod any_groups; // (the groups a LIMIT with no ORDER BY gives, picked before they are made)
 mod first_rows; // (each group's first row held before the sort of a `row_number() … = 1`)
 mod nans;
 mod true_orders;
@@ -260,6 +264,7 @@ mod keys_first;
 mod best_pages;
 #[cfg(feature = "lake")] mod word_lists; // (a scan of files asks their word lists what its filter asks: ADR-138)
 mod same_names;
+mod same_values; // (whether a plan whose select lists were moved still gives the values it gave)
 mod another_value;
 mod apart;
 mod late_rows;
@@ -417,6 +422,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] pub use pondra_catalog::members;
 #[cfg(feature = "lake")] pub mod node;
 #[cfg(feature = "lake")] mod objects;
+#[cfg(feature = "lake")] mod old_rows; // (a changed table's old rows, left out by a filter where it is read)
 #[cfg(feature = "lake")] mod own_keys; // (what this machine signs its requests to a cloud with, found out before a bucket's store is made)
 #[cfg(feature = "lake")] use pondra_catalog::kinds; // (the catalog's kinds table: what each kind of object is, as the registry lists it)
 #[cfg(feature = "lake")] mod oom;
@@ -458,6 +464,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod literals;
 #[cfg(feature = "doors")] mod ci;
 #[cfg(feature = "doors")] mod project;
+#[cfg(feature = "doors")] mod stages;
 #[cfg(feature = "lake")] mod protect;
 #[cfg(feature = "lake")] mod query;
 #[cfg(feature = "lake")] mod readings;

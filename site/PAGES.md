@@ -137,6 +137,7 @@ what each page **owns**. A topic is explained on its owner page only; every othe
 | `guides/environments.mdx` | branches: `CREATE DATABASE … CLONE`, writes apart, `pondra.diff`, `REFRESH`, `pondra branch` and `switch`, separate servers | ADR-047, ADR-058 |
 | `guides/projects.mdx` | project files, `pondra init`, `plan`, `apply`, `test`, `status`, `capture`, `export`, migrations, seeds | ADR-060, `src/project.rs`, `src/apply.rs` |
 | `guides/deploy-from-ci.mdx` | `pondra ci init`, a database for each pull request, `pondra diff`, protected databases | ADR-060, `src/ci.rs` |
+| `guides/approvals.mdx` | a database whose applies wait: `approval`, `GRANT APPROVE`, `pondra approve`, `pondra.plans`, `--emergency` | ADR-135 |
 | `guides/git.mdx` | Git folders: git tokens and their `SCOPE`, `git_checkout`, `git_status`, `git_commit`, `git_pull`, `git_pull_request` | ADR-060 §8, `src/git.rs` |
 
 ### Connect
@@ -240,6 +241,7 @@ what each page **owns**. A topic is explained on its owner page only; every othe
 | `sql/statements.mdx` | the map of statements by what they do, and every form this build takes, each with its page (written by `docs_check.py --write-tables`; a statement with no page in `STATEMENT_PAGES` fails) | `pondra.statements` |
 | `sql/not-supported.mdx` | what is refused by name, with its code and what to write instead; the lists of refused statements and functions (written by `docs_check.py --write-tables`) | `pondra.statements`, `pondra.functions` |
 | `sql/functions.mdx` | the functions Pondra adds to DataFusion's (JSON, vectors, files, AI, Spark's, `pondra.*`) | `src/udf.rs`, `src/files.rs`, `src/ai.rs` |
+| `sql/function-list.mdx` | every function by topic: its names, what it gives, an example and its answer (written by `docs_check.py --write-tables`) | `src/function_texts.tsv` |
 | `sql/row-patterns.mdx` | `MATCH_RECOGNIZE`: the clauses, `ONE ROW` and `ALL ROWS PER MATCH` with their empty-match and unmatched options, the pattern's operators, `DEFINE`, `RUNNING` and `FINAL`, the aggregates, and what isn't supported yet with what to write instead | ADR-073, `src/pattern.rs`, `src/matcher.rs` |
 | `sql/table-options.mdx` | every `WITH (…)` option of tables, materialized views and functions | the ADRs |
 | `sql/system-tables.mdx` | system columns and every `pondra.*` table | ADR-020, ADR-027, ADR-048 |
@@ -277,6 +279,7 @@ what each page **owns**. A topic is explained on its owner page only; every othe
 | `reference/errors.mdx` | every SQLSTATE, its HTTP status, what to do, catching one in each language; the coverage check reads the codes from the source | `base/src/codes.rs` |
 | `reference/metrics.mdx` | every metric and span (written by `docs_check.py --write-tables`), how to read them, which to watch | `pondra.metrics`, `pondra.span_kinds` |
 | `reference/environment.mdx` | every `PONDRA_*` environment variable, with its default | `grep -rn 'PONDRA_' src python js` |
+| `reference/helm-values.mdx` | every value of the Helm chart, with its default (held to the chart by `docs_check.py`'s coverage) | `deploy/helm/pondra/values.yaml` |
 | `reference/console.mdx` | every key, menu and setting of the console, and its registry for extensions | `src/console/` |
 | `sql/glossary.mdx` | every kind, part and pattern, written from `GET /kinds` (`tools/docs_check.py --write-glossary`) | `src/objects.rs` |
 | `reference/stability.mdx` | what 1.x keeps stable, what may change in any release, how something is deprecated, which releases get fixes | `catalog/src/format.rs`, `tools/upgrade_check.py` |

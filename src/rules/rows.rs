@@ -89,21 +89,60 @@ pub(crate) fn plain_values(text: &str) -> bool { query(text).is_ok_and(|q| value
 /// A query that is one row of `VALUES`: its rows can't hold a key twice (`change::merge` asks nothing more of them).
 pub(crate) fn one_row(q: &ast::Query) -> bool { values_of(q).is_some_and(|v| v.rows.len() == 1) }
 
-/// The width of a query that is one row of `VALUES` whose values read nothing but themselves: no subquery, and no
-/// function but the statement's time (`now()`, `current_date`, …), where a function may be a routine that reads a table.
-/// A one-row upsert's row is worked out once, before its key's lock (`txn::upsert_point`), so a value that read a table
-/// would read it before the lock, where the planned MERGE reads it after: such a row stays with the planned MERGE.
-/// None for any other query. `write::parse` asks it once, of the statement it parsed (`change::Upsert::row`).
-pub(crate) fn constant_width(q: &ast::Query) -> Option<usize> {
+/// The name of a MERGE's source (`(VALUES …) AS v(id, n)`, `unnest($1::int[], $2::text[]) AS v(id, n)`, `(SELECT unnest(…) AS id) AS v`)
+/// that reads nothing but itself: no table, and no function but those that make rows of what they are given (the statement's time is
+/// SQL's: its SET may read it too). A program sends its rows so, and they can be worked out before their keys' locks, as an upsert's
+/// (`constant_rows`). None for any other, and for more rows of `VALUES` than are looked up at once.
+pub(crate) fn constant_source(source: &ast::TableFactor) -> Option<String> {
+    use std::ops::ControlFlow::{self, Break, Continue};
+    struct Reads;
+    impl Reads {
+        fn call(name: &ast::ObjectName) -> ControlFlow<()> {
+            let name = name.to_string();
+            let makes = ["unnest", "generate_series", "json_to_recordset", "jsonb_to_recordset"].iter().any(|f| name.eq_ignore_ascii_case(f));
+            if makes { Continue(()) } else { Break(()) }
+        }
+    }
+    impl ast::Visitor for Reads {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &ast::Query) -> ControlFlow<()> {
+            if values_of(q).is_some_and(|v| v.rows.len() > crate::serve::BATCH) { Break(()) } else { Continue(()) }
+        }
+        fn pre_visit_table_factor(&mut self, f: &ast::TableFactor) -> ControlFlow<()> {
+            match f {
+                ast::TableFactor::Table { name, args: Some(_), .. } | ast::TableFactor::Function { name, .. } => Self::call(name),
+                ast::TableFactor::Derived { .. } | ast::TableFactor::UNNEST { .. } => Continue(()),
+                _ => Break(()),
+            }
+        }
+        fn pre_visit_expr(&mut self, e: &ast::Expr) -> ControlFlow<()> {
+            match e {
+                ast::Expr::Function(f) => Self::call(&f.name),
+                _ => Continue(()),
+            }
+        }
+    }
+    let (ast::TableFactor::Table { alias, .. } | ast::TableFactor::Function { alias, .. } | ast::TableFactor::Derived { alias, .. } | ast::TableFactor::UNNEST { alias, .. }) = source else { return None };
+    let named = crate::text::ident(&alias.as_ref()?.name);
+    crate::walk::visit(source, &mut Reads).is_continue().then_some(named)
+}
+
+/// The width of the rows of a query that is `VALUES` whose values read nothing but themselves, and how many they are: no subquery, and
+/// no function but the statement's time (`now()`, `current_date`, …), where a function may be a routine that reads a table.
+/// An upsert's rows are worked out once, before their keys' locks (`txn::upsert_point`), so a value that read a table
+/// would read it before the lock, where the planned MERGE reads it after: such rows stay with the planned MERGE.
+/// None for any other query, and for more rows than are looked up at once. `write::parse` asks it once, of the statement it parsed
+/// (`change::Upsert::rows`).
+pub(crate) fn constant_rows(q: &ast::Query) -> Option<(usize, usize)> {
     const TIME: [&str; 6] = ["now", "current_timestamp", "current_date", "current_time", "localtimestamp", "localtime"];
-    let v = values_of(q)?;
-    let [row] = v.rows.as_slice() else { return None };
+    let v = values_of(q).filter(|v| v.rows.len() <= crate::serve::BATCH)?;
+    let width = v.rows.first()?.len();
     let reads = crate::walk::visit_expressions(v, |e| match e {
         ast::Expr::Subquery(_) | ast::Expr::Exists { .. } | ast::Expr::InSubquery { .. } => std::ops::ControlFlow::Break(()),
         ast::Expr::Function(f) if !TIME.iter().any(|t| f.name.to_string().eq_ignore_ascii_case(t)) => std::ops::ControlFlow::Break(()),
         _ => std::ops::ControlFlow::Continue(()),
     });
-    reads.is_continue().then_some(row.len())
+    (reads.is_continue() && v.rows.iter().all(|r| r.len() == width)).then_some((width, v.rows.len()))
 }
 
 /// The width of a parsed query's rows, when the query fixes it: a plain `VALUES` whose rows share one width, or a query
@@ -434,12 +473,25 @@ mod tests {
         }
         assert!(one_row(&parsed("VALUES (1, 'a')")) && !one_row(&parsed("VALUES (1), (2)")) && !one_row(&parsed("SELECT 1")) && !one_row(&parsed("VALUES (1) ORDER BY 1")));
         assert!(defaulted(&parsed("VALUES (1, DEFAULT), (2, DEFAULT)"), 1) && !defaulted(&parsed("VALUES (1, DEFAULT), (2, 3)"), 1));
-        assert_eq!(constant_width(&parsed("VALUES (1, 'a', -2.5, CAST('3' AS INT), DATE '2026-10-25', now(), CURRENT_DATE, $1)")), Some(8));
-        assert_eq!(constant_width(&parsed("VALUES (1, (SELECT n FROM c WHERE id = 1) + 1)")), None);
-        assert_eq!(constant_width(&parsed("VALUES ((SELECT max(id) + 1 FROM t), 'x')")), None);
-        assert_eq!(constant_width(&parsed("VALUES (1, lookup(2))")), None);
-        assert_eq!(constant_width(&parsed("VALUES (1, EXISTS (SELECT 1))")), None);
-        assert_eq!(constant_width(&parsed("VALUES (1), (2)")), None);
+        assert_eq!(constant_rows(&parsed("VALUES (1, 'a', -2.5, CAST('3' AS INT), DATE '2026-10-25', now(), CURRENT_DATE, $1)")), Some((8, 1)));
+        assert_eq!(constant_rows(&parsed("VALUES (1, (SELECT n FROM c WHERE id = 1) + 1)")), None);
+        assert_eq!(constant_rows(&parsed("VALUES ((SELECT max(id) + 1 FROM t), 'x')")), None);
+        assert_eq!(constant_rows(&parsed("VALUES (1, lookup(2))")), None);
+        assert_eq!(constant_rows(&parsed("VALUES (1, EXISTS (SELECT 1))")), None);
+        assert_eq!(constant_rows(&parsed("VALUES (1, 2), (2, 3), (4, 5)")), Some((2, 3)));
+        assert_eq!(constant_rows(&parsed("VALUES (1, 2), (2)")), None);
+        assert_eq!(constant_rows(&parsed("VALUES (1, 2), (2, (SELECT 1))")), None);
+        let source = |sql: &str| match crate::parsed::once(&format!("SELECT * FROM {sql}")).unwrap().pop().unwrap() {
+            ast::Statement::Query(q) => constant_source(&q.body.as_select().unwrap().from[0].relation),
+            other => panic!("{other}"),
+        };
+        for own in ["(VALUES (1, 'a'), (2, 'b'::text)) AS v(id, s)", "unnest(ARRAY[1, 2], ARRAY['a', 'b']) AS v(id, s)", "(SELECT unnest(ARRAY[1, 2]) AS id, unnest(ARRAY['a', 'b']) AS s) AS v",
+            "json_to_recordset('[]') AS v(id INT, s TEXT)", "(SELECT i, i + 1 AS n FROM generate_series(1, 9) AS g(i)) AS v"] {
+            assert_eq!(source(own).as_deref(), Some("v"), "{own}");
+        }
+        for reads in ["s", "a.b AS v", "(SELECT * FROM s) AS v", "(VALUES (1, (SELECT max(id) FROM s))) AS v(id, n)", "f(1) AS v", "(VALUES (1, f(2))) AS v(id, n)", "read_parquet('x') AS v", "(VALUES (nextval('q'))) AS v(id)", "(VALUES (1, now())) AS v(id, at)", "unnest(ARRAY[1, 2])"] {
+            assert_eq!(source(reads), None, "{reads}");
+        }
         let names: Vec<String> = ["a", "b", "c"].iter().map(|n| n.to_string()).collect();
         assert_eq!(implicit(&names, Some(1)), ["a"]);
         assert_eq!(implicit(&names, Some(2)), ["a", "b"]);

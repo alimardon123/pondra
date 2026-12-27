@@ -1,6 +1,6 @@
 //! Planning rules Pondra adds to DataFusion's, and the engine settings it starts from.
 use pondra_base::sorts::Sorts;
-use datafusion::arrow::datatypes::{i256, DataType, Field};
+use datafusion::arrow::datatypes::{i256, DataType, Field, TimeUnit};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{plan_err, Column, DFSchema, NullEquality, Result, ScalarValue};
 use datafusion::logical_expr::simplify::SimplifyContext;
@@ -16,6 +16,7 @@ use datafusion::physical_optimizer::{optimizer::PhysicalOptimizer, PhysicalOptim
 use datafusion::physical_expr::expressions::{lit, Column as PhysicalColumn, DynamicFilterPhysicalExpr};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::recursive_query::RecursiveQueryExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -179,6 +180,7 @@ pub fn rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let shared = rules.iter().position(|r| r.name() == "common_sub_expression_eliminate").unwrap_or(0);
     rules.insert(shared, Arc::new(crate::checked::SharedArguments)); // (before it: it takes a value two FILTERs share into a projection, for every row)
     rules.push(Arc::new(ScaledLiterals)); // (after the simplifier folds a literal's cast)
+    rules.push(Arc::new(crate::narrowed::DaysCast)); // (after the simplifier, which asks a constant day of the moment itself)
     rules.push(Arc::new(MapKeys)); // (after the simplifier, which makes one read of two)
     rules.push(Arc::new(crate::zeros_in::ZerosIn)); // (after the simplifier, which makes ORed `=`s of a column one IN list)
     rules.push(Arc::new(crate::multiply::Products)); // (a DECIMAL product in native integers when its values are small)
@@ -1491,17 +1493,17 @@ pub(crate) fn branches_mapped(u: datafusion::logical_expr::Union, picks: &dyn Fn
     Ok(LogicalPlan::Union(datafusion::logical_expr::Union::try_new_with_loose_types(inputs)?))
 }
 
-/// `to_timestamp(…)` and its `_seconds`, `_millis`, `_micros` and `_nanos` answer a `TIMESTAMP`
-/// without a zone (UTC's time of day for text that names a zone), as DataFusion, Spark and
-/// DuckDB's `strptime` do (ADR-032), though the session's zone is UTC so that `TIMESTAMPTZ`
-/// columns are UTC's (`config`). DataFusion reads that zone into these functions when they are
-/// made; here they are made without it, every time the session's settings change. (With it, they
-/// also answered a column of text without the zone their type said, and the batch was refused:
-/// the answer is cast to the type they say.)
+/// `to_timestamp(…)` answers a `TIMESTAMPTZ`, as Postgres's and DuckDB's does: what it is given is an instant, so
+/// `to_timestamp(n) AT TIME ZONE 'America/New_York'` is New York's clock, and it counts microseconds, so the year 3000 is one it has
+/// (DataFusion's counts nanoseconds, which end in 2262). DataFusion's own `to_timestamp_seconds`, `_millis`,
+/// `_micros` and `_nanos`, and `from_unixtime`, answer a `TIMESTAMP` without a zone (UTC's time of day for text that names
+/// a zone; ADR-032), though the session's zone is UTC so that `TIMESTAMPTZ` columns are UTC's (`config`). DataFusion reads
+/// that zone into these functions when they are made; here they are made without it, every time the session's settings
+/// change. (With it, they also answered a column of text without the zone their type said, and the batch was refused: the
+/// answer is cast to the type they say.)
 ///
-/// In a session whose zone isn't UTC they answer a TIMESTAMPTZ, as Postgres's `to_timestamp` does: a TIMESTAMP is that
-/// session's clock (`zones::InZone`), so `to_timestamp(0)` on UTC's, put in a TIMESTAMPTZ column, would be another instant.
-/// So does `from_unixtime`.
+/// In a session whose zone isn't UTC those answer a TIMESTAMPTZ too: a TIMESTAMP is that session's clock (`zones::InZone`),
+/// so `to_timestamp_seconds(0)` on UTC's, put in a TIMESTAMPTZ column, would be another instant.
 pub fn register_zoned(ctx: &datafusion::prelude::SessionContext) {
     use datafusion::execution::FunctionRegistry;
     let config = ctx.copied_config();
@@ -1530,11 +1532,15 @@ struct Zoned {
 }
 
 impl Zoned {
+    /// Whether it is `to_timestamp` itself, Postgres's function: its siblings are DataFusion's own.
+    fn is_postgres(&self) -> bool { self.inner.name() == "to_timestamp" }
+
     /// The type said where the function's own is `t`.
     fn said(&self, t: DataType) -> DataType {
-        match (&self.zone, t) {
-            (Some(_), DataType::Timestamp(unit, None)) => DataType::Timestamp(unit, Some("+00:00".into())),
-            (_, t) => t, // (`from_unixtime(n, zone)` names its own)
+        match t {
+            DataType::Timestamp(_, None) if self.is_postgres() => DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+            DataType::Timestamp(unit, None) if self.zone.is_some() => DataType::Timestamp(unit, Some("+00:00".into())),
+            t => t, // (`from_unixtime(n, zone)` names its own)
         }
     }
 }
@@ -1560,14 +1566,20 @@ impl datafusion::logical_expr::ScalarUDFImpl for Zoned {
     }
     fn invoke_with_args(&self, mut args: datafusion::logical_expr::ScalarFunctionArgs) -> Result<datafusion::logical_expr::ColumnarValue> {
         let want = args.return_field.data_type().clone();
+        if let (true, [value]) = (self.is_postgres(), &args.args[..]) {
+            // (a text, a TIMESTAMP and a DATE as a cast in this session reads them, in any year. A number is `Templated`'s)
+            let out = crate::zones::value_in(value, self.zone.as_deref().unwrap_or("UTC"), &want)?;
+            return if out.data_type() == want { Ok(out) } else { out.cast_to(&want, None) };
+        }
+        if let DataType::Timestamp(unit, Some(z)) = &want {
+            if z.as_ref() == "+00:00" {
+                let unit = if self.is_postgres() { TimeUnit::Nanosecond } else { *unit };
+                args.return_field = Arc::new(args.return_field.as_ref().clone().with_data_type(DataType::Timestamp(unit, None))); // (as the function made with no zone says it)
+            }
+        }
         let out = match &self.zone {
             None => self.inner.invoke_with_args(args)?,
             Some(zone) => {
-                if let DataType::Timestamp(unit, Some(z)) = &want {
-                    if z.as_ref() == "+00:00" {
-                        args.return_field = Arc::new(args.return_field.as_ref().clone().with_data_type(DataType::Timestamp(*unit, None))); // (as the function made with no zone says it)
-                    }
-                }
                 // (a text with no zone, and a TIMESTAMP, are the session's clock: the text's instant before it is read, or what
                 // a format of its own with no zone read)
                 let text = args.args.first().is_some_and(|x| matches!(x.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View));
@@ -1581,7 +1593,16 @@ impl datafusion::logical_expr::ScalarUDFImpl for Zoned {
                 if clock { crate::zones::value_in(&out, zone, &want)? } else { out }
             }
         };
-        if out.data_type() == want { Ok(out) } else { out.cast_to(&want, None) }
+        match (out, &want) {
+            // (UTC's clock is the instant: the same numbers, by the type that says so. Arrow's cast asks the zone of each value)
+            (datafusion::logical_expr::ColumnarValue::Array(a), DataType::Timestamp(unit, Some(z))) if z.as_ref() == "+00:00" && *a.data_type() == DataType::Timestamp(*unit, None) => {
+                Ok(datafusion::logical_expr::ColumnarValue::Array(datafusion::arrow::array::make_array(a.to_data().into_builder().data_type(want).build()?)))
+            }
+            (out, want) if out.data_type() == *want => Ok(out),
+            // (a format of chrono's, read as nanoseconds on UTC's clock)
+            (out, want) if self.is_postgres() => crate::zones::value_in(&out, "UTC", want),
+            (out, want) => out.cast_to(want, None),
+        }
     }
 }
 
@@ -2225,7 +2246,9 @@ fn nulls_found(subquery: &LogicalPlan) -> Result<Expr> {
 fn mark_join(left: &LogicalPlan, subquery: &LogicalPlan, eq: Option<(Expr, Expr)>, unknown: bool, alias: String) -> Result<Option<(LogicalPlan, Expr)>> {
     use datafusion::logical_expr::expr_rewriter::{create_col_from_scalar_expr, replace_col};
     use datafusion::optimizer::decorrelate::PullUpCorrelatedExpr;
-    let in_predicate = eq.clone().map(|(x, y)| x.eq(y));
+    // (what the subquery's own WHERE says again of `x = y` is said once; `unknown` asks another thing, so there it stays:
+    // of `x IN (SELECT y … WHERE y = x)`, no NULL among the y's is a row)
+    let in_predicate = eq.clone().filter(|_| !unknown).map(|(x, y)| x.eq(y));
     let mut pull_up = PullUpCorrelatedExpr::new().with_exists_sub_query(eq.is_none()).with_in_predicate_opt(in_predicate);
     let pulled = subquery.clone().rewrite(&mut pull_up).data()?;
     if !pull_up.can_pull_up {
@@ -2364,7 +2387,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(sides, looked(Arc::new(crate::set_all::Counted))); // (INTERSECT ALL and EXCEPT ALL by counting: before the joins' sides turn)
     rules.insert(sides + 1, looked(Arc::new(crate::keys_below::TypedNulls))); // (after: a counted set's keys are its columns)
     let sides = sides + 2;
-    rules.insert(sides, Arc::new(FilterShares { apart: true })); // (the joins' sides are picked by their inputs' sizes)
+    rules.insert(sides, Arc::new(FilterShares)); // (the joins' sides are picked by their inputs' sizes)
     rules.insert(sides + 1, looked(Arc::new(crate::keys_once::KeysOnce { sent: false }))); // (after: it says what a side asked for its keys alone comes to)
     let at = sides + 3;
     rules.insert(at, Arc::new(crate::frugal::SpillingJoins)); // (a frugal retry's joins of one partition: right after JoinSelection, before the rules that read its hash joins)
@@ -2383,7 +2406,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.insert(end, Arc::new(crate::hot::TopFirst)); // (after DataFusion's own sort pushdown)
     rules.insert(end, Arc::new(MinMaxBounds)); // (after the filters are pushed down)
     let filters = rules.iter().position(|r| r.name() == "FilterPushdown").unwrap_or(0);
-    rules.insert(filters + 1, Arc::new(FilterShares { apart: false })); // (again: a filter pushed into a union's parts is a new one, at DataFusion's fifth)
+    rules.insert(filters + 1, Arc::new(FilterShares)); // (again: a filter pushed into a union's parts is a new one, at DataFusion's fifth)
     rules.insert(filters + 1, Arc::new(WideTopN { kept: true })); // (after: a filter that stays above its scan filters in both places)
     rules.insert(filters, Arc::new(WideTopN { kept: false })); // (before the filters are pushed down: then they go into the scan)
     rules.insert(rules.iter().position(|r| r.name() == "PushdownSort").unwrap_or(rules.len()), Arc::new(crate::late_rows::LateRows)); // (before DataFusion's sort and dynamic filter pushdown: they then find its narrow top-N's scan)
@@ -2419,6 +2442,7 @@ pub fn physical_rules() -> Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>> {
     rules.push(looked(Arc::new(crate::best_pages::BestPages))); // (after it: a scan it reads another way is left as it is)
     rules.push(looked(Arc::new(crate::word_lists::WordLists { step: false }))); // (after it too: a scan it reads another way is left as it is)
     rules.push(looked(Arc::new(crate::from_last::FromLast))); // (after best_pages, whose top-N looks for its scan through the steps between them: this one stands there, under the others)
+    rules.push(looked(Arc::new(crate::any_groups::AnyGroups))); // (after the rules that look for a grouping's scan right below it)
     rules.push(looked(Arc::new(crate::reuse::Onces))); // (last of all: a WITH query held for its uses is no other rule's to change)
     #[cfg(feature = "lake")]
     rules.insert(rules.iter().position(|r| r.name() == "SanityCheckPlan").unwrap_or(rules.len()), Arc::new(crate::slices::BySlices)); // (after the rest: the steps it runs over slices are the ones that run)
@@ -2505,17 +2529,12 @@ impl PhysicalOptimizerRule for OwnTotals {
 /// (`share`), as the join order does, in place of DataFusion's fifth. The joins then build on the
 /// side that is smaller: TPC-H q12 built its hash table on 1.5M orders, its other side the 31K
 /// lineitems an OR of ship modes leaves. A filter none of whose columns' counts or ranges are known
-/// keeps DataFusion's fifth. It runs just before DataFusion picks the joins' sides, and a share
-/// under 1% counts as 1%, the least a filter's estimate can say. So there (`apart`), a filter under
-/// 1% with conditions DataFusion sizes beside those it can't is two filters while the sides are
-/// picked: the ones it can't, at Pondra's share, under the ones it sizes by their columns' ranges,
-/// which can say less. TPC-DS q68's two days of three years keep 72 of 73,049 dates, counted 731 at
-/// 1%, and the joins above them built on 100,000 customers instead of the 2,000 rows they meet.
-/// DataFusion's `FilterPushdown`, right after, makes them one filter again (the second run sizes it).
+/// keeps DataFusion's fifth. It runs just before DataFusion picks the joins' sides. The share is as
+/// small as it is (DataFusion's own is a whole percent, 1% the least): a quarter named by its text
+/// is 91 of 73,049 dates, and counted as 731 of them it cut no scan of TPC-DS q17's sales
+/// (`kept_keys`), 14 million rows of which went into the join under it.
 #[derive(Debug)]
-struct FilterShares {
-    apart: bool,
-}
+struct FilterShares;
 
 impl PhysicalOptimizerRule for FilterShares {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
@@ -2526,18 +2545,16 @@ impl PhysicalOptimizerRule for FilterShares {
             if check_support(f.predicate(), &f.input().schema()) {
                 return Ok(Transformed::no(p)); // (DataFusion sizes it from its columns' ranges)
             }
-            let Some(kept) = input_share(f.input(), &conds(f.predicate()))? else {
+            let conds = conds(f.predicate());
+            let nearly = conds.iter().all(|c| *c == Cond::Nearly).then_some(1.0);
+            let Some(kept) = nearly.map_or_else(|| input_share(f.input(), &conds), |all| Ok(Some(all)))? else {
                 return Ok(Transformed::no(p)); // (nothing known of its columns: DataFusion's guess stands, as before)
             };
-            if self.apart && kept < 0.01 {
-                if let Some(two) = apart(f)? {
-                    return Ok(Transformed::yes(two));
-                }
-            }
-            if percent(kept) == f.default_selectivity() {
+            let kept = kept.clamp(0.0, 1.0) * 100.0;
+            if kept == f.default_selectivity() {
                 return Ok(Transformed::no(p));
             }
-            Ok(Transformed::yes(Arc::new(FilterExecBuilder::from(f).with_default_selectivity(percent(kept)).build()?) as Arc<dyn ExecutionPlan>))
+            Ok(Transformed::yes(Arc::new(FilterExecBuilder::from(f).with_default_selectivity(kept).build()?) as Arc<dyn ExecutionPlan>))
         })
         .data()
     }
@@ -2549,29 +2566,6 @@ impl PhysicalOptimizerRule for FilterShares {
     fn schema_check(&self) -> bool {
         true
     }
-}
-
-/// A share as a filter's estimate says it: a whole percent, 1% at least.
-fn percent(kept: f64) -> f64 {
-    (kept * 100.0).round().clamp(1.0, 100.0)
-}
-
-/// `f` as two filters (`FilterShares`): its conditions DataFusion can't size, at the share Pondra
-/// counts for them, under those it sizes from their columns' ranges. None unless it has both.
-fn apart(f: &FilterExec) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    use datafusion::physical_expr::intervals::utils::check_support;
-    use datafusion::physical_expr::{split_conjunction, utils::conjunction};
-    use datafusion::physical_plan::filter::FilterExecBuilder;
-    let schema = f.input().schema();
-    let (sized, rest): (Vec<_>, Vec<_>) = split_conjunction(f.predicate()).into_iter().cloned().partition(|c| check_support(c, &schema));
-    if sized.is_empty() || rest.is_empty() {
-        return Ok(None);
-    }
-    let rest = conjunction(rest);
-    let Some(kept) = input_share(f.input(), &conds(&rest))? else { return Ok(None) };
-    let below = FilterExecBuilder::from(f).with_predicate(rest).apply_projection(None)?.with_fetch(None).with_default_selectivity(percent(kept)).build()?;
-    let above = FilterExecBuilder::from(f).with_predicate(conjunction(sized)).with_input(Arc::new(below)).build()?;
-    Ok(Some(Arc::new(above)))
 }
 
 /// The share of `input`'s rows a filter's conditions keep, or None when nothing is known of their
@@ -2657,7 +2651,7 @@ fn physical_cond(e: &Arc<dyn PhysicalExpr>) -> Cond<usize> {
             Operator::Eq => Cond::Equal(c),
             Operator::NotEq => Cond::Not(vec![Cond::Equal(c)]),
             Operator::IsDistinctFrom if is_mark(b.left()) => Cond::kept(),
-            op => v.and_then(number).and_then(|v| bounds(op, v)).map_or(Cond::Other, |(lo, hi)| Cond::Bound(c, lo, hi)),
+            op => compared(c, op, v.map(number)),
         };
     }
     if let Some(l) = e.downcast_ref::<InListExpr>() {
@@ -2665,11 +2659,21 @@ fn physical_cond(e: &Arc<dyn PhysicalExpr>) -> Cond<usize> {
         let within = Cond::Within(c, l.list().len());
         return if l.negated() { Cond::Not(vec![within]) } else { within };
     }
+    if stands(e) {
+        return Cond::Nearly;
+    }
     match e.downcast_ref::<NotExpr>() {
         Some(n) => Cond::Not(conds(n.arg())),
         None => Cond::Other,
     }
 }
+
+/// The function that leaves a changed table's old rows out of a read (`old_rows.rs`): a few of its rows, or a purge would
+/// have rewritten its files.
+pub(crate) const STANDS: &str = "$stands"; // (no name a statement can give a function of its own)
+
+/// Is this condition that function's?
+pub(crate) fn stands(e: &Arc<dyn PhysicalExpr>) -> bool { e.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>().is_some_and(|f| f.name() == STANDS) }
 
 /// A global `min` / `max` hands the scans a filter of the rows that could still change its answer
 /// (DataFusion's `a < least so far OR b > greatest so far`), and the scans skip row groups and hot
@@ -2742,8 +2746,13 @@ pub(crate) const WIDE: usize = 16;
 impl PhysicalOptimizerRule for WideTopN {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
         execs_down(plan, &mut |p| {
-            if !p.downcast_ref::<SortExec>().is_some_and(|s| s.fetch().is_some()) {
-                return Ok(Transformed::no(p));
+            let Some(rows) = p.downcast_ref::<SortExec>().and_then(|s| s.fetch()) else { return Ok(Transformed::no(p)) };
+            let input = p.children()[0].clone();
+            if input.schema().fields().is_empty() {
+                // (rows of no columns are all alike, so any of them are the first: DataFusion's top-N makes no batch of such rows, and
+                // `SELECT count(*) FROM (SELECT x FROM t ORDER BY random() LIMIT 2)` failed)
+                let one: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(input));
+                return Ok(Transformed::yes(Arc::new(GlobalLimitExec::new(one, 0, Some(rows)))));
             }
             let child = late(p.children()[0].clone(), self.kept)?;
             if Arc::ptr_eq(&child, p.children()[0]) {
@@ -3993,8 +4002,10 @@ enum Cond<K> {
     Bound(K, f64, f64),     // (the column between these values, either end open)
     Equal(K),               // (the column is one value)
     Within(K, usize),       // (the column is one of so many values)
+    Ends(K, bool, bool),    // (the column past a value not known yet, a parameter's or a subquery's: from below, from above)
     Any(Vec<Vec<Cond<K>>>), // (one of these conjunctions holds: an OR)
     Not(Vec<Cond<K>>),      // (this conjunction doesn't hold)
+    Nearly,                 // (every row but a few: `STANDS`)
     Other,
 }
 
@@ -4019,13 +4030,16 @@ trait Facts<K> {
 /// The share of its rows a filter's conditions keep. `column = value` keeps one of the column's
 /// distinct values and `column IN (…)` as many as it lists; ranges on a column whose least and
 /// greatest values are known keep the part of that span they leave, both ends of one column
-/// together (a month of dates is a month of the table's years, not a quarter of them). An OR keeps
-/// what any of its sides keeps, a NOT what its side leaves. Anything else keeps about a third. A
+/// together (a month of dates is a month of the table's years, not a quarter of them). Between two
+/// values that aren't known yet is a part of the column's values, not a third of a third: as many as
+/// their count's square root, and half a percent at the least, as Postgres has it. An OR keeps
+/// what any of its sides keeps, a NOT what its side leaves, a hundredth at the least. Anything else keeps about a third. A
 /// third for every condition made a month of TPC-DS's dates look like a tenth of them, so its joins
 /// started from the sales instead.
 fn share<K: Clone + Eq + std::hash::Hash>(facts: &impl Facts<K>, conds: &[Cond<K>]) -> f64 {
     const THIRD: f64 = 0.3;
     let (mut share, mut left) = (1.0, std::collections::HashMap::<K, (f64, f64)>::new());
+    let mut open = std::collections::HashMap::<K, (bool, bool)>::new();
     for c in conds {
         share *= match c {
             Cond::Bound(k, lo, hi) => match facts.span(k) {
@@ -4036,10 +4050,18 @@ fn share<K: Clone + Eq + std::hash::Hash>(facts: &impl Facts<K>, conds: &[Cond<K
                 }
                 None => THIRD,
             },
+            Cond::Ends(k, below, above) => {
+                let ends = open.entry(k.clone()).or_default();
+                *ends = (ends.0 || *below, ends.1 || *above);
+                continue;
+            }
             Cond::Equal(k) => facts.distinct(k).map_or(THIRD, |d| 1.0 / d.max(1) as f64),
             Cond::Within(k, n) => facts.distinct(k).map_or(THIRD, |d| (*n as f64 / d.max(1) as f64).min(1.0)),
             Cond::Any(sides) => 1.0 - sides.iter().map(|s| 1.0 - self::share(facts, s)).product::<f64>(),
-            Cond::Not(side) => 1.0 - self::share(facts, side),
+            // (what an estimate near the whole leaves is that estimate's error: `flag <> 'N'` of a column thought to hold one value
+            // is no empty side to build every join above on)
+            Cond::Not(side) => (1.0 - self::share(facts, side)).max(0.01),
+            Cond::Nearly => 1.0,
             Cond::Other => THIRD,
         };
     }
@@ -4048,7 +4070,23 @@ fn share<K: Clone + Eq + std::hash::Hash>(facts: &impl Facts<K>, conds: &[Cond<K
         let least = 1.0 / facts.distinct(&k).unwrap_or(facts.rows()).max(1) as f64; // (one value, at the least)
         share *= if max > min { ((hi - lo) / (max - min)).clamp(least, 1.0) } else { 1.0 };
     }
+    for (k, ends) in open {
+        share *= match (ends, facts.distinct(&k)) {
+            ((true, true), Some(d)) => (1.0 / (d.max(1) as f64).sqrt()).max(0.005),
+            ((true, true), None) => THIRD * THIRD,
+            _ => THIRD,
+        };
+    }
     share
+}
+
+/// `column op value` as a condition. The value: None where it isn't known yet, Some(None) where it is no number.
+fn compared<K>(k: K, op: Operator, v: Option<Option<f64>>) -> Cond<K> {
+    match (v, bounds(op, v.flatten().unwrap_or(0.0))) {
+        (Some(Some(_)), Some((lo, hi))) => Cond::Bound(k, lo, hi),
+        (None, Some((lo, hi))) => Cond::Ends(k, lo.is_finite(), hi.is_finite()),
+        _ => Cond::Other,
+    }
 }
 
 /// The bounds `column op value` leaves the column: `op` as written with the column on the left.
@@ -4085,9 +4123,10 @@ pub(crate) fn filters_keep(filters: &[Expr], schema: &datafusion::arrow::datatyp
 
 /// A logical plan's condition as the estimates count it.
 fn cond(e: &Expr) -> Cond<String> {
-    fn literal(e: &Expr) -> Option<f64> {
+    // (None: not a literal; Some(None): no number)
+    fn literal(e: &Expr) -> Option<Option<f64>> {
         match e {
-            Expr::Literal(v, _) => number(v),
+            Expr::Literal(v, _) => Some(number(v)),
             _ => None,
         }
     }
@@ -4100,16 +4139,19 @@ fn cond(e: &Expr) -> Cond<String> {
         }
     }
     let all = |e: &Expr| split_conjunction(e).into_iter().map(cond).collect::<Vec<_>>();
+    let is_value = |e: &Expr| !e.any_column_refs(); // (one for every row: a literal, a parameter, a subquery of one value)
     match e {
-        Expr::Between(b) => match (column(&b.expr), literal(&b.low), literal(&b.high)) {
-            (Some(c), Some(lo), Some(hi)) if !b.negated => Cond::Bound(c, lo, hi),
-            (Some(c), Some(lo), Some(hi)) => Cond::Not(vec![Cond::Bound(c, lo, hi)]),
-            _ => Cond::Other,
-        },
+        Expr::Between(b) => {
+            let within = match (column(&b.expr), literal(&b.low), literal(&b.high)) {
+                (Some(c), Some(Some(lo)), Some(Some(hi))) => Cond::Bound(c, lo, hi),
+                (Some(c), None, None) if is_value(&b.low) && is_value(&b.high) => Cond::Ends(c, true, true),
+                _ => return Cond::Other,
+            };
+            if b.negated { Cond::Not(vec![within]) } else { within }
+        }
         Expr::IsNotTrue(e) if column(e).is_some_and(|c| c == DELETED) => Cond::kept(),
         Expr::BinaryExpr(b) if b.op == Operator::Or => Cond::Any(split_binary(e, Operator::Or).into_iter().map(all).collect()),
         Expr::BinaryExpr(b) => {
-            let is_value = |e: &Expr| !e.any_column_refs(); // (one for every row: a literal, a parameter, a subquery of one value)
             let (c, v, op) = match (column(&b.left), &*b.right, b.op.swap()) {
                 (Some(c), r, _) if is_value(r) => (c, &*b.right, b.op),
                 (_, _, Some(op)) if is_value(&b.left) => match column(&b.right) {
@@ -4121,10 +4163,7 @@ fn cond(e: &Expr) -> Cond<String> {
             match op {
                 Operator::Eq => Cond::Equal(c),
                 Operator::NotEq => Cond::Not(vec![Cond::Equal(c)]),
-                op => match literal(v).and_then(|v| bounds(op, v)) {
-                    Some((lo, hi)) => Cond::Bound(c, lo, hi),
-                    None => Cond::Other,
-                },
+                op => compared(c, op, literal(v)),
             }
         }
         Expr::InList(l) if l.list.iter().all(|v| matches!(v, Expr::Literal(..))) => match column(&l.expr) {
@@ -4475,6 +4514,44 @@ mod tests {
         let logical = kept(&table(6_000_000, &[("receipt", 2_526, 8_037.0, 10_562.0), ("mode", 7, 0.0, 0.0)]),
             &[&col("receipt").gt_eq(lit(8_766)), &lit(9_131).gt(col("receipt")), &col("receipt").gt(col("commit")), &col("mode").eq(lit("MAIL")).or(col("mode").eq(lit("SHIP")))]);
         assert!((logical - want).abs() < 1e-12, "{logical} {want}");
+    }
+
+    /// A quarter named by its text (TPC-DS q17) is one of 801 over 73,049 days: 91 of them, and not a whole percent, 731.
+    #[test]
+    fn a_filters_share_is_as_small_as_it_is() {
+        use datafusion::arrow::datatypes::{Field, Schema};
+        use datafusion::common::{stats::Precision, Statistics};
+        use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::physical_expr::expressions::{binary, col, lit};
+        use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+        let schema = Arc::new(Schema::new(vec![Field::new("day", DataType::Int64, false), Field::new("quarter", DataType::Utf8, false)]));
+        let counted = |op: Operator, quarters: usize| {
+            let mut days = Statistics::new_unknown(&schema);
+            days.num_rows = Precision::Exact(73_049);
+            days.column_statistics[1].distinct_count = Precision::Inexact(quarters);
+            let scan = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(ParquetSource::new(schema.clone()))).with_statistics(days).build();
+            let one = binary(col("quarter", &schema).unwrap(), op, lit("2001Q1"), &schema).unwrap();
+            let filter = Arc::new(FilterExec::try_new(one, datafusion::datasource::source::DataSourceExec::from_data_source(scan)).unwrap());
+            let counted = FilterShares.optimize(filter, &ConfigOptions::default()).unwrap();
+            StatisticsContext::new().compute(counted.as_ref(), &StatisticsArgs::new()).unwrap().num_rows.get_value().copied().unwrap()
+        };
+        assert!(matches!(counted(Operator::Eq, 801), 91 | 92));
+        // (a count may be wrong: of days thought to be of one quarter, those of another are few and not none)
+        assert!(matches!(counted(Operator::NotEq, 1), 730 | 731));
+    }
+
+    /// Between two values that aren't known until the query runs (TPC-DS q54: `d_month_seq BETWEEN (SELECT …) AND (SELECT …)`) is
+    /// a part of the column's values, few of many and more of few; past one such value is still a third.
+    #[test]
+    fn between_two_values_not_known_yet_keeps_a_few_of_many() {
+        let days = |months: u64| table(73_049, &[("month", months, 0.0, 2400.0)]);
+        let [low, high] = ["$1", "$2"].map(datafusion::logical_expr::placeholder);
+        let keeps = |months: u64, e: &Expr| (kept(&days(months), &split_conjunction(e)) * 1000.0).round();
+        let between = col("month").between(low.clone(), high.clone());
+        assert_eq!((keeps(2400, &between), keeps(1_000_000, &between), keeps(4, &between)), (20.0, 5.0, 500.0));
+        assert_eq!(keeps(2400, &col("month").gt_eq(low.clone()).and(high.gt(col("month")))), 20.0); // (written as two)
+        assert_eq!((keeps(2400, &col("month").gt(low.clone())), keeps(2400, &col("month").eq(low))), (300.0, 0.0));
     }
 
     /// Inventory joined to every date by its 261 dates keeps 261 of the dates' weeks, so a later
