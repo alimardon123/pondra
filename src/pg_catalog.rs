@@ -3272,7 +3272,10 @@ pub(crate) fn driver_query(sql: &str) -> Option<String> {
 /// may write, and which the front writes for the `*` of a join by names (`using.rs`) before a door but the port reads the text.
 fn parsed(sql: &str) -> Option<Vec<ast::Statement>> {
     use datafusion::sql::sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
-    Parser::parse_sql(&PostgreSqlDialect {}, sql).and_then(crate::parsed::settled).or_else(|_| crate::parsed::generic(&crate::grouping::text(sql))).ok()
+    let generic = || crate::parsed::generic(&crate::grouping::text(sql)).ok();
+    // (Postgres has no lambdas: its dialect reads `list_transform(l, x -> x + 1)` with JSON's arrow, `(x -> x) + 1`)
+    let lambdas = sql.contains("->") && crate::text::contains_any_ci(sql, crate::grouping::LAMBDAS);
+    lambdas.then(generic).flatten().or_else(|| Parser::parse_sql(&PostgreSqlDialect {}, sql).and_then(crate::parsed::settled).ok().or_else(generic))
 }
 
 /// `sql` with what only Postgres says said so DataFusion takes it: catalog tables by their

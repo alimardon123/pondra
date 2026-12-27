@@ -1491,13 +1491,27 @@ pub async fn copied(lake: &Lake, table: &str, rows: crate::rules::Shaped, made_f
         keep(table, &stored, vec![], vec![rows], made_for, at, Some(vec![]), id)?; // (it read no row)
     } else {
         let texts = key_texts(&rows, &key)?;
-        let (rows, texts) = match stored.order {
+        let (mut rows, mut texts) = match stored.order {
             None => last_of_each(&rows, texts)?,
             Some(_) => only(&rows, texts, crate::change::newest(&stored, &rows, None)?.0)?,
         };
-        if stored.enforced() && rows.num_rows() > 0 {
+        let mut replaced = vec![];
+        if (stored.enforced() || stored.order.is_some()) && rows.num_rows() > 0 {
             let keys = columns_of(&rows, &key)?;
-            let replaced = Box::pin(by_query(lake, table, &stored.logical_ref(), &keys, lake.visible())).await?;
+            replaced = Box::pin(by_query(lake, table, &stored.logical_ref(), &keys, lake.visible())).await?;
+            if stored.order.is_some() {
+                // (by SEQUENCE BY the table keeps a newer row it holds: this one would hide it until COMMIT, and lose what the transaction then
+                // made of it)
+                let mut newer = vec![true; texts.len()];
+                for held in replaced.iter_mut().filter(|b| b.num_rows() > 0) {
+                    let (new, old) = crate::change::newest(&stored, &rows, Some(held))?;
+                    newer.iter_mut().zip(new).for_each(|(newer, new)| *newer &= new);
+                    *held = datafusion::arrow::compute::filter_record_batch(held, &BooleanArray::from(old))?;
+                }
+                (rows, texts) = only(&rows, texts, newer)?;
+            }
+        }
+        if stored.enforced() && rows.num_rows() > 0 {
             Box::pin(unique_values(lake, table, &stored, None, &replaced, std::slice::from_ref(&rows))).await?;
         }
         keep_load(table, &stored, rows, texts, made_for, id)?;
@@ -1512,7 +1526,7 @@ fn columns_of(rows: &RecordBatch, names: &[String]) -> Result<RecordBatch> {
     Ok(rows.project(&names.iter().map(|n| rows.schema().index_of(n)).collect::<std::result::Result<Vec<_>, _>>()?)?)
 }
 
-/// A keyed COPY's chunk `rows` (each key once: `copied`) kept in transaction `id`. Nothing is read: each row
+/// A keyed COPY's chunk `rows` (each key once: `copied`) kept in transaction `id`. Nothing is read here: each row
 /// replaces its key's whatever holds it at COMMIT, as the COPY outside a transaction writes it (`write_changes`, by the keys
 /// kept in `Changes::loads`), so the COPY costs what it does outside a transaction. Here a row of the transaction's own that
 /// holds one of its keys goes (the COPY's is newer; where it is the greater one by SEQUENCE BY it stays, and the COPY's goes), and the table's rows of its keys are taken away for what the transaction
