@@ -18,11 +18,13 @@ exists". Postgres leaves nothing.
   transaction's tables and rows. What another session did meanwhile is met by the same checks as any statement's: a view of that name
   is there by now, the table it reads is gone, a column has the type that is dropped. Then nothing is written. Each record a statement
   writes is sent with the hash of what the lake had there, so one that another session replaced meanwhile (the view it drops, or one it makes
-  `IF NOT EXISTS` or `OR REPLACE`) is 40001 before anything is carried out, as Postgres's "tuple concurrently updated" is.
+  `IF NOT EXISTS` or `OR REPLACE`) is 40001 before anything is carried out, as Postgres's "tuple concurrently updated" is. A statement that runs at once (below) has
+  what was kept before it asked the same first.
 - **Before the tables or after them.** The leader makes, drops and changes the transaction's tables in one step. A drafted statement that
   read or wrote nothing that step leaves goes before it (`DROP VIEW v`, so that `DROP TABLE t` finds no reader), any other after it (a
   view of a table made in the transaction). The draft knows, as each read goes through it. The tables that the transaction made aside,
-  under hidden names, are no one's to find there: a type's new label isn't written in them.
+  under hidden names, are no one's to find there: a type's new label isn't written in them. The indexes and comments that follow a
+  renamed table are moved in that step, and what comes after it finds them so.
 - **A renamed view's readers follow it**, as outside a transaction, but where another view or table takes the name in the same transaction: they stay on
   it then (ADR-030), as a model built aside and swapped in needs. What the transaction drafted is worked out again at that moment.
 
@@ -46,4 +48,5 @@ are neither used nor kept.
 `cargo test --lib`: `a_transactions_other_ddl_is_its_own_until_commit` (each kind: read by its own statements and by nobody else's, the catalog as
 it was to the byte after `ROLLBACK` and `ROLLBACK TO`, and the same records as outside a transaction after `COMMIT`),
 `a_migration_that_fails_halfway_can_be_run_again`, `what_a_transaction_drafts_keeps_its_place_among_its_tables`,
-`drafted_ddl_meets_what_others_did_meanwhile` and `ddl_that_isnt_drafted_lands_what_was`.
+`drafted_ddl_meets_what_others_did_meanwhile`, `drafted_ddl_leaves_what_others_made_meanwhile`,
+`a_renamed_tables_indexes_and_comments_stay_beside_drafted_ddl` and `ddl_that_isnt_drafted_lands_what_was`.

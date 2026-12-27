@@ -704,7 +704,7 @@ WHERE table_name IN ('repairs', 'open_repairs');
 | Views, enum types, functions, macros, procedures, schemas and comments, made, replaced, renamed or dropped | yes. `COMMIT` makes them again beside what others committed meanwhile, and is refused where one can't be made any more |
 | `COPY … FROM STDIN` | yes, up to a quarter of the node's memory for queries (`53200` past it) |
 | `CREATE OR REPLACE TABLE`, `LIKE`, `CLONE`, a table published as Delta or Iceberg | runs at once |
-| `ADD PRIMARY KEY`, a table's options, an added identity column, a type that doesn't widen | runs at once |
+| `ADD PRIMARY KEY`, `DROP CONSTRAINT` of a key, a table's options, an added identity column, a type that doesn't widen | runs at once |
 | materialized views, sequences, tasks, grants, `DROP SCHEMA … CASCADE` | runs at once |
 | a new value of a type that a table uses | runs at once |
 | a table's rename, or a column dropped, after the transaction made a view on it | runs at once |

@@ -48,7 +48,7 @@ fn alter(s: &str) -> Option<Stmt> {
             Err(e) => Stmt::of_error(&e, format!("{e:#}")),
         },
         [AlterTableOperation::DropConstraint { if_exists: constraint_if_exists, name, .. }] => {
-            Stmt::Ddl(vec![Ddl::ViewFacts { view, if_exists, change: Change::Drop { name: crate::text::ident(name), if_exists: *constraint_if_exists } }])
+            Stmt::Ddl(vec![Ddl::ViewFacts { view, if_exists, change: Change::Drop { name: crate::text::ident(name), if_exists: *constraint_if_exists, cascade: false } }])
         }
         _ => Stmt::Invalid(WANT.into()),
     })
@@ -173,7 +173,7 @@ fn made(view: &str, facts: &[Constraint], change: &Change, columns: &[String], k
             all.push(c.clone());
             Ok(Some(fit(view, all, columns)?))
         }
-        Change::Drop { name, if_exists } => {
+        Change::Drop { name, if_exists, .. } => {
             if !facts.iter().any(|f| f.name == *name) {
                 ensure!(*if_exists, "constraint \"{name}\" of relation \"{view}\" does not exist");
                 return Ok(None);
@@ -464,7 +464,7 @@ mod tests {
         assert!(!if_exists);
         let Ddl::ViewFacts { change, if_exists, .. } = ddl("ALTER VIEW v DROP CONSTRAINT IF EXISTS u") else { panic!("ALTER") };
         assert!(!if_exists);
-        assert!(matches!(change, Change::Drop { ref name, if_exists: true } if name == "u"));
+        assert!(matches!(change, Change::Drop { ref name, if_exists: true, .. } if name == "u"));
     }
 
     #[test]

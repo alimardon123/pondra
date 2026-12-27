@@ -4249,16 +4249,16 @@ tokio::task_local! {
 }
 
 /// Records as a draft has them, by key (None: deleted).
-pub type Records = BTreeMap<String, Option<Bytes>>;
+pub type Laid = BTreeMap<String, Option<Bytes>>;
 
 /// Catalog writes that are not made: the DDL a transaction keeps for its COMMIT, which its own statements read and no one else's
 /// does (ADR-185: `Catalog::drafts`), or what `EXPLAIN CREATE …` says a statement would write (`explain_view`). Every read of the
 /// catalog answers from it first, a kind's code as it is, so no kind has code of its own for either.
 pub struct Draft {
     of: usize, // (the catalog it is of, by its address: a statement reads other lakes' too)
-    over: Records, // what it was begun on: records to be read as they aren't in the catalog yet, and no writes of its own
+    over: Laid, // what it was begun on: records to be read as they aren't in the catalog yet, and no writes of its own
     beneath: Option<Arc<Draft>>, // what else is to be read under it: an EXPLAIN's in a transaction with DDL
-    made: Arc<Mutex<Records>>,
+    made: Arc<Mutex<Laid>>,
     asked: Arc<Mutex<BTreeSet<String>>>, // the tables' entries its reads named, there or not
     leaned: Arc<AtomicBool>, // did a read of its find, or miss, a record for `over`?
     rows: Option<Arc<Draft>>, // it, as what reads the tables' rows reads through it (`of_rows`)
@@ -4266,13 +4266,13 @@ pub struct Draft {
 
 impl Draft {
     /// A draft of `cat` begun on `over`, laid over what `beneath` has: its asker's own (`Catalog::draft`), or none.
-    pub fn new(cat: &Catalog, over: Records, beneath: Option<Arc<Draft>>) -> Arc<Draft> {
+    pub fn new(cat: &Catalog, over: Laid, beneath: Option<Arc<Draft>>) -> Arc<Draft> {
         Arc::new(Draft { of: cat.at(), over, beneath, made: Default::default(), asked: Default::default(), leaned: Default::default(), rows: None })
     }
 
     /// A draft in a session's transaction (`new`), whose own tables are read by name from it (`txn::own_in`), over the entries the lake has
     /// for them now: a read of their rows finds those, not `over`'s.
-    pub fn of_session(cat: &Catalog, over: Records, beneath: Option<Arc<Draft>>) -> Arc<Draft> {
+    pub fn of_session(cat: &Catalog, over: Laid, beneath: Option<Arc<Draft>>) -> Arc<Draft> {
         let but_tables = over.iter().filter(|(k, _)| !k.starts_with("t/")).map(|(k, v)| (k.clone(), v.clone())).collect();
         let rows = Draft::new(cat, but_tables, beneath.clone());
         let (made, asked, leaned) = (rows.made.clone(), rows.asked.clone(), rows.leaned.clone());
@@ -4294,10 +4294,10 @@ impl Draft {
     pub async fn reading<F: Future>(self: &Arc<Self>, f: F) -> F::Output { DRAFT.scope((self.clone(), false), f).await }
 
     /// The records it was begun on (`new`).
-    pub fn over(&self) -> &Records { &self.over }
+    pub fn over(&self) -> &Laid { &self.over }
 
     /// The records written in it.
-    pub fn made(&self) -> Records { self.made.lock().unwrap().clone() }
+    pub fn made(&self) -> Laid { self.made.lock().unwrap().clone() }
 
     /// The tables whose entries its reads named (`t/…`), there or not.
     pub fn asked(&self) -> BTreeSet<String> { self.asked.lock().unwrap().clone() }
@@ -4339,7 +4339,7 @@ impl Draft {
         if let Some(b) = &self.beneath {
             b.lay_over(all, from, to);
         }
-        let mut lay = |records: &Records| {
+        let mut lay = |records: &Laid| {
             let within = records.range(from.to_string()..to.to_string());
             within.map(|(k, v)| match v {
                 Some(v) => all.insert(k.clone(), v.clone()),
