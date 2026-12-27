@@ -47,7 +47,14 @@ SQL
 
 Run it with `CALL run`, and name each value. The file's answer is its last statement's rows:
 
-<Ways sql={`CALL run('etl/orders.sql', day => DATE '2026-09-29', region => 'west', amount => 10.5)`} after={`SELECT region, count(*) AS n, sum(amount) AS total FROM orders WHERE day = DATE '2026-09-29' GROUP BY region ORDER BY region`} />
+<Ways sql={`CALL run('etl/orders.sql', day => DATE '2026-09-29', region => 'west', amount => 10.5)`}
+  python={`print(db.run("etl/orders.sql", day="2026-09-29", region="west", amount=10.5).rows())`}
+  javascript={`console.log(await db.run("etl/orders.sql", {
+  day: "2026-09-29",
+  region: "west",
+  amount: 10.5,
+}));`}
+  after={`SELECT region, count(*) AS n, sum(amount) AS total FROM orders WHERE day = DATE '2026-09-29' GROUP BY region ORDER BY region`} />
 
 ```text
 +--------+---+-------+
@@ -173,7 +180,10 @@ CALL run('etl/orders.sql', day => $day, region => 'north', amount => 2.0);
 SQL
 ```
 
-<Ways sql={`CALL run('etl/daily.sql', day => DATE '2026-09-30')`} after={`SELECT region, count(*) AS n, sum(amount) AS total FROM orders WHERE day = DATE '2026-09-30' AND region = 'north' GROUP BY region`} />
+<Ways sql={`CALL run('etl/daily.sql', day => DATE '2026-09-30')`}
+  python={`print(db.run("etl/daily.sql", day="2026-09-30").rows())`}
+  javascript={`console.log(await db.run("etl/daily.sql", { day: "2026-09-30" }));`}
+  after={`SELECT region, count(*) AS n, sum(amount) AS total FROM orders WHERE day = DATE '2026-09-30' AND region = 'north' GROUP BY region`} />
 
 ```text
 +--------+---+-------+

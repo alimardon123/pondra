@@ -56,6 +56,25 @@ Make a table of orders, with a type for each column:
       amount DOUBLE,
       ts     TIMESTAMP
     );`}
+  python={`# Orders, one row per sale, with a type for each column
+    db.create_table(
+        "orders",
+        {
+            "id": "BIGINT",
+            "item": "VARCHAR",
+            "qty": "INT",
+            "amount": "DOUBLE",
+            "ts": "TIMESTAMP",
+        },
+    )`}
+  javascript={`// Orders, one row per sale, with a type for each column
+    await db.createTable("orders", {
+      id: "BIGINT",
+      item: "VARCHAR",
+      qty: "INT",
+      amount: "DOUBLE",
+      ts: "TIMESTAMP",
+    });`}
 />
 
 ```text
@@ -176,6 +195,31 @@ Each column has a name and a type: a whole number, a decimal, text, a date or a 
       tags    VARCHAR[],
       meta    JSON
     );`}
+  python={`# Payments, with a type for each kind of value
+    db.create_table(
+        "payments",
+        {
+            "id": "BIGINT",
+            "paid_on": "DATE",
+            "paid_at": "TIMESTAMPTZ",
+            "code": "VARCHAR(8)",
+            "amount": "DECIMAL(10, 2)",
+            "active": "BOOLEAN",
+            "tags": "VARCHAR[]",
+            "meta": "JSON",
+        },
+    )`}
+  javascript={`// Payments, with a type for each kind of value
+    await db.createTable("payments", {
+      id: "BIGINT",
+      paid_on: "DATE",
+      paid_at: "TIMESTAMPTZ",
+      code: "VARCHAR(8)",
+      amount: "DECIMAL(10, 2)",
+      active: "BOOLEAN",
+      tags: "VARCHAR[]",
+      meta: "JSON",
+    });`}
   after={`SELECT column_name, data_type
     FROM information_schema.columns
     WHERE table_name = 'payments'
@@ -213,6 +257,21 @@ and what a value of it looks like, is in the [tables guide](/pondra/sql/types/).
       email VARCHAR NOT NULL,
       phone VARCHAR
     );`}
+  python={`# Contacts, where every row needs an email
+    db.create_table(
+        "contacts",
+        {
+            "id": "BIGINT",
+            "email": "VARCHAR NOT NULL",
+            "phone": "VARCHAR",
+        },
+    )`}
+  javascript={`// Contacts, where every row needs an email
+    await db.createTable("contacts", {
+      id: "BIGINT",
+      email: "VARCHAR NOT NULL",
+      phone: "VARCHAR",
+    });`}
   after={`SELECT column_name, is_nullable
     FROM information_schema.columns
     WHERE table_name = 'contacts'
@@ -243,6 +302,21 @@ each row, not of the statement.
       kind VARCHAR DEFAULT 'click',
       seen TIMESTAMP DEFAULT now()
     );`}
+  python={`# Events: a kind that defaults to click, and the time each row was seen
+    db.create_table(
+        "events",
+        {
+            "id": "BIGINT",
+            "kind": "VARCHAR DEFAULT 'click'",
+            "seen": "TIMESTAMP DEFAULT now()",
+        },
+    )`}
+  javascript={`// Events: a kind that defaults to click, and the time each row was seen
+    await db.createTable("events", {
+      id: "BIGINT",
+      kind: "VARCHAR DEFAULT 'click'",
+      seen: "TIMESTAMP DEFAULT now()",
+    });`}
   after={`SELECT column_name, column_default
     FROM information_schema.columns
     WHERE table_name = 'events'
@@ -303,6 +377,19 @@ give. Its sequence is named `{table}_{column}_seq`.
       id    BIGINT GENERATED ALWAYS AS IDENTITY,
       title VARCHAR
     );`}
+  python={`# Tickets, where the database numbers each id
+    db.create_table(
+        "tickets",
+        {
+            "id": "BIGINT GENERATED ALWAYS AS IDENTITY",
+            "title": "VARCHAR",
+        },
+    )`}
+  javascript={`// Tickets, where the database numbers each id
+    await db.createTable("tickets", {
+      id: "BIGINT GENERATED ALWAYS AS IDENTITY",
+      title: "VARCHAR",
+    });`}
   after={`SELECT column_name, is_identity, identity_generation
     FROM information_schema.columns
     WHERE table_name = 'tickets'
@@ -362,6 +449,19 @@ Postgres. A `CHECK` with no name is named `{table}_{column}_check`.
       id     BIGINT,
       amount INT CHECK (amount >= 0)
     );`}
+  python={`# Balances, which may never go below zero
+    db.create_table(
+        "balances",
+        {
+            "id": "BIGINT",
+            "amount": "INT CHECK (amount >= 0)",
+        },
+    )`}
+  javascript={`// Balances, which may never go below zero
+    await db.createTable("balances", {
+      id: "BIGINT",
+      amount: "INT CHECK (amount >= 0)",
+    });`}
   after={`SELECT constraint_name, constraint_type
     FROM information_schema.table_constraints
     WHERE table_name = 'balances'
@@ -390,6 +490,19 @@ The [tables guide](/pondra/guides/keys/) shows what a key does to writes.
       id   BIGINT PRIMARY KEY,
       name VARCHAR
     );`}
+  python={`# Users, one row each, found by id
+    db.create_table(
+        "users",
+        {
+            "id": "BIGINT PRIMARY KEY",
+            "name": "VARCHAR",
+        },
+    )`}
+  javascript={`// Users, one row each, found by id
+    await db.createTable("users", {
+      id: "BIGINT PRIMARY KEY",
+      name: "VARCHAR",
+    });`}
   after={`SELECT constraint_name, constraint_type
     FROM information_schema.table_constraints
     WHERE table_name = 'users'
@@ -417,6 +530,19 @@ are distinct, so several rows may have no value there.
       id    BIGINT,
       email VARCHAR UNIQUE
     );`}
+  python={`# Subscribers, each with an email that is used once
+    db.create_table(
+        "subscribers",
+        {
+            "id": "BIGINT",
+            "email": "VARCHAR UNIQUE",
+        },
+    )`}
+  javascript={`// Subscribers, each with an email that is used once
+    await db.createTable("subscribers", {
+      id: "BIGINT",
+      email: "VARCHAR UNIQUE",
+    });`}
   after={`SELECT constraint_name, constraint_type
     FROM information_schema.table_constraints
     WHERE table_name = 'subscribers'
@@ -447,6 +573,19 @@ with `23503`, and so is a change to the other table that would leave such a row.
       id          BIGINT PRIMARY KEY,
       customer_id BIGINT REFERENCES customers (id)
     );`}
+  python={`# Invoices, each one for a customer that exists
+    db.create_table(
+        "invoices",
+        {
+            "id": "BIGINT PRIMARY KEY",
+            "customer_id": "BIGINT REFERENCES customers (id)",
+        },
+    )`}
+  javascript={`// Invoices, each one for a customer that exists
+    await db.createTable("invoices", {
+      id: "BIGINT PRIMARY KEY",
+      customer_id: "BIGINT REFERENCES customers (id)",
+    });`}
   after={`SELECT constraint_name, constraint_type
     FROM information_schema.table_constraints
     WHERE table_name = 'invoices'
@@ -476,6 +615,20 @@ with `23503`, and so is a change to the other table that would leave such a row.
       id   BIGINT,
       note VARCHAR
     );`}
+  python={`# A scratch table, made again with new columns and no rows
+    db.create_table(
+        "scratch",
+        {
+            "id": "BIGINT",
+            "note": "VARCHAR",
+        },
+        replace=True,
+    )`}
+  javascript={`// A scratch table, made again with new columns and no rows
+    await db.createTable("scratch", {
+      id: "BIGINT",
+      note: "VARCHAR",
+    }, { replace: true });`}
   after={`SELECT count(*) AS n
     FROM scratch`}
 />
@@ -501,6 +654,20 @@ with its rows.
       id   BIGINT,
       seen TIMESTAMP
     );`}
+  python={`# Visits, made only if there is no such table yet
+    db.create_table(
+        "visits",
+        {
+            "id": "BIGINT",
+            "seen": "TIMESTAMP",
+        },
+        if_not_exists=True,
+    )`}
+  javascript={`// Visits, made only if there is no such table yet
+    await db.createTable("visits", {
+      id: "BIGINT",
+      seen: "TIMESTAMP",
+    }, { ifNotExists: true });`}
   after={`SELECT column_name
     FROM information_schema.columns
     WHERE table_name = 'visits'
@@ -596,6 +763,19 @@ Later changes to the source don't reach it. `SELECT … INTO t FROM …` does th
     SELECT id, customer_id, item, amount
     FROM sales
     WHERE amount > 4;`}
+  python={`# Big sales, copied from sales
+    (
+        db.table("sales")
+        .filter("amount > 4")
+        .select("id", "customer_id", "item", "amount")
+        .write_table("big_sales")
+    )`}
+  javascript={`// Big sales, copied from sales
+    await db
+      .table("sales")
+      .filter("amount > 4")
+      .select("id", "customer_id", "item", "amount")
+      .writeTable("big_sales");`}
   then={`-- The rows the new table holds
     SELECT *
     FROM big_sales
@@ -700,6 +880,10 @@ is quick and takes little space.
 <Ways
   sql={`-- A copy of sales, to try things on
     CREATE TABLE sales_copy CLONE sales;`}
+  python={`# A copy of sales, to try things on
+    db.clone_table("sales_copy", "sales")`}
+  javascript={`// A copy of sales, to try things on
+    await db.cloneTable("sales_copy", "sales");`}
   then={`-- The rows of the copy
     SELECT id, item, amount
     FROM sales_copy
@@ -736,6 +920,22 @@ that filters on that value reads only the files it needs.
       url     VARCHAR
     )
     PARTITION BY day(ts);`}
+  python={`# Clicks, split into one partition per day
+    db.create_table(
+        "clicks",
+        {
+            "ts": "TIMESTAMP",
+            "user_id": "BIGINT",
+            "url": "VARCHAR",
+        },
+        partition_by="day(ts)",
+    )`}
+  javascript={`// Clicks, split into one partition per day
+    await db.createTable("clicks", {
+      ts: "TIMESTAMP",
+      user_id: "BIGINT",
+      url: "VARCHAR",
+    }, { partitionBy: "day(ts)" });`}
   after={`SHOW CREATE TABLE clicks`}
 />
 
@@ -771,6 +971,22 @@ columns, the rows follow a Hilbert curve, which keeps rows that are close on eac
       url     VARCHAR
     )
     CLUSTER BY (user_id, url);`}
+  python={`# Clicks, sorted by user and then by url in each file
+    db.create_table(
+        "clicks_sorted",
+        {
+            "ts": "TIMESTAMP",
+            "user_id": "BIGINT",
+            "url": "VARCHAR",
+        },
+        cluster_by=["user_id", "url"],
+    )`}
+  javascript={`// Clicks, sorted by user and then by url in each file
+    await db.createTable("clicks_sorted", {
+      ts: "TIMESTAMP",
+      user_id: "BIGINT",
+      url: "VARCHAR",
+    }, { clusterBy: ["user_id", "url"] });`}
   after={`SHOW CREATE TABLE clicks_sorted`}
 />
 
@@ -803,6 +1019,22 @@ It wins, even when it is written before an older row.
       page    VARCHAR
     )
     SEQUENCE BY seen;`}
+  python={`# Sessions: for each user, the visit with the newest seen wins
+    db.create_table(
+        "sessions",
+        {
+            "user_id": "BIGINT PRIMARY KEY",
+            "seen": "TIMESTAMP",
+            "page": "VARCHAR",
+        },
+        order_by="seen",
+    )`}
+  javascript={`// Sessions: for each user, the visit with the newest seen wins
+    await db.createTable("sessions", {
+      user_id: "BIGINT PRIMARY KEY",
+      seen: "TIMESTAMP",
+      page: "VARCHAR",
+    }, { orderBy: "seen" });`}
   after={`SHOW CREATE TABLE sessions`}
 />
 
@@ -868,6 +1100,20 @@ the column must be a time or a date.
       seen    TIMESTAMP
     )
     TTL seen + INTERVAL '1 hour';`}
+  python={`# Sessions that are kept for one hour after they were seen
+    db.create_table(
+        "sessions_ttl",
+        {
+            "user_id": "BIGINT PRIMARY KEY",
+            "seen": "TIMESTAMP",
+        },
+        ttl="seen:3600",
+    )`}
+  javascript={`// Sessions that are kept for one hour after they were seen
+    await db.createTable("sessions_ttl", {
+      user_id: "BIGINT PRIMARY KEY",
+      seen: "TIMESTAMP",
+    }, { ttl: "seen:3600" });`}
   after={`SHOW CREATE TABLE sessions_ttl`}
 />
 
@@ -899,6 +1145,21 @@ A merge table combines the rows that share a key. Every column that isn't in the
       amount DOUBLE MERGE sum,
       n      BIGINT MERGE count
     );`}
+  python={`# Totals per region: amounts add up, and so do counts
+    db.create_table(
+        "totals",
+        {
+            "region": "VARCHAR PRIMARY KEY",
+            "amount": "DOUBLE MERGE sum",
+            "n": "BIGINT MERGE count",
+        },
+    )`}
+  javascript={`// Totals per region: amounts add up, and so do counts
+    await db.createTable("totals", {
+      region: "VARCHAR PRIMARY KEY",
+      amount: "DOUBLE MERGE sum",
+      n: "BIGINT MERGE count",
+    });`}
   after={`SHOW CREATE TABLE totals`}
 />
 
@@ -964,6 +1225,19 @@ than a week.
       url VARCHAR
     )
     WITH (publish = (delta, iceberg), retention = '30 days');`}
+  python={`# Clicks, published to Delta and Iceberg, with a month of past kept
+    db.create_table(
+        "clicks_published",
+        {"ts": "TIMESTAMP", "url": "VARCHAR"},
+        publish=["delta", "iceberg"],
+        retention="30 days",
+    )`}
+  javascript={`// Clicks, published to Delta and Iceberg, with a month of past kept
+    await db.createTable(
+      "clicks_published",
+      { ts: "TIMESTAMP", url: "VARCHAR" },
+      { publish: ["delta", "iceberg"], retention: "30 days" },
+    );`}
   after={`SHOW CREATE TABLE clicks_published`}
 />
 
