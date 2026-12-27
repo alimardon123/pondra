@@ -22,7 +22,9 @@ past, 7 days unless it says otherwise.
 2. **The changes since a place are the same rows, wherever they are kept now** (`change_feed::story::read`): from the files up to
    where the log begins, and from the log after that. Where the log goes back far enough, the files aren't opened. What a row of the
    files was, is told by the row beside it: a version that ends in the commit that made another of the same `_row_id` is an
-   UPDATE's `update_preimage`, else a `delete`. Only `_changed_by` is lost with the log.
+   UPDATE's `update_preimage`, else a `delete`. Only `_changed_by` is lost with the log. This stands on a row's `_version` being the
+   commit that landed it, however it was written: a bulk write whose rows carried a number taken before it landed would hide them
+   from a reader whose place lies between (ADR-217 gives such rows their commit's own).
 3. **Nothing yet is the whole table, then every change**: the rows as the oldest commit kept had them, each with the commit that
    made it, and each change after it. So what a reader has after it is the table.
 4. **A place that can't be gone on from is refused** (22023), never answered with less: one older than the table's past (the
