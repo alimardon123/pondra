@@ -370,6 +370,15 @@ impl RleEncoder {
 /// Size, in number of `i32s` of buffer to use for RLE batch reading
 const RLE_DECODER_INDEX_BUFFER_SIZE: usize = 1024;
 
+/// Whether one of `indices` is no place in a dictionary of `len` values: it, or the last place less it,
+/// is below 0. (Asked of all of them at once, which every machine does four and more at a time; the
+/// largest of 32-bit numbers is not in SSE2, and one after another they took longer than the values.)
+#[inline]
+pub(crate) fn past_dictionary(indices: &[i32], len: usize) -> bool {
+    let last = i32::try_from(len).unwrap_or(i32::MAX) - 1;
+    indices.iter().fold(0, |bad, &i| bad | i | last.wrapping_sub(i)) < 0
+}
+
 /// A RLE/Bit-Packing hybrid decoder.
 pub struct RleDecoder {
     // Number of bits used to encode the value. Must be between [0, 64].
@@ -582,48 +591,18 @@ impl RleDecoder {
                         self.bit_packed_left = 0;
                         break;
                     }
-                    {
-                        #[cold]
-                        #[inline(never)]
-                        fn oob(max_idx: u32, dict_len: usize) -> ParquetError {
-                            general_err!(
-                                "dictionary index out of bounds: the len is {} but the index is {}",
-                                dict_len,
-                                max_idx
-                            )
-                        }
-                        const CHUNK: usize = 16;
-                        let out = &mut buffer[values_read..values_read + num_values];
-                        let idx = &index_buf[..num_values];
-                        let dict_len = dict.len();
-                        let mut out_chunks = out.chunks_exact_mut(CHUNK);
-                        let idx_chunks = idx.chunks_exact(CHUNK);
-                        for (out_chunk, idx_chunk) in out_chunks.by_ref().zip(idx_chunks) {
-                            // u32 max-reduction instead of `.all(|&i| ..)`: `.all`
-                            // short-circuits and blocks autovectorisation. Negative
-                            // i32 cast to u32 becomes a large value so the bounds
-                            // check still rejects it.
-                            let max_idx = idx_chunk.iter().fold(0u32, |acc, &i| acc.max(i as u32));
-                            if (max_idx as usize) >= dict_len {
-                                return Err(oob(max_idx, dict_len));
-                            }
-                            for (b, i) in out_chunk.iter_mut().zip(idx_chunk.iter()) {
-                                // SAFETY: all indices checked above to be in bounds
-                                b.clone_from(unsafe { dict.get_unchecked(*i as usize) });
-                            }
-                        }
-                        for (b, i) in out_chunks
-                            .into_remainder()
-                            .iter_mut()
-                            .zip(idx.chunks_exact(CHUNK).remainder().iter())
-                        {
-                            let dict_idx = *i as usize;
-                            if dict_idx >= dict_len {
-                                return Err(oob(*i as u32, dict_len));
-                            }
-                            // SAFETY: bounds checked above
-                            b.clone_from(unsafe { dict.get_unchecked(dict_idx) });
-                        }
+                    let idx = &index_buf[..num_values];
+                    if past_dictionary(idx, dict.len()) {
+                        return Err(general_err!(
+                            "dictionary index out of bounds: the len is {} but the index is {}",
+                            dict.len(),
+                            idx.iter().map(|&i| i as u32).max().unwrap_or(0)
+                        ));
+                    }
+                    let out = &mut buffer[values_read..values_read + num_values];
+                    for (b, i) in out.iter_mut().zip(idx) {
+                        // SAFETY: all indices checked above to be in bounds
+                        b.clone_from(unsafe { dict.get_unchecked(*i as usize) });
                     }
                     self.bit_packed_left -= num_values as u32;
                     values_read += num_values;
