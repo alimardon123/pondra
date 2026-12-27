@@ -13,11 +13,28 @@ pub fn under_files(path: &str) -> anyhow::Result<String> {
     Ok(if rel.starts_with("files/") { rel.to_string() } else { format!("files/{rel}") })
 }
 
+/// Where a file's versions are kept (ADR-035 §8).
+pub const VERSIONS: &str = "files/.versions/";
+/// Each apply's project as it ran, and a kept plan's (`apply::keep_files`). (The folder keeps the old word, deploy: its files are
+/// stored paths, which never change.)
+pub const APPLIES: &str = "files/.deploys/";
+/// Where deleted files' notes are kept (`files::note_deleted`).
+pub const DELETED: &str = "files/.deleted/";
+
+/// Is `path`, a file's or a folder's in a lake (`root` before `files/`, or none), one of what Pondra keeps there for itself, and
+/// `folder`, what a listing was asked for, not in the same place? A listing passes over those: it shows them where they are named.
+pub fn hidden(path: &str, folder: &str) -> bool {
+    let within = |p: &str, d: &str| format!("/{p}/").contains(&format!("/{d}"));
+    [VERSIONS, APPLIES, DELETED].iter().any(|d| within(path, d) && !within(folder, d))
+}
+
 /// Does a name leave the folder it is read from? A `.` or `..` segment does, and so does its escaped form (`%2e`, in
 /// either case): the url crate and DataFusion collapse both, so a name with either reaches outside `files/`. A backslash
-/// separates segments too, as a Windows path writes them.
+/// separates segments too, as a Windows path writes them. A tab and a line's end are nothing, and so are the blanks and control
+/// characters around a name: the url crate drops them, so `.<tab>.` is `..` to it.
 pub fn leaves(path: &str) -> bool {
-    path.replace("%2e", ".").replace("%2E", ".").split(['/', '\\']).any(|p| p == "." || p == "..")
+    let read = path.replace(['\t', '\n', '\r'], "").replace("%2e", ".").replace("%2E", ".");
+    read.split(['/', '\\']).any(|p| matches!(p.trim_matches(|c| c <= ' '), "." | ".."))
 }
 
 /// A name a client or a page writes in SQL (`'orders.csv'`, `'./d/*.parquet'`), as a URL in a folder's own files: `root`
@@ -130,12 +147,23 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_passes_over_what_pondra_keeps_unless_it_names_it() {
+        use super::hidden;
+        for (path, folder) in [("files/.deploys/1/pondra.toml", "files"), ("srv/lake/files/.versions/a.csv/1.ali", "srv/lake/files"), ("files/.deleted/a", "")] {
+            assert!(hidden(path, folder), "{path} under {folder}");
+        }
+        for (path, folder) in [("files/.deploys/1/pondra.toml", "files/.deploys"), ("b/files/.deploys/1/x", "b/files/.deploys/1"), ("files/a.csv", "files"), ("files/x.deploys/a", "files"), (".deploys/a", "")] {
+            assert!(!hidden(path, folder), "{path} under {folder}");
+        }
+    }
+
+    #[test]
     fn a_relative_name_is_a_file_of_the_lake_and_a_name_that_says_where_it_is_is_not() {
         let root = "mem:///";
         for (name, want) in [("orders.csv", "mem:///files/orders.csv"), ("./d/*.parquet", "mem:///files/d/*.parquet"), ("files/x.csv", "mem:///files/x.csv"), ("d/**/*.parquet", "mem:///files/d/**/*.parquet")] {
             assert_eq!(super::relative(root, name).unwrap().unwrap(), want, "{name}");
         }
-        for name in ["../t", ".%2e/t", "d\\..\\t", "~/x", "../x#.csv", "a#/../../x.csv"] {
+        for name in ["../t", ".%2e/t", "d\\..\\t", ".\t./t", ".\n%2\re/t", "d/.. ", "..\u{1}", "~/x", "../x#.csv", "a#/../../x.csv"] {
             let err = super::relative(root, name).unwrap().unwrap_err();
             assert_eq!(crate::codes::of(&err), "0A000", "{name}");
         }
