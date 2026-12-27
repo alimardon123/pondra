@@ -2546,11 +2546,11 @@ fn input_share(input: &Arc<dyn ExecutionPlan>, conds: &[Cond<usize>]) -> Result<
         Some(u) => u.inputs().clone(),
         None => vec![input.clone()],
     };
-    let blind = share(&Blind, conds);
+    let blind = together(&Blind, conds);
     let mut counted = vec![];
     for part in &parts {
         let stats = StatisticsContext::new().compute(part.as_ref(), &StatisticsArgs::new())?;
-        counted.push((stats.num_rows.get_value().map_or(0.0, |&n| n as f64), share(stats.as_ref(), conds)));
+        counted.push((stats.num_rows.get_value().map_or(0.0, |&n| n as f64), together(stats.as_ref(), conds)));
     }
     if counted.iter().all(|&(_, share)| share == blind) {
         return Ok(None);
@@ -2560,6 +2560,14 @@ fn input_share(input: &Arc<dyn ExecutionPlan>, conds: &[Cond<usize>]) -> Result<
         true => counted.iter().map(|&(n, share)| n * share).sum::<f64>() / rows,
         false => counted.iter().map(|&(_, share)| share).sum::<f64>() / counted.len() as f64, // (no part says its rows)
     }))
+}
+
+/// The share all of `conds` keep, as `share` counts it, but for one under a percent: that is no less than the least one of them
+/// keeps by itself. Two columns often say one thing (a class of goods is of one category: TPC-DS q54 names both, and they keep
+/// what the class does, not a tenth of it).
+fn together<K: Clone + Eq + std::hash::Hash>(facts: &impl Facts<K>, conds: &[Cond<K>]) -> f64 {
+    let each = shares(facts, conds);
+    each.iter().product::<f64>().max(each.iter().copied().fold(0.01, f64::min))
 }
 
 /// Facts of nothing: what `share` keeps of a filter none of whose columns it knows.
@@ -3906,10 +3914,15 @@ trait Facts<K> {
 /// third for every condition made a month of TPC-DS's dates look like a tenth of them, so its joins
 /// started from the sales instead.
 fn share<K: Clone + Eq + std::hash::Hash>(facts: &impl Facts<K>, conds: &[Cond<K>]) -> f64 {
+    shares(facts, conds).iter().product()
+}
+
+/// What each condition keeps by itself (`share`), the bounds of one column together.
+fn shares<K: Clone + Eq + std::hash::Hash>(facts: &impl Facts<K>, conds: &[Cond<K>]) -> Vec<f64> {
     const THIRD: f64 = 0.3;
-    let (mut share, mut left) = (1.0, std::collections::HashMap::<K, (f64, f64)>::new());
+    let (mut shares, mut left) = (Vec::with_capacity(conds.len()), std::collections::HashMap::<K, (f64, f64)>::new());
     for c in conds {
-        share *= match c {
+        shares.push(match c {
             Cond::Bound(k, lo, hi) => match facts.span(k) {
                 Some(span) => {
                     let b = left.entry(k.clone()).or_insert(span);
@@ -3925,14 +3938,14 @@ fn share<K: Clone + Eq + std::hash::Hash>(facts: &impl Facts<K>, conds: &[Cond<K
             // is no empty side to build every join above on)
             Cond::Not(side) => (1.0 - self::share(facts, side)).max(0.01),
             Cond::Other => THIRD,
-        };
+        });
     }
     for (k, (lo, hi)) in left {
         let Some((min, max)) = facts.span(&k) else { continue };
         let least = 1.0 / facts.distinct(&k).unwrap_or(facts.rows()).max(1) as f64; // (one value, at the least)
-        share *= if max > min { ((hi - lo) / (max - min)).clamp(least, 1.0) } else { 1.0 };
+        shares.push(if max > min { ((hi - lo) / (max - min)).clamp(least, 1.0) } else { 1.0 });
     }
-    share
+    shares
 }
 
 /// The bounds `column op value` leaves the column: `op` as written with the column on the left.
@@ -4357,18 +4370,23 @@ mod tests {
         use datafusion::execution::object_store::ObjectStoreUrl;
         use datafusion::physical_expr::expressions::{binary, col, lit};
         use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
-        let schema = Arc::new(Schema::new(vec![Field::new("day", DataType::Int64, false), Field::new("quarter", DataType::Utf8, false)]));
-        let counted = |op: Operator, quarters: usize| {
+        let schema = Arc::new(Schema::new(vec![Field::new("weekday", DataType::Utf8, false), Field::new("quarter", DataType::Utf8, false)]));
+        let days = |quarters: usize, one: Arc<dyn PhysicalExpr>| {
             let mut days = Statistics::new_unknown(&schema);
             days.num_rows = Precision::Exact(73_049);
+            days.column_statistics[0].distinct_count = Precision::Inexact(7);
             days.column_statistics[1].distinct_count = Precision::Inexact(quarters);
             let scan = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(ParquetSource::new(schema.clone()))).with_statistics(days).build();
-            let one = binary(col("quarter", &schema).unwrap(), op, lit("2001Q1"), &schema).unwrap();
             let filter = Arc::new(FilterExec::try_new(one, datafusion::datasource::source::DataSourceExec::from_data_source(scan)).unwrap());
             let counted = FilterShares.optimize(filter, &ConfigOptions::default()).unwrap();
             StatisticsContext::new().compute(counted.as_ref(), &StatisticsArgs::new()).unwrap().num_rows.get_value().copied().unwrap()
         };
+        let named = |column: &str, op: Operator, value: &str| binary(col(column, &schema).unwrap(), op, lit(value), &schema).unwrap();
+        let counted = |op: Operator, quarters: usize| days(quarters, named("quarter", op, "2001Q1"));
         assert!(matches!(counted(Operator::Eq, 801), 91 | 92));
+        // (two columns may say one thing: under a percent, both together keep no less than one of them does)
+        let monday = |quarters: usize| days(quarters, binary(named("quarter", Operator::Eq, "2001Q1"), Operator::And, named("weekday", Operator::Eq, "Monday"), &schema).unwrap());
+        assert!(matches!((monday(801), monday(50), monday(4)), (91 | 92, 730 | 731, 2608 | 2609)));
         // (a count may be wrong: of days thought to be of one quarter, those of another are few and not none)
         assert!(matches!(counted(Operator::NotEq, 1), 730 | 731));
     }
