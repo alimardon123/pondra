@@ -3073,6 +3073,7 @@ pub struct Inline {
     pub tables: std::collections::HashSet<String>,                  // the views' tables (and `$deleted`s)
     pub unbounded: Vec<(String, View)>,                             // views whose filling doesn't end yet
     pub joins: std::collections::HashMap<String, (String, Vec<String>)>, // a GROUP BY view's table -> its source, the tables it joins and their `$deleted`s (M18b)
+    pub print: u64,                                                 // what tells these views from others of the same names (`print`)
 }
 
 /// Is a view still being filled from its source's rows (`fill`, no `fill:{id}` mark yet)? A fill reads its source by name
@@ -3140,7 +3141,9 @@ pub async fn inline(lake: &Lake) -> Result<std::sync::Arc<Inline>> {
     let mut i = Inline::default();
     // (a table's checks' counts and the rows they leave out come with its appends, as parts no producer names: `Append::also`)
     i.tables.extend([EXPECTED.to_string(), crate::rejects::TABLE.to_string()]);
-    for (name, v) in VIEWS.all(&lake.cat).await? {
+    let views = VIEWS.all(&lake.cat).await?;
+    i.print = print(&views);
+    for (name, v) in views {
         if !v.inline() {
             continue;
         }
@@ -3187,7 +3190,7 @@ fn bound(lake: &Lake, inline: &Inline, next: u64) -> Vec<(String, Change<'static
         let mut cache = k.inline.lock().unwrap();
         if cache.as_ref().is_some_and(|c| std::ptr::eq(c.as_ref(), inline)) {
             // (unless a view was made or dropped meanwhile: then the next commit reads them all again)
-            let bounded = Inline { by_source: inline.by_source.clone(), tables: inline.tables.clone(), unbounded: vec![], joins: inline.joins.clone() };
+            let bounded = Inline { by_source: inline.by_source.clone(), tables: inline.tables.clone(), unbounded: vec![], joins: inline.joins.clone(), print: inline.print };
             *cache = Some(std::sync::Arc::new(bounded));
         }
     }
@@ -3204,15 +3207,35 @@ pub fn hook() -> crate::log::CommitHook {
 /// directly (a view of a view takes only what one fed this way derives: `derive`'s `made`). A view's rows are the node's work,
 /// planned by its settings, in its time zone and over the lake's tables whoever's write brings them (`set::of_node`): a writer in another zone would put
 /// its days in the view, and in the plans kept for the next writer (`fresh::Plans`).
-fn derive_hook<'a>(lake: &'a Lake, new: &'a BTreeMap<String, Vec<RecordBatch>>, by: &'a BTreeMap<String, Vec<String>>) -> futures::future::BoxFuture<'a, Result<Vec<(String, RecordBatch)>>> {
+///
+/// A view replaced while its rows are worked out has them read one's query and the other's columns: they are worked out again by the views
+/// as they are now. Replaced once they are made: the sequencer sends the flush back, by their print (`Inline::print`).
+fn derive_hook<'a>(lake: &'a Lake, new: &'a BTreeMap<String, Vec<RecordBatch>>, by: &'a BTreeMap<String, Vec<String>>) -> futures::future::BoxFuture<'a, Result<(Vec<(String, RecordBatch)>, u64)>> {
     Box::pin(async move {
-        let views = in_order(VIEWS.all(&lake.cat).await?);
         let fed = |t: &String| new.contains_key(t) || new.contains_key(&crate::sys::deleted(t));
-        if !views.iter().any(|(_, v)| v.inline() && std::iter::once(&v.source).chain(&v.looks_up).any(&fed)) {
-            return Ok(vec![]);
+        let mut views = VIEWS.all(&lake.cat).await?;
+        loop {
+            let print = print(&views);
+            if !views.iter().any(|(_, v)| v.inline() && std::iter::once(&v.source).chain(&v.looks_up).any(&fed)) {
+                return Ok((vec![], print));
+            }
+            let made = crate::set::of_node(Box::pin(derive(lake, new, by, in_order(views)))).await;
+            if made.is_err() {
+                views = VIEWS.all(&lake.cat).await?;
+                if self::print(&views) != print {
+                    continue;
+                }
+            }
+            return Ok((made?, print));
         }
-        crate::set::of_node(Box::pin(derive(lake, new, by, views))).await
     })
+}
+
+/// The inline ones of `views` (in their names' order) as one number: each one's name, and the id no other view has, one made again
+/// under its name neither (its query, for one made before ids were kept).
+fn print(views: &[(String, View)]) -> u64 {
+    let parts = views.iter().filter(|(_, v)| v.inline()).flat_map(|(n, v)| [n.as_str(), "\0", v.id.as_deref().unwrap_or(&v.sql), "\0"]);
+    crate::text::fnv_of(parts.flat_map(str::bytes))
 }
 
 fn commit_hook(lake: &Lake, next: u64) -> futures::future::BoxFuture<'_, Result<(Arc<dyn crate::log::Owes>, Vec<(String, Vec<u8>)>, Vec<(String, Change<'static>)>)>> {
@@ -3224,6 +3247,7 @@ fn commit_hook(lake: &Lake, next: u64) -> futures::future::BoxFuture<'_, Result<
 }
 
 impl crate::log::Owes for Inline {
+    fn print(&self) -> u64 { self.print }
     fn owed(&self, table: &str) -> &[String] {
         self.by_source.get(table).map_or(&[], |v| v.as_slice())
     }

@@ -42,7 +42,11 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
 77. **The inline views the sequencer holds flushes to are reloaded after every view made or
    dropped** (`views::forget`), and a cache that changed meanwhile is never overwritten with an
    older one (`views::bound` checks it's the same). A stale set refuses every flush of the new
-   view's rows forever.
+   view's rows forever. **A flush's view rows are made by the views there are as it is sequenced**: it carries a print of the
+   inline ones they were made by, each by name and id (`Flush::made_by`, `Inline::print`), and goes back to be packed again when
+   they are others now, a view dropped and made again under its name or swapped too. One replaced while its rows are worked out
+   fails no write: they are worked out again (`derive_hook`). `rows_made_by_a_view_replaced_since_go_back_to_be_packed_again`
+   fails without the check.
 103. **A feed's rows and its offset commit together** (`feeds::shard`: producer
    `feed:{view}:{partition}`, seq = the next offset, `prev` = the offset it read from): every
    record lands once whichever node runs the partition; a refused append starts again from what
