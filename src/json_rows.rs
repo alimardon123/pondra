@@ -97,9 +97,8 @@ fn absent(rows: &[RecordBatch], text: &[u8], names: &[&str]) -> Result<Vec<Optio
         });
     }
     if !ask.is_empty() {
-        let keys = keys_of(text, &ask.iter().map(|&i| names[i]).collect::<Vec<_>>())?;
+        let keys = keys_of(text, &ask.iter().map(|&i| names[i]).collect::<Vec<_>>(), len)?;
         for (i, keys) in ask.into_iter().zip(keys) {
-            anyhow::ensure!(keys.len() == len, "{} rows of JSON were read as {len}", keys.len());
             absent[i] = Some(keys.iter().map(|k| *k == Key::None).collect());
         }
     }
@@ -219,7 +218,7 @@ fn whole_batch(batch: &RecordBatch, schema: &SchemaRef, text: &mut [bool], spell
     let digits: Vec<&str> = schema.fields().iter().zip(batch.columns())
         .filter(|(f, c)| counted(f.data_type()) && c.data_type() == &DataType::Utf8 && c.as_string::<i32>().iter().flatten().any(|s| s.parse::<i64>().is_ok()))
         .map(|(f, _)| f.name().as_str()).collect();
-    let strings = (!digits.is_empty()).then(|| keys_of(rows_json, &digits).ok()).flatten().filter(|s| s.iter().all(|s| s.len() == batch.num_rows()));
+    let strings = (!digits.is_empty()).then(|| keys_of(rows_json, &digits, batch.num_rows()).ok()).flatten();
     for (i, (f, c)) in schema.fields().iter().zip(batch.columns()).enumerate() {
         let t = f.data_type();
         let column = match (t.is_integer(), text[i]) {
@@ -329,17 +328,18 @@ fn hexed(c: &ArrayRef, to: &DataType) -> datafusion::common::Result<ArrayRef> {
     Ok(datafusion::arrow::compute::cast(&(Arc::new(bytes.finish()) as ArrayRef), to)?)
 }
 
-/// For each of `names`, what each row of `rows_json` gives it: one pass over the text that builds nothing of the rows (12-11 audit M6: it
-/// parsed the whole batch into a tree once for each column).
-fn keys_of(rows_json: &[u8], names: &[&str]) -> serde_json::Result<Vec<Vec<Key>>> {
+/// For each of `names`, what each of the `rows` rows of `rows_json` gives it: one pass over the text that builds nothing of the rows
+/// (12-11 audit M6: it parsed the whole batch into a tree once for each column). An error where the text has other rows.
+fn keys_of(rows_json: &[u8], names: &[&str], rows: usize) -> serde_json::Result<Vec<Vec<Key>>> {
     use serde::de::DeserializeSeed;
-    let mut keys = vec![vec![]; names.len()];
+    let mut keys = vec![Vec::with_capacity(rows); names.len()];
     let mut sorted: Vec<(&str, usize)> = names.iter().enumerate().map(|(i, n)| (*n, i)).collect();
     sorted.sort_unstable();
     let mut read = serde_json::Deserializer::from_slice(rows_json);
-    while read.end().is_err() { // (whitespace alone left: every row read)
+    for _ in 0..rows { // (not until `end` says so: its error counts the lines from the text's start, for each row)
         Row(&sorted, &mut keys).deserialize(&mut read)?;
     }
+    read.end()?;
     Ok(keys)
 }
 
@@ -782,9 +782,10 @@ mod tests {
         let rows = br#"{"a": 1, "x": {"a": "in"}, "b": "2"} {"b": 3, "a": "4", "y": [1, "a"]}
 {"a": null}"#;
         let [no, string, other] = [Key::None, Key::String, Key::Other];
-        assert_eq!(keys_of(rows, &["a", "b"]).unwrap(), vec![vec![other, string, other], vec![string, other, no]]);
-        assert_eq!(keys_of(rows, &["c"]).unwrap(), vec![vec![no; 3]]);
-        assert!(keys_of(b"[1, 2]", &["a"]).is_err(), "not an object");
+        assert_eq!(keys_of(rows, &["a", "b"], 3).unwrap(), vec![vec![other, string, other], vec![string, other, no]]);
+        assert_eq!(keys_of(rows, &["c"], 3).unwrap(), vec![vec![no; 3]]);
+        assert!(keys_of(b"[1, 2]", &["a"], 1).is_err(), "not an object");
+        assert!(keys_of(rows, &["a"], 2).is_err() && keys_of(rows, &["a"], 4).is_err(), "as many rows as were read");
         // (each of many names, which are looked for in one pass, gives what it gives alone)
         let many: Vec<String> = (0..LOOKED_FOR + 4).rev().map(|i| format!("c{i}")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
