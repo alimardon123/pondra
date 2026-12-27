@@ -97,6 +97,10 @@ impl Door {
     #[cfg(test)]
     pub(crate) fn looked(&self) -> usize { self.parser.took.lock().unwrap().len() }
 
+    /// Its node's sessions.
+    #[cfg(test)]
+    pub(crate) fn sessions(&self) -> Arc<crate::temp::Sessions> { crate::temp::sessions(&self.app.lake).unwrap() }
+
     /// The door, with its host's TLS: the acceptor for `sslmode=require` and the rule a plain connection is taken by. Its
     /// connections are kept in `cancels`, which the node's other doors may share (`Cancels`), and its SQL lists them there.
     pub fn new(app: App, tls: Option<tokio_rustls::TlsAcceptor>, listening: crate::net::Listening, cancels: Cancels) -> Door {

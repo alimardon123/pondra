@@ -111,7 +111,7 @@ ORDER BY variable;
 
 A lake held in memory, with `:memory:` or `connect()`, keeps up to `PONDRA_MEMORY_LAKE_GB` (a quarter of the machine's
 memory) there. Past it, its new files go to a folder on disk. Temporary tables share `PONDRA_TEMP_MB` (1024 MB), and a
-change past it is refused.
+change past it is refused. The rows an open transaction keeps for its `ROLLBACK` count too, until it ends.
 
 The disk copy of a bucket's objects is the SSD cache, `PONDRA_CACHE_GB`. [Keep the lake in a bucket](/pondra/guides/object-storage/#the-disk-cache)
 says where it goes and how big it is.

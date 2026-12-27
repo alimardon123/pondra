@@ -440,10 +440,13 @@ impl Owed {
 
     /// Keeps `was`, unless it holds that object from before already: as it was at `since` (its last savepoint, `Mark::own`).
     fn undoes(&mut self, was: crate::temp::Own, since: usize) {
-        if !self.own[since..].iter().any(|o| o.is(&was)) {
+        if !self.holds(&was, since) {
             self.own.push(was);
         }
     }
+
+    /// Does it hold the object `was` as it was at `since`?
+    fn holds(&self, was: &crate::temp::Own, since: usize) -> bool { self.own[since..].iter().any(|o| o.is(was)) }
 }
 
 /// A session's settings around the SETs of its open transaction or its implicit block (`sets`), copied as the first one
@@ -3558,19 +3561,33 @@ pub fn tidies() -> bool { crate::temp::here().is_some_and(|n| owing(&n, |o| o.ti
 /// transaction, or with the statements sent with it (`sent_together`), as their other writes are: a ROLLBACK puts it back
 /// (`Sessions::undo`). What a statement changes that is sent alone, or runs in a script, stands as it is done. (Called inside the
 /// sessions' lock: `Session::put`.)
-pub(crate) fn undoes(was: crate::temp::Own) {
-    let Some(n) = crate::temp::here() else { return };
+pub(crate) fn undoes(was: crate::temp::Own) { undoing(|o, since| o.undoes(was, since)); }
+
+/// Would `undoes` keep `was`, or is it held from before already? (Called inside the sessions' lock, as it is.)
+pub(crate) fn keeps(was: &crate::temp::Own) -> bool { undoing(|o, since| !o.holds(was, since)).unwrap_or(false) }
+
+/// Tells `f` what the open transactions of the sessions `at`, and the current request's block, keep of their sessions' own objects as
+/// they were (`undoes`). (Another request's block isn't told: it ends with the message it came in.)
+pub(crate) fn kept(at: &crate::temp::Sessions, mut f: impl FnMut(&crate::temp::Own)) {
+    at.book.lock().unwrap().txns.values().flat_map(|t| &t.owed.own).for_each(&mut f);
+    if let Some(b) = crate::temp::here().and_then(|n| n.block) {
+        b.owe(|o| o.own.iter().for_each(f));
+    }
+}
+
+/// `f` over what the current session's own objects are kept in as they were (`undoes`), and how much of it its last savepoint found
+/// there: its open transaction's, or, of statements sent together, their block's. None: what is sent is done as it runs.
+fn undoing<R>(f: impl FnOnce(&mut Owed, usize) -> R) -> Option<R> {
+    let n = crate::temp::here()?;
     {
         let mut book = n.at.book.lock().unwrap();
         // (one the block's statements began is over as they land, and the block with it)
         if let Some(t) = book.txns.get_mut(&n.name).filter(|t| t.state == State::Open && (t.implicit.is_none() || n.block.is_none())) {
             let since = t.marks.last().map_or(0, |m| m.own);
-            return t.owed.undoes(was, since);
+            return Some(f(&mut t.owed, since));
         }
     }
-    if let Some(b) = n.block.as_ref().filter(|_| sent_together()) {
-        b.owe(|o| o.undoes(was, 0));
-    }
+    n.block.as_ref().filter(|_| sent_together()).map(|b| b.owe(|o| f(o, 0)))
 }
 
 /// The end of request `n`'s open transaction, or of its implicit block, lets go of the advisory locks taken at its level

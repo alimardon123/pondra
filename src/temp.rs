@@ -408,6 +408,24 @@ impl Sessions {
         crate::txn::changed(self, session);
     }
 
+    /// The bytes of the node's temporary tables, as they are with `put` (a session's table, by its name, with these rows), and of the
+    /// rows open transactions keep besides, which a ROLLBACK puts back: rows that several of them hold together count once.
+    pub(crate) fn held(&self, put: Option<(&str, &str, &[Part])>) -> (usize, usize) {
+        let all = self.all.lock().unwrap();
+        let is_put = |session: &str, table: &str| put.is_some_and(|(s, name, _)| s == session && name == table);
+        let live = || all.iter().flat_map(|(s, x)| x.tables.iter().filter(move |(n, _)| !is_put(s, n)).flat_map(|(_, t)| &t.rows)).chain(put.into_iter().flat_map(|(_, _, rows)| rows));
+        let mut kept: HashMap<_, usize> = HashMap::new();
+        let mut keep = |t: &Table| kept.extend(t.rows.iter().map(|p| (p.held.as_ptr(), p.bytes)));
+        crate::txn::kept(self, |own| if let Own::Table(_, Some(t)) = own { keep(t) });
+        if let Some((s, name, _)) = put.filter(|(_, name, _)| crate::txn::keeps(&Own::Table(name.to_string(), None))) {
+            all.get(s).and_then(|x| x.tables.get(name)).into_iter().for_each(keep); // (the rows this change takes the place of)
+        }
+        if !kept.is_empty() {
+            live().for_each(|p| drop(kept.remove(&p.held.as_ptr())));
+        }
+        (live().map(|p| p.bytes).sum(), kept.values().sum())
+    }
+
     /// Puts back what a transaction of the session changed of its own tables, views, functions and secrets (`Own`), the last first.
     /// A sequence goes on from the last value it gave, as in Postgres, unless an ALTER SEQUENCE is what is undone.
     pub(crate) fn undo(&self, session: &str, own: Vec<Own>) {
@@ -1356,12 +1374,12 @@ fn apply(s: &str, name: &str, gone: Ids, new: Vec<crate::rules::Shaped>) -> Resu
 }
 
 /// Do `rows`, as session `s`'s temporary table `name`, fit in what the node's sessions may hold of them together (`PONDRA_TEMP_MB`)?
+/// What an open transaction keeps for its ROLLBACK counts too: a change makes new rows and lets go of none.
 fn room(s: &str, name: &str, rows: &[Part]) -> Result<()> {
     static BUDGET: LazyLock<usize> = LazyLock::new(|| crate::env::value::<usize>("PONDRA_TEMP_MB") << 20);
-    let h = here().context("no session here")?;
-    let others: usize = h.at.all.lock().unwrap().iter().flat_map(|(k, x)| x.tables.iter().filter(move |(n, _)| k != s || *n != name)).map(|(_, t)| t.bytes()).sum();
-    let bytes: usize = rows.iter().map(|p| p.bytes).sum();
-    ensure!(others + bytes <= *BUDGET, crate::codes::coded("53400", format!("temporary tables on this node would hold {} MB, past PONDRA_TEMP_MB ({} MB): a lake table holds more", (others + bytes) >> 20, *BUDGET >> 20)));
+    let (tables, kept) = here().context("no session here")?.at.held(Some((s, name, rows)));
+    let kept_words = if kept >> 20 > 0 { format!(", {} MB of them kept until its transaction ends", kept >> 20) } else { String::new() };
+    ensure!(tables + kept <= *BUDGET, crate::codes::coded("53400", format!("temporary tables on this node would hold {} MB{kept_words}, past PONDRA_TEMP_MB ({} MB): a lake table holds more", (tables + kept) >> 20, *BUDGET >> 20)));
     Ok(())
 }
 

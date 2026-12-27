@@ -2181,6 +2181,39 @@ mod tests {
         wire.close();
     }
 
+    /// The rows a transaction keeps for its ROLLBACK count against the node's room for temporary tables until it ends, once where a
+    /// table still holds them, and those of a table it dropped too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rows_kept_for_a_rollback_count_until_the_end() {
+        let mut wire = Wire::open().await;
+        let sessions = wire.door.sessions();
+        wire.sql("CREATE TEMP TABLE k AS SELECT * FROM generate_series(1, 5000) AS g(n)").await;
+        let (rows, kept) = sessions.held(None);
+        assert!(rows >= 5000 * 8 && kept == 0, "{rows} {kept}");
+        for (sql, live, keeps) in [
+            ("BEGIN", 1, 0),
+            ("INSERT INTO k VALUES (0)", 1, 0), // (the rows it had stand in the table still)
+            ("UPDATE k SET n = n + 1", 1, 1),
+            ("UPDATE k SET n = n + 1", 1, 1),
+            ("SAVEPOINT s", 1, 1),
+            ("UPDATE k SET n = n + 1", 1, 2),
+            ("DROP TABLE k", 0, 2),
+            ("ROLLBACK TO s", 1, 1),
+            ("ROLLBACK", 1, 0),
+            ("UPDATE k SET n = n + 1", 1, 0),
+            ("BEGIN; DELETE FROM k", 0, 1),
+            ("COMMIT", 0, 0),
+        ] {
+            wire.ask(&[query(sql)]).await;
+            let now = sessions.held(None);
+            // (a row of a change is held with its version anew, so the sizes are near one another, not equal)
+            let times = |bytes: usize| (bytes + rows / 2) / rows;
+            assert_eq!((times(now.0), times(now.1)), (live, keeps), "{sql}: {now:?} of {rows}");
+        }
+        wire.close();
+    }
+
     /// A temporary table's serial column says its sequence by the name that `setval` and `currval` read (Django and Rails ask so).
     #[cfg(unix)]
     #[tokio::test]
