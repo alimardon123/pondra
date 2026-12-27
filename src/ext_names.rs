@@ -704,12 +704,13 @@ fn kept_at(url: &ListingTableUrl, places: &(dyn Fn(&str) -> Vec<Path> + Sync)) -
     Ok(out)
 }
 
-/// The columns of a listing's files (`inferred`): every Parquet file's (else the first 16's).
+/// The columns of a listing's files (`inferred`): every Parquet file's, else those of the sixteen that are `looked` at.
 pub async fn schema_of(state: &SessionState, spec: &Spec, found: &[Found]) -> Result<Columns> {
     let format = file_format(spec, state)?;
     let store = found.first().context("no files")?.store.clone();
-    let first: Vec<ObjectMeta> = found.iter().take(if spec.format == "parquet" { usize::MAX } else { 16 }).map(|f| f.object.clone()).collect();
-    let columns = inferred(format.as_ref(), state, &store, &first).await.with_context(|| format!("reading {}", spec.urls.join(", ")))?;
+    let files = if spec.format == "parquet" { found.iter().collect() } else { crate::file_shape::looked(found) };
+    let files: Vec<ObjectMeta> = files.into_iter().map(|f| f.object.clone()).collect();
+    let columns = inferred(format.as_ref(), state, &store, &files).await.with_context(|| format!("reading {}", spec.urls.join(", ")))?;
     // (Parquet and Arrow files say their columns' types; every other format's are guessed from a sample, an extension's too)
     Ok(if matches!(spec.format.as_str(), "parquet" | "arrow") { columns } else { Columns { schema: blanks_as_text(columns.schema), ..columns } })
 }
@@ -757,40 +758,63 @@ async fn noted(format: &dyn FileFormat, state: &dyn datafusion::catalog::Session
     Ok(crate::file_types::stored(&each))
 }
 
-/// The columns of CSV files, as the first records of each show them.
+/// The columns of CSV files, as what is looked at of each shows them (`file_shape::look`).
 async fn csv_schema(csv: &CsvFormat, state: &dyn datafusion::catalog::Session, store: &Arc<dyn ObjectStore>, files: &[ObjectMeta]) -> datafusion::error::Result<SchemaRef> {
     let mut each = vec![];
     for f in files {
-        each.push(csv_file_schema(csv, state, store, f));
+        let how = format!("{:?} {}", csv.options(), files.len());
+        each.push(crate::file_shape::kept_columns(state, f, how, csv_file_schema(csv, state, store, f, files.len())));
     }
     Ok(Arc::new(crate::file_types::guessed(futures::future::try_join_all(each).await?)))
 }
 
-/// One CSV's columns (`csv_guess`). What `csv_guess` doesn't read is DataFusion's to refuse, in its own words.
-async fn csv_file_schema(csv: &CsvFormat, state: &dyn datafusion::catalog::Session, store: &Arc<dyn ObjectStore>, f: &ObjectMeta) -> datafusion::error::Result<Schema> {
+/// The columns of one CSV of so many `files` (`csv_guess`), by its first records and by the lines at its places. What `csv_guess` doesn't
+/// read in the first ones is DataFusion's to refuse, in its own words; past them, it is the scan's.
+async fn csv_file_schema(csv: &CsvFormat, state: &dyn datafusion::catalog::Session, store: &Arc<dyn ObjectStore>, f: &ObjectMeta, files: usize) -> datafusion::error::Result<Schema> {
+    use crate::file_shape::{lines_at, look, pieces_of, syntax_of, Look};
+    use datafusion::common::parsers::CompressionTypeVariant;
     use datafusion::datasource::file_format::DEFAULT_SCHEMA_INFER_MAX_RECORD;
     use datafusion::object_store::ObjectStoreExt;
-    let most = csv.options().schema_infer_max_rec.unwrap_or(DEFAULT_SCHEMA_INFER_MAX_RECORD);
-    let header = csv.options().has_header.unwrap_or(true);
-    let named = |e: DataFusionError| e.context(format!("Error when processing CSV file {}", f.location));
-    let read = store.get(&f.location).await.map_err(|e| named(DataFusionError::ObjectStore(Box::new(e))))?;
-    let mut pieces = crate::file_shape::pieces_of(read.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e))).boxed(), csv).map_err(named)?;
-    let (mut guess, mut seen) = (crate::csv_guess::Guess::new(csv.options()), vec![]);
-    while let Some(g) = &mut guess {
-        let piece = pieces.try_next().await.map_err(named)?;
-        let done = g.feed(piece.as_deref().unwrap_or_default(), piece.is_none(), most, header);
-        seen.extend(piece);
-        match done {
-            Some(true) => break,
-            Some(false) => {}
-            None => guess = None,
-        }
-    }
-    let schema = match guess {
-        Some(g) => g.columns(header, most > 0),
-        None => csv.infer_schema_from_stream(state, most, futures::stream::iter(seen).map(Ok).chain(pieces)).await.map_err(named)?.0,
+    let o = csv.options();
+    // (as many as were asked for; no place of a compressed file can be read by itself)
+    let look = match o.schema_infer_max_rec.is_none() && o.compression == CompressionTypeVariant::UNCOMPRESSED {
+        true => look(f.size, files, o.newlines_in_values != Some(true)),
+        false => Look::default(),
     };
-    Ok(renamed(schema, header))
+    let most = o.schema_infer_max_rec.unwrap_or(DEFAULT_SCHEMA_INFER_MAX_RECORD);
+    let header = o.has_header.unwrap_or(true);
+    let named = |e: DataFusionError| e.context(format!("Error when processing CSV file {}", f.location));
+    let first = async {
+        let read = store.get(&f.location).await.map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?;
+        let mut pieces = pieces_of(read.into_stream().map_err(|e| DataFusionError::ObjectStore(Box::new(e))).boxed(), csv)?;
+        let (mut guess, mut seen) = (crate::csv_guess::Guess::new(o), vec![]);
+        while let Some(g) = &mut guess {
+            let piece = pieces.try_next().await?;
+            let done = g.feed(piece.as_deref().unwrap_or_default(), piece.is_none(), if look.whole { usize::MAX } else { most }, header);
+            seen.extend(piece);
+            match done {
+                Some(true) => break,
+                Some(false) => {}
+                None if g.records(header) >= most => break,
+                None => guess = None,
+            }
+        }
+        match guess {
+            Some(g) => Ok(g.columns(header, most > 0)),
+            None => Ok(csv.infer_schema_from_stream(state, most, futures::stream::iter(seen).map(Ok).chain(pieces)).await?.0),
+        }
+    };
+    let syntax = syntax_of(csv);
+    let (first, places) = futures::try_join!(first, lines_at(store, f, &look.places, |b| syntax.ends(b))).map_err(named)?;
+    let first = renamed(first, header);
+    let more = places.iter().filter_map(|lines| {
+        let mut g = crate::csv_guess::Guess::new(o)?;
+        g.feed(lines, true, usize::MAX, false)?;
+        let columns = g.columns(false, true);
+        let fields = first.fields().iter().zip(columns.fields()).map(|(f, g)| f.as_ref().clone().with_data_type(g.data_type().clone()));
+        (columns.fields().len() == first.fields().len()).then(|| Schema::new(fields.collect::<Vec<_>>()))
+    }).collect::<Vec<_>>();
+    Ok(crate::file_types::guessed([first].into_iter().chain(more).collect()))
 }
 
 /// `schema` with its columns named as `csv_names` names a CSV's (`header`: its first line is a header).
@@ -1398,12 +1422,11 @@ mod tests {
         let ctx = SessionContext::new();
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let (mut csv, mut json) = (String::from("id,late\n"), String::new());
-        for i in 1..=1500 {
-            csv.push_str(&format!("{i},\n"));
-            json.push_str(&format!("{{\"id\": {i}, \"late\": null}}\n"));
+        for i in 1..=80_000 {
+            let late = i == 3000; // (between the first records and the first of the places that are looked at)
+            csv.push_str(&format!("{i},{}\n", if late { "zz" } else { "" }));
+            json.push_str(&format!("{{\"id\": {i}, \"late\": {}}}\n", if late { "\"zz\"" } else { "null" }));
         }
-        csv.push_str("1500,zz\n");
-        json.push_str("{\"id\": 1500, \"late\": \"zz\"}\n");
         store.put(&Path::from("l/late.csv"), PutPayload::from(bytes::Bytes::from(csv))).await.unwrap();
         store.put(&Path::from("l/late.json"), PutPayload::from(bytes::Bytes::from(json))).await.unwrap();
         ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
@@ -1416,6 +1439,40 @@ mod tests {
             }
             assert_eq!(seen, ["zz"], "{name}");
         }
+    }
+
+    /// A small file is looked at whole for its columns' types, and a large one at places all over it, its end among them: whole numbers for
+    /// thousands of rows, and then numbers with a point. A row that is looked at past the first ones and is broken says nothing.
+    #[tokio::test]
+    async fn a_column_s_type_is_guessed_from_all_over_a_file() {
+        let ctx = SessionContext::new();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store.clone());
+        let mut k = 0;
+        for (rows, odd) in [(1500, 1499), (1500, 1200), (60_000, 59_999), (60_000, 37_000)] {
+            for format in ["csv", "json"] {
+                let value = |i: usize| if i >= odd { format!("{i}.5") } else { i.to_string() };
+                let text: String = match format {
+                    "csv" => std::iter::once("a,b\n".to_string()).chain((0..rows).map(|i| format!("x{i},{}\n", value(i)))).collect(),
+                    _ => (0..rows).map(|i| format!("{{\"a\": \"x{i}\", \"b\": {}}}\n", value(i))).collect(),
+                };
+                k += 1;
+                store.put(&Path::from(format!("g/{k}.{format}")), PutPayload::from(bytes::Bytes::from(text))).await.unwrap();
+                let spec = Spec { urls: vec![format!("mem:///g/{k}.{format}")], format: format.to_string(), options: BTreeMap::new() };
+                let read = read_all(&ctx, &spec).await.unwrap_or_else(|e| panic!("{rows} {odd} {format}: {e:#}"));
+                let of = |name: &str| read[0].schema().field_with_name(name).unwrap().data_type().clone();
+                assert_eq!((of("a"), of("b")), (DataType::Utf8, DataType::Float64), "{rows} {odd} {format}");
+                assert_eq!(read.iter().map(|b| b.num_rows()).sum::<usize>(), rows, "{rows} {odd} {format}");
+            }
+        }
+        // (what is wrong past the first records is the scan's to say, with the line: the guess is those records')
+        let text: String = std::iter::once("a,b\n".to_string()).chain((0..1500).map(|i| if i == 1400 { "1,2,3\n".into() } else { format!("{i},{i}\n") })).collect();
+        store.put(&Path::from("g/broken.csv"), PutPayload::from(bytes::Bytes::from(text))).await.unwrap();
+        let spec = Spec { urls: vec!["mem:///g/broken.csv".to_string()], format: "csv".to_string(), options: BTreeMap::new() };
+        let (state, mut found) = (ctx.state(), listed(&ctx.state(), &spec, &outside, &|_: &str| None).await.unwrap());
+        let settled = crate::file_shape::settled(&state, &spec, &mut found).await.unwrap();
+        let columns = schema_of(&state, &settled, &found).await.unwrap().schema;
+        assert!(columns.fields().iter().all(|f| *f.data_type() == DataType::Int64), "{columns:?}");
     }
 
     /// Each file's own first rows are looked at, however many the file before it has: whole numbers there, a number with a point here.
@@ -1445,8 +1502,7 @@ mod tests {
         use datafusion::arrow::array::StringArray;
         let ctx = SessionContext::new();
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let mut json: String = (1..=1500).map(|i| format!("{{\"id\": {i}}}\n")).collect();
-        json.push_str("{\"id\": 1500, \"late\": \"zz\"}\n");
+        let json: String = (1..=80_000).map(|i| format!("{{\"id\": {i}{}}}\n", if i == 3000 { ", \"late\": \"zz\"" } else { "" })).collect();
         store.put(&Path::from("l/key.json"), PutPayload::from(bytes::Bytes::from(json))).await.unwrap();
         ctx.register_object_store(&url::Url::parse("mem://").unwrap(), store);
         let spec = Spec { urls: vec!["mem:///l/key.json".to_string()], format: "json".to_string(), options: BTreeMap::new() };
@@ -1716,8 +1772,8 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let file = |last: &str| {
             let mut s = String::from("id,day\n");
-            (1..=1500).for_each(|i| s.push_str(&format!("{i},2024-05-01\n")));
-            s.push_str(&format!("1500,{last}\n"));
+            // (between the first records and the first of the places that are looked at)
+            (1..=80_000).for_each(|i| s.push_str(&format!("{i},{}\n", if i == 3000 { last } else { "2024-05-01" })));
             s
         };
         for (name, last) in [("time", "2024-05-02 10:00:00"), ("midnight", "2024-05-02 00:00:00"), ("empty", "")] {
@@ -1730,7 +1786,7 @@ mod tests {
         assert!(format!("{err:#}").contains("types => {'day': 'TIMESTAMP'}"), "{err:#}");
         for name in ["midnight", "empty"] {
             let batches = read_all(&ctx, &spec(name)).await.unwrap();
-            assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1501, "{name}");
+            assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 80_000, "{name}");
             assert!(batches.iter().all(|b| *b.column_by_name("day").unwrap().data_type() == DataType::Date32), "{name}");
         }
     }
@@ -1992,7 +2048,7 @@ mod tests {
     #[tokio::test]
     async fn a_list_s_key_the_sample_lacked_is_refused_by_name() {
         let mut text = String::from("[");
-        for i in 1..=1500 {
+        for i in 1..=15_000 {
             text.push_str(&format!("{{\"id\": {i}}}, "));
         }
         text.push_str("{\"id\": 1500, \"late\": \"zz\"}]");

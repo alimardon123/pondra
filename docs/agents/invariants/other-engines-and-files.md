@@ -198,4 +198,6 @@ Each keeps its number: code, tests and ADRs cite them so (`invariant 15`). How a
    `kept` that rounds, cuts or moves a value. A column whose type isn't every file's own (`Columns::differ`) has no statistics from
    the files. And the types are guessed as Arrow's inference would (`csv_guess.rs`, `json_guess.rs`): a new spelling there comes
    with its comparison, `a_columns_type_is_the_one_arrow_infers` and
-   `a_files_columns_are_those_arrow_infers`.
+   `a_files_columns_are_those_arrow_infers`. What is looked at is `file_shape::look`'s alone: the first 1,000 records, and past them
+   whole lines at places all over the file, which may only add to what a column can be. Never refuse a file for what a place shows:
+   its first line may be cut, and what is wrong there is the scan's to say. `a_column_s_type_is_guessed_from_all_over_a_file`.

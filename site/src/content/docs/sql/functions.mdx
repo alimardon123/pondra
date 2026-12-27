@@ -1258,14 +1258,15 @@ A URL is a path, a glob (`sales/*.csv`), a list (`['a.csv', 'b.csv']`) or an `s3
 - A Delta or Iceberg table is read with its deletion vectors, column mapping, checkpoints and position and equality
   deletes. A feature Pondra doesn't read is refused by name.
 
-A CSV column's type is inferred from the first 1,000 lines: `BOOLEAN`, `BIGINT`, `DOUBLE`, `DATE`, `TIMESTAMP`,
+A CSV column's type is inferred from the file's first 1,000 lines and from places all over the rest of it, the end
+included (a file of up to 128 KB is looked at whole, a compressed one by its first 1,000 lines): `BOOLEAN`, `BIGINT`, `DOUBLE`, `DATE`, `TIMESTAMP`,
 `TIMESTAMPTZ`, or `VARCHAR` for anything else. Times that name their zone (`2024-03-01T00:00:00Z`,
 `2024-03-01 00:00:00+02`) are a `TIMESTAMPTZ`, the same instants whatever the session's time zone. Times that name none
 are a `TIMESTAMP`. A column with some of each is `VARCHAR`: name its type with `types`, or cast it. A Parquet file's
 `INT96` times, as Spark writes them, are a `TIMESTAMP` in UTC: write `at AT TIME ZONE 'UTC'` for the instant.
 
-Files read together may give a column different types. In CSV and JSON files the types are inferred, from the first 16
-files, and the column is what one file with all their rows would have: whole numbers in one file and `2.5` in the next
+Files read together may give a column different types. In CSV and JSON files the types are inferred, from up to 16
+of the files, the first and the last among them, and the column is what one file with all their rows would have: whole numbers in one file and `2.5` in the next
 are `DOUBLE`, a date and a time are `TIMESTAMP`, and anything else that differs is `VARCHAR`. Parquet and Arrow files
 say their types, so the column has the one type that holds every value unchanged (`INTEGER` and `BIGINT` are `BIGINT`).
 Files that no type holds, a number here and a text there, are refused by their names: say the columns with `columns`.

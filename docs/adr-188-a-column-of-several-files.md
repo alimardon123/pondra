@@ -27,13 +27,17 @@ anew for every file; a JSON object was made in full, and a set of types for each
    can be cast to as well: a list, a UUID, a BYTEA, an INTERVAL, and the key of a folder (`n=01`).
 4. **A file's own figures count only where its type is the table's.** A Parquet file's smallest and largest values of such a column are of the
    file's type, so they are left out of the plan, and its rows are read.
-5. **Each file is looked at**, the first sixteen, by its own first 1,000 records, all at the same time: a folder of sixteen in a bucket takes one round trip.
+5. **Each file is looked at, all over** (`file_shape::look`): sixteen of them, evenly among those there are, the first and the last too. A file of up to
+   128 KB is looked at whole. Of a larger one it is the first 1,000 records and the lines at eight places of 16 KB, evenly over the file, the last at its
+   end; of several files each has fewer places. A file most often changes where it was appended to, so its first rows are the ones that say least of
+   its last. The places are read beside the first bytes, all files at the same time: a folder of sixteen in a bucket takes one round trip. A
+   compressed file has its first 1,000 records alone, and so has a JSON list of objects past 128 KB, or a CSV whose quoted values hold line ends.
+   What was guessed is kept until the file changes, so the next query over it reads nothing for its columns.
 6. **The types are guessed in one pass** (`csv_guess.rs`, `json_guess.rs`): a cell or a value adds what it can be to its column's few bits, and nothing is made of
    it. They are Arrow's types by test: every pair of some fifty texts is compared with Arrow's own inference, and what the pass can't read
    (a broken quote, a line that is no object) goes to Arrow's, which words the refusal.
 
-Not done: a value past a file's first 1,000 records, or in the seventeenth file, that isn't of the type is still refused, with the column, the file, and
-what to write.
+Not done: a value that no place shows and that isn't of the type is still refused, with the column, the file, and what to write.
 
 ## What it gives
 

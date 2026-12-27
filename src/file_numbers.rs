@@ -34,7 +34,7 @@ use datafusion::physical_plan::{DisplayFormatType, ExecutionPlan, PhysicalExpr};
 use datafusion_datasource::boundary_stream::AlignedBoundaryStream;
 use datafusion_datasource::decoder::{deserialize_stream, DecoderDeserializer};
 use crate::codes::Coded;
-use crate::file_shape::{syntax_of, Cut, Syntax};
+use crate::file_shape::{kept_columns, lines_at, look, syntax_of, Cut, Look, Syntax};
 use crate::json_lines::lines;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
@@ -155,13 +155,24 @@ impl FileFormat for Json {
 
     fn compression_type(&self) -> Option<FileCompressionType> { self.format.compression_type() }
 
-    /// The columns of the files, as the first objects of each show them.
-    async fn infer_schema(&self, _: &dyn Session, store: &Arc<dyn ObjectStore>, objects: &[ObjectMeta]) -> Result<SchemaRef> {
+    /// The columns of the files, as what is looked at of each shows them (`file_shape::look`).
+    async fn infer_schema(&self, state: &dyn Session, store: &Arc<dyn ObjectStore>, objects: &[ObjectMeta]) -> Result<SchemaRef> {
         let compression = self.format.compression_type().unwrap_or(FileCompressionType::UNCOMPRESSED);
         let most = self.format.options().schema_infer_max_rec.unwrap_or(DEFAULT_SCHEMA_INFER_MAX_RECORD);
         let mut each = vec![];
         for object in objects {
-            each.push(first_objects(store, object, compression, self.whole, most));
+            let how = format!("{:?} {} {}", self.format.options(), self.whole, objects.len());
+            each.push(kept_columns(state, object, how, async move {
+                // (as many as were asked for; no place of a compressed file can be read by itself)
+                let look = match compression == FileCompressionType::UNCOMPRESSED && self.format.options().schema_infer_max_rec.is_none() {
+                    true => look(object.size, objects.len(), !self.whole),
+                    false => Look::default(),
+                };
+                let first = first_objects(store, object, compression, self.whole, most, look.whole);
+                let (first, places) = futures::try_join!(first, lines_at(store, object, &look.places, |b| b == b'\n'))?;
+                let more = places.iter().filter_map(|lines| crate::json_guess::guess(lines, usize::MAX));
+                Ok(crate::file_types::guessed([first].into_iter().chain(more).collect()))
+            }));
         }
         Ok(Arc::new(crate::file_types::guessed(futures::future::try_join_all(each).await?)))
     }
@@ -421,13 +432,14 @@ impl ObjectStore for Checked {
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> datafusion::object_store::Result<()> { self.inner.copy_opts(from, to, options).await }
 }
 
-/// A file's columns from its first `most` objects. `whole`: they aren't one a line (`json_lines::lines`).
-async fn first_objects(store: &Arc<dyn ObjectStore>, object: &ObjectMeta, compression: FileCompressionType, whole: bool, most: usize) -> Result<Schema> {
+/// A file's columns from its first `most` objects, or from `all` of them where nothing past those is wrong. `whole`: they aren't one a
+/// line (`json_lines::lines`).
+async fn first_objects(store: &Arc<dyn ObjectStore>, object: &ObjectMeta, compression: FileCompressionType, whole: bool, most: usize, all: bool) -> Result<Schema> {
     let bytes = crate::buckets::streamed(store.get(&object.location).await?);
     let bytes = compression.convert_stream(bytes.map_err(DataFusionError::from).boxed())?;
     let mut pieces = if whole { lines(bytes) } else { bytes };
     let (mut head, mut objects, mut blank) = (vec![], 0, true);
-    while objects < most {
+    while all || objects < most {
         let Some(piece) = pieces.next().await.transpose()? else { break };
         for b in &piece {
             if *b == b'\n' {
@@ -438,7 +450,7 @@ async fn first_objects(store: &Arc<dyn ObjectStore>, object: &ObjectMeta, compre
         }
         head.extend_from_slice(&piece);
     }
-    match crate::json_guess::guess(&head, most) {
+    match all.then(|| crate::json_guess::guess(&head, usize::MAX)).flatten().or_else(|| crate::json_guess::guess(&head, most)) {
         Some(guess) => Ok(guess),
         None => Ok(infer_json_schema(head.as_slice(), Some(most))?.0),
     }

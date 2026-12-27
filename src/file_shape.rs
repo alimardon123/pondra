@@ -8,7 +8,8 @@ use crate::csv_guess::Guess;
 use crate::ext_names::{compression, file_format, Found, Spec, CSV_OPTIONS};
 use anyhow::Result;
 use bytes::Bytes;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::catalog::Session;
 use datafusion::common::DataFusionError;
 use datafusion::datasource::file_format::csv::CsvFormat;
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
@@ -35,6 +36,81 @@ const RECORDS: usize = 1000;
 /// The first one, whose lines may be all that are inferred from, is read as a CSV is.
 const HEAD: usize = 4096;
 const FILES: usize = 16;
+/// What is looked at of a text file besides its first records, for its columns' types (`look`): pieces of it, at so many places.
+const PIECE: u64 = 16 * 1024;
+const PLACES: usize = 8;
+
+/// The files a listing's columns are guessed from: sixteen at most of those that hold anything, evenly among them, the first and the last
+/// of them too. The first one where none does.
+pub fn looked(found: &[Found]) -> Vec<&Found> {
+    let files: Vec<&Found> = found.iter().filter(|f| f.object.size > 0).collect();
+    match files.len() {
+        0 => found.iter().take(1).collect(),
+        n if n > FILES => (0..FILES).map(|k| files[k * (n - 1) / (FILES - 1)]).collect(),
+        _ => files,
+    }
+}
+
+/// How much of a text file is looked at for its columns' types: its first records (neither), all of it, or its first records and what
+/// is at these places.
+#[derive(Default)]
+pub struct Look {
+    pub whole: bool,
+    pub places: Vec<Range<u64>>,
+}
+
+/// The look at a file of `size` bytes, one of so many `files` that are looked at: whole where that is no more than its places' pieces are,
+/// else places evenly over it, the last at its end. The more files, the fewer places in each; none where a line's end may be in a row
+/// (not `lines`).
+pub fn look(size: u64, files: usize, lines: bool) -> Look {
+    let n = (2 * PLACES / files.max(1)).clamp(1, PLACES) as u64;
+    match size <= n * PIECE {
+        true => Look { whole: true, places: vec![] },
+        false if !lines => Look::default(),
+        false => Look { whole: false, places: (1..=n).map(|k| size / n * k + size % n * k / n).map(|end| end - PIECE..end).collect() },
+    }
+}
+
+/// The whole lines of `file` at `places`: a piece goes from after its first line's end (`ends`) to its last one, or to the file's.
+pub async fn lines_at(store: &Arc<dyn ObjectStore>, file: &ObjectMeta, places: &[Range<u64>], ends: impl Fn(u8) -> bool) -> DfResult<Vec<Bytes>> {
+    if places.is_empty() {
+        return Ok(vec![]);
+    }
+    let pieces = store.get_ranges(&file.location, places).await.map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?;
+    Ok(pieces.into_iter().zip(places).filter_map(|(piece, at)| {
+        let from = piece.iter().position(|b| ends(*b))? + 1;
+        let to = if at.end == file.size { piece.len() } else { piece.iter().rposition(|b| ends(*b))? + 1 };
+        Some(piece.slice(from..to)).filter(|p| !p.is_empty())
+    }).collect())
+}
+
+/// `file`'s columns as `guess` finds them, read as `how` says: kept until the file changes, beside its `Shape`, under a key of their own.
+/// A store that gives a file no tag of its own content has them guessed again.
+pub async fn kept_columns(state: &dyn Session, file: &ObjectMeta, how: String, guess: impl Future<Output = DfResult<Schema>>) -> DfResult<Schema> {
+    let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
+    let key = Path::from(format!("{}#columns", file.location));
+    let kept = cache.get(&key).filter(|c| c.is_valid_for(file) && file.e_tag.is_some() && c.meta.e_tag == file.e_tag);
+    if let Some(c) = kept.as_ref().and_then(|c| c.file_metadata.as_any().downcast_ref::<Guessed>()).filter(|c| c.how == how) {
+        return Ok(c.schema.clone());
+    }
+    let schema = guess.await?;
+    if file.e_tag.is_some() {
+        cache.put(&key, CachedFileMetadataEntry::new(file.clone(), Arc::new(Guessed { how, schema: schema.clone() })));
+    }
+    Ok(schema)
+}
+
+/// What `kept_columns` keeps.
+struct Guessed {
+    how: String,
+    schema: Schema,
+}
+
+impl FileMetadata for Guessed {
+    fn as_any(&self) -> &dyn std::any::Any { self }
+    fn memory_size(&self) -> usize { self.how.len() + self.schema.fields().size() }
+    fn extra_info(&self) -> datafusion::common::HashMap<String, String> { Default::default() }
+}
 
 /// `spec` with what `found`'s files show, for the options it doesn't give: a CSV's delimiter, comment mark and header line from the first
 /// file with bytes, a JSON's form from each of the first ones (`json_lines::Rows` tells each file's form itself, so one that isn't an
@@ -42,7 +118,7 @@ const FILES: usize = 16;
 /// store `found` has them in after this.
 pub async fn settled(state: &SessionState, spec: &Spec, found: &mut [Found]) -> Result<Spec> {
     let mut out = spec.clone();
-    let files: Vec<&Found> = found.iter().filter(|f| f.object.size > 0).collect();
+    let files: Vec<&Found> = looked(found).into_iter().filter(|f| f.object.size > 0).collect();
     let looks = match spec.format.as_str() {
         // (a statement that gives `newlines_in_values` says it, and needs no look; one that gives the delimiter and header still
         // looks, for a quoted value over lines)
@@ -50,13 +126,13 @@ pub async fn settled(state: &SessionState, spec: &Spec, found: &mut [Found]) -> 
         "json" if spec.options.get("format").is_none_or(|f| f == "auto") => FILES,
         _ => return Ok(out),
     };
-    let each = files.iter().take(looks).enumerate().map(|(k, f)| shape(state, spec, f, k == 0)).collect::<Vec<_>>();
-    let each: Vec<(Vec<(String, String)>, Option<Vec<Bytes>>)> = stream::iter(each).buffered(FILES).try_collect().await?;
-    let mut starts = HashMap::new();
-    for (f, (_, read)) in files.iter().zip(&each) {
-        starts.extend(read.clone().map(|read| (f.object.location.clone(), (f.object.clone(), read))));
+    let each = files.iter().take(looks).enumerate().map(|(k, f)| shape(state, spec, f, k == 0, files.len())).collect::<Vec<_>>();
+    let each: Vec<(Vec<(String, String)>, Option<Read>)> = stream::iter(each).buffered(FILES).try_collect().await?;
+    let (mut shown, mut starts) = (None, HashMap::new());
+    for (f, (shows, read)) in files.iter().zip(each) {
+        starts.extend(read.map(|read| (f.object.location.clone(), (f.object.clone(), read))));
+        shown = shown.or(Some(shows).filter(|s| !s.is_empty()));
     }
-    let shown = each.into_iter().map(|(shown, _)| shown).find(|s| !s.is_empty());
     out.options.extend(shown.into_iter().flatten());
     if let Some(inner) = found.first().map(|f| f.store.clone()).filter(|_| !starts.is_empty()) {
         let begun: Arc<dyn ObjectStore> = Arc::new(Begun { inner: inner.clone(), starts });
@@ -65,12 +141,19 @@ pub async fn settled(state: &SessionState, spec: &Spec, found: &mut [Found]) -> 
     Ok(out)
 }
 
+/// What was read of a file to see its shape: its first bytes, and what is at the places its columns' types are guessed from too (`look`).
+#[derive(Clone, Debug, Default)]
+struct Read {
+    start: Vec<Bytes>,
+    places: Vec<(Range<u64>, Bytes)>,
+}
+
 /// The store of files whose first bytes were read to see their shape: a read of such a file from its start gets those bytes, and the
 /// store is asked for the rest only once a reader goes past them.
 #[derive(Debug)]
 struct Begun {
     inner: Arc<dyn ObjectStore>,
-    starts: HashMap<Path, (ObjectMeta, Vec<Bytes>)>,
+    starts: HashMap<Path, (ObjectMeta, Read)>,
 }
 
 impl std::fmt::Display for Begun {
@@ -81,7 +164,7 @@ impl std::fmt::Display for Begun {
 impl ObjectStore for Begun {
     async fn get_opts(&self, at: &Path, options: GetOptions) -> StoreResult<GetResult> {
         let from_the_start = matches!(options, GetOptions { range: None, head: false, version: None, if_match: None, if_none_match: None, if_modified_since: None, if_unmodified_since: None, .. });
-        let Some((meta, start)) = self.starts.get(at).filter(|_| from_the_start).cloned() else { return self.inner.get_opts(at, options).await };
+        let Some((meta, Read { start, .. })) = self.starts.get(at).filter(|_| from_the_start).cloned() else { return self.inner.get_opts(at, options).await };
         let (inner, at, size) = (self.inner.clone(), at.clone(), meta.size);
         let from: u64 = start.iter().map(|b| b.len() as u64).sum();
         let rest = stream::once(async move {
@@ -94,7 +177,14 @@ impl ObjectStore for Begun {
         Ok(GetResult { payload, meta, range: 0..size, attributes: Default::default() })
     }
 
-    async fn get_ranges(&self, at: &Path, ranges: &[Range<u64>]) -> StoreResult<Vec<Bytes>> { self.inner.get_ranges(at, ranges).await }
+    async fn get_ranges(&self, at: &Path, ranges: &[Range<u64>]) -> StoreResult<Vec<Bytes>> {
+        let read = self.starts.get(at).map_or(&[][..], |(_, read)| &read.places);
+        let known = ranges.iter().map(|r| read.iter().find(|(at, _)| at == r).map(|(_, bytes)| bytes.clone())).collect::<Option<Vec<_>>>();
+        match known {
+            Some(known) => Ok(known),
+            None => self.inner.get_ranges(at, ranges).await,
+        }
+    }
 
     async fn put_opts(&self, at: &Path, payload: PutPayload, options: PutOptions) -> StoreResult<PutResult> { self.inner.put_opts(at, payload, options).await }
 
@@ -113,8 +203,8 @@ impl ObjectStore for Begun {
 fn delim_of(spec: &Spec) -> Option<&String> { ["delim", "sep", "delimiter"].iter().find_map(|k| spec.options.get(*k)) }
 
 /// The options one file shows, none of which `spec` gives, looked at once until the file changes: with them the stored bytes that were read
-/// to see them, None when they were known. `first`: the file its columns are inferred from first.
-async fn shape(state: &SessionState, spec: &Spec, file: &Found, first: bool) -> Result<(Vec<(String, String)>, Option<Vec<Bytes>>)> {
+/// to see them, None when they were known. `first`: the file its columns are inferred from first, of so many `files`.
+async fn shape(state: &SessionState, spec: &Spec, file: &Found, first: bool, files: usize) -> Result<(Vec<(String, String)>, Option<Read>)> {
     let how: Vec<(String, String)> = CSV_OPTIONS.iter().chain(&["compression", "columns"]).filter_map(|o| Some((o.to_string(), spec.options.get(*o)?.clone()))).collect();
     let kept = state.runtime_env().cache_manager.get_file_metadata_cache();
     let key = Path::from(format!("{}#shape", file.object.location)); // (beside the file's `Header`, under a key of its own)
@@ -122,12 +212,16 @@ async fn shape(state: &SessionState, spec: &Spec, file: &Found, first: bool) -> 
     if let Some(s) = known.as_ref().and_then(|c| c.file_metadata.as_any().downcast_ref::<Shape>()).filter(|s| s.how == how && s.of == file.full()) {
         return Ok((s.found.clone(), None));
     }
-    let mut read = vec![];
-    let found = if spec.format == "json" {
-        let (head, whole) = head(spec, file, &mut read, |got, lines| got.len() >= HEAD && (!first || enough(got, lines))).await?;
-        crate::json_lines::form(&head, whole).map(|f| ("format".to_string(), f.to_string())).into_iter().collect()
-    } else {
-        let (bytes, quoted) = sample(state, spec, file, &mut read).await?;
+    // (no type is guessed where every column is declared, and no place of a compressed file can be read by itself)
+    let guessed = !spec.options.contains_key("columns") && compression(spec)? == FileCompressionType::UNCOMPRESSED;
+    let look = if guessed { look(file.object.size, files, true) } else { Look::default() };
+    let mut start = vec![];
+    let found = async {
+        if spec.format == "json" {
+            let (head, whole) = head(spec, file, &mut start, |got, lines| !look.whole && got.len() >= HEAD && (!first || enough(got, lines))).await?;
+            return Ok(crate::json_lines::form(&head, whole).map(|f| ("format".to_string(), f.to_string())).into_iter().collect());
+        }
+        let (bytes, quoted) = sample(state, spec, file, look.whole, &mut start).await?;
         let mut found = match &bytes {
             Some(bytes) if !(delim_of(spec).is_some() && spec.options.contains_key("header")) => csv_shape(state, spec, bytes).await,
             _ => vec![],
@@ -136,10 +230,16 @@ async fn shape(state: &SessionState, spec: &Spec, file: &Found, first: bool) -> 
         if bytes.is_none() || quoted {
             found.push(("newlines_in_values".to_string(), "true".to_string()));
         }
-        found
+        Ok(found)
     };
+    // (at the same time: on a bucket the two take one round trip)
+    let places = async {
+        let read = if look.places.is_empty() { vec![] } else { file.store.get_ranges(&file.object.location, &look.places).await? };
+        Ok::<_, anyhow::Error>(look.places.iter().cloned().zip(read).collect())
+    };
+    let (found, places): (Vec<(String, String)>, _) = futures::try_join!(found, places)?;
     kept.put(&key, CachedFileMetadataEntry::new(file.object.clone(), Arc::new(Shape { of: file.full(), how, found: found.clone() })));
-    Ok((found, Some(read)))
+    Ok((found, Some(Read { start, places })))
 }
 
 /// Whether what is read of a file, with that many lines' ends in it, is what its columns are inferred from too.
@@ -182,8 +282,9 @@ async fn head(spec: &Spec, file: &Found, read: &mut Vec<Bytes>, mut done: impl F
 }
 
 /// A CSV's first records: its first bytes, cut back to the end of its last record (a line's end in a quoted value ends none), or the
-/// whole file. None when no record ends within a MB. Also whether a line's end fell inside a quoted value in what was read.
-async fn sample(state: &SessionState, spec: &Spec, file: &Found, read: &mut Vec<Bytes>) -> Result<(Option<Bytes>, bool)> {
+/// whole file (always where it is looked at `whole`). None when no record ends within a MB. Also whether a line's end fell inside a quoted
+/// value in what was read.
+async fn sample(state: &SessionState, spec: &Spec, file: &Found, whole: bool, read: &mut Vec<Bytes>) -> Result<(Option<Bytes>, bool)> {
     let mut records = Records::new(&syntax(state, spec)?, true);
     let (mut seen, mut end) = (0, None);
     let (mut got, whole) = head(spec, file, read, |got, lines| {
@@ -191,7 +292,7 @@ async fn sample(state: &SessionState, spec: &Spec, file: &Found, read: &mut Vec<
             end = Some(seen + k);
         }
         seen = got.len();
-        enough(got, lines) && (got.len() >= LIMIT || end.is_some())
+        !whole && enough(got, lines) && (got.len() >= LIMIT || end.is_some())
     }).await?;
     let quoted = records.line_in_value();
     if !whole {
@@ -211,6 +312,11 @@ pub struct Syntax {
     pub delims: Vec<u8>,
     pub comment: Option<u8>,
     pub end: Option<u8>,
+}
+
+impl Syntax {
+    /// Whether `b` ends a line.
+    pub fn ends(&self, b: u8) -> bool { self.end.map_or(matches!(b, b'\n' | b'\r'), |e| b == e) }
 }
 
 /// The syntax a CSV format reads its files with.
@@ -266,7 +372,7 @@ impl Records {
     pub fn in_value(&self) -> bool { self.open && !self.closing }
 
     /// Whether `b` ends a line.
-    fn ends(&self, b: u8) -> bool { self.syntax.end.map_or(matches!(b, b'\n' | b'\r'), |e| b == e) }
+    fn ends(&self, b: u8) -> bool { self.syntax.ends(b) }
 
     /// Reads `chunk`, the next of the bytes: the place in it after the last record's end, where one ends in it.
     pub fn feed(&mut self, chunk: &[u8]) -> Option<usize> {
@@ -624,9 +730,11 @@ mod tests {
         assert_eq!(rows, ("a".into(), "Int64".into(), "1 2 3".into()), "one list among them is enough");
     }
 
-    /// A store that notes the first byte of each read asked of it.
+    /// A store that notes the first byte of each read asked of it, or `PLACES_OF` where many are asked at once.
     #[derive(Debug)]
     struct Noted(Arc<dyn ObjectStore>, Arc<Mutex<Vec<u64>>>);
+
+    const PLACES_OF: u64 = u64::MAX;
 
     impl std::fmt::Display for Noted {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.0) }
@@ -644,6 +752,10 @@ mod tests {
             }
             self.0.get_opts(at, options).await
         }
+        async fn get_ranges(&self, at: &Path, ranges: &[Range<u64>]) -> StoreResult<Vec<Bytes>> {
+            self.1.lock().unwrap().push(PLACES_OF);
+            self.0.get_ranges(at, ranges).await
+        }
         async fn put_opts(&self, at: &Path, payload: PutPayload, options: PutOptions) -> StoreResult<PutResult> { self.0.put_opts(at, payload, options).await }
         async fn put_multipart_opts(&self, at: &Path, options: PutMultipartOptions) -> StoreResult<Box<dyn MultipartUpload>> { self.0.put_multipart_opts(at, options).await }
         fn delete_stream(&self, locations: BoxStream<'static, StoreResult<Path>>) -> BoxStream<'static, StoreResult<Path>> { self.0.delete_stream(locations) }
@@ -652,8 +764,25 @@ mod tests {
         async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> StoreResult<()> { self.0.copy_opts(from, to, options).await }
     }
 
-    /// Finding a file's shape and its columns asks the store for it once, whatever its format and compression; for the rest of it only
-    /// where its first MB doesn't hold the rows its columns are inferred from, and from where that ended.
+    /// A small file is looked at whole; the places of a larger one lie in it, apart from each other, the last at its end, fewer in each
+    /// of several files.
+    #[test]
+    fn a_file_is_looked_at_all_over() {
+        for files in 0..40 {
+            for size in [0, 1, PIECE, PIECE + 1, 8 * PIECE, 8 * PIECE + 1, 10_000_019, 1 << 40] {
+                let look = look(size, files, true);
+                assert_eq!(look.whole, look.places.is_empty(), "{size} {files}");
+                assert!(look.places.iter().all(|p| p.end - p.start == PIECE), "{size} {files}");
+                assert!(look.places.windows(2).all(|p| p[0].end <= p[1].start), "{size} {files}");
+                assert!(look.places.last().is_none_or(|p| p.end == size && look.places.len() == (16 / files.max(1)).clamp(1, 8)), "{size} {files}");
+            }
+        }
+        assert!(look(1 << 30, 1, false).places.is_empty() && look(5, 1, false).whole);
+    }
+
+    /// Finding a file's shape and its columns asks the store for it once, whatever its format and compression, and at the same time once
+    /// for the places over a large one; for the rest of it only where its first MB doesn't hold the rows its columns are inferred from,
+    /// and from where that ended. The next statement asks for nothing until the file changes.
     #[tokio::test]
     async fn a_file_s_shape_and_columns_are_one_read() {
         let gz = |text: &str| {
@@ -683,11 +812,18 @@ mod tests {
             ctx.register_object_store(&url::Url::parse("mem://").unwrap(), Arc::new(Noted(store, asked.clone())));
             let options = name.ends_with(".gz").then(|| ("compression".to_string(), "gzip".to_string())).into_iter().collect();
             let spec = Spec { urls: vec![format!("mem:///{name}")], format: format.to_string(), options };
-            let (columns, ..) = files_table(&ctx.state(), &spec, None, &[], None, &outside, |_| None).await.unwrap();
-            assert_eq!(columns.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>(), ["id Int64", "t Utf8"], "{name}");
-            let asked = asked.lock().unwrap().clone();
-            assert_eq!((asked.len(), asked[0]), (reads, 0), "{name}: {asked:?}");
-            assert!(reads == 1 || asked[1] >= LIMIT as u64, "{name}: {asked:?}");
+            for again in [false, true] {
+                let (columns, ..) = files_table(&ctx.state(), &spec, None, &[], None, &outside, |_| None).await.unwrap();
+                assert_eq!(columns.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>(), ["id Int64", "t Utf8"], "{name}");
+                let (places, asked): (Vec<u64>, Vec<u64>) = std::mem::take(&mut *asked.lock().unwrap()).into_iter().partition(|from| *from == PLACES_OF);
+                if again {
+                    assert!(places.is_empty() && asked.is_empty(), "{name}: {asked:?}");
+                    continue;
+                }
+                assert_eq!((asked.len(), asked[0]), (reads, 0), "{name}: {asked:?}");
+                assert!(reads == 1 || asked[1] >= LIMIT as u64, "{name}: {asked:?}");
+                assert_eq!(places.len(), usize::from(name.starts_with("big") || name.starts_with("wide")), "{name}");
+            }
         }
     }
 
