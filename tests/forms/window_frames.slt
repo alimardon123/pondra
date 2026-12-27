@@ -84,3 +84,11 @@ SELECT sum(c) FROM (SELECT count(*) OVER (ORDER BY id RANGE BETWEEN 2147483647 P
 
 statement ok
 DROP TABLE sales
+
+# an interval's count as DuckDB, Spark and MySQL write it, with no quotes, in a frame and in a named window
+query IRI
+SELECT x, sum(x) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW), count(*) OVER w FROM (VALUES (1, DATE '2024-01-01'), (2, DATE '2024-01-02'), (4, DATE '2024-01-04')) t(x, d) WINDOW w AS (ORDER BY d RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND INTERVAL 2 DAYS FOLLOWING) ORDER BY x
+----
+1 1 2
+2 3 3
+4 4 3

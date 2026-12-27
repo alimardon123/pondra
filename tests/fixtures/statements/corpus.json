@@ -40,7 +40,7 @@
   "ATTACH 's3://bucket/tables' AS t (TYPE s3)\n": "ddl [{\"op\":\"attach_outside\",\"name\":\"t\",\"url\":\"s3://bucket/tables\",\"kind\":\"s3\",\"options\":{}}]",
   "ATTACH 's3://m4lakes/other' AS other": "ddl [{\"op\":\"attach\",\"name\":\"other\",\"dir\":\"s3://m4lakes/other\"}]",
   "ATTACH '{mk()}' AS here": "ddl [{\"op\":\"attach\",\"name\":\"here\",\"dir\":\"{mk()}\"}]",
-  "ATTACH 1 AS y": "refused 0A000 This feature is not implemented: Unsupported SQL statement: ATTACH 1 AS y",
+  "ATTACH 1 AS y": "refused 0A000 this statement is not supported: ATTACH 1 AS y",
   "ATTACH DATABASE shop AS sales": "ddl [{\"op\":\"attach_outside\",\"name\":\"sales\",\"url\":\"\",\"kind\":\"\",\"options\":{},\"connection\":\"shop\"}]",
   "ATTACH IF NOT EXISTS 'dir' AS o": "invalid sql parser error: Expected: AS, found: NOT at Line: 1, Column: 11",
   "ATTACH drop_zone": "ddl [{\"op\":\"attach_outside\",\"name\":\"drop_zone\",\"url\":\"\",\"kind\":\"\",\"options\":{},\"connection\":\"drop_zone\"}]",
