@@ -4702,6 +4702,10 @@ async fn upsert_point(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Ar
     let rules = writer.rules();
     let (lake, name, meta) = (&l.app.lake, l.name, l.meta);
     let Some(u) = m.upsert() else { return Ok(None) };
+    // (a row it changes may name one it adds: a self-referencing table's new rows are checked together, and here they are in two parts)
+    if p.update.is_some() && u.rows.is_some_and(|(_, rows)| rows > 1) && writer.self_linked() {
+        return Ok(None);
+    }
     let mut proposed = crate::change::proposed_rows(lake, name, stored, rules, &p.given, u, snapshot, l.scope).await?;
     let Ok(mut keys) = keys_of(&proposed, &meta.key) else { return Ok(None) };
     if keys.is_empty() || keys.iter().any(|key| crate::serve::spelled_twice(meta, key)) {
@@ -4732,14 +4736,15 @@ async fn upsert_point(l: &Locks<'_>, writer: &crate::writer::Writer, stored: &Ar
             Ok((found, locks))
         })
         .await?;
-        let looked: Keys = match &done {
-            Some(found) if passes_by && l.locking => found.there.iter().map(|&i| keys[i as usize].clone()).collect(),
-            _ => vec![],
+        // (as of the commit those rows were read at: one after it, while this waited for a lock of the others, may have taken one)
+        let (looked, read): (Keys, u64) = match &done {
+            Some(found) if passes_by && l.locking => (found.there.iter().map(|&i| keys[i as usize].clone()).collect(), found.at),
+            _ => (vec![], at),
         };
         if looked.is_empty() {
             break (done, at, locked);
         }
-        match looked_past(l, &looked, at).await? {
+        match looked_past(l, &looked, read).await? {
             Some(moved) => start = moved,
             None => break (done, at, locked),
         }
@@ -4767,8 +4772,9 @@ async fn looked_past(l: &Locks<'_>, keys: &Keys, at: u64) -> Result<Option<u64>>
 }
 
 /// What a pass of `upsert_point` found: the rows it changes and their new versions, as `change_keys` gives them, and which of its keys a
-/// row holds and which none does, by their places among them, in order.
+/// row holds and which none does, by their places among them, in order, as of commit `at`.
 struct Upserted {
+    at: u64,
     old: Vec<RecordBatch>,
     new: Vec<RecordBatch>,
     there: Vec<u32>,
@@ -4781,11 +4787,11 @@ async fn upsert_rows(l: &Locks<'_>, meta: &TableMeta, keys: &Keys, proposed: &Re
     let (lake, name) = (&l.app.lake, l.name);
     let (rows, there) = rows_there(lake, name, meta, keys, Some(at)).await?;
     let missing = (0..keys.len() as u32).filter(|i| there.binary_search(i).is_err()).collect();
-    let Some(update) = &p.update else { return Ok(Some(Upserted { old: vec![], new: vec![], there, missing })) };
+    let Some(update) = &p.update else { return Ok(Some(Upserted { at, old: vec![], new: vec![], there, missing })) };
     let proposed = rows_at(proposed, &there)?;
     let proposed = proposed.clone().with_schema(crate::column_types::typed(proposed.schema(), |n| meta.held_of(n)))?; // (marked as the table's columns are)
     let Some((rows, beside)) = matched((alias, "excluded"), rows, &proposed, update.only.as_deref())? else { return Ok(None) };
-    Ok(changed_to(lake, name, meta, rows, Some(&update.set), Some(beside))?.map(|(old, new)| Upserted { old, new, there, missing }))
+    Ok(changed_to(lake, name, meta, rows, Some(&update.set), Some(beside))?.map(|(old, new)| Upserted { at, old, new, there, missing }))
 }
 
 /// The rows of `rows` at `places`.
