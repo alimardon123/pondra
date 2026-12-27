@@ -1,8 +1,8 @@
 {
   "    CREATE OR REPLACE FUNCTION slug(title VARCHAR) RETURNS VARCHAR LANGUAGE python AS $$\n        import re\n        return re.sub(r\"[^a-z0-9]+\", \"-\", title.lower()).strip(\"-\")\n    $$;\n    ": "ddl [{\"op\":\"create_routine\",\"name\":\"slug\",\"routine\":{\"kind\":\"macro\",\"params\":[{\"name\":\"title\",\"type\":\"VARCHAR\"}],\"language\":\"python\",\"body\":\"\\n        import re\\n        return re.sub(r\\\"[^a-z0-9]+\\\", \\\"-\\\", title.lower()).strip(\\\"-\\\")\\n    \",\"returns\":\"VARCHAR\"},\"replace\":true}]",
   "ALTER CONNECTION d RESET (url, secret)": "ddl [{\"op\":\"entry\",\"words\":\"ALTER CONNECTION\",\"object\":\"d\",\"tree\":{\"name\":\"d\",\"set\":{},\"reset\":[\"url\",\"secret\"],\"rename\":null,\"if_exists\":false}}]",
-  "ALTER FUNCTION": "none",
-  "ALTER FUNCTION f RENAME TO g": "none",
+  "ALTER FUNCTION": "refused 0A000 ALTER FUNCTION: use CREATE OR REPLACE to change one, and CREATE with its new name, then DROP, to rename it",
+  "ALTER FUNCTION f RENAME TO g": "refused 0A000 ALTER FUNCTION: use CREATE OR REPLACE to change one, and CREATE with its new name, then DROP, to rename it",
   "ALTER TASK": "invalid ALTER TASK name SUSPEND | RESUME",
   "ALTER TASK SUSPEND stops its ticks, RESUME starts them again": "invalid ALTER TASK name SUSPEND | RESUME",
   "ALTER TASK beat RESUME": "ddl [{\"op\":\"alter_task\",\"name\":\"beat\",\"suspended\":false}]",
