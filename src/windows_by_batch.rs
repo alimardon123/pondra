@@ -556,7 +556,7 @@ mod tests {
 
     /// `rows` rows: `g` the group (runs of 1 to 5 rows, one of 20,000 among them, every 11th group's key NULL), `t` the order
     /// (rising by 0 to 2, so ties come), `id` unique, and the values `i` (Int32), `f` (Float64: NaNs, both zeros, infinities),
-    /// `s5` and `s40` (texts), `dec` (DECIMAL(12,2)) and `l` (a list), each a tenth NULL. Cut into batches of `batch` rows,
+    /// `s5` and `s40` (texts), `dec` (DECIMAL(12,2)), `wide` (DECIMAL(30,2), most past 64 bits) and `l` (a list), each a tenth NULL. Cut into batches of `batch` rows,
     /// dealt over `partitions`.
     fn table(rows: usize, batch: usize, partitions: usize) -> MemTable {
         let mut s: u64 = 0x2545_f491_4f6c_dd1d;
@@ -583,6 +583,9 @@ mod tests {
         let dec = Decimal128Array::from_iter((0..rows).map(|_| (!null(&mut s)).then(|| (xorshift(&mut s) % 2_000_000) as i128 - 1_000_000)))
             .with_precision_and_scale(12, 2)
             .unwrap();
+        let wide = Decimal128Array::from_iter((0..rows).map(|_| (!null(&mut s)).then(|| (xorshift(&mut s) % 200) as i128 * 7_000_000_000_000_000_000_000_000_000 - 700_000_000_000_000_000_000_000_000_000)))
+            .with_precision_and_scale(30, 2)
+            .unwrap();
         let l = ListArray::from_iter_primitive::<Int32Type, _, _>((0..rows).map(|_| {
             (!null(&mut s)).then(|| (0..xorshift(&mut s) % 4).map(|_| Some((xorshift(&mut s) % 9) as i32)).collect::<Vec<_>>())
         }));
@@ -596,6 +599,7 @@ mod tests {
             ("s5", DataType::Utf8View, Arc::new(s5) as ArrayRef),
             ("s40", DataType::Utf8View, Arc::new(s40) as ArrayRef),
             ("dec", dec.data_type().clone(), Arc::new(dec) as ArrayRef),
+            ("wide", wide.data_type().clone(), Arc::new(wide) as ArrayRef),
             ("l", l.data_type().clone(), Arc::new(l) as ArrayRef),
         ];
         let schema = Arc::new(Schema::new(columns.iter().map(|(n, t, _)| Field::new(*n, t.clone(), true)).collect::<Vec<_>>()));
@@ -648,7 +652,7 @@ mod tests {
     #[tokio::test]
     async fn every_function_over_every_type() {
         for (batch, rows) in [(8192, 30_000), (7, 3000)] {
-            for x in ["i", "f", "s5", "s40", "dec", "l"] {
+            for x in ["i", "f", "s5", "s40", "dec", "wide", "l"] {
                 for order in ["t", "t DESC"] {
                     let sql = format!("SELECT g, t, {x}, row_number() OVER w, rank() OVER w, dense_rank() OVER w, lag({x}) OVER w, lead({x}) OVER w, first_value({x}) OVER w FROM t WINDOW w AS (PARTITION BY g ORDER BY {order})");
                     let (_, by_batch) = same(&sql, rows, batch, 1, None).await;
@@ -702,13 +706,14 @@ mod tests {
     async fn aggregates_over_frames() {
         let aggregates = [
             "sum(i)", "sum(f)", "sum(dec)", "avg(i)", "avg(f)", "avg(dec)", "count(*)", "count(s5)", "min(f)", "max(f)", "max(CAST(-f AS REAL))", "max(s40)", "max(i)", "min(i)",
-            "min(dec)", "max(t)", "sum(i * 1000000000000)", "stddev(i)", "count(DISTINCT i)",
+            "min(dec)", "min(wide)", "max(wide)", "max(t)", "sum(i * 1000000000000)", "stddev(i)", "count(DISTINCT i)",
         ];
         let frames = [
             "ORDER BY t", "ORDER BY t ROWS UNBOUNDED PRECEDING", "ORDER BY t, id ROWS 6 PRECEDING", "ORDER BY t, id ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING",
             "ORDER BY t, id ROWS BETWEEN 5 PRECEDING AND 3 PRECEDING", "ORDER BY t, id ROWS BETWEEN 2 FOLLOWING AND 4 FOLLOWING", "ORDER BY t RANGE 3 PRECEDING",
             "ORDER BY t DESC RANGE BETWEEN 2 PRECEDING AND 1 FOLLOWING", "ORDER BY t RANGE BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING", "ORDER BY t RANGE BETWEEN 1 FOLLOWING AND 2 FOLLOWING",
             "ORDER BY f RANGE BETWEEN 1.0 PRECEDING AND CURRENT ROW", "ORDER BY i NULLS FIRST RANGE BETWEEN 7 PRECEDING AND 7 FOLLOWING", "ORDER BY dec DESC RANGE BETWEEN 1.5 PRECEDING AND 2 FOLLOWING",
+            "ORDER BY wide RANGE BETWEEN 80000000000000000000000000.5 PRECEDING AND 1 FOLLOWING",
             "ORDER BY t RANGE BETWEEN CURRENT ROW AND 9223372036854775807 FOLLOWING", "ORDER BY t RANGE BETWEEN CURRENT ROW AND 1 FOLLOWING",
         ];
         for (batch, rows) in [(8192, 12_000), (7, 700)] {
@@ -726,6 +731,24 @@ mod tests {
             ] {
                 let (_, by_batch) = same(sql, rows, batch, 1, None).await;
                 assert!(by_batch, "{sql}");
+            }
+        }
+    }
+
+    /// A frame that ends as far as 128 bits go, past every DECIMAL's 38 digits, still leaves out the NULLs beside them.
+    #[tokio::test]
+    async fn a_frame_past_38_digits_has_no_nulls() {
+        let (nines, room) = ("9".repeat(38), i128::MAX - (10i128.pow(38) - 1)); // (so far may a key of 38 nines go)
+        for far in [room - 2, room - 1, room, room + 1, 0] {
+            for order in ["", " DESC"] {
+                for nulls in ["FIRST", "LAST"] {
+                    let rows = format!("(VALUES (CAST('{nines}' AS DECIMAL(38, 0))), (CAST('-{nines}' AS DECIMAL(38, 0))), (NULL), (0)) v(d)");
+                    let over = |frame: &str| format!("OVER (ORDER BY d{order} NULLS {nulls} RANGE BETWEEN {frame})");
+                    let (after, before) = (over(&format!("CURRENT ROW AND {far} FOLLOWING")), over(&format!("{far} PRECEDING AND CURRENT ROW")));
+                    let sql = format!("SELECT d, count(*) {after}, max(d) {after}, count(*) {before}, min(d) {before} FROM {rows}");
+                    let (_, by_batch) = same(&sql, 1, 8192, 1, None).await;
+                    assert!(by_batch, "{sql}");
+                }
             }
         }
     }
