@@ -2191,7 +2191,7 @@ mod tests {
             }
         }
         assert_eq!(said("age(d)").unwrap(), "age(CAST(current_date AS TIMESTAMP(6)), d)");
-        assert_eq!(said("age(d, '2024-01-01')").unwrap(), "age(d, CAST('2024-01-01' AS TIMESTAMP(6)))");
+        assert_eq!(said("age(d, '2024-01-01')").unwrap(), "age(d, CAST('2024-01-01' AS TIMESTAMPTZ))");
         assert_eq!(said("make_timestamptz(n)").unwrap(), "CAST(to_timestamp_micros(n) AS TIMESTAMP(6) WITH TIME ZONE)");
         assert_eq!(said("aggregate(l, 0, (acc, x) -> acc + x)"), None); // (Spark's: left as written)
         assert_eq!(said("aggregate(l, 'max')").unwrap(), "array_max(l)");
