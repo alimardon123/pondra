@@ -1,0 +1,738 @@
+---
+title: CREATE INDEX, SEQUENCE and TYPE
+sidebar:
+  label: CREATE INDEX and TYPE
+description: Make an index, a sequence or an enum type with every option, then rename, change or drop it.
+setup: |
+  CREATE OR REPLACE TABLE tickets (id BIGINT, title VARCHAR, status VARCHAR, opened DATE);
+  INSERT INTO tickets VALUES (1, 'printer jam', 'open', DATE '2026-09-28'), (2, 'no coffee', 'closed', DATE '2026-09-29'), (3, 'door sticks', NULL, DATE '2026-09-29'), (4, 'lamp out', 'open', DATE '2026-09-30');
+  DROP INDEX IF EXISTS tickets_title_idx;
+  DROP INDEX IF EXISTS by_status;
+  DROP INDEX IF EXISTS by_title;
+  DROP INDEX IF EXISTS title_words;
+  DROP INDEX IF EXISTS by_newest;
+  DROP TABLE IF EXISTS shirts;
+  DROP INDEX IF EXISTS lower_title;
+  DROP INDEX IF EXISTS by_status_day;
+  DROP INDEX IF EXISTS open_status;
+  DROP INDEX IF EXISTS tickets_id_uq;
+  DROP SEQUENCE IF EXISTS invoice_no;
+  DROP SEQUENCE IF EXISTS ticket_no;
+  DROP TYPE IF EXISTS mood
+after: SELECT name, definition FROM pondra.objects WHERE kind = 'index' ORDER BY name
+---
+
+import Connect from '../../../components/Connect.astro';
+import Ways from '../../../components/Ways.astro';
+
+An **index** names columns of a table. Each file written while it exists carries a Bloom filter for those columns, so
+`title = 'lamp out'` skips the parts of a file that can't hold it. One made for text keeps the column's words, for
+`title LIKE '%lamp%'`. A **sequence** hands out numbers, one each, across the whole cluster. A **type** of kind `ENUM` is a
+column's text that may only take the labels you name.
+
+An index on the title of each ticket:
+
+<Ways
+  sql={`-- An index on the title, named by Pondra
+    CREATE INDEX ON tickets (title);`}
+  after={`-- The indexes the lake has, with their definitions
+    SELECT name, definition
+    FROM pondra.objects
+    WHERE kind = 'index'
+    ORDER BY name`}
+/>
+
+```text
++-------------------+---------------------------------------------------+
+| name              | definition                                        |
++-------------------+---------------------------------------------------+
+| tickets_title_idx | CREATE INDEX tickets_title_idx ON tickets (title) |
++-------------------+---------------------------------------------------+
+```
+
+The examples start from these tickets:
+
+```sql
+-- The tickets, one row per ticket
+SELECT * FROM tickets ORDER BY id;
+```
+
+```text
++----+-------------+--------+------------+
+| id | title       | status | opened     |
++----+-------------+--------+------------+
+| 1  | printer jam | open   | 2026-09-28 |
+| 2  | no coffee   | closed | 2026-09-29 |
+| 3  | door sticks |        | 2026-09-29 |
+| 4  | lamp out    | open   | 2026-09-30 |
++----+-------------+--------+------------+
+```
+
+<Connect />
+
+## Syntax
+
+```sql norun
+-- An index: each file written from then on carries a Bloom filter for its columns
+CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON table [USING method]
+  (column | (expression) [ASC | DESC] [NULLS FIRST | LAST], …)
+  [INCLUDE (column, …)] [WHERE condition];
+
+-- Rename an index
+ALTER INDEX [IF EXISTS] name RENAME TO new_name;
+
+-- Drop one or more indexes
+DROP INDEX [IF EXISTS] name [, …];
+
+-- A sequence: numbers handed out once each
+CREATE [OR REPLACE] SEQUENCE [IF NOT EXISTS] name [AS smallint | integer | bigint]
+  [INCREMENT [BY] n] [MINVALUE n | NO MINVALUE] [MAXVALUE n | NO MAXVALUE]
+  [START [WITH] n] [CACHE n] [CYCLE | NO CYCLE];
+
+-- Change a sequence: restart it, step it, limit it or name it
+ALTER SEQUENCE [IF EXISTS] name RESTART [WITH n];
+ALTER SEQUENCE name INCREMENT [BY] n;
+ALTER SEQUENCE name RENAME TO new_name;
+
+-- Remove one or more sequences
+DROP SEQUENCE [IF EXISTS] name [, …];
+
+-- An enum type: a name for a list of labels, in order
+CREATE TYPE [IF NOT EXISTS] name AS ENUM ('label', …);
+
+-- Add a label, before or after one there
+ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'label' [BEFORE | AFTER 'label'];
+
+-- Rename the type
+ALTER TYPE name RENAME TO new_name;
+
+-- Drop one or more types
+DROP TYPE [IF EXISTS] name [, …] [CASCADE | RESTRICT];
+```
+
+## Indexes
+
+| Option | What it does |
+|---|---|
+| [A name](#name-an-index) | Names the index. Left out, it is `table_columns_idx`. |
+| [IF NOT EXISTS](#name-an-index) | Does nothing when an index of that name is there. |
+| [A unique index](#a-unique-index) | `UNIQUE` makes the index a constraint on the columns. |
+| [A method](#a-method) | `USING` names the method: `btree` or `hash`. |
+| [Words, for LIKE](#words-for-like) | `USING gin (column gin_trgm_ops)` keeps a text column's words. |
+| [Order and nulls](#order-and-nulls) | `ASC`, `DESC`, `NULLS FIRST` and `NULLS LAST` for each column. |
+| [An expression](#an-expression) | A column is replaced by an expression in brackets. |
+| [INCLUDE](#include-columns) | Columns the index carries along, without keying on them. |
+| [WHERE](#a-partial-index) | Indexes only the rows the condition holds for. |
+| [Rename an index](#rename-an-index) | `ALTER INDEX … RENAME TO` gives it a new name. |
+| [Drop indexes](#drop-indexes) | `DROP INDEX` removes one or more, `IF EXISTS` takes none. |
+
+### Name an index
+
+Give the index a name, so you can rename or drop it later. `IF NOT EXISTS` keeps an index of that name
+that is already there. Left without a name, the index is called `{table}_{columns}_idx`, as `tickets_title_idx` is above.
+
+**When to use it:** a later migration has to find the index by its name.
+
+<Ways
+  sql={`-- An index on the status, with a name of its own
+    CREATE INDEX IF NOT EXISTS by_status ON tickets (status);`}
+  after={`-- The index, by its name
+    SELECT name, definition
+    FROM pondra.objects
+    WHERE name = 'by_status'`}
+/>
+
+```text
++-----------+--------------------------------------------+
+| name      | definition                                 |
++-----------+--------------------------------------------+
+| by_status | CREATE INDEX by_status ON tickets (status) |
++-----------+--------------------------------------------+
+```
+
+### A unique index
+
+`CREATE UNIQUE INDEX` makes the index the table's `UNIQUE` constraint, under its name. The columns must
+hold no value twice. A unique index on an expression, with `WHERE` or `INCLUDE`, is refused. `DROP INDEX` of a unique index drops its constraint too.
+
+**When to use it:** a column must be unique, such as a ticket's number, and an ORM asks for an index.
+
+<Ways
+  sql={`-- Each ticket number is unique
+    CREATE UNIQUE INDEX tickets_id_uq ON tickets (id);`}
+  after={`-- The table now has the constraint, under its name
+    SELECT count(*) AS constraints
+    FROM pondra.objects
+    WHERE kind = 'table'
+      AND name = 'tickets'
+      AND definition LIKE '%CONSTRAINT tickets_id_uq UNIQUE%'`}
+/>
+
+```text
++-------------+
+| constraints |
++-------------+
+| 1           |
++-------------+
+```
+
+### A method
+
+`USING method` names the kind of index. `btree` and `hash` build the same Bloom filter an index with no method does.
+`gin` and `gist` over a text column keep its [words](#words-for-like). Another method is kept and builds nothing yet.
+The vector and ranked text methods are refused by name.
+
+**When to use it:** an ORM or a migration writes `USING btree`, and it must run as it is.
+
+<Ways
+  sql={`-- An index on the title, kept as a btree
+    CREATE INDEX by_title ON tickets USING btree (title);`}
+  after={`-- The index, with its method
+    SELECT name, definition
+    FROM pondra.objects
+    WHERE name = 'by_title'`}
+/>
+
+```text
++----------+------------------------------------------------------+
+| name     | definition                                           |
++----------+------------------------------------------------------+
+| by_title | CREATE INDEX by_title ON tickets USING btree (title) |
++----------+------------------------------------------------------+
+```
+
+### Words, for LIKE
+
+`USING gin (column gin_trgm_ops)`, as Postgres's `pg_trgm` writes it, keeps the words of each stretch of rows. Then
+`LIKE '%word%'`, `ILIKE`, `contains`, `starts_with`, `ends_with` and a regular expression that is plain text read only
+the stretches that may match.
+
+**When to use it:** you search a big log or a list of messages for a word few rows have, such as an id, an address or an
+error's name.
+
+<Ways
+  sql={`-- The words of each title, for LIKE
+    CREATE INDEX title_words ON tickets USING gin (title gin_trgm_ops);`}
+  after={`-- The tickets with a lamp in the title
+    SELECT id, title
+    FROM tickets
+    WHERE title LIKE '%lamp%'`}
+/>
+
+```text
++----+----------+
+| id | title    |
++----+----------+
+| 4  | lamp out |
++----+----------+
+```
+
+### Order and nulls
+
+`ASC` or `DESC` says the order of each column, and `NULLS FIRST` or `NULLS LAST` says where NULLs go in it.
+
+**When to use it:** an ORM writes the order its lists are read in, newest first.
+
+<Ways
+  sql={`-- Newest first, with the rows that have no status last
+    CREATE INDEX by_newest ON tickets (opened DESC NULLS LAST, id);`}
+  after={`-- The index, with its order
+    SELECT name, definition
+    FROM pondra.objects
+    WHERE name = 'by_newest'`}
+/>
+
+```text
++-----------+----------------------------------------------------------------+
+| name      | definition                                                     |
++-----------+----------------------------------------------------------------+
+| by_newest | CREATE INDEX by_newest ON tickets (opened DESC NULLS LAST, id) |
++-----------+----------------------------------------------------------------+
+```
+
+### An expression
+
+A key may be an expression, written in brackets, instead of a column.
+
+**When to use it:** a migration makes an index for a search that ignores case.
+
+<Ways
+  sql={`-- An index on the title in lower case
+    CREATE INDEX lower_title ON tickets ((lower(title)));`}
+  after={`-- The index, with its expression
+    SELECT name, definition
+    FROM pondra.objects
+    WHERE name = 'lower_title'`}
+/>
+
+```text
++-------------+--------------------------------------------------------+
+| name        | definition                                             |
++-------------+--------------------------------------------------------+
+| lower_title | CREATE INDEX lower_title ON tickets (((lower(title)))) |
++-------------+--------------------------------------------------------+
+```
+
+### Include columns
+
+`INCLUDE (column, …)` names columns the index carries along. They are not part of its key.
+
+**When to use it:** a migration from Postgres has a covering index, and it must run as it is.
+
+<Ways
+  sql={`-- An index on the status, carrying the date of each ticket
+    CREATE INDEX by_status_day ON tickets (status) INCLUDE (opened);`}
+  after={`-- The index, with the column it carries
+    SELECT name, definition
+    FROM pondra.objects
+    WHERE name = 'by_status_day'`}
+/>
+
+```text
++---------------+-----------------------------------------------------------------+
+| name          | definition                                                      |
++---------------+-----------------------------------------------------------------+
+| by_status_day | CREATE INDEX by_status_day ON tickets (status) INCLUDE (opened) |
++---------------+-----------------------------------------------------------------+
+```
+
+### A partial index
+
+`WHERE condition` limits the index to the rows the condition holds for.
+
+**When to use it:** a schema tool writes an index over the open tickets only.
+
+<Ways
+  sql={`-- An index on the open tickets only
+    CREATE INDEX open_status ON tickets (status) WHERE status = 'open';`}
+  after={`-- The index, with its condition
+    SELECT name, definition
+    FROM pondra.objects
+    WHERE name = 'open_status'`}
+/>
+
+```text
++-------------+----------------------------------------------------------------------+
+| name        | definition                                                           |
++-------------+----------------------------------------------------------------------+
+| open_status | CREATE INDEX open_status ON tickets (status) WHERE (status = 'open') |
++-------------+----------------------------------------------------------------------+
+```
+
+### Rename an index
+
+`ALTER INDEX … RENAME TO` gives an index a new name. A unique index's constraint is renamed with it.
+
+**When to use it:** an index was named badly, and a later migration must find it by its new name.
+
+```sql
+-- An index with a name that is too long
+CREATE INDEX tickets_status_opened_day_idx ON tickets (status, opened);
+
+-- A shorter name for it
+ALTER INDEX tickets_status_opened_day_idx RENAME TO by_status_opened;
+
+-- The index, under its new name
+SELECT name, definition
+FROM pondra.objects
+WHERE name = 'by_status_opened';
+```
+
+```text
++------------------+-----------------------------------------------------------+
+| name             | definition                                                |
++------------------+-----------------------------------------------------------+
+| by_status_opened | CREATE INDEX by_status_opened ON tickets (status, opened) |
++------------------+-----------------------------------------------------------+
+```
+
+### Drop indexes
+
+`DROP INDEX name, …` removes each index named. `IF EXISTS` does not fail when a name is not there.
+
+**When to use it:** an index is no longer needed, and a migration removes it.
+
+```sql
+-- Remove two indexes, and one that is not there
+DROP INDEX IF EXISTS by_status, by_newest, no_such_index;
+
+-- The indexes of those names left in the lake
+SELECT count(*) AS left
+FROM pondra.objects
+WHERE kind = 'index' AND name IN ('by_status', 'by_newest');
+```
+
+```text
++------+
+| left |
++------+
+| 0    |
++------+
+```
+
+## Sequences
+
+| Option | What it does |
+|---|---|
+| [A start](#start-step-and-limits) | `START WITH n` is the first value. |
+| [A step](#start-step-and-limits) | `INCREMENT BY n` is the gap between values. |
+| [Limits](#limits-and-cycling) | `MINVALUE` and `MAXVALUE`, or `NO MINVALUE` and `NO MAXVALUE`. |
+| [A type](#start-step-and-limits) | `AS smallint`, `integer` or `bigint`, for the largest value. |
+| [CACHE](#cache-and-cycle) | How many values a node takes at once. |
+| [CYCLE](#limits-and-cycling) | Starts again from the minimum, instead of stopping at the maximum. |
+| [Restart and change](#restart-and-change) | `ALTER SEQUENCE` restarts it, or changes any option above. |
+| [Rename a sequence](#rename-a-sequence) | `ALTER SEQUENCE … RENAME TO` gives it a new name. |
+| [Drop sequences](#drop-sequences) | `DROP SEQUENCE` removes one or more. |
+
+### Start, step and limits
+
+`START WITH` is the first value, and `INCREMENT BY` the gap between values. `AS` gives the number type.
+
+**When to use it:** invoice numbers start at a thousand and go up by ten.
+
+<Ways
+  sql={`-- Invoice numbers: from 1000, up by 10, as big numbers
+    CREATE SEQUENCE invoice_no AS bigint START WITH 1000 INCREMENT BY 10;`}
+  then={`-- The first invoice number
+    SELECT nextval('invoice_no') AS no`}
+/>
+
+```text
++------+
+| no   |
++------+
+| 1000 |
++------+
+```
+
+### Limits and cycling
+
+`MINVALUE` and `MAXVALUE` set the least and the most a sequence gives. Past its maximum, a sequence stops
+with `2200H`. `CYCLE` starts it again from its minimum instead.
+
+**When to use it:** a ticket number must stay in a range of three, and wrap round.
+
+```sql
+-- Ticket numbers from one to three, that wrap round
+CREATE OR REPLACE SEQUENCE ticket_no MINVALUE 1 MAXVALUE 3 CYCLE;
+
+-- Four numbers from one query: the fourth wraps back to one
+SELECT nextval('ticket_no') AS no
+FROM generate_series(1, 4)
+ORDER BY no;
+```
+
+```text
++----+
+| no |
++----+
+| 1  |
+| 2  |
+| 3  |
+| 1  |
++----+
+```
+
+### Cache and cycle
+
+`CACHE n` is how many values a node takes at once, and hands out in order. A node that stops, and any
+change to the sequence, leave a gap, as Postgres's `CACHE` does. `NO CYCLE` is the default.
+
+**When to use it:** many nodes take numbers for the same table, and each may take a block of ten.
+
+<Ways
+  sql={`-- Each node takes ten numbers at a time
+    CREATE SEQUENCE ticket_no CACHE 10 NO CYCLE;`}
+  then={`-- The first number of the sequence
+    SELECT nextval('ticket_no') AS no`}
+/>
+
+```text
++----+
+| no |
++----+
+| 1  |
++----+
+```
+
+### Restart and change
+
+`ALTER SEQUENCE … RESTART WITH n` moves the next value to `n`. `INCREMENT BY`, the limits and `CYCLE`
+change in the same way, with `ALTER SEQUENCE name` and the option.
+
+**When to use it:** a migration loads old numbers, and the next new one must come after them.
+
+```sql
+-- A sequence, then a restart after the numbers already used
+CREATE OR REPLACE SEQUENCE invoice_no START WITH 1;
+
+-- Start again at 500, past the numbers already used
+ALTER SEQUENCE invoice_no RESTART WITH 500;
+
+-- The next two numbers
+SELECT nextval('invoice_no') AS first, nextval('invoice_no') AS second;
+```
+
+```text
++-------+--------+
+| first | second |
++-------+--------+
+| 500   | 501    |
++-------+--------+
+```
+
+### Rename a sequence
+
+`ALTER SEQUENCE … RENAME TO` gives a sequence a new name. A default that names the sequence blocks the
+rename, so change that default first.
+
+**When to use it:** a sequence was named for a table that has since been renamed.
+
+```sql
+-- A sequence for invoices, under a name that is too general
+CREATE OR REPLACE SEQUENCE no_1 START WITH 7;
+
+-- Give it the name of what it counts
+ALTER SEQUENCE no_1 RENAME TO invoice_numbers;
+
+-- The next number, from the new name
+SELECT nextval('invoice_numbers') AS no;
+```
+
+```text
++----+
+| no |
++----+
+| 7  |
++----+
+```
+
+### Drop sequences
+
+`DROP SEQUENCE name, …` removes each sequence named. `IF EXISTS` does not fail when a name is not there.
+
+**When to use it:** a sequence is no longer used by any column or default.
+
+```sql
+-- Remove two sequences, and one that is not there
+DROP SEQUENCE IF EXISTS invoice_numbers, ticket_no, no_such_sequence;
+
+-- The sequences left: none of these names
+SELECT count(*) AS left
+FROM pondra.objects
+WHERE kind = 'sequence' AND name IN ('invoice_numbers', 'ticket_no');
+```
+
+```text
++------+
+| left |
++------+
+| 0    |
++------+
+```
+
+## Enum types
+
+| Option | What it does |
+|---|---|
+| [The labels](#make-an-enum-type) | The labels, in order, between brackets. |
+| [ADD VALUE](#add-a-label) | Adds a label, `BEFORE` or `AFTER` another one. |
+| [RENAME TO](#rename-a-type) | Gives the type a new name. |
+| [DROP TYPE](#drop-a-type) | Removes one or more types, `IF EXISTS` takes none. |
+
+### Make an enum type
+
+`CREATE TYPE … AS ENUM` names a list of labels. A column of the type holds one of them as text. The order
+of the labels is the order of the list.
+
+**When to use it:** a status has a fixed set of values, from low to high.
+
+<Ways
+  sql={`-- Three moods, from low to high
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');`}
+  after={`-- The type, with its labels
+    SELECT name, definition
+    FROM pondra.objects
+    WHERE kind = 'type' AND name = 'mood'`}
+/>
+
+```text
++------+-------------------------------------------------+
+| name | definition                                      |
++------+-------------------------------------------------+
+| mood | CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy') |
++------+-------------------------------------------------+
+```
+
+### Labels in the column
+
+A column can list its own labels, as MySQL and DuckDB write it. It takes only those labels, and holds them as text.
+
+**When to use it:** a column with a few fixed values, in a table that needs no type of its own.
+
+<Ways
+  sql={`-- Shirts, with a size that is one of three labels
+    CREATE TABLE shirts (
+      item VARCHAR,
+      size ENUM('s', 'm', 'l')
+    );`}
+  after={`SELECT column_name, data_type
+    FROM information_schema.columns
+    WHERE table_name = 'shirts'
+    ORDER BY ordinal_position`}
+/>
+
+```text
++-------------+-----------+
+| column_name | data_type |
++-------------+-----------+
+| item        | text      |
+| size        | text      |
++-------------+-----------+
+```
+
+### Add a label
+
+`ALTER TYPE … ADD VALUE 'label'` adds a label at the end, or `BEFORE` or `AFTER` one already there.
+`IF NOT EXISTS` keeps a label that is already in the list.
+
+**When to use it:** a new mood is needed between two that exist.
+
+```sql
+-- A type with three labels
+DROP TYPE IF EXISTS feeling;
+
+-- Three feelings, from low to high
+CREATE TYPE feeling AS ENUM ('sad', 'ok', 'happy');
+
+-- A label between two of them
+ALTER TYPE feeling ADD VALUE 'fine' AFTER 'ok';
+
+-- The labels, in their order
+SELECT enum_range(NULL::feeling) AS labels;
+```
+
+```text
++------------------------+
+| labels                 |
++------------------------+
+| [sad, ok, fine, happy] |
++------------------------+
+```
+
+### Rename a type
+
+`ALTER TYPE … RENAME TO` gives the type a new name. Its labels stay as they are.
+
+**When to use it:** a type was named in a different language, and a team wants one name.
+
+```sql
+-- A type under a name that is too general
+DROP TYPE IF EXISTS state;
+
+-- The two states a ticket can be in
+CREATE TYPE state AS ENUM ('open', 'closed');
+
+-- Give the type the name of what it holds
+ALTER TYPE state RENAME TO ticket_state;
+
+-- The type, under its new name
+SELECT name, definition
+FROM pondra.objects
+WHERE kind = 'type' AND name = 'ticket_state';
+```
+
+```text
++--------------+-----------------------------------------------------+
+| name         | definition                                          |
++--------------+-----------------------------------------------------+
+| ticket_state | CREATE TYPE ticket_state AS ENUM ('open', 'closed') |
++--------------+-----------------------------------------------------+
+```
+
+### Drop a type
+
+`DROP TYPE name, …` removes each type named. `IF EXISTS` does not fail when a name is not there.
+`CASCADE` and `RESTRICT` are both accepted: a type that a column uses is refused by either.
+
+**When to use it:** a type is no longer used by any column.
+
+```sql
+-- Remove the two types, and one that is not there
+DROP TYPE IF EXISTS feeling, ticket_state, no_such_type;
+
+-- The types left with these names
+SELECT count(*) AS left
+FROM pondra.objects
+WHERE kind = 'type' AND name IN ('feeling', 'ticket_state');
+```
+
+```text
++------+
+| left |
++------+
+| 0    |
++------+
+```
+
+## What it answers
+
+Over HTTP, each statement answers with the name it changed, and what it did. A `CREATE INDEX` also says
+what is built for each column, or why nothing is.
+
+```text
+{"index":"tickets_title_idx","on":"tickets","notice":"…"}
+{"sequence":"invoice_no"}
+{"sequence":"invoice_no","altered":true}
+{"type":"mood","added":"fine"}
+{"type":"mood","dropped":["mood"]}
+```
+
+## Good to know
+
+### Indexes
+
+- An index builds a Bloom filter for a plain column of text, whole numbers, decimals or bytes. It helps `c = …` on a value
+  that may lie anywhere in the table, such as an order's id or a customer's name.
+- Dates, times, floats and booleans get no filter, because every file already keeps each column's range and skips by it.
+  An expression and a JSON column build nothing either. The statement's notice names the reason.
+- Files written before the index are read as they were. They get their filter when a merge writes them again.
+- A filter takes about two bytes for each distinct value. Leave it out for a column the rows are already ordered by, such as
+  one in `CLUSTER BY`, where the ranges do the same work.
+- A list of words serves words that few rows have. A word most rows have is searched as before, and a column of ids or hashes
+  gets no list, because it would be as big as the text. A load into a table with one takes about twice as long.
+- An index is listed in `pondra.objects` and `pg_indexes`, and `SHOW CREATE INDEX` writes it back. It follows a renamed
+  table or column, and it goes when its table, or a column it names, is dropped.
+- A unique index is a `UNIQUE` constraint on columns. On an expression, with `WHERE` or `INCLUDE`, or with a method other
+  than `btree`, it is refused.
+- `USING hnsw`, `ivfflat` and `bm25` are refused by name, since vector and ranked text indexes come later. `CLUSTERED` and
+  `NONCLUSTERED` indexes are refused as SQL Server's.
+
+### Sequences and identity
+
+- A sequence hands out each value once across the cluster. Past its maximum it stops with `2200H`, unless it cycles.
+- `SELECT last_value, is_called FROM s` reads where the sequence stands and moves nothing. `last_value` is the end of the
+  last block a node took, so no value given is past it.
+- A materialized view can't call `nextval` or `setval`: its rows are worked out again as its tables change, and would be
+  numbered again. Number the rows where they are written instead.
+- `currval` and `lastval` belong to a session, so a plain request without one is refused. Read a sequence's value with
+  `nextval` instead.
+- An identity column's sequence is named `{table}_{column}_seq`. `DROP TABLE` keeps it with the table, and `UNDROP TABLE`
+  brings it back so the numbers go on from where they were. `DROP TABLE … PURGE` drops it for good.
+
+### Enum types
+
+- A column of an enum type holds text, which every client reads as a string. A write with a label the type doesn't list is
+  refused (`22P02`). `NULL` is allowed.
+- `'happy'::mood` is checked as it is read. Values compare and sort as text, and `array_position(enum_range(NULL::mood),
+  feeling)` gives a value's place.
+- A label is never renamed or taken away, so the rows keep the text they were written with. A type that a column uses
+  can't be dropped (`2BP01`).
+- `SHOW CREATE TYPE` writes a type back, and `COMMENT ON TYPE` describes it.
+
+## Related
+
+- [CREATE TABLE](/pondra/sql/create-table/): identity columns, which number their rows with a sequence,
+  and `UNIQUE` and `PRIMARY KEY` constraints.
+- [DROP and UNDROP](/pondra/sql/drop/): dropping an index, sequence or type, and what a drop keeps.
+- [Functions](/pondra/sql/functions/#sequences): `nextval`, `setval` and the other sequence functions.
