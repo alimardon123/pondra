@@ -235,6 +235,7 @@ A value in the statement, a file or a row can't be read or doesn't fit.
 | `22015` | 400 | An interval that is too long. | Use a shorter one. |
 | `22011` | 400 | A piece of text with a length below zero. | Check the length you worked out. |
 | `22019`, `22025` | 400 | The `ESCAPE` of a `LIKE` isn't one character, or the pattern ends with it. | Give one character, and one after it. |
+| `2201W`, `2201X` | 400 | A `LIMIT` (`2201W`) or an `OFFSET` (`2201X`) below zero. | Give zero or more. |
 | `2201B` | 400 | A regular expression that can't be read. | The message says where. |
 | `2201G` | 400 | `width_bucket` with bounds that are equal, or no buckets. | Give two bounds and a count above zero. |
 | `2200H` | 400 | A sequence has reached its end. | Raise its `MAXVALUE`, or let it `CYCLE`. |

@@ -166,6 +166,7 @@ fn some(plan: &LogicalPlan) -> bool {
         LogicalPlan::EmptyRelation(r) => r.produce_one_row,
         LogicalPlan::Values(v) => !v.values.is_empty(),
         LogicalPlan::Limit(l) => matches!(l.get_skip_type(), Ok(SkipType::Literal(0))) && matches!(l.get_fetch_type(), Ok(FetchType::Literal(None | Some(1..)))) && some(&l.input),
+        LogicalPlan::Sort(s) if s.fetch == Some(0) => false,
         LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::Sort(_) | LogicalPlan::Window(_) | LogicalPlan::Distinct(_) => plan.inputs().into_iter().all(some),
         _ => false,
     }
@@ -176,6 +177,7 @@ pub(crate) fn single(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Aggregate(a) => one_group(a, false),
         LogicalPlan::Limit(l) => matches!(l.get_fetch_type(), Ok(FetchType::Literal(Some(0 | 1)))) || single(&l.input),
+        LogicalPlan::Sort(s) if matches!(s.fetch, Some(0 | 1)) => true, // (a LIMIT over a sort is the sort's own)
         LogicalPlan::EmptyRelation(_) => true,
         LogicalPlan::Values(v) => v.values.len() <= 1,
         LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) | LogicalPlan::Sort(_) | LogicalPlan::Window(_) | LogicalPlan::Distinct(_) => plan.inputs().into_iter().all(single),
@@ -402,25 +404,28 @@ const ONE: &str = "__pondra_one_row";
 fn counted(s: Subquery) -> Result<Expr> {
     let inner = Arc::unwrap_or_clone(s.subquery);
     let (qualifier, field) = inner.schema().qualified_field(0);
-    let value = Expr::Column(Column::from((qualifier, field)));
+    let (value, of) = (Expr::Column(Column::from((qualifier, field))), Arc::clone(field));
     let plan = LogicalPlanBuilder::from(inner)
         .aggregate(Vec::<Expr>::new(), vec![sum(lit(1i64)).alias(COUNT), first_value(value, vec![]).alias(VALUE)])?
         .project(vec![datafusion::functions::core::expr_fn::named_struct(vec![lit("n"), Expr::Column(Column::from_name(COUNT)), lit("v"), Expr::Column(Column::from_name(VALUE))]).alias(ONE)])? // (a name of its own: the join DataFusion makes groups it by the columns it reads from the outer row, and one of the same name beside them would be one twice)
         .build()?;
     let counted = Expr::ScalarSubquery(Subquery { subquery: Arc::new(plan), outer_ref_columns: s.outer_ref_columns, spans: s.spans });
-    Ok(Expr::ScalarFunction(ScalarFunction::new_udf(udf(), vec![counted])))
+    Ok(Expr::ScalarFunction(ScalarFunction::new_udf(udf(of), vec![counted])))
 }
 
 /// `pondra_one_row`, built for each plan that needs it. Not registered in any session, as `pondra_divide` isn't: no SQL
 /// names it (a plan goes to another node as its text, planned there again), and a name would be a function users could
 /// call.
-fn udf() -> Arc<ScalarUDF> { Arc::new(ScalarUDF::new_from_impl(Pick { signature: Signature::any(1, Volatility::Immutable) })) }
+fn udf(of: FieldRef) -> Arc<ScalarUDF> { Arc::new(ScalarUDF::new_from_impl(Pick { signature: Signature::any(1, Volatility::Immutable), of })) }
 
 /// `pondra_one_row(s)`: `s`'s value, a struct of a subquery's count and first value (`counted`); NULL when it is NULL (no
 /// row matched); 21000 when its count is more than one.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct Pick {
     signature: Signature,
+    /// The subquery's column: what it says of its values beside their Arrow type, a jsonb or a uuid, is the value's too (the struct
+    /// between them says none of it, so a jsonb sorted and compared as its text).
+    of: FieldRef,
 }
 
 impl ScalarUDFImpl for Pick {
@@ -433,6 +438,11 @@ impl ScalarUDFImpl for Pick {
             DataType::Struct(fields) if fields.len() == 2 => Ok(fields[1].data_type().clone()),
             t => plan_err!("pondra_one_row takes a subquery's count and value, not {t}"),
         }
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        let held = self.return_type(&[args.arg_fields[0].data_type().clone()])?;
+        Ok(Arc::new(Field::new(self.name(), held, true).with_metadata(self.of.metadata().clone())))
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {

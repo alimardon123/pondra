@@ -27,6 +27,13 @@ use std::sync::Arc;
 
 pub fn key(name: &str) -> String { format!("ix/{name}") }
 
+/// The lake's indexes by their names, as this statement's transaction has them (`txn::indexes_in`): what a list of them reads.
+pub(crate) async fn every(lake: &Lake) -> Result<Vec<(String, Index)>> {
+    let mut all = crate::records::Of::<Index>::new("ix/").all(&lake.cat).await?;
+    crate::txn::indexes_in(lake, &mut all);
+    Ok(all)
+}
+
 /// Does the index `name` name a column of its table that `scope` may not read (`Index::names_hidden`)?
 pub(crate) async fn unread(lake: &Lake, name: &str, scope: &crate::rights::Scope) -> Result<bool> {
     let Some(i) = lake.cat.get::<Index>(&key(name)).await? else { return Ok(false) };
