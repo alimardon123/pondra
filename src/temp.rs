@@ -889,15 +889,15 @@ pub fn register(ctx: &SessionContext, named: impl Fn(&str) -> bool, sys: bool, d
     let Some(x) = all.get_mut(&n.name) else { return Ok(()) };
     x.used = Some(Instant::now());
     for (name, s) in x.sequences.iter().filter(|(n, _)| named(n)) {
-        ctx.deregister_table(name.as_str())?;
-        ctx.register_table(name.as_str(), crate::seq::told_by(s)?)?;
+        ctx.deregister_table(TableReference::bare(name.as_str()))?;
+        ctx.register_table(TableReference::bare(name.as_str()), crate::seq::told_by(s)?)?;
     }
     for (name, t) in x.tables.iter().filter(|(n, _)| named(n)) {
         let own = t.meta.columns().enumerate().filter(|(_, (c, _))| deleted || !t.meta.marker(c)).map(|(i, _)| i);
         let keep: Vec<usize> = own.chain(t.meta.columns().len()..t.meta.columns().len() + if sys { crate::text::NAMES.len() } else { 0 }).collect();
         let rows = t.rows.iter().map(|p| p.rows.project(&keep)).collect::<Result<Vec<_>, _>>()?;
-        ctx.deregister_table(name.as_str())?;
-        ctx.register_table(name.as_str(), Arc::new(MemTable::try_new(Arc::new(t.schema()?.project(&keep)?), vec![rows])?))?;
+        ctx.deregister_table(TableReference::bare(name.as_str()))?; // (as it is spelled: a text would be folded)
+        ctx.register_table(TableReference::bare(name.as_str()), Arc::new(MemTable::try_new(Arc::new(t.schema()?.project(&keep)?), vec![rows])?))?;
     }
     Ok(())
 }
@@ -915,8 +915,8 @@ pub fn register_as(ctx: &SessionContext, name: &str, as_name: &str) -> Result<()
     let Some(t) = x.tables.get(own) else { return Ok(()) };
     let keep: Vec<usize> = (0..t.meta.columns().len() + crate::text::NAMES.len()).collect();
     let rows = t.rows.iter().map(|p| p.rows.project(&keep)).collect::<Result<Vec<_>, _>>()?;
-    ctx.deregister_table(as_name)?;
-    ctx.register_table(as_name, Arc::new(MemTable::try_new(Arc::new(t.schema()?.project(&keep)?), vec![rows])?))?;
+    ctx.deregister_table(TableReference::bare(as_name))?;
+    ctx.register_table(TableReference::bare(as_name), Arc::new(MemTable::try_new(Arc::new(t.schema()?.project(&keep)?), vec![rows])?))?;
     Ok(())
 }
 
