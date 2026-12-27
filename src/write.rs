@@ -6593,7 +6593,7 @@ mod section {
             }
             Some(Stmt::AddColumn(t, c, ty, quiet, at)) => format!("add column {t} {c} {ty} {quiet} {}", serde_json::to_string(at).unwrap_or_default()),
             Some(Stmt::SetOptions(t, o, _)) => format!("set options {t} {o:?}"),
-            Some(Stmt::AddKey(t, key, named, gone)) => format!("add key {t} {key:?} {named}{}", gone.map_or(String::new(), |g| format!(" in place of {g}"))),
+            Some(Stmt::AddKey(t, key, named, gone)) => format!("add key {t} {key:?} {named}{}", gone.as_ref().map_or(String::new(), |g| format!(" in place of {g}"))),
             Some(Stmt::AddFilled(t, f, identity, quiet)) => format!("add filled {t} {} {identity:?} {quiet}", serde_json::to_string(f).unwrap_or_default()),
             Some(Stmt::Retype(t, r)) => format!("retype {t} {}", serde_json::to_string(r).unwrap_or_default()),
             Some(Stmt::Ddl(d)) => format!("ddl {}", serde_json::to_string(d).unwrap_or_default()),
