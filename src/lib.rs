@@ -207,6 +207,7 @@ mod true_keys;
 mod whole_groups; // (a GROUP BY's plain keys beside ROLLUP and its like, a set of their own before DataFusion plans it)
 mod whole_windows; // (each window call's whole window, written out before DataFusion plans it)
 mod whole_rows; // (a FROM item's name as its row, where the planner refuses it: Postgres's; `planned_in`)
+mod whole_table; // (`TABLE t`, a query of all a table's rows: `SELECT * FROM t` before a parse)
 mod unnest_rows; // (a volatile item beside an unnest drawn for each row it makes, as Postgres draws it: `optimize::analyzer_rules_with`)
 #[cfg(feature = "lake")] mod numbers_in_turn;
 #[cfg(feature = "lake")] mod numbers_in_order;
@@ -262,6 +263,8 @@ mod eager;
 mod pivoted; // (a pivot of CASEs summed once by what its conditions read, then turned)
 mod from_last; // (a top-N's first batch from its last row, where the newest came last)
 mod page_first; // (a page of a LEFT JOIN's rows, taken before the join)
+#[cfg(feature = "lake")]
+mod linked; // (a page's JOIN by an enforced FOREIGN KEY, as the LEFT JOIN it is)
 mod morsels;
 mod median;
 mod nested_rows; // (the side a nested loop join holds is read once, in memory or on disk)
@@ -339,6 +342,7 @@ use pondra_catalog::table_record;
 #[cfg(feature = "lake")] mod facts;
 #[cfg(feature = "lake")] mod feeds;
 #[cfg(feature = "lake")] mod few;
+#[cfg(feature = "lake")] mod file_parts;
 #[cfg(feature = "lake")] mod files;
 #[cfg(feature = "lake")] use pondra_catalog::format;
 #[cfg(feature = "doors")] mod flight;
