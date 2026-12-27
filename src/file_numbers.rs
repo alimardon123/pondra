@@ -34,7 +34,7 @@ use datafusion::physical_plan::{DisplayFormatType, ExecutionPlan, PhysicalExpr};
 use datafusion_datasource::boundary_stream::AlignedBoundaryStream;
 use datafusion_datasource::decoder::{deserialize_stream, DecoderDeserializer};
 use crate::codes::Coded;
-use crate::file_shape::{kept_columns, read_at, lines_of, look, syntax_of, Cut, Look, Syntax};
+use crate::file_shape::{kept_columns, lines_of, look, read_at, syntax_of, Cut, Look, Syntax};
 use crate::json_lines::lines;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
