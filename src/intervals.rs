@@ -19,6 +19,12 @@ struct Arithmetic;
 
 impl ExprPlanner for Arithmetic {
     fn plan_binary_op(&self, e: RawBinaryExpr, schema: &DFSchema) -> Result<PlannerResult<RawBinaryExpr>> {
+        // (a sum of numbers is DataFusion's: each look below asks for a side's type again, which all that is in the side says)
+        let of_time = |x: &Expr| x.get_type(schema).is_ok_and(|t| t.is_temporal());
+        let looked_at = matches!(e.op, BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply | BinaryOperator::Divide);
+        if !looked_at || !of_time(&e.left) && !of_time(&e.right) {
+            return Ok(PlannerResult::Original(e));
+        }
         let interval = |x: &Expr| x.get_type(schema).is_ok_and(|t| matches!(t, DataType::Interval(_)));
         let number = |x: &Expr| x.get_type(schema).is_ok_and(|t| t.is_numeric() || t.is_null()); // (an untyped NULL beside an interval's `*` or `/` is a number's)
         let elapsed = |x: &Expr| x.get_type(schema).is_ok_and(|t| matches!(t, DataType::Duration(_)));
