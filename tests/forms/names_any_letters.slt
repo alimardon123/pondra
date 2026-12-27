@@ -1,0 +1,256 @@
+# Names in any letters: the database's catalog_collation is case_insensitive
+# made before the setting, with names in any letters
+statement ok
+CREATE TABLE Base (Xid INT, Total INT)
+
+statement ok
+INSERT INTO Base VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+CREATE VIEW Vv AS SELECT Xid AS Cid, sum(Total) AS Tot FROM Base GROUP BY Xid
+
+statement ok
+CREATE MATERIALIZED VIEW Mv AS SELECT Xid AS Cid, Total FROM Base
+
+statement ok
+CREATE FUNCTION Twice(A INT) RETURNS INT AS $$ SELECT A * 2 $$ LANGUAGE sql
+
+statement ok
+CREATE MACRO Top(N) AS TABLE SELECT Xid AS Cid, Total FROM Base ORDER BY Total DESC LIMIT N
+
+statement ok
+ALTER DATABASE CURRENT SET (catalog_collation = 'case_insensitive')
+
+# a view made before is read as it was made, and found in any letters
+query II
+SELECT cid, tot FROM vv ORDER BY cid
+----
+1 10
+2 20
+3 30
+
+query II
+SELECT CID, Tot FROM VV WHERE Cid > 1 ORDER BY TOT DESC
+----
+3 30
+2 20
+
+query II
+SELECT Cid, Total FROM MV WHERE cid IN (SELECT CID FROM Vv WHERE Tot > 10) ORDER BY 1
+----
+2 20
+3 30
+
+query I
+SELECT twice(XID) AS t FROM base ORDER BY T
+----
+2
+4
+6
+
+query I
+SELECT CID FROM top(2) ORDER BY Total
+----
+2
+3
+
+# tables made now keep their letters
+statement ok
+CREATE TABLE Orders (Id INT PRIMARY KEY, Region TEXT DEFAULT 'eu', Total INT CHECK (Total > 0))
+
+statement ok
+CREATE TABLE Refunds (ID INT, Amount INT)
+
+statement ok
+INSERT INTO orders VALUES (1, 'eu', 10), (2, 'us', 20), (3, 'eu', 30)
+
+statement ok
+INSERT INTO refunds VALUES (2, 5), (9, 1)
+
+# another table's columns, its key and its rules
+statement ok
+CREATE TABLE Copy (LIKE ORDERS INCLUDING ALL, Note TEXT, UNIQUE (note))
+
+statement ok
+INSERT INTO COPY (ID, Total, NOTE) VALUES (1, 5, 'a')
+
+query ITIT
+SELECT id, region, total, note FROM copy
+----
+1 eu 5 a
+
+query T
+SELECT column_name FROM information_schema.columns WHERE table_name = 'Copy' ORDER BY ordinal_position
+----
+Id
+Region
+Total
+Note
+
+statement error 23505
+INSERT INTO copy (id, total, note) VALUES (2, 5, 'a')
+
+statement error 23514
+INSERT INTO copy (id, total, note) VALUES (2, 0, 'b')
+
+statement error 42701
+CREATE TABLE Copy2 (LIKE orders, ID INT)
+
+# UNION BY NAME pairs names whatever their letters, the left's spelling kept
+query II
+SELECT Id, Total FROM Orders WHERE id = 1 UNION ALL BY NAME SELECT ID, Amount AS TOTAL FROM Refunds ORDER BY id, total
+----
+1 10
+2 5
+9 1
+
+query II
+SELECT Id FROM Orders WHERE ID < 3 UNION BY NAME SELECT ID, AMOUNT FROM Refunds ORDER BY ID
+----
+1 NULL
+2 NULL
+2 5
+9 1
+
+# of two aliases the exact one is meant, and none where neither is
+query II
+SELECT Id AS "Low", -Id AS "low" FROM Orders ORDER BY "low"
+----
+3 -3
+2 -2
+1 -1
+
+query II
+SELECT Id AS "Low", -Id AS "low" FROM Orders ORDER BY "Low" DESC
+----
+3 -3
+2 -2
+1 -1
+
+statement error 42702
+SELECT Id AS "Low", -Id AS "low" FROM Orders ORDER BY "LOW"
+
+# a name in a subquery is that of what stands nearest, a function's rows and a pivot's columns too
+query I
+SELECT Id FROM Orders WHERE Id IN (SELECT ID FROM generate_series(2, 5) AS G(ID)) ORDER BY id
+----
+2
+3
+
+statement error 42702
+SELECT ID FROM Orders WHERE id IN (SELECT ID FROM changes('Refunds')) ORDER BY id
+
+query III
+SELECT * FROM (PIVOT Orders ON Region IN ('eu', 'us') USING sum(TOTAL) GROUP BY ID) ORDER BY id
+----
+1 10 NULL
+2 NULL 20
+3 30 NULL
+
+query ITI
+SELECT ID, NAME, VALUE FROM (UNPIVOT Refunds ON (Amount) INTO NAME name VALUE value) ORDER BY id
+----
+2 Amount 5
+9 Amount 1
+
+query II
+SELECT o.Id, r.AMOUNT FROM Orders AS O JOIN Refunds AS R USING (id) ORDER BY 1
+----
+2 5
+
+query ITII
+SELECT * FROM Orders NATURAL JOIN Refunds
+----
+2 us 20 5
+
+# a temporary table is found in any letters too
+statement ok
+CREATE TEMP TABLE Orders AS SELECT 7 AS Id, 'tmp' AS Region
+
+query IT
+SELECT ID, region FROM ORDERS
+----
+7 tmp
+
+query I
+SELECT count(*) AS n FROM Public.Orders
+----
+3
+
+statement ok
+DROP TABLE ORDERS
+
+query I
+SELECT count(*) AS n FROM ORDERS
+----
+3
+
+# the last of a name's tables comes back
+statement ok
+CREATE TABLE Ab (N INT)
+
+statement ok
+INSERT INTO ab VALUES (1)
+
+statement ok
+DROP TABLE AB
+
+statement ok
+CREATE TABLE aB (N INT)
+
+statement ok
+INSERT INTO ab VALUES (2)
+
+statement ok
+DROP TABLE AB
+
+statement ok
+UNDROP TABLE ab
+
+query I
+SELECT n FROM AB
+----
+2
+
+# a name's options and the catalog's functions
+statement ok
+ALTER TABLE ORDERS SET (retention = '30 days')
+
+statement ok
+ALTER TABLE orders RESET (retention)
+
+statement ok
+CREATE SCHEMA Sales
+
+statement ok
+CREATE TABLE Sales.Lines (LineNo INT)
+
+statement error 42P06
+CREATE SCHEMA SALES
+
+statement error 42P07
+CREATE TABLE sales.LINES (n INT)
+
+statement error 42P07
+CREATE TABLE ORDERS CLONE Refunds
+
+query T
+SELECT 'Orders'::regclass::text = 'orders'::regclass::text AS same
+----
+true
+
+query T
+SELECT to_regclass('SALES.lines') IS NOT NULL AS found
+----
+true
+
+statement ok
+CREATE VIEW Seen AS SELECT L.LINENO AS No FROM SALES.lines AS L
+
+statement ok
+INSERT INTO sales.lines VALUES (4)
+
+query I
+SELECT no FROM SEEN
+----
+4
