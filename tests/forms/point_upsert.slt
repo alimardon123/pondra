@@ -540,3 +540,30 @@ SELECT * FROM staff ORDER BY id
 1 2
 2 NULL
 3 1
+
+# its SET and its WHERE read the table it goes into, as it was before the statement
+statement ok
+CREATE TABLE pself (k INT PRIMARY KEY, s TEXT, n INT)
+
+statement ok
+INSERT INTO pself VALUES (1, 'a', 1), (2, 'b', 2)
+
+statement ok
+INSERT INTO pself VALUES (1, 'g', 2) ON CONFLICT (k) DO UPDATE SET n = (SELECT count(*) + 10 FROM pself)
+
+statement ok
+INSERT INTO pself VALUES (7, 'f', 1), (2, 'g', 2) ON CONFLICT (k) DO UPDATE SET n = 5 WHERE pself.k IN (SELECT k FROM pself)
+
+statement ok
+INSERT INTO pself AS p VALUES (8, 'f', 1), (1, 'g', 2) ON CONFLICT (k) DO UPDATE SET s = excluded.s WHERE EXISTS (SELECT 1 FROM pself z WHERE z.k = excluded.k AND z.n > p.n - 1)
+
+query TTT
+SELECT * FROM pself ORDER BY k
+----
+1 g 12
+2 b 5
+7 f 1
+8 f 1
+
+statement ok
+DROP TABLE pself
