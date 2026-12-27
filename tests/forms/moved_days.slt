@@ -61,6 +61,12 @@ SELECT typeof(a) FROM (SELECT DATE '2024-01-01' AS a INTERSECT SELECT TIMESTAMP 
 ----
 TIMESTAMP
 
+# (a moment of microseconds, as each here is: one of nanoseconds ends in 2262)
+query TTT
+SELECT typeof(DATE '2000-01-01' + TIME '10:00'), (DATE '3000-01-01' + TIME '10:00:00.5')::TEXT, (DATE '3000-01-01' - TIME '10:00')::TEXT
+----
+TIMESTAMP 3000-01-01 10:00:00.5 2999-12-31 14:00:00
+
 query TTT
 SELECT day::TEXT ~ '.*', NOT (day::TEXT ~ '.*'), day::TEXT !~ '.*' FROM moved WHERE day IS NULL
 ----
