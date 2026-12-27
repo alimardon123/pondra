@@ -101,16 +101,13 @@ SELECT * FROM deliveries ORDER BY item;
 
 ```sql norun
 MERGE INTO table [AS t]
-USING source [AS s] ON condition | USING (column, …)
+USING source [AS s] ON condition
 [WHEN MATCHED [AND condition] THEN
-  UPDATE SET column = value [, …] | UPDATE SET * | UPDATE BY NAME | UPDATE BY POSITION
-  | DELETE | DO NOTHING]
-[WHEN NOT MATCHED [AND condition] THEN
-  INSERT [(column, …)] VALUES (value, …) | INSERT *
-  | INSERT BY NAME | INSERT BY POSITION | DO NOTHING]
-[WHEN NOT MATCHED BY SOURCE [AND condition] THEN
   UPDATE SET column = value [, …] | DELETE | DO NOTHING]
-[RETURNING item, …];
+[WHEN NOT MATCHED [AND condition] THEN
+  INSERT [(column, …)] VALUES (value, …) | DO NOTHING]
+[WHEN NOT MATCHED BY SOURCE [AND condition] THEN
+  UPDATE SET column = value [, …] | DELETE | DO NOTHING];
 ```
 
 A clause may come more than once, in any order, and at least one is needed.
@@ -123,17 +120,16 @@ A clause may come more than once, in any order, and at least one is needed.
 | [Any condition](#any-condition) | Which source row belongs to which table row. It can compare several columns. |
 | [Update columns](#update-columns) | Sets the columns you name. A value can use both rows. |
 | [Update several columns at once](#update-several-columns-at-once) | One pair for each column, or both lists in brackets. |
-| [Update every column](#update-every-column) | `UPDATE SET *` for each column of the table, `UPDATE BY NAME` for those the source has. |
+| [Update every column](#update-every-column) | The clients list the columns for you. In SQL, name each one. |
 | [Put a default back](#put-a-default-back) | Puts back the value the column starts with. |
 | [Update only some rows](#update-only-some-rows) | The clause takes only the rows the condition holds for. |
 | [Delete the row](#delete-the-row) | Removes the table row. |
 | [Leave the row alone](#leave-the-row-alone) | Leaves the row as it is, and no later clause takes it. |
 | [Insert the columns you name](#insert-the-columns-you-name) | Adds the source row. A column you leave out takes its default. |
-| [Insert every column](#insert-every-column) | `INSERT *` for each column of the table, `INSERT BY NAME` for those the source has. |
+| [Insert every column](#insert-every-column) | In SQL, leave the column list out and give every value in the table's order. The clients match the columns by name. |
 | [Insert only some rows](#insert-only-some-rows) | Adds only the rows the condition holds for. |
 | [Update what the source lacks](#update-what-the-source-lacks) | Changes table rows the source has no row for. |
 | [Delete what the source lacks](#delete-what-the-source-lacks) | Removes table rows the source has no row for. |
-| [RETURNING](#returning) | Answers with the rows that were changed, and what was done to each. |
 
 ## USING
 
@@ -450,9 +446,7 @@ One pair for each column, or both lists in brackets.
 
 ### Update every column
 
-`UPDATE BY NAME` sets each column the source has, from its column of the same name. `UPDATE SET *`, as Delta Lake
-writes it, sets every column of the table, so a source that lacks one is refused. `UPDATE BY POSITION` goes by the
-columns' order.
+The clients list the columns for you. In SQL, name each one.
 
 **When to use it:** the source is a newer copy of the same rows.
 
@@ -460,7 +454,8 @@ columns' order.
   sql={`-- The source's columns replace the table's
     MERGE INTO stock AS t
     USING deliveries AS s ON t.item = s.item
-    WHEN MATCHED THEN UPDATE BY NAME;`}
+    WHEN MATCHED THEN
+      UPDATE SET item = s.item, qty = s.qty;`}
   python={`# The source's columns replace the table's
     (
         db.table("stock")
@@ -705,8 +700,7 @@ Adds the source row. A column you leave out takes its default.
 
 ### Insert every column
 
-`INSERT BY NAME` gives each column the source has, by its name, and the table's others take their default. `INSERT *`
-gives every column of the table, so a source that lacks one is refused. `INSERT BY POSITION` goes by the columns' order.
+In SQL, leave the column list out and give every value in the table's order. The clients match the columns by name.
 
 **When to use it:** the source has the table's own columns.
 
@@ -714,7 +708,8 @@ gives every column of the table, so a source that lacks one is refused. `INSERT 
   sql={`-- The source has every column
     MERGE INTO stock AS t
     USING deliveries AS s ON t.item = s.item
-    WHEN NOT MATCHED THEN INSERT BY NAME;`}
+    WHEN NOT MATCHED THEN
+      INSERT VALUES (s.item, s.qty, 'new');`}
   python={`# The source has every column
     (
         db.table("stock")
@@ -868,36 +863,6 @@ Removes table rows the source has no row for.
 | tea  | 10  | ok   |
 +------+-----+------+
 ```
-
-## RETURNING
-
-`RETURNING` answers with a row for each row that was changed. Its items are the table's columns with their new values
-(a deleted row's old ones), the source's columns, and `merge_action()`, which says `INSERT`, `UPDATE` or `DELETE`.
-
-**When to use it:** the program needs to know what the merge did to each row.
-
-<Ways
-  sql={`-- Add what came in, and list what was done
-    MERGE INTO stock AS t
-    USING deliveries AS s ON t.item = s.item
-    WHEN MATCHED THEN UPDATE SET qty = t.qty + s.qty
-    WHEN NOT MATCHED THEN INSERT (item, qty) VALUES (s.item, s.qty)
-    RETURNING merge_action() AS did, t.item, t.qty, s.qty AS came;`}
-  ours
-/>
-
-```text
-+--------+------+-----+------+
-| did    | item | qty | came |
-+--------+------+-----+------+
-| UPDATE | cake | 0   | -5   |
-| UPDATE | pie  | 22  | 20   |
-| UPDATE | tea  | 15  | 5    |
-| INSERT | milk | 12  | 12   |
-+--------+------+-----+------+
-```
-
-A `MERGE` with `RETURNING` can stand in a `WITH`, whose query reads the rows it answers with.
 
 ## Whole jobs
 
@@ -1079,8 +1044,7 @@ The number of rows changed in all, and how many of them were updated, deleted an
   up first, as in [A query](#a-query).
 - It works on every table, with a key or without one, and in a [transaction](/pondra/guides/change-rows/).
 - It needs the right to `SELECT` from the source, and to do to the table what its clauses do.
-- When the key has the same name on both sides, `USING deliveries AS s USING (item)` is the shorter
-  `ON t.item = s.item`.
+- `MERGE` has no `RETURNING`, and it can't stand in a `WITH`.
 - In Python and JavaScript, `DO NOTHING`, `DEFAULT` and an update of rows the source lacks have no method of their own, so
   the examples send the SQL. The others are methods of `merge()`.
 

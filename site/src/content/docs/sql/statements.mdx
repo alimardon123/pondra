@@ -218,7 +218,6 @@ clause, an example and its answer.
 | `div(7.5, 2)` | Postgres's: the whole quotient, cut toward zero, as a `NUMERIC` (3); a `DOUBLE` is refused, `trunc(a / b)` says it |
 | `upper('straße')`, `lower('ΑΣ')`, `initcap(s)` | each letter mapped on its own, as Postgres maps it: `STRAßE`, `ασ` (a letter never becomes two; DuckDB's `upper` writes `ẞ`). Spark SQL's door keeps Java's, `STRASSE` |
 | `EXPLAIN SELECT …`, `EXPLAIN ANALYZE SELECT …` | the estimated plan, each step with the rows it expects (`expected_rows`), and whether it would spread over the nodes; run, the actual plan: each step's rows (`output_rows`) and time beside what it expected, and, run on one node, a `Bucket requests` row: the requests it made of the lake's bucket (reads, lists, writes, deletes). Over Postgres, a plain `EXPLAIN` answers in Postgres's text shape, one `QUERY PLAN` column ([Postgres](/pondra/reference/postgres/#what-runs)) |
-| `EXPLAIN INSERT …`, `EXPLAIN UPDATE …`, `DELETE`, `MERGE`, `CREATE TABLE … AS` | the plan of the rows the write would take; nothing is written. An INSERT's and a CREATE TABLE's is their query's, an UPDATE's reads the rows with their new values, a DELETE's the rows it takes, a MERGE's joins the source to the table. Over Postgres it stands under the write's own line, `Update on orders`, and `(FORMAT JSON)` has its `ModifyTable`. `EXPLAIN ANALYZE` of a write is refused (`0A000`), as it would run it |
 | `DESCRIBE t`, `SHOW TABLES`, `SHOW ALL TABLES`, `SHOW COLUMNS FROM t` | what the lake holds: SHOW TABLES the current schema's tables and views and the session's temporary ones, SHOW ALL TABLES every schema's with their columns. DESCRIBE gives a table's columns as DuckDB does: `column_name`, `column_type`, `null` (`NO` for a `NOT NULL` column and a primary key's), `key` (`PRI`, or `UNI` for a column with a `UNIQUE` of its own), `default` and `extra` (always null) |
 | `SHOW VIEWS`, `SHOW MATERIALIZED VIEWS [LIKE 'p%']`, `SELECT … FROM pondra.tables` | each table and view with its kind (see [system tables](/pondra/sql/system-tables/#tables-and-views)) |
 | `SHOW SCHEMAS`, `SHOW DATABASES`, `SHOW SECRETS`, `SHOW USERS`, `SHOW ROLES`, `SHOW GRANTS` (each `[LIKE 'p%']`) | the schemas, the lakes a query can name, the secrets (never their values), users, roles and grants |
@@ -973,13 +972,11 @@ WHERE kind = 'index';
 | Statement | Syntax |
 |---|---|
 | [Insert](/pondra/sql/insert/) | `INSERT INTO t [(column, …)] VALUES (…), …` or `INSERT INTO t [(column, …)] SELECT …`; without a column list, a row gives the table's first columns in order and the rest take their `DEFAULT` (NULL if they have none); on a keyed table, a key the table holds (or two rows of one key) is refused with `23505`, the whole statement |
-| Insert, by name | `INSERT INTO t BY NAME SELECT …`: each column of the query goes into the table's column of its name, and the table's others take their `DEFAULT`; a column the table lacks is refused (`42703`). `BY POSITION` says what a plain `INSERT` does |
 | Insert, on a key that exists | `INSERT … ON CONFLICT (key) DO NOTHING`, or `… ON CONFLICT (key) DO UPDATE SET column = t.column + excluded.column` (Postgres's). `ON CONFLICT DO NOTHING`, with no columns, skips a row that breaks the key or any `UNIQUE`; `INSERT INTO t AS x …` names the table's row `x` in what follows |
 | The same, shorter | `INSERT OR IGNORE INTO t …` (`ON CONFLICT DO NOTHING`), `INSERT OR REPLACE INTO t …` (every column the rows give replaces the row's), as DuckDB and SQLite write them; MySQL's `INSERT IGNORE` too |
 | [Update](/pondra/sql/update/) | `UPDATE t SET column = expression [, …] [FROM other o [JOIN … \| , …]] [WHERE condition]`; several at once, `SET (a, b) = (x, y)`, `= ROW (x, y)` or `= (SELECT x, y …)`, here, in `DO UPDATE SET` and in a `MERGE` |
 | [Delete](/pondra/sql/delete/) | `DELETE FROM t [USING other o [JOIN … \| , …]] [WHERE condition]` |
-| [Merge](/pondra/sql/merge/) | `MERGE INTO t [AS x] USING source [AS s] ON condition WHEN [NOT] MATCHED [BY SOURCE] [AND condition] THEN UPDATE SET … \| DELETE \| INSERT (…) VALUES (…) \| DO NOTHING`; `USING source USING (id)` for a condition of the columns both have |
-| Merge, whole rows | `… THEN UPDATE SET *` and `… THEN INSERT *` (Databricks's), `UPDATE BY NAME` and `INSERT BY NAME`, `UPDATE BY POSITION` and `INSERT BY POSITION` (DuckDB's) |
+| [Merge](/pondra/sql/merge/) | `MERGE INTO t [AS x] USING source [AS s] ON condition WHEN [NOT] MATCHED [BY SOURCE] [AND condition] THEN UPDATE SET … \| DELETE \| INSERT (…) VALUES (…) \| DO NOTHING` |
 
 `UPDATE`, `DELETE` and `MERGE` work on every table, keyed or not. Each is one commit from one snapshot:
 it applies all or nothing, and a `job` id makes a retry a no-op. A row keeps its `_row_id` through a
@@ -987,11 +984,6 @@ change. `MERGE` answers with the rows `updated`, `deleted` and `inserted`; a tar
 two source rows is an error. `UPDATE … FROM` and `DELETE … USING` join the table to one relation or to several, and
 `ON CONFLICT` answers as `MERGE` does. `SET column = DEFAULT` sets the column's default (NULL when it has none), in an `UPDATE`, a `MERGE` and `DO UPDATE SET`. In `DO UPDATE SET`, `t.column` is the row that is there and
 `excluded.column` is the row you sent. MySQL's `ON DUPLICATE KEY UPDATE` is refused by name.
-
-A `MERGE` can write whole rows. `UPDATE SET *` and `INSERT *` give every column of the table the source's column of its name: a
-source that lacks one is refused (`42703`), and what it has beside them is left out. `BY NAME` writes the source's columns alone,
-and refuses one the table lacks. `BY POSITION`, or `UPDATE` and `INSERT` with nothing after them as DuckDB writes them, goes by order and needs as many columns in both. (DuckDB's `*` goes by
-position too.)
 
 ```sql
 -- Three users, with a plan each
@@ -1021,17 +1013,6 @@ USING (
 ON t.id = s.id
 WHEN MATCHED THEN UPDATE SET plan = s.plan
 WHEN NOT MATCHED THEN INSERT (id, name, plan) VALUES (s.id, s.name, s.plan);
-
--- Merge whole rows by their columns' names: eve is added
-MERGE INTO users
-USING (SELECT 'pro' AS plan, 7 AS id, 'eve' AS name) AS s
-USING (id)
-WHEN MATCHED THEN UPDATE SET *
-WHEN NOT MATCHED THEN INSERT *;
-
--- Insert by the columns' names, in any order
-INSERT INTO users BY NAME
-SELECT 'free' AS plan, 6 AS id;
 
 -- Add dee, unless id 4 is there already
 INSERT INTO users VALUES (4, 'dee', 'free') ON CONFLICT (id) DO NOTHING;
@@ -1068,16 +1049,11 @@ SELECT * FROM visits ORDER BY id;
 
 ### RETURNING
 
-`INSERT`, `UPDATE`, `DELETE` and `MERGE` take `RETURNING`, which answers with the rows the statement wrote: an
+`INSERT`, `UPDATE` and `DELETE` take `RETURNING`, which answers with the rows the statement wrote: an
 `INSERT`'s and an `UPDATE`'s new rows, a `DELETE`'s old ones. The items are columns, expressions or `*`, as in a
 `SELECT`. An item that fails for a row, such as `CAST(name AS INT)`, refuses the write: nothing is changed. It needs `SELECT` on the table, as Postgres asks (`42501` without it). An `ON CONFLICT … DO NOTHING`
-answers no row for a row it skips.
-
-With a `FROM` or a `USING`, the items may name the other tables' columns too, as they were read beside the row. A name that
-two of the tables have needs its table (`42702` without it), and `users.*` is one table's. A bare `*` is every table's columns, as in
-Postgres: an `UPDATE`'s and a `DELETE`'s own first, a `MERGE`'s source first. (DuckDB's `MERGE … RETURNING *` is the target's
-columns alone.) In a `MERGE`, `merge_action()` says what was done with the row: `INSERT`, `UPDATE` or `DELETE`. It is
-written `merge_action` too, as in DuckDB.
+answers no row for a row it skips. With a `FROM` or a `USING`, the items are the changed table's columns:
+name them, or write `users.*`. A bare `*`, which is both tables' columns in Postgres, is refused (`0A000`).
 
 ```sql
 -- Add ed, and return what was written
@@ -1088,13 +1064,6 @@ UPDATE users SET plan = 'pro' WHERE name = 'ed' RETURNING *;
 
 -- Delete ed, and return the id and plan
 DELETE FROM users WHERE name = 'ed' RETURNING id, plan;
-
--- Set two users' plans, and return what was done with each
-MERGE INTO users AS t
-USING (VALUES (1, 'gold'), (7, 'free')) AS s(id, plan) ON t.id = s.id
-WHEN MATCHED THEN UPDATE SET plan = s.plan
-WHEN NOT MATCHED THEN INSERT (id, plan) VALUES (s.id, s.plan)
-RETURNING merge_action(), t.id, t.name, s.plan;
 ```
 
 ### Writes in a WITH
@@ -2172,6 +2141,7 @@ follow this table, as the node lists them.
 | `INSERT OVERWRITE` | refused: `write BEGIN; DELETE FROM t; INSERT INTO t …; COMMIT (one commit), or CREATE OR REPLACE TABLE t AS …` |
 | a table that a write in a `WITH` changes, named by a part after that write (another CTE, or the main statement, its target included), directly or through a view | refused (`0A000`) before anything runs: each part sees the data as it was before the statement. Change or read the table in a statement after this one, or read it in a CTE before the write |
 | two write CTEs in one `WITH` that change the same table | refused (`0A000`), before anything runs |
+| `MERGE` as a CTE, as in `WITH m AS (MERGE …)` | refused (`0A000`), saying so |
 | a write CTE in `WITH RECURSIVE`, or one in a subquery or in a CTE's own `WITH` | refused (`0A000`): a write goes in the top `WITH` |
 | a write CTE with no `RETURNING` that a part names | refused (`0A000`), in Postgres's words: `WITH query "m" does not have a RETURNING clause`. A write that nothing names runs |
 | a write into a temporary table, in a `WITH` that writes | refused (`0A000`): it would land at once, outside the transaction |

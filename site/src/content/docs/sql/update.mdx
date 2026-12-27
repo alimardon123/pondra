@@ -345,7 +345,7 @@ A `WHERE` can hold a query. `IN (SELECT …)` takes the rows whose value is in t
 ### RETURNING
 
 `RETURNING` answers with the rows the statement changed, with their new values. Its items are columns, expressions
-or `*`, as in a `SELECT`. They can read the columns of the tables in `FROM` too (`RETURNING stock.item, c.qty`).
+or `*`, as in a `SELECT`.
 
 **When to use it:** you need the new values straight after the change, such as a count to show a customer.
 

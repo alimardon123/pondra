@@ -222,7 +222,7 @@ is removed once, even when it matches more than one row of the other table.
 ### RETURNING
 
 `RETURNING` answers with the rows that were removed, as they were before the delete. Its items are columns,
-expressions or `*`, as in a `SELECT`. They can read the columns of the tables in `USING` too.
+expressions or `*`, as in a `SELECT`.
 
 **When to use it:** you need to show or log what was removed, without a second query.
 
