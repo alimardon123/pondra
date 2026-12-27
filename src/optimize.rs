@@ -4403,7 +4403,7 @@ pub(crate) mod tests {
         }
         assert_eq!(answer(&ctx, "SELECT count(*) FROM t WHERE x NOT IN (SELECT y FROM k WHERE z < 90)").await.1, [[Some("500".to_string())]]);
         // (what a HAVING keeps is few, whatever its estimate: it stays the side built on)
-        let kept = "SELECT count(*) FROM (SELECT id, max(x) AS x FROM t GROUP BY id HAVING max(id) > 4990) h WHERE x NOT IN (SELECT y FROM k WHERE z < 90)";
+        let kept = "SELECT count(*) FROM (SELECT id FROM t GROUP BY id HAVING max(x) > 98) h WHERE id NOT IN (SELECT y FROM k WHERE z < 90)";
         let text = plan_text(&ctx, kept).await;
         assert!(text.contains("join_type=LeftAnti") && text.contains("null_aware"), "{text}");
     }
