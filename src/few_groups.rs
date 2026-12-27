@@ -1024,6 +1024,10 @@ mod tests {
             let sql = format!("SELECT {key} b, {all} FROM generate_series(0, 99999) g(v) GROUP BY {by} ORDER BY {by}");
             assert_eq!(passed_by(&sql, 1000).await, (20_000, 0), "{key}");
         }
+        // (and aggregates whose states are of other kinds: a sum of floats, texts, a boolean, an adapter's rows)
+        let others = "sum(v / 3.0::double), min('u' || v), bool_or(v % 2 = 0), arg_max(v, -v), count(*)";
+        let sql = format!("SELECT v / 5 b, {others} FROM generate_series(0, 99999) g(v) GROUP BY 1 ORDER BY 1");
+        assert_eq!(passed_by(&sql, 1000).await, (20_000, 0), "{others}");
         let (runs, _) = passed_by(&format!("SELECT v / 5 % 2000 k, v % 5 < 9 b, {all} FROM generate_series(0, 99999) g(v) GROUP BY 1, 2 ORDER BY 1, 2"), 1000).await;
         assert!(runs < 10_000, "{runs} of 20,000 runs of 2,000 groups");
     }
