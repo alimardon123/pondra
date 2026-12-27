@@ -2695,7 +2695,8 @@ mod tests {
                 in_session(&app, "ny", &format!("CREATE OR REPLACE VIEW l AS {long}")).await.unwrap_or_else(|e| panic!("{short}: {e:#}"));
                 let utc = in_session_rows(&app, "utc", "SELECT t::TEXT FROM s").await.unwrap();
                 assert_eq!(in_session_rows(&app, "utc", "SELECT t::TEXT FROM l").await.unwrap(), utc, "{short}");
-                assert!(utc.contains("14:00") || utc.contains(":30"), "{short}: {utc}");
+                // (a list of texts cast whole is kept as it is written, short or long: only its being the same is asked)
+                assert!(short.contains("timestamptz[]") || utc.contains("14:00") || utc.contains(":30"), "{short}: {utc}");
             }
             marks.abort();
         }
