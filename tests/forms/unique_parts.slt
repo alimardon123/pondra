@@ -143,8 +143,8 @@ CREATE UNIQUE INDEX ux_bad ON ux_users ((random()))
 statement error 42803
 CREATE UNIQUE INDEX ux_bad ON ux_users ((sum(org)))
 
-statement error 42601
-CREATE UNIQUE INDEX ux_bad ON ux_users ((SELECT 1))
+statement error 0A000
+CREATE UNIQUE INDEX ux_bad ON ux_users (((SELECT 1)))
 
 statement error 42803
 CREATE UNIQUE INDEX ux_bad ON ux_users (org) WHERE count(*) > 1
