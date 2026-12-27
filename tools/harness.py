@@ -38498,7 +38498,7 @@ def friendly():
             "TIMESTAMP_SECONDS(1700000000 + id) AS s FROM (SELECT *, make_date(2024, 1 + id % 12, 1 + id % 28) AS d FROM t WHERE id < 60 OR id % 97 = 0) sub",
             "SELECT id, CAST(ts AS DATE) AS a, make_date(2026, 3, k + 1) AS b, CAST(date_trunc('month', d) AS DATE) AS c, date_trunc('hour', ts) AS h, date_sub('hour', TIMESTAMP '2026-01-01 00:00:00', ts) AS dh, "
             "date_sub('minute', ts, TIMESTAMP '2026-01-01 00:10:30') AS dm, strftime(d, '%Y/%m') AS f, CAST(strptime('20260301', '%Y%m%d') AS DATE) AS p, CAST(floor(epoch(ts)) AS BIGINT) AS u, "
-            "make_timestamp(CAST(1700000000 + id AS BIGINT) * 1000000) AS s FROM (SELECT *, make_date(2024, 1 + id % 12, 1 + id % 28) AS d FROM t WHERE id < 60 OR id % 97 = 0) sub"),
+            "strftime(make_timestamp(CAST(1700000000 + id AS BIGINT) * 1000000), '%Y-%m-%dT%H:%M:%S+00:00') AS s FROM (SELECT *, make_date(2024, 1 + id % 12, 1 + id % 28) AS d FROM t WHERE id < 60 OR id % 97 = 0) sub"),
         # (audit 11-02 H4-H6: integers, sub-second steps and Sunday weeks, where the first pairs agreed either way)
         "BigQuery's SAFE_DIVIDE of integers (a FLOAT64), TIMESTAMP_DIFF in exact milliseconds and microseconds, DATETIME_DIFF (boundaries), DATE_TRUNC(d, WEEK) (Sunday)": (
             "SELECT id, SAFE_DIVIDE(id, k) AS r, TIMESTAMP_DIFF(ts + INTERVAL '7 milliseconds', ts, MILLISECOND) AS ms, TIMESTAMP_DIFF(ts + INTERVAL '123457 microseconds', ts, MICROSECOND) AS us, "
@@ -39110,8 +39110,9 @@ def dialects():
     FROM, DELETE, INSERT … ON CONFLICT and MERGE, its own columns kept apart from the system ones
     (`change::select_as` named both `__o_created_at`, and every change of such a table failed)."""
     import dialects_check
-    FLOOR = {"postgres": 42, "duckdb": 35, "snowflake": 18, "spark": 13, "mysql": 20, "bigquery": 23, "sqlserver": 17}
-    # (mysql's was 21: `SET sql_safe_updates = 1` was taken and did nothing; a name no setting has is refused now, as Postgres refuses it)
+    FLOOR = {"postgres": 42, "duckdb": 35, "snowflake": 18, "spark": 13, "mysql": 19, "bigquery": 23, "sqlserver": 17}
+    # (mysql's was 21: `SET sql_safe_updates = 1` was taken and did nothing; a name no setting has is refused now, as Postgres refuses it;
+    # and 20 while `GROUP BY k WITH ROLLUP` ran without its total: refused with what to write)
     XX000 = 0  # (refusals that are internal errors: lower it as they get codes, never raise it)
     lake = new_lake()
     node = Node(lake, A.port, pg=f"127.0.0.1:{A.port + 10}").start()

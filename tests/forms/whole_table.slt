@@ -202,3 +202,79 @@ query I
 WITH d AS (DESCRIBE wq) SELECT count(*) FROM d
 ----
 2
+
+# `TABLE t` finds its table where `SELECT * FROM t` does: by the session's path (it was read in public)
+statement ok
+CREATE SCHEMA wt_s
+
+statement ok
+CREATE TABLE wt_here (id INT)
+
+statement ok
+INSERT INTO wt_here VALUES (1)
+
+statement ok
+CREATE TABLE wt_s.wt_here (id INT)
+
+statement ok
+INSERT INTO wt_s.wt_here VALUES (2)
+
+statement ok
+SET search_path = wt_s
+
+query I
+TABLE wt_here
+----
+2
+
+query I
+WITH q AS (TABLE wt_here) SELECT * FROM q
+----
+2
+
+query I
+SELECT 5 AS id UNION ALL TABLE wt_here ORDER BY 1
+----
+2
+5
+
+statement ok
+CREATE TABLE wt_copied AS TABLE wt_here
+
+query I
+SELECT id FROM wt_s.wt_copied
+----
+2
+
+statement ok
+CREATE VIEW wt_seen AS TABLE wt_here
+
+query I
+SELECT id FROM wt_seen
+----
+2
+
+statement ok
+INSERT INTO wt_copied TABLE wt_here
+
+query II
+SELECT count(*), min(id) FROM wt_copied
+----
+2 2
+
+statement ok
+CREATE TEMPORARY TABLE wt_here (id INT)
+
+statement ok
+INSERT INTO wt_here VALUES (3)
+
+query I
+TABLE wt_here
+----
+3
+
+statement ok
+DROP TABLE wt_here
+
+statement ok
+RESET search_path
